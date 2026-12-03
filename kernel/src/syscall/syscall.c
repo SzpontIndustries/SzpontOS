@@ -19,6 +19,7 @@
 #include <fs/inotify.h>
 #include <fs/timerfd.h>
 #include <fs/signalfd.h>
+#include <fs/memfd.h>
 #include <drivers/serial.h>
 #include <drivers/framebuffer.h>
 #include <drivers/keyboard.h>
@@ -55,16 +56,27 @@ struct pollfd {
 #define POLLHUP 0x0010
 #define POLLNVAL 0x0020
 
-#define CLONE_VM 0x00000100
-#define CLONE_FS 0x00000200
-#define CLONE_FILES 0x00000400
-#define CLONE_SIGHAND 0x00000800
-#define CLONE_VFORK 0x00002000
-#define CLONE_THREAD 0x00010000
-#define CLONE_SETTLS 0x00080000
-#define CLONE_PARENT_SETTID 0x00100000
-#define CLONE_CHILD_CLEARTID 0x00200000
-#define CLONE_CHILD_SETTID 0x01000000
+#define CLONE_VM 0x00000100ULL
+#define CLONE_FS 0x00000200ULL
+#define CLONE_FILES 0x00000400ULL
+#define CLONE_SIGHAND 0x00000800ULL
+#define CLONE_PIDFD 0x00001000ULL
+#define CLONE_VFORK 0x00002000ULL
+#define CLONE_THREAD 0x00010000ULL
+#define CLONE_NEWNS 0x00020000ULL
+#define CLONE_SYSVSEM 0x00040000ULL
+#define CLONE_SETTLS 0x00080000ULL
+#define CLONE_PARENT_SETTID 0x00100000ULL
+#define CLONE_CHILD_CLEARTID 0x00200000ULL
+#define CLONE_CHILD_SETTID 0x01000000ULL
+#define CLONE_NEWCGROUP 0x02000000ULL
+#define CLONE_NEWUTS 0x04000000ULL
+#define CLONE_NEWIPC 0x08000000ULL
+#define CLONE_NEWUSER 0x10000000ULL
+#define CLONE_NEWPID 0x20000000ULL
+#define CLONE_NEWNET 0x40000000ULL
+#define CLONE_CLEAR_SIGHAND 0x100000000ULL
+#define CLONE_INTO_CGROUP 0x200000000ULL
 
 #define ARCH_SET_GS 0x1001
 #define ARCH_SET_FS 0x1002
@@ -809,28 +821,9 @@ static int64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
     case 4: /* F_SETFL */
         proc->fds[fd]->flags = (int)arg;
         return 0;
-    case 1033: /* F_ADD_SEALS */ {
-        file_descriptor_t *f = proc->fds[fd];
-        if (!f->is_memfd)
-            return -22; /* -EINVAL: seals only apply to memfd */
-        unsigned int seals = (unsigned int)arg;
-        if (seals & ~0x001FU)
-            return -22; /* -EINVAL: unknown seal bits */
-        if (!f->memfd_allow_sealing)
-            return -1; /* -EPERM: created without MFD_ALLOW_SEALING */
-        if (f->memfd_seals & 0x0001U)
-            return -1; /* -EPERM: F_SEAL_SEAL already set */
-        /* NOTE: SEAL_WRITE enforcement against existing writable mappings is
-         * not tracked yet; seals are recorded so IPC negotiation succeeds. */
-        f->memfd_seals |= seals;
-        return 0;
-    }
-    case 1034: /* F_GET_SEALS */ {
-        file_descriptor_t *f = proc->fds[fd];
-        if (!f->is_memfd)
-            return -22; /* -EINVAL */
-        return (int64_t)f->memfd_seals;
-    }
+    case 1033: /* F_ADD_SEALS */
+    case 1034: /* F_GET_SEALS */
+        return memfd_fcntl(proc->fds[fd], cmd, arg);
     default:
         return 0;
     }
@@ -1599,8 +1592,8 @@ static int64_t sys_arch_prctl(int code, uintptr_t addr) {
 
 #define PR_SET_PDEATHSIG 1
 #define PR_GET_PDEATHSIG 2
-#define PR_SET_DUMPABLE 3
-#define PR_GET_DUMPABLE 4
+#define PR_GET_DUMPABLE 3
+#define PR_SET_DUMPABLE 4
 #define PR_SET_NAME 15
 #define PR_GET_NAME 16
 #define PR_SET_NO_NEW_PRIVS 38
@@ -1638,7 +1631,12 @@ static int64_t sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4
     case PR_GET_NAME: {
         char name[TASK_COMM_LEN];
         memset(name, 0, sizeof(name));
-        strncpy(name, curr->name[0] ? curr->name : proc->name, sizeof(name) - 1);
+        const char *src = curr->name;
+        if (!src[0]) {
+            const char *slash = strrchr(proc->name, '/');
+            src = slash ? slash + 1 : proc->name;
+        }
+        strncpy(name, src, sizeof(name) - 1);
         if (!copy_to_user((uintptr_t)arg2, name, sizeof(name)))
             return -14; /* -EFAULT */
         return 0;
@@ -1663,7 +1661,7 @@ static int64_t sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4
         if (arg3 || arg4 || arg5)
             return -22; /* -EINVAL */
         if (!arg2)
-            return -22; /* -EINVAL */
+            return -14; /* -EFAULT */
         {
             int sig = curr->pdeathsig;
             if (!copy_to_user((uintptr_t)arg2, &sig, sizeof(sig)))
@@ -1671,13 +1669,14 @@ static int64_t sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4
         }
         return 0;
     case PR_SET_DUMPABLE:
-        if (arg2 > 1 || arg3 || arg4 || arg5)
+        if ((arg2 != 0 && arg2 != 1) || arg3 || arg4 || arg5)
             return -22; /* -EINVAL */
+        proc->dumpable = (arg2 == 1);
         return 0;
     case PR_GET_DUMPABLE:
         if (arg2 || arg3 || arg4 || arg5)
             return -22; /* -EINVAL */
-        return 1;
+        return proc->dumpable ? 1 : 0;
     case PR_SET_SECCOMP:
     case PR_GET_SECCOMP:
         /* No seccomp-bpf support: report as invalid so sandboxes fall back. */
@@ -1693,18 +1692,30 @@ static int64_t sys_sched_getaffinity(pid_t pid, size_t len, uintptr_t user_mask)
     if (!proc || !curr)
         return -3; /* -ESRCH */
 
-    /* SMP_MAX_CPUS == 64, so the kernel cpumask is exactly one word.
-     * glibc/Firefox may pass 128 bytes; accept any len >= 8. */
-    if (len < sizeof(uint64_t))
+    /* SMP_MAX_CPUS == 64, so the kernel cpumask is one 64-bit word.
+     * Linux requires len >= 8 and a multiple of sizeof(unsigned long). */
+    if (len < sizeof(uint64_t) || (len & (sizeof(uint64_t) - 1)) != 0)
         return -22; /* -EINVAL */
-    if (pid != 0 && pid != proc->pid && pid != curr->tid && !process_get_by_pid(pid))
+    if (pid < 0)
+        return -3; /* -ESRCH */
+    if (pid != 0 && pid != proc->pid && pid != curr->tid &&
+        !process_get_by_pid(pid) && !process_get_thread_by_tid(proc, pid))
         return -3; /* -ESRCH */
 
-    /* Threads are not pinned yet, so every online CPU is eligible. */
+    /* Build cpumask from online CPUs reported by MADT/SMP. */
     uint32_t count = smp_get_cpu_count();
     if (count == 0)
         count = 1;
-    uint64_t mask = count >= 64 ? ~0ULL : (1ULL << count) - 1;
+    if (count > 64)
+        count = 64;
+    uint64_t mask = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        cpu_t *cpu = smp_get_cpu(i);
+        if (cpu && cpu->online)
+            mask |= (1ULL << i);
+    }
+    if (mask == 0)
+        mask = 1ULL;
     if (!copy_to_user(user_mask, &mask, sizeof(mask)))
         return -14; /* -EFAULT */
     if (len > sizeof(mask)) {
@@ -1737,6 +1748,8 @@ static int64_t sys_sched_getaffinity(pid_t pid, size_t len, uintptr_t user_mask)
 #define MADV_NOHUGEPAGE 15
 #define MADV_DONTDUMP 16
 #define MADV_DODUMP 17
+#define MADV_COLD 20
+#define MADV_PAGEOUT 21
 
 static int64_t sys_madvise(void *addr, size_t len, int advice) {
     if (len == 0)
@@ -1758,21 +1771,24 @@ static int64_t sys_madvise(void *addr, size_t len, int advice) {
     case MADV_DONTFORK:
     case MADV_DOFORK:
     case MADV_FREE:
+    case MADV_COLD:
+    case MADV_PAGEOUT:
         /* Pure hints: nothing to tune, and MADV_FREE may legally keep the old contents.
          * DONTFORK/DOFORK are accepted as no-ops (children inherit mappings). */
         return 0;
     case MADV_DONTNEED: {
         /* Linux semantics for private anonymous pages: discard contents, next
-         * access reads back zeroes. Implement by zeroing present user pages
-         * in place; file-backed mappings are private copies in SzpontOS, so
-         * zeroing matches the observable behavior for anonymous memory which
-         * is all mozjemalloc uses this for. */
+         * access reads back zeroes. Borrowed pages (SHM/memfd/DRM) are left
+         * intact so MADV_DONTNEED never zeroes shared memory objects. */
         process_t *proc = sched_get_current_process();
         if (!proc || !proc->pagemap)
             return -22; /* -EINVAL */
         uintptr_t start = (uintptr_t)addr;
-        uintptr_t end = start + len;
+        size_t span = ALIGN_UP(len, PAGE_SIZE);
+        uintptr_t end = start + span;
         for (uintptr_t v = start; v < end; v += PAGE_SIZE) {
+            if (vmm_is_user_page_borrowed(proc->pagemap, v))
+                continue;
             uintptr_t phys = vmm_user_page_phys(proc->pagemap, v, true);
             if (phys == 0) {
                 /* Read-only or unmapped page: nothing to discard. Skip rather
@@ -1811,12 +1827,17 @@ static int64_t sys_futex(uintptr_t uaddr, int futex_op, int val, uintptr_t timeo
     }
 }
 
+static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, uintptr_t ctid, uintptr_t tls);
+
 static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, uintptr_t ctid, uintptr_t tls) {
-    if (!(flags & CLONE_THREAD)) {
-        if (flags & CLONE_VFORK)
-            return sys_vfork();
-        return sys_fork();
-    }
+    if ((flags & CLONE_SIGHAND) && !(flags & CLONE_VM))
+        return -22; /* -EINVAL */
+
+    if (!(flags & CLONE_THREAD))
+        return do_fork_flags(flags, child_stack, ptid, ctid, tls);
+
+    if ((flags & (CLONE_VM | CLONE_SIGHAND)) != (CLONE_VM | CLONE_SIGHAND))
+        return -22; /* -EINVAL: CLONE_THREAD requires CLONE_VM | CLONE_SIGHAND */
 
     process_t *proc = sched_get_current_process();
     thread_t *parent_t = sched_get_current_thread();
@@ -1825,7 +1846,7 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
 
     thread_t *child_t = (thread_t *)kzalloc(sizeof(thread_t));
     if (!child_t)
-        return -1;
+        return -12; /* -ENOMEM */
 
     child_t->tid = process_alloc_tid();
     child_t->process = proc;
@@ -1836,18 +1857,8 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
     list_init(&child_t->futex_node);
     child_t->user_entry = parent_t->user_entry;
     child_t->user_stack = child_stack ? child_stack : parent_t->user_stack;
-
-    if (flags & CLONE_SETTLS) {
-        child_t->fs_base = tls;
-    } else {
-        child_t->fs_base = parent_t->fs_base;
-    }
-
-    if (flags & CLONE_CHILD_CLEARTID) {
-        child_t->clear_child_tid = ctid;
-    } else {
-        child_t->clear_child_tid = 0;
-    }
+    child_t->fs_base = (flags & CLONE_SETTLS) ? tls : parent_t->fs_base;
+    child_t->clear_child_tid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
     child_t->robust_head = 0;
     child_t->robust_len = 0;
     child_t->rseq_ptr = 0;
@@ -1858,19 +1869,6 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
     /* New threads inherit the creator's mask (POSIX); robust/rseq start clear. */
     child_t->blocked_signals = parent_t->blocked_signals;
     child_t->thread_pending = 0;
-
-    if (flags & CLONE_CHILD_SETTID) {
-        int32_t tid32 = child_t->tid;
-        if (!copy_to_user(ctid, &tid32, sizeof(tid32)))
-            klog_warn("Syscall: clone CHILD_SETTID EFAULT (ctid=0x%lx)", (unsigned long)ctid);
-    }
-
-    if (flags & CLONE_PARENT_SETTID) {
-        int32_t tid32 = child_t->tid;
-        if (!copy_to_user(ptid, &tid32, sizeof(tid32)))
-            klog_warn("Syscall: clone PARENT_SETTID EFAULT (ptid=0x%lx)", (unsigned long)ptid);
-    }
-
     memcpy(child_t->fpu_state, parent_t->fpu_state, 512);
 
     /* Allocate 16 KiB kernel stack */
@@ -1878,21 +1876,33 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
     uintptr_t stack_phys = pmm_alloc_pages(stack_pages);
     if (!stack_phys) {
         kfree(child_t);
-        return -1;
+        return -12; /* -ENOMEM */
+    }
+
+    int32_t tid32 = child_t->tid;
+    if ((flags & CLONE_CHILD_SETTID) && !copy_to_user(ctid, &tid32, sizeof(tid32))) {
+        pmm_free_pages(stack_phys, stack_pages);
+        kfree(child_t);
+        return -14; /* -EFAULT */
+    }
+    if ((flags & CLONE_PARENT_SETTID) && !copy_to_user(ptid, &tid32, sizeof(tid32))) {
+        pmm_free_pages(stack_phys, stack_pages);
+        kfree(child_t);
+        return -14; /* -EFAULT */
     }
 
     child_t->kernel_stack_bottom = (uintptr_t)PHYS_TO_VIRT(stack_phys);
     child_t->kernel_stack_top = child_t->kernel_stack_bottom + 16 * 1024;
 
-    /* Copy user context frame from parent's top of kernel stack */
+    /* Copy full 15-qword user context frame from parent's top of kernel stack */
     uint64_t *sp = (uint64_t *)child_t->kernel_stack_top;
-    uint64_t *parent_frame = (uint64_t *)(parent_t->kernel_stack_top - (9 * sizeof(uint64_t)));
+    uint64_t *parent_frame = (uint64_t *)(parent_t->kernel_stack_top - (15 * sizeof(uint64_t)));
 
-    sp -= 9;
-    memcpy(sp, parent_frame, 9 * sizeof(uint64_t));
+    sp -= 15;
+    memcpy(sp, parent_frame, 15 * sizeof(uint64_t));
 
     if (child_stack) {
-        sp[8] = child_stack; /* User RSP */
+        sp[14] = child_stack; /* User RSP */
     }
 
     /* Return address for arch_switch_context `ret` */
@@ -1934,14 +1944,6 @@ struct clone_args {
     uint64_t cgroup;
 };
 
-#define CLONE_SYSVSEM 0x00040000U
-#define CLONE_NEWNS 0x00020000U
-#define CLONE_NEWUTS 0x04000000U
-#define CLONE_NEWIPC 0x08000000U
-#define CLONE_NEWUSER 0x10000000U
-#define CLONE_NEWPID 0x20000000U
-#define CLONE_NEWNET 0x40000000U
-
 static int64_t sys_clone3(uintptr_t uargs, size_t size) {
     if (size < 64)
         return -22; /* -EINVAL: struct clone_args too small */
@@ -1967,13 +1969,17 @@ static int64_t sys_clone3(uintptr_t uargs, size_t size) {
         }
     }
 
+    /* Linux clone3 moves exit_signal into a separate field; low 8 bits of flags must be zero. */
+    if ((kargs.flags & 0xFFULL) != 0)
+        return -22; /* -EINVAL */
     /* Unsupported extensions: pidfd, set_tid array, cgroup. */
     if (kargs.pidfd != 0 || kargs.set_tid != 0 || kargs.set_tid_size != 0 || kargs.cgroup != 0)
         return -22; /* -EINVAL */
-    /* No namespace support. */
-    if (kargs.flags & (CLONE_NEWNS | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET))
+    /* No namespace, pidfd, or cgroup support. */
+    if (kargs.flags & (CLONE_PIDFD | CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC |
+                       CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET | CLONE_INTO_CGROUP))
         return -22; /* -EINVAL */
-    if (kargs.exit_signal > 255)
+    if (kargs.exit_signal > 64)
         return -22; /* -EINVAL */
 
     uintptr_t child_stack = 0;
@@ -1988,26 +1994,16 @@ static int64_t sys_clone3(uintptr_t uargs, size_t size) {
     }
 
     if (kargs.flags & CLONE_THREAD) {
-        if (kargs.exit_signal != 0)
+        if (!(kargs.flags & CLONE_SIGHAND) || !(kargs.flags & CLONE_VM))
+            return -22; /* -EINVAL */
+        if (kargs.exit_signal != 0 || (kargs.flags & CLONE_VFORK))
             return -22; /* -EINVAL: CLONE_THREAD requires exit_signal == 0 */
-        return sys_clone(kargs.flags, child_stack, (uintptr_t)kargs.parent_tid, (uintptr_t)kargs.child_tid,
-                         (uintptr_t)kargs.tls);
+    } else if ((kargs.flags & CLONE_SIGHAND) && !(kargs.flags & CLONE_VM)) {
+        return -22; /* -EINVAL */
     }
 
-    /* Fork-like clone3: exit_signal 0/SIGCHLD accepted, tids honored best-effort. */
-    if (kargs.flags & (CLONE_PARENT_SETTID | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | CLONE_SETTLS)) {
-        /* Thread-only flags without CLONE_THREAD are invalid on Linux. */
-        if (!(kargs.flags & CLONE_VM))
-            return -22; /* -EINVAL */
-        return sys_clone(kargs.flags, child_stack, (uintptr_t)kargs.parent_tid, (uintptr_t)kargs.child_tid,
-                         (uintptr_t)kargs.tls);
-    }
-    if (child_stack != 0 || kargs.tls != 0 || kargs.child_tid != 0 || kargs.parent_tid != 0)
-        return -22; /* -EINVAL: fork-like clone takes no stack/tls/tid */
-    (void)child_stack;
-    if (kargs.flags & CLONE_VFORK)
-        return sys_vfork();
-    return sys_fork();
+    return sys_clone(kargs.flags, child_stack, (uintptr_t)kargs.parent_tid, (uintptr_t)kargs.child_tid,
+                     (uintptr_t)kargs.tls);
 }
 
 #define RSEQ_FLAG_UNREGISTER (1U << 0)
@@ -2019,11 +2015,18 @@ static int64_t sys_rseq(uintptr_t rseq_addr, uint32_t rseq_len, int flags, uint3
     if (!curr || !proc)
         return -3; /* -ESRCH */
 
-    if (flags & RSEQ_FLAG_UNREGISTER) {
+    if (flags & ~RSEQ_FLAG_UNREGISTER)
+        return -22; /* -EINVAL: unknown flags */
+
+    if (flags == RSEQ_FLAG_UNREGISTER) {
         if (rseq_len != 0 && rseq_len != RSEQ_LEN)
             return -22; /* -EINVAL */
-        if (curr->rseq_ptr != 0 && rseq_addr != 0 && curr->rseq_ptr != rseq_addr)
-            return -22; /* -EINVAL: unregister must match registration */
+        if (curr->rseq_ptr != 0) {
+            if (rseq_addr != 0 && curr->rseq_ptr != rseq_addr)
+                return -22; /* -EINVAL: unregister must match registration */
+            if (sig != curr->rseq_sig)
+                return -22; /* -EINVAL: signature mismatch */
+        }
         curr->rseq_ptr = 0;
         curr->rseq_len = 0;
         curr->rseq_flags = 0;
@@ -2031,12 +2034,12 @@ static int64_t sys_rseq(uintptr_t rseq_addr, uint32_t rseq_len, int flags, uint3
         return 0;
     }
 
-    if (flags != 0)
-        return -22; /* -EINVAL: unknown flags */
     if (rseq_len != RSEQ_LEN)
         return -22; /* -EINVAL */
     if (rseq_addr == 0 || (rseq_addr & 31))
         return -22; /* -EINVAL: must be 32-byte aligned */
+    if (curr->rseq_ptr != 0)
+        return -16; /* -EBUSY: thread already registered an rseq area */
     if (rseq_addr > USER_ADDR_MAX || !vmm_user_range(rseq_addr, rseq_len))
         return -14; /* -EFAULT */
     if (!vmm_user_access(proc->pagemap, rseq_addr, rseq_len, true))
@@ -2081,12 +2084,15 @@ static int64_t sys_get_robust_list(pid_t pid, uintptr_t head_ptr, uintptr_t len_
     thread_t *curr = sched_get_current_thread();
     if (!proc || !curr)
         return -3; /* -ESRCH */
-    if (pid != 0 && pid != proc->pid && pid != curr->tid)
+    if (pid < 0)
+        return -3; /* -ESRCH */
+    thread_t *target = (pid == 0 || pid == curr->tid) ? curr : process_get_thread_by_tid(proc, pid);
+    if (!target || target->state == THREAD_ZOMBIE)
         return -3; /* -ESRCH */
     if (head_ptr == 0 || len_ptr == 0)
         return -14; /* -EFAULT */
-    uintptr_t head = curr->robust_head;
-    size_t len = curr->robust_head ? curr->robust_len : 0;
+    uintptr_t head = target->robust_head;
+    size_t len = target->robust_head ? target->robust_len : 0;
     if (!copy_to_user(head_ptr, &head, sizeof(head)))
         return -14; /* -EFAULT */
     if (!copy_to_user(len_ptr, &len, sizeof(len)))
@@ -2103,17 +2109,16 @@ static int64_t sys_seccomp(unsigned int operation, unsigned int flags, uintptr_t
     return -22; /* -EINVAL */
 }
 
-/* Core fork implementation. With vfork_suspend=true the parent blocks until
- * the child execs or exits (COW address space: a safe superset of strict
- * vfork sharing, documented in the vfork handler). */
-static int64_t do_fork(bool vfork_suspend) {
+/* Core fork implementation. Honors CLONE_VFORK (suspending parent until
+ * child execs/exits) as well as clone/clone3 child_stack, ptid, ctid, tls. */
+static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, uintptr_t ctid, uintptr_t tls) {
     process_t *parent = sched_get_current_process();
     if (!parent)
         return -1;
 
     process_t *child = process_create(parent->name);
     if (!child)
-        return -1;
+        return -12; /* -ENOMEM */
 
     child->ppid = parent->pid;
     child->pgid = parent->pgid;
@@ -2129,10 +2134,18 @@ static int64_t do_fork(bool vfork_suspend) {
     child->priority = parent->priority;
     child->umask = parent->umask;
     child->no_new_privs = parent->no_new_privs;
+    child->dumpable = parent->dumpable;
     child->ngroups = parent->ngroups;
     memcpy(child->groups, parent->groups, sizeof(child->groups));
-    memcpy(child->signal_handlers, parent->signal_handlers, sizeof(child->signal_handlers));
-    memcpy(child->sigactions, parent->sigactions, sizeof(child->sigactions));
+    if (flags & CLONE_CLEAR_SIGHAND) {
+        for (int i = 0; i < 32; i++) {
+            child->signal_handlers[i] = (parent->signal_handlers[i] == SIG_IGN) ? SIG_IGN : SIG_DFL;
+            memset(&child->sigactions[i], 0, sizeof(child->sigactions[i]));
+        }
+    } else {
+        memcpy(child->signal_handlers, parent->signal_handlers, sizeof(child->signal_handlers));
+        memcpy(child->sigactions, parent->sigactions, sizeof(child->sigactions));
+    }
     memcpy(child->rlimits, parent->rlimits, sizeof(child->rlimits));
     child->brk_start = parent->brk_start;
     child->brk_current = parent->brk_current;
@@ -2145,6 +2158,10 @@ static int64_t do_fork(bool vfork_suspend) {
         child->pagemap = vmm_clone_address_space(parent->pagemap);
         vmm_destroy_address_space(old_pagemap);
         if (!child->pagemap) {
+            process_destroy_unstarted(child);
+            return -12; /* -ENOMEM */
+        }
+        if (!memfd_fork_clone(parent, child)) {
             process_destroy_unstarted(child);
             return -12; /* -ENOMEM */
         }
@@ -2169,14 +2186,21 @@ static int64_t do_fork(bool vfork_suspend) {
 
     /* Allocate and initialize child thread */
     thread_t *parent_t = sched_get_current_thread();
-    if (!parent_t)
+    if (!parent_t) {
+        process_close_all_fds(child);
+        process_destroy_unstarted(child);
         return -1;
+    }
 
     thread_t *child_t = (thread_t *)kzalloc(sizeof(thread_t));
-    if (!child_t)
-        return -1;
+    if (!child_t) {
+        process_close_all_fds(child);
+        process_destroy_unstarted(child);
+        return -12; /* -ENOMEM */
+    }
 
-    child_t->tid = process_alloc_tid();
+    /* Main thread TID must equal process PID (tgid == tid on Linux). */
+    child_t->tid = child->pid;
     child_t->process = child;
     child_t->state = THREAD_READY;
     child_t->running_cpu = -1;
@@ -2184,17 +2208,18 @@ static int64_t do_fork(bool vfork_suspend) {
     list_init(&child_t->proc_node);
     list_init(&child_t->futex_node);
     child_t->user_entry = parent_t->user_entry;
-    child_t->user_stack = parent_t->user_stack;
-    child_t->fs_base = parent_t->fs_base;
-    /* Forked address space is COW-cloned, so user pointers stay valid. */
+    child_t->user_stack = child_stack ? child_stack : parent_t->user_stack;
+    child_t->fs_base = (flags & CLONE_SETTLS) ? tls : parent_t->fs_base;
+    /* Forked address space is COW-cloned so robust list remains valid, while
+     * rseq registration is cleared per Linux rseq_fork() semantics. */
     child_t->robust_head = parent_t->robust_head;
     child_t->robust_len = parent_t->robust_len;
-    child_t->rseq_ptr = parent_t->rseq_ptr;
-    child_t->rseq_len = parent_t->rseq_len;
-    child_t->rseq_flags = parent_t->rseq_flags;
-    child_t->rseq_sig = parent_t->rseq_sig;
+    child_t->rseq_ptr = 0;
+    child_t->rseq_len = 0;
+    child_t->rseq_flags = 0;
+    child_t->rseq_sig = 0;
     child_t->pdeathsig = 0;
-    child_t->clear_child_tid = 0;
+    child_t->clear_child_tid = (flags & CLONE_CHILD_CLEARTID) ? ctid : 0;
     /* Forked child (single thread) inherits the calling thread's mask. */
     child_t->blocked_signals = parent_t->blocked_signals;
     child_t->thread_pending = 0;
@@ -2205,18 +2230,39 @@ static int64_t do_fork(bool vfork_suspend) {
     uintptr_t stack_phys = pmm_alloc_pages(stack_pages);
     if (!stack_phys) {
         kfree(child_t);
-        return -1;
+        process_close_all_fds(child);
+        process_destroy_unstarted(child);
+        return -12; /* -ENOMEM */
+    }
+
+    int32_t tid32 = child_t->tid;
+    if ((flags & CLONE_CHILD_SETTID) && !copy_to_user_pagemap(child->pagemap, ctid, &tid32, sizeof(tid32))) {
+        pmm_free_pages(stack_phys, stack_pages);
+        kfree(child_t);
+        process_close_all_fds(child);
+        process_destroy_unstarted(child);
+        return -14; /* -EFAULT */
+    }
+    if ((flags & CLONE_PARENT_SETTID) && !copy_to_user(ptid, &tid32, sizeof(tid32))) {
+        pmm_free_pages(stack_phys, stack_pages);
+        kfree(child_t);
+        process_close_all_fds(child);
+        process_destroy_unstarted(child);
+        return -14; /* -EFAULT */
     }
 
     child_t->kernel_stack_bottom = (uintptr_t)PHYS_TO_VIRT(stack_phys);
     child_t->kernel_stack_top = child_t->kernel_stack_bottom + 16 * 1024;
 
-    /* Copy user context frame from parent's top of kernel stack */
+    /* Copy full 15-qword user context frame from parent's top of kernel stack */
     uint64_t *sp = (uint64_t *)child_t->kernel_stack_top;
-    uint64_t *parent_frame = (uint64_t *)(parent_t->kernel_stack_top - (9 * sizeof(uint64_t)));
+    uint64_t *parent_frame = (uint64_t *)(parent_t->kernel_stack_top - (15 * sizeof(uint64_t)));
 
-    sp -= 9;
-    memcpy(sp, parent_frame, 9 * sizeof(uint64_t));
+    sp -= 15;
+    memcpy(sp, parent_frame, 15 * sizeof(uint64_t));
+    if (child_stack) {
+        sp[14] = child_stack; /* User RSP */
+    }
 
     /* Return address for arch_switch_context `ret` */
     *(--sp) = (uint64_t)arch_syscall_return;
@@ -2237,6 +2283,7 @@ static int64_t do_fork(bool vfork_suspend) {
     sched_add_thread(child_t);
 
     pid_t child_pid = child->pid;
+    bool vfork_suspend = (flags & CLONE_VFORK) != 0;
     if (vfork_suspend) {
         /* Suspend the parent until the child releases via exec or exit.
          * Polling (not a foreign waitqueue) keeps the blocked parent's
@@ -2275,11 +2322,11 @@ static int64_t do_fork(bool vfork_suspend) {
 }
 
 static int64_t sys_fork(void) {
-    return do_fork(false);
+    return do_fork_flags(0, 0, 0, 0, 0);
 }
 
 static int64_t sys_vfork(void) {
-    return do_fork(true);
+    return do_fork_flags(CLONE_VFORK, 0, 0, 0, 0);
 }
 
 static int64_t sys_iopl(int level) {
@@ -2471,6 +2518,8 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
         exec_thread->clear_child_tid = 0;
     }
     vmm_switch_address_space(new_map);
+    memfd_process_exit(proc);
+    shm_process_exit(proc);
     vmm_destroy_address_space(old_map);
 
     /* A successful exec releases a vfork parent blocked in sys_vfork. */
@@ -2492,6 +2541,7 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
         proc->egid = file->gid;
         proc->sgid = file->gid;
     }
+    proc->dumpable = (proc->euid == proc->uid && proc->egid == proc->gid);
 
     /* Setup user stack with environment strings, argument strings, auxv, and pointer arrays */
     uintptr_t sp = elf_info.user_stack;
@@ -2801,6 +2851,9 @@ static int64_t sys_mprotect(void *addr, size_t len, int prot) {
         return -22;
     if (len == 0)
         return 0;
+    int mret = memfd_mprotect(proc, (uintptr_t)addr, ALIGN_UP(len, PAGE_SIZE), prot);
+    if (mret < 0)
+        return mret;
     return vmm_set_range_flags(proc->pagemap, (uintptr_t)addr, len, user_protection(prot)) ? 0 : -12;
 }
 
@@ -3310,6 +3363,9 @@ static void *sys_mmap(void *addr, size_t length, int prot, int flags, int fd, of
     if (!vmm_user_range(vaddr, span))
         return (void *)-12;
 
+    if (fixed)
+        memfd_munmap(proc, vaddr, span);
+
     if (node && node->ops->mmap) {
         void *out = NULL;
         int result = node->ops->mmap(node, (void *)vaddr, length, prot, flags, offset, &out);
@@ -3359,6 +3415,7 @@ static int sys_munmap(void *addr, size_t length) {
         !vmm_user_range((uintptr_t)addr, length))
         return -22;
     size_t span = ALIGN_UP(length, PAGE_SIZE);
+    memfd_munmap(proc, (uintptr_t)addr, span);
     for (size_t off = 0; off < span; off += PAGE_SIZE)
         vmm_release_user_page(proc->pagemap, (uintptr_t)addr + off);
     return 0;
@@ -3778,34 +3835,43 @@ static int64_t sys_shmctl_handler(int shmid, int cmd, struct shmid_ds *buf) {
     return shm_ctl(shmid, cmd, buf, proc);
 }
 
-static int64_t sys_memfd_create_handler(const char *name, unsigned int flags) {
-    (void)name;
-#define MFD_CLOEXEC 0x0001U
-#define MFD_ALLOW_SEALING 0x0002U
-#define MFD_HUGETLB 0x0004U
-#define MFD_NOEXEC_SEAL 0x0008U
-#define MFD_EXEC 0x0010U
-    if (flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_HUGETLB | MFD_NOEXEC_SEAL | MFD_EXEC))
-        return -22; /* -EINVAL: unknown MFD_* bits */
-    if (flags & MFD_HUGETLB)
-        return -22; /* -EINVAL: no hugetlb support */
-    /* MFD_NOEXEC_SEAL / MFD_EXEC only affect the implicit exec policy; the
-     * backing file is a regular tmpfs node, so accept and continue. */
-    char path[64];
-    static int memfd_id = 1;
+static int64_t sys_memfd_create_handler(uintptr_t uname, unsigned int flags) {
+    if (uname == 0)
+        return -14; /* -EFAULT */
+    char kname[250];
+    if (copy_string_from_user(kname, uname, sizeof(kname)) < 0)
+        return verify_user_read(uname, sizeof(kname)) ? -22 : -14; /* -EINVAL if >249B, else -EFAULT */
+
     process_t *proc = sched_get_current_process();
-    ksnprintf(path, sizeof(path), "/tmp/.memfd_%d_%d", proc ? proc->pid : 0, memfd_id++);
-    int fd = sys_open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0)
-        return fd;
-    if (proc && fd < MAX_FD && proc->fds[fd]) {
-        proc->fds[fd]->is_memfd = true;
-        proc->fds[fd]->memfd_allow_sealing = (flags & MFD_ALLOW_SEALING) != 0;
-        proc->fds[fd]->memfd_seals = (flags & MFD_NOEXEC_SEAL) ? 0 : 0;
-        if (flags & MFD_CLOEXEC)
-            proc->fd_cloexec[fd] = true;
+    if (!proc)
+        return -1;
+
+    vfs_node_t *node = NULL;
+    int rc = memfd_create_node(kname, flags, &node);
+    if (rc < 0)
+        return rc;
+
+    file_descriptor_t *fdesc = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
+    if (!fdesc) {
+        if (node->ops && node->ops->close)
+            node->ops->close(node);
+        return -12; /* -ENOMEM */
     }
-    return fd;
+    fdesc->node = node;
+    fdesc->offset = 0;
+    fdesc->flags = O_RDWR;
+    fdesc->refcount = 1;
+
+    for (int fd = 0; fd < MAX_FD; fd++) {
+        if (!proc->fds[fd]) {
+            proc->fds[fd] = fdesc;
+            proc->fd_cloexec[fd] = (flags & MFD_CLOEXEC) != 0;
+            return fd;
+        }
+    }
+
+    fd_release(fdesc);
+    return -24; /* -EMFILE */
 }
 
 static inline void check_fatal_signals(uint64_t sys_no) {
@@ -3892,7 +3958,7 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
     case SYS_shmdt:
         return sys_shmdt_handler((const void *)a1);
     case SYS_memfd_create:
-        return sys_memfd_create_handler((const char *)a1, (unsigned int)a2);
+        return sys_memfd_create_handler((uintptr_t)a1, (unsigned int)a2);
     case SYS_dup:
         return sys_dup((int)a1);
     case SYS_dup2:

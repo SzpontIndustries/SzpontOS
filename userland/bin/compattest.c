@@ -13,6 +13,8 @@
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <sys/socket.h>
+#include <sys/prctl.h>
 #include <sys/timerfd.h>
 #include <sys/signalfd.h>
 #include <sys/inotify.h>
@@ -27,20 +29,11 @@
 #ifndef MFD_HUGETLB
 #define MFD_HUGETLB 0x0004U
 #endif
+#ifndef F_SEAL_EXEC
+#define F_SEAL_EXEC 0x0020
+#endif
 
-#define PR_SET_PDEATHSIG 1
-#define PR_GET_PDEATHSIG 2
-#define PR_SET_DUMPABLE 3
-#define PR_GET_DUMPABLE 4
-#define PR_GET_SECCOMP 21
-#define PR_SET_SECCOMP 22
-#define PR_SET_NAME 15
-#define PR_GET_NAME 16
-#define PR_SET_NO_NEW_PRIVS 38
-#define PR_GET_NO_NEW_PRIVS 39
-#define MADV_WILLNEED 3
-#define MADV_DONTNEED 4
-#define MADV_FREE 8
+#define TASK_COMM_LEN 16
 
 #ifndef SYS_clone3
 #define SYS_clone3 435
@@ -87,6 +80,7 @@
 
 #define ENOSYS 38
 #define EINVAL 22
+#define EBUSY 16
 #define ESRCH 3
 #define EFAULT 14
 #define EPERM 1
@@ -95,6 +89,7 @@
 #define CLONE_FS 0x00000200
 #define CLONE_FILES 0x00000400
 #define CLONE_SIGHAND 0x00000800
+#define CLONE_VFORK 0x00002000
 #define CLONE_THREAD 0x00010000
 #define CLONE_SYSVSEM 0x00040000
 #define CLONE_SETTLS 0x00080000
@@ -143,6 +138,28 @@ __asm__(
 
 extern long clone3_raw_asm(struct clone3_args *args, size_t size);
 
+/* Exact mirror of glibc sysdeps/unix/sysv/linux/x86_64/clone3.S:
+ * func stays in %rdx and arg stays in %r8 across the kernel syscall. */
+__asm__(
+    ".text\n"
+    ".global clone3_glibc_asm\n"
+    "clone3_glibc_asm:\n"
+    "    mov %rcx, %r8\n"
+    "    mov $435, %eax\n"
+    "    syscall\n"
+    "    test %rax, %rax\n"
+    "    jz 1f\n"
+    "    ret\n"
+    "1:\n"
+    "    mov %r8, %rdi\n"
+    "    call *%rdx\n"
+    "    mov %rax, %rdi\n"
+    "    mov $60, %eax\n"
+    "    syscall\n"
+    "    hlt\n");
+
+extern long clone3_glibc_asm(struct clone3_args *args, size_t size, int (*fn)(void *), void *arg);
+
 struct rseq_test {
     uint32_t cpu_id_start;
     uint32_t cpu_id;
@@ -169,6 +186,39 @@ static void check(int ok, const char *what, int64_t got) {
 }
 
 static volatile int g_clone3_child_ran = 0;
+static volatile uint64_t g_clone3_glibc_magic = 0;
+static volatile int g_clone3_fork_tid = 0;
+
+static int clone3_glibc_child_fn(void *arg) {
+    g_clone3_glibc_magic = (uint64_t)(uintptr_t)arg;
+    return 0;
+}
+
+static int clone3_vfork_child_fn(void *arg) {
+    return (int)(intptr_t)arg;
+}
+
+/* Negative-offset robust list fixture matching glibc pthread_mutex_t layout:
+ * __lock sits BEFORE __list so futex_offset is negative (-24 on LP64). */
+static struct {
+    void *list;
+    long futex_offset;
+    void *list_op_pending;
+} g_neg_rhead;
+static struct {
+    int32_t futex;
+    int32_t pad1;
+    uint64_t pad2[2];
+    void *next;
+} g_neg_rmutex;
+
+static int raw_neg_robust_fn(void *arg) {
+    (void)arg;
+    if (syscall(SYS_set_robust_list, (int64_t)&g_neg_rhead, sizeof(g_neg_rhead)) != 0)
+        return 1;
+    g_neg_rmutex.futex = (int32_t)syscall(SYS_gettid);
+    return 0;
+}
 
 static volatile int g_mask_step = 0;
 static volatile int g_mask_worker_saw_usr1 = -1;
@@ -316,12 +366,69 @@ int main(int argc, char **argv) {
     check(r == -EINVAL, "prctl(PR_SET_PDEATHSIG, 65) is rejected", r);
     r = syscall(SYS_prctl, PR_SET_PDEATHSIG, 0, 0, 0, 0);
     check(r == 0, "prctl(PR_SET_PDEATHSIG) restored to 0", r);
+    r = syscall(SYS_prctl, PR_SET_DUMPABLE, 0, 0, 0, 0);
+    check(r == 0, "prctl(PR_SET_DUMPABLE, 0) accepted", r);
+    r = syscall(SYS_prctl, PR_GET_DUMPABLE, 0, 0, 0, 0);
+    check(r == 0, "prctl(PR_GET_DUMPABLE) returns 0 after clear", r);
     r = syscall(SYS_prctl, PR_SET_DUMPABLE, 1, 0, 0, 0);
     check(r == 0, "prctl(PR_SET_DUMPABLE, 1) accepted", r);
     r = syscall(SYS_prctl, PR_GET_DUMPABLE, 0, 0, 0, 0);
     check(r == 1, "prctl(PR_GET_DUMPABLE) returns 1", r);
     r = syscall(SYS_prctl, PR_SET_SECCOMP, 0, 0, 0, 0);
     check(r == -EINVAL, "prctl(PR_SET_SECCOMP) reports -EINVAL (no seccomp)", r);
+
+    /* PR_SET_PDEATHSIG notification when immediate parent dies. */
+    {
+        int pd_pipe[2];
+        int alive_pipe[2];
+        if (pipe(pd_pipe) == 0 && pipe(alive_pipe) == 0) {
+            pid_t mid = fork();
+            if (mid == 0) {
+                close(alive_pipe[0]);
+                pid_t grand = fork();
+                if (grand == 0) {
+                    close(pd_pipe[0]);
+                    prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+                    /* Wait briefly for mid to close alive_pipe[1] before signalling ready. */
+                    write(pd_pipe[1], "R", 1);
+                    close(pd_pipe[1]);
+                    for (;;) {
+                        struct timespec ts = {0, 20000000};
+                        nanosleep(&ts, NULL);
+                    }
+                    _exit(0);
+                }
+                close(alive_pipe[1]);
+                close(pd_pipe[0]);
+                close(pd_pipe[1]);
+                for (;;) {
+                    struct timespec ts = {0, 20000000};
+                    nanosleep(&ts, NULL);
+                }
+                _exit(0);
+            }
+            close(pd_pipe[1]);
+            close(alive_pipe[1]);
+            char ch = 0;
+            ssize_t rn = read(pd_pipe[0], &ch, 1);
+            close(pd_pipe[0]);
+            int killed_grand = 0;
+            if (mid > 0) {
+                /* Small yield so mid closes its copy of alive_pipe[1] cleanly. */
+                struct timespec ts = {0, 20000000};
+                nanosleep(&ts, NULL);
+                kill(mid, SIGKILL);
+                int mst = 0;
+                waitpid(mid, &mst, 0);
+                char eof_c = 0;
+                if (read(alive_pipe[0], &eof_c, 1) == 0)
+                    killed_grand = 1;
+            }
+            close(alive_pipe[0]);
+            check(rn == 1 && ch == 'R' && killed_grand == 1,
+                  "PR_SET_PDEATHSIG kills grandchild when immediate parent dies", killed_grand);
+        }
+    }
 
     /* seccomp(2): must be EINVAL, never ENOSYS, so Gecko detects absence. */
     r = syscall(SYS_seccomp, 0, 0, 0);
@@ -358,6 +465,20 @@ int main(int argc, char **argv) {
         check(r == 0, "rseq(register, len=32)", r);
         check(rs.cpu_id < 64 && rs.cpu_id_start < 64, "rseq publishes cpu_id", (int64_t)rs.cpu_id);
         printf("[COMPATTEST] INFO: rseq cpu_id=%u\n", rs.cpu_id);
+        r = syscall(SYS_rseq, (int64_t)&rs, sizeof(rs), 0, 0);
+        check(r == -EBUSY, "rseq rejects duplicate registration with -EBUSY", r);
+        {
+            static struct rseq_test rs_child __attribute__((aligned(32)));
+            pid_t rf = fork();
+            if (rf == 0) {
+                memset(&rs_child, 0xFF, sizeof(rs_child));
+                int64_t cr = syscall(SYS_rseq, (int64_t)&rs_child, sizeof(rs_child), 0, 0);
+                _exit((cr == 0 && rs_child.cpu_id < 64) ? 0 : 1);
+            }
+            int rst = -1;
+            waitpid(rf, &rst, 0);
+            check(rf > 0 && rst == 0, "rseq cleared in forked child so child can register", (int64_t)rst);
+        }
         r = syscall(SYS_rseq, (int64_t)&rs, 8, 0, 0);
         check(r == -EINVAL, "rseq rejects short len", r);
         r = syscall(SYS_rseq, (int64_t)&rs, sizeof(rs), 2, 0);
@@ -389,23 +510,45 @@ int main(int argc, char **argv) {
         check(r == -EINVAL, "clone3 rejects CLONE_THREAD with exit_signal", r);
     }
 
-    /* clone3(2) fork-like: new process, same stack discipline as fork(). */
+    /* clone3(2) fork-like: new process, same stack discipline as fork(),
+     * plus glibc fork() flags (CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID) and
+     * posix_spawn() flags (CLONE_VM|CLONE_VFORK with stack). */
     {
         struct clone3_args fa;
         memset(&fa, 0, sizeof(fa));
-        fa.flags = 0;
+        fa.flags = (uint64_t)(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID);
+        fa.child_tid = (uint64_t)(uintptr_t)&g_clone3_fork_tid;
         fa.exit_signal = 17; /* SIGCHLD */
+        g_clone3_fork_tid = 0;
         pid_t c3 = (pid_t)syscall(SYS_clone3, (int64_t)&fa, sizeof(fa));
         if (c3 == 0) {
-            _exit(42);
+            _exit((g_clone3_fork_tid == getpid()) ? 42 : 99);
         }
         int st3 = -1;
         waitpid(c3, &st3, 0);
-        /* Kernel encodes status Linux-style (exit_code << 8). */
-        check(c3 > 0 && ((st3 >> 8) & 0xFF) == 42, "clone3 fork-like creates a process", (int64_t)st3);
+        check(c3 > 0 && ((st3 >> 8) & 0xFF) == 42 && g_clone3_fork_tid == 0,
+              "clone3 fork-like handles CHILD_SETTID without CLONE_VM", (int64_t)st3);
+
+        size_t vsize = 32 * 1024;
+        void *vstack = mmap(NULL, vsize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (vstack != MAP_FAILED) {
+            struct clone3_args va;
+            memset(&va, 0, sizeof(va));
+            va.flags = (uint64_t)(CLONE_VM | CLONE_VFORK);
+            va.exit_signal = 17;
+            va.stack = (uint64_t)(uintptr_t)vstack;
+            va.stack_size = (uint64_t)(vsize & ~15ULL);
+            pid_t cv = (pid_t)clone3_glibc_asm(&va, sizeof(va), clone3_vfork_child_fn, (void *)(uintptr_t)55);
+            int vfst = -1;
+            waitpid(cv, &vfst, 0);
+            check(cv > 0 && ((vfst >> 8) & 0xFF) == 55, "clone3 CLONE_VM|CLONE_VFORK with stack succeeds",
+                  (int64_t)vfst);
+            munmap(vstack, vsize);
+        }
     }
 
-    /* clone3(2) thread-like: shares address space, reports tids. */
+    /* clone3(2) thread-like: shares address space, reports tids, and preserves
+     * glibc clone3.S (%rdx=fn, %r8=arg) across SYS_clone3 into child. */
     {
         size_t ssize = 64 * 1024;
         void *stack = mmap(NULL, ssize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -442,6 +585,34 @@ int main(int argc, char **argv) {
                 check(g_clone3_child_ran == 1, "clone3 child ran on its stack", g_clone3_child_ran);
             }
             munmap(stack, ssize);
+
+            void *gstack = mmap(NULL, ssize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (gstack != MAP_FAILED) {
+                memset(&ta, 0, sizeof(ta));
+                ptid = 0;
+                ctid = 0;
+                ta.flags = (uint64_t)(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                                      CLONE_SYSVSEM | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID);
+                ta.parent_tid = (uint64_t)(uintptr_t)&ptid;
+                ta.child_tid = (uint64_t)(uintptr_t)&ctid;
+                ta.exit_signal = 0;
+                ta.stack = (uint64_t)(uintptr_t)gstack;
+                ta.stack_size = (uint64_t)ssize;
+                g_clone3_glibc_magic = 0;
+                const uint64_t magic = 0x123456789ABCDEF0ULL;
+                long gtid = clone3_glibc_asm(&ta, sizeof(ta), clone3_glibc_child_fn, (void *)(uintptr_t)magic);
+                int gspins = 0;
+                while ((g_clone3_glibc_magic == 0) && gspins < 500000) {
+                    if ((gspins & 0xFF) == 0)
+                        sched_yield();
+                    else
+                        __asm__ volatile("pause");
+                    gspins++;
+                }
+                check(gtid > 0 && g_clone3_glibc_magic == magic,
+                      "clone3 preserves glibc %rdx/%r8 registers into child", (int64_t)gtid);
+                munmap(gstack, ssize);
+            }
         }
     }
 
@@ -465,29 +636,140 @@ int main(int argc, char **argv) {
         check(r == (int64_t)sizeof(mask) && (big[0] & 1) && tail_zero,
               "sched_getaffinity accepts len=128 and zero-fills tail", r);
     }
-
-    /* memfd_create with Firefox IPC flags + seals */
     {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        int sr = sched_getaffinity(0, sizeof(cpuset), &cpuset);
+        check(sr == 0 && CPU_ISSET(0, &cpuset) && CPU_COUNT(&cpuset) >= 1,
+              "libc sched_getaffinity + CPU_COUNT works", (int64_t)CPU_COUNT(&cpuset));
+    }
+
+    /* memfd_create with Firefox IPC flags + seals + cross-process MAP_SHARED */
+    {
+        int pfd = memfd_create("plain-seal", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        check(pfd >= 0 && fcntl(pfd, F_GET_SEALS) == 0, "memfd plain ALLOW_SEALING starts with 0 seals",
+              (int64_t)pfd);
+        if (pfd >= 0)
+            close(pfd);
+
         int fd = memfd_create("mozilla-ipc", MFD_CLOEXEC | MFD_ALLOW_SEALING | MFD_NOEXEC_SEAL);
         check(fd >= 0, "memfd_create(NOEXEC_SEAL|ALLOW_SEALING)", (int64_t)fd);
         if (fd >= 0) {
             r = fcntl(fd, F_GET_SEALS);
-            check(r == 0, "memfd seals initially empty", r);
-            r = fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW);
-            check(r == 0, "memfd F_ADD_SEALS(SHRINK|GROW)", r);
-            r = fcntl(fd, F_GET_SEALS);
-            check(r == (F_SEAL_SHRINK | F_SEAL_GROW), "memfd F_GET_SEALS returns mask", r);
+            check(r == F_SEAL_EXEC, "memfd NOEXEC_SEAL initializes F_SEAL_EXEC", r);
             const char *msg = "hello-ipc";
             ssize_t w = write(fd, msg, strlen(msg));
-            check(w == (ssize_t)strlen(msg), "memfd write", (int64_t)w);
+            check(w == (ssize_t)strlen(msg), "memfd write before SEAL_WRITE", (int64_t)w);
             off_t off = lseek(fd, 0, SEEK_SET);
             check(off == 0, "memfd lseek(0)", (int64_t)off);
             char buf[32];
             memset(buf, 0, sizeof(buf));
             ssize_t n = read(fd, buf, sizeof(buf) - 1);
             check(n == (ssize_t)strlen(msg) && strcmp(buf, msg) == 0, "memfd read back", (int64_t)n);
+            check(ftruncate(fd, 64) == 0, "memfd ftruncate(64) before seals", 0);
+            r = fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW);
+            check(r == 0, "memfd F_ADD_SEALS(SHRINK|GROW)", r);
+            r = fcntl(fd, F_GET_SEALS);
+            check(r == (F_SEAL_EXEC | F_SEAL_SHRINK | F_SEAL_GROW), "memfd F_GET_SEALS returns mask", r);
+            /* SHRINK and GROW seals are active: ftruncate and past-EOF write fail. */
+            check(ftruncate(fd, 4) == -1 && errno == EPERM, "memfd F_SEAL_SHRINK blocks shrink", (int64_t)errno);
+            check(ftruncate(fd, 8192) == -1 && errno == EPERM, "memfd F_SEAL_GROW blocks grow", (int64_t)errno);
+            check(lseek(fd, 9, SEEK_SET) == 9 && write(fd, "!", 1) == 1,
+                  "memfd in-bounds write works with F_SEAL_GROW", 0);
+            check(lseek(fd, 64, SEEK_SET) == 64 && write(fd, "x", 1) == -1 && errno == EPERM,
+                  "memfd F_SEAL_GROW blocks write past EOF", (int64_t)errno);
+            /* SEAL_EXEC forbids PROT_EXEC mmap. */
+            void *ex = mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, fd, 0);
+            check(ex == MAP_FAILED && errno == EPERM, "memfd F_SEAL_EXEC blocks PROT_EXEC mmap", (int64_t)errno);
+            /* SEAL_WRITE fails with EBUSY while a writable MAP_SHARED mapping exists. */
+            void *sm = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            check(sm != MAP_FAILED, "memfd mmap MAP_SHARED writable", (int64_t)(intptr_t)sm);
+            if (sm != MAP_FAILED) {
+                r = fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE);
+                check(r == -1 && errno == EBUSY, "memfd F_SEAL_WRITE rejects active writable mapping", (int64_t)errno);
+                /* MADV_DONTNEED must preserve shared memfd data. */
+                ((char *)sm)[64] = 'Z';
+                check(syscall(SYS_madvise, (int64_t)sm, 4096, MADV_DONTNEED) == 0 && ((char *)sm)[64] == 'Z',
+                      "madvise(MADV_DONTNEED) leaves shared memfd page intact", (int64_t)((char *)sm)[64]);
+                munmap(sm, 4096);
+            }
+            r = fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE);
+            check(r == 0, "memfd F_SEAL_WRITE succeeds after munmap", r);
+            check(write(fd, "x", 1) == -1 && errno == EPERM, "memfd F_SEAL_WRITE blocks write()", (int64_t)errno);
             close(fd);
         }
+
+        /* Cross-process shared memfd over SCM_RIGHTS + MSG_CMSG_CLOEXEC + fork() */
+        int mfd = memfd_create("ipc-shm", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        int sv[2] = {-1, -1};
+        check(mfd >= 0 && ftruncate(mfd, 4096) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0,
+              "memfd + socketpair setup for IPC shmem", (int64_t)mfd);
+        if (mfd >= 0 && sv[0] >= 0) {
+            volatile char *pmap = (volatile char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+            check(pmap != MAP_FAILED, "parent maps memfd MAP_SHARED", (int64_t)(intptr_t)pmap);
+            if (pmap != MAP_FAILED) {
+                strcpy((char *)pmap, "PARENT");
+                pid_t ch = fork();
+                if (ch == 0) {
+                    close(sv[0]);
+                    close(mfd);
+                    char cbuf[CMSG_SPACE(sizeof(int))];
+                    memset(cbuf, 0, sizeof(cbuf));
+                    char byte = 0;
+                    struct iovec riov = {.iov_base = &byte, .iov_len = 1};
+                    struct msghdr rmsg;
+                    memset(&rmsg, 0, sizeof(rmsg));
+                    rmsg.msg_iov = &riov;
+                    rmsg.msg_iovlen = 1;
+                    rmsg.msg_control = cbuf;
+                    rmsg.msg_controllen = sizeof(cbuf);
+                    ssize_t rr = recvmsg(sv[1], &rmsg, MSG_CMSG_CLOEXEC);
+                    struct cmsghdr *rcm = CMSG_FIRSTHDR(&rmsg);
+                    int rfd = (rr == 1 && rcm && rcm->cmsg_type == SCM_RIGHTS) ? *(int *)CMSG_DATA(rcm) : -1;
+                    int clo = (rfd >= 0) ? fcntl(rfd, F_GETFD) : -1;
+                    volatile char *cmap =
+                        (rfd >= 0) ? (volatile char *)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0)
+                                   : MAP_FAILED;
+                    int ok = (clo & FD_CLOEXEC) != 0 && strcmp((const char *)pmap, "PARENT") == 0 &&
+                             cmap != MAP_FAILED && strcmp((const char *)cmap, "PARENT") == 0;
+                    if (cmap != MAP_FAILED) {
+                        strcpy((char *)cmap + 16, "CHILD-SCM");
+                        munmap((void *)cmap, 4096);
+                    }
+                    strcpy((char *)pmap + 32, "CHILD-FORK");
+                    if (rfd >= 0)
+                        close(rfd);
+                    close(sv[1]);
+                    _exit(ok ? 0 : 1);
+                }
+                close(sv[1]);
+                char sbuf[CMSG_SPACE(sizeof(int))];
+                memset(sbuf, 0, sizeof(sbuf));
+                char byte = 'F';
+                struct iovec siov = {.iov_base = &byte, .iov_len = 1};
+                struct msghdr smsg;
+                memset(&smsg, 0, sizeof(smsg));
+                smsg.msg_iov = &siov;
+                smsg.msg_iovlen = 1;
+                smsg.msg_control = sbuf;
+                smsg.msg_controllen = sizeof(sbuf);
+                struct cmsghdr *scm = CMSG_FIRSTHDR(&smsg);
+                scm->cmsg_level = SOL_SOCKET;
+                scm->cmsg_type = SCM_RIGHTS;
+                scm->cmsg_len = CMSG_LEN(sizeof(int));
+                *(int *)CMSG_DATA(scm) = mfd;
+                sendmsg(sv[0], &smsg, 0);
+                int cst = -1;
+                waitpid(ch, &cst, 0);
+                check(ch > 0 && cst == 0 && strcmp((const char *)pmap + 16, "CHILD-SCM") == 0 &&
+                          strcmp((const char *)pmap + 32, "CHILD-FORK") == 0,
+                      "memfd MAP_SHARED shares writes across SCM_RIGHTS + MSG_CMSG_CLOEXEC + fork()", (int64_t)cst);
+                munmap((void *)pmap, 4096);
+            }
+            close(sv[0]);
+            close(mfd);
+        }
+
         int fd2 = memfd_create("no-seal", MFD_CLOEXEC);
         check(fd2 >= 0, "memfd_create without ALLOW_SEALING", (int64_t)fd2);
         if (fd2 >= 0) {
@@ -521,6 +803,7 @@ int main(int argc, char **argv) {
             }
         }
         check(r == 0 && all_zero, "madvise(MADV_DONTNEED) zeroes anonymous page", r);
+        check(madvise(page, 4096, MADV_COLD) == 0, "libc madvise(MADV_COLD) wrapper succeeds", 0);
         r = syscall(SYS_madvise, (int64_t)page + 1, 4096, MADV_WILLNEED);
         check(r == -EINVAL, "madvise rejects unaligned addresses", r);
         munmap(page, 4096);
@@ -629,6 +912,44 @@ int main(int argc, char **argv) {
                 }
             }
             munmap(rstack, rssize);
+        }
+
+        /* Negative futex_offset (-24) + ROBUST_PI_FLAG (bit 0) mirroring glibc pthread_mutex_t. */
+        memset(&g_neg_rhead, 0, sizeof(g_neg_rhead));
+        memset(&g_neg_rmutex, 0, sizeof(g_neg_rmutex));
+        g_neg_rhead.list = (void *)((uintptr_t)&g_neg_rmutex.next | 1ULL);
+        g_neg_rhead.futex_offset = (long)((uintptr_t)&g_neg_rmutex.futex - (uintptr_t)&g_neg_rmutex.next);
+        g_neg_rhead.list_op_pending = NULL;
+        g_neg_rmutex.next = &g_neg_rhead;
+        g_neg_rmutex.futex = 0;
+        void *nstack = mmap(NULL, 32 * 1024, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (nstack != MAP_FAILED) {
+            struct clone3_args nra;
+            memset(&nra, 0, sizeof(nra));
+            nra.flags = (uint64_t)(CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM);
+            nra.stack = (uint64_t)(uintptr_t)nstack;
+            nra.stack_size = 32 * 1024;
+            long ntid = clone3_glibc_asm(&nra, sizeof(nra), raw_neg_robust_fn, NULL);
+            if (ntid > 0) {
+                int nspins = 0;
+                while ((g_neg_rmutex.futex == 0) && nspins < 500000) {
+                    if ((nspins & 0xFF) == 0)
+                        sched_yield();
+                    else
+                        __asm__ volatile("pause");
+                    nspins++;
+                }
+                int32_t exp = g_neg_rmutex.futex;
+                if (exp != 0 && !(exp & 0x40000000)) {
+                    struct timespec to = {5, 0};
+                    syscall(SYS_futex, (int64_t)&g_neg_rmutex.futex, 0, (int64_t)exp, (int64_t)&to);
+                }
+                int32_t ngot = g_neg_rmutex.futex;
+                check(g_neg_rhead.futex_offset < 0 && (ngot & 0x40000000) &&
+                          ((ngot & 0x3FFFFFFF) == (exp & 0x3FFFFFFF)),
+                      "negative futex_offset (-24) robust death marks OWNER_DIED", (int64_t)ngot);
+            }
+            munmap(nstack, 32 * 1024);
         }
     }
 
@@ -767,7 +1088,8 @@ int main(int argc, char **argv) {
      * Runs last: pending bits intentionally remain set until process exit. */
     {
         long mytid = syscall(SYS_gettid);
-        check(mytid > 0, "gettid works", mytid);
+        check(mytid > 0 && mytid == getpid(), "main thread gettid() == getpid()", mytid);
+        check(pthread_kill(pthread_self(), 0) == 0, "pthread_kill(pthread_self(), 0) succeeds", 0);
         r = syscall(SYS_tgkill, (int64_t)getpid(), (int64_t)999999, 0);
         check(r == -ESRCH, "tgkill rejects unknown tid", r);
         r = syscall(SYS_tgkill, (int64_t)getpid(), mytid, 0);

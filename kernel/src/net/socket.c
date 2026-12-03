@@ -1521,8 +1521,34 @@ int sys_socketpair(int domain, int type, int protocol, int sv[2]) {
     return 0;
 }
 
+#define UNIX_MAX_IOMSGS 32
+#define MSG_CTRUNC_K 0x08
+#define MSG_CMSG_CLOEXEC_K 0x40000000
+
+static bool sock_copy_from_user(void *dst, const void *src, size_t len) {
+    if ((uintptr_t)src > USER_ADDR_MAX) {
+        memcpy(dst, src, len);
+        return true;
+    }
+    return copy_from_user(dst, (uintptr_t)src, len);
+}
+
+static bool sock_copy_to_user(void *dst, const void *src, size_t len) {
+    if ((uintptr_t)dst > USER_ADDR_MAX) {
+        memcpy(dst, src, len);
+        return true;
+    }
+    return copy_to_user((uintptr_t)dst, src, len);
+}
+
 ssize_t sys_sendmsg(int fd, const struct msghdr *msg, int flags) {
-    if (!msg || (msg->msg_iovlen > 0 && !msg->msg_iov))
+    if (!msg)
+        return -14; /* -EFAULT */
+
+    struct msghdr kmsg;
+    if (!sock_copy_from_user(&kmsg, msg, sizeof(kmsg)))
+        return -14; /* -EFAULT */
+    if ((kmsg.msg_iovlen > 0 && !kmsg.msg_iov) || kmsg.msg_iovlen > UNIX_MAX_IOMSGS)
         return -22; /* EINVAL */
 
     socket_t *sock = get_socket_from_fd(fd);
@@ -1533,17 +1559,35 @@ ssize_t sys_sendmsg(int fd, const struct msghdr *msg, int flags) {
     if (!proc)
         return -1;
 
+    struct iovec kiov[UNIX_MAX_IOMSGS];
+    if (kmsg.msg_iovlen > 0 && !sock_copy_from_user(kiov, kmsg.msg_iov, kmsg.msg_iovlen * sizeof(struct iovec)))
+        return -14; /* -EFAULT */
+
     /* Handle SCM_RIGHTS file descriptor passing for AF_UNIX */
-    if (sock->domain == AF_UNIX && sock->peer && msg->msg_control && msg->msg_controllen >= sizeof(struct cmsghdr)) {
-        struct cmsghdr *cmsg = (struct cmsghdr *)msg->msg_control;
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            size_t data_len = (cmsg->cmsg_len > sizeof(struct cmsghdr)) ? (cmsg->cmsg_len - sizeof(struct cmsghdr)) : 0;
+    if (sock->domain == AF_UNIX && sock->peer && kmsg.msg_control && kmsg.msg_controllen >= sizeof(struct cmsghdr)) {
+        struct cmsghdr kcmsg;
+        if (!sock_copy_from_user(&kcmsg, kmsg.msg_control, sizeof(kcmsg)))
+            return -14; /* -EFAULT */
+        if (kcmsg.cmsg_level == SOL_SOCKET && kcmsg.cmsg_type == SCM_RIGHTS) {
+            size_t hdr_sz = CMSG_ALIGN(sizeof(struct cmsghdr));
+            size_t avail = kmsg.msg_controllen > hdr_sz ? kmsg.msg_controllen - hdr_sz : 0;
+            size_t data_len = (kcmsg.cmsg_len > hdr_sz) ? (kcmsg.cmsg_len - hdr_sz) : 0;
+            if (data_len > avail)
+                data_len = avail;
             size_t num_fds = data_len / sizeof(int);
-            const int *fds = (const int *)CMSG_DATA(cmsg);
+            if (num_fds > UNIX_MAX_PASSED_FDS)
+                num_fds = UNIX_MAX_PASSED_FDS;
+
+            int pass_fds[UNIX_MAX_PASSED_FDS];
+            if (num_fds > 0) {
+                const void *u_fds = (const uint8_t *)kmsg.msg_control + hdr_sz;
+                if (!sock_copy_from_user(pass_fds, u_fds, num_fds * sizeof(int)))
+                    return -14; /* -EFAULT */
+            }
 
             spinlock_acquire(&sock->peer->lock);
             for (size_t i = 0; i < num_fds && sock->peer->passed_fd_count < UNIX_MAX_PASSED_FDS; i++) {
-                int send_fd = fds[i];
+                int send_fd = pass_fds[i];
                 if (send_fd >= 0 && send_fd < MAX_FD && proc->fds[send_fd]) {
                     file_descriptor_t *src_f = proc->fds[send_fd];
                     src_f->refcount++;
@@ -1556,12 +1600,12 @@ ssize_t sys_sendmsg(int fd, const struct msghdr *msg, int flags) {
 
     /* Send data chunks from msg_iov */
     ssize_t total_sent = 0;
-    for (size_t i = 0; i < msg->msg_iovlen; i++) {
-        void *base = msg->msg_iov[i].iov_base;
-        size_t len = msg->msg_iov[i].iov_len;
+    for (size_t i = 0; i < kmsg.msg_iovlen; i++) {
+        void *base = kiov[i].iov_base;
+        size_t len = kiov[i].iov_len;
         if (len == 0)
             continue;
-        ssize_t ret = sys_sendto(fd, base, len, flags, (const struct sockaddr *)msg->msg_name, msg->msg_namelen);
+        ssize_t ret = sys_sendto(fd, base, len, flags, (const struct sockaddr *)kmsg.msg_name, kmsg.msg_namelen);
         if (ret < 0) {
             return (total_sent > 0) ? total_sent : ret;
         }
@@ -1572,7 +1616,13 @@ ssize_t sys_sendmsg(int fd, const struct msghdr *msg, int flags) {
 }
 
 ssize_t sys_recvmsg(int fd, struct msghdr *msg, int flags) {
-    if (!msg || (msg->msg_iovlen > 0 && !msg->msg_iov))
+    if (!msg)
+        return -14; /* -EFAULT */
+
+    struct msghdr kmsg;
+    if (!sock_copy_from_user(&kmsg, msg, sizeof(kmsg)))
+        return -14; /* -EFAULT */
+    if ((kmsg.msg_iovlen > 0 && !kmsg.msg_iov) || kmsg.msg_iovlen > UNIX_MAX_IOMSGS)
         return -22; /* EINVAL */
 
     socket_t *sock = get_socket_from_fd(fd);
@@ -1583,14 +1633,20 @@ ssize_t sys_recvmsg(int fd, struct msghdr *msg, int flags) {
     if (!proc)
         return -1;
 
+    struct iovec kiov[UNIX_MAX_IOMSGS];
+    if (kmsg.msg_iovlen > 0 && !sock_copy_from_user(kiov, kmsg.msg_iov, kmsg.msg_iovlen * sizeof(struct iovec)))
+        return -14; /* -EFAULT */
+
+    kmsg.msg_flags = 0;
+
     /* Receive data chunks into msg_iov */
     ssize_t total_recv = 0;
-    for (size_t i = 0; i < msg->msg_iovlen; i++) {
-        void *base = msg->msg_iov[i].iov_base;
-        size_t len = msg->msg_iov[i].iov_len;
+    for (size_t i = 0; i < kmsg.msg_iovlen; i++) {
+        void *base = kiov[i].iov_base;
+        size_t len = kiov[i].iov_len;
         if (len == 0)
             continue;
-        ssize_t ret = sys_recvfrom(fd, base, len, flags, (struct sockaddr *)msg->msg_name, &msg->msg_namelen);
+        ssize_t ret = sys_recvfrom(fd, base, len, flags, (struct sockaddr *)kmsg.msg_name, &kmsg.msg_namelen);
         if (ret < 0) {
             return (total_recv > 0) ? total_recv : ret;
         }
@@ -1598,20 +1654,28 @@ ssize_t sys_recvmsg(int fd, struct msghdr *msg, int flags) {
     }
 
     /* Deliver passed file descriptors if SCM_RIGHTS was queued */
-    if (sock->domain == AF_UNIX && msg->msg_control && msg->msg_controllen >= sizeof(struct cmsghdr)) {
+    if (sock->domain == AF_UNIX && kmsg.msg_control && kmsg.msg_controllen >= sizeof(struct cmsghdr)) {
+        size_t hdr_sz = CMSG_ALIGN(sizeof(struct cmsghdr));
+        size_t max_fds = (kmsg.msg_controllen - hdr_sz) / sizeof(int);
+        if (max_fds > UNIX_MAX_PASSED_FDS)
+            max_fds = UNIX_MAX_PASSED_FDS;
+
+        int out_fds[UNIX_MAX_PASSED_FDS];
+        size_t installed = 0;
+        bool truncated = false;
+
         spinlock_acquire(&sock->lock);
         if (sock->passed_fd_count > 0) {
-            struct cmsghdr *cmsg = (struct cmsghdr *)msg->msg_control;
-            cmsg->cmsg_level = SOL_SOCKET;
-            cmsg->cmsg_type = SCM_RIGHTS;
-
-            int *out_fds = (int *)CMSG_DATA(cmsg);
-            size_t installed = 0;
             for (size_t i = 0; i < sock->passed_fd_count; i++) {
                 file_descriptor_t *fdesc = sock->passed_fds[i];
                 sock->passed_fds[i] = NULL;
                 if (!fdesc)
                     continue;
+                if (installed >= max_fds) {
+                    fd_release(fdesc);
+                    truncated = true;
+                    continue;
+                }
 
                 int free_slot = -1;
                 for (int slot = 0; slot < MAX_FD; slot++) {
@@ -1622,19 +1686,37 @@ ssize_t sys_recvmsg(int fd, struct msghdr *msg, int flags) {
                 }
                 if (free_slot != -1) {
                     proc->fds[free_slot] = fdesc;
+                    proc->fd_cloexec[free_slot] = (flags & MSG_CMSG_CLOEXEC_K) != 0;
                     out_fds[installed++] = free_slot;
                 } else {
                     fd_release(fdesc);
+                    truncated = true;
                 }
             }
             sock->passed_fd_count = 0;
-            cmsg->cmsg_len = (size_t)CMSG_LEN(sizeof(int) * installed);
-            msg->msg_controllen = (size_t)CMSG_SPACE(sizeof(int) * installed);
+            if (truncated)
+                kmsg.msg_flags |= MSG_CTRUNC_K;
+
+            struct cmsghdr kcmsg;
+            kcmsg.cmsg_len = (size_t)CMSG_LEN(sizeof(int) * installed);
+            kcmsg.cmsg_level = SOL_SOCKET;
+            kcmsg.cmsg_type = SCM_RIGHTS;
+            kmsg.msg_controllen = (size_t)CMSG_SPACE(sizeof(int) * installed);
+            spinlock_release(&sock->lock);
+
+            if (!sock_copy_to_user(kmsg.msg_control, &kcmsg, sizeof(kcmsg)) ||
+                (installed > 0 &&
+                 !sock_copy_to_user((uint8_t *)kmsg.msg_control + hdr_sz, out_fds, installed * sizeof(int)))) {
+                return -14; /* -EFAULT */
+            }
         } else {
-            msg->msg_controllen = 0;
+            kmsg.msg_controllen = 0;
+            spinlock_release(&sock->lock);
         }
-        spinlock_release(&sock->lock);
     }
+
+    if (!sock_copy_to_user(msg, &kmsg, sizeof(kmsg)))
+        return -14; /* -EFAULT */
 
     return total_recv;
 }

@@ -455,6 +455,26 @@ done:
     return ok;
 }
 
+bool vmm_is_user_page_borrowed(pagemap_t *map, uintptr_t virt) {
+    if (!map || !map->pml4_virt || !vmm_user_range(virt, PAGE_SIZE))
+        return false;
+    spinlock_acquire(&g_vmm_lock);
+    uint64_t *entry = user_leaf(map, virt);
+    bool borrowed = entry && (*entry & VMM_FLAG_PRESENT) && (*entry & VMM_FLAG_BORROWED);
+    spinlock_release(&g_vmm_lock);
+    return borrowed;
+}
+
+uint64_t vmm_user_page_flags(pagemap_t *map, uintptr_t virt) {
+    if (!map || !map->pml4_virt || !vmm_user_range(virt, PAGE_SIZE))
+        return 0;
+    spinlock_acquire(&g_vmm_lock);
+    uint64_t *entry = user_leaf(map, virt);
+    uint64_t flags = (entry && (*entry & VMM_FLAG_PRESENT)) ? (*entry & ~PHYS_ADDR_MASK) : 0;
+    spinlock_release(&g_vmm_lock);
+    return flags;
+}
+
 bool vmm_release_user_page(pagemap_t *map, uintptr_t virt) {
     if (!map || map == &g_kernel_pagemap || !vmm_user_range(virt, PAGE_SIZE))
         return false;

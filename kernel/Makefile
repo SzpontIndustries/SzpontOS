@@ -25,6 +25,7 @@ KERNEL_C_SRCS := \
     $(ROOT_DIR)/kernel/src/fs/inotify.c \
     $(ROOT_DIR)/kernel/src/fs/timerfd.c \
     $(ROOT_DIR)/kernel/src/fs/signalfd.c \
+    $(ROOT_DIR)/kernel/src/fs/memfd.c \
     $(ROOT_DIR)/kernel/src/fs/sysfs.c \
     $(ROOT_DIR)/kernel/src/sched/process.c \
     $(ROOT_DIR)/kernel/src/sched/futex.c \

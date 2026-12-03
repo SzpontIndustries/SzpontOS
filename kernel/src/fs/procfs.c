@@ -355,6 +355,11 @@ static size_t procfs_gen_proc_status(process_t *proc, char *buf, size_t max_len)
         vmsize_kb = 0;
     }
 
+    tid_t tids[128];
+    size_t nthreads = process_get_tid_list(proc, tids, 128);
+    if (nthreads == 0)
+        nthreads = 1;
+
     return ksnprintf(buf, max_len,
                      "Name:\t%s\n"
                      "Umask:\t0022\n"
@@ -366,13 +371,13 @@ static size_t procfs_gen_proc_status(process_t *proc, char *buf, size_t max_len)
                      "Gid:\t%d\t%d\t%d\t%d\n"
                      "FDSize:\t%d\n"
                      "Groups:\t%d\n"
-                     "Threads:\t1\n"
+                     "Threads:\t%zu\n"
                      "VmPeak:\t    %zu kB\n"
                      "VmSize:\t    %zu kB\n"
                      "VmRSS:\t      %zu kB\n",
                      proc->name, state_str, proc->pid, proc->pid, proc->ppid, proc->uid, proc->euid, proc->uid,
                      proc->euid, proc->gid, proc->egid, proc->gid, proc->egid, MAX_FD, proc->gid,
-                     vmsize_kb, vmsize_kb, rss_kb);
+                     nthreads, vmsize_kb, vmsize_kb, rss_kb);
 }
 
 static size_t procfs_gen_proc_cmdline(process_t *proc, char *buf, size_t max_len) {

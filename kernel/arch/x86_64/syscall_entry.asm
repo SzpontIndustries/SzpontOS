@@ -18,19 +18,26 @@ syscall_entry:
     ; Switch to current thread's kernel stack (cpu_t.kernel_stack at gs:16)
     mov rsp, [gs:16]
 
-    ; Push user execution context onto the KERNEL stack
-    push qword [gs:24] ; [rsp + 64]: User RSP
-    push r11           ; [rsp + 56]: User RFLAGS
-    push rcx           ; [rsp + 48]: User RIP
-    push rbp           ; [rsp + 40]
-    push rbx           ; [rsp + 32]
-    push r12           ; [rsp + 24]
-    push r13           ; [rsp + 16]
-    push r14           ; [rsp + 8]
-    push r15           ; [rsp + 0]
+    ; Push user execution context onto the KERNEL stack (15 qwords = 120 bytes)
+    ; Keep User RSP at [kstack - 8] and User RFLAGS (r11) at [kstack - 16] for sys_iopl/sys_ioperm.
+    push qword [gs:24] ; [rsp + 112]: User RSP
+    push r11           ; [rsp + 104]: User RFLAGS
+    push rcx           ; [rsp + 96]:  User RIP
+    push rbp           ; [rsp + 88]
+    push rbx           ; [rsp + 80]
+    push r12           ; [rsp + 72]
+    push r13           ; [rsp + 64]
+    push r14           ; [rsp + 56]
+    push r15           ; [rsp + 48]
+    push r10           ; [rsp + 40]
+    push r9            ; [rsp + 32]
+    push r8            ; [rsp + 24]
+    push rdx           ; [rsp + 16]
+    push rsi           ; [rsp + 8]
+    push rdi           ; [rsp + 0]
 
     ; Push 7th argument `a6` (passed in R9 by userland) onto the stack.
-    ; 9 registers (72B) + 8B (a6) = 80B -> perfectly aligns RSP to 16 bytes before call!
+    ; 15 registers (120B) + 8B (a6) = 128B -> perfectly aligns RSP to 16 bytes before call!
     push r9
 
     ; Map userland syscall registers to System V AMD64 C ABI:
@@ -51,6 +58,12 @@ syscall_entry:
     ; Return value from dispatcher is in RAX
 
     ; Restore user state from kernel stack
+    pop rdi
+    pop rsi
+    pop rdx
+    pop r8
+    pop r9
+    pop r10
     pop r15
     pop r14
     pop r13
@@ -68,7 +81,13 @@ syscall_entry:
     o64 sysret
 
 arch_syscall_return:
-    ; Child thread return from fork():
+    ; Child thread return from fork()/clone()/clone3():
+    pop rdi
+    pop rsi
+    pop rdx
+    pop r8
+    pop r9
+    pop r10
     pop r15
     pop r14
     pop r13
@@ -79,7 +98,7 @@ arch_syscall_return:
     pop r11             ; User RFLAGS
     pop rsp             ; User RSP
 
-    ; In child process, fork() returns 0 in RAX
+    ; In child process/thread, fork/clone returns 0 in RAX
     xor rax, rax
 
     ; Restore user GS

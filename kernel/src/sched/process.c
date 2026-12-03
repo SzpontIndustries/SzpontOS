@@ -9,6 +9,7 @@
 #include <fs/vfs.h>
 #include <fs/pipe.h>
 #include <fs/signalfd.h>
+#include <fs/memfd.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
 #include <kernel/spinlock.h>
@@ -17,8 +18,7 @@
 
 #define KERNEL_STACK_SIZE (16 * 1024)
 
-static pid_t g_next_pid = 0;
-static tid_t g_next_tid = 0;
+static pid_t g_next_id = 0;
 static list_node_t g_process_list = LIST_HEAD_INIT(g_process_list);
 static spinlock_t g_process_lock = SPINLOCK_INIT;
 static process_t *g_foreground_proc = NULL;
@@ -29,8 +29,7 @@ void process_init(void) {
     spinlock_init(&g_process_lock);
     list_init(&g_process_list);
     g_foreground_proc = NULL;
-    g_next_pid = 0;
-    g_next_tid = 0;
+    g_next_id = 0;
 }
 
 process_t *process_get_foreground(void) {
@@ -109,7 +108,7 @@ process_t *process_create(const char *name) {
         spinlock_release(&g_process_lock);
         return NULL;
     }
-    proc->pid = g_next_pid++;
+    proc->pid = process_alloc_tid();
     proc->ppid = 0;
     proc->pgid = proc->pid;
     proc->sid = proc->pid;
@@ -134,6 +133,7 @@ process_t *process_create(const char *name) {
     proc->mmap_current = 0x0000600000000000ULL;
     strcpy(proc->cwd, "/");
     proc->umask = 0022;
+    proc->dumpable = true;
     proc->alarm_ticks = 0;
     proc->cpu_time_ns = 0;
     wait_queue_init(&proc->wait_child);
@@ -202,6 +202,7 @@ void process_destroy_unstarted(process_t *proc) {
         }
     }
 
+    memfd_process_exit(proc);
     if (proc->pagemap) {
         vmm_destroy_address_space(proc->pagemap);
     }
@@ -210,7 +211,7 @@ void process_destroy_unstarted(process_t *proc) {
 }
 
 tid_t process_alloc_tid(void) {
-    return __atomic_fetch_add(&g_next_tid, 1, __ATOMIC_RELAXED);
+    return __atomic_fetch_add(&g_next_id, 1, __ATOMIC_RELAXED);
 }
 
 bool process_attach_thread(process_t *proc, thread_t *t) {
@@ -243,7 +244,6 @@ thread_t *thread_create(process_t *proc, void (*entry_point)(void), bool is_user
     thread_t *t = (thread_t *)kzalloc(sizeof(thread_t));
     if (!t)
         return NULL;
-    t->tid = process_alloc_tid();
     t->process = proc;
     t->state = THREAD_READY;
     t->running_cpu = -1;
@@ -282,6 +282,7 @@ thread_t *thread_create(process_t *proc, void (*entry_point)(void), bool is_user
     t->rsp = (uintptr_t)sp;
 
     spinlock_acquire(&g_process_lock);
+    t->tid = list_is_empty(&proc->threads) ? proc->pid : process_alloc_tid();
     list_add_tail(&proc->threads, &t->proc_node);
     spinlock_release(&g_process_lock);
 
@@ -308,29 +309,32 @@ static void robust_cleanup_pagemap(thread_t *curr, pagemap_t *map) {
     uint64_t pending = head.list_op_pending;
     uint64_t node_addr = head.list;
     int64_t futex_offset = head.futex_offset;
-    /* futex_offset is normally small (e.g. 0/4/8); reject absurd values that
-     * would turn the walk into arbitrary memory writes. */
-    if (futex_offset < 0 || futex_offset > 2048)
+    /* glibc pthread_mutex_t places __lock before __list so futex_offset is
+     * negative (-24/-32); accept bounded signed offsets to stay safe. */
+    if (futex_offset < -2048 || futex_offset > 2048)
         return;
 
     for (int iter = 0; iter < 1025; iter++) {
         uint64_t cur = 0;
         if (iter == 0 && pending != 0) {
-            cur = pending;
+            cur = pending & ~1ULL;
         } else {
             /* Advance first, process second: a single-node list whose next
-             * points back at the head must still be processed. */
-            if (node_addr == 0 || node_addr == curr->robust_head)
+             * points back at the head must still be processed. Bit 0 is the
+             * Linux ROBUST_PI_FLAG marker and is stripped from pointers. */
+            uint64_t clean = node_addr & ~1ULL;
+            if (clean == 0 || clean == curr->robust_head)
                 break;
-            cur = node_addr;
+            cur = clean;
             uint64_t next = 0;
             node_addr = copy_from_user_pagemap(map, &next, cur, sizeof(next)) ? next : 0;
         }
-        if (cur == 0 || cur > USER_ADDR_MAX)
+        if (cur < PAGE_SIZE || cur > USER_ADDR_MAX)
             continue;
-        uintptr_t futex_addr = cur + (uintptr_t)futex_offset;
-        if (futex_addr > USER_ADDR_MAX)
+        int64_t raw_futex = (int64_t)cur + futex_offset;
+        if (raw_futex < (int64_t)PAGE_SIZE || (uint64_t)raw_futex > USER_ADDR_MAX - sizeof(int32_t))
             continue;
+        uintptr_t futex_addr = (uintptr_t)raw_futex;
         int32_t val = 0;
         if (!copy_from_user_pagemap(map, &val, futex_addr, sizeof(val)))
             continue;
@@ -419,6 +423,49 @@ void process_close_all_fds(process_t *proc) {
     }
 }
 
+typedef struct pdeath_entry {
+    pid_t pid;
+    int sig;
+} pdeath_entry_t;
+
+/* Caller holds g_process_lock. Reparents children to PID 1 and snapshots
+ * PR_SET_PDEATHSIG targets so signals can be sent after lock release. */
+static void reparent_children_locked(process_t *proc, bool *notify_init,
+                                     pdeath_entry_t *pdeath, int *pdeath_count, int max_pdeath) {
+    list_node_t *cpos;
+    list_for_each(cpos, &g_process_list) {
+        process_t *child = container_of(cpos, process_t, proc_list_node);
+        if (child->ppid == proc->pid) {
+            int sig = 0;
+            list_node_t *tpos;
+            list_for_each(tpos, &child->threads) {
+                thread_t *t = container_of(tpos, thread_t, proc_node);
+                if (t->state != THREAD_ZOMBIE && t->pdeathsig > 0 && t->pdeathsig < 32) {
+                    sig = t->pdeathsig;
+                    break;
+                }
+            }
+            if (sig != 0 && *pdeath_count < max_pdeath) {
+                pdeath[*pdeath_count].pid = child->pid;
+                pdeath[*pdeath_count].sig = sig;
+                (*pdeath_count)++;
+            }
+            child->ppid = 1;
+            if (child->status == PROCESS_ZOMBIE) {
+                *notify_init = true;
+            }
+        }
+    }
+}
+
+static void notify_pdeath_children(const pdeath_entry_t *pdeath, int count) {
+    for (int i = 0; i < count; i++) {
+        process_t *child = process_get_by_pid(pdeath[i].pid);
+        if (child && child->status == PROCESS_ACTIVE)
+            process_send_signal(child, pdeath[i].sig);
+    }
+}
+
 void process_exit(int exit_code) {
     process_t *proc = sched_get_current_process();
     if (!proc)
@@ -435,44 +482,12 @@ void process_exit(int exit_code) {
 
     /* Reparent all children of exiting process to PID 1 (init) */
     bool notify_init = false;
-    struct {
-        pid_t pid;
-        int sig;
-    } pdeath[128];
+    pdeath_entry_t pdeath[128];
     int pdeath_count = 0;
     spinlock_acquire(&g_process_lock);
-    list_node_t *cpos;
-    list_for_each(cpos, &g_process_list) {
-        process_t *child = container_of(cpos, process_t, proc_list_node);
-        if (child->ppid == proc->pid) {
-            /* Capture PR_SET_PDEATHSIG before reparenting: a child thread
-             * that asked to be signaled on parent death must be notified. */
-            int sig = 0;
-            list_node_t *tpos;
-            list_for_each(tpos, &child->threads) {
-                thread_t *t = container_of(tpos, thread_t, proc_node);
-                if (t->state != THREAD_ZOMBIE && t->pdeathsig > 0 && t->pdeathsig < 32) {
-                    sig = t->pdeathsig;
-                    break;
-                }
-            }
-            if (sig != 0 && pdeath_count < 128) {
-                pdeath[pdeath_count].pid = child->pid;
-                pdeath[pdeath_count].sig = sig;
-                pdeath_count++;
-            }
-            child->ppid = 1;
-            if (child->status == PROCESS_ZOMBIE) {
-                notify_init = true;
-            }
-        }
-    }
+    reparent_children_locked(proc, &notify_init, pdeath, &pdeath_count, 128);
     spinlock_release(&g_process_lock);
-    for (int i = 0; i < pdeath_count; i++) {
-        process_t *child = process_get_by_pid(pdeath[i].pid);
-        if (child && child->status == PROCESS_ACTIVE)
-            process_send_signal(child, pdeath[i].sig);
-    }
+    notify_pdeath_children(pdeath, pdeath_count);
 
     if (proc->ppid > 0) {
         process_t *parent = process_get_by_pid(proc->ppid);
@@ -512,6 +527,7 @@ void process_exit(int exit_code) {
 
     /* Release shared memory and file descriptors after threads are retired
      * so pipe/socket peers observe EOF/HUP exactly once. */
+    memfd_process_exit(proc);
     shm_process_exit(proc);
     process_close_all_fds(proc);
 
@@ -582,16 +598,9 @@ int process_send_signal(process_t *proc, int sig) {
 
             /* Reparent children to PID 1 */
             bool notify_init = false;
-            list_node_t *cpos;
-            list_for_each(cpos, &g_process_list) {
-                process_t *child = container_of(cpos, process_t, proc_list_node);
-                if (child->ppid == proc->pid) {
-                    child->ppid = 1;
-                    if (child->status == PROCESS_ZOMBIE) {
-                        notify_init = true;
-                    }
-                }
-            }
+            pdeath_entry_t pdeath[128];
+            int pdeath_count = 0;
+            reparent_children_locked(proc, &notify_init, pdeath, &pdeath_count, 128);
 
             pid_t ppid = proc->ppid;
 
@@ -606,9 +615,11 @@ int process_send_signal(process_t *proc, int sig) {
             }
 
             spinlock_release(&g_process_lock);
+            notify_pdeath_children(pdeath, pdeath_count);
 
             /* Immediately detach shared memory and close all open FDs so pipes/sockets/PTYs disconnect.
              * Done after releasing g_process_lock to avoid recursive deadlock when closing PTY master / pipes */
+            memfd_process_exit(proc);
             shm_process_exit(proc);
             process_close_all_fds(proc);
 

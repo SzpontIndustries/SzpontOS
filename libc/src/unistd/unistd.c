@@ -2,6 +2,7 @@
 #include <sched.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <sys/prctl.h>
 #include <signal.h>
 #include <string.h>
 #include <stdio.h>
@@ -178,6 +179,17 @@ pid_t gettid(void) {
 
 int arch_prctl(int code, unsigned long addr) {
     return (int)__syscall2(SYS_arch_prctl, (int64_t)code, (int64_t)addr);
+}
+
+int prctl(int option, ...) {
+    va_list ap;
+    va_start(ap, option);
+    uint64_t a2 = va_arg(ap, uint64_t);
+    uint64_t a3 = va_arg(ap, uint64_t);
+    uint64_t a4 = va_arg(ap, uint64_t);
+    uint64_t a5 = va_arg(ap, uint64_t);
+    va_end(ap);
+    return (int)__check_syscall(__syscall5(SYS_prctl, (int64_t)option, (int64_t)a2, (int64_t)a3, (int64_t)a4, (int64_t)a5));
 }
 
 uid_t getuid(void) {
@@ -822,7 +834,7 @@ int fcntl(int fd, int cmd, ...) {
     unsigned long arg = va_arg(ap, unsigned long);
     va_end(ap);
 
-    return (int)__syscall3(SYS_fcntl, fd, cmd, arg);
+    return (int)__check_syscall(__syscall3(SYS_fcntl, fd, cmd, arg));
 }
 
 int getrlimit(int resource, struct rlimit *rlim) {

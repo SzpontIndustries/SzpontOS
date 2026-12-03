@@ -47,6 +47,8 @@ pagemap_t *vmm_clone_address_space(pagemap_t *src);
 bool vmm_set_range_flags(pagemap_t *map, uintptr_t virt, size_t size, uint64_t flags);
 bool vmm_user_range(uintptr_t addr, size_t size);
 bool vmm_user_access(pagemap_t *map, uintptr_t addr, size_t size, bool write);
+bool vmm_is_user_page_borrowed(pagemap_t *map, uintptr_t virt);
+uint64_t vmm_user_page_flags(pagemap_t *map, uintptr_t virt);
 bool vmm_release_user_page(pagemap_t *map, uintptr_t virt);
 size_t vmm_count_user_pages(pagemap_t *map);
 

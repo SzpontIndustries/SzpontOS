@@ -1,5 +1,5 @@
 /*
- * SzpontOS Libc - Memory Management (mmap, munmap, mprotect)
+ * SzpontOS Libc - Memory Management (mmap, munmap, mprotect, madvise)
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 
@@ -54,5 +54,14 @@ int mlockall(int flags) {
 }
 
 int munlockall(void) {
+    return 0;
+}
+
+int madvise(void *addr, size_t len, int advice) {
+    int64_t ret = __syscall3(SYS_madvise, (int64_t)addr, (int64_t)len, advice);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return -1;
+    }
     return 0;
 }

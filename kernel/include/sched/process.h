@@ -65,6 +65,7 @@ typedef struct process {
     char cwd[256];
     mode_t umask;
     bool no_new_privs; /* PR_SET_NO_NEW_PRIVS: sticky, inherited by fork() and kept across execve() */
+    bool dumpable;     /* PR_SET_DUMPABLE / PR_GET_DUMPABLE (suid_dumpable) */
     uint64_t alarm_ticks;
 
     uintptr_t brk_start;
@@ -78,6 +79,9 @@ typedef struct process {
         size_t size;
         bool active;
     } shm_mappings[32];
+
+    /* memfd(2) MAP_SHARED tracking list */
+    struct memfd_mapping *memfd_mappings;
 
     int exit_code;
     int term_sig;
