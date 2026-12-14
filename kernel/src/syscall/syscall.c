@@ -23,6 +23,7 @@
 #include <drivers/serial.h>
 #include <drivers/framebuffer.h>
 #include <drivers/keyboard.h>
+#include <drivers/usb.h>
 #include <drivers/block.h>
 #include <drivers/rtc.h>
 #include <drivers/random.h>
@@ -505,7 +506,13 @@ static ssize_t pipe_read_op(vfs_node_t *node, off_t offset, size_t size, void *b
         if (p->writers <= 0) {
             return 0; /* EOF: all writers closed */
         }
-        thread_sleep(1);
+        wait_node_t wn;
+        wait_queue_prepare(&p->read_wq, &wn, NULL);
+        if (p->count > 0 || p->writers <= 0) {
+            wait_queue_cancel(&p->read_wq, &wn);
+            break;
+        }
+        wait_queue_commit_timeout(&p->read_wq, &wn, 20, true);
     }
 
     size_t read_bytes = 0;
@@ -513,6 +520,11 @@ static ssize_t pipe_read_op(vfs_node_t *node, off_t offset, size_t size, void *b
         buf[read_bytes++] = p->data[p->tail];
         p->tail = (p->tail + 1) % PIPE_BUF_SIZE;
         p->count--;
+    }
+
+    if (read_bytes > 0) {
+        wait_queue_wake_all(&p->write_wq);
+        vfs_poll_wake(p->wnode);
     }
 
     return (ssize_t)read_bytes;
@@ -546,15 +558,34 @@ static ssize_t pipe_write_op(vfs_node_t *node, off_t offset, size_t size, const 
     while (written < size) {
         while (p->count >= PIPE_BUF_SIZE) {
             if (p->readers <= 0)
-                return -1;
+                return written > 0 ? (ssize_t)written : -1;
             if (is_nonblock) {
+                if (written > 0) {
+                    wait_queue_wake_all(&p->read_wq);
+                    vfs_poll_wake(p->rnode);
+                }
                 return (written > 0) ? (ssize_t)written : -11; /* -EAGAIN */
             }
-            thread_sleep(1);
+            if (written > 0) {
+                wait_queue_wake_all(&p->read_wq);
+                vfs_poll_wake(p->rnode);
+            }
+            wait_node_t wn;
+            wait_queue_prepare(&p->write_wq, &wn, NULL);
+            if (p->count < PIPE_BUF_SIZE || p->readers <= 0) {
+                wait_queue_cancel(&p->write_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&p->write_wq, &wn, 20, true);
         }
         p->data[p->head] = buf[written++];
         p->head = (p->head + 1) % PIPE_BUF_SIZE;
         p->count++;
+    }
+
+    if (written > 0) {
+        wait_queue_wake_all(&p->read_wq);
+        vfs_poll_wake(p->rnode);
     }
 
     return (ssize_t)written;
@@ -625,6 +656,8 @@ static int64_t sys_pipe2(int *pipefd, int flags) {
         return -12; /* -ENOMEM */
     p->readers = 1;
     p->writers = 1;
+    wait_queue_init(&p->read_wq);
+    wait_queue_init(&p->write_wq);
 
     vfs_node_t *rnode = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     if (!rnode) {
@@ -646,6 +679,8 @@ static int64_t sys_pipe2(int *pipefd, int flags) {
     wnode->flags = VFS_TYPE_PIPE;
     wnode->device_data = p;
     wnode->ops = &g_pipe_write_ops;
+    p->rnode = rnode;
+    p->wnode = wnode;
 
     file_descriptor_t *f0 = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
     if (!f0) {
@@ -1871,8 +1906,8 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
     child_t->thread_pending = 0;
     memcpy(child_t->fpu_state, parent_t->fpu_state, 512);
 
-    /* Allocate 16 KiB kernel stack */
-    size_t stack_pages = 16 * 1024 / PAGE_SIZE;
+    /* Allocate KERNEL_STACK_SIZE kernel stack */
+    size_t stack_pages = KERNEL_STACK_SIZE / PAGE_SIZE;
     uintptr_t stack_phys = pmm_alloc_pages(stack_pages);
     if (!stack_phys) {
         kfree(child_t);
@@ -1892,7 +1927,7 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
     }
 
     child_t->kernel_stack_bottom = (uintptr_t)PHYS_TO_VIRT(stack_phys);
-    child_t->kernel_stack_top = child_t->kernel_stack_bottom + 16 * 1024;
+    child_t->kernel_stack_top = child_t->kernel_stack_bottom + KERNEL_STACK_SIZE;
 
     /* Copy full 15-qword user context frame from parent's top of kernel stack */
     uint64_t *sp = (uint64_t *)child_t->kernel_stack_top;
@@ -2225,8 +2260,8 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     child_t->thread_pending = 0;
     memcpy(child_t->fpu_state, parent_t->fpu_state, 512);
 
-    /* Allocate 16 KiB kernel stack */
-    size_t stack_pages = 16 * 1024 / PAGE_SIZE;
+    /* Allocate KERNEL_STACK_SIZE kernel stack */
+    size_t stack_pages = KERNEL_STACK_SIZE / PAGE_SIZE;
     uintptr_t stack_phys = pmm_alloc_pages(stack_pages);
     if (!stack_phys) {
         kfree(child_t);
@@ -2252,7 +2287,7 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     }
 
     child_t->kernel_stack_bottom = (uintptr_t)PHYS_TO_VIRT(stack_phys);
-    child_t->kernel_stack_top = child_t->kernel_stack_bottom + 16 * 1024;
+    child_t->kernel_stack_top = child_t->kernel_stack_bottom + KERNEL_STACK_SIZE;
 
     /* Copy full 15-qword user context frame from parent's top of kernel stack */
     uint64_t *sp = (uint64_t *)child_t->kernel_stack_top;
@@ -3479,28 +3514,20 @@ short vfs_poll_node(file_descriptor_t *fdesc, short events) {
                 }
             }
         }
-    } else if (strcmp(node->name, "event0") == 0) {
-        if ((events & POLLIN) && evdev_mouse_has_events())
-            revents |= POLLIN;
-    } else if (strcmp(node->name, "event1") == 0) {
-        if ((events & POLLIN) && evdev_kbd_has_events())
+    } else if (strncmp(node->name, "event", 5) == 0 && node->name[5] >= '0' && node->name[5] <= '9') {
+        keyboard_poll_hardware();
+        if ((events & POLLIN) && evdev_node_has_events(node))
             revents |= POLLIN;
     } else if (strcmp(node->name, "mice") == 0) {
         keyboard_poll_hardware();
-        xhci_poll();
-        ehci_poll();
         if ((events & POLLIN) && evdev_mice_has_data())
             revents |= POLLIN;
     } else if (strcmp(node->name, "psaux") == 0) {
         keyboard_poll_hardware();
-        xhci_poll();
-        ehci_poll();
         if ((events & POLLIN) && (ps2_mouse_has_packet() || evdev_mice_has_data()))
             revents |= POLLIN;
     } else if (strcmp(node->name, "mouse") == 0) {
         keyboard_poll_hardware();
-        xhci_poll();
-        ehci_poll();
         if ((events & POLLIN) && (mouse_has_event() || evdev_mouse_has_events()))
             revents |= POLLIN;
     } else if (strncmp(node->name, "ptmx", 4) == 0 || strncmp(node->name, "pts", 3) == 0 || pty_is_slave_node(node)) {
@@ -3580,9 +3607,40 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
     netif_poll_all();
 
     uint64_t start_tick = pit_get_ticks();
-    uint64_t timeout_ticks = (timeout > 0) ? ((uint64_t)timeout * pit_get_frequency() + 999) / 1000 : 0;
+    uint32_t freq = pit_get_frequency();
+    uint64_t timeout_ticks = (timeout > 0) ? ((uint64_t)timeout * freq + 999) / 1000 : 0;
 
     while (1) {
+        const void *wait_nodes[POLL_WAIT_SET_MAX];
+        size_t wait_count = 0;
+        bool has_external = false;
+
+        if (timeout != 0) {
+            for (unsigned int i = 0; i < nfds; i++) {
+                int fd = fds[i].fd;
+                if (fd >= 0 && fd < MAX_FD && proc->fds[fd] && proc->fds[fd]->node) {
+                    vfs_node_t *node = proc->fds[fd]->node;
+                    if (wait_count < POLL_WAIT_SET_MAX) {
+                        wait_nodes[wait_count++] = node;
+                    } else {
+                        has_external = true;
+                    }
+                    if (node->flags == VFS_TYPE_CHARDEVICE) {
+                        has_external = true;
+                    } else if (node->flags == VFS_TYPE_SOCKET && node->device_data) {
+                        socket_t *sk = (socket_t *)node->device_data;
+                        if (sk->domain != AF_UNIX)
+                            has_external = true;
+                    }
+                }
+            }
+        }
+
+        poll_wait_set_t wait_set;
+        if (timeout != 0) {
+            vfs_poll_prepare_nodes(wait_nodes, wait_count, &wait_set);
+        }
+
         ready = 0;
         for (unsigned int i = 0; i < nfds; i++) {
             fds[i].revents = 0;
@@ -3598,15 +3656,38 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
                 ready++;
         }
 
-        if (ready > 0 || timeout == 0)
+        if (ready > 0 || timeout == 0) {
+            if (timeout != 0)
+                vfs_poll_finish(&wait_set, 0, false, false);
             break;
-        if (timeout > 0 && (pit_get_ticks() - start_tick) >= timeout_ticks)
+        }
+
+        uint64_t now_tick = pit_get_ticks();
+        if (timeout > 0 && (now_tick - start_tick) >= timeout_ticks) {
+            vfs_poll_finish(&wait_set, 0, false, false);
             break;
-        netif_poll_all();
-        xhci_poll();
-        ehci_poll();
-        keyboard_poll_hardware();
-        thread_sleep(2);
+        }
+
+        if (has_external) {
+            netif_poll_all();
+            usb_poll();
+            keyboard_poll_hardware();
+        }
+
+        uint64_t wait_ms = 0;
+        bool has_wait_timeout = (timeout > 0) || has_external;
+        if (timeout > 0) {
+            uint64_t rem_ticks = timeout_ticks - (now_tick - start_tick);
+            wait_ms = (rem_ticks * 1000 + freq - 1) / freq;
+            if (wait_ms == 0)
+                wait_ms = 1;
+            if (has_external && wait_ms > 2)
+                wait_ms = 2;
+        } else if (has_external) {
+            wait_ms = 2;
+        }
+
+        vfs_poll_finish(&wait_set, wait_ms, has_wait_timeout, true);
     }
     return ready;
 }

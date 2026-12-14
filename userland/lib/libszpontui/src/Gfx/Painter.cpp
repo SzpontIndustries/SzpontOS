@@ -103,21 +103,50 @@ void Painter::draw_rect(const Rect &rect, Color color, int thickness) {
     fill_rect(Rect{rect.right() - thickness, rect.y + thickness, thickness, rect.height - 2 * thickness}, color);
 }
 
+namespace {
+
+Color blend_pixel(Color dst, Color src, float coverage) {
+    float sa = std::clamp(coverage, 0.0f, 1.0f) * (static_cast<float>(src.a) / 255.0f);
+    if (sa <= 0.0f) return dst;
+    if (sa >= 1.0f || dst.a == 255) {
+        if (sa >= 1.0f) return src;
+        return Color(
+            static_cast<uint8_t>(dst.r + (src.r - dst.r) * sa + 0.5f),
+            static_cast<uint8_t>(dst.g + (src.g - dst.g) * sa + 0.5f),
+            static_cast<uint8_t>(dst.b + (src.b - dst.b) * sa + 0.5f),
+            255
+        );
+    }
+    if (dst.a == 0) {
+        return Color(src.r, src.g, src.b, static_cast<uint8_t>(sa * 255.0f + 0.5f));
+    }
+    float da = static_cast<float>(dst.a) / 255.0f;
+    float out_a = sa + da * (1.0f - sa);
+    if (out_a <= 0.0f) return Color::transparent();
+    auto mix = [&](uint8_t d, uint8_t s) -> uint8_t {
+        float val = (s * sa + d * da * (1.0f - sa)) / out_a;
+        return static_cast<uint8_t>(std::clamp(val + 0.5f, 0.0f, 255.0f));
+    };
+    return Color(mix(dst.r, src.r), mix(dst.g, src.g), mix(dst.b, src.b),
+                 static_cast<uint8_t>(std::clamp(out_a * 255.0f + 0.5f, 0.0f, 255.0f)));
+}
+
+} // namespace
+
 void Painter::fill_rounded_rect(const Rect &rect, int radius, Color color) {
-    if (color.a == 0) return;
+    if (color.a == 0 || rect.width <= 0 || rect.height <= 0) return;
 
     Rect r = apply_transform(rect).intersected(current_clip());
     if (r.is_empty()) return;
 
+    int max_r = std::min(rect.width, rect.height) / 2;
+    radius = std::min(radius, max_r);
     if (radius <= 0) {
         fill_rect(rect, color);
         return;
     }
 
-    int max_r = std::min(rect.width, rect.height) / 2;
-    radius = std::min(radius, max_r);
-
-    // Inner cross rectangles
+    // Inner cross rectangles (non-overlapping with the 4 corner radius x radius boxes)
     fill_rect(Rect{rect.x + radius, rect.y, rect.width - 2 * radius, rect.height}, color);
     fill_rect(Rect{rect.x, rect.y + radius, radius, rect.height - 2 * radius}, color);
     fill_rect(Rect{rect.right() - radius, rect.y + radius, radius, rect.height - 2 * radius}, color);
@@ -131,112 +160,87 @@ void Painter::fill_rounded_rect(const Rect &rect, int radius, Color color) {
 
     if (!do_tl && !do_tr && !do_bl && !do_br) return;
 
-    Point centers[4] = {
-        {rect.x + radius, rect.y + radius},                         // Top-Left
-        {rect.right() - radius - 1, rect.y + radius},                 // Top-Right
-        {rect.x + radius, rect.bottom() - radius - 1},                // Bottom-Left
-        {rect.right() - radius - 1, rect.bottom() - radius - 1}       // Bottom-Right
+    const float r_f = static_cast<float>(radius);
+    auto plot = [&](int lx, int ly, float cov) {
+        Point p = apply_transform(Point{lx, ly});
+        if (clip.contains(p)) {
+            target_.set_pixel(p.x, p.y, blend_pixel(target_.get_pixel(p.x, p.y), color, cov));
+        }
     };
 
-    int r_sq = radius * radius;
-    int inner_r = radius - 1;
-    int inner_sq = inner_r * inner_r;
-
     for (int cy = 0; cy < radius; ++cy) {
-        int dy = radius - 1 - cy;
-        int dy_sq = dy * dy;
+        float fy = r_f - (static_cast<float>(cy) + 0.5f);
         for (int cx = 0; cx < radius; ++cx) {
-            int dx = radius - 1 - cx;
-            int dist_sq = dx * dx + dy_sq;
-            if (dist_sq > r_sq) continue;
+            float fx = r_f - (static_cast<float>(cx) + 0.5f);
+            float dist = std::sqrt(fx * fx + fy * fy);
+            float cov = std::clamp(r_f + 0.5f - dist, 0.0f, 1.0f);
+            if (cov <= 0.0f) continue;
 
-            float alpha_factor = (dist_sq > inner_sq) ? (radius - std::sqrt(static_cast<float>(dist_sq))) : 1.0f;
-            Color pixel_color = color.with_opacity(alpha_factor);
-
-            if (do_tl) {
-                Point p0 = apply_transform(Point{centers[0].x - radius + cx, centers[0].y - radius + cy});
-                if (clip.contains(p0)) target_.set_pixel(p0.x, p0.y, Color::lerp(target_.get_pixel(p0.x, p0.y), color, pixel_color.a / 255.0f));
-            }
-            if (do_tr) {
-                Point p1 = apply_transform(Point{centers[1].x + radius - 1 - cx, centers[1].y - radius + cy});
-                if (clip.contains(p1)) target_.set_pixel(p1.x, p1.y, Color::lerp(target_.get_pixel(p1.x, p1.y), color, pixel_color.a / 255.0f));
-            }
-            if (do_bl) {
-                Point p2 = apply_transform(Point{centers[2].x - radius + cx, centers[2].y + radius - 1 - cy});
-                if (clip.contains(p2)) target_.set_pixel(p2.x, p2.y, Color::lerp(target_.get_pixel(p2.x, p2.y), color, pixel_color.a / 255.0f));
-            }
-            if (do_br) {
-                Point p3 = apply_transform(Point{centers[3].x + radius - 1 - cx, centers[3].y + radius - 1 - cy});
-                if (clip.contains(p3)) target_.set_pixel(p3.x, p3.y, Color::lerp(target_.get_pixel(p3.x, p3.y), color, pixel_color.a / 255.0f));
-            }
+            if (do_tl) plot(rect.x + cx, rect.y + cy, cov);
+            if (do_tr) plot(rect.right() - 1 - cx, rect.y + cy, cov);
+            if (do_bl) plot(rect.x + cx, rect.bottom() - 1 - cy, cov);
+            if (do_br) plot(rect.right() - 1 - cx, rect.bottom() - 1 - cy, cov);
         }
     }
 }
 
 void Painter::draw_rounded_rect(const Rect &rect, int radius, Color color, int thickness) {
-    if (color.a == 0 || thickness <= 0) return;
+    if (color.a == 0 || thickness <= 0 || rect.width <= 0 || rect.height <= 0) return;
 
     Rect r = apply_transform(rect).intersected(current_clip());
     if (r.is_empty()) return;
 
+    int max_r = std::min(rect.width, rect.height) / 2;
+    radius = std::min(radius, max_r);
+    thickness = std::min(thickness, max_r);
     if (radius <= 0) {
         draw_rect(rect, color, thickness);
         return;
     }
 
+    int corner = std::max(radius, thickness);
+
     // Top & Bottom segments
-    fill_rect(Rect{rect.x + radius, rect.y, rect.width - 2 * radius, thickness}, color);
-    fill_rect(Rect{rect.x + radius, rect.bottom() - thickness, rect.width - 2 * radius, thickness}, color);
+    fill_rect(Rect{rect.x + corner, rect.y, rect.width - 2 * corner, thickness}, color);
+    fill_rect(Rect{rect.x + corner, rect.bottom() - thickness, rect.width - 2 * corner, thickness}, color);
 
     // Left & Right segments
-    fill_rect(Rect{rect.x, rect.y + radius, thickness, rect.height - 2 * radius}, color);
-    fill_rect(Rect{rect.right() - thickness, rect.y + radius, thickness, rect.height - 2 * radius}, color);
+    fill_rect(Rect{rect.x, rect.y + corner, thickness, rect.height - 2 * corner}, color);
+    fill_rect(Rect{rect.right() - thickness, rect.y + corner, thickness, rect.height - 2 * corner}, color);
 
     // Corner culling
     Rect clip = current_clip();
-    bool do_tl = clip.intersects(apply_transform(Rect{rect.x, rect.y, radius, radius}));
-    bool do_tr = clip.intersects(apply_transform(Rect{rect.right() - radius, rect.y, radius, radius}));
-    bool do_bl = clip.intersects(apply_transform(Rect{rect.x, rect.bottom() - radius, radius, radius}));
-    bool do_br = clip.intersects(apply_transform(Rect{rect.right() - radius, rect.bottom() - radius, radius, radius}));
+    bool do_tl = clip.intersects(apply_transform(Rect{rect.x, rect.y, corner, corner}));
+    bool do_tr = clip.intersects(apply_transform(Rect{rect.right() - corner, rect.y, corner, corner}));
+    bool do_bl = clip.intersects(apply_transform(Rect{rect.x, rect.bottom() - corner, corner, corner}));
+    bool do_br = clip.intersects(apply_transform(Rect{rect.right() - corner, rect.bottom() - corner, corner, corner}));
 
     if (!do_tl && !do_tr && !do_bl && !do_br) return;
 
-    Point centers[4] = {
-        {rect.x + radius, rect.y + radius},
-        {rect.right() - radius - 1, rect.y + radius},
-        {rect.x + radius, rect.bottom() - radius - 1},
-        {rect.right() - radius - 1, rect.bottom() - radius - 1}
+    const float r_f = static_cast<float>(radius);
+    const float inner_r = std::max(0.0f, r_f - static_cast<float>(thickness));
+
+    auto plot = [&](int lx, int ly, float cov) {
+        Point p = apply_transform(Point{lx, ly});
+        if (clip.contains(p)) {
+            target_.set_pixel(p.x, p.y, blend_pixel(target_.get_pixel(p.x, p.y), color, cov));
+        }
     };
 
-    float min_dist = static_cast<float>(radius - thickness);
-    for (int cy = 0; cy < radius; ++cy) {
-        for (int cx = 0; cx < radius; ++cx) {
-            float dist = std::sqrt(static_cast<float>((radius - 1 - cx) * (radius - 1 - cx) + (radius - 1 - cy) * (radius - 1 - cy)));
-            if (dist <= radius && dist >= radius - thickness - 0.5f) {
-                float alpha_factor = 1.0f;
-                if (dist > radius - 1.0f) alpha_factor = radius - dist;
-                else if (dist < min_dist) alpha_factor = dist - min_dist;
+    for (int cy = 0; cy < corner; ++cy) {
+        float fy = std::max(0.0f, r_f - (static_cast<float>(cy) + 0.5f));
+        for (int cx = 0; cx < corner; ++cx) {
+            float fx = std::max(0.0f, r_f - (static_cast<float>(cx) + 0.5f));
+            float dist = std::sqrt(fx * fx + fy * fy);
+            float outer_cov = std::clamp(r_f + 0.5f - dist, 0.0f, 1.0f);
+            float inner_cov = (inner_r > 0.0f) ? std::clamp(dist - (inner_r - 0.5f), 0.0f, 1.0f) : 1.0f;
+            float cov = std::min(outer_cov, inner_cov);
+            if (cov <= 0.0f) continue;
 
-                alpha_factor = std::max(0.0f, std::min(1.0f, alpha_factor));
-                Color pixel_color = color.with_opacity(alpha_factor);
-
-                if (do_tl) {
-                    Point p0 = apply_transform(Point{centers[0].x - radius + cx, centers[0].y - radius + cy});
-                    if (clip.contains(p0)) target_.set_pixel(p0.x, p0.y, Color::lerp(target_.get_pixel(p0.x, p0.y), color, pixel_color.a / 255.0f));
-                }
-                if (do_tr) {
-                    Point p1 = apply_transform(Point{centers[1].x + radius - 1 - cx, centers[1].y - radius + cy});
-                    if (clip.contains(p1)) target_.set_pixel(p1.x, p1.y, Color::lerp(target_.get_pixel(p1.x, p1.y), color, pixel_color.a / 255.0f));
-                }
-                if (do_bl) {
-                    Point p2 = apply_transform(Point{centers[2].x - radius + cx, centers[2].y + radius - 1 - cy});
-                    if (clip.contains(p2)) target_.set_pixel(p2.x, p2.y, Color::lerp(target_.get_pixel(p2.x, p2.y), color, pixel_color.a / 255.0f));
-                }
-                if (do_br) {
-                    Point p3 = apply_transform(Point{centers[3].x + radius - 1 - cx, centers[3].y + radius - 1 - cy});
-                    if (clip.contains(p3)) target_.set_pixel(p3.x, p3.y, Color::lerp(target_.get_pixel(p3.x, p3.y), color, pixel_color.a / 255.0f));
-                }
-            }
+            if (do_tl) plot(rect.x + cx, rect.y + cy, cov);
+            if (do_tr) plot(rect.right() - 1 - cx, rect.y + cy, cov);
+            if (do_bl) plot(rect.x + cx, rect.bottom() - 1 - cy, cov);
+            if (do_br) plot(rect.right() - 1 - cx, rect.bottom() - 1 - cy, cov);
         }
     }
 }
@@ -404,6 +408,53 @@ void Painter::draw_text(Point pos, std::string_view text, const Font &font, Colo
     draw_shaped_run(pos, run, font, color);
 }
 
+static void blend_glyph_mask(BitmapSurface &target, const Rect &clip, int gx, int gy,
+                             const GlyphBitmap &bitmap, Color color) {
+    if (color.a == 0 || bitmap.width <= 0 || bitmap.height <= 0 || bitmap.buffer.empty())
+        return;
+
+    Rect rect = Rect{gx, gy, bitmap.width, bitmap.height}.intersected(clip).intersected(target.rect());
+    if (rect.is_empty())
+        return;
+
+    const uint8_t *mask_base = reinterpret_cast<const uint8_t *>(bitmap.buffer.data());
+    const int src_dx = rect.x - gx;
+    const int src_dy = rect.y - gy;
+    const uint32_t sr = color.r;
+    const uint32_t sg = color.g;
+    const uint32_t sb = color.b;
+    const uint32_t ca = color.a;
+    const uint32_t opaque_pixel = (255U << 24) | (sr << 16) | (sg << 8) | sb;
+
+    for (int row = 0; row < rect.height; ++row) {
+        const uint8_t *src = mask_base + (src_dy + row) * bitmap.stride + src_dx;
+        uint32_t *dst = target.scanline(rect.y + row) + rect.x;
+        for (int col = 0; col < rect.width; ++col) {
+            uint32_t ma = src[col];
+            if (ma == 0)
+                continue;
+            uint32_t ea = (ca == 255) ? ma : ((ma * ca + 127) / 255);
+            if (ea == 0)
+                continue;
+            if (ea == 255) {
+                dst[col] = opaque_pixel;
+                continue;
+            }
+            uint32_t d = dst[col];
+            uint32_t inv = 255U - ea;
+            uint32_t da = (d >> 24) & 0xFFU;
+            uint32_t dr = (d >> 16) & 0xFFU;
+            uint32_t dg = (d >> 8) & 0xFFU;
+            uint32_t db = d & 0xFFU;
+            uint32_t oa = ea + ((da * inv + 127) / 255);
+            uint32_t or_ = (sr * ea + dr * inv + 127) / 255;
+            uint32_t og_ = (sg * ea + dg * inv + 127) / 255;
+            uint32_t ob_ = (sb * ea + db * inv + 127) / 255;
+            dst[col] = (oa << 24) | (or_ << 16) | (og_ << 8) | ob_;
+        }
+    }
+}
+
 void Painter::draw_shaped_run(Point pos, const ShapedRun &run, const Font &font, Color color) {
     if (run.glyphs.empty() || color.a == 0) return;
 
@@ -416,10 +467,6 @@ void Painter::draw_shaped_run(Point pos, const ShapedRun &run, const Font &font,
         return;
     }
 
-    pixman_color_t pcolor = to_pixman_color(color);
-    pixman_image_t *solid = pixman_image_create_solid_fill(&pcolor);
-    if (!solid) return;
-
     int pen_x = base_pt.x;
     int pen_y = base_pt.y + run.metrics.ascent;
 
@@ -428,37 +475,20 @@ void Painter::draw_shaped_run(Point pos, const ShapedRun &run, const Font &font,
         if (bitmap && bitmap->width > 0 && bitmap->height > 0) {
             int gx = pen_x + glyph.x_offset + bitmap->bearing_x;
             int gy = pen_y - glyph.y_offset - bitmap->bearing_y;
-
-            Rect glyph_rect = Rect{gx, gy, bitmap->width, bitmap->height}.intersected(clip);
-            if (!glyph_rect.is_empty()) {
-                pixman_image_t *mask = pixman_image_create_bits(
-                    PIXMAN_a8,
-                    bitmap->width,
-                    bitmap->height,
-                    bitmap->buffer.data(),
-                    bitmap->stride
-                );
-
-                if (mask) {
-                    pixman_image_composite32(
-                        PIXMAN_OP_OVER,
-                        solid,
-                        mask,
-                        target_.pixman_image(),
-                        0, 0,
-                        glyph_rect.x - gx, glyph_rect.y - gy,
-                        glyph_rect.x, glyph_rect.y,
-                        glyph_rect.width, glyph_rect.height
-                    );
-                    pixman_image_unref(mask);
-                }
-            }
+            blend_glyph_mask(target_, clip, gx, gy, *bitmap, color);
         }
         pen_x += glyph.x_advance;
         pen_y += glyph.y_advance;
     }
+}
 
-    pixman_image_unref(solid);
+void Painter::draw_glyph(Point baseline_pos, const GlyphBitmap &bitmap, Color color) {
+    if (color.a == 0 || bitmap.width <= 0 || bitmap.height <= 0 || bitmap.buffer.empty()) return;
+
+    Point base_pt = apply_transform(baseline_pos);
+    int gx = base_pt.x + bitmap.bearing_x;
+    int gy = base_pt.y - bitmap.bearing_y;
+    blend_glyph_mask(target_, current_clip(), gx, gy, bitmap, color);
 }
 
 void Painter::draw_text(const Rect &rect, std::string_view text, const Font &font, Color color,

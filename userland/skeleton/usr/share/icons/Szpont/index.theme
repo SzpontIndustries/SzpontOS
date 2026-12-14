@@ -1,0 +1,30 @@
+[Icon Theme]
+Name=Szpont
+Comment=Szpont Experience application icons
+Inherits=hicolor
+Directories=24x24/apps,32x32/apps,48x48/apps,64x64/apps,128x128/apps
+
+[24x24/apps]
+Size=24
+Context=Applications
+Type=Fixed
+
+[32x32/apps]
+Size=32
+Context=Applications
+Type=Fixed
+
+[48x48/apps]
+Size=48
+Context=Applications
+Type=Fixed
+
+[64x64/apps]
+Size=64
+Context=Applications
+Type=Fixed
+
+[128x128/apps]
+Size=128
+Context=Applications
+Type=Fixed

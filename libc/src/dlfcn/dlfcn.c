@@ -136,6 +136,16 @@ typedef struct {
     } d_un;
 } local_elf_dyn_t;
 
+typedef struct {
+    char name[64];
+    uintptr_t base_vaddr;
+    uintptr_t dyn_vaddr;
+    size_t tls_mod_id;
+} szpont_loaded_so_t;
+
+__attribute__((visibility("default"))) szpont_loaded_so_t __szpont_loaded_sos[64] = {0};
+__attribute__((visibility("default"))) size_t __szpont_loaded_so_count = 0;
+
 typedef struct dl_handle {
     char name[128];
     uintptr_t base_addr;
@@ -143,15 +153,32 @@ typedef struct dl_handle {
     size_t sym_count;
     char *strtab;
     size_t str_size;
+    uint32_t nbucket;
+    uint32_t nchain;
+    uint32_t *buckets;
+    uint32_t *chains;
     int inits_done;
     size_t tls_mod_id;
 } dl_handle_t;
 
-#define MAX_DL_HANDLES 64
+#define MAX_DL_HANDLES 128
 static dl_handle_t g_dl_handles[MAX_DL_HANDLES];
 static size_t g_dl_count = 0;
 static uintptr_t g_next_dl_base = 0x0000720000000000ULL;
 static int g_main_initialized = 0;
+
+static uint32_t dl_elf_hash(const char *name) {
+    uint32_t h = 0, g;
+    const unsigned char *s = (const unsigned char *)name;
+    while (*s) {
+        h = (h << 4) + *s++;
+        g = h & 0xf0000000U;
+        if (g)
+            h ^= g >> 24;
+        h &= ~g;
+    }
+    return h;
+}
 
 static int so_names_match(const char *name1, const char *name2) {
     if (!name1 || !name2) return 0;
@@ -269,52 +296,150 @@ static const builtin_sym_t g_builtin_syms[] = {
     {NULL, NULL}
 };
 
-static void *find_builtin_symbol(const char *name) {
+static int g_builtin_buckets[256];
+static int g_builtin_next[128];
+static int g_builtin_hashed = 0;
+
+static void init_builtin_hash(void) {
+    if (g_builtin_hashed)
+        return;
+    for (size_t i = 0; i < 256; i++)
+        g_builtin_buckets[i] = -1;
+    for (size_t i = 0; g_builtin_syms[i].name != NULL && i < 128; i++) {
+        uint32_t b = dl_elf_hash(g_builtin_syms[i].name) & 255U;
+        g_builtin_next[i] = g_builtin_buckets[b];
+        g_builtin_buckets[b] = (int)i;
+    }
+    g_builtin_hashed = 1;
+}
+
+static void *find_builtin_symbol(const char *name, uint32_t hash) {
     if (!name) return NULL;
-    for (size_t i = 0; g_builtin_syms[i].name != NULL; i++) {
-        if (strcmp(g_builtin_syms[i].name, name) == 0) {
-            return g_builtin_syms[i].addr;
-        }
+    init_builtin_hash();
+    for (int idx = g_builtin_buckets[hash & 255U]; idx >= 0; idx = g_builtin_next[idx]) {
+        if (strcmp(g_builtin_syms[idx].name, name) == 0)
+            return g_builtin_syms[idx].addr;
     }
     return NULL;
 }
 
-static void *find_symbol_in_handle(dl_handle_t *h, const char *symbol) {
+static uintptr_t dl_adjust_ptr(uintptr_t base, uint64_t val) {
+    if (val == 0)
+        return 0;
+    if (base != 0 && val < base)
+        return base + (uintptr_t)val;
+    return (uintptr_t)val;
+}
+
+static void dl_parse_dynamic(uintptr_t base_addr, uintptr_t dyn_vaddr, dl_handle_t *h,
+                             local_elf_rela_t **out_rela_dyn, size_t *out_rela_dyn_cnt,
+                             local_elf_rela_t **out_rela_plt, size_t *out_rela_plt_cnt) {
+    if (out_rela_dyn) *out_rela_dyn = NULL;
+    if (out_rela_dyn_cnt) *out_rela_dyn_cnt = 0;
+    if (out_rela_plt) *out_rela_plt = NULL;
+    if (out_rela_plt_cnt) *out_rela_plt_cnt = 0;
+    if (!dyn_vaddr)
+        return;
+
+    local_elf_dyn_t *dyn = (local_elf_dyn_t *)dyn_vaddr;
+    size_t relasz = 0;
+    size_t pltrelsz = 0;
+
+    for (size_t d = 0; dyn[d].d_tag != DT_NULL; d++) {
+        switch (dyn[d].d_tag) {
+        case DT_STRTAB:
+            h->strtab = (char *)dl_adjust_ptr(base_addr, dyn[d].d_un.d_ptr);
+            break;
+        case DT_STRSZ:
+            h->str_size = (size_t)dyn[d].d_un.d_val;
+            break;
+        case DT_SYMTAB:
+            h->symtab = (local_elf_sym_t *)dl_adjust_ptr(base_addr, dyn[d].d_un.d_ptr);
+            break;
+        case DT_HASH: {
+            uint32_t *ht = (uint32_t *)dl_adjust_ptr(base_addr, dyn[d].d_un.d_ptr);
+            if (ht && ht[0] > 0 && ht[1] > 0) {
+                h->nbucket = ht[0];
+                h->nchain = ht[1];
+                h->buckets = &ht[2];
+                h->chains = &ht[2 + ht[0]];
+                h->sym_count = ht[1];
+            }
+            break;
+        }
+        case DT_RELA:
+            if (out_rela_dyn)
+                *out_rela_dyn = (local_elf_rela_t *)dl_adjust_ptr(base_addr, dyn[d].d_un.d_ptr);
+            break;
+        case DT_RELASZ:
+            relasz = (size_t)dyn[d].d_un.d_val;
+            break;
+        case DT_JMPREL:
+            if (out_rela_plt)
+                *out_rela_plt = (local_elf_rela_t *)dl_adjust_ptr(base_addr, dyn[d].d_un.d_ptr);
+            break;
+        case DT_PLTRELSZ:
+            pltrelsz = (size_t)dyn[d].d_un.d_val;
+            break;
+        }
+    }
+
+    if (h->strtab && h->str_size == 0)
+        h->str_size = 0x7FFFFFFFU;
+    if (out_rela_dyn_cnt && out_rela_dyn && *out_rela_dyn && relasz)
+        *out_rela_dyn_cnt = relasz / sizeof(local_elf_rela_t);
+    if (out_rela_plt_cnt && out_rela_plt && *out_rela_plt && pltrelsz)
+        *out_rela_plt_cnt = pltrelsz / sizeof(local_elf_rela_t);
+}
+
+static local_elf_sym_t *lookup_sym_struct_in_handle(dl_handle_t *h, const char *symbol, uint32_t hash) {
     if (!h || !h->symtab || !h->strtab)
         return NULL;
 
+    if (h->buckets && h->chains && h->nbucket > 0 && h->nchain > 0) {
+        uint32_t idx = h->buckets[hash % h->nbucket];
+        while (idx != 0 && idx < h->nchain) {
+            local_elf_sym_t *sym = &h->symtab[idx];
+            if (sym->st_shndx != 0 && sym->st_name < h->str_size &&
+                strcmp(h->strtab + sym->st_name, symbol) == 0) {
+                return sym;
+            }
+            idx = h->chains[idx];
+        }
+        return NULL;
+    }
+
     for (size_t i = 0; i < h->sym_count; i++) {
         local_elf_sym_t *sym = &h->symtab[i];
-        if (sym->st_name < h->str_size) {
-            const char *name = h->strtab + sym->st_name;
-            if (strcmp(name, symbol) == 0 && sym->st_shndx != 0) {
-                return (void *)(h->base_addr + sym->st_value);
-            }
+        if (sym->st_shndx != 0 && sym->st_name < h->str_size &&
+            strcmp(h->strtab + sym->st_name, symbol) == 0) {
+            return sym;
         }
     }
     return NULL;
 }
 
-static local_elf_sym_t *find_defining_symbol(const char *sym_name, dl_handle_t **out_handle) {
+static void *find_symbol_in_handle(dl_handle_t *h, const char *symbol, uint32_t hash) {
+    local_elf_sym_t *sym = lookup_sym_struct_in_handle(h, symbol, hash);
+    return sym ? (void *)(h->base_addr + sym->st_value) : NULL;
+}
+
+static local_elf_sym_t *find_defining_symbol_hash(const char *sym_name, uint32_t hash, dl_handle_t **out_handle) {
     if (!sym_name || !*sym_name) return NULL;
     local_elf_sym_t *weak_sym = NULL;
     dl_handle_t *weak_h = NULL;
 
     for (size_t s = 0; s < g_dl_count; s++) {
         dl_handle_t *dh = &g_dl_handles[s];
-        if (!dh->symtab || !dh->strtab) continue;
-        for (size_t k = 0; k < dh->sym_count; k++) {
-            if (dh->symtab[k].st_shndx != 0 && dh->symtab[k].st_name < dh->str_size) {
-                if (strcmp(dh->strtab + dh->symtab[k].st_name, sym_name) == 0) {
-                    uint8_t bind = dh->symtab[k].st_info >> 4;
-                    if (bind != 2 /* STB_WEAK */) {
-                        if (out_handle) *out_handle = dh;
-                        return &dh->symtab[k];
-                    } else if (!weak_sym) {
-                        weak_sym = &dh->symtab[k];
-                        weak_h = dh;
-                    }
-                }
+        local_elf_sym_t *sym = lookup_sym_struct_in_handle(dh, sym_name, hash);
+        if (sym) {
+            uint8_t bind = sym->st_info >> 4;
+            if (bind != 2 /* STB_WEAK */) {
+                if (out_handle) *out_handle = dh;
+                return sym;
+            } else if (!weak_sym) {
+                weak_sym = sym;
+                weak_h = dh;
             }
         }
     }
@@ -325,15 +450,44 @@ static local_elf_sym_t *find_defining_symbol(const char *sym_name, dl_handle_t *
     return NULL;
 }
 
+static void *resolve_symbol_global(const char *symbol, uint32_t hash) {
+    void *built_in = find_builtin_symbol(symbol, hash);
+    if (built_in)
+        return built_in;
+
+    dl_handle_t *def_h = NULL;
+    local_elf_sym_t *def_sym = find_defining_symbol_hash(symbol, hash, &def_h);
+    if (def_sym && def_h)
+        return (void *)(def_h->base_addr + def_sym->st_value);
+    return NULL;
+}
+
 static void init_main_binary_symbols(void) {
     if (g_main_initialized)
         return;
     g_main_initialized = 1;
 
+    /* Fast path: register objects already loaded and relocated by the kernel ELF loader */
+    if (__szpont_loaded_so_count > 0) {
+        for (size_t i = 0; i < __szpont_loaded_so_count && g_dl_count < MAX_DL_HANDLES; i++) {
+            szpont_loaded_so_t *so = &__szpont_loaded_sos[i];
+            dl_handle_t *h = &g_dl_handles[g_dl_count++];
+            memset(h, 0, sizeof(dl_handle_t));
+            strncpy(h->name, so->name, sizeof(h->name) - 1);
+            h->base_addr = so->base_vaddr;
+            h->inits_done = 1;
+            h->tls_mod_id = so->tls_mod_id ? so->tls_mod_id : (i + 1);
+            if (so->dyn_vaddr) {
+                dl_parse_dynamic(so->base_vaddr, so->dyn_vaddr, h, NULL, NULL, NULL, NULL);
+            }
+        }
+        return;
+    }
+
     int fd = -1;
     char path[256] = {0};
 
-    /* 1. Try reading executable path from /proc/self/exe */
+    /* Static binary fallback: read executable path from /proc/self/exe */
     int pfd = open("/proc/self/exe", O_RDONLY, 0);
     if (pfd >= 0) {
         ssize_t n = read(pfd, path, sizeof(path) - 1);
@@ -353,18 +507,6 @@ static void init_main_binary_symbols(void) {
                     snprintf(full, sizeof(full), "/bin/%s", path);
                     fd = open(full, O_RDONLY, 0);
                 }
-            }
-        }
-    }
-
-    /* 2. Fallback to common main binaries */
-    if (fd < 0) {
-        const char *main_paths[] = {"/usr/bin/Xorg", "/bin/Xorg", "/bin/xdemo", "/bin/sh", "/bin/init", NULL};
-        for (int i = 0; main_paths[i] != NULL; i++) {
-            fd = open(main_paths[i], O_RDONLY, 0);
-            if (fd >= 0) {
-                strncpy(path, main_paths[i], sizeof(path) - 1);
-                break;
             }
         }
     }
@@ -391,11 +533,11 @@ static void init_main_binary_symbols(void) {
             if (read(fd, shdrs, shdr_size) == (ssize_t)shdr_size) {
                 int sym_idx = -1;
                 for (uint16_t i = 0; i < ehdr.e_shnum; i++) {
-                    if (shdrs[i].sh_type == SHT_SYMTAB) {
+                    if (shdrs[i].sh_type == SHT_DYNSYM) {
                         sym_idx = i;
                         break;
                     }
-                    if (shdrs[i].sh_type == SHT_DYNSYM && sym_idx < 0) {
+                    if (shdrs[i].sh_type == SHT_SYMTAB && sym_idx < 0) {
                         sym_idx = i;
                     }
                 }
@@ -424,7 +566,7 @@ static void init_main_binary_symbols(void) {
                         dl_handle_t *h = &g_dl_handles[g_dl_count++];
                         memset(h, 0, sizeof(dl_handle_t));
                         strncpy(h->name, "main", sizeof(h->name) - 1);
-                        h->base_addr = 0; /* Fixed virtual address for executable */
+                        h->base_addr = 0;
                         h->symtab = symtab;
                         h->sym_count = sym_count;
                         h->strtab = strtab;
@@ -438,23 +580,6 @@ static void init_main_binary_symbols(void) {
         }
     }
     close(fd);
-
-    /* Preload core system shared libraries so dynamic symbols are available to all modules */
-    const char *preload_libs[] = {
-        "libdrm.so",
-        "libgbm.so",
-        "libpixman-1.so",
-        "libm.so",
-        "libc.so",
-        "libepoxy.so",
-        "libEGL.so",
-        "libGL.so",
-        "libGLESv2.so",
-        NULL
-    };
-    for (int i = 0; preload_libs[i]; i++) {
-        dlopen(preload_libs[i], RTLD_GLOBAL);
-    }
 }
 
 void *dlsym(void *handle, const char *symbol) {
@@ -464,47 +589,61 @@ void *dlsym(void *handle, const char *symbol) {
     }
 
     init_main_binary_symbols();
+    uint32_t hash = dl_elf_hash(symbol);
 
-    /* 1. Check built-in system symbols (libc / libdrm) */
-    void *built_in = find_builtin_symbol(symbol);
+    /* 1. Check built-in system symbols (libc) */
+    void *built_in = find_builtin_symbol(symbol, hash);
     if (built_in) {
         return built_in;
     }
 
     if (handle == RTLD_DEFAULT || handle == NULL) {
-        /* Search all loaded libraries */
-        for (size_t i = 0; i < g_dl_count; i++) {
-            void *ptr = find_symbol_in_handle(&g_dl_handles[i], symbol);
-            if (ptr) return ptr;
-        }
+        dl_handle_t *def_h = NULL;
+        local_elf_sym_t *def_sym = find_defining_symbol_hash(symbol, hash, &def_h);
+        if (def_sym && def_h)
+            return (void *)(def_h->base_addr + def_sym->st_value);
         set_dlerror("dlsym: symbol not found in global scope");
         return NULL;
     }
 
     dl_handle_t *h = (dl_handle_t *)handle;
-    void *ptr = find_symbol_in_handle(h, symbol);
+    void *ptr = find_symbol_in_handle(h, symbol, hash);
     if (ptr) {
         return ptr;
     }
 
     /* Fallback: search global scope */
-    for (size_t i = 0; i < g_dl_count; i++) {
-        ptr = find_symbol_in_handle(&g_dl_handles[i], symbol);
-        if (ptr) return ptr;
-    }
+    dl_handle_t *def_h = NULL;
+    local_elf_sym_t *def_sym = find_defining_symbol_hash(symbol, hash, &def_h);
+    if (def_sym && def_h)
+        return (void *)(def_h->base_addr + def_sym->st_value);
 
     set_dlerror("dlsym: symbol not found");
     return NULL;
 }
 
+static int dl_read_full(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = read(fd, p + done, len - done);
+        if (n <= 0)
+            return -1;
+        done += (size_t)n;
+    }
+    return 0;
+}
+
 void *dlopen(const char *filename, int flags) {
-    (void)flags;
-
-    init_main_binary_symbols();
-
     if (!filename) {
+        init_main_binary_symbols();
         /* Return global handle (RTLD_DEFAULT) */
         return RTLD_DEFAULT;
+    }
+
+    /* Register kernel-loaded objects first (O(N) in memory, no I/O) */
+    if (__szpont_loaded_so_count > 0 && !g_main_initialized) {
+        init_main_binary_symbols();
     }
 
     /* Check if already loaded */
@@ -539,8 +678,7 @@ void *dlopen(const char *filename, int flags) {
             }
         }
         if (fd < 0) {
-            /* Fallback: if absolute path does not exist (e.g. host build sysroot leakage),
-             * extract basename and search in standard library directories */
+            /* Fallback: extract basename and search in standard library directories */
             const char *base = strrchr(filename, '/');
             if (base && *(base + 1)) {
                 filename = base + 1;
@@ -550,19 +688,20 @@ void *dlopen(const char *filename, int flags) {
 
     if (filename[0] != '/') {
         const char *search_dirs[] = {
+            "/lib",
+            "/usr/lib",
+            "/usr/lib/xorg/modules",
             "/usr/lib/dri",
             "/lib/dri",
             "/usr/lib/xorg/modules/drivers",
             "/usr/lib/xorg/modules/input",
+            "/usr/lib/xorg/modules/xlibre-25",
             "/usr/lib/xorg/modules/xlibre-25/drivers",
             "/usr/lib/xorg/modules/xlibre-25/input",
-            "/usr/lib/xorg/modules/xlibre-25",
-            "/usr/lib/xorg/modules",
-            "/lib",
-            "/usr/lib",
             NULL
         };
 
+        int has_so = (strstr(filename, ".so") != NULL);
         char base_fname[128];
         strncpy(base_fname, filename, sizeof(base_fname) - 1);
         base_fname[sizeof(base_fname) - 1] = '\0';
@@ -582,17 +721,19 @@ void *dlopen(const char *filename, int flags) {
                 if (fd >= 0) break;
             }
 
-            snprintf(path, sizeof(path), "%s/%s.so", search_dirs[i], filename);
-            fd = open(path, O_RDONLY, 0);
-            if (fd >= 0) break;
+            if (!has_so) {
+                snprintf(path, sizeof(path), "%s/%s_drv.so", search_dirs[i], filename);
+                fd = open(path, O_RDONLY, 0);
+                if (fd >= 0) break;
 
-            snprintf(path, sizeof(path), "%s/lib%s.so", search_dirs[i], filename);
-            fd = open(path, O_RDONLY, 0);
-            if (fd >= 0) break;
+                snprintf(path, sizeof(path), "%s/%s.so", search_dirs[i], filename);
+                fd = open(path, O_RDONLY, 0);
+                if (fd >= 0) break;
 
-            snprintf(path, sizeof(path), "%s/%s_drv.so", search_dirs[i], filename);
-            fd = open(path, O_RDONLY, 0);
-            if (fd >= 0) break;
+                snprintf(path, sizeof(path), "%s/lib%s.so", search_dirs[i], filename);
+                fd = open(path, O_RDONLY, 0);
+                if (fd >= 0) break;
+            }
         }
     }
 
@@ -600,6 +741,8 @@ void *dlopen(const char *filename, int flags) {
         set_dlerror("dlopen: file not found");
         return NULL;
     }
+
+    init_main_binary_symbols();
 
     local_elf_ehdr_t ehdr;
     if (read(fd, &ehdr, sizeof(ehdr)) != sizeof(ehdr)) {
@@ -652,7 +795,7 @@ extern size_t __szpont_tls_mod_count;
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
 
                         lseek(fd, phdrs[i].p_offset, SEEK_SET);
-                        read(fd, (void *)vaddr, phdrs[i].p_filesz);
+                        dl_read_full(fd, (void *)vaddr, phdrs[i].p_filesz);
                         if (phdrs[i].p_memsz > phdrs[i].p_filesz) {
                             memset((void *)(vaddr + phdrs[i].p_filesz), 0,
                                    phdrs[i].p_memsz - phdrs[i].p_filesz);
@@ -678,18 +821,23 @@ extern size_t __szpont_tls_mod_count;
         }
     }
 
-    /* 2. Read Section Headers to extract Symbol & String Tables and Relocations */
-    local_elf_sym_t *symtab = NULL;
-    size_t sym_count = 0;
-    char *strtab = NULL;
-    size_t str_size = 0;
-
+    dl_handle_t tmp_h;
+    memset(&tmp_h, 0, sizeof(tmp_h));
     local_elf_rela_t *rela_dyn = NULL;
     size_t rela_dyn_count = 0;
     local_elf_rela_t *rela_plt = NULL;
     size_t rela_plt_count = 0;
+    int rela_heap_alloc = 0;
 
-    if (ehdr.e_shoff && ehdr.e_shnum) {
+    /* 2. Prefer direct in-memory PT_DYNAMIC tables (already mapped by PT_LOAD) */
+    if (dyn_vaddr) {
+        dl_parse_dynamic(base_addr, dyn_vaddr, &tmp_h,
+                         &rela_dyn, &rela_dyn_count,
+                         &rela_plt, &rela_plt_count);
+    }
+
+    /* Fallback to section headers only if PT_DYNAMIC lacked symbol/string tables */
+    if ((!tmp_h.symtab || !tmp_h.strtab) && ehdr.e_shoff && ehdr.e_shnum) {
         size_t shdr_size = (size_t)ehdr.e_shentsize * ehdr.e_shnum;
         local_elf_shdr_t *shdrs = (local_elf_shdr_t *)malloc(shdr_size);
         if (shdrs) {
@@ -701,7 +849,7 @@ extern size_t __szpont_tls_mod_count;
                     shstrtab = (char *)malloc(shdrs[ehdr.e_shstrndx].sh_size);
                     if (shstrtab) {
                         lseek(fd, shdrs[ehdr.e_shstrndx].sh_offset, SEEK_SET);
-                        read(fd, shstrtab, shdrs[ehdr.e_shstrndx].sh_size);
+                        dl_read_full(fd, shstrtab, shdrs[ehdr.e_shstrndx].sh_size);
                     }
                 }
 
@@ -713,40 +861,42 @@ extern size_t __szpont_tls_mod_count;
                     } else if (shdrs[i].sh_type == SHT_DYNAMIC && dyn_vaddr == 0) {
                         dyn_vaddr = base_addr + shdrs[i].sh_addr;
                         dyn_memsz = shdrs[i].sh_size;
-                    } else if (shdrs[i].sh_type == SHT_RELA) {
+                    } else if (shdrs[i].sh_type == SHT_RELA && rela_dyn == NULL && rela_plt == NULL) {
                         if (shstrtab && strcmp(shstrtab + shdrs[i].sh_name, ".rela.plt") == 0) {
                             rela_plt_count = shdrs[i].sh_size / sizeof(local_elf_rela_t);
                             rela_plt = (local_elf_rela_t *)malloc(shdrs[i].sh_size);
                             if (rela_plt) {
                                 lseek(fd, shdrs[i].sh_offset, SEEK_SET);
-                                read(fd, rela_plt, shdrs[i].sh_size);
+                                dl_read_full(fd, rela_plt, shdrs[i].sh_size);
+                                rela_heap_alloc = 1;
                             }
                         } else {
                             rela_dyn_count = shdrs[i].sh_size / sizeof(local_elf_rela_t);
                             rela_dyn = (local_elf_rela_t *)malloc(shdrs[i].sh_size);
                             if (rela_dyn) {
                                 lseek(fd, shdrs[i].sh_offset, SEEK_SET);
-                                read(fd, rela_dyn, shdrs[i].sh_size);
+                                dl_read_full(fd, rela_dyn, shdrs[i].sh_size);
+                                rela_heap_alloc = 1;
                             }
                         }
                     }
                 }
 
-                if (sym_idx >= 0) {
+                if (sym_idx >= 0 && !tmp_h.symtab) {
                     uint32_t str_idx = shdrs[sym_idx].sh_link;
-                    sym_count = shdrs[sym_idx].sh_size / sizeof(local_elf_sym_t);
-                    symtab = (local_elf_sym_t *)malloc(shdrs[sym_idx].sh_size);
-                    if (symtab) {
+                    tmp_h.sym_count = shdrs[sym_idx].sh_size / sizeof(local_elf_sym_t);
+                    tmp_h.symtab = (local_elf_sym_t *)malloc(shdrs[sym_idx].sh_size);
+                    if (tmp_h.symtab) {
                         lseek(fd, shdrs[sym_idx].sh_offset, SEEK_SET);
-                        read(fd, symtab, shdrs[sym_idx].sh_size);
+                        dl_read_full(fd, tmp_h.symtab, shdrs[sym_idx].sh_size);
                     }
 
                     if (str_idx < ehdr.e_shnum) {
-                        str_size = shdrs[str_idx].sh_size;
-                        strtab = (char *)malloc(str_size);
-                        if (strtab) {
+                        tmp_h.str_size = shdrs[str_idx].sh_size;
+                        tmp_h.strtab = (char *)malloc(tmp_h.str_size);
+                        if (tmp_h.strtab) {
                             lseek(fd, shdrs[str_idx].sh_offset, SEEK_SET);
-                            read(fd, strtab, str_size);
+                            dl_read_full(fd, tmp_h.strtab, tmp_h.str_size);
                         }
                     }
                 }
@@ -758,14 +908,16 @@ extern size_t __szpont_tls_mod_count;
 
     close(fd);
 
+    local_elf_sym_t *symtab = tmp_h.symtab;
+    size_t sym_count = tmp_h.sym_count;
+    char *strtab = tmp_h.strtab;
+    size_t str_size = tmp_h.str_size;
+
     dl_handle_t *h = &g_dl_handles[g_dl_count++];
-    memset(h, 0, sizeof(dl_handle_t));
+    *h = tmp_h;
     strncpy(h->name, filename, sizeof(h->name) - 1);
+    h->name[sizeof(h->name) - 1] = '\0';
     h->base_addr = base_addr;
-    h->symtab = symtab;
-    h->sym_count = sym_count;
-    h->strtab = strtab;
-    h->str_size = str_size;
     h->inits_done = 0;
     h->tls_mod_id = dl_mod_id;
 
@@ -777,7 +929,7 @@ extern size_t __szpont_tls_mod_count;
 
         for (size_t d = 0; dyn[d].d_tag != DT_NULL; d++) {
             if (dyn[d].d_tag == DT_STRTAB) {
-                dt_strtab_vaddr = base_addr + dyn[d].d_un.d_ptr;
+                dt_strtab_vaddr = dl_adjust_ptr(base_addr, dyn[d].d_un.d_ptr);
             } else if (dyn[d].d_tag == DT_STRSZ) {
                 dt_strsz = dyn[d].d_un.d_val;
             }
@@ -803,7 +955,7 @@ extern size_t __szpont_tls_mod_count;
         }
     }
 
-    /* 4. Apply Dynamic Relocations (R_X86_64_RELATIVE, R_X86_64_64, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT) */
+    /* 4. Apply Dynamic Relocations (O(1) hashed lookups) */
     for (int pass = 0; pass < 2; pass++) {
         local_elf_rela_t *relas = (pass == 0) ? rela_dyn : rela_plt;
         size_t count = (pass == 0) ? rela_dyn_count : rela_plt_count;
@@ -811,12 +963,15 @@ extern size_t __szpont_tls_mod_count;
 
         for (size_t j = 0; j < count; j++) {
             uint64_t type = ELF64_R_TYPE(relas[j].r_info);
-            uint64_t sym_idx = ELF64_R_SYM(relas[j].r_info);
             uint64_t *target = (uint64_t *)(base_addr + relas[j].r_offset);
 
             if (type == R_X86_64_RELATIVE) {
                 *target = (uint64_t)(base_addr + relas[j].r_addend);
-            } else if (type == R_X86_64_64 || type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT) {
+                continue;
+            }
+
+            uint64_t sym_idx = ELF64_R_SYM(relas[j].r_info);
+            if (type == R_X86_64_64 || type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT) {
                 const char *sym_name = "";
                 if (sym_idx < sym_count && symtab && strtab) {
                     if (symtab[sym_idx].st_name < str_size) {
@@ -826,7 +981,8 @@ extern size_t __szpont_tls_mod_count;
 
                 void *sym_val = NULL;
                 if (*sym_name) {
-                    sym_val = dlsym(RTLD_DEFAULT, sym_name);
+                    uint32_t sh = dl_elf_hash(sym_name);
+                    sym_val = resolve_symbol_global(sym_name, sh);
                     if (!sym_val && symtab && symtab[sym_idx].st_shndx != 0) {
                         sym_val = (void *)(base_addr + symtab[sym_idx].st_value);
                     }
@@ -849,35 +1005,21 @@ extern size_t __szpont_tls_mod_count;
                     } else if (strtab && symtab[sym_idx].st_name < str_size) {
                         const char *sym_name = strtab + symtab[sym_idx].st_name;
                         dl_handle_t *def_h = NULL;
-                        local_elf_sym_t *def_sym = find_defining_symbol(sym_name, &def_h);
+                        local_elf_sym_t *def_sym = find_defining_symbol_hash(sym_name, dl_elf_hash(sym_name), &def_h);
                         if (def_sym && def_h) {
                             mod_id = def_h->tls_mod_id ? def_h->tls_mod_id : 1;
                         }
                     }
                 }
                 *target = mod_id;
-            } else if (type == R_X86_64_DTPOFF64) {
+            } else if (type == R_X86_64_DTPOFF64 || type == R_X86_64_TPOFF64) {
                 uint64_t offset = relas[j].r_addend;
                 if (sym_idx != 0 && symtab && sym_idx < sym_count) {
                     if (symtab[sym_idx].st_shndx != 0) {
                         offset += symtab[sym_idx].st_value;
                     } else if (strtab && symtab[sym_idx].st_name < str_size) {
                         const char *sym_name = strtab + symtab[sym_idx].st_name;
-                        local_elf_sym_t *def_sym = find_defining_symbol(sym_name, NULL);
-                        if (def_sym) {
-                            offset += def_sym->st_value;
-                        }
-                    }
-                }
-                *target = offset;
-            } else if (type == R_X86_64_TPOFF64) {
-                uint64_t offset = relas[j].r_addend;
-                if (sym_idx != 0 && symtab && sym_idx < sym_count) {
-                    if (symtab[sym_idx].st_shndx != 0) {
-                        offset += symtab[sym_idx].st_value;
-                    } else if (strtab && symtab[sym_idx].st_name < str_size) {
-                        const char *sym_name = strtab + symtab[sym_idx].st_name;
-                        local_elf_sym_t *def_sym = find_defining_symbol(sym_name, NULL);
+                        local_elf_sym_t *def_sym = find_defining_symbol_hash(sym_name, dl_elf_hash(sym_name), NULL);
                         if (def_sym) {
                             offset += def_sym->st_value;
                         }
@@ -886,7 +1028,8 @@ extern size_t __szpont_tls_mod_count;
                 *target = offset;
             }
         }
-        free(relas);
+        if (rela_heap_alloc)
+            free(relas);
     }
 
     /* 5. Execute ELF constructors (DT_INIT and DT_INIT_ARRAY) */

@@ -4,6 +4,7 @@
 #include <hb.h>
 #include <hb-ft.h>
 #include <cstdio>
+#include <algorithm>
 #include <fstream>
 #include <unistd.h>
 
@@ -72,15 +73,17 @@ void FontDatabase::add_font_path(const std::string &path) {
 std::string FontDatabase::resolve_font_path(const Font &font) {
     std::vector<std::string> candidates;
 
-    if (font.family() == "DejaVu Sans Mono" || font.family() == "monospace") {
-        candidates.push_back("DejaVuSansMono.ttf");
-    } else if (font.is_bold()) {
-        candidates.push_back("Inter-Bold.ttf");
-        candidates.push_back("DejaVuSansMono.ttf");
-    } else {
-        candidates.push_back("Inter-Regular.ttf");
-        candidates.push_back("DejaVuSansMono.ttf");
+    auto family = font.family();
+    family.erase(std::remove(family.begin(), family.end(), ' '), family.end());
+    if (!family.empty() && family.find_first_not_of(
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos) {
+        if (font.is_bold()) candidates.push_back(family + "-Bold.ttf");
+        candidates.push_back(family + "-Regular.ttf");
+        candidates.push_back(family + ".ttf");
     }
+    if (font.family() == "monospace") candidates.push_back("DejaVuSansMono.ttf");
+    candidates.push_back(font.is_bold() ? "Inter-Bold.ttf" : "Inter-Regular.ttf");
+    candidates.push_back("DejaVuSansMono.ttf");
 
     for (const auto &dir : search_paths_) {
         for (const auto &file : candidates) {
@@ -145,6 +148,12 @@ FontMetrics FontDatabase::get_metrics(const Font &font) {
     m.height = m.ascent + m.descent;
     m.line_gap = 2;
     return m;
+}
+
+uint32_t FontDatabase::glyph_index(const Font &font, uint32_t codepoint) {
+    auto handle = get_face(font);
+    if (!handle || !handle->ft_face) return 0;
+    return FT_Get_Char_Index(handle->ft_face, codepoint);
 }
 
 } // namespace SzpontUI

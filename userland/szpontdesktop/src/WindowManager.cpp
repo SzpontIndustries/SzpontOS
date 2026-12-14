@@ -1,702 +1,729 @@
+/*
+ * Szpont Experience X11 window manager
+ * (C) Copyright by Szpont Industries. All rights reserved.
+ */
 #include "WindowManager.hpp"
+#include "RoundedShape.hpp"
+#include <SzpontUI/Gfx/Artwork.hpp>
+#include <SzpontUI/Theme/Theme.hpp>
+#include <X11/Xatom.h>
+#include <X11/keysym.h>
+#include <X11/cursorfont.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/shape.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <unistd.h>
-#include <algorithm>
-#include <X11/Xutil.h>
-#include <X11/Xatom.h>
-#include <X11/keysym.h>
 
 namespace SzpontDesktop {
+using SzpontUI::Rect;
+using SzpontUI::Size;
+using SzpontUI::Point;
+using SzpontUI::Symbol;
+using SzpontUI::ui_px;
 
-static unsigned long make_hex_color(Display *dpy, int screen, uint32_t hex) {
-    (void)dpy; (void)screen;
-    return (unsigned long)(hex & 0x00FFFFFF);
+namespace {
+int redirect_error = 0;
+int claim_error(Display *, XErrorEvent *event) { redirect_error = event->error_code; return 0; }
+
+int window_error(Display *display, XErrorEvent *event) {
+    // Clients can withdraw or exit between delivery of an event and our next request.
+    if (event->error_code != BadWindow && event->error_code != BadDrawable &&
+        event->error_code != BadMatch && event->error_code != BadAccess) {
+        char message[128]{};
+        XGetErrorText(display, event->error_code, message, sizeof(message));
+        fprintf(stderr, "[szpontdesktop] X11: %s (%d)\n", message, event->request_code);
+    }
+    return 0;
 }
 
-WindowManager::WindowManager(Display *dpy, int screen, Window root, const DesktopConfig &config)
-    : dpy_(dpy), screen_(screen), root_(root), config_(config) {
-    screen_w_ = DisplayWidth(dpy_, screen_);
-    screen_h_ = DisplayHeight(dpy_, screen_);
+unsigned long pixel(SzpontUI::Color color) { return color.to_argb() & 0xFFFFFF; }
 }
+
+WindowManager::WindowManager(Display *display, int screen, Window root)
+    : display_(display), screen_(screen), root_(root),
+      size_(DisplayWidth(display, screen), DisplayHeight(display, screen)),
+      workarea_(0, 0, size_.width, size_.height) {}
 
 WindowManager::~WindowManager() {
-    if (gc_) {
-        XFreeGC(dpy_, gc_);
-        gc_ = nullptr;
+    XUngrabKeyboard(display_, CurrentTime);
+    XUngrabPointer(display_, CurrentTime);
+    XUngrabKey(display_, AnyKey, AnyModifier, root_);
+    XUngrabButton(display_, AnyButton, AnyModifier, root_);
+    while (!clients_.empty()) remove(*clients_.back(), false);
+    if (check_window_) {
+        for (const char *name : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
+                                 "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
+                                 "_NET_CURRENT_DESKTOP"}) {
+            XDeleteProperty(display_, root_, atom(name));
+        }
+        XDestroyWindow(display_, check_window_);
     }
+    if (gc_) XFreeGC(display_, gc_);
+    XSync(display_, False);
 }
 
-void WindowManager::initialize() {
-    gc_ = XCreateGC(dpy_, root_, 0, nullptr);
-
-    int shape_ev, shape_err;
-    has_shape_ = XShapeQueryExtension(dpy_, &shape_ev, &shape_err);
-    printf("[szpontdesktop] XShape extension: %s\n",
-           has_shape_ ? "available (rounded borders enabled)" : "unavailable");
-
-    col_win_edge_active_ = make_hex_color(dpy_, screen_, 0x3a4252);
-    col_win_edge_inact_  = make_hex_color(dpy_, screen_, 0x242832);
-    col_title_active_    = make_hex_color(dpy_, screen_, 0x181b24);
-    col_title_inact_     = make_hex_color(dpy_, screen_, 0x12141a);
-    col_title_highlight_ = make_hex_color(dpy_, screen_, 0x2e3544);
-    col_title_divider_   = make_hex_color(dpy_, screen_, 0x262c38);
-    col_traffic_close_   = make_hex_color(dpy_, screen_, 0xff5f56);
-    col_traffic_min_     = make_hex_color(dpy_, screen_, 0xffbd2e);
-    col_traffic_max_     = make_hex_color(dpy_, screen_, 0x27c93f);
-    col_traffic_idle_    = make_hex_color(dpy_, screen_, 0x323846);
-    col_traffic_border_  = make_hex_color(dpy_, screen_, 0x1e222c);
-    col_text_white_      = make_hex_color(dpy_, screen_, 0xf1f5f9);
-    col_text_muted_      = make_hex_color(dpy_, screen_, 0x64748b);
-
-    // Select SubstructureRedirect & Notify on root to intercept client window creation
-    XSelectInput(dpy_, root_, SubstructureRedirectMask | SubstructureNotifyMask);
-    XGrabButton(dpy_, 1, Mod1Mask, root_, True, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None);
-
-    // Global Key shortcuts
-    KeyCode kc_1  = XKeysymToKeycode(dpy_, XK_1);
-    KeyCode kc_2  = XKeysymToKeycode(dpy_, XK_2);
-    KeyCode kc_3  = XKeysymToKeycode(dpy_, XK_3);
-    KeyCode kc_4  = XKeysymToKeycode(dpy_, XK_4);
-    KeyCode kc_q  = XKeysymToKeycode(dpy_, XK_q);
-    KeyCode kc_w  = XKeysymToKeycode(dpy_, XK_w);
-    KeyCode kc_f4 = XKeysymToKeycode(dpy_, XK_F4);
-    KeyCode kc_tab = XKeysymToKeycode(dpy_, XK_Tab);
-    KeyCode kc_super = XKeysymToKeycode(dpy_, XK_Super_L);
-    KeyCode kc_f1  = XKeysymToKeycode(dpy_, XK_F1);
-    KeyCode kc_space = XKeysymToKeycode(dpy_, XK_space);
-    KeyCode kc_m  = XKeysymToKeycode(dpy_, XK_m);
-
-    if (kc_1)  XGrabKey(dpy_, kc_1,  Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_2)  XGrabKey(dpy_, kc_2,  Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_3)  XGrabKey(dpy_, kc_3,  Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_4)  XGrabKey(dpy_, kc_4,  Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_q)  XGrabKey(dpy_, kc_q,  Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_w)  XGrabKey(dpy_, kc_w,  Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_f4) XGrabKey(dpy_, kc_f4, Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_tab) XGrabKey(dpy_, kc_tab, Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_super) XGrabKey(dpy_, kc_super, AnyModifier, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_f1) XGrabKey(dpy_, kc_f1, Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_space) XGrabKey(dpy_, kc_space, Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
-    if (kc_m)  XGrabKey(dpy_, kc_m,  Mod1Mask, root_, True, GrabModeAsync, GrabModeAsync);
+Atom WindowManager::atom(const char *name) const {
+    if (!name) return None;
+    auto it = atom_cache_.find(name);
+    if (it != atom_cache_.end()) return it->second;
+    Atom a = XInternAtom(display_, name, False);
+    atom_cache_.emplace(name, a);
+    return a;
 }
 
-ClientWindow *WindowManager::find_by_client(Window client) const {
-    for (const auto &cw : clients_) {
-        if (cw->client == client) return cw.get();
+bool WindowManager::initialize() {
+    XSync(display_, False);
+    redirect_error = 0;
+    auto previous = XSetErrorHandler(claim_error);
+    XSelectInput(display_, root_, SubstructureRedirectMask | SubstructureNotifyMask | StructureNotifyMask);
+    XSync(display_, False);
+    if (redirect_error) { XSetErrorHandler(previous); return false; }
+    XSetErrorHandler(window_error);
+
+    gc_ = XCreateGC(display_, root_, 0, nullptr);
+    Cursor cursor = XCreateFontCursor(display_, XC_left_ptr);
+    if (cursor) {
+        XDefineCursor(display_, root_, cursor);
+        XFreeCursor(display_, cursor);
     }
+    int event_base = 0, error_base = 0;
+    shape_ = XShapeQueryExtension(display_, &event_base, &error_base);
+    check_window_ = XCreateSimpleWindow(display_, root_, -1, -1, 1, 1, 0, 0, 0);
+    Atom check = atom("_NET_SUPPORTING_WM_CHECK");
+    for (auto window : {root_, check_window_}) {
+        XChangeProperty(display_, window, check, XA_WINDOW, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&check_window_), 1);
+    }
+    const char name[] = "Szpont Experience";
+    XChangeProperty(display_, check_window_, atom("_NET_WM_NAME"), atom("UTF8_STRING"), 8,
+                    PropModeReplace, reinterpret_cast<const unsigned char *>(name), sizeof(name) - 1);
+    std::vector<Atom> supported;
+    for (const char *item : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
+                             "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
+                             "_NET_CURRENT_DESKTOP", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
+                             "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN",
+                             "_NET_WM_STATE_FULLSCREEN", "_NET_CLOSE_WINDOW", "_NET_WM_NAME"}) {
+        supported.push_back(atom(item));
+    }
+    XChangeProperty(display_, root_, atom("_NET_SUPPORTED"), XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(supported.data()), supported.size());
+    const unsigned long one = 1, zero = 0;
+    XChangeProperty(display_, root_, atom("_NET_NUMBER_OF_DESKTOPS"), XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(&one), 1);
+    XChangeProperty(display_, root_, atom("_NET_CURRENT_DESKTOP"), XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(&zero), 1);
+
+    for (auto key : {XK_1, XK_2, XK_3, XK_4, XK_q, XK_w, XK_F4, XK_Tab, XK_F1, XK_space, XK_m}) {
+        auto code = XKeysymToKeycode(display_, key);
+        if (!code) continue;
+        for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask}) {
+            XGrabKey(display_, code, Mod1Mask | noise, root_, False, GrabModeAsync, GrabModeAsync);
+        }
+    }
+    for (auto key : {XK_Super_L, XK_Super_R, XK_Left, XK_Right, XK_Up, XK_Down}) {
+        auto code = XKeysymToKeycode(display_, key);
+        if (!code) continue;
+        if (key == XK_Super_L || key == XK_Super_R) {
+            XGrabKey(display_, code, AnyModifier, root_, False, GrabModeAsync, GrabModeAsync);
+        } else {
+            for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask})
+                XGrabKey(display_, code, Mod4Mask | noise, root_, False, GrabModeAsync, GrabModeAsync);
+        }
+    }
+    for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask}) {
+        for (auto button : {Button1, Button3}) {
+            XGrabButton(display_, button, Mod1Mask | noise, root_, False, ButtonPressMask,
+                        GrabModeAsync, GrabModeAsync, None, None);
+        }
+    }
+    XSelectInput(display_, check_window_, PropertyChangeMask);
+
+    Window root, parent, *children = nullptr;
+    unsigned int count = 0;
+    if (XQueryTree(display_, root_, &root, &parent, &children, &count)) {
+        for (unsigned int i = 0; i < count; ++i) {
+            XWindowAttributes attributes{};
+            if (children[i] != check_window_ && XGetWindowAttributes(display_, children[i], &attributes) &&
+                attributes.map_state == IsViewable && !attributes.override_redirect)
+                activate_window(manage(children[i]));
+        }
+    }
+    if (children) XFree(children);
+    refresh_properties();
+    return true;
+}
+
+void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig &config) {
+    size_ = size;
+    workarea_ = workarea;
+    config_ = config;
+    const unsigned long area[] = {static_cast<unsigned long>(workarea.x),
+                                  static_cast<unsigned long>(workarea.y),
+                                  static_cast<unsigned long>(workarea.width),
+                                  static_cast<unsigned long>(workarea.height)};
+    XChangeProperty(display_, root_, atom("_NET_WORKAREA"), XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(area), 4);
+    for (auto &entry : clients_) {
+        if (entry->placement == Placement::Floating) {
+            auto geometry = entry->geometry;
+            geometry.x = std::clamp(geometry.x, workarea_.x, std::max(workarea_.x, workarea_.right() - ui_px(100)));
+            geometry.y = std::clamp(geometry.y, workarea_.y, std::max(workarea_.y, workarea_.bottom() - title_height(*entry)));
+            configure(*entry, geometry);
+        } else {
+            place(*entry, entry->placement);
+        }
+    }
+    XFlush(display_);
+}
+
+ClientWindow *WindowManager::find(Window id) const {
+    for (auto &entry : clients_)
+        if (entry->client == id || entry->frame == id) return entry.get();
     return nullptr;
 }
 
-ClientWindow *WindowManager::find_by_frame(Window frame) const {
-    for (const auto &cw : clients_) {
-        if (cw->frame == frame) return cw.get();
-    }
-    return nullptr;
-}
-
-void WindowManager::apply_window_shape(ClientWindow *cw) {
-    if (!has_shape_ || !cw || cw->frame == None) return;
-
-    if (cw->is_maximized) {
-        XShapeCombineMask(dpy_, cw->frame, ShapeBounding, 0, 0, None, ShapeSet);
-        XShapeCombineMask(dpy_, cw->frame, ShapeClip, 0, 0, None, ShapeSet);
-        return;
-    }
-
-    int w = cw->width;
-    int h = cw->height + TITLEBAR_HEIGHT;
-    int r_out = config_.window_radius;
-    int r_in = (r_out > 1) ? (r_out - 1) : 1;
-
-    if (w <= 2 * r_out || h <= 2 * r_out) return;
-
-    int bw = config_.border_width;
-    int total_w = w + 2 * bw;
-    int total_h = h + 2 * bw;
-
-    // 1. ShapeBounding mask
-    Pixmap mask_b = XCreatePixmap(dpy_, cw->frame, (unsigned int)total_w, (unsigned int)total_h, 1);
-    if (mask_b != None) {
-        GC mgc = XCreateGC(dpy_, mask_b, 0, nullptr);
-        XSetForeground(dpy_, mgc, 0);
-        XFillRectangle(dpy_, mask_b, mgc, 0, 0, (unsigned int)total_w, (unsigned int)total_h);
-
-        XSetForeground(dpy_, mgc, 1);
-        int d_out = r_out * 2;
-        XFillRectangle(dpy_, mask_b, mgc, 0, r_out, (unsigned int)total_w, (unsigned int)(total_h - d_out));
-        XFillRectangle(dpy_, mask_b, mgc, r_out, 0, (unsigned int)(total_w - d_out), (unsigned int)total_h);
-
-        XFillArc(dpy_, mask_b, mgc, 0, 0, (unsigned int)d_out, (unsigned int)d_out, 90 * 64, 90 * 64);
-        XFillArc(dpy_, mask_b, mgc, total_w - d_out, 0, (unsigned int)d_out, (unsigned int)d_out, 0 * 64, 90 * 64);
-        XFillArc(dpy_, mask_b, mgc, 0, total_h - d_out, (unsigned int)d_out, (unsigned int)d_out, 180 * 64, 90 * 64);
-        XFillArc(dpy_, mask_b, mgc, total_w - d_out, total_h - d_out, (unsigned int)d_out, (unsigned int)d_out, 270 * 64, 90 * 64);
-
-        XShapeCombineMask(dpy_, cw->frame, ShapeBounding, -bw, -bw, mask_b, ShapeSet);
-        XFreeGC(dpy_, mgc);
-        XFreePixmap(dpy_, mask_b);
-    }
-
-    // 2. ShapeClip mask
-    Pixmap mask_c = XCreatePixmap(dpy_, cw->frame, (unsigned int)w, (unsigned int)h, 1);
-    if (mask_c != None) {
-        GC mgc = XCreateGC(dpy_, mask_c, 0, nullptr);
-        XSetForeground(dpy_, mgc, 0);
-        XFillRectangle(dpy_, mask_c, mgc, 0, 0, (unsigned int)w, (unsigned int)h);
-
-        XSetForeground(dpy_, mgc, 1);
-        int d_in = r_in * 2;
-        XFillRectangle(dpy_, mask_c, mgc, 0, r_in, (unsigned int)w, (unsigned int)(h - d_in));
-        XFillRectangle(dpy_, mask_c, mgc, r_in, 0, (unsigned int)(w - d_in), (unsigned int)h);
-
-        XFillArc(dpy_, mask_c, mgc, 0, 0, (unsigned int)d_in, (unsigned int)d_in, 90 * 64, 90 * 64);
-        XFillArc(dpy_, mask_c, mgc, w - d_in, 0, (unsigned int)d_in, (unsigned int)d_in, 0 * 64, 90 * 64);
-        XFillArc(dpy_, mask_c, mgc, 0, h - d_in, (unsigned int)d_in, (unsigned int)d_in, 180 * 64, 90 * 64);
-        XFillArc(dpy_, mask_c, mgc, w - d_in, h - d_in, (unsigned int)d_in, (unsigned int)d_in, 270 * 64, 90 * 64);
-
-        XShapeCombineMask(dpy_, cw->frame, ShapeClip, 0, 0, mask_c, ShapeSet);
-        XFreeGC(dpy_, mgc);
-        XFreePixmap(dpy_, mask_c);
-    }
-}
-
-void WindowManager::render_titlebar(ClientWindow *cw, bool is_focused) {
-    if (!cw || cw->frame == None || !gc_) return;
-
-    // 1. Titlebar background
-    XSetForeground(dpy_, gc_, is_focused ? col_title_active_ : col_title_inact_);
-    XFillRectangle(dpy_, cw->frame, gc_, 0, 0, (unsigned int)cw->width, TITLEBAR_HEIGHT);
-
-    // 2. Top accent highlight line
-    XSetForeground(dpy_, gc_, is_focused ? col_title_highlight_ : col_win_edge_inact_);
-    int top_start = has_shape_ ? config_.window_radius : 0;
-    int top_end = has_shape_ ? (cw->width - config_.window_radius) : cw->width;
-    if (top_end > top_start) {
-        XDrawLine(dpy_, cw->frame, gc_, top_start, 0, top_end, 0);
-    }
-
-    // 3. Bottom divider line
-    XSetForeground(dpy_, gc_, is_focused ? col_title_divider_ : col_win_edge_inact_);
-    XDrawLine(dpy_, cw->frame, gc_, 0, TITLEBAR_HEIGHT - 1, cw->width, TITLEBAR_HEIGHT - 1);
-
-    // 4. Traffic light control dots (12px diameter)
-    int dot_y = (TITLEBAR_HEIGHT - 12) / 2;
-    int dot_x1 = 14;
-    int dot_x2 = 32;
-    int dot_x3 = 50;
-
-    if (is_focused) {
-        // Close (Red)
-        XSetForeground(dpy_, gc_, col_traffic_close_);
-        XFillArc(dpy_, cw->frame, gc_, dot_x1, dot_y, 12, 12, 0, 360 * 64);
-        XSetForeground(dpy_, gc_, col_traffic_border_);
-        XDrawArc(dpy_, cw->frame, gc_, dot_x1, dot_y, 12, 12, 0, 360 * 64);
-
-        // Minimize (Yellow)
-        XSetForeground(dpy_, gc_, col_traffic_min_);
-        XFillArc(dpy_, cw->frame, gc_, dot_x2, dot_y, 12, 12, 0, 360 * 64);
-        XSetForeground(dpy_, gc_, col_traffic_border_);
-        XDrawArc(dpy_, cw->frame, gc_, dot_x2, dot_y, 12, 12, 0, 360 * 64);
-
-        // Maximize (Green)
-        XSetForeground(dpy_, gc_, col_traffic_max_);
-        XFillArc(dpy_, cw->frame, gc_, dot_x3, dot_y, 12, 12, 0, 360 * 64);
-        XSetForeground(dpy_, gc_, col_traffic_border_);
-        XDrawArc(dpy_, cw->frame, gc_, dot_x3, dot_y, 12, 12, 0, 360 * 64);
-    } else {
-        XSetForeground(dpy_, gc_, col_traffic_idle_);
-        XFillArc(dpy_, cw->frame, gc_, dot_x1, dot_y, 12, 12, 0, 360 * 64);
-        XFillArc(dpy_, cw->frame, gc_, dot_x2, dot_y, 12, 12, 0, 360 * 64);
-        XFillArc(dpy_, cw->frame, gc_, dot_x3, dot_y, 12, 12, 0, 360 * 64);
-
-        XSetForeground(dpy_, gc_, col_traffic_border_);
-        XDrawArc(dpy_, cw->frame, gc_, dot_x1, dot_y, 12, 12, 0, 360 * 64);
-        XDrawArc(dpy_, cw->frame, gc_, dot_x2, dot_y, 12, 12, 0, 360 * 64);
-        XDrawArc(dpy_, cw->frame, gc_, dot_x3, dot_y, 12, 12, 0, 360 * 64);
-    }
-
-    // 5. Window Title Text
-    XSetForeground(dpy_, gc_, is_focused ? col_text_white_ : col_text_muted_);
-    int text_y = dot_y + 10;
-    XDrawString(dpy_, cw->frame, gc_, 72, text_y, cw->title.c_str(), (int)cw->title.length());
-
-    // 6. Border width & color
-    XSetWindowBorderWidth(dpy_, cw->frame, config_.border_width);
-    XSetWindowBorder(dpy_, cw->frame, is_focused ? col_win_edge_active_ : col_win_edge_inact_);
-}
-
-void WindowManager::set_focus(ClientWindow *cw) {
-    if (!cw || cw->is_minimized) return;
-
-    if (focused_client_ && focused_client_ != cw) {
-        XGrabButton(dpy_, AnyButton, AnyModifier, focused_client_->client, False,
-                    ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None);
-        render_titlebar(focused_client_, false);
-    }
-
-    focused_client_ = cw;
-    XUngrabButton(dpy_, AnyButton, AnyModifier, cw->client);
-    XRaiseWindow(dpy_, cw->frame);
-    render_titlebar(cw, true);
-    XSetInputFocus(dpy_, cw->client, RevertToParent, CurrentTime);
-
-    if (on_focus_changed) {
-        on_focus_changed(cw);
-    }
-    XFlush(dpy_);
-}
-
-void WindowManager::minimize_window(ClientWindow *cw) {
-    if (!cw || cw->is_minimized) return;
-    cw->is_minimized = true;
-
-    Atom wm_state = XInternAtom(dpy_, "WM_STATE", False);
-    long data[2] = { IconicState, None };
-    XChangeProperty(dpy_, cw->client, wm_state, wm_state, 32, PropModeReplace, (unsigned char*)data, 2);
-
-    XUnmapWindow(dpy_, cw->frame);
-    XUnmapWindow(dpy_, cw->client);
-
-    if (focused_client_ == cw) {
-        focused_client_ = nullptr;
-        for (auto it = clients_.rbegin(); it != clients_.rend(); ++it) {
-            if (!(*it)->is_minimized) {
-                set_focus(it->get());
-                break;
-            }
-        }
-        if (!focused_client_) {
-            XSetInputFocus(dpy_, root_, RevertToPointerRoot, CurrentTime);
-        }
-    }
-
-    if (on_windows_changed) on_windows_changed();
-    XFlush(dpy_);
-}
-
-void WindowManager::restore_window(ClientWindow *cw) {
-    if (!cw || !cw->is_minimized) return;
-    cw->is_minimized = false;
-
-    Atom wm_state = XInternAtom(dpy_, "WM_STATE", False);
-    long data[2] = { NormalState, None };
-    XChangeProperty(dpy_, cw->client, wm_state, wm_state, 32, PropModeReplace, (unsigned char*)data, 2);
-
-    XMapWindow(dpy_, cw->client);
-    XMapWindow(dpy_, cw->frame);
-    set_focus(cw);
-
-    if (on_windows_changed) on_windows_changed();
-    XFlush(dpy_);
-}
-
-void WindowManager::maximize_window(ClientWindow *cw) {
-    if (!cw) return;
-
-    if (!cw->is_maximized) {
-        cw->saved_x = cw->x;
-        cw->saved_y = cw->y;
-        cw->saved_width = cw->width;
-        cw->saved_height = cw->height;
-        cw->is_maximized = true;
-
-        int bw = config_.border_width;
-        int max_w = screen_w_ - (bw * 2);
-        int dock_reserve = config_.dock_enabled ? 72 : 0;
-        int max_h = screen_h_ - TOPBAR_HEIGHT - dock_reserve - (bw * 2);
-
-        cw->x = 0;
-        cw->y = TOPBAR_HEIGHT;
-        cw->width = max_w;
-        cw->height = max_h - TITLEBAR_HEIGHT;
-
-        XMoveResizeWindow(dpy_, cw->frame, 0, TOPBAR_HEIGHT, (unsigned int)max_w, (unsigned int)max_h);
-        XMoveResizeWindow(dpy_, cw->client, 0, TITLEBAR_HEIGHT, (unsigned int)cw->width, (unsigned int)cw->height);
-        apply_window_shape(cw);
-    } else {
-        cw->is_maximized = false;
-        cw->x = cw->saved_x;
-        cw->y = cw->saved_y;
-        cw->width = cw->saved_width;
-        cw->height = cw->saved_height;
-
-        XMoveResizeWindow(dpy_, cw->frame, cw->x, cw->y, (unsigned int)cw->width,
-                          (unsigned int)(cw->height + TITLEBAR_HEIGHT));
-        XMoveResizeWindow(dpy_, cw->client, 0, TITLEBAR_HEIGHT, (unsigned int)cw->width,
-                          (unsigned int)cw->height);
-        apply_window_shape(cw);
-    }
-
-    render_titlebar(cw, (cw == focused_client_));
-    XFlush(dpy_);
-}
-
-void WindowManager::close_window(ClientWindow *cw) {
-    if (!cw || !cw->client) return;
-
-    cw->close_attempts++;
-    if (cw->close_attempts > 1) {
-        XKillClient(dpy_, cw->client);
-        XFlush(dpy_);
-        return;
-    }
-
-    Atom wm_del = XInternAtom(dpy_, "WM_DELETE_WINDOW", False);
-    Atom wm_proto = XInternAtom(dpy_, "WM_PROTOCOLS", False);
-
-    Atom *protocols = nullptr;
-    int count = 0;
-    bool has_delete = false;
-    if (XGetWMProtocols(dpy_, cw->client, &protocols, &count) && protocols) {
-        for (int i = 0; i < count; ++i) {
-            if (protocols[i] == wm_del) {
-                has_delete = true;
-                break;
-            }
-        }
-        XFree(protocols);
-    }
-
-    if (has_delete) {
-        XEvent msg;
-        memset(&msg, 0, sizeof(msg));
-        msg.type = ClientMessage;
-        msg.xclient.window = cw->client;
-        msg.xclient.message_type = wm_proto;
-        msg.xclient.format = 32;
-        msg.xclient.data.l[0] = (long)wm_del;
-        msg.xclient.data.l[1] = CurrentTime;
-        XSendEvent(dpy_, cw->client, False, NoEventMask, &msg);
-    } else {
-        XKillClient(dpy_, cw->client);
-    }
-    XFlush(dpy_);
-}
-
-ClientWindow *WindowManager::decorate_window(Window client) {
-    if (client == root_ || client == None) return nullptr;
-    if (find_by_client(client) || find_by_frame(client)) return nullptr;
-
-    Window root_ret = None;
-    int cx = 30, cy = TOPBAR_HEIGHT + 15;
-    unsigned int cw = 640, ch = 480, border_w = 0, depth = 0;
-    if (!XGetGeometry(dpy_, client, &root_ret, &cx, &cy, &cw, &ch, &border_w, &depth)) {
-        return nullptr;
-    }
-
-    if (cy < TOPBAR_HEIGHT) cy = TOPBAR_HEIGHT + 10;
-    if (cx < 10) cx = 10;
-
-    char title_buf[128] = "SzpontOS Application";
-    char *name = nullptr;
-    if (XFetchName(dpy_, client, &name) && name) {
-        strncpy(title_buf, name, sizeof(title_buf) - 1);
-        XFree(name);
-    }
-
-    Window frame = XCreateSimpleWindow(
-        dpy_, root_, cx, cy, (unsigned int)cw, (unsigned int)(ch + TITLEBAR_HEIGHT),
-        config_.border_width, col_win_edge_inact_, col_title_inact_
-    );
-
-    XSelectInput(dpy_, frame, SubstructureNotifyMask | ExposureMask | ButtonPressMask |
-                              ButtonReleaseMask | PointerMotionMask);
-
-    XSetWindowBorderWidth(dpy_, client, 0);
-    XReparentWindow(dpy_, client, frame, 0, TITLEBAR_HEIGHT);
-
-    auto entry = std::make_unique<ClientWindow>();
-    entry->client = client;
-    entry->frame = frame;
-    entry->x = cx;
-    entry->y = cy;
-    entry->width = cw;
-    entry->height = ch;
-    entry->title = title_buf;
-
-    // Detect app_id from title or WM_CLASS
-    XClassHint hint;
-    if (XGetClassHint(dpy_, client, &hint)) {
-        if (hint.res_name) entry->app_id = hint.res_name;
+void WindowManager::read_identity(ClientWindow &window) {
+    XClassHint hint{};
+    if (XGetClassHint(display_, window.client, &hint)) {
+        if (hint.res_class && *hint.res_class) window.app_id = hint.res_class;
+        else if (hint.res_name) window.app_id = hint.res_name;
         if (hint.res_name) XFree(hint.res_name);
         if (hint.res_class) XFree(hint.res_class);
     }
-
-    XSelectInput(dpy_, client, StructureNotifyMask | PropertyChangeMask | FocusChangeMask);
-    XGrabButton(dpy_, AnyButton, AnyModifier, client, False, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None);
-
-    apply_window_shape(entry.get());
-    XMapWindow(dpy_, client);
-    XMapWindow(dpy_, frame);
-
-    ClientWindow *ptr = entry.get();
-    clients_.push_back(std::move(entry));
-
-    if (on_windows_changed) on_windows_changed();
-    XFlush(dpy_);
-    return ptr;
+    Atom type = None;
+    int format = 0;
+    unsigned long count = 0, remaining = 0;
+    unsigned char *data = nullptr;
+    if (XGetWindowProperty(display_, window.client, atom("_NET_WM_NAME"), 0, 256, False, atom("UTF8_STRING"),
+                           &type, &format, &count, &remaining, &data) == Success && format == 8 && data) {
+        window.title.assign(reinterpret_cast<const char *>(data), count);
+    } else {
+        char *title = nullptr;
+        if (XFetchName(display_, window.client, &title) && title) {
+            window.title = title;
+            XFree(title);
+        }
+    }
+    if (data) XFree(data);
+    if (window.title.empty()) window.title = window.app_id.empty() ? "Application" : window.app_id;
 }
 
-void WindowManager::remove_client(Window win) {
-    for (auto it = clients_.begin(); it != clients_.end(); ++it) {
-        if ((*it)->client == win || (*it)->frame == win) {
-            Window frame = (*it)->frame;
-            if (focused_client_ == it->get()) {
-                focused_client_ = nullptr;
-            }
-            if (drag_client_ == it->get()) {
-                drag_client_ = nullptr;
-            }
-            clients_.erase(it);
-            XDestroyWindow(dpy_, frame);
+ClientWindow *WindowManager::manage(Window id) {
+    if (id == root_ || id == check_window_) return nullptr;
+    if (auto *existing = find(id)) return existing;
+    XWindowAttributes attributes{};
+    if (!XGetWindowAttributes(display_, id, &attributes) || attributes.override_redirect ||
+        attributes.c_class != InputOutput) return nullptr;
 
-            if (!focused_client_ && !clients_.empty()) {
-                for (auto rit = clients_.rbegin(); rit != clients_.rend(); ++rit) {
-                    if (!(*rit)->is_minimized) {
-                        set_focus(rit->get());
-                        break;
-                    }
-                }
-            }
-            if (!focused_client_) {
-                XSetInputFocus(dpy_, root_, RevertToPointerRoot, CurrentTime);
-            }
+    auto entry = std::make_unique<ClientWindow>();
+    entry->client = id;
+    read_identity(*entry);
+    const auto &theme = SzpontUI::current_theme();
+    const int border = border_thickness(*entry);
+    const int bar = title_height(*entry);
+    int width = std::min(attributes.width, std::max(80, workarea_.width - 2 * border));
+    int height = std::min(attributes.height, std::max(55, workarea_.height - bar - 2 * border));
+    int offset = ui_px(16) * (static_cast<int>(clients_.size()) % 6);
+    int max_x = std::max(workarea_.x, workarea_.right() - width - 2 * border);
+    int max_y = std::max(workarea_.y, workarea_.bottom() - height - bar - 2 * border);
+    int x = std::min(max_x, std::max(workarea_.x, attributes.x) + offset);
+    int y = std::min(max_y, std::max(workarea_.y, attributes.y - bar) + offset);
+    entry->frame = XCreateSimpleWindow(display_, root_, x, y, width + 2 * border, height + bar + 2 * border,
+                                       0, 0, pixel(theme.surface()));
+    XSelectInput(display_, entry->frame, ExposureMask | ButtonPressMask | ButtonReleaseMask |
+                 PointerMotionMask | SubstructureRedirectMask | SubstructureNotifyMask);
+    XSelectInput(display_, id, PropertyChangeMask);
+    XAddToSaveSet(display_, id);
+    XSetWindowBorderWidth(display_, id, 0);
+    XReparentWindow(display_, id, entry->frame, border, border + bar);
+    auto *client = entry.get();
+    clients_.push_back(std::move(entry));
+    configure(*client, {x, y, width, height});
+    XMapWindow(display_, id);
+    XMapWindow(display_, client->frame);
+    publish_state(*client);
+    return client;
+}
 
-            if (on_windows_changed) on_windows_changed();
-            XFlush(dpy_);
+int WindowManager::title_height(const ClientWindow &window) const {
+    return window.placement == Placement::Fullscreen ? 0 : ui_px(36);
+}
+
+int WindowManager::border_thickness(const ClientWindow &window) const {
+    return window.placement == Placement::Fullscreen ? 0 : std::max(0, config_.border_width);
+}
+
+void WindowManager::configure(ClientWindow &window, Rect geometry) {
+    const int bar = title_height(window);
+    const int border = border_thickness(window);
+    geometry.width = std::max(1, geometry.width);
+    geometry.height = std::max(1, geometry.height);
+    window.geometry = geometry;
+    const int frame_w = geometry.width + 2 * border;
+    const int frame_h = geometry.height + bar + 2 * border;
+    XSetWindowBorderWidth(display_, window.frame, 0);
+    XMoveResizeWindow(display_, window.frame, geometry.x, geometry.y, frame_w, frame_h);
+    XMoveResizeWindow(display_, window.client, border, border + bar, geometry.width, geometry.height);
+    if (shape_) {
+        if (window.placement == Placement::Floating && config_.window_radius > 0) {
+            int r = std::min({ui_px(config_.window_radius), frame_w / 2, frame_h / 2});
+            apply_rounded_shape(display_, window.frame, frame_w, frame_h, r, true, true);
+            int client_r = std::max(0, r - border);
+            apply_rounded_shape(display_, window.client, geometry.width, geometry.height, client_r, false, true);
+        } else {
+            XShapeCombineMask(display_, window.frame, ShapeBounding, 0, 0, None, ShapeSet);
+            XShapeCombineMask(display_, window.client, ShapeBounding, 0, 0, None, ShapeSet);
+        }
+    }
+    XEvent event{};
+    event.xconfigure.type = ConfigureNotify;
+    event.xconfigure.display = display_;
+    event.xconfigure.event = event.xconfigure.window = window.client;
+    event.xconfigure.x = geometry.x + border;
+    event.xconfigure.y = geometry.y + border + bar;
+    event.xconfigure.width = geometry.width;
+    event.xconfigure.height = geometry.height;
+    XSendEvent(display_, window.client, False, StructureNotifyMask, &event);
+    paint_frame(window);
+}
+
+void WindowManager::paint_frame(ClientWindow &window) {
+    const int width = window.geometry.width;
+    const int height = window.geometry.height;
+    const int bar = title_height(window);
+    const int border = border_thickness(window);
+    const int frame_w = width + 2 * border;
+    const int frame_h = height + bar + 2 * border;
+    if ((bar == 0 && border == 0) || frame_w <= 0 || frame_h <= 0 || !gc_) return;
+
+    auto &theme = SzpontUI::current_theme();
+    const bool active = &window == focused_;
+    const SzpontUI::Color border_color = active ? theme.accent() : theme.surface_border();
+    const SzpontUI::Color title_bg = active ? theme.surface() : theme.background();
+    const int radius = (window.placement == Placement::Floating && config_.window_radius > 0)
+        ? std::min({ui_px(config_.window_radius), frame_w / 2, frame_h / 2})
+        : 0;
+
+    auto blit = [&](const SzpontUI::BitmapSurface &buf, int dst_x, int dst_y) {
+        if (buf.width() <= 0 || buf.height() <= 0) return;
+        XImage *image = XCreateImage(display_, DefaultVisual(display_, screen_), DefaultDepth(display_, screen_),
+                                      ZPixmap, 0, reinterpret_cast<char *>(const_cast<uint32_t *>(buf.pixels())),
+                                      buf.width(), buf.height(), 32, buf.width() * 4);
+        if (!image) return;
+        XPutImage(display_, window.frame, gc_, image, 0, 0, dst_x, dst_y, buf.width(), buf.height());
+        image->data = nullptr;
+        XDestroyImage(image);
+    };
+
+    if (bar > 0) {
+        const int top_h = border + bar;
+        SzpontUI::BitmapSurface buffer(frame_w, top_h);
+        buffer.clear(border_color);
+        SzpontUI::Painter painter(buffer);
+        const int inner_r = std::max(0, radius - border);
+        if (inner_r > 0) {
+            painter.fill_rounded_rect({border, border, width, bar + inner_r}, inner_r, title_bg);
+        } else {
+            painter.fill_rect({border, border, width, bar}, title_bg);
+        }
+        painter.fill_rect({border, top_h - 1, width, 1}, theme.surface_border());
+
+        int cell = ui_px(34), icon = ui_px(17), offset = (cell - icon) / 2;
+        const Symbol controls[] = {
+            Symbol::Close,
+            window.placement == Placement::Maximized ? Symbol::Restore : Symbol::Maximize,
+            Symbol::Minimize
+        };
+        for (int i = 0; i < 3; ++i) {
+            int left = border + width - (i + 1) * cell;
+            SzpontUI::draw_symbol(painter, controls[i], {left + offset, border + (bar - icon) / 2, icon, icon},
+                                 i == 0 && active ? theme.danger() : theme.text_secondary());
+        }
+        painter.push_clip({border + ui_px(10), border, std::max(0, width - cell * 3 - ui_px(18)), bar});
+        painter.draw_text({border + ui_px(12), border, std::max(0, width - cell * 3 - ui_px(18)), bar},
+                          window.title, theme.default_font(),
+                          active ? theme.text_primary() : theme.text_secondary());
+        painter.pop_clip();
+        blit(buffer, 0, 0);
+    }
+
+    if (border > 0) {
+        XSetForeground(display_, gc_, pixel(border_color));
+        const int side_y = border + bar;
+        if (height > 0) {
+            XFillRectangle(display_, window.frame, gc_, 0, side_y,
+                           static_cast<unsigned int>(border), static_cast<unsigned int>(height));
+            XFillRectangle(display_, window.frame, gc_, frame_w - border, side_y,
+                           static_cast<unsigned int>(border), static_cast<unsigned int>(height));
+        }
+        const int bot_h = std::max(border, radius);
+        XFillRectangle(display_, window.frame, gc_, 0, frame_h - bot_h,
+                       static_cast<unsigned int>(frame_w), static_cast<unsigned int>(bot_h));
+    }
+}
+
+void WindowManager::publish_state(const ClientWindow &window) {
+    std::vector<Atom> states;
+    if (window.minimized) states.push_back(atom("_NET_WM_STATE_HIDDEN"));
+    if (window.placement == Placement::Maximized) {
+        states.push_back(atom("_NET_WM_STATE_MAXIMIZED_VERT"));
+        states.push_back(atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
+    }
+    if (window.placement == Placement::Fullscreen) states.push_back(atom("_NET_WM_STATE_FULLSCREEN"));
+    XChangeProperty(display_, window.client, atom("_NET_WM_STATE"), XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(states.data()), states.size());
+    Atom state = atom("WM_STATE");
+    const unsigned long data[] = {static_cast<unsigned long>(window.minimized ? IconicState : NormalState), None};
+    XChangeProperty(display_, window.client, state, state, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(data), 2);
+}
+
+void WindowManager::refresh_properties() {
+    std::vector<Window> ids;
+    for (const auto &client : clients_) ids.push_back(client->client);
+    XChangeProperty(display_, root_, atom("_NET_CLIENT_LIST"), XA_WINDOW, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(ids.data()), ids.size());
+    Window active = focused_ ? focused_->client : None;
+    XChangeProperty(display_, root_, atom("_NET_ACTIVE_WINDOW"), XA_WINDOW, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(&active), 1);
+    if (on_windows_changed) on_windows_changed();
+}
+
+void WindowManager::place(ClientWindow &window, Placement placement) {
+    if (window.placement == Placement::Floating && placement != Placement::Floating)
+        window.saved = window.geometry;
+    auto previous = window.placement;
+    window.placement = placement;
+    Rect geometry = workarea_;
+    if (placement == Placement::Floating)
+        geometry = previous == Placement::Floating ? window.geometry : window.saved;
+    else if (placement == Placement::Fullscreen)
+        geometry = {0, 0, size_.width, size_.height};
+    else {
+        if (placement == Placement::Left || placement == Placement::Right) {
+            int left_width = geometry.width / 2;
+            if (placement == Placement::Right) geometry.x += left_width;
+            geometry.width = placement == Placement::Left ? left_width : geometry.width - left_width;
+        }
+        geometry.width -= border_thickness(window) * 2;
+        geometry.height -= border_thickness(window) * 2 + title_height(window);
+    }
+    configure(window, geometry);
+    publish_state(window);
+    XFlush(display_);
+}
+
+void WindowManager::activate_window(ClientWindow *window) {
+    if (!window) return;
+    if (window->minimized) {
+        window->minimized = false;
+        XMapWindow(display_, window->frame);
+        publish_state(*window);
+    }
+    auto *previous = focused_;
+    if (previous && previous != window) {
+        XGrabButton(display_, AnyButton, AnyModifier, previous->client, False, ButtonPressMask,
+                    GrabModeSync, GrabModeAsync, None, None);
+    }
+    focused_ = window;
+    XUngrabButton(display_, AnyButton, AnyModifier, window->client);
+    if (previous && previous != window) paint_frame(*previous);
+    paint_frame(*window);
+    recent_.erase(std::remove(recent_.begin(), recent_.end(), window), recent_.end());
+    recent_.insert(recent_.begin(), window);
+    XRaiseWindow(display_, window->frame);
+
+    XWMHints *hints = XGetWMHints(display_, window->client);
+    bool direct_focus = !hints || !(hints->flags & InputHint) || hints->input;
+    if (hints) XFree(hints);
+    if (direct_focus) XSetInputFocus(display_, window->client, RevertToPointerRoot, CurrentTime);
+    Atom *list = nullptr;
+    int count = 0;
+    if (XGetWMProtocols(display_, window->client, &list, &count)) {
+        Atom take_focus = atom("WM_TAKE_FOCUS");
+        if (std::find(list, list + count, take_focus) != list + count) {
+            XEvent event{};
+            event.xclient = {ClientMessage, 0, True, display_, window->client, atom("WM_PROTOCOLS"), 32, {}};
+            event.xclient.data.l[0] = take_focus;
+            event.xclient.data.l[1] = CurrentTime;
+            XSendEvent(display_, window->client, False, NoEventMask, &event);
+        }
+        if (list) XFree(list);
+    }
+    refresh_properties();
+    XFlush(display_);
+}
+
+void WindowManager::focus_previous() {
+    auto item = std::find_if(recent_.begin(), recent_.end(),
+                             [](auto *window) { return !window->minimized; });
+    if (item != recent_.end()) activate_window(*item);
+    else {
+        XSetInputFocus(display_, root_, RevertToPointerRoot, CurrentTime);
+        refresh_properties();
+    }
+}
+
+void WindowManager::minimize_window(ClientWindow *window) {
+    if (!window || window->minimized) return;
+    window->minimized = true;
+    publish_state(*window);
+    XUnmapWindow(display_, window->frame);
+    if (focused_ == window) {
+        focused_ = nullptr;
+        XGrabButton(display_, AnyButton, AnyModifier, window->client, False, ButtonPressMask,
+                    GrabModeSync, GrabModeAsync, None, None);
+        focus_previous();
+    } else refresh_properties();
+}
+
+void WindowManager::close_window(ClientWindow *window) {
+    if (!window) return;
+    Atom *protocols = nullptr;
+    int count = 0;
+    Atom close = atom("WM_DELETE_WINDOW");
+    bool supported = false;
+    if (XGetWMProtocols(display_, window->client, &protocols, &count)) {
+        supported = std::find(protocols, protocols + count, close) != protocols + count;
+        if (protocols) XFree(protocols);
+    }
+    if (supported) {
+        XEvent event{};
+        event.xclient = {ClientMessage, 0, True, display_, window->client, atom("WM_PROTOCOLS"), 32, {}};
+        event.xclient.data.l[0] = close;
+        event.xclient.data.l[1] = CurrentTime;
+        XSendEvent(display_, window->client, False, NoEventMask, &event);
+    } else XKillClient(display_, window->client);
+    XFlush(display_);
+}
+
+void WindowManager::remove(ClientWindow &window, bool destroyed) {
+    if (dragging_ == &window) {
+        XUngrabPointer(display_, CurrentTime);
+        dragging_ = nullptr;
+    }
+    const bool active = focused_ == &window;
+    if (active) focused_ = nullptr;
+    recent_.erase(std::remove(recent_.begin(), recent_.end(), &window), recent_.end());
+    if (!destroyed) {
+        XUngrabButton(display_, AnyButton, AnyModifier, window.client);
+        XReparentWindow(display_, window.client, root_, window.geometry.x, window.geometry.y);
+        XRemoveFromSaveSet(display_, window.client);
+        XDeleteProperty(display_, window.client, atom("WM_STATE"));
+    }
+    XDestroyWindow(display_, window.frame);
+    clients_.erase(std::find_if(clients_.begin(), clients_.end(), [&](const auto &item) {
+        return item.get() == &window;
+    }));
+    if (active) focus_previous();
+    else refresh_properties();
+}
+
+void WindowManager::start_drag(ClientWindow &window, const XButtonEvent &event, bool resize) {
+    if (window.placement == Placement::Fullscreen) return;
+    int delta = event.x_root - window.geometry.x;
+    if (window.placement != Placement::Floating) {
+        place(window, Placement::Floating);
+        if (!resize) {
+            window.geometry.x = event.x_root - std::clamp(delta, 8, std::max(8, window.geometry.width - 30));
+            window.geometry.y = std::max(workarea_.y, event.y_root - ui_px(15));
+            XMoveWindow(display_, window.frame, window.geometry.x, window.geometry.y);
+        }
+    }
+    if (XGrabPointer(display_, root_, False, ButtonReleaseMask | PointerMotionMask, GrabModeAsync,
+                     GrabModeAsync, None, None, CurrentTime) != GrabSuccess) return;
+    dragging_ = &window;
+    resizing_ = resize;
+    drag_start_ = {event.x_root, event.y_root};
+    drag_origin_ = window.geometry;
+}
+
+bool WindowManager::handle_event(const XEvent &event) {
+    switch (event.type) {
+        case MapRequest: {
+            auto *window = manage(event.xmaprequest.window);
+            if (window) activate_window(window);
+            else XMapWindow(display_, event.xmaprequest.window);
+            return true;
+        }
+        case ConfigureRequest: {
+            const auto &request = event.xconfigurerequest;
+            auto *window = find(request.window);
+            if (!window) {
+                XWindowChanges changes{request.x, request.y, request.width, request.height,
+                                       request.border_width, request.above, request.detail};
+                XConfigureWindow(display_, request.window, request.value_mask, &changes);
+            } else if (window->placement == Placement::Floating) {
+                auto bounds = window->geometry;
+                if (request.value_mask & CWWidth) bounds.width = request.width;
+                if (request.value_mask & CWHeight) bounds.height = request.height;
+                if (request.value_mask & CWX) bounds.x = request.x;
+                if (request.value_mask & CWY) bounds.y = std::max(workarea_.y, request.y - title_height(*window) - border_thickness(*window));
+                configure(*window, bounds);
+            } else configure(*window, window->geometry);
+            return true;
+        }
+        case DestroyNotify: {
+            if (auto *window = find(event.xdestroywindow.window)) {
+                if (event.xdestroywindow.window == window->client) remove(*window, true);
+                return true;
+            }
             break;
         }
-    }
-}
-
-bool WindowManager::handle_event(const XEvent &ev) {
-    switch (ev.type) {
-    case MapRequest: {
-        Window w = ev.xmaprequest.window;
-        ClientWindow *cw = decorate_window(w);
-        if (cw) {
-            set_focus(cw);
-        } else {
-            XMapWindow(dpy_, w);
-        }
-        return true;
-    }
-
-    case ConfigureRequest: {
-        ClientWindow *cw = find_by_client(ev.xconfigurerequest.window);
-        if (cw) {
-            int nw = ev.xconfigurerequest.width;
-            int nh = ev.xconfigurerequest.height;
-            if (nw > 10 && nh > 10) {
-                cw->width = nw;
-                cw->height = nh;
-                XResizeWindow(dpy_, cw->client, (unsigned int)nw, (unsigned int)nh);
-                XResizeWindow(dpy_, cw->frame, (unsigned int)nw, (unsigned int)(nh + TITLEBAR_HEIGHT));
-                apply_window_shape(cw);
-                render_titlebar(cw, (cw == focused_client_));
+        case UnmapNotify: {
+            if (auto *window = find(event.xunmap.window)) {
+                if (event.xunmap.window == window->client && event.xunmap.event == window->frame)
+                    remove(*window, false);
+                return true;
             }
-        } else {
-            XWindowChanges wc;
-            wc.x = ev.xconfigurerequest.x;
-            wc.y = ev.xconfigurerequest.y;
-            if (wc.y < TOPBAR_HEIGHT) wc.y = TOPBAR_HEIGHT;
-            wc.width = ev.xconfigurerequest.width;
-            wc.height = ev.xconfigurerequest.height;
-            wc.border_width = 0;
-            wc.sibling = ev.xconfigurerequest.above;
-            wc.stack_mode = ev.xconfigurerequest.detail;
-            XConfigureWindow(dpy_, ev.xconfigurerequest.window, ev.xconfigurerequest.value_mask, &wc);
+            break;
         }
-        return true;
-    }
-
-    case ConfigureNotify: {
-        ClientWindow *cw = find_by_client(ev.xconfigure.window);
-        if (cw && ev.xconfigure.window == cw->client) {
-            if (!cw->is_minimized && (cw->width != ev.xconfigure.width || cw->height != ev.xconfigure.height)) {
-                cw->width = ev.xconfigure.width;
-                cw->height = ev.xconfigure.height;
-                XResizeWindow(dpy_, cw->frame, (unsigned int)cw->width, (unsigned int)(cw->height + TITLEBAR_HEIGHT));
-                apply_window_shape(cw);
-                render_titlebar(cw, (cw == focused_client_));
-            }
-            return true;
-        }
-        break;
-    }
-
-    case DestroyNotify: {
-        Window w = ev.xdestroywindow.window;
-        if (find_by_client(w) || find_by_frame(w)) {
-            remove_client(w);
-            return true;
-        }
-        break;
-    }
-
-    case UnmapNotify: {
-        Window w = ev.xunmap.window;
-        ClientWindow *cw = find_by_client(w);
-        if (cw) {
-            if (cw->is_minimized) {
-                return true; // Window is minimized, keep it alive in WM
-            }
-            remove_client(w);
-            return true;
-        }
-        break;
-    }
-
-    case PropertyNotify: {
-        if (ev.xproperty.atom == XA_WM_NAME) {
-            ClientWindow *cw = find_by_client(ev.xproperty.window);
-            if (cw) {
-                char *name = nullptr;
-                if (XFetchName(dpy_, cw->client, &name) && name) {
-                    cw->title = name;
-                    XFree(name);
-                    render_titlebar(cw, (cw == focused_client_));
+        case PropertyNotify: {
+            if (auto *window = find(event.xproperty.window)) {
+                if (event.xproperty.atom == XA_WM_NAME || event.xproperty.atom == XA_WM_CLASS ||
+                    event.xproperty.atom == atom("_NET_WM_NAME")) {
+                    read_identity(*window);
+                    paint_frame(*window);
                     if (on_windows_changed) on_windows_changed();
                 }
+            }
+            break;
+        }
+        case ClientMessage: {
+            const auto &message = event.xclient;
+            auto *window = find(message.window);
+            if (!window || message.format != 32) break;
+            if (message.message_type == atom("_NET_ACTIVE_WINDOW")) activate_window(window);
+            else if (message.message_type == atom("_NET_CLOSE_WINDOW")) close_window(window);
+            else if (message.message_type == atom("WM_CHANGE_STATE") && message.data.l[0] == IconicState)
+                minimize_window(window);
+            else if (message.message_type == atom("_NET_WM_STATE")) {
+                if (message.data.l[0] < 0 || message.data.l[0] > 2) break;
+                auto state = [&](const char *name) {
+                    auto id = static_cast<long>(atom(name));
+                    return message.data.l[1] == id || message.data.l[2] == id;
+                };
+                Placement wanted;
+                if (state("_NET_WM_STATE_FULLSCREEN")) wanted = Placement::Fullscreen;
+                else if (state("_NET_WM_STATE_MAXIMIZED_VERT") && state("_NET_WM_STATE_MAXIMIZED_HORZ"))
+                    wanted = Placement::Maximized;
+                else break;
+                bool enable = message.data.l[0] == 1 ||
+                              (message.data.l[0] == 2 && window->placement != wanted);
+                if (enable || window->placement == wanted)
+                    place(*window, enable ? wanted : Placement::Floating);
+            } else break;
+            return true;
+        }
+        case Expose: {
+            auto *window = find(event.xexpose.window);
+            if (window && window->frame == event.xexpose.window) {
+                if (event.xexpose.count == 0) paint_frame(*window);
                 return true;
             }
+            break;
         }
-        break;
-    }
-
-    case Expose: {
-        ClientWindow *cw = find_by_frame(ev.xexpose.window);
-        if (cw && ev.xexpose.count == 0) {
-            render_titlebar(cw, (cw == focused_client_));
-            return true;
-        }
-        break;
-    }
-
-    case ButtonPress: {
-        Window clicked = ev.xbutton.window;
-        ClientWindow *cw = find_by_frame(clicked);
-        if (!cw) cw = find_by_client(clicked);
-
-        if (cw) {
-            set_focus(cw);
-
-            if (ev.xbutton.button == 1) {
-                int click_x = (ev.xbutton.window == cw->frame) ? ev.xbutton.x : (ev.xbutton.x_root - cw->x);
-                int click_y = (ev.xbutton.window == cw->frame) ? ev.xbutton.y : (ev.xbutton.y_root - cw->y);
-
-                if ((clicked == cw->frame || click_y < TITLEBAR_HEIGHT) && click_y >= 0 && click_y < TITLEBAR_HEIGHT) {
-                    int dot_y = (TITLEBAR_HEIGHT - 12) / 2;
-                    if (click_x >= 8 && click_x <= 26 && click_y >= dot_y - 3 && click_y <= dot_y + 15) {
-                        // Red close dot
-                        close_window(cw);
-                    } else if (click_x >= 28 && click_x <= 44 && click_y >= dot_y - 3 && click_y <= dot_y + 15) {
-                        // Yellow minimize dot
-                        minimize_window(cw);
-                    } else if (click_x >= 46 && click_x <= 62 && click_y >= dot_y - 3 && click_y <= dot_y + 15) {
-                        // Green maximize dot
-                        maximize_window(cw);
-                    } else {
-                        // Drag titlebar
-                        drag_client_ = cw;
-                        drag_start_x_ = ev.xbutton.x_root;
-                        drag_start_y_ = ev.xbutton.y_root;
-                        drag_win_x_ = cw->x;
-                        drag_win_y_ = cw->y;
-                        XGrabPointer(dpy_, root_, False, ButtonReleaseMask | PointerMotionMask,
-                                     GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
-                    }
-                } else if (ev.xbutton.state & Mod1Mask) {
-                    // Alt + Left Click drag anywhere
-                    drag_client_ = cw;
-                    drag_start_x_ = ev.xbutton.x_root;
-                    drag_start_y_ = ev.xbutton.y_root;
-                    drag_win_x_ = cw->x;
-                    drag_win_y_ = cw->y;
-                    XGrabPointer(dpy_, root_, False, ButtonReleaseMask | PointerMotionMask,
-                                 GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
-                }
+        case ButtonPress: {
+            auto *window = find(event.xbutton.window);
+            if (!window && event.xbutton.window == root_) window = find(event.xbutton.subwindow);
+            if (!window) break;
+            activate_window(window);
+            if (event.xbutton.window == root_ && (event.xbutton.state & Mod1Mask)) {
+                XUngrabPointer(display_, CurrentTime);
+                start_drag(*window, event.xbutton, event.xbutton.button == Button3);
+                return true;
+            }
+            if (event.xbutton.window == window->client) {
+                XAllowEvents(display_, ReplayPointer, CurrentTime);
+                return true;
+            }
+            if (event.xbutton.button != Button1) return true;
+            const int border = border_thickness(*window);
+            const int bar = title_height(*window);
+            const int rel_x = event.xbutton.x - border;
+            const int rel_y = event.xbutton.y - border;
+            const int from_right = window->geometry.width - rel_x;
+            if (rel_y >= 0 && rel_y < bar && from_right >= 0 && from_right <= ui_px(102)) {
+                if (from_right <= ui_px(34)) close_window(window);
+                else if (from_right <= ui_px(68))
+                    place(*window, window->placement == Placement::Maximized ? Placement::Floating : Placement::Maximized);
+                else minimize_window(window);
+            } else if (rel_y >= bar || event.xbutton.x < border ||
+                       event.xbutton.x >= border + window->geometry.width ||
+                       event.xbutton.y >= border + bar + window->geometry.height) {
+                start_drag(*window, event.xbutton, true);
+            } else {
+                start_drag(*window, event.xbutton, false);
             }
             return true;
         }
-        break;
-    }
-
-    case MotionNotify: {
-        if (drag_client_) {
-            int dx = ev.xmotion.x_root - drag_start_x_;
-            int dy = ev.xmotion.y_root - drag_start_y_;
-            int new_x = drag_win_x_ + dx;
-            int new_y = drag_win_y_ + dy;
-            if (new_y < TOPBAR_HEIGHT) new_y = TOPBAR_HEIGHT;
-            XMoveWindow(dpy_, drag_client_->frame, new_x, new_y);
-            drag_client_->x = new_x;
-            drag_client_->y = new_y;
+        case MotionNotify: {
+            if (!dragging_) break;
+            Point delta{event.xmotion.x_root - drag_start_.x, event.xmotion.y_root - drag_start_.y};
+            if (resizing_) {
+                configure(*dragging_, {drag_origin_.x, drag_origin_.y,
+                                       std::max(ui_px(180), drag_origin_.width + delta.x),
+                                       std::max(ui_px(90), drag_origin_.height + delta.y)});
+            } else {
+                dragging_->geometry.x = drag_origin_.x + delta.x;
+                dragging_->geometry.y = std::clamp(drag_origin_.y + delta.y, workarea_.y,
+                                                    std::max(workarea_.y, workarea_.bottom() - title_height(*dragging_)));
+                XMoveWindow(display_, dragging_->frame, dragging_->geometry.x, dragging_->geometry.y);
+            }
             return true;
         }
-        break;
-    }
-
-    case ButtonRelease: {
-        if (ev.xbutton.button == 1 && drag_client_) {
-            XUngrabPointer(dpy_, CurrentTime);
-            drag_client_ = nullptr;
+        case ButtonRelease: {
+            if (!dragging_) break;
+            XUngrabPointer(display_, CurrentTime);
+            auto &window = *dragging_;
+            dragging_ = nullptr;
+            if (!resizing_) {
+                if (event.xbutton.y_root <= workarea_.top() + ui_px(5)) place(window, Placement::Maximized);
+                else if (event.xbutton.x_root <= workarea_.left() + ui_px(8)) place(window, Placement::Left);
+                else if (event.xbutton.x_root >= workarea_.right() - ui_px(9)) place(window, Placement::Right);
+                else configure(window, window.geometry);
+            }
             return true;
         }
-        break;
-    }
-
-    case KeyPress: {
-        KeySym sym = XLookupKeysym((XKeyEvent*)&ev.xkey, 0);
-        if (sym == XK_Super_L || sym == XK_Super_R ||
-            (sym == XK_F1 && (ev.xkey.state & Mod1Mask)) ||
-            (sym == XK_space && (ev.xkey.state & Mod1Mask))) {
-            if (on_toggle_app_menu) on_toggle_app_menu();
-            return true;
-        }
-        if (ev.xkey.state & (Mod1Mask | Mod4Mask)) {
-            if (sym == XK_1 && on_quick_launch) { on_quick_launch(0); return true; }
-            if (sym == XK_2 && on_quick_launch) { on_quick_launch(1); return true; }
-            if (sym == XK_3 && on_quick_launch) { on_quick_launch(2); return true; }
-            if (sym == XK_4 && on_quick_launch) { on_quick_launch(3); return true; }
-            if (sym == XK_Tab) {
-                // Cycle windows
-                if (clients_.size() > 1) {
-                    size_t cur_idx = 0;
-                    for (size_t i = 0; i < clients_.size(); ++i) {
-                        if (clients_[i].get() == focused_client_) {
-                            cur_idx = i;
-                            break;
-                        }
-                    }
-                    size_t next_idx = (cur_idx + 1) % clients_.size();
-                    if (clients_[next_idx]->is_minimized) {
-                        restore_window(clients_[next_idx].get());
-                    } else {
-                        set_focus(clients_[next_idx].get());
-                    }
+        case KeyPress:
+        case KeyRelease: {
+            auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
+            if (key == XK_Super_L || key == XK_Super_R) {
+                if (event.type == KeyPress && !super_pressed_) {
+                    super_pressed_ = true;
+                    super_alone_ = true;
+                } else if (event.type == KeyRelease && super_pressed_) {
+                    super_pressed_ = false;
+                    if (super_alone_ && on_toggle_app_menu) on_toggle_app_menu();
+                    super_alone_ = false;
                 }
-                return true;
-            } else if (sym == XK_w || sym == XK_W || sym == XK_F4) {
-                if (focused_client_) {
-                    close_window(focused_client_);
-                }
-                return true;
-            } else if (sym == XK_m || sym == XK_M) {
-                if (focused_client_) {
-                    minimize_window(focused_client_);
-                }
-                return true;
-            } else if (sym == XK_q || sym == XK_Q) {
-                if (on_session_exit_requested) on_session_exit_requested();
                 return true;
             }
+            if (event.type == KeyRelease) break;
+            if (super_pressed_ || (event.xkey.state & Mod4Mask)) {
+                super_alone_ = false;
+                if (!focused_) return true;
+                if (key == XK_Left) place(*focused_, Placement::Left);
+                else if (key == XK_Right) place(*focused_, Placement::Right);
+                else if (key == XK_Up) place(*focused_, Placement::Maximized);
+                else if (key == XK_Down) place(*focused_, Placement::Floating);
+                return true;
+            }
+            if (!(event.xkey.state & Mod1Mask)) break;
+            if (key >= XK_1 && key <= XK_4 && on_quick_launch) on_quick_launch(key - XK_1);
+            else if (key == XK_F1 || key == XK_space) { if (on_toggle_app_menu) on_toggle_app_menu(); }
+            else if (key == XK_F4 || key == XK_w) close_window(focused_);
+            else if (key == XK_m) minimize_window(focused_);
+            else if (key == XK_q) { if (on_session_exit_requested) on_session_exit_requested(); }
+            else if (key == XK_Tab) {
+                if (recent_.size() > 1 && focused_ == recent_.front()) activate_window(recent_[1]);
+                else if (!recent_.empty()) activate_window(recent_.front());
+            } else break;
+            return true;
         }
-        break;
     }
-    }
-
     return false;
 }
 

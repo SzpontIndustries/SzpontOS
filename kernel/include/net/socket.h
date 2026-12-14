@@ -3,6 +3,7 @@
 
 #include <kernel/types.h>
 #include <kernel/spinlock.h>
+#include <sched/waitqueue.h>
 #include <net/net.h>
 #include <fs/vfs.h>
 
@@ -284,6 +285,9 @@ typedef struct socket {
     int shutdown_flags;
 
     spinlock_t lock;
+    wait_queue_t rx_wq;
+    wait_queue_t tx_wq;
+    wait_queue_t accept_wq;
     vfs_node_t *vfs_node;
     struct socket *next;
 } socket_t;

@@ -1,0 +1,64 @@
+/*
+ * SzpontOS — SzponTerm Modern Tabbed Terminal Emulator
+ * (C) Copyright by Szpont Industries. All rights reserved.
+ */
+#include "TerminalWidget.hpp"
+#include <SzpontUI/SzpontUI.hpp>
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <signal.h>
+#include <string>
+#include <vector>
+
+using namespace SzpontUI;
+
+int main(int argc, char *argv[]) {
+    signal(SIGINT, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+
+    std::string disp_name;
+    std::string custom_title;
+    std::vector<std::string> exec_cmd;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-display") == 0 && i + 1 < argc) {
+            disp_name = argv[++i];
+        } else if (strcmp(argv[i], "-title") == 0 && i + 1 < argc) {
+            custom_title = argv[++i];
+        } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
+            for (int j = i + 1; j < argc; ++j) exec_cmd.emplace_back(argv[j]);
+            break;
+        }
+    }
+
+    if (!disp_name.empty()) {
+        setenv("DISPLAY", disp_name.c_str(), 1);
+    } else if (!getenv("DISPLAY") || !*getenv("DISPLAY")) {
+        setenv("DISPLAY", ":0", 1);
+    }
+
+    Application app(argc, argv);
+    auto &backend = X11Backend::instance();
+    if (!backend.display()) return 1;
+
+    Size screen = backend.screen_size();
+    int init_w = std::min(ui_px(860), std::max(ui_px(420), screen.width - ui_px(80)));
+    int init_h = std::min(ui_px(560), std::max(ui_px(280), screen.height - ui_px(120)));
+
+    auto window = std::make_shared<Window>(Size{init_w, init_h},
+                                           custom_title.empty() ? "SzponTerm" : custom_title);
+    window->set_app_id("szponterm");
+
+    auto terminal = std::make_shared<SzponTerm::TerminalWidget>(*window, std::move(exec_cmd), custom_title);
+    window->set_root_widget(terminal);
+    terminal->start();
+    window->show();
+    terminal->set_focus();
+
+    app.set_interval(520, [terminal]() { terminal->tick_cursor_blink(); });
+    app.set_interval(250, [terminal]() { terminal->check_children(); });
+
+    return app.exec();
+}

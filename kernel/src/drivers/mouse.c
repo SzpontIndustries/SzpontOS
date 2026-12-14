@@ -30,13 +30,14 @@ void mouse_push_event(const mouse_event_t *ev) {
     if (!ev || !g_mouse_subsystem_ready)
         return;
 
-    spinlock_acquire(&g_mouse_lock);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_mouse_lock, &flags);
     size_t next = (g_mouse_tail + 1) % MOUSE_EVENT_QUEUE_SIZE;
     if (next != g_mouse_head) {
         g_mouse_queue[g_mouse_tail] = *ev;
         g_mouse_tail = next;
     }
-    spinlock_release(&g_mouse_lock);
+    spinlock_release_irqrestore(&g_mouse_lock, flags);
 
     /* Bridge unified mouse event to Linux/X11 evdev and raw /dev/input/mice */
     evdev_push_mouse_packet(ev->dx, ev->dy, ev->dz, ev->buttons);
@@ -45,9 +46,10 @@ void mouse_push_event(const mouse_event_t *ev) {
 bool mouse_has_event(void) {
     if (!g_mouse_subsystem_ready)
         return false;
-    spinlock_acquire(&g_mouse_lock);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_mouse_lock, &flags);
     bool has = (g_mouse_head != g_mouse_tail);
-    spinlock_release(&g_mouse_lock);
+    spinlock_release_irqrestore(&g_mouse_lock, flags);
     return has;
 }
 
@@ -55,14 +57,15 @@ bool mouse_get_event(mouse_event_t *ev) {
     if (!ev || !g_mouse_subsystem_ready)
         return false;
 
-    spinlock_acquire(&g_mouse_lock);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_mouse_lock, &flags);
     if (g_mouse_head == g_mouse_tail) {
-        spinlock_release(&g_mouse_lock);
+        spinlock_release_irqrestore(&g_mouse_lock, flags);
         return false;
     }
     *ev = g_mouse_queue[g_mouse_head];
     g_mouse_head = (g_mouse_head + 1) % MOUSE_EVENT_QUEUE_SIZE;
-    spinlock_release(&g_mouse_lock);
+    spinlock_release_irqrestore(&g_mouse_lock, flags);
     return true;
 }
 

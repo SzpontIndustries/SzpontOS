@@ -161,13 +161,26 @@ void sched_block_current_thread(void) {
     sched_handle_zombie_or_exit(curr, proc);
 }
 
-void sched_block_on_waitq(volatile bool *woken_flag) {
+bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms, bool has_timeout) {
     thread_t *curr = sched_get_current_thread();
     if (!curr)
-        return;
+        return false;
     process_t *proc = curr->process;
     if (sched_handle_zombie_or_exit(curr, proc))
-        return;
+        return false;
+
+    uint64_t wakeup_tick = 0;
+    if (has_timeout) {
+        if (timeout_ms == 0) {
+            return woken_flag ? __atomic_load_n(woken_flag, __ATOMIC_ACQUIRE) : false;
+        }
+        uint32_t freq = pit_get_frequency();
+        uint64_t ticks_to_sleep = ((uint64_t)timeout_ms * freq + 999) / 1000;
+        if (ticks_to_sleep == 0)
+            ticks_to_sleep = 1;
+        wakeup_tick = pit_get_ticks() + ticks_to_sleep;
+    }
+
     uint64_t flags;
     spinlock_acquire_irqsave(&g_sched_lock, &flags);
     if (curr->state == THREAD_ZOMBIE || (proc && proc->status == PROCESS_ZOMBIE)) {
@@ -175,16 +188,32 @@ void sched_block_on_waitq(volatile bool *woken_flag) {
         if (proc) {
             process_exit(proc->exit_code ? proc->exit_code : 128);
         }
-        return;
+        return false;
     }
     if (woken_flag && __atomic_load_n(woken_flag, __ATOMIC_ACQUIRE)) {
         spinlock_release_irqrestore(&g_sched_lock, flags);
-        return;
+        return true;
     }
     list_remove(&curr->sched_node);
-    curr->state = THREAD_BLOCKED;
+    if (has_timeout) {
+        if (pit_get_ticks() >= wakeup_tick) {
+            list_add_tail(&g_ready_queue, &curr->sched_node);
+            spinlock_release_irqrestore(&g_sched_lock, flags);
+            return woken_flag ? __atomic_load_n(woken_flag, __ATOMIC_ACQUIRE) : false;
+        }
+        curr->state = THREAD_SLEEPING;
+        curr->sleep_until_tick = wakeup_tick;
+        list_add_tail(&g_sleeping_queue, &curr->sched_node);
+    } else {
+        curr->state = THREAD_BLOCKED;
+    }
     sched_yield_locked(flags);
     sched_handle_zombie_or_exit(curr, proc);
+    return woken_flag ? __atomic_load_n(woken_flag, __ATOMIC_ACQUIRE) : true;
+}
+
+void sched_block_on_waitq(volatile bool *woken_flag) {
+    sched_block_on_waitq_timeout(woken_flag, 0, false);
 }
 
 bool sched_block_on_futex(volatile uintptr_t *uaddr_slot, uint64_t wakeup_tick, bool timed) {

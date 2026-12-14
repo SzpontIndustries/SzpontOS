@@ -206,6 +206,13 @@ typedef struct szpont_tls_module {
     size_t align;
 } szpont_tls_module_t;
 
+typedef struct szpont_loaded_so {
+    char name[64];
+    uintptr_t base_vaddr;
+    uintptr_t dyn_vaddr;
+    size_t tls_mod_id;
+} szpont_loaded_so_t;
+
 typedef struct elf_loaded_so {
     char name[64];
     uintptr_t base_vaddr;

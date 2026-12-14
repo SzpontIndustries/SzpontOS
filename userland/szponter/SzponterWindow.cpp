@@ -1,660 +1,831 @@
 #include "SzponterWindow.hpp"
+#include <X11/keysym.h>
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
+#include <pwd.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <signal.h>
-#include <time.h>
-#include <algorithm>
-#include <cctype>
-#include <X11/keysym.h>
 
 namespace Szponter {
-
 using namespace SzpontUI;
 
-static uint64_t get_current_time_ms() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+namespace {
+
+std::string lower(std::string text) {
+    for (auto &character : text) character = static_cast<char>(tolower(static_cast<unsigned char>(character)));
+    return text;
 }
 
-static void launch_command(const std::string &cmd, const std::string &arg = "") {
-    pid_t pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0);
-        signal(SIGINT, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
-        signal(SIGTSTP, SIG_DFL);
-        if (arg.empty()) {
-            char *const argv[] = {(char*)cmd.c_str(), nullptr};
-            execvp(cmd.c_str(), argv);
-        } else {
-            char *const argv[] = {(char*)cmd.c_str(), (char*)arg.c_str(), nullptr};
-            execvp(cmd.c_str(), argv);
-        }
-        _exit(127);
+std::string trim(const std::string &text) {
+    size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return {};
+    size_t end = text.find_last_not_of(" \t\r\n");
+    return text.substr(start, end - start + 1);
+}
+
+std::string normalize_path(std::string path) {
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return path.empty() ? std::string{"/"} : path;
+}
+
+std::string unquote_value(std::string val) {
+    val = trim(val);
+    if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
+                            (val.front() == '\'' && val.back() == '\''))) {
+        val = val.substr(1, val.size() - 2);
     }
+    return val;
 }
 
-SzponterWindow::SzponterWindow(int width, int height, const std::string &initial_path)
-    : Window(Size{width, height}, "Szponter - File Manager") {
+bool mkdir_p(const std::string &path, mode_t mode = 0755) {
+    if (path.empty() || path == "/") return true;
+    std::string cur;
+    size_t pos = 0;
+    if (path.front() == '/') {
+        cur = "/";
+        pos = 1;
+    }
+    while (pos <= path.size()) {
+        size_t slash = path.find('/', pos);
+        std::string part = slash == std::string::npos ? path.substr(pos) : path.substr(pos, slash - pos);
+        if (!part.empty()) {
+            if (!cur.empty() && cur.back() != '/') cur += '/';
+            cur += part;
+            struct stat st {};
+            if (stat(cur.c_str(), &st) != 0) {
+                if (mkdir(cur.c_str(), mode) != 0 && errno != EEXIST) return false;
+            } else if (!S_ISDIR(st.st_mode)) {
+                return false;
+            }
+        }
+        if (slash == std::string::npos) break;
+        pos = slash + 1;
+    }
+    return true;
+}
 
-    sidebar_items_ = {
-        {"Home", "/home/szpont", "~"},
-        {"System Root", "/", "/"},
-        {"Applications", "/usr/share/applications", "A"},
-        {"Pictures", "/usr/share/artwork", "P"},
-        {"Settings", "/etc", "E"},
-        {"Binaries", "/bin", "B"}
+bool is_known_text_name(const std::string &name) {
+    static const char *const names[] = {
+        "README", "Makefile", "LICENSE", "passwd", "group", "hosts",
+        "hostname", "os-release", "shrc", "profile", "environment",
+        "sudoers", "issue", "fstab", "shells", "nsswitch.conf", "resolv.conf"
     };
-
-    std::string start = initial_path;
-    if (access(start.c_str(), R_OK) != 0) {
-        start = "/";
+    for (const char *n : names) {
+        if (name == n) return true;
     }
-    navigate_to(start);
+    return false;
 }
 
-void SzponterWindow::navigate_to(const std::string &path) {
-    std::string clean = path;
-    if (clean.empty()) clean = "/";
-    // Collapse duplicate slashes
-    std::string normalized;
-    for (size_t i = 0; i < clean.length(); ++i) {
-        if (clean[i] == '/' && !normalized.empty() && normalized.back() == '/') continue;
-        normalized += clean[i];
-    }
-    if (normalized.length() > 1 && normalized.back() == '/') {
-        normalized.pop_back();
-    }
-
-    // Add to history
-    if (history_index_ < 0 || history_[history_index_] != normalized) {
-        history_.erase(history_.begin() + (history_index_ + 1), history_.end());
-        history_.push_back(normalized);
-        history_index_ = (int)history_.size() - 1;
-    }
-
-    current_path_ = normalized;
-    scroll_offset_ = 0;
-    selected_item_ = -1;
-    hovered_item_ = -1;
-    load_directory(current_path_);
-
-    // Check matching sidebar
-    selected_sidebar_ = -1;
-    for (size_t i = 0; i < sidebar_items_.size(); ++i) {
-        if (sidebar_items_[i].path == current_path_) {
-            selected_sidebar_ = (int)i;
-            break;
-        }
-    }
-
-    set_title("Szponter - " + current_path_);
-    update(Rect{0, 0, bounds_.width, bounds_.height});
-}
-
-FileType SzponterWindow::detect_file_type(const std::string &name, mode_t mode) {
+FileType file_type(const std::string &name, mode_t mode) {
     if (S_ISDIR(mode)) return FileType::Directory;
-
-    std::string ext;
-    size_t dot = name.find_last_of('.');
-    if (dot != std::string::npos) {
-        ext = name.substr(dot);
-        std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-    }
-
+    auto dot = name.find_last_of('.');
+    auto ext = dot == std::string::npos ? std::string{} : lower(name.substr(dot));
     if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") return FileType::Image;
     if (ext == ".desktop") return FileType::DesktopApp;
-    if (ext == ".txt" || ext == ".c" || ext == ".h" || ext == ".cpp" || ext == ".conf" || ext == ".sh") return FileType::Text;
-    if (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) return FileType::Executable;
-
+    if (ext == ".txt" || ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
+        ext == ".hpp" || ext == ".hh" || ext == ".py" || ext == ".sh" || ext == ".zsh" || ext == ".bash" ||
+        ext == ".md" || ext == ".log" || ext == ".ini" || ext == ".conf" || ext == ".cfg" || ext == ".rc" ||
+        ext == ".json" || ext == ".yaml" || ext == ".yml" || ext == ".toml" || ext == ".xml" ||
+        ext == ".csv" || ext == ".dirs" || ext == ".defaults" || ext == ".list" || ext == ".mk" ||
+        ext == ".asm" || ext == ".s" || ext == ".ld" || ext == ".diff" || ext == ".patch" ||
+        ext == ".profile" || ext == ".shrc" || ext == ".bashrc" || ext == ".zshrc" ||
+        is_known_text_name(name)) {
+        return FileType::Text;
+    }
+    if (S_ISREG(mode) && (mode & (S_IXUSR | S_IXGRP | S_IXOTH))) return FileType::Executable;
     return FileType::Other;
 }
 
-std::string SzponterWindow::format_size(size_t bytes) const {
-    char buf[32];
-    if (bytes < 1024) {
-        snprintf(buf, sizeof(buf), "%zu B", bytes);
-    } else if (bytes < 1024 * 1024) {
-        snprintf(buf, sizeof(buf), "%.1f KB", (double)bytes / 1024.0);
-    } else {
-        snprintf(buf, sizeof(buf), "%.1f MB", (double)bytes / (1024.0 * 1024.0));
+bool looks_like_text(const std::string &path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    unsigned char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n < 0) return false;
+    if (n == 0) return true;
+    for (ssize_t i = 0; i < n; ++i) {
+        if (buf[i] == 0) return false;
     }
-    return std::string(buf);
+    return true;
 }
 
-void SzponterWindow::load_directory(const std::string &path) {
-    all_items_.clear();
+std::string file_size(size_t bytes) {
+    char text[32]{};
+    if (bytes < 1024) snprintf(text, sizeof(text), "%zu B", bytes);
+    else if (bytes < 1024 * 1024) snprintf(text, sizeof(text), "%.1f KiB", bytes / 1024.0);
+    else snprintf(text, sizeof(text), "%.1f MiB", bytes / (1024.0 * 1024.0));
+    return text;
+}
 
+bool remove_path(const std::string &path, bool is_symlink, std::string &err_out) {
+    if (path.empty() || path == "/") {
+        err_out = "Refusing to remove root filesystem.";
+        return false;
+    }
+    if (is_symlink) {
+        if (unlink(path.c_str()) != 0) {
+            err_out = strerror(errno);
+            return false;
+        }
+        return true;
+    }
+    struct stat st {};
+    if (lstat(path.c_str(), &st) != 0) {
+        err_out = strerror(errno);
+        return false;
+    }
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
+        if (unlink(path.c_str()) != 0) {
+            err_out = strerror(errno);
+            return false;
+        }
+        return true;
+    }
     DIR *dir = opendir(path.c_str());
-    if (!dir) return;
-
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != nullptr) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
-            continue;
+    if (!dir) {
+        err_out = strerror(errno);
+        return false;
+    }
+    bool ok = true;
+    while (auto *ent = readdir(dir)) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        std::string child = path + "/" + ent->d_name;
+        struct stat cst {};
+        if (lstat(child.c_str(), &cst) != 0) {
+            err_out = strerror(errno);
+            ok = false;
+            break;
         }
-
-        std::string full = path;
-        if (full.back() != '/') full += '/';
-        full += ent->d_name;
-
-        struct stat st;
-        if (stat(full.c_str(), &st) != 0) {
-            memset(&st, 0, sizeof(st));
+        if (!remove_path(child, S_ISLNK(cst.st_mode), err_out)) {
+            ok = false;
+            break;
         }
+    }
+    closedir(dir);
+    if (!ok) return false;
+    if (rmdir(path.c_str()) != 0) {
+        err_out = strerror(errno);
+        return false;
+    }
+    return true;
+}
 
-        FileItem item;
-        item.name = ent->d_name;
-        item.full_path = full;
-        item.mode = st.st_mode;
-        item.size = (size_t)st.st_size;
-        item.is_dir = S_ISDIR(st.st_mode);
-        item.type = detect_file_type(item.name, st.st_mode);
+std::string resolve_xdg_value(const std::string &raw, const std::string &home) {
+    std::string val = unquote_value(raw);
+    if (val.empty()) return {};
+    if (val == "$HOME" || val == "${HOME}" || val == "~") return home;
+    std::string base = home == "/" ? std::string{} : home;
+    if (val.rfind("$HOME/", 0) == 0) return base + "/" + val.substr(6);
+    if (val.rfind("${HOME}/", 0) == 0) return base + "/" + val.substr(8);
+    if (val.rfind("~/", 0) == 0) return base + "/" + val.substr(2);
+    if (val.front() == '/') return normalize_path(val);
+    return normalize_path(base + "/" + val);
+}
 
-        all_items_.push_back(item);
+} // namespace
+
+SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
+    : Window({ui_px(w), ui_px(h)}, "Szponter") {
+    set_app_id("szponter");
+    for (auto &widget : std::vector<std::shared_ptr<Widget>>{
+             back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, terminal_btn_,
+             hidden_btn_, mode_, path_, search_, new_folder_name_, create_folder_btn_,
+             cancel_folder_btn_, places_, list_, dialog_}) {
+        add_child(widget);
+    }
+
+    create_folder_btn_->set_style(ButtonStyle::Primary);
+    new_folder_name_->set_placeholder("New folder name");
+    new_folder_name_->set_visible(false);
+    create_folder_btn_->set_visible(false);
+    cancel_folder_btn_->set_visible(false);
+
+    setup_xdg_places();
+
+    places_->on_activated.connect([this](int index) {
+        if (index < 0 || static_cast<size_t>(index) >= shortcuts_.size()) return;
+        if (shortcuts_[index].path != current_path_) navigate_to(shortcuts_[index].path);
+        list_->set_focus();
+    });
+    places_->on_selected.connect([this](int index) {
+        if (index < 0 || static_cast<size_t>(index) >= shortcuts_.size()) return;
+        if (shortcuts_[index].path != current_path_) navigate_to(shortcuts_[index].path);
+    });
+
+    list_->set_grid(true);
+    list_->on_selected.connect([this](int) {
+        if (!error_.empty()) error_.clear();
+        update(status_);
+    });
+    list_->on_activated.connect([this](int index) {
+        if (index >= 0 && static_cast<size_t>(index) < visible_.size()) {
+            auto item = files_[visible_[index]];
+            open_item(item);
+        }
+    });
+
+    path_->set_placeholder("Folder path (supports ~)");
+    path_->on_return_pressed.connect([this](const std::string &folder) { navigate_to(folder); });
+    search_->set_placeholder("Filter files");
+    search_->on_text_changed.connect([this](const std::string &) { update_filter(); });
+
+    back_->on_click.connect([this]() { visit(-1); });
+    forward_->on_click.connect([this]() { visit(1); });
+    up_->on_click.connect([this]() { go_up(); });
+    home_btn_->on_click.connect([this]() { navigate_to(home_dir_); });
+    refresh_->on_click.connect([this]() { load_directory(current_path_, true); });
+    new_folder_btn_->on_click.connect([this]() { toggle_new_folder(!creating_folder_); });
+    terminal_btn_->on_click.connect([this]() { open_terminal(); });
+    hidden_btn_->on_click.connect([this]() { toggle_hidden(); });
+    mode_->on_click.connect([this]() {
+        grid_ = !grid_;
+        list_->set_grid(grid_);
+        mode_->set_text(grid_ ? "List view" : "Grid view");
+    });
+
+    new_folder_name_->on_return_pressed.connect([this](const std::string &) { create_folder(); });
+    create_folder_btn_->on_click.connect([this]() { create_folder(); });
+    cancel_folder_btn_->on_click.connect([this]() { toggle_new_folder(false); });
+    dialog_->on_dismissed.connect([this]() { list_->set_focus(); });
+
+    signal(SIGCHLD, SIG_IGN);
+    navigate_to(initial_path.empty() ? home_dir_ : initial_path);
+    if (current_path_.empty()) navigate_to(home_dir_);
+    if (current_path_.empty()) navigate_to("/");
+    refresh_style();
+}
+
+void SzponterWindow::setup_xdg_places() {
+    const char *env_home = getenv("HOME");
+    if (env_home && env_home[0] == '/') {
+        home_dir_ = normalize_path(env_home);
+    } else if (struct passwd *pw = getpwuid(getuid()); pw && pw->pw_dir && pw->pw_dir[0] == '/') {
+        home_dir_ = normalize_path(pw->pw_dir);
+    } else {
+        home_dir_ = "/";
+    }
+
+    struct XdgSpec {
+        const char *default_key;
+        const char *user_key;
+        const char *label;
+        std::string rel_default;
+    };
+    std::vector<XdgSpec> specs = {
+        {"DESKTOP", "XDG_DESKTOP_DIR", "Desktop", "Desktop"},
+        {"DOCUMENTS", "XDG_DOCUMENTS_DIR", "Documents", "Documents"},
+        {"DOWNLOAD", "XDG_DOWNLOAD_DIR", "Downloads", "Downloads"},
+        {"MUSIC", "XDG_MUSIC_DIR", "Music", "Music"},
+        {"PICTURES", "XDG_PICTURES_DIR", "Pictures", "Pictures"},
+        {"VIDEOS", "XDG_VIDEOS_DIR", "Videos", "Videos"},
+    };
+
+    if (FILE *def = fopen("/etc/xdg/user-dirs.defaults", "r")) {
+        char line[512];
+        while (fgets(line, sizeof(line), def)) {
+            std::string row = trim(line);
+            if (row.empty() || row.front() == '#') continue;
+            size_t eq = row.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = trim(row.substr(0, eq));
+            std::string v = unquote_value(row.substr(eq + 1));
+            if (v.empty()) continue;
+            for (auto &s : specs) {
+                if (k == s.default_key) s.rel_default = v;
+            }
+        }
+        fclose(def);
+    }
+
+    std::vector<std::string> resolved(specs.size());
+    for (size_t i = 0; i < specs.size(); ++i) {
+        resolved[i] = resolve_xdg_value(specs[i].rel_default, home_dir_);
+    }
+
+    const char *xdg_cfg_env = getenv("XDG_CONFIG_HOME");
+    std::string config_dir = (xdg_cfg_env && xdg_cfg_env[0] == '/')
+        ? normalize_path(xdg_cfg_env)
+        : (home_dir_ == "/" ? std::string{"/.config"} : home_dir_ + "/.config");
+    std::string user_dirs_file = config_dir + "/user-dirs.dirs";
+
+    bool has_user_dirs = false;
+    if (FILE *uf = fopen(user_dirs_file.c_str(), "r")) {
+        has_user_dirs = true;
+        char line[512];
+        while (fgets(line, sizeof(line), uf)) {
+            std::string row = trim(line);
+            if (row.empty() || row.front() == '#') continue;
+            size_t eq = row.find('=');
+            if (eq == std::string::npos) continue;
+            std::string k = trim(row.substr(0, eq));
+            std::string v = resolve_xdg_value(row.substr(eq + 1), home_dir_);
+            if (v.empty()) continue;
+            for (size_t i = 0; i < specs.size(); ++i) {
+                if (k == specs[i].user_key) resolved[i] = v;
+            }
+        }
+        fclose(uf);
+    }
+
+    if (home_dir_ != "/" && access(home_dir_.c_str(), W_OK) == 0) {
+        for (size_t i = 0; i < specs.size(); ++i) {
+            if (!resolved[i].empty() && resolved[i].rfind(home_dir_ + "/", 0) == 0) {
+                mkdir_p(resolved[i], 0755);
+            }
+        }
+        if (!has_user_dirs && mkdir_p(config_dir, 0755)) {
+            if (FILE *wf = fopen(user_dirs_file.c_str(), "w")) {
+                fprintf(wf, "# XDG user directories configuration\n");
+                for (size_t i = 0; i < specs.size(); ++i) {
+                    const std::string &p = resolved[i];
+                    if (p.rfind(home_dir_ + "/", 0) == 0) {
+                        fprintf(wf, "%s=\"$HOME/%s\"\n", specs[i].user_key,
+                                p.substr(home_dir_.size() + 1).c_str());
+                    } else {
+                        fprintf(wf, "%s=\"%s\"\n", specs[i].user_key, p.c_str());
+                    }
+                }
+                fclose(wf);
+            }
+        }
+    }
+
+    shortcuts_.clear();
+    shortcuts_.push_back({"Home", home_dir_, ":folder"});
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (!resolved[i].empty()) shortcuts_.push_back({specs[i].label, resolved[i], ":folder"});
+    }
+    if (home_dir_ != "/") {
+        shortcuts_.push_back({"Filesystem", "/", ":folder"});
+    }
+
+    std::vector<ListEntry> place_entries;
+    place_entries.reserve(shortcuts_.size());
+    for (const auto &item : shortcuts_) {
+        place_entries.push_back({item.label, {}, item.icon});
+    }
+    places_->set_entries(std::move(place_entries));
+}
+
+std::string SzponterWindow::expand_user_path(const std::string &raw) const {
+    std::string trimmed = trim(raw);
+    if (trimmed.empty()) return home_dir_;
+    if (trimmed == "~") return home_dir_;
+    if (trimmed.rfind("~/", 0) == 0) {
+        std::string base = home_dir_ == "/" ? std::string{} : home_dir_;
+        return normalize_path(base + "/" + trimmed.substr(2));
+    }
+    return normalize_path(trimmed);
+}
+
+void SzponterWindow::navigate_to(const std::string &path) {
+    std::string next = expand_user_path(path);
+    if (next.front() != '/') {
+        std::string base = current_path_.empty() ? home_dir_ : current_path_;
+        next = normalize_path((base == "/" ? std::string{} : base) + "/" + next);
+    }
+    if (char *resolved = realpath(next.c_str(), nullptr)) {
+        next = normalize_path(resolved);
+        free(resolved);
+    }
+    if (!load_directory(next, false)) return;
+    if (history_index_ < 0 || history_[history_index_] != current_path_) {
+        history_.erase(history_.begin() + history_index_ + 1, history_.end());
+        history_.push_back(current_path_);
+        history_index_ = static_cast<int>(history_.size()) - 1;
+    }
+    navigation_state();
+}
+
+void SzponterWindow::visit(int direction) {
+    int index = history_index_ + direction;
+    if (index < 0 || index >= static_cast<int>(history_.size())) return;
+    if (load_directory(history_[index], false)) {
+        history_index_ = index;
+        navigation_state();
+    }
+}
+
+void SzponterWindow::go_up() {
+    if (current_path_ == "/") return;
+    auto slash = current_path_.find_last_of('/');
+    if (slash != std::string::npos) navigate_to(slash == 0 ? "/" : current_path_.substr(0, slash));
+}
+
+void SzponterWindow::navigation_state() {
+    back_->set_enabled(history_index_ > 0);
+    forward_->set_enabled(history_index_ + 1 < static_cast<int>(history_.size()));
+    up_->set_enabled(current_path_ != "/");
+}
+
+bool SzponterWindow::load_directory(const std::string &path, bool preserve_search) {
+    std::string target = normalize_path(path);
+    DIR *dir = opendir(target.c_str());
+    if (!dir) {
+        error_ = "Could not open \"" + target + "\": " + strerror(errno);
+        update();
+        return false;
+    }
+    bool same_dir = (current_path_ == target);
+    current_path_ = target;
+    files_.clear();
+    error_.clear();
+
+    while (auto *entry = readdir(dir)) {
+        std::string name(entry->d_name);
+        if (name == "." || name == "..") continue;
+        std::string full = current_path_ == "/" ? current_path_ + name : current_path_ + "/" + name;
+        struct stat lst {};
+        if (lstat(full.c_str(), &lst) != 0) continue;
+
+        bool is_sym = S_ISLNK(lst.st_mode);
+        bool broken = false;
+        struct stat eff = lst;
+        if (is_sym) {
+            struct stat tst {};
+            if (stat(full.c_str(), &tst) == 0) eff = tst;
+            else broken = true;
+        }
+        FileType ftype = broken ? FileType::Other : file_type(name, eff.st_mode);
+        files_.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
+                          !name.empty() && name.front() == '.', is_sym, broken});
     }
     closedir(dir);
 
-    // Sort: directories first, then alphabetical
-    std::sort(all_items_.begin(), all_items_.end(), [](const FileItem &a, const FileItem &b) {
-        if (a.is_dir != b.is_dir) return a.is_dir > b.is_dir;
+    std::sort(files_.begin(), files_.end(), [](const auto &a, const auto &b) {
+        if ((a.type == FileType::Directory) != (b.type == FileType::Directory))
+            return a.type == FileType::Directory;
+        std::string la = lower(a.name), lb = lower(b.name);
+        if (la != lb) return la < lb;
         return a.name < b.name;
     });
 
-    update_filter();
-}
+    path_->set_text(current_path_);
+    if (!same_dir && !preserve_search) search_->set_text({});
 
-void SzponterWindow::update_filter() {
-    filtered_items_.clear();
-    if (search_query_.empty()) {
-        filtered_items_ = all_items_;
-    } else {
-        std::string q = search_query_;
-        std::transform(q.begin(), q.end(), q.begin(), ::tolower);
-        for (const auto &it : all_items_) {
-            std::string n = it.name;
-            std::transform(n.begin(), n.end(), n.begin(), ::tolower);
-            if (n.find(q) != std::string::npos) {
-                filtered_items_.push_back(it);
-            }
+    int active_place = -1;
+    for (size_t i = 0; i < shortcuts_.size(); ++i) {
+        if (shortcuts_[i].path == current_path_) {
+            active_place = static_cast<int>(i);
+            break;
         }
     }
+    places_->set_selected(active_place, false);
+
+    std::string label;
+    if (current_path_ == "/") label = "Filesystem";
+    else if (current_path_ == home_dir_) label = "Home";
+    else label = current_path_.substr(current_path_.find_last_of('/') + 1);
+    set_title(label + " — Szponter");
+
+    update_filter();
+    return true;
+}
+
+void SzponterWindow::update_filter(const std::string &select_name) {
+    std::vector<ListEntry> rows;
+    visible_.clear();
+    hidden_count_ = 0;
+    auto query = lower(trim(search_->text()));
+    int target_sel = -1;
+
+    for (size_t i = 0; i < files_.size(); ++i) {
+        const auto &entry = files_[i];
+        if (!show_hidden_ && entry.is_hidden) {
+            ++hidden_count_;
+            continue;
+        }
+        if (!query.empty() && lower(entry.name).find(query) == std::string::npos) continue;
+
+        std::string icon = ":file";
+        std::string detail = entry.broken_symlink ? "Broken link" : file_size(entry.size);
+        switch (entry.type) {
+            case FileType::Directory:
+                icon = ":folder";
+                detail = entry.is_symlink ? "Folder (link)" : "Folder";
+                break;
+            case FileType::Image: icon = "szpontview"; break;
+            case FileType::Text: icon = "szpontedit"; break;
+            case FileType::DesktopApp: icon = "szpont"; break;
+            case FileType::Executable: icon = "szponterm"; break;
+            default: break;
+        }
+        if (!select_name.empty() && entry.name == select_name) {
+            target_sel = static_cast<int>(rows.size());
+        }
+        rows.push_back({entry.name, detail, icon});
+        visible_.push_back(i);
+    }
+
+    list_->set_entries(std::move(rows));
+    if (target_sel >= 0) list_->set_selected(target_sel, false);
+    update();
 }
 
 void SzponterWindow::open_item(const FileItem &item) {
-    if (item.is_dir) {
+    error_.clear();
+    if (item.broken_symlink) {
+        error_ = "Broken symbolic link: " + item.name;
+        update();
+        return;
+    }
+    if (item.type == FileType::Directory) {
         navigate_to(item.full_path);
         return;
     }
-
-    if (item.type == FileType::Image) {
-        launch_command("/usr/bin/szpontview", item.full_path);
-        return;
+    FileType eff_type = item.type;
+    if (eff_type == FileType::Other && S_ISREG(item.mode) && looks_like_text(item.full_path)) {
+        eff_type = FileType::Text;
     }
 
-    if (item.type == FileType::DesktopApp) {
-        // Read Exec= from desktop file
-        FILE *f = fopen(item.full_path.c_str(), "r");
-        if (f) {
-            char line[256];
-            while (fgets(line, sizeof(line), f)) {
-                if (strncmp(line, "Exec=", 5) == 0) {
-                    char *p = line + 5;
-                    while (*p && (*p == ' ' || *p == '\t')) p++;
-                    char *end = p + strlen(p) - 1;
-                    while (end > p && (*end == '\n' || *end == '\r' || *end == ' ')) *end-- = '\0';
-                    launch_command(p);
-                    break;
-                }
-            }
-            fclose(f);
+    const char *program = nullptr;
+    switch (eff_type) {
+        case FileType::Image: program = "/usr/bin/szpontview"; break;
+        case FileType::Text: program = "/usr/bin/szpontedit"; break;
+        case FileType::DesktopApp: program = "/usr/bin/szpontdesktop"; break;
+        case FileType::Executable: program = item.full_path.c_str(); break;
+        default:
+            error_ = "No application is associated with \"" + item.name + "\".";
+            update();
+            return;
+    }
+    if (access(program, X_OK) != 0) {
+        error_ = std::string("Application unavailable: ") + program;
+        update();
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGCHLD, SIG_DFL);
+        if (!current_path_.empty()) (void)chdir(current_path_.c_str());
+        char *path_args[] = {const_cast<char *>(program), const_cast<char *>(item.full_path.c_str()), nullptr};
+        if (eff_type == FileType::DesktopApp) {
+            char *const entry_args[] = {path_args[0], const_cast<char *>("--launch-file"), path_args[1], nullptr};
+            execv(program, entry_args);
+        } else {
+            if (eff_type == FileType::Executable) path_args[1] = nullptr;
+            execv(program, path_args);
         }
+        _exit(127);
+    }
+    if (pid < 0) {
+        error_ = "Could not start \"" + item.name + "\".";
+        update();
+    } else {
+        update(status_);
+    }
+}
+
+void SzponterWindow::open_terminal() {
+    error_.clear();
+    const char *program = access("/usr/bin/szponterm", X_OK) == 0 ? "/usr/bin/szponterm"
+                        : access("/bin/szponterm", X_OK) == 0     ? "/bin/szponterm"
+                                                                  : nullptr;
+    if (!program) {
+        error_ = "SzponTerm executable not found.";
+        update();
         return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        signal(SIGCHLD, SIG_DFL);
+        if (!current_path_.empty()) (void)chdir(current_path_.c_str());
+        char *const args[] = {const_cast<char *>(program), nullptr};
+        execv(program, args);
+        _exit(127);
+    }
+    if (pid < 0) {
+        error_ = "Could not launch terminal.";
+        update();
+    }
+}
+
+void SzponterWindow::toggle_hidden() {
+    show_hidden_ = !show_hidden_;
+    hidden_btn_->set_style(show_hidden_ ? ButtonStyle::Primary : ButtonStyle::Default);
+    update_filter();
+}
+
+void SzponterWindow::toggle_new_folder(bool show) {
+    creating_folder_ = show;
+    new_folder_name_->set_visible(show);
+    create_folder_btn_->set_visible(show);
+    cancel_folder_btn_->set_visible(show);
+    if (show) {
+        new_folder_name_->set_text({});
+        layout_controls();
+        new_folder_name_->set_focus();
+    } else {
+        layout_controls();
+        list_->set_focus();
+    }
+    update();
+}
+
+void SzponterWindow::create_folder() {
+    std::string name = trim(new_folder_name_->text());
+    if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) {
+        error_ = "Invalid folder name.";
+        update(status_);
+        return;
+    }
+    std::string full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
+    if (mkdir(full.c_str(), 0755) != 0) {
+        error_ = "Could not create \"" + name + "\": " + strerror(errno);
+        update(status_);
+        return;
+    }
+    if (name.front() == '.' && !show_hidden_) {
+        show_hidden_ = true;
+        hidden_btn_->set_style(ButtonStyle::Primary);
+    }
+    toggle_new_folder(false);
+    if (load_directory(current_path_, true)) update_filter(name);
+    list_->set_focus();
+}
+
+void SzponterWindow::prompt_delete_selected() {
+    if (dialog_->is_visible()) return;
+    int sel = list_->selected();
+    if (sel < 0 || static_cast<size_t>(sel) >= visible_.size()) return;
+    auto item = files_[visible_[sel]];
+    if (item.full_path.empty() || item.full_path == "/") return;
+
+    std::string title = item.is_symlink                  ? "Delete symbolic link?"
+                      : item.type == FileType::Directory ? "Delete folder?"
+                                                         : "Delete file?";
+    std::string msg = (item.type == FileType::Directory && !item.is_symlink)
+        ? "Permanently delete \"" + item.name + "\" and all its contents?"
+        : "Permanently delete \"" + item.name + "\"?";
+    dialog_->present(title, msg, "Delete", [this, item]() {
+        std::string err;
+        if (!remove_path(item.full_path, item.is_symlink, err)) {
+            error_ = "Could not delete \"" + item.name + "\": " + err;
+            update(status_);
+            return;
+        }
+        load_directory(current_path_, true);
+    });
+}
+
+void SzponterWindow::layout_controls() {
+    int pad = ui_px(12);
+    int gap = ThemeManager::instance().spacing();
+    int row = ThemeManager::instance().control_height();
+    int x = pad;
+    int y = pad;
+
+    struct ToolbarBtn {
+        std::shared_ptr<Button> btn;
+        int width;
+    };
+    const ToolbarBtn buttons[] = {
+        {back_, ui_px(56)},
+        {forward_, ui_px(56)},
+        {up_, ui_px(48)},
+        {home_btn_, ui_px(62)},
+        {refresh_, ui_px(76)},
+        {new_folder_btn_, ui_px(94)},
+        {terminal_btn_, ui_px(84)},
+        {hidden_btn_, ui_px(70)},
+        {mode_, ui_px(88)},
+    };
+    for (const auto &tb : buttons) {
+        if (x + tb.width > width() - pad && x > pad) {
+            x = pad;
+            y += row + gap;
+        }
+        tb.btn->set_bounds({x, y, tb.width, row});
+        x += tb.width + gap;
     }
 
-    if (item.type == FileType::Text) {
-        launch_command("/usr/bin/szponterm", "-e /bin/nano " + item.full_path);
-        return;
+    y += row + gap;
+    int w = std::max(ui_px(200), width() - pad * 2);
+    int filter = std::min(ui_px(198), w / 3);
+    path_->set_bounds({pad, y, w - filter - gap, row});
+    search_->set_bounds({pad + w - filter, y, filter, row});
+    y += row + gap;
+
+    if (creating_folder_) {
+        int btn_w = ui_px(76);
+        int name_w = std::max(ui_px(80), w - btn_w * 2 - gap * 2);
+        new_folder_name_->set_bounds({pad, y, name_w, row});
+        create_folder_btn_->set_bounds({pad + name_w + gap, y, btn_w, row});
+        cancel_folder_btn_->set_bounds({pad + name_w + gap * 2 + btn_w, y, btn_w, row});
+        y += row + gap;
     }
 
-    if (item.type == FileType::Executable) {
-        launch_command(item.full_path);
-        return;
-    }
+    int side = std::min(ui_px(168), w / 3);
+    int list_h = std::max(ui_px(60), height() - y - ui_px(34));
+    places_->set_bounds({pad, y, side, list_h});
+    list_->set_bounds({pad + side + gap, y, w - side - gap, list_h});
+    status_ = {pad, height() - ui_px(28), w, ui_px(22)};
+    dialog_->arrange({0, 0, width(), height()});
+}
+
+void SzponterWindow::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    layout_controls();
 }
 
 void SzponterWindow::on_paint(Painter &painter) {
-    int w = bounds_.width;
-    int h = bounds_.height;
-
-    // Layout definitions
-    sidebar_rect_ = Rect{0, 0, 190, h - 28};
-    toolbar_rect_ = Rect{190, 0, w - 190, 46};
-    content_rect_ = Rect{190, 46, w - 190, h - 46 - 28};
-    statusbar_rect_ = Rect{0, h - 28, w, 28};
-
-    // 1. Sidebar Background (macOS Finder Dark Obsidian)
-    painter.fill_rect(sidebar_rect_, Color(20, 24, 32));
-    painter.draw_line(Point{sidebar_rect_.right() - 1, 0}, Point{sidebar_rect_.right() - 1, sidebar_rect_.height},
-                      Color(36, 42, 54), 1);
-
-    // Sidebar Section Header: FAVORITES
-    painter.draw_text(Rect{16, 14, 158, 16}, "FAVORITES",
-                      Font("Inter", 10, FontWeight::Bold), Color(148, 163, 184),
-                      TextAlignment::Left, VerticalAlignment::Center);
-
-    int sb_y = 38;
-    int sb_h = 28;
-    for (size_t i = 0; i < sidebar_items_.size(); ++i) {
-        Rect r{10, sb_y, 170, sb_h};
-        bool is_selected = ((int)i == selected_sidebar_);
-        bool is_hover = ((int)i == hovered_sidebar_);
-
-        if (is_selected) {
-            painter.fill_rounded_rect(r, 6, Color(59, 130, 246, 50));
-            painter.draw_rounded_rect(r, 6, Color(59, 130, 246, 120), 1);
-        } else if (is_hover) {
-            painter.fill_rounded_rect(r, 6, Color(255, 255, 255, 14));
-        }
-
-        // Icon badge
-        Rect badge{r.x + 8, r.y + 4, 20, 20};
-        painter.fill_rounded_rect(badge, 4, is_selected ? Color(59, 130, 246) : Color(45, 55, 72));
-        painter.draw_text(badge, sidebar_items_[i].icon_char,
-                          Font("Inter", 10, FontWeight::Bold), Color(248, 250, 252),
-                          TextAlignment::Center, VerticalAlignment::Center);
-
-        // Title
-        Color text_col = is_selected ? Color(255, 255, 255) : Color(203, 213, 225);
-        painter.draw_text(Rect{r.x + 36, r.y, r.width - 40, r.height}, sidebar_items_[i].title,
-                          Font("Inter", 11, is_selected ? FontWeight::Medium : FontWeight::Regular),
-                          text_col, TextAlignment::Left, VerticalAlignment::Center);
-
-        sb_y += sb_h + 3;
-    }
-
-    // 2. Toolbar (Top)
-    painter.fill_rect(toolbar_rect_, Color(24, 28, 38));
-    painter.draw_line(Point{toolbar_rect_.x, toolbar_rect_.bottom() - 1},
-                      Point{toolbar_rect_.right(), toolbar_rect_.bottom() - 1},
-                      Color(36, 42, 54), 1);
-
-    // Nav buttons: Back, Forward, Up, Refresh
-    btn_back_rect_ = Rect{toolbar_rect_.x + 12, 10, 26, 26};
-    btn_fwd_rect_  = Rect{toolbar_rect_.x + 44, 10, 26, 26};
-    btn_up_rect_   = Rect{toolbar_rect_.x + 76, 10, 26, 26};
-    btn_refresh_rect_ = Rect{toolbar_rect_.x + 108, 10, 26, 26};
-
-    auto draw_btn = [&](const Rect &r, const char *label, bool enabled) {
-        painter.fill_rounded_rect(r, 5, enabled ? Color(255, 255, 255, 18) : Color(255, 255, 255, 8));
-        painter.draw_rounded_rect(r, 5, enabled ? Color(255, 255, 255, 30) : Color(255, 255, 255, 14), 1);
-        painter.draw_text(r, label, Font("Inter", 11, FontWeight::Bold),
-                          enabled ? Color(241, 245, 249) : Color(100, 116, 139),
-                          TextAlignment::Center, VerticalAlignment::Center);
-    };
-
-    draw_btn(btn_back_rect_, "<", history_index_ > 0);
-    draw_btn(btn_fwd_rect_, ">", history_index_ < (int)history_.size() - 1);
-    draw_btn(btn_up_rect_, "^", current_path_ != "/");
-    draw_btn(btn_refresh_rect_, "R", true);
-
-    // View Mode Toggle button
-    btn_mode_rect_ = Rect{w - 78, 10, 66, 26};
-    painter.fill_rounded_rect(btn_mode_rect_, 5, Color(255, 255, 255, 16));
-    painter.draw_rounded_rect(btn_mode_rect_, 5, Color(255, 255, 255, 28), 1);
-    painter.draw_text(btn_mode_rect_, list_mode_ ? "List" : "Icons",
-                      Font("Inter", 10, FontWeight::Medium), Color(241, 245, 249),
-                      TextAlignment::Center, VerticalAlignment::Center);
-
-    // Search Box
-    search_box_rect_ = Rect{w - 220, 10, 134, 26};
-    painter.fill_rounded_rect(search_box_rect_, 5, Color(16, 19, 26));
-    painter.draw_rounded_rect(search_box_rect_, 5, Color(255, 255, 255, 20), 1);
-    std::string s_text = search_query_.empty() ? "Search..." : search_query_;
-    painter.draw_text(Rect{search_box_rect_.x + 8, search_box_rect_.y, search_box_rect_.width - 16, search_box_rect_.height},
-                      s_text, Font("Inter", 10, FontWeight::Regular),
-                      search_query_.empty() ? Color(148, 163, 184) : Color(248, 250, 252),
-                      TextAlignment::Left, VerticalAlignment::Center);
-
-    // Path Breadcrumb pill
-    int path_x = btn_refresh_rect_.right() + 14;
-    int path_w = search_box_rect_.x - path_x - 12;
-    Rect path_rect{path_x, 10, path_w, 26};
-    painter.fill_rounded_rect(path_rect, 5, Color(15, 18, 25));
-    painter.draw_rounded_rect(path_rect, 5, Color(255, 255, 255, 20), 1);
-    std::string disp_path = current_path_;
-    if (disp_path.length() > 38) {
-        disp_path = "..." + disp_path.substr(disp_path.length() - 35);
-    }
-    painter.draw_text(Rect{path_rect.x + 10, path_rect.y, path_rect.width - 20, path_rect.height},
-                      disp_path, Font("Inter", 11, FontWeight::Medium), Color(226, 232, 240),
-                      TextAlignment::Left, VerticalAlignment::Center);
-
-    // 3. Main Content Area
-    painter.fill_rect(content_rect_, Color(15, 18, 24));
-
-    if (filtered_items_.empty()) {
-        painter.draw_text(content_rect_, "Folder is empty",
-                          Font("Inter", 12, FontWeight::Medium), Color(148, 163, 184),
-                          TextAlignment::Center, VerticalAlignment::Center);
-    } else if (!list_mode_) {
-        // --- GRID VIEW ---
-        int item_w = 96;
-        int item_h = 96;
-        int cols = (content_rect_.width - 24) / item_w;
-        if (cols < 1) cols = 1;
-
-        int start_idx = scroll_offset_ * cols;
-        int max_visible = (content_rect_.height / item_h + 1) * cols;
-
-        for (int i = start_idx; i < (int)filtered_items_.size() && i < start_idx + max_visible; ++i) {
-            const FileItem &it = filtered_items_[i];
-            int rel_idx = i - start_idx;
-            int col = rel_idx % cols;
-            int row = rel_idx / cols;
-
-            int ix = content_rect_.x + 16 + col * item_w;
-            int iy = content_rect_.y + 12 + row * item_h;
-            if (iy + item_h > content_rect_.bottom() + 10) break;
-
-            Rect item_rect{ix, iy, item_w - 8, item_h - 8};
-            bool is_selected = (i == selected_item_);
-            bool is_hover = (i == hovered_item_);
-
-            if (is_selected) {
-                painter.fill_rounded_rect(item_rect, 8, Color(59, 130, 246, 50));
-                painter.draw_rounded_rect(item_rect, 8, Color(59, 130, 246, 120), 1);
-            } else if (is_hover) {
-                painter.fill_rounded_rect(item_rect, 8, Color(255, 255, 255, 14));
-            }
-
-            // File Icon Squircle
-            Rect icon_rect{ix + (item_rect.width - 44) / 2, iy + 6, 44, 44};
-            Color icon_bg = it.is_dir ? Color(37, 99, 235) :
-                            (it.type == FileType::Image ? Color(147, 51, 234) :
-                            (it.type == FileType::DesktopApp ? Color(16, 185, 129) :
-                            (it.type == FileType::Executable ? Color(245, 158, 11) : Color(71, 85, 105))));
-            painter.fill_rounded_rect(icon_rect, 10, icon_bg);
-            painter.draw_rounded_rect(icon_rect, 10, Color(255, 255, 255, 50), 1);
-
-            const char *glyph = it.is_dir ? "DIR" :
-                                (it.type == FileType::Image ? "IMG" :
-                                (it.type == FileType::DesktopApp ? "APP" :
-                                (it.type == FileType::Executable ? "BIN" : "TXT")));
-            painter.draw_text(icon_rect, glyph, Font("Inter", 11, FontWeight::Bold),
-                              Color(255, 255, 255), TextAlignment::Center, VerticalAlignment::Center);
-
-            // File Name Label (truncated)
-            std::string disp_name = it.name;
-            if (disp_name.length() > 11) {
-                disp_name = disp_name.substr(0, 9) + "..";
-            }
-            Rect name_rect{ix + 2, iy + 54, item_rect.width - 4, 26};
-            painter.draw_text(name_rect, disp_name, Font("Inter", 10, FontWeight::Regular),
-                              is_selected ? Color(255, 255, 255) : Color(226, 232, 240),
-                              TextAlignment::Center, VerticalAlignment::Center);
-        }
+    Window::on_paint(painter);
+    auto &theme = current_theme();
+    std::string text;
+    if (!error_.empty()) {
+        text = error_;
     } else {
-        // --- LIST VIEW ---
-        int row_h = 28;
-        int max_rows = content_rect_.height / row_h;
-        int start_idx = scroll_offset_;
-
-        for (int i = start_idx; i < (int)filtered_items_.size() && i < start_idx + max_rows; ++i) {
-            const FileItem &it = filtered_items_[i];
-            int iy = content_rect_.y + (i - start_idx) * row_h;
-            Rect r{content_rect_.x + 6, iy, content_rect_.width - 12, row_h};
-
-            bool is_selected = (i == selected_item_);
-            bool is_hover = (i == hovered_item_);
-
-            if (is_selected) {
-                painter.fill_rounded_rect(r, 4, Color(59, 130, 246, 50));
-            } else if (is_hover) {
-                painter.fill_rounded_rect(r, 4, Color(255, 255, 255, 12));
-            }
-
-            // Type badge
-            Rect b{r.x + 8, r.y + 5, 32, 18};
-            Color badge_bg = it.is_dir ? Color(37, 99, 235) : Color(71, 85, 105);
-            painter.fill_rounded_rect(b, 3, badge_bg);
-            painter.draw_text(b, it.is_dir ? "DIR" : "FILE", Font("Inter", 8, FontWeight::Bold),
-                              Color(255, 255, 255), TextAlignment::Center, VerticalAlignment::Center);
-
-            // Name
-            painter.draw_text(Rect{r.x + 48, r.y, 300, r.height}, it.name,
-                              Font("Inter", 11, FontWeight::Medium),
-                              is_selected ? Color(255, 255, 255) : Color(241, 245, 249),
-                              TextAlignment::Left, VerticalAlignment::Center);
-
-            // Size
-            std::string s_size = it.is_dir ? "--" : format_size(it.size);
-            painter.draw_text(Rect{r.x + 360, r.y, 100, r.height}, s_size,
-                              Font("Inter", 10, FontWeight::Regular), Color(148, 163, 184),
-                              TextAlignment::Left, VerticalAlignment::Center);
+        text = std::to_string(visible_.size()) + (visible_.size() == 1 ? " item" : " items");
+        if (hidden_count_ > 0 && !show_hidden_) {
+            text += " (" + std::to_string(hidden_count_) + " hidden)";
         }
-    }
-
-    // 4. Status Bar (Bottom)
-    painter.fill_rect(statusbar_rect_, Color(20, 24, 32));
-    painter.draw_line(Point{0, statusbar_rect_.y}, Point{w, statusbar_rect_.y}, Color(36, 42, 54), 1);
-
-    char count_buf[64];
-    snprintf(count_buf, sizeof(count_buf), "%zu items", filtered_items_.size());
-    painter.draw_text(Rect{14, statusbar_rect_.y, 200, statusbar_rect_.height}, count_buf,
-                      Font("Inter", 10, FontWeight::Regular), Color(148, 163, 184),
-                      TextAlignment::Left, VerticalAlignment::Center);
-
-    if (selected_item_ >= 0 && selected_item_ < (int)filtered_items_.size()) {
-        const FileItem &it = filtered_items_[selected_item_];
-        std::string sel_info = it.name + (it.is_dir ? "  (Folder)" : ("  •  " + format_size(it.size)));
-        painter.draw_text(Rect{220, statusbar_rect_.y, w - 240, statusbar_rect_.height}, sel_info,
-                          Font("Inter", 10, FontWeight::Medium), Color(203, 213, 225),
-                          TextAlignment::Right, VerticalAlignment::Center);
-    }
-}
-
-void SzponterWindow::on_mouse_down(MouseEvent &event) {
-    Point p = event.pos();
-    uint64_t now = get_current_time_ms();
-
-    // 1. Sidebar click
-    if (sidebar_rect_.contains(p)) {
-        int sb_y = 38;
-        int sb_h = 28;
-        for (size_t i = 0; i < sidebar_items_.size(); ++i) {
-            Rect r{10, sb_y, 170, sb_h};
-            if (r.contains(p)) {
-                selected_sidebar_ = (int)i;
-                navigate_to(sidebar_items_[i].path);
-                return;
-            }
-            sb_y += sb_h + 3;
-        }
-    }
-
-    // 2. Toolbar buttons
-    if (btn_back_rect_.contains(p)) {
-        if (history_index_ > 0) {
-            history_index_--;
-            navigate_to(history_[history_index_]);
-        }
-        return;
-    }
-    if (btn_fwd_rect_.contains(p)) {
-        if (history_index_ < (int)history_.size() - 1) {
-            history_index_++;
-            navigate_to(history_[history_index_]);
-        }
-        return;
-    }
-    if (btn_up_rect_.contains(p)) {
-        size_t slash = current_path_.find_last_of('/');
-        if (slash != std::string::npos) {
-            std::string parent = (slash == 0) ? "/" : current_path_.substr(0, slash);
-            navigate_to(parent);
-        }
-        return;
-    }
-    if (btn_refresh_rect_.contains(p)) {
-        load_directory(current_path_);
-        update(Rect{0, 0, bounds_.width, bounds_.height});
-        return;
-    }
-    if (btn_mode_rect_.contains(p)) {
-        list_mode_ = !list_mode_;
-        update(Rect{0, 0, bounds_.width, bounds_.height});
-        return;
-    }
-
-    // 3. Content item click & double click
-    if (content_rect_.contains(p)) {
-        int clicked_idx = -1;
-        if (!list_mode_) {
-            int item_w = 96;
-            int item_h = 96;
-            int cols = (content_rect_.width - 24) / item_w;
-            if (cols < 1) cols = 1;
-
-            int col = (p.x - content_rect_.x - 16) / item_w;
-            int row = (p.y - content_rect_.y - 12) / item_h;
-            if (col >= 0 && col < cols && row >= 0) {
-                int idx = scroll_offset_ * cols + row * cols + col;
-                if (idx >= 0 && idx < (int)filtered_items_.size()) {
-                    clicked_idx = idx;
-                }
-            }
+        if (visible_.empty() && search_->text().empty()) {
+            text += " — Empty folder";
         } else {
-            int row_h = 28;
-            int row = (p.y - content_rect_.y) / row_h;
-            int idx = scroll_offset_ + row;
-            if (idx >= 0 && idx < (int)filtered_items_.size()) {
-                clicked_idx = idx;
-            }
-        }
-
-        if (clicked_idx >= 0) {
-            bool is_double = (clicked_idx == last_click_index_ && (now - last_click_time_ < 450));
-            selected_item_ = clicked_idx;
-            last_click_time_ = now;
-            last_click_index_ = clicked_idx;
-
-            if (is_double) {
-                open_item(filtered_items_[clicked_idx]);
-            }
-            update(Rect{0, 0, bounds_.width, bounds_.height});
-            return;
-        } else {
-            selected_item_ = -1;
-            update(Rect{0, 0, bounds_.width, bounds_.height});
-        }
-    }
-}
-
-void SzponterWindow::on_mouse_move(MouseEvent &event) {
-    Point p = event.pos();
-
-    // Check sidebar hover
-    int new_sb_hover = -1;
-    if (sidebar_rect_.contains(p)) {
-        int sb_y = 38;
-        int sb_h = 28;
-        for (size_t i = 0; i < sidebar_items_.size(); ++i) {
-            Rect r{10, sb_y, 170, sb_h};
-            if (r.contains(p)) {
-                new_sb_hover = (int)i;
-                break;
-            }
-            sb_y += sb_h + 3;
-        }
-    }
-    if (new_sb_hover != hovered_sidebar_) {
-        hovered_sidebar_ = new_sb_hover;
-        update(sidebar_rect_);
-    }
-
-    // Check content item hover
-    int new_it_hover = -1;
-    if (content_rect_.contains(p)) {
-        if (!list_mode_) {
-            int item_w = 96;
-            int item_h = 96;
-            int cols = (content_rect_.width - 24) / item_w;
-            if (cols < 1) cols = 1;
-            int col = (p.x - content_rect_.x - 16) / item_w;
-            int row = (p.y - content_rect_.y - 12) / item_h;
-            if (col >= 0 && col < cols && row >= 0) {
-                int idx = scroll_offset_ * cols + row * cols + col;
-                if (idx >= 0 && idx < (int)filtered_items_.size()) {
-                    new_it_hover = idx;
-                }
-            }
-        } else {
-            int row_h = 28;
-            int row = (p.y - content_rect_.y) / row_h;
-            int idx = scroll_offset_ + row;
-            if (idx >= 0 && idx < (int)filtered_items_.size()) {
-                new_it_hover = idx;
+            int sel = list_->selected();
+            if (sel >= 0 && static_cast<size_t>(sel) < visible_.size()) {
+                const auto &item = files_[visible_[sel]];
+                text += "  |  " + item.name;
+                if (item.broken_symlink) text += " (broken link)";
+                else if (item.type == FileType::Directory) text += item.is_symlink ? " · Folder link" : " · Folder";
+                else text += " · " + file_size(item.size);
             }
         }
     }
-    if (new_it_hover != hovered_item_) {
-        hovered_item_ = new_it_hover;
-        update(content_rect_);
-    }
+    painter.draw_text(status_, text, theme.caption_font(), error_.empty() ? theme.text_secondary() : theme.danger());
 }
 
 void SzponterWindow::on_key_down(KeyEvent &event) {
-    uint32_t sym = event.keysym();
-    if (sym == XK_BackSpace) {
-        if (!search_query_.empty()) {
-            search_query_.pop_back();
+    auto key = event.keysym();
+    auto mods = event.modifiers();
+
+    if (dialog_->is_visible()) {
+        if (key == XK_Escape) {
+            dialog_->dismiss();
+            event.accept();
+        }
+        return;
+    }
+
+    if (key == XK_Escape) {
+        if (creating_folder_) {
+            toggle_new_folder(false);
+            event.accept();
+            return;
+        }
+        if (focused_widget() == path_.get()) {
+            path_->set_text(current_path_);
+            error_.clear();
+            list_->set_focus();
+            update();
+            event.accept();
+            return;
+        }
+        if (focused_widget() == search_.get()) {
+            if (!search_->text().empty()) search_->set_text({});
+            else list_->set_focus();
             update_filter();
-            update(Rect{0, 0, bounds_.width, bounds_.height});
-        } else {
-            // Go up
-            size_t slash = current_path_.find_last_of('/');
-            if (slash != std::string::npos) {
-                std::string parent = (slash == 0) ? "/" : current_path_.substr(0, slash);
-                navigate_to(parent);
-            }
+            event.accept();
+            return;
         }
-        return;
     }
 
-    if (sym == XK_Return || sym == XK_KP_Enter) {
-        if (selected_item_ >= 0 && selected_item_ < (int)filtered_items_.size()) {
-            open_item(filtered_items_[selected_item_]);
+    if (mods.ctrl) {
+        if (key == XK_l || key == XK_L) { path_->set_focus(); event.accept(); return; }
+        if (key == XK_f || key == XK_F) { search_->set_focus(); event.accept(); return; }
+        if (key == XK_h || key == XK_H) { toggle_hidden(); event.accept(); return; }
+        if (mods.shift && (key == XK_n || key == XK_N)) { toggle_new_folder(true); event.accept(); return; }
+        if (key == XK_r || key == XK_R) { load_directory(current_path_, true); event.accept(); return; }
+    } else if (mods.alt) {
+        if (key == XK_Left) { visit(-1); event.accept(); return; }
+        if (key == XK_Right) { visit(1); event.accept(); return; }
+        if (key == XK_Up) { go_up(); event.accept(); return; }
+        if (key == XK_Home) { navigate_to(home_dir_); event.accept(); return; }
+    } else {
+        if (key == XK_BackSpace && focused_widget() != path_.get() && focused_widget() != search_.get() &&
+            focused_widget() != new_folder_name_.get()) {
+            go_up();
+            event.accept();
+            return;
         }
-        return;
-    }
-
-    if (sym == XK_Up) {
-        if (scroll_offset_ > 0) {
-            scroll_offset_--;
-            update(content_rect_);
+        if (key == XK_Delete && focused_widget() == list_.get()) {
+            prompt_delete_selected();
+            event.accept();
+            return;
         }
-        return;
+        if (key == XK_F4) { open_terminal(); event.accept(); return; }
+        if (key == XK_F5) { load_directory(current_path_, true); event.accept(); return; }
     }
 
-    if (sym == XK_Down) {
-        scroll_offset_++;
-        update(content_rect_);
-        return;
-    }
-
-    // Alphanumeric typing for filter
-    const std::string &txt = event.text();
-    if (!txt.empty() && txt[0] >= 32 && txt[0] <= 126) {
-        search_query_ += txt;
-        update_filter();
-        update(Rect{0, 0, bounds_.width, bounds_.height});
-    }
+    Window::on_key_down(event);
 }
 
 } // namespace Szponter

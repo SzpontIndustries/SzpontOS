@@ -1,19 +1,24 @@
 #pragma once
 
-#include <SzpontUI/SzpontUI.hpp>
-#include <string>
-#include <memory>
+#include <SzpontUI/Gfx/Artwork.hpp>
 #include <X11/Xlib.h>
 
 namespace SzpontDesktop {
 
 class WallpaperManager {
 public:
-    static Pixmap apply_wallpaper(Display *dpy, Window root, int screen, int screen_w, int screen_h,
-                                 const std::string &image_path);
+    WallpaperManager(Display *display, Window root, int screen)
+        : display_(display), root_(root), screen_(screen) {}
+    ~WallpaperManager();
+    void apply(SzpontUI::Size size, const std::string &path);
 
-    // Retained scaled wallpaper surface for real frosted-glass sampling
-    static const SzpontUI::BitmapSurface *wallpaper_surface();
+private:
+    Display *display_;
+    Window root_;
+    int screen_;
+    Pixmap pixmap_{None};
+    SzpontUI::Size size_;
+    std::string path_;
 };
 
 } // namespace SzpontDesktop

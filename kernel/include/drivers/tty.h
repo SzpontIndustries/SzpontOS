@@ -69,8 +69,12 @@ typedef struct winsize {
 } winsize_t;
 #endif
 
+struct vfs_node;
+
 void tty_init(void);
 void tty_flush(void);
+void tty_register_poll_node(struct vfs_node *node);
+void tty_notify_input(void);
 ssize_t tty_read(void *buffer, size_t count);
 ssize_t tty_write(const void *buffer, size_t count);
 int tty_ioctl(uint64_t request, void *arg);

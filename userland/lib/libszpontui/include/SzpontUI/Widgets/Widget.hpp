@@ -72,6 +72,10 @@ public:
     bool is_focused() const { return focused_; }
 
     void set_focus();
+    bool is_focusable() const { return focusable_; }
+    void set_focusable(bool focusable) { focusable_ = focusable; }
+    bool wants_tab() const { return wants_tab_; }
+    void set_wants_tab(bool wants) { wants_tab_ = wants; }
 
     // Redraw and Event Dispatch
     void update(Rect dirty_rect);
@@ -100,6 +104,7 @@ protected:
     virtual void on_mouse_up(MouseEvent &event);
     virtual void on_mouse_enter(MouseEvent &event);
     virtual void on_mouse_leave(MouseEvent &event);
+    virtual void on_mouse_wheel(MouseEvent &event);
     virtual void on_key_down(KeyEvent &event);
     virtual void on_key_up(KeyEvent &event);
     virtual void on_focus_in(Event &event);
@@ -117,6 +122,8 @@ protected:
     bool hovered_{false};
     bool pressed_{false};
     bool focused_{false};
+    bool focusable_{false};
+    bool wants_tab_{false};
 
     std::shared_ptr<Layout> layout_;
 };

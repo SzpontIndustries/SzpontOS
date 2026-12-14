@@ -21,6 +21,8 @@ public:
     void rotate_90();
 
 protected:
+    void on_resize(SzpontUI::ResizeEvent &event) override;
+    void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
     void on_paint(SzpontUI::Painter &painter) override;
     void on_mouse_down(SzpontUI::MouseEvent &event) override;
     void on_mouse_up(SzpontUI::MouseEvent &event) override;
@@ -60,14 +62,10 @@ private:
     SzpontUI::Rect toolbar_rect_;
     SzpontUI::Rect canvas_rect_;
 
-    SzpontUI::Rect btn_prev_rect_;
-    SzpontUI::Rect btn_next_rect_;
-    SzpontUI::Rect btn_zoom_out_rect_;
-    SzpontUI::Rect btn_zoom_in_rect_;
-    SzpontUI::Rect btn_fit_rect_;
-    SzpontUI::Rect btn_actual_rect_;
-    SzpontUI::Rect btn_rotate_rect_;
-
+    std::vector<std::shared_ptr<SzpontUI::Button>> controls_;
+    std::shared_ptr<SzpontUI::FilePicker> picker_;
+    std::string status_;
+    void choose_file();
     void scan_directory(const std::string &filepath);
     bool load_image_file(const std::string &path);
     void recompute_scaled_image();

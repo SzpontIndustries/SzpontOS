@@ -166,8 +166,10 @@ void ps2_test_poll(void) {
         return;
     }
 
+    uint64_t irq_flags = keyboard_controller_acquire();
     uint8_t status = ps2t_read_status();
     if (status == 0xFF || !(status & PS2T_OBF)) {
+        keyboard_controller_release(irq_flags);
         return;
     }
 
@@ -184,16 +186,13 @@ void ps2_test_poll(void) {
             continue;
         }
 
-        /* [kbd-trace] B1: log EVERY byte including prefixes (0xE0/0xE1/0xF0).
-         * TEMPORARY instrumentation. */
-        klog_info("[kbd-trace] B1 ps2 raw=0x%02x", data);
-
         ps2t_push_scancode(data);
 
         /* Forward the FULL raw stream (prefixes included) to the keyboard
          * layer state machine. It owns press/release, E0/E1/F0 and keymap. */
         keyboard_handle_incoming_byte(data);
     }
+    keyboard_controller_release(irq_flags);
 }
 
 bool ps2_test_has_key(void) {
@@ -222,6 +221,7 @@ bool ps2_test_key_was_pressed(uint8_t *scancode) {
  * No IDT handler is registered, so IRQ1 is never serviced.
  */
 void ps2_test_init(void) {
+    uint64_t irq_flags = keyboard_controller_acquire();
     /* 1. Mask the keyboard IRQ in the PIC so it can never fire. */
     pic_set_mask(PS2T_KEYBOARD_IRQ);
     pic_set_mask(2); /* Cascade */
@@ -233,6 +233,7 @@ void ps2_test_init(void) {
     /* 3. Read CCB, force-disable keyboard IRQ, enable interface. */
     int ccb = ps2t_read_controller_byte();
     if (ccb < 0) {
+        keyboard_controller_release(irq_flags);
         klog_warn("ps2-test: Could not read CCB, controller may be absent");
         return;
     }
@@ -287,5 +288,6 @@ void ps2_test_init(void) {
     ps2t_drain();
 
     g_ps2t_present = true;
+    keyboard_controller_release(irq_flags);
     klog_info("ps2-test: i8042 present (polling mode, IRQ disabled)");
 }

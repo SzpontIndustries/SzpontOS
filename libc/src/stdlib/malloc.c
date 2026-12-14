@@ -8,6 +8,8 @@
 
 #define ALIGNMENT 16
 #define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
+#define MIN_SBRK_CHUNK (64 * 1024)
+#define NUM_FREE_BINS 32
 
 typedef struct block_header {
     size_t size;
@@ -16,9 +18,139 @@ typedef struct block_header {
     struct block_header *prev;
 } block_header_t;
 
+typedef struct free_links {
+    block_header_t *next;
+    block_header_t *prev;
+} free_links_t;
+
 #define HEADER_SIZE ALIGN_UP(sizeof(block_header_t), ALIGNMENT)
 
 static block_header_t *g_head = NULL;
+static block_header_t *g_tail = NULL;
+static block_header_t *g_free_bins[NUM_FREE_BINS] = {0};
+static uint32_t g_free_mask = 0;
+static volatile int g_malloc_lock = 0;
+
+static inline void malloc_lock(void) {
+    while (__atomic_exchange_n(&g_malloc_lock, 1, __ATOMIC_ACQUIRE) != 0) {
+        while (__atomic_load_n(&g_malloc_lock, __ATOMIC_RELAXED) != 0) {
+            __builtin_ia32_pause();
+        }
+    }
+}
+
+static inline void malloc_unlock(void) {
+    __atomic_store_n(&g_malloc_lock, 0, __ATOMIC_RELEASE);
+}
+
+static inline int size_to_bin(size_t size) {
+    if (size <= 256) {
+        return (int)((size >> 4) - 1);
+    }
+    int msb = 63 - __builtin_clzll((unsigned long long)size);
+    int bin = 16 + (msb - 8);
+    if (bin >= NUM_FREE_BINS)
+        bin = NUM_FREE_BINS - 1;
+    return bin;
+}
+
+static inline free_links_t *blk_links(block_header_t *blk) {
+    return (free_links_t *)((uintptr_t)blk + HEADER_SIZE);
+}
+
+static void bin_insert(block_header_t *blk) {
+    int bin = size_to_bin(blk->size);
+    free_links_t *fl = blk_links(blk);
+    block_header_t *head = g_free_bins[bin];
+    fl->prev = NULL;
+    fl->next = head;
+    if (head) {
+        blk_links(head)->prev = blk;
+    }
+    g_free_bins[bin] = blk;
+    g_free_mask |= (1U << bin);
+}
+
+static void bin_remove(block_header_t *blk) {
+    int bin = size_to_bin(blk->size);
+    free_links_t *fl = blk_links(blk);
+    if (fl->prev) {
+        blk_links(fl->prev)->next = fl->next;
+    } else {
+        g_free_bins[bin] = fl->next;
+        if (!fl->next) {
+            g_free_mask &= ~(1U << bin);
+        }
+    }
+    if (fl->next) {
+        blk_links(fl->next)->prev = fl->prev;
+    }
+    fl->prev = NULL;
+    fl->next = NULL;
+}
+
+static void append_block_locked(block_header_t *blk) {
+    blk->next = NULL;
+    blk->prev = g_tail;
+    if (g_tail) {
+        g_tail->next = blk;
+    } else {
+        g_head = blk;
+    }
+    g_tail = blk;
+}
+
+static block_header_t *split_block_locked(block_header_t *blk, size_t size) {
+    if (blk->size >= size + HEADER_SIZE + ALIGNMENT) {
+        block_header_t *split = (block_header_t *)((uintptr_t)blk + HEADER_SIZE + size);
+        split->size = blk->size - size - HEADER_SIZE;
+        split->is_free = 1;
+        split->next = blk->next;
+        split->prev = blk;
+        if (blk->next) {
+            blk->next->prev = split;
+        } else {
+            g_tail = split;
+        }
+        blk->next = split;
+        blk->size = size;
+        bin_insert(split);
+    }
+    return blk;
+}
+
+static block_header_t *find_free_block_locked(size_t size) {
+    int bin = size_to_bin(size);
+    uint32_t avail = g_free_mask & (~0U << bin);
+    if (!avail)
+        return NULL;
+
+    /* Check exact/matching bin first (limit scan to keep O(1) worst-case) */
+    if (avail & (1U << bin)) {
+        block_header_t *curr = g_free_bins[bin];
+        int steps = 0;
+        while (curr && steps < 16) {
+            if (curr->size >= size) {
+                bin_remove(curr);
+                return curr;
+            }
+            curr = blk_links(curr)->next;
+            steps++;
+        }
+        avail &= ~(1U << bin);
+    }
+
+    if (!avail)
+        return NULL;
+
+    /* Any strictly larger bin guarantees all entries >= size */
+    int bigger_bin = __builtin_ctz(avail);
+    block_header_t *curr = g_free_bins[bigger_bin];
+    if (curr) {
+        bin_remove(curr);
+    }
+    return curr;
+}
 
 void *malloc(size_t size) {
     if (size == 0)
@@ -29,75 +161,86 @@ void *malloc(size_t size) {
     }
     size = ALIGN_UP(size, ALIGNMENT);
 
-    /* Search free list with best-fit / first-fit with splitting */
-    block_header_t *curr = g_head;
-    while (curr) {
-        if (curr->is_free && curr->size >= size) {
-            /* Split block if significantly larger */
-            if (curr->size >= size + HEADER_SIZE + ALIGNMENT) {
-                block_header_t *split = (block_header_t *)((uintptr_t)curr + HEADER_SIZE + size);
-                split->size = curr->size - size - HEADER_SIZE;
-                split->is_free = 1;
-                split->next = curr->next;
-                split->prev = curr;
-                if (curr->next)
-                    curr->next->prev = split;
-                curr->next = split;
-                curr->size = size;
-            }
-            curr->is_free = 0;
-            return (void *)((uintptr_t)curr + HEADER_SIZE);
-        }
-        curr = curr->next;
+    malloc_lock();
+
+    block_header_t *found = find_free_block_locked(size);
+    if (found) {
+        split_block_locked(found, size);
+        found->is_free = 0;
+        void *res = (void *)((uintptr_t)found + HEADER_SIZE);
+        malloc_unlock();
+        return res;
     }
 
-    /* Request memory from OS via sbrk */
-    size_t total_size = size + HEADER_SIZE;
-    void *p = sbrk((intptr_t)total_size);
+    /* Expand heap in >= 64 KiB chunks to avoid repeated sbrk syscalls */
+    size_t needed = size + HEADER_SIZE;
+    size_t chunk = (needed < MIN_SBRK_CHUNK) ? MIN_SBRK_CHUNK : ALIGN_UP(needed, 4096);
+    void *p = sbrk((intptr_t)chunk);
     if (p == (void *)-1) {
-        return NULL;
+        /* Fallback to exact request if large chunk hit memory limit */
+        chunk = needed;
+        p = sbrk((intptr_t)chunk);
+        if (p == (void *)-1) {
+            malloc_unlock();
+            errno = ENOMEM;
+            return NULL;
+        }
     }
 
     block_header_t *new_block = (block_header_t *)p;
-    new_block->size = size;
+    new_block->size = chunk - HEADER_SIZE;
     new_block->is_free = 0;
-    new_block->next = NULL;
-    new_block->prev = NULL;
+    append_block_locked(new_block);
+    split_block_locked(new_block, size);
 
-    if (!g_head) {
-        g_head = new_block;
-    } else {
-        block_header_t *last = g_head;
-        while (last->next)
-            last = last->next;
-        last->next = new_block;
-        new_block->prev = last;
-    }
-
-    return (void *)((uintptr_t)new_block + HEADER_SIZE);
+    void *res = (void *)((uintptr_t)new_block + HEADER_SIZE);
+    malloc_unlock();
+    return res;
 }
 
 void free(void *ptr) {
     if (!ptr)
         return;
+
+    malloc_lock();
     block_header_t *block = (block_header_t *)((uintptr_t)ptr - HEADER_SIZE);
+    if (block->is_free) {
+        malloc_unlock();
+        return;
+    }
     block->is_free = 1;
 
-    /* Coalesce next */
-    if (block->next && block->next->is_free) {
-        block->size += HEADER_SIZE + block->next->size;
-        block->next = block->next->next;
-        if (block->next)
-            block->next->prev = block;
+    /* Coalesce next if physically contiguous and free */
+    if (block->next && block->next->is_free &&
+        (uintptr_t)block->next == (uintptr_t)block + HEADER_SIZE + block->size) {
+        block_header_t *nxt = block->next;
+        bin_remove(nxt);
+        block->size += HEADER_SIZE + nxt->size;
+        block->next = nxt->next;
+        if (nxt->next) {
+            nxt->next->prev = block;
+        } else {
+            g_tail = block;
+        }
     }
 
-    /* Coalesce prev */
-    if (block->prev && block->prev->is_free) {
-        block->prev->size += HEADER_SIZE + block->size;
-        block->prev->next = block->next;
-        if (block->next)
-            block->next->prev = block->prev;
+    /* Coalesce prev if physically contiguous and free */
+    if (block->prev && block->prev->is_free &&
+        (uintptr_t)block == (uintptr_t)block->prev + HEADER_SIZE + block->prev->size) {
+        block_header_t *prv = block->prev;
+        bin_remove(prv);
+        prv->size += HEADER_SIZE + block->size;
+        prv->next = block->next;
+        if (block->next) {
+            block->next->prev = prv;
+        } else {
+            g_tail = prv;
+        }
+        block = prv;
     }
+
+    bin_insert(block);
+    malloc_unlock();
 }
 
 void *realloc(void *ptr, size_t size) {
@@ -111,24 +254,37 @@ void *realloc(void *ptr, size_t size) {
         return NULL;
     }
     size = ALIGN_UP(size, ALIGNMENT);
+
+    malloc_lock();
     block_header_t *block = (block_header_t *)((uintptr_t)ptr - HEADER_SIZE);
-    if (block->size >= size) {
+    size_t old_size = block->size;
+    if (old_size >= size) {
+        malloc_unlock();
         return ptr;
     }
 
-    /* Try to expand into next free block if available */
+    /* Try in-place expansion into next contiguous free block */
     if (block->next && block->next->is_free &&
+        (uintptr_t)block->next == (uintptr_t)block + HEADER_SIZE + block->size &&
         (block->size + HEADER_SIZE + block->next->size) >= size) {
-        block->size += HEADER_SIZE + block->next->size;
-        block->next = block->next->next;
-        if (block->next)
-            block->next->prev = block;
+        block_header_t *nxt = block->next;
+        bin_remove(nxt);
+        block->size += HEADER_SIZE + nxt->size;
+        block->next = nxt->next;
+        if (nxt->next) {
+            nxt->next->prev = block;
+        } else {
+            g_tail = block;
+        }
+        split_block_locked(block, size);
+        malloc_unlock();
         return ptr;
     }
+    malloc_unlock();
 
     void *new_ptr = malloc(size);
     if (new_ptr) {
-        memcpy(new_ptr, ptr, block->size);
+        memcpy(new_ptr, ptr, old_size);
         free(ptr);
     }
     return new_ptr;
@@ -154,65 +310,51 @@ void *aligned_alloc(size_t alignment, size_t size) {
         size = alignment;
     size = ALIGN_UP(size, ALIGNMENT);
 
-    /* Allocate from sbrk with padding */
+    malloc_lock();
     void *cur_brk = sbrk(0);
-    if (cur_brk == (void *)-1)
+    if (cur_brk == (void *)-1) {
+        malloc_unlock();
         return NULL;
+    }
 
     uintptr_t cur = (uintptr_t)cur_brk;
     uintptr_t target_payload = ALIGN_UP(cur + HEADER_SIZE, alignment);
     uintptr_t target_hdr = target_payload - HEADER_SIZE;
     size_t pad = target_hdr - cur;
 
-    if (pad > 0 && pad < HEADER_SIZE) {
-        target_payload = ALIGN_UP(cur + HEADER_SIZE * 2, alignment);
+    /* Ensure any padding block has room for free-list links (size >= ALIGNMENT) */
+    if (pad > 0 && pad < HEADER_SIZE + ALIGNMENT) {
+        target_payload = ALIGN_UP(cur + HEADER_SIZE * 2 + ALIGNMENT, alignment);
         target_hdr = target_payload - HEADER_SIZE;
         pad = target_hdr - cur;
     }
 
     if (pad > 0) {
-        /* Allocate padding as a free block */
         void *p_pad = sbrk((intptr_t)pad);
-        if (p_pad == (void *)-1)
+        if (p_pad == (void *)-1) {
+            malloc_unlock();
             return NULL;
+        }
         block_header_t *pad_block = (block_header_t *)p_pad;
         pad_block->size = pad - HEADER_SIZE;
         pad_block->is_free = 1;
-        pad_block->next = NULL;
-        pad_block->prev = NULL;
-
-        if (!g_head) {
-            g_head = pad_block;
-        } else {
-            block_header_t *last = g_head;
-            while (last->next)
-                last = last->next;
-            last->next = pad_block;
-            pad_block->prev = last;
-        }
+        append_block_locked(pad_block);
+        bin_insert(pad_block);
     }
 
     size_t total_size = size + HEADER_SIZE;
     void *p = sbrk((intptr_t)total_size);
-    if (p == (void *)-1)
+    if (p == (void *)-1) {
+        malloc_unlock();
         return NULL;
+    }
 
     block_header_t *new_block = (block_header_t *)p;
     new_block->size = size;
     new_block->is_free = 0;
-    new_block->next = NULL;
-    new_block->prev = NULL;
+    append_block_locked(new_block);
 
-    if (!g_head) {
-        g_head = new_block;
-    } else {
-        block_header_t *last = g_head;
-        while (last->next)
-            last = last->next;
-        last->next = new_block;
-        new_block->prev = last;
-    }
-
+    malloc_unlock();
     return (void *)((uintptr_t)new_block + HEADER_SIZE);
 }
 

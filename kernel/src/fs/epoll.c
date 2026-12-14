@@ -12,9 +12,9 @@
 #include <arch/x86_64/pit.h>
 #include <drivers/serial.h>
 #include <drivers/keyboard.h>
-#include <drivers/xhci.h>
-#include <drivers/ehci.h>
+#include <drivers/usb.h>
 #include <net/net.h>
+#include <net/socket.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
 
@@ -263,7 +263,8 @@ int64_t sys_epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int
     (void)sigsetsize;
 
     uint64_t start_tick = pit_get_ticks();
-    uint64_t timeout_ticks = (timeout > 0) ? ((uint64_t)timeout * pit_get_frequency() + 999) / 1000 : 0;
+    uint32_t freq = pit_get_frequency();
+    uint64_t timeout_ticks = (timeout > 0) ? ((uint64_t)timeout * freq + 999) / 1000 : 0;
 
     struct epoll_event k_events[64];
     int max_batch = (maxevents < 64) ? maxevents : 64;
@@ -271,6 +272,41 @@ int64_t sys_epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int
     netif_poll_all();
 
     while (1) {
+        const void *wait_nodes[POLL_WAIT_SET_MAX];
+        size_t wait_count = 0;
+        bool has_external = false;
+
+        if (timeout != 0) {
+            spinlock_acquire(&inst->lock);
+            epoll_entry_t *w_ent = inst->entries;
+            while (w_ent) {
+                int target_fd = w_ent->fd;
+                if (!w_ent->disabled && target_fd >= 0 && target_fd < MAX_FD &&
+                    proc->fds[target_fd] && proc->fds[target_fd]->node) {
+                    vfs_node_t *node = proc->fds[target_fd]->node;
+                    if (wait_count < POLL_WAIT_SET_MAX) {
+                        wait_nodes[wait_count++] = node;
+                    } else {
+                        has_external = true;
+                    }
+                    if (node->flags == VFS_TYPE_CHARDEVICE) {
+                        has_external = true;
+                    } else if (node->flags == VFS_TYPE_SOCKET && node->device_data) {
+                        socket_t *sk = (socket_t *)node->device_data;
+                        if (sk->domain != AF_UNIX)
+                            has_external = true;
+                    }
+                }
+                w_ent = w_ent->next;
+            }
+            spinlock_release(&inst->lock);
+        }
+
+        poll_wait_set_t wait_set;
+        if (timeout != 0) {
+            vfs_poll_prepare_nodes(wait_nodes, wait_count, &wait_set);
+        }
+
         int ready_count = 0;
 
         spinlock_acquire(&inst->lock);
@@ -314,6 +350,8 @@ int64_t sys_epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int
         spinlock_release(&inst->lock);
 
         if (ready_count > 0) {
+            if (timeout != 0)
+                vfs_poll_finish(&wait_set, 0, false, false);
             size_t copy_bytes = ready_count * sizeof(struct epoll_event);
             if (!copy_to_user((uintptr_t)events, k_events, copy_bytes)) {
                 if ((uintptr_t)events > USER_ADDR_MAX) {
@@ -328,14 +366,32 @@ int64_t sys_epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int
         if (timeout == 0)
             return 0;
 
-        if (timeout > 0 && (pit_get_ticks() - start_tick) >= timeout_ticks)
+        uint64_t now_tick = pit_get_ticks();
+        if (timeout > 0 && (now_tick - start_tick) >= timeout_ticks) {
+            vfs_poll_finish(&wait_set, 0, false, false);
             return 0;
+        }
 
-        netif_poll_all();
-        xhci_poll();
-        ehci_poll();
-        keyboard_poll_hardware();
-        thread_sleep(2);
+        if (has_external) {
+            netif_poll_all();
+            usb_poll();
+            keyboard_poll_hardware();
+        }
+
+        uint64_t wait_ms = 0;
+        bool has_wait_timeout = (timeout > 0) || has_external;
+        if (timeout > 0) {
+            uint64_t rem_ticks = timeout_ticks - (now_tick - start_tick);
+            wait_ms = (rem_ticks * 1000 + freq - 1) / freq;
+            if (wait_ms == 0)
+                wait_ms = 1;
+            if (has_external && wait_ms > 2)
+                wait_ms = 2;
+        } else if (has_external) {
+            wait_ms = 2;
+        }
+
+        vfs_poll_finish(&wait_set, wait_ms, has_wait_timeout, true);
     }
 }
 

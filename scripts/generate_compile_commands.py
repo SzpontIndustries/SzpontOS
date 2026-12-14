@@ -193,7 +193,7 @@ def args_for(rel_file, cc, cxx):
     if rel_file.startswith("userland/lib/libszpontui/"):
         extra = ["-I" + os.path.join(ROOT_DIR,
                                      "userland/lib/libszpontui/include")]
-        return base + extra + X11_SYSROOT_ISYSTEM, comp
+        return base + extra + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp
     if rel_file.startswith("userland/szpontdesktop/"):
         extra = ["-I" + os.path.join(ROOT_DIR, "userland/szpontdesktop/include")]
         return base + extra + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp

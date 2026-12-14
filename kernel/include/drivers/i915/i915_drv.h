@@ -118,6 +118,7 @@ i915_device_t *i915_get_device(void);
 uint32_t i915_read32(uint32_t reg);
 void i915_write32(uint32_t reg, uint32_t val);
 void i915_posting_read(uint32_t reg);
+void i915_forcewake_get(i915_device_t *dev);
 
 /* =========================================================================
  * Global GTT (GGTT) Prototypes

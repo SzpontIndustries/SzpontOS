@@ -77,8 +77,9 @@ void Widget::arrange(Rect bounds) {
 
 void Widget::set_visible(bool v) {
     if (visible_ == v) return;
+    if (!v) update();
     visible_ = v;
-    update();
+    if (v) update();
 }
 
 void Widget::set_enabled(bool e) {
@@ -198,6 +199,9 @@ void Widget::handle_event(Event &event) {
             on_mouse_leave(static_cast<MouseEvent&>(event));
             update();
             break;
+        case EventType::MouseWheel:
+            on_mouse_wheel(static_cast<MouseEvent&>(event));
+            break;
         case EventType::KeyDown:
             on_key_down(static_cast<KeyEvent&>(event));
             break;
@@ -227,6 +231,7 @@ void Widget::on_mouse_move(MouseEvent &) {}
 void Widget::on_mouse_down(MouseEvent &) {}
 void Widget::on_mouse_up(MouseEvent &) {}
 void Widget::on_mouse_enter(MouseEvent &) {}
+void Widget::on_mouse_wheel(MouseEvent &) {}
 void Widget::on_mouse_leave(MouseEvent &) {}
 void Widget::on_key_down(KeyEvent &) {}
 void Widget::on_key_up(KeyEvent &) {}

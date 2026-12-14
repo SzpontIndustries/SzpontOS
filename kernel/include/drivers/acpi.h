@@ -145,6 +145,8 @@ typedef struct __attribute__((packed)) {
 void acpi_init(void);
 acpi_sdt_header_t *acpi_find_table(const char *signature);
 bool acpi_has_8042_controller(void);
+const char *acpi_get_oem_id(void);
+bool acpi_is_lenovo_oem(void);
 uint32_t acpi_get_lapic_address(void);
 uint32_t acpi_get_smi_cmd_port(void);
 uint8_t acpi_get_enable_cmd(void);

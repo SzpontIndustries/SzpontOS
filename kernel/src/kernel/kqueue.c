@@ -12,8 +12,7 @@
 #include <net/socket.h>
 #include <drivers/keyboard.h>
 #include <drivers/serial.h>
-#include <drivers/xhci.h>
-#include <drivers/ehci.h>
+#include <drivers/usb.h>
 #include <net/net.h>
 #include <arch/x86_64/pit.h>
 #include <kernel/string.h>
@@ -301,8 +300,7 @@ int sys_kevent(int kq_fd, const struct kevent *changelist, int nchanges, struct 
 
     while (ready_events == 0 && eventlist && nevents > 0) {
         netif_poll_all();
-        xhci_poll();
-        ehci_poll();
+        usb_poll();
         keyboard_poll_hardware();
 
         for (size_t i = 0; i < kq->count; i++) {

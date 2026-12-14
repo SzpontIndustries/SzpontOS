@@ -1,0 +1,159 @@
+#pragma once
+
+#include <SzpontUI/Widgets/Window.hpp>
+#include <SzpontUI/Widgets/Button.hpp>
+#include <SzpontUI/Widgets/TextBox.hpp>
+
+namespace SzpontUI {
+
+struct ListEntry {
+    std::string title;
+    std::string detail;
+    std::string icon;
+};
+
+class ListBox : public Widget {
+public:
+    ListBox();
+    void set_grid(bool grid);
+    void set_entries(std::vector<ListEntry> entries, bool preserve_view = false);
+    void set_selected(int index, bool notify = false);
+    int selected() const { return selected_; }
+    void move_selection(int offset);
+    void activate_selection();
+
+    Signal<int> on_selected;
+    Signal<int> on_activated;
+
+protected:
+    void on_paint(Painter &painter) override;
+    void on_key_down(KeyEvent &event) override;
+    void on_mouse_down(MouseEvent &event) override;
+    void on_mouse_wheel(MouseEvent &event) override;
+
+private:
+    int row_height() const;
+    int visible_rows() const;
+    int columns() const;
+    bool grid_{false};
+    std::vector<ListEntry> entries_;
+    int selected_{-1};
+    int first_{0};
+};
+
+class DialogPanel : public Widget {
+public:
+    DialogPanel();
+    void present(std::string title, std::string message, std::string action,
+                 std::function<void()> callback);
+    void dismiss();
+    void arrange(Rect bounds) override;
+    Signal<> on_dismissed;
+
+protected:
+    void on_paint(Painter &painter) override;
+    void on_key_down(KeyEvent &event) override;
+
+private:
+    Rect card_;
+    std::string title_;
+    std::string message_;
+    std::function<void()> callback_;
+    std::shared_ptr<Button> cancel_;
+    std::shared_ptr<Button> confirm_;
+};
+
+class FilePicker : public Window {
+public:
+    FilePicker(std::string title, bool save, const std::string &initial, Window *parent = nullptr);
+    Signal<const std::string &> on_path;
+
+private:
+    struct Content;
+    std::shared_ptr<Content> content_;
+};
+
+class Switch : public Widget {
+public:
+    explicit Switch(std::string text = "", bool checked = false);
+
+    const std::string &text() const { return text_; }
+    void set_text(std::string text);
+
+    bool is_checked() const { return checked_; }
+    void set_checked(bool checked, bool notify = false);
+
+    Size measure(Size available) override;
+    Signal<bool> on_toggled;
+
+protected:
+    void on_paint(Painter &painter) override;
+    void on_mouse_down(MouseEvent &event) override;
+    void on_key_down(KeyEvent &event) override;
+
+private:
+    std::string text_;
+    bool checked_{false};
+};
+
+class SegmentedControl : public Widget {
+public:
+    SegmentedControl();
+
+    void set_options(std::vector<std::string> options);
+    void set_selected(int index, bool notify = false);
+    int selected() const { return selected_; }
+    const std::vector<std::string> &options() const { return options_; }
+
+    Size measure(Size available) override;
+    Signal<int> on_selected;
+
+protected:
+    void on_paint(Painter &painter) override;
+    void on_mouse_down(MouseEvent &event) override;
+    void on_mouse_move(MouseEvent &event) override;
+    void on_mouse_leave(MouseEvent &event) override;
+    void on_key_down(KeyEvent &event) override;
+
+private:
+    std::vector<std::string> options_;
+    int selected_{0};
+    int hovered_{-1};
+};
+
+class ScrollView : public Widget {
+public:
+    ScrollView();
+
+    void set_content(std::shared_ptr<Widget> content);
+    std::shared_ptr<Widget> content() const { return content_; }
+    void set_content_height(int height);
+    int content_height() const { return content_height_; }
+    void set_scroll_y(int y);
+    int scroll_y() const { return scroll_y_; }
+    int max_scroll_y() const;
+    int viewport_width() const;
+
+    void arrange(Rect bounds) override;
+
+protected:
+    void on_paint(Painter &painter) override;
+    void on_mouse_down(MouseEvent &event) override;
+    void on_mouse_move(MouseEvent &event) override;
+    void on_mouse_up(MouseEvent &event) override;
+    void on_mouse_wheel(MouseEvent &event) override;
+
+private:
+    Rect thumb_rect() const;
+    int scrollbar_gutter() const;
+    void sync_content_bounds();
+
+    std::shared_ptr<Widget> content_;
+    int content_height_{0};
+    int scroll_y_{0};
+    bool dragging_thumb_{false};
+    int drag_start_y_{0};
+    int drag_start_scroll_{0};
+};
+
+} // namespace SzpontUI

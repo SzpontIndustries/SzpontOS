@@ -16,6 +16,9 @@ public:
     void set_title(const std::string &title);
 
     void show();
+    void refresh_style();
+    void set_app_id(const std::string &id);
+    void set_close_guard(std::function<bool()> guard) { close_guard_ = std::move(guard); }
     void hide();
     void close();
 
@@ -33,6 +36,8 @@ public:
 
     void set_focused_widget(Widget *w);
     Widget *focused_widget() const { return focused_widget_; }
+    void focus_next(bool reverse = false);
+    void set_focus_scope(Widget *scope) { focus_scope_ = scope; }
 
     void handle_backend_event(Event &event);
 
@@ -55,6 +60,10 @@ private:
     Widget *focused_widget_{nullptr};
     Widget *hovered_widget_{nullptr};
     Widget *captured_mouse_widget_{nullptr};
+    std::function<bool()> close_guard_;
+    Widget *focus_scope_{nullptr};
+    int ui_scale_{100};
+    bool redirected_{false};
 };
 
 } // namespace SzpontUI

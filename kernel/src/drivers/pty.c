@@ -11,6 +11,7 @@
 #include <mm/heap.h>
 #include <sched/sched.h>
 #include <sched/process.h>
+#include <sched/waitqueue.h>
 #include <kernel/spinlock.h>
 #include <kernel/signal.h>
 #include <kernel/string.h>
@@ -57,6 +58,8 @@ typedef struct pty_pair {
     size_t s2m_count;
 
     spinlock_t lock;
+    wait_queue_t m2s_wq;
+    wait_queue_t s2m_wq;
     pid_t fg_pgrp;
     vfs_node_t *master_node;
     vfs_node_t *slave_node;
@@ -91,7 +94,13 @@ static ssize_t pty_master_read(vfs_node_t *node, off_t offset, size_t size, void
         pty->s2m_count--;
     }
     bool hung_up = pty->slave_hung_up;
+    vfs_node_t *slave = pty->slave_node;
     spinlock_release(&pty->lock);
+
+    if (read_bytes > 0) {
+        wait_queue_wake_all(&pty->s2m_wq);
+        vfs_poll_wake(slave);
+    }
 
     if (read_bytes == 0) {
         if (hung_up) {
@@ -157,6 +166,11 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             pty->m2s_count++;
         }
         spinlock_release(&pty->lock);
+    }
+
+    if (written > 0) {
+        wait_queue_wake_all(&pty->m2s_wq);
+        vfs_poll_wake(pty->slave_node);
     }
 
     return (ssize_t)written;
@@ -289,7 +303,13 @@ static ssize_t pty_slave_read(vfs_node_t *node, off_t offset, size_t size, void 
         }
 
         /* Block until input arrives from terminal client (e.g. xterm) */
-        thread_sleep(1);
+        wait_node_t wn;
+        wait_queue_prepare(&pty->m2s_wq, &wn, NULL);
+        if (pty->m2s_count > 0 || !pty->allocated) {
+            wait_queue_cancel(&pty->m2s_wq, &wn);
+            continue;
+        }
+        wait_queue_commit_timeout(&pty->m2s_wq, &wn, 20, true);
     }
 
     return (ssize_t)read_bytes;
@@ -355,6 +375,10 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
         }
         spinlock_release(&pty->lock);
 
+        if (written > 0) {
+            vfs_poll_wake(pty->master_node);
+        }
+
         if (written == size)
             break;
 
@@ -370,7 +394,7 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
             return written > 0 ? (ssize_t)written : -4; /* -EINTR */
         }
 
-        thread_sleep(1);
+        wait_queue_wait_timeout(&pty->s2m_wq, 10);
     }
 
     return (ssize_t)written;
@@ -524,6 +548,8 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
     pty->ws.ws_col = 80;
     pty->ws.ws_row = 24;
     pty->lock = SPINLOCK_INIT;
+    wait_queue_init(&pty->m2s_wq);
+    wait_queue_init(&pty->s2m_wq);
 
     /* Setup standard default POSIX termios flags */
     pty->term.c_iflag = TTY_IFLAG_ICRNL;
@@ -582,6 +608,9 @@ static int pty_master_close(vfs_node_t *node) {
         pty->master_node = NULL;
         pty->fg_pgrp = 0;
         spinlock_release(&pty->lock);
+        wait_queue_wake_all(&pty->m2s_wq);
+        wait_queue_wake_all(&pty->s2m_wq);
+        vfs_poll_wake(slave);
 
         /* Send SIGHUP and SIGCONT to foreground process group */
         if (fg_pgrp > 1) {

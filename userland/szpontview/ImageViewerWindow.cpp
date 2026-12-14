@@ -1,5 +1,6 @@
 #include "ImageViewerWindow.hpp"
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -56,21 +57,34 @@ static unsigned char *read_file_to_buffer(const char *path, size_t *out_size) {
 }
 
 ImageViewerWindow::ImageViewerWindow(int width, int height, const std::string &initial_path)
-    : Window(Size{width, height}, "SzpontView - Image Viewer") {
+    : Window(Size{ui_px(width), ui_px(height)}, "Image Viewer") {
+    set_app_id("szpontview");
+    auto button = [this](const char *name, std::function<void()> action) {
+        auto control = std::make_shared<Button>(name);
+        control->on_click.connect(std::move(action));
+        controls_.push_back(control);
+        add_child(control);
+    };
+    button("Open", [this]() { choose_file(); });
+    button("Prev", [this]() { prev_image(); });
+    button("Next", [this]() { next_image(); });
+    button("−", [this]() { zoom_out(); });
+    button("+", [this]() { zoom_in(); });
+    button("Fit", [this]() { zoom_fit(); });
+    button("100%", [this]() { zoom_actual(); });
+    button("Rotate", [this]() { rotate_90(); });
+    refresh_style();
+    auto start = initial_path.empty() ? default_wallpaper() : initial_path;
+    if (!open_image(start)) status_ = "This image could not be opened.";
+}
 
-    std::string start = initial_path;
-    if (start.empty() || access(start.c_str(), R_OK) != 0) {
-        // Try fallback to wallpaper
-        if (access("/usr/share/artwork/wallpaper.jpg", R_OK) == 0) {
-            start = "/usr/share/artwork/wallpaper.jpg";
-        } else if (access("/usr/share/artwork/szpont-detected.jpg", R_OK) == 0) {
-            start = "/usr/share/artwork/szpont-detected.jpg";
-        }
-    }
-
-    if (!start.empty()) {
-        open_image(start);
-    }
+void ImageViewerWindow::choose_file() {
+    if (picker_ && picker_->is_visible()) picker_->close();
+    picker_ = std::make_shared<FilePicker>("Open Image", false, current_file_, this);
+    picker_->on_path.connect([this](const std::string &path) {
+        if (!open_image(path)) { status_ = "This image could not be opened."; update(); }
+    });
+    picker_->show();
 }
 
 std::string ImageViewerWindow::filename_only(const std::string &path) const {
@@ -162,6 +176,7 @@ bool ImageViewerWindow::load_image_file(const std::string &path) {
 }
 
 bool ImageViewerWindow::open_image(const std::string &path) {
+    status_.clear();
     if (!load_image_file(path)) return false;
 
     current_file_ = path;
@@ -239,8 +254,8 @@ void ImageViewerWindow::recompute_scaled_image() {
     int eff_orig_w = (rotation_deg_ == 90 || rotation_deg_ == 270) ? orig_h_ : orig_w_;
     int eff_orig_h = (rotation_deg_ == 90 || rotation_deg_ == 270) ? orig_w_ : orig_h_;
 
-    int avail_w = canvas_rect_.width - 32;
-    int avail_h = canvas_rect_.height - 32;
+    int avail_w = canvas_rect_.width - ui_px(32);
+    int avail_h = canvas_rect_.height - ui_px(32);
     if (avail_w < 10) avail_w = 10;
     if (avail_h < 10) avail_h = 10;
 
@@ -260,6 +275,13 @@ void ImageViewerWindow::recompute_scaled_image() {
         target_h = (int)(eff_orig_h * zoom_scale_);
     }
 
+    auto pixels = static_cast<double>(target_w) * target_h;
+    if (pixels > 10000000) {
+        auto factor = sqrt(10000000 / pixels);
+        target_w = static_cast<int>(target_w * factor);
+        target_h = static_cast<int>(target_h * factor);
+        zoom_scale_ *= factor;
+    }
     if (target_w < 4) target_w = 4;
     if (target_h < 4) target_h = 4;
 
@@ -302,94 +324,58 @@ void ImageViewerWindow::recompute_scaled_image() {
     }
 }
 
-void ImageViewerWindow::on_paint(Painter &painter) {
-    int w = bounds_.width;
-    int h = bounds_.height;
-
-    toolbar_rect_ = Rect{0, 0, w, 44};
-    canvas_rect_  = Rect{0, 44, w, h - 44};
-
-    // 1. Toolbar Background
-    painter.fill_rect(toolbar_rect_, Color(22, 26, 36));
-    painter.draw_line(Point{0, toolbar_rect_.bottom() - 1}, Point{w, toolbar_rect_.bottom() - 1},
-                      Color(37, 43, 58), 1);
-
-    // Toolbar Buttons
-    auto draw_tb_btn = [&](const Rect &r, const char *lbl, bool active = false) {
-        painter.fill_rounded_rect(r, 6, active ? Color(59, 130, 246, 50) : Color(255, 255, 255, 16));
-        painter.draw_rounded_rect(r, 6, active ? Color(59, 130, 246, 120) : Color(255, 255, 255, 26), 1);
-        painter.draw_text(r, lbl, Font("Inter", 10, FontWeight::Bold),
-                          Color(241, 245, 249), TextAlignment::Center, VerticalAlignment::Center);
-    };
-
-    btn_prev_rect_     = Rect{12, 9, 32, 26};
-    btn_next_rect_     = Rect{48, 9, 32, 26};
-    btn_zoom_out_rect_ = Rect{90, 9, 30, 26};
-    btn_zoom_in_rect_  = Rect{124, 9, 30, 26};
-    btn_fit_rect_      = Rect{164, 9, 38, 26};
-    btn_actual_rect_   = Rect{206, 9, 44, 26};
-    btn_rotate_rect_   = Rect{258, 9, 50, 26};
-
-    draw_tb_btn(btn_prev_rect_, "<");
-    draw_tb_btn(btn_next_rect_, ">");
-    draw_tb_btn(btn_zoom_out_rect_, "-");
-    draw_tb_btn(btn_zoom_in_rect_, "+");
-    draw_tb_btn(btn_fit_rect_, "Fit", is_fit_);
-    draw_tb_btn(btn_actual_rect_, "100%", !is_fit_ && std::abs(zoom_scale_ - 1.0f) < 0.05f);
-    draw_tb_btn(btn_rotate_rect_, "Rot");
-
-    // Metadata HUD (Center & Right)
-    if (!current_file_.empty()) {
-        char hud_buf[128];
-        int pct = (int)(zoom_scale_ * 100.0f);
-        snprintf(hud_buf, sizeof(hud_buf), "%s  (%d × %d)   •   %d%%   •   [%d / %zu]",
-                 filename_only(current_file_).c_str(),
-                 orig_w_, orig_h_, pct,
-                 current_index_ + 1, folder_images_.size());
-        painter.draw_text(Rect{320, 0, w - 330, 44}, hud_buf,
-                          Font("Inter", 11, FontWeight::Medium), Color(203, 213, 225),
-                          TextAlignment::Right, VerticalAlignment::Center);
+void ImageViewerWindow::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    int pad = ui_px(8), x = pad, y = pad;
+    int row = ThemeManager::instance().control_height();
+    for (size_t i = 0; i < controls_.size(); ++i) {
+        int w = ui_px(i == 3 || i == 4 ? 34 : 62);
+        if (x + w > width() - pad && x > pad) { x = pad; y += row + pad; }
+        controls_[i]->set_bounds({x, y, w, row});
+        x += w + pad;
     }
+    int toolbar_height = y + row + ui_px(30);
+    toolbar_rect_ = {0, 0, width(), toolbar_height};
+    canvas_rect_ = {0, toolbar_height, width(), height() - toolbar_height};
+}
 
-    // 2. Viewport Canvas Background
-    painter.fill_rect(canvas_rect_, Color(13, 16, 22));
+void ImageViewerWindow::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    painter.fill_rect(toolbar_rect_, theme.surface());
+    painter.fill_rect({0, toolbar_rect_.bottom() - 1, width(), 1}, theme.surface_border());
+    painter.fill_rect(canvas_rect_, theme.background());
 
+    if (orig_w_ > 0 && orig_h_ > 0) recompute_scaled_image();
+    std::string caption = status_;
+    if (caption.empty() && orig_w_ > 0 && orig_h_ > 0) {
+        caption = filename_only(current_file_) + "   ·   " + std::to_string(orig_w_) + " × " +
+                  std::to_string(orig_h_) + "   ·   " + std::to_string(static_cast<int>(zoom_scale_ * 100)) + "%";
+    }
+    painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
+                      caption, theme.caption_font(), status_.empty() ? theme.text_secondary() : theme.danger());
     if (orig_w_ <= 0 || orig_h_ <= 0) {
-        painter.draw_text(canvas_rect_, "No image loaded",
-                          Font("Inter", 13, FontWeight::Medium), Color(148, 163, 184),
-                          TextAlignment::Center, VerticalAlignment::Center);
+        painter.draw_text(canvas_rect_, "Open an image to view it here", theme.default_font(),
+                          theme.text_secondary(), TextAlignment::Center);
         return;
     }
+    painter.push_clip(canvas_rect_);
+    int x = (canvas_rect_.width - cached_w_) / 2 + pan_x_;
+    int y = canvas_rect_.y + (canvas_rect_.height - cached_h_) / 2 + pan_y_;
+    painter.draw_bitmap({x, y}, rendered_surface_);
+    painter.draw_rect({x - 1, y - 1, cached_w_ + 2, cached_h_ + 2}, theme.surface_border());
+    painter.pop_clip();
+}
 
-    recompute_scaled_image();
-
-    // Center in canvas + pan offset
-    int img_x = canvas_rect_.x + (canvas_rect_.width - cached_w_) / 2 + pan_x_;
-    int img_y = canvas_rect_.y + (canvas_rect_.height - cached_h_) / 2 + pan_y_;
-
-    // Draw bitmap
-    painter.draw_bitmap(Point{img_x, img_y}, rendered_surface_);
-
-    // 1px subtle image border sheen
-    painter.draw_rect(Rect{img_x - 1, img_y - 1, cached_w_ + 2, cached_h_ + 2}, Color(255, 255, 255, 20), 1);
+void ImageViewerWindow::on_mouse_wheel(MouseEvent &event) {
+    if (!canvas_rect_.contains(event.pos())) return;
+    if (event.wheel() < 0) zoom_in();
+    else zoom_out();
 }
 
 void ImageViewerWindow::on_mouse_down(MouseEvent &event) {
-    Point p = event.pos();
-
-    // Toolbar buttons
-    if (btn_prev_rect_.contains(p)) { prev_image(); return; }
-    if (btn_next_rect_.contains(p)) { next_image(); return; }
-    if (btn_zoom_out_rect_.contains(p)) { zoom_out(); return; }
-    if (btn_zoom_in_rect_.contains(p)) { zoom_in(); return; }
-    if (btn_fit_rect_.contains(p)) { zoom_fit(); return; }
-    if (btn_actual_rect_.contains(p)) { zoom_actual(); return; }
-    if (btn_rotate_rect_.contains(p)) { rotate_90(); return; }
-
-    // Canvas click & drag
-    if (canvas_rect_.contains(p)) {
+    if (event.button() == MouseButton::Left && canvas_rect_.contains(event.pos())) {
         is_dragging_ = true;
-        drag_start_mouse_ = p;
+        drag_start_mouse_ = event.pos();
         drag_start_pan_x_ = pan_x_;
         drag_start_pan_y_ = pan_y_;
     }
@@ -410,6 +396,7 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
+    if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
     if (sym == XK_Left || sym == XK_BackSpace) {
         prev_image();
         return;

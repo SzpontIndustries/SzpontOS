@@ -13,6 +13,7 @@
 // Graphics & Typography
 #include <SzpontUI/Gfx/BitmapSurface.hpp>
 #include <SzpontUI/Gfx/Painter.hpp>
+#include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Font/Font.hpp>
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -46,3 +47,5 @@
 // Application Runtime
 #include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/App/Timer.hpp>
+#include <SzpontUI/Widgets/Controls.hpp>
+#include <SzpontUI/Widgets/TextArea.hpp>

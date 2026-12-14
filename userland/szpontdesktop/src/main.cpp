@@ -1,207 +1,265 @@
+/*
+ * Szpont Experience graphical session
+ * (C) Copyright by Szpont Industries. All rights reserved.
+ */
 #include <SzpontUI/SzpontUI.hpp>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <unistd.h>
-#include <signal.h>
-#include <sys/wait.h>
-#include <sys/reboot.h>
-
 #include "Config.hpp"
-#include "XdgApp.hpp"
+#include "Shell.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
-#include "Panel.hpp"
-#include "AppMenu.hpp"
-#include "Dock.hpp"
+#include "XdgApp.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace {
 
 using namespace SzpontUI;
 using namespace SzpontDesktop;
 
-static void launch_app_by_id(const std::vector<XdgApp> &apps, const std::string &id, const std::string &term) {
-    printf("[szpontdesktop] launch_app_by_id: '%s'\n", id.c_str());
-    fflush(stdout);
-    const XdgApp *app = XdgRegistry::find_by_id(apps, id);
-    if (app) {
-        printf("[szpontdesktop] Found XdgApp: name='%s' exec='%s'\n", app->name.c_str(), app->exec.c_str());
-        fflush(stdout);
-        app->launch(term);
-        return;
-    }
-    printf("[szpontdesktop] Falling back to direct exec for '%s'\n", id.c_str());
-    fflush(stdout);
-    pid_t pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0);
-        signal(SIGINT, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
-        signal(SIGTSTP, SIG_DFL);
-        char *const argv[] = {(char*)id.c_str(), nullptr};
-        execvp(id.c_str(), argv);
-        _exit(127);
-    }
-    if (pid > 0) setpgid(pid, pid);
-}
+class DesktopSession {
+public:
+    DesktopSession(Application &app, X11Backend &backend)
+        : app_(app), backend_(backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
+          apps_(XdgRegistry::scan_applications()),
+          wm_(backend.display(), backend.screen(), backend.root_window()),
+          wallpaper_(backend.display(), backend.root_window(), backend.screen()),
+          panel_(apps_, wm_), launcher_(apps_) {}
 
-int main(int argc, char *argv[]) {
+    ~DesktopSession() {
+        backend_.set_raw_event_filter({});
+        wm_.on_windows_changed = {};
+        auto &theme = ThemeManager::instance();
+        theme.changed.disconnect(theme_connection_);
+        theme.appearance_changed.disconnect(profile_connection_);
+    }
+
+    bool initialize() {
+        if (!wm_.initialize()) return false;
+        wm_.on_windows_changed = [this]() { refresh_panel(); };
+        panel_.on_launcher = [this]() { toggle_launcher(); };
+        panel_.on_session = [this]() {
+            launcher_.dismiss();
+            panel_.set_launcher_active(false);
+            if (session_.is_visible()) {
+                session_.dismiss();
+                panel_.set_session_active(false);
+                restore_focus();
+            } else {
+                session_.open(workarea_, panel_.panel_right_x());
+                panel_.set_session_active(true);
+            }
+        };
+        launcher_.on_launch = [this](const XdgApp &app) { launch(app); };
+        panel_.on_launch = [this](const XdgApp &app) { launch(app); };
+        panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
+        session_.on_settings = [this]() { launch("szpontsettings"); };
+        session_.on_logout = [this]() { logout(); };
+        wm_.on_toggle_app_menu = [this]() { toggle_launcher(); };
+        wm_.on_session_exit_requested = [this]() { logout(); };
+        wm_.on_quick_launch = [this](int index) {
+            const char *apps[] = {"szponter", "szponterm", "szpontview", "szpontmon"};
+            if (index >= 0 && index < 4) launch(apps[index]);
+        };
+        backend_.set_raw_event_filter([this](const void *native) {
+            const auto &event = *static_cast<const XEvent *>(native);
+            if (event.type == ConfigureNotify && event.xconfigure.window == backend_.root_window()) {
+                size_ = {event.xconfigure.width, event.xconfigure.height};
+                apply_appearance();
+                return true;
+            }
+            if (event.type == FocusOut) {
+                if (auto *handle = static_cast<X11WindowData *>(launcher_.backend_handle());
+                    handle && event.xfocus.window == handle->x_win && event.xfocus.mode == NotifyNormal) {
+                    launcher_.dismiss();
+                    panel_.set_launcher_active(false);
+                }
+                if (auto *handle = static_cast<X11WindowData *>(session_.backend_handle());
+                    handle && event.xfocus.window == handle->x_win && event.xfocus.mode == NotifyNormal) {
+                    session_.dismiss();
+                    panel_.set_session_active(false);
+                }
+            }
+            if (event.type == KeyPress && XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0) == 0xff1b &&
+                (launcher_.is_visible() || session_.is_visible())) {
+                launcher_.dismiss();
+                session_.dismiss();
+                panel_.set_launcher_active(false);
+                panel_.set_session_active(false);
+                restore_focus();
+                return true;
+            }
+            return wm_.handle_event(event);
+        });
+        auto &theme = ThemeManager::instance();
+        theme_connection_ = theme.changed.connect([this]() { apply_appearance(); });
+        profile_connection_ = theme.appearance_changed.connect([this]() { apply_appearance(); });
+        apply_appearance();
+        panel_.show();
+        refresh_panel();
+        app_.set_interval(1000, [this]() {
+            panel_.update_time();
+            reap();
+        });
+        for (const auto &command : config_.autostart) launch(command);
+        puts("[szpontdesktop] Szpont Experience Desktop Environment ready.");
+        fflush(stdout);
+        return true;
+    }
+
+    void finish() {
+        for (const auto pid : children_) kill(-pid, SIGTERM);
+        usleep(100000);
+        reap();
+        for (const auto pid : children_) kill(-pid, SIGKILL);
+        reap();
+    }
+
+private:
+    void apply_appearance() {
+        config_ = defaults_;
+        config_.apply(ThemeManager::instance().appearance());
+        int panel_height = std::min(ui_px(std::max(34, config_.panel_height)),
+                                    std::max(ui_px(34), size_.height / 5));
+        int bottom_reserved = panel_height + ui_px(10) + ui_px(6);
+        workarea_ = {0, 0, size_.width, std::max(ui_px(120), size_.height - bottom_reserved)};
+        panel_height_ = panel_height;
+        wallpaper_.apply(size_, config_.wallpaper);
+        wm_.update_layout(size_, workarea_, config_);
+        refresh_panel();
+        if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
+        if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
+    }
+
+    void refresh_panel() {
+        panel_.refresh(size_, config_);
+    }
+
+    void toggle_launcher() {
+        session_.dismiss();
+        panel_.set_session_active(false);
+        if (launcher_.is_visible()) {
+            launcher_.dismiss();
+            panel_.set_launcher_active(false);
+            restore_focus();
+        } else {
+            launcher_.open(workarea_, panel_.launcher_anchor_x());
+            panel_.set_launcher_active(true);
+        }
+    }
+
+    void restore_focus() {
+        wm_.activate_window(wm_.focused_client());
+    }
+
+    void launch(const XdgApp &app) {
+        auto pid = app.launch(config_.terminal);
+        if (pid > 0) children_.push_back(pid);
+        else panel_.report("Could not start " + app.name);
+    }
+
+    void launch(const std::string &id) {
+        if (const auto *app = XdgRegistry::find_by_id(apps_, id)) {
+            if (id != "szponterm" || config_.terminal == "/usr/bin/szponterm") {
+                launch(*app);
+                return;
+            }
+        }
+        XdgApp fallback;
+        fallback.name = id;
+        fallback.exec = id == "szponterm" ? config_.terminal : id;
+        launch(fallback);
+    }
+
+    void pin_app(const std::string &id, bool pin) {
+        auto &theme = ThemeManager::instance();
+        auto settings = theme.read_appearance();
+        auto current = defaults_;
+        current.apply(settings);
+        auto &ids = current.pinned_apps;
+        if (pin && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+        if (!pin) ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+        settings.has_pinned_apps = true;
+        settings.pinned_apps.clear();
+        for (const auto &entry : ids) {
+            if (!settings.pinned_apps.empty()) settings.pinned_apps += ",";
+            settings.pinned_apps += entry;
+        }
+        std::string error;
+        if (!theme.save_appearance(settings, error)) panel_.report(error);
+        else panel_.report(pin ? "Pinned to taskbar" : "Unpinned from taskbar");
+    }
+
+    void logout() {
+        if (wm_.clients().empty()) { app_.quit(); return; }
+        for (const auto &window : wm_.clients()) wm_.close_window(window.get());
+        panel_.report("Close open applications to sign out");
+        logout_pending_ = true;
+        app_.set_timeout(2500, [this]() {
+            if (!logout_pending_) return;
+            logout_pending_ = false;
+            if (wm_.clients().empty()) app_.quit();
+            else panel_.report("Session kept open");
+        });
+    }
+
+    void reap() {
+        int status = 0;
+        pid_t pid;
+        while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+            children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
+                panel_.report("The application could not be started");
+        }
+    }
+
+    Application &app_;
+    X11Backend &backend_;
+    Size size_;
+    DesktopConfig defaults_, config_;
+    std::vector<XdgApp> apps_;
+    WindowManager wm_;
+    WallpaperManager wallpaper_;
+    PanelWindow panel_;
+    LauncherWindow launcher_;
+    SessionMenu session_;
+    Rect workarea_;
+    int panel_height_{0};
+    std::vector<pid_t> children_;
+    ConnectionId theme_connection_{0}, profile_connection_{0};
+    bool logout_pending_{false};
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--launch-file") {
+        auto app = SzpontDesktop::XdgRegistry::load_entry(argv[2]);
+        auto config = SzpontDesktop::DesktopConfig::load();
+        return app.launch(config.terminal) > 0 ? 0 : 1;
+    }
     setpgid(0, 0);
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
-
-    const char *disp_name = (argc > 1) ? argv[1] : getenv("DISPLAY");
-    if (!disp_name || !*disp_name) disp_name = ":0";
-
-    printf("[szpontdesktop] Initializing Szpont Experience (C++ SzpontUI) on '%s'...\n", disp_name);
-    setenv("DISPLAY", disp_name, 1);
+    signal(SIGCHLD, SIG_DFL);
+    const char *display = argc > 1 ? argv[1] : getenv("DISPLAY");
+    if (!display || !*display) display = ":0";
+    setenv("DISPLAY", display, 1);
     setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 0);
     setenv("XDG_SESSION_TYPE", "x11", 0);
-    setenv("XDG_RUNTIME_DIR", "/tmp", 0);
 
-    Application app(argc, argv);
-    auto &backend = dynamic_cast<X11Backend&>(app.backend());
-    Display *dpy = backend.display();
-    int screen = backend.screen();
-    ::Window root = backend.root_window();
-
-    if (!dpy) {
-        fprintf(stderr, "[szpontdesktop] Fatal: Cannot connect to X server '%s'!\n", disp_name);
+    SzpontUI::Application app(argc, argv);
+    auto &backend = SzpontUI::X11Backend::instance();
+    if (!backend.display()) return 1;
+    DesktopSession session(app, backend);
+    if (!session.initialize()) {
+        fputs("[szpontdesktop] Could not claim the X11 root window.\n", stderr);
         return 1;
     }
-
-    Size screen_size = backend.screen_size();
-    int screen_w = screen_size.width;
-    int screen_h = screen_size.height;
-
-    // 1. Load Configuration (/etc/szpontdesktop.conf)
-    DesktopConfig config = DesktopConfig::load("/etc/szpontdesktop.conf");
-    printf("[szpontdesktop] Config loaded: wallpaper='%s', dock_enabled=%d, terminal='%s'\n",
-           config.wallpaper.c_str(), config.dock_enabled ? 1 : 0, config.terminal.c_str());
-
-    // 2. Discover XDG Applications from /usr/share/applications
-    std::vector<XdgApp> apps = XdgRegistry::scan_applications();
-    printf("[szpontdesktop] Discovered %zu applications from XDG desktop entries.\n", apps.size());
-
-    // 3. Apply Root Wallpaper
-    WallpaperManager::apply_wallpaper(dpy, root, screen, screen_w, screen_h, config.wallpaper);
-
-    // 4. Initialize Window Manager
-    auto wm = std::make_unique<WindowManager>(dpy, screen, root, config);
-    wm->initialize();
-
-    // 5. Register native event filter to intercept WM events before SzpontUI window lookup
-    backend.set_raw_event_filter([&wm](const void *native_ev) -> bool {
-        const XEvent *xev = static_cast<const XEvent*>(native_ev);
-        return wm->handle_event(*xev);
-    });
-
-    // 6. Create TopBar Panel Window
-    auto panel = std::make_shared<PanelWindow>(screen_w, config.panel_height, *wm, config);
-    panel->show();
-
-    // 7. Create Start Application Menu Window (hidden initially)
-    auto app_menu = std::make_shared<AppMenuWindow>(apps, config);
-
-    // 8. Create Floating Bottom Dock Window
-    std::shared_ptr<DockWindow> dock;
-    if (config.dock_enabled) {
-        dock = std::make_shared<DockWindow>(screen_w, screen_h, apps, *wm, config);
-        dock->show();
-    }
-
-    // Connect signals & actions
-    panel->on_start_clicked = [&app_menu]() {
-        app_menu->toggle();
-    };
-
-    panel->on_exit_clicked = [&app]() {
-        printf("[szpontdesktop] Exit clicked from panel. Exiting session...\n");
-        app.quit(0);
-    };
-
-    app_menu->on_launch_app = [&config](const XdgApp &a) {
-        printf("[szpontdesktop] Launching application '%s' (%s)...\n", a.name.c_str(), a.exec.c_str());
-        a.launch(config.terminal);
-    };
-
-    app_menu->on_reboot_clicked = []() {
-        sync();
-        reboot(RB_AUTOBOOT);
-    };
-
-    app_menu->on_poweroff_clicked = []() {
-        sync();
-        reboot(RB_POWER_OFF);
-    };
-
-    app_menu->on_logout_clicked = [&app]() {
-        printf("[szpontdesktop] Logout clicked from app menu. Exiting session...\n");
-        app.quit(0);
-    };
-
-    if (dock) {
-        dock->on_launch_app = [&config](const XdgApp &a) {
-            printf("[szpontdesktop] Dock launching '%s' (%s)...\n", a.name.c_str(), a.exec.c_str());
-            a.launch(config.terminal);
-        };
-    }
-
-    wm->on_session_exit_requested = [&app]() {
-        printf("[szpontdesktop] Session exit requested via shortcut. Exiting...\n");
-        app.quit(0);
-    };
-
-    wm->on_toggle_app_menu = [&app_menu]() {
-        app_menu->toggle();
-    };
-
-    wm->on_quick_launch = [&apps, &config](int index) {
-        printf("[szpontdesktop] on_quick_launch index=%d\n", index);
-        fflush(stdout);
-        if (index == 0) {
-            launch_app_by_id(apps, "szponter", config.terminal);
-        } else if (index == 1) {
-            XdgApp term;
-            term.id = "terminal";
-            term.exec = config.terminal;
-            term.terminal = false;
-            term.launch();
-        } else if (index == 2) {
-            launch_app_by_id(apps, "szpontview", config.terminal);
-        } else if (index == 3) {
-            launch_app_by_id(apps, "szpontmon", config.terminal);
-        }
-    };
-
-    // 1-second interval timer for live clock & non-blocking child process reaping
-    app.set_interval(1000, [&panel]() {
-        panel->update_time();
-        pid_t reaped;
-        while ((reaped = waitpid(-1, nullptr, WNOHANG)) > 0) {
-            printf("[szpontdesktop] Reaped child process pid=%d\n", reaped);
-            fflush(stdout);
-        }
-    });
-
-    // Run autostart applications
-    for (const auto &auto_cmd : config.autostart) {
-        if (!auto_cmd.empty()) {
-            printf("[szpontdesktop] Autostarting: '%s'\n", auto_cmd.c_str());
-            launch_app_by_id(apps, auto_cmd, config.terminal);
-        }
-    }
-
-    printf("[szpontdesktop] Szpont Experience Desktop Environment ready.\n");
-    fflush(stdout);
-
-    int ret = app.exec();
-
-    printf("[szpontdesktop] Shutting down desktop session...\n");
-    kill(0, SIGTERM);
-    usleep(25000);
-    kill(0, SIGKILL);
-    while (waitpid(-1, nullptr, WNOHANG) > 0) {}
-
-    return ret;
+    int result = app.exec();
+    session.finish();
+    return result;
 }

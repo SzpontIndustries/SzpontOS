@@ -1,0 +1,105 @@
+#pragma once
+
+#include <SzpontUI/SzpontUI.hpp>
+#include "XdgApp.hpp"
+
+namespace SzpontDesktop {
+
+class WindowManager;
+struct DesktopConfig;
+
+class PanelWindow final : public SzpontUI::Window {
+public:
+    PanelWindow(const std::vector<XdgApp> &apps, WindowManager &wm);
+    void refresh(SzpontUI::Size screen, const DesktopConfig &config);
+    void update_time();
+    void report(std::string message);
+    int launcher_anchor_x() const;
+    int panel_right_x() const;
+    void set_launcher_active(bool active);
+    void set_session_active(bool active);
+
+    std::function<void()> on_launcher;
+    std::function<void()> on_session;
+    std::function<void(const XdgApp &)> on_launch;
+    std::function<void(const std::string &, bool)> on_pin;
+
+protected:
+    void on_resize(SzpontUI::ResizeEvent &event) override;
+    void on_paint(SzpontUI::Painter &painter) override;
+    void on_mouse_down(SzpontUI::MouseEvent &event) override;
+    void on_mouse_move(SzpontUI::MouseEvent &event) override;
+    void on_mouse_leave(SzpontUI::MouseEvent &event) override;
+    void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
+
+private:
+    struct Item {
+        std::string id, name, icon;
+        bool pinned{false};
+        std::vector<unsigned long> windows;
+    };
+
+    void update_layout();
+    void shape();
+
+    const std::vector<XdgApp> &apps_;
+    WindowManager &wm_;
+    std::vector<Item> items_;
+    std::vector<SzpontUI::Rect> item_rects_;
+    SzpontUI::Rect start_rect_;
+    SzpontUI::Rect message_rect_;
+    SzpontUI::Rect clock_rect_;
+    SzpontUI::Rect session_rect_;
+    std::string align_{"center"};
+    std::string clock_time_, clock_date_, message_;
+    time_t message_until_{0};
+    int cell_w_{44};
+    int first_{0};
+    int hovered_item_{-1};
+    bool hovered_start_{false};
+    bool hovered_session_{false};
+    bool launcher_active_{false};
+    bool session_active_{false};
+};
+
+class LauncherWindow final : public SzpontUI::Window {
+public:
+    explicit LauncherWindow(const std::vector<XdgApp> &apps);
+    void open(SzpontUI::Rect area, int anchor_center_x = -1);
+    void dismiss();
+    std::function<void(const XdgApp &)> on_launch;
+
+protected:
+    void on_resize(SzpontUI::ResizeEvent &event) override;
+    void on_paint(SzpontUI::Painter &painter) override;
+    void on_key_down(SzpontUI::KeyEvent &event) override;
+
+private:
+    void filter();
+    void launch(int index);
+    const std::vector<XdgApp> &apps_;
+    std::vector<size_t> visible_apps_;
+    std::shared_ptr<SzpontUI::TextBox> search_;
+    std::shared_ptr<SzpontUI::ListBox> list_;
+};
+
+class SessionMenu final : public SzpontUI::Window {
+public:
+    SessionMenu();
+    void open(SzpontUI::Rect area, int right_x = -1);
+    void dismiss();
+    std::function<void()> on_settings;
+    std::function<void()> on_logout;
+
+protected:
+    void on_resize(SzpontUI::ResizeEvent &event) override;
+    void on_paint(SzpontUI::Painter &painter) override;
+    void on_key_down(SzpontUI::KeyEvent &event) override;
+
+private:
+    std::shared_ptr<SzpontUI::ListBox> choices_;
+};
+
+void focus_popup(SzpontUI::Window &window);
+
+} // namespace SzpontDesktop

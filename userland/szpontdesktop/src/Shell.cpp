@@ -1,0 +1,506 @@
+#include "Shell.hpp"
+#include "RoundedShape.hpp"
+#include "WindowManager.hpp"
+#include <X11/keysym.h>
+#include <cctype>
+#include <ctime>
+#include <cstdio>
+
+namespace SzpontDesktop {
+using namespace SzpontUI;
+
+static void shape_popup_window(SzpontUI::Window &window, int radius) {
+    auto &backend = X11Backend::instance();
+    auto *handle = static_cast<X11WindowData *>(window.backend_handle());
+    if (!handle || !backend.display()) return;
+    int event = 0, error = 0;
+    if (!XShapeQueryExtension(backend.display(), &event, &error)) return;
+    apply_rounded_shape(backend.display(), handle->x_win, window.width(), window.height(), radius, true, true);
+}
+
+void focus_popup(SzpontUI::Window &window) {
+    auto &backend = X11Backend::instance();
+    auto *handle = static_cast<X11WindowData *>(window.backend_handle());
+    if (!handle) return;
+    XRaiseWindow(backend.display(), handle->x_win);
+    XSetInputFocus(backend.display(), handle->x_win, RevertToPointerRoot, CurrentTime);
+    XFlush(backend.display());
+}
+
+PanelWindow::PanelWindow(const std::vector<XdgApp> &apps, WindowManager &wm)
+    : Window({960, 48}, "Szpont Taskbar"), apps_(apps), wm_(wm) {
+    set_override_redirect(true);
+    set_visible(false);
+    update_time();
+}
+
+void PanelWindow::report(std::string message) {
+    message_ = std::move(message);
+    message_until_ = time(nullptr) + 4;
+    update();
+}
+
+void PanelWindow::set_launcher_active(bool active) {
+    if (launcher_active_ == active) return;
+    launcher_active_ = active;
+    update();
+}
+
+void PanelWindow::set_session_active(bool active) {
+    if (session_active_ == active) return;
+    session_active_ = active;
+    update();
+}
+
+int PanelWindow::launcher_anchor_x() const {
+    return pos().x + start_rect_.x + start_rect_.width / 2;
+}
+
+int PanelWindow::panel_right_x() const {
+    return pos().x + width();
+}
+
+void PanelWindow::update_time() {
+    auto now = time(nullptr);
+    char tbuf[16]{};
+    char dbuf[24]{};
+    if (auto *local = localtime(&now)) {
+        static constexpr const char *days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+        static constexpr const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+        snprintf(tbuf, sizeof(tbuf), "%02d:%02d", local->tm_hour, local->tm_min);
+        snprintf(dbuf, sizeof(dbuf), "%s, %d %s", days[local->tm_wday], local->tm_mday,
+                 months[local->tm_mon]);
+    }
+    if (!message_.empty() && now >= message_until_) {
+        message_.clear();
+        update();
+    }
+    if (clock_time_ == tbuf && clock_date_ == dbuf) return;
+    clock_time_ = tbuf;
+    clock_date_ = dbuf;
+    invalidate_window(clock_rect_);
+}
+
+void PanelWindow::shape() {
+    int radius = std::min(height() / 2, ui_px(14));
+    shape_popup_window(*this, radius);
+}
+
+void PanelWindow::refresh(Size screen, const DesktopConfig &config) {
+    align_ = config.taskbar_align == "left" ? "left" : "center";
+
+    items_.clear();
+    for (const auto &id : config.pinned_apps) {
+        const auto *app = XdgRegistry::find_by_id(apps_, id);
+        if (app) items_.push_back({app->id, app->name, app->icon, true, {}});
+    }
+    for (const auto &entry : wm_.clients()) {
+        const auto *app = XdgRegistry::find_by_id(apps_, entry->app_id);
+        auto id = app ? app->id : entry->app_id;
+        if (id.empty()) id = std::to_string(entry->client);
+        auto item = std::find_if(items_.begin(), items_.end(), [&](const Item &i) { return i.id == id; });
+        if (item == items_.end()) {
+            items_.push_back({id, app ? app->name : entry->title, app ? app->icon : "", false, {}});
+            item = std::prev(items_.end());
+        }
+        item->windows.push_back(entry->client);
+    }
+
+    int margin_x = ui_px(12);
+    int margin_bottom = ui_px(10);
+    int panel_h = std::min(ui_px(std::clamp(config.panel_height, 34, 64)),
+                           std::max(ui_px(34), screen.height / 5));
+    int panel_w = std::max(ui_px(320), screen.width - 2 * margin_x);
+    resize({panel_w, panel_h});
+    set_position({(screen.width - panel_w) / 2, screen.height - margin_bottom - panel_h});
+    update_layout();
+    shape();
+    if (!is_visible()) show();
+    update();
+}
+
+void PanelWindow::update_layout() {
+    const int pad_x = ui_px(8);
+    const int pad_y = ui_px(5);
+    const int inner_h = std::max(ui_px(24), height() - 2 * pad_y);
+
+    // Right system tray: clock + session pill
+    int sess_w = ui_px(86);
+    int clk_w = ui_px(94);
+    session_rect_ = {width() - pad_x - sess_w, pad_y, sess_w, inner_h};
+    clock_rect_ = {session_rect_.x - ui_px(8) - clk_w, pad_y, clk_w, inner_h};
+
+    cell_w_ = std::clamp(height() - ui_px(4), ui_px(38), ui_px(50));
+    int start_w = width() >= ui_px(560) ? ui_px(96) : cell_w_;
+    int gap = ui_px(4);
+
+    int left_bound = pad_x;
+    int right_bound = std::max(left_bound + start_w, clock_rect_.x - ui_px(12));
+    int avail_for_icons = std::max(0, right_bound - left_bound - start_w - ui_px(8));
+    int max_visible = avail_for_icons > 0 ? std::max(0, (avail_for_icons + gap) / (cell_w_ + gap)) : 0;
+    int visible_count = std::min(static_cast<int>(items_.size()), max_visible);
+    first_ = std::clamp(first_, 0, std::max(0, static_cast<int>(items_.size()) - visible_count));
+    visible_count = std::min(visible_count, static_cast<int>(items_.size()) - first_);
+
+    int icons_w = visible_count > 0 ? visible_count * cell_w_ + (visible_count - 1) * gap : 0;
+    int cluster_w = start_w + (icons_w > 0 ? ui_px(8) + icons_w : 0);
+
+    int start_x = left_bound;
+    if (align_ != "left") {
+        int centered = (width() - cluster_w) / 2;
+        start_x = std::clamp(centered, left_bound, std::max(left_bound, right_bound - cluster_w));
+    }
+
+    start_rect_ = {start_x, pad_y, start_w, inner_h};
+    item_rects_.clear();
+    int ix = start_rect_.right() + ui_px(8);
+    for (int i = 0; i < visible_count; ++i) {
+        item_rects_.push_back({ix, ui_px(4), cell_w_, height() - ui_px(8)});
+        ix += cell_w_ + gap;
+    }
+
+    if (align_ != "left") {
+        message_rect_ = {pad_x + ui_px(4), pad_y, std::max(0, start_x - pad_x - ui_px(14)), inner_h};
+    } else {
+        int msg_x = (item_rects_.empty() ? start_rect_.right() : item_rects_.back().right()) + ui_px(12);
+        message_rect_ = {msg_x, pad_y, std::max(0, clock_rect_.x - msg_x - ui_px(10)), inner_h};
+    }
+}
+
+void PanelWindow::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    update_layout();
+}
+
+void PanelWindow::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    int radius = std::min(height() / 2, ui_px(14));
+    Rect area{0, 0, width(), height()};
+    painter.fill_rect(area, theme.control_border());
+    painter.fill_rounded_rect(area, radius, theme.surface());
+    painter.draw_rounded_rect(area, radius, theme.control_border(), 1);
+
+    // Optional left/status toast message or subtle desktop pill
+    if (!message_.empty() && message_rect_.width > ui_px(48)) {
+        painter.fill_rounded_rect(message_rect_, ui_px(8), theme.warning().with_opacity(0.14f));
+        painter.draw_rounded_rect(message_rect_, ui_px(8), theme.warning().with_opacity(0.6f), 1);
+        painter.draw_text(message_rect_.shrunk_by({ui_px(8), 0}), message_, theme.caption_font(),
+                          theme.warning(), TextAlignment::Left, VerticalAlignment::Center);
+    }
+
+    // Start / Applications button
+    {
+        bool active = launcher_active_;
+        Color bg = active ? theme.accent().with_opacity(0.18f)
+                          : (hovered_start_ ? theme.surface_active() : theme.control_bg());
+        Color border = active ? theme.accent() : theme.control_border();
+        painter.fill_rounded_rect(start_rect_, theme.corner_radius_button(), bg);
+        painter.draw_rounded_rect(start_rect_, theme.corner_radius_button(), border, 1);
+
+        int sym_sz = ui_px(18);
+        if (start_rect_.width >= ui_px(76)) {
+            Rect icon_r{start_rect_.x + ui_px(10), start_rect_.y + (start_rect_.height - sym_sz) / 2,
+                        sym_sz, sym_sz};
+            draw_symbol(painter, Symbol::Apps, icon_r, active ? theme.accent() : theme.accent());
+            Rect txt_r{icon_r.right() + ui_px(6), start_rect_.y,
+                       std::max(10, start_rect_.right() - icon_r.right() - ui_px(10)), start_rect_.height};
+            painter.draw_text(txt_r, "Start", theme.default_font().with_weight(FontWeight::Bold),
+                              theme.text_primary(), TextAlignment::Left, VerticalAlignment::Center);
+        } else {
+            Rect icon_r{start_rect_.x + (start_rect_.width - sym_sz) / 2,
+                        start_rect_.y + (start_rect_.height - sym_sz) / 2, sym_sz, sym_sz};
+            draw_symbol(painter, Symbol::Apps, icon_r, theme.accent());
+        }
+    }
+
+    // Pinned & running taskbar app icons
+    auto *focused = wm_.focused_client();
+    int side = std::clamp(height() - ui_px(16), ui_px(20), ui_px(34));
+    for (size_t k = 0; k < item_rects_.size(); ++k) {
+        size_t idx = static_cast<size_t>(first_) + k;
+        if (idx >= items_.size()) break;
+        const auto &item = items_[idx];
+        const Rect &cell = item_rects_[k];
+
+        bool active = focused && std::find(item.windows.begin(), item.windows.end(),
+                                           focused->client) != item.windows.end();
+        bool running = !item.windows.empty();
+        bool hovered = static_cast<int>(idx) == hovered_item_;
+
+        if (active || hovered) {
+            painter.fill_rounded_rect(cell, theme.corner_radius_button(),
+                                      active ? theme.surface_active() : theme.surface_hover());
+            if (active) {
+                painter.draw_rounded_rect(cell, theme.corner_radius_button(),
+                                          theme.accent().with_opacity(0.45f), 1);
+            }
+        } else if (running) {
+            painter.fill_rounded_rect(cell, theme.corner_radius_button(), theme.control_bg().with_opacity(0.55f));
+        }
+
+        int iy = cell.y + (cell.height - side) / 2 - ui_px(1);
+        painter.draw_bitmap({cell.x + (cell.width - side) / 2, iy}, app_icon(item.icon, item.id, side));
+
+        if (active) {
+            int pw = ui_px(18), ph = ui_px(3);
+            painter.fill_rounded_rect({cell.x + (cell.width - pw) / 2, cell.bottom() - ph - 1, pw, ph},
+                                      ph / 2, theme.accent());
+        } else if (running) {
+            int n = std::min(static_cast<int>(item.windows.size()), 3);
+            int dot = ui_px(4), gap = ui_px(3);
+            int dot_x = cell.x + (cell.width - (n * dot + (n - 1) * gap)) / 2;
+            for (int d = 0; d < n; ++d) {
+                painter.fill_rounded_rect({dot_x + d * (dot + gap), cell.bottom() - dot - 1, dot, dot},
+                                          dot / 2, theme.text_muted());
+            }
+        }
+    }
+
+    // System Tray separator, clock + date, Session button
+    painter.fill_rect({clock_rect_.x - ui_px(6), ui_px(10), 1, std::max(4, height() - ui_px(20))},
+                      theme.surface_border());
+
+    if (height() >= ui_px(44)) {
+        int half = clock_rect_.height / 2;
+        painter.draw_text({clock_rect_.x, clock_rect_.y, clock_rect_.width, half + ui_px(1)},
+                          clock_time_, theme.default_font().with_weight(FontWeight::Bold),
+                          theme.text_primary(), TextAlignment::Center, VerticalAlignment::Center);
+        painter.draw_text({clock_rect_.x, clock_rect_.y + half - ui_px(1), clock_rect_.width, half + ui_px(1)},
+                          clock_date_, theme.caption_font(), theme.text_secondary(),
+                          TextAlignment::Center, VerticalAlignment::Center);
+    } else {
+        painter.draw_text(clock_rect_, clock_date_ + " " + clock_time_, theme.caption_font(),
+                          theme.text_primary(), TextAlignment::Center, VerticalAlignment::Center);
+    }
+
+    {
+        Color bg = session_active_ ? theme.accent().with_opacity(0.18f)
+                                   : (hovered_session_ ? theme.surface_active() : theme.control_bg());
+        painter.fill_rounded_rect(session_rect_, theme.corner_radius_button(), bg);
+        painter.draw_rounded_rect(session_rect_, theme.corner_radius_button(),
+                                  session_active_ ? theme.accent() : theme.control_border(), 1);
+        painter.draw_text(session_rect_, "Session", theme.caption_font().with_weight(FontWeight::Bold),
+                          theme.text_primary(), TextAlignment::Center, VerticalAlignment::Center);
+    }
+}
+
+void PanelWindow::on_mouse_move(MouseEvent &event) {
+    bool next_start = start_rect_.contains(event.pos());
+    bool next_sess = session_rect_.contains(event.pos());
+    int next_item = -1;
+    for (size_t k = 0; k < item_rects_.size(); ++k) {
+        if (item_rects_[k].contains(event.pos())) {
+            next_item = first_ + static_cast<int>(k);
+            break;
+        }
+    }
+    if (next_start == hovered_start_ && next_sess == hovered_session_ && next_item == hovered_item_) return;
+    hovered_start_ = next_start;
+    hovered_session_ = next_sess;
+    hovered_item_ = next_item;
+    update();
+}
+
+void PanelWindow::on_mouse_leave(MouseEvent &) {
+    if (!hovered_start_ && !hovered_session_ && hovered_item_ == -1) return;
+    hovered_start_ = false;
+    hovered_session_ = false;
+    hovered_item_ = -1;
+    update();
+}
+
+void PanelWindow::on_mouse_wheel(MouseEvent &event) {
+    int visible = static_cast<int>(item_rects_.size());
+    if (visible <= 0) return;
+    first_ = std::clamp(first_ + event.wheel(), 0, std::max(0, static_cast<int>(items_.size()) - visible));
+    update_layout();
+    update();
+}
+
+void PanelWindow::on_mouse_down(MouseEvent &event) {
+    if (event.button() == MouseButton::Left) {
+        if (start_rect_.contains(event.pos())) {
+            if (on_launcher) on_launcher();
+            return;
+        }
+        if (session_rect_.contains(event.pos()) || clock_rect_.contains(event.pos())) {
+            if (on_session) on_session();
+            return;
+        }
+    }
+
+    int index = -1;
+    for (size_t k = 0; k < item_rects_.size(); ++k) {
+        if (item_rects_[k].contains(event.pos())) {
+            index = first_ + static_cast<int>(k);
+            break;
+        }
+    }
+    if (index < 0 || static_cast<size_t>(index) >= items_.size()) return;
+
+    const auto &item = items_[index];
+    const auto *app = XdgRegistry::find_by_id(apps_, item.id);
+    if (event.button() == MouseButton::Right && app && on_pin) {
+        on_pin(app->id, !item.pinned);
+        return;
+    }
+    if (event.button() != MouseButton::Left) return;
+
+    if (item.windows.empty()) {
+        if (app && on_launch) on_launch(*app);
+    } else {
+        const auto *focused = wm_.focused_client();
+        auto active = std::find(item.windows.begin(), item.windows.end(), focused ? focused->client : 0);
+        if (item.windows.size() == 1 && active != item.windows.end()) {
+            wm_.minimize_window(const_cast<ClientWindow *>(focused));
+            return;
+        }
+        auto next = active == item.windows.end() || std::next(active) == item.windows.end()
+                    ? item.windows.front() : *std::next(active);
+        for (const auto &client : wm_.clients()) {
+            if (client->client == next) { wm_.activate_window(client.get()); break; }
+        }
+    }
+}
+
+LauncherWindow::LauncherWindow(const std::vector<XdgApp> &apps)
+    : Window({480, 520}, "Applications"), apps_(apps),
+      search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
+    set_override_redirect(true);
+    set_visible(false);
+    add_child(search_);
+    add_child(list_);
+    search_->set_placeholder("Search applications");
+    search_->on_text_changed.connect([this](const std::string &) { filter(); });
+    search_->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
+    list_->on_selected.connect([this](int) { update(); });
+    list_->on_activated.connect([this](int index) { launch(index); });
+}
+
+static std::string lower(std::string text) {
+    for (char &c : text) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+void LauncherWindow::filter() {
+    auto query = lower(search_->text());
+    std::vector<ListEntry> entries;
+    visible_apps_.clear();
+    for (size_t i = 0; i < apps_.size(); ++i) {
+        const auto &app = apps_[i];
+        auto text = lower(app.name + " " + app.generic_name + " " + app.categories + " " + app.id);
+        if (!query.empty() && text.find(query) == std::string::npos) continue;
+        entries.push_back({app.name, app.generic_name, app.icon.empty() ? app.id : app.icon});
+        visible_apps_.push_back(i);
+    }
+    list_->set_entries(std::move(entries));
+    update();
+}
+
+void LauncherWindow::launch(int index) {
+    if (index < 0 || static_cast<size_t>(index) >= visible_apps_.size()) return;
+    const auto &app = apps_[visible_apps_[index]];
+    dismiss();
+    if (on_launch) on_launch(app);
+}
+
+void LauncherWindow::open(Rect area, int anchor_center_x) {
+    int w = std::min(area.width - ui_px(16), ui_px(466));
+    int h = std::min(area.height - ui_px(16), ui_px(475));
+    if (w <= 0 || h <= 0) return;
+    resize({w, h});
+    int x = anchor_center_x >= 0
+                ? std::clamp(anchor_center_x - w / 2, area.x + ui_px(12), area.right() - w - ui_px(12))
+                : area.x + ui_px(12);
+    int y = std::max(area.y + ui_px(8), area.bottom() - h - ui_px(2));
+    set_position({x, y});
+    shape_popup_window(*this, current_theme().corner_radius_card());
+    search_->set_text({});
+    filter();
+    show();
+    search_->set_focus();
+    focus_popup(*this);
+}
+
+void LauncherWindow::dismiss() { if (is_visible()) hide(); }
+
+void LauncherWindow::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    int pad = ui_px(14), row = ThemeManager::instance().control_height();
+    search_->set_bounds({pad, pad + ui_px(29), width() - 2 * pad, row});
+    list_->set_bounds({pad, pad * 2 + ui_px(29) + row,
+                       width() - 2 * pad, height() - pad * 3 - ui_px(29) - row});
+}
+
+void LauncherWindow::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    int r = theme.corner_radius_card();
+    Rect area{0, 0, width(), height()};
+    painter.fill_rect(area, theme.control_border());
+    painter.fill_rounded_rect(area, r, theme.surface());
+    painter.draw_rounded_rect(area, r, theme.control_border(), 1);
+    painter.draw_text({ui_px(14), ui_px(10), width() - ui_px(28), ui_px(25)}, "Applications",
+                      theme.title_font(), theme.text_primary());
+    list_->set_visible(!visible_apps_.empty());
+    if (visible_apps_.empty()) {
+        painter.draw_text(list_->bounds(), "No applications match your search", theme.default_font(),
+                          theme.text_secondary(), TextAlignment::Center);
+    }
+}
+
+void LauncherWindow::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) dismiss();
+    else if (event.keysym() == XK_Down) list_->move_selection(1);
+    else if (event.keysym() == XK_Up) list_->move_selection(-1);
+}
+
+SessionMenu::SessionMenu() : Window({200, 125}, "Session"),
+    choices_(std::make_shared<ListBox>()) {
+    set_override_redirect(true);
+    set_visible(false);
+    add_child(choices_);
+    choices_->set_entries({{"Settings", {}, "szpontsettings"}, {"Log out", {}, {}}});
+    choices_->on_activated.connect([this](int index) {
+        dismiss();
+        if (index == 0 && on_settings) on_settings();
+        if (index == 1 && on_logout) on_logout();
+    });
+}
+
+void SessionMenu::open(Rect area, int right_x) {
+    int w = std::min(ui_px(213), area.width);
+    int h = ui_px(110);
+    resize({w, h});
+    int rx = right_x >= 0 ? right_x : (area.right() - ui_px(12));
+    int x = std::clamp(rx - w, area.x + ui_px(12), area.right() - w - ui_px(12));
+    int y = std::max(area.y + ui_px(8), area.bottom() - h - ui_px(2));
+    set_position({x, y});
+    shape_popup_window(*this, current_theme().corner_radius_card());
+    choices_->set_selected(0);
+    show();
+    choices_->set_focus();
+    focus_popup(*this);
+}
+
+void SessionMenu::dismiss() { if (is_visible()) hide(); }
+
+void SessionMenu::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    choices_->set_bounds({ui_px(8), ui_px(8), width() - ui_px(16), height() - ui_px(16)});
+}
+
+void SessionMenu::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    int r = theme.corner_radius_card();
+    Rect area{0, 0, width(), height()};
+    painter.fill_rect(area, theme.control_border());
+    painter.fill_rounded_rect(area, r, theme.surface());
+    painter.draw_rounded_rect(area, r, theme.control_border(), 1);
+}
+
+void SessionMenu::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) dismiss();
+}
+
+} // namespace SzpontDesktop

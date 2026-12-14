@@ -31,6 +31,7 @@ public:
 
     std::shared_ptr<FontFaceHandle> get_face(const Font &font);
     FontMetrics get_metrics(const Font &font);
+    uint32_t glyph_index(const Font &font, uint32_t codepoint);
 
     void add_font_path(const std::string &path);
 

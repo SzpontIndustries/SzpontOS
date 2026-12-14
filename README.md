@@ -29,19 +29,13 @@
 
 SzpontOS łączy potęgę nowoczesnego jądra monolitycznego napisanego w standardzie **C17** i asemblerze x86_64 z kompletnym, graficznym środowiskiem użytkownika X11, akceleracją 3D oraz bogatym ekosystemem narzędzi:
 
-### 1. Środowisko Graficzne X11 & Szpont Experience
-- **Autorski Menedżer Okien i Środowisko (Szpont Experience):** Superlekkie, wysoce przenośne i responsywne środowisko graficzne (reparenting window manager) napisane od podstaw w C z bezpośrednim wykorzystaniem Xlib:
-  - **Minimalny narzut i bezkompromisowa wydajność:** Całkowicie niezależne od ciężkich toolkitów (GTK, Qt) – zużywa znikome zasoby pamięci RAM i cykli procesora, uruchamiając się błyskawicznie na dowolnym systemie z serwerem X11.
-  - **Pełna przenośność:** Czysty kod w standardowym C17 i Xlib/XShape bez zbędnych zależności zewnętrznych – łatwy do skompilowania i uruchomienia na różnych systemach operacyjnych i architekturach.
-  - **Zaokrąglone rogi okien** realizowane sprzętowo za pomocą rozszerzenia **XShape**.
-  - **Szklany TopBar** (pasek górny) z zegarem RTC i panelem statusu.
-  - **Dynamiczny Taskbar** (pasek zadań) z aktywnymi ikonami, podglądem procesów i minimalizacją/przywracaniem okien.
-  - **Kontrolki okna w stylu Traffic Light** (zamknij, zminimalizuj, zmaksymalizuj) z płynną obsługą zdarzeń kursora.
-  - Generowany algorytmicznie **gradient tła pulpitu**.
-  - Płynne przesuwanie i zmiana rozmiarów okien (*drag & resize*).
-- **Oficjalny X.Org Server (X11):** Natywny port serwera `Xorg` działający w oparciu o sterownik DRM/KMS modesetting oraz pełne mapowanie układów klawiatury **XKB** (`xkeyboard-config`).
-- **Natywny Terminal X11 (SzponTerm):** Dedykowany, lekki emulator terminala z pełną obsługą pseudoterminali PTY (`/dev/ptmx`, `/dev/pts/*`), sekwencji ucieczki ANSI, palety 256 kolorów i bufora przewijania.
-- **Wizualne Narzędzia GUI:** `szpontlogin` (stylowy ekran logowania i wyboru sesji), `szpontdetected` oraz starter grafiki `startx`.
+### 1. Środowisko graficzne X11 i Szpont Experience
+
+- **Ekran logowania** wyświetla konta systemowe i pozwala przełączyć się między jasnym i ciemnym motywem przed zalogowaniem. Po zamknięciu sesji pulpit wraca do logowania.
+- **Pulpit** ma panel z zegarem, wyszukiwarkę aplikacji, dock oraz reparenting window manager X11. Klawisz `Super` otwiera aplikacje, `Super+←/→` przyciąga okno do boku, `Alt+Tab` przełącza między ostatnio używanymi oknami, a `Alt+F4` zamyka okno. Przeciągnięcie okna do górnej krawędzi je maksymalizuje. Prawy przycisk na ikonie docka zmienia stan przypięcia.
+- **Aplikacje** obejmują Ustawienia, Edytor tekstu UTF-8, Kalkulator, menedżer plików Szponter, przeglądarkę obrazów, monitor systemu oraz terminal SzponTerm z PTY i obsługą kolorów ANSI.
+- **SzpontUI** udostępnia jasny i ciemny motyw oraz skalowanie 100%, 125%, 150% i 200%. Własny motyw można zainstalować jako plik `~/.local/share/szpontui/themes/nazwa.ini` lub odpowiednik w `$XDG_DATA_HOME`. Skopiuj jeden z [motywów systemowych](userland/skeleton/usr/share/szpontui/themes), zmień nazwę, kolory, typografię i metryki, a następnie wybierz go w Ustawieniach. Nazwa pliku jest identyfikatorem motywu. Sekcje `Theme`, `Colors`, `Typography` i `Metrics` stanowią format w wersji 1.
+- Ustawienia wyglądu są zapisywane w `~/.config/szpontos/appearance.conf` lub odpowiedniku w `$XDG_CONFIG_HOME`. W systemie uruchomionym z ISO zmiany pozostają dostępne do restartu. Zachowanie ich po restarcie wymaga zapisywalnego, trwałego katalogu domowego.
 
 ### 2. Podsystem DRM/KMS, Mesa 3D & Akceleracja OpenGL
 - **Natywne Sterowniki Jądra DRM:** Węzeł główny `/dev/dri/card0` oraz render nodes `/dev/dri/renderD128` z obsługą dumb bufferów, mapowania mmap i autoryzacji PID.

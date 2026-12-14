@@ -59,7 +59,13 @@ static ssize_t socket_vfs_read(vfs_node_t *node, off_t offset, size_t size, void
             if (sock->state == SS_CLOSED || !sock->peer || sock->peer->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
-            thread_sleep(1);
+            wait_node_t wn;
+            wait_queue_prepare(&sock->rx_wq, &wn, NULL);
+            if (sock->rx_len > 0 || sock->state == SS_CLOSED || !sock->peer || sock->peer->state == SS_CLOSED) {
+                wait_queue_cancel(&sock->rx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&sock->rx_wq, &wn, 20, true);
         }
     } else if (sock->type == SOCK_DGRAM || sock->type == SOCK_RAW) {
         if (is_nonblock && sock->dgram_count == 0) {
@@ -72,8 +78,14 @@ static ssize_t socket_vfs_read(vfs_node_t *node, off_t offset, size_t size, void
             if (sock->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
+            wait_node_t wn;
+            wait_queue_prepare(&sock->rx_wq, &wn, NULL);
             netif_poll_all();
-            thread_sleep(1);
+            if (sock->dgram_count > 0 || sock->state == SS_CLOSED) {
+                wait_queue_cancel(&sock->rx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&sock->rx_wq, &wn, 2, true);
         }
     } else {
         if (is_nonblock && sock->rx_len == 0) {
@@ -86,8 +98,14 @@ static ssize_t socket_vfs_read(vfs_node_t *node, off_t offset, size_t size, void
             if (sock->state == SS_CLOSED || (sock->type == SOCK_STREAM && (sock->tcp_state == TCP_STATE_CLOSE_WAIT || sock->tcp_state == TCP_STATE_CLOSED))) {
                 return 0; /* EOF */
             }
+            wait_node_t wn;
+            wait_queue_prepare(&sock->rx_wq, &wn, NULL);
             netif_poll_all();
-            thread_sleep(1);
+            if (sock->rx_len > 0 || sock->state == SS_CLOSED || (sock->type == SOCK_STREAM && (sock->tcp_state == TCP_STATE_CLOSE_WAIT || sock->tcp_state == TCP_STATE_CLOSED))) {
+                wait_queue_cancel(&sock->rx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&sock->rx_wq, &wn, 2, true);
         }
     }
 
@@ -130,6 +148,12 @@ static ssize_t socket_vfs_read(vfs_node_t *node, off_t offset, size_t size, void
     }
     sock->rx_len -= to_read;
     spinlock_release(&sock->lock);
+
+    if (to_read > 0 && sock->domain == AF_UNIX) {
+        wait_queue_wake_all(&sock->tx_wq);
+        if (sock->peer)
+            vfs_poll_wake(sock->peer->vfs_node);
+    }
     return (ssize_t)to_read;
 }
 
@@ -168,7 +192,13 @@ static ssize_t socket_vfs_write(vfs_node_t *node, off_t offset, size_t size, con
         while (peer->rx_len >= SOCK_RX_BUF_SIZE) {
             if (peer->state == SS_CLOSED)
                 return -1;
-            thread_sleep(1);
+            wait_node_t wn;
+            wait_queue_prepare(&peer->tx_wq, &wn, NULL);
+            if (peer->rx_len < SOCK_RX_BUF_SIZE || peer->state == SS_CLOSED) {
+                wait_queue_cancel(&peer->tx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&peer->tx_wq, &wn, 20, true);
         }
 
         spinlock_acquire(&peer->lock);
@@ -180,6 +210,10 @@ static ssize_t socket_vfs_write(vfs_node_t *node, off_t offset, size_t size, con
             peer->rx_len++;
         }
         spinlock_release(&peer->lock);
+        if (written > 0) {
+            wait_queue_wake_all(&peer->rx_wq);
+            vfs_poll_wake(peer->vfs_node);
+        }
         if (written == 0 && is_nonblock) {
             return -11; /* -EAGAIN */
         }
@@ -252,6 +286,9 @@ static socket_t *socket_create_unlocked(int domain, int type, int protocol) {
     sock->state = SS_UNCONNECTED;
     sock->tcp_state = TCP_STATE_CLOSED;
     sock->lock = SPINLOCK_INIT;
+    wait_queue_init(&sock->rx_wq);
+    wait_queue_init(&sock->tx_wq);
+    wait_queue_init(&sock->accept_wq);
 
     /* Initialize default socket options */
     sock->so_rcvbuf = SOCK_RX_BUF_SIZE;
@@ -289,10 +326,20 @@ void socket_destroy(socket_t *sock) {
         sock->tcp_state = TCP_STATE_FIN_WAIT_1;
     }
 
+    sock->state = SS_CLOSED;
+    wait_queue_wake_all(&sock->rx_wq);
+    wait_queue_wake_all(&sock->tx_wq);
+    wait_queue_wake_all(&sock->accept_wq);
+    vfs_poll_wake(sock->vfs_node);
+
     if (sock->domain == AF_UNIX && sock->peer) {
-        sock->peer->state = SS_CLOSED;
-        sock->peer->peer = NULL;
+        socket_t *peer = sock->peer;
+        peer->state = SS_CLOSED;
+        peer->peer = NULL;
         sock->peer = NULL;
+        wait_queue_wake_all(&peer->rx_wq);
+        wait_queue_wake_all(&peer->tx_wq);
+        vfs_poll_wake(peer->vfs_node);
     }
 
     spinlock_acquire(&g_socket_list_lock);
@@ -431,6 +478,11 @@ int socket_enqueue_data(socket_t *sock, const void *data, size_t len, uint32_t f
     }
     spinlock_release(&sock->lock);
 
+    if (written > 0) {
+        wait_queue_wake_all(&sock->rx_wq);
+        vfs_poll_wake(sock->vfs_node);
+    }
+
     return (int)written;
 }
 
@@ -565,9 +617,18 @@ int sys_accept(int fd, struct sockaddr *addr, uint32_t *addrlen) {
             return -11; /* -EAGAIN / -EWOULDBLOCK */
         }
 
-        if (sock->domain != AF_UNIX)
+        wait_node_t wn;
+        wait_queue_prepare(&sock->accept_wq, &wn, NULL);
+        if (sock->accept_count > 0 || sock->state != SS_LISTENING) {
+            wait_queue_cancel(&sock->accept_wq, &wn);
+            continue;
+        }
+        if (sock->domain != AF_UNIX) {
             netif_poll_all();
-        thread_sleep(5);
+            wait_queue_commit_timeout(&sock->accept_wq, &wn, 5, true);
+        } else {
+            wait_queue_commit_timeout(&sock->accept_wq, &wn, 20, true);
+        }
     }
 
     if (!child) {
@@ -715,6 +776,9 @@ int sys_connect(int fd, const struct sockaddr *addr, uint32_t addrlen) {
                 }
                 spinlock_release(&listener->lock);
 
+                wait_queue_wake_all(&listener->accept_wq);
+                vfs_poll_wake(listener->vfs_node);
+
                 spinlock_release(&g_socket_list_lock);
                 klog_info("NET: AF_UNIX connect successful! Enqueued child into listening socket");
                 return 0;
@@ -758,7 +822,13 @@ ssize_t sys_sendto(int fd, const void *buf, size_t len, int flags, const struct 
         while (peer->rx_len >= SOCK_RX_BUF_SIZE) {
             if (peer->state == SS_CLOSED)
                 return -1;
-            thread_sleep(1);
+            wait_node_t wn;
+            wait_queue_prepare(&peer->tx_wq, &wn, NULL);
+            if (peer->rx_len < SOCK_RX_BUF_SIZE || peer->state == SS_CLOSED) {
+                wait_queue_cancel(&peer->tx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&peer->tx_wq, &wn, 20, true);
         }
 
         spinlock_acquire(&peer->lock);
@@ -770,6 +840,10 @@ ssize_t sys_sendto(int fd, const void *buf, size_t len, int flags, const struct 
             peer->rx_len++;
         }
         spinlock_release(&peer->lock);
+        if (written > 0) {
+            wait_queue_wake_all(&peer->rx_wq);
+            vfs_poll_wake(peer->vfs_node);
+        }
         if (written == 0 && is_nonblock) {
             return -11; /* -EAGAIN */
         }
@@ -884,7 +958,13 @@ ssize_t sys_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
             if (sock->state == SS_CLOSED || !sock->peer || sock->peer->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
-            thread_sleep(1);
+            wait_node_t wn;
+            wait_queue_prepare(&sock->rx_wq, &wn, NULL);
+            if (sock->rx_len > 0 || sock->state == SS_CLOSED || !sock->peer || sock->peer->state == SS_CLOSED) {
+                wait_queue_cancel(&sock->rx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&sock->rx_wq, &wn, 20, true);
         }
     } else if (sock->type == SOCK_DGRAM || sock->type == SOCK_RAW) {
         if (is_nonblock && sock->dgram_count == 0) {
@@ -897,8 +977,14 @@ ssize_t sys_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
             if (sock->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
+            wait_node_t wn;
+            wait_queue_prepare(&sock->rx_wq, &wn, NULL);
             netif_poll_all();
-            thread_sleep(1);
+            if (sock->dgram_count > 0 || sock->state == SS_CLOSED) {
+                wait_queue_cancel(&sock->rx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&sock->rx_wq, &wn, 2, true);
         }
     } else {
         if (is_nonblock && sock->rx_len == 0) {
@@ -911,8 +997,14 @@ ssize_t sys_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
             if (sock->state == SS_CLOSED || (sock->type == SOCK_STREAM && (sock->tcp_state == TCP_STATE_CLOSE_WAIT || sock->tcp_state == TCP_STATE_CLOSED))) {
                 return 0; /* EOF */
             }
+            wait_node_t wn;
+            wait_queue_prepare(&sock->rx_wq, &wn, NULL);
             netif_poll_all();
-            thread_sleep(1);
+            if (sock->rx_len > 0 || sock->state == SS_CLOSED || (sock->type == SOCK_STREAM && (sock->tcp_state == TCP_STATE_CLOSE_WAIT || sock->tcp_state == TCP_STATE_CLOSED))) {
+                wait_queue_cancel(&sock->rx_wq, &wn);
+                break;
+            }
+            wait_queue_commit_timeout(&sock->rx_wq, &wn, 2, true);
         }
     }
 
@@ -966,6 +1058,12 @@ ssize_t sys_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
     sock->rx_len -= to_read;
     spinlock_release(&sock->lock);
 
+    if (to_read > 0 && sock->domain == AF_UNIX) {
+        wait_queue_wake_all(&sock->tx_wq);
+        if (sock->peer)
+            vfs_poll_wake(sock->peer->vfs_node);
+    }
+
     if (src_addr && addrlen && *addrlen >= sizeof(struct sockaddr_in)) {
         struct sockaddr_in *in = (struct sockaddr_in *)src_addr;
         in->sin_family = AF_INET;
@@ -1016,8 +1114,14 @@ int sys_shutdown(int fd, int how) {
             sock->tcp_state = TCP_STATE_FIN_WAIT_1;
         }
         sock->state = SS_CLOSED;
+        wait_queue_wake_all(&sock->rx_wq);
+        wait_queue_wake_all(&sock->tx_wq);
+        vfs_poll_wake(sock->vfs_node);
         if (sock->domain == AF_UNIX && sock->peer) {
             sock->peer->state = SS_CLOSED;
+            wait_queue_wake_all(&sock->peer->rx_wq);
+            wait_queue_wake_all(&sock->peer->tx_wq);
+            vfs_poll_wake(sock->peer->vfs_node);
         }
     }
     return 0;
@@ -1595,6 +1699,10 @@ ssize_t sys_sendmsg(int fd, const struct msghdr *msg, int flags) {
                 }
             }
             spinlock_release(&sock->peer->lock);
+            if (num_fds > 0) {
+                wait_queue_wake_all(&sock->peer->rx_wq);
+                vfs_poll_wake(sock->peer->vfs_node);
+            }
         }
     }
 

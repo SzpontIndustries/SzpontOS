@@ -190,6 +190,14 @@ bool ioapic_is_active(void) {
     return g_ioapic_active;
 }
 
+uint8_t lapic_get_id(void) {
+    if (g_lapic_virt) {
+        volatile uint32_t *lapic = (volatile uint32_t *)g_lapic_virt;
+        return (uint8_t)((lapic[0x20 / 4] >> 24) & 0xFF);
+    }
+    return 0;
+}
+
 void ioapic_map_irq(uint8_t irq, uint8_t vector, uint8_t dest_apic_id, bool level_trigger, bool active_low) {
     if (g_ioapic_count == 0)
         return;
@@ -332,8 +340,9 @@ void ioapic_init(void) {
      * NOTE: IRQ 0 (Timer) is NOT routed here — the system tick is owned by
      * lapic_timer_init() (LAPIC timer, TSC-calibrated) with the legacy PIT
      * as fallback on machines without a Local APIC. */
-    ioapic_map_irq(1, 0x21, 0, false, false);
-    ioapic_map_irq(12, 0x2C, 0, false, false);
+    uint8_t bsp_apic_id = (uint8_t)lapic_get_id();
+    ioapic_map_irq(1, 0x21, bsp_apic_id, false, false);
+    ioapic_map_irq(12, 0x2C, bsp_apic_id, false, false);
 
 
     /* Mask all 16 IRQs on legacy 8259 PIC to prevent interrupt storms */

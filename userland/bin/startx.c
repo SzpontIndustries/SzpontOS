@@ -135,10 +135,12 @@ int main(int argc, char *argv[]) {
     mkdir("/var", 0755);
     mkdir("/var/log", 0755);
 
-    /* Clean up stale socket if server not alive */
-    if (!is_socket_ready(g_sock_path)) {
-        unlink(g_sock_path);
+    /* Do not attach a second login manager to an existing display. */
+    if (is_socket_ready(g_sock_path)) {
+        fprintf(stderr, "[startx] An X11 server is already running on %s.\n", display);
+        return 1;
     }
+    unlink(g_sock_path);
 
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
@@ -167,11 +169,20 @@ int main(int argc, char *argv[]) {
         int hardware_accel = 0;
         if (ioctl(drm_fd, 0xc0406400, &ver) == 0) {
             if (strcmp(name_buf, "i915") == 0) {
-                hardware_accel = 1;
-                setenv("CROCUS_GEN8", "1", 1);
-                setenv("MESA_LOADER_DRIVER_OVERRIDE", "crocus", 1);
-                printf(COLOR_GREEN "[startx] Detected Intel GPU ('%s') -> 3D hardware acceleration enabled (crocus)" COLOR_RESET "\n",
-                       name_buf);
+                if (getenv("XORG_GLAMOR") != NULL && strcmp(getenv("XORG_GLAMOR"), "1") == 0) {
+                    hardware_accel = 1;
+                    setenv("CROCUS_GEN8", "1", 1);
+                    setenv("MESA_LOADER_DRIVER_OVERRIDE", "crocus", 1);
+                    printf(COLOR_GREEN "[startx] Detected Intel GPU ('%s') -> glamor enabled via XORG_GLAMOR=1" COLOR_RESET "\n",
+                           name_buf);
+                } else {
+                    /* Safe linear GOP/KMS ShadowFB scanout avoids Gen9/glamor freezes on laptops */
+                    hardware_accel = 1;
+                    unsetenv("CROCUS_GEN8");
+                    unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+                    printf(COLOR_GREEN "[startx] Detected Intel GPU ('%s') -> KMS ShadowFB scanout enabled" COLOR_RESET "\n",
+                           name_buf);
+                }
             } else if (strcmp(name_buf, "virtio_gpu") == 0) {
                 /* Check if host actually supports Virgl 3D hardware acceleration */
                 struct {
@@ -212,7 +223,7 @@ int main(int argc, char *argv[]) {
                 } else if (access("/etc/X11/xorg-sw.conf", R_OK) == 0) {
                     config_path = "/etc/X11/xorg-sw.conf";
                 }
-                printf(COLOR_GREEN "[startx] Using hardware acceleration Xorg config: %s (glamor + DRI3)" COLOR_RESET "\n", config_path);
+                printf(COLOR_GREEN "[startx] Using DRM/KMS Xorg config: %s" COLOR_RESET "\n", config_path);
             } else {
                 if (access("/etc/X11/xorg-sw.conf", R_OK) == 0) {
                     config_path = "/etc/X11/xorg-sw.conf";

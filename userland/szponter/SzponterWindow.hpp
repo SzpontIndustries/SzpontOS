@@ -2,85 +2,88 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include <string>
-#include <vector>
 #include <sys/types.h>
+#include <vector>
 
 namespace Szponter {
 
-enum class FileType {
-    Directory,
-    Image,
-    DesktopApp,
-    Text,
-    Executable,
-    Other
-};
+enum class FileType { Directory, Image, DesktopApp, Text, Executable, Other };
 
 struct FileItem {
     std::string name;
     std::string full_path;
     FileType type{FileType::Other};
-    size_t size{0};
     mode_t mode{0};
-    bool is_dir{false};
-};
-
-struct SidebarItem {
-    std::string title;
-    std::string path;
-    std::string icon_char;
+    size_t size{0};
+    bool is_hidden{false};
+    bool is_symlink{false};
+    bool broken_symlink{false};
 };
 
 class SzponterWindow : public SzpontUI::Window {
 public:
-    SzponterWindow(int width = 880, int height = 560, const std::string &initial_path = "/");
-
+    SzponterWindow(int width = 880, int height = 560, const std::string &initial_path = "");
     void navigate_to(const std::string &path);
+    void focus_files() { list_->set_focus(); }
 
 protected:
+    void on_resize(SzpontUI::ResizeEvent &event) override;
     void on_paint(SzpontUI::Painter &painter) override;
-    void on_mouse_down(SzpontUI::MouseEvent &event) override;
-    void on_mouse_move(SzpontUI::MouseEvent &event) override;
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
 private:
+    struct PlaceItem {
+        std::string label;
+        std::string path;
+        std::string icon;
+    };
+
+    void setup_xdg_places();
+    bool load_directory(const std::string &path, bool preserve_search = false);
+    void update_filter(const std::string &select_name = {});
+    void open_item(const FileItem &item);
+    void open_terminal();
+    void toggle_hidden();
+    void toggle_new_folder(bool show);
+    void create_folder();
+    void prompt_delete_selected();
+    void layout_controls();
+    void go_up();
+    void visit(int direction);
+    void navigation_state();
+    std::string expand_user_path(const std::string &raw) const;
+
+    std::string home_dir_;
     std::string current_path_;
+    std::string error_;
     std::vector<std::string> history_;
     int history_index_{-1};
+    std::vector<PlaceItem> shortcuts_;
+    std::vector<FileItem> files_;
+    std::vector<size_t> visible_;
+    size_t hidden_count_{0};
 
-    std::vector<SidebarItem> sidebar_items_;
-    int selected_sidebar_{-1};
-    int hovered_sidebar_{-1};
-
-    std::vector<FileItem> all_items_;
-    std::vector<FileItem> filtered_items_;
-    int selected_item_{-1};
-    int hovered_item_{-1};
-    int scroll_offset_{0};
-    bool list_mode_{false}; // false = Grid, true = List
-    std::string search_query_;
-
-    uint64_t last_click_time_{0};
-    int last_click_index_{-1};
-
-    // UI Regions
-    SzpontUI::Rect sidebar_rect_;
-    SzpontUI::Rect toolbar_rect_;
-    SzpontUI::Rect content_rect_;
-    SzpontUI::Rect statusbar_rect_;
-
-    SzpontUI::Rect btn_back_rect_;
-    SzpontUI::Rect btn_fwd_rect_;
-    SzpontUI::Rect btn_up_rect_;
-    SzpontUI::Rect btn_refresh_rect_;
-    SzpontUI::Rect btn_mode_rect_;
-    SzpontUI::Rect search_box_rect_;
-
-    void load_directory(const std::string &path);
-    void update_filter();
-    void open_item(const FileItem &item);
-    FileType detect_file_type(const std::string &name, mode_t mode);
-    std::string format_size(size_t bytes) const;
+    std::shared_ptr<SzpontUI::ListBox> places_{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<SzpontUI::ListBox> list_{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<SzpontUI::TextBox> path_{std::make_shared<SzpontUI::TextBox>()};
+    std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
+    std::shared_ptr<SzpontUI::TextBox> new_folder_name_{std::make_shared<SzpontUI::TextBox>()};
+    std::shared_ptr<SzpontUI::Button> back_{std::make_shared<SzpontUI::Button>("Back")};
+    std::shared_ptr<SzpontUI::Button> forward_{std::make_shared<SzpontUI::Button>("Next")};
+    std::shared_ptr<SzpontUI::Button> up_{std::make_shared<SzpontUI::Button>("Up")};
+    std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home")};
+    std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
+    std::shared_ptr<SzpontUI::Button> new_folder_btn_{std::make_shared<SzpontUI::Button>("New folder")};
+    std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal")};
+    std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden")};
+    std::shared_ptr<SzpontUI::Button> mode_{std::make_shared<SzpontUI::Button>("List view")};
+    std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
+    std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};
+    std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
+    SzpontUI::Rect status_;
+    bool grid_{true};
+    bool show_hidden_{false};
+    bool creating_folder_{false};
 };
 
 } // namespace Szponter

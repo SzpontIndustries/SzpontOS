@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Calculator
+GenericName=Calculator
+Comment=Calculate and copy results
+Exec=/usr/bin/szpontcalc
+Icon=accessories-calculator
+Categories=Utility;Calculator;
+StartupWMClass=szpontcalc
+Terminal=false

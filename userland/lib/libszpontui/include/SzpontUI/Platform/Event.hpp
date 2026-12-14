@@ -54,19 +54,21 @@ private:
 
 class MouseEvent : public Event {
 public:
-    MouseEvent(EventType type, Point pos, MouseButton button = MouseButton::None, KeyModifiers mods = {})
-        : Event(type), pos_(pos), button_(button), modifiers_(mods) {}
+    MouseEvent(EventType type, Point pos, MouseButton button = MouseButton::None, KeyModifiers mods = {}, int wheel = 0)
+        : Event(type), pos_(pos), button_(button), modifiers_(mods), wheel_(wheel) {}
 
     Point pos() const { return pos_; }
     int x() const { return pos_.x; }
     int y() const { return pos_.y; }
     MouseButton button() const { return button_; }
+    int wheel() const { return wheel_; }
     KeyModifiers modifiers() const { return modifiers_; }
 
 private:
     Point pos_{0, 0};
     MouseButton button_{MouseButton::None};
     KeyModifiers modifiers_{};
+    int wheel_{0};
 };
 
 class KeyEvent : public Event {

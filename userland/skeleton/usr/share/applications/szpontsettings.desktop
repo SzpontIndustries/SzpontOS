@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+GenericName=System Settings
+Comment=Change the look and layout of Szpont Experience
+Exec=/usr/bin/szpontsettings
+Icon=preferences-system
+Categories=Settings;System;
+StartupWMClass=szpontsettings
+Terminal=false

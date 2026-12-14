@@ -37,8 +37,7 @@ public:
 
 protected:
     void on_paint(SzpontUI::Painter &painter) override;
-    void on_mouse_down(SzpontUI::MouseEvent &event) override;
-    void on_mouse_move(SzpontUI::MouseEvent &event) override;
+    void on_resize(SzpontUI::ResizeEvent &event) override;
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
 private:
@@ -50,25 +49,14 @@ private:
     uint64_t prev_cpu_work_{0};
     uint64_t prev_cpu_total_{0};
 
-    int selected_idx_{-1};
-    int hovered_idx_{-1};
-    int scroll_offset_{0};
-    std::string search_query_;
-
-    // UI Layout Rectangles
-    SzpontUI::Rect dashboard_rect_;
-    SzpontUI::Rect table_header_rect_;
-    SzpontUI::Rect table_rect_;
-    SzpontUI::Rect action_bar_rect_;
-
-    SzpontUI::Rect card_cpu_rect_;
-    SzpontUI::Rect card_mem_rect_;
-    SzpontUI::Rect card_sys_rect_;
-
-    SzpontUI::Rect btn_kill_rect_;
-    SzpontUI::Rect btn_refresh_rect_;
-    SzpontUI::Rect search_rect_;
-
+    pid_t selected_pid_{0};
+    std::shared_ptr<SzpontUI::ListBox> processes_{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
+    std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
+    std::shared_ptr<SzpontUI::Button> terminate_{std::make_shared<SzpontUI::Button>("End task")};
+    std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
+    std::string status_;
+    SzpontUI::Rect dashboard_, status_rect_;
     void read_system_stats();
     void scan_processes();
     void update_filter();

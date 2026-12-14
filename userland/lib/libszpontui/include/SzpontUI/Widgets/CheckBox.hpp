@@ -22,6 +22,7 @@ public:
 protected:
     void on_paint(Painter &painter) override;
     void on_mouse_down(MouseEvent &event) override;
+    void on_key_down(KeyEvent &event) override;
 
 private:
     std::string text_;

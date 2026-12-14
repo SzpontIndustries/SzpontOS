@@ -14,6 +14,7 @@ OBJS := $(patsubst src/%.cpp, $(BUILD_DIR)/userland/libszpontui/%.o, $(SRCS))
 
 CXXFLAGS_SZPONTUI := $(USER_CXXFLAGS) \
 	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
+	-isystem $(ROOT_DIR)/third_party/stb \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
 	-isystem $(SYSROOT_DIR)/usr/include/pixman-1 \
@@ -55,4 +56,4 @@ $(A_TARGET): $(OBJS) | $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib
 clean:
 	@rm -rf $(BUILD_DIR)/userland/libszpontui
 
--include $(wildcard $(BUILD_DIR)/userland/libszpontui/**/*.d)
+-include $(OBJS:.o=.d)

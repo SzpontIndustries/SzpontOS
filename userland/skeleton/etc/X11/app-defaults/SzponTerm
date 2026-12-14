@@ -1,16 +1,16 @@
 ! SzpontOS SzponTerm Application Defaults
 ! (C) Copyright by Szpont Industries. All rights reserved.
 
-*background: #000000
-*foreground: #f8fafc
-*cursorColor: #38bdf8
+*background: #0A1114
+*foreground: #ECF7F5
+*cursorColor: #2DD4BF
 *reverseVideo: false
 *openIm: false
 *retryInputMethod: 0
 
-*VT100*background: #000000
-*VT100*foreground: #f8fafc
-*VT100*cursorColor: #38bdf8
+*VT100*background: #0A1114
+*VT100*foreground: #ECF7F5
+*VT100*cursorColor: #2DD4BF
 *VT100*font: fixed
 *VT100*saveLines: 2000
 *VT100*scrollBar: false

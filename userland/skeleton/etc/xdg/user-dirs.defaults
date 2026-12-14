@@ -1,0 +1,7 @@
+# Default XDG user directories for SzpontOS
+DESKTOP=Desktop
+DOCUMENTS=Documents
+DOWNLOAD=Downloads
+MUSIC=Music
+PICTURES=Pictures
+VIDEOS=Videos

@@ -1,230 +1,194 @@
 #include "XdgApp.hpp"
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
-#include <unistd.h>
+#include <set>
 #include <signal.h>
-#include <algorithm>
-#include <cctype>
-
-extern "C" char **environ;
+#include <unistd.h>
 
 namespace SzpontDesktop {
 
-static void trim(std::string &s) {
-    size_t start = s.find_first_not_of(" \t\r\n");
-    if (start == std::string::npos) {
-        s.clear();
-        return;
-    }
-    size_t end = s.find_last_not_of(" \t\r\n");
-    s = s.substr(start, end - start + 1);
+static std::string trim(std::string text) {
+    size_t start = text.find_first_not_of(" \t\r\n");
+    if (start == std::string::npos) return {};
+    return text.substr(start, text.find_last_not_of(" \t\r\n") - start + 1);
 }
 
-std::string XdgApp::monogram() const {
-    if (id == "szponter" || id == "file-manager") return "FM";
-    if (id == "szpontview" || id == "image-viewer") return "IV";
-    if (id == "szpontmon" || id == "system-monitor") return "SM";
-    if (id == "szponterm" || id == "terminal" || id == "xterm") return ">_";
-    if (id == "fastfetch") return "FF";
-    if (id == "nano") return "ED";
-    if (id == "top") return "TP";
-    if (id == "sh") return "$_";
-
-    if (name.empty()) return "??";
-    if (name.length() == 1) return std::string(1, (char)toupper((unsigned char)name[0]));
-    char c1 = (char)toupper((unsigned char)name[0]);
-    char c2 = (char)toupper((unsigned char)name[1]);
-    return std::string{c1, c2};
+static bool enabled(const std::string &value) {
+    return value == "true" || value == "1" || value == "yes";
 }
 
-static std::string sanitize_exec(const std::string &exec_str) {
-    std::string res;
-    bool in_space = false;
-    for (size_t i = 0; i < exec_str.length(); ++i) {
-        if (exec_str[i] == '%' && i + 1 < exec_str.length() && isalpha(exec_str[i + 1])) {
-            i++; // skip field code e.g. %f, %u, %F, %U
-            continue;
-        }
-        char c = exec_str[i];
-        if (c == ' ' || c == '\t') {
-            if (!in_space && !res.empty()) {
-                res += ' ';
-                in_space = true;
+static std::string decode_value(const std::string &value) {
+    std::string result;
+    for (size_t i = 0; i < value.size(); ++i) {
+        char c = value[i];
+        if (c == '\\' && i + 1 < value.size()) {
+            switch (value[i + 1]) {
+                case '\\': ++i; break;
+                case 's': c = ' '; ++i; break;
+                case 'n': c = '\n'; ++i; break;
+                case 't': c = '\t'; ++i; break;
+                case 'r': c = '\r'; ++i; break;
+                default: break;
             }
-        } else {
-            res += c;
-            in_space = false;
         }
+        result += c;
     }
-    trim(res);
-    return res;
+    return result;
 }
 
-static XdgApp parse_desktop_file(const std::string &filepath) {
+static std::vector<std::string> arguments(const XdgApp &app) {
+    std::vector<std::string> result;
+    std::string token;
+    bool quoted = false, started = false;
+    auto finish = [&]() {
+        if (!started) return;
+        if (token == "%i") {
+            if (!app.icon.empty()) {
+                result.push_back("--icon");
+                result.push_back(app.icon);
+            }
+        } else if (token != "%f" && token != "%F" && token != "%u" && token != "%U" &&
+                   token != "%d" && token != "%D" && token != "%n" && token != "%N" &&
+                   token != "%v" && token != "%m") {
+            std::string expanded;
+            bool valid = true;
+            for (size_t i = 0; i < token.size(); ++i) {
+                if (token[i] != '%') expanded += token[i];
+                else if (i + 1 == token.size()) { valid = false; break; }
+                else switch (token[++i]) {
+                    case '%': expanded += '%'; break;
+                    case 'c': expanded += app.name; break;
+                    case 'k': expanded += app.desktop_file; break;
+                    default: valid = false; break;
+                }
+            }
+            if (valid) result.push_back(std::move(expanded));
+            else result.clear();
+            if (!valid) return;
+        }
+        token.clear();
+        started = false;
+    };
+    for (size_t i = 0; i < app.exec.size(); ++i) {
+        char c = app.exec[i];
+        if (c == '"') { quoted = !quoted; started = true; }
+        else if (c == '\\' && i + 1 < app.exec.size()) { token += app.exec[++i]; started = true; }
+        else if (!quoted && isspace(static_cast<unsigned char>(c))) {
+            finish();
+            if (started) return {};
+        } else { token += c; started = true; }
+    }
+    if (quoted) return {};
+    finish();
+    if (result.empty() || result.front().empty()) return {};
+    return result;
+}
+
+static bool executable(const std::string &name) {
+    if (name.empty()) return false;
+    if (name.find('/') != std::string::npos) return access(name.c_str(), X_OK) == 0;
+    const char *path = getenv("PATH");
+    std::string directories = path ? path : "/bin:/usr/bin";
+    size_t start = 0;
+    while (start <= directories.size()) {
+        auto end = directories.find(':', start);
+        auto dir = directories.substr(start, end - start);
+        if (!dir.empty() && access((dir + "/" + name).c_str(), X_OK) == 0) return true;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return false;
+}
+
+XdgApp XdgRegistry::load_entry(const std::string &filepath) {
     XdgApp app;
+    FILE *file = fopen(filepath.c_str(), "r");
+    if (!file) return app;
+    size_t start = filepath.find_last_of('/') + 1;
+    app.id = filepath.substr(start, filepath.size() - start - 8);
     app.desktop_file = filepath;
 
-    size_t slash = filepath.find_last_of('/');
-    std::string filename = (slash != std::string::npos) ? filepath.substr(slash + 1) : filepath;
-    if (filename.length() > 8 && filename.substr(filename.length() - 8) == ".desktop") {
-        app.id = filename.substr(0, filename.length() - 8);
-    } else {
-        app.id = filename;
-    }
-
-    FILE *f = fopen(filepath.c_str(), "r");
-    if (!f) return app;
-
-    char line[512];
-    bool in_desktop_entry = false;
-
-    while (fgets(line, sizeof(line), f)) {
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p == '#' || *p == ';' || *p == '\n' || *p == '\r' || *p == '\0') {
+    char line[2048];
+    bool in_entry = false, application = true;
+    while (fgets(line, sizeof(line), file)) {
+        auto text = trim(line);
+        if (text.empty() || text.front() == '#' || text.front() == ';') continue;
+        if (text.front() == '[') {
+            in_entry = text == "[Desktop Entry]";
             continue;
         }
-
-        if (*p == '[') {
-            in_desktop_entry = (strncmp(p, "[Desktop Entry]", 15) == 0);
-            continue;
-        }
-
-        if (!in_desktop_entry) continue;
-
-        char *eq = strchr(p, '=');
-        if (!eq) continue;
-
-        *eq = '\0';
-        std::string key = p;
-        std::string val = eq + 1;
-        trim(key);
-        trim(val);
-
-        if (key == "Name") {
-            app.name = val;
-        } else if (key == "GenericName") {
-            app.generic_name = val;
-        } else if (key == "Comment") {
-            app.comment = val;
-        } else if (key == "Exec") {
-            app.exec = sanitize_exec(val);
-        } else if (key == "Icon") {
-            app.icon = val;
-        } else if (key == "Categories") {
-            app.categories = val;
-        } else if (key == "Terminal") {
-            app.terminal = (val == "true" || val == "1" || val == "yes");
-        } else if (key == "NoDisplay") {
-            app.no_display = (val == "true" || val == "1" || val == "yes");
-        }
+        if (!in_entry) continue;
+        auto eq = text.find('=');
+        if (eq == std::string::npos) continue;
+        auto key = trim(text.substr(0, eq));
+        auto value = decode_value(trim(text.substr(eq + 1)));
+        if (key == "Name") app.name = value;
+        else if (key == "GenericName") app.generic_name = value;
+        else if (key == "Comment") app.comment = value;
+        else if (key == "Exec") app.exec = value;
+        else if (key == "Icon") app.icon = value;
+        else if (key == "Categories") app.categories = value;
+        else if (key == "StartupWMClass") app.startup_class = value;
+        else if (key == "TryExec") app.try_exec = value;
+        else if (key == "Type") application = value == "Application";
+        else if (key == "Terminal") app.terminal = enabled(value);
+        else if (key == "NoDisplay" || key == "Hidden") app.no_display |= enabled(value);
     }
-
-    fclose(f);
+    fclose(file);
+    if (!application) { app.no_display = true; app.exec.clear(); }
     return app;
 }
 
 std::vector<XdgApp> XdgRegistry::scan_applications() {
     std::vector<XdgApp> apps;
-    const char *dirs[] = {
-        "/usr/share/applications",
-        "/usr/local/share/applications"
-    };
-
-    for (const char *dir_path : dirs) {
-        DIR *d = opendir(dir_path);
-        if (!d) continue;
-
-        struct dirent *ent;
-        while ((ent = readdir(d)) != nullptr) {
-            std::string name = ent->d_name;
-            if (name.length() > 8 && name.substr(name.length() - 8) == ".desktop") {
-                std::string full_path = std::string(dir_path) + "/" + name;
-                XdgApp app = parse_desktop_file(full_path);
-                if (!app.name.empty() && !app.exec.empty() && !app.no_display) {
-                    // Check duplicates by id
-                    bool exists = false;
-                    for (const auto &existing : apps) {
-                        if (existing.id == app.id) {
-                            exists = true;
-                            break;
-                        }
-                    }
-                    if (!exists) {
-                        apps.push_back(app);
-                    }
-                }
-            }
+    std::vector<std::string> directories;
+    const char *data = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (data && *data == '/') directories.emplace_back(std::string(data) + "/applications");
+    else if (home && *home == '/') directories.emplace_back(std::string(home) + "/.local/share/applications");
+    directories.emplace_back("/usr/local/share/applications");
+    directories.emplace_back("/usr/share/applications");
+    std::set<std::string> seen;
+    for (const auto &directory : directories) {
+        DIR *dir = opendir(directory.c_str());
+        if (!dir) continue;
+        while (auto *entry = readdir(dir)) {
+            std::string name(entry->d_name);
+            if (name.size() <= 8 || name.substr(name.size() - 8) != ".desktop") continue;
+            auto app = load_entry(directory + "/" + name);
+            if (app.id.empty() || !seen.insert(app.id).second) continue;
+            if (app.no_display || app.name.empty() || arguments(app).empty() ||
+                (!app.try_exec.empty() && !executable(app.try_exec))) continue;
+            apps.push_back(std::move(app));
         }
-        closedir(d);
+        closedir(dir);
     }
-
-    // Sort alphabetically by name
-    std::sort(apps.begin(), apps.end(), [](const XdgApp &a, const XdgApp &b) {
-        return a.name < b.name;
-    });
-
+    std::sort(apps.begin(), apps.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
     return apps;
 }
 
 const XdgApp *XdgRegistry::find_by_id(const std::vector<XdgApp> &apps, const std::string &id) {
-    for (const auto &app : apps) {
-        if (app.id == id) return &app;
-    }
-    return nullptr;
+    auto item = std::find_if(apps.begin(), apps.end(), [&](const auto &app) {
+        return app.id == id || (!app.startup_class.empty() && app.startup_class == id);
+    });
+    return item == apps.end() ? nullptr : &*item;
 }
 
 pid_t XdgApp::launch(const std::string &terminal_bin) const {
-    std::string cmd = exec;
-    if (cmd.empty()) return -1;
-
-    std::vector<std::string> args;
-
-    if (terminal) {
-        args.push_back(terminal_bin);
-        args.push_back("-e");
-
-        std::string cur;
-        for (char c : cmd) {
-            if (c == ' ' || c == '\t') {
-                if (!cur.empty()) {
-                    args.push_back(cur);
-                    cur.clear();
-                }
-            } else {
-                cur += c;
-            }
-        }
-        if (!cur.empty()) args.push_back(cur);
-    } else {
-        std::string cur;
-        for (char c : cmd) {
-            if (c == ' ' || c == '\t') {
-                if (!cur.empty()) {
-                    args.push_back(cur);
-                    cur.clear();
-                }
-            } else {
-                cur += c;
-            }
-        }
-        if (!cur.empty()) args.push_back(cur);
-    }
-
+    auto args = arguments(*this);
     if (args.empty()) return -1;
-
-    // Check executable access and fallbacks
-    if (access(args[0].c_str(), X_OK) != 0) {
-        size_t slash = args[0].find_last_of('/');
-        std::string basename = (slash != std::string::npos) ? args[0].substr(slash + 1) : args[0];
-        if (access(("/usr/bin/" + basename).c_str(), X_OK) == 0) {
-            args[0] = "/usr/bin/" + basename;
-        } else if (access(("/bin/" + basename).c_str(), X_OK) == 0) {
-            args[0] = "/bin/" + basename;
-        }
+    if (terminal) {
+        args.insert(args.begin(), "-e");
+        args.insert(args.begin(), terminal_bin);
     }
+    if (!executable(args.front())) return -1;
+    std::vector<char *> argv;
+    for (auto &arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
 
     pid_t pid = fork();
     if (pid == 0) {
@@ -232,21 +196,11 @@ pid_t XdgApp::launch(const std::string &terminal_bin) const {
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
-
-        std::vector<char*> argv_ptrs;
-        for (auto &a : args) {
-            argv_ptrs.push_back(&a[0]);
-        }
-        argv_ptrs.push_back(nullptr);
-
-        execve(argv_ptrs[0], argv_ptrs.data(), ::environ);
+        signal(SIGCHLD, SIG_DFL);
+        execvp(argv.front(), argv.data());
         _exit(127);
     }
-
-    if (pid > 0) {
-        setpgid(pid, pid);
-    }
-
+    if (pid > 0) setpgid(pid, pid);
     return pid;
 }
 

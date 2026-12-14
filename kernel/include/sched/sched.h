@@ -22,6 +22,7 @@ void sched_block_current_thread(void);
 void sched_unblock_thread(thread_t *thread);
 bool sched_block_on_futex(volatile uintptr_t *uaddr_slot, uint64_t wakeup_tick, bool timed);
 void sched_block_on_waitq(volatile bool *woken_flag);
+bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms, bool has_timeout);
 
 void sched_get_cpu_ticks(uint64_t *user_ticks, uint64_t *sys_ticks, uint64_t *idle_ticks);
 

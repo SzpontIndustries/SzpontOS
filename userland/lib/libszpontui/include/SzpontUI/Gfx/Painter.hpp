@@ -56,6 +56,7 @@ public:
 
     Size measure_text(std::string_view text, const Font &font);
     void draw_shaped_run(Point pos, const struct ShapedRun &run, const Font &font, Color color);
+    void draw_glyph(Point baseline_pos, const struct GlyphBitmap &bitmap, Color color);
 
     Rect apply_transform(const Rect &r) const;
     Point apply_transform(const Point &p) const;

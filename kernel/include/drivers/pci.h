@@ -28,10 +28,17 @@
 #define PCI_INTERRUPT_LINE 0x3C
 #define PCI_INTERRUPT_PIN 0x3D
 
+/* PCI Capability & Status Offsets */
+#define PCI_CAPABILITY_LIST 0x34
+#define PCI_STATUS_CAP_LIST 0x0010
+#define PCI_CAP_ID_MSI 0x05
+#define PCI_CAP_ID_MSIX 0x11
+
 /* Command Register Bits */
 #define PCI_COMMAND_IO 0x01
 #define PCI_COMMAND_MMIO 0x02
 #define PCI_COMMAND_MASTER 0x04
+#define PCI_COMMAND_INTX_DISABLE 0x0400
 
 typedef struct pci_device {
     uint8_t bus;
@@ -44,7 +51,7 @@ typedef struct pci_device {
     uint8_t prog_if;
     uint8_t irq;
     uintptr_t bar[6];
-    uint32_t bar_size[6];
+    uint64_t bar_size[6];
     bool bar_is_io[6];
     struct pci_device *next;
 } pci_device_t;
@@ -58,6 +65,10 @@ void pci_write16(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint16
 void pci_write8(uint8_t bus, uint8_t slot, uint8_t func, uint8_t offset, uint8_t val);
 
 void pci_enable_bus_mastering(pci_device_t *dev);
+void pci_set_intx(pci_device_t *dev, bool enable);
+uint8_t pci_find_capability(pci_device_t *dev, uint8_t cap_id);
+bool pci_enable_msi(pci_device_t *dev, uint8_t vector);
+uintptr_t pci_map_bar_uc(pci_device_t *dev, int bar_idx, size_t min_size);
 pci_device_t *pci_find_device(uint16_t vendor_id, uint16_t device_id);
 pci_device_t *pci_find_class(uint8_t class_code, uint8_t subclass);
 pci_device_t *pci_get_device_list(void);

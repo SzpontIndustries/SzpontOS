@@ -102,6 +102,9 @@ int i915_ring_begin(i915_device_t *dev, int ring_id, uint32_t num_dwords) {
     if (!ring->active)
         return -1;
 
+    /* Ensure GT stays awake across C6/RC6 idle transitions on Skylake/laptop hardware */
+    i915_forcewake_get(dev);
+
     uint32_t bytes_needed = num_dwords * 4;
     ring->head = i915_read32(RING_HEAD(ring->mmio_base)) & 0x001FFFFC;
 

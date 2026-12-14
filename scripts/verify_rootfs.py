@@ -48,6 +48,13 @@ REQUIRED_BINARIES = [
     "bin/init",
     "bin/sh",
     "usr/bin/szpontdesktop",
+    "usr/bin/szpontlogin",
+    "usr/bin/szponter",
+    "usr/bin/szpontview",
+    "usr/bin/szpontmon",
+    "usr/bin/szpontsettings",
+    "usr/bin/szpontedit",
+    "usr/bin/szpontcalc",
     "usr/bin/xterm",
     "usr/bin/startx",
     "usr/bin/szponterm",
@@ -82,6 +89,7 @@ REQUIRED_LIBRARIES = [
     "usr/lib/libgbm.so",
     "usr/lib/libpixman-1.so",
     "usr/lib/libX11.so",
+    "usr/lib/libszpontui.so.1",
     "usr/lib/libxcb.so",
     "usr/lib/libXext.so",
     "usr/lib/libz.so",
@@ -90,6 +98,8 @@ REQUIRED_LIBRARIES = [
 
 REQUIRED_CONFIGS = [
     "etc/passwd",
+    "etc/szpontlogin.conf",
+    "etc/szpontdesktop.conf",
     "etc/group",
     "etc/shells",
     "etc/profile",
@@ -102,6 +112,23 @@ REQUIRED_CONFIGS = [
     "usr/share/X11/app-defaults/XTerm",
 ]
 
+DESKTOP_ASSETS = [
+    "usr/share/artwork/szpont-dark.png",
+    "usr/share/artwork/szpont-light.png",
+    "usr/share/szpontui/themes/dark.ini",
+    "usr/share/szpontui/themes/light.ini",
+    "usr/share/icons/Szpont/index.theme",
+] + [
+    f"usr/share/applications/{name}.desktop"
+    for name in ("szpontsettings", "szpontedit", "szpontcalc")
+] + [
+    f"usr/share/icons/Szpont/{size}x{size}/apps/{name}.png"
+    for size in (24, 32, 48, 64, 128)
+    for name in ("szpont", "system-file-manager", "utilities-terminal", "image-viewer",
+                 "utilities-system-monitor", "preferences-system", "text-editor", "accessories-calculator")
+]
+
+
 def verify_rootfs(rootfs_dir, test_names=()):
     print(f"[*] Weryfikacja integralności rootfs: {rootfs_dir}...")
     errors = []
@@ -109,6 +136,11 @@ def verify_rootfs(rootfs_dir, test_names=()):
     if not os.path.isdir(rootfs_dir):
         print(f"[!] BŁĄD: Katalog rootfs '{rootfs_dir}' nie istnieje!")
         return 1
+
+    for asset in DESKTOP_ASSETS:
+        path = os.path.join(rootfs_dir, asset)
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            errors.append(f"Brak zasobu środowiska graficznego: /{asset}")
 
     # 1. Sprawdź katalogi
     for d in REQUIRED_DIRS:

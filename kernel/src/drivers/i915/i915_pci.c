@@ -41,7 +41,7 @@ void i915_posting_read(uint32_t reg) {
     (void)i915_read32(reg);
 }
 
-static void i915_forcewake_get(i915_device_t *dev) {
+void i915_forcewake_get(i915_device_t *dev) {
     if (dev->gen < INTEL_GEN6)
         return;
 

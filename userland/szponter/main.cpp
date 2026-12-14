@@ -20,6 +20,7 @@ int main(int argc, char *argv[]) {
 
     auto window = std::make_shared<SzponterWindow>(880, 560, start_path);
     window->show();
+    window->focus_files();
 
     return app.exec();
 }

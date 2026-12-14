@@ -31,15 +31,24 @@ limine: limine-bin/limine-bios.sys limine-bin/limine
 # only succeeds on the 2nd `make`.
 # ==============================================================================
 SKELETON_FILES := $(shell find $(ROOTFS_SKELETON_DIR) -type f 2>/dev/null)
-$(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAMP) $(KERNEL_ELF) $(SKELETON_FILES) $(ROOT_DIR)/mk/iso.mk $(ROOT_DIR)/scripts/verify_rootfs.py $(ROOT_DIR)/scripts/make_initramfs.py | build $(ROOTFS_DIR)
+ARTWORK_FILES := $(wildcard $(ROOT_DIR)/artwork/*)
+$(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAMP) $(KERNEL_ELF) $(SKELETON_FILES) $(ARTWORK_FILES) $(ROOT_DIR)/mk/iso.mk $(ROOT_DIR)/scripts/verify_rootfs.py $(ROOT_DIR)/scripts/make_initramfs.py | build $(ROOTFS_DIR)
 	@mkdir -p $(BUILD_DIR)
 	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/sbin $(ROOTFS_DIR)/lib \
 		$(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/usr/sbin $(ROOTFS_DIR)/usr/lib $(ROOTFS_DIR)/usr/tbin \
-		$(ROOTFS_DIR)/dev $(ROOTFS_DIR)/etc $(ROOTFS_DIR)/etc/X11/app-defaults \
+		$(ROOTFS_DIR)/dev $(ROOTFS_DIR)/etc $(ROOTFS_DIR)/etc/xdg $(ROOTFS_DIR)/etc/X11/app-defaults \
 		$(ROOTFS_DIR)/proc $(ROOTFS_DIR)/sys $(ROOTFS_DIR)/mnt \
 		$(ROOTFS_DIR)/tmp $(ROOTFS_DIR)/tmp/.X11-unix \
 		$(ROOTFS_DIR)/var $(ROOTFS_DIR)/var/log $(ROOTFS_DIR)/var/run $(ROOTFS_DIR)/var/empty $(ROOTFS_DIR)/var/lib/xkb \
-		$(ROOTFS_DIR)/root $(ROOTFS_DIR)/home $(ROOTFS_DIR)/home/szpont \
+		$(ROOTFS_DIR)/root $(ROOTFS_DIR)/root/.config \
+		$(ROOTFS_DIR)/root/Desktop $(ROOTFS_DIR)/root/Documents $(ROOTFS_DIR)/root/Downloads \
+		$(ROOTFS_DIR)/root/Music $(ROOTFS_DIR)/root/Pictures $(ROOTFS_DIR)/root/Videos \
+		$(ROOTFS_DIR)/home $(ROOTFS_DIR)/home/szpont $(ROOTFS_DIR)/home/szpont/.config \
+		$(ROOTFS_DIR)/home/szpont/Desktop $(ROOTFS_DIR)/home/szpont/Documents $(ROOTFS_DIR)/home/szpont/Downloads \
+		$(ROOTFS_DIR)/home/szpont/Music $(ROOTFS_DIR)/home/szpont/Pictures $(ROOTFS_DIR)/home/szpont/Videos \
+		$(ROOTFS_DIR)/home/user \
+		$(ROOTFS_DIR)/home/user/Desktop $(ROOTFS_DIR)/home/user/Documents $(ROOTFS_DIR)/home/user/Downloads \
+		$(ROOTFS_DIR)/home/user/Music $(ROOTFS_DIR)/home/user/Pictures $(ROOTFS_DIR)/home/user/Videos \
 		$(ROOTFS_DIR)/usr/share $(ROOTFS_DIR)/usr/share/artwork $(ROOTFS_DIR)/usr/share/applications $(ROOTFS_DIR)/usr/share/X11/app-defaults $(ROOTFS_DIR)/usr/lib/X11/app-defaults
 	@chmod 1777 $(ROOTFS_DIR)/tmp $(ROOTFS_DIR)/tmp/.X11-unix 2>/dev/null || true
 	@chmod 755 $(ROOTFS_DIR)/var/empty 2>/dev/null || true

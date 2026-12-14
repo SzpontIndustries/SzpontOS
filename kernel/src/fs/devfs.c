@@ -671,6 +671,7 @@ void devfs_init(void) {
     tty_dev->rdev = (5 << 8) | 0;
     tty_dev->ops = &g_tty_ops;
     devfs_register_device("tty", tty_dev);
+    tty_register_poll_node(tty_dev);
 
     vfs_node_t *console_dev = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     console_dev->flags = VFS_TYPE_CHARDEVICE;
@@ -678,6 +679,7 @@ void devfs_init(void) {
     console_dev->rdev = (5 << 8) | 1;
     console_dev->ops = &g_tty_ops;
     devfs_register_device("console", console_dev);
+    tty_register_poll_node(console_dev);
 
     vfs_node_t *tty0_dev = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     tty0_dev->flags = VFS_TYPE_CHARDEVICE;
@@ -685,6 +687,7 @@ void devfs_init(void) {
     tty0_dev->rdev = (4 << 8) | 0;
     tty0_dev->ops = &g_tty_ops;
     devfs_register_device("tty0", tty0_dev);
+    tty_register_poll_node(tty0_dev);
 
     vfs_node_t *tty1_dev = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     tty1_dev->flags = VFS_TYPE_CHARDEVICE;
@@ -692,6 +695,7 @@ void devfs_init(void) {
     tty1_dev->rdev = (4 << 8) | 1;
     tty1_dev->ops = &g_tty_ops;
     devfs_register_device("tty1", tty1_dev);
+    tty_register_poll_node(tty1_dev);
 
     vfs_node_t *psaux_dev = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     psaux_dev->flags = VFS_TYPE_CHARDEVICE;
@@ -745,6 +749,7 @@ void devfs_init(void) {
     card0_alias->rdev = (226 << 8) | 0;
     card0_alias->ops = &g_drm_ops;
     devfs_register_device("card0", card0_alias);
+    drm_set_device_nodes(card0_dev, card0_alias);
 
     vfs_node_t *render_alias = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     render_alias->flags = VFS_TYPE_CHARDEVICE;

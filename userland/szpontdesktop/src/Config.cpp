@@ -1,4 +1,5 @@
 #include "Config.hpp"
+#include <SzpontUI/Theme/Theme.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,19 @@ static std::vector<std::string> split_csv(const std::string &s) {
     trim(cur);
     if (!cur.empty()) res.push_back(cur);
     return res;
+}
+
+void DesktopConfig::apply(const SzpontUI::Appearance &appearance) {
+    if (!appearance.wallpaper.empty()) wallpaper = appearance.wallpaper;
+    if (appearance.taskbar_align == "center" || appearance.taskbar_align == "left")
+        taskbar_align = appearance.taskbar_align;
+    if (appearance.has_pinned_apps) pinned_apps = split_csv(appearance.pinned_apps);
+    if (appearance.panel_height >= 28 && appearance.panel_height <= 64)
+        panel_height = appearance.panel_height;
+    if (appearance.window_radius >= 0 && appearance.window_radius <= 24)
+        window_radius = appearance.window_radius;
+    if (appearance.border_width >= 0 && appearance.border_width <= 4)
+        border_width = appearance.border_width;
 }
 
 DesktopConfig DesktopConfig::load(const std::string &path) {
@@ -67,16 +81,14 @@ DesktopConfig DesktopConfig::load(const std::string &path) {
             if (!val.empty()) cfg.wallpaper = val;
         } else if (key == "terminal") {
             if (!val.empty()) cfg.terminal = val;
-        } else if (key == "dock_enabled") {
-            cfg.dock_enabled = (val == "true" || val == "1" || val == "yes");
-        } else if (key == "panel_position") {
-            if (!val.empty()) cfg.panel_position = val;
+        } else if (key == "taskbar_align") {
+            if (val == "center" || val == "left") cfg.taskbar_align = val;
         } else if (key == "panel_height") {
             cfg.panel_height = atoi(val.c_str());
-            if (cfg.panel_height < 24) cfg.panel_height = 24;
+            if (cfg.panel_height < 28) cfg.panel_height = 28;
             if (cfg.panel_height > 64) cfg.panel_height = 64;
-        } else if (key == "dock_pinned") {
-            cfg.dock_pinned = split_csv(val);
+        } else if (key == "pinned_apps" || key == "dock_pinned") {
+            cfg.pinned_apps = split_csv(val);
         } else if (key == "autostart") {
             cfg.autostart = split_csv(val);
         } else if (key == "window_radius") {

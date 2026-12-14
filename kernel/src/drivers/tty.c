@@ -11,6 +11,7 @@
 #include <arch/x86_64/io.h>
 #include <sched/sched.h>
 #include <sched/process.h>
+#include <sched/waitqueue.h>
 #include <kernel/signal.h>
 #include <kernel/kprint.h>
 #include <kernel/spinlock.h>
@@ -23,6 +24,9 @@ static termios_t g_tty_termios;
 static winsize_t g_tty_winsize;
 static spinlock_t g_tty_lock = SPINLOCK_INIT;
 static pid_t g_tty_fg_pgrp = 1;
+static wait_queue_t g_tty_waitq;
+static vfs_node_t *g_tty_poll_nodes[8];
+static size_t g_tty_poll_node_count = 0;
 
 static inline bool tty_put_user(void *dst, const void *src, size_t len) {
     if (!dst || len == 0) return true;
@@ -76,6 +80,7 @@ static void tty_echo_str(const char *s) {
 
 void tty_init(void) {
     spinlock_init(&g_tty_lock);
+    wait_queue_init(&g_tty_waitq);
 
     /* Setup standard default POSIX termios flags */
     g_tty_termios.c_iflag = TTY_IFLAG_ICRNL;
@@ -104,12 +109,32 @@ void tty_init(void) {
     klog_info("UNIX TTY: Driver initialized with canonical line discipline and signal support");
 }
 
+void tty_register_poll_node(struct vfs_node *node) {
+    if (!node)
+        return;
+    for (size_t i = 0; i < g_tty_poll_node_count; i++) {
+        if (g_tty_poll_nodes[i] == node)
+            return;
+    }
+    if (g_tty_poll_node_count < 8)
+        g_tty_poll_nodes[g_tty_poll_node_count++] = node;
+}
+
+void tty_notify_input(void) {
+    wait_queue_wake_all(&g_tty_waitq);
+    for (size_t i = 0; i < g_tty_poll_node_count; i++) {
+        if (g_tty_poll_nodes[i])
+            vfs_poll_wake(g_tty_poll_nodes[i]);
+    }
+}
+
 void tty_flush(void) {
-    spinlock_acquire(&g_tty_lock);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_tty_lock, &flags);
     g_canon_len = 0;
     g_canon_pos = 0;
     g_line_ready = false;
-    spinlock_release(&g_tty_lock);
+    spinlock_release_irqrestore(&g_tty_lock, flags);
 }
 
 static char tty_get_raw_key(void) {
@@ -120,13 +145,28 @@ static char tty_get_raw_key(void) {
         if (serial_received()) {
             return serial_getc();
         }
-        keyboard_relax();
+        thread_t *curr = sched_get_current_thread();
+        if (curr) {
+            wait_node_t wn;
+            wait_queue_prepare(&g_tty_waitq, &wn, NULL);
+            if (keyboard_has_char() || serial_received()) {
+                wait_queue_cancel(&g_tty_waitq, &wn);
+                continue;
+            }
+            wait_queue_commit_timeout(&g_tty_waitq, &wn, 5, true);
+        } else {
+            keyboard_relax();
+        }
     }
 }
 
 ssize_t tty_read(void *buffer, size_t count) {
     if (!buffer || count == 0)
         return 0;
+
+    if (g_kbd_mode == 4) { /* K_OFF */
+        return -11; /* -EAGAIN */
+    }
 
     /* Raw / Medium-Raw scancode mode (used by Xorg kbd_drv) */
     if (g_kbd_mode == 0 || g_kbd_mode == 2) {
@@ -507,8 +547,40 @@ int tty_ioctl(uint64_t request, void *arg) {
         return 0;
     }
 
-    case 0x4B64: /* KDGETLED / KDGKBLED */
-    case 0x4B65: /* KDSETLED / KDSKBLED */
+    case 0x4B64: { /* KDGETLED / KDGKBLED */
+        if (!arg)
+            return -22;
+        int leds = (int)keyboard_get_led_mask();
+        if (!tty_put_user(arg, &leds, sizeof(int)))
+            return -14;
+        return 0;
+    }
+
+    case 0x4B65: { /* KDSETLED / KDSKBLED */
+        uintptr_t leds = (uintptr_t)arg;
+        keyboard_set_leds((leds & 0x02) != 0, (leds & 0x04) != 0, (leds & 0x01) != 0);
+        return 0;
+    }
+
+    case 0x4B33: { /* KDGKBTYPE */
+        if (!arg)
+            return -22;
+        uint8_t kbtype = 0x02; /* KB_101 */
+        if (!tty_put_user(arg, &kbtype, sizeof(kbtype)))
+            return -14;
+        return 0;
+    }
+
+    case 0x540B: { /* TCFLSH */
+        int queue = (int)(uintptr_t)arg;
+        if (queue == 0 /* TCIFLUSH */ || queue == 2 /* TCIOFLUSH */) {
+            tty_flush();
+            keyboard_flush();
+            keyboard_raw_flush();
+        }
+        return 0;
+    }
+
     case 0x4B2F: /* KIOCSOUND */
     case 0x4B30: /* KDMKTONE */
         return 0;

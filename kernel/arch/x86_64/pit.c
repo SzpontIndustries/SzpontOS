@@ -14,16 +14,15 @@ static uint32_t g_pit_freq = 100;
 
 #include <sched/sched.h>
 #include <drivers/keyboard.h>
-#include <drivers/xhci.h>
-#include <drivers/ehci.h>
+#include <drivers/usb.h>
 #include <kernel/smp.h>
 
 static void pit_irq_handler(interrupt_frame_t *frame) {
     UNUSED(frame);
     if (smp_is_bsp()) {
         g_pit_ticks++;
-        xhci_poll();
-        ehci_poll();
+        usb_poll();
+        keyboard_tick();
     }
     sched_tick();
 }

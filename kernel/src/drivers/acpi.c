@@ -91,6 +91,22 @@ bool acpi_has_8042_controller(void) {
     return true;
 }
 
+const char *acpi_get_oem_id(void) {
+    static char oem_buf[7];
+    if (!g_fadt)
+        return "";
+    memcpy(oem_buf, g_fadt->header.oem_id, 6);
+    oem_buf[6] = '\0';
+    return oem_buf;
+}
+
+bool acpi_is_lenovo_oem(void) {
+    if (!g_fadt)
+        return false;
+    const char *oem = acpi_get_oem_id();
+    return memcmp(oem, "LENOVO", 6) == 0 || memcmp(oem, "TP-", 3) == 0;
+}
+
 uint32_t acpi_get_lapic_address(void) {
     if (g_madt) {
         return g_madt->lapic_addr;

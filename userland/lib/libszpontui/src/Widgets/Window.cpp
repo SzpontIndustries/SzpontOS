@@ -1,6 +1,11 @@
 #include <SzpontUI/Widgets/Window.hpp>
 #include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
+#include <SzpontUI/Platform/X11Backend.hpp>
+#include <X11/keysym.h>
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <algorithm>
 
 namespace SzpontUI {
 
@@ -8,6 +13,7 @@ Window::Window(Size size, std::string title)
     : Widget("Window"), title_(std::move(title)), backbuffer_(size.width, size.height) {
     bounds_ = Rect{0, 0, size.width, size.height};
     dirty_rect_ = bounds_;
+    ui_scale_ = ui_px(100);
 
     if (auto app = Application::instance()) {
         backend_handle_ = app->backend().create_window(this, size, title_);
@@ -45,6 +51,41 @@ void Window::show() {
     render_and_present();
 }
 
+void Window::refresh_style() {
+    const int next_scale = ui_px(100);
+    if (!redirected_ && next_scale != ui_scale_) {
+        auto &backend = X11Backend::instance();
+        Size available = backend.screen_size();
+        if (auto *display = backend.display()) {
+            Atom type;
+            int format;
+            unsigned long count, remaining;
+            unsigned char *data = nullptr;
+            Atom property = static_cast<Atom>(backend.atom_net_workarea());
+            if (property && XGetWindowProperty(display, backend.root_window(), property, 0, 4,
+                                               False, XA_CARDINAL, &type, &format, &count, &remaining,
+                                               &data) == Success && type == XA_CARDINAL && format == 32 &&
+                count == 4 && data) {
+                auto *workarea = reinterpret_cast<const unsigned long *>(data);
+                available.width = std::min(available.width, static_cast<int>(workarea[2]));
+                available.height = std::min(available.height, static_cast<int>(workarea[3]));
+            }
+            if (data) XFree(data);
+        }
+        Size next{std::min(std::max(1, available.width - ui_px(8)), width() * next_scale / ui_scale_),
+                  std::min(std::max(1, available.height - ui_px(44)), height() * next_scale / ui_scale_)};
+        ui_scale_ = next_scale;
+        if (next != size()) { resize(next); return; }
+    }
+    ui_scale_ = next_scale;
+    ResizeEvent event({width(), height()});
+    on_resize(event);
+}
+
+void Window::set_app_id(const std::string &id) {
+    if (backend_handle_) X11Backend::instance().set_app_id(backend_handle_, id);
+}
+
 void Window::hide() {
     set_visible(false);
     if (auto app = Application::instance()) {
@@ -55,6 +96,7 @@ void Window::hide() {
 }
 
 void Window::close() {
+    if (close_guard_ && !close_guard_()) return;
     on_close();
     hide();
     if (auto app = Application::instance()) {
@@ -73,18 +115,16 @@ void Window::set_position(Point pos) {
 }
 
 void Window::resize(Size size) {
-    bounds_.width = size.width;
-    bounds_.height = size.height;
+    if (size.is_empty() || size == bounds_.size()) return;
     if (auto app = Application::instance()) {
-        if (backend_handle_) {
-            app->backend().resize_window(backend_handle_, size);
-        }
+        if (backend_handle_) app->backend().resize_window(backend_handle_, size);
     }
-    backbuffer_ = BitmapSurface(size.width, size.height);
-    invalidate_window(Rect{0, 0, bounds_.width, bounds_.height});
+    ResizeEvent event(size);
+    on_resize(event);
 }
 
 void Window::set_override_redirect(bool val) {
+    redirected_ = val;
     if (auto app = Application::instance()) {
         if (backend_handle_) {
             app->backend().set_override_redirect(backend_handle_, val);
@@ -163,6 +203,28 @@ void Window::set_focused_widget(Widget *w) {
     }
 }
 
+static void collect_focusable(Widget &widget, std::vector<Widget *> &result) {
+    if (!widget.is_visible() || !widget.is_enabled()) return;
+    if (widget.is_focusable()) result.push_back(&widget);
+    for (const auto &child : widget.children()) {
+        if (auto *control = dynamic_cast<Widget *>(child.get())) collect_focusable(*control, result);
+    }
+}
+
+void Window::focus_next(bool reverse) {
+    std::vector<Widget *> order;
+    collect_focusable(focus_scope_ ? *focus_scope_ : *this, order);
+    if (order.empty()) return;
+    auto current = std::find(order.begin(), order.end(), focused_widget_);
+    if (reverse) {
+        if (current == order.begin() || current == order.end()) current = order.end();
+        --current;
+    } else if (current == order.end() || ++current == order.end()) {
+        current = order.begin();
+    }
+    set_focused_widget(*current);
+}
+
 void Window::on_paint(Painter &painter) {
     painter.fill_rect(Rect{0, 0, bounds_.width, bounds_.height}, current_theme().background());
 }
@@ -223,7 +285,16 @@ void Window::handle_backend_event(Event &event) {
             Point pt = me.pos();
             Widget *target = child_at(pt);
             if (target) {
-                set_focused_widget(target);
+                if (target != hovered_widget_) {
+                    if (hovered_widget_) {
+                        MouseEvent leave(EventType::MouseLeave, hovered_widget_->from_screen(pt));
+                        hovered_widget_->handle_event(leave);
+                    }
+                    hovered_widget_ = target;
+                    MouseEvent enter(EventType::MouseEnter, target->from_screen(pt));
+                    target->handle_event(enter);
+                }
+                if (target->is_focusable()) set_focused_widget(target);
                 captured_mouse_widget_ = target;
                 MouseEvent local_me(EventType::MouseDown, target->from_screen(pt), me.button(), me.modifiers());
                 target->handle_event(local_me);
@@ -246,11 +317,37 @@ void Window::handle_backend_event(Event &event) {
             captured_mouse_widget_ = nullptr;
             break;
         }
-        case EventType::KeyDown: {
-            if (focused_widget_) {
-                focused_widget_->handle_event(event);
+        case EventType::MouseWheel: {
+            auto &me = static_cast<MouseEvent&>(event);
+            auto *target = child_at(me.pos());
+            Object *cursor = target ? static_cast<Object *>(target) : static_cast<Object *>(this);
+            while (cursor && cursor != this && !me.is_accepted()) {
+                auto *parent = cursor->parent();
+                if (auto *widget = dynamic_cast<Widget *>(cursor)) {
+                    MouseEvent local(EventType::MouseWheel, widget->from_screen(me.pos()),
+                                     me.button(), me.modifiers(), me.wheel());
+                    widget->handle_event(local);
+                    if (local.is_accepted()) me.accept();
+                }
+                cursor = parent;
             }
-            on_key_down(static_cast<KeyEvent&>(event));
+            if (!me.is_accepted()) on_mouse_wheel(me);
+            break;
+        }
+        case EventType::KeyDown: {
+            auto &key = static_cast<KeyEvent&>(event);
+            if ((key.keysym() == XK_Tab || key.keysym() == XK_ISO_Left_Tab) &&
+                !(focused_widget_ && focused_widget_->wants_tab())) {
+                focus_next(key.modifiers().shift || key.keysym() == XK_ISO_Left_Tab);
+                break;
+            }
+            auto *target = static_cast<Object *>(focused_widget_);
+            while (target && target != this && !event.is_accepted()) {
+                auto *parent = target->parent();
+                if (auto *widget = dynamic_cast<Widget *>(target)) widget->handle_event(event);
+                target = parent;
+            }
+            if (!event.is_accepted()) on_key_down(key);
             break;
         }
         case EventType::KeyUp: {

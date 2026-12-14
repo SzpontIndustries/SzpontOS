@@ -5,6 +5,7 @@
 #include <kernel/spinlock.h>
 
 static uint8_t *g_pmm_bitmap = NULL;
+static uint16_t *g_pmm_refcount = NULL;
 static size_t g_total_pages = 0;
 static size_t g_used_pages = 0;
 static size_t g_last_page_idx = 0;
@@ -47,10 +48,12 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     }
 
     g_total_pages = max_addr / PAGE_SIZE;
-    size_t bitmap_size = ALIGN_UP(g_total_pages / 8, PAGE_SIZE);
+    size_t bitmap_size = ALIGN_UP((g_total_pages + 7) / 8, PAGE_SIZE);
+    size_t ref_size = ALIGN_UP(g_total_pages * sizeof(uint16_t), PAGE_SIZE);
+    size_t meta_size = bitmap_size + ref_size;
 
     /*
-     * Find a memory region large enough to hold our bitmap.
+     * Find a memory region large enough to hold our bitmap and refcount table.
      * Pass 1: Look for a USABLE region >= 1 MiB (0x100000).
      * Pass 2: Look for any USABLE region.
      * Pass 3: Look for BOOTLOADER_RECLAIMABLE region.
@@ -69,7 +72,7 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
                 start = 0x100000;
             }
 
-            if (end > start && (end - start) >= bitmap_size) {
+            if (end > start && (end - start) >= meta_size) {
                 bitmap_phys = start;
                 found_bitmap = true;
                 break;
@@ -85,7 +88,7 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
                 uintptr_t start = ALIGN_UP(entry->base, PAGE_SIZE);
                 uintptr_t end = entry->base + entry->length;
 
-                if (end > start && (end - start) >= bitmap_size) {
+                if (end > start && (end - start) >= meta_size) {
                     bitmap_phys = start;
                     found_bitmap = true;
                     break;
@@ -106,7 +109,7 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
                     start = 0x100000;
                 }
 
-                if (end > start && (end - start) >= bitmap_size) {
+                if (end > start && (end - start) >= meta_size) {
                     bitmap_phys = start;
                     found_bitmap = true;
                     break;
@@ -117,14 +120,16 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
 
     if (!found_bitmap) {
         panic("PMM: Could not find contiguous physical memory for allocation bitmap (%lu bytes required)!",
-              bitmap_size);
+              meta_size);
     }
 
-    /* Access bitmap via HHDM virtual offset */
+    /* Access bitmap & refcount table via HHDM virtual offset */
     g_pmm_bitmap = (uint8_t *)(bitmap_phys + g_hhdm_offset);
+    g_pmm_refcount = (uint16_t *)(bitmap_phys + bitmap_size + g_hhdm_offset);
 
     /* Initially mark all pages as used (1) */
     memset(g_pmm_bitmap, 0xFF, bitmap_size);
+    memset(g_pmm_refcount, 0, ref_size);
     g_used_pages = g_total_pages;
 
     /* Mark all USABLE regions as free (0) in the bitmap */
@@ -148,13 +153,14 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
         }
     }
 
-    /* Mark the bitmap's own pages as used */
+    /* Mark the bitmap and refcount table pages as used */
     size_t bitmap_start_page = bitmap_phys / PAGE_SIZE;
-    size_t bitmap_page_count = bitmap_size / PAGE_SIZE;
+    size_t bitmap_page_count = meta_size / PAGE_SIZE;
     for (size_t p = 0; p < bitmap_page_count; p++) {
         size_t page_idx = bitmap_start_page + p;
         if (page_idx < g_total_pages && !bitmap_test(page_idx)) {
             bitmap_set(page_idx);
+            g_pmm_refcount[page_idx] = 1;
             g_used_pages++;
         }
     }
@@ -180,6 +186,7 @@ uintptr_t pmm_alloc_page(void) {
         size_t idx = (g_last_page_idx + i) % g_total_pages;
         if (!bitmap_test(idx)) {
             bitmap_set(idx);
+            g_pmm_refcount[idx] = 1;
             g_used_pages++;
             g_last_page_idx = idx + 1;
             spinlock_release(&g_pmm_lock);
@@ -192,18 +199,15 @@ uintptr_t pmm_alloc_page(void) {
     return 0;
 }
 
-uintptr_t pmm_alloc_pages(size_t count) {
-    if (count == 0)
+static uintptr_t pmm_alloc_range_below_locked(size_t count, size_t max_page) {
+    if (count == 0 || max_page == 0)
         return 0;
-    if (count == 1)
-        return pmm_alloc_page();
-
-    spinlock_acquire(&g_pmm_lock);
+    if (max_page > g_total_pages)
+        max_page = g_total_pages;
 
     size_t consecutive = 0;
     size_t start_idx = 0;
-
-    for (size_t i = 0; i < g_total_pages; i++) {
+    for (size_t i = 1; i < max_page; i++) {
         if (!bitmap_test(i)) {
             if (consecutive == 0)
                 start_idx = i;
@@ -211,19 +215,73 @@ uintptr_t pmm_alloc_pages(size_t count) {
             if (consecutive == count) {
                 for (size_t p = 0; p < count; p++) {
                     bitmap_set(start_idx + p);
+                    g_pmm_refcount[start_idx + p] = 1;
                 }
                 g_used_pages += count;
-                spinlock_release(&g_pmm_lock);
                 return (uintptr_t)(start_idx * PAGE_SIZE);
             }
         } else {
             consecutive = 0;
         }
     }
-
-    spinlock_release(&g_pmm_lock);
-    klog_warn("PMM: Out of contiguous physical memory for %lu pages (used %lu / %lu)", count, g_used_pages, g_total_pages);
     return 0;
+}
+
+uintptr_t pmm_alloc_pages(size_t count) {
+    if (count == 0)
+        return 0;
+    if (count == 1)
+        return pmm_alloc_page();
+
+    spinlock_acquire(&g_pmm_lock);
+    uintptr_t phys = pmm_alloc_range_below_locked(count, g_total_pages);
+    spinlock_release(&g_pmm_lock);
+    if (!phys)
+        klog_warn("PMM: Out of contiguous physical memory for %lu pages (used %lu / %lu)", count, g_used_pages,
+                  g_total_pages);
+    return phys;
+}
+
+uintptr_t pmm_alloc_pages_below(size_t count, uintptr_t max_phys) {
+    if (count == 0 || max_phys < PAGE_SIZE)
+        return 0;
+    size_t max_page = max_phys / PAGE_SIZE;
+    spinlock_acquire(&g_pmm_lock);
+    uintptr_t phys = pmm_alloc_range_below_locked(count, max_page);
+    spinlock_release(&g_pmm_lock);
+    return phys;
+}
+
+uintptr_t pmm_alloc_page_below(uintptr_t max_phys) {
+    return pmm_alloc_pages_below(1, max_phys);
+}
+
+bool pmm_ref_page(uintptr_t phys_addr) {
+    size_t page_idx = phys_addr / PAGE_SIZE;
+    if (page_idx >= g_total_pages)
+        return false;
+
+    spinlock_acquire(&g_pmm_lock);
+    bool ok = false;
+    if (bitmap_test(page_idx) && g_pmm_refcount && g_pmm_refcount[page_idx] < 0xFFFFU) {
+        if (g_pmm_refcount[page_idx] == 0)
+            g_pmm_refcount[page_idx] = 1;
+        g_pmm_refcount[page_idx]++;
+        ok = true;
+    }
+    spinlock_release(&g_pmm_lock);
+    return ok;
+}
+
+uint16_t pmm_page_refcount(uintptr_t phys_addr) {
+    size_t page_idx = phys_addr / PAGE_SIZE;
+    if (page_idx >= g_total_pages || !g_pmm_refcount)
+        return 0;
+
+    spinlock_acquire(&g_pmm_lock);
+    uint16_t rc = bitmap_test(page_idx) ? g_pmm_refcount[page_idx] : 0;
+    spinlock_release(&g_pmm_lock);
+    return rc;
 }
 
 void pmm_free_page(uintptr_t phys_addr) {
@@ -233,8 +291,14 @@ void pmm_free_page(uintptr_t phys_addr) {
 
     spinlock_acquire(&g_pmm_lock);
     if (bitmap_test(page_idx)) {
-        bitmap_clear(page_idx);
-        g_used_pages--;
+        if (g_pmm_refcount && g_pmm_refcount[page_idx] > 1) {
+            g_pmm_refcount[page_idx]--;
+        } else {
+            if (g_pmm_refcount)
+                g_pmm_refcount[page_idx] = 0;
+            bitmap_clear(page_idx);
+            g_used_pages--;
+        }
     }
     spinlock_release(&g_pmm_lock);
 }

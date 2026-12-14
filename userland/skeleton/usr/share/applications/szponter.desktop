@@ -2,7 +2,7 @@
 Type=Application
 Name=Szponter
 GenericName=File Manager
-Comment=SzpontOS macOS-inspired File Explorer
+Comment=SzpontOS File Manager
 Exec=/usr/bin/szponter
 Icon=system-file-manager
 Categories=System;FileManager;Utility;

@@ -21,5 +21,7 @@
 
 /* Process an 8-byte HID Boot Keyboard Report */
 void hid_process_keyboard_report(const uint8_t report[8]);
+void usb_hid_tick(void);
+void usb_hid_notify_leds(uint8_t led_mask);
 
 #endif /* SZPONTOS_DRIVERS_HID_H */

@@ -3,19 +3,25 @@
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Widgets/Window.hpp>
 #include <poll.h>
+#include <SzpontUI/Theme/Theme.hpp>
 #include <algorithm>
 
 namespace SzpontUI {
 
 Application *Application::instance_ = nullptr;
 
-Application::Application(int &, char **) {
+Application::Application(int &argc, char **argv) : Application(argc, argv, true) {}
+
+Application::Application(int &, char **, bool user_appearance) {
     instance_ = this;
     backend_ = std::unique_ptr<IPlatformBackend>(&X11Backend::instance());
     FontDatabase::instance().initialize();
+    auto &theme = ThemeManager::instance();
+    if (user_appearance) theme.enable_profile();
 }
 
 Application::~Application() {
+    backend_.release();
     FontDatabase::instance().shutdown();
     if (instance_ == this) {
         instance_ = nullptr;
@@ -62,6 +68,24 @@ void Application::cancel_timer(TimerId id) {
     }
 }
 
+void Application::watch_fd(int fd, std::function<void()> callback) {
+    if (fd < 0) return;
+    for (auto &entry : watched_fds_) {
+        if (entry.fd == fd) {
+            entry.callback = std::move(callback);
+            return;
+        }
+    }
+    watched_fds_.push_back({fd, std::move(callback)});
+}
+
+void Application::unwatch_fd(int fd) {
+    watched_fds_.erase(
+        std::remove_if(watched_fds_.begin(), watched_fds_.end(),
+                       [fd](const WatchedFd &entry) { return entry.fd == fd; }),
+        watched_fds_.end());
+}
+
 void Application::quit(int return_code) {
     running_ = false;
     exit_code_ = return_code;
@@ -72,6 +96,13 @@ int Application::exec() {
     exit_code_ = 0;
 
     int fd = backend_->connection_fd();
+    if (fd < 0) return 1;
+    auto &theme = ThemeManager::instance();
+    auto next_profile_check = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    auto connection = theme.changed.connect([this]() {
+        auto windows = windows_;
+        for (auto *window : windows) window->refresh_style();
+    });
 
     while (running_) {
         // 1. Process pending backend events first
@@ -85,24 +116,25 @@ int Application::exec() {
         auto now = std::chrono::steady_clock::now();
         int timeout_ms = -1;
 
-        for (auto it = timers_.begin(); it != timers_.end();) {
-            if (now >= it->next_fire) {
-                if (it->callback) {
-                    it->callback();
-                }
-                if (it->single_shot) {
-                    it = timers_.erase(it);
-                    continue;
-                } else {
-                    it->next_fire = now + std::chrono::milliseconds(it->interval_ms);
-                }
-            }
-            int diff = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(it->next_fire - now).count());
-            if (diff < 0) diff = 0;
-            if (timeout_ms < 0 || diff < timeout_ms) {
-                timeout_ms = diff;
-            }
-            ++it;
+        std::vector<TimerId> due;
+        for (const auto &timer : timers_) {
+            if (now >= timer.next_fire) due.push_back(timer.id);
+        }
+        for (auto id : due) {
+            auto timer = std::find_if(timers_.begin(), timers_.end(),
+                                      [id](const ActiveTimer &entry) { return entry.id == id; });
+            if (timer == timers_.end()) continue;
+            auto callback = timer->callback;
+            if (timer->single_shot) timers_.erase(timer);
+            else timer->next_fire = now + std::chrono::milliseconds(timer->interval_ms);
+            if (callback) callback();
+            if (!running_) break;
+        }
+        for (const auto &timer : timers_) {
+            auto remaining = timer.next_fire - std::chrono::steady_clock::now();
+            int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count());
+            ms = std::max(0, ms + 1);
+            if (timeout_ms < 0 || ms < timeout_ms) timeout_ms = ms;
         }
 
         // 3. Render and present all windows that need redraw
@@ -116,15 +148,48 @@ int Application::exec() {
             break;
         }
 
-        // 4. Wait for X11 events or timer expiration via poll()
-        struct pollfd pfd;
-        pfd.fd = fd;
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-
-        poll(&pfd, 1, timeout_ms);
+        // 4. Wait for X11 events, watched FDs, or timer expiration via poll()
+        const bool fallback_poll = theme.profile_enabled() && !theme.watching();
+        if (fallback_poll) {
+            auto remaining = next_profile_check - std::chrono::steady_clock::now();
+            int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count());
+            ms = std::max(0, ms + 1);
+            if (timeout_ms < 0 || ms < timeout_ms) timeout_ms = ms;
+        }
+        std::vector<struct pollfd> fds;
+        fds.push_back({fd, POLLIN, 0});
+        const int theme_idx = theme.watch_fd() >= 0 ? static_cast<int>(fds.size()) : -1;
+        if (theme_idx >= 0) fds.push_back({theme.watch_fd(), POLLIN, 0});
+        const size_t user_start = fds.size();
+        std::vector<int> user_fds;
+        user_fds.reserve(watched_fds_.size());
+        for (const auto &entry : watched_fds_) {
+            fds.push_back({entry.fd, POLLIN | POLLHUP | POLLERR, 0});
+            user_fds.push_back(entry.fd);
+        }
+        poll(fds.data(), static_cast<nfds_t>(fds.size()), timeout_ms);
+        now = std::chrono::steady_clock::now();
+        if (fallback_poll && now >= next_profile_check) {
+            theme.refresh_profile(true);
+            next_profile_check = now + std::chrono::seconds(1);
+        } else if (theme_idx >= 0 && (fds[theme_idx].revents & POLLIN)) {
+            theme.refresh_profile();
+        }
+        for (size_t i = 0; i < user_fds.size(); ++i) {
+            if (fds[user_start + i].revents & (POLLIN | POLLHUP | POLLERR)) {
+                int target_fd = user_fds[i];
+                auto it = std::find_if(watched_fds_.begin(), watched_fds_.end(),
+                                       [target_fd](const WatchedFd &entry) { return entry.fd == target_fd; });
+                if (it != watched_fds_.end() && it->callback) {
+                    auto cb = it->callback;
+                    cb();
+                }
+            }
+        }
+        if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) break;
     }
 
+    theme.changed.disconnect(connection);
     return exit_code_;
 }
 

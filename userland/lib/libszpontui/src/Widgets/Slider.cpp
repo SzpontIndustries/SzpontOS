@@ -28,35 +28,34 @@ Size Slider::measure(Size) {
 }
 
 void Slider::on_paint(Painter &painter) {
-    int track_h = 6;
+    int track_h = std::max(4, ui_px(6));
     int track_y = (bounds_.height - track_h) / 2;
-    int knob_radius = 8;
+    int knob_radius = std::max(6, ui_px(8));
     int knob_diam = knob_radius * 2;
 
-    int usable_w = bounds_.width - knob_diam;
+    int usable_w = std::max(1, bounds_.width - knob_diam);
     float norm = (max_val_ > min_val_) ? (value_ - min_val_) / (max_val_ - min_val_) : 0.0f;
     int knob_x = knob_radius + static_cast<int>(usable_w * norm);
 
     // Track background
     Rect track_rect{knob_radius, track_y, usable_w, track_h};
-    painter.fill_rounded_rect(track_rect, 3, current_theme().control_bg());
-    painter.draw_rounded_rect(track_rect, 3, current_theme().control_border(), 1);
+    painter.fill_rounded_rect(track_rect, track_h / 2, current_theme().control_bg());
+    painter.draw_rounded_rect(track_rect, track_h / 2, current_theme().control_border(), 1);
 
     // Active track fill
     if (knob_x > knob_radius) {
         Rect active_rect{knob_radius, track_y, knob_x - knob_radius, track_h};
-        painter.fill_rounded_rect(active_rect, 3, current_theme().accent());
+        painter.fill_rounded_rect(active_rect, track_h / 2, current_theme().accent());
     }
 
     // Draggable Knob (circle)
     Rect knob_rect{knob_x - knob_radius, (bounds_.height - knob_diam) / 2, knob_diam, knob_diam};
-    painter.draw_shadow(knob_rect, 3, Color(0, 0, 0, 80));
     painter.fill_rounded_rect(knob_rect, knob_radius, Color::white());
-    painter.draw_rounded_rect(knob_rect, knob_radius, current_theme().accent(), 2);
+    painter.draw_rounded_rect(knob_rect, knob_radius, current_theme().accent(), std::max(1, ui_px(2)));
 }
 
 void Slider::update_value_from_x(int x) {
-    int knob_radius = 8;
+    int knob_radius = std::max(6, ui_px(8));
     int usable_w = bounds_.width - knob_radius * 2;
     if (usable_w <= 0) return;
 

@@ -9,6 +9,7 @@
 #include <sched/process.h>
 #include <sched/sched.h>
 #include <mm/usercopy.h>
+#include <mm/vmm.h>
 
 struct __attribute__((packed)) idt_entry {
     uint16_t isr_low;   /* The lower 16 bits of the ISR's address */
@@ -85,8 +86,16 @@ void isr_handler(interrupt_frame_t *frame) {
         /* CPU Exception */
         uint64_t cr2 = (frame->int_no == 14) ? read_cr2() : 0;
 
+        /* Resolve CoW / demand-stack user-address #PF from either Ring 3 or Ring 0 syscall copies */
+        if (frame->int_no == 14 && cr2 >= PAGE_SIZE && cr2 < VMM_USER_END) {
+            process_t *curr_proc = sched_get_current_process();
+            if (curr_proc && curr_proc->pagemap &&
+                vmm_handle_page_fault(curr_proc->pagemap, cr2, (frame->err_code & 2) != 0)) {
+                return;
+            }
+        }
+
         if ((frame->cs & 3) == 3) {
-            /* User-mode (Ring 3) exception: terminate faulting process instead of kernel panic */
             process_t *curr_proc = sched_get_current_process();
 
             klog_error("================ USER CPU EXCEPTION ================");

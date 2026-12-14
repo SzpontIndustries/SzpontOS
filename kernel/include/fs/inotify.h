@@ -74,6 +74,7 @@ typedef struct inotify_instance {
     inotify_event_node_t *events_tail;
     size_t event_count;
     wait_queue_t wq;
+    vfs_node_t *node;
     uint32_t flags;
     struct inotify_instance *global_next;
 } inotify_instance_t;

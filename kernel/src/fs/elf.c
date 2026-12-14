@@ -145,6 +145,12 @@ static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_va
 
         for (size_t pg = 0; pg < page_count; pg++) {
             uintptr_t vpage = vaddr_start + pg * PAGE_SIZE;
+            uintptr_t seg_file_start = seg_vaddr;
+            uintptr_t seg_file_end = seg_vaddr + p->p_filesz;
+            uintptr_t page_file_start = MAX(vpage, seg_file_start);
+            uintptr_t page_file_end = MIN(vpage + PAGE_SIZE, seg_file_end);
+            bool full_page_copy = (page_file_start == vpage && page_file_end == vpage + PAGE_SIZE);
+
             uintptr_t ppage = vmm_virt_to_phys(map, vpage);
             if (!ppage) {
                 ppage = pmm_alloc_page();
@@ -153,7 +159,9 @@ static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_va
                     kfree(phdrs);
                     return -1;
                 }
-                memset(PHYS_TO_VIRT(ppage), 0, PAGE_SIZE);
+                if (!full_page_copy) {
+                    memset(PHYS_TO_VIRT(ppage), 0, PAGE_SIZE);
+                }
                 if (!vmm_map_page(map, vpage, ppage, vmm_flags)) {
                     pmm_free_page(ppage);
                     kfree(phdrs);
@@ -162,13 +170,6 @@ static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_va
             }
 
             void *kptr = PHYS_TO_VIRT(ppage);
-
-            uintptr_t seg_file_start = seg_vaddr;
-            uintptr_t seg_file_end = seg_vaddr + p->p_filesz;
-
-            uintptr_t page_file_start = MAX(vpage, seg_file_start);
-            uintptr_t page_file_end = MIN(vpage + PAGE_SIZE, seg_file_end);
-
             if (page_file_start < page_file_end) {
                 size_t copy_len = page_file_end - page_file_start;
                 off_t file_offset = p->p_offset + (page_file_start - seg_vaddr);
@@ -800,53 +801,81 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
         elf_apply_relocations(map, &loaded_sos[0], loaded_sos, loaded_so_count);
 
         /* Populate shared library constructors into libc */
-        uintptr_t so_inits[64];
         size_t so_init_count = 0;
-
-        for (int i = (int)loaded_so_count - 1; i >= 1; i--) {
-            elf_loaded_so_t *cur_so = &loaded_sos[i];
-            if (cur_so->init_func && so_init_count < 64) {
-                so_inits[so_init_count++] = cur_so->init_func;
-            }
-            if (cur_so->init_array && cur_so->init_array_sz > 0) {
-                size_t num_ptrs = cur_so->init_array_sz / sizeof(uintptr_t);
-                for (size_t p = 0; p < num_ptrs && so_init_count < 64; p++) {
-                    uintptr_t fn_ptr = 0;
-                    elf_read_user_mem(map, cur_so->init_array + p * sizeof(uintptr_t), &fn_ptr, sizeof(uintptr_t));
-                    if (fn_ptr) {
-                        so_inits[so_init_count++] = fn_ptr;
+        uintptr_t *so_inits = kmalloc(64 * sizeof(uintptr_t));
+        if (so_inits) {
+            for (int i = (int)loaded_so_count - 1; i >= 1; i--) {
+                elf_loaded_so_t *cur_so = &loaded_sos[i];
+                if (cur_so->init_func && so_init_count < 64) {
+                    so_inits[so_init_count++] = cur_so->init_func;
+                }
+                if (cur_so->init_array && cur_so->init_array_sz > 0) {
+                    size_t num_ptrs = cur_so->init_array_sz / sizeof(uintptr_t);
+                    for (size_t p = 0; p < num_ptrs && so_init_count < 64; p++) {
+                        uintptr_t fn_ptr = 0;
+                        elf_read_user_mem(map, cur_so->init_array + p * sizeof(uintptr_t), &fn_ptr, sizeof(uintptr_t));
+                        if (fn_ptr) {
+                            so_inits[so_init_count++] = fn_ptr;
+                        }
                     }
                 }
             }
-        }
 
-        if (so_init_count > 0) {
-            size_t sym_sz = 0;
-            uintptr_t arr_vaddr = elf_resolve_symbol_ext("__szpont_so_init_array", loaded_sos, loaded_so_count, &sym_sz);
-            uintptr_t cnt_vaddr = elf_resolve_symbol_ext("__szpont_so_init_count", loaded_sos, loaded_so_count, &sym_sz);
-            if (arr_vaddr && cnt_vaddr) {
-                elf_write_user_mem(map, arr_vaddr, so_inits, so_init_count * sizeof(uintptr_t));
-                elf_write_user_mem(map, cnt_vaddr, &so_init_count, sizeof(size_t));
+            if (so_init_count > 0) {
+                size_t sym_sz = 0;
+                uintptr_t arr_vaddr = elf_resolve_symbol_ext("__szpont_so_init_array", loaded_sos, loaded_so_count, &sym_sz);
+                uintptr_t cnt_vaddr = elf_resolve_symbol_ext("__szpont_so_init_count", loaded_sos, loaded_so_count, &sym_sz);
+                if (arr_vaddr && cnt_vaddr) {
+                    elf_write_user_mem(map, arr_vaddr, so_inits, so_init_count * sizeof(uintptr_t));
+                    elf_write_user_mem(map, cnt_vaddr, &so_init_count, sizeof(size_t));
+                }
             }
+            kfree(so_inits);
         }
 
         /* Populate TLS module templates into libc */
-        szpont_tls_module_t tls_mods[64];
-        memset(tls_mods, 0, sizeof(tls_mods));
-        for (size_t i = 0; i < loaded_so_count && i < 63; i++) {
-            tls_mods[i + 1].image = loaded_sos[i].tls.image;
-            tls_mods[i + 1].filesz = loaded_sos[i].tls.filesz;
-            tls_mods[i + 1].memsz = loaded_sos[i].tls.memsz;
-            tls_mods[i + 1].align = loaded_sos[i].tls.align;
-        }
-        size_t tls_mod_count = loaded_so_count + 1;
+        szpont_tls_module_t *tls_mods = kmalloc(64 * sizeof(szpont_tls_module_t));
+        if (tls_mods) {
+            memset(tls_mods, 0, 64 * sizeof(szpont_tls_module_t));
+            for (size_t i = 0; i < loaded_so_count && i < 63; i++) {
+                tls_mods[i + 1].image = loaded_sos[i].tls.image;
+                tls_mods[i + 1].filesz = loaded_sos[i].tls.filesz;
+                tls_mods[i + 1].memsz = loaded_sos[i].tls.memsz;
+                tls_mods[i + 1].align = loaded_sos[i].tls.align;
+            }
+            size_t tls_mod_count = loaded_so_count + 1;
 
-        size_t tls_sym_sz = 0;
-        uintptr_t tls_arr_vaddr = elf_resolve_symbol_ext("__szpont_tls_modules", loaded_sos, loaded_so_count, &tls_sym_sz);
-        uintptr_t tls_cnt_vaddr = elf_resolve_symbol_ext("__szpont_tls_mod_count", loaded_sos, loaded_so_count, &tls_sym_sz);
-        if (tls_arr_vaddr && tls_cnt_vaddr) {
-            elf_write_user_mem(map, tls_arr_vaddr, tls_mods, sizeof(tls_mods));
-            elf_write_user_mem(map, tls_cnt_vaddr, &tls_mod_count, sizeof(size_t));
+            size_t tls_sym_sz = 0;
+            uintptr_t tls_arr_vaddr = elf_resolve_symbol_ext("__szpont_tls_modules", loaded_sos, loaded_so_count, &tls_sym_sz);
+            uintptr_t tls_cnt_vaddr = elf_resolve_symbol_ext("__szpont_tls_mod_count", loaded_sos, loaded_so_count, &tls_sym_sz);
+            if (tls_arr_vaddr && tls_cnt_vaddr) {
+                elf_write_user_mem(map, tls_arr_vaddr, tls_mods, 64 * sizeof(szpont_tls_module_t));
+                elf_write_user_mem(map, tls_cnt_vaddr, &tls_mod_count, sizeof(size_t));
+            }
+            kfree(tls_mods);
+        }
+
+        /* Export already-loaded objects to libc dlfcn so dlopen skips redundant loads */
+        szpont_loaded_so_t *dl_sos = kmalloc(MAX_LOADED_SO * sizeof(szpont_loaded_so_t));
+        if (dl_sos) {
+            size_t dl_so_count = loaded_so_count;
+            if (dl_so_count > MAX_LOADED_SO)
+                dl_so_count = MAX_LOADED_SO;
+            memset(dl_sos, 0, MAX_LOADED_SO * sizeof(szpont_loaded_so_t));
+            for (size_t i = 0; i < dl_so_count; i++) {
+                strncpy(dl_sos[i].name, loaded_sos[i].name, sizeof(dl_sos[i].name) - 1);
+                dl_sos[i].base_vaddr = loaded_sos[i].base_vaddr;
+                dl_sos[i].dyn_vaddr = loaded_sos[i].dyn_vaddr;
+                dl_sos[i].tls_mod_id = i + 1;
+            }
+            size_t dl_sym_sz = 0;
+            uintptr_t dl_arr_vaddr = elf_resolve_symbol_ext("__szpont_loaded_sos", loaded_sos, loaded_so_count, &dl_sym_sz);
+            uintptr_t dl_cnt_vaddr = elf_resolve_symbol_ext("__szpont_loaded_so_count", loaded_sos, loaded_so_count, &dl_sym_sz);
+            if (dl_arr_vaddr && dl_cnt_vaddr) {
+                elf_write_user_mem(map, dl_arr_vaddr, dl_sos, dl_so_count * sizeof(szpont_loaded_so_t));
+                elf_write_user_mem(map, dl_cnt_vaddr, &dl_so_count, sizeof(size_t));
+            }
+            kfree(dl_sos);
         }
 
         /* Clean up temporary kernel heap buffers */
@@ -867,10 +896,15 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
             kfree(exe_phdrs);
     }
 
-    /* Allocate and map User Stack */
-    size_t stack_pages = USER_STACK_SIZE / PAGE_SIZE;
+    /* Pre-map top 256 KiB of user stack; lower pages down to 4 MiB grow on demand in #PF */
+    uintptr_t stack_top = USER_STACK_BASE + USER_STACK_SIZE;
+    size_t init_stack_bytes = 256 * 1024;
+    if (init_stack_bytes > USER_STACK_SIZE)
+        init_stack_bytes = USER_STACK_SIZE;
+    uintptr_t init_stack_base = stack_top - init_stack_bytes;
+    size_t stack_pages = init_stack_bytes / PAGE_SIZE;
     for (size_t pg = 0; pg < stack_pages; pg++) {
-        uintptr_t vpage = USER_STACK_BASE + pg * PAGE_SIZE;
+        uintptr_t vpage = init_stack_base + pg * PAGE_SIZE;
         uintptr_t ppage = pmm_alloc_page();
         if (!ppage) {
             klog_error("ELF: Out of physical memory while allocating user stack!");
@@ -880,7 +914,7 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
         vmm_map_page(map, vpage, ppage, VMM_FLAG_USER | VMM_FLAG_WRITABLE | VMM_FLAG_PRESENT);
     }
 
-    info->user_stack = USER_STACK_BASE + USER_STACK_SIZE - 16; /* 16-byte aligned */
+    info->user_stack = stack_top - 16; /* 16-byte aligned */
     return 0;
 }
 

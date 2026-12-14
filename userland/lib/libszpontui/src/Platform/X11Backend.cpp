@@ -1,5 +1,8 @@
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <SzpontUI/Widgets/Window.hpp>
+#include <SzpontUI/Theme/Theme.hpp>
+#include <clocale>
+#include <X11/keysym.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -35,7 +38,58 @@ bool X11Backend::initialize() {
 
     screen_ = DefaultScreen(dpy_);
     root_ = RootWindow(dpy_, screen_);
-    wm_delete_window_ = XInternAtom(dpy_, "WM_DELETE_WINDOW", False);
+
+    static const char *atom_names[] = {
+        "WM_DELETE_WINDOW",
+        "CLIPBOARD",
+        "UTF8_STRING",
+        "TARGETS",
+        "_SZPONT_CLIPBOARD",
+        "INCR",
+        "_NET_WM_NAME",
+        "_NET_WORKAREA",
+        "_NET_WM_WINDOW_TYPE",
+        "_NET_WM_WINDOW_TYPE_DIALOG"
+    };
+    Atom atoms[10] = {};
+    XInternAtoms(dpy_, const_cast<char **>(atom_names), 10, False, atoms);
+    wm_delete_window_ = atoms[0];
+    clipboard_ = atoms[1];
+    utf8_ = atoms[2];
+    targets_ = atoms[3];
+    clipboard_data_ = atoms[4];
+    incr_ = atoms[5];
+    net_wm_name_ = atoms[6];
+    net_workarea_ = atoms[7];
+    net_wm_window_type_ = atoms[8];
+    net_wm_window_type_dialog_ = atoms[9];
+
+    static const unsigned char cursor_bits[] = {
+        0x01, 0x00, 0x03, 0x00, 0x07, 0x00, 0x0f, 0x00,
+        0x1f, 0x00, 0x3f, 0x00, 0x7f, 0x00, 0xff, 0x00,
+        0x7f, 0x00, 0x1f, 0x00, 0x3b, 0x00, 0x71, 0x00,
+        0xe0, 0x00, 0xc0, 0x01, 0x80, 0x01, 0x00, 0x00
+    };
+    static const unsigned char cursor_mask[] = {
+        0x03, 0x00, 0x07, 0x00, 0x0f, 0x00, 0x1f, 0x00,
+        0x3f, 0x00, 0x7f, 0x00, 0xff, 0x00, 0xff, 0x01,
+        0xff, 0x01, 0xff, 0x00, 0x7f, 0x00, 0xfb, 0x00,
+        0xf1, 0x01, 0xe0, 0x03, 0xc0, 0x03, 0x80, 0x01
+    };
+    Pixmap c_src = XCreateBitmapFromData(dpy_, root_, reinterpret_cast<const char *>(cursor_bits), 16, 16);
+    Pixmap c_msk = XCreateBitmapFromData(dpy_, root_, reinterpret_cast<const char *>(cursor_mask), 16, 16);
+    if (c_src && c_msk) {
+        XColor fg{}, bg{};
+        fg.red = 0xffff; fg.green = 0xffff; fg.blue = 0xffff; fg.flags = DoRed | DoGreen | DoBlue;
+        bg.red = 0x0000; bg.green = 0x0000; bg.blue = 0x0000; bg.flags = DoRed | DoGreen | DoBlue;
+        default_cursor_ = XCreatePixmapCursor(dpy_, c_src, c_msk, &fg, &bg, 0, 0);
+    }
+    if (c_src) XFreePixmap(dpy_, c_src);
+    if (c_msk) XFreePixmap(dpy_, c_msk);
+
+    setlocale(LC_CTYPE, "");
+    XSetLocaleModifiers("");
+    input_method_ = XOpenIM(dpy_, nullptr, nullptr, nullptr);
 
     has_shm_ = (XShmQueryExtension(dpy_) == True);
     if (has_shm_) {
@@ -50,14 +104,13 @@ bool X11Backend::initialize() {
 void X11Backend::shutdown() {
     if (!dpy_) return;
 
-    for (auto &pair : windows_) {
-        if (pair.second) {
-            if (pair.second->gc) XFreeGC(dpy_, pair.second->gc);
-            delete pair.second;
-        }
+    while (!windows_.empty()) destroy_window(windows_.begin()->second);
+    if (default_cursor_) {
+        XFreeCursor(dpy_, static_cast<Cursor>(default_cursor_));
+        default_cursor_ = 0;
     }
-    windows_.clear();
-
+    if (input_method_) XCloseIM(static_cast<XIM>(input_method_));
+    input_method_ = nullptr;
     XCloseDisplay(dpy_);
     dpy_ = nullptr;
 }
@@ -74,17 +127,19 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
     Visual *visual = DefaultVisual(dpy_, screen_);
 
     XSetWindowAttributes swa;
-    swa.background_pixel = 0x101726; // Szpont theme background
+    swa.background_pixel = current_theme().background().to_argb() & 0xFFFFFF;
     swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask |
                      ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
-                     StructureNotifyMask | FocusChangeMask;
+                     StructureNotifyMask | FocusChangeMask | PropertyChangeMask;
+    swa.cursor = static_cast<Cursor>(default_cursor_);
+    unsigned long attr_mask = CWBackPixel | CWEventMask | (default_cursor_ ? CWCursor : 0);
 
     Window_X11 x_win = XCreateWindow(
         dpy_, root_,
         100, 100,
         size.width, size.height,
         0, depth, InputOutput, visual,
-        CWBackPixel | CWEventMask, &swa
+        attr_mask, &swa
     );
 
     if (!x_win) {
@@ -93,38 +148,11 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
     }
 
     XStoreName(dpy_, x_win, title.c_str());
-    Atom net_wm_name = XInternAtom(dpy_, "_NET_WM_NAME", False);
-    Atom utf8_str = XInternAtom(dpy_, "UTF8_STRING", False);
-    XChangeProperty(dpy_, x_win, net_wm_name, utf8_str, 8, PropModeReplace,
-                    reinterpret_cast<const unsigned char*>(title.data()), title.size());
+    XChangeProperty(dpy_, x_win, static_cast<Atom>(net_wm_name_), static_cast<Atom>(utf8_), 8,
+                    PropModeReplace, reinterpret_cast<const unsigned char*>(title.data()), title.size());
 
     Atom protocols[] = { static_cast<Atom>(wm_delete_window_) };
     XSetWMProtocols(dpy_, x_win, protocols, 1);
-
-    static const unsigned char cursor_bits[] = {
-        0x01, 0x00, 0x03, 0x00, 0x07, 0x00, 0x0f, 0x00,
-        0x1f, 0x00, 0x3f, 0x00, 0x7f, 0x00, 0xff, 0x00,
-        0x7f, 0x00, 0x1f, 0x00, 0x3b, 0x00, 0x71, 0x00,
-        0xe0, 0x00, 0xc0, 0x01, 0x80, 0x01, 0x00, 0x00
-    };
-    static const unsigned char cursor_mask[] = {
-        0x03, 0x00, 0x07, 0x00, 0x0f, 0x00, 0x1f, 0x00,
-        0x3f, 0x00, 0x7f, 0x00, 0xff, 0x00, 0xff, 0x01,
-        0xff, 0x01, 0xff, 0x00, 0x7f, 0x00, 0xfb, 0x00,
-        0xf1, 0x01, 0xe0, 0x03, 0xc0, 0x03, 0x80, 0x01
-    };
-    Pixmap c_src = XCreateBitmapFromData(dpy_, root_, (const char *)cursor_bits, 16, 16);
-    Pixmap c_msk = XCreateBitmapFromData(dpy_, root_, (const char *)cursor_mask, 16, 16);
-    XColor fg, bg;
-    fg.red = 0xffff; fg.green = 0xffff; fg.blue = 0xffff; fg.flags = DoRed|DoGreen|DoBlue;
-    bg.red = 0x0000; bg.green = 0x0000; bg.blue = 0x0000; bg.flags = DoRed|DoGreen|DoBlue;
-    Cursor cur = XCreatePixmapCursor(dpy_, c_src, c_msk, &fg, &bg, 0, 0);
-    XFreePixmap(dpy_, c_src);
-    XFreePixmap(dpy_, c_msk);
-    if (cur != None) {
-        XDefineCursor(dpy_, x_win, cur);
-        XDefineCursor(dpy_, root_, cur);
-    }
 
     GC gc = XCreateGC(dpy_, x_win, 0, nullptr);
 
@@ -134,6 +162,11 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
     data->gc = gc;
     data->size = size;
 
+    if (input_method_) {
+        data->input_context = XCreateIC(static_cast<XIM>(input_method_),
+                                        XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                                        XNClientWindow, x_win, XNFocusWindow, x_win, nullptr);
+    }
     windows_[x_win] = data;
     return data;
 }
@@ -141,6 +174,15 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
 void X11Backend::destroy_window(void *handle) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
+    if (data->input_context) XDestroyIC(static_cast<XIC>(data->input_context));
+    if (clipboard_requestor_ == data->x_win) {
+        clipboard_requestor_ = 0;
+        paste_callback_ = {};
+        clipboard_chunks_.clear();
+        clipboard_incremental_ = false;
+    }
+    if (clipboard_owner_ == data->x_win) clipboard_owner_ = 0;
+
 
     if (data->use_shm) {
         auto *shminfo = reinterpret_cast<XShmSegmentInfo*>(data->shm_info);
@@ -174,10 +216,8 @@ void X11Backend::set_title(void *handle, const std::string &title) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
     XStoreName(dpy_, data->x_win, title.c_str());
-    Atom net_wm_name = XInternAtom(dpy_, "_NET_WM_NAME", False);
-    Atom utf8_str = XInternAtom(dpy_, "UTF8_STRING", False);
-    XChangeProperty(dpy_, data->x_win, net_wm_name, utf8_str, 8, PropModeReplace,
-                    reinterpret_cast<const unsigned char*>(title.data()), title.size());
+    XChangeProperty(dpy_, data->x_win, static_cast<Atom>(net_wm_name_), static_cast<Atom>(utf8_), 8,
+                    PropModeReplace, reinterpret_cast<const unsigned char*>(title.data()), title.size());
 }
 
 void X11Backend::resize_window(void *handle, Size size) {
@@ -228,6 +268,64 @@ void X11Backend::set_override_redirect(void *handle, bool val) {
 Size X11Backend::screen_size() const {
     if (!dpy_) return Size{1024, 768};
     return Size{DisplayWidth(dpy_, screen_), DisplayHeight(dpy_, screen_)};
+}
+
+int X11Backend::screen_depth() const {
+    if (!dpy_) return 24;
+    return DefaultDepth(dpy_, screen_);
+}
+
+std::string X11Backend::server_vendor() const {
+    if (!dpy_) return {};
+    const char *vendor = ServerVendor(dpy_);
+    return vendor ? std::string(vendor) : std::string{};
+}
+
+bool X11Backend::keyboard_repeat() const {
+    if (!dpy_) return true;
+    XKeyboardState state{};
+    XGetKeyboardControl(dpy_, &state);
+    return state.global_auto_repeat == AutoRepeatModeOn;
+}
+
+void X11Backend::set_keyboard_repeat(bool enabled) {
+    if (!dpy_) return;
+    XKeyboardControl ctrl{};
+    ctrl.auto_repeat_mode = enabled ? AutoRepeatModeOn : AutoRepeatModeOff;
+    XChangeKeyboardControl(dpy_, KBAutoRepeatMode, &ctrl);
+    XFlush(dpy_);
+}
+
+void X11Backend::pointer_control(int &accel_num, int &threshold) const {
+    accel_num = 2;
+    threshold = 4;
+    if (!dpy_) return;
+    int denom = 1;
+    XGetPointerControl(dpy_, &accel_num, &denom, &threshold);
+    if (denom > 1) accel_num = std::max(1, accel_num / denom);
+}
+
+void X11Backend::set_pointer_control(int accel_num, int threshold) {
+    if (!dpy_) return;
+    XChangePointerControl(dpy_, True, True, std::clamp(accel_num, 1, 8), 1, std::clamp(threshold, 0, 20));
+    XFlush(dpy_);
+}
+
+void X11Backend::set_window_size_hints(void *handle, Size base, Size inc, Size min_sz) {
+    auto *data = static_cast<X11WindowData *>(handle);
+    if (!dpy_ || !data) return;
+    XSizeHints *hints = XAllocSizeHints();
+    if (!hints) return;
+    hints->flags = PMinSize | PResizeInc | PBaseSize;
+    hints->base_width = std::max(0, base.width);
+    hints->base_height = std::max(0, base.height);
+    hints->width_inc = std::max(1, inc.width);
+    hints->height_inc = std::max(1, inc.height);
+    hints->min_width = std::max(1, min_sz.width);
+    hints->min_height = std::max(1, min_sz.height);
+    XSetWMNormalHints(dpy_, data->x_win, hints);
+    XFree(hints);
+    XFlush(dpy_);
 }
 
 void X11Backend::show_window(void *handle) {
@@ -367,12 +465,162 @@ void X11Backend::present(void *handle, const BitmapSurface &surface, const Rect 
     }
 }
 
+void X11Backend::set_app_id(void *handle, const std::string &id) {
+    auto *data = static_cast<X11WindowData *>(handle);
+    if (!dpy_ || !data || id.empty()) return;
+    XClassHint hint{const_cast<char *>(id.c_str()), const_cast<char *>(id.c_str())};
+    XSetClassHint(dpy_, data->x_win, &hint);
+}
+
+void X11Backend::copy_text(void *handle, const std::string &text) {
+    auto *data = static_cast<X11WindowData *>(handle);
+    if (!dpy_ || !data) return;
+    clipboard_text_ = text;
+    clipboard_owner_ = data->x_win;
+    XSetSelectionOwner(dpy_, clipboard_, data->x_win, CurrentTime);
+    XFlush(dpy_);
+}
+
+void X11Backend::paste_text(void *handle, std::function<void(const std::string &)> callback) {
+    auto *data = static_cast<X11WindowData *>(handle);
+    if (!dpy_ || !data) return;
+    auto owner = XGetSelectionOwner(dpy_, clipboard_);
+    if (!owner) return;
+    if (owner == clipboard_owner_) {
+        callback(clipboard_text_);
+        return;
+    }
+    clipboard_requestor_ = data->x_win;
+    paste_callback_ = std::move(callback);
+    clipboard_chunks_.clear();
+    clipboard_incremental_ = false;
+    XConvertSelection(dpy_, clipboard_, utf8_, clipboard_data_, clipboard_requestor_, CurrentTime);
+    XFlush(dpy_);
+}
+
+static KeyModifiers modifiers(unsigned int state) {
+    return {(state & ShiftMask) != 0, (state & ControlMask) != 0,
+            (state & Mod1Mask) != 0, (state & Mod4Mask) != 0};
+}
+
+static std::string key_text(XKeyEvent &event, XIC input_context, KeySym &symbol) {
+    char buffer[128]{};
+    if (input_context) {
+        Status status;
+        int length = Xutf8LookupString(input_context, &event, buffer, sizeof(buffer), &symbol, &status);
+        if (status == XLookupChars || status == XLookupBoth)
+            return std::string(buffer, static_cast<size_t>(length));
+        if (symbol != NoSymbol) return {};
+    }
+    int length = XLookupString(&event, buffer, sizeof(buffer), &symbol, nullptr);
+    std::string text;
+    unsigned long codepoint = symbol & 0xffffff;
+    if (!length && (symbol & 0xff000000) == 0x01000000 && codepoint <= 0x10ffff) {
+        if (codepoint < 0x80) return std::string(1, static_cast<char>(codepoint));
+        if (codepoint < 0x800) text += static_cast<char>(0xc0 | (codepoint >> 6));
+        else {
+            if (codepoint >= 0x10000) {
+                text += static_cast<char>(0xf0 | (codepoint >> 18));
+                text += static_cast<char>(0x80 | ((codepoint >> 12) & 63));
+            } else {
+                text += static_cast<char>(0xe0 | (codepoint >> 12));
+            }
+            text += static_cast<char>(0x80 | ((codepoint >> 6) & 63));
+        }
+        text += static_cast<char>(0x80 | (codepoint & 63));
+    }
+    for (int i = 0; i < length; ++i) {
+        auto byte = static_cast<unsigned char>(buffer[i]);
+        if (byte >= 128) text += static_cast<char>(0xc0 | (byte >> 6));
+        text += byte >= 128 ? static_cast<char>(0x80 | (byte & 63)) : buffer[i];
+    }
+    return text;
+}
+
 void X11Backend::pump_events() {
     if (!dpy_) return;
 
     while (XPending(dpy_) > 0) {
         XEvent xev;
         XNextEvent(dpy_, &xev);
+
+        if (xev.type == SelectionRequest && xev.xselectionrequest.selection == clipboard_) {
+            const auto &request = xev.xselectionrequest;
+            XEvent reply{};
+            reply.xselection = {SelectionNotify, 0, True, dpy_, request.requestor,
+                                request.selection, request.target, None, request.time};
+            Atom property = request.property ? request.property : request.target;
+            if (request.target == targets_) {
+                const Atom types[] = {targets_, utf8_};
+                XChangeProperty(dpy_, request.requestor, property, XA_ATOM, 32, PropModeReplace,
+                                reinterpret_cast<const unsigned char *>(types), 2);
+                reply.xselection.property = property;
+            } else if (request.target == utf8_) {
+                size_t limit = static_cast<size_t>(XMaxRequestSize(dpy_) - 16) * 4;
+                size_t offset = 0;
+                do {
+                    size_t length = std::min(limit, clipboard_text_.size() - offset);
+                    XChangeProperty(dpy_, request.requestor, property, utf8_, 8,
+                                    offset ? PropModeAppend : PropModeReplace,
+                                    reinterpret_cast<const unsigned char *>(clipboard_text_.data() + offset),
+                                    static_cast<int>(length));
+                    offset += length;
+                } while (offset < clipboard_text_.size());
+                reply.xselection.property = property;
+            }
+            XSendEvent(dpy_, request.requestor, False, NoEventMask, &reply);
+            XFlush(dpy_);
+            continue;
+        }
+        if (xev.type == SelectionClear && xev.xselectionclear.selection == clipboard_ &&
+            xev.xselectionclear.window == clipboard_owner_) {
+            clipboard_owner_ = 0;
+            clipboard_text_.clear();
+            continue;
+        }
+        const bool selection = xev.type == SelectionNotify &&
+                               xev.xselection.requestor == clipboard_requestor_;
+        const bool incremental = clipboard_incremental_ && xev.type == PropertyNotify &&
+                                 xev.xproperty.window == clipboard_requestor_ &&
+                                 xev.xproperty.atom == clipboard_data_ &&
+                                 xev.xproperty.state == PropertyNewValue;
+        if (paste_callback_ && (selection || incremental)) {
+            Atom type = None;
+            int format = 0;
+            unsigned long count = 0, more = 0;
+            unsigned char *data = nullptr;
+            constexpr long max_words = 2 * 1024 * 1024;
+            if ((!selection || xev.xselection.property == clipboard_data_) &&
+                XGetWindowProperty(dpy_, clipboard_requestor_, clipboard_data_, 0, max_words, True,
+                                   AnyPropertyType, &type, &format, &count, &more, &data) == Success) {
+                if (type == incr_) {
+                    clipboard_incremental_ = true;
+                    if (data) XFree(data);
+                    XFlush(dpy_);
+                    continue;
+                }
+                if (type == utf8_ && format == 8 && !more && count <=
+                    static_cast<unsigned long>(max_words * 4) - clipboard_chunks_.size()) {
+                    if (count) clipboard_chunks_.append(reinterpret_cast<const char *>(data), count);
+                    if (data) XFree(data);
+                    if (incremental && count) continue;
+                    auto callback = std::move(paste_callback_);
+                    clipboard_incremental_ = false;
+                    clipboard_requestor_ = 0;
+                    auto contents = std::move(clipboard_chunks_);
+                    callback(contents);
+                    continue;
+                }
+            }
+            if (data) XFree(data);
+            XDeleteProperty(dpy_, clipboard_requestor_, clipboard_data_);
+            clipboard_requestor_ = 0;
+            clipboard_incremental_ = false;
+            paste_callback_ = {};
+            clipboard_chunks_.clear();
+            continue;
+        }
+        if (XFilterEvent(&xev, None)) continue;
 
         if (raw_event_filter_ && raw_event_filter_(&xev)) {
             continue;
@@ -401,48 +649,59 @@ void X11Backend::pump_events() {
                 break;
             }
             case MotionNotify: {
-                MouseEvent me(EventType::MouseMove, Point{xev.xmotion.x, xev.xmotion.y});
+                MouseEvent me(EventType::MouseMove, Point{xev.xmotion.x, xev.xmotion.y},
+                              MouseButton{}, modifiers(xev.xmotion.state));
                 ui_win->handle_backend_event(me);
                 break;
             }
             case ButtonPress: {
+                if (xev.xbutton.button == Button4 || xev.xbutton.button == Button5) {
+                    MouseEvent wheel(EventType::MouseWheel, Point{xev.xbutton.x, xev.xbutton.y},
+                                     MouseButton{}, modifiers(xev.xbutton.state),
+                                     xev.xbutton.button == Button4 ? -1 : 1);
+                    ui_win->handle_backend_event(wheel);
+                    break;
+                }
                 MouseButton btn = MouseButton::Left;
                 if (xev.xbutton.button == Button2) btn = MouseButton::Middle;
                 else if (xev.xbutton.button == Button3) btn = MouseButton::Right;
 
-                MouseEvent me(EventType::MouseDown, Point{xev.xbutton.x, xev.xbutton.y}, btn);
+                MouseEvent me(EventType::MouseDown, Point{xev.xbutton.x, xev.xbutton.y}, btn, modifiers(xev.xbutton.state));
                 ui_win->handle_backend_event(me);
                 break;
             }
             case ButtonRelease: {
+                if (xev.xbutton.button > Button3) break;
                 MouseButton btn = MouseButton::Left;
                 if (xev.xbutton.button == Button2) btn = MouseButton::Middle;
                 else if (xev.xbutton.button == Button3) btn = MouseButton::Right;
 
-                MouseEvent me(EventType::MouseUp, Point{xev.xbutton.x, xev.xbutton.y}, btn);
+                MouseEvent me(EventType::MouseUp, Point{xev.xbutton.x, xev.xbutton.y}, btn, modifiers(xev.xbutton.state));
                 ui_win->handle_backend_event(me);
                 break;
             }
             case KeyPress: {
-                char text_buf[32] = {0};
-                KeySym ksym = NoSymbol;
-                XLookupString(&xev.xkey, text_buf, sizeof(text_buf) - 1, &ksym, nullptr);
-
-                KeyEvent ke(EventType::KeyDown, xev.xkey.keycode, static_cast<uint32_t>(ksym), text_buf);
+                KeySym symbol = NoSymbol;
+                auto contents = key_text(xev.xkey, static_cast<XIC>(data->input_context), symbol);
+                KeyEvent ke(EventType::KeyDown, xev.xkey.keycode, static_cast<uint32_t>(symbol),
+                            std::move(contents), modifiers(xev.xkey.state));
                 ui_win->handle_backend_event(ke);
                 break;
             }
             case KeyRelease: {
-                KeyEvent ke(EventType::KeyUp, xev.xkey.keycode, 0);
+                KeyEvent ke(EventType::KeyUp, xev.xkey.keycode, XLookupKeysym(&xev.xkey, 0),
+                            {}, modifiers(xev.xkey.state));
                 ui_win->handle_backend_event(ke);
                 break;
             }
             case FocusIn: {
+                if (data->input_context) XSetICFocus(static_cast<XIC>(data->input_context));
                 Event fe(EventType::GainedFocus);
                 ui_win->handle_backend_event(fe);
                 break;
             }
             case FocusOut: {
+                if (data->input_context) XUnsetICFocus(static_cast<XIC>(data->input_context));
                 Event fe(EventType::LostFocus);
                 ui_win->handle_backend_event(fe);
                 break;

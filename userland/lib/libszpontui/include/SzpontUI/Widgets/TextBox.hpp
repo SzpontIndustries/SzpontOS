@@ -38,7 +38,8 @@ private:
     std::string placeholder_;
     bool is_password_{false};
     size_t cursor_pos_{0};
-    Font font_;
+    void insert(std::string_view text);
+    bool selected_{false};
     bool cursor_visible_{true};
 };
 

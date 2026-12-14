@@ -41,6 +41,14 @@ struct input_id {
 #define EV_FF_STATUS 0x17
 #define EV_MAX       0x1f
 
+#define KEY_MAX      0x2ff
+#define LED_NUML     0x00
+#define LED_CAPSL    0x01
+#define LED_SCROLLL  0x02
+#define LED_COMPOSE  0x03
+#define LED_KANA     0x04
+#define LED_MAX      0x0f
+
 #define SYN_REPORT      0
 #define SYN_CONFIG      1
 #define SYN_MT_REPORT   2
@@ -71,10 +79,25 @@ struct input_id {
 
 #define EVIOCGVERSION   0x80044501
 #define EVIOCGID        0x80084502
+#define EVIOCGREP       0x80084503
+#define EVIOCSREP       0x40084503
+#define EVIOCGRAB       0x40044590
+
+#define BUS_PCI         0x01
+#define BUS_USB         0x03
+#define BUS_I8042       0x11
+
+struct vfs_node;
 
 void evdev_init(void);
 void evdev_push_mouse_packet(int dx, int dy, int dz, uint8_t buttons);
 void evdev_push_key(uint16_t keycode, bool pressed);
+void evdev_push_key_value(uint16_t keycode, int32_t value);
+
+/* Dynamic USB external keyboard registration (/dev/input/event2+) */
+int evdev_register_usb_keyboard(uint16_t vendor, uint16_t product, const char *name);
+void evdev_unregister_usb_keyboard(int idx);
+void evdev_push_usb_key(int dev_idx, uint16_t keycode, int32_t value);
 
 ssize_t evdev_mice_read(void *buf, size_t count);
 ssize_t evdev_mouse_event_read(void *buf, size_t count);
@@ -82,6 +105,8 @@ ssize_t evdev_kbd_event_read(void *buf, size_t count);
 bool evdev_mouse_has_events(void);
 bool evdev_kbd_has_events(void);
 bool evdev_mice_has_data(void);
+bool evdev_node_has_events(struct vfs_node *node);
+void evdev_poll_node_hint(struct vfs_node *node);
 
 int evdev_mouse_ioctl(uint64_t request, uintptr_t arg);
 int evdev_kbd_ioctl(uint64_t request, uintptr_t arg);

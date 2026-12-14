@@ -262,12 +262,12 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
 int fseek(FILE *stream, long offset, int whence) {
     if (!stream)
         return -1;
-    stream->has_unget = 0;
-    stream->eof = 0;
-    stream->buf_pos = 0;
-    stream->buf_end = 0;
 
     if (stream->is_memstream) {
+        stream->has_unget = 0;
+        stream->eof = 0;
+        stream->buf_pos = 0;
+        stream->buf_end = 0;
         long new_pos = 0;
         if (whence == SEEK_SET) {
             new_pos = offset;
@@ -287,6 +287,21 @@ int fseek(FILE *stream, long offset, int whence) {
         return 0;
     }
 
+    if (whence == SEEK_CUR) {
+        /* Reconcile unread buffer bytes and ungetc byte before relative lseek */
+        if (stream->buf && stream->buf_end > stream->buf_pos) {
+            offset -= (long)(stream->buf_end - stream->buf_pos);
+        }
+        if (stream->has_unget) {
+            offset -= 1;
+        }
+    }
+
+    stream->has_unget = 0;
+    stream->eof = 0;
+    stream->buf_pos = 0;
+    stream->buf_end = 0;
+
     off_t ret = lseek(stream->fd, (off_t)offset, whence);
     return (ret == (off_t)-1) ? -1 : 0;
 }
@@ -299,6 +314,9 @@ long ftell(FILE *stream) {
     long pos = (long)lseek(stream->fd, 0, SEEK_CUR);
     if (pos >= 0 && stream->buf && stream->buf_end > stream->buf_pos) {
         pos -= (long)(stream->buf_end - stream->buf_pos);
+    }
+    if (pos > 0 && stream->has_unget) {
+        pos -= 1;
     }
     return pos;
 }

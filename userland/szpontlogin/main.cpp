@@ -1,19 +1,6 @@
 /*
- * SzpontOS — Graphical Login & Display Manager (szpontlogin)
+ * SzpontOS graphical login manager
  * (C) Copyright by Szpont Industries. All rights reserved.
- *
- * Dedicated C++17 Display Manager built on SzpontUI.
- * Features:
- *   - Object-oriented C++17 architecture built on SzpontUI with MIT-SHM zero-copy presentation
- *   - Dynamic user discovery from /etc/passwd with system account filtering
- *   - Flexible configuration file support via /etc/szpontlogin.conf
- *   - Clean, modern English typography and glassmorphic cyber design
- *   - Fast-path keyboard rendering (< 1 ms latency) with cached background and widget bounds culling
- *   - Configurable graphical session desktop execution
- *   - POSIX/PAM credential authentication against /etc/passwd and /etc/shadow
- *   - Privilege dropping via initgroups(), setgid(), setuid()
- *   - Clean environment configuration (HOME, USER, LOGNAME, PATH, DISPLAY, XDG_*)
- *   - Session supervisor: re-displays login card upon user logout
  */
 
 #include <SzpontUI/SzpontUI.hpp>
@@ -38,6 +25,8 @@
 #include <fcntl.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
+#include <X11/XKBlib.h>
+#include <cctype>
 
 using namespace SzpontUI;
 
@@ -47,7 +36,7 @@ struct LoginConfig {
     std::string default_user{"szpont"};
     bool allow_root{true};
     uid_t min_uid{1000};
-    std::string title{"SZPONT EXPERIENCE"};
+    std::string title{"Welcome to SzpontOS"};
 
     static LoginConfig load(const std::string &path) {
         LoginConfig cfg;
@@ -75,10 +64,8 @@ struct LoginConfig {
             }
 
             while (*val == ' ' || *val == '\t') val++;
-            char *endv = val + strlen(val) - 1;
-            while (endv >= val && (*endv == ' ' || *endv == '\t' || *endv == '\r' || *endv == '\n')) {
-                *endv-- = '\0';
-            }
+            char *endv = val + strlen(val);
+            while (endv > val && isspace(static_cast<unsigned char>(endv[-1]))) *--endv = '\0';
 
             if (strcmp(key, "session_command") == 0) {
                 if (*val) cfg.session_command = val;
@@ -154,6 +141,9 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
         UserInfo u;
         u.username = uname;
         u.display_name = (pw->pw_gecos && *pw->pw_gecos) ? pw->pw_gecos : uname;
+        auto comma = u.display_name.find(',');
+        if (comma != std::string::npos) u.display_name.resize(comma);
+        if (u.display_name.empty()) u.display_name = uname;
         u.monogram = make_monogram(uname);
         u.uid = pw->pw_uid;
         u.gid = pw->pw_gid;
@@ -164,53 +154,16 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
     }
     endpwent();
 
-    // Order: default_user first, standard users sorted by UID, root last
     std::sort(users.begin(), users.end(), [&config](const UserInfo &a, const UserInfo &b) {
-        if (a.username == config.default_user) return true;
-        if (b.username == config.default_user) return false;
-        if (a.uid == 0) return false;
-        if (b.uid == 0) return true;
-        return a.uid < b.uid;
+        const auto rank = [&](const UserInfo &user) {
+            if (user.username == config.default_user) return 0;
+            return user.uid == 0 ? 2 : 1;
+        };
+        if (rank(a) != rank(b)) return rank(a) < rank(b);
+        return a.uid == b.uid ? a.username < b.username : a.uid < b.uid;
     });
 
-    if (users.empty()) {
-        UserInfo fallback;
-        fallback.username = "szpont";
-        fallback.display_name = "szpont";
-        fallback.monogram = "SZ";
-        fallback.uid = 1000;
-        fallback.gid = 1000;
-        fallback.home = "/home/szpont";
-        fallback.shell = "/bin/sh";
-        users.push_back(fallback);
-    }
-
     return users;
-}
-
-static std::string get_english_datetime() {
-    time_t now = time(nullptr);
-    struct tm *tm_info = localtime(&now);
-    if (!tm_info) return "";
-
-    static const char *days[] = {
-        "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
-    };
-    static const char *months[] = {
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December"
-    };
-
-    char buf[128];
-    snprintf(buf, sizeof(buf), "%s, %d %s %d   •   %02d:%02d:%02d",
-             days[tm_info->tm_wday % 7],
-             tm_info->tm_mday,
-             months[tm_info->tm_mon % 12],
-             tm_info->tm_year + 1900,
-             tm_info->tm_hour,
-             tm_info->tm_min,
-             tm_info->tm_sec);
-    return std::string(buf);
 }
 
 static bool authenticate_user(const std::string &username, const std::string &password, struct passwd **out_pw) {
@@ -251,545 +204,413 @@ static bool authenticate_user(const std::string &username, const std::string &pa
     return false;
 }
 
-class LoginWindow : public SzpontUI::Window {
+class LoginView final : public Widget {
 public:
-    LoginWindow(Size size, std::string title) : SzpontUI::Window(size, std::move(title)) {}
+    LoginView(SzpontUI::Window &window, LoginConfig config)
+        : Widget("Login"), window_(window), config_(std::move(config)) {
+        for (auto &item : std::vector<std::shared_ptr<Widget>>{
+                 theme_, power_, accounts_, password_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
+            add_child(item);
+        }
 
-    void set_on_key_event(std::function<void(KeyEvent&)> handler) {
-        key_handler_ = std::move(handler);
+        password_->set_password(true);
+        password_->set_placeholder("Password");
+        sign_in_->set_style(ButtonStyle::Primary);
+        theme_->set_symbol(Symbol::Sun);
+        power_->set_symbol(Symbol::Power);
+        accounts_->set_visible(false);
+        restart_->set_visible(false);
+        power_off_->set_visible(false);
+        leave_->set_visible(false);
+        console_->set_visible(false);
+
+        accounts_->on_selected.connect([this](int index) { choose_user(index); });
+        accounts_->on_activated.connect([this](int index) { choose_user(index); password_->set_focus(); });
+        password_->on_return_pressed.connect([this](const std::string &) { sign_in(); });
+        sign_in_->on_click.connect([this]() { sign_in(); });
+        theme_->on_click.connect([this]() {
+            auto &theme = ThemeManager::instance();
+            theme.select(theme.is_dark() ? "light" : "dark", 100, true);
+            theme_->set_text(theme.is_dark() ? "Light theme" : "Dark theme");
+            theme_->set_symbol(theme.is_dark() ? Symbol::Sun : Symbol::Moon);
+        });
+        power_->on_click.connect([this]() {
+            bool open = !restart_->is_visible();
+            if (!open) {
+                restart_->update();
+                power_off_->update();
+            }
+            restart_->set_visible(open);
+            power_off_->set_visible(open);
+            leave_->set_visible(open);
+            if (open) restart_->set_focus();
+            else power_->set_focus();
+        });
+        restart_->on_click.connect([this]() { confirm_power(false); });
+        power_off_->on_click.connect([this]() { confirm_power(true); });
+        console_->on_click.connect([]() { Application::instance()->quit(); });
+        leave_->on_click.connect([]() { Application::instance()->quit(); });
+        dialog_->on_dismissed.connect([this]() { power_->set_focus(); });
+        load_accounts();
     }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        const int gutter = std::clamp(width() / 22, 18, 68);
+        const bool wide = width() >= 980 && height() >= 500;
+        const int card_width = std::min(width() - gutter * 2, 418);
+        const int card_height = std::min(height() - 150, 423);
+        int card_x = wide ? std::min(width() - card_width - gutter, width() * 7 / 10 - card_width / 2)
+                          : (width() - card_width) / 2;
+        int card_y = wide ? (height() - card_height) / 2 : (height() - card_height) / 2 + 25;
+        card_ = {card_x, std::max(68, card_y), card_width, card_height};
+        int inner_x = card_.x + 24;
+        int inner_width = card_.width - 48;
+        int input_height = ThemeManager::instance().control_height() + 4;
+        const int form_y = card_.bottom() - input_height * 2 - 60;
+        accounts_->set_bounds({inner_x, card_.y + 136, inner_width, form_y - card_.y - 145});
+        password_->set_bounds({inner_x, form_y, inner_width, input_height});
+        sign_in_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
+        console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
+        theme_->set_bounds({gutter, height() - 55, 116, 35});
+        power_->set_bounds({width() - gutter - 112, height() - 55, 112, 35});
+        restart_->set_bounds({power_->bounds().x, height() - 178, 112, 35});
+        power_off_->set_bounds({power_->bounds().x, height() - 137, 112, 35});
+        leave_->set_bounds({power_->bounds().x, height() - 96, 112, 35});
+        int clock_left = std::max(gutter, width() / 6);
+        clock_rect_ = wide ? Rect{clock_left, height() / 2 - 82, card_.x - clock_left - gutter, 145}
+                           : Rect{0, card_.y - 75, width(), 68};
+        dialog_->arrange({0, 0, width(), height()});
+
+        auto path = default_wallpaper();
+        if (path != wallpaper_path_ || !wallpaper_ || wallpaper_->width() != width() ||
+            wallpaper_->height() != height()) {
+            wallpaper_ = load_artwork(path, {width(), height()}, true);
+            wallpaper_path_ = path;
+        }
+    }
+
+    void tick() {
+        if (session_ > 0) {
+            poll_session();
+            return;
+        }
+        auto now = time(nullptr);
+        char time_text[16]{}, date_text[96]{};
+        if (auto *local = localtime(&now)) {
+            static constexpr const char *days[] = {
+                "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
+            };
+            static constexpr const char *months[] = {
+                "January", "February", "March", "April", "May", "June", "July", "August",
+                "September", "October", "November", "December"
+            };
+            snprintf(time_text, sizeof(time_text), "%02d:%02d", local->tm_hour, local->tm_min);
+            snprintf(date_text, sizeof(date_text), "%s, %d %s", days[local->tm_wday],
+                     local->tm_mday, months[local->tm_mon]);
+        }
+        if (time_text != time_ || date_text != date_) {
+            time_ = time_text;
+            date_ = date_text;
+            update(clock_rect_.expanded_by(Insets{8}));
+        }
+        XkbStateRec state{};
+        auto *display = X11Backend::instance().display();
+        bool caps = XkbGetState(display, XkbUseCoreKbd, &state) == Success && (state.locked_mods & LockMask);
+        if (caps != caps_) {
+            caps_ = caps;
+            update(status_rect());
+        }
+    }
+
+    void focus_login() {
+        auto &backend = X11Backend::instance();
+        auto *handle = static_cast<X11WindowData *>(window_.backend_handle());
+        if (!handle) return;
+        XSetInputFocus(backend.display(), handle->x_win, RevertToPointerRoot, CurrentTime);
+        XFlush(backend.display());
+        if (users_.empty()) console_->set_focus();
+        else password_->set_focus();
+    }
+
+    void handle_escape() {
+        if (dialog_->is_visible()) { dialog_->dismiss(); return; }
+        if (restart_->is_visible()) { power_->on_click(); return; }
+        password_->clear();
+        if (!users_.empty()) password_->set_focus();
+    }
+
+protected:
+    void on_paint(Painter &painter) override {
+        const auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, theme.background());
+        if (wallpaper_) painter.draw_bitmap({0, 0}, *wallpaper_);
+
+        int gutter = theme_->pos().x;
+        painter.draw_bitmap({gutter, 20}, app_icon("szpont", "szpont", 28));
+        painter.fill_rounded_rect({gutter + 34, 20, 98, 28}, 8, theme.surface());
+        painter.draw_text({gutter + 44, 20, 86, 28}, "SzpontOS", theme.default_font(), theme.text_primary());
+
+        const bool wide = width() >= 980 && height() >= 500;
+        const auto alignment = wide ? TextAlignment::Left : TextAlignment::Center;
+        auto foreground = ThemeManager::instance().is_dark() ? Color(248, 248, 255) : Color(26, 28, 48);
+        int time_height = wide ? 98 : 43;
+        painter.draw_text({clock_rect_.x, clock_rect_.y, clock_rect_.width, time_height}, time_,
+                          theme.title_font().with_size(wide ? 78 : 36), foreground, alignment);
+        painter.draw_text({clock_rect_.x, clock_rect_.y + time_height, clock_rect_.width, 25},
+                          date_, theme.default_font().with_size(wide ? 18 : 13), foreground, alignment);
+
+        painter.draw_shadow(card_, 16, Color(0, 0, 0, 60));
+        painter.fill_rounded_rect(card_, theme.corner_radius_card(), theme.surface());
+        painter.draw_rounded_rect(card_, theme.corner_radius_card(), theme.surface_border());
+        Rect avatar{card_.x + 24, card_.y + 21, 48, 48};
+        painter.fill_rounded_rect(avatar, 15, theme.surface_active());
+        std::string monogram = users_.empty() ? "S" : users_[selected_].monogram;
+        painter.draw_text(avatar, monogram, theme.title_font(), theme.accent(), TextAlignment::Center);
+        painter.draw_text({avatar.right() + 12, avatar.y, card_.right() - avatar.right() - 34, 27},
+                          config_.title, theme.title_font(), theme.text_primary());
+        painter.draw_text({avatar.right() + 12, avatar.y + 26, card_.right() - avatar.right() - 34, 22},
+                          config_.session_name, theme.caption_font(), theme.text_secondary());
+        if (!users_.empty()) {
+            painter.draw_text({card_.x + 24, card_.y + 83, card_.width - 48, 30},
+                              users_[selected_].display_name, theme.title_font(), theme.text_primary());
+            painter.draw_text({card_.x + 24, card_.y + 113, card_.width - 48, 20},
+                              users_.size() > 1 ? "Choose an account" : users_[selected_].username,
+                              theme.caption_font(), theme.text_secondary());
+        } else {
+            painter.draw_text({card_.x + 24, card_.y + 93, card_.width - 48, 28},
+                              "No accounts are available", theme.title_font(), theme.text_primary());
+        }
+
+        const auto status = status_.empty() && caps_ ? "Caps Lock is on" : status_;
+        painter.draw_text(status_rect(), status, theme.caption_font(),
+                          error_ ? theme.danger() : theme.text_secondary());
+    }
+
+private:
+    Rect status_rect() const { return {card_.x + 24, card_.bottom() - 42, card_.width - 48, 24}; }
+
+    void set_status(std::string text, bool error = false) {
+        status_ = std::move(text);
+        error_ = error;
+        update(status_rect());
+    }
+
+    void load_accounts() {
+        std::string previous = users_.empty() ? config_.default_user : users_[selected_].username;
+        users_ = discover_users(config_);
+        std::vector<ListEntry> list;
+        selected_ = 0;
+        for (size_t i = 0; i < users_.size(); ++i) {
+            const auto &user = users_[i];
+            list.push_back({user.display_name, user.uid == 0 ? "Administrator" : user.username, {}});
+            if (user.username == previous) selected_ = i;
+        }
+        accounts_->set_entries(std::move(list));
+        accounts_->set_selected(static_cast<int>(selected_));
+        accounts_->set_visible(users_.size() > 1);
+        password_->set_visible(!users_.empty());
+        sign_in_->set_visible(!users_.empty());
+        console_->set_visible(users_.empty());
+    }
+
+    void choose_user(int index) {
+        if (index < 0 || static_cast<size_t>(index) >= users_.size() || selected_ == static_cast<size_t>(index))
+            return;
+        selected_ = static_cast<size_t>(index);
+        password_->clear();
+        set_status({});
+        update(card_);
+    }
+
+    void confirm_power(bool off) {
+        power_->on_click();
+        dialog_->present(off ? "Turn off SzpontOS?" : "Restart SzpontOS?",
+                         off ? "The computer will shut down." : "The computer will restart.",
+                         off ? "Power off" : "Restart", [this, off]() {
+            sync();
+            if (reboot(off ? RB_POWER_OFF : RB_AUTOBOOT) != 0)
+                set_status("This power action could not be completed.", true);
+        });
+    }
+
+    void sign_in() {
+        if (users_.empty() || session_ > 0) return;
+        struct passwd *account = nullptr;
+        bool valid = authenticate_user(users_[selected_].username, password_->text(), &account);
+        password_->clear();
+        if (!valid || !account ||
+            (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid)) {
+            set_status("Sign-in failed. Check your password.", true);
+            password_->set_focus();
+            return;
+        }
+
+        const UserInfo user{account->pw_name, {}, {}, account->pw_uid, account->pw_gid,
+                            account->pw_dir && *account->pw_dir ? account->pw_dir : "/",
+                            account->pw_shell && *account->pw_shell ? account->pw_shell : "/bin/sh"};
+        set_status("Starting your session…");
+        window_.render_and_present();
+        int reply[2];
+        if (pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) {
+            set_status("The session could not be started.", true);
+            return;
+        }
+        session_ = fork();
+        if (session_ == 0) {
+            close(reply[0]);
+            start_session(user, reply[1]);
+        }
+        close(reply[1]);
+        if (session_ < 0) {
+            close(reply[0]);
+            set_status("The session could not be started.", true);
+            return;
+        }
+        reply_ = reply[0];
+        launch_failed_ = false;
+        window_.hide();
+    }
+
+    [[noreturn]] void start_session(const UserInfo &user, int reply) {
+        auto fail = [reply]() {
+            int error = errno;
+            write(reply, &error, sizeof(error));
+            _exit(125);
+        };
+        auto *display = X11Backend::instance().display();
+        close(ConnectionNumber(display));
+        if (setsid() < 0) fail();
+        if (geteuid() == 0) {
+            if (initgroups(user.username.c_str(), user.gid) != 0 ||
+                setgid(user.gid) != 0 || setuid(user.uid) != 0) fail();
+        } else if (geteuid() != user.uid || getegid() != user.gid) {
+            errno = EPERM;
+            fail();
+        }
+        if (chdir(user.home.c_str()) != 0 && chdir("/") != 0) fail();
+        unsetenv("XDG_CONFIG_HOME");
+        unsetenv("XDG_DATA_HOME");
+        if (setenv("HOME", user.home.c_str(), 1) || setenv("USER", user.username.c_str(), 1) ||
+            setenv("LOGNAME", user.username.c_str(), 1) || setenv("SHELL", user.shell.c_str(), 1) ||
+            setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1) ||
+            setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) || setenv("XDG_SESSION_TYPE", "x11", 1)) fail();
+
+        std::vector<std::string> arguments;
+        const auto &command = config_.session_command;
+        size_t start = command.find_first_not_of(" \t");
+        while (start != std::string::npos) {
+            size_t end = command.find_first_of(" \t", start);
+            arguments.push_back(command.substr(start, end - start));
+            if (end == std::string::npos) break;
+            start = command.find_first_not_of(" \t", end);
+        }
+        if (arguments.empty()) arguments.push_back("/usr/bin/szpontdesktop");
+        std::vector<char *> argv;
+        for (auto &argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
+        execvp(argv.front(), argv.data());
+        if (arguments.front() == "/usr/bin/szpontdesktop") {
+            argv[0] = const_cast<char *>("/bin/szpontdesktop");
+            execvp(argv.front(), argv.data());
+        }
+        fail();
+        __builtin_unreachable();
+    }
+
+    void poll_session() {
+        if (reply_ >= 0) {
+            int error = 0;
+            auto size = read(reply_, &error, sizeof(error));
+            if (size > 0 || size == 0 || (errno != EAGAIN && errno != EINTR)) {
+                if (size > 0) {
+                    launch_failed_ = true;
+                    fprintf(stderr, "[szpontlogin] Session startup failed: %s\n", strerror(error));
+                }
+                close(reply_);
+                reply_ = -1;
+            }
+        }
+        int status = 0;
+        auto result = waitpid(session_, &status, WNOHANG);
+        if (result == 0 || (result < 0 && errno == EINTR)) return;
+        kill(-session_, SIGTERM);
+        session_ = -1;
+        if (reply_ >= 0) close(reply_);
+        reply_ = -1;
+
+        load_accounts();
+        const bool failed = launch_failed_ || result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+        set_status(failed ? "The desktop session ended unexpectedly. Try signing in again." : "", failed);
+        window_.show();
+        focus_login();
+        tick();
+        puts("[szpontlogin] Returned to sign-in.");
+        fflush(stdout);
+    }
+
+    SzpontUI::Window &window_;
+    LoginConfig config_;
+    std::shared_ptr<Button> theme_{std::make_shared<Button>("Light theme")};
+    std::shared_ptr<Button> power_{std::make_shared<Button>("Power")};
+    std::shared_ptr<ListBox> accounts_{std::make_shared<ListBox>()};
+    std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> sign_in_{std::make_shared<Button>("Sign in")};
+    std::shared_ptr<Button> restart_{std::make_shared<Button>("Restart")};
+    std::shared_ptr<Button> power_off_{std::make_shared<Button>("Power off")};
+    std::shared_ptr<Button> leave_{std::make_shared<Button>("Text console")};
+    std::shared_ptr<Button> console_{std::make_shared<Button>("Return to console")};
+    std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
+    std::vector<UserInfo> users_;
+    size_t selected_{0};
+    Rect card_, clock_rect_;
+    std::unique_ptr<BitmapSurface> wallpaper_;
+    std::string wallpaper_path_, time_, date_, status_;
+    pid_t session_{-1};
+    int reply_{-1};
+    bool launch_failed_{false};
+    bool caps_{false};
+    bool error_{false};
+};
+
+class LoginWindow final : public SzpontUI::Window {
+public:
+    explicit LoginWindow(Size size) : Window(size, "SzpontOS Sign In") {}
+    LoginView *view{nullptr};
 
 protected:
     void on_key_down(KeyEvent &event) override {
-        if (key_handler_) {
-            key_handler_(event);
-        }
+        if (event.keysym() == XK_Escape && view) view->handle_escape();
     }
-
-private:
-    std::function<void(KeyEvent&)> key_handler_;
 };
 
-class LoginRootWidget : public Widget {
-public:
-    LoginRootWidget(LoginWindow *win, const LoginConfig &config)
-        : Widget("LoginRootWidget"), window_(win), config_(config) {
-        current_time_str_ = get_english_datetime();
-        status_msg_ = "";
-        status_color_ = Color(148, 163, 184);
-
-        // Discover real system users from /etc/passwd
-        users_ = discover_users(config_);
-        selected_user_idx_ = 0;
-        for (size_t i = 0; i < users_.size(); ++i) {
-            if (users_[i].username == config_.default_user) {
-                selected_user_idx_ = i;
-                break;
-            }
+int main(int argc, char **argv) {
+    Application app(argc, argv, false);
+    auto &backend = X11Backend::instance();
+    if (!backend.display()) return 1;
+    auto window = std::make_shared<LoginWindow>(backend.screen_size());
+    window->set_app_id("szpontlogin");
+    window->set_override_redirect(true);
+    window->set_position({0, 0});
+    auto view = std::make_shared<LoginView>(*window, LoginConfig::load("/etc/szpontlogin.conf"));
+    window->view = view.get();
+    window->set_root_widget(view);
+    XSelectInput(backend.display(), backend.root_window(), StructureNotifyMask);
+    backend.set_raw_event_filter([&](const void *native) {
+        const auto &event = *static_cast<const XEvent *>(native);
+        if (event.type == ConfigureNotify && event.xconfigure.window == backend.root_window()) {
+            window->resize({event.xconfigure.width, event.xconfigure.height});
+            return true;
         }
-
-        // Dynamically instantiate user selection buttons
-        for (size_t i = 0; i < users_.size(); ++i) {
-            bool is_sel = (i == selected_user_idx_);
-            std::string label = (is_sel ? "● " : "○ ") + users_[i].username;
-            if (users_[i].uid == 0) {
-                label += " (Admin)";
-            } else if (users_[i].username == config_.default_user) {
-                label += " (Default)";
-            }
-
-            auto btn = std::make_shared<Button>(label);
-            btn->set_style(is_sel ? ButtonStyle::Primary : ButtonStyle::Default);
-            btn->on_click.connect([this, i]() {
-                select_user_by_index(i);
-            });
-            user_buttons_.push_back(btn);
-            add_child(btn);
-        }
-
-        password_box_ = std::make_shared<TextBox>();
-        password_box_->set_password(true);
-        password_box_->set_placeholder("Password...");
-
-        login_btn_ = std::make_shared<Button>("LOG IN");
-        login_btn_->set_style(ButtonStyle::Primary);
-
-        reboot_btn_ = std::make_shared<Button>("Restart (F1)");
-        reboot_btn_->set_style(ButtonStyle::Default);
-
-        shutdown_btn_ = std::make_shared<Button>("Power Off (F2)");
-        shutdown_btn_->set_style(ButtonStyle::Danger);
-
-        add_child(password_box_);
-        add_child(login_btn_);
-        add_child(reboot_btn_);
-        add_child(shutdown_btn_);
-
-        // Signal handlers
-        password_box_->on_return_pressed.connect([this](const std::string &) { do_login(); });
-        login_btn_->on_click.connect([this]() { do_login(); });
-
-        reboot_btn_->on_click.connect([]() {
-            sync();
-            reboot(RB_AUTOBOOT);
-        });
-
-        shutdown_btn_->on_click.connect([]() {
-            sync();
-            reboot(RB_POWER_OFF);
-        });
-    }
-
-    void update_time() {
-        current_time_str_ = get_english_datetime();
-        update(Rect{0, 0, bounds_.width, 48});
-    }
-
-    void select_user_by_index(size_t idx) {
-        if (idx >= users_.size()) return;
-        selected_user_idx_ = idx;
-
-        for (size_t i = 0; i < users_.size(); ++i) {
-            bool is_sel = (i == selected_user_idx_);
-            std::string label = (is_sel ? "● " : "○ ") + users_[i].username;
-            if (users_[i].uid == 0) {
-                label += " (Admin)";
-            } else if (users_[i].username == config_.default_user) {
-                label += " (Default)";
-            }
-            user_buttons_[i]->set_style(is_sel ? ButtonStyle::Primary : ButtonStyle::Default);
-            user_buttons_[i]->set_text(label);
-        }
-
-        password_box_->clear();
-        set_status("", Color(148, 163, 184));
-        password_box_->set_focus();
-
-        int card_w = 480;
-        int card_h = 390;
-        int card_x = (bounds_.width - card_w) / 2;
-        int card_y = (bounds_.height - card_h) / 2 + 16;
-        update(Rect{card_x, card_y, card_w, card_h});
-    }
-
-    void cycle_user(int delta = 1) {
-        if (users_.empty()) return;
-        size_t next = (selected_user_idx_ + users_.size() + delta) % users_.size();
-        select_user_by_index(next);
-    }
-
-    void clear_password() {
-        password_box_->clear();
-    }
-
-    void set_status(const std::string &msg, Color color) {
-        status_msg_ = msg;
-        status_color_ = color;
-        int card_w = 480;
-        int card_h = 390;
-        int card_x = (bounds_.width - card_w) / 2;
-        int card_y = (bounds_.height - card_h) / 2 + 16;
-        update(Rect{card_x + 10, card_y + 290, card_w - 20, 32});
-    }
-
-    void focus_password() {
-        password_box_->set_focus();
-    }
-
-    void do_login() {
-        if (users_.empty()) return;
-        const UserInfo &user = users_[selected_user_idx_];
-
-        struct passwd *pw = nullptr;
-        if (!authenticate_user(user.username, password_box_->text(), &pw) || !pw) {
-            printf("[szpontlogin] Authentication failed for user '%s'\n", user.username.c_str());
-            fflush(stdout);
-            set_status("Authentication failed. Incorrect password.", Color(239, 68, 68));
-            password_box_->clear();
-            password_box_->set_focus();
-            return;
-        }
-
-        set_status("Authentication successful. Launching desktop...", Color(16, 185, 129));
-        window_->render_and_present();
-
-        printf("[szpontlogin] User '%s' (UID %u, GID %u) authenticated. Spawning session '%s'...\n",
-               pw->pw_name, (unsigned int)pw->pw_uid, (unsigned int)pw->pw_gid,
-               config_.session_command.c_str());
-        fflush(stdout);
-
-        window_->hide();
-
-        pid_t pid = fork();
-        if (pid < 0) {
-            perror("[szpontlogin] fork failed");
-            window_->show();
-            set_status("Error: Failed to launch desktop session!", Color(239, 68, 68));
-            return;
-        }
-
-        if (pid == 0) {
-            // Child: Close X11 display socket
-            auto *x11 = dynamic_cast<X11Backend*>(&Application::instance()->backend());
-            if (x11 && x11->display()) {
-                close(ConnectionNumber(x11->display()));
-            }
-
-            setsid();
-
-            // 1. Supplementary Groups & Primary Credentials
-            initgroups(pw->pw_name, pw->pw_gid);
-            if (setgid(pw->pw_gid) != 0) {
-                perror("[szpontlogin] setgid failed");
-            }
-            if (setuid(pw->pw_uid) != 0) {
-                perror("[szpontlogin] setuid failed");
-            }
-
-            // 2. Working Directory
-            if (pw->pw_dir && *pw->pw_dir) {
-                chdir(pw->pw_dir);
-            }
-
-            // 3. User Environment
-            const char *disp_name = getenv("DISPLAY");
-            if (!disp_name || !*disp_name) disp_name = ":0";
-
-            setenv("USER", pw->pw_name, 1);
-            setenv("LOGNAME", pw->pw_name, 1);
-            setenv("HOME", pw->pw_dir ? pw->pw_dir : "/", 1);
-            setenv("SHELL", pw->pw_shell ? pw->pw_shell : "/bin/sh", 1);
-            setenv("DISPLAY", disp_name, 1);
-            setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1);
-            setenv("TERM", "xterm-256color", 0);
-            setenv("COLORTERM", "truecolor", 0);
-            setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1);
-            setenv("XDG_SESSION_TYPE", "x11", 1);
-            setenv("XDG_RUNTIME_DIR", "/tmp", 0);
-            setenv("ENV", "/etc/shrc", 0);
-            setenv("CROCUS_GEN8", "1", 0);
-            setenv("MESA_LOADER_DRIVER_OVERRIDE", "crocus", 0);
-
-            // 4. Tokenize and execute configured session binary
-            std::vector<std::string> args;
-            std::string cur;
-            for (char c : config_.session_command) {
-                if (c == ' ' || c == '\t') {
-                    if (!cur.empty()) {
-                        args.push_back(cur);
-                        cur.clear();
-                    }
-                } else {
-                    cur += c;
-                }
-            }
-            if (!cur.empty()) args.push_back(cur);
-            if (args.empty()) args.push_back("/usr/bin/szpontdesktop");
-
-            // Check /usr/bin vs /bin fallback
-            if (access(args[0].c_str(), X_OK) != 0) {
-                size_t slash = args[0].find_last_of('/');
-                std::string basename = (slash != std::string::npos) ? args[0].substr(slash + 1) : args[0];
-                if (access(("/bin/" + basename).c_str(), X_OK) == 0) {
-                    args[0] = "/bin/" + basename;
-                } else if (access(("/usr/bin/" + basename).c_str(), X_OK) == 0) {
-                    args[0] = "/usr/bin/" + basename;
-                }
-            }
-
-            std::vector<char*> session_argv;
-            for (auto &a : args) session_argv.push_back(&a[0]);
-            session_argv.push_back(nullptr);
-
-            extern char **environ;
-            execve(session_argv[0], session_argv.data(), environ);
-
-            perror("[szpontlogin] Failed to execute session binary");
-            _exit(1);
-        }
-
-        // Supervisor loop
-        int status = 0;
-        waitpid(pid, &status, 0);
-        printf("[szpontlogin] Session for user '%s' finished (exit code: %d).\n", pw->pw_name, status);
-        fflush(stdout);
-
-        kill(-pid, SIGTERM);
-        usleep(50000);
-        kill(-pid, SIGKILL);
-        while (waitpid(-1, nullptr, WNOHANG) > 0) {}
-
-        // Return to login screen
-        window_->show();
-        password_box_->clear();
-        set_status("", Color(148, 163, 184));
-        password_box_->set_focus();
-        window_->render_and_present();
-    }
-
-protected:
-    void arrange(Rect bounds) override {
-        Widget::arrange(bounds);
-        layout_elements(bounds.width, bounds.height);
-    }
-
-    void on_resize(ResizeEvent &event) override {
-        Widget::on_resize(event);
-        layout_elements(event.width(), event.height());
-    }
-
-    void layout_elements(int w, int h) {
-        int card_w = 480;
-        int card_h = 390;
-        int card_x = (w - card_w) / 2;
-        int card_y = (h - card_h) / 2 + 16;
-        if (card_x < 10) card_x = 10;
-        if (card_y < 55) card_y = 55;
-
-        // Top bar buttons
-        reboot_btn_->set_bounds(Rect{w - 265, 8, 120, 32});
-        shutdown_btn_->set_bounds(Rect{w - 135, 8, 120, 32});
-
-        // Dynamic user switcher buttons inside card
-        int n = (int)users_.size();
-        int total_w = card_w - 60;
-        int spacing = 8;
-
-        if (n <= 3) {
-            // Single row
-            int badge_w = (total_w - (n - 1) * spacing) / (n > 0 ? n : 1);
-            for (int i = 0; i < n; ++i) {
-                user_buttons_[i]->set_bounds(Rect{card_x + 30 + i * (badge_w + spacing), card_y + 124, badge_w, 38});
-            }
-        } else {
-            // Two rows
-            int badge_w = (total_w - spacing) / 2;
-            for (int i = 0; i < n; ++i) {
-                int row = i / 2;
-                int col = i % 2;
-                user_buttons_[i]->set_bounds(Rect{card_x + 30 + col * (badge_w + spacing),
-                                                  card_y + 124 + row * (34 + spacing),
-                                                  badge_w, 34});
-            }
-        }
-
-        // Password & Login button
-        password_box_->set_bounds(Rect{card_x + 30, card_y + 180, card_w - 60, 42});
-        login_btn_->set_bounds(Rect{card_x + 30, card_y + 236, card_w - 60, 44});
-
-        // Pre-render deep cyber background once per layout/resize
-        if (!bg_cache_ || bg_cache_->width() != w || bg_cache_->height() != h) {
-            bg_cache_ = std::make_unique<BitmapSurface>(w, h);
-            Painter bg_painter(*bg_cache_);
-            bg_painter.fill_gradient(Rect{0, 0, w, h}, Color(11, 15, 25), Color(18, 26, 44), true);
-            for (int y = 48; y < h; y += 48) {
-                bg_painter.draw_line(Point{0, y}, Point{w, y}, Color(30, 41, 59, 35), 1);
-            }
-            for (int x = 0; x < w; x += 64) {
-                bg_painter.draw_line(Point{x, 48}, Point{x, h}, Color(30, 41, 59, 35), 1);
-            }
-        }
-    }
-
-    void on_paint(Painter &painter) override {
-        int w = bounds_.width;
-        int h = bounds_.height;
-        Rect clip = painter.current_clip();
-
-        int card_w = 480;
-        int card_h = 390;
-        int card_x = (w - card_w) / 2;
-        int card_y = (h - card_h) / 2 + 16;
-        if (card_x < 10) card_x = 10;
-        if (card_y < 55) card_y = 55;
-
-        // Is the dirty clip completely contained within the opaque rectangular body of the card?
-        bool is_inside_card = (clip.x >= card_x && clip.right() <= card_x + card_w &&
-                               clip.y >= card_y + 16 && clip.bottom() <= card_y + card_h - 16);
-
-        if (is_inside_card) {
-            // Fast path: typing in password box or updating status message!
-            painter.fill_rect(clip, Color(19, 27, 44));
-        } else {
-            // 1. Deep Cyber Background Gradient from pre-rendered cache
-            if (bg_cache_) {
-                painter.draw_bitmap(Point{0, 0}, *bg_cache_, clip);
-            } else {
-                painter.fill_gradient(Rect{0, 0, w, h}, Color(11, 15, 25), Color(18, 26, 44), true);
-                for (int y = 48; y < h; y += 48) {
-                    painter.draw_line(Point{0, y}, Point{w, y}, Color(30, 41, 59, 35), 1);
-                }
-                for (int x = 0; x < w; x += 64) {
-                    painter.draw_line(Point{x, 48}, Point{x, h}, Color(30, 41, 59, 35), 1);
-                }
-            }
-
-            // 2. High-Tech Top Bar
-            Rect top_bar_rect{0, 0, w, 48};
-            if (clip.intersects(top_bar_rect)) {
-                painter.fill_rect(top_bar_rect, Color(15, 23, 42));
-                painter.draw_line(Point{0, 47}, Point{w, 47}, Color(56, 189, 248, 50), 1);
-
-                // Left Brand Badge
-                painter.fill_rounded_rect(Rect{16, 9, 90, 30}, 6, Color(14, 165, 233, 35));
-                painter.draw_rounded_rect(Rect{16, 9, 90, 30}, 6, Color(14, 165, 233, 180), 1);
-                painter.draw_text(Rect{16, 9, 90, 30}, "SzpontOS", SzpontUI::Font("Inter", 13, FontWeight::Bold),
-                                  Color(56, 189, 248), TextAlignment::Center, VerticalAlignment::Center);
-
-                painter.draw_text(Rect{116, 10, 200, 28}, "v0.1.0 • Higher-Half x86_64",
-                                  SzpontUI::Font("Inter", 12, FontWeight::Regular), Color(148, 163, 184),
-                                  TextAlignment::Left, VerticalAlignment::Center);
-
-                // Center Live Clock
-                painter.draw_text(Rect{0, 10, w, 28}, current_time_str_,
-                                  SzpontUI::Font("Inter", 13, FontWeight::Medium), Color(241, 245, 249),
-                                  TextAlignment::Center, VerticalAlignment::Center);
-            }
-        }
-
-        // 3. Center Glassmorphic Login Card
-        Rect card_area{card_x - 4, card_y - 4, card_w + 8, card_h + 8};
-        if (clip.intersects(card_area)) {
-            if (!is_inside_card) {
-                // Outer cyber glow rings
-                painter.draw_rounded_rect(Rect{card_x - 3, card_y - 3, card_w + 6, card_h + 6}, 19,
-                                          Color(0, 240, 255, 30), 2);
-                painter.draw_rounded_rect(Rect{card_x - 1, card_y - 1, card_w + 2, card_h + 2}, 17,
-                                          Color(0, 240, 255, 75), 1);
-
-                // Card body
-                painter.fill_rounded_rect(Rect{card_x, card_y, card_w, card_h}, 16, Color(19, 27, 44));
-                painter.draw_rounded_rect(Rect{card_x, card_y, card_w, card_h}, 16, Color(56, 189, 248, 140), 1);
-
-                // Top accent line inside card
-                painter.fill_rounded_rect(Rect{card_x + card_w / 2 - 35, card_y + 10, 70, 3}, 2, Color(0, 240, 255));
-            }
-
-            // User Avatar Circle
-            int avatar_size = 56;
-            int avatar_x = card_x + (card_w - avatar_size) / 2;
-            int avatar_y = card_y + 24;
-            Rect avatar_rect{avatar_x, avatar_y, avatar_size, avatar_size};
-            if (clip.intersects(avatar_rect)) {
-                painter.fill_rounded_rect(avatar_rect, avatar_size / 2, Color(30, 41, 59));
-                painter.draw_rounded_rect(avatar_rect, avatar_size / 2, Color(0, 240, 255), 2);
-
-                std::string monogram = (!users_.empty() && selected_user_idx_ < users_.size())
-                                     ? users_[selected_user_idx_].monogram : "SZ";
-                painter.draw_text(avatar_rect, monogram,
-                                  SzpontUI::Font("Inter", 16, FontWeight::Bold), Color(0, 240, 255),
-                                  TextAlignment::Center, VerticalAlignment::Center);
-            }
-
-            // Title
-            Rect title_rect{card_x, card_y + 86, card_w, 24};
-            if (clip.intersects(title_rect)) {
-                painter.draw_text(title_rect, config_.title,
-                                  SzpontUI::Font("Inter", 16, FontWeight::Bold), Color(248, 250, 252),
-                                  TextAlignment::Center, VerticalAlignment::Center);
-            }
-
-            // Status message (only drawn if set)
-            if (!status_msg_.empty()) {
-                Rect status_rect{card_x + 20, card_y + 296, card_w - 40, 22};
-                if (clip.intersects(status_rect)) {
-                    painter.draw_text(status_rect, status_msg_,
-                                      SzpontUI::Font("Inter", 12, FontWeight::Medium), status_color_,
-                                      TextAlignment::Center, VerticalAlignment::Center);
-                }
-            }
-
-            // Footer shortcuts
-            Rect foot1_rect{card_x, card_y + 334, card_w, 18};
-            if (clip.intersects(foot1_rect)) {
-                painter.draw_text(foot1_rect,
-                                  "[Enter] Log In   [Tab] Switch User   [F1] Restart   [F2] Power Off",
-                                  SzpontUI::Font("Inter", 11, FontWeight::Regular), Color(100, 116, 139),
-                                  TextAlignment::Center, VerticalAlignment::Center);
-            }
-
-            // Copyright footer
-            Rect foot2_rect{card_x, card_y + 358, card_w, 16};
-            if (clip.intersects(foot2_rect)) {
-                painter.draw_text(foot2_rect,
-                                  "SzpontOS © 2026 Szpont Industries. All rights reserved.",
-                                  SzpontUI::Font("Inter", 10, FontWeight::Regular), Color(71, 85, 105),
-                                  TextAlignment::Center, VerticalAlignment::Center);
-            }
-        }
-    }
-
-private:
-    LoginWindow *window_{nullptr};
-    LoginConfig config_;
-    std::vector<UserInfo> users_;
-    size_t selected_user_idx_{0};
-
-    std::string current_time_str_;
-    std::string status_msg_;
-    Color status_color_;
-    std::unique_ptr<BitmapSurface> bg_cache_;
-
-    std::vector<std::shared_ptr<Button>> user_buttons_;
-    std::shared_ptr<TextBox> password_box_;
-    std::shared_ptr<Button> login_btn_;
-    std::shared_ptr<Button> reboot_btn_;
-    std::shared_ptr<Button> shutdown_btn_;
-};
-
-int main(int argc, char *argv[]) {
-    Application app(argc, argv);
-
-    LoginConfig config = LoginConfig::load("/etc/szpontlogin.conf");
-
-    auto &backend = dynamic_cast<X11Backend&>(app.backend());
-    Size screen_size = backend.screen_size();
-    if (screen_size.width <= 0 || screen_size.height <= 0) {
-        screen_size = Size{1024, 768};
-    }
-
-    printf("[szpontlogin] Initializing SzpontLogin Display Manager (%dx%d)...\n",
-           screen_size.width, screen_size.height);
-    printf("[szpontlogin] Config loaded: session_command='%s', default_user='%s', allow_root=%d\n",
-           config.session_command.c_str(), config.default_user.c_str(), config.allow_root ? 1 : 0);
-    fflush(stdout);
-
-    auto win = std::make_shared<LoginWindow>(screen_size, "SzpontLogin");
-    win->set_position(Point{0, 0});
-    win->set_override_redirect(true);
-
-    auto root_widget = std::make_shared<LoginRootWidget>(win.get(), config);
-    win->set_root_widget(root_widget);
-
-    // Global keyboard shortcuts (F1 Reboot, F2 Poweroff, Tab/Arrows Cycle users, Esc Clear)
-    win->set_on_key_event([root_widget](KeyEvent &event) {
-        if (event.keysym() == 0xFFBE) { // XK_F1
-            sync();
-            reboot(RB_AUTOBOOT);
-        } else if (event.keysym() == 0xFFBF) { // XK_F2
-            sync();
-            reboot(RB_POWER_OFF);
-        } else if (event.keysym() == 0xFF09) { // XK_Tab
-            root_widget->cycle_user(1);
-        } else if (event.keysym() == 0xFF54 || event.keysym() == 0xFF53) { // Down / Right
-            root_widget->cycle_user(1);
-        } else if (event.keysym() == 0xFF52 || event.keysym() == 0xFF51) { // Up / Left
-            root_widget->cycle_user(-1);
-        } else if (event.keysym() == 0xFF1B) { // Escape
-            root_widget->clear_password();
-        }
+        return false;
     });
-
-    win->show();
-    root_widget->focus_password();
-
-    // Live clock update every 1000ms
-    app.set_interval(1000, [root_widget]() {
-        root_widget->update_time();
-    });
-
-    printf("[szpontlogin] Display Manager ready.\n");
+    view->tick();
+    window->show();
+    view->focus_login();
+    app.set_interval(250, [&]() { view->tick(); });
+    puts("[szpontlogin] Display Manager ready.");
     fflush(stdout);
-
-    return app.exec();
+    int status = app.exec();
+    backend.set_raw_event_filter({});
+    return status;
 }

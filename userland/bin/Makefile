@@ -56,7 +56,6 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/startx \
     $(ROOTFS_DIR)/usr/bin/sudo \
     $(ROOTFS_DIR)/usr/bin/szpontdetected \
-    $(ROOTFS_DIR)/usr/bin/szponterm \
     $(ROOTFS_DIR)/usr/bin/tail \
     $(ROOTFS_DIR)/usr/bin/top \
     $(ROOTFS_DIR)/usr/bin/uptime \
@@ -95,7 +94,6 @@ symlinks: $(BIN_PROGS) $(USR_BIN_PROGS)
 	@ln -sf /usr/bin/env $(ROOTFS_DIR)/bin/env
 	@ln -sf /usr/bin/startx $(ROOTFS_DIR)/bin/startx
 	@ln -sf /usr/bin/szpontdesktop $(ROOTFS_DIR)/bin/szpontdesktop
-	@ln -sf /usr/bin/szponterm $(ROOTFS_DIR)/bin/szponterm
 	@ln -sf /usr/bin/makaljer $(ROOTFS_DIR)/bin/makaljer
 	@ln -sf /usr/bin/szpontdetected $(ROOTFS_DIR)/bin/szpontdetected
 	@chmod 4755 $(ROOTFS_DIR)/usr/bin/sudo $(ROOTFS_DIR)/bin/su 2>/dev/null || true
@@ -148,19 +146,6 @@ $(ROOTFS_DIR)/usr/bin/donut: $(BUILD_DIR)/userland/bin/donut.o $(CRT0_O) | $(SYS
 	@rm -f $@
 	@echo "  [LD-DYN] $@"
 	@$(LD) $(USER_LDFLAGS) -pie $(CRT0_O) $< $(LIBM_SO) $(LIBC_SO) -o $@
-
-# Native X11 Terminal Emulator (szponterm)
-$(BUILD_DIR)/userland/bin/szponterm.o: $(ROOT_DIR)/userland/bin/szponterm.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
-	@mkdir -p $(BUILD_DIR)/userland/bin
-	@echo "  [CC-SZPONTERM] $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/szponterm.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
-
-$(ROOTFS_DIR)/usr/bin/szponterm: $(BUILD_DIR)/userland/bin/szponterm.o $(CRT0_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(ROOTFS_DIR)/usr/lib/libX11.so
-	@mkdir -p $(ROOTFS_DIR)/usr/bin
-	@rm -f $@
-	@echo "  [LD-SZPONTERM] $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lX11 -lxcb -lXau -lXdmcp -lm -lc -o $@
-	@chmod +x $@
 
 # Native X11 Artwork Viewer (makaljer)
 $(BUILD_DIR)/userland/bin/makaljer.o: $(ROOT_DIR)/userland/bin/makaljer.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin

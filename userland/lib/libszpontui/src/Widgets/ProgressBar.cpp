@@ -26,15 +26,17 @@ void ProgressBar::on_paint(Painter &painter) {
 
     // Track
     painter.fill_rounded_rect(r, radius, current_theme().control_bg());
-    painter.draw_rounded_rect(r, radius, current_theme().control_border(), 1);
 
     // Progress fill
     int fill_w = static_cast<int>(r.width * value_);
-    if (fill_w > 4) {
-        Rect fill_rect{0, 0, fill_w, r.height};
-        painter.fill_gradient(fill_rect, current_theme().accent(), current_theme().accent_hover(), false);
-        painter.fill_rounded_rect(fill_rect, radius, Color::transparent()); // ensure proper clipping
+    if (fill_w > 2) {
+        int inner_w = std::min(r.width - 2, std::max(2, fill_w - 2));
+        int inner_h = std::max(2, r.height - 2);
+        Rect fill_rect{1, 1, inner_w, inner_h};
+        painter.fill_rounded_rect(fill_rect, std::max(1, radius - 1), current_theme().accent());
     }
+
+    painter.draw_rounded_rect(r, radius, current_theme().control_border(), 1);
 }
 
 } // namespace SzpontUI

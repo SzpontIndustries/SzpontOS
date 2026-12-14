@@ -3,6 +3,7 @@
 #include <fs/inotify.h>
 #include <sched/process.h>
 #include <sched/sched.h>
+#include <sched/waitqueue.h>
 #include <mm/heap.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
@@ -22,6 +23,7 @@ static spinlock_t g_vfs_lock = SPINLOCK_INIT;
 
 void vfs_init(void) {
     spinlock_init(&g_vfs_lock);
+    vfs_poll_wq_init();
     memset(g_mounts, 0, sizeof(g_mounts));
     g_mount_count = 0;
 
@@ -808,8 +810,17 @@ void fd_release(file_descriptor_t *f) {
                 } else {
                     p->readers--;
                 }
+                if (p->rnode == f->node)
+                    p->rnode = NULL;
+                if (p->wnode == f->node)
+                    p->wnode = NULL;
                 if (p->readers <= 0 && p->writers <= 0) {
                     kfree(p);
+                } else {
+                    wait_queue_wake_all(&p->read_wq);
+                    wait_queue_wake_all(&p->write_wq);
+                    vfs_poll_wake(p->rnode);
+                    vfs_poll_wake(p->wnode);
                 }
                 kfree(f->node);
             } else if (f->node->ops && f->node->ops->close) {

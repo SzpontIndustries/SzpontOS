@@ -114,6 +114,35 @@ struct drm_syncobj_wait {
 #define DRM_EVENT_VBLANK        0x01
 #define DRM_EVENT_FLIP_COMPLETE 0x02
 
+enum drm_vblank_seq_type {
+    _DRM_VBLANK_ABSOLUTE = 0x0,
+    _DRM_VBLANK_RELATIVE = 0x1,
+    _DRM_VBLANK_HIGH_CRTC_MASK = 0x0000003e,
+    _DRM_VBLANK_EVENT = 0x4000000,
+    _DRM_VBLANK_FLIP = 0x8000000,
+    _DRM_VBLANK_NEXTONMISS = 0x10000000,
+    _DRM_VBLANK_SECONDARY = 0x20000000,
+    _DRM_VBLANK_SIGNAL = 0x40000000
+};
+
+struct drm_wait_vblank_request {
+    enum drm_vblank_seq_type type;
+    unsigned int sequence;
+    unsigned long signal;
+};
+
+struct drm_wait_vblank_reply {
+    enum drm_vblank_seq_type type;
+    unsigned int sequence;
+    long tval_sec;
+    long tval_usec;
+};
+
+union drm_wait_vblank {
+    struct drm_wait_vblank_request request;
+    struct drm_wait_vblank_reply reply;
+};
+
 struct drm_event {
     uint32_t type;
     uint32_t length;
@@ -139,6 +168,7 @@ struct drm_event_vblank {
 #define DRM_IOCTL_AUTH_MAGIC            DRM_IOW(0x11, struct drm_auth)
 #define DRM_IOCTL_PRIME_HANDLE_TO_FD    DRM_IOWR(0x2d, struct drm_prime_handle)
 #define DRM_IOCTL_PRIME_FD_TO_HANDLE    DRM_IOWR(0x2e, struct drm_prime_handle)
+#define DRM_IOCTL_WAIT_VBLANK           DRM_IOWR(0x3a, union drm_wait_vblank)
 #define DRM_IOCTL_SYNCOBJ_CREATE        DRM_IOWR(0xbf, struct drm_syncobj_create)
 #define DRM_IOCTL_SYNCOBJ_DESTROY       DRM_IOWR(0xc0, struct drm_syncobj_destroy)
 #define DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD  DRM_IOWR(0xc1, struct drm_syncobj_handle)

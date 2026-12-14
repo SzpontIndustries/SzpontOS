@@ -12,6 +12,7 @@
 #include <drivers/tty.h>
 #include <drivers/drm.h>
 #include <drivers/evdev.h>
+#include <drivers/usb.h>
 #include <drivers/serial.h>
 #include <drivers/random.h>
 #include <drivers/pty.h>
@@ -293,6 +294,7 @@ void _start(void) {
         klog_warn("Could not spawn /bin/init, attempting /bin/sh...");
         init_proc = elf_spawn("/bin/sh", "sh");
     }
+    usb_start_worker();
 
     if (init_proc) {
         klog_info("Initial Ring 3 process spawned successfully (PID %d)", init_proc->pid);

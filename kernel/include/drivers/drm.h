@@ -93,6 +93,7 @@ typedef struct drm_syncobj {
 } drm_syncobj_t;
 
 void drm_init(void);
+void drm_set_device_nodes(vfs_node_t *card_node, vfs_node_t *card_alias_node);
 int drm_ioctl(uint64_t request, void *argp);
 int drm_render_ioctl(uint64_t request, void *argp);
 int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void **out_vaddr);

@@ -156,6 +156,7 @@ static int inotify_vfs_close(vfs_node_t *node) {
         spinlock_release(&inst->lock);
 
         wait_queue_wake_all(&inst->wq);
+        vfs_poll_wake(node);
         kfree(inst);
         node->device_data = NULL;
     }
@@ -216,6 +217,7 @@ int64_t sys_inotify_init1(int flags) {
     node->flags = VFS_TYPE_CHARDEVICE;
     node->ops = &g_inotify_ops;
     node->device_data = inst;
+    inst->node = node;
 
     file_descriptor_t *fdesc = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
     if (!fdesc) {
@@ -408,6 +410,8 @@ void inotify_emit(const char *path, const char *name, uint32_t mask, uint32_t co
         }
         spinlock_release(&inst->lock);
         wait_queue_wake_all(&inst->wq);
+        if (inst->node)
+            vfs_poll_wake(inst->node);
         inst = inst->global_next;
     }
     spinlock_release(&g_inotify_global_lock);

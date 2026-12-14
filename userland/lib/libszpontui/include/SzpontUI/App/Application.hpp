@@ -13,6 +13,7 @@ class Window;
 class Application {
 public:
     Application(int &argc, char **argv);
+    Application(int &argc, char **argv, bool user_appearance);
     virtual ~Application();
 
     static Application *instance() { return instance_; }
@@ -27,6 +28,9 @@ public:
     TimerId set_interval(int ms, std::function<void()> callback);
     void cancel_timer(TimerId id);
 
+    void watch_fd(int fd, std::function<void()> callback);
+    void unwatch_fd(int fd);
+
     IPlatformBackend &backend() { return *backend_; }
 
 private:
@@ -38,10 +42,16 @@ private:
         std::function<void()> callback;
     };
 
+    struct WatchedFd {
+        int fd;
+        std::function<void()> callback;
+    };
+
     static Application *instance_;
     std::unique_ptr<IPlatformBackend> backend_;
     std::vector<Window*> windows_;
     std::vector<ActiveTimer> timers_;
+    std::vector<WatchedFd> watched_fds_;
     TimerId next_timer_id_{0};
 
     bool running_{false};

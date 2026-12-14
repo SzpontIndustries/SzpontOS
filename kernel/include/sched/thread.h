@@ -7,6 +7,8 @@
 typedef int32_t tid_t;
 struct process;
 
+#define KERNEL_STACK_SIZE (32 * 1024)
+
 typedef enum {
     THREAD_READY = 0,
     THREAD_RUNNING = 1,
@@ -21,7 +23,7 @@ typedef struct thread {
     thread_state_t state;
     volatile int32_t running_cpu;  /* CPU ID currently executing this thread, or -1 */
 
-    uintptr_t kernel_stack_bottom; /* 16 KiB allocated stack base */
+    uintptr_t kernel_stack_bottom; /* KERNEL_STACK_SIZE allocated stack base */
     uintptr_t kernel_stack_top;    /* Top of kernel stack (TSS.rsp0) */
     uintptr_t rsp;                 /* Current saved kernel RSP during switch */
     uintptr_t user_stack;          /* User mode stack pointer */

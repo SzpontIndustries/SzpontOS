@@ -16,8 +16,6 @@
 #include <arch/x86_64/gdt.h>
 #include <mm/usercopy.h>
 
-#define KERNEL_STACK_SIZE (16 * 1024)
-
 static pid_t g_next_id = 0;
 static list_node_t g_process_list = LIST_HEAD_INIT(g_process_list);
 static spinlock_t g_process_lock = SPINLOCK_INIT;
@@ -252,7 +250,7 @@ thread_t *thread_create(process_t *proc, void (*entry_point)(void), bool is_user
     list_init(&t->futex_node);
     memcpy(t->fpu_state, g_default_fpu_state, 512);
 
-    /* Allocate 16 KiB kernel stack */
+    /* Allocate KERNEL_STACK_SIZE kernel stack */
     size_t stack_pages = KERNEL_STACK_SIZE / PAGE_SIZE;
     uintptr_t stack_phys = pmm_alloc_pages(stack_pages);
     if (!stack_phys) {

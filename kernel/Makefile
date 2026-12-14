@@ -54,8 +54,11 @@ KERNEL_C_SRCS := \
     $(ROOT_DIR)/kernel/src/drivers/acpi.c \
     $(ROOT_DIR)/kernel/src/drivers/ioapic.c \
     $(ROOT_DIR)/kernel/src/drivers/usb/usb.c \
+    $(ROOT_DIR)/kernel/src/drivers/usb/hub.c \
     $(ROOT_DIR)/kernel/src/drivers/usb/xhci.c \
     $(ROOT_DIR)/kernel/src/drivers/usb/ehci.c \
+    $(ROOT_DIR)/kernel/src/drivers/usb/ohci.c \
+    $(ROOT_DIR)/kernel/src/drivers/usb/uhci.c \
     $(ROOT_DIR)/kernel/src/drivers/usb/hid.c \
     $(ROOT_DIR)/kernel/src/drivers/rtc.c \
     $(ROOT_DIR)/kernel/src/drivers/ata.c \

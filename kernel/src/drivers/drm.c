@@ -14,6 +14,7 @@
 #include <mm/usercopy.h>
 #include <sched/process.h>
 #include <sched/sched.h>
+#include <sched/waitqueue.h>
 #include <arch/x86_64/io.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
@@ -67,6 +68,22 @@ static struct drm_mode_modeinfo g_active_mode;
 
 static pid_t g_drm_master_pid = 0;
 static bool g_drm_initialized = false;
+static vfs_node_t *g_drm_card_node = NULL;
+static vfs_node_t *g_drm_card_alias_node = NULL;
+
+void drm_set_device_nodes(vfs_node_t *card_node, vfs_node_t *card_alias_node) {
+    g_drm_card_node = card_node;
+    g_drm_card_alias_node = card_alias_node;
+}
+
+static void drm_wake_pollers(void) {
+    vfs_node_t *n0 = g_drm_card_node;
+    vfs_node_t *n1 = g_drm_card_alias_node;
+    if (n0)
+        vfs_poll_wake(n0);
+    if (n1)
+        vfs_poll_wake(n1);
+}
 
 static uint32_t g_next_bo_handle = 1;
 static uint32_t g_next_fb_id = 100;
@@ -1003,7 +1020,7 @@ static int drm_ioctl_dirty_fb(struct drm_mode_fb_dirty_cmd *user_dirty) {
     return 0;
 }
 
-static void drm_queue_flip_event(uint32_t crtc_id, uint64_t user_data) {
+static void drm_queue_event_locked(uint32_t event_type, uint32_t crtc_id, uint64_t user_data) {
     if (g_drm_events.count >= DRM_MAX_EVENTS) {
         g_drm_events.head = (g_drm_events.head + 1) % DRM_MAX_EVENTS;
         g_drm_events.count--;
@@ -1014,7 +1031,7 @@ static void drm_queue_flip_event(uint32_t crtc_id, uint64_t user_data) {
     uint32_t usec = (uint32_t)((now_ns % 1000000000ULL) / 1000);
 
     struct drm_event_vblank *ev = &g_drm_events.events[g_drm_events.tail];
-    ev->base.type = DRM_EVENT_FLIP_COMPLETE;
+    ev->base.type = event_type;
     ev->base.length = sizeof(struct drm_event_vblank);
     ev->user_data = user_data;
     ev->tv_sec = sec;
@@ -1065,11 +1082,54 @@ static int drm_ioctl_page_flip(struct drm_mode_crtc_page_flip *user_flip) {
         drm_blit_to_screen((const uint32_t *)bo->kernel_virt, stride_pixels, 0, 0, w, h);
     }
 
+    bool wake = false;
     if (flip->flags & DRM_MODE_PAGE_FLIP_EVENT) {
-        drm_queue_flip_event(flip->crtc_id, flip->user_data);
+        drm_queue_event_locked(DRM_EVENT_FLIP_COMPLETE, flip->crtc_id, flip->user_data);
+        wake = true;
     }
 
     spinlock_release(&g_drm_lock);
+    if (wake)
+        drm_wake_pollers();
+    return 0;
+}
+
+static int drm_ioctl_wait_vblank(union drm_wait_vblank *user_vbl) {
+    if (!user_vbl)
+        return -22;
+
+    union drm_wait_vblank vbl;
+    if (!drm_copy_from_user(&vbl, (uintptr_t)user_vbl, sizeof(vbl)))
+        return -14;
+
+    uint64_t now_ns = rtc_get_monotonic_ns();
+    uint32_t seq_base = (uint32_t)(now_ns / 16666667ULL); /* ~60 Hz synthetic monotonic vblank */
+    bool send_event = (vbl.request.type & _DRM_VBLANK_EVENT) != 0;
+    unsigned int req_seq = vbl.request.sequence;
+    uint64_t user_data = (uint64_t)vbl.request.signal;
+
+    spinlock_acquire(&g_drm_lock);
+    if (seq_base > g_vblank_sequence)
+        g_vblank_sequence = seq_base;
+    if (vbl.request.type & _DRM_VBLANK_RELATIVE)
+        g_vblank_sequence += (req_seq ? req_seq : 0);
+    else if (req_seq > g_vblank_sequence)
+        g_vblank_sequence = req_seq;
+
+    uint32_t out_seq = g_vblank_sequence;
+    if (send_event)
+        drm_queue_event_locked(DRM_EVENT_VBLANK, g_crtc.crtc_id, user_data);
+    spinlock_release(&g_drm_lock);
+
+    if (send_event)
+        drm_wake_pollers();
+
+    vbl.reply.type = vbl.request.type;
+    vbl.reply.sequence = out_seq;
+    vbl.reply.tval_sec = (long)(now_ns / 1000000000ULL);
+    vbl.reply.tval_usec = (long)((now_ns % 1000000000ULL) / 1000ULL);
+    if (!drm_copy_to_user((uintptr_t)user_vbl, &vbl, sizeof(vbl)))
+        return -14;
     return 0;
 }
 
@@ -2300,6 +2360,9 @@ int drm_ioctl(uint64_t request, void *argp) {
     case DRM_IOCTL_PRIME_FD_TO_HANDLE:
         return drm_ioctl_prime_fd_to_handle((struct drm_prime_handle *)argp);
 
+    case DRM_IOCTL_WAIT_VBLANK:
+        return drm_ioctl_wait_vblank((union drm_wait_vblank *)argp);
+
     case DRM_IOCTL_SYNCOBJ_CREATE:
         return drm_ioctl_syncobj_create((struct drm_syncobj_create *)argp);
 
@@ -2461,6 +2524,9 @@ int drm_render_ioctl(uint64_t request, void *argp) {
 
     case DRM_IOCTL_PRIME_FD_TO_HANDLE:
         return drm_ioctl_prime_fd_to_handle((struct drm_prime_handle *)argp);
+
+    case DRM_IOCTL_WAIT_VBLANK:
+        return drm_ioctl_wait_vblank((union drm_wait_vblank *)argp);
 
     case DRM_IOCTL_SYNCOBJ_CREATE:
         return drm_ioctl_syncobj_create((struct drm_syncobj_create *)argp);

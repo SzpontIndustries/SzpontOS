@@ -1,0 +1,1478 @@
+/*
+ * SzpontOS System & Experience Settings Center
+ * (C) Copyright by Szpont Industries. All rights reserved.
+ */
+#include <SzpontUI/SzpontUI.hpp>
+#include <X11/keysym.h>
+#include <arpa/inet.h>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/utsname.h>
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace SzpontUI;
+
+namespace {
+
+std::string trim(const std::string &text) {
+    auto first = text.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    return text.substr(first, text.find_last_not_of(" \t\r\n") - first + 1);
+}
+
+std::string lower_str(std::string s) {
+    for (char &c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+std::vector<std::string> split_csv(const std::string &s) {
+    std::vector<std::string> out;
+    std::string cur;
+    for (char c : s) {
+        if (c == ',') {
+            auto t = trim(cur);
+            if (!t.empty()) out.push_back(t);
+            cur.clear();
+        } else {
+            cur += c;
+        }
+    }
+    auto t = trim(cur);
+    if (!t.empty()) out.push_back(t);
+    return out;
+}
+
+std::string join_csv(const std::vector<std::string> &items) {
+    std::string out;
+    for (const auto &item : items) {
+        if (!out.empty()) out += ",";
+        out += item;
+    }
+    return out;
+}
+
+bool read_file_lines(const std::string &path, std::vector<std::string> &lines) {
+    FILE *f = fopen(path.c_str(), "r");
+    if (!f) return false;
+    lines.clear();
+    char buf[512];
+    while (fgets(buf, sizeof(buf), f)) lines.emplace_back(buf);
+    fclose(f);
+    return true;
+}
+
+bool write_file_text(const std::string &path, const std::string &content) {
+    FILE *f = fopen(path.c_str(), "w");
+    if (!f) return false;
+    bool ok = fwrite(content.data(), 1, content.size(), f) == content.size();
+    ok = fflush(f) == 0 && ok;
+    ok = fclose(f) == 0 && ok;
+    return ok;
+}
+
+std::string unquote(std::string s) {
+    s = trim(s);
+    if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\'')))
+        return s.substr(1, s.size() - 2);
+    return s;
+}
+
+std::string format_kb(size_t kb) {
+    char buf[48];
+    if (kb < 1024) snprintf(buf, sizeof(buf), "%zu KB", kb);
+    else if (kb < 1024 * 1024) snprintf(buf, sizeof(buf), "%.1f MB", kb / 1024.0);
+    else snprintf(buf, sizeof(buf), "%.2f GB", kb / (1024.0 * 1024.0));
+    return buf;
+}
+
+std::string format_uptime(uint32_t sec) {
+    uint32_t d = sec / 86400;
+    uint32_t h = (sec % 86400) / 3600;
+    uint32_t m = (sec % 3600) / 60;
+    uint32_t s = sec % 60;
+    char buf[64];
+    if (d > 0) snprintf(buf, sizeof(buf), "%ud %02uh %02um %02us", d, h, m, s);
+    else snprintf(buf, sizeof(buf), "%02uh %02um %02us", h, m, s);
+    return buf;
+}
+
+void spawn_detached(const char *program) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        const char *argv[] = {program, nullptr};
+        execvp(program, const_cast<char *const *>(argv));
+        _exit(127);
+    }
+}
+
+struct NetIfInfo {
+    std::string name;
+    std::string ip;
+    std::string netmask;
+    bool up{false};
+    bool loopback{false};
+};
+
+struct FsMountInfo {
+    std::string name;
+    std::string mount_point;
+    std::string summary;
+};
+
+struct SystemSnapshot {
+    std::string os_name{"SzpontOS"};
+    std::string os_version{"1.0"};
+    std::string build_id;
+    std::string kernel{"SzpontOS x86_64"};
+    std::string cpu_model{"x86_64 Processor"};
+    int cpu_cores{1};
+    size_t mem_total_kb{0};
+    size_t mem_free_kb{0};
+    size_t mem_used_kb{0};
+    uint32_t uptime_sec{0};
+    std::string gpu_driver{"Framebuffer / Modesetting"};
+    std::string hostname{"szpontos-box"};
+    std::string dns1{"10.0.2.3"};
+    std::string dns2{"1.1.1.1"};
+    bool network_enable{true};
+    bool httpd_enable{true};
+    bool sshd_enable{true};
+    bool httpd_running{false};
+    bool sshd_running{false};
+    std::string login_title{"Welcome to SzpontOS"};
+    std::string login_default_user{"szpont"};
+    bool login_allow_root{true};
+    std::vector<NetIfInfo> interfaces;
+    std::vector<FsMountInfo> mounts;
+};
+
+SystemSnapshot collect_snapshot() {
+    SystemSnapshot snap;
+
+    struct utsname uts {};
+    if (uname(&uts) == 0) {
+        snap.kernel = std::string(uts.sysname) + " " + uts.release + " (" + uts.machine + ")";
+    }
+
+    std::vector<std::string> lines;
+    if (read_file_lines("/etc/os-release", lines)) {
+        for (const auto &line : lines) {
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            auto k = trim(line.substr(0, eq));
+            auto v = unquote(line.substr(eq + 1));
+            if (k == "PRETTY_NAME" && !v.empty()) snap.os_name = v;
+            else if (k == "VERSION_ID" && !v.empty()) snap.os_version = v;
+            else if (k == "BUILD_ID" && !v.empty()) snap.build_id = v;
+        }
+    }
+
+    if (read_file_lines("/proc/cpuinfo", lines)) {
+        int cores = 0;
+        for (const auto &line : lines) {
+            if (line.rfind("processor", 0) == 0) ++cores;
+            else if (line.rfind("model name", 0) == 0) {
+                auto colon = line.find(':');
+                if (colon != std::string::npos) snap.cpu_model = trim(line.substr(colon + 1));
+            }
+        }
+        if (cores > 0) snap.cpu_cores = cores;
+    }
+
+    if (read_file_lines("/proc/meminfo", lines)) {
+        for (const auto &line : lines) {
+            if (line.rfind("MemTotal:", 9) == 0) snap.mem_total_kb = strtoul(line.c_str() + 9, nullptr, 10);
+            else if (line.rfind("MemFree:", 8) == 0) snap.mem_free_kb = strtoul(line.c_str() + 8, nullptr, 10);
+        }
+        snap.mem_used_kb = snap.mem_total_kb > snap.mem_free_kb ? (snap.mem_total_kb - snap.mem_free_kb) : 0;
+    }
+
+    if (FILE *f = fopen("/proc/uptime", "r")) {
+        double up = 0.0;
+        if (fscanf(f, "%lf", &up) == 1 && up >= 0.0) snap.uptime_sec = static_cast<uint32_t>(up);
+        fclose(f);
+    }
+
+    // DRM GPU driver probe
+    int drm_fd = open("/dev/dri/card0", O_RDONLY | O_CLOEXEC);
+    if (drm_fd >= 0) {
+        struct {
+            int version_major, version_minor, version_patchlevel;
+            size_t name_len;
+            char *name;
+            size_t date_len;
+            char *date;
+            size_t desc_len;
+            char *desc;
+        } ver{};
+        char name_buf[64]{};
+        ver.name = name_buf;
+        ver.name_len = sizeof(name_buf) - 1;
+        if (ioctl(drm_fd, 0xc0406400, &ver) == 0 && name_buf[0]) {
+            snap.gpu_driver = std::string(name_buf) + " (DRM/KMS)";
+        }
+        close(drm_fd);
+    }
+
+    // Hostname
+    char hbuf[256]{};
+    if (gethostname(hbuf, sizeof(hbuf)) == 0 && hbuf[0]) snap.hostname = hbuf;
+    else if (read_file_lines("/etc/hostname", lines) && !lines.empty()) snap.hostname = trim(lines.front());
+
+    // DNS
+    if (read_file_lines("/etc/resolv.conf", lines)) {
+        std::vector<std::string> ns;
+        for (const auto &line : lines) {
+            auto t = trim(line);
+            if (t.rfind("nameserver", 0) == 0) {
+                auto val = trim(t.substr(10));
+                if (!val.empty()) ns.push_back(val);
+            }
+        }
+        if (ns.size() >= 1) snap.dns1 = ns[0];
+        if (ns.size() >= 2) snap.dns2 = ns[1];
+    }
+
+    // rc.conf services
+    if (read_file_lines("/etc/rc.conf", lines)) {
+        for (const auto &line : lines) {
+            auto t = trim(line);
+            if (t.empty() || t.front() == '#') continue;
+            auto eq = t.find('=');
+            if (eq == std::string::npos) continue;
+            auto k = trim(t.substr(0, eq));
+            auto v = lower_str(unquote(t.substr(eq + 1)));
+            bool yes = (v == "yes" || v == "true" || v == "1");
+            if (k == "network_enable") snap.network_enable = yes;
+            else if (k == "httpd_enable") snap.httpd_enable = yes;
+            else if (k == "sshd_enable") snap.sshd_enable = yes;
+        }
+    }
+
+    // szpontlogin.conf
+    if (read_file_lines("/etc/szpontlogin.conf", lines)) {
+        for (const auto &line : lines) {
+            auto t = trim(line);
+            if (t.empty() || t.front() == '#' || t.front() == '[') continue;
+            auto eq = t.find('=');
+            if (eq == std::string::npos) continue;
+            auto k = trim(t.substr(0, eq));
+            auto v = trim(t.substr(eq + 1));
+            if (k == "title" && !v.empty()) snap.login_title = v;
+            else if (k == "default_user" && !v.empty()) snap.login_default_user = v;
+            else if (k == "allow_root") snap.login_allow_root = (v == "true" || v == "1" || v == "yes");
+        }
+    }
+
+    // Running daemons via /proc
+    if (DIR *dir = opendir("/proc")) {
+        while (auto *ent = readdir(dir)) {
+            if (!isdigit(static_cast<unsigned char>(ent->d_name[0]))) continue;
+            std::string p = std::string("/proc/") + ent->d_name + "/status";
+            if (FILE *f = fopen(p.c_str(), "r")) {
+                char line[256];
+                while (fgets(line, sizeof(line), f)) {
+                    if (strncmp(line, "Name:\t", 6) == 0) {
+                        auto name = trim(line + 6);
+                        if (name == "httpd") snap.httpd_running = true;
+                        else if (name == "sshd") snap.sshd_running = true;
+                        break;
+                    }
+                }
+                fclose(f);
+            }
+        }
+        closedir(dir);
+    }
+
+    // Network interfaces
+    struct ifaddrs *ifap = nullptr;
+    if (getifaddrs(&ifap) == 0 && ifap) {
+        for (struct ifaddrs *cur = ifap; cur != nullptr; cur = cur->ifa_next) {
+            if (!cur->ifa_name) continue;
+            NetIfInfo info;
+            info.name = cur->ifa_name;
+            info.up = (cur->ifa_flags & IFF_UP) != 0;
+            info.loopback = (cur->ifa_flags & IFF_LOOPBACK) != 0;
+            info.ip = "-";
+            info.netmask = "-";
+            if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET) {
+                char buf[INET_ADDRSTRLEN]{};
+                auto *sin = reinterpret_cast<struct sockaddr_in *>(cur->ifa_addr);
+                if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) info.ip = buf;
+            }
+            if (cur->ifa_netmask && cur->ifa_netmask->sa_family == AF_INET) {
+                char buf[INET_ADDRSTRLEN]{};
+                auto *snm = reinterpret_cast<struct sockaddr_in *>(cur->ifa_netmask);
+                if (inet_ntop(AF_INET, &snm->sin_addr, buf, sizeof(buf))) info.netmask = buf;
+            }
+            snap.interfaces.push_back(std::move(info));
+        }
+        freeifaddrs(ifap);
+    }
+
+    // Storage mounts
+    for (const auto &entry : std::vector<std::pair<const char *, const char *>>{
+             {"rootfs (initramfs)", "/"}, {"devfs", "/dev"}, {"/mnt", "/mnt"}}) {
+        struct statfs s {};
+        if (statfs(entry.second, &s) == 0) {
+            uint64_t total_kb = (s.f_blocks * s.f_bsize) / 1024;
+            uint64_t free_kb = (s.f_bfree * s.f_bsize) / 1024;
+            uint64_t used_kb = total_kb >= free_kb ? (total_kb - free_kb) : 0;
+            int pct = total_kb > 0 ? static_cast<int>((used_kb * 100) / total_kb) : 0;
+            snap.mounts.push_back({entry.first, entry.second,
+                                   format_kb(used_kb) + " / " + format_kb(total_kb) + " (" + std::to_string(pct) + "%)"});
+        }
+    }
+
+    return snap;
+}
+
+class SectionCard final : public Widget {
+public:
+    SectionCard(std::string title, std::string subtitle = {})
+        : Widget("SectionCard"), title_(std::move(title)), subtitle_(std::move(subtitle)) {}
+
+    struct Row {
+        std::string label;
+        std::string detail;
+        std::shared_ptr<Widget> control;
+        int custom_height{0};
+    };
+
+    void add_row(std::string label, std::string detail, std::shared_ptr<Widget> control, int custom_height = 0) {
+        if (control) add_child(control);
+        rows_.push_back({std::move(label), std::move(detail), std::move(control), custom_height});
+    }
+
+    void add_full_widget(std::shared_ptr<Widget> widget, int height) {
+        if (widget) add_child(widget);
+        rows_.push_back({{}, {}, std::move(widget), height});
+    }
+
+    void set_status_badge(int row_idx, std::string badge, bool ok) {
+        if (row_idx >= 0 && static_cast<size_t>(row_idx) < rows_.size()) {
+            badges_[row_idx] = {std::move(badge), ok};
+            update();
+        }
+    }
+
+    int compute_height(int card_width) const {
+        (void)card_width;
+        const int pad = ui_px(16);
+        const int header_h = subtitle_.empty() ? ui_px(30) : ui_px(46);
+        int y = pad + header_h;
+        const int gap = ui_px(10);
+        for (size_t i = 0; i < rows_.size(); ++i) {
+            if (i > 0) y += gap;
+            const auto &r = rows_[i];
+            int rh = r.custom_height > 0 ? ui_px(r.custom_height)
+                                         : (r.detail.empty() ? ThemeManager::instance().control_height()
+                                                             : ui_px(44));
+            y += rh;
+        }
+        return y + pad;
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        const int pad = ui_px(16);
+        const int header_h = subtitle_.empty() ? ui_px(30) : ui_px(46);
+        const int gap = ui_px(10);
+        int y = pad + header_h;
+        row_rects_.clear();
+        for (size_t i = 0; i < rows_.size(); ++i) {
+            if (i > 0) y += gap;
+            const auto &r = rows_[i];
+            int rh = r.custom_height > 0 ? ui_px(r.custom_height)
+                                         : (r.detail.empty() ? ThemeManager::instance().control_height()
+                                                             : ui_px(44));
+            Rect row_rect{pad, y, std::max(1, width() - 2 * pad), rh};
+            row_rects_.push_back(row_rect);
+            if (r.control) {
+                if (r.label.empty()) {
+                    r.control->arrange(row_rect);
+                } else {
+                    int ctrl_w = std::clamp(row_rect.width * 50 / 100, ui_px(150), ui_px(340));
+                    if (dynamic_cast<Switch *>(r.control.get())) ctrl_w = ui_px(56);
+                    int ctrl_h = std::min(rh, ThemeManager::instance().control_height());
+                    int ctrl_y = row_rect.y + (rh - ctrl_h) / 2;
+                    r.control->arrange({row_rect.right() - ctrl_w, ctrl_y, ctrl_w, ctrl_h});
+                }
+            }
+            y += rh;
+        }
+    }
+
+protected:
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        Rect frame{0, 0, width(), height()};
+        painter.fill_rounded_rect(frame, theme.corner_radius_card(), theme.surface());
+        painter.draw_rounded_rect(frame, theme.corner_radius_card(), theme.surface_border(), 1);
+
+        int pad = ui_px(16);
+        painter.draw_text({pad, pad, width() - 2 * pad, ui_px(22)}, title_,
+                          theme.default_font().with_weight(FontWeight::Bold), theme.text_primary());
+        if (!subtitle_.empty()) {
+            painter.draw_text({pad, pad + ui_px(22), width() - 2 * pad, ui_px(18)}, subtitle_,
+                              theme.caption_font(), theme.text_secondary());
+        }
+
+        int sep_y = pad + (subtitle_.empty() ? ui_px(26) : ui_px(42));
+        painter.fill_rect({pad, sep_y, std::max(0, width() - 2 * pad), 1}, theme.surface_border().with_opacity(0.6f));
+
+        for (size_t i = 0; i < rows_.size() && i < row_rects_.size(); ++i) {
+            const auto &r = rows_[i];
+            const Rect &rr = row_rects_[i];
+            if (r.label.empty()) continue;
+
+            int text_w = r.control ? std::max(40, r.control->pos().x - rr.x - ui_px(12)) : rr.width;
+            if (r.detail.empty()) {
+                painter.draw_text({rr.x, rr.y, text_w, rr.height}, r.label,
+                                  theme.default_font(), theme.text_primary(),
+                                  TextAlignment::Left, VerticalAlignment::Center);
+            } else {
+                painter.draw_text({rr.x, rr.y + ui_px(2), text_w, ui_px(20)}, r.label,
+                                  theme.default_font(), theme.text_primary());
+                painter.draw_text({rr.x, rr.y + ui_px(22), text_w, ui_px(18)}, r.detail,
+                                  theme.caption_font(), theme.text_secondary());
+            }
+
+            auto badge_it = badges_.find(static_cast<int>(i));
+            if (badge_it != badges_.end() && !r.control) {
+                const auto &b = badge_it->second;
+                int bw = std::max(ui_px(76), painter.measure_text(b.first, theme.caption_font()).width + ui_px(18));
+                int bh = ui_px(24);
+                Rect br{rr.right() - bw, rr.y + (rr.height - bh) / 2, bw, bh};
+                Color col = b.second ? theme.success() : theme.text_muted();
+                painter.fill_rounded_rect(br, bh / 2, col.with_opacity(0.18f));
+                painter.draw_rounded_rect(br, bh / 2, col.with_opacity(0.65f), 1);
+                painter.draw_text(br, b.first, theme.caption_font(), col, TextAlignment::Center, VerticalAlignment::Center);
+            }
+        }
+    }
+
+private:
+    std::string title_;
+    std::string subtitle_;
+    std::vector<Row> rows_;
+    std::vector<Rect> row_rects_;
+    std::map<int, std::pair<std::string, bool>> badges_;
+};
+
+class TabPage : public Widget {
+public:
+    explicit TabPage(std::string name) : Widget(std::move(name)) {}
+
+    void add_card(std::shared_ptr<SectionCard> card) {
+        add_child(card);
+        cards_.push_back(std::move(card));
+    }
+
+    int layout_cards(int avail_width) {
+        const int pad = ui_px(16);
+        const int gap = ui_px(14);
+        int y = pad;
+        int w = std::max(ui_px(220), avail_width - 2 * pad);
+        for (auto &card : cards_) {
+            int ch = card->compute_height(w);
+            card->arrange({pad, y, w, ch});
+            y += ch + gap;
+        }
+        return y;
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        layout_cards(bounds.width);
+    }
+
+protected:
+    std::vector<std::shared_ptr<SectionCard>> cards_;
+};
+
+class ThemeSwatchesWidget final : public Widget {
+public:
+    ThemeSwatchesWidget() : Widget("ThemeSwatches") {}
+
+protected:
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        const std::array<std::pair<const char *, Color>, 5> swatches = {{
+            {"BG", theme.background()},
+            {"Surface", theme.surface()},
+            {"Active", theme.surface_active()},
+            {"Accent", theme.accent()},
+            {"Success", theme.success()}
+        }};
+        const int gap = ui_px(8);
+        const int n = static_cast<int>(swatches.size());
+        const int item_w = std::max(ui_px(32), (width() - gap * (n - 1)) / n);
+        for (int i = 0; i < n; ++i) {
+            Rect r{i * (item_w + gap), 0, item_w, height()};
+            painter.fill_rounded_rect(r, theme.corner_radius_button(), swatches[i].second);
+            painter.draw_rounded_rect(r, theme.corner_radius_button(), theme.control_border(), 1);
+            Color lum = (swatches[i].second.r * 299 + swatches[i].second.g * 587 + swatches[i].second.b * 114) > 128000
+                            ? Color::from_hex("#0A1114")
+                            : Color::from_hex("#ECF7F5");
+            painter.draw_text(r, swatches[i].first, theme.caption_font(), lum,
+                              TextAlignment::Center, VerticalAlignment::Center);
+        }
+    }
+};
+
+class WallpaperPreviewWidget final : public Widget {
+public:
+    WallpaperPreviewWidget() : Widget("WallpaperPreview") {}
+
+    void set_path(const std::string &path) {
+        std::string resolved = (path.empty() || path == "auto") ? default_wallpaper() : path;
+        if (path == path_ && resolved == resolved_path_ && image_) return;
+        path_ = path;
+        reload();
+        update();
+    }
+
+protected:
+    void on_resize(ResizeEvent &event) override {
+        Widget::on_resize(event);
+        reload();
+    }
+
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        Rect frame{0, 0, width(), height()};
+        painter.fill_rounded_rect(frame, theme.corner_radius_input(), theme.control_bg());
+        int thumb_w = std::min(ui_px(176), std::max(ui_px(90), width() * 42 / 100));
+        int thumb_h = std::max(ui_px(54), height() - ui_px(12));
+        Rect thumb{ui_px(6), (height() - thumb_h) / 2, thumb_w, thumb_h};
+        std::string resolved = (path_.empty() || path_ == "auto") ? default_wallpaper() : path_;
+        if (!image_ || resolved != resolved_path_ ||
+            image_->width() != thumb.width || image_->height() != thumb.height) {
+            reload(thumb.size());
+        }
+        if (image_) {
+            painter.draw_bitmap(thumb.pos(), *image_);
+        } else {
+            painter.fill_rounded_rect(thumb, ui_px(6), theme.background());
+        }
+        painter.draw_rounded_rect(thumb, ui_px(6), theme.accent().with_opacity(0.6f), 1);
+
+        int tx = thumb.right() + ui_px(12);
+        int tw = std::max(10, width() - tx - ui_px(10));
+        std::string base = resolved.substr(resolved.find_last_of('/') + 1);
+        painter.draw_text({tx, ui_px(14), tw, ui_px(22)},
+                          (path_.empty() || path_ == "auto") ? "Theme Default (" + base + ")" : base,
+                          theme.default_font(), theme.text_primary());
+        painter.draw_text({tx, ui_px(38), tw, ui_px(18)}, resolved,
+                          theme.caption_font(), theme.text_secondary());
+        painter.draw_rounded_rect(frame, theme.corner_radius_input(), theme.surface_border(), 1);
+    }
+
+private:
+    void reload(Size sz = {160, 90}) {
+        std::string resolved = (path_.empty() || path_ == "auto") ? default_wallpaper() : path_;
+        resolved_path_ = resolved;
+        if (sz.width <= 0 || sz.height <= 0) sz = {160, 90};
+        image_ = load_artwork(resolved, sz, true);
+    }
+
+    std::string path_{"auto"};
+    std::string resolved_path_;
+    std::unique_ptr<BitmapSurface> image_;
+};
+
+class SidebarNavButton final : public Widget {
+public:
+    SidebarNavButton(Symbol icon, std::string title, std::string keywords)
+        : Widget("SidebarNavButton"), icon_(icon), title_(std::move(title)), keywords_(lower_str(std::move(keywords))) {
+        set_focusable(true);
+    }
+
+    void set_active(bool active) {
+        if (active_ == active) return;
+        active_ = active;
+        update();
+    }
+
+    bool matches(const std::string &query) const {
+        if (query.empty()) return true;
+        auto q = lower_str(query);
+        return lower_str(title_).find(q) != std::string::npos || keywords_.find(q) != std::string::npos;
+    }
+
+    const std::string &title() const { return title_; }
+    Signal<> on_click;
+
+protected:
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        Rect r{0, 0, width(), height()};
+        if (active_) {
+            painter.fill_rounded_rect(r, theme.corner_radius_button(), theme.surface_active());
+            painter.fill_rounded_rect({ui_px(3), ui_px(7), ui_px(3), std::max(4, height() - ui_px(14))},
+                                      ui_px(2), theme.accent());
+        } else if (hovered_) {
+            painter.fill_rounded_rect(r, theme.corner_radius_button(), theme.surface_hover());
+        }
+        if (is_focused()) {
+            painter.draw_rounded_rect(r, theme.corner_radius_button(), theme.accent().with_opacity(0.8f), 1);
+        }
+        int icon_sz = ui_px(17);
+        int ix = ui_px(13);
+        Color icon_col = active_ ? theme.accent() : theme.text_secondary();
+        draw_symbol(painter, icon_, {ix, (height() - icon_sz) / 2, icon_sz, icon_sz}, icon_col);
+
+        int tx = ix + icon_sz + ui_px(10);
+        painter.draw_text({tx, 0, std::max(0, width() - tx - ui_px(8)), height()}, title_,
+                          theme.default_font(), active_ ? theme.text_primary() : theme.text_secondary(),
+                          TextAlignment::Left, VerticalAlignment::Center);
+    }
+
+    void on_mouse_down(MouseEvent &event) override {
+        if (event.button() == MouseButton::Left) {
+            set_focus();
+            on_click();
+        }
+    }
+
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Return || event.keysym() == XK_KP_Enter || event.keysym() == XK_space) {
+            event.accept();
+            on_click();
+        }
+    }
+
+private:
+    Symbol icon_;
+    std::string title_;
+    std::string keywords_;
+    bool active_{false};
+};
+
+class SettingsCenter final : public Widget {
+public:
+    explicit SettingsCenter(Window &win) : Widget("SettingsCenter"), window_(win) {
+        // Load profiles & desktop defaults
+        pending_app_ = ThemeManager::instance().read_appearance();
+        load_desktop_defaults(pending_app_);
+        if (pending_app_.taskbar_align.empty()) pending_app_.taskbar_align = "center";
+        if (pending_app_.wallpaper.empty()) pending_app_.wallpaper = "auto";
+        if (pending_app_.accent.empty()) pending_app_.accent = "auto";
+        if (pending_app_.panel_height < 34) pending_app_.panel_height = 48;
+        if (pending_app_.window_radius < 0) pending_app_.window_radius = 8;
+        if (pending_app_.border_width < 0) pending_app_.border_width = 1;
+        saved_app_ = pending_app_;
+
+        snapshot_ = collect_snapshot();
+
+        search_->set_placeholder("Search settings…");
+        search_->on_text_changed.connect([this](const std::string &q) { filter_tabs(q); });
+        add_child(search_);
+
+        const struct {
+            Symbol icon;
+            const char *title;
+            const char *subtitle;
+            const char *keywords;
+        } tab_defs[] = {
+            {Symbol::Palette,  "Appearance",       "Themes, emerald-turquoise accents, UI scaling, and wallpapers",
+             "theme dark light accent turquoise emerald cyan scale wallpaper"},
+            {Symbol::Desktop,  "Taskbar & Windows","Floating bottom taskbar layout, pinned apps, and window borders",
+             "taskbar panel bottom floating align pinned window border radius corners"},
+            {Symbol::Display,  "Display & Input",  "Graphics driver, display mode, keyboard repeat, pointer, and login",
+             "display resolution gpu drm mouse pointer keyboard repeat login"},
+            {Symbol::Network,  "Network",          "Active interfaces, hostname, DNS resolvers, and system daemons",
+             "network ip interface eth0 hostname dns resolv sshd httpd services"},
+            {Symbol::Info,     "System & About",   "Hardware summary, memory usage, storage mounts, and OS version",
+             "system about cpu ram memory uptime storage disk kernel version"}
+        };
+
+        for (int i = 0; i < 5; ++i) {
+            auto btn = std::make_shared<SidebarNavButton>(tab_defs[i].icon, tab_defs[i].title, tab_defs[i].keywords);
+            btn->on_click.connect([this, i]() { select_tab(i); });
+            tab_buttons_.push_back(btn);
+            tab_titles_.push_back(tab_defs[i].title);
+            tab_subtitles_.push_back(tab_defs[i].subtitle);
+            add_child(btn);
+        }
+
+        add_child(scroll_);
+
+        defaults_btn_->on_click.connect([this]() { reset_defaults(); });
+        revert_btn_->on_click.connect([this]() { revert_changes(); });
+        apply_btn_->set_style(ButtonStyle::Primary);
+        apply_btn_->on_click.connect([this]() { apply_all(); });
+        add_child(defaults_btn_);
+        add_child(revert_btn_);
+        add_child(apply_btn_);
+
+        build_appearance_tab();
+        build_desktop_tab();
+        build_display_tab();
+        build_network_tab();
+        build_system_tab();
+
+        sync_controls_from_state();
+        select_tab(0);
+    }
+
+    void refresh_live_stats() {
+        snapshot_ = collect_snapshot();
+        if (mem_bar_ && snapshot_.mem_total_kb > 0) {
+            mem_bar_->set_value(static_cast<float>(snapshot_.mem_used_kb) /
+                                static_cast<float>(snapshot_.mem_total_kb));
+        }
+        if (mem_label_) {
+            mem_label_->set_font(current_theme().caption_font());
+            mem_label_->set_color(current_theme().text_secondary());
+            mem_label_->set_text(format_kb(snapshot_.mem_used_kb) + " used of " +
+                                 format_kb(snapshot_.mem_total_kb) + "  (" +
+                                 format_kb(snapshot_.mem_free_kb) + " free)");
+        }
+        if (uptime_label_) {
+            uptime_label_->set_font(current_theme().default_font());
+            uptime_label_->set_text_alignment(TextAlignment::Right);
+            uptime_label_->set_text(format_uptime(snapshot_.uptime_sec));
+        }
+        if (active_tab_ == 4 || active_tab_ == 3) {
+            update();
+        }
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        const int sb_w = std::clamp(width() * 26 / 100, ui_px(172), ui_px(228));
+        const int pad = ui_px(14);
+        const int row = ThemeManager::instance().control_height();
+        const int gap = ui_px(6);
+
+        sidebar_rect_ = {0, 0, sb_w, height()};
+        search_->arrange({pad, ui_px(62), sb_w - 2 * pad, row});
+
+        int y = ui_px(62) + row + ui_px(12);
+        for (size_t i = 0; i < tab_buttons_.size(); ++i) {
+            if (tab_buttons_[i]->is_visible()) {
+                tab_buttons_[i]->arrange({pad, y, sb_w - 2 * pad, ui_px(38)});
+                y += ui_px(38) + gap;
+            }
+        }
+
+        const int content_x = sb_w;
+        const int content_w = std::max(ui_px(200), width() - sb_w);
+        header_rect_ = {content_x, 0, content_w, ui_px(62)};
+        footer_rect_ = {content_x, height() - ui_px(56), content_w, ui_px(56)};
+
+        int btn_w = ui_px(88);
+        int btn_h = ThemeManager::instance().control_height();
+        int btn_y = footer_rect_.y + (footer_rect_.height - btn_h) / 2;
+        int rx = width() - pad - btn_w;
+        apply_btn_->arrange({rx, btn_y, btn_w, btn_h});
+        rx -= btn_w + ui_px(8);
+        revert_btn_->arrange({rx, btn_y, btn_w, btn_h});
+        rx -= btn_w + ui_px(8);
+        defaults_btn_->arrange({rx, btn_y, btn_w, btn_h});
+        status_rect_ = {content_x + pad, footer_rect_.y, std::max(40, rx - content_x - pad * 2), footer_rect_.height};
+
+        Rect scroll_rect{content_x, header_rect_.bottom(), content_w,
+                         std::max(ui_px(80), footer_rect_.y - header_rect_.bottom())};
+        scroll_->arrange(scroll_rect);
+        if (active_tab_ >= 0 && static_cast<size_t>(active_tab_) < pages_.size()) {
+            int ch = pages_[active_tab_]->layout_cards(scroll_->viewport_width());
+            scroll_->set_content_height(ch);
+        }
+    }
+
+protected:
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, theme.background());
+
+        // Sidebar
+        painter.fill_rect(sidebar_rect_, theme.surface());
+        painter.fill_rect({sidebar_rect_.right() - 1, 0, 1, height()}, theme.surface_border());
+
+        int pad = ui_px(14);
+        int logo = ui_px(26);
+        painter.draw_bitmap({pad, ui_px(18)}, app_icon("szpont", "szpont", logo));
+        painter.draw_text({pad + logo + ui_px(10), ui_px(14), sidebar_rect_.width - pad * 2 - logo - ui_px(10), ui_px(22)},
+                          "System Settings", theme.title_font().with_size(ui_px(16)), theme.text_primary());
+        painter.draw_text({pad + logo + ui_px(10), ui_px(36), sidebar_rect_.width - pad * 2 - logo - ui_px(10), ui_px(16)},
+                          "SzpontOS Control Center", theme.caption_font(), theme.text_secondary());
+
+        // Sidebar user badge
+        std::string user_info = std::string(geteuid() == 0 ? "root (Admin)" : (getenv("USER") ? getenv("USER") : "szpont")) +
+                                "  ·  " + snapshot_.os_name;
+        painter.draw_text({pad, height() - ui_px(32), sidebar_rect_.width - 2 * pad, ui_px(20)},
+                          user_info, theme.caption_font(), theme.text_muted());
+
+        // Header
+        painter.fill_rect(header_rect_, theme.background());
+        painter.fill_rect({header_rect_.x, header_rect_.bottom() - 1, header_rect_.width, 1}, theme.surface_border());
+        if (active_tab_ >= 0 && static_cast<size_t>(active_tab_) < tab_titles_.size()) {
+            painter.draw_text({header_rect_.x + ui_px(16), ui_px(10), header_rect_.width - ui_px(150), ui_px(24)},
+                              tab_titles_[active_tab_], theme.title_font(), theme.text_primary());
+            painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
+                              tab_subtitles_[active_tab_], theme.caption_font(), theme.text_secondary());
+        }
+        if (dirty_) {
+            int pw = ui_px(116), ph = ui_px(24);
+            Rect pill{header_rect_.right() - pw - ui_px(16), (header_rect_.height - ph) / 2, pw, ph};
+            painter.fill_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.18f));
+            painter.draw_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.75f), 1);
+            painter.draw_text(pill, "Unsaved changes", theme.caption_font(), theme.warning(),
+                              TextAlignment::Center, VerticalAlignment::Center);
+        }
+
+        // Footer
+        painter.fill_rect(footer_rect_, theme.surface());
+        painter.fill_rect({footer_rect_.x, footer_rect_.y, footer_rect_.width, 1}, theme.surface_border());
+        painter.draw_text(status_rect_, status_, theme.caption_font(),
+                          status_error_ ? theme.danger() : theme.success(),
+                          TextAlignment::Left, VerticalAlignment::Center);
+    }
+
+private:
+    void mark_dirty() {
+        dirty_ = true;
+        update(header_rect_);
+    }
+
+    void set_status(std::string msg, bool error = false) {
+        status_ = std::move(msg);
+        status_error_ = error;
+        update(footer_rect_);
+    }
+
+    void filter_tabs(const std::string &query) {
+        int first_match = -1;
+        for (size_t i = 0; i < tab_buttons_.size(); ++i) {
+            bool vis = tab_buttons_[i]->matches(query);
+            tab_buttons_[i]->set_visible(vis);
+            if (vis && first_match < 0) first_match = static_cast<int>(i);
+        }
+        if (first_match >= 0 && !tab_buttons_[active_tab_]->is_visible()) {
+            select_tab(first_match);
+        }
+        arrange(bounds());
+        update();
+    }
+
+    void select_tab(int idx) {
+        if (idx < 0 || static_cast<size_t>(idx) >= pages_.size()) return;
+        active_tab_ = idx;
+        for (size_t i = 0; i < tab_buttons_.size(); ++i) {
+            tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
+        }
+        scroll_->set_content(pages_[idx]);
+        int ch = pages_[idx]->layout_cards(scroll_->viewport_width());
+        scroll_->set_content_height(ch);
+        update();
+    }
+
+    void build_appearance_tab() {
+        auto page = std::make_shared<TabPage>("AppearancePage");
+
+        auto theme_card = std::make_shared<SectionCard>("Theme & Colors", "Select base theme, emerald-turquoise accent tint, and UI scaling");
+        themes_list_ = ThemeManager::instance().themes();
+        std::vector<ListEntry> entries;
+        for (const auto &t : themes_list_) entries.push_back({t.name, t.id == "dark" ? "Emerald obsidian dark" : "Crisp mint-teal light", {}});
+        theme_listbox_->set_entries(std::move(entries));
+        theme_listbox_->on_selected.connect([this](int index) {
+            if (index >= 0 && static_cast<size_t>(index) < themes_list_.size()) {
+                pending_app_.theme = themes_list_[index].id;
+                mark_dirty();
+            }
+        });
+        theme_card->add_full_widget(theme_listbox_, 86);
+
+        swatches_ = std::make_shared<ThemeSwatchesWidget>();
+        theme_card->add_full_widget(swatches_, 30);
+
+        accent_seg_->set_options({"Auto", "Turq", "Emerald", "Cyan", "Teal"});
+        accent_seg_->on_selected.connect([this](int idx) {
+            static constexpr const char *accents[] = {"auto", "turquoise", "emerald", "cyan", "teal"};
+            pending_app_.accent = accents[std::clamp(idx, 0, 4)];
+            mark_dirty();
+        });
+        theme_card->add_row("Accent Tint", "Override highlight hue across buttons and borders", accent_seg_);
+
+        scale_seg_->set_options({"100%", "125%", "150%", "200%"});
+        scale_seg_->on_selected.connect([this](int idx) {
+            static constexpr int scales[] = {100, 125, 150, 200};
+            pending_app_.scale = scales[std::clamp(idx, 0, 3)];
+            mark_dirty();
+        });
+        theme_card->add_row("UI Scale", "Global scaling for fonts, controls, and icons", scale_seg_);
+        page->add_card(theme_card);
+
+        auto wall_card = std::make_shared<SectionCard>("Desktop Wallpaper", "Preview and choose background artwork");
+        wall_preview_ = std::make_shared<WallpaperPreviewWidget>();
+        wall_card->add_full_widget(wall_preview_, 96);
+
+        wall_preset_seg_->set_options({"Theme Auto", "Szpont Dark", "Szpont Light", "Classic"});
+        wall_preset_seg_->on_selected.connect([this](int idx) {
+            static constexpr const char *paths[] = {
+                "auto",
+                "/usr/share/artwork/szpont-dark.png",
+                "/usr/share/artwork/szpont-light.png",
+                "/usr/share/artwork/wallpaper.jpg"
+            };
+            pending_app_.wallpaper = paths[std::clamp(idx, 0, 3)];
+            wall_preview_->set_path(pending_app_.wallpaper);
+            mark_dirty();
+        });
+        wall_card->add_row("Preset Artwork", "Quickly switch between built-in wallpapers", wall_preset_seg_);
+
+        browse_wall_btn_->on_click.connect([this]() {
+            picker_ = std::make_shared<FilePicker>(
+                "Choose wallpaper", false,
+                pending_app_.wallpaper == "auto" ? "/usr/share/artwork" : pending_app_.wallpaper, &window_);
+            picker_->on_path.connect([this](const std::string &path) {
+                if (!load_artwork(path, {64, 36}, true)) {
+                    set_status("Select a readable PNG or JPEG image.", true);
+                } else {
+                    pending_app_.wallpaper = path;
+                    wall_preview_->set_path(path);
+                    set_status("Wallpaper selected. Click Apply to update desktop.");
+                    mark_dirty();
+                }
+            });
+            picker_->show();
+        });
+        wall_card->add_row("Custom Image", "Browse for any PNG or JPEG file on disk", browse_wall_btn_);
+        page->add_card(wall_card);
+
+        pages_.push_back(page);
+    }
+
+    void build_desktop_tab() {
+        auto page = std::make_shared<TabPage>("DesktopPage");
+
+        auto panel_card = std::make_shared<SectionCard>("Floating Bottom Taskbar", "Configure taskbar alignment and panel height");
+        taskbar_align_seg_->set_options({"Center", "Left"});
+        taskbar_align_seg_->on_selected.connect([this](int idx) {
+            pending_app_.taskbar_align = idx == 1 ? "left" : "center";
+            mark_dirty();
+        });
+        panel_card->add_row("Taskbar Alignment", "Center icons like Windows 11 / Plasma or align left", taskbar_align_seg_);
+
+        panel_height_slider_->set_range(34.0f, 64.0f);
+        panel_height_slider_->on_value_changed.connect([this](float v) {
+            pending_app_.panel_height = static_cast<int>(v + 0.5f);
+            mark_dirty();
+        });
+        panel_card->add_row("Taskbar Height", "Adjust floating bottom panel height (34px – 64px)", panel_height_slider_);
+        page->add_card(panel_card);
+
+        auto pins_card = std::make_shared<SectionCard>("Pinned Taskbar Applications", "Choose which apps stay pinned on the bottom taskbar");
+        const struct { const char *id; const char *label; } pinned_list[] = {
+            {"szponter", "Szponter File Manager"},
+            {"szponterm", "SzponTerm Terminal"},
+            {"szpontview", "SzpontView Image Viewer"},
+            {"szpontedit", "SzpontEdit Text Editor"},
+            {"szpontcalc", "Calculator"},
+            {"szpontmon", "System Monitor"},
+            {"szpontsettings", "Settings"}
+        };
+        for (const auto &app : pinned_list) {
+            auto cb = std::make_shared<CheckBox>(app.label);
+            std::string id = app.id;
+            cb->on_toggled.connect([this, id](bool checked) {
+                auto list = split_csv(pending_app_.pinned_apps);
+                list.erase(std::remove(list.begin(), list.end(), id), list.end());
+                if (checked) list.push_back(id);
+                pending_app_.pinned_apps = join_csv(list);
+                pending_app_.has_pinned_apps = true;
+                mark_dirty();
+            });
+            pinned_checks_.push_back({id, cb});
+            pins_card->add_full_widget(cb, 28);
+        }
+        page->add_card(pins_card);
+
+        auto wm_card = std::make_shared<SectionCard>("Window Frames & Borders", "Customize rounded corners and window outlines");
+        radius_seg_->set_options({"0px", "4px", "8px", "12px", "16px"});
+        radius_seg_->on_selected.connect([this](int idx) {
+            static constexpr int radii[] = {0, 4, 8, 12, 16};
+            pending_app_.window_radius = radii[std::clamp(idx, 0, 4)];
+            mark_dirty();
+        });
+        wm_card->add_row("Window Radius", "Corner rounding for floating windows", radius_seg_);
+
+        border_seg_->set_options({"0px", "1px", "2px", "3px"});
+        border_seg_->on_selected.connect([this](int idx) {
+            pending_app_.border_width = std::clamp(idx, 0, 3);
+            mark_dirty();
+        });
+        wm_card->add_row("Border Width", "Outline thickness around window frames", border_seg_);
+        page->add_card(wm_card);
+
+        pages_.push_back(page);
+    }
+
+    void build_display_tab() {
+        auto page = std::make_shared<TabPage>("DisplayPage");
+        auto &backend = X11Backend::instance();
+
+        auto disp_card = std::make_shared<SectionCard>("Display & Graphics Pipeline", "Active X11 and DRM/KMS hardware status");
+        auto sz = backend.screen_size();
+        disp_card->add_row("Resolution", std::to_string(sz.width) + " x " + std::to_string(sz.height) +
+                                         "  ·  " + std::to_string(backend.screen_depth()) + "-bit TrueColor", nullptr);
+        disp_card->add_row("Graphics Driver", snapshot_.gpu_driver, nullptr);
+        disp_card->add_row("MIT-SHM Presentation", backend.has_shm() ? "Active (Zero-Copy)" : "Standard XPutImage", nullptr);
+        disp_card->set_status_badge(2, backend.has_shm() ? "ACTIVE" : "FALLBACK", backend.has_shm());
+        if (!backend.server_vendor().empty()) {
+            disp_card->add_row("X11 Server", backend.server_vendor(), nullptr);
+        }
+        page->add_card(disp_card);
+
+        auto input_card = std::make_shared<SectionCard>("Keyboard & Pointer", "Live X11 input sensitivity settings");
+        kbd_repeat_ = backend.keyboard_repeat();
+        kbd_repeat_switch_->set_checked(kbd_repeat_, false);
+        kbd_repeat_switch_->on_toggled.connect([this](bool on) {
+            kbd_repeat_ = on;
+            X11Backend::instance().set_keyboard_repeat(on);
+            set_status(on ? "Keyboard auto-repeat enabled." : "Keyboard auto-repeat disabled.");
+        });
+        input_card->add_row("Keyboard Auto-Repeat", "Repeat held keys automatically in X11", kbd_repeat_switch_);
+
+        backend.pointer_control(ptr_accel_, ptr_thresh_);
+        ptr_accel_slider_->set_range(1.0f, 8.0f);
+        ptr_accel_slider_->set_value(static_cast<float>(std::clamp(ptr_accel_, 1, 8)));
+        ptr_accel_slider_->on_value_changed.connect([this](float v) {
+            ptr_accel_ = static_cast<int>(v + 0.5f);
+            X11Backend::instance().set_pointer_control(ptr_accel_, ptr_thresh_);
+            set_status("Pointer acceleration set to " + std::to_string(ptr_accel_) + "x.");
+        });
+        input_card->add_row("Pointer Speed", "Mouse acceleration multiplier (1x – 8x)", ptr_accel_slider_);
+
+        ptr_thresh_slider_->set_range(1.0f, 16.0f);
+        ptr_thresh_slider_->set_value(static_cast<float>(std::clamp(ptr_thresh_, 1, 16)));
+        ptr_thresh_slider_->on_value_changed.connect([this](float v) {
+            ptr_thresh_ = static_cast<int>(v + 0.5f);
+            X11Backend::instance().set_pointer_control(ptr_accel_, ptr_thresh_);
+            set_status("Pointer threshold set to " + std::to_string(ptr_thresh_) + " px.");
+        });
+        input_card->add_row("Acceleration Threshold", "Movement distance before acceleration kicks in", ptr_thresh_slider_);
+        page->add_card(input_card);
+
+        auto login_card = std::make_shared<SectionCard>("Display Manager (/etc/szpontlogin.conf)",
+                                                        geteuid() == 0 ? "Sign-in screen policy (Administrator)"
+                                                                       : "Read-only preview (root required to edit /etc)");
+        login_title_box_->set_text(snapshot_.login_title);
+        login_title_box_->set_enabled(geteuid() == 0);
+        login_title_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        login_card->add_row("Greeter Heading", "Title shown on the graphical login card", login_title_box_);
+
+        login_user_box_->set_text(snapshot_.login_default_user);
+        login_user_box_->set_enabled(geteuid() == 0);
+        login_user_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        login_card->add_row("Default Username", "Pre-selected user account on sign-in", login_user_box_);
+
+        login_root_switch_->set_checked(snapshot_.login_allow_root, false);
+        login_root_switch_->set_enabled(geteuid() == 0);
+        login_root_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        login_card->add_row("Allow Root Sign-In", "Show root account in graphical greeter", login_root_switch_);
+        page->add_card(login_card);
+
+        pages_.push_back(page);
+    }
+
+    void build_network_tab() {
+        auto page = std::make_shared<TabPage>("NetworkPage");
+
+        auto if_card = std::make_shared<SectionCard>("Network Interfaces", "Active kernel network interfaces via getifaddrs()");
+        if (snapshot_.interfaces.empty()) {
+            if_card->add_row("No Interfaces", "Kernel reported no active IPv4 interfaces", nullptr);
+        } else {
+            for (size_t i = 0; i < snapshot_.interfaces.size(); ++i) {
+                const auto &iface = snapshot_.interfaces[i];
+                if_card->add_row(iface.name + (iface.loopback ? " (Loopback)" : " (Ethernet)"),
+                                 "IP " + iface.ip + "  ·  Mask " + iface.netmask, nullptr);
+                if_card->set_status_badge(static_cast<int>(i), iface.up ? "UP" : "DOWN", iface.up);
+            }
+        }
+        page->add_card(if_card);
+
+        bool is_root = geteuid() == 0;
+        auto host_card = std::make_shared<SectionCard>("Hostname & DNS Resolvers",
+                                                       is_root ? "System identity and /etc/resolv.conf"
+                                                               : "Read-only preview (root required to edit /etc)");
+        hostname_box_->set_text(snapshot_.hostname);
+        hostname_box_->set_enabled(is_root);
+        hostname_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        host_card->add_row("System Hostname", "/etc/hostname", hostname_box_);
+
+        dns1_box_->set_text(snapshot_.dns1);
+        dns1_box_->set_enabled(is_root);
+        dns1_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        host_card->add_row("Primary DNS", "Preferred nameserver in /etc/resolv.conf", dns1_box_);
+
+        dns2_box_->set_text(snapshot_.dns2);
+        dns2_box_->set_enabled(is_root);
+        dns2_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        host_card->add_row("Secondary DNS", "Fallback nameserver in /etc/resolv.conf", dns2_box_);
+        page->add_card(host_card);
+
+        auto svc_card = std::make_shared<SectionCard>("Boot Services (/etc/rc.conf)", "Manage daemons started at boot and inspect running state");
+        svc_net_switch_->set_checked(snapshot_.network_enable, false);
+        svc_net_switch_->set_enabled(is_root);
+        svc_net_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        svc_card->add_row("Network Initialization (network_enable)", "Bring up lo and eth0 during boot", svc_net_switch_);
+
+        svc_sshd_switch_->set_checked(snapshot_.sshd_enable, false);
+        svc_sshd_switch_->set_enabled(is_root);
+        svc_sshd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        svc_card->add_row("OpenSSH Server (sshd_enable)",
+                          std::string("Current state: ") + (snapshot_.sshd_running ? "Running" : "Stopped"),
+                          svc_sshd_switch_);
+
+        svc_httpd_switch_->set_checked(snapshot_.httpd_enable, false);
+        svc_httpd_switch_->set_enabled(is_root);
+        svc_httpd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        svc_card->add_row("HTTP Daemon (httpd_enable)",
+                          std::string("Current state: ") + (snapshot_.httpd_running ? "Running" : "Stopped"),
+                          svc_httpd_switch_);
+        page->add_card(svc_card);
+
+        pages_.push_back(page);
+    }
+
+    void build_system_tab() {
+        auto page = std::make_shared<TabPage>("SystemPage");
+
+        auto about_card = std::make_shared<SectionCard>("SzpontOS Operating System",
+                                                        "(C) Copyright by Szpont Industries. All rights reserved.");
+        about_card->add_row("Edition", snapshot_.os_name + "  ·  v" + snapshot_.os_version +
+                                       (snapshot_.build_id.empty() ? "" : " (Build " + snapshot_.build_id + ")"), nullptr);
+        about_card->add_row("Kernel & Arch", snapshot_.kernel, nullptr);
+        about_card->add_row("Processor", snapshot_.cpu_model + " (" + std::to_string(snapshot_.cpu_cores) + " vCPU)", nullptr);
+
+        uptime_label_ = std::make_shared<Label>(format_uptime(snapshot_.uptime_sec));
+        uptime_label_->set_text_alignment(TextAlignment::Right);
+        uptime_label_->set_font(current_theme().default_font());
+        about_card->add_row("System Uptime", "Time elapsed since boot", uptime_label_);
+        page->add_card(about_card);
+
+        auto mem_card = std::make_shared<SectionCard>("Memory & Storage", "Live kernel memory and mounted filesystems");
+        mem_bar_ = std::make_shared<ProgressBar>(
+            snapshot_.mem_total_kb > 0
+                ? static_cast<float>(snapshot_.mem_used_kb) / static_cast<float>(snapshot_.mem_total_kb)
+                : 0.0f);
+        mem_card->add_full_widget(mem_bar_, 14);
+        mem_label_ = std::make_shared<Label>(
+            format_kb(snapshot_.mem_used_kb) + " used of " + format_kb(snapshot_.mem_total_kb) +
+            "  (" + format_kb(snapshot_.mem_free_kb) + " free)",
+            current_theme().caption_font(), current_theme().text_secondary());
+        mem_card->add_full_widget(mem_label_, 22);
+        for (const auto &m : snapshot_.mounts) {
+            mem_card->add_row(m.mount_point + "  (" + m.name + ")", m.summary, nullptr);
+        }
+        page->add_card(mem_card);
+
+        auto tools_card = std::make_shared<SectionCard>("System Tools", "Launch companion diagnostics and utilities");
+        auto mon_btn = std::make_shared<Button>("Open Monitor");
+        mon_btn->on_click.connect([]() { spawn_detached("/usr/bin/szpontmon"); });
+        tools_card->add_row("System Monitor", "Inspect live CPU load and running processes", mon_btn);
+        page->add_card(tools_card);
+
+        pages_.push_back(page);
+    }
+
+    void sync_controls_from_state() {
+        int theme_idx = 0;
+        for (size_t i = 0; i < themes_list_.size(); ++i) {
+            if (themes_list_[i].id == pending_app_.theme) { theme_idx = static_cast<int>(i); break; }
+        }
+        theme_listbox_->set_selected(theme_idx, false);
+
+        int acc_idx = 0;
+        if (pending_app_.accent == "turquoise") acc_idx = 1;
+        else if (pending_app_.accent == "emerald") acc_idx = 2;
+        else if (pending_app_.accent == "cyan") acc_idx = 3;
+        else if (pending_app_.accent == "teal") acc_idx = 4;
+        accent_seg_->set_selected(acc_idx, false);
+
+        int scale_idx = 0;
+        if (pending_app_.scale == 125) scale_idx = 1;
+        else if (pending_app_.scale == 150) scale_idx = 2;
+        else if (pending_app_.scale == 200) scale_idx = 3;
+        scale_seg_->set_selected(scale_idx, false);
+
+        int wp_idx = -1;
+        if (pending_app_.wallpaper.empty() || pending_app_.wallpaper == "auto") wp_idx = 0;
+        else if (pending_app_.wallpaper == "/usr/share/artwork/szpont-dark.png") wp_idx = 1;
+        else if (pending_app_.wallpaper == "/usr/share/artwork/szpont-light.png") wp_idx = 2;
+        else if (pending_app_.wallpaper == "/usr/share/artwork/wallpaper.jpg") wp_idx = 3;
+        if (wp_idx >= 0) wall_preset_seg_->set_selected(wp_idx, false);
+        wall_preview_->set_path(pending_app_.wallpaper);
+
+        taskbar_align_seg_->set_selected(pending_app_.taskbar_align == "left" ? 1 : 0, false);
+        panel_height_slider_->set_value(static_cast<float>(std::clamp(pending_app_.panel_height, 34, 64)));
+
+        auto pinned = split_csv(pending_app_.pinned_apps);
+        for (auto &item : pinned_checks_) {
+            bool on = std::find(pinned.begin(), pinned.end(), item.first) != pinned.end();
+            item.second->set_checked(on);
+        }
+
+        int rad_idx = 2;
+        if (pending_app_.window_radius == 0) rad_idx = 0;
+        else if (pending_app_.window_radius <= 4) rad_idx = 1;
+        else if (pending_app_.window_radius <= 8) rad_idx = 2;
+        else if (pending_app_.window_radius <= 12) rad_idx = 3;
+        else rad_idx = 4;
+        radius_seg_->set_selected(rad_idx, false);
+        border_seg_->set_selected(std::clamp(pending_app_.border_width, 0, 3), false);
+
+        dirty_ = false;
+        sys_dirty_ = false;
+        update();
+    }
+
+    void reset_defaults() {
+        pending_app_ = Appearance{};
+        pending_app_.theme = "dark";
+        pending_app_.scale = 100;
+        pending_app_.wallpaper = "auto";
+        pending_app_.taskbar_align = "center";
+        pending_app_.pinned_apps = "szponter,szponterm,szpontview,szpontedit,szpontsettings";
+        pending_app_.has_pinned_apps = true;
+        pending_app_.accent = "auto";
+        pending_app_.panel_height = 48;
+        pending_app_.window_radius = 8;
+        pending_app_.border_width = 1;
+        sync_controls_from_state();
+        mark_dirty();
+        set_status("Defaults loaded. Click Apply to save.");
+    }
+
+    void revert_changes() {
+        pending_app_ = saved_app_;
+        sync_controls_from_state();
+        set_status("Changes reverted.");
+    }
+
+    bool save_system_configs(std::string &error) {
+        if (!sys_dirty_) return true;
+        if (geteuid() != 0) {
+            error = "Root privileges required to update /etc system files.";
+            return false;
+        }
+        auto host = trim(hostname_box_->text());
+        if (!host.empty()) {
+            if (!write_file_text("/etc/hostname", host + "\n") || sethostname(host.c_str(), host.size()) != 0) {
+                error = "Failed to update /etc/hostname.";
+                return false;
+            }
+        }
+        std::string resolv = "# SzpontOS /etc/resolv.conf\n";
+        if (!trim(dns1_box_->text()).empty()) resolv += "nameserver " + trim(dns1_box_->text()) + "\n";
+        if (!trim(dns2_box_->text()).empty()) resolv += "nameserver " + trim(dns2_box_->text()) + "\n";
+        resolv += "timeout 2\nattempts 2\n";
+        if (!write_file_text("/etc/resolv.conf", resolv)) {
+            error = "Failed to update /etc/resolv.conf.";
+            return false;
+        }
+
+        // Update /etc/rc.conf keys cleanly while preserving unrelated lines
+        std::vector<std::string> rc_lines;
+        if (read_file_lines("/etc/rc.conf", rc_lines)) {
+            std::string rc_out;
+            bool seen_net = false, seen_httpd = false, seen_sshd = false;
+            for (const auto &line : rc_lines) {
+                auto t = trim(line);
+                if (t.rfind("network_enable=", 0) == 0) {
+                    rc_out += std::string("network_enable=\"") + (svc_net_switch_->is_checked() ? "YES" : "NO") + "\"\n";
+                    seen_net = true;
+                } else if (t.rfind("httpd_enable=", 0) == 0) {
+                    rc_out += std::string("httpd_enable=\"") + (svc_httpd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
+                    seen_httpd = true;
+                } else if (t.rfind("sshd_enable=", 0) == 0) {
+                    rc_out += std::string("sshd_enable=\"") + (svc_sshd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
+                    seen_sshd = true;
+                } else {
+                    rc_out += line;
+                    if (line.empty() || line.back() != '\n') rc_out += '\n';
+                }
+            }
+            if (!seen_net) rc_out += std::string("network_enable=\"") + (svc_net_switch_->is_checked() ? "YES" : "NO") + "\"\n";
+            if (!seen_httpd) rc_out += std::string("httpd_enable=\"") + (svc_httpd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
+            if (!seen_sshd) rc_out += std::string("sshd_enable=\"") + (svc_sshd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
+            if (!write_file_text("/etc/rc.conf", rc_out)) {
+                error = "Failed to update /etc/rc.conf.";
+                return false;
+            }
+        }
+
+        // Update /etc/szpontlogin.conf
+        std::vector<std::string> login_lines;
+        if (read_file_lines("/etc/szpontlogin.conf", login_lines)) {
+            std::string out;
+            for (const auto &line : login_lines) {
+                auto t = trim(line);
+                if (t.rfind("title", 0) == 0 && t.find('=') != std::string::npos) {
+                    out += "title = " + trim(login_title_box_->text()) + "\n";
+                } else if (t.rfind("default_user", 0) == 0 && t.find('=') != std::string::npos) {
+                    out += "default_user = " + trim(login_user_box_->text()) + "\n";
+                } else if (t.rfind("allow_root", 0) == 0 && t.find('=') != std::string::npos) {
+                    out += std::string("allow_root = ") + (login_root_switch_->is_checked() ? "true" : "false") + "\n";
+                } else {
+                    out += line;
+                    if (line.empty() || line.back() != '\n') out += '\n';
+                }
+            }
+            if (!write_file_text("/etc/szpontlogin.conf", out)) {
+                error = "Failed to update /etc/szpontlogin.conf.";
+                return false;
+            }
+        }
+        sys_dirty_ = false;
+        return true;
+    }
+
+    void apply_all() {
+        auto &manager = ThemeManager::instance();
+        auto latest = manager.read_appearance();
+        if (!pending_app_.has_pinned_apps && latest.has_pinned_apps) {
+            pending_app_.has_pinned_apps = true;
+            pending_app_.pinned_apps = latest.pinned_apps;
+        }
+        std::string error;
+        if (!manager.save_appearance(pending_app_, error)) {
+            set_status(error, true);
+            return;
+        }
+        if (!save_system_configs(error)) {
+            set_status(error, true);
+            return;
+        }
+        saved_app_ = pending_app_;
+        dirty_ = false;
+        set_status("Settings applied.");
+        update();
+    }
+
+    void load_desktop_defaults(Appearance &out) {
+        FILE *file = fopen("/etc/szpontdesktop.conf", "r");
+        if (!file) return;
+        char line[256];
+        while (fgets(line, sizeof(line), file)) {
+            std::string text(line);
+            auto equals = text.find('=');
+            if (equals == std::string::npos) continue;
+            auto setting = trim(text.substr(0, equals));
+            auto value = trim(text.substr(equals + 1));
+            if (setting == "taskbar_align" &&
+                (value == "center" || value == "left")) out.taskbar_align = value;
+            else if ((setting == "pinned_apps" || setting == "dock_pinned") &&
+                     !out.has_pinned_apps && out.pinned_apps.empty())
+                out.pinned_apps = value;
+            else if (setting == "panel_height" && out.panel_height == 0)
+                out.panel_height = std::clamp(atoi(value.c_str()), 34, 64);
+            else if (setting == "window_radius" && out.window_radius < 0)
+                out.window_radius = std::clamp(atoi(value.c_str()), 0, 24);
+            else if (setting == "border_width" && out.border_width < 0)
+                out.border_width = std::clamp(atoi(value.c_str()), 0, 4);
+        }
+        fclose(file);
+    }
+
+    Window &window_;
+    Appearance pending_app_, saved_app_;
+    SystemSnapshot snapshot_;
+
+    std::shared_ptr<TextBox> search_{std::make_shared<TextBox>()};
+    std::vector<std::shared_ptr<SidebarNavButton>> tab_buttons_;
+    std::vector<std::string> tab_titles_;
+    std::vector<std::string> tab_subtitles_;
+    std::vector<std::shared_ptr<TabPage>> pages_;
+    std::shared_ptr<ScrollView> scroll_{std::make_shared<ScrollView>()};
+
+    std::shared_ptr<Button> defaults_btn_{std::make_shared<Button>("Defaults")};
+    std::shared_ptr<Button> revert_btn_{std::make_shared<Button>("Revert")};
+    std::shared_ptr<Button> apply_btn_{std::make_shared<Button>("Apply")};
+
+    // Appearance controls
+    std::vector<ThemeInfo> themes_list_;
+    std::shared_ptr<ListBox> theme_listbox_{std::make_shared<ListBox>()};
+    std::shared_ptr<ThemeSwatchesWidget> swatches_;
+    std::shared_ptr<SegmentedControl> accent_seg_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<SegmentedControl> scale_seg_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<WallpaperPreviewWidget> wall_preview_;
+    std::shared_ptr<SegmentedControl> wall_preset_seg_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<Button> browse_wall_btn_{std::make_shared<Button>("Browse…")};
+    std::shared_ptr<FilePicker> picker_;
+
+    // Taskbar & Windows controls
+    std::shared_ptr<SegmentedControl> taskbar_align_seg_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<Slider> panel_height_slider_{std::make_shared<Slider>(34.0f, 64.0f, 48.0f)};
+    std::vector<std::pair<std::string, std::shared_ptr<CheckBox>>> pinned_checks_;
+    std::shared_ptr<SegmentedControl> radius_seg_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<SegmentedControl> border_seg_{std::make_shared<SegmentedControl>()};
+
+    // Display & Input controls
+    std::shared_ptr<Switch> kbd_repeat_switch_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Slider> ptr_accel_slider_{std::make_shared<Slider>(1.0f, 8.0f, 2.0f)};
+    std::shared_ptr<Slider> ptr_thresh_slider_{std::make_shared<Slider>(1.0f, 16.0f, 4.0f)};
+    std::shared_ptr<TextBox> login_title_box_{std::make_shared<TextBox>()};
+    std::shared_ptr<TextBox> login_user_box_{std::make_shared<TextBox>()};
+    std::shared_ptr<Switch> login_root_switch_{std::make_shared<Switch>("", true)};
+    bool kbd_repeat_{true};
+    int ptr_accel_{2}, ptr_thresh_{4};
+
+    // Network & Services controls
+    std::shared_ptr<TextBox> hostname_box_{std::make_shared<TextBox>()};
+    std::shared_ptr<TextBox> dns1_box_{std::make_shared<TextBox>()};
+    std::shared_ptr<TextBox> dns2_box_{std::make_shared<TextBox>()};
+    std::shared_ptr<Switch> svc_net_switch_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> svc_sshd_switch_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> svc_httpd_switch_{std::make_shared<Switch>("", true)};
+
+    // System controls
+    std::shared_ptr<ProgressBar> mem_bar_;
+    std::shared_ptr<Label> mem_label_;
+    std::shared_ptr<Label> uptime_label_;
+
+    Rect sidebar_rect_, header_rect_, footer_rect_, status_rect_;
+    int active_tab_{0};
+    std::string status_;
+    bool status_error_{false};
+    bool dirty_{false};
+    bool sys_dirty_{false};
+};
+
+} // namespace
+
+int main(int argc, char **argv) {
+    Application app(argc, argv);
+    if (!X11Backend::instance().display()) return 1;
+    auto window = std::make_shared<Window>(Size{ui_px(860), ui_px(600)}, "System Settings");
+    window->set_app_id("szpontsettings");
+    auto root = std::make_shared<SettingsCenter>(*window);
+    window->set_root_widget(root);
+    app.set_interval(2000, [root]() { root->refresh_live_stats(); });
+    window->show();
+    window->focus_next();
+    return app.exec();
+}
