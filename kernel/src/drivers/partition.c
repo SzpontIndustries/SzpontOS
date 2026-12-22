@@ -31,6 +31,30 @@ _Static_assert(sizeof(mbr_entry_t) == 16 && sizeof(gpt_header_t) == 92, "partiti
 #define GPT_TABLE_LIMIT (1024 * 1024)
 static const uint8_t null_guid[16];
 
+typedef struct {
+    partition_status_t status;
+    uint64_t data_begin, data_end;
+    block_device_t *parts;
+    size_t count, capacity;
+} partition_result_t;
+
+static void partition_result_init(partition_result_t *result, block_device_t *parts, size_t capacity) {
+    *result = (partition_result_t){
+        .status = PARTITION_INCOMPLETE, .parts = parts, .capacity = parts ? capacity : 0
+    };
+}
+
+static void partition_result_reset(partition_result_t *result, const block_device_t *disk) {
+    result->status = PARTITION_INCOMPLETE;
+    result->count = 0;
+    if (result->capacity) memset(result->parts, 0, result->capacity * sizeof(*result->parts));
+    /* Detect the installer's first backup write even on non-GPT disks.
+     * MBR partitions may legitimately extend into these default margins. */
+    uint64_t entries = DIV_ROUND_UP(16384, disk->sector_size);
+    result->data_begin = 2 + entries;
+    result->data_end = disk->sector_count > entries + 1 ? disk->sector_count - entries - 1 : 0;
+}
+
 static uint32_t crc32(const uint8_t *data, size_t len) {
     uint32_t crc = UINT32_MAX;
     for (size_t i = 0; i < len; ++i) {
@@ -102,18 +126,26 @@ static gpt_result_t read_gpt(block_device_t *disk, uint8_t *sector, bool backup,
 
 /* Validate every range before publishing any device, preserving holes in
  * partition numbering. The caller owns the staged devices until registration. */
-static bool add_partition(block_device_t *disk, block_device_t *parts, size_t *count,
-                          uint32_t number, uint64_t first, uint64_t last) {
-    if (!first || first > last || last >= disk->sector_count) return false;
-    for (size_t i = 0; i < *count; ++i) {
-        if (first < parts[i].start_lba + parts[i].sector_count && parts[i].start_lba <= last) return false;
+static block_device_t *add_partition(block_device_t *disk, partition_result_t *result,
+                                     uint32_t number, uint64_t first, uint64_t last) {
+    if (result->count >= result->capacity) {
+        result->status = PARTITION_INCOMPLETE;
+        return NULL;
     }
-    block_device_t *part = &parts[(*count)++];
+    if (!first || first > last || last >= disk->sector_count) goto invalid;
+    for (size_t i = 0; i < result->count; ++i) {
+        const block_device_t *other = &result->parts[i];
+        if (first < other->start_lba + other->sector_count && other->start_lba <= last) goto invalid;
+    }
+    block_device_t *part = &result->parts[result->count++];
     part->parent = disk;
     part->partition = number;
     part->start_lba = first;
     part->sector_count = last - first + 1;
-    return true;
+    return part;
+invalid:
+    result->status = PARTITION_REJECTED;
+    return NULL;
 }
 
 static bool name_partition(block_device_t *part) {
@@ -126,19 +158,19 @@ static bool name_partition(block_device_t *part) {
     return true;
 }
 
-static partition_status_t scan_gpt(block_device_t *disk, uint8_t *sector, block_device_t *parts, size_t *count) {
+static void scan_gpt(block_device_t *disk, uint8_t *sector, partition_result_t *result) {
     gpt_header_t a, b;
     uint8_t *primary = NULL, *backup = NULL;
     gpt_result_t p = read_gpt(disk, sector, false, &a, &primary);
     gpt_result_t q = read_gpt(disk, sector, true, &b, &backup);
-    partition_status_t status = PARTITION_REJECTED;
+    result->status = PARTITION_REJECTED;
     /* Only proven corruption allows fallback to a single copy. */
     if (p == GPT_IO || q == GPT_IO) {
-        status = PARTITION_IO_ERROR;
+        result->status = PARTITION_IO_ERROR;
         goto out;
     }
     if (p == GPT_RESOURCE || q == GPT_RESOURCE) {
-        status = PARTITION_INCOMPLETE;
+        result->status = PARTITION_INCOMPLETE;
         goto out;
     }
     if (!primary && !backup) goto out;
@@ -150,36 +182,32 @@ static partition_status_t scan_gpt(block_device_t *disk, uint8_t *sector, block_
     const gpt_header_t *h = primary ? &a : &b;
     /* The usable range excludes both arrays, including relocated or larger
      * arrays and the reserved space for a damaged copy. */
-    disk->data_begin = h->first;
-    disk->data_end = h->last + 1;
+    result->data_begin = h->first;
+    result->data_end = h->last + 1;
     const uint8_t *table = primary ? primary : backup;
     for (uint32_t i = 0; i < h->count; ++i) {
         const gpt_entry_t *entry = (const gpt_entry_t *)(table + i * h->stride);
         if (!memcmp(entry->type, null_guid, 16)) continue;
-        if (*count == BLOCK_MAX_DEVICES) {
-            status = PARTITION_INCOMPLETE;
-            goto out;
-        }
-        if (!memcmp(entry->guid, null_guid, 16) || entry->first < h->first || entry->last > h->last ||
-            !add_partition(disk, parts, count, i + 1, entry->first, entry->last)) goto out;
-        block_device_t *part = &parts[*count - 1];
+        if (!memcmp(entry->guid, null_guid, 16) || entry->first < h->first || entry->last > h->last) goto out;
+        block_device_t *part = add_partition(disk, result, i + 1, entry->first, entry->last);
+        if (!part) goto out;
         format_guid(part->partuuid, entry->guid);
         part->read_only = (entry->attributes & (1ULL << 60)) != 0;
     }
-    status = primary && backup ? PARTITION_GPT : PARTITION_GPT_DEGRADED;
+    result->status = primary && backup ? PARTITION_GPT : PARTITION_GPT_DEGRADED;
 out:
     kfree(primary);
     kfree(backup);
-    return status;
 }
 
-static partition_status_t scan_table(block_device_t *disk, uint8_t *sector, block_device_t *parts, size_t *count) {
+static void scan_table(block_device_t *disk, uint8_t *sector, partition_result_t *result) {
+    result->status = PARTITION_REJECTED;
     const mbr_entry_t *entries = (const mbr_entry_t *)(sector + 446);
     for (unsigned i = 0; i < 4; ++i) {
         if (entries[i].type == 0xee) {
             /* Never expose a protective or hybrid MBR as writable partitions. */
-            if (entries[i].first != 1 || !entries[i].count) return PARTITION_REJECTED;
-            return scan_gpt(disk, sector, parts, count);
+            if (entries[i].first == 1 && entries[i].count) scan_gpt(disk, sector, result);
+            return;
         }
     }
     uint32_t signature;
@@ -187,23 +215,67 @@ static partition_status_t scan_table(block_device_t *disk, uint8_t *sector, bloc
     for (unsigned i = 0; i < 4; ++i) {
         const mbr_entry_t *entry = &entries[i];
         if (!entry->type) continue;
-        if ((entry->boot && entry->boot != 0x80) || !entry->count ||
-            !add_partition(disk, parts, count, i + 1, entry->first, (uint64_t)entry->first + entry->count - 1))
-            return PARTITION_REJECTED;
-        block_device_t *part = &parts[*count - 1];
+        if ((entry->boot && entry->boot != 0x80) || !entry->count) return;
+        uint64_t last = (uint64_t)entry->first + entry->count - 1;
+        block_device_t *part = add_partition(disk, result, i + 1, entry->first, last);
+        if (!part) return;
         /* Include extended containers in overlap checks, but do not mount them. */
-        disk->data_begin = MIN(disk->data_begin, part->start_lba);
-        disk->data_end = MAX(disk->data_end, part->start_lba + part->sector_count);
+        result->data_begin = MIN(result->data_begin, part->start_lba);
+        result->data_end = MAX(result->data_end, last + 1);
         if (entry->type == 0x05 || entry->type == 0x0f || entry->type == 0x85) part->partition = 0;
         if (signature) ksnprintf(part->partuuid, sizeof(part->partuuid), "%08x-%02x", signature, i + 1);
     }
-    return PARTITION_MBR;
+    result->status = PARTITION_MBR;
+}
+
+static bool scan_disk(block_device_t *disk, uint8_t *sector, partition_result_t *result) {
+    partition_result_reset(result, disk);
+    if (!sector || !result->parts) return false;
+    if (block_read(disk, 0, 1, sector)) {
+        result->status = PARTITION_IO_ERROR;
+        klog_warn("BlockDev: cannot read sector 0 of %s", disk->name);
+        return false;
+    }
+    if (sector[510] != 0x55 || sector[511] != 0xaa) {
+        result->status = PARTITION_UNRECOGNIZED;
+        return false;
+    }
+    scan_table(disk, sector, result);
+    if (result->status == PARTITION_MBR || result->status == PARTITION_GPT || result->status == PARTITION_GPT_DEGRADED)
+        return true;
+    klog_warn("BlockDev: %s partition table on %s", partition_status_name(result->status), disk->name);
+    return false;
+}
+
+static void register_partitions(partition_result_t *result) {
+    if (result->count > BLOCK_MAX_DEVICES - block_device_get_count()) {
+        result->status = PARTITION_INCOMPLETE;
+        return;
+    }
+    for (size_t i = 0; i < result->count; ++i) {
+        block_device_t *staged = &result->parts[i];
+        /* Extended containers are validated, but EBRs are not scanned. */
+        if (!staged->partition || !name_partition(staged)) {
+            result->status = PARTITION_INCOMPLETE;
+            continue;
+        }
+        /* Registered children must outlive the reusable discovery buffer. */
+        block_device_t *part = kmalloc(sizeof(*part));
+        if (part) *part = *staged;
+        if (!part || block_device_register(part)) {
+            result->status = PARTITION_INCOMPLETE;
+            klog_error("BlockDev: could not register %s", staged->name);
+            kfree(part);
+        }
+    }
 }
 
 void block_scan_partitions(void) {
     size_t disks = block_device_get_count();
     uint8_t *sector = kmalloc(PAGE_SIZE);
     block_device_t *parts = kcalloc(BLOCK_MAX_DEVICES, sizeof(*parts));
+    partition_result_t result;
+    partition_result_init(&result, parts, BLOCK_MAX_DEVICES);
     if (!sector || !parts) {
         klog_error("BlockDev: no memory for partition scan");
     }
@@ -212,46 +284,12 @@ void block_scan_partitions(void) {
         /* Published children live until reboot; never revalidate old aliases
          * by scanning over an existing registry. */
         if (disk->parent || disk->partition_table == PARTITION_STALE) continue;
-        /* Also detect the installer's first (backup) write on non-GPT disks.
-         * MBR partitions may legitimately extend into these default margins. */
-        uint64_t entries = DIV_ROUND_UP(16384, disk->sector_size);
-        disk->data_begin = 2 + entries;
-        disk->data_end = disk->sector_count > entries + 1 ? disk->sector_count - entries - 1 : 0;
         disk->partition_table = PARTITION_INCOMPLETE;
-        if (!sector || !parts) continue;
-        if (block_read(disk, 0, 1, sector)) {
-            disk->partition_table = PARTITION_IO_ERROR;
-            klog_warn("BlockDev: cannot read sector 0 of %s", disk->name);
-            continue;
-        }
-        if (sector[510] != 0x55 || sector[511] != 0xaa) {
-            disk->partition_table = PARTITION_UNRECOGNIZED;
-            continue;
-        }
-        size_t count = 0;
-        memset(parts, 0, BLOCK_MAX_DEVICES * sizeof(*parts));
-        partition_status_t status = scan_table(disk, sector, parts, &count);
-        if (status != PARTITION_MBR && status != PARTITION_GPT && status != PARTITION_GPT_DEGRADED) {
-            disk->partition_table = status;
-            klog_warn("BlockDev: %s partition table on %s", partition_status_name(status), disk->name);
-            continue;
-        }
-        if (count > BLOCK_MAX_DEVICES - block_device_get_count()) continue;
-        for (size_t j = 0; j < count; ++j) {
-            /* Extended containers are validated, but EBRs are not scanned. */
-            if (!parts[j].partition || !name_partition(&parts[j])) {
-                status = PARTITION_INCOMPLETE;
-                continue;
-            }
-            block_device_t *part = kmalloc(sizeof(*part));
-            if (part) *part = parts[j];
-            if (!part || block_device_register(part)) {
-                status = PARTITION_INCOMPLETE;
-                klog_error("BlockDev: could not register %s", parts[j].name);
-                kfree(part);
-            }
-        }
-        disk->partition_table = status;
+        bool valid = scan_disk(disk, sector, &result);
+        disk->data_begin = result.data_begin;
+        disk->data_end = result.data_end;
+        if (valid) register_partitions(&result);
+        disk->partition_table = result.status;
     }
     kfree(parts);
     kfree(sector);

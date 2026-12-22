@@ -259,6 +259,38 @@ static void stale_layout(block_device_t *disk, block_device_t *part, const char 
     }
 }
 
+static void discovery_scratch(void) {
+    block_device_t first = {.name = "disk0", .sector_size = 512, .sector_count = 1000};
+    block_device_t second = {.sector_size = 4096, .sector_count = 100};
+    block_device_t slots[2] = {0};
+    slots[1].partition = 99; /* Guard immediately beyond the supplied capacity. */
+    partition_result_t result;
+    partition_result_init(&result, slots, 1);
+    partition_result_reset(&result, &first);
+    CHECK(result.data_begin == 34 && result.data_end == 967);
+
+    uint8_t sector[512] = {0};
+    mbr_entry_t *entries = (mbr_entry_t *)(sector + 446);
+    sector[440] = 1;
+    entries[0] = (mbr_entry_t){.type = 0x83, .first = 1, .count = 10};
+    entries[1] = (mbr_entry_t){.type = 0x83, .first = 11, .count = 10};
+    scan_table(&first, sector, &result);
+    CHECK(result.status == PARTITION_INCOMPLETE && result.count == 1 && slots[1].partition == 99);
+    CHECK(result.data_begin == 1 && slots[0].parent == &first && slots[0].partuuid[0]);
+    slots[0].read_only = true;
+    CHECK(name_partition(&slots[0]));
+
+    partition_result_reset(&result, &second);
+    CHECK(result.data_begin == 6 && result.data_end == 95 && !result.count);
+    CHECK(!slots[0].parent && !slots[0].name[0] && !slots[0].partuuid[0] && !slots[0].read_only);
+    CHECK(!add_partition(&second, &result, 1, 10, 100));
+    CHECK(result.status == PARTITION_REJECTED && !result.count);
+    second.sector_count = 3;
+    partition_result_reset(&result, &second);
+    CHECK(result.status == PARTITION_INCOMPLETE && result.data_begin == 6 && !result.data_end);
+    CHECK(add_partition(&second, &result, 1, 1, 2) == slots && slots[0].parent == &second);
+}
+
 static void reserved_geometry(block_device_t *disk, uint64_t bytes) {
     _Static_assert(sizeof(struct szpont_blk_reserved_info) == 24, "reserved info ABI");
     struct szpont_blk_reserved_info info;
@@ -1007,6 +1039,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     CHECK(argc == 8);
+    discovery_scratch();
     FILE *image = fopen(argv[1], !strcmp(argv[5], "readonly") ? "rb" : "r+b");
     CHECK(image && fseek(image, 0, SEEK_END) == 0);
     off_t size = ftell(image);
