@@ -189,9 +189,13 @@ def compile_host(folder):
                    '-Dfstat=test_fstat', '-Dioctl=test_ioctl', '-idirafter', root / 'kernel/include/uapi',
                    '-c', root / 'userland/bin/install_io.c', '-o', io], check=True)
     gc = "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
-    subprocess.run(shlex.split(os.environ.get("CC", "cc")) + ["-std=c17", "-O1", "-g", "-ffunction-sections",
-                   "-fdata-sections", "-fno-builtin", gc, "-idirafter", str(root / "kernel/include"),
-                   "-I", str(root), str(root / "scripts/tests/partition_regression.c"),
+    host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
+        '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
+        '-idirafter', root / 'kernel/include', '-I', root]
+    devfs = folder / 'devfs-regression'
+    subprocess.run(host_cc + [root / 'scripts/tests/devfs_regression.c', '-o', devfs], check=True)
+    subprocess.run([devfs], check=True, timeout=15)
+    subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/bin/install_gpt.c', root / 'userland/bin/install_gpt_io.c',
                    fat, ext, cli,
                    io, "-pthread", "-o", str(binary)], check=True)

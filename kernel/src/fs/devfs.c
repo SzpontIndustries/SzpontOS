@@ -41,7 +41,6 @@ static vfs_ops_t g_serial_ops;
 static vfs_ops_t g_tty_ops;
 static vfs_ops_t g_psaux_ops;
 static vfs_ops_t g_speaker_ops;
-static vfs_ops_t g_block_ops;
 static vfs_ops_t g_drm_ops;
 static vfs_ops_t g_drm_render_ops;
 
@@ -220,6 +219,12 @@ static int devfs_block_fsync(vfs_node_t *node) {
     return block_flush(node->device_data);
 }
 
+static vfs_ops_t g_block_ops = {
+    .read = devfs_block_read,
+    .write = devfs_block_write,
+    .fsync = devfs_block_fsync,
+};
+
 /* DevFS directory operations */
 static struct vfs_dirent *devfs_readdir(vfs_node_t *node, uint32_t index) {
     if (!node)
@@ -249,18 +254,20 @@ static struct vfs_dirent *devfs_readdir(vfs_node_t *node, uint32_t index) {
     return &dirent;
 }
 
+static vfs_node_t *devfs_lookup_root(const char *name) {
+    for (size_t i = 0; i < g_device_count; i++) {
+        if (!strcmp(g_devices[i].name, name) || !strcmp(g_devices[i].node->name, name))
+            return g_devices[i].node;
+    }
+    return NULL;
+}
+
 static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
     if (!node || !name)
         return NULL;
 
-    if (node == g_devfs_root) {
-        for (size_t i = 0; i < g_device_count; i++) {
-            if (strcmp(g_devices[i].name, name) == 0 || strcmp(g_devices[i].node->name, name) == 0) {
-                return g_devices[i].node;
-            }
-        }
-        return NULL;
-    }
+    if (node == g_devfs_root)
+        return devfs_lookup_root(name);
 
     devfs_dir_data_t *dir_data = (devfs_dir_data_t *)node->device_data;
     if (dir_data) {
@@ -440,13 +447,16 @@ int devfs_unregister_device(const char *name) {
     return -1;
 }
 
-int devfs_register_block_device(block_device_t *bdev) {
-    if (!bdev)
-        return -1;
-    if (devfs_finddir(g_devfs_root, bdev->name)) return -17;
+int devfs_prepare_block_node(block_device_t *bdev, vfs_node_t **out) {
+    if (!out) return -22;
+    *out = NULL;
+    if (!bdev || !bdev->name[0]) return -22;
+    size_t len = strnlen(bdev->name, sizeof(bdev->name));
+    if (len == sizeof(bdev->name) || len >= sizeof(g_devices[0].name)) return -22;
 
-    vfs_node_t *node = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
-    if (!node) return -12;
+    vfs_node_t *node = kzalloc(sizeof(*node));
+    if (!node) return -12; /* -ENOMEM */
+    memcpy(node->name, bdev->name, len + 1);
     node->flags = VFS_TYPE_BLOCKDEVICE;
     node->length = bdev->sector_count * bdev->sector_size;
     node->permissions = bdev->read_only ? 0440 : 0660;
@@ -455,8 +465,47 @@ int devfs_register_block_device(block_device_t *bdev) {
     node->device_data = bdev;
     node->ops = &g_block_ops;
 
-    int rc = devfs_register_device(bdev->name, node);
-    if (rc) kfree(node);
+    *out = node;
+    return 0;
+}
+
+void devfs_discard_block_node(vfs_node_t *node) {
+    if (node) kfree(node);
+}
+
+int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
+    if (count && !nodes) return -22;
+    if (count > MAX_DEVFS_ENTRIES - g_device_count) return -28; /* -ENOSPC */
+    for (size_t i = 0; i < count; i++) {
+        vfs_node_t *node = nodes[i];
+        if (!node || node->flags != VFS_TYPE_BLOCKDEVICE || node->ops != &g_block_ops ||
+            !node->device_data || !node->name[0] ||
+            strnlen(node->name, sizeof(g_devices[0].name)) == sizeof(g_devices[0].name))
+            return -22; /* -EINVAL */
+        if (devfs_lookup_root(node->name)) return -17; /* -EEXIST */
+        for (size_t j = 0; j < i; j++) {
+            if (!strcmp(nodes[j]->name, node->name)) return -17;
+        }
+    }
+
+    /* Append only: generic registration can replace an existing node. */
+    for (size_t i = 0; i < count; i++) {
+        devfs_entry_t *entry = &g_devices[g_device_count + i];
+        strcpy(entry->name, nodes[i]->name);
+        entry->node = nodes[i];
+        nodes[i] = NULL;
+    }
+    g_device_count += count;
+    return 0;
+}
+
+int devfs_register_block_device(block_device_t *bdev) {
+    if (!bdev) return -1;
+    vfs_node_t *node;
+    int rc = devfs_prepare_block_node(bdev, &node);
+    if (rc) return rc;
+    rc = devfs_publish_block_nodes(&node, 1);
+    if (rc) devfs_discard_block_node(node);
     return rc;
 }
 
@@ -588,10 +637,6 @@ void devfs_init(void) {
     g_mouse_ops.write = devfs_mouse_write;
 
     g_speaker_ops.write = devfs_speaker_write;
-
-    g_block_ops.read = devfs_block_read;
-    g_block_ops.write = devfs_block_write;
-    g_block_ops.fsync = devfs_block_fsync;
 
     g_drm_ops.ioctl = devfs_drm_ioctl;
     g_drm_ops.mmap = devfs_drm_mmap;
