@@ -13,6 +13,7 @@ import platform
 import struct
 import subprocess
 import tempfile
+import tarfile
 import time
 import uuid
 import zlib
@@ -167,6 +168,25 @@ def identifiers(guest, disk, partuuid, fsuuid):
         guest.command("umount /mnt")
 
 
+def deployment_host(folder, root, cc):
+    from make_initramfs import deployment_manifest
+    work = folder / 'deploy-host'
+    live = work / 'live'
+    for name in ('dev', 'proc', 'sys', 'tmp', 'mnt', 'var/run', 'bin', 'etc', 'lib'):
+        (live / name).mkdir(parents=True, exist_ok=True)
+    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'etc/rc', 'etc/ttys', 'tmp/session'):
+        (live / name).write_bytes(bytes(range(256)) * 131)
+        (live / name).chmod(0o751)
+    (live / 'lib/libpthread.so').symlink_to('libc.so')
+    with tarfile.open(work / 'live.tar', 'w') as archive:
+        for path in live.iterdir():
+            archive.add(path, arcname=path.name)
+        (work / 'manifest').write_bytes(deployment_manifest(live, archive.getmembers()))
+    binary = work / 'deploy-regression'
+    subprocess.run(cc + ['-I', root, root / 'scripts/tests/deploy_regression.c', '-o', binary], check=True)
+    subprocess.run([binary], cwd=work, check=True, timeout=10)
+
+
 def compile_host(folder):
     root = Path(__file__).resolve().parents[1]
     binary = folder / "partition-regression"
@@ -175,6 +195,7 @@ def compile_host(folder):
     fat = folder / 'install_fat32.o'
     cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
                                                    '-idirafter', root / 'kernel/include/uapi']
+    deployment_host(folder, root, cc)
     subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
                          '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
                          root / 'userland/bin/szpontinstall.c', '-o', cli], check=True)
@@ -198,7 +219,7 @@ def compile_host(folder):
         subprocess.run([regression], check=True, timeout=15)
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/bin/install_gpt.c', root / 'userland/bin/install_gpt_io.c',
-                   fat, ext, cli,
+                   fat, ext, cli, root / 'userland/bin/install_deploy.c',
                    io, "-pthread", "-o", str(binary)], check=True)
     return binary
 
@@ -617,6 +638,24 @@ def reserved_gpt(iso, folder, filesystem, *, cli=False):
         reserved_ext2(iso, image, entries)
 
 
+def deploy_system(iso, folder):
+    image = folder / 'deploy.img'
+    with image.open('wb') as disk:
+        disk.truncate(8706 * MIB)
+    with Guest(iso, 'deploy', [image], 512) as guest:
+        command = 'szpontinstall --deploy --disk /dev/sda --confirm-erase /dev/sda'
+        text = guest.command(command, timeout=180)
+        require('System deployed and verified.' in text and 'not bootable yet' in text, text)
+        check_sysfs(guest, 'sda2', {'mounted': 0})
+        guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
+        guest.command(command, status=1)
+        require('installed-shell' in guest.command('/mnt/bin/sh -c "echo installed-shell"').splitlines(), text)
+        require('System Startup' in guest.command('cat /mnt/etc/rc; echo'), 'missing startup script')
+        require('libpthread.so' in guest.command('ls /mnt/lib'), 'missing installed symlink')
+        guest.command('umount /mnt')
+    print('PASS deploy: verified CLI system, read-only remount and mounted disk refusal', flush=True)
+
+
 def prepare_blank_disk(iso, folder):
     image = folder / 'prepare-blank.img'
     size = 8706 * MIB
@@ -745,7 +784,8 @@ def installer_host(folder, parser, iso):
                    '-idirafter', source.parents[2] / 'kernel/include/uapi',
                    '-DBLOCK_ROOT="block"', source, source.with_name('install_gpt.c'),
                    source.with_name('install_gpt_io.c'), source.with_name('install_io.c'),
-                   source.with_name('install_fat32.c'), source.with_name('install_ext2.c'), '-o', binary], check=True)
+                   source.with_name('install_fat32.c'), source.with_name('install_ext2.c'),
+                   source.with_name('install_deploy.c'), '-o', binary], check=True)
     root = folder / 'block'
 
     def run(*args, status=0):
@@ -755,7 +795,7 @@ def installer_host(folder, parser, iso):
 
     require('Exit: 0' in run('--help').stdout, 'help without sysfs')
     target, confirm = ('--disk', '/dev/sda'), ('--confirm-erase', '/dev/sda')
-    for write in ('--write-gpt', '--prepare-disk'):
+    for write in ('--write-gpt', '--prepare-disk', '--deploy'):
         full = (write, *target, *confirm)
         for invalid in [(write,), (write, *target), (write, *confirm), (*target, *confirm),
                         (*full, '--write-gpt'), (*full, '--prepare-disk'), (*full, *target),
@@ -1154,6 +1194,7 @@ def main():
             reserved_gpt(iso, folder, filesystem, cli=True)
             prepare_disk(iso, folder, filesystem)
             prepare_blank_disk(iso, folder)
+            deploy_system(iso, folder)
             installer_guest(iso, folder, filesystem)
         valid_disks(iso, folder, filesystem, binary)
         stale_disks(iso, folder, filesystem, binary)

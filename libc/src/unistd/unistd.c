@@ -436,7 +436,7 @@ int stat(const char *pathname, struct stat *statbuf) {
 }
 
 int lstat(const char *pathname, struct stat *statbuf) {
-    return stat(pathname, statbuf);
+    return (int)__check_syscall(__syscall2(SYS_lstat, (int64_t)pathname, (int64_t)statbuf));
 }
 
 int fstat(int fd, struct stat *statbuf) {

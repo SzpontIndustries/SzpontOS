@@ -13,12 +13,16 @@
 #include "install_gpt_io.h"
 #include "install_fat32.h"
 #include "install_ext2.h"
+#include "install_deploy.h"
 
 #ifndef BLOCK_ROOT
 #define BLOCK_ROOT "/sys/class/block"
 #endif
 
-typedef enum { DEFAULT, LIST, PLAN, WRITE_GPT, PREPARE_DISK } install_mode_t;
+typedef enum { DEFAULT, LIST, PLAN, WRITE_GPT, PREPARE_DISK, DEPLOY } install_mode_t;
+typedef struct {
+    uint8_t metadata[INSTALL_GPT_MAX], uuid[16];
+} prepared_t;
 typedef enum { ABSENT, READ_ERROR, INVALID, PRESENT } state_t;
 typedef struct {
     state_t state;
@@ -385,7 +389,8 @@ static const char *rescan_reserved(int fd, const char *name, layout_t plan, cons
     return matches ? NULL : "Published partitions do not match the verified GPT plan.";
 }
 
-static const char *write_reserved(int fd, const device_t *before, bool prepare, const char **reboot) {
+static const char *write_reserved(int fd, const device_t *before, bool prepare, const char **reboot,
+                                  prepared_t *prepared) {
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0)
         return "cannot reserve whole disk for exclusive writing";
 
@@ -400,8 +405,8 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
         strcmp(current.table, before->table) || strcmp(current.model, before->model))
         return "disk metadata changed while acquiring reservation";
 
-    uint8_t metadata[INSTALL_GPT_MAX];
-    error = install_gpt(plan, metadata, sizeof(metadata), getentropy);
+    uint8_t *metadata = prepared->metadata;
+    error = install_gpt(plan, metadata, INSTALL_GPT_MAX, getentropy);
     if (error) return error;
     fat32_context_t *esp = NULL;
     ext2_context_t *root = NULL;
@@ -413,11 +418,12 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
         if (error) goto cleanup;
         error = ext2_error(install_ext2_prepare(plan, &root));
         if (error) goto cleanup;
+        install_ext2_uuid(root, prepared->uuid);
         puts("GPT: writing and verifying partition table...");
     }
     /* The writer compares the plan to GET_RESERVED_INFO and fstat on fd
      * immediately before issuing the first write. */
-    gpt_io_result_t result = install_gpt_write_disk(fd, plan, metadata, sizeof(metadata));
+    gpt_io_result_t result = install_gpt_write_disk(fd, plan, metadata, INSTALL_GPT_MAX);
     if (result >= GPT_IO_BACKUP_TABLE && result <= GPT_IO_BACKUP_MISMATCH)
         fprintf(stderr, "szpontinstall: /dev/%s: possible partial GPT write; no rollback. Reboot to rescan.\n",
                 before->name);
@@ -441,6 +447,36 @@ cleanup:
     return error;
 }
 
+static const char *deploy_root(const char *name, layout_t plan, const prepared_t *prepared,
+                               const install_manifest_t *manifest) {
+    device_t *list;
+    int count = enumerate(&list);
+    if (count < 0) return "cannot rediscover deployment target";
+    const char *error = "stale, mounted or mismatched deployment target";
+    const device_t *root = NULL;
+    if (!published_layout(list, count, name, plan, prepared->metadata)) goto done;
+    for (int i = 0; i < count; i++) {
+        const device_t *p = &list[i];
+        if (!p->disk || strcmp(p->disk->name, name)) continue;
+        if (strcmp(p->mounted, "0") || strcmp(p->disk->mounted, "0") || strcmp(p->disk->mode, "rw")) goto done;
+        if (p->partition == 2) root = p;
+    }
+    if (!root) goto done;
+    for (int i = 0; i < count; i++) {
+        if (&list[i] != root && !strcasecmp(list[i].partuuid, root->partuuid)) {
+            error = "ambiguous root PARTUUID";
+            goto done;
+        }
+    }
+    char path[40];
+    snprintf(path, sizeof(path), "/dev/%s", root->name);
+    printf("Root: %s PARTUUID=%s\n", path, root->partuuid);
+    error = install_deploy(manifest, path, prepared->uuid) ? "deployment incomplete; disk modified" : NULL;
+done:
+    free(list);
+    return error;
+}
+
 static int process_layout(const device_t *list, int count, const char *disk, install_mode_t mode) {
     const device_t *d = NULL;
     for (int i = 0; i < count; i++) {
@@ -452,22 +488,35 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
     layout_t p;
     const char *reboot = NULL;
     const char *error = d ? plan_layout(d, &p) : "disk not found";
+    prepared_t prepared;
+    install_manifest_t *manifest = NULL;
+    if (!error && mode == DEPLOY) {
+        for (int i = 0; i < count; i++)
+            if (list[i].disk == d) error = "existing partition nodes; deployment requires a fresh disk";
+        if (!error && !(manifest = install_manifest_load())) return 1;
+    }
     if (!error && mode != PLAN) {
         int fd = open(disk, O_RDWR);
         if (fd < 0) error = "cannot open disk for reading and writing";
         else {
-            error = write_reserved(fd, d, mode == PREPARE_DISK, &reboot);
+            error = write_reserved(fd, d, mode != WRITE_GPT, &reboot, &prepared);
             if (close(fd) < 0 && !error)
-                error = mode == PREPARE_DISK ? "close failed after formatting; disk modified, reboot to rescan"
+                error = mode != WRITE_GPT ? "close failed after formatting; disk modified, reboot to rescan"
                                              : "close failed after verified GPT write; reboot to rescan";
+            if (!error && mode == DEPLOY)
+                error = reboot ? reboot : deploy_root(d->name, p, &prepared, manifest);
         }
     } else if (!error) {
-        uint8_t metadata[INSTALL_GPT_MAX];
-        error = install_gpt(p, metadata, sizeof(metadata), getentropy);
+        error = install_gpt(p, prepared.metadata, INSTALL_GPT_MAX, getentropy);
     }
+    free(manifest);
     if (error) {
         fprintf(stderr, "szpontinstall: %s: %s\n", disk, error);
         return 1;
+    }
+    if (mode == DEPLOY) {
+        puts("System deployed and verified. Boot files still need to be installed; disk is not bootable yet.");
+        return 0;
     }
     if (mode == PREPARE_DISK) {
         printf("%s: disk prepared (GPT, FAT32 and Ext2 verified).\n", disk);
@@ -504,6 +553,9 @@ static void usage(FILE *stream) {
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                    "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                    "--deploy (root): erase and prepare a fresh disk, copy the live system and verify it.\n"
+                    "Destroys data. Does not install a bootloader.\n"
                     "--list and --dry-run read sysfs only. No options: list and help.\n"
                     "GPT plan: 512 MiB FAT32 ESP and 8192 MiB Ext2 root. Whole disks only.\n"
                     "--write-gpt (root): both paths must match exactly. Replaces the partition table;\n"
@@ -537,6 +589,8 @@ int main(int argc, char **argv) {
             mode = WRITE_GPT;
         } else if (!strcmp(argv[i], "--prepare-disk") && mode == DEFAULT) {
             mode = PREPARE_DISK;
+        } else if (!strcmp(argv[i], "--deploy") && mode == DEFAULT) {
+            mode = DEPLOY;
         } else if (!strcmp(argv[i], "--confirm-erase") && !confirm && i + 1 < argc) {
             confirm = argv[++i];
         } else if (!strcmp(argv[i], "--disk") && !disk && i + 1 < argc &&
@@ -548,8 +602,8 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    bool commit = mode == WRITE_GPT || mode == PREPARE_DISK;
-    const char *option = mode == PREPARE_DISK ? "--prepare-disk" : "--write-gpt";
+    bool commit = mode == WRITE_GPT || mode == PREPARE_DISK || mode == DEPLOY;
+    const char *option = mode == DEPLOY ? "--deploy" : mode == PREPARE_DISK ? "--prepare-disk" : "--write-gpt";
     if ((commit || confirm) && (!commit || !disk || !confirm || strcmp(disk, confirm))) {
         fprintf(stderr, "szpontinstall: %s requires matching --disk and --confirm-erase paths\n", option);
         return 2;

@@ -234,6 +234,10 @@ ext2_result_t install_ext2_prepare(layout_t p, ext2_context_t **out) {
     return EXT2_OK;
 }
 
+void install_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]) {
+    memcpy(out, ctx->uuid, 16);
+}
+
 void install_ext2_release(ext2_context_t *ctx) {
     free(ctx);
 }

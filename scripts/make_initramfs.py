@@ -14,6 +14,39 @@ import glob
 import shutil
 import subprocess
 import tarfile
+import io
+import struct
+import zlib
+
+
+def deployment_manifest(source_dir, members):
+    """SZDEP001: little-endian count, CRC32, then sorted install_deploy records."""
+    record = struct.Struct('<IIHHHc256s104sx')
+    records = bytearray()
+    runtime = ('dev', 'proc', 'sys', 'tmp', 'mnt', 'run', 'var/run')
+    for item in sorted(members, key=lambda m: os.fsencode(m.name)):
+        if any(item.name.startswith(d + '/') for d in runtime):
+            continue
+        path = os.fsencode(item.name)
+        link = b''
+        crc = 0
+        if item.isdir():
+            kind = b'd'
+        elif item.issym() or item.islnk():  # initramfs exposes both as links
+            kind = b'l'
+            link = os.fsencode(item.linkname)
+        elif item.isfile():
+            kind = b'f'
+            with open(os.path.join(source_dir, item.name), 'rb') as src:
+                while chunk := src.read(65536):
+                    crc = zlib.crc32(chunk, crc)
+        else:
+            raise ValueError(f'unsupported install entry: {item.name}')
+        if len(path) >= 256 or len(link) >= 104:
+            raise ValueError(f'oversized install entry: {item.name}')
+        records.extend(record.pack(item.size, crc, item.mode & 0o7777,
+                                   item.uid, item.gid, kind, path, link))
+    return struct.pack('<8sII', b'SZDEP001', len(records) // record.size, zlib.crc32(records)) + records
 
 def fix_ownership(tarinfo):
     """Apply the target rootfs metadata, independent of the host build user."""
@@ -170,6 +203,12 @@ def create_initramfs(source_dir, output_file, cli=False, test_names=()):
                 tar.add(full_path, arcname=arcname, recursive=False, filter=fix_ownership)
                 if arcname.startswith("bin/") or arcname.startswith("lib/") or arcname.endswith(".so"):
                     print(f"  + {arcname}")
+
+        data = deployment_manifest(source_dir, tar.getmembers())
+        manifest = tarfile.TarInfo('etc/szpontinstall.manifest')
+        manifest.size = len(data)
+        manifest.mode = 0o444
+        tar.addfile(manifest, io.BytesIO(data))
 
     tar_size = os.path.getsize(output_file)
     print(f"[OK] Utworzono poprawnie {output_file} ({tar_size} bajtów / {tar_size / (1024*1024):.2f} MB).")

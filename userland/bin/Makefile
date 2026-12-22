@@ -124,7 +124,7 @@ $(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) 
 # Link standard dynamic binaries in /usr/bin
 $(ROOTFS_DIR)/usr/bin/szpontinstall $(ROOTFS_DIR)/usr/tbin/blockcheck: $(BUILD_DIR)/userland/bin/install_gpt.o $(BUILD_DIR)/userland/bin/install_gpt_io.o $(BUILD_DIR)/userland/bin/install_io.o
 $(ROOTFS_DIR)/usr/bin/szpontinstall $(ROOTFS_DIR)/usr/tbin/blockcheck: $(BUILD_DIR)/userland/bin/install_ext2.o
-$(ROOTFS_DIR)/usr/bin/szpontinstall: $(BUILD_DIR)/userland/bin/install_fat32.o
+$(ROOTFS_DIR)/usr/bin/szpontinstall: $(BUILD_DIR)/userland/bin/install_fat32.o $(BUILD_DIR)/userland/bin/install_deploy.o
 
 $(ROOTFS_DIR)/usr/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
