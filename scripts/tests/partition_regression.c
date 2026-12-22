@@ -47,8 +47,12 @@ void klog(log_level_t level, const char *fmt, ...) {
 }
 
 static vfs_node_t published[BLOCK_MAX_DEVICES];
-static size_t published_count;
+static size_t published_count, publication_attempts;
 int devfs_register_block_device(block_device_t *dev) {
+    ++publication_attempts;
+    CHECK(!dev->mounted && !dev->owner && !dev->busy);
+    CHECK(dev->partition_table == PARTITION_INCOMPLETE && list_is_empty(&dev->available.waiters));
+    CHECK(block_device_get_count() == published_count && !block_device_get(dev->name));
     if (fail_registration && dev->partition == 2) return -28;
     if (published_count == BLOCK_MAX_DEVICES) return -28;
     for (size_t i = 0; i < published_count; ++i)
@@ -257,6 +261,87 @@ static void stale_layout(block_device_t *disk, block_device_t *part, const char 
     } else {
         CHECK(!block_write(disk, lba, 1, buf));
     }
+}
+
+static void reject_registration(block_device_t *dev, int error) {
+    block_device_t *before[BLOCK_MAX_DEVICES];
+    size_t count = block_device_get_count(), attempts = publication_attempts;
+    for (size_t i = 0; i < count; ++i) before[i] = block_device_get_by_index(i);
+    CHECK(block_device_register(dev) == error);
+    CHECK(publication_attempts == attempts + (fail_registration ? 1 : 0));
+    CHECK(block_device_get_count() == count && published_count == count);
+    for (size_t i = 0; i < count; ++i) {
+        CHECK(block_device_get_by_index(i) == before[i] && published[i].device_data == before[i]);
+        CHECK(block_device_get(published[i].name) == before[i]);
+    }
+}
+
+static void registration_cases(void) {
+    block_device_init();
+    file_descriptor_t owner = {0};
+    block_device_t disk = {.name = "ro", .sector_size = 4096, .sector_count = 100, .max_sectors = 7,
+                           .read_blocks = file_read, .mounted = true, .busy = true, .owner = &owner,
+                           .partition_table = PARTITION_STALE};
+    CHECK(!block_device_register(&disk) && disk.read_only);
+    block_device_t part = {.name = "ro1", .parent = &disk, .partition = 1, .start_lba = 10,
+                           .sector_count = 90, .sector_size = 512, .max_sectors = 1};
+    CHECK(!block_device_register(&part) && part.read_only);
+    CHECK(part.sector_size == disk.sector_size && part.max_sectors == disk.max_sectors);
+    CHECK(published[1].length == 90 * disk.sector_size && block_device_get("ro1") == &part);
+
+    const block_device_t valid = {.name = "rw", .sector_size = 512, .sector_count = 100,
+                                  .max_sectors = 3, .read_blocks = file_read, .write_blocks = file_write};
+    reject_registration(NULL, -EINVAL);
+    block_device_t bad = valid;
+    bad.name[0] = 0;
+    reject_registration(&bad, -EINVAL);
+    memset(bad.name, 'x', sizeof(bad.name));
+    reject_registration(&bad, -EINVAL);
+    bad = valid;
+    bad.read_blocks = NULL;
+    reject_registration(&bad, -EINVAL);
+    bad = valid;
+    bad.start_lba = 1;
+    reject_registration(&bad, -EINVAL);
+    bad = valid;
+    bad.max_sectors = 0;
+    reject_registration(&bad, -EINVAL);
+    bad = valid;
+    bad.sector_size = 768;
+    reject_registration(&bad, -EINVAL);
+    bad = valid;
+    bad.sector_count = 0;
+    reject_registration(&bad, -EINVAL);
+    bad.sector_count = INT64_MAX / bad.sector_size + 1;
+    reject_registration(&bad, -EINVAL);
+
+    block_device_t child = {.name = "ro2", .parent = &part, .partition = 2, .start_lba = 1, .sector_count = 1};
+    reject_registration(&child, -EINVAL);
+    child.parent = &disk;
+    child.start_lba = disk.sector_count;
+    reject_registration(&child, -EINVAL);
+    child.start_lba--;
+    child.sector_count = 2;
+    reject_registration(&child, -EINVAL);
+    child.sector_count = 1;
+    fail_registration = true;
+    reject_registration(&child, -ENOSPC);
+    fail_registration = false;
+    CHECK(!block_device_register(&child) && block_device_get("ro2") == &child);
+
+    bad = valid;
+    strcpy(bad.name, disk.name);
+    reject_registration(&bad, -EEXIST);
+    block_device_t extra[BLOCK_MAX_DEVICES];
+    for (size_t i = 3; i < BLOCK_MAX_DEVICES; ++i) {
+        extra[i] = valid;
+        snprintf(extra[i].name, sizeof(extra[i].name), "disk%zu", i);
+        CHECK(!block_device_register(&extra[i]) && !extra[i].read_only);
+    }
+    CHECK(block_device_get_count() == BLOCK_MAX_DEVICES);
+    reject_registration(&bad, -EEXIST); /* Name conflict takes precedence over capacity. */
+    bad = valid;
+    reject_registration(&bad, -ENOSPC);
 }
 
 static void discovery_scratch(void) {
@@ -1158,6 +1243,10 @@ static void format_root(uint64_t sector, uint64_t total) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "registration")) {
+        registration_cases();
+        return 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "discover")) {
         discovery_images(argc, argv);
         return 0;

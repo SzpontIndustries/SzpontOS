@@ -1083,6 +1083,9 @@ def main():
         filesystem = folder / "filesystem.img"
         make_ext2_image(filesystem, 32, 4096, label="PartitionTest")
         binary = compile_host(folder)
+        result = subprocess.run([binary, 'registration'], capture_output=True, text=True, timeout=15)
+        require(result.returncode == 0, f'block registration: {result.stderr}')
+        print('PASS block registration: validation, inheritance and publication failures', flush=True)
         if iso is not None:
             generated_ext2(binary, folder)
             installer_host(folder, binary, iso)

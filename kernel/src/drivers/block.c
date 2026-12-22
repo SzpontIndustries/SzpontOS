@@ -23,7 +23,9 @@ static int validate_geometry(const block_device_t *dev) {
     return dev->sector_count > INT64_MAX / sector ? -75 : 0; /* EOVERFLOW */
 }
 
-int block_device_register(block_device_t *dev) {
+/* No registry lock needed. Normalize only the caller's unpublished candidate;
+ * the parent's geometry and read-only policy must be stable. */
+static int prepare_candidate(block_device_t *dev) {
     if (!dev || !dev->name[0] || strnlen(dev->name, sizeof(dev->name)) == sizeof(dev->name) || !dev->sector_count)
         return -22;
     if (dev->parent) {
@@ -37,25 +39,35 @@ int block_device_register(block_device_t *dev) {
         if (!dev->read_blocks || dev->start_lba) return -22;
         dev->read_only |= !dev->write_blocks;
     }
-    if (validate_geometry(dev)) return -22;
+    /* Registration reports even geometry overflow as EINVAL. */
+    return validate_geometry(dev) ? -22 : 0;
+}
 
-    spinlock_acquire(&registry_lock);
-    int rc = 0;
-    for (size_t i = 0; i < device_count; ++i) {
-        if (!strcmp(devices[i]->name, dev->name)) {
-            rc = -17;
-            goto out;
-        }
-    }
-    if (device_count == BLOCK_MAX_DEVICES) {
-        rc = -28;
-        goto out;
-    }
+/* Caller holds registry_lock. Check published devices without reserving a slot. */
+static int check_registry_locked(const block_device_t *dev) {
+    for (size_t i = 0; i < device_count; ++i)
+        if (!strcmp(devices[i]->name, dev->name)) return -17;
+    return device_count == BLOCK_MAX_DEVICES ? -28 : 0;
+}
+
+/* Under registry_lock, initialize the unpublished device in its final storage
+ * once per publication attempt: the wait queue contains self-references. */
+static void init_device_runtime(block_device_t *dev) {
     dev->mounted = false;
     dev->owner = NULL;
     dev->partition_table = PARTITION_INCOMPLETE;
     dev->busy = false;
     wait_queue_init(&dev->available);
+}
+
+int block_device_register(block_device_t *dev) {
+    int rc = prepare_candidate(dev);
+    if (rc) return rc;
+
+    spinlock_acquire(&registry_lock);
+    rc = check_registry_locked(dev);
+    if (rc) goto out;
+    init_device_runtime(dev);
     rc = devfs_register_block_device(dev);
     if (!rc) {
         devices[device_count] = dev;
