@@ -656,6 +656,21 @@ def deploy_system(iso, folder):
     print('PASS deploy: verified CLI system, read-only remount and mounted disk refusal', flush=True)
 
 
+def prepared_gpt(image):
+    size = image.stat().st_size
+    with image.open('rb') as disk:
+        primary = disk.read(34 * 512)
+        disk.seek(size - 33 * 512)
+        return validate_gpt(primary + disk.read(), 512, size // 512,
+                            [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
+
+
+def check_prepared_filesystems(image, entries):
+    subprocess.run(['sfdisk', '--verify', image], check=True, timeout=15)
+    check_filesystem(image, entries[0], '.fat', ['fsck.fat', '-n'])
+    check_filesystem(image, entries[1], '.ext2', ['e2fsck', '-fn'])
+
+
 def prepare_blank_disk(iso, folder):
     image = folder / 'prepare-blank.img'
     size = 8706 * MIB
@@ -666,11 +681,7 @@ def prepare_blank_disk(iso, folder):
         text = guest.command('szpontinstall --prepare-disk --disk /dev/sda --confirm-erase /dev/sda',
                              timeout=180)
         require('ready for immediate use' in text and 'Reboot required' not in text, text)
-        with image.open('rb') as disk:
-            primary = disk.read(34 * 512)
-            disk.seek(size - 33 * 512)
-            entries = validate_gpt(primary + disk.read(), 512, size // 512,
-                                   [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
+        entries = prepared_gpt(image)
         check_installed_gpt(guest, size, entries)
         guest.command('mount -t ext2 -o rw /dev/sda2 /mnt')
         require('/dev/sda2 on /mnt type ext2 (rw)' in guest.command('mount'), 'Ext2 not mounted rw')
@@ -682,7 +693,8 @@ def prepare_blank_disk(iso, folder):
         guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
         require('live-install-marker' in guest.command('cat /mnt/probe').splitlines(), 'marker lost on reboot')
         guest.command('umount /mnt')
-    print('PASS prepare-blank: live GPT publication, rw Ext2 and persistent marker', flush=True)
+    check_prepared_filesystems(image, entries)
+    print('PASS prepare-blank: immediate GPT publication, FAT32, rw Ext2 and cold-boot marker', flush=True)
 
 
 def prepare_disk(iso, folder, filesystem):
@@ -722,15 +734,13 @@ def prepare_disk(iso, folder, filesystem):
         check_sysfs(guest, 'sda', {'partition_table': 'stale'})
         require('stale partition table' in guest.command(command, status=1), 'repeated preparation')
     require(digest(small, 0, small.stat().st_size) == neighbor, 'preparation modified neighbor')
-    subprocess.run(['sfdisk', '--verify', image], check=True)
-    with image.open('rb') as disk:
-        primary = disk.read(34 * 512)
-        disk.seek(size - 33 * 512)
-        entries = validate_gpt(primary + disk.read(), 512, size // 512,
-                               [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
-    check_filesystem(image, entries[0], '.fat', ['fsck.fat', '-n'])
-    check_filesystem(image, entries[1], '.ext2', ['e2fsck', '-fn'])
-    print('PASS prepare-disk: write-free refusals, GPT, FAT32 and Ext2', flush=True)
+    check_prepared_filesystems(image, prepared_gpt(image))
+    print('PASS prepare-disk: reboot-required fallback, write-free refusals and FAT32 failure', flush=True)
+
+
+def installer_prepare(iso, folder, filesystem):
+    prepare_blank_disk(iso, folder)
+    prepare_disk(iso, folder, filesystem)
 
 
 def installer_preflight(folder, parser, sector, total):
@@ -1165,17 +1175,20 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("iso", type=Path, nargs="?", help="CLI ISO for the full suite")
+    mode.add_argument("--prepare-only", type=Path, metavar="ISO", help="test installer disk preparation with the CLI ISO")
     mode.add_argument("--host-only", action="store_true", help="run fast partition parser checks without QEMU")
     args = parser.parse_args()
     try:
         check_tools("partitions-host" if args.host_only else "partitions")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
-    iso = None if args.host_only else args.iso.resolve(strict=True)
+    iso = None if args.host_only else (args.prepare_only or args.iso).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="partitions-", dir=iso.parent if iso else None) as tmp:
         folder = Path(tmp)
         filesystem = folder / "filesystem.img"
         make_ext2_image(filesystem, 32, 4096, label="PartitionTest")
+        if args.prepare_only:
+            return installer_prepare(iso, folder, filesystem)
         binary = compile_host(folder)
         result = subprocess.run([binary, 'registration'], capture_output=True, text=True, timeout=15)
         require(result.returncode == 0, f'block registration: {result.stderr}')
@@ -1192,8 +1205,7 @@ def main():
             installer_host(folder, binary, iso)
             reserved_gpt(iso, folder, filesystem)
             reserved_gpt(iso, folder, filesystem, cli=True)
-            prepare_disk(iso, folder, filesystem)
-            prepare_blank_disk(iso, folder)
+            installer_prepare(iso, folder, filesystem)
             deploy_system(iso, folder)
             installer_guest(iso, folder, filesystem)
         valid_disks(iso, folder, filesystem, binary)
