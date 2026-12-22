@@ -21,4 +21,12 @@ struct szpont_blk_reserved_info {
  * signed 64-bit file offsets; EFAULT: invalid output buffer. No state change. */
 #define SZPONT_BLK_GET_RESERVED_INFO 0x12f1UL
 
+/* ioctl(fd, SZPONT_BLK_RESCAN_RESERVED, NULL): publish a nonempty GPT with
+ * both copies intact. Same ownership requirements as GET_RESERVED_INFO.
+ * EEXIST: existing partitions or conflicting names; reboot to discover a
+ * replacement map. EINVAL: invalid or degraded GPT; EIO: unreadable media;
+ * ENOSPC: table or registry limit; ENOMEM: retry after freeing memory.
+ * The reservation survives success and failure. */
+#define SZPONT_BLK_RESCAN_RESERVED 0x12f2UL
+
 #endif

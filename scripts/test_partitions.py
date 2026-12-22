@@ -1058,6 +1058,10 @@ def damaged_disks(iso, folder, filesystem, binary):
                                     f"published partition from damaged GPT: {change}")
             require(originals == [digest(image, 0, image.stat().st_size) for image in images], "damaged/readonly disk was modified")
         detached_discovery(binary, sector, base, folder / f'dos-{sector}.img', variants)
+        subprocess.run([binary.with_name('runtime_partitions-regression'), str(sector), str(last + 1),
+                        base, folder / f'dos-{sector}.img',
+                        *(image for change, image in variants.items() if change != 'readonly')],
+                       check=True, timeout=15)
         print(f"PASS damaged GPT {sector}: header/table CRC, overlap, bounds, copies, readonly", flush=True)
 
 

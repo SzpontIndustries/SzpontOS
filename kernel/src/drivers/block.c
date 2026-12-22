@@ -218,8 +218,14 @@ static int reservation_access(file_descriptor_t *file, block_device_t *disk) {
     return 0;
 }
 
-/* A non-NULL owner selects runtime publication. Boot discovers devices before
- * SysFS exists and installs the discovery status separately. */
+static bool has_children_locked(const block_device_t *disk) {
+    for (size_t i = 0; i < device_count; ++i)
+        if (devices[i]->parent == disk) return true;
+    return false;
+}
+
+/* A non-NULL owner selects runtime publication with the I/O slot held.
+ * Boot runs before SysFS exists and installs discovery status separately. */
 static int register_batch(const block_device_t *disk, block_device_t *parts, size_t count,
                           file_descriptor_t *owner, uint64_t begin, uint64_t end) {
     int rc = block_preflight_partitions(disk, parts, count);
@@ -237,7 +243,6 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
     }
 
     block_device_t *parent = children[0].parent;
-    if (owner) begin_io(parent);
     spinlock_acquire(&registry_lock);
     spinlock_acquire(&block_namespace_lock);
     rc = check_registry_locked(disk, children, count);
@@ -245,8 +250,7 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
         if (parent->owner != owner || file_device(owner) != parent) rc = -13;
         else if (mounted_range(parent, 0, parent->sector_count * parent->sector_size)) rc = -16;
         else rc = reservation_access(owner, parent);
-        for (size_t i = 0; !rc && i < device_count; ++i)
-            if (devices[i]->parent == parent) rc = -17;
+        if (!rc && has_children_locked(parent)) rc = -17;
     }
     if (!rc) rc = devfs_validate_block_nodes_locked(nodes, count);
     if (!rc && owner) rc = sysfs_validate_block_trees_locked(trees, count);
@@ -266,7 +270,6 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
     }
     spinlock_release(&block_namespace_lock);
     spinlock_release(&registry_lock);
-    if (owner) end_io(parent);
     if (!rc) return 0;
 
 discard:
@@ -282,8 +285,8 @@ int block_register_partitions(const block_device_t *disk, block_device_t *parts,
     return register_batch(disk, parts, count, NULL, 0, 0);
 }
 
-int block_publish_reserved_partitions(file_descriptor_t *owner, block_device_t *disk,
-                                      block_device_t *parts, size_t count, uint64_t begin, uint64_t end) {
+int block_publish_reserved_partitions_locked(file_descriptor_t *owner, block_device_t *disk,
+                                             block_device_t *parts, size_t count, uint64_t begin, uint64_t end) {
     if (!owner || !disk || !parts || !count || !begin || begin >= end || end >= disk->sector_count)
         return -22;
     if (count > BLOCK_MAX_DEVICES) return -28;
@@ -314,6 +317,22 @@ int block_get_reserved_info(file_descriptor_t *file, struct szpont_blk_reserved_
             *info = (struct szpont_blk_reserved_info){disk->sector_size, disk->sector_count, bytes};
     }
     spinlock_release(&registry_lock);
+    return rc;
+}
+
+int block_rescan_reserved(file_descriptor_t *file) {
+    /* The syscall reference keeps the reservation alive even across close.
+     * Another alias may still write or rescan, so check children after waiting. */
+    struct szpont_blk_reserved_info info;
+    int rc = block_get_reserved_info(file, &info);
+    if (rc) return rc;
+    block_device_t *disk = file_device(file);
+    begin_io(disk);
+    spinlock_acquire(&registry_lock);
+    if (has_children_locked(disk)) rc = -17; /* Even stale aliases live until reboot. */
+    spinlock_release(&registry_lock);
+    if (!rc) rc = partition_scan_reserved_locked(file, disk);
+    end_io(disk);
     return rc;
 }
 
@@ -370,10 +389,14 @@ static int transfer(block_device_t *dev, uint64_t lba, uint32_t count, uint8_t *
     return 0;
 }
 
+int block_read_locked(block_device_t *dev, uint64_t lba, uint32_t count, void *buffer) {
+    return transfer(dev, lba, count, buffer, false);
+}
+
 int block_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buffer) {
     if (!dev) return -19;
     begin_io(dev);
-    int rc = transfer(dev, lba, count, buffer, false);
+    int rc = block_read_locked(dev, lba, count, buffer);
     end_io(dev);
     return rc;
 }

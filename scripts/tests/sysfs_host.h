@@ -28,7 +28,8 @@ char *test_strdup(const char *s) {
 }
 
 void kfree(void *p) {
-    assert(p && live);
+    if (!p) return;
+    assert(live);
     live--;
     free(p);
 }

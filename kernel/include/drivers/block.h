@@ -55,11 +55,12 @@ int block_preflight_partitions(const block_device_t *disk, block_device_t *parts
  * Caller retains the normalized scratch array and may reuse it on return.
  * Success publishes kernel-lifetime copies in order; failure publishes none. */
 int block_register_partitions(const block_device_t *disk, block_device_t *parts, size_t count);
-/* Publish a validated installer GPT snapshot on a reserved, childless disk.
- * Pin owner and serialize its writes through discovery and publication. The
- * scratch array has the same lifetime/normalization rules as at boot. */
-int block_publish_reserved_partitions(struct file_descriptor *owner, block_device_t *disk,
-                                      block_device_t *parts, size_t count, uint64_t begin, uint64_t end);
+/* Rescan internals: caller pins owner and holds the physical I/O slot
+ * continuously through discovery and publication. */
+int block_read_locked(block_device_t *disk, uint64_t lba, uint32_t count, void *buffer);
+int partition_scan_reserved_locked(struct file_descriptor *owner, block_device_t *disk);
+int block_publish_reserved_partitions_locked(struct file_descriptor *owner, block_device_t *disk,
+                                             block_device_t *parts, size_t count, uint64_t begin, uint64_t end);
 
 /* Lock order: physical I/O slot -> registry_lock -> block_namespace_lock.
  * Both filesystems use the last lock for directory readers and writers. Only
@@ -74,6 +75,7 @@ bool block_is_mounted(block_device_t *dev);
 bool block_claim_mount(block_device_t *dev);
 void block_release_mount(block_device_t *dev);
 int block_reserve(struct file_descriptor *file);
+int block_rescan_reserved(struct file_descriptor *file);
 int block_get_reserved_info(struct file_descriptor *file, struct szpont_blk_reserved_info *info);
 void block_release_reservation(struct file_descriptor *file);
 ssize_t block_file_write(struct file_descriptor *file, off_t offset, size_t size, const void *buffer);

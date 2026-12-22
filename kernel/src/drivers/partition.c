@@ -1,4 +1,4 @@
-/* Boot-time partition discovery. All LBAs below are in logical disk sectors. */
+/* Partition discovery. All LBAs below are in logical disk sectors. */
 #include <drivers/block.h>
 #include <kernel/kprint.h>
 #include <kernel/string.h>
@@ -36,6 +36,8 @@ typedef struct {
     uint64_t data_begin, data_end;
     block_device_t *parts;
     size_t count, capacity;
+    bool reserved; /* Installer holds the physical I/O slot for the whole scan. */
+    int error;
 } partition_result_t;
 
 static void partition_result_init(partition_result_t *result, block_device_t *parts, size_t capacity) {
@@ -47,6 +49,7 @@ static void partition_result_init(partition_result_t *result, block_device_t *pa
 static void partition_result_reset(partition_result_t *result, const block_device_t *disk) {
     result->status = PARTITION_INCOMPLETE;
     result->count = 0;
+    result->error = 0;
     if (result->capacity) memset(result->parts, 0, result->capacity * sizeof(*result->parts));
     /* Detect the installer's first backup write even on non-GPT disks.
      * MBR partitions may legitimately extend into these default margins. */
@@ -85,13 +88,18 @@ const char *partition_status_name(partition_status_t status) {
     return "unknown";
 }
 
-typedef enum { GPT_OK, GPT_INVALID, GPT_IO, GPT_RESOURCE } gpt_result_t;
+typedef enum { GPT_OK, GPT_INVALID, GPT_IO, GPT_RESOURCE, GPT_NOMEM } gpt_result_t;
+
+static int scan_read(const partition_result_t *result, block_device_t *disk, uint64_t lba,
+                     uint32_t count, void *buf) {
+    return result->reserved ? block_read_locked(disk, lba, count, buf) : block_read(disk, lba, count, buf);
+}
 
 static gpt_result_t read_gpt(block_device_t *disk, uint8_t *sector, bool backup,
-                             gpt_header_t *header, uint8_t **out) {
+                             gpt_header_t *header, uint8_t **out, const partition_result_t *result) {
     uint64_t end = disk->sector_count - 1;
     if (end < 5) return GPT_INVALID;
-    if (block_read(disk, backup ? end : 1, 1, sector)) return GPT_IO;
+    if (scan_read(result, disk, backup ? end : 1, 1, sector)) return GPT_IO;
     gpt_header_t *h = (gpt_header_t *)sector;
     if (memcmp(h->signature, "EFI PART", 8) || h->revision != 0x10000 || h->reserved ||
         h->size < sizeof(*h) || h->size > disk->sector_size || h->self != (backup ? end : 1) ||
@@ -113,8 +121,8 @@ static gpt_result_t read_gpt(block_device_t *disk, uint8_t *sector, bool backup,
         return GPT_INVALID;
     }
     uint8_t *table = kmalloc(blocks * disk->sector_size);
-    if (!table) return GPT_RESOURCE;
-    int rc = block_read(disk, h->entries, blocks, table);
+    if (!table) return GPT_NOMEM;
+    int rc = scan_read(result, disk, h->entries, blocks, table);
     if (rc || crc32(table, bytes) != h->entries_crc) {
         kfree(table);
         return rc ? GPT_IO : GPT_INVALID;
@@ -161,18 +169,20 @@ static bool name_partition(block_device_t *part) {
 static void scan_gpt(block_device_t *disk, uint8_t *sector, partition_result_t *result) {
     gpt_header_t a, b;
     uint8_t *primary = NULL, *backup = NULL;
-    gpt_result_t p = read_gpt(disk, sector, false, &a, &primary);
-    gpt_result_t q = read_gpt(disk, sector, true, &b, &backup);
+    gpt_result_t p = read_gpt(disk, sector, false, &a, &primary, result);
+    gpt_result_t q = read_gpt(disk, sector, true, &b, &backup, result);
     result->status = PARTITION_REJECTED;
     /* Only proven corruption allows fallback to a single copy. */
     if (p == GPT_IO || q == GPT_IO) {
         result->status = PARTITION_IO_ERROR;
         goto out;
     }
-    if (p == GPT_RESOURCE || q == GPT_RESOURCE) {
+    if (p == GPT_RESOURCE || q == GPT_RESOURCE || p == GPT_NOMEM || q == GPT_NOMEM) {
+        result->error = p == GPT_NOMEM || q == GPT_NOMEM ? -12 : -28;
         result->status = PARTITION_INCOMPLETE;
         goto out;
     }
+    if (result->reserved && (!primary || !backup)) goto out;
     if (!primary && !backup) goto out;
     if (primary && backup && (a.first != b.first || a.last != b.last || memcmp(a.guid, b.guid, 16) ||
                               a.count != b.count || a.stride != b.stride || a.entries_crc != b.entries_crc ||
@@ -203,6 +213,15 @@ out:
 static void scan_table(block_device_t *disk, uint8_t *sector, partition_result_t *result) {
     result->status = PARTITION_REJECTED;
     const mbr_entry_t *entries = (const mbr_entry_t *)(sector + 446);
+    if (result->reserved) {
+        /* Require a full protective MBR, never a hybrid or a partial write. */
+        if (entries[0].boot || entries[0].type != 0xee || entries[0].first != 1 ||
+            entries[0].count != MIN(disk->sector_count - 1, UINT32_MAX)) return;
+        for (unsigned i = 1; i < 4; ++i)
+            if (entries[i].type || entries[i].first || entries[i].count || entries[i].boot) return;
+        scan_gpt(disk, sector, result);
+        return;
+    }
     for (unsigned i = 0; i < 4; ++i) {
         if (entries[i].type == 0xee) {
             /* Never expose a protective or hybrid MBR as writable partitions. */
@@ -231,7 +250,7 @@ static void scan_table(block_device_t *disk, uint8_t *sector, partition_result_t
 static bool scan_disk(block_device_t *disk, uint8_t *sector, partition_result_t *result) {
     partition_result_reset(result, disk);
     if (!sector || !result->parts) return false;
-    if (block_read(disk, 0, 1, sector)) {
+    if (scan_read(result, disk, 0, 1, sector)) {
         result->status = PARTITION_IO_ERROR;
         klog_warn("BlockDev: cannot read sector 0 of %s", disk->name);
         return false;
@@ -264,6 +283,32 @@ static int select_partitions(block_device_t *disk, partition_result_t *result) {
     if (count != result->count) result->status = PARTITION_INCOMPLETE;
     result->count = count;
     return 0;
+}
+
+int partition_scan_reserved_locked(struct file_descriptor *owner, block_device_t *disk) {
+    uint8_t *sector = kmalloc(disk->sector_size);
+    if (!sector) return -12;
+    block_device_t *parts = kmalloc(BLOCK_MAX_DEVICES * sizeof(*parts));
+    if (!parts) {
+        kfree(sector);
+        return -12;
+    }
+    partition_result_t result;
+    partition_result_init(&result, parts, BLOCK_MAX_DEVICES);
+    result.reserved = true;
+    scan_disk(disk, sector, &result);
+    kfree(sector);
+
+    int rc = -22;
+    if (result.status == PARTITION_IO_ERROR) rc = -5;
+    else if (result.status == PARTITION_INCOMPLETE) rc = result.error ? result.error : -28;
+    else if (result.status == PARTITION_GPT && result.count) {
+        rc = select_partitions(disk, &result);
+        if (!rc) rc = block_publish_reserved_partitions_locked(owner, disk, parts, result.count,
+                                                               result.data_begin, result.data_end);
+    }
+    kfree(parts);
+    return rc;
 }
 
 static void register_partitions(block_device_t *disk, partition_result_t *result) {
