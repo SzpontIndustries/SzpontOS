@@ -4,6 +4,8 @@
  */
 
 #include <fs/sysfs.h>
+#include <sched/sched.h>
+#include <sched/thread.h>
 #include <fs/vfs.h>
 #include <mm/heap.h>
 #include <kernel/string.h>
@@ -87,39 +89,29 @@ static vfs_dirent_t *sysfs_vfs_readdir(vfs_node_t *node, uint32_t index) {
     if (data->type != SYSFS_NODE_DIR)
         return NULL;
 
-    static vfs_dirent_t de;
-    memset(&de, 0, sizeof(vfs_dirent_t));
-
-    if (index == 0) {
-        de.inode = 1;
-        de.type = VFS_TYPE_DIRECTORY;
-        strcpy(de.name, ".");
-        return &de;
-    } else if (index == 1) {
-        de.inode = 2;
-        de.type = VFS_TYPE_DIRECTORY;
-        strcpy(de.name, "..");
-        return &de;
+    vfs_dirent_t *de = &sched_get_current_thread()->dirent;
+    memset(de, 0, sizeof(*de));
+    if (index < 2) {
+        de->inode = index + 1;
+        de->type = VFS_TYPE_DIRECTORY;
+        strcpy(de->name, index ? ".." : ".");
+        return de;
     }
 
-    uint32_t cidx = index - 2;
-    if (cidx >= data->child_count)
-        return NULL;
-
-    de.inode = index + 100;
-    sysfs_data_t *cdata = (sysfs_data_t *)data->children[cidx].node->device_data;
-    if (cdata && cdata->type == SYSFS_NODE_DIR) {
-        de.type = VFS_TYPE_DIRECTORY;
-    } else if (cdata && cdata->type == SYSFS_NODE_SYMLINK) {
-        de.type = VFS_TYPE_SYMLINK;
+    size_t i = index - 2;
+    spinlock_acquire(&block_namespace_lock);
+    if (i < data->child_count) {
+        de->inode = index + 100;
+        de->type = data->children[i].node->flags;
+        strcpy(de->name, data->children[i].name);
     } else {
-        de.type = VFS_TYPE_FILE;
+        de = NULL;
     }
-    strncpy(de.name, data->children[cidx].name, sizeof(de.name) - 1);
-    return &de;
+    spinlock_release(&block_namespace_lock);
+    return de;
 }
 
-static vfs_node_t *sysfs_vfs_finddir(vfs_node_t *node, const char *name) {
+static vfs_node_t *sysfs_finddir_locked(vfs_node_t *node, const char *name) {
     if (!node || !node->device_data || !name)
         return NULL;
 
@@ -136,6 +128,13 @@ static vfs_node_t *sysfs_vfs_finddir(vfs_node_t *node, const char *name) {
         }
     }
     return NULL;
+}
+
+static vfs_node_t *sysfs_vfs_finddir(vfs_node_t *node, const char *name) {
+    spinlock_acquire(&block_namespace_lock);
+    vfs_node_t *child = sysfs_finddir_locked(node, name);
+    spinlock_release(&block_namespace_lock);
+    return child;
 }
 
 static ssize_t sysfs_vfs_readlink(vfs_node_t *node, char *buf, size_t size) {
@@ -180,15 +179,19 @@ static void sysfs_free_tree(vfs_node_t *node) {
 
 static vfs_node_t *sysfs_attach(vfs_node_t *parent, vfs_node_t *child) {
     if (!parent) return child;
+    /* Other parents are private during construction or boot-only. */
+    if (parent == g_block_dir) spinlock_acquire(&block_namespace_lock);
     sysfs_data_t *data = parent->device_data;
     if (!data || data->type != SYSFS_NODE_DIR || data->child_count >= SYSFS_MAX_CHILDREN ||
-        strlen(child->name) >= sizeof(data->children[0].name) || sysfs_vfs_finddir(parent, child->name)) {
+        strlen(child->name) >= sizeof(data->children[0].name) || sysfs_finddir_locked(parent, child->name)) {
+        if (parent == g_block_dir) spinlock_release(&block_namespace_lock);
         sysfs_free_tree(child);
         return NULL;
     }
     sysfs_entry_t *entry = &data->children[data->child_count++];
     strcpy(entry->name, child->name);
     entry->node = child;
+    if (parent == g_block_dir) spinlock_release(&block_namespace_lock);
     return child;
 }
 
@@ -396,7 +399,7 @@ void sysfs_discard_block_tree(vfs_node_t *tree) {
     if (tree) sysfs_free_tree(tree);
 }
 
-int sysfs_publish_block_trees(vfs_node_t **trees, size_t count) {
+int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t count) {
     if (!count) return 0;
     if (!trees) return -22;
     if (!g_block_dir) return -19; /* -ENODEV */
@@ -407,12 +410,18 @@ int sysfs_publish_block_trees(vfs_node_t **trees, size_t count) {
         if (!tree || tree->ops != &g_sysfs_dir_ops || !valid_block_name(tree->name)) return -22;
         sysfs_data_t *data = tree->device_data;
         if (!data || !data->prepared_block) return -22;
-        if (sysfs_vfs_finddir(g_block_dir, tree->name)) return -17; /* -EEXIST */
+        if (sysfs_finddir_locked(g_block_dir, tree->name)) return -17; /* -EEXIST */
         for (size_t j = 0; j < i; j++) {
             if (!strcmp(trees[j]->name, tree->name)) return -17;
         }
     }
 
+    return 0;
+}
+
+void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t count) {
+    if (!count) return;
+    sysfs_data_t *dir = g_block_dir->device_data;
     /* No fallible operations after preflight. Expose the batch in one step. */
     for (size_t i = 0; i < count; i++) {
         sysfs_entry_t *entry = &dir->children[dir->child_count + i];
@@ -423,7 +432,14 @@ int sysfs_publish_block_trees(vfs_node_t **trees, size_t count) {
         trees[i] = NULL;
     }
     dir->child_count += count;
-    return 0;
+}
+
+int sysfs_publish_block_trees(vfs_node_t **trees, size_t count) {
+    spinlock_acquire(&block_namespace_lock);
+    int rc = sysfs_validate_block_trees_locked(trees, count);
+    if (!rc) sysfs_attach_block_trees_locked(trees, count);
+    spinlock_release(&block_namespace_lock);
+    return rc;
 }
 
 static int sysfs_populate_blocks(void) {

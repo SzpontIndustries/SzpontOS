@@ -12,12 +12,14 @@ int devfs_unregister_device_path(const char *path);
 /* Preparation allocates a detached node owned by the caller. The device is
  * borrowed and must remain stable for the node's lifetime. Discard only
  * unpublished nodes. Publication takes all nodes and clears their slots on
- * success; on error the array and namespace are unchanged. Callers must
- * serialize publication with all DevFS access (e.g. single-threaded boot).
+ * success; on error the array and namespace are unchanged.
  * Preparation and disposal need no namespace synchronization. */
 int devfs_prepare_block_node(block_device_t *bdev, vfs_node_t **out);
 void devfs_discard_block_node(vfs_node_t *node);
 int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count);
+/* Hold block_namespace_lock continuously from validation through attachment. */
+int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count);
+void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count);
 int devfs_register_block_device(block_device_t *bdev);
 int devfs_register_device_in_dir(vfs_node_t *dir, const char *name, vfs_node_t *node);
 vfs_ops_t *devfs_find_ops_for_rdev(uint32_t flags, uint32_t rdev);

@@ -43,12 +43,15 @@ vfs_node_t *sysfs_init(void);
  * outlive the tree; keep its identity and geometry stable. Discard only
  * unpublished trees. Publish requires /sys/class/block initialized by
  * sysfs_init(), consumes and clears all slots on success, and changes nothing
- * on error. Serialize initialization and publication with all SysFS access
+ * on error. Serialize initialization with all SysFS access
  * (single-threaded boot); after ops initialization, prepare/discard need
  * only exclusive access to the detached trees. */
 int sysfs_prepare_block_tree(block_device_t *dev, vfs_node_t **out);
 void sysfs_discard_block_tree(vfs_node_t *tree);
 int sysfs_publish_block_trees(vfs_node_t **trees, size_t count);
+/* Hold block_namespace_lock continuously from validation through attachment. */
+int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t count);
+void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t count);
 vfs_node_t *sysfs_create_dir(vfs_node_t *parent, const char *name);
 vfs_node_t *sysfs_create_file(vfs_node_t *parent, const char *name, const char *content);
 vfs_node_t *sysfs_create_dynamic_file(vfs_node_t *parent, const char *name, sysfs_read_func_t fn, void *arg);

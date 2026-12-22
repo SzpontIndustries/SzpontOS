@@ -89,20 +89,29 @@ int devfs_prepare_block_node(block_device_t *dev, vfs_node_t **out) {
 
 void devfs_discard_block_node(vfs_node_t *node) { kfree(node); }
 
-int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
+int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count) {
     ++publication_attempts;
     CHECK(count && count <= BLOCK_MAX_DEVICES - published_count);
     for (size_t i = 0; i < count; ++i) {
         int rc = check_publication(nodes[i]->device_data);
         if (rc) return rc;
     }
+    return 0;
+}
+
+void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         published[published_count++] = *nodes[i];
         kfree(nodes[i]);
         nodes[i] = NULL;
     }
-    return 0;
 }
+
+/* Boot must never touch SysFS. */
+int sysfs_prepare_block_tree(block_device_t *dev, vfs_node_t **out) { (void)dev; (void)out; abort(); }
+void sysfs_discard_block_tree(vfs_node_t *tree) { (void)tree; abort(); }
+int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t n) { (void)trees; (void)n; abort(); }
+void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t n) { (void)trees; (void)n; abort(); }
 
 typedef struct {
     thread_t kernel;

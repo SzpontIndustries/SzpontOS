@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include "kernel/src/fs/devfs.c"
 
+spinlock_t block_namespace_lock = SPINLOCK_INIT;
+thread_t *sched_get_current_thread(void) { static thread_t self; return &self; }
+block_device_t *block_device_get(const char *name) { (void)name; return NULL; }
+
 static size_t live, attempts;
 static bool fail_alloc;
 

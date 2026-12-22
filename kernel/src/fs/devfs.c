@@ -230,31 +230,26 @@ static struct vfs_dirent *devfs_readdir(vfs_node_t *node, uint32_t index) {
     if (!node)
         return NULL;
 
-    static vfs_dirent_t dirent;
-    memset(&dirent, 0, sizeof(dirent));
-
+    vfs_dirent_t *out = &sched_get_current_thread()->dirent;
+    spinlock_acquire(&block_namespace_lock);
+    devfs_entry_t *entry = NULL;
     if (node == g_devfs_root) {
-        if (index >= g_device_count)
-            return NULL;
-        const char *entry_name = g_devices[index].name[0] ? g_devices[index].name : g_devices[index].node->name;
-        strncpy(dirent.name, entry_name, sizeof(dirent.name) - 1);
-        dirent.inode = g_devices[index].node->inode;
-        dirent.type = g_devices[index].node->flags;
-        return &dirent;
+        if (index < g_device_count) entry = &g_devices[index];
+    } else {
+        devfs_dir_data_t *data = node->device_data;
+        if (data && index < data->count) entry = &data->entries[index];
     }
-
-    devfs_dir_data_t *dir_data = (devfs_dir_data_t *)node->device_data;
-    if (!dir_data || index >= dir_data->count)
-        return NULL;
-
-    const char *dir_entry_name = dir_data->entries[index].name[0] ? dir_data->entries[index].name : dir_data->entries[index].node->name;
-    strncpy(dirent.name, dir_entry_name, sizeof(dirent.name) - 1);
-    dirent.inode = dir_data->entries[index].node->inode;
-    dirent.type = dir_data->entries[index].node->flags;
-    return &dirent;
+    if (entry) {
+        memset(out, 0, sizeof(*out));
+        strncpy(out->name, entry->name[0] ? entry->name : entry->node->name, sizeof(out->name) - 1);
+        out->inode = entry->node->inode;
+        out->type = entry->node->flags;
+    }
+    spinlock_release(&block_namespace_lock);
+    return entry ? out : NULL;
 }
 
-static vfs_node_t *devfs_lookup_root(const char *name) {
+static vfs_node_t *devfs_lookup_root_locked(const char *name) {
     for (size_t i = 0; i < g_device_count; i++) {
         if (!strcmp(g_devices[i].name, name) || !strcmp(g_devices[i].node->name, name))
             return g_devices[i].node;
@@ -262,12 +257,12 @@ static vfs_node_t *devfs_lookup_root(const char *name) {
     return NULL;
 }
 
-static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
+static vfs_node_t *devfs_finddir_locked(vfs_node_t *node, const char *name) {
     if (!node || !name)
         return NULL;
 
     if (node == g_devfs_root)
-        return devfs_lookup_root(name);
+        return devfs_lookup_root_locked(name);
 
     devfs_dir_data_t *dir_data = (devfs_dir_data_t *)node->device_data;
     if (dir_data) {
@@ -280,6 +275,15 @@ static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
     return NULL;
 }
 
+static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
+    spinlock_acquire(&block_namespace_lock);
+    vfs_node_t *result = devfs_finddir_locked(node, name);
+    spinlock_release(&block_namespace_lock);
+    return result;
+}
+
+static int devfs_register_device_locked(const char *name, vfs_node_t *node);
+
 vfs_node_t *devfs_mkdir(const char *name) {
     if (!name)
         return NULL;
@@ -287,7 +291,7 @@ vfs_node_t *devfs_mkdir(const char *name) {
     /* Check if already exists */
     vfs_node_t *existing = devfs_finddir(g_devfs_root, name);
     if (existing)
-        return existing;
+        return existing->ops == &g_devfs_dir_ops ? existing : NULL;
 
     vfs_node_t *dir_node = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     if (!dir_node)
@@ -301,12 +305,19 @@ vfs_node_t *devfs_mkdir(const char *name) {
     devfs_dir_data_t *data = (devfs_dir_data_t *)kzalloc(sizeof(devfs_dir_data_t));
     dir_node->device_data = data;
 
-    devfs_register_device(name, dir_node);
-    return dir_node;
+    spinlock_acquire(&block_namespace_lock);
+    existing = devfs_lookup_root_locked(name);
+    if (!existing && data && !devfs_register_device_locked(name, dir_node)) existing = dir_node;
+    spinlock_release(&block_namespace_lock);
+    if (existing != dir_node) {
+        if (data) kfree(data);
+        kfree(dir_node);
+    }
+    return existing && existing->ops == &g_devfs_dir_ops ? existing : NULL;
 }
 
-int devfs_register_device_in_dir(vfs_node_t *dir, const char *name, vfs_node_t *node) {
-    if (!dir || !name || !node)
+static int devfs_register_device_in_dir_locked(vfs_node_t *dir, const char *name, vfs_node_t *node) {
+    if (!dir || dir->ops != &g_devfs_dir_ops || !name || !node)
         return -1;
 
     devfs_dir_data_t *data = (devfs_dir_data_t *)dir->device_data;
@@ -336,12 +347,20 @@ int devfs_register_device_in_dir(vfs_node_t *dir, const char *name, vfs_node_t *
     return 0;
 }
 
-int devfs_register_device(const char *name, vfs_node_t *node) {
+int devfs_register_device_in_dir(vfs_node_t *dir, const char *name, vfs_node_t *node) {
+    spinlock_acquire(&block_namespace_lock);
+    int result = devfs_register_device_in_dir_locked(dir, name, node);
+    spinlock_release(&block_namespace_lock);
+    return result;
+}
+
+static int devfs_register_device_locked(const char *name, vfs_node_t *node) {
     if (!name || !node)
         return -1;
 
     for (size_t i = 0; i < g_device_count; i++) {
         if (strcmp(g_devices[i].name, name) == 0) {
+            if (g_devices[i].node->ops == &g_block_ops) return -17;
             strncpy(node->name, name, sizeof(node->name) - 1);
             if (!node->permissions) {
                 node->permissions = 0666;
@@ -361,6 +380,13 @@ int devfs_register_device(const char *name, vfs_node_t *node) {
     }
     g_devices[g_device_count++].node = node;
     return 0;
+}
+
+int devfs_register_device(const char *name, vfs_node_t *node) {
+    spinlock_acquire(&block_namespace_lock);
+    int result = devfs_register_device_locked(name, node);
+    spinlock_release(&block_namespace_lock);
+    return result;
 }
 
 int devfs_register_device_path(const char *path, vfs_node_t *node) {
@@ -388,8 +414,8 @@ int devfs_register_device_path(const char *path, vfs_node_t *node) {
     return devfs_register_device_in_dir(dir, file_name, node);
 }
 
-int devfs_unregister_device_in_dir(vfs_node_t *dir, const char *name, bool free_node) {
-    if (!dir || !name)
+static int devfs_unregister_device_in_dir_locked(vfs_node_t *dir, const char *name, bool free_node) {
+    if (!dir || dir->ops != &g_devfs_dir_ops || !name)
         return -1;
     devfs_dir_data_t *data = (devfs_dir_data_t *)dir->device_data;
     if (!data)
@@ -407,6 +433,13 @@ int devfs_unregister_device_in_dir(vfs_node_t *dir, const char *name, bool free_
         }
     }
     return -1;
+}
+
+int devfs_unregister_device_in_dir(vfs_node_t *dir, const char *name, bool free_node) {
+    spinlock_acquire(&block_namespace_lock);
+    int result = devfs_unregister_device_in_dir_locked(dir, name, free_node);
+    spinlock_release(&block_namespace_lock);
+    return result;
 }
 
 int devfs_unregister_device_path(const char *path) {
@@ -429,13 +462,15 @@ int devfs_unregister_device_path(const char *path) {
     return devfs_unregister_device_in_dir(dir, file_name, false);
 }
 
-int devfs_unregister_device(const char *name) {
+static int devfs_unregister_device_locked(const char *name) {
     if (!name)
         return -1;
     for (size_t i = 0; i < g_device_count; i++) {
         if (strcmp(g_devices[i].name, name) == 0 ||
             (g_devices[i].node && strcmp(g_devices[i].node->name, name) == 0)) {
             vfs_node_t *node = g_devices[i].node;
+            if (node->ops == &g_block_ops && node->device_data &&
+                block_device_get(node->name) == node->device_data) return -16;
             g_devices[i] = g_devices[g_device_count - 1];
             g_device_count--;
             if (node) {
@@ -445,6 +480,13 @@ int devfs_unregister_device(const char *name) {
         }
     }
     return -1;
+}
+
+int devfs_unregister_device(const char *name) {
+    spinlock_acquire(&block_namespace_lock);
+    int result = devfs_unregister_device_locked(name);
+    spinlock_release(&block_namespace_lock);
+    return result;
 }
 
 int devfs_prepare_block_node(block_device_t *bdev, vfs_node_t **out) {
@@ -473,7 +515,7 @@ void devfs_discard_block_node(vfs_node_t *node) {
     if (node) kfree(node);
 }
 
-int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
+int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count) {
     if (count && !nodes) return -22;
     if (count > MAX_DEVFS_ENTRIES - g_device_count) return -28; /* -ENOSPC */
     for (size_t i = 0; i < count; i++) {
@@ -482,12 +524,16 @@ int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
             !node->device_data || !node->name[0] ||
             strnlen(node->name, sizeof(g_devices[0].name)) == sizeof(g_devices[0].name))
             return -22; /* -EINVAL */
-        if (devfs_lookup_root(node->name)) return -17; /* -EEXIST */
+        if (devfs_lookup_root_locked(node->name)) return -17; /* -EEXIST */
         for (size_t j = 0; j < i; j++) {
             if (!strcmp(nodes[j]->name, node->name)) return -17;
         }
     }
 
+    return 0;
+}
+
+void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count) {
     /* Append only: generic registration can replace an existing node. */
     for (size_t i = 0; i < count; i++) {
         devfs_entry_t *entry = &g_devices[g_device_count + i];
@@ -496,7 +542,14 @@ int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
         nodes[i] = NULL;
     }
     g_device_count += count;
-    return 0;
+}
+
+int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
+    spinlock_acquire(&block_namespace_lock);
+    int rc = devfs_validate_block_nodes_locked(nodes, count);
+    if (!rc) devfs_attach_block_nodes_locked(nodes, count);
+    spinlock_release(&block_namespace_lock);
+    return rc;
 }
 
 int devfs_register_block_device(block_device_t *bdev) {
@@ -545,13 +598,17 @@ vfs_ops_t *devfs_find_ops_for_rdev(uint32_t flags, uint32_t rdev) {
             return &g_speaker_ops;
     }
 
+    vfs_ops_t *ops = &g_null_ops;
+    spinlock_acquire(&block_namespace_lock);
     for (size_t i = 0; i < g_device_count; i++) {
         if (g_devices[i].node && g_devices[i].node->rdev == rdev && g_devices[i].node->ops) {
-            return g_devices[i].node->ops;
+            ops = g_devices[i].node->ops;
+            break;
         }
     }
 
-    return &g_null_ops;
+    spinlock_release(&block_namespace_lock);
+    return ops;
 }
 
 static int devfs_dir_mknod(vfs_node_t *parent, const char *name, mode_t mode, dev_t dev) {
@@ -601,11 +658,13 @@ static int devfs_dir_mknod(vfs_node_t *parent, const char *name, mode_t mode, de
         node->ops = devfs_find_ops_for_rdev(node->flags, (uint32_t)dev);
     }
 
-    if (parent == g_devfs_root) {
-        return devfs_register_device(name, node);
-    } else {
-        return devfs_register_device_in_dir(parent, name, node);
+    int rc = parent == g_devfs_root ? devfs_register_device(name, node)
+                                    : devfs_register_device_in_dir(parent, name, node);
+    if (rc) {
+        if (node->device_data) kfree(node->device_data);
+        kfree(node);
     }
+    return rc;
 }
 
 void devfs_init(void) {

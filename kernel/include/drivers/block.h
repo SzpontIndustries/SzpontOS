@@ -27,7 +27,7 @@ typedef struct block_device {
     struct block_device *parent; /* NULL for the physical disk */
     uint64_t start_lba;          /* in the disk's logical sectors */
     uint32_t partition;
-    partition_status_t partition_table; /* Boot result; may become stale at runtime. */
+    partition_status_t partition_table; /* Published map; may become stale at runtime. */
     uint64_t data_begin, data_end; /* Half-open LBA range between partition metadata. */
     char partuuid[37];
     size_t sector_size;
@@ -55,6 +55,18 @@ int block_preflight_partitions(const block_device_t *disk, block_device_t *parts
  * Caller retains the normalized scratch array and may reuse it on return.
  * Success publishes kernel-lifetime copies in order; failure publishes none. */
 int block_register_partitions(const block_device_t *disk, block_device_t *parts, size_t count);
+/* Publish a validated installer GPT snapshot on a reserved, childless disk.
+ * Pin owner and serialize its writes through discovery and publication. The
+ * scratch array has the same lifetime/normalization rules as at boot. */
+int block_publish_reserved_partitions(struct file_descriptor *owner, block_device_t *disk,
+                                      block_device_t *parts, size_t count, uint64_t begin, uint64_t end);
+
+/* Lock order: physical I/O slot -> registry_lock -> block_namespace_lock.
+ * Both filesystems use the last lock for directory readers and writers. Only
+ * call _locked validation/attachment while holding it; never invoke dynamic
+ * attribute callbacks under it. Readdir snapshots last until the next call
+ * on the same thread. Published block devices and their nodes are permanent. */
+extern spinlock_t block_namespace_lock;
 void block_scan_partitions(void); /* Boot only, before concurrent I/O. */
 partition_status_t block_partition_status(const block_device_t *disk);
 const char *partition_status_name(partition_status_t status);

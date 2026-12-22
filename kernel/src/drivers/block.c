@@ -1,6 +1,7 @@
-/* SzpontOS block devices. Registered boot devices live for the kernel lifetime. */
+/* SzpontOS block devices. Registered devices live for the kernel lifetime. */
 #include <drivers/block.h>
 #include <fs/devfs.h>
+#include <fs/sysfs.h>
 #include <kernel/kprint.h>
 #include <kernel/string.h>
 #include <mm/heap.h>
@@ -9,6 +10,7 @@
 
 static block_device_t *devices[BLOCK_MAX_DEVICES];
 static size_t device_count;
+spinlock_t block_namespace_lock = SPINLOCK_INIT;
 static spinlock_t registry_lock = SPINLOCK_INIT;
 
 void block_device_init(void) {
@@ -77,7 +79,7 @@ int block_preflight_partitions(const block_device_t *disk, block_device_t *parts
     return rc;
 }
 
-/* Under registry_lock, initialize the unpublished device in its final storage
+/* In private storage, initialize the unpublished device in its final storage
  * once per publication attempt: the wait queue contains self-references. */
 static void init_device_runtime(block_device_t *dev) {
     dev->mounted = false;
@@ -108,42 +110,6 @@ out:
     return rc;
 }
 
-int block_register_partitions(const block_device_t *disk, block_device_t *parts, size_t count) {
-    int rc = block_preflight_partitions(disk, parts, count);
-    if (rc || !count) return rc;
-
-    /* Nodes borrow these addresses, never the reusable discovery buffer. */
-    block_device_t *children = kmalloc(count * sizeof(*children));
-    if (!children) return -12; /* ENOMEM */
-    memcpy(children, parts, count * sizeof(*children));
-    vfs_node_t *nodes[BLOCK_MAX_DEVICES];
-    size_t prepared = 0;
-    for (; prepared < count; ++prepared) {
-        rc = devfs_prepare_block_node(&children[prepared], &nodes[prepared]);
-        if (rc) goto discard;
-    }
-
-    spinlock_acquire(&registry_lock);
-    rc = check_registry_locked(disk, children, count);
-    if (!rc) {
-        for (size_t i = 0; i < count; ++i) init_device_runtime(&children[i]);
-        rc = devfs_publish_block_nodes(nodes, count);
-    }
-    if (!rc) {
-        /* DevFS owns the nodes. Only infallible registry stores remain. */
-        size_t base = device_count;
-        for (size_t i = 0; i < count; ++i) devices[base + i] = &children[i];
-        __atomic_store_n(&device_count, base + count, __ATOMIC_RELEASE);
-    }
-    spinlock_release(&registry_lock);
-    if (!rc) return 0;
-
-discard:
-    while (prepared) devfs_discard_block_node(nodes[--prepared]);
-    kfree(children);
-    return rc;
-}
-
 size_t block_device_get_count(void) {
     return __atomic_load_n(&device_count, __ATOMIC_ACQUIRE);
 }
@@ -165,11 +131,15 @@ static block_device_t *disk_of(block_device_t *dev) {
 }
 
 partition_status_t block_partition_status(const block_device_t *disk) {
-    return __atomic_load_n(&disk->partition_table, __ATOMIC_ACQUIRE);
+    spinlock_acquire(&block_namespace_lock);
+    partition_status_t status = __atomic_load_n(&disk->partition_table, __ATOMIC_ACQUIRE);
+    spinlock_release(&block_namespace_lock);
+    return status;
 }
 
 static bool stale_partition(const block_device_t *dev) {
-    return dev->parent && block_partition_status(dev->parent) == PARTITION_STALE;
+    /* Mount and transfer already own the physical I/O slot, excluding publication. */
+    return dev->parent && __atomic_load_n(&dev->parent->partition_table, __ATOMIC_ACQUIRE) == PARTITION_STALE;
 }
 
 /* Compare half-open ranges in physical bytes, including unaligned raw I/O.
@@ -246,6 +216,88 @@ static int reservation_access(file_descriptor_t *file, block_device_t *disk) {
     int mode = file->flags & 3;
     if (mode != O_WRONLY && mode != O_RDWR) return -9;
     return 0;
+}
+
+/* A non-NULL owner selects runtime publication. Boot discovers devices before
+ * SysFS exists and installs the discovery status separately. */
+static int register_batch(const block_device_t *disk, block_device_t *parts, size_t count,
+                          file_descriptor_t *owner, uint64_t begin, uint64_t end) {
+    int rc = block_preflight_partitions(disk, parts, count);
+    if (rc || !count) return rc;
+
+    block_device_t *children = kmalloc(count * sizeof(*children));
+    if (!children) return -12;
+    memcpy(children, parts, count * sizeof(*children));
+    vfs_node_t *nodes[BLOCK_MAX_DEVICES] = {0}, *trees[BLOCK_MAX_DEVICES] = {0};
+    for (size_t i = 0; i < count; ++i) {
+        init_device_runtime(&children[i]);
+        rc = devfs_prepare_block_node(&children[i], &nodes[i]);
+        if (!rc && owner) rc = sysfs_prepare_block_tree(&children[i], &trees[i]);
+        if (rc) goto discard;
+    }
+
+    block_device_t *parent = children[0].parent;
+    if (owner) begin_io(parent);
+    spinlock_acquire(&registry_lock);
+    spinlock_acquire(&block_namespace_lock);
+    rc = check_registry_locked(disk, children, count);
+    if (!rc && owner) {
+        if (parent->owner != owner || file_device(owner) != parent) rc = -13;
+        else if (mounted_range(parent, 0, parent->sector_count * parent->sector_size)) rc = -16;
+        else rc = reservation_access(owner, parent);
+        for (size_t i = 0; !rc && i < device_count; ++i)
+            if (devices[i]->parent == parent) rc = -17;
+    }
+    if (!rc) rc = devfs_validate_block_nodes_locked(nodes, count);
+    if (!rc && owner) rc = sysfs_validate_block_trees_locked(trees, count);
+    if (!rc) {
+        /* Count is the release point for lock-free registry readers. Directory
+         * and status readers cannot pass the namespace lock until then. */
+        size_t base = device_count;
+        devfs_attach_block_nodes_locked(nodes, count);
+        if (owner) {
+            sysfs_attach_block_trees_locked(trees, count);
+            parent->data_begin = begin;
+            parent->data_end = end;
+            __atomic_store_n(&parent->partition_table, PARTITION_GPT, __ATOMIC_RELEASE);
+        }
+        for (size_t i = 0; i < count; ++i) devices[base + i] = &children[i];
+        __atomic_store_n(&device_count, base + count, __ATOMIC_RELEASE);
+    }
+    spinlock_release(&block_namespace_lock);
+    spinlock_release(&registry_lock);
+    if (owner) end_io(parent);
+    if (!rc) return 0;
+
+discard:
+    for (size_t i = 0; i < count; ++i) {
+        if (trees[i]) sysfs_discard_block_tree(trees[i]);
+        if (nodes[i]) devfs_discard_block_node(nodes[i]);
+    }
+    kfree(children);
+    return rc;
+}
+
+int block_register_partitions(const block_device_t *disk, block_device_t *parts, size_t count) {
+    return register_batch(disk, parts, count, NULL, 0, 0);
+}
+
+int block_publish_reserved_partitions(file_descriptor_t *owner, block_device_t *disk,
+                                      block_device_t *parts, size_t count, uint64_t begin, uint64_t end) {
+    if (!owner || !disk || !parts || !count || !begin || begin >= end || end >= disk->sector_count)
+        return -22;
+    if (count > BLOCK_MAX_DEVICES) return -28;
+    for (size_t i = 0; i < count; ++i) {
+        block_device_t *part = &parts[i];
+        if (part->start_lba < begin || part->start_lba >= end || part->sector_count > end - part->start_lba ||
+            !part->partuuid[0] || strnlen(part->partuuid, sizeof(part->partuuid)) == sizeof(part->partuuid))
+            return -22;
+        for (size_t j = 0; j < i; ++j)
+            if (!strcmp(part->partuuid, parts[j].partuuid) ||
+                (part->start_lba < parts[j].start_lba + parts[j].sector_count &&
+                 parts[j].start_lba < part->start_lba + part->sector_count)) return -22;
+    }
+    return register_batch(disk, parts, count, owner, begin, end);
 }
 
 int block_get_reserved_info(file_descriptor_t *file, struct szpont_blk_reserved_info *info) {
