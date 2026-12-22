@@ -3,6 +3,41 @@
 
 #include <kernel/types.h>
 
+/* Ordered accesses to uncached PCI/MMIO registers on x86. Keep the access
+ * width explicit and prevent the compiler from moving normal memory across it. */
+static inline uint8_t mmio_read8(const volatile void *addr) {
+    uint8_t value = *(const volatile uint8_t *)addr;
+    __asm__ volatile("" ::: "memory");
+    return value;
+}
+
+static inline uint16_t mmio_read16(const volatile void *addr) {
+    uint16_t value = *(const volatile uint16_t *)addr;
+    __asm__ volatile("" ::: "memory");
+    return value;
+}
+
+static inline uint32_t mmio_read32(const volatile void *addr) {
+    uint32_t value = *(const volatile uint32_t *)addr;
+    __asm__ volatile("" ::: "memory");
+    return value;
+}
+
+static inline void mmio_write8(volatile void *addr, uint8_t value) {
+    __asm__ volatile("" ::: "memory");
+    *(volatile uint8_t *)addr = value;
+}
+
+static inline void mmio_write16(volatile void *addr, uint16_t value) {
+    __asm__ volatile("" ::: "memory");
+    *(volatile uint16_t *)addr = value;
+}
+
+static inline void mmio_write32(volatile void *addr, uint32_t value) {
+    __asm__ volatile("" ::: "memory");
+    *(volatile uint32_t *)addr = value;
+}
+
 static inline uint8_t inb(uint16_t port) {
     uint8_t ret;
     __asm__ volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
@@ -64,6 +99,12 @@ static inline void cli(void) {
 
 static inline void sti(void) {
     __asm__ volatile("sti" ::: "memory");
+}
+
+static inline bool interrupts_enabled(void) {
+    uint64_t flags;
+    __asm__ volatile("pushfq; popq %0" : "=r"(flags) :: "memory");
+    return (flags & (1ULL << 9)) != 0;
 }
 
 static inline void hlt(void) {

@@ -546,7 +546,11 @@ void fb_clear(uint32_t color) {
     } else {
         fb_fill_pixels_32(g_fb_ptr, color, total_pixels);
     }
-    g_fb_dirty = false;
+    /* Clearing the Limine framebuffer is not sufficient when scanout belongs
+     * to VirtIO. Publish the changed backbuffer through the normal damage
+     * path on the caller's next flush, including CSI 2J / console reset. */
+    if (g_backbuffer) fb_mark_dirty(0, 0, g_fb_width, g_fb_height);
+    else g_fb_dirty = false;
     g_cursor_x = 0;
     g_cursor_y = 0;
 }

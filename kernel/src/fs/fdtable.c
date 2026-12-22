@@ -1,0 +1,38 @@
+/* SzpontOS - Pinning open descriptions against concurrent descriptor close.
+ * (C) Copyright by Szpont Industries. All rights reserved. */
+#include <fs/vfs.h>
+#include <sched/process.h>
+#include <kernel/spinlock.h>
+
+static spinlock_t g_fd_lock = SPINLOCK_INIT;
+
+bool fd_try_retain(file_descriptor_t *file) {
+    if (!file) return false;
+    uint32_t refs = __atomic_load_n(&file->refcount, __ATOMIC_RELAXED);
+    while (refs && refs != UINT32_MAX) {
+        if (__atomic_compare_exchange_n(&file->refcount, &refs, refs + 1, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return true;
+    }
+    return false;
+}
+
+file_descriptor_t *fd_get(process_t *proc, int fd) {
+    if (!proc || fd < 0 || fd >= MAX_FD) return NULL;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_fd_lock, &flags);
+    file_descriptor_t *file = proc->fds[fd];
+    if (!fd_try_retain(file)) file = NULL;
+    spinlock_release_irqrestore(&g_fd_lock, flags);
+    return file;
+}
+
+file_descriptor_t *fd_take(process_t *proc, int fd) {
+    if (!proc || fd < 0 || fd >= MAX_FD) return NULL;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_fd_lock, &flags);
+    file_descriptor_t *file = proc->fds[fd];
+    proc->fds[fd] = NULL;
+    proc->fd_cloexec[fd] = false;
+    spinlock_release_irqrestore(&g_fd_lock, flags);
+    return file;
+}

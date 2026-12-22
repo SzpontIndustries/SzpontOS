@@ -13,7 +13,7 @@
 
 void power_shutdown(void) {
     klog_info("System is shutting down...");
-    bflush(NULL);
+    if (bflush(NULL)) klog_error("I/O error syncing disks at poweroff");
     cli();
 
     /* 1. ACPI S5 native poweroff (Standard for Bare Metal and modern hypervisors) */
@@ -43,7 +43,7 @@ void power_shutdown(void) {
 
 void power_reboot(void) {
     klog_info("System is rebooting...");
-    bflush(NULL);
+    if (bflush(NULL)) klog_error("I/O error syncing disks at reboot");
     cli();
 
     /*

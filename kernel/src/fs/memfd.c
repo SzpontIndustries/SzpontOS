@@ -286,7 +286,6 @@ static int memfd_vfs_mmap(vfs_node_t *node, void *addr, size_t length, int prot,
         return -22;
 
     bool is_shared = ((flags & 3) == 1);
-    bool fixed = (flags & 0x10) != 0;
     uintptr_t vaddr = (uintptr_t)addr;
     size_t span = ALIGN_UP(length, PAGE_SIZE);
     size_t start_page = (size_t)offset / PAGE_SIZE;
@@ -334,8 +333,7 @@ static int memfd_vfs_mmap(vfs_node_t *node, void *addr, size_t length, int prot,
             memcpy(PHYS_TO_VIRT(phys), PHYS_TO_VIRT(obj->pages[start_page + mapped]), PAGE_SIZE);
         }
 
-        if (fixed)
-            vmm_release_user_page(proc->pagemap, va);
+        /* sys_mmap already revoked the entire MAP_FIXED destination. */
         if (!vmm_map_page(proc->pagemap, va, phys, pflags)) {
             if (!is_shared)
                 pmm_free_page(phys);
@@ -447,9 +445,34 @@ int64_t memfd_fcntl(file_descriptor_t *f, int cmd, uint64_t arg) {
     return -22;
 }
 
-void memfd_munmap(process_t *proc, uintptr_t vaddr, size_t span) {
-    if (!proc || span == 0)
-        return;
+/* A middle hole needs a second owner record. Split at the right boundary
+ * before touching any PTE, keeping the entire original range covered even
+ * if the unmap is aborted. No allocation is allowed in the finish pass. */
+int memfd_prepare_munmap(process_t *proc, uintptr_t vaddr, size_t span) {
+    uintptr_t end = vaddr + span;
+    for (memfd_mapping_t *m = proc->memfd_mappings; m; m = m->next) {
+        if (vaddr <= m->vaddr || end >= m->vaddr + m->span)
+            continue;
+        memfd_mapping_t *tail = kmalloc(sizeof(*tail));
+        if (!tail)
+            return -12;
+        *tail = *m;
+        tail->vaddr = end;
+        tail->span -= end - m->vaddr;
+        tail->offset += (off_t)(end - m->vaddr);
+        spinlock_acquire(&m->obj->lock);
+        m->obj->refcount++;
+        if (m->writable)
+            m->obj->writable_maps++;
+        spinlock_release(&m->obj->lock);
+        m->span = end - m->vaddr;
+        m->next = tail;
+        break; /* Disjoint mappings: at most one can contain both ends. */
+    }
+    return 0;
+}
+
+void memfd_finish_munmap(process_t *proc, uintptr_t vaddr, size_t span) {
     uintptr_t u_end = vaddr + span;
     memfd_mapping_t **pp = &proc->memfd_mappings;
     while (*pp) {
@@ -478,28 +501,8 @@ void memfd_munmap(process_t *proc, uintptr_t vaddr, size_t span) {
             pp = &m->next;
             continue;
         }
-        if (vaddr > m_start && u_end >= m_end) {
+        if (u_end >= m_end)
             m->span = vaddr - m_start;
-            pp = &m->next;
-            continue;
-        }
-        /* Middle hole splits the mapping into prefix + suffix. */
-        memfd_mapping_t *tail = (memfd_mapping_t *)kzalloc(sizeof(memfd_mapping_t));
-        if (tail) {
-            spinlock_acquire(&m->obj->lock);
-            m->obj->refcount++;
-            if (m->writable)
-                m->obj->writable_maps++;
-            spinlock_release(&m->obj->lock);
-            tail->obj = m->obj;
-            tail->vaddr = u_end;
-            tail->span = m_end - u_end;
-            tail->offset = m->offset + (off_t)(u_end - m_start);
-            tail->writable = m->writable;
-            tail->next = m->next;
-            m->next = tail;
-        }
-        m->span = vaddr - m_start;
         pp = &m->next;
     }
 }

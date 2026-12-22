@@ -3,6 +3,7 @@
 
 #include <kernel/types.h>
 #include <kernel/list.h>
+#include <fs/vfs.h>
 
 typedef int32_t tid_t;
 struct process;
@@ -52,6 +53,9 @@ typedef struct thread {
     list_node_t sched_node;
     list_node_t proc_node;
     list_node_t futex_node;
+    uint32_t lookup_mounts; /* Transient VFS references held until syscall return. */
+    struct vfs_lookup_ref *lookup_nodes;
+    vfs_dirent_t dirent;
 } thread_t;
 
 thread_t *thread_create(struct process *proc, void (*entry_point)(void), bool is_user);

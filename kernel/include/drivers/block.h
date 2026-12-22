@@ -2,23 +2,68 @@
 #define SZPONTOS_DRIVERS_BLOCK_H
 
 #include <kernel/types.h>
+#include <sched/waitqueue.h>
 
 #define BLOCK_DEV_NAME_LEN 32
+#define BLOCK_MAX_DEVICES 64
+
+struct file_descriptor;
+struct szpont_blk_reserved_info;
+
+typedef enum {
+    PARTITION_INCOMPLETE = 0, /* Also the initial state before boot discovery. */
+    PARTITION_UNRECOGNIZED,
+    PARTITION_MBR,
+    PARTITION_GPT,
+    PARTITION_GPT_DEGRADED,
+    PARTITION_REJECTED,
+    PARTITION_IO_ERROR,
+    PARTITION_STALE,
+} partition_status_t;
 
 typedef struct block_device {
     char name[BLOCK_DEV_NAME_LEN];
-    size_t sector_size;    /* Standard 512 bytes */
+    char model[41];              /* ATA IDENTIFY model, empty if unknown */
+    struct block_device *parent; /* NULL for the physical disk */
+    uint64_t start_lba;          /* in the disk's logical sectors */
+    uint32_t partition;
+    partition_status_t partition_table; /* Boot result; may become stale at runtime. */
+    uint64_t data_begin, data_end; /* Half-open LBA range between partition metadata. */
+    char partuuid[37];
+    size_t sector_size;
     uint64_t sector_count; /* Total sectors on device */
+    uint32_t max_sectors;
+    bool read_only;
+    bool mounted;
+    struct file_descriptor *owner; /* Physical disk only, protected by registry_lock. */
+    bool busy;
+    wait_queue_t available;
     void *driver_data;     /* Driver private context */
 
     int (*read_blocks)(struct block_device *dev, uint64_t lba, uint32_t count, void *buffer);
     int (*write_blocks)(struct block_device *dev, uint64_t lba, uint32_t count, const void *buffer);
+    int (*flush)(struct block_device *dev);
 } block_device_t;
 
 void block_device_init(void);
 int block_device_register(block_device_t *dev);
+void block_scan_partitions(void); /* Boot only, before concurrent I/O. */
+partition_status_t block_partition_status(const block_device_t *disk);
+const char *partition_status_name(partition_status_t status);
+bool block_is_mounted(block_device_t *dev);
+bool block_claim_mount(block_device_t *dev);
+void block_release_mount(block_device_t *dev);
+int block_reserve(struct file_descriptor *file);
+int block_get_reserved_info(struct file_descriptor *file, struct szpont_blk_reserved_info *info);
+void block_release_reservation(struct file_descriptor *file);
+ssize_t block_file_write(struct file_descriptor *file, off_t offset, size_t size, const void *buffer);
 block_device_t *block_device_get(const char *name);
 size_t block_device_get_count(void);
 block_device_t *block_device_get_by_index(size_t index);
+int block_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buffer);
+int block_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer);
+int block_flush(block_device_t *dev);
+ssize_t block_read_bytes(block_device_t *dev, off_t offset, size_t size, void *buffer);
+ssize_t block_write_bytes(block_device_t *dev, off_t offset, size_t size, const void *buffer);
 
 #endif /* SZPONTOS_DRIVERS_BLOCK_H */

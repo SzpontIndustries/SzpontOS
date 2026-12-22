@@ -122,11 +122,14 @@ extern "C" {
 #define SYS_fstatfs 138
 #define SYS_getpriority 140
 #define SYS_setpriority 141
+#define SYS_pivot_root 155
 #define SYS_sysctl 156
 #define SYS_prctl 157
 #define SYS_arch_prctl 158
 #define SYS_setrlimit 160
 #define SYS_sync 162
+#define SYS_mount 165
+#define SYS_umount2 166
 #define SYS_reboot 169
 #define SYS_iopl 172
 #define SYS_ioperm 173

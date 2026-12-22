@@ -207,57 +207,17 @@ static int devfs_drm_close(vfs_node_t *node) {
     return drm_release();
 }
 
-/* Block device read/write */
+/* The syscall layer supplies kernel buffers for block-device I/O. */
 static ssize_t devfs_block_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
-    block_device_t *bdev = (block_device_t *)node->device_data;
-    if (!bdev || !buffer || size == 0)
-        return 0;
-
-    uint64_t start_sector = offset / bdev->sector_size;
-    uint32_t num_sectors = (uint32_t)((size + bdev->sector_size - 1) / bdev->sector_size);
-
-    uint8_t *tmp_buf = kmalloc(num_sectors * bdev->sector_size);
-    if (!tmp_buf)
-        return -1;
-
-    if (bdev->read_blocks(bdev, start_sector, num_sectors, tmp_buf) != 0) {
-        kfree(tmp_buf);
-        return -1;
-    }
-
-    size_t in_sector_offset = offset % bdev->sector_size;
-    memcpy(buffer, tmp_buf + in_sector_offset, size);
-    kfree(tmp_buf);
-    return (ssize_t)size;
+    return block_read_bytes(node->device_data, offset, size, buffer);
 }
 
 static ssize_t devfs_block_write(vfs_node_t *node, off_t offset, size_t size, const void *buffer) {
-    block_device_t *bdev = (block_device_t *)node->device_data;
-    if (!bdev || !buffer || size == 0)
-        return 0;
+    return block_write_bytes(node->device_data, offset, size, buffer);
+}
 
-    uint64_t start_sector = offset / bdev->sector_size;
-    uint32_t num_sectors = (uint32_t)((size + bdev->sector_size - 1) / bdev->sector_size);
-
-    uint8_t *tmp_buf = kmalloc(num_sectors * bdev->sector_size);
-    if (!tmp_buf)
-        return -1;
-
-    if (bdev->read_blocks(bdev, start_sector, num_sectors, tmp_buf) != 0) {
-        kfree(tmp_buf);
-        return -1;
-    }
-
-    size_t in_sector_offset = offset % bdev->sector_size;
-    memcpy(tmp_buf + in_sector_offset, buffer, size);
-
-    if (bdev->write_blocks(bdev, start_sector, num_sectors, tmp_buf) != 0) {
-        kfree(tmp_buf);
-        return -1;
-    }
-
-    kfree(tmp_buf);
-    return (ssize_t)size;
+static int devfs_block_fsync(vfs_node_t *node) {
+    return block_flush(node->device_data);
 }
 
 /* DevFS directory operations */
@@ -483,17 +443,21 @@ int devfs_unregister_device(const char *name) {
 int devfs_register_block_device(block_device_t *bdev) {
     if (!bdev)
         return -1;
+    if (devfs_finddir(g_devfs_root, bdev->name)) return -17;
 
     vfs_node_t *node = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
+    if (!node) return -12;
     node->flags = VFS_TYPE_BLOCKDEVICE;
     node->length = bdev->sector_count * bdev->sector_size;
-    node->permissions = 0660;
+    node->permissions = bdev->read_only ? 0440 : 0660;
     node->uid = 0;
     node->gid = 0;
     node->device_data = bdev;
     node->ops = &g_block_ops;
 
-    return devfs_register_device(bdev->name, node);
+    int rc = devfs_register_device(bdev->name, node);
+    if (rc) kfree(node);
+    return rc;
 }
 
 vfs_ops_t *devfs_find_ops_for_rdev(uint32_t flags, uint32_t rdev) {
@@ -627,6 +591,7 @@ void devfs_init(void) {
 
     g_block_ops.read = devfs_block_read;
     g_block_ops.write = devfs_block_write;
+    g_block_ops.fsync = devfs_block_fsync;
 
     g_drm_ops.ioctl = devfs_drm_ioctl;
     g_drm_ops.mmap = devfs_drm_mmap;
@@ -758,6 +723,6 @@ void devfs_init(void) {
     render_alias->ops = &g_drm_render_ops;
     devfs_register_device("renderD128", render_alias);
 
-    vfs_mount("/dev", g_devfs_root);
+    vfs_mount_fs("/dev", g_devfs_root, "devfs", "devfs", 0);
     klog_info("DevFS mounted at /dev with devices: null, zero, serial, tty, console, psaux, mouse, speaker, dri/card0, dri/renderD128");
 }

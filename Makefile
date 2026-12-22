@@ -77,7 +77,7 @@ $(MODULES_STAMP): $(MODULES_SRCS) $(SYSROOT_STAMP) $(ROOT_DIR)/modules/Makefile 
 
 modules: $(MODULES_STAMP)
 
-USERLAND_SRCS := $(shell find $(ROOT_DIR)/userland -type f 2>/dev/null) $(ROOT_DIR)/scripts/tests/corecheck.c
+USERLAND_SRCS := $(shell find $(ROOT_DIR)/userland -type f 2>/dev/null) $(wildcard $(ROOT_DIR)/scripts/tests/*.c)
 .PHONY: missing-user-tests
 ifneq ($(filter-out $(wildcard $(USER_TEST_PROGS)),$(USER_TEST_PROGS)),)
 $(USERLAND_STAMP): missing-user-tests
@@ -92,6 +92,43 @@ $(USERLAND_STAMP): $(USERLAND_SRCS) $(THIRDPARTY_STAMP) $(ROOT_DIR)/userland/Mak
 userland: $(USERLAND_STAMP)
 
 third-party: $(THIRDPARTY_STAMP)
+
+# Keep the diagnostic sysroot and binaries separate from the desktop build.
+.PHONY: iso-cli check-kernel check-host check-partitions check-processes check-events system-image-cli check-uefi
+iso-cli:
+	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli iso
+
+check-host:
+	@python3 scripts/test_uefi_tools.py
+	@python3 scripts/test_core_regressions.py
+
+.PHONY: check-uefi-tools
+UEFI_TOOLS_PROFILE ?= all
+check-uefi-tools:
+	@python3 scripts/uefi_tools.py --profile "$(UEFI_TOOLS_PROFILE)"
+
+check-kernel: check-host iso-cli
+	@python3 scripts/test_kernel.py $(BUILD_DIR)/cli/$(OS_NAME).iso
+	@python3 scripts/test_partitions.py $(BUILD_DIR)/cli/$(OS_NAME).iso
+
+.PHONY: check-vmm-smp
+check-vmm-smp:
+	@python3 scripts/test_vmm_smp.py
+
+check-partitions: iso-cli
+	@python3 scripts/test_partitions.py $(BUILD_DIR)/cli/$(OS_NAME).iso
+
+check-processes: iso-cli
+	@python3 scripts/test_processes.py $(BUILD_DIR)/cli/$(OS_NAME).iso
+
+check-events: iso-cli
+	@python3 scripts/test_events.py $(BUILD_DIR)/cli/$(OS_NAME).iso
+
+system-image-cli:
+	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli system-image
+
+check-uefi: iso-cli
+	@python3 scripts/test_uefi.py $(BUILD_DIR)/cli
 
 # ==============================================================================
 # Development Tooling & Compilation Database (clangd / IDE IntelliSense)

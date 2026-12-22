@@ -615,7 +615,7 @@ int getpagesize(void) {
 }
 
 int statfs(const char *path, struct statfs *buf) {
-    return (int)__syscall2(SYS_statfs, (int64_t)path, (int64_t)buf);
+    return (int)__check_syscall(__syscall2(SYS_statfs, (int64_t)path, (int64_t)buf));
 }
 
 int statvfs(const char *path, struct statvfs *buf) {
@@ -1045,6 +1045,23 @@ int kevent(int kq, const struct kevent *changelist, int nchanges, struct kevent 
 
 int reboot(int cmd) {
     return (int)__syscall4(SYS_reboot, 0xfee1dead, 672274793, cmd, 0);
+}
+
+int mount(const char *source, const char *target, const char *type, unsigned long flags, const void *data) {
+    return (int)__check_syscall(__syscall5(SYS_mount, (int64_t)source, (int64_t)target,
+                                          (int64_t)type, flags, (int64_t)data));
+}
+
+int umount2(const char *target, int flags) {
+    return (int)__check_syscall(__syscall2(SYS_umount2, (int64_t)target, flags));
+}
+
+int umount(const char *target) {
+    return umount2(target, 0);
+}
+
+int pivot_root(const char *new_root, const char *put_old) {
+    return (int)__check_syscall(__syscall2(SYS_pivot_root, (int64_t)new_root, (int64_t)put_old));
 }
 
 void sync(void) {

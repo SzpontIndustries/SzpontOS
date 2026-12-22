@@ -28,17 +28,19 @@ static uint64_t timerfd_now_ns(int clockid) {
 }
 
 static void timerfd_list_add(timerfd_ctx_t *ctx) {
-    spinlock_acquire(&g_timerfd_list_lock);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_timerfd_list_lock, &flags);
     ctx->next = g_timerfd_list;
     g_timerfd_list = ctx;
-    spinlock_release(&g_timerfd_list_lock);
+    spinlock_release_irqrestore(&g_timerfd_list_lock, flags);
 }
 
 static void timerfd_list_remove(timerfd_ctx_t *ctx) {
-    spinlock_acquire(&g_timerfd_list_lock);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_timerfd_list_lock, &flags);
     if (g_timerfd_list == ctx) {
         g_timerfd_list = ctx->next;
-        spinlock_release(&g_timerfd_list_lock);
+        spinlock_release_irqrestore(&g_timerfd_list_lock, flags);
         return;
     }
     timerfd_ctx_t *curr = g_timerfd_list;
@@ -49,7 +51,7 @@ static void timerfd_list_remove(timerfd_ctx_t *ctx) {
         }
         curr = curr->next;
     }
-    spinlock_release(&g_timerfd_list_lock);
+    spinlock_release_irqrestore(&g_timerfd_list_lock, flags);
 }
 
 void timerfd_tick(void) {
@@ -76,6 +78,7 @@ void timerfd_tick(void) {
                     curr->armed = false;
                 }
                 curr->expirations += exp;
+                vfs_poll_notify(curr->node, POLLIN | POLLRDNORM);
                 spinlock_release(&curr->lock);
                 wait_queue_wake_all(&curr->wq);
                 continue;
@@ -95,35 +98,37 @@ static ssize_t timerfd_vfs_read(vfs_node_t *node, off_t offset, size_t size, voi
         return -22; /* -EINVAL */
 
     timerfd_ctx_t *ctx = (timerfd_ctx_t *)node->device_data;
-    uint64_t return_val = 0;
+    bool nonblock = (ctx->flags & TFD_NONBLOCK) != 0;
+    process_t *proc = sched_get_current_process();
+    if (proc) {
+        for (int i = 0; i < MAX_FD; ++i) {
+            if (proc->fds[i] && proc->fds[i]->node == node) {
+                nonblock = (proc->fds[i]->flags & TFD_NONBLOCK) != 0;
+                break;
+            }
+        }
+    }
 
     while (1) {
-        spinlock_acquire(&ctx->lock);
+        wait_node_t waiter;
+        if (!nonblock) wait_queue_prepare(&ctx->wq, &waiter, NULL);
+        uint64_t irq_flags;
+        spinlock_acquire_irqsave(&ctx->lock, &irq_flags);
         if (ctx->expirations > 0) {
-            return_val = ctx->expirations;
-            ctx->expirations = 0;
-            spinlock_release(&ctx->lock);
-            break;
+            uint64_t value = ctx->expirations;
+            bool copied = copy_to_user((uintptr_t)buffer, &value, sizeof(value));
+            if (copied) ctx->expirations = 0;
+            spinlock_release_irqrestore(&ctx->lock, irq_flags);
+            if (!nonblock) wait_queue_cancel(&ctx->wq, &waiter);
+            if (!copied) return -14;
+            return sizeof(value);
         }
-
-        /* Value is 0 */
-        if (ctx->flags & TFD_NONBLOCK) {
-            spinlock_release(&ctx->lock);
+        spinlock_release_irqrestore(&ctx->lock, irq_flags);
+        if (nonblock) {
             return -11; /* -EAGAIN */
         }
 
-        /* Check process descriptor nonblock flag */
-        process_t *proc = sched_get_current_process();
         if (proc) {
-            for (int i = 0; i < MAX_FD; i++) {
-                if (proc->fds[i] && proc->fds[i]->node == node) {
-                    if (proc->fds[i]->flags & 0x0800 /* O_NONBLOCK */) {
-                        spinlock_release(&ctx->lock);
-                        return -11; /* -EAGAIN */
-                    }
-                    break;
-                }
-            }
             thread_t *tfd_self = sched_get_current_thread();
             uint32_t tfd_pend = proc->pending_signals;
             uint32_t tfd_mask = 0;
@@ -132,24 +137,12 @@ static ssize_t timerfd_vfs_read(vfs_node_t *node, off_t offset, size_t size, voi
                 tfd_mask = tfd_self->blocked_signals;
             }
             if (tfd_pend & ~tfd_mask) {
-                spinlock_release(&ctx->lock);
+                wait_queue_cancel(&ctx->wq, &waiter);
                 return -4; /* -EINTR */
             }
         }
-
-        spinlock_release(&ctx->lock);
-        wait_queue_wait(&ctx->wq);
+        wait_queue_commit_timeout(&ctx->wq, &waiter, 0, false);
     }
-
-    if (!copy_to_user((uintptr_t)buffer, &return_val, sizeof(uint64_t))) {
-        if ((uintptr_t)buffer > USER_ADDR_MAX) {
-            memcpy(buffer, &return_val, sizeof(uint64_t));
-        } else {
-            return -14; /* -EFAULT */
-        }
-    }
-
-    return sizeof(uint64_t);
 }
 
 static int timerfd_vfs_close(vfs_node_t *node) {
@@ -157,30 +150,26 @@ static int timerfd_vfs_close(vfs_node_t *node) {
         return 0;
     timerfd_ctx_t *ctx = (timerfd_ctx_t *)node->device_data;
     timerfd_list_remove(ctx);
+    vfs_poll_wake(node);
     kfree(ctx);
-    node->device_data = NULL;
+    kfree(node);
     return 0;
 }
 
-static void timerfd_ops_init(void) {
-    static bool init = false;
-    if (!init) {
-        memset(&g_timerfd_ops, 0, sizeof(vfs_ops_t));
-        g_timerfd_ops.read = timerfd_vfs_read;
-        g_timerfd_ops.close = timerfd_vfs_close;
-        init = true;
-    }
-}
-
-bool timerfd_has_pollin(vfs_node_t *node) {
-    if (!node || !node->device_data)
-        return false;
-    timerfd_ctx_t *ctx = (timerfd_ctx_t *)node->device_data;
-    spinlock_acquire(&ctx->lock);
-    bool ready = (ctx->expirations > 0);
-    spinlock_release(&ctx->lock);
+static short timerfd_vfs_poll(file_descriptor_t *file, short events) {
+    timerfd_ctx_t *ctx = file->node->device_data;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&ctx->lock, &flags);
+    short ready = ctx->expirations ? events & (POLLIN | POLLRDNORM) : 0;
+    spinlock_release_irqrestore(&ctx->lock, flags);
     return ready;
 }
+
+static vfs_ops_t g_timerfd_ops = {
+    .read = timerfd_vfs_read,
+    .close = timerfd_vfs_close,
+    .poll = timerfd_vfs_poll,
+};
 
 int64_t sys_timerfd_create(int clockid, int flags) {
     /* Valid clocks: CLOCK_REALTIME (0), CLOCK_MONOTONIC (1), CLOCK_BOOTTIME (7) */
@@ -193,8 +182,6 @@ int64_t sys_timerfd_create(int clockid, int flags) {
     process_t *proc = sched_get_current_process();
     if (!proc)
         return -1;
-
-    timerfd_ops_init();
 
     int fd = -1;
     for (int i = 3; i < MAX_FD; i++) {
@@ -227,6 +214,7 @@ int64_t sys_timerfd_create(int clockid, int flags) {
     node->flags = VFS_TYPE_CHARDEVICE;
     node->ops = &g_timerfd_ops;
     node->device_data = ctx;
+    ctx->node = node;
 
     file_descriptor_t *fdesc = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
     if (!fdesc) {
@@ -267,23 +255,24 @@ int64_t sys_timerfd_settime(int fd, int flags, const struct itimerspec_kernel *n
         return -22; /* -EINVAL: not a timerfd */
 
     struct itimerspec_kernel k_new;
-    if (!copy_from_user(&k_new, (uintptr_t)new_value, sizeof(struct itimerspec_kernel))) {
-        if ((uintptr_t)new_value > USER_ADDR_MAX) {
-            memcpy(&k_new, new_value, sizeof(struct itimerspec_kernel));
-        } else {
-            return -14; /* -EFAULT */
-        }
-    }
+    if (!copy_from_user(&k_new, (uintptr_t)new_value, sizeof(k_new))) return -14;
 
-    if (k_new.it_value.tv_nsec < 0 || k_new.it_value.tv_nsec >= 1000000000LL ||
+    if (k_new.it_value.tv_sec < 0 || k_new.it_interval.tv_sec < 0 ||
+        k_new.it_value.tv_nsec < 0 || k_new.it_value.tv_nsec >= 1000000000LL ||
         k_new.it_interval.tv_nsec < 0 || k_new.it_interval.tv_nsec >= 1000000000LL) {
         return -22; /* -EINVAL */
     }
 
     timerfd_ctx_t *ctx = (timerfd_ctx_t *)node->device_data;
     uint64_t now = timerfd_now_ns(ctx->clockid);
+    if ((uint64_t)k_new.it_value.tv_sec > (UINT64_MAX - (uint64_t)k_new.it_value.tv_nsec) / 1000000000ULL ||
+        (uint64_t)k_new.it_interval.tv_sec > (UINT64_MAX - (uint64_t)k_new.it_interval.tv_nsec) / 1000000000ULL)
+        return -22;
+    uint64_t val_ns = (uint64_t)k_new.it_value.tv_sec * 1000000000ULL + (uint64_t)k_new.it_value.tv_nsec;
+    if (!(flags & TFD_TIMER_ABSTIME) && val_ns > UINT64_MAX - now) return -22;
 
-    spinlock_acquire(&ctx->lock);
+    uint64_t irq_flags;
+    spinlock_acquire_irqsave(&ctx->lock, &irq_flags);
 
     /* Return old_value if requested */
     if (old_value) {
@@ -304,12 +293,8 @@ int64_t sys_timerfd_settime(int fd, int flags, const struct itimerspec_kernel *n
         }
 
         if (!copy_to_user((uintptr_t)old_value, &k_old, sizeof(struct itimerspec_kernel))) {
-            if ((uintptr_t)old_value > USER_ADDR_MAX) {
-                memcpy(old_value, &k_old, sizeof(struct itimerspec_kernel));
-            } else {
-                spinlock_release(&ctx->lock);
-                return -14; /* -EFAULT */
-            }
+            spinlock_release_irqrestore(&ctx->lock, irq_flags);
+            return -14; /* -EFAULT */
         }
     }
 
@@ -318,7 +303,8 @@ int64_t sys_timerfd_settime(int fd, int flags, const struct itimerspec_kernel *n
         ctx->armed = false;
         ctx->target_ns = 0;
         ctx->interval_ns = 0;
-        spinlock_release(&ctx->lock);
+        ctx->expirations = 0;
+        spinlock_release_irqrestore(&ctx->lock, irq_flags);
         return 0;
     }
 
@@ -326,7 +312,6 @@ int64_t sys_timerfd_settime(int fd, int flags, const struct itimerspec_kernel *n
     ctx->interval_ns = (uint64_t)k_new.it_interval.tv_sec * 1000000000ULL + (uint64_t)k_new.it_interval.tv_nsec;
 
     /* Calculate target in ns */
-    uint64_t val_ns = (uint64_t)k_new.it_value.tv_sec * 1000000000ULL + (uint64_t)k_new.it_value.tv_nsec;
     if (flags & TFD_TIMER_ABSTIME) {
         ctx->target_ns = val_ns;
     } else {
@@ -347,12 +332,13 @@ int64_t sys_timerfd_settime(int fd, int flags, const struct itimerspec_kernel *n
         } else {
             ctx->armed = false;
         }
-        spinlock_release(&ctx->lock);
+        vfs_poll_notify(node, POLLIN | POLLRDNORM);
+        spinlock_release_irqrestore(&ctx->lock, irq_flags);
         wait_queue_wake_all(&ctx->wq);
         return 0;
     }
 
-    spinlock_release(&ctx->lock);
+    spinlock_release_irqrestore(&ctx->lock, irq_flags);
     return 0;
 }
 
@@ -374,7 +360,8 @@ int64_t sys_timerfd_gettime(int fd, struct itimerspec_kernel *curr_value) {
     struct itimerspec_kernel k_curr;
     memset(&k_curr, 0, sizeof(struct itimerspec_kernel));
 
-    spinlock_acquire(&ctx->lock);
+    uint64_t irq_flags;
+    spinlock_acquire_irqsave(&ctx->lock, &irq_flags);
     if (ctx->armed) {
         if (ctx->target_ns > now) {
             uint64_t diff = ctx->target_ns - now;
@@ -387,15 +374,9 @@ int64_t sys_timerfd_gettime(int fd, struct itimerspec_kernel *curr_value) {
         k_curr.it_interval.tv_sec = (int64_t)(ctx->interval_ns / 1000000000ULL);
         k_curr.it_interval.tv_nsec = (int64_t)(ctx->interval_ns % 1000000000ULL);
     }
-    spinlock_release(&ctx->lock);
+    spinlock_release_irqrestore(&ctx->lock, irq_flags);
 
-    if (!copy_to_user((uintptr_t)curr_value, &k_curr, sizeof(struct itimerspec_kernel))) {
-        if ((uintptr_t)curr_value > USER_ADDR_MAX) {
-            memcpy(curr_value, &k_curr, sizeof(struct itimerspec_kernel));
-        } else {
-            return -14; /* -EFAULT */
-        }
-    }
+    if (!copy_to_user((uintptr_t)curr_value, &k_curr, sizeof(k_curr))) return -14;
 
     return 0;
 }

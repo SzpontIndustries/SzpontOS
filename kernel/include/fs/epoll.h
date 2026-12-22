@@ -47,18 +47,26 @@ struct epoll_event {
 
 typedef struct epoll_entry {
     int fd;
+    file_descriptor_t *file; /* Weak; final FD release detaches under poll lock. */
+    struct epoll_instance *instance;
     uint32_t events;
     epoll_data_t data;
-    uint32_t ready_mask;
-    bool disabled;
+    uint32_t pending, last_ready, refs;
+    uint64_t revision, sequence;
+    bool disabled, dead, queued, in_flight;
+    poll_watch_t watch;
+    list_node_t ready;
     struct epoll_entry *next;
 } epoll_entry_t;
 
 typedef struct epoll_instance {
-    spinlock_t lock;
     epoll_entry_t *entries;
     size_t num_entries;
+    list_node_t ready;
+    size_t ready_count;
     wait_queue_t wq;
+    vfs_node_t *node;
+    struct epoll_instance *next;
 } epoll_instance_t;
 
 int64_t sys_epoll_create1(int flags);
@@ -66,7 +74,7 @@ int64_t sys_epoll_ctl(int epfd, int op, int fd, struct epoll_event *event);
 int64_t sys_epoll_pwait(int epfd, struct epoll_event *events, int maxevents, int timeout, const void *sigmask, size_t sigsetsize);
 int64_t sys_epoll_wait(int epfd, struct epoll_event *events, int maxevents, int timeout);
 
-void epoll_on_fd_close(void *process_ptr, int fd);
+void epoll_file_release(file_descriptor_t *file);
 bool epoll_has_pollin(vfs_node_t *node);
 
 #endif /* SZPONTOS_FS_EPOLL_H */

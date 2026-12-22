@@ -24,9 +24,12 @@ typedef struct pipe_chan {
     wait_queue_t write_wq;
     struct vfs_node *rnode;
     struct vfs_node *wnode;
+    spinlock_t lock;
 } pipe_chan_t;
 
 struct vfs_ops;
 extern struct vfs_ops g_fifo_ops;
+extern struct vfs_ops g_pipe_read_ops;
+extern struct vfs_ops g_pipe_write_ops;
 
 #endif /* _FS_PIPE_H */

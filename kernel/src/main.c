@@ -52,6 +52,7 @@
 #include <drivers/usb.h>
 #include <drivers/rtc.h>
 #include <kernel/smp.h>
+#include <kernel/boot.h>
 
 /* Limine Requests */
 __attribute__((used, section(".requests"))) static volatile LIMINE_BASE_REVISION(3);
@@ -67,6 +68,15 @@ __attribute__((used, section(".requests"))) static volatile struct limine_hhdm_r
 
 __attribute__((used, section(".requests"))) static volatile struct limine_module_request g_module_request = {
     .id = LIMINE_MODULE_REQUEST, .revision = 0};
+
+__attribute__((used, section(".requests"))) static volatile struct limine_kernel_file_request g_kernel_request = {
+    .id = LIMINE_KERNEL_FILE_REQUEST, .revision = 0};
+
+static char g_boot_cmdline[4096];
+
+const char *boot_cmdline(void) {
+    return g_boot_cmdline;
+}
 
 __attribute__((used, section(".requests_start_marker"))) static volatile LIMINE_REQUESTS_START_MARKER;
 __attribute__((used, section(".requests_end_marker"))) static volatile LIMINE_REQUESTS_END_MARKER;
@@ -119,6 +129,13 @@ void _start(void) {
     /* Step 1: Early Serial Debug Port */
     serial_init();
     kprint_init();
+    if (g_kernel_request.response && g_kernel_request.response->kernel_file &&
+        g_kernel_request.response->kernel_file->cmdline) {
+        const char *line = g_kernel_request.response->kernel_file->cmdline;
+        if (strnlen(line, sizeof(g_boot_cmdline)) == sizeof(g_boot_cmdline))
+            panic("Kernel command line exceeds 4095 bytes");
+        strcpy(g_boot_cmdline, line);
+    }
 
     /* Check Limine base revision */
     if (LIMINE_BASE_REVISION_SUPPORTED == false) {
@@ -170,6 +187,9 @@ void _start(void) {
 
     /* Step 5c: Symmetric Multiprocessing (SMP) Initialization */
     smp_init();
+#ifdef VMM_SMP_SELFTEST
+    vmm_smp_test_bsp();
+#endif
 
     run_heap_self_test();
 
@@ -239,36 +259,25 @@ void _start(void) {
     /* Mount ProcFS at /proc */
     vfs_node_t *proc_fs = procfs_init();
     if (proc_fs) {
-        vfs_mount("/proc", proc_fs);
+        vfs_mount_fs("/proc", proc_fs, "proc", "procfs", VFS_MOUNT_RO);
     }
 
     /* Mount TmpFS at /tmp and /run */
     tmpfs_init();
 
     /* Step 8: Block Devices, Buffer Cache, ATA & AHCI SATA Storage */
+    block_device_init();
     bcache_init();
     ata_init();
     ahci_init();
+    block_scan_partitions();
     usb_init();
     net_init();
 
     /* Mount SysFS at /sys */
     vfs_node_t *sys_fs = sysfs_init();
     if (sys_fs) {
-        vfs_mount("/sys", sys_fs);
-    }
-
-    /* Mount primary hard disk (/dev/sda or /dev/hda) at /mnt */
-    block_device_t *root_disk = block_device_get("sda");
-    if (!root_disk)
-        root_disk = block_device_get("hda");
-
-    if (root_disk) {
-        vfs_node_t *ext2_root = ext2_mount(root_disk);
-        if (ext2_root) {
-            vfs_mount("/mnt", ext2_root);
-            klog_info("ext2: Mounted '/dev/%s' at '/mnt'", root_disk->name);
-        }
+        vfs_mount_fs("/sys", sys_fs, "sys", "sysfs", VFS_MOUNT_RO);
     }
 
     /* Step 9: Sysctl MIB & Fast Syscalls Subsystem */
@@ -295,6 +304,7 @@ void _start(void) {
         init_proc = elf_spawn("/bin/sh", "sh");
     }
     usb_start_worker();
+    virtio_gpu_start_worker();
 
     if (init_proc) {
         klog_info("Initial Ring 3 process spawned successfully (PID %d)", init_proc->pid);

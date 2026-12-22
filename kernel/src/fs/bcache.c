@@ -93,6 +93,7 @@ void bcache_init(void) {
     /* Initialize LRU list linking all entries in initial order */
     for (size_t i = 0; i < BCACHE_ENTRIES; i++) {
         buffer_t *buf = &g_bcache_pool[i];
+        wait_queue_init(&buf->available);
         lru_insert_tail(buf);
     }
 
@@ -100,18 +101,32 @@ void bcache_init(void) {
               BCACHE_HASH_BUCKETS);
 }
 
+/* Called with the cache lock held. Register before dropping the lock, then
+ * recheck the key after waking because the slot may already have been reused. */
+static void wait_for_buffer(buffer_t *buf) {
+    wait_node_t waiter;
+    wait_queue_prepare(&buf->available, &waiter, NULL);
+    spinlock_release(&g_bcache_lock);
+    wait_queue_commit_timeout(&buf->available, &waiter, 0, false);
+}
+
 buffer_t *bread(block_device_t *dev, uint32_t block_no, size_t block_size) {
-    if (!dev || block_size > BCACHE_MAX_BLOCK_SIZE || block_size == 0 || dev->sector_size == 0)
+    if (!dev || !block_size || block_size > BCACHE_MAX_BLOCK_SIZE || block_size % dev->sector_size)
         return NULL;
 
+retry:
     spinlock_acquire(&g_bcache_lock);
 
     /* 1. Fast O(1) hash table lookup */
     uint32_t h = bcache_calc_hash(dev, block_no);
     buffer_t *buf = g_bcache_hash[h];
     while (buf) {
-        if (buf->valid && buf->dev == dev && buf->block_no == block_no && buf->block_size == block_size) {
-            buf->refcount++;
+        if (buf->dev == dev && buf->block_no == block_no && buf->block_size == block_size) {
+            if (buf->busy) {
+                wait_for_buffer(buf);
+                goto retry;
+            }
+            buf->busy = true;
             lru_touch(buf);
             spinlock_release(&g_bcache_lock);
             return buf;
@@ -122,7 +137,7 @@ buffer_t *bread(block_device_t *dev, uint32_t block_no, size_t block_size) {
     /* 2. Cache miss: find an unreferenced victim starting from least recently used (g_lru_head) */
     buffer_t *victim = g_lru_head;
     while (victim) {
-        if (victim->refcount == 0)
+        if (!victim->busy)
             break;
         victim = victim->lru_next;
     }
@@ -133,57 +148,53 @@ buffer_t *bread(block_device_t *dev, uint32_t block_no, size_t block_size) {
         return NULL;
     }
 
-    /* 3. If victim held valid data, write back if dirty and unlink from its hash bucket */
-    if (victim->valid && victim->dev) {
-        if (victim->dirty && victim->dev->write_blocks) {
-            uint64_t v_lba = (uint64_t)victim->block_no * (victim->block_size / victim->dev->sector_size);
-            uint32_t v_count = (uint32_t)(victim->block_size / victim->dev->sector_size);
-            victim->dev->write_blocks(victim->dev, v_lba, v_count, victim->data);
-            victim->dirty = false;
-        }
-        hash_unlink(victim);
+    victim->busy = true;
+    if (victim->dirty) {
+        spinlock_release(&g_bcache_lock);
+        int rc = bwrite(victim);
+        brelse(victim);
+        if (rc) return NULL;
+        /* Another thread may have loaded the requested block during writeback. */
+        goto retry;
     }
+    hash_unlink(victim);
 
     /* 4. Configure buffer for new block and register in hash table and LRU tail */
     victim->dev = dev;
     victim->block_no = block_no;
     victim->block_size = block_size;
-    victim->refcount = 1;
     victim->dirty = false;
     victim->valid = false;
 
     hash_insert(victim);
     lru_touch(victim);
+    spinlock_release(&g_bcache_lock);
 
     uint64_t lba = (uint64_t)block_no * (block_size / dev->sector_size);
     uint32_t count = (uint32_t)(block_size / dev->sector_size);
 
-    if (dev->read_blocks(dev, lba, count, victim->data) == 0) {
+    if (block_read(dev, lba, count, victim->data) == 0) {
         victim->valid = true;
-    } else {
-        victim->valid = false;
-        victim->refcount = 0;
-        hash_unlink(victim);
-        victim = NULL;
+        return victim;
     }
-
+    spinlock_acquire(&g_bcache_lock);
+    hash_unlink(victim);
+    victim->dev = NULL;
+    victim->busy = false;
     spinlock_release(&g_bcache_lock);
-    return victim;
+    wait_queue_wake_all(&victim->available);
+    return NULL;
 }
 
 int bwrite(buffer_t *buf) {
-    if (!buf || !buf->dev || !buf->dev->write_blocks || buf->dev->sector_size == 0)
-        return -1;
+    if (!buf || !buf->busy || !buf->valid || !buf->dev)
+        return -22;
 
-    spinlock_acquire(&g_bcache_lock);
     uint64_t lba = (uint64_t)buf->block_no * (buf->block_size / buf->dev->sector_size);
     uint32_t count = (uint32_t)(buf->block_size / buf->dev->sector_size);
 
-    int res = buf->dev->write_blocks(buf->dev, lba, count, buf->data);
-    if (res == 0) {
-        buf->dirty = false;
-    }
-    spinlock_release(&g_bcache_lock);
+    int res = block_write(buf->dev, lba, count, buf->data);
+    buf->dirty = res != 0;
     return res;
 }
 
@@ -191,23 +202,59 @@ void brelse(buffer_t *buf) {
     if (!buf)
         return;
     spinlock_acquire(&g_bcache_lock);
-    if (buf->refcount > 0) {
-        buf->refcount--;
-    }
+    buf->busy = false;
     spinlock_release(&g_bcache_lock);
+    wait_queue_wake_all(&buf->available);
 }
 
-void bflush(block_device_t *dev) {
-    spinlock_acquire(&g_bcache_lock);
+int bflush(block_device_t *dev) {
+    int status = 0;
     for (size_t i = 0; i < BCACHE_ENTRIES; i++) {
         buffer_t *buf = &g_bcache_pool[i];
-        if (buf->valid && buf->dirty && (!dev || buf->dev == dev) && buf->dev && buf->dev->write_blocks &&
-            buf->dev->sector_size > 0) {
-            uint64_t lba = (uint64_t)buf->block_no * (buf->block_size / buf->dev->sector_size);
-            uint32_t count = (uint32_t)(buf->block_size / buf->dev->sector_size);
-            buf->dev->write_blocks(buf->dev, lba, count, buf->data);
-            buf->dirty = false;
+        spinlock_acquire(&g_bcache_lock);
+        while (buf->busy && (!dev || buf->dev == dev)) {
+            wait_for_buffer(buf);
+            spinlock_acquire(&g_bcache_lock);
+        }
+        bool write = !buf->busy && buf->valid && buf->dirty && (!dev || buf->dev == dev);
+        if (write) buf->busy = true;
+        spinlock_release(&g_bcache_lock);
+        if (!write) continue;
+        int rc = bwrite(buf);
+        if (rc) {
+            klog_error("bcache: writeback failed for %s block %u (%d)",
+                       buf->dev ? buf->dev->name : "?", buf->block_no, rc);
+            if (!status) status = rc;
+        }
+        brelse(buf);
+    }
+    for (size_t i = 0; i < block_device_get_count(); i++) {
+        block_device_t *disk = block_device_get_by_index(i);
+        /* Flush each physical disk once for sync, or the requested view for fsync. */
+        if (dev ? disk != dev : disk->parent != NULL) continue;
+        int rc = block_flush(disk);
+        if (rc) {
+            klog_error("bcache: device flush failed for %s (%d)", disk->name, rc);
+            if (!status) status = rc;
         }
     }
+    return status;
+}
+
+/* Only called with the device claimed, outside of filesystem operations. */
+int binvalidate(block_device_t *dev) {
+    spinlock_acquire(&g_bcache_lock);
+    for (size_t i = 0; i < BCACHE_ENTRIES; ++i) {
+        buffer_t *buf = &g_bcache_pool[i];
+        if (buf->dev != dev) continue;
+        if (buf->busy || buf->dirty) {
+            spinlock_release(&g_bcache_lock);
+            return -16;
+        }
+        hash_unlink(buf);
+        buf->dev = NULL;
+        buf->valid = false;
+    }
     spinlock_release(&g_bcache_lock);
+    return 0;
 }

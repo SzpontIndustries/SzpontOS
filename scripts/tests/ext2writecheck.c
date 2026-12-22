@@ -1,0 +1,160 @@
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define SIZE (5U * 1024U * 1024U)
+#define CHUNK (128U * 1024U)
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "ext2writecheck line %d: %s (errno=%d)\n", __LINE__, #expr, errno); return 1; } } while (0)
+
+static unsigned char data[CHUNK];
+
+static void fill(off_t base, size_t length) {
+    for (size_t i = 0; i < length; ++i)
+        data[i] = (unsigned char)(((unsigned long long)base + i) * 37U + 11U);
+}
+
+static int retry_writeback(void) {
+    /* blkdebug rejects the first write of this file's existing data block. */
+    int fd = open("/home/szpont.txt", O_RDWR);
+    CHECK(fd >= 0 && pwrite(fd, "retry", 5, 0) == 5);
+    CHECK(fsync(fd) == -1 && errno == EIO);
+    CHECK(pread(fd, data, 5, 0) == 5 && !memcmp(data, "retry", 5));
+    CHECK(fdatasync(fd) == 0 && close(fd) == 0);
+    puts("WRITEBACK_RETRY_PASS");
+    return 0;
+}
+
+static void *append_records(void *arg) {
+    int fd = *(int *)arg;
+    char record[8], first;
+    memset(record, fd, sizeof(record));
+    for (int i = 0; i < 32; i++) {
+        if (write(fd, record, sizeof(record)) != sizeof(record) || pread(fd, &first, 1, 0) != 1)
+            return arg;
+    }
+    return NULL;
+}
+
+static int check_links(const char *path, const char *other) {
+    int a = open(path, O_CREAT | O_APPEND | O_RDWR, 0640);
+    CHECK(a >= 0 && !link(path, other));
+    int b = open(other, O_APPEND | O_RDWR);
+    CHECK(b >= 0 && !rename(path, other));
+    struct stat st;
+    CHECK(!stat(path, &st) && st.st_nlink == 2);
+    CHECK(rename(path, "/tmp/foreign") == -1 && errno == EXDEV);
+    CHECK(link(path, "/tmp/foreign") == -1 && errno == EXDEV);
+    pthread_t worker;
+    void *result;
+    CHECK(!pthread_create(&worker, NULL, append_records, &a));
+    CHECK(!append_records(&b));
+    CHECK(!pthread_join(worker, &result) && !result);
+    CHECK(!fstat(a, &st) && st.st_size == 512 && st.st_nlink == 2);
+    CHECK(pread(b, data, 512, 0) == 512);
+    int seen = 0;
+    for (int i = 0; i < 512; i += 8) {
+        CHECK(data[i] == a || data[i] == b);
+        if (data[i] == a) seen++;
+        for (int j = 1; j < 8; ++j) CHECK(data[i + j] == data[i]);
+    }
+    CHECK(seen == 32);
+    CHECK(!unlink(path) && !unlink(other));
+    CHECK(!fstat(a, &st) && !st.st_nlink && st.st_size == 512);
+    CHECK(!close(a) && pread(b, data, 512, 0) == 512 && !close(b));
+    CHECK(!symlink("test.txt", path));
+    a = open(path, O_RDONLY);
+    CHECK(a >= 0 && read(a, data, 5) == 5 && !memcmp(data, "Witaj", 5) && !close(a));
+    CHECK(!unlink(path));
+    const char *long_link = "long-symbolic-link-to-a-file-which-needs-an-allocated-data-block.txt";
+    CHECK(!symlink(long_link, path));
+    CHECK(readlink(path, (char *)data, 128) == (ssize_t)strlen(long_link) && !memcmp(data, long_link, strlen(long_link)));
+    CHECK(!unlink(path));
+    CHECK(!mkdir(path, 0755) && !mkdir(other, 0755));
+    CHECK(!mkdir("/mnt/.ext2-writecheck/child", 0755));
+    CHECK(rename(path, "/mnt/.ext2-writecheck/child/loop") == -1 && errno == EINVAL);
+    CHECK(!rename("/mnt/.ext2-writecheck/child", other));
+    CHECK(!rmdir(path) && !rmdir(other));
+    return 0;
+}
+
+static int fill_disk(void) {
+    const char *path = "/mnt/.fill";
+    int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0);
+    struct statfs fs;
+    CHECK(!fstatfs(fd, &fs));
+    size_t free_blocks = fs.f_bfree;
+    size_t bytes = 0;
+    for (;;) {
+        fill(bytes, CHUNK);
+        ssize_t n = write(fd, data, CHUNK);
+        if (n < 0) { CHECK(errno == ENOSPC); break; }
+        CHECK(n > 0);
+        bytes += n;
+        CHECK(bytes <= free_blocks * fs.f_bsize);
+    }
+    struct stat st;
+    CHECK(!fstat(fd, &st) && (size_t)st.st_size == bytes && bytes > SIZE);
+    CHECK(!fstatfs(fd, &fs) && fs.f_bfree < 3);
+    CHECK(pread(fd, data, 1, bytes - 1) == 1 && data[0] == (unsigned char)((bytes - 1) * 37 + 11));
+    CHECK(!ftruncate(fd, 0) && !fsync(fd));
+    CHECK(!fstatfs(fd, &fs) && fs.f_bfree == free_blocks);
+    CHECK(!close(fd) && !unlink(path));
+    puts("EXT2_FULL_PASS");
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "retry")) return retry_writeback();
+    if (argc == 2 && !strcmp(argv[1], "fill")) return fill_disk();
+    const char *path = "/mnt/.ext2-writecheck";
+    const char *renamed = "/mnt/.ext2-writecheck-renamed";
+    unlink(path);
+    unlink(renamed);
+    rmdir("/mnt/.ext2-writecheck-dir");
+
+    int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0640);
+    if (fd < 0) { perror("open"); return 1; }
+    CHECK(umount("/mnt") == -1 && errno == EBUSY);
+    for (off_t off = 0; off < SIZE;) {
+        size_t n = (size_t)((SIZE - off) < CHUNK ? SIZE - off : CHUNK);
+        fill(off, n);
+        if (pwrite(fd, data, n, off) != (ssize_t)n) { perror("pwrite"); return 1; }
+        off += n;
+    }
+    if (fsync(fd) != 0) { perror("fsync"); return 1; }
+
+    for (off_t off = 0; off < SIZE; off += 65537) {
+        size_t n = (size_t)((SIZE - off) < CHUNK ? SIZE - off : CHUNK);
+        if (n > 65537) n = 65537;
+        fill(off, n);
+        unsigned char expected[65537];
+        memcpy(expected, data, n);
+        if (pread(fd, data, n, off) != (ssize_t)n || memcmp(data, expected, n) != 0) {
+            fprintf(stderr, "readback mismatch at %ld\n", (long)off);
+            return 1;
+        }
+    }
+    CHECK(ftruncate(fd, (off_t)1 << 32) == -1 && errno == EFBIG);
+    CHECK(!ftruncate(fd, 12345));
+    char *map = mmap(NULL, 12288, PROT_READ, MAP_PRIVATE, fd, 0);
+    CHECK(map != MAP_FAILED && !close(fd));
+    CHECK(!munmap(map + 4096, 4096) && !munmap(map, 4096));
+    CHECK(umount("/mnt") == -1 && errno == EBUSY);
+    CHECK(!munmap(map + 8192, 4096));
+    CHECK(!chdir("/mnt") && umount("/mnt") == -1 && errno == EBUSY && !chdir("/"));
+    struct stat st;
+    fd = open(path, O_RDONLY);
+    if (fd < 0 || fstat(fd, &st) != 0 || st.st_size != 12345 || close(fd) != 0) return 1;
+    if (rename(path, renamed) != 0 || mkdir("/mnt/.ext2-writecheck-dir", 0750) != 0 ||
+        rmdir("/mnt/.ext2-writecheck-dir") != 0 || unlink(renamed) != 0) return 1;
+    CHECK(!check_links(path, renamed));
+    puts("EXT2WRITECHECK_PASS");
+    return 0;
+}

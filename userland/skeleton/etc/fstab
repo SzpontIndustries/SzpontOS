@@ -1,0 +1,2 @@
+# A missing home volume leaves the live profile in the initramfs available.
+LABEL=SzpontHome /home ext2 rw,nofail 0 0

@@ -37,6 +37,13 @@ extern uint64_t g_hhdm_base;
 #define VIRT_TO_PHYS(v) ((uintptr_t)(v) - g_hhdm_base)
 
 void vmm_init(uint64_t hhdm_offset);
+void vmm_tlb_poll(void);
+#ifdef VMM_SMP_SELFTEST
+struct interrupt_frame;
+void vmm_smp_test_bsp(void);
+void vmm_smp_test_ap(void);
+bool vmm_smp_test_fault(struct interrupt_frame *frame);
+#endif
 bool vmm_handle_page_fault(pagemap_t *map, uintptr_t fault_addr, bool is_write);
 pagemap_t *vmm_get_kernel_pagemap(void);
 pagemap_t *vmm_create_address_space(void);
@@ -44,6 +51,7 @@ void vmm_destroy_address_space(pagemap_t *map);
 void vmm_switch_address_space(pagemap_t *map);
 
 bool vmm_map_page(pagemap_t *map, uintptr_t virt, uintptr_t phys, uint64_t flags);
+/* Synchronous SMP invalidation; does not release the caller-owned frame. */
 bool vmm_unmap_page(pagemap_t *map, uintptr_t virt);
 uintptr_t vmm_virt_to_phys(pagemap_t *map, uintptr_t virt);
 uintptr_t vmm_user_page_phys(pagemap_t *map, uintptr_t virt, bool write);
@@ -54,6 +62,8 @@ bool vmm_user_range(uintptr_t addr, size_t size);
 bool vmm_user_access(pagemap_t *map, uintptr_t addr, size_t size, bool write);
 bool vmm_is_user_page_borrowed(pagemap_t *map, uintptr_t virt);
 uint64_t vmm_user_page_flags(pagemap_t *map, uintptr_t virt);
+/* Synchronous SMP invalidation before releasing owned data/empty tables.
+ * BORROWED data remains owned by the backing object. */
 bool vmm_release_user_page(pagemap_t *map, uintptr_t virt);
 size_t vmm_count_user_pages(pagemap_t *map);
 

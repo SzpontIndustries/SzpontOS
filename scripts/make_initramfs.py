@@ -15,6 +15,37 @@ import shutil
 import subprocess
 import tarfile
 
+def fix_ownership(tarinfo):
+    """Apply the target rootfs metadata, independent of the host build user."""
+    arcname = tarinfo.name
+    if arcname in ("home/user", "home/szpont") or arcname.startswith("home/user/") or arcname.startswith("home/szpont/"):
+        tarinfo.uname = tarinfo.gname = arcname.split("/")[1]
+        tarinfo.uid = tarinfo.gid = 1000 if tarinfo.uname == "szpont" else 1001
+        if tarinfo.isdir():
+            tarinfo.mode = 0o755
+    elif arcname in ("tmp", "var/tmp", "tmp/.X11-unix"):
+        tarinfo.uid = tarinfo.gid = 0
+        tarinfo.uname = tarinfo.gname = "root"
+        tarinfo.mode = 0o1777
+    else:
+        tarinfo.uid = tarinfo.gid = 0
+        tarinfo.uname = tarinfo.gname = "root"
+        if tarinfo.isdir():
+            tarinfo.mode = 0o755
+        elif arcname in ("bin/sudo", "usr/bin/sudo", "bin/su", "usr/bin/su"):
+            tarinfo.mode = 0o4755
+        elif (arcname.startswith("bin/") or arcname.startswith("usr/sbin/") or
+              arcname.startswith("usr/bin/") or arcname.startswith("usr/libexec/") or
+              arcname.startswith("etc/rc") or arcname.startswith("etc/rc.d/")):
+            tarinfo.mode = 0o755
+        elif arcname == "root/.ssh" or arcname.startswith("root/.ssh/"):
+            tarinfo.mode = 0o700 if tarinfo.isdir() else 0o600
+        elif arcname == "etc/sudoers":
+            tarinfo.mode = 0o440
+        elif (arcname.startswith("etc/ssh/") and arcname.endswith("_key")) or arcname in ("etc/shadow", "etc/master.passwd"):
+            tarinfo.mode = 0o600
+    return tarinfo
+
 def optimize_rootfs(source_dir):
     """Optymalizuje rozmiar rootfs przed pakowaniem do initramfs."""
     print(f"[*] Optymalizacja rozmiaru rootfs: {source_dir}")
@@ -100,7 +131,7 @@ def optimize_rootfs(source_dir):
                     pass
         print(f"  [*] Pomyślnie ostriptowano {stripped_count} plików ELF ({os.path.basename(strip_bin)}).")
 
-def create_initramfs(source_dir, output_file):
+def create_initramfs(source_dir, output_file, cli=False, test_names=()):
     print(f"[*] Generowanie archiwum Initramfs: {output_file} z katalogu: {source_dir}")
     if not os.path.exists(source_dir):
         os.makedirs(source_dir, exist_ok=True)
@@ -120,49 +151,12 @@ def create_initramfs(source_dir, output_file):
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         from verify_rootfs import verify_rootfs
 
-    if verify_rootfs(source_dir) != 0:
+    if verify_rootfs(source_dir, test_names, cli=cli) != 0:
         print("[!] BŁĄD: Walidacja integralności rootfs nie powiodła się! Przerywanie.")
         sys.exit(1)
 
     # Optymalizacja zawartości przed pakowaniem
     optimize_rootfs(source_dir)
-
-    def fix_ownership(tarinfo):
-        """Ustawia właściwe uprawnienia uniksowe dla plików w rootfs."""
-        arcname = tarinfo.name
-        if arcname in ("home/user", "home/szpont") or arcname.startswith("home/user/") or arcname.startswith("home/szpont/"):
-            tarinfo.uid = 1000
-            tarinfo.gid = 1000
-            tarinfo.uname = "szpont" if "szpont" in arcname else "user"
-            tarinfo.gname = "szpont" if "szpont" in arcname else "user"
-            if tarinfo.isdir():
-                tarinfo.mode = 0o755
-        elif arcname in ("tmp", "var/tmp", "tmp/.X11-unix"):
-            tarinfo.uid = 0
-            tarinfo.gid = 0
-            tarinfo.uname = "root"
-            tarinfo.gname = "root"
-            tarinfo.mode = 0o1777
-        else:
-            tarinfo.uid = 0
-            tarinfo.gid = 0
-            tarinfo.uname = "root"
-            tarinfo.gname = "root"
-            if tarinfo.isdir():
-                tarinfo.mode = 0o755
-            elif arcname in ("bin/sudo", "usr/bin/sudo", "bin/su", "usr/bin/su"):
-                tarinfo.mode = 0o4755
-            elif (arcname.startswith("bin/") or arcname.startswith("usr/sbin/") or
-                  arcname.startswith("usr/bin/") or arcname.startswith("usr/libexec/") or
-                  arcname.startswith("etc/rc") or arcname.startswith("etc/rc.d/")):
-                tarinfo.mode = 0o755
-            elif arcname == "root/.ssh" or arcname.startswith("root/.ssh/"):
-                tarinfo.mode = 0o700 if tarinfo.isdir() else 0o600
-            elif arcname == "etc/sudoers":
-                tarinfo.mode = 0o440
-            elif (arcname.startswith("etc/ssh/") and arcname.endswith("_key")) or arcname in ("etc/shadow", "etc/master.passwd"):
-                tarinfo.mode = 0o600
-        return tarinfo
 
     with tarfile.open(output_file, "w", format=tarfile.USTAR_FORMAT) as tar:
         for root, dirs, files in os.walk(source_dir):
@@ -183,4 +177,5 @@ def create_initramfs(source_dir, output_file):
 if __name__ == "__main__":
     src = sys.argv[1] if len(sys.argv) > 1 else "userland/rootfs"
     out = sys.argv[2] if len(sys.argv) > 2 else "build/initramfs.tar"
-    create_initramfs(src, out)
+    cli = sys.argv[3:4] == ["--cli"]
+    create_initramfs(src, out, cli=cli, test_names=sys.argv[4:] if cli else ())

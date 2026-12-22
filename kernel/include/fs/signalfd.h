@@ -24,6 +24,5 @@ int64_t sys_signalfd(int fd, const sigset_t *mask, size_t sizemask);
 int64_t sys_signalfd4(int fd, const sigset_t *mask, size_t sizemask, int flags);
 
 void signalfd_notify(void *proc_ptr, int sig);
-bool signalfd_has_pollin(vfs_node_t *node);
 
 #endif /* SZPONTOS_FS_SIGNALFD_H */

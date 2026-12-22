@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
+#include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include <cerrno>
@@ -75,6 +76,10 @@ bool store_file(const std::string &path, const std::string &contents, bool exist
         error = "The document could not replace the destination file.";
     }
     if (!ok) unlink(temporary.c_str());
+    else if (!sync_parent_directory(path)) {
+        error = "The document was replaced, but the folder could not be synced to disk.";
+        return false;
+    }
     return ok;
 }
 

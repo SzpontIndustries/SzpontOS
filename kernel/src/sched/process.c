@@ -98,6 +98,29 @@ void process_signal_pgrp(pid_t pgid, int sig) {
     }
 }
 
+/* Root namespace changes are boot operations: PID 1 must be the only user
+ * process, with one thread. Kernel workers do not use namespace pathnames. */
+bool process_boot_isolated(process_t *proc) {
+    if (!proc || proc->pid != 1) return false;
+    bool isolated = true;
+    spinlock_acquire(&g_process_lock);
+    list_node_t *pos;
+    list_for_each(pos, &g_process_list) {
+        process_t *other = list_entry(pos, process_t, proc_list_node);
+        if (other->status != PROCESS_ACTIVE) continue;
+        size_t threads = 0;
+        list_node_t *entry;
+        list_for_each(entry, &other->threads) {
+            thread_t *thread = list_entry(entry, thread_t, proc_node);
+            if (thread->user_entry && other != proc) isolated = false;
+            threads++;
+        }
+        if (other == proc && threads != 1) isolated = false;
+    }
+    spinlock_release(&g_process_lock);
+    return isolated;
+}
+
 process_t *process_create(const char *name) {
     spinlock_acquire(&g_process_lock);
 
@@ -200,6 +223,8 @@ void process_destroy_unstarted(process_t *proc) {
         }
     }
 
+    vfs_set_cwd_mount(proc, NULL);
+    vfs_release_mappings(proc);
     memfd_process_exit(proc);
     if (proc->pagemap) {
         vmm_destroy_address_space(proc->pagemap);
@@ -383,7 +408,8 @@ void thread_exit(int exit_code) {
      * observe consistent state. */
     process_t *proc = curr->process;
     bool all_dead = true;
-    spinlock_acquire(&g_process_lock);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_process_lock, &flags);
     curr->state = THREAD_ZOMBIE;
     if (proc) {
         list_node_t *pos;
@@ -395,7 +421,12 @@ void thread_exit(int exit_code) {
             }
         }
     }
-    spinlock_release(&g_process_lock);
+    if (all_dead && proc) {
+        /* The last thread owns process teardown and may block while closing
+         * files. Keep it schedulable until process_exit finishes cleanup. */
+        curr->state = THREAD_RUNNING;
+    }
+    spinlock_release_irqrestore(&g_process_lock, flags);
 
     if (all_dead && proc) {
         process_exit(exit_code);
@@ -410,10 +441,8 @@ void process_close_all_fds(process_t *proc) {
     if (!proc)
         return;
     for (int i = 0; i < MAX_FD; i++) {
-        if (proc->fds[i]) {
-            file_descriptor_t *f = proc->fds[i];
-            proc->fds[i] = NULL;
-            proc->fd_cloexec[i] = false;
+        file_descriptor_t *f = fd_take(proc, i);
+        if (f) {
             if ((uintptr_t)f >= 0xffff800000000000ULL) {
                 fd_release(f);
             }
@@ -464,15 +493,58 @@ static void notify_pdeath_children(const pdeath_entry_t *pdeath, int count) {
     }
 }
 
+/* Caller holds g_process_lock, keeping the parent alive through notification.
+ * SIGCHLD's default/ignored disposition clears the pending bit, but waitpid
+ * must wake regardless. signalfd still receives the signal in either case. */
+static void process_notify_child_locked(process_t *parent) {
+    if (!parent || parent->status != PROCESS_ACTIVE) return;
+    parent->pending_signals |= 1U << SIGCHLD;
+    signalfd_notify(parent, SIGCHLD);
+    uintptr_t handler = parent->signal_handlers[SIGCHLD];
+    if (handler == SIG_DFL || handler == SIG_IGN)
+        parent->pending_signals &= ~(1U << SIGCHLD);
+    wait_queue_wake_all(&parent->wait_child);
+}
+
+/* Publish a waitable zombie only after teardown no longer touches the thread
+ * list, descriptors or mappings. A parent on another CPU can reap immediately
+ * after the lock is dropped, so do not access proc after that point. */
+static void process_publish_exit(process_t *proc, bool notify_init) {
+    spinlock_acquire(&g_process_lock);
+    process_t *parent = NULL, *init_proc = NULL;
+    list_node_t *pos;
+    list_for_each(pos, &g_process_list) {
+        process_t *p = container_of(pos, process_t, proc_list_node);
+        if (p->pid == proc->ppid) parent = p;
+        if (p->pid == 1) init_proc = p;
+    }
+    if (parent && (parent->signal_handlers[SIGCHLD] == SIG_IGN ||
+                   (parent->sigactions[SIGCHLD].sa_flags & SA_NOCLDWAIT))) {
+        proc->ppid = 1;
+        parent = init_proc;
+    }
+    proc->vfork_done = true;
+    proc->status = PROCESS_ZOMBIE;
+    process_notify_child_locked(parent);
+    if (notify_init && init_proc != parent) process_notify_child_locked(init_proc);
+    spinlock_release(&g_process_lock);
+}
+
 void process_exit(int exit_code) {
     process_t *proc = sched_get_current_process();
     if (!proc)
         return;
 
-    /* Claim teardown first so concurrent kills/forks observe the zombie. */
-    proc->status = PROCESS_ZOMBIE;
+    /* Exactly one caller owns teardown. EXITING rejects new threads/signals
+     * but is deliberately invisible to waitpid until cleanup is complete. */
+    spinlock_acquire(&g_process_lock);
+    if (proc->status != PROCESS_ACTIVE) {
+        spinlock_release(&g_process_lock);
+        sched_remove_thread(sched_get_current_thread());
+        for (;;) sched_yield();
+    }
+    proc->status = PROCESS_EXITING;
     proc->exit_code = exit_code;
-    proc->vfork_done = true; /* Release a vfork parent blocked in sys_vfork. */
 
     if (g_foreground_proc == proc) {
         g_foreground_proc = NULL;
@@ -482,34 +554,11 @@ void process_exit(int exit_code) {
     bool notify_init = false;
     pdeath_entry_t pdeath[128];
     int pdeath_count = 0;
-    spinlock_acquire(&g_process_lock);
     reparent_children_locked(proc, &notify_init, pdeath, &pdeath_count, 128);
     spinlock_release(&g_process_lock);
     notify_pdeath_children(pdeath, pdeath_count);
 
-    if (proc->ppid > 0) {
-        process_t *parent = process_get_by_pid(proc->ppid);
-        if (parent) {
-            uintptr_t handler = parent->signal_handlers[SIGCHLD];
-            uint64_t sa_flags = parent->sigactions[SIGCHLD].sa_flags;
-            if (handler == SIG_IGN || (sa_flags & SA_NOCLDWAIT)) {
-                /* Parent ignores SIGCHLD or requested SA_NOCLDWAIT: reparent to init (PID 1) so it gets reaped immediately */
-                proc->ppid = 1;
-                notify_init = true;
-            } else {
-                process_send_signal(parent, SIGCHLD);
-                wait_queue_wake_all(&parent->wait_child);
-            }
-        }
-    }
-    if (notify_init) {
-        process_t *init_proc = process_get_by_pid(1);
-        if (init_proc) {
-            process_send_signal(init_proc, SIGCHLD);
-            wait_queue_wake_all(&init_proc->wait_child);
-        }
-    }
-
+    thread_t *curr = sched_get_current_thread();
     list_node_t *pos;
     list_for_each(pos, &proc->threads) {
         if (!pos) break;
@@ -519,16 +568,21 @@ void process_exit(int exit_code) {
          * then drop futex waits and deschedule. */
         futex_remove_thread(t);
         teardown_thread_user(t, proc->pagemap);
-        t->state = THREAD_ZOMBIE;
-        sched_remove_thread(t);
+        vfs_release_lookups(t);
+        if (t != curr) sched_remove_thread(t);
     }
 
-    /* Release shared memory and file descriptors after threads are retired
-     * so pipe/socket peers observe EOF/HUP exactly once. */
+    /* Retired siblings cannot acquire new resources; the teardown owner
+     * remains schedulable while closing files. Pipe/socket peers see EOF/HUP
+     * before this process becomes waitable. */
+    vfs_set_cwd_mount(proc, NULL);
+    vfs_release_mappings(proc);
     memfd_process_exit(proc);
     shm_process_exit(proc);
     process_close_all_fds(proc);
 
+    sched_remove_thread(curr);
+    process_publish_exit(proc, notify_init);
     for (;;) {
         sched_yield();
     }
@@ -575,7 +629,9 @@ int process_send_signal(process_t *proc, int sig) {
         }
     }
 
-    if (handler == SIG_DFL || (handler > 3 && (sig == SIGHUP || sig == SIGINT || sig == SIGQUIT || sig == SIGKILL || sig == SIGTERM || sig == SIGSEGV || sig == SIGILL))) {
+    /* PID 1 handles reboot, single-user mode and reload in its wait loop. */
+    bool init_request = proc->pid == 1 && (sig == SIGHUP || sig == SIGINT || sig == SIGTERM);
+    if (handler == SIG_DFL || (handler > 3 && !init_request && (sig == SIGHUP || sig == SIGINT || sig == SIGQUIT || sig == SIGKILL || sig == SIGTERM || sig == SIGSEGV || sig == SIGILL))) {
         /* Terminating signals */
         if (sig == SIGHUP || sig == SIGINT || sig == SIGQUIT || sig == SIGKILL || sig == SIGTERM || sig == SIGSEGV ||
             sig == SIGILL) {
@@ -586,9 +642,8 @@ int process_send_signal(process_t *proc, int sig) {
                 return 0;
             }
 
-            proc->status = PROCESS_ZOMBIE;
+            proc->status = PROCESS_EXITING;
             proc->exit_code = (128 + sig);
-            proc->vfork_done = true;
 
             if (g_foreground_proc == proc) {
                 g_foreground_proc = NULL;
@@ -600,14 +655,13 @@ int process_send_signal(process_t *proc, int sig) {
             int pdeath_count = 0;
             reparent_children_locked(proc, &notify_init, pdeath, &pdeath_count, 128);
 
-            pid_t ppid = proc->ppid;
-
             list_node_t *pos;
             list_for_each(pos, &proc->threads) {
                 if (!pos) break;
                 thread_t *t = container_of(pos, thread_t, proc_node);
                 futex_remove_thread(t);
                 teardown_thread_user(t, proc->pagemap);
+                vfs_release_lookups(t);
                 t->state = THREAD_ZOMBIE;
                 sched_remove_thread(t);
             }
@@ -617,24 +671,13 @@ int process_send_signal(process_t *proc, int sig) {
 
             /* Immediately detach shared memory and close all open FDs so pipes/sockets/PTYs disconnect.
              * Done after releasing g_process_lock to avoid recursive deadlock when closing PTY master / pipes */
+            vfs_set_cwd_mount(proc, NULL);
+            vfs_release_mappings(proc);
             memfd_process_exit(proc);
             shm_process_exit(proc);
             process_close_all_fds(proc);
 
-            if (ppid > 0) {
-                process_t *parent = process_get_by_pid(ppid);
-                if (parent) {
-                    process_send_signal(parent, SIGCHLD);
-                    wait_queue_wake_all(&parent->wait_child);
-                }
-            }
-            if (notify_init && ppid != 1) {
-                process_t *init_proc = process_get_by_pid(1);
-                if (init_proc) {
-                    process_send_signal(init_proc, SIGCHLD);
-                    wait_queue_wake_all(&init_proc->wait_child);
-                }
-            }
+            process_publish_exit(proc, notify_init);
 
             return 0;
         }
@@ -934,6 +977,7 @@ int process_sigaction(int sig, const struct sigaction *act, struct sigaction *ol
         has_oldact = true;
     }
     if (has_kact) {
+        if (kact.sa_handler == SIG_IGN) curr->pending_signals &= ~(1U << sig);
         if ((uintptr_t)kact.sa_handler <= 3) {
             curr->signal_handlers[sig] = (uintptr_t)kact.sa_handler;
             curr->sigactions[sig].sa_handler = (uintptr_t)kact.sa_handler;
@@ -1273,7 +1317,7 @@ pid_t process_waitpid(pid_t pid, int *status, int options) {
                             list_remove(&t->proc_node);
                             sched_remove_thread(t);
                             while (__atomic_load_n(&t->running_cpu, __ATOMIC_ACQUIRE) != -1) {
-                                __builtin_ia32_pause();
+                                thread_sleep(1);
                             }
                             if (t->kernel_stack_bottom) {
                                 pmm_free_pages(VIRT_TO_PHYS(t->kernel_stack_bottom), KERNEL_STACK_SIZE / PAGE_SIZE);
@@ -1315,13 +1359,17 @@ pid_t process_waitpid(pid_t pid, int *status, int options) {
             return -4; /* -EINTR */
         }
 
-        spinlock_release(&g_process_lock);
         if (options & 1) { /* WNOHANG */
+            spinlock_release(&g_process_lock);
             return 0;
         }
 
-        /* Event-driven blocking wait: deschedules until a child changes state */
-        wait_queue_wait(&curr->wait_child);
+        /* Register before dropping the lock so neither an exiting child nor
+         * a shutdown signal to init can wake us between the check and wait. */
+        wait_node_t wait;
+        wait_queue_prepare(&curr->wait_child, &wait, NULL);
+        spinlock_release(&g_process_lock);
+        wait_queue_commit_timeout(&curr->wait_child, &wait, 0, false);
     }
 }
 

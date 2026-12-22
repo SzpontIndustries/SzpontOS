@@ -1,0 +1,531 @@
+/* Live installer: disk inventory, GPT planning and confirmed disk preparation. */
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/szpont_block.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#include "install_gpt_io.h"
+#include "install_fat32.h"
+#include "install_ext2.h"
+
+#ifndef BLOCK_ROOT
+#define BLOCK_ROOT "/sys/class/block"
+#endif
+
+typedef enum { DEFAULT, LIST, PLAN, WRITE_GPT, PREPARE_DISK } install_mode_t;
+typedef enum { ABSENT, READ_ERROR, INVALID, PRESENT } state_t;
+typedef struct {
+    state_t state;
+    char text[64];
+} attribute_t;
+
+typedef struct device {
+    char name[32], parent[32], model[41], partuuid[37];
+    const char *table, *mode, *mounted;
+    uint64_t partition, sector, size, start; /* zero denotes unknown */
+    const struct device *disk;
+    bool is_partition;
+} device_t;
+
+static attribute_t attribute(const char *name, const char *key) {
+    attribute_t a = {0};
+    char path[sizeof(BLOCK_ROOT) + 64];
+    snprintf(path, sizeof(path), "%s/%s/%s", BLOCK_ROOT, name, key);
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0 && errno == ENOENT) return a;
+    size_t len = 0;
+    while (fd >= 0 && len < sizeof(a.text)) {
+        ssize_t n = read(fd, a.text + len, sizeof(a.text) - len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            close(fd);
+            fd = -1;
+            break;
+        }
+        if (!n) break;
+        len += n;
+    }
+    if (fd < 0) {
+        fprintf(stderr, "szpontinstall: cannot read %s\n", path);
+        return (attribute_t){.state = READ_ERROR};
+    }
+    close(fd);
+    if (len == sizeof(a.text)) return (attribute_t){.state = INVALID};
+    if (len && a.text[len - 1] == '\n') len--;
+    if (!len) return (attribute_t){.state = INVALID};
+    for (size_t i = 0; i < len; i++) {
+        if (a.text[i] < ' ' || a.text[i] > '~') return (attribute_t){.state = INVALID};
+    }
+    a.text[len] = '\0';
+    a.state = PRESENT;
+    return a;
+}
+
+static bool valid_name(const char *name) {
+    if (!*name || *name == '.' || strlen(name) >= sizeof(((device_t *)0)->name)) return false;
+    for (; *name; name++) {
+        char c = *name;
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+            !(c >= '0' && c <= '9') && !strchr("-_.", c)) return false;
+    }
+    return true;
+}
+
+/* Positive, canonical decimal as emitted by sysfs. */
+static uint64_t decimal(const char *s, uint64_t limit) {
+    uint64_t value = 0;
+    if (*s == '0') return 0;
+    for (; *s; s++) {
+        unsigned digit = *s - '0';
+        if (digit > 9 || value > limit / 10 || (value == limit / 10 && digit > limit % 10)) return 0;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+static bool valid_uuid(const char *s, uint64_t number, const char *table) {
+    size_t len = strlen(s);
+    if (len == 11) {
+        if (!number || number > 4 || s[8] != '-' || s[9] != '0' || s[10] - '0' != (int)number ||
+            !strcmp(table, "gpt") || !strcmp(table, "gpt-degraded")) return false;
+        len = 8; /* nonzero MBR signature */
+    } else if (len != 36 || !strcmp(table, "mbr")) return false;
+    bool nonzero = false;
+    for (size_t i = 0; i < len; i++) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return false;
+        } else {
+            if (!strchr("0123456789abcdefABCDEF", s[i])) return false;
+            if (s[i] != '0') nonzero = true;
+        }
+    }
+    return nonzero;
+}
+
+static int visible(const struct dirent *entry) {
+    if (entry->d_name[0] == '.') return 0;
+    if (valid_name(entry->d_name)) return 1;
+    fprintf(stderr, "szpontinstall: skipping invalid device name\n");
+    return 0;
+}
+
+static const char *table_status(const char *value);
+
+#define MAX_BLOCKS (UINT64_MAX / 512)
+
+static void load_device(device_t *d, const char *name) {
+    strcpy(d->name, name);
+    attribute_t parent = attribute(name, "parent");
+    attribute_t number = attribute(name, "partition");
+    attribute_t start = attribute(name, "start");
+    attribute_t uuid = attribute(name, "partuuid");
+    /* Only confirmed absence of all four markers permits whole-disk selection. */
+    d->is_partition = parent.state != ABSENT || number.state != ABSENT ||
+                      start.state != ABSENT || uuid.state != ABSENT;
+    attribute_t ro = attribute(name, "ro"), mounted = attribute(name, "mounted");
+    d->mode = !strcmp(ro.text, "1") ? "ro" : !strcmp(ro.text, "0") ? "rw" : "access unknown";
+    d->mounted = !strcmp(mounted.text, "1") ? "1" : !strcmp(mounted.text, "0") ? "0" : "unknown";
+    d->size = decimal(attribute(name, "size").text, MAX_BLOCKS);
+    d->sector = decimal(attribute(name, "queue/logical_block_size").text, 4096);
+    if (d->sector < 512 || (d->sector & (d->sector - 1))) d->sector = 0;
+    if (d->is_partition) {
+        if (valid_name(parent.text)) strcpy(d->parent, parent.text);
+        d->start = decimal(start.text, MAX_BLOCKS);
+        /* GPT_TABLE_LIMIT / minimum entry stride; sparse indices are legal. */
+        d->partition = decimal(number.text, 1024 * 1024 / 128);
+        if (strlen(uuid.text) < sizeof(d->partuuid)) strcpy(d->partuuid, uuid.text);
+    } else {
+        attribute_t model = attribute(name, "model");
+        if (strlen(model.text) < sizeof(d->model) && strspn(model.text, " ") < strlen(model.text))
+            strcpy(d->model, model.text);
+        d->table = table_status(attribute(name, "partition_table").text);
+        if (d->sector && d->size % (d->sector / 512)) d->size = 0;
+    }
+}
+
+static void validate_partition(device_t *p, const device_t *list, int count) {
+    for (int i = 0; i < count; i++) {
+        if (!list[i].is_partition && !strcmp(list[i].name, p->parent)) {
+            p->disk = &list[i];
+            break;
+        }
+    }
+    const device_t *disk = p->disk;
+    const char *table = disk ? disk->table : "unknown";
+    if (!strcmp(table, "mbr") && p->partition > 4) p->partition = 0;
+    if (!valid_uuid(p->partuuid, p->partition, table)) p->partuuid[0] = '\0';
+
+    uint64_t sector = disk && disk->sector ? disk->sector : p->sector;
+    if (p->sector != sector) p->sector = 0;
+    if (sector && p->size % (sector / 512)) p->size = 0;
+    if (sector && p->start % (sector / 512)) p->start = 0;
+    uint64_t limit = disk && disk->size ? disk->size : MAX_BLOCKS;
+    if (p->start >= limit || p->size >= limit || p->size > limit - p->start)
+        p->start = p->size = 0;
+}
+
+static int enumerate(device_t **devices) {
+    struct dirent **entries;
+    int count = scandir(BLOCK_ROOT, &entries, visible, alphasort);
+    if (count < 0) return -1;
+    device_t *list = calloc(count, sizeof(*list));
+    for (int i = 0; i < count; i++) {
+        if (list) load_device(&list[i], entries[i]->d_name);
+        free(entries[i]);
+    }
+    free(entries);
+    for (int i = 0; list && i < count; i++)
+        if (list[i].is_partition) validate_partition(&list[i], list, count);
+    *devices = list;
+    return count && !list ? -1 : count;
+}
+
+/* Both size and start count 512-byte units, even on 4Kn disks. */
+static const char *iec(uint64_t blocks, char out[32]) {
+    static const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
+    if (!blocks) return "unknown";
+    unsigned long bytes = blocks * 512, scale = 1;
+    int unit = 0;
+    while (bytes / scale >= 1024) {
+        scale *= 1024;
+        unit++;
+    }
+    unsigned long tenths = (bytes % scale * 10 + scale / 2) / scale;
+    unsigned long whole = bytes / scale + tenths / 10;
+    if (tenths % 10) snprintf(out, 32, "%lu.%lu %s", whole, tenths, units[unit]);
+    else snprintf(out, 32, "%lu %s", whole, units[unit]);
+    return out;
+}
+
+static const char *table_status(const char *value) {
+    static const char *const known[] = {
+        "unrecognized", "mbr", "gpt", "gpt-degraded", "rejected", "io-error", "incomplete", "stale"
+    };
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
+        if (!strcmp(value, known[i])) return known[i];
+    return "unknown";
+}
+
+static void print_device(const device_t *d) {
+    char size[32], start[32];
+    printf("%s/dev/%s  %s  %s  sector=", d->is_partition ? "  |- " : "", d->name,
+           iec(d->size, size), d->mode);
+    if (d->sector) printf("%lu B", (unsigned long)d->sector);
+    else printf("unknown");
+    printf("  mounted=%s", d->mounted);
+    if (d->is_partition) {
+        if (d->partition) printf("  partition=%lu", (unsigned long)d->partition);
+        else printf("  partition=unknown");
+        printf("  start=%s\n     PARTUUID=%s\n", iec(d->start, start), d->partuuid[0] ? d->partuuid : "unknown");
+    } else {
+        printf("  partition_table=%s  model=%s\n", d->table, d->model[0] ? d->model : "unknown");
+    }
+}
+
+static int show_list(const device_t *list, int count, const char *disk) {
+    bool found = false;
+    for (int i = 0; i < count; i++) {
+        if (list[i].is_partition || (disk && strcmp(disk + 5, list[i].name))) continue;
+        found = true;
+        print_device(&list[i]);
+        if (!strcmp(list[i].table, "stale")) {
+            puts("  Partition information is stale; reboot to rescan.");
+            continue;
+        }
+        bool children = false;
+        for (int j = 0; j < count; j++) {
+            if (list[j].disk != &list[i]) continue;
+            print_device(&list[j]);
+            children = true;
+        }
+        if (!children) puts("  No partitions detected; disk contents unknown.");
+    }
+    if (disk && !found) {
+        fprintf(stderr, "szpontinstall: disk not found: %s (use --list for whole disks)\n", disk);
+        return 1;
+    }
+    if (!found) puts("No disks detected.");
+    if (!disk) {
+        for (int i = 0; i < count; i++) {
+            if (list[i].is_partition && !list[i].disk) {
+                puts("Parent disk unavailable:");
+                print_device(&list[i]);
+            }
+        }
+    }
+    return 0;
+}
+
+static const char *plan_layout(const device_t *d, layout_t *plan) {
+    if (d->is_partition) return "partition or partition markers present; select a whole disk";
+    if (!strcmp(d->table, "stale")) return "stale partition table; reboot to rescan";
+    if (!strcmp(d->mounted, "1")) return "disk or child partition is mounted";
+    if (strcmp(d->mounted, "0")) return "unknown mount state";
+    if (!strcmp(d->mode, "ro")) return "read-only disk";
+    if (strcmp(d->mode, "rw")) return "unknown access mode";
+    if (!strcmp(d->table, "gpt-degraded")) return "damaged GPT (gpt-degraded)";
+    if (!strcmp(d->table, "rejected")) return "invalid partition metadata (rejected)";
+    if (!strcmp(d->table, "io-error")) return "partition scan failed (io-error)";
+    if (!strcmp(d->table, "incomplete")) return "incomplete partition scan";
+    if (strcmp(d->table, "gpt") && strcmp(d->table, "mbr") && strcmp(d->table, "unrecognized"))
+        return "unknown partition table status";
+    if (!d->sector) return "unknown or invalid logical sector size";
+    if (!d->size) return "unknown disk size or inconsistent geometry";
+
+    return install_layout(d->sector, d->size / (d->sector / 512), plan);
+}
+
+static const char *io_error(gpt_io_result_t result) {
+    switch (result) {
+    case GPT_IO_OK: return NULL;
+    case GPT_IO_INVALID_PLAN: return "invalid GPT plan or metadata";
+    case GPT_IO_INVALID_IMAGE: return "invalid GPT image";
+    case GPT_IO_INVALID_ACCESS: return "invalid disk access mode";
+    case GPT_IO_INVALID_DEVICE: return "invalid block device";
+    case GPT_IO_RESERVATION_FAILED: return "cannot verify disk reservation";
+    case GPT_IO_GEOMETRY_MISMATCH: return "reserved disk geometry differs from plan";
+    case GPT_IO_BACKUP_TABLE: return "backup GPT table write failed";
+    case GPT_IO_BACKUP_HEADER: return "backup GPT header write failed";
+    case GPT_IO_BACKUP_SYNC: return "backup GPT sync failed";
+    case GPT_IO_PRIMARY_TABLE: return "primary GPT table write failed";
+    case GPT_IO_PRIMARY_HEADER: return "primary GPT header write failed";
+    case GPT_IO_MBR: return "protective MBR write failed";
+    case GPT_IO_PRIMARY_SYNC: return "primary GPT sync failed";
+    case GPT_IO_PRIMARY_READ: return "primary GPT/MBR verification read failed";
+    case GPT_IO_PRIMARY_MISMATCH: return "primary GPT/MBR verification mismatch";
+    case GPT_IO_BACKUP_READ: return "backup GPT verification read failed";
+    case GPT_IO_BACKUP_MISMATCH: return "backup GPT verification mismatch";
+    }
+    return "unknown GPT I/O error";
+}
+
+static const char *fat32_error(fat32_result_t result) {
+    switch (result) {
+    case FAT32_OK: return NULL;
+    case FAT32_INVALID_PLAN: return "FAT32: invalid ESP layout";
+    case FAT32_CLUSTER_COUNT: return "FAT32: cluster count out of range";
+    case FAT32_INVALID_TARGET: return "FAT32: invalid disk access or geometry";
+    case FAT32_RESERVATION_FAILED: return "FAT32: cannot verify disk reservation";
+    case FAT32_NO_MEMORY: return "FAT32: out of memory";
+    case FAT32_WRITE: return "FAT32: metadata write failed";
+    case FAT32_SYNC: return "FAT32: metadata sync failed";
+    case FAT32_EARLY_READ: return "FAT32: metadata verification read failed before boot sector write";
+    case FAT32_EARLY_MISMATCH: return "FAT32: metadata mismatch before boot sector write";
+    case FAT32_BOOT_WRITE: return "FAT32: boot sector write failed";
+    case FAT32_BOOT_SYNC: return "FAT32: boot sector sync failed";
+    case FAT32_READ: return "FAT32: final verification read failed";
+    case FAT32_MISMATCH: return "FAT32: final verification mismatch";
+    }
+    return "FAT32: unknown error";
+}
+
+static const char *ext2_error(ext2_result_t result) {
+    switch (result) {
+    case EXT2_OK: return NULL;
+    case EXT2_INVALID_PLAN: return "Ext2: invalid root partition layout";
+    case EXT2_INVALID_GEOMETRY: return "Ext2: invalid filesystem geometry";
+    case EXT2_OVERFLOW: return "Ext2: geometry overflow";
+    case EXT2_SHORT_BUFFER: return "Ext2: metadata buffer too small";
+    case EXT2_INVALID_TARGET: return "Ext2: invalid disk target";
+    case EXT2_INVALID_ACCESS: return "Ext2: invalid disk access mode";
+    case EXT2_RESERVATION_FAILED: return "Ext2: cannot verify disk reservation";
+    case EXT2_GEOMETRY_MISMATCH: return "Ext2: reserved disk geometry differs from plan";
+    case EXT2_NO_MEMORY: return "Ext2: out of memory";
+    case EXT2_ENTROPY: return "Ext2: cannot generate filesystem UUID";
+    case EXT2_WRITE: return "Ext2: metadata write failed";
+    case EXT2_SYNC: return "Ext2: metadata sync failed";
+    case EXT2_READ: return "Ext2: verification read failed";
+    case EXT2_MISMATCH: return "Ext2: verification mismatch";
+    }
+    return "Ext2: unknown error";
+}
+
+static const char *write_reserved(int fd, const device_t *before, bool prepare) {
+    if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0)
+        return "cannot reserve whole disk for exclusive writing";
+
+    device_t current = {0};
+    load_device(&current, before->name);
+    layout_t plan;
+    const char *error = plan_layout(&current, &plan);
+    if (error) return error;
+    /* Both plans require a writable, unmounted whole disk. Even a change
+     * between two otherwise admissible tables or geometries must abort. */
+    if (current.size != before->size || current.sector != before->sector ||
+        strcmp(current.table, before->table) || strcmp(current.model, before->model))
+        return "disk metadata changed while acquiring reservation";
+
+    uint8_t metadata[INSTALL_GPT_MAX];
+    error = install_gpt(plan, metadata, sizeof(metadata), getentropy);
+    if (error) return error;
+    fat32_context_t *esp = NULL;
+    ext2_context_t *root = NULL;
+    if (prepare) {
+        uint32_t serial;
+        if (getentropy(&serial, sizeof(serial)) != 0)
+            return "FAT32: cannot generate volume ID";
+        error = fat32_error(install_fat32_prepare(plan, serial, &esp));
+        if (error) goto cleanup;
+        error = ext2_error(install_ext2_prepare(plan, &root));
+        if (error) goto cleanup;
+        puts("GPT: writing and verifying partition table...");
+    }
+    /* The writer compares the plan to GET_RESERVED_INFO and fstat on fd
+     * immediately before issuing the first write. */
+    gpt_io_result_t result = install_gpt_write_disk(fd, plan, metadata, sizeof(metadata));
+    if (result >= GPT_IO_BACKUP_TABLE && result <= GPT_IO_BACKUP_MISMATCH)
+        fprintf(stderr, "szpontinstall: /dev/%s: possible partial GPT write; no rollback. Reboot to rescan.\n",
+                before->name);
+    error = io_error(result);
+    if (error || !prepare) goto cleanup;
+
+    puts("FAT32: formatting and verifying ESP...");
+    error = fat32_error(install_fat32_write_prepared_disk(fd, esp));
+    if (!error) {
+        puts("Ext2: formatting and verifying root partition...");
+        error = ext2_error(install_ext2_write_prepared_disk(fd, root));
+    }
+    if (error)
+        fprintf(stderr, "szpontinstall: /dev/%s: GPT written; filesystems may be partially modified. "
+                        "No rollback. Reboot to rescan.\n", before->name);
+cleanup:
+    install_ext2_release(root);
+    install_fat32_release(esp);
+    return error;
+}
+
+static int process_layout(const device_t *list, int count, const char *disk, install_mode_t mode) {
+    const device_t *d = NULL;
+    for (int i = 0; i < count; i++) {
+        if (!strcmp(list[i].name, disk + 5)) {
+            d = &list[i];
+            break;
+        }
+    }
+    layout_t p;
+    const char *error = d ? plan_layout(d, &p) : "disk not found";
+    if (!error && mode != PLAN) {
+        int fd = open(disk, O_RDWR);
+        if (fd < 0) error = "cannot open disk for reading and writing";
+        else {
+            error = write_reserved(fd, d, mode == PREPARE_DISK);
+            if (close(fd) < 0 && !error)
+                error = mode == PREPARE_DISK ? "close failed after formatting; disk modified, reboot to rescan"
+                                             : "close failed after verified GPT write; reboot to rescan";
+        }
+    } else if (!error) {
+        uint8_t metadata[INSTALL_GPT_MAX];
+        error = install_gpt(p, metadata, sizeof(metadata), getentropy);
+    }
+    if (error) {
+        fprintf(stderr, "szpontinstall: %s: %s\n", disk, error);
+        return 1;
+    }
+    if (mode == PREPARE_DISK) {
+        printf("%s: disk prepared (GPT, FAT32 and Ext2 verified). Reboot to rescan partitions.\n", disk);
+        puts("System and boot files still need to be copied. The disk is not bootable yet.");
+        return 0;
+    }
+    if (mode == WRITE_GPT) {
+        printf("%s: protective MBR and both GPT copies written and verified.\n", disk);
+        puts("No filesystems created. Reboot to rescan partitions before using them.");
+        return 0;
+    }
+    printf("GPT dry-run: %s  sector=%lu B  LBA ranges [start,end)\n", disk, d->sector);
+    if (!strcmp(d->table, "unrecognized"))
+        puts("Unrecognized contents; disk may contain data.");
+    else
+        printf("Existing valid partition table: %s. This layout would replace it.\n", d->table);
+    puts("No writes. Overwrite safety has not been verified.");
+    printf("PMBR + primary GPT  [0,%lu)\n", p.usable_start);
+    printf("Alignment gap       [%lu,%lu)  %lu sectors\n", p.usable_start, p.esp_start,
+           p.esp_start - p.usable_start);
+    printf("1 ESP FAT32 (EF00)  [%lu,%lu)  512 MiB\n", p.esp_start, p.root_start);
+    printf("2 Linux Ext2 (8300) [%lu,%lu)  8192 MiB  / (includes /home)\n", p.root_start, p.root_end);
+    uint64_t free_lbas = p.usable_end - p.root_end;
+    printf("Free after Ext2     [%lu,%lu)  %lu sectors (%lu B)\n", p.root_end, p.usable_end,
+           free_lbas, free_lbas * d->sector);
+    printf("Backup GPT          [%lu,%lu)\n", p.usable_end, p.total);
+    return 0;
+}
+
+static void usage(FILE *stream) {
+    fprintf(stream, "Usage: szpontinstall [--list] [--disk /dev/sdX] | --help\n"
+                    "       szpontinstall --dry-run --disk /dev/sdX\n"
+                    "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                    "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                    "--list and --dry-run read sysfs only. No options: list and help.\n"
+                    "GPT plan: 512 MiB FAT32 ESP and 8192 MiB Ext2 root. Whole disks only.\n"
+                    "--write-gpt (root): both paths must match exactly. Replaces the partition table;\n"
+                    "data may be lost. Writes only protective MBR and both GPT copies, no filesystems.\n"
+                    "--prepare-disk (root): both paths must match exactly. Replaces GPT and formats\n"
+                    "FAT32 and Ext2, destroying data. Does not copy system or boot files.\n"
+                    "Partial writes cannot be rolled back. Reboot to rescan after writing.\n"
+                    "Even damaged partition attributes exclude a disk. Orphans appear only in the full list.\n"
+                    "unknown = missing, unreadable or invalid field; model and PARTUUID are optional.\n"
+                    "Sizes and starts use 512-byte units, displayed in IEC units. Read errors go to stderr.\n"
+                    "ro = read-only, rw = writable. mounted=1 includes read-only mounts and child partitions.\n"
+                    "gpt-degraded = one valid copy at boot. Neither mounted=0 nor a lack of partitions\n"
+                    "proves a disk is empty or safe to install on.\n"
+                    "Exit: 0 success (even with unknown list fields), 1 failure or refusal, 2 invalid arguments.\n");
+}
+
+int main(int argc, char **argv) {
+    const char *disk = NULL, *confirm = NULL;
+    install_mode_t mode = DEFAULT;
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        usage(stdout);
+        return 0;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--dry-run") && mode == DEFAULT) {
+            mode = PLAN;
+        } else if (!strcmp(argv[i], "--list") && mode == DEFAULT) {
+            mode = LIST;
+        } else if (!strcmp(argv[i], "--write-gpt") && mode == DEFAULT) {
+            mode = WRITE_GPT;
+        } else if (!strcmp(argv[i], "--prepare-disk") && mode == DEFAULT) {
+            mode = PREPARE_DISK;
+        } else if (!strcmp(argv[i], "--confirm-erase") && !confirm && i + 1 < argc) {
+            confirm = argv[++i];
+        } else if (!strcmp(argv[i], "--disk") && !disk && i + 1 < argc &&
+                   !strncmp(argv[i + 1], "/dev/", 5) && valid_name(argv[i + 1] + 5)) {
+            disk = argv[++i];
+        } else {
+            fprintf(stderr, "szpontinstall: invalid argument: %s\n", argv[i]);
+            usage(stderr);
+            return 2;
+        }
+    }
+    bool commit = mode == WRITE_GPT || mode == PREPARE_DISK;
+    const char *option = mode == PREPARE_DISK ? "--prepare-disk" : "--write-gpt";
+    if ((commit || confirm) && (!commit || !disk || !confirm || strcmp(disk, confirm))) {
+        fprintf(stderr, "szpontinstall: %s requires matching --disk and --confirm-erase paths\n", option);
+        return 2;
+    }
+    if (mode == PLAN && !disk) {
+        fprintf(stderr, "szpontinstall: --dry-run requires --disk /dev/sdX\n");
+        return 2;
+    }
+    if (commit && geteuid() != 0) {
+        fprintf(stderr, "szpontinstall: %s requires root (EUID 0)\n", option);
+        return 1;
+    }
+    device_t *devices;
+    int count = enumerate(&devices);
+    if (count < 0) {
+        fprintf(stderr, "szpontinstall: cannot enumerate %s\n", BLOCK_ROOT);
+        return 1;
+    }
+    int status = mode == PLAN || commit
+        ? process_layout(devices, count, disk, mode) : show_list(devices, count, disk);
+    free(devices);
+    if (argc == 1) usage(stdout);
+    return status;
+}

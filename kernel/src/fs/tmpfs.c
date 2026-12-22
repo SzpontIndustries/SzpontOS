@@ -24,12 +24,29 @@ typedef struct tmpfs_node {
     size_t child_capacity;
     struct tmpfs_node *parent;
     spinlock_t lock;
+    uint32_t refs; /* Directory entry, lookup pins and open file descriptions. */
 } tmpfs_node_t;
 
 static vfs_ops_t g_tmpfs_file_ops;
 static vfs_ops_t g_tmpfs_dir_ops;
 static vfs_ops_t g_tmpfs_symlink_ops;
 static uint32_t g_tmpfs_next_inode = 10000;
+
+static int tmpfs_retain(vfs_node_t *node) {
+    tmpfs_node_t *tnode = (tmpfs_node_t *)node;
+    __atomic_fetch_add(&tnode->refs, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static int tmpfs_release(vfs_node_t *node) {
+    tmpfs_node_t *tnode = (tmpfs_node_t *)node;
+    if (__atomic_sub_fetch(&tnode->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+        kfree(tnode->data);
+        kfree(tnode->children);
+        kfree(tnode);
+    }
+    return 0;
+}
 
 static tmpfs_node_t *tmpfs_alloc_node(const char *name, uint32_t flags, mode_t mode, uid_t uid, gid_t gid) {
     tmpfs_node_t *tnode = (tmpfs_node_t *)kzalloc(sizeof(tmpfs_node_t));
@@ -38,18 +55,24 @@ static tmpfs_node_t *tmpfs_alloc_node(const char *name, uint32_t flags, mode_t m
 
     strncpy(tnode->node.name, name, sizeof(tnode->node.name) - 1);
     tnode->node.flags = flags;
-    tnode->node.inode = g_tmpfs_next_inode++;
+    tnode->node.inode = __atomic_fetch_add(&g_tmpfs_next_inode, 1, __ATOMIC_RELAXED);
+    tnode->node.nlink = 1;
     tnode->node.length = 0;
     tnode->node.uid = uid;
     tnode->node.gid = gid;
     tnode->node.permissions = mode;
     tnode->node.device_data = tnode;
     tnode->lock = SPINLOCK_INIT;
+    tnode->refs = 1;
 
     if (flags == VFS_TYPE_DIRECTORY) {
         tnode->node.ops = &g_tmpfs_dir_ops;
         tnode->child_capacity = 16;
         tnode->children = (tmpfs_node_t **)kzalloc(tnode->child_capacity * sizeof(tmpfs_node_t *));
+        if (!tnode->children) {
+            kfree(tnode);
+            return NULL;
+        }
     } else if (flags == VFS_TYPE_SYMLINK) {
         tnode->node.ops = &g_tmpfs_symlink_ops;
     } else {
@@ -168,6 +191,10 @@ static vfs_node_t *tmpfs_dir_finddir(vfs_node_t *node, const char *name) {
     for (size_t i = 0; i < tnode->child_count; i++) {
         if (strcmp(tnode->children[i]->node.name, name) == 0) {
             vfs_node_t *res = &tnode->children[i]->node;
+            /* Pin under the directory lock, before unlink can drop its
+             * reference. VFS releases this pin at the end of the syscall. */
+            if (res->ops && res->ops->retain && sched_get_current_thread() && vfs_pin_lookup(res))
+                res = NULL;
             spinlock_release(&tnode->lock);
             return res;
         }
@@ -332,19 +359,14 @@ static int tmpfs_dir_unlink(vfs_node_t *parent, const char *name) {
         if (strcmp(pnode->children[i]->node.name, name) == 0) {
             tmpfs_node_t *victim = pnode->children[i];
 
-            if (victim->data) {
-                kfree(victim->data);
-            }
-            if (victim->children) {
-                kfree(victim->children);
-            }
-            kfree(victim);
-
             for (size_t j = i; j < pnode->child_count - 1; j++) {
                 pnode->children[j] = pnode->children[j + 1];
             }
             pnode->child_count--;
+            victim->parent = NULL;
+            victim->node.nlink = 0;
             spinlock_release(&pnode->lock);
+            tmpfs_release(&victim->node);
             return 0;
         }
     }
@@ -370,16 +392,14 @@ static int tmpfs_dir_rmdir(vfs_node_t *parent, const char *name) {
                 return -1; /* ENOTEMPTY */
             }
 
-            if (victim->children) {
-                kfree(victim->children);
-            }
-            kfree(victim);
-
             for (size_t j = i; j < pnode->child_count - 1; j++) {
                 pnode->children[j] = pnode->children[j + 1];
             }
             pnode->child_count--;
+            victim->parent = NULL;
+            victim->node.nlink = 0;
             spinlock_release(&pnode->lock);
+            tmpfs_release(&victim->node);
             return 0;
         }
     }
@@ -472,6 +492,8 @@ static int tmpfs_dir_link(vfs_node_t *parent, vfs_node_t *source, const char *ne
     child->node.uid = src_node->node.uid;
     child->node.gid = src_node->node.gid;
     child->node.inode = src_node->node.inode;
+    child->node.nlink = 1;
+    child->refs = 1;
     child->node.ops = src_node->node.ops;
     child->node.length = src_node->node.length;
     if (src_node->data && src_node->capacity > 0) {
@@ -492,12 +514,15 @@ static int tmpfs_dir_link(vfs_node_t *parent, vfs_node_t *source, const char *ne
 static vfs_ops_t g_tmpfs_file_ops = {.read = tmpfs_file_read,
                                      .write = tmpfs_file_write,
                                      .open = NULL,
-                                     .close = NULL,
+                                      .close = tmpfs_release,
+                                      .retain = tmpfs_retain,
                                      .chmod = tmpfs_chmod,
                                      .chown = tmpfs_chown,
                                      .truncate = tmpfs_truncate};
 
 static vfs_ops_t g_tmpfs_dir_ops = {.readdir = tmpfs_dir_readdir,
+                                    .retain = tmpfs_retain,
+                                    .close = tmpfs_release,
                                     .finddir = tmpfs_dir_finddir,
                                     .create = tmpfs_dir_create,
                                     .mkdir = tmpfs_dir_mkdir,
@@ -511,6 +536,8 @@ static vfs_ops_t g_tmpfs_dir_ops = {.readdir = tmpfs_dir_readdir,
                                     .mknod = tmpfs_dir_mknod};
 
 static vfs_ops_t g_tmpfs_symlink_ops = {.read = NULL,
+                                        .retain = tmpfs_retain,
+                                        .close = tmpfs_release,
                                         .write = NULL,
                                         .readlink = tmpfs_readlink,
                                         .chmod = tmpfs_chmod,
@@ -524,13 +551,13 @@ vfs_node_t *tmpfs_create_fs(const char *name, mode_t mode, uid_t uid, gid_t gid)
 void tmpfs_init(void) {
     vfs_node_t *tmp_root = tmpfs_create_fs("tmp", 01777, 0, 0);
     if (tmp_root) {
-        vfs_mount("/tmp", tmp_root);
+        vfs_mount_fs("/tmp", tmp_root, "tmpfs", "tmpfs", 0);
         klog_info("tmpfs: Mounted in-memory filesystem at '/tmp'");
     }
 
     vfs_node_t *run_root = tmpfs_create_fs("run", 0755, 0, 0);
     if (run_root) {
-        vfs_mount("/run", run_root);
+        vfs_mount_fs("/run", run_root, "tmpfs", "tmpfs", 0);
         klog_info("tmpfs: Mounted in-memory filesystem at '/run'");
     }
 }

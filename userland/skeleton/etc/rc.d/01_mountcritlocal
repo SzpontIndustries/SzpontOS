@@ -6,3 +6,7 @@ mkdir -p /tmp /var/run /var/log /proc /dev /sys
 chmod 1777 /tmp
 mkdir -p /tmp/.X11-unix
 chmod 1777 /tmp/.X11-unix
+
+if [ -f /etc/fstab ]; then
+    mount -a
+fi

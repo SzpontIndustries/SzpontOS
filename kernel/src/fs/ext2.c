@@ -3,383 +3,1430 @@
 #include <mm/heap.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
+#include <sched/process.h>
+#include <sched/sched.h>
+
+#define EIO_ERR       (-5)
+#define ENOENT_ERR    (-2)
+#define EEXIST_ERR    (-17)
+#define ENOTDIR_ERR   (-20)
+#define EISDIR_ERR    (-21)
+#define EINVAL_ERR    (-22)
+#define ENOSPC_ERR    (-28)
+#define EROFS_ERR     (-30)
+#define EFBIG_ERR     (-27)
+#define ENOTEMPTY_ERR (-39)
+#define EXT2_VALID_FS 1U
+
+_Static_assert(sizeof(ext2_superblock_t) == 1024, "Ext2 superblock layout");
+_Static_assert(sizeof(ext2_group_desc_t) == 32, "Ext2 group descriptor layout");
+_Static_assert(sizeof(ext2_inode_t) == 128, "Ext2 inode layout");
 
 typedef struct ext2_node_info {
     ext2_fs_t *fs;
     uint32_t ino;
     ext2_inode_t inode;
+    vfs_node_t node;
+    uint32_t refs;
+    struct ext2_node_info *next, *orphan_next;
 } ext2_node_info_t;
 
 static vfs_ops_t g_ext2_file_ops;
 static vfs_ops_t g_ext2_dir_ops;
+static vfs_ops_t g_ext2_symlink_ops;
 
-static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode_out) {
-    if (!fs || ino == 0 || !inode_out)
-        return -1;
-
-    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
-    uint32_t index = (ino - 1) % fs->sb.s_inodes_per_group;
-
-    if (group >= fs->group_count)
-        return -1;
-
-    uint32_t block = fs->group_descs[group].bg_inode_table + (index * fs->inode_size) / fs->block_size;
-    uint32_t offset = (index * fs->inode_size) % fs->block_size;
-
-    buffer_t *buf = bread(fs->dev, block, fs->block_size);
-    if (!buf)
-        return -1;
-
-    memcpy(inode_out, buf->data + offset, sizeof(ext2_inode_t));
-    brelse(buf);
-    return 0;
+/* One sleepable lock per volume orders allocation, directory updates and
+ * append. No spinlock is held across buffer waits or hardware I/O. */
+static ext2_fs_t *ext2_enter(ext2_fs_t *fs) {
+    while (__atomic_exchange_n(&fs->busy, true, __ATOMIC_ACQUIRE)) {
+        wait_node_t waiter;
+        wait_queue_prepare(&fs->available, &waiter, NULL);
+        if (__atomic_load_n(&fs->busy, __ATOMIC_ACQUIRE))
+            wait_queue_commit_timeout(&fs->available, &waiter, 0, false);
+        else
+            wait_queue_cancel(&fs->available, &waiter);
+    }
+    return fs;
 }
 
-static int ext2_write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *inode_in) {
-    if (!fs || ino == 0 || !inode_in)
-        return -1;
+static void ext2_leave(ext2_fs_t **held) {
+    __atomic_store_n(&(*held)->busy, false, __ATOMIC_RELEASE);
+    wait_queue_wake_one(&(*held)->available);
+}
 
-    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
-    uint32_t index = (ino - 1) % fs->sb.s_inodes_per_group;
+#define EXT2_GUARD(fs) ext2_fs_t *held __attribute__((cleanup(ext2_leave))) = ext2_enter(fs)
 
-    if (group >= fs->group_count)
-        return -1;
+static ext2_node_info_t *ext2_cached(ext2_fs_t *fs, uint32_t ino) {
+    for (ext2_node_info_t *p = fs->nodes[ino % EXT2_INODE_BUCKETS]; p; p = p->next)
+        if (p->ino == ino) return p;
+    return NULL;
+}
 
-    uint32_t block = fs->group_descs[group].bg_inode_table + (index * fs->inode_size) / fs->block_size;
-    uint32_t offset = (index * fs->inode_size) % fs->block_size;
+static void ext2_update_node(ext2_node_info_t *info, const ext2_inode_t *inode) {
+    info->inode = *inode;
+    info->node.length = inode->i_size;
+    info->node.uid = inode->i_uid;
+    info->node.gid = inode->i_gid;
+    info->node.permissions = inode->i_mode & 07777;
+    info->node.nlink = inode->i_links_count;
+}
 
-    buffer_t *buf = bread(fs->dev, block, fs->block_size);
-    if (!buf)
-        return -1;
+static int ext2_reap(ext2_fs_t *fs);
 
-    memcpy(buf->data + offset, inode_in, sizeof(ext2_inode_t));
+static uint32_t ext2_super_block(const ext2_fs_t *fs) {
+    return (uint32_t)(1024 / fs->block_size);
+}
+
+static uint32_t ext2_super_offset(const ext2_fs_t *fs) {
+    return (uint32_t)(1024 % fs->block_size);
+}
+
+static uint32_t ext2_group_first(const ext2_fs_t *fs, uint32_t group) {
+    return fs->sb.s_first_data_block + group * fs->sb.s_blocks_per_group;
+}
+
+static uint32_t ext2_group_blocks(const ext2_fs_t *fs, uint32_t group) {
+    uint32_t first = ext2_group_first(fs, group);
+    if (first >= fs->sb.s_blocks_count) return 0;
+    return MIN(fs->sb.s_blocks_per_group, fs->sb.s_blocks_count - first);
+}
+
+static uint32_t ext2_ptrs(const ext2_fs_t *fs) {
+    return (uint32_t)(fs->block_size / sizeof(uint32_t));
+}
+
+static uint64_t ext2_tree_capacity(const ext2_fs_t *fs, unsigned depth) {
+    uint64_t result = 1;
+    for (unsigned i = 0; i < depth; ++i) result *= ext2_ptrs(fs);
+    return result;
+}
+
+static uint32_t ext2_sectors_per_block(const ext2_fs_t *fs) {
+    return (uint32_t)(fs->block_size / 512);
+}
+
+static int ext2_sync_super(ext2_fs_t *fs) {
+    buffer_t *buf = bread(fs->dev, ext2_super_block(fs), fs->block_size);
+    if (!buf) return EIO_ERR;
+    memcpy(buf->data + ext2_super_offset(fs), &fs->sb, sizeof(fs->sb));
     buf->dirty = true;
-    bwrite(buf);
+    int rc = bwrite(buf);
+    brelse(buf);
+    return rc;
+}
+
+static uint32_t ext2_group_desc_block(const ext2_fs_t *fs, uint32_t group) {
+    uint32_t first = (fs->block_size == 1024) ? 2 : 1;
+    return first + (group * sizeof(ext2_group_desc_t)) / fs->block_size;
+}
+
+static uint32_t ext2_group_desc_offset(const ext2_fs_t *fs, uint32_t group) {
+    return (group * sizeof(ext2_group_desc_t)) % fs->block_size;
+}
+
+static int ext2_sync_group(ext2_fs_t *fs, uint32_t group) {
+    buffer_t *buf = bread(fs->dev, ext2_group_desc_block(fs, group), fs->block_size);
+    if (!buf) return EIO_ERR;
+    memcpy(buf->data + ext2_group_desc_offset(fs, group), &fs->group_descs[group],
+           sizeof(ext2_group_desc_t));
+    buf->dirty = true;
+    int rc = bwrite(buf);
+    brelse(buf);
+    return rc;
+}
+
+static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
+    if (!fs || !out || ino == 0 || ino > fs->sb.s_inodes_count || !fs->sb.s_inodes_per_group)
+        return EINVAL_ERR;
+    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
+    uint32_t index = (ino - 1) % fs->sb.s_inodes_per_group;
+    if (group >= fs->group_count) return EIO_ERR;
+    uint32_t block = fs->group_descs[group].bg_inode_table +
+                     (index * fs->inode_size) / fs->block_size;
+    uint32_t offset = (index * fs->inode_size) % fs->block_size;
+    if (offset + sizeof(ext2_inode_t) > fs->block_size) return EIO_ERR;
+    buffer_t *buf = bread(fs->dev, block, fs->block_size);
+    if (!buf) return EIO_ERR;
+    memcpy(out, buf->data + offset, sizeof(*out));
     brelse(buf);
     return 0;
 }
 
-static uint32_t ext2_get_inode_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t block_idx) {
-    uint32_t ptrs_per_block = fs->block_size / sizeof(uint32_t);
+static int ext2_write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *inode) {
+    if (!fs || !inode || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
+    if (ino == 0 || ino > fs->sb.s_inodes_count) return EINVAL_ERR;
+    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
+    uint32_t index = (ino - 1) % fs->sb.s_inodes_per_group;
+    if (group >= fs->group_count) return EIO_ERR;
+    uint32_t block = fs->group_descs[group].bg_inode_table +
+                     (index * fs->inode_size) / fs->block_size;
+    uint32_t offset = (index * fs->inode_size) % fs->block_size;
+    if (offset + sizeof(ext2_inode_t) > fs->block_size) return EIO_ERR;
+    buffer_t *buf = bread(fs->dev, block, fs->block_size);
+    if (!buf) return EIO_ERR;
+    memcpy(buf->data + offset, inode, sizeof(*inode));
+    ext2_node_info_t *info = ext2_cached(fs, ino);
+    if (info) ext2_update_node(info, inode);
+    buf->dirty = true;
+    int rc = bwrite(buf);
+    brelse(buf);
+    return rc;
+}
 
-    /* 1. Direct Blocks (0..11) */
-    if (block_idx < 12) {
-        return inode->i_block[block_idx];
+static int ext2_zero_block(ext2_fs_t *fs, uint32_t block_no) {
+    buffer_t *buf = bread(fs->dev, block_no, fs->block_size);
+    if (!buf) return EIO_ERR;
+    memset(buf->data, 0, fs->block_size);
+    buf->dirty = true;
+    int rc = bwrite(buf);
+    brelse(buf);
+    return rc;
+}
+
+static int ext2_bitmap_bit(ext2_fs_t *fs, uint32_t bitmap_block, uint32_t bit,
+                           bool set, bool *was_set) {
+    if (bit >= fs->block_size * 8) return EINVAL_ERR;
+    buffer_t *buf = bread(fs->dev, bitmap_block, fs->block_size);
+    if (!buf) return EIO_ERR;
+    uint8_t *byte = &buf->data[bit >> 3];
+    bool old = (*byte & (1U << (bit & 7))) != 0;
+    if (was_set) *was_set = old;
+    if (set) *byte |= (uint8_t)(1U << (bit & 7));
+    else *byte &= (uint8_t)~(1U << (bit & 7));
+    int rc = 0;
+    if (old != set) {
+        buf->dirty = true;
+        rc = bwrite(buf);
     }
-    block_idx -= 12;
+    brelse(buf);
+    return rc;
+}
 
-    /* 2. Singly Indirect Block (12) */
-    if (block_idx < ptrs_per_block) {
-        if (inode->i_block[12] == 0)
-            return 0;
-        buffer_t *buf = bread(fs->dev, inode->i_block[12], fs->block_size);
-        if (!buf)
-            return 0;
-        uint32_t ptr = ((uint32_t *)buf->data)[block_idx];
+static int ext2_alloc_block(ext2_fs_t *fs, uint32_t *out) {
+    if (!fs || !out || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
+    for (uint32_t group = 0; group < fs->group_count; ++group) {
+        uint32_t count = ext2_group_blocks(fs, group);
+        if (!count || !fs->group_descs[group].bg_block_bitmap) continue;
+        buffer_t *buf = bread(fs->dev, fs->group_descs[group].bg_block_bitmap, fs->block_size);
+        if (!buf) return EIO_ERR;
+        uint32_t bit = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (!(buf->data[i >> 3] & (1U << (i & 7)))) {
+                bit = i;
+                break;
+            }
+        }
+        if (bit == count) {
+            brelse(buf);
+            continue;
+        }
+        buf->data[bit >> 3] |= (uint8_t)(1U << (bit & 7));
+        buf->dirty = true;
+        int rc = bwrite(buf);
         brelse(buf);
-        return ptr;
+        if (rc) return rc;
+        fs->group_descs[group].bg_free_blocks_count--;
+        fs->sb.s_free_blocks_count--;
+        rc = ext2_sync_group(fs, group);
+        if (!rc) rc = ext2_sync_super(fs);
+        if (rc) return rc;
+        *out = ext2_group_first(fs, group) + bit;
+        if (ext2_zero_block(fs, *out)) {
+            /* The allocation remains marked; the caller will report I/O error
+             * and a later fsck can safely identify the reserved block. */
+            return EIO_ERR;
+        }
+        return 0;
     }
-    block_idx -= ptrs_per_block;
+    return ENOSPC_ERR;
+}
 
-    /* 3. Doubly Indirect Block (13) */
-    uint32_t doubly_cap = ptrs_per_block * ptrs_per_block;
-    if (block_idx < doubly_cap) {
-        if (inode->i_block[13] == 0)
-            return 0;
-        buffer_t *buf1 = bread(fs->dev, inode->i_block[13], fs->block_size);
-        if (!buf1)
-            return 0;
+static int ext2_free_block(ext2_fs_t *fs, uint32_t block_no) {
+    if (!fs || !block_no || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
+    if (block_no < fs->sb.s_first_data_block || block_no >= fs->sb.s_blocks_count)
+        return EINVAL_ERR;
+    uint32_t group = (block_no - fs->sb.s_first_data_block) / fs->sb.s_blocks_per_group;
+    uint32_t bit = (block_no - ext2_group_first(fs, group));
+    if (group >= fs->group_count || bit >= ext2_group_blocks(fs, group)) return EINVAL_ERR;
+    bool old = false;
+    int rc = ext2_bitmap_bit(fs, fs->group_descs[group].bg_block_bitmap, bit, false, &old);
+    if (rc || !old) return rc;
+    fs->group_descs[group].bg_free_blocks_count++;
+    fs->sb.s_free_blocks_count++;
+    rc = ext2_sync_group(fs, group);
+    if (!rc) rc = ext2_sync_super(fs);
+    return rc;
+}
 
-        uint32_t idx1 = block_idx / ptrs_per_block;
-        uint32_t idx2 = block_idx % ptrs_per_block;
-        uint32_t ptr1 = ((uint32_t *)buf1->data)[idx1];
-        brelse(buf1);
-
-        if (ptr1 == 0)
-            return 0;
-        buffer_t *buf2 = bread(fs->dev, ptr1, fs->block_size);
-        if (!buf2)
-            return 0;
-        uint32_t ptr2 = ((uint32_t *)buf2->data)[idx2];
-        brelse(buf2);
-        return ptr2;
+static int ext2_alloc_inode(ext2_fs_t *fs, uint16_t mode, uid_t uid, gid_t gid, uint32_t *out) {
+    if (!fs || !out || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
+    for (uint32_t group = 0; group < fs->group_count; ++group) {
+        if (!fs->group_descs[group].bg_inode_bitmap) continue;
+        buffer_t *buf = bread(fs->dev, fs->group_descs[group].bg_inode_bitmap, fs->block_size);
+        if (!buf) return EIO_ERR;
+        uint32_t count = MIN(fs->sb.s_inodes_per_group,
+                             fs->sb.s_inodes_count - group * fs->sb.s_inodes_per_group);
+        uint32_t bit = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t ino = group * fs->sb.s_inodes_per_group + i + 1;
+            if (group == 0 && ino < fs->sb.s_first_ino) continue;
+            if (!(buf->data[i >> 3] & (1U << (i & 7)))) {
+                bit = i;
+                break;
+            }
+        }
+        if (bit == count) {
+            brelse(buf);
+            continue;
+        }
+        buf->data[bit >> 3] |= (uint8_t)(1U << (bit & 7));
+        buf->dirty = true;
+        int rc = bwrite(buf);
+        brelse(buf);
+        if (rc) return rc;
+        fs->group_descs[group].bg_free_inodes_count--;
+        fs->sb.s_free_inodes_count--;
+        rc = ext2_sync_group(fs, group);
+        if (!rc) rc = ext2_sync_super(fs);
+        if (rc) return rc;
+        uint32_t ino = group * fs->sb.s_inodes_per_group + bit + 1;
+        ext2_inode_t inode;
+        memset(&inode, 0, sizeof(inode));
+        inode.i_mode = mode;
+        inode.i_uid = (uint16_t)uid;
+        inode.i_gid = (uint16_t)gid;
+        inode.i_links_count = 1;
+        if (mode & EXT2_S_IFDIR) inode.i_links_count = 2;
+        rc = ext2_write_inode(fs, ino, &inode);
+        if (rc) return rc;
+        *out = ino;
+        return 0;
     }
+    return ENOSPC_ERR;
+}
 
+static int ext2_free_inode_number(ext2_fs_t *fs, uint32_t ino) {
+    if (!fs || !ino || ino > fs->sb.s_inodes_count || fs->readonly) return EINVAL_ERR;
+    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
+    uint32_t bit = (ino - 1) % fs->sb.s_inodes_per_group;
+    bool old = false;
+    int rc = ext2_bitmap_bit(fs, fs->group_descs[group].bg_inode_bitmap, bit, false, &old);
+    if (rc || !old) return rc;
+    fs->group_descs[group].bg_free_inodes_count++;
+    fs->sb.s_free_inodes_count++;
+    rc = ext2_sync_group(fs, group);
+    if (!rc) rc = ext2_sync_super(fs);
+    return rc;
+}
+
+static int ext2_adjust_dir_count(ext2_fs_t *fs, uint32_t ino, int delta) {
+    uint32_t group = (ino - 1) / fs->sb.s_inodes_per_group;
+    if (group >= fs->group_count) return EINVAL_ERR;
+    if (delta > 0) fs->group_descs[group].bg_used_dirs_count++;
+    else if (fs->group_descs[group].bg_used_dirs_count) fs->group_descs[group].bg_used_dirs_count--;
+    return ext2_sync_group(fs, group);
+}
+
+static int ext2_lookup_block(ext2_fs_t *fs, const ext2_inode_t *inode, uint32_t index,
+                             uint32_t *out) {
+    uint32_t ppb = ext2_ptrs(fs);
+    if (index < 12) {
+        *out = inode->i_block[index];
+        return 0;
+    }
+    index -= 12;
+    if (index < ppb) {
+        if (!inode->i_block[12]) { *out = 0; return 0; }
+        buffer_t *buf = bread(fs->dev, inode->i_block[12], fs->block_size);
+        if (!buf) return EIO_ERR;
+        *out = ((uint32_t *)buf->data)[index];
+        brelse(buf);
+        return 0;
+    }
+    index -= ppb;
+    uint64_t cap = (uint64_t)ppb * ppb;
+    if (index < cap) {
+        if (!inode->i_block[13]) { *out = 0; return 0; }
+        buffer_t *one = bread(fs->dev, inode->i_block[13], fs->block_size);
+        if (!one) return EIO_ERR;
+        uint32_t first = ((uint32_t *)one->data)[index / ppb];
+        brelse(one);
+        if (!first) { *out = 0; return 0; }
+        buffer_t *two = bread(fs->dev, first, fs->block_size);
+        if (!two) return EIO_ERR;
+        *out = ((uint32_t *)two->data)[index % ppb];
+        brelse(two);
+        return 0;
+    }
+    return EFBIG_ERR;
+}
+
+static int ext2_set_pointer(ext2_fs_t *fs, uint32_t block, uint32_t index, uint32_t value) {
+    buffer_t *buf = bread(fs->dev, block, fs->block_size);
+    if (!buf) return EIO_ERR;
+    ((uint32_t *)buf->data)[index] = value;
+    buf->dirty = true;
+    int rc = bwrite(buf);
+    brelse(buf);
+    return rc;
+}
+
+static int ext2_alloc_inode_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t index,
+                                  uint32_t *out) {
+    uint32_t ppb = ext2_ptrs(fs);
+    uint32_t block = 0;
+    int rc = ext2_lookup_block(fs, inode, index, &block);
+    if (rc || block) { if (out) *out = block; return rc; }
+    if (index >= 12U + ppb + (uint64_t)ppb * ppb) return EFBIG_ERR;
+    if (index < 12) {
+        rc = ext2_alloc_block(fs, &block);
+        if (!rc) { inode->i_block[index] = block; inode->i_blocks += ext2_sectors_per_block(fs); }
+        if (out) *out = block;
+        return rc;
+    }
+    index -= 12;
+    if (index < ppb) {
+        if (!inode->i_block[12]) {
+            rc = ext2_alloc_block(fs, &inode->i_block[12]);
+            if (rc) return rc;
+            inode->i_blocks += ext2_sectors_per_block(fs);
+        }
+        rc = ext2_alloc_block(fs, &block);
+        if (!rc) {
+            inode->i_blocks += ext2_sectors_per_block(fs);
+            rc = ext2_set_pointer(fs, inode->i_block[12], index, block);
+        }
+        if (out) *out = block;
+        return rc;
+    }
+    index -= ppb;
+    uint32_t outer = index / ppb;
+    uint32_t inner = index % ppb;
+    if (!inode->i_block[13]) {
+        rc = ext2_alloc_block(fs, &inode->i_block[13]);
+        if (rc) return rc;
+        inode->i_blocks += ext2_sectors_per_block(fs);
+    }
+    buffer_t *one = bread(fs->dev, inode->i_block[13], fs->block_size);
+    if (!one) return EIO_ERR;
+    uint32_t second = ((uint32_t *)one->data)[outer];
+    brelse(one);
+    if (!second) {
+        rc = ext2_alloc_block(fs, &second);
+        if (rc) return rc;
+        inode->i_blocks += ext2_sectors_per_block(fs);
+        rc = ext2_set_pointer(fs, inode->i_block[13], outer, second);
+        if (rc) return rc;
+    }
+    rc = ext2_alloc_block(fs, &block);
+    if (!rc) {
+        inode->i_blocks += ext2_sectors_per_block(fs);
+        rc = ext2_set_pointer(fs, second, inner, block);
+    }
+    if (out) *out = block;
+    return rc;
+}
+
+static int ext2_free_tree(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t block, unsigned depth) {
+    if (!block) return 0;
+    if (depth) {
+        buffer_t *buf = bread(fs->dev, block, fs->block_size);
+        if (!buf) return EIO_ERR;
+        uint32_t *ptrs = (uint32_t *)buf->data;
+        for (uint32_t i = 0; i < ext2_ptrs(fs); ++i) {
+            if (ptrs[i]) {
+                int rc = ext2_free_tree(fs, inode, ptrs[i], depth - 1);
+                if (rc) { brelse(buf); return rc; }
+            }
+        }
+        brelse(buf);
+    }
+    int rc = ext2_free_block(fs, block);
+    if (!rc && inode->i_blocks >= ext2_sectors_per_block(fs))
+        inode->i_blocks -= ext2_sectors_per_block(fs);
+    return rc;
+}
+
+/* Drop the tail of an indirect tree. Returns true when the tree became empty. */
+static int ext2_trim_tree(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t *root,
+                          unsigned depth, uint64_t start, uint64_t keep, bool *empty) {
+    if (!*root) { *empty = true; return 0; }
+    buffer_t *buf = bread(fs->dev, *root, fs->block_size);
+    if (!buf) return EIO_ERR;
+    uint32_t *ptrs = (uint32_t *)buf->data;
+    uint64_t child_cap = ext2_tree_capacity(fs, depth - 1);
+    bool changed = false;
+    for (uint32_t i = 0; i < ext2_ptrs(fs); ++i) {
+        if (!ptrs[i]) continue;
+        uint64_t child_start = start + (uint64_t)i * child_cap;
+        uint64_t child_end = child_start + child_cap;
+        if (child_start >= keep) {
+            int rc = ext2_free_tree(fs, inode, ptrs[i], depth - 1);
+            if (rc) { brelse(buf); return rc; }
+            ptrs[i] = 0;
+            changed = true;
+        } else if (depth > 1 && child_end > keep) {
+            bool child_empty = false;
+            int rc = ext2_trim_tree(fs, inode, &ptrs[i], depth - 1, child_start, keep, &child_empty);
+            if (rc) { brelse(buf); return rc; }
+            if (child_empty) { ptrs[i] = 0; changed = true; }
+        }
+    }
+    bool any = false;
+    for (uint32_t i = 0; i < ext2_ptrs(fs); ++i) if (ptrs[i]) { any = true; break; }
+    int rc = 0;
+    if (changed) {
+        buf->dirty = true;
+        rc = bwrite(buf);
+    }
+    brelse(buf);
+    if (rc) return rc;
+    if (!any) {
+        rc = ext2_free_block(fs, *root);
+        if (!rc && inode->i_blocks >= ext2_sectors_per_block(fs))
+            inode->i_blocks -= ext2_sectors_per_block(fs);
+        *root = 0;
+        *empty = true;
+    } else {
+        *empty = false;
+    }
+    return rc;
+}
+
+static int ext2_trim_inode(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t new_blocks) {
+    uint32_t ppb = ext2_ptrs(fs);
+    for (uint32_t i = new_blocks; i < 12; ++i) {
+        if (inode->i_block[i]) {
+            int rc = ext2_free_block(fs, inode->i_block[i]);
+            if (rc) return rc;
+            inode->i_block[i] = 0;
+            if (inode->i_blocks >= ext2_sectors_per_block(fs)) inode->i_blocks -= ext2_sectors_per_block(fs);
+        }
+    }
+    bool empty = false;
+    if (inode->i_block[12]) {
+        int rc = ext2_trim_tree(fs, inode, &inode->i_block[12], 1, 12, new_blocks, &empty);
+        if (rc) return rc;
+    }
+    if (inode->i_block[13]) {
+        int rc = ext2_trim_tree(fs, inode, &inode->i_block[13], 2, 12 + ppb, new_blocks, &empty);
+        if (rc) return rc;
+    }
     return 0;
+}
+
+static ssize_t ext2_read_locked(ext2_node_info_t *info, off_t offset, size_t size, void *buffer) {
+    if ((uint64_t)offset >= info->inode.i_size) return 0;
+    if (size > info->inode.i_size - (size_t)offset) size = info->inode.i_size - (size_t)offset;
+    size_t done = 0;
+    while (done < size) {
+        uint32_t index = (uint32_t)(((uint64_t)offset + done) / info->fs->block_size);
+        size_t in_block = ((size_t)offset + done) % info->fs->block_size;
+        size_t n = MIN(size - done, info->fs->block_size - in_block);
+        uint32_t disk_block = 0;
+        int rc = ext2_lookup_block(info->fs, &info->inode, index, &disk_block);
+        if (rc) return done ? (ssize_t)done : rc;
+        if (!disk_block) memset((uint8_t *)buffer + done, 0, n);
+        else {
+            buffer_t *buf = bread(info->fs->dev, disk_block, info->fs->block_size);
+            if (!buf) return done ? (ssize_t)done : EIO_ERR;
+            memcpy((uint8_t *)buffer + done, buf->data + in_block, n);
+            brelse(buf);
+        }
+        done += n;
+    }
+    return (ssize_t)done;
 }
 
 static ssize_t ext2_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
-    ext2_node_info_t *info = (ext2_node_info_t *)node->device_data;
-    if (!info || !buffer)
-        return -1;
-
-    ext2_fs_t *fs = info->fs;
-    if (offset >= (off_t)node->length)
-        return 0;
-    if (offset + size > node->length) {
-        size = node->length - offset;
-    }
-
-    size_t bytes_read = 0;
-    uint8_t *dest = (uint8_t *)buffer;
-
-    while (bytes_read < size) {
-        uint32_t block_idx = (offset + bytes_read) / fs->block_size;
-        uint32_t block_offset = (offset + bytes_read) % fs->block_size;
-        size_t to_read = fs->block_size - block_offset;
-        if (to_read > size - bytes_read) {
-            to_read = size - bytes_read;
-        }
-
-        uint32_t disk_block = ext2_get_inode_block(fs, &info->inode, block_idx);
-        if (disk_block == 0) {
-            /* Sparse block (hole) */
-            memset(dest + bytes_read, 0, to_read);
-        } else {
-            buffer_t *buf = bread(fs->dev, disk_block, fs->block_size);
-            if (!buf)
-                break;
-            memcpy(dest + bytes_read, buf->data + block_offset, to_read);
-            brelse(buf);
-        }
-
-        bytes_read += to_read;
-    }
-
-    return (ssize_t)bytes_read;
+    if (!node || !buffer || offset < 0) return EINVAL_ERR;
+    ext2_node_info_t *info = node->device_data;
+    EXT2_GUARD(info->fs);
+    return ext2_read_locked(info, offset, size, buffer);
 }
 
-static struct vfs_dirent *ext2_readdir(vfs_node_t *node, uint32_t index) {
-    ext2_node_info_t *info = (ext2_node_info_t *)node->device_data;
-    if (!info)
-        return NULL;
+static uint64_t ext2_max_size(const ext2_fs_t *fs) {
+    uint64_t ppb = ext2_ptrs(fs);
+    return MIN((12 + ppb + ppb * ppb) * fs->block_size, (uint64_t)UINT32_MAX);
+}
 
-    ext2_fs_t *fs = info->fs;
-    static vfs_dirent_t dirent;
-    uint32_t current_idx = 0;
-    off_t offset = 0;
+static ssize_t ext2_write_locked(ext2_node_info_t *info, off_t offset, size_t size, const void *buffer) {
+    if (info->fs->readonly) return EROFS_ERR;
+    if (!size) return 0;
+    uint64_t limit = ext2_max_size(info->fs);
+    if ((uint64_t)offset >= limit) return EFBIG_ERR;
+    size = MIN(size, limit - offset);
+    int rc = ext2_reap(info->fs);
+    if (rc) return rc;
+    size_t done = 0;
+    while (done < size) {
+        uint64_t absolute = (uint64_t)offset + done;
+        uint32_t index = (uint32_t)(absolute / info->fs->block_size);
+        size_t in_block = absolute % info->fs->block_size;
+        size_t n = MIN(size - done, info->fs->block_size - in_block);
+        uint32_t disk_block = 0;
+        rc = ext2_alloc_inode_block(info->fs, &info->inode, index, &disk_block);
+        if (rc) break;
+        buffer_t *buf = bread(info->fs->dev, disk_block, info->fs->block_size);
+        if (!buf) { rc = EIO_ERR; break; }
+        memcpy(buf->data + in_block, (const uint8_t *)buffer + done, n);
+        buf->dirty = true;
+        brelse(buf);
+        done += n;
+    }
+    /* A short write must still publish its allocated blocks and exact size. */
+    if (!done) return rc;
+    if ((uint64_t)offset + done > info->inode.i_size) info->inode.i_size = (uint32_t)((uint64_t)offset + done);
+    rc = ext2_write_inode(info->fs, info->ino, &info->inode);
+    return rc ? rc : (ssize_t)done;
+}
 
-    while (offset < (off_t)node->length) {
-        uint32_t block_idx = offset / fs->block_size;
-        uint32_t block_offset = offset % fs->block_size;
-        uint32_t disk_block = ext2_get_inode_block(fs, &info->inode, block_idx);
+static ssize_t ext2_write(vfs_node_t *node, off_t offset, size_t size, const void *buffer) {
+    if (!node || !buffer || offset < 0) return EINVAL_ERR;
+    ext2_node_info_t *info = node->device_data;
+    EXT2_GUARD(info->fs);
+    return ext2_write_locked(info, offset, size, buffer);
+}
 
-        if (disk_block == 0) {
-            offset += fs->block_size - block_offset;
-            continue;
+static ssize_t ext2_append(vfs_node_t *node, size_t size, const void *buffer, off_t *end) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info || !buffer) return EINVAL_ERR;
+    EXT2_GUARD(info->fs);
+    ssize_t rc = ext2_write_locked(info, info->inode.i_size, size, buffer);
+    if (rc > 0 && end) *end = info->inode.i_size;
+    return rc;
+}
+
+static int ext2_truncate(vfs_node_t *node, off_t length) {
+    if (!node || length < 0) return EINVAL_ERR;
+    ext2_node_info_t *info = node->device_data;
+    if (!info || info->fs->readonly) return EROFS_ERR;
+    if ((uint64_t)length > ext2_max_size(info->fs)) return EFBIG_ERR;
+    EXT2_GUARD(info->fs);
+    if (info->fs->readonly) return EROFS_ERR;
+    uint32_t old_size = info->inode.i_size;
+    uint32_t new_size = (uint32_t)length;
+    uint32_t old_blocks = DIV_ROUND_UP(old_size, info->fs->block_size);
+    uint32_t new_blocks = DIV_ROUND_UP(new_size, info->fs->block_size);
+    if (new_blocks < old_blocks) {
+        int rc = ext2_trim_inode(info->fs, &info->inode, new_blocks);
+        if (rc) return rc;
+    }
+    if (new_size < old_size && new_size && (new_size % info->fs->block_size)) {
+        uint32_t block = 0;
+        int lookup = ext2_lookup_block(info->fs, &info->inode, new_blocks - 1, &block);
+        if (lookup) return lookup;
+        if (block) {
+            buffer_t *buf = bread(info->fs->dev, block, info->fs->block_size);
+            if (!buf) return EIO_ERR;
+            memset(buf->data + (new_size % info->fs->block_size), 0,
+                   info->fs->block_size - (new_size % info->fs->block_size));
+            buf->dirty = true;
+            int rc = bwrite(buf);
+            brelse(buf);
+            if (rc) return rc;
         }
+    }
+    info->inode.i_size = new_size;
+    int rc = ext2_write_inode(info->fs, info->ino, &info->inode);
+    if (!rc) node->length = new_size;
+    return rc;
+}
 
-        buffer_t *buf = bread(fs->dev, disk_block, fs->block_size);
-        if (!buf)
-            return NULL;
-
-        while (block_offset < fs->block_size && offset < (off_t)node->length) {
-            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + block_offset);
-            if (entry->rec_len == 0) {
+static struct vfs_dirent *ext2_readdir(vfs_node_t *node, uint32_t wanted) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info) return NULL;
+    EXT2_GUARD(info->fs);
+    vfs_dirent_t *out = &sched_get_current_thread()->dirent;
+    uint32_t current = 0;
+    for (uint32_t index = 0; (uint64_t)index * info->fs->block_size < info->inode.i_size; ++index) {
+        uint32_t disk = 0;
+        if (ext2_lookup_block(info->fs, &info->inode, index, &disk) || !disk) continue;
+        buffer_t *buf = bread(info->fs->dev, disk, info->fs->block_size);
+        if (!buf) return NULL;
+        uint32_t off = 0;
+        while (off + 8 <= info->fs->block_size && off < info->inode.i_size - index * info->fs->block_size) {
+            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
+            if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > info->fs->block_size - off ||
+                entry->name_len > entry->rec_len - 8) { brelse(buf); return NULL; }
+            if (entry->inode && current++ == wanted) {
+                memset(out, 0, sizeof(*out));
+                size_t n = MIN((size_t)entry->name_len, sizeof(out->name) - 1);
+                memcpy(out->name, entry->name, n);
+                out->inode = entry->inode;
+                out->type = entry->file_type == EXT2_FT_DIR ? VFS_TYPE_DIRECTORY :
+                           entry->file_type == EXT2_FT_SYMLINK ? VFS_TYPE_SYMLINK : VFS_TYPE_FILE;
                 brelse(buf);
-                return NULL;
+                return out;
             }
-
-            if (entry->inode != 0) {
-                if (current_idx == index) {
-                    memset(&dirent, 0, sizeof(dirent));
-                    size_t name_len =
-                        (entry->name_len < sizeof(dirent.name) - 1) ? entry->name_len : sizeof(dirent.name) - 1;
-                    memcpy(dirent.name, entry->name, name_len);
-                    dirent.name[name_len] = '\0';
-                    dirent.inode = entry->inode;
-                    dirent.type = (entry->file_type == EXT2_FT_DIR) ? VFS_TYPE_DIRECTORY : VFS_TYPE_FILE;
-                    brelse(buf);
-                    return &dirent;
-                }
-                current_idx++;
-            }
-
-            block_offset += entry->rec_len;
-            offset += entry->rec_len;
+            off += entry->rec_len;
         }
-
         brelse(buf);
     }
-
     return NULL;
 }
 
-static vfs_node_t *ext2_create_vfs_node(ext2_fs_t *fs, uint32_t ino, const char *name) {
+static vfs_node_t *ext2_get_node(ext2_fs_t *fs, uint32_t ino) {
+    ext2_node_info_t **slot = &fs->nodes[ino % EXT2_INODE_BUCKETS];
+    while (*slot) {
+        ext2_node_info_t *p = *slot;
+        if (p->ino == ino) return &p->node;
+        /* Drop unused clean cache entries on a bucket miss. Orphans are
+         * released separately because their blocks still belong to them. */
+        if (p->ino != EXT2_ROOT_INO && p->node.nlink && !__atomic_load_n(&p->refs, __ATOMIC_ACQUIRE)) {
+            *slot = p->next;
+            kfree(p);
+        } else slot = &p->next;
+    }
     ext2_inode_t inode;
-    if (ext2_read_inode(fs, ino, &inode) != 0)
-        return NULL;
-
-    vfs_node_t *v_node = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
-    ext2_node_info_t *info = (ext2_node_info_t *)kzalloc(sizeof(ext2_node_info_t));
-
+    if (ext2_read_inode(fs, ino, &inode)) return NULL;
+    if (!inode.i_links_count) return NULL;
+    ext2_node_info_t *info = kzalloc(sizeof(*info));
+    if (!info) return NULL;
+    vfs_node_t *node = &info->node;
     info->fs = fs;
     info->ino = ino;
-    memcpy(&info->inode, &inode, sizeof(ext2_inode_t));
-
-    strncpy(v_node->name, name, sizeof(v_node->name) - 1);
-    v_node->inode = ino;
-    v_node->length = inode.i_size;
-    v_node->uid = inode.i_uid;
-    v_node->gid = inode.i_gid;
-    v_node->permissions = inode.i_mode & 07777;
-    v_node->device_data = info;
-
-    if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
-        v_node->flags = VFS_TYPE_DIRECTORY;
-        v_node->ops = &g_ext2_dir_ops;
-    } else {
-        v_node->flags = VFS_TYPE_FILE;
-        v_node->ops = &g_ext2_file_ops;
-    }
-
-    return v_node;
+    ext2_update_node(info, &inode);
+    /* Names live in directory records. Hard links share this one VFS node. */
+    ksnprintf(node->name, sizeof(node->name), "ext2:%u", ino);
+    node->flags = (inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR ? VFS_TYPE_DIRECTORY :
+                  (inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK ? VFS_TYPE_SYMLINK :
+                  (inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFCHR ? VFS_TYPE_CHARDEVICE :
+                  (inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFBLK ? VFS_TYPE_BLOCKDEVICE : VFS_TYPE_FILE;
+    node->inode = ino;
+    node->device_data = info;
+    if (node->flags == VFS_TYPE_DIRECTORY) node->ops = &g_ext2_dir_ops;
+    else if (node->flags == VFS_TYPE_SYMLINK) node->ops = &g_ext2_symlink_ops;
+    else node->ops = &g_ext2_file_ops;
+    *slot = info;
+    return node;
 }
 
 static vfs_node_t *ext2_finddir(vfs_node_t *node, const char *name) {
-    ext2_node_info_t *info = (ext2_node_info_t *)node->device_data;
-    if (!info || !name)
-        return NULL;
-
-    ext2_fs_t *fs = info->fs;
-    off_t offset = 0;
-    size_t search_len = strlen(name);
-
-    while (offset < (off_t)node->length) {
-        uint32_t block_idx = offset / fs->block_size;
-        uint32_t block_offset = offset % fs->block_size;
-        uint32_t disk_block = ext2_get_inode_block(fs, &info->inode, block_idx);
-
-        if (disk_block == 0) {
-            offset += fs->block_size - block_offset;
-            continue;
-        }
-
-        buffer_t *buf = bread(fs->dev, disk_block, fs->block_size);
-        if (!buf)
-            return NULL;
-
-        while (block_offset < fs->block_size && offset < (off_t)node->length) {
-            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + block_offset);
-            if (entry->rec_len == 0) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info || !name) return NULL;
+    EXT2_GUARD(info->fs);
+    size_t want = strlen(name);
+    for (uint32_t index = 0; (uint64_t)index * info->fs->block_size < info->inode.i_size; ++index) {
+        uint32_t disk = 0;
+        if (ext2_lookup_block(info->fs, &info->inode, index, &disk) || !disk) continue;
+        buffer_t *buf = bread(info->fs->dev, disk, info->fs->block_size);
+        if (!buf) return NULL;
+        uint32_t off = 0;
+        while (off + 8 <= info->fs->block_size) {
+            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
+            if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > info->fs->block_size - off ||
+                entry->name_len > entry->rec_len - 8) { brelse(buf); return NULL; }
+            if (entry->inode && entry->name_len == want && !strncmp(entry->name, name, want)) {
+                uint32_t child = entry->inode;
                 brelse(buf);
-                return NULL;
+                vfs_node_t *found = ext2_get_node(info->fs, child);
+                return found && !vfs_pin_lookup(found) ? found : NULL;
             }
-
-            if (entry->inode != 0 && entry->name_len == search_len && strncmp(entry->name, name, search_len) == 0) {
-                uint32_t child_ino = entry->inode;
-                brelse(buf);
-                return ext2_create_vfs_node(fs, child_ino, name);
-            }
-
-            block_offset += entry->rec_len;
-            offset += entry->rec_len;
+            off += entry->rec_len;
+            if (off == info->fs->block_size) break;
         }
-
         brelse(buf);
     }
-
     return NULL;
 }
 
-static int ext2_chmod(vfs_node_t *node, mode_t mode) {
-    ext2_node_info_t *info = (ext2_node_info_t *)node->device_data;
-    if (!info)
-        return -1;
+static uint16_t ext2_dir_need(size_t len) {
+    return (uint16_t)((8 + len + 3) & ~3U);
+}
 
+static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, uint32_t ino,
+                              uint8_t type, const char *name) {
+    size_t len = strlen(name);
+    if (!len || len > EXT2_NAME_LEN) return EINVAL_ERR;
+    uint16_t need = ext2_dir_need(len);
+    uint32_t blocks = DIV_ROUND_UP(dir->i_size, fs->block_size);
+    for (uint32_t index = 0; index < blocks; ++index) {
+        uint32_t disk = 0;
+        if (ext2_lookup_block(fs, dir, index, &disk) || !disk) continue;
+        buffer_t *buf = bread(fs->dev, disk, fs->block_size);
+        if (!buf) return EIO_ERR;
+        uint32_t off = 0;
+        while (off + 8 <= fs->block_size) {
+            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
+            if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > fs->block_size - off ||
+                entry->name_len > entry->rec_len - 8) { brelse(buf); return EIO_ERR; }
+            uint16_t ideal = ext2_dir_need(entry->name_len);
+            if ((!entry->inode && entry->rec_len >= need) ||
+                (entry->inode && entry->rec_len >= ideal + need)) {
+                uint16_t available = entry->rec_len;
+                if (entry->inode) {
+                    entry->rec_len = ideal;
+                    ext2_dir_entry_t *next = (ext2_dir_entry_t *)((uint8_t *)entry + ideal);
+                    memset(next, 0, available - ideal);
+                    next->rec_len = available - ideal;
+                    entry = next;
+                }
+                uint16_t slot_len = entry->rec_len;
+                memset(entry, 0, slot_len);
+                entry->inode = ino;
+                entry->rec_len = slot_len < need ? need : slot_len;
+                entry->name_len = (uint8_t)len;
+                entry->file_type = type;
+                memcpy(entry->name, name, len);
+                buf->dirty = true;
+                int rc = bwrite(buf);
+                brelse(buf);
+                return rc;
+            }
+            off += entry->rec_len;
+            if (off == fs->block_size) break;
+        }
+        brelse(buf);
+    }
+    uint32_t index = blocks;
+    uint32_t disk = 0;
+    int rc = ext2_alloc_inode_block(fs, dir, index, &disk);
+    if (rc) return rc;
+    buffer_t *buf = bread(fs->dev, disk, fs->block_size);
+    if (!buf) return EIO_ERR;
+    memset(buf->data, 0, fs->block_size);
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)buf->data;
+    entry->inode = ino;
+    entry->rec_len = fs->block_size;
+    entry->name_len = (uint8_t)len;
+    entry->file_type = type;
+    memcpy(entry->name, name, len);
+    buf->dirty = true;
+    rc = bwrite(buf);
+    brelse(buf);
+    if (rc) return rc;
+    if (dir->i_size < (index + 1) * fs->block_size) dir->i_size = (index + 1) * fs->block_size;
+    return 0;
+}
+
+static int ext2_find_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *name,
+                           uint32_t *out_ino, uint8_t *out_type, uint32_t *out_block,
+                           uint32_t *out_offset, uint32_t *out_previous) {
+    size_t want = strlen(name);
+    uint32_t blocks = DIV_ROUND_UP(dir->i_size, fs->block_size);
+    for (uint32_t index = 0; index < blocks; ++index) {
+        uint32_t disk = 0;
+        if (ext2_lookup_block(fs, dir, index, &disk) || !disk) continue;
+        buffer_t *buf = bread(fs->dev, disk, fs->block_size);
+        if (!buf) return EIO_ERR;
+        uint32_t off = 0, previous = UINT32_MAX;
+        while (off + 8 <= fs->block_size) {
+            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
+            if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > fs->block_size - off ||
+                entry->name_len > entry->rec_len - 8) { brelse(buf); return EIO_ERR; }
+            if (entry->inode && entry->name_len == want && !strncmp(entry->name, name, want)) {
+                if (out_ino) *out_ino = entry->inode;
+                if (out_type) *out_type = entry->file_type;
+                if (out_block) *out_block = disk;
+                if (out_offset) *out_offset = off;
+                if (out_previous) *out_previous = previous;
+                brelse(buf);
+                return 0;
+            }
+            previous = off;
+            off += entry->rec_len;
+            if (off == fs->block_size) break;
+        }
+        brelse(buf);
+    }
+    return ENOENT_ERR;
+}
+
+static int ext2_remove_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, const char *name,
+                                 uint32_t *out_ino, uint8_t *out_type) {
+    uint32_t disk = 0, off = 0, previous = UINT32_MAX;
+    int rc = ext2_find_entry(fs, dir, name, out_ino, out_type, &disk, &off, &previous);
+    if (rc) return rc;
+    buffer_t *buf = bread(fs->dev, disk, fs->block_size);
+    if (!buf) return EIO_ERR;
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
+    if (previous != UINT32_MAX) {
+        ext2_dir_entry_t *prev = (ext2_dir_entry_t *)(buf->data + previous);
+        prev->rec_len += entry->rec_len;
+    } else {
+        entry->inode = 0;
+        entry->name_len = 0;
+        entry->file_type = EXT2_FT_UNKNOWN;
+    }
+    buf->dirty = true;
+    rc = bwrite(buf);
+    brelse(buf);
+    return rc;
+}
+
+static int ext2_free_inode_data(ext2_fs_t *fs, ext2_inode_t *inode) {
+    if ((inode->i_mode & EXT2_S_IFMT) == EXT2_S_IFLNK && !inode->i_blocks) return 0;
+    if (inode->i_block[14] || inode->i_file_acl) return EFBIG_ERR;
+    for (uint32_t i = 0; i < 12; ++i) {
+        if (!inode->i_block[i]) continue;
+        int rc = ext2_free_block(fs, inode->i_block[i]);
+        if (rc) return rc;
+        inode->i_block[i] = 0;
+    }
+    if (inode->i_block[12]) {
+        int rc = ext2_free_tree(fs, inode, inode->i_block[12], 1);
+        if (rc) return rc;
+        inode->i_block[12] = 0;
+    }
+    if (inode->i_block[13]) {
+        int rc = ext2_free_tree(fs, inode, inode->i_block[13], 2);
+        if (rc) return rc;
+        inode->i_block[13] = 0;
+    }
+    inode->i_blocks = 0;
+    return 0;
+}
+
+static int ext2_drop_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode) {
+    int rc = ext2_free_inode_data(fs, inode);
+    if (rc) return rc;
+    memset(inode, 0, sizeof(*inode));
+    rc = ext2_write_inode(fs, ino, inode);
+    if (!rc) rc = ext2_free_inode_number(fs, ino);
+    return rc;
+}
+
+/* fd_release may run during process teardown. It only drops a reference.
+ * Do the potentially blocking last-unlink work on the next mutation or sync. */
+static int ext2_reap(ext2_fs_t *fs) {
+    ext2_node_info_t **link = &fs->orphans;
+    while (*link) {
+        ext2_node_info_t *p = *link;
+        if (__atomic_load_n(&p->refs, __ATOMIC_ACQUIRE)) {
+            link = &p->orphan_next;
+            continue;
+        }
+        int rc = ext2_drop_inode(fs, p->ino, &p->inode);
+        if (rc) return rc;
+        *link = p->orphan_next;
+        ext2_node_info_t **bucket = &fs->nodes[p->ino % EXT2_INODE_BUCKETS];
+        while (*bucket != p) bucket = &(*bucket)->next;
+        *bucket = p->next;
+        kfree(p);
+    }
+    return 0;
+}
+
+static int ext2_remove_link(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode) {
+    if (!inode->i_links_count) return EIO_ERR;
+    if ((inode->i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) inode->i_links_count = 0;
+    else inode->i_links_count--;
+    ext2_node_info_t *p = ext2_cached(fs, ino);
+    if (!inode->i_links_count) {
+        if (!p) return ext2_drop_inode(fs, ino, inode);
+        p->orphan_next = fs->orphans;
+        fs->orphans = p;
+    }
+    int rc = ext2_write_inode(fs, ino, inode);
+    return rc ? rc : ext2_reap(fs);
+}
+
+static int ext2_can_add(ext2_node_info_t *parent, const char *name) {
+    if (parent->fs->readonly) return EROFS_ERR;
+    if (!parent->inode.i_links_count) return ENOENT_ERR;
+    int rc = ext2_find_entry(parent->fs, &parent->inode, name, NULL, NULL, NULL, NULL, NULL);
+    if (!rc) return EEXIST_ERR;
+    if (rc != ENOENT_ERR) return rc;
+    return ext2_reap(parent->fs);
+}
+
+static int ext2_dir_create(vfs_node_t *parent, const char *name, mode_t mode) {
+    ext2_node_info_t *p = parent ? parent->device_data : NULL;
+    if (!p || (parent->flags != VFS_TYPE_DIRECTORY)) return ENOTDIR_ERR;
+    EXT2_GUARD(p->fs);
+    int rc = ext2_can_add(p, name);
+    if (rc) return rc;
+    process_t *proc = sched_get_current_process();
+    uint32_t ino = 0;
+    rc = ext2_alloc_inode(p->fs, EXT2_S_IFREG | (mode & 07777), proc ? proc->euid : 0,
+                              proc ? proc->egid : 0, &ino);
+    if (rc) return rc;
+    ext2_inode_t inode = {0};
+    rc = ext2_add_dir_entry(p->fs, &p->inode, ino, EXT2_FT_REG_FILE, name);
+    if (rc) { ext2_drop_inode(p->fs, ino, &inode); return rc; }
+    return ext2_write_inode(p->fs, p->ino, &p->inode);
+}
+
+static int ext2_dir_mkdir(vfs_node_t *parent, const char *name, mode_t mode) {
+    ext2_node_info_t *p = parent ? parent->device_data : NULL;
+    if (!p || parent->flags != VFS_TYPE_DIRECTORY) return ENOTDIR_ERR;
+    EXT2_GUARD(p->fs);
+    int rc = ext2_can_add(p, name);
+    if (rc) return rc;
+    process_t *proc = sched_get_current_process();
+    uint32_t ino = 0;
+    rc = ext2_alloc_inode(p->fs, EXT2_S_IFDIR | (mode & 07777), proc ? proc->euid : 0,
+                              proc ? proc->egid : 0, &ino);
+    if (rc) return rc;
+    ext2_inode_t inode = {0};
+    rc = ext2_read_inode(p->fs, ino, &inode);
+    if (!rc) rc = ext2_add_dir_entry(p->fs, &inode, ino, EXT2_FT_DIR, ".");
+    if (!rc) rc = ext2_add_dir_entry(p->fs, &inode, p->ino, EXT2_FT_DIR, "..");
+    if (!rc) rc = ext2_write_inode(p->fs, ino, &inode);
+    if (!rc) rc = ext2_add_dir_entry(p->fs, &p->inode, ino, EXT2_FT_DIR, name);
+    if (rc) { ext2_drop_inode(p->fs, ino, &inode); return rc; }
+    p->inode.i_links_count++;
+    rc = ext2_write_inode(p->fs, p->ino, &p->inode);
+    return rc ? rc : ext2_adjust_dir_count(p->fs, ino, 1);
+}
+
+static int ext2_dir_unlink(vfs_node_t *parent, const char *name) {
+    ext2_node_info_t *p = parent ? parent->device_data : NULL;
+    if (!p || parent->flags != VFS_TYPE_DIRECTORY) return ENOTDIR_ERR;
+    EXT2_GUARD(p->fs);
+    if (p->fs->readonly) return EROFS_ERR;
+    uint32_t ino = 0; uint8_t type = 0;
+    int rc = ext2_find_entry(p->fs, &p->inode, name, &ino, &type, NULL, NULL, NULL);
+    if (rc) return rc;
+    ext2_inode_t inode;
+    rc = ext2_read_inode(p->fs, ino, &inode);
+    if (rc) return rc;
+    if ((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) return EISDIR_ERR;
+    rc = ext2_remove_dir_entry(p->fs, &p->inode, name, NULL, NULL);
+    if (rc) return rc;
+    return ext2_remove_link(p->fs, ino, &inode);
+}
+
+static bool ext2_dir_empty(ext2_fs_t *fs, const ext2_inode_t *inode) {
+    uint32_t blocks = DIV_ROUND_UP(inode->i_size, fs->block_size);
+    for (uint32_t i = 0; i < blocks; ++i) {
+        uint32_t disk = 0;
+        if (ext2_lookup_block(fs, inode, i, &disk) || !disk) continue;
+        buffer_t *buf = bread(fs->dev, disk, fs->block_size);
+        if (!buf) return false;
+        uint32_t off = 0;
+        while (off + 8 <= fs->block_size) {
+            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
+            if (entry->rec_len < 8 || entry->rec_len > fs->block_size - off) { brelse(buf); return false; }
+            if (entry->inode && !(entry->name_len == 1 && entry->name[0] == '.') &&
+                !(entry->name_len == 2 && entry->name[0] == '.' && entry->name[1] == '.')) {
+                brelse(buf); return false;
+            }
+            off += entry->rec_len;
+            if (off == fs->block_size) break;
+        }
+        brelse(buf);
+    }
+    return true;
+}
+
+static int ext2_dir_rmdir(vfs_node_t *parent, const char *name) {
+    ext2_node_info_t *p = parent ? parent->device_data : NULL;
+    if (!p || parent->flags != VFS_TYPE_DIRECTORY) return ENOTDIR_ERR;
+    EXT2_GUARD(p->fs);
+    if (p->fs->readonly) return EROFS_ERR;
+    uint32_t ino = 0; uint8_t type = 0;
+    int rc = ext2_find_entry(p->fs, &p->inode, name, &ino, &type, NULL, NULL, NULL);
+    if (rc) return rc;
+    ext2_inode_t inode;
+    if ((rc = ext2_read_inode(p->fs, ino, &inode))) return rc;
+    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR) return ENOTDIR_ERR;
+    if (!ext2_dir_empty(p->fs, &inode)) return ENOTEMPTY_ERR;
+    rc = ext2_remove_dir_entry(p->fs, &p->inode, name, NULL, NULL);
+    if (rc) return rc;
+    rc = ext2_remove_link(p->fs, ino, &inode);
+    if (!rc) rc = ext2_adjust_dir_count(p->fs, ino, -1);
+    if (!rc && p->inode.i_links_count) p->inode.i_links_count--;
+    if (!rc) rc = ext2_write_inode(p->fs, p->ino, &p->inode);
+    return rc;
+}
+
+static int ext2_dir_link(vfs_node_t *parent, vfs_node_t *source, const char *name) {
+    ext2_node_info_t *p = parent ? parent->device_data : NULL;
+    ext2_node_info_t *s = source ? source->device_data : NULL;
+    if (!p || !s || parent->flags != VFS_TYPE_DIRECTORY) return EINVAL_ERR;
+    EXT2_GUARD(p->fs);
+    if (p->fs != s->fs) return -18;
+    if (!s->inode.i_links_count) return ENOENT_ERR;
+    if (s->inode.i_links_count == UINT16_MAX) return -31;
+    int rc = ext2_can_add(p, name);
+    if (rc) return rc;
+    uint8_t type = source->flags == VFS_TYPE_SYMLINK ? EXT2_FT_SYMLINK : EXT2_FT_REG_FILE;
+    rc = ext2_add_dir_entry(p->fs, &p->inode, s->ino, type, name);
+    if (!rc) rc = ext2_write_inode(p->fs, p->ino, &p->inode);
+    if (!rc) {
+        s->inode.i_links_count++;
+        rc = ext2_write_inode(s->fs, s->ino, &s->inode);
+    }
+    return rc;
+}
+
+static int ext2_dir_symlink(vfs_node_t *parent, const char *name, const char *target) {
+    ext2_node_info_t *p = parent->device_data;
+    EXT2_GUARD(p->fs);
+    size_t len = strlen(target);
+    if (!len || len >= p->fs->block_size) return EINVAL_ERR;
+    int rc = ext2_can_add(p, name);
+    if (rc) return rc;
+    process_t *proc = sched_get_current_process();
+    uint32_t ino;
+    rc = ext2_alloc_inode(p->fs, EXT2_S_IFLNK | 0777, proc->euid, proc->egid, &ino);
+    if (rc) return rc;
+    ext2_inode_t inode = {0};
+    rc = ext2_read_inode(p->fs, ino, &inode);
+    if (!rc && len < sizeof(inode.i_block)) {
+        memcpy(inode.i_block, target, len);
+    } else if (!rc) {
+        uint32_t disk;
+        rc = ext2_alloc_inode_block(p->fs, &inode, 0, &disk);
+        if (!rc) {
+            buffer_t *buf = bread(p->fs->dev, disk, p->fs->block_size);
+            if (!buf) rc = EIO_ERR;
+            else {
+                memcpy(buf->data, target, len);
+                buf->dirty = true;
+                brelse(buf);
+            }
+        }
+    }
+    inode.i_size = len;
+    if (!rc) rc = ext2_write_inode(p->fs, ino, &inode);
+    if (!rc) rc = ext2_add_dir_entry(p->fs, &p->inode, ino, EXT2_FT_SYMLINK, name);
+    if (rc) { ext2_drop_inode(p->fs, ino, &inode); return rc; }
+    return ext2_write_inode(p->fs, p->ino, &p->inode);
+}
+
+/* Retarget an existing record in place, even on a full volume. */
+static int ext2_replace_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *name,
+                              uint32_t ino, uint8_t type) {
+    uint32_t block, offset;
+    int rc = ext2_find_entry(fs, dir, name, NULL, NULL, &block, &offset, NULL);
+    if (rc) return rc;
+    buffer_t *buf = bread(fs->dev, block, fs->block_size);
+    if (!buf) return EIO_ERR;
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + offset);
+    entry->inode = ino;
+    entry->file_type = type;
+    buf->dirty = true;
+    brelse(buf);
+    return 0;
+}
+
+static int ext2_check_move(ext2_fs_t *fs, uint32_t ino, uint32_t dest) {
+    for (uint32_t n = 0; n < fs->sb.s_inodes_count; ++n) {
+        if (dest == ino) return EINVAL_ERR;
+        if (dest == EXT2_ROOT_INO) return 0;
+        ext2_inode_t parent;
+        int rc = ext2_read_inode(fs, dest, &parent);
+        if (!rc) rc = ext2_find_entry(fs, &parent, "..", &dest, NULL, NULL, NULL, NULL);
+        if (rc) return rc;
+    }
+    return EIO_ERR;
+}
+
+static int ext2_dir_rename(vfs_node_t *old_parent, const char *old_name,
+                           vfs_node_t *new_parent, const char *new_name) {
+    ext2_node_info_t *oldp = old_parent ? old_parent->device_data : NULL;
+    ext2_node_info_t *newp = new_parent ? new_parent->device_data : NULL;
+    if (!oldp || !newp || oldp->fs != newp->fs) return EINVAL_ERR;
+    ext2_fs_t *fs = oldp->fs;
+    EXT2_GUARD(fs);
+    if (fs->readonly) return EROFS_ERR;
+    uint32_t ino = 0; uint8_t type = 0;
+    int rc = ext2_find_entry(fs, &oldp->inode, old_name, &ino, &type, NULL, NULL, NULL);
+    if (rc) return rc;
+    ext2_inode_t source, target_inode;
+    if ((rc = ext2_read_inode(fs, ino, &source))) return rc;
+    bool directory = (source.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+    bool moving = directory && newp != oldp;
+    if (moving && (rc = ext2_check_move(fs, ino, newp->ino))) return rc;
+    uint32_t target = 0; uint8_t target_type = 0;
+    rc = ext2_find_entry(fs, &newp->inode, new_name, &target, &target_type, NULL, NULL, NULL);
+    if (!rc) {
+        if (target == ino) return 0;
+        if ((rc = ext2_read_inode(fs, target, &target_inode))) return rc;
+        bool target_dir = (target_inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+        if (directory != target_dir) return directory ? ENOTDIR_ERR : EISDIR_ERR;
+        if (directory && !ext2_dir_empty(fs, &target_inode)) return ENOTEMPTY_ERR;
+        rc = ext2_replace_entry(fs, &newp->inode, new_name, ino, type);
+    } else if (rc == ENOENT_ERR) {
+        rc = ext2_add_dir_entry(fs, &newp->inode, ino, type, new_name);
+    }
+    if (rc) return rc;
+    if (moving) rc = ext2_replace_entry(fs, &source, "..", newp->ino, EXT2_FT_DIR);
+    if (!rc) rc = ext2_remove_dir_entry(fs, &oldp->inode, old_name, NULL, NULL);
+    if (rc) {
+        if (moving) ext2_replace_entry(fs, &source, "..", oldp->ino, EXT2_FT_DIR);
+        if (target) ext2_replace_entry(fs, &newp->inode, new_name, target, target_type);
+        else ext2_remove_dir_entry(fs, &newp->inode, new_name, NULL, NULL);
+        return rc;
+    }
+    if (moving) {
+        oldp->inode.i_links_count--;
+        newp->inode.i_links_count++;
+    }
+    if (target && directory) newp->inode.i_links_count--;
+    rc = ext2_write_inode(fs, oldp->ino, &oldp->inode);
+    if (!rc && newp != oldp) rc = ext2_write_inode(fs, newp->ino, &newp->inode);
+    if (!rc && target) rc = ext2_remove_link(fs, target, &target_inode);
+    if (!rc && target && directory) rc = ext2_adjust_dir_count(fs, target, -1);
+    return rc;
+}
+
+static int ext2_chmod(vfs_node_t *node, mode_t mode) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info || info->fs->readonly) return EROFS_ERR;
+    EXT2_GUARD(info->fs);
+    if (info->fs->readonly) return EROFS_ERR;
     info->inode.i_mode = (info->inode.i_mode & ~07777) | (mode & 07777);
-    node->permissions = mode & 07777;
-    return ext2_write_inode(info->fs, info->ino, &info->inode);
+    int rc = ext2_write_inode(info->fs, info->ino, &info->inode);
+    if (!rc) node->permissions = mode & 07777;
+    return rc;
 }
 
 static int ext2_chown(vfs_node_t *node, uid_t uid, gid_t gid) {
-    ext2_node_info_t *info = (ext2_node_info_t *)node->device_data;
-    if (!info)
-        return -1;
-
-    if (uid != (uid_t)-1)
-        info->inode.i_uid = (uint16_t)uid;
-    if (gid != (gid_t)-1)
-        info->inode.i_gid = (uint16_t)gid;
-    node->uid = uid;
-    node->gid = gid;
-    return ext2_write_inode(info->fs, info->ino, &info->inode);
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info || info->fs->readonly) return EROFS_ERR;
+    EXT2_GUARD(info->fs);
+    if (info->fs->readonly) return EROFS_ERR;
+    if (uid != (uid_t)-1) info->inode.i_uid = (uint16_t)uid;
+    if (gid != (gid_t)-1) info->inode.i_gid = (uint16_t)gid;
+    int rc = ext2_write_inode(info->fs, info->ino, &info->inode);
+    if (!rc) { node->uid = info->inode.i_uid; node->gid = info->inode.i_gid; }
+    return rc;
 }
 
-vfs_node_t *ext2_mount(block_device_t *dev) {
-    if (!dev)
-        return NULL;
+static ssize_t ext2_readlink(vfs_node_t *node, char *buf, size_t size) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info || !buf || !size) return EINVAL_ERR;
+    EXT2_GUARD(info->fs);
+    size_t len = info->inode.i_size;
+    if (len > size) len = size;
+    if (!info->inode.i_blocks && info->inode.i_size <= sizeof(info->inode.i_block)) memcpy(buf, info->inode.i_block, len);
+    else return ext2_read_locked(info, 0, len, buf);
+    return (ssize_t)len;
+}
 
-    /* 1. Read Superblock at offset 1024 bytes (LBA 2) */
-    uint8_t sb_buf[1024];
-    if (dev->read_blocks(dev, 2, 2, sb_buf) != 0) {
-        return NULL;
-    }
+static int ext2_fsync(vfs_node_t *node) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info) return EINVAL_ERR;
+    EXT2_GUARD(info->fs);
+    int rc = ext2_reap(info->fs);
+    return rc ? rc : bflush(info->fs->dev);
+}
 
-    ext2_superblock_t *sb = (ext2_superblock_t *)sb_buf;
-    if (sb->s_magic != EXT2_MAGIC) {
-        return NULL; /* Not an ext2 filesystem */
-    }
+static int ext2_statfs(vfs_node_t *node, struct statfs *stats) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info || !stats) return EINVAL_ERR;
+    EXT2_GUARD(info->fs);
+    ext2_superblock_t *sb = &info->fs->sb;
+    memset(stats, 0, sizeof(*stats));
+    stats->f_type = EXT2_MAGIC;
+    stats->f_bsize = stats->f_frsize = info->fs->block_size;
+    stats->f_blocks = sb->s_blocks_count;
+    stats->f_bfree = sb->s_free_blocks_count;
+    stats->f_bavail = sb->s_free_blocks_count > sb->s_r_blocks_count
+        ? sb->s_free_blocks_count - sb->s_r_blocks_count : 0;
+    stats->f_files = sb->s_inodes_count;
+    stats->f_ffree = sb->s_free_inodes_count;
+    stats->f_namelen = EXT2_NAME_LEN;
+    stats->f_flags = info->fs->readonly ? VFS_MOUNT_RO : 0;
+    memcpy(stats->f_fsid, sb->s_uuid, sizeof(stats->f_fsid));
+    return 0;
+}
 
-    ext2_fs_t *fs = (ext2_fs_t *)kzalloc(sizeof(ext2_fs_t));
-    fs->dev = dev;
-    memcpy(&fs->sb, sb, sizeof(ext2_superblock_t));
+static int ext2_close(vfs_node_t *node) {
+    ext2_node_info_t *info = node->device_data;
+    __atomic_sub_fetch(&info->refs, 1, __ATOMIC_RELEASE);
+    return 0;
+}
 
-    fs->block_size = 1024 << sb->s_log_block_size;
-    fs->inode_size = (sb->s_rev_level >= 1) ? sb->s_inode_size : 128;
-    fs->group_count = (sb->s_blocks_count + sb->s_blocks_per_group - 1) / sb->s_blocks_per_group;
+static int ext2_retain(vfs_node_t *node) {
+    ext2_node_info_t *info = node->device_data;
+    __atomic_add_fetch(&info->refs, 1, __ATOMIC_RELAXED);
+    return 0;
+}
 
-    klog_info("ext2: Valid filesystem found on '%s'", dev->name);
-    klog_info("ext2: Block size: %lu bytes, Inodes: %u, Blocks: %u, Groups: %lu", fs->block_size, sb->s_inodes_count,
-              sb->s_blocks_count, fs->group_count);
-
-    /* 2. Read Block Group Descriptors */
-    size_t bg_table_size = fs->group_count * sizeof(ext2_group_desc_t);
-    fs->group_descs = (ext2_group_desc_t *)kmalloc(bg_table_size);
-
-    uint32_t bg_block = (fs->block_size == 1024) ? 2 : 1;
-    size_t bg_blocks_needed = (bg_table_size + fs->block_size - 1) / fs->block_size;
-
-    for (size_t i = 0; i < bg_blocks_needed; i++) {
-        buffer_t *buf = bread(dev, bg_block + i, fs->block_size);
-        if (!buf) {
-            kfree(fs->group_descs);
-            kfree(fs);
-            return NULL;
+static void ext2_destroy(ext2_fs_t *fs) {
+    for (size_t i = 0; i < EXT2_INODE_BUCKETS; i++) {
+        ext2_node_info_t *p = fs->nodes[i];
+        while (p) {
+            ext2_node_info_t *next = p->next;
+            kfree(p);
+            p = next;
         }
-        size_t copy_len = bg_table_size - i * fs->block_size;
-        if (copy_len > fs->block_size)
-            copy_len = fs->block_size;
-        memcpy((uint8_t *)fs->group_descs + i * fs->block_size, buf->data, copy_len);
+    }
+    kfree(fs->group_descs);
+    kfree(fs);
+}
+
+static int ext2_unmount(vfs_node_t *root) {
+    ext2_node_info_t *info = root ? root->device_data : NULL;
+    if (!info) return EINVAL_ERR;
+    ext2_fs_t *fs = info->fs;
+    block_device_t *dev = fs->dev;
+    int rc = ext2_reap(fs);
+    if (rc || fs->orphans) return rc ? rc : -16;
+    rc = bflush(dev);
+    if (rc) return rc;
+    if (!fs->readonly) {
+        fs->sb.s_state = EXT2_VALID_FS;
+        rc = ext2_sync_super(fs);
+        if (!rc) rc = block_flush(dev);
+        if (rc) {
+            fs->sb.s_state = 0;
+            ext2_sync_super(fs);
+            return rc;
+        }
+    }
+    ext2_destroy(fs);
+    block_release_mount(dev);
+    return 0;
+}
+
+static int ext2_remount_readonly(vfs_node_t *root) {
+    ext2_node_info_t *info = root ? root->device_data : NULL;
+    if (!info) return EINVAL_ERR;
+    ext2_fs_t *fs = info->fs;
+    EXT2_GUARD(fs);
+    if (fs->readonly) return 0;
+    int rc = ext2_reap(fs);
+    if (rc || fs->orphans) return rc ? rc : -16;
+    rc = bflush(fs->dev);
+    if (rc) return rc;
+    fs->sb.s_state = EXT2_VALID_FS;
+    rc = ext2_sync_super(fs);
+    if (!rc) rc = block_flush(fs->dev);
+    if (rc) {
+        fs->sb.s_state = 0;
+        ext2_sync_super(fs);
+        return rc;
+    }
+    fs->readonly = true;
+    return 0;
+}
+
+static vfs_ops_t g_ext2_file_ops = {
+    .read = ext2_read, .write = ext2_write, .append = ext2_append, .truncate = ext2_truncate,
+    .chmod = ext2_chmod, .chown = ext2_chown, .close = ext2_close, .retain = ext2_retain,
+    .fsync = ext2_fsync, .statfs = ext2_statfs,
+};
+static vfs_ops_t g_ext2_dir_ops = {
+    .readdir = ext2_readdir, .finddir = ext2_finddir, .create = ext2_dir_create,
+    .mkdir = ext2_dir_mkdir, .unlink = ext2_dir_unlink, .rmdir = ext2_dir_rmdir,
+    .rename = ext2_dir_rename, .link = ext2_dir_link, .symlink = ext2_dir_symlink,
+    .chmod = ext2_chmod, .chown = ext2_chown, .close = ext2_close, .retain = ext2_retain,
+    .fsync = ext2_fsync, .statfs = ext2_statfs, .unmount = ext2_unmount,
+    .remount_readonly = ext2_remount_readonly,
+};
+static vfs_ops_t g_ext2_symlink_ops = {
+    .readlink = ext2_readlink, .close = ext2_close, .retain = ext2_retain, .fsync = ext2_fsync,
+};
+
+static bool ext2_has_super(uint32_t group, bool sparse) {
+    if (!sparse || group <= 1) return true;
+    for (uint32_t base = 3; base <= 7; base += 2) {
+        uint32_t n = group;
+        while (n % base == 0) n /= base;
+        if (n == 1) return true;
+    }
+    return false;
+}
+
+static bool ext2_valid_groups(ext2_fs_t *fs) {
+    size_t table_len = DIV_ROUND_UP(fs->sb.s_inodes_per_group * fs->inode_size, fs->block_size);
+    uint32_t reserved = 1 + DIV_ROUND_UP(fs->group_count * sizeof(ext2_group_desc_t), fs->block_size);
+    uint64_t free_blocks = 0, free_inodes = 0;
+    for (uint32_t i = 0; i < fs->group_count; ++i) {
+        uint32_t first = ext2_group_first(fs, i), end = first + ext2_group_blocks(fs, i);
+        uint32_t data = first + (ext2_has_super(i, fs->sb.s_feature_ro_compat & 1) ? reserved : 0);
+        ext2_group_desc_t *gd = &fs->group_descs[i];
+        uint32_t blocks = gd->bg_block_bitmap, inodes = gd->bg_inode_bitmap, table = gd->bg_inode_table;
+        if (blocks < data || blocks >= end || inodes < data || inodes >= end || blocks == inodes ||
+            table < data || table + table_len > end ||
+            (blocks >= table && blocks < table + table_len) ||
+            (inodes >= table && inodes < table + table_len)) return false;
+        if (fs->readonly) continue;
+        buffer_t *buf = bread(fs->dev, blocks, fs->block_size);
+        if (!buf) return false;
+        uint32_t count = 0;
+        for (uint32_t b = first; b < end; ++b) {
+            uint32_t bit = b - first;
+            if (buf->data[bit / 8] & (1U << (bit % 8))) continue;
+            if (b < data || b == blocks || b == inodes || (b >= table && b < table + table_len)) {
+                brelse(buf);
+                return false;
+            }
+            count++;
+        }
+        brelse(buf);
+        if (count != gd->bg_free_blocks_count) return false;
+        free_blocks += count;
+        buf = bread(fs->dev, inodes, fs->block_size);
+        if (!buf) return false;
+        count = 0;
+        for (uint32_t bit = 0; bit < fs->sb.s_inodes_per_group; ++bit) {
+            if (buf->data[bit / 8] & (1U << (bit % 8))) continue;
+            if (!i && bit + 1 < fs->sb.s_first_ino) { brelse(buf); return false; }
+            count++;
+        }
+        brelse(buf);
+        if (count != gd->bg_free_inodes_count) return false;
+        free_inodes += count;
+    }
+    return fs->readonly || (free_blocks == fs->sb.s_free_blocks_count && free_inodes == fs->sb.s_free_inodes_count);
+}
+
+int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
+    if (out_root) *out_root = NULL;
+    if (!dev || !out_root) return EINVAL_ERR;
+    uint8_t raw[1024];
+    if (block_read_bytes(dev, 1024, sizeof(raw), raw) != (ssize_t)sizeof(raw)) return EIO_ERR;
+    ext2_superblock_t *sb = (ext2_superblock_t *)raw;
+    if (sb->s_magic != EXT2_MAGIC) return -19;
+    if (sb->s_log_block_size > 2 || !sb->s_blocks_per_group || !sb->s_inodes_per_group ||
+        sb->s_blocks_count <= sb->s_first_data_block || sb->s_inodes_count < EXT2_ROOT_INO ||
+        sb->s_first_data_block != (sb->s_log_block_size == 0) ||
+        (sb->s_feature_incompat & ~2U)) return EINVAL_ERR;
+    if (!readonly && (sb->s_state != EXT2_VALID_FS || sb->s_last_orphan || sb->s_feature_compat ||
+                      sb->s_feature_incompat != 2 || (sb->s_feature_ro_compat & ~3U) ||
+                      sb->s_rev_level != 1 || sb->s_first_ino < 11 || sb->s_first_ino > sb->s_inodes_per_group)) {
+        klog_warn("ext2: %s is unclean or uses unsupported features, refusing writable mount", dev->name);
+        return EROFS_ERR;
+    }
+    ext2_fs_t *fs = kzalloc(sizeof(*fs));
+    if (!fs) return -12;
+    fs->dev = dev;
+    fs->sb = *sb;
+    fs->block_size = 1024UL << sb->s_log_block_size;
+    fs->inode_size = sb->s_rev_level ? sb->s_inode_size : 128;
+    fs->group_count = DIV_ROUND_UP((size_t)sb->s_blocks_count - sb->s_first_data_block,
+                                   sb->s_blocks_per_group);
+    fs->readonly = readonly;
+    wait_queue_init(&fs->available);
+    if (fs->block_size < dev->sector_size || fs->block_size > BCACHE_MAX_BLOCK_SIZE ||
+        fs->inode_size < sizeof(ext2_inode_t) || fs->block_size % fs->inode_size ||
+        sb->s_blocks_per_group > fs->block_size * 8 || sb->s_inodes_per_group > fs->block_size * 8 ||
+        fs->group_count * sb->s_inodes_per_group != sb->s_inodes_count ||
+        !fs->group_count || fs->group_count > 1024 ||
+        sb->s_blocks_count > dev->sector_count * dev->sector_size / fs->block_size) {
+        kfree(fs); return EINVAL_ERR;
+    }
+    size_t table_size = fs->group_count * sizeof(ext2_group_desc_t);
+    fs->group_descs = kmalloc(table_size);
+    if (!fs->group_descs) { kfree(fs); return -12; }
+    uint32_t first_desc = fs->block_size == 1024 ? 2 : 1;
+    size_t desc_blocks = DIV_ROUND_UP(table_size, fs->block_size);
+    for (size_t i = 0; i < desc_blocks; ++i) {
+        buffer_t *buf = bread(dev, first_desc + i, fs->block_size);
+        if (!buf) { kfree(fs->group_descs); kfree(fs); return EIO_ERR; }
+        size_t n = MIN(fs->block_size, table_size - i * fs->block_size);
+        memcpy((uint8_t *)fs->group_descs + i * fs->block_size, buf->data, n);
         brelse(buf);
     }
-
-    /* 3. Setup File Operations */
-    g_ext2_file_ops.read = ext2_read;
-    g_ext2_file_ops.write = NULL;
-    g_ext2_file_ops.open = NULL;
-    g_ext2_file_ops.close = NULL;
-    g_ext2_file_ops.readdir = NULL;
-    g_ext2_file_ops.finddir = NULL;
-    g_ext2_file_ops.chmod = ext2_chmod;
-    g_ext2_file_ops.chown = ext2_chown;
-
-    g_ext2_dir_ops.read = NULL;
-    g_ext2_dir_ops.write = NULL;
-    g_ext2_dir_ops.open = NULL;
-    g_ext2_dir_ops.close = NULL;
-    g_ext2_dir_ops.readdir = ext2_readdir;
-    g_ext2_dir_ops.finddir = ext2_finddir;
-    g_ext2_dir_ops.chmod = ext2_chmod;
-    g_ext2_dir_ops.chown = ext2_chown;
-
-    /* 4. Create Root VFS Node (Root Inode is always 2) */
-    vfs_node_t *root_vfs = ext2_create_vfs_node(fs, EXT2_ROOT_INO, "ext2_root");
-    if (!root_vfs) {
-        kfree(fs->group_descs);
-        kfree(fs);
-        return NULL;
+    if (!ext2_valid_groups(fs)) { kfree(fs->group_descs); kfree(fs); return EINVAL_ERR; }
+    vfs_node_t *root = ext2_get_node(fs, EXT2_ROOT_INO);
+    if (!root || root->flags != VFS_TYPE_DIRECTORY) { ext2_destroy(fs); return EIO_ERR; }
+    if (!readonly) {
+        fs->sb.s_state = 0;
+        fs->sb.s_mnt_count++;
+        int rc = ext2_sync_super(fs);
+        if (!rc) rc = block_flush(dev);
+        if (rc) { ext2_destroy(fs); return rc; }
     }
-
-    return root_vfs;
+    *out_root = root;
+    klog_info("ext2: %s, %u blocks of %lu bytes, %lu groups", dev->name,
+              sb->s_blocks_count, fs->block_size, fs->group_count);
+    return 0;
 }

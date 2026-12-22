@@ -298,12 +298,14 @@ USER_TEST_PROGS := \
     $(ROOTFS_DIR)/usr/tbin/glxgears \
     $(ROOTFS_DIR)/usr/tbin/epolltest \
     $(ROOTFS_DIR)/usr/tbin/eventfdtest \
+    $(ROOTFS_DIR)/usr/tbin/eventpollcheck \
     $(ROOTFS_DIR)/usr/tbin/inotifytest \
     $(ROOTFS_DIR)/usr/tbin/timerfdtest \
     $(ROOTFS_DIR)/usr/tbin/signalfdtest \
     $(ROOTFS_DIR)/usr/tbin/compattest \
     $(ROOTFS_DIR)/usr/tbin/sysfstest \
     $(ROOTFS_DIR)/usr/tbin/corecheck \
+    $(ROOTFS_DIR)/usr/tbin/processcheck \
     $(ROOTFS_DIR)/usr/tbin/hello \
     $(ROOTFS_DIR)/usr/tbin/szpontui_demo
 

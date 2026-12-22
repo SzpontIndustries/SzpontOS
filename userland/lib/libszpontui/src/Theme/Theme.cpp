@@ -1,4 +1,5 @@
 #include <SzpontUI/Theme/Theme.hpp>
+#include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Theme/SzpontTheme.hpp>
 #include <SzpontUI/Theme/TerminalAppearance.h>
 #include <algorithm>
@@ -479,6 +480,7 @@ bool ThemeManager::save_appearance(const Appearance &appearance, std::string &er
         }
         if (ok) ok = rename(temp.c_str(), target.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
+        else ok = sync_parent_directory(target);
     }
     close(lock);
     if (!ok) {
@@ -537,6 +539,7 @@ bool ThemeManager::save_terminal_profile(const TerminalProfile &profile, std::st
         }
         if (ok) ok = rename(temp.c_str(), target.c_str()) == 0;
         if (!ok) unlink(temp.c_str());
+        else ok = sync_parent_directory(target);
     }
     close(lock);
     if (!ok) {

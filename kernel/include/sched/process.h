@@ -35,7 +35,8 @@ struct rlimit_k {
 };
 typedef struct rlimit_k rlimit_k_t;
 
-typedef enum { PROCESS_ACTIVE = 0, PROCESS_ZOMBIE = 1, PROCESS_DEAD = 2 } process_status_t;
+/* EXITING is not waitable: its owner still uses the thread list and resources. */
+typedef enum { PROCESS_ACTIVE = 0, PROCESS_ZOMBIE = 1, PROCESS_DEAD = 2, PROCESS_EXITING = 3 } process_status_t;
 
 typedef struct process {
     pid_t pid;
@@ -63,6 +64,8 @@ typedef struct process {
     file_descriptor_t *fds[MAX_FD];
     bool fd_cloexec[MAX_FD];
     char cwd[256];
+    struct vfs_mount *cwd_mount;
+    struct vfs_mapping *file_mappings;
     mode_t umask;
     bool no_new_privs; /* PR_SET_NO_NEW_PRIVS: sticky, inherited by fork() and kept across execve() */
     bool dumpable;     /* PR_SET_DUMPABLE / PR_GET_DUMPABLE (suid_dumpable) */
@@ -155,5 +158,6 @@ int process_sigaction(int sig, const struct sigaction *act, struct sigaction *ol
 int process_sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
 int process_sigpending(sigset_t *set);
 void process_close_all_fds(process_t *proc);
+bool process_boot_isolated(process_t *proc);
 
 #endif /* SZPONTOS_SCHED_PROCESS_H */

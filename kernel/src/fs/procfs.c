@@ -18,6 +18,7 @@
 #include <drivers/usb.h>
 #include <arch/x86_64/pit.h>
 #include <kernel/smp.h>
+#include <kernel/boot.h>
 
 #define PROCFS_TYPE_ROOT 0
 #define PROCFS_TYPE_PID_DIR 1
@@ -224,31 +225,26 @@ static size_t procfs_gen_mounts(char *buf, size_t max_len) {
     size_t pos = 0;
 
     for (size_t i = 0; i < count && pos < max_len; i++) {
-        const char *fs_type = "rootfs";
-        const char *dev_name = mounts[i].name;
-
-        if (strcmp(mounts[i].path, "/dev") == 0)
-            fs_type = "devfs";
-        else if (strcmp(mounts[i].path, "/proc") == 0)
-            fs_type = "procfs";
-        else if (strcmp(mounts[i].path, "/mnt") == 0)
-            fs_type = "ext2";
-
-        pos += ksnprintf(buf + pos, max_len - pos, "%s %s %s rw,relatime 0 0\n", dev_name, mounts[i].path, fs_type);
+        int n = ksnprintf(buf + pos, max_len - pos, "%s %s %s %s 0 0\n", mounts[i].name, mounts[i].path,
+                          mounts[i].type, (mounts[i].flags & VFS_MOUNT_RO) ? "ro" : "rw");
+        if (n <= 0 || (size_t)n >= max_len - pos) break;
+        pos += (size_t)n;
     }
     return pos;
 }
 
 static size_t procfs_gen_filesystems(char *buf, size_t max_len) {
     return ksnprintf(buf, max_len,
-                     "nodev\trootfs\n"
+                     "nodev\tramfs\n"
+                     "nodev\ttmpfs\n"
+                     "nodev\tsysfs\n"
                      "nodev\tdevfs\n"
                      "nodev\tprocfs\n"
                      "\text2\n");
 }
 
 static size_t procfs_gen_cmdline(char *buf, size_t max_len) {
-    return ksnprintf(buf, max_len, "BOOT_IMAGE=/boot/szpontos-kernel console=tty0 root=/dev/ram0\n");
+    return ksnprintf(buf, max_len, "%s\n", boot_cmdline());
 }
 
 static size_t procfs_gen_devices(char *buf, size_t max_len) {

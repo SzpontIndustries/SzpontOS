@@ -28,9 +28,19 @@ static ssize_t signalfd_vfs_read(vfs_node_t *node, off_t offset, size_t size, vo
 
     struct signalfd_siginfo sinfo;
     memset(&sinfo, 0, sizeof(struct signalfd_siginfo));
+    bool nonblock = (ctx->flags & SFD_NONBLOCK) != 0;
+    for (int i = 0; i < MAX_FD; ++i) {
+        if (proc->fds[i] && proc->fds[i]->node == node) {
+            nonblock = (proc->fds[i]->flags & SFD_NONBLOCK) != 0;
+            break;
+        }
+    }
 
     while (1) {
-        spinlock_acquire(&ctx->lock);
+        wait_node_t waiter;
+        if (!nonblock) wait_queue_prepare(&ctx->wq, &waiter, NULL);
+        uint64_t irq_flags;
+        spinlock_acquire_irqsave(&ctx->lock, &irq_flags);
         sigset_t match = proc->pending_signals & ctx->sigmask;
         if (match != 0) {
             /* Find lowest matching pending signal */
@@ -43,29 +53,22 @@ static ssize_t signalfd_vfs_read(vfs_node_t *node, off_t offset, size_t size, vo
             }
 
             if (sig > 0) {
-                proc->pending_signals &= ~(1U << sig);
                 sinfo.ssi_signo = (uint32_t)sig;
                 sinfo.ssi_pid = (uint32_t)proc->pid;
                 sinfo.ssi_uid = (uint32_t)proc->uid;
-                spinlock_release(&ctx->lock);
-                break;
+                bool copied = copy_to_user((uintptr_t)buffer, &sinfo, sizeof(sinfo));
+                if (copied) __atomic_fetch_and(&proc->pending_signals, ~(1U << sig), __ATOMIC_ACQ_REL);
+                spinlock_release_irqrestore(&ctx->lock, irq_flags);
+                if (!nonblock) wait_queue_cancel(&ctx->wq, &waiter);
+                if (!copied) return -14;
+                return sizeof(sinfo);
             }
         }
 
         /* Check nonblock */
-        if (ctx->flags & SFD_NONBLOCK) {
-            spinlock_release(&ctx->lock);
+        spinlock_release_irqrestore(&ctx->lock, irq_flags);
+        if (nonblock) {
             return -11; /* -EAGAIN */
-        }
-
-        for (int i = 0; i < MAX_FD; i++) {
-            if (proc->fds[i] && proc->fds[i]->node == node) {
-                if (proc->fds[i]->flags & 0x0800 /* O_NONBLOCK */) {
-                    spinlock_release(&ctx->lock);
-                    return -11; /* -EAGAIN */
-                }
-                break;
-            }
         }
 
         /* Check if unblocked signals are pending to break wait */
@@ -77,57 +80,42 @@ static ssize_t signalfd_vfs_read(vfs_node_t *node, off_t offset, size_t size, vo
             sfd_mask = sfd_self->blocked_signals;
         }
         if (sfd_pend & ~sfd_mask) {
-            spinlock_release(&ctx->lock);
+            wait_queue_cancel(&ctx->wq, &waiter);
             return -4; /* -EINTR */
         }
 
-        spinlock_release(&ctx->lock);
-        wait_queue_wait(&ctx->wq);
+        wait_queue_commit_timeout(&ctx->wq, &waiter, 0, false);
     }
-
-    if (!copy_to_user((uintptr_t)buffer, &sinfo, sizeof(struct signalfd_siginfo))) {
-        if ((uintptr_t)buffer > USER_ADDR_MAX) {
-            memcpy(buffer, &sinfo, sizeof(struct signalfd_siginfo));
-        } else {
-            return -14; /* -EFAULT */
-        }
-    }
-
-    return sizeof(struct signalfd_siginfo);
 }
 
 static int signalfd_vfs_close(vfs_node_t *node) {
     if (!node || !node->device_data)
         return 0;
     signalfd_ctx_t *ctx = (signalfd_ctx_t *)node->device_data;
+    vfs_poll_wake(node);
     kfree(ctx);
-    node->device_data = NULL;
+    kfree(node);
     return 0;
 }
 
-static void signalfd_ops_init(void) {
-    static bool init = false;
-    if (!init) {
-        memset(&g_signalfd_ops, 0, sizeof(vfs_ops_t));
-        g_signalfd_ops.read = signalfd_vfs_read;
-        g_signalfd_ops.close = signalfd_vfs_close;
-        init = true;
-    }
-}
-
-bool signalfd_has_pollin(vfs_node_t *node) {
-    if (!node || !node->device_data)
-        return false;
+static short signalfd_vfs_poll(file_descriptor_t *file, short events) {
     process_t *proc = sched_get_current_process();
     if (!proc)
-        return false;
+        return 0;
 
-    signalfd_ctx_t *ctx = (signalfd_ctx_t *)node->device_data;
-    spinlock_acquire(&ctx->lock);
-    bool ready = ((proc->pending_signals & ctx->sigmask) != 0);
-    spinlock_release(&ctx->lock);
+    signalfd_ctx_t *ctx = file->node->device_data;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&ctx->lock, &flags);
+    short ready = (proc->pending_signals & ctx->sigmask) ? events & (POLLIN | POLLRDNORM) : 0;
+    spinlock_release_irqrestore(&ctx->lock, flags);
     return ready;
 }
+
+static vfs_ops_t g_signalfd_ops = {
+    .read = signalfd_vfs_read,
+    .close = signalfd_vfs_close,
+    .poll = signalfd_vfs_poll,
+};
 
 void signalfd_notify(void *proc_ptr, int sig) {
     process_t *proc = (process_t *)proc_ptr;
@@ -139,6 +127,7 @@ void signalfd_notify(void *proc_ptr, int sig) {
             signalfd_ctx_t *ctx = (signalfd_ctx_t *)proc->fds[i]->node->device_data;
             if (ctx && (ctx->sigmask & (1U << sig))) {
                 wait_queue_wake_all(&ctx->wq);
+                vfs_poll_notify(proc->fds[i]->node, POLLIN | POLLRDNORM);
             }
         }
     }
@@ -155,19 +144,12 @@ int64_t sys_signalfd4(int fd, const sigset_t *mask, size_t sizemask, int flags) 
         return -14; /* -EFAULT */
 
     sigset_t k_mask = 0;
-    if (!copy_from_user(&k_mask, (uintptr_t)mask, sizeof(sigset_t))) {
-        if ((uintptr_t)mask > USER_ADDR_MAX) {
-            memcpy(&k_mask, mask, sizeof(sigset_t));
-        } else {
-            return -14; /* -EFAULT */
-        }
-    }
+    if (!copy_from_user(&k_mask, (uintptr_t)mask, sizeof(k_mask))) return -14;
+    k_mask &= ~((1U << SIGKILL) | (1U << SIGSTOP));
 
     process_t *proc = sched_get_current_process();
     if (!proc)
         return -1;
-
-    signalfd_ops_init();
 
     if (fd >= 0) {
         /* Modify existing signalfd descriptor */
@@ -178,17 +160,19 @@ int64_t sys_signalfd4(int fd, const sigset_t *mask, size_t sizemask, int flags) 
             return -22; /* -EINVAL */
 
         signalfd_ctx_t *ctx = (signalfd_ctx_t *)node->device_data;
-        spinlock_acquire(&ctx->lock);
+        uint64_t irq_flags;
+        spinlock_acquire_irqsave(&ctx->lock, &irq_flags);
         ctx->sigmask = k_mask;
         if (flags & SFD_NONBLOCK) {
             ctx->flags |= SFD_NONBLOCK;
             proc->fds[fd]->flags |= 0x0800; /* O_NONBLOCK */
         }
-        spinlock_release(&ctx->lock);
+        spinlock_release_irqrestore(&ctx->lock, irq_flags);
 
         if (proc->pending_signals & k_mask) {
             wait_queue_wake_all(&ctx->wq);
         }
+        if (proc->pending_signals & k_mask) vfs_poll_notify(node, POLLIN | POLLRDNORM);
         return fd;
     }
 

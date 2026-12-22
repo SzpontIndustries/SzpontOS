@@ -32,6 +32,21 @@ limine: limine-bin/limine-bios.sys limine-bin/limine
 # ==============================================================================
 SKELETON_FILES := $(shell find $(ROOTFS_SKELETON_DIR) -type f 2>/dev/null)
 ARTWORK_FILES := $(wildcard $(ROOT_DIR)/artwork/*)
+ifeq ($(PROFILE),cli)
+CLI_BINS := cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname
+CLI_TESTS := blockcheck compattest corecheck epolltest eventfdtest eventpollcheck ext2writecheck homecheck inotifytest kqueuetest processcheck ptytest sharedcheck shmtest signalfdtest sysfstest threadtest timerfdtest tmpfstest unixtest
+CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(ROOTFS_DIR)/usr/bin/free $(ROOTFS_DIR)/usr/bin/killall \
+               $(ROOTFS_DIR)/usr/bin/szpontinstall $(addprefix $(ROOTFS_DIR)/usr/tbin/,$(CLI_TESTS))
+.PHONY: cli-rootfs
+cli-rootfs:
+	@$(MAKE) -j$(JOBS) -C libc sysroot
+	@$(MAKE) -C userland sh init
+	@$(MAKE) -j$(JOBS) -C userland/bin $(CLI_TARGETS)
+	@awk '$$1 != "console"' $(ROOTFS_SKELETON_DIR)/etc/ttys > $(ROOTFS_DIR)/etc/ttys
+
+$(BUILD_DIR)/initramfs.tar: cli-rootfs
+	@python3 scripts/make_initramfs.py $(ROOTFS_DIR) $@ --cli $(CLI_TESTS)
+else
 $(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAMP) $(KERNEL_ELF) $(SKELETON_FILES) $(ARTWORK_FILES) $(ROOT_DIR)/mk/iso.mk $(ROOT_DIR)/scripts/verify_rootfs.py $(ROOT_DIR)/scripts/make_initramfs.py | build $(ROOTFS_DIR)
 	@mkdir -p $(BUILD_DIR)
 	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/sbin $(ROOTFS_DIR)/lib \
@@ -79,16 +94,17 @@ $(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAM
 	@rm -f $(ROOTFS_DIR)/lib/*.a $(ROOTFS_DIR)/usr/lib/*.a
 	@./scripts/verify_rootfs.py $(ROOTFS_DIR) $(notdir $(USER_TEST_PROGS))
 	@./scripts/make_initramfs.py $(ROOTFS_DIR) $(BUILD_DIR)/initramfs.tar
+endif
 
 initramfs: $(BUILD_DIR)/initramfs.tar
 
 # ==============================================================================
 # Generate ext2 Disk Image
 # ==============================================================================
-$(DISK_IMAGE): scripts/make_ext2_disk.py
+$(DISK_IMAGE): scripts/make_ext2_disk.py $(SKELETON_FILES)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [EXT2] Generowanie obrazu dysku ext2 $(DISK_IMAGE)..."
-	@python3 scripts/make_ext2_disk.py $(DISK_IMAGE)
+	@python3 scripts/make_ext2_disk.py --replace-template $(DISK_IMAGE)
 
 disk: $(DISK_IMAGE)
 
@@ -98,7 +114,10 @@ disk: $(DISK_IMAGE)
 # `make -j` cannot run xorriso/limine packaging concurrently with rootfs
 # population. `iso` is a convenience alias only.
 # ==============================================================================
-$(ISO_IMAGE): $(KERNEL_ELF) $(BUILD_DIR)/initramfs.tar limine-bin/limine-bios.sys limine-bin/limine $(DISK_IMAGE) | build
+ifneq ($(PROFILE),cli)
+$(ISO_IMAGE): | build
+endif
+$(ISO_IMAGE): $(KERNEL_ELF) $(BUILD_DIR)/initramfs.tar limine.conf limine-bin/limine-bios.sys limine-bin/limine
 	@echo "  [ISO] Tworzenie obrazu rozruchowego $(ISO_IMAGE)..."
 	@rm -rf $(ISO_DIR)
 	@mkdir -p $(ISO_DIR)/boot $(ISO_DIR)/boot/limine $(ISO_DIR)/EFI/BOOT
@@ -119,3 +138,16 @@ $(ISO_IMAGE): $(KERNEL_ELF) $(BUILD_DIR)/initramfs.tar limine-bin/limine-bios.sy
 	@echo "  [OK]  Obraz ISO gotowy: $(ISO_IMAGE)"
 
 iso: $(ISO_IMAGE)
+
+# UEFI installation images are created once. Rebuild under a new IMAGE path
+# when testing a changed rootfs; never replace an image that may contain data.
+SYSTEM_IMAGE ?= $(BUILD_DIR)/$(OS_NAME)-uefi.img
+SYSTEM_ROOT_MIB ?= 8192
+SYSTEM_ESP_MIB ?= 512
+SYSTEM_HOME_MIB ?= 0
+.PHONY: system-image
+system-image: $(KERNEL_ELF) $(BUILD_DIR)/initramfs.tar limine
+	@python3 scripts/make_system_disk.py "$(SYSTEM_IMAGE)" --rootfs "$(ROOTFS_DIR)" \
+		--kernel "$(KERNEL_ELF)" --limine "$(ROOT_DIR)/limine-bin" \
+		--profile $(if $(filter cli,$(PROFILE)),cli,desktop) \
+		--root-mib $(SYSTEM_ROOT_MIB) --esp-mib $(SYSTEM_ESP_MIB) --home-mib $(SYSTEM_HOME_MIB)

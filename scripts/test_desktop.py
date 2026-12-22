@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+from make_ext2_disk import make_ext2_image, tool
+
 ROOT = Path(__file__).resolve().parents[1]
 LOGIN_READY = r"\[szpontlogin\] Display Manager ready\."
 DESKTOP_READY = r"\[szpontdesktop\] Szpont Experience Desktop Environment ready\."
@@ -43,7 +45,7 @@ class Guest:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             log = self.log()
-            if "KERNEL CPU EXCEPTION" in log or self.process.poll() is not None:
+            if "KERNEL CPU EXCEPTION" in log or "USER CPU EXCEPTION" in log or self.process.poll() is not None:
                 raise RuntimeError(log[-4500:])
             if match := re.search(pattern, log[after:], re.MULTILINE):
                 return after + match.end()
@@ -248,15 +250,30 @@ def check_applications(guest):
     print("PASS  calculator result, cross-application clipboard and window snapping")
 
 
-def run(args, iso, qmp_path):
-    log = args.output / "serial.log"
+def check_restored(guest, scale_200):
+    guest.login()
+    restored = guest.capture("after-reboot")
+    assert brightness(restored, .45, .12) > 400, "Light theme was not loaded after reboot"
+    start = len(guest.log())
+    guest.serial("cat /home/szpont/.config/szpontos/appearance.conf")
+    guest.wait(r"^theme=light\nscale=" + ("200" if scale_200 else "100") + "$", start, timeout=20)
+    start = len(guest.log())
+    guest.serial("cat /home/szpont/desktop-check.txt")
+    guest.wait(r"^draft\ndraft\n24$", start, timeout=20)
+    print("PASS  theme and editor document restored after reboot")
+
+
+def run(args, iso, qmp_path, disk=None, verify=False):
+    log = args.output / ("serial-reboot.log" if verify else "serial.log")
     video = ["-vga", "std", "-global", "VGA.vgamem_mb=64"] if args.gpu == "vga" else [
         "-vga", "virtio", "-global", f"virtio-vga.xres={args.size[0]}",
         "-global", f"virtio-vga.yres={args.size[1]}",
     ]
     command = ["qemu-system-x86_64", "-M", "q35,i8042=on", "-cpu", "max", "-smp", "2", "-m", "1024",
-               *video, "-display", "none", "-cdrom", str(iso), "-serial", "stdio", "-monitor", "none",
+               *video, "-display", "none", "-boot", "d", "-cdrom", str(iso), "-serial", "stdio", "-monitor", "none",
                "-nic", "none", "-no-reboot", "-qmp", f"unix:{qmp_path},server=on,wait=off"]
+    if disk:
+        command.extend(["-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=ide,index=0,file.locking=on"])
     with log.open("wb") as file:
         process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=file, stderr=subprocess.STDOUT)
         try:
@@ -278,12 +295,23 @@ def run(args, iso, qmp_path):
                     else:
                         guest.wait(LOGIN_READY)
                     time.sleep(0.8)
-                    check_appearance(guest, args.size, args.scale_200)
-                    if not args.quick:
-                        check_applications(guest)
+                    if disk and "VFS: Mounted /dev/sda (ext2) at '/home'" not in guest.log():
+                        raise RuntimeError("No persistent /home before login")
+                    if verify:
+                        check_restored(guest, args.scale_200)
+                    else:
+                        check_appearance(guest, args.size, args.scale_200)
+                        if not args.quick:
+                            check_applications(guest)
                     start = len(guest.log())
                     guest.key("alt", "q")
                     guest.wait(r"\[szpontlogin\] Returned to sign-in", start, timeout=25)
+                    if disk:
+                        # Shut down while only the serial shell is reading COM1.
+                        guest.serial("poweroff" if verify else "reboot")
+                        if process.wait(timeout=25) or "VFS: Unmounted '/home'" not in guest.log()[start:]:
+                            raise RuntimeError(guest.log()[-1800:])
+                        return
                     guest.login()
                     second_session = guest.capture("second-session")
                     assert brightness(second_session, .45, .12) > 400, "Profile theme did not survive logout"
@@ -361,7 +389,10 @@ def main():
     parser.add_argument("--scale-200", action="store_true", help="Exercise 200%% UI scale at 2560×1440")
     parser.add_argument("--force-software", action="store_true")
     parser.add_argument("--quick", action="store_true", help="Exercise logins and appearance only")
+    parser.add_argument("--persistence", action="store_true", help="Save and verify a profile over two boots of one Ext2 image")
     args = parser.parse_args()
+    if args.persistence and args.quick:
+        parser.error("--persistence requires the editor test, omit --quick")
     args.size = (800, 600) if args.small else (2560, 1440)
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=True)
@@ -371,7 +402,14 @@ def main():
             fixture_iso(temporary, args.size, args.force_software)
             if args.small or args.force_software else args.iso.resolve()
         )
-        run(args, iso, temporary / "qmp")
+        if args.persistence:
+            disk = temporary / "home.img"
+            make_ext2_image(disk, 48, 4096)
+            for verify in (False, True):
+                run(args, iso, temporary / f"qmp-{int(verify)}", disk, verify)
+                subprocess.run([tool("e2fsck"), "-fn", disk], check=True)
+        else:
+            run(args, iso, temporary / "qmp")
 
 
 if __name__ == "__main__":

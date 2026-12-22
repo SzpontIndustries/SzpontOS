@@ -11,6 +11,34 @@ Fails fast with exit code 1 if any critical component is missing.
 import sys
 import os
 import stat
+from pathlib import Path, PurePosixPath
+
+
+def target_path(root, name):
+    """Resolve guest symlinks inside root, including absolute guest paths."""
+    pending = list(PurePosixPath(name).parts)
+    resolved = []
+    links = 0
+    while pending:
+        part = pending.pop(0)
+        if part in ("/", ".", ""):
+            continue
+        if part == "..":
+            if resolved:
+                resolved.pop()
+            continue
+        path = root.joinpath(*resolved, part)
+        if path.is_symlink():
+            links += 1
+            if links > 40:
+                raise RuntimeError(f"Symlink loop: /{name}")
+            link = os.readlink(path)
+            if link.startswith("/"):
+                resolved = []
+            pending = list(PurePosixPath(link).parts) + pending
+        else:
+            resolved.append(part)
+    return root.joinpath(*resolved)
 
 REQUIRED_DIRS = [
     "bin",
@@ -69,11 +97,14 @@ REQUIRED_BINARIES = [
     "bin/chmod",
     "bin/kill",
     "usr/bin/killall",
+    "usr/bin/szpontinstall",
     "usr/bin/sudo",
     "usr/bin/id",
     "usr/bin/whoami",
     "bin/dmesg",
     "bin/sync",
+    "bin/mount",
+    "bin/umount",
     "usr/bin/xkbcomp",
     "usr/bin/Xorg",
     "usr/tbin/mathtest",
@@ -129,31 +160,47 @@ DESKTOP_ASSETS = [
 ]
 
 
-def verify_rootfs(rootfs_dir, test_names=()):
+def verify_rootfs(rootfs_dir, test_names=(), cli=False):
     print(f"[*] Weryfikacja integralności rootfs: {rootfs_dir}...")
     errors = []
+    def guest_path(name):
+        try:
+            return target_path(Path(rootfs_dir), name)
+        except RuntimeError as exc:
+            errors.append(str(exc))
+            return Path(rootfs_dir) / ".invalid-symlink"
 
     if not os.path.isdir(rootfs_dir):
         print(f"[!] BŁĄD: Katalog rootfs '{rootfs_dir}' nie istnieje!")
         return 1
 
-    for asset in DESKTOP_ASSETS:
-        path = os.path.join(rootfs_dir, asset)
+    directories, binaries = REQUIRED_DIRS, REQUIRED_BINARIES
+    libraries, configs = REQUIRED_LIBRARIES, REQUIRED_CONFIGS
+    if cli:
+        directories = ["bin", "dev", "etc/rc.d", "home", "home/szpont", "lib", "mnt", "proc", "sys", "tmp", "usr/tbin"]
+        binaries = ["bin/" + name for name in ("init", "sh", "cat", "chmod", "df", "hostname", "ls",
+                                               "mkdir", "mount", "umount", "poweroff", "reboot", "sync", "uname")]
+        binaries.append("usr/bin/szpontinstall")
+        libraries = ["lib/libc.so", "lib/libm.so"]
+        configs = ["etc/ttys", "etc/rc", "etc/rc.conf", "etc/profile", "etc/shrc"]
+
+    for asset in ([] if cli else DESKTOP_ASSETS):
+        path = guest_path(asset)
         if not os.path.isfile(path) or os.path.getsize(path) == 0:
             errors.append(f"Brak zasobu środowiska graficznego: /{asset}")
 
     # 1. Sprawdź katalogi
-    for d in REQUIRED_DIRS:
-        path = os.path.join(rootfs_dir, d)
+    for d in directories:
+        path = guest_path(d)
         if not os.path.isdir(path):
             errors.append(f"Brak katalogu: /{d}")
 
     # 2. Sprawdź binaria
-    for b in REQUIRED_BINARIES + [f"usr/tbin/{name}" for name in test_names]:
-        path = os.path.join(rootfs_dir, b)
+    for b in binaries + [f"usr/tbin/{name}" for name in test_names]:
+        path = guest_path(b)
         if not os.path.exists(path):
             # Sprawdź alternatywną ścieżkę (np. bin/sshd zamiast usr/sbin/sshd lub na odwrót)
-            alt = os.path.join(rootfs_dir, os.path.basename(b))
+            alt = guest_path(os.path.basename(b))
             if not os.path.exists(alt):
                 errors.append(f"Brak pliku wykonywalnego: /{b}")
         else:
@@ -163,14 +210,14 @@ def verify_rootfs(rootfs_dir, test_names=()):
                 errors.append(f"Brak uprawnień wykonywania: /{b}")
 
     # 3. Sprawdź biblioteki dzielone
-    for l in REQUIRED_LIBRARIES:
-        path = os.path.join(rootfs_dir, l)
+    for l in libraries:
+        path = guest_path(l)
         if not os.path.exists(path):
             errors.append(f"Brak biblioteki współdzielonej: /{l}")
 
     # 4. Sprawdź pliki konfiguracyjne i zasoby
-    for c in REQUIRED_CONFIGS:
-        path = os.path.join(rootfs_dir, c)
+    for c in configs + ["etc/fstab", "etc/rc.d/01_mountcritlocal"]:
+        path = guest_path(c)
         if not os.path.exists(path):
             errors.append(f"Brak pliku konfiguracyjnego/zasobu: /{c}")
 

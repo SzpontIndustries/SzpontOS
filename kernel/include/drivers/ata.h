@@ -43,10 +43,10 @@ typedef struct ata_drive {
     uint16_t io_base;
     uint16_t ctrl_base;
     uint64_t sectors;
-    char model[41];
     block_device_t block_dev;
 } ata_drive_t;
 
+void ata_decode_model(block_device_t *disk, const uint16_t *id);
 void ata_init(void);
 int ata_read_sectors(ata_drive_t *drive, uint32_t lba, uint8_t count, void *buf);
 int ata_write_sectors(ata_drive_t *drive, uint32_t lba, uint8_t count, const void *buf);

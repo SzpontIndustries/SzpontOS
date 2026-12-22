@@ -8,27 +8,13 @@
 
 #include <kernel/types.h>
 #include <drivers/pci.h>
+#include <drivers/virtqueue.h>
+#include <drivers/virtio_pci.h>
 
 #define VIRTIO_GPU_VENDOR_ID         0x1AF4
 #define VIRTIO_GPU_DEVICE_ID_MODERN  0x1050
 #define VIRTIO_GPU_DEVICE_ID_LEGACY  0x1010
 
-/* VirtIO PCI Capability types */
-#define VIRTIO_PCI_CAP_COMMON_CFG    1
-#define VIRTIO_PCI_CAP_NOTIFY_CFG    2
-#define VIRTIO_PCI_CAP_ISR_CFG       3
-#define VIRTIO_PCI_CAP_DEVICE_CFG    4
-#define VIRTIO_PCI_CAP_PCI_CFG       5
-
-/* VirtIO Device Status Bits */
-#define VIRTIO_STATUS_ACKNOWLEDGE    1
-#define VIRTIO_STATUS_DRIVER         2
-#define VIRTIO_STATUS_DRIVER_OK      4
-#define VIRTIO_STATUS_FEATURES_OK    8
-#define VIRTIO_STATUS_FAILED         128
-
-/* VirtIO Common Features */
-#define VIRTIO_F_VERSION_1           (1ULL << 32)
 #define VIRTIO_GPU_F_VIRGL           (1 << 0)
 #define VIRTIO_GPU_F_EDID            (1 << 1)
 
@@ -86,77 +72,6 @@ enum virtio_gpu_formats {
     VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM = 67,
     VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM = 68,
 };
-
-/* VirtIO PCI Capability Header */
-typedef struct __attribute__((packed)) {
-    uint8_t cap_vndr;
-    uint8_t cap_next;
-    uint8_t cap_len;
-    uint8_t cfg_type;
-    uint8_t bar;
-    uint8_t id;
-    uint8_t padding[2];
-    uint32_t offset;
-    uint32_t length;
-} virtio_pci_cap_t;
-
-typedef struct __attribute__((packed)) {
-    virtio_pci_cap_t cap;
-    uint32_t notify_off_multiplier;
-} virtio_pci_notify_cap_t;
-
-/* VirtIO Modern Common Configuration Layout */
-typedef struct __attribute__((packed)) {
-    uint32_t device_feature_select;
-    uint32_t device_feature;
-    uint32_t guest_feature_select;
-    uint32_t guest_feature;
-    uint16_t msix_config;
-    uint16_t num_queues;
-    uint8_t  device_status;
-    uint8_t  config_generation;
-
-    uint16_t queue_select;
-    uint16_t queue_size;
-    uint16_t queue_msix_vector;
-    uint16_t queue_enable;
-    uint16_t queue_notify_off;
-    uint32_t queue_desc_lo;
-    uint32_t queue_desc_hi;
-    uint32_t queue_avail_lo;
-    uint32_t queue_avail_hi;
-    uint32_t queue_used_lo;
-    uint32_t queue_used_hi;
-} virtio_pci_common_cfg_t;
-
-/* VirtIO Ring Descriptors */
-typedef struct __attribute__((packed)) {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-} vring_desc_t;
-
-#define VRING_DESC_F_NEXT     1
-#define VRING_DESC_F_WRITE    2
-#define VRING_DESC_F_INDIRECT 4
-
-typedef struct __attribute__((packed)) {
-    uint16_t flags;
-    uint16_t idx;
-    uint16_t ring[];
-} vring_avail_t;
-
-typedef struct __attribute__((packed)) {
-    uint32_t id;
-    uint32_t len;
-} vring_used_elem_t;
-
-typedef struct __attribute__((packed)) {
-    uint16_t flags;
-    uint16_t idx;
-    vring_used_elem_t ring[];
-} vring_used_t;
 
 #define VIRTIO_GPU_FLAG_FENCE (1 << 0)
 
@@ -336,6 +251,13 @@ pci_device_t *virtio_gpu_get_pci_dev(void);
 void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h);
 void *virtio_gpu_get_framebuffer(void);
 uint32_t virtio_gpu_get_pitch(void);
+int virtio_gpu_get_irq_vector(void);
+uint64_t virtio_gpu_get_irq_count(void);
+uint64_t virtio_gpu_get_wait_sleeps(void);
+uint64_t virtio_gpu_get_present_count(void);
+/* Boot-only, after PID 1 and sched_init, before sched_start. For 2D devices,
+ * hand the queue to a kernel presentation worker; Virgl stays synchronous. */
+bool virtio_gpu_start_worker(void);
 void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h);
 

@@ -194,6 +194,12 @@ bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms
         spinlock_release_irqrestore(&g_sched_lock, flags);
         return true;
     }
+    /* A signal may have unblocked the running thread just before this lock
+     * was taken. Do not overwrite that wakeup with a new blocked state. */
+    if (proc && ((proc->pending_signals | curr->thread_pending) & ~curr->blocked_signals)) {
+        spinlock_release_irqrestore(&g_sched_lock, flags);
+        return false;
+    }
     list_remove(&curr->sched_node);
     if (has_timeout) {
         if (pit_get_ticks() >= wakeup_tick) {

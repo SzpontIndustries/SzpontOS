@@ -2,6 +2,7 @@
 set -e
 
 ISO_PATH="build/szpontos.iso"
+DISK_PATH="${SZPONT_HOME_DISK:-}"
 DISPLAY_OPT="cocoa"
 EXTRA_FLAGS=()
 VGA_FLAGS=("-vga" "std" "-global" "VGA.vgamem_mb=64" "-global" "VGA.xres=2560" "-global" "VGA.yres=1440")
@@ -80,6 +81,12 @@ for arg in "$@"; do
         --no-shutdown)
             EXTRA_FLAGS+=("-no-shutdown")
             ;;
+        --home-disk=*)
+            DISK_PATH="${arg#*=}"
+            ;;
+        --live)
+            DISK_PATH=""
+            ;;
         *.iso)
             ISO_PATH="$arg"
             ;;
@@ -104,14 +111,11 @@ if ! command -v $QEMU_CMD >/dev/null 2>&1; then
     fi
 fi
 
-DISK_PATH="build/disk.img"
-if [ ! -f "$DISK_PATH" ]; then
-    echo "[*] Generowanie obrazu dysku ext2: $DISK_PATH..."
-    python3 scripts/make_ext2_disk.py "$DISK_PATH"
-fi
-
-if [ -f "$DISK_PATH" ]; then
-    EXTRA_FLAGS+=("-drive" "file=$DISK_PATH,format=raw,if=none,id=disk0,file.locking=off" "-device" "ide-hd,drive=disk0,bus=ide.0")
+if [ -n "$DISK_PATH" ]; then
+    DISK_PATH="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$DISK_PATH")"
+    python3 scripts/make_ext2_disk.py --home "$DISK_PATH"
+    echo "[*] Trwały /home na dysku $DISK_PATH"
+    EXTRA_FLAGS+=("-drive" "file=${DISK_PATH//,/,,},format=raw,if=none,id=disk0,file.locking=on" "-device" "ide-hd,drive=disk0,bus=ide.0")
 fi
 
 
@@ -146,6 +150,7 @@ exec $QEMU_CMD \
     -m 1024M \
     "${VGA_FLAGS[@]}" \
     -display "$DISPLAY_OPT" \
+    -boot d \
     -cdrom "$ISO_PATH" \
     -serial stdio \
     "${EXTRA_FLAGS[@]}"

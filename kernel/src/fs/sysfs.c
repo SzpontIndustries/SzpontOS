@@ -10,6 +10,7 @@
 #include <kernel/kprint.h>
 #include <kernel/smp.h>
 #include <drivers/pci.h>
+#include <drivers/block.h>
 #include <drivers/virtio_gpu.h>
 #include <drivers/i915/i915_drv.h>
 #include <net/net.h>
@@ -18,6 +19,34 @@ static vfs_ops_t g_sysfs_dir_ops;
 static vfs_ops_t g_sysfs_file_ops;
 static vfs_ops_t g_sysfs_symlink_ops;
 static vfs_node_t *g_sysfs_root = NULL;
+
+static size_t gen_block_mounted(char *buf, size_t size, void *arg) {
+    return ksnprintf(buf, size, "%d\n", block_is_mounted(arg));
+}
+
+static size_t gen_partition_table(char *buf, size_t size, void *arg) {
+    return ksnprintf(buf, size, "%s\n", partition_status_name(block_partition_status(arg)));
+}
+
+static size_t gen_gpu_irq_count(char *buf, size_t size, void *arg) {
+    (void)arg;
+    return ksnprintf(buf, size, "%lu\n", virtio_gpu_get_irq_count());
+}
+
+static size_t gen_gpu_irq_vector(char *buf, size_t size, void *arg) {
+    (void)arg;
+    return ksnprintf(buf, size, "%d\n", virtio_gpu_get_irq_vector());
+}
+
+static size_t gen_gpu_wait_sleeps(char *buf, size_t size, void *arg) {
+    (void)arg;
+    return ksnprintf(buf, size, "%lu\n", virtio_gpu_get_wait_sleeps());
+}
+
+static size_t gen_gpu_present_count(char *buf, size_t size, void *arg) {
+    (void)arg;
+    return ksnprintf(buf, size, "%lu\n", virtio_gpu_get_present_count());
+}
 
 static ssize_t sysfs_vfs_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
     if (!node || !node->device_data || !buffer)
@@ -411,6 +440,12 @@ vfs_node_t *sysfs_init(void) {
     /* /sys/class/drm */
     vfs_node_t *drm_class = sysfs_create_dir(class_dir, "drm");
     vfs_node_t *card0 = sysfs_create_dir(drm_class, "card0");
+    if (virtio_gpu_is_active()) {
+        sysfs_create_dynamic_file(card0, "irq_count", gen_gpu_irq_count, NULL);
+        sysfs_create_dynamic_file(card0, "irq_vector", gen_gpu_irq_vector, NULL);
+        sysfs_create_dynamic_file(card0, "wait_sleeps", gen_gpu_wait_sleeps, NULL);
+        sysfs_create_dynamic_file(card0, "present_count", gen_gpu_present_count, NULL);
+    }
     sysfs_create_file(card0, "dev", "226:0\n");
     vfs_node_t *class_card0_device = sysfs_create_dir(card0, "device");
     if (gpu_pdev) {
@@ -431,6 +466,40 @@ vfs_node_t *sysfs_init(void) {
     sysfs_create_file(class_render128_device, "subsystem_vendor", "0x0000\n");
     sysfs_create_file(class_render128_device, "subsystem_device", "0x0000\n");
     sysfs_create_file(class_render128_device, "revision", "0x00\n");
+
+    /* Linux reports size in 512-byte units regardless of the logical sector. */
+    vfs_node_t *blocks = sysfs_create_dir(class_dir, "block");
+    for (size_t i = 0; i < block_device_get_count(); i++) {
+        block_device_t *dev = block_device_get_by_index(i);
+        vfs_node_t *disk = sysfs_create_dir(blocks, dev->name);
+        vfs_node_t *queue = sysfs_create_dir(disk, "queue");
+        char value[48];
+        ksnprintf(value, sizeof(value), "%lu\n", dev->sector_count * (dev->sector_size / 512));
+        sysfs_create_file(disk, "size", value);
+        sysfs_create_file(disk, "ro", dev->read_only ? "1\n" : "0\n");
+        sysfs_create_dynamic_file(disk, "mounted", gen_block_mounted, dev);
+        if (!dev->parent) {
+            sysfs_create_dynamic_file(disk, "partition_table", gen_partition_table, dev);
+        }
+        ksnprintf(value, sizeof(value), "%lu\n", dev->sector_size);
+        sysfs_create_file(queue, "logical_block_size", value);
+        if (!dev->parent && dev->model[0]) {
+            ksnprintf(value, sizeof(value), "%s\n", dev->model);
+            sysfs_create_file(disk, "model", value);
+        }
+        if (dev->parent) {
+            ksnprintf(value, sizeof(value), "%s\n", dev->parent->name);
+            sysfs_create_file(disk, "parent", value);
+            ksnprintf(value, sizeof(value), "%u\n", dev->partition);
+            sysfs_create_file(disk, "partition", value);
+            ksnprintf(value, sizeof(value), "%lu\n", dev->start_lba * (dev->sector_size / 512));
+            sysfs_create_file(disk, "start", value);
+            if (dev->partuuid[0]) {
+                ksnprintf(value, sizeof(value), "%s\n", dev->partuuid);
+                sysfs_create_file(disk, "partuuid", value);
+            }
+        }
+    }
 
     /* /sys/class/net */
     vfs_node_t *net_class = sysfs_create_dir(class_dir, "net");

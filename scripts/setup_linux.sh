@@ -20,6 +20,8 @@ if command -v apt-get >/dev/null 2>&1; then
     sudo apt-get update
     sudo apt-get install -y \
         build-essential \
+        mtools gdisk dosfstools util-linux fdisk ovmf \
+        e2fsprogs \
         gcc \
         g++ \
         gcc-x86-64-linux-gnu \
@@ -44,6 +46,8 @@ if command -v apt-get >/dev/null 2>&1; then
 elif command -v dnf >/dev/null 2>&1; then
     echo "[*] Instalowanie pakietów przez dnf (Fedora/RHEL)..."
     sudo dnf install -y \
+        mtools gdisk dosfstools util-linux edk2-ovmf \
+        e2fsprogs \
         gcc \
         gcc-c++ \
         binutils \
@@ -68,6 +72,8 @@ elif command -v pacman >/dev/null 2>&1; then
     echo "[*] Instalowanie pakietów przez pacman (Arch/Manjaro)..."
     sudo pacman -Syu --noconfirm \
         base-devel \
+        mtools gptfdisk dosfstools util-linux edk2-ovmf \
+        e2fsprogs \
         gcc \
         binutils \
         nasm \
@@ -90,6 +96,8 @@ elif command -v pacman >/dev/null 2>&1; then
 elif command -v zypper >/dev/null 2>&1; then
     echo "[*] Instalowanie pakietów przez zypper (openSUSE)..."
     sudo zypper install -y \
+        mtools gptfdisk dosfstools util-linux qemu-ovmf-x86_64 \
+        e2fsprogs \
         gcc \
         gcc-c++ \
         binutils \
@@ -114,6 +122,8 @@ elif command -v apk >/dev/null 2>&1; then
     echo "[*] Instalowanie pakietów przez apk (Alpine)..."
     sudo apk add \
         build-base \
+        mtools sgdisk dosfstools util-linux sfdisk ovmf \
+        e2fsprogs e2fsprogs-extra \
         gcc \
         binutils \
         nasm \
@@ -133,6 +143,7 @@ elif command -v apk >/dev/null 2>&1; then
         util-macros \
         imagemagick
 else
+    echo "[!] Obrazy i testy: binutils, e2fsprogs (mke2fs z libarchive), mtools, gdisk, dosfstools, util-linux (sfdisk), git i OVMF."
     echo "[!] Nie rozpoznano menedżera pakietów. Zainstaluj ręcznie: gcc, nasm, xorriso, qemu-system-x86_64, bear, make, python3, cmake, clang, autoconf, automake, libtool, pkg-config, xorg-macros (xutils-dev), imagemagick."
 fi
 
@@ -149,4 +160,6 @@ fi
 
 echo ""
 echo "=== Środowisko Linux gotowe! ==="
+echo 'Obrazy UEFI: dodaj katalogi sbin do PATH i uruchom make check-uefi-tools.'
+echo 'Wymagane: mke2fs -d z obsługą tar (libarchive), sfdisk --sector-size do testów partycji.'
 echo "Możesz teraz uruchomić: make run"

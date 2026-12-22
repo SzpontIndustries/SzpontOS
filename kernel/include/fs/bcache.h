@@ -12,7 +12,8 @@ typedef struct buffer {
     size_t block_size;
     bool dirty;
     bool valid;
-    uint32_t refcount;
+    bool busy; /* Exclusive access from bread until brelse, including writeback. */
+    wait_queue_t available;
     struct buffer *hash_next;
     struct buffer *hash_prev;
     struct buffer *lru_next;
@@ -24,6 +25,7 @@ void bcache_init(void);
 buffer_t *bread(block_device_t *dev, uint32_t block_no, size_t block_size);
 int bwrite(buffer_t *buf);
 void brelse(buffer_t *buf);
-void bflush(block_device_t *dev);
+int bflush(block_device_t *dev);
+int binvalidate(block_device_t *dev);
 
 #endif /* SZPONTOS_FS_BCACHE_H */

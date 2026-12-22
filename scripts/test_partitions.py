@@ -1,0 +1,1043 @@
+#!/usr/bin/env python3
+"""Check partition isolation, identifiers and damaged GPTs on disposable AHCI disks."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import shlex
+import platform
+import struct
+import subprocess
+import tempfile
+import time
+import uuid
+import zlib
+
+from make_ext2_disk import make_ext2_image
+from test_kernel import require
+from uefi_tools import DependencyError, check_tools
+
+MIB = 1024 * 1024
+
+
+class Guest:
+    def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None):
+        self.log = iso.parent / f"partitions-{name}.log"
+        self.output = bytearray()
+        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", str(cpus),
+                "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
+                "-boot", "d", "-cdrom", str(iso)]
+        # Leave the third AHCI port to the boot CD.
+        require(len(disks) <= 5, "too many AHCI disks")
+        for index, (disk, port) in enumerate(zip(disks, (0, 1, 3, 4, 5))):
+            if index == 0 and fail_write_lba is not None:
+                drive = {'driver': 'blkdebug', 'node-name': 'd0',
+                         'image': {'driver': 'file', 'filename': str(disk), 'locking': 'on'},
+                         'inject-error': [{'event': 'none', 'iotype': 'write', 'errno': 5, 'sector': fail_write_lba}]}
+                args.extend(['-blockdev', json.dumps(drive)])
+            else:
+                args.extend(["-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=d{index},file.locking=on"])
+            args.extend(["-device", f"ide-hd,drive=d{index},bus=ide.{port},logical_block_size={sector},physical_block_size={sector}"])
+        metadata = {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                    "qemu": subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0],
+                    "profile": "cli", "firmware": "SeaBIOS", "cpus": cpus, "disk": "AHCI",
+                    "logical_sector_size": sector, "command": args}
+        self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def __enter__(self):
+        try:
+            self.boot = self.until(r"Type 'help'[\s\S]*?[#$] ")
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.proc.terminate()
+        try:
+            tail, _ = self.proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            tail, _ = self.proc.communicate()
+        self.output.extend(tail)
+        self.log.write_bytes(self.output)
+
+    def until(self, pattern, timeout=40):
+        offset = len(self.output)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and len(self.output) - offset < MIB:
+            if not select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                break
+            data = os.read(self.proc.stdout.fileno(), 8192)
+            if not data:
+                break
+            self.output.extend(data)
+            text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", self.output[offset:].decode(errors="replace")).replace("\r", "")
+            if re.search(pattern, text):
+                return text
+        raise RuntimeError(f"missing {pattern!r}, see {self.log}")
+
+    def command(self, command, status=0, timeout=40):
+        self.proc.stdin.write((command + "; echo __PART_STATUS_$?\n").encode())
+        self.proc.stdin.flush()
+        text = self.until(r"(?m)^__PART_STATUS_\d+\n", timeout)
+        actual = int(re.search(r"(?m)^__PART_STATUS_(\d+)", text)[1])
+        require(actual == status, f"{command}: status {actual}, expected {status}\n{text[-1200:]}")
+        return text
+
+
+def make_disk(path, scheme, sector, filesystem, size_mib=48):
+    with path.open("xb") as disk:
+        disk.truncate(size_mib * MIB)
+    layout = f"label: {scheme}\nunit: sectors\n\nstart={MIB // sector}, size={8 * MIB // sector}\n"
+    layout += f"start={10 * MIB // sector}, size={32 * MIB // sector}\n"
+    if scheme == "dos":
+        layout += f"start={43 * MIB // sector}, size={MIB // sector}\nstart={45 * MIB // sector}, size={MIB // sector}\n"
+    subprocess.run(["sfdisk", "--quiet", "--sector-size", str(sector), path],
+                   input=layout, text=True, check=True, stdout=subprocess.DEVNULL)
+    with path.open("r+b") as disk, filesystem.open("rb") as source:
+        disk.seek(MIB)
+        disk.write(b"SZPONT-TEST-DISK\0")
+        disk.seek(10 * MIB)
+        shutil.copyfileobj(source, disk)
+        disk.seek((2 * sector + 128 + 16) if scheme == "gpt" else 440)
+        partuuid = str(uuid.UUID(bytes_le=disk.read(16))) if scheme == "gpt" else f"{struct.unpack('<I', disk.read(4))[0]:08x}-02"
+    with filesystem.open("rb") as source:
+        source.seek(1024 + 104)
+        fsuuid = str(uuid.UUID(bytes=source.read(16)))
+    return partuuid, fsuuid
+
+
+def digest(path, offset, length):
+    result = hashlib.sha256()
+    with path.open("rb") as disk:
+        disk.seek(offset)
+        while length:
+            data = disk.read(min(length, MIB))
+            require(data, "short disk read")
+            result.update(data)
+            length -= len(data)
+    return result.hexdigest()
+
+
+def change_gpt(path, sector, change):
+    """Damage independent copies; semantic cases retain valid header/table CRCs."""
+    with path.open("r+b") as disk:
+        last = path.stat().st_size // sector - 1
+        for lba in (1, last):
+            disk.seek(lba * sector)
+            header = bytearray(disk.read(sector))
+            table_lba, count, stride = struct.unpack_from("<QII", header, 72)
+            disk.seek(table_lba * sector)
+            table = bytearray(disk.read(count * stride))
+            if change in ("primary-crc", "both-crc", "backup-crc"):
+                if change == "both-crc" or (change == "primary-crc") == (lba == 1):
+                    header[16] ^= 1
+            elif change in ("primary-table", "both-tables"):
+                if change == "both-tables" or lba == 1:
+                    table[16] ^= 1
+            else:
+                if change == "overlap":
+                    struct.pack_into("<Q", table, stride + 32, MIB // sector)
+                elif change == "outside":
+                    struct.pack_into("<Q", table, stride + 40, last)
+                elif change == "mismatch" and lba == last:
+                    header[56:72] = uuid.uuid4().bytes_le
+                elif change == "readonly":
+                    struct.pack_into("<Q", table, 48, 1 << 60)
+                struct.pack_into("<I", header, 88, zlib.crc32(table))
+                struct.pack_into("<I", header, 16, 0)
+                struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+            disk.seek(table_lba * sector)
+            disk.write(table)
+            disk.seek(lba * sector)
+            disk.write(header)
+
+
+def identifiers(guest, disk, partuuid, fsuuid):
+    for selector in (f"PARTUUID={partuuid.upper()}", f"UUID={fsuuid.upper()}"):
+        guest.command(f"mount -t ext2 -o ro {selector} /mnt")
+        require(f"/dev/{disk}2 on /mnt type ext2 (ro)" in guest.command("mount"), "wrong partition selected")
+        require("Witaj w SzpontOS" in guest.command("cat /mnt/test.txt"), "Ext2 partition content")
+        guest.command("umount /mnt")
+
+
+def compile_host(folder):
+    root = Path(__file__).resolve().parents[1]
+    binary = folder / "partition-regression"
+    cli = folder / 'szpontinstall.o'
+    ext = folder / 'install_ext2.o'
+    fat = folder / 'install_fat32.o'
+    cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
+                                                   '-idirafter', root / 'kernel/include/uapi']
+    subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
+                         '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
+                         root / 'userland/bin/szpontinstall.c', '-o', cli], check=True)
+    subprocess.run(cc + ['-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
+                         '-Dfree=test_ext_free', '-c', root / 'userland/bin/install_ext2.c',
+                         '-o', ext], check=True)
+    subprocess.run(cc + ['-Dcalloc=test_fat_calloc', '-Dfree=test_fat_free', '-c',
+                         root / 'userland/bin/install_fat32.c', '-o', fat], check=True)
+    io = folder / 'install_io.o'
+    subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g',
+                   '-Dpread=test_pread', '-Dpwrite=test_pwrite', '-Dfsync=test_fsync',
+                   '-Dfstat=test_fstat', '-Dioctl=test_ioctl', '-idirafter', root / 'kernel/include/uapi',
+                   '-c', root / 'userland/bin/install_io.c', '-o', io], check=True)
+    gc = "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
+    subprocess.run(shlex.split(os.environ.get("CC", "cc")) + ["-std=c17", "-O1", "-g", "-ffunction-sections",
+                   "-fdata-sections", "-fno-builtin", gc, "-idirafter", str(root / "kernel/include"),
+                   "-I", str(root), str(root / "scripts/tests/partition_regression.c"),
+                   root / 'userland/bin/install_gpt.c', root / 'userland/bin/install_gpt_io.c',
+                   fat, ext, cli,
+                   io, "-pthread", "-o", str(binary)], check=True)
+    return binary
+
+
+def host_check(binary, iso, name, image, sector, count, partuuid, status, readonly=False, fault="none"):
+    result = subprocess.run([binary, image, str(sector), str(count), partuuid, "readonly" if readonly else "rw",
+                             status, fault],
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+    log = iso.parent / f"partitions-host-{name}.log"
+    log.write_text(result.stdout)
+    require(result.returncode == 0 and "PARTITION_HOST_PASS" in result.stdout, f"host regression: see {log}\n{result.stdout}")
+
+
+def check_plan(text, sector, total):
+    ranges = [(int(a), int(b)) for a, b in re.findall(r'\[(\d+),(\d+)\)', text)]
+    backup = {512: 33, 4096: 5}[sector]
+    require(len(ranges) == 6 and ranges[0] == (0, backup + 1)
+            and ranges[-1] == (total - backup, total), text)
+    require(all(a <= b for a, b in ranges) and all(left[1] == right[0]
+            for left, right in zip(ranges, ranges[1:])), text)
+    esp, root = ranges[2:4]
+    require(all(lba * sector % MIB == 0 for lba in (*esp, *root)), text)
+    require(tuple(lba * sector // MIB for lba in (*esp, *root)) == (1, 513, 513, 8705), text)
+    require('ESP FAT32 (EF00)' in text and 'Linux Ext2 (8300)' in text
+            and '512 MiB' in text and '8192 MiB' in text, text)
+    free = total - backup - root[1]
+    require(f'{free} sectors ({free * sector} B)' in text, text)
+    return esp, root
+
+
+def generated_ext2(parser, folder):
+    block = 4096
+    # Default plan, partial sparse group, and a two-block descriptor table.
+    for blocks in (2097152, 40960, 129 * 32768):
+        size = blocks * block
+        data = subprocess.check_output([parser, 'ext2', '512', str(size)])
+        require(data == subprocess.check_output([parser, 'ext2', '4096', str(size)]),
+                'sector-dependent Ext2 metadata')
+        image = folder / 'reference.ext2'
+        with image.open('wb') as disk:
+            disk.truncate(size)
+        subprocess.run(['mke2fs', '-q', '-t', 'ext2', '-r', '1', '-b', '4096', '-g', '32768',
+                        '-I', '256', '-i', '16384', '-m', '5', '-E', 'nodiscard,lazy_itable_init=1',
+                        '-O', 'none,filetype,sparse_super,large_file', image], check=True)
+        dump = subprocess.check_output(['dumpe2fs', '-g', image], text=True, env=dict(os.environ, LC_ALL='C'))
+        rows = [line.split(':') for line in dump.splitlines() if line[:1].isdigit()]
+        with image.open('rb') as disk:
+            disk.seek(1024)
+            reference = disk.read(1024)
+            disk.seek(block)
+            descriptors = disk.read(32 * len(rows))
+        image.unlink()
+        sb = data[1024:2048]
+        for start, end in ((0, 12), (20, 44), (56, 60), (76, 80), (84, 104)):
+            require(sb[start:end] == reference[start:end], f'Ext2 superblock offset {start}')
+        require(struct.unpack_from('<III', sb, 92) == (0, 2, 3), 'Ext2 feature masks')
+        require(len(rows) == (blocks + 32767) // 32768, 'Ext2 group count')
+        ipg = struct.unpack_from('<I', sb, 40)[0]
+        table_blocks = (len(rows) + 127) // 128
+        table = data[block:(1 + table_blocks) * block]
+        offset = free_blocks = free_inodes = 0
+        for i, row in enumerate(rows):
+            number, first, superblock, gdt, bb, ib, it = row
+            first, bb, ib, it = map(int, (first, bb, ib, it))
+            require(int(number) == i and first == i * 32768, 'Ext2 group start')
+            prefix = data[offset:offset + (it - first) * block]
+            offset += len(prefix)
+            if int(superblock) != -1:
+                require(int(superblock) == first and gdt == f'{first + 1}-{first + table_blocks}',
+                        'Ext2 sparse descriptor range')
+                pos = 0 if i else 1024
+                copy = prefix[pos:pos + 1024]
+                require(copy == sb[:90] + struct.pack('<H', i) + sb[92:] and
+                        prefix[block:-2 * block] == table, f'Ext2 super/GDT copy {i}')
+            else:
+                require(gdt == '-1' and bb == first, 'unexpected sparse copy')
+            entry = table[i * 32:(i + 1) * 32]
+            require(entry[:12] == descriptors[i * 32:i * 32 + 12] and
+                    struct.unpack_from('<III', entry) == (bb, ib, it), f'Ext2 descriptor {i}')
+            count = min(32768, blocks - first)
+            used = it - first + ipg // 16 + (i == 0)
+            reserved = 0 if i else 10
+            require(ib == bb + 1 and it == ib + 1 and used <= count, 'Ext2 metadata overlap')
+            # Unlike mke2fs, the installer reserves only /, not lost+found.
+            require(struct.unpack_from('<HHH', entry, 12) == (count - used, ipg - reserved, int(i == 0)),
+                    'Ext2 group counters')
+            for bitmap, total, busy in ((prefix[-2 * block:-block], count, used),
+                                        (prefix[-block:], ipg, reserved)):
+                free_mask = ((1 << (total - busy)) - 1) << busy
+                require(int.from_bytes(bitmap, 'little') ^ free_mask == (1 << 32768) - 1,
+                        f'Ext2 bitmap {i}')
+            free_blocks += count - used
+            free_inodes += ipg - reserved
+        require(offset == len(data) and struct.unpack_from('<II', sb, 12) == (free_blocks, free_inodes),
+                'Ext2 superblock counters or prefix length')
+
+
+def formatted_ext2(parser, image, sector, total):
+    start, size = 513 * MIB, 8192 * MIB
+    root = image.with_name('root.ext2')
+
+    def outside():
+        return (digest(image, 0, start), digest(image, start + size, total * sector - start - size))
+
+    before = outside()
+    # Compare every prefix with the generator checked against mke2fs above.
+    expected = bytearray(subprocess.check_output([parser, 'ext2', str(sector), str(size)]))
+    with image.open('r+b', buffering=0) as disk, root.open('wb') as out:
+        for i in range(64):
+            disk.seek(start + i * 128 * MIB + 2 * MIB)
+            disk.write(b'\xa5' * 4096)
+        subprocess.run([parser, 'format-root', str(sector), str(total)], stdin=disk, check=True, timeout=120)
+        require(image.stat().st_size == total * sector and before == outside(), 'Ext2 damaged GPT or ESP')
+        offset = 0
+        # Only the group metadata and / have backing data in this sparse fixture.
+        out.truncate(size)
+        for i in range(64):
+            table, = struct.unpack_from('<I', expected, 4096 + i * 32 + 8)
+            length = (table - i * 32768) * 4096
+            disk.seek(start + i * 128 * MIB)
+            prefix = disk.read(length)
+            if i == 0:
+                fsid = prefix[1128:1144]
+                require(uuid.UUID(bytes=fsid).version == 4, 'Ext2 UUID')
+            if length > 8192:
+                at = offset + (104 if i else 1128)
+                expected[at:at + 16] = fsid
+            require(prefix == expected[offset:offset + length], f'Ext2 metadata group {i}')
+            offset += length
+            inodes = disk.read(2 * MIB)
+            empty = inodes if i else inodes[:256] + inodes[512:]
+            require(len(inodes) == 2 * MIB and empty == bytes(len(empty)), f'Ext2 inode table {i}')
+            out.seek(i * 128 * MIB)
+            out.write(prefix)
+            out.write(inodes)
+            if not i:
+                out.write(disk.read(4096))
+    subprocess.run(['e2fsck', '-fn', root], check=True)
+
+    def debug(command):
+        return subprocess.check_output(['debugfs', '-R', command, root], text=True, env=dict(os.environ, LC_ALL='C'))
+
+    stat = debug('stat /')
+    require(re.search(r'Inode: 2\s+Type: directory\s+Mode:\s+0755', stat) and
+            re.search(r'Size:\s+4096\b', stat) and re.search(r'Links: 2\s+Blockcount: 8\b', stat), stat)
+    entries = debug('ls -p /')
+    require(re.findall(r'^/2/0?40755/0/0/([^/]+)/', entries, re.M) == ['.', '..'], entries)
+    root.unlink()
+
+
+def generated_fat32(parser, image, sector, total):
+    esp = image.with_name('esp.img')
+    with image.open('r+b', buffering=0) as disk:
+        def read(at, length):
+            disk.seek(at)
+            return disk.read(length)
+
+        end = 513 * MIB
+        prefix = read(0, MIB)
+        suffix = read(end, sector)
+        backup = read(total * sector - MIB, MIB)
+        disk.seek(MIB)
+        disk.write(b'\xa5' * (2 * MIB))
+        subprocess.run([parser, 'fat32', str(sector), str(total)], stdin=disk, check=True, timeout=15)
+        require(image.stat().st_size == total * sector and read(0, MIB) == prefix and
+                read(end, sector) == suffix and read(total * sector - MIB, MIB) == backup,
+                'ESP format damaged GPT or Ext2')
+        boot = read(MIB, sector)
+        require(struct.unpack_from('<H', boot, 11)[0] == sector and boot[16] == 2 and
+                struct.unpack_from('<II', boot, 28) == (MIB // sector, 512 * MIB // sector) and
+                struct.unpack_from('<IHH', boot, 44) == (2, 1, 6) and
+                struct.unpack_from('<I', boot, 67)[0] == 43, 'ESP BPB')
+        require(read(MIB, 3 * sector) == read(MIB + 6 * sector, 3 * sector), 'ESP backup')
+        reserved, = struct.unpack_from('<H', boot, 14)
+        fat, = struct.unpack_from('<I', boot, 36)
+        root = MIB + (reserved + 2 * fat) * sector
+        cluster = boot[13] * sector
+        count = (end - root) // cluster
+        require(count >= 65525 and count + 2 <= fat * sector // 4 and
+                struct.unpack('<II', read(MIB + sector + 488, 8)) == (count - 1, 3), 'ESP FSInfo')
+        table = struct.pack('<III', 0xffffff8, 0xfffffff, 0xfffffff).ljust(fat * sector, b'\0')
+        require(read(MIB + reserved * sector, 2 * len(table)) == table * 2 and
+                read(root, cluster) == bytes(cluster) and read(root + cluster, sector) == b'\xa5' * sector,
+                'ESP FAT copies, root or free cluster')
+        # Only the first two MiB of this sparse partition have backing data.
+        with esp.open('wb') as out:
+            out.write(read(MIB, 2 * MIB))
+            out.truncate(end - MIB)
+
+    subprocess.run(['fsck.fat', '-n', esp], check=True)
+    subprocess.run(['mdir', '-i', esp, '::/'], check=True)
+    sample = image.with_name('sample.bin')
+    sample.write_bytes(bytes(range(256)) * 65)
+    subprocess.run(['mcopy', '-i', esp, sample, '::/TEST.BIN'], check=True)
+    sample.unlink()
+    subprocess.run(['mcopy', '-i', esp, '::/TEST.BIN', sample], check=True)
+    require(sample.read_bytes() == bytes(range(256)) * 65, 'ESP mtools round trip')
+    subprocess.run(['fsck.fat', '-n', esp], check=True)
+
+
+def generated_gpt(parser, iso, folder, sector, total, ranges):
+    last = total - 1
+    first_usable = 2 + 16384 // sector
+    backup = last - 16384 // sector
+    split = first_usable * sector
+    image = folder / 'generated.img'
+
+    def write_image():
+        markers = [split, MIB, 513 * MIB, backup * sector - sector]
+        with image.open('w+b', buffering=0) as disk:
+            disk.truncate(total * sector)
+            for index, pos in enumerate(markers, 1):
+                disk.seek(pos)
+                disk.write(bytes([index]) * sector)
+            expected = subprocess.check_output([parser, 'write', str(sector), str(total)], stdin=disk, timeout=15)
+            require(image.stat().st_size == total * sector, 'GPT changed image size')
+            for index, pos in enumerate(markers, 1):
+                disk.seek(pos)
+                require(disk.read(sector) == bytes([index]) * sector, f'GPT overwrote data at {pos}')
+            disk.seek(0)
+            primary = disk.read(split)
+            disk.seek(backup * sector)
+            actual = primary + disk.read()
+            require(actual == expected, 'on-disk GPT differs from generator')
+            return actual
+
+    if total * sector > (1 << 63) - 1:
+        raw = subprocess.check_output([parser, 'generate', str(sector), str(total)], timeout=5)
+    else:
+        raw = write_image()
+    entries = validate_gpt(raw, sector, total, ranges)
+    if total * sector > (1 << 63) - 1:
+        return
+    if ranges[1][1] == backup:  # Minimum disk, no gap after Ext2.
+        generated_fat32(parser, image, sector, total)
+        formatted_ext2(parser, image, sector, total)
+    for change, status in [('valid', 'gpt'), ('primary-table', 'gpt-degraded'),
+                           ('backup-crc', 'gpt-degraded'), ('both-crc', 'rejected')]:
+        if change != 'valid':
+            write_image()
+            change_gpt(image, sector, change)
+        host_check(parser, iso, f'generated-{sector}-{total}-{change}', image, sector,
+                   0 if status == 'rejected' else 2, entries[1][2], status, True, f'installer:{entries[0][2]}')
+
+
+def validate_gpt(raw, sector, total, ranges):
+    last = total - 1
+    first_usable = 2 + 16384 // sector
+    backup = last - 16384 // sector
+    split = first_usable * sector
+    require(len(raw) == 3 * sector + 32768, 'metadata size')
+    pmbr = bytearray(sector)
+    struct.pack_into('<8sII', pmbr, 446, bytes.fromhex('00000200eeffffff'), 1, min(last, 0xffffffff))
+    pmbr[510:512] = b'\x55\xaa'
+    require(raw[:sector] == pmbr, 'protective MBR')
+    table = raw[2 * sector:split]
+    require(table == raw[split:-sector] and not any(table[256:]), 'GPT entry copies')
+    ids = [uuid.UUID(bytes_le=raw[sector+56:sector+72])]
+    for offset, current, other, entries in [(sector, 1, last, 2), (len(raw)-sector, last, 1, backup)]:
+        header = bytearray(raw[offset:offset+sector])
+        crc, = struct.unpack_from('<I', header, 16)
+        struct.pack_into('<I', header, 16, 0)
+        require(crc == zlib.crc32(header[:92]) and not any(header[92:]), 'GPT header CRC/padding')
+        require(struct.unpack_from('<8sIIIIQQQQ16sQIII', header) ==
+                (b'EFI PART', 65536, 92, 0, 0, current, other, first_usable, backup-1,
+                 ids[0].bytes_le, entries, 128, 128, zlib.crc32(table)), 'GPT header fields')
+    types = ['c12a7328-f81f-11d2-ba4b-00a0c93ec93b', '0fc63daf-8483-4772-8e79-3d69d8477de4']
+    partitions = []
+    for i, (start, end) in enumerate(ranges):
+        kind, guid, first, final, attrs, name = struct.unpack_from('<16s16sQQQ72s', table, 128*i)
+        ids.append(uuid.UUID(bytes_le=guid))
+        partitions.append((first, final + 1, str(ids[-1])))
+        label = ('SzpontESP', 'SzpontRoot')[i]
+        require(kind == uuid.UUID(types[i]).bytes_le and name == label.encode('utf-16le').ljust(72, b'\0')
+                and not attrs and first_usable <= first <= final < backup
+                and (first, final + 1) == (start, end), f'GPT entry {i+1}')
+    require(len(set(ids)) == 3 and all(g.version == 4 for g in ids), 'GPT GUIDs')
+    return partitions
+
+
+def check_sysfs(guest, device, attrs):
+    for key, expected in attrs.items():
+        text = guest.command(f'cat /sys/class/block/{device}/{key}')
+        require(str(expected) in text.splitlines(), f'{device}/{key}: expected {expected}\n{text}')
+
+
+def check_installed_gpt(guest, size, entries):
+    check_sysfs(guest, 'sda', {'partition_table': 'gpt', 'size': size // 512,
+                               'queue/logical_block_size': 512, 'mounted': 0})
+    sizes = {'sda': size}
+    for number, (first, end, ident) in enumerate(entries, 1):
+        device = f'sda{number}'
+        sizes[device] = (end - first) * 512
+        check_sysfs(guest, device, {'parent': 'sda', 'partition': number, 'start': first,
+                                     'size': end - first, 'partuuid': ident, 'ro': 0,
+                                     'queue/logical_block_size': 512})
+    # The old MBR also had sda1 and sda2, plus sda3 and sda4.
+    sysfs = guest.command('ls /sys/class/block')
+    require(sorted(re.findall(r'\bsda\d*\b', sysfs)) == sorted(sizes), sysfs)
+    devfs = guest.command('ls -l /dev')
+    nodes = [(dev, int(length)) for length, dev in re.findall(r'(?m) (\d+) (sda\d*)$', devfs)]
+    require(sorted(nodes) == sorted(sizes.items()), devfs)
+
+
+def check_filesystem(image, entry, suffix, command):
+    first, end, _ = entry
+    start, stop = first * 512, end * 512
+    require(start % MIB == stop % MIB == 0, 'unaligned partition')
+    part = image.with_suffix(suffix)
+    subprocess.run(['dd', f'if={image}', f'of={part}', 'bs=1M', f'skip={start // MIB}',
+                    f'count={(stop - start) // MIB}', 'conv=sparse', 'status=none'], check=True)
+    require(part.stat().st_size == stop - start, 'short partition extraction')
+    subprocess.run([*command, part], check=True)
+    part.unlink()
+
+
+def reserved_ext2(iso, image, entries):
+    size = image.stat().st_size
+    first, end, _ = entries[1]
+    start, stop = first * 512, end * 512
+
+    def outside():
+        return image.stat().st_size, digest(image, 0, start), digest(image, stop, size - stop)
+
+    with image.open('r+b') as disk:
+        disk.seek(start)
+        disk.write(b'SZPONT-EXT2-SCRATCH\0')
+    before = outside()
+    with Guest(iso, 'reserved-ext2', [image], 512) as guest:
+        check_installed_gpt(guest, size, entries)
+        text = guest.command('blockcheck write-ext2', timeout=180)
+        require('EXT2_WRITE_PASS' in text, text)
+    require(outside() == before, 'format changed bytes outside Ext2')
+    with Guest(iso, 'reserved-ext2-reboot', [image], 512) as guest:
+        check_installed_gpt(guest, size, entries)
+        guest.command('mount -t ext2 -o rw /dev/sda2 /mnt')
+        require('/dev/sda2 on /mnt type ext2 (rw)' in guest.command('mount'), 'Ext2 not mounted rw')
+        guest.command('echo ext2-roundtrip > /mnt/probe')
+        require('ext2-roundtrip' in guest.command('cat /mnt/probe').splitlines(), 'Ext2 readback')
+        guest.command('rm /mnt/probe')
+        guest.command('cat /mnt/probe', status=1)
+        guest.command('umount /mnt')
+        check_sysfs(guest, 'sda2', {'mounted': 0})
+    require(outside() == before, 'mount or file operations changed bytes outside Ext2')
+    check_filesystem(image, entries[1], '.ext2', ['e2fsck', '-fn'])
+    print('PASS reserved-ext2: dup, unchanged GPT/ESP, reboot, rw, file I/O and e2fsck', flush=True)
+
+
+def reserved_gpt(iso, folder, filesystem, *, cli=False):
+    # QEMU ide-hd supports 512-byte logical sectors only.
+    name = 'installer-write-gpt' if cli else 'reserved-gpt'
+    image = folder / f'{name}.img'
+    make_disk(image, 'dos', 512, filesystem, size_mib=8706)
+    size = image.stat().st_size
+    start, end = 34 * 512, size - 33 * 512
+    with image.open('r+b') as disk:
+        disk.write(b'SZPONT-GPT-SCRATCH\0')
+        for pos in (start, end - 512):
+            disk.seek(pos)
+            disk.write(b'\xa5' * 512)
+    original = digest(image, start, end - start)
+    disks = [image]
+    if cli:
+        neighbor = folder / 'installer-neighbor.img'
+        neighbor_id, _ = make_disk(neighbor, 'dos', 512, filesystem)
+        neighbor_hash = digest(neighbor, 0, neighbor.stat().st_size)
+        disks.append(neighbor)
+
+    with Guest(iso, name, disks, 512) as guest:
+        if cli:
+            check_sysfs(guest, 'sda', {'partition_table': 'mbr'})
+            check_sysfs(guest, 'sdb', {'partition_table': 'mbr'})
+            command = 'szpontinstall --write-gpt --disk /dev/sda --confirm-erase /dev/sda'
+            guest.command(command + '1', status=2)
+            guest.command(command + ' --dry-run', status=2)
+            refusal = guest.command(command.replace('sda', 'sda1'), status=1)
+            require('select a whole disk' in refusal, refusal)
+            guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
+            refusal = guest.command(command, status=1)
+            require('is mounted' in refusal, refusal)
+            guest.command('umount /mnt')
+            text = guest.command(command)
+            require('written and verified' in text and 'No filesystems created' in text and 'Reboot' in text, text)
+            refusal = guest.command(command, status=1)
+            require('stale partition table' in refusal, refusal)
+        else:
+            text = guest.command('blockcheck write-gpt')
+            require('GPT_WRITE_PASS' in text, text)
+        check_sysfs(guest, 'sda', {'partition_table': 'stale'})
+        listing = guest.command('szpontinstall --list --disk /dev/sda')
+        require('partition_table=stale ' in listing and not re.search(r'/dev/sda\d', listing), listing)
+        if cli:
+            check_sysfs(guest, 'sdb', {'partition_table': 'mbr'})
+        refusal = guest.command('szpontinstall --dry-run --disk /dev/sda', status=1)
+        require('stale partition table' in refusal, refusal)
+    require(image.stat().st_size == size and digest(image, start, end - start) == original,
+            'reserved disk changed outside GPT')
+    with image.open('rb') as disk:
+        primary = disk.read(start)
+        disk.seek(end)
+        entries = validate_gpt(primary + disk.read(), 512, size // 512,
+                               [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
+    if cli:
+        require(digest(neighbor, 0, neighbor.stat().st_size) == neighbor_hash, 'installer modified sdb')
+        with Guest(iso, name + '-reboot', disks, 512) as guest:
+            check_installed_gpt(guest, size, entries)
+            check_sysfs(guest, 'sdb', {'partition_table': 'mbr'})
+            check_sysfs(guest, 'sdb2', {'partuuid': neighbor_id, 'start': 10 * 2048, 'size': 32 * 2048})
+        require(digest(neighbor, 0, neighbor.stat().st_size) == neighbor_hash, 'reboot modified sdb')
+        print(f'PASS {name}: stale -> gpt, devfs sizes, sysfs LBAs/PARTUUIDs and isolated MBR disk', flush=True)
+    print(f'PASS {name}: GPT copies, CRCs, PMBR and unchanged payload', flush=True)
+    if not cli:
+        reserved_ext2(iso, image, entries)
+
+
+def prepare_disk(iso, folder, filesystem):
+    image, small = folder / 'prepare.img', folder / 'small.img'
+    make_disk(image, 'dos', 512, filesystem, size_mib=8706)
+    make_disk(small, 'dos', 512, filesystem)
+    size = image.stat().st_size
+    original = digest(image, 0, size)
+    neighbor = digest(small, 0, small.stat().st_size)
+    args = 'szpontinstall --prepare-disk --disk /dev/sda'
+    command = args + ' --confirm-erase /dev/sda'
+    with Guest(iso, 'prepare-refusals', [image, small], 512) as guest:
+        guest.command(args, status=2)
+        guest.command(args + ' --confirm-erase /dev/sdb', status=2)
+        for cmd, reason in [('blockcheck prepare-user', 'requires root (EUID 0)'),
+                            ('blockcheck prepare-busy', 'cannot reserve whole disk'),
+                            (command.replace('sda', 'sda1'), 'select a whole disk'),
+                            (command.replace('sda', 'sdb'), 'insufficient capacity')]:
+            text = guest.command(cmd, status=1)
+            require(reason in text, text)
+        guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
+        require('is mounted' in guest.command(command, status=1), 'mounted disk not rejected')
+        guest.command('umount /mnt')
+    require(digest(image, 0, size) == original, 'refused preparation modified target')
+    # Fail publication of the main BPB after verified GPT and secondary FAT metadata.
+    root_before = digest(image, 513 * MIB, 8192 * MIB)
+    with Guest(iso, 'prepare-failure', [image], 512, fail_write_lba=2048) as guest:
+        text = guest.command(command, status=1)
+        require('FAT32: boot sector write failed' in text and 'partially modified' in text
+                and 'Ext2: formatting' not in text and 'disk prepared' not in text, text)
+    require(digest(image, 513 * MIB, 8192 * MIB) == root_before, 'Ext2 changed after FAT32 error')
+    with Guest(iso, 'prepare-disk', [image, small], 512) as guest:
+        text = guest.command(command, timeout=180)
+        require(re.search(r'GPT: writing.*FAT32: formatting.*Ext2: formatting.*disk prepared', text, re.S)
+                and 'System and boot files still need to be copied' in text, text)
+        check_sysfs(guest, 'sda', {'partition_table': 'stale'})
+        require('stale partition table' in guest.command(command, status=1), 'repeated preparation')
+    require(digest(small, 0, small.stat().st_size) == neighbor, 'preparation modified neighbor')
+    subprocess.run(['sfdisk', '--verify', image], check=True)
+    with image.open('rb') as disk:
+        primary = disk.read(34 * 512)
+        disk.seek(size - 33 * 512)
+        entries = validate_gpt(primary + disk.read(), 512, size // 512,
+                               [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
+    check_filesystem(image, entries[0], '.fat', ['fsck.fat', '-n'])
+    check_filesystem(image, entries[1], '.ext2', ['e2fsck', '-fn'])
+    print('PASS prepare-disk: write-free refusals, GPT, FAT32 and Ext2', flush=True)
+
+
+def installer_preflight(folder, parser, sector, total):
+    image = folder / 'preflight.img'
+    size = sector * total
+    with image.open('w+b', buffering=0) as disk:
+        disk.truncate(size)
+        disk.write(b'original disk')
+        before = digest(image, 0, size)
+        for case, reason in [('fat-allocation', 'FAT32: out of memory'),
+                             ('entropy', 'Ext2: cannot generate filesystem UUID'),
+                             ('allocation', 'Ext2: out of memory'), ('gpt', None),
+                             ('write-gpt', None), ('write-fat', None), ('write-ext', None),
+                             ('success', None)]:
+            result = subprocess.run([parser, 'installer', case, str(sector), str(total)], cwd=folder,
+                                    stdin=disk, capture_output=True, text=True, timeout=120)
+            require(result.returncode == 0, f'{case}: {result.stderr} {result.stdout}')
+            if reason:
+                require(result.stderr.strip() == f'szpontinstall: /dev/sda: {reason}' and
+                        result.stdout.strip() == 'installer writes=0', result.stderr + result.stdout)
+                require(image.stat().st_size == size and digest(image, 0, size) == before,
+                        f'{case}: disk changed during filesystem preparation')
+        for group in (0, 1, 3, 5, 7, 9, 25, 27, 49):
+            disk.seek((513 + group * 128) * MIB + (104 if group else 1128))
+            fsid = uuid.UUID(bytes=disk.read(16))
+            require(fsid == uuid.UUID(bytes=b'\xff' * 16, version=4), f'Ext2 UUID group {group}')
+    image.unlink()
+    print(f'PASS installer preflight ({sector} B): zero writes, SHA-256, UUID copies', flush=True)
+
+
+def installer_host(folder, parser, iso):
+    # QEMU's ide-hd rejects 4Kn. Exercise the same CLI against a sysfs fixture
+    # with a partition whose name and directory order do not imply its parent.
+    source = Path(__file__).resolve().parents[1] / 'userland/bin/szpontinstall.c'
+    binary = folder / 'szpontinstall'
+    subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-D_DEFAULT_SOURCE',
+                   '-idirafter', source.parents[2] / 'kernel/include/uapi',
+                   '-DBLOCK_ROOT="block"', source, source.with_name('install_gpt.c'),
+                   source.with_name('install_gpt_io.c'), source.with_name('install_io.c'),
+                   source.with_name('install_fat32.c'), source.with_name('install_ext2.c'), '-o', binary], check=True)
+    root = folder / 'block'
+
+    def run(*args, status=0):
+        result = subprocess.run([binary, *args], cwd=folder, text=True, capture_output=True, timeout=5)
+        require(result.returncode == status, f'{args}: {result.returncode}: {result.stderr} {result.stdout}')
+        return result
+
+    require('Exit: 0' in run('--help').stdout, 'help without sysfs')
+    target, confirm = ('--disk', '/dev/sda'), ('--confirm-erase', '/dev/sda')
+    for write in ('--write-gpt', '--prepare-disk'):
+        full = (write, *target, *confirm)
+        for invalid in [(write,), (write, *target), (write, *confirm), (*target, *confirm),
+                        (*full, '--write-gpt'), (*full, '--prepare-disk'), (*full, *target),
+                        (*full, *confirm), ('--list', *full), (*full, '--dry-run'),
+                        (*full[:-1], '/dev/sda1'), (*full[:-1], '/dev/SDA'),
+                        full[:-1], ('--dry-run', *target, *confirm)]:
+            run(*invalid, status=2)
+    require('cannot enumerate' in run('--list', status=1).stderr, 'missing sysfs')
+    root.mkdir()
+    require('No disks detected' in run('--list').stdout, 'no disks')
+    for name, attrs in [('sdb', {'size': '98304', 'queue/logical_block_size': '4096'}),
+                        ('sda', {}), ('child', {'parent': 'sdb', 'partition': '7', 'start': '2048',
+                                                'size': '3072', 'ro': '1'})]:
+        (root / name / 'queue').mkdir(parents=True)
+        for key, value in attrs.items():
+            (root / name / key).write_text(value + '\n')
+    text = run('--disk', '/dev/sdb').stdout
+    require('/dev/sda' not in text and '/dev/sdb  48 MiB' in text and 'sector=4096 B' in text
+            and 'mounted=unknown  partition_table=unknown' in text
+            and 'model=unknown' in text and '/dev/child  1.5 MiB  ro' in text
+            and 'partition=7  start=1 MiB' in text and 'PARTUUID=unknown' in text, text)
+    for table, mounted in [('gpt-extra', '00'), ('gpt\0bad', '0\0bad'), ('gpt\nmbr', '2'), ('x' * 40, '1 ' )]:
+        (root / 'sdb/partition_table').write_text(table + '\n')
+        (root / 'sdb/mounted').write_text(mounted + '\n')
+        text = run('--disk', '/dev/sdb').stdout
+        require('mounted=unknown  partition_table=unknown' in text, text)
+    for table in ('stale', 'io-error', 'incomplete'):
+        (root / 'sdb/partition_table').write_text(table + '\n')
+        require(f'partition_table={table}' in run('--list').stdout, table)
+    require('invalid argument' in run('--disk', status=2).stderr, 'missing argument diagnostic')
+    require('disk not found' in run('--disk', '/dev/child', status=1).stderr, 'partition as disk')
+    run('--list', '--list', status=2)
+    run('--disk', '/dev/../sdb', status=2)
+    run('--disk', '/dev/missing', status=1)
+
+    args = ('--dry-run', '--disk', '/dev/sda')
+    for invalid in [('--dry-run',), (*args, '--list'), ('--list', *args), (*args, '--dry-run'),
+                    (*args, '--disk', '/dev/sdb'), ('--dry-run', '--disk', 'sda')]:
+        run(*invalid, status=2)
+    for name, reason in [('child', 'partition'), ('missing', 'not found')]:
+        require(reason in run('--dry-run', '--disk', '/dev/' + name, status=1).stderr, reason)
+
+    def set_attr(key, value):
+        (root / 'sda' / key).write_text(f'{value}\n')
+
+    for key, value in [('ro', 0), ('mounted', 0), ('partition_table', 'unrecognized')]:
+        set_attr(key, value)
+    for sector, backup in [(512, 33), (4096, 5)]:
+        set_attr('queue/logical_block_size', sector)
+        ratio = sector // 512
+        minimum = 8705 * MIB // sector + backup
+        for total in (minimum, 8706 * MIB // sector, ((1 << 64) - 1) // sector):
+            set_attr('size', total * ratio)
+            if total == minimum:
+                installer_preflight(folder, parser, sector, total)
+            text = run(*args).stdout
+            ranges = check_plan(text, sector, total)
+            generated_gpt(parser, iso, folder, sector, total, ranges)
+            require('Unrecognized contents; disk may contain data' in text
+                    and text == run('--disk', '/dev/sda', '--dry-run').stdout, text)
+        for total in (1, minimum - 1):
+            set_attr('size', total * ratio)
+            require('insufficient capacity' in run(*args, status=1).stderr, 'undersized disk')
+    set_attr('size', 8706 * 2048)
+    for table in ('mbr', 'gpt'):
+        set_attr('partition_table', table)
+        require(f'Existing valid partition table: {table}' in run(*args).stdout, table)
+    for key, value, reason in [('mounted', '1', 'mounted'), ('mounted', '', 'mount state'),
+                               ('ro', '1', 'read-only'), ('ro', '2', 'access mode'),
+                               ('size', 8706 * 2048 + 1, 'geometry'), ('size', 1 << 55, 'size'),
+                               ('size', (1 << 64) - 1, 'size'), ('size', 1 << 64, 'size'),
+                               ('queue/logical_block_size', 1536, 'logical sector'),
+                               ('partition_table', '', 'unknown partition table'),
+                               *(( 'partition_table', t, t) for t in ('rejected', 'gpt-degraded', 'io-error', 'incomplete', 'stale'))]:
+        old = (root / 'sda' / key).read_text().strip()
+        set_attr(key, value)
+        result = run(*args, status=1)
+        require(reason in result.stderr and not result.stdout, result)
+        set_attr(key, old)
+
+    def check(path, value, *expected):
+        (root / path).write_text(value + '\n')
+        text = run('--disk', '/dev/sdb').stdout
+        require(all(field in text for field in expected), f'{path}={value!r}: {text}')
+
+    for value in ('', '  ', 'x' * 41, 'A\tB', 'A\r', 'A\nB', 'A\x1b[31m', 'A\x7f', 'A\0B'):
+        check('sdb/model', value, 'model=unknown')
+    for model in ('QEMU HARDDISK', 'ATA SSD-1.0 (SATA/600)', 'A' * 40):
+        check('sdb/model', model, f'model={model}\n')
+    for bad in ('0', '-1', '+1', '01', ' 8', '8 ', '8x', '8\0', '9' * 80, str(1 << 64)):
+        check('child/partition', bad, 'partition=unknown')
+        check('child/start', bad, 'start=unknown')
+        check('sdb/size', bad, '/dev/sdb  unknown')
+    check('sdb/queue/logical_block_size', '512', 'sector=512 B')
+    maximum = (1 << 55) - 1
+    check('sdb/size', str(maximum), '/dev/sdb  16 EiB')
+    check('sdb/size', str(maximum + 1), '/dev/sdb  unknown')
+    check('child/start', str(maximum - 1), '/dev/child  unknown', 'start=unknown')
+    check('sdb/size', '98303', '/dev/sdb  48 MiB')
+    for bad in ('256', '1536', '8192', '0512', '512 B', str(1 << 64)):
+        check('sdb/queue/logical_block_size', bad, 'sector=unknown')
+    check('sdb/queue/logical_block_size', '4096', '/dev/sdb  unknown')
+    check('sdb/size', '98304', '/dev/sdb  48 MiB')
+    check('child/start', '1', 'start=unknown')
+    check('child/start', '95240', '/dev/child  unknown', 'start=unknown')
+    check('child/start', '95232', 'start=46.5 MiB')
+    check('child/size', '3071', '/dev/child  unknown')
+    check('child/size', '3072', '/dev/child  1.5 MiB')
+    check('child/queue/logical_block_size', '512', 'ro  sector=unknown')
+    check('child/queue/logical_block_size', '4096', 'ro  sector=4096 B')
+    check('child/ro', '00', 'access unknown')
+
+    guid = '12345678-9abc-def0-1234-56789abcdef0'
+    check('sdb/partition_table', 'gpt', 'partition_table=gpt')
+    check('child/partition', '8193', 'partition=unknown')
+    check('child/partition', '8192', 'partition=8192 ')
+    for bad in (guid[:-1], guid + '0', guid.replace('-', '_'), guid.replace('f', 'g'),
+                str(uuid.UUID(int=0)), guid + '\0x', 'abcd1234-04'):
+        check('child/partuuid', bad, 'PARTUUID=unknown')
+    check('child/partuuid', guid, f'PARTUUID={guid}')
+    check('sdb/partition_table', 'mbr', 'partition=unknown', 'PARTUUID=unknown')
+    check('child/partition', '4', 'partition=4 ', 'PARTUUID=unknown')
+    for bad in ('00000000-04', 'abcd1234-03', 'abcd1234-05', 'abcd1234-4', 'abcdefgh-04', 'abcd1234_04'):
+        check('child/partuuid', bad, 'PARTUUID=unknown')
+    check('child/partuuid', 'abcd1234-04', 'PARTUUID=abcd1234-04')
+    (root / 'child/partuuid').unlink()
+    check('child/partition', '1', 'partition=1 ', 'PARTUUID=unknown')
+
+    orphan = root / 'orphan'
+    orphan.mkdir()
+    for key, value in [('parent', 'missing'), ('parent', 'sdb\nextra'), ('parent', '../sdb'),
+                       ('partition', ''), ('start', '\0'), ('partuuid', 'x' * 100)]:
+        (orphan / key).write_text(value)
+        run('--disk', '/dev/orphan', status=1)
+        require('Parent disk unavailable:\n  |- /dev/orphan' in run('--list').stdout, key)
+        require('/dev/orphan' not in run('--disk', '/dev/sdb').stdout, key)
+        (orphan / key).unlink()
+    (orphan / 'partition').mkdir()  # read(2) fails with EISDIR even as root
+    result = run('--disk', '/dev/orphan', status=1)
+    require('cannot read block/orphan/partition' in result.stderr, result.stderr)
+    (root / 'bad\x1bname').mkdir()
+    result = run('--list')
+    require('invalid device name' in result.stderr and '\x1b' not in result.stdout + result.stderr, result)
+    print('PASS installer: metadata, geometry, GPT/MBR IDs, orphans, read errors and exit codes', flush=True)
+
+
+def installer_guest(iso, folder, filesystem):
+    images = [folder / f'installer-{letter}.img' for letter in 'abc']
+    a, _ = make_disk(images[0], 'dos', 512, filesystem)
+    b, _ = make_disk(images[1], 'gpt', 512, filesystem, size_mib=64)
+    make_disk(images[2], 'gpt', 512, filesystem, size_mib=8706)
+    originals = [digest(p, 0, p.stat().st_size) for p in images]
+    with Guest(iso, 'installer', images, 512) as guest:
+        reservation = guest.command('blockcheck reserve')
+        capacity = images[0].stat().st_size
+        require('RESERVATION_PASS' in reservation and
+                f'RESERVED_INFO 512 {capacity // 512} {capacity}' in reservation.splitlines(), reservation)
+        text = guest.command('szpontinstall --list')
+        first, sep, second = text.partition('/dev/sdb  64 MiB')
+        require(sep and '/dev/sda  48 MiB' in first and text.count('model=QEMU HARDDISK') == 3, text)
+        second = second.partition('/dev/sdc ')[0]
+        for section, name, ident, count in ((first, 'sda', a, 4), (second, 'sdb', b, 2)):
+            table = 'mbr' if name == 'sda' else 'gpt'
+            require(f'mounted=0  partition_table={table} ' in section, section)
+            require(re.findall(r'\|- /dev/(\w+)', section) == [f'{name}{i}' for i in range(1, count + 1)]
+                    and f'PARTUUID={ident}' in section and f'/dev/{name}2  32 MiB  rw  sector=512 B' in section
+                    and 'partition=2  start=10 MiB' in section, section)
+        filtered = guest.command('szpontinstall --list --disk /dev/sdb')
+        require('/dev/sda' not in filtered and f'PARTUUID={b}' in filtered, filtered)
+        guest.command('mount -t ext2 -o ro /dev/sdb2 /mnt')
+        for dev, state in [('sda', '0'), ('sdb', '1'), ('sdb1', '0'), ('sdb2', '1')]:
+            require(state in guest.command(f'cat /sys/class/block/{dev}/mounted').splitlines(), dev)
+        mounted = guest.command('szpontinstall --disk /dev/sdb')
+        require('mounted=1  partition_table=gpt ' in mounted and 'mounted=1  partition=2 ' in mounted, mounted)
+        guest.command('umount /mnt')
+        require('0' in guest.command('cat /sys/class/block/sdb/mounted').splitlines(), 'still mounted')
+        require('mounted=0  partition_table=gpt ' in guest.command('szpontinstall --list'), 'stale mount')
+        command = 'szpontinstall --dry-run --disk /dev/sdc'
+        plan = guest.command(command)
+        require('Existing valid partition table: gpt' in plan, plan)
+        check_plan(plan, 512, 8706 * 2048)
+        guest.command('mount -t ext2 -o ro /dev/sdc2 /mnt')
+        require('is mounted' in guest.command(command, status=1), 'mounted disk accepted')
+        guest.command('umount /mnt')
+        require('Usage:' in guest.command('szpontinstall --help'), 'help')
+        default = guest.command('szpontinstall')
+        require('Usage:' in default and '/dev/sda1' in default, default)
+        guest.command('szpontinstall --disk /dev/sdz', status=1)
+        guest.command('szpontinstall --disk /dev/sda1', status=1)
+        guest.command('szpontinstall --bad', status=2)
+        guest.command('szpontinstall --disk', status=2)
+    require(originals == [digest(p, 0, p.stat().st_size) for p in images], 'installer modified disk')
+    print('PASS installer: AHCI hierarchy, models, filter, arguments and whole-image SHA256', flush=True)
+
+
+def valid_disks(iso, folder, filesystem, binary):
+    for scheme in ("gpt", "dos"):
+        for sector in (512, 4096):
+            name = f"{scheme}-{sector}"
+            image = folder / f"{name}.img"
+            partuuid, fsuuid = make_disk(image, scheme, sector, filesystem)
+            neighbor = digest(image, 10 * MIB, 32 * MIB)
+            metadata = (digest(image, 0, MIB), digest(image, 46 * MIB, 2 * MIB))
+            count = 4 if scheme == "dos" else 2
+            if sector == 512:
+                with Guest(iso, name, [image], sector, cpus=1) as guest:
+                    for number in range(1, count + 1):
+                        require(str(number) in guest.command(f"cat /sys/class/block/sda{number}/partition").splitlines(), "partition number")
+                    require(str(sector) in guest.command("cat /sys/class/block/sda1/queue/logical_block_size").splitlines(), "logical sector size")
+                    require("PARTITIONCHECK_PASS" in guest.command(f"blockcheck partition /dev/sda1 /dev/sda2 /dev/sda {sector} {MIB // sector}"), "partition I/O")
+                    identifiers(guest, "sda", partuuid, fsuuid)
+            status = 'mbr' if scheme == 'dos' else 'gpt'
+            host_check(binary, iso, name, image, sector, count, partuuid, status)
+            if scheme == 'gpt':
+                for target in ('pmbr', 'primary', 'entries', 'backup-entries', 'backup', 'partial'):
+                    host_check(binary, iso, f'{name}-{target}', image, sector, count, partuuid,
+                               status, fault='stale:' + target)
+            require(digest(image, 10 * MIB, 32 * MIB) == neighbor, "adjacent partition changed")
+            require(metadata == (digest(image, 0, MIB), digest(image, 46 * MIB, 2 * MIB)), "partition metadata changed")
+            with image.open("rb") as disk:
+                for offset in (MIB, 9 * MIB - sector):
+                    disk.seek(offset)
+                    require(disk.read(sector) == b"\x5a" * sector, "partition endpoint write missing")
+            # Break a different primary GPT structure in each geometry. Discover
+            # the same partition after moving the image to the second SATA port.
+            spare = folder / f"spare-{name}.img"
+            with spare.open("xb") as disk:
+                disk.truncate(8 * MIB)
+            host_check(binary, iso, f'spare-{name}', spare, sector, 0, '', 'unrecognized')
+            if scheme == "gpt":
+                change_gpt(image, sector, "primary-crc" if sector == 512 else "primary-table")
+            if sector == 512:
+                with Guest(iso, f"{name}-reordered", [spare, image], sector) as guest:
+                    listing = guest.command('szpontinstall --list')
+                    require('partition_table=unrecognized ' in listing, listing)
+                    if scheme == "gpt":
+                        require('partition_table=gpt-degraded ' in listing, listing)
+                        require("GPT: sdb using backup table" in guest.boot, "backup GPT was not used")
+                    identifiers(guest, "sdb", partuuid, fsuuid)
+            else:
+                host_check(binary, iso, f"{name}-backup", image, sector, count, partuuid,
+                           'gpt-degraded' if scheme == 'gpt' else 'mbr')
+            print(f"PASS {name}: endpoints, bounds, mounted aliases, neighbor SHA256, mount/write race"
+                  + (", identifiers, disk order (QEMU 1/4 CPU)" if sector == 512 else " (host; QEMU AHCI requires 512 B)"), flush=True)
+
+
+def damaged_disks(iso, folder, filesystem, binary):
+    for sector in (512, 4096):
+        base = folder / f"damaged-base-{sector}.img"
+        partuuid, _ = make_disk(base, "gpt", sector, filesystem)
+        last = base.stat().st_size // sector - 1
+        for lba in (0, 1, 2, last - 1, last):
+            host_check(binary, iso, f'io-{sector}-{lba}', base, sector, 0, partuuid, 'io-error',
+                       readonly=True, fault=f'read:{lba}')
+        # Scratch sector, staging array, each GPT copy, then second partition.
+        for fault in ('alloc:1', 'alloc:2', 'alloc:3', 'alloc:4', 'alloc:6', 'register'):
+            count = 1 if fault in ('alloc:6', 'register') else 0
+            host_check(binary, iso, f'{fault.replace(":", "-")}-{sector}', base, sector, count, partuuid,
+                       'incomplete', readonly=True, fault=fault)
+        statuses = {'backup-crc': 'gpt-degraded', 'readonly': 'gpt'}
+        changes = ("both-crc", "both-tables", "overlap", "outside", "mismatch", "backup-crc", "readonly")
+        for batch in range(0, len(changes), 5):
+            cases = changes[batch:batch + 5]
+            images = []
+            for change in cases:
+                image = folder / f"{change}-{sector}.img"
+                shutil.copyfile(base, image)
+                change_gpt(image, sector, change)
+                images.append(image)
+            originals = [digest(image, 0, image.stat().st_size) for image in images]
+            for image, change in zip(images, cases):
+                host_check(binary, iso, f"{change}-{sector}", image, sector,
+                           2 if change in statuses else 0, partuuid, statuses.get(change, 'rejected'), readonly=True)
+            if sector == 512:
+                with Guest(iso, f"damaged-{sector}-{batch}", images, sector) as guest:
+                    listing = guest.command('szpontinstall --list')
+                    require(re.findall(r'partition_table=(\S+)', listing) ==
+                            [statuses.get(case, 'rejected') for case in cases], listing)
+                    if 'readonly' in cases:
+                        require('/dev/sdb1  8 MiB  ro' in listing, listing)
+                    else:
+                        require(listing.count('No partitions detected; disk contents unknown.') == len(images)
+                                and 'empty' not in listing.lower() and 'safe' not in listing.lower(), listing)
+                    for index, change in enumerate(cases):
+                        name = "sd" + chr(ord('a') + index)
+                        if change in ("backup-crc", "readonly"):
+                            guest.command(f"cat /sys/class/block/{name}1/partition")
+                            if change == "readonly":
+                                require("1" in guest.command(f"cat /sys/class/block/{name}1/ro").splitlines(), "read-only attribute")
+                                require("READONLYCHECK_PASS" in guest.command(f"blockcheck readonly /dev/{name}1"), "read-only write rejection")
+                        else:
+                            require(f"rejected partition table on {name}" in guest.boot, f"accepted damaged GPT: {change}")
+                            require(f"{name}1" not in guest.command("ls /sys/class/block").split(),
+                                    f"published partition from damaged GPT: {change}")
+            require(originals == [digest(image, 0, image.stat().st_size) for image in images], "damaged/readonly disk was modified")
+        print(f"PASS damaged GPT {sector}: header/table CRC, overlap, bounds, copies, readonly", flush=True)
+
+
+def ambiguous_disks(iso, folder, filesystem):
+    first, second = folder / "duplicate-a.img", folder / "duplicate-b.img"
+    partuuid, fsuuid = make_disk(first, "gpt", 512, filesystem)
+    shutil.copyfile(first, second)
+    with Guest(iso, "ambiguous", [first, second], 512) as guest:
+        for selector in (f"PARTUUID={partuuid}", f"UUID={fsuuid}", "LABEL=PartitionTest"):
+            text = guest.command(f"mount -t ext2 {selector} /mnt", status=1)
+            require("ambiguous device identifier" in text, "duplicate identifier was not rejected")
+        require("ext2" not in guest.command("mount"), "ambiguous volume mounted")
+    print("PASS ambiguous PARTUUID, UUID and LABEL", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("iso", type=Path)
+    args = parser.parse_args()
+    try:
+        check_tools("partitions")
+    except DependencyError as exc:
+        parser.exit(1, f"{exc}\n")
+    iso = args.iso.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="partitions-", dir=iso.parent) as tmp:
+        folder = Path(tmp)
+        filesystem = folder / "filesystem.img"
+        make_ext2_image(filesystem, 32, 4096, label="PartitionTest")
+        binary = compile_host(folder)
+        generated_ext2(binary, folder)
+        installer_host(folder, binary, iso)
+        reserved_gpt(iso, folder, filesystem)
+        reserved_gpt(iso, folder, filesystem, cli=True)
+        prepare_disk(iso, folder, filesystem)
+        installer_guest(iso, folder, filesystem)
+        valid_disks(iso, folder, filesystem, binary)
+        damaged_disks(iso, folder, filesystem, binary)
+        ambiguous_disks(iso, folder, filesystem)
+
+
+if __name__ == "__main__":
+    main()

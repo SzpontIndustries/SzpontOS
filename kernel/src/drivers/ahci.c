@@ -6,7 +6,12 @@
 
 #include <drivers/ahci.h>
 #include <drivers/pci.h>
-#include <drivers/block.h>
+#include <drivers/ata.h>
+#include <drivers/dma.h>
+#include <drivers/ioapic.h>
+#include <drivers/rtc.h>
+#include <arch/x86_64/idt.h>
+#include <sched/sched.h>
 #include <mm/vmm.h>
 #include <mm/heap.h>
 #include <mm/pmm.h>
@@ -39,7 +44,9 @@
 
 #define ATA_CMD_READ_DMA_EXT 0x25
 #define ATA_CMD_WRITE_DMA_EXT 0x35
-#define ATA_CMD_IDENTIFY 0xEC
+#define ATA_CMD_FLUSH_EXT 0xEA
+#define AHCI_MSI_VECTOR 0x50
+#define AHCI_ERROR_MASK ((1U << 30) | (1U << 29) | (1U << 28) | (1U << 27))
 
 /* AHCI Port Memory Structure */
 typedef struct hba_port {
@@ -144,8 +151,10 @@ typedef struct hba_cmd_tbl {
 typedef struct ahci_device {
     hba_port_t *port;
     int port_num;
-    uint64_t sector_count;
-    char name[16];
+    block_device_t block;
+    wait_queue_t completion;
+    uint32_t errors;
+    bool offline;
     hba_cmd_header_t *cmd_headers;
     uintptr_t cmd_headers_phys;
     hba_cmd_tbl_t *cmd_tbl;
@@ -158,81 +167,106 @@ typedef struct ahci_device {
 static ahci_device_t g_sata_devices[MAX_AHCI_DEVICES];
 static size_t g_sata_dev_count = 0;
 static bool g_ahci_active = false;
+static hba_mem_t *controller;
+static bool use_msi;
 
 static void *alloc_dma_zero(size_t bytes, uintptr_t *out_phys) {
-    size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
-    uintptr_t phys = pmm_alloc_pages(pages);
-    if (!phys)
-        return NULL;
-
-    void *virt = PHYS_TO_VIRT(phys);
-    memset(virt, 0, pages * PAGE_SIZE);
-    if (out_phys)
-        *out_phys = phys;
-    return virt;
+    return dma_alloc_zero(bytes, out_phys, controller->cap & (1U << 31));
 }
 
-static void port_stop_cmd(hba_port_t *port) {
+static bool port_stop_cmd(hba_port_t *port) {
     port->cmd &= ~HBA_PORT_CMD_ST;
+    uint64_t start = rtc_get_monotonic_ns();
+    while (port->cmd & HBA_PORT_CMD_CR) {
+        if (rtc_get_monotonic_ns() - start > 500000000ULL) return false;
+        udelay(10);
+    }
     port->cmd &= ~HBA_PORT_CMD_FRE;
+    while (port->cmd & HBA_PORT_CMD_FR) {
+        if (rtc_get_monotonic_ns() - start > 1000000000ULL) return false;
+        udelay(10);
+    }
+    return true;
+}
 
-    int timeout = 50000;
-    while (--timeout) {
-        if (port->cmd & HBA_PORT_CMD_FR)
-            continue;
-        if (port->cmd & HBA_PORT_CMD_CR)
-            continue;
-        break;
+static void ahci_interrupt(interrupt_frame_t *frame) {
+    UNUSED(frame);
+    uint32_t pending = controller->is;
+    for (size_t i = 0; i < g_sata_dev_count; ++i) {
+        ahci_device_t *dev = &g_sata_devices[i];
+        if (!(pending & (1U << dev->port_num))) continue;
+        uint32_t status = dev->port->is;
+        if (status & AHCI_ERROR_MASK)
+            __atomic_fetch_or(&dev->errors, status & AHCI_ERROR_MASK, __ATOMIC_RELEASE);
+        dev->port->is = status;
+        controller->is = 1U << dev->port_num;
+        wait_queue_wake_all(&dev->completion);
     }
 }
 
-static void port_start_cmd(hba_port_t *port) {
-    while (port->cmd & HBA_PORT_CMD_CR)
-        ;
-    port->cmd |= HBA_PORT_CMD_FRE;
-    port->cmd |= HBA_PORT_CMD_ST;
+/* A failed non-NCQ command can leave PxCI set. Stop the engine before
+ * releasing its DMA pages, then rearm the same slot for a later retry. */
+static bool ahci_abort(ahci_device_t *dev, bool task_error) {
+    hba_port_t *port = dev->port;
+    uint32_t interrupts = port->ie;
+    port->ie = 0;
+    dev->offline = true;
+    if (!port_stop_cmd(port)) return false;
+    port->serr = UINT32_MAX;
+    port->is = UINT32_MAX;
+    controller->is = 1U << dev->port_num;
+    if (task_error && !port->ci && !(port->tfd & (HBA_PORT_TFD_BSY | HBA_PORT_TFD_DRQ)) &&
+        (port->ssts & 0xf) == 3) {
+        port->cmd |= HBA_PORT_CMD_FRE;
+        port->cmd |= HBA_PORT_CMD_ST;
+        port->ie = interrupts;
+        dev->offline = false;
+    }
+    return true;
 }
 
-static int ahci_port_read_write_sectors(ahci_device_t *dev, uint64_t lba, uint32_t count, void *buf, bool is_write) {
+static int ahci_command(ahci_device_t *dev, uint8_t command, uint64_t lba, uint32_t count, void *buf) {
+    if (dev->offline) return -5;
     hba_port_t *port = dev->port;
+    size_t bytes = command == ATA_CMD_IDENTIFY ? 512 : count * dev->block.sector_size;
+    bool is_write = command == ATA_CMD_WRITE_DMA_EXT;
+    __atomic_store_n(&dev->errors, 0, __ATOMIC_RELEASE);
     port->is = (uint32_t)-1; /* Clear interrupt status */
 
     /* Setup Command Header (Slot 0) */
     hba_cmd_header_t *cmd_hdr = &dev->cmd_headers[0];
     cmd_hdr->cfl = sizeof(fis_reg_h2d_t) / sizeof(uint32_t);
     cmd_hdr->w = is_write ? 1 : 0;
-    cmd_hdr->prdtl = 1;
+    cmd_hdr->prdtl = bytes ? 1 : 0;
+    cmd_hdr->prdbc = 0;
     cmd_hdr->ctba = (uint32_t)(dev->cmd_tbl_phys & 0xFFFFFFFF);
     cmd_hdr->ctbau = (uint32_t)((dev->cmd_tbl_phys >> 32) & 0xFFFFFFFF);
 
     /* Allocate or map DMA buffer for the transfer */
     uintptr_t buf_phys = 0;
-    void *dma_buf = alloc_dma_zero(count * 512, &buf_phys);
-    if (!dma_buf)
-        return -1;
-
-    if (is_write) {
-        memcpy(dma_buf, buf, count * 512);
+    void *dma_buf = NULL;
+    if (bytes) {
+        dma_buf = alloc_dma_zero(bytes, &buf_phys);
+        if (!dma_buf) return -12;
+        if (is_write) memcpy(dma_buf, buf, bytes);
+        hba_prdt_entry_t *prdt = &dev->cmd_tbl->prdt_entries[0];
+        prdt->dba = (uint32_t)buf_phys;
+        prdt->dbau = (uint32_t)(buf_phys >> 32);
+        prdt->dbc = bytes - 1;
+        prdt->i = 1;
     }
-
-    /* Setup PRDT Entry 0 */
-    hba_prdt_entry_t *prdt = &dev->cmd_tbl->prdt_entries[0];
-    prdt->dba = (uint32_t)(buf_phys & 0xFFFFFFFF);
-    prdt->dbau = (uint32_t)((buf_phys >> 32) & 0xFFFFFFFF);
-    prdt->dbc = (count * 512) - 1; /* 512 bytes per sector, 0-indexed */
-    prdt->i = 1;
 
     /* Setup Command FIS */
     fis_reg_h2d_t *cmdfis = (fis_reg_h2d_t *)dev->cmd_tbl->cfis;
     memset(cmdfis, 0, sizeof(fis_reg_h2d_t));
     cmdfis->fis_type = FIS_TYPE_REG_H2D;
     cmdfis->c = 1; /* Command */
-    cmdfis->command = is_write ? ATA_CMD_WRITE_DMA_EXT : ATA_CMD_READ_DMA_EXT;
+    cmdfis->command = command;
 
     cmdfis->lba0 = (uint8_t)lba;
     cmdfis->lba1 = (uint8_t)(lba >> 8);
     cmdfis->lba2 = (uint8_t)(lba >> 16);
-    cmdfis->device = 1 << 6; /* LBA mode */
+    cmdfis->device = count ? 1 << 6 : 0;
 
     cmdfis->lba3 = (uint8_t)(lba >> 24);
     cmdfis->lba4 = (uint8_t)(lba >> 32);
@@ -241,49 +275,68 @@ static int ahci_port_read_write_sectors(ahci_device_t *dev, uint64_t lba, uint32
     cmdfis->countl = (uint8_t)(count & 0xFF);
     cmdfis->counth = (uint8_t)((count >> 8) & 0xFF);
 
-    /* Issue Command to Slot 0 */
-    port->ci = 1 << 0;
-
-    /* Wait for completion */
-    int timeout = 1000000;
-    while (--timeout) {
-        if ((port->ci & (1 << 0)) == 0) {
-            break;
+    bool can_sleep = sched_is_started() && sched_get_current_thread();
+    uint64_t start = rtc_get_monotonic_ns();
+    int rc = 0;
+    while (port->tfd & (HBA_PORT_TFD_BSY | HBA_PORT_TFD_DRQ)) {
+        if (rtc_get_monotonic_ns() - start >= 1000000000ULL) {
+            rc = -110;
+            goto done;
         }
-        if (port->tfd & HBA_PORT_TFD_ERR) {
-            klog_error("AHCI: Disk error on port %d (TFD: 0x%08x)", dev->port_num, port->tfd);
-            pmm_free_pages(buf_phys, (count * 512 + PAGE_SIZE - 1) / PAGE_SIZE);
-            return -1;
+        if (can_sleep) thread_sleep(1);
+        else udelay(10);
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    port->ci = 1;
+    while (port->ci & 1) {
+        /* The previous completion's PxTFD.ERR remains until the next FIS. */
+        uint32_t errors = (port->is & AHCI_ERROR_MASK) | __atomic_load_n(&dev->errors, __ATOMIC_ACQUIRE);
+        if (errors || rtc_get_monotonic_ns() - start > 5000000000ULL) {
+            klog_error("AHCI: Failed command 0x%x on port %d", command, dev->port_num);
+            /* DMA memory must remain pinned if the command engine won't stop. */
+            if (!ahci_abort(dev, errors == (1U << 30))) return -5;
+            rc = -5;
+            goto done;
         }
-        io_wait();
+        if (!can_sleep) {
+            udelay(5);
+        } else if (use_msi) {
+            wait_node_t waiter;
+            wait_queue_prepare(&dev->completion, &waiter, NULL);
+            if (port->ci & 1) wait_queue_commit_timeout(&dev->completion, &waiter, 10, true);
+            else wait_queue_cancel(&dev->completion, &waiter);
+        } else {
+            thread_sleep(1);
+        }
     }
-
-    if (timeout == 0) {
-        klog_error("AHCI: Command timed out on port %d", dev->port_num);
-        pmm_free_pages(buf_phys, (count * 512 + PAGE_SIZE - 1) / PAGE_SIZE);
-        return -1;
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if ((port->tfd & HBA_PORT_TFD_ERR) || (port->is & AHCI_ERROR_MASK) ||
+        __atomic_load_n(&dev->errors, __ATOMIC_ACQUIRE) || cmd_hdr->prdbc != bytes) {
+        rc = -5;
+    } else if (bytes && !is_write) {
+        memcpy(buf, dma_buf, bytes);
     }
-
-    if (!is_write) {
-        memcpy(buf, dma_buf, count * 512);
-    }
-
-    pmm_free_pages(buf_phys, (count * 512 + PAGE_SIZE - 1) / PAGE_SIZE);
-    return 0;
+done:
+    if (buf_phys) pmm_free_pages(buf_phys, DIV_ROUND_UP(bytes, PAGE_SIZE));
+    return rc;
 }
 
 static int ahci_block_read(block_device_t *bdev, uint64_t sector, uint32_t count, void *buf) {
     ahci_device_t *dev = (ahci_device_t *)bdev->driver_data;
     if (!dev)
         return -1;
-    return ahci_port_read_write_sectors(dev, sector, count, buf, false);
+    return ahci_command(dev, ATA_CMD_READ_DMA_EXT, sector, count, buf);
 }
 
 static int ahci_block_write(block_device_t *bdev, uint64_t sector, uint32_t count, const void *buf) {
     ahci_device_t *dev = (ahci_device_t *)bdev->driver_data;
     if (!dev)
         return -1;
-    return ahci_port_read_write_sectors(dev, sector, count, (void *)buf, true);
+    return ahci_command(dev, ATA_CMD_WRITE_DMA_EXT, sector, count, (void *)buf);
+}
+
+static int ahci_flush(block_device_t *bdev) {
+    return ahci_command(bdev->driver_data, ATA_CMD_FLUSH_EXT, 0, 0, NULL);
 }
 
 static void ahci_init_port(hba_mem_t *abar, int port_num) {
@@ -305,53 +358,62 @@ static void ahci_init_port(hba_mem_t *abar, int port_num) {
 
     klog_info("AHCI: SATA hard disk found on Port %d (DET: 0x%x, SIG: 0x%08x)", port_num, det, sig);
 
-    port_stop_cmd(port);
+    if (g_sata_dev_count >= MAX_AHCI_DEVICES || !port_stop_cmd(port)) return;
+    port->ie = 0;
 
     ahci_device_t *dev = &g_sata_devices[g_sata_dev_count];
     memset(dev, 0, sizeof(ahci_device_t));
     dev->port = port;
     dev->port_num = port_num;
+    wait_queue_init(&dev->completion);
 
     /* 1. Allocate Command List (1 KiB, 32 entries) */
     dev->cmd_headers = (hba_cmd_header_t *)alloc_dma_zero(sizeof(hba_cmd_header_t) * 32, &dev->cmd_headers_phys);
+    if (!dev->cmd_headers) return;
     port->clb = (uint32_t)(dev->cmd_headers_phys & 0xFFFFFFFF);
     port->clbu = (uint32_t)((dev->cmd_headers_phys >> 32) & 0xFFFFFFFF);
 
     /* 2. Allocate Received FIS (256 bytes) */
     dev->received_fis = alloc_dma_zero(256, &dev->received_fis_phys);
+    if (!dev->received_fis) goto fail;
     port->fb = (uint32_t)(dev->received_fis_phys & 0xFFFFFFFF);
     port->fbu = (uint32_t)((dev->received_fis_phys >> 32) & 0xFFFFFFFF);
 
     /* 3. Allocate Command Table for Slot 0 */
     dev->cmd_tbl = (hba_cmd_tbl_t *)alloc_dma_zero(sizeof(hba_cmd_tbl_t), &dev->cmd_tbl_phys);
+    if (!dev->cmd_tbl) goto fail;
+    port->serr = UINT32_MAX;
+    port->cmd |= HBA_PORT_CMD_FRE;
+    port->cmd |= HBA_PORT_CMD_ST;
 
-    port_start_cmd(port);
-
-    /* Assign disk name (sda, sdb, sdc, ...) */
-    dev->name[0] = 's';
-    dev->name[1] = 'd';
-    dev->name[2] = (char)('a' + g_sata_dev_count);
-    dev->name[3] = '\0';
-
-    dev->sector_count = 2097152; /* Default 1 GiB capacity if not identified */
-
-    /* Register with Block Device Layer */
-    block_device_t *bdev = (block_device_t *)kmalloc(sizeof(block_device_t));
-    if (bdev) {
-        memset(bdev, 0, sizeof(block_device_t));
-        strncpy(bdev->name, dev->name, sizeof(bdev->name) - 1);
-        bdev->sector_size = 512;
-        bdev->sector_count = dev->sector_count;
-        bdev->driver_data = dev;
-        bdev->read_blocks = ahci_block_read;
-        bdev->write_blocks = ahci_block_write;
-        block_device_register(bdev);
+    uint16_t id[256];
+    if (ahci_command(dev, ATA_CMD_IDENTIFY, 0, 0, id) || !(id[83] & (1U << 10))) goto fail;
+    block_device_t *disk = &dev->block;
+    ata_decode_model(disk, id);
+    memcpy(&disk->sector_count, &id[100], sizeof(disk->sector_count));
+    if (disk->sector_count > (1ULL << 48)) goto fail;
+    disk->sector_size = 512;
+    if ((id[106] & 0xD000) == 0x5000) {
+        uint32_t words = id[117] | ((uint32_t)id[118] << 16);
+        if (words < 256 || words > PAGE_SIZE / 2) goto fail;
+        disk->sector_size = 2 * words;
     }
-
-    klog_info("AHCI: Registered SATA block device '/dev/%s' (%lu MiB)", dev->name,
-              (dev->sector_count * 512) / (1024 * 1024));
-
+    ksnprintf(disk->name, sizeof(disk->name), "sd%c", (int)('a' + g_sata_dev_count));
+    disk->max_sectors = 128 * 1024 / disk->sector_size;
+    disk->driver_data = dev;
+    disk->read_blocks = ahci_block_read;
+    disk->write_blocks = ahci_block_write;
+    disk->flush = ahci_flush;
+    if (block_device_register(disk)) goto fail;
     g_sata_dev_count++;
+    return;
+
+fail:
+    klog_error("AHCI: Could not initialize port %d", port_num);
+    if (!port_stop_cmd(port)) return;
+    if (dev->cmd_tbl_phys) pmm_free_page(dev->cmd_tbl_phys);
+    if (dev->received_fis_phys) pmm_free_page(dev->received_fis_phys);
+    pmm_free_page(dev->cmd_headers_phys);
 }
 
 void ahci_init(void) {
@@ -363,23 +425,16 @@ void ahci_init(void) {
 
     pci_enable_bus_mastering(pci_dev);
 
-    uintptr_t abar_phys = pci_dev->bar[5] & ~0xFFF;
-    if (!abar_phys) {
+    controller = (hba_mem_t *)pci_map_bar_uc(pci_dev, 5, sizeof(hba_mem_t));
+    if (!controller) {
         klog_warn("AHCI: Controller BAR5 (ABAR) is invalid");
         return;
     }
 
-    /* Map AHCI MMIO Space */
-    for (size_t p = 0; p < 8; p++) {
-        uintptr_t v = (uintptr_t)PHYS_TO_VIRT(abar_phys + p * PAGE_SIZE);
-        vmm_map_page(&g_kernel_pagemap, v, abar_phys + p * PAGE_SIZE,
-                     VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | VMM_FLAG_CACHE_DISABLE);
-    }
-
-    hba_mem_t *abar = (hba_mem_t *)PHYS_TO_VIRT(abar_phys);
+    hba_mem_t *abar = controller;
 
     /* Enable AHCI Mode in Generic Host Control */
-    abar->ghc |= HBA_GHC_AE;
+    abar->ghc = (abar->ghc | HBA_GHC_AE) & ~2U;
 
     uint32_t pi = abar->pi;
     uint32_t vs = abar->vs;
@@ -394,6 +449,18 @@ void ahci_init(void) {
 
     if (g_sata_dev_count > 0) {
         g_ahci_active = true;
+        if (ioapic_is_active()) {
+            isr_register_handler(AHCI_MSI_VECTOR, ahci_interrupt);
+            use_msi = pci_enable_msi(pci_dev, AHCI_MSI_VECTOR);
+        }
+        if (use_msi) {
+            for (size_t i = 0; i < g_sata_dev_count; ++i) {
+                g_sata_devices[i].port->is = UINT32_MAX;
+                g_sata_devices[i].port->ie = AHCI_ERROR_MASK | 1U;
+            }
+            abar->is = UINT32_MAX;
+            abar->ghc |= 2U;
+        }
     }
 }
 

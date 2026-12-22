@@ -422,14 +422,28 @@ char *strerror(int errnum) {
         return "Cannot allocate memory";
     case EACCES:
         return "Permission denied";
+    case EBUSY:
+        return "Device or resource busy";
     case EEXIST:
         return "File exists";
+    case EXDEV:
+        return "Cross-device link";
+    case ENODEV:
+        return "No such device";
     case ENOTDIR:
         return "Not a directory";
     case EISDIR:
         return "Is a directory";
     case EINVAL:
         return "Invalid argument";
+    case EFBIG:
+        return "File too large";
+    case ENOSPC:
+        return "No space left on device";
+    case EROFS:
+        return "Read-only file system";
+    case ENOTEMPTY:
+        return "Directory not empty";
     case ENOSYS:
         return "Function not implemented";
     default:

@@ -30,8 +30,8 @@ run-stress: $(ISO_IMAGE)
 	@./scripts/run_qemu.sh $(ISO_IMAGE) --timing-stress
 
 # Run in headless QEMU (terminal only)
-run-cli: $(ISO_IMAGE)
-	@./scripts/run_qemu.sh $(ISO_IMAGE) --headless
+run-cli: iso-cli
+	@./scripts/run_qemu.sh $(BUILD_DIR)/cli/$(OS_NAME).iso --headless
 
 # Run in graphical QEMU with GDB debug stub
 debug: $(ISO_IMAGE)

@@ -6,6 +6,11 @@
 #include <drivers/virtio_gpu.h>
 #include <drivers/framebuffer.h>
 #include <drivers/pci.h>
+#include <drivers/dma.h>
+#include <drivers/scanout.h>
+#include <drivers/virtqueue_wait.h>
+#include <sched/sched.h>
+#include <arch/x86_64/io.h>
 #include <mm/pmm.h>
 #include <mm/vmm.h>
 #include <mm/heap.h>
@@ -16,20 +21,56 @@
 static bool g_virtio_gpu_active = false;
 static spinlock_t g_virtio_gpu_lock = SPINLOCK_INIT;
 
+/* The polling transaction must not be preempted by a console writer on the
+ * same CPU. The scheduler can switch kernel threads from its timer interrupt;
+ * a plain spinlock would then strand its owner while the next thread spins.
+ * This is still the synchronous path, not the future sleepable GPU submit. */
+static uint64_t virtio_gpu_lock(void) {
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
+    return flags;
+}
+
+static void virtio_gpu_unlock(uint64_t flags) {
+    spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+}
+
 static pci_device_t *g_vgpu_pci = NULL;
-static volatile virtio_pci_common_cfg_t *g_common_cfg = NULL;
-static volatile uint8_t *g_notify_base = NULL;
-static uint32_t g_notify_mult = 0;
-static volatile uint8_t *g_device_cfg = NULL;
+static virtio_pci_t g_transport;
 
 static uint16_t g_ctrl_qsize = 0;
-static vring_desc_t *g_ctrl_desc = NULL;
-static vring_avail_t *g_ctrl_avail = NULL;
-static vring_used_t *g_ctrl_used = NULL;
-static uint16_t g_ctrl_last_used_idx = 0;
+static virtqueue_t g_ctrl_queue;
+static virtqueue_slot_t *g_ctrl_slots = NULL;
+static bool g_ctrl_failed = false;
+static bool g_dma_quarantined = false;
 static volatile uint16_t *g_ctrl_notify_addr = NULL;
+static int g_irq_vector = -1;
+static uint64_t g_irq_count;
+static wait_queue_t g_completion_wq, g_present_wq;
+static thread_t *g_present_thread;
+static bool g_deferred_present;
+static scanout_t g_scanout;
+static uint32_t *g_staging;
+static uint64_t g_wait_sleeps, g_present_count;
 
-#define VGPU_SCRATCH_SIZE (512 * 1024)
+/* Do not take the GPU/DRM/console locks here: the interrupted command path can
+ * hold them while polling. MSI-X does not require the legacy ISR bit to be set,
+ * but reading it acknowledges any configuration/legacy status before EOI. */
+static void virtio_gpu_interrupt(void *arg) {
+    virtio_pci_t *transport = arg;
+    (void)mmio_read8(transport->isr);
+    __atomic_fetch_add(&g_irq_count, 1, __ATOMIC_RELAXED);
+    wait_queue_wake_all(&g_completion_wq);
+}
+
+int virtio_gpu_get_irq_vector(void) { return __atomic_load_n(&g_irq_vector, __ATOMIC_RELAXED); }
+uint64_t virtio_gpu_get_irq_count(void) { return __atomic_load_n(&g_irq_count, __ATOMIC_RELAXED); }
+uint64_t virtio_gpu_get_wait_sleeps(void) { return __atomic_load_n(&g_wait_sleeps, __ATOMIC_RELAXED); }
+uint64_t virtio_gpu_get_present_count(void) { return __atomic_load_n(&g_present_count, __ATOMIC_RELAXED); }
+
+#define VGPU_CONTROL_SIZE PAGE_SIZE
+#define VGPU_PAYLOAD_SIZE (512 * 1024)
+#define VGPU_PAYLOAD_PAGES (VGPU_PAYLOAD_SIZE / PAGE_SIZE)
 
 /* Virgl 3D State */
 static bool g_has_virgl_3d = false;
@@ -53,8 +94,12 @@ static uint8_t *g_cmd_buf = NULL;
 static uintptr_t g_cmd_buf_phys = 0;
 static uint8_t *g_resp_buf = NULL;
 static uintptr_t g_resp_buf_phys = 0;
-static uint8_t *g_extra_buf = NULL;
-static uintptr_t g_extra_buf_phys = 0;
+static dma_sg_buffer_t g_extra_buf;
+/* The existing GPU transaction lock serializes these CPU-only arrays. */
+static dma_segment_t g_extra_segments[VGPU_PAYLOAD_PAGES];
+static virtqueue_buffer_t g_command_buffers[VGPU_PAYLOAD_PAGES + 2];
+static vring_desc_t *g_indirect_desc;
+static uintptr_t g_indirect_phys;
 
 /* Primary Framebuffer Scanout Buffer */
 static uint32_t g_screen_width = 1280;
@@ -66,93 +111,109 @@ static size_t g_fb_size = 0;
 static size_t g_fb_num_pages = 0;
 
 static void *alloc_dma_zero(size_t size, uintptr_t *phys_out) {
-    size_t num_pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    uintptr_t phys = (uintptr_t)pmm_alloc_pages(num_pages);
-    if (!phys)
-        return NULL;
-    *phys_out = phys;
-    void *virt = (void *)PHYS_TO_VIRT(phys);
-    memset(virt, 0, num_pages * PAGE_SIZE);
-    return virt;
+    return dma_alloc_zero(size, phys_out, true);
+}
+
+/* The GPU is probed before the scheduler starts. Reset must finish before
+ * features are selected or pages from an abandoned queue can be freed. */
+static bool virtio_gpu_reset(void) {
+    __atomic_store_n(&g_irq_vector, -1, __ATOMIC_RELAXED);
+    if (virtio_pci_reset(&g_transport)) return true;
+    klog_warn("VirtIO-GPU: Device reset timed out");
+    return false;
+}
+
+static bool virtio_gpu_negotiate(uint64_t *accepted) {
+    uint64_t supported = VIRTIO_F_INDIRECT_DESC;
+    if (g_transport.device_length >= 16) supported |= VIRTIO_GPU_F_VIRGL;
+    if (virtio_pci_negotiate(&g_transport, supported, 0)) {
+        klog_warn("VirtIO-GPU: Device rejected features or lacks VERSION_1");
+        return false;
+    }
+    *accepted = g_transport.accepted_features;
+    klog_info("VirtIO-GPU: Features offered=0x%lx accepted=0x%lx (split queue)", g_transport.offered_features, *accepted);
+    return true;
+}
+
+/* A late completion must never observe overwritten scratch buffers or reused
+ * descriptors. Disable this queue first; only reset acknowledgement permits
+ * the initialization failure path to release its DMA allocations. */
+static void virtio_gpu_fail_queue(void) {
+    g_ctrl_failed = true;
+    __atomic_store_n(&g_virtio_gpu_active, false, __ATOMIC_RELEASE);
+    g_has_virgl_3d = false;
+    virtqueue_break(&g_ctrl_queue);
+    virtio_gpu_reset();
 }
 
 static bool virtio_gpu_send_command(const void *cmd, size_t cmd_size,
                                     const void *extra, size_t extra_size,
                                     void *resp, size_t resp_size) {
-    if (!g_virtio_gpu_active && !g_common_cfg)
+    if (g_ctrl_failed || !g_transport.common || !g_cmd_buf || !cmd || !resp ||
+        cmd_size < sizeof(virtio_gpu_ctrl_hdr_t) || resp_size < sizeof(virtio_gpu_ctrl_hdr_t) ||
+        (extra_size && !extra))
         return false;
 
-    if (cmd_size > VGPU_SCRATCH_SIZE || extra_size > VGPU_SCRATCH_SIZE || resp_size > VGPU_SCRATCH_SIZE)
+    if (cmd_size > VGPU_CONTROL_SIZE || extra_size > VGPU_PAYLOAD_SIZE || resp_size > VGPU_CONTROL_SIZE)
         return false;
 
-    memcpy(g_cmd_buf, cmd, cmd_size);
-    if (extra && extra_size > 0) {
-        memcpy(g_extra_buf, extra, extra_size);
+    size_t segments = 0;
+    if (extra_size) {
+        /* Page-sized ranges keep normal payloads bounded and exercise scatter
+         * DMA. For a larger stream, merge contiguous pages to fit queue limits. */
+        uint32_t max_segment = DIV_ROUND_UP(extra_size, PAGE_SIZE) + 2 <= g_ctrl_qsize ? PAGE_SIZE : UINT32_MAX;
+        if (dma_sg_segments(&g_extra_buf, 0, extra_size, max_segment, g_extra_segments,
+                            VGPU_PAYLOAD_PAGES, &segments) || segments + 2 > g_ctrl_qsize)
+            return false;
     }
+    memcpy(g_cmd_buf, cmd, cmd_size);
+    if (extra_size && dma_sg_write(&g_extra_buf, 0, extra, extra_size)) return false;
     memset(g_resp_buf, 0, resp_size);
 
-    uint16_t desc_idx = 0;
-
-    /* Descriptor 0: Command */
-    g_ctrl_desc[desc_idx].addr = g_cmd_buf_phys;
-    g_ctrl_desc[desc_idx].len = (uint32_t)cmd_size;
-    g_ctrl_desc[desc_idx].flags = VRING_DESC_F_NEXT;
-    g_ctrl_desc[desc_idx].next = (extra && extra_size > 0) ? (desc_idx + 1) : (desc_idx + 1);
-
-    uint16_t resp_desc_idx = desc_idx + 1;
-
-    /* Optional Descriptor 1: Extra data (e.g. mem entries) */
-    if (extra && extra_size > 0) {
-        desc_idx++;
-        g_ctrl_desc[desc_idx].addr = g_extra_buf_phys;
-        g_ctrl_desc[desc_idx].len = (uint32_t)extra_size;
-        g_ctrl_desc[desc_idx].flags = VRING_DESC_F_NEXT;
-        g_ctrl_desc[desc_idx].next = desc_idx + 1;
-        resp_desc_idx = desc_idx + 1;
-    }
-
-    /* Response Descriptor */
-    g_ctrl_desc[resp_desc_idx].addr = g_resp_buf_phys;
-    g_ctrl_desc[resp_desc_idx].len = (uint32_t)resp_size;
-    g_ctrl_desc[resp_desc_idx].flags = VRING_DESC_F_WRITE;
-    g_ctrl_desc[resp_desc_idx].next = 0;
-
-    /* Place head in available ring */
-    uint16_t avail_idx = g_ctrl_avail->idx;
-    g_ctrl_avail->ring[avail_idx % g_ctrl_qsize] = 0;
-    __asm__ volatile ("" ::: "memory");
-    g_ctrl_avail->idx = avail_idx + 1;
-    __asm__ volatile ("" ::: "memory");
+    uint16_t count = 0, id;
+    g_command_buffers[count++] = (virtqueue_buffer_t){ g_cmd_buf_phys, cmd_size, false };
+    for (size_t i = 0; i < segments; ++i)
+        g_command_buffers[count++] = (virtqueue_buffer_t){ g_extra_segments[i].addr, g_extra_segments[i].length, false };
+    g_command_buffers[count++] = (virtqueue_buffer_t){ g_resp_buf_phys, resp_size, true };
+    int submitted = extra_size && g_indirect_desc ?
+        virtqueue_submit_indirect(&g_ctrl_queue, g_command_buffers, count, g_indirect_desc,
+                                  g_indirect_phys, PAGE_SIZE, NULL, &id) :
+        virtqueue_submit(&g_ctrl_queue, g_command_buffers, count, NULL, &id);
+    if (submitted) return false;
 
     /* Ring doorbell */
-    *g_ctrl_notify_addr = 0;
+    virtio_pci_notify(g_ctrl_notify_addr, 0);
 
-    /* Wait for host response with timeout */
-    uint32_t timeout = 50000000;
-    while (g_ctrl_used->idx == g_ctrl_last_used_idx && --timeout > 0) {
-        __asm__ volatile ("pause");
-    }
-
-    if (timeout == 0) {
+    /* This path remains early/synchronous (including Virgl). */
+    if (virtqueue_wait_used(&g_ctrl_queue, 1, NULL, 1000000000ULL, false, NULL)) {
+        virtio_gpu_fail_queue();
         klog_warn("VirtIO-GPU: Command timeout! (type: 0x%x)", ((virtio_gpu_ctrl_hdr_t *)cmd)->type);
         return false;
     }
 
-    g_ctrl_last_used_idx = g_ctrl_used->idx;
+    virtqueue_completion_t used;
+    if (virtqueue_pop(&g_ctrl_queue, &used) != 1 || used.id != id) {
+        virtio_gpu_fail_queue();
+        return false;
+    }
+    if (used.len < resp_size) return false;
     memcpy(resp, g_resp_buf, resp_size);
 
     virtio_gpu_ctrl_hdr_t *hdr = (virtio_gpu_ctrl_hdr_t *)resp;
-    if (hdr->type < VIRTIO_GPU_RESP_OK_NODATA || hdr->type >= VIRTIO_GPU_RESP_ERR_UNSPEC) {
-        klog_warn("VirtIO-GPU: Command returned error response 0x%04x", hdr->type);
-        return false;
-    }
+    if (resp_size == sizeof(*hdr)) return hdr->type == VIRTIO_GPU_RESP_OK_NODATA;
+    return hdr->type >= VIRTIO_GPU_RESP_OK_NODATA && hdr->type < VIRTIO_GPU_RESP_ERR_UNSPEC;
+}
 
-    return true;
+static bool virtio_gpu_fenced_response(const virtio_gpu_ctrl_hdr_t *response,
+                                       const virtio_gpu_ctrl_hdr_t *request) {
+    return request->fence_id && (request->flags & VIRTIO_GPU_FLAG_FENCE) &&
+           response->type == VIRTIO_GPU_RESP_OK_NODATA && (response->flags & VIRTIO_GPU_FLAG_FENCE) &&
+           response->fence_id == request->fence_id;
 }
 
 static bool virtio_gpu_send_batch_xfer_and_flush(const virtio_gpu_transfer_to_host_2d_t *xfer,
                                                  const virtio_gpu_resource_flush_t *flush) {
-    if (!g_virtio_gpu_active && !g_common_cfg)
+    if (g_ctrl_failed || !g_transport.common || !g_cmd_buf)
         return false;
 
     if (g_ctrl_qsize < 4)
@@ -163,77 +224,64 @@ static bool virtio_gpu_send_batch_xfer_and_flush(const virtio_gpu_transfer_to_ho
 
     memset(g_resp_buf, 0, 512);
 
-    /* Chain 1 (Desc 0 -> Desc 1): Transfer to host 2D */
-    g_ctrl_desc[0].addr = g_cmd_buf_phys;
-    g_ctrl_desc[0].len = (uint32_t)sizeof(*xfer);
-    g_ctrl_desc[0].flags = VRING_DESC_F_NEXT;
-    g_ctrl_desc[0].next = 1;
-
-    g_ctrl_desc[1].addr = g_resp_buf_phys;
-    g_ctrl_desc[1].len = (uint32_t)sizeof(virtio_gpu_ctrl_hdr_t);
-    g_ctrl_desc[1].flags = VRING_DESC_F_WRITE;
-    g_ctrl_desc[1].next = 0;
-
-    /* Chain 2 (Desc 2 -> Desc 3): Resource flush */
-    g_ctrl_desc[2].addr = g_cmd_buf_phys + 256;
-    g_ctrl_desc[2].len = (uint32_t)sizeof(*flush);
-    g_ctrl_desc[2].flags = VRING_DESC_F_NEXT;
-    g_ctrl_desc[2].next = 3;
-
-    g_ctrl_desc[3].addr = g_resp_buf_phys + 256;
-    g_ctrl_desc[3].len = (uint32_t)sizeof(virtio_gpu_ctrl_hdr_t);
-    g_ctrl_desc[3].flags = VRING_DESC_F_WRITE;
-    g_ctrl_desc[3].next = 0;
-
-    /* Enqueue both head descriptors (0 and 2) */
-    uint16_t avail_idx = g_ctrl_avail->idx;
-    g_ctrl_avail->ring[avail_idx % g_ctrl_qsize] = 0;
-    g_ctrl_avail->ring[(avail_idx + 1) % g_ctrl_qsize] = 2;
-    __asm__ volatile ("" ::: "memory");
-    g_ctrl_avail->idx = avail_idx + 2;
-    __asm__ volatile ("" ::: "memory");
-
-    /* Single doorbell ring to trigger host batch processing */
-    *g_ctrl_notify_addr = 0;
-
-    /* Wait for host responses */
-    uint16_t target_used = g_ctrl_last_used_idx + 2;
-    uint32_t timeout = 50000000;
-    while (g_ctrl_used->idx != target_used && --timeout > 0) {
-        __asm__ volatile ("pause");
-    }
-
-    if (timeout == 0) {
-        klog_warn("VirtIO-GPU: Batch flush timeout! (used=%u, target=%u)", g_ctrl_used->idx, target_used);
-        g_ctrl_last_used_idx = g_ctrl_used->idx;
+    virtqueue_buffer_t buffers[2] = {
+        { g_cmd_buf_phys, sizeof(*xfer), false },
+        { g_resp_buf_phys, sizeof(virtio_gpu_ctrl_hdr_t), true },
+    };
+    uint16_t ids[2];
+    if (virtqueue_submit(&g_ctrl_queue, buffers, 2, NULL, &ids[0])) return false;
+    buffers[0] = (virtqueue_buffer_t){ g_cmd_buf_phys + 256, sizeof(*flush), false };
+    buffers[1].addr += 256;
+    if (virtqueue_submit(&g_ctrl_queue, buffers, 2, NULL, &ids[1])) {
+        virtio_gpu_fail_queue();
         return false;
     }
 
-    g_ctrl_last_used_idx = g_ctrl_used->idx;
-    return true;
+    /* Single doorbell ring to trigger host batch processing */
+    virtio_pci_notify(g_ctrl_notify_addr, 0);
+
+    /* Only the 2D presentation worker owns the queue without a transaction
+     * spinlock. Virgl's existing synchronous paths must NOT sleep here. */
+    bool sleepable = __atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE) &&
+                     sched_is_started() && sched_get_current_thread() == g_present_thread;
+    wait_queue_t *irq_wq = virtio_gpu_get_irq_vector() >= 0 ? &g_completion_wq : NULL;
+    int rc = virtqueue_wait_used(&g_ctrl_queue, 2, irq_wq, 1000000000ULL, sleepable, &g_wait_sleeps);
+    if (rc) {
+        uint16_t used = __atomic_load_n(&g_ctrl_queue.used->idx, __ATOMIC_ACQUIRE);
+        virtio_gpu_fail_queue();
+        klog_warn("VirtIO-GPU: Batch flush failed (error=%d, used=%u)", rc, used);
+        return false;
+    }
+
+    unsigned completed = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        virtqueue_completion_t used;
+        if (virtqueue_pop(&g_ctrl_queue, &used) != 1 ||
+            (used.id != ids[0] && used.id != ids[1])) {
+            virtio_gpu_fail_queue();
+            return false;
+        }
+        unsigned index = used.id == ids[0] ? 0 : 1;
+        if ((completed & (1U << index)) || used.len < sizeof(virtio_gpu_ctrl_hdr_t)) {
+            virtio_gpu_fail_queue();
+            return false;
+        }
+        completed |= 1U << index;
+    }
+    virtio_gpu_ctrl_hdr_t *xfer_resp = (virtio_gpu_ctrl_hdr_t *)g_resp_buf;
+    virtio_gpu_ctrl_hdr_t *flush_resp = (virtio_gpu_ctrl_hdr_t *)(g_resp_buf + 256);
+    /* A fenced response, not just a used descriptor, establishes that the
+     * host has finished accessing this snapshot. It may now be overwritten. */
+    return virtio_gpu_fenced_response(xfer_resp, &xfer->hdr) && virtio_gpu_fenced_response(flush_resp, &flush->hdr);
 }
 
-void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (!g_virtio_gpu_active)
-        return;
-
-    if (w == 0 || h == 0)
-        return;
-
-    if (x + w > g_screen_width)
-        w = (x < g_screen_width) ? (g_screen_width - x) : 0;
-    if (y + h > g_screen_height)
-        h = (y < g_screen_height) ? (g_screen_height - y) : 0;
-
-    if (w == 0 || h == 0)
-        return;
-
-    spinlock_acquire(&g_virtio_gpu_lock);
-
+static bool virtio_gpu_flush_sync(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     /* 1. Transfer dirty rectangle to host 2D resource */
     virtio_gpu_transfer_to_host_2d_t xfer;
     memset(&xfer, 0, sizeof(xfer));
     xfer.hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
+    xfer.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    xfer.hdr.fence_id = virtio_gpu_alloc_fence_id();
     xfer.resource_id = 1;
     xfer.offset = ((uint64_t)y * g_screen_pitch) + ((uint64_t)x * 4);
     xfer.r.x = x;
@@ -245,6 +293,8 @@ void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     virtio_gpu_resource_flush_t flush;
     memset(&flush, 0, sizeof(flush));
     flush.hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
+    flush.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    flush.hdr.fence_id = virtio_gpu_alloc_fence_id();
     flush.resource_id = 1;
     flush.r.x = x;
     flush.r.y = y;
@@ -252,26 +302,80 @@ void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
     flush.r.height = h;
 
     /* Batch both commands to minimize VM exit overhead */
-    if (!virtio_gpu_send_batch_xfer_and_flush(&xfer, &flush)) {
-        /* Fallback to sequential execution if batching failed */
-        virtio_gpu_ctrl_hdr_t resp;
-        virtio_gpu_send_command(&xfer, sizeof(xfer), NULL, 0, &resp, sizeof(resp));
-        virtio_gpu_send_command(&flush, sizeof(flush), NULL, 0, &resp, sizeof(resp));
-    }
+    return virtio_gpu_send_batch_xfer_and_flush(&xfer, &flush);
+}
 
-    spinlock_release(&g_virtio_gpu_lock);
+void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+    if (!virtio_gpu_is_active() || x >= g_screen_width || y >= g_screen_height || !w || !h) return;
+    w = MIN(w, g_screen_width - x);
+    h = MIN(h, g_screen_height - y);
+    if (__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) {
+        if (scanout_damage(&g_scanout, x, y, w, h)) wait_queue_wake_one(&g_present_wq);
+        return;
+    }
+    uint64_t irq_flags = virtio_gpu_lock();
+    if (!virtio_gpu_flush_sync(x, y, w, h) && !g_ctrl_failed) virtio_gpu_fail_queue();
+    virtio_gpu_unlock(irq_flags);
+}
+
+static bool virtio_gpu_present_pending(void) {
+    scanout_rect_t rect;
+    if (!virtio_gpu_is_active() || !scanout_begin(&g_scanout, &rect)) return false;
+    /* No GPU, DRM, console or damage lock held while submitting/waiting.
+     * All runtime producers only write staging; this thread alone touches
+     * command scratch, consumes used entries and updates scanout DMA. */
+    if (!virtio_gpu_flush_sync(rect.x, rect.y, rect.width, rect.height)) {
+        if (!g_ctrl_failed) virtio_gpu_fail_queue();
+        return false; /* Keep snapshot pinned, including after a failed reset. */
+    }
+    scanout_complete(&g_scanout);
+    __atomic_fetch_add(&g_present_count, 1, __ATOMIC_RELAXED);
+    return true;
+}
+
+static void virtio_gpu_present_worker(void) {
+    for (;;) {
+        wait_node_t waiter;
+        wait_queue_prepare(&g_present_wq, &waiter, NULL);
+        if (!virtio_gpu_is_active() || !scanout_pending(&g_scanout)) {
+            wait_queue_commit_timeout(&g_present_wq, &waiter, 0, false);
+            continue;
+        }
+        wait_queue_cancel(&g_present_wq, &waiter);
+        virtio_gpu_present_pending();
+    }
+}
+
+bool virtio_gpu_start_worker(void) {
+    if (!virtio_gpu_is_active() || g_has_virgl_3d || !g_staging || sched_is_started()) return false;
+    if (g_present_thread) return true;
+    process_t *kernel = process_get_by_pid(0);
+    if (!kernel || scanout_init(&g_scanout, g_staging, g_fb_virt, g_screen_width, g_screen_height)) return false;
+    g_present_thread = thread_create(kernel, virtio_gpu_present_worker, false);
+    if (!g_present_thread) return false;
+    scanout_damage(&g_scanout, 0, 0, g_screen_width, g_screen_height);
+    __atomic_store_n(&g_deferred_present, true, __ATOMIC_RELEASE);
+    klog_info("VirtIO-GPU: Deferred 2D presentation worker ready (%s completion)",
+              virtio_gpu_get_irq_vector() >= 0 ? "MSI-X" : "timed polling");
+    return true;
 }
 
 void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
-    if (!g_virtio_gpu_active || !g_fb_virt || !src)
+    if (!virtio_gpu_is_active() || !g_fb_virt || !src)
         return;
+
+    if (__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) {
+        if (scanout_blit(&g_scanout, src, pitch_pixels, dst_x, dst_y, w, h))
+            wait_queue_wake_one(&g_present_wq);
+        return;
+    }
 
     if (dst_x >= g_screen_width || dst_y >= g_screen_height)
         return;
 
-    if (dst_x + w > g_screen_width)
+    if (w > g_screen_width - dst_x)
         w = g_screen_width - dst_x;
-    if (dst_y + h > g_screen_height)
+    if (h > g_screen_height - dst_y)
         h = g_screen_height - dst_y;
 
     if (w == 0 || h == 0)
@@ -288,7 +392,7 @@ void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, siz
 }
 
 bool virtio_gpu_is_active(void) {
-    return g_virtio_gpu_active;
+    return __atomic_load_n(&g_virtio_gpu_active, __ATOMIC_ACQUIRE);
 }
 
 void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h) {
@@ -297,7 +401,7 @@ void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h) {
 }
 
 void *virtio_gpu_get_framebuffer(void) {
-    return (void *)g_fb_virt;
+    return __atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE) ? g_staging : g_fb_virt;
 }
 
 uint32_t virtio_gpu_get_pitch(void) {
@@ -309,6 +413,7 @@ bool virtio_gpu_has_virgl(void) {
 }
 
 uint32_t virtio_gpu_get_supported_capsets(void) {
+    if (!g_has_virgl_3d) return 0;
     uint32_t mask = 0;
     if (g_capset_virgl.valid)
         mask |= (1 << VIRTIO_GPU_CAPSET_VIRGL);
@@ -318,7 +423,7 @@ uint32_t virtio_gpu_get_supported_capsets(void) {
 }
 
 int virtio_gpu_get_caps(uint32_t cap_set_id, uint32_t cap_set_ver, void *out_caps, size_t max_size) {
-    if (!out_caps || max_size == 0)
+    if (!g_has_virgl_3d || !out_caps || max_size == 0)
         return -1;
 
     virtio_gpu_capset_cache_t *cached = NULL;
@@ -328,42 +433,8 @@ int virtio_gpu_get_caps(uint32_t cap_set_id, uint32_t cap_set_ver, void *out_cap
         cached = &g_capset_virgl2;
     }
 
-    if (!cached && (cap_set_id == VIRTIO_GPU_CAPSET_VIRGL || cap_set_id == VIRTIO_GPU_CAPSET_VIRGL2)) {
-        virtio_gpu_get_capset_t get_cmd;
-        memset(&get_cmd, 0, sizeof(get_cmd));
-        get_cmd.hdr.type = VIRTIO_GPU_CMD_GET_CAPSET;
-        get_cmd.capset_id = cap_set_id;
-        get_cmd.capset_version = cap_set_ver;
-
-        size_t req_resp_size = sizeof(virtio_gpu_ctrl_hdr_t) + max_size;
-        if (req_resp_size > VGPU_SCRATCH_SIZE)
-            req_resp_size = VGPU_SCRATCH_SIZE;
-
-        uint8_t *resp_buf = (uint8_t *)kmalloc(req_resp_size);
-        if (resp_buf) {
-            memset(resp_buf, 0, req_resp_size);
-            spinlock_acquire(&g_virtio_gpu_lock);
-            bool ok = virtio_gpu_send_command(&get_cmd, sizeof(get_cmd), NULL, 0, resp_buf, req_resp_size);
-            spinlock_release(&g_virtio_gpu_lock);
-
-            if (ok) {
-                virtio_gpu_ctrl_hdr_t *rh = (virtio_gpu_ctrl_hdr_t *)resp_buf;
-                if (rh->type == VIRTIO_GPU_RESP_OK_CAPSET) {
-                    virtio_gpu_capset_cache_t *cache = (cap_set_id == VIRTIO_GPU_CAPSET_VIRGL) ? &g_capset_virgl : &g_capset_virgl2;
-                    cache->id = cap_set_id;
-                    cache->version = cap_set_ver;
-                    size_t data_len = req_resp_size - sizeof(virtio_gpu_ctrl_hdr_t);
-                    cache->size = (data_len < sizeof(cache->data)) ? data_len : sizeof(cache->data);
-                    memcpy(cache->data, resp_buf + sizeof(virtio_gpu_ctrl_hdr_t), cache->size);
-                    cache->valid = true;
-                    cached = cache;
-                }
-            }
-            kfree(resp_buf);
-        }
-    }
-
-    if (!cached)
+    /* Mesa requests version zero for Virgl. Only return probed capsets. */
+    if (!cached || (cap_set_ver && cap_set_ver != cached->version))
         return -1;
 
     size_t copy_size = (max_size < cached->size) ? max_size : cached->size;
@@ -372,17 +443,11 @@ int virtio_gpu_get_caps(uint32_t cap_set_id, uint32_t cap_set_ver, void *out_cap
 }
 
 uint32_t virtio_gpu_alloc_resource_id(void) {
-    spinlock_acquire(&g_virtio_gpu_lock);
-    uint32_t id = g_next_resource_id++;
-    spinlock_release(&g_virtio_gpu_lock);
-    return id;
+    return __atomic_fetch_add(&g_next_resource_id, 1, __ATOMIC_RELAXED);
 }
 
 uint64_t virtio_gpu_alloc_fence_id(void) {
-    spinlock_acquire(&g_virtio_gpu_lock);
-    uint64_t id = g_next_fence_id++;
-    spinlock_release(&g_virtio_gpu_lock);
-    return id;
+    return __atomic_fetch_add(&g_next_fence_id, 1, __ATOMIC_RELAXED);
 }
 
 static void virtio_gpu_init_capsets(uint32_t num_capsets) {
@@ -398,9 +463,9 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
         virtio_gpu_resp_capset_info_t info_resp;
         memset(&info_resp, 0, sizeof(info_resp));
 
-        spinlock_acquire(&g_virtio_gpu_lock);
+        uint64_t irq_flags = virtio_gpu_lock();
         bool ok = virtio_gpu_send_command(&info_cmd, sizeof(info_cmd), NULL, 0, &info_resp, sizeof(info_resp));
-        spinlock_release(&g_virtio_gpu_lock);
+        virtio_gpu_unlock(irq_flags);
 
         if (!ok || info_resp.hdr.type != VIRTIO_GPU_RESP_OK_CAPSET_INFO)
             continue;
@@ -413,6 +478,7 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
                   idx, cid, cver, csz);
 
         if (cid == VIRTIO_GPU_CAPSET_VIRGL || cid == VIRTIO_GPU_CAPSET_VIRGL2) {
+            if (!csz || csz > sizeof(g_capset_virgl.data)) continue;
             virtio_gpu_get_capset_t get_cmd;
             memset(&get_cmd, 0, sizeof(get_cmd));
             get_cmd.hdr.type = VIRTIO_GPU_CMD_GET_CAPSET;
@@ -420,17 +486,15 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
             get_cmd.capset_version = cver;
 
             size_t req_resp_size = sizeof(virtio_gpu_ctrl_hdr_t) + csz;
-            if (req_resp_size > VGPU_SCRATCH_SIZE)
-                req_resp_size = VGPU_SCRATCH_SIZE;
 
             uint8_t *resp_buf = (uint8_t *)kmalloc(req_resp_size);
             if (!resp_buf)
                 continue;
 
             memset(resp_buf, 0, req_resp_size);
-            spinlock_acquire(&g_virtio_gpu_lock);
+            irq_flags = virtio_gpu_lock();
             bool get_ok = virtio_gpu_send_command(&get_cmd, sizeof(get_cmd), NULL, 0, resp_buf, req_resp_size);
-            spinlock_release(&g_virtio_gpu_lock);
+            virtio_gpu_unlock(irq_flags);
 
             if (get_ok) {
                 virtio_gpu_ctrl_hdr_t *rh = (virtio_gpu_ctrl_hdr_t *)resp_buf;
@@ -438,7 +502,7 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
                     virtio_gpu_capset_cache_t *cache = (cid == VIRTIO_GPU_CAPSET_VIRGL) ? &g_capset_virgl : &g_capset_virgl2;
                     cache->id = cid;
                     cache->version = cver;
-                    cache->size = (csz < sizeof(cache->data)) ? csz : sizeof(cache->data);
+                    cache->size = csz;
                     memcpy(cache->data, resp_buf + sizeof(virtio_gpu_ctrl_hdr_t), cache->size);
                     cache->valid = true;
                     klog_info("VirtIO-GPU: Successfully cached Capset ID %u (%u bytes)", cid, (uint32_t)cache->size);
@@ -450,7 +514,10 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
 }
 
 int virtio_gpu_create_context(uint32_t ctx_id, const char *debug_name) {
-    if (!g_virtio_gpu_active && !g_common_cfg)
+    /* In deferred 2D mode the presentation worker is the sole queue owner.
+     * There is no negotiated 3D context API in that mode. */
+    if (__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) return -1;
+    if (!g_virtio_gpu_active && !g_transport.common)
         return -1;
 
     virtio_gpu_ctx_create_t cmd;
@@ -465,9 +532,9 @@ int virtio_gpu_create_context(uint32_t ctx_id, const char *debug_name) {
     }
 
     virtio_gpu_ctrl_hdr_t resp;
-    spinlock_acquire(&g_virtio_gpu_lock);
+    uint64_t irq_flags = virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    spinlock_release(&g_virtio_gpu_lock);
+    virtio_gpu_unlock(irq_flags);
     return ok ? 0 : -1;
 }
 
@@ -481,9 +548,9 @@ int virtio_gpu_destroy_context(uint32_t ctx_id) {
     cmd.hdr.ctx_id = ctx_id;
 
     virtio_gpu_ctrl_hdr_t resp;
-    spinlock_acquire(&g_virtio_gpu_lock);
+    uint64_t irq_flags = virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    spinlock_release(&g_virtio_gpu_lock);
+    virtio_gpu_unlock(irq_flags);
     return ok ? 0 : -1;
 }
 
@@ -498,9 +565,9 @@ int virtio_gpu_attach_resource_to_ctx(uint32_t ctx_id, uint32_t res_id) {
     cmd.resource_id = res_id;
 
     virtio_gpu_ctrl_hdr_t resp;
-    spinlock_acquire(&g_virtio_gpu_lock);
+    uint64_t irq_flags = virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    spinlock_release(&g_virtio_gpu_lock);
+    virtio_gpu_unlock(irq_flags);
     return ok ? 0 : -1;
 }
 
@@ -528,9 +595,9 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
     cmd.flags = flags;
 
     virtio_gpu_ctrl_hdr_t resp;
-    spinlock_acquire(&g_virtio_gpu_lock);
+    uint64_t irq_flags = virtio_gpu_lock();
     if (!virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp))) {
-        spinlock_release(&g_virtio_gpu_lock);
+        virtio_gpu_unlock(irq_flags);
         klog_warn("VirtIO-GPU: Failed to create 3D resource %u", res_id);
         return -1;
     }
@@ -548,7 +615,7 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
         mem.length = (uint32_t)size;
 
         if (!virtio_gpu_send_command(&attach, sizeof(attach), &mem, sizeof(mem), &resp, sizeof(resp))) {
-            spinlock_release(&g_virtio_gpu_lock);
+            virtio_gpu_unlock(irq_flags);
             klog_warn("VirtIO-GPU: Failed to attach backing memory to 3D resource %u", res_id);
             return -1;
         }
@@ -561,7 +628,7 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
         virtio_gpu_send_command(&ctx_res, sizeof(ctx_res), NULL, 0, &resp, sizeof(resp));
     }
 
-    spinlock_release(&g_virtio_gpu_lock);
+    virtio_gpu_unlock(irq_flags);
     return 0;
 }
 
@@ -580,9 +647,9 @@ int virtio_gpu_submit_3d(uint32_t ctx_id, const void *cmd_buf, size_t size, uint
     cmd.size = (uint32_t)size;
 
     virtio_gpu_ctrl_hdr_t resp;
-    spinlock_acquire(&g_virtio_gpu_lock);
+    uint64_t irq_flags = virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), cmd_buf, size, &resp, sizeof(resp));
-    spinlock_release(&g_virtio_gpu_lock);
+    virtio_gpu_unlock(irq_flags);
 
     return ok ? 0 : -1;
 }
@@ -605,9 +672,9 @@ int virtio_gpu_transfer_to_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t of
     memcpy(&cmd.box, box, sizeof(virtio_gpu_box_t));
 
     virtio_gpu_ctrl_hdr_t resp;
-    spinlock_acquire(&g_virtio_gpu_lock);
+    uint64_t irq_flags = virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    spinlock_release(&g_virtio_gpu_lock);
+    virtio_gpu_unlock(irq_flags);
     return ok ? 0 : -1;
 }
 
@@ -629,14 +696,14 @@ int virtio_gpu_transfer_from_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t 
     memcpy(&cmd.box, box, sizeof(virtio_gpu_box_t));
 
     virtio_gpu_ctrl_hdr_t resp;
-    spinlock_acquire(&g_virtio_gpu_lock);
+    uint64_t irq_flags = virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    spinlock_release(&g_virtio_gpu_lock);
+    virtio_gpu_unlock(irq_flags);
     return ok ? 0 : -1;
 }
 
 bool virtio_gpu_init(pci_device_t *pci_dev) {
-    if (!pci_dev)
+    if (!pci_dev || g_transport.pci || g_dma_quarantined)
         return false;
 
     /* Verify device IDs */
@@ -648,165 +715,70 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     klog_info("VirtIO-GPU: Probing PCI device %02x:%02x.%d [0x%04x:0x%04x]...",
               pci_dev->bus, pci_dev->slot, pci_dev->func, pci_dev->vendor_id, pci_dev->device_id);
 
-    g_vgpu_pci = pci_dev;
-    pci_enable_bus_mastering(pci_dev);
-
-    /* Enable Memory & I/O space access in PCI Command register */
-    uint16_t pci_cmd = pci_read16(pci_dev->bus, pci_dev->slot, pci_dev->func, PCI_COMMAND);
-    pci_write16(pci_dev->bus, pci_dev->slot, pci_dev->func, PCI_COMMAND,
-                pci_cmd | PCI_COMMAND_IO | PCI_COMMAND_MMIO | PCI_COMMAND_MASTER);
-
-    /* Parse VirtIO Modern PCI Capabilities */
-    uint16_t status = pci_read16(pci_dev->bus, pci_dev->slot, pci_dev->func, PCI_STATUS);
-    if (!(status & 0x10)) {
-        klog_warn("VirtIO-GPU: Device lacks PCI capabilities list (legacy-only), bypassing VirtIO-GPU");
+    if (virtio_pci_open(&g_transport, pci_dev)) {
+        klog_warn("VirtIO-GPU: Invalid or missing modern VirtIO PCI capabilities, using boot framebuffer");
         return false;
     }
+    klog_info("VirtIO-GPU: Shared modern PCI transport initialized");
 
-    uint8_t cap_ptr = pci_read8(pci_dev->bus, pci_dev->slot, pci_dev->func, 0x34) & ~3;
-    uintptr_t bar_phys[6] = {0};
-    uintptr_t bar_virt[6] = {0};
-
-    for (int i = 0; i < 6; i++) {
-        if (pci_dev->bar[i] && !pci_dev->bar_is_io[i]) {
-            bar_phys[i] = pci_dev->bar[i] & ~0xFULL;
-            bar_virt[i] = (uintptr_t)PHYS_TO_VIRT(bar_phys[i]);
-
-            /* Map MMIO pages into kernel pagemap */
-            extern pagemap_t g_kernel_pagemap;
-            size_t map_pages = (pci_dev->bar_size[i] > 0) ? ((pci_dev->bar_size[i] + PAGE_SIZE - 1) / PAGE_SIZE) : 64;
-            if (map_pages > 256) map_pages = 256;
-            for (size_t p = 0; p < map_pages; p++) {
-                vmm_map_page(&g_kernel_pagemap, bar_virt[i] + (p * PAGE_SIZE),
-                             bar_phys[i] + (p * PAGE_SIZE),
-                             VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | VMM_FLAG_CACHE_DISABLE);
-            }
-        }
-    }
-
-    while (cap_ptr) {
-        uint8_t cap_id = pci_read8(pci_dev->bus, pci_dev->slot, pci_dev->func, cap_ptr);
-        uint8_t cap_next = pci_read8(pci_dev->bus, pci_dev->slot, pci_dev->func, cap_ptr + 1);
-
-        if (cap_id == 0x09) { /* PCI_CAP_ID_VNDR */
-            uint8_t cfg_type = pci_read8(pci_dev->bus, pci_dev->slot, pci_dev->func, cap_ptr + 3);
-            uint8_t bar = pci_read8(pci_dev->bus, pci_dev->slot, pci_dev->func, cap_ptr + 4);
-            uint32_t offset = pci_read32(pci_dev->bus, pci_dev->slot, pci_dev->func, cap_ptr + 8);
-
-            if (bar < 6 && bar_virt[bar]) {
-                uintptr_t addr = bar_virt[bar] + offset;
-                switch (cfg_type) {
-                case VIRTIO_PCI_CAP_COMMON_CFG:
-                    g_common_cfg = (volatile virtio_pci_common_cfg_t *)addr;
-                    break;
-                case VIRTIO_PCI_CAP_NOTIFY_CFG:
-                    g_notify_base = (volatile uint8_t *)addr;
-                    g_notify_mult = pci_read32(pci_dev->bus, pci_dev->slot, pci_dev->func, cap_ptr + 16);
-                    break;
-                case VIRTIO_PCI_CAP_DEVICE_CFG:
-                    g_device_cfg = (volatile uint8_t *)addr;
-                    break;
-                default:
-                    break;
-                }
-            }
-        }
-        cap_ptr = cap_next & ~3;
-    }
-
-    if (!g_common_cfg || !g_notify_base) {
-        klog_warn("VirtIO-GPU: Failed to find required modern VirtIO PCI capabilities, falling back to Framebuffer");
-        return false;
-    }
-
-    /* 1. Reset device */
-    g_common_cfg->device_status = 0;
-    __asm__ volatile ("" ::: "memory");
-
-    /* 2. Acknowledge and Driver status */
-    g_common_cfg->device_status = VIRTIO_STATUS_ACKNOWLEDGE | VIRTIO_STATUS_DRIVER;
-    __asm__ volatile ("" ::: "memory");
-
-    /* 3. Feature negotiation */
-    g_common_cfg->device_feature_select = 0;
-    __asm__ volatile ("" ::: "memory");
-    uint32_t feat_lo = g_common_cfg->device_feature;
-    g_common_cfg->device_feature_select = 1;
-    __asm__ volatile ("" ::: "memory");
-    uint32_t feat_hi = g_common_cfg->device_feature;
-
-    if (feat_lo & VIRTIO_GPU_F_VIRGL) {
-        g_has_virgl_3d = true;
-        klog_info("VirtIO-GPU: Virgl 3D hardware acceleration supported by host!");
-    } else {
-        g_has_virgl_3d = false;
-        klog_info("VirtIO-GPU: Virgl 3D not supported by host (operating in 2D scanout mode)");
-    }
-
-    g_common_cfg->guest_feature_select = 0;
-    g_common_cfg->guest_feature = feat_lo;
-    g_common_cfg->guest_feature_select = 1;
-    g_common_cfg->guest_feature = feat_hi;
-    __asm__ volatile ("" ::: "memory");
-
-    g_common_cfg->device_status |= VIRTIO_STATUS_FEATURES_OK;
-    __asm__ volatile ("" ::: "memory");
+    uint64_t features;
+    uintptr_t ring_phys = 0;
+    size_t ring_size = 0;
+    if (!virtio_gpu_reset()) goto fail;
+    if (!virtio_gpu_negotiate(&features)) goto fail;
 
     /* 4. Setup Control Queue (Queue 0) */
-    g_common_cfg->queue_select = 0;
-    __asm__ volatile ("" ::: "memory");
-    g_ctrl_qsize = g_common_cfg->queue_size;
-
-    if (g_ctrl_qsize == 0) {
-        klog_warn("VirtIO-GPU: Queue 0 has size 0, falling back to Framebuffer");
-        return false;
+    int queue_size = virtio_pci_queue_size(&g_transport, 0);
+    if (queue_size < 4) {
+        klog_warn("VirtIO-GPU: Unsupported control queue size %d", queue_size);
+        goto fail;
     }
+    g_ctrl_qsize = queue_size;
 
     /* Allocate Virtqueue DMA buffers */
-    uintptr_t ring_phys = 0;
-    size_t ring_size = (sizeof(vring_desc_t) * g_ctrl_qsize) +
-                       (sizeof(uint16_t) * (3 + g_ctrl_qsize)) + 4096 +
-                       (sizeof(vring_used_elem_t) * g_ctrl_qsize) + 64;
+    ring_size = virtqueue_bytes(g_ctrl_qsize);
 
     void *ring_virt = alloc_dma_zero(ring_size, &ring_phys);
     if (!ring_virt) {
         klog_warn("VirtIO-GPU: Failed to allocate virtqueue ring memory, falling back to Framebuffer");
-        return false;
+        goto fail;
     }
 
-    g_ctrl_desc = (vring_desc_t *)ring_virt;
-    g_ctrl_avail = (vring_avail_t *)((uintptr_t)g_ctrl_desc + (sizeof(vring_desc_t) * g_ctrl_qsize));
-    uintptr_t used_offset = ((uintptr_t)g_ctrl_avail + sizeof(uint16_t) * (3 + g_ctrl_qsize) + 4095) & ~4095ULL;
-    g_ctrl_used = (vring_used_t *)used_offset;
-    uintptr_t used_phys = ring_phys + (used_offset - (uintptr_t)ring_virt);
-    uintptr_t avail_phys = ring_phys + ((uintptr_t)g_ctrl_avail - (uintptr_t)ring_virt);
+    g_ctrl_slots = kzalloc(g_ctrl_qsize * sizeof(*g_ctrl_slots));
+    if (!g_ctrl_slots || virtqueue_init(&g_ctrl_queue, g_ctrl_qsize, ring_virt, ring_phys, ring_size, g_ctrl_slots))
+        goto fail;
+    g_ctrl_failed = false;
+    wait_queue_init(&g_completion_wq);
+    wait_queue_init(&g_present_wq);
+    klog_info("VirtIO-GPU: Shared split queue initialized (%u descriptors)", g_ctrl_qsize);
 
-    g_common_cfg->queue_desc_lo = (uint32_t)ring_phys;
-    g_common_cfg->queue_desc_hi = (uint32_t)(ring_phys >> 32);
-    g_common_cfg->queue_avail_lo = (uint32_t)avail_phys;
-    g_common_cfg->queue_avail_hi = (uint32_t)(avail_phys >> 32);
-    g_common_cfg->queue_used_lo = (uint32_t)used_phys;
-    g_common_cfg->queue_used_hi = (uint32_t)(used_phys >> 32);
-
-    uint16_t notify_off = g_common_cfg->queue_notify_off;
-    g_ctrl_notify_addr = (volatile uint16_t *)(g_notify_base + (notify_off * g_notify_mult));
-
-    g_common_cfg->queue_enable = 1;
-    __asm__ volatile ("" ::: "memory");
+    if (virtio_pci_setup_queue(&g_transport, 0, &g_ctrl_queue, &g_ctrl_notify_addr)) goto fail;
+    if (features & VIRTIO_F_INDIRECT_DESC) {
+        g_indirect_desc = alloc_dma_zero(PAGE_SIZE, &g_indirect_phys);
+        if (!g_indirect_desc) goto fail;
+    }
 
     /* Allocate command and response DMA scratch buffers */
-    g_cmd_buf = (uint8_t *)alloc_dma_zero(VGPU_SCRATCH_SIZE, &g_cmd_buf_phys);
-    g_resp_buf = (uint8_t *)alloc_dma_zero(VGPU_SCRATCH_SIZE, &g_resp_buf_phys);
-    g_extra_buf = (uint8_t *)alloc_dma_zero(VGPU_SCRATCH_SIZE, &g_extra_buf_phys);
+    g_cmd_buf = (uint8_t *)alloc_dma_zero(VGPU_CONTROL_SIZE, &g_cmd_buf_phys);
+    g_resp_buf = (uint8_t *)alloc_dma_zero(VGPU_CONTROL_SIZE, &g_resp_buf_phys);
 
-    if (!g_cmd_buf || !g_resp_buf || !g_extra_buf) {
+    if (!g_cmd_buf || !g_resp_buf || dma_sg_alloc_zero(&g_extra_buf, VGPU_PAYLOAD_SIZE, true)) {
         klog_warn("VirtIO-GPU: Failed to allocate command DMA buffers, falling back to Framebuffer");
-        return false;
+        goto fail;
+    }
+
+    int irq_vector = virtio_pci_enable_msix(&g_transport, 0, virtio_gpu_interrupt, &g_transport);
+    __atomic_store_n(&g_irq_vector, irq_vector, __ATOMIC_RELAXED);
+    if (irq_vector >= 0) {
+        __atomic_store_n(&g_ctrl_queue.avail->flags, 0, __ATOMIC_RELEASE);
+        klog_info("VirtIO-GPU: Control queue MSI-X vector 0x%x (polling completion)", irq_vector);
+    } else {
+        if (!g_transport.negotiated) goto fail;
+        klog_info("VirtIO-GPU: MSI-X unavailable (%d), polling completion", irq_vector);
     }
 
     /* 5. Set DRIVER_OK status */
-    g_common_cfg->device_status |= VIRTIO_STATUS_DRIVER_OK;
-    __asm__ volatile ("" ::: "memory");
+    if (virtio_pci_start(&g_transport)) goto fail;
 
     /* Query Host Display Info */
     virtio_gpu_ctrl_hdr_t get_disp_cmd;
@@ -816,7 +788,11 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     virtio_gpu_resp_display_info_t disp_info;
     memset(&disp_info, 0, sizeof(disp_info));
 
-    bool got_disp = virtio_gpu_send_command(&get_disp_cmd, sizeof(get_disp_cmd), NULL, 0, &disp_info, sizeof(disp_info));
+    if (!virtio_gpu_send_command(&get_disp_cmd, sizeof(get_disp_cmd), NULL, 0, &disp_info, sizeof(disp_info)) ||
+        disp_info.hdr.type != VIRTIO_GPU_RESP_OK_DISPLAY_INFO) {
+        klog_warn("VirtIO-GPU: GET_DISPLAY_INFO failed");
+        goto fail;
+    }
     klog_info("VirtIO-GPU: Display query: host %ux%u (enabled=%d), bootloader %lux%lu",
               disp_info.pmodes[0].r.width, disp_info.pmodes[0].r.height, disp_info.pmodes[0].enabled,
               fb_get_width(), fb_get_height());
@@ -826,7 +802,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
      * 2. Otherwise, check Limine Framebuffer mode.
      * 3. Ensure a modern high-resolution widescreen layout of at least 1920x1080 (Full HD).
      */
-    if (got_disp && disp_info.pmodes[0].enabled && disp_info.pmodes[0].r.width > 0 && disp_info.pmodes[0].r.height > 0) {
+    if (disp_info.pmodes[0].enabled && disp_info.pmodes[0].r.width > 0 && disp_info.pmodes[0].r.height > 0) {
         g_screen_width = disp_info.pmodes[0].r.width;
         g_screen_height = disp_info.pmodes[0].r.height;
     } else if (framebuffer_is_available() && fb_get_width() > 0 && fb_get_height() > 0) {
@@ -839,6 +815,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
         g_screen_height = 1080;
     }
 
+    if (g_screen_width > UINT32_MAX / 4 / g_screen_height) goto fail;
     g_screen_pitch = g_screen_width * 4;
     g_fb_size = (size_t)g_screen_pitch * g_screen_height;
     g_fb_num_pages = (g_fb_size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -847,7 +824,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     g_fb_virt = (uint32_t *)alloc_dma_zero(g_fb_size, &g_fb_phys);
     if (!g_fb_virt) {
         klog_warn("VirtIO-GPU: Failed to allocate scanout framebuffer memory (%lu bytes), falling back to Framebuffer", g_fb_size);
-        return false;
+        goto fail;
     }
 
     /* 6. Create 2D Resource (resource_id = 1, B8G8R8X8_UNORM) */
@@ -862,7 +839,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     virtio_gpu_ctrl_hdr_t resp;
     if (!virtio_gpu_send_command(&create_cmd, sizeof(create_cmd), NULL, 0, &resp, sizeof(resp))) {
         klog_warn("VirtIO-GPU: Failed to create 2D resource, falling back to Framebuffer");
-        return false;
+        goto fail;
     }
 
     /* 7. Attach Backing Memory */
@@ -870,17 +847,30 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     memset(&attach_cmd, 0, sizeof(attach_cmd));
     attach_cmd.hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING;
     attach_cmd.resource_id = 1;
-    attach_cmd.nr_entries = 1;
-
-    virtio_gpu_mem_entry_t mem_entry;
-    memset(&mem_entry, 0, sizeof(mem_entry));
-    mem_entry.addr = g_fb_phys;
-    mem_entry.length = (uint32_t)g_fb_size;
-
-    if (!virtio_gpu_send_command(&attach_cmd, sizeof(attach_cmd), &mem_entry, sizeof(mem_entry), &resp, sizeof(resp))) {
-        klog_warn("VirtIO-GPU: Failed to attach backing memory, falling back to Framebuffer");
-        return false;
+    /* Describe the image as pages, as required by a future noncontiguous
+     * scanout allocation. The entry list itself now crosses SG DMA pages.
+     * Very small queues can still attach this contiguous image with one entry. */
+    size_t entry_count = g_fb_num_pages;
+    size_t entry_bytes = entry_count * sizeof(virtio_gpu_mem_entry_t);
+    if (entry_bytes > VGPU_PAYLOAD_SIZE || DIV_ROUND_UP(entry_bytes, PAGE_SIZE) + 2 > g_ctrl_qsize)
+        entry_count = 1;
+    entry_bytes = entry_count * sizeof(virtio_gpu_mem_entry_t);
+    virtio_gpu_mem_entry_t *entries = kzalloc(entry_bytes);
+    if (!entries) goto fail;
+    for (size_t i = 0; i < entry_count; ++i) {
+        entries[i].addr = g_fb_phys + i * PAGE_SIZE;
+        entries[i].length = entry_count == 1 ? g_fb_size : MIN(PAGE_SIZE, g_fb_size - i * PAGE_SIZE);
     }
+    attach_cmd.nr_entries = entry_count;
+    bool attached = virtio_gpu_send_command(&attach_cmd, sizeof(attach_cmd), entries, entry_bytes, &resp, sizeof(resp));
+    kfree(entries);
+    if (!attached) {
+        klog_warn("VirtIO-GPU: Failed to attach backing memory, falling back to Framebuffer");
+        goto fail;
+    }
+    klog_info("VirtIO-GPU: SG DMA payload attached (%lu image entries, %lu payload pages)",
+              entry_count, DIV_ROUND_UP(entry_bytes, PAGE_SIZE));
+    klog_info("VirtIO-GPU: Payload descriptors: %s", g_indirect_desc ? "indirect" : "direct");
 
     /* 8. Bind Resource to Scanout 0 */
     virtio_gpu_set_scanout_t scanout_cmd;
@@ -895,7 +885,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
 
     if (!virtio_gpu_send_command(&scanout_cmd, sizeof(scanout_cmd), NULL, 0, &resp, sizeof(resp))) {
         klog_warn("VirtIO-GPU: Failed to set scanout, falling back to Framebuffer");
-        return false;
+        goto fail;
     }
 
     /* Copy existing console backbuffer if available to preserve bootsplash/logs */
@@ -914,33 +904,54 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
         }
     }
 
-    g_virtio_gpu_active = true;
-    virtio_gpu_flush(0, 0, g_screen_width, g_screen_height);
-
-    if (g_has_virgl_3d) {
+    if (features & VIRTIO_GPU_F_VIRGL) {
         uint32_t num_capsets = 0;
-        if (g_device_cfg) {
-            num_capsets = *(volatile uint32_t *)(g_device_cfg + 12);
-        }
-        if (num_capsets == 0) {
-            num_capsets = 2; /* Probe capset 1 and 2 if unspecified */
-        }
+        if (virtio_pci_read_device(&g_transport, 12, &num_capsets, sizeof(num_capsets))) goto fail;
         klog_info("VirtIO-GPU: Probing %u capsets...", num_capsets);
-        virtio_gpu_init_capsets(num_capsets);
-
-        /* Create default 3D context (ctx_id = 1) */
-        int ctx_res = virtio_gpu_create_context(1, "SzpontOS-Virgl");
-        if (ctx_res == 0) {
-            klog_info("VirtIO-GPU: Default 3D context 1 created successfully");
+        virtio_gpu_init_capsets(MIN(num_capsets, 64U));
+        if ((g_capset_virgl.valid || g_capset_virgl2.valid) && !virtio_gpu_create_context(1, "SzpontOS-Virgl")) {
+            g_has_virgl_3d = true;
         } else {
-            klog_warn("VirtIO-GPU: Failed to create default 3D context 1");
+            klog_warn("VirtIO-GPU: Virgl probe failed, using 2D scanout");
         }
     }
 
+    if (!g_has_virgl_3d) {
+        g_staging = kmalloc(g_fb_size);
+        if (!g_staging) goto fail;
+    }
+    g_vgpu_pci = pci_dev;
+    __atomic_store_n(&g_virtio_gpu_active, true, __ATOMIC_RELEASE);
+    virtio_gpu_flush(0, 0, g_screen_width, g_screen_height);
+    if (g_ctrl_failed) goto fail;
     klog_info("VirtIO-GPU: Hardware %s driver successfully initialized! (%ux%u, %u bpp, Scanout 0)",
               g_has_virgl_3d ? "3D (Virgl)" : "2D", g_screen_width, g_screen_height, 32);
 
     return true;
+
+fail:
+    __atomic_store_n(&g_irq_vector, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_virtio_gpu_active, false, __ATOMIC_RELEASE);
+    g_has_virgl_3d = false;
+    g_vgpu_pci = NULL;
+    if (virtio_pci_close(&g_transport)) {
+        if (g_fb_virt) pmm_free_pages(g_fb_phys, g_fb_num_pages);
+        dma_sg_free(&g_extra_buf);
+        if (g_indirect_desc) pmm_free_page(g_indirect_phys);
+        if (g_resp_buf) pmm_free_pages(g_resp_buf_phys, VGPU_CONTROL_SIZE / PAGE_SIZE);
+        if (g_cmd_buf) pmm_free_pages(g_cmd_buf_phys, VGPU_CONTROL_SIZE / PAGE_SIZE);
+        if (ring_phys) pmm_free_pages(ring_phys, DIV_ROUND_UP(ring_size, PAGE_SIZE));
+    } else g_dma_quarantined = true;
+    /* CPU-only metadata is never a DMA target. */
+    kfree(g_ctrl_slots);
+    kfree(g_staging);
+    g_staging = NULL;
+    g_ctrl_slots = NULL;
+    g_fb_virt = NULL;
+    g_cmd_buf = g_resp_buf = NULL;
+    g_indirect_desc = NULL;
+    g_ctrl_notify_addr = NULL;
+    return false;
 }
 
 pci_device_t *virtio_gpu_get_pci_dev(void) {

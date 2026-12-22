@@ -68,7 +68,23 @@ void pci_enable_bus_mastering(pci_device_t *dev);
 void pci_set_intx(pci_device_t *dev, bool enable);
 uint8_t pci_find_capability(pci_device_t *dev, uint8_t cap_id);
 bool pci_enable_msi(pci_device_t *dev, uint8_t vector);
+/* One MSI-X message (table entry 0), routed to the calling CPU. Setup/teardown
+ * are serialized device-owner operations on a quiescent device. The callback
+ * runs in hard IRQ context: acknowledge the device before returning, never
+ * sleep or call MSI-X lifecycle operations. Disable synchronizes callbacks.
+ * PCI device objects and their vector reservations live for the kernel's
+ * lifetime, so a late message cannot be dispatched to a different device. */
+int pci_enable_msix(pci_device_t *dev, void (*handler)(void *), void *arg);
+/* False means hardware did not confirm masking/disabling. The callback is
+ * still detached, but the owner must not restart/release device DMA on that
+ * basis alone. This operation does not stop DMA. */
+bool pci_disable_msix(pci_device_t *dev);
 uintptr_t pci_map_bar_uc(pci_device_t *dev, int bar_idx, size_t min_size);
+/* May size an unprobed BAR by temporarily disabling address decoding. Call
+ * only while owning a quiescent device, before its queues are started. */
+uint64_t pci_memory_bar_size(pci_device_t *dev, unsigned bar_idx);
+/* Strict, bounded mapping of a subrange, unlike the legacy min_size helper. */
+uintptr_t pci_map_bar_range_uc(pci_device_t *dev, unsigned bar_idx, uint64_t offset, size_t length);
 pci_device_t *pci_find_device(uint16_t vendor_id, uint16_t device_id);
 pci_device_t *pci_find_class(uint8_t class_code, uint8_t subclass);
 pci_device_t *pci_get_device_list(void);

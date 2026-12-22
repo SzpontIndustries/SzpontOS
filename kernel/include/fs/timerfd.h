@@ -31,6 +31,7 @@ typedef struct timerfd_ctx {
     uint64_t interval_ns; /* Periodic interval in ns */
     uint64_t expirations; /* Count of expirations since last read */
     wait_queue_t wq;
+    vfs_node_t *node;
     struct timerfd_ctx *next;
 } timerfd_ctx_t;
 
@@ -39,6 +40,5 @@ int64_t sys_timerfd_settime(int fd, int flags, const struct itimerspec_kernel *n
 int64_t sys_timerfd_gettime(int fd, struct itimerspec_kernel *curr_value);
 
 void timerfd_tick(void);
-bool timerfd_has_pollin(vfs_node_t *node);
 
 #endif /* SZPONTOS_FS_TIMERFD_H */

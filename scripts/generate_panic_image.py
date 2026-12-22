@@ -8,6 +8,70 @@ import subprocess
 import struct
 import sys
 import os
+import shutil
+import tempfile
+
+def is_supported_bmp(data):
+    """Return True when data is an uncompressed 24/32-bit BMP we can decode."""
+    if len(data) < 54 or data[0:2] != b"BM":
+        return False
+    compression = struct.unpack_from("<I", data, 30)[0]
+    bpp = struct.unpack_from("<H", data, 28)[0]
+    return compression == 0 and bpp in (24, 32)
+
+
+def convert_to_bmp(src_path, dst_path):
+    """Convert src_path to an uncompressed BMP at dst_path.
+
+    Tries every available backend (sips, djpeg, ImageMagick, Pillow) until one
+    produces a decodable BMP. Returns the raw bytes, or None on total failure.
+    """
+    backends = []
+
+    sips = shutil.which("sips")
+    if sips:
+        backends.append(("sips", [sips, "-s", "format", "bmp", src_path, "--out", dst_path]))
+
+    djpeg = shutil.which("djpeg")
+    if djpeg:
+        backends.append(("djpeg", [djpeg, "-bmp", "-outfile", dst_path, src_path]))
+
+    magick = shutil.which("magick") or shutil.which("convert")
+    if magick:
+        backends.append((os.path.basename(magick), [magick, src_path, dst_path]))
+
+    for name, cmd in backends:
+        if os.path.exists(dst_path):
+            os.remove(dst_path)
+        try:
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"  [WARN] {name} failed to convert the panic image: {exc}", file=sys.stderr)
+            continue
+        if not os.path.exists(dst_path):
+            print(f"  [WARN] {name} produced no output for the panic image", file=sys.stderr)
+            continue
+        with open(dst_path, "rb") as f:
+            data = f.read()
+        if is_supported_bmp(data):
+            return data
+        print(f"  [WARN] {name} produced an unsupported BMP variant", file=sys.stderr)
+
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+
+    try:
+        Image.open(src_path).convert("RGB").save(dst_path, format="BMP")
+    except Exception as exc:  # noqa: BLE001 - report any Pillow failure uniformly
+        print(f"  [WARN] Pillow failed to convert the panic image: {exc}", file=sys.stderr)
+        return None
+
+    with open(dst_path, "rb") as f:
+        data = f.read()
+    return data if is_supported_bmp(data) else None
+
 
 def main():
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -27,23 +91,13 @@ def main():
         sys.exit(1)
 
     os.makedirs(os.path.dirname(os.path.abspath(header_path)), exist_ok=True)
-    tmp_bmp = "/tmp/szpont_panic_temp.bmp"
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_bmp = os.path.join(tmp, "panic.bmp")
+        data = convert_to_bmp(jpg_path, tmp_bmp)
 
-    # Convert JPG to BMP using sips on macOS or convert/magick
-    try:
-        res = subprocess.run(["sips", "-s", "format", "bmp", jpg_path, "--out", tmp_bmp], capture_output=True)
-    except FileNotFoundError:
-        res = None
-    if res is None or res.returncode != 0:
-        res = subprocess.run(["convert", jpg_path, tmp_bmp], capture_output=True)
-
-    with open(tmp_bmp, "rb") as f:
-        data = f.read()
-
-    try:
-        os.remove(tmp_bmp)
-    except:
-        pass
+    if data is None:
+        print("Error: install Pillow, ImageMagick, or djpeg to convert the panic image", file=sys.stderr)
+        sys.exit(1)
 
     offset = struct.unpack_from("<I", data, 10)[0]
     w, raw_h, bpp = struct.unpack_from("<iiH", data, 18)[0], struct.unpack_from("<iiH", data, 18)[1], struct.unpack_from("<H", data, 28)[0]

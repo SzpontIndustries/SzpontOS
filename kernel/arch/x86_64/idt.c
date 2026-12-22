@@ -82,6 +82,10 @@ void isr_register_handler(uint8_t vector, isr_handler_t handler) {
 }
 
 void isr_handler(interrupt_frame_t *frame) {
+#ifdef VMM_SMP_SELFTEST
+    if (vmm_smp_test_fault(frame))
+        return;
+#endif
     if (frame->int_no < 32) {
         /* CPU Exception */
         uint64_t cr2 = (frame->int_no == 14) ? read_cr2() : 0;

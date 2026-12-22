@@ -47,7 +47,9 @@ typedef struct memfd_mapping {
 int memfd_create_node(const char *name, unsigned int flags, vfs_node_t **out_node);
 bool memfd_is_memfd_node(const vfs_node_t *node);
 int64_t memfd_fcntl(file_descriptor_t *f, int cmd, uint64_t arg);
-void memfd_munmap(struct process *proc, uintptr_t vaddr, size_t span);
+int memfd_prepare_munmap(struct process *proc, uintptr_t vaddr, size_t span);
+/* Only after all PTE removals and remote TLB acknowledgements. */
+void memfd_finish_munmap(struct process *proc, uintptr_t vaddr, size_t span);
 int memfd_mprotect(struct process *proc, uintptr_t vaddr, size_t span, int prot);
 bool memfd_fork_clone(struct process *parent, struct process *child);
 void memfd_process_exit(struct process *proc);

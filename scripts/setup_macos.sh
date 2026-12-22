@@ -9,7 +9,7 @@ if ! command -v brew >/dev/null 2>&1; then
 fi
 
 echo "[*] Instalowanie wymaganych pakietów przez Homebrew..."
-brew install x86_64-elf-gcc x86_64-elf-binutils nasm xorriso qemu bear
+brew install x86_64-elf-gcc x86_64-elf-binutils nasm xorriso qemu bear e2fsprogs
 
 echo "[*] Weryfikacja dostępności narzędzi:"
 which x86_64-elf-gcc || echo "x86_64-elf-gcc: OK"

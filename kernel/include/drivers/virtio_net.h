@@ -43,37 +43,7 @@ typedef struct __attribute__((packed)) {
     uint16_t csum_offset;
 } virtio_net_hdr_t;
 
-/* Virtqueue Descriptor */
-typedef struct __attribute__((packed)) {
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    uint16_t next;
-} vring_desc_t;
-
-#define VRING_DESC_F_NEXT     1
-#define VRING_DESC_F_WRITE    2
-#define VRING_DESC_F_INDIRECT 4
-
-/* Virtqueue Available Ring */
-typedef struct __attribute__((packed)) {
-    uint16_t flags;
-    uint16_t idx;
-    uint16_t ring[];
-} vring_avail_t;
-
-/* Virtqueue Used Element */
-typedef struct __attribute__((packed)) {
-    uint32_t id;
-    uint32_t len;
-} vring_used_elem_t;
-
-/* Virtqueue Used Ring */
-typedef struct __attribute__((packed)) {
-    uint16_t flags;
-    uint16_t idx;
-    vring_used_elem_t ring[];
-} vring_used_t;
+#include <drivers/virtqueue.h>
 
 bool virtio_net_init(pci_device_t *pci_dev);
 void virtio_net_poll(netif_t *netif);

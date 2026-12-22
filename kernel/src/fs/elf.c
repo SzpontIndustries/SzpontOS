@@ -95,6 +95,8 @@ static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_va
         return -1;
     }
 
+    if (ehdr.e_phentsize != sizeof(Elf64_Phdr) || !ehdr.e_phnum ||
+        ehdr.e_phoff > file->length || ehdr.e_phnum > (file->length - ehdr.e_phoff) / sizeof(Elf64_Phdr)) return -1;
     size_t phdr_size = ehdr.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *phdrs = (Elf64_Phdr *)kmalloc(phdr_size);
     if (!phdrs || file->ops->read(file, ehdr.e_phoff, phdr_size, phdrs) != (ssize_t)phdr_size) {
@@ -174,7 +176,11 @@ static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_va
                 size_t copy_len = page_file_end - page_file_start;
                 off_t file_offset = p->p_offset + (page_file_start - seg_vaddr);
                 void *dst = (void *)((uintptr_t)kptr + (page_file_start - vpage));
-                file->ops->read(file, file_offset, copy_len, dst);
+                if (file->ops->read(file, file_offset, copy_len, dst) != (ssize_t)copy_len) {
+                    klog_error("ELF: Short read or I/O error loading PT_LOAD");
+                    kfree(phdrs);
+                    return -1;
+                }
             }
         }
     }
@@ -588,6 +594,8 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
     size_t exe_phnum = 0;
 
     /* Read program headers to check for PT_INTERP and PT_PHDR */
+    if (ehdr.e_phentsize != sizeof(Elf64_Phdr) || !ehdr.e_phnum ||
+        ehdr.e_phoff > file->length || ehdr.e_phnum > (file->length - ehdr.e_phoff) / sizeof(Elf64_Phdr)) return -1;
     size_t phdr_size = ehdr.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *raw_phdrs = (Elf64_Phdr *)kmalloc(phdr_size);
     if (!raw_phdrs || file->ops->read(file, ehdr.e_phoff, phdr_size, raw_phdrs) != (ssize_t)phdr_size) {
@@ -603,7 +611,11 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
             size_t path_len = p->p_filesz;
             if (path_len > sizeof(info->interp_path) - 1)
                 path_len = sizeof(info->interp_path) - 1;
-            file->ops->read(file, p->p_offset, path_len, info->interp_path);
+            if (p->p_offset > file->length || path_len > file->length - p->p_offset ||
+                file->ops->read(file, p->p_offset, path_len, info->interp_path) != (ssize_t)path_len) {
+                kfree(raw_phdrs);
+                return -1;
+            }
             info->interp_path[path_len] = '\0';
         } else if (p->p_type == PT_PHDR) {
             phdr_vaddr = exe_base + p->p_vaddr;
@@ -782,9 +794,11 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
                                     cur_so_base = ALIGN_UP(cur_so_base + so_memsz + PAGE_SIZE, 0x200000); /* 2MB alignment */
                                 } else {
                                     klog_error("ELF: Failed to load shared library '%s'!", so_path);
+                                    goto load_failed;
                                 }
                             } else {
                                 klog_warn("ELF: Shared library '%s' not found in /lib or /usr/lib!", so_name);
+                                goto load_failed;
                             }
                         }
                     }
@@ -916,6 +930,18 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
 
     info->user_stack = stack_top - 16; /* 16-byte aligned */
     return 0;
+
+load_failed:
+    for (size_t i = 0; i < loaded_so_count; ++i) {
+        kfree(loaded_sos[i].symtab);
+        kfree(loaded_sos[i].strtab);
+        kfree(loaded_sos[i].hashtab);
+        kfree(loaded_sos[i].rela);
+        kfree(loaded_sos[i].jmprel);
+    }
+    kfree(loaded_sos);
+    kfree(exe_phdrs);
+    return -1;
 }
 
 int elf_load_binary(vfs_node_t *file, pagemap_t *map, uintptr_t *out_entry, uintptr_t *out_user_stack,

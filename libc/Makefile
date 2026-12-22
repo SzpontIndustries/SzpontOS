@@ -110,10 +110,11 @@ $(LIBC_A): $(LIBC_OBJS)
 	@$(AR) rcs $@ $(LIBC_OBJS)
 
 # Build Libc shared library (.so)
-$(LIBC_SO): $(LIBC_OBJS) | $(ROOTFS_DIR)
+# dlopen uses the SysV DT_HASH table to resolve symbols in preloaded objects.
+$(LIBC_SO): $(LIBC_OBJS) $(ROOT_DIR)/libc/Makefile | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/lib $(BUILD_DIR)/libc
 	@echo "  [LD-SO] $@"
-	@$(LD) -shared -soname libc.so $(LIBC_OBJS) -o $@
+	@$(LD) -shared --hash-style=sysv -soname libc.so $(LIBC_OBJS) -o $@
 
 # Build Libm static library (.a)
 $(LIBM_A): $(BUILD_DIR)/libc/src/math/math.o
@@ -122,10 +123,10 @@ $(LIBM_A): $(BUILD_DIR)/libc/src/math/math.o
 	@$(AR) rcs $@ $<
 
 # Build Libm shared library (.so)
-$(LIBM_SO): $(BUILD_DIR)/libc/src/math/math.o | $(ROOTFS_DIR)
+$(LIBM_SO): $(BUILD_DIR)/libc/src/math/math.o $(ROOT_DIR)/libc/Makefile | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/lib
 	@echo "  [LD-SO] $@"
-	@$(LD) -shared -soname libm.so $< -o $@
+	@$(LD) -shared --hash-style=sysv -soname libm.so $< -o $@
 
 # Build Libdl static library (.a)
 $(LIBDL_A):

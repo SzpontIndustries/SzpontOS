@@ -25,6 +25,20 @@
 #define SEEK_END 2
 
 struct vfs_node;
+struct file_descriptor;
+struct vfs_mount;
+struct process;
+struct thread;
+
+struct statfs {
+    uint64_t f_type, f_bsize, f_blocks, f_bfree, f_bavail, f_files, f_ffree;
+    uint32_t f_fsid[2];
+    uint64_t f_namelen, f_frsize, f_flags, f_spare[4];
+};
+
+#define VFS_MOUNT_RO 1U
+#define VFS_MOUNT_REMOUNT 32U
+#define VFS_MOUNT_MOVE 8192U
 
 typedef struct vfs_dirent {
     char name[128];
@@ -78,6 +92,17 @@ typedef struct vfs_ops {
     int (*mmap)(struct vfs_node *node, void *addr, size_t length, int prot, int flags, off_t offset, void **out_vaddr);
     int (*mknod)(struct vfs_node *parent, const char *name, mode_t mode, dev_t dev);
     int (*fsync)(struct vfs_node *node);
+    int (*statfs)(struct vfs_node *root, struct statfs *stats);
+    int (*unmount)(struct vfs_node *root);
+    int (*retain)(struct vfs_node *node);
+    ssize_t (*append)(struct vfs_node *node, size_t size, const void *buffer, off_t *end);
+    int (*remount_readonly)(struct vfs_node *root);
+    /* Nonblocking readiness for an open file description. Drivers providing
+     * this callback publish source-specific vfs_poll_notify masks when an
+     * operation may newly make data/space/status available. A drain must not
+     * publish another read event merely because bytes remain readable.
+     * Waiting callers register before rechecking; this callback never sleeps. */
+    short (*poll)(struct file_descriptor *file, short events);
 } vfs_ops_t;
 
 typedef struct vfs_node {
@@ -96,6 +121,8 @@ typedef struct vfs_node {
     int lock_type;        /* 0 = unlocked, 1 = LOCK_SH, 2 = LOCK_EX */
     int lock_count;       /* Number of shared lock holders */
     pid_t lock_owner;     /* PID holding exclusive lock */
+    struct vfs_mount *mount;
+    uint32_t nlink;
 } vfs_node_t;
 
 typedef struct file_descriptor {
@@ -103,16 +130,36 @@ typedef struct file_descriptor {
     off_t offset;
     uint32_t flags;
     uint32_t refcount;
+    char *dir_path;
 } file_descriptor_t;
 
 typedef struct vfs_mount_info {
     char path[128];
-    char name[128];
+    char name[48];
+    char type[16];
     uint32_t flags;
 } vfs_mount_info_t;
 
 void vfs_init(void);
 int vfs_mount(const char *path, vfs_node_t *node);
+int vfs_mount_fs(const char *path, vfs_node_t *node, const char *source, const char *type, uint32_t flags);
+int vfs_mount_device(const char *source, const char *target, const char *type, uint32_t flags);
+int vfs_unmount(const char *path);
+int vfs_move_mount(const char *source, const char *target);
+int vfs_pivot_root(const char *new_root, const char *put_old);
+int vfs_remount_readonly(const char *path);
+int vfs_pin_lookup(vfs_node_t *node);
+void vfs_release_lookups(struct thread *thread);
+void vfs_set_cwd_mount(struct process *proc, struct vfs_mount *mount);
+/* RAM and disk filesystems may both provide retain/close lifetime hooks. */
+bool vfs_managed_node(vfs_node_t *node);
+int vfs_retain_file(vfs_node_t *node);
+int vfs_track_mapping(struct process *proc, vfs_node_t *node, uintptr_t start, size_t span);
+int vfs_unmap_range(struct process *proc, uintptr_t start, size_t span);
+bool vfs_clone_mappings(struct process *parent, struct process *child);
+void vfs_release_mappings(struct process *proc);
+int vfs_statfs(vfs_node_t *node, struct statfs *stats);
+bool vfs_readonly(vfs_node_t *node);
 vfs_node_t *vfs_lookup(const char *path);
 vfs_node_t *vfs_lookup_nofollow(const char *path);
 int vfs_unlink(const char *path);
@@ -140,6 +187,11 @@ int vfs_chmod(const char *path, mode_t mode);
 int vfs_chown(const char *path, uid_t uid, gid_t gid);
 /* File descriptor lifecycle */
 void fd_release(file_descriptor_t *f);
+/* Pin/detach an FD table entry against concurrent close. Final release calls
+ * epoll_file_release before destroying the open file description. */
+file_descriptor_t *fd_get(struct process *proc, int fd);
+file_descriptor_t *fd_take(struct process *proc, int fd);
+bool fd_try_retain(file_descriptor_t *file);
 short vfs_poll_node(file_descriptor_t *fdesc, short events);
 
 /* Standard poll(2) / epoll event mask flags */

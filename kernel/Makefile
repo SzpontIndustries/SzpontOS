@@ -13,6 +13,7 @@ KERNEL_C_SRCS := \
     $(ROOT_DIR)/kernel/src/mm/shm.c \
     $(ROOT_DIR)/kernel/src/mm/usercopy.c \
     $(ROOT_DIR)/kernel/src/fs/vfs.c \
+    $(ROOT_DIR)/kernel/src/fs/fdtable.c \
     $(ROOT_DIR)/kernel/src/fs/devfs.c \
     $(ROOT_DIR)/kernel/src/fs/bcache.c \
     $(ROOT_DIR)/kernel/src/fs/ext2.c \
@@ -21,6 +22,7 @@ KERNEL_C_SRCS := \
     $(ROOT_DIR)/kernel/src/fs/tmpfs.c \
     $(ROOT_DIR)/kernel/src/fs/elf.c \
     $(ROOT_DIR)/kernel/src/fs/eventfd.c \
+    $(ROOT_DIR)/kernel/src/fs/pipe.c \
     $(ROOT_DIR)/kernel/src/fs/epoll.c \
     $(ROOT_DIR)/kernel/src/fs/inotify.c \
     $(ROOT_DIR)/kernel/src/fs/timerfd.c \
@@ -61,11 +63,18 @@ KERNEL_C_SRCS := \
     $(ROOT_DIR)/kernel/src/drivers/usb/uhci.c \
     $(ROOT_DIR)/kernel/src/drivers/usb/hid.c \
     $(ROOT_DIR)/kernel/src/drivers/rtc.c \
+    $(ROOT_DIR)/kernel/src/drivers/block.c \
+    $(ROOT_DIR)/kernel/src/drivers/partition.c \
     $(ROOT_DIR)/kernel/src/drivers/ata.c \
     $(ROOT_DIR)/kernel/src/drivers/ahci.c \
     $(ROOT_DIR)/kernel/src/drivers/pci.c \
+    $(ROOT_DIR)/kernel/src/drivers/dma.c \
     $(ROOT_DIR)/kernel/src/drivers/e1000.c \
     $(ROOT_DIR)/kernel/src/drivers/virtio_net.c \
+    $(ROOT_DIR)/kernel/src/drivers/virtqueue.c \
+    $(ROOT_DIR)/kernel/src/drivers/virtqueue_wait.c \
+    $(ROOT_DIR)/kernel/src/drivers/scanout.c \
+    $(ROOT_DIR)/kernel/src/drivers/virtio_pci.c \
     $(ROOT_DIR)/kernel/src/drivers/virtio_gpu.c \
     $(ROOT_DIR)/kernel/src/drivers/i915/i915_pci.c \
     $(ROOT_DIR)/kernel/src/drivers/i915/i915_gtt.c \
@@ -96,6 +105,12 @@ KERNEL_ASM_SRCS := \
     $(ROOT_DIR)/kernel/arch/x86_64/isr.asm \
     $(ROOT_DIR)/kernel/arch/x86_64/context.asm \
     $(ROOT_DIR)/kernel/arch/x86_64/syscall_entry.asm
+
+# Isolated boot-time hardware regression; never included in production kernels.
+ifeq ($(VMM_SMP_SELFTEST),1)
+CFLAGS += -DVMM_SMP_SELFTEST
+KERNEL_C_SRCS += $(ROOT_DIR)/kernel/src/mm/vmm_smp_test.c
+endif
 
 KERNEL_C_OBJS   := $(patsubst $(ROOT_DIR)/kernel/%.c, $(BUILD_DIR)/kernel/%.o, $(KERNEL_C_SRCS))
 KERNEL_ASM_OBJS := $(patsubst $(ROOT_DIR)/kernel/%.asm, $(BUILD_DIR)/kernel/%.o, $(KERNEL_ASM_SRCS))

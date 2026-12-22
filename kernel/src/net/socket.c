@@ -530,7 +530,7 @@ int sys_socket(int domain, int type, int protocol) {
     node->device_data = sock;
     sock->vfs_node = node;
 
-    file_descriptor_t *fdesc = (file_descriptor_t *)kmalloc(sizeof(file_descriptor_t));
+    file_descriptor_t *fdesc = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
     if (!fdesc) {
         kfree(node);
         socket_destroy(sock);
@@ -660,7 +660,13 @@ int sys_accept(int fd, struct sockaddr *addr, uint32_t *addrlen) {
     node->device_data = child;
     child->vfs_node = node;
 
-    file_descriptor_t *fdesc = (file_descriptor_t *)kmalloc(sizeof(file_descriptor_t));
+    file_descriptor_t *fdesc = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
+    if (!fdesc) {
+        child->vfs_node = NULL;
+        kfree(node);
+        socket_destroy(child);
+        return -12;
+    }
     fdesc->node = node;
     fdesc->flags = O_RDWR;
     fdesc->offset = 0;
@@ -1573,18 +1579,8 @@ int sys_getsockopt(int fd, int level, int optname, void *optval, uint32_t *optle
 
 static void socket_close_fd(int fd) {
     process_t *proc = sched_get_current_process();
-    if (proc && fd >= 0 && fd < MAX_FD && proc->fds[fd]) {
-        file_descriptor_t *fdesc = proc->fds[fd];
-        proc->fds[fd] = NULL;
-        proc->fd_cloexec[fd] = false;
-        if (fdesc->node) {
-            if (fdesc->node->device_data) {
-                socket_destroy((socket_t *)fdesc->node->device_data);
-            }
-            kfree(fdesc->node);
-        }
-        kfree(fdesc);
-    }
+    file_descriptor_t *file = fd_take(proc, fd);
+    if (file) fd_release(file);
 }
 
 int sys_socketpair(int domain, int type, int protocol, int sv[2]) {
@@ -1694,7 +1690,7 @@ ssize_t sys_sendmsg(int fd, const struct msghdr *msg, int flags) {
                 int send_fd = pass_fds[i];
                 if (send_fd >= 0 && send_fd < MAX_FD && proc->fds[send_fd]) {
                     file_descriptor_t *src_f = proc->fds[send_fd];
-                    src_f->refcount++;
+                    __atomic_add_fetch(&src_f->refcount, 1, __ATOMIC_RELAXED);
                     sock->peer->passed_fds[sock->peer->passed_fd_count++] = src_f;
                 }
             }

@@ -1,0 +1,1047 @@
+/* Hosted production block/partition/waitqueue code. POSIX files replace the
+ * disk controller, and condition variables provide scheduler blocking. */
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include "userland/bin/install_gpt_io.h"
+#include "userland/bin/install_fat32.h"
+#include "userland/bin/install_ext2.h"
+#include <kernel/spinlock.h>
+/* Host threads have no interrupt flag. Keep the real waitqueue locking. */
+#define spinlock_acquire_irqsave(lock, flags) do { *(flags) = 0; spinlock_acquire(lock); } while (0)
+#define spinlock_release_irqrestore(lock, flags) do { (void)(flags); spinlock_release(lock); } while (0)
+#define sched_yield kernel_sched_yield
+#include "kernel/src/drivers/block.c"
+#include "kernel/src/fs/fdtable.c"
+#include "kernel/src/drivers/partition.c"
+#include "kernel/src/sched/waitqueue.c"
+
+#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+
+static unsigned allocation, fail_alloc;
+static uint64_t fail_lba = UINT64_MAX;
+static bool fail_registration;
+void *kmalloc(size_t n) { return ++allocation == fail_alloc ? NULL : malloc(n); }
+void *kcalloc(size_t n, size_t size) { return ++allocation == fail_alloc ? NULL : calloc(n, size); }
+void kfree(void *p) { free(p); }
+int ksnprintf(char *out, size_t size, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(out, size, fmt, args);
+    va_end(args);
+    return n;
+}
+void klog(log_level_t level, const char *fmt, ...) {
+    (void)level;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\n', stderr);
+}
+
+static vfs_node_t published[BLOCK_MAX_DEVICES];
+static size_t published_count;
+int devfs_register_block_device(block_device_t *dev) {
+    if (fail_registration && dev->partition == 2) return -28;
+    if (published_count == BLOCK_MAX_DEVICES) return -28;
+    for (size_t i = 0; i < published_count; ++i)
+        if (!strcmp(published[i].name, dev->name)) return -17;
+    vfs_node_t *node = &published[published_count++];
+    strcpy(node->name, dev->name);
+    node->flags = VFS_TYPE_BLOCKDEVICE;
+    node->length = dev->sector_count * dev->sector_size;
+    node->device_data = dev;
+    return 0;
+}
+
+typedef struct {
+    thread_t kernel;
+    pthread_mutex_t lock;
+    pthread_cond_t wake;
+    bool initialized;
+} host_thread_t;
+static _Thread_local host_thread_t current;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gate_wake = PTHREAD_COND_INITIALIZER;
+static unsigned sleepers;
+
+thread_t *sched_get_current_thread(void) {
+    if (!current.initialized) {
+        CHECK(!pthread_mutex_init(&current.lock, NULL));
+        CHECK(!pthread_cond_init(&current.wake, NULL));
+        current.initialized = true;
+    }
+    return &current.kernel;
+}
+void sched_unblock_thread(thread_t *thread) {
+    host_thread_t *host = (host_thread_t *)thread;
+    CHECK(!pthread_mutex_lock(&host->lock));
+    CHECK(!pthread_cond_signal(&host->wake));
+    CHECK(!pthread_mutex_unlock(&host->lock));
+}
+bool sched_block_on_waitq_timeout(volatile bool *woken, uint64_t ms, bool timed) {
+    host_thread_t *host = (host_thread_t *)sched_get_current_thread();
+    struct timespec deadline;
+    CHECK(!clock_gettime(CLOCK_REALTIME, &deadline));
+    deadline.tv_sec += ms / 1000;
+    deadline.tv_nsec += (ms % 1000) * 1000000;
+    deadline.tv_sec += deadline.tv_nsec / 1000000000;
+    deadline.tv_nsec %= 1000000000;
+    CHECK(!pthread_mutex_lock(&host->lock));
+    CHECK(!pthread_mutex_lock(&gate));
+    ++sleepers;
+    CHECK(!pthread_cond_broadcast(&gate_wake));
+    CHECK(!pthread_mutex_unlock(&gate));
+    while (!__atomic_load_n(woken, __ATOMIC_ACQUIRE)) {
+        int rc = timed ? pthread_cond_timedwait(&host->wake, &host->lock, &deadline)
+                       : pthread_cond_wait(&host->wake, &host->lock);
+        if (rc == ETIMEDOUT) break;
+        CHECK(!rc);
+    }
+    bool ready = __atomic_load_n(woken, __ATOMIC_ACQUIRE);
+    CHECK(!pthread_mutex_unlock(&host->lock));
+    return ready;
+}
+
+static int disk_fd;
+static bool delay_write, write_entered, release_write;
+static int file_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
+    if (lba <= fail_lba && fail_lba - lba < count) return -5;
+    size_t length = count * dev->sector_size;
+    return pread(disk_fd, buf, length, lba * dev->sector_size) == (ssize_t)length ? 0 : -5;
+}
+static int file_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buf) {
+    CHECK(!pthread_mutex_lock(&gate));
+    if (delay_write) {
+        write_entered = true;
+        CHECK(!pthread_cond_broadcast(&gate_wake));
+        while (!release_write) CHECK(!pthread_cond_wait(&gate_wake, &gate));
+    }
+    CHECK(!pthread_mutex_unlock(&gate));
+    size_t length = count * dev->sector_size;
+    return pwrite(disk_fd, buf, length, lba * dev->sector_size) == (ssize_t)length ? 0 : -5;
+}
+static int file_flush(block_device_t *dev) {
+    (void)dev;
+    return fsync(disk_fd) ? -5 : 0;
+}
+
+static block_device_t *mount_target;
+static bool mount_claimed;
+static int reserve_result;
+static process_t opener;
+static unsigned char original[4096];
+static void *writer(void *arg) {
+    block_device_t *disk = arg;
+    CHECK(block_write_bytes(disk, mount_target->start_lba * disk->sector_size, disk->sector_size, original) == (ssize_t)disk->sector_size);
+    return NULL;
+}
+static void *mounter(void *arg) {
+    (void)arg;
+    mount_claimed = block_claim_mount(mount_target);
+    return NULL;
+}
+
+static void *reserver(void *arg) {
+    (void)arg;
+    file_descriptor_t *pin = fd_get(&opener, 3);
+    CHECK(pin);
+    reserve_result = block_reserve(pin);
+    return pin; /* Transfer the syscall reference to the joining thread. */
+}
+
+static void wait_for_sleepers(unsigned count) {
+    CHECK(!pthread_mutex_lock(&gate));
+    while (sleepers < count) CHECK(!pthread_cond_wait(&gate_wake, &gate));
+    CHECK(!pthread_mutex_unlock(&gate));
+}
+
+/* Queue both claimants behind a paused physical write in both FIFO orders.
+ * Close and reuse the descriptor while the reservation syscall sleeps. */
+static void reservation_race(block_device_t *disk, bool mount_first) {
+    file_descriptor_t owner = {.node = published, .flags = O_RDWR, .refcount = 1};
+    file_descriptor_t replacement = {.node = published, .flags = O_WRONLY, .refcount = 1};
+    opener.fds[3] = &owner;
+    delay_write = true;
+    sleepers = 0;
+    write_entered = release_write = false;
+    pthread_t writing, mounting, reserving;
+    CHECK(!pthread_create(&writing, NULL, writer, disk));
+    CHECK(!pthread_mutex_lock(&gate));
+    while (!write_entered) CHECK(!pthread_cond_wait(&gate_wake, &gate));
+    CHECK(!pthread_mutex_unlock(&gate));
+    if (mount_first) CHECK(!pthread_create(&mounting, NULL, mounter, NULL));
+    else CHECK(!pthread_create(&reserving, NULL, reserver, NULL));
+    wait_for_sleepers(1);
+    if (mount_first) CHECK(!pthread_create(&reserving, NULL, reserver, NULL));
+    else CHECK(!pthread_create(&mounting, NULL, mounter, NULL));
+    wait_for_sleepers(2);
+    CHECK(!block_is_mounted(disk) && !disk->owner);
+    CHECK(fd_take(&opener, 3) == &owner);
+    CHECK(__atomic_sub_fetch(&owner.refcount, 1, __ATOMIC_ACQ_REL) == 1);
+    opener.fds[3] = &replacement;
+    CHECK(!pthread_mutex_lock(&gate));
+    release_write = true;
+    CHECK(!pthread_cond_broadcast(&gate_wake));
+    CHECK(!pthread_mutex_unlock(&gate));
+    void *pin;
+    CHECK(!pthread_join(writing, NULL) && !pthread_join(mounting, NULL) && !pthread_join(reserving, &pin));
+    CHECK(pin == &owner && mount_claimed == mount_first && reserve_result == (mount_first ? -16 : 0));
+    off_t base = mount_target->start_lba * disk->sector_size;
+    CHECK(block_file_write(&replacement, base, 1, original) == -16);
+    CHECK(block_reserve(&replacement) == -16);
+    struct szpont_blk_reserved_info info;
+    CHECK(block_get_reserved_info(&replacement, &info) == -EACCES);
+    CHECK(block_get_reserved_info(pin, &info) == (mount_first ? -EACCES : 0));
+    if (mount_first) {
+        CHECK(block_write_bytes(disk, base, 1, original) == -16);
+        block_release_mount(mount_target);
+    } else {
+        CHECK(!block_claim_mount(disk) && !block_claim_mount(mount_target));
+        CHECK(block_write(mount_target, 0, 1, original) == -16);
+        CHECK(block_write_bytes(disk, 0, 1, original) == -16);
+        CHECK(block_file_write(pin, base, 1, original) == 1);
+    }
+    CHECK(__atomic_sub_fetch(&owner.refcount, 1, __ATOMIC_ACQ_REL) == 0);
+    block_release_reservation(pin);
+    CHECK(!block_reserve(&replacement));
+    block_release_reservation(fd_take(&opener, 3));
+}
+
+static void stale_layout(block_device_t *disk, block_device_t *part, const char *target) {
+    file_descriptor_t owner = {.node = published, .flags = O_RDWR};
+    size_t sector = disk->sector_size;
+    uint8_t buf[4097];
+    uint64_t lba = 0;
+    if (!strcmp(target, "primary")) lba = 1;
+    else if (!strcmp(target, "entries")) lba = 2;
+    else if (!strcmp(target, "backup-entries")) lba = disk->sector_count - 2;
+    else if (!strcmp(target, "backup")) lba = disk->sector_count - 1;
+    else CHECK(!strcmp(target, "pmbr") || !strcmp(target, "partial"));
+
+    CHECK(block_partition_status(disk) == PARTITION_GPT);
+    CHECK(!block_read(disk, lba, 1, buf));
+    CHECK(block_claim_mount(part));
+    CHECK(block_write(disk, lba, 1, buf) == -EBUSY);
+    block_release_mount(part);
+    CHECK(block_partition_status(disk) == PARTITION_GPT);
+    /* Rewrite identical bytes to preserve the fixture. Even a short write
+     * before a failed read-modify-write must invalidate the boot snapshot. */
+    if (!strcmp(target, "partial")) {
+        CHECK(!block_reserve(&owner));
+        fail_lba = 1;
+        CHECK(block_file_write(&owner, 0, sector + 1, buf) == (ssize_t)sector);
+        fail_lba = UINT64_MAX;
+        block_release_reservation(&owner);
+    } else if (lba == 0) {
+        CHECK(block_write_bytes(disk, 446, 1, buf + 446) == 1);
+    } else {
+        CHECK(!block_write(disk, lba, 1, buf));
+    }
+    CHECK(block_partition_status(disk) == PARTITION_STALE);
+    CHECK(!block_claim_mount(part));
+    CHECK(block_write(part, 0, 1, buf) == -EROFS);
+    CHECK(block_write_bytes(part, 0, 1, buf) == -EROFS);
+    CHECK(!block_read(part, 0, 1, buf));
+}
+
+static void reserved_geometry(block_device_t *disk, uint64_t bytes) {
+    _Static_assert(sizeof(struct szpont_blk_reserved_info) == 24, "reserved info ABI");
+    struct szpont_blk_reserved_info info;
+    file_descriptor_t file = {.node = published, .flags = O_WRONLY};
+    size_t sector = disk->sector_size;
+    uint64_t count = disk->sector_count;
+    CHECK(block_get_reserved_info(&file, &info) == -EACCES);
+    CHECK(!block_reserve(&file));
+    CHECK(!block_get_reserved_info(&file, &info));
+    CHECK(info.logical_sector_size == sector && info.sector_count == bytes / sector && info.capacity_bytes == bytes);
+    disk->read_only = true;
+    CHECK(block_get_reserved_info(&file, &info) == -EROFS);
+    disk->read_only = false;
+    const size_t invalid[] = {0, 256, 768, 8192, UINT64_MAX};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        disk->sector_size = invalid[i];
+        CHECK(block_get_reserved_info(&file, &info) == -EINVAL);
+    }
+    disk->sector_size = sector;
+    disk->sector_count = 0;
+    CHECK(block_get_reserved_info(&file, &info) == -EINVAL);
+    disk->sector_count = count + 1; /* inconsistent with devfs */
+    CHECK(block_get_reserved_info(&file, &info) == -EINVAL);
+    disk->sector_count = INT64_MAX / sector + 1;
+    CHECK(block_get_reserved_info(&file, &info) == -EOVERFLOW);
+    disk->sector_count = UINT64_MAX / sector + 1 + count; /* wraps to the published length */
+    CHECK(block_get_reserved_info(&file, &info) == -EOVERFLOW);
+    disk->sector_count = count;
+    CHECK(!block_get_reserved_info(&file, &info));
+    block_release_reservation(&file);
+    CHECK(block_get_reserved_info(&file, &info) == -EACCES);
+}
+
+static int fixture_entropy(void *buf, size_t n) {
+    for (size_t i = 0; i < n; i++) ((uint8_t *)buf)[i] = (uint8_t)i;
+    return 0;
+}
+
+static int entropy_failure(void *buf, size_t n) {
+    memset(buf, 0x55, n / 2);
+    return -1;
+}
+
+static int repeated_entropy(void *buf, size_t n) {
+    memset(buf, 0x77, n);
+    return 0;
+}
+
+/* Only the installer I/O translation unit redirects these calls. Exercise real
+ * positional transfers, checking their order and both durability barriers. */
+static layout_t plan;
+static unsigned step, calls;
+typedef enum {
+    WRITE_BACKUP_TABLE, WRITE_BACKUP_HEADER, SYNC_BACKUP, VERIFY_BACKUP_EARLY,
+    WRITE_PRIMARY_TABLE, WRITE_PRIMARY_HEADER, WRITE_MBR, SYNC_PRIMARY,
+    VERIFY_PRIMARY, VERIFY_BACKUP_FINAL, GPT_DONE
+} gpt_phase_t;
+static gpt_phase_t phase;
+static struct gpt_failure {
+    gpt_phase_t phase;
+    gpt_io_result_t result;
+    off_t at;
+    bool zero;
+} fault;
+static bool retry;
+static int device_fd = -1;
+static struct szpont_blk_reserved_info geometry;
+static bool reserved;
+static const char *cli_case;
+static unsigned writes, uuid_requests, buffers, releases, target_checks;
+static unsigned fat_buffers, fat_releases, fail_write_stage;
+
+/* Only the hosted installer sees this /dev path and effective UID. */
+uid_t test_geteuid(void) { return 0; }
+
+int test_open(const char *path, int flags, ...) {
+    if (flags == O_RDWR) {
+        CHECK(!strcmp(path, "/dev/sda") && device_fd == -1);
+        device_fd = dup(STDIN_FILENO);
+        return device_fd;
+    }
+    CHECK(flags == (O_RDONLY | O_NONBLOCK));
+    return open(path, flags);
+}
+
+/* Redirect allocations separately for each filesystem. */
+void *test_fat_calloc(size_t count, size_t size) {
+    if (cli_case) {
+        CHECK(reserved && !writes && ++fat_buffers == 1 && count * size >= 1024 * 1024);
+        if (!strcmp(cli_case, "fat-allocation")) return NULL;
+    }
+    return calloc(count, size);
+}
+
+void test_fat_free(void *p) {
+    if (cli_case && p) ++fat_releases;
+    free(p);
+}
+
+/* Redirect only install_ext2.o, independently of GPT and FAT32 entropy. */
+int test_ext_entropy(void *buf, size_t n) {
+    CHECK(n == 16);
+    if (cli_case) {
+        CHECK(reserved && !writes && ++uuid_requests == 1);
+        if (!strcmp(cli_case, "entropy")) return -1;
+    }
+    memset(buf, 0xff, n);
+    return 0;
+}
+
+void *test_ext_malloc(size_t n) {
+    if (cli_case) {
+        CHECK(reserved && !writes && ++buffers == 1 && n >= 17 * 4096);
+        if (!strcmp(cli_case, "allocation")) return NULL;
+    }
+    return malloc(n);
+}
+
+void test_ext_free(void *p) {
+    if (cli_case && p) ++releases;
+    free(p);
+}
+
+int installer_main(int argc, char **argv);
+
+static void installer_sequence(const char *scenario, uint64_t sector, uint64_t total) {
+    cli_case = scenario;
+    geometry = (struct szpont_blk_reserved_info){sector, total, total * sector};
+    bool gpt = !strcmp(scenario, "gpt");
+    bool success = !strcmp(scenario, "success");
+    bool ext_prepare = !gpt && strcmp(scenario, "fat-allocation") != 0;
+    if (!strcmp(scenario, "write-gpt")) fail_write_stage = 1;
+    if (!strcmp(scenario, "write-fat")) fail_write_stage = 2;
+    if (!strcmp(scenario, "write-ext")) fail_write_stage = 3;
+    char *args[] = {"szpontinstall", gpt ? "--write-gpt" : "--prepare-disk",
+                    "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
+    CHECK(installer_main(6, args) == !(gpt || success));
+    CHECK(reserved && fat_buffers == !gpt && fat_releases == ext_prepare);
+    CHECK(uuid_requests == ext_prepare && releases == (success || fail_write_stage));
+    CHECK(buffers == (ext_prepare && strcmp(scenario, "entropy") != 0));
+    CHECK(target_checks == (success ? 3 : gpt ? 1 : fail_write_stage));
+    CHECK((writes != 0) == (gpt || success || fail_write_stage));
+    printf("installer writes=%u\n", writes);
+}
+
+static bool formatting;
+typedef enum {
+    FAT_WRITE_METADATA, FAT_SYNC_METADATA, FAT_VERIFY_EARLY,
+    FAT_WRITE_BOOT, FAT_SYNC_BOOT, FAT_VERIFY_FINAL, FAT_DONE
+} fat_phase_t;
+static fat_phase_t fat_phase;
+static struct fat_failure {
+    fat_phase_t phase;
+    fat32_result_t result;
+    off_t at;
+    bool zero;
+} fat_fault;
+static off_t esp, metadata_end, verified;
+static bool ext_format;
+static off_t root_base, ext_end;
+static struct ext_failure {
+    unsigned barrier;
+    ext2_result_t result;
+    bool zero;
+} ext_fault;
+
+/* The image is sparse. Require complete, contiguous transfers inside each
+ * metadata range and no accesses to the intervening free blocks. */
+static void ext_advance(ssize_t n) {
+    CHECK(n > 0);
+    verified += n;
+    if (verified == ext_end || verified == root_base + 4096) return;
+    off_t group = (verified - root_base) >> 27;
+    off_t start = root_base + (group << 27);
+    bool copy = group <= 1 || group == 3 || group == 5 || group == 7 || group == 9 ||
+                group == 25 || group == 27 || group == 49;
+    off_t end = start + (514 + 2 * copy + (group == 0)) * 4096;
+    CHECK(verified <= end);
+    if (verified == end) verified = start + (1 << 27);
+}
+
+/* Expose a sparse host file as a block target only to install_io.o. */
+int test_fstat(int fd, struct stat *st) {
+    int rc = fstat(fd, st);
+    if (!rc && fd == device_fd) st->st_mode = S_IFBLK;
+    return rc;
+}
+
+int test_ioctl(int fd, unsigned long request, ...) {
+    if (cli_case && request == SZPONT_BLK_RESERVE) {
+        CHECK(fd == device_fd && !reserved);
+        reserved = true;
+        return 0;
+    }
+    CHECK(fd == device_fd && request == SZPONT_BLK_GET_RESERVED_INFO);
+    ++target_checks;
+    if (!reserved) {
+        errno = EACCES;
+        return -1;
+    }
+    va_list args;
+    va_start(args, request);
+    *va_arg(args, struct szpont_blk_reserved_info *) = geometry;
+    va_end(args);
+    return 0;
+}
+
+static bool interrupt_io(void) {
+    ++calls;
+    if (retry && calls % 2) {
+        errno = EINTR;
+        return true;
+    }
+    errno = EIO;
+    return false;
+}
+
+ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t pos) {
+    if (cli_case) {
+        ++writes;
+        CHECK(fd == device_fd && reserved);
+        if (fail_write_stage && target_checks == fail_write_stage) {
+            errno = EIO;
+            return -1;
+        }
+        return pwrite(fd, buf, n, pos);
+    }
+    uint64_t s = plan.sector;
+    if (ext_format) {
+        CHECK(n && n <= 65536 && step <= 1);
+        if (step == 1 && verified == ext_end) verified = root_base;
+        CHECK(pos == verified && pos >= root_base && pos + (off_t)n <= ext_end);
+        if (step) CHECK(pos + (off_t)n <= root_base + 4096);
+        if (interrupt_io()) return -1;
+        if (step == ext_fault.barrier && ext_fault.result == EXT2_WRITE) return ext_fault.zero ? 0 : -1;
+        ssize_t done = pwrite(fd, buf, retry && n > 3001 ? 3001 : n, pos);
+        ext_advance(done);
+        return done;
+    }
+    if (formatting) {
+        CHECK(fat_phase == FAT_WRITE_METADATA || fat_phase == FAT_WRITE_BOOT);
+        CHECK(n && pos == verified);
+        CHECK(pos >= esp && (uint64_t)pos + n <= plan.root_start * s);
+        CHECK(pos + (off_t)n == (fat_phase == FAT_WRITE_BOOT ? esp + (off_t)s : metadata_end));
+        if (interrupt_io()) return -1;
+        if (fat_fault.phase == fat_phase) return fat_fault.zero ? 0 : -1;
+        ssize_t done = pwrite(fd, buf, retry && n > 317 ? 317 : n, pos);
+        CHECK(done > 0);
+        verified += done;
+        if (done == (ssize_t)n) ++fat_phase;
+        return done;
+    }
+    uint64_t ends[] = {
+        [WRITE_BACKUP_TABLE] = (plan.total - 1) * s, [WRITE_BACKUP_HEADER] = plan.total * s,
+        [WRITE_PRIMARY_TABLE] = plan.usable_start * s, [WRITE_PRIMARY_HEADER] = 2 * s,
+        [WRITE_MBR] = s
+    };
+    CHECK(phase <= WRITE_MBR && ends[phase] && (uint64_t)pos + n == ends[phase]);
+    if (interrupt_io()) return -1;
+    if (fault.phase == phase) return fault.zero ? 0 : -1;
+    ssize_t done = pwrite(fd, buf, retry && n > 317 ? 317 : n, pos);
+    if (done == (ssize_t)n) ++phase;
+    return done;
+}
+
+int test_fsync(int fd) {
+    if (cli_case) return fsync(fd);
+    if (ext_format) {
+        CHECK(step <= 1 && verified == (step ? root_base + 4096 : ext_end));
+        if (interrupt_io() || (step == ext_fault.barrier && ext_fault.result == EXT2_SYNC)) return -1;
+        verified = step ? root_base : root_base + 4096;
+        ++step;
+        return fsync(fd);
+    }
+    if (formatting) {
+        CHECK(fat_phase == FAT_SYNC_METADATA || fat_phase == FAT_SYNC_BOOT);
+        if (interrupt_io() || fat_fault.phase == fat_phase) return -1;
+        verified = fat_phase == FAT_SYNC_METADATA ? esp + (off_t)plan.sector : esp;
+        ++fat_phase;
+        if (fat_fault.phase == fat_phase && (fat_fault.result == FAT32_EARLY_MISMATCH ||
+                                             fat_fault.result == FAT32_MISMATCH)) {
+            uint8_t byte;
+            CHECK(pread(fd, &byte, 1, fat_fault.at) == 1);
+            byte ^= 1;
+            CHECK(pwrite(fd, &byte, 1, fat_fault.at) == 1);
+        }
+        return fsync(fd);
+    }
+    CHECK(phase == SYNC_BACKUP || phase == SYNC_PRIMARY);
+    if (interrupt_io() || fault.phase == phase) return -1;
+    if (phase == SYNC_PRIMARY && fault.phase == VERIFY_BACKUP_FINAL &&
+        fault.result == GPT_IO_BACKUP_MISMATCH) {
+        /* Damage the actual backup after the early check has passed. */
+        uint8_t byte;
+        CHECK(pread(fd, &byte, 1, fault.at) == 1);
+        byte ^= 1;
+        CHECK(pwrite(fd, &byte, 1, fault.at) == 1);
+    }
+    verified = phase == SYNC_BACKUP ? plan.usable_end * plan.sector : 0;
+    ++phase;
+    return fsync(fd);
+}
+
+ssize_t test_pread(int fd, void *buf, size_t n, off_t pos) {
+    if (cli_case) return pread(fd, buf, n, pos);
+    if (ext_format) {
+        CHECK(step && step <= 2 && pos == verified && pos + (off_t)n <= ext_end);
+        if (interrupt_io()) return -1;
+        if (step == ext_fault.barrier && ext_fault.result == EXT2_READ) return ext_fault.zero ? 0 : -1;
+        ssize_t done = pread(fd, buf, retry && n > 2017 ? 2017 : n, pos);
+        ext_advance(done);
+        if (step == ext_fault.barrier && ext_fault.result == EXT2_MISMATCH && verified == ext_end)
+            ((uint8_t *)buf)[done - 1] ^= 1;
+        return done;
+    }
+    if (formatting) {
+        CHECK(fat_phase == FAT_VERIFY_EARLY || fat_phase == FAT_VERIFY_FINAL);
+        CHECK(n && pos == verified && pos + (off_t)n <= metadata_end);
+        if (interrupt_io()) return -1;
+        if (fat_fault.phase == fat_phase && (fat_fault.result == FAT32_EARLY_READ ||
+                                             fat_fault.result == FAT32_READ)) {
+            if (pos == fat_fault.at) return fat_fault.zero ? 0 : -1;
+            CHECK(pos < fat_fault.at);
+            if (pos + (off_t)n > fat_fault.at) n = fat_fault.at - pos;
+        }
+        ssize_t done = pread(fd, buf, retry && n > 193 ? 193 : n, pos);
+        CHECK(done > 0);
+        verified += done;
+        if (verified == metadata_end) {
+            if (fat_phase == FAT_VERIFY_EARLY) verified = esp;
+            ++fat_phase;
+        }
+        return done;
+    }
+    CHECK(phase == VERIFY_BACKUP_EARLY || phase == VERIFY_PRIMARY || phase == VERIFY_BACKUP_FINAL);
+    off_t end = (phase == VERIFY_PRIMARY ? plan.usable_start : plan.total) * plan.sector;
+    CHECK(pos == verified && n && pos + (off_t)n <= end);
+    if (interrupt_io()) return -1;
+    if (fault.phase == phase && (fault.result == GPT_IO_BACKUP_READ || fault.result == GPT_IO_PRIMARY_READ)) {
+        if (pos == fault.at) return fault.zero ? 0 : -1;
+        CHECK(pos < fault.at);
+        if (pos + (off_t)n > fault.at) n = fault.at - pos;
+    }
+    ssize_t done = pread(fd, buf, retry && n > 193 ? 193 : n, pos);
+    CHECK(done > 0);
+    verified += done;
+    if (fault.phase == phase && phase != VERIFY_BACKUP_FINAL && pos <= fault.at && fault.at < verified)
+        ((uint8_t *)buf)[fault.at - pos] ^= 1;
+    if (verified == end) {
+        if (phase == VERIFY_PRIMARY) verified = plan.usable_end * plan.sector;
+        ++phase;
+    }
+    return done;
+}
+
+static void format_esp(uint64_t sector, uint64_t total) {
+    int fd = STDIN_FILENO;
+    off_t before = lseek(fd, 0, SEEK_CUR);
+    formatting = true;
+    CHECK(!install_layout(sector, total, &plan));
+    fat32_geometry_t g;
+    CHECK(install_fat32_geometry(plan, &g) == FAT32_OK);
+    esp = plan.esp_start * sector;
+    metadata_end = esp + g.metadata_sectors * sector;
+    layout_t bad = plan;
+    bad.sector = 0;
+    CHECK(install_fat32_write(fd, bad, 1) == FAT32_INVALID_PLAN);
+    bad = plan;
+    bad.esp_start = 1;
+    CHECK(install_fat32_write(fd, bad, 1) == FAT32_INVALID_PLAN);
+    bad = plan;
+    bad.root_start = UINT64_MAX;
+    CHECK(install_fat32_write(fd, bad, 1) == FAT32_INVALID_PLAN);
+    bad.root_start = plan.esp_start + 256 * 1024 * 1024 / sector;
+    CHECK(install_fat32_write(fd, bad, 1) == FAT32_CLUSTER_COUNT);
+    CHECK(!install_layout(sector, UINT64_MAX / sector, &bad));
+    CHECK(install_fat32_write(fd, bad, 1) == FAT32_INVALID_PLAN);
+    CHECK(!install_layout(sector, total + 1, &bad));
+    CHECK(install_fat32_write(fd, bad, 1) == FAT32_INVALID_TARGET);
+    CHECK(install_fat32_write_disk(fd, plan, 1) == FAT32_INVALID_TARGET);
+    device_fd = fd;
+    CHECK(install_fat32_write(fd, plan, 1) == FAT32_INVALID_TARGET);
+    CHECK(install_fat32_write_disk(fd, plan, 1) == FAT32_RESERVATION_FAILED);
+    reserved = true;
+    geometry = (struct szpont_blk_reserved_info){sector, total, total * sector - 1};
+    CHECK(install_fat32_write_disk(fd, plan, 1) == FAT32_INVALID_TARGET);
+    geometry.capacity_bytes++;
+    CHECK(!calls);
+
+    off_t info = esp + sector, backup = esp + 6 * sector;
+    off_t fat1 = esp + 32 * sector, fat2 = fat1 + g.fat_sectors * sector;
+    const struct fat_failure failures[] = {
+        {FAT_WRITE_METADATA, FAT32_WRITE, 0, false},
+        {FAT_WRITE_METADATA, FAT32_WRITE, 0, true},
+        {FAT_SYNC_METADATA, FAT32_SYNC, 0, false},
+        {FAT_VERIFY_EARLY, FAT32_EARLY_READ, info, false},
+        {FAT_VERIFY_EARLY, FAT32_EARLY_READ, metadata_end - 1, true},
+        {FAT_VERIFY_EARLY, FAT32_EARLY_MISMATCH, info, false},
+        {FAT_VERIFY_EARLY, FAT32_EARLY_MISMATCH, backup, false},
+        {FAT_VERIFY_EARLY, FAT32_EARLY_MISMATCH, fat1, false},
+        {FAT_VERIFY_EARLY, FAT32_EARLY_MISMATCH, fat2, false},
+        {FAT_VERIFY_EARLY, FAT32_EARLY_MISMATCH, metadata_end - 1, false},
+        {FAT_WRITE_BOOT, FAT32_BOOT_WRITE, 0, false},
+        {FAT_SYNC_BOOT, FAT32_BOOT_SYNC, 0, false},
+        {FAT_VERIFY_FINAL, FAT32_READ, esp, false},
+        {FAT_VERIFY_FINAL, FAT32_READ, metadata_end - 1, true},
+        {FAT_VERIFY_FINAL, FAT32_MISMATCH, esp, false},
+        {FAT_VERIFY_FINAL, FAT32_MISMATCH, metadata_end - 1, false}
+    };
+    uint8_t sentinel[4096], actual[4096];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    for (int disk = 1; disk >= 0; --disk) {
+        device_fd = disk ? fd : -1;
+        fat32_result_t (*write_esp)(int, layout_t, uint32_t) = disk ? install_fat32_write_disk : install_fat32_write;
+        retry = false;
+        for (size_t i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+            fat_fault = failures[i];
+            fat_phase = FAT_WRITE_METADATA;
+            verified = info;
+            CHECK(pwrite(fd, sentinel, sector, esp) == (ssize_t)sector);
+            CHECK(write_esp(fd, plan, 1) == fat_fault.result);
+            if (fat_fault.phase <= FAT_VERIFY_EARLY) {
+                CHECK(pread(fd, actual, sector, esp) == (ssize_t)sector);
+                CHECK(!memcmp(sentinel, actual, sector));
+            }
+        }
+        retry = true;
+        calls = 0;
+        fat_fault.phase = FAT_DONE;
+        fat_phase = FAT_WRITE_METADATA;
+        verified = info;
+        CHECK(write_esp(fd, plan, disk ? 42 : 43) == FAT32_OK);
+        CHECK(fat_phase == FAT_DONE && calls > 100 && lseek(fd, 0, SEEK_CUR) == before);
+    }
+}
+
+static void io_faults(layout_t p, uint8_t *buf, size_t size) {
+    FILE *file = tmpfile();
+    CHECK(file);
+    int fd = fileno(file);
+    off_t bytes = p.total * p.sector;
+    CHECK(!ftruncate(fd, bytes - 1));
+    CHECK(install_gpt_write(fd, p, buf, size) == GPT_IO_INVALID_IMAGE);
+    CHECK(!ftruncate(fd, bytes));
+    layout_t bad = p;
+    bad.usable_end--;
+    CHECK(install_gpt_write(fd, bad, buf, size) == GPT_IO_INVALID_PLAN);
+    bad.sector = 0;
+    CHECK(install_gpt_write(fd, bad, buf, size) == GPT_IO_INVALID_PLAN);
+    CHECK(!install_layout(p.sector, INT64_MAX / p.sector + 1, &bad));
+    CHECK(install_gpt_write(fd, bad, buf, size) == GPT_IO_INVALID_PLAN);
+    CHECK(install_gpt_write(fd, p, buf, size - 1) == GPT_IO_INVALID_PLAN);
+    CHECK(install_gpt_write_disk(fd, p, buf, size) == GPT_IO_INVALID_DEVICE);
+    device_fd = fd;
+    CHECK(install_gpt_write(fd, p, buf, size) == GPT_IO_INVALID_IMAGE);
+    CHECK(install_gpt_write_disk(fd, p, buf, size) == GPT_IO_RESERVATION_FAILED);
+    reserved = true;
+    geometry = (struct szpont_blk_reserved_info){p.sector, p.total, bytes};
+    geometry.logical_sector_size = 0;
+    CHECK(install_gpt_write_disk(fd, p, buf, size) == GPT_IO_GEOMETRY_MISMATCH);
+    geometry.logical_sector_size = p.sector;
+    geometry.sector_count = UINT64_MAX;
+    CHECK(install_gpt_write_disk(fd, p, buf, size) == GPT_IO_GEOMETRY_MISMATCH);
+    geometry.sector_count = p.total;
+    geometry.capacity_bytes--;
+    CHECK(install_gpt_write_disk(fd, p, buf, size) == GPT_IO_GEOMETRY_MISMATCH);
+    geometry.capacity_bytes++;
+    size_t corrupt[] = {510, p.sector + 16, 2 * p.sector, p.usable_start * p.sector, size - p.sector + 16};
+    for (unsigned i = 0; i < sizeof(corrupt)/sizeof(*corrupt); i++) {
+        buf[corrupt[i]] ^= 1;
+        CHECK(install_gpt_write_disk(fd, p, buf, size) == GPT_IO_INVALID_PLAN);
+        buf[corrupt[i]] ^= 1;
+    }
+    CHECK(!calls);
+    off_t backup = p.usable_end * p.sector, header = bytes - p.sector;
+    const struct gpt_failure failures[] = {
+        {WRITE_BACKUP_TABLE, GPT_IO_BACKUP_TABLE, 0, false},
+        {WRITE_BACKUP_TABLE, GPT_IO_BACKUP_TABLE, 0, true},
+        {WRITE_BACKUP_HEADER, GPT_IO_BACKUP_HEADER, 0, false},
+        {SYNC_BACKUP, GPT_IO_BACKUP_SYNC, 0, false},
+        {VERIFY_BACKUP_EARLY, GPT_IO_BACKUP_READ, backup, false},
+        {VERIFY_BACKUP_EARLY, GPT_IO_BACKUP_READ, backup + 8192, true},
+        {VERIFY_BACKUP_EARLY, GPT_IO_BACKUP_READ, header, false},
+        {VERIFY_BACKUP_EARLY, GPT_IO_BACKUP_READ, bytes - 1, true},
+        {VERIFY_BACKUP_EARLY, GPT_IO_BACKUP_MISMATCH, backup, false},
+        {VERIFY_BACKUP_EARLY, GPT_IO_BACKUP_MISMATCH, header - 1, false},
+        {VERIFY_BACKUP_EARLY, GPT_IO_BACKUP_MISMATCH, bytes - 1, false},
+        {WRITE_PRIMARY_TABLE, GPT_IO_PRIMARY_TABLE, 0, false},
+        {WRITE_PRIMARY_HEADER, GPT_IO_PRIMARY_HEADER, 0, false},
+        {WRITE_MBR, GPT_IO_MBR, 0, false},
+        {SYNC_PRIMARY, GPT_IO_PRIMARY_SYNC, 0, false},
+        {VERIFY_PRIMARY, GPT_IO_PRIMARY_READ, 0, false},
+        {VERIFY_PRIMARY, GPT_IO_PRIMARY_READ, 0, true},
+        {VERIFY_PRIMARY, GPT_IO_PRIMARY_MISMATCH, 0, false},
+        {VERIFY_BACKUP_FINAL, GPT_IO_BACKUP_READ, header, false},
+        {VERIFY_BACKUP_FINAL, GPT_IO_BACKUP_MISMATCH, bytes - 1, false}
+    };
+    size_t len = p.usable_start * p.sector;
+    uint8_t original[INSTALL_GPT_MAX], primary[INSTALL_GPT_MAX];
+    for (size_t j = 0; j < len; ++j) original[j] = 1 + j % 255;
+    retry = true;
+    for (int disk = 0; disk <= 1; ++disk) {
+        device_fd = disk ? fd : -1;
+        for (size_t i = 0; i < sizeof(failures)/sizeof(*failures); ++i) {
+            phase = WRITE_BACKUP_TABLE;
+            calls = 0;
+            fault = failures[i];
+            CHECK(pwrite(fd, original, len, 0) == (ssize_t)len);
+            gpt_io_result_t result = disk ? install_gpt_write_disk(fd, p, buf, size)
+                                          : install_gpt_write(fd, p, buf, size);
+            CHECK(result == fault.result);
+            if (fault.phase <= VERIFY_BACKUP_EARLY) {
+                CHECK(pread(fd, primary, len, 0) == (ssize_t)len);
+                CHECK(!memcmp(primary, original, len));
+            }
+        }
+    }
+    device_fd = -1;
+    CHECK(!fclose(file));
+    fault.phase = GPT_DONE;
+    phase = WRITE_BACKUP_TABLE;
+    calls = 0;
+}
+
+/* Near-UINT64_MAX layouts are checked in memory only. */
+static void generate(uint64_t sector, uint64_t total, bool write_image) {
+    layout_t p;
+    CHECK(!install_layout(sector, total, &p));
+    size_t size = (p.usable_start + (total - p.usable_end)) * sector;
+    uint8_t buf[INSTALL_GPT_MAX + 1];
+    CHECK(size < sizeof(buf));
+    memset(buf, 0xa5, sizeof(buf));
+    CHECK(install_gpt(p, buf, size - 1, fixture_entropy));
+    CHECK(install_gpt(p, buf, size, entropy_failure));
+    CHECK(install_gpt(p, buf, size, repeated_entropy));
+    layout_t bad = p;
+    bad.sector = 0;
+    CHECK(install_gpt(bad, buf, size, fixture_entropy));
+    bad = p;
+    bad.total = UINT64_MAX / sector + 1;
+    CHECK(install_gpt(bad, buf, size, fixture_entropy));
+    bad = p;
+    bad.root_end = p.usable_end + 1;
+    CHECK(install_gpt(bad, buf, size, fixture_entropy));
+    bad = p;
+    bad.root_start = p.esp_start;
+    CHECK(install_gpt(bad, buf, size, fixture_entropy));
+    for (size_t i = 0; i < sizeof(buf); i++) CHECK(buf[i] == 0xa5);
+    CHECK(!install_gpt(p, buf, size, fixture_entropy));
+    CHECK(buf[size] == 0xa5);
+    if (write_image) {
+        plan = p;
+        io_faults(p, buf, size);
+        retry = true;
+        off_t before = lseek(STDIN_FILENO, 0, SEEK_CUR);
+        CHECK(install_gpt_write(STDIN_FILENO, p, buf, size) == GPT_IO_OK);
+        CHECK(phase == GPT_DONE && calls > 100 && lseek(STDIN_FILENO, 0, SEEK_CUR) == before);
+        phase = WRITE_BACKUP_TABLE;
+        calls = 0;
+        device_fd = STDIN_FILENO;
+        CHECK(install_gpt_write_disk(STDIN_FILENO, p, buf, size) == GPT_IO_OK);
+        CHECK(phase == GPT_DONE && calls > 100 && lseek(STDIN_FILENO, 0, SEEK_CUR) == before);
+    }
+    CHECK(fwrite(buf, 1, size, stdout) == size);
+}
+
+static void ext2_prefixes(uint64_t sector, uint64_t bytes) {
+    layout_t plan;
+    CHECK(!install_layout(sector, (9ULL << 30) / sector, &plan));
+    ext2_geometry_t g;
+    CHECK(install_ext2_geometry(plan, &g) == EXT2_OK);
+    CHECK(g.blocks == 2097152 && g.groups == 64 && g.inodes_per_group == 8192);
+    layout_t bad = plan;
+    bad.root_end--;
+    CHECK(install_ext2_geometry(bad, &g) == EXT2_INVALID_PLAN);
+    bad = plan;
+    bad.usable_start++;
+    CHECK(install_ext2_geometry(bad, &g) == EXT2_INVALID_PLAN);
+    bad = plan;
+    bad.total = UINT64_MAX;
+    CHECK(install_ext2_geometry(bad, &g) == EXT2_OVERFLOW);
+    CHECK(install_ext2_size(UINT64_MAX, &g) == EXT2_OVERFLOW);
+    CHECK(install_ext2_size(1ULL << 44, &g) == EXT2_OVERFLOW);
+    CHECK(install_ext2_size(4096, &g) == EXT2_INVALID_GEOMETRY);
+    CHECK(install_ext2_size((1ULL << 27) + 4096, &g) == EXT2_INVALID_GEOMETRY);
+    CHECK(install_ext2_size((1ULL << 37) + 4096, &g) == EXT2_INVALID_GEOMETRY);
+    CHECK(install_ext2_size(bytes - 1, &g) == EXT2_INVALID_GEOMETRY);
+    CHECK(g.blocks == 2097152 && g.groups == 64);
+    if (bytes != (8ULL << 30)) CHECK(install_ext2_size(bytes, &g) == EXT2_OK);
+
+    uint8_t buf[12 * 4096], sentinel[sizeof(buf)];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    memcpy(buf, sentinel, sizeof(buf));
+    CHECK(install_ext2_generate(g, g.groups, buf, sizeof(buf)) == EXT2_INVALID_GEOMETRY);
+    ext2_geometry_t forged = g;
+    forged.descriptor_blocks = UINT32_MAX;
+    CHECK(install_ext2_generate(forged, 0, buf, sizeof(buf)) == EXT2_INVALID_GEOMETRY);
+    CHECK(!memcmp(buf, sentinel, sizeof(buf)));
+    for (uint32_t i = 0; i < g.groups; ++i) {
+        ext2_group_t group;
+        CHECK(install_ext2_group(g, i, &group) == EXT2_OK);
+        CHECK(group.first == i * 32768 && group.first + group.blocks <= g.blocks);
+        CHECK(group.inode_table + g.inode_table_blocks < group.first + group.blocks);
+        CHECK(group.super_offset == (group.first == group.block_bitmap ? UINT64_MAX :
+              (i ? (uint64_t)group.first * 4096 : 1024)));
+        size_t n = (group.inode_table - group.first) * 4096;
+        CHECK(n > 0 && n < sizeof(buf));
+        memcpy(buf, sentinel, sizeof(buf));
+        CHECK(install_ext2_generate(g, i, buf, n - 1) == EXT2_SHORT_BUFFER);
+        CHECK(!memcmp(buf, sentinel, sizeof(buf)));
+        CHECK(install_ext2_generate(g, i, buf, n) == EXT2_OK);
+        CHECK(!memcmp(buf + n, sentinel + n, sizeof(buf) - n));
+        CHECK(fwrite(buf, 1, n, stdout) == n);
+    }
+}
+
+static void format_root(uint64_t sector, uint64_t total) {
+    int fd = STDIN_FILENO;
+    off_t before = lseek(fd, 0, SEEK_CUR);
+    CHECK(!install_layout(sector, total, &plan));
+    root_base = plan.root_start * sector;
+    ext_end = plan.root_end * sector;
+    ext_format = true;
+    layout_t bad = plan;
+    bad.root_start++;
+    CHECK(install_ext2_write(fd, bad) == EXT2_INVALID_PLAN);
+    CHECK(install_ext2_write_disk(fd, bad) == EXT2_INVALID_PLAN);
+    CHECK(install_ext2_write_disk(fd, plan) == EXT2_INVALID_TARGET);
+    CHECK(install_ext2_write_disk(-1, plan) == EXT2_INVALID_ACCESS);
+    CHECK(install_ext2_write(-1, plan) == EXT2_INVALID_TARGET);
+    device_fd = fd;
+    CHECK(install_ext2_write(fd, plan) == EXT2_INVALID_TARGET);
+    CHECK(install_ext2_write_disk(fd, plan) == EXT2_RESERVATION_FAILED);
+    reserved = true;
+    geometry = (struct szpont_blk_reserved_info){sector, total, total * sector};
+    geometry.logical_sector_size *= 2;
+    CHECK(install_ext2_write_disk(fd, plan) == EXT2_GEOMETRY_MISMATCH);
+    geometry.logical_sector_size = sector;
+    geometry.sector_count--;
+    CHECK(install_ext2_write_disk(fd, plan) == EXT2_GEOMETRY_MISMATCH);
+    geometry.sector_count++;
+    geometry.capacity_bytes--;
+    CHECK(install_ext2_write_disk(fd, plan) == EXT2_GEOMETRY_MISMATCH);
+    geometry.capacity_bytes++;
+    int flags = fcntl(fd, F_GETFL);
+    CHECK(flags >= 0 && !fcntl(fd, F_SETFL, flags | O_APPEND));
+    CHECK(install_ext2_write_disk(fd, plan) == EXT2_INVALID_ACCESS);
+    CHECK(!fcntl(fd, F_SETFL, flags));
+    device_fd = -1;
+    FILE *short_image = tmpfile();
+    CHECK(short_image && !ftruncate(fileno(short_image), total * sector - 1));
+    CHECK(install_ext2_write(fileno(short_image), plan) == EXT2_INVALID_TARGET);
+    fclose(short_image);
+    CHECK(!calls);
+
+    const struct ext_failure failures[] = {
+        {0, EXT2_WRITE, false}, {0, EXT2_WRITE, true}, {0, EXT2_SYNC, false},
+        {1, EXT2_READ, false}, {1, EXT2_READ, true}, {1, EXT2_MISMATCH, false},
+        {1, EXT2_WRITE, false}, {1, EXT2_SYNC, false},
+        {2, EXT2_READ, false}, {2, EXT2_MISMATCH, false}
+    };
+    uint8_t sentinel[4096], actual[4096];
+    memset(sentinel, 0xa5, sizeof(sentinel));
+    for (int disk = 0; disk <= 1; ++disk) {
+        device_fd = disk ? fd : -1;
+        ext2_result_t (*write_root)(int, layout_t) = disk ? install_ext2_write_disk : install_ext2_write;
+        retry = false;
+        for (size_t i = 0; i < sizeof(failures) / sizeof(*failures); ++i) {
+            ext_fault = failures[i];
+            step = 0;
+            verified = root_base + 4096;
+            CHECK(pwrite(fd, sentinel, sizeof(sentinel), root_base) == sizeof(sentinel));
+            CHECK(write_root(fd, plan) == ext_fault.result && step == ext_fault.barrier);
+            if (step < 2 && !(step == 1 && ext_fault.result == EXT2_SYNC)) {
+                CHECK(pread(fd, actual, sizeof(actual), root_base) == sizeof(actual));
+                CHECK(!memcmp(sentinel, actual, sizeof(actual)));
+            }
+        }
+        ext_fault.result = EXT2_OK;
+        retry = true;
+        calls = step = 0;
+        verified = root_base + 4096;
+        CHECK(write_root(fd, plan) == EXT2_OK);
+        CHECK(step == 2 && verified == ext_end && lseek(fd, 0, SEEK_CUR) == before);
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc == 5 && !strcmp(argv[1], "installer")) {
+        installer_sequence(argv[2], strtoull(argv[3], NULL, 10), strtoull(argv[4], NULL, 10));
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "format-root")) {
+        format_root(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "ext2")) {
+        ext2_prefixes(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "fat32")) {
+        format_esp(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
+        return 0;
+    }
+    if (argc == 4 && (!strcmp(argv[1], "generate") || !strcmp(argv[1], "write"))) {
+        generate(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10), !strcmp(argv[1], "write"));
+        return 0;
+    }
+    CHECK(argc == 8);
+    FILE *image = fopen(argv[1], !strcmp(argv[5], "readonly") ? "rb" : "r+b");
+    CHECK(image && fseek(image, 0, SEEK_END) == 0);
+    off_t size = ftell(image);
+    disk_fd = fileno(image);
+    block_device_t disk = {.sector_size = strtoul(argv[2], NULL, 10), .max_sectors = 3,
+                           .read_blocks = file_read, .write_blocks = file_write, .flush = file_flush};
+    strcpy(disk.name, "disk0");
+    disk.sector_count = size / disk.sector_size;
+    block_device_init();
+    CHECK(!block_device_register(&disk));
+    reserved_geometry(&disk, size);
+    if (!strncmp(argv[7], "alloc:", 6)) fail_alloc = strtoul(argv[7] + 6, NULL, 10);
+    if (!strncmp(argv[7], "read:", 5)) fail_lba = strtoul(argv[7] + 5, NULL, 10);
+    fail_registration = !strcmp(argv[7], "register");
+    block_scan_partitions();
+    CHECK(!strcmp(partition_status_name(disk.partition_table), argv[6]));
+    size_t expected = strtoul(argv[3], NULL, 10);
+    CHECK(block_device_get_count() == expected + 1 && published_count == expected + 1);
+    CHECK(!block_is_mounted(&disk));
+    if (expected == 1) CHECK(block_device_get("disk0p1"));
+    if (expected >= 2) {
+        block_device_t *part = block_device_get("disk0p1"), *neighbor = block_device_get("disk0p2");
+        CHECK(part && neighbor && !strcmp(neighbor->partuuid, argv[4]));
+        CHECK(part->sector_size == disk.sector_size && part->parent == &disk);
+        if (!strncmp(argv[7], "installer:", 10)) {
+            uint64_t mib = 1048576 / disk.sector_size;
+            CHECK(!strcmp(part->partuuid, argv[7] + 10));
+            CHECK(part->start_lba == mib && part->sector_count == 512 * mib);
+            CHECK(neighbor->start_lba == 513 * mib && neighbor->sector_count == 8192 * mib);
+            CHECK(!part->read_only && !neighbor->read_only);
+        }
+        CHECK(block_claim_mount(part));
+        CHECK(block_is_mounted(&disk) && block_is_mounted(part) && !block_is_mounted(neighbor));
+        CHECK(block_claim_mount(neighbor));
+        block_release_mount(part);
+        CHECK(block_is_mounted(&disk) && !block_is_mounted(part) && block_is_mounted(neighbor));
+        block_release_mount(neighbor);
+        CHECK(!block_is_mounted(&disk));
+        CHECK(block_claim_mount(&disk) && block_is_mounted(part) && block_is_mounted(neighbor));
+        file_descriptor_t file = {.node = published, .flags = O_RDWR};
+        CHECK(block_reserve(&file) == -16);
+        block_release_mount(&disk);
+        disk.read_only = true;
+        CHECK(block_reserve(&file) == -30);
+        disk.read_only = false;
+        CHECK(!block_is_mounted(part) && !block_is_mounted(neighbor));
+        static unsigned char data[132 * 1024], readback[132 * 1024];
+        memset(data, 0x5a, sizeof(data));
+        if (part->read_only) {
+            CHECK(block_write_bytes(part, 0, 1, data) == -30);
+            CHECK(block_write(part, 0, 1, data) == -30);
+        } else if (strcmp(argv[5], "readonly")) {
+            uint64_t length = part->sector_count * part->sector_size;
+            CHECK(block_write_bytes(part, length - sizeof(data) + 1, sizeof(data), data) == -28);
+            CHECK(block_write(part, part->sector_count, 1, data) == -22);
+            CHECK(block_write_bytes(part, length - sizeof(data) - 1, sizeof(data), data) == sizeof(data));
+            for (unsigned end = 0; end < 2; ++end) {
+                off_t offset = end ? length - part->sector_size : 0;
+                CHECK(!block_write(part, offset / part->sector_size, 1, data));
+                CHECK(!block_read(&disk, part->start_lba + offset / part->sector_size, 1, readback));
+                CHECK(!memcmp(data, readback, part->sector_size));
+            }
+            CHECK(!block_flush(part));
+            CHECK(block_claim_mount(neighbor) && !block_claim_mount(&disk));
+            off_t base = neighbor->start_lba * disk.sector_size;
+            CHECK(block_write_bytes(&disk, base - 1, 2, data) == -16);
+            CHECK(block_write_bytes(neighbor, 0, 1, data) == -16);
+            CHECK(block_write(&disk, neighbor->start_lba, 1, data) == -16);
+            CHECK(block_write_bytes(part, 0, disk.sector_size, data) == (ssize_t)disk.sector_size);
+            block_release_mount(neighbor);
+
+            mount_target = neighbor;
+            CHECK(!block_read(neighbor, 0, 1, original));
+            reservation_race(&disk, true);
+            reservation_race(&disk, false);
+            CHECK(!strcmp(partition_status_name(block_partition_status(&disk)), argv[6]));
+            if (!strncmp(argv[7], "stale:", 6)) stale_layout(&disk, part, argv[7] + 6);
+        }
+    }
+    for (size_t i = 1; i < block_device_get_count(); ++i) kfree(block_device_get_by_index(i));
+    CHECK(!fclose(image));
+    puts("PARTITION_HOST_PASS");
+    return 0;
+}

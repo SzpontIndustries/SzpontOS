@@ -87,6 +87,8 @@ SzpontOS łączy potęgę nowoczesnego jądra monolitycznego napisanego w standa
 - **In-Kernel Dynamic ELF Loader:** Automatyczne ładowanie i relokacja bibliotek współdzielonych `.so` pod przestrzenią `0x0000700000000000` oraz wsparcie dla `dlopen()` / `dlsym()`.
 - **Moduły Jądra (.sko):** Ładowanie i usuwanie sterowników w czasie działania jądra (`insmod`, `lsmod`, `rmmod`).
 
+[Plan modernizacji jądra](docs/modernizacja-jadra.md) opisuje instalację na dysku, akcelerację GPU i testy odbiorcze. [Wcześniejszy plan](docs/plan-jadra.md) dokumentuje prace nad trwałym `/home`.
+
 ---
 
 ## Skala Szpontu
@@ -151,6 +153,60 @@ make debug
 # 8. Wygeneruj bazę kompilacji compile_commands.json dla Clangd / IDE
 make bear
 ```
+
+### Obraz CLI i pierwszy rozruch UEFI bez ISO
+
+Na Linuksie uruchom `bash scripts/setup_linux.sh` (instalacja pakietów używa `sudo`).
+Samą kontrolę i tworzenie obrazu wykonuj jako zwykły użytkownik, bez montowania partycji.
+Oprócz narzędzi do budowy systemu potrzebne są Python 3.9+ oraz zależności wybranego profilu:
+
+| Profil | Narzędzia hosta |
+|---|---|
+| `image` | `readelf` (binutils), `sgdisk` (gdisk/gptfdisk), `mkfs.fat` i `fsck.fat` (dosfstools), `mcopy` (mtools), `mke2fs` i `e2fsck` (e2fsprogs). Generator nie wymaga QEMU ani OVMF. |
+| `partitions` | `sfdisk` (util-linux, pakiet `fdisk` na Debianie/Ubuntu), `mke2fs`, `dumpe2fs`, `debugfs` i `e2fsck` (e2fsprogs), `fsck.fat` (dosfstools), `mdir` i `mcopy` (mtools), kompilator C17 z pthreads (`CC`, domyślnie `cc`), Git i `qemu-system-x86_64`. |
+| `uefi` | Wszystko z `image` oraz `mtype` (mtools), `debugfs` (e2fsprogs), Git, `qemu-system-x86_64` (qemu-system-x86) i OVMF (ovmf/edk2-ovmf). |
+
+```sh
+export PATH="$PATH:/usr/sbin:/sbin"
+make check-uefi-tools                         # wszystkie profile, bez budowy i startu VM
+make check-uefi-tools UEFI_TOOLS_PROFILE=image # tylko generator
+```
+
+Kontrola sprawdza dostępność plików i programów. Wymagana jest wersja `mke2fs -d`
+czytająca archiwa tar przez libarchive (sprawdzono e2fsprogs 1.47.2), a do testów
+partycji `sfdisk` z `--sector-size`. Starsze wydania dystrybucji mogą wymagać aktualizacji.
+
+```sh
+disk="$HOME/szpontos-cli.img"
+make system-image-cli SYSTEM_IMAGE="$disk"
+make check-uefi-tools UEFI_TOOLS_PROFILE=uefi
+```
+
+Domyślnie obraz trafia do `build/cli/szpontos-uefi.img` (ESP FAT32 512 MiB, Ext2 8192 MiB).
+**Generator odmawia zastąpienia pliku lub dowiązania.** Wybierz nową nazwę albo uruchom
+istniejący obraz bez ponownej generacji. Trwałe obrazy przechowuj poza `build/`, bo
+`make clean` usuwa ten katalog. Przed eksperymentami wykonaj kopię wyłączonego dysku.
+
+Przepisz do powłoki obie linie `OVMF_CODE=…` i `OVMF_VARS=…` wypisane przez kontrolę
+(ścieżki ze spacjami ujmij w cudzysłowy). Jeśli QEMU nie dostarcza odpowiedniego
+deskryptora, wyeksportuj obie zmienne przed kontrolą, wskazując pasujące pliki raw
+x86_64 bez Secure Boot. Do zapisu użyj prywatnej kopii szablonu NVRAM:
+
+```sh
+vars="$disk.vars.fd"
+cp -n "$OVMF_VARS" "$vars" # zachowaj tę kopię na kolejne uruchomienia
+qemu-system-x86_64 -M q35 -cpu max -m 512M -smp 1 -display none -serial stdio -monitor none -nic none \
+  -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
+  -drive "if=pflash,format=raw,file=$vars" \
+  -drive "if=none,id=system,format=raw,file=$disk" \
+  -device ide-hd,drive=system,bus=ide.0,bootindex=0
+```
+
+W konsoli COM1 poleceniem `mount` potwierdź `/dev/sda2` jako `/` na Ext2 (`rw`).
+Zakończ przez `poweroff`, aby zapisać dane. `make check-uefi` na osobnym obrazie
+sprawdza rozruch AHCI na 1 i 4 CPU, trwałość danych i tryb ratunkowy z ESP po błędach I/O.
+Parametry `make system-image` dla pulpitu opisują [etapy D2–D3](docs/modernizacja-jadra.md#d2-obraz-instalacji-uefi);
+pełny pulpit z dysku wymaga jeszcze osobnej weryfikacji.
 
 ---
 
@@ -226,6 +282,61 @@ SzpontOS/
 ## Przykładowe komendy w SzpontOS
 
 Po uruchomieniu systemu w interaktywnej powłoce `/bin/sh` możesz przetestować nowe możliwości systemu:
+
+### Dyski i partycje w systemie live
+
+W konsoli CLI i w terminalu pulpitu `szpontinstall` bez argumentów wyświetla listę i krótką instrukcję. Lista i plan korzystają wyłącznie z metadanych `/sys/class/block`.
+
+```sh
+szpontinstall --list                  # wszystkie dyski i ich partycje
+szpontinstall --list --disk /dev/sda  # jeden cały dysk
+szpontinstall --dry-run --disk /dev/sda  # plan GPT bez zapisu
+szpontinstall --help
+```
+
+Lista zawiera model, rozmiar IEC, rozmiar sektora logicznego i tryb dostępu (`ro` — tylko odczyt, `rw` — możliwy zapis). Przy partycjach widać też numer, przesunięcie od początku dysku i PARTUUID. Ten etap instalatora nie zapisuje danych na dysku.
+
+- `partition_table` opisuje wynik skanowania dysku przy rozruchu: `mbr` lub `gpt` oznacza poprawną tablicę, `gpt-degraded` — jedną sprawną kopię GPT, `unrecognized` — nierozpoznaną zawartość, `rejected` — odrzuconą tablicę, `io-error` — błąd odczytu, a `incomplete` — niepełne skanowanie lub rejestrację partycji.
+- `partition_table=stale` oznacza, że po skanowaniu rozpoczęto zapis metadanych partycji. Instalator ukrywa nieaktualne partycje i odmawia planowania. Uruchom system ponownie, aby odczytać aktualny układ.
+- `mounted=1` oznacza, że zakres urządzenia pokrywa się z montowaniem, także tylko do odczytu. Na całym dysku wystarczy jedna zamontowana partycja. Po odmontowaniu ostatniej kolejne wywołanie pokaże `mounted=0`.
+- `unknown` oznacza brak atrybutu, błąd odczytu lub niepoprawną wartość. Błędy odczytu trafiają też na stderr. Model i PARTUUID są opcjonalne. `size` i `start` liczą jednostki 512 B, również przy sektorach 4096 B.
+- `--disk` wybiera tylko cały dysk. Nawet uszkodzony lub nieczytelny `parent`, `partition`, `start` lub `partuuid` wyklucza taki wybór. Partycje bez rozpoznanego dysku nadrzędnego widać tylko na pełnej liście. Ani `mounted=0`, ani brak wykrytych partycji nie potwierdza, że dysk jest pusty lub dostępny do instalacji.
+
+`--dry-run` wymaga `--disk` i nie łączy się z `--list`. Pokazuje proponowany układ jak w domyślnym obrazie UEFI: ESP FAT32 512 MiB i Ext2 8192 MiB z `/home` na partycji systemowej. Zakresy `[początek,koniec)` liczą sektory logiczne LBA, bez sektora końcowego. Obie granice każdej partycji są wyrównane do 1 MiB. Plan pokazuje też obie kopie GPT, lukę wyrównania i wolne miejsce za Ext2.
+
+Przed wyświetleniem planu instalator generuje w pamięci ochronny MBR i obie kopie GPT z sumami CRC32. Obsługuje sektory 512 i 4096 B. Losuje nowe GUID dysku i partycji przy każdej próbie. Jeśli nie uda się pobrać losowości lub uzyskać różnych GUID, polecenie kończy się kodem `1` bez wyświetlenia planu. Tryb `--dry-run` nie otwiera urządzenia blokowego ani nie tworzy systemów plików.
+
+Poprawna MBR lub GPT oznacza, że proponowany układ zastąpiłby istniejącą tablicę. Przy `unrecognized` dane nadal mogą być obecne. Plan nie potwierdza bezpieczeństwa nadpisania. Instalator odmawia planowania dla partycji, dysku zamontowanego, tylko do odczytu lub za małego, przy nieznanym stanie dostępu lub montowania, błędnej geometrii oraz uszkodzonej tablicy lub niepewnym wyniku skanowania.
+
+**Oba tryby zapisu zastępują tablicę partycji i mogą spowodować utratę danych.** Sprawdź model, rozmiar i plan przez `--list` i `--dry-run`. Wybierz **jedno** z poniższych poleceń. Zastąp oba wystąpienia `/dev/sdX` dokładnie tą samą ścieżką całego dysku.
+
+Aby przygotować dysk z pustymi systemami plików, uruchom:
+
+```sh
+szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX
+```
+
+Instalator zapisuje i sprawdza kolejno GPT, ESP FAT32 (512 MiB) oraz Ext2 (8192 MiB). **Przygotowany dysk nie jest jeszcze rozruchowy.** Trzeba na niego skopiować system i pliki rozruchowe. Formatowanie nie kasuje bezpiecznie zawartości wolnych bloków.
+
+Aby zapisać wyłącznie GPT i ochronny MBR, bez formatowania, użyj zamiast tego:
+
+```sh
+szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX
+```
+
+Wymagane są EUID 0 i wyłączna rezerwacja dysku. Po rezerwacji instalator ponownie sprawdza cel. Najpierw zapisuje zapasową tablicę GPT i jej nagłówek, wykonuje `fsync`, a następnie odczytuje i porównuje całą kopię zapasową. Tylko jeśli porównanie się powiedzie, zapisuje główną tablicę GPT, jej nagłówek i ochronny MBR. Po drugim `fsync` weryfikuje MBR i obie kopie GPT.
+
+Po zapisie **uruchom system ponownie**, aby odczytać nowy układ partycji. Do tego czasu `--list` pokazuje `partition_table=stale`, a kolejny zapis jest zablokowany. Pierwszy błąd przerywa operację. Sprawdź wskazany etap i przyczynę: dysk może być częściowo zmodyfikowany, a instalator nie wycofuje zmian.
+
+Kody zakończenia: `0` — powodzenie (także lista pusta lub z polami `unknown`), `1` — odmowa lub błąd operacji, `2` — błędne argumenty, w tym brak lub niezgodność potwierdzenia zapisu.
+
+[API FAT32](userland/bin/install_fat32.h) tworzy pustą ESP na obrazie lub zarezerwowanym dysku z sektorami 512 lub 4096 B. Po pierwszym `fsync` odczytuje i porównuje każdy bajt metadanych od drugiego sektora ESP do końca katalogu głównego. Dopiero po udanym porównaniu zapisuje główny sektor rozruchowy (BPB). Po drugim `fsync` ponownie sprawdza cały zapisany zakres, łącznie z BPB.
+
+**Formatowanie nie jest atomowe.** Błąd wczesnej weryfikacji pozostawia pierwszy sektor ESP bez zmian, ale pozostałe metadane są już nadpisane. Poprzedni system plików może być niezdatny do użycia. API nie wycofuje zmian.
+
+[Biblioteka instalatora](userland/bin/install_ext2.h) tworzy pusty Ext2 na partycji systemowej 8192 MiB. `install_ext2_write(fd, plan)` przyjmuje zwykły plik obrazu całego dysku, a `install_ext2_write_disk(fd, plan)` — deskryptor wyłącznie zarezerwowanego całego dysku lub jego kopię z `dup()`. Obie funkcje wymagają `O_RDWR` bez `O_APPEND` i rozmiaru zgodnego z planem. Dla sektorów 512 i 4096 B zapisują metadane porcjami do 64 KiB. CLI `szpontinstall --write-gpt` zapisuje tylko GPT.
+
+Wywołujący musi utrzymać rezerwację od sprawdzenia zgodności GPT z planem do zakończenia formatowania. Funkcja sprawdza geometrię dysku, ale nie odczytuje GPT. Po błędzie I/O wywołujący musi przerwać instalację i potraktować partycję jako potencjalnie częściowo nadpisaną. Nawet gdy wczesna weryfikacja zatrzyma zapis przed zmianą głównego superbloku, pozostałe metadane mogły już ulec zmianie.
 
 ### Środowisko Graficzne i Grafika 3D
 ```bash

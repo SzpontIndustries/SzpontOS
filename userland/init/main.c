@@ -24,8 +24,124 @@
 #include <time.h>
 #include <sys/wait.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/ioctl.h>
+#include <mntent.h>
+#include <dirent.h>
+
+static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
+
+static int move_boot_mounts(const char *prefix, bool reverse) {
+    int result = 0;
+    for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
+        char original[64], nested[128];
+        snprintf(original, sizeof(original), "/%s", boot_mounts[i]);
+        snprintf(nested, sizeof(nested), "%s/%s", prefix, boot_mounts[i]);
+        if (mount(reverse ? nested : original, reverse ? original : nested, NULL, MS_MOVE, NULL)) {
+            if (!reverse) return -1;
+            if (errno != EINVAL) result = -1;
+        }
+    }
+    return result;
+}
+
+/* The same PID 1 runs from initramfs and then execs the installed init. All
+ * probing happens before services or sessions can retain the old namespace. */
+static void boot_system_root(void) {
+    FILE *file = fopen("/proc/cmdline", "r");
+    char line[4096], source[128] = "", type[16] = "ext2";
+    bool readonly = false;
+    if (!file) return;
+    if (!fgets(line, sizeof(line), file)) { fclose(file); return; }
+    fclose(file);
+    for (char *p = strtok(line, " \t\r\n"); p; p = strtok(NULL, " \t\r\n")) {
+        if (!strncmp(p, "root=", 5)) snprintf(source, sizeof(source), "%s", p + 5);
+        else if (!strncmp(p, "rootfstype=", 11)) snprintf(type, sizeof(type), "%s", p + 11);
+        else if (!strcmp(p, "ro")) readonly = true;
+        else if (!strcmp(p, "rw")) readonly = false;
+        else if (!strcmp(p, "rescue")) return;
+    }
+    struct statfs fs;
+    if (!source[0] || (statfs("/", &fs) == 0 && fs.f_type == 0xef53)) return;
+    if (strncmp(source, "PARTUUID=", 9) || strcmp(type, "ext2")) {
+        fprintf(stderr, "[BOOT] Unsupported root selection; using rescue\n");
+        return;
+    }
+    char device[128] = "";
+    /* Bound device discovery to two seconds. No mount helpers are spawned. */
+    for (unsigned attempt = 0; attempt < 20 && !device[0]; ++attempt) {
+        DIR *devices = opendir("/sys/class/block");
+        if (devices) {
+            struct dirent *entry;
+            while ((entry = readdir(devices))) {
+                char path[256], id[40] = "";
+                snprintf(path, sizeof(path), "/sys/class/block/%s/partuuid", entry->d_name);
+                FILE *attr = fopen(path, "r");
+                if (!attr) continue;
+                bool matches = fgets(id, sizeof(id), attr) != NULL;
+                fclose(attr);
+                id[strcspn(id, "\r\n")] = 0;
+                if (!matches || strcasecmp(id, source + 9)) continue;
+                if (device[0]) {
+                    closedir(devices);
+                    fprintf(stderr, "[BOOT] Ambiguous root PARTUUID; using rescue\n");
+                    return;
+                }
+                snprintf(device, sizeof(device), "/dev/%s", entry->d_name);
+            }
+            closedir(devices);
+        }
+        if (!device[0]) usleep(100000);
+    }
+    if (!device[0] || mount(device, "/newroot", "ext2", readonly ? MS_RDONLY : 0, NULL)) {
+        fprintf(stderr, "[BOOT] Cannot mount %s (%s); using rescue\n", source, strerror(errno));
+        return;
+    }
+    const char *required[] = {"/newroot/bin/init", "/newroot/lib/libc.so", "/newroot/lib/libm.so"};
+    bool valid = true;
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
+        struct stat st;
+        if (lstat(required[i], &st) || (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) || !st.st_size) valid = false;
+    }
+    if (!valid || access("/newroot/bin/init", X_OK)) {
+        fprintf(stderr, "[BOOT] Incomplete system partition; using rescue\n");
+        umount("/newroot");
+        return;
+    }
+    for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
+        char path[128];
+        snprintf(path, sizeof(path), "/newroot/%s", boot_mounts[i]);
+        struct stat st;
+        if (stat(path, &st) || !S_ISDIR(st.st_mode)) valid = false;
+    }
+    struct stat st;
+    if (stat("/newroot/rescue", &st) || !S_ISDIR(st.st_mode)) valid = false;
+    if (!valid) {
+        fprintf(stderr, "[BOOT] Missing mount directories; using rescue\n");
+        umount("/newroot");
+        return;
+    }
+    if (move_boot_mounts("/newroot", false) || pivot_root("/newroot", "/newroot/rescue")) {
+        /* Restore any mounts already moved, including after a partial move. */
+        move_boot_mounts("/newroot", true);
+        umount("/newroot");
+        fprintf(stderr, "[BOOT] Cannot switch root; using rescue\n");
+        return;
+    }
+    printf("[BOOT] Starting /bin/init from %s as PID 1\n", device);
+    char *args[] = {"/bin/init", NULL};
+    char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color", NULL};
+    execve(args[0], args, env);
+    fprintf(stderr, "[BOOT] Disk init failed: %s; restoring rescue\n", strerror(errno));
+    /* /rescue/newroot is the original mount directory in the initramfs. */
+    if (!move_boot_mounts("/rescue", false) && !pivot_root("/rescue", "/rescue/newroot")) {
+        umount("/newroot");
+        return;
+    }
+    fprintf(stderr, "[BOOT] Cannot restore rescue namespace\n");
+    for (;;) pause();
+}
 
 #define COLOR_RESET   "\033[0m"
 #define COLOR_BOLD    "\033[1m"
@@ -380,11 +496,22 @@ static init_state_t state_single_user(void) {
 
     if (pid > 0) {
         int status = 0;
-        while (waitpid(pid, &status, 0) != pid) {
-            if (g_requested_signal == SIGINT || g_requested_signal == SIGUSR2 ||
-                g_requested_signal == SIGUSR1 || g_requested_signal == SIGTERM) {
-                return STATE_DEATH;
+        /* Read pending notifications just like the multi-user supervisor.
+         * A shutdown request must not wait for the maintenance shell to exit. */
+        for (;;) {
+            sigset_t pending = 0;
+            sigpending(&pending);
+            if (g_requested_signal) pending |= (1U << g_requested_signal);
+            const int shutdown_signals[] = {SIGINT, SIGUSR2, SIGUSR1, SIGTERM};
+            for (size_t i = 0; i < sizeof(shutdown_signals) / sizeof(shutdown_signals[0]); ++i) {
+                if (pending & (1U << shutdown_signals[i])) {
+                    g_requested_signal = shutdown_signals[i];
+                    return STATE_DEATH;
+                }
             }
+            pid_t done = waitpid(pid, &status, WNOHANG);
+            if (done == pid || (done < 0 && errno != EINTR)) break;
+            usleep(100000);
         }
     }
 
@@ -621,7 +748,22 @@ static init_state_t state_catatonia(void) {
     }
 }
 
+static init_state_t shutdown_cancelled(void) {
+    const int signals[] = {SIGINT, SIGTERM, SIGUSR1, SIGUSR2, SIGHUP, SIGTSTP, SIGCHLD};
+    g_requested_signal = 0;
+    for (size_t i = 0; i < sizeof(signals) / sizeof(signals[0]); ++i) signal(signals[i], sig_handler);
+    return STATE_SINGLE_USER;
+}
+
 static init_state_t state_death(void) {
+    /* Maintenance mode reaches this state without passing through the
+     * multi-user signal dispatcher, including a retry after a failed flush. */
+    if (g_requested_signal == SIGUSR2) g_reboot_cmd = RB_POWER_OFF;
+    else if (g_requested_signal == SIGUSR1) g_reboot_cmd = RB_HALT_SYSTEM;
+    else if (g_requested_signal == SIGINT) g_reboot_cmd = RB_AUTOBOOT;
+    else if (g_requested_signal == SIGTERM) g_reboot_cmd = 0;
+    g_requested_signal = 0;
+
     printf("\n" COLOR_YELLOW "========================================================" COLOR_RESET "\n");
     printf("  " COLOR_BOLD COLOR_RED "[INIT] SHUTTING DOWN SYSTEM..." COLOR_RESET "\n");
     printf(COLOR_YELLOW "========================================================" COLOR_RESET "\n\n");
@@ -640,6 +782,8 @@ static init_state_t state_death(void) {
     if (stat(PATH_SHUTDOWN, &st) == 0) {
         pid_t pid = fork();
         if (pid == 0) {
+            /* The shell must be able to wait for its own shutdown helpers. */
+            signal(SIGCHLD, SIG_DFL);
             setsid();
             char *argv[] = {PATH_BSHELL, PATH_SHUTDOWN, NULL};
             char *envp[] = {"PATH=/bin:/usr/bin:/usr/tbin", "USER=root", "HOME=/root", "TERM=xterm-256color", NULL};
@@ -679,13 +823,49 @@ static init_state_t state_death(void) {
         usleep(100000);
     }
 
-    /* Step 5: Sync filesystems to disk */
+    /* Sessions may hold both open documents and a cwd inside /home. */
     printf(COLOR_CYAN "[INIT] Flushing filesystem buffers..." COLOR_RESET "\n");
     sync();
+    /* Unmount removable filesystems from the deepest path upwards. Keep the
+     * running root attached, but freeze it and flush before the hardware exit. */
+    for (;;) {
+        FILE *table = setmntent("/proc/mounts", "r");
+        char target[128] = "";
+        struct mntent *entry;
+        if (!table) {
+            perror("[INIT] Cannot read mounts; shutdown cancelled");
+            return shutdown_cancelled();
+        }
+        while ((entry = getmntent(table)))
+            if (!strcmp(entry->mnt_type, "ext2") && strcmp(entry->mnt_dir, "/") &&
+                strlen(entry->mnt_dir) > strlen(target)) snprintf(target, sizeof(target), "%s", entry->mnt_dir);
+        if (ferror(table)) {
+            perror("[INIT] Mount table read failed; shutdown cancelled");
+            endmntent(table);
+            return shutdown_cancelled();
+        }
+        endmntent(table);
+        if (!target[0]) break;
+        if (umount(target)) {
+            perror("[INIT] Could not cleanly unmount filesystem; shutdown cancelled");
+            return shutdown_cancelled();
+        }
+    }
 
     /* If SIGTERM requested transition to single user */
     if (g_reboot_cmd == 0) {
-        return STATE_SINGLE_USER;
+        return shutdown_cancelled();
+    }
+
+    struct statfs root_stats;
+    if (statfs("/", &root_stats)) {
+        perror("[INIT] Cannot inspect root filesystem; shutdown cancelled");
+        return shutdown_cancelled();
+    }
+    if (root_stats.f_type == 0xef53 &&
+        mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL)) {
+        perror("[INIT] Root flush failed; shutdown cancelled (retry with poweroff)");
+        return shutdown_cancelled();
     }
 
     /* Step 6: Hardware reboot / poweroff */
@@ -759,6 +939,8 @@ int main(int argc, char *argv[]) {
     if (getpid() != 1) {
         return run_client(argc, argv);
     }
+
+    boot_system_root();
 
     printf("\n" COLOR_CYAN "========================================================" COLOR_RESET "\n");
     printf("  " COLOR_GREEN "[INIT]" COLOR_RESET " " COLOR_WHITE "SzpontOS System Init Process (PID 1) Started" COLOR_RESET "\n");

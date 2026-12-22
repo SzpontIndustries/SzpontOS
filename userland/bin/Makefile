@@ -31,7 +31,8 @@ BIN_PROGS := \
     $(ROOTFS_DIR)/bin/sync \
     $(ROOTFS_DIR)/bin/sysctl \
     $(ROOTFS_DIR)/bin/touch \
-    $(ROOTFS_DIR)/bin/uname
+    $(ROOTFS_DIR)/bin/uname \
+    $(ROOTFS_DIR)/bin/umount
 
 # Extended User Applications, Tools, Network & Graphical Desktop (/usr/bin)
 USR_BIN_PROGS := \
@@ -56,6 +57,7 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/startx \
     $(ROOTFS_DIR)/usr/bin/sudo \
     $(ROOTFS_DIR)/usr/bin/szpontdetected \
+    $(ROOTFS_DIR)/usr/bin/szpontinstall \
     $(ROOTFS_DIR)/usr/bin/tail \
     $(ROOTFS_DIR)/usr/bin/top \
     $(ROOTFS_DIR)/usr/bin/uptime \
@@ -104,9 +106,9 @@ $(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/userland/bin/%.c | $(SYSROOT_STAMP) $
 	@echo "  [CC]  $<"
 	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/$*.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
 
-$(BUILD_DIR)/userland/bin/corecheck.o: $(ROOT_DIR)/scripts/tests/corecheck.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
+$(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/scripts/tests/%.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
 	@echo "  [CC]  $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/corecheck.d -c $< -o $@
+	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/$*.d -c $< -o $@
 
 $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/usr/tbin:
 	@mkdir -p $@
@@ -120,11 +122,15 @@ $(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) 
 	@chmod +x $@
 
 # Link standard dynamic binaries in /usr/bin
+$(ROOTFS_DIR)/usr/bin/szpontinstall $(ROOTFS_DIR)/usr/tbin/blockcheck: $(BUILD_DIR)/userland/bin/install_gpt.o $(BUILD_DIR)/userland/bin/install_gpt_io.o $(BUILD_DIR)/userland/bin/install_io.o
+$(ROOTFS_DIR)/usr/bin/szpontinstall $(ROOTFS_DIR)/usr/tbin/blockcheck: $(BUILD_DIR)/userland/bin/install_ext2.o
+$(ROOTFS_DIR)/usr/bin/szpontinstall: $(BUILD_DIR)/userland/bin/install_fat32.o
+
 $(ROOTFS_DIR)/usr/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
+	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(filter-out $(CRT0_O),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
 	@chmod +x $@
 
 # Link standard test binaries
@@ -132,7 +138,7 @@ $(ROOTFS_DIR)/usr/tbin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_ST
 	@mkdir -p $(ROOTFS_DIR)/usr/tbin
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
+	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(filter-out $(CRT0_O),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
 	@chmod +x $@
 
 # Build donut

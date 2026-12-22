@@ -1,0 +1,344 @@
+/* SzpontOS block devices. Registered boot devices live for the kernel lifetime. */
+#include <drivers/block.h>
+#include <fs/devfs.h>
+#include <kernel/kprint.h>
+#include <kernel/string.h>
+#include <mm/heap.h>
+#include <sched/sched.h>
+#include <uapi/linux/szpont_block.h>
+
+static block_device_t *devices[BLOCK_MAX_DEVICES];
+static size_t device_count;
+static spinlock_t registry_lock = SPINLOCK_INIT;
+
+void block_device_init(void) {
+    spinlock_init(&registry_lock);
+    device_count = 0;
+}
+
+static int validate_geometry(const block_device_t *dev) {
+    size_t sector = dev->sector_size;
+    if (!dev->sector_count || !dev->max_sectors || sector < 512 || sector > PAGE_SIZE || (sector & (sector - 1)))
+        return -22;
+    return dev->sector_count > INT64_MAX / sector ? -75 : 0; /* EOVERFLOW */
+}
+
+int block_device_register(block_device_t *dev) {
+    if (!dev || !dev->name[0] || strnlen(dev->name, sizeof(dev->name)) == sizeof(dev->name) || !dev->sector_count)
+        return -22;
+    if (dev->parent) {
+        block_device_t *disk = dev->parent;
+        if (disk->parent || !dev->partition || !dev->start_lba || dev->start_lba >= disk->sector_count ||
+            dev->sector_count > disk->sector_count - dev->start_lba) return -22;
+        dev->sector_size = disk->sector_size;
+        dev->max_sectors = disk->max_sectors;
+        dev->read_only |= disk->read_only;
+    } else {
+        if (!dev->read_blocks || dev->start_lba) return -22;
+        dev->read_only |= !dev->write_blocks;
+    }
+    if (validate_geometry(dev)) return -22;
+
+    spinlock_acquire(&registry_lock);
+    int rc = 0;
+    for (size_t i = 0; i < device_count; ++i) {
+        if (!strcmp(devices[i]->name, dev->name)) {
+            rc = -17;
+            goto out;
+        }
+    }
+    if (device_count == BLOCK_MAX_DEVICES) {
+        rc = -28;
+        goto out;
+    }
+    dev->mounted = false;
+    dev->owner = NULL;
+    dev->partition_table = PARTITION_INCOMPLETE;
+    dev->busy = false;
+    wait_queue_init(&dev->available);
+    rc = devfs_register_block_device(dev);
+    if (!rc) {
+        devices[device_count] = dev;
+        __atomic_add_fetch(&device_count, 1, __ATOMIC_RELEASE);
+    }
+out:
+    spinlock_release(&registry_lock);
+    if (!rc)
+        klog_info("BlockDev: Registered '%s' (%lu sectors, %lu MiB)", dev->name, dev->sector_count,
+                  dev->sector_count * dev->sector_size / (1024 * 1024));
+    return rc;
+}
+
+size_t block_device_get_count(void) {
+    return __atomic_load_n(&device_count, __ATOMIC_ACQUIRE);
+}
+
+block_device_t *block_device_get_by_index(size_t index) {
+    return index < block_device_get_count() ? devices[index] : NULL;
+}
+
+block_device_t *block_device_get(const char *name) {
+    if (!name) return NULL;
+    size_t count = block_device_get_count();
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(devices[i]->name, name)) return devices[i];
+    return NULL;
+}
+
+static block_device_t *disk_of(block_device_t *dev) {
+    return dev->parent ? dev->parent : dev;
+}
+
+partition_status_t block_partition_status(const block_device_t *disk) {
+    return __atomic_load_n(&disk->partition_table, __ATOMIC_ACQUIRE);
+}
+
+static bool stale_partition(const block_device_t *dev) {
+    return dev->parent && block_partition_status(dev->parent) == PARTITION_STALE;
+}
+
+/* Compare half-open ranges in physical bytes, including unaligned raw I/O.
+ * The caller holds registry_lock and has already bounded the transfer. */
+static bool mounted_range(block_device_t *dev, uint64_t offset, uint64_t size) {
+    uint64_t start = dev->start_lba * dev->sector_size + offset;
+    for (size_t i = 0; i < device_count; ++i) {
+        block_device_t *other = devices[i];
+        if (!other->mounted || disk_of(other) != disk_of(dev)) continue;
+        uint64_t base = other->start_lba * other->sector_size;
+        if (start < base + other->sector_count * other->sector_size && base < start + size) return true;
+    }
+    return false;
+}
+
+bool block_is_mounted(block_device_t *dev) {
+    spinlock_acquire(&registry_lock);
+    bool mounted = mounted_range(dev, 0, dev->sector_count * dev->sector_size);
+    spinlock_release(&registry_lock);
+    return mounted;
+}
+
+void block_release_mount(block_device_t *dev) {
+    spinlock_acquire(&registry_lock);
+    dev->mounted = false;
+    spinlock_release(&registry_lock);
+}
+
+/* One request owns the hardware slot, including both halves of a partial write. */
+static void begin_io(block_device_t *dev) {
+    dev = disk_of(dev);
+    while (__atomic_exchange_n(&dev->busy, true, __ATOMIC_ACQUIRE)) {
+        wait_node_t waiter;
+        wait_queue_prepare(&dev->available, &waiter, NULL);
+        if (__atomic_load_n(&dev->busy, __ATOMIC_ACQUIRE))
+            wait_queue_commit_timeout(&dev->available, &waiter, 0, false);
+        else
+            wait_queue_cancel(&dev->available, &waiter);
+    }
+}
+
+static void end_io(block_device_t *dev) {
+    dev = disk_of(dev);
+    __atomic_store_n(&dev->busy, false, __ATOMIC_RELEASE);
+    wait_queue_wake_one(&dev->available);
+}
+
+bool block_claim_mount(block_device_t *dev) {
+    if (!dev) return false;
+    /* Drain any raw writer before reserving its physical range. A mount must
+     * not start reading metadata while an earlier alias write is in flight. */
+    begin_io(dev);
+    spinlock_acquire(&registry_lock);
+    bool available = !stale_partition(dev) && !disk_of(dev)->owner &&
+                     !mounted_range(dev, 0, dev->sector_count * dev->sector_size);
+    if (available) dev->mounted = true;
+    spinlock_release(&registry_lock);
+    end_io(dev);
+    return available;
+}
+
+/* A block special inode alone need not refer to a registered hardware device. */
+static block_device_t *file_device(file_descriptor_t *file) {
+    vfs_node_t *node = file->node;
+    if (!node || node->flags != VFS_TYPE_BLOCKDEVICE) return NULL;
+    block_device_t *dev = block_device_get(node->name);
+    return dev == node->device_data ? dev : NULL;
+}
+
+static int reservation_access(file_descriptor_t *file, block_device_t *disk) {
+    if (!disk) return -25; /* ENOTTY */
+    if (disk->parent || disk->partition || disk->start_lba) return -22;
+    if (disk->read_only || !disk->write_blocks) return -30;
+    int mode = file->flags & 3;
+    if (mode != O_WRONLY && mode != O_RDWR) return -9;
+    return 0;
+}
+
+int block_get_reserved_info(file_descriptor_t *file, struct szpont_blk_reserved_info *info) {
+    block_device_t *disk = file_device(file);
+    spinlock_acquire(&registry_lock);
+    int rc = reservation_access(file, disk);
+    if (!rc && disk->owner != file) rc = -13; /* EACCES */
+    if (!rc) rc = validate_geometry(disk);
+    if (!rc) {
+        uint64_t bytes = disk->sector_count * disk->sector_size;
+        if (bytes != file->node->length)
+            rc = -22;
+        else
+            *info = (struct szpont_blk_reserved_info){disk->sector_size, disk->sector_count, bytes};
+    }
+    spinlock_release(&registry_lock);
+    return rc;
+}
+
+int block_reserve(file_descriptor_t *file) {
+    block_device_t *disk = file_device(file);
+    int rc = reservation_access(file, disk);
+    if (rc) return rc;
+
+    /* As for mount, drain the hardware slot before checking the registry.
+     * The syscall pins file; the disk must not take a circular reference. */
+    begin_io(disk);
+    spinlock_acquire(&registry_lock);
+    bool busy = (disk->owner && disk->owner != file) ||
+                mounted_range(disk, 0, disk->sector_count * disk->sector_size);
+    if (!busy) disk->owner = file;
+    spinlock_release(&registry_lock);
+    end_io(disk);
+    return busy ? -16 : 0;
+}
+
+void block_release_reservation(file_descriptor_t *file) {
+    block_device_t *disk = file_device(file);
+    if (!disk || disk->parent) return;
+    spinlock_acquire(&registry_lock);
+    if (disk->owner == file) disk->owner = NULL;
+    spinlock_release(&registry_lock);
+}
+
+static int transfer(block_device_t *dev, uint64_t lba, uint32_t count, uint8_t *buf, bool writing) {
+    if (!buf || lba > dev->sector_count || count > dev->sector_count - lba) return -22;
+    if (writing && dev->read_only) return -30;
+    if (writing && stale_partition(dev)) return -30;
+    bool raw_write = writing && !dev->parent;
+    lba += dev->start_lba;
+    dev = disk_of(dev);
+    while (count) {
+        uint32_t n = MIN(count, dev->max_sectors);
+        if (raw_write && (lba < dev->data_begin || lba + n > dev->data_end)) {
+            /* Do not strand a mounted child's writeback. The hardware slot
+             * excludes new mounts until the entire request completes. */
+            spinlock_acquire(&registry_lock);
+            bool child_mounted = !dev->mounted && mounted_range(dev, 0, dev->sector_count * dev->sector_size);
+            spinlock_release(&registry_lock);
+            if (child_mounted) return -16;
+            /* A failed command may already have changed some sectors. */
+            __atomic_store_n(&dev->partition_table, PARTITION_STALE, __ATOMIC_RELEASE);
+        }
+        int rc = writing ? dev->write_blocks(dev, lba, n, buf) : dev->read_blocks(dev, lba, n, buf);
+        if (rc) return rc == -1 ? -5 : rc;
+        count -= n;
+        lba += n;
+        buf += n * dev->sector_size;
+    }
+    return 0;
+}
+
+int block_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buffer) {
+    if (!dev) return -19;
+    begin_io(dev);
+    int rc = transfer(dev, lba, count, buffer, false);
+    end_io(dev);
+    return rc;
+}
+
+int block_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer) {
+    if (!dev) return -19;
+    if (lba > dev->sector_count || count > dev->sector_count - lba) return -22;
+    begin_io(dev);
+    /* Writeback may write its own mounted view, never a mounted alias. */
+    spinlock_acquire(&registry_lock);
+    bool busy = disk_of(dev)->owner ||
+                (!dev->mounted && mounted_range(dev, lba * dev->sector_size, count * dev->sector_size));
+    spinlock_release(&registry_lock);
+    int rc = busy ? -16 : transfer(dev, lba, count, (uint8_t *)buffer, true);
+    end_io(dev);
+    return rc;
+}
+
+int block_flush(block_device_t *dev) {
+    if (!dev) return -19;
+    dev = disk_of(dev);
+    if (dev->read_only || !dev->flush) return 0; /* synchronous, uncached devices */
+    begin_io(dev);
+    int rc = dev->flush(dev);
+    end_io(dev);
+    if (rc) klog_error("BlockDev: flush callback for %s returned %d", dev->name, rc);
+    return rc;
+}
+
+static ssize_t byte_io(block_device_t *dev, off_t offset, size_t size, uint8_t *buf, bool writing,
+                       file_descriptor_t *file) {
+    if (!dev || !buf || offset < 0) return -22;
+    if (!size) return 0;
+    if (writing && dev->read_only) return -30;
+    const size_t sector = dev->sector_size;
+    uint64_t capacity = dev->sector_count * sector;
+    if ((uint64_t)offset >= capacity) return writing ? -28 : 0;
+    if (writing && size > capacity - offset) return -28;
+    size = MIN(size, capacity - offset);
+    uint8_t *scratch = NULL;
+    if ((offset % sector) || (size % sector)) {
+        scratch = kmalloc(sector);
+        if (!scratch) return -12;
+    }
+    begin_io(dev);
+    size_t done = 0;
+    int rc = 0;
+    if (writing) {
+        spinlock_acquire(&registry_lock);
+        file_descriptor_t *owner = disk_of(dev)->owner;
+        bool busy = (owner && owner != file) || mounted_range(dev, offset, size);
+        spinlock_release(&registry_lock);
+        if (busy) {
+            end_io(dev);
+            kfree(scratch);
+            return -16;
+        }
+    }
+    while (done < size) {
+        uint64_t lba = (offset + done) / sector;
+        size_t skip = (offset + done) % sector;
+        size_t bytes = MIN(size - done, sector - skip);
+        if (bytes == sector) {
+            uint32_t n = MIN((size - done) / sector, dev->max_sectors);
+            bytes = n * sector;
+            rc = transfer(dev, lba, n, buf + done, writing);
+        } else {
+            rc = transfer(dev, lba, 1, scratch, false);
+            if (rc) break;
+            if (writing) {
+                memcpy(scratch + skip, buf + done, bytes);
+                rc = transfer(dev, lba, 1, scratch, true);
+            } else {
+                memcpy(buf + done, scratch + skip, bytes);
+            }
+        }
+        if (rc) break;
+        done += bytes;
+    }
+    end_io(dev);
+    kfree(scratch);
+    return done ? (ssize_t)done : rc;
+}
+
+ssize_t block_read_bytes(block_device_t *dev, off_t offset, size_t size, void *buf) {
+    return byte_io(dev, offset, size, buf, false, NULL);
+}
+
+ssize_t block_write_bytes(block_device_t *dev, off_t offset, size_t size, const void *buf) {
+    return byte_io(dev, offset, size, (uint8_t *)buf, true, NULL);
+}
+
+ssize_t block_file_write(file_descriptor_t *file, off_t offset, size_t size, const void *buf) {
+    return byte_io(file_device(file), offset, size, (uint8_t *)buf, true, file);
+}

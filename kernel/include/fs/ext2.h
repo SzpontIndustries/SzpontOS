@@ -93,7 +93,7 @@ typedef struct __attribute__((packed)) ext2_group_desc {
     uint8_t bg_reserved[12];
 } ext2_group_desc_t;
 
-typedef struct __attribute__((packed)) ext2_inode {
+typedef struct ext2_inode {
     uint16_t i_mode;        /* Format and permissions */
     uint16_t i_uid;         /* User ID */
     uint32_t i_size;        /* File size in bytes */
@@ -122,6 +122,8 @@ typedef struct __attribute__((packed)) ext2_dir_entry {
     char name[EXT2_NAME_LEN]; /* Name (not null-terminated on disk) */
 } ext2_dir_entry_t;
 
+#define EXT2_INODE_BUCKETS 64
+
 typedef struct ext2_fs {
     block_device_t *dev;
     ext2_superblock_t sb;
@@ -129,9 +131,13 @@ typedef struct ext2_fs {
     size_t group_count;
     size_t inode_size;
     ext2_group_desc_t *group_descs;
-    vfs_node_t root_node;
+    bool readonly;
+    bool busy;
+    wait_queue_t available;
+    struct ext2_node_info *nodes[EXT2_INODE_BUCKETS];
+    struct ext2_node_info *orphans;
 } ext2_fs_t;
 
-vfs_node_t *ext2_mount(block_device_t *dev);
+int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **root);
 
 #endif /* SZPONTOS_FS_EXT2_H */

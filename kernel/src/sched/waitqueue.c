@@ -10,6 +10,8 @@
 #define POLL_WQ_BUCKETS 64
 static wait_queue_t g_poll_wq[POLL_WQ_BUCKETS];
 static volatile bool g_poll_wq_inited = false;
+static spinlock_t g_poll_source_lock = SPINLOCK_INIT;
+static poll_watch_t *g_poll_watches;
 
 void wait_queue_init(wait_queue_t *wq) {
     if (!wq)
@@ -124,10 +126,50 @@ static inline wait_queue_t *poll_bucket_for(const void *node) {
     return &g_poll_wq[idx];
 }
 
-void vfs_poll_wake(const void *node) {
+uint64_t vfs_poll_lock(void) {
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_poll_source_lock, &flags);
+    return flags;
+}
+
+void vfs_poll_unlock(uint64_t flags) {
+    spinlock_release_irqrestore(&g_poll_source_lock, flags);
+}
+
+void vfs_poll_watch_add_locked(poll_watch_t *watch) {
+    watch->next = g_poll_watches;
+    g_poll_watches = watch;
+}
+
+void vfs_poll_watch_del_locked(poll_watch_t *watch) {
+    poll_watch_t **link = &g_poll_watches;
+    while (*link && *link != watch) link = &(*link)->next;
+    if (*link) *link = watch->next;
+    watch->next = NULL;
+}
+
+void vfs_poll_notify_locked(const void *node, uint32_t events) {
     if (!node || !__atomic_load_n(&g_poll_wq_inited, __ATOMIC_ACQUIRE))
         return;
+    bool exclusive_woken = false;
+    for (poll_watch_t *w = g_poll_watches; w; w = w->next) {
+        uint32_t matched = events & w->events;
+        if (w->source == node && matched && (!w->exclusive || !exclusive_woken)) {
+            bool accepted = w->notify(w, matched);
+            if (w->exclusive && accepted) exclusive_woken = true;
+        }
+    }
     wait_queue_wake_all(poll_bucket_for(node));
+}
+
+void vfs_poll_notify(const void *node, uint32_t events) {
+    uint64_t flags = vfs_poll_lock();
+    vfs_poll_notify_locked(node, events);
+    vfs_poll_unlock(flags);
+}
+
+void vfs_poll_wake(const void *node) {
+    vfs_poll_notify(node, 0xffffU);
 }
 
 void vfs_poll_prepare_nodes(const void *const *nodes, size_t count, poll_wait_set_t *set) {

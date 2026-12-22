@@ -26,7 +26,5 @@ typedef struct eventfd_ctx {
 } eventfd_ctx_t;
 
 int64_t sys_eventfd2(unsigned int initval, int flags);
-bool eventfd_has_pollin(vfs_node_t *node);
-bool eventfd_has_pollout(vfs_node_t *node);
 
 #endif /* SZPONTOS_FS_EVENTFD_H */

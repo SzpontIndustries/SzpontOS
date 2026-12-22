@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <sys/reboot.h>
 #include <fcntl.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -428,8 +427,7 @@ private:
         dialog_->present(off ? "Turn off SzpontOS?" : "Restart SzpontOS?",
                          off ? "The computer will shut down." : "The computer will restart.",
                          off ? "Power off" : "Restart", [this, off]() {
-            sync();
-            if (reboot(off ? RB_POWER_OFF : RB_AUTOBOOT) != 0)
+            if (kill(1, off ? SIGUSR2 : SIGINT) != 0)
                 set_status("This power action could not be completed.", true);
         });
     }

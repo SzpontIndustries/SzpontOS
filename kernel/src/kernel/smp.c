@@ -103,9 +103,13 @@ static void smp_ap_entry(struct limine_smp_info *info) {
 
     /* Mark this AP core as online */
     __atomic_store_n(&cpu->online, 1, __ATOMIC_RELEASE);
+#ifdef VMM_SMP_SELFTEST
+    vmm_smp_test_ap();
+#endif
 
     /* Wait for scheduler to be started by BSP */
     while (!sched_is_started()) {
+        vmm_tlb_poll();
         __builtin_ia32_pause();
     }
 
