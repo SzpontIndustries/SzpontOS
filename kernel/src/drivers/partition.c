@@ -247,7 +247,7 @@ static bool scan_disk(block_device_t *disk, uint8_t *sector, partition_result_t 
     return false;
 }
 
-static int preflight_partitions(block_device_t *disk, partition_result_t *result) {
+static int select_partitions(block_device_t *disk, partition_result_t *result) {
     size_t count = 0;
     for (size_t i = 0; i < result->count; ++i) {
         block_device_t *staged = &result->parts[i];
@@ -263,30 +263,20 @@ static int preflight_partitions(block_device_t *disk, partition_result_t *result
     }
     if (count != result->count) result->status = PARTITION_INCOMPLETE;
     result->count = count;
-    return block_preflight_partitions(disk, result->parts, count);
+    return 0;
 }
 
 static void register_partitions(block_device_t *disk, partition_result_t *result) {
-    int rc = preflight_partitions(disk, result);
+    int rc = select_partitions(disk, result);
+    if (!rc) rc = block_register_partitions(disk, result->parts, result->count);
     if (rc) {
         result->status = PARTITION_INCOMPLETE;
         const char *reason = rc == -36 ? "partition name too long" :
-                             rc == -28 ? "insufficient registry slots" :
+                             rc == -12 ? "out of memory for partitions or DevFS nodes" :
+                             rc == -28 ? "insufficient registry slots or DevFS space" :
                              rc == -17 ? "duplicate device name or partition number" :
                              rc == -19 ? "unregistered disk" : "invalid partition candidate";
         klog_error("BlockDev: cannot publish partitions on %s: %s (%d)", disk->name, reason, rc);
-        return;
-    }
-    for (size_t i = 0; i < result->count; ++i) {
-        block_device_t *staged = &result->parts[i];
-        /* Registered children must outlive the reusable discovery buffer. */
-        block_device_t *part = kmalloc(sizeof(*part));
-        if (part) *part = *staged;
-        if (!part || block_device_register(part)) {
-            result->status = PARTITION_INCOMPLETE;
-            klog_error("BlockDev: could not register %s", staged->name);
-            kfree(part);
-        }
     }
 }
 

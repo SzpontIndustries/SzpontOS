@@ -211,6 +211,8 @@ def host_check(binary, iso, name, image, sector, count, partuuid, status, readon
         (iso.parent / f"partitions-host-{name}.log").write_text(result.stdout)
     require(result.returncode == 0 and "PARTITION_HOST_PASS" in result.stdout,
             f"host regression {name} (exit {result.returncode}):\n{result.stdout}")
+    if fault in ('alloc:5', 'alloc:6', 'alloc:7', 'register'):
+        require(result.stdout.count('cannot publish partitions on disk0:') == 1, result.stdout)
 
 
 def check_plan(text, sector, total):
@@ -1013,10 +1015,9 @@ def damaged_disks(iso, folder, filesystem, binary):
         for lba in (0, 1, 2, last - 1, last):
             host_check(binary, iso, f'io-{sector}-{lba}', base, sector, 0, partuuid, 'io-error',
                        readonly=True, fault=f'read:{lba}')
-        # Scratch sector, staging array, each GPT copy, then second partition.
-        for fault in ('alloc:1', 'alloc:2', 'alloc:3', 'alloc:4', 'alloc:6', 'register'):
-            count = 1 if fault in ('alloc:6', 'register') else 0
-            host_check(binary, iso, f'{fault.replace(":", "-")}-{sector}', base, sector, count, partuuid,
+        # Scratch, staging, both GPT copies, final children, both nodes, then publication.
+        for fault in ('alloc:1', 'alloc:2', 'alloc:3', 'alloc:4', 'alloc:5', 'alloc:6', 'alloc:7', 'register'):
+            host_check(binary, iso, f'{fault.replace(":", "-")}-{sector}', base, sector, 0, partuuid,
                        'incomplete', readonly=True, fault=fault)
         statuses = {'backup-crc': 'gpt-degraded', 'readonly': 'gpt'}
         changes = ("both-crc", "both-tables", "overlap", "outside", "mismatch", "backup-crc", "readonly")

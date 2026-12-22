@@ -108,6 +108,42 @@ out:
     return rc;
 }
 
+int block_register_partitions(const block_device_t *disk, block_device_t *parts, size_t count) {
+    int rc = block_preflight_partitions(disk, parts, count);
+    if (rc || !count) return rc;
+
+    /* Nodes borrow these addresses, never the reusable discovery buffer. */
+    block_device_t *children = kmalloc(count * sizeof(*children));
+    if (!children) return -12; /* ENOMEM */
+    memcpy(children, parts, count * sizeof(*children));
+    vfs_node_t *nodes[BLOCK_MAX_DEVICES];
+    size_t prepared = 0;
+    for (; prepared < count; ++prepared) {
+        rc = devfs_prepare_block_node(&children[prepared], &nodes[prepared]);
+        if (rc) goto discard;
+    }
+
+    spinlock_acquire(&registry_lock);
+    rc = check_registry_locked(disk, children, count);
+    if (!rc) {
+        for (size_t i = 0; i < count; ++i) init_device_runtime(&children[i]);
+        rc = devfs_publish_block_nodes(nodes, count);
+    }
+    if (!rc) {
+        /* DevFS owns the nodes. Only infallible registry stores remain. */
+        size_t base = device_count;
+        for (size_t i = 0; i < count; ++i) devices[base + i] = &children[i];
+        __atomic_store_n(&device_count, base + count, __ATOMIC_RELEASE);
+    }
+    spinlock_release(&registry_lock);
+    if (!rc) return 0;
+
+discard:
+    while (prepared) devfs_discard_block_node(nodes[--prepared]);
+    kfree(children);
+    return rc;
+}
+
 size_t block_device_get_count(void) {
     return __atomic_load_n(&device_count, __ATOMIC_ACQUIRE);
 }

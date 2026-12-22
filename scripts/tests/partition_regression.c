@@ -24,12 +24,12 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
-static unsigned allocation, fail_alloc;
+static unsigned allocation, fail_alloc, released;
 static uint64_t fail_lba = UINT64_MAX;
 static bool fail_registration;
 void *kmalloc(size_t n) { return ++allocation == fail_alloc ? NULL : malloc(n); }
 void *kcalloc(size_t n, size_t size) { return ++allocation == fail_alloc ? NULL : calloc(n, size); }
-void kfree(void *p) { free(p); }
+void kfree(void *p) { if (p) ++released; free(p); }
 int ksnprintf(char *out, size_t size, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
@@ -48,8 +48,9 @@ void klog(log_level_t level, const char *fmt, ...) {
 
 static vfs_node_t published[BLOCK_MAX_DEVICES];
 static size_t published_count, publication_attempts;
-int devfs_register_block_device(block_device_t *dev) {
-    ++publication_attempts;
+static block_device_t *register_during_prepare;
+
+static int check_publication(block_device_t *dev) {
     CHECK(!dev->mounted && !dev->owner && !dev->busy);
     CHECK(dev->partition_table == PARTITION_INCOMPLETE && list_is_empty(&dev->available.waiters));
     CHECK(block_device_get_count() == published_count && !block_device_get(dev->name));
@@ -57,11 +58,49 @@ int devfs_register_block_device(block_device_t *dev) {
     if (published_count == BLOCK_MAX_DEVICES) return -28;
     for (size_t i = 0; i < published_count; ++i)
         if (!strcmp(published[i].name, dev->name)) return -17;
-    vfs_node_t *node = &published[published_count++];
+    return 0;
+}
+
+static void fill_node(vfs_node_t *node, block_device_t *dev) {
     strcpy(node->name, dev->name);
     node->flags = VFS_TYPE_BLOCKDEVICE;
     node->length = dev->sector_count * dev->sector_size;
     node->device_data = dev;
+}
+
+int devfs_register_block_device(block_device_t *dev) {
+    ++publication_attempts;
+    int rc = check_publication(dev);
+    if (rc) return rc;
+    fill_node(&published[published_count++], dev);
+    return 0;
+}
+
+int devfs_prepare_block_node(block_device_t *dev, vfs_node_t **out) {
+    *out = kcalloc(1, sizeof(**out));
+    if (!*out) return -ENOMEM;
+    fill_node(*out, dev);
+    if (register_during_prepare) {
+        CHECK(!block_device_register(register_during_prepare));
+        register_during_prepare = NULL;
+    }
+    return 0;
+}
+
+void devfs_discard_block_node(vfs_node_t *node) { kfree(node); }
+
+int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
+    ++publication_attempts;
+    CHECK(count && count <= BLOCK_MAX_DEVICES - published_count);
+    for (size_t i = 0; i < count; ++i) {
+        int rc = check_publication(nodes[i]->device_data);
+        if (rc) return rc;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        published[published_count++] = *nodes[i];
+        kfree(nodes[i]);
+        nodes[i] = NULL;
+    }
     return 0;
 }
 
@@ -344,6 +383,11 @@ static void registration_cases(void) {
     reject_registration(&bad, -ENOSPC);
 }
 
+static int preflight_partitions(block_device_t *disk, partition_result_t *result) {
+    int rc = select_partitions(disk, result);
+    return rc ? rc : block_preflight_partitions(disk, result->parts, result->count);
+}
+
 static void batch_cases(void) {
     block_device_init();
     block_device_t disk = {.name = "disk0", .sector_size = 4096, .sector_count = 100,
@@ -409,13 +453,19 @@ static void batch_cases(void) {
         extra[i] = (block_device_t){.sector_size = 512, .sector_count = 100, .max_sectors = 1,
                                     .read_blocks = file_read};
         snprintf(extra[i].name, sizeof(extra[i].name), "extra%zu", i);
-        CHECK(!block_device_register(&extra[i]));
+        if (i == BLOCK_MAX_DEVICES - 2) register_during_prepare = &extra[i];
+        else CHECK(!block_device_register(&extra[i]));
     }
     parts[1] = valid;
     result.status = PARTITION_GPT;
+    /* A competing registration takes one of the last two slots after preflight. */
+    CHECK(block_register_partitions(&disk, parts, 2) == -ENOSPC);
+    CHECK(!register_during_prepare && published_count == BLOCK_MAX_DEVICES - 1);
+    CHECK(block_device_get_count() == published_count && allocation == released);
+    unsigned before = allocation;
     CHECK(preflight_partitions(&disk, &result) == -ENOSPC);
     register_partitions(&disk, &result);
-    CHECK(!allocation && publication_attempts == BLOCK_MAX_DEVICES - 1);
+    CHECK(allocation == before && publication_attempts == BLOCK_MAX_DEVICES - 1);
     /* One free slot is enough for a sparse primary plus an extended container. */
     parts[0].partition = 0;
     parts[1].partition = 4;
@@ -519,7 +569,7 @@ static void discover(discovery_t *test, const char *path, partition_status_t sta
     if (valid) {
         unsigned before_alloc = allocation;
         CHECK(preflight_partitions(&test->disk, result) == (registered == 1 ? 0 : -EEXIST));
-        CHECK(allocation == before_alloc && publication_attempts == nodes);
+        CHECK(allocation == before_alloc && publication_attempts == (registered == 1 ? 1 : 2));
         CHECK(test->slots[0].read_only == expected[0].read_only);
     }
 }
@@ -603,7 +653,7 @@ static void discovery_images(int argc, char **argv) {
         CHECK(block_claim_mount(block_device_get_by_index(1)));
     }
     block_release_mount(block_device_get_by_index(1));
-    for (size_t i = 1; i < 5; ++i) kfree(block_device_get_by_index(i));
+    kfree(block_device_get_by_index(1)); /* One allocation per disk's batch. */
 }
 
 static void reserved_geometry(block_device_t *disk, uint64_t bytes) {
@@ -1385,6 +1435,23 @@ int main(int argc, char **argv) {
     CHECK(!strcmp(partition_status_name(disk.partition_table), argv[6]));
     size_t expected = strtoul(argv[3], NULL, 10);
     CHECK(block_device_get_count() == expected + 1 && published_count == expected + 1);
+    if (fail_registration || (fail_alloc >= 5 && fail_alloc <= 7)) {
+        CHECK(!expected && allocation == released + (fail_alloc != 0));
+        CHECK(publication_attempts == (fail_registration ? 2 : 1));
+        fail_registration = false;
+        fail_alloc = 0;
+        block_scan_partitions();
+        CHECK(disk.partition_table == PARTITION_GPT && block_device_get_count() == 3 && published_count == 3);
+        CHECK(!strcmp(block_device_get_by_index(2)->partuuid, argv[4]));
+        expected = 2;
+    }
+    for (size_t i = 1; i <= expected; ++i) {
+        block_device_t *dev = block_device_get_by_index(i);
+        CHECK(dev == published[i].device_data && dev->parent == &disk);
+        CHECK(dev->partition > block_device_get_by_index(i - 1)->partition);
+        CHECK(dev->sector_count * disk.sector_size == published[i].length);
+        CHECK(list_is_empty(&dev->available.waiters));
+    }
     CHECK(!block_is_mounted(&disk));
     if (expected == 1) CHECK(block_device_get("disk0p1"));
     if (expected >= 2) {
@@ -1455,7 +1522,7 @@ int main(int argc, char **argv) {
         }
         check_stale_map(&disk, snapshot, expected + 1);
     }
-    for (size_t i = 1; i < block_device_get_count(); ++i) kfree(block_device_get_by_index(i));
+    kfree(block_device_get_by_index(1));
     CHECK(!fclose(image));
     puts("PARTITION_HOST_PASS");
     return 0;
