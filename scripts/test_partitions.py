@@ -1086,6 +1086,13 @@ def main():
         result = subprocess.run([binary, 'registration'], capture_output=True, text=True, timeout=15)
         require(result.returncode == 0, f'block registration: {result.stderr}')
         print('PASS block registration: validation, inheritance and publication failures', flush=True)
+        result = subprocess.run([binary, 'batch'], capture_output=True, text=True, timeout=15)
+        require(result.returncode == 0, f'partition preflight: {result.stderr}')
+        for disk, reason in [('disk0', 'duplicate'), ('x' * 30, 'partition name too long'),
+                             ('disk0', 'insufficient registry slots')]:
+            require(result.stderr.count(f'cannot publish partitions on {disk}: {reason}') == 1,
+                    f'partition preflight diagnostic: {result.stderr}')
+        print('PASS partition preflight: sparse numbering, conflicts and aggregate capacity', flush=True)
         if iso is not None:
             generated_ext2(binary, folder)
             installer_host(folder, binary, iso)

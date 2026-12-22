@@ -43,11 +43,38 @@ static int prepare_candidate(block_device_t *dev) {
     return validate_geometry(dev) ? -22 : 0;
 }
 
-/* Caller holds registry_lock. Check published devices without reserving a slot. */
-static int check_registry_locked(const block_device_t *dev) {
-    for (size_t i = 0; i < device_count; ++i)
-        if (!strcmp(devices[i]->name, dev->name)) return -17;
-    return device_count == BLOCK_MAX_DEVICES ? -28 : 0;
+/* Caller holds registry_lock. Single registration (disk == NULL) checks
+ * names and capacity only; partition batches also require a live parent. */
+static int check_registry_locked(const block_device_t *disk, const block_device_t *batch, size_t count) {
+    bool found = !disk;
+    for (size_t i = 0; i < device_count; ++i) {
+        const block_device_t *live = devices[i];
+        if (live == disk) found = true;
+        for (size_t j = 0; j < count; ++j) {
+            if (!strcmp(live->name, batch[j].name) ||
+                (disk && live->parent == disk && live->partition == batch[j].partition)) return -17;
+        }
+    }
+    if (!found) return -19; /* ENODEV */
+    return count > BLOCK_MAX_DEVICES - device_count ? -28 : 0;
+}
+
+int block_preflight_partitions(const block_device_t *disk, block_device_t *parts, size_t count) {
+    if (!disk || disk->parent || (!parts && count)) return -22;
+    if (count > BLOCK_MAX_DEVICES) return -28;
+    for (size_t i = 0; i < count; ++i) {
+        block_device_t *part = &parts[i];
+        if (part->parent != disk) return -22;
+        int rc = prepare_candidate(part);
+        if (rc) return rc;
+        for (size_t j = 0; j < i; ++j)
+            if (part->partition == parts[j].partition || !strcmp(part->name, parts[j].name)) return -17;
+    }
+
+    spinlock_acquire(&registry_lock);
+    int rc = check_registry_locked(disk, parts, count);
+    spinlock_release(&registry_lock);
+    return rc;
 }
 
 /* Under registry_lock, initialize the unpublished device in its final storage
@@ -65,7 +92,7 @@ int block_device_register(block_device_t *dev) {
     if (rc) return rc;
 
     spinlock_acquire(&registry_lock);
-    rc = check_registry_locked(dev);
+    rc = check_registry_locked(NULL, dev, 1);
     if (rc) goto out;
     init_device_runtime(dev);
     rc = devfs_register_block_device(dev);

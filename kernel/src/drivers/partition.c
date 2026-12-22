@@ -247,18 +247,38 @@ static bool scan_disk(block_device_t *disk, uint8_t *sector, partition_result_t 
     return false;
 }
 
-static void register_partitions(partition_result_t *result) {
-    if (result->count > BLOCK_MAX_DEVICES - block_device_get_count()) {
+static int preflight_partitions(block_device_t *disk, partition_result_t *result) {
+    size_t count = 0;
+    for (size_t i = 0; i < result->count; ++i) {
+        block_device_t *staged = &result->parts[i];
+        if (staged->parent != disk) return -22;
+        /* Compact out extended containers after overlap validation. EBRs
+         * are not scanned, so the published MBR remains incomplete. */
+        if (!staged->partition && result->status == PARTITION_MBR) {
+            continue;
+        }
+        if (!name_partition(staged)) return -36; /* ENAMETOOLONG */
+        if (count != i) result->parts[count] = *staged;
+        ++count;
+    }
+    if (count != result->count) result->status = PARTITION_INCOMPLETE;
+    result->count = count;
+    return block_preflight_partitions(disk, result->parts, count);
+}
+
+static void register_partitions(block_device_t *disk, partition_result_t *result) {
+    int rc = preflight_partitions(disk, result);
+    if (rc) {
         result->status = PARTITION_INCOMPLETE;
+        const char *reason = rc == -36 ? "partition name too long" :
+                             rc == -28 ? "insufficient registry slots" :
+                             rc == -17 ? "duplicate device name or partition number" :
+                             rc == -19 ? "unregistered disk" : "invalid partition candidate";
+        klog_error("BlockDev: cannot publish partitions on %s: %s (%d)", disk->name, reason, rc);
         return;
     }
     for (size_t i = 0; i < result->count; ++i) {
         block_device_t *staged = &result->parts[i];
-        /* Extended containers are validated, but EBRs are not scanned. */
-        if (!staged->partition || !name_partition(staged)) {
-            result->status = PARTITION_INCOMPLETE;
-            continue;
-        }
         /* Registered children must outlive the reusable discovery buffer. */
         block_device_t *part = kmalloc(sizeof(*part));
         if (part) *part = *staged;
@@ -288,7 +308,7 @@ void block_scan_partitions(void) {
         bool valid = scan_disk(disk, sector, &result);
         disk->data_begin = result.data_begin;
         disk->data_end = result.data_end;
-        if (valid) register_partitions(&result);
+        if (valid) register_partitions(disk, &result);
         disk->partition_table = result.status;
     }
     kfree(parts);

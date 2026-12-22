@@ -47,6 +47,9 @@ typedef struct block_device {
 
 void block_device_init(void);
 int block_device_register(block_device_t *dev);
+/* Normalize up to BLOCK_MAX_DEVICES detached children of a registered disk.
+ * Snapshot only: a transactional commit must recheck the registry under lock. */
+int block_preflight_partitions(const block_device_t *disk, block_device_t *parts, size_t count);
 void block_scan_partitions(void); /* Boot only, before concurrent I/O. */
 partition_status_t block_partition_status(const block_device_t *disk);
 const char *partition_status_name(partition_status_t status);

@@ -344,6 +344,90 @@ static void registration_cases(void) {
     reject_registration(&bad, -ENOSPC);
 }
 
+static void batch_cases(void) {
+    block_device_init();
+    block_device_t disk = {.name = "disk0", .sector_size = 4096, .sector_count = 100,
+                           .max_sectors = 7, .read_blocks = file_read};
+    block_device_t other = {.name = "disk0p12", .sector_size = 512, .sector_count = 100,
+                            .max_sectors = 3, .read_blocks = file_read, .write_blocks = file_write};
+    CHECK(!block_device_register(&disk) && !block_device_register(&other));
+    CHECK(block_claim_mount(&disk));
+    file_descriptor_t owner = {.node = &published[1], .flags = O_RDWR};
+    CHECK(!block_reserve(&owner));
+
+    block_device_t parts[2] = {
+        {.parent = &disk, .partition = 1, .start_lba = 1, .sector_count = 10},
+        {.parent = &disk, .partition = 11, .start_lba = 90, .sector_count = 10},
+    };
+    partition_result_t result = {.parts = parts, .capacity = 2, .count = 2, .status = PARTITION_GPT};
+    CHECK(!preflight_partitions(&disk, &result));
+    CHECK(!strcmp(parts[0].name, "disk0p1") && !strcmp(parts[1].name, "disk0p11"));
+    CHECK(parts[1].read_only && parts[1].sector_size == 4096 && parts[1].max_sectors == 7);
+    CHECK(!block_preflight_partitions(&disk, NULL, 0));
+    CHECK(block_preflight_partitions(&disk, NULL, 1) == -EINVAL);
+    CHECK(block_preflight_partitions(&disk, parts, BLOCK_MAX_DEVICES + 1) == -ENOSPC);
+    block_device_t valid = parts[1], detached = disk;
+    parts[1].parent = &detached;
+    CHECK(block_preflight_partitions(&detached, parts + 1, 1) == -ENODEV);
+    CHECK(block_preflight_partitions(&disk, parts, 2) == -EINVAL);
+    parts[1].parent = &other;
+    CHECK(block_preflight_partitions(&disk, parts, 2) == -EINVAL);
+    parts[1] = valid;
+    parts[1].sector_count++;
+    CHECK(block_preflight_partitions(&disk, parts, 2) == -EINVAL);
+    parts[1] = valid;
+    memset(parts[1].name, 'x', sizeof(parts[1].name));
+    CHECK(block_preflight_partitions(&disk, parts, 2) == -EINVAL);
+    strcpy(parts[1].name, parts[0].name);
+    CHECK(block_preflight_partitions(&disk, parts, 2) == -EEXIST);
+    parts[1] = valid;
+    parts[1].partition = 1;
+    CHECK(block_preflight_partitions(&disk, parts, 2) == -EEXIST);
+    parts[1].partition = 12; /* Only the last generated name conflicts. */
+    CHECK(preflight_partitions(&disk, &result) == -EEXIST);
+    register_partitions(&disk, &result);
+    CHECK(result.status == PARTITION_INCOMPLETE && !block_device_get("disk0p1"));
+    CHECK(!allocation && publication_attempts == 2 && published_count == 2 && block_device_get_count() == 2);
+    CHECK(block_device_get_by_index(0) == &disk && published[0].device_data == &disk && disk.mounted);
+    CHECK(block_device_get_by_index(1) == &other && published[1].device_data == &other && other.owner == &owner);
+    CHECK(!parts[0].available.waiters.next && !parts[1].available.waiters.next);
+
+    block_device_t long_disk = {.sector_size = 512, .sector_count = 100, .max_sectors = 1,
+                                .read_blocks = file_read};
+    memset(long_disk.name, 'x', sizeof(long_disk.name) - 2);
+    CHECK(!block_device_register(&long_disk));
+    parts[0].parent = parts[1].parent = &long_disk;
+    result.status = PARTITION_GPT;
+    CHECK(preflight_partitions(&long_disk, &result) == -ENAMETOOLONG);
+    CHECK(strlen(parts[0].name) == BLOCK_DEV_NAME_LEN - 1);
+    register_partitions(&long_disk, &result);
+    CHECK(result.status == PARTITION_INCOMPLETE && !allocation && publication_attempts == 3);
+    parts[0].parent = &disk;
+
+    block_device_t extra[BLOCK_MAX_DEVICES];
+    for (size_t i = 3; i < BLOCK_MAX_DEVICES - 1; ++i) {
+        extra[i] = (block_device_t){.sector_size = 512, .sector_count = 100, .max_sectors = 1,
+                                    .read_blocks = file_read};
+        snprintf(extra[i].name, sizeof(extra[i].name), "extra%zu", i);
+        CHECK(!block_device_register(&extra[i]));
+    }
+    parts[1] = valid;
+    result.status = PARTITION_GPT;
+    CHECK(preflight_partitions(&disk, &result) == -ENOSPC);
+    register_partitions(&disk, &result);
+    CHECK(!allocation && publication_attempts == BLOCK_MAX_DEVICES - 1);
+    /* One free slot is enough for a sparse primary plus an extended container. */
+    parts[0].partition = 0;
+    parts[1].partition = 4;
+    result.status = PARTITION_MBR;
+    register_partitions(&disk, &result);
+    block_device_t *child = block_device_get("disk0p4");
+    CHECK(child && child->partition == 4 && result.status == PARTITION_INCOMPLETE);
+    strcpy(parts[0].name, "alias");
+    CHECK(block_preflight_partitions(&disk, parts, 1) == -EEXIST);
+    kfree(child);
+}
+
 static void discovery_scratch(void) {
     block_device_t first = {.name = "disk0", .sector_size = 512, .sector_count = 1000};
     block_device_t second = {.sector_size = 4096, .sector_count = 100};
@@ -432,6 +516,12 @@ static void discover(discovery_t *test, const char *path, partition_status_t sta
     const block_device_t empty = {0};
     for (size_t i = 0; i < 4; ++i)
         check_identity(&test->slots[i], i < count ? &expected[i] : &empty);
+    if (valid) {
+        unsigned before_alloc = allocation;
+        CHECK(preflight_partitions(&test->disk, result) == (registered == 1 ? 0 : -EEXIST));
+        CHECK(allocation == before_alloc && publication_attempts == nodes);
+        CHECK(test->slots[0].read_only == expected[0].read_only);
+    }
 }
 
 static void discovery_images(int argc, char **argv) {
@@ -1243,6 +1333,10 @@ static void format_root(uint64_t sector, uint64_t total) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "batch")) {
+        batch_cases();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "registration")) {
         registration_cases();
         return 0;
