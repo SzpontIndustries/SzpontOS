@@ -978,6 +978,28 @@ def valid_disks(iso, folder, filesystem, binary):
                   + (", identifiers, disk order (QEMU 1/4 CPU)" if run_guest else " (host)"), flush=True)
 
 
+def detached_discovery(binary, sector, gpt, mbr, variants):
+    # Read expectations from the intact fixtures, including sfdisk's usable range.
+    with gpt.open('rb') as disk:
+        disk.seek(sector + 40)
+        first, last = struct.unpack('<QQ', disk.read(16))
+        ids = []
+        for i in range(2):
+            disk.seek(2 * sector + i * 128 + 16)
+            ids.append(str(uuid.UUID(bytes_le=disk.read(16))))
+    with mbr.open('rb') as disk:
+        disk.seek(440)
+        signature, = struct.unpack('<I', disk.read(4))
+        ids.extend(f'{signature:08x}-{i:02x}' for i in range(1, 5))
+    require(gpt.stat().st_size == mbr.stat().st_size, 'discovery fixture geometry')
+    args = [binary, 'discover', str(sector), gpt, mbr, str(first), str(last + 1), *ids]
+    for change, image in variants.items():
+        args.extend([change, image])
+    result = subprocess.run(args, text=True, capture_output=True, timeout=15)
+    require(result.returncode == 0, f'detached discovery {sector}: {result.stderr}')
+    print(f'PASS detached discovery {sector}: GPT/MBR reuse, recovery and publication isolation', flush=True)
+
+
 def damaged_disks(iso, folder, filesystem, binary):
     for sector in (512, 4096):
         base = folder / f"damaged-base-{sector}.img"
@@ -993,6 +1015,7 @@ def damaged_disks(iso, folder, filesystem, binary):
                        'incomplete', readonly=True, fault=fault)
         statuses = {'backup-crc': 'gpt-degraded', 'readonly': 'gpt'}
         changes = ("both-crc", "both-tables", "overlap", "outside", "mismatch", "backup-crc", "readonly")
+        variants = {}
         for batch in range(0, len(changes), 5):
             cases = changes[batch:batch + 5]
             images = []
@@ -1000,6 +1023,7 @@ def damaged_disks(iso, folder, filesystem, binary):
                 image = folder / f"{change}-{sector}.img"
                 shutil.copyfile(base, image)
                 change_gpt(image, sector, change)
+                variants[change] = image
                 images.append(image)
             originals = [digest(image, 0, image.stat().st_size) for image in images]
             for image, change in zip(images, cases):
@@ -1027,6 +1051,7 @@ def damaged_disks(iso, folder, filesystem, binary):
                             require(f"{name}1" not in guest.command("ls /sys/class/block").split(),
                                     f"published partition from damaged GPT: {change}")
             require(originals == [digest(image, 0, image.stat().st_size) for image in images], "damaged/readonly disk was modified")
+        detached_discovery(binary, sector, base, folder / f'dos-{sector}.img', variants)
         print(f"PASS damaged GPT {sector}: header/table CRC, overlap, bounds, copies, readonly", flush=True)
 
 

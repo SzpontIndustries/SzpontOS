@@ -291,6 +291,146 @@ static void discovery_scratch(void) {
     CHECK(add_partition(&second, &result, 1, 1, 2) == slots && slots[0].parent == &second);
 }
 
+static void check_identity(const block_device_t *dev, const block_device_t *expected) {
+    CHECK(dev->parent == expected->parent && dev->partition == expected->partition);
+    CHECK(dev->start_lba == expected->start_lba && dev->sector_count == expected->sector_count);
+    CHECK(dev->read_only == expected->read_only);
+    CHECK(!strcmp(dev->partuuid, expected->partuuid) && !strcmp(dev->name, expected->name));
+}
+
+typedef struct {
+    block_device_t disk, slots[4], gpt[4], mbr[4];
+    uint64_t first, end;
+    uint8_t sector[4096];
+    partition_result_t result;
+} discovery_t;
+
+static void discover(discovery_t *test, const char *path, partition_status_t status, size_t count) {
+    size_t registered = block_device_get_count(), nodes = published_count;
+    block_device_t *devices[5], before[5];
+    CHECK(registered == nodes && registered <= 5 && block_device_get_by_index(0) == &test->disk);
+    for (size_t i = 0; i < registered; ++i) {
+        devices[i] = block_device_get_by_index(i);
+        before[i] = *devices[i];
+    }
+    bool mounted = block_is_mounted(&test->disk);
+    fprintf(stderr, "discover %s: %s (lba=%llu alloc=%u)\n", path, partition_status_name(status),
+            (unsigned long long)fail_lba, fail_alloc);
+    disk_fd = open(path, O_RDONLY);
+    CHECK(disk_fd >= 0);
+    bool valid = scan_disk(&test->disk, test->sector, &test->result);
+    CHECK(!close(disk_fd));
+    fail_lba = UINT64_MAX;
+    fail_alloc = 0;
+
+    CHECK(block_device_get_count() == registered && published_count == nodes);
+    CHECK(block_is_mounted(&test->disk) == mounted);
+    for (size_t i = 0; i < registered; ++i) {
+        block_device_t *dev = devices[i];
+        CHECK(block_device_get_by_index(i) == dev && block_device_get(before[i].name) == dev);
+        CHECK(published[i].device_data == dev && !strcmp(published[i].name, before[i].name));
+        CHECK(dev->partition_table == before[i].partition_table);
+        CHECK(dev->data_begin == before[i].data_begin && dev->data_end == before[i].data_end);
+        CHECK(dev->owner == before[i].owner && dev->mounted == before[i].mounted);
+        check_identity(dev, &before[i]);
+    }
+
+    partition_result_t *result = &test->result;
+    CHECK(valid == (status == PARTITION_GPT || status == PARTITION_GPT_DEGRADED || status == PARTITION_MBR));
+    CHECK(result->status == status && result->count == count);
+    CHECK(result->parts == test->slots && result->capacity == 4);
+    bool gpt_range = status != PARTITION_MBR && count != 0;
+    uint64_t blocks = 16384 / test->disk.sector_size;
+    CHECK(result->data_begin == (gpt_range ? test->first : 2 + blocks));
+    CHECK(result->data_end == (gpt_range ? test->end : test->disk.sector_count - blocks - 1));
+    const block_device_t *expected = status == PARTITION_MBR ? test->mbr : test->gpt;
+    const block_device_t empty = {0};
+    for (size_t i = 0; i < 4; ++i)
+        check_identity(&test->slots[i], i < count ? &expected[i] : &empty);
+}
+
+static void discovery_images(int argc, char **argv) {
+    CHECK(argc >= 13 && (argc - 13) % 2 == 0);
+    const char *gpt = argv[3], *mbr = argv[4];
+    struct stat st;
+    CHECK(!stat(gpt, &st));
+    discovery_t test = {0};
+    block_device_t *disk = &test.disk;
+    disk->sector_size = strtoul(argv[2], NULL, 10);
+    CHECK(disk->sector_size == 512 || disk->sector_size == 4096);
+    disk->sector_count = st.st_size / disk->sector_size;
+    disk->max_sectors = 3;
+    disk->read_blocks = file_read;
+    disk->write_blocks = file_write;
+    strcpy(disk->name, "disk0");
+    test.first = strtoull(argv[5], NULL, 10);
+    test.end = strtoull(argv[6], NULL, 10);
+    const unsigned start[] = {1, 10, 43, 45}, length[] = {8, 32, 1, 1};
+    size_t mib = 1048576 / disk->sector_size;
+    for (unsigned i = 0; i < 6; ++i) {
+        unsigned index = i < 2 ? i : i - 2;
+        block_device_t *part = i < 2 ? &test.gpt[index] : &test.mbr[index];
+        part->parent = disk;
+        part->partition = index + 1;
+        part->start_lba = start[index] * mib;
+        part->sector_count = length[index] * mib;
+        CHECK(strlen(argv[7 + i]) < sizeof(part->partuuid));
+        strcpy(part->partuuid, argv[7 + i]);
+    }
+    block_device_init();
+    CHECK(!block_device_register(disk));
+    partition_result_init(&test.result, test.slots, 4);
+    file_descriptor_t owner = {.node = published, .flags = O_RDWR};
+    CHECK(!block_reserve(&owner));
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned repeat = 0; repeat < 2; ++repeat) discover(&test, mbr, PARTITION_MBR, 4);
+        fail_lba = 0;
+        discover(&test, mbr, PARTITION_IO_ERROR, 0);
+        discover(&test, mbr, PARTITION_MBR, 4);
+        for (unsigned repeat = 0; repeat < 2; ++repeat) discover(&test, gpt, PARTITION_GPT, 2);
+        uint64_t last = disk->sector_count - 1;
+        const uint64_t reads[] = {0, 1, 2, last - 1, last};
+        for (size_t i = 0; i < sizeof(reads) / sizeof(*reads); ++i) {
+            fail_lba = reads[i];
+            discover(&test, gpt, PARTITION_IO_ERROR, 0);
+            discover(&test, gpt, PARTITION_GPT, 2);
+        }
+        for (unsigned copy = 1; copy <= 2; ++copy) {
+            fail_alloc = allocation + copy;
+            discover(&test, gpt, PARTITION_INCOMPLETE, 0);
+            discover(&test, gpt, PARTITION_GPT, 2);
+        }
+        for (int i = 13; i < argc; i += 2) {
+            const char *change = argv[i];
+            bool partial = !strcmp(change, "overlap") || !strcmp(change, "outside");
+            test.gpt[0].read_only = !strcmp(change, "readonly");
+            partition_status_t status = test.gpt[0].read_only ? PARTITION_GPT :
+                                        !strcmp(change, "backup-crc") ? PARTITION_GPT_DEGRADED : PARTITION_REJECTED;
+            /* A bad second entry leaves only the first in private scratch. */
+            size_t count = status != PARTITION_REJECTED ? 2 : (partial ? 1 : 0);
+            discover(&test, argv[i + 1], status, count);
+            if (test.gpt[0].read_only) {
+                fail_lba = 0;
+                discover(&test, gpt, PARTITION_IO_ERROR, 0);
+                discover(&test, mbr, PARTITION_MBR, 4);
+                test.gpt[0].read_only = false;
+            }
+            discover(&test, gpt, PARTITION_GPT, 2);
+        }
+        if (pass) break;
+        /* Keep the same parent and scratch, now with live MBR children. */
+        block_release_reservation(&owner);
+        disk_fd = open(mbr, O_RDONLY);
+        CHECK(disk_fd >= 0);
+        block_scan_partitions();
+        CHECK(!close(disk_fd));
+        CHECK(disk->partition_table == PARTITION_MBR && block_device_get_count() == 5);
+        CHECK(block_claim_mount(block_device_get_by_index(1)));
+    }
+    block_release_mount(block_device_get_by_index(1));
+    for (size_t i = 1; i < 5; ++i) kfree(block_device_get_by_index(i));
+}
+
 static void reserved_geometry(block_device_t *disk, uint64_t bytes) {
     _Static_assert(sizeof(struct szpont_blk_reserved_info) == 24, "reserved info ABI");
     struct szpont_blk_reserved_info info;
@@ -1018,6 +1158,10 @@ static void format_root(uint64_t sector, uint64_t total) {
 }
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "discover")) {
+        discovery_images(argc, argv);
+        return 0;
+    }
     if (argc == 5 && !strcmp(argv[1], "installer")) {
         installer_sequence(argv[2], strtoull(argv[3], NULL, 10), strtoull(argv[4], NULL, 10));
         return 0;
