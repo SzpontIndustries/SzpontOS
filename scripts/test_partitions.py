@@ -192,9 +192,10 @@ def compile_host(folder):
     host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
         '-idirafter', root / 'kernel/include', '-I', root]
-    devfs = folder / 'devfs-regression'
-    subprocess.run(host_cc + [root / 'scripts/tests/devfs_regression.c', '-o', devfs], check=True)
-    subprocess.run([devfs], check=True, timeout=15)
+    for fs in ('devfs', 'sysfs'):
+        regression = folder / f'{fs}-regression'
+        subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', '-o', regression], check=True)
+        subprocess.run([regression], check=True, timeout=15)
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/bin/install_gpt.c', root / 'userland/bin/install_gpt_io.c',
                    fat, ext, cli,

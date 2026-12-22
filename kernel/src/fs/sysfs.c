@@ -19,6 +19,7 @@ static vfs_ops_t g_sysfs_dir_ops;
 static vfs_ops_t g_sysfs_file_ops;
 static vfs_ops_t g_sysfs_symlink_ops;
 static vfs_node_t *g_sysfs_root = NULL;
+static vfs_node_t *g_block_dir;
 
 static size_t gen_block_mounted(char *buf, size_t size, void *arg) {
     return ksnprintf(buf, size, "%d\n", block_is_mounted(arg));
@@ -167,16 +168,28 @@ static void sysfs_ops_init(void) {
     }
 }
 
-static void sysfs_add_child(vfs_node_t *parent, const char *name, vfs_node_t *child) {
-    if (!parent || !child || !name)
-        return;
-    sysfs_data_t *pdata = (sysfs_data_t *)parent->device_data;
-    if (!pdata || pdata->type != SYSFS_NODE_DIR || pdata->child_count >= SYSFS_MAX_CHILDREN)
-        return;
+static void sysfs_free_tree(vfs_node_t *node) {
+    sysfs_data_t *data = node->device_data;
+    for (size_t i = 0; i < data->child_count; i++)
+        sysfs_free_tree(data->children[i].node);
+    if (data->static_content) kfree(data->static_content);
+    /* Dynamic callback arguments belong to the device, not SysFS. */
+    kfree(data);
+    kfree(node);
+}
 
-    strncpy(pdata->children[pdata->child_count].name, name, sizeof(pdata->children[pdata->child_count].name) - 1);
-    pdata->children[pdata->child_count].node = child;
-    pdata->child_count++;
+static vfs_node_t *sysfs_attach(vfs_node_t *parent, vfs_node_t *child) {
+    if (!parent) return child;
+    sysfs_data_t *data = parent->device_data;
+    if (!data || data->type != SYSFS_NODE_DIR || data->child_count >= SYSFS_MAX_CHILDREN ||
+        strlen(child->name) >= sizeof(data->children[0].name) || sysfs_vfs_finddir(parent, child->name)) {
+        sysfs_free_tree(child);
+        return NULL;
+    }
+    sysfs_entry_t *entry = &data->children[data->child_count++];
+    strcpy(entry->name, child->name);
+    entry->node = child;
+    return child;
 }
 
 vfs_node_t *sysfs_create_dir(vfs_node_t *parent, const char *name) {
@@ -198,10 +211,7 @@ vfs_node_t *sysfs_create_dir(vfs_node_t *parent, const char *name) {
     data->type = SYSFS_NODE_DIR;
     node->device_data = data;
 
-    if (parent) {
-        sysfs_add_child(parent, name, node);
-    }
-    return node;
+    return sysfs_attach(parent, node);
 }
 
 vfs_node_t *sysfs_create_file(vfs_node_t *parent, const char *name, const char *content) {
@@ -226,10 +236,11 @@ vfs_node_t *sysfs_create_file(vfs_node_t *parent, const char *name, const char *
     node->length = data->static_len;
     node->device_data = data;
 
-    if (parent) {
-        sysfs_add_child(parent, name, node);
+    if (content && !data->static_content) {
+        sysfs_free_tree(node);
+        return NULL;
     }
-    return node;
+    return sysfs_attach(parent, node);
 }
 
 vfs_node_t *sysfs_create_dynamic_file(vfs_node_t *parent, const char *name, sysfs_read_func_t fn, void *arg) {
@@ -253,10 +264,7 @@ vfs_node_t *sysfs_create_dynamic_file(vfs_node_t *parent, const char *name, sysf
     data->arg = arg;
     node->device_data = data;
 
-    if (parent) {
-        sysfs_add_child(parent, name, node);
-    }
-    return node;
+    return sysfs_attach(parent, node);
 }
 
 vfs_node_t *sysfs_create_symlink(vfs_node_t *parent, const char *name, const char *target) {
@@ -281,10 +289,7 @@ vfs_node_t *sysfs_create_symlink(vfs_node_t *parent, const char *name, const cha
     }
     node->device_data = data;
 
-    if (parent) {
-        sysfs_add_child(parent, name, node);
-    }
-    return node;
+    return sysfs_attach(parent, node);
 }
 
 /* =========================================================================
@@ -331,6 +336,111 @@ static size_t gen_net_operstate(char *buf, size_t max_len, void *arg) {
     netif_t *nif = (netif_t *)arg;
     bool is_up = (nif->flags & NETIF_FLAG_UP) != 0;
     return ksnprintf(buf, max_len, "%s\n", is_up ? "up" : "down");
+}
+
+static bool valid_block_name(const char *name) {
+    size_t len = strnlen(name, BLOCK_DEV_NAME_LEN);
+    return len && len < BLOCK_DEV_NAME_LEN && len < sizeof(((sysfs_entry_t *)0)->name) &&
+           strcmp(name, ".") && strcmp(name, "..") && !strchr(name, '/');
+}
+
+int sysfs_prepare_block_tree(block_device_t *dev, vfs_node_t **out) {
+    if (!out) return -22;
+    *out = NULL;
+    if (!dev || !valid_block_name(dev->name) || (dev->parent && !valid_block_name(dev->parent->name)))
+        return -22; /* -EINVAL */
+
+    vfs_node_t *disk = sysfs_create_dir(NULL, dev->name);
+    if (!disk) return -12;
+    vfs_node_t *queue = sysfs_create_dir(disk, "queue");
+    if (!queue) goto fail;
+
+    /* Linux reports both size and start in 512-byte units. */
+    size_t units = dev->sector_size / 512;
+    char value[48];
+    ksnprintf(value, sizeof(value), "%lu\n", dev->sector_count * units);
+    if (!sysfs_create_file(disk, "size", value) ||
+        !sysfs_create_file(disk, "ro", dev->read_only ? "1\n" : "0\n") ||
+        !sysfs_create_dynamic_file(disk, "mounted", gen_block_mounted, dev)) goto fail;
+    if (!dev->parent && !sysfs_create_dynamic_file(disk, "partition_table", gen_partition_table, dev))
+        goto fail;
+    ksnprintf(value, sizeof(value), "%lu\n", dev->sector_size);
+    if (!sysfs_create_file(queue, "logical_block_size", value)) goto fail;
+    if (!dev->parent && dev->model[0]) {
+        ksnprintf(value, sizeof(value), "%s\n", dev->model);
+        if (!sysfs_create_file(disk, "model", value)) goto fail;
+    }
+    if (dev->parent) {
+        ksnprintf(value, sizeof(value), "%s\n", dev->parent->name);
+        if (!sysfs_create_file(disk, "parent", value)) goto fail;
+        ksnprintf(value, sizeof(value), "%u\n", dev->partition);
+        if (!sysfs_create_file(disk, "partition", value)) goto fail;
+        ksnprintf(value, sizeof(value), "%lu\n", dev->start_lba * units);
+        if (!sysfs_create_file(disk, "start", value)) goto fail;
+        if (dev->partuuid[0]) {
+            ksnprintf(value, sizeof(value), "%s\n", dev->partuuid);
+            if (!sysfs_create_file(disk, "partuuid", value)) goto fail;
+        }
+    }
+    sysfs_data_t *data = disk->device_data;
+    data->prepared_block = true;
+    *out = disk;
+    return 0;
+
+fail:
+    sysfs_free_tree(disk);
+    return -12; /* -ENOMEM */
+}
+
+void sysfs_discard_block_tree(vfs_node_t *tree) {
+    if (tree) sysfs_free_tree(tree);
+}
+
+int sysfs_publish_block_trees(vfs_node_t **trees, size_t count) {
+    if (!count) return 0;
+    if (!trees) return -22;
+    if (!g_block_dir) return -19; /* -ENODEV */
+    sysfs_data_t *dir = g_block_dir->device_data;
+    if (count > SYSFS_MAX_CHILDREN - dir->child_count) return -28; /* -ENOSPC */
+    for (size_t i = 0; i < count; i++) {
+        vfs_node_t *tree = trees[i];
+        if (!tree || tree->ops != &g_sysfs_dir_ops || !valid_block_name(tree->name)) return -22;
+        sysfs_data_t *data = tree->device_data;
+        if (!data || !data->prepared_block) return -22;
+        if (sysfs_vfs_finddir(g_block_dir, tree->name)) return -17; /* -EEXIST */
+        for (size_t j = 0; j < i; j++) {
+            if (!strcmp(trees[j]->name, tree->name)) return -17;
+        }
+    }
+
+    /* No fallible operations after preflight. Expose the batch in one step. */
+    for (size_t i = 0; i < count; i++) {
+        sysfs_entry_t *entry = &dir->children[dir->child_count + i];
+        sysfs_data_t *data = trees[i]->device_data;
+        data->prepared_block = false;
+        strcpy(entry->name, trees[i]->name);
+        entry->node = trees[i];
+        trees[i] = NULL;
+    }
+    dir->child_count += count;
+    return 0;
+}
+
+static int sysfs_populate_blocks(void) {
+    vfs_node_t *trees[SYSFS_MAX_CHILDREN];
+    size_t count = block_device_get_count();
+    if (count > SYSFS_MAX_CHILDREN) return -28;
+    size_t prepared = 0;
+    int rc = 0;
+    for (; prepared < count; prepared++) {
+        rc = sysfs_prepare_block_tree(block_device_get_by_index(prepared), &trees[prepared]);
+        if (rc) break;
+    }
+    if (!rc) rc = sysfs_publish_block_trees(trees, count);
+    if (rc) {
+        while (prepared) sysfs_discard_block_tree(trees[--prepared]);
+    }
+    return rc;
 }
 
 /* =========================================================================
@@ -467,39 +577,9 @@ vfs_node_t *sysfs_init(void) {
     sysfs_create_file(class_render128_device, "subsystem_device", "0x0000\n");
     sysfs_create_file(class_render128_device, "revision", "0x00\n");
 
-    /* Linux reports size in 512-byte units regardless of the logical sector. */
-    vfs_node_t *blocks = sysfs_create_dir(class_dir, "block");
-    for (size_t i = 0; i < block_device_get_count(); i++) {
-        block_device_t *dev = block_device_get_by_index(i);
-        vfs_node_t *disk = sysfs_create_dir(blocks, dev->name);
-        vfs_node_t *queue = sysfs_create_dir(disk, "queue");
-        char value[48];
-        ksnprintf(value, sizeof(value), "%lu\n", dev->sector_count * (dev->sector_size / 512));
-        sysfs_create_file(disk, "size", value);
-        sysfs_create_file(disk, "ro", dev->read_only ? "1\n" : "0\n");
-        sysfs_create_dynamic_file(disk, "mounted", gen_block_mounted, dev);
-        if (!dev->parent) {
-            sysfs_create_dynamic_file(disk, "partition_table", gen_partition_table, dev);
-        }
-        ksnprintf(value, sizeof(value), "%lu\n", dev->sector_size);
-        sysfs_create_file(queue, "logical_block_size", value);
-        if (!dev->parent && dev->model[0]) {
-            ksnprintf(value, sizeof(value), "%s\n", dev->model);
-            sysfs_create_file(disk, "model", value);
-        }
-        if (dev->parent) {
-            ksnprintf(value, sizeof(value), "%s\n", dev->parent->name);
-            sysfs_create_file(disk, "parent", value);
-            ksnprintf(value, sizeof(value), "%u\n", dev->partition);
-            sysfs_create_file(disk, "partition", value);
-            ksnprintf(value, sizeof(value), "%lu\n", dev->start_lba * (dev->sector_size / 512));
-            sysfs_create_file(disk, "start", value);
-            if (dev->partuuid[0]) {
-                ksnprintf(value, sizeof(value), "%s\n", dev->partuuid);
-                sysfs_create_file(disk, "partuuid", value);
-            }
-        }
-    }
+    g_block_dir = class_dir ? sysfs_create_dir(class_dir, "block") : NULL;
+    int rc = g_block_dir ? sysfs_populate_blocks() : -12;
+    if (rc) klog_warn("SysFS: cannot populate /sys/class/block (%d)", rc);
 
     /* /sys/class/net */
     vfs_node_t *net_class = sysfs_create_dir(class_dir, "net");
