@@ -617,6 +617,35 @@ def reserved_gpt(iso, folder, filesystem, *, cli=False):
         reserved_ext2(iso, image, entries)
 
 
+def prepare_blank_disk(iso, folder):
+    image = folder / 'prepare-blank.img'
+    size = 8706 * MIB
+    with image.open('wb') as disk:
+        disk.truncate(size)
+    with Guest(iso, 'prepare-blank', [image], 512) as guest:
+        check_sysfs(guest, 'sda', {'partition_table': 'unrecognized'})
+        text = guest.command('szpontinstall --prepare-disk --disk /dev/sda --confirm-erase /dev/sda',
+                             timeout=180)
+        require('ready for immediate use' in text and 'Reboot required' not in text, text)
+        with image.open('rb') as disk:
+            primary = disk.read(34 * 512)
+            disk.seek(size - 33 * 512)
+            entries = validate_gpt(primary + disk.read(), 512, size // 512,
+                                   [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
+        check_installed_gpt(guest, size, entries)
+        guest.command('mount -t ext2 -o rw /dev/sda2 /mnt')
+        require('/dev/sda2 on /mnt type ext2 (rw)' in guest.command('mount'), 'Ext2 not mounted rw')
+        guest.command('echo live-install-marker > /mnt/probe')
+        guest.command('umount /mnt')
+        check_sysfs(guest, 'sda2', {'mounted': 0})
+    with Guest(iso, 'prepare-blank-reboot', [image], 512) as guest:
+        check_installed_gpt(guest, size, entries)
+        guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
+        require('live-install-marker' in guest.command('cat /mnt/probe').splitlines(), 'marker lost on reboot')
+        guest.command('umount /mnt')
+    print('PASS prepare-blank: live GPT publication, rw Ext2 and persistent marker', flush=True)
+
+
 def prepare_disk(iso, folder, filesystem):
     image, small = folder / 'prepare.img', folder / 'small.img'
     make_disk(image, 'dos', 512, filesystem, size_mib=8706)
@@ -649,7 +678,8 @@ def prepare_disk(iso, folder, filesystem):
     with Guest(iso, 'prepare-disk', [image, small], 512) as guest:
         text = guest.command(command, timeout=180)
         require(re.search(r'GPT: writing.*FAT32: formatting.*Ext2: formatting.*disk prepared', text, re.S)
-                and 'System and boot files still need to be copied' in text, text)
+                and 'System and boot files still need to be copied' in text
+                and 'Reboot required' in text and 'ready for immediate use' not in text, text)
         check_sysfs(guest, 'sda', {'partition_table': 'stale'})
         require('stale partition table' in guest.command(command, status=1), 'repeated preparation')
     require(digest(small, 0, small.stat().st_size) == neighbor, 'preparation modified neighbor')
@@ -675,10 +705,24 @@ def installer_preflight(folder, parser, sector, total):
                              ('entropy', 'Ext2: cannot generate filesystem UUID'),
                              ('allocation', 'Ext2: out of memory'), ('gpt', None),
                              ('write-gpt', None), ('write-fat', None), ('write-ext', None),
-                             ('success', None)]:
+                             ('existing', None), ('wrong-uuid', None), ('success', None)]:
+            if case in ('wrong-uuid', 'success'):
+                for name, number, start, length in [('esp', 1, 1, 512), ('root', 2, 513, 8192)]:
+                    (folder / name / 'queue').mkdir(parents=True)
+                    attrs = {'parent': 'sda', 'partition': number, 'start': start * 2048,
+                             'size': length * 2048, 'ro': 0, 'queue/logical_block_size': sector}
+                    for key, value in attrs.items():
+                        (folder / name / key).write_text(f'{value}\n')
             result = subprocess.run([parser, 'installer', case, str(sector), str(total)], cwd=folder,
                                     stdin=disk, capture_output=True, text=True, timeout=120)
             require(result.returncode == 0, f'{case}: {result.stderr} {result.stdout}')
+            require(('ready for immediate use' in result.stdout) == (case == 'success'), result.stdout)
+            if case in ('existing', 'wrong-uuid'):
+                require('Reboot required' in result.stdout, result.stdout)
+            if case in ('wrong-uuid', 'success'):
+                for name in ('esp', 'root'):
+                    shutil.rmtree(folder / 'block' / name)
+                (folder / 'block/sda/partition_table').write_text('unrecognized\n')
             if reason:
                 require(result.stderr.strip() == f'szpontinstall: /dev/sda: {reason}' and
                         result.stdout.strip() == 'installer writes=0', result.stderr + result.stdout)
@@ -1109,6 +1153,7 @@ def main():
             reserved_gpt(iso, folder, filesystem)
             reserved_gpt(iso, folder, filesystem, cli=True)
             prepare_disk(iso, folder, filesystem)
+            prepare_blank_disk(iso, folder)
             installer_guest(iso, folder, filesystem)
         valid_disks(iso, folder, filesystem, binary)
         stale_disks(iso, folder, filesystem, binary)

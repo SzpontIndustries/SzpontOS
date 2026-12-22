@@ -771,7 +771,7 @@ static struct gpt_failure {
 static bool retry;
 static int device_fd = -1;
 static struct szpont_blk_reserved_info geometry;
-static bool reserved;
+static bool reserved, rescanned;
 static const char *cli_case;
 static unsigned writes, uuid_requests, buffers, releases, target_checks;
 static unsigned fat_buffers, fat_releases, fail_write_stage;
@@ -833,7 +833,8 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     cli_case = scenario;
     geometry = (struct szpont_blk_reserved_info){sector, total, total * sector};
     bool gpt = !strcmp(scenario, "gpt");
-    bool success = !strcmp(scenario, "success");
+    bool success = !strcmp(scenario, "success") || !strcmp(scenario, "wrong-uuid") ||
+                   !strcmp(scenario, "existing");
     bool ext_prepare = !gpt && strcmp(scenario, "fat-allocation") != 0;
     if (!strcmp(scenario, "write-gpt")) fail_write_stage = 1;
     if (!strcmp(scenario, "write-fat")) fail_write_stage = 2;
@@ -841,6 +842,7 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     char *args[] = {"szpontinstall", gpt ? "--write-gpt" : "--prepare-disk",
                     "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
     CHECK(installer_main(6, args) == !(gpt || success));
+    CHECK(rescanned == success);
     CHECK(reserved && fat_buffers == !gpt && fat_releases == ext_prepare);
     CHECK(uuid_requests == ext_prepare && releases == (success || fail_write_stage));
     CHECK(buffers == (ext_prepare && strcmp(scenario, "entropy") != 0));
@@ -896,6 +898,28 @@ int test_ioctl(int fd, unsigned long request, ...) {
     if (cli_case && request == SZPONT_BLK_RESERVE) {
         CHECK(fd == device_fd && !reserved);
         reserved = true;
+        return 0;
+    }
+    if (cli_case && request == SZPONT_BLK_RESCAN_RESERVED) {
+        CHECK(fd == device_fd && reserved && !rescanned && target_checks == 3);
+        rescanned = true;
+        if (!strcmp(cli_case, "existing")) {
+            errno = EEXIST;
+            return -1;
+        }
+        /* Publish the staged SysFS fixture using GUIDs from the actual disk. */
+        for (int i = 0; i < 2; i++) {
+            uint8_t guid[16];
+            char uuid[37];
+            CHECK(pread(fd, guid, 16, 2 * geometry.logical_sector_size + 128 * i + 16) == 16);
+            if (i == 1 && !strcmp(cli_case, "wrong-uuid")) guid[0] ^= 1;
+            format_guid(uuid, guid);
+            FILE *attr = fopen(i ? "root/partuuid" : "esp/partuuid", "w");
+            CHECK(attr && fprintf(attr, "%s\n", uuid) > 0 && !fclose(attr));
+        }
+        CHECK(!rename("esp", "block/esp") && !rename("root", "block/root"));
+        FILE *table = fopen("block/sda/partition_table", "w");
+        CHECK(table && fprintf(table, "gpt\n") > 0 && !fclose(table));
         return 0;
     }
     CHECK(fd == device_fd && request == SZPONT_BLK_GET_RESERVED_INFO);

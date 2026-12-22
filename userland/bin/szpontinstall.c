@@ -346,7 +346,46 @@ static const char *ext2_error(ext2_result_t result) {
     return "Ext2: unknown error";
 }
 
-static const char *write_reserved(int fd, const device_t *before, bool prepare) {
+static bool published_layout(const device_t *list, int count, const char *name,
+                             layout_t plan, const uint8_t *metadata) {
+    const uint64_t scale = plan.sector / 512;
+    const uint64_t bounds[] = {plan.esp_start, plan.root_start, plan.root_end};
+    bool seen[2] = {false, false};
+    for (int i = 0; i < count; i++) {
+        const device_t *p = &list[i];
+        if (!p->disk || strcmp(p->disk->name, name)) continue;
+        if (strcmp(p->disk->table, "gpt") || p->disk->size != plan.total * scale ||
+            p->disk->sector != plan.sector || p->sector != plan.sector ||
+            strcmp(p->mode, "rw") || p->partition < 1 || p->partition > 2) return false;
+        unsigned index = p->partition - 1;
+        if (seen[index] || p->start != bounds[index] * scale ||
+            p->size != (bounds[index + 1] - bounds[index]) * scale) return false;
+
+        /* Unique GUID at byte 16 of each primary GPT entry, in EFI byte order. */
+        const uint8_t *g = metadata + 2 * plan.sector + 128 * index + 16;
+        char uuid[37];
+        snprintf(uuid, sizeof(uuid), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+        if (strcmp(uuid, p->partuuid)) return false;
+        seen[index] = true;
+    }
+    return seen[0] && seen[1];
+}
+
+/* A publication failure does not undo verified on-disk preparation. */
+static const char *rescan_reserved(int fd, const char *name, layout_t plan, const uint8_t *metadata) {
+    if (ioctl(fd, SZPONT_BLK_RESCAN_RESERVED, NULL) != 0)
+        return errno == EEXIST ? "Existing partition nodes cannot be replaced live."
+                               : "Live partition rescan failed.";
+    device_t *list;
+    int count = enumerate(&list);
+    if (count < 0) return "Cannot rediscover partitions in SysFS.";
+    bool matches = published_layout(list, count, name, plan, metadata);
+    free(list);
+    return matches ? NULL : "Published partitions do not match the verified GPT plan.";
+}
+
+static const char *write_reserved(int fd, const device_t *before, bool prepare, const char **reboot) {
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0)
         return "cannot reserve whole disk for exclusive writing";
 
@@ -394,6 +433,8 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare) 
     if (error)
         fprintf(stderr, "szpontinstall: /dev/%s: GPT written; filesystems may be partially modified. "
                         "No rollback. Reboot to rescan.\n", before->name);
+    else
+        *reboot = rescan_reserved(fd, before->name, plan, metadata);
 cleanup:
     install_ext2_release(root);
     install_fat32_release(esp);
@@ -409,12 +450,13 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
         }
     }
     layout_t p;
+    const char *reboot = NULL;
     const char *error = d ? plan_layout(d, &p) : "disk not found";
     if (!error && mode != PLAN) {
         int fd = open(disk, O_RDWR);
         if (fd < 0) error = "cannot open disk for reading and writing";
         else {
-            error = write_reserved(fd, d, mode == PREPARE_DISK);
+            error = write_reserved(fd, d, mode == PREPARE_DISK, &reboot);
             if (close(fd) < 0 && !error)
                 error = mode == PREPARE_DISK ? "close failed after formatting; disk modified, reboot to rescan"
                                              : "close failed after verified GPT write; reboot to rescan";
@@ -428,7 +470,9 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
         return 1;
     }
     if (mode == PREPARE_DISK) {
-        printf("%s: disk prepared (GPT, FAT32 and Ext2 verified). Reboot to rescan partitions.\n", disk);
+        printf("%s: disk prepared (GPT, FAT32 and Ext2 verified).\n", disk);
+        if (reboot) printf("%s Reboot required before using the new partitions.\n", reboot);
+        else puts("Both partitions are ready for immediate use.");
         puts("System and boot files still need to be copied. The disk is not bootable yet.");
         return 0;
     }
@@ -466,7 +510,8 @@ static void usage(FILE *stream) {
                     "data may be lost. Writes only protective MBR and both GPT copies, no filesystems.\n"
                     "--prepare-disk (root): both paths must match exactly. Replaces GPT and formats\n"
                     "FAT32 and Ext2, destroying data. Does not copy system or boot files.\n"
-                    "Partial writes cannot be rolled back. Reboot to rescan after writing.\n"
+                    "Partial writes cannot be rolled back. Reboot after --write-gpt or if live\n"
+                    "rescan cannot verify both new partitions (including existing partition nodes).\n"
                     "Even damaged partition attributes exclude a disk. Orphans appear only in the full list.\n"
                     "unknown = missing, unreadable or invalid field; model and PARTUUID are optional.\n"
                     "Sizes and starts use 512-byte units, displayed in IEC units. Read errors go to stderr.\n"
