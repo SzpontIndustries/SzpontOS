@@ -111,6 +111,7 @@ bool sched_block_on_waitq_timeout(volatile bool *woken, uint64_t ms, bool timed)
 }
 
 static int disk_fd;
+static bool fail_after_sector;
 static bool delay_write, write_entered, release_write;
 static int file_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
     if (lba <= fail_lba && fail_lba - lba < count) return -5;
@@ -126,6 +127,12 @@ static int file_write(block_device_t *dev, uint64_t lba, uint32_t count, const v
     }
     CHECK(!pthread_mutex_unlock(&gate));
     size_t length = count * dev->sector_size;
+    if (fail_after_sector) {
+        CHECK(count > 1 && block_partition_status(dev) == PARTITION_STALE);
+        CHECK(pwrite(disk_fd, buf, dev->sector_size, lba * dev->sector_size) == (ssize_t)dev->sector_size);
+        fail_after_sector = false;
+        return -EIO;
+    }
     return pwrite(disk_fd, buf, length, lba * dev->sector_size) == (ssize_t)length ? 0 : -5;
 }
 static int file_flush(block_device_t *dev) {
@@ -218,9 +225,9 @@ static void reservation_race(block_device_t *disk, bool mount_first) {
 static void stale_layout(block_device_t *disk, block_device_t *part, const char *target) {
     file_descriptor_t owner = {.node = published, .flags = O_RDWR};
     size_t sector = disk->sector_size;
-    uint8_t buf[4097];
+    uint8_t buf[2 * 4096];
     uint64_t lba = 0;
-    if (!strcmp(target, "primary")) lba = 1;
+    if (!strcmp(target, "primary") || !strcmp(target, "driver-error")) lba = 1;
     else if (!strcmp(target, "entries")) lba = 2;
     else if (!strcmp(target, "backup-entries")) lba = disk->sector_count - 2;
     else if (!strcmp(target, "backup")) lba = disk->sector_count - 1;
@@ -234,7 +241,12 @@ static void stale_layout(block_device_t *disk, block_device_t *part, const char 
     CHECK(block_partition_status(disk) == PARTITION_GPT);
     /* Rewrite identical bytes to preserve the fixture. Even a short write
      * before a failed read-modify-write must invalidate the boot snapshot. */
-    if (!strcmp(target, "partial")) {
+    if (!strcmp(target, "driver-error")) {
+        CHECK(!block_read(disk, lba + 1, 1, buf + sector));
+        fail_after_sector = true;
+        CHECK(block_write(disk, lba, 2, buf) == -EIO);
+        CHECK(!fail_after_sector);
+    } else if (!strcmp(target, "partial")) {
         CHECK(!block_reserve(&owner));
         fail_lba = 1;
         CHECK(block_file_write(&owner, 0, sector + 1, buf) == (ssize_t)sector);
@@ -245,11 +257,6 @@ static void stale_layout(block_device_t *disk, block_device_t *part, const char 
     } else {
         CHECK(!block_write(disk, lba, 1, buf));
     }
-    CHECK(block_partition_status(disk) == PARTITION_STALE);
-    CHECK(!block_claim_mount(part));
-    CHECK(block_write(part, 0, 1, buf) == -EROFS);
-    CHECK(block_write_bytes(part, 0, 1, buf) == -EROFS);
-    CHECK(!block_read(part, 0, 1, buf));
 }
 
 static void reserved_geometry(block_device_t *disk, uint64_t bytes) {
@@ -288,6 +295,45 @@ static void reserved_geometry(block_device_t *disk, uint64_t bytes) {
 static int fixture_entropy(void *buf, size_t n) {
     for (size_t i = 0; i < n; i++) ((uint8_t *)buf)[i] = (uint8_t)i;
     return 0;
+}
+
+static void replace_with_gpt(block_device_t *disk) {
+    layout_t p;
+    uint8_t buf[INSTALL_GPT_MAX];
+    CHECK(!install_layout(disk->sector_size, disk->sector_count, &p));
+    size_t primary = p.usable_start * p.sector;
+    size_t backup = (p.total - p.usable_end) * p.sector;
+    CHECK(primary + backup <= sizeof(buf));
+    CHECK(!install_gpt(p, buf, primary + backup, fixture_entropy));
+
+    partition_status_t before = block_partition_status(disk);
+    CHECK(before == PARTITION_UNRECOGNIZED || before == PARTITION_MBR);
+    CHECK(!block_write(disk, p.usable_end - 1, 1, original));
+    CHECK(block_partition_status(disk) == before);
+    /* The installer's first backup-table command already invalidates the map. */
+    CHECK(!block_write(disk, p.usable_end, 1, buf + primary));
+    CHECK(block_partition_status(disk) == PARTITION_STALE);
+    CHECK(!block_write(disk, p.usable_end + 1, p.total - p.usable_end - 1, buf + primary + p.sector));
+    CHECK(!block_write(disk, 0, p.usable_start, buf));
+}
+
+static void check_stale_map(block_device_t *disk, block_device_t **snapshot, size_t count) {
+    uint8_t buf[4096];
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        if (pass) block_scan_partitions();
+        CHECK(block_partition_status(disk) == PARTITION_STALE);
+        CHECK(block_device_get_count() == count && published_count == count);
+        for (size_t i = 0; i < count; ++i) {
+            block_device_t *dev = snapshot[i];
+            CHECK(block_device_get_by_index(i) == dev && published[i].device_data == dev);
+            CHECK(block_device_get(published[i].name) == dev);
+            if (dev == disk) continue;
+            CHECK(dev->parent == disk && !block_claim_mount(dev));
+            CHECK(!block_read(dev, 0, 1, buf));
+            CHECK(block_write(dev, 0, 1, buf) == -EROFS);
+            CHECK(block_write_bytes(dev, 0, 1, buf) == -EROFS);
+        }
+    }
 }
 
 static int entropy_failure(void *buf, size_t n) {
@@ -1037,8 +1083,17 @@ int main(int argc, char **argv) {
             reservation_race(&disk, true);
             reservation_race(&disk, false);
             CHECK(!strcmp(partition_status_name(block_partition_status(&disk)), argv[6]));
-            if (!strncmp(argv[7], "stale:", 6)) stale_layout(&disk, part, argv[7] + 6);
         }
+    }
+    if (!strncmp(argv[7], "stale:", 6)) {
+        block_device_t *snapshot[BLOCK_MAX_DEVICES];
+        for (size_t i = 0; i <= expected; ++i) snapshot[i] = block_device_get_by_index(i);
+        if (!strcmp(argv[7], "stale:replace")) replace_with_gpt(&disk);
+        else {
+            CHECK(expected == 2);
+            stale_layout(&disk, snapshot[1], argv[7] + 6);
+        }
+        check_stale_map(&disk, snapshot, expected + 1);
     }
     for (size_t i = 1; i < block_device_get_count(); ++i) kfree(block_device_get_by_index(i));
     CHECK(!fclose(image));

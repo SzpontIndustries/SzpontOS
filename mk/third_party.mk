@@ -1155,8 +1155,9 @@ libXxf86vm: $(ROOTFS_DIR)/usr/lib/libXxf86vm.so
 $(BUILD_DIR)/third_party/libXt:
 	@mkdir -p $@
 
+HOSTCC ?= cc
 $(BUILD_DIR)/third_party/libXt/makestrs: third_party/libXt/util/makestrs.c | $(BUILD_DIR)/third_party/libXt
-	@clang $< -o $@
+	@$(HOSTCC) $< -o $@
 
 $(BUILD_DIR)/third_party/libXt/StringDefs.c: $(BUILD_DIR)/third_party/libXt/makestrs third_party/libXt/util/string.list | $(BUILD_DIR)/third_party/libXt
 	@mkdir -p $(BUILD_DIR)/third_party/libXt/include/X11 $(SYSROOT_DIR)/usr/include/X11

@@ -115,6 +115,10 @@ check-kernel: check-host iso-cli
 check-vmm-smp:
 	@python3 scripts/test_vmm_smp.py
 
+.PHONY: check-partitions-host
+check-partitions-host:
+	@python3 scripts/test_partitions.py --host-only
+
 check-partitions: iso-cli
 	@python3 scripts/test_partitions.py $(BUILD_DIR)/cli/$(OS_NAME).iso
 

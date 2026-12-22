@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check partition isolation, identifiers and damaged GPTs on disposable AHCI disks."""
+"""Check partition isolation, identifiers and damaged GPTs on disposable disk images."""
 import argparse
 import hashlib
 import json
@@ -202,9 +202,10 @@ def host_check(binary, iso, name, image, sector, count, partuuid, status, readon
     result = subprocess.run([binary, image, str(sector), str(count), partuuid, "readonly" if readonly else "rw",
                              status, fault],
                             text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
-    log = iso.parent / f"partitions-host-{name}.log"
-    log.write_text(result.stdout)
-    require(result.returncode == 0 and "PARTITION_HOST_PASS" in result.stdout, f"host regression: see {log}\n{result.stdout}")
+    if iso is not None:
+        (iso.parent / f"partitions-host-{name}.log").write_text(result.stdout)
+    require(result.returncode == 0 and "PARTITION_HOST_PASS" in result.stdout,
+            f"host regression {name} (exit {result.returncode}):\n{result.stdout}")
 
 
 def check_plan(text, sector, total):
@@ -899,6 +900,32 @@ def installer_guest(iso, folder, filesystem):
     print('PASS installer: AHCI hierarchy, models, filter, arguments and whole-image SHA256', flush=True)
 
 
+def stale_disks(iso, folder, filesystem, binary):
+    size = 8706 * MIB
+    for sector in (512, 4096):
+        for status, count in [('unrecognized', 0), ('mbr', 4)]:
+            name = f'stale-{status}-{sector}'
+            image = folder / f'{name}.img'
+            if count:
+                partuuid, _ = make_disk(image, 'dos', sector, filesystem, size_mib=size // MIB)
+            else:
+                with image.open('xb') as disk:
+                    disk.truncate(size)
+                partuuid = ''
+            host_check(binary, iso, name, image, sector, count, partuuid, status, fault='stale:replace')
+            # Only a fresh registry should discover the replacement partitions.
+            with image.open('rb') as disk:
+                primary = disk.read(2 * sector + 16384)
+                disk.seek(size - sector - 16384)
+                raw = primary + disk.read()
+            mib = MIB // sector
+            entries = validate_gpt(raw, sector, size // sector, [(mib, 513 * mib), (513 * mib, 8705 * mib)])
+            host_check(binary, iso, name + '-reboot', image, sector, 2, entries[1][2], 'gpt',
+                       readonly=True, fault=f'installer:{entries[0][2]}')
+            image.unlink()
+        print(f'PASS stale maps {sector}: empty and MBR disks, boot-only GPT discovery', flush=True)
+
+
 def valid_disks(iso, folder, filesystem, binary):
     for scheme in ("gpt", "dos"):
         for sector in (512, 4096):
@@ -908,7 +935,8 @@ def valid_disks(iso, folder, filesystem, binary):
             neighbor = digest(image, 10 * MIB, 32 * MIB)
             metadata = (digest(image, 0, MIB), digest(image, 46 * MIB, 2 * MIB))
             count = 4 if scheme == "dos" else 2
-            if sector == 512:
+            run_guest = iso is not None and sector == 512  # QEMU AHCI rejects 4Kn.
+            if run_guest:
                 with Guest(iso, name, [image], sector, cpus=1) as guest:
                     for number in range(1, count + 1):
                         require(str(number) in guest.command(f"cat /sys/class/block/sda{number}/partition").splitlines(), "partition number")
@@ -918,7 +946,7 @@ def valid_disks(iso, folder, filesystem, binary):
             status = 'mbr' if scheme == 'dos' else 'gpt'
             host_check(binary, iso, name, image, sector, count, partuuid, status)
             if scheme == 'gpt':
-                for target in ('pmbr', 'primary', 'entries', 'backup-entries', 'backup', 'partial'):
+                for target in ('pmbr', 'primary', 'entries', 'backup-entries', 'backup', 'partial', 'driver-error'):
                     host_check(binary, iso, f'{name}-{target}', image, sector, count, partuuid,
                                status, fault='stale:' + target)
             require(digest(image, 10 * MIB, 32 * MIB) == neighbor, "adjacent partition changed")
@@ -935,7 +963,7 @@ def valid_disks(iso, folder, filesystem, binary):
             host_check(binary, iso, f'spare-{name}', spare, sector, 0, '', 'unrecognized')
             if scheme == "gpt":
                 change_gpt(image, sector, "primary-crc" if sector == 512 else "primary-table")
-            if sector == 512:
+            if run_guest:
                 with Guest(iso, f"{name}-reordered", [spare, image], sector) as guest:
                     listing = guest.command('szpontinstall --list')
                     require('partition_table=unrecognized ' in listing, listing)
@@ -947,7 +975,7 @@ def valid_disks(iso, folder, filesystem, binary):
                 host_check(binary, iso, f"{name}-backup", image, sector, count, partuuid,
                            'gpt-degraded' if scheme == 'gpt' else 'mbr')
             print(f"PASS {name}: endpoints, bounds, mounted aliases, neighbor SHA256, mount/write race"
-                  + (", identifiers, disk order (QEMU 1/4 CPU)" if sector == 512 else " (host; QEMU AHCI requires 512 B)"), flush=True)
+                  + (", identifiers, disk order (QEMU 1/4 CPU)" if run_guest else " (host)"), flush=True)
 
 
 def damaged_disks(iso, folder, filesystem, binary):
@@ -977,7 +1005,7 @@ def damaged_disks(iso, folder, filesystem, binary):
             for image, change in zip(images, cases):
                 host_check(binary, iso, f"{change}-{sector}", image, sector,
                            2 if change in statuses else 0, partuuid, statuses.get(change, 'rejected'), readonly=True)
-            if sector == 512:
+            if iso is not None and sector == 512:
                 with Guest(iso, f"damaged-{sector}-{batch}", images, sector) as guest:
                     listing = guest.command('szpontinstall --list')
                     require(re.findall(r'partition_table=(\S+)', listing) ==
@@ -1016,27 +1044,32 @@ def ambiguous_disks(iso, folder, filesystem):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("iso", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("iso", type=Path, nargs="?", help="CLI ISO for the full suite")
+    mode.add_argument("--host-only", action="store_true", help="run fast partition parser checks without QEMU")
     args = parser.parse_args()
     try:
-        check_tools("partitions")
+        check_tools("partitions-host" if args.host_only else "partitions")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
-    iso = args.iso.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="partitions-", dir=iso.parent) as tmp:
+    iso = None if args.host_only else args.iso.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="partitions-", dir=iso.parent if iso else None) as tmp:
         folder = Path(tmp)
         filesystem = folder / "filesystem.img"
         make_ext2_image(filesystem, 32, 4096, label="PartitionTest")
         binary = compile_host(folder)
-        generated_ext2(binary, folder)
-        installer_host(folder, binary, iso)
-        reserved_gpt(iso, folder, filesystem)
-        reserved_gpt(iso, folder, filesystem, cli=True)
-        prepare_disk(iso, folder, filesystem)
-        installer_guest(iso, folder, filesystem)
+        if iso is not None:
+            generated_ext2(binary, folder)
+            installer_host(folder, binary, iso)
+            reserved_gpt(iso, folder, filesystem)
+            reserved_gpt(iso, folder, filesystem, cli=True)
+            prepare_disk(iso, folder, filesystem)
+            installer_guest(iso, folder, filesystem)
         valid_disks(iso, folder, filesystem, binary)
+        stale_disks(iso, folder, filesystem, binary)
         damaged_disks(iso, folder, filesystem, binary)
-        ambiguous_disks(iso, folder, filesystem)
+        if iso is not None:
+            ambiguous_disks(iso, folder, filesystem)
 
 
 if __name__ == "__main__":

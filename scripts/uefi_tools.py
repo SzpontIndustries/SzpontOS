@@ -13,14 +13,17 @@ IMAGE = {
     "mkfs.fat": "dosfstools", "fsck.fat": "dosfstools",
     "mke2fs": "e2fsprogs", "e2fsck": "e2fsprogs",
 }
+EXT2 = {"mke2fs": "e2fsprogs", "e2fsck": "e2fsprogs", "debugfs": "e2fsprogs"}
 GUEST = {
     "git": "git", "qemu-system-x86_64": "qemu-system-x86 / qemu-system-x86_64",
-    "mke2fs": "e2fsprogs", "e2fsck": "e2fsprogs", "debugfs": "e2fsprogs", "dumpe2fs": "e2fsprogs",
+    **EXT2, "dumpe2fs": "e2fsprogs",
 }
-PARTITIONS = {**GUEST, "sfdisk": "util-linux (Debian/Ubuntu: fdisk)",
+PARTITIONS_HOST = {**EXT2, "sfdisk": "util-linux (Debian/Ubuntu: fdisk)"}
+PARTITIONS = {**GUEST, **PARTITIONS_HOST,
               "fsck.fat": "dosfstools", "mdir": "mtools", "mcopy": "mtools"}
 UEFI = {**IMAGE, **GUEST, "mtype": "mtools"}
-PROFILES = {"image": IMAGE, "partitions": PARTITIONS, "uefi": UEFI, "all": {**UEFI, **PARTITIONS}}
+PROFILES = {"image": IMAGE, "partitions-host": PARTITIONS_HOST, "partitions": PARTITIONS,
+            "uefi": UEFI, "all": {**UEFI, **PARTITIONS}}
 
 # Search standard locations only for hints. Never silently change the caller's PATH.
 STANDARD_PATH = os.pathsep.join(str(Path(directory).with_name(name))

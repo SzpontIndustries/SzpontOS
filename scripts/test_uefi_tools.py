@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import make_ext2_disk
 import uefi_tools
 
 
@@ -76,12 +77,29 @@ class ToolTests(unittest.TestCase):
         os.environ["PATH"] += os.pathsep + str(self.sbin)
         self.check("partitions")
 
+    def test_ext2_tool_lookup(self):
+        for name in ("mke2fs", "debugfs", "e2fsck"):
+            (self.sbin / name).touch(mode=0o755)
+            self.assertEqual(make_ext2_disk.tool(name), str(self.bin / name))
+            (self.bin / name).unlink()
+            self.assertEqual(make_ext2_disk.tool(name), str(self.sbin / name))
+        self.assertEqual(os.environ["PATH"], str(self.bin))
+
     def test_image_only(self):
         os.environ["OVMF_CODE"] = "invalid"
         for name in ("qemu-system-x86_64", "mtype", "debugfs", "git", "sfdisk", "cc"):
             (self.bin / name).unlink()
         self.check("image")
         self.assertIn("mtype", self.check("uefi", 1))
+
+    def test_partitions_host(self):
+        for name in ("qemu-system-x86_64", "git", "fsck.fat", "mdir", "mcopy", "dumpe2fs"):
+            (self.bin / name).unlink()
+        self.check("partitions-host")
+        self.assertIn("qemu-system-x86_64", self.check("partitions", 1))
+        for name in ("cc", "sfdisk", "mke2fs", "debugfs", "e2fsck"):
+            (self.bin / name).unlink()
+            self.assertIn(name, self.check("partitions-host", 1))
 
     def test_partition_only(self):
         for name in ("mtype", "sgdisk", "mkfs.fat", "readelf"):
