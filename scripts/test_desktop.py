@@ -367,7 +367,8 @@ def fixture_iso(directory, size, force_software):
         startx.chmod(0o755)
         archive = staging / "boot/initramfs.tar"
         archive.unlink()
-        subprocess.run(["python3", str(ROOT / "scripts/make_initramfs.py"), str(rootfs), str(archive)],
+        subprocess.run(["python3", str(ROOT / "scripts/make_initramfs.py"), str(rootfs), str(archive),
+                        "--kernel", staging / "boot/szpontos-kernel", "--efi", staging / "EFI/BOOT/BOOTX64.EFI"],
                        check=True, stdout=subprocess.DEVNULL)
     image = directory / "test.iso"
     subprocess.run(["xorriso", "-as", "mkisofs", "-b", "boot/limine/limine-bios-cd.bin",

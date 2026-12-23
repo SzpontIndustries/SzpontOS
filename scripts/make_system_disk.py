@@ -2,10 +2,8 @@
 """Build and verify a new GPT/UEFI system image without mounts or root privileges."""
 import argparse
 import errno
-import io
 import os
-from pathlib import Path, PurePosixPath
-import re
+from pathlib import Path
 import shutil
 import stat
 import struct
@@ -15,7 +13,7 @@ import tempfile
 import uuid
 import zlib
 
-from make_initramfs import fix_ownership
+from rescue_archive import add_text, elf_dependencies, fix_ownership, rescue_archive
 from uefi_tools import check_tools
 from verify_rootfs import target_path, verify_rootfs
 
@@ -56,21 +54,8 @@ def validate_tree(root):
             header = file.read(20)
         if header[:4] != b"\x7fELF":
             continue
-        if len(header) != 20 or header[4:6] != b"\x02\x01" or header[18:20] != b"\x3e\0":
-            raise RuntimeError(f"Expected a little-endian x86_64 ELF: {rel}")
-        dynamic = run("readelf", "-dW", path, stdout=subprocess.PIPE, text=True).stdout
-        for needed in re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic):
-            if "/" in needed or not any(target_path(root, f"{lib}/{needed}").is_file() for lib in ("lib", "usr/lib")):
-                raise RuntimeError(f"/{rel}: missing DT_NEEDED library {needed} in /lib or /usr/lib")
+        elf_dependencies(root, rel, path)
     return entries
-
-
-def add_text(archive, name, text, mode=0o644):
-    data = text.encode()
-    info = tarfile.TarInfo(name)
-    info.size, info.mode = len(data), mode
-    info.uname = info.gname = "root"
-    archive.addfile(info, io.BytesIO(data))
 
 
 def system_archive(root, output, fstab, home=False):
@@ -117,54 +102,6 @@ def ext2_image(path, archive, size_mib, label, fsuuid):
             struct.unpack_from("<III", sb, 92) != (0, 2, 3) or blocks * BLOCK != size_mib * MIB):
         raise RuntimeError(f"Unsupported Ext2 geometry/features: {path.name}")
     run("e2fsck", "-fn", path)
-
-
-def rescue_archive(root, output):
-    bins = ("init", "sh", "cat", "chmod", "df", "hostname", "ls", "mkdir", "mount", "umount", "poweroff", "reboot", "sync", "uname")
-    # Dependencies are selected recursively, including library symlink targets.
-    files = {f"bin/{name}" for name in bins}
-    files.update(f"etc/{name}" for name in ("profile", "shrc", "passwd", "group", "rc.shutdown"))
-    for path in ("lib/libc.so", "lib/libm.so"):
-        files.add(path)
-    pending = list(files)
-    while pending:
-        name = pending.pop()
-        path = root / name
-        if path.is_symlink():
-            resolved = target_path(root, name).relative_to(root).as_posix()
-            if resolved not in files:
-                files.add(resolved)
-                pending.append(resolved)
-        elif path.is_file():
-            with path.open("rb") as file:
-                if file.read(4) != b"\x7fELF":
-                    continue
-            dynamic = run("readelf", "-dW", path, stdout=subprocess.PIPE, text=True).stdout
-            for lib in re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic):
-                dependency = next((f"{base}/{lib}" for base in ("lib", "usr/lib") if target_path(root, f"{base}/{lib}").is_file()), None)
-                if dependency is None:
-                    raise RuntimeError(f"Rescue /{name}: missing {lib}")
-                if dependency not in files:
-                    files.add(dependency)
-                    pending.append(dependency)
-        else:
-            raise RuntimeError(f"Missing rescue file: /{name}")
-    directories = {"bin", "dev", "etc", "etc/rc.d", "home", "home/szpont", "lib", "mnt", "newroot", "proc", "run", "sys", "tmp", "usr", "usr/bin", "usr/tbin", "var", "var/run", "var/log", "root"}
-    for name in files:
-        directories.update(str(p) for p in PurePosixPath(name).parents if str(p) != ".")
-    with tarfile.open(output, "w", format=tarfile.USTAR_FORMAT) as archive:
-        for name in sorted(directories):
-            info = tarfile.TarInfo(name)
-            info.type, info.mode = tarfile.DIRTYPE, 0o755
-            archive.addfile(fix_ownership(info))
-        for name in sorted(files):
-            archive.add(root / name, arcname=name, recursive=False, filter=fix_ownership)
-        add_text(archive, "etc/rc", '#!/bin/sh\necho "SzpontOS UEFI rescue: system partition is available under /dev; mount it at /mnt."\n', 0o755)
-        add_text(archive, "etc/rc.conf", 'x11_enable="NO"\n')
-        # The current console also receives COM1. Use one session until the
-        # independent-terminal work lands, avoiding competing serial readers.
-        add_text(archive, "etc/ttys", 'console "/bin/sh" xterm-256color on secure\n')
-        add_text(archive, "etc/fstab", "# Rescue starts with all disk filesystems unmounted.\n")
 
 
 def sparse_copy(source, destination, offset):

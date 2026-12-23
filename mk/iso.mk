@@ -18,7 +18,10 @@ limine-bin/limine-bios.sys:
 limine-bin/limine: limine-bin/limine-bios.sys $(wildcard limine-bin/limine.c)
 	@$(MAKE) -C limine-bin limine CC=cc
 
-limine: limine-bin/limine-bios.sys limine-bin/limine
+limine-bin/BOOTX64.EFI: | limine-bin/limine-bios.sys
+	@test -s $@ || { echo "Missing Limine UEFI loader: $@" >&2; exit 1; }
+
+limine: limine-bin/limine-bios.sys limine-bin/limine limine-bin/BOOTX64.EFI
 
 # ==============================================================================
 # Build initramfs archive
@@ -32,6 +35,10 @@ limine: limine-bin/limine-bios.sys limine-bin/limine
 # ==============================================================================
 SKELETON_FILES := $(shell find $(ROOTFS_SKELETON_DIR) -type f 2>/dev/null)
 ARTWORK_FILES := $(wildcard $(ROOT_DIR)/artwork/*)
+$(BUILD_DIR)/initramfs.tar: $(KERNEL_ELF) limine-bin/BOOTX64.EFI mk/iso.mk \
+                           scripts/verify_rootfs.py scripts/make_initramfs.py scripts/rescue_archive.py
+PACK_INITRAMFS = python3 scripts/make_initramfs.py "$(ROOTFS_DIR)" "$@" \
+                 --kernel "$(KERNEL_ELF)" --efi limine-bin/BOOTX64.EFI
 ifeq ($(PROFILE),cli)
 CLI_BINS := cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname
 CLI_TESTS := blockcheck compattest corecheck epolltest eventfdtest eventpollcheck ext2writecheck homecheck inotifytest kqueuetest processcheck ptytest sharedcheck shmtest signalfdtest sysfstest threadtest timerfdtest tmpfstest unixtest
@@ -45,9 +52,9 @@ cli-rootfs:
 	@awk '$$1 != "console"' $(ROOTFS_SKELETON_DIR)/etc/ttys > $(ROOTFS_DIR)/etc/ttys
 
 $(BUILD_DIR)/initramfs.tar: cli-rootfs
-	@python3 scripts/make_initramfs.py $(ROOTFS_DIR) $@ --cli $(CLI_TESTS)
+	@$(PACK_INITRAMFS) --cli $(CLI_TESTS)
 else
-$(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAMP) $(KERNEL_ELF) $(SKELETON_FILES) $(ARTWORK_FILES) $(ROOT_DIR)/mk/iso.mk $(ROOT_DIR)/scripts/verify_rootfs.py $(ROOT_DIR)/scripts/make_initramfs.py | build $(ROOTFS_DIR)
+$(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAMP) $(SKELETON_FILES) $(ARTWORK_FILES) | build $(ROOTFS_DIR)
 	@mkdir -p $(BUILD_DIR)
 	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/sbin $(ROOTFS_DIR)/lib \
 		$(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/usr/sbin $(ROOTFS_DIR)/usr/lib $(ROOTFS_DIR)/usr/tbin \
@@ -93,7 +100,7 @@ $(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAM
 	@if [ -f artwork/szpont-detected.jpg ]; then cp artwork/szpont-detected.jpg $(ROOTFS_DIR)/usr/share/artwork/szpont-detected.png 2>/dev/null || true; fi
 	@rm -f $(ROOTFS_DIR)/lib/*.a $(ROOTFS_DIR)/usr/lib/*.a
 	@./scripts/verify_rootfs.py $(ROOTFS_DIR) $(notdir $(USER_TEST_PROGS))
-	@./scripts/make_initramfs.py $(ROOTFS_DIR) $(BUILD_DIR)/initramfs.tar
+	@$(PACK_INITRAMFS)
 endif
 
 initramfs: $(BUILD_DIR)/initramfs.tar
@@ -117,7 +124,7 @@ disk: $(DISK_IMAGE)
 ifneq ($(PROFILE),cli)
 $(ISO_IMAGE): | build
 endif
-$(ISO_IMAGE): $(KERNEL_ELF) $(BUILD_DIR)/initramfs.tar limine.conf limine-bin/limine-bios.sys limine-bin/limine
+$(ISO_IMAGE): $(KERNEL_ELF) $(BUILD_DIR)/initramfs.tar limine.conf limine-bin/limine-bios.sys limine-bin/limine limine-bin/BOOTX64.EFI
 	@echo "  [ISO] Tworzenie obrazu rozruchowego $(ISO_IMAGE)..."
 	@rm -rf $(ISO_DIR)
 	@mkdir -p $(ISO_DIR)/boot $(ISO_DIR)/boot/limine $(ISO_DIR)/EFI/BOOT

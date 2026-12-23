@@ -8,7 +8,10 @@ z automatyczną optymalizacją rozmiaru:
 - strippowanie symboli debugowania ze wszystkich binariów ELF i bibliotek współdzielonych
 """
 
+import argparse
+from pathlib import Path
 import sys
+import tempfile
 import os
 import glob
 import shutil
@@ -17,6 +20,50 @@ import tarfile
 import io
 import struct
 import zlib
+
+from rescue_archive import fix_ownership, rescue_archive
+from verify_rootfs import verify_rootfs
+
+INSTALLER_DIR = 'szpontinstall'
+# install_gpt.c: 512 MiB ESP. Reserve 4 MiB for both FATs, reserved
+# sectors (including 4Kn), directories and Limine configuration.
+ESP_BUDGET = (512 - 4) * 1024 * 1024
+
+
+def installer_payload(root, kernel, efi):
+    """Return the exact bytes to append, never staging files in the rootfs."""
+    assets = {}
+    remaining = ESP_BUDGET
+    with tempfile.TemporaryDirectory() as tmp:
+        rescue = Path(tmp) / 'initramfs.tar'
+        for name, path in (('szpontos-kernel', kernel), ('BOOTX64.EFI', efi), ('initramfs.tar', rescue)):
+            if path == rescue:
+                rescue_archive(root, rescue)
+            if not path.is_file() or not path.stat().st_size:
+                raise RuntimeError(f'Missing or empty installer asset: {path}')
+            size = path.stat().st_size
+            remaining -= (size + 4095) & ~4095
+            if remaining < 0:
+                raise RuntimeError(f'Installer payload exceeds ESP budget ({ESP_BUDGET} bytes) at {name}')
+            assets[name] = path.read_bytes()
+            if len(assets[name]) != size:
+                raise RuntimeError(f'Installer asset changed during packaging: {path}')
+
+    elf = assets['szpontos-kernel']
+    if len(elf) < 64 or elf[:6] != b'\x7fELF\x02\x01' or elf[18:20] != b'\x3e\0':
+        raise RuntimeError(f'Invalid x86_64 installer kernel ELF: {kernel}')
+    loader = assets['BOOTX64.EFI']
+    pe = int.from_bytes(loader[60:64], 'little')
+    if (loader[:2] != b'MZ' or loader[pe:pe+6] != b'PE\0\0\x64\x86' or
+            loader[pe+24:pe+26] != b'\x0b\x02' or loader[pe+92:pe+94] != b'\x0a\0'):
+        raise RuntimeError(f'Invalid x86_64 EFI application: {efi}')
+
+    # SZBOOT01: LE count and CRC32 of fixed records (NUL-padded basename,
+    # byte length, CRC32). Only the three assets are copied onto the ESP.
+    records = b''.join(struct.pack('<32sII', name.encode(), len(data), zlib.crc32(data))
+                       for name, data in assets.items())
+    assets['inventory'] = struct.pack('<8sII', b'SZBOOT01', len(assets), zlib.crc32(records)) + records
+    return assets
 
 
 def deployment_manifest(source_dir, members):
@@ -47,37 +94,6 @@ def deployment_manifest(source_dir, members):
         records.extend(record.pack(item.size, crc, item.mode & 0o7777,
                                    item.uid, item.gid, kind, path, link))
     return struct.pack('<8sII', b'SZDEP001', len(records) // record.size, zlib.crc32(records)) + records
-
-def fix_ownership(tarinfo):
-    """Apply the target rootfs metadata, independent of the host build user."""
-    arcname = tarinfo.name
-    if arcname in ("home/user", "home/szpont") or arcname.startswith("home/user/") or arcname.startswith("home/szpont/"):
-        tarinfo.uname = tarinfo.gname = arcname.split("/")[1]
-        tarinfo.uid = tarinfo.gid = 1000 if tarinfo.uname == "szpont" else 1001
-        if tarinfo.isdir():
-            tarinfo.mode = 0o755
-    elif arcname in ("tmp", "var/tmp", "tmp/.X11-unix"):
-        tarinfo.uid = tarinfo.gid = 0
-        tarinfo.uname = tarinfo.gname = "root"
-        tarinfo.mode = 0o1777
-    else:
-        tarinfo.uid = tarinfo.gid = 0
-        tarinfo.uname = tarinfo.gname = "root"
-        if tarinfo.isdir():
-            tarinfo.mode = 0o755
-        elif arcname in ("bin/sudo", "usr/bin/sudo", "bin/su", "usr/bin/su"):
-            tarinfo.mode = 0o4755
-        elif (arcname.startswith("bin/") or arcname.startswith("usr/sbin/") or
-              arcname.startswith("usr/bin/") or arcname.startswith("usr/libexec/") or
-              arcname.startswith("etc/rc") or arcname.startswith("etc/rc.d/")):
-            tarinfo.mode = 0o755
-        elif arcname == "root/.ssh" or arcname.startswith("root/.ssh/"):
-            tarinfo.mode = 0o700 if tarinfo.isdir() else 0o600
-        elif arcname == "etc/sudoers":
-            tarinfo.mode = 0o440
-        elif (arcname.startswith("etc/ssh/") and arcname.endswith("_key")) or arcname in ("etc/shadow", "etc/master.passwd"):
-            tarinfo.mode = 0o600
-    return tarinfo
 
 def optimize_rootfs(source_dir):
     """Optymalizuje rozmiar rootfs przed pakowaniem do initramfs."""
@@ -164,32 +180,19 @@ def optimize_rootfs(source_dir):
                     pass
         print(f"  [*] Pomyślnie ostriptowano {stripped_count} plików ELF ({os.path.basename(strip_bin)}).")
 
-def create_initramfs(source_dir, output_file, cli=False, test_names=()):
+def create_initramfs(source_dir, output_file, *, kernel, efi, cli=False, test_names=()):
     print(f"[*] Generowanie archiwum Initramfs: {output_file} z katalogu: {source_dir}")
-    if not os.path.exists(source_dir):
-        os.makedirs(source_dir, exist_ok=True)
-        os.makedirs(os.path.join(source_dir, "etc"), exist_ok=True)
-        with open(os.path.join(source_dir, "etc", "hostname"), "w") as f:
-            f.write("szpontos-box\n")
-        with open(os.path.join(source_dir, "etc", "issue"), "w") as f:
-            f.write("SzpontOS v0.1.0 LTS \\n \\l\n")
-        os.makedirs(os.path.join(source_dir, "bin"), exist_ok=True)
-        os.makedirs(os.path.join(source_dir, "dev"), exist_ok=True)
-        os.makedirs(os.path.join(source_dir, "proc"), exist_ok=True)
+    if os.path.lexists(Path(source_dir) / INSTALLER_DIR):
+        raise RuntimeError(f'Reserved installer path in rootfs: /{INSTALLER_DIR}')
 
     # 0. Weryfikacja integralności rootfs przed rozpoczęciem
-    try:
-        from verify_rootfs import verify_rootfs
-    except ImportError:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from verify_rootfs import verify_rootfs
-
     if verify_rootfs(source_dir, test_names, cli=cli) != 0:
         print("[!] BŁĄD: Walidacja integralności rootfs nie powiodła się! Przerywanie.")
         sys.exit(1)
 
     # Optymalizacja zawartości przed pakowaniem
     optimize_rootfs(source_dir)
+    payload = installer_payload(Path(source_dir), kernel, efi)
 
     with tarfile.open(output_file, "w", format=tarfile.USTAR_FORMAT) as tar:
         for root, dirs, files in os.walk(source_dir):
@@ -210,11 +213,28 @@ def create_initramfs(source_dir, output_file, cli=False, test_names=()):
         manifest.mode = 0o444
         tar.addfile(manifest, io.BytesIO(data))
 
+        # Live-only entries must never enter SZDEP001.
+        directory = tarfile.TarInfo(INSTALLER_DIR)
+        directory.type, directory.mode = tarfile.DIRTYPE, 0o555
+        tar.addfile(directory)
+        for name, data in payload.items():
+            item = tarfile.TarInfo(f'{INSTALLER_DIR}/{name}')
+            item.mode, item.size = 0o444, len(data)
+            tar.addfile(item, io.BytesIO(data))
+
     tar_size = os.path.getsize(output_file)
     print(f"[OK] Utworzono poprawnie {output_file} ({tar_size} bajtów / {tar_size / (1024*1024):.2f} MB).")
 
 if __name__ == "__main__":
-    src = sys.argv[1] if len(sys.argv) > 1 else "userland/rootfs"
-    out = sys.argv[2] if len(sys.argv) > 2 else "build/initramfs.tar"
-    cli = sys.argv[3:4] == ["--cli"]
-    create_initramfs(src, out, cli=cli, test_names=sys.argv[4:] if cli else ())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('source')
+    parser.add_argument('output')
+    parser.add_argument('--kernel', type=Path, required=True)
+    parser.add_argument('--efi', type=Path, required=True)
+    parser.add_argument('--cli', nargs='*', metavar='TEST')
+    args = parser.parse_args()
+    try:
+        create_initramfs(args.source, args.output, kernel=args.kernel, efi=args.efi,
+                         cli=args.cli is not None, test_names=args.cli or ())
+    except (OSError, RuntimeError, ValueError) as error:
+        parser.exit(1, f'initramfs: {error}\n')

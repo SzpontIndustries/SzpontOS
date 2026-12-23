@@ -95,10 +95,11 @@ third-party: $(THIRDPARTY_STAMP)
 
 # Keep the diagnostic sysroot and binaries separate from the desktop build.
 .PHONY: iso-cli check-kernel check-host check-partitions check-processes check-events system-image-cli check-uefi
-iso-cli:
+iso-cli: limine
 	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli iso
 
 check-host:
+	@python3 scripts/test_installer_payload.py
 	@python3 scripts/test_uefi_tools.py
 	@python3 scripts/test_core_regressions.py
 
@@ -132,7 +133,7 @@ check-processes: iso-cli
 check-events: iso-cli
 	@python3 scripts/test_events.py $(BUILD_DIR)/cli/$(OS_NAME).iso
 
-system-image-cli:
+system-image-cli: limine
 	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli system-image
 
 check-uefi: iso-cli
