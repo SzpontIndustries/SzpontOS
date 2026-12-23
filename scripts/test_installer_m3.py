@@ -29,7 +29,8 @@ class M3Reporting(unittest.TestCase):
         self.steps = self.enterContext(patch.multiple(
             installer, m3_preflight=DEFAULT, preflight=DEFAULT, inspect=DEFAULT, inspect_from_iso=DEFAULT,
             verify_content=DEFAULT, verify_esp=DEFAULT, rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
-            incomplete_inventory_rescue=DEFAULT, boot_check=DEFAULT, failures=DEFAULT, interruption=DEFAULT))
+            incomplete_inventory_rescue=DEFAULT, boot_check=DEFAULT, incomplete_inventory_install=DEFAULT,
+            failures=DEFAULT, interruption=DEFAULT))
         self.steps['m3_preflight'].return_value = ('code', 'template')
 
     def snapshot(self):
@@ -144,6 +145,30 @@ class M3Reporting(unittest.TestCase):
                          ('incomplete-inventory-rescue', 'FAIL', [str(log)]))
         self.steps['boot_check'].assert_not_called()
 
+    def test_incomplete_inventory_install_failure(self):
+        artifacts = [self.iso.parent / f'partitions-installer-inventory-install-{case}.{suffix}'
+                     for case in ('primary', 'extended') for suffix in ('log', 'json')]
+
+        def install(iso, folder):
+            self.assertEqual(iso, self.iso)
+            self.assertNotEqual(folder, self.steps['preflight'].call_args.args[1].parent)
+            for path in artifacts:
+                path.touch()
+            self.stop()
+
+        self.steps['preflight'].side_effect = self.preflight
+        self.steps['incomplete_inventory_install'].side_effect = install
+        stage = 'incomplete-inventory-install'
+        self.assertCountEqual(self.failure(stage), map(str, artifacts))
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage'], report['error']), ('FAIL', stage, 'stopped'))
+        previous, failed = report['stages'][-2:]
+        self.assertEqual((previous['name'], previous['status']), ('uefi', 'PASS'))
+        self.assertEqual((failed['name'], failed['status'], failed['error']), (stage, 'FAIL', 'stopped'))
+        self.assertCountEqual(failed['artifacts'], map(str, artifacts))
+        self.steps['failures'].assert_not_called()
+        self.steps['interruption'].assert_not_called()
+
     def test_success(self):
         self.steps['preflight'].side_effect = self.preflight
         installer.qualify_m3(self.iso, self.test_iso)
@@ -153,6 +178,8 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual(stages[stages.index('verify-content') + 1], 'verify-esp')
         inventory = stages.index('incomplete-inventory-rescue')
         self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'uefi'))
+        self.assertEqual(stages[-4:], ['uefi', 'incomplete-inventory-install', 'failures', 'interruption'])
+        self.steps['incomplete_inventory_install'].assert_called_once()
         self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if i == 0 else 0:.3f}s'
                                          for i, name in enumerate(stages)])
         self.assertEqual(lines[-1], f"PASS M3: {', '.join(stages)} (total: 1.250s)")

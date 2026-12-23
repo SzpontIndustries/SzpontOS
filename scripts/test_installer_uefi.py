@@ -40,6 +40,7 @@ COPY_STOP = "COPY_HALF_DONE"
 COMMIT_STOP = "VERIFIED_UNMOUNTED_BEFORE_COMMIT"
 PREFIX = b"SZPONTINSTALL 1\nPARTUUID="
 SIZE = 8706 * MIB
+MBR_CASES = (("primary", 0x83, "mbr"), ("extended", 0x0f, "incomplete"))
 CLUSTER = 4096
 SYSTEM_STAGES = ("Verifying live system files", "GPT: writing", "FAT32: formatting", "Ext2: formatting",
                  "ESP: installing", "Root: /dev/", "Deploying ", "Copied:", "Verified:")
@@ -660,8 +661,37 @@ def spare_mbr(spare, second_type):
         disk.truncate(4 * MIB)
 
 
+def incomplete_inventory_install(iso, folder):
+    for case, kind, expected in MBR_CASES:
+        print(f"RUN CLI ISO block inventory: {case}", flush=True)
+        target, spare = folder / f"target-{case}.img", folder / f"spare-{case}.img"
+        blank(target)
+        spare_mbr(spare, kind)
+        disks = [target, spare]
+        before = {disk: fingerprint(disk) for disk in disks}
+        with Guest(iso, f"installer-inventory-install-{case}", disks, 512) as guest:
+            table = guest.command("cat /sys/class/block/sdb/partition_table")
+            require(expected in table.splitlines(), f"expected {expected} on sdb: {table}")
+            refused = expected == "incomplete"
+            commands = (PREFLIGHT, DEPLOY, INSTALL) if refused else (PREFLIGHT,)
+            for command in commands:
+                output = guest.command(command, status=1 if refused else 0, timeout=300)
+                if refused:
+                    reason = "cannot establish partition identity: incomplete partition scan"
+                    require(output.count(reason) == 1, output)
+                    require(("no disk changes made" if command == PREFLIGHT else ABORTED) in output, output)
+                else:
+                    check_stages(output, ("Preflight: /dev/sda", "Installation ready. No disk changes made."))
+                require(not any(stage in output for stage in STAGES[1:]), output)
+                check_iso_cleanup(guest, command)
+            guest.poweroff()
+        for disk, digest in before.items():
+            require(fingerprint(disk) == digest, f"CLI ISO modified {disk.name}")
+        print(f"PASS CLI ISO block inventory: {case}", flush=True)
+
+
 def incomplete_inventory_rescue(build, image, folder, parts, code, template):
-    for case, kind, expected in (("primary", 0x83, "mbr"), ("extended", 0x0f, "incomplete")):
+    for case, kind, expected in MBR_CASES:
         print(f"RUN UEFI block inventory: {case}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
             candidate, spare, variables = (Path(tmp) / name for name in ("disk.img", "spare.img", "vars.fd"))
@@ -944,6 +974,8 @@ def qualify_m3(iso, test_iso):
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
             boot_check(build, image, folder, parts, *firmware)
+    with stage("incomplete-inventory-install"), tempfile.TemporaryDirectory(prefix="installer-inventory-", dir=build) as tmp:
+        incomplete_inventory_install(iso, Path(tmp))
     with stage("failures"), tempfile.TemporaryDirectory(prefix="installer-failures-", dir=build) as tmp:
         failures(iso, Path(tmp))
     with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
@@ -973,19 +1005,24 @@ def main():
     scenario.add_argument("--duplicate-root-rescue", action="store_true", help="boot with unique and duplicate root PARTUUIDs")
     scenario.add_argument("--incomplete-inventory-rescue", action="store_true",
                           help="boot with complete and incomplete MBR scans on a neighboring disk")
+    scenario.add_argument("--incomplete-inventory-install", action="store_true",
+                          help="verify ISO installer refusal with an incomplete neighboring MBR scan")
     scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
     args = parser.parse_args()
     if args.m3:
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
     iso = args.iso.resolve(strict=True)
     try:
-        firmware = check_tools("partitions" if args.failures or args.preflight else "uefi")
+        iso_only = args.failures or args.preflight or args.incomplete_inventory_install
+        firmware = check_tools("partitions" if iso_only else "uefi")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
     with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=iso.parent) as tmp:
         folder = Path(tmp)
         if args.failures:
             return failures(iso, folder)
+        if args.incomplete_inventory_install:
+            return incomplete_inventory_install(iso, folder)
         image = folder / "installed.img"
         if args.preflight:
             return preflight(iso, image)

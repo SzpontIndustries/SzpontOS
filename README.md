@@ -484,7 +484,14 @@ W każdej z trzech sesji ISO test dwukrotnie wykonuje `szpontinstall --verify-es
 - `started_at` to czas startu w sekundach Unix, `duration_s` to czas od startu do ostatniej aktualizacji mierzony zegarem monotonicznym. `status` przyjmuje `RUNNING`, `PASS`, `FAIL` lub `BLOCKED` (blokada w `preflight`). `current_stage` wskazuje etap aktywny lub zakończony błędem, `error` podaje przyczynę; brak wartości oznacza `null`.
 - `stages` zawiera rozpoczęte etapy w kolejności wykonania, każdy z polami `name`, `status`, `duration_s`, `artifacts` (lista ścieżek z `Logs`) i `error`. Po nagłym zatrzymaniu procesu ostatni wpis `RUNNING` z `duration_s: null` wskazuje niedokończony etap. Wyniki wcześniejszych etapów pozostają w raporcie.
 
-Aby powtórzyć etap, wybierz `make check-installer-uefi` (instalacja, inspekcja i trwałość), `make check-installer-commit-rescue`, `make check-installer-fstab-rescue`, `make check-installer-library-rescue`, `make check-installer-duplicate-root-rescue`, `make check-installer-incomplete-inventory-rescue`, `make check-installer-failures` lub `make check-installer-interruption`.
+Aby powtórzyć etap, wybierz `make check-installer-uefi` (instalacja, inspekcja i trwałość), `make check-installer-commit-rescue`, `make check-installer-fstab-rescue`, `make check-installer-library-rescue`, `make check-installer-duplicate-root-rescue`, `make check-installer-incomplete-inventory-rescue`, `make check-installer-incomplete-inventory-install`, `make check-installer-failures` lub `make check-installer-interruption`.
+
+`make check-installer-incomplete-inventory-install` (`--incomplete-inventory-install`, profil `partitions`) powtarza etap M3 `incomplete-inventory-install` między `uefi` a `failures`. W każdej sesji ISO CLI widzi pusty cel 8706 MiB jako `/dev/sda` i MBR 4 MiB jako `/dev/sdb`. Test odczytuje `/sys/class/block/sdb/partition_table`:
+
+- Dwie partycje podstawowe (`0x83`): status `mbr`, `--preflight` zwraca 0 i potwierdza gotowość.
+- Drugi wpis rozszerzony (`0x0f`): status `incomplete`. `--preflight` oraz `--deploy` i `--install` z `--confirm-erase /dev/sda` zwracają 1 z przyczyną `incomplete partition scan` przed zapisem GPT, formatowaniem, kopiowaniem i zatwierdzeniem instalacji.
+
+Po każdej komendzie test sprawdza brak montowań Ext2 i katalogu `/install`. Po wyłączeniu gościa porównuje SHA-256 obu pełnych obrazów ze stanem sprzed rozruchu. Logi i parametry QEMU: `build/cli/partitions-installer-inventory-install-{primary,extended}.{log,json}`.
 
 `make check-installer-metadata-rescue` (`--metadata-rescue`, profil `uefi`, GNU `cp` i `dd`) uruchamia etap M3 `metadata-rescue` po jednej instalacji z ISO CLI. W M3 korzysta z istniejącej instalacji. Na każdej z dziesięciu niezależnych kopii sparse `debugfs` zmienia jedno pole i-węzła. Host odczytuje numer, typ, tryb, UID i GID obu i-węzłów oraz treść znacznika i `fstab`, sprawdza Ext2 przez `e2fsck -fn` i porównuje układ GPT z oryginałem. `make check-partitions-host` sprawdza tę samą macierz na małym Ext2 bez QEMU.
 

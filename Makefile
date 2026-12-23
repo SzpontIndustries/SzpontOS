@@ -179,6 +179,10 @@ check-installer-library-rescue: iso-cli
 check-installer-duplicate-root-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --duplicate-root-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-incomplete-inventory-install
+check-installer-incomplete-inventory-install: iso-cli
+	@python3 scripts/test_installer_uefi.py --incomplete-inventory-install $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-incomplete-inventory-rescue
 check-installer-incomplete-inventory-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --incomplete-inventory-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
