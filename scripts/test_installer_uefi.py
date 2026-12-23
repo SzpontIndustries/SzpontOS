@@ -264,19 +264,31 @@ def check_reinstall_refusals(guest):
         print(f"PASS interrupted disk refusal: {command}", flush=True)
 
 
-def inspect_from_iso(iso, image, *, committed):
-    state = "committed" if committed else "interrupted"
-    expected = ("/dev/sda: Root fstab and installation commit match PARTUUID. Bootability not verified."
-                if committed else
-                "/dev/sda: Root fstab matches; no commit marker. An interrupted installation is possible but not proven.")
+INSPECTION_MESSAGES = {
+    "committed": "Root fstab and installation commit match PARTUUID. Bootability not verified.",
+    "interrupted": "Root fstab matches; no commit marker. An interrupted installation is possible but not proven.",
+    "invalid-commit": "Inconsistent metadata: invalid installation commit marker.",
+    "invalid-fstab": "Inconsistent metadata: missing or invalid fstab root entry.",
+    "invalid-etc": "Inconsistent metadata: /etc is missing or not a real directory.",
+}
+
+RESCUE_INSPECTIONS = {
+    ("commit", "partuuid"): "invalid-commit",
+    ("commit", "etc-symlink"): "invalid-etc",
+    ("fstab", "partuuid"): "invalid-fstab",
+}
+
+
+def inspect_from_iso(iso, image, *, state):
+    expected = f"/dev/sda: {INSPECTION_MESSAGES[state]}"
     before = fingerprint(image)
     with Guest(iso, f"installer-inspect-{state}", [image], 512) as guest:
         for attempt in range(2):
             output = guest.command(INSPECT, status=0)
             diagnoses = [line for line in output.splitlines() if line.startswith("/dev/sda:")]
-            require(diagnoses == [expected], output)
+            require(diagnoses == [expected], f"expected {expected}\n{output}")
             check_iso_cleanup(guest, INSPECT)
-            if not committed and attempt == 0:
+            if state == "interrupted" and attempt == 0:
                 check_reinstall_refusals(guest)
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO session changed the {state} disk: {guest.log}")
@@ -290,7 +302,7 @@ def interruption(iso, image, folder, code, template):
         check_stages(output, (*SYSTEM_STAGES, CHECKPOINT))
         require(not any(stage in output for stage in COMMIT_STAGES), output)
     parts = inspect(iso.parent, image, folder, committed=False)
-    inspect_from_iso(iso, image, committed=False)
+    inspect_from_iso(iso, image, state="interrupted")
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
     with UefiGuest(iso.parent, image, variables, code, 4, "installer-interruption") as guest:
@@ -298,7 +310,7 @@ def interruption(iso, image, folder, code, template):
     print("PASS interrupted installation before commit and UEFI rescue without ISO", flush=True)
 
 
-def rescue_variants(build, image, folder, parts, code, template, *, name):
+def rescue_variants(iso, image, folder, parts, code, template, *, name):
     guid = parts[1]["partuuid"]
     if name == "library":
         mutate = mutate_installed_library
@@ -317,7 +329,10 @@ def rescue_variants(build, image, folder, parts, code, template, *, name):
             variables = Path(tmp) / "vars.fd"
             shutil.copyfile(template, variables)
             boot_variant(image, candidate, parts, case, mutate)
-            with UefiGuest(build, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
+            state = RESCUE_INSPECTIONS.get((name, case))
+            if state:
+                inspect_from_iso(iso, candidate, state=state)
+            with UefiGuest(iso.parent, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
                 if case in ("valid", "library-16-links"):
                     check_disk_boot(guest, guid, "/dev/sda2")
                 elif name == "library":
@@ -563,10 +578,10 @@ def qualify_m3(iso, test_iso):
         with stage("inspect"):
             parts = inspect(build, image, folder)
         with stage("inspect-committed"):
-            inspect_from_iso(iso, image, committed=True)
+            inspect_from_iso(iso, image, state="committed")
         for name in ("commit", "fstab", "library"):
             with stage(f"{name}-rescue"):
-                rescue_variants(build, image, folder, parts, *firmware, name=name)
+                rescue_variants(iso, image, folder, parts, *firmware, name=name)
         with stage("duplicate-root-rescue"):
             duplicate_root_rescue(build, image, folder, parts, *firmware)
         # Persistence writes to the original disk only after all copies have booted.
@@ -617,8 +632,8 @@ def main():
         if args.duplicate_root_rescue:
             return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
         if args.rescue:
-            return rescue_variants(iso.parent, image, folder, parts, *firmware, name=args.rescue)
-        inspect_from_iso(iso, image, committed=True)
+            return rescue_variants(iso, image, folder, parts, *firmware, name=args.rescue)
+        inspect_from_iso(iso, image, state="committed")
         boot_check(iso.parent, image, folder, parts, *firmware)
 
 
