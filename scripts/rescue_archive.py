@@ -1,11 +1,9 @@
 """Shared SzpontOS archive metadata and minimal UEFI rescue filesystem."""
 import io
 from pathlib import PurePosixPath
-import re
-import subprocess
 import tarfile
 
-from verify_rootfs import target_path
+from verify_rootfs import read_dynamic, target_path
 
 
 def add_boot_dirs(archive):
@@ -59,15 +57,9 @@ def add_text(archive, name, text, mode=0o644):
 
 
 def elf_dependencies(root, name, path):
-    with path.open('rb') as file:
-        header = file.read(20)
-    if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\x3e\0':
-        raise RuntimeError(f'Expected a little-endian x86_64 ELF: /{name}')
-    result = subprocess.run(['readelf', '-dW', path], capture_output=True, text=True)
-    if result.returncode or result.stderr:
-        raise RuntimeError(f'Cannot inspect ELF /{name}: {result.stderr.strip()}')
+    needed, _ = read_dynamic(name, path)
     dependencies = []
-    for lib in re.findall(r'\(NEEDED\).*?\[([^\]]*)\]', result.stdout):
+    for lib in needed:
         if not lib or '/' in lib:
             raise RuntimeError(f'/{name}: invalid DT_NEEDED library {lib!r}')
         for base in ('lib', 'usr/lib'):

@@ -65,7 +65,7 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/wc \
     $(ROOTFS_DIR)/usr/bin/whoami
 
-# blockcheck is built alongside its shared objects by szpontinstall.
+# szpontinstall links blockcheck against the installer library.
 TEST_PROGS := $(filter-out $(ROOTFS_DIR)/usr/tbin/blockcheck,$(USER_TEST_PROGS))
 
 .PHONY: all progs symlinks

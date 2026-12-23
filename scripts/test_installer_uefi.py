@@ -162,7 +162,7 @@ def inspect(build, image, folder, *, committed=True):
         require((folder / "rescue.tar").read_bytes() == live.extractfile("szpontinstall/initramfs.tar").read(),
                 "ESP rescue archive differs from live payload")
         for name in ("bin/init", "bin/sh", "bin/uname", "usr/bin/szpontinstall", "etc/rc", "etc/shadow",
-                     "tmp", "home/szpont", "run", "rescue", "newroot"):
+                     "lib/libszpontinstall.so", "tmp", "home/szpont", "run", "rescue", "newroot"):
             info = live.getmember(name)
             actual = inode(root, "/" + name)
             require(actual[2:5] == (info.mode, info.uid, info.gid), f"metadata: {name}")

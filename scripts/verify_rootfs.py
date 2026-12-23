@@ -10,7 +10,9 @@ Fails fast with exit code 1 if any critical component is missing.
 
 import sys
 import os
+import re
 import stat
+import subprocess
 from pathlib import Path, PurePosixPath
 
 
@@ -39,6 +41,52 @@ def target_path(root, name):
         else:
             resolved.append(part)
     return root.joinpath(*resolved)
+
+INSTALL_LIBRARY = 'libszpontinstall.so'
+
+
+def read_dynamic(name, path, *, symbols=False):
+    with path.open('rb') as file:
+        header = file.read(20)
+    if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\x3e\0':
+        raise RuntimeError(f'Expected a little-endian x86_64 ELF: /{name}')
+    args = ['readelf', '-dW']
+    if symbols:
+        args.append('--dyn-syms')
+    result = subprocess.run([*args, path], capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))
+    if result.returncode or result.stderr:
+        raise RuntimeError(f'Cannot inspect ELF /{name}: {result.stderr.strip()}')
+    needed = re.findall(r'\(NEEDED\).*?\[([^\]]*)\]', result.stdout)
+    return needed, result.stdout
+
+
+def verify_installer(root, cli):
+    library = f'lib/{INSTALL_LIBRARY}'
+    clients = {'usr/bin/szpontinstall': 'install_run'}
+    if not cli:
+        clients.update({'usr/bin/szpontinstall-gui': 'install_run_checked',
+                        'usr/bin/szpontinstall-preview': 'install_preview'})
+    for name in (library, *clients):
+        needed, info = read_dynamic(name, target_path(root, name), symbols=True)
+        if name in (library, 'usr/bin/szpontinstall'):
+            allowed = {'libc.so', 'libm.so'}
+            if name != library:
+                allowed.add(INSTALL_LIBRARY)
+            unexpected = set(needed) - allowed
+            if unexpected:
+                raise RuntimeError(f'/{name}: unexpected DT_NEEDED: {sorted(unexpected)}')
+        if name == library:
+            if re.findall(r'\(SONAME\).*?\[([^\]]*)\]', info) != [INSTALL_LIBRARY]:
+                raise RuntimeError(f'/{name}: expected SONAME {INSTALL_LIBRARY}')
+            exports = set(re.findall(r'FUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+(\w+)', info))
+            required = {'install_run', 'install_run_checked', 'install_preview', 'install_enumerate',
+                        'install_progress_due', 'install_stage_name'}
+            invalid = (required - exports) | (exports & {'main', 'install_interactive'})
+            if invalid:
+                raise RuntimeError(f'/{name}: invalid installer exports: {sorted(invalid)}')
+        elif INSTALL_LIBRARY not in needed or not re.search(rf'\bUND\s+{clients[name]}\b', info):
+            raise RuntimeError(f'/{name}: expected DT_NEEDED {INSTALL_LIBRARY} and import {clients[name]}')
+
 
 REQUIRED_DIRS = [
     "bin",
@@ -118,6 +166,7 @@ REQUIRED_BINARIES = [
 REQUIRED_LIBRARIES = [
     "lib/libc.so",
     "lib/libm.so",
+    f"lib/{INSTALL_LIBRARY}",
     "usr/lib/libdrm.so",
     "usr/lib/libgbm.so",
     "usr/lib/libEGL.so",
@@ -201,7 +250,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
         binaries = ["bin/" + name for name in ("init", "sh", "cat", "chmod", "df", "hostname", "ls",
                                                "mkdir", "mount", "umount", "poweroff", "reboot", "sync", "uname")]
         binaries.append("usr/bin/szpontinstall")
-        libraries = ["lib/libc.so", "lib/libm.so"]
+        libraries = ["lib/libc.so", "lib/libm.so", f"lib/{INSTALL_LIBRARY}"]
         configs = ["etc/ttys", "etc/rc", "etc/rc.conf", "etc/profile", "etc/shrc"]
 
     for asset in ([] if cli else DESKTOP_ASSETS):
@@ -234,6 +283,11 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
         path = guest_path(l)
         if not path.is_file() or not path.stat().st_size:
             errors.append(f"Brak biblioteki współdzielonej: /{l}")
+
+    try:
+        verify_installer(Path(rootfs_dir), cli)
+    except (OSError, RuntimeError) as exc:
+        errors.append(str(exc))
 
     # 4. Sprawdź pliki konfiguracyjne i zasoby
     for c in configs + ["etc/fstab", "etc/rc.d/01_mountcritlocal"]:

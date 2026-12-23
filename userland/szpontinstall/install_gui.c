@@ -9,8 +9,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "install_interactive.h"
-#include "install_preview.h"
+#include "szpontinstall.h"
 
 #define LOG_PATH "/var/log/szpontinstall-gui.log"
 

@@ -349,7 +349,8 @@ def deployment_host(folder, binary):
     live = work / 'live'
     for name in (*MOUNT_DIRS, 'bin', 'etc', 'lib', MAX_PATH):
         (live / name).mkdir(parents=True, exist_ok=True)
-    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'etc/rc', 'etc/ttys', 'tmp/session'):
+    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so',
+                 'etc/rc', 'etc/ttys', 'tmp/session'):
         (live / name).write_bytes(bytes(range(256)) * 131)
         (live / name).chmod(0o751)
     (live / 'lib/libpthread.so').symlink_to('libc.so')
@@ -876,7 +877,7 @@ def compile_installer_host(folder):
     binary = folder / 'deploy-host/deploy-regression'
     binary.parent.mkdir(exist_ok=True)
     sources = [root / f'userland/szpontinstall/install_{name}.c'
-               for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'interactive', 'preview')]
+               for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'interactive', 'progress', 'preview')]
     subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', *cli, *sources,
                          '-o', binary], check=True)
     return binary
@@ -920,7 +921,8 @@ def compile_host(folder):
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/szpontinstall/install_gpt.c', root / 'userland/szpontinstall/install_gpt_io.c',
                    fat, ext, *cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/szpontinstall/install_boot.c',
-                   interactive, root / 'userland/szpontinstall/install_preview.c',
+                   interactive, root / 'userland/szpontinstall/install_progress.c',
+                   root / 'userland/szpontinstall/install_preview.c',
                    io, "-pthread", "-o", str(binary)], check=True)
     for sector in (512, 4096):
         install_host(folder / 'deploy-host', binary, sector)
@@ -1541,7 +1543,8 @@ def installer_host(folder, parser, iso):
                    source.with_name('install_gpt_io.c'), source.with_name('install_io.c'),
                    source.with_name('install_fat32.c'), source.with_name('install_ext2.c'),
                    source.with_name('install_deploy.c'), source.with_name('install_boot.c'),
-                   source.with_name('install_interactive.c'), source.with_name('install_preview.c'), '-o', binary], check=True)
+                   source.with_name('install_interactive.c'), source.with_name('install_progress.c'),
+                   source.with_name('install_preview.c'), '-o', binary], check=True)
     root = folder / 'block'
 
     def run(*args, status=0):

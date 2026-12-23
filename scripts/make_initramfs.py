@@ -158,7 +158,7 @@ def validate_deployment(members):
         raise ValueError(f'etc: expected root:root, got UID {etc.uid}, GID {etc.gid}')
     if etc.mode & 0o022:
         raise ValueError(f'etc: group or other write access in mode {etc.mode:04o}')
-    for path in (b'lib/libc.so', b'lib/libm.so'):
+    for path in (b'lib/libc.so', b'lib/libm.so', b'lib/libszpontinstall.so'):
         validate_library(entries, path)
     for path in (b'bin/init', b'bin/sh', b'etc/rc', b'etc/ttys'):
         item = entries.get(path)

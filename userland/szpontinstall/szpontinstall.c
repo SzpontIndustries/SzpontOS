@@ -2,8 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "install_engine.h"
-#include "install_inventory.h"
+#include "szpontinstall.h"
 #include "install_interactive.h"
 
 /* Both size and start count 512-byte units, even on 4Kn disks. */

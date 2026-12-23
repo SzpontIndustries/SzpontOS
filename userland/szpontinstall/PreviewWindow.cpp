@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <sys/wait.h>
 #include <unistd.h>
-#include "install_preview.h"
+#include "szpontinstall.h"
 
 using namespace SzpontUI;
 

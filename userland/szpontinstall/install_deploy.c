@@ -189,7 +189,8 @@ static int validate(install_manifest_t *m, const char *source, install_profile_t
     const entry_t *etc = lookup(m, m->count, "etc");
     if (!etc || etc->kind != 'd' || !valid_etc_permissions(etc->uid, etc->gid, etc->mode))
         return fail("invalid manifest entry: expected root:root directory without group or other write access", "etc");
-    if (validate_library(m, "lib/libc.so") || validate_library(m, "lib/libm.so")) return -1;
+    if (validate_library(m, "lib/libc.so") || validate_library(m, "lib/libm.so") ||
+        validate_library(m, "lib/libszpontinstall.so")) return -1;
     static const struct { const char *path; bool executable; } required[] = {
         {"bin/init", true}, {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };

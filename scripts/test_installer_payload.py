@@ -89,7 +89,7 @@ def invalid_manifests():
                   'bin/sh/child', 'lib/libpthread.so/child', 'etc/fstab', 'etc/szpontinstall.commit',
                   'etc/szpontinstall.manifest', 'var/lib/xkb/server-0.xkm', 'var/log/Xorg.0.log'):
         yield None, [(name, 'd')]
-    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'etc/rc', 'etc/ttys'):
+    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so', 'etc/rc', 'etc/ttys'):
         yield name, []
         yield name, [(name, 'd')]
     yield 'bin/init', [('bin/init', 'l')]
@@ -132,6 +132,35 @@ class InstallerPayload(unittest.TestCase):
             shutil.copy(self.kernel, root / name)
         subprocess.run([*cc, '-Wl,--no-as-needed', '-x', 'none', root / 'usr/lib/extra.so.1',
                         '-o', root / 'lib/libc.so'], check=True)
+        self.engine = root / 'lib/libszpontinstall.so'
+        api = ('install_run', 'install_run_checked', 'install_preview', 'install_enumerate',
+               'install_stage_name', 'install_progress_due')
+        subprocess.run(['cc', '-shared', '-nostdlib', '-fPIC', '-Wl,-soname,libszpontinstall.so',
+                        '-x', 'c', '-', '-o', self.engine], check=True, text=True,
+                       input=''.join(f'void {name}(void) {{}}\n' for name in api))
+        for suffix, symbol in zip(('', '-gui', '-preview'), api):
+            self.link_client(suffix, symbol)
+
+    def link_client(self, suffix, symbol, *extra):
+        subprocess.run(['cc', '-nostdlib', '-x', 'c', '-', '-x', 'none', self.engine,
+                        '-Wl,--no-as-needed', *extra, '-o', self.root / f'usr/bin/szpontinstall{suffix}'],
+                       input=f'extern void {symbol}(void); void _start(void) {{ {symbol}(); }}',
+                       text=True, check=True)
+
+    def test_installer_elf(self):
+        preview = self.root / 'usr/bin/szpontinstall-preview'
+        shutil.copy(self.kernel, preview)
+        with self.assertRaisesRegex(RuntimeError, 'szpontinstall-preview: expected DT_NEEDED'):
+            layout.verify_installer(self.root, False)
+        self.link_client('', 'install_run', self.root / 'usr/lib/libX11.so')
+        with self.assertRaisesRegex(RuntimeError, 'unexpected DT_NEEDED.*libX11'):
+            layout.verify_installer(self.root, True)
+        shutil.copy(self.kernel, self.engine)
+        with self.assertRaisesRegex(RuntimeError, 'SONAME'):
+            layout.verify_installer(self.root, True)
+        self.engine.unlink()
+        with self.assertRaises(SystemExit):
+            self.package(True)
 
     def package(self, cli):
         with redirect_stdout(io.StringIO()):
@@ -158,6 +187,8 @@ class InstallerPayload(unittest.TestCase):
                         self.assertIn(name.encode(), paths)
                         self.assertTrue(live.getmember(name).isdir())
                     self.assertIn(b'usr/bin/szpontinstall', paths)
+                    self.assertIn(b'lib/libszpontinstall.so', paths)
+                    self.assertGreater(live.getmember('lib/libszpontinstall.so').size, 0)
                     self.assertEqual('szpontinstall/cli.manifest' in live.getnames(), not cli)
                     if cli:
                         self.assertEqual(manifest_count(live, 'cli'), len(paths))
@@ -166,7 +197,8 @@ class InstallerPayload(unittest.TestCase):
                         subset = live.extractfile('szpontinstall/cli.manifest').read()
                         base = {row[0].rstrip(b'\0') for row in self.records(subset, b'SZDEP001', '<15x256s105x')}
                         self.assertEqual(manifest_count(live, 'cli'), len(base))
-                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall'} <= base < paths)
+                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall',
+                                         b'lib/libszpontinstall.so'} <= base < paths)
                         self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)
                     self.assertIn('etc/fstab', live.getnames())
                     self.assertNotIn(b'etc/fstab', paths)
