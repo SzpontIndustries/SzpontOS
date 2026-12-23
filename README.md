@@ -321,7 +321,15 @@ Poprawna MBR lub GPT oznacza, że proponowany układ zastąpiłby istniejącą t
 
 **Tryby zapisu zastępują tablicę partycji i mogą spowodować utratę danych.** Sprawdź model, rozmiar i plan przez `--list` i `--dry-run`. Wybierz **jedno** z poniższych poleceń. Zastąp oba wystąpienia `/dev/sdX` dokładnie tą samą ścieżką całego dysku.
 
-Aby zainstalować system UEFI, uruchom z ISO jako root na pustym dysku bez wykrytych partycji (co najmniej 8706 MiB):
+Aby sprawdzić gotowość do instalacji UEFI, uruchom z ISO jako root na pustym dysku bez wykrytych partycji (co najmniej 8706 MiB):
+
+```sh
+szpontinstall --preflight --disk /dev/sdX
+```
+
+`--preflight` odczytuje stan dysku z SysFS, sprawdza manifest i pliki systemowe oraz zasoby UEFI. Przygotowuje w pamięci GPT, FAT32, konfigurację Limine i Ext2. Raport podaje geometrię dysku i partycji, wymagane i dostępne bloki oraz i-węzły Ext2 (z uwzględnieniem znacznika instalacji i rezerwy roota), a także wynik kontroli miejsca na ESP. Kod `0` i `Installation ready.` oznaczają gotowość; kod `1` oznacza odmowę ze wskazaniem przyczyny, np. zbyt małej pojemności, montowania, trybu tylko do odczytu lub istniejących węzłów partycji.
+
+Preflight nie przyjmuje `--confirm-erase`, nie otwiera ani nie rezerwuje urządzenia, nie zapisuje, nie formatuje, nie montuje i nie zleca ponownego skanowania partycji. Wynik dotyczy chwili sprawdzenia i nie potwierdza braku danych. **Poniższe polecenie niszczy dane** i wymaga zgodnych ścieżek. `--install` ponownie weryfikuje źródła, a po uzyskaniu wyłącznej rezerwacji jeszcze raz sprawdza stan dysku, węzły partycji i pojemność przed zapisem GPT:
 
 ```sh
 szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX
@@ -341,9 +349,11 @@ Normalny wpis Limine przekazuje `szpontinstall.require_commit`. PID 1 sprawdza n
 
 Instalator i PID 1 wymagają dokładnie jednego wpisu `/` ze źródłem `PARTUUID=<identyfikator partycji root>` i typem `ext2`. `/etc/fstab` musi być plikiem zwykłym (bez dowiązania symbolicznego), mieć najwyżej 4096 bajtów i kończyć się znakiem nowej linii. Można dodawać komentarze `#`, puste wiersze i wpisy innych punktów montowania. Podczas instalacji dodatkowo sprawdzane są metadane, rozmiar i CRC wygenerowanego pliku.
 
+`make check-installer-preflight` (Python 3.11+, profil `partitions`) porównuje sumy SHA-256 obrazów po udanym i odrzuconym preflight w QEMU. W tej samej sesji sprawdza wymóg potwierdzenia, wykonuje `--install` i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2. Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host` sprawdza również odmowę dla dysku tylko do odczytu, wadliwego manifestu i brakującego pliku EFI.
+
 **Kwalifikacja instalacji UEFI M3:** uruchom `make check-installer-m3`. Potrzebujesz Pythona 3.11+, GNU `cp` i `dd` oraz narzędzi z profili `uefi` i `partitions` (w tym QEMU i OVMF, patrz `make check-uefi-tools`). Brak zależności blokuje kwalifikację przed startem maszyn.
 
-Bramka buduje oba ISO i wykonuje testy kolejno. Po jednej instalacji i inspekcji sprawdza znacznik i `fstab` na niezależnych kopiach sparse, a następnie trwałość na dysku bazowym. Błędy zapisu i przerwanie mają osobne dyski. Tylko przerwanie korzysta z ISO z `INSTALLER_INTERRUPTION=1`.
+Bramka buduje oba ISO i wykonuje testy kolejno. Po preflight, jednej instalacji i inspekcji sprawdza znacznik i `fstab` na niezależnych kopiach sparse, a następnie trwałość na dysku bazowym. Błędy zapisu i przerwanie mają osobne dyski. Tylko przerwanie korzysta z ISO z `INSTALLER_INTERRUPTION=1`.
 
 `PASS M3` potwierdza zaliczenie wszystkich etapów. Po `FAIL M3` sprawdź ostatni wariant `RUN`, log konsoli `.log` i parametry QEMU `.json` w `build/cli/*installer*` (dla przerwania: `build/cli-interruption/*installer*`). Aby powtórzyć etap, wybierz `make check-installer-uefi` (instalacja, inspekcja i trwałość), `make check-installer-commit-rescue`, `make check-installer-fstab-rescue`, `make check-installer-failures` lub `make check-installer-interruption`.
 

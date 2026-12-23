@@ -139,6 +139,10 @@ system-image-cli: limine
 check-uefi: iso-cli
 	@python3 scripts/test_uefi.py $(BUILD_DIR)/cli
 
+.PHONY: check-installer-preflight
+check-installer-preflight: iso-cli
+	@python3 scripts/test_installer_uefi.py --preflight $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-uefi
 check-installer-uefi: iso-cli
 	@python3 scripts/test_installer_uefi.py $(BUILD_DIR)/cli/$(OS_NAME).iso

@@ -19,6 +19,7 @@ from uefi_tools import DependencyError, check_tools
 
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
+PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
 CHECKPOINT = "SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT"
@@ -289,6 +290,41 @@ def fingerprint(image):
         return hashlib.file_digest(disk, "sha256").digest()
 
 
+def preflight(iso, image):
+    small = image.parent / "small.img"
+    blank(small, 32 * MIB)
+    untouched = fingerprint(small)
+    blank(image)
+    before = fingerprint(image)
+    with Guest(iso, "installer-preflight", [image, small], 512) as guest:
+        output = guest.command(PREFLIGHT.replace('/dev/sda', '/dev/sdb'), status=1)
+        require('Preflight refused for /dev/sdb: insufficient capacity' in output, output)
+        output = guest.command(PREFLIGHT, timeout=300)
+        check_stages(output, ("Verifying live system files", "Preflight: /dev/sda", "Disk geometry:",
+                              "GPT plan:", "Ext2 geometry:", "Ext2 blocks:", "Ext2 inodes:",
+                              "UEFI resources: valid; ESP capacity sufficient.",
+                              "Installation ready. No disk changes made."))
+        require(f"logical_sector=512 B capacity={SIZE} bytes" in output, output)
+        for unit in ('blocks', 'inodes'):
+            match = re.search(rf"Ext2 {unit}: required=(\d+) available=(\d+)", output)
+            require(match and 0 < int(match[1]) <= int(match[2]), output)
+        require(not any(stage in output for stage in STAGES[1:]), output)
+        require(fingerprint(image) == before, "successful preflight modified target")
+        guest.command(INSTALL.split(' --confirm-erase')[0], status=2)
+        output = guest.command(INSTALL, timeout=300)
+        check_stages(output, STAGES)
+        installed = fingerprint(image)
+        output = guest.command(PREFLIGHT, status=1)
+        require('existing partition nodes' in output, output)
+        guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
+        output = guest.command(PREFLIGHT, status=1)
+        require('is mounted' in output, output)
+        guest.command('umount /mnt')
+        guest.poweroff()
+    require(fingerprint(small) == untouched and fingerprint(image) == installed, 'refusal modified disk')
+    print("PASS preflight: unchanged images and same-session --install", flush=True)
+
+
 def failures(iso, folder):
     neighbor = folder / "neighbor.img"
     blank(neighbor, 32 * MIB)
@@ -299,7 +335,7 @@ def failures(iso, folder):
     aborted = "installation aborted; disk was not modified"
     incomplete = "installation incomplete; disk may have been modified"
     cases = (
-        ("partitioned", None, (), "existing partition nodes; deployment requires a fresh disk"),
+        ("partitioned", None, (), "existing partition nodes; installation requires a fresh disk"),
         ("gpt", 1, STAGES[:2], "possible partial GPT write; no rollback", "primary GPT header write failed"),
         ("esp", esp_fault_lba(), STAGES[:5], "GPT written; filesystems may be partially modified",
          "ESP: boot file or metadata write failed"),
@@ -386,8 +422,8 @@ def qualify_m3(iso, test_iso):
     with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build) as tmp:
         folder = Path(tmp)
         image = folder / "installed.img"
-        with stage("install"):
-            install(iso, image)
+        with stage("preflight-install"):
+            preflight(iso, image)
         with stage("inspect"):
             parts = inspect(build, image, folder)
         for name in ("commit", "fstab"):
@@ -410,6 +446,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
+    scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
     scenario.add_argument("--commit-rescue", action="store_true", help="boot valid and rejected installation commits")
     scenario.add_argument("--fstab-rescue", action="store_true", help="boot extended and rejected root fstabs")
     scenario.add_argument("--interruption", action="store_true", help="kill QEMU after verification, before commit")
@@ -418,7 +455,7 @@ def main():
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
     iso = args.iso.resolve(strict=True)
     try:
-        firmware = check_tools("partitions" if args.failures else "uefi")
+        firmware = check_tools("partitions" if args.failures or args.preflight else "uefi")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
     with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=iso.parent) as tmp:
@@ -426,6 +463,8 @@ def main():
         if args.failures:
             return failures(iso, folder)
         image = folder / "installed.img"
+        if args.preflight:
+            return preflight(iso, image)
         if args.interruption:
             return interruption(iso, image, folder, *firmware)
         install(iso, image)

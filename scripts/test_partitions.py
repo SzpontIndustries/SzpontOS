@@ -210,13 +210,32 @@ def deployment_host(folder, root, cc, cli):
                        'mounted': 0, 'partition_table': 'unrecognized'}.items():
         (disk / key).write_text(f'{value}\n')
     args = ('--install', '--disk', '/dev/sda', '--confirm-erase', '/dev/sda')
-    for invalid in (args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install')):
+    preflight = ('--preflight', '--disk', '/dev/sda')
+    for invalid in (args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install'),
+                    preflight[:1], (*preflight, *args[3:]), (*preflight, '--install')):
         result = subprocess.run([binary, *invalid], cwd=work, capture_output=True, timeout=5)
         require(result.returncode == 2, f'accepted {invalid}')
-    # The hosted CLI asserts that no target open occurs on these failures.
+    # The hosted CLI asserts that no target open occurs, even on success.
+    def check_preflight(reason=None):
+        result = subprocess.run([binary, *preflight], cwd=work, text=True, capture_output=True, timeout=5)
+        if reason:
+            require(result.returncode == 1 and reason in result.stderr and 'Installation ready' not in result.stdout, result)
+        else:
+            require(result.returncode == 0 and 'Installation ready' in result.stdout, result)
+
+    check_preflight()
+    for key, reason in [('ro', 'read-only disk'), ('mounted', 'is mounted')]:
+        (disk / key).write_text('1\n')
+        check_preflight(reason)
+        (disk / key).write_text('0\n')
+    loader = live / 'szpontinstall/BOOTX64.EFI'
+    loader.rename(work / 'loader')
+    check_preflight('UEFI boot source verification failed')
+    (work / 'loader').rename(loader)
     child = work / 'block/sda1'
     child.mkdir()
     (child / 'parent').write_text('sda\n')
+    check_preflight('existing partition nodes')
     result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
     require(result.returncode == 1 and 'fresh disk' in result.stderr, result.stderr)
     shutil.rmtree(child)
@@ -230,6 +249,7 @@ def deployment_host(folder, root, cc, cli):
             changed.append((0, 0, 0o755, 0, 0, kind.encode(), os.fsencode(name), b'tmp' if kind == 'l' else b''))
         body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
         manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
+        check_preflight('manifest entry')
         result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
         require(result.returncode == 1 and 'manifest entry' in result.stderr and 'was not modified' in result.stderr,
                 f'{remove}, {additions}: {result.stderr}')
