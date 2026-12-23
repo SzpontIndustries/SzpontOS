@@ -38,7 +38,8 @@ static int no_space(struct statfs *stats) {
 #undef read
 
 int installer_main(int argc, char **argv);
-uid_t test_geteuid(void) { return 0; }
+static uid_t effective_uid;
+uid_t test_geteuid(void) { return effective_uid; }
 int test_ioctl(int fd, unsigned long request, ...) {
     (void)fd;
     (void)request;
@@ -128,6 +129,10 @@ int main(int argc, char **argv) {
         assert(!target_opens);
         return rc;
     }
+    char *install[] = {"szpontinstall", "--install", "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
+    effective_uid = 1000;
+    assert(installer_main(6, install) == 1 && !target_opens);
+    effective_uid = 0;
     boot_readers();
     source_failures();
     install_manifest_t *m = install_manifest_load();

@@ -44,6 +44,9 @@ typedef enum {
     ESP_READ, ESP_MISMATCH
 } esp_result_t;
 
+/* Validate names, descriptors and cluster capacity without any I/O. */
+esp_result_t install_esp_validate(const fat32_context_t *ctx, const esp_file_t *files, size_t count);
+
 /* Borrow the context matching the freshly formatted image or reserved disk.
  * Exactly EFI/BOOT/BOOTX64.EFI, boot/{szpontos-kernel,initramfs.tar,
  * limine/limine.conf} are required, in any order. No rollback on I/O error. */

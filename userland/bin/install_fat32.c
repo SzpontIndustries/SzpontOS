@@ -186,6 +186,13 @@ static esp_result_t allocate_files(const esp_file_t *files, size_t count, uint32
     return ESP_OK;
 }
 
+esp_result_t install_esp_validate(const fat32_context_t *ctx, const esp_file_t *files, size_t count) {
+    fat32_geometry_t g;
+    extent_t extents[FILE_COUNT];
+    if (!ctx || install_fat32_geometry(ctx->plan, &g) != FAT32_OK) return ESP_INVALID_TARGET;
+    return allocate_files(files, count, g.clusters, extents);
+}
+
 static uint8_t *entry(uint8_t *at, const char *alias, uint32_t cluster, uint32_t size) {
     memcpy(at, alias, 11);
     at[11] = size ? 0x20 : 0x10;

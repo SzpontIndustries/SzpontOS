@@ -12,6 +12,7 @@
 #include "userland/bin/install_gpt_io.h"
 #include "userland/bin/install_fat32.h"
 #include "userland/bin/install_ext2.h"
+#include "userland/bin/install_deploy.h"
 #include <kernel/spinlock.h>
 /* Host threads have no interrupt flag. Keep the real waitqueue locking. */
 #define spinlock_acquire_irqsave(lock, flags) do { *(flags) = 0; spinlock_acquire(lock); } while (0)
@@ -775,6 +776,15 @@ static bool reserved, rescanned;
 static const char *cli_case;
 static unsigned writes, uuid_requests, buffers, releases, target_checks;
 static unsigned fat_buffers, fat_releases, fail_write_stage;
+static bool installing, deployed, esp_synced, esp_verified;
+
+/* Stop at the mount boundary, after the whole-disk descriptor is closed. */
+int install_deploy(const install_manifest_t *manifest, const char *device, const uint8_t uuid[16]) {
+    CHECK(installing && manifest && rescanned && !deployed && !strcmp(device, "/dev/root"));
+    CHECK(fcntl(device_fd, F_GETFD) == -1 && errno == EBADF && uuid[0] == 0xff);
+    deployed = true;
+    return !strcmp(cli_case, "install-deploy");
+}
 
 /* Only the hosted installer sees this /dev path and effective UID. */
 uid_t test_geteuid(void) { return 0; }
@@ -792,7 +802,9 @@ int test_open(const char *path, int flags, ...) {
 /* Redirect allocations separately for each filesystem. */
 void *test_fat_calloc(size_t count, size_t size) {
     if (cli_case) {
-        CHECK(reserved && !writes && ++fat_buffers == 1 && count * size >= 1024 * 1024);
+        CHECK(reserved && count * size >= 1024 * 1024);
+        if (++fat_buffers == 1) CHECK(!writes);
+        else CHECK(installing && fat_buffers == 2 && target_checks == 4 && writes);
         if (!strcmp(cli_case, "fat-allocation")) return NULL;
     }
     return calloc(count, size);
@@ -833,14 +845,22 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     cli_case = scenario;
     geometry = (struct szpont_blk_reserved_info){sector, total, total * sector};
     bool gpt = !strcmp(scenario, "gpt");
+    installing = !strncmp(scenario, "install", 7);
     bool success = !strcmp(scenario, "success") || !strcmp(scenario, "wrong-uuid") ||
                    !strcmp(scenario, "existing");
     bool ext_prepare = !gpt && strcmp(scenario, "fat-allocation") != 0;
     if (!strcmp(scenario, "write-gpt")) fail_write_stage = 1;
     if (!strcmp(scenario, "write-fat")) fail_write_stage = 2;
     if (!strcmp(scenario, "write-ext")) fail_write_stage = 3;
-    char *args[] = {"szpontinstall", gpt ? "--write-gpt" : "--prepare-disk",
+    char *args[] = {"szpontinstall", installing ? "--install" : gpt ? "--write-gpt" : "--prepare-disk",
                     "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
+    if (installing) {
+        CHECK(installer_main(6, args) == (strcmp(scenario, "install") != 0));
+        CHECK(reserved && writes && target_checks == 4 && fat_buffers == 2 && fat_releases == 2 && releases == 1);
+        CHECK(rescanned == (strcmp(scenario, "install-esp") != 0));
+        CHECK(deployed == (rescanned && strcmp(scenario, "install-rescan") != 0));
+        return;
+    }
     CHECK(installer_main(6, args) == !(gpt || success));
     CHECK(rescanned == success);
     CHECK(reserved && fat_buffers == !gpt && fat_releases == ext_prepare);
@@ -903,8 +923,10 @@ int test_ioctl(int fd, unsigned long request, ...) {
         return 0;
     }
     if (cli_case && request == SZPONT_BLK_RESCAN_RESERVED) {
-        CHECK(fd == device_fd && reserved && !rescanned && target_checks == 3);
+        CHECK(fd == device_fd && reserved && !rescanned && target_checks == (installing ? 4 : 3));
+        CHECK(!installing || esp_verified);
         rescanned = true;
+        if (!strcmp(cli_case, "install-rescan")) return -1;
         if (!strcmp(cli_case, "existing")) {
             errno = EEXIST;
             return -1;
@@ -956,7 +978,7 @@ ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t pos) {
     }
     if (cli_case) {
         ++writes;
-        CHECK(fd == device_fd && reserved);
+        CHECK(fd == device_fd && reserved && !rescanned);
         if (fail_write_stage && target_checks == fail_write_stage) {
             errno = EIO;
             return -1;
@@ -1006,6 +1028,7 @@ int test_fsync(int fd) {
         synced = true;
         return fail_sync ? -1 : fsync(fd);
     }
+    if (installing && target_checks == 4) esp_synced = true;
     if (cli_case) return fsync(fd);
     if (ext_format) {
         CHECK(step <= 1 && verified == (step ? root_base + 4096 : ext_end));
@@ -1049,6 +1072,18 @@ ssize_t test_pread(int fd, void *buf, size_t n, off_t pos) {
         ssize_t got = pread(fd, buf, n, pos);
         if (synced && pos <= corrupt_at && corrupt_at < pos + got)
             ((uint8_t *)buf)[corrupt_at - pos] ^= 1;
+        return got;
+    }
+    if (installing && esp_synced) {
+        CHECK(fd == device_fd && reserved && !rescanned);
+        ssize_t got = pread(fd, buf, n, pos);
+        if (got >= 10 && !memcmp(buf, "timeout: 0", 10)) {
+            esp_verified = true;
+            if (!strcmp(cli_case, "install-esp")) {
+                errno = EIO;
+                return -1;
+            }
+        }
         return got;
     }
     if (cli_case) return pread(fd, buf, n, pos);
@@ -1209,7 +1244,9 @@ static void populate_esp(uint64_t sector, uint64_t total) {
         {"boot/szpontos-kernel", 65535, sample_read, seeds + 3}
     };
     esp_file_t saved = files[0];
+    CHECK(install_esp_validate(ctx, files, 4) == ESP_OK);
     files[0].path = "boot/../limine.conf";
+    CHECK(install_esp_validate(ctx, files, 4) == ESP_INVALID_FILES);
     CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_INVALID_FILES);
     files[0] = files[1];
     CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_INVALID_FILES);
@@ -1217,6 +1254,7 @@ static void populate_esp(uint64_t sector, uint64_t total) {
     files[0].size = UINT64_MAX;
     CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_INVALID_FILES);
     files[0].size = (uint64_t)(g.clusters - 24) * 4096; /* one cluster too many */
+    CHECK(install_esp_validate(ctx, files, 4) == ESP_NO_SPACE);
     CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_NO_SPACE);
     files[0] = saved;
     device_fd = fd;

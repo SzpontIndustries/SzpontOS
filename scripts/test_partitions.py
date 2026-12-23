@@ -271,6 +271,24 @@ def deployment_host(folder, root, cc, cli):
     for key, value in {'size': 8706 * 2048, 'queue/logical_block_size': 512, 'ro': 0,
                        'mounted': 0, 'partition_table': 'unrecognized'}.items():
         (disk / key).write_text(f'{value}\n')
+    args = ('--install', '--disk', '/dev/sda', '--confirm-erase', '/dev/sda')
+    for invalid in (args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install')):
+        result = subprocess.run([binary, *invalid], cwd=work, capture_output=True, timeout=5)
+        require(result.returncode == 2, f'accepted {invalid}')
+    # The hosted CLI asserts that no target open occurs on these failures.
+    child = work / 'block/sda1'
+    child.mkdir()
+    (child / 'parent').write_text('sda\n')
+    result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
+    require(result.returncode == 1 and 'fresh disk' in result.stderr, result.stderr)
+    shutil.rmtree(child)
+    for path in (live / 'bin/sh', live / 'szpontinstall/BOOTX64.EFI'):
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
+        require(result.returncode == 1 and 'was not modified' in result.stderr and path.name in result.stderr,
+                result.stderr)
+        path.write_bytes(data)
     result = subprocess.run([binary], cwd=work, text=True, capture_output=True, timeout=10)
     require(result.returncode == 0, result.stderr + result.stdout)
     for reason in ('content verification failed', 'type or size differs from manifest',
@@ -279,6 +297,48 @@ def deployment_host(folder, root, cc, cli):
     require(result.stderr.count('target /dev/sda was not modified') == 4 and
             result.stdout.count('Verifying live system files') == 5, result.stderr + result.stdout)
     print(result.stdout.splitlines()[-1], flush=True)
+
+
+def install_host(work, parser, sector):
+    total = 8706 * MIB // sector
+    block = work / 'block'
+    (block / 'sda/queue/logical_block_size').write_text(f'{sector}\n')
+    for name, number, start, length in [('esp', 1, 1, 512), ('root', 2, 513, 8192)]:
+        (work / name / 'queue').mkdir(parents=True)
+        attrs = {'parent': 'sda', 'partition': number, 'start': start * 2048, 'size': length * 2048,
+                 'mounted': 0, 'ro': 0, 'queue/logical_block_size': sector}
+        for key, value in attrs.items():
+            (work / name / key).write_text(f'{value}\n')
+    image = work / 'install.img'
+    for case, error in [('install-esp', 'ESP: verification read failed'), ('install-rescan', 'rescan failed'),
+                        ('install-deploy', 'deployment incomplete'), ('install', None)]:
+        with image.open('w+b', buffering=0) as disk:
+            disk.truncate(total * sector)
+            result = subprocess.run([parser, 'installer', case, str(sector), str(total)], cwd=work,
+                                    stdin=disk, capture_output=True, text=True, timeout=120)
+            require(result.returncode == 0 and ('Installation complete.' in result.stdout) == (error is None),
+                    f'{case}: {result.stderr} {result.stdout}')
+            if error:
+                require(error in result.stderr and 'installation incomplete; disk may have been modified' in result.stderr,
+                        result.stderr)
+            if (block / 'root').exists():
+                for name in ('esp', 'root'):
+                    (block / name).rename(work / name)
+                (block / 'sda/partition_table').write_text('unrecognized\n')
+            disk.seek(2 * sector + 128 + 16)
+            guid = uuid.UUID(bytes_le=disk.read(16))
+    entry = ('    protocol: limine\n    resolution: 1280x800x32\n    kernel_path: boot():/boot/szpontos-kernel\n'
+             '    module_path: boot():/boot/initramfs.tar\n')
+    config = (f'timeout: 0\nserial: yes\n\n/SzpontOS\n{entry}    cmdline: root=PARTUUID={guid} rootfstype=ext2 rw\n'
+              f'\n/SzpontOS rescue\n{entry}    cmdline: rescue\n')
+    for path in ('EFI/BOOT/BOOTX64.EFI', 'boot/szpontos-kernel', 'boot/initramfs.tar', 'boot/limine/limine.conf'):
+        expected = config.encode() if path.endswith('.conf') else (work / 'live/szpontinstall' / Path(path).name).read_bytes()
+        actual = subprocess.check_output(['mcopy', '-i', f'{image}@@{MIB}', '::/' + path, '-'])
+        require(actual == expected, f'installed ESP mismatch: {path}')
+    for name in ('esp', 'root'):
+        shutil.rmtree(work / name)
+    image.unlink()
+    print(f'PASS --install ({sector} B): UEFI files, root PARTUUID, rescue, failure ordering', flush=True)
 
 
 def compile_host(folder):
@@ -293,6 +353,9 @@ def compile_host(folder):
                          '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
                          root / 'userland/bin/szpontinstall.c', '-o', cli], check=True)
     deployment_host(folder, root, cc, cli)
+    deploy = folder / 'install_deploy.o'
+    subprocess.run(cc + ['-DLIVE_ROOT="live"', '-Dinstall_deploy=unused_deploy', '-c',
+                         root / 'userland/bin/install_deploy.c', '-o', deploy], check=True)
     subprocess.run(cc + ['-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
                          '-Dfree=test_ext_free', '-c', root / 'userland/bin/install_ext2.c',
                          '-o', ext], check=True)
@@ -313,8 +376,10 @@ def compile_host(folder):
         subprocess.run([regression], check=True, timeout=15)
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/bin/install_gpt.c', root / 'userland/bin/install_gpt_io.c',
-                   fat, ext, cli, root / 'userland/bin/install_deploy.c', root / 'userland/bin/install_boot.c',
+                   fat, ext, cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/bin/install_boot.c',
                    io, "-pthread", "-o", str(binary)], check=True)
+    for sector in (512, 4096):
+        install_host(folder / 'deploy-host', binary, sector)
     return binary
 
 
@@ -924,10 +989,11 @@ def installer_host(folder, parser, iso):
     require('Exit: 0' in run('--help').stdout, 'help without sysfs')
     run('--verify-source', '--disk', '/dev/sda', status=2)
     target, confirm = ('--disk', '/dev/sda'), ('--confirm-erase', '/dev/sda')
-    for write in ('--write-gpt', '--prepare-disk', '--deploy'):
+    for write in ('--write-gpt', '--prepare-disk', '--deploy', '--install'):
         full = (write, *target, *confirm)
         for invalid in [(write,), (write, *target), (write, *confirm), (*target, *confirm),
-                        (*full, '--write-gpt'), (*full, '--prepare-disk'), (*full, *target),
+                        (*full, '--write-gpt'), (*full, '--prepare-disk'), (*full, '--deploy'),
+                        (*full, '--install'), (*full, *target),
                         (*full, *confirm), ('--list', *full), (*full, '--dry-run'),
                         (*full[:-1], '/dev/sda1'), (*full[:-1], '/dev/SDA'),
                         full[:-1], ('--dry-run', *target, *confirm)]:

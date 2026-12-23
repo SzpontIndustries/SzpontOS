@@ -20,9 +20,10 @@
 #define BLOCK_ROOT "/sys/class/block"
 #endif
 
-typedef enum { DEFAULT, LIST, PLAN, WRITE_GPT, PREPARE_DISK, DEPLOY } install_mode_t;
+typedef enum { DEFAULT, LIST, PLAN, WRITE_GPT, PREPARE_DISK, DEPLOY, INSTALL } install_mode_t;
 typedef struct {
     uint8_t metadata[INSTALL_GPT_MAX], uuid[16];
+    bool modified;
 } prepared_t;
 typedef enum { ABSENT, READ_ERROR, INVALID, PRESENT } state_t;
 typedef struct {
@@ -351,6 +352,59 @@ static const char *ext2_error(ext2_result_t result) {
     return "Ext2: unknown error";
 }
 
+static const char *esp_error(esp_result_t result) {
+    switch (result) {
+    case ESP_OK: return NULL;
+    case ESP_INVALID_FILES: return "ESP: invalid boot file set";
+    case ESP_NO_SPACE: return "ESP: boot files exceed available space";
+    case ESP_NO_MEMORY: return "ESP: out of memory";
+    case ESP_INVALID_TARGET: return "ESP: invalid disk access or geometry";
+    case ESP_RESERVATION_FAILED: return "ESP: cannot verify disk reservation";
+    case ESP_NOT_EMPTY: return "ESP: fresh FAT32 metadata mismatch";
+    case ESP_SOURCE_READ: return "ESP: boot source read failed";
+    case ESP_WRITE: return "ESP: boot file or metadata write failed";
+    case ESP_SYNC: return "ESP: sync failed";
+    case ESP_READ: return "ESP: verification read failed";
+    case ESP_MISMATCH: return "ESP: verification mismatch";
+    }
+    return "ESP: unknown error";
+}
+
+static bool partition_guid(char uuid[37], layout_t plan, const uint8_t *metadata, unsigned index) {
+    /* Unique GUID at byte 16 of each primary GPT entry, in EFI byte order. */
+    const uint8_t *g = metadata + 2 * plan.sector + 128 * index + 16;
+    int n = snprintf(uuid, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                     g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+    return n == 36 && valid_uuid(uuid, index + 1, "gpt");
+}
+
+typedef struct {
+    char text[512];
+    size_t len;
+} limine_config_t;
+
+static int read_config(void *source, uint64_t offset, uint8_t *buf, size_t len) {
+    const limine_config_t *config = source;
+    if (offset > config->len || len > config->len - offset) return -1;
+    memcpy(buf, config->text + offset, len);
+    return 0;
+}
+
+static bool make_config(limine_config_t *config, layout_t plan, const uint8_t *metadata) {
+    char uuid[37];
+    if (!partition_guid(uuid, plan, metadata, 1)) return false;
+    static const char entry[] = "    protocol: limine\n    resolution: 1280x800x32\n"
+                                "    kernel_path: boot():/boot/szpontos-kernel\n"
+                                "    module_path: boot():/boot/initramfs.tar\n";
+    int n = snprintf(config->text, sizeof(config->text),
+                     "timeout: 0\nserial: yes\n\n/SzpontOS\n%s"
+                     "    cmdline: root=PARTUUID=%s rootfstype=ext2 rw\n"
+                     "\n/SzpontOS rescue\n%s    cmdline: rescue\n", entry, uuid, entry);
+    if (n <= 0 || (size_t)n >= sizeof(config->text)) return false;
+    config->len = n;
+    return true;
+}
+
 static bool published_layout(const device_t *list, int count, const char *name,
                              layout_t plan, const uint8_t *metadata) {
     const uint64_t scale = plan.sector / 512;
@@ -366,12 +420,8 @@ static bool published_layout(const device_t *list, int count, const char *name,
         if (seen[index] || p->start != bounds[index] * scale ||
             p->size != (bounds[index + 1] - bounds[index]) * scale) return false;
 
-        /* Unique GUID at byte 16 of each primary GPT entry, in EFI byte order. */
-        const uint8_t *g = metadata + 2 * plan.sector + 128 * index + 16;
         char uuid[37];
-        snprintf(uuid, sizeof(uuid), "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                 g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
-        if (strcmp(uuid, p->partuuid)) return false;
+        if (!partition_guid(uuid, plan, metadata, index) || strcmp(uuid, p->partuuid)) return false;
         seen[index] = true;
     }
     return seen[0] && seen[1];
@@ -391,7 +441,7 @@ static const char *rescan_reserved(int fd, const char *name, layout_t plan, cons
 }
 
 static const char *write_reserved(int fd, const device_t *before, bool prepare, const char **reboot,
-                                  prepared_t *prepared) {
+                                  prepared_t *prepared, const install_boot_t *boot) {
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0)
         return "cannot reserve whole disk for exclusive writing";
 
@@ -411,12 +461,25 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
     if (error) return error;
     fat32_context_t *esp = NULL;
     ext2_context_t *root = NULL;
+    limine_config_t config;
+    enum { FILES = INSTALL_BOOT_FILES + 1 };
+    esp_file_t files[FILES];
     if (prepare) {
         uint32_t serial;
         if (getentropy(&serial, sizeof(serial)) != 0)
             return "FAT32: cannot generate volume ID";
         error = fat32_error(install_fat32_prepare(plan, serial, &esp));
         if (error) goto cleanup;
+        if (boot) {
+            if (!make_config(&config, plan, metadata)) {
+                error = "ESP: cannot generate Limine configuration";
+                goto cleanup;
+            }
+            memcpy(files, install_boot_files(boot), INSTALL_BOOT_FILES * sizeof(*files));
+            files[INSTALL_BOOT_FILES] = (esp_file_t){"boot/limine/limine.conf", config.len, read_config, &config};
+            error = esp_error(install_esp_validate(esp, files, FILES));
+            if (error) goto cleanup;
+        }
         error = ext2_error(install_ext2_prepare(plan, &root));
         if (error) goto cleanup;
         install_ext2_uuid(root, prepared->uuid);
@@ -425,7 +488,8 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
     /* The writer compares the plan to GET_RESERVED_INFO and fstat on fd
      * immediately before issuing the first write. */
     gpt_io_result_t result = install_gpt_write_disk(fd, plan, metadata, INSTALL_GPT_MAX);
-    if (result >= GPT_IO_BACKUP_TABLE && result <= GPT_IO_BACKUP_MISMATCH)
+    prepared->modified = result == GPT_IO_OK || (result >= GPT_IO_BACKUP_TABLE && result <= GPT_IO_BACKUP_MISMATCH);
+    if (result != GPT_IO_OK && prepared->modified)
         fprintf(stderr, "szpontinstall: /dev/%s: possible partial GPT write; no rollback. Reboot to rescan.\n",
                 before->name);
     error = io_error(result);
@@ -436,6 +500,10 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
     if (!error) {
         puts("Ext2: formatting and verifying root partition...");
         error = ext2_error(install_ext2_write_prepared_disk(fd, root));
+    }
+    if (!error && boot) {
+        puts("ESP: installing and verifying UEFI boot files...");
+        error = esp_error(install_esp_populate_disk(fd, esp, files, FILES));
     }
     if (error)
         fprintf(stderr, "szpontinstall: /dev/%s: GPT written; filesystems may be partially modified. "
@@ -489,9 +557,11 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
     layout_t p;
     const char *reboot = NULL;
     const char *error = d ? plan_layout(d, &p) : "disk not found";
-    prepared_t prepared;
+    prepared_t prepared = {0};
     install_manifest_t *manifest = NULL;
-    if (!error && mode == DEPLOY) {
+    install_boot_t *boot = NULL;
+    bool deploy = mode == DEPLOY || mode == INSTALL;
+    if (!error && deploy) {
         for (int i = 0; i < count; i++)
             if (list[i].disk == d) error = "existing partition nodes; deployment requires a fresh disk";
         if (!error) {
@@ -500,26 +570,36 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
                 fprintf(stderr, "szpontinstall: source verification failed; target %s was not modified\n", disk);
                 return 1;
             }
+            if (mode == INSTALL && !(boot = install_boot_load())) error = "UEFI boot source verification failed";
         }
     }
     if (!error && mode != PLAN) {
         int fd = open(disk, O_RDWR);
         if (fd < 0) error = "cannot open disk for reading and writing";
         else {
-            error = write_reserved(fd, d, mode != WRITE_GPT, &reboot, &prepared);
+            error = write_reserved(fd, d, mode != WRITE_GPT, &reboot, &prepared, boot);
             if (close(fd) < 0 && !error)
                 error = mode != WRITE_GPT ? "close failed after formatting; disk modified, reboot to rescan"
                                              : "close failed after verified GPT write; reboot to rescan";
-            if (!error && mode == DEPLOY)
+            if (!error && deploy)
                 error = reboot ? reboot : deploy_root(d->name, p, &prepared, manifest);
         }
     } else if (!error) {
         error = install_gpt(p, prepared.metadata, INSTALL_GPT_MAX, getentropy);
     }
+    install_boot_release(boot);
     free(manifest);
     if (error) {
         fprintf(stderr, "szpontinstall: %s: %s\n", disk, error);
+        if (mode == INSTALL)
+            fprintf(stderr, "szpontinstall: %s\n", prepared.modified
+                    ? "installation incomplete; disk may have been modified"
+                    : "installation aborted; disk was not modified");
         return 1;
+    }
+    if (mode == INSTALL) {
+        puts("Installation complete. UEFI boot files and Ext2 system verified.");
+        return 0;
     }
     if (mode == DEPLOY) {
         puts("System deployed and verified. Boot files still need to be installed; disk is not bootable yet.");
@@ -562,7 +642,10 @@ static void usage(FILE *stream) {
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                    "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
+                    "--install (root): erase a fresh disk and verify UEFI boot files and the live system.\n"
+                    "Both paths must match exactly. Destroys data.\n"
                     "--deploy (root): erase and prepare a fresh disk, copy the live system and verify it.\n"
                     "Destroys data. Does not install a bootloader.\n"
                     "--list and --dry-run read sysfs only. No options: list and help.\n"
@@ -610,6 +693,8 @@ int main(int argc, char **argv) {
             mode = PREPARE_DISK;
         } else if (!strcmp(argv[i], "--deploy") && mode == DEFAULT) {
             mode = DEPLOY;
+        } else if (!strcmp(argv[i], "--install") && mode == DEFAULT) {
+            mode = INSTALL;
         } else if (!strcmp(argv[i], "--confirm-erase") && !confirm && i + 1 < argc) {
             confirm = argv[++i];
         } else if (!strcmp(argv[i], "--disk") && !disk && i + 1 < argc &&
@@ -621,8 +706,9 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    bool commit = mode == WRITE_GPT || mode == PREPARE_DISK || mode == DEPLOY;
-    const char *option = mode == DEPLOY ? "--deploy" : mode == PREPARE_DISK ? "--prepare-disk" : "--write-gpt";
+    bool commit = mode == WRITE_GPT || mode == PREPARE_DISK || mode == DEPLOY || mode == INSTALL;
+    const char *option = mode == INSTALL ? "--install" : mode == DEPLOY ? "--deploy" :
+                         mode == PREPARE_DISK ? "--prepare-disk" : "--write-gpt";
     if ((commit || confirm) && (!commit || !disk || !confirm || strcmp(disk, confirm))) {
         fprintf(stderr, "szpontinstall: %s requires matching --disk and --confirm-erase paths\n", option);
         return 2;
