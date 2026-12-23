@@ -4,6 +4,7 @@
 #include <string.h>
 #include "install_engine.h"
 #include "install_inventory.h"
+#include "install_interactive.h"
 
 /* Both size and start count 512-byte units, even on 4Kn disks. */
 static const char *iec(uint64_t blocks, char out[32]) {
@@ -496,7 +497,8 @@ static void usage(FILE *stream) {
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX\n"
-                    "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                     "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                     "       szpontinstall --interactive\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
                     "--verify: check installation metadata and required files against this ISO read-only.\n"
@@ -528,6 +530,8 @@ int main(int argc, char **argv) {
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = 0;
     bool list = false;
+    if (argc == 2 && !strcmp(argv[1], "--interactive"))
+        return install_interactive(inventory_warning, progress);
     if (argc == 2 && !strcmp(argv[1], "--verify-source"))
         return run((install_request_t){.mode = INSTALL_VERIFY_SOURCE}, "--verify-source");
     if (argc == 2 && !strcmp(argv[1], "--help")) {
