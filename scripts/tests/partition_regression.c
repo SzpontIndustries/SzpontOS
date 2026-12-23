@@ -779,9 +779,10 @@ static unsigned fat_buffers, fat_releases, fail_write_stage;
 static bool installing, deployed, esp_synced, esp_verified;
 
 /* Stop at the mount boundary, after the whole-disk descriptor is closed. */
-int install_deploy(const install_manifest_t *manifest, const char *device, const uint8_t uuid[16]) {
+int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root) {
     CHECK(installing && manifest && rescanned && !deployed && !strcmp(device, "/dev/root"));
-    CHECK(fcntl(device_fd, F_GETFD) == -1 && errno == EBADF && uuid[0] == 0xff);
+    CHECK(fcntl(device_fd, F_GETFD) == -1 && errno == EBADF && root->ext2_uuid[0] == 0xff);
+    CHECK(strlen(root->partuuid) == 36);
     deployed = true;
     return !strcmp(cli_case, "install-deploy");
 }

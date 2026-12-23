@@ -72,6 +72,8 @@ def deployment_manifest(source_dir, members):
     records = bytearray()
     runtime = ('dev', 'proc', 'sys', 'tmp', 'mnt', 'run', 'var/run')
     for item in sorted(members, key=lambda m: os.fsencode(m.name)):
+        if item.name == 'etc/fstab' and item.isfile():
+            continue  # The installed table belongs to the target GPT, not the live archive.
         if any(item.name.startswith(d + '/') for d in runtime):
             continue
         path = os.fsencode(item.name)

@@ -6,7 +6,7 @@ from pathlib import Path
 import time
 
 from test_kernel import require
-from test_partitions import Guest
+from disk_test import Guest
 
 
 def main():

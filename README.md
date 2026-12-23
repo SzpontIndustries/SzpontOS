@@ -308,7 +308,17 @@ Przed wyświetleniem planu instalator generuje w pamięci ochronny MBR i obie ko
 
 Poprawna MBR lub GPT oznacza, że proponowany układ zastąpiłby istniejącą tablicę. Przy `unrecognized` dane nadal mogą być obecne. Plan nie potwierdza bezpieczeństwa nadpisania. Instalator odmawia planowania dla partycji, dysku zamontowanego, tylko do odczytu lub za małego, przy nieznanym stanie dostępu lub montowania, błędnej geometrii oraz uszkodzonej tablicy lub niepewnym wyniku skanowania.
 
-**Oba tryby zapisu zastępują tablicę partycji i mogą spowodować utratę danych.** Sprawdź model, rozmiar i plan przez `--list` i `--dry-run`. Wybierz **jedno** z poniższych poleceń. Zastąp oba wystąpienia `/dev/sdX` dokładnie tą samą ścieżką całego dysku.
+**Tryby zapisu zastępują tablicę partycji i mogą spowodować utratę danych.** Sprawdź model, rozmiar i plan przez `--list` i `--dry-run`. Wybierz **jedno** z poniższych poleceń. Zastąp oba wystąpienia `/dev/sdX` dokładnie tą samą ścieżką całego dysku.
+
+Aby zainstalować system UEFI, uruchom z ISO jako root na pustym dysku bez wykrytych partycji (co najmniej 8706 MiB):
+
+```sh
+szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX
+```
+
+Instalator sprawdza źródła, tworzy GPT, zapisuje Limine, jądro i archiwum ratunkowe na ESP FAT32 oraz kopiuje system na Ext2. Limine i `/etc/fstab` wskazują tę samą partycję przez PARTUUID; `/home` znajduje się na `/`. Po weryfikacji systemu w trybie tylko do odczytu wykonaj `poweroff`, odłącz ISO i uruchom dysk przez UEFI.
+
+`make check-installer-uefi` (profil narzędzi `uefi`) wykonuje tę instalację z ISO CLI na tymczasowym obrazie sparse, sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Drugi start zmienia dysk z `sda` na `sdb` i sprawdza trwałość danych. Logi konsoli i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
 Aby przygotować dysk z pustymi systemami plików, uruchom:
 

@@ -24,8 +24,9 @@ static ssize_t test_write(int fd, const void *data, size_t size) {
     return write(fd, data, short_write ? size - 1 : size);
 }
 
+static struct statfs available = {.f_type = 0xef53, .f_bsize = 4096};
 static int no_space(struct statfs *stats) {
-    *stats = (struct statfs){.f_type = 0xef53, .f_bsize = 4096, .f_ffree = 1000};
+    *stats = available;
     return 0;
 }
 
@@ -123,6 +124,47 @@ static void boot_readers(void) {
     assert(open("/dev/null", O_RDONLY) == next && !close(next));
 }
 
+static void metadata_tests(install_manifest_t *m) {
+    assert(!lookup(m, m->count, FSTAB));
+    unsigned i = lookup(m, m->count, "etc/rc") - m->entries;
+    strcpy(m->entries[i].path, FSTAB);
+    assert(!valid_entry(m, i));
+    strcpy(m->entries[i].path, "etc/rc");
+
+    fstab_t table;
+    install_root_t root = {.partuuid = "01234567-89ab-4cde-8012-3456789abcde"};
+    assert(!make_fstab(&table, NULL) && !make_fstab(&table, &root));
+    root.ext2_uuid[15] = 1;
+    assert(make_fstab(&table, &root));
+    assert(!strcmp(table.text, "PARTUUID=01234567-89ab-4cde-8012-3456789abcde / ext2 rw 0 1\n"));
+    assert(!table.entry.uid && !table.entry.gid && table.entry.mode == 0644);
+    available.f_bavail = m->blocks + 1;
+    available.f_ffree = m->count + 1;
+    assert(mounted_pass(m, &root, &table, false) < 0);
+    available.f_bavail++;
+    available.f_ffree--;
+    assert(mounted_pass(m, &root, &table, false) < 0);
+
+    /* The host fixture runs without privileges. */
+    table.entry.uid = getuid();
+    table.entry.gid = getgid();
+    const char *path = "target/" FSTAB;
+    assert(!deploy_fstab(&table, path, false) && !deploy_fstab(&table, path, true));
+    assert(deploy_fstab(&table, path, false) < 0);
+    assert(!chmod(path, 0600) && deploy_fstab(&table, path, true) < 0);
+    int fd = open(path, O_WRONLY);
+    assert(fd >= 0 && !chmod(path, 0644) && pwrite(fd, "9", 1, 9) == 1 && !close(fd));
+    assert(deploy_fstab(&table, path, true) < 0);
+    root.partuuid[36] = 'x';
+    assert(!make_fstab(&table, &root));
+    strcpy(root.partuuid, "00000000-0000-0000-0000-000000000000");
+    assert(!make_fstab(&table, &root));
+    root.partuuid[0] = 'g';
+    assert(!make_fstab(&table, &root));
+    root.partuuid[0] = 0;
+    assert(!make_fstab(&table, &root));
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) {
         int rc = installer_main(argc, argv);
@@ -145,10 +187,10 @@ int main(int argc, char **argv) {
     strcpy(m->entries[0].link, "/");
     assert(!valid_entry(m, 1));
     m->entries[0] = first;
-    assert(mounted_pass(m, (uint8_t[16]){0}, false) < 0);
     assert(!mkdir("target", 0700));
     assert(!populate(m, "live", "target", false));
     assert(!populate(m, "live", "target", true));
+    metadata_tests(m);
     int fd = open("target/bin/sh", O_WRONLY);
     assert(fd >= 0 && write(fd, "!", 1) == 1 && !close(fd));
     assert(populate(m, "live", "target", true) < 0);

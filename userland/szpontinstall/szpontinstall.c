@@ -22,7 +22,8 @@
 
 typedef enum { DEFAULT, LIST, PLAN, WRITE_GPT, PREPARE_DISK, DEPLOY, INSTALL } install_mode_t;
 typedef struct {
-    uint8_t metadata[INSTALL_GPT_MAX], uuid[16];
+    uint8_t metadata[INSTALL_GPT_MAX];
+    install_root_t root;
     bool modified;
 } prepared_t;
 typedef enum { ABSENT, READ_ERROR, INVALID, PRESENT } state_t;
@@ -390,16 +391,14 @@ static int read_config(void *source, uint64_t offset, uint8_t *buf, size_t len) 
     return 0;
 }
 
-static bool make_config(limine_config_t *config, layout_t plan, const uint8_t *metadata) {
-    char uuid[37];
-    if (!partition_guid(uuid, plan, metadata, 1)) return false;
+static bool make_config(limine_config_t *config, const install_root_t *root) {
     static const char entry[] = "    protocol: limine\n    resolution: 1280x800x32\n"
                                 "    kernel_path: boot():/boot/szpontos-kernel\n"
                                 "    module_path: boot():/boot/initramfs.tar\n";
     int n = snprintf(config->text, sizeof(config->text),
                      "timeout: 0\nserial: yes\n\n/SzpontOS\n%s"
                      "    cmdline: root=PARTUUID=%s rootfstype=ext2 rw\n"
-                     "\n/SzpontOS rescue\n%s    cmdline: rescue\n", entry, uuid, entry);
+                     "\n/SzpontOS rescue\n%s    cmdline: rescue\n", entry, root->partuuid, entry);
     if (n <= 0 || (size_t)n >= sizeof(config->text)) return false;
     config->len = n;
     return true;
@@ -470,8 +469,12 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
             return "FAT32: cannot generate volume ID";
         error = fat32_error(install_fat32_prepare(plan, serial, &esp));
         if (error) goto cleanup;
+        if (!partition_guid(prepared->root.partuuid, plan, metadata, 1)) {
+            error = "invalid root PARTUUID";
+            goto cleanup;
+        }
         if (boot) {
-            if (!make_config(&config, plan, metadata)) {
+            if (!make_config(&config, &prepared->root)) {
                 error = "ESP: cannot generate Limine configuration";
                 goto cleanup;
             }
@@ -482,7 +485,7 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
         }
         error = ext2_error(install_ext2_prepare(plan, &root));
         if (error) goto cleanup;
-        install_ext2_uuid(root, prepared->uuid);
+        install_ext2_uuid(root, prepared->root.ext2_uuid);
         puts("GPT: writing and verifying partition table...");
     }
     /* The writer compares the plan to GET_RESERVED_INFO and fstat on fd
@@ -540,7 +543,7 @@ static const char *deploy_root(const char *name, layout_t plan, const prepared_t
     char path[40];
     snprintf(path, sizeof(path), "/dev/%s", root->name);
     printf("Root: %s PARTUUID=%s\n", path, root->partuuid);
-    error = install_deploy(manifest, path, prepared->uuid) ? "deployment incomplete; disk modified" : NULL;
+    error = install_deploy(manifest, path, &prepared->root) ? "deployment incomplete; disk modified" : NULL;
 done:
     free(list);
     return error;

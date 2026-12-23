@@ -2,11 +2,9 @@
 """Check partition isolation, identifiers and damaged GPTs on disposable disk images."""
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import shlex
 import platform
@@ -14,82 +12,15 @@ import struct
 import subprocess
 import tempfile
 import tarfile
-import time
 import uuid
 import zlib
 
 from make_ext2_disk import make_ext2_image
+from disk_test import Guest, prepared_gpt, validate_gpt
 from test_kernel import require
 from uefi_tools import DependencyError, check_tools
 
 MIB = 1024 * 1024
-
-
-class Guest:
-    def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None):
-        self.log = iso.parent / f"partitions-{name}.log"
-        self.output = bytearray()
-        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", str(cpus),
-                "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
-                "-boot", "d", "-cdrom", str(iso)]
-        # Leave the third AHCI port to the boot CD.
-        require(len(disks) <= 5, "too many AHCI disks")
-        for index, (disk, port) in enumerate(zip(disks, (0, 1, 3, 4, 5))):
-            if index == 0 and fail_write_lba is not None:
-                drive = {'driver': 'blkdebug', 'node-name': 'd0',
-                         'image': {'driver': 'file', 'filename': str(disk), 'locking': 'on'},
-                         'inject-error': [{'event': 'none', 'iotype': 'write', 'errno': 5, 'sector': fail_write_lba}]}
-                args.extend(['-blockdev', json.dumps(drive)])
-            else:
-                args.extend(["-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=d{index},file.locking=on"])
-            args.extend(["-device", f"ide-hd,drive=d{index},bus=ide.{port},logical_block_size={sector},physical_block_size={sector}"])
-        metadata = {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                    "qemu": subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0],
-                    "profile": "cli", "firmware": "SeaBIOS", "cpus": cpus, "disk": "AHCI",
-                    "logical_sector_size": sector, "command": args}
-        self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
-        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-    def __enter__(self):
-        try:
-            self.boot = self.until(r"Type 'help'[\s\S]*?[#$] ")
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
-        return self
-
-    def __exit__(self, *_):
-        self.proc.terminate()
-        try:
-            tail, _ = self.proc.communicate(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            tail, _ = self.proc.communicate()
-        self.output.extend(tail)
-        self.log.write_bytes(self.output)
-
-    def until(self, pattern, timeout=40):
-        offset = len(self.output)
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and len(self.output) - offset < MIB:
-            if not select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-                break
-            data = os.read(self.proc.stdout.fileno(), 8192)
-            if not data:
-                break
-            self.output.extend(data)
-            text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", self.output[offset:].decode(errors="replace")).replace("\r", "")
-            if re.search(pattern, text):
-                return text
-        raise RuntimeError(f"missing {pattern!r}, see {self.log}")
-
-    def command(self, command, status=0, timeout=40):
-        self.proc.stdin.write((command + "; echo __PART_STATUS_$?\n").encode())
-        self.proc.stdin.flush()
-        text = self.until(r"(?m)^__PART_STATUS_\d+\n", timeout)
-        actual = int(re.search(r"(?m)^__PART_STATUS_(\d+)", text)[1])
-        require(actual == status, f"{command}: status {actual}, expected {status}\n{text[-1200:]}")
-        return text
 
 
 def make_disk(path, scheme, sector, filesystem, size_mib=48):
@@ -257,6 +188,7 @@ def deployment_host(folder, root, cc, cli):
         (live / name).write_bytes(bytes(range(256)) * 131)
         (live / name).chmod(0o751)
     (live / 'lib/libpthread.so').symlink_to('libc.so')
+    (live / 'etc/fstab').write_text('/dev/live /home ext2 ro 0 0\n')
     with tarfile.open(work / 'live.tar', 'w') as archive:
         for path in live.iterdir():
             archive.add(path, arcname=path.name)
@@ -650,41 +582,6 @@ def generated_gpt(parser, iso, folder, sector, total, ranges):
                    0 if status == 'rejected' else 2, entries[1][2], status, True, f'installer:{entries[0][2]}')
 
 
-def validate_gpt(raw, sector, total, ranges):
-    last = total - 1
-    first_usable = 2 + 16384 // sector
-    backup = last - 16384 // sector
-    split = first_usable * sector
-    require(len(raw) == 3 * sector + 32768, 'metadata size')
-    pmbr = bytearray(sector)
-    struct.pack_into('<8sII', pmbr, 446, bytes.fromhex('00000200eeffffff'), 1, min(last, 0xffffffff))
-    pmbr[510:512] = b'\x55\xaa'
-    require(raw[:sector] == pmbr, 'protective MBR')
-    table = raw[2 * sector:split]
-    require(table == raw[split:-sector] and not any(table[256:]), 'GPT entry copies')
-    ids = [uuid.UUID(bytes_le=raw[sector+56:sector+72])]
-    for offset, current, other, entries in [(sector, 1, last, 2), (len(raw)-sector, last, 1, backup)]:
-        header = bytearray(raw[offset:offset+sector])
-        crc, = struct.unpack_from('<I', header, 16)
-        struct.pack_into('<I', header, 16, 0)
-        require(crc == zlib.crc32(header[:92]) and not any(header[92:]), 'GPT header CRC/padding')
-        require(struct.unpack_from('<8sIIIIQQQQ16sQIII', header) ==
-                (b'EFI PART', 65536, 92, 0, 0, current, other, first_usable, backup-1,
-                 ids[0].bytes_le, entries, 128, 128, zlib.crc32(table)), 'GPT header fields')
-    types = ['c12a7328-f81f-11d2-ba4b-00a0c93ec93b', '0fc63daf-8483-4772-8e79-3d69d8477de4']
-    partitions = []
-    for i, (start, end) in enumerate(ranges):
-        kind, guid, first, final, attrs, name = struct.unpack_from('<16s16sQQQ72s', table, 128*i)
-        ids.append(uuid.UUID(bytes_le=guid))
-        partitions.append((first, final + 1, str(ids[-1])))
-        label = ('SzpontESP', 'SzpontRoot')[i]
-        require(kind == uuid.UUID(types[i]).bytes_le and name == label.encode('utf-16le').ljust(72, b'\0')
-                and not attrs and first_usable <= first <= final < backup
-                and (first, final + 1) == (start, end), f'GPT entry {i+1}')
-    require(len(set(ids)) == 3 and all(g.version == 4 for g in ids), 'GPT GUIDs')
-    return partitions
-
-
 def check_sysfs(guest, device, attrs):
     for key, expected in attrs.items():
         text = guest.command(f'cat /sys/class/block/{device}/{key}')
@@ -837,15 +734,6 @@ def deploy_system(iso, folder):
         require('libpthread.so' in guest.command('ls /mnt/lib'), 'missing installed symlink')
         guest.command('umount /mnt')
     print('PASS deploy: verified CLI system, read-only remount and mounted disk refusal', flush=True)
-
-
-def prepared_gpt(image):
-    size = image.stat().st_size
-    with image.open('rb') as disk:
-        primary = disk.read(34 * 512)
-        disk.seek(size - 33 * 512)
-        return validate_gpt(primary + disk.read(), 512, size // 512,
-                            [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
 
 
 def check_prepared_filesystems(image, entries):

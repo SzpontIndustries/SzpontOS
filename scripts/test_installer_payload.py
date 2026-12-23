@@ -71,6 +71,8 @@ class InstallerPayload(unittest.TestCase):
                     manifest = live.extractfile('etc/szpontinstall.manifest').read()
                     paths = {row[0].rstrip(b'\0') for row in self.records(manifest, b'SZDEP001', '<15x256s105x')}
                     self.assertIn(b'usr/bin/szpontinstall', paths)
+                    self.assertIn('etc/fstab', live.getnames())
+                    self.assertNotIn(b'etc/fstab', paths)
                     self.assertFalse(any(p.split(b'/')[0] == b'szpontinstall' for p in paths))
                     inventory = live.extractfile('szpontinstall/inventory').read()
                     assets = {}

@@ -19,6 +19,7 @@
 #define LIVE_ROOT ""
 #endif
 #define MANIFEST "/etc/szpontinstall.manifest"
+#define FSTAB "etc/fstab"
 
 /* Little-endian USTAR metadata from scripts/make_initramfs.py. */
 typedef struct {
@@ -76,6 +77,7 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
         e->path[0] == '/' || strlen(e->path) + sizeof(TARGET "/") > 256 ||
         (i && strcmp(e[-1].path, e->path) >= 0)) return false;
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;
+    if (!strcmp(e->path, FSTAB)) return false;
     if ((e->kind == 'l') != !!e->link[0] || (e->kind != 'f' && (e->size || e->crc))) return false;
     const char *runtime[] = {"dev", "proc", "sys", "tmp", "mnt", "run", "var/run"};
     for (unsigned j = 0; j < sizeof(runtime) / sizeof(*runtime); j++) {
@@ -229,14 +231,58 @@ static int populate(const install_manifest_t *m, const char *source, const char 
     return 0;
 }
 
-static int mounted_pass(const install_manifest_t *m, const uint8_t uuid[16], bool verify) {
+typedef struct {
+    entry_t entry;
+    char text[80];
+} fstab_t;
+
+static bool make_fstab(fstab_t *table, const install_root_t *root) {
+    if (!root || !memcmp(root->ext2_uuid, (uint8_t[16]){0}, 16) || root->partuuid[36]) return false;
+    bool nonzero = false;
+    for (unsigned i = 0; i < 36; i++) {
+        char c = root->partuuid[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else {
+            if (!c || !strchr("0123456789abcdefABCDEF", c)) return false;
+            if (c != '0') nonzero = true;
+        }
+    }
+    if (!nonzero) return false;
+    int n = snprintf(table->text, sizeof(table->text), "PARTUUID=%s / ext2 rw 0 1\n", root->partuuid);
+    if (n <= 0 || (size_t)n >= sizeof(table->text)) return false;
+    table->entry = (entry_t){.path = FSTAB, .kind = 'f', .mode = 0644, .size = n,
+                             .crc = install_crc32(0, table->text, n)};
+    return true;
+}
+
+static int deploy_fstab(const fstab_t *table, const char *path, bool verify) {
+    const entry_t *e = &table->entry;
+    if (verify) {
+        if (check_entry(e, path, true)) return -1;
+        return stream(e, path, NULL);
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return io_failure("create fstab", path);
+    ssize_t written;
+    do written = write(fd, table->text, e->size); while (written < 0 && errno == EINTR);
+    int rc = written == (ssize_t)e->size ? 0 : fail("fstab write failed", path);
+    if (close(fd)) return io_failure("close fstab", path);
+    if (rc) return rc;
+    if (chown(path, e->uid, e->gid) || chmod(path, e->mode)) return io_failure("set owner/mode", path);
+    return 0;
+}
+
+static int mounted_pass(const install_manifest_t *m, const install_root_t *root, const fstab_t *table, bool verify) {
     struct statfs fs;
     if (statfs(TARGET, &fs)) return io_failure("statfs", TARGET);
-    if (fs.f_type != 0xef53 || fs.f_bsize != 4096 || memcmp(&fs.f_fsid, uuid, sizeof(fs.f_fsid)) ||
+    if (fs.f_type != 0xef53 || fs.f_bsize != 4096 || memcmp(&fs.f_fsid, root->ext2_uuid, sizeof(fs.f_fsid)) ||
         !!(fs.f_flags & MS_RDONLY) != verify) return fail("unexpected Ext2 identity or mount mode", TARGET);
-    if (!verify && (fs.f_bavail < m->blocks || fs.f_ffree < m->count))
+    /* One extra inode, one data block and room for a directory expansion. */
+    if (!verify && (fs.f_bavail < m->blocks + 2 || fs.f_ffree < m->count + 1))
         return fail("insufficient space or free inodes for system", TARGET);
     if (populate(m, LIVE_ROOT, TARGET, verify)) return -1;
+    if (deploy_fstab(table, TARGET "/" FSTAB, verify)) return -1;
     if (verify) return 0;
     int fd = open(TARGET, O_RDONLY | O_DIRECTORY);
     if (fd < 0) return io_failure("open for sync", TARGET);
@@ -244,7 +290,9 @@ static int mounted_pass(const install_manifest_t *m, const uint8_t uuid[16], boo
     return close(fd) ? io_failure("close after sync", TARGET) : rc;
 }
 
-int install_deploy(const install_manifest_t *m, const char *device, const uint8_t uuid[16]) {
+int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root) {
+    fstab_t table;
+    if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
     /* statfs exposes only the first eight UUID bytes. Check the complete
      * superblock identity before even a writable mount can modify metadata. */
     uint8_t sb[120];
@@ -253,17 +301,17 @@ int install_deploy(const install_manifest_t *m, const char *device, const uint8_
     if (fd < 0) return io_failure("open prepared partition", device);
     bool matches = !fstat(fd, &st) && S_ISBLK(st.st_mode) &&
                    pread(fd, sb, sizeof(sb), 1024) == (ssize_t)sizeof(sb) &&
-                   sb[56] == 0x53 && sb[57] == 0xef && !memcmp(sb + 104, uuid, 16);
+                   sb[56] == 0x53 && sb[57] == 0xef && !memcmp(sb + 104, root->ext2_uuid, 16);
     if (close(fd) || !matches) return fail("cannot verify prepared Ext2 UUID", device);
     if (mkdir(TARGET, 0700)) return io_failure("create private mountpoint", TARGET);
     int rc = -1;
     for (int pass = 0; pass < 2; pass++) {
-        printf("%s %lu bytes on %s...\n", pass ? "Verifying" : "Deploying", (unsigned long)m->bytes, device);
+        printf("%s %lu bytes on %s...\n", pass ? "Verifying" : "Deploying", (unsigned long)m->bytes + table.entry.size, device);
         if (mount(device, TARGET, "ext2", pass ? MS_RDONLY : 0, NULL)) {
             rc = io_failure("mount Ext2", device);
             break;
         }
-        rc = mounted_pass(m, uuid, pass != 0);
+        rc = mounted_pass(m, root, &table, pass != 0);
         if (umount(TARGET)) return io_failure("unmount failed; check mount before retry", TARGET);
         if (rc) break;
     }

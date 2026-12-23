@@ -1,0 +1,336 @@
+"""Shared serial QEMU guests, offline disk inspection and cold-boot checks."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import socket
+import struct
+import subprocess
+import tarfile
+import time
+import uuid
+import zlib
+
+from test_kernel import require
+
+MIB = 1024 * 1024
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+class Guest:
+    def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None):
+        self.log = iso.parent / f"partitions-{name}.log"
+        self.output = bytearray()
+        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", str(cpus),
+                "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
+                "-boot", "d", "-cdrom", str(iso)]
+        # Leave the third AHCI port to the boot CD.
+        require(len(disks) <= 5, "too many AHCI disks")
+        for index, (disk, port) in enumerate(zip(disks, (0, 1, 3, 4, 5))):
+            if index == 0 and fail_write_lba is not None:
+                drive = {'driver': 'blkdebug', 'node-name': 'd0',
+                         'image': {'driver': 'file', 'filename': str(disk), 'locking': 'on'},
+                         'inject-error': [{'event': 'none', 'iotype': 'write', 'errno': 5, 'sector': fail_write_lba}]}
+                args.extend(['-blockdev', json.dumps(drive)])
+            else:
+                args.extend(["-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=d{index},file.locking=on"])
+            args.extend(["-device", f"ide-hd,drive=d{index},bus=ide.{port},logical_block_size={sector},physical_block_size={sector}"])
+        metadata = {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                    "qemu": subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0],
+                    "profile": "cli", "firmware": "SeaBIOS", "cpus": cpus, "disk": "AHCI",
+                    "logical_sector_size": sector, "command": args}
+        self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def __enter__(self):
+        try:
+            self.boot = self.until(r"Type 'help'[\s\S]*?[#$] ")
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, *_):
+        self.proc.terminate()
+        try:
+            tail, _ = self.proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            tail, _ = self.proc.communicate()
+        self.output.extend(tail)
+        self.log.write_bytes(self.output)
+
+    def until(self, pattern, timeout=40):
+        offset = len(self.output)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and len(self.output) - offset < MIB:
+            if not select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
+                break
+            data = os.read(self.proc.stdout.fileno(), 8192)
+            if not data:
+                break
+            self.output.extend(data)
+            text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", self.output[offset:].decode(errors="replace")).replace("\r", "")
+            if re.search(pattern, text):
+                return text
+        raise RuntimeError(f"missing {pattern!r}, see {self.log}")
+
+    def command(self, command, status=0, timeout=40):
+        self.proc.stdin.write((command + "; echo __PART_STATUS_$?\n").encode())
+        self.proc.stdin.flush()
+        text = self.until(r"(?m)^__PART_STATUS_\d+\n", timeout)
+        actual = int(re.search(r"(?m)^__PART_STATUS_(\d+)", text)[1])
+        require(actual == status, f"{command}: status {actual}, expected {status}\n{text[-1200:]}")
+        return text
+
+    def poweroff(self):
+        self.proc.stdin.write(b"poweroff\n")
+        self.proc.stdin.flush()
+        output = self.until(r"System halted|Power down machine", timeout=30)
+        self.proc.wait(timeout=15)
+        require(self.proc.returncode == 0, f"shutdown failed: {self.log}")
+        return output
+
+
+class UefiGuest(Guest):
+    def __init__(self, build, image, variables, code, cpus, phase, spare=None, fault=None, qmp=None):
+        self.log = build / f"uefi-{cpus}cpu-{phase}.log"
+        self.output = bytearray()
+        self.qmp_path = qmp
+        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", str(cpus),
+                "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
+                "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
+                "-drive", f"if=pflash,format=raw,file={str(variables).replace(',', ',,')}",
+                ]
+        if spare:
+            args.extend(["-drive", f"if=none,id=spare,format=raw,file={str(spare).replace(',', ',,')},file.locking=on",
+                         "-device", "ide-hd,drive=spare,bus=ide.0"])
+        if qmp:
+            args.extend(["-qmp", f"unix:{qmp},server=on,wait=off"])
+        if fault:
+            drive = {"driver": "blkdebug", "config": str(fault), "node-name": "system",
+                     "image": {"driver": "file", "filename": str(image), "locking": "on"}}
+            args.extend(["-blockdev", json.dumps(drive)])
+        elif qmp:
+            drive = {"driver": "raw", "node-name": "system",
+                     "file": {"driver": "file", "node-name": "system-file", "filename": str(image), "locking": "on"}}
+            args.extend(["-blockdev", json.dumps(drive)])
+        else:
+            args.extend(["-drive", f"if=none,id=system,format=raw,file={str(image).replace(',', ',,')},file.locking=on"])
+        args.extend(["-device", f"ide-hd,id=uefi-system,drive=system,bus=ide.{1 if spare else 0},bootindex=0,werror=report"])
+        metadata = {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+                    "qemu": subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0],
+                    "firmware": str(code), "profile": "cli installed", "cpus": cpus, "disk": "AHCI", "command": args}
+        self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def qmp(self, command, **arguments):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(10)
+            connection.connect(str(self.qmp_path))
+            with connection.makefile("rwb", buffering=0) as channel:
+                require("QMP" in json.loads(channel.readline()), "missing QMP greeting")
+                for request, params in (("qmp_capabilities", {}), (command, arguments)):
+                    channel.write((json.dumps({"execute": request, "arguments": params}) + "\n").encode())
+                    while True:
+                        reply = json.loads(channel.readline())
+                        require("error" not in reply, f"QMP {request}: {reply}")
+                        if "return" in reply:
+                            break
+                return reply["return"]
+
+    def flush_errors(self, enabled, release_offset=None):
+        """Arm blkdebug after boot, without depending on a count of early flushes."""
+        self.qmp("stop")
+        try:
+            if enabled:
+                self.qmp("blockdev-add", driver="blkdebug", **{
+                    "node-name": "flush-errors", "image": "system-file",
+                    "inject-error": [{"event": "none", "iotype": "flush", "errno": 5},
+                                     {"event": "pwritev_zero", "iotype": "flush", "errno": 0}]})
+            else:
+                # Reopen flushes the old child, so first clear its error rule.
+                # Only this host command uses WRITE_ZEROES; guest AHCI writes
+                # use ordinary writes. The caller reserves an unused GPT gap.
+                require(release_offset is not None, "missing fault-release sector")
+                output = self.qmp("human-monitor-command", **{
+                    "command-line": f'qemu-io -d uefi-system "write -z -q {release_offset} 512"'})
+                require(not output.strip(), f"cannot clear flush fault: {output}")
+            self.qmp("blockdev-reopen", options=[{
+                "driver": "raw", "node-name": "system", "file": "flush-errors" if enabled else "system-file"}])
+            if not enabled:
+                self.qmp("blockdev-del", **{"node-name": "flush-errors"})
+        finally:
+            self.qmp("cont")
+
+
+def validate_gpt(raw, sector, total, ranges):
+    last = total - 1
+    first_usable = 2 + 16384 // sector
+    backup = last - 16384 // sector
+    split = first_usable * sector
+    require(len(raw) == 3 * sector + 32768, 'metadata size')
+    pmbr = bytearray(sector)
+    struct.pack_into('<8sII', pmbr, 446, bytes.fromhex('00000200eeffffff'), 1, min(last, 0xffffffff))
+    pmbr[510:512] = b'\x55\xaa'
+    require(raw[:sector] == pmbr, 'protective MBR')
+    table = raw[2 * sector:split]
+    require(table == raw[split:-sector] and not any(table[256:]), 'GPT entry copies')
+    ids = [uuid.UUID(bytes_le=raw[sector+56:sector+72])]
+    for offset, current, other, entries in [(sector, 1, last, 2), (len(raw)-sector, last, 1, backup)]:
+        header = bytearray(raw[offset:offset+sector])
+        crc, = struct.unpack_from('<I', header, 16)
+        struct.pack_into('<I', header, 16, 0)
+        require(crc == zlib.crc32(header[:92]) and not any(header[92:]), 'GPT header CRC/padding')
+        require(struct.unpack_from('<8sIIIIQQQQ16sQIII', header) ==
+                (b'EFI PART', 65536, 92, 0, 0, current, other, first_usable, backup-1,
+                 ids[0].bytes_le, entries, 128, 128, zlib.crc32(table)), 'GPT header fields')
+    types = ['c12a7328-f81f-11d2-ba4b-00a0c93ec93b', '0fc63daf-8483-4772-8e79-3d69d8477de4']
+    partitions = []
+    for i, (start, end) in enumerate(ranges):
+        kind, guid, first, final, attrs, name = struct.unpack_from('<16s16sQQQ72s', table, 128*i)
+        ids.append(uuid.UUID(bytes_le=guid))
+        partitions.append((first, final + 1, str(ids[-1])))
+        label = ('SzpontESP', 'SzpontRoot')[i]
+        require(kind == uuid.UUID(types[i]).bytes_le and name == label.encode('utf-16le').ljust(72, b'\0')
+                and not attrs and first_usable <= first <= final < backup
+                and (first, final + 1) == (start, end), f'GPT entry {i+1}')
+    require(len(set(ids)) == 3 and all(g.version == 4 for g in ids), 'GPT GUIDs')
+    return partitions
+
+
+def prepared_gpt(image):
+    size = image.stat().st_size
+    with image.open('rb') as disk:
+        primary = disk.read(34 * 512)
+        disk.seek(size - 33 * 512)
+        return validate_gpt(primary + disk.read(), 512, size // 512,
+                            [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
+
+
+def extract(image, part, output):
+    length = (part["end"] - part["start"] + 1) * 512
+    with image.open("rb") as source, output.open("xb") as destination:
+        source.seek(part["start"] * 512)
+        while length:
+            data = source.read(min(length, MIB))
+            require(data, "short partition read")
+            if data.count(0) != len(data):
+                destination.write(data)
+            else:
+                destination.seek(len(data), os.SEEK_CUR)
+            length -= len(data)
+        destination.truncate()
+
+
+def inode(image, name):
+    text = run("debugfs", "-R", f'stat "{name}"', image, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
+    match = re.search(r"Inode: (\d+).*?Type: (\S+).*?Mode:\s+0*(\d+).*?User:\s+(\d+)\s+Group:\s+(\d+)", text, re.S)
+    require(match, f"missing inode {name}: {text}")
+    return int(match[1]), match[2], int(match[3], 8), int(match[4]), int(match[5]), text
+
+
+def check_ext2(image):
+    with image.open("rb") as disk:
+        disk.seek(1024 + 58)
+        require(disk.read(2) == b"\x01\0", f"unclean volume: {image}")
+    run("e2fsck", "-fn", image)
+
+
+def check_esp(esp, folder, kernel, limine, partuuid):
+    run("fsck.fat", "-n", esp)
+    for path, expected in (("EFI/BOOT/BOOTX64.EFI", limine / "BOOTX64.EFI"), ("boot/szpontos-kernel", kernel)):
+        output = folder / Path(path).name
+        run("mcopy", "-i", esp, "::/" + path, output)
+        require(hashlib.sha256(output.read_bytes()).digest() == hashlib.sha256(expected.read_bytes()).digest(), f"ESP {path}")
+    config = run("mtype", "-i", esp, "::/boot/limine/limine.conf", stdout=subprocess.PIPE, text=True).stdout
+    require(re.findall(r"\broot=(\S+)", config) == [f"PARTUUID={partuuid}"], "Limine root identifier")
+    rescue = folder / "rescue.tar"
+    run("mcopy", "-i", esp, "::/boot/initramfs.tar", rescue)
+    with tarfile.open(rescue) as archive:
+        names = set(archive.getnames())
+        require({"bin/init", "bin/sh", "lib/libc.so", "etc/rc"}.issubset(names), "incomplete rescue")
+        require("usr/tbin/compattest" not in names, "full rootfs was copied into rescue")
+
+
+def check_installer(guest, disk, partuuid):
+    cli = "/usr/bin/szpontinstall"
+    require(f"PARTUUID={partuuid} / ext2 rw 0 1" in guest.command("cat /etc/fstab").splitlines(), "installed fstab")
+    require("--confirm-erase" in guest.command(f"{cli} --help"), "installed help")
+    require(f"PARTUUID={partuuid}" in guest.command(f"{cli} --list"), "installed disk listing")
+    refusal = guest.command(f"{cli} --dry-run --disk /dev/{disk}", status=1)
+    require("disk or child partition is mounted" in refusal, refusal)
+    if disk == "sdb":
+        plan = guest.command(f"{cli} --dry-run --disk /dev/sda")
+        require("GPT dry-run: /dev/sda" in plan and "No writes." in plan, plan)
+
+
+def boot_check(build, image, folder, parts, code, template):
+    separate_home = len(parts) == 3
+    variables = folder / "OVMF_VARS.fd"
+    shutil.copyfile(template, variables)
+    spare = folder / "spare.img"
+    with spare.open("xb") as file:
+        file.truncate((8 if separate_home else 8706) * MIB)
+    for phase, cpus in (("first", 1), ("second", 4)):
+        disk = "sda" if phase == "first" else "sdb"
+        with UefiGuest(build, image, variables, code, cpus, phase if separate_home else "installer-" + phase,
+                       spare=spare if phase == "second" else None) as guest:
+            require(f"[BOOT] Starting /bin/init from /dev/{disk}2 as PID 1" in guest.boot, "disk init did not start")
+            mounts = guest.command("mount")
+            require(f"/dev/{disk}2 on / type ext2 (rw)" in mounts, mounts)
+            if separate_home:
+                require(f"/dev/{disk}3 on /home type ext2 (rw)" in mounts, mounts)
+            else:
+                require(" on /home " not in mounts, mounts)
+                check_installer(guest, disk, parts[1]["partuuid"])
+            refusal = guest.command(f"szpontinstall --prepare-disk --disk /dev/{disk} --confirm-erase /dev/{disk}", status=1)
+            require('disk or child partition is mounted' in refusal, refusal)
+            require(f'root=PARTUUID={parts[1]["partuuid"]}' in guest.command("cat /proc/cmdline"), "real boot command line")
+            if separate_home:
+                require("UEFI-system-image" in guest.command("cat /etc/image-test.txt"), "system partition bytes")
+            require("SzpontOS" in guest.command("/bin/uname -s"), "dynamic executable from disk")
+            if phase == "first":
+                guest.command("echo persistent-etc > /etc/persist.txt")
+                guest.command("echo persistent-usr > /usr/persist.txt")
+                guest.command("cat /bin/uname > /usr/bin/persistent-uname")
+                guest.command("chmod 755 /usr/bin/persistent-uname")
+                guest.command("echo persistent-home > /home/szpont/persist.txt")
+                guest.command("chmod 640 /etc/persist.txt")
+                guest.command("chmod 600 /home/szpont/persist.txt")
+                guest.command("chown 1000:1000 /home/szpont/persist.txt")
+            else:
+                for path, content in (("etc", "persistent-etc"), ("usr", "persistent-usr"),
+                                      ("home/szpont", "persistent-home")):
+                    require(content in guest.command(f"cat /{path}/persist.txt").splitlines(), path)
+                require("SzpontOS" in guest.command("/usr/bin/persistent-uname -s").splitlines(), "installed program did not persist")
+                if separate_home:
+                    require("ROOT_FREEZE_PASS" in guest.command("blockcheck freeze"), "root readonly transition")
+            guest.poweroff()
+        print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)
+        for part in parts[1:]:
+            extracted = folder / f"after-{phase}-{part['number']}.img"
+            extract(image, part, extracted)
+            check_ext2(extracted)
+            paths = []
+            if part["number"] == 2:
+                require(inode(extracted, "/etc/persist.txt")[2:5] == (0o640, 0, 0), "persistent mode and owner")
+                require(inode(extracted, "/usr/bin/persistent-uname")[2:5] == (0o755, 0, 0), "installed program metadata")
+                binary = folder / f"persistent-uname-{phase}"
+                run("debugfs", "-R", f'dump /usr/bin/persistent-uname "{binary}"', extracted,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                require(binary.read_bytes() == (build / "rootfs/bin/uname").read_bytes(), "installed program bytes")
+                paths.extend([("/etc/persist.txt", b"persistent-etc\n"), ("/usr/persist.txt", b"persistent-usr\n")])
+            if not separate_home or part["number"] == 3:
+                home = "/szpont/persist.txt" if separate_home else "/home/szpont/persist.txt"
+                require(inode(extracted, home)[2:5] == (0o600, 1000, 1000), "persistent home metadata")
+                paths.append((home, b"persistent-home\n"))
+            for path, content in paths:
+                data = run("debugfs", "-R", f"cat {path}", extracted, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+                require(data == content, f"persistent bytes: {path}")
