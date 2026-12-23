@@ -15,6 +15,7 @@ import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, boot_check, check_esp, check_ext2, extract,
                        inode, prepared_gpt, run)
+from library_mutations import LIBRARY_CASES, mutate_library
 from test_kernel import require
 from uefi_tools import DependencyError, check_tools
 
@@ -193,6 +194,12 @@ def mutate_fstab(root, case, guid):
     check_commit(root, guid)
 
 
+def mutate_installed_library(root, case, guid):
+    mutate_library(root, case)
+    check_commit(root, guid)
+    check_fstab(root, guid)
+
+
 def sparse_range(source, candidate, skip, seek, count):
     run("dd", f"if={source}", f"of={candidate}", "bs=1M", f"skip={skip}B", f"seek={seek}B",
         f"count={count}B", "conv=sparse,notrunc", "status=none", timeout=120)
@@ -269,13 +276,17 @@ def interruption(iso, image, folder, code, template):
     print("PASS interrupted installation before commit and UEFI rescue without ISO", flush=True)
 
 
-def rescue_variants(build, image, folder, parts, code, template, *, fstab):
+def rescue_variants(build, image, folder, parts, code, template, *, name):
     guid = parts[1]["partuuid"]
-    if fstab:
-        name, path, mutate = "fstab", FSTAB, mutate_fstab
+    if name == "library":
+        mutate = mutate_installed_library
+        cases = ("library-16-links", "missing-library", "library-cycle", "library-escape",
+                 "empty-library", "library-directory", "library-17-links")
+    elif name == "fstab":
+        path, mutate = FSTAB, mutate_fstab
         cases = ("valid", "missing", "partuuid", "ext4", "duplicate", "symlink")
     else:
-        name, path, mutate = "commit", MARKER, mutate_commit
+        path, mutate = MARKER, mutate_commit
         cases = ("valid", "missing", "uid", "gid", "mode", "partuuid", "etc-symlink")
     for case in cases:
         print(f"RUN UEFI installation {name}: {case}", flush=True)
@@ -285,8 +296,10 @@ def rescue_variants(build, image, folder, parts, code, template, *, fstab):
             shutil.copyfile(template, variables)
             boot_variant(image, candidate, parts, case, mutate)
             with UefiGuest(build, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
-                if case == "valid":
+                if case in ("valid", "library-16-links"):
                     check_disk_boot(guest, guid, "/dev/sda2")
+                elif name == "library":
+                    check_rescue(guest, f"[BOOT] Missing or invalid library {LIBRARY_CASES[case][0]}; using rescue")
                 else:
                     rejected = "/etc" if case == "etc-symlink" else path
                     check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")
@@ -530,9 +543,9 @@ def qualify_m3(iso, test_iso):
             parts = inspect(build, image, folder)
         with stage("inspect-committed"):
             inspect_from_iso(iso, image, committed=True)
-        for name in ("commit", "fstab"):
+        for name in ("commit", "fstab", "library"):
             with stage(f"{name}-rescue"):
-                rescue_variants(build, image, folder, parts, *firmware, fstab=name == "fstab")
+                rescue_variants(build, image, folder, parts, *firmware, name=name)
         with stage("duplicate-root-rescue"):
             duplicate_root_rescue(build, image, folder, parts, *firmware)
         # Persistence writes to the original disk only after all copies have booted.
@@ -553,8 +566,12 @@ def main():
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
-    scenario.add_argument("--commit-rescue", action="store_true", help="boot valid and rejected installation commits")
-    scenario.add_argument("--fstab-rescue", action="store_true", help="boot extended and rejected root fstabs")
+    scenario.add_argument("--commit-rescue", dest="rescue", action="store_const", const="commit",
+                          help="boot valid and rejected installation commits")
+    scenario.add_argument("--fstab-rescue", dest="rescue", action="store_const", const="fstab",
+                          help="boot extended and rejected root fstabs")
+    scenario.add_argument("--library-rescue", dest="rescue", action="store_const", const="library",
+                          help="boot valid and rejected installed library links")
     scenario.add_argument("--duplicate-root-rescue", action="store_true", help="boot with unique and duplicate root PARTUUIDs")
     scenario.add_argument("--interruption", action="store_true", help="kill QEMU after verification, before commit")
     args = parser.parse_args()
@@ -578,8 +595,8 @@ def main():
         parts = inspect(iso.parent, image, folder)
         if args.duplicate_root_rescue:
             return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
-        if args.commit_rescue or args.fstab_rescue:
-            return rescue_variants(iso.parent, image, folder, parts, *firmware, fstab=args.fstab_rescue)
+        if args.rescue:
+            return rescue_variants(iso.parent, image, folder, parts, *firmware, name=args.rescue)
         inspect_from_iso(iso, image, committed=True)
         boot_check(iso.parent, image, folder, parts, *firmware)
 

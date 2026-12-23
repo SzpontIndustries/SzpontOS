@@ -15,6 +15,7 @@ from make_initramfs import fix_ownership
 from make_system_disk import MAX_FILE, MAX_VOLUME, MIB, ROOT, build_image, run, target_path, verify_gpt
 from test_kernel import require
 from disk_test import UefiGuest, boot_check, check_esp, check_ext2, extract, inode
+from library_mutations import LIBRARY_CASES, mutate_library
 from uefi_tools import DependencyError, check_tools
 
 
@@ -107,52 +108,6 @@ def invalidate_init(root, case):
     check_ext2(root)
 
 
-LIBRARY_CASES = {
-    "missing-library": ("/lib/libc.so", "absent/libc.so"),
-    "rescue-only-library": ("/lib/libm.so", "/lib/real-libm.so"),
-    "library-cycle": ("/lib/libc.so", "cycle"),
-    "library-escape": ("/lib/libm.so", "../../lib/real-libm.so"),
-    "empty-library": ("/lib/libc.so", "empty"),
-    "library-directory": ("/lib/libm.so", "/etc"),
-    "long-library": ("/lib/libm.so", "/" * 256 + "lib/real-libm.so"),
-    "library-16-links": ("/lib/libm.so", "../alias/step0"),
-    "library-17-links": ("/lib/libm.so", "../alias/step0"),
-}
-
-
-def mutate_library(root, case):
-    path, target = LIBRARY_CASES[case]
-    commands = [f"rm {path}", f"symlink {path} {target}"]
-    if case == "rescue-only-library":
-        # Keep the absolute link intact; only the rescue tar retains its target.
-        commands = [f"rm {target}"]
-    elif case == "library-cycle":
-        commands.append("symlink /lib/cycle libc.so")
-    elif case == "empty-library":
-        commands.append("write /dev/null /lib/empty")
-    elif case in ("library-16-links", "library-17-links"):
-        # Count the directory link as well as the initial and step links.
-        last = 13 if case == "library-16-links" else 14
-        commands.append("symlink /alias /lib")
-        commands.extend(f"symlink /lib/step{i} step{i+1}" for i in range(last))
-        commands.append(f"symlink /lib/step{last} real-libm.so")
-    for command in commands:
-        run("debugfs", "-w", "-R", command, root, timeout=30)
-        if command.startswith("symlink "):
-            _, link, dest = command.split()
-            info = inode(root, link)
-            require(info[1] == "symlink" and re.search(rf"\bSize:\s+{len(dest)}\b", info[5]), command)
-            if len(dest) < 60:
-                require(f'Fast link dest: "{dest}"' in info[5], command)
-    if case == "rescue-only-library":
-        require(f'Fast link dest: "{target}"' in inode(root, path)[5], case)
-        result = run("debugfs", "-R", f"stat {target}", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        require(b"File not found" in result.stderr, case)
-    elif case == "empty-library":
-        require(re.search(r"\bSize:\s+0\b", inode(root, "/lib/empty")[5]), case)
-    check_ext2(root)
-
-
 def check_rescue_shell(guest):
     require("SzpontOS UEFI rescue:" in guest.boot, str(guest.log))
     mounts = guest.command("mount")
@@ -193,6 +148,7 @@ def boot_mutation_checks(build, image, folder, parts, code, template):
                 invalidate_init(root, case)
             elif case in LIBRARY_CASES:
                 mutate_library(root, case)
+                check_ext2(root)
             elif case == "segment-error":
                 blocks = run("debugfs", "-R", "blocks /bin/init", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
                 block = int(blocks.split()[1])
