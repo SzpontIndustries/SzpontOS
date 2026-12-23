@@ -8,6 +8,16 @@ import tarfile
 from verify_rootfs import target_path
 
 
+def add_boot_dirs(archive):
+    """Provide mount points for init's root switch in both installed images."""
+    existing = set(archive.getnames())
+    for name in ('rescue', 'newroot', 'run'):
+        if name not in existing:
+            info = tarfile.TarInfo(name)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            archive.addfile(fix_ownership(info))
+
+
 def fix_ownership(tarinfo):
     """Apply the target rootfs metadata, independent of the host build user."""
     arcname = tarinfo.name

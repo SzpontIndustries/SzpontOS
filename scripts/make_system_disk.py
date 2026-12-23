@@ -13,7 +13,7 @@ import tempfile
 import uuid
 import zlib
 
-from rescue_archive import add_text, elf_dependencies, fix_ownership, rescue_archive
+from rescue_archive import add_boot_dirs, add_text, elf_dependencies, fix_ownership, rescue_archive
 from uefi_tools import check_tools
 from verify_rootfs import target_path, verify_rootfs
 
@@ -76,12 +76,7 @@ def system_archive(root, output, fstab, home=False):
             else:
                 archive.addfile(info)
         if not home:
-            existing = {p.name for p in root.iterdir()}
-            for name in ("rescue", "newroot", "run"):
-                if name not in existing:
-                    info = tarfile.TarInfo(name)
-                    info.type, info.mode = tarfile.DIRTYPE, 0o755
-                    archive.addfile(fix_ownership(info))
+            add_boot_dirs(archive)
             add_text(archive, "etc/fstab", fstab)
 
 

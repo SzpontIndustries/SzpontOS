@@ -70,6 +70,9 @@ class InstallerPayload(unittest.TestCase):
                 with tarfile.open(self.output) as live:
                     manifest = live.extractfile('etc/szpontinstall.manifest').read()
                     paths = {row[0].rstrip(b'\0') for row in self.records(manifest, b'SZDEP001', '<15x256s105x')}
+                    for name in ('rescue', 'newroot', 'run'):
+                        self.assertIn(name.encode(), paths)
+                        self.assertTrue(live.getmember(name).isdir())
                     self.assertIn(b'usr/bin/szpontinstall', paths)
                     self.assertIn('etc/fstab', live.getnames())
                     self.assertNotIn(b'etc/fstab', paths)

@@ -320,6 +320,8 @@ Instalator sprawdza źródła, tworzy GPT, zapisuje Limine, jądro i archiwum ra
 
 `make check-installer-uefi` (profil narzędzi `uefi`) wykonuje tę instalację z ISO CLI na tymczasowym obrazie sparse, sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Drugi start zmienia dysk z `sda` na `sdb` i sprawdza trwałość danych. Logi konsoli i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
+`make check-installer-failures` (profil `partitions`, bez OVMF) uruchamia z ISO CLI trzy próby `--install` na tymczasowych obrazach sparse. Sprawdza odmowę zapisu na dysku z partycją oraz błędy zapisu wymuszone przez QEMU `blkdebug`: nagłówka podstawowej GPT i drugiego klastra `BOOTX64.EFI` po sformatowaniu Ext2. Każda próba ma limit 300 s na polecenie instalatora i musi zakończyć się kodem 1. Po wyłączeniu maszyny test sprawdza stan obrazu i sumę SHA-256 sąsiedniego dysku. Osobne logi i parametry QEMU znajdziesz w `build/cli/partitions-installer-{partitioned,gpt,esp}.{log,json}`.
+
 Aby przygotować dysk z pustymi systemami plików, uruchom:
 
 ```sh

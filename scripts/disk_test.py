@@ -17,6 +17,7 @@ import zlib
 from test_kernel import require
 
 MIB = 1024 * 1024
+INSTALL_RANGES = [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)]
 
 
 def run(*args, **kwargs):
@@ -170,7 +171,7 @@ class UefiGuest(Guest):
             self.qmp("cont")
 
 
-def validate_gpt(raw, sector, total, ranges):
+def validate_gpt(raw, sector, total, ranges, *, failed_primary_header=False):
     last = total - 1
     first_usable = 2 + 16384 // sector
     backup = last - 16384 // sector
@@ -179,11 +180,18 @@ def validate_gpt(raw, sector, total, ranges):
     pmbr = bytearray(sector)
     struct.pack_into('<8sII', pmbr, 446, bytes.fromhex('00000200eeffffff'), 1, min(last, 0xffffffff))
     pmbr[510:512] = b'\x55\xaa'
-    require(raw[:sector] == pmbr, 'protective MBR')
+    headers = [(sector, 1, last, 2), (len(raw)-sector, last, 1, backup)]
+    if failed_primary_header:
+        # Entries precede the primary header; the protective MBR is written last.
+        require(raw[:2 * sector] == bytes(2 * sector), 'unexpected PMBR or primary header')
+        headers = headers[1:]
+    else:
+        require(raw[:sector] == pmbr, 'protective MBR')
     table = raw[2 * sector:split]
     require(table == raw[split:-sector] and not any(table[256:]), 'GPT entry copies')
-    ids = [uuid.UUID(bytes_le=raw[sector+56:sector+72])]
-    for offset, current, other, entries in [(sector, 1, last, 2), (len(raw)-sector, last, 1, backup)]:
+    disk_id = headers[0][0] + 56
+    ids = [uuid.UUID(bytes_le=raw[disk_id:disk_id+16])]
+    for offset, current, other, entries in headers:
         header = bytearray(raw[offset:offset+sector])
         crc, = struct.unpack_from('<I', header, 16)
         struct.pack_into('<I', header, 16, 0)
@@ -205,13 +213,13 @@ def validate_gpt(raw, sector, total, ranges):
     return partitions
 
 
-def prepared_gpt(image):
+def prepared_gpt(image, *, failed_primary_header=False):
     size = image.stat().st_size
     with image.open('rb') as disk:
         primary = disk.read(34 * 512)
         disk.seek(size - 33 * 512)
-        return validate_gpt(primary + disk.read(), 512, size // 512,
-                            [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)])
+        return validate_gpt(primary + disk.read(), 512, size // 512, INSTALL_RANGES,
+                            failed_primary_header=failed_primary_header)
 
 
 def extract(image, part, output):
@@ -240,7 +248,7 @@ def check_ext2(image):
     with image.open("rb") as disk:
         disk.seek(1024 + 58)
         require(disk.read(2) == b"\x01\0", f"unclean volume: {image}")
-    run("e2fsck", "-fn", image)
+    run("e2fsck", "-fn", image, timeout=120)
 
 
 def check_esp(esp, folder, kernel, limine, partuuid):

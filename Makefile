@@ -143,6 +143,10 @@ check-uefi: iso-cli
 check-installer-uefi: iso-cli
 	@python3 scripts/test_installer_uefi.py $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-failures
+check-installer-failures: iso-cli
+	@python3 scripts/test_installer_uefi.py --failures $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 # ==============================================================================
 # Development Tooling & Compilation Database (clangd / IDE IntelliSense)
 # NOTE (single-shot fix): the DB is generated STATICALLY by

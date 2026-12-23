@@ -21,7 +21,7 @@ import io
 import struct
 import zlib
 
-from rescue_archive import fix_ownership, rescue_archive
+from rescue_archive import add_boot_dirs, fix_ownership, rescue_archive
 from verify_rootfs import verify_rootfs
 
 INSTALLER_DIR = 'szpontinstall'
@@ -209,6 +209,7 @@ def create_initramfs(source_dir, output_file, *, kernel, efi, cli=False, test_na
                 if arcname.startswith("bin/") or arcname.startswith("lib/") or arcname.endswith(".so"):
                     print(f"  + {arcname}")
 
+        add_boot_dirs(tar)
         data = deployment_manifest(source_dir, tar.getmembers())
         manifest = tarfile.TarInfo('etc/szpontinstall.manifest')
         manifest.size = len(data)
