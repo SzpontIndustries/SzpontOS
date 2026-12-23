@@ -361,7 +361,19 @@ Aby sprawdzić stan istniejącej instalacji, np. po utracie zasilania, uruchom j
 szpontinstall --inspect --disk /dev/sdX
 ```
 
-`--inspect` przyjmuje cały dysk, także tylko do odczytu. Nie przyjmuje `--confirm-erase`, nie potrzebuje manifestu ani plików EFI z ISO. Rozróżnia nierozpoznaną tablicę (np. pusty dysk) i obcy układ partycji. Tylko dla zgodnej geometrii GPT i jednoznacznego PARTUUID root montuje Ext2 w prywatnym `/install` z `MS_RDONLY`. Nie zapisuje danych ani nie publikuje partycji.
+`--inspect` przyjmuje cały dysk, także tylko do odczytu. Nie przyjmuje `--confirm-erase`, nie potrzebuje manifestu ani plików EFI z ISO. Tylko dla zgodnej geometrii GPT i jednoznacznego PARTUUID root montuje Ext2 w prywatnym `/install` z `MS_RDONLY`. Nie zapisuje danych ani nie publikuje partycji.
+
+Po udanej inspekcji jedna linia `Next step:` podpowiada dalszą czynność. W poleceniu `szpontinstall --verify --disk /dev/sdX` instalator podstawia ścieżkę wybranego dysku. Przy odmowie lub błędzie sprzątania nie podaje wskazówki.
+
+| Wynik inspekcji | Bezpieczny kolejny krok |
+| --- | --- |
+| Zgodny znacznik i `fstab` | Porównaj pliki z ISO przez `--verify`. |
+| Brak znacznika, zgodny `fstab` | Użyj `--verify`, aby sprawdzić pliki niezatwierdzonej instalacji. |
+| Wadliwy znacznik | Przy zgodnym `fstab` użyj `--verify`. Przy obu błędach zabezpiecz dane i sprawdź znacznik oraz `fstab`. |
+| Brak lub błędny wpis root w `fstab` | Zabezpiecz dane i sprawdź metadane `fstab` oraz PARTUUID. |
+| Brak lub nieprawidłowy `/etc` | Zabezpiecz dane i sprawdź typ, właściciela oraz uprawnienia `/etc`. |
+| Obcy układ partycji | Zidentyfikuj zawartość dysku i wykonaj kopię danych. |
+| Nierozpoznana tablica partycji | Zidentyfikuj zawartość i wykonaj kopię danych. Nie zakładaj, że dysk jest pusty. |
 
 Kod `0` oznacza, że uzyskano diagnozę. Inspekcja i PID 1 sprawdzają kolejno katalog `/etc`, znacznik `/etc/szpontinstall.commit` i wpis `/` w `/etc/fstab`. `/etc` musi być rzeczywistym katalogiem należącym do `root:root` (UID i GID 0), bez prawa zapisu dla grupy i pozostałych użytkowników. Instalator i `scripts/make_system_disk.py` nadają mu tryb `0755`. Tryb `0700` również spełnia warunki kontroli tożsamości.
 

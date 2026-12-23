@@ -181,25 +181,30 @@ def boot_source_host(work, binary):
 def inspection_cli(work, binary, marker, table):
     from test_installer_uefi import FILE_RESULTS, INSPECTION_MESSAGES, UNCOMMITTED
 
-    def check(state, *, bad_table=False, io=False):
+    def check(state, *, bad_table=False, io=False, disk='/dev/sda'):
         for option in ('--inspect', '--verify'):
             verify = option == '--verify'
-            result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
+            result = subprocess.run([binary, option, '--disk', disk], cwd=work, text=True,
                                     env=dict(os.environ, TEST_TABLE_IO='1') if io else None,
                                     capture_output=True, timeout=5)
             require(not os.path.lexists(work / 'mountdir'), result)
             require(result.returncode == int(io or (verify and state != 'committed')), result)
             lines = result.stdout.splitlines()
+            hint = ('Back up your data and check /etc, the commit marker and /etc/fstab.'
+                    if bad_table or state == 'invalid-etc' else f'szpontinstall --verify --disk {disk}')
+            hints = [line for line in lines if 'Next step:' in line]
+            require(hints == ([] if verify or io else [f'Next step: {hint}']) and
+                    'Next step:' not in result.stderr, result)
             if io:
                 require('cannot safely read Ext2 installation metadata' in result.stderr and
-                        not any(line.startswith(('/dev/sda:', 'Inconsistent metadata:')) for line in lines), result)
+                        not any(line.startswith((f'{disk}:', 'Inconsistent metadata:')) for line in lines), result)
             else:
                 primary = UNCOMMITTED if verify and state == 'interrupted' else INSPECTION_MESSAGES[state]
-                expected = [f'/dev/sda: {primary}']
+                expected = [f'{disk}: {primary}']
                 if state == 'invalid-commit' and bad_table:
                     expected.append(INSPECTION_MESSAGES['invalid-fstab'])
                 require(not result.stderr and [line for line in lines if line.startswith(
-                    ('/dev/sda:', 'Inconsistent metadata:'))] == expected, result)
+                    (f'{disk}:', 'Inconsistent metadata:'))] == expected, result)
             reason = 'File comparison requires a matching root entry in /etc/fstab.'
             require(lines.count(reason) == int(verify and bad_table), result)
             compare = verify and not (bad_table or io or state == 'invalid-etc')
@@ -208,6 +213,27 @@ def inspection_cli(work, binary, marker, table):
             summaries = [line for line in lines if line in FILE_RESULTS.values()]
             expected = [FILE_RESULTS['match' if compare else 'unchecked']] if verify and not io else []
             require(summaries == expected, result)
+
+    block = work / 'block'
+    other = block / 'sdb'
+    shutil.copytree(block / 'sda', other)
+    for layout, diagnosis in [('unrecognized', 'No recognized partition table; disk contents unknown.'),
+                              ('mbr', 'No matching SzpontOS GPT layout.'), ('stale', None)]:
+        (other / 'partition_table').write_text(layout + '\n')
+        result = subprocess.run([binary, '--inspect', '--disk', '/dev/sdb'], cwd=work, text=True,
+                                env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
+        require(result.returncode == int(diagnosis is None) and 'Next step:' not in result.stderr, result)
+        expected = ['Next step: Identify the disk contents and back up your data.'] if diagnosis else []
+        require([line for line in result.stdout.splitlines() if 'Next step:' in line] == expected, result)
+        if diagnosis:
+            require(f'/dev/sdb: {diagnosis}' in result.stdout.splitlines(), result)
+    (other / 'partition_table').write_text('gpt\n')
+    for name in ('sdb', 'sda'):
+        for number in (1, 2):
+            (block / f'sda{number}/parent').write_text(name + '\n')
+        if name == 'sdb':
+            check('committed', disk='/dev/sdb')
+    shutil.rmtree(other)
 
     good_marker, good_table = marker.read_bytes(), table.read_bytes()
     for commit, state in ((good_marker, 'committed'), (None, 'interrupted'), (b'broken\n', 'invalid-commit')):
@@ -423,7 +449,8 @@ def deployment_host(folder, root, cc, cli):
             'mountdir/lib/libpthread.so: symlink verification failed' in result.stderr, result)
     live.rename(work / 'offline')
     result = subprocess.run([binary, 'inspect-tests'], cwd=work, text=True, capture_output=True, timeout=10)
-    require(result.returncode == 0 and 'installation commit match' in result.stdout, result)
+    require(result.returncode == 0 and 'installation commit match' in result.stdout and
+            result.stdout.count('Next step:') == 1 and 'Next step:' not in result.stderr, result)
     for number in (1, 2):
         shutil.rmtree(work / f'block/sda{number}')
     (disk / 'partition_table').write_text('unrecognized\n')

@@ -273,6 +273,30 @@ static void print_inspection(const install_request_t *request, const install_res
         puts("File comparison requires a matching root entry in /etc/fstab.");
 }
 
+static void print_inspection_next_step(const char *disk, const install_result_t *r) {
+    switch (r->inspection) {
+    case INSPECT_UNRECOGNIZED:
+    case INSPECT_OTHER_LAYOUT:
+        puts("Next step: Identify the disk contents and back up your data.");
+        break;
+    case INSPECT_COMMITTED:
+    case INSPECT_NO_COMMIT:
+    case INSPECT_INVALID_COMMIT:
+        if (r->fstab == FSTAB_VALID) {
+            printf("Next step: szpontinstall --verify --disk %s\n", disk);
+            break;
+        }
+        /* A bad commit marker can also hide a missing or invalid fstab. */
+        /* fall through */
+    case INSPECT_INVALID_ETC:
+    case INSPECT_INVALID_FSTAB:
+        puts("Next step: Back up your data and check /etc, the commit marker and /etc/fstab.");
+        break;
+    case INSPECT_UNKNOWN:
+        break;
+    }
+}
+
 static int run(install_request_t request, const char *option) {
     install_result_t r = install_run(&request, progress, &request);
     install_mode_t mode = request.mode;
@@ -321,6 +345,7 @@ static int run(install_request_t request, const char *option) {
     if (mode == INSTALL_INSPECT) {
         print_inspection(&request, &r);
         if (r.root_path[0]) printf("Root: %s PARTUUID=%s\n", r.root_path, r.partuuid);
+        print_inspection_next_step(disk, &r);
         return 0;
     }
     if (preflight) {

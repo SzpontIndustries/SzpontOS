@@ -689,6 +689,8 @@ static void inspection_tests(void) {
     fault = BUSY;
     inspect_case(INSPECT_UNKNOWN, INSTALL_CLEANUP);
     assert(!rename(TARGET, "inspected"));
+    assert(installer_main(4, args) == 1);
+    assert(!rename(TARGET, "inspected"));
 }
 
 int main(int argc, char **argv) {
@@ -711,7 +713,10 @@ int main(int argc, char **argv) {
             }
         }
         int rc = installer_main(argc, argv);
-        if (inspecting) assert(mounts == 1 && unmounts == 1 && !syncs && !unreadable);
+        if (inspecting) {
+            int expected = getenv("TEST_NO_MOUNT") ? 0 : 1;
+            assert(mounts == expected && unmounts == expected && !syncs && !unreadable);
+        }
         assert(!target_opens);
         return rc;
     }
