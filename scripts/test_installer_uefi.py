@@ -21,6 +21,7 @@ from uefi_tools import DependencyError, check_tools
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
+INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
 CHECKPOINT = "SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT"
@@ -234,6 +235,25 @@ def check_rescue(guest, reason):
     require("SzpontOS" in guest.command("uname -s").splitlines(), f"rescue shell: {guest.log}")
 
 
+def inspect_from_iso(iso, image, *, committed):
+    state = "committed" if committed else "interrupted"
+    expected = ("/dev/sda: Root fstab and installation commit match PARTUUID. Bootability not verified."
+                if committed else
+                "/dev/sda: Root fstab matches; no commit marker. An interrupted installation is possible but not proven.")
+    before = fingerprint(image)
+    with Guest(iso, f"installer-inspect-{state}", [image], 512) as guest:
+        for _ in range(2):
+            output = guest.command(INSPECT, status=0)
+            diagnoses = [line for line in output.splitlines() if line.startswith("/dev/sda:")]
+            require(diagnoses == [expected], output)
+            mounts = guest.command("mount")
+            require("ext2" not in mounts and "/install" not in mounts, mounts)
+            require("install" not in guest.command("ls /").split(), "inspection left /install behind")
+        guest.poweroff()
+    require(fingerprint(image) == before, f"ISO inspection changed the {state} disk: {guest.log}")
+    print(f"PASS repeated read-only ISO inspection of {state} installation", flush=True)
+
+
 def interruption(iso, image, folder, code, template):
     blank(image)
     with Guest(iso, "installer-interruption", [image], 512) as guest:
@@ -241,6 +261,7 @@ def interruption(iso, image, folder, code, template):
         check_stages(output, (*SYSTEM_STAGES, CHECKPOINT))
         require(not any(stage in output for stage in COMMIT_STAGES), output)
     parts = inspect(iso.parent, image, folder, committed=False)
+    inspect_from_iso(iso, image, committed=False)
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
     with UefiGuest(iso.parent, image, variables, code, 4, "installer-interruption") as guest:
@@ -507,6 +528,8 @@ def qualify_m3(iso, test_iso):
             preflight(iso, image)
         with stage("inspect"):
             parts = inspect(build, image, folder)
+        with stage("inspect-committed"):
+            inspect_from_iso(iso, image, committed=True)
         for name in ("commit", "fstab"):
             with stage(f"{name}-rescue"):
                 rescue_variants(build, image, folder, parts, *firmware, fstab=name == "fstab")
@@ -557,6 +580,7 @@ def main():
             return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
         if args.commit_rescue or args.fstab_rescue:
             return rescue_variants(iso.parent, image, folder, parts, *firmware, fstab=args.fstab_rescue)
+        inspect_from_iso(iso, image, committed=True)
         boot_check(iso.parent, image, folder, parts, *firmware)
 
 
