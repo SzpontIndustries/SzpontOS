@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from disk_test import check_ext2, inode
-from test_installer_uefi import (FSTAB, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
+from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
                                  esp_fault_offsets, mutate_commit, mutate_metadata, verify_esp, verify_esp_from_iso)
 
@@ -110,6 +110,9 @@ class VerificationTest(unittest.TestCase):
             etc = source / "etc"
             etc.mkdir(parents=True)
             etc.chmod(0o755)
+            (source / "bin").mkdir()
+            (source / "bin/init").write_bytes(b"\x7fELF\0init")
+            (source / "bin/init").chmod(0o755)
             (etc / "fstab").write_text(f"PARTUUID={guid} / ext2 rw 0 1\n")
             (etc / Path(MARKER).name).write_text(f"SZPONTINSTALL 1\nPARTUUID={guid}\n")
             for entry in etc.iterdir():
@@ -121,6 +124,13 @@ class VerificationTest(unittest.TestCase):
             subprocess.run(["debugfs", "-w", "-f", "-", base], input="".join(commands), text=True, check=True)
             root = folder / "root.img"
             wrong = "0" + guid[1:]
+            shutil.copyfile(base, root)
+            mutate_commit(root, "partuuid-init", guid)
+            check_ext2(root)
+            self.assertEqual(contents(root, MARKER), f"SZPONTINSTALL 1\nPARTUUID={wrong}\n".encode())
+            self.assertEqual(contents(root, FSTAB), f"PARTUUID={guid} / ext2 rw 0 1\n".encode())
+            self.assertEqual(contents(root, "/bin/init"), b"\x7eELF\0init")
+
             for case in ("partuuid-fstab-missing", "partuuid-fstab-partuuid"):
                 with self.subTest(case=case):
                     shutil.copyfile(base, root)
@@ -182,6 +192,24 @@ class VerificationTest(unittest.TestCase):
         for progress in ((), (START,), (DONE,), (START, "Verified: 100/123 entries")):
             with self.subTest(progress=progress), self.assertRaises(RuntimeError):
                 self.check_response(SOURCE, *progress, line, MATCH, diagnosis=diagnosis)
+
+    @patch("test_installer_uefi.Guest")
+    def test_concurrent_commit_and_content_errors(self, guest_class):
+        marker = INSPECTION_MESSAGES["invalid-commit"]
+        line = f"/dev/sda: {marker}"
+        guest = guest_class.return_value.__enter__.return_value
+        cleanup = ["rootfs on / type ramfs", "bin etc usr"]
+        output = "\n".join((SOURCE, START, ERROR, line, FAILED))
+        guest.command.side_effect = [line, *cleanup, output, *cleanup] * 2
+        inspect_from_iso(None, Path(__file__), state="invalid-commit", variant="partuuid-init", comparison="failed")
+        self.assertEqual(guest.command.call_args_list, [call(INSPECT), call("mount"), call("ls /"),
+                                                       call(VERIFY, status=1, timeout=300), call("mount"), call("ls /")] * 2)
+        for lines in ((START, ERROR, FAILED), (START, line, FAILED), (ERROR, line, FAILED),
+                      (START, ERROR.replace("/bin/init", "/bin/sh"), line, FAILED),
+                      (START, ERROR, line, FAILED, MATCH), (START, ERROR, line, FAILED, UNCHECKED),
+                      (line, UNCHECKED), (START, DONE, line, MATCH)):
+            with self.subTest(lines=lines), self.assertRaises(RuntimeError):
+                self.check_response(SOURCE, *lines, diagnosis=marker, comparison="failed")
 
     def test_rejected_root_skips_comparison(self):
         for state in ("invalid-fstab", "invalid-etc"):

@@ -502,13 +502,14 @@ Każda kopia przechodzi dwie pary `--inspect` i `--verify` w jednej sesji ISO. P
 
 Każdy obraz startuje przez OVMF bez ISO (40 s na powłokę). Po obu przerwaniach test wymaga rescue na ramfs, braku startu dyskowego init i montowań Ext2 oraz działającego `uname -s`. Po instalacji i po rozruchu porównuje SHA-256 sąsiedniego dysku, który zmienia pozycję z `sdb` na `sda`.
 
-Dla instalacji zatwierdzonej, przerwanej i każdej z pięciu uszkodzonych kopii test dwukrotnie wykonuje `/usr/bin/szpontinstall --inspect --disk /dev/sda` w jednej sesji ISO. Za każdym razem wymaga kodu 0 i dokładnie jednej diagnozy z prefiksem `/dev/sda:`. Po każdej inspekcji sprawdza brak montowań Ext2 i katalogu `/install`, a po wyłączeniu gościa porównuje SHA-256 całego obrazu z wartością sprzed sesji.
+Dla instalacji zatwierdzonej, przerwanej i każdej z poniższych kopii test dwukrotnie wykonuje `/usr/bin/szpontinstall --inspect --disk /dev/sda` w jednej sesji ISO. Za każdym razem wymaga kodu 0 i dokładnie jednej diagnozy z prefiksem `/dev/sda:`. Po każdej inspekcji sprawdza brak montowań Ext2 i katalogu `/install`, a po wyłączeniu gościa porównuje SHA-256 całego obrazu z wartością sprzed sesji.
 
 W scenariuszach rescue i zbiorczej bramce M3 inspekcja poprzedza rozruch UEFI tej samej kopii sparse, bez dodatkowej instalacji. Uszkodzony znacznik musi zostać odróżniony od brakującego. Osobne logi i parametry QEMU trafiają do `build/cli/partitions-installer-inspect-<stan>.{log,json}`.
 
 | Scenariusz | Zmiana | Oczekiwana diagnoza | Stan w nazwie logu |
 | --- | --- | --- | --- |
 | `commit-rescue` | Inny PARTUUID w znaczniku | `INSPECT_INVALID_COMMIT` | `invalid-commit` |
+| `commit-rescue` | Inny PARTUUID w znaczniku i zmieniony pierwszy bajt `/bin/init` | `INSPECT_INVALID_COMMIT` | `partuuid-init` |
 | `commit-rescue` | Inny PARTUUID w znaczniku i brak `fstab` | `INSPECT_INVALID_COMMIT` + `INSPECT_INVALID_FSTAB` | `partuuid-fstab-missing` |
 | `commit-rescue` | Inny PARTUUID w znaczniku i we wpisie `/` w `fstab` | `INSPECT_INVALID_COMMIT` + `INSPECT_INVALID_FSTAB` | `partuuid-fstab-partuuid` |
 | `commit-rescue` | Dowiązanie `/etc -> real-etc` | `INSPECT_INVALID_ETC` | `invalid-etc` |
@@ -519,6 +520,7 @@ Na każdej z tych kopii po każdym `--inspect` test wykonuje `--verify` w tej sa
 - `invalid-fstab` i `invalid-etc`: dokładnie jeden komunikat `Files not checked against the current ISO.`, bez rozpoczęcia porównania, postępu `Verified:` ani błędów zawartości.
 - `partuuid-fstab-missing` i `partuuid-fstab-partuuid`: po diagnozie znacznika oba polecenia wypisują dokładnie raz `Inconsistent metadata: missing or invalid fstab root entry.` bez prefiksu urządzenia. Tak jak dla `invalid-fstab`, `--verify` zgłasza `File comparison requires a matching root entry in /etc/fstab.` i pominięcie kontroli plików bez jej rozpoczęcia ani postępu.
 - `invalid-commit`: poprawny `fstab` pozwala rozpocząć porównanie i dojść do ostatniego wpisu (`Verified: N/N entries`). Test wymaga komunikatu `Required files match the current ISO manifest.` mimo błędnego znacznika.
+- `partuuid-init`: przy poprawnym `fstab` weryfikacja musi oprócz błędu znacznika zgłosić `szpontinstall: /install/bin/init: content verification failed` i niepowodzenie porównania z ISO. Komunikat o pominięciu kontroli lub zgodności plików oznacza błąd testu.
 
 Po każdym `--verify` test sprawdza brak montowań Ext2 i katalogu `/install`. SHA-256 całego obrazu musi odpowiadać wartości sprzed sesji zarówno po pierwszej próbie, jak i po wyłączeniu gościa po drugiej próbie. Następnie ta sama kopia przechodzi test rozruchu rescue bez ISO.
 
@@ -541,7 +543,9 @@ Na szóstej kopii wariant `etc-symlink` przenosi `/etc` do `/real-etc` i tworzy 
 
 Na dwóch kolejnych niezależnych kopiach sparse test najpierw usuwa `fstab` lub zmienia PARTUUID wpisu `/`, a potem zmienia PARTUUID znacznika. Po ostatniej zmianie host odczytuje oba wyniki, sprawdza Ext2 przez `e2fsck -fn` i porównuje układ GPT z oryginałem. Przy rozruchu bez ISO PID 1 zatrzymuje się już na błędzie znacznika.
 
-Log instalacji i parametry QEMU znajdziesz w `build/cli/partitions-installer-uefi.{log,json}`, a rozruchów w `build/cli/uefi-4cpu-installer-commit-{valid,missing,uid,gid,mode,partuuid,etc-symlink,partuuid-fstab-missing,partuuid-fstab-partuuid}.{log,json}`. Przy odrzuceniu PID 1 musi wypisać `[BOOT] Missing or invalid <ścieżka> for PARTUUID=<UUID partycji root>; using rescue`, gdzie ścieżką jest `/etc` dla `etc-symlink` lub `/etc/szpontinstall.commit` dla błędów znacznika. Następnie musi pojawić się `SzpontOS UEFI rescue:`. Komunikaty `Starting /bin/init from` lub `Cannot unmount rejected root` oznaczają błąd. W rescue `uname -s` ma zwrócić `SzpontOS`, a `mount` pokazać `rootfs on / type ramfs` i żadnego Ext2.
+Wariant `partuuid-init` łączy obie zmiany na jednej kopii sparse instalacji bazowej. Host potwierdza błędny PARTUUID znacznika, poprawny `fstab`, zmianę dokładnie jednego bajtu `/bin/init` bez zmiany metadanych, niezmieniony układ GPT i poprawność Ext2. Po sesji ISO rozruch tej samej kopii musi przejść do rescue z powodu znacznika.
+
+Log instalacji i parametry QEMU znajdziesz w `build/cli/partitions-installer-uefi.{log,json}`, a rozruchów w `build/cli/uefi-4cpu-installer-commit-{valid,missing,uid,gid,mode,partuuid,etc-symlink,partuuid-fstab-missing,partuuid-fstab-partuuid,partuuid-init}.{log,json}`. Przy odrzuceniu PID 1 musi wypisać `[BOOT] Missing or invalid <ścieżka> for PARTUUID=<UUID partycji root>; using rescue`, gdzie ścieżką jest `/etc` dla `etc-symlink` lub `/etc/szpontinstall.commit` dla błędów znacznika. Następnie musi pojawić się `SzpontOS UEFI rescue:`. Komunikaty `Starting /bin/init from` lub `Cannot unmount rejected root` oznaczają błąd. W rescue `uname -s` ma zwrócić `SzpontOS`, a `mount` pokazać `rootfs on / type ramfs` i żadnego Ext2.
 
 `make check-installer-fstab-rescue` (`--fstab-rescue`, profil `uefi`, GNU `cp` i `dd`) wykonuje jedną instalację z ISO CLI. Każdą niezależną kopię sparse uruchamia bez ISO z osobnymi zmiennymi OVMF. Przed startem test odczytuje przez `debugfs` zmieniony `/etc/fstab` i poprawny znacznik instalacji, sprawdza obie kopie GPT i uruchamia `e2fsck -fn`.
 

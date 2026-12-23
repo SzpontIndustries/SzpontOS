@@ -146,6 +146,11 @@ DUAL_CASES = {"partuuid-fstab-missing": "missing", "partuuid-fstab-partuuid": "p
 
 
 def mutate_commit(root, case, guid):
+    if case == "partuuid-init":
+        mutate_commit(root, "partuuid", guid)
+        mutate_content(root, case, guid, marker_guid=changed_guid(guid))
+        return
+
     if case in DUAL_CASES:
         # mutate_fstab expects the original marker. Recheck fstab after changing it.
         mutate_fstab(root, DUAL_CASES[case], guid)
@@ -273,7 +278,7 @@ def mutate_installed_library(root, case, guid):
     check_fstab(root, guid)
 
 
-def mutate_content(root, case, guid):
+def mutate_content(root, case, guid, *, marker_guid=None):
     metadata = inode(root, INIT)[:5]
     original = contents(root, INIT)
     require(metadata[1] == "regular" and original, f"expected non-empty regular file: {INIT}")
@@ -282,7 +287,7 @@ def mutate_content(root, case, guid):
     run("debugfs", "-w", "-R", f"zap_block -f {INIT} -o 0 -l 1 -p {byte} 0", root, timeout=30)
     require(contents(root, INIT) == bytes([byte]) + original[1:], f"{case}: expected one changed byte in {INIT}")
     require(inode(root, INIT)[:5] == metadata, f"{case}: changed inode or metadata for {INIT}")
-    check_commit(root, guid)
+    check_commit(root, marker_guid if marker_guid is not None else guid)
     check_fstab(root, guid)
 
 
@@ -561,7 +566,7 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
         cases = ("valid", "missing", "partuuid", "ext4", "duplicate", "symlink")
     else:
         path, mutate = MARKER, mutate_commit
-        cases = ("valid", "missing", "uid", "gid", "mode", "partuuid", "etc-symlink", *DUAL_CASES)
+        cases = ("valid", "missing", "uid", "gid", "mode", "partuuid", "etc-symlink", *DUAL_CASES, "partuuid-init")
     for case in cases:
         print(f"RUN UEFI installation {name}: {case}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
@@ -574,6 +579,8 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
             if metadata:
                 inspect_from_iso(iso, candidate, state=metadata.state, variant=f"metadata-{case}",
                                  comparison=metadata.comparison)
+            elif case == "partuuid-init":
+                inspect_from_iso(iso, candidate, state="invalid-commit", variant=case, comparison="failed")
             elif case in DUAL_CASES:
                 inspect_from_iso(iso, candidate, state="invalid-commit", variant=case,
                                  additional=INSPECTION_MESSAGES["invalid-fstab"], comparison="unchecked")
