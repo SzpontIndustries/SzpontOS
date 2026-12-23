@@ -35,24 +35,34 @@ na Ext2, a po rozruchu UEFI bez ISO potwierdza PARTUUID, montowanie `/dev/sda2`
 jako `/` oraz działanie powłoki na konsoli bez startu X11.
 
 `make check-installer-gui-uefi` uruchamia kreator SzpontUI z ISO desktopowego
-na osobnych parach dysków dla CLI i desktopu. Klawiaturą QMP wybiera `/dev/sda`
-i profil. Po wpisaniu `/dev/s` naciska Esc i sprawdza powrót do listy dysków.
+na osobnych parach dysków AHCI. Klawiaturą QMP wybiera dysk i profil:
+
+| Profil | `/dev/sda` | `/dev/sdb` | Wybór dysku | Błędne potwierdzenie |
+| --- | --- | --- | --- | --- |
+| CLI | cel 8706 MiB | kontrolny 32 MiB | Home | `/dev/sdb` |
+| desktop | kontrolny 32 MiB | cel 8706 MiB | Home, ↓ | `/dev/sda` |
+
+Test sprawdza nazwę celu podczas preflight i na ekranie potwierdzenia.
+Po wpisaniu `/dev/s` naciska Esc i sprawdza powrót do tego samego dysku.
 Sam Enter musi uruchomić nowy preflight dla tego samego dysku i profilu.
 W próbie anulowania Esc wraca z nowego podglądu, a kolejne Esc zamyka kreator
-z kodem `1`. Po tej próbie oraz po osobnej próbie z błędną ścieżką `/dev/sdb`
+z kodem `1`. Po tej próbie oraz po osobnej próbie odrzucenia ścieżki sąsiedniego dysku
 test porównuje SHA-256 obu obrazów z początkowymi sumami. W próbie instalacji
-po ponownym sprawdzeniu wpisuje pełne `/dev/sda`, co wymaga wyczyszczenia
+po ponownym sprawdzeniu wpisuje pełną ścieżkę celu, co wymaga wyczyszczenia
 poprzedniego wpisu. Klawiszem Esc zamyka okno przy rozpoczęciu
-kopiowania, a następnie sprawdza status procesu, liczniki manifestu i wynik
-sprzątania w dzienniku. Po wyłączeniu gościa weryfikuje sąsiedni dysk, ESP,
-Ext2, `fstab`, znacznik instalacji i zawartość profilu (m.in. `szpontdesktop`
-tylko na desktopie). Przy przekroczeniu limitu czasu raportuje ostatni stan
+kopiowania, a następnie sprawdza status procesu oraz nazwę celu, liczniki kopiowania
+i weryfikacji manifestu profilu i wynik sprzątania w dzienniku. Po wyłączeniu gościa
+potwierdza niezmienność SHA-256 dysku kontrolnego. Na dysku docelowym weryfikuje GPT,
+ESP, Ext2, `fstab`, znacznik instalacji i zawartość profilu (m.in. `szpontdesktop`
+tylko na desktopie). Przy błędzie raportuje profil, oczekiwany dysk, ostatni stan kreatora
 i ścieżkę do `partitions-installer-gui-<profil>-<etap>.log`.
 
 Po inspekcji każdego profilu test uruchamia pod OVMF dokładnie ten sam obraz,
 bez ISO i sąsiedniego dysku. Wymaga profilu narzędzi `uefi` i tworzy osobną
 kopię OVMF VARS dla każdej instalacji. Przy każdym rozruchu porównuje PARTUUID
 z GPT, sprawdza start PID 1 z `/dev/sda2` i montowanie `/` jako Ext2 `rw`.
+Na desktopie oznacza to zmianę nazwy partycji z `/dev/sdb2` na `/dev/sda2`
+przy zachowaniu PARTUUID odczytanego po instalacji.
 W CLI wykonuje `uname -s` w powłoce konsoli i wyklucza start X11. Na desktopie
 dwukrotnie czeka na ekran logowania. Przy pierwszym starcie zapisuje unikalny
 plik w `/home/szpont` i wykonuje `sync`, a po ponownym uruchomieniu sprawdza

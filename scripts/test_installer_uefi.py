@@ -183,25 +183,28 @@ class InstallerGuiGuest(Guest, DesktopControls):
     fatal_serial = re.compile(r"GUI (?:Worker lost|Failed at |Request failed:|Preflight failed:)|Cannot start installation\.")
 
 
-def gui_session(guest, profile, phase, count):
+def gui_session(guest, profile, phase, count, device, mismatch):
     guest.until(LOGIN_READY, 180, offset=0)
     guest.proc.stdin.write(b"/usr/bin/szpontinstall-gui; echo __GUI_STATUS_$?\n")
     guest.proc.stdin.flush()
     guest.until(r"GUI ready /dev/sda\n", 40)
     # Focus order: whole disks, partition information, installation profiles.
-    for code in ("home", "tab", "tab", {"cli": "home", "desktop": "end"}[profile]):
+    guest.key("home")
+    if device == "/dev/sdb":
+        guest.key("down")
+    for code in ("tab", "tab", {"cli": "home", "desktop": "end"}[profile]):
         guest.key(code)
 
     def preflight():
         offset = len(guest.output)
         guest.key("ret")
-        preview = guest.until(r"GUI confirm /dev/sda\n", 300, offset=offset)
-        check_stages(preview, (f"GUI checking /dev/sda profile={profile}\n", "GUI Preflight passed:",
-                               "Disk unchanged.", "GUI confirm /dev/sda\n"))
+        preview = guest.until(r"GUI confirm /dev/\w+\n", 300, offset=offset)
+        check_stages(preview, (f"GUI checking {device} profile={profile}\n", "GUI Preflight passed:",
+                               "Disk unchanged.", f"GUI confirm {device}\n"))
 
     def back_to_selection():
         guest.key("esc")
-        guest.until(r"GUI select /dev/sda: Confirmation cancelled\. Run the check again\.\n", 40)
+        guest.until(rf"GUI select {device}: Confirmation cancelled\. Run the check again\.\n", 40)
 
     preflight()
     if phase in ("cancel", "install"):
@@ -213,10 +216,10 @@ def gui_session(guest, profile, phase, count):
     if phase == "cancel":
         back_to_selection()
     else:
-        guest.type("/dev/sdb" if phase == "mismatch" else "/dev/sda")
+        guest.type(mismatch if phase == "mismatch" else device)
         guest.key("ret")
         if phase == "mismatch":
-            guest.until(r"GUI select /dev/sda: Request failed: confirmation did not match\n", 40)
+            guest.until(rf"GUI select {device}: Request failed: confirmation did not match\n", 40)
         else:
             guest.until(rf"GUI Ext2: copying system 0/{count} manifest entries\n", 600)
 
@@ -230,7 +233,7 @@ def gui_session(guest, profile, phase, count):
     check_stages(output, (closed + "\n", f"__GUI_STATUS_{0 if installing else 1}\n"))
     if installing:
         log = guest.command("cat /var/log/szpontinstall-gui.log", timeout=40)
-        check_stages(log, ("/dev/sda Preflight passed:", "GPT: writing partition table",
+        check_stages(log, (f"{device} Preflight passed:", "GPT: writing partition table",
                            "ESP: writing and verifying UEFI boot files",
                            f"Ext2: copying system {count}/{count} manifest entries",
                            f"Ext2: verifying system {count}/{count} manifest entries",
@@ -239,33 +242,37 @@ def gui_session(guest, profile, phase, count):
     guest.poweroff()
 
 
-def gui_install(iso, image, folder, profile):
+def gui_install(iso, image, folder, profile, device, mismatch):
     with tarfile.open(iso.parent / "initramfs.tar") as live:
         count = manifest_count(live, profile)
     blank(image)
     neighbor = adjacent_disk(folder)
+    # Guest assigns AHCI ports in list order, regardless of the installation target.
+    disks = {device: image, mismatch: neighbor}
+    ahci = [disks["/dev/sda"], disks["/dev/sdb"]]
     original, untouched = fingerprint(image), fingerprint(neighbor)
     for phase in ("cancel", "mismatch", "install"):
         name = f"installer-gui-{profile}-{phase}"
-        print(f"RUN {name}", flush=True)
-        guest = InstallerGuiGuest(iso, name, [image, neighbor], 512, desktop=True, qmp=folder / (phase + ".sock"))
+        print(f"RUN {name} target={device}", flush=True)
+        guest = InstallerGuiGuest(iso, name, ahci, 512, desktop=True, qmp=folder / (phase + ".sock"))
         try:
             with guest:
-                gui_session(guest, profile, phase, count)
+                gui_session(guest, profile, phase, count, device, mismatch)
+            require(fingerprint(neighbor) == untouched, f"modified {mismatch}")
+            if phase != "install":
+                require(fingerprint(image) == original, f"modified {device}")
+                continue
+            guid = inspect(iso.parent, image, folder)[1]["partuuid"]
+            if profile == "cli":
+                check_cli_payload(folder / "root.img")
+            else:
+                check_desktop_payload(iso, folder / "root.img")
         except Exception as exc:
             text = guest.output.decode(errors="replace").replace("\r", "")
-            states = re.findall(r"(?:GUI |Request failed: |__GUI_STATUS_\d|/dev/sda |Display Manager ready\.).*", text)
+            states = re.findall(r"(?:GUI |Request failed: |__GUI_STATUS_\d|/dev/sd[ab] |Display Manager ready\.).*", text)
             last = states[-1] if states else "boot"
-            raise RuntimeError(f"{name}: last state: {last}; {exc}; see {guest.log}") from exc
-        require(fingerprint(neighbor) == untouched, f"{name} modified /dev/sdb")
-        if phase != "install":
-            require(fingerprint(image) == original, f"{name} modified /dev/sda")
-    guid = inspect(iso.parent, image, folder)[1]["partuuid"]
-    if profile == "cli":
-        check_cli_payload(folder / "root.img")
-    else:
-        check_desktop_payload(iso, folder / "root.img")
-    print(f"PASS GUI {profile}: cancellation, mismatch, detached install, ESP, Ext2 and neighbor", flush=True)
+            raise RuntimeError(f"{name} target={device}: last state: {last}; {exc}; see {guest.log}") from exc
+    print(f"PASS GUI {profile} target={device}: cancellation, mismatch, detached install, ESP, Ext2 and neighbor", flush=True)
     return guid
 
 
@@ -1570,11 +1577,12 @@ def main():
             return incomplete_inventory_install(iso, folder)
         image = folder / "installed.img"
         if args.gui:
-            for profile in ("cli", "desktop"):
+            for profile, device, mismatch in (("cli", "/dev/sda", "/dev/sdb"),
+                                              ("desktop", "/dev/sdb", "/dev/sda")):
                 with tempfile.TemporaryDirectory(prefix=profile + "-", dir=folder) as tmp_profile:
                     target = Path(tmp_profile)
                     installed = target / "installed.img"
-                    guid = gui_install(iso, installed, target, profile)
+                    guid = gui_install(iso, installed, target, profile, device, mismatch)
                     if profile == "cli":
                         boot_installed_cli(iso.parent, installed, guid, *firmware, name="installer-gui-cli")
                     else:
