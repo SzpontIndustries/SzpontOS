@@ -33,6 +33,11 @@
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 
+static bool is_boot_directory(const char *path) {
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static int move_boot_mounts(const char *prefix, bool reverse) {
     int result = 0;
     for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
@@ -119,14 +124,11 @@ static void boot_system_root(void) {
     for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
         char path[128];
         snprintf(path, sizeof(path), "/newroot/%s", boot_mounts[i]);
-        struct stat st;
-        if (stat(path, &st) || !S_ISDIR(st.st_mode)) valid = false;
+        if (!is_boot_directory(path)) valid = false;
     }
-    struct stat st;
-    if (stat("/newroot/rescue", &st) || !S_ISDIR(st.st_mode)) valid = false;
-    if (!valid) {
-        fprintf(stderr, "[BOOT] Missing mount directories; using rescue\n");
-        umount("/newroot");
+    if (!valid || !is_boot_directory("/newroot/rescue")) {
+        fprintf(stderr, "[BOOT] Missing or invalid mount directories; using rescue\n");
+        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
     if (move_boot_mounts("/newroot", false) || pivot_root("/newroot", "/newroot/rescue")) {

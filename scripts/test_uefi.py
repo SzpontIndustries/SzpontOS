@@ -51,8 +51,31 @@ def verify_contents(image, folder, rootfs, kernel, limine):
     return parts, files
 
 
+DIRECTORY_CASES = {
+    "mount-symlink": ("/run", "newroot"),
+    "rescue-symlink": ("/rescue", "newroot"),
+    "dangling-symlink": ("/proc", "absent-target"),
+    "regular-file": ("/sys", None),
+}
+
+
+def replace_boot_directory(root, path, target):
+    if target == "newroot":
+        require(inode(root, "/newroot")[1] == "directory", "missing symlink destination")
+    replacement = f"symlink {path} {target}" if target else f"write /dev/null {path}"
+    for command in (f"rmdir {path}", replacement):
+        run("debugfs", "-w", "-R", command, root, timeout=30)
+    # debugfs can return success even when the command failed.
+    actual = inode(root, path)
+    if target:
+        require(actual[1] == "symlink" and f'Fast link dest: "{target}"' in actual[5], path)
+    else:
+        require(actual[1] == "regular", path)
+    check_ext2(root)
+
+
 def rescue_checks(build, image, folder, parts, code, template):
-    for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error"):
+    for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error", *DIRECTORY_CASES):
         candidate = folder / f"{case}.img"
         shutil.copyfile(image, candidate)
         root = folder / f"{case}-root.img"
@@ -65,6 +88,8 @@ def rescue_checks(build, image, folder, parts, code, template):
                 with root.open("r+b") as file:
                     file.seek(1024 + 58)
                     file.write(b"\0\0")
+            elif case in DIRECTORY_CASES:
+                replace_boot_directory(root, *DIRECTORY_CASES[case])
             elif case == "segment-error":
                 blocks = run("debugfs", "-R", "blocks /bin/init", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
                 block = int(blocks.split()[1])
@@ -94,6 +119,15 @@ def rescue_checks(build, image, folder, parts, code, template):
                 require("Short read or I/O error loading PT_LOAD" in guest.boot, "ELF segment read error was ignored")
             mounts = guest.command("mount")
             require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
+            if case in DIRECTORY_CASES:
+                require("[BOOT] Missing or invalid mount directories; using rescue" in guest.boot and
+                        "[BOOT] Starting /bin/init from" not in guest.boot, str(guest.log))
+                for path in ("/dev", "/proc", "/sys"):
+                    require(f" on {path} type " in mounts, mounts)
+                guest.command("cat /dev/null")
+                guid = parts[1]["partuuid"]
+                require(f"root=PARTUUID={guid}" in guest.command("cat /proc/cmdline"), case)
+                require(guid in guest.command("cat /sys/class/block/sda2/partuuid").lower(), case)
             require("SzpontOS" in guest.command("uname -s"), "rescue shell")
         if before:
             require(hashlib.sha256(candidate.read_bytes()).digest() == before, f"modified {case} system")
