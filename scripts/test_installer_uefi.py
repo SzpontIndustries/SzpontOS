@@ -305,12 +305,17 @@ def boot_variant(image, candidate, parts, case, mutate):
     require(partitions(candidate) == parts, f"{case}: changed GPT")
 
 
-def check_disk_boot(guest, guid, device):
+def check_running_root(guest, guid, device):
+    require("SzpontOS UEFI rescue:" not in guest.boot, str(guest.log))
     require(f"[BOOT] Starting /bin/init from {device} as PID 1" in guest.boot, str(guest.log))
     mounts = guest.command("mount")
     require(f"{device} on / type ext2 (rw)" in mounts, mounts)
     cmdline = guest.command("cat /proc/cmdline")
     require(f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit" in cmdline, cmdline)
+
+
+def check_disk_boot(guest, guid, device):
+    check_running_root(guest, guid, device)
     guest.poweroff()
 
 
@@ -322,6 +327,44 @@ def check_rescue(guest, reason):
     mounts = guest.command("mount")
     require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
     require("SzpontOS" in guest.command("uname -s").splitlines(), f"rescue shell: {guest.log}")
+
+
+def power_loss(build, image, folder, parts, code, template):
+    root = parts[1]
+    guid = root["partuuid"]
+    path = "/etc/power-loss.txt"
+    token = f"synced-{uuid.uuid4().hex}"
+    candidate = folder / "power-loss.img"
+    variables = folder / "power-loss-vars.fd"
+    sparse_copy(image, candidate)
+    shutil.copyfile(template, variables)
+    with UefiGuest(build, candidate, variables, code, 4, "installer-power-loss-write") as guest:
+        check_running_root(guest, guid, "/dev/sda2")
+        guest.command(f"echo {token} > {path}")
+        guest.interrupt_after_sync()
+
+    # Read only s_magic and s_state. A dirty Ext2 must refuse a writable mount.
+    start = root["start"] * 512
+    with candidate.open("rb") as disk:
+        disk.seek(start + 1024 + 56)
+        header = disk.read(4)
+    require(header in (b"\x53\xef\0\0", b"\x53\xef\1\0"), f"unexpected Ext2 header: {header!r}")
+    with UefiGuest(build, candidate, variables, code, 4, "installer-power-loss-reboot") as guest:
+        if header[2] == 0:
+            check_rescue(guest, f"[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID={guid} "
+                                "(Read-only file system); using rescue")
+            outcome = "dirty Ext2, controlled rescue"
+        else:
+            check_running_root(guest, guid, "/dev/sda2")
+            require(token in guest.command(f"cat {path}").splitlines(), "missing synced file on disk boot")
+            outcome = "clean Ext2, disk boot"
+        guest.poweroff()
+
+    # Rescue does not mount root. Check exact bytes offline in both cases.
+    snapshot = folder / "power-loss-root.img"
+    sparse_range(candidate, snapshot, start, 0, (root["end"] + 1) * 512 - start)
+    require(contents(snapshot, path) == (token + "\n").encode(), "lost or damaged synced file")
+    print(f"PASS installer power loss: {outcome}, synced bytes preserved", flush=True)
 
 
 def check_iso_cleanup(guest, command):
@@ -1021,6 +1064,8 @@ def qualify_m3(iso, test_iso):
             duplicate_root_rescue(build, image, folder, parts, *firmware)
         with stage("incomplete-inventory-rescue"):
             incomplete_inventory_rescue(build, image, folder, parts, *firmware)
+        with stage("power-loss"):
+            power_loss(build, image, folder, parts, *firmware)
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
             boot_check(build, image, folder, parts, *firmware)
@@ -1060,6 +1105,7 @@ def main():
     scenario.add_argument("--incomplete-inventory-install", action="store_true",
                           help="verify ISO installer refusal with an incomplete neighboring MBR scan")
     scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
+    scenario.add_argument("--power-loss", action="store_true", help="kill installed guest after sync and reboot its disk")
     args = parser.parse_args()
     if args.m3:
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
@@ -1084,6 +1130,8 @@ def main():
         if args.duplicate_root_inspection:
             return duplicate_root_inspection(iso, image, partitions(image))
         parts = inspect(iso.parent, image, folder)
+        if args.power_loss:
+            return power_loss(iso.parent, image, folder, parts, *firmware)
         if args.verify_content:
             return verify_content(iso, image, parts)
         if args.verify_esp:

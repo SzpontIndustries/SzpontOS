@@ -151,6 +151,10 @@ check-installer-preflight: iso-cli
 check-installer-uefi: iso-cli
 	@python3 scripts/test_installer_uefi.py $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-power-loss
+check-installer-power-loss: iso-cli
+	@python3 scripts/test_installer_uefi.py --power-loss $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-verify-content
 check-installer-verify-content: iso-cli
 	@python3 scripts/test_installer_uefi.py --verify-content $(BUILD_DIR)/cli/$(OS_NAME).iso

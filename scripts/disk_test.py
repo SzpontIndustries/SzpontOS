@@ -154,6 +154,10 @@ class Guest:
         require(self.proc.wait(timeout=10) == -signal.SIGKILL, f"unexpected QEMU exit: {self.log}")
         return output
 
+    def interrupt_after_sync(self):
+        # Only a complete output line with the expanded exit status can match.
+        self.interrupt_at("/bin/sync; echo __SYNC_STATUS_$?", "__SYNC_STATUS_0", timeout=40)
+
     def poweroff(self):
         self.proc.stdin.write(b"poweroff\n")
         self.proc.stdin.flush()

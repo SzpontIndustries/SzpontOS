@@ -177,6 +177,12 @@ szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX
 Po `Installation complete.` wykonaj `poweroff`, odłącz ISO i uruchom dysk w trybie
 UEFI. Poleceniem `mount` sprawdź, czy `/` jest na Ext2 w trybie `rw`.
 
+`make check-installer-power-loss` uruchamia kopię sparse instalacji bez ISO.
+Po zapisie pliku i potwierdzeniu zakończenia `sync` na konsoli szeregowej test
+zabija QEMU przez `SIGKILL` i uruchamia tę samą kopię bez naprawy. Czysty Ext2
+musi wystartować z dysku, a nieczysty — przejść do rescue po odmowie montowania
+do zapisu. W obu przypadkach test porównuje pełną zawartość pliku.
+
 Zobacz też: [instalacja z ISO i generowanie obrazu na hoście](docs/instalacja.md)
 oraz [testy QEMU/OVMF i kwalifikacja M3](docs/testy-instalatora.md).
 

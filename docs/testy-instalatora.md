@@ -110,6 +110,7 @@ użytkownika na oryginale. Ostatnie trzy etapy mają osobne dyski. Tylko
 | `library-rescue` | `make check-installer-library-rescue` | `uefi` |
 | `duplicate-root-rescue` | `make check-installer-duplicate-root-rescue` | `uefi` |
 | `incomplete-inventory-rescue` | `make check-installer-incomplete-inventory-rescue` | `uefi` |
+| `power-loss` | `make check-installer-power-loss` | `uefi` |
 | `uefi` | `make check-installer-uefi` | `uefi` |
 | `incomplete-inventory-install` | `make check-installer-incomplete-inventory-install` | `partitions` |
 | `failures` | `make check-installer-failures` | `partitions` |
@@ -139,6 +140,8 @@ archiwum ratunkowego z ISO, wpisy Limine (normalny z `szpontinstall.require_comm
 i ratunkowy), UUID Ext2 oraz zgodność `fstab` i znacznika z PARTUUID root.
 
 `make check-installer-preflight` (Python 3.11+, profil `partitions`) porównuje sumy SHA-256 obrazów po udanym i odrzuconym preflight w QEMU, także po odmowie `--install` i `--deploy` przy zajętym `/install`. W tej samej sesji usuwa przeszkodę, wykonuje `--install` i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2. Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host` sprawdza również odmowę dla dysku tylko do odczytu, wadliwego manifestu i brakującego pliku EFI.
+
+`make check-installer-power-loss` (`--power-loss`) czeka do 40 s na powłokę i do 40 s na linię `__SYNC_STATUS_0` po `/bin/sync`. Po `SIGKILL` host tylko odczytuje sygnaturę i stan Ext2. Po drugim starcie bez ISO sprawdza rozruch z dysku lub odmowę zapisu na nieczystym Ext2 i działającą powłokę rescue. Po wyłączeniu gościa `debugfs` odczytuje `/etc/power-loss.txt` z kopii partycji bez naprawy. Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-{write,reboot}.{log,json}`.
 
 `make check-installer-uefi` instaluje system z ISO CLI na tymczasowym obrazie sparse,
 sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Logi konsoli

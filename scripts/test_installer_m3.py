@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host-only M3 stage timing and artifact attribution."""
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 import hashlib
 from io import StringIO
 import json
@@ -8,9 +8,70 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import DEFAULT, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import test_installer_uefi as installer
+
+
+class PowerLoss(unittest.TestCase):
+    def test_missing_sync_ack_does_not_kill(self):
+        guest = installer.Guest.__new__(installer.Guest)
+        guest.proc = Mock()
+        guest.until = Mock(side_effect=RuntimeError('missing checkpoint'))
+        with self.assertRaisesRegex(RuntimeError, 'missing checkpoint'):
+            guest.interrupt_after_sync()
+        guest.proc.kill.assert_not_called()
+
+    def exercise(self, dirty, *, lost=False):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        base = folder / 'base.img'
+        original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452)
+        base.write_bytes(original)
+        root = dict(start=1, end=3, partuuid='guid')
+        factory = self.enterContext(patch.object(installer, 'UefiGuest'))
+        first, second = Mock(), Mock()
+        first.boot = '[BOOT] Starting /bin/init from /dev/sda2 as PID 1'
+        mounts = '/dev/sda2 on / type ext2 (rw)'
+        cmdline = 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit'
+        first.command.side_effect = [mounts, cmdline, '']
+        data = self.enterContext(patch.object(installer, 'contents'))
+
+        def interrupt():
+            token = first.command.call_args.args[0].split()[1]
+            data.return_value = b'' if lost else (token + '\n').encode()
+            if dirty:
+                with candidate.open('r+b') as disk:
+                    disk.seek(512 + 1024 + 58)
+                    disk.write(b'\0')
+                second.boot = ('[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=guid '
+                               '(Read-only file system); using rescue\nSzpontOS UEFI rescue:')
+                second.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
+            else:
+                second.boot = first.boot
+                second.command.side_effect = [mounts, cmdline, token]
+
+        first.interrupt_after_sync.side_effect = interrupt
+
+        def boot(build, image, *args):
+            self.assertEqual(image, candidate)
+            if factory.call_count == 2:
+                first.interrupt_after_sync.assert_called_once()
+                first.poweroff.assert_not_called()
+                self.assertEqual(image.read_bytes()[512 + 1024 + 58], int(not dirty))
+            return nullcontext(first if factory.call_count == 1 else second)
+
+        candidate = folder / 'power-loss.img'
+        factory.side_effect = boot
+        with redirect_stdout(StringIO()):
+            installer.power_loss(folder, base, folder, [None, root], 'code', base)
+        self.assertEqual(base.read_bytes(), original)
+        second.poweroff.assert_called_once()
+
+    def test_mount_policy_and_data(self):
+        self.exercise(dirty=True)
+        self.exercise(dirty=False)
+        with self.assertRaisesRegex(RuntimeError, 'lost or damaged'):
+            self.exercise(dirty=True, lost=True)
 
 
 class M3Reporting(unittest.TestCase):
@@ -30,7 +91,7 @@ class M3Reporting(unittest.TestCase):
             installer, m3_preflight=DEFAULT, preflight=DEFAULT, inspect=DEFAULT, inspect_from_iso=DEFAULT,
             verify_content=DEFAULT, verify_esp=DEFAULT, duplicate_root_inspection=DEFAULT,
             rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
-            incomplete_inventory_rescue=DEFAULT, boot_check=DEFAULT, incomplete_inventory_install=DEFAULT,
+            incomplete_inventory_rescue=DEFAULT, power_loss=DEFAULT, boot_check=DEFAULT, incomplete_inventory_install=DEFAULT,
             failures=DEFAULT, interruption=DEFAULT))
         self.steps['m3_preflight'].return_value = ('code', 'template')
 
@@ -204,7 +265,9 @@ class M3Reporting(unittest.TestCase):
         self.steps['duplicate_root_inspection'].assert_called_once_with(
             self.iso, image, self.steps['inspect'].return_value)
         inventory = stages.index('incomplete-inventory-rescue')
-        self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'uefi'))
+        self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'power-loss'))
+        self.steps['power_loss'].assert_called_once_with(
+            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
         self.assertEqual(stages[-4:], ['uefi', 'incomplete-inventory-install', 'failures', 'interruption'])
         self.steps['incomplete_inventory_install'].assert_called_once()
         self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if i == 0 else 0:.3f}s'
