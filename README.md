@@ -329,6 +329,8 @@ szpontinstall --preflight --disk /dev/sdX
 
 `--preflight` odczytuje stan dysku z SysFS, sprawdza manifest i pliki systemowe oraz zasoby UEFI. Przygotowuje w pamięci GPT, FAT32, konfigurację Limine i Ext2. Raport podaje geometrię dysku i partycji, wymagane i dostępne bloki oraz i-węzły Ext2 (z uwzględnieniem znacznika instalacji i rezerwy roota), a także wynik kontroli miejsca na ESP. Kod `0` i `Installation ready.` oznaczają gotowość; kod `1` oznacza odmowę ze wskazaniem przyczyny, np. zbyt małej pojemności, montowania, trybu tylko do odczytu lub istniejących węzłów partycji.
 
+Ścieżka `/install` musi być wolna. `--preflight` sprawdza ją przez `lstat()` bez tworzenia katalogu. Tylko `ENOENT` oznacza brak ścieżki. Nawet pusty katalog, plik, dowiązanie (także uszkodzone) lub błąd inspekcji powodują odmowę. `--install` i `--deploy` powtarzają kontrolę i tworzą prywatny katalog `0700` przed otwarciem dysku. Jeśli `mkdir()` zawiedzie, instalator nie zapisze GPT. Po sukcesie lub obsłużonym błędzie usuwa wyłącznie własny katalog. Jeśli nie uda się odmontować Ext2, pozostawia `/install` i zgłasza błąd. Przed ponowną próbą sprawdź stan montowania.
+
 Preflight nie przyjmuje `--confirm-erase`, nie otwiera ani nie rezerwuje urządzenia, nie zapisuje, nie formatuje, nie montuje i nie zleca ponownego skanowania partycji. Wynik dotyczy chwili sprawdzenia i nie potwierdza braku danych. **Poniższe polecenie niszczy dane** i wymaga zgodnych ścieżek. `--install` ponownie weryfikuje źródła, a po uzyskaniu wyłącznej rezerwacji jeszcze raz sprawdza stan dysku, węzły partycji i pojemność przed zapisem GPT:
 
 ```sh
@@ -349,7 +351,7 @@ Normalny wpis Limine przekazuje `szpontinstall.require_commit`. PID 1 sprawdza n
 
 Instalator i PID 1 wymagają dokładnie jednego wpisu `/` ze źródłem `PARTUUID=<identyfikator partycji root>` i typem `ext2`. `/etc/fstab` musi być plikiem zwykłym (bez dowiązania symbolicznego), mieć najwyżej 4096 bajtów i kończyć się znakiem nowej linii. Można dodawać komentarze `#`, puste wiersze i wpisy innych punktów montowania. Podczas instalacji dodatkowo sprawdzane są metadane, rozmiar i CRC wygenerowanego pliku.
 
-`make check-installer-preflight` (Python 3.11+, profil `partitions`) porównuje sumy SHA-256 obrazów po udanym i odrzuconym preflight w QEMU. W tej samej sesji sprawdza wymóg potwierdzenia, wykonuje `--install` i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2. Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host` sprawdza również odmowę dla dysku tylko do odczytu, wadliwego manifestu i brakującego pliku EFI.
+`make check-installer-preflight` (Python 3.11+, profil `partitions`) porównuje sumy SHA-256 obrazów po udanym i odrzuconym preflight w QEMU, także po odmowie `--install` i `--deploy` przy zajętym `/install`. W tej samej sesji usuwa przeszkodę, wykonuje `--install` i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2. Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host` sprawdza również odmowę dla dysku tylko do odczytu, wadliwego manifestu i brakującego pliku EFI.
 
 **Kwalifikacja instalacji UEFI M3:** uruchom `make check-installer-m3`. Potrzebujesz Pythona 3.11+, GNU `cp` i `dd` oraz narzędzi z profili `uefi` i `partitions` (w tym QEMU i OVMF, patrz `make check-uefi-tools`). Brak zależności blokuje kwalifikację przed startem maszyn.
 

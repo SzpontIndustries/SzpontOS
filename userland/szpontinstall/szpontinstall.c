@@ -588,7 +588,7 @@ cleanup:
 }
 
 static const char *deploy_root(const char *name, layout_t plan, const prepared_t *prepared,
-                               const install_manifest_t *manifest, bool commit) {
+                               const install_manifest_t *manifest, bool commit, install_target_t *target) {
     device_t *list;
     int count = enumerate(&list);
     if (count < 0) return "cannot rediscover deployment target";
@@ -611,7 +611,7 @@ static const char *deploy_root(const char *name, layout_t plan, const prepared_t
     char path[40];
     snprintf(path, sizeof(path), "/dev/%s", root->name);
     printf("Root: %s PARTUUID=%s\n", path, root->partuuid);
-    error = install_deploy(manifest, path, &prepared->root, commit) ? "deployment incomplete; disk modified" : NULL;
+    error = install_deploy(manifest, path, &prepared->root, commit, target) ? "deployment incomplete; disk modified" : NULL;
 done:
     free(list);
     return error;
@@ -633,9 +633,12 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
     install_boot_t *boot = NULL;
     bool deploy = mode == DEPLOY || mode == INSTALL;
     bool preflight = mode == PREFLIGHT;
+    install_target_t target = TARGET_UNOWNED;
     if (!error && (deploy || preflight)) {
         if (has_partition_nodes(list, count, d))
             error = "existing partition nodes; installation requires a fresh disk";
+        else if (install_target_check())
+            error = "private mountpoint unavailable";
         if (!error) {
             puts("Verifying live system files before disk preparation...");
             if (!(manifest = install_manifest_load())) {
@@ -646,6 +649,8 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
                 error = "UEFI boot source verification failed";
         }
     }
+    if (!error && deploy && install_target_create(&target))
+        error = "cannot prepare private mountpoint";
     if (!error && preflight) {
         full_prepared_t full;
         error = prepare_in_memory(p, &prepared, true, manifest, boot, &full);
@@ -660,11 +665,12 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
                 error = mode != WRITE_GPT ? "close failed after formatting; disk modified, reboot to rescan"
                                              : "close failed after verified GPT write; reboot to rescan";
             if (!error && deploy)
-                error = reboot ? reboot : deploy_root(d->name, p, &prepared, manifest, mode == INSTALL);
+                error = reboot ? reboot : deploy_root(d->name, p, &prepared, manifest, mode == INSTALL, &target);
         }
     } else if (!error) {
         error = install_gpt(p, prepared.metadata, INSTALL_GPT_MAX, getentropy);
     }
+    if (install_target_release(&target) && !error) error = "private mountpoint cleanup failed";
     install_boot_release(boot);
     free(manifest);
     if (error) {

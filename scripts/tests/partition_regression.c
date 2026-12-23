@@ -792,8 +792,9 @@ ext2_result_t install_ext2_geometry(layout_t plan, ext2_geometry_t *out) {
 }
 
 /* Stop at the mount boundary, after the whole-disk descriptor is closed. */
-int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root, bool commit) {
-    CHECK(commit);
+int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root,
+                   bool commit, install_target_t *target) {
+    CHECK(commit && *target == TARGET_PRIVATE);
     CHECK(installing && manifest && rescanned && !deployed && !strcmp(device, "/dev/root"));
     CHECK(fcntl(device_fd, F_GETFD) == -1 && errno == EBADF && root->ext2_uuid[0] == 0xff);
     CHECK(strlen(root->partuuid) == 36);
@@ -807,6 +808,10 @@ uid_t test_geteuid(void) { return 0; }
 int test_open(const char *path, int flags, ...) {
     if (flags == O_RDWR) {
         CHECK(!strcmp(path, "/dev/sda") && device_fd == -1);
+        if (installing || !strncmp(cli_case, "deploy-", 7)) {
+            struct stat st;
+            CHECK(!lstat("mountdir", &st) && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0700);
+        }
         device_fd = dup(STDIN_FILENO);
         return device_fd;
     }
@@ -864,9 +869,9 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     bool success = !strcmp(scenario, "success") || !strcmp(scenario, "wrong-uuid") ||
                    !strcmp(scenario, "existing");
     bool ext_prepare = !gpt && strcmp(scenario, "fat-allocation") != 0;
-    if (!strcmp(scenario, "write-gpt")) fail_write_stage = 1;
-    if (!strcmp(scenario, "write-fat")) fail_write_stage = 2;
-    if (!strcmp(scenario, "write-ext")) fail_write_stage = 3;
+    if (strstr(scenario, "write-gpt")) fail_write_stage = 1;
+    if (strstr(scenario, "write-fat")) fail_write_stage = 2;
+    if (strstr(scenario, "write-ext")) fail_write_stage = 3;
     char *args[] = {"szpontinstall", installing ? "--install" : gpt ? "--write-gpt" : "--prepare-disk",
                     "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
     if (strstr(scenario, "-blocks") || strstr(scenario, "-inodes")) {
@@ -878,6 +883,14 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     }
     if (installing) {
         CHECK(installer_main(6, args) == (strcmp(scenario, "install") != 0));
+        if (!strcmp(scenario, "install-reserve")) {
+            CHECK(!reserved && !writes && !rescanned && !deployed);
+            return;
+        }
+        if (fail_write_stage) {
+            CHECK(reserved && writes && target_checks == fail_write_stage && !rescanned && !deployed);
+            return;
+        }
         CHECK(reserved && writes && target_checks == 4 && fat_buffers == 2 && fat_releases == 2 && releases == 1);
         CHECK(rescanned == (strcmp(scenario, "install-esp") != 0));
         CHECK(deployed == (rescanned && strcmp(scenario, "install-rescan") != 0));
@@ -941,6 +954,7 @@ int test_fstat(int fd, struct stat *st) {
 int test_ioctl(int fd, unsigned long request, ...) {
     if (cli_case && request == SZPONT_BLK_RESERVE) {
         CHECK(fd == device_fd && !reserved);
+        if (!strcmp(cli_case, "install-reserve")) return -1;
         reserved = true;
         return 0;
     }

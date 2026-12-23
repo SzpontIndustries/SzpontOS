@@ -7,6 +7,7 @@
 #include <sys/statfs.h>
 #include <sys/mount.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 static int short_write, target_opens, interrupt_read;
@@ -40,7 +41,7 @@ static int no_space(struct statfs *stats) {
 #define TARGET "mountdir"
 _Static_assert(sizeof(TARGET "/") == sizeof("/install/"), "production path budget");
 #define MARKER TARGET "/etc/szpontinstall.commit"
-enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT };
+enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT, BUSY };
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
 static ino_t partition, marker_inode;
@@ -61,10 +62,19 @@ static int mock_fstat(int fd, struct stat *st) {
 }
 
 static int mock_lstat(const char *path, struct stat *st) {
+    if (!strcmp(path, TARGET) && getenv("TEST_INSPECT_ERROR")) { errno = EIO; return -1; }
     int rc = lstat(path, st);
     if (!rc && (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab")))
         st->st_uid = st->st_gid = 0;
     return rc;
+}
+
+static int mock_mkdir(const char *path, mode_t mode) {
+    if (!strcmp(path, TARGET)) {
+        assert(mode == 0700);
+        if (getenv("TEST_MKDIR_RACE")) assert(!mkdir(path, 0755));
+    }
+    return mkdir(path, mode);
 }
 
 static int mock_chown(const char *path, uid_t uid, gid_t gid) {
@@ -98,6 +108,7 @@ static int mock_mount(unsigned flags) {
 
 static int mock_umount(void) {
     assert(++unmounts == mounts);
+    if (fault == BUSY) { errno = EBUSY; return -1; }
     if (unmounts == 2 && fault == BAD_UUID) corrupt("partition", 1024 + 119);
     return 0;
 }
@@ -115,7 +126,7 @@ static int mock_sync(int fd) {
 #define mount(dev, path, type, flags, data) mock_mount(flags)
 #define umount(path) mock_umount()
 #define fsync mock_sync
-#define rmdir(path) 0
+#define mkdir mock_mkdir
 #include "userland/szpontinstall/install_boot.h"
 #define read test_read
 #define write test_write
@@ -128,7 +139,7 @@ static int mock_sync(int fd) {
 #undef mount
 #undef umount
 #undef fsync
-#undef rmdir
+#undef mkdir
 
 int installer_main(int argc, char **argv);
 static uid_t effective_uid;
@@ -179,6 +190,7 @@ static void source_failures(void) {
     deploy_cli(0);
     assert(!rename("saved-sh", path));
     deploy_cli(1);
+    assert(lstat(TARGET, &st) && errno == ENOENT);
 }
 
 static void boot_readers(void) {
@@ -334,7 +346,7 @@ static void commit_tests(install_manifest_t *m) {
     install_root_t root = {.partuuid = "01234567-89ab-4cde-8012-3456789abcde"};
     root.ext2_uuid[15] = 1;
     const struct { bool commit; enum fault fault; unsigned passes, syncs; } cases[] = {
-        {false, LOW_BLOCKS, 1, 0}, {true, LOW_INODES, 1, 0},
+        {false, LOW_BLOCKS, 1, 0}, {true, LOW_INODES, 1, 0}, {false, BUSY, 1, 1},
         {false, NONE, 2, 1}, {true, BAD_SYSTEM, 2, 1}, {true, BAD_UUID, 2, 1},
         {true, SHORT_COMMIT, 3, 1}, {true, SYNC_ERROR, 3, 2}, {true, BAD_COMMIT, 4, 2}, {true, NONE, 4, 2}
     };
@@ -352,9 +364,12 @@ static void commit_tests(install_manifest_t *m) {
         partition = st.st_ino;
         assert(pwrite(fd, "\x53\xef", 2, 1024 + 56) == 2);
         assert(pwrite(fd, root.ext2_uuid, 16, 1024 + 104) == 16 && !close(fd));
-        assert((install_deploy(m, "partition", &root, cases[i].commit) == 0) == (fault == NONE));
+        install_target_t target = TARGET_UNOWNED;
+        assert(!install_target_check() && !install_target_create(&target));
+        assert((install_deploy(m, "partition", &root, cases[i].commit, &target) == 0) == (fault == NONE));
+        assert(target == (fault == BUSY ? TARGET_MOUNTED : TARGET_PRIVATE));
         assert(mounts == cases[i].passes && unmounts == mounts && syncs == cases[i].syncs);
-        if (mounts == 1) assert(access(TARGET "/bin", F_OK) && errno == ENOENT);
+        if (mounts == 1 && fault != BUSY) assert(access(TARGET "/bin", F_OK) && errno == ENOENT);
         if (mounts == 2) assert(access(MARKER, F_OK) && errno == ENOENT);
         if (mounts == 4 && fault == NONE) {
             assert(valid_install_commit(MARKER, root.partuuid));
@@ -366,7 +381,11 @@ static void commit_tests(install_manifest_t *m) {
         }
         char saved[32];
         snprintf(saved, sizeof(saved), "pass-%u", i);
-        assert(!rename(TARGET, saved));
+        /* Move the simulated filesystem aside to expose an empty mountpoint. */
+        if (fault != BUSY) assert(!rename(TARGET, saved) && !mkdir(TARGET, 0700));
+        assert(!install_target_release(&target));
+        if (fault == BUSY) assert(!rename(TARGET, saved));
+        else assert(lstat(TARGET, &st) && errno == ENOENT);
     }
 }
 

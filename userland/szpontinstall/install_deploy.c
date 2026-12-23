@@ -355,10 +355,30 @@ static int check_partition(const char *device, const install_root_t *root) {
     return 0;
 }
 
-int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root, bool commit) {
+int install_target_check(void) {
+    struct stat st;
+    if (!lstat(TARGET, &st)) return fail("private mountpoint already exists", TARGET);
+    return errno == ENOENT ? 0 : io_failure("cannot inspect private mountpoint", TARGET);
+}
+
+int install_target_create(install_target_t *target) {
+    if (mkdir(TARGET, 0700)) return io_failure("create private mountpoint", TARGET);
+    *target = TARGET_PRIVATE;
+    return 0;
+}
+
+int install_target_release(install_target_t *target) {
+    if (*target != TARGET_PRIVATE) return 0;
+    if (rmdir(TARGET)) return io_failure("remove private mountpoint", TARGET);
+    *target = TARGET_UNOWNED;
+    return 0;
+}
+
+int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,
+                   bool commit, install_target_t *target) {
+    if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
     fstab_t table;
     if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
-    if (mkdir(TARGET, 0700)) return io_failure("create private mountpoint", TARGET);
     int rc = -1;
     enum deploy_phase last = commit ? VERIFY_COMMIT : VERIFY_SYSTEM;
     for (enum deploy_phase phase = COPY_SYSTEM; phase <= last; phase++) {
@@ -372,8 +392,10 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
             rc = io_failure("mount Ext2", device);
             break;
         }
+        *target = TARGET_MOUNTED;
         rc = mounted_pass(m, root, &table, phase, commit);
-        if (umount(TARGET)) return io_failure("unmount failed; check mount before retry", TARGET);
+        if (umount(TARGET)) return io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
+        *target = TARGET_PRIVATE;
         if (rc) break;
 #ifdef SZPONTINSTALL_TEST_BEFORE_COMMIT
         if (commit && phase == VERIFY_SYSTEM) {
@@ -383,5 +405,5 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
         }
 #endif
     }
-    return rmdir(TARGET) ? io_failure("remove mountpoint", TARGET) : rc;
+    return rc;
 }

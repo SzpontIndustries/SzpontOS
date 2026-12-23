@@ -224,6 +224,35 @@ def deployment_host(folder, root, cc, cli):
             require(result.returncode == 0 and 'Installation ready' in result.stdout, result)
 
     check_preflight()
+    mountpoint = work / 'mountdir'
+    require(not os.path.lexists(mountpoint), 'preflight created mountpoint')
+    for command in (preflight, args, ('--deploy', *args[1:])):
+        def refused(reason, **fault):
+            result = subprocess.run([binary, *command], cwd=work, env={**os.environ, **fault},
+                                    text=True, capture_output=True, timeout=5)
+            require(result.returncode == 1 and reason in result.stderr and 'GPT: writing' not in result.stdout, result)
+
+        refused('cannot inspect private mountpoint', TEST_INSPECT_ERROR='1')
+        require(not os.path.lexists(mountpoint), 'created mountpoint after inspection failure')
+        if command != preflight:
+            refused('create private mountpoint', TEST_MKDIR_RACE='1')
+            mountpoint.rmdir()  # The competing creator still owns this directory.
+        mountpoint.mkdir()
+        sentinel = mountpoint / 'keep'
+        sentinel.write_bytes(b'keep')
+        refused('private mountpoint already exists')
+        require(sentinel.read_bytes() == b'keep', 'changed existing directory contents')
+        sentinel.unlink()
+        mountpoint.rmdir()
+        mountpoint.write_bytes(b'keep')
+        refused('private mountpoint already exists')
+        require(mountpoint.read_bytes() == b'keep', 'changed existing file')
+        mountpoint.unlink()
+        for link in ('live', 'missing'):
+            mountpoint.symlink_to(link)
+            refused('private mountpoint already exists')
+            require(os.readlink(mountpoint) == link, 'changed existing symlink')
+            mountpoint.unlink()
     for key, reason in [('ro', 'read-only disk'), ('mounted', 'is mounted')]:
         (disk / key).write_text('1\n')
         check_preflight(reason)
@@ -266,6 +295,7 @@ def deployment_host(folder, root, cc, cli):
     for reason in ('content verification failed', 'type or size differs from manifest',
                    'read failed or unexpected EOF', 'cannot inspect entry'):
         require(f'live/bin/sh: {reason}' in result.stderr, result.stderr)
+    require('mountdir: unmount failed; mountpoint retained' in result.stderr, result.stderr)
     require(result.stderr.count('target /dev/sda was not modified') == 4 and
             result.stdout.count('Verifying live system files') == 5, result.stderr + result.stdout)
     print(result.stdout.splitlines()[-1], flush=True)
@@ -298,7 +328,10 @@ def install_host(work, parser, sector):
                         and 'available' in result.stderr and 'disk was not modified' in result.stderr
                         and 'GPT: writing' not in result.stdout, f'{case}: {result.stderr} {result.stdout}')
                 require(before == [digest(image, offset, MIB) for offset in ends], f'{case}: GPT regions changed')
-    for case, error in [('install-esp', 'ESP: verification read failed'), ('install-rescan', 'rescan failed'),
+                require(not os.path.lexists(work / 'mountdir'), f'{case}: leaked mountpoint')
+    for case, error in [('install-reserve', 'cannot reserve whole disk'), ('install-write-gpt', 'partial GPT write'),
+                        ('install-write-fat', 'FAT32: metadata write failed'), ('install-write-ext', 'Ext2: metadata write failed'),
+                        ('install-esp', 'ESP: verification read failed'), ('install-rescan', 'rescan failed'),
                         ('install-deploy', 'deployment incomplete'), ('install', None)]:
         with image.open('w+b', buffering=0) as disk:
             disk.truncate(total * sector)
@@ -306,9 +339,11 @@ def install_host(work, parser, sector):
                                     stdin=disk, capture_output=True, text=True, timeout=120)
             require(result.returncode == 0 and ('Installation complete.' in result.stdout) == (error is None),
                     f'{case}: {result.stderr} {result.stdout}')
+            require(not os.path.lexists(work / 'mountdir'), f'{case}: leaked mountpoint')
             if error:
-                require(error in result.stderr and 'installation incomplete; disk may have been modified' in result.stderr,
-                        result.stderr)
+                summary = ('disk was not modified' if case == 'install-reserve' else
+                           'installation incomplete; disk may have been modified')
+                require(error in result.stderr and summary in result.stderr, result.stderr)
             if (block / 'root').exists():
                 for name in ('esp', 'root'):
                     (block / name).rename(work / name)
@@ -342,7 +377,7 @@ def compile_host(folder):
                          root / 'userland/szpontinstall/szpontinstall.c', '-o', cli], check=True)
     deployment_host(folder, root, cc, cli)
     deploy = folder / 'install_deploy.o'
-    subprocess.run(cc + ['-DLIVE_ROOT="live"', '-Dinstall_deploy=unused_deploy', '-c',
+    subprocess.run(cc + ['-DLIVE_ROOT="live"', '-DTARGET="mountdir"', '-Dinstall_deploy=unused_deploy', '-c',
                          root / 'userland/szpontinstall/install_deploy.c', '-o', deploy], check=True)
     subprocess.run(cc + ['-Dinstall_ext2_geometry=real_ext2_geometry',
                          '-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',

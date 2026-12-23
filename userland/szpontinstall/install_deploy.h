@@ -18,12 +18,20 @@ typedef struct {
 install_manifest_t *install_manifest_load(void);
 bool install_requirements(const install_manifest_t *manifest, bool commit, install_requirements_t *out);
 bool install_capacity_ok(install_requirements_t required, uint64_t blocks, uint64_t inodes);
-/* Caller must release the whole-disk reservation and resolve the GPT identity first.
+typedef enum { TARGET_UNOWNED, TARGET_PRIVATE, TARGET_MOUNTED } install_target_t;
+int install_target_check(void);
+int install_target_create(install_target_t *target);
+int install_target_release(install_target_t *target);
+
+/* Caller prepares a private target before disk I/O and releases it on every exit.
+ * Deployment leaves it mounted only on unmount failure.
+ * Caller must release the whole-disk reservation and resolve the GPT identity first.
  * With commit, write and verify /etc/szpontinstall.commit: regular file (no symlink),
  * UID/GID 0:0, exactly 0644 without special bits, exactly INSTALL_COMMIT_SIZE bytes
  * containing "SZPONTINSTALL 1\nPARTUUID=<canonical lowercase root PARTUUID>\n".
  * With szpontinstall.require_commit, PID 1 rejects a missing, unreadable or invalid
  * marker and stays in rescue. Explicit rescue and unflagged boots skip this check. */
-int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root, bool commit);
+int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root,
+                   bool commit, install_target_t *target);
 
 #endif
