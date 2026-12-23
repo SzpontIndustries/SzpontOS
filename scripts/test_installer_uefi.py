@@ -12,6 +12,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import time
 import uuid
 import zlib
 
@@ -741,27 +742,36 @@ def m3_preflight(iso, test_iso):
 
 
 def qualify_m3(iso, test_iso):
+    run_start = time.monotonic()
     firmware = m3_preflight(iso, test_iso)
     build = iso.parent
     passed = []
 
     def logs(directory):
-        return {path: path.stat().st_mtime_ns for path in directory.glob("*installer*.*")
-                if path.suffix in (".log", ".json")}
-
-    previous = {directory: logs(directory) for directory in (build, test_iso.parent)}
+        snapshot = {}
+        for path in directory.glob("*installer*.*"):
+            if path.suffix in (".log", ".json"):
+                info = path.stat()
+                if stat.S_ISREG(info.st_mode):
+                    snapshot[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+        return snapshot
 
     @contextmanager
     def stage(name, directory=build):
         print(f"RUN M3 {name}", flush=True)
+        previous = logs(directory)
+        start = time.monotonic()
         try:
             yield
         except Exception as exc:
+            end = time.monotonic()
             current = logs(directory)
-            paths = sorted((p for p in current if current[p] != previous[directory].get(p)), key=current.get)
+            paths = sorted((p for p in current if current[p] != previous.get(p)), key=current.get)
             artifacts = "\n".join(map(str, paths)) or "none"
-            raise SystemExit(f"FAIL M3 {name}: {exc}\nLogs:\n{artifacts}\n"
+            raise SystemExit(f"FAIL M3 {name}: {exc}\nStage: {end - start:.3f}s, total: {end - run_start:.3f}s\n"
+                             f"Logs:\n{artifacts}\n"
                              f"Passed: {', '.join(passed) or 'none'}") from exc
+        print(f"DONE M3 {name}: {time.monotonic() - start:.3f}s", flush=True)
         passed.append(name)
 
     with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build) as tmp:
@@ -788,7 +798,7 @@ def qualify_m3(iso, test_iso):
     with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
             prefix="installer-interruption-", dir=test_iso.parent) as tmp:
         interruption(test_iso, Path(tmp), *firmware)
-    print(f"PASS M3: {', '.join(passed)}", flush=True)
+    print(f"PASS M3: {', '.join(passed)} (total: {time.monotonic() - run_start:.3f}s)", flush=True)
 
 
 def main():
