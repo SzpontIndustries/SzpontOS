@@ -37,6 +37,7 @@ typedef enum {
     INSPECT_NO_COMMIT, INSPECT_INVALID_COMMIT, INSPECT_INVALID_FSTAB, INSPECT_INVALID_ETC
 } install_inspection_t;
 
+typedef enum { FSTAB_UNCHECKED, FSTAB_VALID, FSTAB_MISSING, FSTAB_INVALID } install_fstab_t;
 typedef enum { FILES_UNCHECKED, FILES_MATCH, FILES_FAILED } install_files_t;
 
 /* PREPARE can succeed on disk even if the kernel cannot publish the nodes. */
@@ -58,6 +59,7 @@ typedef struct {
     install_stage_t stage; /* last stage on success, failing stage otherwise */
     install_state_t state;
     install_inspection_t inspection;
+    install_fstab_t fstab;
     install_files_t files;
     install_error_t error;
     install_publication_t publication;

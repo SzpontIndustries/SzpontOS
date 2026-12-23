@@ -12,6 +12,9 @@
 
 static int short_write, target_opens, interrupt_read;
 static ino_t unreadable;
+static unsigned mounts, unmounts, syncs, payload_reads;
+static ino_t partition, marker_inode, fstab_inode;
+static int inspecting;
 
 static ssize_t test_read(int fd, void *data, size_t size) {
     if (interrupt_read) {
@@ -20,6 +23,10 @@ static ssize_t test_read(int fd, void *data, size_t size) {
         return -1;
     }
     struct stat st;
+    if (inspecting && mounts != unmounts) {
+        assert(!fstat(fd, &st));
+        if (st.st_ino != marker_inode && st.st_ino != fstab_inode) payload_reads++;
+    }
     if (unreadable && !fstat(fd, &st) && st.st_ino == unreadable && lseek(fd, 0, SEEK_CUR) > 0) {
         unreadable = 0;
         errno = EIO;
@@ -46,8 +53,6 @@ enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, S
              MOUNT_ERROR, WRONG_MODE, WRONG_OWNER, ETC_MODE, ETC_OWNER, ETC_IO,
              NO_COMMIT, COMMIT_IO, NO_TABLE, TABLE_UUID, TABLE_MODE, TABLE_OWNER, TABLE_IO };
 static enum fault fault;
-static unsigned mounts, unmounts, syncs;
-static ino_t partition, marker_inode, fstab_inode;
 static struct test_metadata { uid_t uid; gid_t gid; mode_t mode; } etc_path, fstab_path, fstab_fd;
 static int etc_error;
 
@@ -119,7 +124,6 @@ static void corrupt(const char *path, off_t offset) {
     assert(fd >= 0 && pwrite(fd, "!", 1, offset) == 1 && !close(fd));
 }
 
-static int inspecting;
 static int mock_mount(const char *device, unsigned flags) {
     if (inspecting) {
         assert(flags == MS_RDONLY && mounts == unmounts && !strcmp(device, "/dev/sda2"));
@@ -481,24 +485,28 @@ static void commit_tests(install_manifest_t *m) {
     }
 }
 
-static void inspect_case(install_inspection_t expected, install_error_t error) {
+static install_fstab_t inspect_case(install_inspection_t expected, install_error_t error) {
     install_request_t request = {.mode = INSTALL_INSPECT, .disk = "/dev/sda"};
     unsigned before = mounts;
     install_result_t r = install_run(&request, NULL, NULL);
     assert(r.state == DISK_UNCHANGED && r.publication == PUBLICATION_NONE && !target_opens && !syncs);
     assert(r.inspection == expected && r.error == error);
+    if (expected == INSPECT_UNKNOWN || expected == INSPECT_INVALID_ETC) assert(r.fstab == FSTAB_UNCHECKED);
     assert(mounts == before + (error != INSTALL_TARGET && fault != MOUNT_ERROR) && mounts == unmounts);
     assert((access(TARGET, F_OK) == 0) == (error == INSTALL_TARGET || fault == BUSY));
+    return r.fstab;
 }
 
-static void verify_case(install_inspection_t metadata, install_files_t files, install_error_t error) {
+static install_fstab_t verify_case(install_inspection_t metadata, install_files_t files, install_error_t error) {
     install_request_t request = {.mode = INSTALL_VERIFY, .disk = "/dev/sda"};
     unsigned before = mounts;
     install_result_t r = install_run(&request, NULL, NULL);
     assert(r.error == error && r.inspection == metadata && r.files == files);
+    if (metadata == INSPECT_UNKNOWN || metadata == INSPECT_INVALID_ETC) assert(r.fstab == FSTAB_UNCHECKED);
     assert(r.state == DISK_UNCHANGED && r.publication == PUBLICATION_NONE && !target_opens && !syncs);
     assert(mounts == before + 1 && mounts == unmounts);
     assert((access(TARGET, F_OK) == 0) == (fault == BUSY));
+    return r.fstab;
 }
 
 static void etc_case(const char *uuid, identity_status_t expected) {
@@ -576,9 +584,14 @@ static void identity_matrix(void) {
         assert(marker_checks == 1 && table_checks == (commit == IDENTITY_VALID));
         assert(!rename(TARGET, "inspected"));
 
-        inspect_case(cases[i].diagnosis, INSTALL_OK);
-        verify_case(cases[i].diagnosis, fstab == IDENTITY_VALID ? FILES_MATCH : FILES_UNCHECKED,
-                    cases[i].diagnosis == INSPECT_COMMITTED ? INSTALL_OK : INSTALL_VERIFICATION);
+        install_fstab_t expected = fstab == IDENTITY_VALID ? FSTAB_VALID :
+                                   fstab == IDENTITY_MISSING ? FSTAB_MISSING : FSTAB_INVALID;
+        marker_checks = table_checks = payload_reads = 0;
+        assert(inspect_case(cases[i].diagnosis, INSTALL_OK) == expected);
+        assert(marker_checks == 1 && table_checks == 1 && !payload_reads);
+        assert(verify_case(cases[i].diagnosis, fstab == IDENTITY_VALID ? FILES_MATCH : FILES_UNCHECKED,
+                           cases[i].diagnosis == INSPECT_COMMITTED ? INSTALL_OK : INSTALL_VERIFICATION) == expected);
+        assert(marker_checks == 2 && table_checks == 2 && !!payload_reads == (fstab == IDENTITY_VALID));
         if (commit == IDENTITY_MISSING) assert(!rename("saved-marker", marker));
         if (fstab == IDENTITY_MISSING) assert(!rename("saved-table", table));
     }
@@ -688,7 +701,17 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc > 1) {
+        if (argc == 4 && (!strcmp(argv[1], "--inspect") || !strcmp(argv[1], "--verify"))) {
+            inspecting = 1;
+            struct stat st;
+            if (!lstat("inspected/" INSTALL_COMMIT_PATH, &st)) marker_inode = st.st_ino;
+            if (getenv("TEST_TABLE_IO")) {
+                assert(!lstat("inspected/" INSTALL_FSTAB_PATH, &st));
+                unreadable = st.st_ino;
+            }
+        }
         int rc = installer_main(argc, argv);
+        if (inspecting) assert(mounts == 1 && unmounts == 1 && !syncs && !unreadable);
         assert(!target_opens);
         return rc;
     }

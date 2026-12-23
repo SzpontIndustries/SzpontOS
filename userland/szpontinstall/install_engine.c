@@ -643,6 +643,7 @@ install_result_t install_run(const install_request_t *request, install_progress_
     free(list);
     if (inspecting(mode) && (cleanup || r->error == INSTALL_CLEANUP)) {
         r->inspection = INSPECT_UNKNOWN;
+        r->fstab = FSTAB_UNCHECKED;
         r->files = FILES_UNCHECKED;
         r->error = INSTALL_CLEANUP;
     } else if (cleanup && !r->error) r->error = INSTALL_CLEANUP;

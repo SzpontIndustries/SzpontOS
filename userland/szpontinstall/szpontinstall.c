@@ -261,6 +261,18 @@ static const char *inspection_message(install_inspection_t result) {
     }
 }
 
+static void print_inspection(const install_request_t *request, const install_result_t *r) {
+    bool verify = request->mode == INSTALL_VERIFY;
+    bool bad_fstab = r->fstab == FSTAB_MISSING || r->fstab == FSTAB_INVALID;
+    printf("%s: %s\n", request->disk, verify && r->inspection == INSPECT_NO_COMMIT
+           ? "Root fstab matches; no commit marker. Installation is uncommitted."
+           : inspection_message(r->inspection));
+    if (r->inspection == INSPECT_INVALID_COMMIT && bad_fstab)
+        puts(inspection_message(INSPECT_INVALID_FSTAB));
+    if (verify && bad_fstab)
+        puts("File comparison requires a matching root entry in /etc/fstab.");
+}
+
 static int run(install_request_t request, const char *option) {
     install_result_t r = install_run(&request, progress, &request);
     install_mode_t mode = request.mode;
@@ -281,9 +293,7 @@ static int run(install_request_t request, const char *option) {
         return 1;
     }
     if (mode == INSTALL_VERIFY && (!r.error || r.error == INSTALL_VERIFICATION)) {
-        printf("%s: %s\n", disk, r.inspection == INSPECT_NO_COMMIT
-               ? "Root fstab matches; no commit marker. Installation is uncommitted."
-               : inspection_message(r.inspection));
+        print_inspection(&request, &r);
         if (r.files == FILES_MATCH) puts("Required files match the current ISO manifest.");
         else if (r.files == FILES_FAILED)
             puts("File verification against the current ISO failed. This alone does not prove disk damage.");
@@ -309,7 +319,7 @@ static int run(install_request_t request, const char *option) {
         return 1;
     }
     if (mode == INSTALL_INSPECT) {
-        printf("%s: %s\n", disk, inspection_message(r.inspection));
+        print_inspection(&request, &r);
         if (r.root_path[0]) printf("Root: %s PARTUUID=%s\n", r.root_path, r.partuuid);
         return 0;
     }

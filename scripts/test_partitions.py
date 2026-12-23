@@ -178,6 +178,60 @@ def boot_source_host(work, binary):
     print('PASS installer source: packaged inventory, ESP budget, file types, checksums and headers', flush=True)
 
 
+def inspection_cli(work, binary, marker, table):
+    from test_installer_uefi import FILE_RESULTS, INSPECTION_MESSAGES, UNCOMMITTED
+
+    def check(state, *, bad_table=False, io=False):
+        for option in ('--inspect', '--verify'):
+            verify = option == '--verify'
+            result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
+                                    env=dict(os.environ, TEST_TABLE_IO='1') if io else None,
+                                    capture_output=True, timeout=5)
+            require(not os.path.lexists(work / 'mountdir'), result)
+            require(result.returncode == int(io or (verify and state != 'committed')), result)
+            lines = result.stdout.splitlines()
+            if io:
+                require('cannot safely read Ext2 installation metadata' in result.stderr and
+                        not any(line.startswith(('/dev/sda:', 'Inconsistent metadata:')) for line in lines), result)
+            else:
+                primary = UNCOMMITTED if verify and state == 'interrupted' else INSPECTION_MESSAGES[state]
+                expected = [f'/dev/sda: {primary}']
+                if state == 'invalid-commit' and bad_table:
+                    expected.append(INSPECTION_MESSAGES['invalid-fstab'])
+                require(not result.stderr and [line for line in lines if line.startswith(
+                    ('/dev/sda:', 'Inconsistent metadata:'))] == expected, result)
+            reason = 'File comparison requires a matching root entry in /etc/fstab.'
+            require(lines.count(reason) == int(verify and bad_table), result)
+            compare = verify and not (bad_table or io or state == 'invalid-etc')
+            for prefix in ('Verifying ', 'Verified:'):
+                require(sum(line.startswith(prefix) for line in lines) == int(compare), result)
+            summaries = [line for line in lines if line in FILE_RESULTS.values()]
+            expected = [FILE_RESULTS['match' if compare else 'unchecked']] if verify and not io else []
+            require(summaries == expected, result)
+
+    good_marker, good_table = marker.read_bytes(), table.read_bytes()
+    for commit, state in ((good_marker, 'committed'), (None, 'interrupted'), (b'broken\n', 'invalid-commit')):
+        if commit is None:
+            marker.unlink()
+        else:
+            marker.write_bytes(commit)
+            marker.chmod(0o644)
+        check(state)
+        table.unlink()
+        primary = state if state == 'invalid-commit' else 'invalid-fstab'
+        check(primary, bad_table=True)
+        table.write_bytes(good_table.replace(b'ext2', b'ext4'))
+        table.chmod(0o644)
+        check(primary, bad_table=True)
+        table.write_bytes(good_table)
+    # A malformed marker must not leak into an inconclusive diagnosis.
+    check(None, io=True)
+    marker.parent.chmod(0o775)
+    check('invalid-etc')
+    marker.parent.chmod(0o755)
+    marker.write_bytes(good_marker)
+
+
 def deployment_host(folder, root, cc, cli):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
@@ -354,6 +408,7 @@ def deployment_host(folder, root, cc, cli):
             (child / key).write_text(f'{value}\n')
     etc = work / 'inspected/etc'
     shutil.copytree(live, etc.parent, symlinks=True, ignore=shutil.ignore_patterns('szpontinstall'))
+    etc.chmod(0o755)  # Match the archived directory regardless of the host umask.
     (etc.parent / 'home').mkdir(exist_ok=True)
     (etc.parent / 'home/notes').write_text('user data\n')
     (etc / 'fstab').write_text(f'PARTUUID={uuid.UUID(int=2)} / ext2 rw 0 1\n# local settings\n')
@@ -361,6 +416,7 @@ def deployment_host(folder, root, cc, cli):
     marker = etc / 'szpontinstall.commit'
     marker.write_text(f'SZPONTINSTALL 1\nPARTUUID={uuid.UUID(int=2)}\n')
     marker.chmod(0o644)
+    inspection_cli(work, binary, marker, etc / 'fstab')
     result = subprocess.run([binary, 'verify-tests'], cwd=work, text=True, capture_output=True, timeout=10)
     require(result.returncode == 0 and 'Installation is uncommitted' in result.stdout and
             'Required files match' in result.stdout and 'mountdir/bin/sh: content verification failed' in result.stderr and

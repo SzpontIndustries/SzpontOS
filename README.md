@@ -367,17 +367,19 @@ Kod `0` oznacza, że uzyskano diagnozę. Inspekcja i PID 1 sprawdzają kolejno k
 
 Jeśli `/etc` nie istnieje lub nie spełnia tych warunków, oba programy pomijają odczyt znacznika i `fstab`. Instalator zgłasza `INSPECT_INVALID_ETC`, a `--verify` pomija porównanie plików z ISO. PID 1 zatrzymuje się na pierwszym błędzie. Po zaakceptowaniu `/etc` inspekcja sprawdza `fstab` również przy brakującym lub wadliwym znaczniku:
 
-- Wadliwy znacznik ma pierwszeństwo w diagnozie, nawet gdy `fstab` jest błędny lub go brakuje.
+- Wadliwy znacznik ma pierwszeństwo w jedynej linii z prefiksem urządzenia. Jeśli jednocześnie brakuje `fstab` lub wpis root jest nieprawidłowy, `--inspect` i `--verify` wypisują dodatkowo, tylko raz i bez prefiksu urządzenia, `Inconsistent metadata: missing or invalid fstab root entry.` Obie diagnozy pochodzą z jednej kontroli metadanych.
 - Jeśli brakuje znacznika i `fstab` jest błędny lub nie istnieje, inspekcja zgłasza problem z `fstab`. **Brak znacznika przy zgodnym `fstab` nie dowodzi przerwania instalacji**: taki stan pozostawia też `--deploy`.
 - Błąd I/O podczas kontroli wyklucza diagnozę. Zgodność samych metadanych nie potwierdza kompletności plików ani możliwości rozruchu.
 
-Kod `1` oznacza odmowę lub niepewny wynik, m.in. przy zamontowanym dysku lub partycji, nieaktualnych danych SysFS, powtórzonym PARTUUID root, zajętym `/install`, błędzie odczytu lub sprzątania. Po nieudanym odmontowaniu `/install` pozostaje na miejscu. Kod `2` oznacza błędne argumenty.
+`--inspect` zwraca `0` również po wykryciu obu niespójności. Kod `1` oznacza odmowę lub niepewny wynik, m.in. przy zamontowanym dysku lub partycji, nieaktualnych danych SysFS, powtórzonym PARTUUID root, zajętym `/install`, błędzie odczytu lub sprzątania. Po nieudanym odmontowaniu `/install` pozostaje na miejscu. Kod `2` oznacza błędne argumenty.
 
 Aby porównać zainstalowany system z bieżącym ISO, uruchom jako root:
 
 ```sh
 szpontinstall --verify --disk /dev/sdX
 ```
+
+Przy brakującym lub wadliwym `fstab` polecenie zwraca `1` i wyjaśnia, że porównanie wymaga zgodnego wpisu root. Sprawdza źródło live, ale nie zaczyna czytać zawartości zainstalowanych plików z manifestu.
 
 `--verify` stosuje te same zasady wyboru dysku, montowania tylko do odczytu, kontroli metadanych i sprzątania co `--inspect`. Odrzuca `--confirm-erase`. Porównuje pliki z manifestem ISO tylko przy poprawnym `fstab` i bez błędów operacyjnych, także gdy znacznika brakuje lub jest wadliwy. W pozostałych przypadkach zawartość pozostaje niesprawdzona. `fstab` może zawierać dodatkowe wpisy i komentarze. Weryfikacja porównuje typy, tryby i właścicieli plików i katalogów, rozmiary i CRC32 plików oraz cele dowiązań. Pomija dodatkowe pliki, np. w `/home`. Nie sprawdza ESP ani możliwości rozruchu.
 

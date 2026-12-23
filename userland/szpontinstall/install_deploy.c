@@ -467,7 +467,13 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
         (fs.f_flags & MS_RDONLY)) {
         install_identity_t id = check_install_identity(TARGET, r->partuuid, IDENTITY_INSPECT);
         r->inspection = inspect_metadata(id);
-        if (m && id.fstab == IDENTITY_VALID && r->inspection != INSPECT_UNKNOWN) {
+        switch (id.fstab) {
+        case IDENTITY_VALID: r->fstab = FSTAB_VALID; break;
+        case IDENTITY_MISSING: r->fstab = FSTAB_MISSING; break;
+        case IDENTITY_INVALID: r->fstab = FSTAB_INVALID; break;
+        default: r->fstab = FSTAB_UNCHECKED; break;
+        }
+        if (m && r->fstab == FSTAB_VALID && r->inspection != INSPECT_UNKNOWN) {
             if (progress) progress(context, VERIFY_SYSTEM, m->bytes, 0, m->count);
             r->files = verify_files(m, progress, context) ? FILES_FAILED : FILES_MATCH;
         }
