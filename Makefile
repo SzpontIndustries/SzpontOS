@@ -159,6 +159,10 @@ check-installer-preflight: iso-cli
 check-installer-uefi: iso-cli
 	@python3 scripts/test_installer_uefi.py $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-cli-from-desktop
+check-installer-cli-from-desktop: iso
+	@python3 scripts/test_installer_uefi.py --cli-from-desktop "$(ISO_IMAGE)"
+
 .PHONY: check-installer-desktop-uefi
 check-installer-desktop-uefi: iso
 	@python3 scripts/test_installer_uefi.py --desktop "$(ISO_IMAGE)"

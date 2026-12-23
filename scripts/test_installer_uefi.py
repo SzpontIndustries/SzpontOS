@@ -64,6 +64,15 @@ def check_stages(output, expected):
     require(all(stage in output for stage in expected) and sorted(expected, key=output.index) == list(expected), output)
 
 
+def manifest_count(live, profile):
+    name = "etc/szpontinstall.manifest"
+    if profile == "cli" and "szpontinstall/cli.manifest" in live.getnames():
+        name = "szpontinstall/cli.manifest"
+    magic, count, _ = struct.unpack("<8sII", live.extractfile(name).read(16))
+    require(magic == b"SZDEP001" and count > 0, f"missing live manifest entries: {name}")
+    return count
+
+
 def check_wizard_progress(iso, output, profile="cli"):
     check_stages(output, ("Available profiles:", "1) CLI", "Profile number", f"Profile: {profile}",
                           "Preflight for /dev/sda", "Type the full path /dev/sda to confirm", "Installing on /dev/sda"))
@@ -76,9 +85,7 @@ def check_wizard_progress(iso, output, profile="cli"):
                           "Writing installation commit", "Ext2: synchronizing installation commit",
                           "Verifying installation commit", "Cleaning up mountpoint", "Installation complete."))
     with tarfile.open(iso.parent / "initramfs.tar") as live:
-        header = live.extractfile("etc/szpontinstall.manifest").read(16)
-    magic, count, _ = struct.unpack("<8sII", header)
-    require(magic == b"SZDEP001" and count > 0, "missing live manifest entries")
+        count = manifest_count(live, profile)
     for phase in ("copying", "verifying"):
         rows = re.findall(rf"^Ext2: {phase} system: (\d+)/(\d+) manifest entries \((\d+)%\)"
                           r" \[elapsed (\d+)\.(\d) s\]$", output, re.M)
@@ -217,7 +224,7 @@ def gui_install(iso, image, folder):
                                    "Ext2: copying system", "Ext2: verifying system", "Verifying installation commit",
                                    "Cleaning up mountpoint", "Installation verified Disk installed. Cleanup: OK."))
                 with tarfile.open(iso.parent / "initramfs.tar") as live:
-                    _, count, _ = struct.unpack("<8sII", live.extractfile("etc/szpontinstall.manifest").read(16))
+                    count = manifest_count(live, "desktop")
                 for action in ("copying", "verifying"):
                     require(f"Ext2: {action} system {count}/{count} manifest entries" in log, log)
             guest.poweroff()
@@ -229,15 +236,41 @@ def gui_install(iso, image, folder):
     print("PASS GUI cancellation, detached installation, verified ESP and Ext2, unchanged neighbor", flush=True)
 
 
-def desktop_install(iso, image, folder):
+def desktop_iso_wizard(iso, image, folder, profile):
     blank(image)
-    with Guest(iso, "installer-desktop", [image], 512, desktop=True) as guest:
-        output = guest.command(WIZARD_INPUT.format(profile=2), timeout=900)
+    choice = {"cli": 1, "desktop": 2}[profile]
+    name = "installer-cli-from-desktop" if profile == "cli" else "installer-desktop"
+    with Guest(iso, name, [image], 512, desktop=True) as guest:
+        output = guest.command(WIZARD_INPUT.format(profile=choice), timeout=900)
         require("2) Desktop" in output, output)
-        check_wizard_progress(iso, output, "desktop")
+        check_wizard_progress(iso, output, profile)
         guest.poweroff()
+    return inspect(iso.parent, image, folder)[1]["partuuid"]
 
-    parts = inspect(iso.parent, image, folder)
+
+def cli_from_desktop(iso, image, folder, code, template):
+    guid = desktop_iso_wizard(iso, image, folder, "cli")
+    root = folder / "root.img"
+    for directory, expected in (("/bin", "sh"), ("/usr/bin", "szpontinstall")):
+        listing = run("debugfs", "-R", f"ls -p {directory}", root, stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE, text=True, timeout=30).stdout
+        require(f"/{expected}/" in listing and "/startx/" not in listing and "/szpontdesktop/" not in listing,
+                f"unexpected CLI contents in {directory}: {listing}")
+
+    variables = folder / "vars.fd"
+    shutil.copyfile(template, variables)
+    with UefiGuest(iso.parent, image, variables, code, 4, "installer-cli-from-desktop") as guest:
+        check_running_root(guest, guid, "/dev/sda2")
+        require("SzpontOS" in guest.command("uname -s").splitlines(), f"CLI shell: {guest.log}")
+        guest.poweroff()
+    require(b"[INIT] Started terminal session '/bin/sh' on console" in guest.output and
+            b"graphical desktop" not in guest.output and b"[startx]" not in guest.output,
+            f"expected console shell without X11: {guest.log}")
+    print("PASS CLI from desktop ISO: Ext2 and disk-only UEFI console without X11", flush=True)
+
+
+def desktop_install(iso, image, folder):
+    guid = desktop_iso_wizard(iso, image, folder, "desktop")
     root = folder / "root.img"
     with tarfile.open(iso.parent / "initramfs.tar") as live:
         for name in ("usr/bin/startx", "usr/bin/Xorg", "usr/bin/szpontlogin", "usr/bin/szpontdesktop",
@@ -254,7 +287,7 @@ def desktop_install(iso, image, folder):
             require(contents(root, "/" + name) == live.extractfile(item).read(), f"desktop bytes: {name}")
     require(b'x11_enable="YES"' in contents(root, "/etc/rc.conf").splitlines(), "X11 disabled")
     print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
-    return parts[1]["partuuid"]
+    return guid
 
 
 class InstalledDesktop(UefiGuest, DesktopControls):
@@ -1426,6 +1459,7 @@ def main():
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--gui", action="store_true", help="exercise X11 confirmation and installation on two disks")
+    scenario.add_argument("--cli-from-desktop", action="store_true", help="install CLI from desktop ISO and boot without X11")
     scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across disk-only UEFI boots")
     scenario.add_argument("--desktop-boot", action="store_true", help="verify szpontlogin and home persistence across disk-only UEFI boots")
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
@@ -1471,6 +1505,8 @@ def main():
         image = folder / "installed.img"
         if args.gui:
             return gui_install(iso, image, folder)
+        if args.cli_from_desktop:
+            return cli_from_desktop(iso, image, folder, *firmware)
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:

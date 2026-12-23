@@ -25,6 +25,13 @@ ani manifestu.
 
 ## Instalacja desktopu w QEMU
 
+`make check-installer-cli-from-desktop` (`--cli-from-desktop`) wybiera CLI
+w kreatorze pełnego ISO. Liczniki kopiowania i weryfikacji muszą odpowiadać
+`szpontinstall/cli.manifest`. Dla desktopu i nośnika wyłącznie CLI obowiązuje
+`etc/szpontinstall.manifest`. Test sprawdza brak `startx` i `szpontdesktop`
+na Ext2, a po rozruchu UEFI bez ISO potwierdza PARTUUID, montowanie `/dev/sda2`
+jako `/` oraz działanie powłoki na konsoli bez startu X11.
+
 `make check-installer-gui-uefi` steruje klawiaturą X11 przez QMP. Po błędnym
 potwierdzeniu i anulowaniu porównuje oba obrazy. Przy poprawnej instalacji
 zamyka okno podczas kopiowania i sprawdza liczniki, końcowy wynik w logu,

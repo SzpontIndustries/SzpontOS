@@ -16,6 +16,7 @@ from make_initramfs import (ESP_BUDGET, create_initramfs, deployment_manifest,
                             installer_payload, validate_deployment)
 from make_system_disk import rescue_archive
 from rescue_archive import add_boot_dirs, fix_ownership
+from test_installer_uefi import manifest_count
 import verify_rootfs as layout
 
 
@@ -158,9 +159,13 @@ class InstallerPayload(unittest.TestCase):
                         self.assertTrue(live.getmember(name).isdir())
                     self.assertIn(b'usr/bin/szpontinstall', paths)
                     self.assertEqual('szpontinstall/cli.manifest' in live.getnames(), not cli)
-                    if not cli:
+                    if cli:
+                        self.assertEqual(manifest_count(live, 'cli'), len(paths))
+                    else:
+                        self.assertEqual(manifest_count(live, 'desktop'), len(paths))
                         subset = live.extractfile('szpontinstall/cli.manifest').read()
                         base = {row[0].rstrip(b'\0') for row in self.records(subset, b'SZDEP001', '<15x256s105x')}
+                        self.assertEqual(manifest_count(live, 'cli'), len(base))
                         self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall'} <= base < paths)
                         self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)
                     self.assertIn('etc/fstab', live.getnames())
