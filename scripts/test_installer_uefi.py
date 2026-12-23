@@ -19,6 +19,7 @@ from uefi_tools import DependencyError, check_tools
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
 MARKER = "/etc/szpontinstall.commit"
+FSTAB = "/etc/fstab"
 CHECKPOINT = "SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT"
 PREFIX = b"SZPONTINSTALL 1\nPARTUUID="
 SIZE = 8706 * MIB
@@ -54,9 +55,18 @@ def partitions(image):
             for i, (start, end, guid) in enumerate(prepared_gpt(image), 1)]
 
 
-def check_missing_commit(root):
+def contents(root, path):
+    return run("debugfs", "-R", f"cat {path}", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30).stdout
+
+
+def check_commit(root, guid, mode=0o644, uid=0, gid=0):
+    require(contents(root, MARKER) == PREFIX + guid.encode() + b"\n", "incorrect installation commit")
+    require(inode(root, MARKER)[1:5] == ("regular", mode, uid, gid), "commit metadata")
+
+
+def check_missing(root, missing, present):
     listing = run("debugfs", "-R", "ls -p /etc", root, stdout=subprocess.PIPE, text=True, timeout=30).stdout
-    require("/fstab/" in listing and f"/{Path(MARKER).name}/" not in listing, listing)
+    require(f"/{Path(present).name}/" in listing and f"/{Path(missing).name}/" not in listing, listing)
 
 
 def inspect(build, image, folder, *, committed=True):
@@ -77,16 +87,12 @@ def inspect(build, image, folder, *, committed=True):
         disk.seek(1024 + 104)
         require(uuid.UUID(bytes=disk.read(16)).version == 4, "missing Ext2 UUID")
 
-    def contents(path):
-        return run("debugfs", "-R", f"cat {path}", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
-
-    require(contents("/etc/fstab") == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), "incorrect installed fstab")
-    require(inode(root, "/etc/fstab")[1:5] == ("regular", 0o644, 0, 0), "fstab metadata")
+    require(contents(root, FSTAB) == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), "incorrect installed fstab")
+    require(inode(root, FSTAB)[1:5] == ("regular", 0o644, 0, 0), "fstab metadata")
     if committed:
-        require(contents(MARKER) == PREFIX + guid.encode() + b"\n", "incorrect installation commit")
-        require(inode(root, MARKER)[1:5] == ("regular", 0o644, 0, 0), "commit metadata")
+        check_commit(root, guid)
     else:
-        check_missing_commit(root)
+        check_missing(root, MARKER, FSTAB)
     with tarfile.open(build / "initramfs.tar") as live:
         require((folder / "rescue.tar").read_bytes() == live.extractfile("szpontinstall/initramfs.tar").read(),
                 "ESP rescue archive differs from live payload")
@@ -96,7 +102,7 @@ def inspect(build, image, folder, *, committed=True):
             actual = inode(root, "/" + name)
             require(actual[2:5] == (info.mode, info.uid, info.gid), f"metadata: {name}")
             if info.isfile():
-                data = contents("/" + name)
+                data = contents(root, "/" + name)
                 require(data == live.extractfile(info).read(), f"installed bytes: {name}")
                 if name == "bin/uname":
                     require(b"libc.so\0" in data, "expected dynamic uname")
@@ -108,13 +114,17 @@ def inspect(build, image, folder, *, committed=True):
     return parts
 
 
+def changed_guid(guid):
+    # Change just the first hex digit, preserving UUID version and variant.
+    return ("1" if guid[0] == "0" else "0") + guid[1:]
+
+
 def mutate_commit(root, case, guid):
     mode, uid, gid = 0o644, 0, 0
     if case == "missing":
         command = f"rm {MARKER}"
     elif case == "partuuid":
-        # Change just the first hex digit, preserving UUID version and variant.
-        guid = ("1" if guid[0] == "0" else "0") + guid[1:]
+        guid = changed_guid(guid)
         command = f"zap_block -f {MARKER} -o {len(PREFIX)} -l 1 -p {ord(guid[0])} 0"
     else:
         mode, uid, gid = {"uid": (0o644, 1000, 0), "gid": (0o644, 0, 1000),
@@ -122,24 +132,57 @@ def mutate_commit(root, case, guid):
         value = {"mode": f"0{0o100000 | mode:o}", "uid": uid, "gid": gid}[case]
         command = f"set_inode_field {MARKER} {case} {value}"
     run("debugfs", "-w", "-R", command, root, timeout=30)
-    check_ext2(root)
     # debugfs may report command errors with exit status zero. Read back independently.
     if case == "missing":
-        check_missing_commit(root)
+        check_missing(root, MARKER, FSTAB)
     else:
-        require(inode(root, MARKER)[1:5] == ("regular", mode, uid, gid), f"{case}: commit metadata")
-        data = run("debugfs", "-R", f"cat {MARKER}", root, stdout=subprocess.PIPE, timeout=30).stdout
-        require(data == PREFIX + guid.encode() + b"\n", f"{case}: commit contents {data!r}")
+        check_commit(root, guid, mode, uid, gid)
 
 
-def commit_variant(image, candidate, parts, case):
-    if case == "valid":
+def mutate_fstab(root, case, guid):
+    def edit(command):
+        run("debugfs", "-w", "-R", command, root.name, cwd=root.parent, timeout=30)
+
+    entry = f"PARTUUID={guid} / ext2 rw 0 1\n"
+    if case == "symlink":
+        # Move the original inode without changing its link count.
+        edit(f"ln {FSTAB} {FSTAB}.real")
+        edit(f"unlink {FSTAB}")
+        edit(f"symlink {FSTAB} fstab.real")
+        link = inode(root, FSTAB)
+        require(link[1] == "symlink" and 'Fast link dest: "fstab.real"' in link[-1], link[-1])
+        require(contents(root, FSTAB + ".real") == entry.encode(), "incorrect fstab symlink target")
+    elif case == "missing":
+        edit(f"rm {FSTAB}")
+        check_missing(root, FSTAB, MARKER)
+    else:
+        data = {
+            "valid": "# Installed system\n" + entry + "tmpfs /tmp tmpfs rw 0 0\n",
+            "partuuid": entry.replace(guid, changed_guid(guid)),
+            "ext4": entry.replace("ext2", "ext4"),
+            "duplicate": entry * 2,
+        }[case].encode()
+        source = root.parent / "fstab"
+        source.write_bytes(data)
+        source.chmod(0o644)
+        edit(f"rm {FSTAB}")
+        edit(f"write {source.name} {FSTAB}")
+        for field in ("uid", "gid"):
+            edit(f"set_inode_field {FSTAB} {field} 0")
+        require(inode(root, FSTAB)[1:5] == ("regular", 0o644, 0, 0), f"{case}: fstab metadata")
+        require(contents(root, FSTAB) == data, f"{case}: fstab contents")
+    check_commit(root, guid)
+
+
+def boot_variant(image, candidate, parts, case, mutate):
+    if case == "valid" and mutate is mutate_commit:
         run("cp", "--sparse=always", image, candidate, timeout=120)
         return
     part = parts[1]
     root = candidate.parent / "root.img"
     run("cp", "--sparse=always", image.parent / "root.img", root, timeout=120)
-    mutate_commit(root, case, part["partuuid"])
+    mutate(root, case, part["partuuid"])
+    check_ext2(root)
     # Assemble a fresh sparse disk, including both original GPT copies and ESP.
     start, end = part["start"] * 512, (part["end"] + 1) * 512
     require(root.stat().st_size == end - start, "unexpected Ext2 size")
@@ -150,9 +193,9 @@ def commit_variant(image, candidate, parts, case):
     require(partitions(candidate) == parts, f"{case}: changed GPT")
 
 
-def check_commit_rescue(guest, guid):
-    reason = f"[BOOT] Missing or invalid {MARKER} for PARTUUID={guid}; using rescue"
-    require(reason in guest.boot and "SzpontOS UEFI rescue:" in guest.boot, f"expected {reason}: {guest.log}")
+def check_rescue(guest, guid, path):
+    reason = f"[BOOT] Missing or invalid {path} for PARTUUID={guid}; using rescue"
+    require(reason in guest.boot.splitlines() and "SzpontOS UEFI rescue:" in guest.boot, f"expected {reason}: {guest.log}")
     require("[BOOT] Starting /bin/init from" not in guest.boot and
             "Cannot unmount rejected root" not in guest.boot, str(guest.log))
     mounts = guest.command("mount")
@@ -170,19 +213,25 @@ def interruption(iso, image, folder, code, template):
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
     with UefiGuest(iso.parent, image, variables, code, 4, "installer-interruption") as guest:
-        check_commit_rescue(guest, parts[1]["partuuid"])
+        check_rescue(guest, parts[1]["partuuid"], MARKER)
     print("PASS interrupted installation before commit and UEFI rescue without ISO", flush=True)
 
 
-def commit_rescue(build, image, folder, parts, code, template):
+def rescue_variants(build, image, folder, parts, code, template, *, fstab):
     guid = parts[1]["partuuid"]
-    for case in ("valid", "missing", "uid", "gid", "mode", "partuuid"):
+    if fstab:
+        name, path, mutate = "fstab", FSTAB, mutate_fstab
+        cases = ("valid", "missing", "partuuid", "ext4", "duplicate", "symlink")
+    else:
+        name, path, mutate = "commit", MARKER, mutate_commit
+        cases = ("valid", "missing", "uid", "gid", "mode", "partuuid")
+    for case in cases:
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
             candidate = Path(tmp) / "disk.img"
             variables = Path(tmp) / "vars.fd"
             shutil.copyfile(template, variables)
-            commit_variant(image, candidate, parts, case)
-            with UefiGuest(build, candidate, variables, code, 4, f"installer-commit-{case}") as guest:
+            boot_variant(image, candidate, parts, case, mutate)
+            with UefiGuest(build, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
                 if case == "valid":
                     mounts = guest.command("mount")
                     require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot, str(guest.log))
@@ -191,8 +240,8 @@ def commit_rescue(build, image, folder, parts, code, template):
                     require(f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit" in cmdline, cmdline)
                     guest.poweroff()
                 else:
-                    check_commit_rescue(guest, guid)
-            print(f"PASS UEFI installation commit: {case}", flush=True)
+                    check_rescue(guest, guid, path)
+            print(f"PASS UEFI installation {name}: {case}", flush=True)
 
 
 def esp_fault_lba():
@@ -284,6 +333,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--commit-rescue", action="store_true", help="boot valid and rejected installation commits")
+    scenario.add_argument("--fstab-rescue", action="store_true", help="boot extended and rejected root fstabs")
     scenario.add_argument("--interruption", action="store_true", help="kill QEMU after verification, before commit")
     args = parser.parse_args()
     iso = args.iso.resolve(strict=True)
@@ -300,8 +350,8 @@ def main():
             return interruption(iso, image, folder, *firmware)
         install(iso, image)
         parts = inspect(iso.parent, image, folder)
-        if args.commit_rescue:
-            return commit_rescue(iso.parent, image, folder, parts, *firmware)
+        if args.commit_rescue or args.fstab_rescue:
+            return rescue_variants(iso.parent, image, folder, parts, *firmware, fstab=args.fstab_rescue)
         boot_check(iso.parent, image, folder, parts, *firmware)
 
 
