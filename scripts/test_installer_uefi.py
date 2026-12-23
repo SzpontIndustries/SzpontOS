@@ -1205,6 +1205,29 @@ def esp_fault_lba():
     return start + 32 + 2 * fat + (8 - 2) * spc
 
 
+def check_blank_ranges(image, ranges, stage):
+    zero = bytes(MIB)
+    with image.open("rb") as disk:
+        for start, end in ranges:
+            disk.seek(start * 512)
+            for offset in range(start * 512, end * 512, MIB):
+                require(disk.read(MIB) == zero, f"{stage} failure modified byte range at {offset}")
+
+
+def check_fat32_failure(image):
+    prepared_gpt(image)
+    # write_prepared persists the backup BPB before publishing the primary.
+    start = INSTALL_RANGES[0][0]
+    with image.open("rb") as disk:
+        disk.seek(start * 512)
+        require(disk.read(512) == bytes(512), "FAT32 primary boot sector modified")
+        disk.seek((start + 6) * 512)
+        backup = disk.read(512)
+        require(backup[82:90] == b"FAT32   " and backup[510:] == b"\x55\xaa",
+                "missing FAT32 backup boot sector")
+    check_blank_ranges(image, INSTALL_RANGES[1:], "FAT32")
+
+
 def check_esp_failure(image, folder):
     parts = partitions(image)
     esp, root = folder / "esp.img", folder / "root.img"
@@ -1300,6 +1323,8 @@ def failures(iso, folder):
     cases = (
         ("partitioned", None, (), EXISTING_NODES),
         ("gpt", 1, STAGES[:2], "possible partial GPT write; no rollback", "primary GPT header write failed"),
+        ("fat32", INSTALL_RANGES[0][0], STAGES[:3], "GPT written; filesystems may be partially modified",
+         "FAT32: boot sector write failed"),
         ("esp", esp_fault_lba(), STAGES[:5], "GPT written; filesystems may be partially modified",
          "ESP: boot file or metadata write failed"),
     )
@@ -1322,12 +1347,9 @@ def failures(iso, folder):
             require(fingerprint(image) == before, "refusal modified target")
         elif name == "gpt":
             prepared_gpt(image, failed_primary_header=True)
-            with image.open("rb") as disk:
-                zero = bytes(MIB)
-                for start, end in INSTALL_RANGES:
-                    disk.seek(start * 512)
-                    for offset in range(start * 512, end * 512, MIB):
-                        require(disk.read(MIB) == zero, f"GPT failure modified byte range at {offset}")
+            check_blank_ranges(image, INSTALL_RANGES, "GPT")
+        elif name == "fat32":
+            check_fat32_failure(image)
         else:
             check_esp_failure(image, folder)
         print(f"PASS --install {name}: exit 1, stage boundary, offline state and neighbor", flush=True)
