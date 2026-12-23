@@ -331,7 +331,7 @@ def inspection_cli(work, binary, marker, table):
     marker.write_bytes(good_marker)
 
 
-def deployment_host(folder, root, cc, cli):
+def deployment_host(folder, binary):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
     from test_installer_payload import (ETC_CASES, LIBRARY_CASES, MAX_PATH, MOUNT_DIRS,
@@ -357,10 +357,6 @@ def deployment_host(folder, root, cc, cli):
         original = deployment_manifest(live, members)
         require(b'etc/szpontinstall.commit' not in original, 'live commit included in manifest')
         manifest.write_bytes(original)
-    binary = work / 'deploy-regression'
-    sources = [root / f'userland/szpontinstall/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
-    subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', *cli, *sources,
-                         '-o', binary], check=True)
     boot_source_host(work, binary)
     disk = work / 'block/sda'
     (disk / 'queue').mkdir(parents=True)
@@ -813,23 +809,40 @@ def install_host(work, parser, sector):
     print(f'PASS --install ({sector} B): UEFI files, root PARTUUID, rescue, failure ordering', flush=True)
 
 
+def installer_compilers(root):
+    cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
+                                                   '-idirafter', root / 'kernel/include/uapi']
+    cli_cc = cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
+                   '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"']
+    return cc, cli_cc
+
+
+def compile_installer_host(folder):
+    root = Path(__file__).resolve().parents[1]
+    cc, cli_cc = installer_compilers(root)
+    cli = [folder / 'szpontinstall.o', folder / 'deploy_engine.o']
+    subprocess.run(cli_cc + ['-c', root / 'userland/szpontinstall/szpontinstall.c', '-o', cli[0]], check=True)
+    subprocess.run(cli_cc + ['-Dinstall_ext2_uuid=test_ext2_uuid', '-Dgetentropy=test_entropy',
+                             '-Dscandir=test_scandir', '-c', root / 'userland/szpontinstall/install_engine.c',
+                             '-o', cli[1]], check=True)
+    binary = folder / 'deploy-host/deploy-regression'
+    binary.parent.mkdir(exist_ok=True)
+    sources = [root / f'userland/szpontinstall/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
+    subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', *cli, *sources,
+                         '-o', binary], check=True)
+    return binary
+
+
 def compile_host(folder):
     root = Path(__file__).resolve().parents[1]
     binary = folder / "partition-regression"
     cli = [folder / 'szpontinstall.o', folder / 'install_engine.o']
     ext = folder / 'install_ext2.o'
     fat = folder / 'install_fat32.o'
-    cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
-                                                   '-idirafter', root / 'kernel/include/uapi']
-    deploy_engine = folder / 'deploy_engine.o'
-    for obj in [*cli, deploy_engine]:
-        source = 'install_engine' if obj == deploy_engine else obj.stem
-        hooks = ['-Dinstall_ext2_uuid=test_ext2_uuid', '-Dgetentropy=test_entropy',
-                 '-Dscandir=test_scandir'] if obj == deploy_engine else []
-        subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
-                             '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', *hooks, '-c',
-                             root / f'userland/szpontinstall/{source}.c', '-o', obj], check=True)
-    deployment_host(folder, root, cc, [cli[0], deploy_engine])
+    cc, cli_cc = installer_compilers(root)
+    installer = compile_installer_host(folder)
+    subprocess.run(cli_cc + ['-c', root / 'userland/szpontinstall/install_engine.c', '-o', cli[1]], check=True)
+    deployment_host(folder, installer)
     deploy = folder / 'install_deploy.o'
     subprocess.run(cc + ['-DLIVE_ROOT="live"', '-DTARGET="mountdir"', '-Dinstall_deploy=unused_deploy', '-c',
                          root / 'userland/szpontinstall/install_deploy.c', '-o', deploy], check=True)

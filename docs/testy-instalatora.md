@@ -7,6 +7,10 @@ poleceń gościa `/dev/sdX` oznacza dysk testowy, zwykle `/dev/sda`.
 
 ## Profile narzędzi hosta
 
+`make check-installer-docs` sprawdza lokalne odnośniki i porównuje przykłady poleceń
+z pomocą hostowej kompilacji `szpontinstall` oraz celami Makefile. Wystarczą Python 3
+i kompilator C na hoście, bez QEMU, OVMF i obrazu ISO.
+
 Na Linuksie uruchom `bash scripts/setup_linux.sh` (instalacja pakietów używa `sudo`).
 Samą kontrolę i tworzenie obrazu wykonuj jako zwykły użytkownik, bez montowania partycji.
 Oprócz narzędzi do budowy systemu potrzebne są Python 3.9+ oraz zależności wybranego profilu:

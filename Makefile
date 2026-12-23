@@ -127,6 +127,10 @@ check-partitions-host:
 check-partitions: iso-cli
 	@python3 scripts/test_partitions.py $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-docs
+check-installer-docs:
+	@python3 scripts/test_installer_docs.py
+
 .PHONY: check-installer-prepare
 check-installer-prepare: iso-cli
 	@python3 scripts/test_partitions.py --prepare-only $(BUILD_DIR)/cli/$(OS_NAME).iso
