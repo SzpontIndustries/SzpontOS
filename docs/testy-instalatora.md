@@ -299,4 +299,8 @@ Required files match the current ISO manifest.
 
 Komunikat o błędzie zawartości, pominięciu porównania lub zatwierdzeniu instalacji oznacza błąd testu. Po każdym `--verify` test sprawdza brak montowań Ext2 i katalogu `/install`. Jedno porównanie SHA-256 całego dysku obejmuje obie inspekcje, weryfikacje i odmowy. Scenariusz można odtworzyć przez `make check-installer-interruption` lub w ramach `make check-installer-m3`.
 
-W `build/cli-interruption/` pozostają osobne pliki `.log` i `.json` dla instalacji (`partitions-installer-interruption-<wariant>`), diagnostyki (`partitions-installer-inspect-interrupted`) i rozruchu (`uefi-4cpu-installer-interruption-<wariant>`).
+Przed rozruchem `before-commit` test ponownie uruchamia to samo ISO z oboma dyskami, bez kolejnej instalacji. `szpontinstall --verify-all --disk /dev/sda` musi zwrócić kod 1, `ESP: match` i `Ext2: mismatch`. Mimo pełnego porównania (`Verified: N/N entries`) i zgodności plików z manifestem brakuje znacznika. Test wymaga obu powyższych komunikatów i zalecenia wykonania kopii danych oraz sprawdzenia niezatwierdzonej instalacji Ext2 z oryginalnego ISO.
+
+Końcowe `--inspect` musi nadal zgłaszać brak znacznika. Po obu poleceniach test wyklucza pozostawione montowanie Ext2 i katalog `/install`, a po wyłączeniu gościa porównuje SHA-256 obu dysków. Następnie ten sam obraz bez ISO musi przejść do rescue z powodu brakującego znacznika.
+
+W `build/cli-interruption/` pozostają osobne pliki `.log` i `.json` dla instalacji (`partitions-installer-interruption-<wariant>`), diagnostyki (`partitions-installer-inspect-interrupted` i `partitions-installer-verify-all-interrupted`) i rozruchu (`uefi-4cpu-installer-interruption-<wariant>`).

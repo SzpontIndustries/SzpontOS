@@ -122,6 +122,17 @@ class AllVerificationTest(unittest.TestCase):
                           "/dev/sda: Ext2: " + ("mismatch" if root else "match"),
                           COMMITTED, FAILED if root else MATCH, self.recovery[esp, root]])
 
+    def test_complete_files_without_commit(self):
+        recovery = self.backup + "uncommitted Ext2 installation."
+        output = "\n".join([SOURCE, START, DONE, "/dev/sda: ESP: match", "/dev/sda: Ext2: mismatch",
+                            MISSING, MATCH, recovery])
+        check_all_output(output, False, False, uncommitted=True)
+        for line, wrong in ((MISSING, COMMITTED), (MATCH, FAILED), (MATCH, UNCHECKED), (MATCH, ERROR),
+                            (DONE, "Verified: 122/123 entries"), ("ESP: match", "ESP: mismatch"),
+                            ("Ext2: mismatch", "Ext2: match"), (recovery, self.recovery[False, True])):
+            with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
+                check_all_output(output.replace(line, wrong), False, False, uncommitted=True)
+
     def test_requires_one_correct_recovery(self):
         for (esp, root), hint in self.recovery.items():
             output = self.response(esp, root)

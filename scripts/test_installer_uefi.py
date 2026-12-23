@@ -557,24 +557,28 @@ def verify_esp(iso, image, parts):
             verify_esp_from_iso(iso, candidate, variant, guid)
 
 
-def check_all_output(output, esp_changed, root_changed):
+def check_all_output(output, esp_changed, root_changed, *, uncommitted=False):
+    root_mismatch = root_changed or uncommitted
     expected = [f"/dev/sda: ESP: {'mismatch' if esp_changed else 'match'}",
-                f"/dev/sda: Ext2: {'mismatch' if root_changed else 'match'}"]
+                f"/dev/sda: Ext2: {'mismatch' if root_mismatch else 'match'}"]
     if esp_changed:
         expected.append(f"szpontinstall: ESP: file content mismatch: {LIMINE_CONFIG}")
     lines = output.splitlines()
     checks = [line for line in lines if "ESP:" in line or "Ext2:" in line]
     require(sorted(checks) == sorted(expected), f"expected {expected}\n{output}")
     recovery = "Recovery: Try a UEFI boot without the ISO. Bootability is not guaranteed."
-    if esp_changed or root_changed:
+    if esp_changed or root_mismatch:
         area = "ESP metadata and boot files" if esp_changed else "Ext2 metadata and files"
-        if esp_changed and root_changed:
+        if uncommitted:
+            area = ("ESP and " if esp_changed else "") + "uncommitted Ext2 installation"
+        elif esp_changed and root_changed:
             area = "metadata and files on both ESP and Ext2"
         recovery = f"Recovery: Back up your data. Use the original installation ISO to check the {area}."
     require([line for line in lines if "Recovery:" in line] == [recovery],
             f"expected exactly one {recovery}\n{output}")
     root = "\n".join(line for line in lines if line not in checks)
-    check_root_output(root, INSPECTION_MESSAGES["committed"], "failed" if root_changed else "match")
+    diagnosis = UNCOMMITTED if uncommitted else INSPECTION_MESSAGES["committed"]
+    check_root_output(root, diagnosis, "failed" if root_changed else "match")
 
 
 def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False):
@@ -655,6 +659,16 @@ def interruption_case(iso, folder, code, template, name, stop):
         guid = inspect(iso.parent, image, folder, committed=stop is None)[1]["partuuid"]
         if stop == COMMIT_STOP:
             inspect_from_iso(iso, image, state="interrupted")
+            before = fingerprint(image)
+            with Guest(iso, "installer-verify-all-interrupted", [image, neighbor], 512) as guest:
+                output = guest.command(VERIFY_ALL, status=1, timeout=300)
+                check_all_output(output, esp_changed=False, root_changed=False, uncommitted=True)
+                check_iso_cleanup(guest, VERIFY_ALL)
+                check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES["interrupted"])
+                check_iso_cleanup(guest, INSPECT)
+                guest.poweroff()
+            require(fingerprint(image) == before, f"{phase}: ISO verification changed target disk")
+            require(fingerprint(neighbor) == untouched, f"{phase}: ISO verification changed adjacent disk")
 
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
