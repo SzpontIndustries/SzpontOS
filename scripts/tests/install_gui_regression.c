@@ -30,6 +30,7 @@ static pid_t controlled_fork(void) {
 #undef pipe
 
 static int calls[2];
+static int resume[2] = {-1, -1};
 static enum { PASS, FAIL, LOST } preflight;
 static install_state_t state;
 static install_error_t error;
@@ -47,9 +48,22 @@ install_result_t install_run_checked(const install_request_t *request, install_p
                                   .error = preflight == FAIL ? INSTALL_CHANGED : INSTALL_OK};
     }
     assert(request->mode == INSTALL_UEFI && !strcmp(request->confirm_erase, request->disk));
-    install_result_t result = {.stage = STAGE_COPY, .state = DISK_INSTALL_VERIFIED};
+    install_result_t result = {.stage = STAGE_COPY, .state = DISK_INCOMPLETE};
     report(ctx, &result, 0, 7, 7);
     result.stage = STAGE_CLEANUP;
+    if (resume[0] >= 0) {
+        /* EOF releases us only after the controller has dropped the last reader. */
+        char byte;
+        assert(!close(resume[1]));
+        assert(read(resume[0], &byte, 1) == 0);
+        assert(!close(resume[0]));
+        result.stage = STAGE_SYNC_SYSTEM;
+        report(ctx, &result, 0, 0, 0);
+        assert(((worker_t *)ctx)->fd == -1);
+        assert(fcntl(worker_pipe[1], F_GETFD) == -1 && errno == EBADF);
+        result.stage = STAGE_VERIFY;
+        report(ctx, &result, 0, 7, 7);
+    }
     result.state = state;
     result.error = error;
     result.cleanup = CLEANUP_OK;
@@ -138,7 +152,56 @@ static void run(install_profile_t selected, install_state_t final_state, install
     finish(c, expected, "PI");
 }
 
+static void check_log(bool disconnected, bool success) {
+    FILE *log = fopen(INSTALL_GUI_LOG, "r");
+    char line[512];
+    assert(log && fgets(line, sizeof(line), log) && strstr(line, "Preflight passed"));
+    assert(fgets(line, sizeof(line), log) && strstr(line, "Ext2: copying system 7/7 manifest entries"));
+    if (disconnected) {
+        assert(fgets(line, sizeof(line), log) && strstr(line, "Ext2: synchronizing system files"));
+        assert(fgets(line, sizeof(line), log) && strstr(line, "Ext2: verifying system 7/7 manifest entries"));
+    }
+    assert(fgets(line, sizeof(line), log));
+    if (success) {
+        assert(!strcmp(line, "/dev/sda Installation verified Disk installed. Cleanup: OK.\n"));
+    } else {
+        assert(strstr(line, "Failed at Ext2: verifying system") && !strstr(line, "Installation verified"));
+        assert(strstr(line, "Disk may be partially modified. Cleanup: OK.\n"));
+    }
+    assert(fgetc(log) == EOF && feof(log));
+    assert(!fclose(log));
+}
+
+static void lost_reader(bool success) {
+    assert(!remove(INSTALL_GUI_LOG));
+    install_gui_controller_t *c = begin(PROFILE_CLI);
+    state = success ? DISK_INSTALL_VERIFIED : DISK_INCOMPLETE;
+    error = success ? INSTALL_OK : INSTALL_VERIFICATION;
+    assert(!pipe(resume));
+    assert(install_gui_install(c, "/dev/sda"));
+    assert(!close(resume[0]));
+    install_gui_update_t u;
+    assert(install_gui_receive(c, &u) && !u.final && u.stage == STAGE_COPY);
+    assert(!close(c->fd));
+    c->fd = -1;
+    assert(!close(resume[1]));
+    resume[0] = resume[1] = -1;
+
+    int status;
+    assert(waitpid(c->child, &status, 0) == c->child);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == (success ? 0 : 1));
+    /* No final frame reached the controller, even on worker success. */
+    finish(c, false, "PI");
+
+    check_log(true, success);
+}
+
 int main(void) {
+    /* An inherited ignore or mask must not hide a missing worker SIGPIPE handler. */
+    sigset_t signals;
+    assert(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
+    assert(!sigemptyset(&signals) && !sigaddset(&signals, SIGPIPE));
+    assert(!sigprocmask(SIG_UNBLOCK, &signals, NULL));
     protocol(true, 0);
     protocol(false, 9);
     protocol(false, 0);
@@ -157,11 +220,8 @@ int main(void) {
     run(PROFILE_DESKTOP, DISK_INSTALL_VERIFIED, INSTALL_CLEANUP, false);
     assert(!remove(INSTALL_GUI_LOG));
     run(PROFILE_DESKTOP, DISK_INSTALL_VERIFIED, INSTALL_OK, true);
-    FILE *log = fopen(INSTALL_GUI_LOG, "r");
-    char line[512];
-    assert(log && fgets(line, sizeof(line), log) && strstr(line, "Preflight passed"));
-    assert(fgets(line, sizeof(line), log) && strstr(line, "Ext2: copying system 7/7 manifest entries"));
-    assert(fgets(line, sizeof(line), log) && strstr(line, "Installation verified Disk installed. Cleanup: OK."));
-    fclose(log);
-    puts("PASS installer GUI worker protocol, pinned selection and detached completion");
+    check_log(false, true);
+    lost_reader(true);
+    lost_reader(false);
+    puts("PASS installer GUI worker protocol, pinned selection, detached completion and lost reader");
 }
