@@ -154,37 +154,60 @@ make debug
 make bear
 ```
 
-### Obraz CLI i pierwszy rozruch UEFI bez ISO
+### Instalacja CLI lub desktopu i pierwszy rozruch UEFI bez ISO
 
-Na hoście wykonaj `make iso-cli`. Uruchom `build/cli/szpontos.iso` z podłączonym
-pustym dyskiem (co najmniej 8706 MiB). W powłoce live jako root sprawdź model
-i rozmiar dysku. Zastąp `/dev/sdX` ścieżką **całego dysku**, nie partycji.
+| Polecenie na hoście | Obraz ISO | Dostępne profile instalacji |
+| --- | --- | --- |
+| `make iso-cli` | `build/cli/szpontos.iso` | tylko `cli` |
+| `make iso` | `build/szpontos.iso` | `cli` i `desktop` |
+
+Uruchom wybrane ISO z podłączonym pustym dyskiem (co najmniej 8706 MiB).
+W systemie live wybierz jedną z metod:
+
+- **Kreator terminalowy** (oba ISO): jako root uruchom `szpontinstall --interactive`.
+  Wybierz dysk i profil, sprawdź plan i potwierdź instalację pełną ścieżką dysku.
+- **Podgląd graficzny** (pełne ISO): `szpontinstall-preview` pozwala sprawdzić
+  profil i obejrzeć plan GPT. Nie zapisuje danych ani nie uruchamia instalacji.
+- **Instalator graficzny** (pełne ISO): w X11 uruchom jako root `szpontinstall-gui`.
+  Tab zmienia profil (domyślnie desktop), Enter sprawdza plan. Wpisanie ścieżki
+  dysku i zatwierdzenie Enterem rozpoczyna instalację. Poczekaj na `Installation verified`.
+
+#### Instalacja poleceniami bez kreatora
+
+Poniższy przykład instaluje **desktop z pełnego ISO**. Aby zainstalować CLI,
+pomiń `--profile desktop` we wszystkich poleceniach (domyślny profil to `cli`).
+Jako root wykonaj `szpontinstall --list`, porównaj model i rozmiar dysku,
+a następnie zastąp `/dev/sdX` ścieżką **całego dysku**, nie partycji.
+Sprawdź źródło, plan GPT i gotowość do instalacji bez zapisu:
 
 ```sh
-szpontinstall --list
+szpontinstall --verify-source --profile desktop
 szpontinstall --dry-run --disk /dev/sdX
-szpontinstall --preflight --disk /dev/sdX
+szpontinstall --preflight --disk /dev/sdX --profile desktop
 ```
 
 Kontynuuj tylko po komunikacie `Installation ready.` i po zabezpieczeniu danych.
+Wynik sprawdzenia nie oznacza, że dysk jest pusty.
 
 **Uwaga: instalacja niszczy dane na wybranym dysku. Obie ścieżki muszą być identyczne.**
 
 ```sh
-szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX
+szpontinstall --install --disk /dev/sdX --profile desktop --confirm-erase /dev/sdX
 ```
 
 Po `Installation complete.` wykonaj `poweroff`, odłącz ISO i uruchom dysk w trybie
 UEFI. Poleceniem `mount` sprawdź, czy `/` jest na Ext2 w trybie `rw`.
+
+Szczegóły: [instalacja z ISO i generowanie obrazu na hoście](docs/instalacja.md).
+W ramach [testów QEMU/OVMF](docs/testy-instalatora.md) uruchom na hoście
+`make check-installer-m3` dla kwalifikacji CLI, `make check-installer-desktop-uefi`
+dla desktopu lub `make check-installer-cli-from-desktop` dla CLI z pełnego ISO.
 
 `make check-installer-power-loss` uruchamia kopię sparse instalacji bez ISO.
 Po zapisie pliku i potwierdzeniu zakończenia `sync` na konsoli szeregowej test
 zabija QEMU przez `SIGKILL` i uruchamia tę samą kopię bez naprawy. Czysty Ext2
 musi wystartować z dysku, a nieczysty — przejść do rescue po odmowie montowania
 do zapisu. W obu przypadkach test porównuje pełną zawartość pliku.
-
-Zobacz też: [instalacja z ISO i generowanie obrazu na hoście](docs/instalacja.md)
-oraz [testy QEMU/OVMF i kwalifikacja M3](docs/testy-instalatora.md).
 
 ---
 
