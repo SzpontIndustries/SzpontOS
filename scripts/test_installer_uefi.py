@@ -24,6 +24,8 @@ INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev
 DEPLOY = INSTALL.replace("--install", "--deploy")
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
+VERIFY = "/usr/bin/szpontinstall --verify --disk /dev/sda"
+INIT = "/bin/init"
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
 CHECKPOINT = "SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT"
@@ -203,6 +205,19 @@ def mutate_installed_library(root, case, guid):
     check_fstab(root, guid)
 
 
+def mutate_content(root, case, guid):
+    metadata = inode(root, INIT)[:5]
+    original = contents(root, INIT)
+    require(metadata[1] == "regular" and original, f"expected non-empty regular file: {INIT}")
+    # Edit the data block in place; compare the entire readback, including length.
+    byte = original[0] ^ 1
+    run("debugfs", "-w", "-R", f"zap_block -f {INIT} -o 0 -l 1 -p {byte} 0", root, timeout=30)
+    require(contents(root, INIT) == bytes([byte]) + original[1:], f"{case}: expected one changed byte in {INIT}")
+    require(inode(root, INIT)[:5] == metadata, f"{case}: changed inode or metadata for {INIT}")
+    check_commit(root, guid)
+    check_fstab(root, guid)
+
+
 def sparse_range(source, candidate, skip, seek, count):
     run("dd", f"if={source}", f"of={candidate}", "bs=1M", f"skip={skip}B", f"seek={seek}B",
         f"count={count}B", "conv=sparse,notrunc", "status=none", timeout=120)
@@ -279,20 +294,54 @@ RESCUE_INSPECTIONS = {
 }
 
 
-def inspect_from_iso(iso, image, *, state):
+def check_inspection(output, state):
     expected = f"/dev/sda: {INSPECTION_MESSAGES[state]}"
+    diagnoses = [line for line in output.splitlines() if line.startswith("/dev/sda:")]
+    require(diagnoses == [expected], f"expected {expected}\n{output}")
+
+
+def inspect_from_iso(iso, image, *, state):
     before = fingerprint(image)
     with Guest(iso, f"installer-inspect-{state}", [image], 512) as guest:
         for attempt in range(2):
-            output = guest.command(INSPECT, status=0)
-            diagnoses = [line for line in output.splitlines() if line.startswith("/dev/sda:")]
-            require(diagnoses == [expected], f"expected {expected}\n{output}")
+            check_inspection(guest.command(INSPECT), state)
             check_iso_cleanup(guest, INSPECT)
             if state == "interrupted" and attempt == 0:
                 check_reinstall_refusals(guest)
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO session changed the {state} disk: {guest.log}")
     print(f"PASS repeated read-only ISO inspection of {state} installation", flush=True)
+
+
+def verify_from_iso(iso, image, *, changed):
+    variant = "changed" if changed else "valid"
+    match = "Required files match the current ISO manifest."
+    failure = "File verification against the current ISO failed. This alone does not prove disk damage."
+    error = f"szpontinstall: /install{INIT}: content verification failed"
+    before = fingerprint(image)
+    with Guest(iso, f"installer-verify-content-{variant}", [image], 512) as guest:
+        check_inspection(guest.command(INSPECT), "committed")
+        check_iso_cleanup(guest, INSPECT)
+        for _ in range(2):
+            output = guest.command(VERIFY, status=1 if changed else 0, timeout=300)
+            check_inspection(output, "committed")
+            lines = output.splitlines()
+            errors = [line for line in lines if line.startswith("szpontinstall:")]
+            results = [line for line in lines if line.startswith(("Required files", "File verification", "Files not checked"))]
+            require(errors == ([error] if changed else []), output)
+            require(results == [failure if changed else match], output)
+            check_iso_cleanup(guest, VERIFY)
+        guest.poweroff()
+    require(fingerprint(image) == before, f"ISO verification changed the {variant} disk: {guest.log}")
+    print(f"PASS repeated read-only ISO content verification: {variant}", flush=True)
+
+
+def verify_content(iso, image, parts):
+    verify_from_iso(iso, image, changed=False)
+    with tempfile.TemporaryDirectory(prefix="verify-content-", dir=image.parent) as tmp:
+        candidate = Path(tmp) / "changed.img"
+        boot_variant(image, candidate, parts, "verify-content", mutate_content)
+        verify_from_iso(iso, candidate, changed=True)
 
 
 def interruption(iso, image, folder, code, template):
@@ -579,6 +628,8 @@ def qualify_m3(iso, test_iso):
             parts = inspect(build, image, folder)
         with stage("inspect-committed"):
             inspect_from_iso(iso, image, state="committed")
+        with stage("verify-content"):
+            verify_content(iso, image, parts)
         for name in ("commit", "fstab", "library"):
             with stage(f"{name}-rescue"):
                 rescue_variants(iso, image, folder, parts, *firmware, name=name)
@@ -602,6 +653,7 @@ def main():
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
+    scenario.add_argument("--verify-content", action="store_true", help="verify intact and byte-modified installations")
     scenario.add_argument("--commit-rescue", dest="rescue", action="store_const", const="commit",
                           help="boot valid and rejected installation commits")
     scenario.add_argument("--fstab-rescue", dest="rescue", action="store_const", const="fstab",
@@ -629,6 +681,8 @@ def main():
             return interruption(iso, image, folder, *firmware)
         install(iso, image)
         parts = inspect(iso.parent, image, folder)
+        if args.verify_content:
+            return verify_content(iso, image, parts)
         if args.duplicate_root_rescue:
             return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
         if args.rescue:
