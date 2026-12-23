@@ -136,7 +136,20 @@ def changed_guid(guid):
     return ("1" if guid[0] == "0" else "0") + guid[1:]
 
 
+DUAL_CASES = {"partuuid-fstab-missing": "missing", "partuuid-fstab-partuuid": "partuuid"}
+
+
 def mutate_commit(root, case, guid):
+    if case in DUAL_CASES:
+        # mutate_fstab expects the original marker. Recheck fstab after changing it.
+        mutate_fstab(root, DUAL_CASES[case], guid)
+        mutate_commit(root, "partuuid", guid)
+        if DUAL_CASES[case] == "missing":
+            check_missing(root, FSTAB, MARKER)
+        else:
+            check_fstab(root, changed_guid(guid))
+        return
+
     if case == "etc-symlink":
         original = inode(root, "/etc")
         for command in ("ln /etc /real-etc", "unlink /etc", "symlink /etc real-etc"):
@@ -341,20 +354,26 @@ FILE_RESULTS = {
 }
 
 
-def check_diagnosis(output, message):
-    expected = f"/dev/sda: {message}"
-    diagnoses = [line for line in output.splitlines() if line.startswith("/dev/sda:")]
-    require(diagnoses == [expected], f"expected {expected}\n{output}")
+def check_diagnosis(output, message, *, additional=None):
+    expected = [f"/dev/sda: {message}"]
+    if additional is not None:
+        expected.append(additional)
+    diagnoses = [line for line in output.splitlines()
+                 if line.startswith("/dev/sda:") or "Inconsistent metadata:" in line]
+    require(diagnoses == expected, f"expected {expected}\n{output}")
 
 
-def check_verification(guest, *, status, diagnosis, comparison):
+def check_verification(guest, *, status, diagnosis, comparison, additional=None):
     output = guest.command(VERIFY, status=status, timeout=300)
-    check_diagnosis(output, diagnosis)
+    check_diagnosis(output, diagnosis, additional=additional)
     expected_errors = {
         "failed": [f"szpontinstall: /install{INIT}: content verification failed"],
         "etc-mode": ["szpontinstall: /install/etc: mode or owner verification failed"],
     }
     lines = output.splitlines()
+    bad_fstab = INSPECTION_MESSAGES["invalid-fstab"] in (diagnosis, additional)
+    explanation = "File comparison requires a matching root entry in /etc/fstab."
+    require(lines.count(explanation) == int(bad_fstab), output)
     errors = [line for line in lines if line.startswith("szpontinstall:")]
     results = [line for line in lines if line.startswith(("Required files", "File verification", "Files not checked"))]
     require(errors == expected_errors.get(comparison, []), output)
@@ -372,13 +391,13 @@ def check_verification(guest, *, status, diagnosis, comparison):
     check_iso_cleanup(guest, VERIFY)
 
 
-def inspect_from_iso(iso, image, *, state, variant=None, comparison=None):
+def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additional=None):
     before = fingerprint(image)
     if comparison is None and state in RESCUE_INSPECTIONS.values():
         comparison = "match" if state == "invalid-commit" else "unchecked"
     with Guest(iso, f"installer-inspect-{variant or state}", [image], 512) as guest:
         for attempt in range(2):
-            check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES[state])
+            check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES[state], additional=additional)
             check_iso_cleanup(guest, INSPECT)
             if state == "interrupted":
                 check_verification(guest, status=1, diagnosis=UNCOMMITTED, comparison="match")
@@ -386,7 +405,8 @@ def inspect_from_iso(iso, image, *, state, variant=None, comparison=None):
                     check_reinstall_refusals(guest)
             elif comparison is not None:
                 status = 0 if state == "committed" and comparison == "match" else 1
-                check_verification(guest, status=status, diagnosis=INSPECTION_MESSAGES[state], comparison=comparison)
+                check_verification(guest, status=status, diagnosis=INSPECTION_MESSAGES[state],
+                                   comparison=comparison, additional=additional)
                 if attempt == 0:
                     require(fingerprint(image) == before, f"first ISO attempt changed the {state} disk: {guest.log}")
         guest.poweroff()
@@ -487,7 +507,7 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
         cases = ("valid", "missing", "partuuid", "ext4", "duplicate", "symlink")
     else:
         path, mutate = MARKER, mutate_commit
-        cases = ("valid", "missing", "uid", "gid", "mode", "partuuid", "etc-symlink")
+        cases = ("valid", "missing", "uid", "gid", "mode", "partuuid", "etc-symlink", *DUAL_CASES)
     for case in cases:
         print(f"RUN UEFI installation {name}: {case}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
@@ -500,6 +520,9 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
             if metadata:
                 inspect_from_iso(iso, candidate, state=metadata.state, variant=f"metadata-{case}",
                                  comparison=metadata.comparison)
+            elif case in DUAL_CASES:
+                inspect_from_iso(iso, candidate, state="invalid-commit", variant=case,
+                                 additional=INSPECTION_MESSAGES["invalid-fstab"], comparison="unchecked")
             elif state:
                 inspect_from_iso(iso, candidate, state=state)
             with UefiGuest(iso.parent, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
