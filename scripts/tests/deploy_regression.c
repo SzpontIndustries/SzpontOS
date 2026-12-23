@@ -41,8 +41,10 @@ static int no_space(struct statfs *stats) {
 #define TARGET "mountdir"
 _Static_assert(sizeof(TARGET "/") == sizeof("/install/"), "production path budget");
 #define MARKER TARGET "/etc/szpontinstall.commit"
+#define TABLE TARGET "/etc/fstab"
 enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT, BUSY,
-             MOUNT_ERROR, WRONG_MODE, WRONG_OWNER };
+             MOUNT_ERROR, WRONG_MODE, WRONG_OWNER, ETC_MODE, ETC_OWNER, ETC_IO,
+             NO_COMMIT, COMMIT_IO, NO_TABLE, TABLE_UUID, TABLE_MODE, TABLE_OWNER, TABLE_IO };
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
 static ino_t partition, marker_inode, fstab_inode;
@@ -133,7 +135,27 @@ static int mock_mount(const char *device, unsigned flags) {
     mounts++;
     if (mounts == 2 && fault == BAD_SYSTEM) corrupt(TARGET "/bin/sh", 0);
     if (mounts == 3 && fault == SHORT_COMMIT) short_write = 1;
-    if (mounts == 4 && fault == BAD_COMMIT) corrupt(MARKER, 0);
+    if (mounts == 4) {
+        marker_checks = table_checks = 0;
+        switch (fault) {
+        case ETC_MODE: etc_path.mode = 0775; break;
+        case ETC_OWNER: etc_path.uid = 1000; break;
+        case ETC_IO: etc_error = EIO; break;
+        case NO_COMMIT: assert(!unlink(MARKER)); break;
+        case BAD_COMMIT: corrupt(MARKER, 0); break;
+        case COMMIT_IO: marker_fault = FSTAT_ERROR; break;
+        case NO_TABLE: assert(!unlink(TABLE)); break;
+        case TABLE_UUID: {
+            int fd = open(TABLE, O_WRONLY);
+            assert(fd >= 0 && pwrite(fd, "1", 1, strlen("PARTUUID=")) == 1 && !close(fd));
+            break;
+        }
+        case TABLE_MODE: fstab_path.mode = 0666; break;
+        case TABLE_OWNER: fstab_fd.gid = 1000; break;
+        case TABLE_IO: unreadable = fstab_inode; break;
+        default: assert(fault == NONE);
+        }
+    }
     return 0;
 }
 
@@ -402,7 +424,11 @@ static void commit_tests(install_manifest_t *m) {
     const struct { bool commit; enum fault fault; unsigned passes, syncs; } cases[] = {
         {false, LOW_BLOCKS, 1, 0}, {true, LOW_INODES, 1, 0}, {false, BUSY, 1, 1},
         {false, NONE, 2, 1}, {true, BAD_SYSTEM, 2, 1}, {true, BAD_UUID, 2, 1},
-        {true, SHORT_COMMIT, 3, 1}, {true, SYNC_ERROR, 3, 2}, {true, BAD_COMMIT, 4, 2}, {true, NONE, 4, 2}
+        {true, SHORT_COMMIT, 3, 1}, {true, SYNC_ERROR, 3, 2},
+        {true, ETC_MODE, 4, 2}, {true, ETC_OWNER, 4, 2}, {true, ETC_IO, 4, 2},
+        {true, NO_COMMIT, 4, 2}, {true, BAD_COMMIT, 4, 2}, {true, COMMIT_IO, 4, 2},
+        {true, NO_TABLE, 4, 2}, {true, TABLE_UUID, 4, 2}, {true, TABLE_MODE, 4, 2},
+        {true, TABLE_OWNER, 4, 2}, {true, TABLE_IO, 4, 2}, {true, NONE, 4, 2}
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         fault = cases[i].fault;
@@ -412,6 +438,9 @@ static void commit_tests(install_manifest_t *m) {
         available.f_bavail = need.blocks - (fault == LOW_BLOCKS);
         available.f_ffree = need.inodes - (fault == LOW_INODES);
         mounts = unmounts = syncs = short_write = 0;
+        etc_path = fstab_path = fstab_fd = (struct test_metadata){0};
+        etc_error = 0;
+        marker_fault = MARKER_OK;
         int fd = open("partition", O_CREAT | O_TRUNC | O_WRONLY, 0600);
         struct stat st;
         assert(fd >= 0 && !fstat(fd, &st));
@@ -422,12 +451,18 @@ static void commit_tests(install_manifest_t *m) {
         assert(!install_target_check() && !install_target_create(&target));
         unsigned started = 0;
         int rc = install_deploy(m, "partition", &root, cases[i].commit, &target, check_progress, &started);
+        if (!rc && fault != NONE) fprintf(stderr, "Unexpected success: fault %d on mount %u\n", fault, mounts);
         assert((rc == 0) == (fault == NONE));
         assert(started == mounts + (fault == BAD_UUID));
         assert(target == (fault == BUSY ? TARGET_MOUNTED : TARGET_PRIVATE));
         assert(mounts == cases[i].passes && unmounts == mounts && syncs == cases[i].syncs);
         if (mounts == 1 && fault != BUSY) assert(access(TARGET "/bin", F_OK) && errno == ENOENT);
         if (mounts == 2) assert(access(MARKER, F_OK) && errno == ENOENT);
+        if (mounts == 4) {
+            bool etc_ok = fault != ETC_MODE && fault != ETC_OWNER && fault != ETC_IO;
+            bool commit_ok = etc_ok && fault != NO_COMMIT && fault != BAD_COMMIT && fault != COMMIT_IO;
+            assert(marker_checks == (unsigned)etc_ok && table_checks == (unsigned)commit_ok && !unreadable);
+        }
         if (mounts == 4 && fault == NONE) {
             assert(valid_install_commit(MARKER, root.partuuid));
             commit_metadata_tests(&root);

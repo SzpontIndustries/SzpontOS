@@ -336,6 +336,9 @@ def deployment_host(folder, root, cc, cli):
                    'read failed or unexpected EOF', 'cannot inspect entry'):
         require(f'live/bin/sh: {reason}' in result.stderr, result.stderr)
     require('mountdir: unmount failed; mountpoint retained' in result.stderr, result.stderr)
+    for path in ('etc', 'etc/szpontinstall.commit', 'etc/fstab'):
+        for reason in ('missing or invalid installation metadata', 'I/O error reading installation metadata'):
+            require(f'mountdir/{path}: {reason}' in result.stderr, result.stderr)
     require(result.stderr.count('target /dev/sda was not modified') == 4 and
             result.stdout.count('Verifying live system files') == 5, result.stderr + result.stdout)
     print(result.stdout.splitlines()[-1], flush=True)

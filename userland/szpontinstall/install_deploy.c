@@ -362,10 +362,20 @@ static int deploy_fstab(const fstab_t *table, const char *path, bool verify) {
     return stream(&table->entry, path, NULL);
 }
 
+static int identity_failure(identity_status_t status, const char *path) {
+    return fail(status == IDENTITY_IO ? "I/O error reading installation metadata" :
+                "missing or invalid installation metadata", path);
+}
+
 static int commit_pass(const install_root_t *root, bool verify) {
     const char *path = TARGET "/" INSTALL_COMMIT_PATH;
-    if (verify)
-        return valid_install_commit(path, root->partuuid) ? 0 : fail("commit verification failed", path);
+    if (verify) {
+        install_identity_t id = check_install_identity(TARGET, root->partuuid, IDENTITY_BOOT);
+        if (id.etc != IDENTITY_VALID) return identity_failure(id.etc, TARGET "/etc");
+        if (id.commit != IDENTITY_VALID) return identity_failure(id.commit, path);
+        if (id.fstab != IDENTITY_VALID) return identity_failure(id.fstab, TARGET "/" FSTAB);
+        return 0;
+    }
     const entry_t marker = {.kind = 'f', .uid = INSTALL_COMMIT_UID, .gid = INSTALL_COMMIT_GID,
                             .mode = INSTALL_COMMIT_MODE, .size = INSTALL_COMMIT_SIZE};
     char text[INSTALL_COMMIT_SIZE + 1];
