@@ -32,8 +32,11 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
  * rejection or cancellation, finish and retry with a new controller. */
 bool install_gui_install(install_gui_controller_t *controller, const char *confirmation, const char **error);
 int install_gui_fd(const install_gui_controller_t *controller);
-/* Read once on readiness. False means no complete update. A final update
- * includes the worker exit status and invalidates the event descriptor. */
+/* Read once on readiness. False means no complete update. A full pipe drops
+ * whole intermediate updates without delaying installation or logging. After
+ * closing the log the worker waits briefly for space for the final frame.
+ * A missing frame yields "Worker lost", never success. The final update also
+ * checks the worker exit status and invalidates the event descriptor. */
 bool install_gui_receive(install_gui_controller_t *controller, install_gui_update_t *update);
 /* Unwatch the fd first. Call once to drain events, wait for any running worker
  * (without cancelling installation) and free the snapshot and controller.

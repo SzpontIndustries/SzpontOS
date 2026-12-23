@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <unistd.h>
 
@@ -11,6 +12,17 @@ static int fail_fork;
 static int log_fd = -1, forks;
 static enum { NORMAL, NO_STREAM, WRITE_ERROR, FINAL_FLUSH, CLOSE_ERROR } fault;
 static pid_t parent;
+static int stalled[2] = {-1, -1};
+
+static int tracked_poll(struct pollfd *fds, nfds_t count, int timeout) {
+    if (stalled[1] >= 0) {
+        assert(count == 1 && fds->fd == worker_pipe[1] && fds->events == POLLOUT);
+        assert(timeout > 0 && fcntl(log_fd, F_GETFD) == -1 && errno == EBADF);
+        assert(write(stalled[1], "F", 1) == 1);
+        stalled[1] = -1; /* Keep the descriptor open: EOF signals worker exit. */
+    }
+    return poll(fds, count, timeout);
+}
 
 static FILE *tracked_fdopen(int fd, const char *mode) {
     log_fd = fd;
@@ -46,6 +58,7 @@ static pid_t controlled_fork(void) {
 }
 
 #define pipe tracked_pipe
+#define poll tracked_poll
 #define fork controlled_fork
 #define fdopen tracked_fdopen
 #define fflush controlled_flush
@@ -57,6 +70,7 @@ static pid_t controlled_fork(void) {
 #undef fdopen
 #undef fork
 #undef pipe
+#undef poll
 
 static int calls[2];
 static int resume[2] = {-1, -1};
@@ -78,6 +92,15 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     }
     assert(request->mode == INSTALL_UEFI && !strcmp(request->confirm_erase, request->disk));
     install_result_t result = {.stage = STAGE_COPY, .state = DISK_INCOMPLETE};
+    if (stalled[1] >= 0) {
+        int fd = ((worker_t *)ctx)->fd;
+        int flags = fcntl(fd, F_GETFL);
+        assert(flags >= 0 && (flags & O_NONBLOCK));
+        install_gui_update_t frame = {.stage = STAGE_COPY, .total = 99};
+        while (write(fd, &frame, sizeof(frame)) == (ssize_t)sizeof(frame)) ++frame.done;
+        assert(errno == EAGAIN && frame.done > 0);
+        assert(write(stalled[1], &frame.done, sizeof(frame.done)) == sizeof(frame.done));
+    }
     int saved = -1;
     if (fault == WRITE_ERROR) {
         saved = dup(log_fd);
@@ -90,7 +113,13 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         clearerr(((worker_t *)ctx)->log.stream);
     }
     result.stage = STAGE_CLEANUP;
-    if (resume[0] >= 0) {
+    if (stalled[1] >= 0) {
+        result.stage = STAGE_SYNC_SYSTEM;
+        report(ctx, &result, 0, 0, 0);
+        result.stage = STAGE_VERIFY;
+        report(ctx, &result, 0, 7, 7);
+        result.stage = STAGE_CLEANUP;
+    } else if (resume[0] >= 0) {
         /* EOF releases us only after the controller has dropped the last reader. */
         char byte;
         assert(!close(resume[1]));
@@ -276,6 +305,35 @@ static void log_failure(int failure) {
     finish(c, false, "PI");
 }
 
+static void blocked_reader(bool recover) {
+    alarm(5);
+    assert(!remove(INSTALL_GUI_LOG));
+    install_gui_controller_t *c = begin(PROFILE_CLI);
+    assert(!pipe(stalled));
+    state = DISK_INSTALL_VERIFIED;
+    error = INSTALL_OK;
+    assert(install_gui_install(c, "/dev/sda", NULL));
+    assert(!close(stalled[1]));
+    unsigned frames;
+    char marker;
+    assert(read(stalled[0], &frames, sizeof(frames)) == sizeof(frames));
+    assert(read(stalled[0], &marker, 1) == 1 && marker == 'F');
+    check_log(true, true);
+    if (!recover) assert(read(stalled[0], &marker, 1) == 0);
+    assert(!close(stalled[0]));
+    stalled[0] = stalled[1] = -1;
+
+    install_gui_update_t u;
+    for (unsigned i = 0; i < frames; ++i) {
+        assert(install_gui_receive(c, &u) && !u.final && u.stage == STAGE_COPY);
+        assert(u.done == i && u.total == 99);
+    }
+    assert(install_gui_receive(c, &u) && u.final && u.success == recover);
+    assert(!strcmp(u.message, recover ? "Installation verified" : "Worker lost"));
+    finish(c, recover, "PI");
+    alarm(0);
+}
+
 int main(void) {
     parent = getpid();
     /* An inherited ignore or mask must not hide a missing worker SIGPIPE handler. */
@@ -308,5 +366,7 @@ int main(void) {
     check_log(false, true);
     lost_reader(true);
     lost_reader(false);
+    blocked_reader(true);
+    blocked_reader(false);
     puts("PASS installer GUI worker protocol, pinned selection, detached completion and lost reader");
 }

@@ -2,11 +2,15 @@
 #include "install_gui_controller.h"
 #include "install_gui_log.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 struct install_gui_controller {
@@ -27,18 +31,45 @@ typedef struct {
     gui_log_t log;
 } worker_t;
 
+_Static_assert(sizeof(install_gui_update_t) <= PIPE_BUF,
+               "GUI updates must fit in one atomic pipe write");
+
+enum { INSTALL_GUI_FINAL_WAIT_MS = 1000 };
+
 static void publish(worker_t *w, const install_gui_update_t *u) {
-    /* Keep installing and logging even if the display process disappears. */
-    for (size_t sent = 0; w->fd >= 0 && sent < sizeof(*u);) {
-        ssize_t n = write(w->fd, (const char *)u + sent, sizeof(*u) - sent);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            close(w->fd);
-            w->fd = -1;
-            break;
+    if (w->fd < 0) return;
+    int64_t start = u->final ? install_monotonic_ms() : -1;
+    bool writable = false;
+    for (;;) {
+        ssize_t n = write(w->fd, u, sizeof(*u));
+        if (n == (ssize_t)sizeof(*u)) return;
+        if (n >= 0 || (errno != EINTR && errno != EAGAIN)) break;
+        if (!u->final) {
+            if (errno == EINTR) continue;
+            return; /* Drop this progress update only. */
         }
-        sent += n;
+        bool interrupted = errno == EINTR;
+        int64_t now = install_monotonic_ms();
+        if (start < 0 || now < start || now - start >= INSTALL_GUI_FINAL_WAIT_MS) break;
+        if (interrupted) continue;
+        int remaining = INSTALL_GUI_FINAL_WAIT_MS - (int)(now - start);
+        /* SzpontOS may report POLLOUT for less than a frame of free space. */
+        if (writable) {
+            struct timespec delay = {.tv_nsec = (remaining < 10 ? remaining : 10) * 1000000L};
+            if (nanosleep(&delay, NULL) < 0 && errno != EINTR) break;
+        } else {
+            struct pollfd pfd = {.fd = w->fd, .events = POLLOUT};
+            int ready = poll(&pfd, 1, remaining);
+            if (ready < 0) {
+                if (errno != EINTR) break;
+            } else if (!ready || !(pfd.revents & POLLOUT)) break;
+            else writable = true;
+        }
+        now = install_monotonic_ms();
+        if (now < start || now - start >= INSTALL_GUI_FINAL_WAIT_MS) break;
     }
+    close(w->fd);
+    w->fd = -1;
 }
 
 static void progress(void *context, const install_result_t *r, uint64_t bytes, unsigned done, unsigned total) {
@@ -93,6 +124,13 @@ static bool start(install_gui_controller_t *c, const char *confirmation, const c
     }
     int ends[2];
     if (pipe(ends)) {
+        if (fclose(log) && error) *error = "Request failed: cannot close " INSTALL_GUI_LOG;
+        return false;
+    }
+    int flags = fcntl(ends[1], F_GETFL);
+    if (flags < 0 || fcntl(ends[1], F_SETFL, flags | O_NONBLOCK) < 0) {
+        close(ends[0]);
+        close(ends[1]);
         if (fclose(log) && error) *error = "Request failed: cannot close " INSTALL_GUI_LOG;
         return false;
     }
