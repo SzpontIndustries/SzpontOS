@@ -285,7 +285,7 @@ INSPECTION_MESSAGES = {
     "interrupted": "Root fstab matches; no commit marker. An interrupted installation is possible but not proven.",
     "invalid-commit": "Inconsistent metadata: invalid installation commit marker.",
     "invalid-fstab": "Inconsistent metadata: missing or invalid fstab root entry.",
-    "invalid-etc": "Inconsistent metadata: /etc is missing or not a real directory.",
+    "invalid-etc": "Inconsistent metadata: /etc must be a real directory owned by root:root with no group or other write access.",
 }
 
 RESCUE_INSPECTIONS = {

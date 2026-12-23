@@ -256,7 +256,7 @@ static const char *inspection_message(install_inspection_t result) {
     case INSPECT_NO_COMMIT: return "Root fstab matches; no commit marker. An interrupted installation is possible but not proven.";
     case INSPECT_INVALID_COMMIT: return "Inconsistent metadata: invalid installation commit marker.";
     case INSPECT_INVALID_FSTAB: return "Inconsistent metadata: missing or invalid fstab root entry.";
-    case INSPECT_INVALID_ETC: return "Inconsistent metadata: /etc is missing or not a real directory.";
+    case INSPECT_INVALID_ETC: return "Inconsistent metadata: /etc must be a real directory owned by root:root with no group or other write access.";
     default: return "Inspection inconclusive.";
     }
 }

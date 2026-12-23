@@ -180,6 +180,7 @@ def boot_source_host(work, binary):
 
 def deployment_host(folder, root, cc, cli):
     from make_initramfs import deployment_manifest
+    from rescue_archive import fix_ownership
     from test_installer_payload import LIBRARY_CASES, MAX_PATH, MOUNT_DIRS, add_library_targets, invalid_manifests
     work = folder / 'deploy-host'
     live = work / 'live'
@@ -195,8 +196,10 @@ def deployment_host(folder, root, cc, cli):
     manifest = live / 'etc/szpontinstall.manifest'
     with tarfile.open(work / 'live.tar', 'w') as archive:
         for path in live.iterdir():
-            archive.add(path, arcname=path.name)
+            archive.add(path, arcname=path.name, filter=lambda info: fix_ownership(info) if info.name == 'etc' else info)
         members = archive.getmembers()
+        etc_info = archive.getmember('etc')
+        require(etc_info.isdir() and (etc_info.uid, etc_info.gid, etc_info.mode) == (0, 0, 0o755), 'archive /etc metadata')
         original = deployment_manifest(live, members)
         require(b'etc/szpontinstall.commit' not in original, 'live commit included in manifest')
         manifest.write_bytes(original)

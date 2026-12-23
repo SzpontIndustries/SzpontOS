@@ -46,9 +46,10 @@ enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, S
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
 static ino_t partition, marker_inode, fstab_inode;
-static struct fstab_metadata { uid_t uid; gid_t gid; mode_t mode; } fstab_path, fstab_fd;
+static struct test_metadata { uid_t uid; gid_t gid; mode_t mode; } etc_path, fstab_path, fstab_fd;
+static int etc_error;
 
-static void mock_fstab_metadata(struct stat *st, struct fstab_metadata metadata) {
+static void mock_metadata(struct stat *st, struct test_metadata metadata) {
     st->st_uid = metadata.uid;
     st->st_gid = metadata.gid;
     if (metadata.mode) st->st_mode = (st->st_mode & ~07777) | metadata.mode;
@@ -60,7 +61,7 @@ static int marker_fd;
 static int mock_fstat(int fd, struct stat *st) {
     int rc = fstat(fd, st);
     if (!rc && st->st_ino == partition) st->st_mode = S_IFBLK;
-    if (!rc && st->st_ino == fstab_inode) mock_fstab_metadata(st, fstab_fd);
+    if (!rc && st->st_ino == fstab_inode) mock_metadata(st, fstab_fd);
     if (!rc && st->st_ino == marker_inode) {
         marker_fd = fd;
         if (marker_fault == FSTAT_ERROR) { errno = EIO; return -1; }
@@ -75,14 +76,16 @@ static unsigned marker_checks, table_checks;
 static int mock_lstat(const char *path, struct stat *st) {
     if (!strcmp(path, MARKER)) marker_checks++;
     if (!strcmp(path, TARGET "/etc/fstab")) table_checks++;
+    if (etc_error && !strcmp(path, TARGET "/etc")) { errno = etc_error; return -1; }
     if (!strcmp(path, TARGET) && getenv("TEST_INSPECT_ERROR")) { errno = EIO; return -1; }
     int rc = lstat(path, st);
+    if (!rc && (!strcmp(path, TARGET "/etc") || !strcmp(path, "target/etc"))) mock_metadata(st, etc_path);
     if (!rc && fault == WRONG_OWNER && !strcmp(path, TARGET "/bin/sh")) st->st_uid++;
     if (!rc && !strcmp(path, MARKER)) st->st_uid = st->st_gid = 0;
     if (!rc && (!strcmp(path, TARGET "/etc/fstab") || !strcmp(path, "target/etc/fstab") ||
                 !strcmp(path, "test-fstab"))) {
         fstab_inode = st->st_ino;
-        mock_fstab_metadata(st, fstab_path);
+        mock_metadata(st, fstab_path);
     }
     return rc;
 }
@@ -96,7 +99,8 @@ static int mock_mkdir(const char *path, mode_t mode) {
 }
 
 static int mock_chown(const char *path, uid_t uid, gid_t gid) {
-    if (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab") || !strcmp(path, "target/etc/fstab")) {
+    if (!strcmp(path, TARGET "/etc") || !strcmp(path, "target/etc") || !strcmp(path, MARKER) ||
+        !strcmp(path, TARGET "/etc/fstab") || !strcmp(path, "target/etc/fstab")) {
         assert(!uid && !gid);
         if (!strcmp(path, MARKER)) {
             struct stat st;
@@ -290,17 +294,17 @@ static void fstab_tests(const fstab_t *table) {
     assert(dprintf(fd, "\tPARTUUID=%s\t/  ext2 ro 0 1 # system\nproc /proc proc defaults\n", uuid) > 0);
     interrupt_read = 1;
     assert(valid_install_fstab(path, uuid) && !interrupt_read);
-    const struct fstab_metadata invalid[] = {
+    const struct test_metadata invalid[] = {
         {.uid = 1000}, {.gid = 1000}, {.mode = 0664}, {.mode = 0646}, {.mode = 0666},
     };
     for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
         /* Reject either observation even when the other one is safe. */
         fstab_path = invalid[i];
         assert(check_install_fstab(path, uuid) == IDENTITY_INVALID);
-        fstab_path = (struct fstab_metadata){0};
+        fstab_path = (struct test_metadata){0};
         fstab_fd = invalid[i];
         assert(check_install_fstab(path, uuid) == IDENTITY_INVALID);
-        fstab_fd = (struct fstab_metadata){0};
+        fstab_fd = (struct test_metadata){0};
     }
     assert(!fchmod(fd, 0644) && valid_install_fstab(path, uuid));
     unreadable = st.st_ino;
@@ -462,9 +466,52 @@ static void verify_case(install_inspection_t metadata, install_files_t files, in
     assert((access(TARGET, F_OK) == 0) == (fault == BUSY));
 }
 
+static void etc_case(const char *uuid, identity_status_t expected) {
+    const identity_mode_t modes[] = {IDENTITY_BOOT, IDENTITY_INSPECT};
+    int valid = expected == IDENTITY_VALID;
+    assert(!rename("inspected", TARGET));
+    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
+        marker_checks = table_checks = 0;
+        install_identity_t id = check_install_identity(TARGET, uuid, modes[i]);
+        assert(id.etc == expected);
+        assert(id.commit == (valid ? IDENTITY_VALID : IDENTITY_UNCHECKED) && id.fstab == id.commit);
+        assert(marker_checks == (unsigned)valid && table_checks == (unsigned)valid);
+    }
+    assert(!rename(TARGET, "inspected"));
+    if (valid) {
+        inspect_case(INSPECT_COMMITTED, INSTALL_OK);
+    } else {
+        int io = expected == IDENTITY_IO;
+        install_inspection_t diagnosis = io ? INSPECT_UNKNOWN : INSPECT_INVALID_ETC;
+        inspect_case(diagnosis, io ? INSTALL_ROOT : INSTALL_OK);
+        verify_case(diagnosis, FILES_UNCHECKED, io ? INSTALL_ROOT : INSTALL_VERIFICATION);
+        assert(!marker_checks && !table_checks);
+    }
+}
+
 static void identity_matrix(void) {
     const char *marker = "inspected/" INSTALL_COMMIT_PATH, *table = "inspected/" INSTALL_FSTAB_PATH;
     const char *uuid = "00000000-0000-0000-0000-000000000002";
+    const struct test_metadata invalid[] = {
+        {.uid = 1000, .mode = 0755}, {.gid = 1000, .mode = 0755}, {.mode = 0775}, {.mode = 0757},
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        etc_path = invalid[i];
+        etc_case(uuid, IDENTITY_INVALID);
+    }
+    etc_path = (struct test_metadata){.mode = 0700};
+    etc_case(uuid, IDENTITY_VALID);
+    etc_path.mode = 0755;
+    etc_case(uuid, IDENTITY_VALID);
+    etc_error = EIO;
+    etc_case(uuid, IDENTITY_IO);
+    etc_error = 0;
+    assert(!rename("inspected/etc", "inspected/real-etc"));
+    etc_case(uuid, IDENTITY_MISSING);
+    assert(!symlink("real-etc", "inspected/etc"));
+    etc_case(uuid, IDENTITY_INVALID);
+    assert(!unlink("inspected/etc") && !rename("inspected/real-etc", "inspected/etc"));
+
     static const struct {
         identity_status_t commit, fstab;
         install_inspection_t diagnosis;
@@ -515,6 +562,7 @@ static void identity_matrix(void) {
 
 static void verification_tests(void) {
     inspecting = 1;
+    etc_path.mode = 0755;
     const char *shell = "inspected/bin/sh", *link = "inspected/lib/libpthread.so";
     const char *marker = "inspected/" INSTALL_COMMIT_PATH;
     struct stat st;
@@ -554,6 +602,7 @@ static void verification_tests(void) {
 
 static void inspection_tests(void) {
     inspecting = 1;
+    etc_path.mode = 0755;
     struct stat st;
     assert(!lstat("inspected/" INSTALL_COMMIT_PATH, &st));
     marker_inode = st.st_ino;

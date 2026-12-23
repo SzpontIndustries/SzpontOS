@@ -7,6 +7,10 @@
 #define INSTALL_FSTAB_LIMIT 4096
 #define INSTALL_FSTAB_FORMAT "PARTUUID=%s / ext2 rw 0 1\n"
 
+static inline bool valid_etc_metadata(const struct stat *st) {
+    return S_ISDIR(st->st_mode) && st->st_uid == 0 && st->st_gid == 0 && !(st->st_mode & 0022);
+}
+
 static inline bool valid_fstab_metadata(const struct stat *st) {
     return S_ISREG(st->st_mode) && st->st_uid == 0 && st->st_gid == 0 && !(st->st_mode & 0022);
 }
@@ -62,7 +66,7 @@ static inline install_identity_t check_identity_paths(const char *etc, const cha
     install_identity_t result = {.commit = IDENTITY_UNCHECKED, .fstab = IDENTITY_UNCHECKED};
     struct stat st;
     if (lstat(etc, &st)) result.etc = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
-    else result.etc = S_ISDIR(st.st_mode) ? IDENTITY_VALID : IDENTITY_INVALID;
+    else result.etc = valid_etc_metadata(&st) ? IDENTITY_VALID : IDENTITY_INVALID;
     if (result.etc != IDENTITY_VALID) return result;
 
     result.commit = check_install_commit(commit, uuid);
