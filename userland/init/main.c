@@ -30,12 +30,56 @@
 #include <mntent.h>
 #include <dirent.h>
 #include "../install_identity.h"
+#include "../install_library.h"
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 
 static bool is_boot_directory(const char *path) {
     struct stat st;
     return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Only pass verified directory prefixes to lstat/readlink: following even
+ * an intermediate absolute link in the live namespace could reach ramfs. */
+static bool valid_boot_library(const char *library) {
+    char path[256] = "/newroot/";
+    char *name = path + strlen(path);
+    if (strlen(path) + strlen(library) >= sizeof(path)) return false;
+    strcpy(name, library);
+    unsigned hops = 0;
+    for (;;) {
+        char *part = name;
+        struct stat st;
+        char *slash;
+        /* VFS retains at most 64 components, including newroot. */
+        unsigned depth = 1;
+        for (;;) {
+            if (++depth > 64 || !*part) return false;
+            slash = strchr(part, '/');
+            if (slash) *slash = 0;
+            if (lstat(path, &st)) return false;
+            if (S_ISLNK(st.st_mode)) break;
+            if (!slash) return S_ISREG(st.st_mode) && st.st_size > 0;
+            if (!S_ISDIR(st.st_mode)) return false;
+            *slash = '/';
+            part = slash + 1;
+        }
+
+        /* The hop budget also bounds cycles, including growing suffixes. */
+        if (++hops > 16) return false;
+        char target[256], expanded[256];
+        ssize_t len = readlink(path, target, sizeof(target));
+        if (len <= 0 || (size_t)len >= sizeof(target) || len != st.st_size ||
+            memchr(target, 0, len)) return false;
+        target[len] = 0;
+        if (slash) *slash = '/';
+        size_t prefix = target[0] == '/' ? 0 : (size_t)(part - name);
+        memcpy(expanded, name, prefix);
+        int n = snprintf(expanded + prefix, sizeof(expanded) - prefix, "%s%s", target, slash ? slash : "");
+        if (n < 0 || prefix + n >= sizeof(expanded) || !normalize_library(expanded) ||
+            (size_t)(name - path) + strlen(expanded) >= sizeof(path)) return false;
+        strcpy(name, expanded);
+    }
 }
 
 static const char *invalid_install_path(const char *partuuid) {
@@ -169,17 +213,14 @@ static void boot_system_root(void) {
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
-    const char *libraries[] = {"/newroot/lib/libc.so", "/newroot/lib/libm.so"};
-    bool valid = true;
+    const char *libraries[] = {"lib/libc.so", "lib/libm.so"};
     for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
-        struct stat st;
-        if (lstat(libraries[i], &st) || (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) || !st.st_size) valid = false;
-    }
-    if (!valid) {
-        fprintf(stderr, "[BOOT] Incomplete system partition; using rescue\n");
+        if (valid_boot_library(libraries[i])) continue;
+        fprintf(stderr, "[BOOT] Missing or invalid library /%s; using rescue\n", libraries[i]);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
+    bool valid = true;
     for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
         char path[128];
         snprintf(path, sizeof(path), "/newroot/%s", boot_mounts[i]);

@@ -107,6 +107,52 @@ def invalidate_init(root, case):
     check_ext2(root)
 
 
+LIBRARY_CASES = {
+    "missing-library": ("/lib/libc.so", "absent/libc.so"),
+    "rescue-only-library": ("/lib/libm.so", "/lib/real-libm.so"),
+    "library-cycle": ("/lib/libc.so", "cycle"),
+    "library-escape": ("/lib/libm.so", "../../lib/real-libm.so"),
+    "empty-library": ("/lib/libc.so", "empty"),
+    "library-directory": ("/lib/libm.so", "/etc"),
+    "long-library": ("/lib/libm.so", "/" * 256 + "lib/real-libm.so"),
+    "library-16-links": ("/lib/libm.so", "../alias/step0"),
+    "library-17-links": ("/lib/libm.so", "../alias/step0"),
+}
+
+
+def mutate_library(root, case):
+    path, target = LIBRARY_CASES[case]
+    commands = [f"rm {path}", f"symlink {path} {target}"]
+    if case == "rescue-only-library":
+        # Keep the absolute link intact; only the rescue tar retains its target.
+        commands = [f"rm {target}"]
+    elif case == "library-cycle":
+        commands.append("symlink /lib/cycle libc.so")
+    elif case == "empty-library":
+        commands.append("write /dev/null /lib/empty")
+    elif case in ("library-16-links", "library-17-links"):
+        # Count the directory link as well as the initial and step links.
+        last = 13 if case == "library-16-links" else 14
+        commands.append("symlink /alias /lib")
+        commands.extend(f"symlink /lib/step{i} step{i+1}" for i in range(last))
+        commands.append(f"symlink /lib/step{last} real-libm.so")
+    for command in commands:
+        run("debugfs", "-w", "-R", command, root, timeout=30)
+        if command.startswith("symlink "):
+            _, link, dest = command.split()
+            info = inode(root, link)
+            require(info[1] == "symlink" and re.search(rf"\bSize:\s+{len(dest)}\b", info[5]), command)
+            if len(dest) < 60:
+                require(f'Fast link dest: "{dest}"' in info[5], command)
+    if case == "rescue-only-library":
+        require(f'Fast link dest: "{target}"' in inode(root, path)[5], case)
+        result = run("debugfs", "-R", f"stat {target}", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        require(b"File not found" in result.stderr, case)
+    elif case == "empty-library":
+        require(re.search(r"\bSize:\s+0\b", inode(root, "/lib/empty")[5]), case)
+    check_ext2(root)
+
+
 def check_rescue_shell(guest):
     require("SzpontOS UEFI rescue:" in guest.boot, str(guest.log))
     mounts = guest.command("mount")
@@ -126,8 +172,9 @@ def check_root_failure(guest, guid, mount_error=None):
             "Starting /bin/init from" not in guest.boot, str(guest.log))
 
 
-def rescue_checks(build, image, folder, parts, code, template):
-    for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error", *DIRECTORY_CASES, *INIT_CASES):
+def boot_mutation_checks(build, image, folder, parts, code, template):
+    for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error", *DIRECTORY_CASES, *INIT_CASES,
+                 *LIBRARY_CASES):
         candidate = folder / f"{case}.img"
         shutil.copyfile(image, candidate)
         root = folder / f"{case}-root.img"
@@ -144,6 +191,8 @@ def rescue_checks(build, image, folder, parts, code, template):
                 replace_boot_directory(root, *DIRECTORY_CASES[case])
             elif case in INIT_CASES:
                 invalidate_init(root, case)
+            elif case in LIBRARY_CASES:
+                mutate_library(root, case)
             elif case == "segment-error":
                 blocks = run("debugfs", "-R", "blocks /bin/init", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
                 block = int(blocks.split()[1])
@@ -166,17 +215,27 @@ def rescue_checks(build, image, folder, parts, code, template):
         variables = folder / f"vars-{case}.fd"
         shutil.copyfile(template, variables)
         with UefiGuest(build, candidate, variables, code, 4, case, fault=fault) as guest:
+            if case == "library-16-links":
+                require("Starting /bin/init from" in guest.boot, str(guest.log))
+                require("/dev/sda2 on / type ext2 (rw)" in guest.command("mount"), case)
+                require("SzpontOS" in guest.command("uname -s"), case)
+                guest.poweroff()
+                print(f"PASS boot with {case}", flush=True)
+                continue
             mounts = check_rescue_shell(guest)
             if case == "missing":
                 check_root_failure(guest, parts[1]["partuuid"])
             elif case == "dirty":
                 check_root_failure(guest, parts[1]["partuuid"], "Read-only file system")
             if case in ("bad-init", "bad-library", "segment-error"):
-                require("Disk init failed" in guest.boot and "previous root at /newroot" in guest.boot, "failed to restore rescue root")
+                require("Starting /bin/init from" in guest.boot and "Disk init failed" in guest.boot and
+                        "previous root at /newroot" in guest.boot, "failed to restore rescue root")
             if case == "segment-error":
                 require("Short read or I/O error loading PT_LOAD" in guest.boot, "ELF segment read error was ignored")
-            if case in DIRECTORY_CASES or case in INIT_CASES:
+            if case in DIRECTORY_CASES or case in INIT_CASES or case in LIBRARY_CASES:
                 reason = "executable /bin/init" if case in INIT_CASES else "mount directories"
+                if case in LIBRARY_CASES:
+                    reason = f"library {LIBRARY_CASES[case][0]}"
                 require(f"[BOOT] Missing or invalid {reason}; using rescue" in guest.boot and
                         "Starting /bin/init from" not in guest.boot and
                         "Cannot unmount rejected root" not in guest.boot, str(guest.log))
@@ -188,6 +247,8 @@ def rescue_checks(build, image, folder, parts, code, template):
                 require(guid in guest.command("cat /sys/class/block/sda2/partuuid").lower(), case)
         if before:
             require(hashlib.sha256(candidate.read_bytes()).digest() == before, f"modified {case} system")
+        candidate.unlink()
+        root.unlink()
         print(f"PASS rescue after {case}", flush=True)
 
 
@@ -314,8 +375,10 @@ def main():
         image = folder / "system.img"
         build_image(root, kernel, limine, image, profile="cli", root_mib=64, esp_mib=64, home_mib=32)
         parts, _ = verify_contents(image, folder, root, kernel, limine)
+        with tarfile.open(folder / "rescue.tar") as rescue:
+            require(rescue.getmember("lib/real-libm.so").size > 0, "missing rescue-only library fixture")
         boot_check(build, image, folder, parts, code, template)
-        rescue_checks(build, image, folder, parts, code, template)
+        boot_mutation_checks(build, image, folder, parts, code, template)
         flush_failure(build, image, folder, parts, code, template)
         shutdown_failure(build, image, folder, parts, code, template)
 

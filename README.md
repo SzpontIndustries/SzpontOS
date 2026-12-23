@@ -226,13 +226,22 @@ partycji test porównuje też sumy SHA-256 całego obrazu przed rozruchem i po n
 Przed przeniesieniem montowań i `pivot_root` PID 1 wymaga na partycji Ext2 rzeczywistego
 katalogu `/bin` oraz niepustego, zwykłego pliku `/bin/init` z co najmniej jednym bitem
 wykonywania i dostępem `X_OK`. Dowiązanie symboliczne w którymkolwiek z tych dwóch miejsc
-powoduje odmowę nawet wtedy, gdy prowadzi do poprawnego celu. Biblioteki `libc.so` i `libm.so`
-mogą być dowiązaniami; `make check-uefi` sprawdza start z bezwzględnym dowiązaniem `libm.so`.
+powoduje odmowę nawet wtedy, gdy prowadzi do poprawnego celu.
 
 Dla obu dowiązań w ścieżce programu, pustego `init` i pliku bez bitów wykonywania test
 wymaga komunikatu `[BOOT] Missing or invalid executable /bin/init; using rescue` bez
 `Starting /bin/init from`. PID 1 odmontowuje odrzuconą partycję, a powłoka rescue działa
 z `/` na ramfs, bez zamontowanego Ext2.
+
+Także dla obrazów tworzonych na hoście PID 1 sprawdza przed przełączeniem root, czy
+`/lib/libc.so` i `/lib/libm.so` prowadzą do niepustych plików zwykłych. Dopuszcza do 16
+dowiązań na bibliotekę, wliczając dowiązania katalogów. Cele względne liczy od katalogu
+dowiązania, a bezwzględne od `/newroot`. Plik dostępny tylko w initramfs nie wystarcza.
+Brak składnika, cykl, wyjście ponad root, zbyt długa ścieżka lub niewłaściwy cel powodują
+odmontowanie `/newroot` i start rescue na ramfs bez `Starting /bin/init from`. Komunikat
+wskazuje bibliotekę, np. `[BOOT] Missing or invalid library /lib/libm.so; using rescue`.
+`make check-uefi` sprawdza m.in. granicę 16 i 17 dowiązań. Osobny przypadek `bad-library`
+uszkadza nagłówek ELF niepustego pliku i sprawdza powrót do rescue po błędzie `execve`.
 
 ---
 

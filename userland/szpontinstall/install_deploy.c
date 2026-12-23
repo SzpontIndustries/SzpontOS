@@ -4,6 +4,7 @@
 #include "install_deploy.h"
 #include "install_ext2.h"
 #include "../install_identity.h"
+#include "../install_library.h"
 #include "install_crc32.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -119,28 +120,6 @@ static int check_entry(const entry_t *e, const char *path, bool installed) {
 }
 
 static int stream(const entry_t *e, const char *path, const char *output);
-
-/* Like vfs_lookup_internal, normalize before each walk and allow 16 links.
- * Keep names relative to the installed root; never follow a live link. */
-static bool normalize_library(char *path) {
-    char *out = path;
-    for (char *part = path; *part;) {
-        char *end = strchr(part, '/');
-        size_t len = end ? (size_t)(end - part) : strlen(part);
-        if (len == 2 && !memcmp(part, "..", 2)) {
-            if (out == path) return false;
-            while (out > path && *--out != '/') {}
-        } else if (len && !(len == 1 && *part == '.')) {
-            if (out != path) *out++ = '/';
-            memmove(out, part, len);
-            out += len;
-        }
-        if (!end) break;
-        part = end + 1;
-    }
-    *out = 0;
-    return true;
-}
 
 static int validate_library(const install_manifest_t *m, const char *library) {
     char path[256], seen[16][256];
