@@ -451,6 +451,15 @@ W scenariuszach rescue i zbiorczej bramce M3 inspekcja poprzedza rozruch UEFI te
 
 Tylko na przerwanym systemie między inspekcjami test wywołuje kolejno `--preflight`, `--install` i `--deploy` dla `/dev/sda`. Oba polecenia destrukcyjne otrzymują poprawne `--confirm-erase /dev/sda`. Każde polecenie musi zakończyć się kodem 1 z przyczyną `existing partition nodes; installation requires a fresh disk`, zanim rozpocznie weryfikację źródła, zapis GPT, formatowanie, wdrażanie lub zapis znacznika. Preflight potwierdza brak zmian, a `--install` i `--deploy` zgłaszają `installation aborted; disk was not modified`. Po każdej odmowie test ponownie sprawdza brak montowań Ext2 i katalogu `/install`.
 
+W tej samej sesji ISO, przed odmowami i po nich, test wykonuje `szpontinstall --verify --disk /dev/sda`. Zgodność plików nie zastępuje znacznika zatwierdzenia. Oba wywołania muszą zwrócić kod 1 i wypisać po jednym z poniższych komunikatów:
+
+```text
+/dev/sda: Root fstab matches; no commit marker. Installation is uncommitted.
+Required files match the current ISO manifest.
+```
+
+Komunikat o błędzie zawartości, pominięciu porównania lub zatwierdzeniu instalacji oznacza błąd testu. Po każdym `--verify` test sprawdza brak montowań Ext2 i katalogu `/install`. Jedno porównanie SHA-256 całego dysku obejmuje obie inspekcje, weryfikacje i odmowy. Scenariusz można odtworzyć przez `make check-installer-interruption` lub w ramach `make check-installer-m3`.
+
 Na koniec OVMF uruchamia przerwaną instalację bez ISO przez domyślny wpis Limine. PID 1 ma wskazać właściwy PARTUUID i przejść do rescue na ramfs bez przełączenia root. W `build/cli-interruption/` pozostają osobne pliki `.log` i `.json` dla przerwania (`partitions-installer-interruption`), diagnostyki (`partitions-installer-inspect-interrupted`) i rescue (`uefi-4cpu-installer-interruption`).
 
 `make check-installer-commit-rescue` (profil `uefi`, GNU `cp` i `dd`) wykonuje jedną instalację z ISO CLI. Uruchamia domyślny wpis Limine bez ISO najpierw na poprawnej kopii, a potem na pięciu niezależnych kopiach z usuniętym znacznikiem, UID 1000, GID 1000, trybem `0600` lub zmienioną cyfrą PARTUUID. Przed każdym startem negatywnym test odczytuje zmianę wykonaną przez `debugfs` i sprawdza Ext2 przez `e2fsck -fn`. Każdy start ma własne zmienne OVMF i limit 40 s na powłokę. Obrazy tymczasowe są usuwane po teście.

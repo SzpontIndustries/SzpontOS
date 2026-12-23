@@ -294,20 +294,40 @@ RESCUE_INSPECTIONS = {
 }
 
 
-def check_inspection(output, state):
-    expected = f"/dev/sda: {INSPECTION_MESSAGES[state]}"
+UNCOMMITTED = "Root fstab matches; no commit marker. Installation is uncommitted."
+
+
+def check_diagnosis(output, message):
+    expected = f"/dev/sda: {message}"
     diagnoses = [line for line in output.splitlines() if line.startswith("/dev/sda:")]
     require(diagnoses == [expected], f"expected {expected}\n{output}")
+
+
+def check_verification(guest, *, status, diagnosis, changed):
+    output = guest.command(VERIFY, status=status, timeout=300)
+    check_diagnosis(output, diagnosis)
+    match = "Required files match the current ISO manifest."
+    failure = "File verification against the current ISO failed. This alone does not prove disk damage."
+    error = f"szpontinstall: /install{INIT}: content verification failed"
+    lines = output.splitlines()
+    errors = [line for line in lines if line.startswith("szpontinstall:")]
+    results = [line for line in lines if line.startswith(("Required files", "File verification", "Files not checked"))]
+    require(errors == ([error] if changed else []), output)
+    require(results == [failure if changed else match], output)
+    require(not any(stage in output for stage in COMMIT_STAGES), output)
+    check_iso_cleanup(guest, VERIFY)
 
 
 def inspect_from_iso(iso, image, *, state):
     before = fingerprint(image)
     with Guest(iso, f"installer-inspect-{state}", [image], 512) as guest:
         for attempt in range(2):
-            check_inspection(guest.command(INSPECT), state)
+            check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES[state])
             check_iso_cleanup(guest, INSPECT)
-            if state == "interrupted" and attempt == 0:
-                check_reinstall_refusals(guest)
+            if state == "interrupted":
+                check_verification(guest, status=1, diagnosis=UNCOMMITTED, changed=False)
+                if attempt == 0:
+                    check_reinstall_refusals(guest)
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO session changed the {state} disk: {guest.log}")
     print(f"PASS repeated read-only ISO inspection of {state} installation", flush=True)
@@ -315,22 +335,13 @@ def inspect_from_iso(iso, image, *, state):
 
 def verify_from_iso(iso, image, *, changed):
     variant = "changed" if changed else "valid"
-    match = "Required files match the current ISO manifest."
-    failure = "File verification against the current ISO failed. This alone does not prove disk damage."
-    error = f"szpontinstall: /install{INIT}: content verification failed"
     before = fingerprint(image)
     with Guest(iso, f"installer-verify-content-{variant}", [image], 512) as guest:
-        check_inspection(guest.command(INSPECT), "committed")
+        check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES["committed"])
         check_iso_cleanup(guest, INSPECT)
         for _ in range(2):
-            output = guest.command(VERIFY, status=1 if changed else 0, timeout=300)
-            check_inspection(output, "committed")
-            lines = output.splitlines()
-            errors = [line for line in lines if line.startswith("szpontinstall:")]
-            results = [line for line in lines if line.startswith(("Required files", "File verification", "Files not checked"))]
-            require(errors == ([error] if changed else []), output)
-            require(results == [failure if changed else match], output)
-            check_iso_cleanup(guest, VERIFY)
+            check_verification(guest, status=1 if changed else 0,
+                               diagnosis=INSPECTION_MESSAGES["committed"], changed=changed)
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO verification changed the {variant} disk: {guest.log}")
     print(f"PASS repeated read-only ISO content verification: {variant}", flush=True)

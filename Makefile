@@ -118,6 +118,7 @@ check-vmm-smp:
 
 .PHONY: check-partitions-host
 check-partitions-host:
+	@python3 scripts/test_installer_verify.py
 	@python3 scripts/test_partitions.py --host-only
 
 check-partitions: iso-cli
