@@ -11,6 +11,7 @@ import subprocess
 import tarfile
 import tempfile
 import uuid
+import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, boot_check, check_esp, check_ext2, extract,
                        inode, prepared_gpt, run)
@@ -199,9 +200,18 @@ def boot_variant(image, candidate, parts, case, mutate):
     require(partitions(candidate) == parts, f"{case}: changed GPT")
 
 
-def check_rescue(guest, guid, path):
-    reason = f"[BOOT] Missing or invalid {path} for PARTUUID={guid}; using rescue"
-    require(reason in guest.boot.splitlines() and "SzpontOS UEFI rescue:" in guest.boot, f"expected {reason}: {guest.log}")
+def check_disk_boot(guest, guid, device):
+    require(f"[BOOT] Starting /bin/init from {device} as PID 1" in guest.boot, str(guest.log))
+    mounts = guest.command("mount")
+    require(f"{device} on / type ext2 (rw)" in mounts, mounts)
+    cmdline = guest.command("cat /proc/cmdline")
+    require(f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit" in cmdline, cmdline)
+    guest.poweroff()
+
+
+def check_rescue(guest, reason):
+    require(guest.boot.splitlines().count(reason) == 1 and "SzpontOS UEFI rescue:" in guest.boot,
+            f"expected {reason}: {guest.log}")
     require("[BOOT] Starting /bin/init from" not in guest.boot and
             "Cannot unmount rejected root" not in guest.boot, str(guest.log))
     mounts = guest.command("mount")
@@ -219,7 +229,7 @@ def interruption(iso, image, folder, code, template):
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
     with UefiGuest(iso.parent, image, variables, code, 4, "installer-interruption") as guest:
-        check_rescue(guest, parts[1]["partuuid"], MARKER)
+        check_rescue(guest, f"[BOOT] Missing or invalid {MARKER} for PARTUUID={parts[1]['partuuid']}; using rescue")
     print("PASS interrupted installation before commit and UEFI rescue without ISO", flush=True)
 
 
@@ -240,15 +250,62 @@ def rescue_variants(build, image, folder, parts, code, template, *, fstab):
             boot_variant(image, candidate, parts, case, mutate)
             with UefiGuest(build, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
                 if case == "valid":
-                    mounts = guest.command("mount")
-                    require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot, str(guest.log))
-                    require("/dev/sda2 on / type ext2 (rw)" in mounts, mounts)
-                    cmdline = guest.command("cat /proc/cmdline")
-                    require(f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit" in cmdline, cmdline)
-                    guest.poweroff()
+                    check_disk_boot(guest, guid, "/dev/sda2")
                 else:
-                    check_rescue(guest, guid, path)
+                    check_rescue(guest, f"[BOOT] Missing or invalid {path} for PARTUUID={guid}; using rescue")
             print(f"PASS UEFI installation {name}: {case}", flush=True)
+
+
+def disk_guid(image):
+    with image.open("rb") as disk:
+        disk.seek(512 + 56)
+        return uuid.UUID(bytes_le=disk.read(16))
+
+
+def spare_gpt(image, spare, disk_id, esp_id, root_id):
+    # Copy only the validated GPT geometry. Both partitions, including the ESP, stay blank.
+    blank(spare)
+    with image.open("rb") as source, spare.open("r+b") as disk:
+        disk.write(source.read(512))
+        source.seek(2 * 512)
+        table = bytearray(source.read(128 * 128))
+        for offset, guid in ((16, esp_id), (128 + 16, root_id)):
+            table[offset:offset + 16] = guid.bytes_le
+        for offset in (512, SIZE - 512):
+            source.seek(offset)
+            header = bytearray(source.read(512))
+            header[56:72] = disk_id.bytes_le
+            struct.pack_into("<I", header, 88, zlib.crc32(table))
+            struct.pack_into("<I", header, 16, 0)
+            struct.pack_into("<I", header, 16, zlib.crc32(header[:92]))
+            disk.seek(offset)
+            disk.write(header)
+            entries_lba, = struct.unpack_from("<Q", header, 72)
+            disk.seek(entries_lba * 512)
+            disk.write(table)
+    parts = partitions(spare)
+    require(disk_guid(spare) == disk_id and [p['partuuid'] for p in parts] == [str(esp_id), str(root_id)],
+            "unexpected spare GPT identifiers")
+
+
+def duplicate_root_rescue(build, image, folder, parts, code, template):
+    guid = parts[1]["partuuid"]
+    original = {disk_guid(image), *(uuid.UUID(p["partuuid"]) for p in parts)}
+    disk_id, esp_id, control_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    require(original.isdisjoint((disk_id, esp_id, control_id)), "unintended spare GUID collision")
+    for case, root_id in (("unique", control_id), ("duplicate", uuid.UUID(guid))):
+        print(f"RUN UEFI root PARTUUID: {case}", flush=True)
+        with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
+            candidate, spare, variables = (Path(tmp) / name for name in ("disk.img", "spare.img", "vars.fd"))
+            run("cp", "--sparse=always", image, candidate, timeout=120)
+            shutil.copyfile(template, variables)
+            spare_gpt(image, spare, disk_id, esp_id, root_id)
+            with UefiGuest(build, candidate, variables, code, 4, f"installer-root-{case}", spare=spare) as guest:
+                if case == "unique":
+                    check_disk_boot(guest, guid, "/dev/sdb2")
+                else:
+                    check_rescue(guest, "[BOOT] Ambiguous root PARTUUID; using rescue")
+        print(f"PASS UEFI root PARTUUID: {case}", flush=True)
 
 
 def esp_fault_lba():
@@ -437,6 +494,8 @@ def qualify_m3(iso, test_iso):
         for name in ("commit", "fstab"):
             with stage(f"{name}-rescue"):
                 rescue_variants(build, image, folder, parts, *firmware, fstab=name == "fstab")
+        with stage("duplicate-root-rescue"):
+            duplicate_root_rescue(build, image, folder, parts, *firmware)
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
             boot_check(build, image, folder, parts, *firmware)
@@ -457,6 +516,7 @@ def main():
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
     scenario.add_argument("--commit-rescue", action="store_true", help="boot valid and rejected installation commits")
     scenario.add_argument("--fstab-rescue", action="store_true", help="boot extended and rejected root fstabs")
+    scenario.add_argument("--duplicate-root-rescue", action="store_true", help="boot with unique and duplicate root PARTUUIDs")
     scenario.add_argument("--interruption", action="store_true", help="kill QEMU after verification, before commit")
     args = parser.parse_args()
     if args.m3:
@@ -477,6 +537,8 @@ def main():
             return interruption(iso, image, folder, *firmware)
         install(iso, image)
         parts = inspect(iso.parent, image, folder)
+        if args.duplicate_root_rescue:
+            return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
         if args.commit_rescue or args.fstab_rescue:
             return rescue_variants(iso.parent, image, folder, parts, *firmware, fstab=args.fstab_rescue)
         boot_check(iso.parent, image, folder, parts, *firmware)
