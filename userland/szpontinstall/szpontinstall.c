@@ -237,7 +237,8 @@ static const char *diagnostic(const install_result_t *r, install_mode_t mode) {
     case INSTALL_BOOT_SOURCE: return "UEFI boot source verification failed";
     case INSTALL_OPEN: return "cannot open disk for reading and writing";
     case INSTALL_RESERVATION: return "cannot reserve whole disk for exclusive writing";
-    case INSTALL_CHANGED: return "disk metadata changed while acquiring reservation";
+    case INSTALL_CHANGED: return r->stage == STAGE_PREFLIGHT ? "disk metadata changed during preparation"
+                                                            : "disk metadata changed while acquiring reservation";
     case INSTALL_CAPACITY: return "system does not fit on Ext2; disk was not modified";
     case INSTALL_GPT_IO: return io_error(r->cause.gpt);
     case INSTALL_FAT32_ERROR: return fat32_error(r->cause.fat32);

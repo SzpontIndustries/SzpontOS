@@ -3,7 +3,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/szpont_block.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/mount.h>
@@ -205,16 +207,44 @@ static int mock_sync(int fd) {
 int installer_main(int argc, char **argv);
 static uid_t effective_uid;
 uid_t test_geteuid(void) { return effective_uid; }
-int test_ioctl(int fd, unsigned long request, ...) {
-    (void)fd;
-    (void)request;
-    abort();
+static const char *late_node;
+static int image_fd = -1, reserved, prepared;
+
+int test_entropy(void *buf, size_t size) {
+    if (!late_node || size != 48) return getentropy(buf, size);
+    /* Three distinct GPT GUIDs; root is abababab-abab-4bab-abab-abababababab. */
+    memset(buf, 0xab, size);
+    ((unsigned char *)buf)[0] = 1;
+    ((unsigned char *)buf)[16] = 2;
+    return 0;
 }
 
-/* Only ESP verification may reach the image, and only read-only. */
+void test_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]) {
+    install_ext2_uuid(ctx, out);
+    if (!late_node) return;
+    /* Last step of prepare_in_memory(), after both earlier inventory reads. */
+    assert(!prepared && reserved == target_opens);
+    if (reserved) assert(fcntl(image_fd, F_GETFD) >= 0 && !access(TARGET, F_OK));
+    assert(!rename("pending", late_node));
+    prepared = 1;
+}
+
+int test_ioctl(int fd, unsigned long request, ...) {
+    assert(late_node && fd == image_fd && request == SZPONT_BLK_RESERVE && !reserved);
+    assert(!flock(fd, LOCK_EX | LOCK_NB));
+    reserved = 1;
+    return 0;
+}
+
 int test_open(const char *path, int flags, ...) {
     if (!strcmp(path, "/dev/sda")) {
         ++target_opens;
+        if (late_node) {
+            assert(flags == O_RDWR && target_opens == 1);
+            image_fd = open("target.img", flags);
+            assert(image_fd >= 0);
+            return image_fd;
+        }
         if (esp_image) {
             assert(flags == O_RDONLY);
             return open(esp_image, flags);
@@ -710,6 +740,20 @@ static unsigned open_descriptors(void) {
 }
 
 int main(int argc, char **argv) {
+    late_node = getenv("TEST_LATE_NODE");
+    if (late_node) {
+        unsigned before = open_descriptors();
+        int rc = installer_main(argc, argv);
+        assert(prepared && target_opens == (strcmp(argv[1], "--preflight") != 0));
+        assert(open_descriptors() == before && !mounts && !unmounts && !syncs);
+        assert(access(TARGET, F_OK) && errno == ENOENT);
+        if (reserved) {
+            assert(fcntl(image_fd, F_GETFD) == -1 && errno == EBADF);
+            int fd = open("target.img", O_RDWR);
+            assert(fd >= 0 && !flock(fd, LOCK_EX | LOCK_NB) && !close(fd));
+        }
+        return rc;
+    }
     esp_image = getenv("TEST_ESP_IMAGE");
     if (esp_image) {
         effective_uid = 1000;

@@ -435,30 +435,54 @@ static void deployment_progress(void *context, enum deploy_phase phase, uint64_t
     if (run->progress) run->progress(run->context, &run->result, bytes, completed, total);
 }
 
+static install_error_t revalidate_disk(install_result_t *r, const device_t *before, const device_t *current) {
+    if (!current || current->is_partition) return INSTALL_CHANGED;
+    layout_t plan;
+    r->detail = plan_layout(current, &plan);
+    if (r->detail) return INSTALL_UNSAFE;
+    if (current->size != before->size || current->sector != before->sector ||
+        strcmp(current->table, before->table) || strcmp(current->model, before->model))
+        return INSTALL_CHANGED;
+    return INSTALL_OK;
+}
+
+/* Reservation protects the target, but other disks can publish partitions
+ * while metadata is being prepared. Check the generated ID on the final pass. */
+static install_error_t revalidate_inventory(install_result_t *r, const device_t *before,
+                                            const prepared_t *prepared) {
+    device_t *list;
+    int count = enumerate(&list, NULL, true);
+    if (count < 0) {
+        if (!prepared) return INSTALL_ENUMERATION;
+        r->detail = count == INCOMPLETE_IDENTITY ? "cannot establish partition identity before GPT write"
+                                                 : "cannot enumerate block devices before GPT write";
+        return INSTALL_UNSAFE;
+    }
+    const device_t *current = NULL;
+    for (int i = 0; i < count; i++)
+        if (!strcmp(list[i].name, before->name)) current = &list[i];
+    install_error_t error = has_partition_nodes(list, count, before) ? INSTALL_EXISTING_NODES
+                                                                    : revalidate_disk(r, before, current);
+    if (!error && prepared) {
+        for (int i = 0; i < count; i++) {
+            if (list[i].is_partition && !strcasecmp(list[i].partuuid, prepared->root.partuuid)) {
+                r->detail = "generated root PARTUUID already in use";
+                error = INSTALL_UNSAFE;
+                break;
+            }
+        }
+    }
+    free(list);
+    return error;
+}
+
 static install_error_t reserve(run_t *run, int fd, const device_t *before, bool fresh) {
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0) return INSTALL_RESERVATION;
     begin(run, STAGE_REVALIDATE);
+    if (fresh) return revalidate_inventory(&run->result, before, NULL);
     device_t current = {0};
-    if (fresh) {
-        device_t *list;
-        int count = enumerate(&list, NULL, true);
-        if (count < 0) return INSTALL_ENUMERATION;
-        bool existing = has_partition_nodes(list, count, before);
-        for (int i = 0; i < count; i++)
-            if (!strcmp(list[i].name, before->name)) current = list[i];
-        free(list);
-        if (existing) return INSTALL_EXISTING_NODES;
-        if (!current.name[0] || current.is_partition) return INSTALL_CHANGED;
-    } else {
-        load_device(&current, before->name, &(inventory_read_t){0});
-    }
-    layout_t plan;
-    run->result.detail = plan_layout(&current, &plan);
-    if (run->result.detail) return INSTALL_UNSAFE;
-    if (current.size != before->size || current.sector != before->sector ||
-        strcmp(current.table, before->table) || strcmp(current.model, before->model))
-        return INSTALL_CHANGED;
-    return INSTALL_OK;
+    load_device(&current, before->name, &(inventory_read_t){0});
+    return revalidate_disk(&run->result, before, &current);
 }
 
 static install_error_t write_reserved(run_t *run, int fd, const char *name, prepared_t *prepared,
@@ -636,6 +660,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         error = prepare_in_memory(r, &prepared, mode != INSTALL_WRITE_GPT && mode != INSTALL_PLAN,
                                   *manifest, *boot, &full);
     }
+    if (!error && (deploy || preflight)) error = revalidate_inventory(r, d, &prepared);
     if (!error && fd >= 0) error = write_reserved(run, fd, d->name, &prepared, &full, deploy, *boot != NULL);
     release_full(&full);
     if (fd >= 0) {
