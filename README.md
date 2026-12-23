@@ -435,9 +435,13 @@ Na obu dyskach `--inspect` z tego samego ISO ma potwierdzić znacznik i `fstab`.
 
 `make check-installer-uefi` (profil narzędzi `uefi`) wykonuje tę instalację z ISO CLI na tymczasowym obrazie sparse, sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Drugi start zmienia dysk z `sda` na `sdb` i sprawdza trwałość danych. Logi konsoli i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
-`make check-installer-interruption` (profil narzędzi `uefi`) buduje osobne ISO CLI w `build/cli-interruption/`. Tylko testowy instalator po udanej weryfikacji systemu i odmontowaniu Ext2 wypisuje `SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT` i zatrzymuje się przed zapisem znacznika. Test czeka na ten komunikat do 300 s, po czym kończy QEMU przez `SIGKILL` bez `poweroff`.
+`make check-installer-interruption` (Python 3.11+, profil `uefi`) buduje osobne ISO CLI w `build/cli-interruption/`. Każdy wariant używa nowego obrazu sparse i własnych zmiennych OVMF. Tylko testowy instalator obsługuje `SZPONTINSTALL_STOP`: po osiągnięciu wybranego punktu wypisuje linię `SZPONTINSTALL_TEST: <punkt>` i czeka. Host odczytuje konsolę przez `select` (limit 300 s) i po odebraniu pełnej linii zabija QEMU przez `SIGKILL`. To nagłe zakończenie maszyny, **nie symulacja utraty niezapisanych danych z pamięci podręcznej kontrolera**.
 
-Po zakończeniu procesu test sprawdza na tymczasowym obrazie sparse obie kopie GPT, ESP, Ext2 (`e2fsck -fn`), pliki systemowe, `/etc/fstab` i brak `/etc/szpontinstall.commit`. Następnie ponownie uruchamia ISO z tym samym dyskiem. Przy zgodnym `fstab` i braku znacznika diagnoza ma wskazywać, że przerwanie instalacji jest możliwe, ale nie zostało dowiedzione.
+- `copy` — `COPY_HALF_DONE` po połowie wpisów manifestu. Test potwierdza nieczysty stan Ext2. Bez naprawy obrazu PID 1 ma zgłosić odmowę montowania do zapisu (`Read-only file system`).
+- `before-commit` — `VERIFIED_UNMOUNTED_BEFORE_COMMIT` po weryfikacji i odmontowaniu Ext2. Host sprawdza obie kopie GPT, ESP, Ext2 (`e2fsck -fn`), pliki systemowe, `/etc/fstab` i brak `/etc/szpontinstall.commit`. Ponowna inspekcja z ISO ma wskazać możliwe, ale niedowiedzione przerwanie instalacji. PID 1 ma wskazać brak lub niepoprawność znacznika dla właściwego PARTUUID.
+- `control` — bez zatrzymania. Po zatwierdzeniu, `poweroff` i kontroli obrazu PID 1 ma uruchomić `/bin/init` z `/dev/sdb2`, a `/` ma być zamontowany jako Ext2 `rw`.
+
+Każdy obraz startuje przez OVMF bez ISO (40 s na powłokę). Po obu przerwaniach test wymaga rescue na ramfs, braku startu dyskowego init i montowań Ext2 oraz działającego `uname -s`. Po instalacji i po rozruchu porównuje SHA-256 sąsiedniego dysku, który zmienia pozycję z `sdb` na `sda`.
 
 Dla instalacji zatwierdzonej, przerwanej i każdej z trzech uszkodzonych kopii test dwukrotnie wykonuje `/usr/bin/szpontinstall --inspect --disk /dev/sda` w jednej sesji ISO. Za każdym razem wymaga kodu 0 i dokładnie jednej oczekiwanej diagnozy. Po każdej inspekcji sprawdza brak montowań Ext2 i katalogu `/install`, a po wyłączeniu gościa porównuje SHA-256 całego obrazu z wartością sprzed sesji.
 
@@ -460,7 +464,7 @@ Required files match the current ISO manifest.
 
 Komunikat o błędzie zawartości, pominięciu porównania lub zatwierdzeniu instalacji oznacza błąd testu. Po każdym `--verify` test sprawdza brak montowań Ext2 i katalogu `/install`. Jedno porównanie SHA-256 całego dysku obejmuje obie inspekcje, weryfikacje i odmowy. Scenariusz można odtworzyć przez `make check-installer-interruption` lub w ramach `make check-installer-m3`.
 
-Na koniec OVMF uruchamia przerwaną instalację bez ISO przez domyślny wpis Limine. PID 1 ma wskazać właściwy PARTUUID i przejść do rescue na ramfs bez przełączenia root. W `build/cli-interruption/` pozostają osobne pliki `.log` i `.json` dla przerwania (`partitions-installer-interruption`), diagnostyki (`partitions-installer-inspect-interrupted`) i rescue (`uefi-4cpu-installer-interruption`).
+W `build/cli-interruption/` pozostają osobne pliki `.log` i `.json` dla instalacji (`partitions-installer-interruption-<wariant>`), diagnostyki (`partitions-installer-inspect-interrupted`) i rozruchu (`uefi-4cpu-installer-interruption-<wariant>`).
 
 `make check-installer-commit-rescue` (profil `uefi`, GNU `cp` i `dd`) wykonuje jedną instalację z ISO CLI. Uruchamia domyślny wpis Limine bez ISO najpierw na poprawnej kopii, a potem na pięciu niezależnych kopiach z usuniętym znacznikiem, UID 1000, GID 1000, trybem `0600` lub zmienioną cyfrą PARTUUID. Przed każdym startem negatywnym test odczytuje zmianę wykonaną przez `debugfs` i sprawdza Ext2 przez `e2fsck -fn`. Każdy start ma własne zmienne OVMF i limit 40 s na powłokę. Obrazy tymczasowe są usuwane po teście.
 

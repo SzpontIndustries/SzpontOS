@@ -28,7 +28,8 @@ VERIFY = "/usr/bin/szpontinstall --verify --disk /dev/sda"
 INIT = "/bin/init"
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
-CHECKPOINT = "SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT"
+COPY_STOP = "COPY_HALF_DONE"
+COMMIT_STOP = "VERIFIED_UNMOUNTED_BEFORE_COMMIT"
 PREFIX = b"SZPONTINSTALL 1\nPARTUUID="
 SIZE = 8706 * MIB
 CLUSTER = 4096
@@ -355,19 +356,61 @@ def verify_content(iso, image, parts):
         verify_from_iso(iso, candidate, changed=True)
 
 
-def interruption(iso, image, folder, code, template):
+def interruption_case(iso, folder, code, template, name, stop):
+    phase = f"installer-interruption-{name}"
+    print(f"RUN {phase}", flush=True)
+    image = folder / "target.img"
     blank(image)
-    with Guest(iso, "installer-interruption", [image], 512) as guest:
-        output = guest.interrupt_at(INSTALL, CHECKPOINT, timeout=300)
-        check_stages(output, (*SYSTEM_STAGES, CHECKPOINT))
-        require(not any(stage in output for stage in COMMIT_STAGES), output)
-    parts = inspect(iso.parent, image, folder, committed=False)
-    inspect_from_iso(iso, image, state="interrupted")
+    neighbor = adjacent_disk(folder)
+    untouched = fingerprint(neighbor)
+    with Guest(iso, phase, [image, neighbor], 512) as guest:
+        if stop:
+            guest.command(f"export SZPONTINSTALL_STOP={stop}")
+            checkpoint = f"SZPONTINSTALL_TEST: {stop}"
+            output = guest.interrupt_at(INSTALL, checkpoint, timeout=300)
+            stages = SYSTEM_STAGES[:-1] if stop == COPY_STOP else SYSTEM_STAGES
+            check_stages(output, (*stages, checkpoint))
+            require(not any(stage in output for stage in COMMIT_STAGES), output)
+            if stop == COPY_STOP:
+                copied = re.findall(r"Copied: (\d+)/(\d+) entries", output)
+                require(copied and 0 < int(copied[-1][0]) < int(copied[-1][1]), output)
+                require(not re.search(r"Verifying \d+ bytes|Verified:", output), output)
+        else:
+            check_stages(guest.command(INSTALL, timeout=300), STAGES)
+            guest.poweroff()
+    require(fingerprint(neighbor) == untouched, f"{phase}: installation changed adjacent disk")
+
+    if stop == COPY_STOP:
+        # A writable mount persists the dirty flag. Never repair this image before boot.
+        root = partitions(image)[1]
+        guid = root["partuuid"]
+        with image.open("rb") as disk:
+            disk.seek(root["start"] * 512 + 1024 + 56)
+            require(disk.read(4) == b"\x53\xef\0\0", "expected dirty Ext2 during copy")
+    else:
+        guid = inspect(iso.parent, image, folder, committed=stop is None)[1]["partuuid"]
+        if stop == COMMIT_STOP:
+            inspect_from_iso(iso, image, state="interrupted")
+
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
-    with UefiGuest(iso.parent, image, variables, code, 4, "installer-interruption") as guest:
-        check_rescue(guest, f"[BOOT] Missing or invalid {MARKER} for PARTUUID={parts[1]['partuuid']}; using rescue")
-    print("PASS interrupted installation before commit and UEFI rescue without ISO", flush=True)
+    with UefiGuest(iso.parent, image, variables, code, 4, phase, spare=neighbor) as guest:
+        if stop == COPY_STOP:
+            check_rescue(guest, f"[BOOT] Cannot mount /dev/sdb2 on /newroot for PARTUUID={guid} "
+                                "(Read-only file system); using rescue")
+        elif stop == COMMIT_STOP:
+            check_rescue(guest, f"[BOOT] Missing or invalid {MARKER} for PARTUUID={guid}; using rescue")
+        else:
+            check_disk_boot(guest, guid, "/dev/sdb2")
+    require(fingerprint(neighbor) == untouched, f"{phase}: UEFI boot changed adjacent disk")
+    print(f"PASS {phase} without ISO", flush=True)
+
+
+def interruption(iso, folder, code, template):
+    print("QEMU SIGKILL models abrupt VM termination, not controller write-cache loss", flush=True)
+    for name, stop in (("copy", COPY_STOP), ("before-commit", COMMIT_STOP), ("control", None)):
+        with tempfile.TemporaryDirectory(prefix=f"{name}-", dir=folder) as tmp:
+            interruption_case(iso, Path(tmp), code, template, name, stop)
 
 
 def rescue_variants(iso, image, folder, parts, code, template, *, name):
@@ -537,12 +580,17 @@ def preflight(iso, image):
     print("PASS preflight: unchanged images and same-session --install", flush=True)
 
 
-def failures(iso, folder):
+def adjacent_disk(folder):
     neighbor = folder / "neighbor.img"
     blank(neighbor, 32 * MIB)
     with neighbor.open("r+b") as disk:
         disk.seek(MIB)
         disk.write(b"adjacent AHCI disk")
+    return neighbor
+
+
+def failures(iso, folder):
+    neighbor = adjacent_disk(folder)
     untouched = fingerprint(neighbor)
     incomplete = "installation incomplete; disk may have been modified"
     cases = (
@@ -653,7 +701,7 @@ def qualify_m3(iso, test_iso):
         failures(iso, Path(tmp))
     with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
             prefix="installer-interruption-", dir=test_iso.parent) as tmp:
-        interruption(test_iso, Path(tmp) / "interrupted.img", Path(tmp), *firmware)
+        interruption(test_iso, Path(tmp), *firmware)
     print(f"PASS M3: {', '.join(passed)}", flush=True)
 
 
@@ -672,7 +720,7 @@ def main():
     scenario.add_argument("--library-rescue", dest="rescue", action="store_const", const="library",
                           help="boot valid and rejected installed library links")
     scenario.add_argument("--duplicate-root-rescue", action="store_true", help="boot with unique and duplicate root PARTUUIDs")
-    scenario.add_argument("--interruption", action="store_true", help="kill QEMU after verification, before commit")
+    scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
     args = parser.parse_args()
     if args.m3:
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
@@ -689,7 +737,7 @@ def main():
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:
-            return interruption(iso, image, folder, *firmware)
+            return interruption(iso, folder, *firmware)
         install(iso, image)
         parts = inspect(iso.parent, image, folder)
         if args.verify_content:

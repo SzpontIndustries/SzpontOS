@@ -282,6 +282,16 @@ done:
     return rc;
 }
 
+#ifdef SZPONTINSTALL_TEST_INTERRUPTION
+static void interruption_point(const char *point) {
+    const char *selected = getenv("SZPONTINSTALL_STOP");
+    if (!selected || strcmp(selected, point)) return;
+    printf("SZPONTINSTALL_TEST: %s\n", point);
+    fflush(stdout);
+    for (;;) pause();
+}
+#endif
+
 static int populate(const install_manifest_t *m, const char *source, const char *root, bool verify,
                     deploy_progress_t progress, void *context) {
     char path[256], src[256];
@@ -300,6 +310,9 @@ static int populate(const install_manifest_t *m, const char *source, const char 
         }
         if (progress && ((i + 1) % 100 == 0 || i + 1 == m->count))
             progress(context, verify ? VERIFY_SYSTEM : COPY_SYSTEM, 0, i + 1, m->count);
+#ifdef SZPONTINSTALL_TEST_INTERRUPTION
+        if (!verify && i + 1 == m->count / 2) interruption_point("COPY_HALF_DONE");
+#endif
     }
     /* Keep directories private until all descendants have been created. */
     if (!verify) for (unsigned i = m->count; i; i--) {
@@ -474,12 +487,8 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
         if (umount(TARGET)) return io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
         *target = TARGET_PRIVATE;
         if (rc) break;
-#ifdef SZPONTINSTALL_TEST_BEFORE_COMMIT
-        if (commit && phase == VERIFY_SYSTEM) {
-            puts("SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT");
-            fflush(stdout);
-            for (;;) pause();
-        }
+#ifdef SZPONTINSTALL_TEST_INTERRUPTION
+        if (commit && phase == VERIFY_SYSTEM) interruption_point("VERIFIED_UNMOUNTED_BEFORE_COMMIT");
 #endif
     }
     return rc;
