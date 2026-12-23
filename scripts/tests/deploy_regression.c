@@ -6,6 +6,7 @@
 #include <linux/szpont_block.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/mount.h>
@@ -20,11 +21,15 @@ static ino_t partition, marker_inode, fstab_inode;
 static int inspecting, forbid_payload;
 static const char *esp_image;
 static unsigned inventories;
+/* GUI workers fork. Read these counters only after receiving the final frame
+ * (which reaps the worker), before starting another one. */
+static struct gui_activity { unsigned scans, write_opens, mounts; } *activity;
 
 int test_scandir(const char *path, struct dirent ***entries, int (*filter)(const struct dirent *),
                  int (*compare)(const struct dirent **, const struct dirent **)) {
     assert(!strcmp(path, "block"));
     inventories++;
+    if (activity) activity->scans++;
     return scandir(path, entries, filter, compare);
 }
 
@@ -140,6 +145,7 @@ static void corrupt(const char *path, off_t offset) {
 }
 
 static int mock_mount(const char *device, unsigned flags) {
+    if (activity) activity->mounts++;
     if (inspecting) {
         assert(flags == MS_RDONLY && mounts == unmounts && !strcmp(device, esp_image ? "/dev/root" : "/dev/sda2"));
         if (fault == MOUNT_ERROR) { errno = EIO; return -1; }
@@ -215,6 +221,7 @@ static int mock_sync(int fd) {
 #undef fsync
 #undef mkdir
 #include "userland/szpontinstall/install_preview.h"
+#include "userland/szpontinstall/install_gui_controller.h"
 
 int installer_main(int argc, char **argv);
 static uid_t effective_uid;
@@ -254,6 +261,10 @@ int test_ioctl(int fd, unsigned long request, ...) {
 int test_open(const char *path, int flags, ...) {
     if (!strcmp(path, "/dev/sda")) {
         ++target_opens;
+        if (activity) {
+            if ((flags & O_ACCMODE) != O_RDONLY) activity->write_opens++;
+            return open("target.img", flags);
+        }
         if (late_node) {
             assert(flags == O_RDWR && target_opens == 1);
             image_fd = open("target.img", flags);
@@ -853,7 +864,68 @@ static int verify_all(int argc, char **argv) {
     return rc;
 }
 
+static install_gui_update_t gui_result(install_gui_controller_t *controller, unsigned scans) {
+    install_gui_update_t update;
+    assert(controller && install_gui_fd(controller) >= 0);
+    while (!install_gui_receive(controller, &update) || !update.final) {}
+    assert(install_gui_fd(controller) == -1 && activity->scans > scans);
+    assert(!activity->write_opens && !activity->mounts);
+    assert(!strcmp(update.outcome, "Disk unchanged. Cleanup: OK."));
+    return update;
+}
+
+static install_gui_controller_t *gui_preflight(install_view_t *view) {
+    view->selected = install_disk_at(view, 0);
+    assert(view->selected && !strcmp(view->selected->name, "sda"));
+    unsigned scans = activity->scans;
+    install_gui_controller_t *controller = install_gui_preflight(view, PROFILE_CLI, -1, NULL);
+    install_gui_update_t update = gui_result(controller, scans);
+    assert(update.success && strstr(update.message, "Preflight passed"));
+    return controller;
+}
+
+static void gui_inventory_change(bool remove_disk) {
+    unsigned before = open_descriptors();
+    activity = mmap(NULL, sizeof(*activity), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(activity != MAP_FAILED);
+    install_view_t view = {0};
+    install_refresh(&view, NULL);
+    assert(view.count == 2);
+    install_gui_controller_t *controller = gui_preflight(&view);
+    if (remove_disk) {
+        assert(!rename("block/sdc", "removed-sdc"));
+    } else {
+        int fd = open("block/sda/model", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        assert(fd >= 0 && dprintf(fd, "Replacement SSD\n") > 0 && !close(fd));
+    }
+
+    unsigned scans = activity->scans;
+    assert(install_gui_install(controller, "/dev/sda", NULL));
+    install_gui_update_t update = gui_result(controller, scans);
+    assert(!update.success && update.safe_to_reselect && update.stage == STAGE_PLAN);
+    char expected[128];
+    snprintf(expected, sizeof(expected), "Failed at %s (%d): disk inventory changed",
+             install_stage_name(STAGE_PLAN), INSTALL_CHANGED);
+    assert(!strcmp(update.message, expected));
+    assert(!install_gui_install(controller, "/dev/sda", NULL));
+    assert(!install_gui_finish(controller));
+
+    install_refresh(&view, NULL);
+    assert(view.count == (remove_disk ? 1 : 2));
+    controller = gui_preflight(&view);
+    if (!remove_disk) assert(!strcmp(view.selected->model, "Replacement SSD"));
+    assert(!install_gui_finish(controller));
+    free(view.devices);
+    assert(!munmap(activity, sizeof(*activity)));
+    activity = NULL;
+    assert(open_descriptors() == before);
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && (!strcmp(argv[1], "gui-model") || !strcmp(argv[1], "gui-count"))) {
+        gui_inventory_change(!strcmp(argv[1], "gui-count"));
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "preview-check")) {
         install_view_t view = {0};
         install_refresh(&view, NULL);

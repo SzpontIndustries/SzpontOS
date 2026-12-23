@@ -484,6 +484,19 @@ def deployment_host(folder, binary):
         target.truncate(8706 * MIB)
     before = sparse_digest(image)
 
+    for case in ('gui-model', 'gui-count'):
+        subprocess.run([binary, case], cwd=work, check=True, timeout=10)
+        require(sparse_digest(image) == before and not os.path.lexists(mountpoint), case)
+        log = work / 'gui.log'
+        text = log.read_text()
+        require(text.count('/dev/sda Preflight passed') == 2 and
+                'disk inventory changed Disk unchanged. Cleanup: OK.' in text, text)
+        log.unlink()
+        if case == 'gui-model':
+            (disk / 'model').unlink()
+        else:
+            (work / 'removed-sdc').rename(neighbor)
+
     def late_refusal(path, value, reason):
         original_value = path.read_bytes()
         reason += f': /dev/{path.parent.name}'
@@ -877,9 +890,10 @@ def compile_installer_host(folder):
     binary = folder / 'deploy-host/deploy-regression'
     binary.parent.mkdir(exist_ok=True)
     sources = [root / f'userland/szpontinstall/install_{name}.c'
-               for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'interactive', 'progress', 'preview')]
-    subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', *cli, *sources,
-                         '-o', binary], check=True)
+               for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'interactive', 'progress', 'preview',
+                            'gui_controller')]
+    subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', '-DINSTALL_GUI_LOG="gui.log"',
+                         root / 'scripts/tests/deploy_regression.c', *cli, *sources, '-o', binary], check=True)
     return binary
 
 
