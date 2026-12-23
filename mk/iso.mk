@@ -99,8 +99,7 @@ $(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAM
 	@if [ -d artwork ]; then cp -r artwork/* $(ROOTFS_DIR)/usr/share/artwork/ 2>/dev/null || true; fi
 	@if [ -f artwork/szpont-detected.jpg ]; then cp artwork/szpont-detected.jpg $(ROOTFS_DIR)/usr/share/artwork/szpont-detected.png 2>/dev/null || true; fi
 	@rm -f $(ROOTFS_DIR)/lib/*.a $(ROOTFS_DIR)/usr/lib/*.a
-	@./scripts/verify_rootfs.py $(ROOTFS_DIR) $(notdir $(USER_TEST_PROGS))
-	@$(PACK_INITRAMFS)
+	@$(PACK_INITRAMFS) --tests $(notdir $(USER_TEST_PROGS))
 endif
 
 initramfs: $(BUILD_DIR)/initramfs.tar

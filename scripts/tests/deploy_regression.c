@@ -343,8 +343,10 @@ static void capacity_tests(void) {
     m->count = 1;
     m->entries[0].kind = 'f';
     const struct { uint32_t size; uint64_t blocks; } cases[] = {
-        {0, 1}, {1, 2}, {12 * 4096, 13}, {12 * 4096 + 1, 17},
-        {UINT32_MAX, 1 + 1048576 + 3 + 1024}
+        {0, 1}, {1, 2}, {12 * 4096, 13}, {12 * 4096 + 1, 15},
+        {(12 + 1024) * 4096, 1 + 12 + 1024 + 1},
+        {(12 + 1024) * 4096 + 1, 1 + 12 + 1024 + 1 + 3},
+        {UINT32_MAX, 1 + 1048576 + 2 + 1023}
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         m->entries[0].size = cases[i].size;
@@ -357,6 +359,14 @@ static void capacity_tests(void) {
         assert(!install_capacity_ok(install, install.blocks - 1, install.inodes));
         assert(!install_capacity_ok(install, install.blocks, install.inodes - 1));
     }
+    install_requirements_t need;
+    m->entries[0] = (entry_t){.kind = 'd'};
+    assert(install_requirements(m, false, &need) && need.blocks == 4);
+    m->entries[0].kind = 'l';
+    memset(m->entries[0].link, 'x', 59);
+    assert(install_requirements(m, false, &need) && need.blocks == 3);
+    m->entries[0].link[59] = 'x';
+    assert(install_requirements(m, false, &need) && need.blocks == 4);
     free(m);
 }
 
@@ -463,6 +473,11 @@ static void commit_metadata_tests(const install_root_t *root) {
 
 static void check_progress(void *context, enum deploy_phase phase, uint64_t bytes, unsigned done, unsigned total) {
     unsigned *started = context;
+    if (phase == SYNC_SYSTEM || phase == SYNC_COMMIT) {
+        assert(!bytes && !done && !total && mounts == unmounts + 1);
+        assert(*started == (phase == SYNC_SYSTEM ? 1U : 3U));
+        return;
+    }
     if (!done) {
         assert((unsigned)phase == *started && mounts == *started && mounts == unmounts);
         assert(bytes && total);

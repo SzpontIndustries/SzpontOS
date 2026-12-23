@@ -845,7 +845,8 @@ def compile_installer_host(folder):
                              '-o', cli[1]], check=True)
     binary = folder / 'deploy-host/deploy-regression'
     binary.parent.mkdir(exist_ok=True)
-    sources = [root / f'userland/szpontinstall/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
+    sources = [root / f'userland/szpontinstall/install_{name}.c'
+               for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'interactive')]
     subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', *cli, *sources,
                          '-o', binary], check=True)
     return binary
@@ -874,7 +875,10 @@ def compile_host(folder):
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g',
                    '-Dpread=test_pread', '-Dpwrite=test_pwrite', '-Dfsync=test_fsync',
                    '-Dfstat=test_fstat', '-Dioctl=test_ioctl', '-idirafter', root / 'kernel/include/uapi',
-                   '-c', root / 'userland/szpontinstall/install_io.c', '-o', io], check=True)
+                    '-c', root / 'userland/szpontinstall/install_io.c', '-o', io], check=True)
+    interactive = folder / 'install_interactive.o'
+    subprocess.run(cc + ['-D_DEFAULT_SOURCE', '-c', root / 'userland/szpontinstall/install_interactive.c',
+                         '-o', interactive], check=True)
     gc = "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
     host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
@@ -886,6 +890,7 @@ def compile_host(folder):
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/szpontinstall/install_gpt.c', root / 'userland/szpontinstall/install_gpt_io.c',
                    fat, ext, *cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/szpontinstall/install_boot.c',
+                   interactive,
                    io, "-pthread", "-o", str(binary)], check=True)
     for sector in (512, 4096):
         install_host(folder / 'deploy-host', binary, sector)

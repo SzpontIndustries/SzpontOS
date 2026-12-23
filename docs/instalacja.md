@@ -2,8 +2,13 @@
 
 ## Instalacja z ISO
 
-Na hoście wykonaj `make iso-cli`. Uruchom gościa z `build/cli/szpontos.iso`
-i podłączonym pustym dyskiem o pojemności co najmniej 8706 MiB. Jeśli chcesz
+Profil CLI zbudujesz poleceniem `make iso-cli`; uruchom gościa z
+`build/cli/szpontos.iso`. Pełny system desktopowy wraz z bibliotekami, Xorg,
+Mesa, SzpontUI, ekranem logowania, aplikacjami i profilami użytkownika zawiera
+domyślne `make iso` (obraz `build/szpontos.iso`). Instalator w obu obrazach
+korzysta z tego samego manifestu i silnika `szpontinstall`.
+
+Podłącz pusty dysk o pojemności co najmniej 8706 MiB. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 

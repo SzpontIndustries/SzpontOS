@@ -22,7 +22,7 @@
 #ifndef LIVE_ROOT
 #define LIVE_ROOT ""
 #endif
-#define MANIFEST "/etc/szpontinstall.manifest"
+#define MANIFEST "etc/szpontinstall.manifest"
 #define FSTAB INSTALL_FSTAB_PATH
 
 /* Little-endian USTAR metadata from scripts/make_initramfs.py. */
@@ -76,6 +76,7 @@ static const entry_t *lookup(const install_manifest_t *m, unsigned end, const ch
 }
 
 static const char *const runtime[] = {"dev", "proc", "sys", "tmp", "run", "rescue", "mnt", "var/run"};
+static const char *const volatile_prefix[] = {"var/lib/xkb/", "var/log/"};
 
 /* Strict ordering and an earlier directory record for every parent ensure
  * no destination ever traverses a manifest link. Never reuse existing nodes. */
@@ -85,13 +86,15 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
         e->path[0] == '/' || strlen(e->path) + sizeof(TARGET "/") > 256 ||
         (i && strcmp(e[-1].path, e->path) >= 0)) return false;
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;
-    if (!strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH)) return false;
+    if (!strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH) || !strcmp(e->path, MANIFEST)) return false;
     if ((e->kind == 'l') != !!e->link[0] || (e->kind != 'f' && (e->size || e->crc))) return false;
     for (unsigned j = 0; j < sizeof(runtime) / sizeof(*runtime); j++) {
         size_t n = strlen(runtime[j]);
         if (!strncmp(e->path, runtime[j], n) && (e->path[n] == '/' || (!e->path[n] && e->kind != 'd')))
             return false;
     }
+    for (unsigned j = 0; j < sizeof(volatile_prefix) / sizeof(*volatile_prefix); j++)
+        if (!strncmp(e->path, volatile_prefix[j], strlen(volatile_prefix[j]))) return false;
     char parent[256];
     strcpy(parent, e->path);
     char *leaf = strrchr(parent, '/');
@@ -233,7 +236,7 @@ invalid:
 }
 
 install_manifest_t *install_manifest_load(void) {
-    return load(LIVE_ROOT MANIFEST, LIVE_ROOT);
+    return load(LIVE_ROOT "/" MANIFEST, LIVE_ROOT);
 }
 
 bool install_requirements(const install_manifest_t *m, bool commit, install_requirements_t *out) {
@@ -242,11 +245,17 @@ bool install_requirements(const install_manifest_t *m, bool commit, install_requ
     uint64_t generated = commit ? 2 : 1;
     install_requirements_t need = {2 * generated, generated + m->count};
     for (unsigned i = 0; i < m->count; i++) {
-        /* Widen the 32-bit size before rounding. Allow one directory block
-         * per entry and indirect addressing beyond the 12 direct pointers. */
-        uint64_t size = m->entries[i].size;
+        const entry_t *e = &m->entries[i];
+        /* One block per name in its parent is a conservative upper bound.
+         * Also allow a new directory's own block or an out-of-line symlink. */
+        uint64_t size = e->kind == 'd' || (e->kind == 'l' && strlen(e->link) >= 60)
+                        ? INSTALL_EXT2_BLOCK : e->size;
         uint64_t data = (size + INSTALL_EXT2_BLOCK - 1) / INSTALL_EXT2_BLOCK;
-        uint64_t cost = 1 + data + (data > 12 ? 3 + data / 1024 : 0);
+        const uint64_t pointers = INSTALL_EXT2_BLOCK / sizeof(uint32_t);
+        uint64_t cost = 1 + data;
+        if (data > 12) cost++;
+        if (data > 12 + pointers)
+            cost += 1 + (data - 12 - pointers + pointers - 1) / pointers;
         if (__builtin_add_overflow(need.blocks, cost, &need.blocks)) return false;
     }
     *out = need;

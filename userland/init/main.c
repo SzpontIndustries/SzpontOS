@@ -128,7 +128,7 @@ static bool read_boot_cmdline(char line[BOOT_CMDLINE_LIMIT + 2]) {
 
 /* The same PID 1 runs from initramfs and then execs the installed init. All
  * probing happens before services or sessions can retain the old namespace. */
-static void boot_system_root(void) {
+static void boot_system_root(char *argv[]) {
     char line[BOOT_CMDLINE_LIMIT + 2];
     struct boot_options options;
     if (!read_boot_cmdline(line)) {
@@ -213,9 +213,8 @@ static void boot_system_root(void) {
         return;
     }
     printf("[BOOT] Starting /bin/init from %s as PID 1\n", device);
-    char *args[] = {"/bin/init", NULL};
     char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color", NULL};
-    execve(args[0], args, env);
+    execve("/bin/init", argv, env);
     fprintf(stderr, "[BOOT] Disk init failed: %s; restoring rescue\n", strerror(errno));
     /* /rescue/newroot is the original mount directory in the initramfs. */
     if (!move_boot_mounts("/rescue", false) && !pivot_root("/rescue", "/rescue/newroot")) {
@@ -1023,7 +1022,7 @@ int main(int argc, char *argv[]) {
         return run_client(argc, argv);
     }
 
-    boot_system_root();
+    boot_system_root(argv);
 
     printf("\n" COLOR_CYAN "========================================================" COLOR_RESET "\n");
     printf("  " COLOR_GREEN "[INIT]" COLOR_RESET " " COLOR_WHITE "SzpontOS System Init Process (PID 1) Started" COLOR_RESET "\n");
@@ -1056,6 +1055,8 @@ int main(int argc, char *argv[]) {
 
     /* Determine initial state & configuration */
     init_state_t state = STATE_RUNCOM;
+    /* Probe the active root after the pivot/exec: the ESP contains only the
+     * rescue environment, while the installed root owns the session policy. */
     g_boot_desktop = is_desktop_configured();
 
     for (int i = 1; i < argc; i++) {

@@ -67,8 +67,12 @@ def installer_payload(root, kernel, efi):
 
 
 RUNTIME_DIRS = (b'dev', b'proc', b'sys', b'tmp', b'run', b'rescue', b'mnt', b'var/run')
-RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS)
+# Xorg overwrites and unlinks its compiled keymap during live startup. Logs
+# likewise belong to the running system; only the directories are installable.
+VOLATILE_PREFIXES = (b'var/lib/xkb/', b'var/log/')
+RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS) + VOLATILE_PREFIXES
 GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit')
+MANIFEST = 'etc/szpontinstall.manifest'
 
 
 def validate_library(entries, library):
@@ -129,7 +133,7 @@ def validate_deployment(members):
         parent = path.rpartition(b'/')[0]
         if parent and (parent not in entries or not entries[parent].isdir()):
             raise ValueError(f'missing or invalid install parent: {item.name}')
-        if path in GENERATED_FILES or path.startswith(RUNTIME_PREFIXES):
+        if path in GENERATED_FILES or path == MANIFEST.encode() or path.startswith(RUNTIME_PREFIXES):
             raise ValueError(f'reserved install path: {item.name}')
         if item.issym() or item.islnk():
             link = os.fsencode(item.linkname)
@@ -280,34 +284,39 @@ def optimize_rootfs(source_dir):
 
 def create_initramfs(source_dir, output_file, *, kernel, efi, cli=False, test_names=()):
     print(f"[*] Generowanie archiwum Initramfs: {output_file} z katalogu: {source_dir}")
-    if os.path.lexists(Path(source_dir) / INSTALLER_DIR):
-        raise RuntimeError(f'Reserved installer path in rootfs: /{INSTALLER_DIR}')
+    for path in (INSTALLER_DIR, MANIFEST):
+        if os.path.lexists(Path(source_dir) / path):
+            raise RuntimeError(f'Reserved installer path in rootfs: /{path}')
 
-    # 0. Weryfikacja integralności rootfs przed rozpoczęciem
+    # Check the exact tree we will archive, including optimized library links.
+    optimize_rootfs(source_dir)
     if verify_rootfs(source_dir, test_names, cli=cli) != 0:
         print("[!] BŁĄD: Walidacja integralności rootfs nie powiodła się! Przerywanie.")
         sys.exit(1)
 
-    # Optymalizacja zawartości przed pakowaniem
-    optimize_rootfs(source_dir)
     payload = installer_payload(Path(source_dir), kernel, efi)
+
+    def live_entry(item):
+        if os.fsencode(item.name).startswith(VOLATILE_PREFIXES):
+            return None
+        return fix_ownership(item)
 
     with tarfile.open(output_file, "w", format=tarfile.USTAR_FORMAT) as tar:
         for root, dirs, files in os.walk(source_dir):
             for d in dirs:
                 full_path = os.path.join(root, d)
                 arcname = os.path.relpath(full_path, source_dir)
-                tar.add(full_path, arcname=arcname, recursive=False, filter=fix_ownership)
+                tar.add(full_path, arcname=arcname, recursive=False, filter=live_entry)
             for f in files:
                 full_path = os.path.join(root, f)
                 arcname = os.path.relpath(full_path, source_dir)
-                tar.add(full_path, arcname=arcname, recursive=False, filter=fix_ownership)
+                tar.add(full_path, arcname=arcname, recursive=False, filter=live_entry)
                 if arcname.startswith("bin/") or arcname.startswith("lib/") or arcname.endswith(".so"):
                     print(f"  + {arcname}")
 
         add_boot_dirs(tar)
         data = deployment_manifest(source_dir, tar.getmembers())
-        manifest = tarfile.TarInfo('etc/szpontinstall.manifest')
+        manifest = tarfile.TarInfo(MANIFEST)
         manifest.size = len(data)
         manifest.mode = 0o444
         tar.addfile(manifest, io.BytesIO(data))
@@ -330,10 +339,12 @@ if __name__ == "__main__":
     parser.add_argument('output')
     parser.add_argument('--kernel', type=Path, required=True)
     parser.add_argument('--efi', type=Path, required=True)
-    parser.add_argument('--cli', nargs='*', metavar='TEST')
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument('--cli', nargs='*', metavar='TEST')
+    profile.add_argument('--tests', nargs='*', metavar='TEST')
     args = parser.parse_args()
     try:
         create_initramfs(args.source, args.output, kernel=args.kernel, efi=args.efi,
-                         cli=args.cli is not None, test_names=args.cli or ())
+                          cli=args.cli is not None, test_names=args.cli or args.tests or ())
     except (OSError, RuntimeError, ValueError) as error:
         parser.exit(1, f'initramfs: {error}\n')

@@ -85,7 +85,8 @@ def invalid_manifests():
         yield None, [(name + '/session', 'd')]
     for name in (MAX_PATH + 'z', MAX_COMPONENT + 'z', '', '/abs', '.', '..', 'etc/',
                  'etc//bad', 'etc/./bad', 'etc/../bad', 'etc', 'absent/child',
-                 'bin/sh/child', 'lib/libpthread.so/child', 'etc/fstab', 'etc/szpontinstall.commit'):
+                  'bin/sh/child', 'lib/libpthread.so/child', 'etc/fstab', 'etc/szpontinstall.commit',
+                  'etc/szpontinstall.manifest', 'var/lib/xkb/server-0.xkm', 'var/log/Xorg.0.log'):
         yield None, [(name, 'd')]
     for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'etc/rc', 'etc/ttys'):
         yield name, []
@@ -116,6 +117,8 @@ class InstallerPayload(unittest.TestCase):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('live settings\n')
+        for name in layout.REQUIRED_LIBRARIES + layout.REQUIRED_BINARIES:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
 
         # Real DT_NEEDED, resolved through two guest links into /usr/lib.
         cc = ['cc', '-nostdlib', '-shared', '-x', 'c', '/dev/null']
@@ -141,6 +144,8 @@ class InstallerPayload(unittest.TestCase):
         return struct.iter_unpack(fmt, data[16:])
 
     def test_live_profiles(self):
+        for name in ('var/lib/xkb/server-0.xkm', 'var/log/Xorg.0.log'):
+            (self.root / name).write_bytes(b'stale runtime data')
         for cli in (True, False):
             with self.subTest(cli=cli):
                 self.package(cli)
@@ -154,6 +159,9 @@ class InstallerPayload(unittest.TestCase):
                     self.assertIn(b'usr/bin/szpontinstall', paths)
                     self.assertIn('etc/fstab', live.getnames())
                     self.assertNotIn(b'etc/fstab', paths)
+                    self.assertNotIn(b'etc/szpontinstall.manifest', paths)
+                    self.assertFalse(any(p.startswith((b'var/lib/xkb/', b'var/log/')) for p in paths))
+                    self.assertFalse(any(name.startswith(('var/lib/xkb/', 'var/log/')) for name in live.getnames()))
                     self.assertFalse(any(p.split(b'/')[0] == b'szpontinstall' for p in paths))
                     inventory = live.extractfile('szpontinstall/inventory').read()
                     assets = {}

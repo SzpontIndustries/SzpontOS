@@ -118,6 +118,13 @@ REQUIRED_LIBRARIES = [
     "lib/libm.so",
     "usr/lib/libdrm.so",
     "usr/lib/libgbm.so",
+    "usr/lib/libEGL.so",
+    "usr/lib/libGLESv2.so",
+    "usr/lib/libGL.so",
+    "usr/lib/libgallium-25.0.5.so",
+    "usr/lib/libepoxy.so",
+    "usr/lib/dri/kms_swrast_dri.so",
+    "usr/lib/dri/virtio_gpu_dri.so",
     "usr/lib/libpixman-1.so",
     "usr/lib/libX11.so",
     "usr/lib/libszpontui.so.1",
@@ -139,11 +146,22 @@ REQUIRED_CONFIGS = [
     "etc/rc.conf",
     "etc/sudoers",
     "etc/X11/xorg.conf",
+    "etc/X11/xorg-sw.conf",
     "etc/X11/app-defaults/XTerm",
     "usr/share/X11/app-defaults/XTerm",
 ]
 
 DESKTOP_ASSETS = [
+    "usr/lib/xorg/modules/xlibre-25/drivers/modesetting_drv.so",
+    "usr/lib/xorg/modules/xlibre-25/input/kbd_drv.so",
+    "usr/lib/xorg/modules/xlibre-25/input/mouse_drv.so",
+    "usr/lib/xorg/modules/xlibre-25/libglx.so",
+    "usr/lib/xorg/modules/xlibre-25/libglamoregl.so",
+    "usr/lib/xorg/modules/xlibre-25/libshadow.so",
+    "usr/share/X11/xkb/rules/base",
+    "home/szpont/.profile",
+    "home/szpont/.shrc",
+    "home/szpont/.config/user-dirs.dirs",
     "usr/share/artwork/szpont-dark.png",
     "usr/share/artwork/szpont-light.png",
     "usr/share/szpontui/themes/dark.ini",
@@ -212,7 +230,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
     # 3. Sprawdź biblioteki dzielone
     for l in libraries:
         path = guest_path(l)
-        if not os.path.exists(path):
+        if not path.is_file() or not path.stat().st_size:
             errors.append(f"Brak biblioteki współdzielonej: /{l}")
 
     # 4. Sprawdź pliki konfiguracyjne i zasoby
