@@ -283,7 +283,8 @@ done:
     return rc;
 }
 
-static int populate(const install_manifest_t *m, const char *source, const char *root, bool verify) {
+static int populate(const install_manifest_t *m, const char *source, const char *root, bool verify,
+                    deploy_progress_t progress, void *context) {
     char path[256], src[256];
     for (unsigned i = 0; i < m->count; i++) {
         const entry_t *e = &m->entries[i];
@@ -298,8 +299,8 @@ static int populate(const install_manifest_t *m, const char *source, const char 
             if (snprintf(src, sizeof(src), "%s/%s", source, e->path) >= 256) return fail("path too long", e->path);
             if (stream(e, src, path)) return -1;
         }
-        if ((i + 1) % 100 == 0 || i + 1 == m->count)
-            printf("%s: %u/%u entries\n", verify ? "Verified" : "Copied", i + 1, m->count);
+        if (progress && ((i + 1) % 100 == 0 || i + 1 == m->count))
+            progress(context, verify ? VERIFY_SYSTEM : COPY_SYSTEM, 0, i + 1, m->count);
     }
     /* Keep directories private until all descendants have been created. */
     if (!verify) for (unsigned i = m->count; i; i--) {
@@ -358,10 +359,8 @@ static int commit_pass(const install_root_t *root, bool verify) {
     return write_generated(&marker, path, text);
 }
 
-enum deploy_phase { COPY_SYSTEM, VERIFY_SYSTEM, WRITE_COMMIT, VERIFY_COMMIT };
-
 static int mounted_pass(const install_manifest_t *m, const install_root_t *root, const fstab_t *table,
-                        enum deploy_phase phase, bool commit) {
+                        enum deploy_phase phase, bool commit, deploy_progress_t progress, void *context) {
     bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
     struct statfs fs;
     if (statfs(TARGET, &fs)) return io_failure("statfs", TARGET);
@@ -375,7 +374,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
             if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", TARGET);
             if (!install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
         }
-        if (populate(m, LIVE_ROOT, TARGET, verify)) return -1;
+        if (populate(m, LIVE_ROOT, TARGET, verify, progress, context)) return -1;
         if (deploy_fstab(table, TARGET "/" FSTAB, verify)) return -1;
     }
     if (verify) return 0;
@@ -419,25 +418,23 @@ int install_target_release(install_target_t *target) {
 }
 
 int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,
-                   bool commit, install_target_t *target) {
+                   bool commit, install_target_t *target, deploy_progress_t progress, void *context) {
     if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
     fstab_t table;
     if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
     int rc = -1;
     enum deploy_phase last = commit ? VERIFY_COMMIT : VERIFY_SYSTEM;
     for (enum deploy_phase phase = COPY_SYSTEM; phase <= last; phase++) {
+        if (progress) progress(context, phase, m->bytes + table.entry.size, 0, m->count);
         rc = check_partition(device, root);
         if (rc) break;
         bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
-        if (phase <= VERIFY_SYSTEM)
-            printf("%s %lu bytes on %s...\n", verify ? "Verifying" : "Deploying", (unsigned long)m->bytes + table.entry.size, device);
-        else printf("%s installation commit on %s...\n", verify ? "Verifying" : "Writing", device);
         if (mount(device, TARGET, "ext2", verify ? MS_RDONLY : 0, NULL)) {
             rc = io_failure("mount Ext2", device);
             break;
         }
         *target = TARGET_MOUNTED;
-        rc = mounted_pass(m, root, &table, phase, commit);
+        rc = mounted_pass(m, root, &table, phase, commit, progress, context);
         if (umount(TARGET)) return io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
         *target = TARGET_PRIVATE;
         if (rc) break;

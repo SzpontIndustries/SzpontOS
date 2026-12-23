@@ -7,7 +7,7 @@ BLOCKCHECK := $(ROOTFS_DIR)/usr/tbin/blockcheck
 
 # Both links share one dependency graph, including on parallel CLI builds.
 SHARED_OBJS := $(addprefix $(OBJ_DIR)/,install_gpt.o install_gpt_io.o install_io.o install_ext2.o)
-INSTALLER_OBJS := $(addprefix $(OBJ_DIR)/,szpontinstall.o install_fat32.o install_deploy.o install_boot.o)
+INSTALLER_OBJS := $(addprefix $(OBJ_DIR)/,szpontinstall.o install_engine.o install_fat32.o install_deploy.o install_boot.o)
 BLOCKCHECK_OBJ := $(OBJ_DIR)/blockcheck.o
 
 ifeq ($(INSTALLER_INTERRUPTION),1)

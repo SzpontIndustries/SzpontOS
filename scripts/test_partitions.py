@@ -202,7 +202,7 @@ def deployment_host(folder, root, cc, cli):
         manifest.write_bytes(original)
     binary = work / 'deploy-regression'
     sources = [root / f'userland/szpontinstall/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
-    subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', cli, *sources,
+    subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', *cli, *sources,
                          '-o', binary], check=True)
     boot_source_host(work, binary)
     disk = work / 'block/sda'
@@ -351,7 +351,9 @@ def install_host(work, parser, sector):
                         and 'GPT: writing' not in result.stdout, f'{case}: {result.stderr} {result.stdout}')
                 require(before == [digest(image, offset, MIB) for offset in ends], f'{case}: GPT regions changed')
                 require(not os.path.lexists(work / 'mountdir'), f'{case}: leaked mountpoint')
-    for case, error in [('install-reserve', 'cannot reserve whole disk'), ('install-write-gpt', 'partial GPT write'),
+    for case, error in [('engine-install-reserve', None), ('engine-install-write-gpt', None),
+                        ('engine-install-deploy', None), ('engine-install', None),
+                        ('install-reserve', 'cannot reserve whole disk'), ('install-write-gpt', 'partial GPT write'),
                         ('install-write-fat', 'FAT32: metadata write failed'), ('install-write-ext', 'Ext2: metadata write failed'),
                         ('install-esp', 'ESP: verification read failed'), ('install-rescan', 'rescan failed'),
                         ('install-deploy', 'deployment incomplete'), ('install', None)]:
@@ -359,7 +361,7 @@ def install_host(work, parser, sector):
             disk.truncate(total * sector)
             result = subprocess.run([parser, 'installer', case, str(sector), str(total)], cwd=work,
                                     stdin=disk, capture_output=True, text=True, timeout=120)
-            require(result.returncode == 0 and ('Installation complete.' in result.stdout) == (error is None),
+            require(result.returncode == 0 and ('Installation complete.' in result.stdout) == (case == 'install'),
                     f'{case}: {result.stderr} {result.stdout}')
             require(not os.path.lexists(work / 'mountdir'), f'{case}: leaked mountpoint')
             if error:
@@ -389,14 +391,15 @@ def install_host(work, parser, sector):
 def compile_host(folder):
     root = Path(__file__).resolve().parents[1]
     binary = folder / "partition-regression"
-    cli = folder / 'szpontinstall.o'
+    cli = [folder / 'szpontinstall.o', folder / 'install_engine.o']
     ext = folder / 'install_ext2.o'
     fat = folder / 'install_fat32.o'
     cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
                                                    '-idirafter', root / 'kernel/include/uapi']
-    subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
-                         '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
-                         root / 'userland/szpontinstall/szpontinstall.c', '-o', cli], check=True)
+    for obj in cli:
+        subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
+                             '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
+                             root / f'userland/szpontinstall/{obj.stem}.c', '-o', obj], check=True)
     deployment_host(folder, root, cc, cli)
     deploy = folder / 'install_deploy.o'
     subprocess.run(cc + ['-DLIVE_ROOT="live"', '-DTARGET="mountdir"', '-Dinstall_deploy=unused_deploy', '-c',
@@ -422,7 +425,7 @@ def compile_host(folder):
         subprocess.run([regression], check=True, timeout=15)
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/szpontinstall/install_gpt.c', root / 'userland/szpontinstall/install_gpt_io.c',
-                   fat, ext, cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/szpontinstall/install_boot.c',
+                   fat, ext, *cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/szpontinstall/install_boot.c',
                    io, "-pthread", "-o", str(binary)], check=True)
     for sector in (512, 4096):
         install_host(folder / 'deploy-host', binary, sector)
@@ -978,7 +981,7 @@ def installer_host(folder, parser, iso):
     binary = folder / 'szpontinstall'
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-D_DEFAULT_SOURCE',
                    '-idirafter', source.parents[2] / 'kernel/include/uapi',
-                   '-DBLOCK_ROOT="block"', source, source.with_name('install_gpt.c'),
+                   '-DBLOCK_ROOT="block"', source, source.with_name('install_engine.c'), source.with_name('install_gpt.c'),
                    source.with_name('install_gpt_io.c'), source.with_name('install_io.c'),
                    source.with_name('install_fat32.c'), source.with_name('install_ext2.c'),
                    source.with_name('install_deploy.c'), source.with_name('install_boot.c'), '-o', binary], check=True)

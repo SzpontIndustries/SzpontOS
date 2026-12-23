@@ -13,6 +13,7 @@
 #include "userland/szpontinstall/install_fat32.h"
 #include "userland/szpontinstall/install_ext2.h"
 #include "userland/szpontinstall/install_deploy.h"
+#include "userland/szpontinstall/install_engine.h"
 #include <kernel/spinlock.h>
 /* Host threads have no interrupt flag. Keep the real waitqueue locking. */
 #define spinlock_acquire_irqsave(lock, flags) do { *(flags) = 0; spinlock_acquire(lock); } while (0)
@@ -793,17 +794,24 @@ ext2_result_t install_ext2_geometry(layout_t plan, ext2_geometry_t *out) {
 
 /* Stop at the mount boundary, after the whole-disk descriptor is closed. */
 int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root,
-                   bool commit, install_target_t *target) {
+                   bool commit, install_target_t *target, deploy_progress_t progress, void *context) {
     CHECK(commit && *target == TARGET_PRIVATE);
     CHECK(installing && manifest && rescanned && !deployed && !strcmp(device, "/dev/root"));
     CHECK(fcntl(device_fd, F_GETFD) == -1 && errno == EBADF && root->ext2_uuid[0] == 0xff);
     CHECK(strlen(root->partuuid) == 36);
     deployed = true;
-    return !strcmp(cli_case, "install-deploy");
+    progress(context, COPY_SYSTEM, 42, 0, 2);
+    progress(context, COPY_SYSTEM, 0, 2, 2);
+    progress(context, VERIFY_SYSTEM, 42, 0, 2);
+    if (!strcmp(cli_case, "install-deploy")) return -1;
+    progress(context, WRITE_COMMIT, 0, 0, 0);
+    progress(context, VERIFY_COMMIT, 0, 0, 0);
+    return 0;
 }
 
 /* Only the hosted installer sees this /dev path and effective UID. */
-uid_t test_geteuid(void) { return 0; }
+static uid_t effective_uid;
+uid_t test_geteuid(void) { return effective_uid; }
 
 int test_open(const char *path, int flags, ...) {
     if (flags == O_RDWR) {
@@ -861,7 +869,62 @@ void test_ext_free(void *p) {
 
 int installer_main(int argc, char **argv);
 
+static void observe(void *context, const install_result_t *r, uint64_t bytes, unsigned done, unsigned total) {
+    static const install_stage_t expected[] = {
+        STAGE_REQUEST, STAGE_PLAN, STAGE_TARGET, STAGE_SOURCE, STAGE_BOOT_SOURCE,
+        STAGE_MOUNTPOINT, STAGE_RESERVE, STAGE_REVALIDATE, STAGE_PREFLIGHT,
+        STAGE_GPT, STAGE_FAT32, STAGE_EXT2, STAGE_ESP, STAGE_PUBLISH, STAGE_CLOSE,
+        STAGE_RESOLVE, STAGE_COPY, STAGE_COPY, STAGE_VERIFY, STAGE_COMMIT, STAGE_VERIFY_COMMIT
+    };
+    unsigned *index = context;
+    if (r->stage == STAGE_CLEANUP) {
+        CHECK(*index == (!strcmp(cli_case, "install-reserve") ? 7 :
+                         !strcmp(cli_case, "install-write-gpt") ? 10 :
+                         !strcmp(cli_case, "install-deploy") ? 19 : 21));
+        *index = 0;
+        return;
+    }
+    CHECK(*index < sizeof(expected) / sizeof(*expected) && expected[*index] == r->stage);
+    if (*index == 16) CHECK(bytes == 42 && !done && total == 2 && !strcmp(r->root_path, "/dev/root"));
+    if (*index == 17) CHECK(done == 2 && total == 2);
+    (*index)++;
+}
+
+static void engine_sequence(void) {
+    install_request_t request = {.mode = INSTALL_UEFI, .disk = "/dev/sda", .confirm_erase = "/dev/sdb"};
+    install_result_t r = install_run(&request, NULL, NULL);
+    CHECK(r.error == INSTALL_INVALID_REQUEST && r.stage == STAGE_REQUEST && r.state == DISK_UNCHANGED);
+    request.disk = request.confirm_erase = "/dev/../sda";
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_INVALID_REQUEST);
+    request.disk = request.confirm_erase = "/dev/sda";
+    effective_uid = 1000;
+    r = install_run(&request, NULL, NULL);
+    CHECK(r.error == INSTALL_PERMISSION && r.state == DISK_UNCHANGED);
+    effective_uid = 0;
+    request.mode = INSTALL_PREFLIGHT;
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_INVALID_REQUEST);
+    CHECK(device_fd == -1 && !writes && !reserved);
+    request.mode = INSTALL_UEFI;
+    unsigned index = 0;
+    r = install_run(&request, observe, &index);
+    CHECK(!index && device_fd >= 0 && fcntl(device_fd, F_GETFD) == -1 && errno == EBADF);
+    CHECK(access("mountdir", F_OK) < 0 && errno == ENOENT);
+    CHECK(fat_buffers == fat_releases && buffers == releases);
+    if (!strcmp(cli_case, "install-reserve")) {
+        CHECK(r.error == INSTALL_RESERVATION && r.stage == STAGE_RESERVE && r.state == DISK_UNCHANGED && !writes);
+    } else if (!strcmp(cli_case, "install-write-gpt")) {
+        CHECK(r.error == INSTALL_GPT_IO && r.stage == STAGE_GPT && r.state == DISK_INCOMPLETE && writes);
+    } else if (!strcmp(cli_case, "install-deploy")) {
+        CHECK(r.error == INSTALL_DEPLOYMENT && r.stage == STAGE_VERIFY && r.state == DISK_INCOMPLETE);
+    } else {
+        CHECK(r.error == INSTALL_OK && r.state == DISK_INSTALL_VERIFIED && r.stage == STAGE_VERIFY_COMMIT);
+        CHECK(deployed && esp_verified);
+    }
+}
+
 static void installer_sequence(const char *scenario, uint64_t sector, uint64_t total) {
+    bool engine = !strncmp(scenario, "engine-", 7);
+    if (engine) scenario += 7;
     cli_case = scenario;
     geometry = (struct szpont_blk_reserved_info){sector, total, total * sector};
     bool gpt = !strcmp(scenario, "gpt");
@@ -872,6 +935,10 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     if (strstr(scenario, "write-gpt")) fail_write_stage = 1;
     if (strstr(scenario, "write-fat")) fail_write_stage = 2;
     if (strstr(scenario, "write-ext")) fail_write_stage = 3;
+    if (engine) {
+        engine_sequence();
+        return;
+    }
     char *args[] = {"szpontinstall", installing ? "--install" : gpt ? "--write-gpt" : "--prepare-disk",
                     "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
     if (strstr(scenario, "-blocks") || strstr(scenario, "-inodes")) {

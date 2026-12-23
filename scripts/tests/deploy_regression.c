@@ -342,6 +342,18 @@ static void commit_metadata_tests(const install_root_t *root) {
     assert(!rename(MARKER ".saved", MARKER));
 }
 
+static void check_progress(void *context, enum deploy_phase phase, uint64_t bytes, unsigned done, unsigned total) {
+    unsigned *started = context;
+    if (!done) {
+        assert((unsigned)phase == *started && mounts == *started && mounts == unmounts);
+        assert(bytes && total);
+        ++*started;
+    } else {
+        assert(phase <= VERIFY_SYSTEM && *started == (unsigned)phase + 1);
+        assert(done <= total && mounts == unmounts + 1);
+    }
+}
+
 static void commit_tests(install_manifest_t *m) {
     install_root_t root = {.partuuid = "01234567-89ab-4cde-8012-3456789abcde"};
     root.ext2_uuid[15] = 1;
@@ -366,7 +378,10 @@ static void commit_tests(install_manifest_t *m) {
         assert(pwrite(fd, root.ext2_uuid, 16, 1024 + 104) == 16 && !close(fd));
         install_target_t target = TARGET_UNOWNED;
         assert(!install_target_check() && !install_target_create(&target));
-        assert((install_deploy(m, "partition", &root, cases[i].commit, &target) == 0) == (fault == NONE));
+        unsigned started = 0;
+        int rc = install_deploy(m, "partition", &root, cases[i].commit, &target, check_progress, &started);
+        assert((rc == 0) == (fault == NONE));
+        assert(started == mounts + (fault == BAD_UUID));
         assert(target == (fault == BUSY ? TARGET_MOUNTED : TARGET_PRIVATE));
         assert(mounts == cases[i].passes && unmounts == mounts && syncs == cases[i].syncs);
         if (mounts == 1 && fault != BUSY) assert(access(TARGET "/bin", F_OK) && errno == ENOENT);
@@ -419,17 +434,17 @@ int main(int argc, char **argv) {
     assert(!valid_entry(m, 1));
     m->entries[0] = first;
     assert(!mkdir("target", 0700));
-    assert(!populate(m, "live", "target", false));
-    assert(!populate(m, "live", "target", true));
+    assert(!populate(m, "live", "target", false, NULL, NULL));
+    assert(!populate(m, "live", "target", true, NULL, NULL));
     metadata_tests(m);
     commit_tests(m);
     int fd = open("target/bin/sh", O_WRONLY);
     assert(fd >= 0 && write(fd, "!", 1) == 1 && !close(fd));
-    assert(populate(m, "live", "target", true) < 0);
+    assert(populate(m, "live", "target", true, NULL, NULL) < 0);
     short_write = 1;
     assert(stream(lookup(m, m->count, "bin/sh"), "live/bin/sh", "partial") < 0);
     assert(!mkdir("unsafe", 0700) && !symlink("../live/bin", "unsafe/bin"));
-    assert(populate(m, "live", "unsafe", false) < 0);
+    assert(populate(m, "live", "unsafe", false, NULL, NULL) < 0);
     free(m);
     puts("PASS deployment: metadata, streaming, corruption, capacity, short write and path isolation");
     return 0;

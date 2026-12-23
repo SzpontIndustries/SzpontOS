@@ -1,0 +1,76 @@
+#ifndef INSTALL_ENGINE_H
+#define INSTALL_ENGINE_H
+
+#include "install_deploy.h"
+#include "install_ext2.h"
+#include "install_fat32.h"
+#include "install_gpt_io.h"
+
+typedef enum {
+    INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_WRITE_GPT,
+    INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI
+} install_mode_t;
+
+typedef struct {
+    install_mode_t mode;
+    const char *disk;          /* /dev/<whole disk>, absent for source verification */
+    const char *confirm_erase; /* exact disk path, required only for destructive modes */
+    void (*inventory_warning)(const char *path); /* optional; NULL path for invalid name */
+} install_request_t;
+
+typedef enum {
+    STAGE_REQUEST, STAGE_PLAN, STAGE_TARGET, STAGE_SOURCE, STAGE_BOOT_SOURCE,
+    STAGE_MOUNTPOINT, STAGE_RESERVE, STAGE_REVALIDATE, STAGE_PREFLIGHT,
+    STAGE_GPT, STAGE_FAT32, STAGE_EXT2, STAGE_ESP, STAGE_PUBLISH, STAGE_CLOSE,
+    STAGE_RESOLVE, STAGE_COPY, STAGE_VERIFY, STAGE_COMMIT, STAGE_VERIFY_COMMIT,
+    STAGE_CLEANUP
+} install_stage_t;
+
+typedef enum {
+    DISK_UNCHANGED, DISK_INCOMPLETE, DISK_GPT_VERIFIED, DISK_PREPARED,
+    DISK_DEPLOYED, DISK_INSTALL_VERIFIED
+} install_state_t;
+
+/* PREPARE can succeed on disk even if the kernel cannot publish the nodes. */
+typedef enum {
+    PUBLICATION_NONE, PUBLICATION_READY, PUBLICATION_EXISTING, PUBLICATION_FAILED,
+    PUBLICATION_UNREADABLE, PUBLICATION_MISMATCH
+} install_publication_t;
+
+typedef enum {
+    INSTALL_OK, INSTALL_INVALID_REQUEST, INSTALL_PERMISSION, INSTALL_ENUMERATION,
+    INSTALL_NOT_FOUND, INSTALL_UNSAFE, INSTALL_EXISTING_NODES, INSTALL_TARGET,
+    INSTALL_SOURCE, INSTALL_BOOT_SOURCE, INSTALL_OPEN, INSTALL_RESERVATION,
+    INSTALL_CHANGED, INSTALL_CAPACITY, INSTALL_METADATA, INSTALL_GPT_IO,
+    INSTALL_FAT32_ERROR, INSTALL_EXT2_ERROR, INSTALL_ESP_ERROR, INSTALL_PUBLICATION,
+    INSTALL_CLOSE, INSTALL_ROOT, INSTALL_DEPLOYMENT, INSTALL_CLEANUP
+} install_error_t;
+
+typedef struct {
+    install_stage_t stage; /* last stage on success, failing stage otherwise */
+    install_state_t state;
+    install_error_t error;
+    install_publication_t publication;
+    const char *detail; /* optional static diagnostic */
+    union {
+        gpt_io_result_t gpt;
+        fat32_result_t fat32;
+        ext2_result_t ext2;
+        esp_result_t esp;
+    } cause;
+    layout_t plan;
+    const char *table;
+    install_requirements_t requirements;
+    ext2_geometry_t geometry;
+    uint64_t available_blocks;
+    char root_path[40], partuuid[37];
+} install_result_t;
+
+/* Synchronous, borrowed snapshot. Each visited stage starts at completed=0;
+ * copy and verification also report entry counts. The return value is final
+ * after cleanup, even when no observer is supplied. */
+typedef void (*install_progress_t)(void *context, const install_result_t *snapshot,
+                                   uint64_t bytes, unsigned completed, unsigned total);
+install_result_t install_run(const install_request_t *request, install_progress_t progress, void *context);
+
+#endif
