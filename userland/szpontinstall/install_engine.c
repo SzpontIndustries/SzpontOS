@@ -108,7 +108,28 @@ static int visible(const struct dirent *entry) {
     return strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..");
 }
 
-static const char *table_status(const char *value);
+typedef struct {
+    const char *name, *disk_error, *identity_error, *before_gpt_error;
+} table_status_t;
+
+/* An unrecognized disk has a scan result. Missing or invalid SysFS data does not. */
+static const table_status_t *table_status(const char *value) {
+#define SCAN_FAILURE(name, reason) {name, reason, "cannot establish partition identity: " reason, \
+                                    "cannot establish partition identity before GPT write: " reason}
+    static const table_status_t unknown = SCAN_FAILURE("unknown", "unknown partition table status");
+    static const table_status_t known[] = {
+        {.name = "unrecognized"}, {.name = "mbr"}, {.name = "gpt"},
+        {.name = "gpt-degraded", .disk_error = "damaged GPT (gpt-degraded)"},
+        {.name = "rejected", .disk_error = "invalid partition metadata (rejected)"},
+        SCAN_FAILURE("io-error", "partition scan failed (io-error)"),
+        SCAN_FAILURE("incomplete", "incomplete partition scan"),
+        SCAN_FAILURE("stale", "stale partition table; reboot to rescan"),
+    };
+#undef SCAN_FAILURE
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
+        if (!strcmp(value, known[i].name)) return &known[i];
+    return &unknown;
+}
 
 #define MAX_BLOCKS (UINT64_MAX / 512)
 
@@ -137,7 +158,7 @@ static void load_device(device_t *d, const char *name, inventory_read_t *invento
         attribute_t model = attribute(name, "model", inventory);
         if (strlen(model.text) < sizeof(d->model) && strspn(model.text, " ") < strlen(model.text))
             strcpy(d->model, model.text);
-        d->table = table_status(attribute(name, "partition_table", inventory).text);
+        d->table = table_status(attribute(name, "partition_table", inventory).text)->name;
         if (d->sector && d->size % (d->sector / 512)) d->size = 0;
     }
 }
@@ -165,24 +186,16 @@ static void validate_partition(device_t *p, const device_t *list, int count) {
 
 typedef enum { INVENTORY_RELAXED, INVENTORY_STRICT, INVENTORY_BEFORE_GPT } inventory_mode_t;
 
-/* A stale or partial scan can hide a duplicate root PARTUUID even when
+/* An unknown, stale or partial scan can hide a duplicate root PARTUUID even when
  * every published child has a valid ID. Check disks before their children. */
 static bool complete_identities(const device_t *list, int count, inventory_mode_t mode, const char **detail) {
     bool final = mode == INVENTORY_BEFORE_GPT;
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
         if (p->is_partition) continue;
-        const char *reason;
-        if (!strcmp(p->table, "stale"))
-            reason = final ? "cannot establish partition identity before GPT write"
-                           : "cannot establish partition identity: stale partition table; reboot to rescan";
-        else if (!strcmp(p->table, "io-error"))
-            reason = final ? "cannot establish partition identity before GPT write: partition scan failed (io-error)"
-                           : "cannot establish partition identity: partition scan failed (io-error)";
-        else if (!strcmp(p->table, "incomplete"))
-            reason = final ? "cannot establish partition identity before GPT write: incomplete partition scan"
-                           : "cannot establish partition identity: incomplete partition scan";
-        else continue;
+        const table_status_t *status = table_status(p->table);
+        const char *reason = final ? status->before_gpt_error : status->identity_error;
+        if (!reason) continue;
         if (detail) *detail = reason;
         return false;
     }
@@ -234,29 +247,16 @@ int install_enumerate(device_t **devices, void (*warning)(const char *)) {
     return enumerate(devices, warning, INVENTORY_RELAXED, NULL);
 }
 
-static const char *table_status(const char *value) {
-    static const char *const known[] = {
-        "unrecognized", "mbr", "gpt", "gpt-degraded", "rejected", "io-error", "incomplete", "stale"
-    };
-    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); ++i)
-        if (!strcmp(value, known[i])) return known[i];
-    return "unknown";
-}
-
 static const char *check_disk(const device_t *d, bool inspect) {
     if (d->is_partition) return "partition or partition markers present; select a whole disk";
-    if (!strcmp(d->table, "stale")) return "stale partition table; reboot to rescan";
+    const table_status_t *status = table_status(d->table);
+    if (!strcmp(d->table, "stale")) return status->disk_error;
     if (!strcmp(d->mounted, "1")) return "disk or child partition is mounted";
     if (strcmp(d->mounted, "0")) return "unknown mount state";
     if (!strcmp(d->mode, "ro")) {
         if (!inspect) return "read-only disk";
     } else if (strcmp(d->mode, "rw")) return "unknown access mode";
-    if (!strcmp(d->table, "gpt-degraded")) return "damaged GPT (gpt-degraded)";
-    if (!strcmp(d->table, "rejected")) return "invalid partition metadata (rejected)";
-    if (!strcmp(d->table, "io-error")) return "partition scan failed (io-error)";
-    if (!strcmp(d->table, "incomplete")) return "incomplete partition scan";
-    if (strcmp(d->table, "gpt") && strcmp(d->table, "mbr") && strcmp(d->table, "unrecognized"))
-        return "unknown partition table status";
+    if (status->disk_error) return status->disk_error;
     if (!d->sector) return "unknown or invalid logical sector size";
     if (!d->size) return "unknown disk size or inconsistent geometry";
 

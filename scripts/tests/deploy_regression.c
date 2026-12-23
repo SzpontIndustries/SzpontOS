@@ -227,7 +227,8 @@ void test_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]) {
     /* Last step of prepare_in_memory(), after both earlier inventory reads. */
     assert(generated && !prepared && reserved == target_opens);
     if (reserved) assert(fcntl(image_fd, F_GETFD) >= 0 && !access(TARGET, F_OK));
-    assert(!rename("pending", late_node));
+    if (getenv("TEST_LATE_REMOVE")) assert(!unlink(late_node));
+    else assert(!rename("pending", late_node));
     prepared = 1;
 }
 

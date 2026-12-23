@@ -179,11 +179,19 @@ def boot_source_host(work, binary):
     print('PASS installer source: packaged inventory, ESP budget, file types, checksums and headers', flush=True)
 
 
-SCAN_FAILURES = {
-    'stale': 'stale partition table; reboot to rescan',
-    'io-error': 'partition scan failed (io-error)',
-    'incomplete': 'incomplete partition scan',
-}
+def scan_failures():
+    yield 'stale\n', 'stale', 'stale partition table; reboot to rescan'
+    yield 'io-error\n', 'io-error', 'partition scan failed (io-error)'
+    yield 'incomplete\n', 'incomplete', 'incomplete partition scan'
+    for value in (None, '', 'x' * 64, 'gpt\0junk\n', 'unsupported\n'):
+        yield value, 'unknown', 'unknown partition table status'
+
+
+def set_scan_result(path, value):
+    if value is None:
+        path.unlink()
+    else:
+        path.write_text(value)
 
 
 def inspection_cli(work, binary, marker, table):
@@ -241,8 +249,8 @@ def inspection_cli(work, binary, marker, table):
             shutil.copytree(block / 'sda1', child)
             (child / 'parent').write_text('sdb\n')
             (child / 'partuuid').write_text(f'{uuid.UUID(int=3)}\n')
-        for status, reason in SCAN_FAILURES.items():
-            (other / 'partition_table').write_text(status + '\n')
+        for value, _, reason in scan_failures():
+            set_scan_result(other / 'partition_table', value)
             for option in ('--inspect', '--verify', '--verify-esp'):
                 result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
                                         env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
@@ -381,8 +389,10 @@ def deployment_host(folder, root, cc, cli):
     shutil.rmtree(child)
     (disk / 'partition_table').write_text('unrecognized\n')
 
+    install_commands = (preflight, args, ('--deploy', *args[1:]))
+
     def inventory_refused(reason):
-        for command in (preflight, args, ('--deploy', *args[1:])):
+        for command in install_commands:
             result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
             summary = 'no disk changes made' if command == preflight else 'disk was not modified'
             require(result.returncode == 1 and reason in result.stderr and summary in result.stderr
@@ -406,30 +416,33 @@ def deployment_host(folder, root, cc, cli):
 
     def late_refusal(path, value, reason):
         original_value = path.read_bytes()
-        for command in (preflight, args, ('--deploy', *args[1:])):
-            (work / 'pending').write_text(value + '\n')
+        for command in install_commands:
+            env = dict(os.environ, TEST_LATE_NODE=str(path.resolve()))
+            if value is None:
+                env['TEST_LATE_REMOVE'] = '1'
+            else:
+                (work / 'pending').write_text(value)
             result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5,
-                                    env=dict(os.environ, TEST_LATE_NODE=str(path.resolve())))
+                                    env=env)
             require(result.returncode == 1 and reason in result.stderr and 'GPT: writing' not in result.stdout
-                    and path.read_text() == value + '\n' and sparse_digest(image) == before
+                    and (not path.exists() if value is None else path.read_text() == value)
+                    and sparse_digest(image) == before
                     and not os.path.lexists(mountpoint), result)
             path.write_bytes(original_value)
 
     def scan_refusals():
         original_table = table.read_bytes()
-        for status, reason in SCAN_FAILURES.items():
-            table.write_text(status + '\n')
+        for value, status, reason in scan_failures():
+            set_scan_result(table, value)
             inventory_refused(f'cannot establish partition identity: {reason}')
             listing = subprocess.run([binary, '--list'], cwd=work, text=True, capture_output=True, timeout=5)
-            require(listing.returncode == 0 and '/dev/sdc' in listing.stdout
-                    and f'partition_table={status}' in listing.stdout, listing)
+            require(listing.returncode == 0 and '/dev/sda ' in listing.stdout
+                    and any(line.startswith('/dev/sdc ') and f'partition_table={status} ' in line
+                            for line in listing.stdout.splitlines()), listing)
             if status == 'stale':
                 require('Partition information is stale; reboot to rescan.' in listing.stdout, listing)
             table.write_bytes(original_table)
-            late_reason = 'cannot establish partition identity before GPT write'
-            if status != 'stale':
-                late_reason += f': {reason}'
-            late_refusal(table, status, late_reason)
+            late_refusal(table, value, f'cannot establish partition identity before GPT write: {reason}')
 
     scan_refusals()
     table.write_text('gpt\n')
@@ -450,7 +463,7 @@ def deployment_host(folder, root, cc, cli):
     parent.write_text('sdc\n')
     check_preflight()
     scan_refusals()
-    late_refusal(part / 'partuuid', 'ABABABAB-ABAB-4BAB-ABAB-ABABABABABAB', 'generated root PARTUUID already in use')
+    late_refusal(part / 'partuuid', 'ABABABAB-ABAB-4BAB-ABAB-ABABABABABAB\n', 'generated root PARTUUID already in use')
     image.unlink()
     (part / 'partuuid').write_text('12345678-01\n')  # MBR ID on GPT.
     inventory_refused('cannot establish partition identity')
