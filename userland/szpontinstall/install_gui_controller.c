@@ -107,7 +107,6 @@ static bool start(install_gui_controller_t *c, const char *confirmation) {
     }
     c->fd = ends[0];
     c->writing = confirmation != NULL;
-    c->passed = false;
     c->next = (install_gui_update_t){0};
     return true;
 }
@@ -143,7 +142,9 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
 }
 
 bool install_gui_install(install_gui_controller_t *c, const char *confirmation) {
-    return c && !c->writing && c->passed && confirmation && !strcmp(c->path, confirmation) && start(c, confirmation);
+    if (!c || c->writing || !c->passed) return false;
+    c->passed = false;
+    return confirmation && !strcmp(c->path, confirmation) && start(c, confirmation);
 }
 
 int install_gui_fd(const install_gui_controller_t *c) {

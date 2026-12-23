@@ -25,9 +25,10 @@ typedef struct {
  * each non-NULL result until finish(), even after a final update. */
 install_gui_controller_t *install_gui_preflight(const install_view_t *view, install_profile_t profile,
                                                 int client_fd);
-/* After a successful final preflight update, submit the exact original path.
- * On success watch the new fd. On cancellation, invalid input or false return,
- * finish and discard the controller; retry only with a fresh preflight. */
+/* Calls during preflight return false without interrupting it. After a successful
+ * final preflight update, the first call consumes that result even for NULL, an
+ * inexact path or worker startup failure. On success watch the new fd. On
+ * rejection or cancellation, finish and retry with a new controller. */
 bool install_gui_install(install_gui_controller_t *controller, const char *confirmation);
 int install_gui_fd(const install_gui_controller_t *controller);
 /* Read once on readiness. False means no complete update. A final update
