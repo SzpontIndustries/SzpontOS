@@ -51,7 +51,7 @@ Lista zawiera model, rozmiar IEC, rozmiar sektora logicznego i tryb dostępu (`r
 - `partition_table` opisuje wynik skanowania dysku przy rozruchu: `mbr` lub `gpt` oznacza poprawną tablicę, `gpt-degraded` — jedną sprawną kopię GPT, `unrecognized` — nierozpoznaną zawartość, `rejected` — odrzuconą tablicę, `io-error` — błąd odczytu, a `incomplete` — niepełne skanowanie lub rejestrację partycji.
 - `partition_table=stale` oznacza, że po skanowaniu rozpoczęto zapis metadanych partycji. Instalator ukrywa nieaktualne partycje i odmawia planowania. Uruchom system ponownie, aby odczytać aktualny układ.
 - `szpontinstall --list` nadal wyświetla dysk ze statusem `unknown`, gdy w SysFS brakuje `partition_table` albo atrybut jest pusty, zbyt długi, uszkodzony lub ma nieobsługiwaną wartość. W odróżnieniu od `unrecognized` oznacza to brak wiarygodnej informacji o wyniku skanowania.
-- Jeśli `szpontinstall --list` pokazuje `unknown`, `stale`, `io-error` lub `incomplete` na **dowolnym dysku**, instalator nie może potwierdzić jednoznaczności PARTUUID root. Niewidoczna partycja może mieć ten sam identyfikator, nawet jeśli dysk nie ma widocznych partycji lub wszystkie widoczne partycje mają poprawne PARTUUID. `--preflight`, `--deploy`, `--install`, `--inspect`, `--verify` i `--verify-esp` zwracają wtedy kod `1`. Jeśli problem pojawi się podczas przygotowywania metadanych, końcowa kontrola zatrzyma instalację przed pierwszym zapisem GPT.
+- Jeśli `szpontinstall --list` pokazuje `unknown`, `stale`, `io-error` lub `incomplete` na **dowolnym dysku**, instalator nie może potwierdzić jednoznaczności PARTUUID root. Niewidoczna partycja może mieć ten sam identyfikator, nawet jeśli dysk nie ma widocznych partycji lub wszystkie widoczne partycje mają poprawne PARTUUID. `--preflight`, `--deploy`, `--install`, `--inspect`, `--verify`, `--verify-esp` i `--verify-all` zwracają wtedy kod `1`. Jeśli problem pojawi się podczas przygotowywania metadanych, końcowa kontrola zatrzyma instalację przed pierwszym zapisem GPT.
   Przy `io-error` sprawdź nośnik i jego podłączenie, a przy `incomplete` sprawdź komunikaty jądra dotyczące skanowania i rejestracji partycji. Po usunięciu przyczyny uruchom system ponownie i sprawdź w `--list` status wszystkich dysków. Pusty dysk `unrecognized` ani poprawne partycje MBR bez PARTUUID nie blokują tej kontroli.
 
   Przykład: `szpontinstall --preflight --disk /dev/sdX` zgłasza:
@@ -148,7 +148,7 @@ Jeśli `/etc` nie istnieje lub nie spełnia tych warunków, oba programy pomijaj
 
 ### Powielony PARTUUID
 
-Komunikat `ambiguous root PARTUUID` w `--inspect`, `--verify` lub `--verify-esp` oznacza, że identyfikator nie wskazuje jednoznacznie partycji root. Na stderr zobaczysz PARTUUID, oczekiwaną ścieżkę (np. `/dev/sda2`), pierwszą leksykograficznie konfliktującą ścieżkę i ewentualną liczbę dalszych dopasowań (`additional matches`). Polecenie zwraca `1` przed montowaniem Ext2, otwarciem dysku do kontroli ESP i weryfikacją plików.
+Komunikat `ambiguous root PARTUUID` w `--inspect`, `--verify`, `--verify-esp` lub `--verify-all` oznacza, że identyfikator nie wskazuje jednoznacznie partycji root. Na stderr zobaczysz PARTUUID, oczekiwaną ścieżkę (np. `/dev/sda2`), pierwszą leksykograficznie konfliktującą ścieżkę i ewentualną liczbę dalszych dopasowań (`additional matches`). Polecenie zwraca `1` przed montowaniem Ext2, otwarciem dysku do kontroli ESP i weryfikacją plików.
 
 Sprawdź urządzenia przez `szpontinstall --list`. Jeśli podłączono klon dysku, ustal, którą kopię chcesz zachować podłączoną. Wyłącz system, odłącz zbędną kopię i uruchom system ponownie. Sprawdź w `--list` aktualną nazwę dysku i ponów polecenie. Jeśli konflikt dotyczy dwóch partycji tego samego dysku, zabezpiecz dane i sprawdź tablicę GPT.
 
@@ -177,6 +177,16 @@ szpontinstall --verify-esp --disk /dev/sdX
 Wskaż cały niezamontowany dysk, także tylko do odczytu. Polecenie wymaga zgodnego układu GPT opublikowanego w SysFS i jednoznacznego PARTUUID drugiej partycji. Otwiera dysk tylko do odczytu, bez rezerwacji, tworzenia `/install` ani montowania Ext2. Sprawdza metadane FAT32 oczekiwane przez instalator i porównuje `EFI/BOOT/BOOTX64.EFI`, `boot/szpontos-kernel` oraz `boot/initramfs.tar` z ISO. Wzorzec `boot/limine/limine.conf` odtwarza z rzeczywistym PARTUUID root.
 
 Kod `0` potwierdza zgodność czterech plików i metadanych ESP. Nie sprawdza zawartości Ext2 (do tego służy `--verify`) ani rzeczywistego rozruchu UEFI, który trzeba przetestować bez ISO. Kod `1` oznacza odmowę, błąd źródła ISO lub odczytu, niezgodność metadanych FAT32 albo zawartości pliku (ze ścieżką). Brak `--disk`, inny tryb w tym samym poleceniu lub `--confirm-erase` daje kod `2`.
+
+### Wspólna kontrola ESP i Ext2
+
+```sh
+szpontinstall --verify-all --disk /dev/sda
+```
+
+Z bieżącego ISO wskaż cały niezamontowany dysk. Instalator raz odczytuje inwentarz urządzeń, sprawdza układ GPT i jednoznaczność PARTUUID root. Odmowa na tym etapie oznacza `not run` dla obu kontroli. Po dopuszczeniu dysku instalator sprawdza ESP jak w `--verify-esp`, a następnie metadane i wymagane pliki Ext2 jak w `--verify`, nawet po błędzie ESP. Dysk otwiera i Ext2 montuje tylko do odczytu.
+
+Dla każdej partycji zobaczysz osobny wynik: `match` (zgodność), `mismatch` (niezgodność) lub `error` (błąd wykonania). Błąd odmontowania lub usuwania `/install` unieważnia wynik Ext2, ale zachowuje diagnozę ESP. Kod `0` wymaga dwóch wyników `match` i poprawnego sprzątania. Kod `1` oznacza odmowę, niezgodność lub błąd. Brak `--disk`, dodatkowy tryb lub `--confirm-erase` daje kod `2`. Kontrola nie zastępuje próby rozruchu bez ISO.
 
 ## Generator obrazu CLI na hoście
 

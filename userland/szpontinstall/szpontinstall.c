@@ -182,7 +182,8 @@ static void progress(void *context, const install_result_t *r, uint64_t bytes, u
     bool verify = r->stage == STAGE_VERIFY || r->stage == STAGE_VERIFY_COMMIT;
     switch (r->stage) {
     case STAGE_SOURCE:
-        if (request->mode == INSTALL_VERIFY) puts("Checking the current ISO manifest and live files...");
+        if (request->mode == INSTALL_VERIFY || request->mode == INSTALL_VERIFY_ALL)
+            puts("Checking the current ISO manifest and live files...");
         else if (request->disk) puts("Verifying live system files before disk preparation...");
         break;
     case STAGE_GPT:
@@ -217,16 +218,23 @@ static const char *publication_error(install_publication_t publication) {
     }
 }
 
-static const char *diagnostic(const install_result_t *r, install_mode_t mode) {
-    if (mode == INSTALL_VERIFY_ESP) {
-        if (r->error == INSTALL_BOOT_SOURCE ||
-            (r->error == INSTALL_ESP_ERROR && r->cause.esp == ESP_SOURCE_READ))
-            return "ESP: cannot verify boot resources from the current ISO";
-        if (r->error == INSTALL_OPEN) return "ESP: cannot open disk for reading";
-        if (r->error == INSTALL_CLOSE) return "ESP: close failed after reading disk";
-        if (r->error == INSTALL_ESP_ERROR && r->cause.esp == ESP_MISMATCH)
-            return r->esp_mismatch ? "ESP: file content mismatch" : "ESP: FAT32 metadata mismatch";
+static const char *esp_diagnostic(const install_esp_result_t *esp) {
+    switch (esp->check.error) {
+    case INSTALL_OPEN: return "ESP: cannot open disk for reading";
+    case INSTALL_CLOSE: return "ESP: close failed after reading disk";
+    case INSTALL_ESP_ERROR:
+        if (esp->cause == ESP_MISMATCH)
+            return esp->mismatch ? "ESP: file content mismatch" : "ESP: FAT32 metadata mismatch";
+        if (esp->cause != ESP_SOURCE_READ) return esp_error(esp->cause);
+        /* fall through */
+    case INSTALL_BOOT_SOURCE: return "ESP: cannot verify boot resources from the current ISO";
+    default: return esp->check.detail;
     }
+}
+
+static const char *diagnostic(const install_result_t *r, install_mode_t mode) {
+    if (mode == INSTALL_VERIFY_ESP && r->esp.check.status != CHECK_NOT_RUN)
+        return esp_diagnostic(&r->esp);
     switch (r->error) {
     case INSTALL_OK: return NULL;
     case INSTALL_ENUMERATION: return r->stage == STAGE_PLAN ? "cannot enumerate " BLOCK_ROOT
@@ -272,7 +280,7 @@ static const char *inspection_message(install_inspection_t result) {
 }
 
 static void print_inspection(const install_request_t *request, const install_result_t *r) {
-    bool verify = request->mode == INSTALL_VERIFY;
+    bool verify = request->mode == INSTALL_VERIFY || request->mode == INSTALL_VERIFY_ALL;
     bool bad_fstab = r->fstab == FSTAB_MISSING || r->fstab == FSTAB_INVALID;
     printf("%s: %s\n", request->disk, verify && r->inspection == INSPECT_NO_COMMIT
            ? "Root fstab matches; no commit marker. Installation is uncommitted."
@@ -307,6 +315,43 @@ static void print_inspection_next_step(const char *disk, const install_result_t 
     }
 }
 
+static void print_files(install_files_t files) {
+    if (files == FILES_MATCH) puts("Required files match the current ISO manifest.");
+    else if (files == FILES_FAILED)
+        puts("File verification against the current ISO failed. This alone does not prove disk damage.");
+    else if (files == FILES_IO) puts("I/O error verifying required files against the current ISO.");
+    else puts("Files not checked against the current ISO.");
+}
+
+static const char *check_status(install_check_t status) {
+    switch (status) {
+    case CHECK_MATCH: return "match";
+    case CHECK_MISMATCH: return "mismatch";
+    case CHECK_ERROR: return "error";
+    default: return "not run";
+    }
+}
+
+static void print_checks(const install_request_t *request, const install_result_t *r) {
+    const install_esp_result_t *esp = &r->esp;
+    const install_root_result_t *root = &r->root;
+    printf("%s: ESP: %s\n", request->disk, check_status(esp->check.status));
+    if (esp->check.error)
+        fprintf(stderr, "szpontinstall: %s%s%s\n", esp_diagnostic(esp), esp->mismatch ? ": " : "",
+                esp->mismatch ? esp->mismatch : "");
+    printf("%s: Ext2: %s\n", request->disk, check_status(root->check.status));
+    if (root->inspection != INSPECT_UNKNOWN) {
+        print_inspection(request, r);
+        print_files(root->files);
+    } else if (root->check.error) {
+        const char *reason = root->check.detail;
+        if (root->check.error == INSTALL_SOURCE) reason = "source verification failed";
+        if (root->check.error == INSTALL_TARGET) reason = "cannot prepare private mountpoint";
+        if (root->check.error == INSTALL_CLEANUP) reason = "private mountpoint cleanup failed";
+        fprintf(stderr, "szpontinstall: Ext2: %s\n", reason ? reason : "inspection failed");
+    }
+}
+
 static int run(install_request_t request, const char *option) {
     install_result_t r = install_run(&request, progress, &request);
     install_mode_t mode = request.mode;
@@ -322,16 +367,17 @@ static int run(install_request_t request, const char *option) {
         fprintf(stderr, "szpontinstall: %s requires root (EUID 0)\n", option);
         return 1;
     }
+    if (mode == INSTALL_VERIFY_ALL) {
+        print_checks(&request, &r);
+        if (r.esp.check.status != CHECK_NOT_RUN) return r.error ? 1 : 0;
+    }
     if (r.error == INSTALL_SOURCE) {
         fprintf(stderr, "szpontinstall: source verification failed; target %s was not modified\n", disk);
         return 1;
     }
     if (mode == INSTALL_VERIFY && (!r.error || r.error == INSTALL_VERIFICATION)) {
         print_inspection(&request, &r);
-        if (r.files == FILES_MATCH) puts("Required files match the current ISO manifest.");
-        else if (r.files == FILES_FAILED)
-            puts("File verification against the current ISO failed. This alone does not prove disk damage.");
-        else puts("Files not checked against the current ISO.");
+        print_files(r.files);
         return r.error ? 1 : 0;
     }
     if (r.error) {
@@ -349,7 +395,8 @@ static int run(install_request_t request, const char *option) {
         }
         fprintf(stderr, "szpontinstall: %s: %s%s%s\n", disk, error, path ? ": " : "", path ? path : "");
         if (r.error == INSTALL_ROOT && r.root_conflict_path[0] &&
-            (mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP)) {
+            (mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP ||
+             mode == INSTALL_VERIFY_ALL)) {
             fprintf(stderr, "PARTUUID=%s: expected %s, also found on %s", r.partuuid, r.root_path, r.root_conflict_path);
             if (r.root_extra_matches) fprintf(stderr, " (additional matches: %u)", r.root_extra_matches);
             fprintf(stderr, ". Cannot uniquely select root.\n"
@@ -423,6 +470,7 @@ static void usage(FILE *stream) {
                     "       szpontinstall --inspect --disk /dev/sdX\n"
                     "       szpontinstall --verify --disk /dev/sdX\n"
                     "       szpontinstall --verify-esp --disk /dev/sdX\n"
+                    "       szpontinstall --verify-all --disk /dev/sdX\n"
                     "       szpontinstall --preflight --disk /dev/sdX\n"
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
@@ -432,6 +480,7 @@ static void usage(FILE *stream) {
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
                     "--verify: check installation metadata and required files against this ISO read-only.\n"
                     "--verify-esp: check FAT32 and four boot files against this ISO and root PARTUUID read-only.\n"
+                    "--verify-all: check ESP and Ext2 read-only against this ISO and report both results.\n"
                     "--preflight: check UEFI installation readiness without writing or reserving the disk.\n"
                     "--install (root): erase a fresh disk and verify UEFI boot files and the live system.\n"
                     "Both paths must match exactly. Destroys data.\n"
@@ -473,6 +522,8 @@ int main(int argc, char **argv) {
             mode = INSTALL_VERIFY;
         } else if (!strcmp(argv[i], "--verify-esp") && !mode && !list) {
             mode = INSTALL_VERIFY_ESP;
+        } else if (!strcmp(argv[i], "--verify-all") && !mode && !list) {
+            mode = INSTALL_VERIFY_ALL;
         } else if (!strcmp(argv[i], "--preflight") && !mode && !list) {
             mode = INSTALL_PREFLIGHT;
         } else if (!strcmp(argv[i], "--list") && !mode && !list) {
@@ -510,7 +561,8 @@ int main(int argc, char **argv) {
     if (mode && !disk) {
         fprintf(stderr, "szpontinstall: %s requires --disk /dev/sdX\n",
                 mode == INSTALL_PREFLIGHT ? "--preflight" : mode == INSTALL_INSPECT ? "--inspect" :
-                mode == INSTALL_VERIFY ? "--verify" : mode == INSTALL_VERIFY_ESP ? "--verify-esp" : "--dry-run");
+                mode == INSTALL_VERIFY ? "--verify" : mode == INSTALL_VERIFY_ESP ? "--verify-esp" :
+                mode == INSTALL_VERIFY_ALL ? "--verify-all" : "--dry-run");
         return 2;
     }
     if (mode) return run((install_request_t){mode, disk, confirm, inventory_warning}, option);

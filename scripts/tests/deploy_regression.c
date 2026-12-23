@@ -19,6 +19,14 @@ static unsigned mounts, unmounts, syncs, payload_reads;
 static ino_t partition, marker_inode, fstab_inode;
 static int inspecting, forbid_payload;
 static const char *esp_image;
+static unsigned inventories;
+
+int test_scandir(const char *path, struct dirent ***entries, int (*filter)(const struct dirent *),
+                 int (*compare)(const struct dirent **, const struct dirent **)) {
+    assert(!strcmp(path, "block"));
+    inventories++;
+    return scandir(path, entries, filter, compare);
+}
 
 static ssize_t test_read(int fd, void *data, size_t size) {
     assert(!forbid_payload);
@@ -41,6 +49,7 @@ static ssize_t test_read(int fd, void *data, size_t size) {
 }
 
 static ssize_t test_write(int fd, const void *data, size_t size) {
+    assert(!inspecting);
     return write(fd, data, short_write ? size - 1 : size);
 }
 
@@ -103,7 +112,7 @@ static int mock_lstat(const char *path, struct stat *st) {
 }
 
 static int mock_mkdir(const char *path, mode_t mode) {
-    assert(!esp_image);
+    assert(!esp_image || inspecting);
     if (!strcmp(path, TARGET)) {
         assert(mode == 0700);
         if (getenv("TEST_MKDIR_RACE")) assert(!mkdir(path, 0755));
@@ -132,7 +141,7 @@ static void corrupt(const char *path, off_t offset) {
 
 static int mock_mount(const char *device, unsigned flags) {
     if (inspecting) {
-        assert(flags == MS_RDONLY && mounts == unmounts && !strcmp(device, "/dev/sda2"));
+        assert(flags == MS_RDONLY && mounts == unmounts && !strcmp(device, esp_image ? "/dev/root" : "/dev/sda2"));
         if (fault == MOUNT_ERROR) { errno = EIO; return -1; }
         assert(!rename("inspected", TARGET));
         available.f_flags = fault == WRONG_MODE ? 0 : flags;
@@ -774,6 +783,56 @@ static unsigned open_descriptors(void) {
     return count;
 }
 
+static int verify_all(int argc, char **argv) {
+    const char *esp = getenv("TEST_ESP_RESULT"), *root = getenv("TEST_ROOT_RESULT");
+    inspecting = 1;
+    forbid_payload = !strcmp(root, "skip");
+    if (!strcmp(root, "cleanup")) fault = BUSY;
+    if (!strcmp(root, "error")) fault = WRONG_MODE;
+    struct stat st;
+    assert(!lstat("inspected/" INSTALL_COMMIT_PATH, &st));
+    marker_inode = st.st_ino;
+    unsigned before = open_descriptors();
+    install_request_t request = {.mode = INSTALL_VERIFY_ALL, .disk = argv[3]};
+    install_result_t r = install_run(&request, NULL, NULL);
+    assert(inventories == 1 && r.state == DISK_UNCHANGED && !syncs);
+    if (forbid_payload) {
+        root_result(&r, CHECK_NOT_RUN);
+        assert(r.error == INSTALL_UNSAFE && !mounts && !target_opens);
+    } else {
+        assert(mounts == 1 && unmounts == 1 && target_opens == 1);
+        assert(r.esp.check.stage == STAGE_VERIFY_ESP);
+        if (!strcmp(esp, "match")) assert(r.esp.check.status == CHECK_MATCH && !r.esp.check.error);
+        else if (!strcmp(esp, "error"))
+            assert(r.esp.check.status == CHECK_ERROR && r.esp.check.error == INSTALL_OPEN);
+        else assert(r.esp.check.status == CHECK_MISMATCH && r.esp.cause == ESP_MISMATCH &&
+                    r.esp.mismatch && !strcmp(r.esp.mismatch, esp));
+        if (fault == BUSY) {
+            assert(r.error == INSTALL_CLEANUP && r.stage == STAGE_CLEANUP &&
+                   r.root.check.status == CHECK_ERROR && r.root.check.error == INSTALL_CLEANUP &&
+                   r.root.check.stage == STAGE_CLEANUP && r.root.commit == IDENTITY_UNCHECKED &&
+                   r.root.files == FILES_UNCHECKED && r.root.inspection == INSPECT_UNKNOWN &&
+                   r.root.fstab == FSTAB_UNCHECKED);
+            assert(!rename(TARGET, "inspected"));
+        } else if (fault == WRONG_MODE) {
+            assert(r.root.check.status == CHECK_ERROR && r.error == INSTALL_ROOT &&
+                   r.stage == STAGE_INSPECT && r.detail == r.root.check.detail && r.detail);
+        } else {
+            bool match = !strcmp(root, "match");
+            assert(r.root.check.status == (match ? CHECK_MATCH : CHECK_MISMATCH));
+            assert(r.root.check.stage == STAGE_VERIFY && r.root.commit == IDENTITY_VALID &&
+                   r.root.fstab == FSTAB_VALID && r.root.files == (match ? FILES_MATCH : FILES_FAILED));
+            assert(r.error == (r.esp.check.error ? r.esp.check.error : match ? INSTALL_OK : INSTALL_VERIFICATION));
+            assert(r.stage == (r.esp.check.error ? STAGE_VERIFY_ESP : STAGE_VERIFY));
+        }
+    }
+    int rc = installer_main(argc, argv);
+    if (fault == BUSY) assert(!rename(TARGET, "inspected"));
+    assert(inventories == 2 && !syncs && open_descriptors() == before);
+    assert(mounts == (forbid_payload ? 0 : 2) && unmounts == mounts && target_opens == (int)mounts);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     const char *conflict = getenv("TEST_ROOT_CONFLICT");
     const char *expected_path = getenv("TEST_INVENTORY_PATH");
@@ -781,6 +840,7 @@ int main(int argc, char **argv) {
         assert(argc == 4);
         forbid_payload = 1;
         install_mode_t mode = !strcmp(argv[1], "--inspect") ? INSTALL_INSPECT :
+                              !strcmp(argv[1], "--verify-all") ? INSTALL_VERIFY_ALL :
                               !strcmp(argv[1], "--verify") ? INSTALL_VERIFY : INSTALL_VERIFY_ESP;
         install_request_t request = {.mode = mode, .disk = argv[3]};
         install_result_t r = install_run(&request, NULL, NULL);
@@ -820,6 +880,7 @@ int main(int argc, char **argv) {
         return rc;
     }
     esp_image = getenv("TEST_ESP_IMAGE");
+    if (esp_image && !strcmp(argv[1], "--verify-all")) return verify_all(argc, argv);
     if (esp_image) {
         effective_uid = 1000;
         unsigned before = open_descriptors();

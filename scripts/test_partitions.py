@@ -251,7 +251,7 @@ def inspection_cli(work, binary, marker, table):
             (child / 'partuuid').write_text(f'{uuid.UUID(int=3)}\n')
         for value, _, reason in scan_failures():
             set_scan_result(other / 'partition_table', value)
-            for option in ('--inspect', '--verify', '--verify-esp'):
+            for option in ('--inspect', '--verify', '--verify-esp', '--verify-all'):
                 result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
                                         env=dict(os.environ, TEST_NO_MOUNT='1', TEST_INVENTORY_PATH='/dev/sdb'),
                                         capture_output=True, timeout=5)
@@ -269,7 +269,7 @@ def inspection_cli(work, binary, marker, table):
         env = dict(os.environ, TEST_NO_MOUNT='1')
         if conflict:
             env.update(TEST_ROOT_CONFLICT=conflict, TEST_ROOT_EXTRA=str(extra))
-        for option in ('--inspect', '--verify', '--verify-esp'):
+        for option in ('--inspect', '--verify', '--verify-esp', '--verify-all'):
             result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
                                     env=env, capture_output=True, timeout=5)
             require(result.returncode == 1 and reason in result.stderr and
@@ -372,6 +372,7 @@ def deployment_host(folder, root, cc, cli):
     for invalid in (('--inspect',), ('--inspect', *args[1:]), ('--inspect', *preflight),
                     ('--verify',), ('--verify', *args[1:]), ('--verify', '--inspect', *args[1:3]),
                     ('--verify-esp',), ('--verify-esp', *args[1:]), ('--verify-esp', '--verify', *args[1:3]),
+                    ('--verify-all',), ('--verify-all', *args[1:]), ('--verify-all', '--verify-esp', *args[1:3]),
                     args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install'),
                     preflight[:1], (*preflight, *args[3:]), (*preflight, '--install')):
         result = subprocess.run([binary, *invalid], cwd=work, capture_output=True, timeout=5)
@@ -625,6 +626,55 @@ def deployment_host(folder, root, cc, cli):
     (work / 'offline').rename(live)
 
 
+def verify_all_cli(work, image, guid, offset):
+    inspected = work / 'inspected'
+    shutil.rmtree(inspected)
+    shutil.copytree(work / 'live', inspected, symlinks=True, ignore=shutil.ignore_patterns('szpontinstall'))
+    etc = inspected / 'etc'
+    etc.chmod(0o755)
+    (etc / 'fstab').write_text(f'PARTUUID={guid} / ext2 rw 0 1\n')
+    (etc / 'szpontinstall.commit').write_text(f'SZPONTINSTALL 1\nPARTUUID={guid}\n')
+    for name in ('fstab', 'szpontinstall.commit'):
+        (etc / name).chmod(0o644)
+    shell = inspected / 'bin/sh'
+    good = shell.read_bytes()
+    config = 'boot/limine/limine.conf'
+
+    def check(esp, root, reason=None):
+        env = dict(os.environ, TEST_ESP_IMAGE='missing' if esp == 'error' else str(image),
+                   TEST_ESP_RESULT=esp, TEST_ROOT_RESULT=root)
+        before = sparse_digest(image), shell.read_bytes()
+        result = subprocess.run([work / 'deploy-regression', '--verify-all', '--disk', '/dev/sda'],
+                                cwd=work, env=env, text=True, capture_output=True, timeout=10)
+        require(result.returncode == int(esp != 'match' or root != 'match'), result)
+        require(before == (sparse_digest(image), shell.read_bytes()) and not (work / 'mountdir').exists(), result)
+        for part, status in [('ESP', esp), ('Ext2', root)]:
+            label = {config: 'mismatch', 'cleanup': 'error', 'skip': 'not run'}.get(status, status)
+            require(f'/dev/sda: {part}: {label}' in result.stdout.splitlines(), result)
+        if esp == config:
+            require(f'ESP: file content mismatch: {config}' in result.stderr, result)
+        if reason:
+            require(reason in result.stderr, result)
+
+    mounted = work / 'block/root/mounted'
+    mounted.write_text('1\n')
+    check('skip', 'skip', 'mounted partition')
+    mounted.write_text('0\n')
+    with image.open('r+b', buffering=0) as disk:
+        byte = os.pread(disk.fileno(), 1, offset)
+        for esp in ('match', config):
+            if esp == config:
+                os.pwrite(disk.fileno(), bytes([byte[0] ^ 1]), offset)
+            check(esp, 'match')
+            shell.write_bytes(b'!' + good[1:])
+            check(esp, 'mismatch', 'content verification failed')
+            shell.write_bytes(good)
+        check(config, 'error', 'cannot safely read Ext2')
+        check(config, 'cleanup', 'private mountpoint cleanup failed')
+        os.pwrite(disk.fileno(), byte, offset)
+    check('error', 'match', 'cannot open disk for reading')
+
+
 def verify_esp_cli(work, image, guid, offsets):
     block = work / 'block'
     for name in ('esp', 'root'):
@@ -650,6 +700,7 @@ def verify_esp_cli(work, image, guid, offsets):
     for name in ('sda', 'esp', 'root'):
         (block / name / 'ro').write_text('1\n')
     check()
+    verify_all_cli(work, image, guid, offsets[-1][0])
     check('select a whole disk', device='/dev/esp', opened=False)
     for attr, value, reason in [('esp/start', '4096', 'no matching SzpontOS GPT layout'),
                                 ('esp/partuuid', str(guid), 'ambiguous root PARTUUID'),
@@ -773,7 +824,8 @@ def compile_host(folder):
     deploy_engine = folder / 'deploy_engine.o'
     for obj in [*cli, deploy_engine]:
         source = 'install_engine' if obj == deploy_engine else obj.stem
-        hooks = ['-Dinstall_ext2_uuid=test_ext2_uuid', '-Dgetentropy=test_entropy'] if obj == deploy_engine else []
+        hooks = ['-Dinstall_ext2_uuid=test_ext2_uuid', '-Dgetentropy=test_entropy',
+                 '-Dscandir=test_scandir'] if obj == deploy_engine else []
         subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
                              '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', *hooks, '-c',
                              root / f'userland/szpontinstall/{source}.c', '-o', obj], check=True)

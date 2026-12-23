@@ -444,7 +444,8 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
 }
 
 static bool inspecting(install_mode_t mode) {
-    return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP;
+    return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP ||
+           mode == INSTALL_VERIFY_ALL;
 }
 
 static install_error_t inspect_layout(run_t *run, const device_t *disk, const device_t *list,
@@ -557,6 +558,19 @@ static install_error_t inspect_root(run_t *run, install_target_t *target, instal
     return manifest ? r->root.check.error : error;
 }
 
+/* Cleanup invalidates root. Otherwise prefer operational failures over
+ * mismatches, breaking ties in check order (ESP first). */
+static void aggregate_checks(install_result_t *r) {
+    const install_check_result_t *esp = &r->esp.check, *root = &r->root.check;
+    const install_check_result_t *result = root;
+    if (root->error != INSTALL_CLEANUP &&
+        (esp->status == CHECK_ERROR || (esp->status == CHECK_MISMATCH && root->status != CHECK_ERROR)))
+        result = esp;
+    r->error = result->error;
+    r->stage = result->stage;
+    r->detail = result->detail;
+}
+
 static install_error_t execute(run_t *run, install_mode_t mode, const char *disk,
                                const device_t *list, int count, install_target_t *target,
                                install_manifest_t **manifest, install_boot_t **boot) {
@@ -578,7 +592,11 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
                 return INSTALL_UNSAFE;
             }
             if (mode == INSTALL_VERIFY_ESP) return verify_esp(run, disk, boot);
-            return inspect_root(run, target, mode == INSTALL_VERIFY ? manifest : NULL);
+            if (mode == INSTALL_VERIFY_ALL) {
+                verify_esp(run, disk, boot);
+                r->detail = NULL;
+            }
+            return inspect_root(run, target, mode == INSTALL_INSPECT ? NULL : manifest);
         }
         r->detail = plan_layout(d, &r->plan);
         if (r->detail) return INSTALL_UNSAFE;
@@ -702,6 +720,7 @@ install_result_t install_run(const install_request_t *request, install_progress_
         r->error = INSTALL_CLEANUP;
     } else if (cleanup && !r->error) r->error = INSTALL_CLEANUP;
     else r->stage = last;
+    if (mode == INSTALL_VERIFY_ALL && r->esp.check.status != CHECK_NOT_RUN) aggregate_checks(r);
     if (!r->error) {
         if (mode == INSTALL_WRITE_GPT) r->state = DISK_GPT_VERIFIED;
         if (mode == INSTALL_PREPARE) r->state = DISK_PREPARED;
