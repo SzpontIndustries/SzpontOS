@@ -74,6 +74,50 @@ class PowerLoss(unittest.TestCase):
             self.exercise(dirty=True, lost=True)
 
 
+class M3ProfileSeparation(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.iso = root / 'cli' / 'boot.iso'
+        self.test_iso = root / 'interruption' / 'boot.iso'
+        for medium in (self.iso, self.test_iso):
+            medium.parent.mkdir()
+            for path in installer.m3_inputs(medium).values():
+                path.touch()
+        self.tools = self.enterContext(patch.object(installer, 'check_tools'))
+
+    def assert_blocked(self, medium, reason):
+        with patch.object(tempfile, 'TemporaryDirectory') as work, \
+                patch.object(installer, 'preflight') as install, \
+                self.assertRaisesRegex(SystemExit, f'^BLOCKED M3 preflight: .*{reason}') as error:
+            installer.qualify_m3(self.iso, medium)
+        self.assertIsInstance(error.exception.__cause__, installer.DependencyError)
+        work.assert_not_called()
+        install.assert_not_called()
+
+    def test_directory_aliases(self):
+        build = self.iso.parent
+        (build / 'other.iso').touch()
+        alias = build.parent / 'alias'
+        alias.symlink_to(build, target_is_directory=True)
+        for directory in (alias, self.test_iso.parent / '..' / build.name):
+            with self.subTest(directory=directory):
+                self.assert_blocked(directory / 'other.iso', 'separate build directory')
+
+    def test_shared_iso_in_separate_directories(self):
+        self.test_iso.unlink()
+        self.test_iso.hardlink_to(self.iso)
+        self.assert_blocked(self.test_iso, 'separate ISO')
+
+    def test_identity_errors(self):
+        for kind, results in [('build directory', [PermissionError('denied')]),
+                              ('ISO', [False, PermissionError('denied')])]:
+            with self.subTest(kind=kind), patch.object(Path, 'samefile', side_effect=results):
+                self.assert_blocked(self.test_iso, f'cannot compare {kind} identity.*denied')
+
+    def test_separate_profiles(self):
+        self.assertEqual(installer.m3_preflight(self.iso, self.test_iso), self.tools.return_value)
+
+
 class M3Reporting(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

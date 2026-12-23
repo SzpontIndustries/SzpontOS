@@ -1230,8 +1230,15 @@ def m3_preflight(iso, test_iso):
             for path in m3_inputs(medium).values():
                 if not path.is_file():
                     raise DependencyError(f"missing build artifact: {path}")
-        if build == test_iso.parent or iso.samefile(test_iso):
-            raise DependencyError("interruption requires a separate ISO and build directory")
+        for kind, cli, interruption in (("build directory", build, test_iso.parent),
+                                        ("ISO", iso, test_iso)):
+            try:
+                shared = cli.samefile(interruption)
+            except OSError as exc:
+                raise DependencyError(
+                    f"cannot compare {kind} identity for {cli} and {interruption}: {exc}") from exc
+            if shared:
+                raise DependencyError(f"interruption requires a separate {kind}: {cli} and {interruption}")
         # Probe the exact copy options: coreutils version banners vary by distribution.
         with tempfile.TemporaryDirectory(dir=build) as tmp:
             source, copy = Path(tmp) / "source", Path(tmp) / "copy"
