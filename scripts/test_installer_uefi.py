@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,8 @@ DEPLOY = INSTALL.replace("--install", "--deploy")
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
 VERIFY = "/usr/bin/szpontinstall --verify --disk /dev/sda"
+VERIFY_ESP = "/usr/bin/szpontinstall --verify-esp --disk /dev/sda"
+LIMINE_CONFIG = "boot/limine/limine.conf"
 INIT = "/bin/init"
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
@@ -100,7 +103,7 @@ def inspect(build, image, folder, *, committed=True):
         disk.seek(82)
         require(disk.read(8) == b"FAT32   ", "unexpected ESP format")
     check_esp(esp, folder, build / "szpontos-kernel", Path(__file__).resolve().parents[1] / "limine-bin", guid)
-    config = run("mtype", "-i", esp, "::/boot/limine/limine.conf", stdout=subprocess.PIPE, text=True).stdout
+    config = run("mtype", "-i", esp, f"::/{LIMINE_CONFIG}", stdout=subprocess.PIPE, text=True).stdout
     require(re.findall(r"^ +cmdline: (.*)$", config, re.M) == [
         f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit", "rescue"], "Limine commit policy")
     check_ext2(root)
@@ -438,6 +441,54 @@ def verify_content(iso, image, parts):
         candidate = Path(tmp) / "changed.img"
         boot_variant(image, candidate, parts, "verify-content", mutate_content)
         verify_from_iso(iso, candidate, changed=True)
+
+
+def esp_fault_offsets(image, esp, config):
+    start, stop = esp["start"] * 512, (esp["end"] + 1) * 512
+    require(0 <= start < stop <= image.stat().st_size and config, "invalid ESP bounds or empty Limine config")
+    with image.open("rb") as disk, mmap.mmap(disk.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        offset = data.find(config, start, stop)
+        require(offset >= 0 and data.find(config, offset + 1, stop) == -1,
+                f"expected exactly one copy of {LIMINE_CONFIG} inside ESP")
+    return {"metadata": start + 36, "config": offset}  # FAT32 BPB_FATSz32 and first file byte
+
+
+def verify_esp_from_iso(iso, image, variant, guid):
+    expected = {
+        "valid": f"/dev/sda: ESP: all four boot files match the current ISO and root PARTUUID={guid}. "
+                 "Bootability not verified.",
+        "metadata": "szpontinstall: /dev/sda: ESP: FAT32 metadata mismatch",
+        "config": f"szpontinstall: /dev/sda: ESP: file content mismatch: {LIMINE_CONFIG}",
+    }[variant]
+    before = fingerprint(image)
+    with Guest(iso, f"installer-verify-esp-{variant}", [image], 512) as guest:
+        for _ in range(2):
+            output = guest.command(VERIFY_ESP, status=0 if variant == "valid" else 1, timeout=300)
+            diagnoses = [line for line in output.splitlines()
+                         if line.startswith(("szpontinstall:", "/dev/sda:")) or "ESP:" in line]
+            require(diagnoses == [expected] and not any(stage in output for stage in COMMIT_STAGES),
+                    f"expected {expected}\n{output}")
+            check_iso_cleanup(guest, VERIFY_ESP)
+        guest.poweroff()
+    require(fingerprint(image) == before, f"ISO ESP verification changed the {variant} disk: {guest.log}")
+    print(f"PASS repeated read-only ISO ESP verification: {variant}", flush=True)
+
+
+def verify_esp(iso, image, parts):
+    guid = parts[1]["partuuid"]
+    config = run("mtype", "-i", image.parent / "esp.img", f"::/{LIMINE_CONFIG}", stdout=subprocess.PIPE).stdout
+    offsets = esp_fault_offsets(image, parts[0], config)
+    verify_esp_from_iso(iso, image, "valid", guid)
+    for variant, offset in offsets.items():
+        with tempfile.TemporaryDirectory(prefix="verify-esp-", dir=image.parent) as tmp:
+            candidate = Path(tmp) / f"{variant}.img"
+            sparse_copy(image, candidate)
+            with candidate.open("r+b") as disk:
+                disk.seek(offset)
+                original = disk.read(1)
+                disk.seek(offset)
+                disk.write(bytes([original[0] ^ 1]))
+            verify_esp_from_iso(iso, candidate, variant, guid)
 
 
 def interruption_case(iso, folder, code, template, name, stop):
@@ -844,6 +895,8 @@ def qualify_m3(iso, test_iso):
             inspect_from_iso(iso, image, state="committed")
         with stage("verify-content"):
             verify_content(iso, image, parts)
+        with stage("verify-esp"):
+            verify_esp(iso, image, parts)
         for name in ("commit", "fstab", "metadata", "library"):
             with stage(f"{name}-rescue"):
                 rescue_variants(iso, image, folder, parts, *firmware, name=name)
@@ -869,6 +922,7 @@ def main():
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
     scenario.add_argument("--verify-content", action="store_true", help="verify intact and byte-modified installations")
+    scenario.add_argument("--verify-esp", action="store_true", help="verify intact ESP and FAT32 and Limine faults")
     scenario.add_argument("--commit-rescue", dest="rescue", action="store_const", const="commit",
                           help="boot valid and rejected installation commits")
     scenario.add_argument("--fstab-rescue", dest="rescue", action="store_const", const="fstab",
@@ -900,6 +954,8 @@ def main():
         parts = inspect(iso.parent, image, folder)
         if args.verify_content:
             return verify_content(iso, image, parts)
+        if args.verify_esp:
+            return verify_esp(iso, image, parts)
         if args.duplicate_root_rescue:
             return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
         if args.rescue:

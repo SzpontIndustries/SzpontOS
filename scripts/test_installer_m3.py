@@ -28,7 +28,7 @@ class M3Reporting(unittest.TestCase):
         self.enterContext(patch.object(installer.time, 'monotonic', lambda: self.now))
         self.steps = self.enterContext(patch.multiple(
             installer, m3_preflight=DEFAULT, preflight=DEFAULT, inspect=DEFAULT, inspect_from_iso=DEFAULT,
-            verify_content=DEFAULT, rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
+            verify_content=DEFAULT, verify_esp=DEFAULT, rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
             boot_check=DEFAULT, failures=DEFAULT, interruption=DEFAULT))
         self.steps['m3_preflight'].return_value = ('code', 'template')
 
@@ -105,12 +105,33 @@ class M3Reporting(unittest.TestCase):
         self.steps['interruption'].side_effect = interruption
         self.assertEqual(self.failure('interruption'), [str(self.test_iso.parent / 'installer-stop.json')])
 
+    def test_verify_esp_reuses_installation(self):
+        log = self.iso.parent / 'partitions-installer-verify-esp-config.log'
+
+        def verify(iso, image, parts):
+            log.touch()
+            self.stop()
+
+        self.steps['preflight'].side_effect = self.preflight
+        self.steps['verify_esp'].side_effect = verify
+        self.assertEqual(self.failure('verify-esp'), [str(log)])
+        self.steps['preflight'].assert_called_once()
+        image = self.steps['preflight'].call_args.args[1]
+        for step in ('verify_content', 'verify_esp'):
+            self.steps[step].assert_called_once_with(self.iso, image, self.steps['inspect'].return_value)
+        content, esp = self.snapshot()['stages'][-2:]
+        self.assertEqual((content['name'], content['status']), ('verify-content', 'PASS'))
+        self.assertEqual((esp['name'], esp['status'], esp['duration_s'], esp['artifacts']),
+                         ('verify-esp', 'FAIL', 0.5, [str(log)]))
+        self.steps['rescue_variants'].assert_not_called()
+
     def test_success(self):
         self.steps['preflight'].side_effect = self.preflight
         installer.qualify_m3(self.iso, self.test_iso)
         lines = self.output.getvalue().splitlines()
         stages = [line.removeprefix('RUN M3 ') for line in lines if line.startswith('RUN M3 ')]
         self.assertEqual(stages[-1], 'interruption')
+        self.assertEqual(stages[stages.index('verify-content') + 1], 'verify-esp')
         self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if i == 0 else 0:.3f}s'
                                          for i, name in enumerate(stages)])
         self.assertEqual(lines[-1], f"PASS M3: {', '.join(stages)} (total: 1.250s)")

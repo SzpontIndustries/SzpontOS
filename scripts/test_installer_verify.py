@@ -9,7 +9,7 @@ from unittest.mock import Mock, call, patch
 from disk_test import check_ext2, inode
 from test_installer_uefi import (FSTAB, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
-                                 mutate_commit, mutate_metadata)
+                                 esp_fault_offsets, mutate_commit, mutate_metadata, verify_esp, verify_esp_from_iso)
 
 
 MISSING = "/dev/sda: Root fstab matches; no commit marker. Installation is uncommitted."
@@ -22,6 +22,83 @@ REQUIRES_FSTAB = "File comparison requires a matching root entry in /etc/fstab."
 SOURCE = "Checking the current ISO manifest and live files..."
 START = "Verifying 123456 bytes on /dev/sda2..."
 DONE = "Verified: 123/123 entries"
+
+
+class EspVerificationTest(unittest.TestCase):
+    guid = "12345678-1234-4567-89ab-123456789abc"
+    valid = f"/dev/sda: ESP: all four boot files match the current ISO and root PARTUUID={guid}. Bootability not verified."
+    metadata = "szpontinstall: /dev/sda: ESP: FAT32 metadata mismatch"
+    mismatch = "szpontinstall: /dev/sda: ESP: file content mismatch: boot/limine/limine.conf"
+
+    def setUp(self):
+        self.image = Path(self.enterContext(tempfile.TemporaryDirectory())) / "installed.img"
+        self.esp = {"start": 2, "end": 4}
+        self.config = f"cmdline: root=PARTUUID={self.guid}\n".encode()
+        self.image.write_bytes(self.config.ljust(2560, b"\0") + self.config)
+
+    def test_requires_unique_complete_config_inside_esp(self):
+        original = self.image.read_bytes()
+        for positions in ((), (1024, 1700), (1023,), (2561 - len(self.config),)):
+            data = bytearray(original)
+            for pos in positions:
+                data[pos:pos + len(self.config)] = self.config
+            self.image.write_bytes(data)
+            with self.subTest(positions=positions), self.assertRaisesRegex(RuntimeError, "exactly one"):
+                esp_fault_offsets(self.image, self.esp, self.config)
+            self.assertEqual(self.image.read_bytes(), data)
+
+    @patch("test_installer_uefi.Guest")
+    def test_independent_single_byte_faults(self, guest_class):
+        data = bytearray(self.image.read_bytes())
+        pos = 2560 - len(self.config)
+        data[pos:2560] = self.config
+        self.image.write_bytes(data)
+        sessions = []
+
+        def session(iso, name, images, sector):
+            sessions.append((name, images[0].read_bytes()))
+            return guest_class.return_value
+
+        guest_class.side_effect = session
+        guest = guest_class.return_value.__enter__.return_value
+        responses, calls = [], []
+        for status, result in ((0, self.valid), (1, self.metadata), (1, self.mismatch)):
+            responses.extend([result, "rootfs on / type ramfs", "bin etc usr"] * 2)
+            calls.extend([call("/usr/bin/szpontinstall --verify-esp --disk /dev/sda", status=status, timeout=300),
+                          call("mount"), call("ls /")] * 2)
+        guest.command.side_effect = responses
+        with patch("test_installer_uefi.run") as run:
+            run.return_value.stdout = self.config
+            verify_esp(None, self.image, [self.esp, {"partuuid": self.guid}])
+        self.assertEqual(guest.command.call_args_list, calls)
+        self.assertEqual(guest.poweroff.call_count, 3)
+        self.assertEqual(self.image.read_bytes(), data)
+        self.assertEqual(len(sessions), 3)
+        for (name, actual), (variant, offset) in zip(sessions, [("valid", None), ("metadata", 1060), ("config", pos)]):
+            expected = data.copy()
+            if offset is not None:
+                expected[offset] ^= 1
+            self.assertEqual(name, f"installer-verify-esp-{variant}")
+            self.assertEqual(actual, expected)
+
+    @patch("test_installer_uefi.Guest")
+    def test_rejects_wrong_diagnosis_and_side_effects(self, guest_class):
+        guest = guest_class.return_value.__enter__.return_value
+        for variant, output in (("valid", self.valid.replace(self.guid, "wrong")), ("config", self.metadata),
+                                ("metadata", self.mismatch), ("config", self.mismatch + "\n" + self.valid),
+                                ("config", self.mismatch.replace("limine.conf", "other")),
+                                ("metadata", self.metadata + "\n" + self.metadata)):
+            guest.command.side_effect = [output]
+            with self.subTest(output=output), self.assertRaises(RuntimeError):
+                verify_esp_from_iso(None, self.image, variant, self.guid)
+        for cleanup in (["type ext2"], ["rootfs", "bin install"]):
+            guest.command.side_effect = [self.valid, *cleanup]
+            with self.assertRaises(RuntimeError):
+                verify_esp_from_iso(None, self.image, "valid", self.guid)
+        guest.command.side_effect = [self.valid, "rootfs", "bin"] * 2
+        guest.poweroff.side_effect = lambda: self.image.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "changed the valid disk"):
+            verify_esp_from_iso(None, self.image, "valid", self.guid)
 
 
 class VerificationTest(unittest.TestCase):

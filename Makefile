@@ -155,6 +155,10 @@ check-installer-uefi: iso-cli
 check-installer-verify-content: iso-cli
 	@python3 scripts/test_installer_uefi.py --verify-content $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-verify-esp
+check-installer-verify-esp: iso-cli
+	@python3 scripts/test_installer_uefi.py --verify-esp $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-commit-rescue
 check-installer-commit-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --commit-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
