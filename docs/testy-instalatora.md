@@ -46,6 +46,18 @@ konfiguracje QEMU i zrzuty PPM pozostają w wypisanym katalogu `build/desktop-ue
 Po przekroczeniu limitu oczekiwania na komunikat konsoli test podaje wzorzec,
 limit i ścieżkę logu. Jeśli QMP odpowiada, zapisuje też ekran błędu.
 
+`make check-installer-desktop-boot` (`--desktop-boot`) wykonuje tę samą instalację
+z ISO i inspekcję offline, ale sprawdza trwałość bez logowania do pulpitu.
+Oba rozruchy OVMF używają jednego dysku AHCI, bez ISO i osobnego obrazu `/home`,
+z 2 GiB RAM i VirtIO VGA. Test wymaga właściwego PARTUUID, PID 1 z `/dev/sda2`,
+Ext2 zamontowanego jako `/` w trybie `rw` i gotowości `szpontlogin` niezależnie
+od kolejności komunikatów GUI i powłoki. Rescue, przedwczesne zakończenie X11
+lub przekroczenie limitu oczekiwania (180 s na powłokę i 180 s na GUI) to błąd.
+W pierwszym rozruchu test zapisuje losowy znacznik w `/home/szpont`, wykonuje
+`sync` i `poweroff`. W drugim porównuje treść i liczbę bajtów pliku, w tym
+końcowy znak nowej linii. W `build/desktop-uefi-*` pozostają osobne pary
+`.log` i `.json` dla `first` i `reboot` z konsolą szeregową i konfiguracją QEMU.
+
 ## Profile narzędzi hosta
 
 `make check-installer-docs` sprawdza lokalne odnośniki i porównuje przykłady poleceń

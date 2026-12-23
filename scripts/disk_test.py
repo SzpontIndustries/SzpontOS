@@ -83,6 +83,7 @@ def assemble_image(image, candidate, part, root):
 
 class Guest:
     boot_timeout = 40
+    fatal_serial = None
 
     def machine_args(self, cpus, desktop):
         if desktop:
@@ -139,6 +140,8 @@ class Guest:
         deadline = time.monotonic() + timeout
         while True:
             text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", self.output[offset:].decode(errors="replace")).replace("\r", "")
+            if self.fatal_serial and (failure := self.fatal_serial.search(text)):
+                raise RuntimeError(f"boot failed: {failure[0]}, see {self.log}")
             if re.search(pattern, text):
                 return text
             if len(self.output) - offset >= MIB:
@@ -204,6 +207,8 @@ class UefiGuest(Guest):
                 "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
                 "-drive", f"if=pflash,format=raw,file={str(variables).replace(',', ',,')}",
                 ]
+        if desktop:
+            args.extend(["-vga", "virtio"])
         if spare:
             args.extend(["-drive", f"if=none,id=spare,format=raw,file={str(spare).replace(',', ',,')},file.locking=on",
                          "-device", "ide-hd,drive=spare,bus=ide.0"])

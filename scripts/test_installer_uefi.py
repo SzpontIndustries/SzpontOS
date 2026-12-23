@@ -258,6 +258,8 @@ def desktop_install(iso, image, folder):
 
 
 class InstalledDesktop(UefiGuest, DesktopControls):
+    fatal_serial = re.compile(r"SzpontOS UEFI rescue:|Graphical (?:desktop )?session terminated|X11 session ended")
+
     def __init__(self, directory, image, variables, code, phase):
         self.directory = directory
         super().__init__(directory, image, variables, code, 4, phase,
@@ -281,29 +283,41 @@ class InstalledDesktop(UefiGuest, DesktopControls):
             super().__exit__(kind, error, traceback)
 
 
-def desktop_boot(iso, image, folder, code, template):
+def desktop_boot(iso, image, folder, code, template, *, editor=False):
     guid = desktop_install(iso, image, folder)
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
     artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=iso.parent))
     print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
-    path = "/home/szpont/desktop-check.txt"
     token = "desktop-" + uuid.uuid4().hex
+    path = "/home/szpont/desktop-check.txt" if editor else f"/home/szpont/{token}.txt"
     for phase in ("first", "reboot"):
         with InstalledDesktop(artifacts, image, variables, code, phase) as guest:
+            # Xorg startup output on COM1 can splice into shell status lines.
+            guest.wait(LOGIN_READY, timeout=guest.boot_timeout)
             check_running_root(guest, guid, "/dev/sda2")
-            guest.wait(LOGIN_READY, timeout=180)
-            time.sleep(.8)
-            guest.capture(phase + "-login")
-            guest.login()
-            guest.capture(phase + "-desktop")
-            if phase == "first":
-                guest.save_document(path, token)
-                guest.capture("first-szpontedit")
-                guest.key("alt", "f4")
-            output = guest.command(f"cat {path}")
-            require(token in output.splitlines(), f"{phase}: incorrect SzpontEdit document, see {guest.log}")
-            guest.logout()
+            guest.fatal_serial = None  # Logout and poweroff can now end X11 normally.
+            if editor:
+                time.sleep(.8)
+                guest.capture(phase + "-login")
+                guest.login()
+                guest.capture(phase + "-desktop")
+                if phase == "first":
+                    guest.save_document(path, token)
+                    guest.capture("first-szpontedit")
+                    guest.key("alt", "f4")
+                output = guest.command(f"cat {path}")
+                require(token in output.splitlines(), f"{phase}: incorrect SzpontEdit document, see {guest.log}")
+                guest.logout()
+            elif phase == "first":
+                guest.command(f"echo {token} > {path}")
+                guest.command("/bin/sync")
+            else:
+                output = guest.command(f"cat {path}")
+                size = guest.command(f"wc -c {path}")
+                require(f"\n{token}\n" in output and
+                        any(line.split() == [str(len(token) + 1), path] for line in size.splitlines()),
+                        f"incorrect desktop marker: {path}, see {guest.log}")
             guest.poweroff()
         print(f"PASS UEFI desktop without ISO: {phase}, installed root, login and {path}", flush=True)
 
@@ -1386,6 +1400,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--gui", action="store_true", help="exercise X11 confirmation and installation on two disks")
     scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across disk-only UEFI boots")
+    scenario.add_argument("--desktop-boot", action="store_true", help="verify szpontlogin and home persistence across disk-only UEFI boots")
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
@@ -1427,8 +1442,8 @@ def main():
         image = folder / "installed.img"
         if args.gui:
             return gui_install(iso, image, folder)
-        if args.desktop:
-            return desktop_boot(iso, image, folder, *firmware)
+        if args.desktop or args.desktop_boot:
+            return desktop_boot(iso, image, folder, *firmware, editor=args.desktop)
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:
