@@ -7,8 +7,12 @@
 #define INSTALL_FSTAB_LIMIT 4096
 #define INSTALL_FSTAB_FORMAT "PARTUUID=%s / ext2 rw 0 1\n"
 
+static inline bool valid_etc_permissions(uid_t uid, gid_t gid, mode_t mode) {
+    return uid == 0 && gid == 0 && !(mode & 0022);
+}
+
 static inline bool valid_etc_metadata(const struct stat *st) {
-    return S_ISDIR(st->st_mode) && st->st_uid == 0 && st->st_gid == 0 && !(st->st_mode & 0022);
+    return S_ISDIR(st->st_mode) && valid_etc_permissions(st->st_uid, st->st_gid, st->st_mode);
 }
 
 static inline bool valid_fstab_metadata(const struct stat *st) {

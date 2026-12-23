@@ -146,6 +146,13 @@ def validate_deployment(members):
     for path in RUNTIME_DIRS:
         if path not in entries or not entries[path].isdir():
             raise ValueError(f'missing or invalid install directory: {os.fsdecode(path)}')
+    etc = entries.get(b'etc')
+    if not etc or not etc.isdir():
+        raise ValueError('missing or invalid install directory: etc')
+    if etc.uid != 0 or etc.gid != 0:
+        raise ValueError(f'etc: expected root:root, got UID {etc.uid}, GID {etc.gid}')
+    if etc.mode & 0o022:
+        raise ValueError(f'etc: group or other write access in mode {etc.mode:04o}')
     for path in (b'lib/libc.so', b'lib/libm.so'):
         validate_library(entries, path)
     for path in (b'bin/init', b'bin/sh', b'etc/rc', b'etc/ttys'):

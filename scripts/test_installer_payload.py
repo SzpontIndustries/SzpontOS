@@ -15,7 +15,7 @@ import zlib
 from make_initramfs import (ESP_BUDGET, create_initramfs, deployment_manifest,
                             installer_payload, validate_deployment)
 from make_system_disk import rescue_archive
-from rescue_archive import add_boot_dirs
+from rescue_archive import add_boot_dirs, fix_ownership
 import verify_rootfs as layout
 
 
@@ -23,6 +23,17 @@ import verify_rootfs as layout
 MAX_COMPONENT = 'x' * 125 + 'ą'
 MAX_PATH = MAX_COMPONENT + '/' + 'y' * 118
 MOUNT_DIRS = ('dev', 'proc', 'sys', 'tmp', 'run', 'rescue', 'mnt', 'var/run')
+
+# Mode, UID, GID and generator diagnostic (None means valid).
+ETC_CASES = (
+    (0o755, 0, 0, None),
+    (0o750, 0, 0, None),
+    (0o755, 1000, 0, 'UID 1000'),
+    (0o755, 0, 1000, 'GID 1000'),
+    (0o775, 0, 0, 'write access'),
+    (0o757, 0, 0, 'write access'),
+    (0o777, 0, 0, 'write access'),
+)
 
 
 def add_library_targets(root):
@@ -64,6 +75,9 @@ LIBRARY_CASES = (
 
 def invalid_manifests():
     """Path to remove and records to add to a valid deployment tree."""
+    yield 'etc', []
+    for kind in ('f', 'l'):
+        yield 'etc', [('etc', kind)]
     for name in MOUNT_DIRS:
         yield name, []
         for kind in ('f', 'l'):
@@ -171,12 +185,23 @@ class InstallerPayload(unittest.TestCase):
         (self.root / 'lib/libpthread.so').symlink_to('libc.so')
         with tarfile.open(fileobj=io.BytesIO(), mode='w') as archive:
             for path in self.root.iterdir():
-                archive.add(path, arcname=path.name)
+                archive.add(path, arcname=path.name, filter=fix_ownership)
             add_boot_dirs(archive)
             members = [m for m in archive.getmembers() if m.name != 'etc/fstab']
         data = deployment_manifest(self.root, members)
         paths = [row[0].rstrip(b'\0') for row in self.records(data, b'SZDEP001', '<15x256s105x')]
         self.assertIn(os.fsencode(MAX_PATH), paths)
+        without_etc = [m for m in members if m.name != 'etc']
+        for mode, uid, gid, reason in ETC_CASES:
+            with self.subTest(mode=oct(mode), uid=uid, gid=gid):
+                etc = tarfile.TarInfo('etc')
+                etc.type = tarfile.DIRTYPE
+                etc.mode, etc.uid, etc.gid = mode, uid, gid
+                if reason is None:
+                    deployment_manifest(self.root, without_etc + [etc])
+                else:
+                    with self.assertRaisesRegex(ValueError, f'etc: .*{reason}'):
+                        deployment_manifest(self.root, without_etc + [etc])
         for library, target, reason in LIBRARY_CASES:
             with self.subTest(library=library, target=target):
                 link = tarfile.TarInfo(library)

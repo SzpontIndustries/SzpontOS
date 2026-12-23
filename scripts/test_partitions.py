@@ -181,7 +181,8 @@ def boot_source_host(work, binary):
 def deployment_host(folder, root, cc, cli):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
-    from test_installer_payload import LIBRARY_CASES, MAX_PATH, MOUNT_DIRS, add_library_targets, invalid_manifests
+    from test_installer_payload import (ETC_CASES, LIBRARY_CASES, MAX_PATH, MOUNT_DIRS,
+                                        add_library_targets, invalid_manifests)
     work = folder / 'deploy-host'
     live = work / 'live'
     for name in (*MOUNT_DIRS, 'bin', 'etc', 'lib', MAX_PATH):
@@ -281,6 +282,18 @@ def deployment_host(folder, root, cc, cli):
     def write_rows(changed):
         body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
         manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
+
+    without_etc = [row for row in rows if row[6].rstrip(b'\0') != b'etc']
+    for mode, uid, gid, reason in ETC_CASES:
+        write_rows(without_etc + [(0, 0, mode, uid, gid, b'd', b'etc', b'')])
+        if reason is None:
+            check_preflight()
+            continue
+        for command in (('--verify-source',), preflight, ('--deploy', *args[1:]), args):
+            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+            require(result.returncode == 1 and 'etc: invalid manifest entry' in result.stderr and
+                    'GPT: writing' not in result.stdout and not os.path.lexists(mountpoint),
+                    f'etc {mode:04o} {uid}:{gid}: {result}')
 
     for library, target, reason in LIBRARY_CASES:
         path = live / library
