@@ -34,7 +34,7 @@ static int no_space(struct statfs *stats) {
 
 #define TARGET "mounted"
 #define MARKER TARGET "/etc/szpontinstall.commit"
-enum fault { NONE, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT };
+enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT };
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
 static ino_t partition;
@@ -196,6 +196,29 @@ static void boot_readers(void) {
     assert(open("/dev/null", O_RDONLY) == next && !close(next));
 }
 
+static void capacity_tests(void) {
+    install_manifest_t *m = calloc(1, sizeof(*m) + sizeof(entry_t));
+    assert(m);
+    m->count = 1;
+    m->entries[0].kind = 'f';
+    const struct { uint32_t size; uint64_t blocks; } cases[] = {
+        {0, 1}, {1, 2}, {12 * 4096, 13}, {12 * 4096 + 1, 17},
+        {UINT32_MAX, 1 + 1048576 + 3 + 1024}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        m->entries[0].size = cases[i].size;
+        install_requirements_t deploy, install;
+        assert(install_requirements(m, false, &deploy));
+        assert(deploy.blocks == cases[i].blocks + 2 && deploy.inodes == 2);
+        assert(install_requirements(m, true, &install));
+        assert(install.blocks == deploy.blocks + 2 && install.inodes == deploy.inodes + 1);
+        assert(install_capacity_ok(install, install.blocks, install.inodes));
+        assert(!install_capacity_ok(install, install.blocks - 1, install.inodes));
+        assert(!install_capacity_ok(install, install.blocks, install.inodes - 1));
+    }
+    free(m);
+}
+
 static void metadata_tests(install_manifest_t *m) {
     assert(!lookup(m, m->count, FSTAB));
     unsigned i = lookup(m, m->count, "etc/rc") - m->entries;
@@ -210,12 +233,6 @@ static void metadata_tests(install_manifest_t *m) {
     assert(make_fstab(&table, &root));
     assert(!strcmp(table.text, "PARTUUID=01234567-89ab-4cde-8012-3456789abcde / ext2 rw 0 1\n"));
     assert(!table.entry.uid && !table.entry.gid && table.entry.mode == 0644);
-    available.f_bavail = m->blocks + 1;
-    available.f_ffree = m->count + 1;
-    assert(mounted_pass(m, &root, &table, COPY_SYSTEM, false) < 0);
-    available.f_bavail++;
-    available.f_ffree--;
-    assert(mounted_pass(m, &root, &table, COPY_SYSTEM, false) < 0);
 
     /* The host fixture runs without privileges. */
     table.entry.uid = getuid();
@@ -240,14 +257,18 @@ static void metadata_tests(install_manifest_t *m) {
 static void commit_tests(install_manifest_t *m) {
     install_root_t root = {.partuuid = "01234567-89ab-4cde-8012-3456789abcde"};
     root.ext2_uuid[15] = 1;
-    available.f_bavail = m->blocks + 4;
-    available.f_ffree = m->count + 2;
     const struct { bool commit; enum fault fault; unsigned passes, syncs; } cases[] = {
+        {false, LOW_BLOCKS, 1, 0}, {true, LOW_INODES, 1, 0},
         {false, NONE, 2, 1}, {true, BAD_SYSTEM, 2, 1}, {true, BAD_UUID, 2, 1},
         {true, SHORT_COMMIT, 3, 1}, {true, SYNC_ERROR, 3, 2}, {true, BAD_COMMIT, 4, 2}, {true, NONE, 4, 2}
     };
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         fault = cases[i].fault;
+        install_requirements_t need;
+        assert(install_requirements(m, cases[i].commit, &need));
+        assert(install_capacity_ok(need, need.blocks, need.inodes));
+        available.f_bavail = need.blocks - (fault == LOW_BLOCKS);
+        available.f_ffree = need.inodes - (fault == LOW_INODES);
         mounts = unmounts = syncs = short_write = 0;
         int fd = open("partition", O_CREAT | O_TRUNC | O_WRONLY, 0600);
         struct stat st;
@@ -257,6 +278,7 @@ static void commit_tests(install_manifest_t *m) {
         assert(pwrite(fd, root.ext2_uuid, 16, 1024 + 104) == 16 && !close(fd));
         assert((install_deploy(m, "partition", &root, cases[i].commit) == 0) == (fault == NONE));
         assert(mounts == cases[i].passes && unmounts == mounts && syncs == cases[i].syncs);
+        if (mounts == 1) assert(access(TARGET "/bin", F_OK) && errno == ENOENT);
         if (mounts == 2) assert(access(MARKER, F_OK) && errno == ENOENT);
         if (mounts == 4 && fault == NONE) {
             assert(valid_install_commit(MARKER, root.partuuid));
@@ -283,6 +305,7 @@ int main(int argc, char **argv) {
     assert(installer_main(6, install) == 1 && !target_opens);
     effective_uid = 0;
     boot_readers();
+    capacity_tests();
     source_failures();
     install_manifest_t *m = install_manifest_load();
     assert(m && !lookup(m, m->count, "tmp/session"));

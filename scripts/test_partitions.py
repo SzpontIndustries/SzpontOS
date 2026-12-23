@@ -257,6 +257,22 @@ def install_host(work, parser, sector):
         for key, value in attrs.items():
             (work / name / key).write_text(f'{value}\n')
     image = work / 'install.img'
+    with image.open('w+b', buffering=0) as disk:
+        disk.truncate(total * sector)
+        ends = (0, total * sector - MIB)
+        for offset in ends:
+            disk.seek(offset)
+            disk.write(b'\xa5' * MIB)
+        before = [digest(image, offset, MIB) for offset in ends]
+        for mode in ('deploy', 'install'):
+            for resource in ('blocks', 'inodes'):
+                case = f'{mode}-{resource}'
+                result = subprocess.run([parser, 'installer', case, str(sector), str(total)], cwd=work,
+                                        stdin=disk, capture_output=True, text=True, timeout=15)
+                require(result.returncode == 0 and 'insufficient Ext2 capacity: required' in result.stderr
+                        and 'available' in result.stderr and 'disk was not modified' in result.stderr
+                        and 'GPT: writing' not in result.stdout, f'{case}: {result.stderr} {result.stdout}')
+                require(before == [digest(image, offset, MIB) for offset in ends], f'{case}: GPT regions changed')
     for case, error in [('install-esp', 'ESP: verification read failed'), ('install-rescan', 'rescan failed'),
                         ('install-deploy', 'deployment incomplete'), ('install', None)]:
         with image.open('w+b', buffering=0) as disk:
@@ -303,7 +319,8 @@ def compile_host(folder):
     deploy = folder / 'install_deploy.o'
     subprocess.run(cc + ['-DLIVE_ROOT="live"', '-Dinstall_deploy=unused_deploy', '-c',
                          root / 'userland/szpontinstall/install_deploy.c', '-o', deploy], check=True)
-    subprocess.run(cc + ['-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
+    subprocess.run(cc + ['-Dinstall_ext2_geometry=real_ext2_geometry',
+                         '-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
                          '-Dfree=test_ext_free', '-c', root / 'userland/szpontinstall/install_ext2.c',
                          '-o', ext], check=True)
     subprocess.run(cc + ['-Dcalloc=test_fat_calloc', '-Dfree=test_fat_free', '-c',

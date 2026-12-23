@@ -17,6 +17,10 @@ typedef struct {
     uint32_t free_blocks, free_inodes;
 } ext2_geometry_t;
 
+static inline uint32_t install_ext2_reserved_blocks(ext2_geometry_t g) {
+    return g.blocks / 20; /* 5% reserved for root */
+}
+
 /* Partition-relative block numbers; super_offset is in bytes. UINT64_MAX
  * denotes a group without a superblock or descriptor table. */
 typedef struct {

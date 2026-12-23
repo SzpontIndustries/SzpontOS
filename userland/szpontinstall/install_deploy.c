@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #include "install_deploy.h"
+#include "install_ext2.h"
 #include "../install_commit.h"
 #include "install_crc32.h"
 #include <errno.h>
@@ -34,7 +35,7 @@ _Static_assert(sizeof(entry_t) == 376, "deployment record layout");
 
 struct install_manifest {
     unsigned count;
-    uint64_t bytes, blocks;
+    uint64_t bytes;
     entry_t entries[];
 };
 
@@ -128,11 +129,7 @@ static int validate(install_manifest_t *m, const char *source) {
         char path[256];
         if (snprintf(path, sizeof(path), "%s/%s", source, e->path) >= 256) return fail("path too long", e->path);
         if (check_entry(e, path, false) || (e->kind == 'f' && stream(e, path, NULL))) return -1;
-        m->bytes += e->size;
-        /* Prepared Ext2 uses 4K blocks and 1024 pointers per indirect block.
-         * Allow a directory block per entry plus indirect addressing overhead. */
-        uint64_t data = (e->size + 4095ULL) / 4096;
-        m->blocks += 1 + data + (data > 12 ? 3 + data / 1024 : 0);
+        if (__builtin_add_overflow(m->bytes, e->size, &m->bytes)) return fail("size overflow", path);
     }
     const char *required[] = {"bin/init", "bin/sh", "lib/libc.so", "lib/libm.so", "etc/rc", "etc/ttys",
                               "dev", "proc", "sys", "mnt", "tmp", "var/run"};
@@ -173,6 +170,31 @@ invalid:
 
 install_manifest_t *install_manifest_load(void) {
     return load(LIVE_ROOT MANIFEST, LIVE_ROOT);
+}
+
+bool install_requirements(const install_manifest_t *m, bool commit, install_requirements_t *out) {
+    if (!m || !out) return false;
+    /* fstab and, for --install, the commit each need data and directory space. */
+    uint64_t generated = commit ? 2 : 1;
+    install_requirements_t need = {2 * generated, generated + m->count};
+    for (unsigned i = 0; i < m->count; i++) {
+        /* Widen the 32-bit size before rounding. Allow one directory block
+         * per entry and indirect addressing beyond the 12 direct pointers. */
+        uint64_t size = m->entries[i].size;
+        uint64_t data = (size + INSTALL_EXT2_BLOCK - 1) / INSTALL_EXT2_BLOCK;
+        uint64_t cost = 1 + data + (data > 12 ? 3 + data / 1024 : 0);
+        if (__builtin_add_overflow(need.blocks, cost, &need.blocks)) return false;
+    }
+    *out = need;
+    return true;
+}
+
+bool install_capacity_ok(install_requirements_t need, uint64_t blocks, uint64_t inodes) {
+    if (blocks >= need.blocks && inodes >= need.inodes) return true;
+    fprintf(stderr, "szpontinstall: insufficient Ext2 capacity: required %lu blocks, %lu inodes; "
+                    "available %lu blocks, %lu inodes\n", (unsigned long)need.blocks, (unsigned long)need.inodes,
+                    (unsigned long)blocks, (unsigned long)inodes);
+    return false;
 }
 
 /* Without an output path this is the read-only verification pass. */
@@ -286,15 +308,16 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
     struct statfs fs;
     if (statfs(TARGET, &fs)) return io_failure("statfs", TARGET);
-    if (fs.f_type != 0xef53 || fs.f_bsize != 4096 || memcmp(&fs.f_fsid, root->ext2_uuid, sizeof(fs.f_fsid)) ||
+    if (fs.f_type != 0xef53 || fs.f_bsize != INSTALL_EXT2_BLOCK || memcmp(&fs.f_fsid, root->ext2_uuid, sizeof(fs.f_fsid)) ||
         !!(fs.f_flags & MS_RDONLY) != verify) return fail("unexpected Ext2 identity or mount mode", TARGET);
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
         if (commit_pass(root, verify)) return -1;
     } else {
-        /* Allow a data block and directory expansion per generated file. */
-        unsigned extra = commit ? 2 : 1;
-        if (!verify && (fs.f_bavail < m->blocks + 2 * extra || fs.f_ffree < m->count + extra))
-            return fail("insufficient space or free inodes for system", TARGET);
+        if (!verify) {
+            install_requirements_t need;
+            if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", TARGET);
+            if (!install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
+        }
         if (populate(m, LIVE_ROOT, TARGET, verify)) return -1;
         if (deploy_fstab(table, TARGET "/" FSTAB, verify)) return -1;
     }

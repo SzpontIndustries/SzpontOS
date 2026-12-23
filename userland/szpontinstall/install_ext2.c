@@ -91,7 +91,7 @@ static void le32(uint8_t *p, uint32_t value) {
 static void superblock(uint8_t *s, ext2_geometry_t g, uint32_t index) {
     le32(s, g.groups * g.inodes_per_group);
     le32(s + 4, g.blocks);
-    le32(s + 8, g.blocks / 20); /* 5% reserved for root */
+    le32(s + 8, install_ext2_reserved_blocks(g));
     le32(s + 12, g.free_blocks);
     le32(s + 16, g.free_inodes);
     le32(s + 24, 2); /* log block and fragment sizes relative to 1024 */

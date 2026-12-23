@@ -441,7 +441,7 @@ static const char *rescan_reserved(int fd, const char *name, layout_t plan, cons
 }
 
 static const char *write_reserved(int fd, const device_t *before, bool prepare, const char **reboot,
-                                  prepared_t *prepared, const install_boot_t *boot) {
+                                  prepared_t *prepared, const install_manifest_t *manifest, const install_boot_t *boot) {
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0)
         return "cannot reserve whole disk for exclusive writing";
 
@@ -455,6 +455,19 @@ static const char *write_reserved(int fd, const device_t *before, bool prepare, 
     if (current.size != before->size || current.sector != before->sector ||
         strcmp(current.table, before->table) || strcmp(current.model, before->model))
         return "disk metadata changed while acquiring reservation";
+
+    if (manifest) {
+        ext2_geometry_t g;
+        error = ext2_error(install_ext2_geometry(plan, &g));
+        if (error) return error;
+        install_requirements_t need;
+        if (!install_requirements(manifest, boot != NULL, &need)) return "invalid Ext2 requirements";
+        /* Match Ext2 statfs.f_bavail, which excludes the root reserve. */
+        uint64_t reserve = install_ext2_reserved_blocks(g);
+        uint64_t available = g.free_blocks > reserve ? g.free_blocks - reserve : 0;
+        if (!install_capacity_ok(need, available, g.free_inodes))
+            return "system does not fit on Ext2; disk was not modified";
+    }
 
     uint8_t *metadata = prepared->metadata;
     error = install_gpt(plan, metadata, INSTALL_GPT_MAX, getentropy);
@@ -581,7 +594,7 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
         int fd = open(disk, O_RDWR);
         if (fd < 0) error = "cannot open disk for reading and writing";
         else {
-            error = write_reserved(fd, d, mode != WRITE_GPT, &reboot, &prepared, boot);
+            error = write_reserved(fd, d, mode != WRITE_GPT, &reboot, &prepared, manifest, boot);
             if (close(fd) < 0 && !error)
                 error = mode != WRITE_GPT ? "close failed after formatting; disk modified, reboot to rescan"
                                              : "close failed after verified GPT write; reboot to rescan";

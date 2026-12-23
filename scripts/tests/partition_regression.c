@@ -778,6 +778,19 @@ static unsigned writes, uuid_requests, buffers, releases, target_checks;
 static unsigned fat_buffers, fat_releases, fail_write_stage;
 static bool installing, deployed, esp_synced, esp_verified;
 
+/* A real minimum-size root exceeds the small host manifest. Constrain only
+ * the free counts returned to the CLI after validating the actual plan. */
+ext2_result_t real_ext2_geometry(layout_t plan, ext2_geometry_t *out);
+ext2_result_t install_ext2_geometry(layout_t plan, ext2_geometry_t *out) {
+    ext2_result_t rc = real_ext2_geometry(plan, out);
+    if (cli_case && rc == EXT2_OK) {
+        CHECK(reserved && !writes && plan.total == geometry.sector_count);
+        if (strstr(cli_case, "-blocks")) out->free_blocks = install_ext2_reserved_blocks(*out) + 1;
+        if (strstr(cli_case, "-inodes")) out->free_inodes = 1;
+    }
+    return rc;
+}
+
 /* Stop at the mount boundary, after the whole-disk descriptor is closed. */
 int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root, bool commit) {
     CHECK(commit);
@@ -856,6 +869,13 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     if (!strcmp(scenario, "write-ext")) fail_write_stage = 3;
     char *args[] = {"szpontinstall", installing ? "--install" : gpt ? "--write-gpt" : "--prepare-disk",
                     "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
+    if (strstr(scenario, "-blocks") || strstr(scenario, "-inodes")) {
+        if (!installing) args[1] = "--deploy";
+        CHECK(installer_main(6, args) == 1);
+        CHECK(reserved && !target_checks && !writes && !rescanned && !deployed);
+        CHECK(fcntl(device_fd, F_GETFD) == -1 && errno == EBADF);
+        return;
+    }
     if (installing) {
         CHECK(installer_main(6, args) == (strcmp(scenario, "install") != 0));
         CHECK(reserved && writes && target_checks == 4 && fat_buffers == 2 && fat_releases == 2 && releases == 1);
