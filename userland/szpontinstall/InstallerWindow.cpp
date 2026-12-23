@@ -1,11 +1,13 @@
 #include <SzpontUI/SzpontUI.hpp>
-#include <cerrno>
+#include <SzpontUI/Platform/X11Backend.hpp>
+#include <cstdio>
 #include <cstdlib>
-#include <sys/wait.h>
 #include <unistd.h>
-#include "szpontinstall.h"
+#include "install_gui_controller.h"
 
 using namespace SzpontUI;
+
+extern "C" bool install_gui_filter(const void *native_event, unsigned long window, const char *path);
 
 class InstallerWindow final : public Window {
     install_view_t view{};
@@ -15,16 +17,27 @@ class InstallerWindow final : public Window {
     std::shared_ptr<Button> refresh = std::make_shared<Button>("Refresh (F5)");
     std::shared_ptr<Button> check = std::make_shared<Button>("Check profile");
     std::string status, layout, ranges;
-    unsigned generation = 0;
-    int channel = -1;
-    pid_t worker = -1;
+    enum { Select, Checking, Confirm, Installing, Finished } page = Select;
+    std::string path, input;
+    install_gui_controller_t *controller = nullptr;
+
+    void show_selection(bool visible) {
+        set_focused_widget(nullptr);
+        disks->set_visible(visible);
+        partitions->set_visible(visible);
+        profiles->set_visible(visible);
+        refresh->set_visible(visible);
+        check->set_visible(visible);
+        if (visible) set_focused_widget(disks.get());
+    }
 
     void reset(const std::string &message) {
-        ++generation;
+        page = Select;
+        input.clear();
         status = message;
         layout.clear();
         ranges.clear();
-        check->set_enabled(view.selected && channel < 0);
+        check->set_enabled(view.selected != nullptr);
         update();
     }
 
@@ -46,12 +59,13 @@ class InstallerWindow final : public Window {
         else choices[0].detail = "Desktop profile unavailable on this medium";
         profiles->set_entries(std::move(choices));
         profiles->set_selected(view.desktop ? 1 : 0);
-        reset(view.count < 0 ? "Cannot read device inventory. Refresh to retry." :
-              install_disk_at(&view, 0) ? "Select a whole disk to check the proposed layout." : "No whole disks detected.");
+        if (install_disk_at(&view, 0)) disks->set_selected(0, true);
+        else reset(view.count < 0 ? "Cannot read device inventory. Refresh to retry." : "No whole disks detected.");
     }
 
     void select_disk(int index) {
         view.selected = install_disk_at(&view, index);
+        path = view.selected ? std::string("/dev/") + view.selected->name : "";
         std::vector<ListEntry> rows;
         for (int i = 0; view.selected && i < view.count; ++i) {
             const auto &p = view.devices[i];
@@ -66,47 +80,60 @@ class InstallerWindow final : public Window {
         reset("Check the selected profile to preview the GPT layout.");
     }
 
-    void start_check() {
-        if (!view.selected || channel >= 0) return;
-        int ends[2];
-        if (pipe(ends)) return reset("Cannot create preview channel.");
-        auto profile = profiles->selected() == 1 ? PROFILE_DESKTOP : PROFILE_CLI;
-        worker = fork();
-        if (!worker) {
-            ::close(ends[0]);
-            auto result = install_preview(&view, profile);
-            ssize_t n;
-            do n = write(ends[1], &result, sizeof(result)); while (n < 0 && errno == EINTR);
-            _exit(n == sizeof(result) ? 0 : 1);
-        }
-        ::close(ends[1]);
-        if (worker < 0) {
-            ::close(ends[0]);
-            return reset("Cannot start preflight.");
-        }
-        channel = ends[0];
-        reset("Checking disk layout, system files and UEFI boot files...");
-        Application::instance()->watch_fd(channel, [this, snapshot = generation] {
-            preview_result_t result{};
-            ssize_t n = read(channel, &result, sizeof(result));
-            if (n < 0 && errno == EINTR) return;
-            Application::instance()->unwatch_fd(channel);
-            ::close(channel);
-            channel = -1;
-            int code;
-            pid_t pid;
-            do pid = waitpid(worker, &code, 0); while (pid < 0 && errno == EINTR);
-            check->set_enabled(view.selected != nullptr);
-            // A refresh or a new disk/profile selection supersedes this check.
-            if (snapshot != generation) return;
-            if (n != sizeof(result) || pid != worker || !WIFEXITED(code) || WEXITSTATUS(code))
-                return reset("Preflight worker failed. Retry the check.");
-            if (result.stale) reload();
-            status = result.status;
-            layout = result.layout;
-            ranges = result.ranges;
+    void watch() {
+        int fd = install_gui_fd(controller);
+        Application::instance()->watch_fd(fd, [this, fd] {
+            install_gui_update_t event{};
+            if (!install_gui_receive(controller, &event)) return;
+            fprintf(stderr, "GUI %s %s\n", event.message, event.outcome);
+            status = event.message;
+            layout = event.outcome;
+            if (event.final) {
+                Application::instance()->unwatch_fd(fd);
+                if (page == Installing) {
+                    page = Finished;
+                    ranges = event.success ? "Power off, remove the ISO and boot via UEFI." : "Installation failed.";
+                } else if (event.success) {
+                    page = Confirm;
+                    status = event.preview.layout;
+                    layout = event.preview.ranges;
+                    ranges = "ALL DATA ON " + path + " WILL BE ERASED. Type " + path + " exactly:";
+                    fprintf(stderr, "GUI confirm %s\n", path.c_str());
+                } else {
+                    if (event.preview.stale) reload();
+                    reset(event.preview.status[0] ? event.preview.status : event.message);
+                    show_selection(true);
+                }
+            }
             update();
         });
+    }
+
+    void start_check() {
+        if (page != Select || !view.selected) return;
+        install_gui_finish(controller);
+        auto profile = profiles->selected() == 1 ? PROFILE_DESKTOP : PROFILE_CLI;
+        controller = install_gui_preflight(&view, profile, Application::instance()->backend().connection_fd());
+        if (!controller) return reset("Cannot start preflight.");
+        reset("Checking disk layout, system files and UEFI boot files...");
+        page = Checking;
+        show_selection(false);
+        watch();
+    }
+
+    void confirm() {
+        if (!install_gui_install(controller, input.c_str())) {
+            reset(input == path ? "Cannot start installation." : "Request failed: confirmation did not match");
+            fprintf(stderr, "%s\n", status.c_str());
+            show_selection(true);
+            return;
+        }
+        page = Installing;
+        status = "Installing - do not power off";
+        layout.clear();
+        ranges = "Log: " INSTALL_GUI_LOG;
+        update();
+        watch();
     }
 
 public:
@@ -114,20 +141,36 @@ public:
         set_app_id("szpontinstall-gui");
         for (auto &w : std::vector<std::shared_ptr<Widget>>{disks, partitions, profiles, refresh, check}) add_child(w);
         disks->on_selected.connect([this](int i) { select_disk(i); });
+        disks->on_activated.connect([this](int) { start_check(); });
+        profiles->on_activated.connect([this](int) { start_check(); });
         profiles->on_selected.connect([this](int) { if (view.selected) reset("Profile changed. Run the check again."); });
         refresh->on_click.connect([this] { reload(); });
         check->on_click.connect([this] { start_check(); });
+        on_close.connect([this] {
+            fprintf(stderr, "GUI closed%s\n", page == Installing ? "; installation continues" : "");
+        });
         refresh_style();
         reload();
     }
 
-    ~InstallerWindow() override {
-        if (channel >= 0) {
-            Application::instance()->unwatch_fd(channel);
-            ::close(channel);
-        }
-        free(view.devices);
+    int run() {
+        auto *data = static_cast<X11WindowData *>(backend_handle());
+        if (!data) return 1;
+        X11Backend::instance().set_raw_event_filter([this, data](const void *event) {
+            // The backend can still dispatch queued keys after Esc closes the window.
+            return !is_visible() || install_gui_filter(event, data->x_win, path.c_str());
+        });
+        show();
+        set_focused_widget(disks.get());
+        Application::instance()->exec();
+        X11Backend::instance().set_raw_event_filter({});
+        int fd = install_gui_fd(controller);
+        if (fd >= 0) Application::instance()->unwatch_fd(fd);
+        // Closing the last window ends the UI loop, not the installation.
+        return install_gui_finish(controller) ? 0 : 1;
     }
+
+    ~InstallerWindow() override { free(view.devices); }
 
     void on_resize(ResizeEvent &event) override {
         Window::on_resize(event);
@@ -148,26 +191,49 @@ public:
         auto line = [&](int x, int y, const std::string &s) {
             p.draw_text({x, y, width() - x - pad, ui_px(24)}, s, theme.default_font(), theme.text_primary());
         };
-        line(pad, pad, "Whole disks");
-        line(2 * pad + half, pad, "Existing partitions (information only)");
-        line(pad, profiles->bounds().y - ui_px(32), "Installation profile");
+        if (page == Select) {
+            line(pad, pad, "Whole disks");
+            line(2 * pad + half, pad, "Existing partitions (information only)");
+            line(pad, profiles->bounds().y - ui_px(32), "Installation profile");
+        } else {
+            char size[32];
+            line(pad, pad, "SzpontOS  /  UEFI installation");
+            line(pad, ui_px(54), path + "   " + install_capacity(view.selected->size, size) + "   " + view.selected->model);
+            line(pad, ui_px(84), std::string("Profile: ") + install_profile_label(profiles->selected() == 1 ? PROFILE_DESKTOP : PROFILE_CLI));
+        }
         line(pad, height() - ui_px(120), status);
         line(pad, height() - ui_px(94), layout);
         line(pad, height() - ui_px(68), ranges);
-        line(pad, height() - ui_px(36), "Read-only preview   /   Esc to close");
+        line(pad, height() - ui_px(36), page == Confirm ? "> " + input + "_    Enter: erase and install / Esc: cancel" :
+             page == Installing ? "Do not power off. Esc: hide and continue installation" :
+             page == Select ? "Enter: read-only preview   /   Esc to close" : "Esc to close");
     }
 
     void on_key_down(KeyEvent &event) override {
-        if (event.keysym() == 0xffc2) reload();
-        else if (event.keysym() == 0xff1b) close();
+        if (event.keysym() == 0xff1b) close();
+        else if (page == Confirm) {
+            if (event.keysym() == 0xff0d) return confirm();
+            if (event.keysym() == 0xff08) {
+                if (!input.empty()) input.pop_back();
+            } else if (!event.text().empty()) {
+                if (event.text().size() != 1 || input.size() >= 79 || event.text()[0] < ' ' || event.text()[0] > '~') {
+                    reset("Invalid confirmation. Run the check again.");
+                    show_selection(true);
+                    return;
+                }
+                input += event.text();
+            }
+            update();
+        } else if (page == Select && event.keysym() == 0xffc2) reload();
+        else if (page == Select && event.keysym() == 0xff0d) start_check();
         else Window::on_key_down(event);
     }
 };
 
 int main(int argc, char **argv) {
+    if (geteuid()) { fputs("szpontinstall-gui requires root\n", stderr); return 1; }
     if (!getenv("DISPLAY")) setenv("DISPLAY", ":0", 1);
     Application app(argc, argv);
     auto window = std::make_shared<InstallerWindow>();
-    window->show();
-    return app.exec();
+    return window->run();
 }

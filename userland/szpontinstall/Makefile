@@ -4,7 +4,8 @@ include $(ROOT_DIR)/config.mk
 OBJ_DIR := $(BUILD_DIR)/userland/szpontinstall
 INSTALLER := $(ROOTFS_DIR)/usr/bin/szpontinstall
 GUI := $(ROOTFS_DIR)/usr/bin/szpontinstall-gui
-GUI_OBJ := $(OBJ_DIR)/InstallerWindow.o
+GUI_C_OBJS := $(OBJ_DIR)/install_gui.o $(OBJ_DIR)/install_gui_controller.o
+GUI_OBJ := $(OBJ_DIR)/InstallerWindow.o $(GUI_C_OBJS)
 BLOCKCHECK := $(ROOTFS_DIR)/usr/tbin/blockcheck
 
 ENGINE := $(ROOTFS_DIR)/lib/libszpontinstall.so
@@ -24,7 +25,8 @@ endif
 all: $(INSTALLER) $(BLOCKCHECK)
 ifneq ($(PROFILE),cli)
 all: $(GUI)
-$(GUI_OBJ): InstallerWindow.cpp | $(SYSROOT_STAMP) $(OBJ_DIR)
+$(GUI_C_OBJS): $(OBJ_DIR)/%.o: %.c
+$(OBJ_DIR)/InstallerWindow.o: InstallerWindow.cpp | $(SYSROOT_STAMP) $(OBJ_DIR)
 	@echo "  [CXX] $<"
 	@$(CXX) $(USER_CXXFLAGS) --sysroot=$(SYSROOT_DIR) -I$(ROOT_DIR)/userland/lib/libszpontui/include \
 		-isystem $(SYSROOT_DIR)/usr/include/freetype2 -isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
@@ -36,7 +38,7 @@ $(GUI): $(GUI_OBJ) $(ENGINE) $(CRT0_O) $(CRTI_O) $(CRTN_O) | $(LIBSTDCXX_SO) $(R
 	@$(CC) -no-pie -nostdlib -B$(SYSROOT_DIR)/usr/lib $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) \
 		$(GUI_OBJ) $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(SYSROOT_DIR)/usr/lib -Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \
-		-lszpontinstall -lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lstdc++ -lm -lc -o $@
+		-lszpontinstall -lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lstdc++ -lm -lc -o $@
 endif
 
 $(OBJ_DIR):
@@ -45,7 +47,7 @@ $(OBJ_DIR):
 $(BLOCKCHECK_OBJ): $(ROOT_DIR)/scripts/tests/blockcheck.c
 $(ENGINE_OBJS) $(INSTALLER_OBJS): $(OBJ_DIR)/%.o: %.c
 
-$(ENGINE_OBJS) $(INSTALLER_OBJS) $(BLOCKCHECK_OBJ): | $(SYSROOT_STAMP) $(OBJ_DIR)
+$(ENGINE_OBJS) $(INSTALLER_OBJS) $(BLOCKCHECK_OBJ) $(GUI_C_OBJS): | $(SYSROOT_STAMP) $(OBJ_DIR)
 	@echo "  [CC]  $<"
 	@$(CC) $(USER_CFLAGS) -isystem $(SYSROOT_DIR)/usr/include -MF $(@:.o=.d) -c $< -o $@
 

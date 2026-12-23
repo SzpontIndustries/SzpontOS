@@ -64,7 +64,7 @@ def verify_installer(root, cli):
     library = f'lib/{INSTALL_LIBRARY}'
     clients = {'usr/bin/szpontinstall': 'install_run'}
     if not cli:
-        clients.update({'usr/bin/szpontinstall-gui': 'install_preview'})
+        clients.update({'usr/bin/szpontinstall-gui': 'install_run_checked'})
     for name in (library, *clients):
         needed, info = read_dynamic(name, target_path(root, name), symbols=True)
         if name in (library, 'usr/bin/szpontinstall'):

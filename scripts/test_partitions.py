@@ -914,6 +914,11 @@ def compile_host(folder):
     host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
         '-idirafter', root / 'kernel/include', '-I', root]
+    gui = folder / 'install-gui-regression'
+    subprocess.run(host_cc + [root / 'scripts/tests/install_gui_regression.c',
+                   root / 'userland/szpontinstall/install_progress.c',
+                   root / 'userland/szpontinstall/install_preview.c', '-o', gui], check=True)
+    subprocess.run([gui.resolve()], cwd=folder, check=True, timeout=15)
     for fs in ('devfs', 'sysfs', 'runtime_partitions', 'boot_options', 'root_device'):
         regression = folder / f'{fs}-regression'
         subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', '-pthread', '-o', regression], check=True)

@@ -6,7 +6,7 @@
 #include "install_fat32.h"
 #include "install_gpt_io.h"
 #include "install_inventory.h"
-#include "../install_commit.h"
+#include "../install_identity_status.h"
 
 typedef enum {
     INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_VERIFY,

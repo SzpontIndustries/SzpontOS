@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "install_identity_status.h"
 
 #define INSTALL_COMMIT_PATH "etc/szpontinstall.commit"
 #define INSTALL_COMMIT_OPTION "szpontinstall.require_commit"
@@ -35,8 +36,6 @@ static inline bool valid_commit_metadata(const struct stat *st) {
     return S_ISREG(st->st_mode) && st->st_uid == INSTALL_COMMIT_UID && st->st_gid == INSTALL_COMMIT_GID &&
            (st->st_mode & 07777) == INSTALL_COMMIT_MODE && st->st_size == INSTALL_COMMIT_SIZE;
 }
-
-typedef enum { IDENTITY_VALID, IDENTITY_MISSING, IDENTITY_INVALID, IDENTITY_IO, IDENTITY_UNCHECKED } identity_status_t;
 
 /* Only an initial ENOENT establishes absence. A disappearing file, short
  * read or failure to check the opened object leaves its identity unknown. */
