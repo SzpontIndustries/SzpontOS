@@ -179,6 +179,13 @@ def boot_source_host(work, binary):
     print('PASS installer source: packaged inventory, ESP budget, file types, checksums and headers', flush=True)
 
 
+SCAN_FAILURES = {
+    'stale': 'stale partition table; reboot to rescan',
+    'io-error': 'partition scan failed (io-error)',
+    'incomplete': 'incomplete partition scan',
+}
+
+
 def inspection_cli(work, binary, marker, table):
     from test_installer_uefi import FILE_RESULTS, INSPECTION_MESSAGES, UNCOMMITTED
 
@@ -228,11 +235,20 @@ def inspection_cli(work, binary, marker, table):
         require([line for line in result.stdout.splitlines() if 'Next step:' in line] == expected, result)
         if diagnosis:
             require(f'/dev/sdb: {diagnosis}' in result.stdout.splitlines(), result)
-    for option in ('--inspect', '--verify', '--verify-esp'):
-        result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
-                                env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
-        require(result.returncode == 1 and 'cannot establish partition identity' in result.stderr
-                and 'Next step:' not in result.stdout and not os.path.lexists(work / 'mountdir'), result)
+    for partial in (False, True):
+        if partial:
+            child = block / 'sdb1'
+            shutil.copytree(block / 'sda1', child)
+            (child / 'parent').write_text('sdb\n')
+            (child / 'partuuid').write_text(f'{uuid.UUID(int=3)}\n')
+        for status, reason in SCAN_FAILURES.items():
+            (other / 'partition_table').write_text(status + '\n')
+            for option in ('--inspect', '--verify', '--verify-esp'):
+                result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
+                                        env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
+                require(result.returncode == 1 and f'cannot establish partition identity: {reason}' in result.stderr
+                        and 'Next step:' not in result.stdout and not os.path.lexists(work / 'mountdir'), result)
+    shutil.rmtree(child)
     (other / 'partition_table').write_text('gpt\n')
     for name in ('sdb', 'sda'):
         for number in (1, 2):
@@ -381,12 +397,6 @@ def deployment_host(folder, root, cc, cli):
     shutil.copytree(disk, neighbor)
     check_preflight()
     table = neighbor / 'partition_table'
-    table.write_text('stale\n')
-    inventory_refused('cannot establish partition identity')
-    listing = subprocess.run([binary, '--list'], cwd=work, text=True, capture_output=True, timeout=5)
-    require(listing.returncode == 0 and '/dev/sdc' in listing.stdout and 'partition_table=stale' in listing.stdout
-            and 'Partition information is stale; reboot to rescan.' in listing.stdout, listing)
-    table.write_text('unrecognized\n')
 
     image = work / 'target.img'
     with image.open('xb') as target:
@@ -401,11 +411,28 @@ def deployment_host(folder, root, cc, cli):
             result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5,
                                     env=dict(os.environ, TEST_LATE_NODE=str(path.resolve())))
             require(result.returncode == 1 and reason in result.stderr and 'GPT: writing' not in result.stdout
-                    and path.read_text() == value + '\n' and sparse_digest(image) == before, result)
+                    and path.read_text() == value + '\n' and sparse_digest(image) == before
+                    and not os.path.lexists(mountpoint), result)
             path.write_bytes(original_value)
 
-    late_refusal(table, 'stale', 'cannot establish partition identity before GPT write')
-    (neighbor / 'partition_table').write_text('gpt\n')
+    def scan_refusals():
+        original_table = table.read_bytes()
+        for status, reason in SCAN_FAILURES.items():
+            table.write_text(status + '\n')
+            inventory_refused(f'cannot establish partition identity: {reason}')
+            listing = subprocess.run([binary, '--list'], cwd=work, text=True, capture_output=True, timeout=5)
+            require(listing.returncode == 0 and '/dev/sdc' in listing.stdout
+                    and f'partition_table={status}' in listing.stdout, listing)
+            if status == 'stale':
+                require('Partition information is stale; reboot to rescan.' in listing.stdout, listing)
+            table.write_bytes(original_table)
+            late_reason = 'cannot establish partition identity before GPT write'
+            if status != 'stale':
+                late_reason += f': {reason}'
+            late_refusal(table, status, late_reason)
+
+    scan_refusals()
+    table.write_text('gpt\n')
     part = work / 'block/sdc1'
     (part / 'queue').mkdir(parents=True)
     for key, value in {'partition': 1, 'start': 2048, 'size': 2048, 'queue/logical_block_size': 512,
@@ -422,6 +449,7 @@ def deployment_host(folder, root, cc, cli):
     inventory_refused('cannot establish partition identity')
     parent.write_text('sdc\n')
     check_preflight()
+    scan_refusals()
     late_refusal(part / 'partuuid', 'ABABABAB-ABAB-4BAB-ABAB-ABABABABABAB', 'generated root PARTUUID already in use')
     image.unlink()
     (part / 'partuuid').write_text('12345678-01\n')  # MBR ID on GPT.
