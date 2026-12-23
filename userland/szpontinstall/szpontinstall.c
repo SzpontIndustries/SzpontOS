@@ -301,7 +301,7 @@ static void print_inspection_next_step(const char *disk, const install_result_t 
     case INSPECT_NO_COMMIT:
     case INSPECT_INVALID_COMMIT:
         if (r->fstab == FSTAB_VALID) {
-            printf("Next step: szpontinstall --verify --disk %s\n", disk);
+            printf("Next step: szpontinstall --verify-all --disk %s\n", disk);
             break;
         }
         /* A bad commit marker can also hide a missing or invalid fstab. */

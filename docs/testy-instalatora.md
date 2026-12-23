@@ -180,6 +180,8 @@ W każdej z trzech sesji ISO test dwukrotnie wykonuje `szpontinstall --verify-es
 
 `make check-installer-verify-all` uruchamia scenariusz `--verify-all` z ISO CLI. W M3 etap korzysta z tej samej instalacji co `verify-esp`. Najpierw sprawdza oryginał, a potem tworzy i usuwa po jednej kopii sparse. Zmiany dotyczą pierwszego bajtu `boot/limine/limine.conf` na ESP i `/bin/init` na Ext2.
 
+W wariantach `valid` i `esp` sesja zaczyna się od `szpontinstall --inspect --disk /dev/sda`. Test wymaga kodu `0`, zgodnego znacznika i `fstab` oraz dokładnie jednej wskazówki `Next step: szpontinstall --verify-all --disk /dev/sda`. Dopiero po sprawdzeniu całej linii wykonuje zalecane polecenie przez `/usr/bin/szpontinstall`. Tabela podaje wyniki tej weryfikacji.
+
 | Wariant | Zmiana | Kod | ESP | Ext2 |
 |---|---|---:|---|---|
 | `valid` | brak | 0 | `match` | `match` |
@@ -189,7 +191,7 @@ W każdej z trzech sesji ISO test dwukrotnie wykonuje `szpontinstall --verify-es
 
 W każdej sesji gość dwukrotnie wykonuje `szpontinstall --verify-all --disk /dev/sda` (do 300 s na próbę). Każda odpowiedź musi zawierać dokładnie jeden wynik dla każdej partycji. Wariant `both` wymaga obu przyczyn: `ESP: file content mismatch: boot/limine/limine.conf` oraz `/install/bin/init: content verification failed`. Warianty pojedyncze wymagają tylko odpowiedniej przyczyny.
 
-Po każdym poleceniu test wyklucza pozostawienie montowania Ext2 lub katalogu `/install`. Druga weryfikacja i końcowe `--inspect` muszą ponownie zamontować root do odczytu, co wykrywa pozostawioną rezerwację dysku. SHA-256 obrazu po pierwszej próbie i po wyłączeniu musi być identyczny jak przed sesją. Logi i parametry QEMU: `build/cli/partitions-installer-verify-all-{valid,esp,root,both}.{log,json}`.
+Po każdym poleceniu test wyklucza pozostawienie montowania Ext2 lub katalogu `/install`. Druga weryfikacja i końcowe `--inspect` muszą ponownie zamontować root do odczytu, co wykrywa pozostawioną rezerwację dysku. Po każdej inspekcji, każdej weryfikacji i po wyłączeniu gościa test porównuje SHA-256 obrazu z wartością sprzed sesji. Logi i parametry QEMU: `build/cli/partitions-installer-verify-all-{valid,esp,root,both}.{log,json}`.
 
 ## Dwa dyski: PARTUUID i niepełny skan MBR
 

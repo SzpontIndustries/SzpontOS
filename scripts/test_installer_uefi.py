@@ -572,15 +572,26 @@ def check_all_output(output, esp_changed, root_changed):
 def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False):
     before = fingerprint(image)
     with Guest(iso, f"installer-verify-all-{variant}", [image], 512) as guest:
-        for attempt in range(2):
+        def check_read_only(command):
+            check_iso_cleanup(guest, command)
+            require(fingerprint(image) == before, f"{command} changed the {variant} disk: {guest.log}")
+
+        if not root_changed:
+            output = guest.command(INSPECT)
+            check_diagnosis(output, INSPECTION_MESSAGES["committed"])
+            hints = [line for line in output.splitlines() if "Next step:" in line]
+            expected = f"Next step: {VERIFY_ALL.removeprefix('/usr/bin/')}"
+            require(hints == [expected], f"expected exactly one {expected}\n{output}")
+            check_read_only(INSPECT)
+
+        # Run the validated command by absolute path, never arbitrary guest output.
+        for _ in range(2):
             output = guest.command(VERIFY_ALL, status=int(esp_changed or root_changed), timeout=300)
             check_all_output(output, esp_changed, root_changed)
-            check_iso_cleanup(guest, VERIFY_ALL)
-            if attempt == 0:
-                require(fingerprint(image) == before, f"first verification changed the {variant} disk: {guest.log}")
+            check_read_only(VERIFY_ALL)
         # A fresh read-only mount must still be possible after the second check.
         check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES["committed"])
-        check_iso_cleanup(guest, INSPECT)
+        check_read_only(INSPECT)
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO verification changed the {variant} disk: {guest.log}")
     print(f"PASS repeated read-only ISO ESP and Ext2 verification: {variant}", flush=True)

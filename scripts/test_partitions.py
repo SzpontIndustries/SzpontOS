@@ -207,7 +207,7 @@ def inspection_cli(work, binary, marker, table):
             require(result.returncode == int(io or (verify and state != 'committed')), result)
             lines = result.stdout.splitlines()
             hint = ('Back up your data and check /etc, the commit marker and /etc/fstab.'
-                    if bad_table or state == 'invalid-etc' else f'szpontinstall --verify --disk {disk}')
+                    if bad_table or state == 'invalid-etc' else f'szpontinstall --verify-all --disk {disk}')
             hints = [line for line in lines if 'Next step:' in line]
             require(hints == ([] if verify or io else [f'Next step: {hint}']) and
                     'Next step:' not in result.stderr, result)

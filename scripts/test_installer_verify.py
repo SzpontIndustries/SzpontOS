@@ -105,6 +105,8 @@ class EspVerificationTest(unittest.TestCase):
 class AllVerificationTest(unittest.TestCase):
     esp_error = "szpontinstall: ESP: file content mismatch: boot/limine/limine.conf"
     cleanup = ["rootfs on / type ramfs", "bin etc usr"]
+    hint = "Next step: szpontinstall --verify-all --disk /dev/sda"
+    inspection = [f"{COMMITTED}\n{hint}", *cleanup]
 
     def response(self, esp, root):
         return "\n".join([SOURCE, START, ERROR if root else DONE,
@@ -146,7 +148,8 @@ class AllVerificationTest(unittest.TestCase):
                 expected[-1] = ord("X")
             self.assertEqual(disk.read_bytes(), expected)
             guest = guest_class.return_value.__enter__.return_value
-            guest.command.side_effect = [self.response(esp, root), *self.cleanup] * 2 + [COMMITTED, *self.cleanup]
+            initial = [] if root else self.inspection
+            guest.command.side_effect = initial + [self.response(esp, root), *self.cleanup] * 2 + [COMMITTED, *self.cleanup]
             return guest_class.return_value
 
         boot.side_effect = change_root
@@ -156,7 +159,9 @@ class AllVerificationTest(unittest.TestCase):
         self.assertEqual(guest.poweroff.call_count, 4)
         cleanup = [call("mount"), call("ls /")]
         expected = []
-        for status in (0, 1, 1, 1):
+        for variant, status in (("valid", 0), ("esp", 1), ("root", 1), ("both", 1)):
+            if variant in ("valid", "esp"):
+                expected += [call(INSPECT), *cleanup]
             expected += [call("/usr/bin/szpontinstall --verify-all --disk /dev/sda", status=status, timeout=300),
                          *cleanup] * 2 + [call(INSPECT), *cleanup]
         self.assertEqual(guest.command.call_args_list, expected)
@@ -175,16 +180,30 @@ class AllVerificationTest(unittest.TestCase):
                 check_all_output(invalid, True, True)
 
     @patch("test_installer_uefi.Guest")
+    def test_rejects_invalid_hint_before_verification(self, guest_class):
+        guest = guest_class.return_value.__enter__.return_value
+        image = Path(self.enterContext(tempfile.TemporaryDirectory())) / "disk"
+        image.write_bytes(b"base")
+        for hint in ("", self.hint + "\n" + self.hint, self.hint.replace("sda", "sdb"),
+                     self.hint.replace("--verify-all", "--verify"), self.hint + " ; ls"):
+            with self.subTest(hint=hint):
+                guest.command.reset_mock()
+                guest.command.return_value = f"{COMMITTED}\n{hint}"
+                with self.assertRaisesRegex(RuntimeError, "expected exactly one Next step:"):
+                    verify_all_from_iso(None, image, "esp", esp_changed=True)
+                guest.command.assert_called_once_with(INSPECT)
+
+    @patch("test_installer_uefi.Guest")
     def test_rejects_side_effects_and_second_attempt_failure(self, guest_class):
         guest = guest_class.return_value.__enter__.return_value
         image = Path(self.enterContext(tempfile.TemporaryDirectory())) / "disk"
         image.write_bytes(b"base")
         attempt = [self.response(False, False), *self.cleanup]
         for second in ([""], [attempt[0], "type ext2"], [attempt[0], "rootfs", "bin install"]):
-            guest.command.side_effect = attempt + second
+            guest.command.side_effect = self.inspection + attempt + second
             with self.assertRaises(RuntimeError):
                 verify_all_from_iso(None, image, "valid")
-        guest.command.side_effect = attempt * 2 + [COMMITTED, *self.cleanup]
+        guest.command.side_effect = self.inspection + attempt * 2 + [COMMITTED, *self.cleanup]
         guest.poweroff.side_effect = lambda: image.write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "changed the valid disk"):
             verify_all_from_iso(None, image, "valid")

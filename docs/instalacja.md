@@ -124,13 +124,15 @@ szpontinstall --inspect --disk /dev/sdX
 
 `--inspect` przyjmuje cały dysk, także tylko do odczytu. Nie przyjmuje `--confirm-erase`, nie potrzebuje manifestu ani plików EFI z ISO. Tylko dla zgodnej geometrii GPT i jednoznacznego PARTUUID root montuje Ext2 w prywatnym `/install` z `MS_RDONLY`. Nie zapisuje danych ani nie publikuje partycji.
 
-Po udanej inspekcji jedna linia `Next step:` podpowiada dalszą czynność. W poleceniu `szpontinstall --verify --disk /dev/sdX` instalator podstawia ścieżkę wybranego dysku. Przy odmowie lub błędzie sprzątania nie podaje wskazówki.
+Po udanej inspekcji jedna linia `Next step:` podpowiada dalszą czynność. Przy zgodnym wpisie root w `fstab` wykonaj wskazane polecenie `szpontinstall --verify-all --disk /dev/sdX` z tego samego ISO. Instalator podstawia ścieżkę wybranego dysku. Przy odmowie lub błędzie sprzątania nie podaje wskazówki.
+
+Sama inspekcja nie sprawdza ESP. Nawet gdy zwróci `0` i potwierdzi zgodność metadanych, uszkodzenie samego `boot/limine/limine.conf` spowoduje, że `--verify-all` zwróci `1`, wskaże ten plik i wypisze `ESP: mismatch` oraz `Ext2: match`.
 
 | Wynik inspekcji | Bezpieczny kolejny krok |
 | --- | --- |
-| Zgodny znacznik i `fstab` | Porównaj pliki z ISO przez `--verify`. |
-| Brak znacznika, zgodny `fstab` | Użyj `--verify`, aby sprawdzić pliki niezatwierdzonej instalacji. |
-| Wadliwy znacznik | Przy zgodnym `fstab` użyj `--verify`. Przy obu błędach zabezpiecz dane i sprawdź znacznik oraz `fstab`. |
+| Zgodny znacznik i `fstab` | Porównaj ESP i Ext2 z ISO przez `--verify-all`. |
+| Brak znacznika, zgodny `fstab` | Użyj `--verify-all`, aby sprawdzić ESP i pliki niezatwierdzonej instalacji. |
+| Wadliwy znacznik | Przy zgodnym `fstab` użyj `--verify-all`. Przy obu błędach zabezpiecz dane i sprawdź znacznik oraz `fstab`. |
 | Brak lub błędny wpis root w `fstab` | Zabezpiecz dane i sprawdź metadane `fstab` oraz PARTUUID. |
 | Brak lub nieprawidłowy `/etc` | Zabezpiecz dane i sprawdź typ, właściciela oraz uprawnienia `/etc`. |
 | Obcy układ partycji | Zidentyfikuj zawartość dysku i wykonaj kopię danych. |
