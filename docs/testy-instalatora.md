@@ -34,6 +34,17 @@ ESP, Ext2 i niezmienność sąsiedniego dysku.
 desktop w kreatorze i wyłącza gościa. Test porównuje pliki Xorg, SzpontDesktop
 i bibliotek na Ext2 z initramfs, sprawdza `fstab` i znacznik instalacji oraz
 weryfikuje FAT32, pliki EFI, jądro, archiwum ratunkowe i PARTUUID w Limine.
+Następnie dwukrotnie uruchamia ten sam dysk pod OVMF bez ISO (profil narzędzi
+`uefi`). Przy każdym starcie sprawdza PID 1, PARTUUID i montowanie `/dev/sda2`
+jako `/` w trybie `rw`, po czym loguje użytkownika `szpont` w SzpontDesktop.
+W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
+`/home/szpont/desktop-check.txt`. Konsola szeregowa odczytuje plik przed
+wyłączeniem i po kolejnym zalogowaniu.
+
+Log instalacji to `build/partitions-installer-desktop.log`. Logi obu rozruchów,
+konfiguracje QEMU i zrzuty PPM pozostają w wypisanym katalogu `build/desktop-uefi-*`.
+Po przekroczeniu limitu oczekiwania na komunikat konsoli test podaje wzorzec,
+limit i ścieżkę logu. Jeśli QMP odpowiada, zapisuje też ekran błędu.
 
 ## Profile narzędzi hosta
 

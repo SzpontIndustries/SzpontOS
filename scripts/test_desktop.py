@@ -20,7 +20,7 @@ DESKTOP_READY = r"\[szpontdesktop\] Szpont Experience Desktop Environment ready\
 APP_DRAWN = r"SzpontUI.*MIT-SHM dla okna"
 
 
-class Guest:
+class SerialGuest:
     def __init__(self, process, channel, output, directory):
         self.process = process
         self.channel = channel
@@ -41,6 +41,9 @@ class Guest:
     def log(self):
         return self.output.read_text(errors="replace").replace("\r", "")
 
+    def mark(self):
+        return len(self.log())
+
     def wait(self, pattern, after=0, timeout=100):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -55,6 +58,10 @@ class Guest:
     def serial(self, command):
         self.process.stdin.write((command + "\n").encode())
         self.process.stdin.flush()
+
+
+class DesktopControls:
+    """Keyboard and framebuffer actions shared by ISO and installed guests."""
 
     def key(self, *keys):
         self.qmp("send-key", keys=[{"type": "qcode", "data": key} for key in keys],
@@ -84,14 +91,13 @@ class Guest:
             return width, height, file.read()
 
     def launch(self, name):
-        start = len(self.log())
+        start = self.mark()
         self.key("meta_l")
         time.sleep(.65)
         self.type(name)
         self.key("ret")
         # A newly started SzpontUI client opens its own X11 connection.
-        connected = self.wait(r"NET: AF_UNIX connect successful!", start)
-        self.wait(APP_DRAWN, connected)
+        self.wait(r"NET: AF_UNIX connect successful![\s\S]*?" + APP_DRAWN, start)
         time.sleep(0.55)
 
     def login(self):
@@ -99,10 +105,33 @@ class Guest:
                         (ROOT / "userland/skeleton/etc/shadow").read_text().splitlines()
                         if line.startswith("szpont:"))
         self.type(password)
-        start = len(self.log())
+        start = self.mark()
         self.key("ret")
         self.wait(DESKTOP_READY, start)
         time.sleep(0.65)
+
+    def logout(self):
+        start = self.mark()
+        self.key("alt", "q")
+        self.wait(r"\[szpontlogin\] Returned to sign-in", start, timeout=25)
+        return start
+
+    def save_document(self, path, text):
+        self.launch("szpontedit")
+        self.type(text)
+        self.key("ret")
+        start = self.mark()
+        self.key("ctrl", "shift", "s")
+        self.wait(APP_DRAWN, start, timeout=20)
+        time.sleep(.65)
+        self.key("ctrl", "a")
+        self.type(path)
+        self.key("ret")
+        time.sleep(1.0)
+
+
+class Guest(SerialGuest, DesktopControls):
+    pass
 
 
 def brightness(frame, x, y):
@@ -183,17 +212,7 @@ def check_appearance(guest, size, scale_200):
 
 
 def check_applications(guest):
-    guest.launch("szpontedit")
-    guest.type("draft")
-    guest.key("ret")
-    start = len(guest.log())
-    guest.key("ctrl", "shift", "s")
-    guest.wait(APP_DRAWN, start, timeout=20)
-    time.sleep(.65)
-    guest.key("ctrl", "a")
-    guest.type("/home/szpont/desktop-check.txt")
-    guest.key("ret")
-    time.sleep(1.0)
+    guest.save_document("/home/szpont/desktop-check.txt", "draft")
     start = len(guest.log())
     guest.serial("cat /home/szpont/desktop-check.txt")
     guest.wait(r"^draft$", start, timeout=20)
@@ -303,9 +322,7 @@ def run(args, iso, qmp_path, disk=None, verify=False):
                         check_appearance(guest, args.size, args.scale_200)
                         if not args.quick:
                             check_applications(guest)
-                    start = len(guest.log())
-                    guest.key("alt", "q")
-                    guest.wait(r"\[szpontlogin\] Returned to sign-in", start, timeout=25)
+                    start = guest.logout()
                     if disk:
                         # Shut down while only the serial shell is reading COM1.
                         guest.serial("poweroff" if verify else "reboot")
@@ -315,9 +332,7 @@ def run(args, iso, qmp_path, disk=None, verify=False):
                     guest.login()
                     second_session = guest.capture("second-session")
                     assert brightness(second_session, .45, .12) > 400, "Profile theme did not survive logout"
-                    start = len(guest.log())
-                    guest.key("alt", "q")
-                    guest.wait(r"\[szpontlogin\] Returned to sign-in", start, timeout=25)
+                    start = guest.logout()
                     for _ in range(3):
                         guest.key("tab")
                     guest.key("ret")

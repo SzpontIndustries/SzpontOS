@@ -22,6 +22,7 @@ import zlib
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
                        check_ext2, extract, fingerprint, inode, prepared_gpt, run, sparse_copy, sparse_range)
 from library_mutations import LIBRARY_CASES, mutate_library
+from test_desktop import DesktopControls, LOGIN_READY
 from test_kernel import require
 from uefi_tools import DependencyError, check_tools
 
@@ -236,7 +237,7 @@ def desktop_install(iso, image, folder):
         check_wizard_progress(iso, output, "desktop")
         guest.poweroff()
 
-    inspect(iso.parent, image, folder)
+    parts = inspect(iso.parent, image, folder)
     root = folder / "root.img"
     with tarfile.open(iso.parent / "initramfs.tar") as live:
         for name in ("usr/bin/startx", "usr/bin/Xorg", "usr/bin/szpontlogin", "usr/bin/szpontdesktop",
@@ -253,6 +254,58 @@ def desktop_install(iso, image, folder):
             require(contents(root, "/" + name) == live.extractfile(item).read(), f"desktop bytes: {name}")
     require(b'x11_enable="YES"' in contents(root, "/etc/rc.conf").splitlines(), "X11 disabled")
     print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
+    return parts[1]["partuuid"]
+
+
+class InstalledDesktop(UefiGuest, DesktopControls):
+    def __init__(self, directory, image, variables, code, phase):
+        self.directory = directory
+        super().__init__(directory, image, variables, code, 4, phase,
+                         qmp=image.parent / f"{phase}.sock", desktop=True)
+
+    def mark(self):
+        return len(self.output)
+
+    def wait(self, pattern, after=0, timeout=100):
+        # The shell and X11 share COM1. Include bytes already read with the prompt.
+        self.until(pattern, timeout, offset=after)
+
+    def __exit__(self, kind, error, traceback):
+        try:
+            if error is not None and self.proc.poll() is None:
+                try:
+                    self.capture(self.log.stem + "-failure")
+                except Exception as exc:
+                    print(f"Cannot capture failure screen: {exc}", flush=True)
+        finally:
+            super().__exit__(kind, error, traceback)
+
+
+def desktop_boot(iso, image, folder, code, template):
+    guid = desktop_install(iso, image, folder)
+    variables = folder / "vars.fd"
+    shutil.copyfile(template, variables)
+    artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=iso.parent))
+    print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
+    path = "/home/szpont/desktop-check.txt"
+    token = "desktop-" + uuid.uuid4().hex
+    for phase in ("first", "reboot"):
+        with InstalledDesktop(artifacts, image, variables, code, phase) as guest:
+            check_running_root(guest, guid, "/dev/sda2")
+            guest.wait(LOGIN_READY, timeout=180)
+            time.sleep(.8)
+            guest.capture(phase + "-login")
+            guest.login()
+            guest.capture(phase + "-desktop")
+            if phase == "first":
+                guest.save_document(path, token)
+                guest.capture("first-szpontedit")
+                guest.key("alt", "f4")
+            output = guest.command(f"cat {path}")
+            require(token in output.splitlines(), f"{phase}: incorrect SzpontEdit document, see {guest.log}")
+            guest.logout()
+            guest.poweroff()
+        print(f"PASS UEFI desktop without ISO: {phase}, installed root, login and {path}", flush=True)
 
 
 def changed_guid(guid):
@@ -1332,7 +1385,7 @@ def main():
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--gui", action="store_true", help="exercise X11 confirmation and installation on two disks")
-    scenario.add_argument("--desktop", action="store_true", help="install from desktop ISO and inspect Ext2 and ESP offline")
+    scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across disk-only UEFI boots")
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
@@ -1361,7 +1414,7 @@ def main():
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
     iso = args.iso.resolve(strict=True)
     try:
-        iso_only = args.gui or args.desktop or args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
+        iso_only = args.gui or args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
         firmware = check_tools("partitions" if iso_only else "uefi")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
@@ -1375,7 +1428,7 @@ def main():
         if args.gui:
             return gui_install(iso, image, folder)
         if args.desktop:
-            return desktop_install(iso, image, folder)
+            return desktop_boot(iso, image, folder, *firmware)
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:

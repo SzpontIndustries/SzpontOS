@@ -84,14 +84,17 @@ def assemble_image(image, candidate, part, root):
 class Guest:
     boot_timeout = 40
 
+    def machine_args(self, cpus, desktop):
+        if desktop:
+            self.boot_timeout = 180
+        return ["qemu-system-x86_64", "-M", "q35,i8042=on" if desktop else "q35", "-cpu", "max",
+                "-m", "2G" if desktop else "512M", "-smp", str(cpus), "-display", "none",
+                "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"]
+
     def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None, desktop=False, qmp=None):
         self.log = iso.parent / f"partitions-{name}.log"
         self.output = bytearray()
-        if desktop:
-            self.boot_timeout = 180
-        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "2G" if desktop else "512M", "-smp", str(cpus),
-                "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
-                "-boot", "d", "-cdrom", str(iso)]
+        args = self.machine_args(cpus, desktop) + ["-boot", "d", "-cdrom", str(iso)]
         if qmp:
             self.qmp_path = qmp
             args.extend(["-qmp", f"unix:{qmp},server=on,wait=off"])
@@ -115,8 +118,8 @@ class Guest:
     def __enter__(self):
         try:
             self.boot = self.until(r"Type 'help'[\s\S]*?[#$] ", self.boot_timeout)
-        except BaseException:
-            self.__exit__(None, None, None)
+        except BaseException as exc:
+            self.__exit__(type(exc), exc, exc.__traceback__)
             raise
         return self
 
@@ -130,20 +133,23 @@ class Guest:
         self.output.extend(tail)
         self.log.write_bytes(self.output)
 
-    def until(self, pattern, timeout=40):
-        offset = len(self.output)
+    def until(self, pattern, timeout=40, *, offset=None):
+        if offset is None:
+            offset = len(self.output)
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline and len(self.output) - offset < MIB:
-            if not select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]:
-                break
-            data = os.read(self.proc.stdout.fileno(), 8192)
-            if not data:
-                break
-            self.output.extend(data)
+        while True:
             text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", self.output[offset:].decode(errors="replace")).replace("\r", "")
             if re.search(pattern, text):
                 return text
-        raise RuntimeError(f"missing {pattern!r}, see {self.log}")
+            if len(self.output) - offset >= MIB:
+                raise RuntimeError(f"serial limit exceeded waiting for {pattern!r}, see {self.log}")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.proc.stdout], [], [], remaining)[0]:
+                raise TimeoutError(f"timeout after {timeout}s waiting for {pattern!r}, see {self.log}")
+            data = os.read(self.proc.stdout.fileno(), 8192)
+            if not data:
+                raise RuntimeError(f"QEMU exited waiting for {pattern!r}, see {self.log}")
+            self.output.extend(data)
 
     def command(self, command, status=0, timeout=40):
         self.proc.stdin.write((command + "; echo __PART_STATUS_$?\n").encode())
@@ -190,12 +196,11 @@ class Guest:
 
 
 class UefiGuest(Guest):
-    def __init__(self, build, image, variables, code, cpus, phase, spare=None, fault=None, qmp=None):
+    def __init__(self, build, image, variables, code, cpus, phase, spare=None, fault=None, qmp=None, *, desktop=False):
         self.log = build / f"uefi-{cpus}cpu-{phase}.log"
         self.output = bytearray()
         self.qmp_path = qmp
-        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", str(cpus),
-                "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
+        args = [*self.machine_args(cpus, desktop),
                 "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
                 "-drive", f"if=pflash,format=raw,file={str(variables).replace(',', ',,')}",
                 ]
@@ -216,7 +221,8 @@ class UefiGuest(Guest):
             args.extend(["-drive", f"if=none,id=system,format=raw,file={str(image).replace(',', ',,')},file.locking=on"])
         args.extend(["-device", f"ide-hd,id=uefi-system,drive=system,bus=ide.{1 if spare else 0},bootindex=0,werror=report"])
         metadata = {**guest_versions(),
-                    "firmware": str(code), "profile": "cli installed", "cpus": cpus, "disk": "AHCI", "command": args}
+                    "firmware": str(code), "profile": "desktop installed" if desktop else "cli installed",
+                    "cpus": cpus, "disk": "AHCI", "command": args}
         self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
