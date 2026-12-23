@@ -161,7 +161,7 @@ static int choose_number(const char *prompt, unsigned max, unsigned *value) {
     return 1;
 }
 
-int install_interactive(void (*warning)(const char *path),
+int install_interactive(const install_profile_t *preset, void (*warning)(const char *path),
                         const char *(*diagnostic)(const install_result_t *, install_mode_t)) {
     device_t *devices, *fresh = NULL;
     int count = install_enumerate(&devices, warning), disks = 0;
@@ -182,8 +182,19 @@ int install_interactive(void (*warning)(const char *path),
     for (int i = 0; i < count; i++) if (!devices[i].is_partition && ++number == selected) target = &devices[i];
     char path[40];
     snprintf(path, sizeof(path), "/dev/%s", target->name);
-    printf("\nPreflight for %s (no disk changes) ...\n", path);
-    install_request_t preflight = {.mode = INSTALL_PREFLIGHT, .disk = path, .inventory_warning = warning};
+    bool desktop = install_desktop_available();
+    puts("\nAvailable profiles:\n1) CLI");
+    if (desktop) puts("2) Desktop (Xorg and SzpontDesktop)");
+    if (!preset && choose_number("Profile number (q to cancel): ", desktop ? 2 : 1, &selected) <= 0) {
+        puts("Installation cancelled.");
+        free(devices);
+        return 1;
+    }
+    install_profile_t profile = preset ? *preset : (selected == 2 ? PROFILE_DESKTOP : PROFILE_CLI);
+    printf("\nProfile: %s\nPreflight for %s (no disk changes) ...\n",
+           profile == PROFILE_DESKTOP ? "desktop" : "cli", path);
+    install_request_t preflight = {.mode = INSTALL_PREFLIGHT, .disk = path, .inventory_warning = warning,
+                                   .profile = profile};
     progress_view_t view = {.started = monotonic_ms()};
     install_result_t check = install_run(&preflight, show_progress, &view);
     if (check.error) {
@@ -210,8 +221,9 @@ int install_interactive(void (*warning)(const char *path),
         free(devices);
         return 1;
     }
-    install_request_t request = {.mode = INSTALL_UEFI, .disk = path, .confirm_erase = path,
-                                 .inventory_warning = warning};
+    install_request_t request = preflight;
+    request.mode = INSTALL_UEFI;
+    request.confirm_erase = path;
     printf("\nInstalling on %s\n", path);
     view = (progress_view_t){.started = monotonic_ms()};
     install_result_t result = install_run(&request, show_progress, &view);

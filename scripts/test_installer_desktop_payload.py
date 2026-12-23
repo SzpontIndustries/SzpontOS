@@ -75,19 +75,20 @@ def corrupt_byte(path):
 
 
 def check_installer(binary, live):
-    def run(*args, error=None):
+    def run(*args, error=None, answers=None):
         # deploy_regression.c asserts zero target opens on both CLI paths.
         result = subprocess.run([binary, *args], cwd=binary.parent, capture_output=True,
-                                text=True, timeout=60)
+                                text=True, input=answers, timeout=60)
         require(result.returncode == (1 if error else 0), result)
         if error:
             require(error in result.stderr and 'Installation ready' not in result.stdout, result)
         return result
 
-    verify = run('--verify-source')
+    profile = ('--profile', 'desktop')
+    verify = run('--verify-source', *profile)
     require('Live system files and UEFI boot assets verified.' in verify.stdout, verify)
     fresh_install_disk(binary.parent)
-    preflight = ('--preflight', '--disk', '/dev/sda')
+    preflight = ('--preflight', '--disk', '/dev/sda', *profile)
     ready = run(*preflight)
     # 512-byte sectors, 1 MiB alignment, 512 MiB ESP and 8192 MiB Ext2.
     esp, root, end = (mib * 2048 for mib in (1, 513, 8705))
@@ -97,7 +98,19 @@ def check_installer(binary, live):
         require(line in ready.stdout, ready)
 
     with corrupt_byte(live / 'usr/bin/szpontdesktop'):
-        run('--verify-source', error='usr/bin/szpontdesktop: content verification failed')
+        run('--verify-source')
+        run('--verify-source', '--profile', 'cli')
+        run('--verify-source', *profile, error='usr/bin/szpontdesktop: content verification failed')
+        run(*preflight, error='usr/bin/szpontdesktop: content verification failed')
+        wizard = run('--interactive', answers='1\n2\n', error='usr/bin/szpontdesktop: content verification failed')
+        require('Profile: desktop' in wizard.stdout and 'Type the full path' not in wizard.stdout, wizard)
+        cancelled = subprocess.run([binary, '--interactive'], cwd=binary.parent, capture_output=True,
+                                   input='1\n1\n/dev/sdb\n', text=True, timeout=60)
+        require(cancelled.returncode == 1 and 'Profile: cli' in cancelled.stdout and
+                'Confirmation did not match' in cancelled.stdout, cancelled)
+    with corrupt_byte(live / 'szpontinstall/cli.manifest'):
+        run('--verify-source', error='cannot load manifest')
+        run('--verify-source', *profile)
     with corrupt_byte(live / 'szpontinstall/BOOTX64.EFI'):
         refused = run(*preflight, error='BOOTX64.EFI: asset CRC32 mismatch')
         require('UEFI boot source verification failed' in refused.stderr, refused)

@@ -6,20 +6,25 @@ Profil CLI zbudujesz poleceniem `make iso-cli`; uruchom gościa z
 `build/cli/szpontos.iso`. Pełny system desktopowy wraz z bibliotekami, Xorg,
 Mesa, SzpontUI, ekranem logowania, aplikacjami i profilami użytkownika zawiera
 domyślne `make iso` (obraz `build/szpontos.iso`). Instalator w obu obrazach
-korzysta z tego samego manifestu i silnika `szpontinstall`.
+korzysta z silnika `szpontinstall`. Desktopowe ISO zawiera też osobny manifest
+CLI bez środowiska graficznego. Oba profile używają tych samych plików UEFI.
 
 Podłącz pusty dysk o pojemności co najmniej 8706 MiB. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
 W konsoli live uruchom jako root `szpontinstall --interactive`, aby wybrać dysk
-z listy i po sprawdzeniu planu potwierdzić go pełną ścieżką. Kreator pokazuje
+z listy, następnie profil (`1` — CLI, `2` — desktop na pełnym ISO) i po
+sprawdzeniu planu potwierdzić dysk pełną ścieżką. Kreator pokazuje
 etap i czas od rozpoczęcia instalacji. Przy kopiowaniu i weryfikacji Ext2
 wyświetla liczbę przetworzonych wpisów manifestu; pozostałe etapy, takie jak
 zapis ESP czy synchronizacja, pokazuje bez procentów. Przy błędzie podaje etap
 awarii i informuje, czy rozpoczęto zapis na dysk.
 
 Te same czynności można wykonać poleceniami nieinteraktywnymi opisanymi poniżej.
+Domyślny profil to CLI. Aby zainstalować desktop, dodaj `--profile desktop`
+do `--verify-source`, `--preflight` i `--install` (lub `--deploy`). Przy
+późniejszym `--verify` i `--verify-all` wskaż ten sam profil i użyj tego samego ISO.
 
 W powłoce live jako root sprawdź źródło instalacji i listę urządzeń.
 `--verify-source` sprawdza system live i pliki rozruchowe UEFI bez wskazywania dysku.

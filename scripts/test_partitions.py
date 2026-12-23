@@ -375,6 +375,8 @@ def deployment_host(folder, binary):
                     ('--verify-esp',), ('--verify-esp', *args[1:]), ('--verify-esp', '--verify', *args[1:3]),
                     ('--verify-all',), ('--verify-all', *args[1:]), ('--verify-all', '--verify-esp', *args[1:3]),
                     args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install'),
+                    (*args[:-1], '/dev/sdb', '--profile', 'desktop'), (*preflight, '--profile', 'unknown'),
+                    (*preflight, '--profile', 'cli', '--profile', 'desktop'), ('--list', '--profile', 'cli'),
                     preflight[:1], (*preflight, *args[3:]), (*preflight, '--install')):
         result = subprocess.run([binary, *invalid], cwd=work, capture_output=True, timeout=5)
         require(result.returncode == 2, f'accepted {invalid}')
@@ -387,6 +389,9 @@ def deployment_host(folder, binary):
             require(result.returncode == 0 and 'Installation ready' in result.stdout, result)
 
     check_preflight()
+    unavailable = subprocess.run([binary, *preflight, '--profile', 'desktop'], cwd=work, text=True,
+                                 capture_output=True, timeout=5)
+    require(unavailable.returncode == 1 and 'missing or invalid desktop executable' in unavailable.stderr, unavailable)
     mountpoint = work / 'mountdir'
     require(not os.path.lexists(mountpoint), 'preflight created mountpoint')
     for command in (preflight, args, ('--deploy', *args[1:])):

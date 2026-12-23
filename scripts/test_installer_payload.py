@@ -157,6 +157,12 @@ class InstallerPayload(unittest.TestCase):
                         self.assertIn(name.encode(), paths)
                         self.assertTrue(live.getmember(name).isdir())
                     self.assertIn(b'usr/bin/szpontinstall', paths)
+                    self.assertEqual('szpontinstall/cli.manifest' in live.getnames(), not cli)
+                    if not cli:
+                        subset = live.extractfile('szpontinstall/cli.manifest').read()
+                        base = {row[0].rstrip(b'\0') for row in self.records(subset, b'SZDEP001', '<15x256s105x')}
+                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall'} <= base < paths)
+                        self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)
                     self.assertIn('etc/fstab', live.getnames())
                     self.assertNotIn(b'etc/fstab', paths)
                     self.assertNotIn(b'etc/szpontinstall.manifest', paths)

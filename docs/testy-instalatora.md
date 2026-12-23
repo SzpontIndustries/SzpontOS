@@ -15,13 +15,20 @@ tak jak SzpontOS. Porównuje tryby i właścicieli z manifestem oraz sprawdza wp
 `usr/bin/Xorg`, `usr/bin/szpontlogin`, `usr/bin/szpontdesktop` i `etc/rc.conf`
 z aktywnym `x11_enable="YES"`.
 
-Hostowa kompilacja instalatora wykonuje `--verify-source` i `--preflight --disk /dev/sda`
+Hostowa kompilacja instalatora wykonuje `--verify-source` i `--preflight --disk /dev/sda` z `--profile desktop`
 na syntetycznym inwentarzu pustego dysku (8706 MiB, sektory 512 B). Test wymaga
 poprawnych zasobów UEFI, planu GPT z ESP 512 MiB i Ext2 8192 MiB oraz braku prób
 otwarcia urządzenia docelowego. Zmiana jednego bajtu kopii `szpontdesktop` musi
 zostać wykryta przez kontrolę źródła. Po przywróceniu pliku niezależna zmiana bajtu
 `BOOTX64.EFI` musi zatrzymać preflight. Próby nie zmieniają `build/rootfs`, archiwum
 ani manifestu.
+
+## Instalacja desktopu w QEMU
+
+`make check-installer-desktop-uefi` uruchamia pełne `build/szpontos.iso`, wybiera
+desktop w kreatorze i wyłącza gościa. Test porównuje pliki Xorg, SzpontDesktop
+i bibliotek na Ext2 z initramfs, sprawdza `fstab` i znacznik instalacji oraz
+weryfikuje FAT32, pliki EFI, jądro, archiwum ratunkowe i PARTUUID w Limine.
 
 ## Profile narzędzi hosta
 

@@ -966,7 +966,7 @@ int main(int argc, char **argv) {
     boot_readers();
     capacity_tests();
     source_failures();
-    install_manifest_t *m = install_manifest_load();
+    install_manifest_t *m = install_manifest_load(PROFILE_CLI);
     assert(m && !lookup(m, m->count, "tmp/session"));
     assert(!lookup(m, m->count, INSTALL_COMMIT_PATH));
     const char *dirs[] = {"dev", "proc", "sys", "tmp", "run", "rescue", "mnt", "var/run"};

@@ -500,7 +500,9 @@ static void usage(FILE *stream) {
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX\n"
                      "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX\n"
-                     "       szpontinstall --interactive\n"
+                    "       szpontinstall --interactive [--profile cli|desktop]\n"
+                    "--profile cli|desktop: select system files for --verify-source, --preflight, --deploy,\n"
+                    "--install, --verify or --verify-all. Default: cli; --interactive prompts unless set.\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
                     "--verify: check installation metadata and required files against this ISO read-only.\n"
@@ -531,17 +533,22 @@ static void usage(FILE *stream) {
 int main(int argc, char **argv) {
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = 0;
-    bool list = false;
-    if (argc == 2 && !strcmp(argv[1], "--interactive"))
-        return install_interactive(inventory_warning, diagnostic);
-    if (argc == 2 && !strcmp(argv[1], "--verify-source"))
-        return run((install_request_t){.mode = INSTALL_VERIFY_SOURCE}, "--verify-source");
+    bool list = false, interactive = false, profile_set = false;
+    install_profile_t profile = PROFILE_CLI;
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         usage(stdout);
         return 0;
     }
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--dry-run") && !mode && !list) {
+        if (!strcmp(argv[i], "--profile") && !profile_set && i + 1 < argc &&
+            (!strcmp(argv[i + 1], "cli") || !strcmp(argv[i + 1], "desktop"))) {
+            profile = !strcmp(argv[++i], "desktop") ? PROFILE_DESKTOP : PROFILE_CLI;
+            profile_set = true;
+        } else if (!strcmp(argv[i], "--interactive") && !interactive) {
+            interactive = true;
+        } else if (!strcmp(argv[i], "--verify-source") && !mode && !list) {
+            mode = INSTALL_VERIFY_SOURCE;
+        } else if (!strcmp(argv[i], "--dry-run") && !mode && !list) {
             mode = INSTALL_PLAN;
         } else if (!strcmp(argv[i], "--inspect") && !mode && !list) {
             mode = INSTALL_INSPECT;
@@ -574,6 +581,19 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    if (interactive) {
+        if (list || mode || disk || confirm) { usage(stderr); return 2; }
+        return install_interactive(profile_set ? &profile : NULL, inventory_warning, diagnostic);
+    }
+    if (mode == INSTALL_VERIFY_SOURCE) {
+        if (disk || confirm) { usage(stderr); return 2; }
+        return run((install_request_t){.mode = mode, .profile = profile}, "--verify-source");
+    }
+    if (profile_set && mode != INSTALL_PREFLIGHT && mode != INSTALL_DEPLOY && mode != INSTALL_UEFI &&
+        mode != INSTALL_VERIFY && mode != INSTALL_VERIFY_ALL) {
+        usage(stderr);
+        return 2;
+    }
     bool commit = mode == INSTALL_WRITE_GPT || mode == INSTALL_PREPARE || mode == INSTALL_DEPLOY || mode == INSTALL_UEFI;
     const char *option = mode == INSTALL_UEFI ? "--install" : mode == INSTALL_DEPLOY ? "--deploy" :
                          mode == INSTALL_PREPARE ? "--prepare-disk" : "--write-gpt";
@@ -592,7 +612,7 @@ int main(int argc, char **argv) {
                 mode == INSTALL_VERIFY_ALL ? "--verify-all" : "--dry-run");
         return 2;
     }
-    if (mode) return run((install_request_t){mode, disk, confirm, inventory_warning}, option);
+    if (mode) return run((install_request_t){mode, disk, confirm, inventory_warning, profile}, option);
     device_t *devices;
     int count = install_enumerate(&devices, inventory_warning);
     if (count < 0) {

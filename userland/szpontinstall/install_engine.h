@@ -17,6 +17,7 @@ typedef struct {
     const char *disk;          /* /dev/<whole disk>, absent for source verification */
     const char *confirm_erase; /* exact disk path, required only for destructive modes */
     void (*inventory_warning)(const char *path); /* optional; NULL path for invalid name */
+    install_profile_t profile; /* zero-initialized requests select CLI */
 } install_request_t;
 
 typedef enum {

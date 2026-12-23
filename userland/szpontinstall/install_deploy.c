@@ -23,6 +23,7 @@
 #define LIVE_ROOT ""
 #endif
 #define MANIFEST "etc/szpontinstall.manifest"
+#define CLI_MANIFEST LIVE_ROOT "/szpontinstall/cli.manifest"
 #define FSTAB INSTALL_FSTAB_PATH
 
 /* Little-endian USTAR metadata from scripts/make_initramfs.py. */
@@ -174,7 +175,7 @@ invalid:
     return -1;
 }
 
-static int validate(install_manifest_t *m, const char *source) {
+static int validate(install_manifest_t *m, const char *source, install_profile_t profile) {
     for (unsigned i = 0; i < m->count; i++) {
         if (!valid_entry(m, i)) {
             fprintf(stderr, "szpontinstall: invalid manifest entry %u\n", i + 1);
@@ -192,6 +193,21 @@ static int validate(install_manifest_t *m, const char *source) {
     static const struct { const char *path; bool executable; } required[] = {
         {"bin/init", true}, {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };
+    if (profile == PROFILE_DESKTOP) {
+        static const char *const programs[] = {"usr/bin/startx", "usr/bin/Xorg", "usr/bin/szpontlogin",
+                                               "usr/bin/szpontdesktop"};
+        static const char *const libraries[] = {"usr/lib/libX11.so.6", "usr/lib/libXfont2.so.2",
+                                                "usr/lib/libszpontui.so.1", "usr/lib/libstdc++.so.6"};
+        for (unsigned i = 0; i < sizeof(programs) / sizeof(*programs); i++) {
+            const entry_t *e = lookup(m, m->count, programs[i]);
+            if (!e || e->kind != 'f' || !e->size || !(e->mode & 0111))
+                return fail("missing or invalid desktop executable", programs[i]);
+        }
+        for (unsigned i = 0; i < sizeof(libraries) / sizeof(*libraries); i++)
+            if (validate_library(m, libraries[i])) return -1;
+    } else if (lookup(m, m->count, "usr/bin/startx") || lookup(m, m->count, "usr/bin/Xorg")) {
+        return fail("expected CLI manifest", CLI_MANIFEST);
+    }
     for (unsigned i = 0; i < sizeof(required) / sizeof(*required); i++) {
         const entry_t *e = lookup(m, m->count, required[i].path);
         if (!e || e->kind == 'd' ||
@@ -208,7 +224,7 @@ static int validate(install_manifest_t *m, const char *source) {
     return 0;
 }
 
-static install_manifest_t *load(const char *path, const char *source) {
+static install_manifest_t *load(const char *path, const char *source, install_profile_t profile) {
     struct { char magic[8]; uint32_t count, crc; } header;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
@@ -225,7 +241,7 @@ static install_manifest_t *load(const char *path, const char *source) {
     if (!m || !read_exact(fd, m->entries, size) || install_crc32(0, m->entries, size) != header.crc) goto invalid;
     close(fd);
     m->count = header.count;
-    if (!validate(m, source)) return m;
+    if (!validate(m, source, profile)) return m;
     free(m);
     return NULL;
 invalid:
@@ -235,8 +251,18 @@ invalid:
     return NULL;
 }
 
-install_manifest_t *install_manifest_load(void) {
-    return load(LIVE_ROOT "/" MANIFEST, LIVE_ROOT);
+bool install_desktop_available(void) {
+    struct stat st;
+    return !lstat(LIVE_ROOT "/usr/bin/Xorg", &st) && S_ISREG(st.st_mode);
+}
+
+install_manifest_t *install_manifest_load(install_profile_t profile) {
+    /* CLI-only media use the original manifest. Never substitute the full
+     * desktop payload if the additional CLI manifest is damaged or absent. */
+    struct stat st;
+    if (profile == PROFILE_CLI && (!lstat(CLI_MANIFEST, &st) || errno != ENOENT))
+        return load(CLI_MANIFEST, LIVE_ROOT, profile);
+    return load(LIVE_ROOT "/" MANIFEST, LIVE_ROOT, profile);
 }
 
 bool install_requirements(const install_manifest_t *m, bool commit, install_requirements_t *out) {

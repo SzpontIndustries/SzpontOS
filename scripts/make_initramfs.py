@@ -73,6 +73,7 @@ VOLATILE_PREFIXES = (b'var/lib/xkb/', b'var/log/')
 RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS) + VOLATILE_PREFIXES
 GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit')
 MANIFEST = 'etc/szpontinstall.manifest'
+CLI_MANIFEST = 'cli.manifest'
 
 
 def validate_library(entries, library):
@@ -197,6 +198,18 @@ def deployment_manifest(source_dir, members):
                                    item.uid, item.gid, kind, path, link))
     return struct.pack('<8sII', b'SZDEP001', len(records) // record.size, zlib.crc32(records)) + records
 
+def cli_members(members):
+    """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
+    commands = 'init sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
+    programs = {'bin/' + command for command in commands.split()}
+    programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/szpontinstall'))
+    for item in members:
+        if item.name in programs or item.name.startswith(('lib/', 'etc/', 'home/', 'usr/tbin/')):
+            yield item
+        elif item.isdir() and (not item.name.startswith('usr/') or item.name in ('usr/bin', 'usr/lib', 'usr/sbin', 'usr/tbin', 'usr/share')):
+            yield item
+
+
 def optimize_rootfs(source_dir):
     """Optymalizuje rozmiar rootfs przed pakowaniem do initramfs."""
     print(f"[*] Optymalizacja rozmiaru rootfs: {source_dir}")
@@ -316,6 +329,8 @@ def create_initramfs(source_dir, output_file, *, kernel, efi, cli=False, test_na
 
         add_boot_dirs(tar)
         data = deployment_manifest(source_dir, tar.getmembers())
+        if not cli:
+            payload[CLI_MANIFEST] = deployment_manifest(source_dir, cli_members(tar.getmembers()))
         manifest = tarfile.TarInfo(MANIFEST)
         manifest.size = len(data)
         manifest.mode = 0o444

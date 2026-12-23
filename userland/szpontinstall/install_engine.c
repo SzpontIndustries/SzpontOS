@@ -345,6 +345,7 @@ done:
 
 typedef struct {
     install_result_t result;
+    install_profile_t profile;
     install_progress_t progress;
     void *context;
 } run_t;
@@ -526,7 +527,7 @@ static install_error_t read_root(run_t *run, install_target_t *target, install_m
     install_result_t *r = &run->result;
     if (manifest) {
         begin(run, STAGE_SOURCE);
-        *manifest = install_manifest_load();
+        *manifest = install_manifest_load(run->profile);
         if (!*manifest) return INSTALL_SOURCE;
     }
     begin(run, STAGE_MOUNTPOINT);
@@ -610,9 +611,10 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     }
     if (deploy || preflight || mode == INSTALL_VERIFY_SOURCE) {
         begin(run, STAGE_SOURCE);
-        *manifest = install_manifest_load();
+        *manifest = install_manifest_load(run->profile);
         if (!*manifest) return INSTALL_SOURCE;
         if (mode != INSTALL_DEPLOY) {
+            /* Both profiles boot the same kernel, EFI loader and rescue archive. */
             begin(run, STAGE_BOOT_SOURCE);
             *boot = install_boot_load();
             if (!*boot) return INSTALL_BOOT_SOURCE;
@@ -665,6 +667,8 @@ install_result_t install_run(const install_request_t *request, install_progress_
     begin(&run, STAGE_REQUEST);
     r->error = INSTALL_INVALID_REQUEST;
     if (!request) return *r;
+    if (request->profile != PROFILE_CLI && request->profile != PROFILE_DESKTOP) return *r;
+    run.profile = request->profile;
     install_mode_t mode = request->mode;
     if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_UEFI) return *r;
     const char *path = request->disk;

@@ -82,10 +82,14 @@ def assemble_image(image, candidate, part, root):
 
 
 class Guest:
-    def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None):
+    boot_timeout = 40
+
+    def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None, desktop=False):
         self.log = iso.parent / f"partitions-{name}.log"
         self.output = bytearray()
-        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "512M", "-smp", str(cpus),
+        if desktop:
+            self.boot_timeout = 180
+        args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "2G" if desktop else "512M", "-smp", str(cpus),
                 "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
                 "-boot", "d", "-cdrom", str(iso)]
         # Leave the third AHCI port to the boot CD.
@@ -100,14 +104,14 @@ class Guest:
                 args.extend(["-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=d{index},file.locking=on"])
             args.extend(["-device", f"ide-hd,drive=d{index},bus=ide.{port},logical_block_size={sector},physical_block_size={sector}"])
         metadata = {**guest_versions(),
-                    "profile": "cli", "firmware": "SeaBIOS", "cpus": cpus, "disk": "AHCI",
+                    "profile": "desktop" if desktop else "cli", "firmware": "SeaBIOS", "cpus": cpus, "disk": "AHCI",
                     "logical_sector_size": sector, "command": args}
         self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def __enter__(self):
         try:
-            self.boot = self.until(r"Type 'help'[\s\S]*?[#$] ")
+            self.boot = self.until(r"Type 'help'[\s\S]*?[#$] ", self.boot_timeout)
         except BaseException:
             self.__exit__(None, None, None)
             raise

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Qualify CLI ISO installation, cold boots and destructive failure boundaries."""
+"""Qualify live ISO installation, cold boots and destructive failure boundaries."""
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -27,8 +27,9 @@ from uefi_tools import DependencyError, check_tools
 
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
-WIZARD = ("echo 1 > /tmp/wizard-input; echo /dev/sda >> /tmp/wizard-input; "
+WIZARD_INPUT = ("echo 1 > /tmp/wizard-input; echo {profile} >> /tmp/wizard-input; echo /dev/sda >> /tmp/wizard-input; "
           "/usr/bin/szpontinstall --interactive < /tmp/wizard-input")
+WIZARD = WIZARD_INPUT.format(profile=1)
 DEPLOY = INSTALL.replace("--install", "--deploy")
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
@@ -62,7 +63,9 @@ def check_stages(output, expected):
     require(all(stage in output for stage in expected) and sorted(expected, key=output.index) == list(expected), output)
 
 
-def check_wizard_progress(iso, output):
+def check_wizard_progress(iso, output, profile="cli"):
+    check_stages(output, ("Available profiles:", "1) CLI", "Profile number", f"Profile: {profile}",
+                          "Preflight for /dev/sda", "Type the full path /dev/sda to confirm", "Installing on /dev/sda"))
     start = output.find("Installing on /dev/sda")
     require(start >= 0, output)
     output = output[start:]
@@ -166,6 +169,33 @@ def inspect(build, image, folder, *, committed=True):
         require("/./" in listing and f"/{forbidden}/" not in listing, f"live-only entry: {forbidden}")
     print("PASS installer GPT, FAT32, Limine, rescue, Ext2, fstab and system metadata", flush=True)
     return parts
+
+
+def desktop_install(iso, image, folder):
+    blank(image)
+    with Guest(iso, "installer-desktop", [image], 512, desktop=True) as guest:
+        output = guest.command(WIZARD_INPUT.format(profile=2), timeout=900)
+        require("2) Desktop" in output, output)
+        check_wizard_progress(iso, output, "desktop")
+        guest.poweroff()
+
+    inspect(iso.parent, image, folder)
+    root = folder / "root.img"
+    with tarfile.open(iso.parent / "initramfs.tar") as live:
+        for name in ("usr/bin/startx", "usr/bin/Xorg", "usr/bin/szpontlogin", "usr/bin/szpontdesktop",
+                     "etc/rc.conf", "lib/libc.so", "lib/libm.so", "usr/lib/libX11.so.6", "usr/lib/libXfont2.so.2",
+                     "usr/lib/libxcb.so.1", "usr/lib/libpixman-1.so.0", "usr/lib/libstdc++.so.6", "usr/lib/libszpontui.so.1"):
+            item = live.getmember(name)
+            if item.issym():
+                link = inode(root, "/" + name)
+                require(link[1] == "symlink" and f'"{item.linkname}"' in link[-1], f"desktop link: {name}")
+                name = str(Path(name).parent / item.linkname)
+                item = live.getmember(name)
+            require(item.isfile() and item.size and inode(root, "/" + name)[1:5] ==
+                    ("regular", item.mode, item.uid, item.gid), f"desktop metadata: {name}")
+            require(contents(root, "/" + name) == live.extractfile(item).read(), f"desktop bytes: {name}")
+    require(b'x11_enable="YES"' in contents(root, "/etc/rc.conf").splitlines(), "X11 disabled")
+    print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
 
 
 def changed_guid(guid):
@@ -1244,6 +1274,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--desktop", action="store_true", help="install from desktop ISO and inspect Ext2 and ESP offline")
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
@@ -1272,7 +1303,7 @@ def main():
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
     iso = args.iso.resolve(strict=True)
     try:
-        iso_only = args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
+        iso_only = args.desktop or args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
         firmware = check_tools("partitions" if iso_only else "uefi")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
@@ -1283,6 +1314,8 @@ def main():
         if args.incomplete_inventory_install:
             return incomplete_inventory_install(iso, folder)
         image = folder / "installed.img"
+        if args.desktop:
+            return desktop_install(iso, image, folder)
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:
