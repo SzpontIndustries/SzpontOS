@@ -20,7 +20,8 @@ INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev
 SIZE = 8706 * MIB
 CLUSTER = 4096
 STAGES = ("Verifying live system files", "GPT: writing", "FAT32: formatting", "Ext2: formatting",
-          "ESP: installing", "Root: /dev/", "Deploying ", "Copied:", "Verified:", "Installation complete.")
+          "ESP: installing", "Root: /dev/", "Deploying ", "Copied:", "Verified:", "Writing installation commit",
+          "Verifying installation commit", "Installation complete.")
 
 
 def blank(image, size=SIZE):
@@ -32,6 +33,7 @@ def install(iso, image):
     blank(image)
     with Guest(iso, "installer-uefi", [image], 512) as guest:
         output = guest.command(INSTALL, timeout=300)
+        require(all(stage in output for stage in STAGES) and sorted(STAGES, key=output.index) == list(STAGES), output)
         require("Installation complete. UEFI boot files and Ext2 system verified." in output, output)
         guest.poweroff()
     print("PASS CLI ISO installation and poweroff", flush=True)
@@ -53,6 +55,9 @@ def inspect(build, image, folder):
         disk.seek(82)
         require(disk.read(8) == b"FAT32   ", "unexpected ESP format")
     check_esp(esp, folder, build / "szpontos-kernel", Path(__file__).resolve().parents[1] / "limine-bin", guid)
+    config = run("mtype", "-i", esp, "::/boot/limine/limine.conf", stdout=subprocess.PIPE, text=True).stdout
+    require(re.findall(r"^ +cmdline: (.*)$", config, re.M) == [
+        f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit", "rescue"], "Limine commit policy")
     check_ext2(root)
     with root.open("rb") as disk:
         disk.seek(1024 + 104)
@@ -63,6 +68,9 @@ def inspect(build, image, folder):
 
     require(contents("/etc/fstab") == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), "incorrect installed fstab")
     require(inode(root, "/etc/fstab")[1:5] == ("regular", 0o644, 0, 0), "fstab metadata")
+    marker = "/etc/szpontinstall.commit"
+    require(contents(marker) == f"SZPONTINSTALL 1\nPARTUUID={guid}\n".encode(), "incorrect installation commit")
+    require(inode(root, marker)[1:5] == ("regular", 0o644, 0, 0), "commit metadata")
     with tarfile.open(build / "initramfs.tar") as live:
         require((folder / "rescue.tar").read_bytes() == live.extractfile("szpontinstall/initramfs.tar").read(),
                 "ESP rescue archive differs from live payload")

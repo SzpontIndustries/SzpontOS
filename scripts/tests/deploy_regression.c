@@ -5,6 +5,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/mount.h>
+#include <stdio.h>
 #include <unistd.h>
 
 static int short_write, target_opens;
@@ -30,13 +32,83 @@ static int no_space(struct statfs *stats) {
     return 0;
 }
 
+#define TARGET "mounted"
+#define MARKER TARGET "/etc/szpontinstall.commit"
+enum fault { NONE, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT };
+static enum fault fault;
+static unsigned mounts, unmounts, syncs;
+static ino_t partition;
+
+static int mock_fstat(int fd, struct stat *st) {
+    int rc = fstat(fd, st);
+    if (!rc && st->st_ino == partition) st->st_mode = S_IFBLK;
+    return rc;
+}
+
+static int mock_lstat(const char *path, struct stat *st) {
+    int rc = lstat(path, st);
+    if (!rc && (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab")))
+        st->st_uid = st->st_gid = 0;
+    return rc;
+}
+
+static int mock_chown(const char *path, uid_t uid, gid_t gid) {
+    if (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab")) {
+        assert(!uid && !gid);
+        return 0;
+    }
+    return chown(path, uid, gid);
+}
+
+static void corrupt(const char *path, off_t offset) {
+    int fd = open(path, O_WRONLY);
+    assert(fd >= 0 && pwrite(fd, "!", 1, offset) == 1 && !close(fd));
+}
+
+static int mock_mount(unsigned flags) {
+    assert(mounts == unmounts && flags == (mounts % 2 ? MS_RDONLY : 0));
+    assert((access(MARKER, F_OK) == 0) == (mounts == 3));
+    available.f_flags = flags;
+    mounts++;
+    if (mounts == 2 && fault == BAD_SYSTEM) corrupt(TARGET "/bin/sh", 0);
+    if (mounts == 3 && fault == SHORT_COMMIT) short_write = 1;
+    if (mounts == 4 && fault == BAD_COMMIT) corrupt(MARKER, 0);
+    return 0;
+}
+
+static int mock_umount(void) {
+    assert(++unmounts == mounts);
+    if (unmounts == 2 && fault == BAD_UUID) corrupt("partition", 1024 + 119);
+    return 0;
+}
+
+static int mock_sync(int fd) {
+    assert(fd >= 0 && !(available.f_flags & MS_RDONLY));
+    if (++syncs == 2 && fault == SYNC_ERROR) { errno = EIO; return -1; }
+    return 0;
+}
+
 #define statfs(path, stats) no_space(stats)
+#define fstat mock_fstat
+#define lstat mock_lstat
+#define chown mock_chown
+#define mount(dev, path, type, flags, data) mock_mount(flags)
+#define umount(path) mock_umount()
+#define fsync mock_sync
+#define rmdir(path) 0
 #include "userland/szpontinstall/install_boot.h"
 #define read test_read
 #define write test_write
 #include "userland/szpontinstall/install_deploy.c"
 #undef write
 #undef read
+#undef fstat
+#undef lstat
+#undef chown
+#undef mount
+#undef umount
+#undef fsync
+#undef rmdir
 
 int installer_main(int argc, char **argv);
 static uid_t effective_uid;
@@ -140,10 +212,10 @@ static void metadata_tests(install_manifest_t *m) {
     assert(!table.entry.uid && !table.entry.gid && table.entry.mode == 0644);
     available.f_bavail = m->blocks + 1;
     available.f_ffree = m->count + 1;
-    assert(mounted_pass(m, &root, &table, false) < 0);
+    assert(mounted_pass(m, &root, &table, COPY_SYSTEM, false) < 0);
     available.f_bavail++;
     available.f_ffree--;
-    assert(mounted_pass(m, &root, &table, false) < 0);
+    assert(mounted_pass(m, &root, &table, COPY_SYSTEM, false) < 0);
 
     /* The host fixture runs without privileges. */
     table.entry.uid = getuid();
@@ -163,6 +235,41 @@ static void metadata_tests(install_manifest_t *m) {
     assert(!make_fstab(&table, &root));
     root.partuuid[0] = 0;
     assert(!make_fstab(&table, &root));
+}
+
+static void commit_tests(install_manifest_t *m) {
+    install_root_t root = {.partuuid = "01234567-89ab-4cde-8012-3456789abcde"};
+    root.ext2_uuid[15] = 1;
+    available.f_bavail = m->blocks + 4;
+    available.f_ffree = m->count + 2;
+    const struct { bool commit; enum fault fault; unsigned passes, syncs; } cases[] = {
+        {false, NONE, 2, 1}, {true, BAD_SYSTEM, 2, 1}, {true, BAD_UUID, 2, 1},
+        {true, SHORT_COMMIT, 3, 1}, {true, SYNC_ERROR, 3, 2}, {true, BAD_COMMIT, 4, 2}, {true, NONE, 4, 2}
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        fault = cases[i].fault;
+        mounts = unmounts = syncs = short_write = 0;
+        int fd = open("partition", O_CREAT | O_TRUNC | O_WRONLY, 0600);
+        struct stat st;
+        assert(fd >= 0 && !fstat(fd, &st));
+        partition = st.st_ino;
+        assert(pwrite(fd, "\x53\xef", 2, 1024 + 56) == 2);
+        assert(pwrite(fd, root.ext2_uuid, 16, 1024 + 104) == 16 && !close(fd));
+        assert((install_deploy(m, "partition", &root, cases[i].commit) == 0) == (fault == NONE));
+        assert(mounts == cases[i].passes && unmounts == mounts && syncs == cases[i].syncs);
+        if (mounts == 2) assert(access(MARKER, F_OK) && errno == ENOENT);
+        if (mounts == 4 && fault == NONE) {
+            assert(valid_install_commit(MARKER, root.partuuid));
+            assert(!valid_install_commit(MARKER, "11234567-89ab-4cde-8012-3456789abcde"));
+            assert(!truncate(MARKER, INSTALL_COMMIT_SIZE + 1) && !valid_install_commit(MARKER, root.partuuid));
+            assert(!truncate(MARKER, INSTALL_COMMIT_SIZE - 1) && !valid_install_commit(MARKER, root.partuuid));
+            assert(!unlink(MARKER) && !valid_install_commit(MARKER, root.partuuid));
+            assert(!symlink("fstab", MARKER) && !valid_install_commit(MARKER, root.partuuid));
+        }
+        char saved[32];
+        snprintf(saved, sizeof(saved), "pass-%u", i);
+        assert(!rename(TARGET, saved));
+    }
 }
 
 int main(int argc, char **argv) {
@@ -191,6 +298,7 @@ int main(int argc, char **argv) {
     assert(!populate(m, "live", "target", false));
     assert(!populate(m, "live", "target", true));
     metadata_tests(m);
+    commit_tests(m);
     int fd = open("target/bin/sh", O_WRONLY);
     assert(fd >= 0 && write(fd, "!", 1) == 1 && !close(fd));
     assert(populate(m, "live", "target", true) < 0);

@@ -14,6 +14,7 @@
 #include "install_fat32.h"
 #include "install_ext2.h"
 #include "install_deploy.h"
+#include "../install_commit.h"
 #include "install_boot.h"
 
 #ifndef BLOCK_ROOT
@@ -397,7 +398,7 @@ static bool make_config(limine_config_t *config, const install_root_t *root) {
                                 "    module_path: boot():/boot/initramfs.tar\n";
     int n = snprintf(config->text, sizeof(config->text),
                      "timeout: 0\nserial: yes\n\n/SzpontOS\n%s"
-                     "    cmdline: root=PARTUUID=%s rootfstype=ext2 rw\n"
+                     "    cmdline: root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION "\n"
                      "\n/SzpontOS rescue\n%s    cmdline: rescue\n", entry, root->partuuid, entry);
     if (n <= 0 || (size_t)n >= sizeof(config->text)) return false;
     config->len = n;
@@ -520,7 +521,7 @@ cleanup:
 }
 
 static const char *deploy_root(const char *name, layout_t plan, const prepared_t *prepared,
-                               const install_manifest_t *manifest) {
+                               const install_manifest_t *manifest, bool commit) {
     device_t *list;
     int count = enumerate(&list);
     if (count < 0) return "cannot rediscover deployment target";
@@ -543,7 +544,7 @@ static const char *deploy_root(const char *name, layout_t plan, const prepared_t
     char path[40];
     snprintf(path, sizeof(path), "/dev/%s", root->name);
     printf("Root: %s PARTUUID=%s\n", path, root->partuuid);
-    error = install_deploy(manifest, path, &prepared->root) ? "deployment incomplete; disk modified" : NULL;
+    error = install_deploy(manifest, path, &prepared->root, commit) ? "deployment incomplete; disk modified" : NULL;
 done:
     free(list);
     return error;
@@ -585,7 +586,7 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
                 error = mode != WRITE_GPT ? "close failed after formatting; disk modified, reboot to rescan"
                                              : "close failed after verified GPT write; reboot to rescan";
             if (!error && deploy)
-                error = reboot ? reboot : deploy_root(d->name, p, &prepared, manifest);
+                error = reboot ? reboot : deploy_root(d->name, p, &prepared, manifest, mode == INSTALL);
         }
     } else if (!error) {
         error = install_gpt(p, prepared.metadata, INSTALL_GPT_MAX, getentropy);

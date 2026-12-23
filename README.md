@@ -316,7 +316,9 @@ Aby zainstalować system UEFI, uruchom z ISO jako root na pustym dysku bez wykry
 szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX
 ```
 
-Instalator sprawdza źródła, tworzy GPT, zapisuje Limine, jądro i archiwum ratunkowe na ESP FAT32 oraz kopiuje system na Ext2. Limine i `/etc/fstab` wskazują tę samą partycję przez PARTUUID; `/home` znajduje się na `/`. Po weryfikacji systemu w trybie tylko do odczytu wykonaj `poweroff`, odłącz ISO i uruchom dysk przez UEFI.
+Instalator sprawdza źródła, tworzy GPT, zapisuje Limine, jądro i archiwum ratunkowe na ESP FAT32 oraz kopiuje system na Ext2. Limine i `/etc/fstab` wskazują tę samą partycję przez PARTUUID; `/home` znajduje się na `/`. Dopiero po synchronizacji, pełnej weryfikacji tylko do odczytu i odmontowaniu systemu `--install` ponownie sprawdza UUID Ext2 i tworzy `/etc/szpontinstall.commit` (root:root, 0644). Po synchronizacji i odmontowaniu sprawdza znacznik na montowaniu tylko do odczytu. Po komunikacie `Installation complete.` wykonaj `poweroff`, odłącz ISO i uruchom dysk przez UEFI.
+
+Znacznik zawiera dokładnie dwie linie zakończone LF: `SZPONTINSTALL 1` oraz `PARTUUID=<identyfikator partycji root>` (małe litery). Ścieżka jest zastrzeżona i nie należy do manifestu. `--prepare-disk` i `--deploy` nie tworzą znacznika. Normalny wpis Limine przekazuje `szpontinstall.require_commit`: jeśli znacznika brakuje, ma błędny format lub inny PARTUUID, PID 1 odmontowuje partycję i pozostaje w rescue. Wpis ratunkowy i obrazy bez tego parametru, w tym tworzone przez `scripts/make_system_disk.py`, nie wymagają znacznika.
 
 `make check-installer-uefi` (profil narzędzi `uefi`) wykonuje tę instalację z ISO CLI na tymczasowym obrazie sparse, sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Drugi start zmienia dysk z `sda` na `sdb` i sprawdza trwałość danych. Logi konsoli i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 

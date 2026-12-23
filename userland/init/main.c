@@ -29,6 +29,7 @@
 #include <sys/ioctl.h>
 #include <mntent.h>
 #include <dirent.h>
+#include "../install_commit.h"
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 
@@ -51,7 +52,7 @@ static int move_boot_mounts(const char *prefix, bool reverse) {
 static void boot_system_root(void) {
     FILE *file = fopen("/proc/cmdline", "r");
     char line[4096], source[128] = "", type[16] = "ext2";
-    bool readonly = false;
+    bool readonly = false, require_commit = false;
     if (!file) return;
     if (!fgets(line, sizeof(line), file)) { fclose(file); return; }
     fclose(file);
@@ -60,6 +61,7 @@ static void boot_system_root(void) {
         else if (!strncmp(p, "rootfstype=", 11)) snprintf(type, sizeof(type), "%s", p + 11);
         else if (!strcmp(p, "ro")) readonly = true;
         else if (!strcmp(p, "rw")) readonly = false;
+        else if (!strcmp(p, INSTALL_COMMIT_OPTION)) require_commit = true;
         else if (!strcmp(p, "rescue")) return;
     }
     struct statfs fs;
@@ -96,6 +98,11 @@ static void boot_system_root(void) {
     }
     if (!device[0] || mount(device, "/newroot", "ext2", readonly ? MS_RDONLY : 0, NULL)) {
         fprintf(stderr, "[BOOT] Cannot mount %s (%s); using rescue\n", source, strerror(errno));
+        return;
+    }
+    if (require_commit && !valid_install_commit("/newroot/" INSTALL_COMMIT_PATH, source + 9)) {
+        fprintf(stderr, "[BOOT] Missing or invalid /" INSTALL_COMMIT_PATH " for %s; using rescue\n", source);
+        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
     const char *required[] = {"/newroot/bin/init", "/newroot/lib/libc.so", "/newroot/lib/libm.so"};

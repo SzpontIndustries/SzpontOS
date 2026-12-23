@@ -189,10 +189,20 @@ def deployment_host(folder, root, cc, cli):
         (live / name).chmod(0o751)
     (live / 'lib/libpthread.so').symlink_to('libc.so')
     (live / 'etc/fstab').write_text('/dev/live /home ext2 ro 0 0\n')
+    (live / 'etc/szpontinstall.commit').write_text('stale\n')
+    manifest = live / 'etc/szpontinstall.manifest'
     with tarfile.open(work / 'live.tar', 'w') as archive:
         for path in live.iterdir():
             archive.add(path, arcname=path.name)
-        (live / 'etc/szpontinstall.manifest').write_bytes(deployment_manifest(live, archive.getmembers()))
+        members = archive.getmembers()
+        original = deployment_manifest(live, members)
+        require(b'etc/szpontinstall.commit' not in original, 'live commit included in manifest')
+        manifest.write_bytes(original)
+        # Generate a valid, sorted record with the same contents under an adjacent name.
+        (live / 'etc/szpontinstall.commiu').write_text('stale\n')
+        archive.add(live / 'etc/szpontinstall.commiu', arcname='etc/szpontinstall.commiu')
+        forged = deployment_manifest(live, archive.getmembers()).replace(b'etc/szpontinstall.commiu', b'etc/szpontinstall.commit')
+        (live / 'etc/szpontinstall.commiu').unlink()
     binary = work / 'deploy-regression'
     sources = [root / f'userland/szpontinstall/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
     subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', cli, *sources,
@@ -214,6 +224,11 @@ def deployment_host(folder, root, cc, cli):
     result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
     require(result.returncode == 1 and 'fresh disk' in result.stderr, result.stderr)
     shutil.rmtree(child)
+    manifest.write_bytes(forged[:12] + struct.pack('<I', zlib.crc32(forged[16:])) + forged[16:])
+    result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
+    require(result.returncode == 1 and 'invalid manifest entry' in result.stderr and 'was not modified' in result.stderr,
+            result.stderr)
+    manifest.write_bytes(original)
     for path in (live / 'bin/sh', live / 'szpontinstall/BOOTX64.EFI'):
         data = path.read_bytes()
         path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
@@ -261,7 +276,7 @@ def install_host(work, parser, sector):
             guid = uuid.UUID(bytes_le=disk.read(16))
     entry = ('    protocol: limine\n    resolution: 1280x800x32\n    kernel_path: boot():/boot/szpontos-kernel\n'
              '    module_path: boot():/boot/initramfs.tar\n')
-    config = (f'timeout: 0\nserial: yes\n\n/SzpontOS\n{entry}    cmdline: root=PARTUUID={guid} rootfstype=ext2 rw\n'
+    config = (f'timeout: 0\nserial: yes\n\n/SzpontOS\n{entry}    cmdline: root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit\n'
               f'\n/SzpontOS rescue\n{entry}    cmdline: rescue\n')
     for path in ('EFI/BOOT/BOOTX64.EFI', 'boot/szpontos-kernel', 'boot/initramfs.tar', 'boot/limine/limine.conf'):
         expected = config.encode() if path.endswith('.conf') else (work / 'live/szpontinstall' / Path(path).name).read_bytes()
@@ -731,6 +746,7 @@ def deploy_system(iso, folder):
         guest.command(command, status=1)
         require('installed-shell' in guest.command('/mnt/bin/sh -c "echo installed-shell"').splitlines(), text)
         require('System Startup' in guest.command('cat /mnt/etc/rc; echo'), 'missing startup script')
+        require('szpontinstall.commit' not in guest.command('ls /mnt/etc'), 'unexpected deployment commit')
         require('libpthread.so' in guest.command('ls /mnt/lib'), 'missing installed symlink')
         guest.command('umount /mnt')
     print('PASS deploy: verified CLI system, read-only remount and mounted disk refusal', flush=True)
