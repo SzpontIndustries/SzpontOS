@@ -11,6 +11,7 @@ Fails fast with exit code 1 if any critical component is missing.
 import sys
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -45,12 +46,20 @@ def target_path(root, name):
 INSTALL_LIBRARY = 'libszpontinstall.so'
 
 
+def find_readelf():
+    for candidate in ('readelf', 'x86_64-elf-readelf', 'x86_64-linux-gnu-readelf', 'llvm-readelf'):
+        path = shutil.which(candidate)
+        if path:
+            return path
+    raise RuntimeError('readelf not found (install binutils or x86_64-elf-binutils)')
+
+
 def read_dynamic(name, path, *, symbols=False):
     with path.open('rb') as file:
         header = file.read(20)
     if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\x3e\0':
         raise RuntimeError(f'Expected a little-endian x86_64 ELF: /{name}')
-    args = ['readelf', '-dW']
+    args = [find_readelf(), '-dW']
     if symbols:
         args.append('--dyn-syms')
     result = subprocess.run([*args, path], capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))
