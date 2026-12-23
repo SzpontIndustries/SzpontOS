@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import shutil
 import socket
 import struct
@@ -89,6 +90,14 @@ class Guest:
         actual = int(re.search(r"(?m)^__PART_STATUS_(\d+)", text)[1])
         require(actual == status, f"{command}: status {actual}, expected {status}\n{text[-1200:]}")
         return text
+
+    def interrupt_at(self, command, checkpoint, timeout):
+        self.proc.stdin.write((command + "\n").encode())
+        self.proc.stdin.flush()
+        output = self.until(r"(?m)^" + re.escape(checkpoint) + r"\n", timeout)
+        self.proc.kill()
+        require(self.proc.wait(timeout=10) == -signal.SIGKILL, f"unexpected QEMU exit: {self.log}")
+        return output
 
     def poweroff(self):
         self.proc.stdin.write(b"poweroff\n")

@@ -10,6 +10,13 @@ SHARED_OBJS := $(addprefix $(OBJ_DIR)/,install_gpt.o install_gpt_io.o install_io
 INSTALLER_OBJS := $(addprefix $(OBJ_DIR)/,szpontinstall.o install_fat32.o install_deploy.o install_boot.o)
 BLOCKCHECK_OBJ := $(OBJ_DIR)/blockcheck.o
 
+ifeq ($(INSTALLER_INTERRUPTION),1)
+ifneq ($(PROFILE):$(notdir $(abspath $(BUILD_DIR))),cli:cli-interruption)
+$(error INSTALLER_INTERRUPTION requires the dedicated cli-interruption build)
+endif
+$(OBJ_DIR)/install_deploy.o: private USER_CFLAGS += -DSZPONTINSTALL_TEST_BEFORE_COMMIT
+endif
+
 .PHONY: all clean
 all: $(INSTALLER) $(BLOCKCHECK)
 

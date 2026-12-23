@@ -147,6 +147,11 @@ check-installer-uefi: iso-cli
 check-installer-commit-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --commit-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-interruption
+check-installer-interruption: limine
+	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli-interruption INSTALLER_INTERRUPTION=1 iso
+	@python3 scripts/test_installer_uefi.py --interruption $(BUILD_DIR)/cli-interruption/$(OS_NAME).iso
+
 .PHONY: check-installer-failures
 check-installer-failures: iso-cli
 	@python3 scripts/test_installer_uefi.py --failures $(BUILD_DIR)/cli/$(OS_NAME).iso

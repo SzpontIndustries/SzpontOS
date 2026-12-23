@@ -19,12 +19,14 @@ from uefi_tools import DependencyError, check_tools
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
 MARKER = "/etc/szpontinstall.commit"
+CHECKPOINT = "SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT"
 PREFIX = b"SZPONTINSTALL 1\nPARTUUID="
 SIZE = 8706 * MIB
 CLUSTER = 4096
-STAGES = ("Verifying live system files", "GPT: writing", "FAT32: formatting", "Ext2: formatting",
-          "ESP: installing", "Root: /dev/", "Deploying ", "Copied:", "Verified:", "Writing installation commit",
-          "Verifying installation commit", "Installation complete.")
+SYSTEM_STAGES = ("Verifying live system files", "GPT: writing", "FAT32: formatting", "Ext2: formatting",
+                 "ESP: installing", "Root: /dev/", "Deploying ", "Copied:", "Verified:")
+COMMIT_STAGES = ("Writing installation commit", "Verifying installation commit", "Installation complete.")
+STAGES = SYSTEM_STAGES + COMMIT_STAGES
 
 
 def blank(image, size=SIZE):
@@ -32,11 +34,15 @@ def blank(image, size=SIZE):
         disk.truncate(size)
 
 
+def check_stages(output, expected):
+    require(all(stage in output for stage in expected) and sorted(expected, key=output.index) == list(expected), output)
+
+
 def install(iso, image):
     blank(image)
     with Guest(iso, "installer-uefi", [image], 512) as guest:
         output = guest.command(INSTALL, timeout=300)
-        require(all(stage in output for stage in STAGES) and sorted(STAGES, key=output.index) == list(STAGES), output)
+        check_stages(output, STAGES)
         require("Installation complete. UEFI boot files and Ext2 system verified." in output, output)
         guest.poweroff()
     print("PASS CLI ISO installation and poweroff", flush=True)
@@ -48,7 +54,12 @@ def partitions(image):
             for i, (start, end, guid) in enumerate(prepared_gpt(image), 1)]
 
 
-def inspect(build, image, folder):
+def check_missing_commit(root):
+    listing = run("debugfs", "-R", "ls -p /etc", root, stdout=subprocess.PIPE, text=True, timeout=30).stdout
+    require("/fstab/" in listing and f"/{Path(MARKER).name}/" not in listing, listing)
+
+
+def inspect(build, image, folder, *, committed=True):
     parts = partitions(image)
     guid = parts[1]["partuuid"]
     esp, root = folder / "esp.img", folder / "root.img"
@@ -71,8 +82,11 @@ def inspect(build, image, folder):
 
     require(contents("/etc/fstab") == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), "incorrect installed fstab")
     require(inode(root, "/etc/fstab")[1:5] == ("regular", 0o644, 0, 0), "fstab metadata")
-    require(contents(MARKER) == PREFIX + guid.encode() + b"\n", "incorrect installation commit")
-    require(inode(root, MARKER)[1:5] == ("regular", 0o644, 0, 0), "commit metadata")
+    if committed:
+        require(contents(MARKER) == PREFIX + guid.encode() + b"\n", "incorrect installation commit")
+        require(inode(root, MARKER)[1:5] == ("regular", 0o644, 0, 0), "commit metadata")
+    else:
+        check_missing_commit(root)
     with tarfile.open(build / "initramfs.tar") as live:
         require((folder / "rescue.tar").read_bytes() == live.extractfile("szpontinstall/initramfs.tar").read(),
                 "ESP rescue archive differs from live payload")
@@ -111,8 +125,7 @@ def mutate_commit(root, case, guid):
     check_ext2(root)
     # debugfs may report command errors with exit status zero. Read back independently.
     if case == "missing":
-        listing = run("debugfs", "-R", "ls -p /etc", root, stdout=subprocess.PIPE, text=True, timeout=30).stdout
-        require("/fstab/" in listing and "/szpontinstall.commit/" not in listing, listing)
+        check_missing_commit(root)
     else:
         require(inode(root, MARKER)[1:5] == ("regular", mode, uid, gid), f"{case}: commit metadata")
         data = run("debugfs", "-R", f"cat {MARKER}", root, stdout=subprocess.PIPE, timeout=30).stdout
@@ -137,10 +150,32 @@ def commit_variant(image, candidate, parts, case):
     require(partitions(candidate) == parts, f"{case}: changed GPT")
 
 
-def commit_rescue(build, image, folder, parts, code, template):
-    part = parts[1]
-    guid = part["partuuid"]
+def check_commit_rescue(guest, guid):
     reason = f"[BOOT] Missing or invalid {MARKER} for PARTUUID={guid}; using rescue"
+    require(reason in guest.boot and "SzpontOS UEFI rescue:" in guest.boot, f"expected {reason}: {guest.log}")
+    require("[BOOT] Starting /bin/init from" not in guest.boot and
+            "Cannot unmount rejected root" not in guest.boot, str(guest.log))
+    mounts = guest.command("mount")
+    require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
+    require("SzpontOS" in guest.command("uname -s").splitlines(), f"rescue shell: {guest.log}")
+
+
+def interruption(iso, image, folder, code, template):
+    blank(image)
+    with Guest(iso, "installer-interruption", [image], 512) as guest:
+        output = guest.interrupt_at(INSTALL, CHECKPOINT, timeout=300)
+        check_stages(output, (*SYSTEM_STAGES, CHECKPOINT))
+        require(not any(stage in output for stage in COMMIT_STAGES), output)
+    parts = inspect(iso.parent, image, folder, committed=False)
+    variables = folder / "vars.fd"
+    shutil.copyfile(template, variables)
+    with UefiGuest(iso.parent, image, variables, code, 4, "installer-interruption") as guest:
+        check_commit_rescue(guest, parts[1]["partuuid"])
+    print("PASS interrupted installation before commit and UEFI rescue without ISO", flush=True)
+
+
+def commit_rescue(build, image, folder, parts, code, template):
+    guid = parts[1]["partuuid"]
     for case in ("valid", "missing", "uid", "gid", "mode", "partuuid"):
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
             candidate = Path(tmp) / "disk.img"
@@ -148,19 +183,15 @@ def commit_rescue(build, image, folder, parts, code, template):
             shutil.copyfile(template, variables)
             commit_variant(image, candidate, parts, case)
             with UefiGuest(build, candidate, variables, code, 4, f"installer-commit-{case}") as guest:
-                mounts = guest.command("mount")
                 if case == "valid":
+                    mounts = guest.command("mount")
                     require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot, str(guest.log))
                     require("/dev/sda2 on / type ext2 (rw)" in mounts, mounts)
                     cmdline = guest.command("cat /proc/cmdline")
                     require(f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit" in cmdline, cmdline)
                     guest.poweroff()
                 else:
-                    require(reason in guest.boot and "SzpontOS UEFI rescue:" in guest.boot, f"expected {reason}: {guest.log}")
-                    require("[BOOT] Starting /bin/init from" not in guest.boot and
-                            "Cannot unmount rejected root" not in guest.boot, str(guest.log))
-                    require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
-                    require("SzpontOS" in guest.command("uname -s").splitlines(), f"rescue shell: {guest.log}")
+                    check_commit_rescue(guest, guid)
             print(f"PASS UEFI installation commit: {case}", flush=True)
 
 
@@ -253,6 +284,7 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--commit-rescue", action="store_true", help="boot valid and rejected installation commits")
+    scenario.add_argument("--interruption", action="store_true", help="kill QEMU after verification, before commit")
     args = parser.parse_args()
     iso = args.iso.resolve(strict=True)
     try:
@@ -264,6 +296,8 @@ def main():
         if args.failures:
             return failures(iso, folder)
         image = folder / "installed.img"
+        if args.interruption:
+            return interruption(iso, image, folder, *firmware)
         install(iso, image)
         parts = inspect(iso.parent, image, folder)
         if args.commit_rescue:

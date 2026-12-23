@@ -372,6 +372,13 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
         rc = mounted_pass(m, root, &table, phase, commit);
         if (umount(TARGET)) return io_failure("unmount failed; check mount before retry", TARGET);
         if (rc) break;
+#ifdef SZPONTINSTALL_TEST_BEFORE_COMMIT
+        if (commit && phase == VERIFY_SYSTEM) {
+            puts("SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT");
+            fflush(stdout);
+            for (;;) pause();
+        }
+#endif
     }
     return rmdir(TARGET) ? io_failure("remove mountpoint", TARGET) : rc;
 }
