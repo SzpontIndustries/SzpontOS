@@ -352,6 +352,14 @@ Lista zawiera model, rozmiar IEC, rozmiar sektora logicznego i tryb dostępu (`r
 - `szpontinstall --list` nadal wyświetla dysk ze statusem `unknown`, gdy w SysFS brakuje `partition_table` albo atrybut jest pusty, zbyt długi, uszkodzony lub ma nieobsługiwaną wartość. W odróżnieniu od `unrecognized` oznacza to brak wiarygodnej informacji o wyniku skanowania.
 - Jeśli `szpontinstall --list` pokazuje `unknown`, `stale`, `io-error` lub `incomplete` na **dowolnym dysku**, instalator nie może potwierdzić jednoznaczności PARTUUID root. Niewidoczna partycja może mieć ten sam identyfikator, nawet jeśli dysk nie ma widocznych partycji lub wszystkie widoczne partycje mają poprawne PARTUUID. `--preflight`, `--deploy`, `--install`, `--inspect`, `--verify` i `--verify-esp` zwracają wtedy kod `1`. Jeśli problem pojawi się podczas przygotowywania metadanych, końcowa kontrola zatrzyma instalację przed pierwszym zapisem GPT.
   Przy `io-error` sprawdź nośnik i jego podłączenie, a przy `incomplete` sprawdź komunikaty jądra dotyczące skanowania i rejestracji partycji. Po usunięciu przyczyny uruchom system ponownie i sprawdź w `--list` status wszystkich dysków. Pusty dysk `unrecognized` ani poprawne partycje MBR bez PARTUUID nie blokują tej kontroli.
+
+  Przykład: `szpontinstall --preflight --disk /dev/sda` zgłasza:
+
+  ```text
+  szpontinstall: Preflight refused for /dev/sda: cannot establish partition identity: incomplete partition scan: /dev/sdb; no disk changes made
+  ```
+
+  Celem jest `/dev/sda`, ale odmowę powoduje sąsiedni `/dev/sdb`. Sprawdź `cat /sys/class/block/sdb/partition_table` (w tym przypadku `incomplete`) i komunikaty jądra dla `sdb`.
 - `mounted=1` oznacza, że zakres urządzenia pokrywa się z montowaniem, także tylko do odczytu. Na całym dysku wystarczy jedna zamontowana partycja. Po odmontowaniu ostatniej kolejne wywołanie pokaże `mounted=0`.
 - `unknown` oznacza brak atrybutu, błąd odczytu lub niepoprawną wartość. Błędy odczytu trafiają też na stderr. Model i PARTUUID są opcjonalne. `size` i `start` liczą jednostki 512 B, również przy sektorach 4096 B.
 - `--disk` wybiera tylko cały dysk. Nawet uszkodzony lub nieczytelny `parent`, `partition`, `start` lub `partuuid` wyklucza taki wybór. Partycje bez rozpoznanego dysku nadrzędnego widać tylko na pełnej liście. Ani `mounted=0`, ani brak wykrytych partycji nie potwierdza, że dysk jest pusty lub dostępny do instalacji.

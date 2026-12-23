@@ -678,7 +678,7 @@ def incomplete_inventory_install(iso, folder):
                 output = guest.command(command, status=1 if refused else 0, timeout=300)
                 if refused:
                     reason = "cannot establish partition identity: incomplete partition scan"
-                    require(output.count(reason) == 1, output)
+                    require(output.count(reason) == 1 and f"{reason}: /dev/sdb" in output, output)
                     require(("no disk changes made" if command == PREFLIGHT else ABORTED) in output, output)
                 else:
                     check_stages(output, ("Preflight: /dev/sda", "Installation ready. No disk changes made."))

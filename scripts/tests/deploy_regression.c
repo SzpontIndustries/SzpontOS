@@ -743,6 +743,14 @@ static unsigned open_descriptors(void) {
 }
 
 int main(int argc, char **argv) {
+    const char *expected_path = getenv("TEST_INVENTORY_PATH");
+    if (expected_path && argc > 1 && !strcmp(argv[1], "--preflight")) {
+        install_request_t request = {.mode = INSTALL_PREFLIGHT, .disk = "/dev/sda"};
+        install_result_t r = install_run(&request, NULL, NULL);
+        assert(r.stage == STAGE_PLAN && r.state == DISK_UNCHANGED);
+        assert(r.error == (*expected_path ? INSTALL_UNSAFE : INSTALL_ENUMERATION));
+        assert(!strcmp(r.inventory_path, expected_path));
+    }
     late_node = getenv("TEST_LATE_NODE");
     if (late_node) {
         unsigned before = open_descriptors();

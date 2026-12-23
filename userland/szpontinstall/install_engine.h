@@ -64,6 +64,7 @@ typedef struct {
     install_error_t error;
     install_publication_t publication;
     const char *detail; /* optional static diagnostic */
+    char inventory_path[40]; /* offending disk or partition, empty if unknown */
     const char *esp_mismatch; /* static file path, NULL for metadata mismatch */
     union {
         gpt_io_result_t gpt;

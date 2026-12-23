@@ -78,9 +78,16 @@ static void validate_partition(device_t *p, const device_t *list, int count) {
 
 typedef enum { INVENTORY_RELAXED, INVENTORY_STRICT, INVENTORY_BEFORE_GPT } inventory_mode_t;
 
+/* Only validated names reach the inventory. Keep the path after free(list). */
+static void inventory_error(install_result_t *r, const device_t *device, const char *reason) {
+    if (!r) return;
+    r->detail = reason;
+    snprintf(r->inventory_path, sizeof(r->inventory_path), "/dev/%s", device->name);
+}
+
 /* An unknown, stale or partial scan can hide a duplicate root PARTUUID even when
  * every published child has a valid ID. Check disks before their children. */
-static bool complete_identities(const device_t *list, int count, inventory_mode_t mode, const char **detail) {
+static bool complete_identities(const device_t *list, int count, inventory_mode_t mode, install_result_t *r) {
     bool final = mode == INVENTORY_BEFORE_GPT;
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
@@ -88,15 +95,15 @@ static bool complete_identities(const device_t *list, int count, inventory_mode_
         const table_status_t *status = table_status(p->table);
         const char *reason = final ? status->before_gpt_error : status->identity_error;
         if (!reason) continue;
-        if (detail) *detail = reason;
+        inventory_error(r, p, reason);
         return false;
     }
     /* Only a known MBR parent permits a missing disk signature. */
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
         if (p->is_partition && (!p->disk || (!p->partuuid[0] && strcmp(p->disk->table, "mbr")))) {
-            if (detail) *detail = final ? "cannot establish partition identity before GPT write"
-                                        : "cannot establish partition identity";
+            inventory_error(r, p, final ? "cannot establish partition identity before GPT write"
+                                        : "cannot establish partition identity");
             return false;
         }
     }
@@ -105,7 +112,7 @@ static bool complete_identities(const device_t *list, int count, inventory_mode_
 
 enum { INCOMPLETE_IDENTITY = -2 };
 
-static int enumerate(device_t **devices, void (*warning)(const char *), inventory_mode_t mode, const char **detail) {
+static int enumerate(device_t **devices, void (*warning)(const char *), inventory_mode_t mode, install_result_t *r) {
     bool strict = mode != INVENTORY_RELAXED;
     inventory_read_t inventory = {.warning = warning};
     struct dirent **entries;
@@ -127,7 +134,7 @@ static int enumerate(device_t **devices, void (*warning)(const char *), inventor
     }
     for (int i = 0; i < valid; i++)
         if (list[i].is_partition) validate_partition(&list[i], list, valid);
-    if (strict && !complete_identities(list, valid, mode, detail)) {
+    if (strict && !complete_identities(list, valid, mode, r)) {
         free(list);
         return INCOMPLETE_IDENTITY;
     }
@@ -312,9 +319,8 @@ static const char *select_root(install_result_t *r, const device_t *list, int co
 
 static const char *resolve_root(install_result_t *r, const char *name, const prepared_t *prepared) {
     device_t *list;
-    const char *detail = NULL;
-    int count = enumerate(&list, NULL, INVENTORY_STRICT, &detail);
-    if (count == INCOMPLETE_IDENTITY) return detail;
+    int count = enumerate(&list, NULL, INVENTORY_STRICT, r);
+    if (count == INCOMPLETE_IDENTITY) return r->detail;
     if (count < 0) return "cannot rediscover deployment target";
     const char *error = "stale, mounted or mismatched deployment target";
     const device_t *root = NULL;
@@ -369,7 +375,7 @@ static install_error_t revalidate_disk(install_result_t *r, const device_t *befo
 static install_error_t revalidate_inventory(install_result_t *r, const device_t *before,
                                             const prepared_t *prepared) {
     device_t *list;
-    int count = enumerate(&list, NULL, prepared ? INVENTORY_BEFORE_GPT : INVENTORY_STRICT, &r->detail);
+    int count = enumerate(&list, NULL, prepared ? INVENTORY_BEFORE_GPT : INVENTORY_STRICT, r);
     if (count == INCOMPLETE_IDENTITY) return INSTALL_UNSAFE;
     if (count < 0) {
         if (!prepared) return INSTALL_ENUMERATION;
@@ -384,7 +390,7 @@ static install_error_t revalidate_inventory(install_result_t *r, const device_t 
     if (!error && prepared) {
         for (int i = 0; i < count; i++) {
             if (list[i].is_partition && !strcasecmp(list[i].partuuid, prepared->root.partuuid)) {
-                r->detail = "generated root PARTUUID already in use";
+                inventory_error(r, &list[i], "generated root PARTUUID already in use");
                 error = INSTALL_UNSAFE;
                 break;
             }
@@ -624,7 +630,7 @@ install_result_t install_run(const install_request_t *request, install_progress_
     if (mode != INSTALL_VERIFY_SOURCE) {
         begin(&run, STAGE_PLAN);
         bool strict = inspecting(mode) || mode == INSTALL_PREFLIGHT || mode == INSTALL_DEPLOY || mode == INSTALL_UEFI;
-        count = enumerate(&list, request->inventory_warning, strict ? INVENTORY_STRICT : INVENTORY_RELAXED, &r->detail);
+        count = enumerate(&list, request->inventory_warning, strict ? INVENTORY_STRICT : INVENTORY_RELAXED, r);
         if (count == INCOMPLETE_IDENTITY) {
             r->error = INSTALL_UNSAFE;
             return *r;

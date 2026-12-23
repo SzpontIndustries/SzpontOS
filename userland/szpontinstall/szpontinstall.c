@@ -336,17 +336,18 @@ static int run(install_request_t request, const char *option) {
     }
     if (r.error) {
         const char *error = diagnostic(&r, mode);
+        const char *path = r.inventory_path[0] ? r.inventory_path : r.esp_mismatch;
         if (r.state == DISK_INCOMPLETE && r.stage == STAGE_GPT)
             fprintf(stderr, "szpontinstall: %s: possible partial GPT write; no rollback. Reboot to rescan.\n", disk);
         if (r.stage == STAGE_FAT32 || r.stage == STAGE_EXT2 || r.stage == STAGE_ESP)
             fprintf(stderr, "szpontinstall: %s: GPT written; filesystems may be partially modified. "
                             "No rollback. Reboot to rescan.\n", disk);
         if (preflight) {
-            fprintf(stderr, "szpontinstall: Preflight refused for %s: %s; no disk changes made\n", disk, error);
+            fprintf(stderr, "szpontinstall: Preflight refused for %s: %s%s%s; no disk changes made\n",
+                    disk, error, path ? ": " : "", path ? path : "");
             return 1;
         }
-        fprintf(stderr, "szpontinstall: %s: %s%s%s\n", disk, error,
-                r.esp_mismatch ? ": " : "", r.esp_mismatch ? r.esp_mismatch : "");
+        fprintf(stderr, "szpontinstall: %s: %s%s%s\n", disk, error, path ? ": " : "", path ? path : "");
         if (mode == INSTALL_UEFI || (mode == INSTALL_DEPLOY && r.state == DISK_UNCHANGED))
             fprintf(stderr, "szpontinstall: %s\n", r.state != DISK_UNCHANGED
                     ? "installation incomplete; disk may have been modified"

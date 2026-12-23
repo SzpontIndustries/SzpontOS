@@ -254,7 +254,8 @@ def inspection_cli(work, binary, marker, table):
             for option in ('--inspect', '--verify', '--verify-esp'):
                 result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
                                         env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
-                require(result.returncode == 1 and f'cannot establish partition identity: {reason}' in result.stderr
+                diagnostic = f'szpontinstall: /dev/sda: cannot establish partition identity: {reason}: /dev/sdb'
+                require(result.returncode == 1 and diagnostic in result.stderr.splitlines()
                         and 'Next step:' not in result.stdout and not os.path.lexists(work / 'mountdir'), result)
     shutil.rmtree(child)
     (other / 'partition_table').write_text('gpt\n')
@@ -391,11 +392,15 @@ def deployment_host(folder, root, cc, cli):
 
     install_commands = (preflight, args, ('--deploy', *args[1:]))
 
-    def inventory_refused(reason):
+    def inventory_refused(reason, device=''):
+        if device:
+            reason += f': {device}'
         for command in install_commands:
-            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5,
+                                    env=dict(os.environ, TEST_INVENTORY_PATH=device))
             summary = 'no disk changes made' if command == preflight else 'disk was not modified'
             require(result.returncode == 1 and reason in result.stderr and summary in result.stderr
+                    and 'bad name' not in result.stderr + result.stdout
                     and 'Verifying live' not in result.stdout and 'GPT: writing' not in result.stdout
                     and not os.path.lexists(mountpoint), result)
 
@@ -416,6 +421,7 @@ def deployment_host(folder, root, cc, cli):
 
     def late_refusal(path, value, reason):
         original_value = path.read_bytes()
+        reason += f': /dev/{path.parent.name}'
         for command in install_commands:
             env = dict(os.environ, TEST_LATE_NODE=str(path.resolve()))
             if value is None:
@@ -434,7 +440,7 @@ def deployment_host(folder, root, cc, cli):
         original_table = table.read_bytes()
         for value, status, reason in scan_failures():
             set_scan_result(table, value)
-            inventory_refused(f'cannot establish partition identity: {reason}')
+            inventory_refused(f'cannot establish partition identity: {reason}', '/dev/sdc')
             listing = subprocess.run([binary, '--list'], cwd=work, text=True, capture_output=True, timeout=5)
             require(listing.returncode == 0 and '/dev/sda ' in listing.stdout
                     and any(line.startswith('/dev/sdc ') and f'partition_table={status} ' in line
@@ -459,16 +465,18 @@ def deployment_host(folder, root, cc, cli):
             and '/dev/sda' in listing.stdout and 'Parent disk unavailable:' in listing.stdout, listing)
     parent.rmdir()
     parent.write_text('missing\n')
-    inventory_refused('cannot establish partition identity')
+    inventory_refused('cannot establish partition identity', '/dev/sdc1')
     parent.write_text('sdc\n')
     check_preflight()
     scan_refusals()
+    late_refusal(parent, 'missing\n', 'cannot establish partition identity before GPT write')
+    late_refusal(part / 'partuuid', None, 'cannot establish partition identity before GPT write')
     late_refusal(part / 'partuuid', 'ABABABAB-ABAB-4BAB-ABAB-ABABABABABAB\n', 'generated root PARTUUID already in use')
     image.unlink()
     (part / 'partuuid').write_text('12345678-01\n')  # MBR ID on GPT.
-    inventory_refused('cannot establish partition identity')
+    inventory_refused('cannot establish partition identity', '/dev/sdc1')
     (part / 'partuuid').unlink()
-    inventory_refused('cannot establish partition identity')
+    inventory_refused('cannot establish partition identity', '/dev/sdc1')
     # Keep this unsigned MBR neighbor through the hosted installation runs.
     (neighbor / 'partition_table').write_text('mbr\n')
     check_preflight()
