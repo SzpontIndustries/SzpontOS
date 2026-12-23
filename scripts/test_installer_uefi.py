@@ -286,6 +286,11 @@ RESCUE_INSPECTIONS = {
 
 
 UNCOMMITTED = "Root fstab matches; no commit marker. Installation is uncommitted."
+FILE_RESULTS = {
+    "match": "Required files match the current ISO manifest.",
+    "failed": "File verification against the current ISO failed. This alone does not prove disk damage.",
+    "unchecked": "Files not checked against the current ISO.",
+}
 
 
 def check_diagnosis(output, message):
@@ -294,17 +299,24 @@ def check_diagnosis(output, message):
     require(diagnoses == [expected], f"expected {expected}\n{output}")
 
 
-def check_verification(guest, *, status, diagnosis, changed):
+def check_verification(guest, *, status, diagnosis, comparison):
     output = guest.command(VERIFY, status=status, timeout=300)
     check_diagnosis(output, diagnosis)
-    match = "Required files match the current ISO manifest."
-    failure = "File verification against the current ISO failed. This alone does not prove disk damage."
     error = f"szpontinstall: /install{INIT}: content verification failed"
     lines = output.splitlines()
     errors = [line for line in lines if line.startswith("szpontinstall:")]
     results = [line for line in lines if line.startswith(("Required files", "File verification", "Files not checked"))]
-    require(errors == ([error] if changed else []), output)
-    require(results == [failure if changed else match], output)
+    require(errors == ([error] if comparison == "failed" else []), output)
+    require(results == [FILE_RESULTS[comparison]], output)
+    require(lines.count("Checking the current ISO manifest and live files...") == 1, output)
+    starts = [line for line in lines if re.match(r"Verifying \d+ bytes", line)]
+    progress = [line for line in lines if line.startswith("Verified:")]
+    if comparison == "unchecked":
+        require(not starts and not progress, output)
+    else:
+        require(len(starts) == 1 and re.fullmatch(r"Verifying \d+ bytes on /dev/sda2\.\.\.", starts[0]), output)
+        if comparison == "match":
+            require(progress and re.fullmatch(r"Verified: ([1-9]\d*)/\1 entries", progress[-1]), output)
     require(not any(stage in output for stage in COMMIT_STAGES), output)
     check_iso_cleanup(guest, VERIFY)
 
@@ -316,9 +328,14 @@ def inspect_from_iso(iso, image, *, state):
             check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES[state])
             check_iso_cleanup(guest, INSPECT)
             if state == "interrupted":
-                check_verification(guest, status=1, diagnosis=UNCOMMITTED, changed=False)
+                check_verification(guest, status=1, diagnosis=UNCOMMITTED, comparison="match")
                 if attempt == 0:
                     check_reinstall_refusals(guest)
+            elif state in RESCUE_INSPECTIONS.values():
+                check_verification(guest, status=1, diagnosis=INSPECTION_MESSAGES[state],
+                                   comparison="match" if state == "invalid-commit" else "unchecked")
+                if attempt == 0:
+                    require(fingerprint(image) == before, f"first ISO attempt changed the {state} disk: {guest.log}")
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO session changed the {state} disk: {guest.log}")
     print(f"PASS repeated read-only ISO inspection of {state} installation", flush=True)
@@ -332,7 +349,8 @@ def verify_from_iso(iso, image, *, changed):
         check_iso_cleanup(guest, INSPECT)
         for _ in range(2):
             check_verification(guest, status=1 if changed else 0,
-                               diagnosis=INSPECTION_MESSAGES["committed"], changed=changed)
+                               diagnosis=INSPECTION_MESSAGES["committed"],
+                               comparison="failed" if changed else "match")
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO verification changed the {variant} disk: {guest.log}")
     print(f"PASS repeated read-only ISO content verification: {variant}", flush=True)

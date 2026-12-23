@@ -459,6 +459,13 @@ W scenariuszach rescue i zbiorczej bramce M3 inspekcja poprzedza rozruch UEFI te
 | `commit-rescue` | Dowiązanie `/etc -> real-etc` | `INSPECT_INVALID_ETC` | `invalid-etc` |
 | `fstab-rescue` | Inny PARTUUID we wpisie `/` w `fstab` | `INSPECT_INVALID_FSTAB` | `invalid-fstab` |
 
+Na każdej z tych trzech kopii po każdym `--inspect` test wykonuje `--verify` w tej samej sesji ISO, bez dodatkowego startu QEMU. Obie próby muszą zwrócić kod 1, powtórzyć dokładnie raz diagnozę inspekcji i zgłosić kontrolę źródłowego ISO. Test osobno sprawdza porównanie plików na `/dev/sda2`:
+
+- `invalid-fstab` i `invalid-etc`: dokładnie jeden komunikat `Files not checked against the current ISO.`, bez rozpoczęcia porównania, postępu `Verified:` ani błędów zawartości.
+- `invalid-commit`: poprawny `fstab` pozwala rozpocząć porównanie i dojść do ostatniego wpisu (`Verified: N/N entries`). Test wymaga komunikatu `Required files match the current ISO manifest.` mimo błędnego znacznika.
+
+Po każdym `--verify` test sprawdza brak montowań Ext2 i katalogu `/install`. SHA-256 całego obrazu musi odpowiadać wartości sprzed sesji zarówno po pierwszej próbie, jak i po wyłączeniu gościa po drugiej próbie. Następnie ta sama kopia przechodzi test rozruchu rescue bez ISO.
+
 Tylko na przerwanym systemie między inspekcjami test wywołuje kolejno `--preflight`, `--install` i `--deploy` dla `/dev/sda`. Oba polecenia destrukcyjne otrzymują poprawne `--confirm-erase /dev/sda`. Każde polecenie musi zakończyć się kodem 1 z przyczyną `existing partition nodes; installation requires a fresh disk`, zanim rozpocznie weryfikację źródła, zapis GPT, formatowanie, wdrażanie lub zapis znacznika. Preflight potwierdza brak zmian, a `--install` i `--deploy` zgłaszają `installation aborted; disk was not modified`. Po każdej odmowie test ponownie sprawdza brak montowań Ext2 i katalogu `/install`.
 
 W tej samej sesji ISO, przed odmowami i po nich, test wykonuje `szpontinstall --verify --disk /dev/sda`. Zgodność plików nie zastępuje znacznika zatwierdzenia. Oba wywołania muszą zwrócić kod 1 i wypisać po jednym z poniższych komunikatów:
