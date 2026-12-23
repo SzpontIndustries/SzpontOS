@@ -5,6 +5,14 @@ sprawdza instalację wykonaną przez gościa z ISO na tymczasowym dysku i rozruc
 Ręczną instalację opisuje [instrukcja instalatora](instalacja.md). W przykładach
 poleceń gościa `/dev/sdX` oznacza dysk testowy, zwykle `/dev/sda`.
 
+## Powrót do wyboru dysku w GUI
+
+`make check-partitions-host` sprawdza sygnał `safe_to_reselect` bez analizowania
+treści komunikatów. Test symuluje odmowę `INSTALL_UEFI` przy `DISK_UNCHANGED`
+z `CLEANUP_OK` lub `CLEANUP_NOT_NEEDED` i sprawdza, że kontroler odrzuca ponowne
+potwierdzenie. Obejmuje też częściowy zapis, nieudane sprzątanie, brak błędu
+silnika, błędy dziennika, niepełną lub brakującą ramkę i błędny kod wyjścia.
+
 ## Desktopowy initramfs na hoście
 
 `make check-installer-desktop-payload` buduje w razie potrzeby `build/initramfs.tar`

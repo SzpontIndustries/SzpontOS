@@ -42,6 +42,7 @@ class InstallerWindow final : public Window {
     }
 
     void reload() {
+        path.clear();
         install_refresh(&view, nullptr);
         std::vector<ListEntry> entries;
         for (int i = 0; i < view.count; ++i) {
@@ -100,6 +101,13 @@ class InstallerWindow final : public Window {
             if (event.final) {
                 Application::instance()->unwatch_fd(fd);
                 if (page == Installing) {
+                    if (event.safe_to_reselect) {
+                        return_to_selection(event.message, true);
+                        layout = event.outcome;
+                        ranges = view.selected ? "Select the disk and profile, then run Check profile again."
+                                               : "Refresh with F5, select a disk and run Check profile again.";
+                        return update();
+                    }
                     page = Finished;
                     ranges = event.success ? "Power off, remove the ISO and boot via UEFI." : "Installation failed.";
                 } else if (event.success) {
@@ -133,7 +141,13 @@ class InstallerWindow final : public Window {
     void confirm() {
         const char *error;
         if (!install_gui_install(controller, input.c_str(), &error)) {
-            if (error) return return_to_selection(error);
+            if (error) {
+                page = Finished;
+                status = error;
+                layout.clear();
+                ranges = "Installation did not start.";
+                return update();
+            }
             return return_to_selection(input == path ? "Cannot start installation. Run the check again."
                                                      : "Request failed: confirmation did not match");
         }

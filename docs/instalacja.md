@@ -29,6 +29,12 @@ aby rozpocząć instalację.
   nieudany start instalacji również wymagają nowego sprawdzenia i wpisania
   całej ścieżki od początku. Zmiana inwentarza wymaga ponownego wyboru.
 - **Instalacja:** Esc ukrywa okno, a proces roboczy kontynuuje instalację i weryfikację.
+- **Odmowa przed zapisem:** jeśli np. zmienił się inwentarz, a silnik potwierdził
+  brak zmian na dysku i pomyślne lub zbędne sprzątanie, kreator odświeża listę
+  dysków i pokazuje przyczynę odmowy. Sprawdź ponownie dysk i profil, wybierz
+  **Check profile** i po nowym preflight wpisz od początku pełną ścieżkę dysku.
+  Możliwy częściowy zapis, błąd sprzątania lub dziennika, utrata procesu albo
+  brak pełnego wyniku końcowego wykluczają automatyczny powrót do wyboru.
 - **Wynik:** Esc zamyka okno.
 
 Zamknięcie okna podczas instalacji również nie przerywa pracy. Przed

@@ -102,7 +102,9 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     } else if (u.success) {
         strcpy(u.message, "Installation verified");
     } else {
-        const char *reason = r.error == INSTALL_CHANGED ? "inventory changed; select again" :
+        u.safe_to_reselect = request.mode == INSTALL_UEFI && r.error != INSTALL_OK &&
+            r.state == DISK_UNCHANGED && (r.cleanup == CLEANUP_OK || r.cleanup == CLEANUP_NOT_NEEDED);
+        const char *reason = r.error == INSTALL_CHANGED ? "disk inventory changed" :
             r.error == INSTALL_EXISTING_NODES ? "fresh disk required" :
             r.detail ? r.detail : "installation incomplete";
         snprintf(u.message, sizeof(u.message), "Failed at %s (%d): %.56s", install_stage_name(r.stage), r.error, reason);

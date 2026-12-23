@@ -10,7 +10,7 @@
 static int worker_pipe[2];
 static int fail_fork;
 static int log_fd = -1, forks;
-static enum { NORMAL, NO_STREAM, WRITE_ERROR, FINAL_FLUSH, CLOSE_ERROR } fault;
+static enum { NORMAL, NO_STREAM, WRITE_ERROR, FINAL_FLUSH, CLOSE_ERROR, PARENT_CLOSE_ERROR } fault;
 static pid_t parent;
 static int stalled[2] = {-1, -1};
 
@@ -39,6 +39,7 @@ static int controlled_flush(FILE *stream) {
 
 static int controlled_close(FILE *stream) {
     int rc = fclose(stream);
+    if (fault == PARENT_CLOSE_ERROR && getpid() == parent) return EOF;
     return fault == CLOSE_ERROR && getpid() != parent ? EOF : rc;
 }
 
@@ -78,6 +79,7 @@ static enum { PASS, FAIL, LOST } preflight;
 static install_state_t state;
 static install_error_t error;
 static install_profile_t profile;
+static const install_result_t *revalidation;
 
 install_result_t install_run_checked(const install_request_t *request, install_progress_t report, void *ctx,
                                      const device_t *devices, int count) {
@@ -106,12 +108,14 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         saved = dup(log_fd);
         assert(saved >= 0 && dup2(calls[0], log_fd) == log_fd);
     }
-    report(ctx, &result, 0, 7, 7);
+    if (revalidation) report(ctx, revalidation, 0, 0, 0);
+    else report(ctx, &result, 0, 7, 7);
     if (saved >= 0) {
         /* Restore writability: a later successful write must not hide the error. */
         assert(dup2(saved, log_fd) == log_fd && !close(saved));
         clearerr(((worker_t *)ctx)->log.stream);
     }
+    if (revalidation) return *revalidation;
     result.stage = STAGE_CLEANUP;
     if (stalled[1] >= 0) {
         result.stage = STAGE_SYNC_SYSTEM;
@@ -138,14 +142,14 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     return result;
 }
 
-static void protocol(bool truncated, int code) {
+static void protocol(bool truncated, int code, bool refusal) {
     int ends[2];
     assert(!pipe(ends));
     install_gui_controller_t c = {.fd = ends[0], .writing = true};
-    install_gui_update_t frame = {.final = true, .success = true}, out = {0};
+    install_gui_update_t frame = {.final = true, .success = !refusal, .safe_to_reselect = refusal}, out = {0};
     size_t part = sizeof(frame) / 2;
     assert(write(ends[1], &frame, part) == (ssize_t)part);
-    assert(!install_gui_receive(&c, &out) && !out.final);
+    assert(!install_gui_receive(&c, &out) && !out.final && !out.safe_to_reselect);
     c.child = fork();
     assert(c.child >= 0);
     if (!c.child) {
@@ -157,7 +161,8 @@ static void protocol(bool truncated, int code) {
     }
     close(ends[1]);
     while (!install_gui_receive(&c, &out)) {}
-    assert(out.final && out.success == (!truncated && !code));
+    assert(out.final && out.success == (!refusal && !truncated && !code));
+    assert(out.safe_to_reselect == (refusal && !truncated && code == 1));
     assert(install_gui_fd(&c) == -1);
     assert(waitpid(c.child, NULL, WNOHANG) == -1 && errno == ECHILD);
 }
@@ -179,6 +184,7 @@ static install_gui_controller_t *begin(install_profile_t selected) {
     disks[0].size++;
     install_gui_update_t u;
     assert(install_gui_receive(c, &u) && u.final && u.success == (preflight == PASS));
+    assert(!u.safe_to_reselect);
     if (preflight == FAIL) assert(u.preview.stale && strstr(u.message, "Preflight failed"));
     if (preflight == LOST) assert(!strcmp(u.message, "Worker lost"));
     assert(install_gui_fd(c) == -1);
@@ -206,6 +212,21 @@ static void reject(const char *confirmation, bool fail_start) {
     finish(c, false, "P");
 }
 
+static void revalidate(install_state_t disk, install_error_t failure, int cleanup, int log_fault, bool safe) {
+    install_gui_controller_t *c = begin(PROFILE_CLI);
+    install_result_t result = {.stage = STAGE_REVALIDATE, .state = disk, .error = failure, .cleanup = cleanup};
+    revalidation = &result;
+    fault = log_fault;
+    assert(install_gui_install(c, "/dev/sda", NULL));
+    fault = NORMAL;
+    revalidation = NULL;
+    install_gui_update_t u;
+    assert(install_gui_receive(c, &u) && !u.final && !u.safe_to_reselect);
+    assert(install_gui_receive(c, &u) && u.final && !u.success && u.safe_to_reselect == safe);
+    assert(!install_gui_install(c, "/dev/sda", NULL));
+    finish(c, false, "PI");
+}
+
 static void run(install_profile_t selected, install_state_t final_state, install_error_t final_error, bool detached) {
     install_gui_controller_t *c = begin(selected);
     state = final_state;
@@ -216,6 +237,7 @@ static void run(install_profile_t selected, install_state_t final_state, install
         install_gui_update_t u;
         assert(install_gui_receive(c, &u) && !u.final && u.done == 7 && u.total == 7);
         assert(install_gui_receive(c, &u) && u.final && u.success == expected);
+        assert(!u.safe_to_reselect);
         assert(!install_gui_install(c, "/dev/sda", NULL));
     }
     finish(c, expected, "PI");
@@ -329,6 +351,7 @@ static void blocked_reader(bool recover) {
         assert(u.done == i && u.total == 99);
     }
     assert(install_gui_receive(c, &u) && u.final && u.success == recover);
+    assert(!u.safe_to_reselect);
     assert(!strcmp(u.message, recover ? "Installation verified" : "Worker lost"));
     finish(c, recover, "PI");
     alarm(0);
@@ -341,9 +364,13 @@ int main(void) {
     assert(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
     assert(!sigemptyset(&signals) && !sigaddset(&signals, SIGPIPE));
     assert(!sigprocmask(SIG_UNBLOCK, &signals, NULL));
-    protocol(true, 0);
-    protocol(false, 9);
-    protocol(false, 0);
+    protocol(true, 0, false);
+    protocol(false, 9, false);
+    protocol(false, 0, false);
+    protocol(true, 1, true);
+    protocol(false, 0, true);
+    protocol(false, 9, true);
+    protocol(false, 1, true);
     unavailable_log();
     log_failure(WRITE_ERROR);
     log_failure(FINAL_FLUSH);
@@ -358,6 +385,15 @@ int main(void) {
     preflight = FAIL;
     reject("/dev/sda", false);
     preflight = PASS;
+    revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, NORMAL, true);
+    revalidate(DISK_UNCHANGED, INSTALL_EXISTING_NODES, CLEANUP_NOT_NEEDED, NORMAL, true);
+    revalidate(DISK_INCOMPLETE, INSTALL_CHANGED, CLEANUP_OK, NORMAL, false);
+    revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_FAILED, NORMAL, false);
+    revalidate(DISK_UNCHANGED, INSTALL_OK, CLEANUP_OK, NORMAL, false);
+    revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, WRITE_ERROR, false);
+    revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, FINAL_FLUSH, false);
+    revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, CLOSE_ERROR, false);
+    revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, PARENT_CLOSE_ERROR, false);
     run(PROFILE_CLI, DISK_INSTALL_VERIFIED, INSTALL_OK, false);
     run(PROFILE_CLI, DISK_DEPLOYED, INSTALL_OK, false);
     run(PROFILE_DESKTOP, DISK_INSTALL_VERIFIED, INSTALL_CLEANUP, false);
