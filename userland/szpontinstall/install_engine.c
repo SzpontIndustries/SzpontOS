@@ -309,12 +309,18 @@ static install_publication_t rescan_reserved(int fd, const char *name, layout_t 
 }
 
 static const char *select_root(install_result_t *r, const device_t *list, int count, const device_t *root) {
-    for (int i = 0; i < count; i++)
-        if (&list[i] != root && !strcasecmp(list[i].partuuid, root->partuuid))
-            return "ambiguous root PARTUUID";
     snprintf(r->root_path, sizeof(r->root_path), "/dev/%s", root->name);
     strcpy(r->partuuid, root->partuuid);
-    return NULL;
+    const char *conflict = NULL;
+    for (int i = 0; i < count; i++) {
+        const device_t *p = &list[i];
+        if (p == root || strcasecmp(p->partuuid, root->partuuid)) continue;
+        if (conflict) r->root_extra_matches++;
+        if (!conflict || strcmp(p->name, conflict) < 0) conflict = p->name;
+    }
+    if (!conflict) return NULL;
+    snprintf(r->root_conflict_path, sizeof(r->root_conflict_path), "/dev/%s", conflict);
+    return "ambiguous root PARTUUID";
 }
 
 static const char *resolve_root(install_result_t *r, const char *name, const prepared_t *prepared) {

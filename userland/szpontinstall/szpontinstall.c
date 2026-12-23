@@ -348,6 +348,14 @@ static int run(install_request_t request, const char *option) {
             return 1;
         }
         fprintf(stderr, "szpontinstall: %s: %s%s%s\n", disk, error, path ? ": " : "", path ? path : "");
+        if (r.error == INSTALL_ROOT && r.root_conflict_path[0] &&
+            (mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP)) {
+            fprintf(stderr, "PARTUUID=%s: expected %s, also found on %s", r.partuuid, r.root_path, r.root_conflict_path);
+            if (r.root_extra_matches) fprintf(stderr, " (additional matches: %u)", r.root_extra_matches);
+            fprintf(stderr, ". Cannot uniquely select root.\n"
+                            "Check devices with szpontinstall --list. With the system powered off, disconnect the "
+                            "unneeded copy, then boot and retry.\n");
+        }
         if (mode == INSTALL_UEFI || (mode == INSTALL_DEPLOY && r.state == DISK_UNCHANGED))
             fprintf(stderr, "szpontinstall: %s\n", r.state != DISK_UNCHANGED
                     ? "installation incomplete; disk may have been modified"

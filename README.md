@@ -400,6 +400,10 @@ Jeśli `/etc` nie istnieje lub nie spełnia tych warunków, oba programy pomijaj
 
 `--inspect` zwraca `0` również po wykryciu obu niespójności. Kod `1` oznacza odmowę lub niepewny wynik, m.in. przy zamontowanym dysku lub partycji, nieaktualnych danych SysFS, powtórzonym PARTUUID root, zajętym `/install`, błędzie odczytu lub sprzątania. Po nieudanym odmontowaniu `/install` pozostaje na miejscu. Kod `2` oznacza błędne argumenty.
 
+Komunikat `ambiguous root PARTUUID` w `--inspect`, `--verify` lub `--verify-esp` oznacza, że identyfikator nie wskazuje jednoznacznie partycji root. Na stderr zobaczysz PARTUUID, oczekiwaną ścieżkę (np. `/dev/sda2`), pierwszą leksykograficznie konfliktującą ścieżkę i ewentualną liczbę dalszych dopasowań (`additional matches`). Polecenie zwraca `1` przed montowaniem Ext2, otwarciem dysku do kontroli ESP i weryfikacją plików.
+
+Sprawdź urządzenia przez `szpontinstall --list`. Jeśli podłączono klon dysku, ustal, którą kopię chcesz zachować podłączoną. Wyłącz system, odłącz zbędną kopię i uruchom system ponownie. Sprawdź w `--list` aktualną nazwę dysku i ponów polecenie. Jeśli konflikt dotyczy dwóch partycji tego samego dysku, zabezpiecz dane i sprawdź tablicę GPT.
+
 Aby porównać zainstalowany system z bieżącym ISO, uruchom jako root:
 
 ```sh

@@ -257,8 +257,49 @@ def inspection_cli(work, binary, marker, table):
                 diagnostic = f'szpontinstall: /dev/sda: cannot establish partition identity: {reason}: /dev/sdb'
                 require(result.returncode == 1 and diagnostic in result.stderr.splitlines()
                         and 'Next step:' not in result.stdout and not os.path.lexists(work / 'mountdir'), result)
-    shutil.rmtree(child)
     (other / 'partition_table').write_text('gpt\n')
+    root_id = block / 'sda2/partuuid'
+    esp_id = block / 'sda1/partuuid'
+    saved_root, saved_esp = root_id.read_bytes(), esp_id.read_bytes()
+    guid = 'abcd1234-5678-4abc-8def-0123456789ab'
+    root_id.write_text(guid + '\n')
+
+    def refused(conflict=None, extra=0, reason='ambiguous root PARTUUID'):
+        env = dict(os.environ, TEST_NO_MOUNT='1')
+        if conflict:
+            env.update(TEST_ROOT_CONFLICT=conflict, TEST_ROOT_EXTRA=str(extra))
+        for option in ('--inspect', '--verify', '--verify-esp'):
+            result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
+                                    env=env, capture_output=True, timeout=5)
+            require(result.returncode == 1 and reason in result.stderr and
+                    'Verifying ' not in result.stdout and not os.path.lexists(work / 'mountdir'), result)
+            if conflict:
+                require(f'PARTUUID={guid}: expected /dev/sda2, also found on {conflict}' in result.stderr and
+                        ('additional matches:' in result.stderr) == bool(extra) and
+                        (not extra or f'additional matches: {extra}' in result.stderr) and
+                        all(text in result.stderr for text in ('Cannot uniquely select root', 'szpontinstall --list',
+                                                              'powered off', 'disconnect', 'retry')), result)
+            else:
+                require('ambiguous root PARTUUID' not in result.stderr, result)
+
+    esp_id.write_text(guid.upper() + '\n')
+    refused('/dev/sda1')
+    esp_id.write_bytes(saved_esp)
+    (child / 'partuuid').write_text(guid.upper() + '\n')
+    refused('/dev/sdb1')
+    esp_id.write_text(guid + '\n')
+    refused('/dev/sda1', extra=1)
+    for attr, value, reason in [('sda/mounted', '1', 'disk or child partition is mounted'),
+                                ('sda/partition_table', 'stale', 'stale partition table'),
+                                ('sda2/partuuid', 'broken', 'cannot establish partition identity')]:
+        path = block / attr
+        saved = path.read_bytes()
+        path.write_text(value + '\n')
+        refused(reason=reason)
+        path.write_bytes(saved)
+    root_id.write_bytes(saved_root)
+    esp_id.write_bytes(saved_esp)
+    shutil.rmtree(child)
     for name in ('sdb', 'sda'):
         for number in (1, 2):
             (block / f'sda{number}/parent').write_text(name + '\n')

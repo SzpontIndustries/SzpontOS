@@ -78,6 +78,8 @@ typedef struct {
     ext2_geometry_t geometry;
     uint64_t available_blocks;
     char root_path[40], partuuid[37];
+    char root_conflict_path[40]; /* lexicographically first other match */
+    unsigned root_extra_matches; /* beyond the two reported paths */
 } install_result_t;
 
 /* Read-only mount of a resolved root. NULL manifest requests metadata only. */

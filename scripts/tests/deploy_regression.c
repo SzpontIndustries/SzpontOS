@@ -743,6 +743,21 @@ static unsigned open_descriptors(void) {
 }
 
 int main(int argc, char **argv) {
+    const char *conflict = getenv("TEST_ROOT_CONFLICT");
+    if (conflict) {
+        assert(argc == 4);
+        install_mode_t mode = !strcmp(argv[1], "--inspect") ? INSTALL_INSPECT :
+                              !strcmp(argv[1], "--verify") ? INSTALL_VERIFY : INSTALL_VERIFY_ESP;
+        install_request_t request = {.mode = mode, .disk = argv[3]};
+        install_result_t r = install_run(&request, NULL, NULL);
+        assert(r.error == INSTALL_ROOT && r.stage == STAGE_RESOLVE && r.state == DISK_UNCHANGED);
+        assert(r.inspection == INSPECT_UNKNOWN && r.files == FILES_UNCHECKED);
+        assert(!strcmp(r.root_path, "/dev/sda2") && !strcmp(r.root_conflict_path, conflict));
+        assert(r.root_extra_matches == strtoul(getenv("TEST_ROOT_EXTRA"), NULL, 10));
+        int rc = installer_main(argc, argv);
+        assert(!target_opens && !mounts && !unmounts && !syncs && !payload_reads && !prepared);
+        return rc;
+    }
     const char *expected_path = getenv("TEST_INVENTORY_PATH");
     if (expected_path && argc > 1 && !strcmp(argv[1], "--preflight")) {
         install_request_t request = {.mode = INSTALL_PREFLIGHT, .disk = "/dev/sda"};
