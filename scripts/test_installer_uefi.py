@@ -1147,6 +1147,15 @@ def preflight(iso, image):
     blank(image)
     before = fingerprint(image)
     with Guest(iso, "installer-preflight", [image, small], 512) as guest:
+        for operation in ('/usr/bin/szpontinstall --verify-source', PREFLIGHT, INSTALL):
+            command = operation + ' --profile desktop'
+            output = guest.command(command, status=1)
+            require('desktop profile unavailable; use the full ISO' in output and
+                    'usr/bin/startx: missing or invalid desktop executable' in output, output)
+            require(not any(stage in output for stage in STAGES[1:]), output)
+            check_iso_cleanup(guest, command)
+        require(fingerprint(image) == before, 'desktop refusal modified /dev/sda')
+        require(fingerprint(small) == untouched, 'desktop refusal modified /dev/sdb')
         output = guest.command(PREFLIGHT.replace('/dev/sda', '/dev/sdb'), status=1)
         require('Preflight refused for /dev/sdb: insufficient capacity' in output, output)
         output = guest.command(PREFLIGHT, timeout=300)

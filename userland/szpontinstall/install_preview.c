@@ -1,3 +1,6 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
 #include "install_preview.h"
 #include <stdio.h>
 #include <stdlib.h>

@@ -41,6 +41,13 @@ Domyślny profil to CLI. Aby zainstalować desktop, dodaj `--profile desktop`
 do `--verify-source`, `--preflight` i `--install` (lub `--deploy`). Przy
 późniejszym `--verify` i `--verify-all` wskaż ten sam profil i użyj tego samego ISO.
 
+Na ISO CLI polecenia `--verify-source`, `--preflight` i `--install` z `--profile desktop`
+zwracają kod `1` i komunikat `desktop profile unavailable; use the full ISO`
+wraz z nazwą brakującego programu. Nawet po poprawnym `--confirm-erase` instalator
+odmawia przed zapisem GPT, formatowaniem i kopiowaniem plików. Aby zainstalować
+desktop, uruchom pełny obraz `build/szpontos.iso`. Możesz też pozostać w tej samej
+sesji live i wybrać CLI w kreatorze.
+
 W powłoce live jako root sprawdź źródło instalacji i listę urządzeń.
 `--verify-source` sprawdza system live i pliki rozruchowe UEFI bez wskazywania dysku.
 

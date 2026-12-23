@@ -97,6 +97,10 @@ def check_installer(binary, live):
                  'Installation ready. No disk changes made.'):
         require(line in ready.stdout, ready)
 
+    with corrupt_byte(live / 'etc/szpontinstall.manifest'):
+        for command in (('--verify-source', *profile), preflight):
+            refused = run(*command, error='cannot load manifest: invalid header, length or checksum')
+            require('desktop profile unavailable' not in refused.stderr, refused)
     with corrupt_byte(live / 'usr/bin/szpontdesktop'):
         run('--verify-source')
         run('--verify-source', '--profile', 'cli')

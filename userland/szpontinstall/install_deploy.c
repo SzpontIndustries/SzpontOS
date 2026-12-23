@@ -198,6 +198,8 @@ static int validate(install_manifest_t *m, const char *source, install_profile_t
                                                "usr/bin/szpontdesktop"};
         static const char *const libraries[] = {"usr/lib/libX11.so.6", "usr/lib/libXfont2.so.2",
                                                 "usr/lib/libszpontui.so.1", "usr/lib/libstdc++.so.6"};
+        if (!lookup(m, m->count, "usr/bin/startx") && !lookup(m, m->count, "usr/bin/Xorg"))
+            fprintf(stderr, "szpontinstall: desktop profile unavailable; use the full ISO\n");
         for (unsigned i = 0; i < sizeof(programs) / sizeof(*programs); i++) {
             const entry_t *e = lookup(m, m->count, programs[i]);
             if (!e || e->kind != 'f' || !e->size || !(e->mode & 0111))

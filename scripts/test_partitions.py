@@ -398,11 +398,17 @@ def deployment_host(folder, binary):
                                 text=True, capture_output=True)
         require(expected in result.stdout, result)
         (disk / attr).write_text(previous)
-    unavailable = subprocess.run([binary, *preflight, '--profile', 'desktop'], cwd=work, text=True,
-                                 capture_output=True, timeout=5)
-    require(unavailable.returncode == 1 and 'missing or invalid desktop executable' in unavailable.stderr, unavailable)
     mountpoint = work / 'mountdir'
     require(not os.path.lexists(mountpoint), 'preflight created mountpoint')
+    for command in (('--verify-source',), preflight, args):
+        unavailable = subprocess.run([binary, *command, '--profile', 'desktop'], cwd=work, text=True,
+                                     capture_output=True, timeout=5)
+        require(unavailable.returncode == 1 and
+                'desktop profile unavailable; use the full ISO' in unavailable.stderr and
+                'usr/bin/startx: missing or invalid desktop executable' in unavailable.stderr, unavailable)
+        require(not any(stage in unavailable.stdout for stage in
+                        ('GPT: writing', 'FAT32: formatting', 'Ext2: formatting', 'Deploying ')), unavailable)
+        require(not os.path.lexists(mountpoint), f'{command}: desktop refusal left mountpoint')
     for command in (preflight, args, ('--deploy', *args[1:])):
         def refused(reason, **fault):
             result = subprocess.run([binary, *command], cwd=work, env={**os.environ, **fault},

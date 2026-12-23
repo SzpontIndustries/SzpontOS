@@ -18,7 +18,9 @@ z aktywnym `x11_enable="YES"`.
 Hostowa kompilacja instalatora wykonuje `--verify-source` i `--preflight --disk /dev/sda` z `--profile desktop`
 na syntetycznym inwentarzu pustego dysku (8706 MiB, sektory 512 B). Test wymaga
 poprawnych zasobów UEFI, planu GPT z ESP 512 MiB i Ext2 8192 MiB oraz braku prób
-otwarcia urządzenia docelowego. Zmiana jednego bajtu kopii `szpontdesktop` musi
+otwarcia urządzenia docelowego. Po zmianie bajtu w kopii `etc/szpontinstall.manifest`
+obie operacje muszą zgłosić błąd nagłówka, długości lub sumy kontrolnej manifestu,
+bez komunikatu o niedostępnym profilu. Zmiana jednego bajtu kopii `szpontdesktop` musi
 zostać wykryta przez kontrolę źródła. Po przywróceniu pliku niezależna zmiana bajtu
 `BOOTX64.EFI` musi zatrzymać preflight. Próby nie zmieniają `build/rootfs`, archiwum
 ani manifestu.
@@ -214,7 +216,20 @@ W etapie `inspect` host odczytuje GPT, ESP i Ext2. Sprawdza m.in. zgodność
 archiwum ratunkowego z ISO, wpisy Limine (normalny z `szpontinstall.require_commit`
 i ratunkowy), UUID Ext2 oraz zgodność `fstab` i znacznika z PARTUUID root.
 
-`make check-installer-preflight` (Python 3.11+, profil `partitions`) porównuje sumy SHA-256 obrazów po udanym i odrzuconym preflight w QEMU, także po odmowie `--install` i `--deploy` przy zajętym `/install`. W tej samej sesji usuwa przeszkodę, wykonuje `--install` i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2. Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host` sprawdza również odmowę dla dysku tylko do odczytu, wadliwego manifestu i brakującego pliku EFI.
+`make check-installer-preflight` (Python 3.11+, profil `partitions`) uruchamia ISO CLI w QEMU.
+Najpierw sprawdza `--verify-source`, `--preflight --disk /dev/sda` oraz
+`--install --disk /dev/sda --confirm-erase /dev/sda` z `--profile desktop`.
+Każda próba musi zwrócić kod `1`, wskazać pełne ISO i brak `usr/bin/startx`,
+bez rozpoczęcia zapisu GPT, formatowania ani wdrażania plików. Po każdej odmowie
+test sprawdza brak montowań Ext2 i katalogu `/install`, a po serii porównuje
+sumy SHA-256 obrazów `/dev/sda` i `/dev/sdb` z początkowymi.
+
+W tej samej sesji test sprawdza poprawny preflight CLI oraz odmowę `--install`
+i `--deploy` przy zajętym `/install`. Po usunięciu przeszkody instaluje CLI przez
+kreator i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2.
+Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host`
+sprawdza te same trzy odmowy dla profilu desktop, a także odmowę dla dysku tylko
+do odczytu, wadliwego manifestu i brakującego pliku EFI.
 
 `make check-installer-power-loss` (`--power-loss`) czeka do 40 s na powłokę i do 40 s na linię `__SYNC_STATUS_0` po `/bin/sync`. Po `SIGKILL` host tylko odczytuje sygnaturę i stan Ext2. Po drugim starcie bez ISO sprawdza rozruch z dysku lub odmowę zapisu na nieczystym Ext2 i działającą powłokę rescue. Po wyłączeniu gościa `debugfs` odczytuje `/etc/power-loss.txt` z kopii partycji bez naprawy. Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-{write,reboot}.{log,json}`.
 
