@@ -29,29 +29,19 @@ static inline bool valid_fstab_root(char *data, const char *uuid) {
     return found;
 }
 
-static inline bool valid_install_fstab(const char *path, const char *uuid) {
+static inline identity_status_t check_install_fstab(const char *path, const char *uuid) {
     char data[INSTALL_FSTAB_LIMIT + 1];
-    struct stat st;
-    if (!canonical_partuuid(uuid) || lstat(path, &st) || !S_ISREG(st.st_mode)) return false;
-    int fd;
-    do fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); while (fd < 0 && errno == EINTR);
-    if (fd < 0) return false;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > INSTALL_FSTAB_LIMIT) {
-        close(fd);
-        return false;
-    }
-    /* Require EOF at the advertised size, even after a valid root line. */
-    size_t used = 0;
-    while (used < sizeof(data)) {
-        ssize_t n = read(fd, data + used, sizeof(data) - used);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { close(fd); return false; }
-        if (!n) break;
-        used += n;
-    }
-    if (close(fd) || used != (size_t)st.st_size || data[used - 1] != '\n' || memchr(data, 0, used)) return false;
+    if (!canonical_partuuid(uuid)) return IDENTITY_INVALID;
+    size_t used;
+    identity_status_t status = read_identity(path, data, sizeof(data), false, &used);
+    if (status != IDENTITY_VALID) return status;
+    if (data[used - 1] != '\n' || memchr(data, 0, used)) return IDENTITY_INVALID;
     data[used] = 0;
-    return valid_fstab_root(data, uuid);
+    return valid_fstab_root(data, uuid) ? IDENTITY_VALID : IDENTITY_INVALID;
+}
+
+static inline bool valid_install_fstab(const char *path, const char *uuid) {
+    return check_install_fstab(path, uuid) == IDENTITY_VALID;
 }
 
 #endif

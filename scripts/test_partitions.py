@@ -212,7 +212,8 @@ def deployment_host(folder, root, cc, cli):
         (disk / key).write_text(f'{value}\n')
     args = ('--install', '--disk', '/dev/sda', '--confirm-erase', '/dev/sda')
     preflight = ('--preflight', '--disk', '/dev/sda')
-    for invalid in (args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install'),
+    for invalid in (('--inspect',), ('--inspect', *args[1:]), ('--inspect', *preflight),
+                    args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install'),
                     preflight[:1], (*preflight, *args[3:]), (*preflight, '--install')):
         result = subprocess.run([binary, *invalid], cwd=work, capture_output=True, timeout=5)
         require(result.returncode == 2, f'accepted {invalid}')
@@ -321,6 +322,30 @@ def deployment_host(folder, root, cc, cli):
     require(result.stderr.count('target /dev/sda was not modified') == 4 and
             result.stdout.count('Verifying live system files') == 5, result.stderr + result.stdout)
     print(result.stdout.splitlines()[-1], flush=True)
+
+    # Inspect a read-only GPT disk without any live payload or EFI resources.
+    live.rename(work / 'offline')
+    (disk / 'partition_table').write_text('gpt\n')
+    (disk / 'ro').write_text('1\n')
+    for number, start, length in [(1, 1, 512), (2, 513, 8192)]:
+        child = work / f'block/sda{number}'
+        (child / 'queue').mkdir(parents=True)
+        for key, value in {'size': length * 2048, 'start': start * 2048, 'parent': 'sda', 'partition': number,
+                           'queue/logical_block_size': 512, 'mounted': 0, 'ro': 1, 'partuuid': uuid.UUID(int=number)}.items():
+            (child / key).write_text(f'{value}\n')
+    etc = work / 'inspected/etc'
+    etc.mkdir(parents=True)
+    (etc / 'fstab').write_text(f'PARTUUID={uuid.UUID(int=2)} / ext2 rw 0 1\n')
+    marker = etc / 'szpontinstall.commit'
+    marker.write_text(f'SZPONTINSTALL 1\nPARTUUID={uuid.UUID(int=2)}\n')
+    marker.chmod(0o644)
+    result = subprocess.run([binary, 'inspect-tests'], cwd=work, text=True, capture_output=True, timeout=10)
+    require(result.returncode == 0 and 'installation commit match' in result.stdout, result)
+    for number in (1, 2):
+        shutil.rmtree(work / f'block/sda{number}')
+    (disk / 'partition_table').write_text('unrecognized\n')
+    (disk / 'ro').write_text('0\n')
+    (work / 'offline').rename(live)
 
 
 def install_host(work, parser, sector):

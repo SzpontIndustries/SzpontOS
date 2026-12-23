@@ -41,7 +41,8 @@ static int no_space(struct statfs *stats) {
 #define TARGET "mountdir"
 _Static_assert(sizeof(TARGET "/") == sizeof("/install/"), "production path budget");
 #define MARKER TARGET "/etc/szpontinstall.commit"
-enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT, BUSY };
+enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT, BUSY,
+             MOUNT_ERROR, WRONG_MODE };
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
 static ino_t partition, marker_inode;
@@ -95,7 +96,16 @@ static void corrupt(const char *path, off_t offset) {
     assert(fd >= 0 && pwrite(fd, "!", 1, offset) == 1 && !close(fd));
 }
 
-static int mock_mount(unsigned flags) {
+static int inspecting;
+static int mock_mount(const char *device, unsigned flags) {
+    if (inspecting) {
+        assert(flags == MS_RDONLY && mounts == unmounts && !strcmp(device, "/dev/sda2"));
+        if (fault == MOUNT_ERROR) { errno = EIO; return -1; }
+        assert(!rename("inspected", TARGET));
+        available.f_flags = fault == WRONG_MODE ? 0 : flags;
+        mounts++;
+        return 0;
+    }
     assert(mounts == unmounts && flags == (mounts % 2 ? MS_RDONLY : 0));
     assert((access(MARKER, F_OK) == 0) == (mounts == 3));
     available.f_flags = flags;
@@ -109,6 +119,7 @@ static int mock_mount(unsigned flags) {
 static int mock_umount(void) {
     assert(++unmounts == mounts);
     if (fault == BUSY) { errno = EBUSY; return -1; }
+    if (inspecting) assert(!rename(TARGET, "inspected") && !mkdir(TARGET, 0700));
     if (unmounts == 2 && fault == BAD_UUID) corrupt("partition", 1024 + 119);
     return 0;
 }
@@ -123,7 +134,7 @@ static int mock_sync(int fd) {
 #define fstat mock_fstat
 #define lstat mock_lstat
 #define chown mock_chown
-#define mount(dev, path, type, flags, data) mock_mount(flags)
+#define mount(dev, path, type, flags, data) mock_mount(dev, flags)
 #define umount(path) mock_umount()
 #define fsync mock_sync
 #define mkdir mock_mkdir
@@ -404,7 +415,57 @@ static void commit_tests(install_manifest_t *m) {
     }
 }
 
+static void inspect_case(install_inspection_t expected, install_error_t error) {
+    install_request_t request = {.mode = INSTALL_INSPECT, .disk = "/dev/sda"};
+    unsigned before = mounts;
+    install_result_t r = install_run(&request, NULL, NULL);
+    assert(r.state == DISK_UNCHANGED && r.publication == PUBLICATION_NONE && !target_opens && !syncs);
+    assert(r.inspection == expected && r.error == error);
+    assert(mounts == before + (error != INSTALL_TARGET && fault != MOUNT_ERROR) && mounts == unmounts);
+    assert((access(TARGET, F_OK) == 0) == (error == INSTALL_TARGET || fault == BUSY));
+}
+
+static void inspection_tests(void) {
+    inspecting = 1;
+    struct stat st;
+    assert(!lstat("inspected/" INSTALL_COMMIT_PATH, &st));
+    marker_inode = st.st_ino;
+    char *args[] = {"szpontinstall", "--inspect", "--disk", "/dev/sda", NULL};
+    assert(!installer_main(4, args));
+    inspect_case(INSPECT_COMMITTED, INSTALL_OK);
+    assert(!mkdir(TARGET, 0700));
+    inspect_case(INSPECT_UNKNOWN, INSTALL_TARGET);
+    assert(!rmdir(TARGET));
+    fault = MOUNT_ERROR;
+    inspect_case(INSPECT_UNKNOWN, INSTALL_ROOT);
+    fault = WRONG_MODE;
+    inspect_case(INSPECT_UNKNOWN, INSTALL_ROOT);
+    fault = NONE;
+    unreadable = marker_inode;
+    inspect_case(INSPECT_UNKNOWN, INSTALL_ROOT);
+    assert(!unreadable);
+    marker_fault = BAD_UID;
+    inspect_case(INSPECT_INVALID_COMMIT, INSTALL_OK);
+    marker_fault = MARKER_OK;
+    assert(!unlink("inspected/" INSTALL_COMMIT_PATH));
+    inspect_case(INSPECT_NO_COMMIT, INSTALL_OK);
+    assert(!lstat("inspected/etc/fstab", &st));
+    unreadable = st.st_ino;
+    inspect_case(INSPECT_UNKNOWN, INSTALL_ROOT);
+    corrupt("inspected/etc/fstab", 0);
+    inspect_case(INSPECT_INVALID_FSTAB, INSTALL_OK);
+    assert(!rename("inspected/etc", "inspected/redirect") && !symlink("redirect", "inspected/etc"));
+    inspect_case(INSPECT_INVALID_ETC, INSTALL_OK);
+    fault = BUSY;
+    inspect_case(INSPECT_UNKNOWN, INSTALL_CLEANUP);
+    assert(!rename(TARGET, "inspected"));
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "inspect-tests")) {
+        inspection_tests();
+        return 0;
+    }
     if (argc > 1) {
         int rc = installer_main(argc, argv);
         assert(!target_opens);

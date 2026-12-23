@@ -24,7 +24,12 @@ typedef struct {
     char text[64];
 } attribute_t;
 
-static attribute_t attribute(const char *name, const char *key, void (*warning)(const char *)) {
+typedef struct {
+    void (*warning)(const char *);
+    bool failed;
+} inventory_read_t;
+
+static attribute_t attribute(const char *name, const char *key, inventory_read_t *inventory) {
     attribute_t a = {0};
     char path[sizeof(BLOCK_ROOT) + 64];
     snprintf(path, sizeof(path), "%s/%s/%s", BLOCK_ROOT, name, key);
@@ -42,11 +47,11 @@ static attribute_t attribute(const char *name, const char *key, void (*warning)(
         if (!n) break;
         len += n;
     }
-    if (fd < 0) {
-        if (warning) warning(path);
+    if (fd < 0 || close(fd)) {
+        inventory->failed = true;
+        if (inventory->warning) inventory->warning(path);
         return (attribute_t){.state = READ_ERROR};
     }
-    close(fd);
     if (len == sizeof(a.text)) return (attribute_t){.state = INVALID};
     if (len && a.text[len - 1] == '\n') len--;
     if (!len) return (attribute_t){.state = INVALID};
@@ -107,20 +112,20 @@ static const char *table_status(const char *value);
 
 #define MAX_BLOCKS (UINT64_MAX / 512)
 
-static void load_device(device_t *d, const char *name, void (*warning)(const char *)) {
+static void load_device(device_t *d, const char *name, inventory_read_t *inventory) {
     strcpy(d->name, name);
-    attribute_t parent = attribute(name, "parent", warning);
-    attribute_t number = attribute(name, "partition", warning);
-    attribute_t start = attribute(name, "start", warning);
-    attribute_t uuid = attribute(name, "partuuid", warning);
+    attribute_t parent = attribute(name, "parent", inventory);
+    attribute_t number = attribute(name, "partition", inventory);
+    attribute_t start = attribute(name, "start", inventory);
+    attribute_t uuid = attribute(name, "partuuid", inventory);
     /* Only confirmed absence of all four markers permits whole-disk selection. */
     d->is_partition = parent.state != ABSENT || number.state != ABSENT ||
                       start.state != ABSENT || uuid.state != ABSENT;
-    attribute_t ro = attribute(name, "ro", warning), mounted = attribute(name, "mounted", warning);
+    attribute_t ro = attribute(name, "ro", inventory), mounted = attribute(name, "mounted", inventory);
     d->mode = !strcmp(ro.text, "1") ? "ro" : !strcmp(ro.text, "0") ? "rw" : "access unknown";
     d->mounted = !strcmp(mounted.text, "1") ? "1" : !strcmp(mounted.text, "0") ? "0" : "unknown";
-    d->size = decimal(attribute(name, "size", warning).text, MAX_BLOCKS);
-    d->sector = decimal(attribute(name, "queue/logical_block_size", warning).text, 4096);
+    d->size = decimal(attribute(name, "size", inventory).text, MAX_BLOCKS);
+    d->sector = decimal(attribute(name, "queue/logical_block_size", inventory).text, 4096);
     if (d->sector < 512 || (d->sector & (d->sector - 1))) d->sector = 0;
     if (d->is_partition) {
         if (install_valid_name(parent.text)) strcpy(d->parent, parent.text);
@@ -129,10 +134,10 @@ static void load_device(device_t *d, const char *name, void (*warning)(const cha
         d->partition = decimal(number.text, 1024 * 1024 / 128);
         if (strlen(uuid.text) < sizeof(d->partuuid)) strcpy(d->partuuid, uuid.text);
     } else {
-        attribute_t model = attribute(name, "model", warning);
+        attribute_t model = attribute(name, "model", inventory);
         if (strlen(model.text) < sizeof(d->model) && strspn(model.text, " ") < strlen(model.text))
             strcpy(d->model, model.text);
-        d->table = table_status(attribute(name, "partition_table", warning).text);
+        d->table = table_status(attribute(name, "partition_table", inventory).text);
         if (d->sector && d->size % (d->sector / 512)) d->size = 0;
     }
 }
@@ -158,7 +163,8 @@ static void validate_partition(device_t *p, const device_t *list, int count) {
         p->start = p->size = 0;
 }
 
-int install_enumerate(device_t **devices, void (*warning)(const char *)) {
+static int enumerate(device_t **devices, void (*warning)(const char *), bool strict) {
+    inventory_read_t inventory = {.warning = warning};
     struct dirent **entries;
     int count = scandir(BLOCK_ROOT, &entries, visible, alphasort);
     if (count < 0) return -1;
@@ -168,14 +174,22 @@ int install_enumerate(device_t **devices, void (*warning)(const char *)) {
         const char *name = entries[i]->d_name;
         if (!install_valid_name(name)) {
             if (warning) warning(NULL);
-        } else if (list) load_device(&list[valid++], name, warning);
+        } else if (list) load_device(&list[valid++], name, &inventory);
         free(entries[i]);
     }
     free(entries);
+    if (strict && (valid != count || inventory.failed)) {
+        free(list);
+        return -1;
+    }
     for (int i = 0; i < valid; i++)
         if (list[i].is_partition) validate_partition(&list[i], list, valid);
     *devices = list;
     return count && !list ? -1 : valid;
+}
+
+int install_enumerate(device_t **devices, void (*warning)(const char *)) {
+    return enumerate(devices, warning, false);
 }
 
 static const char *table_status(const char *value) {
@@ -187,13 +201,14 @@ static const char *table_status(const char *value) {
     return "unknown";
 }
 
-static const char *plan_layout(const device_t *d, layout_t *plan) {
+static const char *check_disk(const device_t *d, bool inspect) {
     if (d->is_partition) return "partition or partition markers present; select a whole disk";
     if (!strcmp(d->table, "stale")) return "stale partition table; reboot to rescan";
     if (!strcmp(d->mounted, "1")) return "disk or child partition is mounted";
     if (strcmp(d->mounted, "0")) return "unknown mount state";
-    if (!strcmp(d->mode, "ro")) return "read-only disk";
-    if (strcmp(d->mode, "rw")) return "unknown access mode";
+    if (!strcmp(d->mode, "ro")) {
+        if (!inspect) return "read-only disk";
+    } else if (strcmp(d->mode, "rw")) return "unknown access mode";
     if (!strcmp(d->table, "gpt-degraded")) return "damaged GPT (gpt-degraded)";
     if (!strcmp(d->table, "rejected")) return "invalid partition metadata (rejected)";
     if (!strcmp(d->table, "io-error")) return "partition scan failed (io-error)";
@@ -203,7 +218,12 @@ static const char *plan_layout(const device_t *d, layout_t *plan) {
     if (!d->sector) return "unknown or invalid logical sector size";
     if (!d->size) return "unknown disk size or inconsistent geometry";
 
-    return install_layout(d->sector, d->size / (d->sector / 512), plan);
+    return NULL;
+}
+
+static const char *plan_layout(const device_t *d, layout_t *plan) {
+    const char *error = check_disk(d, false);
+    return error ? error : install_layout(d->sector, d->size / (d->sector / 512), plan);
 }
 
 static bool partition_guid(char uuid[37], layout_t plan, const uint8_t *metadata, unsigned index) {
@@ -317,13 +337,13 @@ static bool published_layout(const device_t *list, int count, const char *name,
         if (!p->disk || strcmp(p->disk->name, name)) continue;
         if (strcmp(p->disk->table, "gpt") || p->disk->size != plan.total * scale ||
             p->disk->sector != plan.sector || p->sector != plan.sector ||
-            strcmp(p->mode, "rw") || p->partition < 1 || p->partition > 2) return false;
+            (metadata && strcmp(p->mode, "rw")) || p->partition < 1 || p->partition > 2) return false;
         unsigned index = p->partition - 1;
         if (seen[index] || p->start != bounds[index] * scale ||
             p->size != (bounds[index + 1] - bounds[index]) * scale) return false;
 
         char uuid[37];
-        if (!partition_guid(uuid, plan, metadata, index) || strcmp(uuid, p->partuuid)) return false;
+        if (metadata && (!partition_guid(uuid, plan, metadata, index) || strcmp(uuid, p->partuuid))) return false;
         seen[index] = true;
     }
     return seen[0] && seen[1];
@@ -341,6 +361,15 @@ static install_publication_t rescan_reserved(int fd, const char *name, layout_t 
     return matches ? PUBLICATION_READY : PUBLICATION_MISMATCH;
 }
 
+static const char *select_root(install_result_t *r, const device_t *list, int count, const device_t *root) {
+    for (int i = 0; i < count; i++)
+        if (&list[i] != root && !strcasecmp(list[i].partuuid, root->partuuid))
+            return "ambiguous root PARTUUID";
+    snprintf(r->root_path, sizeof(r->root_path), "/dev/%s", root->name);
+    strcpy(r->partuuid, root->partuuid);
+    return NULL;
+}
+
 static const char *resolve_root(install_result_t *r, const char *name, const prepared_t *prepared) {
     device_t *list;
     int count = install_enumerate(&list, NULL);
@@ -354,16 +383,7 @@ static const char *resolve_root(install_result_t *r, const char *name, const pre
         if (strcmp(p->mounted, "0") || strcmp(p->disk->mounted, "0") || strcmp(p->disk->mode, "rw")) goto done;
         if (p->partition == 2) root = p;
     }
-    if (!root) goto done;
-    for (int i = 0; i < count; i++) {
-        if (&list[i] != root && !strcasecmp(list[i].partuuid, root->partuuid)) {
-            error = "ambiguous root PARTUUID";
-            goto done;
-        }
-    }
-    snprintf(r->root_path, sizeof(r->root_path), "/dev/%s", root->name);
-    strcpy(r->partuuid, root->partuuid);
-    error = NULL;
+    if (root) error = select_root(r, list, count, root);
 done:
     free(list);
     return error;
@@ -395,7 +415,7 @@ static install_error_t reserve(run_t *run, int fd, const device_t *before, bool 
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0) return INSTALL_RESERVATION;
     begin(run, STAGE_REVALIDATE);
     device_t current = {0};
-    load_device(&current, before->name, NULL);
+    load_device(&current, before->name, &(inventory_read_t){0});
     layout_t plan;
     run->result.detail = plan_layout(&current, &plan);
     if (run->result.detail) return INSTALL_UNSAFE;
@@ -441,6 +461,58 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
     return deploy && r->publication != PUBLICATION_READY ? INSTALL_PUBLICATION : INSTALL_OK;
 }
 
+static install_error_t inspect_disk(run_t *run, const device_t *disk, const device_t *list,
+                                    int count, install_target_t *target) {
+    install_result_t *r = &run->result;
+    r->detail = check_disk(disk, true);
+    if (r->detail) return INSTALL_UNSAFE;
+    r->table = disk->table;
+    begin(run, STAGE_TARGET);
+    if (install_target_check()) return INSTALL_TARGET;
+    const device_t *root = NULL;
+    for (int i = 0; i < count; i++) {
+        const device_t *p = &list[i];
+        if (!p->is_partition) continue;
+        if (!p->disk || (!p->partuuid[0] && strcmp(p->disk->table, "mbr"))) {
+            r->detail = "cannot establish partition identity";
+            return INSTALL_UNSAFE;
+        }
+        if (p->disk != disk) continue;
+        if (strcmp(p->mounted, "0") || strcmp(p->mode, disk->mode) || !p->start || !p->size ||
+            !p->sector || !p->partition || !strcmp(disk->table, "unrecognized")) {
+            r->detail = "mounted partition or inconsistent partition metadata";
+            return INSTALL_UNSAFE;
+        }
+        if (p->partition == 2) root = p;
+    }
+    if (!strcmp(disk->table, "unrecognized")) {
+        r->inspection = INSPECT_UNRECOGNIZED;
+        return INSTALL_OK;
+    }
+    if (strcmp(disk->table, "gpt") || install_layout(disk->sector, disk->size / (disk->sector / 512), &r->plan) ||
+        !published_layout(list, count, disk->name, r->plan, NULL)) {
+        r->inspection = INSPECT_OTHER_LAYOUT;
+        return INSTALL_OK;
+    }
+    begin(run, STAGE_RESOLVE);
+    if (!root || !canonical_partuuid(root->partuuid)) {
+        r->detail = "invalid root PARTUUID";
+        return INSTALL_ROOT;
+    }
+    r->detail = select_root(r, list, count, root);
+    if (r->detail) return INSTALL_ROOT;
+    begin(run, STAGE_MOUNTPOINT);
+    if (install_target_create(target)) return INSTALL_TARGET;
+    begin(run, STAGE_INSPECT);
+    r->inspection = install_inspect_root(r->root_path, r->partuuid, target);
+    if (*target == TARGET_MOUNTED) return INSTALL_CLEANUP;
+    if (r->inspection == INSPECT_UNKNOWN) {
+        r->detail = "cannot safely read Ext2 installation metadata";
+        return INSTALL_ROOT;
+    }
+    return INSTALL_OK;
+}
+
 static install_error_t execute(run_t *run, install_mode_t mode, const char *disk,
                                const device_t *list, int count, install_target_t *target,
                                install_manifest_t **manifest, install_boot_t **boot) {
@@ -452,6 +524,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         for (int i = 0; i < count; i++)
             if (!strcmp(list[i].name, disk + 5)) d = &list[i];
         if (!d) return INSTALL_NOT_FOUND;
+        if (mode == INSTALL_INSPECT) return inspect_disk(run, d, list, count, target);
         r->detail = plan_layout(d, &r->plan);
         if (r->detail) return INSTALL_UNSAFE;
         r->table = d->table;
@@ -536,7 +609,7 @@ install_result_t install_run(const install_request_t *request, install_progress_
     int count = 0;
     if (mode != INSTALL_VERIFY_SOURCE) {
         begin(&run, STAGE_PLAN);
-        count = install_enumerate(&list, request->inventory_warning);
+        count = enumerate(&list, request->inventory_warning, mode == INSTALL_INSPECT);
         if (count < 0) {
             r->error = INSTALL_ENUMERATION;
             return *r;
@@ -552,7 +625,10 @@ install_result_t install_run(const install_request_t *request, install_progress_
     install_boot_release(boot);
     free(manifest);
     free(list);
-    if (cleanup && !r->error) r->error = INSTALL_CLEANUP;
+    if (mode == INSTALL_INSPECT && (cleanup || r->error == INSTALL_CLEANUP)) {
+        r->inspection = INSPECT_UNKNOWN;
+        r->error = INSTALL_CLEANUP;
+    } else if (cleanup && !r->error) r->error = INSTALL_CLEANUP;
     else r->stage = last;
     if (!r->error) {
         if (mode == INSTALL_WRITE_GPT) r->state = DISK_GPT_VERIFIED;

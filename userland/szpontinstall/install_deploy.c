@@ -1,8 +1,7 @@
 #ifndef _DEFAULT_SOURCE
 #define _DEFAULT_SOURCE 1
 #endif
-#include "install_deploy.h"
-#include "install_ext2.h"
+#include "install_engine.h"
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "install_crc32.h"
@@ -415,6 +414,40 @@ int install_target_release(install_target_t *target) {
     if (rmdir(TARGET)) return io_failure("remove private mountpoint", TARGET);
     *target = TARGET_UNOWNED;
     return 0;
+}
+
+static install_inspection_t inspect_metadata(const char *uuid) {
+    struct statfs fs;
+    if (statfs(TARGET, &fs) || fs.f_type != 0xef53 || fs.f_bsize != INSTALL_EXT2_BLOCK ||
+        !(fs.f_flags & MS_RDONLY)) return INSPECT_UNKNOWN;
+    struct stat st;
+    if (lstat(TARGET "/etc", &st)) return errno == ENOENT ? INSPECT_INVALID_ETC : INSPECT_UNKNOWN;
+    if (!S_ISDIR(st.st_mode)) return INSPECT_INVALID_ETC;
+    identity_status_t table = check_install_fstab(TARGET "/" FSTAB, uuid);
+    if (table == IDENTITY_IO) return INSPECT_UNKNOWN;
+    if (table != IDENTITY_VALID) return INSPECT_INVALID_FSTAB;
+    switch (check_install_commit(TARGET "/" INSTALL_COMMIT_PATH, uuid)) {
+    case IDENTITY_VALID: return INSPECT_COMMITTED;
+    case IDENTITY_MISSING: return INSPECT_NO_COMMIT;
+    case IDENTITY_INVALID: return INSPECT_INVALID_COMMIT;
+    default: return INSPECT_UNKNOWN;
+    }
+}
+
+install_inspection_t install_inspect_root(const char *device, const char *uuid, install_target_t *target) {
+    if (*target != TARGET_PRIVATE) return INSPECT_UNKNOWN;
+    if (mount(device, TARGET, "ext2", MS_RDONLY, NULL)) {
+        io_failure("mount Ext2 read-only", device);
+        return INSPECT_UNKNOWN;
+    }
+    *target = TARGET_MOUNTED;
+    install_inspection_t result = inspect_metadata(uuid);
+    if (umount(TARGET)) {
+        io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
+        return INSPECT_UNKNOWN;
+    }
+    *target = TARGET_PRIVATE;
+    return result;
 }
 
 int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,

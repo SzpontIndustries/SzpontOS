@@ -7,7 +7,7 @@
 #include "install_gpt_io.h"
 
 typedef enum {
-    INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_WRITE_GPT,
+    INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_WRITE_GPT,
     INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI
 } install_mode_t;
 
@@ -23,13 +23,19 @@ typedef enum {
     STAGE_MOUNTPOINT, STAGE_RESERVE, STAGE_REVALIDATE, STAGE_PREFLIGHT,
     STAGE_GPT, STAGE_FAT32, STAGE_EXT2, STAGE_ESP, STAGE_PUBLISH, STAGE_CLOSE,
     STAGE_RESOLVE, STAGE_COPY, STAGE_VERIFY, STAGE_COMMIT, STAGE_VERIFY_COMMIT,
-    STAGE_CLEANUP
+    STAGE_CLEANUP, STAGE_INSPECT
 } install_stage_t;
 
 typedef enum {
     DISK_UNCHANGED, DISK_INCOMPLETE, DISK_GPT_VERIFIED, DISK_PREPARED,
     DISK_DEPLOYED, DISK_INSTALL_VERIFIED
 } install_state_t;
+
+/* Evidence from the existing disk, independent of this run's write state. */
+typedef enum {
+    INSPECT_UNKNOWN, INSPECT_UNRECOGNIZED, INSPECT_OTHER_LAYOUT, INSPECT_COMMITTED,
+    INSPECT_NO_COMMIT, INSPECT_INVALID_COMMIT, INSPECT_INVALID_FSTAB, INSPECT_INVALID_ETC
+} install_inspection_t;
 
 /* PREPARE can succeed on disk even if the kernel cannot publish the nodes. */
 typedef enum {
@@ -49,6 +55,7 @@ typedef enum {
 typedef struct {
     install_stage_t stage; /* last stage on success, failing stage otherwise */
     install_state_t state;
+    install_inspection_t inspection;
     install_error_t error;
     install_publication_t publication;
     const char *detail; /* optional static diagnostic */
@@ -65,6 +72,9 @@ typedef struct {
     uint64_t available_blocks;
     char root_path[40], partuuid[37];
 } install_result_t;
+
+/* Mount boundary for a resolved root and an owned private directory. */
+install_inspection_t install_inspect_root(const char *device, const char *uuid, install_target_t *target);
 
 /* Synchronous, borrowed snapshot. Each visited stage starts at completed=0;
  * copy and verification also report entry counts. The return value is final

@@ -890,7 +890,51 @@ static void observe(void *context, const install_result_t *r, uint64_t bytes, un
     (*index)++;
 }
 
+static void inspect_attr(const char *path, const char *value) {
+    FILE *file = fopen(path, "w");
+    CHECK(file && fprintf(file, "%s\n", value) > 0 && !fclose(file));
+}
+
+static void inspect_inventory(void) {
+    install_request_t request = {.mode = INSTALL_INSPECT, .disk = "/dev/sda"};
+    install_result_t r = install_run(&request, NULL, NULL);
+    CHECK(!r.error && r.inspection == INSPECT_UNRECOGNIZED && r.state == DISK_UNCHANGED);
+    request.confirm_erase = request.disk;
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_INVALID_REQUEST);
+    request.confirm_erase = NULL;
+    CHECK(!mkdir("block/sda/model", 0700));
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_ENUMERATION);
+    CHECK(!rmdir("block/sda/model"));
+    inspect_attr("block/sda/mounted", "1");
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_UNSAFE);
+    inspect_attr("block/sda/mounted", "0");
+    inspect_attr("block/sda/partition_table", "stale");
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_UNSAFE);
+    inspect_attr("block/sda/partition_table", "mbr");
+    r = install_run(&request, NULL, NULL);
+    CHECK(!r.error && r.inspection == INSPECT_OTHER_LAYOUT);
+    inspect_attr("block/sda/partition_table", "gpt");
+    inspect_attr("esp/partuuid", "aaaaaaaa-1111-2222-3333-444444444444");
+    inspect_attr("root/partuuid", "aaaaaaaa-1111-2222-3333-444444444444");
+    CHECK(!rename("esp", "block/esp") && !rename("root", "block/root"));
+    r = install_run(&request, NULL, NULL);
+    CHECK(r.error == INSTALL_ROOT && r.inspection == INSPECT_UNKNOWN && strstr(r.detail, "ambiguous"));
+    inspect_attr("block/root/mounted", "1");
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_UNSAFE);
+    inspect_attr("block/root/mounted", "0");
+    inspect_attr("block/root/start", "2048");
+    r = install_run(&request, NULL, NULL);
+    CHECK(!r.error && r.inspection == INSPECT_OTHER_LAYOUT);
+    inspect_attr("block/root/start", "1050624");
+    request.disk = "/dev/root";
+    CHECK(install_run(&request, NULL, NULL).error == INSTALL_UNSAFE);
+    CHECK(!rename("block/esp", "esp") && !rename("block/root", "root"));
+    inspect_attr("block/sda/partition_table", "unrecognized");
+    CHECK(device_fd == -1 && !reserved && !writes && !rescanned && !deployed);
+}
+
 static void engine_sequence(void) {
+    if (!strcmp(cli_case, "install")) inspect_inventory();
     install_request_t request = {.mode = INSTALL_UEFI, .disk = "/dev/sda", .confirm_erase = "/dev/sdb"};
     install_result_t r = install_run(&request, NULL, NULL);
     CHECK(r.error == INSTALL_INVALID_REQUEST && r.stage == STAGE_REQUEST && r.state == DISK_UNCHANGED);

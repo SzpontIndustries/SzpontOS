@@ -36,27 +36,50 @@ static inline bool valid_commit_metadata(const struct stat *st) {
            (st->st_mode & 07777) == INSTALL_COMMIT_MODE && st->st_size == INSTALL_COMMIT_SIZE;
 }
 
-static inline bool valid_install_commit(const char *path, const char *uuid) {
-    char expected[INSTALL_COMMIT_SIZE + 1], data[sizeof(expected)];
+typedef enum { IDENTITY_VALID, IDENTITY_MISSING, IDENTITY_INVALID, IDENTITY_IO } identity_status_t;
+
+/* Only an initial ENOENT establishes absence. A disappearing file, short
+ * read or failure to check the opened object leaves its identity unknown. */
+static inline identity_status_t read_identity(const char *path, char *data, size_t capacity,
+                                             bool commit, size_t *length) {
     struct stat st;
-    if (!canonical_partuuid(uuid) ||
-        snprintf(expected, sizeof(expected), INSTALL_COMMIT_PREFIX "%s\n", uuid) != INSTALL_COMMIT_SIZE ||
-        lstat(path, &st) || !valid_commit_metadata(&st)) return false;
-    int fd = open(path, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return false;
-    if (fstat(fd, &st) || !valid_commit_metadata(&st)) {
+    if (lstat(path, &st)) return errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
+    if (!S_ISREG(st.st_mode) || (commit && !valid_commit_metadata(&st))) return IDENTITY_INVALID;
+    int fd;
+    do fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); while (fd < 0 && errno == EINTR);
+    if (fd < 0) return IDENTITY_IO;
+    if (fstat(fd, &st)) {
         close(fd);
-        return false;
+        return IDENTITY_IO;
     }
+    if (!S_ISREG(st.st_mode) || st.st_size <= 0 || (size_t)st.st_size >= capacity ||
+        (commit && !valid_commit_metadata(&st))) return close(fd) ? IDENTITY_IO : IDENTITY_INVALID;
     size_t used = 0;
-    while (used < sizeof(data)) {
-        ssize_t n = read(fd, data + used, sizeof(data) - used);
+    while (used < capacity) {
+        ssize_t n = read(fd, data + used, capacity - used);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) { close(fd); return false; }
+        if (n < 0) { close(fd); return IDENTITY_IO; }
         if (!n) break;
         used += n;
     }
-    return !close(fd) && used == INSTALL_COMMIT_SIZE && !memcmp(data, expected, used);
+    if (close(fd) || used != (size_t)st.st_size) return IDENTITY_IO;
+    *length = used;
+    return IDENTITY_VALID;
+}
+
+static inline identity_status_t check_install_commit(const char *path, const char *uuid) {
+    char expected[INSTALL_COMMIT_SIZE + 1], data[sizeof(expected)];
+    if (!canonical_partuuid(uuid) ||
+        snprintf(expected, sizeof(expected), INSTALL_COMMIT_PREFIX "%s\n", uuid) != INSTALL_COMMIT_SIZE)
+        return IDENTITY_INVALID;
+    size_t used;
+    identity_status_t status = read_identity(path, data, sizeof(data), true, &used);
+    if (status != IDENTITY_VALID) return status;
+    return memcmp(data, expected, used) ? IDENTITY_INVALID : IDENTITY_VALID;
+}
+
+static inline bool valid_install_commit(const char *path, const char *uuid) {
+    return check_install_commit(path, uuid) == IDENTITY_VALID;
 }
 
 #endif

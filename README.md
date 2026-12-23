@@ -343,6 +343,18 @@ Przed wyświetleniem planu instalator generuje w pamięci ochronny MBR i obie ko
 
 Poprawna MBR lub GPT oznacza, że proponowany układ zastąpiłby istniejącą tablicę. Przy `unrecognized` dane nadal mogą być obecne. Plan nie potwierdza bezpieczeństwa nadpisania. Instalator odmawia planowania dla partycji, dysku zamontowanego, tylko do odczytu lub za małego, przy nieznanym stanie dostępu lub montowania, błędnej geometrii oraz uszkodzonej tablicy lub niepewnym wyniku skanowania.
 
+Aby sprawdzić stan istniejącej instalacji, np. po utracie zasilania, uruchom jako root:
+
+```sh
+szpontinstall --inspect --disk /dev/sdX
+```
+
+`--inspect` przyjmuje cały dysk, także tylko do odczytu. Nie przyjmuje `--confirm-erase`, nie potrzebuje manifestu ani plików EFI z ISO. Rozróżnia nierozpoznaną tablicę (np. pusty dysk) i obcy układ partycji. Tylko dla zgodnej geometrii GPT i jednoznacznego PARTUUID root montuje Ext2 w prywatnym `/install` z `MS_RDONLY`. Nie zapisuje danych ani nie publikuje partycji.
+
+Kod `0` oznacza, że uzyskano diagnozę. Inspekcja sprawdza rzeczywisty katalog `/etc`, wpis `/` w `fstab` oraz `/etc/szpontinstall.commit`. Zgodność metadanych nie potwierdza kompletności plików ani możliwości rozruchu. **Brak znacznika przy zgodnym `fstab` nie dowodzi przerwania instalacji**: taki stan pozostawia też `--deploy`. Wadliwy znacznik, błędny wpis root i brak rzeczywistego katalogu `/etc` są raportowane osobno.
+
+Kod `1` oznacza odmowę lub niepewny wynik, m.in. przy zamontowanym dysku lub partycji, nieaktualnych danych SysFS, powtórzonym PARTUUID root, zajętym `/install`, błędzie odczytu lub sprzątania. Po nieudanym odmontowaniu `/install` pozostaje na miejscu. Kod `2` oznacza błędne argumenty.
+
 **Tryby zapisu zastępują tablicę partycji i mogą spowodować utratę danych.** Sprawdź model, rozmiar i plan przez `--list` i `--dry-run`. Wybierz **jedno** z poniższych poleceń. Zastąp oba wystąpienia `/dev/sdX` dokładnie tą samą ścieżką całego dysku.
 
 Aby sprawdzić gotowość do instalacji UEFI, uruchom z ISO jako root na pustym dysku bez wykrytych partycji (co najmniej 8706 MiB):

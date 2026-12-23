@@ -247,6 +247,19 @@ static void inventory_warning(const char *path) {
     else fprintf(stderr, "szpontinstall: skipping invalid device name\n");
 }
 
+static const char *inspection_message(install_inspection_t result) {
+    switch (result) {
+    case INSPECT_UNRECOGNIZED: return "No recognized partition table; disk contents unknown.";
+    case INSPECT_OTHER_LAYOUT: return "No matching SzpontOS GPT layout.";
+    case INSPECT_COMMITTED: return "Root fstab and installation commit match PARTUUID. Bootability not verified.";
+    case INSPECT_NO_COMMIT: return "Root fstab matches; no commit marker. An interrupted installation is possible but not proven.";
+    case INSPECT_INVALID_COMMIT: return "Inconsistent metadata: invalid installation commit marker.";
+    case INSPECT_INVALID_FSTAB: return "Inconsistent metadata: missing or invalid fstab root entry.";
+    case INSPECT_INVALID_ETC: return "Inconsistent metadata: /etc is missing or not a real directory.";
+    default: return "Inspection inconclusive.";
+    }
+}
+
 static int run(install_request_t request, const char *option) {
     install_result_t r = install_run(&request, progress, &request);
     install_mode_t mode = request.mode;
@@ -283,6 +296,11 @@ static int run(install_request_t request, const char *option) {
                     ? "installation incomplete; disk may have been modified"
                     : "installation aborted; disk was not modified");
         return 1;
+    }
+    if (mode == INSTALL_INSPECT) {
+        printf("%s: %s\n", disk, inspection_message(r.inspection));
+        if (r.root_path[0]) printf("Root: %s PARTUUID=%s\n", r.root_path, r.partuuid);
+        return 0;
     }
     if (preflight) {
         print_preflight_ready(disk, p, &r);
@@ -331,12 +349,14 @@ static void usage(FILE *stream) {
     fprintf(stream, "Usage: szpontinstall [--list] [--disk /dev/sdX] | --help\n"
                     "       szpontinstall --verify-source\n"
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
+                    "       szpontinstall --inspect --disk /dev/sdX\n"
                     "       szpontinstall --preflight --disk /dev/sdX\n"
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
+                    "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
                     "--preflight: check UEFI installation readiness without writing or reserving the disk.\n"
                     "--install (root): erase a fresh disk and verify UEFI boot files and the live system.\n"
                     "Both paths must match exactly. Destroys data.\n"
@@ -372,6 +392,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--dry-run") && !mode && !list) {
             mode = INSTALL_PLAN;
+        } else if (!strcmp(argv[i], "--inspect") && !mode && !list) {
+            mode = INSTALL_INSPECT;
         } else if (!strcmp(argv[i], "--preflight") && !mode && !list) {
             mode = INSTALL_PREFLIGHT;
         } else if (!strcmp(argv[i], "--list") && !mode && !list) {
@@ -406,9 +428,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "szpontinstall: %s requires matching --disk and --confirm-erase paths\n", option);
         return 2;
     }
-    if ((mode == INSTALL_PREFLIGHT || mode == INSTALL_PLAN) && !disk) {
+    if ((mode == INSTALL_PREFLIGHT || mode == INSTALL_PLAN || mode == INSTALL_INSPECT) && !disk) {
         fprintf(stderr, "szpontinstall: %s requires --disk /dev/sdX\n",
-                mode == INSTALL_PREFLIGHT ? "--preflight" : "--dry-run");
+                mode == INSTALL_PREFLIGHT ? "--preflight" : mode == INSTALL_INSPECT ? "--inspect" : "--dry-run");
         return 2;
     }
     if (mode) return run((install_request_t){mode, disk, confirm, inventory_warning}, option);
