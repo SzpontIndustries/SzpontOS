@@ -423,7 +423,7 @@ Instalator i PID 1 wymagają dokładnie jednego wpisu `/` ze źródłem `PARTUUI
 
 **Kwalifikacja instalacji UEFI M3:** uruchom `make check-installer-m3`. Potrzebujesz Pythona 3.11+, GNU `cp` i `dd` oraz narzędzi z profili `uefi` i `partitions` (w tym QEMU i OVMF, patrz `make check-uefi-tools`). Brak zależności blokuje kwalifikację przed startem maszyn.
 
-Bramka buduje oba ISO i wykonuje testy kolejno. Po preflight, jednej instalacji i inspekcji sprawdza znacznik, `fstab`, dowiązania bibliotek i kolizję PARTUUID root na niezależnych kopiach sparse, a następnie trwałość na dysku bazowym. Błędy zapisu i przerwanie mają osobne dyski. Tylko przerwanie korzysta z ISO z `INSTALLER_INTERRUPTION=1`.
+Bramka buduje oba ISO i wykonuje testy kolejno. Po preflight, jednej instalacji i inspekcji sprawdza znacznik, `fstab`, metadane `/etc` i `fstab`, dowiązania bibliotek i kolizję PARTUUID root na niezależnych kopiach sparse, a następnie trwałość na dysku bazowym. Błędy zapisu i przerwanie mają osobne dyski. Tylko przerwanie korzysta z ISO z `INSTALLER_INTERRUPTION=1`.
 
 Przed testami trwałości etap `inspect-committed` (także w `make check-installer-uefi`) uruchamia ponownie ISO z zatwierdzoną instalacją. Inspekcja ma potwierdzić zgodność `fstab` i znacznika z PARTUUID oraz zaznaczyć, że nie zweryfikowano możliwości rozruchu. Log i parametry QEMU: `build/cli/partitions-installer-inspect-committed.{log,json}`.
 
@@ -432,6 +432,19 @@ Etap `verify-content` można uruchomić osobno przez `make check-installer-verif
 Na obu dyskach `--inspect` z tego samego ISO ma potwierdzić znacznik i `fstab`. Dwukrotne `--verify` ma potwierdzić zgodność wymaganych plików z manifestem ISO (kod 0) na oryginale, a na kopii wskazać niezgodność zawartości `/install/bin/init` (kod 1) i zaznaczyć, że nie dowodzi ona awarii dysku. Po każdej komendzie test sprawdza brak montowania Ext2 i katalogu `/install`, a po wyłączeniu gościa porównuje SHA-256 obrazu ze stanem sprzed sesji. Logi i parametry QEMU: `build/cli/partitions-installer-verify-content-{valid,changed}.{log,json}`.
 
 `PASS M3` potwierdza zaliczenie wszystkich etapów. Po `FAIL M3` sprawdź ostatni wariant `RUN`, log konsoli `.log` i parametry QEMU `.json` w `build/cli/*installer*` (dla przerwania: `build/cli-interruption/*installer*`). Aby powtórzyć etap, wybierz `make check-installer-uefi` (instalacja, inspekcja i trwałość), `make check-installer-commit-rescue`, `make check-installer-fstab-rescue`, `make check-installer-library-rescue`, `make check-installer-duplicate-root-rescue`, `make check-installer-failures` lub `make check-installer-interruption`.
+
+`make check-installer-metadata-rescue` (`--metadata-rescue`, profil `uefi`, GNU `cp` i `dd`) uruchamia etap M3 `metadata-rescue` po jednej instalacji z ISO CLI. W M3 korzysta z istniejącej instalacji. Na każdej z dziesięciu niezależnych kopii sparse `debugfs` zmienia jedno pole i-węzła. Host odczytuje numer, typ, tryb, UID i GID obu i-węzłów oraz treść znacznika i `fstab`, sprawdza Ext2 przez `e2fsck -fn` i porównuje układ GPT z oryginałem. `make check-partitions-host` sprawdza tę samą macierz na małym Ext2 bez QEMU.
+
+| Ścieżka | Osobne zmiany | Diagnoza ISO | `--verify` | Rozruch bez ISO |
+| --- | --- | --- | --- | --- |
+| `/etc` | UID 1000, GID 1000, `0775`, `0757` | `invalid-etc` | 1, bez porównania plików | rescue ze wskazaniem `/etc` |
+| `/etc/fstab` | UID 1000, GID 1000, `0664`, `0646` | `invalid-fstab` | 1, bez porównania plików | rescue ze wskazaniem `/etc/fstab` |
+| `/etc` | `0750` | `committed` | 1, tryb `/install/etc` różni się od `0755` w manifeście ISO | start z `/dev/sda2` |
+| `/etc/fstab` | `0600` | `committed` | 0, generowany `fstab` nie należy do manifestu | start z `/dev/sda2` |
+
+**Wynik kwalifikacji w QEMU/OVMF:** `make check-installer-metadata-rescue` zakończył się kodem 0 (10/10). Osiem kopii uruchomiło rescue z oczekiwaną ścieżką, a obie kopie z ograniczonymi prawami uruchomiły system z dysku. Powstało 20 par `.log` i `.json`.
+
+Każda kopia przechodzi dwie pary `--inspect` i `--verify` w jednej sesji ISO. Po każdej komendzie test wyklucza pozostawienie montowania Ext2 lub katalogu `/install`. Po pierwszej parze i po wyłączeniu gościa porównuje SHA-256 całego dysku z wartością sprzed sesji. Dopiero potem uruchamia tę samą kopię przez OVMF. Logi i parametry QEMU: `build/cli/partitions-installer-inspect-metadata-<wariant>.{log,json}` i `build/cli/uefi-4cpu-installer-metadata-<wariant>.{log,json}`. Warianty mają prefiks `etc-` lub `fstab-` i końcówkę `uid`, `gid`, `group-write`, `other-write` albo odpowiednio `0750` lub `0600`.
 
 `make check-installer-library-rescue` (`--library-rescue`, profil `uefi`, GNU `cp` i `dd`) powtarza etap M3 `library-rescue`. Po jednej instalacji przez `szpontinstall --install` z ISO CLI test uruchamia bez ISO siedem kopii z osobnymi zmiennymi OVMF. Każda zachowuje GPT i ESP. Przed startem `debugfs` potwierdza dowiązania, znacznik i `fstab`, a `e2fsck -fn` sprawdza Ext2. Logi: `build/cli/uefi-4cpu-installer-library-*.{log,json}`.
 

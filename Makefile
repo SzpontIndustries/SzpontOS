@@ -161,6 +161,10 @@ check-installer-commit-rescue: iso-cli
 check-installer-fstab-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --fstab-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-metadata-rescue
+check-installer-metadata-rescue: iso-cli
+	@python3 scripts/test_installer_uefi.py --metadata-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-library-rescue
 check-installer-library-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --library-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso

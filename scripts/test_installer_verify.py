@@ -1,8 +1,14 @@
 """Host regressions for installer --verify console responses."""
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
-from test_installer_uefi import INSPECTION_MESSAGES, UNCOMMITTED, VERIFY, check_verification
+from disk_test import check_ext2, inode
+from test_installer_uefi import (FSTAB, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
+                                 check_verification, inspect_from_iso, mutate_metadata)
 
 
 MISSING = "/dev/sda: Root fstab matches; no commit marker. Installation is uncommitted."
@@ -17,6 +23,52 @@ DONE = "Verified: 123/123 entries"
 
 
 class VerificationTest(unittest.TestCase):
+    def test_metadata_on_ext2(self):
+        guid = "12345678-1234-4567-89ab-123456789abc"
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            source = folder / "source"
+            etc = source / "etc"
+            etc.mkdir(parents=True)
+            etc.chmod(0o755)
+            (etc / "fstab").write_text(f"PARTUUID={guid} / ext2 rw 0 1\n")
+            (etc / Path(MARKER).name).write_text(f"SZPONTINSTALL 1\nPARTUUID={guid}\n")
+            for entry in etc.iterdir():
+                entry.chmod(0o644)
+            base = folder / "base.img"
+            subprocess.run(["mke2fs", "-q", "-t", "ext2", "-d", source, base, "8M"], check=True)
+            commands = [f"set_inode_field {path} {field} 0\n" for path in ("/etc", MARKER, FSTAB)
+                        for field in ("uid", "gid")]
+            subprocess.run(["debugfs", "-w", "-f", "-", base], input="".join(commands), text=True, check=True)
+            root = folder / "root.img"
+            for path, mode, safe, state in (("/etc", 0o755, 0o750, "invalid-etc"),
+                                            (FSTAB, 0o644, 0o600, "invalid-fstab")):
+                observed = set()
+                for case, spec in METADATA_CASES.items():
+                    if spec.path != path:
+                        continue
+                    with self.subTest(case=case):
+                        shutil.copyfile(base, root)
+                        mutate_metadata(root, case, guid)
+                        check_ext2(root)
+                        observed.add(inode(root, path)[2:5] + (spec.state, spec.boot, spec.comparison))
+                rejected = (state, "rescue", "unchecked")
+                self.assertEqual(observed, {(mode, 1000, 0) + rejected, (mode, 0, 1000) + rejected,
+                                            (mode | 0o020, 0, 0) + rejected, (mode | 0o002, 0, 0) + rejected,
+                                            (safe, 0, 0, "committed", "disk", "etc-mode" if path == "/etc" else "match")})
+
+    @patch("test_installer_uefi.Guest")
+    def test_metadata_inspection_logs(self, guest_class):
+        guest = guest_class.return_value.__enter__.return_value
+        diagnosis = f"/dev/sda: {INSPECTION_MESSAGES['invalid-etc']}"
+        cleanup = ["rootfs on / type ramfs", "bin etc usr"]
+        attempt = [diagnosis, *cleanup, "\n".join((SOURCE, diagnosis, UNCHECKED)), *cleanup]
+        for variant in ("metadata-etc-uid", "metadata-etc-gid"):
+            guest.command.side_effect = attempt * 2
+            inspect_from_iso(None, Path(__file__), state="invalid-etc", variant=variant)
+            self.assertEqual(guest_class.call_args.args[1], f"installer-inspect-{variant}")
+        self.assertEqual(guest.command.call_args_list.count(call(VERIFY, status=1, timeout=300)), 4)
+
     def check_response(self, *lines, status=1, diagnosis=UNCOMMITTED, comparison="match"):
         guest = Mock()
         guest.command.side_effect = ["\n".join(lines), "rootfs on / type ramfs", "bin etc usr"]
@@ -25,6 +77,8 @@ class VerificationTest(unittest.TestCase):
                                                        call("mount"), call("ls /")])
 
     def test_valid_responses(self):
+        self.check_response(SOURCE, START, "szpontinstall: /install/etc: mode or owner verification failed",
+                            COMMITTED, FAILED, diagnosis=INSPECTION_MESSAGES["committed"], comparison="etc-mode")
         self.check_response(SOURCE, START, DONE, MISSING, MATCH)
         self.check_response(SOURCE, START, DONE, COMMITTED, MATCH, status=0, diagnosis=INSPECTION_MESSAGES["committed"])
         self.check_response(SOURCE, START, ERROR, COMMITTED, FAILED,

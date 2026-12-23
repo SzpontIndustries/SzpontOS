@@ -2,10 +2,12 @@
 """Qualify CLI ISO installation, cold boots and destructive failure boundaries."""
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tarfile
@@ -200,6 +202,52 @@ def mutate_fstab(root, case, guid):
     check_commit(root, guid)
 
 
+@dataclass(frozen=True)
+class MetadataCase:
+    path: str
+    field: str
+    value: int
+    state: str
+    boot: str
+    comparison: str = "unchecked"
+
+
+METADATA_CASES = {
+    "etc-uid": MetadataCase("/etc", "uid", 1000, "invalid-etc", "rescue"),
+    "etc-gid": MetadataCase("/etc", "gid", 1000, "invalid-etc", "rescue"),
+    "etc-group-write": MetadataCase("/etc", "mode", 0o775, "invalid-etc", "rescue"),
+    "etc-other-write": MetadataCase("/etc", "mode", 0o757, "invalid-etc", "rescue"),
+    "fstab-uid": MetadataCase(FSTAB, "uid", 1000, "invalid-fstab", "rescue"),
+    "fstab-gid": MetadataCase(FSTAB, "gid", 1000, "invalid-fstab", "rescue"),
+    "fstab-group-write": MetadataCase(FSTAB, "mode", 0o664, "invalid-fstab", "rescue"),
+    "fstab-other-write": MetadataCase(FSTAB, "mode", 0o646, "invalid-fstab", "rescue"),
+    # The ISO manifest records /etc as 0755 but excludes the generated fstab.
+    "etc-0750": MetadataCase("/etc", "mode", 0o750, "committed", "disk", "etc-mode"),
+    "fstab-0600": MetadataCase(FSTAB, "mode", 0o600, "committed", "disk", "match"),
+}
+
+
+def mutate_metadata(root, case, guid):
+    spec = METADATA_CASES[case]
+    expected = {path: inode(root, path)[:5] for path in ("/etc", FSTAB)}
+    require(expected["/etc"][1:] == ("directory", 0o755, 0, 0), "unexpected original /etc metadata")
+    check_fstab(root, guid)
+    number, kind, mode, uid, gid = expected[spec.path]
+    fields = dict(mode=mode, uid=uid, gid=gid)
+    fields[spec.field] = spec.value
+    expected[spec.path] = (number, kind, fields["mode"], fields["uid"], fields["gid"])
+    value = spec.value
+    if spec.field == "mode":
+        file_type = stat.S_IFDIR if kind == "directory" else stat.S_IFREG
+        value = f"0{file_type | value:o}"
+    run("debugfs", "-w", "-R", f"set_inode_field {spec.path} {spec.field} {value}", root, timeout=30)
+    for path, metadata in expected.items():
+        actual = inode(root, path)[:5]
+        require(actual == metadata, f"{case}: {path}: expected {metadata}, got {actual}")
+    check_commit(root, guid)
+    require(contents(root, FSTAB) == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), f"{case}: changed fstab")
+
+
 def mutate_installed_library(root, case, guid):
     mutate_library(root, case)
     check_commit(root, guid)
@@ -302,12 +350,15 @@ def check_diagnosis(output, message):
 def check_verification(guest, *, status, diagnosis, comparison):
     output = guest.command(VERIFY, status=status, timeout=300)
     check_diagnosis(output, diagnosis)
-    error = f"szpontinstall: /install{INIT}: content verification failed"
+    expected_errors = {
+        "failed": [f"szpontinstall: /install{INIT}: content verification failed"],
+        "etc-mode": ["szpontinstall: /install/etc: mode or owner verification failed"],
+    }
     lines = output.splitlines()
     errors = [line for line in lines if line.startswith("szpontinstall:")]
     results = [line for line in lines if line.startswith(("Required files", "File verification", "Files not checked"))]
-    require(errors == ([error] if comparison == "failed" else []), output)
-    require(results == [FILE_RESULTS[comparison]], output)
+    require(errors == expected_errors.get(comparison, []), output)
+    require(results == [FILE_RESULTS["failed" if comparison in expected_errors else comparison]], output)
     require(lines.count("Checking the current ISO manifest and live files...") == 1, output)
     starts = [line for line in lines if re.match(r"Verifying \d+ bytes", line)]
     progress = [line for line in lines if line.startswith("Verified:")]
@@ -321,9 +372,11 @@ def check_verification(guest, *, status, diagnosis, comparison):
     check_iso_cleanup(guest, VERIFY)
 
 
-def inspect_from_iso(iso, image, *, state):
+def inspect_from_iso(iso, image, *, state, variant=None, comparison=None):
     before = fingerprint(image)
-    with Guest(iso, f"installer-inspect-{state}", [image], 512) as guest:
+    if comparison is None and state in RESCUE_INSPECTIONS.values():
+        comparison = "match" if state == "invalid-commit" else "unchecked"
+    with Guest(iso, f"installer-inspect-{variant or state}", [image], 512) as guest:
         for attempt in range(2):
             check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES[state])
             check_iso_cleanup(guest, INSPECT)
@@ -331,9 +384,9 @@ def inspect_from_iso(iso, image, *, state):
                 check_verification(guest, status=1, diagnosis=UNCOMMITTED, comparison="match")
                 if attempt == 0:
                     check_reinstall_refusals(guest)
-            elif state in RESCUE_INSPECTIONS.values():
-                check_verification(guest, status=1, diagnosis=INSPECTION_MESSAGES[state],
-                                   comparison="match" if state == "invalid-commit" else "unchecked")
+            elif comparison is not None:
+                status = 0 if state == "committed" and comparison == "match" else 1
+                check_verification(guest, status=status, diagnosis=INSPECTION_MESSAGES[state], comparison=comparison)
                 if attempt == 0:
                     require(fingerprint(image) == before, f"first ISO attempt changed the {state} disk: {guest.log}")
         guest.poweroff()
@@ -423,7 +476,9 @@ def interruption(iso, folder, code, template):
 
 def rescue_variants(iso, image, folder, parts, code, template, *, name):
     guid = parts[1]["partuuid"]
-    if name == "library":
+    if name == "metadata":
+        mutate, cases = mutate_metadata, METADATA_CASES
+    elif name == "library":
         mutate = mutate_installed_library
         cases = ("library-16-links", "missing-library", "library-cycle", "library-escape",
                  "empty-library", "library-directory", "library-17-links")
@@ -441,15 +496,19 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
             shutil.copyfile(template, variables)
             boot_variant(image, candidate, parts, case, mutate)
             state = RESCUE_INSPECTIONS.get((name, case))
-            if state:
+            metadata = METADATA_CASES[case] if name == "metadata" else None
+            if metadata:
+                inspect_from_iso(iso, candidate, state=metadata.state, variant=f"metadata-{case}",
+                                 comparison=metadata.comparison)
+            elif state:
                 inspect_from_iso(iso, candidate, state=state)
             with UefiGuest(iso.parent, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
-                if case in ("valid", "library-16-links"):
+                if (metadata and metadata.boot == "disk") or case in ("valid", "library-16-links"):
                     check_disk_boot(guest, guid, "/dev/sda2")
                 elif name == "library":
                     check_rescue(guest, f"[BOOT] Missing or invalid library {LIBRARY_CASES[case][0]}; using rescue")
                 else:
-                    rejected = "/etc" if case == "etc-symlink" else path
+                    rejected = metadata.path if metadata else ("/etc" if case == "etc-symlink" else path)
                     check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")
             print(f"PASS UEFI installation {name}: {case}", flush=True)
 
@@ -693,7 +752,7 @@ def qualify_m3(iso, test_iso):
             inspect_from_iso(iso, image, state="committed")
         with stage("verify-content"):
             verify_content(iso, image, parts)
-        for name in ("commit", "fstab", "library"):
+        for name in ("commit", "fstab", "metadata", "library"):
             with stage(f"{name}-rescue"):
                 rescue_variants(iso, image, folder, parts, *firmware, name=name)
         with stage("duplicate-root-rescue"):
@@ -721,6 +780,8 @@ def main():
                           help="boot valid and rejected installation commits")
     scenario.add_argument("--fstab-rescue", dest="rescue", action="store_const", const="fstab",
                           help="boot extended and rejected root fstabs")
+    scenario.add_argument("--metadata-rescue", dest="rescue", action="store_const", const="metadata",
+                          help="inspect, verify and boot /etc and fstab inode variants")
     scenario.add_argument("--library-rescue", dest="rescue", action="store_const", const="library",
                           help="boot valid and rejected installed library links")
     scenario.add_argument("--duplicate-root-rescue", action="store_true", help="boot with unique and duplicate root PARTUUIDs")
