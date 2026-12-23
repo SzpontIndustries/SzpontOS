@@ -101,6 +101,7 @@ iso-cli: limine
 check-host:
 	@python3 scripts/test_installer_payload.py
 	@python3 scripts/test_uefi_tools.py
+	@python3 scripts/test_disk_images.py
 	@python3 scripts/test_core_regressions.py
 
 .PHONY: check-uefi-tools

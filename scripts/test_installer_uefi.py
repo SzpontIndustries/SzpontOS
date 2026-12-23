@@ -13,8 +13,8 @@ import tempfile
 import uuid
 import zlib
 
-from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, boot_check, check_esp, check_ext2, extract,
-                       inode, prepared_gpt, run)
+from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
+                       check_ext2, extract, fingerprint, inode, prepared_gpt, run, sparse_copy, sparse_range)
 from library_mutations import LIBRARY_CASES, mutate_library
 from test_kernel import require
 from uefi_tools import DependencyError, check_tools
@@ -219,26 +219,16 @@ def mutate_content(root, case, guid):
     check_fstab(root, guid)
 
 
-def sparse_range(source, candidate, skip, seek, count):
-    run("dd", f"if={source}", f"of={candidate}", "bs=1M", f"skip={skip}B", f"seek={seek}B",
-        f"count={count}B", "conv=sparse,notrunc", "status=none", timeout=120)
-
-
 def boot_variant(image, candidate, parts, case, mutate):
     if case == "valid" and mutate is mutate_commit:
-        run("cp", "--sparse=always", image, candidate, timeout=120)
+        sparse_copy(image, candidate)
         return
     part = parts[1]
     root = candidate.parent / "root.img"
-    run("cp", "--sparse=always", image.parent / "root.img", root, timeout=120)
+    sparse_copy(image.parent / "root.img", root)
     mutate(root, case, part["partuuid"])
     check_ext2(root)
-    # Assemble a fresh sparse disk, including both original GPT copies and ESP.
-    start, end = part["start"] * 512, (part["end"] + 1) * 512
-    require(root.stat().st_size == end - start, "unexpected Ext2 size")
-    for source, skip, seek, count in ((image, 0, 0, start), (root, 0, start, end - start),
-                                      (image, end, end, SIZE - end)):
-        sparse_range(source, candidate, skip, seek, count)
+    assemble_image(image, candidate, part, root)
     require(partitions(candidate) == parts, f"{case}: changed GPT")
 
 
@@ -487,7 +477,7 @@ def duplicate_root_rescue(build, image, folder, parts, code, template):
         print(f"RUN UEFI root PARTUUID: {case}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
             candidate, spare, variables = (Path(tmp) / name for name in ("disk.img", "spare.img", "vars.fd"))
-            run("cp", "--sparse=always", image, candidate, timeout=120)
+            sparse_copy(image, candidate)
             shutil.copyfile(template, variables)
             spare_gpt(image, spare, disk_id, esp_id, root_id)
             with UefiGuest(build, candidate, variables, code, 4, f"installer-root-{case}", spare=spare) as guest:
@@ -530,11 +520,6 @@ def check_esp_failure(image, folder):
     check_ext2(root)
     listing = run("debugfs", "-R", "ls -p /", root, text=True, stdout=subprocess.PIPE, timeout=30).stdout
     require(re.findall(r"^/\d+/\d+/\d+/\d+/([^/]+)/", listing, re.M) == [".", ".."], listing)
-
-
-def fingerprint(image):
-    with image.open("rb") as disk:
-        return hashlib.file_digest(disk, "sha256").digest()
 
 
 def preflight(iso, image):
@@ -645,9 +630,10 @@ def m3_preflight(iso, test_iso):
         with tempfile.TemporaryDirectory(dir=build) as tmp:
             source, copy = Path(tmp) / "source", Path(tmp) / "copy"
             source.write_bytes(b"abc")
-            run("cp", "--sparse=always", source, copy, timeout=5)
+            sparse_copy(source, copy, timeout=5)
             sparse_range(source, copy, skip=2, seek=1, count=1)
-            if copy.read_bytes() != b"acc":
+            sparse_range(source, copy, skip=1, seek=3, count=1)
+            if copy.read_bytes() != b"accb":
                 raise DependencyError("sparse copy requires GNU cp and dd with byte offsets")
         return firmware
     except (DependencyError, OSError, subprocess.SubprocessError) as exc:

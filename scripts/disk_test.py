@@ -25,6 +25,47 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def fingerprint(image):
+    # Read holes as logical zero bytes, including any trailing hole.
+    with image.open("rb") as disk:
+        if hasattr(hashlib, "file_digest"):
+            return hashlib.file_digest(disk, "sha256").digest()
+        digest = hashlib.sha256()
+        while chunk := disk.read(MIB):
+            digest.update(chunk)
+        return digest.digest()
+
+
+def sparse_copy(source, destination, *, timeout=120):
+    run("cp", "--sparse=always", source, destination, timeout=timeout)
+
+
+def sparse_range(source, destination, skip, seek, count):
+    require(min(skip, seek, count) >= 0 and skip + count <= source.stat().st_size,
+            "invalid image byte range")
+    if not count:
+        return
+    # dd skips zero blocks with conv=sparse, which would preserve stale bytes
+    # when overwriting an existing range. Only skip beyond the old EOF.
+    size = destination.stat().st_size if destination.exists() else 0
+    conv = "sparse,notrunc" if seek >= size else "notrunc"
+    run("dd", f"if={source}", f"of={destination}", "bs=1M", f"skip={skip}B", f"seek={seek}B",
+        f"count={count}B", f"conv={conv}", "status=none", timeout=120)
+    if seek + count > size:
+        # With notrunc, a final seek over zeros need not extend the file.
+        os.truncate(destination, seek + count)
+
+
+def assemble_image(image, candidate, part, root):
+    """Replace one partition while copying the rest of the disk only once."""
+    start, end = part["start"] * 512, (part["end"] + 1) * 512
+    require(root.stat().st_size == end - start, "unexpected Ext2 size")
+    candidate.touch(exist_ok=False)
+    sparse_range(image, candidate, 0, 0, start)
+    sparse_range(root, candidate, 0, start, end - start)
+    sparse_range(image, candidate, end, end, image.stat().st_size - end)
+
+
 class Guest:
     def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None):
         self.log = iso.parent / f"partitions-{name}.log"
@@ -265,7 +306,7 @@ def check_esp(esp, folder, kernel, limine, partuuid):
     for path, expected in (("EFI/BOOT/BOOTX64.EFI", limine / "BOOTX64.EFI"), ("boot/szpontos-kernel", kernel)):
         output = folder / Path(path).name
         run("mcopy", "-i", esp, "::/" + path, output)
-        require(hashlib.sha256(output.read_bytes()).digest() == hashlib.sha256(expected.read_bytes()).digest(), f"ESP {path}")
+        require(fingerprint(output) == fingerprint(expected), f"ESP {path}")
     config = run("mtype", "-i", esp, "::/boot/limine/limine.conf", stdout=subprocess.PIPE, text=True).stdout
     require(re.findall(r"\broot=(\S+)", config) == [f"PARTUUID={partuuid}"], "Limine root identifier")
     rescue = folder / "rescue.tar"

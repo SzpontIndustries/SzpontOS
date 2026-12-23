@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Validate GPT/FAT/Ext2 images and boot twice from AHCI in OVMF without a CD."""
 import argparse
-import hashlib
 import os
 from pathlib import Path
 import re
@@ -14,7 +13,8 @@ import tempfile
 from make_initramfs import fix_ownership
 from make_system_disk import MAX_FILE, MAX_VOLUME, MIB, ROOT, build_image, run, target_path, verify_gpt
 from test_kernel import require
-from disk_test import UefiGuest, boot_check, check_esp, check_ext2, extract, inode
+from disk_test import (UefiGuest, assemble_image, boot_check, check_esp, check_ext2, extract,
+                       fingerprint, inode, sparse_copy)
 from library_mutations import LIBRARY_CASES, mutate_library
 from uefi_tools import DependencyError, check_tools
 
@@ -131,13 +131,13 @@ def boot_mutation_checks(build, image, folder, parts, code, template):
     for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error", *DIRECTORY_CASES, *INIT_CASES,
                  *LIBRARY_CASES):
         candidate = folder / f"{case}.img"
-        shutil.copyfile(image, candidate)
-        root = folder / f"{case}-root.img"
-        extract(candidate, parts[1], root)
         fault = None
         if case == "missing":
+            sparse_copy(image, candidate)
             run("sgdisk", "--delete=2", candidate, stdout=subprocess.DEVNULL)
         else:
+            root = folder / f"{case}-root.img"
+            extract(image, parts[1], root)
             if case == "dirty":
                 with root.open("r+b") as file:
                     file.seek(1024 + 58)
@@ -164,10 +164,9 @@ def boot_mutation_checks(build, image, folder, parts, code, template):
                 with root.open("r+b") as file:
                     file.seek(block * 4096)
                     file.write(b"BAD!")
-            with candidate.open("r+b") as disk, root.open("rb") as source:
-                disk.seek(parts[1]["start"] * 512)
-                shutil.copyfileobj(source, disk)
-        before = hashlib.sha256(candidate.read_bytes()).digest() if case in ("missing", "dirty") else None
+            assemble_image(image, candidate, parts[1], root)
+            root.unlink()
+        before = fingerprint(candidate) if case in ("missing", "dirty") else None
         variables = folder / f"vars-{case}.fd"
         shutil.copyfile(template, variables)
         with UefiGuest(build, candidate, variables, code, 4, case, fault=fault) as guest:
@@ -202,9 +201,8 @@ def boot_mutation_checks(build, image, folder, parts, code, template):
                 require(f"root=PARTUUID={guid}" in guest.command("cat /proc/cmdline"), case)
                 require(guid in guest.command("cat /sys/class/block/sda2/partuuid").lower(), case)
         if before:
-            require(hashlib.sha256(candidate.read_bytes()).digest() == before, f"modified {case} system")
+            require(fingerprint(candidate) == before, f"modified {case} system")
         candidate.unlink()
-        root.unlink()
         print(f"PASS rescue after {case}", flush=True)
 
 
@@ -215,7 +213,7 @@ def flush_failure(build, image, folder, parts, code, template):
     shutil.copyfile(template, variables)
     # The first flush follows mounting rw. Refuse the switch and retain rescue.
     candidate = folder / "flush-error.img"
-    shutil.copyfile(image, candidate)
+    sparse_copy(image, candidate)
     with UefiGuest(build, candidate, variables, code, 4, "flush-error", fault=fault) as guest:
         check_root_failure(guest, parts[1]["partuuid"], "Input/output error")
         check_rescue_shell(guest)
@@ -224,7 +222,7 @@ def flush_failure(build, image, folder, parts, code, template):
 
 def shutdown_failure(build, image, folder, parts, code, template):
     candidate = folder / "shutdown-error.img"
-    shutil.copyfile(image, candidate)
+    sparse_copy(image, candidate)
     variables = folder / "vars-shutdown.fd"
     shutil.copyfile(template, variables)
     gap = (parts[-1]["end"] + 1) * 512
