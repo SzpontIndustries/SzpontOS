@@ -11,6 +11,7 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "homecheck line %d: %s (errno=%d)\n", __LINE__, #expr, errno); return 1; } } while (0)
 #define HOME "/home/szpont"
+#define PERSIST HOME "/persist.txt"
 #define CONFIG HOME "/.config/szpontos"
 #define DOC HOME "/Documents/desktop-check.txt"
 #define PROFILE CONFIG "/appearance.conf"
@@ -43,10 +44,27 @@ static int verify(int fd, const char *data, mode_t mode, int links) {
 }
 
 int main(int argc, char **argv) {
-    CHECK(argc == 2 && (!strcmp(argv[1], "save") || !strcmp(argv[1], "verify")));
+    CHECK(argc == 2);
+    CHECK(!setgid(1000) && !setuid(1000));
+    CHECK(getuid() == 1000 && geteuid() == 1000 && getgid() == 1000 && getegid() == 1000);
     struct statfs fs;
     CHECK(!statfs(HOME, &fs) && fs.f_type == 0xef53 && !(fs.f_flags & ST_RDONLY));
-    CHECK(!setgid(1000) && !setuid(1000) && !chdir(HOME));
+    CHECK(!chdir(HOME));
+    if (!strcmp(argv[1], "create") || !strcmp(argv[1], "update")) {
+        const char *data = "persistent-home\n";
+        if (!strcmp(argv[1], "update")) {
+            CHECK(!verify(open(PERSIST, O_RDONLY), data, 0600, 1));
+            data = "persistent-home-updated\n";
+        } else {
+            struct stat st;
+            CHECK(lstat(PERSIST, &st) == -1 && errno == ENOENT);
+        }
+        CHECK(!save(HOME, PERSIST, data, 0600));
+        CHECK(!verify(open(PERSIST, O_RDONLY), data, 0600, 1));
+        puts("HOMECHECK_PASS uid=1000 gid=1000");
+        return 0;
+    }
+    CHECK(!strcmp(argv[1], "save") || !strcmp(argv[1], "verify"));
     if (!strcmp(argv[1], "save")) {
         CHECK(!mkdir(CONFIG, 0700) || errno == EEXIST);
         CHECK(!save(HOME "/Documents", DOC, "draft", 0640));

@@ -372,17 +372,26 @@ def boot_check(build, image, folder, parts, code, template):
                 guest.command("echo persistent-usr > /usr/persist.txt")
                 guest.command("cat /bin/uname > /usr/bin/persistent-uname")
                 guest.command("chmod 755 /usr/bin/persistent-uname")
-                guest.command("echo persistent-home > /home/szpont/persist.txt")
                 guest.command("chmod 640 /etc/persist.txt")
-                guest.command("chmod 600 /home/szpont/persist.txt")
-                guest.command("chown 1000:1000 /home/szpont/persist.txt")
             else:
-                for path, content in (("etc", "persistent-etc"), ("usr", "persistent-usr"),
-                                      ("home/szpont", "persistent-home")):
+                for path, content in (("etc", "persistent-etc"), ("usr", "persistent-usr")):
                     require(content in guest.command(f"cat /{path}/persist.txt").splitlines(), path)
                 require("SzpontOS" in guest.command("/usr/bin/persistent-uname -s").splitlines(), "installed program did not persist")
-                if separate_home:
+            home_data = b"persistent-home\n"
+            if separate_home:
+                if phase == "first":
+                    guest.command("echo persistent-home > /home/szpont/persist.txt")
+                    guest.command("chmod 600 /home/szpont/persist.txt")
+                    guest.command("chown 1000:1000 /home/szpont/persist.txt")
+                else:
+                    require("persistent-home" in guest.command("cat /home/szpont/persist.txt").splitlines(), "home/szpont")
                     require("ROOT_FREEZE_PASS" in guest.command("blockcheck freeze"), "root readonly transition")
+            else:
+                action = "create" if phase == "first" else "update"
+                output = guest.command(f"homecheck {action}")
+                require("HOMECHECK_PASS uid=1000 gid=1000" in output.splitlines(), output)
+                if phase == "second":
+                    home_data = b"persistent-home-updated\n"
             guest.poweroff()
         print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)
         for part in parts[1:]:
@@ -401,7 +410,7 @@ def boot_check(build, image, folder, parts, code, template):
             if not separate_home or part["number"] == 3:
                 home = "/szpont/persist.txt" if separate_home else "/home/szpont/persist.txt"
                 require(inode(extracted, home)[2:5] == (0o600, 1000, 1000), "persistent home metadata")
-                paths.append((home, b"persistent-home\n"))
+                paths.append((home, home_data))
             for path, content in paths:
                 data = run("debugfs", "-R", f"cat {path}", extracted, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
                 require(data == content, f"persistent bytes: {path}")
