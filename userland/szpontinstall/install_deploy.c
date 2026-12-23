@@ -3,7 +3,7 @@
 #endif
 #include "install_deploy.h"
 #include "install_ext2.h"
-#include "../install_commit.h"
+#include "../install_identity.h"
 #include "install_crc32.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +23,7 @@
 #define LIVE_ROOT ""
 #endif
 #define MANIFEST "/etc/szpontinstall.manifest"
-#define FSTAB "etc/fstab"
+#define FSTAB INSTALL_FSTAB_PATH
 
 /* Little-endian USTAR metadata from scripts/make_initramfs.py. */
 typedef struct {
@@ -269,12 +269,14 @@ static int populate(const install_manifest_t *m, const char *source, const char 
 
 typedef struct {
     entry_t entry;
+    char partuuid[37];
     char text[80];
 } fstab_t;
 
 static bool make_fstab(fstab_t *table, const install_root_t *root) {
     if (!root || !memcmp(root->ext2_uuid, (uint8_t[16]){0}, 16) || !canonical_partuuid(root->partuuid)) return false;
-    int n = snprintf(table->text, sizeof(table->text), "PARTUUID=%s / ext2 rw 0 1\n", root->partuuid);
+    memcpy(table->partuuid, root->partuuid, sizeof(table->partuuid));
+    int n = snprintf(table->text, sizeof(table->text), INSTALL_FSTAB_FORMAT, table->partuuid);
     if (n <= 0 || (size_t)n >= sizeof(table->text)) return false;
     table->entry = (entry_t){.path = FSTAB, .kind = 'f', .mode = 0644, .size = n,
                              .crc = install_crc32(0, table->text, n)};
@@ -296,6 +298,7 @@ static int write_generated(const entry_t *e, const char *path, const char *text)
 static int deploy_fstab(const fstab_t *table, const char *path, bool verify) {
     if (!verify) return write_generated(&table->entry, path, table->text);
     if (check_entry(&table->entry, path, true)) return -1;
+    if (!valid_install_fstab(path, table->partuuid)) return fail("invalid fstab root entry", path);
     return stream(&table->entry, path, NULL);
 }
 

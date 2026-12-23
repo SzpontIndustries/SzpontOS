@@ -9,10 +9,15 @@
 #include <stdio.h>
 #include <unistd.h>
 
-static int short_write, target_opens;
+static int short_write, target_opens, interrupt_read;
 static ino_t unreadable;
 
 static ssize_t test_read(int fd, void *data, size_t size) {
+    if (interrupt_read) {
+        interrupt_read = 0;
+        errno = EINTR;
+        return -1;
+    }
     struct stat st;
     if (unreadable && !fstat(fd, &st) && st.st_ino == unreadable && lseek(fd, 0, SEEK_CUR) > 0) {
         unreadable = 0;
@@ -234,6 +239,40 @@ static void capacity_tests(void) {
     free(m);
 }
 
+static void fstab_tests(const fstab_t *table) {
+    const char *path = "test-fstab", *uuid = table->partuuid;
+    assert(!valid_install_fstab(path, uuid));
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    struct stat st;
+    assert(fd >= 0 && !fstat(fd, &st));
+    assert(dprintf(fd, "  # %s\n/dev/data /home ext2 defaults 0 2\n", table->text) > 0);
+    assert(!valid_install_fstab(path, uuid));
+    assert(dprintf(fd, "\tPARTUUID=%s\t/  ext2 ro 0 1 # system\nproc /proc proc defaults\n", uuid) > 0);
+    interrupt_read = 1;
+    assert(valid_install_fstab(path, uuid) && !interrupt_read);
+    unreadable = st.st_ino;
+    assert(!valid_install_fstab(path, uuid) && !unreadable);
+    assert(!symlink(path, "linked-fstab") && !valid_install_fstab("linked-fstab", uuid));
+    assert(dprintf(fd, "%s", table->text) > 0 && !valid_install_fstab(path, uuid));
+
+    assert(!ftruncate(fd, 0) && !lseek(fd, 0, SEEK_SET));
+    assert(dprintf(fd, "PARTUUID=%s / ext4 rw 0 1\n", uuid) > 0 && !valid_install_fstab(path, uuid));
+    assert(!ftruncate(fd, 0) && !lseek(fd, 0, SEEK_SET));
+    assert(dprintf(fd, "%s", table->text) > 0);
+    assert(!valid_install_fstab(path, "11234567-89ab-4cde-8012-3456789abcde"));
+    assert(!ftruncate(fd, table->entry.size - 1) && !valid_install_fstab(path, uuid));
+
+    char data[INSTALL_FSTAB_LIMIT + 1];
+    memset(data, 'x', sizeof(data));
+    memcpy(data, table->text, table->entry.size);
+    data[table->entry.size] = '#';
+    data[INSTALL_FSTAB_LIMIT - 1] = '\n';
+    assert(pwrite(fd, data, INSTALL_FSTAB_LIMIT, 0) == INSTALL_FSTAB_LIMIT && valid_install_fstab(path, uuid));
+    assert(pwrite(fd, "\0", 1, INSTALL_FSTAB_LIMIT - 2) == 1 && !valid_install_fstab(path, uuid));
+    assert(pwrite(fd, "xx\n", 3, INSTALL_FSTAB_LIMIT - 2) == 3 && !valid_install_fstab(path, uuid));
+    assert(!close(fd));
+}
+
 static void metadata_tests(install_manifest_t *m) {
     assert(!lookup(m, m->count, FSTAB));
     unsigned i = lookup(m, m->count, "etc/rc") - m->entries;
@@ -254,6 +293,8 @@ static void metadata_tests(install_manifest_t *m) {
     table.entry.gid = getgid();
     const char *path = "target/" FSTAB;
     assert(!deploy_fstab(&table, path, false) && !deploy_fstab(&table, path, true));
+    assert(valid_install_fstab(path, root.partuuid));
+    fstab_tests(&table);
     assert(deploy_fstab(&table, path, false) < 0);
     assert(!chmod(path, 0600) && deploy_fstab(&table, path, true) < 0);
     int fd = open(path, O_WRONLY);

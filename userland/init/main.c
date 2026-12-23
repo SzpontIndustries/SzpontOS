@@ -29,7 +29,7 @@
 #include <sys/ioctl.h>
 #include <mntent.h>
 #include <dirent.h>
-#include "../install_commit.h"
+#include "../install_identity.h"
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 
@@ -107,6 +107,12 @@ static void boot_system_root(void) {
     }
     if (require_commit && !valid_install_commit("/newroot/" INSTALL_COMMIT_PATH, source + 9)) {
         fprintf(stderr, "[BOOT] Missing or invalid /" INSTALL_COMMIT_PATH " for %s; using rescue\n", source);
+        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
+        return;
+    }
+    if (require_commit && (!is_boot_directory("/newroot/etc") ||
+                           !valid_install_fstab("/newroot/" INSTALL_FSTAB_PATH, source + 9))) {
+        fprintf(stderr, "[BOOT] Missing or invalid /" INSTALL_FSTAB_PATH " for %s; using rescue\n", source);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }

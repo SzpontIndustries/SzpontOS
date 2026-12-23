@@ -326,7 +326,9 @@ Po weryfikacji źródeł i ponownym sprawdzeniu zarezerwowanego dysku `--deploy`
 
 Instalator i PID 1 akceptują wyłącznie zwykły plik (bez dowiązania symbolicznego) z UID 0, GID 0 i trybem dokładnie `0644`, bez bitów setuid, setgid i sticky. Znacznik ma dokładnie 62 bajty (`INSTALL_COMMIT_SIZE`): dwie linie zakończone LF, `SZPONTINSTALL 1` oraz `PARTUUID=<identyfikator partycji root>` (niezerowy UUID w formacie `8-4-4-4-12`, małe litery). Ścieżka jest zastrzeżona i nie należy do manifestu. `--prepare-disk` i `--deploy` nie tworzą znacznika.
 
-Normalny wpis Limine przekazuje `szpontinstall.require_commit`. Jeśli znacznika brakuje, odczyt metadanych lub treści się nie powiedzie albo metadane, format lub PARTUUID są nieprawidłowe, PID 1 próbuje odmontować partycję i pozostaje w rescue. Jawny tryb `rescue` i rozruch bez tego parametru, w tym z obrazów tworzonych przez `scripts/make_system_disk.py`, pomijają kontrolę znacznika.
+Normalny wpis Limine przekazuje `szpontinstall.require_commit`. PID 1 sprawdza najpierw metadane, format i PARTUUID znacznika, a następnie `/etc/fstab`, jeszcze przed przeniesieniem montowań. W razie braku pliku, błędu odczytu lub niezgodności PID 1 wskazuje odrzucony plik, próbuje odmontować `/newroot` i pozostaje w rescue. Jawny tryb `rescue` i rozruch bez tego parametru, w tym z obrazów tworzonych przez `scripts/make_system_disk.py`, pomijają obie kontrole.
+
+Instalator i PID 1 wymagają dokładnie jednego wpisu `/` ze źródłem `PARTUUID=<identyfikator partycji root>` i typem `ext2`. `/etc/fstab` musi być plikiem zwykłym (bez dowiązania symbolicznego), mieć najwyżej 4096 bajtów i kończyć się znakiem nowej linii. Można dodawać komentarze `#`, puste wiersze i wpisy innych punktów montowania. Podczas instalacji dodatkowo sprawdzane są metadane, rozmiar i CRC wygenerowanego pliku.
 
 `make check-installer-uefi` (profil narzędzi `uefi`) wykonuje tę instalację z ISO CLI na tymczasowym obrazie sparse, sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Drugi start zmienia dysk z `sda` na `sdb` i sprawdza trwałość danych. Logi konsoli i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
