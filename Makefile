@@ -131,6 +131,10 @@ check-partitions: iso-cli
 check-installer-docs:
 	@python3 scripts/test_installer_docs.py
 
+.PHONY: check-installer-incremental
+check-installer-incremental:
+	@python3 scripts/test_installer_incremental.py
+
 .PHONY: check-installer-desktop-payload
 check-installer-desktop-payload: $(BUILD_DIR)/initramfs.tar
 	@python3 scripts/test_installer_desktop_payload.py "$<"

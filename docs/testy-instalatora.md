@@ -5,6 +5,24 @@ sprawdza instalację wykonaną przez gościa z ISO na tymczasowym dysku i rozruc
 Ręczną instalację opisuje [instrukcja instalatora](instalacja.md). W przykładach
 poleceń gościa `/dev/sdX` oznacza dysk testowy, zwykle `/dev/sda`.
 
+## Przyrostowa kompilacja instalatora
+
+`make check-installer-incremental` wymaga Pythona 3, GNU Make i kompilatora `cc`
+z preprocesorem C i C++. Test uruchamia `userland/szpontinstall/Makefile` na
+osobnych kopiach w katalogach tymczasowych. Preprocesor tworzy rzeczywiste pliki
+zależności `.d`, a linkowanie jest symulowane. Test sprawdza decyzje Make o
+przebudowie, nie poprawność kodu wynikowego. Nie wymaga gotowego `build/` ani QEMU.
+
+Każdy wiersz `PASS` oznacza zgodność zestawu przebudowanych plików w danym profilu.
+`no changes` wymaga braku kompilacji i linkowania. Zmiana czasu `install_gpt.h`
+ma odświeżyć wszystkich konsumentów, także `blockcheck`. Podgląd
+(`szpontinstall-preview`) jest obecnie modułem `install_preview.o` w
+`libszpontinstall.so` w obu profilach. Zmiana biblioteki wymaga ponownego linkowania
+programów. Zmiana źródła GUI ma przebudować tylko jego obiekt i `szpontinstall-gui`.
+Profil `cli` buduje `szpontinstall` i `blockcheck` bez źródeł i bibliotek GUI.
+Przy `FAIL` sprawdź profil i nazwę zmienionego pliku: `missing` wskazuje brakujące
+przebudowy, a `unexpected` zbędne. Błąd samego Make wypisuje dziennik polecenia.
+
 ## Powrót do wyboru dysku w GUI
 
 `make check-partitions-host` sprawdza sygnał `safe_to_reselect` bez analizowania
