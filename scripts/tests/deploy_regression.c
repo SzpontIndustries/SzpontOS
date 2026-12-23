@@ -32,7 +32,8 @@ static int no_space(struct statfs *stats) {
     return 0;
 }
 
-#define TARGET "mounted"
+#define TARGET "mountdir"
+_Static_assert(sizeof(TARGET "/") == sizeof("/install/"), "production path budget");
 #define MARKER TARGET "/etc/szpontinstall.commit"
 enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT };
 static enum fault fault;
@@ -343,6 +344,12 @@ int main(int argc, char **argv) {
     source_failures();
     install_manifest_t *m = install_manifest_load();
     assert(m && !lookup(m, m->count, "tmp/session"));
+    assert(!lookup(m, m->count, INSTALL_COMMIT_PATH));
+    const char *dirs[] = {"dev", "proc", "sys", "tmp", "run", "rescue", "mnt", "var/run"};
+    for (unsigned i = 0; i < sizeof(dirs) / sizeof(*dirs); i++) {
+        const entry_t *dir = lookup(m, m->count, dirs[i]);
+        assert(dir && dir->kind == 'd');
+    }
     entry_t first = m->entries[0];
     strcpy(m->entries[0].path, "..");
     assert(!valid_entry(m, 0));

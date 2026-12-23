@@ -66,16 +66,62 @@ def installer_payload(root, kernel, efi):
     return assets
 
 
+RUNTIME_DIRS = (b'dev', b'proc', b'sys', b'tmp', b'run', b'rescue', b'mnt', b'var/run')
+RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS)
+GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit')
+
+
+def validate_deployment(members):
+    """Check sorted SZDEP001 entries before opening any source file."""
+    entries = {}
+    previous = b''
+    for item in members:
+        path = os.fsencode(item.name)
+        if (path <= previous or b'\0' in path or len(b'/install/' + path) >= 256 or
+                any(part in (b'', b'.', b'..') or len(part) >= 128 for part in path.split(b'/'))):
+            raise ValueError(f'invalid or duplicate install path: {item.name!r}')
+        parent = path.rpartition(b'/')[0]
+        if parent and (parent not in entries or not entries[parent].isdir()):
+            raise ValueError(f'missing or invalid install parent: {item.name}')
+        if path in GENERATED_FILES or path.startswith(RUNTIME_PREFIXES):
+            raise ValueError(f'reserved install path: {item.name}')
+        if item.issym() or item.islnk():
+            link = os.fsencode(item.linkname)
+            if not link or b'\0' in link or len(link) >= 104:
+                raise ValueError(f'invalid install link: {item.name}')
+        elif not (item.isdir() or item.isfile()):
+            raise ValueError(f'unsupported install entry: {item.name}')
+        if not 0 <= item.size <= (0xffffffff if item.isfile() else 0):
+            raise ValueError(f'invalid install size: {item.name}')
+        entries[path] = item
+        previous = path
+    if len(entries) > 32768:
+        raise ValueError('too many install entries')
+    for path in RUNTIME_DIRS:
+        if path not in entries or not entries[path].isdir():
+            raise ValueError(f'missing or invalid install directory: {os.fsdecode(path)}')
+    for path in (b'bin/init', b'bin/sh', b'lib/libc.so', b'lib/libm.so', b'etc/rc', b'etc/ttys'):
+        item = entries.get(path)
+        if (not item or item.isdir() or
+                (path in (b'bin/init', b'bin/sh') and not (item.isfile() and item.size and item.mode & 0o111)) or
+                (path in (b'lib/libc.so', b'lib/libm.so') and item.isfile() and not item.size)):
+            raise ValueError(f'missing or invalid required install entry: {os.fsdecode(path)}')
+
+
 def deployment_manifest(source_dir, members):
     """SZDEP001: little-endian count, CRC32, then sorted install_deploy records."""
     record = struct.Struct('<IIHHHc256s104sx')
     records = bytearray()
-    runtime = ('dev', 'proc', 'sys', 'tmp', 'mnt', 'run', 'var/run')
-    for item in sorted(members, key=lambda m: os.fsencode(m.name)):
-        if item.name == 'etc/szpontinstall.commit' or (item.name == 'etc/fstab' and item.isfile()):
-            continue  # Generated only on the target, bound to its GPT identity.
-        if any(item.name.startswith(d + '/') for d in runtime):
+    # Leave live state and stale disk identities out of the target tree.
+    selected = []
+    for item in members:
+        path = os.fsencode(item.name)
+        if path.startswith(RUNTIME_PREFIXES) or (path in GENERATED_FILES and item.isfile()):
             continue
+        selected.append(item)
+    selected.sort(key=lambda item: os.fsencode(item.name))
+    validate_deployment(selected)
+    for item in selected:
         path = os.fsencode(item.name)
         link = b''
         crc = 0
@@ -84,15 +130,11 @@ def deployment_manifest(source_dir, members):
         elif item.issym() or item.islnk():  # initramfs exposes both as links
             kind = b'l'
             link = os.fsencode(item.linkname)
-        elif item.isfile():
+        else:
             kind = b'f'
             with open(os.path.join(source_dir, item.name), 'rb') as src:
                 while chunk := src.read(65536):
                     crc = zlib.crc32(chunk, crc)
-        else:
-            raise ValueError(f'unsupported install entry: {item.name}')
-        if len(path) >= 256 or len(link) >= 104:
-            raise ValueError(f'oversized install entry: {item.name}')
         records.extend(record.pack(item.size, crc, item.mode & 0o7777,
                                    item.uid, item.gid, kind, path, link))
     return struct.pack('<8sII', b'SZDEP001', len(records) // record.size, zlib.crc32(records)) + records

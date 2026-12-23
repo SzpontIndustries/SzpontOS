@@ -2,6 +2,7 @@
 """Host-only live installer packaging checks; no ISO or VM required."""
 from contextlib import redirect_stdout
 import io
+import os
 from pathlib import Path
 import shutil
 import struct
@@ -11,9 +12,35 @@ import tempfile
 import unittest
 import zlib
 
-from make_initramfs import ESP_BUDGET, create_initramfs, installer_payload
+from make_initramfs import (ESP_BUDGET, create_initramfs, deployment_manifest,
+                            installer_payload, validate_deployment)
 from make_system_disk import rescue_archive
+from rescue_archive import add_boot_dirs
 import verify_rootfs as layout
+
+
+# Shared with the hosted CLI. Count encoded bytes, not Unicode characters.
+MAX_COMPONENT = 'x' * 125 + 'ą'
+MAX_PATH = MAX_COMPONENT + '/' + 'y' * 118
+MOUNT_DIRS = ('dev', 'proc', 'sys', 'tmp', 'run', 'rescue', 'mnt', 'var/run')
+
+
+def invalid_manifests():
+    """Path to remove and records to add to a valid deployment tree."""
+    for name in MOUNT_DIRS:
+        yield name, []
+        for kind in ('f', 'l'):
+            yield name, [(name, kind)]
+        yield None, [(name + '/session', 'd')]
+    for name in (MAX_PATH + 'z', MAX_COMPONENT + 'z', '', '/abs', '.', '..', 'etc/',
+                 'etc//bad', 'etc/./bad', 'etc/../bad', 'etc', 'absent/child',
+                 'bin/sh/child', 'lib/libpthread.so/child', 'etc/fstab', 'etc/szpontinstall.commit'):
+        yield None, [(name, 'd')]
+    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'etc/rc', 'etc/ttys'):
+        yield name, []
+        yield name, [(name, 'd')]
+    yield 'bin/init', [('bin/init', 'l')]
+    yield 'bin/sh', [('bin/sh', 'f')]
 
 
 class InstallerPayload(unittest.TestCase):
@@ -99,6 +126,30 @@ class InstallerPayload(unittest.TestCase):
                     self.assertIn(b'/bin/sh', rescue.extractfile('etc/ttys').read())
                     self.assertIn(b'x11_enable="NO"', rescue.extractfile('etc/rc.conf').read())
                     self.assertNotIn('usr/bin/szpontinstall', rescue.getnames())
+
+    def test_deployment_contract(self):
+        (self.root / MAX_PATH).mkdir(parents=True)
+        (self.root / 'lib/libpthread.so').unlink(missing_ok=True)
+        (self.root / 'lib/libpthread.so').symlink_to('libc.so')
+        with tarfile.open(fileobj=io.BytesIO(), mode='w') as archive:
+            for path in self.root.iterdir():
+                archive.add(path, arcname=path.name)
+            add_boot_dirs(archive)
+            members = [m for m in archive.getmembers() if m.name != 'etc/fstab']
+        data = deployment_manifest(self.root, members)
+        paths = [row[0].rstrip(b'\0') for row in self.records(data, b'SZDEP001', '<15x256s105x')]
+        self.assertIn(os.fsencode(MAX_PATH), paths)
+        for remove, additions in invalid_manifests():
+            with self.subTest(remove=remove, additions=additions):
+                changed = [m for m in members if m.name != remove]
+                for name, kind in additions:
+                    item = tarfile.TarInfo(name)
+                    item.type = {'d': tarfile.DIRTYPE, 'l': tarfile.SYMTYPE, 'f': tarfile.REGTYPE}[kind]
+                    if kind == 'l':
+                        item.linkname = 'tmp'
+                    changed.append(item)
+                with self.assertRaises(ValueError):
+                    validate_deployment(sorted(changed, key=lambda m: os.fsencode(m.name)))
 
     def test_invalid_inputs(self):
         (self.root / 'szpontinstall').mkdir()

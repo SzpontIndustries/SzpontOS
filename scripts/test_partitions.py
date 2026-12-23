@@ -180,9 +180,10 @@ def boot_source_host(work, binary):
 
 def deployment_host(folder, root, cc, cli):
     from make_initramfs import deployment_manifest
+    from test_installer_payload import MAX_PATH, MOUNT_DIRS, invalid_manifests
     work = folder / 'deploy-host'
     live = work / 'live'
-    for name in ('dev', 'proc', 'sys', 'tmp', 'mnt', 'var/run', 'bin', 'etc', 'lib'):
+    for name in (*MOUNT_DIRS, 'bin', 'etc', 'lib', MAX_PATH):
         (live / name).mkdir(parents=True, exist_ok=True)
     for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'etc/rc', 'etc/ttys', 'tmp/session'):
         (live / name).write_bytes(bytes(range(256)) * 131)
@@ -198,11 +199,6 @@ def deployment_host(folder, root, cc, cli):
         original = deployment_manifest(live, members)
         require(b'etc/szpontinstall.commit' not in original, 'live commit included in manifest')
         manifest.write_bytes(original)
-        # Generate a valid, sorted record with the same contents under an adjacent name.
-        (live / 'etc/szpontinstall.commiu').write_text('stale\n')
-        archive.add(live / 'etc/szpontinstall.commiu', arcname='etc/szpontinstall.commiu')
-        forged = deployment_manifest(live, archive.getmembers()).replace(b'etc/szpontinstall.commiu', b'etc/szpontinstall.commit')
-        (live / 'etc/szpontinstall.commiu').unlink()
     binary = work / 'deploy-regression'
     sources = [root / f'userland/szpontinstall/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
     subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', cli, *sources,
@@ -224,10 +220,19 @@ def deployment_host(folder, root, cc, cli):
     result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
     require(result.returncode == 1 and 'fresh disk' in result.stderr, result.stderr)
     shutil.rmtree(child)
-    manifest.write_bytes(forged[:12] + struct.pack('<I', zlib.crc32(forged[16:])) + forged[16:])
-    result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
-    require(result.returncode == 1 and 'invalid manifest entry' in result.stderr and 'was not modified' in result.stderr,
-            result.stderr)
+    # Bypass generator checks while preserving ordering, record layout and CRC.
+    record = struct.Struct('<IIHHHc256s104sx')
+    rows = list(record.iter_unpack(original[16:]))
+    require(any(row[6].rstrip(b'\0') == os.fsencode(MAX_PATH) for row in rows), 'missing boundary path')
+    for remove, additions in invalid_manifests():
+        changed = [row for row in rows if os.fsdecode(row[6].rstrip(b'\0')) != remove]
+        for name, kind in additions:
+            changed.append((0, 0, 0o755, 0, 0, kind.encode(), os.fsencode(name), b'tmp' if kind == 'l' else b''))
+        body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
+        manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
+        result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
+        require(result.returncode == 1 and 'manifest entry' in result.stderr and 'was not modified' in result.stderr,
+                f'{remove}, {additions}: {result.stderr}')
     manifest.write_bytes(original)
     for path in (live / 'bin/sh', live / 'szpontinstall/BOOTX64.EFI'):
         data = path.read_bytes()

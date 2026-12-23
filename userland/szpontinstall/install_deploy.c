@@ -73,6 +73,8 @@ static const entry_t *lookup(const install_manifest_t *m, unsigned end, const ch
     return NULL;
 }
 
+static const char *const runtime[] = {"dev", "proc", "sys", "tmp", "run", "rescue", "mnt", "var/run"};
+
 /* Strict ordering and an earlier directory record for every parent ensure
  * no destination ever traverses a manifest link. Never reuse existing nodes. */
 static bool valid_entry(const install_manifest_t *m, unsigned i) {
@@ -83,7 +85,6 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;
     if (!strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH)) return false;
     if ((e->kind == 'l') != !!e->link[0] || (e->kind != 'f' && (e->size || e->crc))) return false;
-    const char *runtime[] = {"dev", "proc", "sys", "tmp", "mnt", "run", "var/run"};
     for (unsigned j = 0; j < sizeof(runtime) / sizeof(*runtime); j++) {
         size_t n = strlen(runtime[j]);
         if (!strncmp(e->path, runtime[j], n) && (e->path[n] == '/' || (!e->path[n] && e->kind != 'd')))
@@ -121,22 +122,32 @@ static int stream(const entry_t *e, const char *path, const char *output);
 
 static int validate(install_manifest_t *m, const char *source) {
     for (unsigned i = 0; i < m->count; i++) {
-        entry_t *e = &m->entries[i];
         if (!valid_entry(m, i)) {
             fprintf(stderr, "szpontinstall: invalid manifest entry %u\n", i + 1);
             return -1;
         }
+    }
+    for (unsigned i = 0; i < sizeof(runtime) / sizeof(*runtime); i++) {
+        const entry_t *e = lookup(m, m->count, runtime[i]);
+        if (!e || e->kind != 'd') return fail("missing or invalid required manifest entry", runtime[i]);
+    }
+    static const struct { const char *path; bool executable, nonempty; } required[] = {
+        {"bin/init", true, true}, {"bin/sh", true, true},
+        {"lib/libc.so", false, true}, {"lib/libm.so", false, true},
+        {"etc/rc", false, false}, {"etc/ttys", false, false},
+    };
+    for (unsigned i = 0; i < sizeof(required) / sizeof(*required); i++) {
+        const entry_t *e = lookup(m, m->count, required[i].path);
+        if (!e || e->kind == 'd' || (required[i].nonempty && e->kind == 'f' && !e->size) ||
+            (required[i].executable && (e->kind != 'f' || !(e->mode & 0111))))
+            return fail("missing or invalid required manifest entry", required[i].path);
+    }
+    for (unsigned i = 0; i < m->count; i++) {
+        const entry_t *e = &m->entries[i];
         char path[256];
         if (snprintf(path, sizeof(path), "%s/%s", source, e->path) >= 256) return fail("path too long", e->path);
         if (check_entry(e, path, false) || (e->kind == 'f' && stream(e, path, NULL))) return -1;
         if (__builtin_add_overflow(m->bytes, e->size, &m->bytes)) return fail("size overflow", path);
-    }
-    const char *required[] = {"bin/init", "bin/sh", "lib/libc.so", "lib/libm.so", "etc/rc", "etc/ttys",
-                              "dev", "proc", "sys", "mnt", "tmp", "var/run"};
-    for (unsigned i = 0; i < sizeof(required) / sizeof(*required); i++) {
-        const entry_t *e = lookup(m, m->count, required[i]);
-        if (!e || (i < 6 && e->kind == 'd') || (i < 2 && (e->kind != 'f' || !(e->mode & 0111) || !e->size)))
-            return fail("missing or invalid required manifest entry", required[i]);
     }
     return 0;
 }
