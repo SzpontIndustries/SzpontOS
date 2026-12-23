@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Host-only M3 stage timing and artifact attribution."""
 from contextlib import redirect_stdout
+import hashlib
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -18,6 +20,9 @@ class M3Reporting(unittest.TestCase):
         self.test_iso = root / 'interruption' / 'boot.iso'
         for medium in (self.iso, self.test_iso):
             medium.parent.mkdir()
+            medium.write_bytes(medium.parent.name.encode())
+        self.report = self.iso.parent / 'm3-report.json'
+        self.enterContext(patch.object(installer, 'run')).return_value.stdout = 'abc123\n'
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.now = 100.0
         self.enterContext(patch.object(installer.time, 'monotonic', lambda: self.now))
@@ -26,6 +31,9 @@ class M3Reporting(unittest.TestCase):
             verify_content=DEFAULT, rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
             boot_check=DEFAULT, failures=DEFAULT, interruption=DEFAULT))
         self.steps['m3_preflight'].return_value = ('code', 'template')
+
+    def snapshot(self):
+        return json.loads(self.report.read_text())
 
     def failure(self, stage):
         with self.assertRaisesRegex(SystemExit, f'^FAIL M3 {stage}: stopped') as error:
@@ -50,7 +58,10 @@ class M3Reporting(unittest.TestCase):
             path.write_text('old')
             os.utime(path, (1, 1))
 
+        snapshots = []
+
         def inspect(*args):
+            snapshots.append(self.snapshot())
             for path in paths:
                 path.write_text('new')
             (build / 'installer-other.img').touch()
@@ -59,6 +70,19 @@ class M3Reporting(unittest.TestCase):
         self.steps['preflight'].side_effect = self.preflight
         self.steps['inspect'].side_effect = inspect
         self.assertCountEqual(self.failure('inspect'), map(str, paths))
+        running, = snapshots
+        self.assertEqual((running['status'], running['current_stage']), ('RUNNING', 'inspect'))
+        self.assertEqual(running['stages'][-1]['status'], 'RUNNING')
+        self.assertIsNone(running['stages'][-1]['duration_s'])
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage'], report['error']),
+                         ('FAIL', 'inspect', 'stopped'))
+        self.assertEqual(report['duration_s'], 1.75)
+        first, failed = report['stages']
+        self.assertEqual(first, running['stages'][0])
+        self.assertEqual(first['artifacts'], [str(build / 'installer-first.log')])
+        self.assertEqual((failed['status'], failed['duration_s'], failed['error']), ('FAIL', 0.5, 'stopped'))
+        self.assertCountEqual(failed['artifacts'], map(str, paths))
         self.assertEqual(self.output.getvalue().splitlines(), [
             'RUN M3 preflight-install', 'DONE M3 preflight-install: 1.250s', 'RUN M3 inspect'])
 
@@ -90,6 +114,42 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if i == 0 else 0:.3f}s'
                                          for i, name in enumerate(stages)])
         self.assertEqual(lines[-1], f"PASS M3: {', '.join(stages)} (total: 1.250s)")
+        report = self.snapshot()
+        self.assertEqual((report['version'], report['revision'], report['status']), (1, 'abc123', 'PASS'))
+        self.assertIsNone(report['current_stage'])
+        self.assertIsNone(report['error'])
+        self.assertEqual(report['duration_s'], 1.25)
+        for role, path in [('cli', self.iso), ('interruption', self.test_iso)]:
+            self.assertEqual(report['isos'][role], {'path': str(path),
+                                                    'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+        self.assertEqual([s['name'] for s in report['stages']], stages)
+        self.assertTrue(all(s['status'] == 'PASS' for s in report['stages']))
+        self.assertTrue(all(not s['artifacts'] for s in report['stages'][1:]))
+
+    def test_blocked_replaces_previous_run(self):
+        installer.qualify_m3(self.iso, self.test_iso)
+        snapshots = []
+
+        def blocked(*args):
+            snapshots.append(self.snapshot())
+            raise SystemExit('BLOCKED M3 preflight: missing OVMF')
+
+        self.steps['m3_preflight'].side_effect = blocked
+        with self.assertRaisesRegex(SystemExit, 'missing OVMF'):
+            installer.qualify_m3(self.iso, self.test_iso)
+        self.assertEqual(snapshots[0]['stages'], [])
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage']), ('BLOCKED', 'preflight'))
+        self.assertIn('missing OVMF', report['error'])
+        self.assertEqual(report['stages'], [])
+        self.assertIsNone(report['isos']['cli']['sha256'])
+
+    def test_failed_replace_preserves_snapshot(self):
+        installer.write_m3_report(self.report, {'status': 'RUNNING'})
+        with patch.object(os, 'replace', side_effect=OSError('write failed')), self.assertRaises(OSError):
+            installer.write_m3_report(self.report, {'status': 'PASS'})
+        self.assertEqual(self.snapshot(), {'status': 'RUNNING'})
+        self.assertFalse(list(self.iso.parent.glob('.m3-report-*')))
 
 
 if __name__ == '__main__':

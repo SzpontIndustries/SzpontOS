@@ -4,6 +4,8 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -741,10 +743,49 @@ def m3_preflight(iso, test_iso):
         raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
 
 
+def write_m3_report(path, report):
+    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                      prefix=".m3-report-", delete=False)
+    try:
+        with tmp:
+            json.dump(report, tmp, indent=2)
+            tmp.write("\n")
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 def qualify_m3(iso, test_iso):
     run_start = time.monotonic()
-    firmware = m3_preflight(iso, test_iso)
     build = iso.parent
+    build.mkdir(parents=True, exist_ok=True)
+    media = {"cli": iso, "interruption": test_iso}
+    report = {
+        "version": 1, "revision": None, "started_at": time.time(), "stages": [],
+        "isos": {key: {"path": str(path), "sha256": None} for key, path in media.items()},
+    }
+
+    def publish(status, current=None, error=None):
+        report.update(status=status, current_stage=current, error=error,
+                      duration_s=time.monotonic() - run_start)
+        write_m3_report(build / "m3-report.json", report)
+
+    publish("RUNNING", "preflight")
+    try:
+        report["revision"] = run("git", "rev-parse", "HEAD", cwd=Path(__file__).resolve().parent,
+                                 capture_output=True, text=True).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass  # A source archive may lack Git metadata.
+    try:
+        firmware = m3_preflight(iso, test_iso)
+        for key, path in media.items():
+            report["isos"][key]["sha256"] = fingerprint(path).hex()
+    except SystemExit as exc:
+        publish("BLOCKED", "preflight", str(exc))
+        raise
+    except OSError as exc:
+        publish("BLOCKED", "preflight", str(exc))
+        raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
     passed = []
 
     def logs(directory):
@@ -758,20 +799,38 @@ def qualify_m3(iso, test_iso):
 
     @contextmanager
     def stage(name, directory=build):
+        entry = dict(name=name, status="RUNNING", duration_s=None, artifacts=[], error=None)
+        report["stages"].append(entry)
+        publish("RUNNING", name)
         print(f"RUN M3 {name}", flush=True)
-        previous = logs(directory)
         start = time.monotonic()
+        previous = None
+        failure = None
         try:
+            previous = logs(directory)
             yield
-        except Exception as exc:
-            end = time.monotonic()
-            current = logs(directory)
-            paths = sorted((p for p in current if current[p] != previous.get(p)), key=current.get)
-            artifacts = "\n".join(map(str, paths)) or "none"
-            raise SystemExit(f"FAIL M3 {name}: {exc}\nStage: {end - start:.3f}s, total: {end - run_start:.3f}s\n"
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:
+            failure = exc
+        end = time.monotonic()
+        entry["duration_s"] = end - start
+        if previous is not None:
+            try:
+                current = logs(directory)
+                paths = sorted((p for p in current if current[p] != previous.get(p)), key=current.get)
+                entry["artifacts"] = list(map(str, paths))
+            except OSError as exc:
+                failure = failure or exc
+        if failure is not None:
+            reason = str(failure) or type(failure).__name__
+            entry.update(status="FAIL", error=reason)
+            publish("FAIL", name, reason)
+            artifacts = "\n".join(entry["artifacts"]) or "none"
+            raise SystemExit(f"FAIL M3 {name}: {reason}\nStage: {end - start:.3f}s, total: {end - run_start:.3f}s\n"
                              f"Logs:\n{artifacts}\n"
-                             f"Passed: {', '.join(passed) or 'none'}") from exc
-        print(f"DONE M3 {name}: {time.monotonic() - start:.3f}s", flush=True)
+                             f"Passed: {', '.join(passed) or 'none'}") from failure
+        entry["status"] = "PASS"
+        publish("RUNNING")
+        print(f"DONE M3 {name}: {end - start:.3f}s", flush=True)
         passed.append(name)
 
     with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build) as tmp:
@@ -798,7 +857,8 @@ def qualify_m3(iso, test_iso):
     with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
             prefix="installer-interruption-", dir=test_iso.parent) as tmp:
         interruption(test_iso, Path(tmp), *firmware)
-    print(f"PASS M3: {', '.join(passed)} (total: {time.monotonic() - run_start:.3f}s)", flush=True)
+    publish("PASS")
+    print(f"PASS M3: {', '.join(passed)} (total: {report['duration_s']:.3f}s)", flush=True)
 
 
 def main():

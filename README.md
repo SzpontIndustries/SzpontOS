@@ -461,6 +461,12 @@ Na obu dyskach `--inspect` z tego samego ISO ma potwierdzić znacznik i `fstab`.
 
 `RUN M3` rozpoczyna etap, a `DONE M3` podaje czas jego wykonania w sekundach. `PASS M3` potwierdza zaliczenie wszystkich etapów i podaje łączny czas kwalifikacji. `FAIL M3` podaje czas nieudanego etapu i czas od początku kwalifikacji. Sekcja `Logs` wymienia tylko logi konsoli `.log` i parametry QEMU `.json` utworzone lub nadpisane w tym etapie w `build/cli/*installer*` (dla przerwania: `build/cli-interruption/*installer*`) albo `none`, jeśli ich brak.
 
+**Raport `build/cli/m3-report.json` (wersja 1).** Każde wywołanie `--m3` zastępuje poprzedni raport przed kontrolą zależności. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.
+
+- `version`: `1`; `revision`: Git HEAD lub `null`, gdy niedostępny. `isos.cli` i `isos.interruption` zawierają `path` i `sha256` (do obliczenia skrótu po kontroli zależności: `null`).
+- `started_at` to czas startu w sekundach Unix, `duration_s` to czas od startu do ostatniej aktualizacji mierzony zegarem monotonicznym. `status` przyjmuje `RUNNING`, `PASS`, `FAIL` lub `BLOCKED` (blokada w `preflight`). `current_stage` wskazuje etap aktywny lub zakończony błędem, `error` podaje przyczynę; brak wartości oznacza `null`.
+- `stages` zawiera rozpoczęte etapy w kolejności wykonania, każdy z polami `name`, `status`, `duration_s`, `artifacts` (lista ścieżek z `Logs`) i `error`. Po nagłym zatrzymaniu procesu ostatni wpis `RUNNING` z `duration_s: null` wskazuje niedokończony etap. Wyniki wcześniejszych etapów pozostają w raporcie.
+
 Aby powtórzyć etap, wybierz `make check-installer-uefi` (instalacja, inspekcja i trwałość), `make check-installer-commit-rescue`, `make check-installer-fstab-rescue`, `make check-installer-library-rescue`, `make check-installer-duplicate-root-rescue`, `make check-installer-failures` lub `make check-installer-interruption`.
 
 `make check-installer-metadata-rescue` (`--metadata-rescue`, profil `uefi`, GNU `cp` i `dd`) uruchamia etap M3 `metadata-rescue` po jednej instalacji z ISO CLI. W M3 korzysta z istniejącej instalacji. Na każdej z dziesięciu niezależnych kopii sparse `debugfs` zmienia jedno pole i-węzła. Host odczytuje numer, typ, tryb, UID i GID obu i-węzłów oraz treść znacznika i `fstab`, sprawdza Ext2 przez `e2fsck -fn` i porównuje układ GPT z oryginałem. `make check-partitions-host` sprawdza tę samą macierz na małym Ext2 bez QEMU.

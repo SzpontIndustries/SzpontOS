@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host tool deadlines and M3 failure reporting, without launching a VM."""
+import json
 from pathlib import Path
 import signal
 import subprocess
@@ -52,10 +53,15 @@ class DiskTimeouts(unittest.TestCase):
                   patch.object(subprocess, "run", side_effect=expire),
                   self.assertRaisesRegex(SystemExit, r"^BLOCKED M3 preflight: .*5s: cp --sparse=always")):
                 installer.qualify_m3(iso, test_iso)
+            report = json.loads((iso.parent / "m3-report.json").read_text())
+            self.assertEqual(report["status"], "BLOCKED")
+            self.assertIn("5s: cp --sparse=always", report["error"])
 
     def test_stage_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             iso = Path(tmp) / "boot.iso"
+            iso.touch()
+            (iso.parent / "other.iso").touch()
             with (patch.object(installer, "m3_preflight"), patch.object(installer, "preflight"),
                   patch.object(installer, "inspect", side_effect=lambda *args: disk_test.inode(iso, "/etc")),
                   patch.object(subprocess, "run", side_effect=expire),
