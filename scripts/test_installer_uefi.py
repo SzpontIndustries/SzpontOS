@@ -649,6 +649,36 @@ def duplicate_root_rescue(build, image, folder, parts, code, template):
         print(f"PASS UEFI root PARTUUID: {case}", flush=True)
 
 
+def spare_mbr(spare, second_type):
+    # Two adjacent 1 MiB extents; only the type of the second entry varies.
+    sector = bytearray(512)
+    for index, kind in enumerate((0x83, second_type)):
+        struct.pack_into("<4xB3xII", sector, 446 + 16 * index, kind, 2048 * (index + 1), 2048)
+    sector[510:] = b"\x55\xaa"
+    with spare.open("xb") as disk:
+        disk.write(sector)
+        disk.truncate(4 * MIB)
+
+
+def incomplete_inventory_rescue(build, image, folder, parts, code, template):
+    for case, kind, expected in (("primary", 0x83, "mbr"), ("extended", 0x0f, "incomplete")):
+        print(f"RUN UEFI block inventory: {case}", flush=True)
+        with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
+            candidate, spare, variables = (Path(tmp) / name for name in ("disk.img", "spare.img", "vars.fd"))
+            sparse_copy(image, candidate)
+            shutil.copyfile(template, variables)
+            spare_mbr(spare, kind)
+            with UefiGuest(build, candidate, variables, code, 4, f"installer-inventory-{case}", spare=spare) as guest:
+                table = guest.command("cat /sys/class/block/sda/partition_table")
+                require(expected in table.splitlines(), f"expected {expected} on sda: {table}")
+                if case == "primary":
+                    check_disk_boot(guest, parts[1]["partuuid"], "/dev/sdb2")
+                else:
+                    check_rescue(guest, "[BOOT] Incomplete block inventory at /dev/sda: cannot establish "
+                                 "partition identity: incomplete partition scan; using rescue")
+        print(f"PASS UEFI block inventory: {case}", flush=True)
+
+
 def esp_fault_lba():
     # install_fat32_geometry: two FATs, 32 reserved sectors, 4-byte entries.
     start, end = INSTALL_RANGES[0]
@@ -909,6 +939,8 @@ def qualify_m3(iso, test_iso):
                 rescue_variants(iso, image, folder, parts, *firmware, name=name)
         with stage("duplicate-root-rescue"):
             duplicate_root_rescue(build, image, folder, parts, *firmware)
+        with stage("incomplete-inventory-rescue"):
+            incomplete_inventory_rescue(build, image, folder, parts, *firmware)
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
             boot_check(build, image, folder, parts, *firmware)
@@ -939,6 +971,8 @@ def main():
     scenario.add_argument("--library-rescue", dest="rescue", action="store_const", const="library",
                           help="boot valid and rejected installed library links")
     scenario.add_argument("--duplicate-root-rescue", action="store_true", help="boot with unique and duplicate root PARTUUIDs")
+    scenario.add_argument("--incomplete-inventory-rescue", action="store_true",
+                          help="boot with complete and incomplete MBR scans on a neighboring disk")
     scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
     args = parser.parse_args()
     if args.m3:
@@ -965,6 +999,8 @@ def main():
             return verify_esp(iso, image, parts)
         if args.duplicate_root_rescue:
             return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
+        if args.incomplete_inventory_rescue:
+            return incomplete_inventory_rescue(iso.parent, image, folder, parts, *firmware)
         if args.rescue:
             return rescue_variants(iso, image, folder, parts, *firmware, name=args.rescue)
         inspect_from_iso(iso, image, state="committed")

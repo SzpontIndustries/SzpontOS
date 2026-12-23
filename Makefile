@@ -179,6 +179,10 @@ check-installer-library-rescue: iso-cli
 check-installer-duplicate-root-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --duplicate-root-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-incomplete-inventory-rescue
+check-installer-incomplete-inventory-rescue: iso-cli
+	@python3 scripts/test_installer_uefi.py --incomplete-inventory-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: iso-cli-interruption check-installer-interruption check-installer-m3
 iso-cli-interruption: limine
 	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli-interruption INSTALLER_INTERRUPTION=1 iso

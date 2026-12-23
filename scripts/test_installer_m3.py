@@ -29,7 +29,7 @@ class M3Reporting(unittest.TestCase):
         self.steps = self.enterContext(patch.multiple(
             installer, m3_preflight=DEFAULT, preflight=DEFAULT, inspect=DEFAULT, inspect_from_iso=DEFAULT,
             verify_content=DEFAULT, verify_esp=DEFAULT, rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
-            boot_check=DEFAULT, failures=DEFAULT, interruption=DEFAULT))
+            incomplete_inventory_rescue=DEFAULT, boot_check=DEFAULT, failures=DEFAULT, interruption=DEFAULT))
         self.steps['m3_preflight'].return_value = ('code', 'template')
 
     def snapshot(self):
@@ -125,6 +125,25 @@ class M3Reporting(unittest.TestCase):
                          ('verify-esp', 'FAIL', 0.5, [str(log)]))
         self.steps['rescue_variants'].assert_not_called()
 
+    def test_incomplete_inventory_failure_before_persistence(self):
+        log = self.iso.parent / 'uefi-4cpu-installer-inventory-extended.log'
+
+        def rescue(*args):
+            log.touch()
+            self.stop()
+
+        self.steps['preflight'].side_effect = self.preflight
+        self.steps['incomplete_inventory_rescue'].side_effect = rescue
+        self.assertEqual(self.failure('incomplete-inventory-rescue'), [str(log)])
+        self.steps['preflight'].assert_called_once()
+        image = self.steps['preflight'].call_args.args[1]
+        self.steps['incomplete_inventory_rescue'].assert_called_once_with(
+            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
+        failed = self.snapshot()['stages'][-1]
+        self.assertEqual((failed['name'], failed['status'], failed['artifacts']),
+                         ('incomplete-inventory-rescue', 'FAIL', [str(log)]))
+        self.steps['boot_check'].assert_not_called()
+
     def test_success(self):
         self.steps['preflight'].side_effect = self.preflight
         installer.qualify_m3(self.iso, self.test_iso)
@@ -132,6 +151,8 @@ class M3Reporting(unittest.TestCase):
         stages = [line.removeprefix('RUN M3 ') for line in lines if line.startswith('RUN M3 ')]
         self.assertEqual(stages[-1], 'interruption')
         self.assertEqual(stages[stages.index('verify-content') + 1], 'verify-esp')
+        inventory = stages.index('incomplete-inventory-rescue')
+        self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'uefi'))
         self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if i == 0 else 0:.3f}s'
                                          for i, name in enumerate(stages)])
         self.assertEqual(lines[-1], f"PASS M3: {', '.join(stages)} (total: 1.250s)")
