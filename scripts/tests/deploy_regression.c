@@ -30,10 +30,10 @@ static int no_space(struct statfs *stats) {
 }
 
 #define statfs(path, stats) no_space(stats)
-#include "userland/bin/install_boot.h"
+#include "userland/szpontinstall/install_boot.h"
 #define read test_read
 #define write test_write
-#include "userland/bin/install_deploy.c"
+#include "userland/szpontinstall/install_deploy.c"
 #undef write
 #undef read
 

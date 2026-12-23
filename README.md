@@ -330,11 +330,11 @@ Po zapisie **uruchom system ponownie**, aby odczytać nowy układ partycji. Do t
 
 Kody zakończenia: `0` — powodzenie (także lista pusta lub z polami `unknown`), `1` — odmowa lub błąd operacji, `2` — błędne argumenty, w tym brak lub niezgodność potwierdzenia zapisu.
 
-[API FAT32](userland/bin/install_fat32.h) tworzy pustą ESP na obrazie lub zarezerwowanym dysku z sektorami 512 lub 4096 B. Po pierwszym `fsync` odczytuje i porównuje każdy bajt metadanych od drugiego sektora ESP do końca katalogu głównego. Dopiero po udanym porównaniu zapisuje główny sektor rozruchowy (BPB). Po drugim `fsync` ponownie sprawdza cały zapisany zakres, łącznie z BPB.
+[API FAT32](userland/szpontinstall/install_fat32.h) tworzy pustą ESP na obrazie lub zarezerwowanym dysku z sektorami 512 lub 4096 B. Po pierwszym `fsync` odczytuje i porównuje każdy bajt metadanych od drugiego sektora ESP do końca katalogu głównego. Dopiero po udanym porównaniu zapisuje główny sektor rozruchowy (BPB). Po drugim `fsync` ponownie sprawdza cały zapisany zakres, łącznie z BPB.
 
 **Formatowanie nie jest atomowe.** Błąd wczesnej weryfikacji pozostawia pierwszy sektor ESP bez zmian, ale pozostałe metadane są już nadpisane. Poprzedni system plików może być niezdatny do użycia. API nie wycofuje zmian.
 
-[Biblioteka instalatora](userland/bin/install_ext2.h) tworzy pusty Ext2 na partycji systemowej 8192 MiB. `install_ext2_write(fd, plan)` przyjmuje zwykły plik obrazu całego dysku, a `install_ext2_write_disk(fd, plan)` — deskryptor wyłącznie zarezerwowanego całego dysku lub jego kopię z `dup()`. Obie funkcje wymagają `O_RDWR` bez `O_APPEND` i rozmiaru zgodnego z planem. Dla sektorów 512 i 4096 B zapisują metadane porcjami do 64 KiB. CLI `szpontinstall --write-gpt` zapisuje tylko GPT.
+[Biblioteka instalatora](userland/szpontinstall/install_ext2.h) tworzy pusty Ext2 na partycji systemowej 8192 MiB. `install_ext2_write(fd, plan)` przyjmuje zwykły plik obrazu całego dysku, a `install_ext2_write_disk(fd, plan)` — deskryptor wyłącznie zarezerwowanego całego dysku lub jego kopię z `dup()`. Obie funkcje wymagają `O_RDWR` bez `O_APPEND` i rozmiaru zgodnego z planem. Dla sektorów 512 i 4096 B zapisują metadane porcjami do 64 KiB. CLI `szpontinstall --write-gpt` zapisuje tylko GPT.
 
 Wywołujący musi utrzymać rezerwację od sprawdzenia zgodności GPT z planem do zakończenia formatowania. Funkcja sprawdza geometrię dysku, ale nie odczytuje GPT. Po błędzie I/O wywołujący musi przerwać instalację i potraktować partycję jako potencjalnie częściowo nadpisaną. Nawet gdy wczesna weryfikacja zatrzyma zapis przed zmianą głównego superbloku, pozostałe metadane mogły już ulec zmianie.
 

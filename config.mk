@@ -268,6 +268,7 @@ USER_USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/donut \
     $(ROOTFS_DIR)/usr/bin/startx \
     $(ROOTFS_DIR)/usr/bin/szpontlogin \
+    $(ROOTFS_DIR)/usr/bin/szpontinstall \
     $(ROOTFS_DIR)/usr/bin/szpontdesktop \
     $(ROOTFS_DIR)/usr/bin/szponterm \
     $(ROOTFS_DIR)/usr/bin/xterm \
@@ -278,6 +279,7 @@ USER_USR_BIN_PROGS := \
 
 # Userland Programs List (/usr/tbin - System & Driver Test Suites)
 USER_TEST_PROGS := \
+    $(ROOTFS_DIR)/usr/tbin/blockcheck \
     $(ROOTFS_DIR)/usr/tbin/dltest \
     $(ROOTFS_DIR)/usr/tbin/mathtest \
     $(ROOTFS_DIR)/usr/tbin/threadtest \

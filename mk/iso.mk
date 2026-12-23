@@ -43,11 +43,11 @@ ifeq ($(PROFILE),cli)
 CLI_BINS := cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname
 CLI_TESTS := blockcheck compattest corecheck epolltest eventfdtest eventpollcheck ext2writecheck homecheck inotifytest kqueuetest processcheck ptytest sharedcheck shmtest signalfdtest sysfstest threadtest timerfdtest tmpfstest unixtest
 CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(ROOTFS_DIR)/usr/bin/free $(ROOTFS_DIR)/usr/bin/killall \
-               $(ROOTFS_DIR)/usr/bin/szpontinstall $(addprefix $(ROOTFS_DIR)/usr/tbin/,$(CLI_TESTS))
+               $(addprefix $(ROOTFS_DIR)/usr/tbin/,$(filter-out blockcheck,$(CLI_TESTS)))
 .PHONY: cli-rootfs
 cli-rootfs:
 	@$(MAKE) -j$(JOBS) -C libc sysroot
-	@$(MAKE) -C userland sh init
+	@$(MAKE) -C userland sh init szpontinstall
 	@$(MAKE) -j$(JOBS) -C userland/bin $(CLI_TARGETS)
 	@awk '$$1 != "console"' $(ROOTFS_SKELETON_DIR)/etc/ttys > $(ROOTFS_DIR)/etc/ttys
 

@@ -262,7 +262,7 @@ def deployment_host(folder, root, cc, cli):
             archive.add(path, arcname=path.name)
         (live / 'etc/szpontinstall.manifest').write_bytes(deployment_manifest(live, archive.getmembers()))
     binary = work / 'deploy-regression'
-    sources = [root / f'userland/bin/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
+    sources = [root / f'userland/szpontinstall/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
     subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', cli, *sources,
                          '-o', binary], check=True)
     boot_source_host(work, binary)
@@ -351,21 +351,21 @@ def compile_host(folder):
                                                    '-idirafter', root / 'kernel/include/uapi']
     subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
                          '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
-                         root / 'userland/bin/szpontinstall.c', '-o', cli], check=True)
+                         root / 'userland/szpontinstall/szpontinstall.c', '-o', cli], check=True)
     deployment_host(folder, root, cc, cli)
     deploy = folder / 'install_deploy.o'
     subprocess.run(cc + ['-DLIVE_ROOT="live"', '-Dinstall_deploy=unused_deploy', '-c',
-                         root / 'userland/bin/install_deploy.c', '-o', deploy], check=True)
+                         root / 'userland/szpontinstall/install_deploy.c', '-o', deploy], check=True)
     subprocess.run(cc + ['-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
-                         '-Dfree=test_ext_free', '-c', root / 'userland/bin/install_ext2.c',
+                         '-Dfree=test_ext_free', '-c', root / 'userland/szpontinstall/install_ext2.c',
                          '-o', ext], check=True)
     subprocess.run(cc + ['-Dcalloc=test_fat_calloc', '-Dfree=test_fat_free', '-c',
-                         root / 'userland/bin/install_fat32.c', '-o', fat], check=True)
+                         root / 'userland/szpontinstall/install_fat32.c', '-o', fat], check=True)
     io = folder / 'install_io.o'
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g',
                    '-Dpread=test_pread', '-Dpwrite=test_pwrite', '-Dfsync=test_fsync',
                    '-Dfstat=test_fstat', '-Dioctl=test_ioctl', '-idirafter', root / 'kernel/include/uapi',
-                   '-c', root / 'userland/bin/install_io.c', '-o', io], check=True)
+                   '-c', root / 'userland/szpontinstall/install_io.c', '-o', io], check=True)
     gc = "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
     host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
@@ -375,8 +375,8 @@ def compile_host(folder):
         subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', '-pthread', '-o', regression], check=True)
         subprocess.run([regression], check=True, timeout=15)
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
-                   root / 'userland/bin/install_gpt.c', root / 'userland/bin/install_gpt_io.c',
-                   fat, ext, cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/bin/install_boot.c',
+                   root / 'userland/szpontinstall/install_gpt.c', root / 'userland/szpontinstall/install_gpt_io.c',
+                   fat, ext, cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/szpontinstall/install_boot.c',
                    io, "-pthread", "-o", str(binary)], check=True)
     for sector in (512, 4096):
         install_host(folder / 'deploy-host', binary, sector)
@@ -971,7 +971,7 @@ def installer_preflight(folder, parser, sector, total):
 def installer_host(folder, parser, iso):
     # QEMU's ide-hd rejects 4Kn. Exercise the same CLI against a sysfs fixture
     # with a partition whose name and directory order do not imply its parent.
-    source = Path(__file__).resolve().parents[1] / 'userland/bin/szpontinstall.c'
+    source = Path(__file__).resolve().parents[1] / 'userland/szpontinstall/szpontinstall.c'
     binary = folder / 'szpontinstall'
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-D_DEFAULT_SOURCE',
                    '-idirafter', source.parents[2] / 'kernel/include/uapi',

@@ -57,7 +57,6 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/startx \
     $(ROOTFS_DIR)/usr/bin/sudo \
     $(ROOTFS_DIR)/usr/bin/szpontdetected \
-    $(ROOTFS_DIR)/usr/bin/szpontinstall \
     $(ROOTFS_DIR)/usr/bin/tail \
     $(ROOTFS_DIR)/usr/bin/top \
     $(ROOTFS_DIR)/usr/bin/uptime \
@@ -66,7 +65,8 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/wc \
     $(ROOTFS_DIR)/usr/bin/whoami
 
-TEST_PROGS := $(USER_TEST_PROGS)
+# blockcheck is built alongside its shared objects by szpontinstall.
+TEST_PROGS := $(filter-out $(ROOTFS_DIR)/usr/tbin/blockcheck,$(USER_TEST_PROGS))
 
 .PHONY: all progs symlinks
 
@@ -122,10 +122,6 @@ $(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) 
 	@chmod +x $@
 
 # Link standard dynamic binaries in /usr/bin
-$(ROOTFS_DIR)/usr/bin/szpontinstall $(ROOTFS_DIR)/usr/tbin/blockcheck: $(BUILD_DIR)/userland/bin/install_gpt.o $(BUILD_DIR)/userland/bin/install_gpt_io.o $(BUILD_DIR)/userland/bin/install_io.o
-$(ROOTFS_DIR)/usr/bin/szpontinstall $(ROOTFS_DIR)/usr/tbin/blockcheck: $(BUILD_DIR)/userland/bin/install_ext2.o
-$(ROOTFS_DIR)/usr/bin/szpontinstall: $(BUILD_DIR)/userland/bin/install_fat32.o $(BUILD_DIR)/userland/bin/install_deploy.o $(BUILD_DIR)/userland/bin/install_boot.o
-
 $(ROOTFS_DIR)/usr/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@

@@ -9,10 +9,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include "userland/bin/install_gpt_io.h"
-#include "userland/bin/install_fat32.h"
-#include "userland/bin/install_ext2.h"
-#include "userland/bin/install_deploy.h"
+#include "userland/szpontinstall/install_gpt_io.h"
+#include "userland/szpontinstall/install_fat32.h"
+#include "userland/szpontinstall/install_ext2.h"
+#include "userland/szpontinstall/install_deploy.h"
 #include <kernel/spinlock.h>
 /* Host threads have no interrupt flag. Keep the real waitqueue locking. */
 #define spinlock_acquire_irqsave(lock, flags) do { *(flags) = 0; spinlock_acquire(lock); } while (0)
