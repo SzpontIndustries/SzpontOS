@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Qualify CLI ISO installation, cold boots and destructive failure boundaries."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 import re
@@ -174,6 +175,11 @@ def mutate_fstab(root, case, guid):
     check_commit(root, guid)
 
 
+def sparse_range(source, candidate, skip, seek, count):
+    run("dd", f"if={source}", f"of={candidate}", "bs=1M", f"skip={skip}B", f"seek={seek}B",
+        f"count={count}B", "conv=sparse,notrunc", "status=none", timeout=120)
+
+
 def boot_variant(image, candidate, parts, case, mutate):
     if case == "valid" and mutate is mutate_commit:
         run("cp", "--sparse=always", image, candidate, timeout=120)
@@ -188,8 +194,7 @@ def boot_variant(image, candidate, parts, case, mutate):
     require(root.stat().st_size == end - start, "unexpected Ext2 size")
     for source, skip, seek, count in ((image, 0, 0, start), (root, 0, start, end - start),
                                       (image, end, end, SIZE - end)):
-        run("dd", f"if={source}", f"of={candidate}", "bs=1M", f"skip={skip}B", f"seek={seek}B",
-            f"count={count}B", "conv=sparse,notrunc", "status=none", timeout=120)
+        sparse_range(source, candidate, skip, seek, count)
     require(partitions(candidate) == parts, f"{case}: changed GPT")
 
 
@@ -226,6 +231,7 @@ def rescue_variants(build, image, folder, parts, code, template, *, fstab):
         name, path, mutate = "commit", MARKER, mutate_commit
         cases = ("valid", "missing", "uid", "gid", "mode", "partuuid")
     for case in cases:
+        print(f"RUN UEFI installation {name}: {case}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
             candidate = Path(tmp) / "disk.img"
             variables = Path(tmp) / "vars.fd"
@@ -299,6 +305,7 @@ def failures(iso, folder):
          "ESP: boot file or metadata write failed"),
     )
     for name, fault, stages, *errors in cases:
+        print(f"RUN --install {name}", flush=True)
         image = folder / f"target-{name}.img"
         blank(image)
         if fault is None:
@@ -327,15 +334,88 @@ def failures(iso, folder):
         print(f"PASS --install {name}: exit 1, stage boundary, offline state and neighbor", flush=True)
 
 
+def m3_preflight(iso, test_iso):
+    build = iso.parent
+    try:
+        firmware = check_tools("all")
+        if not hasattr(hashlib, "file_digest"):
+            raise DependencyError("Python 3.11+ required for disk fingerprints")
+        for medium in (iso, test_iso):
+            for path in (medium, medium.parent / "initramfs.tar", medium.parent / "szpontos-kernel"):
+                if not path.is_file():
+                    raise DependencyError(f"missing build artifact: {path}")
+        if build == test_iso.parent or iso.samefile(test_iso):
+            raise DependencyError("interruption requires a separate ISO and build directory")
+        # Probe the exact copy options: coreutils version banners vary by distribution.
+        with tempfile.TemporaryDirectory(dir=build) as tmp:
+            source, copy = Path(tmp) / "source", Path(tmp) / "copy"
+            source.write_bytes(b"abc")
+            run("cp", "--sparse=always", source, copy, timeout=5)
+            sparse_range(source, copy, skip=2, seek=1, count=1)
+            if copy.read_bytes() != b"acc":
+                raise DependencyError("sparse copy requires GNU cp and dd with byte offsets")
+        return firmware
+    except (DependencyError, OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
+
+
+def qualify_m3(iso, test_iso):
+    firmware = m3_preflight(iso, test_iso)
+    build = iso.parent
+    passed = []
+
+    def logs(directory):
+        return {path: path.stat().st_mtime_ns for path in directory.glob("*installer*.*")
+                if path.suffix in (".log", ".json")}
+
+    previous = {directory: logs(directory) for directory in (build, test_iso.parent)}
+
+    @contextmanager
+    def stage(name, directory=build):
+        print(f"RUN M3 {name}", flush=True)
+        try:
+            yield
+        except Exception as exc:
+            current = logs(directory)
+            paths = sorted((p for p in current if current[p] != previous[directory].get(p)), key=current.get)
+            artifacts = "\n".join(map(str, paths)) or "none"
+            raise SystemExit(f"FAIL M3 {name}: {exc}\nLogs:\n{artifacts}\n"
+                             f"Passed: {', '.join(passed) or 'none'}") from exc
+        passed.append(name)
+
+    with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build) as tmp:
+        folder = Path(tmp)
+        image = folder / "installed.img"
+        with stage("install"):
+            install(iso, image)
+        with stage("inspect"):
+            parts = inspect(build, image, folder)
+        for name in ("commit", "fstab"):
+            with stage(f"{name}-rescue"):
+                rescue_variants(build, image, folder, parts, *firmware, fstab=name == "fstab")
+        # Persistence writes to the original disk only after all copies have booted.
+        with stage("uefi"):
+            boot_check(build, image, folder, parts, *firmware)
+    with stage("failures"), tempfile.TemporaryDirectory(prefix="installer-failures-", dir=build) as tmp:
+        failures(iso, Path(tmp))
+    with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
+            prefix="installer-interruption-", dir=test_iso.parent) as tmp:
+        interruption(test_iso, Path(tmp) / "interrupted.img", Path(tmp), *firmware)
+    print(f"PASS M3: {', '.join(passed)}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--commit-rescue", action="store_true", help="boot valid and rejected installation commits")
     scenario.add_argument("--fstab-rescue", action="store_true", help="boot extended and rejected root fstabs")
     scenario.add_argument("--interruption", action="store_true", help="kill QEMU after verification, before commit")
     args = parser.parse_args()
+    if args.m3:
+        return qualify_m3(args.iso.resolve(), args.m3.resolve())
     iso = args.iso.resolve(strict=True)
     try:
         firmware = check_tools("partitions" if args.failures else "uefi")

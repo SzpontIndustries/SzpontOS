@@ -341,6 +341,12 @@ Normalny wpis Limine przekazuje `szpontinstall.require_commit`. PID 1 sprawdza n
 
 Instalator i PID 1 wymagają dokładnie jednego wpisu `/` ze źródłem `PARTUUID=<identyfikator partycji root>` i typem `ext2`. `/etc/fstab` musi być plikiem zwykłym (bez dowiązania symbolicznego), mieć najwyżej 4096 bajtów i kończyć się znakiem nowej linii. Można dodawać komentarze `#`, puste wiersze i wpisy innych punktów montowania. Podczas instalacji dodatkowo sprawdzane są metadane, rozmiar i CRC wygenerowanego pliku.
 
+**Kwalifikacja instalacji UEFI M3:** uruchom `make check-installer-m3`. Potrzebujesz Pythona 3.11+, GNU `cp` i `dd` oraz narzędzi z profili `uefi` i `partitions` (w tym QEMU i OVMF, patrz `make check-uefi-tools`). Brak zależności blokuje kwalifikację przed startem maszyn.
+
+Bramka buduje oba ISO i wykonuje testy kolejno. Po jednej instalacji i inspekcji sprawdza znacznik i `fstab` na niezależnych kopiach sparse, a następnie trwałość na dysku bazowym. Błędy zapisu i przerwanie mają osobne dyski. Tylko przerwanie korzysta z ISO z `INSTALLER_INTERRUPTION=1`.
+
+`PASS M3` potwierdza zaliczenie wszystkich etapów. Po `FAIL M3` sprawdź ostatni wariant `RUN`, log konsoli `.log` i parametry QEMU `.json` w `build/cli/*installer*` (dla przerwania: `build/cli-interruption/*installer*`). Aby powtórzyć etap, wybierz `make check-installer-uefi` (instalacja, inspekcja i trwałość), `make check-installer-commit-rescue`, `make check-installer-fstab-rescue`, `make check-installer-failures` lub `make check-installer-interruption`.
+
 `make check-installer-uefi` (profil narzędzi `uefi`) wykonuje tę instalację z ISO CLI na tymczasowym obrazie sparse, sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Drugi start zmienia dysk z `sda` na `sdb` i sprawdza trwałość danych. Logi konsoli i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
 `make check-installer-interruption` (profil narzędzi `uefi`) buduje osobne ISO CLI w `build/cli-interruption/`. Tylko testowy instalator po udanej weryfikacji systemu i odmontowaniu Ext2 wypisuje `SZPONTINSTALL_TEST: VERIFIED_UNMOUNTED_BEFORE_COMMIT` i zatrzymuje się przed zapisem znacznika. Test czeka na ten komunikat do 300 s, po czym kończy QEMU przez `SIGKILL` bez `poweroff`.

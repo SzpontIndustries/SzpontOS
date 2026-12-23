@@ -151,10 +151,16 @@ check-installer-commit-rescue: iso-cli
 check-installer-fstab-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --fstab-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
 
-.PHONY: check-installer-interruption
-check-installer-interruption: limine
+.PHONY: iso-cli-interruption check-installer-interruption check-installer-m3
+iso-cli-interruption: limine
 	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli-interruption INSTALLER_INTERRUPTION=1 iso
+
+check-installer-interruption: iso-cli-interruption
 	@python3 scripts/test_installer_uefi.py --interruption $(BUILD_DIR)/cli-interruption/$(OS_NAME).iso
+
+check-installer-m3: iso-cli
+	@$(MAKE) iso-cli-interruption
+	@python3 scripts/test_installer_uefi.py $(BUILD_DIR)/cli/$(OS_NAME).iso --m3 $(BUILD_DIR)/cli-interruption/$(OS_NAME).iso
 
 .PHONY: check-installer-failures
 check-installer-failures: iso-cli
