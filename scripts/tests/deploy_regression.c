@@ -45,13 +45,22 @@ enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, S
              MOUNT_ERROR, WRONG_MODE, WRONG_OWNER };
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
-static ino_t partition, marker_inode;
+static ino_t partition, marker_inode, fstab_inode;
+static struct fstab_metadata { uid_t uid; gid_t gid; mode_t mode; } fstab_path, fstab_fd;
+
+static void mock_fstab_metadata(struct stat *st, struct fstab_metadata metadata) {
+    st->st_uid = metadata.uid;
+    st->st_gid = metadata.gid;
+    if (metadata.mode) st->st_mode = (st->st_mode & ~07777) | metadata.mode;
+}
+
 static enum { MARKER_OK, BAD_UID, BAD_GID, FSTAT_ERROR } marker_fault;
 static int marker_fd;
 
 static int mock_fstat(int fd, struct stat *st) {
     int rc = fstat(fd, st);
     if (!rc && st->st_ino == partition) st->st_mode = S_IFBLK;
+    if (!rc && st->st_ino == fstab_inode) mock_fstab_metadata(st, fstab_fd);
     if (!rc && st->st_ino == marker_inode) {
         marker_fd = fd;
         if (marker_fault == FSTAT_ERROR) { errno = EIO; return -1; }
@@ -66,8 +75,12 @@ static int mock_lstat(const char *path, struct stat *st) {
     if (!strcmp(path, TARGET) && getenv("TEST_INSPECT_ERROR")) { errno = EIO; return -1; }
     int rc = lstat(path, st);
     if (!rc && fault == WRONG_OWNER && !strcmp(path, TARGET "/bin/sh")) st->st_uid++;
-    if (!rc && (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab")))
-        st->st_uid = st->st_gid = 0;
+    if (!rc && !strcmp(path, MARKER)) st->st_uid = st->st_gid = 0;
+    if (!rc && (!strcmp(path, TARGET "/etc/fstab") || !strcmp(path, "target/etc/fstab") ||
+                !strcmp(path, "test-fstab"))) {
+        fstab_inode = st->st_ino;
+        mock_fstab_metadata(st, fstab_path);
+    }
     return rc;
 }
 
@@ -80,7 +93,7 @@ static int mock_mkdir(const char *path, mode_t mode) {
 }
 
 static int mock_chown(const char *path, uid_t uid, gid_t gid) {
-    if (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab")) {
+    if (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab") || !strcmp(path, "target/etc/fstab")) {
         assert(!uid && !gid);
         if (!strcmp(path, MARKER)) {
             struct stat st;
@@ -265,7 +278,7 @@ static void capacity_tests(void) {
 
 static void fstab_tests(const fstab_t *table) {
     const char *path = "test-fstab", *uuid = table->partuuid;
-    assert(!valid_install_fstab(path, uuid));
+    assert(check_install_fstab(path, uuid) == IDENTITY_MISSING);
     int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
     struct stat st;
     assert(fd >= 0 && !fstat(fd, &st));
@@ -274,8 +287,21 @@ static void fstab_tests(const fstab_t *table) {
     assert(dprintf(fd, "\tPARTUUID=%s\t/  ext2 ro 0 1 # system\nproc /proc proc defaults\n", uuid) > 0);
     interrupt_read = 1;
     assert(valid_install_fstab(path, uuid) && !interrupt_read);
+    const struct fstab_metadata invalid[] = {
+        {.uid = 1000}, {.gid = 1000}, {.mode = 0664}, {.mode = 0646}, {.mode = 0666},
+    };
+    for (unsigned i = 0; i < sizeof(invalid) / sizeof(*invalid); i++) {
+        /* Reject either observation even when the other one is safe. */
+        fstab_path = invalid[i];
+        assert(check_install_fstab(path, uuid) == IDENTITY_INVALID);
+        fstab_path = (struct fstab_metadata){0};
+        fstab_fd = invalid[i];
+        assert(check_install_fstab(path, uuid) == IDENTITY_INVALID);
+        fstab_fd = (struct fstab_metadata){0};
+    }
+    assert(!fchmod(fd, 0644) && valid_install_fstab(path, uuid));
     unreadable = st.st_ino;
-    assert(!valid_install_fstab(path, uuid) && !unreadable);
+    assert(check_install_fstab(path, uuid) == IDENTITY_IO && !unreadable);
     assert(!symlink(path, "linked-fstab") && !valid_install_fstab("linked-fstab", uuid));
     assert(dprintf(fd, "%s", table->text) > 0 && !valid_install_fstab(path, uuid));
 
@@ -312,9 +338,6 @@ static void metadata_tests(install_manifest_t *m) {
     assert(!strcmp(table.text, "PARTUUID=01234567-89ab-4cde-8012-3456789abcde / ext2 rw 0 1\n"));
     assert(!table.entry.uid && !table.entry.gid && table.entry.mode == 0644);
 
-    /* The host fixture runs without privileges. */
-    table.entry.uid = getuid();
-    table.entry.gid = getgid();
     const char *path = "target/" FSTAB;
     assert(!deploy_fstab(&table, path, false) && !deploy_fstab(&table, path, true));
     assert(valid_install_fstab(path, root.partuuid));
@@ -488,6 +511,10 @@ static void inspection_tests(void) {
     marker_inode = st.st_ino;
     char *args[] = {"szpontinstall", "--inspect", "--disk", "/dev/sda", NULL};
     assert(!installer_main(4, args));
+    inspect_case(INSPECT_COMMITTED, INSTALL_OK);
+    assert(!chmod("inspected/etc/fstab", 0664));
+    inspect_case(INSPECT_INVALID_FSTAB, INSTALL_OK);
+    assert(!chmod("inspected/etc/fstab", 0600));
     inspect_case(INSPECT_COMMITTED, INSTALL_OK);
     assert(!mkdir(TARGET, 0700));
     inspect_case(INSPECT_UNKNOWN, INSTALL_TARGET);

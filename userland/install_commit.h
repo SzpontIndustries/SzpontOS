@@ -41,10 +41,10 @@ typedef enum { IDENTITY_VALID, IDENTITY_MISSING, IDENTITY_INVALID, IDENTITY_IO }
 /* Only an initial ENOENT establishes absence. A disappearing file, short
  * read or failure to check the opened object leaves its identity unknown. */
 static inline identity_status_t read_identity(const char *path, char *data, size_t capacity,
-                                             bool commit, size_t *length) {
+                                             bool (*valid_metadata)(const struct stat *), size_t *length) {
     struct stat st;
     if (lstat(path, &st)) return errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
-    if (!S_ISREG(st.st_mode) || (commit && !valid_commit_metadata(&st))) return IDENTITY_INVALID;
+    if (!valid_metadata(&st)) return IDENTITY_INVALID;
     int fd;
     do fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); while (fd < 0 && errno == EINTR);
     if (fd < 0) return IDENTITY_IO;
@@ -52,8 +52,8 @@ static inline identity_status_t read_identity(const char *path, char *data, size
         close(fd);
         return IDENTITY_IO;
     }
-    if (!S_ISREG(st.st_mode) || st.st_size <= 0 || (size_t)st.st_size >= capacity ||
-        (commit && !valid_commit_metadata(&st))) return close(fd) ? IDENTITY_IO : IDENTITY_INVALID;
+    if (!valid_metadata(&st) || st.st_size <= 0 || (size_t)st.st_size >= capacity)
+        return close(fd) ? IDENTITY_IO : IDENTITY_INVALID;
     size_t used = 0;
     while (used < capacity) {
         ssize_t n = read(fd, data + used, capacity - used);
@@ -73,7 +73,7 @@ static inline identity_status_t check_install_commit(const char *path, const cha
         snprintf(expected, sizeof(expected), INSTALL_COMMIT_PREFIX "%s\n", uuid) != INSTALL_COMMIT_SIZE)
         return IDENTITY_INVALID;
     size_t used;
-    identity_status_t status = read_identity(path, data, sizeof(data), true, &used);
+    identity_status_t status = read_identity(path, data, sizeof(data), valid_commit_metadata, &used);
     if (status != IDENTITY_VALID) return status;
     return memcmp(data, expected, used) ? IDENTITY_INVALID : IDENTITY_VALID;
 }

@@ -338,6 +338,7 @@ def deployment_host(folder, root, cc, cli):
     (etc.parent / 'home').mkdir(exist_ok=True)
     (etc.parent / 'home/notes').write_text('user data\n')
     (etc / 'fstab').write_text(f'PARTUUID={uuid.UUID(int=2)} / ext2 rw 0 1\n# local settings\n')
+    (etc / 'fstab').chmod(0o644)
     marker = etc / 'szpontinstall.commit'
     marker.write_text(f'SZPONTINSTALL 1\nPARTUUID={uuid.UUID(int=2)}\n')
     marker.chmod(0o644)
