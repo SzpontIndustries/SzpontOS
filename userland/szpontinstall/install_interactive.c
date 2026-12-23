@@ -6,13 +6,7 @@
 #include "install_interactive.h"
 #include "install_inventory.h"
 
-typedef struct {
-    int64_t started, last_update;
-    install_stage_t stage;
-    bool shown;
-} progress_view_t;
-
-static const char *stage_name(install_stage_t stage) {
+const char *install_stage_name(install_stage_t stage) {
     switch (stage) {
     case STAGE_REQUEST: return "Checking installation request";
     case STAGE_PLAN: return "Checking disk layout";
@@ -53,34 +47,36 @@ static void show_elapsed(FILE *out, int64_t start, int64_t now) {
     else fprintf(out, "elapsed %" PRId64 ".%" PRId64 " s", elapsed / 1000, elapsed % 1000 / 100);
 }
 
-static void show_progress(void *context, const install_result_t *r, uint64_t bytes,
-                          unsigned done, unsigned total) {
-    (void)bytes; /* The engine reports entry counts, not transferred bytes. */
-    progress_view_t *view = context;
-    if (r->error) return; /* Keep the failing stage visible during cleanup. */
-    bool counted = total && (r->stage == STAGE_COPY || r->stage == STAGE_VERIFY);
-    bool new_stage = !view->shown || view->stage != r->stage;
+bool install_progress_due(progress_view_t *view, install_stage_t stage, unsigned done, unsigned total) {
     int64_t now = monotonic_ms();
     /* Stage boundaries and final counts are useful even for fast operations. */
-    if (!new_stage) {
-        if (!counted) return;
-        if (done != total && (now < 0 || (view->last_update >= 0 && now - view->last_update < 1000))) return;
+    if (view->shown && view->stage == stage) {
+        if (!total) return false;
+        if (done != total && (now < 0 || (view->last_update >= 0 && now - view->last_update < 1000))) return false;
     }
+    view->shown = true;
+    view->stage = stage;
+    view->last_update = now;
+    return true;
+}
 
-    printf("%s", stage_name(r->stage));
+static void show_progress(void *context, const install_result_t *r, uint64_t bytes,
+                          unsigned done, unsigned total) {
+    (void)bytes;
+    progress_view_t *view = context;
+    bool counted = total && (r->stage == STAGE_COPY || r->stage == STAGE_VERIFY);
+    if (r->error || !install_progress_due(view, r->stage, done, counted ? total : 0)) return;
+    printf("%s", install_stage_name(r->stage));
     if (counted) printf(": %u/%u manifest entries (%u%%)", done, total,
                         (unsigned)((uint64_t)done * 100 / total));
     fputs(" [", stdout);
-    show_elapsed(stdout, view->started, now);
+    show_elapsed(stdout, view->started, view->last_update);
     puts("]");
     fflush(stdout);
-    view->shown = true;
-    view->stage = r->stage;
-    view->last_update = now;
 }
 
 static void show_failure(const char *path, const install_result_t *r, const char *reason, int64_t started) {
-    fprintf(stderr, "szpontinstall: %s: failed at %s: %s", path, stage_name(r->stage), reason);
+    fprintf(stderr, "szpontinstall: %s: failed at %s: %s", path, install_stage_name(r->stage), reason);
     if (r->inventory_path[0]) fprintf(stderr, ": %s", r->inventory_path);
     fputs(" [", stderr);
     show_elapsed(stderr, started, monotonic_ms());
@@ -121,20 +117,6 @@ static void show_disk(unsigned number, const device_t *disk, const device_t *all
     if (!partition) puts("   - no partitions detected (contents unknown)");
 }
 
-/* Keep this comparison deliberately conservative: any inventory field used to
- * identify or describe the target changing requires a new user selection. */
-static bool same_inventory(const device_t *a, int ac, const device_t *b, int bc) {
-    if (ac != bc) return false;
-    for (int i = 0; i < ac; i++) {
-        if (strcmp(a[i].name, b[i].name) || strcmp(a[i].parent, b[i].parent) ||
-            strcmp(a[i].model, b[i].model) || strcmp(a[i].partuuid, b[i].partuuid) ||
-            a[i].is_partition != b[i].is_partition || a[i].size != b[i].size ||
-            a[i].start != b[i].start || a[i].sector != b[i].sector ||
-            a[i].partition != b[i].partition || strcmp(a[i].table, b[i].table)) return false;
-    }
-    return true;
-}
-
 static int line(char *buf, size_t size) {
     if (!fgets(buf, size, stdin)) return 0;
     size_t n = strlen(buf);
@@ -163,7 +145,7 @@ static int choose_number(const char *prompt, unsigned max, unsigned *value) {
 
 int install_interactive(const install_profile_t *preset, void (*warning)(const char *path),
                         const char *(*diagnostic)(const install_result_t *, install_mode_t)) {
-    device_t *devices, *fresh = NULL;
+    device_t *devices;
     int count = install_enumerate(&devices, warning), disks = 0;
     if (count < 0) {
         fprintf(stderr, "szpontinstall: cannot enumerate %s\n", BLOCK_ROOT);
@@ -213,23 +195,16 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     if (input <= 0) { puts(input == 0 ? "Installation cancelled (EOF)." : "Installation cancelled."); free(devices); return 1; }
     if (strcmp(confirmation, path)) { puts("Confirmation did not match; installation cancelled."); free(devices); return 1; }
 
-    int fresh_count = install_enumerate(&fresh, warning);
-    bool unchanged = fresh_count >= 0 && same_inventory(devices, count, fresh, fresh_count);
-    if (fresh_count >= 0) free(fresh);
-    if (!unchanged) {
-        fprintf(stderr, "szpontinstall: disk inventory changed; select the target again. No disk changes made.\n");
-        free(devices);
-        return 1;
-    }
     install_request_t request = preflight;
     request.mode = INSTALL_UEFI;
     request.confirm_erase = path;
     printf("\nInstalling on %s\n", path);
     view = (progress_view_t){.started = monotonic_ms()};
-    install_result_t result = install_run(&request, show_progress, &view);
+    install_result_t result = install_run_checked(&request, show_progress, &view, devices, count);
     free(devices);
     if (result.error || result.state != DISK_INSTALL_VERIFIED) {
-        show_failure(path, &result, result.error ? diagnostic(&result, request.mode)
+        show_failure(path, &result, result.error == INSTALL_CHANGED ? "disk inventory changed; select the target again"
+                     : result.error ? diagnostic(&result, request.mode)
                      : "installation commit was not verified", view.started);
         return 1;
     }

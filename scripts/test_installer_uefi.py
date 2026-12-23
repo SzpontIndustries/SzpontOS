@@ -171,6 +171,63 @@ def inspect(build, image, folder, *, committed=True):
     return parts
 
 
+def gui_install(iso, image, folder):
+    def key(code):
+        guest.qmp("send-key", keys=[{"type": "qcode", "data": code}], **{"hold-time": 65})
+        time.sleep(.16)
+
+    def preview():
+        guest.proc.stdin.write(b"/usr/bin/szpontinstall-gui; echo __GUI_STATUS_$?\n")
+        guest.proc.stdin.flush()
+        guest.until("GUI ready /dev/sda")
+        key("ret")
+        guest.until("GUI confirm /dev/sda", 300)
+
+    def confirm(name):
+        for char in "/dev/" + name:
+            key("slash" if char == "/" else char)
+        key("ret")
+
+    blank(image)
+    neighbor = adjacent_disk(folder)
+    original, untouched = fingerprint(image), fingerprint(neighbor)
+    for phase in ("cancel", "install"):
+        with Guest(iso, "installer-gui-" + phase, [image, neighbor], 512, desktop=True,
+                   qmp=folder / (phase + ".sock")) as guest:
+            if "Display Manager ready." not in guest.boot:
+                guest.until(r"Display Manager ready\.", 180)
+            preview()
+            if phase == "cancel":
+                confirm("sdb")
+                guest.until("confirmation did not match")
+                key("esc")
+                guest.until("__GUI_STATUS_1")
+                preview()
+                key("esc")
+                guest.until("__GUI_STATUS_1")
+            else:
+                confirm("sda")
+                guest.until("GUI Ext2: copying system", 600)
+                key("esc")
+                output = guest.until("__GUI_STATUS_0", 900)
+                require("GUI closed; installation continues" in output, output)
+                log = guest.command("cat /var/log/szpontinstall-gui.log").split("Preflight passed")[-1]
+                check_stages(log, ("GPT: writing partition table", "ESP: writing and verifying UEFI boot files",
+                                   "Ext2: copying system", "Ext2: verifying system", "Verifying installation commit",
+                                   "Cleaning up mountpoint", "Installation verified Disk installed. Cleanup: OK."))
+                with tarfile.open(iso.parent / "initramfs.tar") as live:
+                    _, count, _ = struct.unpack("<8sII", live.extractfile("etc/szpontinstall.manifest").read(16))
+                for action in ("copying", "verifying"):
+                    require(f"Ext2: {action} system {count}/{count} manifest entries" in log, log)
+            guest.poweroff()
+        require(fingerprint(neighbor) == untouched, f"GUI {phase} modified /dev/sdb")
+        if phase == "cancel":
+            require(fingerprint(image) == original, "GUI cancellation modified /dev/sda")
+    inspect(iso.parent, image, folder)
+    require(inode(folder / "root.img", "/usr/bin/szpontdesktop")[1] == "regular", "desktop missing")
+    print("PASS GUI cancellation, detached installation, verified ESP and Ext2, unchanged neighbor", flush=True)
+
+
 def desktop_install(iso, image, folder):
     blank(image)
     with Guest(iso, "installer-desktop", [image], 512, desktop=True) as guest:
@@ -1274,6 +1331,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--gui", action="store_true", help="exercise X11 confirmation and installation on two disks")
     scenario.add_argument("--desktop", action="store_true", help="install from desktop ISO and inspect Ext2 and ESP offline")
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
@@ -1303,7 +1361,7 @@ def main():
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
     iso = args.iso.resolve(strict=True)
     try:
-        iso_only = args.desktop or args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
+        iso_only = args.gui or args.desktop or args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
         firmware = check_tools("partitions" if iso_only else "uefi")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
@@ -1314,6 +1372,8 @@ def main():
         if args.incomplete_inventory_install:
             return incomplete_inventory_install(iso, folder)
         image = folder / "installed.img"
+        if args.gui:
+            return gui_install(iso, image, folder)
         if args.desktop:
             return desktop_install(iso, image, folder)
         if args.preflight:

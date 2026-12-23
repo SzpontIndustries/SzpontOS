@@ -521,6 +521,11 @@ def deployment_host(folder, binary):
     late_refusal(parent, 'missing\n', 'cannot establish partition identity before GPT write')
     late_refusal(part / 'partuuid', None, 'cannot establish partition identity before GPT write')
     late_refusal(part / 'partuuid', 'ABABABAB-ABAB-4BAB-ABAB-ABABABABABAB\n', 'generated root PARTUUID already in use')
+    # Valid identity, but a different adjacent partition since the preview.
+    (work / 'pending').write_text(f'{uuid.UUID(int=4)}\n')
+    result = subprocess.run([binary, '--pinned'], cwd=work, timeout=5,
+                            env=dict(os.environ, TEST_LATE_NODE=str((part / 'partuuid').resolve())))
+    require(result.returncode == 1 and sparse_digest(image) == before, 'changed selection reached GPT write')
     image.unlink()
     (part / 'partuuid').write_text('12345678-01\n')  # MBR ID on GPT.
     inventory_refused('cannot establish partition identity', '/dev/sdc1')
@@ -1520,7 +1525,8 @@ def installer_host(folder, parser, iso):
                    '-DBLOCK_ROOT="block"', source, source.with_name('install_engine.c'), source.with_name('install_gpt.c'),
                    source.with_name('install_gpt_io.c'), source.with_name('install_io.c'),
                    source.with_name('install_fat32.c'), source.with_name('install_ext2.c'),
-                   source.with_name('install_deploy.c'), source.with_name('install_boot.c'), '-o', binary], check=True)
+                   source.with_name('install_deploy.c'), source.with_name('install_boot.c'),
+                   source.with_name('install_interactive.c'), '-o', binary], check=True)
     root = folder / 'block'
 
     def run(*args, status=0):

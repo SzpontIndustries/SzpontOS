@@ -25,6 +25,11 @@ ani manifestu.
 
 ## Instalacja desktopu w QEMU
 
+`make check-installer-gui-uefi` steruje klawiaturą X11 przez QMP. Po błędnym
+potwierdzeniu i anulowaniu porównuje oba obrazy. Przy poprawnej instalacji
+zamyka okno podczas kopiowania i sprawdza liczniki, końcowy wynik w logu,
+ESP, Ext2 i niezmienność sąsiedniego dysku.
+
 `make check-installer-desktop-uefi` uruchamia pełne `build/szpontos.iso`, wybiera
 desktop w kreatorze i wyłącza gościa. Test porównuje pliki Xorg, SzpontDesktop
 i bibliotek na Ext2 z initramfs, sprawdza `fstab` i znacznik instalacji oraz

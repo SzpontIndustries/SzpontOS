@@ -5,6 +5,7 @@
 #include "install_ext2.h"
 #include "install_fat32.h"
 #include "install_gpt_io.h"
+#include "install_inventory.h"
 #include "../install_commit.h"
 
 typedef enum {
@@ -85,6 +86,7 @@ typedef struct {
 typedef struct {
     install_stage_t stage; /* last stage on success, failing stage otherwise */
     install_state_t state;
+    enum { CLEANUP_NOT_NEEDED, CLEANUP_OK, CLEANUP_FAILED } cleanup;
     install_esp_result_t esp;
     install_root_result_t root;
     /* Aggregate fields for the existing single-component CLI. */
@@ -122,5 +124,8 @@ void install_inspect_root(install_result_t *result, install_target_t *target,
 typedef void (*install_progress_t)(void *context, const install_result_t *snapshot,
                                    uint64_t bytes, unsigned completed, unsigned total);
 install_result_t install_run(const install_request_t *request, install_progress_t progress, void *context);
+/* Pin the sorted selection snapshot through the final pre-GPT scan. */
+install_result_t install_run_checked(const install_request_t *request, install_progress_t progress, void *context,
+                                     const device_t *inventory, int count);
 
 #endif

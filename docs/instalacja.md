@@ -13,6 +13,15 @@ Podłącz pusty dysk o pojemności co najmniej 8706 MiB. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
+Na desktopowym ISO po uruchomieniu X11 wydaj jako root polecenie
+`/usr/bin/szpontinstall-gui`. Strzałkami góra/dół wybierz cały dysk, klawiszem
+Tab zmień profil (domyślnie desktop), a Enterem uruchom sprawdzenie bez zapisu.
+Esc anuluje wybór. Aby rozpocząć instalację, wpisz dokładnie wyświetloną
+ścieżkę i naciśnij Enter. Zmiana inwentarza wymaga ponownego wyboru.
+Po potwierdzeniu zamknięcie okna lub Esc tylko ukrywa instalator. Przed
+wyłączeniem sprawdź wynik i stan sprzątania w `/var/log/szpontinstall-gui.log`
+w systemie live. Dopiero `Installation verified` oznacza sukces.
+
 W konsoli live uruchom jako root `szpontinstall --interactive`, aby wybrać dysk
 z listy, następnie profil (`1` — CLI, `2` — desktop na pełnym ISO) i po
 sprawdzeniu planu potwierdzić dysk pełną ścieżką. Kreator pokazuje

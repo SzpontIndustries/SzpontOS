@@ -887,7 +887,18 @@ int main(int argc, char **argv) {
     late_node = getenv("TEST_LATE_NODE");
     if (late_node) {
         unsigned before = open_descriptors();
-        int rc = installer_main(argc, argv);
+        int rc;
+        if (!strcmp(argv[1], "--pinned")) {
+            device_t *snapshot;
+            int count = install_enumerate(&snapshot, NULL);
+            assert(count >= 2);
+            install_request_t request = {.mode = INSTALL_UEFI, .disk = "/dev/sda", .confirm_erase = "/dev/sda"};
+            install_result_t r = install_run_checked(&request, NULL, NULL, snapshot, count);
+            assert(r.error == INSTALL_CHANGED && r.stage == STAGE_PREFLIGHT);
+            assert(r.state == DISK_UNCHANGED && r.cleanup == CLEANUP_OK);
+            free(snapshot);
+            rc = 1;
+        } else rc = installer_main(argc, argv);
         assert(rc == 1 && prepared && target_opens == (strcmp(argv[1], "--preflight") != 0));
         assert(open_descriptors() == before && !mounts && !unmounts && !syncs);
         assert(access(TARGET, F_OK) && errno == ENOENT);

@@ -345,10 +345,27 @@ done:
 
 typedef struct {
     install_result_t result;
+    const device_t *inventory;
+    int count;
     install_profile_t profile;
     install_progress_t progress;
     void *context;
 } run_t;
+
+static bool inventory_matches(const run_t *run, const device_t *list, int count) {
+    if (!run->inventory) return true;
+    if (count != run->count) return false;
+    for (int i = 0; i < count; i++) {
+        const device_t *a = &run->inventory[i], *b = &list[i];
+        if (strcmp(a->name, b->name) || strcmp(a->parent, b->parent) ||
+            strcmp(a->model, b->model) || strcmp(a->partuuid, b->partuuid) ||
+            strcmp(a->mode, b->mode) || strcmp(a->mounted, b->mounted) ||
+            a->is_partition != b->is_partition || a->size != b->size ||
+            a->start != b->start || a->sector != b->sector || a->partition != b->partition ||
+            (!a->is_partition && strcmp(a->table, b->table))) return false;
+    }
+    return true;
+}
 
 static void begin(run_t *run, install_stage_t stage) {
     run->result.stage = stage;
@@ -380,8 +397,9 @@ static install_error_t revalidate_disk(install_result_t *r, const device_t *befo
 
 /* Reservation protects the target, but other disks can publish partitions
  * while metadata is being prepared. Check the generated ID on the final pass. */
-static install_error_t revalidate_inventory(install_result_t *r, const device_t *before,
+static install_error_t revalidate_inventory(run_t *run, const device_t *before,
                                             const prepared_t *prepared) {
+    install_result_t *r = &run->result;
     device_t *list;
     int count = enumerate(&list, NULL, prepared ? INVENTORY_BEFORE_GPT : INVENTORY_STRICT, r);
     if (count == INCOMPLETE_IDENTITY) return INSTALL_UNSAFE;
@@ -395,6 +413,7 @@ static install_error_t revalidate_inventory(install_result_t *r, const device_t 
         if (!strcmp(list[i].name, before->name)) current = &list[i];
     install_error_t error = has_partition_nodes(list, count, before) ? INSTALL_EXISTING_NODES
                                                                     : revalidate_disk(r, before, current);
+    if (!error && !inventory_matches(run, list, count)) error = INSTALL_CHANGED;
     if (!error && prepared) {
         for (int i = 0; i < count; i++) {
             if (list[i].is_partition && !strcasecmp(list[i].partuuid, prepared->root.partuuid)) {
@@ -411,7 +430,7 @@ static install_error_t revalidate_inventory(install_result_t *r, const device_t 
 static install_error_t reserve(run_t *run, int fd, const device_t *before, bool fresh) {
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0) return INSTALL_RESERVATION;
     begin(run, STAGE_REVALIDATE);
-    if (fresh) return revalidate_inventory(&run->result, before, NULL);
+    if (fresh) return revalidate_inventory(run, before, NULL);
     device_t current = {0};
     load_device(&current, before->name, &(inventory_read_t){0});
     return revalidate_disk(&run->result, before, &current);
@@ -641,7 +660,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         error = prepare_in_memory(r, &prepared, mode != INSTALL_WRITE_GPT && mode != INSTALL_PLAN,
                                   *manifest, *boot, &full);
     }
-    if (!error && (deploy || preflight)) error = revalidate_inventory(r, d, &prepared);
+    if (!error && (deploy || preflight)) error = revalidate_inventory(run, d, &prepared);
     if (!error && fd >= 0) error = write_reserved(run, fd, d->name, &prepared, &full, deploy, *boot != NULL);
     release_full(&full);
     if (fd >= 0) {
@@ -658,7 +677,12 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
 }
 
 install_result_t install_run(const install_request_t *request, install_progress_t progress, void *context) {
-    run_t run = {.progress = progress, .context = context};
+    return install_run_checked(request, progress, context, NULL, 0);
+}
+
+install_result_t install_run_checked(const install_request_t *request, install_progress_t progress, void *context,
+                                     const device_t *inventory, int inventory_count) {
+    run_t run = {.progress = progress, .context = context, .inventory = inventory, .count = inventory_count};
     install_result_t *r = &run.result;
     r->esp = (install_esp_result_t){.check.status = CHECK_NOT_RUN, .cause = ESP_OK};
     r->root = (install_root_result_t){.check.status = CHECK_NOT_RUN, .inspection = INSPECT_UNKNOWN,
@@ -706,10 +730,12 @@ install_result_t install_run(const install_request_t *request, install_progress_
     install_manifest_t *manifest = NULL;
     install_boot_t *boot = NULL;
     install_target_t target = TARGET_UNOWNED;
-    r->error = execute(&run, mode, disk, list, count, &target, &manifest, &boot);
+    r->error = inventory_matches(&run, list, count)
+        ? execute(&run, mode, disk, list, count, &target, &manifest, &boot) : INSTALL_CHANGED;
     install_stage_t last = r->stage;
     begin(&run, STAGE_CLEANUP);
     int cleanup = install_target_release(&target);
+    r->cleanup = cleanup || target == TARGET_MOUNTED || r->error == INSTALL_CLEANUP ? CLEANUP_FAILED : CLEANUP_OK;
     install_boot_release(boot);
     free(manifest);
     free(list);

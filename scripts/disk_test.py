@@ -84,7 +84,7 @@ def assemble_image(image, candidate, part, root):
 class Guest:
     boot_timeout = 40
 
-    def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None, desktop=False):
+    def __init__(self, iso, name, disks, sector, cpus=4, *, fail_write_lba=None, desktop=False, qmp=None):
         self.log = iso.parent / f"partitions-{name}.log"
         self.output = bytearray()
         if desktop:
@@ -92,6 +92,9 @@ class Guest:
         args = ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "2G" if desktop else "512M", "-smp", str(cpus),
                 "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot",
                 "-boot", "d", "-cdrom", str(iso)]
+        if qmp:
+            self.qmp_path = qmp
+            args.extend(["-qmp", f"unix:{qmp},server=on,wait=off"])
         # Leave the third AHCI port to the boot CD.
         require(len(disks) <= 5, "too many AHCI disks")
         for index, (disk, port) in enumerate(zip(disks, (0, 1, 3, 4, 5))):
@@ -150,6 +153,21 @@ class Guest:
         require(actual == status, f"{command}: status {actual}, expected {status}\n{text[-1200:]}")
         return text
 
+    def qmp(self, command, **arguments):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(10)
+            connection.connect(str(self.qmp_path))
+            with connection.makefile("rwb", buffering=0) as channel:
+                require("QMP" in json.loads(channel.readline()), "missing QMP greeting")
+                for request, params in (("qmp_capabilities", {}), (command, arguments)):
+                    channel.write((json.dumps({"execute": request, "arguments": params}) + "\n").encode())
+                    while True:
+                        reply = json.loads(channel.readline())
+                        require("error" not in reply, f"QMP {request}: {reply}")
+                        if "return" in reply:
+                            break
+                return reply["return"]
+
     def interrupt_at(self, command, checkpoint, timeout):
         self.proc.stdin.write((command + "\n").encode())
         self.proc.stdin.flush()
@@ -201,21 +219,6 @@ class UefiGuest(Guest):
                     "firmware": str(code), "profile": "cli installed", "cpus": cpus, "disk": "AHCI", "command": args}
         self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-    def qmp(self, command, **arguments):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
-            connection.settimeout(10)
-            connection.connect(str(self.qmp_path))
-            with connection.makefile("rwb", buffering=0) as channel:
-                require("QMP" in json.loads(channel.readline()), "missing QMP greeting")
-                for request, params in (("qmp_capabilities", {}), (command, arguments)):
-                    channel.write((json.dumps({"execute": request, "arguments": params}) + "\n").encode())
-                    while True:
-                        reply = json.loads(channel.readline())
-                        require("error" not in reply, f"QMP {request}: {reply}")
-                        if "return" in reply:
-                            break
-                return reply["return"]
 
     def flush_errors(self, enabled, release_offset=None):
         """Arm blkdebug after boot, without depending on a count of early flushes."""

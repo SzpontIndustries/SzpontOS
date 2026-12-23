@@ -98,6 +98,7 @@ REQUIRED_BINARIES = [
     "bin/kill",
     "usr/bin/killall",
     "usr/bin/szpontinstall",
+    "usr/bin/szpontinstall-gui",
     "usr/bin/sudo",
     "usr/bin/id",
     "usr/bin/whoami",
