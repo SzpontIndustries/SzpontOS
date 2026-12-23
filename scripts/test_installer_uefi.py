@@ -21,6 +21,7 @@ from uefi_tools import DependencyError, check_tools
 
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
+DEPLOY = INSTALL.replace("--install", "--deploy")
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
 MARKER = "/etc/szpontinstall.commit"
@@ -33,6 +34,8 @@ SYSTEM_STAGES = ("Verifying live system files", "GPT: writing", "FAT32: formatti
                  "ESP: installing", "Root: /dev/", "Deploying ", "Copied:", "Verified:")
 COMMIT_STAGES = ("Writing installation commit", "Verifying installation commit", "Installation complete.")
 STAGES = SYSTEM_STAGES + COMMIT_STAGES
+EXISTING_NODES = "existing partition nodes; installation requires a fresh disk"
+ABORTED = "installation aborted; disk was not modified"
 
 
 def blank(image, size=SIZE):
@@ -242,6 +245,25 @@ def check_rescue(guest, reason):
     require("SzpontOS" in guest.command("uname -s").splitlines(), f"rescue shell: {guest.log}")
 
 
+def check_iso_cleanup(guest, command):
+    mounts = guest.command("mount")
+    require("ext2" not in mounts and "/install" not in mounts, f"{command}: leftover mount\n{mounts}")
+    require("install" not in guest.command("ls /").split(), f"{command}: left /install behind")
+
+
+def check_reinstall_refusals(guest):
+    for command in (PREFLIGHT, INSTALL, DEPLOY):
+        output = guest.command(command, status=1, timeout=40)
+        expected = ([f"szpontinstall: Preflight refused for /dev/sda: {EXISTING_NODES}; no disk changes made"]
+                    if command == PREFLIGHT else
+                    [f"szpontinstall: /dev/sda: {EXISTING_NODES}", f"szpontinstall: {ABORTED}"])
+        diagnostics = [line for line in output.splitlines() if line.startswith("szpontinstall:")]
+        require(diagnostics == expected, f"{command}: unexpected refusal\n{output}")
+        require(not any(stage in output for stage in STAGES), f"{command}: started installation work\n{output}")
+        check_iso_cleanup(guest, command)
+        print(f"PASS interrupted disk refusal: {command}", flush=True)
+
+
 def inspect_from_iso(iso, image, *, committed):
     state = "committed" if committed else "interrupted"
     expected = ("/dev/sda: Root fstab and installation commit match PARTUUID. Bootability not verified."
@@ -249,15 +271,15 @@ def inspect_from_iso(iso, image, *, committed):
                 "/dev/sda: Root fstab matches; no commit marker. An interrupted installation is possible but not proven.")
     before = fingerprint(image)
     with Guest(iso, f"installer-inspect-{state}", [image], 512) as guest:
-        for _ in range(2):
+        for attempt in range(2):
             output = guest.command(INSPECT, status=0)
             diagnoses = [line for line in output.splitlines() if line.startswith("/dev/sda:")]
             require(diagnoses == [expected], output)
-            mounts = guest.command("mount")
-            require("ext2" not in mounts and "/install" not in mounts, mounts)
-            require("install" not in guest.command("ls /").split(), "inspection left /install behind")
+            check_iso_cleanup(guest, INSPECT)
+            if not committed and attempt == 0:
+                check_reinstall_refusals(guest)
         guest.poweroff()
-    require(fingerprint(image) == before, f"ISO inspection changed the {state} disk: {guest.log}")
+    require(fingerprint(image) == before, f"ISO session changed the {state} disk: {guest.log}")
     print(f"PASS repeated read-only ISO inspection of {state} installation", flush=True)
 
 
@@ -419,7 +441,7 @@ def preflight(iso, image):
         require(fingerprint(image) == before, "successful preflight modified target")
         guest.command(INSTALL.split(' --confirm-erase')[0], status=2)
         guest.command('echo occupied > /install')
-        for command in (PREFLIGHT, INSTALL, INSTALL.replace('--install', '--deploy')):
+        for command in (PREFLIGHT, INSTALL, DEPLOY):
             output = guest.command(command, status=1)
             require('/install: private mountpoint already exists' in output and 'GPT: writing' not in output, output)
             require('occupied' in guest.command('cat /install').splitlines(), 'mountpoint obstacle changed')
@@ -447,10 +469,9 @@ def failures(iso, folder):
         disk.seek(MIB)
         disk.write(b"adjacent AHCI disk")
     untouched = fingerprint(neighbor)
-    aborted = "installation aborted; disk was not modified"
     incomplete = "installation incomplete; disk may have been modified"
     cases = (
-        ("partitioned", None, (), "existing partition nodes; installation requires a fresh disk"),
+        ("partitioned", None, (), EXISTING_NODES),
         ("gpt", 1, STAGES[:2], "possible partial GPT write; no rollback", "primary GPT header write failed"),
         ("esp", esp_fault_lba(), STAGES[:5], "GPT written; filesystems may be partially modified",
          "ESP: boot file or metadata write failed"),
@@ -467,9 +488,9 @@ def failures(iso, folder):
             guest.poweroff()
         require(fingerprint(neighbor) == untouched, f"{name}: modified /dev/sdb")
         require(image.stat().st_size == SIZE, f"{name}: target size changed")
-        markers = (*STAGES, *errors, aborted, incomplete)
+        markers = (*STAGES, *errors, ABORTED, incomplete)
         observed = re.findall("|".join(map(re.escape, markers)), output)
-        require(observed == [*stages, *errors, aborted if fault is None else incomplete], output)
+        require(observed == [*stages, *errors, ABORTED if fault is None else incomplete], output)
         if fault is None:
             require(fingerprint(image) == before, "refusal modified target")
         elif name == "gpt":

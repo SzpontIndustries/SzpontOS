@@ -421,7 +421,9 @@ Przed testami trwałości etap `inspect-committed` (także w `make check-install
 
 Po zakończeniu procesu test sprawdza na tymczasowym obrazie sparse obie kopie GPT, ESP, Ext2 (`e2fsck -fn`), pliki systemowe, `/etc/fstab` i brak `/etc/szpontinstall.commit`. Następnie ponownie uruchamia ISO z tym samym dyskiem. Przy zgodnym `fstab` i braku znacznika diagnoza ma wskazywać, że przerwanie instalacji jest możliwe, ale nie zostało dowiedzione.
 
-W obu przypadkach test dwukrotnie wykonuje `/usr/bin/szpontinstall --inspect --disk /dev/sda` w jednej sesji ISO. Za każdym razem wymaga kodu 0, identycznej oczekiwanej diagnozy, braku montowań Ext2 i usunięcia prywatnego `/install`. Po wyłączeniu gościa porównuje SHA-256 całego obrazu z wartością sprzed sesji.
+W obu przypadkach test dwukrotnie wykonuje `/usr/bin/szpontinstall --inspect --disk /dev/sda` w jednej sesji ISO. Za każdym razem wymaga kodu 0 i identycznej oczekiwanej diagnozy.
+
+Na przerwanym systemie między inspekcjami test wywołuje kolejno `--preflight`, `--install` i `--deploy` dla `/dev/sda`. Oba polecenia destrukcyjne otrzymują poprawne `--confirm-erase /dev/sda`. Każde polecenie musi zakończyć się kodem 1 z przyczyną `existing partition nodes; installation requires a fresh disk`, zanim rozpocznie weryfikację źródła, zapis GPT, formatowanie, wdrażanie lub zapis znacznika. Preflight potwierdza brak zmian, a `--install` i `--deploy` zgłaszają `installation aborted; disk was not modified`. Po każdej inspekcji i odmowie test sprawdza, czy nie pozostały montowania Ext2 ani prywatny katalog `/install`. Po wyłączeniu gościa porównuje SHA-256 całego obrazu z wartością sprzed sesji.
 
 Na koniec OVMF uruchamia przerwaną instalację bez ISO przez domyślny wpis Limine. PID 1 ma wskazać właściwy PARTUUID i przejść do rescue na ramfs bez przełączenia root. W `build/cli-interruption/` pozostają osobne pliki `.log` i `.json` dla przerwania (`partitions-installer-interruption`), diagnostyki (`partitions-installer-inspect-interrupted`) i rescue (`uefi-4cpu-installer-interruption`).
 

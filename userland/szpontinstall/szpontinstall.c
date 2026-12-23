@@ -291,7 +291,7 @@ static int run(install_request_t request, const char *option) {
             return 1;
         }
         fprintf(stderr, "szpontinstall: %s: %s\n", disk, error);
-        if (mode == INSTALL_UEFI)
+        if (mode == INSTALL_UEFI || (mode == INSTALL_DEPLOY && r.state == DISK_UNCHANGED))
             fprintf(stderr, "szpontinstall: %s\n", r.state != DISK_UNCHANGED
                     ? "installation incomplete; disk may have been modified"
                     : "installation aborted; disk was not modified");
