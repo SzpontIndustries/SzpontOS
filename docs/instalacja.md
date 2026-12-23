@@ -7,6 +7,15 @@ i podłączonym pustym dyskiem o pojemności co najmniej 8706 MiB. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
+W konsoli live uruchom jako root `szpontinstall --interactive`, aby wybrać dysk
+z listy i po sprawdzeniu planu potwierdzić go pełną ścieżką. Kreator pokazuje
+etap i czas od rozpoczęcia instalacji. Przy kopiowaniu i weryfikacji Ext2
+wyświetla liczbę przetworzonych wpisów manifestu; pozostałe etapy, takie jak
+zapis ESP czy synchronizacja, pokazuje bez procentów. Przy błędzie podaje etap
+awarii i informuje, czy rozpoczęto zapis na dysk.
+
+Te same czynności można wykonać poleceniami nieinteraktywnymi opisanymi poniżej.
+
 W powłoce live jako root sprawdź źródło instalacji i listę urządzeń.
 `--verify-source` sprawdza system live i pliki rozruchowe UEFI bez wskazywania dysku.
 

@@ -31,7 +31,7 @@ int install_target_release(install_target_t *target);
  * containing "SZPONTINSTALL 1\nPARTUUID=<canonical lowercase root PARTUUID>\n".
  * With szpontinstall.require_commit, PID 1 rejects a missing, unreadable or invalid
  * marker and stays in rescue. Explicit rescue and unflagged boots skip this check. */
-enum deploy_phase { COPY_SYSTEM, VERIFY_SYSTEM, WRITE_COMMIT, VERIFY_COMMIT };
+enum deploy_phase { COPY_SYSTEM, VERIFY_SYSTEM, WRITE_COMMIT, VERIFY_COMMIT, SYNC_SYSTEM, SYNC_COMMIT };
 typedef void (*deploy_progress_t)(void *context, enum deploy_phase phase, uint64_t bytes,
                                   unsigned completed, unsigned total);
 int install_deploy(const install_manifest_t *manifest, const char *device, const install_root_t *root,

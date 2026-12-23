@@ -422,6 +422,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
         if (deploy_fstab(table, TARGET "/" FSTAB, verify)) return -1;
     }
     if (verify) return 0;
+    if (progress) progress(context, phase == WRITE_COMMIT ? SYNC_COMMIT : SYNC_SYSTEM, 0, 0, 0);
     int fd = open(TARGET, O_RDONLY | O_DIRECTORY);
     if (fd < 0) return io_failure("open for sync", TARGET);
     int rc = fsync(fd) ? io_failure("filesystem sync", TARGET) : 0;

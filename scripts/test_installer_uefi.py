@@ -27,6 +27,8 @@ from uefi_tools import DependencyError, check_tools
 
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
+WIZARD = ("echo 1 > /tmp/wizard-input; echo /dev/sda >> /tmp/wizard-input; "
+          "/usr/bin/szpontinstall --interactive < /tmp/wizard-input")
 DEPLOY = INSTALL.replace("--install", "--deploy")
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
@@ -58,6 +60,33 @@ def blank(image, size=SIZE):
 
 def check_stages(output, expected):
     require(all(stage in output for stage in expected) and sorted(expected, key=output.index) == list(expected), output)
+
+
+def check_wizard_progress(iso, output):
+    start = output.find("Installing on /dev/sda")
+    require(start >= 0, output)
+    output = output[start:]
+    check_stages(output, ("Installing on /dev/sda", "GPT: writing partition table",
+                          "ESP: writing and verifying UEFI boot files", "Ext2: copying system",
+                          "Ext2: synchronizing system files", "Ext2: verifying system",
+                          "Writing installation commit", "Ext2: synchronizing installation commit",
+                          "Verifying installation commit", "Cleaning up mountpoint", "Installation complete."))
+    with tarfile.open(iso.parent / "initramfs.tar") as live:
+        header = live.extractfile("etc/szpontinstall.manifest").read(16)
+    magic, count, _ = struct.unpack("<8sII", header)
+    require(magic == b"SZDEP001" and count > 0, "missing live manifest entries")
+    for phase in ("copying", "verifying"):
+        rows = re.findall(rf"^Ext2: {phase} system: (\d+)/(\d+) manifest entries \((\d+)%\)"
+                          r" \[elapsed (\d+)\.(\d) s\]$", output, re.M)
+        done = [int(row[0]) for row in rows]
+        require(done and done[0] == 0 and done[-1] == count and done == sorted(set(done)), output)
+        require(all(int(total) == count and int(percent) == int(n) * 100 // count
+                    for n, total, percent, _, _ in rows), output)
+        elapsed = [int(seconds) * 10 + int(tenths) for _, _, _, seconds, tenths in rows]
+        require(all(b - a >= 10 for a, b in zip(elapsed, elapsed[1:-1])), output)
+    require(all(re.match(r"^Ext2: (copying|verifying) system: ", line)
+                for line in output.splitlines() if "%" in line), output)
+    require(re.search(r"^Installation complete\..*\[elapsed \d+\.\d s\]", output, re.M), output)
 
 
 def install(iso, image):
@@ -950,10 +979,14 @@ def preflight(iso, image):
             output = guest.command(command, status=1)
             require('/install: private mountpoint already exists' in output and 'GPT: writing' not in output, output)
             require('occupied' in guest.command('cat /install').splitlines(), 'mountpoint obstacle changed')
+        output = guest.command(WIZARD, status=1)
+        require("failed at Checking target availability: private mountpoint unavailable" in output
+                and "Disk writes did not start; disk was not modified." in output
+                and "Installation complete." not in output, output)
         require(fingerprint(image) == before, 'occupied mountpoint refusal modified target')
         guest.command('rm /install')
-        output = guest.command(INSTALL, timeout=300)
-        check_stages(output, STAGES)
+        output = guest.command(WIZARD, timeout=300)
+        check_wizard_progress(iso, output)
         require('install' not in guest.command('ls /').split(), 'installer left /install behind')
         installed = fingerprint(image)
         output = guest.command(PREFLIGHT, status=1)
@@ -964,7 +997,7 @@ def preflight(iso, image):
         guest.command('umount /mnt')
         guest.poweroff()
     require(fingerprint(small) == untouched and fingerprint(image) == installed, 'refusal modified disk')
-    print("PASS preflight: unchanged images and same-session --install", flush=True)
+    print("PASS preflight: unchanged images and same-session wizard installation", flush=True)
 
 
 def adjacent_disk(folder):
@@ -1014,6 +1047,19 @@ def failures(iso, folder):
         else:
             check_esp_failure(image, folder)
         print(f"PASS --install {name}: exit 1, stage boundary, offline state and neighbor", flush=True)
+
+    image = folder / "target-wizard-gpt.img"
+    blank(image)
+    with Guest(iso, "installer-wizard-gpt", [image, neighbor], 512, fail_write_lba=1) as guest:
+        output = guest.command(WIZARD, status=1, timeout=300)
+        check_stages(output, ("Installing on /dev/sda", "GPT: writing partition table",
+                              "failed at GPT: writing partition table: primary GPT header write failed",
+                              "Disk writes started; disk may have been partially modified."))
+        require("Installation complete." not in output and "FAT32: formatting ESP" not in output, output)
+        guest.poweroff()
+    prepared_gpt(image, failed_primary_header=True)
+    require(fingerprint(neighbor) == untouched, "wizard GPT failure modified /dev/sdb")
+    print("PASS wizard GPT failure: failing stage and write status retained", flush=True)
 
 
 def m3_inputs(iso):

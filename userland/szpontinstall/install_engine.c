@@ -359,7 +359,8 @@ static void deployment_progress(void *context, enum deploy_phase phase, uint64_t
     run_t *run = context;
     static const install_stage_t stages[] = {
         [COPY_SYSTEM] = STAGE_COPY, [VERIFY_SYSTEM] = STAGE_VERIFY,
-        [WRITE_COMMIT] = STAGE_COMMIT, [VERIFY_COMMIT] = STAGE_VERIFY_COMMIT
+        [WRITE_COMMIT] = STAGE_COMMIT, [VERIFY_COMMIT] = STAGE_VERIFY_COMMIT,
+        [SYNC_SYSTEM] = STAGE_SYNC_SYSTEM, [SYNC_COMMIT] = STAGE_SYNC_COMMIT
     };
     run->result.stage = stages[phase];
     if (run->progress) run->progress(run->context, &run->result, bytes, completed, total);

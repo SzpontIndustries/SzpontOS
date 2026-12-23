@@ -3,6 +3,7 @@
 
 #include "install_engine.h"
 
-int install_interactive(void (*warning)(const char *path), install_progress_t progress);
+int install_interactive(void (*warning)(const char *path),
+                        const char *(*diagnostic)(const install_result_t *, install_mode_t));
 
 #endif

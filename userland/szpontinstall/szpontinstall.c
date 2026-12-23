@@ -238,11 +238,13 @@ static const char *diagnostic(const install_result_t *r, install_mode_t mode) {
         return esp_diagnostic(&r->esp);
     switch (r->error) {
     case INSTALL_OK: return NULL;
+    case INSTALL_PERMISSION: return "installation requires root (EUID 0)";
     case INSTALL_ENUMERATION: return r->stage == STAGE_PLAN ? "cannot enumerate " BLOCK_ROOT
                                       : "cannot revalidate existing partition nodes under reservation";
     case INSTALL_NOT_FOUND: return "disk not found";
     case INSTALL_EXISTING_NODES: return "existing partition nodes; installation requires a fresh disk";
     case INSTALL_TARGET: return r->stage == STAGE_TARGET ? "private mountpoint unavailable" : "cannot prepare private mountpoint";
+    case INSTALL_SOURCE: return "live system source verification failed";
     case INSTALL_BOOT_SOURCE: return "UEFI boot source verification failed";
     case INSTALL_OPEN: return "cannot open disk for reading and writing";
     case INSTALL_RESERVATION: return "cannot reserve whole disk for exclusive writing";
@@ -531,7 +533,7 @@ int main(int argc, char **argv) {
     install_mode_t mode = 0;
     bool list = false;
     if (argc == 2 && !strcmp(argv[1], "--interactive"))
-        return install_interactive(inventory_warning, progress);
+        return install_interactive(inventory_warning, diagnostic);
     if (argc == 2 && !strcmp(argv[1], "--verify-source"))
         return run((install_request_t){.mode = INSTALL_VERIFY_SOURCE}, "--verify-source");
     if (argc == 2 && !strcmp(argv[1], "--help")) {
