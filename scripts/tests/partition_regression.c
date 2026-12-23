@@ -824,6 +824,18 @@ int test_open(const char *path, int flags, ...) {
         return device_fd;
     }
     CHECK(flags == (O_RDONLY | O_NONBLOCK));
+    if (reserved && !strcmp(path, "block/sdc1/parent")) {
+        bool resolving = rescanned && fcntl(device_fd, F_GETFD) == -1 && errno == EBADF;
+        if (strstr(cli_case, "-inventory") || (rescanned && !strcmp(cli_case, "install-publish")) ||
+            (resolving && !strcmp(cli_case, "install-resolve"))) {
+            errno = EIO;
+            return -1;
+        }
+        if (resolving && !strcmp(cli_case, "install-orphan")) {
+            errno = ENOENT;
+            return -1;
+        }
+    }
     return open(path, flags);
 }
 
@@ -989,10 +1001,11 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
     }
     char *args[] = {"szpontinstall", installing ? "--install" : gpt ? "--write-gpt" : "--prepare-disk",
                     "--disk", "/dev/sda", "--confirm-erase", "/dev/sda", NULL};
-    if (strstr(scenario, "-blocks") || strstr(scenario, "-inodes")) {
+    if (strstr(scenario, "-blocks") || strstr(scenario, "-inodes") || strstr(scenario, "-inventory")) {
         if (!installing) args[1] = "--deploy";
         CHECK(installer_main(6, args) == 1);
         CHECK(reserved && !target_checks && !writes && !rescanned && !deployed);
+        if (strstr(scenario, "-inventory")) CHECK(!fat_buffers && !uuid_requests);
         CHECK(fcntl(device_fd, F_GETFD) == -1 && errno == EBADF);
         return;
     }
@@ -1008,7 +1021,7 @@ static void installer_sequence(const char *scenario, uint64_t sector, uint64_t t
         }
         CHECK(reserved && writes && target_checks == 4 && fat_buffers == 2 && fat_releases == 2 && releases == 1);
         CHECK(rescanned == (strcmp(scenario, "install-esp") != 0));
-        CHECK(deployed == (rescanned && strcmp(scenario, "install-rescan") != 0));
+        CHECK(deployed == (!strcmp(scenario, "install") || !strcmp(scenario, "install-deploy")));
         return;
     }
     CHECK(installer_main(6, args) == !(gpt || success));

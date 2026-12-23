@@ -105,7 +105,7 @@ static bool valid_uuid(const char *s, uint64_t number, const char *table) {
 }
 
 static int visible(const struct dirent *entry) {
-    return entry->d_name[0] != '.';
+    return strcmp(entry->d_name, ".") && strcmp(entry->d_name, "..");
 }
 
 static const char *table_status(const char *value);
@@ -163,6 +163,19 @@ static void validate_partition(device_t *p, const device_t *list, int count) {
         p->start = p->size = 0;
 }
 
+/* Any unresolved partition could conceal a duplicate root PARTUUID. Only
+ * a known MBR parent permits a partition without a disk signature. */
+static bool complete_identities(const device_t *list, int count) {
+    for (int i = 0; i < count; i++) {
+        const device_t *p = &list[i];
+        if (p->is_partition && (!p->disk || (!p->partuuid[0] && strcmp(p->disk->table, "mbr"))))
+            return false;
+    }
+    return true;
+}
+
+enum { INCOMPLETE_IDENTITY = -2 };
+
 static int enumerate(device_t **devices, void (*warning)(const char *), bool strict) {
     inventory_read_t inventory = {.warning = warning};
     struct dirent **entries;
@@ -184,6 +197,10 @@ static int enumerate(device_t **devices, void (*warning)(const char *), bool str
     }
     for (int i = 0; i < valid; i++)
         if (list[i].is_partition) validate_partition(&list[i], list, valid);
+    if (strict && !complete_identities(list, valid)) {
+        free(list);
+        return INCOMPLETE_IDENTITY;
+    }
     *devices = list;
     return count && !list ? -1 : valid;
 }
@@ -355,11 +372,12 @@ static bool published_layout(const device_t *list, int count, const char *name,
 }
 
 /* A publication failure does not undo verified on-disk preparation. */
-static install_publication_t rescan_reserved(int fd, const char *name, layout_t plan, const uint8_t *metadata) {
+static install_publication_t rescan_reserved(int fd, const char *name, layout_t plan, const uint8_t *metadata,
+                                             bool deploy) {
     if (ioctl(fd, SZPONT_BLK_RESCAN_RESERVED, NULL) != 0)
         return errno == EEXIST ? PUBLICATION_EXISTING : PUBLICATION_FAILED;
     device_t *list;
-    int count = install_enumerate(&list, NULL);
+    int count = enumerate(&list, NULL, deploy);
     if (count < 0) return PUBLICATION_UNREADABLE;
     bool matches = published_layout(list, count, name, plan, metadata);
     free(list);
@@ -377,7 +395,8 @@ static const char *select_root(install_result_t *r, const device_t *list, int co
 
 static const char *resolve_root(install_result_t *r, const char *name, const prepared_t *prepared) {
     device_t *list;
-    int count = install_enumerate(&list, NULL);
+    int count = enumerate(&list, NULL, true);
+    if (count == INCOMPLETE_IDENTITY) return "cannot establish partition identity";
     if (count < 0) return "cannot rediscover deployment target";
     const char *error = "stale, mounted or mismatched deployment target";
     const device_t *root = NULL;
@@ -420,21 +439,25 @@ static install_error_t reserve(run_t *run, int fd, const device_t *before, bool 
     if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0) return INSTALL_RESERVATION;
     begin(run, STAGE_REVALIDATE);
     device_t current = {0};
-    load_device(&current, before->name, &(inventory_read_t){0});
+    if (fresh) {
+        device_t *list;
+        int count = enumerate(&list, NULL, true);
+        if (count < 0) return INSTALL_ENUMERATION;
+        bool existing = has_partition_nodes(list, count, before);
+        for (int i = 0; i < count; i++)
+            if (!strcmp(list[i].name, before->name)) current = list[i];
+        free(list);
+        if (existing) return INSTALL_EXISTING_NODES;
+        if (!current.name[0] || current.is_partition) return INSTALL_CHANGED;
+    } else {
+        load_device(&current, before->name, &(inventory_read_t){0});
+    }
     layout_t plan;
     run->result.detail = plan_layout(&current, &plan);
     if (run->result.detail) return INSTALL_UNSAFE;
     if (current.size != before->size || current.sector != before->sector ||
         strcmp(current.table, before->table) || strcmp(current.model, before->model))
         return INSTALL_CHANGED;
-    if (fresh) {
-        device_t *list;
-        int count = install_enumerate(&list, NULL);
-        if (count < 0) return INSTALL_ENUMERATION;
-        bool existing = has_partition_nodes(list, count, &current);
-        free(list);
-        if (existing) return INSTALL_EXISTING_NODES;
-    }
     return INSTALL_OK;
 }
 
@@ -462,7 +485,7 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
         if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
     }
     begin(run, STAGE_PUBLISH);
-    r->publication = rescan_reserved(fd, name, r->plan, prepared->metadata);
+    r->publication = rescan_reserved(fd, name, r->plan, prepared->metadata, deploy);
     return deploy && r->publication != PUBLICATION_READY ? INSTALL_PUBLICATION : INSTALL_OK;
 }
 
@@ -483,11 +506,6 @@ static install_error_t inspect_layout(run_t *run, const device_t *disk, const de
     const device_t *root = NULL;
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
-        if (!p->is_partition) continue;
-        if (!p->disk || (!p->partuuid[0] && strcmp(p->disk->table, "mbr"))) {
-            r->detail = "cannot establish partition identity";
-            return INSTALL_UNSAFE;
-        }
         if (p->disk != disk) continue;
         if (strcmp(p->mounted, "0") || strcmp(p->mode, disk->mode) || !p->start || !p->size ||
             !p->sector || !p->partition || !strcmp(disk->table, "unrecognized")) {
@@ -662,7 +680,13 @@ install_result_t install_run(const install_request_t *request, install_progress_
     int count = 0;
     if (mode != INSTALL_VERIFY_SOURCE) {
         begin(&run, STAGE_PLAN);
-        count = enumerate(&list, request->inventory_warning, inspecting(mode));
+        bool strict = inspecting(mode) || mode == INSTALL_PREFLIGHT || mode == INSTALL_DEPLOY || mode == INSTALL_UEFI;
+        count = enumerate(&list, request->inventory_warning, strict);
+        if (count == INCOMPLETE_IDENTITY) {
+            r->detail = "cannot establish partition identity";
+            r->error = INSTALL_UNSAFE;
+            return *r;
+        }
         if (count < 0) {
             r->error = INSTALL_ENUMERATION;
             return *r;

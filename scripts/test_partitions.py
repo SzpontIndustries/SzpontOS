@@ -352,11 +352,52 @@ def deployment_host(folder, root, cc, cli):
     (work / 'loader').rename(loader)
     child = work / 'block/sda1'
     child.mkdir()
+    (disk / 'partition_table').write_text('mbr\n')
     (child / 'parent').write_text('sda\n')
     check_preflight('existing partition nodes')
     result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
     require(result.returncode == 1 and 'fresh disk' in result.stderr, result.stderr)
     shutil.rmtree(child)
+    (disk / 'partition_table').write_text('unrecognized\n')
+
+    def inventory_refused(reason):
+        for command in (preflight, args, ('--deploy', *args[1:])):
+            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+            summary = 'no disk changes made' if command == preflight else 'disk was not modified'
+            require(result.returncode == 1 and reason in result.stderr and summary in result.stderr
+                    and 'Verifying live' not in result.stdout and 'GPT: writing' not in result.stdout
+                    and not os.path.lexists(mountpoint), result)
+
+    invalid = work / 'block/bad name'
+    invalid.mkdir()
+    inventory_refused('cannot enumerate')
+    invalid.rmdir()
+    neighbor = work / 'block/sdc'
+    shutil.copytree(disk, neighbor)
+    (neighbor / 'partition_table').write_text('gpt\n')
+    part = work / 'block/sdc1'
+    (part / 'queue').mkdir(parents=True)
+    for key, value in {'partition': 1, 'start': 2048, 'size': 2048, 'queue/logical_block_size': 512,
+                       'ro': 0, 'mounted': 0, 'partuuid': uuid.UUID(int=3)}.items():
+        (part / key).write_text(f'{value}\n')
+    parent = part / 'parent'
+    parent.mkdir()  # EISDIR even when running as root.
+    inventory_refused('cannot enumerate')
+    listing = subprocess.run([binary, '--list'], cwd=work, text=True, capture_output=True, timeout=5)
+    require(listing.returncode == 0 and 'cannot read block/sdc1/parent' in listing.stderr
+            and '/dev/sda' in listing.stdout and 'Parent disk unavailable:' in listing.stdout, listing)
+    parent.rmdir()
+    parent.write_text('missing\n')
+    inventory_refused('cannot establish partition identity')
+    parent.write_text('sdc\n')
+    check_preflight()
+    (part / 'partuuid').write_text('12345678-01\n')  # MBR ID on GPT.
+    inventory_refused('cannot establish partition identity')
+    (part / 'partuuid').unlink()
+    inventory_refused('cannot establish partition identity')
+    # Keep this unsigned MBR neighbor through the hosted installation runs.
+    (neighbor / 'partition_table').write_text('mbr\n')
+    check_preflight()
     # Bypass generator checks while preserving ordering, record layout and CRC.
     record = struct.Struct('<IIHHHc256s104sx')
     rows = list(record.iter_unpack(original[16:]))
@@ -536,12 +577,14 @@ def install_host(work, parser, sector):
             disk.write(b'\xa5' * MIB)
         before = [digest(image, offset, MIB) for offset in ends]
         for mode in ('deploy', 'install'):
-            for resource in ('blocks', 'inodes'):
-                case = f'{mode}-{resource}'
+            for fault in ('blocks', 'inodes', 'inventory'):
+                case = f'{mode}-{fault}'
                 result = subprocess.run([parser, 'installer', case, str(sector), str(total)], cwd=work,
                                         stdin=disk, capture_output=True, text=True, timeout=15)
-                require(result.returncode == 0 and 'insufficient Ext2 capacity: required' in result.stderr
-                        and 'available' in result.stderr and 'disk was not modified' in result.stderr
+                reason = ('cannot revalidate existing partition nodes' if fault == 'inventory' else
+                          'insufficient Ext2 capacity: required')
+                require(result.returncode == 0 and reason in result.stderr
+                        and (fault == 'inventory' or 'available' in result.stderr) and 'disk was not modified' in result.stderr
                         and 'GPT: writing' not in result.stdout, f'{case}: {result.stderr} {result.stdout}')
                 require(before == [digest(image, offset, MIB) for offset in ends], f'{case}: GPT regions changed')
                 require(not os.path.lexists(work / 'mountdir'), f'{case}: leaked mountpoint')
@@ -550,6 +593,9 @@ def install_host(work, parser, sector):
                         ('install-reserve', 'cannot reserve whole disk'), ('install-write-gpt', 'partial GPT write'),
                         ('install-write-fat', 'FAT32: metadata write failed'), ('install-write-ext', 'Ext2: metadata write failed'),
                         ('install-esp', 'ESP: verification read failed'), ('install-rescan', 'rescan failed'),
+                        ('install-publish', 'Cannot rediscover partitions in SysFS'),
+                        ('install-resolve', 'cannot rediscover deployment target'),
+                        ('install-orphan', 'cannot establish partition identity'),
                         ('install-deploy', 'deployment incomplete'), ('install', None)]:
         with image.open('w+b', buffering=0) as disk:
             disk.truncate(total * sector)
@@ -558,6 +604,8 @@ def install_host(work, parser, sector):
             require(result.returncode == 0 and ('Installation complete.' in result.stdout) == (case == 'install'),
                     f'{case}: {result.stderr} {result.stdout}')
             require(not os.path.lexists(work / 'mountdir'), f'{case}: leaked mountpoint')
+            if case in ('install-publish', 'install-resolve', 'install-orphan'):
+                require('Deploying' not in result.stdout and 'GPT: writing' in result.stdout, result)
             if error:
                 summary = ('disk was not modified' if case == 'install-reserve' else
                            'installation incomplete; disk may have been modified')
