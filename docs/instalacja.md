@@ -14,7 +14,7 @@ utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
 Na desktopowym ISO otwórz **SzpontOS Installation Preview** z menu aplikacji
-lub uruchom `/usr/bin/szpontinstall-preview`. Wybierz cały dysk i profil,
+lub uruchom `/usr/bin/szpontinstall-gui`. Wybierz cały dysk i profil,
 następnie **Check profile**, aby sprawdzić pliki systemu i zobaczyć plan GPT.
 Lista istniejących partycji służy tylko do odczytu. **Refresh (F5)** usuwa
 wybór dysku i wynik sprawdzenia. Esc zamyka podgląd bez zapisu na dyskach.

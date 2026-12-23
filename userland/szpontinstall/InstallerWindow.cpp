@@ -1,5 +1,4 @@
 #include <SzpontUI/SzpontUI.hpp>
-#include <X11/keysym.h>
 #include <cerrno>
 #include <cstdlib>
 #include <sys/wait.h>
@@ -8,7 +7,7 @@
 
 using namespace SzpontUI;
 
-class PreviewWindow final : public Window {
+class InstallerWindow final : public Window {
     install_view_t view{};
     std::shared_ptr<ListBox> disks = std::make_shared<ListBox>();
     std::shared_ptr<ListBox> partitions = std::make_shared<ListBox>();
@@ -111,8 +110,8 @@ class PreviewWindow final : public Window {
     }
 
 public:
-    PreviewWindow() : Window({ui_px(800), ui_px(510)}, "SzpontOS Installation Preview") {
-        set_app_id("szpontinstall-preview");
+    InstallerWindow() : Window({ui_px(800), ui_px(510)}, "SzpontOS Installer") {
+        set_app_id("szpontinstall-gui");
         for (auto &w : std::vector<std::shared_ptr<Widget>>{disks, partitions, profiles, refresh, check}) add_child(w);
         disks->on_selected.connect([this](int i) { select_disk(i); });
         profiles->on_selected.connect([this](int) { if (view.selected) reset("Profile changed. Run the check again."); });
@@ -122,7 +121,7 @@ public:
         reload();
     }
 
-    ~PreviewWindow() override {
+    ~InstallerWindow() override {
         if (channel >= 0) {
             Application::instance()->unwatch_fd(channel);
             ::close(channel);
@@ -159,8 +158,8 @@ public:
     }
 
     void on_key_down(KeyEvent &event) override {
-        if (event.keysym() == XK_F5) reload();
-        else if (event.keysym() == XK_Escape) close();
+        if (event.keysym() == 0xffc2) reload();
+        else if (event.keysym() == 0xff1b) close();
         else Window::on_key_down(event);
     }
 };
@@ -168,7 +167,7 @@ public:
 int main(int argc, char **argv) {
     if (!getenv("DISPLAY")) setenv("DISPLAY", ":0", 1);
     Application app(argc, argv);
-    auto window = std::make_shared<PreviewWindow>();
+    auto window = std::make_shared<InstallerWindow>();
     window->show();
     return app.exec();
 }

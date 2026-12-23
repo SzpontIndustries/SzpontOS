@@ -138,7 +138,7 @@ class InstallerPayload(unittest.TestCase):
         subprocess.run(['cc', '-shared', '-nostdlib', '-fPIC', '-Wl,-soname,libszpontinstall.so',
                         '-x', 'c', '-', '-o', self.engine], check=True, text=True,
                        input=''.join(f'void {name}(void) {{}}\n' for name in api))
-        for suffix, symbol in zip(('', '-gui', '-preview'), api):
+        for suffix, symbol in zip(('', '-gui'), api):
             self.link_client(suffix, symbol)
 
     def link_client(self, suffix, symbol, *extra):
@@ -148,9 +148,9 @@ class InstallerPayload(unittest.TestCase):
                        text=True, check=True)
 
     def test_installer_elf(self):
-        preview = self.root / 'usr/bin/szpontinstall-preview'
-        shutil.copy(self.kernel, preview)
-        with self.assertRaisesRegex(RuntimeError, 'szpontinstall-preview: expected DT_NEEDED'):
+        gui = self.root / 'usr/bin/szpontinstall-gui'
+        shutil.copy(self.kernel, gui)
+        with self.assertRaisesRegex(RuntimeError, 'szpontinstall-gui: expected DT_NEEDED'):
             layout.verify_installer(self.root, False)
         self.link_client('', 'install_run', self.root / 'usr/lib/libX11.so')
         with self.assertRaisesRegex(RuntimeError, 'unexpected DT_NEEDED.*libX11'):

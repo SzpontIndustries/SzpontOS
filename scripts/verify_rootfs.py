@@ -64,8 +64,7 @@ def verify_installer(root, cli):
     library = f'lib/{INSTALL_LIBRARY}'
     clients = {'usr/bin/szpontinstall': 'install_run'}
     if not cli:
-        clients.update({'usr/bin/szpontinstall-gui': 'install_run_checked',
-                        'usr/bin/szpontinstall-preview': 'install_preview'})
+        clients.update({'usr/bin/szpontinstall-gui': 'install_preview'})
     for name in (library, *clients):
         needed, info = read_dynamic(name, target_path(root, name), symbols=True)
         if name in (library, 'usr/bin/szpontinstall'):
@@ -147,7 +146,6 @@ REQUIRED_BINARIES = [
     "usr/bin/killall",
     "usr/bin/szpontinstall",
     "usr/bin/szpontinstall-gui",
-    "usr/bin/szpontinstall-preview",
     "usr/bin/sudo",
     "usr/bin/id",
     "usr/bin/whoami",
@@ -220,7 +218,7 @@ DESKTOP_ASSETS = [
     "usr/share/icons/Szpont/index.theme",
 ] + [
     f"usr/share/applications/{name}.desktop"
-    for name in ("szpontsettings", "szpontedit", "szpontcalc", "szpontinstall-preview")
+    for name in ("szpontsettings", "szpontedit", "szpontcalc", "szpontinstall-gui")
 ] + [
     f"usr/share/icons/Szpont/{size}x{size}/apps/{name}.png"
     for size in (24, 32, 48, 64, 128)

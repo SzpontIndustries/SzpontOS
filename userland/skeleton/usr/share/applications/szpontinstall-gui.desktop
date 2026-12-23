@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SzpontOS Installer
+Comment=Install SzpontOS to a UEFI disk
+Exec=/usr/bin/szpontinstall-gui
+Icon=szpont
+Categories=System;
+Terminal=false
