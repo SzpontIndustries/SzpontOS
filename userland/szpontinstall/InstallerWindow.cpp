@@ -120,8 +120,9 @@ class InstallerWindow final : public Window {
     void start_check() {
         if (page != Select || !view.selected) return;
         auto profile = profiles->selected() == 1 ? PROFILE_DESKTOP : PROFILE_CLI;
-        controller = install_gui_preflight(&view, profile, Application::instance()->backend().connection_fd());
-        if (!controller) return reset("Cannot start preflight.");
+        const char *error;
+        controller = install_gui_preflight(&view, profile, Application::instance()->backend().connection_fd(), &error);
+        if (!controller) return reset(error ? error : "Cannot start preflight.");
         fprintf(stderr, "GUI checking %s profile=%s\n", path.c_str(), profile == PROFILE_DESKTOP ? "desktop" : "cli");
         reset("Checking disk layout, system files and UEFI boot files...");
         page = Checking;
@@ -130,7 +131,9 @@ class InstallerWindow final : public Window {
     }
 
     void confirm() {
-        if (!install_gui_install(controller, input.c_str())) {
+        const char *error;
+        if (!install_gui_install(controller, input.c_str(), &error)) {
+            if (error) return return_to_selection(error);
             return return_to_selection(input == path ? "Cannot start installation. Run the check again."
                                                      : "Request failed: confirmation did not match");
         }

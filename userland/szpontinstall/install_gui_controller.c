@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_gui_controller.h"
+#include "install_gui_log.h"
 #include <errno.h>
 #include <signal.h>
 #include <stdio.h>
@@ -16,21 +17,17 @@ struct install_gui_controller {
     pid_t child;
     size_t used;
     install_gui_update_t next;
-    bool writing, passed;
+    bool writing, passed, log_close_failed;
 };
 
 typedef struct {
     progress_view_t view;
     const char *path;
     int fd;
-    FILE *log;
+    gui_log_t log;
 } worker_t;
 
 static void publish(worker_t *w, const install_gui_update_t *u) {
-    if (w->log) {
-        fprintf(w->log, "%s %s %s\n", w->path, u->message, u->outcome);
-        fflush(w->log);
-    }
     /* Keep installing and logging even if the display process disappears. */
     for (size_t sent = 0; w->fd >= 0 && sent < sizeof(*u);) {
         ssize_t n = write(w->fd, (const char *)u + sent, sizeof(*u) - sent);
@@ -52,21 +49,16 @@ static void progress(void *context, const install_result_t *r, uint64_t bytes, u
     install_gui_update_t u = {.stage = r->stage, .done = done, .total = total};
     snprintf(u.message, sizeof(u.message), "%s", install_stage_name(r->stage));
     if (total) snprintf(u.outcome, sizeof(u.outcome), "%u/%u manifest entries", done, total);
+    gui_log_write(&w->log, w->path, &u);
     publish(w, &u);
 }
 
-static void worker(const install_gui_controller_t *c, int fd, const char *confirmation) {
+static void worker(const install_gui_controller_t *c, int fd, const char *confirmation, FILE *log) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGHUP, SIG_IGN);
     if (c->client_fd >= 0) close(c->client_fd);
-    worker_t w = {.path = c->path, .fd = fd, .log = fopen(INSTALL_GUI_LOG, "a")};
+    worker_t w = {.path = c->path, .fd = fd, .log.stream = log};
     install_gui_update_t u = {.final = true};
-    if (!w.log) {
-        strcpy(u.message, "Request failed: cannot open " INSTALL_GUI_LOG);
-        strcpy(u.outcome, "Disk unchanged. Cleanup not needed.");
-        publish(&w, &u);
-        _exit(1);
-    }
     install_request_t request = {.mode = confirmation ? INSTALL_UEFI : INSTALL_PREFLIGHT,
         .disk = c->path, .confirm_erase = confirmation, .profile = c->profile};
     install_result_t r = install_run_checked(&request, progress, &w, c->inventory, c->count);
@@ -87,19 +79,29 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
              r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? "Disk installed." : "Disk may be partially modified.",
              r.cleanup == CLEANUP_FAILED ? "FAILED" : r.cleanup == CLEANUP_OK ? "OK" : "not needed");
+    gui_log_write(&w.log, w.path, &u);
+    if (fclose(log) != 0 || w.log.failed) gui_log_failure(&u);
     publish(&w, &u);
-    fclose(w.log);
     _exit(u.success ? 0 : 1);
 }
 
-static bool start(install_gui_controller_t *c, const char *confirmation) {
+static bool start(install_gui_controller_t *c, const char *confirmation, const char **error) {
+    FILE *log = gui_log_open();
+    if (!log) {
+        if (error) *error = "Request failed: cannot open " INSTALL_GUI_LOG;
+        return false;
+    }
     int ends[2];
-    if (pipe(ends)) return false;
+    if (pipe(ends)) {
+        if (fclose(log) && error) *error = "Request failed: cannot close " INSTALL_GUI_LOG;
+        return false;
+    }
     c->child = fork();
     if (!c->child) {
         close(ends[0]);
-        worker(c, ends[1], confirmation);
+        worker(c, ends[1], confirmation, log);
     }
+    c->log_close_failed = fclose(log) != 0;
     close(ends[1]);
     if (c->child < 0) {
         close(ends[0]);
@@ -112,7 +114,8 @@ static bool start(install_gui_controller_t *c, const char *confirmation) {
 }
 
 install_gui_controller_t *install_gui_preflight(const install_view_t *view, install_profile_t profile,
-                                                int client_fd) {
+                                                int client_fd, const char **error) {
+    if (error) *error = NULL;
     if (!view || !view->devices || !view->selected || view->count <= 0 ||
         (profile != PROFILE_CLI && !(profile == PROFILE_DESKTOP && view->desktop))) return NULL;
     int i = 0;
@@ -135,16 +138,17 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
     c->client_fd = client_fd;
     c->profile = profile;
     snprintf(c->path, sizeof(c->path), "/dev/%s", view->selected->name);
-    if (start(c, NULL)) return c;
+    if (start(c, NULL, error)) return c;
     free(c->inventory);
     free(c);
     return NULL;
 }
 
-bool install_gui_install(install_gui_controller_t *c, const char *confirmation) {
+bool install_gui_install(install_gui_controller_t *c, const char *confirmation, const char **error) {
+    if (error) *error = NULL;
     if (!c || c->writing || !c->passed) return false;
     c->passed = false;
-    return confirmation && !strcmp(c->path, confirmation) && start(c, confirmation);
+    return confirmation && !strcmp(c->path, confirmation) && start(c, confirmation, error);
 }
 
 int install_gui_fd(const install_gui_controller_t *c) {
@@ -172,6 +176,7 @@ bool install_gui_receive(install_gui_controller_t *c, install_gui_update_t *upda
         strcpy(update->outcome, c->writing ? "Disk may be partially modified. Cleanup unknown." :
                                               "Disk unchanged. Cleanup unknown.");
     }
+    if (c->log_close_failed) gui_log_failure(update);
     c->passed = update->success;
     return true;
 }

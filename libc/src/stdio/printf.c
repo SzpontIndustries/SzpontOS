@@ -139,8 +139,9 @@ int fclose(FILE *stream) {
         free(stream);
         return 0;
     }
+    int result = 0;
     if (stream->fd >= 0) {
-        close(stream->fd);
+        if (close(stream->fd) < 0) result = EOF;
         stream->fd = -1;
     }
     if (stream->own_buf && stream->buf) {
@@ -150,7 +151,7 @@ int fclose(FILE *stream) {
     if (stream != stdin && stream != stdout && stream != stderr) {
         free(stream);
     }
-    return 0;
+    return result;
 }
 
 size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {

@@ -22,14 +22,15 @@ typedef struct {
 
 /* Snapshot the enumerated view and start a read-only check. The child closes
  * client_fd (e.g. the display connection); pass -1 if none. The caller owns
- * each non-NULL result until finish(), even after a final update. */
+ * each non-NULL result until finish(), even after a final update. Both start
+ * functions optionally return a static log startup error via error. */
 install_gui_controller_t *install_gui_preflight(const install_view_t *view, install_profile_t profile,
-                                                int client_fd);
+                                                int client_fd, const char **error);
 /* Calls during preflight return false without interrupting it. After a successful
  * final preflight update, the first call consumes that result even for NULL, an
  * inexact path or worker startup failure. On success watch the new fd. On
  * rejection or cancellation, finish and retry with a new controller. */
-bool install_gui_install(install_gui_controller_t *controller, const char *confirmation);
+bool install_gui_install(install_gui_controller_t *controller, const char *confirmation, const char **error);
 int install_gui_fd(const install_gui_controller_t *controller);
 /* Read once on readiness. False means no complete update. A final update
  * includes the worker exit status and invalidates the event descriptor. */

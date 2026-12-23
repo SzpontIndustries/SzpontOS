@@ -3,10 +3,32 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdio.h>
 #include <unistd.h>
 
 static int worker_pipe[2];
 static int fail_fork;
+static int log_fd = -1, forks;
+static enum { NORMAL, NO_STREAM, WRITE_ERROR, FINAL_FLUSH, CLOSE_ERROR } fault;
+static pid_t parent;
+
+static FILE *tracked_fdopen(int fd, const char *mode) {
+    log_fd = fd;
+    assert(fcntl(fd, F_GETFL) & O_APPEND);
+    assert(fcntl(fd, F_GETFD) & FD_CLOEXEC);
+    return fault == NO_STREAM ? NULL : fdopen(fd, mode);
+}
+
+static int controlled_flush(FILE *stream) {
+    static unsigned flushes;
+    if (fault == FINAL_FLUSH && ++flushes == 2) return EOF;
+    return fflush(stream);
+}
+
+static int controlled_close(FILE *stream) {
+    int rc = fclose(stream);
+    return fault == CLOSE_ERROR && getpid() != parent ? EOF : rc;
+}
 
 static int tracked_pipe(int ends[2]) {
     if (pipe(ends)) return -1;
@@ -16,6 +38,7 @@ static int tracked_pipe(int ends[2]) {
 }
 
 static pid_t controlled_fork(void) {
+    ++forks;
     if (!fail_fork) return fork();
     fail_fork = 0;
     errno = EAGAIN;
@@ -24,8 +47,14 @@ static pid_t controlled_fork(void) {
 
 #define pipe tracked_pipe
 #define fork controlled_fork
+#define fdopen tracked_fdopen
+#define fflush controlled_flush
+#define fclose controlled_close
 #define INSTALL_GUI_LOG "gui-test.log"
 #include "userland/szpontinstall/install_gui_controller.c"
+#undef fclose
+#undef fflush
+#undef fdopen
 #undef fork
 #undef pipe
 
@@ -49,7 +78,17 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     }
     assert(request->mode == INSTALL_UEFI && !strcmp(request->confirm_erase, request->disk));
     install_result_t result = {.stage = STAGE_COPY, .state = DISK_INCOMPLETE};
+    int saved = -1;
+    if (fault == WRITE_ERROR) {
+        saved = dup(log_fd);
+        assert(saved >= 0 && dup2(calls[0], log_fd) == log_fd);
+    }
     report(ctx, &result, 0, 7, 7);
+    if (saved >= 0) {
+        /* Restore writability: a later successful write must not hide the error. */
+        assert(dup2(saved, log_fd) == log_fd && !close(saved));
+        clearerr(((worker_t *)ctx)->log.stream);
+    }
     result.stage = STAGE_CLEANUP;
     if (resume[0] >= 0) {
         /* EOF releases us only after the controller has dropped the last reader. */
@@ -95,6 +134,7 @@ static void protocol(bool truncated, int code) {
 }
 
 static void check_closed(void) {
+    assert(log_fd >= 0 && fcntl(log_fd, F_GETFD) == -1 && errno == EBADF);
     for (int i = 0; i < 2; ++i)
         assert(fcntl(worker_pipe[i], F_GETFD) == -1 && errno == EBADF);
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
@@ -105,8 +145,8 @@ static install_gui_controller_t *begin(install_profile_t selected) {
     profile = selected;
     device_t disks[] = {{.name = "sda", .size = 123}, {.name = "sda1", .is_partition = true, .disk = disks}};
     install_view_t view = {.devices = disks, .selected = disks, .count = 2, .desktop = true};
-    install_gui_controller_t *c = install_gui_preflight(&view, profile, -1);
-    assert(c && !install_gui_install(c, "/dev/sda"));
+    install_gui_controller_t *c = install_gui_preflight(&view, profile, -1, NULL);
+    assert(c && !install_gui_install(c, "/dev/sda", NULL));
     disks[0].size++;
     install_gui_update_t u;
     assert(install_gui_receive(c, &u) && u.final && u.success == (preflight == PASS));
@@ -131,9 +171,9 @@ static void finish(install_gui_controller_t *c, bool verified, const char *expec
 static void reject(const char *confirmation, bool fail_start) {
     install_gui_controller_t *c = begin(PROFILE_CLI);
     fail_fork = fail_start;
-    assert(!install_gui_install(c, confirmation));
+    assert(!install_gui_install(c, confirmation, NULL));
     assert(!fail_fork && install_gui_fd(c) == -1);
-    assert(!install_gui_install(c, "/dev/sda"));
+    assert(!install_gui_install(c, "/dev/sda", NULL));
     finish(c, false, "P");
 }
 
@@ -141,13 +181,13 @@ static void run(install_profile_t selected, install_state_t final_state, install
     install_gui_controller_t *c = begin(selected);
     state = final_state;
     error = final_error;
-    assert(install_gui_install(c, "/dev/sda"));
+    assert(install_gui_install(c, "/dev/sda", NULL));
     bool expected = state == DISK_INSTALL_VERIFIED && error == INSTALL_OK;
     if (!detached) {
         install_gui_update_t u;
         assert(install_gui_receive(c, &u) && !u.final && u.done == 7 && u.total == 7);
         assert(install_gui_receive(c, &u) && u.final && u.success == expected);
-        assert(!install_gui_install(c, "/dev/sda"));
+        assert(!install_gui_install(c, "/dev/sda", NULL));
     }
     finish(c, expected, "PI");
 }
@@ -178,7 +218,7 @@ static void lost_reader(bool success) {
     state = success ? DISK_INSTALL_VERIFIED : DISK_INCOMPLETE;
     error = success ? INSTALL_OK : INSTALL_VERIFICATION;
     assert(!pipe(resume));
-    assert(install_gui_install(c, "/dev/sda"));
+    assert(install_gui_install(c, "/dev/sda", NULL));
     assert(!close(resume[0]));
     install_gui_update_t u;
     assert(install_gui_receive(c, &u) && !u.final && u.stage == STAGE_COPY);
@@ -196,7 +236,48 @@ static void lost_reader(bool success) {
     check_log(true, success);
 }
 
+static void unavailable_log(void) {
+    install_gui_controller_t *c = begin(PROFILE_CLI);
+    int before = forks;
+    const char *message;
+    assert(!remove(INSTALL_GUI_LOG) && !symlink("missing-target", INSTALL_GUI_LOG));
+    assert(!install_gui_install(c, "/dev/sda", &message));
+    assert(message && !strcmp(message, "Request failed: cannot open " INSTALL_GUI_LOG));
+    assert(access("missing-target", F_OK) < 0 && errno == ENOENT);
+    assert(!unlink(INSTALL_GUI_LOG));
+    assert(!install_gui_install(c, "/dev/sda", NULL));
+    finish(c, false, "P");
+
+    device_t disk = {.name = "sda"};
+    install_view_t view = {.devices = &disk, .selected = &disk, .count = 1};
+    fault = NO_STREAM;
+    assert(!install_gui_preflight(&view, PROFILE_CLI, -1, &message));
+    assert(message && !strcmp(message, "Request failed: cannot open " INSTALL_GUI_LOG));
+    assert(forks == before);
+    check_closed();
+    fault = NORMAL;
+}
+
+static void log_failure(int failure) {
+    assert(!chmod(INSTALL_GUI_LOG, 0644));
+    install_gui_controller_t *c = begin(PROFILE_CLI);
+    struct stat st;
+    assert(!stat(INSTALL_GUI_LOG, &st) && (st.st_mode & 07777) == 0600);
+    state = DISK_INSTALL_VERIFIED;
+    error = INSTALL_OK;
+    fault = failure;
+    assert(install_gui_install(c, "/dev/sda", NULL));
+    fault = NORMAL;
+    install_gui_update_t u;
+    assert(install_gui_receive(c, &u) && !u.final);
+    assert(install_gui_receive(c, &u) && u.final && !u.success);
+    assert(!strcmp(u.message, "Request failed: cannot write " INSTALL_GUI_LOG));
+    assert(!strstr(u.outcome, "Disk installed"));
+    finish(c, false, "PI");
+}
+
 int main(void) {
+    parent = getpid();
     /* An inherited ignore or mask must not hide a missing worker SIGPIPE handler. */
     sigset_t signals;
     assert(signal(SIGPIPE, SIG_DFL) != SIG_ERR);
@@ -205,6 +286,10 @@ int main(void) {
     protocol(true, 0);
     protocol(false, 9);
     protocol(false, 0);
+    unavailable_log();
+    log_failure(WRITE_ERROR);
+    log_failure(FINAL_FLUSH);
+    log_failure(CLOSE_ERROR);
     reject(NULL, false);
     reject("", false);
     reject("/dev/sdb", false);
