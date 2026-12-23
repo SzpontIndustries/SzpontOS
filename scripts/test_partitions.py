@@ -253,7 +253,8 @@ def inspection_cli(work, binary, marker, table):
             set_scan_result(other / 'partition_table', value)
             for option in ('--inspect', '--verify', '--verify-esp'):
                 result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
-                                        env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
+                                        env=dict(os.environ, TEST_NO_MOUNT='1', TEST_INVENTORY_PATH='/dev/sdb'),
+                                        capture_output=True, timeout=5)
                 diagnostic = f'szpontinstall: /dev/sda: cannot establish partition identity: {reason}: /dev/sdb'
                 require(result.returncode == 1 and diagnostic in result.stderr.splitlines()
                         and 'Next step:' not in result.stdout and not os.path.lexists(work / 'mountdir'), result)
@@ -630,8 +631,10 @@ def verify_esp_cli(work, image, guid, offsets):
         (work / name).rename(block / name)
     (block / 'sda/partition_table').write_text('gpt\n')
 
-    def check(error=None, *, device='/dev/sda', opened=True, source=image):
-        env = dict(os.environ, TEST_ESP_IMAGE=str(source), TEST_INSPECT_ERROR='1')
+    def check(error=None, *, device='/dev/sda', opened=True, source=image, expected=None):
+        if expected is None:
+            expected = 'match' if not error else 'skip' if not opened else 'error'
+        env = dict(os.environ, TEST_ESP_IMAGE=str(source), TEST_INSPECT_ERROR='1', TEST_ESP_RESULT=expected)
         if not opened:
             env['TEST_NO_OPEN'] = '1'
         before = sparse_digest(image)
@@ -661,11 +664,11 @@ def verify_esp_cli(work, image, guid, offsets):
         path.write_bytes(saved)
     root_id = block / 'root/partuuid'
     root_id.write_text(f'{uuid.UUID(int=2)}\n')
-    check('file content mismatch: boot/limine/limine.conf')
+    check('file content mismatch: boot/limine/limine.conf', expected='boot/limine/limine.conf')
     root_id.write_text(f'{guid}\n')
     asset = work / 'live/szpontinstall/initramfs.tar'
     asset.rename(work / 'saved-initramfs')
-    check('cannot verify boot resources from the current ISO', opened=False)
+    check('cannot verify boot resources from the current ISO', opened=False, expected='error')
     (work / 'saved-initramfs').rename(asset)
     check('verification read failed', source='/dev/null')
     check('cannot open disk for reading', source='missing-image')
@@ -673,7 +676,7 @@ def verify_esp_cli(work, image, guid, offsets):
         for offset, reason in [(MIB + 36, 'FAT32 metadata mismatch'), *offsets]:
             original = os.pread(disk.fileno(), 1, offset)
             os.pwrite(disk.fileno(), bytes([original[0] ^ 1]), offset)
-            check(reason)
+            check(reason, expected=reason.partition(': ')[2] or 'metadata')
             os.pwrite(disk.fileno(), original, offset)
     for name in ('esp', 'root'):
         (block / name).rename(work / name)

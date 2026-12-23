@@ -17,10 +17,11 @@ static int short_write, target_opens, interrupt_read;
 static ino_t unreadable;
 static unsigned mounts, unmounts, syncs, payload_reads;
 static ino_t partition, marker_inode, fstab_inode;
-static int inspecting;
+static int inspecting, forbid_payload;
 static const char *esp_image;
 
 static ssize_t test_read(int fd, void *data, size_t size) {
+    assert(!forbid_payload);
     if (interrupt_read) {
         interrupt_read = 0;
         errno = EINTR;
@@ -54,7 +55,7 @@ _Static_assert(sizeof(TARGET "/") == sizeof("/install/"), "production path budge
 #define MARKER TARGET "/etc/szpontinstall.commit"
 #define TABLE TARGET "/etc/fstab"
 enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT, BUSY,
-             MOUNT_ERROR, WRONG_MODE, WRONG_OWNER, ETC_MODE, ETC_OWNER, ETC_IO,
+             MOUNT_ERROR, REMOVE_ERROR, WRONG_MODE, WRONG_OWNER, ETC_MODE, ETC_OWNER, ETC_IO,
              NO_COMMIT, COMMIT_IO, NO_TABLE, TABLE_UUID, TABLE_MODE, TABLE_OWNER, TABLE_IO };
 static enum fault fault;
 static struct test_metadata { uid_t uid; gid_t gid; mode_t mode; } etc_path, fstab_path, fstab_fd;
@@ -172,6 +173,7 @@ static int mock_umount(void) {
     assert(++unmounts == mounts);
     if (fault == BUSY) { errno = EBUSY; return -1; }
     if (inspecting) assert(!rename(TARGET, "inspected") && !mkdir(TARGET, 0700));
+    if (fault == REMOVE_ERROR) assert(!mkdir(TARGET "/busy", 0700));
     if (unmounts == 2 && fault == BAD_UUID) corrupt("partition", 1024 + 119);
     return 0;
 }
@@ -525,12 +527,31 @@ static void commit_tests(install_manifest_t *m) {
     }
 }
 
+static void root_result(const install_result_t *r, install_check_t status) {
+    assert(r->esp.check.status == CHECK_NOT_RUN && !r->esp.mismatch);
+    assert(r->root.check.status == status);
+    assert(r->root.inspection == r->inspection && r->root.fstab == r->fstab);
+    assert((r->root.files == FILES_IO ? FILES_FAILED : r->root.files) == r->files);
+    if (status == CHECK_NOT_RUN || r->error == INSTALL_CLEANUP)
+        assert(r->root.commit == IDENTITY_UNCHECKED && r->root.files == FILES_UNCHECKED &&
+               r->root.inspection == INSPECT_UNKNOWN && r->root.fstab == FSTAB_UNCHECKED);
+    if (status == CHECK_NOT_RUN) return;
+    assert(r->root.check.error == (status == CHECK_MISMATCH ? INSTALL_VERIFICATION : r->error));
+    if (r->error == INSTALL_CLEANUP) assert(r->stage == STAGE_CLEANUP && r->root.check.stage == STAGE_CLEANUP);
+    if (r->inspection == INSPECT_NO_COMMIT) assert(r->root.commit == IDENTITY_MISSING);
+    if (r->inspection == INSPECT_COMMITTED) assert(r->root.commit == IDENTITY_VALID);
+    if (r->files == FILES_FAILED) assert(r->root.check.stage == STAGE_VERIFY);
+    if (r->inspection == INSPECT_NO_COMMIT) assert(r->root.check.stage == STAGE_INSPECT);
+}
+
 static install_fstab_t inspect_case(install_inspection_t expected, install_error_t error) {
     install_request_t request = {.mode = INSTALL_INSPECT, .disk = "/dev/sda"};
     unsigned before = mounts;
     install_result_t r = install_run(&request, NULL, NULL);
     assert(r.state == DISK_UNCHANGED && r.publication == PUBLICATION_NONE && !target_opens && !syncs);
     assert(r.inspection == expected && r.error == error);
+    root_result(&r, error == INSTALL_TARGET ? CHECK_NOT_RUN : error ? CHECK_ERROR :
+                    expected == INSPECT_COMMITTED ? CHECK_MATCH : CHECK_MISMATCH);
     if (expected == INSPECT_UNKNOWN || expected == INSPECT_INVALID_ETC) assert(r.fstab == FSTAB_UNCHECKED);
     assert(mounts == before + (error != INSTALL_TARGET && fault != MOUNT_ERROR) && mounts == unmounts);
     assert((access(TARGET, F_OK) == 0) == (error == INSTALL_TARGET || fault == BUSY));
@@ -541,11 +562,13 @@ static install_fstab_t verify_case(install_inspection_t metadata, install_files_
     install_request_t request = {.mode = INSTALL_VERIFY, .disk = "/dev/sda"};
     unsigned before = mounts;
     install_result_t r = install_run(&request, NULL, NULL);
-    assert(r.error == error && r.inspection == metadata && r.files == files);
+    assert(r.error == error && r.inspection == metadata && r.root.files == files);
+    root_result(&r, !error ? CHECK_MATCH : files == FILES_IO || error != INSTALL_VERIFICATION
+                    ? CHECK_ERROR : CHECK_MISMATCH);
     if (metadata == INSPECT_UNKNOWN || metadata == INSPECT_INVALID_ETC) assert(r.fstab == FSTAB_UNCHECKED);
     assert(r.state == DISK_UNCHANGED && r.publication == PUBLICATION_NONE && !target_opens && !syncs);
     assert(mounts == before + 1 && mounts == unmounts);
-    assert((access(TARGET, F_OK) == 0) == (fault == BUSY));
+    assert((access(TARGET, F_OK) == 0) == (fault == BUSY || fault == REMOVE_ERROR));
     return r.fstab;
 }
 
@@ -664,6 +687,10 @@ static void verification_tests(void) {
     fault = WRONG_OWNER;
     verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
     fault = NONE;
+    assert(!lstat(shell, &st));
+    unreadable = st.st_ino;
+    verify_case(INSPECT_COMMITTED, FILES_IO, INSTALL_VERIFICATION);
+    assert(!unreadable);
     assert(!rename(shell, "saved-sh"));
     verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
     assert(!mkdir(shell, 0751));
@@ -681,8 +708,13 @@ static void verification_tests(void) {
     assert(!unlink(link) && !symlink("libc.so", link));
     identity_matrix();
     assert(!rename(marker, "saved-marker"));
+    verify_case(INSPECT_NO_COMMIT, FILES_MATCH, INSTALL_VERIFICATION);
     assert(installer_main(4, args) == 1);
     assert(lstat(marker, &st) && errno == ENOENT && !rename("saved-marker", marker));
+    verify_case(INSPECT_COMMITTED, FILES_MATCH, INSTALL_OK);
+    fault = REMOVE_ERROR;
+    verify_case(INSPECT_UNKNOWN, FILES_UNCHECKED, INSTALL_CLEANUP);
+    assert(!rmdir(TARGET "/busy") && !rmdir(TARGET));
     fault = BUSY;
     verify_case(INSPECT_UNKNOWN, FILES_UNCHECKED, INSTALL_CLEANUP);
     assert(!rename(TARGET, "inspected"));
@@ -744,21 +776,28 @@ static unsigned open_descriptors(void) {
 
 int main(int argc, char **argv) {
     const char *conflict = getenv("TEST_ROOT_CONFLICT");
-    if (conflict) {
+    const char *expected_path = getenv("TEST_INVENTORY_PATH");
+    if (conflict || (expected_path && argc == 4 && strcmp(argv[1], "--preflight"))) {
         assert(argc == 4);
+        forbid_payload = 1;
         install_mode_t mode = !strcmp(argv[1], "--inspect") ? INSTALL_INSPECT :
                               !strcmp(argv[1], "--verify") ? INSTALL_VERIFY : INSTALL_VERIFY_ESP;
         install_request_t request = {.mode = mode, .disk = argv[3]};
         install_result_t r = install_run(&request, NULL, NULL);
-        assert(r.error == INSTALL_ROOT && r.stage == STAGE_RESOLVE && r.state == DISK_UNCHANGED);
-        assert(r.inspection == INSPECT_UNKNOWN && r.files == FILES_UNCHECKED);
-        assert(!strcmp(r.root_path, "/dev/sda2") && !strcmp(r.root_conflict_path, conflict));
-        assert(r.root_extra_matches == strtoul(getenv("TEST_ROOT_EXTRA"), NULL, 10));
+        root_result(&r, CHECK_NOT_RUN);
+        assert(r.state == DISK_UNCHANGED);
+        if (conflict) {
+            assert(r.error == INSTALL_ROOT && r.stage == STAGE_RESOLVE);
+            assert(!strcmp(r.root_path, "/dev/sda2") && !strcmp(r.root_conflict_path, conflict));
+            assert(r.root_extra_matches == strtoul(getenv("TEST_ROOT_EXTRA"), NULL, 10));
+        } else {
+            assert(r.error == INSTALL_UNSAFE && r.stage == STAGE_PLAN);
+            assert(!strcmp(r.inventory_path, expected_path));
+        }
         int rc = installer_main(argc, argv);
         assert(!target_opens && !mounts && !unmounts && !syncs && !payload_reads && !prepared);
         return rc;
     }
-    const char *expected_path = getenv("TEST_INVENTORY_PATH");
     if (expected_path && argc > 1 && !strcmp(argv[1], "--preflight")) {
         install_request_t request = {.mode = INSTALL_PREFLIGHT, .disk = "/dev/sda"};
         install_result_t r = install_run(&request, NULL, NULL);
@@ -784,6 +823,30 @@ int main(int argc, char **argv) {
     if (esp_image) {
         effective_uid = 1000;
         unsigned before = open_descriptors();
+        install_request_t request = {.mode = INSTALL_VERIFY_ESP, .disk = argv[3]};
+        install_result_t r = install_run(&request, NULL, NULL);
+        assert(r.root.check.status == CHECK_NOT_RUN && r.root.commit == IDENTITY_UNCHECKED &&
+               r.root.inspection == INSPECT_UNKNOWN && r.root.files == FILES_UNCHECKED &&
+               r.root.fstab == FSTAB_UNCHECKED && r.state == DISK_UNCHANGED);
+        const char *expected = getenv("TEST_ESP_RESULT");
+        assert(expected);
+        if (!strcmp(expected, "skip")) assert(r.error && r.esp.check.status == CHECK_NOT_RUN);
+        else {
+            assert(r.esp.check.stage == r.stage && r.esp.check.error == r.error);
+            if (!strcmp(expected, "match")) {
+                assert(r.esp.check.status == CHECK_MATCH && !r.error && r.esp.cause == ESP_OK);
+            } else if (!strcmp(expected, "error")) {
+                assert(r.esp.check.status == CHECK_ERROR && r.error);
+                if (r.error == INSTALL_ESP_ERROR) assert(r.esp.cause == ESP_READ);
+            } else {
+                assert(r.esp.check.status == CHECK_MISMATCH && r.esp.cause == ESP_MISMATCH);
+                assert(r.error == INSTALL_ESP_ERROR && r.stage == STAGE_VERIFY_ESP);
+                if (!strcmp(expected, "metadata")) assert(!r.esp.mismatch);
+                else assert(r.esp.mismatch && !strcmp(r.esp.mismatch, expected));
+            }
+        }
+        assert(open_descriptors() == before && target_opens == (getenv("TEST_NO_OPEN") ? 0 : 1));
+        target_opens = 0;
         int rc = installer_main(argc, argv);
         assert(open_descriptors() == before);
         assert(target_opens == (getenv("TEST_NO_OPEN") ? 0 : 1));

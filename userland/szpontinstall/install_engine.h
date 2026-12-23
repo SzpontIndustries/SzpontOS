@@ -5,6 +5,7 @@
 #include "install_ext2.h"
 #include "install_fat32.h"
 #include "install_gpt_io.h"
+#include "../install_commit.h"
 
 typedef enum {
     INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_VERIFY,
@@ -38,7 +39,7 @@ typedef enum {
 } install_inspection_t;
 
 typedef enum { FSTAB_UNCHECKED, FSTAB_VALID, FSTAB_MISSING, FSTAB_INVALID } install_fstab_t;
-typedef enum { FILES_UNCHECKED, FILES_MATCH, FILES_FAILED } install_files_t;
+typedef enum { FILES_UNCHECKED, FILES_MATCH, FILES_FAILED, FILES_IO } install_files_t;
 
 /* PREPARE can succeed on disk even if the kernel cannot publish the nodes. */
 typedef enum {
@@ -55,9 +56,37 @@ typedef enum {
     INSTALL_CLOSE, INSTALL_ROOT, INSTALL_DEPLOYMENT, INSTALL_CLEANUP, INSTALL_VERIFICATION
 } install_error_t;
 
+/* Shared inventory/layout refusals leave both checks NOT_RUN. MATCH covers
+ * only the requested scope (--inspect does not compare the manifest). */
+typedef enum { CHECK_NOT_RUN, CHECK_MATCH, CHECK_MISMATCH, CHECK_ERROR } install_check_t;
+
+typedef struct {
+    install_check_t status;
+    install_stage_t stage;
+    install_error_t error;
+    const char *detail;
+} install_check_result_t;
+
+typedef struct {
+    install_check_result_t check;
+    esp_result_t cause;
+    const char *mismatch; /* static path, NULL for FAT32 metadata */
+} install_esp_result_t;
+
+typedef struct {
+    install_check_result_t check;
+    install_inspection_t inspection;
+    identity_status_t commit;
+    install_fstab_t fstab;
+    install_files_t files;
+} install_root_result_t;
+
 typedef struct {
     install_stage_t stage; /* last stage on success, failing stage otherwise */
     install_state_t state;
+    install_esp_result_t esp;
+    install_root_result_t root;
+    /* Aggregate fields for the existing single-component CLI. */
     install_inspection_t inspection;
     install_fstab_t fstab;
     install_files_t files;

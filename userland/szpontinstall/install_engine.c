@@ -486,12 +486,8 @@ static install_error_t inspect_layout(run_t *run, const device_t *disk, const de
     return r->detail ? INSTALL_ROOT : INSTALL_OK;
 }
 
-static install_error_t verify_esp(run_t *run, const char *disk, install_boot_t **boot) {
+static install_error_t check_boot_files(run_t *run, const char *disk, install_boot_t **boot) {
     install_result_t *r = &run->result;
-    if (r->inspection != INSPECT_UNKNOWN) {
-        r->detail = "no matching SzpontOS GPT layout";
-        return INSTALL_UNSAFE;
-    }
     begin(run, STAGE_BOOT_SOURCE);
     *boot = install_boot_load();
     if (!*boot) return INSTALL_BOOT_SOURCE;
@@ -504,14 +500,28 @@ static install_error_t verify_esp(run_t *run, const char *disk, install_boot_t *
     begin(run, STAGE_VERIFY_ESP);
     int fd = open(disk, O_RDONLY);
     if (fd < 0) return INSTALL_OPEN;
-    r->cause.esp = install_esp_verify(fd, r->plan, files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
-    if (close(fd) < 0 && r->cause.esp == ESP_OK) return INSTALL_CLOSE;
-    return r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
+    r->esp.cause = install_esp_verify(fd, r->plan, files, INSTALL_BOOT_FILES + 1, &r->esp.mismatch);
+    if (close(fd) < 0 && r->esp.cause == ESP_OK) {
+        r->stage = STAGE_CLOSE;
+        return INSTALL_CLOSE;
+    }
+    return r->esp.cause == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
 }
 
-static install_error_t inspect_root(run_t *run, install_target_t *target, install_manifest_t **manifest) {
+static install_error_t verify_esp(run_t *run, const char *disk, install_boot_t **boot) {
     install_result_t *r = &run->result;
-    if (r->inspection != INSPECT_UNKNOWN) return INSTALL_OK;
+    install_error_t error = check_boot_files(run, disk, boot);
+    r->esp.check = (install_check_result_t){
+        .status = !error ? CHECK_MATCH : r->esp.cause == ESP_MISMATCH ? CHECK_MISMATCH : CHECK_ERROR,
+        .error = error, .stage = r->stage, .detail = r->detail
+    };
+    r->cause.esp = r->esp.cause;
+    r->esp_mismatch = r->esp.mismatch;
+    return error;
+}
+
+static install_error_t read_root(run_t *run, install_target_t *target, install_manifest_t **manifest) {
+    install_result_t *r = &run->result;
     if (manifest) {
         begin(run, STAGE_SOURCE);
         *manifest = install_manifest_load();
@@ -529,6 +539,24 @@ static install_error_t inspect_root(run_t *run, install_target_t *target, instal
     return INSTALL_OK;
 }
 
+static install_error_t inspect_root(run_t *run, install_target_t *target, install_manifest_t **manifest) {
+    install_result_t *r = &run->result;
+    install_error_t error = read_root(run, target, manifest);
+    bool match = r->inspection == INSPECT_COMMITTED && (!manifest || r->files == FILES_MATCH);
+    r->root.inspection = r->inspection;
+    r->root.fstab = r->fstab;
+    r->root.files = r->files;
+    r->root.check = (install_check_result_t){
+        .status = error || r->files == FILES_IO ? CHECK_ERROR : match ? CHECK_MATCH : CHECK_MISMATCH,
+        .stage = r->files != FILES_IO && (r->inspection == INSPECT_NO_COMMIT ||
+                 r->inspection == INSPECT_INVALID_COMMIT) ? STAGE_INSPECT : r->stage,
+        .error = error || match ? error : INSTALL_VERIFICATION, .detail = r->detail
+    };
+    /* Preserve the CLI's combined file failure and metadata-only diagnosis. */
+    if (r->files == FILES_IO) r->files = FILES_FAILED;
+    return manifest ? r->root.check.error : error;
+}
+
 static install_error_t execute(run_t *run, install_mode_t mode, const char *disk,
                                const device_t *list, int count, install_target_t *target,
                                install_manifest_t **manifest, install_boot_t **boot) {
@@ -543,12 +571,14 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         if (inspecting(mode)) {
             install_error_t error = inspect_layout(run, d, list, count, mode != INSTALL_VERIFY_ESP);
             if (error) return error;
+            if (r->inspection != INSPECT_UNKNOWN) {
+                if (mode == INSTALL_INSPECT) return INSTALL_OK;
+                if (mode == INSTALL_VERIFY) return INSTALL_VERIFICATION;
+                r->detail = "no matching SzpontOS GPT layout";
+                return INSTALL_UNSAFE;
+            }
             if (mode == INSTALL_VERIFY_ESP) return verify_esp(run, disk, boot);
-            error = inspect_root(run, target, mode == INSTALL_VERIFY ? manifest : NULL);
-            if (!error && mode == INSTALL_VERIFY &&
-                (r->inspection != INSPECT_COMMITTED || r->files != FILES_MATCH))
-                return INSTALL_VERIFICATION;
-            return error;
+            return inspect_root(run, target, mode == INSTALL_VERIFY ? manifest : NULL);
         }
         r->detail = plan_layout(d, &r->plan);
         if (r->detail) return INSTALL_UNSAFE;
@@ -609,6 +639,10 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
 install_result_t install_run(const install_request_t *request, install_progress_t progress, void *context) {
     run_t run = {.progress = progress, .context = context};
     install_result_t *r = &run.result;
+    r->esp = (install_esp_result_t){.check.status = CHECK_NOT_RUN, .cause = ESP_OK};
+    r->root = (install_root_result_t){.check.status = CHECK_NOT_RUN, .inspection = INSPECT_UNKNOWN,
+                                     .commit = IDENTITY_UNCHECKED, .fstab = FSTAB_UNCHECKED,
+                                     .files = FILES_UNCHECKED};
     begin(&run, STAGE_REQUEST);
     r->error = INSTALL_INVALID_REQUEST;
     if (!request) return *r;
@@ -657,6 +691,11 @@ install_result_t install_run(const install_request_t *request, install_progress_
     free(manifest);
     free(list);
     if (inspecting(mode) && (cleanup || r->error == INSTALL_CLEANUP)) {
+        r->root = (install_root_result_t){
+            .check = {.status = CHECK_ERROR, .stage = STAGE_CLEANUP, .error = INSTALL_CLEANUP},
+            .commit = IDENTITY_UNCHECKED, .inspection = INSPECT_UNKNOWN,
+            .fstab = FSTAB_UNCHECKED, .files = FILES_UNCHECKED
+        };
         r->inspection = INSPECT_UNKNOWN;
         r->fstab = FSTAB_UNCHECKED;
         r->files = FILES_UNCHECKED;

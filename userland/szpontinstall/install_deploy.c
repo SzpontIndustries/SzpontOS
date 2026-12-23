@@ -44,9 +44,11 @@ static int fail(const char *what, const char *path) {
     return -1;
 }
 
+enum { DEPLOY_IO = -2 };
+
 static int io_failure(const char *what, const char *path) {
     fprintf(stderr, "szpontinstall: %s: %s: %s\n", path, what, strerror(errno));
-    return -1;
+    return DEPLOY_IO;
 }
 
 static bool read_exact(int fd, void *data, size_t size) {
@@ -103,10 +105,15 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
 
 static int check_entry(const entry_t *e, const char *path, bool installed) {
     struct stat st;
-    if (lstat(path, &st)) return io_failure("cannot inspect entry", path);
+    if (lstat(path, &st)) {
+        bool missing = errno == ENOENT;
+        io_failure("cannot inspect entry", path);
+        return missing ? -1 : DEPLOY_IO;
+    }
     if (e->kind == 'l') {
         char link[104];
         ssize_t len = readlink(path, link, sizeof(link));
+        if (S_ISLNK(st.st_mode) && len < 0) return io_failure("symlink verification failed", path);
         if (!S_ISLNK(st.st_mode) || len != (ssize_t)strlen(e->link) || memcmp(link, e->link, len))
             return fail("symlink verification failed", path);
         return 0;
@@ -267,7 +274,11 @@ static int stream(const entry_t *e, const char *path, const char *output) {
     uint32_t crc = 0, left = e->size;
     while (left) {
         size_t n = left < sizeof(buffer) ? left : sizeof(buffer);
-        if (!read_exact(fd, buffer, n)) { fail("read failed or unexpected EOF", path); goto done; }
+        if (!read_exact(fd, buffer, n)) {
+            fail("read failed or unexpected EOF", path);
+            rc = DEPLOY_IO;
+            goto done;
+        }
         crc = install_crc32(crc, buffer, n);
         if (output) {
             ssize_t written;
@@ -277,7 +288,9 @@ static int stream(const entry_t *e, const char *path, const char *output) {
         }
         left -= n;
     }
-    if (crc != e->crc || read(fd, buffer, 1) != 0) fail("content verification failed", path);
+    ssize_t extra = crc == e->crc ? read(fd, buffer, 1) : 0;
+    if (extra < 0) rc = io_failure("content verification failed", path);
+    else if (crc != e->crc || extra) fail("content verification failed", path);
     else rc = 0;
 done:
     if (out >= 0 && close(out)) rc = io_failure("close after write", output);
@@ -302,7 +315,9 @@ static int populate(const install_manifest_t *m, const char *source, const char 
         const entry_t *e = &m->entries[i];
         if (snprintf(path, sizeof(path), "%s/%s", root, e->path) >= 256) return fail("path too long", e->path);
         if (verify) {
-            if (check_entry(e, path, true) || (e->kind == 'f' && stream(e, path, NULL))) return -1;
+            int rc = check_entry(e, path, true);
+            if (!rc && e->kind == 'f') rc = stream(e, path, NULL);
+            if (rc) return rc;
         } else if (e->kind == 'd') {
             if (mkdir(path, 0700)) return io_failure("create directory", path);
         } else if (e->kind == 'l') {
@@ -466,6 +481,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
     if (!statfs(TARGET, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
         (fs.f_flags & MS_RDONLY)) {
         install_identity_t id = check_install_identity(TARGET, r->partuuid, IDENTITY_INSPECT);
+        r->root.commit = id.commit;
         r->inspection = inspect_metadata(id);
         switch (id.fstab) {
         case IDENTITY_VALID: r->fstab = FSTAB_VALID; break;
@@ -475,7 +491,8 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
         }
         if (m && r->fstab == FSTAB_VALID && r->inspection != INSPECT_UNKNOWN) {
             if (progress) progress(context, VERIFY_SYSTEM, m->bytes, 0, m->count);
-            r->files = verify_files(m, progress, context) ? FILES_FAILED : FILES_MATCH;
+            int rc = verify_files(m, progress, context);
+            r->files = rc == DEPLOY_IO ? FILES_IO : rc ? FILES_FAILED : FILES_MATCH;
         }
     }
     if (umount(TARGET)) {
