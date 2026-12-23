@@ -168,7 +168,7 @@ def identifiers(guest, disk, partuuid, fsuuid):
         guest.command("umount /mnt")
 
 
-def deployment_host(folder, root, cc):
+def deployment_host(folder, root, cc, cli):
     from make_initramfs import deployment_manifest
     work = folder / 'deploy-host'
     live = work / 'live'
@@ -181,10 +181,24 @@ def deployment_host(folder, root, cc):
     with tarfile.open(work / 'live.tar', 'w') as archive:
         for path in live.iterdir():
             archive.add(path, arcname=path.name)
-        (work / 'manifest').write_bytes(deployment_manifest(live, archive.getmembers()))
+        (live / 'etc/szpontinstall.manifest').write_bytes(deployment_manifest(live, archive.getmembers()))
+    disk = work / 'block/sda'
+    (disk / 'queue').mkdir(parents=True)
+    for key, value in {'size': 8706 * 2048, 'queue/logical_block_size': 512, 'ro': 0,
+                       'mounted': 0, 'partition_table': 'unrecognized'}.items():
+        (disk / key).write_text(f'{value}\n')
     binary = work / 'deploy-regression'
-    subprocess.run(cc + ['-I', root, root / 'scripts/tests/deploy_regression.c', '-o', binary], check=True)
-    subprocess.run([binary], cwd=work, check=True, timeout=10)
+    sources = [root / f'userland/bin/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2')]
+    subprocess.run(cc + ['-I', root, root / 'scripts/tests/deploy_regression.c', cli, *sources,
+                         '-o', binary], check=True)
+    result = subprocess.run([binary], cwd=work, text=True, capture_output=True, timeout=10)
+    require(result.returncode == 0, result.stderr + result.stdout)
+    for reason in ('content verification failed', 'type or size differs from manifest',
+                   'read failed or unexpected EOF', 'cannot inspect entry'):
+        require(f'live/bin/sh: {reason}' in result.stderr, result.stderr)
+    require(result.stderr.count('target /dev/sda was not modified') == 4 and
+            result.stdout.count('Verifying live system files') == 5, result.stderr + result.stdout)
+    print(result.stdout.splitlines()[-1], flush=True)
 
 
 def compile_host(folder):
@@ -195,10 +209,10 @@ def compile_host(folder):
     fat = folder / 'install_fat32.o'
     cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
                                                    '-idirafter', root / 'kernel/include/uapi']
-    deployment_host(folder, root, cc)
     subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
                          '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
                          root / 'userland/bin/szpontinstall.c', '-o', cli], check=True)
+    deployment_host(folder, root, cc, cli)
     subprocess.run(cc + ['-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
                          '-Dfree=test_ext_free', '-c', root / 'userland/bin/install_ext2.c',
                          '-o', ext], check=True)
@@ -645,7 +659,8 @@ def deploy_system(iso, folder):
     with Guest(iso, 'deploy', [image], 512) as guest:
         command = 'szpontinstall --deploy --disk /dev/sda --confirm-erase /dev/sda'
         text = guest.command(command, timeout=180)
-        require('System deployed and verified.' in text and 'not bootable yet' in text, text)
+        require('Verifying live system files' in text and 'System deployed and verified.' in text
+                and 'not bootable yet' in text, text)
         check_sysfs(guest, 'sda2', {'mounted': 0})
         guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
         guest.command(command, status=1)

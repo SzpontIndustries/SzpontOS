@@ -493,7 +493,13 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
     if (!error && mode == DEPLOY) {
         for (int i = 0; i < count; i++)
             if (list[i].disk == d) error = "existing partition nodes; deployment requires a fresh disk";
-        if (!error && !(manifest = install_manifest_load())) return 1;
+        if (!error) {
+            puts("Verifying live system files before disk preparation...");
+            if (!(manifest = install_manifest_load())) {
+                fprintf(stderr, "szpontinstall: source verification failed; target %s was not modified\n", disk);
+                return 1;
+            }
+        }
     }
     if (!error && mode != PLAN) {
         int fd = open(disk, O_RDWR);

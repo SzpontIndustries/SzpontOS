@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 #define TARGET "/install"
+#ifndef LIVE_ROOT
+#define LIVE_ROOT ""
+#endif
 #define MANIFEST "/etc/szpontinstall.manifest"
 
 /* Little-endian USTAR metadata from scripts/make_initramfs.py. */
@@ -117,6 +120,8 @@ static int check_entry(const entry_t *e, const char *path, bool installed) {
     return 0;
 }
 
+static int stream(const entry_t *e, const char *path, const char *output);
+
 static int validate(install_manifest_t *m, const char *source) {
     for (unsigned i = 0; i < m->count; i++) {
         entry_t *e = &m->entries[i];
@@ -126,7 +131,7 @@ static int validate(install_manifest_t *m, const char *source) {
         }
         char path[256];
         if (snprintf(path, sizeof(path), "%s/%s", source, e->path) >= 256) return fail("path too long", e->path);
-        if (check_entry(e, path, false)) return -1;
+        if (check_entry(e, path, false) || (e->kind == 'f' && stream(e, path, NULL))) return -1;
         m->bytes += e->size;
         /* Prepared Ext2 uses 4K blocks and 1024 pointers per indirect block.
          * Allow a directory block per entry plus indirect addressing overhead. */
@@ -171,7 +176,7 @@ invalid:
 }
 
 install_manifest_t *install_manifest_load(void) {
-    return load(MANIFEST, "");
+    return load(LIVE_ROOT MANIFEST, LIVE_ROOT);
 }
 
 /* Without an output path this is the read-only verification pass. */
@@ -240,7 +245,7 @@ static int mounted_pass(const install_manifest_t *m, const uint8_t uuid[16], boo
         !!(fs.f_flags & MS_RDONLY) != verify) return fail("unexpected Ext2 identity or mount mode", TARGET);
     if (!verify && (fs.f_bavail < m->blocks || fs.f_ffree < m->count))
         return fail("insufficient space or free inodes for system", TARGET);
-    if (populate(m, "", TARGET, verify)) return -1;
+    if (populate(m, LIVE_ROOT, TARGET, verify)) return -1;
     if (verify) return 0;
     int fd = open(TARGET, O_RDONLY | O_DIRECTORY);
     if (fd < 0) return io_failure("open for sync", TARGET);
