@@ -59,6 +59,57 @@ static int move_boot_mounts(const char *prefix, bool reverse) {
     return result;
 }
 
+struct root_device {
+    enum { ROOT_MISSING, ROOT_FOUND, ROOT_AMBIGUOUS, ROOT_SCAN_ERROR } status;
+    char path[256];
+    int error;
+};
+
+static struct root_device find_root_device(const char *partuuid) {
+    enum { max_scans = 20 };
+    struct root_device result = { .status = ROOT_MISSING };
+    for (unsigned scan = 0; scan < max_scans; ++scan) {
+        if (scan) usleep(100000);
+        DIR *devices = opendir("/sys/class/block");
+        if (!devices) return (struct root_device){ .status = ROOT_SCAN_ERROR, .error = errno };
+        for (;;) {
+            /* Attribute lookups can leave errno set even at normal EOF. */
+            errno = 0;
+            struct dirent *entry = readdir(devices);
+            if (!entry) {
+                result.error = errno;
+                break;
+            }
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            char path[256], id[40];
+            snprintf(path, sizeof(path), "/sys/class/block/%s/partuuid", entry->d_name);
+            int fd = open(path, O_RDONLY);
+            if (fd < 0) {
+                if (errno == ENOENT) continue; /* Whole disks have no PARTUUID. */
+                result.error = errno;
+                break;
+            }
+            ssize_t n = read(fd, id, sizeof(id) - 1);
+            if (n < 0) result.error = errno;
+            close(fd);
+            if (n < 0) break;
+            id[n] = 0;
+            id[strcspn(id, "\r\n")] = 0;
+            if (!id[0] || strcasecmp(id, partuuid)) continue;
+            if (result.status == ROOT_FOUND) {
+                result.status = ROOT_AMBIGUOUS;
+                break;
+            }
+            snprintf(result.path, sizeof(result.path), "/dev/%s", entry->d_name);
+            result.status = ROOT_FOUND;
+        }
+        closedir(devices);
+        if (result.error) result.status = ROOT_SCAN_ERROR;
+        if (result.status != ROOT_MISSING) break;
+    }
+    return result;
+}
+
 /* The same PID 1 runs from initramfs and then execs the installed init. All
  * probing happens before services or sessions can retain the old namespace. */
 static void boot_system_root(void) {
@@ -82,34 +133,26 @@ static void boot_system_root(void) {
         fprintf(stderr, "[BOOT] Unsupported root selection; using rescue\n");
         return;
     }
-    char device[128] = "";
-    /* Bound device discovery to two seconds. No mount helpers are spawned. */
-    for (unsigned attempt = 0; attempt < 20 && !device[0]; ++attempt) {
-        DIR *devices = opendir("/sys/class/block");
-        if (devices) {
-            struct dirent *entry;
-            while ((entry = readdir(devices))) {
-                char path[256], id[40] = "";
-                snprintf(path, sizeof(path), "/sys/class/block/%s/partuuid", entry->d_name);
-                FILE *attr = fopen(path, "r");
-                if (!attr) continue;
-                bool matches = fgets(id, sizeof(id), attr) != NULL;
-                fclose(attr);
-                id[strcspn(id, "\r\n")] = 0;
-                if (!matches || strcasecmp(id, source + 9)) continue;
-                if (device[0]) {
-                    closedir(devices);
-                    fprintf(stderr, "[BOOT] Ambiguous root PARTUUID; using rescue\n");
-                    return;
-                }
-                snprintf(device, sizeof(device), "/dev/%s", entry->d_name);
-            }
-            closedir(devices);
-        }
-        if (!device[0]) usleep(100000);
+    struct root_device root = find_root_device(source + 9);
+    switch (root.status) {
+    case ROOT_MISSING:
+        fprintf(stderr, "[BOOT] Root device for %s not found; using rescue\n", source);
+        return;
+    case ROOT_AMBIGUOUS:
+        fprintf(stderr, "[BOOT] Ambiguous root PARTUUID; using rescue\n");
+        return;
+    case ROOT_SCAN_ERROR:
+        fprintf(stderr, "[BOOT] Cannot enumerate /sys/class/block for %s (%s); using rescue\n",
+                source, strerror(root.error));
+        return;
+    case ROOT_FOUND:
+        break;
     }
-    if (!device[0] || mount(device, "/newroot", "ext2", readonly ? MS_RDONLY : 0, NULL)) {
-        fprintf(stderr, "[BOOT] Cannot mount %s (%s); using rescue\n", source, strerror(errno));
+    const char *device = root.path;
+    if (mount(device, "/newroot", "ext2", readonly ? MS_RDONLY : 0, NULL)) {
+        int error = errno;
+        fprintf(stderr, "[BOOT] Cannot mount %s on /newroot for %s (%s); using rescue\n",
+                device, source, strerror(error));
         return;
     }
     const char *rejected = require_commit ? invalid_install_path(source + 9) : NULL;

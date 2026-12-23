@@ -107,6 +107,25 @@ def invalidate_init(root, case):
     check_ext2(root)
 
 
+def check_rescue_shell(guest):
+    require("SzpontOS UEFI rescue:" in guest.boot, str(guest.log))
+    mounts = guest.command("mount")
+    require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
+    require("SzpontOS" in guest.command("uname -s"), "rescue shell")
+    return mounts
+
+
+def check_root_failure(guest, guid, mount_error=None):
+    missing = f"[BOOT] Root device for PARTUUID={guid} not found; using rescue"
+    if mount_error is None:
+        require(missing in guest.boot and "Cannot mount" not in guest.boot, str(guest.log))
+    else:
+        expected = f"[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID={guid} ({mount_error}); using rescue"
+        require(guest.boot.count(expected) == 1 and missing not in guest.boot, str(guest.log))
+    require("Cannot enumerate /sys/class/block" not in guest.boot and
+            "Starting /bin/init from" not in guest.boot, str(guest.log))
+
+
 def rescue_checks(build, image, folder, parts, code, template):
     for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error", *DIRECTORY_CASES, *INIT_CASES):
         candidate = folder / f"{case}.img"
@@ -147,13 +166,15 @@ def rescue_checks(build, image, folder, parts, code, template):
         variables = folder / f"vars-{case}.fd"
         shutil.copyfile(template, variables)
         with UefiGuest(build, candidate, variables, code, 4, case, fault=fault) as guest:
-            require("SzpontOS UEFI rescue:" in guest.boot, f"no rescue for {case}")
+            mounts = check_rescue_shell(guest)
+            if case == "missing":
+                check_root_failure(guest, parts[1]["partuuid"])
+            elif case == "dirty":
+                check_root_failure(guest, parts[1]["partuuid"], "Read-only file system")
             if case in ("bad-init", "bad-library", "segment-error"):
                 require("Disk init failed" in guest.boot and "previous root at /newroot" in guest.boot, "failed to restore rescue root")
             if case == "segment-error":
                 require("Short read or I/O error loading PT_LOAD" in guest.boot, "ELF segment read error was ignored")
-            mounts = guest.command("mount")
-            require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
             if case in DIRECTORY_CASES or case in INIT_CASES:
                 reason = "executable /bin/init" if case in INIT_CASES else "mount directories"
                 require(f"[BOOT] Missing or invalid {reason}; using rescue" in guest.boot and
@@ -165,7 +186,6 @@ def rescue_checks(build, image, folder, parts, code, template):
                 guid = parts[1]["partuuid"]
                 require(f"root=PARTUUID={guid}" in guest.command("cat /proc/cmdline"), case)
                 require(guid in guest.command("cat /sys/class/block/sda2/partuuid").lower(), case)
-            require("SzpontOS" in guest.command("uname -s"), "rescue shell")
         if before:
             require(hashlib.sha256(candidate.read_bytes()).digest() == before, f"modified {case} system")
         print(f"PASS rescue after {case}", flush=True)
@@ -180,8 +200,8 @@ def flush_failure(build, image, folder, parts, code, template):
     candidate = folder / "flush-error.img"
     shutil.copyfile(image, candidate)
     with UefiGuest(build, candidate, variables, code, 4, "flush-error", fault=fault) as guest:
-        require("using rescue" in guest.boot, "flush error did not stop root mount")
-        require("ext2" not in guest.command("mount"), "failed root mount was published")
+        check_root_failure(guest, parts[1]["partuuid"], "Input/output error")
+        check_rescue_shell(guest)
     print("PASS root mount flush error returns to rescue", flush=True)
 
 

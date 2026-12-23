@@ -208,6 +208,21 @@ sprawdza rozruch AHCI na 1 i 4 CPU, trwałość danych i tryb ratunkowy z ESP po
 Parametry `make system-image` dla pulpitu opisują [etapy D2–D3](docs/modernizacja-jadra.md#d2-obraz-instalacji-uefi);
 pełny pulpit z dysku wymaga jeszcze osobnej weryfikacji.
 
+PID 1 szuka partycji root w `/sys/class/block` najwyżej 20 razy, z przerwą 100 ms
+tylko między próbami. Pomija brak atrybutu `partuuid` na całych dyskach. Dopiero po
+zakończeniu skanu z jednym dopasowaniem próbuje raz zamontować Ext2. Przyczynę
+przejścia do powłoki ratunkowej wskazuje komunikat:
+
+- `[BOOT] Root device for PARTUUID=<UUID> not found; using rescue` — wyczerpano próby bez znalezienia partycji.
+- `[BOOT] Cannot enumerate /sys/class/block for PARTUUID=<UUID> (<błąd>); using rescue` — nie udało się otworzyć katalogu lub zakończyć skanu.
+- `[BOOT] Ambiguous root PARTUUID; using rescue` — ten sam identyfikator ma więcej niż jedna partycja.
+- `[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=<UUID> (<błąd>); using rescue` — wykryto urządzenie pod wskazaną ścieżką, ale montowanie nie powiodło się.
+
+`make check-uefi` sprawdza brak partycji, odmowę montowania nieczystego Ext2 do zapisu
+(`Read-only file system`) i błąd flush (`Input/output error`). W każdym przypadku
+powłoka rescue działa z `/` na ramfs bez montowań Ext2. Dla brakującej i nieczystej
+partycji test porównuje też sumy SHA-256 całego obrazu przed rozruchem i po nim.
+
 Przed przeniesieniem montowań i `pivot_root` PID 1 wymaga na partycji Ext2 rzeczywistego
 katalogu `/bin` oraz niepustego, zwykłego pliku `/bin/init` z co najmniej jednym bitem
 wykonywania i dostępem `X_OK`. Dowiązanie symboliczne w którymkolwiek z tych dwóch miejsc

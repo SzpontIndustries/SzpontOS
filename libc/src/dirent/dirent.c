@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@ DIR *opendir(const char *name) {
     DIR *dir = (DIR *)malloc(sizeof(DIR));
     if (!dir) {
         close(fd);
+        errno = ENOMEM;
         return NULL;
     }
     dir->fd = fd;
@@ -40,11 +42,14 @@ int dirfd(DIR *dirp) {
 }
 
 struct dirent *readdir(DIR *dirp) {
-    if (!dirp || dirp->fd < 0)
+    if (!dirp || dirp->fd < 0) {
+        errno = EBADF;
         return NULL;
+    }
 
     ssize_t bytes = __syscall3(SYS_getdents, dirp->fd, (int64_t)&dirp->current, sizeof(struct dirent));
     if (bytes <= 0) {
+        if (bytes < 0) errno = (int)-bytes;
         return NULL;
     }
     dirp->current.d_namlen = (uint16_t)strlen(dirp->current.d_name);
