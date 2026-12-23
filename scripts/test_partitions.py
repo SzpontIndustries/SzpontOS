@@ -331,6 +331,15 @@ def inspection_cli(work, binary, marker, table):
     marker.write_bytes(good_marker)
 
 
+def fresh_install_disk(work):
+    disk = work / 'block/sda'
+    (disk / 'queue').mkdir(parents=True)
+    for key, value in {'size': 8706 * 2048, 'queue/logical_block_size': 512, 'ro': 0,
+                       'mounted': 0, 'partition_table': 'unrecognized'}.items():
+        (disk / key).write_text(f'{value}\n')
+    return disk
+
+
 def deployment_host(folder, binary):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
@@ -358,11 +367,7 @@ def deployment_host(folder, binary):
         require(b'etc/szpontinstall.commit' not in original, 'live commit included in manifest')
         manifest.write_bytes(original)
     boot_source_host(work, binary)
-    disk = work / 'block/sda'
-    (disk / 'queue').mkdir(parents=True)
-    for key, value in {'size': 8706 * 2048, 'queue/logical_block_size': 512, 'ro': 0,
-                       'mounted': 0, 'partition_table': 'unrecognized'}.items():
-        (disk / key).write_text(f'{value}\n')
+    disk = fresh_install_disk(work)
     args = ('--install', '--disk', '/dev/sda', '--confirm-erase', '/dev/sda')
     preflight = ('--preflight', '--disk', '/dev/sda')
     for invalid in (('--inspect',), ('--inspect', *args[1:]), ('--inspect', *preflight),

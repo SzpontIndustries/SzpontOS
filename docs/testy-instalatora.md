@@ -5,6 +5,24 @@ sprawdza instalację wykonaną przez gościa z ISO na tymczasowym dysku i rozruc
 Ręczną instalację opisuje [instrukcja instalatora](instalacja.md). W przykładach
 poleceń gościa `/dev/sdX` oznacza dysk testowy, zwykle `/dev/sda`.
 
+## Desktopowy initramfs na hoście
+
+`make check-installer-desktop-payload` buduje w razie potrzeby `build/initramfs.tar`
+z domyślnego profilu desktopowego. Oprócz narzędzi do budowy systemu potrzebne są
+Python 3 i kompilator C17 hosta. Test działa bez QEMU, ISO, montowania i uprawnień
+administratora. Rozpakowuje archiwum do katalogu tymczasowego, odtwarzając dowiązania
+tak jak SzpontOS. Porównuje tryby i właścicieli z manifestem oraz sprawdza wpisy
+`usr/bin/Xorg`, `usr/bin/szpontlogin`, `usr/bin/szpontdesktop` i `etc/rc.conf`
+z aktywnym `x11_enable="YES"`.
+
+Hostowa kompilacja instalatora wykonuje `--verify-source` i `--preflight --disk /dev/sda`
+na syntetycznym inwentarzu pustego dysku (8706 MiB, sektory 512 B). Test wymaga
+poprawnych zasobów UEFI, planu GPT z ESP 512 MiB i Ext2 8192 MiB oraz braku prób
+otwarcia urządzenia docelowego. Zmiana jednego bajtu kopii `szpontdesktop` musi
+zostać wykryta przez kontrolę źródła. Po przywróceniu pliku niezależna zmiana bajtu
+`BOOTX64.EFI` musi zatrzymać preflight. Próby nie zmieniają `build/rootfs`, archiwum
+ani manifestu.
+
 ## Profile narzędzi hosta
 
 `make check-installer-docs` sprawdza lokalne odnośniki i porównuje przykłady poleceń

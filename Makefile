@@ -131,6 +131,10 @@ check-partitions: iso-cli
 check-installer-docs:
 	@python3 scripts/test_installer_docs.py
 
+.PHONY: check-installer-desktop-payload
+check-installer-desktop-payload: $(BUILD_DIR)/initramfs.tar
+	@python3 scripts/test_installer_desktop_payload.py "$<"
+
 .PHONY: check-installer-prepare
 check-installer-prepare: iso-cli
 	@python3 scripts/test_partitions.py --prepare-only $(BUILD_DIR)/cli/$(OS_NAME).iso
