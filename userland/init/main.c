@@ -38,6 +38,13 @@ static bool is_boot_directory(const char *path) {
     return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+static const char *invalid_install_path(const char *partuuid) {
+    if (!is_boot_directory("/newroot/etc")) return "/etc";
+    if (!valid_install_commit("/newroot/" INSTALL_COMMIT_PATH, partuuid)) return "/" INSTALL_COMMIT_PATH;
+    if (!valid_install_fstab("/newroot/" INSTALL_FSTAB_PATH, partuuid)) return "/" INSTALL_FSTAB_PATH;
+    return NULL;
+}
+
 static int move_boot_mounts(const char *prefix, bool reverse) {
     int result = 0;
     for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
@@ -105,14 +112,9 @@ static void boot_system_root(void) {
         fprintf(stderr, "[BOOT] Cannot mount %s (%s); using rescue\n", source, strerror(errno));
         return;
     }
-    if (require_commit && !valid_install_commit("/newroot/" INSTALL_COMMIT_PATH, source + 9)) {
-        fprintf(stderr, "[BOOT] Missing or invalid /" INSTALL_COMMIT_PATH " for %s; using rescue\n", source);
-        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
-        return;
-    }
-    if (require_commit && (!is_boot_directory("/newroot/etc") ||
-                           !valid_install_fstab("/newroot/" INSTALL_FSTAB_PATH, source + 9))) {
-        fprintf(stderr, "[BOOT] Missing or invalid /" INSTALL_FSTAB_PATH " for %s; using rescue\n", source);
+    const char *rejected = require_commit ? invalid_install_path(source + 9) : NULL;
+    if (rejected) {
+        fprintf(stderr, "[BOOT] Missing or invalid %s for %s; using rescue\n", rejected, source);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }

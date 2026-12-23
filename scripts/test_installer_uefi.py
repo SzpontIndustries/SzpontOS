@@ -62,9 +62,14 @@ def contents(root, path):
     return run("debugfs", "-R", f"cat {path}", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30).stdout
 
 
-def check_commit(root, guid, mode=0o644, uid=0, gid=0):
-    require(contents(root, MARKER) == PREFIX + guid.encode() + b"\n", "incorrect installation commit")
-    require(inode(root, MARKER)[1:5] == ("regular", mode, uid, gid), "commit metadata")
+def check_commit(root, guid, mode=0o644, uid=0, gid=0, *, path=MARKER):
+    require(contents(root, path) == PREFIX + guid.encode() + b"\n", "incorrect installation commit")
+    require(inode(root, path)[1:5] == ("regular", mode, uid, gid), "commit metadata")
+
+
+def check_fstab(root, guid, path=FSTAB):
+    require(contents(root, path) == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), "incorrect installed fstab")
+    require(inode(root, path)[1:5] == ("regular", 0o644, 0, 0), "fstab metadata")
 
 
 def check_missing(root, missing, present):
@@ -90,8 +95,7 @@ def inspect(build, image, folder, *, committed=True):
         disk.seek(1024 + 104)
         require(uuid.UUID(bytes=disk.read(16)).version == 4, "missing Ext2 UUID")
 
-    require(contents(root, FSTAB) == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), "incorrect installed fstab")
-    require(inode(root, FSTAB)[1:5] == ("regular", 0o644, 0, 0), "fstab metadata")
+    check_fstab(root, guid)
     if committed:
         check_commit(root, guid)
     else:
@@ -123,6 +127,17 @@ def changed_guid(guid):
 
 
 def mutate_commit(root, case, guid):
+    if case == "etc-symlink":
+        original = inode(root, "/etc")
+        for command in ("ln /etc /real-etc", "unlink /etc", "symlink /etc real-etc"):
+            run("debugfs", "-w", "-R", command, root, timeout=30)
+        link = inode(root, "/etc")
+        require(link[1] == "symlink" and 'Fast link dest: "real-etc"' in link[-1], link[-1])
+        require(inode(root, "/real-etc")[:2] == (original[0], "directory"), "incorrect /etc target")
+        check_commit(root, guid, path="/real-etc/szpontinstall.commit")
+        check_fstab(root, guid, path="/real-etc/fstab")
+        return
+
     mode, uid, gid = 0o644, 0, 0
     if case == "missing":
         command = f"rm {MARKER}"
@@ -240,7 +255,7 @@ def rescue_variants(build, image, folder, parts, code, template, *, fstab):
         cases = ("valid", "missing", "partuuid", "ext4", "duplicate", "symlink")
     else:
         name, path, mutate = "commit", MARKER, mutate_commit
-        cases = ("valid", "missing", "uid", "gid", "mode", "partuuid")
+        cases = ("valid", "missing", "uid", "gid", "mode", "partuuid", "etc-symlink")
     for case in cases:
         print(f"RUN UEFI installation {name}: {case}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
@@ -252,7 +267,8 @@ def rescue_variants(build, image, folder, parts, code, template, *, fstab):
                 if case == "valid":
                     check_disk_boot(guest, guid, "/dev/sda2")
                 else:
-                    check_rescue(guest, f"[BOOT] Missing or invalid {path} for PARTUUID={guid}; using rescue")
+                    rejected = "/etc" if case == "etc-symlink" else path
+                    check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")
             print(f"PASS UEFI installation {name}: {case}", flush=True)
 
 
