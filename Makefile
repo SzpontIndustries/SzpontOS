@@ -143,6 +143,10 @@ check-uefi: iso-cli
 check-installer-uefi: iso-cli
 	@python3 scripts/test_installer_uefi.py $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-commit-rescue
+check-installer-commit-rescue: iso-cli
+	@python3 scripts/test_installer_uefi.py --commit-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-failures
 check-installer-failures: iso-cli
 	@python3 scripts/test_installer_uefi.py --failures $(BUILD_DIR)/cli/$(OS_NAME).iso

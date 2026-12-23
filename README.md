@@ -330,6 +330,10 @@ Normalny wpis Limine przekazuje `szpontinstall.require_commit`. Jeśli znacznika
 
 `make check-installer-uefi` (profil narzędzi `uefi`) wykonuje tę instalację z ISO CLI na tymczasowym obrazie sparse, sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Drugi start zmienia dysk z `sda` na `sdb` i sprawdza trwałość danych. Logi konsoli i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
+`make check-installer-commit-rescue` (profil `uefi`, GNU `cp` i `dd`) wykonuje jedną instalację z ISO CLI. Uruchamia domyślny wpis Limine bez ISO najpierw na poprawnej kopii, a potem na pięciu niezależnych kopiach z usuniętym znacznikiem, UID 1000, GID 1000, trybem `0600` lub zmienioną cyfrą PARTUUID. Przed każdym startem negatywnym test odczytuje zmianę wykonaną przez `debugfs` i sprawdza Ext2 przez `e2fsck -fn`. Każdy start ma własne zmienne OVMF i limit 40 s na powłokę. Obrazy tymczasowe są usuwane po teście.
+
+Log instalacji i parametry QEMU znajdziesz w `build/cli/partitions-installer-uefi.{log,json}`, a rozruchów w `build/cli/uefi-4cpu-installer-commit-{valid,missing,uid,gid,mode,partuuid}.{log,json}`. Przy odrzuceniu PID 1 musi wypisać `[BOOT] Missing or invalid /etc/szpontinstall.commit for PARTUUID=<UUID partycji root>; using rescue`, a następnie musi pojawić się `SzpontOS UEFI rescue:`. Komunikaty `Starting /bin/init from` lub `Cannot unmount rejected root` oznaczają błąd. W rescue `uname -s` ma zwrócić `SzpontOS`, a `mount` pokazać `rootfs on / type ramfs` i żadnego Ext2.
+
 `make check-installer-failures` (profil `partitions`, bez OVMF) uruchamia z ISO CLI trzy próby `--install` na tymczasowych obrazach sparse. Sprawdza odmowę zapisu na dysku z partycją oraz błędy zapisu wymuszone przez QEMU `blkdebug`: nagłówka podstawowej GPT i drugiego klastra `BOOTX64.EFI` po sformatowaniu Ext2. Każda próba ma limit 300 s na polecenie instalatora i musi zakończyć się kodem 1. Po wyłączeniu maszyny test sprawdza stan obrazu i sumę SHA-256 sąsiedniego dysku. Osobne logi i parametry QEMU znajdziesz w `build/cli/partitions-installer-{partitioned,gpt,esp}.{log,json}`.
 
 Aby przygotować dysk z pustymi systemami plików, uruchom:
