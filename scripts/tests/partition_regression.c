@@ -1035,6 +1035,8 @@ static struct fat_failure {
 } fat_fault;
 static off_t esp, metadata_end, verified;
 static bool populating, short_write, synced, fail_sync;
+static bool checking_esp;
+static off_t esp_eof = -1;
 static off_t corrupt_at = -1;
 static bool ext_format;
 static off_t root_base, ext_end;
@@ -1067,6 +1069,7 @@ int test_fstat(int fd, struct stat *st) {
 }
 
 int test_ioctl(int fd, unsigned long request, ...) {
+    CHECK(!checking_esp);
     if (cli_case && request == SZPONT_BLK_RESERVE) {
         CHECK(fd == device_fd && !reserved);
         if (!strcmp(cli_case, "install-reserve")) return -1;
@@ -1121,6 +1124,7 @@ static bool interrupt_io(void) {
 }
 
 ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t pos) {
+    CHECK(!checking_esp);
     if (populating) {
         CHECK(pos >= esp && (uint64_t)pos + n <= plan.root_start * plan.sector);
         CHECK(!(pos % plan.sector) && !(n % plan.sector));
@@ -1175,6 +1179,7 @@ ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t pos) {
 }
 
 int test_fsync(int fd) {
+    CHECK(!checking_esp);
     if (populating) {
         synced = true;
         return fail_sync ? -1 : fsync(fd);
@@ -1218,8 +1223,12 @@ int test_fsync(int fd) {
 }
 
 ssize_t test_pread(int fd, void *buf, size_t n, off_t pos) {
-    if (populating) {
+    if (populating || checking_esp) {
         CHECK(pos >= esp && (uint64_t)pos + n <= plan.root_start * plan.sector);
+        if (esp_eof >= 0) {
+            if (pos >= esp_eof) return 0;
+            if (n > (size_t)(esp_eof - pos)) n = esp_eof - pos;
+        }
         ssize_t got = pread(fd, buf, n, pos);
         if (synced && pos <= corrupt_at && corrupt_at < pos + got)
             ((uint8_t *)buf)[corrupt_at - pos] ^= 1;
@@ -1375,6 +1384,32 @@ static int sample_read(void *source, uint64_t offset, uint8_t *buf, size_t n) {
     return 0;
 }
 
+static uint8_t seeds[] = {1, 2, 3, 4};
+static esp_file_t sample_files[] = {
+    {"boot/limine/limine.conf", 197, sample_read, seeds},
+    {"boot/initramfs.tar", 8192, sample_read, seeds + 1},
+    {"EFI/BOOT/BOOTX64.EFI", 4097, sample_read, seeds + 2},
+    {"boot/szpontos-kernel", 65535, sample_read, seeds + 3}
+};
+
+static void verify_esp(uint64_t sector, uint64_t total, const char *expected) {
+    int fd = STDIN_FILENO;
+    checking_esp = true;
+    CHECK((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY);
+    CHECK(!install_layout(sector, total, &plan));
+    esp = plan.esp_start * sector;
+    off_t before = lseek(fd, 0, SEEK_CUR);
+    const char *path = "stale";
+    if (!strcmp(expected, "source")) sample_files[1].source = NULL;
+    esp_result_t result = install_esp_verify(fd, plan, sample_files, 4, &path);
+    if (!strcmp(expected, "ok")) CHECK(result == ESP_OK && !path);
+    else if (!strcmp(expected, "metadata")) CHECK(result == ESP_MISMATCH && !path);
+    else if (!strcmp(expected, "read")) CHECK(result == ESP_READ && !path);
+    else if (!strcmp(expected, "source")) CHECK(result == ESP_SOURCE_READ && !path);
+    else CHECK(result == ESP_MISMATCH && path && !strcmp(path, expected));
+    CHECK(lseek(fd, 0, SEEK_CUR) == before);
+}
+
 static void populate_esp(uint64_t sector, uint64_t total) {
     int fd = STDIN_FILENO;
     populating = true;
@@ -1387,13 +1422,7 @@ static void populate_esp(uint64_t sector, uint64_t total) {
     size_t len = g.metadata_sectors * sector;
     uint8_t *empty = malloc(len);
     CHECK(empty && pread(fd, empty, len, esp) == (ssize_t)len);
-    uint8_t seeds[] = {1, 2, 3, 4};
-    esp_file_t files[] = {
-        {"boot/limine/limine.conf", 197, sample_read, seeds},
-        {"boot/initramfs.tar", 8192, sample_read, seeds + 1},
-        {"EFI/BOOT/BOOTX64.EFI", 4097, sample_read, seeds + 2},
-        {"boot/szpontos-kernel", 65535, sample_read, seeds + 3}
-    };
+    esp_file_t *files = sample_files;
     esp_file_t saved = files[0];
     CHECK(install_esp_validate(ctx, files, 4) == ESP_OK);
     files[0].path = "boot/../limine.conf";
@@ -1720,6 +1749,11 @@ int main(int argc, char **argv) {
     }
     if (argc == 4 && !strcmp(argv[1], "ext2")) {
         ext2_prefixes(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
+        return 0;
+    }
+    if (argc == 6 && !strcmp(argv[1], "verify-esp")) {
+        esp_eof = strtoll(argv[5], NULL, 10);
+        verify_esp(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10), argv[4]);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "populate")) {

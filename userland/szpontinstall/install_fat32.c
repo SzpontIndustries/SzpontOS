@@ -1,9 +1,13 @@
+#define _POSIX_C_SOURCE 200809L
 #include "install_fat32.h"
 #include "install_io.h"
+#include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-enum { RESERVED = 32, BACKUP = 6, CLUSTER_BYTES = 4096 };
+enum { RESERVED = 32, BACKUP = 6, SERIAL = 67, CLUSTER_BYTES = 4096 };
 
 fat32_result_t install_fat32_geometry(layout_t p, fat32_geometry_t *out) {
     layout_t expected;
@@ -59,7 +63,7 @@ static void generate(uint8_t *b, layout_t p, fat32_geometry_t g, uint32_t serial
     le16(b + 50, BACKUP);
     b[64] = 0x80;
     b[66] = 0x29;
-    le32(b + 67, serial);
+    le32(b + SERIAL, serial);
     memcpy(b + 71, "NO NAME    FAT32   ", 19);
     le16(b + 90, 0x18cd); /* INT 18h: no legacy bootloader */
     le16(b + 510, 0xaa55);
@@ -254,7 +258,8 @@ static void populate_metadata(uint8_t *buf, layout_t p, fat32_geometry_t g, cons
     memcpy(info + BACKUP * p.sector, info, p.sector);
 }
 
-static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, int verify) {
+static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, int verify,
+                                 const char **mismatch) {
     uint8_t block[CLUSTER_BYTES];
     for (size_t i = 0; i < FILE_COUNT; ++i) {
         const esp_file_t *f = &extents[i].file;
@@ -266,6 +271,7 @@ static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, in
             if (n < sizeof(block)) memset(block + n, 0, sizeof(block) - n);
             if (verify) {
                 int rc = install_verify(fd, start + offset, block, sizeof(block));
+                if (rc > 0 && mismatch) *mismatch = required[i].path;
                 if (rc) return rc < 0 ? ESP_READ : ESP_MISMATCH;
             } else if (install_write_exact(fd, start + offset, block, sizeof(block))) return ESP_WRITE;
         }
@@ -273,29 +279,84 @@ static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, in
     return ESP_OK;
 }
 
+typedef struct {
+    fat32_geometry_t geometry;
+    extent_t extents[FILE_COUNT];
+    off_t base, root;
+    size_t len;
+    uint8_t *metadata;
+} esp_plan_t;
+
+static esp_result_t plan_esp(layout_t p, const esp_file_t *files, size_t count, esp_plan_t *out) {
+    if (install_fat32_geometry(p, &out->geometry) != FAT32_OK) return ESP_INVALID_TARGET;
+    size_t len = out->geometry.metadata_sectors * p.sector;
+    size_t extra = (FIRST_FILE - EFI_DIR) * CLUSTER_BYTES;
+    if (len > SIZE_MAX - extra) return ESP_NO_SPACE;
+    out->base = p.esp_start * p.sector;
+    out->root = out->base + len - CLUSTER_BYTES;
+    out->len = len + extra;
+    return allocate_files(files, count, out->geometry.clusters, out->extents);
+}
+
+static esp_result_t prepare_metadata(esp_plan_t *out, layout_t p, const uint8_t *bpb) {
+    out->metadata = calloc(1, out->len);
+    if (!out->metadata) return ESP_NO_MEMORY;
+    /* Only the serial varies. Require the backup to match the primary. */
+    generate(out->metadata, p, out->geometry, 0);
+    memcpy(out->metadata + SERIAL, bpb + SERIAL, 4);
+    memcpy(out->metadata + BACKUP * p.sector + SERIAL, bpb + SERIAL, 4);
+    populate_metadata(out->metadata, p, out->geometry, out->extents);
+    return ESP_OK;
+}
+
+/* Compare all directory slots and both FATs before replaying the sources.
+ * No offset or transfer length comes from the volume being inspected. */
+static esp_result_t compare_esp(int fd, const esp_plan_t *plan, const char **mismatch) {
+    int rc = install_verify(fd, plan->base, plan->metadata, plan->len);
+    if (rc) return rc < 0 ? ESP_READ : ESP_MISMATCH;
+    return stream_files(fd, plan->root, plan->extents, 1, mismatch);
+}
+
+esp_result_t install_esp_verify(int fd, layout_t p, const esp_file_t *files,
+                                size_t count, const char **mismatch) {
+    if (!mismatch) return ESP_INVALID_TARGET;
+    *mismatch = NULL;
+    int flags;
+    do flags = fcntl(fd, F_GETFL); while (flags < 0 && errno == EINTR);
+    if (flags < 0 || (flags & O_ACCMODE) != O_RDONLY) return ESP_INVALID_TARGET;
+
+    esp_plan_t plan;
+    esp_result_t result = plan_esp(p, files, count, &plan);
+    if (result != ESP_OK) return result;
+    uint8_t bpb[CLUSTER_BYTES];
+    ssize_t n;
+    do n = pread(fd, bpb, p.sector, plan.base); while (n < 0 && errno == EINTR);
+    if (n != (ssize_t)p.sector) return ESP_READ;
+    result = prepare_metadata(&plan, p, bpb);
+    if (result != ESP_OK) return result;
+    result = compare_esp(fd, &plan, mismatch);
+    free(plan.metadata);
+    return result;
+}
+
 static esp_result_t populate(int fd, const fat32_context_t *ctx, const esp_file_t *files,
                              size_t count, int disk) {
-    fat32_geometry_t g;
-    if (!ctx || install_fat32_geometry(ctx->plan, &g) != FAT32_OK) return ESP_INVALID_TARGET;
+    if (!ctx) return ESP_INVALID_TARGET;
     layout_t p = ctx->plan;
-    extent_t extents[FILE_COUNT];
-    esp_result_t result = allocate_files(files, count, g.clusters, extents);
+    esp_plan_t plan;
+    esp_result_t result = plan_esp(p, files, count, &plan);
     if (result != ESP_OK) return result;
     install_target_t target = install_check_target(fd, p, disk);
     if (target == TARGET_RESERVATION) return ESP_RESERVATION_FAILED;
     if (target != TARGET_OK) return ESP_INVALID_TARGET;
-    off_t base = p.esp_start * p.sector, root = base + ctx->len - CLUSTER_BYTES;
+    off_t base = plan.base, root = plan.root;
     int rc = install_verify(fd, base, ctx->metadata, ctx->len);
     if (rc) return rc < 0 ? ESP_READ : ESP_NOT_EMPTY;
-
-    size_t extra = (FIRST_FILE - EFI_DIR) * CLUSTER_BYTES;
-    if (ctx->len > SIZE_MAX - extra) return ESP_NO_SPACE;
-    size_t len = ctx->len + extra;
-    uint8_t *expected = calloc(1, len);
-    if (!expected) return ESP_NO_MEMORY;
-    memcpy(expected, ctx->metadata, ctx->len);
-    populate_metadata(expected, p, g, extents);
-    result = stream_files(fd, root, extents, 0);
+    result = prepare_metadata(&plan, p, ctx->metadata);
+    if (result != ESP_OK) return result;
+    size_t extra = plan.len - ctx->len;
+    const uint8_t *expected = plan.metadata;
+    result = stream_files(fd, root, plan.extents, 0, NULL);
     if (result != ESP_OK) goto done;
     /* Publish the root last. Leave both boot sectors untouched. */
     size_t fat = RESERVED * p.sector;
@@ -307,12 +368,9 @@ static esp_result_t populate(int fd, const fat32_context_t *ctx, const esp_file_
         install_write_exact(fd, root, expected + ctx->len - CLUSTER_BYTES, CLUSTER_BYTES))
         result = ESP_WRITE;
     else if (install_sync(fd)) result = ESP_SYNC;
-    /* Compare every directory slot and both complete chains against the
-     * allocation plan before replaying sources, never trusting disk offsets. */
-    else if ((rc = install_verify(fd, base, expected, len))) result = rc < 0 ? ESP_READ : ESP_MISMATCH;
-    else result = stream_files(fd, root, extents, 1);
+    else result = compare_esp(fd, &plan, NULL);
 done:
-    free(expected);
+    free(plan.metadata);
     return result;
 }
 

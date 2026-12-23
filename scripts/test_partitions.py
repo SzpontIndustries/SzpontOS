@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check partition isolation, identifiers and damaged GPTs on disposable disk images."""
 import argparse
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -543,7 +544,7 @@ def compile_host(folder):
                          '-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
                          '-Dfree=test_ext_free', '-c', root / 'userland/szpontinstall/install_ext2.c',
                          '-o', ext], check=True)
-    subprocess.run(cc + ['-Dcalloc=test_fat_calloc', '-Dfree=test_fat_free', '-c',
+    subprocess.run(cc + ['-Dcalloc=test_fat_calloc', '-Dfree=test_fat_free', '-Dpread=test_pread', '-c',
                          root / 'userland/szpontinstall/install_fat32.c', '-o', fat], check=True)
     io = folder / 'install_io.o'
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g',
@@ -716,6 +717,66 @@ def formatted_ext2(parser, image, sector, total):
     root.unlink()
 
 
+def sparse_digest(image):
+    # Include the size and every backed extent, without hashing GiB of holes.
+    size = image.stat().st_size
+    result = hashlib.sha256(struct.pack('<Q', size))
+    with image.open('rb', buffering=0) as disk:
+        end = 0
+        while end < size:
+            try:
+                start = disk.seek(end, os.SEEK_DATA)
+                end = disk.seek(start, os.SEEK_HOLE)
+            except OSError as exc:
+                if exc.errno == errno.ENXIO:
+                    break
+                if exc.errno == errno.EINVAL:
+                    return digest(image, 0, size)
+                raise
+            result.update(struct.pack('<QQ', start, end))
+            result.update(bytes.fromhex(digest(image, start, end - start)))
+    return result.hexdigest()
+
+
+def verify_fat32(parser, image, sector, total, root, fat_bytes, cluster):
+    def verify(expected, eof=-1):
+        before = sparse_digest(image)
+        with image.open('rb') as disk:
+            subprocess.run([parser, 'verify-esp', str(sector), str(total), expected, str(eof)],
+                           stdin=disk, check=True, timeout=15)
+        require(sparse_digest(image) == before, f'ESP verification modified image: {expected}')
+
+    verify('ok')
+    verify('source')
+    for eof in (MIB + sector - 1, root + 17, root + 25 * cluster + 100):
+        verify('read', eof)
+    backup = MIB + 6 * sector
+    faults = [(at, 'metadata') for at in (MIB + 36, backup + 67, backup + 50,
+                                          root - 2 * fat_bytes + 28, root - fat_bytes + 28,
+                                          root + 2 * cluster + 64 + 26)]
+    faults += [(root + 6 * cluster, 'EFI/BOOT/BOOTX64.EFI'),
+               (root + 7 * cluster + 65534, 'boot/szpontos-kernel'),
+               (root + 23 * cluster + 8191, 'boot/initramfs.tar'),
+               (root + 25 * cluster + 196, 'boot/limine/limine.conf')]
+    with image.open('r+b', buffering=0) as disk:
+        for at, expected in faults:
+            disk.seek(at)
+            original = disk.read(1)
+            disk.seek(at)
+            disk.write(bytes([original[0] ^ 1]))
+            verify(expected)
+            disk.seek(at)
+            disk.write(original)
+        for base in (MIB, backup):
+            disk.seek(base + 67)
+            disk.write(struct.pack('<I', 0xfedcba98))
+        verify('ok')
+        for base in (MIB, backup):
+            disk.seek(base + 67)
+            disk.write(struct.pack('<I', 43))
+    print(f'PASS ESP {sector}: read-only verification, serials, metadata and per-file faults', flush=True)
+
+
 def generated_fat32(parser, image, sector, total):
     esp = image.with_name('esp.img')
     with image.open('r+b', buffering=0) as disk:
@@ -786,6 +847,7 @@ def generated_fat32(parser, image, sector, total):
     for path, (seed, size) in files.items():
         subprocess.run(['mcopy', '-o', '-i', esp, '::/' + path, sample], check=True)
         require(sample.read_bytes() == bytes((seed + i + i // 4096) % 256 for i in range(size)), path)
+    verify_fat32(parser, image, sector, total, root, len(first), cluster)
     print(f'PASS ESP {sector}: mirrored FAT, boot paths, file contents and I/O faults', flush=True)
 
 

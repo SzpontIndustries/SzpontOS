@@ -47,6 +47,12 @@ typedef enum {
 /* Validate names, descriptors and cluster capacity without any I/O. */
 esp_result_t install_esp_validate(const fat32_context_t *ctx, const esp_file_t *files, size_t count);
 
+/* Compare the installed ESP on an O_RDONLY whole disk/image, without a
+ * reservation. On ESP_MISMATCH, *mismatch is NULL for metadata or the static
+ * path of the first differing file. All other results clear *mismatch. */
+esp_result_t install_esp_verify(int fd, layout_t plan, const esp_file_t *files,
+                                size_t count, const char **mismatch);
+
 /* Borrow the context matching the freshly formatted image or reserved disk.
  * Exactly EFI/BOOT/BOOTX64.EFI, boot/{szpontos-kernel,initramfs.tar,
  * limine/limine.conf} are required, in any order. No rollback on I/O error. */
