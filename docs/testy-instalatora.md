@@ -103,6 +103,7 @@ użytkownika na oryginale. Ostatnie trzy etapy mają osobne dyski. Tylko
 | `inspect`, `inspect-committed` | `make check-installer-uefi` (także rozruch) | `uefi` |
 | `verify-content` | `make check-installer-verify-content` | `uefi` |
 | `verify-esp` | `make check-installer-verify-esp` | `uefi` |
+| `verify-all` | `make check-installer-verify-all` | `uefi` |
 | `duplicate-root-inspection` | `make check-installer-duplicate-root-inspection` | `partitions` |
 | `commit-rescue` | `make check-installer-commit-rescue` | `uefi` |
 | `fstab-rescue` | `make check-installer-fstab-rescue` | `uefi` |
@@ -163,9 +164,24 @@ Po `verify-content` etap `verify-esp` używa tej samej instalacji. Osobno urucho
 
 W każdej z trzech sesji ISO test dwukrotnie wykonuje `szpontinstall --verify-esp --disk /dev/sdX`. Oryginał wymaga kodu 0 i potwierdzenia zgodności czterech plików z ISO i PARTUUID root. Kopie wymagają kodu 1 oraz odpowiednio `FAT32 metadata mismatch` lub `file content mismatch: boot/limine/limine.conf`. Po każdej próbie test sprawdza brak montowań Ext2 i katalogu `/install`, a przed sesją i po niej porównuje SHA-256 całego obrazu. Logi i parametry QEMU: `build/cli/partitions-installer-verify-esp-{valid,metadata,config}.{log,json}`.
 
+### Wspólna weryfikacja ESP i Ext2
+
+`make check-installer-verify-all` uruchamia scenariusz `--verify-all` z ISO CLI. W M3 etap korzysta z tej samej instalacji co `verify-esp`. Najpierw sprawdza oryginał, a potem tworzy i usuwa po jednej kopii sparse. Zmiany dotyczą pierwszego bajtu `boot/limine/limine.conf` na ESP i `/bin/init` na Ext2.
+
+| Wariant | Zmiana | Kod | ESP | Ext2 |
+|---|---|---:|---|---|
+| `valid` | brak | 0 | `match` | `match` |
+| `esp` | Limine | 1 | `mismatch` | `match` |
+| `root` | `/bin/init` | 1 | `match` | `mismatch` |
+| `both` | oba pliki | 1 | `mismatch` | `mismatch` |
+
+W każdej sesji gość dwukrotnie wykonuje `szpontinstall --verify-all --disk /dev/sda` (do 300 s na próbę). Każda odpowiedź musi zawierać dokładnie jeden wynik dla każdej partycji. Wariant `both` wymaga obu przyczyn: `ESP: file content mismatch: boot/limine/limine.conf` oraz `/install/bin/init: content verification failed`. Warianty pojedyncze wymagają tylko odpowiedniej przyczyny.
+
+Po każdym poleceniu test wyklucza pozostawienie montowania Ext2 lub katalogu `/install`. Druga weryfikacja i końcowe `--inspect` muszą ponownie zamontować root do odczytu, co wykrywa pozostawioną rezerwację dysku. SHA-256 obrazu po pierwszej próbie i po wyłączeniu musi być identyczny jak przed sesją. Logi i parametry QEMU: `build/cli/partitions-installer-verify-all-{valid,esp,root,both}.{log,json}`.
+
 ## Dwa dyski: PARTUUID i niepełny skan MBR
 
-Po `verify-esp` etap `duplicate-root-inspection` uruchamia ISO CLI z instalacją gościa jako `/dev/sda` i pomocniczym dyskiem GPT jako `/dev/sdb`. Można go powtórzyć przez `make check-installer-duplicate-root-inspection` (`--duplicate-root-inspection`, profil `partitions`). Między wariantami zmienia się tylko PARTUUID `/dev/sdb2` i wynikające z tego sumy kontrolne GPT.
+Po `verify-all` etap `duplicate-root-inspection` uruchamia ISO CLI z instalacją gościa jako `/dev/sda` i pomocniczym dyskiem GPT jako `/dev/sdb`. Można go powtórzyć przez `make check-installer-duplicate-root-inspection` (`--duplicate-root-inspection`, profil `partitions`). Między wariantami zmienia się tylko PARTUUID `/dev/sdb2` i wynikające z tego sumy kontrolne GPT.
 
 - `unique`: `szpontinstall --inspect`, `--verify` i `--verify-esp` z `--disk /dev/sdX` zwracają 0, potwierdzając kolejno metadane instalacji, zgodność plików z manifestem i zawartość ESP.
 - `duplicate`: wszystkie trzy polecenia zwracają 1 przed sprawdzaniem zawartości. Diagnostyka wskazuje wspólny PARTUUID, `/dev/sda2` i `/dev/sdb2`. Zaleca identyfikację dysków przez `szpontinstall --list`, odłączenie zbędnej kopii przy wyłączonym systemie i ponowienie próby po rozruchu.

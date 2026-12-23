@@ -32,6 +32,7 @@ PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
 VERIFY = "/usr/bin/szpontinstall --verify --disk /dev/sda"
 VERIFY_ESP = "/usr/bin/szpontinstall --verify-esp --disk /dev/sda"
+VERIFY_ALL = "/usr/bin/szpontinstall --verify-all --disk /dev/sda"
 LIMINE_CONFIG = "boot/limine/limine.conf"
 INIT = "/bin/init"
 MARKER = "/etc/szpontinstall.commit"
@@ -420,6 +421,11 @@ def check_diagnosis(output, message, *, additional=None):
 
 def check_verification(guest, *, status, diagnosis, comparison, additional=None):
     output = guest.command(VERIFY, status=status, timeout=300)
+    check_root_output(output, diagnosis, comparison, additional)
+    check_iso_cleanup(guest, VERIFY)
+
+
+def check_root_output(output, diagnosis, comparison, additional=None):
     check_diagnosis(output, diagnosis, additional=additional)
     expected_errors = {
         "failed": [f"szpontinstall: /install{INIT}: content verification failed"],
@@ -443,7 +449,6 @@ def check_verification(guest, *, status, diagnosis, comparison, additional=None)
         if comparison == "match":
             require(progress and re.fullmatch(r"Verified: ([1-9]\d*)/\1 entries", progress[-1]), output)
     require(not any(stage in output for stage in COMMIT_STAGES), output)
-    check_iso_cleanup(guest, VERIFY)
 
 
 def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additional=None):
@@ -527,21 +532,73 @@ def verify_esp_from_iso(iso, image, variant, guid):
     print(f"PASS repeated read-only ISO ESP verification: {variant}", flush=True)
 
 
+def installed_esp_offsets(image, parts):
+    config = run("mtype", "-i", image.parent / "esp.img", f"::/{LIMINE_CONFIG}", stdout=subprocess.PIPE).stdout
+    return esp_fault_offsets(image, parts[0], config)
+
+
+def flip_byte(candidate, offset):
+    with candidate.open("r+b") as disk:
+        disk.seek(offset)
+        original = disk.read(1)
+        disk.seek(offset)
+        disk.write(bytes([original[0] ^ 1]))
+
+
 def verify_esp(iso, image, parts):
     guid = parts[1]["partuuid"]
-    config = run("mtype", "-i", image.parent / "esp.img", f"::/{LIMINE_CONFIG}", stdout=subprocess.PIPE).stdout
-    offsets = esp_fault_offsets(image, parts[0], config)
+    offsets = installed_esp_offsets(image, parts)
     verify_esp_from_iso(iso, image, "valid", guid)
     for variant, offset in offsets.items():
         with tempfile.TemporaryDirectory(prefix="verify-esp-", dir=image.parent) as tmp:
             candidate = Path(tmp) / f"{variant}.img"
             sparse_copy(image, candidate)
-            with candidate.open("r+b") as disk:
-                disk.seek(offset)
-                original = disk.read(1)
-                disk.seek(offset)
-                disk.write(bytes([original[0] ^ 1]))
+            flip_byte(candidate, offset)
             verify_esp_from_iso(iso, candidate, variant, guid)
+
+
+def check_all_output(output, esp_changed, root_changed):
+    expected = [f"/dev/sda: ESP: {'mismatch' if esp_changed else 'match'}",
+                f"/dev/sda: Ext2: {'mismatch' if root_changed else 'match'}"]
+    if esp_changed:
+        expected.append(f"szpontinstall: ESP: file content mismatch: {LIMINE_CONFIG}")
+    lines = output.splitlines()
+    checks = [line for line in lines if "ESP:" in line or "Ext2:" in line]
+    require(sorted(checks) == sorted(expected), f"expected {expected}\n{output}")
+    root = "\n".join(line for line in lines if line not in checks)
+    check_root_output(root, INSPECTION_MESSAGES["committed"], "failed" if root_changed else "match")
+
+
+def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False):
+    before = fingerprint(image)
+    with Guest(iso, f"installer-verify-all-{variant}", [image], 512) as guest:
+        for attempt in range(2):
+            output = guest.command(VERIFY_ALL, status=int(esp_changed or root_changed), timeout=300)
+            check_all_output(output, esp_changed, root_changed)
+            check_iso_cleanup(guest, VERIFY_ALL)
+            if attempt == 0:
+                require(fingerprint(image) == before, f"first verification changed the {variant} disk: {guest.log}")
+        # A fresh read-only mount must still be possible after the second check.
+        check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES["committed"])
+        check_iso_cleanup(guest, INSPECT)
+        guest.poweroff()
+    require(fingerprint(image) == before, f"ISO verification changed the {variant} disk: {guest.log}")
+    print(f"PASS repeated read-only ISO ESP and Ext2 verification: {variant}", flush=True)
+
+
+def verify_all(iso, image, parts):
+    offset = installed_esp_offsets(image, parts)["config"]
+    verify_all_from_iso(iso, image, "valid")
+    for variant, esp, root in (("esp", True, False), ("root", False, True), ("both", True, True)):
+        with tempfile.TemporaryDirectory(prefix="verify-all-", dir=image.parent) as tmp:
+            candidate = Path(tmp) / f"{variant}.img"
+            if root:
+                boot_variant(image, candidate, parts, f"verify-all-{variant}", mutate_content)
+            else:
+                sparse_copy(image, candidate)
+            if esp:
+                flip_byte(candidate, offset)
+            verify_all_from_iso(iso, candidate, variant, esp_changed=esp, root_changed=root)
 
 
 def interruption_case(iso, folder, code, template, name, stop):
@@ -1055,6 +1112,8 @@ def qualify_m3(iso, test_iso):
             verify_content(iso, image, parts)
         with stage("verify-esp"):
             verify_esp(iso, image, parts)
+        with stage("verify-all"):
+            verify_all(iso, image, parts)
         with stage("duplicate-root-inspection"):
             duplicate_root_inspection(iso, image, parts)
         for name in ("commit", "fstab", "metadata", "library"):
@@ -1089,6 +1148,7 @@ def main():
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")
     scenario.add_argument("--verify-content", action="store_true", help="verify intact and byte-modified installations")
     scenario.add_argument("--verify-esp", action="store_true", help="verify intact ESP and FAT32 and Limine faults")
+    scenario.add_argument("--verify-all", action="store_true", help="verify independent and combined ESP and Ext2 faults")
     scenario.add_argument("--commit-rescue", dest="rescue", action="store_const", const="commit",
                           help="boot valid and rejected installation commits")
     scenario.add_argument("--fstab-rescue", dest="rescue", action="store_const", const="fstab",
@@ -1136,6 +1196,8 @@ def main():
             return verify_content(iso, image, parts)
         if args.verify_esp:
             return verify_esp(iso, image, parts)
+        if args.verify_all:
+            return verify_all(iso, image, parts)
         if args.duplicate_root_rescue:
             return duplicate_root_rescue(iso.parent, image, folder, parts, *firmware)
         if args.incomplete_inventory_rescue:
