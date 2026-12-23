@@ -864,6 +864,8 @@ static struct fat_failure {
     bool zero;
 } fat_fault;
 static off_t esp, metadata_end, verified;
+static bool populating, short_write, synced, fail_sync;
+static off_t corrupt_at = -1;
 static bool ext_format;
 static off_t root_base, ext_end;
 static struct ext_failure {
@@ -946,6 +948,12 @@ static bool interrupt_io(void) {
 }
 
 ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t pos) {
+    if (populating) {
+        CHECK(pos >= esp && (uint64_t)pos + n <= plan.root_start * plan.sector);
+        CHECK(!(pos % plan.sector) && !(n % plan.sector));
+        ++writes;
+        return pwrite(fd, buf, short_write ? n - 1 : n, pos);
+    }
     if (cli_case) {
         ++writes;
         CHECK(fd == device_fd && reserved);
@@ -994,6 +1002,10 @@ ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t pos) {
 }
 
 int test_fsync(int fd) {
+    if (populating) {
+        synced = true;
+        return fail_sync ? -1 : fsync(fd);
+    }
     if (cli_case) return fsync(fd);
     if (ext_format) {
         CHECK(step <= 1 && verified == (step ? root_base + 4096 : ext_end));
@@ -1032,6 +1044,13 @@ int test_fsync(int fd) {
 }
 
 ssize_t test_pread(int fd, void *buf, size_t n, off_t pos) {
+    if (populating) {
+        CHECK(pos >= esp && (uint64_t)pos + n <= plan.root_start * plan.sector);
+        ssize_t got = pread(fd, buf, n, pos);
+        if (synced && pos <= corrupt_at && corrupt_at < pos + got)
+            ((uint8_t *)buf)[corrupt_at - pos] ^= 1;
+        return got;
+    }
     if (cli_case) return pread(fd, buf, n, pos);
     if (ext_format) {
         CHECK(step && step <= 2 && pos == verified && pos + (off_t)n <= ext_end);
@@ -1162,6 +1181,80 @@ static void format_esp(uint64_t sector, uint64_t total) {
         CHECK(write_esp(fd, plan, disk ? 42 : 43) == FAT32_OK);
         CHECK(fat_phase == FAT_DONE && calls > 100 && lseek(fd, 0, SEEK_CUR) == before);
     }
+}
+
+static int sample_read(void *source, uint64_t offset, uint8_t *buf, size_t n) {
+    if (!source) return -1;
+    for (size_t i = 0; i < n; ++i) buf[i] = *(uint8_t *)source + offset + i + offset / 4096;
+    return 0;
+}
+
+static void populate_esp(uint64_t sector, uint64_t total) {
+    int fd = STDIN_FILENO;
+    populating = true;
+    CHECK(!install_layout(sector, total, &plan));
+    fat32_geometry_t g;
+    fat32_context_t *ctx;
+    CHECK(install_fat32_geometry(plan, &g) == FAT32_OK);
+    CHECK(install_fat32_prepare(plan, 43, &ctx) == FAT32_OK);
+    esp = plan.esp_start * sector;
+    size_t len = g.metadata_sectors * sector;
+    uint8_t *empty = malloc(len);
+    CHECK(empty && pread(fd, empty, len, esp) == (ssize_t)len);
+    uint8_t seeds[] = {1, 2, 3, 4};
+    esp_file_t files[] = {
+        {"boot/limine/limine.conf", 197, sample_read, seeds},
+        {"boot/initramfs.tar", 8192, sample_read, seeds + 1},
+        {"EFI/BOOT/BOOTX64.EFI", 4097, sample_read, seeds + 2},
+        {"boot/szpontos-kernel", 65535, sample_read, seeds + 3}
+    };
+    esp_file_t saved = files[0];
+    files[0].path = "boot/../limine.conf";
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_INVALID_FILES);
+    files[0] = files[1];
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_INVALID_FILES);
+    files[0] = saved;
+    files[0].size = UINT64_MAX;
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_INVALID_FILES);
+    files[0].size = (uint64_t)(g.clusters - 24) * 4096; /* one cluster too many */
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_NO_SPACE);
+    files[0] = saved;
+    device_fd = fd;
+    CHECK(install_esp_populate_disk(fd, ctx, files, 4) == ESP_RESERVATION_FAILED);
+    reserved = true;
+    geometry = (struct szpont_blk_reserved_info){sector, total, total * sector - 1};
+    CHECK(install_esp_populate_disk(fd, ctx, files, 4) == ESP_INVALID_TARGET);
+    geometry.capacity_bytes++;
+    device_fd = -1;
+    CHECK(pwrite(fd, "!", 1, esp + 13) == 1);
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_NOT_EMPTY);
+    CHECK(pwrite(fd, empty, len, esp) == (ssize_t)len && !writes);
+    files[2].source = NULL;
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_SOURCE_READ && !writes);
+    files[2].source = seeds + 2;
+    short_write = true;
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_WRITE && writes == 1);
+    short_write = false;
+    fail_sync = true;
+    CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_SYNC);
+    fail_sync = false;
+    off_t fat = esp + 32 * sector, root = esp + len - 4096;
+    off_t faults[] = {esp + 7 * sector + 488, fat + 28, fat + g.fat_sectors * sector + 28,
+                      root, root + 3 * 4096 + 97, root + 6 * 4096};
+    for (size_t i = 0; i < sizeof(faults) / sizeof(*faults); ++i) {
+        CHECK(pwrite(fd, empty, len, esp) == (ssize_t)len);
+        synced = false;
+        corrupt_at = faults[i];
+        CHECK(install_esp_populate(fd, ctx, files, 4) == ESP_MISMATCH);
+    }
+    corrupt_at = -1;
+    CHECK(pwrite(fd, empty, len, esp) == (ssize_t)len);
+    device_fd = fd;
+    CHECK(install_esp_populate_disk(fd, ctx, files, 4) == ESP_OK);
+    writes = 0;
+    CHECK(install_esp_populate_disk(fd, ctx, files, 4) == ESP_NOT_EMPTY && !writes);
+    install_fat32_release(ctx);
+    free(empty);
 }
 
 static void io_faults(layout_t p, uint8_t *buf, size_t size) {
@@ -1438,6 +1531,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 4 && !strcmp(argv[1], "ext2")) {
         ext2_prefixes(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "populate")) {
+        populate_esp(strtoull(argv[2], NULL, 10), strtoull(argv[3], NULL, 10));
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "fat32")) {

@@ -38,6 +38,12 @@ int install_write_all(int fd, off_t at, const uint8_t *data, size_t len) {
     return 0;
 }
 
+int install_write_exact(int fd, off_t at, const uint8_t *data, size_t len) {
+    ssize_t n;
+    do n = pwrite(fd, data, len, at); while (n < 0 && errno == EINTR);
+    return n >= 0 && (size_t)n == len ? 0 : -1;
+}
+
 int install_sync(int fd) {
     int rc;
     do rc = fsync(fd); while (rc < 0 && errno == EINTR);

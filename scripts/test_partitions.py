@@ -436,6 +436,29 @@ def generated_fat32(parser, image, sector, total):
     require(sample.read_bytes() == bytes(range(256)) * 65, 'ESP mtools round trip')
     subprocess.run(['fsck.fat', '-n', esp], check=True)
 
+    with image.open('r+b', buffering=0) as disk:
+        subprocess.run([parser, 'populate', str(sector), str(total)], stdin=disk, check=True, timeout=15)
+        require(read(0, MIB) == prefix and read(end, sector) == suffix and
+                read(total * sector - MIB, MIB) == backup, 'ESP population damaged GPT or Ext2')
+        require(read(MIB, 3 * sector) == read(MIB + 6 * sector, 3 * sector) and
+                struct.unpack('<II', read(MIB + sector + 488, 8)) == (count - 26, 28), 'populated FSInfo')
+        first = read(MIB + reserved * sector, fat * sector)
+        require(first == read(root - len(first), len(first)) and not any(first[28 * 4:]), 'populated FAT copies')
+        with esp.open('wb') as out:
+            out.write(read(MIB, 2 * MIB))
+            out.truncate(end - MIB)
+
+    subprocess.run(['fsck.fat', '-n', esp], check=True)
+    files = {'boot/limine/limine.conf': (1, 197), 'boot/initramfs.tar': (2, 8192),
+             'EFI/BOOT/BOOTX64.EFI': (3, 4097), 'boot/szpontos-kernel': (4, 65535)}
+    listing = subprocess.check_output(['mdir', '-b', '-s', '-i', esp, '::/'], text=True)
+    require(set(listing.splitlines()) == {'::/' + path for path in files} |
+            {'::/EFI/', '::/EFI/BOOT/', '::/boot/', '::/boot/limine/'}, listing)
+    for path, (seed, size) in files.items():
+        subprocess.run(['mcopy', '-o', '-i', esp, '::/' + path, sample], check=True)
+        require(sample.read_bytes() == bytes((seed + i + i // 4096) % 256 for i in range(size)), path)
+    print(f'PASS ESP {sector}: mirrored FAT, boot paths, file contents and I/O faults', flush=True)
+
 
 def generated_gpt(parser, iso, folder, sector, total, ranges):
     last = total - 1
@@ -1223,6 +1246,13 @@ def main():
             installer_prepare(iso, folder, filesystem)
             deploy_system(iso, folder)
             installer_guest(iso, folder, filesystem)
+        else:
+            image = folder / 'installer.img'
+            for sector in (512, 4096):
+                total = 8706 * MIB // sector
+                with image.open('wb') as disk:
+                    disk.truncate(total * sector)
+                generated_fat32(binary, image, sector, total)
         valid_disks(iso, folder, filesystem, binary)
         stale_disks(iso, folder, filesystem, binary)
         damaged_disks(iso, folder, filesystem, binary)

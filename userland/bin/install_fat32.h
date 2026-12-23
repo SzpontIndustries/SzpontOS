@@ -29,4 +29,27 @@ void install_fat32_release(fat32_context_t *ctx);
 fat32_result_t install_fat32_write(int fd, layout_t plan, uint32_t serial);
 fat32_result_t install_fat32_write_disk(int fd, layout_t plan, uint32_t serial);
 
+typedef struct {
+    const char *path;
+    uint64_t size;
+    /* Fill exactly len bytes at offset, returning zero on success. The
+     * source must remain stable for a second pass after fsync. */
+    int (*read_at)(void *source, uint64_t offset, uint8_t *buf, size_t len);
+    void *source;
+} esp_file_t;
+
+typedef enum {
+    ESP_OK, ESP_INVALID_FILES, ESP_NO_SPACE, ESP_NO_MEMORY, ESP_INVALID_TARGET,
+    ESP_RESERVATION_FAILED, ESP_NOT_EMPTY, ESP_SOURCE_READ, ESP_WRITE, ESP_SYNC,
+    ESP_READ, ESP_MISMATCH
+} esp_result_t;
+
+/* Borrow the context matching the freshly formatted image or reserved disk.
+ * Exactly EFI/BOOT/BOOTX64.EFI, boot/{szpontos-kernel,initramfs.tar,
+ * limine/limine.conf} are required, in any order. No rollback on I/O error. */
+esp_result_t install_esp_populate(int fd, const fat32_context_t *ctx,
+                                  const esp_file_t *files, size_t count);
+esp_result_t install_esp_populate_disk(int fd, const fat32_context_t *ctx,
+                                       const esp_file_t *files, size_t count);
+
 #endif

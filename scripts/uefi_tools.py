@@ -18,9 +18,9 @@ GUEST = {
     "git": "git", "qemu-system-x86_64": "qemu-system-x86 / qemu-system-x86_64",
     **EXT2, "dumpe2fs": "e2fsprogs",
 }
-PARTITIONS_HOST = {**EXT2, "sfdisk": "util-linux (Debian/Ubuntu: fdisk)"}
-PARTITIONS = {**GUEST, **PARTITIONS_HOST,
-              "fsck.fat": "dosfstools", "mdir": "mtools", "mcopy": "mtools"}
+PARTITIONS_HOST = {**EXT2, "sfdisk": "util-linux (Debian/Ubuntu: fdisk)",
+                   "fsck.fat": "dosfstools", "mdir": "mtools", "mcopy": "mtools"}
+PARTITIONS = {**GUEST, **PARTITIONS_HOST}
 UEFI = {**IMAGE, **GUEST, "mtype": "mtools"}
 PROFILES = {"image": IMAGE, "partitions-host": PARTITIONS_HOST, "partitions": PARTITIONS,
             "uefi": UEFI, "all": {**UEFI, **PARTITIONS}}

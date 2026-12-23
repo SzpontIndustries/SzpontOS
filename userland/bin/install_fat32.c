@@ -149,3 +149,172 @@ fat32_result_t install_fat32_write(int fd, layout_t p, uint32_t serial) {
 fat32_result_t install_fat32_write_disk(int fd, layout_t p, uint32_t serial) {
     return format(fd, p, serial, 1);
 }
+
+/* The fresh volume permits a single contiguous allocation. Each directory
+ * occupies one cluster, with at most ten 32-byte entries including LFNs. */
+enum { ROOT_DIR = 2, EFI_DIR, EFI_BOOT_DIR, BOOT_DIR, LIMINE_DIR, FIRST_FILE };
+static const struct {
+    const char *path, *alias, *long_name;
+    unsigned parent;
+} required[] = {
+    {"EFI/BOOT/BOOTX64.EFI", "BOOTX64 EFI", NULL, EFI_BOOT_DIR},
+    {"boot/szpontos-kernel", "SZPONT~1   ", "szpontos-kernel", BOOT_DIR},
+    {"boot/initramfs.tar", "INITRA~1TAR", "initramfs.tar", BOOT_DIR},
+    {"boot/limine/limine.conf", "LIMINE~1CON", "limine.conf", LIMINE_DIR}
+};
+enum { FILE_COUNT = sizeof(required) / sizeof(required[0]) };
+
+typedef struct {
+    esp_file_t file;
+    uint32_t first, end;
+} extent_t;
+
+static esp_result_t allocate_files(const esp_file_t *files, size_t count, uint32_t clusters,
+                                   extent_t extents[FILE_COUNT]) {
+    if (!files || count != FILE_COUNT) return ESP_INVALID_FILES;
+    uint32_t next = FIRST_FILE;
+    for (size_t i = 0; i < FILE_COUNT; ++i) {
+        size_t j = 0;
+        while (j < count && (!files[j].path || strcmp(files[j].path, required[i].path))) ++j;
+        if (j == count || !files[j].read_at || !files[j].size || files[j].size > UINT32_MAX)
+            return ESP_INVALID_FILES;
+        uint64_t n = 1 + (files[j].size - 1) / CLUSTER_BYTES;
+        if (n > clusters + 2 - next) return ESP_NO_SPACE;
+        extents[i] = (extent_t){files[j], next, next + n};
+        next += n;
+    }
+    return ESP_OK;
+}
+
+static uint8_t *entry(uint8_t *at, const char *alias, uint32_t cluster, uint32_t size) {
+    memcpy(at, alias, 11);
+    at[11] = size ? 0x20 : 0x10;
+    le16(at + 20, cluster >> 16);
+    le16(at + 26, cluster);
+    le32(at + 28, size);
+    return at + 32;
+}
+
+/* Only the fixed ASCII names above. An exact multiple of 13 UTF-16 units
+ * has no terminator; partial final slots have a NUL then 0xffff padding. */
+static uint8_t *long_entries(uint8_t *at, const char *name, const char *alias) {
+    static const uint8_t offsets[] = {1,3,5,7,9,14,16,18,20,22,24,28,30};
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 11; ++i) sum = (sum >> 1) + ((sum & 1) << 7) + alias[i];
+    size_t len = strlen(name), slots = (len + 12) / 13;
+    for (size_t slot = slots; slot; --slot, at += 32) {
+        at[0] = slot | (slot == slots ? 0x40 : 0);
+        at[11] = 0x0f;
+        at[13] = sum;
+        for (unsigned i = 0; i < 13; ++i) {
+            size_t index = (slot - 1) * 13 + i;
+            le16(at + offsets[i], index < len ? name[index] : index == len ? 0 : 0xffff);
+        }
+    }
+    return at;
+}
+
+static void populate_metadata(uint8_t *buf, layout_t p, fat32_geometry_t g, const extent_t *extents) {
+    uint8_t *fat = buf + RESERVED * p.sector;
+    size_t fat_bytes = g.fat_sectors * p.sector;
+    uint8_t *root = fat + 2 * fat_bytes;
+    uint8_t *cursor[FIRST_FILE] = {[ROOT_DIR] = root};
+    static const unsigned parents[] = {ROOT_DIR, EFI_DIR, ROOT_DIR, BOOT_DIR};
+    static const char names[][12] = {"EFI        ", "BOOT       ", "BOOT       ", "LIMINE     "};
+    for (unsigned c = EFI_DIR; c < FIRST_FILE; ++c) {
+        unsigned parent = parents[c - EFI_DIR];
+        if (c == BOOT_DIR || c == LIMINE_DIR) cursor[parent][12] = 8; /* lowercase base */
+        cursor[parent] = entry(cursor[parent], names[c - EFI_DIR], c, 0);
+        uint8_t *dir = root + (c - ROOT_DIR) * CLUSTER_BYTES;
+        entry(dir, ".          ", c, 0);
+        cursor[c] = entry(dir + 32, "..         ", parent == ROOT_DIR ? 0 : parent, 0);
+        le32(fat + 4 * c, 0x0fffffff);
+    }
+    for (size_t i = 0; i < FILE_COUNT; ++i) {
+        const extent_t *e = &extents[i];
+        unsigned parent = required[i].parent;
+        uint8_t *at = cursor[parent];
+        if (required[i].long_name) at = long_entries(at, required[i].long_name, required[i].alias);
+        cursor[parent] = entry(at, required[i].alias, e->first, e->file.size);
+        for (uint32_t c = e->first; c < e->end; ++c)
+            le32(fat + 4 * c, c + 1 == e->end ? 0x0fffffff : c + 1);
+    }
+    memcpy(fat + fat_bytes, fat, fat_bytes);
+    uint32_t next = extents[FILE_COUNT - 1].end, remaining = g.clusters + 2 - next;
+    uint8_t *info = buf + p.sector;
+    le32(info + 488, remaining);
+    le32(info + 492, remaining ? next : UINT32_MAX);
+    memcpy(info + BACKUP * p.sector, info, p.sector);
+}
+
+static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, int verify) {
+    uint8_t block[CLUSTER_BYTES];
+    for (size_t i = 0; i < FILE_COUNT; ++i) {
+        const esp_file_t *f = &extents[i].file;
+        off_t start = root + (extents[i].first - ROOT_DIR) * (uint64_t)CLUSTER_BYTES;
+        for (uint64_t offset = 0; offset < f->size; offset += sizeof(block)) {
+            size_t n = f->size - offset;
+            if (n > sizeof(block)) n = sizeof(block);
+            if (f->read_at(f->source, offset, block, n)) return ESP_SOURCE_READ;
+            if (n < sizeof(block)) memset(block + n, 0, sizeof(block) - n);
+            if (verify) {
+                int rc = install_verify(fd, start + offset, block, sizeof(block));
+                if (rc) return rc < 0 ? ESP_READ : ESP_MISMATCH;
+            } else if (install_write_exact(fd, start + offset, block, sizeof(block))) return ESP_WRITE;
+        }
+    }
+    return ESP_OK;
+}
+
+static esp_result_t populate(int fd, const fat32_context_t *ctx, const esp_file_t *files,
+                             size_t count, int disk) {
+    fat32_geometry_t g;
+    if (!ctx || install_fat32_geometry(ctx->plan, &g) != FAT32_OK) return ESP_INVALID_TARGET;
+    layout_t p = ctx->plan;
+    extent_t extents[FILE_COUNT];
+    esp_result_t result = allocate_files(files, count, g.clusters, extents);
+    if (result != ESP_OK) return result;
+    install_target_t target = install_check_target(fd, p, disk);
+    if (target == TARGET_RESERVATION) return ESP_RESERVATION_FAILED;
+    if (target != TARGET_OK) return ESP_INVALID_TARGET;
+    off_t base = p.esp_start * p.sector, root = base + ctx->len - CLUSTER_BYTES;
+    int rc = install_verify(fd, base, ctx->metadata, ctx->len);
+    if (rc) return rc < 0 ? ESP_READ : ESP_NOT_EMPTY;
+
+    size_t extra = (FIRST_FILE - EFI_DIR) * CLUSTER_BYTES;
+    if (ctx->len > SIZE_MAX - extra) return ESP_NO_SPACE;
+    size_t len = ctx->len + extra;
+    uint8_t *expected = calloc(1, len);
+    if (!expected) return ESP_NO_MEMORY;
+    memcpy(expected, ctx->metadata, ctx->len);
+    populate_metadata(expected, p, g, extents);
+    result = stream_files(fd, root, extents, 0);
+    if (result != ESP_OK) goto done;
+    /* Publish the root last. Leave both boot sectors untouched. */
+    size_t fat = RESERVED * p.sector;
+    size_t info = (BACKUP + 1) * p.sector;
+    if (install_write_exact(fd, base + ctx->len, expected + ctx->len, extra) ||
+        install_write_exact(fd, base + fat, expected + fat, ctx->len - CLUSTER_BYTES - fat) ||
+        install_write_exact(fd, base + info, expected + info, p.sector) ||
+        install_write_exact(fd, base + p.sector, expected + p.sector, p.sector) ||
+        install_write_exact(fd, root, expected + ctx->len - CLUSTER_BYTES, CLUSTER_BYTES))
+        result = ESP_WRITE;
+    else if (install_sync(fd)) result = ESP_SYNC;
+    /* Compare every directory slot and both complete chains against the
+     * allocation plan before replaying sources, never trusting disk offsets. */
+    else if ((rc = install_verify(fd, base, expected, len))) result = rc < 0 ? ESP_READ : ESP_MISMATCH;
+    else result = stream_files(fd, root, extents, 1);
+done:
+    free(expected);
+    return result;
+}
+
+esp_result_t install_esp_populate(int fd, const fat32_context_t *ctx,
+                                  const esp_file_t *files, size_t count) {
+    return populate(fd, ctx, files, count, 0);
+}
+
+esp_result_t install_esp_populate_disk(int fd, const fat32_context_t *ctx,
+                                       const esp_file_t *files, size_t count) {
+    return populate(fd, ctx, files, count, 1);
+}

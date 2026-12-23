@@ -93,11 +93,11 @@ class ToolTests(unittest.TestCase):
         self.assertIn("mtype", self.check("uefi", 1))
 
     def test_partitions_host(self):
-        for name in ("qemu-system-x86_64", "git", "fsck.fat", "mdir", "mcopy", "dumpe2fs"):
+        for name in ("qemu-system-x86_64", "git", "dumpe2fs"):
             (self.bin / name).unlink()
         self.check("partitions-host")
         self.assertIn("qemu-system-x86_64", self.check("partitions", 1))
-        for name in ("cc", "sfdisk", "mke2fs", "debugfs", "e2fsck"):
+        for name in ("cc", "sfdisk", "mke2fs", "debugfs", "e2fsck", "fsck.fat", "mdir", "mcopy"):
             (self.bin / name).unlink()
             self.assertIn(name, self.check("partitions-host", 1))
 
