@@ -116,6 +116,92 @@ class M3ProfileSeparation(unittest.TestCase):
 
     def test_separate_profiles(self):
         self.assertEqual(installer.m3_preflight(self.iso, self.test_iso), self.tools.return_value)
+        self.tools.assert_called_once_with('all')
+
+
+class M3Desktop(unittest.TestCase):
+    def setUp(self):
+        self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.iso = self.build / 'szpontos.iso'
+        self.files = {'iso': self.iso, 'kernel': self.build / 'szpontos-kernel',
+                      'initramfs': self.build / 'initramfs.tar'}
+        for path in self.files.values():
+            path.write_bytes(path.name.encode())
+        self.tools = self.enterContext(patch.object(installer, 'check_tools', return_value=('code', 'vars')))
+        self.boot = self.enterContext(patch.object(installer, 'desktop_boot'))
+        self.enterContext(patch.object(installer, 'run')).return_value.stdout = 'abc123\n'
+        self.output = self.enterContext(redirect_stdout(StringIO()))
+
+    def qualify(self, option='--desktop-boot'):
+        with patch('sys.argv', ['installer', option, str(self.iso)]):
+            installer.main()
+
+    def snapshot(self):
+        return json.loads((self.build / 'm3-report.json').read_text())
+
+    def test_desktop_profiles(self):
+        for option, stage, editor in [('--desktop', 'desktop-uefi', True), ('--desktop-boot', 'desktop-boot', False)]:
+            with self.subTest(option=option):
+                self.qualify(option)
+                self.tools.assert_called_with('uefi')
+                folder = self.boot.call_args.args[2]
+                self.boot.assert_called_with(self.iso, folder / 'installed.img', folder, 'code', 'vars', editor=editor)
+                report = self.snapshot()
+                self.assertEqual(report['status'], 'PASS')
+                self.assertEqual([s['name'] for s in report['stages']], [stage, 'input-integrity'])
+                expected = {kind: {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                            for kind, path in self.files.items()}
+                self.assertEqual(report['isos'], {'desktop': expected.pop('iso')})
+                self.assertEqual(report['references'], {'desktop': expected})
+
+    def test_desktop_failure_artifacts(self):
+        directory = self.build / 'desktop-uefi-run'
+        directory.mkdir()
+        (directory / 'old.log').touch()
+        paths = [self.build / 'partitions-installer-desktop.log', directory / 'uefi-4cpu-first.json',
+                 directory / 'uefi-4cpu-first.log', directory / 'first-failure.ppm']
+
+        def fail(*args, **kwargs):
+            for path in paths:
+                path.touch()
+            raise RuntimeError('login timeout')
+
+        self.boot.side_effect = fail
+        with self.assertRaisesRegex(SystemExit, '^FAIL M3 desktop-boot: login timeout'):
+            self.qualify()
+        failed, = self.snapshot()['stages']
+        self.assertEqual(failed['status'], 'FAIL')
+        self.assertCountEqual(failed['artifacts'], map(str, paths))
+
+    def test_desktop_input_changes(self):
+        for kind, path in self.files.items():
+            with self.subTest(kind=kind):
+                original = path.read_bytes()
+                self.boot.side_effect = lambda *args, **kwargs: path.write_bytes(original[::-1])
+                with self.assertRaisesRegex(SystemExit, '^FAIL M3 input-integrity: SHA-256 changed'):
+                    self.qualify()
+                report = self.snapshot()
+                self.assertEqual(report['status'], 'FAIL')
+                self.assertIn(str(path), report['error'])
+                entry = report['isos']['desktop'] if kind == 'iso' else report['references']['desktop'][kind]
+                self.assertEqual(entry['sha256'], hashlib.sha256(original).hexdigest())
+                self.assertNotIn('PASS M3', self.output.getvalue())
+
+    def assert_blocked(self, reason):
+        with self.assertRaisesRegex(SystemExit, '^BLOCKED M3 preflight: ' + reason):
+            self.qualify()
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['stages']), ('BLOCKED', []))
+        self.assertRegex(report['error'], reason)
+        self.boot.assert_not_called()
+
+    def test_missing_kernel(self):
+        self.files['kernel'].unlink()
+        self.assert_blocked('missing build artifact: .*szpontos-kernel')
+
+    def test_missing_firmware(self):
+        self.tools.side_effect = installer.DependencyError('missing OVMF')
+        self.assert_blocked('missing OVMF')
 
 
 class M3Reporting(unittest.TestCase):

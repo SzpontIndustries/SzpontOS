@@ -1223,13 +1223,17 @@ def m3_inputs(iso):
 def m3_preflight(iso, test_iso):
     build = iso.parent
     try:
-        firmware = check_tools("all")
+        firmware = check_tools("uefi" if test_iso is None else "all")
         if not hasattr(hashlib, "file_digest"):
             raise DependencyError("Python 3.11+ required for disk fingerprints")
         for medium in (iso, test_iso):
+            if medium is None:
+                continue
             for path in m3_inputs(medium).values():
                 if not path.is_file():
                     raise DependencyError(f"missing build artifact: {path}")
+        if test_iso is None:
+            return firmware  # Desktop boots reuse one disk without sparse copies.
         for kind, cli, interruption in (("build directory", build, test_iso.parent),
                                         ("ISO", iso, test_iso)):
             try:
@@ -1265,13 +1269,14 @@ def write_m3_report(path, report):
         Path(tmp.name).unlink(missing_ok=True)
 
 
-def qualify_m3(iso, test_iso):
+def qualify_m3(iso, test_iso=None, *, editor=False):
     run_start = time.monotonic()
     build = iso.parent
     build.mkdir(parents=True, exist_ok=True)
+    media = {"desktop": iso} if test_iso is None else {"cli": iso, "interruption": test_iso}
     inputs = {
         profile: {kind: {"path": str(path), "sha256": None} for kind, path in m3_inputs(medium).items()}
-        for profile, medium in (("cli", iso), ("interruption", test_iso))
+        for profile, medium in media.items()
     }
     report = {
         "version": 1, "revision": None, "started_at": time.time(), "stages": [],
@@ -1315,11 +1320,15 @@ def qualify_m3(iso, test_iso):
 
     def logs(directory):
         snapshot = {}
-        for path in directory.glob("*installer*.*"):
-            if path.suffix in (".log", ".json"):
-                info = path.stat()
-                if stat.S_ISREG(info.st_mode):
-                    snapshot[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+        patterns = {"*installer*.*": (".log", ".json")}
+        if test_iso is None:
+            patterns["desktop-uefi-*/*"] = (".log", ".json", ".ppm")
+        for pattern, suffixes in patterns.items():
+            for path in directory.glob(pattern):
+                if path.suffix in suffixes:
+                    info = path.stat()
+                    if stat.S_ISREG(info.st_mode):
+                        snapshot[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
         return snapshot
 
     @contextmanager
@@ -1358,6 +1367,22 @@ def qualify_m3(iso, test_iso):
         print(f"DONE M3 {name}: {end - start:.3f}s", flush=True)
         passed.append(name)
 
+    if test_iso is None:
+        with stage("desktop-uefi" if editor else "desktop-boot"), tempfile.TemporaryDirectory(
+                prefix="installer-uefi-", dir=build) as tmp:
+            folder = Path(tmp)
+            desktop_boot(iso, folder / "installed.img", folder, *firmware, editor=editor)
+    else:
+        m3_cli_stages(iso, test_iso, firmware, stage)
+    with stage("input-integrity"):
+        for entry, digest in fingerprints():
+            require(digest == entry["sha256"], f"SHA-256 changed: {entry['path']}")
+    publish("PASS")
+    print(f"PASS M3: {', '.join(passed)} (total: {report['duration_s']:.3f}s)", flush=True)
+
+
+def m3_cli_stages(iso, test_iso, firmware, stage):
+    build = iso.parent
     with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build) as tmp:
         folder = Path(tmp)
         image = folder / "installed.img"
@@ -1394,11 +1419,6 @@ def qualify_m3(iso, test_iso):
     with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
             prefix="installer-interruption-", dir=test_iso.parent) as tmp:
         interruption(test_iso, Path(tmp), *firmware)
-    with stage("input-integrity"):
-        for entry, digest in fingerprints():
-            require(digest == entry["sha256"], f"SHA-256 changed: {entry['path']}")
-    publish("PASS")
-    print(f"PASS M3: {', '.join(passed)} (total: {report['duration_s']:.3f}s)", flush=True)
 
 
 def main():
@@ -1434,6 +1454,8 @@ def main():
     args = parser.parse_args()
     if args.m3:
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
+    if args.desktop or args.desktop_boot:
+        return qualify_m3(args.iso.resolve(), editor=args.desktop)
     iso = args.iso.resolve(strict=True)
     try:
         iso_only = args.gui or args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
@@ -1449,8 +1471,6 @@ def main():
         image = folder / "installed.img"
         if args.gui:
             return gui_install(iso, image, folder)
-        if args.desktop or args.desktop_boot:
-            return desktop_boot(iso, image, folder, *firmware, editor=args.desktop)
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:

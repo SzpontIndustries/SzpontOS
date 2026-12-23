@@ -174,7 +174,7 @@ użytkownika na oryginale. Ostatnie trzy etapy z gościem mają osobne dyski. Ty
 | `incomplete-inventory-install` | `make check-installer-incomplete-inventory-install` | `partitions` |
 | `failures` | `make check-installer-failures` | `partitions` |
 | `interruption` | `make check-installer-interruption` | `uefi` |
-| `input-integrity` | tylko w `make check-installer-m3` | host |
+| `input-integrity` | na końcu kwalifikacji CLI i desktopu | host |
 
 Przed ogłoszeniem `PASS M3` etap `input-integrity` ponownie oblicza SHA-256
 obu ISO i czterech wzorców. Zmiana zawartości (także bez zmiany rozmiaru),
@@ -188,10 +188,12 @@ sprawdza przygotowanie dysku z ISO w ramach testów partycji.
 
 `RUN M3` rozpoczyna etap, a `DONE M3` podaje czas jego wykonania w sekundach. `PASS M3` potwierdza zaliczenie wszystkich etapów i podaje łączny czas kwalifikacji. `FAIL M3` podaje czas nieudanego etapu i czas od początku kwalifikacji. Sekcja `Logs` wymienia tylko logi konsoli `.log` i parametry QEMU `.json` utworzone lub nadpisane w tym etapie w `build/cli/*installer*` (dla przerwania: `build/cli-interruption/*installer*`) albo `none`, jeśli ich brak.
 
-**Raport `build/cli/m3-report.json` (wersja 1).** Każde wywołanie `--m3` zastępuje poprzedni raport przed kontrolą zależności. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.
+**Raport M3 (wersja 1).** `--m3` zapisuje `build/cli/m3-report.json`, a `--desktop` i `--desktop-boot` zapisują `build/m3-report.json`. Każde wywołanie zastępuje poprzedni raport w swoim katalogu przed kontrolą zależności. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.
+
+Desktop używa profilu narzędzi `uefi` (CLI: `all`). Przed uruchomieniem gościa host sprawdza dostępność ISO, jądra i initramfs oraz oblicza ich SHA-256. Brak zależności lub pliku daje `BLOCKED M3 preflight` z przyczyną. Etap `desktop-uefi` lub `desktop-boot` uwzględnia w `Logs` także nowe lub zmienione logi, konfiguracje JSON i zrzuty `.ppm` z `build/desktop-uefi-*`. Następnie `input-integrity` ponownie sprawdza wszystkie trzy pliki. Zmiana sumy lub błąd odczytu daje `FAIL`, a raport zachowuje początkowe sumy.
 
 - `version`: `1`; `revision`: Git HEAD lub `null`, gdy niedostępny.
-- `isos.cli` i `isos.interruption` opisują obrazy ISO. `references.cli` i `references.interruption` zawierają wpisy `kernel` (`szpontos-kernel`) i `initramfs` (`initramfs.tar`). Każdy plik ma pola `path` i `sha256` (początkowa suma lub `null` przed jej obliczeniem).
+- `isos` opisuje obrazy ISO, a `references` zawiera wpisy `kernel` (`szpontos-kernel`) i `initramfs` (`initramfs.tar`) dla każdego profilu. Klucze obu sekcji to `cli` i `interruption` dla CLI lub `desktop` dla desktopu. Każdy plik ma pola `path` i `sha256` (początkowa suma lub `null` przed jej obliczeniem).
 - `started_at` to czas startu w sekundach Unix, `duration_s` to czas od startu do ostatniej aktualizacji mierzony zegarem monotonicznym. `status` przyjmuje `RUNNING`, `PASS`, `FAIL` lub `BLOCKED` (blokada w `preflight`). `current_stage` wskazuje etap aktywny lub zakończony błędem, `error` podaje przyczynę; brak wartości oznacza `null`.
 - `stages` zawiera rozpoczęte etapy w kolejności wykonania, każdy z polami `name`, `status`, `duration_s`, `artifacts` (lista ścieżek z `Logs`) i `error`. Po nagłym zatrzymaniu procesu ostatni wpis `RUNNING` z `duration_s: null` wskazuje niedokończony etap. Wyniki wcześniejszych etapów pozostają w raporcie.
 
