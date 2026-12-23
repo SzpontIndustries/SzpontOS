@@ -983,6 +983,10 @@ def failures(iso, folder):
         print(f"PASS --install {name}: exit 1, stage boundary, offline state and neighbor", flush=True)
 
 
+def m3_inputs(iso):
+    return {"iso": iso, "kernel": iso.parent / "szpontos-kernel", "initramfs": iso.parent / "initramfs.tar"}
+
+
 def m3_preflight(iso, test_iso):
     build = iso.parent
     try:
@@ -990,7 +994,7 @@ def m3_preflight(iso, test_iso):
         if not hasattr(hashlib, "file_digest"):
             raise DependencyError("Python 3.11+ required for disk fingerprints")
         for medium in (iso, test_iso):
-            for path in (medium, medium.parent / "initramfs.tar", medium.parent / "szpontos-kernel"):
+            for path in m3_inputs(medium).values():
                 if not path.is_file():
                     raise DependencyError(f"missing build artifact: {path}")
         if build == test_iso.parent or iso.samefile(test_iso):
@@ -1025,11 +1029,26 @@ def qualify_m3(iso, test_iso):
     run_start = time.monotonic()
     build = iso.parent
     build.mkdir(parents=True, exist_ok=True)
-    media = {"cli": iso, "interruption": test_iso}
+    inputs = {
+        profile: {kind: {"path": str(path), "sha256": None} for kind, path in m3_inputs(medium).items()}
+        for profile, medium in (("cli", iso), ("interruption", test_iso))
+    }
     report = {
         "version": 1, "revision": None, "started_at": time.time(), "stages": [],
-        "isos": {key: {"path": str(path), "sha256": None} for key, path in media.items()},
+        "isos": {profile: files["iso"] for profile, files in inputs.items()},
+        "references": {profile: {k: v for k, v in files.items() if k != "iso"}
+                       for profile, files in inputs.items()},
     }
+
+    def fingerprints():
+        for files in inputs.values():
+            for entry in files.values():
+                path = Path(entry["path"])
+                try:
+                    digest = fingerprint(path).hex()
+                except OSError as exc:
+                    raise OSError(f"cannot fingerprint {path}: {exc}") from exc
+                yield entry, digest
 
     def publish(status, current=None, error=None):
         report.update(status=status, current_stage=current, error=error,
@@ -1044,8 +1063,8 @@ def qualify_m3(iso, test_iso):
         pass  # A source archive may lack Git metadata.
     try:
         firmware = m3_preflight(iso, test_iso)
-        for key, path in media.items():
-            report["isos"][key]["sha256"] = fingerprint(path).hex()
+        for entry, digest in fingerprints():
+            entry["sha256"] = digest
     except SystemExit as exc:
         publish("BLOCKED", "preflight", str(exc))
         raise
@@ -1135,6 +1154,9 @@ def qualify_m3(iso, test_iso):
     with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
             prefix="installer-interruption-", dir=test_iso.parent) as tmp:
         interruption(test_iso, Path(tmp), *firmware)
+    with stage("input-integrity"):
+        for entry, digest in fingerprints():
+            require(digest == entry["sha256"], f"SHA-256 changed: {entry['path']}")
     publish("PASS")
     print(f"PASS M3: {', '.join(passed)} (total: {report['duration_s']:.3f}s)", flush=True)
 

@@ -79,9 +79,12 @@ class M3Reporting(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.iso = root / 'cli' / 'boot.iso'
         self.test_iso = root / 'interruption' / 'boot.iso'
+        self.inputs = []
         for medium in (self.iso, self.test_iso):
             medium.parent.mkdir()
-            medium.write_bytes(medium.parent.name.encode())
+            for path in (medium, medium.parent / 'szpontos-kernel', medium.parent / 'initramfs.tar'):
+                path.write_bytes(f'{medium.parent.name}/{path.name}'.encode())
+                self.inputs.append(path)
         self.report = self.iso.parent / 'm3-report.json'
         self.enterContext(patch.object(installer, 'run')).return_value.stdout = 'abc123\n'
         self.output = self.enterContext(redirect_stdout(StringIO()))
@@ -277,7 +280,6 @@ class M3Reporting(unittest.TestCase):
         installer.qualify_m3(self.iso, self.test_iso)
         lines = self.output.getvalue().splitlines()
         stages = [line.removeprefix('RUN M3 ') for line in lines if line.startswith('RUN M3 ')]
-        self.assertEqual(stages[-1], 'interruption')
         content = stages.index('verify-content')
         self.assertEqual(stages[content + 1:content + 5],
                          ['verify-esp', 'verify-all', 'duplicate-root-inspection', 'commit-rescue'])
@@ -290,7 +292,8 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'power-loss'))
         self.steps['power_loss'].assert_called_once_with(
             self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
-        self.assertEqual(stages[-4:], ['uefi', 'incomplete-inventory-install', 'failures', 'interruption'])
+        self.assertEqual(stages[-5:], ['uefi', 'incomplete-inventory-install', 'failures', 'interruption',
+                                       'input-integrity'])
         self.steps['incomplete_inventory_install'].assert_called_once()
         self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if i == 0 else 0:.3f}s'
                                          for i, name in enumerate(stages)])
@@ -303,9 +306,64 @@ class M3Reporting(unittest.TestCase):
         for role, path in [('cli', self.iso), ('interruption', self.test_iso)]:
             self.assertEqual(report['isos'][role], {'path': str(path),
                                                     'sha256': hashlib.sha256(path.read_bytes()).hexdigest()})
+            for kind, name in [('kernel', 'szpontos-kernel'), ('initramfs', 'initramfs.tar')]:
+                reference = path.parent / name
+                self.assertEqual(report['references'][role][kind], {
+                    'path': str(reference), 'sha256': hashlib.sha256(reference.read_bytes()).hexdigest()})
         self.assertEqual([s['name'] for s in report['stages']], stages)
         self.assertTrue(all(s['status'] == 'PASS' for s in report['stages']))
         self.assertTrue(all(not s['artifacts'] for s in report['stages'][1:]))
+
+    def assert_input_failure(self, path, *, blocked=False):
+        status, stage = ('BLOCKED', 'preflight') if blocked else ('FAIL', 'input-integrity')
+        with self.assertRaisesRegex(SystemExit, f'^{status} M3 {stage}:') as error:
+            installer.qualify_m3(self.iso, self.test_iso)
+        self.assertIn(str(path), str(error.exception))
+        self.assertNotIn('PASS M3', self.output.getvalue())
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage']), (status, stage))
+        self.assertIn(str(path), report['error'])
+        if blocked:
+            self.assertEqual(report['stages'], [])
+            self.steps['preflight'].assert_not_called()
+        else:
+            failed = report['stages'][-1]
+            self.assertEqual((failed['name'], failed['status'], failed['error']), (stage, status, report['error']))
+
+    def test_same_size_input_change(self):
+        for path in self.inputs:
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                self.steps['interruption'].side_effect = lambda *args: path.write_bytes(original[::-1])
+                self.assert_input_failure(path)
+                self.assertIn('SHA-256 changed', self.snapshot()['error'])
+                path.write_bytes(original)
+
+    def test_removed_input_keeps_initial_digest(self):
+        path = self.test_iso.parent / 'initramfs.tar'
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        self.steps['interruption'].side_effect = lambda *args: path.unlink()
+        self.assert_input_failure(path)
+        self.assertEqual(self.snapshot()['references']['interruption']['initramfs']['sha256'], digest)
+
+    def test_missing_reference_blocks_preflight(self):
+        path = self.iso.parent / 'szpontos-kernel'
+        path.unlink()
+        self.assert_input_failure(path, blocked=True)
+
+    def test_reference_read_error(self):
+        path = self.test_iso.parent / 'szpontos-kernel'
+        fingerprint = installer.fingerprint
+
+        def read(candidate):
+            if candidate == path and (blocked or self.steps['interruption'].called):
+                raise PermissionError('read denied')
+            return fingerprint(candidate)
+
+        for blocked in (True, False):
+            with self.subTest(blocked=blocked), patch.object(installer, 'fingerprint', side_effect=read):
+                self.assert_input_failure(path, blocked=blocked)
+                self.assertIn('read denied', self.snapshot()['error'])
 
     def test_blocked_replaces_previous_run(self):
         installer.qualify_m3(self.iso, self.test_iso)

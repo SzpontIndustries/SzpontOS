@@ -62,6 +62,8 @@ class DiskTimeouts(unittest.TestCase):
             iso = Path(tmp) / "boot.iso"
             iso.touch()
             (iso.parent / "other.iso").touch()
+            (iso.parent / "szpontos-kernel").touch()
+            (iso.parent / "initramfs.tar").touch()
             with (patch.object(installer, "m3_preflight"), patch.object(installer, "preflight"),
                   patch.object(installer, "inspect", side_effect=lambda *args: disk_test.inode(iso, "/etc")),
                   patch.object(subprocess, "run", side_effect=expire),

@@ -94,11 +94,12 @@ python3 scripts/test_installer_uefi.py build/cli/szpontos.iso --m3 build/cli-int
 Przed startem maszyn [skrypt kwalifikacji](../scripts/test_installer_uefi.py) sprawdza
 zależności, kopiowanie plików z obszarami niezapisanymi (sparse), odrębność ISO
 i ich katalogów oraz obecność `initramfs.tar` i `szpontos-kernel` obok każdego ISO.
-Ta kontrola hosta (`preflight`) poprzedza etap `preflight-install` w gościu.
+Następnie host oblicza SHA-256 wszystkich sześciu plików. Brak pliku lub błąd
+odczytu kończy `preflight` wynikiem `BLOCKED` przed uruchomieniem gościa.
 
 Etapy wykonują się w kolejności z tabeli. M3 używa jednej instalacji bazowej
 i niezależnych kopii sparse do prób uszkodzeń. Dopiero `uefi` zapisuje dane
-użytkownika na oryginale. Ostatnie trzy etapy mają osobne dyski. Tylko
+użytkownika na oryginale. Ostatnie trzy etapy z gościem mają osobne dyski. Tylko
 `interruption` korzysta z ISO z `INSTALLER_INTERRUPTION=1`.
 
 | Etapy w raporcie | Jak powtórzyć osobno | Profil |
@@ -120,6 +121,12 @@ użytkownika na oryginale. Ostatnie trzy etapy mają osobne dyski. Tylko
 | `incomplete-inventory-install` | `make check-installer-incomplete-inventory-install` | `partitions` |
 | `failures` | `make check-installer-failures` | `partitions` |
 | `interruption` | `make check-installer-interruption` | `uefi` |
+| `input-integrity` | tylko w `make check-installer-m3` | host |
+
+Przed ogłoszeniem `PASS M3` etap `input-integrity` ponownie oblicza SHA-256
+obu ISO i czterech wzorców. Zmiana zawartości (także bez zmiany rozmiaru),
+usunięcie pliku lub błąd odczytu skutkuje `FAIL M3 input-integrity` ze ścieżką
+pliku. Raport zachowuje początkowe sumy.
 
 Poza M3 `make check-partitions-host` wykonuje kontrole bez QEMU, a `make check-installer-prepare`
 sprawdza przygotowanie dysku z ISO w ramach testów partycji.
@@ -130,7 +137,8 @@ sprawdza przygotowanie dysku z ISO w ramach testów partycji.
 
 **Raport `build/cli/m3-report.json` (wersja 1).** Każde wywołanie `--m3` zastępuje poprzedni raport przed kontrolą zależności. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.
 
-- `version`: `1`; `revision`: Git HEAD lub `null`, gdy niedostępny. `isos.cli` i `isos.interruption` zawierają `path` i `sha256` (do obliczenia skrótu po kontroli zależności: `null`).
+- `version`: `1`; `revision`: Git HEAD lub `null`, gdy niedostępny.
+- `isos.cli` i `isos.interruption` opisują obrazy ISO. `references.cli` i `references.interruption` zawierają wpisy `kernel` (`szpontos-kernel`) i `initramfs` (`initramfs.tar`). Każdy plik ma pola `path` i `sha256` (początkowa suma lub `null` przed jej obliczeniem).
 - `started_at` to czas startu w sekundach Unix, `duration_s` to czas od startu do ostatniej aktualizacji mierzony zegarem monotonicznym. `status` przyjmuje `RUNNING`, `PASS`, `FAIL` lub `BLOCKED` (blokada w `preflight`). `current_stage` wskazuje etap aktywny lub zakończony błędem, `error` podaje przyczynę; brak wartości oznacza `null`.
 - `stages` zawiera rozpoczęte etapy w kolejności wykonania, każdy z polami `name`, `status`, `duration_s`, `artifacts` (lista ścieżek z `Logs`) i `error`. Po nagłym zatrzymaniu procesu ostatni wpis `RUNNING` z `duration_s: null` wskazuje niedokończony etap. Wyniki wcześniejszych etapów pozostają w raporcie.
 
