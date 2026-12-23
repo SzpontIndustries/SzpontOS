@@ -221,12 +221,16 @@ Błędny identyfikator, powtórzone `root=` lub `rootfstype=`, typ inny niż `ex
 lub brak wymaganego root powodują `[BOOT] Invalid root boot options; using rescue` przed skanem.
 
 PID 1 szuka partycji root w `/sys/class/block` najwyżej 20 razy, z przerwą 100 ms
-tylko między próbami. Pomija brak atrybutu `partuuid` na całych dyskach. Dopiero po
-zakończeniu skanu z jednym dopasowaniem próbuje raz zamontować Ext2. Przyczynę
+tylko między próbami. Ponawia skan wyłącznie wtedy, gdy inwentarz jest kompletny, ale nie znaleziono root.
+Rozpoznaje partycje po atrybutach `parent`, `partition`, `start` i `partuuid`, niezależnie od nazw i kolejności wpisów.
+Każda partycja musi wskazywać widoczny dysk, a partycja GPT mieć poprawny, niezerowy PARTUUID.
+Pusty dysk `unrecognized` i partycja MBR bez PARTUUID nie blokują rozruchu.
+PID 1 próbuje raz zamontować Ext2 na `/newroot` dopiero po pełnym skanie z jednym dopasowaniem. Przyczynę
 przejścia do powłoki ratunkowej wskazuje komunikat:
 
 - `[BOOT] Root device for PARTUUID=<UUID> not found; using rescue` — wyczerpano próby bez znalezienia partycji.
 - `[BOOT] Cannot enumerate /sys/class/block for PARTUUID=<UUID> (<błąd>); using rescue` — nie udało się otworzyć katalogu lub zakończyć skanu.
+- `[BOOT] Incomplete block inventory at /dev/<urządzenie>: <przyczyna>; using rescue` — nie można potwierdzić jednoznaczności root. Sprawdź wskazaną partycję lub `partition_table` dysku. Status `stale`, `io-error`, `incomplete`, `unknown`, brak atrybutu lub nieprawidłowa wartość na dowolnym dysku wystarczą do odmowy montowania.
 - `[BOOT] Ambiguous root PARTUUID; using rescue` — ten sam identyfikator ma więcej niż jedna partycja.
 - `[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=<UUID> (<błąd>); using rescue` — wykryto urządzenie pod wskazaną ścieżką, ale montowanie nie powiodło się.
 

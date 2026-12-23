@@ -744,10 +744,10 @@ def compile_host(folder):
     host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
         '-idirafter', root / 'kernel/include', '-I', root]
-    for fs in ('devfs', 'sysfs', 'runtime_partitions', 'boot_options'):
+    for fs in ('devfs', 'sysfs', 'runtime_partitions', 'boot_options', 'root_device'):
         regression = folder / f'{fs}-regression'
         subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', '-pthread', '-o', regression], check=True)
-        subprocess.run([regression], check=True, timeout=15)
+        subprocess.run([regression.resolve()], cwd=folder if fs == 'root_device' else None, check=True, timeout=15)
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/szpontinstall/install_gpt.c', root / 'userland/szpontinstall/install_gpt_io.c',
                    fat, ext, *cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/szpontinstall/install_boot.c',
