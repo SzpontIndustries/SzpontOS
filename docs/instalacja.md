@@ -19,9 +19,19 @@ lub uruchom `/usr/bin/szpontinstall-gui` w X11. Wybierz cały dysk i profil
 Lista istniejących partycji służy tylko do odczytu. **Refresh (F5)** odświeża
 inwentarz i wybiera pierwszy dysk. Naciśnij Enter na liście dysków lub profili
 albo wybierz **Check profile**, aby sprawdzić pliki systemu i zobaczyć plan GPT.
-Esc anuluje wybór. Aby rozpocząć instalację, wpisz dokładnie wyświetloną
-ścieżkę i naciśnij Enter. Zmiana inwentarza wymaga ponownego wyboru.
-Po potwierdzeniu zamknięcie okna lub Esc tylko ukrywa instalator. Przed
+Po udanym sprawdzeniu wpisz pełną wyświetloną ścieżkę dysku i naciśnij Enter,
+aby rozpocząć instalację.
+
+- **Wybór dysku i profilu:** Esc zamyka kreator z kodem `1`.
+- **Sprawdzanie (preflight):** Esc zamyka okno. Sprawdzenie nie zapisuje danych na dysku.
+- **Potwierdzenie:** Esc wraca do listy dysków. Kreator zachowuje dysk i profil,
+  ale usuwa wpisaną ścieżkę i podgląd. Błędna ścieżka, niedozwolony znak lub
+  nieudany start instalacji również wymagają nowego sprawdzenia i wpisania
+  całej ścieżki od początku. Zmiana inwentarza wymaga ponownego wyboru.
+- **Instalacja:** Esc ukrywa okno, a proces roboczy kontynuuje instalację i weryfikację.
+- **Wynik:** Esc zamyka okno.
+
+Zamknięcie okna podczas instalacji również nie przerywa pracy. Przed
 wyłączeniem sprawdź wynik i stan sprzątania w `/var/log/szpontinstall-gui.log`
 w systemie live. Dopiero `Installation verified` oznacza sukces.
 

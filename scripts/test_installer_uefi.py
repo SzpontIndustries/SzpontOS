@@ -189,16 +189,34 @@ def gui_session(guest, profile, phase, count):
     guest.proc.stdin.flush()
     guest.until(r"GUI ready /dev/sda\n", 40)
     # Focus order: whole disks, partition information, installation profiles.
-    for code in ("home", "tab", "tab", {"cli": "home", "desktop": "end"}[profile], "ret"):
+    for code in ("home", "tab", "tab", {"cli": "home", "desktop": "end"}[profile]):
         guest.key(code)
-    preview = guest.until(r"GUI Preflight passed: .*\n", 300)
-    check_stages(preview, (f"GUI checking /dev/sda profile={profile}\n", "GUI Preflight passed:", "Disk unchanged."))
 
-    if phase != "cancel":
+    def preflight():
+        offset = len(guest.output)
+        guest.key("ret")
+        preview = guest.until(r"GUI confirm /dev/sda\n", 300, offset=offset)
+        check_stages(preview, (f"GUI checking /dev/sda profile={profile}\n", "GUI Preflight passed:",
+                               "Disk unchanged.", "GUI confirm /dev/sda\n"))
+
+    def back_to_selection():
+        guest.key("esc")
+        guest.until(r"GUI select /dev/sda: Confirmation cancelled\. Run the check again\.\n", 40)
+
+    preflight()
+    if phase in ("cancel", "install"):
+        guest.type("/dev/s")
+        back_to_selection()
+        # Enter alone must recheck the retained selection, with an empty confirmation.
+        preflight()
+
+    if phase == "cancel":
+        back_to_selection()
+    else:
         guest.type("/dev/sdb" if phase == "mismatch" else "/dev/sda")
         guest.key("ret")
         if phase == "mismatch":
-            guest.until(r"Request failed: confirmation did not match\n", 40)
+            guest.until(r"GUI select /dev/sda: Request failed: confirmation did not match\n", 40)
         else:
             guest.until(rf"GUI Ext2: copying system 0/{count} manifest entries\n", 600)
 

@@ -167,8 +167,13 @@ W systemie live wybierz jedną z metod:
 - **Kreator terminalowy** (oba ISO): jako root uruchom `szpontinstall --interactive`.
   Wybierz dysk i profil, sprawdź plan i potwierdź instalację pełną ścieżką dysku.
 - **Instalator graficzny** (pełne ISO): w X11 uruchom jako root `szpontinstall-gui`.
-  Wybierz dysk i profil (domyślnie desktop). Enter sprawdza plan. Wpisanie ścieżki
-  dysku i zatwierdzenie Enterem rozpoczyna instalację. Poczekaj na `Installation verified`.
+  Wybierz dysk i profil (domyślnie desktop). Enter sprawdza plan bez zapisu.
+  Na ekranie potwierdzenia Esc wraca do wyboru, kasuje wpis i unieważnia plan.
+  Aby rozpocząć instalację, ponownie sprawdź plan, wpisz pełną ścieżkę dysku
+  i naciśnij Enter. Na ekranie wyboru Esc zamyka kreator z kodem `1`.
+  Podczas sprawdzania i na ekranie wyniku Esc zamyka okno. Podczas instalacji
+  Esc tylko ukrywa okno — przed wyłączeniem poczekaj na `Installation verified`
+  w `/var/log/szpontinstall-gui.log`.
 
 #### Instalacja poleceniami bez kreatora
 

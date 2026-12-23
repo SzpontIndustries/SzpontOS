@@ -80,6 +80,15 @@ class InstallerWindow final : public Window {
         reset("Check the selected profile to preview the GPT layout.");
     }
 
+    void return_to_selection(const std::string &message, bool stale = false) {
+        install_gui_finish(controller);
+        controller = nullptr;
+        if (stale) reload();
+        reset(message);
+        show_selection(true);
+        fprintf(stderr, "GUI select %s: %s\n", path.c_str(), status.c_str());
+    }
+
     void watch() {
         int fd = install_gui_fd(controller);
         Application::instance()->watch_fd(fd, [this, fd] {
@@ -100,9 +109,8 @@ class InstallerWindow final : public Window {
                     ranges = "ALL DATA ON " + path + " WILL BE ERASED. Type " + path + " exactly:";
                     fprintf(stderr, "GUI confirm %s\n", path.c_str());
                 } else {
-                    if (event.preview.stale) reload();
-                    reset(event.preview.status[0] ? event.preview.status : event.message);
-                    show_selection(true);
+                    return return_to_selection(event.preview.status[0] ? event.preview.status : event.message,
+                                               event.preview.stale);
                 }
             }
             update();
@@ -111,7 +119,6 @@ class InstallerWindow final : public Window {
 
     void start_check() {
         if (page != Select || !view.selected) return;
-        install_gui_finish(controller);
         auto profile = profiles->selected() == 1 ? PROFILE_DESKTOP : PROFILE_CLI;
         controller = install_gui_preflight(&view, profile, Application::instance()->backend().connection_fd());
         if (!controller) return reset("Cannot start preflight.");
@@ -124,10 +131,8 @@ class InstallerWindow final : public Window {
 
     void confirm() {
         if (!install_gui_install(controller, input.c_str())) {
-            reset(input == path ? "Cannot start installation." : "Request failed: confirmation did not match");
-            fprintf(stderr, "%s\n", status.c_str());
-            show_selection(true);
-            return;
+            return return_to_selection(input == path ? "Cannot start installation. Run the check again."
+                                                     : "Request failed: confirmation did not match");
         }
         page = Installing;
         status = "Installing - do not power off";
@@ -205,22 +210,22 @@ public:
         line(pad, height() - ui_px(120), status);
         line(pad, height() - ui_px(94), layout);
         line(pad, height() - ui_px(68), ranges);
-        line(pad, height() - ui_px(36), page == Confirm ? "> " + input + "_    Enter: erase and install / Esc: cancel" :
+        line(pad, height() - ui_px(36), page == Confirm ? "> " + input + "_    Enter: erase and install / Esc: back to selection" :
              page == Installing ? "Do not power off. Esc: hide and continue installation" :
-             page == Select ? "Enter: read-only preview   /   Esc to close" : "Esc to close");
+             page == Select ? "Enter: run read-only check   /   F5: refresh   /   Esc: close" : "Esc: close");
     }
 
     void on_key_down(KeyEvent &event) override {
-        if (event.keysym() == 0xff1b) close();
-        else if (page == Confirm) {
+        if (event.keysym() == 0xff1b) {
+            if (page == Confirm) return return_to_selection("Confirmation cancelled. Run the check again.");
+            close();
+        } else if (page == Confirm) {
             if (event.keysym() == 0xff0d) return confirm();
             if (event.keysym() == 0xff08) {
                 if (!input.empty()) input.pop_back();
             } else if (!event.text().empty()) {
                 if (event.text().size() != 1 || input.size() >= 79 || event.text()[0] < ' ' || event.text()[0] > '~') {
-                    reset("Invalid confirmation. Run the check again.");
-                    show_selection(true);
-                    return;
+                    return return_to_selection("Invalid confirmation. Run the check again.");
                 }
                 input += event.text();
             }

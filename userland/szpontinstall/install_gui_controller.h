@@ -21,16 +21,21 @@ typedef struct {
 } install_gui_update_t;
 
 /* Snapshot the enumerated view and start a read-only check. The child closes
- * client_fd (e.g. the display connection); pass -1 if none. */
+ * client_fd (e.g. the display connection); pass -1 if none. The caller owns
+ * each non-NULL result until finish(), even after a final update. */
 install_gui_controller_t *install_gui_preflight(const install_view_t *view, install_profile_t profile,
                                                 int client_fd);
-/* One installation per successful preflight, with the original selection. */
+/* After a successful final preflight update, submit the exact original path.
+ * On success watch the new fd. On cancellation, invalid input or false return,
+ * finish and discard the controller; retry only with a fresh preflight. */
 bool install_gui_install(install_gui_controller_t *controller, const char *confirmation);
 int install_gui_fd(const install_gui_controller_t *controller);
 /* Read once on readiness. False means no complete update. A final update
  * includes the worker exit status and invalidates the event descriptor. */
 bool install_gui_receive(install_gui_controller_t *controller, install_gui_update_t *update);
-/* Drain outstanding events, reap and release. True only for verified install. */
+/* Unwatch the fd first. Call once to drain events, wait for any running worker
+ * (without cancelling installation) and free the snapshot and controller.
+ * Clear the caller's pointer. True only for verified install; NULL is safe. */
 bool install_gui_finish(install_gui_controller_t *controller);
 
 #ifdef __cplusplus

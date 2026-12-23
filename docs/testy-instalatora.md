@@ -36,8 +36,13 @@ jako `/` oraz działanie powłoki na konsoli bez startu X11.
 
 `make check-installer-gui-uefi` uruchamia kreator SzpontUI z ISO desktopowego
 na osobnych parach dysków dla CLI i desktopu. Klawiaturą QMP wybiera `/dev/sda`
-i profil. Po anulowaniu oraz po wpisaniu błędnej ścieżki `/dev/sdb` osobno
-porównuje SHA-256 obu obrazów. Podczas instalacji zamyka okno przy rozpoczęciu
+i profil. Po wpisaniu `/dev/s` naciska Esc i sprawdza powrót do listy dysków.
+Sam Enter musi uruchomić nowy preflight dla tego samego dysku i profilu.
+W próbie anulowania Esc wraca z nowego podglądu, a kolejne Esc zamyka kreator
+z kodem `1`. Po tej próbie oraz po osobnej próbie z błędną ścieżką `/dev/sdb`
+test porównuje SHA-256 obu obrazów z początkowymi sumami. W próbie instalacji
+po ponownym sprawdzeniu wpisuje pełne `/dev/sda`, co wymaga wyczyszczenia
+poprzedniego wpisu. Klawiszem Esc zamyka okno przy rozpoczęciu
 kopiowania, a następnie sprawdza status procesu, liczniki manifestu i wynik
 sprzątania w dzienniku. Po wyłączeniu gościa weryfikuje sąsiedni dysk, ESP,
 Ext2, `fstab`, znacznik instalacji i zawartość profilu (m.in. `szpontdesktop`
