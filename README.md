@@ -166,14 +166,30 @@ W systemie live wybierz jedną z metod:
 
 - **Kreator terminalowy** (oba ISO): jako root uruchom `szpontinstall --interactive`.
   Wybierz dysk i profil, sprawdź plan i potwierdź instalację pełną ścieżką dysku.
-- **Instalator graficzny** (pełne ISO): w X11 uruchom jako root `szpontinstall-gui`.
+- **Instalator graficzny** (pełne ISO): w terminalu X11 jako root wykonaj całą linię:
+
+  ```sh
+  /usr/bin/szpontinstall-gui; echo $?
+  ```
+
   Wybierz dysk i profil (domyślnie desktop). Enter sprawdza plan bez zapisu.
+  Aby rozpocząć instalację, wpisz pełną ścieżkę dysku i naciśnij Enter.
   Na ekranie potwierdzenia Esc wraca do wyboru, kasuje wpis i unieważnia plan.
-  Aby rozpocząć instalację, ponownie sprawdź plan, wpisz pełną ścieżkę dysku
-  i naciśnij Enter. Na ekranie wyboru Esc zamyka kreator z kodem `1`.
-  Podczas sprawdzania i na ekranie wyniku Esc zamyka okno. Podczas instalacji
-  Esc tylko ukrywa okno — przed wyłączeniem poczekaj na `Installation verified`
-  w `/var/log/szpontinstall-gui.log`.
+  Na ekranie wyboru, podczas sprawdzania i na ekranie wyniku Esc zamyka okno.
+  **Podczas zapisu Esc zamyka okno, ale proces roboczy kontynuuje instalację.**
+  Pozostaw terminal otwarty. Powłoka poczeka na zakończenie instalatora
+  i natychmiast wypisze kod tej próby:
+
+  - `0` — instalacja zweryfikowana. Możesz wykonać `poweroff`.
+  - `1` — anulowanie, odmowa, błąd lub wynik niepotwierdzony.
+
+  Kolejne próby dopisują wpisy do `/var/log/szpontinstall-gui.log`.
+  Sam wpis `Installation verified` nie wystarcza do wyłączenia komputera:
+  może pochodzić z wcześniejszej próby lub poprzedzać utratę wyniku (`Worker lost`).
+  Po błędzie lub utracie wyniku nie ponawiaj zapisu. Upewnij się, że proces
+  roboczy zakończył pracę, sprawdź stan sprzątania i ustal dysk przez
+  `szpontinstall --list`. Z tego samego ISO wykonaj inspekcję tylko do odczytu
+  `szpontinstall --inspect --disk /dev/sdX`, podstawiając właściwy cały dysk.
 
 #### Instalacja poleceniami bez kreatora
 

@@ -113,6 +113,16 @@ końcowy znak nowej linii. W `build/desktop-uefi-*` pozostają osobne pary
 z pomocą hostowej kompilacji `szpontinstall` oraz celami Makefile. Wystarczą Python 3
 i kompilator C na hoście, bez QEMU, OVMF i obrazu ISO.
 
+W README i przewodniku instalacji test wymaga bloku `sh` z uruchomieniem GUI
+na pierwszym planie i natychmiastowym odczytem `$?` w tej samej linii.
+W tej sekcji sprawdza też wzmianki o root i Esc, znaczenie kodów 0 i 1 po
+słowach kluczowych, komunikaty `Installation verified` i `Worker lost`, dopisywanie
+do dziennika, jego ścieżkę
+z `INSTALL_GUI_LOG` w `install_gui_controller.h` oraz przykład inspekcji dysku.
+Na kopiach tekstu w pamięci sprawdza odrzucenie błędnej nazwy programu,
+starej ścieżki dziennika, braku przykładu, dodatkowego polecenia przed odczytem
+statusu i błędnego kodu sukcesu. Test nie wykonuje poleceń z dokumentacji.
+
 Na Linuksie uruchom `bash scripts/setup_linux.sh` (instalacja pakietów używa `sudo`).
 Samą kontrolę i tworzenie obrazu wykonuj jako zwykły użytkownik, bez montowania partycji.
 Oprócz narzędzi do budowy systemu potrzebne są Python 3.9+ oraz zależności wybranego profilu:

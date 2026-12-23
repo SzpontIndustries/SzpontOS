@@ -11,6 +11,8 @@ from test_partitions import compile_installer_host
 
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = ('docs/instalacja.md', 'docs/testy-instalatora.md')
+GUI_GUIDES = ('README.md', 'docs/instalacja.md')
+GUI_RESULT = re.compile(r'/usr/bin/szpontinstall-gui[ \t]*;[ \t]*echo[ \t]+\$\?')
 PROFILE_MODES = {'--interactive', '--verify-source', '--preflight', '--deploy',
                  '--install', '--verify', '--verify-all'}
 ERASE_MODES = {'--write-gpt', '--prepare-disk', '--deploy', '--install'}
@@ -92,6 +94,27 @@ def command_problems(example, modes, targets):
                 yield f'unknown Makefile target: {goal}'
 
 
+def gui_problems(text, log):
+    # Keep the exit codes and diagnostics local to the GUI example: the CLI
+    # sections also discuss 0/1, with different meanings for --inspect.
+    for section in re.split(r'^#{1,6}\s+', text, flags=re.MULTILINE):
+        if not any(GUI_RESULT.fullmatch(line.strip())
+                   for block in re.findall(r'```sh\n(.*?)```', section, re.DOTALL)
+                   for line in block.splitlines()):
+            continue
+        for token in ('root', 'Esc', 'dopis', f'`{log}`', '`Installation verified`', '`Worker lost`',
+                      '`szpontinstall --inspect --disk /dev/sdX`'):
+            if token not in section:
+                yield f'missing GUI guidance: {token}'
+        items = re.split(r'^[ \t]*-\s+|\n\s*\n', section.lower(), flags=re.MULTILINE)
+        for code, stems in [('0', ('zweryfik',)), ('1', ('anul', 'odmow', 'niepotwierdz'))]:
+            if not any(item.startswith(f'`{code}`') and all(stem in item for stem in stems)
+                       for item in items):
+                yield f'missing or incorrect GUI exit code: {code}'
+        return
+    yield 'missing foreground GUI command with immediate echo $? in a shell block'
+
+
 def check_document(doc, text, modes, targets):
     fence = None
     for number, line in enumerate(text.splitlines(), 1):
@@ -119,6 +142,10 @@ def main():
         modes.add('--help')
     makefile = (ROOT / 'Makefile').read_text(encoding='utf-8')
     targets = set(re.findall(r'^(check-installer-[\w-]+)[ \t]*:', makefile, re.MULTILINE))
+    header = (ROOT / 'userland/szpontinstall/install_gui_controller.h').read_text(encoding='utf-8')
+    log = re.search(r'^#define\s+INSTALL_GUI_LOG\s+"([^"]+)"', header, re.MULTILINE)
+    if not log:
+        raise SystemExit('cannot find INSTALL_GUI_LOG in install_gui_controller.h')
     errors = []
     for invalid in ('--verify-source --profile unknown', '--preflight --profile',
                     '--dry-run --disk /dev/sdX --profile desktop',
@@ -129,6 +156,19 @@ def main():
     for doc in ('README.md', *GUIDES):
         text = (ROOT / doc).read_text(encoding='utf-8')
         errors.extend(check_document(doc, text, modes, targets))
+        if doc in GUI_GUIDES:
+            problems = list(gui_problems(text, log[1]))
+            errors.extend(f'{doc}: {problem}' for problem in problems)
+            if not problems:
+                for label, invalid in (
+                    ('wrong executable', GUI_RESULT.sub('/usr/bin/szpontinstall-ui; echo $?', text)),
+                    ('stale log', text.replace(log[1], '/tmp/old.log')),
+                    ('missing example', GUI_RESULT.sub('', text)),
+                    ('late status', GUI_RESULT.sub('/usr/bin/szpontinstall-gui; true; echo $?', text)),
+                    ('wrong success code', text.replace('`0`', '`2`')),
+                ):
+                    if not list(gui_problems(invalid, log[1])):
+                        errors.append(f'{doc}: accepted invalid GUI guidance: {label}')
     if errors:
         raise SystemExit('\n'.join(errors))
     print('Installer documentation: PASS')

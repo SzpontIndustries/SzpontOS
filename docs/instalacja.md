@@ -13,8 +13,15 @@ Podłącz pusty dysk o pojemności co najmniej 8706 MiB. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
-Na desktopowym ISO otwórz jako root **SzpontOS Installer** z menu aplikacji
-lub uruchom `/usr/bin/szpontinstall-gui` w X11. Wybierz cały dysk i profil
+Na desktopowym ISO możesz otworzyć **SzpontOS Installer** z menu aplikacji.
+Aby odczytać kod zakończenia, uruchom instalator jako root w terminalu X11.
+Wykonaj całą linię i pozostaw terminal otwarty:
+
+```sh
+/usr/bin/szpontinstall-gui; echo $?
+```
+
+Wybierz cały dysk i profil
 (domyślnie desktop). Tab przechodzi między listami, a strzałki zmieniają wybór.
 Lista istniejących partycji służy tylko do odczytu. **Refresh (F5)** odświeża
 inwentarz i wybiera pierwszy dysk. Naciśnij Enter na liście dysków lub profili
@@ -28,7 +35,8 @@ aby rozpocząć instalację.
   ale usuwa wpisaną ścieżkę i podgląd. Błędna ścieżka, niedozwolony znak lub
   nieudany start instalacji również wymagają nowego sprawdzenia i wpisania
   całej ścieżki od początku. Zmiana inwentarza wymaga ponownego wyboru.
-- **Instalacja:** Esc ukrywa okno, a proces roboczy kontynuuje instalację i weryfikację.
+- **Instalacja:** Esc lub zamknięcie okna usuwa je z ekranu, ale proces roboczy
+  kontynuuje zapis i weryfikację. Nie wyłączaj komputera.
 - **Odmowa przed zapisem:** jeśli np. zmienił się inwentarz, a silnik potwierdził
   brak zmian na dysku i pomyślne lub zbędne sprzątanie, kreator odświeża listę
   dysków i pokazuje przyczynę odmowy. Sprawdź ponownie dysk i profil, wybierz
@@ -37,9 +45,28 @@ aby rozpocząć instalację.
   brak pełnego wyniku końcowego wykluczają automatyczny powrót do wyboru.
 - **Wynik:** Esc zamyka okno.
 
-Zamknięcie okna podczas instalacji również nie przerywa pracy. Przed
-wyłączeniem sprawdź wynik i stan sprzątania w `/var/log/szpontinstall-gui.log`
-w systemie live. Dopiero `Installation verified` oznacza sukces.
+Poczekaj na powrót do powłoki. Nawet po zamknięciu okna instalator czeka na
+zakończenie procesu roboczego i sprawdza jego status oraz końcowy komunikat.
+`echo $?` natychmiast wypisze kod zakończenia tego uruchomienia instalatora:
+
+- `0` — instalacja zweryfikowana. Wykonaj `poweroff`, odłącz ISO i uruchom dysk przez UEFI.
+- `1` — anulowanie, odmowa, błąd lub wynik niepotwierdzony. Kod nie rozstrzyga,
+  czy dysk został zmieniony.
+
+Kolejne próby dopisują wpisy do wspólnego dziennika `/var/log/szpontinstall-gui.log`
+w systemie live. **Nie wyłączaj komputera na podstawie wpisu `Installation verified`.**
+Może dotyczyć poprzedniej próby. Nawet w bieżącej próbie po tym wpisie może
+wystąpić błąd zamknięcia dziennika lub utrata końcowego komunikatu (`Worker lost`).
+
+Po błędzie, utracie procesu roboczego lub braku kodu przyjmij, że zapis mógł
+być częściowy. Nie uruchamiaj drugiej instalacji. Upewnij się, że proces roboczy
+już nie działa, sprawdź w dzienniku etap błędu i stan sprzątania oraz przez
+`mount` sprawdź, czy cel został odmontowany. Z tego samego ISO ustal aktualną
+nazwę całego dysku przez `szpontinstall --list` i podstaw ją za `/dev/sdX`
+w poleceniu tylko do odczytu `szpontinstall --inspect --disk /dev/sdX`.
+Kod `0` inspekcji oznacza uzyskanie diagnozy. Jeśli wskazuje ona `--verify-all`,
+wykonaj zalecane polecenie. Przed ponowieniem instalacji zabezpiecz dane i usuń
+przyczynę błędu.
 
 W konsoli live uruchom jako root `szpontinstall --interactive`, aby wybrać dysk
 z listy, następnie profil (`1` — CLI, `2` — desktop na pełnym ISO) i po
