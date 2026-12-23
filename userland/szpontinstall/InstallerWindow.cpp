@@ -115,6 +115,7 @@ class InstallerWindow final : public Window {
         auto profile = profiles->selected() == 1 ? PROFILE_DESKTOP : PROFILE_CLI;
         controller = install_gui_preflight(&view, profile, Application::instance()->backend().connection_fd());
         if (!controller) return reset("Cannot start preflight.");
+        fprintf(stderr, "GUI checking %s profile=%s\n", path.c_str(), profile == PROFILE_DESKTOP ? "desktop" : "cli");
         reset("Checking disk layout, system files and UEFI boot files...");
         page = Checking;
         show_selection(false);

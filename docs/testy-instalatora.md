@@ -34,10 +34,15 @@ w kreatorze pełnego ISO. Liczniki kopiowania i weryfikacji muszą odpowiadać
 na Ext2, a po rozruchu UEFI bez ISO potwierdza PARTUUID, montowanie `/dev/sda2`
 jako `/` oraz działanie powłoki na konsoli bez startu X11.
 
-`make check-installer-gui-uefi` steruje klawiaturą X11 przez QMP. Po błędnym
-potwierdzeniu i anulowaniu porównuje oba obrazy. Przy poprawnej instalacji
-zamyka okno podczas kopiowania i sprawdza liczniki, końcowy wynik w logu,
-ESP, Ext2 i niezmienność sąsiedniego dysku.
+`make check-installer-gui-uefi` uruchamia kreator SzpontUI z ISO desktopowego
+na osobnych parach dysków dla CLI i desktopu. Klawiaturą QMP wybiera `/dev/sda`
+i profil. Po anulowaniu oraz po wpisaniu błędnej ścieżki `/dev/sdb` osobno
+porównuje SHA-256 obu obrazów. Podczas instalacji zamyka okno przy rozpoczęciu
+kopiowania, a następnie sprawdza status procesu, liczniki manifestu i wynik
+sprzątania w dzienniku. Po wyłączeniu gościa weryfikuje sąsiedni dysk, ESP,
+Ext2, `fstab`, znacznik instalacji i zawartość profilu (m.in. `szpontdesktop`
+tylko na desktopie). Przy przekroczeniu limitu czasu raportuje ostatni stan
+i ścieżkę do `partitions-installer-gui-<profil>-<etap>.log`.
 
 `make check-installer-desktop-uefi` uruchamia pełne `build/szpontos.iso`, wybiera
 desktop w kreatorze i wyłącza gościa. Test porównuje pliki Xorg, SzpontDesktop

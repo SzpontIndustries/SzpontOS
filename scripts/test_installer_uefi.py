@@ -179,61 +179,75 @@ def inspect(build, image, folder, *, committed=True):
     return parts
 
 
-def gui_install(iso, image, folder):
-    def key(code):
-        guest.qmp("send-key", keys=[{"type": "qcode", "data": code}], **{"hold-time": 65})
-        time.sleep(.16)
+class InstallerGuiGuest(Guest, DesktopControls):
+    fatal_serial = re.compile(r"GUI (?:Worker lost|Failed at |Request failed:|Preflight failed:)|Cannot start installation\.")
 
-    def preview():
-        guest.proc.stdin.write(b"/usr/bin/szpontinstall-gui; echo __GUI_STATUS_$?\n")
-        guest.proc.stdin.flush()
-        guest.until("GUI ready /dev/sda")
-        key("ret")
-        guest.until("GUI confirm /dev/sda", 300)
 
-    def confirm(name):
-        for char in "/dev/" + name:
-            key("slash" if char == "/" else char)
-        key("ret")
+def gui_session(guest, profile, phase, count):
+    guest.until(LOGIN_READY, 180, offset=0)
+    guest.proc.stdin.write(b"/usr/bin/szpontinstall-gui; echo __GUI_STATUS_$?\n")
+    guest.proc.stdin.flush()
+    guest.until(r"GUI ready /dev/sda\n", 40)
+    # Focus order: whole disks, partition information, installation profiles.
+    for code in ("home", "tab", "tab", {"cli": "home", "desktop": "end"}[profile], "ret"):
+        guest.key(code)
+    preview = guest.until(r"GUI Preflight passed: .*\n", 300)
+    check_stages(preview, (f"GUI checking /dev/sda profile={profile}\n", "GUI Preflight passed:", "Disk unchanged."))
 
+    if phase != "cancel":
+        guest.type("/dev/sdb" if phase == "mismatch" else "/dev/sda")
+        guest.key("ret")
+        if phase == "mismatch":
+            guest.until(r"Request failed: confirmation did not match\n", 40)
+        else:
+            guest.until(rf"GUI Ext2: copying system 0/{count} manifest entries\n", 600)
+
+    # The shell status may arrive in the same serial read as the close event.
+    installing = phase == "install"
+    offset = len(guest.output)
+    guest.key("esc")
+    closed = "GUI closed; installation continues" if installing else "GUI closed"
+    guest.until(re.escape(closed) + r"\n", 40, offset=offset)
+    output = guest.until(r"(?m)^__GUI_STATUS_\d+\n", 900 if installing else 40, offset=offset)
+    check_stages(output, (closed + "\n", f"__GUI_STATUS_{0 if installing else 1}\n"))
+    if installing:
+        log = guest.command("cat /var/log/szpontinstall-gui.log", timeout=40)
+        check_stages(log, ("/dev/sda Preflight passed:", "GPT: writing partition table",
+                           "ESP: writing and verifying UEFI boot files",
+                           f"Ext2: copying system {count}/{count} manifest entries",
+                           f"Ext2: verifying system {count}/{count} manifest entries",
+                           "Writing installation commit", "Verifying installation commit",
+                           "Cleaning up mountpoint", "Installation verified Disk installed. Cleanup: OK."))
+    guest.poweroff()
+
+
+def gui_install(iso, image, folder, profile):
+    with tarfile.open(iso.parent / "initramfs.tar") as live:
+        count = manifest_count(live, profile)
     blank(image)
     neighbor = adjacent_disk(folder)
     original, untouched = fingerprint(image), fingerprint(neighbor)
-    for phase in ("cancel", "install"):
-        with Guest(iso, "installer-gui-" + phase, [image, neighbor], 512, desktop=True,
-                   qmp=folder / (phase + ".sock")) as guest:
-            if "Display Manager ready." not in guest.boot:
-                guest.until(r"Display Manager ready\.", 180)
-            preview()
-            if phase == "cancel":
-                confirm("sdb")
-                guest.until("confirmation did not match")
-                key("esc")
-                guest.until("__GUI_STATUS_1")
-                preview()
-                key("esc")
-                guest.until("__GUI_STATUS_1")
-            else:
-                confirm("sda")
-                guest.until("GUI Ext2: copying system", 600)
-                key("esc")
-                output = guest.until("__GUI_STATUS_0", 900)
-                require("GUI closed; installation continues" in output, output)
-                log = guest.command("cat /var/log/szpontinstall-gui.log").split("Preflight passed")[-1]
-                check_stages(log, ("GPT: writing partition table", "ESP: writing and verifying UEFI boot files",
-                                   "Ext2: copying system", "Ext2: verifying system", "Verifying installation commit",
-                                   "Cleaning up mountpoint", "Installation verified Disk installed. Cleanup: OK."))
-                with tarfile.open(iso.parent / "initramfs.tar") as live:
-                    count = manifest_count(live, "desktop")
-                for action in ("copying", "verifying"):
-                    require(f"Ext2: {action} system {count}/{count} manifest entries" in log, log)
-            guest.poweroff()
-        require(fingerprint(neighbor) == untouched, f"GUI {phase} modified /dev/sdb")
-        if phase == "cancel":
-            require(fingerprint(image) == original, "GUI cancellation modified /dev/sda")
+    for phase in ("cancel", "mismatch", "install"):
+        name = f"installer-gui-{profile}-{phase}"
+        print(f"RUN {name}", flush=True)
+        guest = InstallerGuiGuest(iso, name, [image, neighbor], 512, desktop=True, qmp=folder / (phase + ".sock"))
+        try:
+            with guest:
+                gui_session(guest, profile, phase, count)
+        except Exception as exc:
+            text = guest.output.decode(errors="replace").replace("\r", "")
+            states = re.findall(r"(?:GUI |Request failed: |__GUI_STATUS_\d|/dev/sda |Display Manager ready\.).*", text)
+            last = states[-1] if states else "boot"
+            raise RuntimeError(f"{name}: last state: {last}; {exc}; see {guest.log}") from exc
+        require(fingerprint(neighbor) == untouched, f"{name} modified /dev/sdb")
+        if phase != "install":
+            require(fingerprint(image) == original, f"{name} modified /dev/sda")
     inspect(iso.parent, image, folder)
-    require(inode(folder / "root.img", "/usr/bin/szpontdesktop")[1] == "regular", "desktop missing")
-    print("PASS GUI cancellation, detached installation, verified ESP and Ext2, unchanged neighbor", flush=True)
+    if profile == "cli":
+        check_cli_payload(folder / "root.img")
+    else:
+        check_desktop_payload(iso, folder / "root.img")
+    print(f"PASS GUI {profile}: cancellation, mismatch, detached install, ESP, Ext2 and neighbor", flush=True)
 
 
 def desktop_iso_wizard(iso, image, folder, profile):
@@ -248,15 +262,18 @@ def desktop_iso_wizard(iso, image, folder, profile):
     return inspect(iso.parent, image, folder)[1]["partuuid"]
 
 
-def cli_from_desktop(iso, image, folder, code, template):
-    guid = desktop_iso_wizard(iso, image, folder, "cli")
-    root = folder / "root.img"
+def check_cli_payload(root):
+    forbidden = ("startx", "Xorg", "szpontlogin", "szpontdesktop", "szpontinstall-gui")
     for directory, expected in (("/bin", "sh"), ("/usr/bin", "szpontinstall")):
         listing = run("debugfs", "-R", f"ls -p {directory}", root, stdout=subprocess.PIPE,
                       stderr=subprocess.PIPE, text=True, timeout=30).stdout
-        require(f"/{expected}/" in listing and "/startx/" not in listing and "/szpontdesktop/" not in listing,
+        require(f"/{expected}/" in listing and not any(f"/{name}/" in listing for name in forbidden),
                 f"unexpected CLI contents in {directory}: {listing}")
 
+
+def cli_from_desktop(iso, image, folder, code, template):
+    guid = desktop_iso_wizard(iso, image, folder, "cli")
+    check_cli_payload(folder / "root.img")
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
     with UefiGuest(iso.parent, image, variables, code, 4, "installer-cli-from-desktop") as guest:
@@ -269,9 +286,7 @@ def cli_from_desktop(iso, image, folder, code, template):
     print("PASS CLI from desktop ISO: Ext2 and disk-only UEFI console without X11", flush=True)
 
 
-def desktop_install(iso, image, folder):
-    guid = desktop_iso_wizard(iso, image, folder, "desktop")
-    root = folder / "root.img"
+def check_desktop_payload(iso, root):
     with tarfile.open(iso.parent / "initramfs.tar") as live:
         for name in ("usr/bin/startx", "usr/bin/Xorg", "usr/bin/szpontlogin", "usr/bin/szpontdesktop",
                      "etc/rc.conf", "lib/libc.so", "lib/libm.so", "usr/lib/libX11.so.6", "usr/lib/libXfont2.so.2",
@@ -286,6 +301,11 @@ def desktop_install(iso, image, folder):
                     ("regular", item.mode, item.uid, item.gid), f"desktop metadata: {name}")
             require(contents(root, "/" + name) == live.extractfile(item).read(), f"desktop bytes: {name}")
     require(b'x11_enable="YES"' in contents(root, "/etc/rc.conf").splitlines(), "X11 disabled")
+
+
+def desktop_install(iso, image, folder):
+    guid = desktop_iso_wizard(iso, image, folder, "desktop")
+    check_desktop_payload(iso, folder / "root.img")
     print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
     return guid
 
@@ -1467,7 +1487,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
-    scenario.add_argument("--gui", action="store_true", help="exercise X11 confirmation and installation on two disks")
+    scenario.add_argument("--gui", action="store_true", help="install CLI and desktop through the SzpontUI wizard")
     scenario.add_argument("--cli-from-desktop", action="store_true", help="install CLI from desktop ISO and boot without X11")
     scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across disk-only UEFI boots")
     scenario.add_argument("--desktop-boot", action="store_true", help="verify szpontlogin and home persistence across disk-only UEFI boots")
@@ -1513,7 +1533,11 @@ def main():
             return incomplete_inventory_install(iso, folder)
         image = folder / "installed.img"
         if args.gui:
-            return gui_install(iso, image, folder)
+            for profile in ("cli", "desktop"):
+                with tempfile.TemporaryDirectory(prefix=profile + "-", dir=folder) as tmp_profile:
+                    target = Path(tmp_profile)
+                    gui_install(iso, target / "installed.img", target, profile)
+            return
         if args.cli_from_desktop:
             return cli_from_desktop(iso, image, folder, *firmware)
         if args.preflight:
