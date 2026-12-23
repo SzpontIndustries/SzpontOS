@@ -175,6 +175,10 @@ check-installer-metadata-rescue: iso-cli
 check-installer-library-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --library-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-duplicate-root-inspection
+check-installer-duplicate-root-inspection: iso-cli
+	@python3 scripts/test_installer_uefi.py --duplicate-root-inspection $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-duplicate-root-rescue
 check-installer-duplicate-root-rescue: iso-cli
 	@python3 scripts/test_installer_uefi.py --duplicate-root-rescue $(BUILD_DIR)/cli/$(OS_NAME).iso

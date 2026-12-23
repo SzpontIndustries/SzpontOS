@@ -488,6 +488,13 @@ Po `verify-content` etap `verify-esp` używa tej samej instalacji. Osobno urucho
 
 W każdej z trzech sesji ISO test dwukrotnie wykonuje `szpontinstall --verify-esp --disk /dev/sda`. Oryginał wymaga kodu 0 i potwierdzenia zgodności czterech plików z ISO i PARTUUID root. Kopie wymagają kodu 1 oraz odpowiednio `FAT32 metadata mismatch` lub `file content mismatch: boot/limine/limine.conf`. Po każdej próbie test sprawdza brak montowań Ext2 i katalogu `/install`, a przed sesją i po niej porównuje SHA-256 całego obrazu. Logi i parametry QEMU: `build/cli/partitions-installer-verify-esp-{valid,metadata,config}.{log,json}`.
 
+Po `verify-esp` etap `duplicate-root-inspection` uruchamia ISO CLI z instalacją gościa jako `/dev/sda` i pomocniczym dyskiem GPT jako `/dev/sdb`. Można go powtórzyć przez `make check-installer-duplicate-root-inspection` (`--duplicate-root-inspection`, profil `partitions`). Między wariantami zmienia się tylko PARTUUID `/dev/sdb2` i wynikające z tego sumy kontrolne GPT.
+
+- `unique`: `szpontinstall --inspect`, `--verify` i `--verify-esp` z `--disk /dev/sda` zwracają 0, potwierdzając kolejno metadane instalacji, zgodność plików z manifestem i zawartość ESP.
+- `duplicate`: wszystkie trzy polecenia zwracają 1 przed sprawdzaniem zawartości. Diagnostyka wskazuje wspólny PARTUUID, `/dev/sda2` i `/dev/sdb2`. Zaleca identyfikację dysków przez `szpontinstall --list`, odłączenie zbędnej kopii przy wyłączonym systemie i ponowienie próby po rozruchu.
+
+Po każdym poleceniu test sprawdza brak montowań Ext2 i katalogu `/install`. Po wyłączeniu gościa porównuje SHA-256 obu obrazów ze stanem sprzed sesji. Logi i parametry QEMU: `build/cli/partitions-installer-duplicate-root-inspection-{unique,duplicate}.{log,json}`.
+
 `RUN M3` rozpoczyna etap, a `DONE M3` podaje czas jego wykonania w sekundach. `PASS M3` potwierdza zaliczenie wszystkich etapów i podaje łączny czas kwalifikacji. `FAIL M3` podaje czas nieudanego etapu i czas od początku kwalifikacji. Sekcja `Logs` wymienia tylko logi konsoli `.log` i parametry QEMU `.json` utworzone lub nadpisane w tym etapie w `build/cli/*installer*` (dla przerwania: `build/cli-interruption/*installer*`) albo `none`, jeśli ich brak.
 
 **Raport `build/cli/m3-report.json` (wersja 1).** Każde wywołanie `--m3` zastępuje poprzedni raport przed kontrolą zależności. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.

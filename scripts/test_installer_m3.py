@@ -28,7 +28,8 @@ class M3Reporting(unittest.TestCase):
         self.enterContext(patch.object(installer.time, 'monotonic', lambda: self.now))
         self.steps = self.enterContext(patch.multiple(
             installer, m3_preflight=DEFAULT, preflight=DEFAULT, inspect=DEFAULT, inspect_from_iso=DEFAULT,
-            verify_content=DEFAULT, verify_esp=DEFAULT, rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
+            verify_content=DEFAULT, verify_esp=DEFAULT, duplicate_root_inspection=DEFAULT,
+            rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
             incomplete_inventory_rescue=DEFAULT, boot_check=DEFAULT, incomplete_inventory_install=DEFAULT,
             failures=DEFAULT, interruption=DEFAULT))
         self.steps['m3_preflight'].return_value = ('code', 'template')
@@ -126,6 +127,27 @@ class M3Reporting(unittest.TestCase):
                          ('verify-esp', 'FAIL', 0.5, [str(log)]))
         self.steps['rescue_variants'].assert_not_called()
 
+    def test_duplicate_root_inspection_failure(self):
+        stage = 'duplicate-root-inspection'
+        artifacts = [self.iso.parent / f'partitions-installer-{stage}-{case}.{suffix}'
+                     for case in ('unique', 'duplicate') for suffix in ('log', 'json')]
+
+        def inspect(*args):
+            for path in artifacts:
+                path.touch()
+            self.stop()
+
+        self.steps['preflight'].side_effect = self.preflight
+        self.steps['duplicate_root_inspection'].side_effect = inspect
+        self.assertCountEqual(self.failure(stage), map(str, artifacts))
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage']), ('FAIL', stage))
+        failed = report['stages'][-1]
+        self.assertEqual((failed['name'], failed['status'], failed['error']), (stage, 'FAIL', 'stopped'))
+        self.assertCountEqual(failed['artifacts'], map(str, artifacts))
+        self.steps['rescue_variants'].assert_not_called()
+        self.steps['boot_check'].assert_not_called()
+
     def test_incomplete_inventory_failure_before_persistence(self):
         log = self.iso.parent / 'uefi-4cpu-installer-inventory-extended.log'
 
@@ -175,7 +197,12 @@ class M3Reporting(unittest.TestCase):
         lines = self.output.getvalue().splitlines()
         stages = [line.removeprefix('RUN M3 ') for line in lines if line.startswith('RUN M3 ')]
         self.assertEqual(stages[-1], 'interruption')
-        self.assertEqual(stages[stages.index('verify-content') + 1], 'verify-esp')
+        content = stages.index('verify-content')
+        self.assertEqual(stages[content + 1:content + 4], ['verify-esp', 'duplicate-root-inspection', 'commit-rescue'])
+        self.steps['preflight'].assert_called_once()
+        image = self.steps['preflight'].call_args.args[1]
+        self.steps['duplicate_root_inspection'].assert_called_once_with(
+            self.iso, image, self.steps['inspect'].return_value)
         inventory = stages.index('incomplete-inventory-rescue')
         self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'uefi'))
         self.assertEqual(stages[-4:], ['uefi', 'incomplete-inventory-install', 'failures', 'interruption'])

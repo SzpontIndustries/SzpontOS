@@ -459,22 +459,26 @@ def esp_fault_offsets(image, esp, config):
     return {"metadata": start + 36, "config": offset}  # FAT32 BPB_FATSz32 and first file byte
 
 
-def verify_esp_from_iso(iso, image, variant, guid):
+def check_esp_verification(guest, variant, guid):
     expected = {
         "valid": f"/dev/sda: ESP: all four boot files match the current ISO and root PARTUUID={guid}. "
                  "Bootability not verified.",
         "metadata": "szpontinstall: /dev/sda: ESP: FAT32 metadata mismatch",
         "config": f"szpontinstall: /dev/sda: ESP: file content mismatch: {LIMINE_CONFIG}",
     }[variant]
+    output = guest.command(VERIFY_ESP, status=0 if variant == "valid" else 1, timeout=300)
+    diagnoses = [line for line in output.splitlines()
+                 if line.startswith(("szpontinstall:", "/dev/sda:")) or "ESP:" in line]
+    require(diagnoses == [expected] and not any(stage in output for stage in COMMIT_STAGES),
+            f"expected {expected}\n{output}")
+    check_iso_cleanup(guest, VERIFY_ESP)
+
+
+def verify_esp_from_iso(iso, image, variant, guid):
     before = fingerprint(image)
     with Guest(iso, f"installer-verify-esp-{variant}", [image], 512) as guest:
         for _ in range(2):
-            output = guest.command(VERIFY_ESP, status=0 if variant == "valid" else 1, timeout=300)
-            diagnoses = [line for line in output.splitlines()
-                         if line.startswith(("szpontinstall:", "/dev/sda:")) or "ESP:" in line]
-            require(diagnoses == [expected] and not any(stage in output for stage in COMMIT_STAGES),
-                    f"expected {expected}\n{output}")
-            check_iso_cleanup(guest, VERIFY_ESP)
+            check_esp_verification(guest, variant, guid)
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO ESP verification changed the {variant} disk: {guest.log}")
     print(f"PASS repeated read-only ISO ESP verification: {variant}", flush=True)
@@ -630,12 +634,56 @@ def spare_gpt(image, spare, disk_id, esp_id, root_id):
             "unexpected spare GPT identifiers")
 
 
-def duplicate_root_rescue(build, image, folder, parts, code, template):
-    guid = parts[1]["partuuid"]
+def root_guid_cases(image, parts):
     original = {disk_guid(image), *(uuid.UUID(p["partuuid"]) for p in parts)}
     disk_id, esp_id, control_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     require(original.isdisjoint((disk_id, esp_id, control_id)), "unintended spare GUID collision")
-    for case, root_id in (("unique", control_id), ("duplicate", uuid.UUID(guid))):
+    yield "unique", disk_id, esp_id, control_id
+    yield "duplicate", disk_id, esp_id, uuid.UUID(parts[1]["partuuid"])
+
+
+def check_root_conflict(guest, guid):
+    expected = ("ambiguous root PARTUUID",
+                f"PARTUUID={guid}: expected /dev/sda2, also found on /dev/sdb2. Cannot uniquely select root.",
+                "Check devices with szpontinstall --list. With the system powered off, disconnect the "
+                "unneeded copy, then boot and retry.")
+    for command in (INSPECT, VERIFY, VERIFY_ESP):
+        output = guest.command(command, status=1)
+        check_stages(output, expected)
+        require(not any(text in output for text in ("Checking the current ISO manifest", "Verifying ",
+                                                    "Verified:", "ESP:", "Root:", *FILE_RESULTS.values())), output)
+        check_iso_cleanup(guest, command)
+
+
+def duplicate_root_inspection(iso, image, parts):
+    guid = parts[1]["partuuid"]
+    for case, disk_id, esp_id, root_id in root_guid_cases(image, parts):
+        print(f"RUN CLI ISO root PARTUUID: {case}", flush=True)
+        spare = image.parent / f"spare-{case}.img"
+        spare_gpt(image, spare, disk_id, esp_id, root_id)
+        disks = [image, spare]
+        before = {disk: fingerprint(disk) for disk in disks}
+        with Guest(iso, f"installer-duplicate-root-inspection-{case}", disks, 512) as guest:
+            require(str(root_id) in guest.command("cat /sys/class/block/sdb2/partuuid").lower().splitlines(),
+                    f"unexpected PARTUUID on /dev/sdb2: {guest.log}")
+            if case == "unique":
+                output = guest.command(INSPECT)
+                check_diagnosis(output, INSPECTION_MESSAGES["committed"])
+                require(f"Root: /dev/sda2 PARTUUID={guid}" in output.splitlines(), output)
+                check_iso_cleanup(guest, INSPECT)
+                check_verification(guest, status=0, diagnosis=INSPECTION_MESSAGES["committed"], comparison="match")
+                check_esp_verification(guest, "valid", guid)
+            else:
+                check_root_conflict(guest, guid)
+            guest.poweroff()
+        for disk, digest in before.items():
+            require(fingerprint(disk) == digest, f"CLI ISO modified {disk.name}: {guest.log}")
+        print(f"PASS CLI ISO root PARTUUID: {case}", flush=True)
+
+
+def duplicate_root_rescue(build, image, folder, parts, code, template):
+    guid = parts[1]["partuuid"]
+    for case, disk_id, esp_id, root_id in root_guid_cases(image, parts):
         print(f"RUN UEFI root PARTUUID: {case}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
             candidate, spare, variables = (Path(tmp) / name for name in ("disk.img", "spare.img", "vars.fd"))
@@ -964,6 +1012,8 @@ def qualify_m3(iso, test_iso):
             verify_content(iso, image, parts)
         with stage("verify-esp"):
             verify_esp(iso, image, parts)
+        with stage("duplicate-root-inspection"):
+            duplicate_root_inspection(iso, image, parts)
         for name in ("commit", "fstab", "metadata", "library"):
             with stage(f"{name}-rescue"):
                 rescue_variants(iso, image, folder, parts, *firmware, name=name)
@@ -1002,6 +1052,8 @@ def main():
                           help="inspect, verify and boot /etc and fstab inode variants")
     scenario.add_argument("--library-rescue", dest="rescue", action="store_const", const="library",
                           help="boot valid and rejected installed library links")
+    scenario.add_argument("--duplicate-root-inspection", action="store_true",
+                          help="inspect and verify unique and duplicate root PARTUUIDs from the CLI ISO")
     scenario.add_argument("--duplicate-root-rescue", action="store_true", help="boot with unique and duplicate root PARTUUIDs")
     scenario.add_argument("--incomplete-inventory-rescue", action="store_true",
                           help="boot with complete and incomplete MBR scans on a neighboring disk")
@@ -1013,7 +1065,7 @@ def main():
         return qualify_m3(args.iso.resolve(), args.m3.resolve())
     iso = args.iso.resolve(strict=True)
     try:
-        iso_only = args.failures or args.preflight or args.incomplete_inventory_install
+        iso_only = args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
         firmware = check_tools("partitions" if iso_only else "uefi")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
@@ -1029,6 +1081,8 @@ def main():
         if args.interruption:
             return interruption(iso, folder, *firmware)
         install(iso, image)
+        if args.duplicate_root_inspection:
+            return duplicate_root_inspection(iso, image, partitions(image))
         parts = inspect(iso.parent, image, folder)
         if args.verify_content:
             return verify_content(iso, image, parts)
