@@ -128,8 +128,10 @@ def validate_deployment(members):
     previous = b''
     for item in members:
         path = os.fsencode(item.name)
+        parts = path.split(b'/')
+        # /install occupies one of the VFS's 64 path components.
         if (path <= previous or b'\0' in path or len(b'/install/' + path) >= 256 or
-                any(part in (b'', b'.', b'..') or len(part) >= 128 for part in path.split(b'/'))):
+                len(parts) > 63 or any(part in (b'', b'.', b'..') or len(part) >= 128 for part in parts)):
             raise ValueError(f'invalid or duplicate install path: {item.name!r}')
         parent = path.rpartition(b'/')[0]
         if parent and (parent not in entries or not entries[parent].isdir()):

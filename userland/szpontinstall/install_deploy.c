@@ -96,6 +96,10 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
     }
     for (unsigned j = 0; j < sizeof(volatile_prefix) / sizeof(*volatile_prefix); j++)
         if (!strncmp(e->path, volatile_prefix[j], strlen(volatile_prefix[j]))) return false;
+    /* /install occupies one of the VFS's 64 path components. */
+    unsigned depth = 1;
+    for (const char *p = e->path; *p; p++)
+        if (*p == '/' && ++depth > 63) return false;
     char parent[256];
     strcpy(parent, e->path);
     char *leaf = strrchr(parent, '/');

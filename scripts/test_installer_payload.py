@@ -74,6 +74,12 @@ LIBRARY_CASES = (
 )
 
 
+def depth_cases():
+    """Complete directory chains, shortest parent first, and expected validity."""
+    for depth, valid in ((63, True), (64, False), (65, False)):
+        yield ['/'.join(['d'] * n) for n in range(1, depth + 1)], valid
+
+
 def invalid_manifests():
     """Path to remove and records to add to a valid deployment tree."""
     yield 'etc', []
@@ -242,6 +248,16 @@ class InstallerPayload(unittest.TestCase):
         data = deployment_manifest(self.root, members)
         paths = [row[0].rstrip(b'\0') for row in self.records(data, b'SZDEP001', '<15x256s105x')]
         self.assertIn(os.fsencode(MAX_PATH), paths)
+        for chain, valid in depth_cases():
+            with self.subTest(depth=len(chain)):
+                dirs = [tarfile.TarInfo(name) for name in chain]
+                for item in dirs:
+                    item.type = tarfile.DIRTYPE
+                if valid:
+                    deployment_manifest(self.root, members + dirs)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'invalid or duplicate install path'):
+                        deployment_manifest(self.root, members + dirs)
         without_etc = [m for m in members if m.name != 'etc']
         for mode, uid, gid, reason in ETC_CASES:
             with self.subTest(mode=oct(mode), uid=uid, gid=gid):

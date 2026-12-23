@@ -344,7 +344,7 @@ def deployment_host(folder, binary):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
     from test_installer_payload import (ETC_CASES, LIBRARY_CASES, MAX_PATH, MOUNT_DIRS,
-                                        add_library_targets, invalid_manifests)
+                                        add_library_targets, depth_cases, invalid_manifests)
     work = folder / 'deploy-host'
     live = work / 'live'
     for name in (*MOUNT_DIRS, 'bin', 'etc', 'lib', MAX_PATH):
@@ -555,7 +555,6 @@ def deployment_host(folder, binary):
     result = subprocess.run([binary, '--pinned'], cwd=work, timeout=5,
                             env=dict(os.environ, TEST_LATE_NODE=str((part / 'partuuid').resolve())))
     require(result.returncode == 1 and sparse_digest(image) == before, 'changed selection reached GPT write')
-    image.unlink()
     (part / 'partuuid').write_text('12345678-01\n')  # MBR ID on GPT.
     inventory_refused('cannot establish partition identity', '/dev/sdc1')
     (part / 'partuuid').unlink()
@@ -570,6 +569,20 @@ def deployment_host(folder, binary):
     def write_rows(changed):
         body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
         manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
+
+    for chain, valid in depth_cases():
+        (live / chain[-1]).mkdir(parents=True)
+        write_rows(rows + [(0, 0, 0o755, 0, 0, b'd', name.encode(), b'') for name in chain])
+        if valid:
+            check_preflight()
+        else:
+            check_preflight('invalid manifest entry')
+            result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
+            require(result.returncode == 1 and 'invalid manifest entry' in result.stderr
+                    and 'was not modified' in result.stderr and 'GPT: writing' not in result.stdout
+                    and sparse_digest(image) == before, f'depth {len(chain)}: {result}')
+        shutil.rmtree(live / chain[0])
+    image.unlink()
 
     without_etc = [row for row in rows if row[6].rstrip(b'\0') != b'etc']
     for mode, uid, gid, reason in ETC_CASES:
