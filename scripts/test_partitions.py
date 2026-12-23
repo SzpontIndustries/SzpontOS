@@ -168,6 +168,85 @@ def identifiers(guest, disk, partuuid, fsuuid):
         guest.command("umount /mnt")
 
 
+def boot_source_host(work, binary):
+    from unittest.mock import patch
+    from make_initramfs import ESP_BUDGET, installer_payload
+
+    live = work / 'live'
+    boot = live / 'szpontinstall'
+    boot.mkdir()
+    kernel, loader, rescue, inventory = [boot / name for name in
+                                         ('szpontos-kernel', 'BOOTX64.EFI', 'initramfs.tar', 'inventory')]
+    kernel.write_bytes(struct.pack('<6s12xH44x', b'\x7fELF\x02\x01', 62) + bytes(range(256)) * 131)
+    pe = 17000  # Beyond the first streaming chunk.
+    efi = bytearray(pe + 94)
+    struct.pack_into('<2s58xI', efi, 0, b'MZ', pe)
+    struct.pack_into('<4sH18xH66xH', efi, pe, b'PE\0\0', 0x8664, 0x20b, 10)
+    loader.write_bytes(efi)
+    with patch('make_initramfs.rescue_archive', lambda root, out: out.write_bytes(bytes(range(256)) * 257)):
+        assets = installer_payload(live, kernel, loader)
+    rescue.write_bytes(assets[rescue.name])
+    valid = assets['inventory']
+    inventory.write_bytes(valid)
+
+    def check(reason=None):
+        result = subprocess.run([binary, '--verify-source'], cwd=work, text=True, capture_output=True, timeout=5)
+        require(result.returncode == (1 if reason else 0) and
+                (reason in result.stderr if reason else 'UEFI boot assets verified' in result.stdout),
+                f'{reason}: {result.stderr} {result.stdout}')
+
+    def pack(records):
+        return struct.pack('<8sII', b'SZBOOT01', 3, zlib.crc32(records)) + records
+
+    check()  # No block tree exists yet.
+    records = valid[16:]
+    inventory.write_bytes(pack(records[40:] + records[:40]))
+    check()
+    for bad in (b'!' + valid[1:], valid[:8] + b'\x02' + valid[9:], valid[:-1], valid + b'!',
+                valid[:12] + struct.pack('<I', zlib.crc32(records) ^ 1) + records,
+                pack(records[:40] + records[:40] + records[80:]), pack(b'?' + records[1:]),
+                pack(records[:31] + b'!' + records[32:])):
+        inventory.write_bytes(bad)
+        check('szpontinstall/inventory:')
+    for sizes in ((1, 1, ESP_BUDGET - 4096), (0xffffffff, 1, 1), (0, 1, 1)):
+        changed = bytearray(records)
+        for i, size in enumerate(sizes):
+            struct.pack_into('<I', changed, 40 * i + 32, size)
+        inventory.write_bytes(pack(changed))
+        check('ESP budget' if sizes[0] else 'zero size')
+    for path, offset, reason in ((kernel, 18, 'kernel ELF'), (loader, pe + 92, 'EFI application'),
+                                 (loader, 63, 'EFI application')):
+        data = bytearray(assets[path.name])
+        data[offset] ^= 1
+        path.write_bytes(data)
+        changed = bytearray(records)
+        struct.pack_into('<I', changed, 36 if path == kernel else 76, zlib.crc32(data))
+        inventory.write_bytes(pack(changed))
+        check(reason)
+        path.write_bytes(assets[path.name])
+    inventory.write_bytes(valid)
+    for path in (kernel, loader, rescue, inventory):
+        saved = work / 'saved'
+        path.rename(saved)
+        check(f'{path.name}:')
+        path.symlink_to(saved.resolve())
+        check(f'{path.name}:')
+        path.unlink()
+        path.mkdir()
+        check(f'{path.name}:')
+        path.rmdir()
+        saved.rename(path)
+    data = rescue.read_bytes()
+    for bad in (b'', data[:-1], data + b'!'):
+        rescue.write_bytes(bad)
+        check('initramfs.tar: unexpected file type or length')
+    rescue.write_bytes(data[:-1] + b'!')
+    check('initramfs.tar: asset CRC32 mismatch')
+    rescue.write_bytes(data)
+    check()
+    print('PASS installer source: packaged inventory, ESP budget, file types, checksums and headers', flush=True)
+
+
 def deployment_host(folder, root, cc, cli):
     from make_initramfs import deployment_manifest
     work = folder / 'deploy-host'
@@ -182,15 +261,16 @@ def deployment_host(folder, root, cc, cli):
         for path in live.iterdir():
             archive.add(path, arcname=path.name)
         (live / 'etc/szpontinstall.manifest').write_bytes(deployment_manifest(live, archive.getmembers()))
+    binary = work / 'deploy-regression'
+    sources = [root / f'userland/bin/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot')]
+    subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', cli, *sources,
+                         '-o', binary], check=True)
+    boot_source_host(work, binary)
     disk = work / 'block/sda'
     (disk / 'queue').mkdir(parents=True)
     for key, value in {'size': 8706 * 2048, 'queue/logical_block_size': 512, 'ro': 0,
                        'mounted': 0, 'partition_table': 'unrecognized'}.items():
         (disk / key).write_text(f'{value}\n')
-    binary = work / 'deploy-regression'
-    sources = [root / f'userland/bin/install_{name}.c' for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2')]
-    subprocess.run(cc + ['-I', root, root / 'scripts/tests/deploy_regression.c', cli, *sources,
-                         '-o', binary], check=True)
     result = subprocess.run([binary], cwd=work, text=True, capture_output=True, timeout=10)
     require(result.returncode == 0, result.stderr + result.stdout)
     for reason in ('content verification failed', 'type or size differs from manifest',
@@ -233,7 +313,7 @@ def compile_host(folder):
         subprocess.run([regression], check=True, timeout=15)
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/bin/install_gpt.c', root / 'userland/bin/install_gpt_io.c',
-                   fat, ext, cli, root / 'userland/bin/install_deploy.c',
+                   fat, ext, cli, root / 'userland/bin/install_deploy.c', root / 'userland/bin/install_boot.c',
                    io, "-pthread", "-o", str(binary)], check=True)
     return binary
 
@@ -833,7 +913,7 @@ def installer_host(folder, parser, iso):
                    '-DBLOCK_ROOT="block"', source, source.with_name('install_gpt.c'),
                    source.with_name('install_gpt_io.c'), source.with_name('install_io.c'),
                    source.with_name('install_fat32.c'), source.with_name('install_ext2.c'),
-                   source.with_name('install_deploy.c'), '-o', binary], check=True)
+                   source.with_name('install_deploy.c'), source.with_name('install_boot.c'), '-o', binary], check=True)
     root = folder / 'block'
 
     def run(*args, status=0):
@@ -842,6 +922,7 @@ def installer_host(folder, parser, iso):
         return result
 
     require('Exit: 0' in run('--help').stdout, 'help without sysfs')
+    run('--verify-source', '--disk', '/dev/sda', status=2)
     target, confirm = ('--disk', '/dev/sda'), ('--confirm-erase', '/dev/sda')
     for write in ('--write-gpt', '--prepare-disk', '--deploy'):
         full = (write, *target, *confirm)

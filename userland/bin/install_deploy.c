@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #include "install_deploy.h"
+#include "install_crc32.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -41,16 +42,6 @@ static int fail(const char *what, const char *path) {
 static int io_failure(const char *what, const char *path) {
     fprintf(stderr, "szpontinstall: %s: %s: %s\n", path, what, strerror(errno));
     return -1;
-}
-
-static uint32_t checksum(uint32_t crc, const void *data, size_t size) {
-    const uint8_t *p = data;
-    crc = ~crc;
-    while (size--) {
-        crc ^= *p++;
-        for (int i = 0; i < 8; i++) crc = (crc >> 1) ^ ((crc & 1) ? 0xedb88320U : 0);
-    }
-    return ~crc;
 }
 
 static bool read_exact(int fd, void *data, size_t size) {
@@ -162,7 +153,7 @@ static install_manifest_t *load(const char *path, const char *source) {
         st.st_size != (off_t)(sizeof(header) + header.count * sizeof(entry_t))) goto invalid;
     size_t size = header.count * sizeof(entry_t);
     m = calloc(1, sizeof(*m) + size);
-    if (!m || !read_exact(fd, m->entries, size) || checksum(0, m->entries, size) != header.crc) goto invalid;
+    if (!m || !read_exact(fd, m->entries, size) || install_crc32(0, m->entries, size) != header.crc) goto invalid;
     close(fd);
     m->count = header.count;
     if (!validate(m, source)) return m;
@@ -193,7 +184,7 @@ static int stream(const entry_t *e, const char *path, const char *output) {
     while (left) {
         size_t n = left < sizeof(buffer) ? left : sizeof(buffer);
         if (!read_exact(fd, buffer, n)) { fail("read failed or unexpected EOF", path); goto done; }
-        crc = checksum(crc, buffer, n);
+        crc = install_crc32(crc, buffer, n);
         if (output) {
             ssize_t written;
             do written = write(out, buffer, n); while (written < 0 && errno == EINTR);

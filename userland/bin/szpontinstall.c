@@ -14,6 +14,7 @@
 #include "install_fat32.h"
 #include "install_ext2.h"
 #include "install_deploy.h"
+#include "install_boot.h"
 
 #ifndef BLOCK_ROOT
 #define BLOCK_ROOT "/sys/class/block"
@@ -556,10 +557,12 @@ static int process_layout(const device_t *list, int count, const char *disk, ins
 
 static void usage(FILE *stream) {
     fprintf(stream, "Usage: szpontinstall [--list] [--disk /dev/sdX] | --help\n"
+                    "       szpontinstall --verify-source\n"
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                    "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--deploy (root): erase and prepare a fresh disk, copy the live system and verify it.\n"
                     "Destroys data. Does not install a bootloader.\n"
                     "--list and --dry-run read sysfs only. No options: list and help.\n"
@@ -582,6 +585,16 @@ static void usage(FILE *stream) {
 int main(int argc, char **argv) {
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = DEFAULT;
+    if (argc == 2 && !strcmp(argv[1], "--verify-source")) {
+        install_manifest_t *manifest = install_manifest_load();
+        if (!manifest) return 1;
+        free(manifest);
+        install_boot_t *boot = install_boot_load();
+        if (!boot) return 1;
+        install_boot_release(boot);
+        puts("Live system files and UEFI boot assets verified.");
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--help")) {
         usage(stdout);
         return 0;

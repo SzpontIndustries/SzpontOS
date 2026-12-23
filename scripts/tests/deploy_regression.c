@@ -30,7 +30,7 @@ static int no_space(struct statfs *stats) {
 }
 
 #define statfs(path, stats) no_space(stats)
-#define LIVE_ROOT "live"
+#include "userland/bin/install_boot.h"
 #define read test_read
 #define write test_write
 #include "userland/bin/install_deploy.c"
@@ -72,6 +72,8 @@ static void source_failures(void) {
     assert(pread(fd, &original, 1, last) == 1);
     unsigned char changed = original ^ 1;
     assert(pwrite(fd, &changed, 1, last) == 1);
+    char *verify[] = {"szpontinstall", "--verify-source", NULL};
+    assert(installer_main(2, verify) == 1 && !target_opens);
     deploy_cli(0);
     assert(!ftruncate(fd, last));
     deploy_cli(0);
@@ -85,7 +87,48 @@ static void source_failures(void) {
     deploy_cli(1);
 }
 
-int main(void) {
+static void boot_readers(void) {
+    const char *path = "live/szpontinstall/initramfs.tar";
+    int next = open("/dev/null", O_RDONLY);
+    assert(next >= 0 && !close(next));
+    assert(!rename(path, "saved-rescue"));
+    assert(!install_boot_load());
+    assert(!rename("saved-rescue", path));
+    install_boot_t *boot = install_boot_load();
+    assert(boot && !rename("live/szpontinstall", "saved-boot"));
+    const char *paths[] = {"boot/szpontos-kernel", "EFI/BOOT/BOOTX64.EFI", "boot/initramfs.tar"};
+    for (unsigned i = 0; i < INSTALL_BOOT_FILES; i++) {
+        esp_file_t file = install_boot_files(boot)[i];
+        assert(!strcmp(file.path, paths[i]));
+        uint8_t buf[257], expected[257];
+        const char *name = strrchr(file.path, '/') + 1;
+        char saved[64];
+        snprintf(saved, sizeof(saved), "saved-boot/%s", name);
+        int fd = open(saved, O_RDONLY);
+        assert(fd >= 0 && (uint64_t)lseek(fd, 0, SEEK_END) == file.size);
+        for (int pass = 0; pass < 2; pass++) {
+            for (uint64_t off = 0; off < file.size; off += sizeof(buf)) {
+                size_t n = file.size - off < sizeof(buf) ? file.size - off : sizeof(buf);
+                assert(pread(fd, expected, n, off) == (ssize_t)n);
+                assert(!file.read_at(file.source, off, buf, n) && !memcmp(buf, expected, n));
+            }
+        }
+        assert(file.read_at(file.source, file.size - 1, buf, 2));
+        assert(file.read_at(file.source, UINT64_MAX, buf, 1));
+        assert(!close(fd));
+    }
+    install_boot_release(boot);
+    assert(!rename("saved-boot", "live/szpontinstall"));
+    assert(open("/dev/null", O_RDONLY) == next && !close(next));
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        int rc = installer_main(argc, argv);
+        assert(!target_opens);
+        return rc;
+    }
+    boot_readers();
     source_failures();
     install_manifest_t *m = install_manifest_load();
     assert(m && !lookup(m, m->count, "tmp/session"));
