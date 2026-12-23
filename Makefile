@@ -119,6 +119,7 @@ check-vmm-smp:
 
 .PHONY: check-partitions-host
 check-partitions-host:
+	@python3 scripts/test_disk_timeouts.py
 	@python3 scripts/test_installer_verify.py
 	@python3 scripts/test_partitions.py --host-only
 

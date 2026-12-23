@@ -423,6 +423,10 @@ Instalator i PID 1 wymagają dokładnie jednego wpisu `/` ze źródłem `PARTUUI
 
 **Kwalifikacja instalacji UEFI M3:** uruchom `make check-installer-m3`. Potrzebujesz Pythona 3.11+, GNU `cp` i `dd` oraz narzędzi z profili `uefi` i `partitions` (w tym QEMU i OVMF, patrz `make check-uefi-tools`). Brak zależności blokuje kwalifikację przed startem maszyn.
 
+Narzędzia hosta mają domyślnie 15 s na wywołanie (m.in. `debugfs`, `mtype`, odczyt rewizji Git i wersji QEMU). Kontrola ESP przez `fsck.fat` ma 60 s, a `e2fsck` i kopiowanie przez `cp`, `dd` lub `mcopy` — 120 s. Jawne limity mają pierwszeństwo, np. 5 s na próbę `cp` w preflight i 30 s na kontrolę FAT po błędzie instalacji.
+
+Po przekroczeniu limitu host kończy proces i podaje czas oraz polecenie z argumentami. `BLOCKED M3 preflight` oznacza problem przed rozpoczęciem etapów, a `FAIL M3 <etap>` wskazuje etap i przyczynę awarii. Jeśli zawiódł odczyt wersji przed startem maszyny, logów gościa może jeszcze nie być. `make check-partitions-host` sprawdza timeout i oba komunikaty bez QEMU.
+
 Bramka buduje oba ISO i wykonuje testy kolejno. Po preflight, jednej instalacji i inspekcji sprawdza znacznik, `fstab`, metadane `/etc` i `fstab`, dowiązania bibliotek i kolizję PARTUUID root na niezależnych kopiach sparse, a następnie trwałość na dysku bazowym. Błędy zapisu i przerwanie mają osobne dyski. Tylko przerwanie korzysta z ISO z `INSTALLER_INTERRUPTION=1`.
 
 Przed testami trwałości etap `inspect-committed` (także w `make check-installer-uefi`) uruchamia ponownie ISO z zatwierdzoną instalacją. Inspekcja ma potwierdzić zgodność `fstab` i znacznika z PARTUUID oraz zaznaczyć, że nie zweryfikowano możliwości rozruchu. Log i parametry QEMU: `build/cli/partitions-installer-inspect-committed.{log,json}`.

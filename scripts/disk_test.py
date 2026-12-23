@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import signal
 import shutil
 import socket
@@ -18,11 +19,25 @@ import zlib
 from test_kernel import require
 
 MIB = 1024 * 1024
+METADATA_TIMEOUT = 15
+FAT_CHECK_TIMEOUT = 60
+EXT2_CHECK_TIMEOUT = 120
+IMAGE_COPY_TIMEOUT = 120
 INSTALL_RANGES = [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)]
 
 
-def run(*args, **kwargs):
-    return subprocess.run(args, check=True, **kwargs)
+def run(*args, timeout=METADATA_TIMEOUT, **kwargs):
+    try:
+        return subprocess.run(args, check=True, timeout=timeout, **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        command = shlex.join(map(os.fsdecode, args))
+        raise subprocess.SubprocessError(f"host tool timed out after {timeout}s: {command}") from exc
+
+
+def guest_versions():
+    revision = run("git", "rev-parse", "HEAD", stdout=subprocess.PIPE, text=True).stdout
+    qemu = run("qemu-system-x86_64", "--version", stdout=subprocess.PIPE, text=True).stdout
+    return {"revision": revision.strip(), "qemu": qemu.splitlines()[0]}
 
 
 def fingerprint(image):
@@ -36,7 +51,7 @@ def fingerprint(image):
         return digest.digest()
 
 
-def sparse_copy(source, destination, *, timeout=120):
+def sparse_copy(source, destination, *, timeout=IMAGE_COPY_TIMEOUT):
     run("cp", "--sparse=always", source, destination, timeout=timeout)
 
 
@@ -50,7 +65,7 @@ def sparse_range(source, destination, skip, seek, count):
     size = destination.stat().st_size if destination.exists() else 0
     conv = "sparse,notrunc" if seek >= size else "notrunc"
     run("dd", f"if={source}", f"of={destination}", "bs=1M", f"skip={skip}B", f"seek={seek}B",
-        f"count={count}B", f"conv={conv}", "status=none", timeout=120)
+        f"count={count}B", f"conv={conv}", "status=none", timeout=IMAGE_COPY_TIMEOUT)
     if seek + count > size:
         # With notrunc, a final seek over zeros need not extend the file.
         os.truncate(destination, seek + count)
@@ -84,8 +99,7 @@ class Guest:
             else:
                 args.extend(["-drive", f"file={str(disk).replace(',', ',,')},format=raw,if=none,id=d{index},file.locking=on"])
             args.extend(["-device", f"ide-hd,drive=d{index},bus=ide.{port},logical_block_size={sector},physical_block_size={sector}"])
-        metadata = {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                    "qemu": subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0],
+        metadata = {**guest_versions(),
                     "profile": "cli", "firmware": "SeaBIOS", "cpus": cpus, "disk": "AHCI",
                     "logical_sector_size": sector, "command": args}
         self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -175,8 +189,7 @@ class UefiGuest(Guest):
         else:
             args.extend(["-drive", f"if=none,id=system,format=raw,file={str(image).replace(',', ',,')},file.locking=on"])
         args.extend(["-device", f"ide-hd,id=uefi-system,drive=system,bus=ide.{1 if spare else 0},bootindex=0,werror=report"])
-        metadata = {"revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                    "qemu": subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0],
+        metadata = {**guest_versions(),
                     "firmware": str(code), "profile": "cli installed", "cpus": cpus, "disk": "AHCI", "command": args}
         self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -298,19 +311,19 @@ def check_ext2(image):
     with image.open("rb") as disk:
         disk.seek(1024 + 58)
         require(disk.read(2) == b"\x01\0", f"unclean volume: {image}")
-    run("e2fsck", "-fn", image, timeout=120)
+    run("e2fsck", "-fn", image, timeout=EXT2_CHECK_TIMEOUT)
 
 
 def check_esp(esp, folder, kernel, limine, partuuid):
-    run("fsck.fat", "-n", esp)
+    run("fsck.fat", "-n", esp, timeout=FAT_CHECK_TIMEOUT)
     for path, expected in (("EFI/BOOT/BOOTX64.EFI", limine / "BOOTX64.EFI"), ("boot/szpontos-kernel", kernel)):
         output = folder / Path(path).name
-        run("mcopy", "-i", esp, "::/" + path, output)
+        run("mcopy", "-i", esp, "::/" + path, output, timeout=IMAGE_COPY_TIMEOUT)
         require(fingerprint(output) == fingerprint(expected), f"ESP {path}")
     config = run("mtype", "-i", esp, "::/boot/limine/limine.conf", stdout=subprocess.PIPE, text=True).stdout
     require(re.findall(r"\broot=(\S+)", config) == [f"PARTUUID={partuuid}"], "Limine root identifier")
     rescue = folder / "rescue.tar"
-    run("mcopy", "-i", esp, "::/boot/initramfs.tar", rescue)
+    run("mcopy", "-i", esp, "::/boot/initramfs.tar", rescue, timeout=IMAGE_COPY_TIMEOUT)
     with tarfile.open(rescue) as archive:
         names = set(archive.getnames())
         require({"bin/init", "bin/sh", "lib/libc.so", "etc/rc"}.issubset(names), "incomplete rescue")
