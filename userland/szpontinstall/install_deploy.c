@@ -120,6 +120,72 @@ static int check_entry(const entry_t *e, const char *path, bool installed) {
 
 static int stream(const entry_t *e, const char *path, const char *output);
 
+/* Like vfs_lookup_internal, normalize before each walk and allow 16 links.
+ * Keep names relative to the installed root; never follow a live link. */
+static bool normalize_library(char *path) {
+    char *out = path;
+    for (char *part = path; *part;) {
+        char *end = strchr(part, '/');
+        size_t len = end ? (size_t)(end - part) : strlen(part);
+        if (len == 2 && !memcmp(part, "..", 2)) {
+            if (out == path) return false;
+            while (out > path && *--out != '/') {}
+        } else if (len && !(len == 1 && *part == '.')) {
+            if (out != path) *out++ = '/';
+            memmove(out, part, len);
+            out += len;
+        }
+        if (!end) break;
+        part = end + 1;
+    }
+    *out = 0;
+    return true;
+}
+
+static int validate_library(const install_manifest_t *m, const char *library) {
+    char path[256], seen[16][256];
+    unsigned hops = 0;
+    const char *target = library, *reason;
+    strcpy(path, library);
+    for (;;) {
+        const entry_t *e;
+        char *part = path, *slash;
+        /* A directory component may itself be a link. */
+        for (;;) {
+            slash = strchr(part, '/');
+            if (slash) *slash = 0;
+            e = lookup(m, m->count, path);
+            if (slash) *slash = '/';
+            if (!e || e->kind != 'd' || !slash) break;
+            part = slash + 1;
+        }
+        if (!e) { reason = *path ? "missing target" : "directory target"; break; }
+        if (e->kind == 'd') { reason = "directory target"; break; }
+        if (e->kind == 'f') {
+            if (slash) { reason = "not a directory"; break; }
+            if (!e->size) { reason = "empty file"; break; }
+            return 0;
+        }
+        target = e->link;
+        for (unsigned i = 0; i < hops; i++) {
+            if (!strcmp(seen[i], path)) { reason = "symlink cycle"; goto invalid; }
+        }
+        if (hops == 16) { reason = "too many symlinks"; break; }
+        strcpy(seen[hops++], path);
+        char expanded[256];
+        size_t prefix = target[0] == '/' ? 0 : (size_t)(part - path);
+        memcpy(expanded, path, prefix);
+        int n = snprintf(expanded + prefix, sizeof(expanded) - prefix, "%s%s", target, slash ? slash : "");
+        if (n < 0 || prefix + n >= sizeof(expanded)) { reason = "path too long"; break; }
+        if (!normalize_library(expanded)) { reason = "escapes root"; break; }
+        strcpy(path, expanded);
+    }
+invalid:
+    fprintf(stderr, "szpontinstall: invalid required manifest entry %s: target %s (/%s): %s\n",
+            library, target, path, reason);
+    return -1;
+}
+
 static int validate(install_manifest_t *m, const char *source) {
     for (unsigned i = 0; i < m->count; i++) {
         if (!valid_entry(m, i)) {
@@ -131,15 +197,14 @@ static int validate(install_manifest_t *m, const char *source) {
         const entry_t *e = lookup(m, m->count, runtime[i]);
         if (!e || e->kind != 'd') return fail("missing or invalid required manifest entry", runtime[i]);
     }
-    static const struct { const char *path; bool executable, nonempty; } required[] = {
-        {"bin/init", true, true}, {"bin/sh", true, true},
-        {"lib/libc.so", false, true}, {"lib/libm.so", false, true},
-        {"etc/rc", false, false}, {"etc/ttys", false, false},
+    if (validate_library(m, "lib/libc.so") || validate_library(m, "lib/libm.so")) return -1;
+    static const struct { const char *path; bool executable; } required[] = {
+        {"bin/init", true}, {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };
     for (unsigned i = 0; i < sizeof(required) / sizeof(*required); i++) {
         const entry_t *e = lookup(m, m->count, required[i].path);
-        if (!e || e->kind == 'd' || (required[i].nonempty && e->kind == 'f' && !e->size) ||
-            (required[i].executable && (e->kind != 'f' || !(e->mode & 0111))))
+        if (!e || e->kind == 'd' ||
+            (required[i].executable && (e->kind != 'f' || !e->size || !(e->mode & 0111))))
             return fail("missing or invalid required manifest entry", required[i].path);
     }
     for (unsigned i = 0; i < m->count; i++) {

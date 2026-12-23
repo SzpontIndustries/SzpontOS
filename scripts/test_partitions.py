@@ -180,7 +180,7 @@ def boot_source_host(work, binary):
 
 def deployment_host(folder, root, cc, cli):
     from make_initramfs import deployment_manifest
-    from test_installer_payload import MAX_PATH, MOUNT_DIRS, invalid_manifests
+    from test_installer_payload import LIBRARY_CASES, MAX_PATH, MOUNT_DIRS, add_library_targets, invalid_manifests
     work = folder / 'deploy-host'
     live = work / 'live'
     for name in (*MOUNT_DIRS, 'bin', 'etc', 'lib', MAX_PATH):
@@ -189,6 +189,7 @@ def deployment_host(folder, root, cc, cli):
         (live / name).write_bytes(bytes(range(256)) * 131)
         (live / name).chmod(0o751)
     (live / 'lib/libpthread.so').symlink_to('libc.so')
+    add_library_targets(live)
     (live / 'etc/fstab').write_text('/dev/live /home ext2 ro 0 0\n')
     (live / 'etc/szpontinstall.commit').write_text('stale\n')
     manifest = live / 'etc/szpontinstall.manifest'
@@ -272,12 +273,33 @@ def deployment_host(folder, root, cc, cli):
     record = struct.Struct('<IIHHHc256s104sx')
     rows = list(record.iter_unpack(original[16:]))
     require(any(row[6].rstrip(b'\0') == os.fsencode(MAX_PATH) for row in rows), 'missing boundary path')
+    def write_rows(changed):
+        body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
+        manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
+
+    for library, target, reason in LIBRARY_CASES:
+        path = live / library
+        path.rename(work / 'saved-library')
+        path.symlink_to(target)
+        changed = [row for row in rows if row[6].rstrip(b'\0') != library.encode()]
+        changed.append((0, 0, 0o777, 0, 0, b'l', library.encode(), target.encode()))
+        write_rows(changed)
+        if reason is None:
+            check_preflight()
+        else:
+            for command in (preflight, ('--deploy', *args[1:]), args):
+                result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+                require(result.returncode == 1 and library in result.stderr and reason in result.stderr and
+                        'target /dev/sda was not modified' in result.stderr and 'GPT: writing' not in result.stdout,
+                        result)
+        path.unlink()
+        (work / 'saved-library').rename(path)
+
     for remove, additions in invalid_manifests():
         changed = [row for row in rows if os.fsdecode(row[6].rstrip(b'\0')) != remove]
         for name, kind in additions:
             changed.append((0, 0, 0o755, 0, 0, kind.encode(), os.fsencode(name), b'tmp' if kind == 'l' else b''))
-        body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
-        manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
+        write_rows(changed)
         check_preflight('manifest entry')
         result = subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
         require(result.returncode == 1 and 'manifest entry' in result.stderr and 'was not modified' in result.stderr,

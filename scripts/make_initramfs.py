@@ -71,6 +71,52 @@ RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS)
 GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit')
 
 
+def validate_library(entries, library):
+    """Mirror install_deploy.c using only the selected guest records."""
+    path = target = library
+    seen = set()
+
+    def reject(reason):
+        raise ValueError(f'invalid required manifest entry {os.fsdecode(library)}: '
+                         f'target {os.fsdecode(target)} (/{os.fsdecode(path)}): {reason}')
+
+    while True:
+        parts = path.split(b'/')
+        for i in range(len(parts)):
+            item = entries.get(b'/'.join(parts[:i + 1]))
+            if not item:
+                reject('missing target' if path else 'directory target')
+            if not item.isdir():
+                break
+        else:
+            reject('directory target')
+        if item.isfile():
+            if i + 1 < len(parts):
+                reject('not a directory')
+            if not item.size:
+                reject('empty file')
+            return
+        target = os.fsencode(item.linkname)
+        if path in seen:
+            reject('symlink cycle')
+        if len(seen) == 16:
+            reject('too many symlinks')
+        seen.add(path)
+        parent = [] if target.startswith(b'/') else parts[:i]
+        expanded = b'/'.join(parent + [target] + parts[i + 1:])
+        if len(expanded) >= 256:
+            reject('path too long')
+        normalized = []
+        for part in expanded.split(b'/'):
+            if part == b'..':
+                if not normalized:
+                    reject('escapes root')
+                normalized.pop()
+            elif part not in (b'', b'.'):
+                normalized.append(part)
+        path = b'/'.join(normalized)
+
+
 def validate_deployment(members):
     """Check sorted SZDEP001 entries before opening any source file."""
     entries = {}
@@ -100,11 +146,12 @@ def validate_deployment(members):
     for path in RUNTIME_DIRS:
         if path not in entries or not entries[path].isdir():
             raise ValueError(f'missing or invalid install directory: {os.fsdecode(path)}')
-    for path in (b'bin/init', b'bin/sh', b'lib/libc.so', b'lib/libm.so', b'etc/rc', b'etc/ttys'):
+    for path in (b'lib/libc.so', b'lib/libm.so'):
+        validate_library(entries, path)
+    for path in (b'bin/init', b'bin/sh', b'etc/rc', b'etc/ttys'):
         item = entries.get(path)
         if (not item or item.isdir() or
-                (path in (b'bin/init', b'bin/sh') and not (item.isfile() and item.size and item.mode & 0o111)) or
-                (path in (b'lib/libc.so', b'lib/libm.so') and item.isfile() and not item.size)):
+                (path in (b'bin/init', b'bin/sh') and not (item.isfile() and item.size and item.mode & 0o111))):
             raise ValueError(f'missing or invalid required install entry: {os.fsdecode(path)}')
 
 

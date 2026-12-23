@@ -25,6 +25,43 @@ MAX_PATH = MAX_COMPONENT + '/' + 'y' * 118
 MOUNT_DIRS = ('dev', 'proc', 'sys', 'tmp', 'run', 'rescue', 'mnt', 'var/run')
 
 
+def add_library_targets(root):
+    """Shared guest tree, including unrelated links that need not resolve."""
+    (root / 'usr/lib').mkdir(parents=True, exist_ok=True)
+    (root / 'usr/lib/runtime.1').write_bytes(b'library')
+    (root / 'lib/empty').touch()
+    (root / 'lib/version').symlink_to('/usr//lib/./runtime.1')
+    (root / 'lib/dir').symlink_to('../usr/lib')
+    (root / 'lib/cycle').symlink_to('./libm.so')
+    (root / 'lib/unrelated').symlink_to('../../missing')
+    for i in range(16):
+        (root / f'lib/hop{i}').symlink_to(f'hop{i + 1}' if i < 15 else '/usr/lib/runtime.1')
+    parent = root / 'lib'
+    for name in ('a' * 85, 'b' * 85):
+        (parent / 'long').symlink_to(name + '/long')
+        parent = parent / name
+        parent.mkdir()
+    (parent / 'long').symlink_to('c' * 85)
+
+
+# Required library, replacement link, expected diagnostic (None means valid).
+LIBRARY_CASES = (
+    ('lib/libm.so', './libc.so', None),
+    ('lib/libc.so', '../lib/version', None),
+    ('lib/libm.so', 'dir/runtime.1', None),
+    ('lib/libc.so', 'hop1', None),
+    ('lib/libc.so', '/etc/fstab', 'missing target'),  # exists live but excluded
+    ('lib/libm.so', 'cycle', 'symlink cycle'),
+    ('lib/libc.so', 'empty', 'empty file'),
+    ('lib/libm.so', '/usr/lib', 'directory target'),
+    ('lib/libm.so', '../../usr/lib/runtime.1', 'escapes root'),
+    ('lib/libc.so', '/../usr/lib/runtime.1', 'escapes root'),
+    ('lib/libm.so', 'long', 'path too long'),
+    ('lib/libc.so', 'hop0', 'too many symlinks'),
+    ('lib/libm.so', 'libc.so/child', 'not a directory'),
+)
+
+
 def invalid_manifests():
     """Path to remove and records to add to a valid deployment tree."""
     for name in MOUNT_DIRS:
@@ -128,6 +165,7 @@ class InstallerPayload(unittest.TestCase):
                     self.assertNotIn('usr/bin/szpontinstall', rescue.getnames())
 
     def test_deployment_contract(self):
+        add_library_targets(self.root)
         (self.root / MAX_PATH).mkdir(parents=True)
         (self.root / 'lib/libpthread.so').unlink(missing_ok=True)
         (self.root / 'lib/libpthread.so').symlink_to('libc.so')
@@ -139,6 +177,19 @@ class InstallerPayload(unittest.TestCase):
         data = deployment_manifest(self.root, members)
         paths = [row[0].rstrip(b'\0') for row in self.records(data, b'SZDEP001', '<15x256s105x')]
         self.assertIn(os.fsencode(MAX_PATH), paths)
+        for library, target, reason in LIBRARY_CASES:
+            with self.subTest(library=library, target=target):
+                link = tarfile.TarInfo(library)
+                link.type = tarfile.SYMTYPE
+                link.linkname = target
+                changed = [m for m in members if m.name != library] + [link]
+                if reason is None:
+                    deployment_manifest(self.root, changed)
+                else:
+                    with self.assertRaisesRegex(ValueError, reason) as error:
+                        deployment_manifest(self.root, changed)
+                    self.assertIn(library, str(error.exception))
+                    self.assertIn('target ', str(error.exception))
         for remove, additions in invalid_manifests():
             with self.subTest(remove=remove, additions=additions):
                 changed = [m for m in members if m.name != remove]
