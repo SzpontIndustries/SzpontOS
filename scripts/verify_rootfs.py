@@ -99,6 +99,7 @@ REQUIRED_BINARIES = [
     "usr/bin/killall",
     "usr/bin/szpontinstall",
     "usr/bin/szpontinstall-gui",
+    "usr/bin/szpontinstall-preview",
     "usr/bin/sudo",
     "usr/bin/id",
     "usr/bin/whoami",
@@ -170,7 +171,7 @@ DESKTOP_ASSETS = [
     "usr/share/icons/Szpont/index.theme",
 ] + [
     f"usr/share/applications/{name}.desktop"
-    for name in ("szpontsettings", "szpontedit", "szpontcalc")
+    for name in ("szpontsettings", "szpontedit", "szpontcalc", "szpontinstall-preview")
 ] + [
     f"usr/share/icons/Szpont/{size}x{size}/apps/{name}.png"
     for size in (24, 32, 48, 64, 128)

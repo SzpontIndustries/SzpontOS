@@ -13,7 +13,13 @@ Podłącz pusty dysk o pojemności co najmniej 8706 MiB. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
-Na desktopowym ISO po uruchomieniu X11 wydaj jako root polecenie
+Na desktopowym ISO otwórz **SzpontOS Installation Preview** z menu aplikacji
+lub uruchom `/usr/bin/szpontinstall-preview`. Wybierz cały dysk i profil,
+następnie **Check profile**, aby sprawdzić pliki systemu i zobaczyć plan GPT.
+Lista istniejących partycji służy tylko do odczytu. **Refresh (F5)** usuwa
+wybór dysku i wynik sprawdzenia. Esc zamyka podgląd bez zapisu na dyskach.
+
+Aby wykonać instalację, po uruchomieniu X11 wydaj jako root polecenie
 `/usr/bin/szpontinstall-gui`. Strzałkami góra/dół wybierz cały dysk, klawiszem
 Tab zmień profil (domyślnie desktop), a Enterem uruchom sprawdzenie bez zapisu.
 Esc anuluje wybór. Aby rozpocząć instalację, wpisz dokładnie wyświetloną

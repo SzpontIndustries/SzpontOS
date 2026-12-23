@@ -4,7 +4,7 @@
 #include <string.h>
 #include <time.h>
 #include "install_interactive.h"
-#include "install_inventory.h"
+#include "install_preview.h"
 
 const char *install_stage_name(install_stage_t stage) {
     switch (stage) {
@@ -84,33 +84,16 @@ static void show_failure(const char *path, const install_result_t *r, const char
             : "Disk writes started; disk may have been partially modified.");
 }
 
-static const char *iec(uint64_t sectors, char out[32]) {
-    static const char *units[] = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
-    uint64_t bytes = sectors * 512, scale = 1;
-    unsigned unit = 0;
-    if (!sectors) return "unknown";
-    while (unit + 1 < sizeof(units) / sizeof(units[0]) && bytes / scale >= 1024) {
-        scale *= 1024;
-        unit++;
-    }
-    uint64_t tenths = (bytes % scale * 10 + scale / 2) / scale;
-    uint64_t whole = bytes / scale + tenths / 10;
-    if (tenths % 10) snprintf(out, 32, "%lu.%lu %s", (unsigned long)whole,
-                              (unsigned long)(tenths % 10), units[unit]);
-    else snprintf(out, 32, "%lu %s", (unsigned long)whole, units[unit]);
-    return out;
-}
-
 static void show_disk(unsigned number, const device_t *disk, const device_t *all, int count) {
     char size[32];
     printf("%u) /dev/%s  model=%s  capacity=%s  partition_table=%s\n", number,
-           disk->name, disk->model[0] ? disk->model : "unknown", iec(disk->size, size), disk->table);
+           disk->name, disk->model[0] ? disk->model : "unknown", install_capacity(disk->size, size), disk->table);
     bool partition = false;
     for (int i = 0; i < count; i++) {
         if (all[i].disk != disk) continue;
         char part_size[32];
         printf("   - /dev/%s  %s  start=%" PRIu64 " sectors  PARTUUID=%s\n",
-               all[i].name, iec(all[i].size, part_size), all[i].start,
+               all[i].name, install_capacity(all[i].size, part_size), all[i].start,
                all[i].partuuid[0] ? all[i].partuuid : "unknown");
         partition = true;
     }
@@ -145,8 +128,10 @@ static int choose_number(const char *prompt, unsigned max, unsigned *value) {
 
 int install_interactive(const install_profile_t *preset, void (*warning)(const char *path),
                         const char *(*diagnostic)(const install_result_t *, install_mode_t)) {
-    device_t *devices;
-    int count = install_enumerate(&devices, warning), disks = 0;
+    install_view_t inventory = {0};
+    install_refresh(&inventory, warning);
+    device_t *devices = inventory.devices;
+    int count = inventory.count, disks = 0;
     if (count < 0) {
         fprintf(stderr, "szpontinstall: cannot enumerate %s\n", BLOCK_ROOT);
         return 1;
@@ -159,14 +144,12 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     unsigned selected;
     int input = choose_number("Disk number (q to cancel): ", (unsigned)disks, &selected);
     if (input <= 0) { puts(input == 0 ? "Installation cancelled (EOF)." : "Installation cancelled."); free(devices); return 1; }
-    const device_t *target = NULL;
-    unsigned number = 0;
-    for (int i = 0; i < count; i++) if (!devices[i].is_partition && ++number == selected) target = &devices[i];
+    const device_t *target = install_disk_at(&inventory, selected - 1);
     char path[40];
     snprintf(path, sizeof(path), "/dev/%s", target->name);
-    bool desktop = install_desktop_available();
-    puts("\nAvailable profiles:\n1) CLI");
-    if (desktop) puts("2) Desktop (Xorg and SzpontDesktop)");
+    bool desktop = inventory.desktop;
+    printf("\nAvailable profiles:\n1) %s\n", install_profile_label(PROFILE_CLI));
+    if (desktop) printf("2) %s\n", install_profile_label(PROFILE_DESKTOP));
     if (!preset && choose_number("Profile number (q to cancel): ", desktop ? 2 : 1, &selected) <= 0) {
         puts("Installation cancelled.");
         free(devices);
@@ -184,10 +167,8 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
         free(devices);
         return 1;
     }
-    printf("Plan: GPT, 512 MiB FAT32 ESP, 8192 MiB Ext2 root (/).\n");
-    printf("GPT ranges: ESP [%lu,%lu), Ext2 [%lu,%lu) LBA\n",
-           (unsigned long)check.plan.esp_start, (unsigned long)check.plan.root_start,
-           (unsigned long)check.plan.root_start, (unsigned long)check.plan.root_end);
+    preview_result_t preview = install_preview_result(&check);
+    printf("Plan: %s\n%s\n", preview.layout, preview.ranges);
     printf("Type the full path %s to confirm, or q to cancel: ", path);
     fflush(stdout);
     char confirmation[256];

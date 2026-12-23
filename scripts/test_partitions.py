@@ -389,6 +389,15 @@ def deployment_host(folder, binary):
             require(result.returncode == 0 and 'Installation ready' in result.stdout, result)
 
     check_preflight()
+    subprocess.run([binary, 'preview-tests'], cwd=work, check=True, timeout=5)
+    for attr, value, expected in (('size', '2048', 'insufficient capacity'),
+                                  ('partition_table', 'stale', 'Incomplete inventory')):
+        previous = (disk / attr).read_text()
+        (disk / attr).write_text(value + '\n')
+        result = subprocess.run([binary, 'preview-check'], cwd=work, check=True, timeout=5,
+                                text=True, capture_output=True)
+        require(expected in result.stdout, result)
+        (disk / attr).write_text(previous)
     unavailable = subprocess.run([binary, *preflight, '--profile', 'desktop'], cwd=work, text=True,
                                  capture_output=True, timeout=5)
     require(unavailable.returncode == 1 and 'missing or invalid desktop executable' in unavailable.stderr, unavailable)
@@ -861,7 +870,7 @@ def compile_installer_host(folder):
     binary = folder / 'deploy-host/deploy-regression'
     binary.parent.mkdir(exist_ok=True)
     sources = [root / f'userland/szpontinstall/install_{name}.c'
-               for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'interactive')]
+               for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'interactive', 'preview')]
     subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', root / 'scripts/tests/deploy_regression.c', *cli, *sources,
                          '-o', binary], check=True)
     return binary
@@ -905,7 +914,7 @@ def compile_host(folder):
     subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
                    root / 'userland/szpontinstall/install_gpt.c', root / 'userland/szpontinstall/install_gpt_io.c',
                    fat, ext, *cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/szpontinstall/install_boot.c',
-                   interactive,
+                   interactive, root / 'userland/szpontinstall/install_preview.c',
                    io, "-pthread", "-o", str(binary)], check=True)
     for sector in (512, 4096):
         install_host(folder / 'deploy-host', binary, sector)
@@ -1526,7 +1535,7 @@ def installer_host(folder, parser, iso):
                    source.with_name('install_gpt_io.c'), source.with_name('install_io.c'),
                    source.with_name('install_fat32.c'), source.with_name('install_ext2.c'),
                    source.with_name('install_deploy.c'), source.with_name('install_boot.c'),
-                   source.with_name('install_interactive.c'), '-o', binary], check=True)
+                   source.with_name('install_interactive.c'), source.with_name('install_preview.c'), '-o', binary], check=True)
     root = folder / 'block'
 
     def run(*args, status=0):

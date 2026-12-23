@@ -214,6 +214,7 @@ static int mock_sync(int fd) {
 #undef umount
 #undef fsync
 #undef mkdir
+#include "userland/szpontinstall/install_preview.h"
 
 int installer_main(int argc, char **argv);
 static uid_t effective_uid;
@@ -853,6 +854,37 @@ static int verify_all(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "preview-check")) {
+        install_view_t view = {0};
+        install_refresh(&view, NULL);
+        view.selected = install_disk_at(&view, 0);
+        preview_result_t result = install_preview(&view, PROFILE_CLI);
+        assert(!target_opens && !mounts && !syncs);
+        puts(result.status);
+        free(view.devices);
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "preview-tests")) {
+        install_view_t view = {0};
+        install_refresh(&view, NULL);
+        view.selected = install_disk_at(&view, 0);
+        assert(view.selected && !strcmp(view.selected->name, "sda") && !view.desktop);
+        assert(strstr(install_preview(&view, PROFILE_DESKTOP).status, "unavailable"));
+        preview_result_t result = install_preview(&view, PROFILE_CLI);
+        assert(strstr(result.status, "passed") && strstr(result.layout, "512 MiB FAT32 ESP"));
+        assert(strstr(result.layout, "8192 MiB Ext2") && strstr(result.ranges, "[2048,1050624)"));
+        view.devices[0].size--;
+        assert(install_preview(&view, PROFILE_CLI).stale);
+        install_refresh(&view, NULL);
+        assert(!view.selected && !install_disk_at(&view, 1));
+        view.devices[0].is_partition = true;
+        assert(!install_disk_at(&view, 0));
+        view.selected = view.devices;
+        assert(strstr(install_preview(&view, PROFILE_CLI).status, "whole disk"));
+        free(view.devices);
+        assert(!target_opens && !mounts && !syncs);
+        return 0;
+    }
     const char *conflict = getenv("TEST_ROOT_CONFLICT");
     const char *expected_path = getenv("TEST_INVENTORY_PATH");
     if (conflict || (expected_path && argc == 4 && strcmp(argv[1], "--preflight"))) {

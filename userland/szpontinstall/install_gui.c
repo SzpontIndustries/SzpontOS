@@ -10,6 +10,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include "install_interactive.h"
+#include "install_preview.h"
 
 #define LOG_PATH "/var/log/szpontinstall-gui.log"
 
@@ -84,11 +85,12 @@ static void worker(int fd, bool write_disk) {
     install_result_t r = install_run_checked(&request, progress, &w, inventory, count);
     u.stage = r.stage;
     u.success = !r.error && (!write_disk || r.state == DISK_INSTALL_VERIFIED);
-    if (u.success) {
-        if (write_disk) strcpy(u.message, "Installation verified");
-        else snprintf(u.message, sizeof(u.message), "Preflight passed: GPT / %lu MiB FAT32 ESP / %lu MiB Ext2 root",
-                      (unsigned long)((r.plan.root_start - r.plan.esp_start) * r.plan.sector / 1048576),
-                      (unsigned long)((r.plan.root_end - r.plan.root_start) * r.plan.sector / 1048576));
+    if (!write_disk) {
+        preview_result_t preview = install_preview_result(&r);
+        if (u.success) snprintf(u.message, sizeof(u.message), "Preflight passed: %.108s", preview.layout);
+        else snprintf(u.message, sizeof(u.message), "Preflight failed: %.108s", preview.status);
+    } else if (u.success) {
+        strcpy(u.message, "Installation verified");
     } else {
         const char *reason = r.error == INSTALL_CHANGED ? "inventory changed; select again" :
             r.error == INSTALL_EXISTING_NODES ? "fresh disk required" :
@@ -171,7 +173,8 @@ static void draw(void) {
         device_t *d = &inventory[selected];
         snprintf(line, sizeof(line), "%s   %lu MiB   %s   %s", path, (unsigned long)(d->size / 2048), d->model, d->table);
         text(68, line);
-        text(92, profile == PROFILE_DESKTOP ? "Profile: Desktop (Xorg and SzpontDesktop)" : "Profile: CLI");
+        snprintf(line, sizeof(line), "Profile: %s", install_profile_label(profile));
+        text(92, line);
     }
     if (page == SELECT) {
         text(140, "Up / Down: select whole disk     Tab: change profile");

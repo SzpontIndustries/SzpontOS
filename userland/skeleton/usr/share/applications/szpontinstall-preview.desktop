@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SzpontOS Installation Preview
+Comment=Check disks and installation profiles without writing to disk
+Exec=/usr/bin/szpontinstall-preview
+Icon=szpont
+Categories=System;
+Terminal=false
