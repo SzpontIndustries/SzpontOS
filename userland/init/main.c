@@ -31,6 +31,7 @@
 #include <dirent.h>
 #include "../install_identity.h"
 #include "../install_library.h"
+#include "boot_options.h"
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 
@@ -154,54 +155,72 @@ static struct root_device find_root_device(const char *partuuid) {
     return result;
 }
 
+/* Procfs appends LF only if it fits. Read through EOF even at the kernel
+ * limit, reserving space for the optional LF and one overflow byte. */
+static bool read_boot_cmdline(char line[BOOT_CMDLINE_LIMIT + 2]) {
+    int fd = open("/proc/cmdline", O_RDONLY);
+    if (fd < 0) return false;
+    size_t used = 0;
+    while (used < BOOT_CMDLINE_LIMIT + 2) {
+        ssize_t n = read(fd, line + used, BOOT_CMDLINE_LIMIT + 2 - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) { close(fd); return false; }
+        if (!n) break;
+        used += n;
+    }
+    close(fd);
+    if (used && line[used - 1] == '\n') --used;
+    if (used > BOOT_CMDLINE_LIMIT || memchr(line, 0, used)) return false;
+    line[used] = 0;
+    return true;
+}
+
 /* The same PID 1 runs from initramfs and then execs the installed init. All
  * probing happens before services or sessions can retain the old namespace. */
 static void boot_system_root(void) {
-    FILE *file = fopen("/proc/cmdline", "r");
-    char line[4096], source[128] = "", type[16] = "ext2";
-    bool readonly = false, require_commit = false;
-    if (!file) return;
-    if (!fgets(line, sizeof(line), file)) { fclose(file); return; }
-    fclose(file);
-    for (char *p = strtok(line, " \t\r\n"); p; p = strtok(NULL, " \t\r\n")) {
-        if (!strncmp(p, "root=", 5)) snprintf(source, sizeof(source), "%s", p + 5);
-        else if (!strncmp(p, "rootfstype=", 11)) snprintf(type, sizeof(type), "%s", p + 11);
-        else if (!strcmp(p, "ro")) readonly = true;
-        else if (!strcmp(p, "rw")) readonly = false;
-        else if (!strcmp(p, INSTALL_COMMIT_OPTION)) require_commit = true;
-        else if (!strcmp(p, "rescue")) return;
-    }
-    struct statfs fs;
-    if (!source[0] || (statfs("/", &fs) == 0 && fs.f_type == 0xef53)) return;
-    if (strncmp(source, "PARTUUID=", 9) || strcmp(type, "ext2")) {
-        fprintf(stderr, "[BOOT] Unsupported root selection; using rescue\n");
+    char line[BOOT_CMDLINE_LIMIT + 2];
+    struct boot_options options;
+    if (!read_boot_cmdline(line)) {
+        fprintf(stderr, "[BOOT] Cannot read complete /proc/cmdline; using rescue\n");
         return;
     }
-    struct root_device root = find_root_device(source + 9);
+    switch (parse_boot_options(line, &options)) {
+    case BOOT_LIVE:
+    case BOOT_RESCUE:
+        return;
+    case BOOT_INVALID:
+        fprintf(stderr, "[BOOT] Invalid root boot options; using rescue\n");
+        return;
+    case BOOT_ROOT:
+        break;
+    }
+    struct statfs fs;
+    if (statfs("/", &fs) == 0 && fs.f_type == 0xef53) return;
+    struct root_device root = find_root_device(options.partuuid);
     switch (root.status) {
     case ROOT_MISSING:
-        fprintf(stderr, "[BOOT] Root device for %s not found; using rescue\n", source);
+        fprintf(stderr, "[BOOT] Root device for PARTUUID=%s not found; using rescue\n", options.partuuid);
         return;
     case ROOT_AMBIGUOUS:
         fprintf(stderr, "[BOOT] Ambiguous root PARTUUID; using rescue\n");
         return;
     case ROOT_SCAN_ERROR:
-        fprintf(stderr, "[BOOT] Cannot enumerate /sys/class/block for %s (%s); using rescue\n",
-                source, strerror(root.error));
+        fprintf(stderr, "[BOOT] Cannot enumerate /sys/class/block for PARTUUID=%s (%s); using rescue\n",
+                options.partuuid, strerror(root.error));
         return;
     case ROOT_FOUND:
         break;
     }
     const char *device = root.path;
-    if (mount(device, "/newroot", "ext2", readonly ? MS_RDONLY : 0, NULL)) {
+    if (mount(device, "/newroot", "ext2", options.readonly ? MS_RDONLY : 0, NULL)) {
         int error = errno;
-        fprintf(stderr, "[BOOT] Cannot mount %s on /newroot for %s (%s); using rescue\n",
-                device, source, strerror(error));
+        fprintf(stderr, "[BOOT] Cannot mount %s on /newroot for PARTUUID=%s (%s); using rescue\n",
+                device, options.partuuid, strerror(error));
         return;
     }
-    const char *rejected = require_commit ? invalid_install_path(source + 9) : NULL;
+    const char *rejected = options.require_commit ? invalid_install_path(options.partuuid) : NULL;
     if (rejected) {
-        fprintf(stderr, "[BOOT] Missing or invalid %s for %s; using rescue\n", rejected, source);
+        fprintf(stderr, "[BOOT] Missing or invalid %s for PARTUUID=%s; using rescue\n", rejected, options.partuuid);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }

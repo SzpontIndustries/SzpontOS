@@ -444,7 +444,7 @@ def compile_host(folder):
     host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
         '-idirafter', root / 'kernel/include', '-I', root]
-    for fs in ('devfs', 'sysfs', 'runtime_partitions'):
+    for fs in ('devfs', 'sysfs', 'runtime_partitions', 'boot_options'):
         regression = folder / f'{fs}-regression'
         subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', '-pthread', '-o', regression], check=True)
         subprocess.run([regression], check=True, timeout=15)

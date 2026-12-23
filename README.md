@@ -208,6 +208,18 @@ sprawdza rozruch AHCI na 1 i 4 CPU, trwałość danych i tryb ratunkowy z ESP po
 Parametry `make system-image` dla pulpitu opisują [etapy D2–D3](docs/modernizacja-jadra.md#d2-obraz-instalacji-uefi);
 pełny pulpit z dysku wymaga jeszcze osobnej weryfikacji.
 
+PID 1 odczytuje całe `/proc/cmdline` (do 4095 bajtów parametrów jądra, bez LF dodawanego przez procfs).
+Pusta linia lub brak `root=` oznacza tryb live. Osobny parametr `rescue` ma pierwszeństwo
+nawet przed błędnymi opcjami root, niezależnie od kolejności. Oba tryby pomijają skan urządzeń.
+Pozostałe parametry jądra niezwiązane z wyborem root są ignorowane.
+
+Rozruch z dysku wymaga jednego `root=PARTUUID=<id>`. Domyślnie obowiązują `rootfstype=ext2`
+i `rw`; `ro` wybiera montowanie tylko do odczytu. Bez znacznika można podać UUID GPT
+bez rozróżniania wielkości liter lub identyfikator MBR (np. `abcd1234-01`, partycje `01`–`04`).
+`szpontinstall.require_commit` wymaga jawnego root z niezerowym UUID GPT zapisanym małymi literami.
+Błędny identyfikator, powtórzone `root=` lub `rootfstype=`, typ inny niż `ext2`, konflikt `ro`/`rw`
+lub brak wymaganego root powodują `[BOOT] Invalid root boot options; using rescue` przed skanem.
+
 PID 1 szuka partycji root w `/sys/class/block` najwyżej 20 razy, z przerwą 100 ms
 tylko między próbami. Pomija brak atrybutu `partuuid` na całych dyskach. Dopiero po
 zakończeniu skanu z jednym dopasowaniem próbuje raz zamontować Ext2. Przyczynę
