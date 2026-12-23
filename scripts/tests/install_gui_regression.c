@@ -75,7 +75,8 @@ static pid_t controlled_fork(void) {
 
 static int calls[2];
 static int resume[2] = {-1, -1};
-static enum { PASS, FAIL, LOST } preflight;
+typedef enum { PASS, REFUSED, CHANGED, LOST } preflight_t;
+static preflight_t preflight;
 static install_state_t state;
 static install_error_t error;
 static install_profile_t profile;
@@ -89,8 +90,9 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     if (request->mode == INSTALL_PREFLIGHT) {
         assert(!request->confirm_erase);
         if (preflight == LOST) _exit(9);
-        return (install_result_t){.stage = STAGE_PREFLIGHT,
-                                  .error = preflight == FAIL ? INSTALL_CHANGED : INSTALL_OK};
+        return (install_result_t){.stage = STAGE_PREFLIGHT, .state = DISK_UNCHANGED,
+                                  .error = preflight == CHANGED ? INSTALL_CHANGED :
+                                           preflight == REFUSED ? INSTALL_EXISTING_NODES : INSTALL_OK};
     }
     assert(request->mode == INSTALL_UEFI && !strcmp(request->confirm_erase, request->disk));
     install_result_t result = {.stage = STAGE_COPY, .state = DISK_INCOMPLETE};
@@ -180,14 +182,29 @@ static install_gui_controller_t *begin(install_profile_t selected) {
     device_t disks[] = {{.name = "sda", .size = 123}, {.name = "sda1", .is_partition = true, .disk = disks}};
     install_view_t view = {.devices = disks, .selected = disks, .count = 2, .desktop = true};
     install_gui_controller_t *c = install_gui_preflight(&view, profile, -1, NULL);
-    assert(c && !install_gui_install(c, "/dev/sda", NULL));
+    assert(c && install_gui_fd(c) == worker_pipe[0]);
+    assert(!install_gui_install(c, "/dev/sda", NULL));
     disks[0].size++;
     install_gui_update_t u;
     assert(install_gui_receive(c, &u) && u.final && u.success == (preflight == PASS));
-    assert(!u.safe_to_reselect);
-    if (preflight == FAIL) assert(u.preview.stale && strstr(u.message, "Preflight failed"));
-    if (preflight == LOST) assert(!strcmp(u.message, "Worker lost"));
-    assert(install_gui_fd(c) == -1);
+    assert(!u.safe_to_reselect && u.preview.stale == (preflight == CHANGED));
+    if (preflight == LOST) {
+        assert(!strcmp(u.message, "Worker lost"));
+        assert(!strcmp(u.outcome, "Disk unchanged. Cleanup unknown."));
+    } else {
+        assert(u.stage == STAGE_PREFLIGHT);
+        assert(!strcmp(u.outcome, "Disk unchanged. Cleanup: not needed."));
+        if (preflight == PASS) {
+            assert(!strcmp(u.preview.status, "Preflight passed. Disk unchanged."));
+        } else {
+            const char *reason = preflight == CHANGED ? "Inventory changed. Refresh and select again." :
+                "Existing partitions detected. Installation requires a fresh disk.";
+            assert(!strcmp(u.preview.status, reason));
+            assert(!strncmp(u.message, "Preflight failed: ", strlen("Preflight failed: ")));
+            assert(!strcmp(u.message + strlen("Preflight failed: "), reason));
+        }
+    }
+    assert(install_gui_fd(c) == -1 && !install_gui_receive(c, &u));
     check_closed();
     return c;
 }
@@ -237,10 +254,25 @@ static void run(install_profile_t selected, install_state_t final_state, install
         install_gui_update_t u;
         assert(install_gui_receive(c, &u) && !u.final && u.done == 7 && u.total == 7);
         assert(install_gui_receive(c, &u) && u.final && u.success == expected);
+        if (expected) assert(!strcmp(u.message, "Installation verified"));
         assert(!u.safe_to_reselect);
         assert(!install_gui_install(c, "/dev/sda", NULL));
     }
     finish(c, expected, "PI");
+}
+
+static void retry_preflight(install_profile_t selected, preflight_t failure) {
+    preflight = failure;
+    install_gui_controller_t *c = begin(selected);
+    int before = forks;
+    const char *message = "unset";
+    assert(!install_gui_install(c, "/dev/sda", &message) && !message);
+    assert(!install_gui_install(c, "/dev/sda", NULL));
+    assert(forks == before && install_gui_fd(c) == -1);
+    finish(c, false, "P");
+
+    preflight = PASS;
+    run(selected, DISK_INSTALL_VERIFIED, INSTALL_OK, false);
 }
 
 static void check_log(bool disconnected, bool success) {
@@ -380,11 +412,11 @@ int main(void) {
     reject("/dev/sdb", false);
     reject("/dev/sda ", false);
     reject("/dev/sda", true);
-    preflight = LOST;
-    reject("/dev/sda", false);
-    preflight = FAIL;
-    reject("/dev/sda", false);
-    preflight = PASS;
+    const preflight_t failures[] = {REFUSED, CHANGED, LOST};
+    for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
+        retry_preflight(PROFILE_CLI, failures[i]);
+        retry_preflight(PROFILE_DESKTOP, failures[i]);
+    }
     revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, NORMAL, true);
     revalidate(DISK_UNCHANGED, INSTALL_EXISTING_NODES, CLEANUP_NOT_NEEDED, NORMAL, true);
     revalidate(DISK_INCOMPLETE, INSTALL_CHANGED, CLEANUP_OK, NORMAL, false);
@@ -394,7 +426,6 @@ int main(void) {
     revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, FINAL_FLUSH, false);
     revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, CLOSE_ERROR, false);
     revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, PARENT_CLOSE_ERROR, false);
-    run(PROFILE_CLI, DISK_INSTALL_VERIFIED, INSTALL_OK, false);
     run(PROFILE_CLI, DISK_DEPLOYED, INSTALL_OK, false);
     run(PROFILE_DESKTOP, DISK_INSTALL_VERIFIED, INSTALL_CLEANUP, false);
     assert(!remove(INSTALL_GUI_LOG));
