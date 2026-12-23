@@ -299,6 +299,7 @@ def deployment_host(folder, root, cc, cli):
     preflight = ('--preflight', '--disk', '/dev/sda')
     for invalid in (('--inspect',), ('--inspect', *args[1:]), ('--inspect', *preflight),
                     ('--verify',), ('--verify', *args[1:]), ('--verify', '--inspect', *args[1:3]),
+                    ('--verify-esp',), ('--verify-esp', *args[1:]), ('--verify-esp', '--verify', *args[1:3]),
                     args[:3], args[:-1] + ('/dev/SDA',), (*args, '--deploy'), (*args, '--install'),
                     preflight[:1], (*preflight, *args[3:]), (*preflight, '--install')):
         result = subprocess.run([binary, *invalid], cwd=work, capture_output=True, timeout=5)
@@ -459,6 +460,63 @@ def deployment_host(folder, root, cc, cli):
     (work / 'offline').rename(live)
 
 
+def verify_esp_cli(work, image, guid, offsets):
+    block = work / 'block'
+    for name in ('esp', 'root'):
+        (work / name).rename(block / name)
+    (block / 'sda/partition_table').write_text('gpt\n')
+
+    def check(error=None, *, device='/dev/sda', opened=True, source=image):
+        env = dict(os.environ, TEST_ESP_IMAGE=str(source), TEST_INSPECT_ERROR='1')
+        if not opened:
+            env['TEST_NO_OPEN'] = '1'
+        before = sparse_digest(image)
+        result = subprocess.run([work / 'deploy-regression', '--verify-esp', '--disk', device],
+                                cwd=work, env=env, text=True, capture_output=True, timeout=10)
+        require(sparse_digest(image) == before, 'CLI verification changed disk')
+        require(not os.path.lexists(work / 'mountdir'), 'ESP verification created mountpoint')
+        require(result.returncode == int(bool(error)) and 'GPT written' not in result.stderr and
+                (error in result.stderr if error else
+                 f'all four boot files match the current ISO and root PARTUUID={guid}' in result.stdout), result)
+
+    check()
+    for name in ('sda', 'esp', 'root'):
+        (block / name / 'ro').write_text('1\n')
+    check()
+    check('select a whole disk', device='/dev/esp', opened=False)
+    for attr, value, reason in [('esp/start', '4096', 'no matching SzpontOS GPT layout'),
+                                ('esp/partuuid', str(guid), 'ambiguous root PARTUUID'),
+                                ('sda/partition_table', 'stale', 'stale partition table'),
+                                ('root/mounted', '1', 'mounted partition'),
+                                ('esp/ro', '0', 'inconsistent partition metadata'),
+                                ('sda/mounted', '1', 'disk or child partition is mounted')]:
+        path = block / attr
+        saved = path.read_bytes()
+        path.write_text(value + '\n')
+        check(reason, opened=False)
+        path.write_bytes(saved)
+    root_id = block / 'root/partuuid'
+    root_id.write_text(f'{uuid.UUID(int=2)}\n')
+    check('file content mismatch: boot/limine/limine.conf')
+    root_id.write_text(f'{guid}\n')
+    asset = work / 'live/szpontinstall/initramfs.tar'
+    asset.rename(work / 'saved-initramfs')
+    check('cannot verify boot resources from the current ISO', opened=False)
+    (work / 'saved-initramfs').rename(asset)
+    check('verification read failed', source='/dev/null')
+    check('cannot open disk for reading', source='missing-image')
+    with image.open('r+b', buffering=0) as disk:
+        for offset, reason in [(MIB + 36, 'FAT32 metadata mismatch'), *offsets]:
+            original = os.pread(disk.fileno(), 1, offset)
+            os.pwrite(disk.fileno(), bytes([original[0] ^ 1]), offset)
+            check(reason)
+            os.pwrite(disk.fileno(), original, offset)
+    for name in ('esp', 'root'):
+        (block / name).rename(work / name)
+    (block / 'sda/partition_table').write_text('unrecognized\n')
+    (block / 'sda/ro').write_text('0\n')
+
+
 def install_host(work, parser, sector):
     total = 8706 * MIB // sector
     block = work / 'block'
@@ -514,10 +572,16 @@ def install_host(work, parser, sector):
              '    module_path: boot():/boot/initramfs.tar\n')
     config = (f'timeout: 0\nserial: yes\n\n/SzpontOS\n{entry}    cmdline: root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit\n'
               f'\n/SzpontOS rescue\n{entry}    cmdline: rescue\n')
+    offsets = []
+    with image.open('rb') as disk:
+        disk.seek(MIB)
+        esp = disk.read(4 * MIB)  # Includes all four small fixture files.
     for path in ('EFI/BOOT/BOOTX64.EFI', 'boot/szpontos-kernel', 'boot/initramfs.tar', 'boot/limine/limine.conf'):
         expected = config.encode() if path.endswith('.conf') else (work / 'live/szpontinstall' / Path(path).name).read_bytes()
         actual = subprocess.check_output(['mcopy', '-i', f'{image}@@{MIB}', '::/' + path, '-'])
         require(actual == expected, f'installed ESP mismatch: {path}')
+        offsets.append((MIB + esp.index(actual), f'file content mismatch: {path}'))
+    verify_esp_cli(work, image, guid, offsets)
     for name in ('esp', 'root'):
         shutil.rmtree(work / name)
     image.unlink()

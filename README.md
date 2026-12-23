@@ -397,6 +397,16 @@ Przy brakującym lub wadliwym `fstab` polecenie zwraca `1` i wyjaśnia, że por�
 
 Kod `0` wymaga zgodnych metadanych, poprawnego znacznika i wszystkich wpisów manifestu. Brak znacznika oznacza instalację niezatwierdzoną (kod `1`), nawet gdy pliki są zgodne. Polecenie nie ustala przyczyny ani nie tworzy znacznika. Przy niezgodności wskazuje ścieżkę i zwraca `1`; różnica może wynikać z lokalnych zmian lub innej wersji ISO i sama nie dowodzi awarii dysku. Odmowa lub błąd również daje `1`, błędne argumenty `2`.
 
+Partycję rozruchową sprawdzisz osobno z bieżącego ISO:
+
+```sh
+szpontinstall --verify-esp --disk /dev/sda
+```
+
+Wskaż cały niezamontowany dysk, także tylko do odczytu. Polecenie wymaga zgodnego układu GPT opublikowanego w SysFS i jednoznacznego PARTUUID drugiej partycji. Otwiera dysk tylko do odczytu, bez rezerwacji, tworzenia `/install` ani montowania Ext2. Sprawdza metadane FAT32 oczekiwane przez instalator i porównuje `EFI/BOOT/BOOTX64.EFI`, `boot/szpontos-kernel` oraz `boot/initramfs.tar` z ISO. Wzorzec `boot/limine/limine.conf` odtwarza z rzeczywistym PARTUUID root.
+
+Kod `0` potwierdza zgodność czterech plików i metadanych ESP. Nie sprawdza zawartości Ext2 (do tego służy `--verify`) ani rzeczywistego rozruchu UEFI, który trzeba przetestować bez ISO. Kod `1` oznacza odmowę, błąd źródła ISO lub odczytu, niezgodność metadanych FAT32 albo zawartości pliku (ze ścieżką). Brak `--disk`, inny tryb w tym samym poleceniu lub `--confirm-erase` daje kod `2`.
+
 **Tryby zapisu zastępują tablicę partycji i mogą spowodować utratę danych.** Sprawdź model, rozmiar i plan przez `--list` i `--dry-run`. Wybierz **jedno** z poniższych poleceń. Zastąp oba wystąpienia `/dev/sdX` dokładnie tą samą ścieżką całego dysku.
 
 Aby sprawdzić gotowość do instalacji UEFI, uruchom z ISO jako root na pustym dysku bez wykrytych partycji (co najmniej 8706 MiB):

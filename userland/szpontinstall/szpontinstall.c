@@ -218,6 +218,15 @@ static const char *publication_error(install_publication_t publication) {
 }
 
 static const char *diagnostic(const install_result_t *r, install_mode_t mode) {
+    if (mode == INSTALL_VERIFY_ESP) {
+        if (r->error == INSTALL_BOOT_SOURCE ||
+            (r->error == INSTALL_ESP_ERROR && r->cause.esp == ESP_SOURCE_READ))
+            return "ESP: cannot verify boot resources from the current ISO";
+        if (r->error == INSTALL_OPEN) return "ESP: cannot open disk for reading";
+        if (r->error == INSTALL_CLOSE) return "ESP: close failed after reading disk";
+        if (r->error == INSTALL_ESP_ERROR && r->cause.esp == ESP_MISMATCH)
+            return r->esp_mismatch ? "ESP: file content mismatch" : "ESP: FAT32 metadata mismatch";
+    }
     switch (r->error) {
     case INSTALL_OK: return NULL;
     case INSTALL_ENUMERATION: return r->stage == STAGE_PLAN ? "cannot enumerate " BLOCK_ROOT
@@ -335,12 +344,18 @@ static int run(install_request_t request, const char *option) {
             fprintf(stderr, "szpontinstall: Preflight refused for %s: %s; no disk changes made\n", disk, error);
             return 1;
         }
-        fprintf(stderr, "szpontinstall: %s: %s\n", disk, error);
+        fprintf(stderr, "szpontinstall: %s: %s%s%s\n", disk, error,
+                r.esp_mismatch ? ": " : "", r.esp_mismatch ? r.esp_mismatch : "");
         if (mode == INSTALL_UEFI || (mode == INSTALL_DEPLOY && r.state == DISK_UNCHANGED))
             fprintf(stderr, "szpontinstall: %s\n", r.state != DISK_UNCHANGED
                     ? "installation incomplete; disk may have been modified"
                     : "installation aborted; disk was not modified");
         return 1;
+    }
+    if (mode == INSTALL_VERIFY_ESP) {
+        printf("%s: ESP: all four boot files match the current ISO and root PARTUUID=%s. "
+               "Bootability not verified.\n", disk, r.partuuid);
+        return 0;
     }
     if (mode == INSTALL_INSPECT) {
         print_inspection(&request, &r);
@@ -397,6 +412,7 @@ static void usage(FILE *stream) {
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --inspect --disk /dev/sdX\n"
                     "       szpontinstall --verify --disk /dev/sdX\n"
+                    "       szpontinstall --verify-esp --disk /dev/sdX\n"
                     "       szpontinstall --preflight --disk /dev/sdX\n"
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
@@ -405,6 +421,7 @@ static void usage(FILE *stream) {
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
                     "--verify: check installation metadata and required files against this ISO read-only.\n"
+                    "--verify-esp: check FAT32 and four boot files against this ISO and root PARTUUID read-only.\n"
                     "--preflight: check UEFI installation readiness without writing or reserving the disk.\n"
                     "--install (root): erase a fresh disk and verify UEFI boot files and the live system.\n"
                     "Both paths must match exactly. Destroys data.\n"
@@ -444,6 +461,8 @@ int main(int argc, char **argv) {
             mode = INSTALL_INSPECT;
         } else if (!strcmp(argv[i], "--verify") && !mode && !list) {
             mode = INSTALL_VERIFY;
+        } else if (!strcmp(argv[i], "--verify-esp") && !mode && !list) {
+            mode = INSTALL_VERIFY_ESP;
         } else if (!strcmp(argv[i], "--preflight") && !mode && !list) {
             mode = INSTALL_PREFLIGHT;
         } else if (!strcmp(argv[i], "--list") && !mode && !list) {
@@ -481,7 +500,7 @@ int main(int argc, char **argv) {
     if (mode && !disk) {
         fprintf(stderr, "szpontinstall: %s requires --disk /dev/sdX\n",
                 mode == INSTALL_PREFLIGHT ? "--preflight" : mode == INSTALL_INSPECT ? "--inspect" :
-                mode == INSTALL_VERIFY ? "--verify" : "--dry-run");
+                mode == INSTALL_VERIFY ? "--verify" : mode == INSTALL_VERIFY_ESP ? "--verify-esp" : "--dry-run");
         return 2;
     }
     if (mode) return run((install_request_t){mode, disk, confirm, inventory_warning}, option);

@@ -253,16 +253,24 @@ static int read_config(void *source, uint64_t offset, uint8_t *buf, size_t len) 
     return 0;
 }
 
-static bool make_config(limine_config_t *config, const install_root_t *root) {
+static bool make_config(limine_config_t *config, const char *partuuid) {
     static const char entry[] = "    protocol: limine\n    resolution: 1280x800x32\n"
                                 "    kernel_path: boot():/boot/szpontos-kernel\n"
                                 "    module_path: boot():/boot/initramfs.tar\n";
     int n = snprintf(config->text, sizeof(config->text),
                      "timeout: 0\nserial: yes\n\n/SzpontOS\n%s"
                      "    cmdline: root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION "\n"
-                     "\n/SzpontOS rescue\n%s    cmdline: rescue\n", entry, root->partuuid, entry);
+                     "\n/SzpontOS rescue\n%s    cmdline: rescue\n", entry, partuuid, entry);
     if (n <= 0 || (size_t)n >= sizeof(config->text)) return false;
     config->len = n;
+    return true;
+}
+
+static bool boot_files(const install_boot_t *boot, const char *partuuid,
+                       limine_config_t *config, esp_file_t *files) {
+    if (!make_config(config, partuuid)) return false;
+    memcpy(files, install_boot_files(boot), INSTALL_BOOT_FILES * sizeof(*files));
+    files[INSTALL_BOOT_FILES] = (esp_file_t){"boot/limine/limine.conf", config->len, read_config, config};
     return true;
 }
 
@@ -305,13 +313,10 @@ static install_error_t prepare_in_memory(install_result_t *r, prepared_t *prepar
         return INSTALL_METADATA;
     }
     if (boot) {
-        if (!make_config(&full->config, &prepared->root)) {
+        if (!boot_files(boot, prepared->root.partuuid, &full->config, full->files)) {
             r->detail = "ESP: cannot generate Limine configuration";
             return INSTALL_METADATA;
         }
-        memcpy(full->files, install_boot_files(boot), INSTALL_BOOT_FILES * sizeof(*full->files));
-        full->files[INSTALL_BOOT_FILES] =
-            (esp_file_t){"boot/limine/limine.conf", full->config.len, read_config, &full->config};
         r->cause.esp = install_esp_validate(full->esp, full->files, INSTALL_BOOT_FILES + 1);
         if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
     }
@@ -462,17 +467,19 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
 }
 
 static bool inspecting(install_mode_t mode) {
-    return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY;
+    return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP;
 }
 
-static install_error_t inspect_disk(run_t *run, const device_t *disk, const device_t *list,
-                                    int count, install_target_t *target, install_manifest_t **manifest) {
+static install_error_t inspect_layout(run_t *run, const device_t *disk, const device_t *list,
+                                      int count, bool mount_root) {
     install_result_t *r = &run->result;
     r->detail = check_disk(disk, true);
     if (r->detail) return INSTALL_UNSAFE;
     r->table = disk->table;
-    begin(run, STAGE_TARGET);
-    if (install_target_check()) return INSTALL_TARGET;
+    if (mount_root) {
+        begin(run, STAGE_TARGET);
+        if (install_target_check()) return INSTALL_TARGET;
+    }
     const device_t *root = NULL;
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
@@ -504,7 +511,35 @@ static install_error_t inspect_disk(run_t *run, const device_t *disk, const devi
         return INSTALL_ROOT;
     }
     r->detail = select_root(r, list, count, root);
-    if (r->detail) return INSTALL_ROOT;
+    return r->detail ? INSTALL_ROOT : INSTALL_OK;
+}
+
+static install_error_t verify_esp(run_t *run, const char *disk, install_boot_t **boot) {
+    install_result_t *r = &run->result;
+    if (r->inspection != INSPECT_UNKNOWN) {
+        r->detail = "no matching SzpontOS GPT layout";
+        return INSTALL_UNSAFE;
+    }
+    begin(run, STAGE_BOOT_SOURCE);
+    *boot = install_boot_load();
+    if (!*boot) return INSTALL_BOOT_SOURCE;
+    limine_config_t config;
+    esp_file_t files[INSTALL_BOOT_FILES + 1];
+    if (!boot_files(*boot, r->partuuid, &config, files)) {
+        r->detail = "ESP: cannot generate Limine configuration";
+        return INSTALL_METADATA;
+    }
+    begin(run, STAGE_VERIFY_ESP);
+    int fd = open(disk, O_RDONLY);
+    if (fd < 0) return INSTALL_OPEN;
+    r->cause.esp = install_esp_verify(fd, r->plan, files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
+    if (close(fd) < 0 && r->cause.esp == ESP_OK) return INSTALL_CLOSE;
+    return r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
+}
+
+static install_error_t inspect_root(run_t *run, install_target_t *target, install_manifest_t **manifest) {
+    install_result_t *r = &run->result;
+    if (r->inspection != INSPECT_UNKNOWN) return INSTALL_OK;
     if (manifest) {
         begin(run, STAGE_SOURCE);
         *manifest = install_manifest_load();
@@ -534,8 +569,10 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
             if (!strcmp(list[i].name, disk + 5)) d = &list[i];
         if (!d) return INSTALL_NOT_FOUND;
         if (inspecting(mode)) {
-            install_error_t error = inspect_disk(run, d, list, count, target,
-                                                 mode == INSTALL_VERIFY ? manifest : NULL);
+            install_error_t error = inspect_layout(run, d, list, count, mode != INSTALL_VERIFY_ESP);
+            if (error) return error;
+            if (mode == INSTALL_VERIFY_ESP) return verify_esp(run, disk, boot);
+            error = inspect_root(run, target, mode == INSTALL_VERIFY ? manifest : NULL);
             if (!error && mode == INSTALL_VERIFY &&
                 (r->inspection != INSPECT_COMMITTED || r->files != FILES_MATCH))
                 return INSTALL_VERIFICATION;

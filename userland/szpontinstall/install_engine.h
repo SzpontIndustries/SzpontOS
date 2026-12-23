@@ -8,7 +8,7 @@
 
 typedef enum {
     INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_VERIFY,
-    INSTALL_WRITE_GPT, INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI
+    INSTALL_VERIFY_ESP, INSTALL_WRITE_GPT, INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI
 } install_mode_t;
 
 typedef struct {
@@ -23,7 +23,7 @@ typedef enum {
     STAGE_MOUNTPOINT, STAGE_RESERVE, STAGE_REVALIDATE, STAGE_PREFLIGHT,
     STAGE_GPT, STAGE_FAT32, STAGE_EXT2, STAGE_ESP, STAGE_PUBLISH, STAGE_CLOSE,
     STAGE_RESOLVE, STAGE_COPY, STAGE_VERIFY, STAGE_COMMIT, STAGE_VERIFY_COMMIT,
-    STAGE_CLEANUP, STAGE_INSPECT
+    STAGE_CLEANUP, STAGE_INSPECT, STAGE_VERIFY_ESP
 } install_stage_t;
 
 typedef enum {
@@ -64,6 +64,7 @@ typedef struct {
     install_error_t error;
     install_publication_t publication;
     const char *detail; /* optional static diagnostic */
+    const char *esp_mismatch; /* static file path, NULL for metadata mismatch */
     union {
         gpt_io_result_t gpt;
         fat32_result_t fat32;

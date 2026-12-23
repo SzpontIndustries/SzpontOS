@@ -1,5 +1,6 @@
 #define _DEFAULT_SOURCE 1
 #include <assert.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <string.h>
@@ -15,6 +16,7 @@ static ino_t unreadable;
 static unsigned mounts, unmounts, syncs, payload_reads;
 static ino_t partition, marker_inode, fstab_inode;
 static int inspecting;
+static const char *esp_image;
 
 static ssize_t test_read(int fd, void *data, size_t size) {
     if (interrupt_read) {
@@ -98,6 +100,7 @@ static int mock_lstat(const char *path, struct stat *st) {
 }
 
 static int mock_mkdir(const char *path, mode_t mode) {
+    assert(!esp_image);
     if (!strcmp(path, TARGET)) {
         assert(mode == 0700);
         if (getenv("TEST_MKDIR_RACE")) assert(!mkdir(path, 0755));
@@ -208,10 +211,14 @@ int test_ioctl(int fd, unsigned long request, ...) {
     abort();
 }
 
-/* Stop at the first target open. No writable descriptor can reach disk I/O. */
+/* Only ESP verification may reach the image, and only read-only. */
 int test_open(const char *path, int flags, ...) {
     if (!strcmp(path, "/dev/sda")) {
         ++target_opens;
+        if (esp_image) {
+            assert(flags == O_RDONLY);
+            return open(esp_image, flags);
+        }
         errno = EACCES;
         return -1;
     }
@@ -693,7 +700,26 @@ static void inspection_tests(void) {
     assert(!rename(TARGET, "inspected"));
 }
 
+static unsigned open_descriptors(void) {
+    DIR *dir = opendir("/proc/self/fd");
+    assert(dir);
+    unsigned count = 0;
+    while (readdir(dir)) count++;
+    assert(!closedir(dir));
+    return count;
+}
+
 int main(int argc, char **argv) {
+    esp_image = getenv("TEST_ESP_IMAGE");
+    if (esp_image) {
+        effective_uid = 1000;
+        unsigned before = open_descriptors();
+        int rc = installer_main(argc, argv);
+        assert(open_descriptors() == before);
+        assert(target_opens == (getenv("TEST_NO_OPEN") ? 0 : 1));
+        assert(!mounts && !unmounts && !syncs);
+        return rc;
+    }
     if (argc == 2 && !strcmp(argv[1], "verify-tests")) {
         verification_tests();
         return 0;
