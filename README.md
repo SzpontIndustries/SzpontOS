@@ -208,6 +208,17 @@ sprawdza rozruch AHCI na 1 i 4 CPU, trwałość danych i tryb ratunkowy z ESP po
 Parametry `make system-image` dla pulpitu opisują [etapy D2–D3](docs/modernizacja-jadra.md#d2-obraz-instalacji-uefi);
 pełny pulpit z dysku wymaga jeszcze osobnej weryfikacji.
 
+Przed przeniesieniem montowań i `pivot_root` PID 1 wymaga na partycji Ext2 rzeczywistego
+katalogu `/bin` oraz niepustego, zwykłego pliku `/bin/init` z co najmniej jednym bitem
+wykonywania i dostępem `X_OK`. Dowiązanie symboliczne w którymkolwiek z tych dwóch miejsc
+powoduje odmowę nawet wtedy, gdy prowadzi do poprawnego celu. Biblioteki `libc.so` i `libm.so`
+mogą być dowiązaniami; `make check-uefi` sprawdza start z bezwzględnym dowiązaniem `libm.so`.
+
+Dla obu dowiązań w ścieżce programu, pustego `init` i pliku bez bitów wykonywania test
+wymaga komunikatu `[BOOT] Missing or invalid executable /bin/init; using rescue` bez
+`Starting /bin/init from`. PID 1 odmontowuje odrzuconą partycję, a powłoka rescue działa
+z `/` na ramfs, bez zamontowanego Ext2.
+
 ---
 
 ### Dostęp Sieciowy z Komputera-Hosta (Port Forwarding)

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -37,7 +38,8 @@ def verify_contents(image, folder, rootfs, kernel, limine):
                 text = run("debugfs", "-R", f"cat /{name}", files[1], stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
                 require(text == b"UEFI-system-image\n", f"bytes {name}")
     require(inode(files[1], "/etc/image-test.txt")[0] == inode(files[1], "/etc/image-test-hardlink")[0], "hardlink inode")
-    for name, target in (("etc/image-test-symlink", "image-test.txt"), ("etc/image-test-absolute", "/etc/image-test.txt")):
+    for name, target in (("etc/image-test-symlink", "image-test.txt"), ("etc/image-test-absolute", "/etc/image-test.txt"),
+                         ("lib/libm.so", "/lib/real-libm.so")):
         require(f'Fast link dest: "{target}"' in inode(files[1], "/" + name)[5], "symlink target")
     require(inode(files[2], "/szpont")[3:5] == (1000, 1000), "home ownership")
     fstab = run("debugfs", "-R", "cat /etc/fstab", files[1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
@@ -74,8 +76,39 @@ def replace_boot_directory(root, path, target):
     check_ext2(root)
 
 
+INIT_CASES = ("init-symlink", "bin-symlink", "empty-init", "nonexec-init")
+
+
+def invalidate_init(root, case):
+    original = inode(root, "/bin/init")
+    executable = "/bin/init"
+    if case in ("init-symlink", "bin-symlink"):
+        path, saved = ("/bin/init", "/bin/real-init") if case == "init-symlink" else ("/bin", "/real-bin")
+        target = Path(saved).name
+        # Rename within the same parent without changing the inode's link count.
+        commands = (f"ln {path} {saved}", f"unlink {path}", f"symlink {path} {target}")
+        executable = saved if case == "init-symlink" else saved + "/init"
+    elif case == "empty-init":
+        commands = ("rm /bin/init", "write /dev/null /bin/init", "set_inode_field /bin/init mode 0100755")
+    else:
+        commands = ("set_inode_field /bin/init mode 0100644",)
+    for command in commands:
+        run("debugfs", "-w", "-R", command, root, timeout=30)
+    actual = inode(root, executable)
+    size = re.search(r"\bSize:\s+(\d+)", actual[5])
+    require(actual[1] == "regular" and size and (int(size[1]) == 0) == (case == "empty-init"), case)
+    require(bool(actual[2] & 0o111) == (case != "nonexec-init"), case)
+    if case in ("init-symlink", "bin-symlink"):
+        link = inode(root, path)
+        require(link[1] == "symlink" and f'Fast link dest: "{target}"' in link[5], case)
+        require(actual[0] == original[0], f"lost original init in {case}")
+        if case == "bin-symlink":
+            require(inode(root, saved)[1] == "directory", saved)
+    check_ext2(root)
+
+
 def rescue_checks(build, image, folder, parts, code, template):
-    for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error", *DIRECTORY_CASES):
+    for case in ("missing", "dirty", "bad-init", "bad-library", "segment-error", *DIRECTORY_CASES, *INIT_CASES):
         candidate = folder / f"{case}.img"
         shutil.copyfile(image, candidate)
         root = folder / f"{case}-root.img"
@@ -90,6 +123,8 @@ def rescue_checks(build, image, folder, parts, code, template):
                     file.write(b"\0\0")
             elif case in DIRECTORY_CASES:
                 replace_boot_directory(root, *DIRECTORY_CASES[case])
+            elif case in INIT_CASES:
+                invalidate_init(root, case)
             elif case == "segment-error":
                 blocks = run("debugfs", "-R", "blocks /bin/init", root, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
                 block = int(blocks.split()[1])
@@ -119,9 +154,11 @@ def rescue_checks(build, image, folder, parts, code, template):
                 require("Short read or I/O error loading PT_LOAD" in guest.boot, "ELF segment read error was ignored")
             mounts = guest.command("mount")
             require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
-            if case in DIRECTORY_CASES:
-                require("[BOOT] Missing or invalid mount directories; using rescue" in guest.boot and
-                        "[BOOT] Starting /bin/init from" not in guest.boot, str(guest.log))
+            if case in DIRECTORY_CASES or case in INIT_CASES:
+                reason = "executable /bin/init" if case in INIT_CASES else "mount directories"
+                require(f"[BOOT] Missing or invalid {reason}; using rescue" in guest.boot and
+                        "Starting /bin/init from" not in guest.boot and
+                        "Cannot unmount rejected root" not in guest.boot, str(guest.log))
                 for path in ("/dev", "/proc", "/sys"):
                     require(f" on {path} type " in mounts, mounts)
                 guest.command("cat /dev/null")

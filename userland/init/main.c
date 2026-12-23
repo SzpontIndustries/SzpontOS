@@ -116,15 +116,23 @@ static void boot_system_root(void) {
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
-    const char *required[] = {"/newroot/bin/init", "/newroot/lib/libc.so", "/newroot/lib/libm.so"};
-    bool valid = true;
-    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
-        struct stat st;
-        if (lstat(required[i], &st) || (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) || !st.st_size) valid = false;
+    struct stat init_st;
+    if (!is_boot_directory("/newroot/bin") || lstat("/newroot/bin/init", &init_st) ||
+        !S_ISREG(init_st.st_mode) || init_st.st_size <= 0 || !(init_st.st_mode & 0111) ||
+        access("/newroot/bin/init", X_OK)) {
+        fprintf(stderr, "[BOOT] Missing or invalid executable /bin/init; using rescue\n");
+        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
+        return;
     }
-    if (!valid || access("/newroot/bin/init", X_OK)) {
+    const char *libraries[] = {"/newroot/lib/libc.so", "/newroot/lib/libm.so"};
+    bool valid = true;
+    for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
+        struct stat st;
+        if (lstat(libraries[i], &st) || (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) || !st.st_size) valid = false;
+    }
+    if (!valid) {
         fprintf(stderr, "[BOOT] Incomplete system partition; using rescue\n");
-        umount("/newroot");
+        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
     for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
