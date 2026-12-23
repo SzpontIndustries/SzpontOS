@@ -242,12 +242,13 @@ def gui_install(iso, image, folder, profile):
         require(fingerprint(neighbor) == untouched, f"{name} modified /dev/sdb")
         if phase != "install":
             require(fingerprint(image) == original, f"{name} modified /dev/sda")
-    inspect(iso.parent, image, folder)
+    guid = inspect(iso.parent, image, folder)[1]["partuuid"]
     if profile == "cli":
         check_cli_payload(folder / "root.img")
     else:
         check_desktop_payload(iso, folder / "root.img")
     print(f"PASS GUI {profile}: cancellation, mismatch, detached install, ESP, Ext2 and neighbor", flush=True)
+    return guid
 
 
 def desktop_iso_wizard(iso, image, folder, profile):
@@ -274,9 +275,23 @@ def check_cli_payload(root):
 def cli_from_desktop(iso, image, folder, code, template):
     guid = desktop_iso_wizard(iso, image, folder, "cli")
     check_cli_payload(folder / "root.img")
-    variables = folder / "vars.fd"
+    boot_installed_cli(iso.parent, image, guid, code, template, "installer-cli-from-desktop")
+
+
+@contextmanager
+def installed_session(guest, profile, phase):
+    guest.fatal_serial = re.compile(r"SzpontOS UEFI rescue:|Graphical (?:desktop )?session terminated|X11 session ended")
+    try:
+        with guest:
+            yield guest
+    except Exception as exc:
+        raise RuntimeError(f"UEFI {profile} {phase}: {exc}; see {guest.log}") from exc
+
+
+def boot_installed_cli(build, image, guid, code, template, name):
+    variables = image.parent / "vars.fd"
     shutil.copyfile(template, variables)
-    with UefiGuest(iso.parent, image, variables, code, 4, "installer-cli-from-desktop") as guest:
+    with installed_session(UefiGuest(build, image, variables, code, 4, name), "cli", "first") as guest:
         check_running_root(guest, guid, "/dev/sda2")
         require("SzpontOS" in guest.command("uname -s").splitlines(), f"CLI shell: {guest.log}")
         guest.poweroff()
@@ -311,8 +326,6 @@ def desktop_install(iso, image, folder):
 
 
 class InstalledDesktop(UefiGuest, DesktopControls):
-    fatal_serial = re.compile(r"SzpontOS UEFI rescue:|Graphical (?:desktop )?session terminated|X11 session ended")
-
     def __init__(self, directory, image, variables, code, phase):
         self.directory = directory
         super().__init__(directory, image, variables, code, 4, phase,
@@ -338,18 +351,21 @@ class InstalledDesktop(UefiGuest, DesktopControls):
 
 def desktop_boot(iso, image, folder, code, template, *, editor=False):
     guid = desktop_install(iso, image, folder)
-    variables = folder / "vars.fd"
+    boot_installed_desktop(iso.parent, image, guid, code, template, editor=editor)
+
+
+def boot_installed_desktop(build, image, guid, code, template, *, editor=False):
+    variables = image.parent / "vars.fd"
     shutil.copyfile(template, variables)
-    artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=iso.parent))
+    artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=build))
     print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
     token = "desktop-" + uuid.uuid4().hex
     path = "/home/szpont/desktop-check.txt" if editor else f"/home/szpont/{token}.txt"
     for phase in ("first", "reboot"):
-        with InstalledDesktop(artifacts, image, variables, code, phase) as guest:
+        with installed_session(InstalledDesktop(artifacts, image, variables, code, phase), "desktop", phase) as guest:
             # Xorg startup output on COM1 can splice into shell status lines.
             guest.wait(LOGIN_READY, timeout=guest.boot_timeout)
             check_running_root(guest, guid, "/dev/sda2")
-            guest.fatal_serial = None  # Logout and poweroff can now end X11 normally.
             if editor:
                 time.sleep(.8)
                 guest.capture(phase + "-login")
@@ -361,7 +377,6 @@ def desktop_boot(iso, image, folder, code, template, *, editor=False):
                     guest.key("alt", "f4")
                 output = guest.command(f"cat {path}")
                 require(token in output.splitlines(), f"{phase}: incorrect SzpontEdit document, see {guest.log}")
-                guest.logout()
             elif phase == "first":
                 guest.command(f"echo {token} > {path}")
                 guest.command("/bin/sync")
@@ -370,7 +385,10 @@ def desktop_boot(iso, image, folder, code, template, *, editor=False):
                 size = guest.command(f"wc -c {path}")
                 require(f"\n{token}\n" in output and
                         any(line.split() == [str(len(token) + 1), path] for line in size.splitlines()),
-                        f"incorrect desktop marker: {path}, see {guest.log}")
+                         f"incorrect desktop marker: {path}, see {guest.log}")
+            guest.fatal_serial = None  # Logout and poweroff can now end X11 normally.
+            if editor:
+                guest.logout()
             guest.poweroff()
         print(f"PASS UEFI desktop without ISO: {phase}, installed root, login and {path}", flush=True)
 
@@ -548,7 +566,8 @@ def check_running_root(guest, guid, device):
     mounts = guest.command("mount")
     require(f"{device} on / type ext2 (rw)" in mounts, mounts)
     cmdline = guest.command("cat /proc/cmdline")
-    require(f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit" in cmdline, cmdline)
+    require(f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit" in cmdline,
+            f"expected committed Ext2 root PARTUUID={guid}, got: {cmdline}")
 
 
 def check_disk_boot(guest, guid, device):
@@ -1487,7 +1506,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
-    scenario.add_argument("--gui", action="store_true", help="install CLI and desktop through the SzpontUI wizard")
+    scenario.add_argument("--gui", action="store_true", help="install CLI and desktop through SzpontUI and boot each disk under UEFI")
     scenario.add_argument("--cli-from-desktop", action="store_true", help="install CLI from desktop ISO and boot without X11")
     scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across disk-only UEFI boots")
     scenario.add_argument("--desktop-boot", action="store_true", help="verify szpontlogin and home persistence across disk-only UEFI boots")
@@ -1521,7 +1540,7 @@ def main():
         return qualify_m3(args.iso.resolve(), editor=args.desktop)
     iso = args.iso.resolve(strict=True)
     try:
-        iso_only = args.gui or args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
+        iso_only = args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
         firmware = check_tools("partitions" if iso_only else "uefi")
     except DependencyError as exc:
         parser.exit(1, f"{exc}\n")
@@ -1536,7 +1555,12 @@ def main():
             for profile in ("cli", "desktop"):
                 with tempfile.TemporaryDirectory(prefix=profile + "-", dir=folder) as tmp_profile:
                     target = Path(tmp_profile)
-                    gui_install(iso, target / "installed.img", target, profile)
+                    installed = target / "installed.img"
+                    guid = gui_install(iso, installed, target, profile)
+                    if profile == "cli":
+                        boot_installed_cli(iso.parent, installed, guid, *firmware, name="installer-gui-cli")
+                    else:
+                        boot_installed_desktop(iso.parent, installed, guid, *firmware)
             return
         if args.cli_from_desktop:
             return cli_from_desktop(iso, image, folder, *firmware)

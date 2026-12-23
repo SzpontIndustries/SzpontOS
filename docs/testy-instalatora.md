@@ -44,6 +44,18 @@ Ext2, `fstab`, znacznik instalacji i zawartość profilu (m.in. `szpontdesktop`
 tylko na desktopie). Przy przekroczeniu limitu czasu raportuje ostatni stan
 i ścieżkę do `partitions-installer-gui-<profil>-<etap>.log`.
 
+Po inspekcji każdego profilu test uruchamia pod OVMF dokładnie ten sam obraz,
+bez ISO i sąsiedniego dysku. Wymaga profilu narzędzi `uefi` i tworzy osobną
+kopię OVMF VARS dla każdej instalacji. Przy każdym rozruchu porównuje PARTUUID
+z GPT, sprawdza start PID 1 z `/dev/sda2` i montowanie `/` jako Ext2 `rw`.
+W CLI wykonuje `uname -s` w powłoce konsoli i wyklucza start X11. Na desktopie
+dwukrotnie czeka na ekran logowania. Przy pierwszym starcie zapisuje unikalny
+plik w `/home/szpont` i wykonuje `sync`, a po ponownym uruchomieniu sprawdza
+treść i rozmiar pliku. Rescue, niezgodny PARTUUID, przedwczesne zakończenie X11
+lub przekroczenie limitu czasu przerywa test z nazwą profilu, etapem i ścieżką
+do logu: `build/uefi-4cpu-installer-gui-cli.log` lub
+`build/desktop-uefi-*/uefi-4cpu-<first|reboot>.log`.
+
 `make check-installer-desktop-uefi` uruchamia pełne `build/szpontos.iso`, wybiera
 desktop w kreatorze i wyłącza gościa. Test porównuje pliki Xorg, SzpontDesktop
 i bibliotek na Ext2 z initramfs, sprawdza `fstab` i znacznik instalacji oraz
