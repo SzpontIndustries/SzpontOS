@@ -115,6 +115,12 @@ def check_installer(binary, live):
     with corrupt_byte(live / 'szpontinstall/cli.manifest'):
         run('--verify-source', error='cannot load manifest')
         run('--verify-source', *profile)
+        for command in (('--preflight',), ('--install', '--confirm-erase', '/dev/sda')):
+            refused = run(*command, '--disk', '/dev/sda', '--profile', 'cli',
+                          error='cli.manifest: cannot load manifest: invalid header, length or checksum')
+            require('source verification failed; target /dev/sda was not modified' in refused.stderr
+                    and 'GPT: writing' not in refused.stdout, refused)
+    run('--preflight', '--disk', '/dev/sda', '--profile', 'cli')
     with corrupt_byte(live / 'szpontinstall/BOOTX64.EFI'):
         refused = run(*preflight, error='BOOTX64.EFI: asset CRC32 mismatch')
         require('UEFI boot source verification failed' in refused.stderr, refused)

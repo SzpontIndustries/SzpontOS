@@ -276,11 +276,35 @@ def gui_install(iso, image, folder, profile, device, mismatch):
     return guid
 
 
+def check_cli_manifest_refusal(guest, disks):
+    before = {disk: fingerprint(disk) for disk in disks}
+    # Damage only the live RAM copy, then restore it for the CLI wizard.
+    manifest = "/szpontinstall/cli.manifest"
+    guest.command(f"cat {manifest} > /tmp/cli.saved")
+    guest.command(f"echo invalid > {manifest}")
+    guest.command("/usr/bin/szpontinstall --verify-source --profile desktop", timeout=300)
+    for operation in (PREFLIGHT, INSTALL):
+        command = operation + " --profile cli"
+        output = guest.command(command, status=1)
+        require(f"{manifest}: cannot load manifest: invalid header, length or checksum" in output and
+                "source verification failed; target /dev/sda was not modified" in output, output)
+        require("Installation ready" not in output and not any(stage in output for stage in STAGES[1:]), output)
+        check_iso_cleanup(guest, command)
+        for disk, digest in before.items():
+            require(fingerprint(disk) == digest, f"{command}: modified {disk.name}")
+    guest.command(f"cat /tmp/cli.saved > {manifest}")
+
+
 def desktop_iso_wizard(iso, image, folder, profile):
     blank(image)
     choice = {"cli": 1, "desktop": 2}[profile]
     name = "installer-cli-from-desktop" if profile == "cli" else "installer-desktop"
-    with Guest(iso, name, [image], 512, desktop=True) as guest:
+    disks = [image]
+    if profile == "cli":
+        disks.append(adjacent_disk(folder))
+    with Guest(iso, name, disks, 512, desktop=True) as guest:
+        if profile == "cli":
+            check_cli_manifest_refusal(guest, disks)
         output = guest.command(WIZARD_INPUT.format(profile=choice), timeout=900)
         require("2) Desktop" in output, output)
         check_wizard_progress(iso, output, profile)
