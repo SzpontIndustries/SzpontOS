@@ -84,9 +84,10 @@ static bool valid_boot_library(const char *library) {
 }
 
 static const char *invalid_install_path(const char *partuuid) {
-    if (!is_boot_directory("/newroot/etc")) return "/etc";
-    if (!valid_install_commit("/newroot/" INSTALL_COMMIT_PATH, partuuid)) return "/" INSTALL_COMMIT_PATH;
-    if (!valid_install_fstab("/newroot/" INSTALL_FSTAB_PATH, partuuid)) return "/" INSTALL_FSTAB_PATH;
+    install_identity_t id = check_install_identity("/newroot", partuuid, IDENTITY_BOOT);
+    if (id.etc != IDENTITY_VALID) return "/etc";
+    if (id.commit != IDENTITY_VALID) return "/" INSTALL_COMMIT_PATH;
+    if (id.fstab != IDENTITY_VALID) return "/" INSTALL_FSTAB_PATH;
     return NULL;
 }
 

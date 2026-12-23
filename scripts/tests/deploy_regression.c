@@ -71,7 +71,10 @@ static int mock_fstat(int fd, struct stat *st) {
     return rc;
 }
 
+static unsigned marker_checks, table_checks;
 static int mock_lstat(const char *path, struct stat *st) {
+    if (!strcmp(path, MARKER)) marker_checks++;
+    if (!strcmp(path, TARGET "/etc/fstab")) table_checks++;
     if (!strcmp(path, TARGET) && getenv("TEST_INSPECT_ERROR")) { errno = EIO; return -1; }
     int rc = lstat(path, st);
     if (!rc && fault == WRONG_OWNER && !strcmp(path, TARGET "/bin/sh")) st->st_uid++;
@@ -459,6 +462,57 @@ static void verify_case(install_inspection_t metadata, install_files_t files, in
     assert((access(TARGET, F_OK) == 0) == (fault == BUSY));
 }
 
+static void identity_matrix(void) {
+    const char *marker = "inspected/" INSTALL_COMMIT_PATH, *table = "inspected/" INSTALL_FSTAB_PATH;
+    const char *uuid = "00000000-0000-0000-0000-000000000002";
+    static const struct {
+        identity_status_t commit, fstab;
+        install_inspection_t diagnosis;
+    } cases[] = {
+        {IDENTITY_VALID,   IDENTITY_VALID,   INSPECT_COMMITTED},
+        {IDENTITY_VALID,   IDENTITY_MISSING, INSPECT_INVALID_FSTAB},
+        {IDENTITY_VALID,   IDENTITY_INVALID, INSPECT_INVALID_FSTAB},
+        {IDENTITY_MISSING, IDENTITY_VALID,   INSPECT_NO_COMMIT},
+        {IDENTITY_MISSING, IDENTITY_MISSING, INSPECT_INVALID_FSTAB},
+        {IDENTITY_MISSING, IDENTITY_INVALID, INSPECT_INVALID_FSTAB},
+        {IDENTITY_INVALID, IDENTITY_VALID,   INSPECT_INVALID_COMMIT},
+        {IDENTITY_INVALID, IDENTITY_MISSING, INSPECT_INVALID_COMMIT},
+        {IDENTITY_INVALID, IDENTITY_INVALID, INSPECT_INVALID_COMMIT},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        identity_status_t commit = cases[i].commit, fstab = cases[i].fstab;
+        if (commit == IDENTITY_MISSING) assert(!rename(marker, "saved-marker"));
+        if (fstab == IDENTITY_MISSING) assert(!rename(table, "saved-table"));
+        marker_fault = commit == IDENTITY_INVALID ? BAD_UID : MARKER_OK;
+        fstab_path.mode = fstab == IDENTITY_INVALID ? 0664 : 0;
+
+        assert(!rename("inspected", TARGET));
+        marker_checks = table_checks = 0;
+        install_identity_t boot = check_install_identity(TARGET, uuid, IDENTITY_BOOT);
+        assert(boot.etc == IDENTITY_VALID && boot.commit == commit);
+        assert(boot.fstab == (commit == IDENTITY_VALID ? fstab : IDENTITY_UNCHECKED));
+        assert(marker_checks == 1 && table_checks == (commit == IDENTITY_VALID));
+        assert(!rename(TARGET, "inspected"));
+
+        inspect_case(cases[i].diagnosis, INSTALL_OK);
+        verify_case(cases[i].diagnosis, fstab == IDENTITY_VALID ? FILES_MATCH : FILES_UNCHECKED,
+                    cases[i].diagnosis == INSPECT_COMMITTED ? INSTALL_OK : INSTALL_VERIFICATION);
+        if (commit == IDENTITY_MISSING) assert(!rename("saved-marker", marker));
+        if (fstab == IDENTITY_MISSING) assert(!rename("saved-table", table));
+    }
+    fstab_path.mode = 0;
+    /* A failed table read overrides even a known malformed marker. */
+    marker_fault = BAD_UID;
+    unreadable = fstab_inode;
+    verify_case(INSPECT_UNKNOWN, FILES_UNCHECKED, INSTALL_ROOT);
+    assert(!unreadable);
+    marker_fault = FSTAT_ERROR;
+    assert(!rename(table, "saved-table"));
+    verify_case(INSPECT_UNKNOWN, FILES_UNCHECKED, INSTALL_ROOT);
+    assert(!rename("saved-table", table));
+    marker_fault = MARKER_OK;
+}
+
 static void verification_tests(void) {
     inspecting = 1;
     const char *shell = "inspected/bin/sh", *link = "inspected/lib/libpthread.so";
@@ -489,16 +543,10 @@ static void verification_tests(void) {
     assert(!unlink(link) && !symlink("libm.so", link));
     verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
     assert(!unlink(link) && !symlink("libc.so", link));
-    marker_fault = BAD_UID;
-    verify_case(INSPECT_INVALID_COMMIT, FILES_MATCH, INSTALL_VERIFICATION);
-    marker_fault = MARKER_OK;
+    identity_matrix();
     assert(!rename(marker, "saved-marker"));
     assert(installer_main(4, args) == 1);
-    verify_case(INSPECT_NO_COMMIT, FILES_MATCH, INSTALL_VERIFICATION);
     assert(lstat(marker, &st) && errno == ENOENT && !rename("saved-marker", marker));
-    assert(!rename("inspected/etc/fstab", "saved-table"));
-    verify_case(INSPECT_INVALID_FSTAB, FILES_UNCHECKED, INSTALL_VERIFICATION);
-    assert(!rename("saved-table", "inspected/etc/fstab"));
     fault = BUSY;
     verify_case(INSPECT_UNKNOWN, FILES_UNCHECKED, INSTALL_CLEANUP);
     assert(!rename(TARGET, "inspected"));
@@ -538,7 +586,9 @@ static void inspection_tests(void) {
     corrupt("inspected/etc/fstab", 0);
     inspect_case(INSPECT_INVALID_FSTAB, INSTALL_OK);
     assert(!rename("inspected/etc", "inspected/redirect") && !symlink("redirect", "inspected/etc"));
+    marker_checks = table_checks = 0;
     inspect_case(INSPECT_INVALID_ETC, INSTALL_OK);
+    assert(!marker_checks && !table_checks);
     fault = BUSY;
     inspect_case(INSPECT_UNKNOWN, INSTALL_CLEANUP);
     assert(!rename(TARGET, "inspected"));

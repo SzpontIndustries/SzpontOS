@@ -363,7 +363,11 @@ szpontinstall --inspect --disk /dev/sdX
 
 `--inspect` przyjmuje cały dysk, także tylko do odczytu. Nie przyjmuje `--confirm-erase`, nie potrzebuje manifestu ani plików EFI z ISO. Rozróżnia nierozpoznaną tablicę (np. pusty dysk) i obcy układ partycji. Tylko dla zgodnej geometrii GPT i jednoznacznego PARTUUID root montuje Ext2 w prywatnym `/install` z `MS_RDONLY`. Nie zapisuje danych ani nie publikuje partycji.
 
-Kod `0` oznacza, że uzyskano diagnozę. Inspekcja sprawdza rzeczywisty katalog `/etc`, wpis `/` w `fstab` oraz `/etc/szpontinstall.commit`. Zgodność metadanych nie potwierdza kompletności plików ani możliwości rozruchu. **Brak znacznika przy zgodnym `fstab` nie dowodzi przerwania instalacji**: taki stan pozostawia też `--deploy`. Wadliwy znacznik, błędny wpis root i brak rzeczywistego katalogu `/etc` są raportowane osobno.
+Kod `0` oznacza, że uzyskano diagnozę. Inspekcja i PID 1 sprawdzają kolejno rzeczywisty katalog `/etc`, znacznik `/etc/szpontinstall.commit` i wpis `/` w `/etc/fstab`. Bez rzeczywistego katalogu nie odczytują żadnego z plików. PID 1 zatrzymuje się na pierwszym błędzie. Inspekcja sprawdza `fstab` również przy brakującym lub wadliwym znaczniku:
+
+- Wadliwy znacznik ma pierwszeństwo w diagnozie, nawet gdy `fstab` jest błędny lub go brakuje.
+- Jeśli brakuje znacznika i `fstab` jest błędny lub nie istnieje, inspekcja zgłasza problem z `fstab`. **Brak znacznika przy zgodnym `fstab` nie dowodzi przerwania instalacji**: taki stan pozostawia też `--deploy`.
+- Błąd I/O podczas kontroli wyklucza diagnozę. Zgodność samych metadanych nie potwierdza kompletności plików ani możliwości rozruchu.
 
 Kod `1` oznacza odmowę lub niepewny wynik, m.in. przy zamontowanym dysku lub partycji, nieaktualnych danych SysFS, powtórzonym PARTUUID root, zajętym `/install`, błędzie odczytu lub sprzątania. Po nieudanym odmontowaniu `/install` pozostaje na miejscu. Kod `2` oznacza błędne argumenty.
 
@@ -373,7 +377,7 @@ Aby porównać zainstalowany system z bieżącym ISO, uruchom jako root:
 szpontinstall --verify --disk /dev/sdX
 ```
 
-`--verify` stosuje te same zasady wyboru dysku, montowania tylko do odczytu i sprzątania co `--inspect`. Odrzuca `--confirm-erase`. Sprawdza wpis `/` w `fstab` (dopuszcza np. dodatkowe wpisy i komentarze), a następnie raportuje osobno stan znacznika i zgodność wymaganych plików z manifestem ISO. Porównuje typy, tryby i właścicieli plików i katalogów, rozmiary i CRC32 plików oraz cele dowiązań. Pomija dodatkowe pliki, np. w `/home`. Nie sprawdza ESP ani możliwości rozruchu.
+`--verify` stosuje te same zasady wyboru dysku, montowania tylko do odczytu, kontroli metadanych i sprzątania co `--inspect`. Odrzuca `--confirm-erase`. Porównuje pliki z manifestem ISO tylko przy poprawnym `fstab` i bez błędów operacyjnych, także gdy znacznika brakuje lub jest wadliwy. W pozostałych przypadkach zawartość pozostaje niesprawdzona. `fstab` może zawierać dodatkowe wpisy i komentarze. Weryfikacja porównuje typy, tryby i właścicieli plików i katalogów, rozmiary i CRC32 plików oraz cele dowiązań. Pomija dodatkowe pliki, np. w `/home`. Nie sprawdza ESP ani możliwości rozruchu.
 
 Kod `0` wymaga zgodnych metadanych, poprawnego znacznika i wszystkich wpisów manifestu. Brak znacznika oznacza instalację niezatwierdzoną (kod `1`), nawet gdy pliki są zgodne. Polecenie nie ustala przyczyny ani nie tworzy znacznika. Przy niezgodności wskazuje ścieżkę i zwraca `1`; różnica może wynikać z lokalnych zmian lub innej wersji ISO i sama nie dowodzi awarii dysku. Odmowa lub błąd również daje `1`, błędne argumenty `2`.
 

@@ -420,22 +420,12 @@ int install_target_release(install_target_t *target) {
     return 0;
 }
 
-static install_inspection_t inspect_metadata(const char *uuid) {
-    struct statfs fs;
-    if (statfs(TARGET, &fs) || fs.f_type != 0xef53 || fs.f_bsize != INSTALL_EXT2_BLOCK ||
-        !(fs.f_flags & MS_RDONLY)) return INSPECT_UNKNOWN;
-    struct stat st;
-    if (lstat(TARGET "/etc", &st)) return errno == ENOENT ? INSPECT_INVALID_ETC : INSPECT_UNKNOWN;
-    if (!S_ISDIR(st.st_mode)) return INSPECT_INVALID_ETC;
-    identity_status_t table = check_install_fstab(TARGET "/" FSTAB, uuid);
-    if (table == IDENTITY_IO) return INSPECT_UNKNOWN;
-    if (table != IDENTITY_VALID) return INSPECT_INVALID_FSTAB;
-    switch (check_install_commit(TARGET "/" INSTALL_COMMIT_PATH, uuid)) {
-    case IDENTITY_VALID: return INSPECT_COMMITTED;
-    case IDENTITY_MISSING: return INSPECT_NO_COMMIT;
-    case IDENTITY_INVALID: return INSPECT_INVALID_COMMIT;
-    default: return INSPECT_UNKNOWN;
-    }
+static install_inspection_t inspect_metadata(install_identity_t id) {
+    if (id.etc == IDENTITY_IO || id.commit == IDENTITY_IO || id.fstab == IDENTITY_IO) return INSPECT_UNKNOWN;
+    if (id.etc != IDENTITY_VALID) return INSPECT_INVALID_ETC;
+    if (id.commit == IDENTITY_INVALID) return INSPECT_INVALID_COMMIT;
+    if (id.fstab != IDENTITY_VALID) return INSPECT_INVALID_FSTAB;
+    return id.commit == IDENTITY_MISSING ? INSPECT_NO_COMMIT : INSPECT_COMMITTED;
 }
 
 void install_inspect_root(install_result_t *r, install_target_t *target,
@@ -446,11 +436,15 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
         return;
     }
     *target = TARGET_MOUNTED;
-    r->inspection = inspect_metadata(r->partuuid);
-    if (m && (r->inspection == INSPECT_COMMITTED || r->inspection == INSPECT_NO_COMMIT ||
-              r->inspection == INSPECT_INVALID_COMMIT)) {
-        if (progress) progress(context, VERIFY_SYSTEM, m->bytes, 0, m->count);
-        r->files = verify_files(m, progress, context) ? FILES_FAILED : FILES_MATCH;
+    struct statfs fs;
+    if (!statfs(TARGET, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
+        (fs.f_flags & MS_RDONLY)) {
+        install_identity_t id = check_install_identity(TARGET, r->partuuid, IDENTITY_INSPECT);
+        r->inspection = inspect_metadata(id);
+        if (m && id.fstab == IDENTITY_VALID && r->inspection != INSPECT_UNKNOWN) {
+            if (progress) progress(context, VERIFY_SYSTEM, m->bytes, 0, m->count);
+            r->files = verify_files(m, progress, context) ? FILES_FAILED : FILES_MATCH;
+        }
     }
     if (umount(TARGET)) {
         io_failure("unmount failed; mountpoint retained, check before retry", TARGET);

@@ -36,7 +36,7 @@ static inline bool valid_commit_metadata(const struct stat *st) {
            (st->st_mode & 07777) == INSTALL_COMMIT_MODE && st->st_size == INSTALL_COMMIT_SIZE;
 }
 
-typedef enum { IDENTITY_VALID, IDENTITY_MISSING, IDENTITY_INVALID, IDENTITY_IO } identity_status_t;
+typedef enum { IDENTITY_VALID, IDENTITY_MISSING, IDENTITY_INVALID, IDENTITY_IO, IDENTITY_UNCHECKED } identity_status_t;
 
 /* Only an initial ENOENT establishes absence. A disappearing file, short
  * read or failure to check the opened object leaves its identity unknown. */

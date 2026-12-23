@@ -48,4 +48,28 @@ static inline bool valid_install_fstab(const char *path, const char *uuid) {
     return check_install_fstab(path, uuid) == IDENTITY_VALID;
 }
 
+typedef struct {
+    identity_status_t etc, commit, fstab;
+} install_identity_t;
+
+typedef enum { IDENTITY_BOOT, IDENTITY_INSPECT } identity_mode_t;
+
+#define check_install_identity(root, uuid, mode) \
+    check_identity_paths(root "/etc", root "/" INSTALL_COMMIT_PATH, root "/" INSTALL_FSTAB_PATH, uuid, mode)
+
+static inline install_identity_t check_identity_paths(const char *etc, const char *commit, const char *fstab,
+                                                       const char *uuid, identity_mode_t mode) {
+    install_identity_t result = {.commit = IDENTITY_UNCHECKED, .fstab = IDENTITY_UNCHECKED};
+    struct stat st;
+    if (lstat(etc, &st)) result.etc = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
+    else result.etc = S_ISDIR(st.st_mode) ? IDENTITY_VALID : IDENTITY_INVALID;
+    if (result.etc != IDENTITY_VALID) return result;
+
+    result.commit = check_install_commit(commit, uuid);
+    /* Inspection needs fstab even for an absent or malformed marker. */
+    if (result.commit == IDENTITY_VALID || (mode == IDENTITY_INSPECT && result.commit != IDENTITY_IO))
+        result.fstab = check_install_fstab(fstab, uuid);
+    return result;
+}
+
 #endif
