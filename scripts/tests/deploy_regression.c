@@ -208,10 +208,12 @@ int installer_main(int argc, char **argv);
 static uid_t effective_uid;
 uid_t test_geteuid(void) { return effective_uid; }
 static const char *late_node;
-static int image_fd = -1, reserved, prepared;
+static int image_fd = -1, reserved, generated, prepared;
 
 int test_entropy(void *buf, size_t size) {
     if (!late_node || size != 48) return getentropy(buf, size);
+    assert(!generated);
+    generated = 1;
     /* Three distinct GPT GUIDs; root is abababab-abab-4bab-abab-abababababab. */
     memset(buf, 0xab, size);
     ((unsigned char *)buf)[0] = 1;
@@ -223,7 +225,7 @@ void test_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]) {
     install_ext2_uuid(ctx, out);
     if (!late_node) return;
     /* Last step of prepare_in_memory(), after both earlier inventory reads. */
-    assert(!prepared && reserved == target_opens);
+    assert(generated && !prepared && reserved == target_opens);
     if (reserved) assert(fcntl(image_fd, F_GETFD) >= 0 && !access(TARGET, F_OK));
     assert(!rename("pending", late_node));
     prepared = 1;
@@ -744,7 +746,7 @@ int main(int argc, char **argv) {
     if (late_node) {
         unsigned before = open_descriptors();
         int rc = installer_main(argc, argv);
-        assert(prepared && target_opens == (strcmp(argv[1], "--preflight") != 0));
+        assert(rc == 1 && prepared && target_opens == (strcmp(argv[1], "--preflight") != 0));
         assert(open_descriptors() == before && !mounts && !unmounts && !syncs);
         assert(access(TARGET, F_OK) && errno == ENOENT);
         if (reserved) {

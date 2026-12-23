@@ -228,6 +228,11 @@ def inspection_cli(work, binary, marker, table):
         require([line for line in result.stdout.splitlines() if 'Next step:' in line] == expected, result)
         if diagnosis:
             require(f'/dev/sdb: {diagnosis}' in result.stdout.splitlines(), result)
+    for option in ('--inspect', '--verify', '--verify-esp'):
+        result = subprocess.run([binary, option, '--disk', '/dev/sda'], cwd=work, text=True,
+                                env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
+        require(result.returncode == 1 and 'cannot establish partition identity' in result.stderr
+                and 'Next step:' not in result.stdout and not os.path.lexists(work / 'mountdir'), result)
     (other / 'partition_table').write_text('gpt\n')
     for name in ('sdb', 'sda'):
         for number in (1, 2):
@@ -374,6 +379,32 @@ def deployment_host(folder, root, cc, cli):
     invalid.rmdir()
     neighbor = work / 'block/sdc'
     shutil.copytree(disk, neighbor)
+    check_preflight()
+    table = neighbor / 'partition_table'
+    table.write_text('stale\n')
+    inventory_refused('cannot establish partition identity')
+    listing = subprocess.run([binary, '--list'], cwd=work, text=True, capture_output=True, timeout=5)
+    require(listing.returncode == 0 and '/dev/sdc' in listing.stdout and 'partition_table=stale' in listing.stdout
+            and 'Partition information is stale; reboot to rescan.' in listing.stdout, listing)
+    table.write_text('unrecognized\n')
+
+    image = work / 'target.img'
+    with image.open('xb') as target:
+        target.write(b'preserve target')
+        target.truncate(8706 * MIB)
+    before = sparse_digest(image)
+
+    def late_refusal(path, value, reason):
+        original_value = path.read_bytes()
+        for command in (preflight, args, ('--deploy', *args[1:])):
+            (work / 'pending').write_text(value + '\n')
+            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5,
+                                    env=dict(os.environ, TEST_LATE_NODE=str(path.resolve())))
+            require(result.returncode == 1 and reason in result.stderr and 'GPT: writing' not in result.stdout
+                    and path.read_text() == value + '\n' and sparse_digest(image) == before, result)
+            path.write_bytes(original_value)
+
+    late_refusal(table, 'stale', 'cannot establish partition identity before GPT write')
     (neighbor / 'partition_table').write_text('gpt\n')
     part = work / 'block/sdc1'
     (part / 'queue').mkdir(parents=True)
@@ -391,6 +422,8 @@ def deployment_host(folder, root, cc, cli):
     inventory_refused('cannot establish partition identity')
     parent.write_text('sdc\n')
     check_preflight()
+    late_refusal(part / 'partuuid', 'ABABABAB-ABAB-4BAB-ABAB-ABABABABABAB', 'generated root PARTUUID already in use')
+    image.unlink()
     (part / 'partuuid').write_text('12345678-01\n')  # MBR ID on GPT.
     inventory_refused('cannot establish partition identity')
     (part / 'partuuid').unlink()
@@ -644,11 +677,14 @@ def compile_host(folder):
     fat = folder / 'install_fat32.o'
     cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
                                                    '-idirafter', root / 'kernel/include/uapi']
-    for obj in cli:
+    deploy_engine = folder / 'deploy_engine.o'
+    for obj in [*cli, deploy_engine]:
+        source = 'install_engine' if obj == deploy_engine else obj.stem
+        hooks = ['-Dinstall_ext2_uuid=test_ext2_uuid', '-Dgetentropy=test_entropy'] if obj == deploy_engine else []
         subprocess.run(cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
-                             '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', '-c',
-                             root / f'userland/szpontinstall/{obj.stem}.c', '-o', obj], check=True)
-    deployment_host(folder, root, cc, cli)
+                             '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"', *hooks, '-c',
+                             root / f'userland/szpontinstall/{source}.c', '-o', obj], check=True)
+    deployment_host(folder, root, cc, [cli[0], deploy_engine])
     deploy = folder / 'install_deploy.o'
     subprocess.run(cc + ['-DLIVE_ROOT="live"', '-DTARGET="mountdir"', '-Dinstall_deploy=unused_deploy', '-c',
                          root / 'userland/szpontinstall/install_deploy.c', '-o', deploy], check=True)

@@ -163,20 +163,27 @@ static void validate_partition(device_t *p, const device_t *list, int count) {
         p->start = p->size = 0;
 }
 
-/* Any unresolved partition could conceal a duplicate root PARTUUID. Only
- * a known MBR parent permits a partition without a disk signature. */
-static bool complete_identities(const device_t *list, int count) {
+/* A stale disk can hide a duplicate root PARTUUID even without published
+ * children. Only a known MBR parent permits a missing disk signature. */
+static bool complete_identities(const device_t *list, int count, const char **detail) {
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
-        if (p->is_partition && (!p->disk || (!p->partuuid[0] && strcmp(p->disk->table, "mbr"))))
+        if (!p->is_partition) {
+            if (strcmp(p->table, "stale")) continue;
+            if (detail) *detail = "cannot establish partition identity: stale partition table; reboot to rescan";
             return false;
+        }
+        if (!p->disk || (!p->partuuid[0] && strcmp(p->disk->table, "mbr"))) {
+            if (detail) *detail = "cannot establish partition identity";
+            return false;
+        }
     }
     return true;
 }
 
 enum { INCOMPLETE_IDENTITY = -2 };
 
-static int enumerate(device_t **devices, void (*warning)(const char *), bool strict) {
+static int enumerate(device_t **devices, void (*warning)(const char *), bool strict, const char **detail) {
     inventory_read_t inventory = {.warning = warning};
     struct dirent **entries;
     int count = scandir(BLOCK_ROOT, &entries, visible, alphasort);
@@ -197,7 +204,7 @@ static int enumerate(device_t **devices, void (*warning)(const char *), bool str
     }
     for (int i = 0; i < valid; i++)
         if (list[i].is_partition) validate_partition(&list[i], list, valid);
-    if (strict && !complete_identities(list, valid)) {
+    if (strict && !complete_identities(list, valid, detail)) {
         free(list);
         return INCOMPLETE_IDENTITY;
     }
@@ -206,7 +213,7 @@ static int enumerate(device_t **devices, void (*warning)(const char *), bool str
 }
 
 int install_enumerate(device_t **devices, void (*warning)(const char *)) {
-    return enumerate(devices, warning, false);
+    return enumerate(devices, warning, false, NULL);
 }
 
 static const char *table_status(const char *value) {
@@ -377,7 +384,7 @@ static install_publication_t rescan_reserved(int fd, const char *name, layout_t 
     if (ioctl(fd, SZPONT_BLK_RESCAN_RESERVED, NULL) != 0)
         return errno == EEXIST ? PUBLICATION_EXISTING : PUBLICATION_FAILED;
     device_t *list;
-    int count = enumerate(&list, NULL, deploy);
+    int count = enumerate(&list, NULL, deploy, NULL);
     if (count < 0) return PUBLICATION_UNREADABLE;
     bool matches = published_layout(list, count, name, plan, metadata);
     free(list);
@@ -395,7 +402,7 @@ static const char *select_root(install_result_t *r, const device_t *list, int co
 
 static const char *resolve_root(install_result_t *r, const char *name, const prepared_t *prepared) {
     device_t *list;
-    int count = enumerate(&list, NULL, true);
+    int count = enumerate(&list, NULL, true, NULL);
     if (count == INCOMPLETE_IDENTITY) return "cannot establish partition identity";
     if (count < 0) return "cannot rediscover deployment target";
     const char *error = "stale, mounted or mismatched deployment target";
@@ -451,7 +458,7 @@ static install_error_t revalidate_disk(install_result_t *r, const device_t *befo
 static install_error_t revalidate_inventory(install_result_t *r, const device_t *before,
                                             const prepared_t *prepared) {
     device_t *list;
-    int count = enumerate(&list, NULL, true);
+    int count = enumerate(&list, NULL, true, NULL);
     if (count < 0) {
         if (!prepared) return INSTALL_ENUMERATION;
         r->detail = count == INCOMPLETE_IDENTITY ? "cannot establish partition identity before GPT write"
@@ -706,9 +713,8 @@ install_result_t install_run(const install_request_t *request, install_progress_
     if (mode != INSTALL_VERIFY_SOURCE) {
         begin(&run, STAGE_PLAN);
         bool strict = inspecting(mode) || mode == INSTALL_PREFLIGHT || mode == INSTALL_DEPLOY || mode == INSTALL_UEFI;
-        count = enumerate(&list, request->inventory_warning, strict);
+        count = enumerate(&list, request->inventory_warning, strict, &r->detail);
         if (count == INCOMPLETE_IDENTITY) {
-            r->detail = "cannot establish partition identity";
             r->error = INSTALL_UNSAFE;
             return *r;
         }
