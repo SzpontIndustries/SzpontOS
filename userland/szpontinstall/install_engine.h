@@ -7,8 +7,8 @@
 #include "install_gpt_io.h"
 
 typedef enum {
-    INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_WRITE_GPT,
-    INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI
+    INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_VERIFY,
+    INSTALL_WRITE_GPT, INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI
 } install_mode_t;
 
 typedef struct {
@@ -37,6 +37,8 @@ typedef enum {
     INSPECT_NO_COMMIT, INSPECT_INVALID_COMMIT, INSPECT_INVALID_FSTAB, INSPECT_INVALID_ETC
 } install_inspection_t;
 
+typedef enum { FILES_UNCHECKED, FILES_MATCH, FILES_FAILED } install_files_t;
+
 /* PREPARE can succeed on disk even if the kernel cannot publish the nodes. */
 typedef enum {
     PUBLICATION_NONE, PUBLICATION_READY, PUBLICATION_EXISTING, PUBLICATION_FAILED,
@@ -49,13 +51,14 @@ typedef enum {
     INSTALL_SOURCE, INSTALL_BOOT_SOURCE, INSTALL_OPEN, INSTALL_RESERVATION,
     INSTALL_CHANGED, INSTALL_CAPACITY, INSTALL_METADATA, INSTALL_GPT_IO,
     INSTALL_FAT32_ERROR, INSTALL_EXT2_ERROR, INSTALL_ESP_ERROR, INSTALL_PUBLICATION,
-    INSTALL_CLOSE, INSTALL_ROOT, INSTALL_DEPLOYMENT, INSTALL_CLEANUP
+    INSTALL_CLOSE, INSTALL_ROOT, INSTALL_DEPLOYMENT, INSTALL_CLEANUP, INSTALL_VERIFICATION
 } install_error_t;
 
 typedef struct {
     install_stage_t stage; /* last stage on success, failing stage otherwise */
     install_state_t state;
     install_inspection_t inspection;
+    install_files_t files;
     install_error_t error;
     install_publication_t publication;
     const char *detail; /* optional static diagnostic */
@@ -73,8 +76,9 @@ typedef struct {
     char root_path[40], partuuid[37];
 } install_result_t;
 
-/* Mount boundary for a resolved root and an owned private directory. */
-install_inspection_t install_inspect_root(const char *device, const char *uuid, install_target_t *target);
+/* Read-only mount of a resolved root. NULL manifest requests metadata only. */
+void install_inspect_root(install_result_t *result, install_target_t *target,
+                          const install_manifest_t *manifest, deploy_progress_t progress, void *context);
 
 /* Synchronous, borrowed snapshot. Each visited stage starts at completed=0;
  * copy and verification also report entry counts. The return value is final

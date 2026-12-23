@@ -367,6 +367,16 @@ Kod `0` oznacza, że uzyskano diagnozę. Inspekcja sprawdza rzeczywisty katalog 
 
 Kod `1` oznacza odmowę lub niepewny wynik, m.in. przy zamontowanym dysku lub partycji, nieaktualnych danych SysFS, powtórzonym PARTUUID root, zajętym `/install`, błędzie odczytu lub sprzątania. Po nieudanym odmontowaniu `/install` pozostaje na miejscu. Kod `2` oznacza błędne argumenty.
 
+Aby porównać zainstalowany system z bieżącym ISO, uruchom jako root:
+
+```sh
+szpontinstall --verify --disk /dev/sdX
+```
+
+`--verify` stosuje te same zasady wyboru dysku, montowania tylko do odczytu i sprzątania co `--inspect`. Odrzuca `--confirm-erase`. Sprawdza wpis `/` w `fstab` (dopuszcza np. dodatkowe wpisy i komentarze), a następnie raportuje osobno stan znacznika i zgodność wymaganych plików z manifestem ISO. Porównuje typy, tryby i właścicieli plików i katalogów, rozmiary i CRC32 plików oraz cele dowiązań. Pomija dodatkowe pliki, np. w `/home`. Nie sprawdza ESP ani możliwości rozruchu.
+
+Kod `0` wymaga zgodnych metadanych, poprawnego znacznika i wszystkich wpisów manifestu. Brak znacznika oznacza instalację niezatwierdzoną (kod `1`), nawet gdy pliki są zgodne. Polecenie nie ustala przyczyny ani nie tworzy znacznika. Przy niezgodności wskazuje ścieżkę i zwraca `1`; różnica może wynikać z lokalnych zmian lub innej wersji ISO i sama nie dowodzi awarii dysku. Odmowa lub błąd również daje `1`, błędne argumenty `2`.
+
 **Tryby zapisu zastępują tablicę partycji i mogą spowodować utratę danych.** Sprawdź model, rozmiar i plan przez `--list` i `--dry-run`. Wybierz **jedno** z poniższych poleceń. Zastąp oba wystąpienia `/dev/sdX` dokładnie tą samą ścieżką całego dysku.
 
 Aby sprawdzić gotowość do instalacji UEFI, uruchom z ISO jako root na pustym dysku bez wykrytych partycji (co najmniej 8706 MiB):

@@ -182,7 +182,8 @@ static void progress(void *context, const install_result_t *r, uint64_t bytes, u
     bool verify = r->stage == STAGE_VERIFY || r->stage == STAGE_VERIFY_COMMIT;
     switch (r->stage) {
     case STAGE_SOURCE:
-        if (request->disk) puts("Verifying live system files before disk preparation...");
+        if (request->mode == INSTALL_VERIFY) puts("Checking the current ISO manifest and live files...");
+        else if (request->disk) puts("Verifying live system files before disk preparation...");
         break;
     case STAGE_GPT:
         if (request->mode != INSTALL_WRITE_GPT) puts("GPT: writing and verifying partition table...");
@@ -279,6 +280,16 @@ static int run(install_request_t request, const char *option) {
         fprintf(stderr, "szpontinstall: source verification failed; target %s was not modified\n", disk);
         return 1;
     }
+    if (mode == INSTALL_VERIFY && (!r.error || r.error == INSTALL_VERIFICATION)) {
+        printf("%s: %s\n", disk, r.inspection == INSPECT_NO_COMMIT
+               ? "Root fstab matches; no commit marker. Installation is uncommitted."
+               : inspection_message(r.inspection));
+        if (r.files == FILES_MATCH) puts("Required files match the current ISO manifest.");
+        else if (r.files == FILES_FAILED)
+            puts("File verification against the current ISO failed. This alone does not prove disk damage.");
+        else puts("Files not checked against the current ISO.");
+        return r.error ? 1 : 0;
+    }
     if (r.error) {
         const char *error = diagnostic(&r, mode);
         if (r.state == DISK_INCOMPLETE && r.stage == STAGE_GPT)
@@ -350,6 +361,7 @@ static void usage(FILE *stream) {
                     "       szpontinstall --verify-source\n"
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --inspect --disk /dev/sdX\n"
+                    "       szpontinstall --verify --disk /dev/sdX\n"
                     "       szpontinstall --preflight --disk /dev/sdX\n"
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
@@ -357,6 +369,7 @@ static void usage(FILE *stream) {
                     "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
+                    "--verify: check installation metadata and required files against this ISO read-only.\n"
                     "--preflight: check UEFI installation readiness without writing or reserving the disk.\n"
                     "--install (root): erase a fresh disk and verify UEFI boot files and the live system.\n"
                     "Both paths must match exactly. Destroys data.\n"
@@ -394,6 +407,8 @@ int main(int argc, char **argv) {
             mode = INSTALL_PLAN;
         } else if (!strcmp(argv[i], "--inspect") && !mode && !list) {
             mode = INSTALL_INSPECT;
+        } else if (!strcmp(argv[i], "--verify") && !mode && !list) {
+            mode = INSTALL_VERIFY;
         } else if (!strcmp(argv[i], "--preflight") && !mode && !list) {
             mode = INSTALL_PREFLIGHT;
         } else if (!strcmp(argv[i], "--list") && !mode && !list) {
@@ -428,9 +443,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "szpontinstall: %s requires matching --disk and --confirm-erase paths\n", option);
         return 2;
     }
-    if ((mode == INSTALL_PREFLIGHT || mode == INSTALL_PLAN || mode == INSTALL_INSPECT) && !disk) {
+    if (mode && !disk) {
         fprintf(stderr, "szpontinstall: %s requires --disk /dev/sdX\n",
-                mode == INSTALL_PREFLIGHT ? "--preflight" : mode == INSTALL_INSPECT ? "--inspect" : "--dry-run");
+                mode == INSTALL_PREFLIGHT ? "--preflight" : mode == INSTALL_INSPECT ? "--inspect" :
+                mode == INSTALL_VERIFY ? "--verify" : "--dry-run");
         return 2;
     }
     if (mode) return run((install_request_t){mode, disk, confirm, inventory_warning}, option);

@@ -895,10 +895,11 @@ static void inspect_attr(const char *path, const char *value) {
     CHECK(file && fprintf(file, "%s\n", value) > 0 && !fclose(file));
 }
 
-static void inspect_inventory(void) {
-    install_request_t request = {.mode = INSTALL_INSPECT, .disk = "/dev/sda"};
+static void inspect_inventory(install_mode_t mode) {
+    install_request_t request = {.mode = mode, .disk = "/dev/sda"};
+    install_error_t unmatched = mode == INSTALL_VERIFY ? INSTALL_VERIFICATION : INSTALL_OK;
     install_result_t r = install_run(&request, NULL, NULL);
-    CHECK(!r.error && r.inspection == INSPECT_UNRECOGNIZED && r.state == DISK_UNCHANGED);
+    CHECK(r.error == unmatched && r.inspection == INSPECT_UNRECOGNIZED && r.state == DISK_UNCHANGED);
     request.confirm_erase = request.disk;
     CHECK(install_run(&request, NULL, NULL).error == INSTALL_INVALID_REQUEST);
     request.confirm_erase = NULL;
@@ -912,7 +913,7 @@ static void inspect_inventory(void) {
     CHECK(install_run(&request, NULL, NULL).error == INSTALL_UNSAFE);
     inspect_attr("block/sda/partition_table", "mbr");
     r = install_run(&request, NULL, NULL);
-    CHECK(!r.error && r.inspection == INSPECT_OTHER_LAYOUT);
+    CHECK(r.error == unmatched && r.inspection == INSPECT_OTHER_LAYOUT);
     inspect_attr("block/sda/partition_table", "gpt");
     inspect_attr("esp/partuuid", "aaaaaaaa-1111-2222-3333-444444444444");
     inspect_attr("root/partuuid", "aaaaaaaa-1111-2222-3333-444444444444");
@@ -924,7 +925,7 @@ static void inspect_inventory(void) {
     inspect_attr("block/root/mounted", "0");
     inspect_attr("block/root/start", "2048");
     r = install_run(&request, NULL, NULL);
-    CHECK(!r.error && r.inspection == INSPECT_OTHER_LAYOUT);
+    CHECK(r.error == unmatched && r.inspection == INSPECT_OTHER_LAYOUT);
     inspect_attr("block/root/start", "1050624");
     request.disk = "/dev/root";
     CHECK(install_run(&request, NULL, NULL).error == INSTALL_UNSAFE);
@@ -934,7 +935,10 @@ static void inspect_inventory(void) {
 }
 
 static void engine_sequence(void) {
-    if (!strcmp(cli_case, "install")) inspect_inventory();
+    if (!strcmp(cli_case, "install")) {
+        inspect_inventory(INSTALL_INSPECT);
+        inspect_inventory(INSTALL_VERIFY);
+    }
     install_request_t request = {.mode = INSTALL_UEFI, .disk = "/dev/sda", .confirm_erase = "/dev/sdb"};
     install_result_t r = install_run(&request, NULL, NULL);
     CHECK(r.error == INSTALL_INVALID_REQUEST && r.stage == STAGE_REQUEST && r.state == DISK_UNCHANGED);

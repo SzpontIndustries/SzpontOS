@@ -461,8 +461,12 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
     return deploy && r->publication != PUBLICATION_READY ? INSTALL_PUBLICATION : INSTALL_OK;
 }
 
+static bool inspecting(install_mode_t mode) {
+    return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY;
+}
+
 static install_error_t inspect_disk(run_t *run, const device_t *disk, const device_t *list,
-                                    int count, install_target_t *target) {
+                                    int count, install_target_t *target, install_manifest_t **manifest) {
     install_result_t *r = &run->result;
     r->detail = check_disk(disk, true);
     if (r->detail) return INSTALL_UNSAFE;
@@ -501,10 +505,15 @@ static install_error_t inspect_disk(run_t *run, const device_t *disk, const devi
     }
     r->detail = select_root(r, list, count, root);
     if (r->detail) return INSTALL_ROOT;
+    if (manifest) {
+        begin(run, STAGE_SOURCE);
+        *manifest = install_manifest_load();
+        if (!*manifest) return INSTALL_SOURCE;
+    }
     begin(run, STAGE_MOUNTPOINT);
     if (install_target_create(target)) return INSTALL_TARGET;
     begin(run, STAGE_INSPECT);
-    r->inspection = install_inspect_root(r->root_path, r->partuuid, target);
+    install_inspect_root(r, target, manifest ? *manifest : NULL, deployment_progress, run);
     if (*target == TARGET_MOUNTED) return INSTALL_CLEANUP;
     if (r->inspection == INSPECT_UNKNOWN) {
         r->detail = "cannot safely read Ext2 installation metadata";
@@ -524,7 +533,14 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         for (int i = 0; i < count; i++)
             if (!strcmp(list[i].name, disk + 5)) d = &list[i];
         if (!d) return INSTALL_NOT_FOUND;
-        if (mode == INSTALL_INSPECT) return inspect_disk(run, d, list, count, target);
+        if (inspecting(mode)) {
+            install_error_t error = inspect_disk(run, d, list, count, target,
+                                                 mode == INSTALL_VERIFY ? manifest : NULL);
+            if (!error && mode == INSTALL_VERIFY &&
+                (r->inspection != INSPECT_COMMITTED || r->files != FILES_MATCH))
+                return INSTALL_VERIFICATION;
+            return error;
+        }
         r->detail = plan_layout(d, &r->plan);
         if (r->detail) return INSTALL_UNSAFE;
         r->table = d->table;
@@ -609,7 +625,7 @@ install_result_t install_run(const install_request_t *request, install_progress_
     int count = 0;
     if (mode != INSTALL_VERIFY_SOURCE) {
         begin(&run, STAGE_PLAN);
-        count = enumerate(&list, request->inventory_warning, mode == INSTALL_INSPECT);
+        count = enumerate(&list, request->inventory_warning, inspecting(mode));
         if (count < 0) {
             r->error = INSTALL_ENUMERATION;
             return *r;
@@ -625,8 +641,9 @@ install_result_t install_run(const install_request_t *request, install_progress_
     install_boot_release(boot);
     free(manifest);
     free(list);
-    if (mode == INSTALL_INSPECT && (cleanup || r->error == INSTALL_CLEANUP)) {
+    if (inspecting(mode) && (cleanup || r->error == INSTALL_CLEANUP)) {
         r->inspection = INSPECT_UNKNOWN;
+        r->files = FILES_UNCHECKED;
         r->error = INSTALL_CLEANUP;
     } else if (cleanup && !r->error) r->error = INSTALL_CLEANUP;
     else r->stage = last;

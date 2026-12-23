@@ -358,6 +358,10 @@ static int commit_pass(const install_root_t *root, bool verify) {
     return write_generated(&marker, path, text);
 }
 
+static int verify_files(const install_manifest_t *m, deploy_progress_t progress, void *context) {
+    return populate(m, LIVE_ROOT, TARGET, true, progress, context);
+}
+
 static int mounted_pass(const install_manifest_t *m, const install_root_t *root, const fstab_t *table,
                         enum deploy_phase phase, bool commit, deploy_progress_t progress, void *context) {
     bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
@@ -372,8 +376,8 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
             install_requirements_t need;
             if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", TARGET);
             if (!install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
-        }
-        if (populate(m, LIVE_ROOT, TARGET, verify, progress, context)) return -1;
+            if (populate(m, LIVE_ROOT, TARGET, false, progress, context)) return -1;
+        } else if (verify_files(m, progress, context)) return -1;
         if (deploy_fstab(table, TARGET "/" FSTAB, verify)) return -1;
     }
     if (verify) return 0;
@@ -434,20 +438,25 @@ static install_inspection_t inspect_metadata(const char *uuid) {
     }
 }
 
-install_inspection_t install_inspect_root(const char *device, const char *uuid, install_target_t *target) {
-    if (*target != TARGET_PRIVATE) return INSPECT_UNKNOWN;
-    if (mount(device, TARGET, "ext2", MS_RDONLY, NULL)) {
-        io_failure("mount Ext2 read-only", device);
-        return INSPECT_UNKNOWN;
+void install_inspect_root(install_result_t *r, install_target_t *target,
+                          const install_manifest_t *m, deploy_progress_t progress, void *context) {
+    if (*target != TARGET_PRIVATE) return;
+    if (mount(r->root_path, TARGET, "ext2", MS_RDONLY, NULL)) {
+        io_failure("mount Ext2 read-only", r->root_path);
+        return;
     }
     *target = TARGET_MOUNTED;
-    install_inspection_t result = inspect_metadata(uuid);
+    r->inspection = inspect_metadata(r->partuuid);
+    if (m && (r->inspection == INSPECT_COMMITTED || r->inspection == INSPECT_NO_COMMIT ||
+              r->inspection == INSPECT_INVALID_COMMIT)) {
+        if (progress) progress(context, VERIFY_SYSTEM, m->bytes, 0, m->count);
+        r->files = verify_files(m, progress, context) ? FILES_FAILED : FILES_MATCH;
+    }
     if (umount(TARGET)) {
         io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
-        return INSPECT_UNKNOWN;
+        return;
     }
     *target = TARGET_PRIVATE;
-    return result;
 }
 
 int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,

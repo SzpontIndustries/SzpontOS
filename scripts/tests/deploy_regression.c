@@ -42,7 +42,7 @@ static int no_space(struct statfs *stats) {
 _Static_assert(sizeof(TARGET "/") == sizeof("/install/"), "production path budget");
 #define MARKER TARGET "/etc/szpontinstall.commit"
 enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT, BUSY,
-             MOUNT_ERROR, WRONG_MODE };
+             MOUNT_ERROR, WRONG_MODE, WRONG_OWNER };
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
 static ino_t partition, marker_inode;
@@ -65,6 +65,7 @@ static int mock_fstat(int fd, struct stat *st) {
 static int mock_lstat(const char *path, struct stat *st) {
     if (!strcmp(path, TARGET) && getenv("TEST_INSPECT_ERROR")) { errno = EIO; return -1; }
     int rc = lstat(path, st);
+    if (!rc && fault == WRONG_OWNER && !strcmp(path, TARGET "/bin/sh")) st->st_uid++;
     if (!rc && (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab")))
         st->st_uid = st->st_gid = 0;
     return rc;
@@ -425,6 +426,61 @@ static void inspect_case(install_inspection_t expected, install_error_t error) {
     assert((access(TARGET, F_OK) == 0) == (error == INSTALL_TARGET || fault == BUSY));
 }
 
+static void verify_case(install_inspection_t metadata, install_files_t files, install_error_t error) {
+    install_request_t request = {.mode = INSTALL_VERIFY, .disk = "/dev/sda"};
+    unsigned before = mounts;
+    install_result_t r = install_run(&request, NULL, NULL);
+    assert(r.error == error && r.inspection == metadata && r.files == files);
+    assert(r.state == DISK_UNCHANGED && r.publication == PUBLICATION_NONE && !target_opens && !syncs);
+    assert(mounts == before + 1 && mounts == unmounts);
+    assert((access(TARGET, F_OK) == 0) == (fault == BUSY));
+}
+
+static void verification_tests(void) {
+    inspecting = 1;
+    const char *shell = "inspected/bin/sh", *link = "inspected/lib/libpthread.so";
+    const char *marker = "inspected/" INSTALL_COMMIT_PATH;
+    struct stat st;
+    assert(!lstat(marker, &st));
+    marker_inode = st.st_ino;
+    char *args[] = {"szpontinstall", "--verify", "--disk", "/dev/sda", NULL};
+    assert(!installer_main(4, args));
+    verify_case(INSPECT_COMMITTED, FILES_MATCH, INSTALL_OK);
+    fault = WRONG_MODE;
+    verify_case(INSPECT_UNKNOWN, FILES_UNCHECKED, INSTALL_ROOT);
+    fault = WRONG_OWNER;
+    verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
+    fault = NONE;
+    assert(!rename(shell, "saved-sh"));
+    verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
+    assert(!mkdir(shell, 0751));
+    verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
+    assert(!rmdir(shell) && !rename("saved-sh", shell) && !chmod(shell, 0644));
+    verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
+    assert(!chmod(shell, 0751));
+    corrupt(shell, 0);
+    assert(installer_main(4, args) == 1);
+    verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
+    int fd = open(shell, O_WRONLY);
+    assert(fd >= 0 && write(fd, "\0", 1) == 1 && !close(fd));
+    assert(!unlink(link) && !symlink("libm.so", link));
+    verify_case(INSPECT_COMMITTED, FILES_FAILED, INSTALL_VERIFICATION);
+    assert(!unlink(link) && !symlink("libc.so", link));
+    marker_fault = BAD_UID;
+    verify_case(INSPECT_INVALID_COMMIT, FILES_MATCH, INSTALL_VERIFICATION);
+    marker_fault = MARKER_OK;
+    assert(!rename(marker, "saved-marker"));
+    assert(installer_main(4, args) == 1);
+    verify_case(INSPECT_NO_COMMIT, FILES_MATCH, INSTALL_VERIFICATION);
+    assert(lstat(marker, &st) && errno == ENOENT && !rename("saved-marker", marker));
+    assert(!rename("inspected/etc/fstab", "saved-table"));
+    verify_case(INSPECT_INVALID_FSTAB, FILES_UNCHECKED, INSTALL_VERIFICATION);
+    assert(!rename("saved-table", "inspected/etc/fstab"));
+    fault = BUSY;
+    verify_case(INSPECT_UNKNOWN, FILES_UNCHECKED, INSTALL_CLEANUP);
+    assert(!rename(TARGET, "inspected"));
+}
+
 static void inspection_tests(void) {
     inspecting = 1;
     struct stat st;
@@ -462,6 +518,10 @@ static void inspection_tests(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "verify-tests")) {
+        verification_tests();
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "inspect-tests")) {
         inspection_tests();
         return 0;
