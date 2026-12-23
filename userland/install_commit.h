@@ -13,6 +13,9 @@
 #define INSTALL_COMMIT_OPTION "szpontinstall.require_commit"
 #define INSTALL_COMMIT_PREFIX "SZPONTINSTALL 1\nPARTUUID="
 #define INSTALL_COMMIT_SIZE (sizeof(INSTALL_COMMIT_PREFIX) - 1 + 36 + 1)
+#define INSTALL_COMMIT_UID 0
+#define INSTALL_COMMIT_GID 0
+#define INSTALL_COMMIT_MODE 0644
 
 static inline bool canonical_partuuid(const char *uuid) {
     bool nonzero = false;
@@ -28,14 +31,23 @@ static inline bool canonical_partuuid(const char *uuid) {
     return nonzero && !uuid[36];
 }
 
+static inline bool valid_commit_metadata(const struct stat *st) {
+    return S_ISREG(st->st_mode) && st->st_uid == INSTALL_COMMIT_UID && st->st_gid == INSTALL_COMMIT_GID &&
+           (st->st_mode & 07777) == INSTALL_COMMIT_MODE && st->st_size == INSTALL_COMMIT_SIZE;
+}
+
 static inline bool valid_install_commit(const char *path, const char *uuid) {
     char expected[INSTALL_COMMIT_SIZE + 1], data[sizeof(expected)];
     struct stat st;
     if (!canonical_partuuid(uuid) ||
         snprintf(expected, sizeof(expected), INSTALL_COMMIT_PREFIX "%s\n", uuid) != INSTALL_COMMIT_SIZE ||
-        lstat(path, &st) || !S_ISREG(st.st_mode) || st.st_size != INSTALL_COMMIT_SIZE) return false;
+        lstat(path, &st) || !valid_commit_metadata(&st)) return false;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return false;
+    if (fstat(fd, &st) || !valid_commit_metadata(&st)) {
+        close(fd);
+        return false;
+    }
     size_t used = 0;
     while (used < sizeof(data)) {
         ssize_t n = read(fd, data + used, sizeof(data) - used);

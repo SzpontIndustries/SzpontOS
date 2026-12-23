@@ -37,11 +37,20 @@ static int no_space(struct statfs *stats) {
 enum fault { NONE, LOW_BLOCKS, LOW_INODES, BAD_SYSTEM, BAD_UUID, SHORT_COMMIT, SYNC_ERROR, BAD_COMMIT };
 static enum fault fault;
 static unsigned mounts, unmounts, syncs;
-static ino_t partition;
+static ino_t partition, marker_inode;
+static enum { MARKER_OK, BAD_UID, BAD_GID, FSTAT_ERROR } marker_fault;
+static int marker_fd;
 
 static int mock_fstat(int fd, struct stat *st) {
     int rc = fstat(fd, st);
     if (!rc && st->st_ino == partition) st->st_mode = S_IFBLK;
+    if (!rc && st->st_ino == marker_inode) {
+        marker_fd = fd;
+        if (marker_fault == FSTAT_ERROR) { errno = EIO; return -1; }
+        /* Simulate a metadata change after a successful root:root lstat. */
+        st->st_uid = marker_fault == BAD_UID ? 1000 : 0;
+        st->st_gid = marker_fault == BAD_GID ? 1000 : 0;
+    }
     return rc;
 }
 
@@ -55,6 +64,11 @@ static int mock_lstat(const char *path, struct stat *st) {
 static int mock_chown(const char *path, uid_t uid, gid_t gid) {
     if (!strcmp(path, MARKER) || !strcmp(path, TARGET "/etc/fstab")) {
         assert(!uid && !gid);
+        if (!strcmp(path, MARKER)) {
+            struct stat st;
+            assert(!lstat(path, &st));
+            marker_inode = st.st_ino;
+        }
         return 0;
     }
     return chown(path, uid, gid);
@@ -254,6 +268,26 @@ static void metadata_tests(install_manifest_t *m) {
     assert(!make_fstab(&table, &root));
 }
 
+static void commit_metadata_tests(const install_root_t *root) {
+    for (marker_fault = BAD_UID; marker_fault <= FSTAT_ERROR; marker_fault++) {
+        marker_fd = -1;
+        assert(!valid_install_commit(MARKER, root->partuuid));
+        assert(marker_fd >= 0 && fcntl(marker_fd, F_GETFD) == -1 && errno == EBADF);
+        assert(commit_pass(root, true) < 0);
+    }
+    marker_fault = MARKER_OK;
+    const mode_t modes[] = {0600, 0664, 0777, 04644, 02644, 01644};
+    for (unsigned i = 0; i < sizeof(modes) / sizeof(*modes); i++) {
+        assert(!chmod(MARKER, modes[i]));
+        assert(!valid_install_commit(MARKER, root->partuuid));
+        assert(commit_pass(root, true) < 0);
+    }
+    assert(!chmod(MARKER, 0644) && valid_install_commit(MARKER, root->partuuid));
+    assert(!rename(MARKER, MARKER ".saved") && !symlink("szpontinstall.commit.saved", MARKER));
+    assert(!valid_install_commit(MARKER, root->partuuid));
+    assert(!rename(MARKER ".saved", MARKER));
+}
+
 static void commit_tests(install_manifest_t *m) {
     install_root_t root = {.partuuid = "01234567-89ab-4cde-8012-3456789abcde"};
     root.ext2_uuid[15] = 1;
@@ -282,11 +316,11 @@ static void commit_tests(install_manifest_t *m) {
         if (mounts == 2) assert(access(MARKER, F_OK) && errno == ENOENT);
         if (mounts == 4 && fault == NONE) {
             assert(valid_install_commit(MARKER, root.partuuid));
+            commit_metadata_tests(&root);
             assert(!valid_install_commit(MARKER, "11234567-89ab-4cde-8012-3456789abcde"));
             assert(!truncate(MARKER, INSTALL_COMMIT_SIZE + 1) && !valid_install_commit(MARKER, root.partuuid));
             assert(!truncate(MARKER, INSTALL_COMMIT_SIZE - 1) && !valid_install_commit(MARKER, root.partuuid));
             assert(!unlink(MARKER) && !valid_install_commit(MARKER, root.partuuid));
-            assert(!symlink("fstab", MARKER) && !valid_install_commit(MARKER, root.partuuid));
         }
         char saved[32];
         snprintf(saved, sizeof(saved), "pass-%u", i);

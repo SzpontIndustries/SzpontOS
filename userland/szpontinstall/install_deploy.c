@@ -290,11 +290,10 @@ static int deploy_fstab(const fstab_t *table, const char *path, bool verify) {
 
 static int commit_pass(const install_root_t *root, bool verify) {
     const char *path = TARGET "/" INSTALL_COMMIT_PATH;
-    entry_t marker = {.kind = 'f', .mode = 0644, .size = INSTALL_COMMIT_SIZE};
-    if (verify) {
-        if (check_entry(&marker, path, true)) return -1;
+    if (verify)
         return valid_install_commit(path, root->partuuid) ? 0 : fail("commit verification failed", path);
-    }
+    const entry_t marker = {.kind = 'f', .uid = INSTALL_COMMIT_UID, .gid = INSTALL_COMMIT_GID,
+                            .mode = INSTALL_COMMIT_MODE, .size = INSTALL_COMMIT_SIZE};
     char text[INSTALL_COMMIT_SIZE + 1];
     if (snprintf(text, sizeof(text), INSTALL_COMMIT_PREFIX "%s\n", root->partuuid) != INSTALL_COMMIT_SIZE)
         return fail("invalid commit length", path);
