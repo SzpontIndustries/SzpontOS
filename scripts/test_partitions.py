@@ -636,7 +636,7 @@ def verify_all_cli(work, image, guid, offset):
     good = shell.read_bytes()
     config = 'boot/limine/limine.conf'
 
-    def check(esp, root, reason=None):
+    def check(esp, root, reason=None, *, area=None):
         env = dict(os.environ, TEST_ESP_IMAGE='missing' if esp == 'error' else str(image),
                    TEST_ESP_RESULT=esp, TEST_ROOT_RESULT=root)
         before = sparse_digest(image), shell.read_bytes()
@@ -645,8 +645,16 @@ def verify_all_cli(work, image, guid, offset):
         require(result.returncode == int(esp != 'match' or root != 'match'), result)
         require(before == (sparse_digest(image), shell.read_bytes()) and not (work / 'mountdir').exists(), result)
         for part, status in [('ESP', esp), ('Ext2', root)]:
-            label = {config: 'mismatch', 'cleanup': 'error', 'skip': 'not run'}.get(status, status)
+            label = {config: 'mismatch', 'cleanup': 'error', 'skip': 'not run',
+                     'missing-marker': 'mismatch', 'invalid-marker': 'mismatch'}.get(status, status)
             require(f'/dev/sda: {part}: {label}' in result.stdout.splitlines(), result)
+        hints = [line for line in (result.stdout + '\n' + result.stderr).splitlines() if 'Recovery:' in line]
+        expected = []
+        if area:
+            expected = [f'Recovery: Back up your data. Use the original installation ISO to check the {area}.']
+        elif esp == root == 'match':
+            expected = ['Recovery: Try a UEFI boot without the ISO. Bootability is not guaranteed.']
+        require(hints == expected, result)
         if esp == config:
             require(f'ESP: file content mismatch: {config}' in result.stderr, result)
         if reason:
@@ -661,10 +669,20 @@ def verify_all_cli(work, image, guid, offset):
         for esp in ('match', config):
             if esp == config:
                 os.pwrite(disk.fileno(), bytes([byte[0] ^ 1]), offset)
-            check(esp, 'match')
+            check(esp, 'match', area='ESP metadata and boot files' if esp == config else None)
             shell.write_bytes(b'!' + good[1:])
-            check(esp, 'mismatch', 'content verification failed')
+            check(esp, 'mismatch', 'content verification failed',
+                  area='metadata and files on both ESP and Ext2' if esp == config else 'Ext2 metadata and files')
             shell.write_bytes(good)
+            marker = etc / 'szpontinstall.commit'
+            marker.rename(work / 'saved-marker')
+            area = ('ESP and ' if esp == config else '') + 'uncommitted Ext2 installation'
+            check(esp, 'missing-marker', area=area)
+            require(not marker.exists(), marker)
+            marker.write_text('invalid\n')
+            check(esp, 'invalid-marker', area=area)
+            require(marker.read_text() == 'invalid\n', marker)
+            (work / 'saved-marker').replace(marker)
         check(config, 'error', 'cannot safely read Ext2')
         check(config, 'cleanup', 'private mountpoint cleanup failed')
         os.pwrite(disk.fileno(), byte, offset)

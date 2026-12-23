@@ -332,6 +332,26 @@ static const char *check_status(install_check_t status) {
     }
 }
 
+static void print_recovery(const install_result_t *r) {
+    install_check_t esp = r->esp.check.status, root = r->root.check.status;
+    if ((esp != CHECK_MATCH && esp != CHECK_MISMATCH) ||
+        (root != CHECK_MATCH && root != CHECK_MISMATCH)) return;
+
+    const char *area;
+    if (r->root.inspection == INSPECT_NO_COMMIT || r->root.inspection == INSPECT_INVALID_COMMIT) {
+        area = esp == CHECK_MISMATCH ? "ESP and uncommitted Ext2 installation" : "uncommitted Ext2 installation";
+    } else if (root == CHECK_MISMATCH) {
+        area = esp == CHECK_MISMATCH ? "metadata and files on both ESP and Ext2" : "Ext2 metadata and files";
+    } else if (esp == CHECK_MISMATCH) {
+        area = "ESP metadata and boot files";
+    } else {
+        if (r->root.inspection == INSPECT_COMMITTED && r->root.files == FILES_MATCH)
+            puts("Recovery: Try a UEFI boot without the ISO. Bootability is not guaranteed.");
+        return;
+    }
+    printf("Recovery: Back up your data. Use the original installation ISO to check the %s.\n", area);
+}
+
 static void print_checks(const install_request_t *request, const install_result_t *r) {
     const install_esp_result_t *esp = &r->esp;
     const install_root_result_t *root = &r->root;
@@ -369,6 +389,7 @@ static int run(install_request_t request, const char *option) {
     }
     if (mode == INSTALL_VERIFY_ALL) {
         print_checks(&request, &r);
+        print_recovery(&r);
         if (r.esp.check.status != CHECK_NOT_RUN) return r.error ? 1 : 0;
     }
     if (r.error == INSTALL_SOURCE) {

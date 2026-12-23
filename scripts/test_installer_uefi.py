@@ -565,6 +565,14 @@ def check_all_output(output, esp_changed, root_changed):
     lines = output.splitlines()
     checks = [line for line in lines if "ESP:" in line or "Ext2:" in line]
     require(sorted(checks) == sorted(expected), f"expected {expected}\n{output}")
+    recovery = "Recovery: Try a UEFI boot without the ISO. Bootability is not guaranteed."
+    if esp_changed or root_changed:
+        area = "ESP metadata and boot files" if esp_changed else "Ext2 metadata and files"
+        if esp_changed and root_changed:
+            area = "metadata and files on both ESP and Ext2"
+        recovery = f"Recovery: Back up your data. Use the original installation ISO to check the {area}."
+    require([line for line in lines if "Recovery:" in line] == [recovery],
+            f"expected exactly one {recovery}\n{output}")
     root = "\n".join(line for line in lines if line not in checks)
     check_root_output(root, INSPECTION_MESSAGES["committed"], "failed" if root_changed else "match")
 

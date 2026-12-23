@@ -190,6 +190,19 @@ Z bieżącego ISO wskaż cały niezamontowany dysk. Instalator raz odczytuje inw
 
 Dla każdej partycji zobaczysz osobny wynik: `match` (zgodność), `mismatch` (niezgodność) lub `error` (błąd wykonania). Błąd odmontowania lub usuwania `/install` unieważnia wynik Ext2, ale zachowuje diagnozę ESP. Kod `0` wymaga dwóch wyników `match` i poprawnego sprzątania. Kod `1` oznacza odmowę, niezgodność lub błąd. Brak `--disk`, dodatkowy tryb lub `--confirm-erase` daje kod `2`. Kontrola nie zastępuje próby rozruchu bez ISO.
 
+Po zakończeniu obu kontroli jedna linia `Recovery:` podpowiada, co zrobić dalej. Przy `not run`, błędzie wykonania lub błędzie sprzątania instalator pomija tę wskazówkę.
+
+| ESP | Ext2 | Zalecenie |
+|---|---|---|
+| `match` | `match` | Spróbuj rozruchu UEFI bez ISO. Zgodność nie gwarantuje rozruchu. |
+| `mismatch` | `match` | Sprawdź metadane ESP i pliki rozruchowe. |
+| `match` | `mismatch` | Sprawdź metadane i wymagane pliki Ext2. |
+| `mismatch` | `mismatch` | Sprawdź metadane i pliki obu partycji. |
+
+Przy każdej niezgodności najpierw zabezpiecz dane. Do diagnostyki użyj tego samego obrazu ISO, z którego wykonano instalację. Różnice względem bieżącego ISO nie dowodzą awarii dysku.
+
+Jeśli znacznika zatwierdzenia brakuje lub jest niepoprawny, `Recovery:` wskazuje niezatwierdzoną instalację Ext2, nawet gdy wymagane pliki są zgodne z ISO. Przy równoczesnej niezgodności ESP wskazuje też tę partycję. Nie twórz znacznika ręcznie.
+
 ## Generator obrazu CLI na hoście
 
 Na Linuksie uruchom `bash scripts/setup_linux.sh` (instalacja pakietów używa `sudo`).

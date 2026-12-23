@@ -790,8 +790,8 @@ static int verify_all(int argc, char **argv) {
     if (!strcmp(root, "cleanup")) fault = BUSY;
     if (!strcmp(root, "error")) fault = WRONG_MODE;
     struct stat st;
-    assert(!lstat("inspected/" INSTALL_COMMIT_PATH, &st));
-    marker_inode = st.st_ino;
+    if (!lstat("inspected/" INSTALL_COMMIT_PATH, &st)) marker_inode = st.st_ino;
+    else assert(!strcmp(root, "missing-marker") && errno == ENOENT);
     unsigned before = open_descriptors();
     install_request_t request = {.mode = INSTALL_VERIFY_ALL, .disk = argv[3]};
     install_result_t r = install_run(&request, NULL, NULL);
@@ -817,6 +817,10 @@ static int verify_all(int argc, char **argv) {
         } else if (fault == WRONG_MODE) {
             assert(r.root.check.status == CHECK_ERROR && r.error == INSTALL_ROOT &&
                    r.stage == STAGE_INSPECT && r.detail == r.root.check.detail && r.detail);
+        } else if (!strcmp(root, "missing-marker") || !strcmp(root, "invalid-marker")) {
+            assert(r.root.check.status == CHECK_MISMATCH && r.root.check.stage == STAGE_INSPECT);
+            assert(r.root.inspection == (!strcmp(root, "missing-marker") ? INSPECT_NO_COMMIT : INSPECT_INVALID_COMMIT));
+            assert(r.root.files == FILES_MATCH && r.root.fstab == FSTAB_VALID);
         } else {
             bool match = !strcmp(root, "match");
             assert(r.root.check.status == (match ? CHECK_MATCH : CHECK_MISMATCH));

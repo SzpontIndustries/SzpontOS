@@ -107,13 +107,29 @@ class AllVerificationTest(unittest.TestCase):
     cleanup = ["rootfs on / type ramfs", "bin etc usr"]
     hint = "Next step: szpontinstall --verify-all --disk /dev/sda"
     inspection = [f"{COMMITTED}\n{hint}", *cleanup]
+    backup = "Recovery: Back up your data. Use the original installation ISO to check the "
+    recovery = {
+        (False, False): "Recovery: Try a UEFI boot without the ISO. Bootability is not guaranteed.",
+        (True, False): backup + "ESP metadata and boot files.",
+        (False, True): backup + "Ext2 metadata and files.",
+        (True, True): backup + "metadata and files on both ESP and Ext2.",
+    }
 
     def response(self, esp, root):
         return "\n".join([SOURCE, START, ERROR if root else DONE,
                           "/dev/sda: ESP: " + ("mismatch" if esp else "match"),
                           self.esp_error if esp else "",
                           "/dev/sda: Ext2: " + ("mismatch" if root else "match"),
-                          COMMITTED, FAILED if root else MATCH])
+                          COMMITTED, FAILED if root else MATCH, self.recovery[esp, root]])
+
+    def test_requires_one_correct_recovery(self):
+        for (esp, root), hint in self.recovery.items():
+            output = self.response(esp, root)
+            for replacement in ("", hint + "\n" + hint, *self.recovery.values()):
+                if replacement == hint:
+                    continue
+                with self.subTest(esp=esp, root=root, replacement=replacement), self.assertRaises(RuntimeError):
+                    check_all_output(output.replace(hint, replacement), esp, root)
 
     @patch("test_installer_uefi.Guest")
     @patch("test_installer_uefi.boot_variant")
