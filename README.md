@@ -224,6 +224,73 @@ Przy późniejszej kontroli z tego samego ISO wybierz profil instalacji. Przykł
 
 Zgodność z manifestem nie gwarantuje rozruchu UEFI. Sprawdź go bez ISO.
 
+### Diagnostyka trzech rozruchów CLI
+
+**Szybkie testy na hoście, bez QEMU i OVMF.** Wybierz pojedynczy test lub cały
+zestaw hostowy. Test obrazu Ext2 wymaga Pythona 3 oraz `mke2fs`, `debugfs`
+i `e2fsck` z e2fsprogs. Nie wymaga montowania obrazu ani uprawnień roota.
+
+```sh
+make check-homecheck-host          # zapis i odzyskiwanie UTF-8 w programie homecheck
+make check-installer-cli-ext2-host # trzy stany plików na tymczasowym obrazie Ext2
+make check-installer-m3-host       # zestaw hostowy M3, w tym oba testy powyżej
+```
+
+**Pełna kwalifikacja UEFI** wymaga QEMU i OVMF. Sprawdź narzędzia, a następnie
+uruchom kwalifikację z katalogu głównego repozytorium:
+
+```sh
+make check-uefi-tools
+make check-installer-m3
+```
+
+W etapie `uefi` ten sam zainstalowany dysk startuje trzy razy bez ISO.
+Tylko w `second` dodatkowy `spare.img` zajmuje `/dev/sda`. Zmiana nazwy
+dysku jest oczekiwana; `root=PARTUUID=…` musi pozostać ten sam.
+
+| Faza | Partycja `/` | Polecenie gościa | Log konsoli na hoście |
+|---|---|---|---|
+| `first` | `/dev/sda2` | `homecheck create` | `build/cli/uefi-1cpu-installer-first.log` |
+| `second` | `/dev/sdb2` | `homecheck update` | `build/cli/uefi-4cpu-installer-second.log` |
+| `third` | `/dev/sda2` | `homecheck verify-updated` | `build/cli/uefi-1cpu-installer-third.log` |
+
+W logu szukaj `[BOOT] Starting /bin/init from /dev/sda2 as PID 1`
+(w `second`: `/dev/sdb2`), montowania `/` jako `type ext2 (rw)` i linii
+`HOMECHECK_PASS uid=1000 gid=1000`. Po każdym `poweroff` host dodatkowo
+sprawdza Ext2. Wynik całej kwalifikacji to `PASS M3` lub, przy błędzie etapu,
+`FAIL M3`. Zobacz sekcję `Logs` i raport `build/cli/m3-report.json`.
+
+**Co ma przetrwać restart?** `first` tworzy oba pliki, `second` sprawdza
+poprzednią treść i atomowo zastępuje pliki, a `third` tylko je odczytuje.
+Każde `\n` oznacza jeden bajt LF, także na końcu pliku.
+
+| Plik w systemie gościa | Po `first` | Po `second` i `third` |
+|---|---|---|
+| `/home/szpont/Documents/cli-check.txt` | `Zażółć gęślą jaźń\nWersja 1\n` | `Zażółć gęślą jaźń\nSzpontOS\n` |
+| `/home/szpont/.config/szpontos/appearance.conf` | `theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n` | `theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n` |
+
+**Jak odczytać błąd hosta?** Zacznij od fazy i ścieżki w komunikacie.
+
+- `first differing byte offset` liczy bajty pliku od zera, nie znaki UTF-8.
+  Zamiana `ż` na `ź` daje offset `3` mimo identycznych długości `expected` i
+  `actual`. Przy zgodnym początku offset wskazuje pierwszy brakujący lub
+  nadmiarowy bajt. Obie wersje dokumentu są równie długie: `Wersja 1` po
+  aktualizacji oznacza, że zachował się szkic.
+- `persistent bytes` dla `appearance.conf` z offsetem `6` wskazuje początek
+  wartości `theme`. Jeśli po poprawnym `second` w `third` wrócił `light`
+  zamiast `dark`, ustawienia się cofnęły.
+- `persistent metadata` lub `expected regular 0600 1000:1000` oznacza błąd
+  typu, trybu lub właściciela. Oba pliki muszą być zwykłe, z jednym dowiązaniem
+  (`Links: 1`). Numer inode każdego pliku musi zmienić się w `second`
+  i pozostać taki sam w `third`.
+- `cli-check.txt.new` w `Documents` lub `.szpont-XXXXXX` w katalogu ustawień
+  po wyłączeniu wskazuje na niedokończony zapis lub sprzątanie. Osobny test
+  celowo zostawia `.recover-zażółć.new` w `first` (`HOMECHECK_INTERRUPTED phase=utf8-crash`);
+  w `second` oczekuj `HOMECHECK_PASS phase=utf8-recover`.
+
+Szczegóły: [kontrakt trzech rozruchów CLI](docs/testy-instalatora.md#trzy-rozruchy-cli-i-atomowa-aktualizacja-ustawień-oraz-dokumentu-utf-8),
+[kwalifikacja M3](docs/testy-instalatora.md#kwalifikacja-m3) i [raport i artefakty](docs/testy-instalatora.md#raport-i-artefakty).
+
 ### Diagnostyka trwałości zainstalowanego desktopu
 
 Po instalacji desktopu wykonaj na hoście szybki test rozruchu i zapisu:

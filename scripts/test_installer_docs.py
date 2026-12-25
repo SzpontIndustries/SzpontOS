@@ -12,6 +12,8 @@ from test_partitions import compile_installer_host
 ROOT = Path(__file__).resolve().parents[1]
 GUIDES = ('docs/instalacja.md', 'docs/testy-instalatora.md')
 GUI_GUIDES = ('README.md', 'docs/instalacja.md')
+CLI_TARGETS = ('check-homecheck-host', 'check-installer-cli-ext2-host',
+               'check-installer-m3-host', 'check-uefi-tools', 'check-installer-m3')
 GUI_RESULT = re.compile(r'/usr/bin/szpontinstall-gui[ \t]*;[ \t]*echo[ \t]+\$\?')
 PROFILE_MODES = {'--interactive', '--verify-source', '--preflight', '--deploy',
                  '--install', '--verify', '--verify-all'}
@@ -90,8 +92,25 @@ def command_problems(example, modes, targets):
         yield from installer_problems(words[1:], modes)
     if command == 'make':
         for goal in words[1:]:
-            if goal.startswith('check-installer-') and goal not in targets:
+            if (goal.startswith('check-installer-') or goal in CLI_TARGETS) and goal not in targets:
                 yield f'unknown Makefile target: {goal}'
+
+
+def cli_boot_problems(text):
+    for section in re.split(r'^#{1,6}\s+', text, flags=re.MULTILINE):
+        if 'docs/testy-instalatora.md#trzy-rozruchy-cli-' not in section:
+            continue
+        commands = {line.partition('#')[0].strip()
+                    for block in re.findall(r'```sh\n(.*?)```', section, re.DOTALL)
+                    for line in block.splitlines()}
+        for goal in CLI_TARGETS:
+            if f'make {goal}' not in commands:
+                yield f'missing CLI boot command: make {goal}'
+        for action in ('create', 'update', 'verify-updated'):
+            if f'`homecheck {action}`' not in section:
+                yield f'missing CLI guest command: homecheck {action}'
+        return
+    yield 'missing link to the three CLI boots contract'
 
 
 def gui_problems(text, log):
@@ -141,7 +160,7 @@ def main():
     if '--help' in help_text.split():
         modes.add('--help')
     makefile = (ROOT / 'Makefile').read_text(encoding='utf-8')
-    targets = set(re.findall(r'^(check-installer-[\w-]+)[ \t]*:', makefile, re.MULTILINE))
+    targets = set(re.findall(r'^(check-[\w-]+)[ \t]*:', makefile, re.MULTILINE))
     header = (ROOT / 'userland/szpontinstall/install_gui_controller.h').read_text(encoding='utf-8')
     log = re.search(r'^#define\s+INSTALL_GUI_LOG\s+"([^"]+)"', header, re.MULTILINE)
     if not log:
@@ -156,6 +175,8 @@ def main():
     for doc in ('README.md', *GUIDES):
         text = (ROOT / doc).read_text(encoding='utf-8')
         errors.extend(check_document(doc, text, modes, targets))
+        if doc == 'README.md':
+            errors.extend(f'{doc}: {problem}' for problem in cli_boot_problems(text))
         if doc in GUI_GUIDES:
             problems = list(gui_problems(text, log[1]))
             errors.extend(f'{doc}: {problem}' for problem in problems)
