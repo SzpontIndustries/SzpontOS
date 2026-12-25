@@ -527,7 +527,8 @@ def wait_for_document(guest, document: DesktopFile, timeout=10):
     path, expected = document.path, document.text
     deadline = time.monotonic() + timeout
     count = str(document.size)
-    failure = f"SzpontEdit save timeout after {timeout}s: {path}, expected {expected!r} ({count} bytes)"
+    preview = repr(expected) if len(expected) <= 128 else f"{expected[:64]!r}...{expected[-64:]!r}"
+    failure = f"SzpontEdit save timeout after {timeout}s: {path}, expected {preview} ({count} bytes)"
 
     def remaining():
         budget = deadline - time.monotonic()
@@ -637,7 +638,11 @@ def check_offline_file(root, document: DesktopFile):
     expected = document.text.encode()
     require(size == len(expected), f"size expected {len(expected)}, got {size}")
     actual = offline_contents(root, document.path, size)
-    require(actual == expected, f"contents expected {expected!r}, got {actual[:128]!r} ({len(actual)} bytes)")
+    if actual != expected:
+        offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                      min(len(actual), len(expected)))
+        raise RuntimeError(f"contents expected {expected[offset:offset+32]!r} at byte {offset}, "
+                           f"got {actual[offset:offset+32]!r} ({len(actual)} bytes)")
 
 
 def check_offline_entries(root, state: DesktopState):
@@ -692,6 +697,11 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     guest.save_document(document.path, token, wait_after_submit=False)
     wait_for_document(guest, document)
     check_document_metadata(guest, document)
+    # Double only the seed line so each save marker occurs exactly once.
+    while state.document.size <= 4096:
+        for key in ("a", "c", "end", "v"):
+            guest.key("ctrl", key)
+        state = replace(state, document=replace(state.document, text=state.document.text * 2))
     # Ctrl+S replaces the existing file via SzpontEdit's rename.
     state = append_desktop_marker(guest, state, "replace-")
     check_document_metadata(guest, state.document)

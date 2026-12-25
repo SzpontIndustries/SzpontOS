@@ -184,13 +184,17 @@ W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
 `/home/szpont/desktop-check.txt`. Dopiero po potwierdzeniu treści i liczby bajtów
 odczytuje przez `/bin/ls --numeric-stat`
 w gościu UID i GID (1000:1000), tryb (zwykły plik `0600`) i rozmiar w bajtach.
-W tym samym oknie przechodzi na koniec dokumentu (Ctrl+End), dopisuje wiersz
-`replace-<UUID>` i zapisuje go przez Ctrl+S. SzpontEdit zastępuje istniejący
-plik przez `rename`. Test potwierdza oba wiersze, ponownie sprawdza właściciela,
-grupę i tryb oraz zapamiętuje metadane z nowym rozmiarem.
+W tym samym oknie test podwaja tekst, aż przekroczy granicę bloku Ext2
+(4096 bajtów). W każdym kroku zaznacza całość (Ctrl+A), kopiuje ją (Ctrl+C),
+przechodzi na koniec (Ctrl+End) i wkleja kopię (Ctrl+V). Dla 32 cyfr UUID
+siedem takich kroków daje 128 wierszy `desktop-<UUID>` (5248 bajtów).
+Test dopisuje na końcu jeden wiersz `replace-<UUID>` i zapisuje dokument
+przez Ctrl+S. SzpontEdit zastępuje istniejący plik przez `rename`. Test
+porównuje całą treść i rozmiar z modelem `DesktopState` oraz ponownie
+sprawdza właściciela, grupę i tryb.
 
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
-oraz sprawdza oba wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
+oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
 Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec
 (Ctrl+End), dopisuje `reboot-<UUID>` i zapisuje plik (Ctrl+S).
 
@@ -200,7 +204,7 @@ zgodny odczyt kończy oczekiwanie. Jeśli pliku jeszcze nie ma, widać poprzedni
 wersję lub rozmiar się nie zgadza, test ponawia odczyt co 200 ms. Oba polecenia
 i wszystkie próby dzielą limit 10 s na zapis, mierzony zegarem monotonicznym.
 Po jego wyczerpaniu błąd wskazuje fazę (`first` lub `reboot`), ścieżkę dokumentu,
-limit, oczekiwaną treść i rozmiar oraz ścieżkę logu. Błąd komunikacji, zakończenie
+limit, podgląd oczekiwanej treści, rozmiar oraz ścieżkę logu. Błąd komunikacji, zakończenie
 QEMU lub krytyczny błąd sesji przerywa test bez ponawiania.
 Drugą sesję dokumentują `reboot-szpontedit.ppm` i `uefi-4cpu-reboot.log`.
 
@@ -218,9 +222,11 @@ superblok, niezerowy kod wyjścia lub przekroczenie limitu przerywają test
 z komunikatem `UEFI desktop offline`. Dopiero po udanej kontroli `debugfs`
 odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
 Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
-`0600` o UID i GID 1000 oraz dokładnie trzech znaczników w kolejności zapisu
-(`desktop-<UUID>`, `replace-<UUID>`, `reboot-<UUID>`),
-każdego zakończonego pojedynczym bajtem LF. Przed `debugfs cat` test wymaga,
+`0600` o UID i GID 1000 oraz zgodności każdego bajtu: po wszystkich kopiach
+wiersza `desktop-<UUID>` muszą wystąpić dokładnie po jednym `replace-<UUID>`
+i `reboot-<UUID>`, w tej kolejności. Każdy wiersz kończy pojedynczy bajt LF.
+Testy hostowe symulują ucięcie pliku do 4096 bajtów i zmianę jednego bajtu
+w drugim bloku bez zmiany rozmiaru. Przed `debugfs cat` test wymaga,
 aby rozmiar pliku z `debugfs stat` był poprawną liczbą dziesiętną równą liczbie
 oczekiwanych bajtów. Ze standardowego wyjścia `cat` odczytuje najwyżej tyle
 bajtów plus jeden, aby wykryć nadmiar danych mimo poprawnych metadanych.
