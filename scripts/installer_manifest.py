@@ -1,0 +1,50 @@
+"""Read SZDEP001 deployment manifests from live initramfs archives."""
+import struct
+import tarfile
+from typing import NamedTuple
+import zlib
+
+from test_kernel import require
+
+
+MAIN_MANIFEST = "etc/szpontinstall.manifest"
+CLI_MANIFEST = "szpontinstall/cli.manifest"
+MANIFEST_HEADER = struct.Struct("<8sII")
+MANIFEST_RECORD = struct.Struct("<IIHHHc256s104sx")  # install_deploy.c entry_t
+
+
+class ManifestRecord(NamedTuple):
+    size: int
+    crc32: int
+    mode: int
+    uid: int
+    gid: int
+    kind: bytes
+    path: bytes
+    link: bytes
+
+
+def read_manifest(live: tarfile.TarFile, name: str) -> list[ManifestRecord]:
+    """Validate the entire member before returning records with unpadded byte strings."""
+    try:
+        member = live.getmember(name)
+    except KeyError:
+        raise RuntimeError(f"{name}: missing manifest") from None
+    require(member.isfile(), f"{name}: expected a regular file")
+    require(member.size >= MANIFEST_HEADER.size, f"{name}: truncated header")
+    try:
+        with live.extractfile(member) as stream:
+            header = stream.read(MANIFEST_HEADER.size)
+            require(len(header) == MANIFEST_HEADER.size, f"{name}: truncated header")
+            magic, count, crc = MANIFEST_HEADER.unpack(header)
+            require(magic == b"SZDEP001", f"{name}: invalid magic")
+            require(1 <= count <= 32768, f"{name}: invalid record count: {count}")
+            size = count * MANIFEST_RECORD.size
+            require(member.size == MANIFEST_HEADER.size + size, f"{name}: manifest length mismatch")
+            records = stream.read(size)
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise RuntimeError(f"{name}: cannot read manifest: {exc}") from exc
+    require(len(records) == size, f"{name}: truncated records")
+    require(zlib.crc32(records) == crc, f"{name}: CRC32 mismatch")
+    return [ManifestRecord(length, checksum, mode, uid, gid, kind, path.rstrip(b"\0"), link.rstrip(b"\0"))
+            for length, checksum, mode, uid, gid, kind, path, link in MANIFEST_RECORD.iter_unpack(records)]

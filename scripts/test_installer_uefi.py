@@ -23,6 +23,7 @@ import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
                        check_ext2, extract, fingerprint, inode, prepared_gpt, run, sparse_copy, sparse_range)
+from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from library_mutations import LIBRARY_CASES, mutate_library
 from test_desktop import DesktopControls, LOGIN_READY
 from test_kernel import require
@@ -42,11 +43,7 @@ VERIFY_ALL = "/usr/bin/szpontinstall --verify-all --disk /dev/sda"
 LIMINE_CONFIG = "boot/limine/limine.conf"
 INIT = "/bin/init"
 DESKTOP = "/usr/bin/szpontdesktop"
-MAIN_MANIFEST = "etc/szpontinstall.manifest"
-CLI_MANIFEST = "szpontinstall/cli.manifest"
 FULL_ISO_MANIFESTS = {"cli": CLI_MANIFEST, "desktop": MAIN_MANIFEST}
-MANIFEST_HEADER = struct.Struct("<8sII")
-MANIFEST_RECORD = struct.Struct("<14xc256s105x")  # kind and path from install_deploy.c's entry_t
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
 COPY_STOP = "COPY_HALF_DONE"
@@ -72,33 +69,9 @@ def check_stages(output, expected):
     require(all(stage in output for stage in expected) and sorted(expected, key=output.index) == list(expected), output)
 
 
-def read_manifest(live, name):
-    try:
-        member = live.getmember(name)
-    except KeyError:
-        raise RuntimeError(f"{name}: missing manifest") from None
-    require(member.isfile(), f"{name}: expected a regular file")
-    require(member.size >= MANIFEST_HEADER.size, f"{name}: truncated header")
-    try:
-        with live.extractfile(member) as stream:
-            header = stream.read(MANIFEST_HEADER.size)
-            require(len(header) == MANIFEST_HEADER.size, f"{name}: truncated header")
-            magic, count, crc = MANIFEST_HEADER.unpack(header)
-            require(magic == b"SZDEP001", f"{name}: invalid magic")
-            require(1 <= count <= 32768, f"{name}: invalid record count: {count}")
-            size = count * MANIFEST_RECORD.size
-            require(member.size == MANIFEST_HEADER.size + size, f"{name}: manifest length mismatch")
-            records = stream.read(size)
-    except (tarfile.TarError, OSError, EOFError) as exc:
-        raise RuntimeError(f"{name}: cannot read manifest: {exc}") from exc
-    require(len(records) == size, f"{name}: truncated records")
-    require(zlib.crc32(records) == crc, f"{name}: CRC32 mismatch")
-    return records
-
-
 def manifest_count(live, profile, *, full_iso=False):
     name = FULL_ISO_MANIFESTS[profile] if full_iso else MAIN_MANIFEST
-    return len(read_manifest(live, name)) // MANIFEST_RECORD.size
+    return len(read_manifest(live, name))
 
 
 def check_wizard_progress(iso, output, profile="cli", *, full_iso=False):
@@ -442,8 +415,7 @@ def check_desktop_payload(iso, root):
 def check_desktop_only(live, path):
     target = os.fsencode(path[1:])
     for name, expected in ((MAIN_MANIFEST, [b"f"]), (CLI_MANIFEST, [])):
-        records = read_manifest(live, name)
-        kinds = [kind for kind, entry in MANIFEST_RECORD.iter_unpack(records) if entry.rstrip(b"\0") == target]
+        kinds = [entry.kind for entry in read_manifest(live, name) if entry.path == target]
         require(kinds == expected, f"{name}: expected {expected} for {path}, got {kinds}")
 
 

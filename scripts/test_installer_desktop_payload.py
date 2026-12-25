@@ -5,11 +5,11 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
-import struct
 import subprocess
 import tarfile
 import tempfile
 
+from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from test_kernel import require
 from test_partitions import compile_installer_host, fresh_install_disk
 
@@ -35,19 +35,13 @@ def unpack_live(archive, live):
 
 
 def check_desktop(archive, live):
-    manifest = 'etc/szpontinstall.manifest'
-    require(archive.getmember(manifest).isfile(), manifest)
-    data = (live / manifest).read_bytes()
-    magic, count, _ = struct.unpack_from('<8sII', data)
-    record = struct.Struct('<IIHHHc256s104sx')
-    require(magic == b'SZDEP001' and len(data) == 16 + count * record.size, manifest)
     files = set()
-    for size, _, mode, uid, gid, kind, name, _ in record.iter_unpack(data[16:]):
-        name = os.fsdecode(name.rstrip(b'\0'))
+    for entry in read_manifest(archive, MAIN_MANIFEST):
+        name = os.fsdecode(entry.path)
         item = archive.getmember(name)
         # Guest ownership and special mode bits stay in the original manifest.
-        require((mode, uid, gid) == (item.mode & 0o7777, item.uid, item.gid), name)
-        if kind == b'f' and item.isfile() and size:
+        require((entry.mode, entry.uid, entry.gid) == (item.mode & 0o7777, item.uid, item.gid), name)
+        if entry.kind == b'f' and item.isfile() and entry.size:
             files.add(name)
     required = {'usr/bin/Xorg', 'usr/bin/szpontlogin', 'usr/bin/szpontdesktop', 'etc/rc.conf'}
     require(required <= files, f'Missing desktop files: {required - files}')
@@ -97,7 +91,7 @@ def check_installer(binary, live):
                  'Installation ready. No disk changes made.'):
         require(line in ready.stdout, ready)
 
-    with corrupt_byte(live / 'etc/szpontinstall.manifest'):
+    with corrupt_byte(live / MAIN_MANIFEST):
         for command in (('--verify-source', *profile), preflight):
             refused = run(*command, error='cannot load manifest: invalid header, length or checksum')
             require('desktop profile unavailable' not in refused.stderr, refused)
@@ -112,7 +106,7 @@ def check_installer(binary, live):
                                    input='1\n1\n/dev/sdb\n', text=True, timeout=60)
         require(cancelled.returncode == 1 and 'Profile: cli' in cancelled.stdout and
                 'Confirmation did not match' in cancelled.stdout, cancelled)
-    with corrupt_byte(live / 'szpontinstall/cli.manifest'):
+    with corrupt_byte(live / CLI_MANIFEST):
         run('--verify-source', error='cannot load manifest')
         run('--verify-source', *profile)
         for command in (('--preflight',), ('--install', '--confirm-erase', '/dev/sda')):

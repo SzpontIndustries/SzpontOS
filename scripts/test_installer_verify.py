@@ -11,6 +11,7 @@ from unittest.mock import Mock, call, patch
 import zlib
 
 from disk_test import check_ext2, inode
+from installer_manifest import ManifestRecord, read_manifest
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
                                  check_all_output, check_desktop_only, esp_fault_offsets, mutate_commit, mutate_content, mutate_metadata,
@@ -299,6 +300,17 @@ class AllVerificationTest(unittest.TestCase):
                     member.size = len(data)
                     live.addfile(member, BytesIO(data))
         return iso, image
+
+    def test_full_manifest_records(self):
+        entries = [ManifestRecord(size=123, crc32=0xf1234567, mode=0o4755, uid=42, gid=17,
+                                  kind=b"f", path=b"bin/tool", link=b""),
+                   ManifestRecord(size=0, crc32=0, mode=0o777, uid=1, gid=2,
+                                  kind=b"l", path=b"bin/alias", link=b"tool")]
+        records = b"".join(struct.pack("<IIHHHc256s104sx", *entry) for entry in entries)
+        data = struct.pack("<8sII", b"SZDEP001", len(entries), zlib.crc32(records)) + records
+        iso, _ = self.live_iso({MAIN: data})
+        with tarfile.open(iso.parent / "initramfs.tar") as live:
+            self.assertEqual(read_manifest(live, MAIN), entries)
 
     @patch("test_installer_uefi.Guest")
     def test_invalid_manifest_before_guest(self, guest_class):
