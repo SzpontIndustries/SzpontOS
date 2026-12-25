@@ -395,14 +395,28 @@ def check_cli_marker(guest, path, token):
             f"incorrect persistent marker: {path}")
 
 
+def installed_disk_regions(image, device, profile, log):
+    root = partitions(image)[1]
+    size = image.stat().st_size
+    regions = outside_root_ranges(root, size, f"UEFI {profile} first: {image.name} ({device})", log)
+    return size, regions
+
+
 def boot_installed_cli(build, image, guid, code, template, name):
     variables = image.parent / "vars.fd"
     shutil.copyfile(template, variables)
     markers = {f"{directory}/cli-check.txt": f"cli-{uuid.uuid4().hex}"
                for directory in ("/home/szpont", "/etc")}
+    size, regions = installed_disk_regions(image, "/dev/sda", "cli", build / f"uefi-4cpu-{name}-first.log")
+    disks = [(image, "/dev/sda", size, regions)]
+    baseline = image_baseline(disks)
     for phase in ("first", "reboot"):
-        machine = UefiGuest(build, image, variables, code, 4, f"{name}-{phase}")
-        with installed_session(machine, "cli", phase) as guest:
+        def session():
+            machine = UefiGuest(build, image, variables, code, 4, f"{name}-{phase}")
+            return installed_session(machine, "cli", phase)
+
+        log = build / f"uefi-4cpu-{name}-{phase}.log"
+        with checked_image_session(session, disks, baseline, f"UEFI cli {phase}", log) as guest:
             check_running_root(guest, guid, "/dev/sda2")
             require("SzpontOS" in guest.command("uname -s").splitlines(), "CLI shell failed")
             if phase == "first":
@@ -1120,11 +1134,8 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
     artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=build))
     print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
     state = initial_desktop_state(editor=editor)
-    root = partitions(image)[1]
-    size = image.stat().st_size
     target = "/dev/sdb" if spare else "/dev/sda"
-    regions = outside_root_ranges(root, size, f"UEFI desktop first: {image.name} ({target})",
-                                  artifacts / "uefi-4cpu-first.log")
+    size, regions = installed_disk_regions(image, target, "desktop", artifacts / "uefi-4cpu-first.log")
     disks = [(image, target, size, regions)]
     if spare:
         spare_size = spare.stat().st_size

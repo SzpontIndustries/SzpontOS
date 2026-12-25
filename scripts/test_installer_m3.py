@@ -1164,6 +1164,9 @@ class InstalledCLI(unittest.TestCase):
         self.template = self.build / 'template.fd'
         self.template.write_bytes(b'initial')
         self.image = self.build / 'installed.img'
+        self.image.write_bytes(bytes(4096))
+        self.parts = self.enterContext(patch.object(installer, 'partitions', return_value=[
+            {'start': 2, 'end': 3}, {'start': 4, 'end': 6}]))
         self.files = {}
         self.first, self.reboot = MagicMock(), MagicMock()
         for phase, guest in [('first', self.first), ('reboot', self.reboot)]:
@@ -1216,8 +1219,19 @@ class InstalledCLI(unittest.TestCase):
     def exercise(self, name='installer-cli-from-desktop'):
         installer.boot_installed_cli(self.build, self.image, 'guid', 'code', self.template, name)
 
+    def write_byte(self, offset):
+        with self.image.open('r+b') as disk:
+            disk.seek(offset)
+            disk.write(b'X')
+
     def test_two_disk_boots(self):
-        self.exercise('installer-gui-cli')
+        self.first.poweroff.side_effect = lambda: self.write_byte(2048)
+        self.reboot.poweroff.side_effect = lambda: self.write_byte(3583)
+        with patch.object(installer, 'range_fingerprint', wraps=installer.range_fingerprint) as digest:
+            self.exercise('installer-gui-cli')
+        self.parts.assert_called_once_with(self.image)
+        self.assertEqual(digest.call_args_list, [call(self.image, 0, 2048, 'before root'),
+                                                 call(self.image, 3584, 4096, 'after root')] * 3)
         self.assertEqual([item.args[-1] for item in self.factory.call_args_list],
                          ['installer-gui-cli-first', 'installer-gui-cli-reboot'])
         self.assertEqual({Path(path).parent for path in self.files}, {Path('/home/szpont'), Path('/etc')})
@@ -1227,6 +1241,43 @@ class InstalledCLI(unittest.TestCase):
         self.assertEqual(self.first.command.call_args, call('/bin/sync'))
         for path in self.files:
             self.reboot.command.assert_any_call(f'cat {path}')
+
+    def test_invalid_geometry_stops_before_first_boot(self):
+        self.parts.return_value[1]['end'] = 7
+        with self.assertRaisesRegex(RuntimeError, r'UEFI cli first: .*invalid root geometry.*first\.log'):
+            self.exercise()
+        self.factory.assert_not_called()
+
+    def test_protected_regions_and_size(self):
+        for name in ('installer-cli-from-desktop', 'installer-gui-cli'):
+            for phase, guest, boots in (('first', self.first, 1), ('reboot', self.reboot, 2)):
+                for offset, area in ((512, 'before root'), (2047, 'before root'),
+                                     (3584, 'after root'), (4095, 'after root'), (4096, 'image size')):
+                    with self.subTest(name=name, phase=phase, offset=offset):
+                        self.image.write_bytes(bytes(4096))
+                        self.files.clear()
+                        self.factory.reset_mock()
+                        for machine in (self.first, self.reboot):
+                            machine.reset_mock()
+                            machine.poweroff.side_effect = None
+                        guest.poweroff.side_effect = lambda: self.write_byte(offset)
+                        with self.assertRaisesRegex(RuntimeError, rf'UEFI cli {phase}: modified installed.img '
+                                                                 rf'\(/dev/sda\) {area}.*{phase}\.log'):
+                            self.exercise(name)
+                        self.assertEqual(self.factory.call_count, boots)
+
+    def test_guest_failure_keeps_integrity_note(self):
+        def fail():
+            self.write_byte(1024)
+            raise RuntimeError('shutdown failed')
+
+        self.first.poweroff.side_effect = fail
+        with self.assertRaisesRegex(RuntimeError, 'UEFI cli first: shutdown failed') as error:
+            self.exercise()
+        note, = error.exception.__notes__
+        self.assertIn('modified installed.img (/dev/sda) before root [0, 2048)', note)
+        self.assertIn('first.log', note)
+        self.factory.assert_called_once()
 
     def test_missing_home(self):
         self.first.poweroff.side_effect = lambda: self.files.pop('/home/szpont/cli-check.txt')

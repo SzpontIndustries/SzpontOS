@@ -179,6 +179,12 @@ start PID 1 z `/dev/sda2`, montowanie tej partycji jako `/` (Ext2 `rw`), wynik
 2. `reboot`: bez ponownego zapisu porównuje treść obu plików (`cat`) i liczbę
    bajtów (`ls -l` katalogu, wraz z końcowym znakiem nowej linii), po czym wyłącza gościa.
 
+Zarówno dla `--cli-from-desktop`, jak i dla CLI z kreatora `--gui` host przed
+`first` sprawdza geometrię root i oblicza sumy SHA-256 obszarów przed i za root.
+Po `first` i `reboot` porównuje rozmiar obrazu i obie sumy z tą samą migawką.
+Zmiana GPT, ESP lub wolnego miejsca poza root przerywa test przed kolejnym
+startem. Przy błędzie gościa diagnostyka integralności uzupełnia pierwotny wyjątek.
+
 Brak pliku, zmiana danych, rescue lub start X11 przerywa test ze wskazaniem fazy
 i logu. Dla `--cli-from-desktop` są to `build/uefi-4cpu-installer-cli-from-desktop-<first|reboot>.log`.
 
