@@ -179,6 +179,75 @@ class InstalledCLI(unittest.TestCase):
             self.exercise()
 
 
+class InstalledDesktop(unittest.TestCase):
+    def setUp(self):
+        self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.template = self.build / 'template.fd'
+        self.template.write_bytes(b'initial')
+        self.image = self.build / 'installed.img'
+        self.neighbor = self.build / 'neighbor.img'
+        self.neighbor.write_bytes(b'original')
+        self.launch = self.enterContext(patch('disk_test.subprocess.Popen'))
+        self.enterContext(patch('disk_test.guest_versions', return_value={}))
+        self.enterContext(patch.object(installer.uuid, 'uuid4', return_value=Mock(hex='abc')))
+        self.first, self.reboot = Mock(), Mock()
+        def connect(machine):
+            guest = self.first if self.launch.call_count == 1 else self.reboot
+            machine.boot = guest.boot
+            machine.wait = guest.wait
+            machine.command = guest.command
+            machine.poweroff = guest.poweroff
+            return machine
+
+        self.enterContext(patch.object(installer.InstalledDesktop, '__enter__', connect))
+        self.shutdown = self.enterContext(patch.object(installer.InstalledDesktop, '__exit__', return_value=False))
+        self.enterContext(redirect_stdout(StringIO()))
+
+    def exercise(self, spare=None, extra=''):
+        path = '/home/szpont/desktop-abc.txt'
+        data = 'desktop-abc\n' + extra
+        for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
+            guest.boot = f'[BOOT] Starting /bin/init from {device} as PID 1'
+            guest.command.side_effect = [f'{device} on / type ext2 (rw)',
+                                         'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit',
+                                         f'cat {path}\n{data}', f'{len(data)} {path}']
+        installer.boot_installed_desktop(self.build, self.image, 'guid', 'code', self.template, spare=spare)
+        self.assertEqual(self.launch.call_count, 2)
+        for index, invocation in enumerate(self.launch.call_args_list):
+            args = invocation.args[0]
+            attached = spare and index == 0
+            self.assertEqual([arg for arg in args if arg.startswith('ide-hd,drive=spare,')],
+                             ['ide-hd,drive=spare,bus=ide.0'] if attached else [])
+            self.assertEqual(any(f'file={self.neighbor},' in arg for arg in args), bool(attached))
+            system, = (arg for arg in args if 'drive=system,' in arg)
+            self.assertIn(f'bus=ide.{1 if attached else 0},', system)
+            self.assertEqual(json.loads(args[args.index('-blockdev') + 1])['file']['filename'], str(self.image))
+        for guest in (self.first, self.reboot):
+            guest.command.assert_has_calls([call('mount'), call('cat /proc/cmdline')])
+            guest.poweroff.assert_called_once()
+        self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
+        self.reboot.command.assert_has_calls([call(f'cat {path}'), call(f'wc -c {path}')])
+
+    def test_gui_port_change(self):
+        self.exercise(self.neighbor)
+
+    def test_single_disk(self):
+        self.exercise()
+
+    def test_neighbor_changed_at_shutdown(self):
+        def change(*args):
+            self.neighbor.write_bytes(b'modified')
+
+        self.shutdown.side_effect = change
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop first: modified /dev/sda .*neighbor\.img'):
+            self.exercise(self.neighbor)
+        self.launch.assert_called_once()
+
+    def test_extra_marker_bytes(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker'):
+            self.exercise(self.neighbor, extra='extra\n')
+
+
 class M3ProfileSeparation(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -364,7 +433,8 @@ class M3Desktop(unittest.TestCase):
                         expected.append(call.boot_installed_cli(self.build, image, 'guid', 'code', 'vars',
                                                                 name='installer-gui-cli'))
                     else:
-                        expected.append(call.boot_installed_desktop(self.build, image, 'guid', 'code', 'vars'))
+                        expected.append(call.boot_installed_desktop(self.build, image, 'guid', 'code', 'vars',
+                                                                    spare=disks[1]))
                 self.assertEqual(steps.mock_calls, expected)
 
     @patch.object(installer, 'desktop_iso_wizard', return_value='guid')

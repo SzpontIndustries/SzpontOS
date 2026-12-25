@@ -274,7 +274,7 @@ def gui_install(iso, image, folder, profile, device, mismatch):
             last = states[-1] if states else "boot"
             raise RuntimeError(f"{name} target={device}: last state: {last}; {exc}; see {guest.log}") from exc
     print(f"PASS GUI {profile} target={device}: cancellation, mismatch, detached install, ESP, Ext2 and neighbor", flush=True)
-    return guid
+    return guid, neighbor
 
 
 def check_manifest_refusal(guest, disks, profile):
@@ -441,9 +441,9 @@ def desktop_install(iso, image, folder):
 
 
 class InstalledDesktop(UefiGuest, DesktopControls):
-    def __init__(self, directory, image, variables, code, phase):
+    def __init__(self, directory, image, variables, code, phase, *, spare=None):
         self.directory = directory
-        super().__init__(directory, image, variables, code, 4, phase,
+        super().__init__(directory, image, variables, code, 4, phase, spare=spare,
                          qmp=image.parent / f"{phase}.sock", desktop=True)
 
     def mark(self):
@@ -469,18 +469,22 @@ def desktop_boot(iso, image, folder, code, template, *, editor=False):
     boot_installed_desktop(iso.parent, image, guid, code, template, editor=editor)
 
 
-def boot_installed_desktop(build, image, guid, code, template, *, editor=False):
+def boot_installed_desktop(build, image, guid, code, template, *, editor=False, spare=None):
     variables = image.parent / "vars.fd"
     shutil.copyfile(template, variables)
     artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=build))
     print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
     token = "desktop-" + uuid.uuid4().hex
     path = "/home/szpont/desktop-check.txt" if editor else f"/home/szpont/{token}.txt"
-    for phase in ("first", "reboot"):
-        with installed_session(InstalledDesktop(artifacts, image, variables, code, phase), "desktop", phase) as guest:
+    for phase, neighbor in (("first", spare), ("reboot", None)):
+        device = "/dev/sdb2" if neighbor else "/dev/sda2"
+        if neighbor:
+            untouched = fingerprint(neighbor)
+        machine = InstalledDesktop(artifacts, image, variables, code, phase, spare=neighbor)
+        with installed_session(machine, "desktop", phase) as guest:
             # Xorg startup output on COM1 can splice into shell status lines.
             guest.wait(LOGIN_READY, timeout=guest.boot_timeout)
-            check_running_root(guest, guid, "/dev/sda2")
+            check_running_root(guest, guid, device)
             if editor:
                 time.sleep(.8)
                 guest.capture(phase + "-login")
@@ -505,7 +509,10 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False):
             if editor:
                 guest.logout()
             guest.poweroff()
-        print(f"PASS UEFI desktop without ISO: {phase}, installed root, login and {path}", flush=True)
+        if neighbor:
+            require(fingerprint(neighbor) == untouched,
+                    f"UEFI desktop {phase}: modified /dev/sda ({neighbor.name}); see {machine.log}")
+        print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {path}", flush=True)
 
 
 def changed_guid(guid):
@@ -1710,7 +1717,7 @@ def main():
                 with tempfile.TemporaryDirectory(prefix=profile + "-", dir=folder) as tmp_profile:
                     target = Path(tmp_profile)
                     installed = target / "installed.img"
-                    guid = gui_install(iso, installed, target, profile, device, mismatch)
+                    guid, neighbor = gui_install(iso, installed, target, profile, device, mismatch)
                     # With the neighbor detached, even the desktop target is /dev/sda.
                     try:
                         verify_all_from_iso(iso, installed, f"gui-{profile}", full_iso=True, profile=profile)
@@ -1720,7 +1727,7 @@ def main():
                     if profile == "cli":
                         boot_installed_cli(iso.parent, installed, guid, *firmware, name="installer-gui-cli")
                     else:
-                        boot_installed_desktop(iso.parent, installed, guid, *firmware)
+                        boot_installed_desktop(iso.parent, installed, guid, *firmware, spare=neighbor)
             return
         if args.cli_from_desktop:
             return cli_from_desktop(iso, image, folder, *firmware)

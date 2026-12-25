@@ -152,17 +152,23 @@ poleceniu kontroluje sprzątanie montowań i niezmienność SHA-256 obrazu.
 Po wyłączeniu gościa ponownie porównuje sumę. Błąd blokuje rozruch z dysku;
 diagnostyka wskazuje profil i `partitions-installer-verify-all-gui-<profil>.log`.
 
-Po udanej weryfikacji test uruchamia pod OVMF dokładnie ten sam obraz,
-bez ISO i sąsiedniego dysku. Wymaga profilu narzędzi `uefi` i tworzy osobną
-kopię OVMF VARS dla każdej instalacji. Przy każdym rozruchu porównuje PARTUUID
-z GPT, sprawdza start PID 1 z `/dev/sda2` i montowanie `/` jako Ext2 `rw`.
-Na desktopie oznacza to zmianę nazwy partycji z `/dev/sdb2` na `/dev/sda2`
-przy zachowaniu PARTUUID odczytanego po instalacji.
-W CLI wykonuje opisane wyżej dwa rozruchy z kontrolą trwałości danych w
-`/home/szpont` i `/etc` oraz sprawdzeniem konsoli bez X11. Na desktopie
-dwukrotnie czeka na ekran logowania. Przy pierwszym starcie zapisuje unikalny
-plik w `/home/szpont` i wykonuje `sync`, a po ponownym uruchomieniu sprawdza
-treść i rozmiar pliku. Rescue, niezgodny PARTUUID, przedwczesne zakończenie X11
+Po udanej weryfikacji test dwukrotnie uruchamia ten sam obraz pod OVMF bez ISO.
+Wymaga profilu narzędzi `uefi` i tworzy osobną kopię OVMF VARS dla każdej
+instalacji. Przy każdym rozruchu sprawdza PARTUUID z GPT odczytany po instalacji,
+start PID 1 z oczekiwanej partycji i montowanie jej jako `/` na Ext2 `rw`.
+W CLI oba rozruchy odbywają się bez sąsiada (`/dev/sda2`) z opisaną wyżej
+kontrolą trwałości danych w `/home/szpont` i `/etc` oraz konsoli bez X11.
+
+Na desktopie test za każdym razem czeka na ekran logowania:
+
+1. `first`: na pierwszym porcie AHCI podłącza oryginalny `neighbor.img` z instalacji,
+   na drugim dysk systemowy (`/dev/sdb2`). Zapisuje unikalny plik w `/home/szpont`
+   i wykonuje `sync`. Po zamknięciu QEMU porównuje SHA-256 sąsiada z odciskiem
+   sprzed rozruchu. Zmiana przerywa kwalifikację przed drugim startem.
+2. `reboot`: po odłączeniu sąsiada wymaga `/dev/sda2` z tym samym PARTUUID
+   oraz dokładnej treści i liczby bajtów pliku, w tym końcowego znaku nowej linii.
+
+Rescue, niezgodny PARTUUID, przedwczesne zakończenie X11
 lub przekroczenie limitu czasu przerywa test z nazwą profilu, etapem i ścieżką
 do logu: `build/uefi-4cpu-installer-gui-cli-<first|reboot>.log` lub
 `build/desktop-uefi-*/uefi-4cpu-<first|reboot>.log`.
