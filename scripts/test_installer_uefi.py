@@ -2291,6 +2291,30 @@ def check_esp_failure(image, folder):
     require(re.findall(r"^/\d+/\d+/\d+/\d+/([^/]+)/", listing, re.M) == [".", ".."], listing)
 
 
+def check_confirmation_refusals(guest, target, disks):
+    mismatch = INSTALL.replace('/dev/sda', target, 1)
+    wizard = wizard_input(1, number=2, disk='/dev/sda')
+    for command, status in ((mismatch, 2), (wizard, 1)):
+        output = guest.command(command, status=status, timeout=300)
+        if command == mismatch:
+            diagnostics = [line for line in output.splitlines() if line.startswith('szpontinstall:')]
+            require(diagnostics == ['szpontinstall: --install requires matching --disk and --confirm-erase paths'], output)
+        else:
+            prompt = f'Type the full path {target} to confirm, or q to cancel:'
+            refusal = 'Confirmation did not match; installation cancelled.'
+            require(re.findall(r'(?:Preflight for|Type the full path) (\S+)', output) == [target, target], output)
+            check_stages(output, ('1) /dev/sda', f'2) {target}', 'Available profiles:', '1) CLI',
+                                  'Profile number', 'Profile: cli', f'Preflight for {target}',
+                                  'Plan: GPT, 512 MiB FAT32 ESP, 8192 MiB Ext2 root (/).', prompt, refusal))
+            require(output.split(prompt, 1)[1].lstrip().splitlines()[0] == refusal, output)
+        forbidden = STAGES + ('Installing on', 'Reserving target disk', 'ESP: writing', 'Ext2: copying system')
+        require(not any(stage in output for stage in forbidden), f'{command}: started installation work\n{output}')
+        for device, path, size, digest in disks:
+            require(path.stat().st_size == size, f'{command}: {device} size changed')
+            require(fingerprint(path) == digest, f'{command}: {device} SHA-256 changed')
+        check_iso_cleanup(guest, command)
+
+
 def preflight(iso, image):
     target = "/dev/sdb"
     probe = PREFLIGHT.replace("/dev/sda", target)
@@ -2301,6 +2325,7 @@ def preflight(iso, image):
     size = small.stat().st_size
     untouched = fingerprint(small)
     blank(image)
+    target_size = image.stat().st_size
     before = fingerprint(image)
     with Guest(iso, "installer-preflight", [small, image], 512) as guest:
         for operation in ('/usr/bin/szpontinstall --verify-source', probe, install):
@@ -2326,6 +2351,8 @@ def preflight(iso, image):
         require(not any(stage in output for stage in STAGES[1:]), output)
         require(fingerprint(image) == before, "successful preflight modified target")
         guest.command(install.split(' --confirm-erase')[0], status=2)
+        check_confirmation_refusals(guest, target, (('/dev/sda', small, size, untouched),
+                                                    (target, image, target_size, before)))
         guest.command('echo occupied > /install')
         for command in (probe, install, deploy):
             output = guest.command(command, status=1)
