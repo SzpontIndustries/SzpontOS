@@ -41,6 +41,10 @@ VERIFY_ALL = "/usr/bin/szpontinstall --verify-all --disk /dev/sda"
 LIMINE_CONFIG = "boot/limine/limine.conf"
 INIT = "/bin/init"
 DESKTOP = "/usr/bin/szpontdesktop"
+MAIN_MANIFEST = "etc/szpontinstall.manifest"
+CLI_MANIFEST = "szpontinstall/cli.manifest"
+MANIFEST_HEADER = struct.Struct("<8sII")
+MANIFEST_RECORD = struct.Struct("<14xc256s105x")  # kind and path from install_deploy.c's entry_t
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
 COPY_STOP = "COPY_HALF_DONE"
@@ -66,16 +70,36 @@ def check_stages(output, expected):
     require(all(stage in output for stage in expected) and sorted(expected, key=output.index) == list(expected), output)
 
 
-def manifest_count(live, profile):
-    name = "etc/szpontinstall.manifest"
-    if profile == "cli" and "szpontinstall/cli.manifest" in live.getnames():
-        name = "szpontinstall/cli.manifest"
-    magic, count, _ = struct.unpack("<8sII", live.extractfile(name).read(16))
-    require(magic == b"SZDEP001" and count > 0, f"missing live manifest entries: {name}")
-    return count
+def read_manifest(live, name):
+    try:
+        member = live.getmember(name)
+    except KeyError:
+        raise RuntimeError(f"{name}: missing manifest") from None
+    require(member.isfile(), f"{name}: expected a regular file")
+    require(member.size >= MANIFEST_HEADER.size, f"{name}: truncated header")
+    try:
+        with live.extractfile(member) as stream:
+            header = stream.read(MANIFEST_HEADER.size)
+            require(len(header) == MANIFEST_HEADER.size, f"{name}: truncated header")
+            magic, count, crc = MANIFEST_HEADER.unpack(header)
+            require(magic == b"SZDEP001", f"{name}: invalid magic")
+            require(1 <= count <= 32768, f"{name}: invalid record count: {count}")
+            size = count * MANIFEST_RECORD.size
+            require(member.size == MANIFEST_HEADER.size + size, f"{name}: manifest length mismatch")
+            records = stream.read(size)
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise RuntimeError(f"{name}: cannot read manifest: {exc}") from exc
+    require(len(records) == size, f"{name}: truncated records")
+    require(zlib.crc32(records) == crc, f"{name}: CRC32 mismatch")
+    return records
 
 
-def check_wizard_progress(iso, output, profile="cli"):
+def manifest_count(live, profile, *, full_iso=False):
+    name = CLI_MANIFEST if full_iso and profile == "cli" else MAIN_MANIFEST
+    return len(read_manifest(live, name)) // MANIFEST_RECORD.size
+
+
+def check_wizard_progress(iso, output, profile="cli", *, full_iso=False):
     check_stages(output, ("Available profiles:", "1) CLI", "Profile number", f"Profile: {profile}",
                           "Preflight for /dev/sda", "Type the full path /dev/sda to confirm", "Installing on /dev/sda"))
     start = output.find("Installing on /dev/sda")
@@ -87,7 +111,7 @@ def check_wizard_progress(iso, output, profile="cli"):
                           "Writing installation commit", "Ext2: synchronizing installation commit",
                           "Verifying installation commit", "Cleaning up mountpoint", "Installation complete."))
     with tarfile.open(iso.parent / "initramfs.tar") as live:
-        count = manifest_count(live, profile)
+        count = manifest_count(live, profile, full_iso=full_iso)
     for phase in ("copying", "verifying"):
         rows = re.findall(rf"^Ext2: {phase} system: (\d+)/(\d+) manifest entries \((\d+)%\)"
                           r" \[elapsed (\d+)\.(\d) s\]$", output, re.M)
@@ -246,7 +270,7 @@ def gui_session(guest, profile, phase, count, device, mismatch):
 
 def gui_install(iso, image, folder, profile, device, mismatch):
     with tarfile.open(iso.parent / "initramfs.tar") as live:
-        count = manifest_count(live, profile)
+        count = manifest_count(live, profile, full_iso=True)
     blank(image)
     neighbor = adjacent_disk(folder)
     # Guest assigns AHCI ports in list order, regardless of the installation target.
@@ -312,7 +336,7 @@ def desktop_iso_wizard(iso, image, folder, profile):
             check_cli_manifest_refusal(guest, disks)
         output = guest.command(WIZARD_INPUT.format(profile=choice), timeout=900)
         require("2) Desktop" in output, output)
-        check_wizard_progress(iso, output, profile)
+        check_wizard_progress(iso, output, profile, full_iso=True)
         guest.poweroff()
     require(fingerprint(neighbor) == untouched, f"{profile} installation from desktop ISO modified /dev/sdb")
     return inspect(iso.parent, image, folder)[1]["partuuid"]
@@ -375,14 +399,10 @@ def check_desktop_payload(iso, root):
 
 
 def check_desktop_only(live, path):
-    record = struct.Struct("<14xc256s105x")
-    for name, expected in (("etc/szpontinstall.manifest", [b"f"]), ("szpontinstall/cli.manifest", [])):
-        data = live.extractfile(name).read()
-        magic, count, crc = struct.unpack_from("<8sII", data)
-        records = data[16:]
-        require(magic == b"SZDEP001" and count > 0 and len(records) == count * record.size and
-                zlib.crc32(records) == crc, f"invalid live manifest: {name}")
-        kinds = [kind for kind, entry in record.iter_unpack(records) if entry.rstrip(b"\0") == os.fsencode(path[1:])]
+    target = os.fsencode(path[1:])
+    for name, expected in ((MAIN_MANIFEST, [b"f"]), (CLI_MANIFEST, [])):
+        records = read_manifest(live, name)
+        kinds = [kind for kind, entry in MANIFEST_RECORD.iter_unpack(records) if entry.rstrip(b"\0") == target]
         require(kinds == expected, f"{name}: expected {expected} for {path}, got {kinds}")
 
 
@@ -934,13 +954,10 @@ def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=
     require(profile in ("cli", "desktop"), f"unknown verification profile: {profile}")
     require(full_iso or profile == "cli", "desktop verification requires the full ISO")
     command = VERIFY_ALL
-    count = None
     if full_iso:
         command += f" --profile {profile}"
-        with tarfile.open(iso.parent / "initramfs.tar") as live:
-            if profile == "cli":
-                require("szpontinstall/cli.manifest" in live.getnames(), "missing CLI manifest on full ISO")
-            count = manifest_count(live, profile)
+    with tarfile.open(iso.parent / "initramfs.tar") as live:
+        count = manifest_count(live, profile, full_iso=full_iso)
     before = fingerprint(image)
     with Guest(iso, f"installer-verify-all-{variant}", [image], 512, desktop=full_iso) as guest:
         def check_read_only(command):

@@ -199,10 +199,10 @@ class InstallerPayload(unittest.TestCase):
                     if cli:
                         self.assertEqual(manifest_count(live, 'cli'), len(paths))
                     else:
-                        self.assertEqual(manifest_count(live, 'desktop'), len(paths))
+                        self.assertEqual(manifest_count(live, 'desktop', full_iso=True), len(paths))
                         subset = live.extractfile('szpontinstall/cli.manifest').read()
                         base = {row[0].rstrip(b'\0') for row in self.records(subset, b'SZDEP001', '<15x256s105x')}
-                        self.assertEqual(manifest_count(live, 'cli'), len(base))
+                        self.assertEqual(manifest_count(live, 'cli', full_iso=True), len(base))
                         self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall',
                                          b'lib/libszpontinstall.so'} <= base < paths)
                         self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)

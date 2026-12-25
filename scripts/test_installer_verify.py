@@ -28,6 +28,18 @@ PROFILE = "File comparison profile: cli"
 SOURCE = PROFILE + "\nChecking the current ISO manifest and live files..."
 START = "Verifying 123456 bytes on /dev/sda2..."
 DONE = "Verified: 123/123 entries"
+MAIN = "etc/szpontinstall.manifest"
+CLI = "szpontinstall/cli.manifest"
+
+
+def manifest(entries):
+    records = b"".join(struct.pack("<IIHHHc256s104sx", 0, 0, 0o755, 0, 0, kind, path, b"")
+                       for kind, path in entries)
+    return struct.pack("<8sII", b"SZDEP001", len(entries), zlib.crc32(records)) + records
+
+
+def files(count):
+    return manifest([(b"f", f"file{i:03d}".encode()) for i in range(count)])
 
 
 class EspVerificationTest(unittest.TestCase):
@@ -152,7 +164,7 @@ class AllVerificationTest(unittest.TestCase):
     @patch("test_installer_uefi.boot_variant")
     @patch("test_installer_uefi.run")
     def test_matrix(self, run, boot, guest_class):
-        image = Path(self.enterContext(tempfile.TemporaryDirectory())) / "installed.img"
+        iso, image = self.live_iso({MAIN: files(123)})
         config = b"cmdline: root=PARTUUID=1234"
         data = bytes(600) + config + bytes(1024)
         image.write_bytes(data)
@@ -188,7 +200,7 @@ class AllVerificationTest(unittest.TestCase):
 
         boot.side_effect = change_root
         guest_class.side_effect = session
-        verify_all(None, image, parts)
+        verify_all(iso, image, parts)
         guest = guest_class.return_value.__enter__.return_value
         self.assertEqual(guest.poweroff.call_count, 4)
         cleanup = [call("mount"), call("ls /")]
@@ -216,8 +228,7 @@ class AllVerificationTest(unittest.TestCase):
     @patch("test_installer_uefi.Guest")
     def test_rejects_invalid_hint_before_verification(self, guest_class):
         guest = guest_class.return_value.__enter__.return_value
-        image = Path(self.enterContext(tempfile.TemporaryDirectory())) / "disk"
-        image.write_bytes(b"base")
+        iso, image = self.live_iso({MAIN: files(123)})
         for hint in ("", self.hint + "\n" + self.hint, self.hint.replace("sda", "sdb"),
                      self.hint.splitlines()[0], self.hint.replace("full ISO", "ISO"),
                      self.hint.replace("--profile desktop", "--profile cli"),
@@ -226,63 +237,79 @@ class AllVerificationTest(unittest.TestCase):
                 guest.command.reset_mock()
                 guest.command.return_value = f"{COMMITTED}\n{hint}"
                 with self.assertRaisesRegex(RuntimeError, "expected exactly one Next step:"):
-                    verify_all_from_iso(None, image, "esp", esp_changed=True)
+                    verify_all_from_iso(iso, image, "esp", esp_changed=True)
                 guest.command.assert_called_once_with(INSPECT)
 
     @patch("test_installer_uefi.Guest")
     def test_rejects_side_effects_and_second_attempt_failure(self, guest_class):
         guest = guest_class.return_value.__enter__.return_value
-        image = Path(self.enterContext(tempfile.TemporaryDirectory())) / "disk"
-        image.write_bytes(b"base")
+        iso, image = self.live_iso({MAIN: files(123)})
         attempt = [self.response(False, False), *self.cleanup]
         for second in ([""], [attempt[0], "type ext2"], [attempt[0], "rootfs", "bin install"]):
             guest.command.side_effect = self.inspection + attempt + second
             with self.assertRaises(RuntimeError):
-                verify_all_from_iso(None, image, "valid")
+                verify_all_from_iso(iso, image, "valid")
         guest.command.side_effect = self.inspection + attempt * 2 + self.inspection
         guest.poweroff.side_effect = lambda: image.write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "changed the valid disk"):
-            verify_all_from_iso(None, image, "valid")
+            verify_all_from_iso(iso, image, "valid")
 
     def test_desktop_only_manifest(self):
-        def manifest(name):
-            record = struct.pack("<14xc256s105x", b"f", name)
-            return BytesIO(struct.pack("<8sII", b"SZDEP001", 1, zlib.crc32(record)) + record)
-
         target = b"usr/bin/szpontdesktop"
-        for desktop, cli in ((target, b"bin/init"), (target + b"2", b"bin/init"), (target, target)):
-            live = Mock()
-            live.extractfile.side_effect = {"etc/szpontinstall.manifest": manifest(desktop),
-                                            "szpontinstall/cli.manifest": manifest(cli)}.__getitem__
-            with self.subTest(desktop=desktop, cli=cli):
-                if desktop == target and cli != target:
+        desktop = [(b"f", target)]
+        cli = [(b"f", b"bin/init")]
+        for main, subset in ((desktop, cli), ([(b"f", target + b"2")], cli), (desktop * 2, cli),
+                             ([(b"d", target)], cli), (desktop, desktop), (desktop, [(b"d", target)])):
+            iso, _ = self.live_iso({MAIN: manifest(main), CLI: manifest(subset)})
+            with self.subTest(main=main, subset=subset), tarfile.open(iso.parent / "initramfs.tar") as live:
+                if main == desktop and subset == cli:
                     check_desktop_only(live, "/usr/bin/szpontdesktop")
                 else:
                     with self.assertRaises(RuntimeError):
                         check_desktop_only(live, "/usr/bin/szpontdesktop")
 
-    def full_iso(self, *, include_cli=True):
+    def live_iso(self, manifests):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        iso, image = folder / "full.iso", folder / "installed.img"
+        iso, image = folder / "live.iso", folder / "installed.img"
         image.write_bytes(b"base")
         with tarfile.open(folder / "initramfs.tar", "w") as live:
-            for path, count in (("etc/szpontinstall.manifest", 123), ("szpontinstall/cli.manifest", 42)):
-                if not include_cli and path == "szpontinstall/cli.manifest":
-                    continue
-                header = struct.pack("<8sII", b"SZDEP001", count, 0)
+            for path, data in manifests.items():
                 member = tarfile.TarInfo(path)
-                member.size = len(header)
-                live.addfile(member, BytesIO(header))
+                if data is None:
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = MAIN if path == CLI else CLI
+                    live.addfile(member)
+                else:
+                    member.size = len(data)
+                    live.addfile(member, BytesIO(data))
         return iso, image
 
     @patch("test_installer_uefi.Guest")
-    def test_cli_full_iso(self, guest_class):
-        iso, image = self.full_iso(include_cli=False)
-        with self.assertRaisesRegex(RuntimeError, "missing CLI manifest"):
-            verify_all_from_iso(iso, image, "cli-from-desktop", full_iso=True, profile="cli")
-        guest_class.assert_not_called()
+    def test_invalid_manifest_before_guest(self, guest_class):
+        valid = files(1)
+        for profile, name in (("cli", CLI), ("desktop", MAIN)):
+            for reason, data in (("missing manifest", None), ("regular file", None),
+                                 ("truncated header", valid[:15]), ("invalid magic", b"X" + valid[1:]),
+                                 ("record count: 0", manifest([])),
+                                 ("record count: 32769", struct.pack("<8sII", b"SZDEP001", 32769, 0)),
+                                 ("length mismatch", valid[:-1]), ("length mismatch", valid + b"X"),
+                                 ("CRC32 mismatch", valid[:-1] + b"X")):
+                with self.subTest(profile=profile, reason=reason):
+                    members = {MAIN: valid, CLI: valid}
+                    if reason == "missing manifest":
+                        del members[name]
+                    else:
+                        members[name] = data
+                    iso, image = self.live_iso(members)
+                    with self.assertRaises(RuntimeError) as error:
+                        verify_all_from_iso(iso, image, profile, full_iso=True, profile=profile)
+                    self.assertIn(name, str(error.exception))
+                    self.assertIn(reason, str(error.exception))
+                    guest_class.assert_not_called()
 
-        iso, image = self.full_iso()
+    @patch("test_installer_uefi.Guest")
+    def test_cli_full_iso(self, guest_class):
+        iso, image = self.live_iso({MAIN: files(123), CLI: files(42)})
         guest = guest_class.return_value.__enter__.return_value
         output = self.response(False, False).replace(DONE, "Verified: 42/42 entries")
         responses = self.inspection + [output, *self.cleanup] * 2 + self.inspection
@@ -314,7 +341,7 @@ class AllVerificationTest(unittest.TestCase):
 
     @patch("test_installer_uefi.Guest")
     def test_desktop_full_iso(self, guest_class):
-        iso, image = self.full_iso()
+        iso, image = self.live_iso({MAIN: files(123), CLI: files(42)})
 
         guest = guest_class.return_value.__enter__.return_value
         profile = "File comparison profile: desktop"

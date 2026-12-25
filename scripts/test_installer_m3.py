@@ -219,7 +219,7 @@ class M3Desktop(unittest.TestCase):
                     medium, work, selected = mocks['wizard_gpt_failure'].call_args.args
                     self.assertEqual((medium, work.parent, selected), (self.iso, folder, profile))
                 mocks['Guest'].assert_called_once_with(self.iso, name, disks, 512, desktop=True)
-                mocks['check_wizard_progress'].assert_called_once_with(self.iso, '2) Desktop', profile)
+                mocks['check_wizard_progress'].assert_called_once_with(self.iso, '2) Desktop', profile, full_iso=True)
                 guest.poweroff.assert_called_once_with()
                 session.__exit__.assert_called_once_with(None, None, None)
                 if change:
