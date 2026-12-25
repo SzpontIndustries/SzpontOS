@@ -36,6 +36,8 @@ typedef struct block_device {
     bool read_only;
     bool mounted;
     struct file_descriptor *owner; /* Physical disk only, protected by registry_lock. */
+    bool replace_map; /* One-shot permission belonging to owner. */
+    size_t retired_at; /* Old partition alias; registry length that supersedes it. */
     bool busy;
     wait_queue_t available;
     void *driver_data;     /* Driver private context */
@@ -75,6 +77,7 @@ bool block_is_mounted(block_device_t *dev);
 bool block_claim_mount(block_device_t *dev);
 void block_release_mount(block_device_t *dev);
 int block_reserve(struct file_descriptor *file);
+int block_reserve_replace(struct file_descriptor *file);
 int block_rescan_reserved(struct file_descriptor *file);
 int block_get_reserved_info(struct file_descriptor *file, struct szpont_blk_reserved_info *info);
 void block_release_reservation(struct file_descriptor *file);

@@ -91,7 +91,8 @@ int devfs_prepare_block_node(block_device_t *dev, vfs_node_t **out) {
 
 void devfs_discard_block_node(vfs_node_t *node) { kfree(node); }
 
-int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count) {
+int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count, const block_device_t *replace) {
+    CHECK(!replace);
     ++publication_attempts;
     CHECK(count && count <= BLOCK_MAX_DEVICES - published_count);
     for (size_t i = 0; i < count; ++i) {
@@ -101,7 +102,8 @@ int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count) {
     return 0;
 }
 
-void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count) {
+void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count, const block_device_t *replace) {
+    CHECK(!replace);
     for (size_t i = 0; i < count; ++i) {
         published[published_count++] = *nodes[i];
         kfree(nodes[i]);
@@ -112,8 +114,12 @@ void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count) {
 /* Boot must never touch SysFS. */
 int sysfs_prepare_block_tree(block_device_t *dev, vfs_node_t **out) { (void)dev; (void)out; abort(); }
 void sysfs_discard_block_tree(vfs_node_t *tree) { (void)tree; abort(); }
-int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t n) { (void)trees; (void)n; abort(); }
-void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t n) { (void)trees; (void)n; abort(); }
+int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t n, const block_device_t *replace) {
+    (void)trees; (void)n; (void)replace; abort();
+}
+void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t n, const block_device_t *replace) {
+    (void)trees; (void)n; (void)replace; abort();
+}
 
 typedef struct {
     thread_t kernel;

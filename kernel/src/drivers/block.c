@@ -47,10 +47,12 @@ static int prepare_candidate(block_device_t *dev) {
 
 /* Caller holds registry_lock. Single registration (disk == NULL) checks
  * names and capacity only; partition batches also require a live parent. */
-static int check_registry_locked(const block_device_t *disk, const block_device_t *batch, size_t count) {
+static int check_registry_locked(const block_device_t *disk, const block_device_t *batch, size_t count,
+                                 bool replace) {
     bool found = !disk;
     for (size_t i = 0; i < device_count; ++i) {
         const block_device_t *live = devices[i];
+        if (live->retired_at || (replace && live->parent == disk)) continue;
         if (live == disk) found = true;
         for (size_t j = 0; j < count; ++j) {
             if (!strcmp(live->name, batch[j].name) ||
@@ -61,7 +63,7 @@ static int check_registry_locked(const block_device_t *disk, const block_device_
     return count > BLOCK_MAX_DEVICES - device_count ? -28 : 0;
 }
 
-int block_preflight_partitions(const block_device_t *disk, block_device_t *parts, size_t count) {
+static int preflight_partitions(const block_device_t *disk, block_device_t *parts, size_t count, bool replace) {
     if (!disk || disk->parent || (!parts && count)) return -22;
     if (count > BLOCK_MAX_DEVICES) return -28;
     for (size_t i = 0; i < count; ++i) {
@@ -74,9 +76,13 @@ int block_preflight_partitions(const block_device_t *disk, block_device_t *parts
     }
 
     spinlock_acquire(&registry_lock);
-    int rc = check_registry_locked(disk, parts, count);
+    int rc = check_registry_locked(disk, parts, count, replace);
     spinlock_release(&registry_lock);
     return rc;
+}
+
+int block_preflight_partitions(const block_device_t *disk, block_device_t *parts, size_t count) {
+    return preflight_partitions(disk, parts, count, false);
 }
 
 /* In private storage, initialize the unpublished device in its final storage
@@ -84,6 +90,8 @@ int block_preflight_partitions(const block_device_t *disk, block_device_t *parts
 static void init_device_runtime(block_device_t *dev) {
     dev->mounted = false;
     dev->owner = NULL;
+    dev->replace_map = false;
+    dev->retired_at = 0;
     dev->partition_table = PARTITION_INCOMPLETE;
     dev->busy = false;
     wait_queue_init(&dev->available);
@@ -94,7 +102,7 @@ int block_device_register(block_device_t *dev) {
     if (rc) return rc;
 
     spinlock_acquire(&registry_lock);
-    rc = check_registry_locked(NULL, dev, 1);
+    rc = check_registry_locked(NULL, dev, 1, false);
     if (rc) goto out;
     init_device_runtime(dev);
     rc = devfs_register_block_device(dev);
@@ -121,8 +129,11 @@ block_device_t *block_device_get_by_index(size_t index) {
 block_device_t *block_device_get(const char *name) {
     if (!name) return NULL;
     size_t count = block_device_get_count();
-    for (size_t i = 0; i < count; ++i)
-        if (!strcmp(devices[i]->name, name)) return devices[i];
+    for (size_t i = 0; i < count; ++i) {
+        block_device_t *dev = devices[i];
+        size_t retired = __atomic_load_n(&dev->retired_at, __ATOMIC_ACQUIRE);
+        if ((!retired || retired > count) && !strcmp(dev->name, name)) return dev;
+    }
     return NULL;
 }
 
@@ -139,7 +150,8 @@ partition_status_t block_partition_status(const block_device_t *disk) {
 
 static bool stale_partition(const block_device_t *dev) {
     /* Mount and transfer already own the physical I/O slot, excluding publication. */
-    return dev->parent && __atomic_load_n(&dev->parent->partition_table, __ATOMIC_ACQUIRE) == PARTITION_STALE;
+    return dev->retired_at || (dev->parent &&
+        __atomic_load_n(&dev->parent->partition_table, __ATOMIC_ACQUIRE) == PARTITION_STALE);
 }
 
 /* Compare half-open ranges in physical bytes, including unaligned raw I/O.
@@ -220,7 +232,7 @@ static int reservation_access(file_descriptor_t *file, block_device_t *disk) {
 
 static bool has_children_locked(const block_device_t *disk) {
     for (size_t i = 0; i < device_count; ++i)
-        if (devices[i]->parent == disk) return true;
+        if (devices[i]->parent == disk && !devices[i]->retired_at) return true;
     return false;
 }
 
@@ -228,7 +240,14 @@ static bool has_children_locked(const block_device_t *disk) {
  * Boot runs before SysFS exists and installs discovery status separately. */
 static int register_batch(const block_device_t *disk, block_device_t *parts, size_t count,
                           file_descriptor_t *owner, uint64_t begin, uint64_t end) {
-    int rc = block_preflight_partitions(disk, parts, count);
+    const block_device_t *replace = NULL;
+    if (owner && disk) {
+        spinlock_acquire(&registry_lock);
+        if (disk->owner == owner && disk->replace_map && disk->partition_table == PARTITION_STALE)
+            replace = disk;
+        spinlock_release(&registry_lock);
+    }
+    int rc = preflight_partitions(disk, parts, count, replace != NULL);
     if (rc || !count) return rc;
 
     block_device_t *children = kmalloc(count * sizeof(*children));
@@ -245,22 +264,32 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
     block_device_t *parent = children[0].parent;
     spinlock_acquire(&registry_lock);
     spinlock_acquire(&block_namespace_lock);
-    rc = check_registry_locked(disk, children, count);
+    rc = check_registry_locked(disk, children, count, replace != NULL);
     if (!rc && owner) {
         if (parent->owner != owner || file_device(owner) != parent) rc = -13;
         else if (mounted_range(parent, 0, parent->sector_count * parent->sector_size)) rc = -16;
         else rc = reservation_access(owner, parent);
-        if (!rc && has_children_locked(parent)) rc = -17;
+        if (!rc && replace && (!parent->replace_map || parent->partition_table != PARTITION_STALE)) rc = -13;
+        if (!rc && !replace && has_children_locked(parent)) rc = -17;
     }
-    if (!rc) rc = devfs_validate_block_nodes_locked(nodes, count);
-    if (!rc && owner) rc = sysfs_validate_block_trees_locked(trees, count);
+    if (!rc) rc = devfs_validate_block_nodes_locked(nodes, count, replace);
+    if (!rc && owner) rc = sysfs_validate_block_trees_locked(trees, count, replace);
     if (!rc) {
         /* Count is the release point for lock-free registry readers. Directory
          * and status readers cannot pass the namespace lock until then. */
         size_t base = device_count;
-        devfs_attach_block_nodes_locked(nodes, count);
+        if (replace) {
+            /* Never recycle objects held by old descriptors, cached buffers or
+             * mount attempts. The append-only registry bounds their lifetime
+             * storage and publishes all name changes at the same count. */
+            for (size_t i = 0; i < base; ++i)
+                if (devices[i]->parent == parent && !devices[i]->retired_at)
+                    __atomic_store_n(&devices[i]->retired_at, base + count, __ATOMIC_RELEASE);
+            parent->replace_map = false;
+        }
+        devfs_attach_block_nodes_locked(nodes, count, replace);
         if (owner) {
-            sysfs_attach_block_trees_locked(trees, count);
+            sysfs_attach_block_trees_locked(trees, count, replace);
             parent->data_begin = begin;
             parent->data_end = end;
             __atomic_store_n(&parent->partition_table, PARTITION_GPT, __ATOMIC_RELEASE);
@@ -329,14 +358,15 @@ int block_rescan_reserved(file_descriptor_t *file) {
     block_device_t *disk = file_device(file);
     begin_io(disk);
     spinlock_acquire(&registry_lock);
-    if (has_children_locked(disk)) rc = -17; /* Even stale aliases live until reboot. */
+    if (has_children_locked(disk) && !(disk->replace_map && disk->partition_table == PARTITION_STALE))
+        rc = -17;
     spinlock_release(&registry_lock);
     if (!rc) rc = partition_scan_reserved_locked(file, disk);
     end_io(disk);
     return rc;
 }
 
-int block_reserve(file_descriptor_t *file) {
+static int reserve_disk(file_descriptor_t *file, bool replace) {
     block_device_t *disk = file_device(file);
     int rc = reservation_access(file, disk);
     if (rc) return rc;
@@ -347,21 +377,45 @@ int block_reserve(file_descriptor_t *file) {
     spinlock_acquire(&registry_lock);
     bool busy = (disk->owner && disk->owner != file) ||
                 mounted_range(disk, 0, disk->sector_count * disk->sector_size);
-    if (!busy) disk->owner = file;
+    if (busy) rc = -16;
+    else if (replace) {
+        if ((disk->partition_table != PARTITION_GPT && disk->partition_table != PARTITION_MBR) ||
+            !has_children_locked(disk)) rc = -22;
+        /* Allow room for the installer's ESP and root before any raw writes. */
+        else if (BLOCK_MAX_DEVICES - device_count < 2) rc = -28;
+        for (size_t i = 0; !rc && i < device_count; ++i)
+            if (devices[i]->parent == disk && !devices[i]->retired_at && devices[i]->read_only) rc = -30;
+    }
+    if (!rc) {
+        disk->owner = file;
+        if (replace) disk->replace_map = true;
+    }
     spinlock_release(&registry_lock);
     end_io(disk);
-    return busy ? -16 : 0;
+    return rc;
+}
+
+int block_reserve(file_descriptor_t *file) {
+    return reserve_disk(file, false);
+}
+
+int block_reserve_replace(file_descriptor_t *file) {
+    return reserve_disk(file, true);
 }
 
 void block_release_reservation(file_descriptor_t *file) {
     block_device_t *disk = file_device(file);
     if (!disk || disk->parent) return;
     spinlock_acquire(&registry_lock);
-    if (disk->owner == file) disk->owner = NULL;
+    if (disk->owner == file) {
+        disk->owner = NULL;
+        disk->replace_map = false;
+    }
     spinlock_release(&registry_lock);
 }
 
 static int transfer(block_device_t *dev, uint64_t lba, uint32_t count, uint8_t *buf, bool writing) {
+    if (dev->retired_at) return -19;
     if (!buf || lba > dev->sector_count || count > dev->sector_count - lba) return -22;
     if (writing && dev->read_only) return -30;
     if (writing && stale_partition(dev)) return -30;

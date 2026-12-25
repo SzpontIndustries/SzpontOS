@@ -155,6 +155,10 @@ static void rescan(int argc, char **argv) {
     assert(!block_claim_mount(child) && block_reserve(&other) == -EBUSY);
     before = reads;
     assert(block_rescan_reserved(pin) == -EEXIST);
+    assert(block_reserve_replace(&other) == -EBUSY);
+    assert(!block_reserve_replace(pin) && block_rescan_reserved(pin) == -EEXIST);
+    block_release_reservation(pin);
+    assert(!block_reserve(pin));
     write_map(argv[3]);
     assert(block_rescan_reserved(pin) == -EEXIST && reads == before);
     assert(block_device_get_count() == 3 && block_device_get("sda1") == child);
@@ -259,6 +263,38 @@ int main(int argc, char **argv) {
     block_release_reservation(&owner);
     assert(block_claim_mount(block_device_get("sda2")));
     attr(lookup(g_block_dir, "sda2"), "mounted", "1\n");
+    assert(block_reserve_replace(&owner) == -EBUSY);
+    block_release_mount(block_device_get("sda2"));
+
+    /* A new map reuses one name, removes another and adds a third. Failed
+     * staging must leave both namespaces intact. Never retarget old opens. */
+    block_device_t *old = block_device_get("sda1");
+    vfs_node_t *held = devfs_finddir(&root, "sda1");
+    old->read_only = true;
+    assert(block_reserve_replace(&owner) == -EROFS && !disk.owner);
+    old->read_only = false;
+    assert(!block_reserve_replace(&owner));
+    scratch[0] = layout[0];
+    scratch[0].start_lba++;
+    scratch[0].sector_count--;
+    assert(publish() == -EEXIST); /* no metadata write yet */
+    disk.partition_table = PARTITION_STALE;
+    fail_at = attempts + 2;
+    assert(publish() == -ENOMEM && disk.replace_map);
+    assert(block_device_get("sda1") == old && devfs_finddir(&root, "sda1") == held);
+    assert(lookup(g_block_dir, "sda2") && !lookup(g_block_dir, "sda4"));
+    fail_at = 0;
+    assert(!publish() && !disk.replace_map && disk.partition_table == PARTITION_GPT);
+    assert(g_device_count == 3 && dir->child_count == 3);
+    assert(!lookup(g_block_dir, "sda2") && !devfs_finddir(&root, "sda2") && !block_device_get("sda2"));
+    assert(lookup(g_block_dir, "sda4") && devfs_finddir(&root, "sda4") && block_device_get("sda4"));
+    attr(lookup(g_block_dir, "sda1"), "start", "2056\n");
+    assert(block_device_get("sda1") != old && devfs_finddir(&root, "sda1") != held);
+    block_release_reservation(&owner);
+    uint8_t buf[4096];
+    assert(held->ops->read(held, 0, sizeof(buf), buf) == -ENODEV);
+    assert(held->ops->write(held, 0, sizeof(buf), buf) == -ENODEV);
+    assert(!block_claim_mount(old) && block_claim_mount(block_device_get("sda1")));
     puts("PASS runtime GPT: atomic registry, DevFS and SysFS publication, rollback and retry");
     return 0;
 }

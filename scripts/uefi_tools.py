@@ -76,6 +76,38 @@ def firmware_pair(code, variables):
     return tuple(path.resolve(strict=True) for path in pair)
 
 
+def validate_descriptor(data):
+    def require(value, kind, path):
+        if not isinstance(value, kind):
+            expected = {dict: 'object', list: 'array', str: 'string'}[kind]
+            raise DependencyError(f'{path}: expected {expected}')
+
+    def strings(values, path):
+        require(values, list, path)
+        for index, value in enumerate(values):
+            require(value, str, f'{path}[{index}]')
+
+    require(data, dict, '$')
+    strings(data.get('interface-types'), 'interface-types')
+    strings(data.get('features', []), 'features')
+    require(data.get('targets'), list, 'targets')
+    for index, target in enumerate(data['targets']):
+        path = f'targets[{index}]'
+        require(target, dict, path)
+        require(target.get('architecture'), str, f'{path}.architecture')
+        strings(target.get('machines', []), f'{path}.machines')
+
+    mapping = data.get('mapping')
+    require(mapping, dict, 'mapping')
+    if 'device' in mapping:
+        require(mapping['device'], str, 'mapping.device')
+    for key in ('executable', 'nvram-template'):
+        part = mapping.get(key)
+        require(part, dict, f'mapping.{key}')
+        if 'format' in part:
+            require(part['format'], str, f'mapping.{key}.format')
+
+
 def descriptor_pair(executable, template):
     errors = []
     for role, part in (("OVMF_CODE", executable), ("OVMF_VARS", template)):
@@ -93,6 +125,15 @@ def supports_q35(target):
     )
 
 
+def compatible_descriptor(data):
+    mapping = data['mapping']
+    return ('uefi' in data['interface-types'] and
+            not {'secure-boot', 'requires-smm'}.intersection(data.get('features', [])) and
+            any(supports_q35(target) for target in data['targets']) and
+            mapping.get('device', 'flash') == 'flash' and
+            all(mapping[key].get('format', 'raw') == 'raw' for key in ('executable', 'nvram-template')))
+
+
 def firmware(qemu):
     code, variables = os.getenv("OVMF_CODE"), os.getenv("OVMF_VARS")
     if code is not None or variables is not None:
@@ -106,17 +147,11 @@ def firmware(qemu):
         for descriptor in sorted(share.glob("*/firmware/*.json")):
             try:
                 data = json.loads(descriptor.read_text(encoding="utf-8"))
-                if ("uefi" not in data["interface-types"] or
-                        {"secure-boot", "requires-smm"}.intersection(data.get("features", [])) or
-                        not any(supports_q35(t) for t in data["targets"])):
-                    continue
-                mapping = data["mapping"]
-                parts = mapping["executable"], mapping["nvram-template"]
-                if (mapping.get("device", "flash") != "flash" or
-                        any(p.get("format", "raw") != "raw" for p in parts)):
-                    continue
-                return descriptor_pair(*parts)
-            except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
+                validate_descriptor(data)
+                if compatible_descriptor(data):
+                    mapping = data['mapping']
+                    return descriptor_pair(mapping['executable'], mapping['nvram-template'])
+            except (OSError, ValueError, RuntimeError) as exc:
                 errors.append(f"{descriptor}: {exc}")
     errors.append("No suitable x86_64 q35 UEFI descriptor for QEMU; install ovmf / edk2-ovmf "
                   "or set OVMF_CODE and OVMF_VARS to a matching pair")

@@ -727,6 +727,48 @@ class ToolTests(unittest.TestCase):
         self.variables.unlink()
         self.assertIn(str(self.variables), self.check("uefi", 1))
 
+    def test_descriptor_structure(self):
+        mapping = self.descriptor['mapping']
+        target = self.descriptor['targets'][0]
+        cases = [
+            ('$', []),
+            ('interface-types', {**self.descriptor, 'interface-types': 'uefi'}),
+            ('interface-types[1]', {**self.descriptor, 'interface-types': ['uefi', None]}),
+            ('features', dict(self.descriptor, features='secure-boot')),
+            ('features[1]', dict(self.descriptor, features=['requires-smm', {}])),
+            ('targets', dict(self.descriptor, targets={})),
+            ('targets[1]', dict(self.descriptor, targets=[target, None])),
+            ('targets[1].architecture', dict(self.descriptor, targets=[target, {'architecture': 64}])),
+            ('targets[1].machines', dict(self.descriptor, targets=[target, dict(target, machines='pc-q35-*')])),
+            ('targets[0].machines[1]', dict(self.descriptor, targets=[dict(target, machines=['*', False])])),
+            ('mapping', dict(self.descriptor, mapping=[])),
+            ('mapping.device', dict(self.descriptor, mapping=dict(mapping, device=None))),
+        ]
+        for key in ('executable', 'nvram-template'):
+            cases.append((f'mapping.{key}', dict(self.descriptor, mapping={**mapping, key: []})))
+            part = dict(mapping[key], format=1)
+            cases.append((f'mapping.{key}.format', dict(self.descriptor, mapping={**mapping, key: part})))
+
+        bad = self.descriptors / '00.json'
+        for field, data in cases:
+            with self.subTest(field=field):
+                bad.write_text(json.dumps(data))
+                with patch.object(uefi_tools, 'firmware_stats') as stats:
+                    output = self.check('uefi', 1)
+                    stats.assert_not_called()
+                self.assertIn(f'{bad}: {field}: expected', output)
+                self.assertNotIn('Traceback', output)
+
+    def test_descriptor_structure_fallback(self):
+        first = self.descriptors / '00.json'
+        first.write_text(json.dumps(dict(self.descriptor, features='secure-boot')))
+        alternate = self.bin.parent / 'alternate.fd'
+        alternate.write_bytes(b'other firmware')
+        with patch.dict(self.descriptor['mapping']['executable'], filename=str(alternate)):
+            (self.descriptors / '01.json').write_text(json.dumps(self.descriptor))
+        (self.descriptors / '02.json').write_text(json.dumps(self.descriptor))
+        self.assertEqual(uefi_tools.check_tools('uefi'), (alternate, self.variables))
+
     def test_descriptor_paths_independent_of_cwd(self):
         self.addCleanup(os.chdir, Path.cwd())
         os.chdir(self.bin)
@@ -765,9 +807,18 @@ class ToolTests(unittest.TestCase):
         os.chdir(self.bin.parent)
         with patch.dict(self.descriptor['mapping']['executable'], filename=self.code.name):
             (self.descriptors / 'bad.json').write_text(json.dumps(self.descriptor))
-        iso = Path('live.iso')
+        self.assert_descriptor_refused('OVMF_CODE')
+
+    @patch.object(run_installer_qemu, 'DISK_SIZE', 512)
+    def test_malformed_descriptor_launcher_refusal(self):
+        self.descriptor['targets'].append({'architecture': 'x86_64', 'machines': '*'})
+        (self.descriptors / 'bad.json').write_text(json.dumps(self.descriptor))
+        self.assert_descriptor_refused('targets[1].machines')
+
+    def assert_descriptor_refused(self, field):
+        iso = self.bin.parent / 'live.iso'
         iso.write_bytes(b'live')
-        directory = Path('vm')
+        directory = self.bin.parent / 'vm'
         directory.mkdir()
         previous = {'system.raw': b'x' * 512, 'OVMF_VARS.fd': b'private',
                     'installer.serial.log': b'live', 'installed.serial.log': b'boot'}
@@ -777,8 +828,9 @@ class ToolTests(unittest.TestCase):
             for options in (['--iso', str(iso)], ['--desktop']):
                 with patch('sys.argv', ['launcher', str(directory), *options]), \
                         patch('os.execv') as execute, redirect_stdout(io.StringIO()):
-                    with self.assertRaisesRegex(uefi_tools.DependencyError, 'bad.json: OVMF_CODE'):
+                    with self.assertRaises(uefi_tools.DependencyError) as error:
                         run_installer_qemu.main()
+                    self.assertIn(f'bad.json: {field}', str(error.exception))
                     execute.assert_not_called()
                 self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, files)
 

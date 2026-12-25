@@ -29,4 +29,10 @@ struct szpont_blk_reserved_info {
  * The reservation survives success and failure. */
 #define SZPONT_BLK_RESCAN_RESERVED 0x12f2UL
 
+/* Like RESERVE, but explicitly allow one RESCAN_RESERVED to supersede the
+ * current, unmounted writable MBR/GPT children after a raw metadata write.
+ * Does not itself change the disk or the map. Old descriptors are revoked,
+ * never redirected. Closing the reservation drops the permission. */
+#define SZPONT_BLK_RESERVE_REPLACE 0x12f3UL
+
 #endif

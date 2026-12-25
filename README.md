@@ -248,6 +248,18 @@ odrębne, czytelne i niepuste pliki. Identyczna zawartość jest dozwolona, ale
 ta sama ścieżka lub dowiązanie symboliczne albo twarde do tego samego pliku
 nie spełnia tego warunku.
 
+Autodetekcja sprawdza strukturę deskryptora JSON przed oceną zgodności z Q35
+i sprawdzeniem plików. Deskryptor, `mapping`, `mapping.executable` oraz
+`mapping.nvram-template` muszą być obiektami. `targets` to lista obiektów
+z tekstowym polem `architecture`. Pola `interface-types`, `features` i `machines`
+muszą być listami ciągów znaków, a `device` i `format` ciągami znaków.
+Pominięcie `features` oznacza pustą listę, `machines` domyślnie dopuszcza
+wszystkie maszyny, a `device` i `format` mają wartości domyślne `flash` i `raw`.
+Błąd nawet po pasującym wpisie dyskwalifikuje cały deskryptor. Autodetekcja
+przechodzi wtedy do kolejnego pliku w kolejności leksykograficznej. Jeśli nie
+znajdzie poprawnej pary, podaje nazwę pliku i ścieżkę błędnego pola, np.
+`targets[1].machines[0]`.
+
 Autodetekcja wymaga niepustych ścieżek bezwzględnych w obu polach deskryptora
 QEMU: `mapping.executable.filename` i `mapping.nvram-template.filename`.
 Pomija błędne wpisy, nawet jeśli wskazane pliki istnieją w katalogu roboczym,

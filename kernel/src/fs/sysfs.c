@@ -386,6 +386,7 @@ int sysfs_prepare_block_tree(block_device_t *dev, vfs_node_t **out) {
         }
     }
     sysfs_data_t *data = disk->device_data;
+    data->arg = dev; /* Stable identity for transactional partition replacement. */
     data->prepared_block = true;
     *out = disk;
     return 0;
@@ -399,18 +400,29 @@ void sysfs_discard_block_tree(vfs_node_t *tree) {
     if (tree) sysfs_free_tree(tree);
 }
 
-int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t count) {
+static bool old_block_tree(const vfs_node_t *tree, const block_device_t *disk) {
+    if (!disk || !tree || tree->ops != &g_sysfs_dir_ops) return false;
+    const sysfs_data_t *data = tree->device_data;
+    const block_device_t *dev = data->arg;
+    return dev && dev->parent == disk;
+}
+
+int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t count, const block_device_t *replace) {
     if (!count) return 0;
     if (!trees) return -22;
     if (!g_block_dir) return -19; /* -ENODEV */
     sysfs_data_t *dir = g_block_dir->device_data;
-    if (count > SYSFS_MAX_CHILDREN - dir->child_count) return -28; /* -ENOSPC */
+    size_t available = SYSFS_MAX_CHILDREN - dir->child_count;
+    if (replace) for (size_t i = 0; i < dir->child_count; ++i)
+        if (old_block_tree(dir->children[i].node, replace)) ++available;
+    if (count > available) return -28; /* -ENOSPC */
     for (size_t i = 0; i < count; i++) {
         vfs_node_t *tree = trees[i];
         if (!tree || tree->ops != &g_sysfs_dir_ops || !valid_block_name(tree->name)) return -22;
         sysfs_data_t *data = tree->device_data;
         if (!data || !data->prepared_block) return -22;
-        if (sysfs_finddir_locked(g_block_dir, tree->name)) return -17; /* -EEXIST */
+        vfs_node_t *existing = sysfs_finddir_locked(g_block_dir, tree->name);
+        if (existing && !old_block_tree(existing, replace)) return -17; /* -EEXIST */
         for (size_t j = 0; j < i; j++) {
             if (!strcmp(trees[j]->name, tree->name)) return -17;
         }
@@ -419,9 +431,15 @@ int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t count) {
     return 0;
 }
 
-void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t count) {
+void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t count, const block_device_t *replace) {
     if (!count) return;
     sysfs_data_t *dir = g_block_dir->device_data;
+    if (replace) {
+        size_t kept = 0;
+        for (size_t i = 0; i < dir->child_count; ++i)
+            if (!old_block_tree(dir->children[i].node, replace)) dir->children[kept++] = dir->children[i];
+        dir->child_count = kept;
+    }
     /* No fallible operations after preflight. Expose the batch in one step. */
     for (size_t i = 0; i < count; i++) {
         sysfs_entry_t *entry = &dir->children[dir->child_count + i];
@@ -436,8 +454,8 @@ void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t count) {
 
 int sysfs_publish_block_trees(vfs_node_t **trees, size_t count) {
     spinlock_acquire(&block_namespace_lock);
-    int rc = sysfs_validate_block_trees_locked(trees, count);
-    if (!rc) sysfs_attach_block_trees_locked(trees, count);
+    int rc = sysfs_validate_block_trees_locked(trees, count, NULL);
+    if (!rc) sysfs_attach_block_trees_locked(trees, count, NULL);
     spinlock_release(&block_namespace_lock);
     return rc;
 }

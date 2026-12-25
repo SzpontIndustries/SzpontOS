@@ -49,9 +49,10 @@ vfs_node_t *sysfs_init(void);
 int sysfs_prepare_block_tree(block_device_t *dev, vfs_node_t **out);
 void sysfs_discard_block_tree(vfs_node_t *tree);
 int sysfs_publish_block_trees(vfs_node_t **trees, size_t count);
-/* Hold block_namespace_lock continuously from validation through attachment. */
-int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t count);
-void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t count);
+/* Hold block_namespace_lock continuously from validation through attachment.
+ * A non-NULL replace drops only that disk's old children from the directory. */
+int sysfs_validate_block_trees_locked(vfs_node_t **trees, size_t count, const block_device_t *replace);
+void sysfs_attach_block_trees_locked(vfs_node_t **trees, size_t count, const block_device_t *replace);
 vfs_node_t *sysfs_create_dir(vfs_node_t *parent, const char *name);
 vfs_node_t *sysfs_create_file(vfs_node_t *parent, const char *name, const char *content);
 vfs_node_t *sysfs_create_dynamic_file(vfs_node_t *parent, const char *name, sysfs_read_func_t fn, void *arg);

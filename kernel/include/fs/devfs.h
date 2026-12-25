@@ -17,9 +17,10 @@ int devfs_unregister_device_path(const char *path);
 int devfs_prepare_block_node(block_device_t *bdev, vfs_node_t **out);
 void devfs_discard_block_node(vfs_node_t *node);
 int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count);
-/* Hold block_namespace_lock continuously from validation through attachment. */
-int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count);
-void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count);
+/* Hold block_namespace_lock continuously from validation through attachment.
+ * A non-NULL replace drops only that disk's old children from the directory. */
+int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count, const block_device_t *replace);
+void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count, const block_device_t *replace);
 int devfs_register_block_device(block_device_t *bdev);
 int devfs_register_device_in_dir(vfs_node_t *dir, const char *name, vfs_node_t *node);
 vfs_ops_t *devfs_find_ops_for_rdev(uint32_t flags, uint32_t rdev);

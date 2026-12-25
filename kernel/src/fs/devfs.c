@@ -515,16 +515,26 @@ void devfs_discard_block_node(vfs_node_t *node) {
     if (node) kfree(node);
 }
 
-int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count) {
+static bool old_block_node(const vfs_node_t *node, const block_device_t *disk) {
+    if (!disk || !node || node->ops != &g_block_ops) return false;
+    const block_device_t *dev = node->device_data;
+    return dev && dev->parent == disk;
+}
+
+int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count, const block_device_t *replace) {
     if (count && !nodes) return -22;
-    if (count > MAX_DEVFS_ENTRIES - g_device_count) return -28; /* -ENOSPC */
+    size_t available = MAX_DEVFS_ENTRIES - g_device_count;
+    if (replace) for (size_t i = 0; i < g_device_count; ++i)
+        if (old_block_node(g_devices[i].node, replace)) ++available;
+    if (count > available) return -28; /* -ENOSPC */
     for (size_t i = 0; i < count; i++) {
         vfs_node_t *node = nodes[i];
         if (!node || node->flags != VFS_TYPE_BLOCKDEVICE || node->ops != &g_block_ops ||
             !node->device_data || !node->name[0] ||
             strnlen(node->name, sizeof(g_devices[0].name)) == sizeof(g_devices[0].name))
             return -22; /* -EINVAL */
-        if (devfs_lookup_root_locked(node->name)) return -17; /* -EEXIST */
+        vfs_node_t *existing = devfs_lookup_root_locked(node->name);
+        if (existing && !old_block_node(existing, replace)) return -17; /* -EEXIST */
         for (size_t j = 0; j < i; j++) {
             if (!strcmp(nodes[j]->name, node->name)) return -17;
         }
@@ -533,8 +543,14 @@ int devfs_validate_block_nodes_locked(vfs_node_t **nodes, size_t count) {
     return 0;
 }
 
-void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count) {
-    /* Append only: generic registration can replace an existing node. */
+void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count, const block_device_t *replace) {
+    if (replace) {
+        /* Old opens still point at the revoked, kernel-lifetime nodes. */
+        size_t kept = 0;
+        for (size_t i = 0; i < g_device_count; ++i)
+            if (!old_block_node(g_devices[i].node, replace)) g_devices[kept++] = g_devices[i];
+        g_device_count = kept;
+    }
     for (size_t i = 0; i < count; i++) {
         devfs_entry_t *entry = &g_devices[g_device_count + i];
         strcpy(entry->name, nodes[i]->name);
@@ -546,8 +562,8 @@ void devfs_attach_block_nodes_locked(vfs_node_t **nodes, size_t count) {
 
 int devfs_publish_block_nodes(vfs_node_t **nodes, size_t count) {
     spinlock_acquire(&block_namespace_lock);
-    int rc = devfs_validate_block_nodes_locked(nodes, count);
-    if (!rc) devfs_attach_block_nodes_locked(nodes, count);
+    int rc = devfs_validate_block_nodes_locked(nodes, count, NULL);
+    if (!rc) devfs_attach_block_nodes_locked(nodes, count, NULL);
     spinlock_release(&block_namespace_lock);
     return rc;
 }
