@@ -120,8 +120,11 @@ class DesktopControls:
         self.launch("szpontedit")
         self.type(text)
         self.key("ret")
+        self.choose_document(path, "ctrl", "shift", "s")
+
+    def choose_document(self, path, *shortcut):
         start = self.mark()
-        self.key("ctrl", "shift", "s")
+        self.key(*shortcut)
         self.wait(APP_DRAWN, start, timeout=20)
         time.sleep(.65)
         self.key("ctrl", "a")

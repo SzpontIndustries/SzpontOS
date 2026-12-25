@@ -181,8 +181,11 @@ Następnie dwukrotnie uruchamia ten sam dysk pod OVMF bez ISO (profil narzędzi
 `uefi`). Przy każdym starcie sprawdza PID 1, PARTUUID i montowanie `/dev/sda2`
 jako `/` w trybie `rw`, po czym loguje użytkownika `szpont` w SzpontDesktop.
 W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
-`/home/szpont/desktop-check.txt`. Konsola szeregowa odczytuje plik przed
-wyłączeniem i po kolejnym zalogowaniu.
+`/home/szpont/desktop-check.txt`. Po ponownym zalogowaniu otwiera ten sam plik
+w SzpontEdit (Ctrl+O), przechodzi na koniec (Ctrl+End), dopisuje tylko nowy
+losowy znacznik i zapisuje plik (Ctrl+S). Po każdym zapisie przez konsolę
+szeregową sprawdza treść, kolejność wierszy i liczbę bajtów (`cat`, `wc -c`).
+Drugą sesję dokumentują `reboot-szpontedit.ppm` i `uefi-4cpu-reboot.log`.
 
 Log instalacji to `build/partitions-installer-desktop.log`. Logi obu rozruchów,
 konfiguracje QEMU i zrzuty PPM pozostają w wypisanym katalogu `build/desktop-uefi-*`.

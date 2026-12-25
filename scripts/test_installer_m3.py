@@ -12,7 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
-from unittest.mock import DEFAULT, MagicMock, Mock, call, patch
+from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
 import test_installer_uefi as installer
 import uefi_tools
@@ -330,21 +330,26 @@ class InstalledDesktop(unittest.TestCase):
             machine.wait = guest.wait
             machine.command = guest.command
             machine.poweroff = guest.poweroff
+            for name in ('login', 'logout', 'capture', 'launch', 'key', 'type'):
+                setattr(machine, name, getattr(guest, name))
             return machine
 
         self.enterContext(patch.object(installer.InstalledDesktop, '__enter__', connect))
         self.shutdown = self.enterContext(patch.object(installer.InstalledDesktop, '__exit__', return_value=False))
         self.enterContext(redirect_stdout(StringIO()))
 
-    def exercise(self, spare=None, extra=''):
-        path = '/home/szpont/desktop-abc.txt'
-        data = 'desktop-abc\n' + extra
+    def exercise(self, spare=None, extra='', edited=None):
+        editor = edited is not None
+        path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
+        self.enterContext(patch.object(installer.time, 'sleep'))
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
+            data = edited if editor and guest is self.reboot else 'desktop-abc\n' + extra
             guest.boot = f'[BOOT] Starting /bin/init from {device} as PID 1'
             guest.command.side_effect = [f'{device} on / type ext2 (rw)',
                                          'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit',
                                          f'cat {path}\n{data}', f'{len(data)} {path}']
-        installer.boot_installed_desktop(self.build, self.image, 'guid', 'code', self.template, spare=spare)
+        installer.boot_installed_desktop(self.build, self.image, 'guid', 'code', self.template,
+                                         spare=spare, editor=editor)
         self.assertEqual(self.launch.call_count, 2)
         for index, invocation in enumerate(self.launch.call_args_list):
             args = invocation.args[0]
@@ -358,8 +363,30 @@ class InstalledDesktop(unittest.TestCase):
         for guest in (self.first, self.reboot):
             guest.command.assert_has_calls([call('mount'), call('cat /proc/cmdline')])
             guest.poweroff.assert_called_once()
-        self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
+        if editor:
+            self.first.type.assert_has_calls([call('desktop-abc'), call(path)])
+            self.reboot.assert_has_calls([call.launch('szpontedit'), call.key('ctrl', 'o'),
+                                          call.wait(ANY, ANY, timeout=20),
+                                          call.key('ctrl', 'a'), call.type(path), call.key('ret'),
+                                          call.key('ctrl', 'end'), call.type('reboot-abc'), call.key('ret'),
+                                          call.key('ctrl', 's'), call.capture('reboot-szpontedit')])
+            self.assertEqual(self.reboot.type.call_args_list, [call(path), call('reboot-abc')])
+        else:
+            self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
+            self.reboot.launch.assert_not_called()
         self.reboot.command.assert_has_calls([call(f'cat {path}'), call(f'wc -c {path}')])
+
+    def test_editor_reopens_document(self):
+        self.exercise(edited='desktop-abc\nreboot-abc\n')
+
+    def test_editor_saved_new_document(self):
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop reboot: incorrect SzpontEdit .*uefi-4cpu-reboot\.log'):
+            self.exercise(edited='reboot-abc\n')
+        self.reboot.capture.assert_called_with('reboot-szpontedit')
+
+    def test_editor_prepended_marker(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect SzpontEdit'):
+            self.exercise(edited='reboot-abc\ndesktop-abc\n')
 
     def test_gui_port_change(self):
         self.exercise(self.neighbor)

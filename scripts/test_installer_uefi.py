@@ -471,6 +471,16 @@ class InstalledDesktop(UefiGuest, DesktopControls):
         # The shell and X11 share COM1. Include bytes already read with the prompt.
         self.until(pattern, timeout, offset=after)
 
+    def append_document(self, path, marker):
+        self.launch("szpontedit")
+        self.choose_document(path, "ctrl", "o")
+        # The first save already terminated the original line. Never retype it.
+        self.key("ctrl", "end")
+        self.type(marker)
+        self.key("ret")
+        self.key("ctrl", "s")
+        time.sleep(1.0)
+
     def __exit__(self, kind, error, traceback):
         try:
             if error is not None and self.proc.poll() is None:
@@ -510,10 +520,18 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
                 guest.capture(phase + "-desktop")
                 if phase == "first":
                     guest.save_document(path, token)
-                    guest.capture("first-szpontedit")
-                    guest.key("alt", "f4")
+                    expected = f"{token}\n"
+                else:
+                    marker = "reboot-" + uuid.uuid4().hex
+                    guest.append_document(path, marker)
+                    expected = f"{token}\n{marker}\n"
+                guest.capture(phase + "-szpontedit")
                 output = guest.command(f"cat {path}")
-                require(token in output.splitlines(), f"{phase}: incorrect SzpontEdit document, see {guest.log}")
+                size = guest.command(f"wc -c {path}")
+                require(f"\n{expected}" in output and
+                        any(line.split() == [str(len(expected)), path] for line in size.splitlines()),
+                        f"incorrect SzpontEdit document: {path}, expected {expected!r}")
+                guest.key("alt", "f4")
             elif phase == "first":
                 guest.command(f"echo {token} > {path}")
                 guest.command("/bin/sync")
