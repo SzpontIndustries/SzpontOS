@@ -1656,6 +1656,72 @@ class M3Reporting(unittest.TestCase):
                 self.assert_unsafe_report(self.iso, self.test_iso, 'identity.*metadata denied')
                 self.assertEqual(self.report.read_bytes(), b'previous')
 
+    def test_interrupt_firmware_collision_check(self):
+        self.report.write_bytes(b'firmware input')
+        self.steps['m3_preflight'].return_value = self.firmware[0], self.report
+        check = installer.check_m3_report
+
+        def interrupt(report, paths):
+            if paths is self.steps['m3_preflight'].return_value:
+                raise KeyboardInterrupt
+            check(report, paths)
+
+        with patch.object(installer, 'check_m3_report', interrupt), \
+                patch.object(installer.M3Report, '_publish') as publish, self.assertRaises(KeyboardInterrupt):
+            installer.qualify_m3(self.iso, self.test_iso)
+        publish.assert_not_called()
+        self.assertEqual(self.report.read_bytes(), b'firmware input')
+        self.steps['preflight'].assert_not_called()
+
+    def test_interrupt_fingerprint(self):
+        fingerprint = installer.fingerprint
+        cause = KeyboardInterrupt()
+
+        def read(path):
+            if path == self.firmware[1]:
+                raise cause
+            return fingerprint(path)
+
+        with patch.object(installer, 'fingerprint', read), \
+                self.assertRaisesRegex(SystemExit, '^BLOCKED M3 preflight: KeyboardInterrupt') as error:
+            installer.qualify_m3(self.iso, self.test_iso)
+        self.assertIs(error.exception.__cause__, cause)
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage'], report['error'], report['stages']),
+                         ('BLOCKED', 'preflight', 'KeyboardInterrupt', []))
+        self.assertEqual(report['isos']['cli']['sha256'], fingerprint(self.iso).hex())
+        self.assertEqual(report['firmware']['OVMF_CODE']['sha256'], fingerprint(self.firmware[0]).hex())
+        self.assertIsNone(report['firmware']['OVMF_VARS']['sha256'])
+        self.steps['preflight'].assert_not_called()
+        installer.qualify_m3(self.iso, self.test_iso)
+        self.assertEqual(self.snapshot()['status'], 'PASS')
+
+    def test_interrupt_final_artifact_scan(self):
+        cause = KeyboardInterrupt()
+        self.steps['preflight'].side_effect = self.preflight
+        logs = installer.M3Report._logs
+
+        def scan(report, directory):
+            if self.steps['preflight'].called:
+                raise cause
+            return logs(report, directory)
+
+        with patch.object(installer.M3Report, '_logs', scan), \
+                self.assertRaisesRegex(SystemExit, '^FAIL M3 preflight-install: KeyboardInterrupt') as error:
+            installer.qualify_m3(self.iso, self.test_iso)
+        self.assertIs(error.exception.__cause__, cause)
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage'], report['error']),
+                         ('FAIL', 'preflight-install', 'KeyboardInterrupt'))
+        first, failed = report['stages']
+        self.assertEqual(first['status'], 'PASS')
+        self.assertEqual((failed['name'], failed['status'], failed['error'], failed['duration_s']),
+                         ('preflight-install', 'FAIL', 'KeyboardInterrupt', 1.25))
+        self.steps['inspect'].assert_not_called()
+        self.assertFalse(self.steps['preflight'].call_args.args[1].parent.exists())
+        installer.qualify_m3(self.iso, self.test_iso)
+        self.assertEqual(self.snapshot()['status'], 'PASS')
+
     def test_reference_read_error(self):
         path = self.test_iso.parent / 'szpontos-kernel'
         fingerprint = installer.fingerprint
@@ -1722,11 +1788,12 @@ class M3Reporting(unittest.TestCase):
         return patch.object(json, 'dump', write)
 
     def test_failed_write_preserves_preflight_failure(self):
-        for cause in (SystemExit('BLOCKED M3 preflight: missing OVMF'), OSError('missing OVMF')):
+        for cause in (SystemExit('BLOCKED M3 preflight: missing OVMF'), OSError('missing OVMF'), KeyboardInterrupt()):
             with self.subTest(cause=cause), self.fail_report_write('BLOCKED'), redirect_stderr(StringIO()) as stderr:
                 with patch.object(installer, 'm3_check_media', side_effect=cause), self.assertRaises(SystemExit) as error:
                     installer.qualify_m3(self.iso, self.test_iso)
-                self.assertEqual(str(error.exception), 'BLOCKED M3 preflight: missing OVMF')
+                reason = 'KeyboardInterrupt' if isinstance(cause, KeyboardInterrupt) else 'missing OVMF'
+                self.assertEqual(str(error.exception), f'BLOCKED M3 preflight: {reason}')
                 self.assertIs(error.exception if isinstance(cause, SystemExit) else error.exception.__cause__, cause)
                 self.assertIn(f'BLOCKED report {self.report}: disk full', stderr.getvalue())
                 self.assertEqual(self.snapshot()['status'], 'RUNNING')

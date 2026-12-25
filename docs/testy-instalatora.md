@@ -377,6 +377,10 @@ Kolizja, błąd ustalania tożsamości lub obiekt inny niż zwykły plik pod naz
 
 Po wykryciu firmware i kontroli kolizji skrypt atomowo zastępuje poprzedni raport. Zwykły brak narzędzia lub pliku wejściowego nadal skutkuje publikacją `BLOCKED`. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.
 
+Przerwanie (`Ctrl+C`) przed zakończeniem kontroli kolizji ścieżek OVMF nie powoduje zapisu raportu. Po zatwierdzeniu ścieżki przerwanie w `preflight` daje `BLOCKED`, `current_stage: preflight` i `error: KeyboardInterrupt`. Raport zachowuje obliczone odciski SHA-256; pozostałe mają wartość `null`.
+
+Przerwanie aktywnego etapu, także podczas końcowego zbierania artefaktów, daje `FAIL` z nazwą etapu, czasem wykonania i przyczyną `KeyboardInterrupt`. Lista artefaktów może być pusta. Kolejne etapy nie startują. Skrypt sprząta katalogi robocze i zwalnia blokady przed zakończeniem kwalifikacji.
+
 Scenariusze z pełnego ISO używają profilu narzędzi `uefi` (`--m3`: `all`). Przed uruchomieniem gościa host sprawdza dostępność ISO, jądra i initramfs oraz oblicza ich SHA-256. Brak zależności lub pliku daje `BLOCKED M3 preflight` z przyczyną. Etap `desktop-uefi` lub `desktop-boot` uwzględnia w `Logs` także nowe lub zmienione logi, konfiguracje JSON i zrzuty `.ppm` z `build/desktop-uefi-*`.
 
 Etap `cli-from-desktop` obejmuje instalację CLI, kontrolę izolacji profilu, weryfikację instalacji i dwa rozruchy z dysku ze sprawdzeniem trwałości danych. Błąd którejkolwiek kontroli daje `FAIL` z artefaktami etapu. We wszystkich scenariuszach z pełnego ISO warunkiem `PASS` jest następnie przejście `input-integrity`, które ponownie sprawdza ISO, jądro, initramfs i oba pliki firmware. W `--gui` oba profile korzystają z sum obliczonych przed instalacją CLI i jednej kontroli po rozruchach desktopu. Zmiana sumy lub błąd odczytu daje `FAIL`, a raport zachowuje początkowe sumy.

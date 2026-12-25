@@ -1626,13 +1626,17 @@ def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False, gui=False
 def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
     build = iso.parent
     baseline = []
+    # Even a BLOCKED report must wait until all known firmware paths are safe.
+    dependency_error = None
+    try:
+        firmware = m3_preflight(iso, test_iso)
+    except DependencyError as exc:
+        dependency_error = exc
+        firmware = exc.firmware_paths
+    check_m3_report(report.path, firmware)
     with report.preflight():
-        try:
-            firmware = m3_preflight(iso, test_iso)
-        except DependencyError as exc:
-            check_m3_report(report.path, exc.firmware_paths)
-            raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
-        check_m3_report(report.path, firmware)
+        if dependency_error is not None:
+            raise SystemExit(f"BLOCKED M3 preflight: {dependency_error}") from dependency_error
         paths["firmware"] = dict(zip(("OVMF_CODE", "OVMF_VARS"), firmware, strict=True))
         report.start_preflight(paths["firmware"])
         try:

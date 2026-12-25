@@ -64,8 +64,9 @@ class M3Report:
     def _publish_failure(self, status, current, error):
         try:
             self._publish(status, current, error)
-        except Exception as exc:
-            print(f"Cannot publish M3 {status} report {self.path}: {exc}", file=sys.stderr)
+        except (Exception, KeyboardInterrupt) as exc:
+            reason = str(exc) or type(exc).__name__
+            print(f"Cannot publish M3 {status} report {self.path}: {reason}", file=sys.stderr)
 
     @contextmanager
     def preflight(self):
@@ -74,9 +75,10 @@ class M3Report:
         except SystemExit as exc:
             self._publish_failure("BLOCKED", "preflight", str(exc))
             raise
-        except OSError as exc:
-            self._publish_failure("BLOCKED", "preflight", str(exc))
-            raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
+        except (OSError, KeyboardInterrupt) as exc:
+            reason = str(exc) or type(exc).__name__
+            self._publish_failure("BLOCKED", "preflight", reason)
+            raise SystemExit(f"BLOCKED M3 preflight: {reason}") from exc
 
     def start_preflight(self, firmware):
         files = {kind: {"path": str(path), "sha256": None} for kind, path in firmware.items()}
@@ -127,37 +129,46 @@ class M3Report:
             directory = self.path.parent
         entry = dict(name=name, status="RUNNING", duration_s=None, artifacts=[], error=None)
         self._data["stages"].append(entry)
-        self._publish("RUNNING", name)
-        print(f"RUN M3 {name}", flush=True)
         start = time.monotonic()
+        end = None
         previous = None
         failure = None
         try:
-            previous = self._logs(directory)
-            yield
-        except (Exception, SystemExit, KeyboardInterrupt) as exc:
-            failure = exc
-        end = time.monotonic()
-        entry["duration_s"] = end - start
-        if previous is not None:
+            self._publish("RUNNING", name)
+            print(f"RUN M3 {name}", flush=True)
             try:
-                current = self._logs(directory)
-                paths = sorted((p for p in current if current[p] != previous.get(p)), key=current.get)
-                entry["artifacts"] = list(map(str, paths))
-            except OSError as exc:
-                failure = failure or exc
-        if failure is not None:
-            reason = str(failure) or type(failure).__name__
-            entry.update(status="FAIL", error=reason)
-            self._publish_failure("FAIL", name, reason)
-            artifacts = "\n".join(entry["artifacts"]) or "none"
-            raise SystemExit(f"FAIL M3 {name}: {reason}\nStage: {end - start:.3f}s, total: {end - self._start:.3f}s\n"
-                             f"Logs:\n{artifacts}\n"
-                             f"Passed: {', '.join(self._passed) or 'none'}") from failure
-        entry["status"] = "PASS"
-        self._publish("RUNNING")
-        print(f"DONE M3 {name}: {end - start:.3f}s", flush=True)
-        self._passed.append(name)
+                previous = self._logs(directory)
+                yield
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
+                failure = exc
+            end = time.monotonic()
+            entry["duration_s"] = end - start
+            if previous is not None:
+                try:
+                    current = self._logs(directory)
+                    paths = sorted((p for p in current if current[p] != previous.get(p)), key=current.get)
+                    entry["artifacts"] = list(map(str, paths))
+                except OSError as exc:
+                    failure = failure or exc
+            if failure is None:
+                entry["status"] = "PASS"
+                self._publish("RUNNING")
+                print(f"DONE M3 {name}: {end - start:.3f}s", flush=True)
+                self._passed.append(name)
+                return
+        except KeyboardInterrupt as exc:
+            failure = failure or exc
+            if end is None:
+                end = time.monotonic()
+            entry["duration_s"] = end - start
+
+        reason = str(failure) or type(failure).__name__
+        entry.update(status="FAIL", error=reason)
+        self._publish_failure("FAIL", name, reason)
+        artifacts = "\n".join(entry["artifacts"]) or "none"
+        raise SystemExit(f"FAIL M3 {name}: {reason}\nStage: {end - start:.3f}s, total: {end - self._start:.3f}s\n"
+                         f"Logs:\n{artifacts}\n"
+                         f"Passed: {', '.join(self._passed) or 'none'}") from failure
 
     def finish(self):
         self._publish("PASS")
