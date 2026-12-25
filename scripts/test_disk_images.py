@@ -119,6 +119,7 @@ class BootIntegrityTests(unittest.TestCase):
         self.parts = [{"start": 36}, {"number": 2, "start": 40, "end": 59, "partuuid": "guid"}]
         self.boots = []
         self.teardown = Mock()
+        self.commands = Mock()
 
     @contextmanager
     def guest(self, build, image, variables, code, cpus, name, *, spare, qmp):
@@ -129,6 +130,10 @@ class BootIntegrityTests(unittest.TestCase):
         guest.command.return_value = (f"{device}2 on / type ext2 (rw)\nroot=PARTUUID=guid\n"
                                      "disk or child partition is mounted\nSzpontOS\npersistent-etc\n"
                                      "persistent-usr\nHOMECHECK_PASS uid=1000 gid=1000\nFSYNC_RECOVERED inode=42")
+        if len(self.parts) == 3:
+            guest.command.return_value += (f"\n{device}3 on /home type ext2 (rw)\nUEFI-system-image\n"
+                                           "persistent-home\nROOT_FREEZE_PASS")
+        self.commands.attach_mock(guest.command, name)
         try:
             yield guest
         finally:
@@ -147,13 +152,13 @@ class BootIntegrityTests(unittest.TestCase):
                 return
             updated = "second" in extracted.name
             return Mock(stdout={"document.txt": b"X" * 8193, "retry.txt": b"fsync-recovered\n",
-                                "etc": b"persistent-etc\n", "usr": b"persistent-usr\n",
+                                "etc": b"persistent-etc\n", "usr": b"persistent-usr\n", "szpont": b"persistent-home\n",
                                 "home": b"persistent-home-updated\n" if updated else b"persistent-home\n"}
                         [Path(command).name if "rename-check" in command else command.split('/')[1]])
 
         def stat(image, path):
             mode = {"etc": 0o640, "usr": 0o755}.get(path.split('/')[1], 0o600)
-            owner = 1000 if path == "/home/szpont/persist.txt" else 0
+            owner = 1000 if path in ("/home/szpont/persist.txt", "/szpont/persist.txt") else 0
             return 42, "regular", mode, owner, owner
 
         def retry(guest, offset):
@@ -164,10 +169,80 @@ class BootIntegrityTests(unittest.TestCase):
             return 42
 
         # Scale down the sparse neighbor; keep real sector offsets and hashing.
-        with patch.multiple(disk_test, MIB=1, UefiGuest=self.guest, check_installer=Mock(),
+        with patch.multiple(disk_test, MIB=1 if len(self.parts) == 2 else MIB, UefiGuest=self.guest, check_installer=Mock(),
                             retry_fsync=retry, extract=Mock(), check_ext2=Mock(),
                             check_replacement_counts=Mock(), inode=stat, run=debugfs):
             disk_test.boot_check(self.folder, self.image, self.folder, self.parts, None, template)
+
+    def separate_home(self, start=52):
+        self.parts[0]["end"] = 39
+        self.parts[1]["end"] = 49
+        self.parts.append({"number": 3, "start": start, "end": 59})
+
+    def test_adjacent_root_and_home_allow_boundary_writes(self):
+        self.separate_home(start=50)
+
+        def write(image, spare):
+            with image.open("r+b") as disk:
+                disk.seek(40 * 512)
+                disk.write((b"B" if spare else b"A") * (20 * 512))
+
+        self.teardown.side_effect = write
+        self.boot()
+        self.assertEqual(self.boots, ["first", "second"])
+        self.commands.second.assert_any_call("cat /home/szpont/persist.txt")
+        self.commands.second.assert_any_call("blockcheck freeze")
+
+    def test_home_invalid_geometry_prevents_start(self):
+        self.separate_home()
+        for number, start, end in ((1, 39, 49), (1, 40, 52), (2, 38, 39), (2, 49, 59),
+                                   (2, 60, 59), (2, None, 59), (2, 52, 63), (2, 52, 64)):
+            with self.subTest(number=number, start=start, end=end):
+                (self.folder / "spare.img").unlink(missing_ok=True)
+                self.parts[1].update(start=40, end=49)
+                self.parts[number].update(start=start, end=end)
+                with self.assertRaisesRegex(RuntimeError, "QEMU not started"):
+                    self.boot()
+                self.assertEqual(self.boots, [])
+
+    def test_home_first_boot_checks_all_gaps_before_reboot(self):
+        self.separate_home()
+
+        def corrupt(image, spare):
+            with image.open("r+b") as disk:
+                for offset in (40 * 512 - 1, 50 * 512, 60 * 512):
+                    disk.seek(offset)
+                    disk.write(b"!")
+
+        self.teardown.side_effect = corrupt
+        with self.assertRaises(RuntimeError) as error:
+            self.boot()
+        self.assertEqual(self.boots, ["first"])
+        for area in ("before root [0, 20480)", "between root and /home [25600, 26624)", "after /home [30720, 32768)"):
+            self.assertIn(f"disk.img (/dev/sda) {area}", str(error.exception))
+
+    def test_home_second_failure_keeps_gap_size_and_spare_diagnostics(self):
+        self.separate_home()
+        failure = TimeoutError("QEMU shutdown")
+
+        def fail(image, spare):
+            if spare:
+                with image.open("r+b") as disk:
+                    disk.seek(52 * 512 - 1)
+                    disk.write(b"!")
+                    disk.truncate(32769)
+                with spare.open("r+b") as disk:
+                    disk.seek(8 * MIB - 1)
+                    disk.write(b"!")
+                raise failure
+
+        self.teardown.side_effect = fail
+        with self.assertRaises(TimeoutError) as error:
+            self.boot()
+        self.assertIs(error.exception, failure)
+        for text in ("disk.img (/dev/sdb) image size 32768 -> 32769", "disk.img (/dev/sdb) between root and /home",
+                     "spare.img (/dev/sda) whole disk [0, 8388608)", "uefi-4cpu-second.log"):
+            self.assertIn(text, failure.__notes__[0])
 
     def test_root_writes_and_zero_release_keep_original_snapshot(self):
         def change_root(image, spare):

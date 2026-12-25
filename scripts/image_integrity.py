@@ -29,11 +29,28 @@ def range_fingerprint(image, start, end, region):
     return digest.digest()
 
 
+def outside_partition_ranges(partitions, size, label, log):
+    """Complement ordered (name, partition) pairs with inclusive GPT LBAs in bytes."""
+    regions = []
+    cursor = 0
+    previous = None
+    for name, part in partitions:
+        start, end = part.get("start"), part.get("end")
+        if not (type(start) is int and type(end) is int and 0 < start <= end
+                and cursor <= start * 512 and (end + 1) * 512 < size):
+            raise RuntimeError(f"{label}: invalid {name} geometry: LBA {start}..{end}, size {size}; "
+                               f"QEMU not started ({log})")
+        if cursor < start * 512:
+            area = f"before {name}" if previous is None else f"between {previous} and {name}"
+            regions.append((area, cursor, start * 512))
+        cursor = (end + 1) * 512
+        previous = name
+    regions.append((f"after {previous}" if previous is not None else "whole disk", cursor, size))
+    return regions
+
+
 def outside_root_ranges(root, size, label, log):
-    start, end = root.get("start"), root.get("end")
-    if not (type(start) is int and type(end) is int and 0 < start <= end and (end + 1) * 512 < size):
-        raise RuntimeError(f"{label}: invalid root geometry: LBA {start}..{end}, size {size}; QEMU not started ({log})")
-    return [("before root", 0, start * 512), ("after root", (end + 1) * 512, size)]
+    return outside_partition_ranges([("root", root)], size, label, log)
 
 
 def image_baseline(disks, read_range=range_fingerprint):

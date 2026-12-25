@@ -21,7 +21,7 @@ import uuid
 import zlib
 
 import uefi_tools
-from image_integrity import MIB, checked_image_session, fingerprint, image_baseline, outside_root_ranges
+from image_integrity import MIB, checked_image_session, fingerprint, image_baseline, outside_partition_ranges
 
 METADATA_TIMEOUT = 15
 DEBUGFS_STDERR_LIMIT = 4096
@@ -527,28 +527,32 @@ def boot_check(build, image, folder, parts, code, template):
     spare = folder / "spare.img"
     with spare.open("xb") as file:
         file.truncate((8 if separate_home else 8706) * MIB)
-    if not separate_home:
+    writable = [("root", parts[1])]
+    if separate_home:
+        writable.append(("/home", parts[2]))
+    else:
         gap = (parts[0]["start"] - 1) * 512
         require(gap >= 34 * 512, "missing unused GPT alignment gap before ESP")
         with image.open("rb") as disk:
             disk.seek(gap)
             require(disk.read(512) == bytes(512), "fault-release sector contains data")
         # retry_fsync writes zeroes back to this sector; hash it like any other gap.
-        size = image.stat().st_size
-        regions = outside_root_ranges(parts[1], size, f"UEFI CLI first: {image.name} (/dev/sda)",
-                                      build / "uefi-1cpu-installer-first.log")
-        baseline = image_baseline([(image, "/dev/sda", size, regions)])
+    size = image.stat().st_size
+    prefix = "" if separate_home else "installer-"
+    regions = outside_partition_ranges(writable, size, f"UEFI CLI first: {image.name} (/dev/sda)",
+                                       build / f"uefi-1cpu-{prefix}first.log")
+    if separate_home:
+        require(parts[0]["end"] < parts[1]["start"], "root overlaps ESP; QEMU not started")
+    baseline = image_baseline([(image, "/dev/sda", size, regions)])
 
     for phase, cpus in (("first", 1), ("second", 4)):
         disk = "sda" if phase == "first" else "sdb"
-        name = phase if separate_home else "installer-" + phase
+        name = prefix + phase
         neighbor = spare if phase == "second" else None
 
         def session(tmp):
             start = partial(UefiGuest, build, image, variables, code, cpus, name, spare=neighbor,
                             qmp=Path(tmp) / "qmp" if not separate_home and phase == "first" else None)
-            if separate_home:
-                return start()
             disks = [(image, f"/dev/{disk}", size, regions)]
             if neighbor is not None:
                 spare_size = neighbor.stat().st_size

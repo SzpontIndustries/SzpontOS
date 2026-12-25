@@ -587,6 +587,10 @@ qemu-system-x86_64 -M q35 -cpu max -m 512M -smp 1 -display none -serial stdio -m
 W konsoli COM1 poleceniem `mount` potwierdź `/dev/sda2` jako `/` na Ext2 (`rw`).
 Zakończ przez `poweroff`, aby zapisać dane. `make check-uefi` na osobnym obrazie
 sprawdza rozruch AHCI na 1 i 4 CPU, trwałość danych i tryb ratunkowy z ESP po błędach I/O.
+Po każdej z dwóch sesji, również nieudanej, host porównuje rozmiar obrazu i sumy
+SHA-256 obszarów poza root i `/home` (GPT, ESP, luki i końcówka obrazu).
+Przy drugim starcie sprawdza też cały dysk kontrolny 8 MiB (`/dev/sda`),
+a w gościu weryfikuje trwałość `/home` i wykonuje `blockcheck freeze`.
 
 `make check-uefi` sprawdza brak partycji, odmowę montowania nieczystego Ext2 do zapisu
 (`Read-only file system`) i błąd flush (`Input/output error`). W każdym przypadku
