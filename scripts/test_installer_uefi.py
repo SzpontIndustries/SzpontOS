@@ -1076,12 +1076,26 @@ def power_loss(build, image, folder, parts, code, template):
         guest.command(f"echo {token} > {path}")
         guest.interrupt_after_sync()
 
-    # Read only s_magic and s_state. A dirty Ext2 must refuse a writable mount.
     start = root["start"] * 512
-    with candidate.open("rb") as disk:
-        disk.seek(start + 1024 + 56)
+    length = (root["end"] + 1) * 512 - start
+    expected = (token + "\n").encode()
+    snapshot = folder / "power-loss-root.img"
+
+    def check_synced_file(phase):
+        sparse_range(candidate, snapshot, start, 0, length)
+        try:
+            actual = offline_contents(snapshot, path, len(expected))
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"{phase} reboot: cannot read {path}: {exc}") from exc
+        require(actual == expected, f"{phase} reboot: lost or damaged synced file {path}")
+
+    # Verify the interrupted disk before a second boot can change it.
+    check_synced_file("before")
+    with snapshot.open("rb") as disk:
+        disk.seek(1024 + 56)
         header = disk.read(4)
     require(header in (b"\x53\xef\0\0", b"\x53\xef\1\0"), f"unexpected Ext2 header: {header!r}")
+    snapshot.unlink()  # Keep the next copy sparse too.
     with UefiGuest(build, candidate, variables, code, 4, "installer-power-loss-reboot") as guest:
         if header[2] == 0:
             check_rescue(guest, f"[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID={guid} "
@@ -1089,14 +1103,12 @@ def power_loss(build, image, folder, parts, code, template):
             outcome = "dirty Ext2, controlled rescue"
         else:
             check_running_root(guest, guid, "/dev/sda2")
-            require(token in guest.command(f"cat {path}").splitlines(), "missing synced file on disk boot")
+            require(token in guest.command(f"cat {path}").splitlines(), f"after reboot: missing synced file {path}")
             outcome = "clean Ext2, disk boot"
         guest.poweroff()
 
     # Rescue does not mount root. Check exact bytes offline in both cases.
-    snapshot = folder / "power-loss-root.img"
-    sparse_range(candidate, snapshot, start, 0, (root["end"] + 1) * 512 - start)
-    require(contents(snapshot, path) == (token + "\n").encode(), "lost or damaged synced file")
+    check_synced_file("after")
     print(f"PASS installer power loss: {outcome}, synced bytes preserved", flush=True)
 
 

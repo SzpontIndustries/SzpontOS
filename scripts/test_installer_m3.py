@@ -157,23 +157,45 @@ class PowerLoss(unittest.TestCase):
             guest.interrupt_after_sync()
         guest.proc.kill.assert_not_called()
 
-    def exercise(self, dirty, *, lost=False):
+    def exercise(self, dirty, *, before=None, after=None):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
-        original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452)
+        original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452) + b'outside root'
         base.write_bytes(original)
         root = dict(start=1, end=3, partuuid='guid')
         factory = self.enterContext(patch.object(installer, 'UefiGuest'))
-        first, second = Mock(), Mock()
+        first, second = MagicMock(), MagicMock()
+        first.__enter__.return_value = first
+        second.__enter__.return_value = second
         first.boot = '[BOOT] Starting /bin/init from /dev/sda2 as PID 1'
         mounts = '/dev/sda2 on / type ext2 (rw)'
         cmdline = 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit'
         first.command.side_effect = [mounts, cmdline, '']
-        data = self.enterContext(patch.object(installer, 'contents'))
+        data = self.enterContext(patch.object(installer, 'offline_contents'))
+
+        def read(snapshot, path, size):
+            first.__exit__.assert_called_once()
+            self.assertEqual(snapshot.read_bytes(), candidate.read_bytes()[512:2048])
+            self.assertEqual(path, '/etc/power-loss.txt')
+            expected = (first.command.call_args.args[0].split()[1] + '\n').encode()
+            self.assertEqual(size, len(expected))
+            if factory.call_count == 2:
+                second.poweroff.assert_called_once()
+                fault = after
+            else:
+                fault = before
+            if fault == 'missing':
+                raise RuntimeError('File not found')
+            if fault == 'short':
+                return expected[:-1]
+            if fault == 'changed':
+                return b'X' + expected[1:]
+            return expected
+
+        data.side_effect = read
 
         def interrupt():
             token = first.command.call_args.args[0].split()[1]
-            data.return_value = b'' if lost else (token + '\n').encode()
             if dirty:
                 with candidate.open('r+b') as disk:
                     disk.seek(512 + 1024 + 58)
@@ -190,23 +212,45 @@ class PowerLoss(unittest.TestCase):
         def boot(build, image, *args):
             self.assertEqual(image, candidate)
             if factory.call_count == 2:
+                data.assert_called_once()
                 first.interrupt_after_sync.assert_called_once()
                 first.poweroff.assert_not_called()
                 self.assertEqual(image.read_bytes()[512 + 1024 + 58], int(not dirty))
-            return nullcontext(first if factory.call_count == 1 else second)
+                with image.open('r+b') as disk:
+                    disk.seek(512)
+                    disk.write(b'rebooted')
+            return first if factory.call_count == 1 else second
 
         candidate = folder / 'power-loss.img'
         factory.side_effect = boot
-        with redirect_stdout(StringIO()):
+        result = nullcontext()
+        if before or after:
+            phase = 'before' if before else 'after'
+            result = self.assertRaisesRegex(RuntimeError, rf'{phase} reboot: .* /etc/power-loss\.txt')
+        with redirect_stdout(StringIO()), result:
             installer.power_loss(folder, base, folder, [None, root], 'code', base)
         self.assertEqual(base.read_bytes(), original)
+        self.assertEqual(factory.call_count, 1 if before else 2)
+        self.assertEqual(data.call_count, factory.call_count)
+        if before:
+            second.poweroff.assert_not_called()
+            return
         second.poweroff.assert_called_once()
 
     def test_mount_policy_and_data(self):
         self.exercise(dirty=True)
         self.exercise(dirty=False)
-        with self.assertRaisesRegex(RuntimeError, 'lost or damaged'):
-            self.exercise(dirty=True, lost=True)
+
+    def test_reboot_cannot_hide_lost_data(self):
+        for dirty in (True, False):
+            for fault in ('missing', 'short', 'changed'):
+                with self.subTest(dirty=dirty, fault=fault):
+                    self.exercise(dirty, before=fault)
+
+    def test_loss_after_reboot(self):
+        for dirty in (True, False):
+            with self.subTest(dirty=dirty):
+                self.exercise(dirty, after='changed')
 
 
 class ReplacementCounts(unittest.TestCase):

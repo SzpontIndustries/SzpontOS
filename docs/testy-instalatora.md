@@ -547,7 +547,9 @@ Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host
 sprawdza te same trzy odmowy dla profilu desktop, a także odmowę dla dysku tylko
 do odczytu, wadliwego manifestu i brakującego pliku EFI.
 
-`make check-installer-power-loss` (`--power-loss`) czeka do 40 s na powłokę i do 40 s na linię `__SYNC_STATUS_0` po `/bin/sync`. Po `SIGKILL` host tylko odczytuje sygnaturę i stan Ext2. Po drugim starcie bez ISO sprawdza rozruch z dysku lub odmowę zapisu na nieczystym Ext2 i działającą powłokę rescue. Po wyłączeniu gościa `debugfs` odczytuje `/etc/power-loss.txt` z kopii partycji bez naprawy. Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-{write,reboot}.{log,json}`.
+`make check-installer-power-loss` (`--power-loss`) czeka do 40 s na powłokę i do 40 s na linię `__SYNC_STATUS_0` po `/bin/sync`. Po potwierdzeniu zakończenia QEMU przez `SIGKILL`, **przed drugim rozruchem**, host tworzy kopię sparse partycji root w granicach GPT. Dla czystego i nieczystego Ext2 `debugfs` bez naprawy odczytuje `/etc/power-loss.txt` z limitem długości oczekiwanego zapisu. Brak pliku lub dowolna różnica bajtów (łącznie z końcowym `\n`) zatrzymuje test przed uruchomieniem drugiej maszyny (`before reboot`).
+
+Sygnatura i stan Ext2 z tej samej kopii określają oczekiwany wynik startu bez ISO: dla czystego Ext2 rozruch z dysku i odczyt pliku, dla nieczystego odmowa montowania do zapisu i działająca powłoka rescue. Po wyłączeniu gościa host ponownie porównuje bajty na świeżej kopii partycji w obu wariantach (`after reboot`). Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-{write,reboot}.{log,json}`.
 
 `make check-installer-uefi` instaluje system z ISO CLI na tymczasowym obrazie sparse,
 sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Logi konsoli
