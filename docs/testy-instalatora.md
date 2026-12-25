@@ -368,7 +368,7 @@ Oryginał musi zachować wiersz `group-<UUID>` i GID 0, a kopia zapisana przez
 Ctrl+Shift+S do `/home/szpont/private.txt` oba wiersze, UID i GID 1000 oraz
 tryb 0600. Test sprawdza oba pliki także po zimnym restarcie i offline.
 
-Na koniec po dopisaniu `extra-<UUID>` w buforze `/home/szpont/shared.txt`
+Po dopisaniu `extra-<UUID>` w buforze `/home/szpont/shared.txt`
 konsola tworzy dowiązanie twarde `alias.txt` w tym samym katalogu. Przed Ctrl+S
 test odczytuje przez `/bin/ls --inode-stat` wspólny numer inode i wymaga dwóch
 dowiązań. Po `[SzpontEdit] Save rejected: file has multiple hard links` obie
@@ -376,6 +376,16 @@ nazwy muszą nadal wskazywać ten sam inode z wierszem `shared-<UUID>`.
 Ctrl+Shift+S zapisuje oba wiersze do `separate.txt` na osobnym inode z jednym
 dowiązaniem. Po obu wyłączeniach `debugfs stat` porównuje numery inode i pola
 `Links:` z wartościami z sesji, więc nawet podmiana na identyczną kopię przerywa test.
+
+Na koniec konsola zapisuje `sticky-<UUID>` do `/home/szpont/sticky.txt`, ustawia
+UID i GID 1000, a dopiero potem tryb `01600` (bit `sticky`). Przed Ctrl+O test
+sprawdza rzeczywisty tryb przez `/bin/ls --numeric-stat` i zapamiętuje numer inode.
+Po dopisaniu `added-<UUID>` Ctrl+S musi wywołać komunikat
+`[SzpontEdit] Save rejected: file has special permission bits`. Po odmowie i po
+odzyskaniu edycji przez Ctrl+Shift+S oryginał musi zachować treść, inode i tryb.
+`plain.txt` ma zawierać oba wiersze na osobnym inode z trybem `0600`, bez bitów
+specjalnych. Test ponownie sprawdza oba pliki po zimnym restarcie i offline po
+każdym wyłączeniu.
 
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.

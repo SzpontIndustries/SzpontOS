@@ -790,7 +790,7 @@ def create_document(guest, original: DesktopFile):
     path = original.path
     guest.command(f"echo {original.text.rstrip()} > {path}")
     guest.command(f"/bin/chown 1000:1000 {path}")
-    guest.command(f"/bin/chmod 0600 {path}")
+    guest.command(f"/bin/chmod {original.metadata.mode:04o} {path}")
     check_desktop_marker(guest, original)
     check_document_metadata(guest, original)
 
@@ -805,7 +805,11 @@ def open_document(guest, path, timeout=10):
 
 def open_and_edit(guest, original: DesktopFile, edit: str):
     create_document(guest, original)
-    open_document(guest, original.path)
+    edit_document(guest, original.path, edit)
+
+
+def edit_document(guest, path, edit: str):
+    open_document(guest, path)
     guest.key("ctrl", "end")
     guest.type(edit)
     guest.key("ret")
@@ -950,6 +954,33 @@ def check_hardlinked_document(guest, state: DesktopState) -> DesktopState:
     return replace(state, controls=(*state.controls, original, sibling, copy))
 
 
+def check_special_document(guest, state: DesktopState) -> DesktopState:
+    token = uuid.uuid4().hex
+    metadata = replace(state.document.metadata, mode=0o1600)
+    original = DesktopFile("/home/szpont/sticky.txt", f"sticky-{token}\n", metadata)
+    edit = f"added-{token}"
+    copy = DesktopFile("/home/szpont/plain.txt", original.text + edit + "\n", state.document.metadata)
+    create_document(guest, original)
+    original = replace(original, identity=document_identity(guest, original.path, 1))
+
+    def check_original():
+        check_document_metadata(guest, original)
+        check_desktop_marker(guest, original)
+
+    edit_document(guest, original.path, edit)
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: file has special permission bits\n", start, timeout=10)
+    check_original()
+    guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
+    wait_for_document(guest, copy)
+    check_document_metadata(guest, copy)
+    copy = replace(copy, identity=document_identity(guest, copy.path, 1))
+    require(copy.identity[0] != original.identity[0], f"{copy.path}: recovery reused original inode")
+    check_original()
+    return replace(state, controls=(*state.controls, original, copy))
+
+
 def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
     token = uuid.uuid4().hex
     path = "/home/szpont/conflict.txt"
@@ -1024,6 +1055,7 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     state = check_directory_denial(guest, state)
     state = check_ownership_conflict(guest, state)
     state = check_hardlinked_document(guest, state)
+    state = check_special_document(guest, state)
     guest.key("alt", "f4")
     guest.command("/bin/sync")
     for entry in pending_removals:

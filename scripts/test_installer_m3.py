@@ -724,6 +724,12 @@ class InstalledDesktop(unittest.TestCase):
     separate = '/home/szpont/separate.txt'
     shared_text = 'shared-abc\n'
     separate_text = 'shared-abc\nextra-abc\n'
+    sticky = '/home/szpont/sticky.txt'
+    plain = '/home/szpont/plain.txt'
+    sticky_text = 'sticky-abc\n'
+    plain_text = plain_after_reboot = 'sticky-abc\nadded-abc\n'
+    sticky_mode = sticky_reboot_mode = '101600'
+    plain_reboot_mode = '100600'
     external = 'external-abc\n'
     base = 'base-abc\n'
     buffer = 'base-abc\nedit-abc\n'
@@ -791,19 +797,22 @@ class InstalledDesktop(unittest.TestCase):
                          self.target: self.target_text, self.salvaged: self.salvage_text,
                          self.locked: self.locked_text, self.draft: self.draft_text,
                          self.grouped: self.group_text, self.private: self.private_text,
-                         self.shared: self.shared_text, self.alias: self.shared_text, self.separate: self.separate_text}
-        self.identities = {self.shared: (70, 2), self.alias: (70, 2), self.separate: (71, 1)}
+                         self.shared: self.shared_text, self.alias: self.shared_text, self.separate: self.separate_text,
+                         self.sticky: self.sticky_text, self.plain: self.plain_text}
+        self.identities = {self.shared: (70, 2), self.alias: (70, 2), self.separate: (71, 1),
+                           self.sticky: (73, 1), self.plain: (74, 1)}
         self.locked_rows = b'/61/040555/0/0/.//\n/20/040755/1000/1000/..//\n'
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
             ino, links = self.identities.get(file, (ino, 1))
             gid = 0 if file == self.grouped else 1000
-            row = f'/{ino}/100600/1000/{gid}/{Path(file).name}/{len(data)}/\n'.encode()
+            mode = 0o1600 if file == self.sticky else 0o600
+            row = f'/{ino}/10{mode:04o}/1000/{gid}/{Path(file).name}/{len(data)}/\n'.encode()
             if file == self.locked:
                 self.locked_rows += row
             else:
                 self.home += row
-            self.control_stats[file] = (ino, 'regular', 0o600, 1000, gid,
+            self.control_stats[file] = (ino, 'regular', mode, 1000, gid,
                                         f'User: 1000 Group: {gid} Size: {len(data)}\nLinks: {links}   Blockcount: 8\n')
         self.home += f'/60/120777/0/0/linked.txt/{len(self.target)}/\n'.encode()
         self.control_stats[self.linked] = (60, 'symlink', 0o777, 0, 0,
@@ -892,6 +901,9 @@ class InstalledDesktop(unittest.TestCase):
                 replies[f'/bin/chmod 0555 {self.folder}'] = ''
                 replies[f'/bin/chown 1000:0 {self.grouped}'] = ''
                 replies[f'/usr/bin/ln {self.shared} {self.alias}'] = ''
+                replies[f'echo sticky-abc > {self.sticky}'] = ''
+                replies[f'/bin/chown 1000:1000 {self.sticky}'] = ''
+                replies[f'/bin/chmod 1600 {self.sticky}'] = ''
                 for file, line in ((self.target, 'control-abc'), (self.linked, 'local-abc'),
                                    (self.locked, 'original-abc'), (self.grouped, 'group-abc'), (self.shared, 'shared-abc')):
                     replies[f'echo {line} > {file}'] = ''
@@ -1001,7 +1013,15 @@ class InstalledDesktop(unittest.TestCase):
                         if command.startswith('/bin/ls --inode-stat '):
                             ino, links = self.identities[file]
                             return f'{command}\n{ino} {links} {file}\n__PART_STATUS_0\n'
-                        data = self.separate_text if file == self.separate else self.shared_text
+                        if file == self.sticky:
+                            data = self.sticky_text
+                            mode = self.sticky_reboot_mode if guest is self.reboot else self.sticky_mode
+                        elif file == self.plain:
+                            data = self.plain_text
+                            if guest is self.reboot:
+                                data, mode = self.plain_after_reboot, self.plain_reboot_mode
+                        else:
+                            data = self.separate_text if file == self.separate else self.shared_text
                     else:
                         data = recovered_text if guest is self.reboot else first_copy
                     meta = f'1000 {gid} {mode} {len(data)}'
@@ -1121,7 +1141,20 @@ class InstalledDesktop(unittest.TestCase):
                                                              call(self.linked), call('pending-abc'), call(self.salvaged),
                                                              call(self.locked), call('draft-abc'), call(self.draft),
                                                              call(self.grouped), call('private-abc'), call(self.private),
-                                                             call(self.shared), call('extra-abc'), call(self.separate)])
+                                                             call(self.shared), call('extra-abc'), call(self.separate),
+                                                             call(self.sticky), call('added-abc'), call(self.plain)])
+            self.first.assert_has_calls([
+                call.command(f'echo sticky-abc > {self.sticky}'), call.command(f'/bin/chown 1000:1000 {self.sticky}'),
+                call.command(f'/bin/chmod 1600 {self.sticky}'),
+                *(call.command(f'{cmd} {self.sticky}') for cmd in
+                  ('wc -c', 'cat', 'wc -c', '/bin/ls --numeric-stat', '/bin/ls --inode-stat')),
+                call.key('ctrl', 'o')])
+            self.first.assert_has_calls([
+                call.type('added-abc'), call.key('ret'), call.key('ctrl', 's'),
+                call.wait(r'\[SzpontEdit\] Save rejected: file has special permission bits\n', ANY, timeout=10),
+                *(call.command(f'{cmd} {self.sticky}') for cmd in
+                  ('/bin/ls --inode-stat', '/bin/ls --numeric-stat', 'wc -c', 'cat', 'wc -c')),
+                call.key('ctrl', 'shift', 's')])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('wc -c', 'cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -1199,7 +1232,34 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 17, call(.8), call(.65), call(.65)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 19, call(.8), call(.65), call(.65)])
+
+    def test_special_bit_missing_before_open(self):
+        self.sticky_mode = '100600'
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: ' + self.sticky + ': mode expected 101600, got 100600'):
+            self.exercise(edited=self.appended)
+        self.assertNotIn(call(self.sticky), self.first.type.call_args_list)
+
+    def test_special_bit_lost_after_reboot(self):
+        self.sticky_reboot_mode = '100600'
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: ' + self.sticky + ': mode expected 101600, got 100600'):
+            self.exercise(edited=self.appended)
+
+    def test_special_bit_inherited_after_reboot(self):
+        self.plain_reboot_mode = '101600'
+        with self.assertRaisesRegex(RuntimeError, self.plain + ': mode expected 100600, got 101600'):
+            self.exercise(edited=self.appended)
+
+    def test_special_recovery_lost_edit_after_reboot(self):
+        self.plain_after_reboot = self.plain_text.replace('added', 'stale')
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.plain):
+            self.exercise(edited=self.appended)
+
+    def test_special_bit_lost_offline(self):
+        ino, kind, _, *rest = self.control_stats[self.sticky]
+        self.control_stats[self.sticky] = (ino, kind, 0o600, *rest)
+        with self.assertRaisesRegex(RuntimeError, self.sticky + ': mode expected 1600, got 0600'):
+            self.exercise(edited=self.appended)
 
     def test_hardlink_missing_rejection(self):
         def wait(pattern, *args, **kwargs):
