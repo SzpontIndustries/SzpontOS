@@ -276,6 +276,13 @@ W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
 `/home/szpont/desktop-check.txt`. Dopiero po potwierdzeniu treści i liczby bajtów
 odczytuje przez `/bin/ls --numeric-stat`
 w gościu UID i GID (1000:1000), tryb (zwykły plik `0600`) i rozmiar w bajtach.
+Przed pierwszym zastąpieniem pliku powłoka tworzy obok niego `notes.txt`
+z niezależnym wierszem `notes-<UUID>` zakończonym LF (1000:1000, `0640`).
+Test wymaga różnych numerów inode i jednego dowiązania dla każdego dokumentu.
+Bezpośrednio po Ctrl+S, po ponownym rozruchu oraz offline po obu wyłączeniach
+sprawdza, czy `notes.txt` zachował treść, rozmiar, inode, liczbę dowiązań,
+właściciela, grupę i tryb.
+
 W tym samym oknie test podwaja tekst, aż przekroczy granicę bloku Ext2
 (4096 bajtów). W każdym kroku zaznacza całość (Ctrl+A), kopiuje ją (Ctrl+C),
 przechodzi na koniec (Ctrl+End) i wkleja kopię (Ctrl+V). Dla 32 cyfr UUID

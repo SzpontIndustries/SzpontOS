@@ -1039,6 +1039,15 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     guest.save_document(document.path, token, wait_after_submit=False)
     wait_for_document(guest, document)
     check_document_metadata(guest, document)
+
+    sibling = DesktopFile(str(Path(document.path).with_name("notes.txt")), f"notes-{uuid.uuid4().hex}\n",
+                          DesktopMetadata(1000, 1000, 0o640))
+    create_document(guest, sibling)
+    sibling = replace(sibling, identity=document_identity(guest, sibling.path, 1))
+    require(sibling.identity != document_identity(guest, document.path, 1),
+            f"{sibling.path}: shares inode with {document.path}")
+    state = replace(state, controls=(*state.controls, sibling))
+
     # Double only the seed line so each save marker occurs exactly once.
     while state.document.size <= 4096:
         for key in ("a", "c", "end", "v"):
@@ -1047,6 +1056,8 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     # Ctrl+S replaces the existing file via SzpontEdit's rename.
     state = append_desktop_marker(guest, state, "replace-")
     check_document_metadata(guest, state.document)
+    check_document_metadata(guest, sibling)
+    check_desktop_marker(guest, sibling)
     guest.capture("first-szpontedit")
     state = check_editor_conflict(guest, state, token)
     pending_removals = state.absent  # Never clean up an accidentally recreated document.

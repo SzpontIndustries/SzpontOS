@@ -750,6 +750,11 @@ class OfflineDirectory(unittest.TestCase):
 
 
 class InstalledDesktop(unittest.TestCase):
+    sibling = '/home/szpont/notes.txt'
+    notes = 'notes-abc\n'
+    notes_after_save = notes
+    notes_reboot_inode = 75
+    seed_inode = 40
     leftover = '/home/szpont/.szpontedit-Az_9-0'
     interrupted = 'interrupted-abc\n'
     deleted = '/home/szpont/desktop-abc-delete.txt'
@@ -852,7 +857,7 @@ class InstalledDesktop(unittest.TestCase):
         self.data = self.enterContext(patch.object(installer, 'offline_contents', return_value=self.final.encode()))
         self.home = (b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n' +
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
-        self.controls = {self.leftover: self.interrupted, self.original: self.base,
+        self.controls = {self.leftover: self.interrupted, self.sibling: self.notes, self.original: self.base,
                          self.protected: self.protected_text, self.recovered: self.buffer, self.rescued: self.rescue_text,
                          self.target: self.target_text, self.salvaged: self.salvage_text,
                          self.locked: self.locked_text, self.draft: self.draft_text,
@@ -867,6 +872,8 @@ class InstalledDesktop(unittest.TestCase):
             ino, links = self.identities.get(file, (ino, 1))
             gid = 0 if file == self.grouped else 1000
             mode = 0o1600 if file == self.sticky else 0o600
+            if file == self.sibling:
+                ino, mode = 75, 0o640
             row = f'/{ino}/10{mode:04o}/1000/{gid}/{Path(file).name}/{len(data)}/\n'.encode()
             if file == self.locked:
                 self.locked_rows += row
@@ -985,6 +992,10 @@ class InstalledDesktop(unittest.TestCase):
                 replies[f'/bin/chown 1000:1000 {self.original}'] = ''
                 replies[f'/bin/chmod 0600 {self.original}'] = ''
                 replies[f'echo interrupted-abc > {self.leftover}'] = ''
+                replies[f'echo notes-abc > {self.sibling}'] = ''
+                replies[f'/bin/chown 1000:1000 {self.sibling}'] = ''
+                replies[f'/bin/chmod 0640 {self.sibling}'] = ''
+                replies[f'/bin/ls --inode-stat {path}'] = f'{self.seed_inode} 1 {path}\n__PART_STATUS_0\n'
                 replies[f'echo protected-abc > {self.protected}'] = ''
                 replies[f'/bin/chown 1000:1000 {self.protected}'] = ''
                 replies[f'/bin/chmod 0644 {self.protected}'] = ''
@@ -1028,6 +1039,12 @@ class InstalledDesktop(unittest.TestCase):
                     if file == self.leftover:
                         self.assertTrue(editor)
                         data = reboot_leftover if guest is self.reboot else self.interrupted
+                    elif file == self.sibling:
+                        if command.startswith('/bin/ls --inode-stat '):
+                            ino = self.notes_reboot_inode if guest is self.reboot else 75
+                            return f'{ino} 1 {file}\n__PART_STATUS_0\n'
+                        mode = '100640'
+                        data = self.notes_after_save if guest is self.first and saved else self.notes
                     elif file == self.original:
                         commands = guest.command.call_args_list
                         if guest is self.reboot:
@@ -1218,9 +1235,17 @@ class InstalledDesktop(unittest.TestCase):
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('wc -c', 'cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
-            self.first.assert_has_calls([call.key('ret'), *reads, metadata, *double * 9, call.key('ctrl', 'end'),
+            notes_reads = [call.command(f'{cmd} {self.sibling}') for cmd in ('wc -c', 'cat', 'wc -c')]
+            notes_meta = call.command(f'/bin/ls --numeric-stat {self.sibling}')
+            notes_inode = call.command(f'/bin/ls --inode-stat {self.sibling}')
+            self.first.assert_has_calls([call.key('ret'), *reads, metadata,
+                                         call.command(f'echo notes-abc > {self.sibling}'),
+                                         call.command(f'/bin/chown 1000:1000 {self.sibling}'),
+                                         call.command(f'/bin/chmod 0640 {self.sibling}'),
+                                         *notes_reads, notes_meta, notes_inode, call.command(f'/bin/ls --inode-stat {path}'),
+                                         *double * 9, call.key('ctrl', 'end'),
                                          call.type('replace-abc'), call.key('ret'), call.key('ctrl', 's'),
-                                         *reads, metadata, call.capture('first-szpontedit')])
+                                         *reads, metadata, notes_inode, notes_meta, *notes_reads, call.capture('first-szpontedit')])
             original_reads = [call.command(f'{cmd} {self.original}') for cmd in ('wc -c', 'cat', 'wc -c')]
             original_checks = [*original_reads, call.command(f'/bin/ls --numeric-stat {self.original}')]
             self.first.assert_has_calls([call.command(f'echo external-abc > {self.original}'), *original_reads,
@@ -1236,7 +1261,8 @@ class InstalledDesktop(unittest.TestCase):
                                          *original_checks, call.command(f'echo pending > {self.deleted}'),
                                          call.key('ctrl', 'shift', 's')])
             self.reboot.assert_has_calls([readlink, metadata, call.command(f'wc -c {path}'), call.command(f'cat {path}'), call.command(f'wc -c {path}'),
-                                          *leftover_reads, *(call.command(f'{cmd} {file}')
+                                          *leftover_reads, notes_inode, notes_meta, *notes_reads,
+                                          *(call.command(f'{cmd} {file}')
                                                              for file in (self.original, self.protected, self.recovered, self.rescued,
                                                                           self.target, self.salvaged, self.locked, self.draft,
                                                                           self.grouped, self.private)
@@ -1609,6 +1635,52 @@ class InstalledDesktop(unittest.TestCase):
     def test_offline_control_reappeared(self):
         self.home += b'/43/100644/0/0/desktop-abc-delete.txt/12/\n'
         self.offline_failure('deleted entry reappeared')
+
+    def test_sibling_must_have_independent_inode(self):
+        self.seed_inode = 75
+        with self.assertRaisesRegex(RuntimeError, 'notes.txt: shares inode with'):
+            self.exercise(edited=self.appended)
+        self.assertNotIn(call('ctrl', 's'), self.first.key.call_args_list)
+
+    def test_sibling_overwritten_by_first_save(self):
+        self.notes_after_save = 'X' + self.notes[1:]
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: incorrect desktop marker: ' + self.sibling):
+            self.exercise(edited=self.appended)
+        self.launch.assert_called_once()
+
+    def test_sibling_replaced_on_reboot(self):
+        self.notes_reboot_inode = 76
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: .*notes.txt: inode expected 75, got 76'):
+            self.exercise(edited=self.appended)
+        self.reboot.launch.assert_not_called()
+
+    def test_offline_sibling_missing(self):
+        self.home = b''.join(row for row in self.home.splitlines(keepends=True) if b'/notes.txt/' not in row)
+        self.offline_failure(r'debugfs ls /home/szpont: incomplete listing: missing notes\.txt')
+
+    def test_offline_sibling_replaced_before_reboot(self):
+        self.first_stats[self.sibling] = (76, *self.first_stats[self.sibling][1:])
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: .*notes.txt: inode expected 75, got 76'):
+            self.exercise(edited=self.appended)
+        self.launch.assert_called_once()
+
+    def test_offline_sibling_overwritten(self):
+        self.controls[self.sibling] = 'X' + self.notes[1:]
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: .*notes.txt: contents expected'):
+            self.exercise(edited=self.appended)
+
+    def test_offline_sibling_truncated(self):
+        *meta, text = self.control_stats[self.sibling]
+        size = len(self.notes)
+        self.control_stats[self.sibling] = (*meta, text.replace(f'Size: {size}', 'Size: 0'))
+        with self.assertRaisesRegex(RuntimeError, f'UEFI desktop offline: .*notes.txt: size expected {size}, got 0'):
+            self.exercise(edited=self.appended)
+
+    def test_offline_sibling_permissions_changed(self):
+        ino, kind, _, *rest = self.control_stats[self.sibling]
+        self.control_stats[self.sibling] = (ino, kind, 0o600, *rest)
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: .*notes.txt: mode expected 0640, got 0600'):
+            self.exercise(edited=self.appended)
 
     def test_editor_leftover_overwritten_on_reboot(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.leftover):
