@@ -60,20 +60,21 @@ def read_manifest(live: tarfile.TarFile, name: str) -> list[ManifestRecord]:
         # The trailing 'x' skips the reserved byte during unpacking.
         require(records[index * MANIFEST_RECORD.size - 1] == 0,
                 f"{name}: record {index} reserved byte is nonzero")
-        result.append(ManifestRecord(length, checksum, mode, uid, gid, kind,
-                                     string_field(path, "path", index),
-                                     string_field(link, "link", index)))
+        path = string_field(path, "path", index)
+        link = string_field(link, "link", index)
+        if result and result[-1].path >= path:
+            previous = result[-1].path
+            if previous == path:
+                raise RuntimeError(f"{name}: record {index} duplicate path {path!r}")
+            raise RuntimeError(f"{name}: record {index} descending paths: {previous!r} > {path!r}")
+        result.append(ManifestRecord(length, checksum, mode, uid, gid, kind, path, link))
     return result
 
 
 def check_full_iso_manifests(live: tarfile.TarFile) -> tuple[dict[bytes, ManifestRecord], dict[bytes, ManifestRecord]]:
     """Return desktop and CLI indexes after checking the CLI subset record by record."""
     def index(name):
-        records = {}
-        for entry in read_manifest(live, name):
-            require(entry.path not in records, f"{name}: duplicate path {entry.path!r}")
-            records[entry.path] = entry
-        return records
+        return {entry.path: entry for entry in read_manifest(live, name)}
 
     desktop = index(MAIN_MANIFEST)
     cli = index(CLI_MANIFEST)

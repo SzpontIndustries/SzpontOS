@@ -306,13 +306,34 @@ class AllVerificationTest(unittest.TestCase):
         return iso, image
 
     def test_full_manifest_records(self):
-        entries = [ManifestRecord(size=123, crc32=0xf1234567, mode=0o4755, uid=42, gid=17,
-                                  kind=b"f", path=b"bin/tool", link=b""),
-                   ManifestRecord(size=0, crc32=0, mode=0o777, uid=1, gid=2,
-                                  kind=b"l", path=b"bin/alias", link=b"tool")]
-        iso, _ = self.live_iso({MAIN: encode_manifest(entries)})
+        entries = [ManifestRecord(size=0, crc32=0, mode=0o777, uid=1, gid=2,
+                                  kind=b"l", path=b"bin/alias", link=b"tool"),
+                   ManifestRecord(size=123, crc32=0xf1234567, mode=0o4755, uid=42, gid=17,
+                                  kind=b"f", path=b"bin/tool", link=b"")]
+        tool = entries[-1]
+        entries.extend(tool._replace(path=path) for path in (b"bin/tool2", b"bin/\x80", b"bin/\xff"))
+        iso, _ = self.live_iso({MAIN: encode_manifest(entries), CLI: encode_manifest(entries)})
         with tarfile.open(iso.parent / "initramfs.tar") as live:
-            self.assertEqual(read_manifest(live, MAIN), entries)
+            for name in (MAIN, CLI):
+                self.assertEqual(read_manifest(live, name), entries)
+
+    def test_manifest_path_order(self):
+        a, b, c, d = b"bin/tool", b"bin/tool2", b"bin/\x80", b"bin/\xff"
+        valid = manifest([(b"f", path) for path in (a, b, c, d)])
+        for name in (MAIN, CLI):
+            for paths, reason in (
+                    ((b, a, c, d), f"record 2 descending paths: {b!r} > {a!r}"),
+                    ((a, b, d, c), f"record 4 descending paths: {d!r} > {c!r}"),
+                    ((a, c, c, b), f"record 3 duplicate path {c!r}")):
+                malformed = manifest([(b"f", path) for path in paths])
+                stale_crc = valid[:MANIFEST_HEADER.size] + malformed[MANIFEST_HEADER.size:]
+                for data, expected in ((stale_crc, "CRC32 mismatch"), (malformed, reason)):
+                    iso, _ = self.live_iso({name: data})
+                    with self.subTest(name=name, paths=paths, expected=expected), \
+                            tarfile.open(iso.parent / "initramfs.tar") as live:
+                        with self.assertRaises(RuntimeError) as error:
+                            read_manifest(live, name)
+                        self.assertEqual(str(error.exception), f"{name}: {expected}")
 
     def test_manifest_reserved_byte(self):
         valid = files(5)
@@ -369,8 +390,8 @@ class AllVerificationTest(unittest.TestCase):
         tool = ManifestRecord(123, 42, 0o755, 0, 0, b"f", b"bin/tool", b"")
         alias = ManifestRecord(0, 0, 0o777, 0, 0, b"l", b"bin/alias", b"tool")
         gui = tool._replace(path=b"bin/gui")
-        cli = [tool, alias]
-        desktop = [gui, alias, tool]
+        cli = [alias, tool]
+        desktop = [alias, gui, tool]
 
         def check(main, subset):
             # Recompute both manifest checksums after each semantic change.
@@ -380,16 +401,16 @@ class AllVerificationTest(unittest.TestCase):
 
         check(desktop, cli)
         for main, subset, reason in (
-                ([gui, alias], cli, "missing CLI path.*bin/tool"),
-                (desktop + [gui], cli, "duplicate path.*bin/gui"),
+                ([alias, gui], cli, "missing CLI path.*bin/tool"),
+                ([alias, gui, gui, tool], cli, "duplicate path.*bin/gui"),
                 (desktop, cli + [tool], "duplicate path.*bin/tool"),
-                (desktop, [tool, alias._replace(link=b"gui")], "bin/alias.*link"),
-                (desktop, [tool._replace(uid=1, gid=2), alias], "bin/tool.*uid, gid")):
+                (desktop, [alias._replace(link=b"gui"), tool], "bin/alias.*link"),
+                (desktop, [alias, tool._replace(uid=1, gid=2)], "bin/tool.*uid, gid")):
             with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
                 check(main, subset)
         for field, value in dict(size=124, crc32=43, mode=0o700, uid=1, gid=2, kind=b"d").items():
             with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, f"bin/tool.*{field}"):
-                check(desktop, [tool._replace(**{field: value}), alias])
+                check(desktop, [alias, tool._replace(**{field: value})])
 
     @patch("test_installer_uefi.Guest")
     def test_invalid_manifest_before_guest(self, guest_class):
@@ -400,7 +421,9 @@ class AllVerificationTest(unittest.TestCase):
                                  ("record count: 0", manifest([])),
                                  ("record count: 32769", struct.pack("<8sII", b"SZDEP001", 32769, 0)),
                                  ("length mismatch", valid[:-1]), ("length mismatch", valid + b"X"),
-                                 ("CRC32 mismatch", valid[:-1] + b"X")):
+                                 ("CRC32 mismatch", valid[:-1] + b"X"),
+                                 ("record 2 descending paths", manifest([(b"f", b"b"), (b"f", b"a")])),
+                                 ("record 2 duplicate path", manifest([(b"f", b"a")] * 2))):
                 with self.subTest(profile=profile, reason=reason):
                     members = {MAIN: valid, CLI: valid}
                     if reason == "missing manifest":
