@@ -125,6 +125,10 @@ class BootIntegrityTests(unittest.TestCase):
         self.checked = Mock()
         self.third_data = b"persistent-home-updated\n"
         self.third_result = "HOMECHECK_PASS uid=1000 gid=1000"
+        self.profile = "/home/szpont/.config/szpontos/appearance.conf"
+        self.appearance = b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
+        self.second_metadata = ("regular", 0o600, 1000, 1000)
+        self.second_appearance = self.appearance
 
     @contextmanager
     def guest(self, build, image, variables, code, cpus, name, *, spare, qmp):
@@ -160,6 +164,8 @@ class BootIntegrityTests(unittest.TestCase):
         binary.write_bytes(b"uname")
 
         def debugfs(tool, flag, command, extracted, **kwargs):
+            if command == f"cat {self.profile}":
+                return Mock(stdout=self.second_appearance if extracted.name == "after-second-2.img" else self.appearance)
             if command.startswith("dump "):
                 Path(command.split('"')[1]).write_bytes(b"uname")
                 return
@@ -171,6 +177,12 @@ class BootIntegrityTests(unittest.TestCase):
                         [Path(command).name if "rename-check" in command else command.split('/')[1]])
 
         def stat(image, path):
+            if path == self.profile:
+                if image.name == "after-second-2.img":
+                    if self.second_metadata is None:
+                        raise RuntimeError(f"debugfs stat {path}: incomplete or invalid inode metadata")
+                    return (43, *self.second_metadata)
+                return 43, "regular", 0o600, 1000, 1000
             mode = {"etc": 0o640, "usr": 0o755}.get(path.split('/')[1], 0o600)
             owner = 1000 if path in ("/home/szpont/persist.txt", "/szpont/persist.txt") else 0
             return 42, "regular", mode, owner, owner
@@ -279,6 +291,27 @@ class BootIntegrityTests(unittest.TestCase):
             getattr(self.commands, "installer-third").assert_any_call(cmd)
         self.assertEqual([disk.name for call in baseline.call_args_list for disk, *_ in call.args[0]],
                          ["disk.img", "spare.img"])
+
+    def test_second_boot_rejects_missing_appearance(self):
+        self.second_metadata = None
+        with self.assertRaisesRegex(RuntimeError, "appearance.conf"):
+            self.boot()
+        self.assertEqual(self.boots, ["installer-first", "installer-second"])
+
+    def test_second_boot_rejects_changed_appearance(self):
+        self.second_appearance = self.appearance.replace(b"125", b"150")
+        with self.assertRaisesRegex(RuntimeError, "second boot: persistent bytes: .*appearance.conf"):
+            self.boot()
+
+    def test_second_boot_rejects_appearance_metadata(self):
+        for metadata in (("symlink", 0o600, 1000, 1000), ("regular", 0o644, 1000, 1000),
+                         ("regular", 0o600, 0, 1000), ("regular", 0o600, 1000, 0)):
+            with self.subTest(metadata=metadata):
+                self.second_metadata = metadata
+                self.boots.clear()
+                (self.folder / "spare.img").unlink(missing_ok=True)
+                with self.assertRaisesRegex(RuntimeError, "second boot: persistent metadata: .*appearance.conf"):
+                    self.boot()
 
     def test_third_boot_requires_user_verification(self):
         self.third_result = "HOMECHECK_PASS uid=0 gid=0"

@@ -51,6 +51,12 @@ static int verify(int fd, const char *data, mode_t mode, int links) {
     return 0;
 }
 
+static int verify_appearance(void) {
+    struct stat st;
+    CHECK(!lstat(PROFILE, &st) && S_ISREG(st.st_mode));
+    return verify(open(PROFILE, O_RDONLY), appearance, 0600, 1);
+}
+
 int main(int argc, char **argv) {
     CHECK(argc == 2);
     CHECK(!setgid(1000) && !setuid(1000));
@@ -79,6 +85,7 @@ int main(int argc, char **argv) {
         struct stat st;
         CHECK(!lstat(PERSIST, &st) && S_ISREG(st.st_mode));
         CHECK(!verify(open(PERSIST, O_RDONLY), updated, 0600, 1));
+        CHECK(!verify_appearance());
         puts("HOMECHECK_PASS uid=1000 gid=1000");
         return 0;
     }
@@ -90,7 +97,11 @@ int main(int argc, char **argv) {
         } else {
             struct stat st;
             CHECK(lstat(PERSIST, &st) == -1 && errno == ENOENT);
+            CHECK(!mkdir(CONFIG, 0700) || errno == EEXIST);
+            CHECK(lstat(PROFILE, &st) == -1 && errno == ENOENT);
+            CHECK(!save(CONFIG, PROFILE, appearance, 0600));
         }
+        CHECK(!verify_appearance());
         CHECK(!save(HOME, PERSIST, data, 0600));
         CHECK(!verify(open(PERSIST, O_RDONLY), data, 0600, 1));
         puts("HOMECHECK_PASS uid=1000 gid=1000");
@@ -110,7 +121,7 @@ int main(int argc, char **argv) {
         CHECK(!close(lock));
     }
     CHECK(!verify(open(DOC, O_RDONLY), document, 0640, 1));
-    CHECK(!verify(open(PROFILE, O_RDONLY), appearance, 0600, 1));
+    CHECK(!verify_appearance());
     puts("HOMECHECK_PASS");
     return 0;
 }
