@@ -12,6 +12,7 @@
 #define BLOCK_ROOT "root-block"
 #define ID "abcdef01-2345-6789-abcd-0123456789ab"
 #define UPPER "ABCDEF01-2345-6789-ABCD-0123456789AB"
+#define HOME_ID "abcdef01-2345-6789-abcd-0123456789ac"
 static const char *names[] = {"system", "disk9", "other7", "leaf"};
 static int reverse, index_in_scan, scans, sleeps, fail_eof;
 
@@ -56,7 +57,9 @@ static void put(const char *path, const char *value) {
 static void check(const char *id, int status, const char *path, const char *reason) {
     for (reverse = 0; reverse <= 1; reverse++) {
         scans = sleeps = 0;
-        struct root_device r = find_root_device(id);
+        struct root_entry *snapshot = NULL;
+        struct root_device r = find_root_device(id, &snapshot);
+        free_inventory(snapshot);
         assert((int)r.status == status);
         assert(scans == (status == ROOT_MISSING ? 20 : 1) && sleeps == scans - 1);
         if (path) assert(!strcmp(r.path, path));
@@ -68,8 +71,15 @@ static void check(const char *id, int status, const char *path, const char *reas
 int main(void) {
     check(ID, ROOT_SCAN_ERROR, NULL, NULL);
     assert(!mkdir(BLOCK_ROOT, 0700) && !chdir(BLOCK_ROOT));
-    for (int i = 0; i < 4; i++) assert(!mkdir(names[i], 0700));
+    for (int i = 0; i < 4; i++) {
+        assert(!mkdir(names[i], 0700) && !chdir(names[i]));
+        put("size", "134217728\n");
+        if (i) put("partition_generation", "7\n");
+        assert(!chdir(".."));
+    }
     assert(!chdir(".."));
+    put(BLOCK_ROOT "/system/start", "1048576\n");
+    put(BLOCK_ROOT "/system/size", "33554432\n");
     put(BLOCK_ROOT "/system/parent", "disk9\n");
     put(BLOCK_ROOT "/system/partition", "2\n");
     put(BLOCK_ROOT "/system/partuuid", UPPER "\n");
@@ -95,6 +105,8 @@ int main(void) {
     check("abcd1234-01", ROOT_MISSING, NULL, NULL);
 
     put(BLOCK_ROOT "/leaf/partition_table", NULL);
+    put(BLOCK_ROOT "/leaf/partition_generation", NULL);
+    put(BLOCK_ROOT "/leaf/size", "4096\n");
     put(BLOCK_ROOT "/leaf/start", "2048\n");
     check(ID, ROOT_INCOMPLETE, "/dev/leaf", "parent");
     put(BLOCK_ROOT "/leaf/partition", "1\n");
@@ -119,6 +131,26 @@ int main(void) {
     check(ID, ROOT_INCOMPLETE, "/dev/leaf", "parent");
     put(parent, "system");
     check(ID, ROOT_INCOMPLETE, "/dev/leaf", "parent");
+    put(parent, "other7");
+    put(uuid, HOME_ID);
+    struct root_entry *snapshot = NULL;
+    assert(find_root_device(ID, &snapshot).status == ROOT_FOUND);
+    assert(recheck_boot_devices(snapshot, ID, HOME_ID).status == ROOT_INCOMPLETE);
+    free_inventory(snapshot);
+    snapshot = NULL;
+    put(parent, "disk9");
+    put(BLOCK_ROOT "/leaf/start", "34603008");
+    put(BLOCK_ROOT "/leaf/size", "99612672");
+    assert(find_root_device(ID, &snapshot).status == ROOT_FOUND);
+    reverse = 1;
+    struct root_device pair = recheck_boot_devices(snapshot, ID, HOME_ID);
+    assert(pair.status == ROOT_FOUND && !strcmp(pair.home_path, "/dev/leaf"));
+    put(BLOCK_ROOT "/disk9/partition_generation", "8");
+    assert(recheck_boot_devices(snapshot, ID, HOME_ID).status == ROOT_INCOMPLETE);
+    put(BLOCK_ROOT "/disk9/partition_generation", "7");
+    put(BLOCK_ROOT "/leaf/size", "99612671");
+    assert(recheck_boot_devices(snapshot, ID, HOME_ID).status == ROOT_INCOMPLETE);
+    free_inventory(snapshot);
     puts("PASS root device inventory, order, ambiguity and retries");
     return 0;
 }

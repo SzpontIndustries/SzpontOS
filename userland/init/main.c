@@ -113,18 +113,22 @@ static const char *invalid_install_path(const char *partuuid, identity_status_t 
     return NULL;
 }
 
-static int move_boot_mounts(const char *prefix, bool reverse) {
-    int result = 0;
-    for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
-        char original[64], nested[128];
-        snprintf(original, sizeof(original), "/%s", boot_mounts[i]);
-        snprintf(nested, sizeof(nested), "%s/%s", prefix, boot_mounts[i]);
-        if (mount(reverse ? nested : original, reverse ? original : nested, NULL, MS_MOVE, NULL)) {
-            if (!reverse) return -1;
-            if (errno != EINVAL) result = -1;
-        }
+static int move_boot_mount(const char *prefix, size_t i, bool reverse) {
+    char original[64], nested[128];
+    snprintf(original, sizeof(original), "/%s", boot_mounts[i]);
+    snprintf(nested, sizeof(nested), "%s/%s", prefix, boot_mounts[i]);
+    return mount(reverse ? nested : original, reverse ? original : nested, NULL, MS_MOVE, NULL);
+}
+
+static bool switch_boot_root(const char *prefix, const char *old_root) {
+    size_t moved = 0;
+    const size_t count = sizeof(boot_mounts) / sizeof(boot_mounts[0]);
+    while (moved < count && !move_boot_mount(prefix, moved, false)) ++moved;
+    if (moved == count && !pivot_root(prefix, old_root)) return true;
+    while (moved) {
+        if (move_boot_mount(prefix, --moved, true)) perror("[BOOT] Cannot restore system mount");
     }
-    return result;
+    return false;
 }
 
 /* Procfs appends LF only if it fits. Read through EOF even at the kernel
@@ -175,7 +179,8 @@ static void boot_system_root(char *argv[]) {
     case BOOT_ROOT:
         break;
     }
-    struct root_device root = find_root_device(options.partuuid);
+    struct root_entry *snapshot = NULL;
+    struct root_device root = find_root_device(options.partuuid, &snapshot);
     switch (root.status) {
     case ROOT_MISSING:
         fprintf(stderr, "[BOOT] Root device for PARTUUID=%s not found; using rescue\n", options.partuuid);
@@ -199,16 +204,17 @@ static void boot_system_root(char *argv[]) {
         int error = errno;
         fprintf(stderr, "[BOOT] Cannot mount %s on /newroot for PARTUUID=%s (%s); using rescue\n",
                 device, options.partuuid, strerror(error));
+        free_inventory(snapshot);
         return;
     }
+    bool home_mounted = false;
     identity_status_t identity_status = IDENTITY_UNCHECKED;
     char home_uuid[37] = {0};
     const char *rejected = options.require_commit ? invalid_install_path(options.partuuid, &identity_status, home_uuid) : NULL;
     if (rejected) {
         fprintf(stderr, "[BOOT] %s %s for PARTUUID=%s; using rescue\n",
                 identity_status_name(identity_status), rejected, options.partuuid);
-        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
-        return;
+        goto reject;
     }
     struct stat st;
     const char *failure = NULL;
@@ -230,16 +236,14 @@ static void boot_system_root(char *argv[]) {
     } else rejected = NULL;
     if (rejected) {
         fprintf(stderr, "[BOOT] %s %s; using rescue\n", failure, rejected);
-        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
-        return;
+        goto reject;
     }
     const char *libraries[] = {"lib/libc.so", "lib/libm.so"};
     for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
         identity_status_t library_status = IDENTITY_INVALID;
         if (valid_boot_library(libraries[i], &library_status)) continue;
         fprintf(stderr, "[BOOT] %s library /%s; using rescue\n", identity_status_name(library_status), libraries[i]);
-        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
-        return;
+        goto reject;
     }
     bool valid = true;
     for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
@@ -249,26 +253,29 @@ static void boot_system_root(char *argv[]) {
     }
     if (!valid || !is_boot_directory("/newroot/rescue")) {
         fprintf(stderr, "[BOOT] Missing or invalid mount directories; using rescue\n");
-        if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
-        return;
+        goto reject;
     }
     if (*home_uuid) {
-        struct root_device home = find_partition_device(home_uuid);
-        if (home.status != ROOT_FOUND || !strcmp(home.path, device) || !is_boot_directory("/newroot/home") ||
-            mount(home.path, "/newroot/home", "ext2", options.readonly ? MS_RDONLY : 0, NULL)) {
-            fprintf(stderr, "[BOOT] Cannot uniquely resolve and mount required /home PARTUUID=%s; using rescue\n", home_uuid);
-            if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
-            return;
+        struct root_device pair = recheck_boot_devices(snapshot, options.partuuid, home_uuid);
+        if (pair.status != ROOT_FOUND || !is_boot_directory("/newroot/home") ||
+            mount(pair.home_path, "/newroot/home", "ext2", options.readonly ? MS_RDONLY : 0, NULL)) {
+            fprintf(stderr, "[BOOT] Cannot verify or mount required /home PARTUUID=%s: %s; using rescue\n",
+                    home_uuid, pair.reason ? pair.reason : "unavailable or ambiguous device");
+            goto reject;
         }
+        home_mounted = true;
     }
-    if (move_boot_mounts("/newroot", false) || pivot_root("/newroot", "/newroot/rescue")) {
-        /* Restore any mounts already moved, including after a partial move. */
-        move_boot_mounts("/newroot", true);
-        if (*home_uuid) umount("/newroot/home");
-        umount("/newroot");
+    struct root_device checked = recheck_boot_devices(snapshot, options.partuuid, home_uuid);
+    if (checked.status != ROOT_FOUND) {
+        fprintf(stderr, "[BOOT] Cannot revalidate boot devices: %s; using rescue\n",
+                checked.reason ? checked.reason : "incomplete or ambiguous inventory");
+        goto reject;
+    }
+    if (!switch_boot_root("/newroot", "/newroot/rescue")) {
         fprintf(stderr, "[BOOT] Cannot switch root; using rescue\n");
-        return;
+        goto reject;
     }
+    free_inventory(snapshot);
     printf("[BOOT] Starting /bin/init from %s as PID 1\n", device);
     char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color",
                    "SZPONT_DISK_ROOT=1", NULL};
@@ -281,12 +288,17 @@ static void boot_system_root(char *argv[]) {
             exec_category, strerror(exec_error));
     /* /rescue/newroot is the original mount directory in the initramfs. */
     if (*home_uuid && umount("/home")) perror("[BOOT] Cannot unmount /home");
-    if (!move_boot_mounts("/rescue", false) && !pivot_root("/rescue", "/rescue/newroot")) {
+    if (switch_boot_root("/rescue", "/rescue/newroot")) {
         umount("/newroot");
         return;
     }
     fprintf(stderr, "[BOOT] Cannot restore rescue namespace\n");
     for (;;) pause();
+
+reject:
+    if (home_mounted && umount("/newroot/home")) perror("[BOOT] Cannot unmount rejected home");
+    if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
+    free_inventory(snapshot);
 }
 
 #define COLOR_RESET   "\033[0m"
