@@ -122,16 +122,27 @@ class BootIntegrityTests(unittest.TestCase):
         self.boots = []
         self.teardown = Mock()
         self.commands = Mock()
+        self.checked = Mock()
+        self.third_data = b"persistent-home-updated\n"
+        self.third_result = "HOMECHECK_PASS uid=1000 gid=1000"
 
     @contextmanager
     def guest(self, build, image, variables, code, cpus, name, *, spare, qmp):
+        self.assertEqual(image, self.image)
+        self.assertEqual(variables.read_text(), "".join(self.boots))
         self.boots.append(name)
+        variables.write_text("".join(self.boots))
+        self.assertEqual(spare is not None, name.endswith("second"))
         device = "/dev/sdb" if spare else "/dev/sda"
         guest = Mock(log=build / f"uefi-{cpus}cpu-{name}.log",
                      boot=f"[BOOT] Starting /bin/init from {device}2 as PID 1")
         guest.command.return_value = (f"{device}2 on / type ext2 (rw)\nroot=PARTUUID=guid\n"
                                      "disk or child partition is mounted\nSzpontOS\npersistent-etc\n"
                                      "persistent-usr\nHOMECHECK_PASS uid=1000 gid=1000\nFSYNC_RECOVERED inode=42")
+        if name == "installer-third":
+            self.assertIsNone(qmp)
+            guest.command.side_effect = lambda cmd, **kw: (
+                self.third_result if cmd == "homecheck verify-updated" else guest.command.return_value)
         if len(self.parts) == 3:
             guest.command.return_value += (f"\n{device}3 on /home type ext2 (rw)\nUEFI-system-image\n"
                                            "persistent-home\nROOT_FREEZE_PASS")
@@ -152,10 +163,11 @@ class BootIntegrityTests(unittest.TestCase):
             if command.startswith("dump "):
                 Path(command.split('"')[1]).write_bytes(b"uname")
                 return
-            updated = "second" in extracted.name
+            home = {"after-second-2.img": b"persistent-home-updated\n",
+                    "after-third-2.img": self.third_data}.get(extracted.name, b"persistent-home\n")
             return Mock(stdout={"document.txt": b"X" * 8193, "retry.txt": b"fsync-recovered\n",
                                 "etc": b"persistent-etc\n", "usr": b"persistent-usr\n", "szpont": b"persistent-home\n",
-                                "home": b"persistent-home-updated\n" if updated else b"persistent-home\n"}
+                                "home": home}
                         [Path(command).name if "rename-check" in command else command.split('/')[1]])
 
         def stat(image, path):
@@ -172,7 +184,7 @@ class BootIntegrityTests(unittest.TestCase):
 
         # Scale down the sparse neighbor; keep real sector offsets and hashing.
         with patch.multiple(disk_test, MIB=1 if len(self.parts) == 2 else MIB, UefiGuest=self.guest, check_installer=Mock(),
-                            retry_fsync=retry, extract=Mock(), check_ext2=Mock(),
+                            retry_fsync=retry, extract=Mock(), check_ext2=self.checked,
                             check_replacement_counts=Mock(), inode=stat, run=debugfs):
             disk_test.boot_check(self.folder, self.image, self.folder, self.parts, None, template)
 
@@ -255,9 +267,43 @@ class BootIntegrityTests(unittest.TestCase):
         self.teardown.side_effect = change_root
         with patch.object(disk_test, "image_baseline", wraps=image_baseline) as baseline:
             self.boot()
-        self.assertEqual(self.boots, ["installer-first", "installer-second"])
+        self.assertEqual(self.boots, ["installer-first", "installer-second", "installer-third"])
+        self.assertEqual(self.checked.call_args_list, [call(self.folder / f"after-{phase}-2.img")
+                                                      for phase in ("first", "second", "third")])
+        for name, action in zip(self.boots, ("create", "update", "verify-updated")):
+            commands = getattr(self.commands, name).call_args_list
+            self.assertEqual([c.args[0] for c in commands if c.args[0].startswith("homecheck ")],
+                             [f"homecheck {action}"])
+        for cmd in ("mount", "cat /proc/cmdline", "cat /etc/persist.txt", "cat /usr/persist.txt",
+                    "/usr/bin/persistent-uname -s"):
+            getattr(self.commands, "installer-third").assert_any_call(cmd)
         self.assertEqual([disk.name for call in baseline.call_args_list for disk, *_ in call.args[0]],
                          ["disk.img", "spare.img"])
+
+    def test_third_boot_requires_user_verification(self):
+        self.third_result = "HOMECHECK_PASS uid=0 gid=0"
+        with self.assertRaisesRegex(RuntimeError, "homecheck verify-updated"):
+            self.boot()
+
+    def test_third_boot_rejects_stale_offline_home(self):
+        self.third_data = b"persistent-home\n"
+        with self.assertRaisesRegex(RuntimeError, "persistent bytes: /home/szpont/persist.txt"):
+            self.boot()
+
+    def test_third_teardown_checks_original_disk_without_neighbor(self):
+        def corrupt(image, spare):
+            if len(self.boots) == 3:
+                with image.open("r+b") as disk:
+                    for sector in (36, 63):
+                        disk.seek(sector * 512)
+                        disk.write(b"!")
+
+        self.teardown.side_effect = corrupt
+        with self.assertRaises(RuntimeError) as error:
+            self.boot()
+        for text in ("UEFI CLI third", "disk.img (/dev/sda) before root", "disk.img (/dev/sda) after root",
+                     "uefi-1cpu-installer-third.log"):
+            self.assertIn(text, str(error.exception))
 
     def test_first_teardown_corruption_blocks_reboot(self):
         for offset in (512, 35 * 512, 36 * 512, 63 * 512):

@@ -856,19 +856,21 @@ Po udanym rozruchu z dysku i zamknięciu drugiej sesji QEMU host na tej samej ś
 Dla `s_state=0` oba scenariusze wymagają po rescue identycznego SHA-256 całej logicznej partycji root, włącznie z zerami w lukach kopii sparse. Host oblicza sumę po kontroli struktury, a następnie porównuje ją z sumą świeżej kopii po kontroli plików i katalogu. Zmiana choćby jednego bajtu root podczas rescue powoduje błąd z nazwą scenariusza i fazą `after reboot`. Test hostowy sprawdza pierwszy i ostatni bajt partycji.
 
 `make check-installer-uefi` instaluje system z ISO CLI na tymczasowym obrazie sparse,
-sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Logi konsoli
+sprawdza go na hoście i trzykrotnie uruchamia bez ISO z tą samą kopią OVMF VARS.
+Obraz przygotowany na hoście z osobną partycją `/home` nadal przechodzi dwa rozruchy. Logi konsoli
 i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
 Przed pierwszym startem instalacji dwupartycyjnej host zapisuje rozmiar obrazu i skróty SHA-256 zakresów przed i za root (obie kopie GPT, ESP i wolne miejsce). Po zamknięciu każdej sesji QEMU porównuje je z tą samą migawką. Sektor tuż przed ESP musi początkowo zawierać same zera. `retry_fsync` zapisuje tam ponownie 512 zer przez QMP, a sektor nadal podlega porównaniu. Przy drugim starcie host dodatkowo sprawdza rozmiar i skrót całego `spare.img` (`/dev/sda`), a system przechodzi na `/dev/sdb`.
 
-Błąd po pierwszej sesji blokuje drugi start. Diagnostyka wskazuje fazę, urządzenie, zakres bajtów `[początek, koniec)` i log QEMU. Jeśli sama sesja zawiodła, host dołącza wynik nieudanej kontroli do pierwotnego wyjątku.
+Błąd po dowolnej sesji blokuje kolejne starty. Diagnostyka wskazuje fazę, urządzenie, zakres bajtów `[początek, koniec)` i log QEMU. Jeśli sama sesja zawiodła, host dołącza wynik nieudanej kontroli do pierwotnego wyjątku.
 
 - Pierwszy start (1 CPU, `sda`): test zapisuje pliki w `/etc` i `/usr`, a `homecheck create` tworzy plik użytkownika z UID i GID 1000.
 - Następnie `ext2writecheck replace` działa w jednej sesji CLI bez zapisów desktopu. Seria 0 mierzy stan przed utworzeniem katalogu i dokumentu, a seria 1 rozgrzewa oba wpisy katalogowe. Każda z serii 1–4 wykonuje sześć zastąpień przez `rename` (naprzemiennie 65537 i 8193 bajty), z `fsync` pliku i katalogu. Po `sync` liczniki `statfs` wolnych bloków i inode w seriach 2–4 muszą być takie jak po rozgrzewce. Błąd wskazuje serię, wartości początkowe i końcowe oraz różnice.
 - Host przez QMP włącza błąd `flush` w `blkdebug`. `ext2writecheck flush-retry` zapisuje `retry.txt` w tym samym katalogu i wymaga dwóch kolejnych `fsync` z `EIO`. Po każdym sprawdza odczyt, inode, metadane i brak plików tymczasowych. Po drugim potwierdzeniu host wyłącza awarię i wznawia gościa przez konsolę. Trzeci `fsync` musi się udać na tym samym otwartym deskryptorze, bez ponownego zapisu. Po restarcie `ext2writecheck flush-check` ponawia kontrolę pliku i katalogu.
-- Po obu wyłączeniach host wykonuje `e2fsck -fn` i porównuje przez `debugfs` całą treść `/home/szpont/rename-check/document.txt` (8193 bajty `X`) oraz `retry.txt` (`fsync-recovered\n`, ten sam inode, tryb `0600`, UID i GID 0).
 - Drugi start (4 CPU, `sdb`): test odczytuje te pliki, uruchamia zachowany program i sprawdza aktualizację danych użytkownika przez `homecheck update`.
-- Przy obu startach PID 1 musi użyć drugiej partycji z tym samym PARTUUID, `/` ma być na Ext2 `rw`, a `/home` pozostaje na `/`. Próba przygotowania zamontowanego dysku musi zakończyć się odmową. Po każdym `poweroff` host sprawdza spójność Ext2.
+- Trzeci start (1 CPU, bez `spare.img`): root wraca z `/dev/sdb2` na `/dev/sda2`. Test ponownie czyta pliki z `/etc` i `/usr` oraz uruchamia `/usr/bin/persistent-uname -s`. `homecheck verify-updated` jako `1000:1000` otwiera `/home/szpont/persist.txt` wyłącznie do odczytu. Brak pliku, stara wersja lub jakakolwiek różnica względem `persistent-home-updated\n` oznacza `FAIL`. Wymagany jest zwykły plik `0600` właściciela `1000:1000` z jednym dowiązaniem. Log: `build/cli/uefi-1cpu-installer-third.log`.
+- Przy każdym starcie PID 1 musi użyć drugiej partycji z tym samym PARTUUID, `/` ma być na Ext2 `rw`, a `/home` pozostaje na `/`. Próba przygotowania zamontowanego dysku musi zakończyć się odmową.
+- Po każdym `poweroff` host wykonuje `e2fsck -fn` i przez `debugfs` sprawdza dane systemowe, oczekiwaną wersję pliku użytkownika, całą treść `/home/szpont/rename-check/document.txt` (8193 bajty `X`) oraz `retry.txt` (`fsync-recovered\n`, ten sam inode, tryb `0600`, UID i GID 0).
 
 Przed testami trwałości etap `inspect-committed` (także w `make check-installer-uefi`) uruchamia ponownie ISO z zatwierdzoną instalacją. Inspekcja ma potwierdzić zgodność `fstab` i znacznika z PARTUUID oraz zaznaczyć, że nie zweryfikowano możliwości rozruchu. Log i parametry QEMU: `build/cli/partitions-installer-inspect-committed.{log,json}`.
 

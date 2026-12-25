@@ -558,10 +558,13 @@ def boot_check(build, image, folder, parts, code, template):
         require(parts[0]["end"] < parts[1]["start"], "root overlaps ESP; QEMU not started")
     baseline = image_baseline([(image, "/dev/sda", size, regions)])
 
-    for phase, cpus in (("first", 1), ("second", 4)):
-        disk = "sda" if phase == "first" else "sdb"
+    boots = [("first", 1, "create"), ("second", 4, "update")]
+    if not separate_home:
+        boots.append(("third", 1, "verify-updated"))
+    for phase, cpus, action in boots:
         name = prefix + phase
         neighbor = spare if phase == "second" else None
+        disk = "sdb" if neighbor else "sda"
 
         def session(tmp):
             start = partial(UefiGuest, build, image, variables, code, cpus, name, spare=neighbor,
@@ -586,7 +589,7 @@ def boot_check(build, image, folder, parts, code, template):
                 check_installer(guest, disk, parts[1]["partuuid"])
             refusal = guest.command(f"szpontinstall --prepare-disk --disk /dev/{disk} --confirm-erase /dev/{disk}", status=1)
             require('disk or child partition is mounted' in refusal, refusal)
-            require(f'root=PARTUUID={parts[1]["partuuid"]}' in guest.command("cat /proc/cmdline"), "real boot command line")
+            require(f'root=PARTUUID={parts[1]["partuuid"]}' in guest.command("cat /proc/cmdline").split(), "real boot command line")
             if separate_home:
                 require("UEFI-system-image" in guest.command("cat /etc/image-test.txt"), "system partition bytes")
             require("SzpontOS" in guest.command("/bin/uname -s"), "dynamic executable from disk")
@@ -610,9 +613,8 @@ def boot_check(build, image, folder, parts, code, template):
                     require("persistent-home" in guest.command("cat /home/szpont/persist.txt").splitlines(), "home/szpont")
                     require("ROOT_FREEZE_PASS" in guest.command("blockcheck freeze"), "root readonly transition")
             else:
-                action = "create" if phase == "first" else "update"
                 output = guest.command(f"homecheck {action}")
-                require("HOMECHECK_PASS uid=1000 gid=1000" in output.splitlines(), output)
+                require("HOMECHECK_PASS uid=1000 gid=1000" in output.splitlines(), f"homecheck {action}: {output}")
                 if phase == "first":
                     replacements = guest.command("ext2writecheck replace")
                     retry_ino = retry_fsync(guest, gap)
@@ -621,7 +623,6 @@ def boot_check(build, image, folder, parts, code, template):
                     require(f"FSYNC_RECOVERED inode={retry_ino}" in output.splitlines(), output)
                     home_data = b"persistent-home-updated\n"
             guest.poweroff()
-        print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)
         for part in parts[1:]:
             extracted = folder / f"after-{phase}-{part['number']}.img"
             extract(image, part, extracted)
@@ -645,8 +646,9 @@ def boot_check(build, image, folder, parts, code, template):
                 paths.extend([("/etc/persist.txt", b"persistent-etc\n"), ("/usr/persist.txt", b"persistent-usr\n")])
             if not separate_home or part["number"] == 3:
                 home = "/szpont/persist.txt" if separate_home else "/home/szpont/persist.txt"
-                require(inode(extracted, home)[2:5] == (0o600, 1000, 1000), "persistent home metadata")
+                require(inode(extracted, home)[1:5] == ("regular", 0o600, 1000, 1000), "persistent home metadata")
                 paths.append((home, home_data))
             for path, content in paths:
                 data = run("debugfs", "-R", f"cat {path}", extracted, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
-                require(data == content, f"persistent bytes: {path}")
+                require(data == content, f"{phase} boot: persistent bytes: {path}")
+        print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)

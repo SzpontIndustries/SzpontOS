@@ -17,6 +17,7 @@
 #define PROFILE CONFIG "/appearance.conf"
 
 static const char document[] = "Zażółć gęślą jaźń\nSzpontOS\n";
+static const char updated[] = "persistent-home-updated\n";
 static const char appearance[] = "theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n";
 
 static int save(const char *dir, const char *file, const char *data, mode_t mode) {
@@ -50,11 +51,18 @@ int main(int argc, char **argv) {
     struct statfs fs;
     CHECK(!statfs(HOME, &fs) && fs.f_type == 0xef53 && !(fs.f_flags & ST_RDONLY));
     CHECK(!chdir(HOME));
+    if (!strcmp(argv[1], "verify-updated")) {
+        struct stat st;
+        CHECK(!lstat(PERSIST, &st) && S_ISREG(st.st_mode));
+        CHECK(!verify(open(PERSIST, O_RDONLY), updated, 0600, 1));
+        puts("HOMECHECK_PASS uid=1000 gid=1000");
+        return 0;
+    }
     if (!strcmp(argv[1], "create") || !strcmp(argv[1], "update")) {
         const char *data = "persistent-home\n";
         if (!strcmp(argv[1], "update")) {
             CHECK(!verify(open(PERSIST, O_RDONLY), data, 0600, 1));
-            data = "persistent-home-updated\n";
+            data = updated;
         } else {
             struct stat st;
             CHECK(lstat(PERSIST, &st) == -1 && errno == ENOENT);
