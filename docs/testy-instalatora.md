@@ -31,6 +31,24 @@ z `CLEANUP_OK` lub `CLEANUP_NOT_NEEDED` i sprawdza, że kontroler odrzuca ponown
 potwierdzenie. Obejmuje też częściowy zapis, nieudane sprzątanie, brak błędu
 silnika, błędy dziennika, niepełną lub brakującą ramkę i błędny kod wyjścia.
 
+## Ponowienie zapisu SzpontEdit na hoście
+
+`make check-szpontedit-host` wymaga kompilatora C++17 i linkera z `--wrap`.
+Test uruchamia kod zapisu edytora bez GUI w katalogu tymczasowym. Tylko testowy
+program przechwytuje `fsync` i zwraca jednorazowo `EIO` dla wybranego rodzaju
+deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
+
+- Przed `rename` błąd synchronizacji pliku pozostawia poprzedni dokument i jego
+  stan referencyjny, także gdy wcześniejszy zapis nadal wymaga synchronizacji.
+- Po `rename` nowe bajty są już widoczne pod docelową ścieżką. Błąd synchronizacji
+  katalogu pozostawia znacznik zmian i ostrzeżenie przy zamykaniu. Ctrl+S bez
+  dalszych zmian weryfikuje plik i ponawia tylko synchronizację katalogu. Sukces
+  usuwa ostrzeżenie bez zmiany inode. Po dalszej edycji można zapisać nową wersję.
+
+Test sprawdza też odmowę po zewnętrznej zmianie treści, uprawnień lub podmianie
+inode przy identycznej treści. Wynik `PASS` dotyczy operacji na plikach i stanu
+dokumentu używanego przez GUI; test nie uruchamia X11 ani QEMU.
+
 ## Desktopowy initramfs na hoście
 
 `make check-installer-desktop-payload` buduje w razie potrzeby `build/initramfs.tar`

@@ -1,0 +1,104 @@
+// Run in a private temporary directory (make check-szpontedit-host).
+#define SZPONTEDIT_DOCUMENT_ONLY
+#include "../../userland/szpontapps/szpontedit.cpp"
+#include <cassert>
+#include <fstream>
+
+static int directories, files;
+static bool fail_directory, fail_file;
+
+extern "C" int __real_fsync(int fd);
+extern "C" int __wrap_fsync(int fd) {
+    struct stat st {};
+    assert(fstat(fd, &st) == 0);
+    bool directory = S_ISDIR(st.st_mode);
+    ++(directory ? directories : files);
+    bool &fail = directory ? fail_directory : fail_file;
+    if (fail) {
+        fail = false;
+        errno = EIO;
+        return -1;
+    }
+    return __real_fsync(fd);
+}
+
+static void put(const std::string &path, const std::string &text) {
+    std::ofstream out(path);
+    out << text;
+    out.close();
+    assert(out.good());
+}
+
+static void check(const Document &doc, const std::string &path, const std::string &text, bool pending) {
+    Destination disk(path);
+    assert(disk.state == FileResult::Ok && disk.before == text && doc.saved == text);
+    assert(doc.path == path && same_file(doc.identity, disk.expected));
+    assert(doc.identity.st_mode == disk.expected.st_mode);
+    assert(doc.sync_pending == pending && doc.dirty(text) == pending);
+}
+
+static void exercise(bool save_as) {
+    put("original", "old");
+    Destination opened("original");
+    Document doc{opened.path, opened.before, opened.expected};
+    std::string path = save_as ? "copy" : "original";
+    std::string error;
+    auto save = [&](const std::string &name, const std::string &text, StoreResult result) {
+        error.clear();
+        assert(doc.save(Destination(name), text, error) == result);
+        assert(error.empty() == (result == StoreResult::Saved));
+    };
+
+    fail_file = true;
+    save(path, "first", StoreResult::Rejected);
+    check(doc, "original", "old", false);
+    assert(doc.dirty("first"));
+    if (save_as) assert(Destination(path).state == FileResult::Missing);
+
+    fail_directory = true;
+    save(path, "first", StoreResult::SyncPending);
+    check(doc, path, "first", true);
+    assert(!same_file(opened.expected, doc.identity));
+    assert(error.find("sync failed") != std::string::npos);
+    auto first = doc.identity;
+    int dirs_before = directories, files_before = files;
+    save(doc.path, "first", StoreResult::Saved);
+    check(doc, path, "first", false);
+    assert(same_file(first, doc.identity));
+    assert(directories == dirs_before + 1 && files == files_before);
+
+    fail_directory = true;
+    save(doc.path, "second", StoreResult::SyncPending);
+    check(doc, path, "second", true);
+    fail_file = true;
+    save(doc.path, "third", StoreResult::Rejected);
+    check(doc, path, "second", true);
+    save(doc.path, "third", StoreResult::Saved);
+    check(doc, path, "third", false);
+
+    fail_directory = true;
+    save(doc.path, "fourth", StoreResult::SyncPending);
+    auto fourth = doc.identity;
+    dirs_before = directories;
+    files_before = files;
+    put(path, "external");
+    save(doc.path, "fourth", StoreResult::Rejected);
+    assert(Destination(path).before == "external");
+    put(path, "fourth");
+    assert(chmod(path.c_str(), (fourth.st_mode & 0777) ^ 0040) == 0);
+    save(doc.path, "fourth", StoreResult::Rejected);
+    assert(doc.identity.st_mode == fourth.st_mode);
+    put("replacement", "fourth");
+    assert(chmod("replacement", fourth.st_mode & 0777) == 0);
+    assert(rename("replacement", path.c_str()) == 0);
+    save(doc.path, "fourth", StoreResult::Rejected);
+    assert(doc.dirty("fourth") && same_file(doc.identity, fourth));
+    assert(directories == dirs_before && files == files_before);
+    if (save_as) assert(Destination("original").before == "old");
+}
+
+int main() {
+    exercise(false);
+    exercise(true);
+    std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
+}

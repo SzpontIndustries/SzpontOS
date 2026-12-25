@@ -117,6 +117,13 @@ check-kernel: check-host iso-cli
 check-vmm-smp:
 	@python3 scripts/test_vmm_smp.py
 
+.PHONY: check-szpontedit-host
+check-szpontedit-host:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		c++ -std=c++17 -Wall -Wextra -Iuserland/lib/libszpontui/include \
+		scripts/tests/szpontedit_save.cpp -Wl,--wrap=fsync -o "$$tmp/test"; \
+		(cd "$$tmp" && ./test)
+
 .PHONY: check-partitions-host
 check-partitions-host:
 	@python3 scripts/test_disk_timeouts.py

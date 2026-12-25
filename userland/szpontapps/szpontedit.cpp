@@ -2,10 +2,13 @@
  * SzpontOS text editor
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
+#ifndef SZPONTEDIT_DOCUMENT_ONLY
 #include <SzpontUI/SzpontUI.hpp>
-#include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
+#endif
+#include <SzpontUI/Widgets/TextArea.hpp>
+#include <SzpontUI/Core/FileSync.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -55,12 +58,20 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
     return result;
 }
 
-bool store_file(const std::string &path, const std::string &contents, bool exists,
-                const std::string &before, const struct stat &expected, struct stat &saved, std::string &error) {
+enum class StoreResult { Rejected, SyncPending, Saved };
+
+StoreResult sync_document(const std::string &path, std::string &error) {
+    if (sync_parent_directory(path)) return StoreResult::Saved;
+    error = "File replaced; folder sync failed. Save again to retry.";
+    return StoreResult::SyncPending;
+}
+
+StoreResult store_file(const std::string &path, const std::string &contents, bool exists,
+                       const std::string &before, const struct stat &expected, struct stat &saved, std::string &error) {
     auto slash = path.find_last_of('/');
     auto temporary = (slash == std::string::npos ? std::string{} : path.substr(0, slash + 1)) + ".szpontedit-XXXXXX";
     int fd = mkstemp(temporary.data());
-    if (fd < 0) { error = "Could not create a file in this folder."; return false; }
+    if (fd < 0) { error = "Could not create a file in this folder."; return StoreResult::Rejected; }
     bool ok = true;
     for (size_t offset = 0; offset < contents.size();) {
         auto size = write(fd, contents.data() + offset, contents.size() - offset);
@@ -97,15 +108,67 @@ bool store_file(const std::string &path, const std::string &contents, bool exist
         ok = false;
         error = "The document could not replace the destination file.";
     }
-    if (!ok) unlink(temporary.c_str());
-    else if (!sync_parent_directory(path)) {
-        error = "The document was replaced, but the folder could not be synced to disk.";
-        return false;
+    if (!ok) {
+        unlink(temporary.c_str());
+        return StoreResult::Rejected;
     }
-    if (ok) saved = written;
-    return ok;
+    saved = written;
+    return sync_document(path, error);
 }
 
+struct Destination {
+    std::string path, before;
+    struct stat expected {};
+    FileResult state;
+
+    explicit Destination(const std::string &name) : path(name), state(load_file(path, before, expected)) {}
+};
+
+struct Document {
+    std::string path, saved;
+    struct stat identity {};
+    bool sync_pending{false};
+
+    bool dirty(const std::string &text) const { return sync_pending || text != saved; }
+
+    StoreResult save(const Destination &target, const std::string &text, std::string &error) {
+        if (target.path == path) {
+            if (target.state != FileResult::Ok || target.before != saved) {
+                error = "The file changed on disk. Use Save as to keep your edits.";
+                std::printf("[SzpontEdit] Save rejected: file changed on disk\n");
+                return StoreResult::Rejected;
+            }
+            if (!same_file(target.expected, identity)) {
+                error = "The file was replaced on disk. Use Save as to keep your edits.";
+                std::printf("[SzpontEdit] Save rejected: file replaced on disk\n");
+                return StoreResult::Rejected;
+            }
+            if ((target.expected.st_mode & 0777) != (identity.st_mode & 0777)) {
+                error = "File permissions changed. Use Save as to keep your edits.";
+                std::printf("[SzpontEdit] Save rejected: file permissions changed on disk\n");
+                return StoreResult::Rejected;
+            }
+            if (sync_pending && text == saved) {
+                auto result = sync_document(path, error);
+                sync_pending = result == StoreResult::SyncPending;
+                return result;
+            }
+        } else if (target.state != FileResult::Ok && target.state != FileResult::Missing) {
+            error = "The destination is unavailable for saving.";
+            return StoreResult::Rejected;
+        }
+        auto result = store_file(target.path, text, target.state == FileResult::Ok,
+                                 target.before, target.expected, identity, error);
+        if (result != StoreResult::Rejected) {
+            path = target.path;
+            saved = text;
+            sync_pending = result == StoreResult::SyncPending;
+        }
+        return result;
+    }
+};
+
+#ifndef SZPONTEDIT_DOCUMENT_ONLY
 class Editor;
 
 class EditorWindow final : public Window {
@@ -203,10 +266,11 @@ protected:
     }
 
 private:
-    bool dirty() const { return text_->text() != saved_; }
+    bool dirty() const { return document_.dirty(text_->text()); }
 
     void title() {
-        std::string name = path_.empty() ? "Untitled" : path_.substr(path_.find_last_of('/') + 1);
+        const auto &path = document_.path;
+        std::string name = path.empty() ? "Untitled" : path.substr(path.find_last_of('/') + 1);
         window_.set_title(name + (dirty() ? " • Text Editor" : " — Text Editor"));
     }
 
@@ -217,6 +281,11 @@ private:
     }
 
     void confirm_discard(std::function<void()> action) {
+        if (document_.sync_pending) {
+            dialog_->present("Save not confirmed", "Folder sync failed. Changes may be lost. Save again to retry.",
+                             "Discard changes", std::move(action));
+            return;
+        }
         dialog_->present("Discard unsaved changes?", "This document contains unsaved changes.",
                          "Discard changes", std::move(action));
     }
@@ -228,7 +297,7 @@ private:
 
     void choose_file(bool save) {
         if (picker_ && picker_->is_visible()) picker_->close();
-        picker_ = std::make_shared<FilePicker>(save ? "Save Document" : "Open Document", save, path_, &window_);
+        picker_ = std::make_shared<FilePicker>(save ? "Save Document" : "Open Document", save, document_.path, &window_);
         picker_->on_path.connect([this, save](const std::string &selected) {
             if (save) save_to(selected);
             else open_file(selected);
@@ -246,51 +315,31 @@ private:
             else status("The document could not be opened.", true);
             return;
         }
-        path_ = path;
-        saved_stat_ = opened;
-        saved_ = contents;
+        document_ = {path, contents, opened};
         text_->set_text(std::move(contents));
+        title();
         status("UTF-8");
         focus_editor();
         std::printf("[SzpontEdit] Document opened\n");
     }
 
     void save_document(bool choose) {
-        if (choose || path_.empty()) choose_file(true);
-        else save_to(path_);
+        if (choose || document_.path.empty()) choose_file(true);
+        else save_to(document_.path);
     }
 
     void save_to(const std::string &destination) {
-        std::string before;
-        struct stat expected {};
-        auto state = load_file(destination, before, expected);
-        if (destination == path_ && (state != FileResult::Ok || before != saved_)) {
-            status("The file changed on disk. Use Save as to keep your edits.", true);
-            std::printf("[SzpontEdit] Save rejected: file changed on disk\n");
-            return;
-        }
-        if (destination == path_ && !same_file(expected, saved_stat_)) {
-            status("The file was replaced on disk. Use Save as to keep your edits.", true);
-            std::printf("[SzpontEdit] Save rejected: file replaced on disk\n");
-            return;
-        }
-        if (state != FileResult::Ok && state != FileResult::Missing) {
-            status("The destination is unavailable for saving.", true);
-            return;
-        }
-        auto write = [this, destination, before = std::move(before), expected, state]() {
+        Destination target(destination);
+        bool confirm = destination != document_.path && target.state == FileResult::Ok;
+        auto write = [this, target = std::move(target)]() {
             std::string error;
-            if (!store_file(destination, text_->text(), state == FileResult::Ok, before, expected, saved_stat_, error)) {
-                status(error, true);
-                return;
-            }
-            path_ = destination;
-            saved_ = text_->text();
+            auto result = document_.save(target, text_->text(), error);
             title();
-            status("Saved");
+            if (result == StoreResult::Saved) status("Saved");
+            else status(error, true);
             focus_editor();
         };
-        if (destination != path_ && state == FileResult::Ok) {
+        if (confirm) {
             dialog_->present("Replace the existing file?", "Saving here will replace the previous contents.",
                              "Replace file", std::move(write));
             std::printf("[SzpontEdit] Awaiting replacement confirmation\n");
@@ -326,8 +375,8 @@ private:
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
     Rect status_rect_;
-    std::string path_, saved_, status_;
-    struct stat saved_stat_ {};
+    Document document_;
+    std::string status_;
     bool error_{false}, allow_close_{false};
 };
 
@@ -335,8 +384,10 @@ void EditorWindow::on_key_down(KeyEvent &event) {
     if (editor) editor->shortcut(event);
 }
 
+#endif
 } // namespace
 
+#ifndef SZPONTEDIT_DOCUMENT_ONLY
 int main(int argc, char **argv) {
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
@@ -350,3 +401,4 @@ int main(int argc, char **argv) {
     editor->focus_editor();
     return app.exec();
 }
+#endif
