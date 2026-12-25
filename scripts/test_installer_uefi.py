@@ -1389,9 +1389,11 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
         disk.seek(1024 + 56)
         header = disk.read(4)
     require(header in (b"\x53\xef\0\0", b"\x53\xef\1\0"), f"unexpected Ext2 header: {header!r}")
+    dirty = header[2] == 0
+    before = fingerprint(snapshot) if dirty else None
     snapshot.unlink()  # Keep the next copy sparse too.
     with UefiGuest(build, candidate, variables, code, 4, f"installer-{scenario}-reboot") as guest:
-        if header[2] == 0:
+        if dirty:
             check_rescue(guest, f"[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID={guid} "
                                 "(Read-only file system); using rescue")
             outcome = "dirty Ext2, controlled rescue"
@@ -1403,6 +1405,8 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
 
     # Rescue does not mount root. Check exact bytes offline in both cases.
     check_synced_files("after")
+    if dirty:
+        require(fingerprint(snapshot) == before, f"after reboot: {scenario}: rescue modified dirty Ext2 root")
     print(f"PASS installer {scenario}: {outcome}, synced file and rename preserved", flush=True)
 
 

@@ -245,7 +245,7 @@ class PowerLoss(unittest.TestCase):
             with self.subTest(fsync=fsync, fault=fault):
                 self.exercise(True, phase='before', fault=fault, fsync=fsync)
 
-    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False):
+    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False, reboot_offset=None):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
         original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452) + b'outside root'
@@ -365,9 +365,11 @@ class PowerLoss(unittest.TestCase):
                 barrier.assert_called_once()
                 first.poweroff.assert_not_called()
                 self.assertEqual(image.read_bytes()[512 + 1024 + 58], int(not dirty))
-                with image.open('r+b') as disk:
-                    disk.seek(512)
-                    disk.write(b'rebooted')
+                offset = reboot_offset if dirty else 512 + 1024 + 52  # s_mnt_count on normal boot
+                if offset is not None:
+                    with image.open('r+b') as disk:
+                        disk.seek(offset)
+                        disk.write(b'\x01')
             return first if factory.call_count == 1 else second
 
         factory.side_effect = boot
@@ -387,7 +389,10 @@ class PowerLoss(unittest.TestCase):
         self.assertEqual(factory.call_count, 1 if phase == 'before' else 2)
         if phase != 'before' or fault in ('structure', 'timeout'):
             fsck.assert_called_once_with(('e2fsck', '-fn', snapshot), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT)
-        if error:
+        if fault == 'root':
+            self.assertIn(f'{scenario}: rescue modified dirty Ext2 root', str(error.exception))
+            self.assertEqual(checks, complete * 2)
+        elif error:
             message = str(error.exception)
             if fault in ('structure', 'timeout'):
                 self.assertIn(f'{scenario}: Ext2 structure check failed', message)
@@ -411,6 +416,16 @@ class PowerLoss(unittest.TestCase):
         for dirty, fsync in product((True, False), repeat=2):
             with self.subTest(dirty=dirty, fsync=fsync):
                 self.exercise(dirty, fsync=fsync)
+
+    def test_rescue_rejects_changes_at_root_edges(self):
+        for fsync, offset in product((True, False), (512, 2047)):
+            with self.subTest(fsync=fsync, offset=offset):
+                self.exercise(True, phase='after', fault='root', fsync=fsync, reboot_offset=offset)
+
+    def test_rescue_ignores_changes_outside_root(self):
+        for fsync, offset in product((True, False), (511, 2048)):
+            with self.subTest(fsync=fsync, offset=offset):
+                self.exercise(True, fsync=fsync, reboot_offset=offset)
 
     def test_control_loss(self):
         faults = ('missing', 'short', 'changed')

@@ -724,6 +724,8 @@ Na tej samej kopii `power-loss` i `power-loss-fsync` wymuszają pełną kontrol�
 
 Sygnatura i stan Ext2 z tej samej kopii określają oczekiwany wynik startu bez ISO: dla czystego Ext2 rozruch z dysku i odczyt pliku kontrolnego, dla nieczystego odmowa montowania do zapisu i działająca powłoka rescue. Po wyłączeniu gościa host w obu wariantach powtarza kontrolę obu plików i katalogu na świeżej kopii partycji (`after reboot`). Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-{write,reboot}.{log,json}`.
 
+Dla `s_state=0` oba scenariusze wymagają też identycznego SHA-256 całej logicznej partycji root, włącznie z zerami w lukach kopii sparse. Host oblicza sumę po kontroli struktury, a następnie porównuje ją z sumą świeżej kopii po kontroli plików i katalogu. Zmiana choćby jednego bajtu root podczas rescue powoduje błąd z nazwą scenariusza i fazą `after reboot`. Test hostowy sprawdza pierwszy i ostatni bajt partycji oraz pomija zmiany tuż poza jej granicami. Dla `s_state=1` host nie porównuje sum, ponieważ normalny rozruch i wyłączenie mogą zmienić metadane Ext2.
+
 `make check-installer-uefi` instaluje system z ISO CLI na tymczasowym obrazie sparse,
 sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Logi konsoli
 i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
