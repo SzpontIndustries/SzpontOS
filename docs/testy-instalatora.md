@@ -353,6 +353,15 @@ sprawdza przygotowanie dysku z ISO w ramach testów partycji.
 
 **Raport M3 (wersja 1).** `--m3` zapisuje `build/cli/m3-report.json`, a `--desktop` i `--desktop-boot` zapisują `build/m3-report.json`. `make check-installer-cli-from-desktop` zapisuje osobny `build/m3-report-cli-from-desktop.json`, zachowując wynik kwalifikacji desktopowej.
 
+`--gui` zapisuje oba wyniki SzpontUI w `build/m3-report-gui.json`. Każdy profil ma własny katalog roboczy i jeden obraz docelowy używany we wszystkich trzech etapach:
+
+| Cel instalacji | Instalacja i inspekcja hostowa | Weryfikacja z ISO | Dwa rozruchy i trwałość danych |
+|---|---|---|---|
+| CLI (`/dev/sda`) | `gui-cli-install` | `gui-cli-verify-all` | `gui-cli-boot` |
+| Desktop (`/dev/sdb`) | `gui-desktop-install` | `gui-desktop-verify-all` | `gui-desktop-boot` |
+
+Błąd weryfikacji zatrzymuje próbę przed rozruchem. Przy awarii desktopu wpisy CLI pozostają w raporcie, a `Logs` wskazuje tylko artefakty nieudanego etapu. Dla `gui-desktop-boot` obejmuje to również logi, konfiguracje JSON i zrzuty `.ppm` z `build/desktop-uefi-*`.
+
 Przed pierwszym zapisem `RUNNING` skrypt porównuje ścieżkę raportu z ISO, jądrem i initramfs każdego nośnika (w `--m3` także nośnika przerwania). Uwzględnia `..`, aliasy katalogów, dowiązania symboliczne, również do jeszcze nieistniejącego raportu, oraz tożsamość istniejących plików (urządzenie i numer i-węzła).
 
 Kolizja, błąd ustalania tożsamości lub obiekt inny niż zwykły plik pod nazwą raportu (w tym dowiązanie symboliczne) kończy próbę komunikatem `BLOCKED M3 preflight` bez zapisu raportu, tworzenia pliku tymczasowego lub katalogu roboczego i bez uruchamiania QEMU. Poprzedni raport może więc dotyczyć wcześniejszego wywołania.
@@ -361,7 +370,7 @@ Po tej kontroli skrypt atomowo zastępuje poprzedni raport przed sprawdzeniem za
 
 Scenariusze z pełnego ISO używają profilu narzędzi `uefi` (`--m3`: `all`). Przed uruchomieniem gościa host sprawdza dostępność ISO, jądra i initramfs oraz oblicza ich SHA-256. Brak zależności lub pliku daje `BLOCKED M3 preflight` z przyczyną. Etap `desktop-uefi` lub `desktop-boot` uwzględnia w `Logs` także nowe lub zmienione logi, konfiguracje JSON i zrzuty `.ppm` z `build/desktop-uefi-*`.
 
-Etap `cli-from-desktop` obejmuje instalację CLI, kontrolę izolacji profilu, weryfikację instalacji i dwa rozruchy z dysku ze sprawdzeniem trwałości danych. Błąd którejkolwiek kontroli daje `FAIL` z artefaktami etapu. We wszystkich trzech scenariuszach z pełnego ISO warunkiem `PASS` jest następnie przejście `input-integrity`, które ponownie sprawdza wszystkie trzy pliki. Zmiana sumy lub błąd odczytu daje `FAIL`, a raport zachowuje początkowe sumy.
+Etap `cli-from-desktop` obejmuje instalację CLI, kontrolę izolacji profilu, weryfikację instalacji i dwa rozruchy z dysku ze sprawdzeniem trwałości danych. Błąd którejkolwiek kontroli daje `FAIL` z artefaktami etapu. We wszystkich scenariuszach z pełnego ISO warunkiem `PASS` jest następnie przejście `input-integrity`, które ponownie sprawdza wszystkie trzy pliki. W `--gui` oba profile korzystają z sum obliczonych przed instalacją CLI i jednej kontroli po rozruchach desktopu. Zmiana sumy lub błąd odczytu daje `FAIL`, a raport zachowuje początkowe sumy.
 
 - `version`: `1`; `revision`: Git HEAD lub `null`, gdy niedostępny.
 - `isos` opisuje obrazy ISO, a `references` zawiera wpisy `kernel` (`szpontos-kernel`) i `initramfs` (`initramfs.tar`) dla każdego profilu. Klucze obu sekcji to `cli` i `interruption` dla `--m3` lub `desktop` dla pełnego ISO (także przy `--cli-from-desktop`). Każdy plik ma pola `path` i `sha256` (początkowa suma lub `null` przed jej obliczeniem).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Qualify live ISO installation, cold boots and destructive failure boundaries."""
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from functools import partial
 import hashlib
@@ -1582,12 +1582,13 @@ def m3_digest(path):
         raise OSError(f"cannot fingerprint {path}: {exc}") from exc
 
 
-def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False):
+def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False, gui=False):
     run_start = time.monotonic()
     build = iso.parent
     media = {"desktop": iso} if test_iso is None else {"cli": iso, "interruption": test_iso}
     paths = {profile: m3_inputs(medium) for profile, medium in media.items()}
-    report_path = build / ("m3-report-cli-from-desktop.json" if cli_profile else "m3-report.json")
+    suffix = "-gui" if gui else "-cli-from-desktop" if cli_profile else ""
+    report_path = build / f"m3-report{suffix}.json"
     try:
         build.mkdir(parents=True, exist_ok=True)
         check_m3_report(report_path, (path for files in paths.values() for path in files.values()))
@@ -1610,7 +1611,9 @@ def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False):
                 baseline.append((path, digest))
                 report.record_digest(profile, kind, digest)
 
-    if test_iso is None:
+    if gui:
+        m3_gui_stages(iso, firmware, report.stage)
+    elif test_iso is None:
         stage = "desktop-uefi" if editor else "desktop-boot"
         if cli_profile:
             stage = "cli-from-desktop"
@@ -1628,6 +1631,33 @@ def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False):
         for path, digest in baseline:
             require(m3_digest(path) == digest, f"SHA-256 changed: {path}")
     report.finish()
+
+
+def m3_gui_stages(iso, firmware, stage):
+    build = iso.parent
+    for profile, device, mismatch in (("cli", "/dev/sda", "/dev/sdb"),
+                                      ("desktop", "/dev/sdb", "/dev/sda")):
+        name = f"gui-{profile}"
+        with ExitStack() as workspace:
+            with stage(f"{name}-install"):
+                tmp = tempfile.TemporaryDirectory(prefix=f"installer-{name}-", dir=build)
+                folder = Path(workspace.enter_context(tmp))
+                image = folder / "installed.img"
+                guid, neighbor = gui_install(iso, image, folder, profile, device, mismatch)
+            with stage(f"{name}-verify-all"):
+                # With the neighbor detached, even the desktop target is /dev/sda.
+                try:
+                    verify_all_from_iso(iso, image, name, full_iso=True, profile=profile)
+                except Exception as exc:
+                    log = build / f"partitions-installer-verify-all-{name}.log"
+                    raise RuntimeError(f"GUI {profile} verification failed: {exc}; see {log}") from exc
+            with stage(f"{name}-boot"):
+                if profile == "cli":
+                    boot_installed_cli(build, image, guid, *firmware, name="installer-gui-cli")
+                else:
+                    boot_installed_desktop(build, image, guid, *firmware, spare=neighbor)
+                # Report cleanup errors before declaring this profile complete.
+                workspace.close()
 
 
 def m3_cli_stages(iso, test_iso, firmware, stage):
@@ -1716,13 +1746,13 @@ def main():
     scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
     scenario.add_argument("--power-loss", action="store_true", help="kill installed guest after sync and reboot its disk")
     args = parser.parse_args()
-    if args.m3 or args.desktop or args.desktop_boot or args.cli_from_desktop:
+    if args.m3 or args.desktop or args.desktop_boot or args.cli_from_desktop or args.gui:
         try:
             iso = args.iso.resolve()
             test_iso = args.m3.resolve() if args.m3 else None
         except (OSError, RuntimeError) as exc:
             raise SystemExit(f"BLOCKED M3 preflight: cannot resolve ISO identity: {exc}") from exc
-        return qualify_m3(iso, test_iso, editor=args.desktop, cli_profile=args.cli_from_desktop)
+        return qualify_m3(iso, test_iso, editor=args.desktop, cli_profile=args.cli_from_desktop, gui=args.gui)
     iso = args.iso.resolve(strict=True)
     try:
         iso_only = args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
@@ -1736,24 +1766,6 @@ def main():
         if args.incomplete_inventory_install:
             return incomplete_inventory_install(iso, folder)
         image = folder / "installed.img"
-        if args.gui:
-            for profile, device, mismatch in (("cli", "/dev/sda", "/dev/sdb"),
-                                              ("desktop", "/dev/sdb", "/dev/sda")):
-                with tempfile.TemporaryDirectory(prefix=profile + "-", dir=folder) as tmp_profile:
-                    target = Path(tmp_profile)
-                    installed = target / "installed.img"
-                    guid, neighbor = gui_install(iso, installed, target, profile, device, mismatch)
-                    # With the neighbor detached, even the desktop target is /dev/sda.
-                    try:
-                        verify_all_from_iso(iso, installed, f"gui-{profile}", full_iso=True, profile=profile)
-                    except Exception as exc:
-                        log = iso.parent / f"partitions-installer-verify-all-gui-{profile}.log"
-                        raise RuntimeError(f"GUI {profile} verification failed: {exc}; see {log}") from exc
-                    if profile == "cli":
-                        boot_installed_cli(iso.parent, installed, guid, *firmware, name="installer-gui-cli")
-                    else:
-                        boot_installed_desktop(iso.parent, installed, guid, *firmware, spare=neighbor)
-            return
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:

@@ -414,6 +414,10 @@ class M3Desktop(unittest.TestCase):
         return json.loads((self.build / name).read_text())
 
     def test_gui_verification_before_boot(self):
+        fingerprint = installer.fingerprint
+        stages = [f'gui-{profile}-{action}' for profile in ('cli', 'desktop')
+                  for action in ('install', 'verify-all', 'boot')]
+        (self.build / 'partitions-installer-stale.log').write_text('old')
         for failure in (None, 'cli', 'desktop'):
             with self.subTest(failure=failure), patch.object(installer.tarfile, 'open'), \
                     patch.multiple(installer, manifest_count=DEFAULT, blank=DEFAULT, adjacent_disk=DEFAULT,
@@ -427,25 +431,50 @@ class M3Desktop(unittest.TestCase):
                     steps.attach_mock(mocks[name], name)
                 mocks['inspect'].return_value = [None, {'partuuid': 'guid'}]
                 mocks['adjacent_disk'].side_effect = lambda folder: folder / 'neighbor.img'
+                mocks['fingerprint'].side_effect = lambda path: fingerprint(path) if path in self.files.values() else b'disk'
+                artifacts = {}
+
+                def record(stage, filename):
+                    path = self.build / filename
+                    path.write_text(f'{stage}: {failure}')
+                    artifacts[stage] = [str(path)]
 
                 def session(guest, profile, phase, count, device, mismatch):
                     if phase == 'install':
+                        record(f'gui-{profile}-install', f'partitions-installer-gui-{profile}-install.log')
                         disks = mocks['InstallerGuiGuest'].call_args.args[2]
                         steps.install(profile, device, disks)
 
                 def verify(iso, image, variant, *, full_iso, profile):
+                    record(f'{variant}-verify-all', f'partitions-installer-verify-all-{variant}.log')
                     if profile == failure:
                         raise RuntimeError('Ext2 mismatch')
 
                 mocks['gui_session'].side_effect = session
                 mocks['verify_all_from_iso'].side_effect = verify
+                mocks['boot_installed_cli'].side_effect = lambda *a, **kw: record(
+                    'gui-cli-boot', 'uefi-4cpu-installer-gui-cli-reboot.json')
                 if failure:
-                    with self.assertRaisesRegex(RuntimeError, f'GUI {failure} verification failed: Ext2 mismatch') as err:
+                    failed = f'gui-{failure}-verify-all'
+                    with self.assertRaisesRegex(SystemExit, f'^FAIL M3 {failed}: GUI {failure} verification failed: Ext2 mismatch') as err:
                         self.qualify('--gui')
                     log = self.build / f'partitions-installer-verify-all-gui-{failure}.log'
-                    self.assertIn(str(log), str(err.exception))
+                    self.assertIn(f'Logs:\n{log}\nPassed:', str(err.exception))
+                    executed = stages[:stages.index(failed) + 1]
                 else:
                     self.qualify('--gui')
+                    failed = None
+                    executed = stages + ['input-integrity']
+
+                report = self.snapshot('m3-report-gui.json')
+                self.assertEqual((report['status'], report['current_stage']), ('FAIL' if failure else 'PASS', failed))
+                self.assertEqual([(s['name'], s['status'], s['artifacts']) for s in report['stages']],
+                                 [(s, 'FAIL' if s == failed else 'PASS', artifacts.get(s, [])) for s in executed])
+                inputs = [c.args[0] for c in mocks['fingerprint'].call_args_list if c.args[0] in self.files.values()]
+                self.assertEqual(inputs, list(self.files.values()) * (1 if failure else 2))
+                folders = [c.args[0].parent for c in mocks['blank'].call_args_list]
+                self.assertEqual(len(set(folders)), 1 if failure == 'cli' else 2)
+                self.assertFalse(any(folder.exists() for folder in folders))
 
                 expected = []
                 for index, profile in enumerate(('cli', 'desktop')):
@@ -470,6 +499,20 @@ class M3Desktop(unittest.TestCase):
                         expected.append(call.boot_installed_desktop(self.build, image, 'guid', 'code', 'vars',
                                                                     spare=disks[1]))
                 self.assertEqual(steps.mock_calls, expected)
+
+    def test_gui_shared_integrity(self):
+        digest = hashlib.sha256(self.iso.read_bytes()).hexdigest()
+        with patch.multiple(installer, gui_install=DEFAULT, verify_all_from_iso=DEFAULT,
+                            boot_installed_cli=DEFAULT, boot_installed_desktop=DEFAULT) as mocks:
+            mocks['gui_install'].return_value = ('guid', 'neighbor')
+            mocks['boot_installed_cli'].side_effect = lambda *a, **kw: self.iso.write_bytes(b'changed')
+            with self.assertRaisesRegex(SystemExit, '^FAIL M3 input-integrity: SHA-256 changed'):
+                self.qualify('--gui')
+            mocks['boot_installed_desktop'].assert_called_once()
+            self.assertEqual(mocks['gui_install'].call_count, 2)
+        report = self.snapshot('m3-report-gui.json')
+        self.assertEqual(report['isos']['desktop']['sha256'], digest)
+        self.assertEqual(report['current_stage'], 'input-integrity')
 
     @patch.object(installer, 'desktop_iso_wizard', return_value='guid')
     @patch.object(installer, 'check_cli_payload')
