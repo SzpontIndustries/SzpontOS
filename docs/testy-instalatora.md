@@ -1172,7 +1172,7 @@ Pierwotny wyjątek scenariusza pozostaje przyczyną awarii. Konsola i pola `erro
 - Dwie partycje podstawowe (`0x83`): status `mbr`, `--preflight` zwraca 0 i potwierdza gotowość.
 - Drugi wpis rozszerzony (`0x0f`): status `incomplete`. `--preflight` oraz `--deploy` i `--install` z `--confirm-erase /dev/sdX` zwracają 1 z przyczyną `incomplete partition scan` przed zapisem GPT, formatowaniem, kopiowaniem i zatwierdzeniem instalacji.
 
-Po każdej komendzie test sprawdza brak montowań Ext2 i katalogu `/install`. Po wyłączeniu gościa porównuje SHA-256 obu pełnych obrazów ze stanem sprzed rozruchu. Logi i parametry QEMU: `build/cli/partitions-installer-inventory-install-{primary,extended}.{log,json}`.
+Po udanym `--preflight` i po każdej odmowie test sprawdza brak montowań Ext2 i katalogu `/install`, a następnie porównuje rozmiar i SHA-256 obu pełnych obrazów ze stanem sprzed rozruchu. Zmiana zatrzymuje test przed kolejnym poleceniem instalatora. Komunikat wskazuje polecenie, urządzenie (`/dev/sda` lub `/dev/sdb`) i rodzaj zmiany (rozmiar lub SHA-256). Po zamknięciu QEMU host ponownie sprawdza oba obrazy. Logi i parametry QEMU: `build/cli/partitions-installer-inventory-install-{primary,extended}.{log,json}`.
 
 ## Macierz inspekcji z ISO
 

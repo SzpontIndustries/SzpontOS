@@ -1606,6 +1606,73 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                     self.run_preflight(shutdown_damage=(index, action))
 
 
+class InventoryInstall(unittest.TestCase):
+    refusals = (installer.PREFLIGHT, installer.DEPLOY, installer.INSTALL)
+
+    def exercise(self, case, damage=None, index=0, resize=False):
+        table = case[2]
+        refused = table == 'incomplete'
+        self.commands = []
+
+        def change_image():
+            with session.call_args.args[2][index].open('r+b') as disk:
+                if resize:
+                    disk.truncate(1)
+                else:
+                    disk.write(b'X')
+
+        def command(cmd, **kwargs):
+            if cmd == 'cat /sys/class/block/sdb/partition_table':
+                return table
+            if cmd == 'mount':
+                return ''
+            if cmd == 'ls /':
+                if self.commands[-1] == damage:
+                    change_image()  # Include writes up to the end of cleanup.
+                return ''
+            self.commands.append(cmd)
+            self.assertEqual(kwargs['status'], int(refused))
+            if not refused:
+                return 'Preflight: /dev/sda\nInstallation ready. No disk changes made.'
+            result = 'no disk changes made' if cmd == installer.PREFLIGHT else installer.ABORTED
+            return f'cannot establish partition identity: incomplete partition scan: /dev/sdb\n{result}'
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()), \
+                patch.object(installer, 'MBR_CASES', (case,)), patch.object(installer, 'Guest') as session, \
+                patch.object(installer, 'blank', side_effect=lambda path: path.write_bytes(b'disk')):
+            self.guest = session.return_value.__enter__.return_value
+            self.guest.command.side_effect = command
+            if damage == 'shutdown':
+                session.return_value.__exit__.side_effect = lambda *args: change_image()
+            installer.incomplete_inventory_install(Path('cli.iso'), Path(tmp))
+
+    def test_clean_sessions(self):
+        for case in installer.MBR_CASES:
+            with self.subTest(case=case[0]):
+                self.exercise(case)
+                expected = self.refusals if case[0] == 'extended' else (installer.PREFLIGHT,)
+                self.assertEqual(self.commands, list(expected))
+                self.guest.poweroff.assert_called_once_with()
+
+    def test_stop_at_first_change(self):
+        for case in installer.MBR_CASES:
+            commands = self.refusals if case[0] == 'extended' else (installer.PREFLIGHT,)
+            for stage, index, resize in product((*commands, 'shutdown'), (0, 1), (False, True)):
+                device = ('/dev/sda', '/dev/sdb')[index]
+                reason = 'size' if resize else 'SHA-256'
+                with self.subTest(case=case[0], stage=stage, device=device, reason=reason):
+                    with self.assertRaises(RuntimeError) as failure:
+                        self.exercise(case, stage, index, resize)
+                    if stage == 'shutdown':
+                        self.guest.poweroff.assert_called_once_with()
+                        label = f'CLI ISO {case[0]} after shutdown'
+                    else:
+                        self.guest.poweroff.assert_not_called()
+                        self.assertEqual(self.commands, list(commands[:commands.index(stage) + 1]))
+                        label = stage
+                    self.assertEqual(str(failure.exception), f'{label}: {device} {reason} changed')
+
+
 class InterruptedReinstall(unittest.TestCase):
     refusals = (installer.PREFLIGHT, installer.INSTALL, installer.DEPLOY)
     diagnostics = (installer.INSPECT, installer.VERIFY)

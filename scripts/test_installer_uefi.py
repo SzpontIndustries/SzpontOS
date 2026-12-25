@@ -2222,7 +2222,8 @@ def incomplete_inventory_install(iso, folder):
         blank(target)
         spare_mbr(spare, kind)
         disks = [target, spare]
-        before = {disk: fingerprint(disk) for disk in disks}
+        before = (("/dev/sda", target, target.stat().st_size, fingerprint(target)),
+                  ("/dev/sdb", spare, spare.stat().st_size, fingerprint(spare)))
         with Guest(iso, f"installer-inventory-install-{case}", disks, 512) as guest:
             table = guest.command("cat /sys/class/block/sdb/partition_table")
             require(expected in table.splitlines(), f"expected {expected} on sdb: {table}")
@@ -2238,9 +2239,9 @@ def incomplete_inventory_install(iso, folder):
                     check_stages(output, ("Preflight: /dev/sda", "Installation ready. No disk changes made."))
                 require(not any(stage in output for stage in STAGES[1:]), output)
                 check_iso_cleanup(guest, command)
+                check_preflight_disks(command, before)
             guest.poweroff()
-        for disk, digest in before.items():
-            require(fingerprint(disk) == digest, f"CLI ISO modified {disk.name}")
+        check_preflight_disks(f"CLI ISO {case} after shutdown", before)
         print(f"PASS CLI ISO block inventory: {case}", flush=True)
 
 
