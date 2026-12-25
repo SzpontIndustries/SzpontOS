@@ -533,6 +533,20 @@ def retry_fsync(guest, gap):
     return ino
 
 
+def check_persistent_bytes(phase, path, expected, actual):
+    if actual == expected:
+        return
+    for offset, (want, got) in enumerate(zip(expected, actual)):
+        if want != got:
+            reason = "content changed"
+            break
+    else:
+        offset = min(len(expected), len(actual))
+        reason = "truncated" if len(actual) < len(expected) else "extra data"
+    raise RuntimeError(f"{phase} boot: persistent bytes: {path}: {reason}: "
+                       f"expected={len(expected)} actual={len(actual)} first differing byte offset={offset}")
+
+
 def boot_check(build, image, folder, parts, code, template, *, check_document=None):
     separate_home = len(parts) == 3
     variables = folder / "OVMF_VARS.fd"
@@ -651,7 +665,8 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
                 binary = folder / f"persistent-uname-{phase}"
                 run("debugfs", "-R", f'dump /usr/bin/persistent-uname "{binary}"', extracted,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                require(binary.read_bytes() == (build / "rootfs/bin/uname").read_bytes(), "installed program bytes")
+                check_persistent_bytes(phase, "/usr/bin/persistent-uname",
+                                       (build / "rootfs/bin/uname").read_bytes(), binary.read_bytes())
                 paths.extend([("/etc/persist.txt", b"persistent-etc\n"), ("/usr/persist.txt", b"persistent-usr\n")])
             if not separate_home or part["number"] == 3:
                 home = "/szpont/persist.txt" if separate_home else "/home/szpont/persist.txt"
@@ -659,5 +674,6 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
                 paths.append((home, home_data))
             for path, content in paths:
                 data = run("debugfs", "-R", f"cat {path}", extracted, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
-                require(data == content, f"{phase} boot: persistent bytes: {path}")
+                guest_path = f"/home{path}" if part["number"] == 3 else path
+                check_persistent_bytes(phase, guest_path, content, data)
         print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)

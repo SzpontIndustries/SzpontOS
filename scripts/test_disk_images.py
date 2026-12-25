@@ -111,6 +111,32 @@ class DiskImageTests(unittest.TestCase):
         self.assertEqual(self.copy.read_bytes(), prefix + replacement + suffix)
 
 
+class PersistentBytesTests(unittest.TestCase):
+    def assert_mismatch(self, expected, actual, reason, offset):
+        with self.assertRaises(RuntimeError) as error:
+            disk_test.check_persistent_bytes("second", "/home/szpont/document.txt", expected, actual)
+        self.assertEqual(str(error.exception),
+                         f"second boot: persistent bytes: /home/szpont/document.txt: {reason}: "
+                         f"expected={len(expected)} actual={len(actual)} first differing byte offset={offset}")
+
+    def test_empty_file(self):
+        disk_test.check_persistent_bytes("first", "/etc/empty", b"", b"")
+        self.assert_mismatch(b"document", b"", "truncated", 0)
+        self.assert_mismatch(b"", b"unexpected", "extra data", 0)
+
+    def test_truncated_file(self):
+        self.assert_mismatch(b"abc\x00def", b"abc\x00", "truncated", 4)
+
+    def test_extended_file(self):
+        self.assert_mismatch(b"abc", b"abc\x00def", "extra data", 3)
+
+    def test_same_size_corruption(self):
+        self.assert_mismatch("żółć".encode(), "żółę".encode(), "content changed", 7)
+
+    def test_changed_byte_precedes_eof(self):
+        self.assert_mismatch(b"abcdef", b"aXX", "content changed", 1)
+
+
 class BootIntegrityTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -124,6 +150,7 @@ class BootIntegrityTests(unittest.TestCase):
         self.commands = Mock()
         self.checked = Mock()
         self.document = Mock()
+        self.program = b"uname"
         self.third_data = b"persistent-home-updated\n"
         self.third_result = "HOMECHECK_PASS uid=1000 gid=1000"
         self.profile = "/home/szpont/.config/szpontos/appearance.conf"
@@ -173,7 +200,7 @@ class BootIntegrityTests(unittest.TestCase):
                     expected = self.third_appearance
                 return Mock(stdout=expected)
             if command.startswith("dump "):
-                Path(command.split('"')[1]).write_bytes(b"uname")
+                Path(command.split('"')[1]).write_bytes(self.program)
                 return
             home = {"after-second-2.img": b"persistent-home-updated\n",
                     "after-third-2.img": self.third_data}.get(extracted.name, b"persistent-home\n")
@@ -300,6 +327,14 @@ class BootIntegrityTests(unittest.TestCase):
             getattr(self.commands, "installer-third").assert_any_call(cmd)
         self.assertEqual([disk.name for call in baseline.call_args_list for disk, *_ in call.args[0]],
                          ["disk.img", "spare.img"])
+
+    def test_first_boot_rejects_corrupt_program(self):
+        self.program = b"\xffname"
+        with self.assertRaises(RuntimeError) as error:
+            self.boot()
+        self.assertEqual(str(error.exception),
+                         "first boot: persistent bytes: /usr/bin/persistent-uname: content changed: "
+                         "expected=5 actual=5 first differing byte offset=0")
 
     def test_second_boot_rejects_missing_appearance(self):
         self.second_metadata = None

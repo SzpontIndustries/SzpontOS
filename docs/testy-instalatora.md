@@ -938,6 +938,12 @@ Błąd po dowolnej sesji blokuje kolejne starty. Diagnostyka wskazuje fazę, urz
 - Przy każdym starcie PID 1 musi użyć drugiej partycji z tym samym PARTUUID, `/` ma być na Ext2 `rw`, a `/home` pozostaje na `/`. Próba przygotowania zamontowanego dysku musi zakończyć się odmową.
 - Po każdym `poweroff` host wykonuje `e2fsck -fn` i przez `debugfs` sprawdza dane systemowe, oczekiwaną wersję pliku użytkownika, całą treść `/home/szpont/rename-check/document.txt` (8193 bajty `X`) oraz `retry.txt` (`fsync-recovered\n`, ten sam inode, tryb `0600`, UID i GID 0).
 
+Komunikat `second boot: persistent bytes: /etc/persist.txt: truncated: expected=15 actual=12 first differing byte offset=12`
+oznacza, że po drugim rozruchu brakuje trzech końcowych bajtów. `offset` liczy bajty od zera
+w pliku, nie w obrazie dysku. Przy zgodnym początku wskazuje pierwszy brakujący (`truncated`)
+lub nadmiarowy bajt (`extra data`). `content changed` wskazuje pierwszą zmianę przed końcem
+krótszego pliku, nawet gdy rozmiary też się różnią. Raport nie zawiera treści pliku.
+
 Przed testami trwałości etap `inspect-committed` (także w `make check-installer-uefi`) uruchamia ponownie ISO z zatwierdzoną instalacją. Inspekcja ma potwierdzić zgodność `fstab` i znacznika z PARTUUID oraz zaznaczyć, że nie zweryfikowano możliwości rozruchu. Log i parametry QEMU: `build/cli/partitions-installer-inspect-committed.{log,json}`.
 
 ## Zapis atomowy po zapełnieniu Ext2
