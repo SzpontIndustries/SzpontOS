@@ -1606,6 +1606,73 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                     self.run_preflight(shutdown_damage=(index, action))
 
 
+class InterruptedReinstall(unittest.TestCase):
+    refusals = (installer.PREFLIGHT, installer.INSTALL, installer.DEPLOY)
+    diagnostics = (installer.INSPECT, installer.VERIFY)
+
+    def setUp(self):
+        self.image = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'interrupted.img'
+        self.enterContext(redirect_stdout(StringIO()))
+        self.guest = self.enterContext(patch.object(installer, 'Guest')).return_value.__enter__.return_value
+
+    def inspect(self, damage=None, changed=b'Xisk'):
+        self.image.write_bytes(b'disk')
+        self.commands = []
+
+        def command(cmd, **kwargs):
+            if cmd not in ('mount', 'ls /'):
+                if damage in self.refusals and damage in self.commands:
+                    self.image.write_bytes(b'disk')  # A later installer call could hide the write.
+                elif cmd == damage:
+                    self.image.write_bytes(changed)
+            self.commands.append(cmd)
+            if cmd in ('mount', 'ls /'):
+                return ''
+            if cmd == installer.INSPECT:
+                return '/dev/sda: ' + installer.INSPECTION_MESSAGES['interrupted']
+            if cmd == installer.VERIFY:
+                return (f'/dev/sda: {installer.UNCOMMITTED}\nFile comparison profile: cli\n'
+                        'Checking the current ISO manifest and live files...\n'
+                        'Verifying 4 bytes on /dev/sda2...\nVerified: 1/1 entries\n'
+                        + installer.FILE_RESULTS['match'])
+            self.assertIn(cmd, self.refusals)
+            self.assertEqual(kwargs, dict(status=1, timeout=40))
+            if cmd == installer.PREFLIGHT:
+                return (f'szpontinstall: Preflight refused for /dev/sda: {installer.EXISTING_NODES}; '
+                        'no disk changes made')
+            return f'szpontinstall: /dev/sda: {installer.EXISTING_NODES}\nszpontinstall: {installer.ABORTED}'
+
+        self.guest.command.side_effect = command
+        installer.inspect_from_iso(None, self.image, state='interrupted')
+
+    def test_each_refusal_stops_before_cleanup_or_restoration(self):
+        for cmd, (changed, reason) in product(self.refusals, ((b'Xisk', 'SHA-256'), (b'dis', 'size'))):
+            with self.subTest(command=cmd, reason=reason):
+                with self.assertRaises(RuntimeError) as failure:
+                    self.inspect(cmd, changed)
+                self.assertEqual(str(failure.exception), f'{cmd}: /dev/sda {reason} changed')
+                self.assertEqual(self.commands[-1], cmd)
+                self.assertEqual(self.image.read_bytes(), changed)
+
+    def test_diagnostic_write_stops_before_preflight(self):
+        for cmd in self.diagnostics:
+            with self.subTest(command=cmd):
+                with self.assertRaisesRegex(RuntimeError, 'initial ISO diagnostics.* /dev/sda SHA-256 changed'):
+                    self.inspect(cmd)
+                self.assertNotIn(installer.PREFLIGHT, self.commands)
+
+    def test_two_rounds_with_cleanup_and_shutdown(self):
+        self.inspect()
+        expected = self.diagnostics + self.refusals + self.diagnostics
+        self.assertEqual(self.commands, [step for cmd in expected for step in (cmd, 'mount', 'ls /')])
+        self.guest.poweroff.assert_called_once_with()
+
+    def test_shutdown_write_is_detected(self):
+        self.guest.poweroff.side_effect = lambda: self.image.write_bytes(b'Xisk')
+        with self.assertRaisesRegex(RuntimeError, 'ISO session changed the interrupted disk'):
+            self.inspect()
+
+
 class InstalledCLI(unittest.TestCase):
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))

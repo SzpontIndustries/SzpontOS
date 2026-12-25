@@ -1271,7 +1271,9 @@ W tej samej sesji ISO, przed odmowami i po nich, test wykonuje `szpontinstall --
 Required files match the current ISO manifest.
 ```
 
-Komunikat o błędzie zawartości, pominięciu porównania lub zatwierdzeniu instalacji oznacza błąd testu. Po każdym `--verify` test sprawdza brak montowań Ext2 i katalogu `/install`. Jedno porównanie SHA-256 całego dysku obejmuje obie inspekcje, weryfikacje i odmowy. Scenariusz można odtworzyć przez `make check-installer-interruption` lub w ramach `make check-installer-m3`.
+Komunikat o błędzie zawartości, pominięciu porównania lub zatwierdzeniu instalacji oznacza błąd testu. Po każdym `--verify` test sprawdza brak montowań Ext2 i katalogu `/install`.
+
+Po pierwszej parze `--inspect` i `--verify` oraz bezpośrednio po każdej z trzech odmów host porównuje rozmiar i SHA-256 całego obrazu `/dev/sda` z wartościami sprzed uruchomienia ISO. Rozbieżność przerywa test przed kolejnym poleceniem gościa, nawet przed kontrolą montowań. Błąd wskazuje pierwszą rundę diagnostyki lub konkretne polecenie, urządzenie i rodzaj zmiany. Po drugiej rundzie diagnostyki i wyłączeniu gościa host ponownie sprawdza SHA-256 całego obrazu. Scenariusz można odtworzyć przez `make check-installer-interruption` lub w ramach `make check-installer-m3`.
 
 Przed rozruchem `before-commit` test ponownie uruchamia to samo ISO z oboma dyskami, bez kolejnej instalacji. `szpontinstall --verify-all --disk /dev/sda` musi zwrócić kod 1, `ESP: match` i `Ext2: mismatch`. Mimo pełnego porównania (`Verified: N/N entries`) i zgodności plików z manifestem brakuje znacznika. Test wymaga obu powyższych komunikatów i zalecenia wykonania kopii danych oraz sprawdzenia niezatwierdzonej instalacji Ext2 z oryginalnego ISO.
 

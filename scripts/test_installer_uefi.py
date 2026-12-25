@@ -1613,7 +1613,7 @@ def check_iso_cleanup(guest, command, *, occupied=False, expected_mount=None):
         require("install" not in guest.command("ls /").split(), f"{command}: left /install behind")
 
 
-def check_reinstall_refusals(guest):
+def check_reinstall_refusals(guest, disks):
     for command in (PREFLIGHT, INSTALL, DEPLOY):
         output = guest.command(command, status=1, timeout=40)
         expected = ([f"szpontinstall: Preflight refused for /dev/sda: {EXISTING_NODES}; no disk changes made"]
@@ -1622,6 +1622,7 @@ def check_reinstall_refusals(guest):
         diagnostics = [line for line in output.splitlines() if line.startswith("szpontinstall:")]
         require(diagnostics == expected, f"{command}: unexpected refusal\n{output}")
         require(not any(stage in output for stage in STAGES), f"{command}: started installation work\n{output}")
+        check_preflight_disks(command, disks)
         check_iso_cleanup(guest, command)
         print(f"PASS interrupted disk refusal: {command}", flush=True)
 
@@ -1718,6 +1719,8 @@ def check_root_output(output, diagnosis, comparison, additional=None, *, profile
 
 def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additional=None):
     before = fingerprint(image)
+    if state == "interrupted":
+        disks = (("/dev/sda", image, image.stat().st_size, before),)
     if comparison is None and state in RESCUE_INSPECTIONS.values():
         comparison = "match" if state == "invalid-commit" else "unchecked"
     with Guest(iso, f"installer-inspect-{variant or state}", [image], 512) as guest:
@@ -1727,7 +1730,8 @@ def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additi
             if state == "interrupted":
                 check_verification(guest, status=1, diagnosis=UNCOMMITTED, comparison="match")
                 if attempt == 0:
-                    check_reinstall_refusals(guest)
+                    check_preflight_disks("initial ISO diagnostics (--inspect, --verify)", disks)
+                    check_reinstall_refusals(guest, disks)
             elif comparison is not None:
                 status = 0 if state == "committed" and comparison == "match" else 1
                 check_verification(guest, status=status, diagnosis=INSPECTION_MESSAGES[state],
