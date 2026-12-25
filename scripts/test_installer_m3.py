@@ -18,6 +18,8 @@ import unittest
 from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
 import disk_test
+from persistent_test_artifacts import qualification_artifacts
+from run_installer_qemu import locked_directory
 import test_installer_uefi as installer
 import test_partitions
 import test_persistent_cli as persistent
@@ -36,6 +38,78 @@ def make_firmware(folder):
     for path in pair:
         path.write_bytes(path.name.encode())
     return uefi_tools.firmware_pair(*pair)
+
+
+class PersistentArtifacts(unittest.TestCase):
+    images = ('system.raw', 'OVMF_VARS.fd')
+    evidence = ('live.log', 'first.json', 'verified.ppm', 'installer.serial.log', 'other.raw')
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.iso = Path(temp.name) / 'live.iso'
+        self.iso.touch()
+        self.machine = self.iso.parent / 'installer'
+        self.machine.mkdir()
+        self.populate(self.machine)
+
+    def populate(self, directory):
+        for name in self.images + self.evidence:
+            (directory / name).write_text(name)
+
+    def check_released(self, directory, *, retained=True):
+        with locked_directory(directory, create=False):
+            expected = self.evidence + (self.images if retained else ())
+            self.assertCountEqual(os.listdir(directory), expected)
+            for name in expected:
+                self.assertEqual((directory / name).read_text(), name)
+        for name in self.images:
+            self.assertEqual((self.machine / name).read_text(), name)
+
+    def test_success_and_keep_images(self):
+        directories = set()
+        for desktop, keep in product((False, True), repeat=2):
+            with self.subTest(desktop=desktop, keep=keep), redirect_stdout(StringIO()) as output:
+                with qualification_artifacts(self.iso, desktop=desktop, keep_images=keep) as directory:
+                    self.assertEqual(directory.parent, self.iso.parent)
+                    self.assertNotIn(directory, directories)
+                    directories.add(directory)
+                    self.assertIn(str(directory), output.getvalue())
+                    self.populate(directory)
+                    with self.assertRaisesRegex(SystemExit, 'already in use'):
+                        with locked_directory(directory, create=False):
+                            self.fail('qualification directory was not locked')
+                self.check_released(directory, retained=keep)
+
+    def test_failure_and_interruption(self):
+        for error in (RuntimeError, KeyboardInterrupt, SystemExit):
+            with self.subTest(error=error), redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+                with self.assertRaisesRegex(error, 'guest stopped'):
+                    with qualification_artifacts(self.iso) as directory:
+                        self.populate(directory)
+                        raise error('guest stopped')
+                self.assertIn(str(directory), err.getvalue())
+                self.check_released(directory)
+
+    def test_linked_image_prevents_removal_of_either_image(self):
+        for link in (os.symlink, os.link):
+            with self.subTest(link=link), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                with self.assertRaisesRegex(RuntimeError, 'OVMF_VARS.fd'):
+                    with qualification_artifacts(self.iso) as directory:
+                        self.populate(directory)
+                        variables = directory / 'OVMF_VARS.fd'
+                        variables.unlink()
+                        link(self.machine / variables.name, variables)
+                self.check_released(directory)
+
+    def test_replaced_directory_does_not_redirect_cleanup(self):
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'directory changed'):
+                with qualification_artifacts(self.iso) as directory:
+                    self.populate(directory)
+                    original = directory.rename(self.iso.parent / 'original')
+                    directory.symlink_to(self.machine)
+            self.check_released(original)
 
 
 class CliDocument(unittest.TestCase):

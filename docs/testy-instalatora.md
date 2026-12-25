@@ -1075,8 +1075,27 @@ nowy katalog `build/cli/persistent-cli-*/` na cały przebieg i nie używa `INSTA
 Wszystkie sesje używają tego samego `system.raw` i prywatnego `OVMF_VARS.fd`
 bez ponownego kopiowania szablonu. Każdy start z dysku sprawdza PARTUUID,
 root `/dev/sda2` zamontowany jako Ext2 do zapisu i działanie powłoki (`uname -s`).
-W katalogu testu pozostają obrazy, logi COM1 oraz osobne pliki `.json` (polecenie QEMU)
-i `.log` (konsola) dla każdej uruchomionej fazy, również po błędzie.
+W katalogu testu pozostają logi COM1 oraz osobne pliki `.json` (polecenie QEMU)
+i `.log` (konsola) dla każdej uruchomionej fazy.
+
+## Artefakty kwalifikacji CLI i Desktop
+
+`make check-persistent-cli` i `make check-persistent-desktop` wypisują przed
+pierwszym rozruchem ścieżkę nowego katalogu obok ISO (`build/cli/persistent-cli-*/`
+lub `build/persistent-desktop-*/`). Blokada obejmuje wszystkie sesje QEMU
+i sprzątanie. Dopiero gdy cały scenariusz zakończy się sukcesem i ostatni gość
+zostanie zamknięty, test usuwa `system.raw` i `OVMF_VARS.fd`. Zachowuje logi,
+zrzuty ekranu i wszystkie pozostałe pliki. Sprzątanie nie podąża za dowiązaniami
+symbolicznymi ani nie obejmuje maszyn `INSTALLER_DIR` i `DESKTOP_INSTALLER_DIR`.
+
+Po błędzie lub przerwaniu test ponownie wypisuje ścieżkę na stderr i zachowuje
+wszystkie utworzone artefakty. Aby zbadać obrazy również po udanym teście,
+uruchom odpowiedni skrypt z gotowym ISO:
+
+```sh
+python3 scripts/test_persistent_cli.py --keep-images build/cli/szpontos.iso
+python3 scripts/test_persistent_desktop.py --keep-images build/szpontos.iso
+```
 
 ## Samodzielny test trzech zimnych rozruchów CLI
 

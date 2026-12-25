@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Exercise the CLI launcher through installation, disk boot, live return and reboot."""
-import argparse
-from pathlib import Path
 import shutil
-import tempfile
 
 from disk_test import Guest
 from image_integrity import fingerprint
-from run_installer_qemu import locked_directory, qemu_command
+from persistent_test_artifacts import parse_args, qualification_artifacts
+from run_installer_qemu import qemu_command
 from test_installer_uefi import (INSPECT, INSPECTION_MESSAGES, check_cli_boot, check_diagnosis,
                                  check_iso_cleanup, check_preflight_disks, check_reinstall_refusals,
                                  check_wizard_progress, checked_iso_command, cli_markers,
@@ -65,13 +63,9 @@ def run(qemu, directory, iso):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('iso', type=Path)
-    iso = parser.parse_args().iso.resolve(strict=True)
+    args = parse_args(__doc__)
     qemu = shutil.which('qemu-system-x86_64')
     if not qemu:
-        parser.error('qemu-system-x86_64 not found')
-    directory = Path(tempfile.mkdtemp(prefix='persistent-cli-', dir=iso.parent))
-    print(f'CLI artifacts: {directory}', flush=True)
-    with locked_directory(directory, create=True):
-        run(qemu, directory, iso)
+        raise SystemExit('qemu-system-x86_64 not found')
+    with qualification_artifacts(args.iso, keep_images=args.keep_images) as directory:
+        run(qemu, directory, args.iso)

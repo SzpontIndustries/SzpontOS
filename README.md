@@ -199,6 +199,13 @@ porównuje rozmiar i SHA-256 `system.raw`. Ostatni start sprawdza PARTUUID
 root Ext2 i treść plików w `/home/szpont` oraz `/etc`.
 [Przebieg i logi](docs/testy-instalatora.md#test-produkcyjnego-launchera-cli).
 
+Oba testy `check-persistent-*` wypisują ścieżkę do własnego katalogu obok ISO
+i blokują go na cały przebieg. Po udanym zamknięciu ostatniego gościa usuwają
+tylko `system.raw` i `OVMF_VARS.fd`. Logi, zrzuty ekranu i pozostałe dowody
+zostają. Po błędzie lub przerwaniu test zachowuje również obrazy i ponownie
+podaje ścieżkę. Aby zachować obrazy także po sukcesie, uruchom skrypt
+z [opcją `--keep-images`](docs/testy-instalatora.md#artefakty-kwalifikacji-cli-i-desktop).
+
 **Gdy rozruch bez ISO się nie powiedzie:** jeśli brakuje katalogu, dysku lub
 prywatnego NVRAM, launcher wskazuje brakującą ścieżkę i podaje polecenie live
 dla tej samej maszyny, np. `make run-installer 'INSTALLER_DIR=Moja maszyna'`

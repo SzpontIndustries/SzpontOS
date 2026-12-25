@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Drive the persistent QEMU launcher through one live and two disk boots."""
-import argparse
-from pathlib import Path
 import shutil
-import tempfile
 import uuid
 
+from persistent_test_artifacts import parse_args, qualification_artifacts
 from run_installer_qemu import qemu_command
 from test_installer_uefi import (DesktopFile, DesktopMetadata, InstalledDesktop, LOGIN_READY,
                                  check_document_metadata, check_running_root, check_stages,
@@ -69,9 +67,7 @@ def boot(directory):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('iso', type=Path)
-    iso = parser.parse_args().iso.resolve(strict=True)
-    directory = Path(tempfile.mkdtemp(prefix='persistent-desktop-', dir=iso.parent))
-    install(directory, iso)
-    boot(directory)
+    args = parse_args(__doc__)
+    with qualification_artifacts(args.iso, desktop=True, keep_images=args.keep_images) as directory:
+        install(directory, args.iso)
+        boot(directory)
