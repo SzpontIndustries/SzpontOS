@@ -75,7 +75,7 @@ static pid_t controlled_fork(void) {
 
 static int calls[2];
 static int resume[2] = {-1, -1};
-typedef enum { PASS, REFUSED, CHANGED, LOST } preflight_t;
+typedef enum { PASS, REFUSED, MOUNTED, UNKNOWN_MOUNT, PRIVATE_BUSY, WRONG_DISK, CHANGED, LOST } preflight_t;
 static preflight_t preflight;
 static install_state_t state;
 static install_error_t error;
@@ -90,9 +90,17 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     if (request->mode == INSTALL_PREFLIGHT) {
         assert(!request->confirm_erase);
         if (preflight == LOST) _exit(9);
-        return (install_result_t){.stage = STAGE_PREFLIGHT, .state = DISK_UNCHANGED,
-                                  .error = preflight == CHANGED ? INSTALL_CHANGED :
-                                           preflight == REFUSED ? INSTALL_EXISTING_NODES : INSTALL_OK};
+        static const install_refusal_t reasons[] = {
+            [REFUSED] = REFUSAL_PARTITIONS, [MOUNTED] = REFUSAL_MOUNTED,
+            [UNKNOWN_MOUNT] = REFUSAL_MOUNT_UNKNOWN, [PRIVATE_BUSY] = REFUSAL_MOUNTPOINT,
+            [WRONG_DISK] = REFUSAL_PARTITIONS, [CHANGED] = REFUSAL_NONE
+        };
+        install_result_t result = {.stage = STAGE_TARGET, .state = DISK_UNCHANGED,
+            .refusal = reasons[preflight], .error = preflight == CHANGED ? INSTALL_CHANGED :
+                preflight == PRIVATE_BUSY ? INSTALL_TARGET : preflight == PASS ? INSTALL_OK :
+                reasons[preflight] == REFUSAL_PARTITIONS ? INSTALL_EXISTING_NODES : INSTALL_UNSAFE};
+        strcpy(result.checked_disk, preflight == WRONG_DISK ? "/dev/sdb" : request->disk);
+        return result;
     }
     assert(request->mode == INSTALL_UEFI && !strcmp(request->confirm_erase, request->disk));
     install_result_t result = {.stage = STAGE_COPY, .state = DISK_INCOMPLETE};
@@ -187,19 +195,35 @@ static install_gui_controller_t *begin(install_profile_t selected) {
     disks[0].size++;
     install_gui_update_t u;
     assert(install_gui_receive(c, &u) && u.final && u.success == (preflight == PASS));
-    assert(!u.safe_to_reselect && u.preview.stale == (preflight == CHANGED));
+    assert(!u.safe_to_reselect && u.preview.stale == (preflight == CHANGED || preflight == WRONG_DISK));
+    if (preflight == PASS || preflight == LOST || u.preview.stale)
+        assert(!u.preview.refusal && !u.preview.advice[0] && !u.preview.command[0]);
     if (preflight == LOST) {
         assert(!strcmp(u.message, "Worker lost"));
         assert(!strcmp(u.outcome, "Disk unchanged. Cleanup unknown."));
     } else {
-        assert(u.stage == STAGE_PREFLIGHT);
+        assert(u.stage == STAGE_TARGET);
         assert(!strcmp(u.outcome, "Disk unchanged. Cleanup: not needed."));
         if (preflight == PASS) {
             assert(!strcmp(u.preview.status, "Preflight passed. Disk unchanged."));
         } else {
-            const char *reason = preflight == CHANGED ? "Inventory changed. Refresh and select again." :
-                "Existing partitions detected. Installation requires a fresh disk.";
-            assert(!strcmp(u.preview.status, reason));
+            const char *reason = u.preview.status;
+            if (u.preview.stale) assert(!strcmp(reason, "Inventory changed. Refresh and select again."));
+            else {
+                assert(strstr(reason, "/dev/sda") && u.preview.advice[0]);
+                if (preflight == REFUSED) {
+                    assert(u.preview.refusal == REFUSAL_PARTITIONS && strstr(reason, "Existing partitions"));
+                    assert(strstr(u.preview.advice, "Back up") && strstr(u.preview.advice, "another empty disk"));
+                    assert(!strcmp(u.preview.command, "szpontinstall --inspect --disk /dev/sda"));
+                } else if (preflight == PRIVATE_BUSY) {
+                    assert(u.preview.refusal == REFUSAL_MOUNTPOINT && strstr(reason, "/install"));
+                    assert(!u.preview.command[0]);
+                } else {
+                    assert(u.preview.refusal == (preflight == MOUNTED ? REFUSAL_MOUNTED : REFUSAL_MOUNT_UNKNOWN));
+                    assert(strstr(reason, preflight == MOUNTED ? "child partition is mounted" : "Unknown mount state"));
+                    assert(!strcmp(u.preview.command, "szpontinstall --list"));
+                }
+            }
             assert(!strncmp(u.message, "Preflight failed: ", strlen("Preflight failed: ")));
             assert(!strcmp(u.message + strlen("Preflight failed: "), reason));
         }
@@ -240,6 +264,10 @@ static void revalidate(install_state_t disk, install_error_t failure, int cleanu
     install_gui_update_t u;
     assert(install_gui_receive(c, &u) && !u.final && !u.safe_to_reselect);
     assert(install_gui_receive(c, &u) && u.final && !u.success && u.safe_to_reselect == safe);
+    assert(!u.preview.refusal && !u.preview.command[0] && !u.preview.advice[0]);
+    if (disk == DISK_INCOMPLETE)
+        assert(!strcmp(u.outcome, cleanup == CLEANUP_FAILED ? "Disk may be partially modified. Cleanup: FAILED." :
+                                                             "Disk may be partially modified. Cleanup: OK."));
     assert(!install_gui_install(c, "/dev/sda", NULL));
     finish(c, false, "PI");
 }
@@ -412,7 +440,7 @@ int main(void) {
     reject("/dev/sdb", false);
     reject("/dev/sda ", false);
     reject("/dev/sda", true);
-    const preflight_t failures[] = {REFUSED, CHANGED, LOST};
+    const preflight_t failures[] = {REFUSED, MOUNTED, UNKNOWN_MOUNT, PRIVATE_BUSY, WRONG_DISK, CHANGED, LOST};
     for (size_t i = 0; i < sizeof(failures) / sizeof(failures[0]); ++i) {
         retry_preflight(PROFILE_CLI, failures[i]);
         retry_preflight(PROFILE_DESKTOP, failures[i]);
@@ -420,6 +448,8 @@ int main(void) {
     revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, NORMAL, true);
     revalidate(DISK_UNCHANGED, INSTALL_EXISTING_NODES, CLEANUP_NOT_NEEDED, NORMAL, true);
     revalidate(DISK_INCOMPLETE, INSTALL_CHANGED, CLEANUP_OK, NORMAL, false);
+    revalidate(DISK_INCOMPLETE, INSTALL_EXISTING_NODES, CLEANUP_FAILED, NORMAL, false);
+    revalidate(DISK_INCOMPLETE, INSTALL_TARGET, CLEANUP_FAILED, CLOSE_ERROR, false);
     revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_FAILED, NORMAL, false);
     revalidate(DISK_UNCHANGED, INSTALL_OK, CLEANUP_OK, NORMAL, false);
     revalidate(DISK_UNCHANGED, INSTALL_CHANGED, CLEANUP_OK, WRITE_ERROR, false);

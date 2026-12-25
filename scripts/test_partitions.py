@@ -572,12 +572,36 @@ def deployment_host(folder, binary):
         target.truncate(8706 * MIB)
     before = sparse_digest(image)
 
+    def gui_refusal(reason):
+        subprocess.run([binary, 'gui-refusal', reason], cwd=work, check=True, timeout=5)
+        (work / 'gui.log').unlink()
+        require(sparse_digest(image) == before, reason)
+
+    mountpoint.mkdir()
+    gui_refusal('mountpoint')
+    mountpoint.rmdir()
+    for value, reason in [('1', 'mounted'), ('2', 'unknown')]:
+        (neighbor / 'mounted').write_text(value + '\n')
+        gui_refusal(reason)
+    (neighbor / 'mounted').write_text('0\n')
+    table.write_text('mbr\n')
+    child = work / 'block/sdc1'
+    child.mkdir()
+    (child / 'parent').write_text('sdc\n')
+    (child / 'mounted').write_text('1\n')
+    gui_refusal('mounted')
+    (child / 'mounted').write_text('0\n')
+    gui_refusal('partitions')
+    shutil.rmtree(child)
+    table.write_text('unrecognized\n')
+
     for case in ('gui-model', 'gui-count'):
         subprocess.run([binary, case], cwd=work, check=True, timeout=10)
         require(sparse_digest(image) == before and not os.path.lexists(mountpoint), case)
         log = work / 'gui.log'
         text = log.read_text()
-        require(text.count('/dev/sda Preflight passed') == 2 and
+        require(text.count('/dev/sda Preflight passed') == 3 and
+                'private mountpoint /install unavailable' in text and
                 'disk inventory changed Disk unchanged. Cleanup: OK.' in text, text)
         log.unlink()
         if case == 'gui-model':

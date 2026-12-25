@@ -4,6 +4,7 @@
 #include "install_preview.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 void install_refresh(install_view_t *view, void (*warning)(const char *)) {
     free(view->devices);
@@ -59,8 +60,36 @@ preview_result_t install_preview_result(const install_result_t *r) {
     if (r->inventory_path[0])
         snprintf(out.status, sizeof(out.status), "Incomplete inventory: %s: %s", r->inventory_path, reason(r));
     else snprintf(out.status, sizeof(out.status), "%s", reason(r));
+    if (out.stale || r->state != DISK_UNCHANGED || r->cleanup == CLEANUP_FAILED) return out;
+    if (r->refusal && r->checked_disk[0]) {
+        out.refusal = r->refusal;
+        const char *disk = r->checked_disk;
+        switch (out.refusal) {
+        case REFUSAL_PARTITIONS:
+            snprintf(out.status, sizeof(out.status), "%s: Existing partitions detected. Disk unchanged.", disk);
+            strcpy(out.advice, "Back up your data first. Choose another empty disk for installation.");
+            snprintf(out.command, sizeof(out.command), "szpontinstall --inspect --disk %s", disk);
+            break;
+        case REFUSAL_MOUNTED:
+            snprintf(out.status, sizeof(out.status), "%s: Disk or child partition is mounted. Disk unchanged.", disk);
+            strcpy(out.advice, "Check active mounts or choose another empty disk.");
+            strcpy(out.command, "szpontinstall --list");
+            break;
+        case REFUSAL_MOUNT_UNKNOWN:
+            snprintf(out.status, sizeof(out.status), "%s: Unknown mount state. Disk unchanged.", disk);
+            strcpy(out.advice, "Check mount information in sysfs, then refresh with F5 and check again.");
+            strcpy(out.command, "szpontinstall --list");
+            break;
+        case REFUSAL_MOUNTPOINT:
+            snprintf(out.status, sizeof(out.status), "%s: Private mountpoint /install unavailable. Disk unchanged.", disk);
+            strcpy(out.advice, "Check whether /install is in use. Leave its contents intact.");
+            break;
+        case REFUSAL_NONE: break;
+        }
+        return out;
+    }
     layout_t p = r->plan;
-    if (p.sector && !out.stale) {
+    if (p.sector && r->error == INSTALL_OK) {
         snprintf(out.layout, sizeof(out.layout), "GPT, %lu MiB FAT32 ESP, %lu MiB Ext2 root (/).",
                  (unsigned long)((p.root_start - p.esp_start) * p.sector / 1048576),
                  (unsigned long)((p.root_end - p.root_start) * p.sector / 1048576));

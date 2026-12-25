@@ -41,7 +41,7 @@ class InstallerWindow final : public Window {
         update();
     }
 
-    void reload() {
+    void reload(bool initial = false) {
         path.clear();
         install_refresh(&view, nullptr);
         std::vector<ListEntry> entries;
@@ -60,8 +60,10 @@ class InstallerWindow final : public Window {
         else choices[0].detail = "Desktop profile unavailable on this medium";
         profiles->set_entries(std::move(choices));
         profiles->set_selected(view.desktop ? 1 : 0);
-        if (install_disk_at(&view, 0)) disks->set_selected(0, true);
-        else reset(view.count < 0 ? "Cannot read device inventory. Refresh to retry." : "No whole disks detected.");
+        if (install_disk_at(&view, 0)) {
+            if (initial) disks->set_selected(0, true);
+            else reset("Select a disk and run Check profile again.");
+        } else reset(view.count < 0 ? "Cannot read device inventory. Refresh to retry." : "No whole disks detected.");
     }
 
     void select_disk(int index) {
@@ -104,8 +106,8 @@ class InstallerWindow final : public Window {
                     if (event.safe_to_reselect) {
                         return_to_selection(event.message, true);
                         layout = event.outcome;
-                        ranges = view.selected ? "Select the disk and profile, then run Check profile again."
-                                               : "Refresh with F5, select a disk and run Check profile again.";
+                        ranges = event.preview.advice[0] ? event.preview.advice :
+                            "Select the disk and profile, then run Check profile again.";
                         return update();
                     }
                     page = Finished;
@@ -117,8 +119,10 @@ class InstallerWindow final : public Window {
                     ranges = "ALL DATA ON " + path + " WILL BE ERASED. Type " + path + " exactly:";
                     fprintf(stderr, "GUI confirm %s\n", path.c_str());
                 } else {
-                    return return_to_selection(event.preview.status[0] ? event.preview.status : event.message,
-                                               event.preview.stale);
+                    return_to_selection(event.preview.status[0] ? event.preview.status : event.message,
+                                        event.preview.stale);
+                    layout = event.preview.advice[0] ? event.preview.advice : event.outcome;
+                    ranges = event.preview.command;
                 }
             }
             update();
@@ -173,7 +177,7 @@ public:
             fprintf(stderr, "GUI closed%s\n", page == Installing ? "; installation continues" : "");
         });
         refresh_style();
-        reload();
+        reload(true);
     }
 
     int run() {

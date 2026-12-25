@@ -30,7 +30,8 @@ Wykonaj całą linię i pozostaw terminal otwarty:
 Wybierz cały dysk i profil
 (domyślnie desktop). Tab przechodzi między listami, a strzałki zmieniają wybór.
 Lista istniejących partycji służy tylko do odczytu. **Refresh (F5)** odświeża
-inwentarz i wybiera pierwszy dysk. Naciśnij Enter na liście dysków lub profili
+inwentarz i usuwa wybór oraz poprzednie wskazówki. Tylko przy otwarciu okna
+kreator wybiera pierwszy dysk. Naciśnij Enter na liście dysków lub profili
 albo wybierz **Check profile**, aby sprawdzić pliki systemu i zobaczyć plan GPT.
 Po udanym sprawdzeniu wpisz pełną wyświetloną ścieżkę dysku i naciśnij Enter,
 aby rozpocząć instalację.
@@ -50,6 +51,25 @@ aby rozpocząć instalację.
   Możliwy częściowy zapis, błąd sprzątania lub dziennika, utrata procesu albo
   brak pełnego wyniku końcowego wykluczają automatyczny powrót do wyboru.
 - **Wynik:** Esc zamyka okno.
+
+Po odmowie **Check profile** kreator wraca do wyboru bez pytania o wymazanie
+i bez otwierania dysku do zapisu. Wiersze pod listami pokazują przyczynę i dalszy krok:
+
+- **Existing partitions detected** — najpierw zabezpiecz dane. Do instalacji wybierz
+  inny pusty dysk. Aby sprawdzić wykryty dysk bez zapisu, użyj polecenia z okna,
+  np. `szpontinstall --inspect --disk /dev/sdc`. Dopiero jeśli inspekcja to zaleci,
+  uruchom `--verify-all` z oryginalnego ISO z profilem zainstalowanego systemu.
+  Desktop wymaga pełnego ISO.
+- **Disk or child partition is mounted** — sprawdź montowania przez `szpontinstall --list`
+  lub wybierz inny pusty dysk. Dotyczy to również montowań tylko do odczytu.
+- **Unknown mount state** — sprawdź informacje o montowaniu w SysFS i wynik
+  `szpontinstall --list`. Nie zakładaj, że dysk jest wolny.
+- **Private mountpoint /install unavailable** — sprawdź, czy `/install` jest używany.
+  Pozostaw jego zawartość bez zmian.
+
+Zmiana dysku lub profilu usuwa wskazówkę. Po zmianie inwentarza ponownie wybierz
+dysk i uruchom **Check profile**. Polecenie inspekcji dotyczy tylko dysku
+sprawdzonego w danej próbie.
 
 Przy uruchomieniu w terminalu poczekaj na powrót do powłoki. Nawet po zamknięciu okna instalator czeka na
 zakończenie procesu roboczego i sprawdza jego status oraz końcowy komunikat.

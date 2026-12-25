@@ -49,6 +49,13 @@ przebudowy, a `unexpected` zbędne. Błąd samego Make wypisuje dziennik polecen
 
 ## Powrót do wyboru dysku w GUI
 
+`make check-partitions-host` uruchamia preflight na drugim dysku testowego
+inwentarza. Sprawdza istniejące partycje, montowanie dysku lub potomka, nieznany
+stan montowania i zajęty `/install`. Kontroluje brak otwarć do zapisu i montowań,
+odrzucenie potwierdzenia oraz powiązanie `--inspect` z właściwym dyskiem nawet
+po zmianie wyboru. Test protokołu sprawdza obydwa profile i odrzucenie wyniku
+dla innego urządzenia.
+
 `make check-partitions-host` sprawdza sygnał `safe_to_reselect` bez analizowania
 treści komunikatów. Test symuluje odmowę `INSTALL_UEFI` przy `DISK_UNCHANGED`
 z `CLEANUP_OK` lub `CLEANUP_NOT_NEEDED` i sprawdza, że kontroler odrzuca ponowne

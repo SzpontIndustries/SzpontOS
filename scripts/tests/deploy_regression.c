@@ -272,7 +272,7 @@ int test_ioctl(int fd, unsigned long request, ...) {
 }
 
 int test_open(const char *path, int flags, ...) {
-    if (!strcmp(path, "/dev/sda")) {
+    if (!strcmp(path, "/dev/sda") || (activity && !strcmp(path, "/dev/sdc"))) {
         ++target_opens;
         if (activity) {
             if ((flags & O_ACCMODE) != O_RDONLY) activity->write_opens++;
@@ -897,6 +897,32 @@ static install_gui_controller_t *gui_preflight(install_view_t *view) {
     return controller;
 }
 
+static void gui_refusal(install_refusal_t expected) {
+    activity = mmap(NULL, sizeof(*activity), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    assert(activity != MAP_FAILED);
+    install_view_t view = {0};
+    install_refresh(&view, NULL);
+    view.selected = install_disk_at(&view, 1);
+    assert(view.selected && !strcmp(view.selected->name, "sdc"));
+    unsigned scans = activity->scans;
+    install_gui_controller_t *controller = install_gui_preflight(&view, PROFILE_CLI, -1, NULL);
+    view.selected = install_disk_at(&view, 0);
+    install_gui_update_t u = gui_result(controller, scans);
+    assert(!u.success && !u.safe_to_reselect && !u.preview.stale && u.preview.refusal == expected);
+    assert(!u.preview.layout[0] && !u.preview.ranges[0] && u.preview.advice[0]);
+    assert(strstr(u.preview.status, "/dev/sdc:") && !strstr(u.preview.status, "/dev/sda"));
+    if (expected == REFUSAL_PARTITIONS)
+        assert(!strcmp(u.preview.command, "szpontinstall --inspect --disk /dev/sdc"));
+    else assert(!strstr(u.preview.command, "--inspect"));
+    assert(!install_gui_install(controller, "/dev/sdc", NULL) && !install_gui_finish(controller));
+    assert(!activity->write_opens && !activity->mounts);
+    install_refresh(&view, NULL);
+    assert(!view.selected && !install_preview(&view, PROFILE_CLI).command[0]);
+    free(view.devices);
+    assert(!munmap(activity, sizeof(*activity)));
+    activity = NULL;
+}
+
 static void gui_inventory_change(bool remove_disk) {
     unsigned before = open_descriptors();
     activity = mmap(NULL, sizeof(*activity), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -905,6 +931,14 @@ static void gui_inventory_change(bool remove_disk) {
     install_refresh(&view, NULL);
     assert(view.count == 2);
     install_gui_controller_t *controller = gui_preflight(&view);
+    assert(!mkdir(TARGET, 0700));
+    unsigned initial_scans = activity->scans;
+    assert(install_gui_install(controller, "/dev/sda", NULL));
+    install_gui_update_t busy = gui_result(controller, initial_scans);
+    assert(!busy.success && busy.safe_to_reselect && busy.preview.refusal == REFUSAL_MOUNTPOINT);
+    assert(strstr(busy.preview.advice, "/install") && !busy.preview.command[0]);
+    assert(!install_gui_finish(controller) && !rmdir(TARGET));
+    controller = gui_preflight(&view);
     if (remove_disk) {
         assert(!rename("block/sdc", "removed-sdc"));
     } else {
@@ -935,6 +969,12 @@ static void gui_inventory_change(bool remove_disk) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "gui-refusal")) {
+        gui_refusal(!strcmp(argv[2], "partitions") ? REFUSAL_PARTITIONS :
+                    !strcmp(argv[2], "mounted") ? REFUSAL_MOUNTED :
+                    !strcmp(argv[2], "unknown") ? REFUSAL_MOUNT_UNKNOWN : REFUSAL_MOUNTPOINT);
+        return 0;
+    }
     if (argc == 2 && (!strcmp(argv[1], "gui-model") || !strcmp(argv[1], "gui-count"))) {
         gui_inventory_change(!strcmp(argv[1], "gui-count"));
         return 0;

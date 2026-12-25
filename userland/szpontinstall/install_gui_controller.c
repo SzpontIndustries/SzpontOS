@@ -94,9 +94,14 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         .disk = c->path, .confirm_erase = confirmation, .profile = c->profile};
     install_result_t r = install_run_checked(&request, progress, &w, c->inventory, c->count);
     u.stage = r.stage;
-    u.success = r.error == INSTALL_OK && (!confirmation || r.state == DISK_INSTALL_VERIFIED);
+    bool matched = !strcmp(r.checked_disk, c->path);
+    u.success = r.error == INSTALL_OK && r.cleanup != CLEANUP_FAILED &&
+        (confirmation ? r.state == DISK_INSTALL_VERIFIED :
+         r.state == DISK_UNCHANGED && !r.refusal && matched);
     if (!confirmation) {
-        u.preview = install_preview_result(&r);
+        if (!matched && (r.checked_disk[0] || r.refusal || r.error == INSTALL_OK))
+            u.preview = install_preview_result(&(install_result_t){.error = INSTALL_CHANGED});
+        else u.preview = install_preview_result(&r);
         snprintf(u.message, sizeof(u.message), "Preflight %s: %.108s", u.success ? "passed" : "failed",
                  u.success ? u.preview.layout : u.preview.status);
     } else if (u.success) {
@@ -104,7 +109,11 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     } else {
         u.safe_to_reselect = request.mode == INSTALL_UEFI && r.error != INSTALL_OK &&
             r.state == DISK_UNCHANGED && (r.cleanup == CLEANUP_OK || r.cleanup == CLEANUP_NOT_NEEDED);
+        /* /install can become unavailable between preflight and mkdir. */
+        if (u.safe_to_reselect && matched && r.refusal == REFUSAL_MOUNTPOINT)
+            u.preview = install_preview_result(&r);
         const char *reason = r.error == INSTALL_CHANGED ? "disk inventory changed" :
+            r.error == INSTALL_TARGET ? "private mountpoint /install unavailable" :
             r.error == INSTALL_EXISTING_NODES ? "fresh disk required" :
             r.detail ? r.detail : "installation incomplete";
         snprintf(u.message, sizeof(u.message), "Failed at %s (%d): %.56s", install_stage_name(r.stage), r.error, reason);

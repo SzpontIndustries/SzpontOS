@@ -38,11 +38,13 @@ static void gui_log_write(gui_log_t *log, const char *path, const install_gui_up
 }
 
 static void gui_log_failure(install_gui_update_t *u) {
+    bool was_success = u->success;
     u->success = false;
     u->safe_to_reselect = false;
     u->preview = (preview_result_t){0};
     snprintf(u->message, sizeof(u->message), "Request failed: cannot write %s", INSTALL_GUI_LOG);
-    snprintf(u->outcome, sizeof(u->outcome), "Installation result not confirmed. Check disk before retrying.");
+    if (was_success)
+        snprintf(u->outcome, sizeof(u->outcome), "Installation result not confirmed. Check disk before retrying.");
 }
 
 #endif

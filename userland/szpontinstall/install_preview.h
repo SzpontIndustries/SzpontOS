@@ -17,6 +17,8 @@ typedef struct {
 /* Pointer-free so a worker may send the result to a UI process. */
 typedef struct {
     char status[160], layout[112], ranges[112];
+    install_refusal_t refusal;
+    char advice[96], command[80];
     bool stale;
 } preview_result_t;
 

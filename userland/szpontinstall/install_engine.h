@@ -58,6 +58,10 @@ typedef enum {
     INSTALL_CLOSE, INSTALL_ROOT, INSTALL_DEPLOYMENT, INSTALL_CLEANUP, INSTALL_VERIFICATION
 } install_error_t;
 
+typedef enum {
+    REFUSAL_NONE, REFUSAL_PARTITIONS, REFUSAL_MOUNTED, REFUSAL_MOUNT_UNKNOWN, REFUSAL_MOUNTPOINT
+} install_refusal_t;
+
 /* Shared inventory/layout refusals leave both checks NOT_RUN. MATCH covers
  * only the requested scope (--inspect does not compare the manifest). */
 typedef enum { CHECK_NOT_RUN, CHECK_MATCH, CHECK_MISMATCH, CHECK_ERROR } install_check_t;
@@ -95,6 +99,8 @@ typedef struct {
     install_files_t files;
     install_error_t error;
     install_publication_t publication;
+    install_refusal_t refusal;
+    char checked_disk[40]; /* Whole disk matched in the initial inventory, never a child. */
     const char *detail; /* optional static diagnostic */
     char inventory_path[40]; /* offending disk or partition, empty if unknown */
     const char *esp_mismatch; /* static file path, NULL for metadata mismatch */

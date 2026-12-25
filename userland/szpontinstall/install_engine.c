@@ -146,12 +146,15 @@ int install_enumerate(device_t **devices, void (*warning)(const char *)) {
     return enumerate(devices, warning, INVENTORY_RELAXED, NULL);
 }
 
-static const char *check_disk(const device_t *d, bool inspect) {
+static const char *check_disk(const device_t *d, bool inspect, install_refusal_t *refusal) {
     if (d->is_partition) return "partition or partition markers present; select a whole disk";
     const table_status_t *status = table_status(d->table);
     if (!strcmp(d->table, "stale")) return status->disk_error;
-    if (!strcmp(d->mounted, "1")) return "disk or child partition is mounted";
-    if (strcmp(d->mounted, "0")) return "unknown mount state";
+    if (strcmp(d->mounted, "0")) {
+        bool mounted = !strcmp(d->mounted, "1");
+        if (refusal) *refusal = mounted ? REFUSAL_MOUNTED : REFUSAL_MOUNT_UNKNOWN;
+        return mounted ? "disk or child partition is mounted" : "unknown mount state";
+    }
     if (!strcmp(d->mode, "ro")) {
         if (!inspect) return "read-only disk";
     } else if (strcmp(d->mode, "rw")) return "unknown access mode";
@@ -162,8 +165,8 @@ static const char *check_disk(const device_t *d, bool inspect) {
     return NULL;
 }
 
-static const char *plan_layout(const device_t *d, layout_t *plan) {
-    const char *error = check_disk(d, false);
+static const char *plan_layout(const device_t *d, layout_t *plan, install_refusal_t *refusal) {
+    const char *error = check_disk(d, false, refusal);
     return error ? error : install_layout(d->sector, d->size / (d->sector / 512), plan);
 }
 
@@ -387,7 +390,7 @@ static void deployment_progress(void *context, enum deploy_phase phase, uint64_t
 static install_error_t revalidate_disk(install_result_t *r, const device_t *before, const device_t *current) {
     if (!current || current->is_partition) return INSTALL_CHANGED;
     layout_t plan;
-    r->detail = plan_layout(current, &plan);
+    r->detail = plan_layout(current, &plan, NULL);
     if (r->detail) return INSTALL_UNSAFE;
     if (current->size != before->size || current->sector != before->sector ||
         strcmp(current->table, before->table) || strcmp(current->model, before->model))
@@ -413,7 +416,7 @@ static install_error_t revalidate_inventory(run_t *run, const device_t *before,
         if (!strcmp(list[i].name, before->name)) current = &list[i];
     install_error_t error = has_partition_nodes(list, count, before) ? INSTALL_EXISTING_NODES
                                                                     : revalidate_disk(r, before, current);
-    if (!error && !inventory_matches(run, list, count)) error = INSTALL_CHANGED;
+    if (!inventory_matches(run, list, count)) error = INSTALL_CHANGED;
     if (!error && prepared) {
         for (int i = 0; i < count; i++) {
             if (list[i].is_partition && !strcasecmp(list[i].partuuid, prepared->root.partuuid)) {
@@ -472,7 +475,7 @@ static bool inspecting(install_mode_t mode) {
 static install_error_t inspect_layout(run_t *run, const device_t *disk, const device_t *list,
                                       int count, bool mount_root) {
     install_result_t *r = &run->result;
-    r->detail = check_disk(disk, true);
+    r->detail = check_disk(disk, true, NULL);
     if (r->detail) return INSTALL_UNSAFE;
     r->table = disk->table;
     if (mount_root) {
@@ -619,13 +622,26 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
             }
             return inspect_root(run, target, mode == INSTALL_INSPECT ? NULL : manifest);
         }
-        r->detail = plan_layout(d, &r->plan);
+        if (!d->is_partition) snprintf(r->checked_disk, sizeof(r->checked_disk), "/dev/%s", d->name);
+        r->detail = plan_layout(d, &r->plan, &r->refusal);
         if (r->detail) return INSTALL_UNSAFE;
         r->table = d->table;
         if (deploy || preflight) {
             begin(run, STAGE_TARGET);
-            if (has_partition_nodes(list, count, d)) return INSTALL_EXISTING_NODES;
-            if (install_target_check()) return INSTALL_TARGET;
+            for (int i = 0; i < count; ++i) {
+                if (list[i].disk != d) continue;
+                if (!strcmp(list[i].mounted, "1")) {
+                    r->refusal = REFUSAL_MOUNTED;
+                    r->detail = "disk or child partition is mounted";
+                    return INSTALL_UNSAFE;
+                }
+                r->refusal = REFUSAL_PARTITIONS;
+            }
+            if (r->refusal == REFUSAL_PARTITIONS) return INSTALL_EXISTING_NODES;
+            if (install_target_check()) {
+                r->refusal = REFUSAL_MOUNTPOINT;
+                return INSTALL_TARGET;
+            }
         }
     }
     if (deploy || preflight || mode == INSTALL_VERIFY_SOURCE) {
@@ -642,7 +658,10 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     }
     if (deploy) {
         begin(run, STAGE_MOUNTPOINT);
-        if (install_target_create(target)) return INSTALL_TARGET;
+        if (install_target_create(target)) {
+            r->refusal = REFUSAL_MOUNTPOINT;
+            return INSTALL_TARGET;
+        }
     }
 
     int fd = -1;
