@@ -686,6 +686,36 @@ def check_offline_file(root, document: DesktopFile):
                            f"got {actual[offset:offset+32]!r} ({len(actual)} bytes)")
 
 
+def check_cli_document(root, phase):
+    path = "/home/szpont/Documents/cli-check.txt"
+    text = "Zażółć gęślą jaźń\n" + ("Wersja 1\n" if phase == "first" else "SzpontOS\n")
+    expected = text.encode("utf-8")
+    try:
+        _, kind, mode, uid, gid, stat = inode(root, path)
+        require((kind, mode, uid, gid) == ("regular", 0o600, 1000, 1000),
+                f"expected regular 0600 1000:1000, got {kind} {mode:04o} {uid}:{gid}")
+        size = inode_size(stat)
+        actual = bytearray()
+
+        def mismatch(length):
+            offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                          min(len(actual), len(expected)))
+            raise RuntimeError(f"expected={len(expected)} actual={length} first differing byte offset={offset}")
+
+        def consume(chunk):
+            actual.extend(chunk)
+            # A longer file can differ no later than the expected EOF.
+            if len(actual) > len(expected):
+                mismatch(max(size, len(actual)))
+
+        stream_debugfs(root, "cat", path, max(size, len(expected) + 1), consume)
+        if actual != expected or size != len(expected):
+            mismatch(size if size != len(expected) else len(actual))
+        check_offline_directory(root, Path(path).parent, (DesktopFile(path, text), AbsentEntry(path + ".new")))
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{phase} boot: {path}: {exc}") from exc
+
+
 def check_offline_link(root, link: DesktopLink):
     # Short Ext2 links live in the inode. Use only the bounded stat output.
     _, kind, _, _, _, text = inode(root, link.path)
@@ -2598,7 +2628,7 @@ def m3_cli_stages(iso, test_iso, firmware, stage):
             power_loss(build, image, folder, parts, *firmware, fsync=True)
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
-            boot_check(build, image, folder, parts, *firmware)
+            boot_check(build, image, folder, parts, *firmware, check_document=check_cli_document)
         with stage("workspace-cleanup"):
             workspace.close()
     with stage("incomplete-inventory-install"), m3_workspace(build, "installer-inventory-") as tmp:
@@ -2685,7 +2715,7 @@ def main():
         if args.rescue:
             return rescue_variants(iso, image, folder, parts, *firmware, name=args.rescue)
         inspect_from_iso(iso, image, state="committed")
-        boot_check(iso.parent, image, folder, parts, *firmware)
+        boot_check(iso.parent, image, folder, parts, *firmware, check_document=check_cli_document)
 
 
 if __name__ == "__main__":

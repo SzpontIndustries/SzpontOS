@@ -208,7 +208,7 @@ startem. Przy błędzie gościa diagnostyka integralności uzupełnia pierwotny 
 Brak pliku, zmiana danych, rescue lub start X11 przerywa test ze wskazaniem fazy
 i logu. Dla `--cli-from-desktop` są to `build/uefi-4cpu-installer-cli-from-desktop-<first|reboot>.log`.
 
-### Trzy rozruchy CLI i atomowa aktualizacja ustawień
+### Trzy rozruchy CLI i atomowa aktualizacja ustawień oraz dokumentu UTF-8
 
 Kwalifikacja obrazu CLI wykonuje trzy rozruchy tego samego dysku: `first` uruchamia
 `homecheck create` i zapisuje początkowy `appearance.conf`, `second` uruchamia
@@ -222,6 +222,21 @@ pliku `0600` należącego do `1000:1000`. Regresje odrzucają pozostawienie star
 wersji po drugim rozruchu, cofnięcie ustawień po trzecim oraz błędny typ, tryb lub
 właściciela. Diagnostyka zawiera fazę i ścieżkę `appearance.conf`, a kontrola GPT,
 ESP, wolnych obszarów i sąsiedniego dysku pozostaje aktywna.
+
+W tych samych sesjach `homecheck` sprawdza `/home/szpont/Documents/cli-check.txt`:
+
+1. `first` tworzy szkic `Zażółć gęślą jaźń\nWersja 1\n`.
+2. `second` odczytuje szkic i zastępuje go tekstem `Zażółć gęślą jaźń\nSzpontOS\n`.
+   Oba zapisy używają `cli-check.txt.new`, `fsync` pliku, `rename` i `fsync` katalogu
+   `Documents`. Po zastąpieniu stary deskryptor nadal musi zwracać szkic.
+3. `third` otwiera dokument wyłącznie do odczytu i wymaga zaktualizowanej wersji.
+
+Gość oraz host przez `debugfs` po każdym `poweroff` sprawdzają typ zwykłego pliku,
+tryb `0600`, UID:GID `1000:1000`, rozmiar, dokładne bajty UTF-8 z końcowym LF
+i brak wpisu `cli-check.txt.new`. Obie wersje mają tę samą długość. Przy różnicy
+treści raport podaje fazę, ścieżkę, oczekiwaną i rzeczywistą długość w bajtach
+oraz liczony od zera offset pierwszego różnego bajtu (przy wspólnym prefiksie
+jest to długość krótszej wersji).
 
 `make check-installer-desktop-uefi` porównuje zakres obu profili przed rozruchem
 desktopu. Po sprawdzeniu oryginału test potwierdza, że tylko manifest desktopowy
@@ -915,7 +930,7 @@ Przed pierwszym startem instalacji dwupartycyjnej host zapisuje rozmiar obrazu i
 Błąd po dowolnej sesji blokuje kolejne starty. Diagnostyka wskazuje fazę, urządzenie, zakres bajtów `[początek, koniec)` i log QEMU. Jeśli sama sesja zawiodła, host dołącza wynik nieudanej kontroli do pierwotnego wyjątku.
 
 - Pierwszy start (1 CPU, `sda`): test zapisuje pliki w `/etc` i `/usr`, a `homecheck create` jako `szpont` (`1000:1000`) tworzy `persist.txt` i `/home/szpont/.config/szpontos/appearance.conf`. Ustawienia zapisuje przez plik tymczasowy, `fsync`, `rename` i `fsync` katalogu.
-- Przy drugim i trzecim starcie bez ISO `homecheck` tylko odczytuje ustawienia. Gość i host (przez `debugfs` po każdym `poweroff`) wymagają zwykłego pliku `0600`, UID:GID `1000:1000` i dokładnych bajtów `theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n`, włącznie z końcowym LF. Gość sprawdza też liczbę dowiązań `1`.
+- Przy drugim starcie `homecheck` zastępuje ustawienia `theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n` wersją `theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n` i aktualizuje dokument UTF-8. Przy trzecim starcie tylko je odczytuje. Gość sprawdza też liczbę dowiązań `1`.
 - Następnie `ext2writecheck replace` działa w jednej sesji CLI bez zapisów desktopu. Seria 0 mierzy stan przed utworzeniem katalogu i dokumentu, a seria 1 rozgrzewa oba wpisy katalogowe. Każda z serii 1–4 wykonuje sześć zastąpień przez `rename` (naprzemiennie 65537 i 8193 bajty), z `fsync` pliku i katalogu. Po `sync` liczniki `statfs` wolnych bloków i inode w seriach 2–4 muszą być takie jak po rozgrzewce. Błąd wskazuje serię, wartości początkowe i końcowe oraz różnice.
 - Host przez QMP włącza błąd `flush` w `blkdebug`. `ext2writecheck flush-retry` zapisuje `retry.txt` w tym samym katalogu i wymaga dwóch kolejnych `fsync` z `EIO`. Po każdym sprawdza odczyt, inode, metadane i brak plików tymczasowych. Po drugim potwierdzeniu host wyłącza awarię i wznawia gościa przez konsolę. Trzeci `fsync` musi się udać na tym samym otwartym deskryptorze, bez ponownego zapisu. Po restarcie `ext2writecheck flush-check` ponawia kontrolę pliku i katalogu.
 - Drugi start (4 CPU, `sdb`): test odczytuje te pliki, uruchamia zachowany program i sprawdza aktualizację danych użytkownika przez `homecheck update`.

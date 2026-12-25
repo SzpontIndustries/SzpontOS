@@ -533,7 +533,7 @@ def retry_fsync(guest, gap):
     return ino
 
 
-def boot_check(build, image, folder, parts, code, template):
+def boot_check(build, image, folder, parts, code, template, *, check_document=None):
     separate_home = len(parts) == 3
     variables = folder / "OVMF_VARS.fd"
     shutil.copyfile(template, variables)
@@ -629,6 +629,8 @@ def boot_check(build, image, folder, parts, code, template):
             check_ext2(extracted)
             paths = []
             if not separate_home:
+                if check_document is not None:
+                    check_document(extracted, phase)
                 if phase == "first":
                     check_replacement_counts(replacements)
                 profile = "/home/szpont/.config/szpontos/appearance.conf"

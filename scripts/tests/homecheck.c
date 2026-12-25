@@ -14,6 +14,8 @@
 #define PERSIST HOME "/persist.txt"
 #define CONFIG HOME "/.config/szpontos"
 #define DOC HOME "/Documents/desktop-check.txt"
+#define CLI_DOC HOME "/Documents/cli-check.txt"
+#define CLI_TEMP CLI_DOC ".new"
 #define LOSS_DOC HOME "/Documents/power-loss.txt"
 #define LOSS_TEMP LOSS_DOC ".new"
 #define PROFILE CONFIG "/appearance.conf"
@@ -41,22 +43,63 @@ static int save(const char *dir, const char *file, const char *data, mode_t mode
     return commit_file(mkstemp(temp), temp, dir, file, data, mode);
 }
 
-static int verify(int fd, const char *data, mode_t mode, int links, int close_fd) {
+static int verify_file(int fd, const char *data, mode_t mode, int links, int close_fd,
+                       const char *label) {
     char buf[128];
     struct stat st;
     CHECK(fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode));
     CHECK(st.st_uid == 1000 && st.st_gid == 1000 && (st.st_mode & 07777) == mode);
-    CHECK(st.st_size == (off_t)strlen(data) && st.st_nlink == (unsigned)links);
+    CHECK(st.st_nlink == (unsigned)links);
     CHECK(lseek(fd, 0, SEEK_SET) == 0);
-    CHECK(read(fd, buf, sizeof(buf)) == st.st_size && !memcmp(buf, data, st.st_size));
+    ssize_t n = read(fd, buf, sizeof(buf));
+    CHECK(n >= 0);
+    size_t expected = strlen(data), offset = 0;
+    while (offset < expected && offset < (size_t)n && buf[offset] == data[offset]) offset++;
+    if (offset != expected || n != (ssize_t)expected || st.st_size != (off_t)expected) {
+        fprintf(stderr, "%s: expected=%zu actual=%ld read=%ld first differing byte offset=%zu\n",
+                label, expected, (long)st.st_size, (long)n, offset);
+        return 1;
+    }
     if (close_fd) CHECK(close(fd) == 0);
     return 0;
+}
+
+static int verify(int fd, const char *data, mode_t mode, int links, int close_fd) {
+    return verify_file(fd, data, mode, links, close_fd, "homecheck");
 }
 
 static int verify_appearance(const char *data) {
     struct stat st;
     CHECK(!lstat(PROFILE, &st) && S_ISREG(st.st_mode));
     return verify(open(PROFILE, O_RDONLY), data, 0600, 1, 1);
+}
+
+static int check_cli_document(const char *action) {
+    struct stat st;
+    int initial = !strcmp(action, "create");
+    int readonly = !strcmp(action, "verify-updated");
+    const char *label = initial ? "first boot: " CLI_DOC :
+                        readonly ? "third boot: " CLI_DOC : "second boot: " CLI_DOC;
+    int original = -1;
+    if (initial) {
+        CHECK(!mkdir("Documents", 0755) || errno == EEXIST);
+        CHECK(lstat(CLI_DOC, &st) == -1 && errno == ENOENT);
+    }
+    CHECK(lstat(CLI_TEMP, &st) == -1 && errno == ENOENT);
+    if (!initial && !readonly) {
+        CHECK(!lstat(CLI_DOC, &st) && S_ISREG(st.st_mode));
+        original = open(CLI_DOC, O_RDONLY);
+        CHECK(!verify_file(original, draft, 0600, 1, 0, label));
+    }
+    const char *data = initial ? draft : document;
+    if (!readonly) {
+        int fd = open(CLI_TEMP, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        CHECK(!commit_file(fd, CLI_TEMP, HOME "/Documents", CLI_DOC, data, 0600));
+        if (original >= 0) CHECK(!verify_file(original, draft, 0600, 0, 1, label));
+        CHECK(lstat(CLI_TEMP, &st) == -1 && errno == ENOENT);
+    }
+    CHECK(!lstat(CLI_DOC, &st) && S_ISREG(st.st_mode));
+    return verify_file(open(CLI_DOC, O_RDONLY), data, 0600, 1, 1, label);
 }
 
 int main(int argc, char **argv) {
@@ -85,6 +128,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "verify-updated")) {
         struct stat st;
+        CHECK(!check_cli_document(argv[1]));
         CHECK(!lstat(PERSIST, &st) && S_ISREG(st.st_mode));
         CHECK(!verify(open(PERSIST, O_RDONLY), updated, 0600, 1, 1));
         CHECK(!verify_appearance(appearance_updated));
@@ -93,6 +137,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(argv[1], "create") || !strcmp(argv[1], "update")) {
         const char *data = "persistent-home\n";
+        CHECK(!check_cli_document(argv[1]));
         if (!strcmp(argv[1], "update")) {
             int old_profile = open(PROFILE, O_RDONLY);
             CHECK(!verify(old_profile, appearance, 0600, 1, 0));

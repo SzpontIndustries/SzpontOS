@@ -29,6 +29,49 @@ def make_firmware(folder):
     return uefi_tools.firmware_pair(*pair)
 
 
+class CliDocument(unittest.TestCase):
+    draft = 'Zażółć gęślą jaźń\nWersja 1\n'.encode()
+    updated = 'Zażółć gęślą jaźń\nSzpontOS\n'.encode()
+
+    def check(self, phase, data, *, meta=('regular', 0o600, 1000, 1000), temp=False, size=None):
+        listing = b'/2/40755/0/0/.//\n/3/40755/0/0/..//\n/4/100600/1000/1000/cli-check.txt/36/\n'
+        if temp:
+            listing += b'/5/100600/1000/1000/cli-check.txt.new/0/\n'
+
+        def stream(root, operation, path, limit, consume, *args):
+            payload = {'cat': data, 'ls -p': listing}[operation]
+            self.assertLessEqual(len(payload), limit)
+            consume(payload[:3])
+            consume(payload[3:])
+
+        stat = (4, *meta, f'Size: {len(data) if size is None else size}')
+        with patch.object(installer, 'inode', return_value=stat), patch.object(installer, 'stream_debugfs', stream):
+            installer.check_cli_document('root.img', phase)
+
+    def test_versions_and_byte_offsets(self):
+        for phase, data in [('first', self.draft), ('second', self.updated), ('third', self.updated)]:
+            self.check(phase, data)
+        for phase, data, offset in [('first', self.updated, self.draft.index(b'W')),
+                                    ('second', self.draft, self.updated.index(b'S')),
+                                    ('third', self.updated[:3] + b'!' + self.updated[4:], 3),
+                                    ('third', self.updated[:-1], len(self.updated) - 1),
+                                    ('third', self.updated + b'extra', len(self.updated))]:
+            with self.subTest(phase=phase, data=data), self.assertRaisesRegex(
+                    RuntimeError, f'{phase} boot: /home/szpont/Documents/cli-check.txt: '
+                    f'expected={len(self.updated)} actual={len(data)} first differing byte offset={offset}'):
+                self.check(phase, data)
+
+    def test_third_boot_requires_metadata_and_no_temp(self):
+        for meta in [('symlink', 0o600, 1000, 1000), ('regular', 0o640, 1000, 1000),
+                     ('regular', 0o600, 0, 1000), ('regular', 0o600, 1000, 0)]:
+            with self.subTest(meta=meta), self.assertRaisesRegex(RuntimeError, 'third boot: .*regular 0600'):
+                self.check('third', self.updated, meta=meta)
+        with self.assertRaisesRegex(RuntimeError, 'third boot: .*actual=99'):
+            self.check('third', self.updated, size=99)
+        with self.assertRaisesRegex(RuntimeError, 'third boot: .*cli-check.txt.new'):
+            self.check('third', self.updated, temp=True)
+
+
 class GuestArtifacts(unittest.TestCase):
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -4175,7 +4218,8 @@ class M3Reporting(unittest.TestCase):
         args = (self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
         self.assertEqual(self.steps['power_loss'].call_args_list, [call(*args), call(*args, fsync=True)])
         self.steps['boot_check'].assert_called_once_with(
-            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
+            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware,
+            check_document=installer.check_cli_document)
         self.assertEqual(stages[-6:], ['uefi', 'workspace-cleanup', 'incomplete-inventory-install',
                                        'failures', 'interruption', 'input-integrity'])
         self.steps['incomplete_inventory_install'].assert_called_once()

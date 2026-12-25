@@ -123,6 +123,7 @@ class BootIntegrityTests(unittest.TestCase):
         self.teardown = Mock()
         self.commands = Mock()
         self.checked = Mock()
+        self.document = Mock()
         self.third_data = b"persistent-home-updated\n"
         self.third_result = "HOMECHECK_PASS uid=1000 gid=1000"
         self.profile = "/home/szpont/.config/szpontos/appearance.conf"
@@ -203,7 +204,8 @@ class BootIntegrityTests(unittest.TestCase):
         with patch.multiple(disk_test, MIB=1 if len(self.parts) == 2 else MIB, UefiGuest=self.guest, check_installer=Mock(),
                             retry_fsync=retry, extract=Mock(), check_ext2=self.checked,
                             check_replacement_counts=Mock(), inode=stat, run=debugfs):
-            disk_test.boot_check(self.folder, self.image, self.folder, self.parts, None, template)
+            disk_test.boot_check(self.folder, self.image, self.folder, self.parts, None, template,
+                                 check_document=self.document)
 
     def separate_home(self, start=52):
         self.parts[0]["end"] = 39
@@ -287,6 +289,8 @@ class BootIntegrityTests(unittest.TestCase):
         self.assertEqual(self.boots, ["installer-first", "installer-second", "installer-third"])
         self.assertEqual(self.checked.call_args_list, [call(self.folder / f"after-{phase}-2.img")
                                                       for phase in ("first", "second", "third")])
+        self.assertEqual(self.document.call_args_list, [call(self.folder / f"after-{phase}-2.img", phase)
+                                                       for phase in ("first", "second", "third")])
         for name, action in zip(self.boots, ("create", "update", "verify-updated")):
             commands = getattr(self.commands, name).call_args_list
             self.assertEqual([c.args[0] for c in commands if c.args[0].startswith("homecheck ")],
