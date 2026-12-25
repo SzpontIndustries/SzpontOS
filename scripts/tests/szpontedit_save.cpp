@@ -16,6 +16,7 @@ using namespace SzpontEdit;
 static int directories, files, renames;
 static bool fail_directory, fail_file;
 static int fchmod_error;
+static mode_t fchmod_mode_xor;
 static std::function<void()> after_file_sync;
 
 extern "C" int __real_fchmod(int fd, mode_t mode);
@@ -25,7 +26,8 @@ extern "C" int __wrap_fchmod(int fd, mode_t mode) {
         errno = std::exchange(fchmod_error, 0);
         return -1;
     }
-    return __real_fchmod(fd, mode);
+    // Simulate success with different permissions on the actual temporary inode.
+    return __real_fchmod(fd, mode ^ std::exchange(fchmod_mode_xor, 0));
 }
 
 extern "C" int __real_rename(const char *from, const char *to);
@@ -400,7 +402,7 @@ static void ownership_conflicts(Change change) {
     assert(unlink("rescued") == 0);
 }
 
-static void recover_fchmod(bool save_as, mode_t mode, int failure) {
+static void recover_fchmod(bool save_as, mode_t mode, int failure, mode_t mode_xor = 0) {
     put("mode-source", "original\n");
     assert(chmod("mode-source", save_as ? mode ^ 0040 : mode) == 0);
     Destination opened("mode-source");
@@ -422,9 +424,15 @@ static void recover_fchmod(bool save_as, mode_t mode, int failure) {
 
     const int prior = renames, dirs_before = directories, files_before = files;
     fchmod_error = failure;
+    fchmod_mode_xor = mode_xor;
     assert(doc.save(target, edits, error) == StoreResult::Rejected);
-    assert(fchmod_error == 0 && error.find("original was kept") != std::string::npos);
-    assert(files == files_before && directories == dirs_before && renames == prior);
+    assert(!fchmod_error && !fchmod_mode_xor && error.find("original was kept") != std::string::npos);
+    if (mode_xor) {
+        assert(error.find("Temporary file permissions") != std::string::npos);
+        assert(error.find("Save again") != std::string::npos);
+    }
+    const int expected_syncs = files_before + (mode_xor ? 1 : 0);
+    assert(files == expected_syncs && directories == dirs_before && renames == prior);
     check(doc, opened.path, opened.before, false);
     assert(doc.dirty(edits) && same_file(doc.identity, opened.expected));
     intact(opened);
@@ -435,7 +443,7 @@ static void recover_fchmod(bool save_as, mode_t mode, int failure) {
     error.clear();
     assert(doc.save(target, edits, error) == StoreResult::Saved && error.empty());
     check(doc, target.path, edits, false);
-    assert(files == files_before + 1 && directories == dirs_before + 1);
+    assert(files == expected_syncs + 1 && directories == dirs_before + 1);
     assert(renames == prior + 1 && !same_file(doc.identity, target.expected));
     assert((doc.identity.st_mode & 07777) == mode);
     if (save_as) intact(opened);
@@ -539,9 +547,11 @@ int main() {
     ownership_conflicts(Change::Uid);
     ownership_conflicts(Change::Gid);
     for (mode_t mode : {0600, 0640}) {
-        for (int failure : {EPERM, EIO}) {
-            recover_fchmod(false, mode, failure);
-            recover_fchmod(true, mode, failure);
+        for (bool save_as : {false, true}) {
+            for (int failure : {EPERM, EIO}) recover_fchmod(save_as, mode, failure);
+            // Toggle group read in both directions, then add only a special bit.
+            recover_fchmod(save_as, mode, 0, 0040);
+            recover_fchmod(save_as, mode, 0, S_ISVTX);
         }
     }
     sync_conflicts();

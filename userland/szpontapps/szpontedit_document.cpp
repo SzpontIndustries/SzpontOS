@@ -172,9 +172,15 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
         std::printf("[SzpontEdit] Save rejected: temporary file ownership mismatch\n");
         return false;
     };
+    const mode_t permissions = expected.st_mode & 0777;
     // Never grant the destination's group permissions to a different group.
-    if (ok && exists) ok = inspect_temporary() && fchmod(fd, expected.st_mode & 0777) == 0;
+    if (ok && exists) ok = inspect_temporary() && fchmod(fd, permissions) == 0;
     if (ok) ok = fsync(fd) == 0 && inspect_temporary();
+    if (ok && exists && (written.st_mode & 07777) != permissions) {
+        error = "Temporary file permissions did not match. The original was kept. Save again to retry.";
+        std::printf("[SzpontEdit] Save rejected: temporary file permissions mismatch\n");
+        ok = false;
+    }
     if (close(fd) != 0) ok = false;
     if (!ok && error.empty()) error = "Could not write the document. The original was kept.";
     if (ok) ok = destination_unchanged();

@@ -48,8 +48,10 @@ deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
 
 Przy zapisie przez Ctrl+S i zastępowaniu istniejącego celu przez „Save as” test
 w osobnych próbach wymusza jednorazowy błąd `EPERM` lub `EIO` z `fchmod` pliku
-tymczasowego. Sprawdza, że edytor odrzucił zapis przed `fsync` i `rename`,
-usunął plik tymczasowy i zachował niezapisane zmiany
+tymczasowego. Wtedy edytor odrzuca zapis przed `fsync`. Test symuluje też sukces
+`fchmod` z dodanym lub utraconym prawem odczytu dla grupy albo z dodatkowym bitem
+`sticky`. Wtedy odmowa następuje po `fsync`. W każdym przypadku test sprawdza,
+że edytor nie wykonał `rename`, usunął plik tymczasowy i zachował niezapisane zmiany
 oraz dotychczasowe pliki. Ponowienie musi zapisać nową treść z trybem celu
 (`0600` lub `0640`), nawet gdy źródło „Save as” ma inne uprawnienia.
 
@@ -320,7 +322,9 @@ ma ten sam UID i GID co istniejący cel. Niezgodność powoduje osobny komunikat
 o konflikcie własności i odmowę `rename`. Dla nowego celu nie ma tego ograniczenia.
 Po udanej walidacji istniejącego celu edytor kopiuje tylko bity `0777` przez `fchmod`,
 wykonuje `fsync` i pobiera tożsamość pliku tymczasowego przez `fstat` przed
-zamknięciem deskryptora. Po udanym zapisie używa jej przy kolejnym Ctrl+S,
+zamknięciem deskryptora. Jeśli bity `07777` pliku tymczasowego różnią się od
+żądanych `0777` istniejącego celu, edytor odmawia `rename` i zaleca ponowienie
+zapisu. Po udanym zapisie używa nowej tożsamości przy kolejnym Ctrl+S,
 ponieważ własny `rename` też zmienia inode. Porównanie nie jest atomowe
 z `rename`: nie wyklucza późniejszej zmiany ani ponownego użycia tego samego
 numeru inode.
