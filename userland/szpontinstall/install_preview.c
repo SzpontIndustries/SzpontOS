@@ -107,7 +107,8 @@ preview_result_t install_preview(const install_view_t *view, install_profile_t p
         return (preview_result_t){.status = "Desktop profile unavailable on this medium."};
     char path[40];
     snprintf(path, sizeof(path), "/dev/%s", view->selected->name);
-    install_request_t request = {.mode = INSTALL_PREFLIGHT, .disk = path, .profile = profile};
+    install_request_t request = {.mode = INSTALL_PREFLIGHT, .disk = path, .profile = profile,
+                                 .replace_partitions = view->replace_partitions};
     install_result_t r = install_run_checked(&request, NULL, NULL, view->devices, view->count);
     return install_preview_result(&r);
 }

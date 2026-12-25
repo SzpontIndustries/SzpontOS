@@ -17,11 +17,12 @@ struct install_gui_controller {
     device_t *inventory;
     int count, client_fd, fd;
     install_profile_t profile;
+    install_account_t account;
     char path[40];
     pid_t child;
     size_t used;
     install_gui_update_t next;
-    bool writing, passed, log_close_failed;
+    bool replace_partitions, writing, passed, log_close_failed;
 };
 
 typedef struct {
@@ -91,9 +92,11 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     worker_t w = {.path = c->path, .fd = fd, .log.stream = log};
     install_gui_update_t u = {.final = true};
     install_request_t request = {.mode = confirmation ? INSTALL_UEFI : INSTALL_PREFLIGHT,
-        .disk = c->path, .confirm_erase = confirmation, .profile = c->profile};
+        .disk = c->path, .confirm_erase = confirmation, .profile = c->profile,
+        .replace_partitions = c->replace_partitions, .account = confirmation ? &c->account : NULL};
     install_result_t r = install_run_checked(&request, progress, &w, c->inventory, c->count);
     u.stage = r.stage;
+    u.plan = r.plan;
     bool matched = !strcmp(r.checked_disk, c->path);
     u.success = r.error == INSTALL_OK && r.cleanup != CLEANUP_FAILED &&
         (confirmation ? r.state == DISK_INSTALL_VERIFIED :
@@ -106,6 +109,8 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
                  u.success ? u.preview.layout : u.preview.status);
     } else if (u.success) {
         strcpy(u.message, "Installation verified");
+        strcpy(u.root_path, r.root_path);
+        strcpy(u.partuuid, r.partuuid);
     } else {
         u.safe_to_reselect = request.mode == INSTALL_UEFI && r.error != INSTALL_OK &&
             r.state == DISK_UNCHANGED && (r.cleanup == CLEANUP_OK || r.cleanup == CLEANUP_NOT_NEEDED);
@@ -186,6 +191,7 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
     }
     c->client_fd = client_fd;
     c->profile = profile;
+    c->replace_partitions = view->replace_partitions;
     snprintf(c->path, sizeof(c->path), "/dev/%s", view->selected->name);
     if (start(c, NULL, error)) return c;
     free(c->inventory);
@@ -193,11 +199,17 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
     return NULL;
 }
 
+bool install_gui_account(install_gui_controller_t *c, const install_account_t *account) {
+    if (!c || c->writing || !c->passed || !install_account_valid(account)) return false;
+    c->account = *account;
+    return true;
+}
+
 bool install_gui_install(install_gui_controller_t *c, const char *confirmation, const char **error) {
     if (error) *error = NULL;
     if (!c || c->writing || !c->passed) return false;
     c->passed = false;
-    return confirmation && !strcmp(c->path, confirmation) && start(c, confirmation, error);
+    return confirmation && !strcmp(c->path, confirmation) && install_account_valid(&c->account) && start(c, confirmation, error);
 }
 
 int install_gui_fd(const install_gui_controller_t *c) {

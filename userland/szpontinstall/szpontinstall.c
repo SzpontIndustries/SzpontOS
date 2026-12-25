@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "szpontinstall.h"
 #include "install_interactive.h"
 
@@ -384,6 +385,11 @@ static void print_verification_summary(const install_request_t *request) {
 
 static int run(install_request_t request, const char *option) {
     install_mode_t mode = request.mode;
+    install_account_t account;
+    if ((mode == INSTALL_DEPLOY || mode == INSTALL_UEFI) && !geteuid()) {
+        if (!install_prompt_account(&account)) return 1;
+        request.account = &account;
+    }
     if (mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ALL)
         printf("File comparison profile: %s\n", request.profile == PROFILE_DESKTOP ? "desktop" : "cli");
     install_result_t r = install_run(&request, progress, &request);
@@ -641,7 +647,8 @@ int main(int argc, char **argv) {
                 mode == INSTALL_VERIFY_ALL ? "--verify-all" : "--dry-run");
         return 2;
     }
-    if (mode) return run((install_request_t){mode, disk, confirm, inventory_warning, profile}, option);
+    if (mode) return run((install_request_t){.mode = mode, .disk = disk, .confirm_erase = confirm,
+                                             .inventory_warning = inventory_warning, .profile = profile}, option);
     device_t *devices;
     int count = install_enumerate(&devices, inventory_warning);
     if (count < 0) {

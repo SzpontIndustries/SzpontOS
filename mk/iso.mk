@@ -42,14 +42,15 @@ PACK_INITRAMFS = python3 scripts/make_initramfs.py "$(ROOTFS_DIR)" "$@" \
 ifeq ($(PROFILE),cli)
 CLI_BINS := cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname
 CLI_TESTS := blockcheck compattest corecheck epolltest eventfdtest eventpollcheck ext2writecheck homecheck inotifytest kqueuetest processcheck ptytest sharedcheck shmtest signalfdtest sysfstest threadtest timerfdtest tmpfstest unixtest
-CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,free killall rename) \
+CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,free killall rename sudo) \
                $(addprefix $(ROOTFS_DIR)/usr/tbin/,$(filter-out blockcheck,$(CLI_TESTS)))
 .PHONY: cli-rootfs
 cli-rootfs:
 	@$(MAKE) -j$(JOBS) -C libc sysroot
 	@$(MAKE) -C userland sh init szpontinstall
 	@$(MAKE) -j$(JOBS) -C userland/bin $(CLI_TARGETS)
-	@awk '$$1 != "console"' $(ROOTFS_SKELETON_DIR)/etc/ttys > $(ROOTFS_DIR)/etc/ttys
+	@awk '$$1 == "serial" && $$4 == "onifdesktop" { $$4 = "on" } $$1 != "console"' \
+		$(ROOTFS_SKELETON_DIR)/etc/ttys > $(ROOTFS_DIR)/etc/ttys
 
 $(BUILD_DIR)/initramfs.tar: cli-rootfs
 	@$(PACK_INITRAMFS) --cli $(CLI_TESTS)

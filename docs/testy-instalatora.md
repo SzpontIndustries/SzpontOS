@@ -1099,7 +1099,7 @@ katalogu maszyny, z jednym `system.raw` i prywatnym `OVMF_VARS.fd`:
 2. `first`: bez ISO użytkownik `szpont` zapisuje w SzpontEdit losowy tekst
    w `/home/szpont/Documents/persistent.txt`. Po wylogowaniu i wyłączeniu
    maszyny host zapamiętuje rozmiar i SHA-256 całego `system.raw`.
-3. `live-return`: z tego samego ISO test naciska F8 i Enter (Check profile).
+3. `live-return`: z tego samego ISO test naciska F8 i Enter (Review installation).
    Po `GUI checking /dev/sda profile=desktop` wymaga dokładnie komunikatu
    `GUI select /dev/sda: /dev/sda: Existing partitions detected. Disk unchanged.`
    Ekran potwierdzenia, rozpoczęcie instalacji, utrata workera lub przekroczenie

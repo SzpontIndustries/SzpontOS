@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "install_accounts.h"
 
 typedef struct install_manifest install_manifest_t;
 typedef enum { PROFILE_CLI, PROFILE_DESKTOP } install_profile_t;
@@ -14,6 +15,7 @@ typedef struct {
 typedef struct {
     uint8_t ext2_uuid[16];
     char partuuid[37];
+    const install_account_t *account;
 } install_root_t;
 
 /* Owns a validated snapshot of the live manifest. Release with free(). */

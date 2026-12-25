@@ -9,16 +9,21 @@ domyślne `make iso` (obraz `build/szpontos.iso`). Instalator w obu obrazach
 korzysta z silnika `szpontinstall`. Desktopowe ISO zawiera też osobny manifest
 CLI bez środowiska graficznego. Oba profile używają tych samych plików UEFI.
 
-Podłącz pusty dysk o pojemności co najmniej 8706 MiB. Jeśli chcesz
+Podłącz dysk o pojemności co najmniej 8706 MiB. Instalacja używa całego dysku.
+Kreator graficzny umożliwia też zastąpienie istniejących partycji. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
 W QEMU `make run-installer-desktop` podłącza pełne ISO oraz osobny dysk
 `installer-uefi-desktop/system.raw`. Na ekranie logowania live wybierz
-**Install SzpontOS (F8)**. Po zamknięciu okna poczekaj na powrót ekranu
-logowania z wynikiem bieżącej próby. Po **Installation verified** wyłącz
-system przez **Power → Power off**. Uruchom `make run-installed-desktop`
+**Install SzpontOS (F8)**. Po **Installation verified** kliknij **Power off**
+w kreatorze lub wróć przez **Close** do ekranu logowania i wybierz
+**Power → Power off**. Uruchom `make run-installed-desktop`
 bez ISO. Oba cele akceptują ten sam parametr `DESKTOP_INSTALLER_DIR=...`.
+
+Na pulpicie live możesz też zamknąć otwarte okna i wybrać **SzpontOS Installer**
+z menu aplikacji. **Sign out and continue** kończy sesję i otwiera ten sam kreator
+co F8. Wybór dysku i potwierdzenie zapisu odbywają się dopiero w kreatorze.
 
 Aby odczytać kod zakończenia, uruchom instalator jako root w terminalu X11.
 Wykonaj całą linię i pozostaw terminal otwarty:
@@ -27,36 +32,41 @@ Wykonaj całą linię i pozostaw terminal otwarty:
 /usr/bin/szpontinstall-gui; echo $?
 ```
 
-Wybierz cały dysk i profil
-(domyślnie desktop). Tab przechodzi między listami, a strzałki zmieniają wybór.
-Lista istniejących partycji służy tylko do odczytu. **Refresh (F5)** odświeża
-inwentarz i usuwa wybór oraz poprzednie wskazówki. Tylko przy otwarciu okna
-kreator wybiera pierwszy dysk. Naciśnij Enter na liście dysków lub profili
-albo wybierz **Check profile**, aby sprawdzić pliki systemu i zobaczyć plan GPT.
-Po udanym sprawdzeniu wpisz pełną wyświetloną ścieżkę dysku i naciśnij Enter,
-aby rozpocząć instalację.
+1. Porównaj model i pojemność w **Target disk**, sprawdź **Current partitions**
+   i wybierz **Desktop** lub **Command line**. Tab przenosi fokus, strzałki
+   zmieniają wybór. **Refresh (F5)** ponownie wykrywa dyski i usuwa wybór celu.
+2. Jeśli dysk zawiera partycje, zabezpiecz dane i zaznacz **Replace existing partitions**
+   tylko w celu ponownej instalacji. Ta opcja obsługuje poprawną GPT lub podstawowe
+   partycje MBR. Nie można zastąpić partycji zamontowanych ani tylko do odczytu.
+3. Kliknij **Review installation** lub naciśnij Enter. Po sprawdzeniu plików
+   zobaczysz układ GPT: ESP FAT32, Ext2 z `/home` i pozostałe nieprzydzielone miejsce.
+4. **Zapis usuwa dane z całego wybranego dysku.** Wpisz w polu dokładną ścieżkę
+   dysku, np. `/dev/sda`. Kliknij aktywny przycisk **Erase and install** lub
+   naciśnij Enter. Pasek pokazuje postęp bieżącego etapu; procenty kopiowania
+   i weryfikacji dotyczą wpisów manifestu. Poczekaj na wynik weryfikacji.
 
 - **Wybór dysku i profilu:** Esc zamyka kreator z kodem `1`.
 - **Sprawdzanie (preflight):** Esc zamyka okno. Sprawdzenie nie zapisuje danych na dysku.
-- **Potwierdzenie:** Esc wraca do listy dysków. Kreator zachowuje dysk i profil,
-  ale usuwa wpisaną ścieżkę i podgląd. Błędna ścieżka, niedozwolony znak lub
-  nieudany start instalacji również wymagają nowego sprawdzenia i wpisania
+- **Potwierdzenie:** **Back** lub Esc wraca do listy dysków. Kreator zachowuje dysk i profil,
+  ale usuwa wpisaną ścieżkę, podgląd i zgodę na zastąpienie partycji. Zatwierdzenie
+  błędnej ścieżki Enterem lub nieudany start instalacji wymaga nowego sprawdzenia i wpisania
   całej ścieżki od początku. Zmiana inwentarza wymaga ponownego wyboru.
-- **Instalacja:** Esc lub zamknięcie okna usuwa je z ekranu, ale proces roboczy
-  kontynuuje zapis i weryfikację. Nie wyłączaj komputera.
+- **Instalacja:** po uruchomieniu przez F8 kreator pozostaje widoczny do końca zapisu
+  i weryfikacji. W trybie okienkowym Esc lub zamknięcie okna usuwa je z ekranu,
+  ale proces roboczy kontynuuje instalację. Nie wyłączaj komputera.
 - **Odmowa przed zapisem:** jeśli np. zmienił się inwentarz, a silnik potwierdził
   brak zmian na dysku i pomyślne lub zbędne sprzątanie, kreator odświeża listę
   dysków i pokazuje przyczynę odmowy. Sprawdź ponownie dysk i profil, wybierz
-  **Check profile** i po nowym preflight wpisz od początku pełną ścieżkę dysku.
+  **Review installation** i po nowym preflight wpisz od początku pełną ścieżkę dysku.
   Możliwy częściowy zapis, błąd sprzątania lub dziennika, utrata procesu albo
   brak pełnego wyniku końcowego wykluczają automatyczny powrót do wyboru.
 - **Wynik:** Esc zamyka okno.
 
-Po odmowie **Check profile** kreator wraca do wyboru bez pytania o wymazanie
+Po odmowie **Review installation** kreator wraca do wyboru bez pytania o wymazanie
 i bez otwierania dysku do zapisu. Wiersze pod listami pokazują przyczynę i dalszy krok:
 
-- **Existing partitions detected** — najpierw zabezpiecz dane. Do instalacji wybierz
-  inny pusty dysk. Aby sprawdzić wykryty dysk bez zapisu, użyj polecenia z okna,
+- **Existing partitions detected** — wybierz inny pusty dysk lub po zabezpieczeniu
+  danych zaznacz **Replace existing partitions**. Aby sprawdzić wykryty dysk bez zapisu, użyj polecenia z okna,
   np. `szpontinstall --inspect --disk /dev/sdc`. Dopiero jeśli inspekcja to zaleci,
   uruchom `--verify-all` z oryginalnego ISO z profilem zainstalowanego systemu.
   Desktop wymaga pełnego ISO.
@@ -68,7 +78,7 @@ i bez otwierania dysku do zapisu. Wiersze pod listami pokazują przyczynę i dal
   Pozostaw jego zawartość bez zmian.
 
 Zmiana dysku lub profilu usuwa wskazówkę. Po zmianie inwentarza ponownie wybierz
-dysk i uruchom **Check profile**. Polecenie inspekcji dotyczy tylko dysku
+dysk i uruchom **Review installation**. Polecenie inspekcji dotyczy tylko dysku
 sprawdzonego w danej próbie.
 
 Przy uruchomieniu w terminalu poczekaj na powrót do powłoki. Nawet po zamknięciu okna instalator czeka na
@@ -210,7 +220,9 @@ Poprawna MBR lub GPT oznacza, że proponowany układ zastąpiłby istniejącą t
 
 ### Kontrola gotowości i rezerwacja dysku
 
-Jeśli `--preflight`, `--deploy`, `--install` lub kreator wykryją partycje na wybranym dysku (`existing partition nodes`), instalator zwróci kod `1` i potwierdzi, że nie zmienił dysku. **Najpierw zabezpiecz dane.** Do nowej instalacji możesz wybrać inny pusty dysk. Aby sprawdzić zawartość wybranego urządzenia bez zapisu, użyj wskazanego polecenia, np. `szpontinstall --inspect --disk /dev/sdb` dla drugiego dysku. Uruchom `--verify-all` tylko wtedy, gdy zaleci to inspekcja. Użyj oryginalnego ISO i profilu systemu na dysku, który może się różnić od wybranego do nowej instalacji. Desktop wymaga pełnego ISO.
+Jeśli `--preflight`, `--deploy`, `--install` lub kreator terminalowy wykryją partycje na wybranym dysku (`existing partition nodes`), instalator zwróci kod `1` i potwierdzi, że nie zmienił dysku. **Najpierw zabezpiecz dane.** Do nowej instalacji możesz wybrać inny pusty dysk. Aby sprawdzić zawartość wybranego urządzenia bez zapisu, użyj wskazanego polecenia, np. `szpontinstall --inspect --disk /dev/sdb` dla drugiego dysku. Uruchom `--verify-all` tylko wtedy, gdy zaleci to inspekcja. Użyj oryginalnego ISO i profilu systemu na dysku, który może się różnić od wybranego do nowej instalacji. Desktop wymaga pełnego ISO.
+
+W GUI zaznaczenie **Replace existing partitions** wiąże zgodę z konkretnym spisem dysków i partycji. Po potwierdzeniu instalator uzyskuje wyłączną rezerwację `SZPONT_BLK_RESERVE_REPLACE` i jeszcze raz porównuje spis przed zapisem. Po weryfikacji obu kopii nowej GPT jądro publikuje nowe partycje w DevFS i SysFS w jednej operacji. Stare deskryptory nie uzyskują dostępu do nowych partycji o tych samych nazwach. Zwykła rezerwacja nie pozwala zastąpić istniejącej mapy.
 
 `--preflight` odczytuje stan dysku z SysFS, sprawdza manifest i pliki systemowe oraz zasoby UEFI. Przygotowuje w pamięci GPT, FAT32, konfigurację Limine i Ext2. Raport podaje geometrię dysku i partycji, wymagane i dostępne bloki oraz i-węzły Ext2 (z uwzględnieniem znacznika instalacji i rezerwy roota), a także wynik kontroli miejsca na ESP. Kod `0` i `Installation ready.` oznaczają gotowość; kod `1` oznacza odmowę ze wskazaniem przyczyny, np. zbyt małej pojemności, montowania, trybu tylko do odczytu lub istniejących węzłów partycji.
 

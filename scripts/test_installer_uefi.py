@@ -280,12 +280,16 @@ def gui_session(guest, profile, phase, count, device, mismatch):
     check_stages(output, (closed + "\n", f"__GUI_STATUS_{0 if installing else 1}\n"))
     if installing:
         log = guest.command("cat /var/log/szpontinstall-gui.log", timeout=40)
-        check_stages(log, (f"{device} Preflight passed:", "GPT: writing partition table",
-                           "ESP: writing and verifying UEFI boot files",
-                           f"Ext2: copying system {count}/{count} manifest entries",
-                           f"Ext2: verifying system {count}/{count} manifest entries",
-                           "Writing installation commit", "Verifying installation commit",
-                           "Cleaning up mountpoint", "Installation verified Disk installed. Cleanup: OK."))
+        # Each read-only check logs its own cleanup, including the cancelled
+        # review. Check the write sequence after the last successful check.
+        _, passed, installation = log.rpartition(f"{device} Preflight passed:")
+        require(passed, log)
+        check_stages(installation, (
+            "GPT: writing partition table", "ESP: writing and verifying UEFI boot files",
+            f"Ext2: copying system {count}/{count} manifest entries",
+            f"Ext2: verifying system {count}/{count} manifest entries",
+            "Writing installation commit", "Verifying installation commit",
+            "Cleaning up mountpoint", "Installation verified Disk installed. Cleanup: OK."))
     guest.poweroff()
 
 

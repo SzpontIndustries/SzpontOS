@@ -351,6 +351,7 @@ typedef struct {
     const device_t *inventory;
     int count;
     install_profile_t profile;
+    bool replace_partitions;
     install_progress_t progress;
     void *context;
 } run_t;
@@ -414,8 +415,8 @@ static install_error_t revalidate_inventory(run_t *run, const device_t *before,
     const device_t *current = NULL;
     for (int i = 0; i < count; i++)
         if (!strcmp(list[i].name, before->name)) current = &list[i];
-    install_error_t error = has_partition_nodes(list, count, before) ? INSTALL_EXISTING_NODES
-                                                                    : revalidate_disk(r, before, current);
+    install_error_t error = !run->replace_partitions && has_partition_nodes(list, count, before)
+        ? INSTALL_EXISTING_NODES : revalidate_disk(r, before, current);
     if (!inventory_matches(run, list, count)) error = INSTALL_CHANGED;
     if (!error && prepared) {
         for (int i = 0; i < count; i++) {
@@ -430,10 +431,16 @@ static install_error_t revalidate_inventory(run_t *run, const device_t *before,
     return error;
 }
 
-static install_error_t reserve(run_t *run, int fd, const device_t *before, bool fresh) {
-    if (ioctl(fd, SZPONT_BLK_RESERVE, NULL) != 0) return INSTALL_RESERVATION;
+static install_error_t reserve(run_t *run, int fd, const device_t *before, bool check_inventory) {
+    unsigned long command = run->replace_partitions ? SZPONT_BLK_RESERVE_REPLACE : SZPONT_BLK_RESERVE;
+    if (ioctl(fd, command, NULL) != 0) {
+        if (run->replace_partitions) run->result.detail = errno == ENOSPC
+            ? "No free partition slots. Reboot into the live ISO."
+            : "Cannot reserve disk for partition replacement.";
+        return INSTALL_RESERVATION;
+    }
     begin(run, STAGE_REVALIDATE);
-    if (fresh) return revalidate_inventory(run, before, NULL);
+    if (check_inventory) return revalidate_inventory(run, before, NULL);
     device_t current = {0};
     load_device(&current, before->name, &(inventory_read_t){0});
     return revalidate_disk(&run->result, before, &current);
@@ -597,7 +604,7 @@ static void aggregate_checks(install_result_t *r) {
 
 static install_error_t execute(run_t *run, install_mode_t mode, const char *disk,
                                const device_t *list, int count, install_target_t *target,
-                               install_manifest_t **manifest, install_boot_t **boot) {
+                               install_manifest_t **manifest, install_boot_t **boot, const install_account_t *account) {
     install_result_t *r = &run->result;
     bool deploy = mode == INSTALL_DEPLOY || mode == INSTALL_UEFI;
     bool preflight = mode == INSTALL_PREFLIGHT;
@@ -628,16 +635,28 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         r->table = d->table;
         if (deploy || preflight) {
             begin(run, STAGE_TARGET);
+            bool children = false;
             for (int i = 0; i < count; ++i) {
                 if (list[i].disk != d) continue;
+                children = true;
                 if (!strcmp(list[i].mounted, "1")) {
                     r->refusal = REFUSAL_MOUNTED;
                     r->detail = "disk or child partition is mounted";
                     return INSTALL_UNSAFE;
                 }
-                r->refusal = REFUSAL_PARTITIONS;
+                if (!run->replace_partitions) r->refusal = REFUSAL_PARTITIONS;
+                else if (strcmp(list[i].mounted, "0")) {
+                    r->refusal = REFUSAL_MOUNT_UNKNOWN;
+                    return INSTALL_UNSAFE;
+                } else if (strcmp(list[i].mode, "rw") || !list[i].partition ||
+                           !list[i].start || !list[i].size || list[i].sector != d->sector) {
+                    r->detail = "Read-only partition or invalid partition geometry.";
+                    return INSTALL_UNSAFE;
+                }
             }
             if (r->refusal == REFUSAL_PARTITIONS) return INSTALL_EXISTING_NODES;
+            if (run->replace_partitions && (!children || (strcmp(d->table, "gpt") && strcmp(d->table, "mbr"))))
+                return INSTALL_CHANGED;
             if (install_target_check()) {
                 r->refusal = REFUSAL_MOUNTPOINT;
                 return INSTALL_TARGET;
@@ -691,6 +710,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     begin(run, STAGE_RESOLVE);
     r->detail = resolve_root(r, d->name, &prepared);
     if (r->detail) return INSTALL_ROOT;
+    prepared.root.account = account;
     return install_deploy(*manifest, r->root_path, &prepared.root, mode == INSTALL_UEFI,
                           target, deployment_progress, run) ? INSTALL_DEPLOYMENT : INSTALL_OK;
 }
@@ -714,6 +734,10 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     run.profile = request->profile;
     install_mode_t mode = request->mode;
     if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_UEFI) return *r;
+    if (request->replace_partitions) {
+        if (!inventory || inventory_count <= 0 || (mode != INSTALL_PREFLIGHT && mode != INSTALL_UEFI)) return *r;
+        run.replace_partitions = true;
+    }
     const char *path = request->disk;
     char disk[sizeof("/dev/") + sizeof(((device_t *)0)->name)];
     if (mode == INSTALL_VERIFY_SOURCE) {
@@ -729,6 +753,10 @@ install_result_t install_run_checked(const install_request_t *request, install_p
             return *r;
         }
     } else if (request->confirm_erase) return *r;
+    if ((mode == INSTALL_DEPLOY || mode == INSTALL_UEFI) && !install_account_valid(request->account)) {
+        r->detail = "A valid administrator account is required";
+        return *r;
+    }
 
     r->error = INSTALL_OK;
     device_t *list = NULL;
@@ -750,7 +778,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     install_boot_t *boot = NULL;
     install_target_t target = TARGET_UNOWNED;
     r->error = inventory_matches(&run, list, count)
-        ? execute(&run, mode, disk, list, count, &target, &manifest, &boot) : INSTALL_CHANGED;
+        ? execute(&run, mode, disk, list, count, &target, &manifest, &boot, request->account) : INSTALL_CHANGED;
     install_stage_t last = r->stage;
     begin(&run, STAGE_CLEANUP);
     int cleanup = install_target_release(&target);

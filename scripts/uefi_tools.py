@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Shared QEMU firmware, drive options and dependency checks."""
 import argparse
+from fnmatch import fnmatchcase
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
 
 
@@ -119,19 +123,47 @@ def descriptor_pair(executable, template):
     return firmware_pair(executable["filename"], template["filename"])
 
 
-def supports_q35(target):
-    return target["architecture"] == "x86_64" and any(
-        "q35" in machine or machine in ("*", "pc-*") for machine in target.get("machines", ["*"])
-    )
+def q35_alias(qemu):
+    try:
+        result = subprocess.run([qemu, '-machine', 'help'], check=True, timeout=5,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                encoding='utf-8')
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    # Other listed versions are supported machines, not necessarily the alias.
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r'\s*q35\s+.*\(alias of (pc-q35-[\w.-]+)\)\s*', line)
+        if match:
+            return match.group(1)
+    return None
 
 
-def compatible_descriptor(data):
+def supports_q35(targets, resolve_alias):
+    patterns = [pattern for target in targets if target['architecture'] == 'x86_64'
+                for pattern in target.get('machines', ['*'])]
+    if any(pattern in ('pc-*', 'pc-q35-*') or fnmatchcase('q35', pattern)
+           for pattern in patterns):
+        return True
+
+    # Skip patterns whose literal prefix already rules out the q35 family.
+    for pattern in patterns:
+        prefix = re.split(r'[*?\[]', pattern, maxsplit=1)[0]
+        if prefix.startswith('pc-q35-') or 'pc-q35-'.startswith(prefix):
+            name = resolve_alias()
+            if name is None:
+                return False
+            if fnmatchcase(name, pattern):
+                return True
+    return False
+
+
+def compatible_descriptor(data, resolve_alias):
     mapping = data['mapping']
     return ('uefi' in data['interface-types'] and
             not {'secure-boot', 'requires-smm'}.intersection(data.get('features', [])) and
-            any(supports_q35(target) for target in data['targets']) and
             mapping.get('device', 'flash') == 'flash' and
-            all(mapping[key].get('format', 'raw') == 'raw' for key in ('executable', 'nvram-template')))
+            all(mapping[key].get('format', 'raw') == 'raw' for key in ('executable', 'nvram-template')) and
+            supports_q35(data['targets'], resolve_alias))
 
 
 def firmware(qemu):
@@ -143,12 +175,16 @@ def firmware(qemu):
 
     errors = []
     if qemu:
+        @lru_cache(maxsize=1)
+        def resolve_alias():
+            return q35_alias(qemu)
+
         share = Path(qemu).resolve().parent.parent / "share"
         for descriptor in sorted(share.glob("*/firmware/*.json")):
             try:
                 data = json.loads(descriptor.read_text(encoding="utf-8"))
                 validate_descriptor(data)
-                if compatible_descriptor(data):
+                if compatible_descriptor(data, resolve_alias):
                     mapping = data['mapping']
                     return descriptor_pair(mapping['executable'], mapping['nvram-template'])
             except (OSError, ValueError, RuntimeError) as exc:

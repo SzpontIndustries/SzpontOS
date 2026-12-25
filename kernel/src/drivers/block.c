@@ -63,7 +63,7 @@ static int check_registry_locked(const block_device_t *disk, const block_device_
     return count > BLOCK_MAX_DEVICES - device_count ? -28 : 0;
 }
 
-static int preflight_partitions(const block_device_t *disk, block_device_t *parts, size_t count, bool replace) {
+static int preflight_batch(const block_device_t *disk, block_device_t *parts, size_t count, bool replace) {
     if (!disk || disk->parent || (!parts && count)) return -22;
     if (count > BLOCK_MAX_DEVICES) return -28;
     for (size_t i = 0; i < count; ++i) {
@@ -82,7 +82,7 @@ static int preflight_partitions(const block_device_t *disk, block_device_t *part
 }
 
 int block_preflight_partitions(const block_device_t *disk, block_device_t *parts, size_t count) {
-    return preflight_partitions(disk, parts, count, false);
+    return preflight_batch(disk, parts, count, false);
 }
 
 /* In private storage, initialize the unpublished device in its final storage
@@ -247,7 +247,7 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
             replace = disk;
         spinlock_release(&registry_lock);
     }
-    int rc = preflight_partitions(disk, parts, count, replace != NULL);
+    int rc = preflight_batch(disk, parts, count, replace != NULL);
     if (rc || !count) return rc;
 
     block_device_t *children = kmalloc(count * sizeof(*children));

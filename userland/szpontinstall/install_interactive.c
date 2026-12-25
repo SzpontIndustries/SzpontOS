@@ -3,6 +3,21 @@
 #include <stdlib.h>
 #include <string.h>
 #include "install_interactive.h"
+#include "../terminal_auth.h"
+
+bool install_prompt_account(install_account_t *account) {
+    char name[33], full[65], password[128], repeat[128];
+    const char *error = "Account setup requires complete input on a secure terminal.";
+    if (terminal_line("Full name: ", full, sizeof(full), false) &&
+        terminal_line("Username (lowercase, 1-32 characters): ", name, sizeof(name), false) &&
+        terminal_line("Password (10-126 bytes): ", password, sizeof(password), true) &&
+        terminal_line("Confirm password: ", repeat, sizeof(repeat), true))
+        error = install_account_prepare(account, name, full, password, repeat);
+    erase_secret(password, sizeof(password));
+    erase_secret(repeat, sizeof(repeat));
+    if (error) fprintf(stderr, "szpontinstall: %s\n", error);
+    return !error;
+}
 
 static void show_elapsed(FILE *out, int64_t start, int64_t now) {
     int64_t elapsed = now - start;
@@ -150,6 +165,9 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     if (strcmp(confirmation, path)) { puts("Confirmation did not match; installation cancelled."); free(devices); return 1; }
 
     install_request_t request = preflight;
+    install_account_t account;
+    if (!install_prompt_account(&account)) { free(devices); return 1; }
+    request.account = &account;
     request.mode = INSTALL_UEFI;
     request.confirm_erase = path;
     printf("\nInstalling on %s\n", path);

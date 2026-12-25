@@ -10,5 +10,6 @@ bool install_gui_filter(const void *native_event, unsigned long window, const ch
         XFlush(event->xmap.display);
         fprintf(stderr, "GUI ready %s\n", path);
     }
-    return event->type == KeyPress && event->xkey.send_event;
+    return (event->type == KeyPress || event->type == KeyRelease ||
+            event->type == ButtonPress || event->type == ButtonRelease) && event->xany.send_event;
 }

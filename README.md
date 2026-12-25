@@ -159,12 +159,14 @@ make bear
 **Trwała instalacja graficzna w QEMU** (QEMU x86_64 z oknem i OVMF):
 
 1. Uruchom `make run-installer-desktop`. Na ekranie logowania pełnego ISO
-   wybierz **Install SzpontOS (F8)** przed zalogowaniem.
-2. Wybierz pusty dysk i profil **Desktop**, następnie **Check profile**.
-   Sprawdź plan GPT. Wpisanie dokładnej ścieżki (domyślnie `/dev/sda`)
-   i Enter potwierdza wymazanie całego wybranego dysku.
-3. Poczekaj na **Installation verified** i **Cleanup: OK**. Naciśnij Esc,
-   a na ekranie logowania wybierz **Power → Power off** i potwierdź.
+   wybierz **Install SzpontOS (F8)**. Z pulpitu live zamknij otwarte okna i wybierz
+   w menu aplikacji **SzpontOS Installer → Sign out and continue**.
+2. Wybierz dysk i profil **Desktop**. Aby ponownie zainstalować system na
+   dysku z partycjami, po zabezpieczeniu danych zaznacz **Replace existing partitions**.
+   Kliknij **Review installation**, sprawdź plan GPT, wpisz dokładną ścieżkę
+   wybranego dysku (np. `/dev/sda`) i kliknij **Erase and install**.
+   **Instalacja usuwa dane z całego wybranego dysku, w tym z `/home`.**
+3. Po **Installation verified** i **Cleanup: OK** wybierz **Power off**.
 4. `make run-installed-desktop` uruchamia ten sam dysk bez ISO. Zaloguj się
    jako `szpont`, zapisz dokument w SzpontEdit w `/home/szpont/Documents/`,
    wyloguj się (Alt+Q), wyłącz system i ponownie uruchom ten sam cel.
@@ -260,6 +262,15 @@ przechodzi wtedy do kolejnego pliku w kolejności leksykograficznej. Jeśli nie
 znajdzie poprawnej pary, podaje nazwę pliku i ścieżkę błędnego pola, np.
 `targets[1].machines[0]`.
 
+Dla `x86_64` wzorzec glob z `machines` musi pasować do całej nazwy `q35`
+lub do nazwy maszyny, na którą wskazuje ten alias w wybranym QEMU. Wzorce
+`*`, `pc-*`, `q35` i `pc-q35-*` nie wymagają uruchamiania QEMU. W razie
+potrzeby autodetekcja wywołuje `QEMU -machine help` najwyżej raz (limit 5 s).
+Jeśli alias wskazuje na `pc-q35-9.2`, wzorzec `pc-q35-8.*` nie pasuje, nawet
+gdy QEMU obsługuje też wersję 8.1. Jeśli nie uda się ustalić celu aliasu,
+autodetekcja pomija niepotwierdzone wzorce i szuka dalej. Jawna para
+`OVMF_CODE` i `OVMF_VARS` ma pierwszeństwo i pomija autodetekcję.
+
 Autodetekcja wymaga niepustych ścieżek bezwzględnych w obu polach deskryptora
 QEMU: `mapping.executable.filename` i `mapping.nvram-template.filename`.
 Pomija błędne wpisy, nawet jeśli wskazane pliki istnieją w katalogu roboczym,
@@ -328,11 +339,14 @@ W systemie live wybierz jedną z metod:
   /usr/bin/szpontinstall-gui; echo $?
   ```
 
-  Wybierz dysk i profil (domyślnie desktop). Enter sprawdza plan bez zapisu.
-  Aby rozpocząć instalację, wpisz pełną ścieżkę dysku i naciśnij Enter.
+  Wybierz dysk i profil (domyślnie desktop). **Review installation** lub Enter
+  sprawdza plan bez zapisu. **Replace existing partitions** pozwala zastąpić
+  istniejące, niezamontowane partycje GPT lub podstawowe MBR. Aby rozpocząć
+  instalację, wpisz pełną ścieżkę dysku i kliknij **Erase and install** lub naciśnij Enter.
   Na ekranie potwierdzenia Esc wraca do wyboru, kasuje wpis i unieważnia plan.
   Na ekranie wyboru, podczas sprawdzania i na ekranie wyniku Esc zamyka okno.
-  **Podczas zapisu Esc zamyka okno, ale proces roboczy kontynuuje instalację.**
+  **Podczas zapisu kreator uruchomiony przez F8 pozostaje na ekranie.**
+  W trybie okienkowym Esc zamyka okno, ale proces roboczy kontynuuje instalację.
   Przy starcie przez F8 poczekaj na wynik na ekranie logowania. Przy starcie
   z terminala pozostaw go otwarty. Powłoka poczeka na zakończenie instalatora
   i natychmiast wypisze kod tej próby:

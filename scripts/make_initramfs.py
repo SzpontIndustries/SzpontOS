@@ -71,7 +71,8 @@ RUNTIME_DIRS = (b'dev', b'proc', b'sys', b'tmp', b'run', b'rescue', b'mnt', b'va
 # likewise belong to the running system; only the directories are installable.
 VOLATILE_PREFIXES = (b'var/lib/xkb/', b'var/log/')
 RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS) + VOLATILE_PREFIXES
-GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit')
+GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit', b'etc/passwd', b'etc/shadow',
+                   b'etc/group', b'etc/sudoers')
 MANIFEST = 'etc/szpontinstall.manifest'
 CLI_MANIFEST = 'cli.manifest'
 DEPLOYMENT_RECORD = struct.Struct('<IIHHHc256s104sx')
@@ -180,7 +181,7 @@ def deployment_members(members):
     selected = []
     for item in members:
         path = os.fsencode(item.name)
-        if path.startswith(RUNTIME_PREFIXES) or (path in GENERATED_FILES and item.isfile()):
+        if path.startswith(RUNTIME_PREFIXES) or path.startswith(b'home/') or (path in GENERATED_FILES and item.isfile()):
             continue
         selected.append(item)
     selected.sort(key=lambda item: os.fsencode(item.name))
@@ -215,7 +216,7 @@ def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
     commands = 'init sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
-    programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall'))
+    programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall', 'usr/bin/sudo'))
     for item in members:
         if item.name in programs or item.name.startswith(('lib/', 'etc/', 'home/', 'usr/tbin/')):
             yield item

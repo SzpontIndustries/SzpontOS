@@ -29,12 +29,16 @@
 #include <sys/ioctl.h>
 #include <mntent.h>
 #include <dirent.h>
+#include <pwd.h>
+#include <grp.h>
+#include "../terminal_auth.h"
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "boot_options.h"
 #include "root_device.h"
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
+static bool installed_system;
 
 static bool is_boot_directory(const char *path) {
     struct stat st;
@@ -161,7 +165,10 @@ static void boot_system_root(char *argv[]) {
         break;
     }
     struct statfs fs;
-    if (statfs("/", &fs) == 0 && fs.f_type == 0xef53) return;
+    if (statfs("/", &fs) == 0 && fs.f_type == 0xef53) {
+        installed_system = options.require_commit;
+        return;
+    }
     struct root_device root = find_root_device(options.partuuid);
     switch (root.status) {
     case ROOT_MISSING:
@@ -416,6 +423,26 @@ static pid_t start_session(session_t *sp) {
         char term_env[64];
         snprintf(term_env, sizeof(term_env), "TERM=%s", sp->type[0] ? sp->type : "xterm-256color");
 
+        /* A console switch or serial session must not bypass the greeter. */
+        if (installed_system && !sp->is_desktop) {
+            char name[64];
+            if (fd < 0 || !terminal_line("login: ", name, sizeof(name), false) ||
+                !terminal_authenticate(name, "Password: ")) {
+                fputs("Login incorrect\n", stderr);
+                sleep(2);
+                _exit(1);
+            }
+            struct passwd *pw = getpwnam(name);
+            if (!pw || pw->pw_uid < 1000 || initgroups(name, pw->pw_gid) ||
+                setgid(pw->pw_gid) || setuid(pw->pw_uid) || chdir(pw->pw_dir)) _exit(1);
+            if (setenv("USER", name, 1) || setenv("LOGNAME", name, 1) ||
+                setenv("HOME", pw->pw_dir, 1) || setenv("SHELL", pw->pw_shell, 1) ||
+                setenv("TERM", term_env + 5, 1) || setenv("ENV", "/etc/shrc", 1)) _exit(1);
+            execl(pw->pw_shell, "-sh", (char *)NULL);
+            _exit(127);
+        }
+        if (installed_system && access("/usr/bin/szpontlogin", X_OK)) _exit(127);
+
         char *envp[] = {
             "PATH=/bin:/usr/bin:/usr/tbin:/usr/local/bin:/usr/sbin:/sbin",
             "USER=root",
@@ -458,6 +485,7 @@ static pid_t start_session(session_t *sp) {
         exec_bin[sizeof(exec_bin) - 1] = '\0';
 
         execve(exec_bin, argv, envp);
+        if (installed_system) _exit(127);
 
         /* Fallback if execve failed */
         char *fallback_argv[] = {PATH_BSHELL, NULL};
@@ -476,6 +504,12 @@ static pid_t start_session(session_t *sp) {
 }
 
 static void parse_ttys(void) {
+    /* The full live ISO supplies the same /etc/ttys to both install profiles.
+     * In text mode /dev/console accepts both keyboard and COM1 input. A
+     * second serial shell would consume a subset of each command. */
+    bool graphical = g_boot_desktop && access(PATH_STARTX, X_OK) == 0;
+    for (session_t *s = g_sessions; s; s = s->next)
+        if (s->is_desktop) graphical = true;
     FILE *f = fopen(PATH_TTYS, "r");
     if (!f) {
         printf(COLOR_YELLOW "[INIT] Warning: %s not found. Using default console configuration." COLOR_RESET "\n", PATH_TTYS);
@@ -487,6 +521,7 @@ static void parse_ttys(void) {
         s1->next = g_sessions;
         g_sessions = s1;
 
+        if (!graphical) return;
         session_t *s2 = (session_t *)calloc(1, sizeof(session_t));
         strcpy(s2->device, "serial");
         strcpy(s2->command, PATH_BSHELL);
@@ -556,6 +591,8 @@ static void parse_ttys(void) {
         int flags = SE_OFF;
         if (strcmp(status, "on") == 0) {
             flags |= SE_ON;
+        } else if (strcmp(status, "onifdesktop") == 0 && graphical) {
+            flags |= SE_ON | SE_IFEXISTS;
         } else if (strcmp(status, "onifexists") == 0) {
             flags |= (SE_ON | SE_IFEXISTS);
         } else if (strcmp(status, "onifconsole") == 0) {

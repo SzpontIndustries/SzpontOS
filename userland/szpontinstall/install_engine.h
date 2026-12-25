@@ -19,6 +19,10 @@ typedef struct {
     const char *confirm_erase; /* exact disk path, required only for destructive modes */
     void (*inventory_warning)(const char *path); /* optional; NULL path for invalid name */
     install_profile_t profile; /* zero-initialized requests select CLI */
+    /* Explicit whole-disk replacement, only with a pinned inventory and
+     * PREFLIGHT/UEFI. Ordinary installs require a disk without partitions. */
+    bool replace_partitions;
+    const install_account_t *account; /* required for deployment, borrowed during the run */
 } install_request_t;
 
 typedef enum {

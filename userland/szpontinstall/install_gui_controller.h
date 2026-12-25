@@ -20,6 +20,8 @@ typedef struct {
     bool safe_to_reselect;
     char message[128], outcome[96];
     preview_result_t preview;
+    layout_t plan;
+    char root_path[40], partuuid[37];
 } install_gui_update_t;
 
 /* Snapshot the enumerated view and start a read-only check. The child closes
@@ -28,6 +30,7 @@ typedef struct {
  * functions optionally return a static log startup error via error. */
 install_gui_controller_t *install_gui_preflight(const install_view_t *view, install_profile_t profile,
                                                 int client_fd, const char **error);
+bool install_gui_account(install_gui_controller_t *controller, const install_account_t *account);
 /* Calls during preflight return false without interrupting it. After a successful
  * final preflight update, the first call consumes that result even for NULL, an
  * inexact path or worker startup failure. On success watch the new fd. On

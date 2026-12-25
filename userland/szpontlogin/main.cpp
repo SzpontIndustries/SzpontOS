@@ -4,6 +4,7 @@
  */
 
 #include <SzpontUI/SzpontUI.hpp>
+#include "../install_session.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -137,6 +138,8 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
             continue;
         }
 
+        struct spwd *record = getspnam(uname.c_str());
+        if (!record || !crypt_validhash(record->sp_pwdp)) continue;
         UserInfo u;
         u.username = uname;
         u.display_name = (pw->pw_gecos && *pw->pw_gecos) ? pw->pw_gecos : uname;
@@ -171,36 +174,10 @@ static bool authenticate_user(const std::string &username, const std::string &pa
     struct passwd *pw = getpwnam(username.c_str());
     if (!pw) return false;
 
-    if (out_pw) *out_pw = pw;
-
-    /* Retrieve password from /etc/shadow or /etc/passwd */
-    const char *stored = nullptr;
     struct spwd *sp = getspnam(username.c_str());
-    if (sp && sp->sp_pwdp) {
-        stored = sp->sp_pwdp;
-    } else if (pw->pw_passwd && strcmp(pw->pw_passwd, "x") != 0) {
-        stored = pw->pw_passwd;
-    }
-
-    if (!stored) return false;
-
-    /* Locked account: starts with '*' or '!' */
-    if (stored[0] == '*' || stored[0] == '!') return false;
-
-    /* Empty stored password allows empty login */
-    if (stored[0] == '\0') {
-        return password.empty();
-    }
-
-    if (password.empty()) return false;
-
-    /* Verify with crypt() */
-    char *hash = crypt(password.c_str(), stored);
-    if (hash && strcmp(hash, stored) == 0) {
-        return true;
-    }
-
-    return false;
+    if (!sp || password.find('\0') != std::string::npos || crypt_checkpass(password.c_str(), sp->sp_pwdp)) return false;
+    if (out_pw) *out_pw = pw;
+    return true;
 }
 
 class LoginView final : public Widget {
@@ -225,6 +202,7 @@ public:
         // The live boot payload is deliberately omitted from installed roots.
         installer_->set_visible(geteuid() == 0 && access("/szpontinstall/inventory", R_OK) == 0 &&
                                 access("/usr/bin/szpontinstall-gui", X_OK) == 0);
+        installer_->set_style(ButtonStyle::Primary);
         installer_->on_click.connect([this] { install(); });
 
         accounts_->on_selected.connect([this](int index) { choose_user(index); });
@@ -343,7 +321,8 @@ public:
         session_ = fork();
         if (!session_) {
             close(ConnectionNumber(X11Backend::instance().display()));
-            if (setsid() >= 0) execl("/usr/bin/szpontinstall-gui", "szpontinstall-gui", (char *)nullptr);
+            if (setsid() >= 0) execl("/usr/bin/szpontinstall-gui", "szpontinstall-gui", "--fullscreen",
+                                     ThemeManager::instance().is_dark() ? "dark" : "light", (char *)nullptr);
             _exit(125);
         }
         if (session_ < 0) return set_status("Cannot start the installer.", true);
@@ -508,6 +487,7 @@ private:
         if (chdir(user.home.c_str()) != 0 && chdir("/") != 0) fail();
         unsetenv("XDG_CONFIG_HOME");
         unsetenv("XDG_DATA_HOME");
+        if (installer_->is_visible() && setenv("SZPONT_LIVE_INSTALLER", "1", 1)) fail();
         if (setenv("HOME", user.home.c_str(), 1) || setenv("USER", user.username.c_str(), 1) ||
             setenv("LOGNAME", user.username.c_str(), 1) || setenv("SHELL", user.shell.c_str(), 1) ||
             setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1) ||
@@ -557,10 +537,21 @@ private:
         reply_ = -1;
 
         load_accounts();
-        const bool failed = launch_failed_ || result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
+        if (!installing_ && !launch_failed_ && result > 0 && WIFEXITED(status) &&
+            WEXITSTATUS(status) == INSTALL_SESSION_START && installer_->is_visible()) {
+            install();
+            if (session_ > 0) return;
+            window_.show();
+            focus_login();
+            return;
+        }
+        const bool power_off = installing_ && result > 0 && WIFEXITED(status) &&
+                               WEXITSTATUS(status) == INSTALL_SESSION_POWER_OFF;
+        const bool failed = !power_off && (launch_failed_ || result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0);
         if (installing_) {
             const bool closed = result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 1;
-            set_status(!failed ? "Installation verified. Power off and remove the ISO." :
+            set_status(power_off ? "Installation verified. Shutting down..." :
+                       !failed ? "Installation verified. Power off and remove the ISO." :
                        closed ? "Installer closed without a verified installation." : "Installer failed.", failed);
             installing_ = false;
         } else {
@@ -571,6 +562,7 @@ private:
         tick();
         puts("[szpontlogin] Returned to sign-in.");
         fflush(stdout);
+        if (power_off && kill(1, SIGUSR2) != 0) set_status("Power off failed. Use the Power menu.", true);
     }
 
     SzpontUI::Window &window_;

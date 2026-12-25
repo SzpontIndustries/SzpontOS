@@ -1,46 +1,37 @@
-/*
- * SzpontOS - POSIX/XPG crypt(3) implementation
- * (C) Copyright by Szpont Industries. All rights reserved.
- */
-
+/* SzpontOS password records: PHC Argon2id, version 19. */
+#include <argon2.h>
 #include <crypt.h>
-#include <unistd.h>
 #include <string.h>
-#include <stdlib.h>
+#include <sys/random.h>
 
-static char g_crypt_result[128];
+/* Bound resource use before passing an on-disk record to the decoder. */
+int crypt_validhash(const char *encoded) {
+    static const char prefix[] = "$argon2id$v=19$m=19456,t=2,p=1$";
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (!encoded || strncmp(encoded, prefix, sizeof(prefix) - 1)) return 0;
+    const char *salt = encoded + sizeof(prefix) - 1;
+    return strlen(salt) == 66 && strspn(salt, alphabet) == 22 && salt[22] == '$' &&
+           strspn(salt + 23, alphabet) == 43 && strchr("AQgw", salt[21]) &&
+           strchr("AEIMQUYcgkosw048", salt[65]);
+}
 
-/*
- * Standard password hashing function.
- * Supports:
- * - Empty passwords ("")
- * - Direct matches (plaintext passwords in /etc/shadow or /etc/passwd)
- * - Basic DES/salt compatibility fallback
- */
+int crypt_checkpass(const char *key, const char *encoded) {
+    if (!key || !*key || !crypt_validhash(encoded)) return -1;
+    return argon2id_verify(encoded, key, strlen(key)) == ARGON2_OK ? 0 : -1;
+}
+
+int crypt_newhash(const char *key, char *out, size_t size) {
+    unsigned char salt[16];
+    if (!key || !*key || !out || getentropy(salt, sizeof(salt))) return -1;
+    if (argon2id_hash_encoded(2, 19456, 1, key, strlen(key), salt, sizeof(salt),
+                              32, out, size) != ARGON2_OK) return -1;
+    return crypt_checkpass(key, out);
+}
+
+/* Compatibility for consumers passing the complete shadow record as salt. */
 char *crypt(const char *key, const char *salt) {
-    if (!key)
-        return NULL;
-
-    if (!salt || salt[0] == '\0') {
-        if (key[0] == '\0') {
-            g_crypt_result[0] = '\0';
-            return g_crypt_result;
-        }
-        /* Non-empty key with empty salt must never match */
-        strncpy(g_crypt_result, "*!nomatch!*", sizeof(g_crypt_result) - 1);
-        g_crypt_result[sizeof(g_crypt_result) - 1] = '\0';
-        return g_crypt_result;
-    }
-
-    /* If key matches salt directly (plaintext stored password) */
-    if (strcmp(key, salt) == 0) {
-        strncpy(g_crypt_result, salt, sizeof(g_crypt_result) - 1);
-        g_crypt_result[sizeof(g_crypt_result) - 1] = '\0';
-        return g_crypt_result;
-    }
-
-    /* Fallback standard representation */
-    strncpy(g_crypt_result, key, sizeof(g_crypt_result) - 1);
-    g_crypt_result[sizeof(g_crypt_result) - 1] = '\0';
-    return g_crypt_result;
+    static char result[128];
+    if (crypt_checkpass(key, salt)) return NULL;
+    memmove(result, salt, strlen(salt) + 1);
+    return result;
 }

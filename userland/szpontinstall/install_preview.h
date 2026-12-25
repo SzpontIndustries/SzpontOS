@@ -12,6 +12,7 @@ typedef struct {
     int count;
     const device_t *selected;
     bool desktop;
+    bool replace_partitions;
 } install_view_t;
 
 /* Pointer-free so a worker may send the result to a UI process. */

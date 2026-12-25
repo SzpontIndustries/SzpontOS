@@ -8,6 +8,7 @@
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
+#include "../../install_session.h"
 #include <cstdio>
 #include <cstdlib>
 #include <signal.h>
@@ -156,7 +157,35 @@ private:
         wm_.activate_window(wm_.focused_client());
     }
 
+    void request_installer() {
+        // The greeter owns the privileged installer. End the live session first,
+        // without closing documents or passing it any user-controlled arguments.
+        if (!install_prompt_) {
+            install_prompt_ = std::make_unique<SzpontUI::Window>(Size{ui_px(484), ui_px(204)}, "Install SzpontOS");
+            install_prompt_->set_override_redirect(true);
+            install_dialog_ = std::make_shared<DialogPanel>();
+            install_prompt_->set_root_widget(install_dialog_);
+            install_prompt_->set_close_guard([this] { install_dialog_->dismiss(); return false; });
+            install_dialog_->on_dismissed.connect([this] {
+                install_prompt_->hide();
+                restore_focus();
+            });
+        }
+        install_prompt_->set_position({(size_.width - install_prompt_->width()) / 2,
+                                       (size_.height - install_prompt_->height()) / 2});
+        install_dialog_->present("Open the SzpontOS installer?",
+            "Sign out of the live desktop to continue.\nSave your work and close any open windows first.",
+            "Sign out and continue", [this] {
+                if (wm_.clients().empty()) app_.quit(INSTALL_SESSION_START);
+                else panel_.report("Close open windows before starting the installer");
+            });
+        install_prompt_->show();
+        focus_popup(*install_prompt_);
+    }
+
     void launch(const XdgApp &app) {
+        if (app.desktop_file == "/usr/share/applications/szpontinstall-gui.desktop" &&
+            getenv("SZPONT_LIVE_INSTALLER")) return request_installer();
         auto pid = app.launch(config_.terminal);
         if (pid > 0) children_.push_back(pid);
         else panel_.report("Could not start " + app.name);
@@ -227,6 +256,8 @@ private:
     PanelWindow panel_;
     LauncherWindow launcher_;
     SessionMenu session_;
+    std::unique_ptr<SzpontUI::Window> install_prompt_;
+    std::shared_ptr<DialogPanel> install_dialog_;
     Rect workarea_;
     int panel_height_{0};
     std::vector<pid_t> children_;

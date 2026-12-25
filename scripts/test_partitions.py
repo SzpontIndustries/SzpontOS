@@ -586,8 +586,10 @@ def deployment_host(folder, binary):
     (neighbor / 'mounted').write_text('0\n')
     table.write_text('mbr\n')
     child = work / 'block/sdc1'
-    child.mkdir()
-    (child / 'parent').write_text('sdc\n')
+    (child / 'queue').mkdir(parents=True)
+    for key, value in {'parent': 'sdc', 'partition': 1, 'size': 65536, 'start': 2048,
+                       'queue/logical_block_size': 512, 'ro': 0}.items():
+        (child / key).write_text(f'{value}\n')
     (child / 'mounted').write_text('1\n')
     gui_refusal('mounted')
     (child / 'mounted').write_text('0\n')

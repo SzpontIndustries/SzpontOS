@@ -1,5 +1,7 @@
 # SzpontOS Third-Party Packages & X11 Libraries Build Rules
 # Included by root Makefile
+include $(ROOT_DIR)/mk/argon2.mk
+$(SYSROOT_STAMP): $(ARGON_INPUTS)
 
 # ==============================================================================
 # Git submodules guard (single-shot fix): cryptic "No rule to make target

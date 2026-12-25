@@ -916,6 +916,29 @@ static void gui_refusal(install_refusal_t expected) {
     else assert(!strstr(u.preview.command, "--inspect"));
     assert(!install_gui_install(controller, "/dev/sdc", NULL) && !install_gui_finish(controller));
     assert(!activity->write_opens && !activity->mounts);
+    if (expected == REFUSAL_PARTITIONS) {
+        view.selected = install_disk_at(&view, 1);
+        view.replace_partitions = true;
+        scans = activity->scans;
+        controller = install_gui_preflight(&view, PROFILE_CLI, -1, NULL);
+        u = gui_result(controller, scans);
+        assert(u.success && u.plan.sector == 512 && u.plan.root_end > u.plan.root_start);
+
+        /* Losing an existing partition's mount information between review
+         * and confirmation invalidates the whole pinned replacement. */
+        assert(!unlink("block/sdc1/mounted"));
+        scans = activity->scans;
+        assert(install_gui_install(controller, "/dev/sdc", NULL));
+        u = gui_result(controller, scans);
+        assert(!u.success && u.safe_to_reselect && strstr(u.message, "disk inventory changed"));
+        assert(!install_gui_finish(controller));
+        install_refresh(&view, NULL);
+        assert(!view.replace_partitions);
+        view.selected = install_disk_at(&view, 1);
+        view.replace_partitions = true;
+        assert(install_preview(&view, PROFILE_CLI).refusal == REFUSAL_MOUNT_UNKNOWN);
+        assert(!activity->write_opens && !activity->mounts);
+    }
     install_refresh(&view, NULL);
     assert(!view.selected && !install_preview(&view, PROFILE_CLI).command[0]);
     free(view.devices);

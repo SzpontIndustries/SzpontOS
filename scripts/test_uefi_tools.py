@@ -727,6 +727,61 @@ class ToolTests(unittest.TestCase):
         self.variables.unlink()
         self.assertIn(str(self.variables), self.check("uefi", 1))
 
+    def write_machines(self, filename, machines, code=None):
+        target = {'architecture': 'x86_64'}
+        if machines is not None:
+            target['machines'] = machines
+        with patch.dict(self.descriptor['mapping']['executable'], filename=str(code or self.code)):
+            (self.descriptors / filename).write_text(json.dumps(dict(self.descriptor, targets=[target])))
+
+    def test_machine_fast_paths(self):
+        with patch('subprocess.run') as run:
+            for machines in (None, ['*'], ['pc-*'], ['q35'], ['pc-q35-*'], ['q?5'],
+                             ['pc-q35-8.1', 'pc-q35-*']):
+                with self.subTest(machines=machines):
+                    self.write_machines('00.json', machines)
+                    self.assertEqual(uefi_tools.check_tools('uefi'), (self.code, self.variables))
+            self.write_machines('00.json', ['pc-q35-8.1'])
+            os.environ.update(OVMF_CODE=str(self.variables), OVMF_VARS=str(self.code))
+            self.assertEqual(uefi_tools.check_tools('uefi'), (self.variables, self.code))
+            run.assert_not_called()
+
+    def test_machine_alias_selection(self):
+        alternate = self.bin.parent / 'alternate.fd'
+        alternate.write_bytes(b'other firmware')
+        self.write_machines('00.json', ['not-q35', 'pc-q350-*', 'unrelated-q35-machine',
+                                        'pc-q35-8.*', 'pc-q35-9.20'], alternate)
+        self.write_machines('02.json', ['*'], alternate)
+        help_text = ('pc-q35-8.1   Standard PC\n'
+                     'q35          Standard PC (Q35 + ICH9, 2009) (alias of pc-q35-9.2)\n')
+        for pattern in ('pc-q35-9.2', 'pc-q35-9.*', 'pc-*-9.[12]'):
+            with self.subTest(pattern=pattern), patch('subprocess.run') as run:
+                run.return_value.stdout = help_text
+                self.write_machines('01.json', [pattern])
+                self.assertEqual(uefi_tools.check_tools('uefi'), (self.code, self.variables))
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args[0], [str(self.bin / 'qemu-system-x86_64'),
+                                                        '-machine', 'help'])
+                self.assertGreater(run.call_args.kwargs['timeout'], 0)
+
+    def test_machine_alias_unavailable(self):
+        self.write_machines('00.json', ['pc-q35-8.*'])
+        self.write_machines('01.json', ['pc-q35-9.2'])
+        for error in (None, subprocess.TimeoutExpired('qemu', 5), OSError(), UnicodeError(),
+                      subprocess.CalledProcessError(1, 'qemu')):
+            with self.subTest(error=error), patch('subprocess.run', side_effect=error) as run:
+                run.return_value.stdout = 'pc-q35-9.2 Standard PC\nother (alias of pc-q35-8.1)\nq35 ???'
+                self.assertIn('No suitable x86_64 q35 UEFI descriptor', self.check('uefi', 1))
+                run.assert_called_once()
+        self.write_machines('02.json', ['pc-q35-*'])
+        with patch('subprocess.run', side_effect=subprocess.TimeoutExpired('qemu', 5)) as run:
+            self.assertEqual(uefi_tools.check_tools('uefi'), (self.code, self.variables))
+            run.assert_called_once()
+
+    def test_incompatible_machine_launcher_refusal(self):
+        self.write_machines('bad.json', ['not-q35', 'pc-q350-*', 'unrelated-q35-machine'])
+        self.assert_descriptor_refused('No suitable x86_64 q35 UEFI descriptor')
+
     def test_descriptor_structure(self):
         mapping = self.descriptor['mapping']
         target = self.descriptor['targets'][0]
@@ -807,13 +862,13 @@ class ToolTests(unittest.TestCase):
         os.chdir(self.bin.parent)
         with patch.dict(self.descriptor['mapping']['executable'], filename=self.code.name):
             (self.descriptors / 'bad.json').write_text(json.dumps(self.descriptor))
-        self.assert_descriptor_refused('OVMF_CODE')
+        self.assert_descriptor_refused('bad.json: OVMF_CODE')
 
     @patch.object(run_installer_qemu, 'DISK_SIZE', 512)
     def test_malformed_descriptor_launcher_refusal(self):
         self.descriptor['targets'].append({'architecture': 'x86_64', 'machines': '*'})
         (self.descriptors / 'bad.json').write_text(json.dumps(self.descriptor))
-        self.assert_descriptor_refused('targets[1].machines')
+        self.assert_descriptor_refused('bad.json: targets[1].machines')
 
     def assert_descriptor_refused(self, field):
         iso = self.bin.parent / 'live.iso'
@@ -830,7 +885,7 @@ class ToolTests(unittest.TestCase):
                         patch('os.execv') as execute, redirect_stdout(io.StringIO()):
                     with self.assertRaises(uefi_tools.DependencyError) as error:
                         run_installer_qemu.main()
-                    self.assertIn(f'bad.json: {field}', str(error.exception))
+                    self.assertIn(field, str(error.exception))
                     execute.assert_not_called()
                 self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, files)
 

@@ -39,7 +39,7 @@ toolchain-info:
 build: toolchain-info $(SYSROOT_STAMP) $(THIRDPARTY_STAMP) $(USERLAND_STAMP) $(MODULES_STAMP) $(KERNEL_ELF)
 
 KERNEL_SRCS := $(shell find $(ROOT_DIR)/kernel/src $(ROOT_DIR)/kernel/include $(ROOT_DIR)/kernel/arch -type f 2>/dev/null)
-LIBC_SRCS   := $(shell find $(ROOT_DIR)/libc/src $(ROOT_DIR)/libc/include -type f 2>/dev/null)
+LIBC_SRCS   := $(shell find $(ROOT_DIR)/libc/src $(ROOT_DIR)/libc/include $(ROOT_DIR)/kernel/include/uapi -type f 2>/dev/null)
 
 # Subsystem delegates
 # NOTE: kernel is independent of sysroot (freestanding, -nostdlib) so it may

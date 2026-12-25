@@ -97,7 +97,7 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
         e->path[0] == '/' || strlen(e->path) + sizeof(TARGET "/") > 256 ||
         (i && strcmp(e[-1].path, e->path) >= 0)) return false;
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;
-    if (!strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH) || !strcmp(e->path, MANIFEST)) return false;
+    if (install_account_path(e->path) || !strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH) || !strcmp(e->path, MANIFEST)) return false;
     if ((e->kind == 'l') != !!e->link[0] || (e->kind != 'f' && (e->size || e->crc))) return false;
     for (unsigned j = 0; j < sizeof(runtime) / sizeof(*runtime); j++) {
         size_t n = strlen(runtime[j]);
@@ -210,12 +210,16 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
         const entry_t *e = lookup(m, m->count, runtime[i]);
         if (!e || e->kind != 'd') return fail("missing or invalid required manifest entry", runtime[i]);
     }
-    static const char *const directories[] = {"etc", "bin"};
+    static const char *const directories[] = {"etc", "bin", "home"};
     for (unsigned i = 0; i < sizeof(directories) / sizeof(*directories); i++) {
         const entry_t *e = lookup(m, m->count, directories[i]);
-        if (!e || e->kind != 'd' || !valid_boot_permissions(e->uid, e->gid, e->mode))
+        if (!e || e->kind != 'd' || !valid_boot_permissions(e->uid, e->gid, e->mode) ||
+            (strcmp(e->path, "bin") && e->mode != 0755))
             return fail("invalid manifest entry: expected root:root directory without group or other write access", directories[i]);
     }
+    const entry_t *sudo = lookup(m, m->count, "usr/bin/sudo");
+    if (!sudo || sudo->kind != 'f' || !sudo->size || sudo->uid || sudo->gid || sudo->mode != 04755)
+        return fail("missing or invalid administrative executable", "usr/bin/sudo");
     const entry_t *init = lookup(m, m->count, "bin/init");
     if (!init || init->kind != 'f' || !valid_init_metadata(init->uid, init->gid, init->mode, init->size))
         return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", "bin/init");
@@ -300,8 +304,8 @@ install_manifest_t *install_manifest_load(install_profile_t profile) {
 
 bool install_requirements(const install_manifest_t *m, bool commit, install_requirements_t *out) {
     if (!m || !out) return false;
-    /* fstab and, for --install, the commit each need data and directory space. */
-    uint64_t generated = commit ? 2 : 1;
+    /* Four account files, eight home directories, fstab and optional marker. */
+    uint64_t generated = commit ? 14 : 13;
     install_requirements_t need = {2 * generated, generated + m->count};
     for (unsigned i = 0; i < m->count; i++) {
         const entry_t *e = &m->entries[i];
@@ -479,6 +483,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     if (fs.f_type != 0xef53 || fs.f_bsize != INSTALL_EXT2_BLOCK || memcmp(&fs.f_fsid, root->ext2_uuid, sizeof(fs.f_fsid)) ||
         !!(fs.f_flags & MS_RDONLY) != verify) return fail("unexpected Ext2 identity or mount mode", TARGET);
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
+        if (!install_accounts_verify(TARGET, root->account)) return fail("account verification failed", TARGET);
         if (commit_pass(root, verify)) return -1;
     } else {
         if (!verify) {
@@ -486,7 +491,9 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
             if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", TARGET);
             if (!install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
             if (populate(m, LIVE_ROOT, TARGET, false, progress, context)) return -1;
+            if (!install_accounts_write(TARGET, root->account)) return fail("account creation failed", TARGET);
         } else if (verify_files(m, progress, context)) return -1;
+        if (verify && !install_accounts_verify(TARGET, root->account)) return fail("account verification failed", TARGET);
         if (deploy_fstab(table, TARGET "/" FSTAB, verify)) return -1;
     }
     if (verify) return 0;
@@ -561,6 +568,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
         if (m && r->fstab == FSTAB_VALID && r->inspection != INSPECT_UNKNOWN) {
             if (progress) progress(context, VERIFY_SYSTEM, m->bytes, 0, m->count);
             int rc = verify_files(m, progress, context);
+            if (!rc && !install_accounts_verify(TARGET, NULL)) rc = fail("account verification failed", TARGET);
             r->files = rc == DEPLOY_IO ? FILES_IO : rc ? FILES_FAILED : FILES_MATCH;
         }
     }
@@ -574,6 +582,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
 int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,
                    bool commit, install_target_t *target, deploy_progress_t progress, void *context) {
     if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
+    if (!root || !install_account_valid(root->account)) return fail("invalid installation account", TARGET);
     fstab_t table;
     if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
     int rc = -1;

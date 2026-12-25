@@ -1,6 +1,7 @@
 # SzpontOS Freestanding C Standard Library (Libc) Makefile
 ROOT_DIR ?= $(abspath ..)
 include $(ROOT_DIR)/config.mk
+include $(ROOT_DIR)/mk/argon2.mk
 
 LIBC_C_SRCS := \
     $(ROOT_DIR)/libc/src/string/string.c \
@@ -67,7 +68,7 @@ LIBC_ASM_SRCS := \
 
 LIBC_C_OBJS   := $(patsubst $(ROOT_DIR)/libc/%.c, $(BUILD_DIR)/libc/%.o, $(LIBC_C_SRCS))
 LIBC_ASM_OBJS := $(patsubst $(ROOT_DIR)/libc/%.asm, $(BUILD_DIR)/libc/%.o, $(LIBC_ASM_SRCS))
-LIBC_OBJS     := $(LIBC_C_OBJS) $(LIBC_ASM_OBJS)
+LIBC_OBJS     := $(LIBC_C_OBJS) $(LIBC_ASM_OBJS) $(ARGON_OBJS)
 
 .PHONY: all libc sysroot
 
@@ -76,6 +77,11 @@ all: libc sysroot
 libc: $(CRT0_O) $(LIBC_A) $(LIBC_SO) $(LIBM_A) $(LIBM_SO) $(LIBDL_A)
 
 # Compile Libc C sources
+$(BUILD_DIR)/libc/src/stdlib/crypt.o: private USER_CFLAGS += -I$(ARGON_DIR)/include
+$(ARGON_OBJS): $(BUILD_DIR)/libc/argon2/%.o: $(ARGON_DIR)/src/%.c $(ARGON_INPUTS)
+	@mkdir -p $(dir $@)
+	@$(CC) $(USER_CFLAGS) -Wno-type-limits -DARGON2_NO_THREADS -fvisibility=hidden -I$(ARGON_DIR)/include -c $< -o $@
+
 $(BUILD_DIR)/libc/%.o: $(ROOT_DIR)/libc/%.c
 	@mkdir -p $(dir $@)
 	@echo "  [CC-LIBC] $<"

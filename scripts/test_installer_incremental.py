@@ -48,7 +48,7 @@ def prepare(root, desktop):
         prerequisites += ['libc/crti.o', 'libc/crtn.o', 'rootfs/usr/lib/libstdc++.so',
                           'rootfs/usr/lib/libszpontui.so']
         prerequisites += ['sysroot/usr/include/' + name for name in (
-            'X11/Xlib.h', 'SzpontUI/SzpontUI.hpp', 'SzpontUI/Platform/X11Backend.hpp',
+            'X11/Xlib.h', 'X11/keysym.h', 'SzpontUI/SzpontUI.hpp', 'SzpontUI/Platform/X11Backend.hpp',
             'cstdio', 'cstdlib')]
     for name in prerequisites:
         path = root / 'build' / name
@@ -110,6 +110,7 @@ def check(root, profile):
     edit('blockcheck.c', {'blockcheck'}, {BLOCK})
     if desktop:
         edit('install_gui.c', {'install_gui'}, {GUI})
+        edit('install_gui_widgets.h', {'InstallerWindow'}, {GUI})
         edit('InstallerWindow.cpp', {'InstallerWindow'}, {GUI})
     build(None, set(), set())
 
