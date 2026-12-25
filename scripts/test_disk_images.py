@@ -318,8 +318,8 @@ class FaultIntegrityTests(unittest.TestCase):
     cancellation = "[INIT] Could not cleanly unmount filesystem; shutdown cancelled: Input/output error"
     root_rw = "/dev/sda2 on / type ext2 (rw)"
     home_rw = "/dev/sda3 on /home type ext2 (rw)"
-    marker_stat = "/bin/ls --numeric-stat /etc/flush-retry.txt"
-    marker_cat = "cat /etc/flush-retry.txt"
+    marker_stat = "/bin/ls --numeric-stat {marker}"
+    marker_cat = "cat {marker}"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -333,33 +333,43 @@ class FaultIntegrityTests(unittest.TestCase):
         self.reboot = Mock(boot="[BOOT] Starting /bin/init from /dev/sda2 as PID 1")
         self.responses = {
             "mount": self.root_rw + "\n" + self.home_rw,
-            self.marker_stat: f"{self.marker_stat}\n0 0 100644 12 /etc/flush-retry.txt\n__PART_STATUS_0\n",
+            self.marker_stat: f"{self.marker_stat}\n0 0 100644 12 {{marker}}\n__PART_STATUS_0\n",
             self.marker_cat: f"{self.marker_cat}\nflush-retry\n__PART_STATUS_0\n",
-            "echo reboot-write > /home/szpont/reboot-write.txt": "",
+            "echo reboot-write > {new_file}": "",
         }
-        self.reboot.command.side_effect = self.responses.__getitem__
         self.reboot.poweroff.return_value = "VFS: Unmounted '/home'\nRemounted '/' read-only\nPower down machine"
         self.parts = [{"start": 35, "end": 38},
                       {"number": 2, "start": 40, "end": 49, "partuuid": "guid"},
                       {"number": 3, "start": 52, "end": 59}]
 
     def exercise(self, scenario, sector=None, stage=None, failure=None, *, cancellation=None,
-                 mounts=None, contents="flush-retry", persisted=b"flush-retry\n", reboot_sector=None):
+                 mounts=None, contents="flush-retry", persisted=b"flush-retry\n", reboot_sector=None,
+                 reboot_marker=b"flush-retry\n", reboot_write=b"reboot-write\n"):
         shutdown = scenario is not test_uefi.flush_failure
         home = scenario is test_uefi.home_shutdown_failure
+        prefix = "home-shutdown" if home else "shutdown"
+        paths = dict(marker="/home/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt",
+                     new_file="/etc/reboot-write.txt" if home else "/home/szpont/reboot-write.txt")
+        responses = {cmd.format(**paths): reply.format(**paths) for cmd, reply in self.responses.items()}
+        self.reboot.reset_mock()
+        self.reboot.command.side_effect = responses.__getitem__
         self.boots.clear()
 
         @contextmanager
         def session(build, image, variables, code, cpus, phase, **options):
             self.assertNotEqual(image, self.image)
             self.boots.append((image, variables, phase))
-            if phase == "shutdown-reboot":
+            if phase == f"{prefix}-reboot":
                 self.assertEqual(options, {})
-                self.assertEqual(self.boots[0], (image, variables, "shutdown-error"))
+                self.assertEqual(self.boots[0], (image, variables, f"{prefix}-error"))
                 self.assertEqual(check.call_count, 2)
                 with image.open("rb") as disk:
                     disk.seek(40 * 512)
                     self.assertEqual(disk.read(4), b"root")
+                    disk.seek(52 * 512)
+                    self.assertEqual(disk.read(4), b"home")
+                if stage == "reboot":
+                    raise failure
                 self.reboot.log = build / f"uefi-{cpus}cpu-{phase}.log"
                 yield self.reboot
                 if reboot_sector is not None:
@@ -373,7 +383,7 @@ class FaultIntegrityTests(unittest.TestCase):
                 guest.until.return_value = "Root flush failed; shutdown cancelled"
                 guest.command.side_effect = {
                     "umount /home": "", "echo flush-retry > /etc/flush-retry.txt": "",
-                    "mount": self.root_rw, self.marker_cat: contents,
+                    "mount": self.root_rw, "cat /etc/flush-retry.txt": contents,
                 }.__getitem__
                 guest.poweroff.return_value = "Remounted '/' read-only\nPower down machine"
                 if home:
@@ -418,38 +428,47 @@ class FaultIntegrityTests(unittest.TestCase):
                 if stage == "close":
                     raise failure
 
-        extract, check, run = Mock(), Mock(), Mock(return_value=Mock(stdout=persisted))
-        if shutdown and not home:
-            run.side_effect = [Mock(stdout=persisted), Mock(stdout=persisted), Mock(stdout=b"reboot-write\n")]
+        extract, check, run = Mock(), Mock(), Mock()
+        after = [reboot_write, reboot_marker] if home else [reboot_marker, reboot_write]
+        run.side_effect = [Mock(stdout=data) for data in [persisted, *after]]
         baseline = Mock(wraps=image_baseline)
         with patch.multiple(test_uefi, UefiGuest=session, extract=extract, check_ext2=check, run=run,
                             image_baseline=baseline):
             scenario(self.folder, self.image, self.folder, self.parts, None, self.template)
         baseline.assert_called_once()
-        if shutdown and not home:
+        if shutdown:
             self.assertEqual(len(self.boots), 2)
-            self.reboot.command.assert_has_calls([call(command) for command in self.responses])
+            self.reboot.command.assert_has_calls([call(command) for command in responses])
             self.reboot.poweroff.assert_called_once()
             self.assertEqual([args.args[1] for args in extract.call_args_list], self.parts[1:] * 2)
             self.assertEqual(check.call_args_list, [call(args.args[2]) for args in extract.call_args_list])
-            self.assertEqual([args.args[2] for args in run.call_args_list],
-                             ["cat /etc/flush-retry.txt"] * 2 + ["cat /szpont/reboot-write.txt"])
-        if home:
-            self.assertEqual([args.args[1] for args in extract.call_args_list], self.parts[1:])
-            root_image, home_image = [args.args[2] for args in extract.call_args_list]
-            self.assertNotEqual(root_image, home_image)
-            self.assertEqual(check.call_args_list, [call(root_image), call(home_image)])
-            run.assert_called_once_with("debugfs", "-R", "cat /szpont/flush-retry.txt", home_image,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            images = [args.args[2] for args in extract.call_args_list]
+            self.assertEqual(len(set(images)), 4)
+            marker = "/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt"
+            files = [(marker, images[1] if home else images[0]),
+                     ("/etc/reboot-write.txt" if home else marker, images[2]),
+                     (marker if home else "/szpont/reboot-write.txt", images[3])]
+            self.assertEqual(run.call_args_list, [
+                call("debugfs", "-R", f"cat {path}", disk, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                for path, disk in files])
 
     def test_shutdown_reboot_integrity_gate(self):
-        for options, error, boots in [({"sector": 35}, "before root", 1),
-                                      ({"persisted": b"flush-retry"}, "did not preserve", 1),
-                                      ({"reboot_sector": 60}, "after home", 2)]:
-            with self.subTest(options=options):
-                with self.assertRaisesRegex(RuntimeError, error):
-                    self.exercise(test_uefi.shutdown_failure, **options)
-                self.assertEqual(len(self.boots), boots)
+        for scenario in self.scenarios[1:]:
+            for options, error, boots in [({"sector": 35}, "before root", 1),
+                                          ({"persisted": b"flush-retry"}, "did not preserve", 1),
+                                          ({"reboot_sector": 60}, "after home", 2),
+                                          ({"reboot_marker": b""}, "did not preserve .*flush-retry", 2),
+                                          ({"reboot_write": b""}, "did not preserve .*reboot-write", 2),
+                                          ({"stage": "reboot", "failure": TimeoutError("startup")}, "startup", 2)]:
+                with self.subTest(scenario=scenario.__name__, options=options):
+                    with self.assertRaisesRegex((RuntimeError, TimeoutError), error) as caught:
+                        self.exercise(scenario, **options)
+                    self.assertEqual(len(self.boots), boots)
+                    self.assert_phase_log(caught.exception)
+
+    def assert_phase_log(self, error):
+        log = self.folder / f"uefi-4cpu-{self.boots[-1][2]}.log"
+        self.assertIn(str(log), "\n".join([str(error), *getattr(error, "__notes__", [])]))
 
     def test_shutdown_reboot_rejects_bad_guest_state(self):
         for boot, replies, error in [
@@ -458,26 +477,33 @@ class FaultIntegrityTests(unittest.TestCase):
             (self.reboot.boot, {"mount": self.home_rw}, "root not rw"),
             (self.reboot.boot, {"mount": self.root_rw}, "/home not rw"),
         ]:
-            with self.subTest(error=error), patch.dict(self.responses, replies), patch.object(self.reboot, "boot", boot):
-                with self.assertRaisesRegex(RuntimeError, error):
-                    self.exercise(test_uefi.shutdown_failure)
+            with patch.dict(self.responses, replies), patch.object(self.reboot, "boot", boot):
+                for scenario in self.scenarios[1:]:
+                    with self.subTest(scenario=scenario.__name__, error=error):
+                        with self.assertRaisesRegex(RuntimeError, error) as caught:
+                            self.exercise(scenario)
+                        self.assert_phase_log(caught.exception)
         self.reboot.poweroff.return_value = "Power down machine"
-        with self.assertRaisesRegex(RuntimeError, "unclean poweroff"):
-            self.exercise(test_uefi.shutdown_failure)
+        for scenario in self.scenarios[1:]:
+            with self.assertRaisesRegex(RuntimeError, "unclean poweroff"):
+                self.exercise(scenario)
 
     def test_shutdown_reboot_rejects_invalid_marker(self):
         for command, data, error in [
-            (self.marker_stat, "0 0 100644 13 /etc/flush-retry.txt\n", "size"),
+            (self.marker_stat, "0 0 100644 13 {marker}\n", "size"),
             (self.marker_stat, "0 0 100644 12 /tmp/flush-retry.txt\n", "metadata"),
-            (self.marker_stat, "0 0 120777 12 /etc/flush-retry.txt\n", "type"),
+            (self.marker_stat, "0 0 120777 12 {marker}\n", "type"),
             (self.marker_cat, "flush-retry", "content"),
             (self.marker_cat, "flush-retry\nextra\n", "content"),
             (self.marker_cat, "flush-wrong\n", "content"),
         ]:
             reply = f"{command}\n{data}__PART_STATUS_0\n"
-            with self.subTest(data=data), patch.dict(self.responses, {command: reply}):
-                with self.assertRaisesRegex(RuntimeError, f"incorrect marker {error}: /etc/flush-retry.txt"):
-                    self.exercise(test_uefi.shutdown_failure)
+            with patch.dict(self.responses, {command: reply}):
+                for scenario in self.scenarios[1:]:
+                    with self.subTest(scenario=scenario.__name__, data=data):
+                        with self.assertRaisesRegex(RuntimeError, f"incorrect marker {error}: .*flush-retry.txt") as caught:
+                            self.exercise(scenario)
+                        self.assert_phase_log(caught.exception)
 
     def test_home_shutdown_rejects_wrong_failure_mounts_and_data_loss(self):
         for options, error in [

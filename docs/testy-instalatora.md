@@ -619,15 +619,23 @@ awarii ponowny `poweroff` musi odmontować `/home` i przełączyć root na `ro`.
 Host sprawdza znacznik czystego Ext2 i `e2fsck -fn` na obu partycjach oraz
 porównuje bajty pliku odczytane przez `debugfs` z właściwej partycji.
 
-Po udanym ponowieniu `poweroff` w próbie błędu flush root host uruchamia tę samą
-kopię bez ISO, `blkdebug` i naprawy Ext2. Błąd którejkolwiek kontroli po pierwszej
+Po udanym ponowieniu `poweroff` w każdej próbie host uruchamia tę samą
+kopię z tym samym plikiem zmiennych UEFI, bez ISO, `blkdebug` i naprawy Ext2.
+Błąd którejkolwiek kontroli po pierwszej
 sesji blokuje rozruch. Obie sesje korzystają z jednej migawki chronionych zakresów.
-W drugim starcie (`uefi-4cpu-shutdown-reboot.log`) `/bin/init` z `/dev/sda2` musi
+W drugim starcie `/bin/init` z `/dev/sda2` musi
 działać jako PID 1 bez rescue, a root i `/home` z `/dev/sda3` muszą być `rw`.
 Gość tak samo jak w próbie CLI sprawdza przez `/bin/ls --numeric-stat` i `cat`
-zwykły plik `/etc/flush-retry.txt` (`flush-retry` z jednym LF, 12 bajtów),
-zapisuje `/home/szpont/reboot-write.txt` i wykonuje czysty `poweroff`. Host ponownie
-sprawdza oba woluminy Ext2 oraz dokładne bajty obu plików.
+zwykły plik (`flush-retry` z jednym LF, 12 bajtów), zapisuje `reboot-write` z LF
+na drugiej partycji i wykonuje czysty `poweroff`.
+
+| Próba | Znacznik sprzed awarii | Nowy zapis | Log drugiego startu |
+|---|---|---|---|
+| Flush root | `/etc/flush-retry.txt` | `/home/szpont/reboot-write.txt` | `uefi-4cpu-shutdown-reboot.log` |
+| Odmontowanie `/home` | `/home/szpont/flush-retry.txt` | `/etc/reboot-write.txt` | `uefi-4cpu-home-shutdown-reboot.log` |
+
+Host ponownie sprawdza oba woluminy Ext2 oraz dokładne bajty obu plików przez
+`debugfs`. Diagnostyka błędu wskazuje log odpowiedniej sesji.
 
 Po komunikacie `SzpontOS UEFI rescue:` przyczyny przejścia do powłoki ratunkowej
 szukaj we wcześniejszym komunikacie `[BOOT]` procesu PID 1. W rescue sprawdź

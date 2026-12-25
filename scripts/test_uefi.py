@@ -241,35 +241,54 @@ def flush_failure(build, image, folder, parts, code, template):
 
 
 def shutdown_failure(build, image, folder, parts, code, template):
-    candidate, session = shutdown_retry(build, image, folder, parts, code, template, home=False)
-    with session("shutdown-reboot") as guest:
-        require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot,
-                "disk init did not start after shutdown retry")
-        require("using rescue" not in guest.boot and "SzpontOS UEFI rescue:" not in guest.boot,
-                "entered rescue after shutdown retry")
-        mounts = guest.command("mount").splitlines()
-        require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after reboot")
-        require("/dev/sda3 on /home type ext2 (rw)" in mounts, "/home not rw after reboot")
-        path = "/etc/flush-retry.txt"
-        check_cli_marker(guest, path, "flush-retry")
-        guest.command("echo reboot-write > /home/szpont/reboot-write.txt")
-        output = guest.poweroff()
-        require("VFS: Unmounted '/home'" in output and "Remounted '/' read-only" in output
-                and "Power down machine" in output, "unclean poweroff after reboot")
-    check_shutdown_disk(candidate, parts, "shutdown-reboot", {
-        2: (path, b"flush-retry\n"), 3: ("/szpont/reboot-write.txt", b"reboot-write\n"),
-    })
-    print("PASS disk reboot and persistent write after shutdown retry", flush=True)
+    shutdown_recovery(build, image, folder, parts, code, template, home=False)
 
 
 def home_shutdown_failure(build, image, folder, parts, code, template):
-    shutdown_retry(build, image, folder, parts, code, template, home=True)
+    shutdown_recovery(build, image, folder, parts, code, template, home=True)
 
 
-def shutdown_retry(build, image, folder, parts, code, template, *, home):
+def shutdown_recovery(build, image, folder, parts, code, template, *, home):
     phase = "home-shutdown" if home else "shutdown"
     path = "/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt"
     guest_path = "/home" + path if home else path
+    marker = {3 if home else 2: (path, b"flush-retry\n")}
+    name = f"{phase}-error"
+    try:
+        candidate, session = shutdown_retry(build, image, folder, parts, code, template,
+                                            home=home, phase=phase, guest_path=guest_path)
+        check_shutdown_disk(candidate, parts, f"{phase}-retry", marker)
+        name = f"{phase}-reboot"
+        new_path = "/etc/reboot-write.txt" if home else "/szpont/reboot-write.txt"
+        shutdown_reboot(session, name, guest_path, new_path if home else "/home" + new_path)
+        check_shutdown_disk(candidate, parts, name, {
+            **marker, 2 if home else 3: (new_path, b"reboot-write\n"),
+        })
+    except Exception as exc:
+        log = build / f"uefi-4cpu-{name}.log"
+        if str(log) not in str(exc):
+            exc.add_note(f"UEFI {name}: see {log}")
+        raise
+    print(f"PASS {phase}: disk reboot and persistent write after shutdown retry", flush=True)
+
+
+def shutdown_reboot(session, name, marker, new_path):
+    with session(name) as guest:
+        require("using rescue" not in guest.boot and "SzpontOS UEFI rescue:" not in guest.boot,
+                "entered rescue after shutdown retry")
+        require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot,
+                "disk init did not start after shutdown retry")
+        mounts = guest.command("mount").splitlines()
+        require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after reboot")
+        require("/dev/sda3 on /home type ext2 (rw)" in mounts, "/home not rw after reboot")
+        check_cli_marker(guest, marker, "flush-retry")
+        guest.command(f"echo reboot-write > {new_path}")
+        output = guest.poweroff()
+        require("VFS: Unmounted '/home'" in output and "Remounted '/' read-only" in output
+                and "Power down machine" in output, "unclean poweroff after reboot")
+
+
+def shutdown_retry(build, image, folder, parts, code, template, *, home, phase, guest_path):
     candidate = folder / f"{phase}-error.img"
     sparse_copy(image, candidate)
     variables = folder / f"vars-{phase}.fd"
@@ -315,7 +334,6 @@ def shutdown_retry(build, image, folder, parts, code, template, *, home):
             if home:
                 require("VFS: Unmounted '/home'" in output, "retry did not unmount /home")
             require("Power down machine" in output and "Remounted '/' read-only" in output, "retry did not freeze root")
-    check_shutdown_disk(candidate, parts, f"{phase}-retry", {3 if home else 2: (path, b"flush-retry\n")})
     target = "/home unmount" if home else "root flush"
     print(f"PASS {target} failure cancels shutdown; retry flushes and powers off cleanly", flush=True)
     return candidate, session
