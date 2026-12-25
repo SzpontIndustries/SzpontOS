@@ -33,7 +33,7 @@ def fix_ownership(tarinfo):
         tarinfo.uname = tarinfo.gname = "root"
         if tarinfo.isdir():
             tarinfo.mode = 0o755
-        elif arcname in ("bin/sudo", "usr/bin/sudo", "bin/su", "usr/bin/su"):
+        elif arcname in ("bin/sudo", "usr/bin/sudo", "bin/su", "usr/bin/su", "usr/bin/passwd"):
             tarinfo.mode = 0o4755
         elif (arcname.startswith("bin/") or arcname.startswith("usr/sbin/") or
               arcname.startswith("usr/bin/") or arcname.startswith("usr/libexec/") or

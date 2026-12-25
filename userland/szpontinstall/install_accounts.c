@@ -1,12 +1,13 @@
 #include "install_accounts.h"
 #include <crypt.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-static bool identity_valid(const char *name, const char *full) {
+bool account_identity_valid(const char *name, const char *full) {
     static const char *const reserved[] = {"root", "daemon", "sshd", "wheel", "users", "szpont", "user", "nobody"};
     if (!name || !full || *name < 'a' || *name > 'z' || strnlen(name, 33) > 32 ||
         strspn(name, "abcdefghijklmnopqrstuvwxyz0123456789_-") != strlen(name)) return false;
@@ -19,14 +20,14 @@ static bool identity_valid(const char *name, const char *full) {
 }
 
 bool install_account_valid(const install_account_t *a) {
-    return a && identity_valid(a->name, a->full_name) && memchr(a->hash, 0, sizeof(a->hash)) &&
+    return a && account_identity_valid(a->name, a->full_name) && memchr(a->hash, 0, sizeof(a->hash)) &&
            crypt_validhash(a->hash);
 }
 
 const char *install_account_prepare(install_account_t *a, const char *name, const char *full,
                                     const char *password, const char *repeat) {
     *a = (install_account_t){0};
-    if (!identity_valid(name, full)) return "Invalid full name or invalid/reserved username.";
+    if (!account_identity_valid(name, full)) return "Invalid full name or invalid/reserved username.";
     if (!password || strlen(password) < 10 || strlen(password) > 126 || strpbrk(password, "\r\n"))
         return "Use a password of 10 to 126 bytes.";
     if (!repeat || strcmp(password, repeat)) return "Passwords do not match.";
@@ -47,7 +48,7 @@ static const struct { const char *path; mode_t mode; const char *format; } files
         "users:x:100:%s\n%s:x:1000:%s\n"},
     {"etc/sudoers", 0440, "root ALL=(ALL:ALL) ALL\n%%wheel ALL=(ALL:ALL) ALL\n"},
 };
-static const char *const dirs[] = {"", "/Documents", "/Desktop", "/Downloads", "/.config", "/Pictures", "/Music", "/Videos"};
+const char *const account_dirs[] = {"", "/Documents", "/Desktop", "/Downloads", "/.config", "/Pictures", "/Music", "/Videos", NULL};
 
 bool install_account_path(const char *path) {
     for (unsigned i = 0; i < sizeof(files)/sizeof(*files); ++i)
@@ -76,7 +77,7 @@ static bool read_record(const char *path, char *buf, size_t size) {
     return true;
 }
 
-static bool number(const char *text, unsigned *id) {
+bool account_number(const char *text, unsigned *id) {
     if (!text || !*text || *text == '0') return false;
     unsigned value = 0;
     for (; *text; ++text) {
@@ -97,8 +98,13 @@ static unsigned member(const install_accounts_t *a, const char *name) {
 /* System identities must match the live policy. Parse every variable field,
  * retaining record order (including supplementary group membership). */
 bool install_accounts_validate(install_accounts_t *a, const char *home) {
+    return account_plan_validate(a, home, NULL);
+}
+
+bool account_plan_validate(install_accounts_t *a, const char *home, const char *creating) {
     char buf[4096], path[256], names[KEEP_GROUPS][33];
     unsigned gids[KEEP_GROUPS], groups = 0, shadow = 0, admins = 0;
+    unsigned enabled = 0, extra[KEEP_USERS] = {0};
     a->count = 0;
     memset(a->users, 0, sizeof(a->users));
     if (!metadata(home, S_IFDIR | 0755, 0)) return false;
@@ -116,25 +122,29 @@ bool install_accounts_validate(install_accounts_t *a, const char *home) {
             if (!row || !*name || strlen(name) > 32) return false;
             unsigned bit = member(a, name);
             if (file == 1) {
-                if (!bit || (shadow & bit) || strcmp(row, "::::::") || strlen(password) >= 128 ||
-                    !crypt_validhash(password)) return false;
+                if (!bit || (shadow & bit) || strcmp(row, "::::::") || strlen(password) >= 128) return false;
+                if (strcmp(password, "!")) {
+                    if (!crypt_validhash(password)) return false;
+                    enabled |= bit;
+                }
                 shadow |= bit;
                 continue;
             }
             unsigned id;
-            if (strcmp(password, "x") || !number(strsep(&row, ":"), &id) || !row) return false;
+            if (strcmp(password, "x") || !account_number(strsep(&row, ":"), &id) || !row) return false;
             if (!file) {
                 unsigned gid;
-                if (bit || a->count == KEEP_USERS || id < 1000 || !number(strsep(&row, ":"), &gid) ||
+                if (bit || a->count == KEEP_USERS || id < 1000 || !account_number(strsep(&row, ":"), &gid) ||
                     (gid < 1000 && gid != 100)) return false;
                 char *full = strsep(&row, ":");
                 snprintf(path, sizeof(path), "/home/%s:/bin/sh", name);
-                if (!row || !identity_valid(name, full) || strcmp(row, path)) return false;
+                if (!row || !account_identity_valid(name, full) || strcmp(row, path)) return false;
                 for (unsigned i = 0; i < a->count; ++i) if (id == a->users[i].uid) return false;
                 struct stat st;
                 snprintf(path, sizeof(path), "%s/%s", home, name);
-                if (lstat(path, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 0722) != 0700 ||
-                    st.st_uid != id || st.st_gid != gid) return false;
+                if ((!creating || strcmp(creating, name)) &&
+                    (lstat(path, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 0722) != 0700 ||
+                     st.st_uid != id || st.st_gid != gid)) return false;
                 strcpy(a->users[a->count].name, name);
                 a->users[a->count].uid = id;
                 a->users[a->count++].gid = gid;
@@ -148,13 +158,15 @@ bool install_accounts_validate(install_accounts_t *a, const char *home) {
                 row += 5;
             } else if (id == 100) {
                 if (strcmp(name, "users")) return false;
-            } else if (id < 101 || !identity_valid(name, name)) return false;
+            } else if (id < 101 || !account_identity_valid(name, name)) return false;
             strcpy(names[groups], name);
             gids[groups++] = id;
             unsigned mask = 0;
             if (*row) while (row) {
                 bit = member(a, strsep(&row, ","));
                 if (!bit || (mask & bit)) return false;
+                unsigned index = __builtin_ctz(bit);
+                if (id != a->users[index].gid && ++extra[index] >= 32) return false;
                 mask |= bit;
             }
             if (id == 10) admins = mask;
@@ -165,12 +177,15 @@ bool install_accounts_validate(install_accounts_t *a, const char *home) {
         while (j < groups && gids[j] != a->users[i].gid) ++j;
         if (j == groups) return false;
     }
-    return admins && shadow == (1u << a->count) - 1;
+    return (!creating || member(a, creating)) && (admins & enabled) && shadow == (1u << a->count) - 1;
 }
 
 bool install_accounts_read(const char *root, install_accounts_t *a) {
     char path[256], policy[128], expected[128];
     memset(a, 0, sizeof(*a));
+    struct stat journal;
+    snprintf(path, sizeof(path), "%s" ACCOUNT_JOURNAL, root);
+    if (!lstat(path, &journal) || errno != ENOENT) return false;
     snprintf(path, sizeof(path), "%s/etc", root);
     if (!metadata(path, S_IFDIR | 0755, 0)) return false;
     for (unsigned i = 0; i < 4; ++i) {
@@ -225,8 +240,8 @@ static bool account_pass(const char *root, const install_account_t *expected, bo
             if (close(fd) || written != n || chown(path, 0, 0) || chmod(path, files[i].mode)) return false;
         } else if (strcmp(actual, text)) return false;
     }
-    for (unsigned i = 0; i < sizeof(dirs)/sizeof(*dirs); ++i) {
-        snprintf(path, sizeof(path), "%s/home/%s%s", root, a->name, dirs[i]);
+    for (unsigned i = 0; account_dirs[i]; ++i) {
+        snprintf(path, sizeof(path), "%s/home/%s%s", root, a->name, account_dirs[i]);
         if (create && (mkdir(path, 0700) || chown(path, 1000, 1000) || chmod(path, 0700))) return false;
         if (!metadata(path, S_IFDIR | 0700, 1000)) return false;
     }

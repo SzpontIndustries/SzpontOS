@@ -249,6 +249,7 @@ def cli_members(members):
     commands = 'init login sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
     programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall', 'usr/bin/sudo'))
+    programs.update('usr/bin/' + name for name in ('passwd', 'useradd', 'userdel', 'groupadd', 'id'))
     for item in members:
         if (item.name in programs or item.name in ('usr/share/X11', 'usr/share/X11/xkb') or
                 item.name.startswith(('lib/', 'etc/', 'home/', 'usr/tbin/', 'usr/share/zoneinfo',

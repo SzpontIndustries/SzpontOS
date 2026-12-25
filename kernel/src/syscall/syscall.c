@@ -648,27 +648,6 @@ static int64_t sys_close(int fd) {
     file_descriptor_t *f = fd_take(proc, fd);
     if (!f) return -9;
 
-    if (f && f->node) {
-        bool still_open = false;
-        for (int i = 0; i < MAX_FD; i++) {
-            if (proc->fds[i] && proc->fds[i]->node == f->node) {
-                still_open = true;
-                break;
-            }
-        }
-        if (!still_open) {
-            if (f->node->lock_type == 2 && f->node->lock_owner == proc->pid) {
-                f->node->lock_type = 0;
-                f->node->lock_owner = 0;
-            } else if (f->node->lock_type == 1) {
-                if (f->node->lock_count > 0)
-                    f->node->lock_count--;
-                if (f->node->lock_count == 0)
-                    f->node->lock_type = 0;
-            }
-        }
-    }
-
     fd_release(f);
     return 0;
 }
@@ -2890,87 +2869,24 @@ static int64_t sys_fdatasync(int fd) {
 static int64_t sys_flock(int fd, int operation) {
     process_t *proc = sched_get_current_process();
     thread_t *self = sched_get_current_thread();
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd])
-        return -9; /* -EBADF */
-
-    file_descriptor_t *f = proc->fds[fd];
-    if (!f || !f->node)
-        return -9; /* -EBADF */
-
-    int op = operation & ~4; /* Strip LOCK_NB (4) */
-    bool nonblock = (operation & 4) != 0;
-
-    if (op != 1 && op != 2 && op != 8) {
-        return -22; /* -EINVAL */
-    }
-
-    vfs_node_t *node = f->node;
-
-    if (op == 8) { /* LOCK_UN */
-        if (node->lock_type == 2 && node->lock_owner == proc->pid) {
-            node->lock_type = 0;
-            node->lock_owner = 0;
-        } else if (node->lock_type == 1) {
-            if (node->lock_count > 0)
-                node->lock_count--;
-            if (node->lock_count == 0)
-                node->lock_type = 0;
-        }
-        return 0;
-    }
-
-    if (op == 2) { /* LOCK_EX */
-        while (1) {
-            if (node->lock_type == 0) {
-                node->lock_type = 2;
-                node->lock_owner = proc->pid;
-                return 0;
-            }
-            if (node->lock_type == 2 && node->lock_owner == proc->pid) {
-                return 0;
-            }
-            if (nonblock) {
-                return -11; /* -EWOULDBLOCK / -EAGAIN */
-            }
-            uint32_t flock_mask = self ? self->blocked_signals : 0;
-            uint32_t flock_pend = proc->pending_signals;
-            if (self)
-                flock_pend |= self->thread_pending;
-            if (flock_pend & ~flock_mask) {
-                return -4; /* -EINTR */
+    file_descriptor_t *file = fd_get(proc, fd);
+    if (!file) return -9;
+    int op = operation & ~4;
+    int rc = -22;
+    if (file->node && (op == 1 || op == 2 || op == 8)) {
+        rc = fd_try_flock(file, op) ? 0 : -11;
+        while (rc == -11 && !(operation & 4)) {
+            uint32_t pending = proc->pending_signals | (self ? self->thread_pending : 0);
+            if (pending & ~(self ? self->blocked_signals : 0)) {
+                rc = -4;
+                break;
             }
             thread_sleep(2);
+            if (fd_try_flock(file, op)) rc = 0;
         }
     }
-
-    if (op == 1) { /* LOCK_SH */
-        while (1) {
-            if (node->lock_type == 0 || node->lock_type == 1) {
-                node->lock_type = 1;
-                node->lock_count++;
-                return 0;
-            }
-            if (node->lock_type == 2 && node->lock_owner == proc->pid) {
-                node->lock_type = 1;
-                node->lock_owner = 0;
-                node->lock_count = 1;
-                return 0;
-            }
-            if (nonblock) {
-                return -11; /* -EWOULDBLOCK / -EAGAIN */
-            }
-            uint32_t flock_mask = self ? self->blocked_signals : 0;
-            uint32_t flock_pend = proc->pending_signals;
-            if (self)
-                flock_pend |= self->thread_pending;
-            if (flock_pend & ~flock_mask) {
-                return -4; /* -EINTR */
-            }
-            thread_sleep(2);
-        }
-    }
-
-    return -22; /* -EINVAL */
+    fd_release(file);
+    return rc;
 }
 
 static int64_t sys_unlinkat(int dirfd, const char *pathname, int flags) {

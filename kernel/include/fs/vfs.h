@@ -118,9 +118,7 @@ typedef struct vfs_node {
     void *device_data;    /* Driver private data */
     struct vfs_node *ptr; /* Mount point or symlink redirection */
     /* Advisory lock state (flock) */
-    int lock_type;        /* 0 = unlocked, 1 = LOCK_SH, 2 = LOCK_EX */
-    int lock_count;       /* Number of shared lock holders */
-    pid_t lock_owner;     /* PID holding exclusive lock */
+    int lock_count;       /* -1 exclusive, otherwise number of shared holders */
     struct vfs_mount *mount;
     uint32_t nlink;
 } vfs_node_t;
@@ -131,6 +129,7 @@ typedef struct file_descriptor {
     uint32_t flags;
     uint32_t refcount;
     char *dir_path;
+    int flock_mode;
 } file_descriptor_t;
 
 typedef struct vfs_mount_info {
@@ -190,6 +189,7 @@ int vfs_chmod(const char *path, mode_t mode);
 int vfs_chown(const char *path, uid_t uid, gid_t gid);
 /* File descriptor lifecycle */
 void fd_release(file_descriptor_t *f);
+bool fd_try_flock(file_descriptor_t *file, int operation);
 /* Pin/detach an FD table entry against concurrent close. Final release calls
  * epoll_file_release before destroying the open file description. */
 file_descriptor_t *fd_get(struct process *proc, int fd);

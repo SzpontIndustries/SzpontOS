@@ -248,6 +248,7 @@ USER_USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/lspci \
     $(ROOTFS_DIR)/usr/bin/lsusb \
     $(ROOTFS_DIR)/usr/bin/sudo \
+    $(ROOTFS_DIR)/usr/bin/passwd \
     $(ROOTFS_DIR)/usr/bin/useradd \
     $(ROOTFS_DIR)/usr/bin/userdel \
     $(ROOTFS_DIR)/usr/bin/groupadd \

@@ -265,9 +265,12 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
             }
         }
     }
-    const entry_t *sudo = lookup(m, m->count, "usr/bin/sudo");
-    if (!sudo || sudo->kind != 'f' || !sudo->size || sudo->uid || sudo->gid || sudo->mode != 04755)
-        return fail("missing or invalid administrative executable", "usr/bin/sudo");
+    static const char *const tools[] = {"usr/bin/sudo", "usr/bin/passwd", "usr/bin/useradd", "usr/bin/userdel", "usr/bin/groupadd"};
+    for (unsigned i = 0; i < sizeof(tools)/sizeof(*tools); ++i) {
+        const entry_t *tool = lookup(m, m->count, tools[i]);
+        if (!tool || tool->kind != 'f' || !tool->size || tool->uid || tool->gid || tool->mode != (i < 2 ? 04755 : 0755))
+            return fail("missing or invalid administrative executable", tools[i]);
+    }
     static const char *const supervisors[] = {"bin/init", "bin/login"};
     for (unsigned i = 0; i < sizeof(supervisors) / sizeof(*supervisors); ++i) {
         const entry_t *e = lookup(m, m->count, supervisors[i]);

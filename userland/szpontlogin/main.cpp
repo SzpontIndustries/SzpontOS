@@ -6,6 +6,7 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include "../install_session.h"
 #include "../login_session.h"
+#include "../account_lock.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -110,6 +111,8 @@ static std::string make_monogram(const std::string &name) {
 
 static std::vector<UserInfo> discover_users(const LoginConfig &config) {
     std::vector<UserInfo> users;
+    int lock = account_lock(LOCK_SH);
+    if (lock < 0) return users;
     setpwent();
     struct passwd *pw = nullptr;
 
@@ -150,6 +153,7 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
         users.push_back(u);
     }
     endpwent();
+    close(lock);
 
     std::sort(users.begin(), users.end(), [&config](const UserInfo &a, const UserInfo &b) {
         const auto rank = [&](const UserInfo &user) {
@@ -435,10 +439,12 @@ private:
     void sign_in() {
         if (users_.empty() || session_ > 0) return;
         struct passwd *account = nullptr;
-        bool valid = authenticate_user(users_[selected_].username, password_->text(), &account);
+        int lock = account_lock(LOCK_SH);
+        bool valid = lock >= 0 && authenticate_user(users_[selected_].username, password_->text(), &account);
         password_->clear();
         if (!valid || !account ||
             (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid)) {
+            if (lock >= 0) close(lock);
             set_status("Sign-in failed. Check your password.", true);
             password_->set_focus();
             return;
@@ -447,14 +453,16 @@ private:
         // Fork before rendering again: getpwnam owns a single static record.
         int reply[2];
         if (session_parent(&runtime_) || pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) {
+            close(lock);
             set_status("The session could not be started.", true);
             return;
         }
         session_ = fork();
         if (session_ == 0) {
             close(reply[0]);
-            start_session(account, reply[1]);
+            start_session(account, reply[1], lock);
         }
+        close(lock);
         close(reply[1]);
         if (session_ < 0) {
             close(reply[0]);
@@ -466,7 +474,7 @@ private:
         window_.hide();
     }
 
-    [[noreturn]] void start_session(const struct passwd *account, int reply) {
+    [[noreturn]] void start_session(const struct passwd *account, int reply, int lock) {
         auto fail = [reply]() {
             int error = errno;
             write(reply, &error, sizeof(error));
@@ -475,6 +483,7 @@ private:
         auto *display = X11Backend::instance().display();
         close(ConnectionNumber(display));
         if (prepare_login_session(account, &runtime_, true, installer_->is_visible())) fail();
+        close(lock);
 
         std::vector<std::string> arguments;
         const auto &command = config_.session_command;

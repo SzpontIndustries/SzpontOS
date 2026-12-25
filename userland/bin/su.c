@@ -37,12 +37,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    struct passwd *pw = getpwnam(target_user);
-    if (!pw) {
-        fprintf(stderr, "su: user '%s' does not exist\n", target_user);
-        return 1;
-    }
-
+    int lock;
     /* If not root, check SUID and authenticate */
     if (real_uid != 0) {
         if (eff_uid != 0) {
@@ -50,14 +45,17 @@ int main(int argc, char *argv[]) {
             return 1;
         }
 
-        if (!terminal_authenticate(target_user, "Password: ")) {
+        lock = terminal_authenticate(target_user, "Password: ");
+        if (lock < 0) {
             fprintf(stderr, "su: Sorry\n");
             return 1;
         }
-    }
+    } else lock = account_lock(LOCK_SH);
 
     /* Change supplementary groups */
-    initgroups(pw->pw_name, pw->pw_gid);
+    struct passwd *pw = lock >= 0 ? getpwnam(target_user) : NULL;
+    if (!pw || initgroups(pw->pw_name, pw->pw_gid)) return 1;
+    close(lock);
 
     /* Change credentials */
     if (setgid(pw->pw_gid) != 0) {

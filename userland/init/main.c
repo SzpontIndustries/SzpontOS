@@ -32,6 +32,7 @@
 #include <termios.h>
 #include <sys/kd.h>
 #include "../login_session.h"
+#include "../account_store.h"
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "boot_options.h"
@@ -1193,6 +1194,10 @@ int main(int argc, char *argv[]) {
     }
 
     boot_system_root(argv);
+    while (policy == POLICY_INSTALLED && !account_recover()) {
+        fputs("[BOOT] Cannot recover account database; login disabled. Retrying.\n", stderr);
+        sleep(10);
+    }
     load_session_settings();
     snprintf(session_lang, sizeof(session_lang), "LANG=%s", getenv("LANG") ?: "C.UTF-8");
     snprintf(session_layout, sizeof(session_layout), "XKB_DEFAULT_LAYOUT=%s", getenv("XKB_DEFAULT_LAYOUT") ?: "us");

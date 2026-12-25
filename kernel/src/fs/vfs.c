@@ -1253,12 +1253,37 @@ int vfs_access(const char *path, int mode) {
     return 0;
 }
 
+/* Locks follow the open file description across dup/fork and are released
+ * on final close, including process teardown. Conversion drops the old lock. */
+bool fd_try_flock(file_descriptor_t *file, int operation) {
+    static spinlock_t guard = SPINLOCK_INIT;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&guard, &flags);
+    int *count = &file->node->lock_count;
+    if (file->flock_mode != operation) {
+        if (file->flock_mode == 1) --*count;
+        if (file->flock_mode == 2) *count = 0;
+        file->flock_mode = 0;
+        if (operation == 1 && *count >= 0) {
+            ++*count;
+            file->flock_mode = 1;
+        } else if (operation == 2 && !*count) {
+            *count = -1;
+            file->flock_mode = 2;
+        }
+    }
+    bool acquired = operation == 8 || operation == file->flock_mode;
+    spinlock_release_irqrestore(&guard, flags);
+    return acquired;
+}
+
 void fd_release(file_descriptor_t *f) {
     if (!f || (uintptr_t)f < 0xffff800000000000ULL)
         return;
     if (__atomic_sub_fetch(&f->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
         epoll_file_release(f);
         if (f->node && (uintptr_t)f->node >= 0xffff800000000000ULL) {
+            if (f->flock_mode) fd_try_flock(f, 8);
             if (f->node->flags == VFS_TYPE_BLOCKDEVICE) block_release_reservation(f);
             if ((f->node->flags == VFS_TYPE_PIPE) && f->node->device_data) {
                 pipe_chan_t *p = (pipe_chan_t *)f->node->device_data;

@@ -30,6 +30,16 @@ int main(int argc, char *argv[]) {
         printf(" egid=%d(%s)", (int)egid, egr ? egr->gr_name : "unknown");
     }
 
-    printf(" groups=%d(%s)\n", (int)gid, gname);
+    gid_t groups[32];
+    int count = getgroups(32, groups);
+    if (count < 0) { perror("id: getgroups"); return 1; }
+    gr = getgrgid(gid);
+    printf(" groups=%u(%s)", gid, gr ? gr->gr_name : "unknown");
+    for (int i = 0; i < count; ++i) {
+        if (groups[i] == gid) continue;
+        gr = getgrgid(groups[i]);
+        printf(",%u(%s)", groups[i], gr ? gr->gr_name : "unknown");
+    }
+    putchar('\n');
     return 0;
 }

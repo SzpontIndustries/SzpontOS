@@ -9,16 +9,24 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 
 static struct spwd g_spwd_entry;
 static char g_spwd_buf[512];
 static int g_spwd_fd = -1;
 
 void setspent(void) {
-    if (g_spwd_fd >= 0) {
-        close(g_spwd_fd);
-    }
-    g_spwd_fd = open(_PATH_SHADOW, O_RDONLY);
+    endspent();
+    /* Also protect consumers outside the login programs (e.g. sshd).
+     * Once open, the immutable inode pins this version across renames. */
+    int guard = open("/etc/sudoers", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (guard < 0) return;
+    struct stat st;
+    if (!flock(guard, LOCK_SH) && lstat("/etc/.accounts.redo", &st) && errno == ENOENT)
+        g_spwd_fd = open(_PATH_SHADOW, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(guard);
 }
 
 void endspent(void) {

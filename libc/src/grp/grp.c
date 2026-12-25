@@ -6,8 +6,8 @@
 #include <fcntl.h>
 
 static struct group g_group_entry;
-static char g_group_buf[512];
-static char *g_group_members[16];
+static char g_group_buf[1024];
+static char *g_group_members[18]; /* root + 16 installed users + NULL */
 static int g_group_fd = -1;
 
 void setgrent(void) {
@@ -71,7 +71,7 @@ struct group *getgrent(void) {
     /* Parse comma-separated members in fields[3] */
     int mem_count = 0;
     char *m = fields[3];
-    while (*m && mem_count < 15) {
+    while (*m && mem_count < 17) {
         g_group_members[mem_count++] = m;
         char *comma = strchr(m, ',');
         if (comma) {
@@ -124,12 +124,14 @@ int initgroups(const char *user, gid_t group) {
     groups[ngroups++] = group;
 
     setgrent();
+    if (g_group_fd < 0) return -1;
     struct group *gr;
-    while ((gr = getgrent()) != NULL && ngroups < 32) {
+    while ((gr = getgrent()) != NULL) {
         if (gr->gr_gid == group)
             continue;
         for (char **m = gr->gr_mem; m && *m; m++) {
             if (strcmp(*m, user) == 0) {
+                if (ngroups == 32) { endgrent(); return -1; }
                 groups[ngroups++] = gr->gr_gid;
                 break;
             }

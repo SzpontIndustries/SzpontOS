@@ -56,6 +56,7 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/lsusb \
     $(ROOTFS_DIR)/usr/bin/makaljer \
     $(ROOTFS_DIR)/usr/bin/nc \
+    $(ROOTFS_DIR)/usr/bin/passwd \
     $(ROOTFS_DIR)/usr/bin/readlink \
     $(ROOTFS_DIR)/usr/bin/rename \
     $(ROOTFS_DIR)/usr/bin/startx \
@@ -102,7 +103,15 @@ symlinks: $(BIN_PROGS) $(USR_BIN_PROGS)
 	@ln -sf /usr/bin/szpontdesktop $(ROOTFS_DIR)/bin/szpontdesktop
 	@ln -sf /usr/bin/makaljer $(ROOTFS_DIR)/bin/makaljer
 	@ln -sf /usr/bin/szpontdetected $(ROOTFS_DIR)/bin/szpontdetected
-	@chmod 4755 $(ROOTFS_DIR)/usr/bin/sudo $(ROOTFS_DIR)/bin/su 2>/dev/null || true
+	@chmod 4755 $(ROOTFS_DIR)/usr/bin/sudo $(ROOTFS_DIR)/usr/bin/passwd $(ROOTFS_DIR)/bin/su
+
+ACCOUNT_TOOLS := $(addprefix $(ROOTFS_DIR)/usr/bin/,passwd useradd userdel groupadd)
+ACCOUNT_SHARED := $(addprefix $(BUILD_DIR)/userland/bin/,account_store.o install_accounts.o)
+$(ACCOUNT_TOOLS): $(BUILD_DIR)/userland/bin/account_edit.o $(ACCOUNT_SHARED)
+$(BUILD_DIR)/userland/bin/account_store.o: $(ROOT_DIR)/userland/account_store.c
+$(BUILD_DIR)/userland/bin/install_accounts.o: $(ROOT_DIR)/userland/szpontinstall/install_accounts.c
+$(ACCOUNT_SHARED): | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
+	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(@:.o=.d) -isystem $(SYSROOT_DIR)/usr/include -c $< -o $@
 
 # Compile standard utility objects
 $(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/userland/bin/%.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
@@ -131,7 +140,7 @@ $(ROOTFS_DIR)/usr/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STA
 	@rm -f $@
 	@echo "  [LD]  $@"
 	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(filter-out $(CRT0_O),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
-	@chmod +x $@
+	@chmod $(if $(filter passwd sudo,$(@F)),4755,755) $@
 
 # Link standard test binaries
 $(ROOTFS_DIR)/usr/tbin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO)

@@ -147,6 +147,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    int lock = account_lock(LOCK_SH);
+    if (lock < 0) return 1;
     struct passwd *caller_pw = getpwuid(real_uid);
     if (!caller_pw || !caller_pw->pw_name || strlen(caller_pw->pw_name) >= 64) return 1;
     char caller_name[64];
@@ -239,13 +241,12 @@ int main(int argc, char *argv[]) {
         snprintf(prompt, sizeof(prompt), "[sudo] password for %s: ", caller_name);
 
         int attempts = 0;
-        bool authenticated = false;
+        close(lock);
+        lock = -1;
 
         while (attempts < 3) {
-            if (terminal_authenticate(caller_name, prompt)) {
-                authenticated = true;
-                break;
-            }
+            lock = terminal_authenticate(caller_name, prompt);
+            if (lock >= 0) break;
 
             attempts++;
             if (attempts < 3) {
@@ -253,11 +254,14 @@ int main(int argc, char *argv[]) {
             }
         }
 
-        if (!authenticated) {
+        if (lock < 0) {
             fprintf(stderr, "sudo: 3 incorrect password attempts\n");
             return 1;
         }
 
+        caller_pw = getpwuid(real_uid);
+        if (!caller_pw || strcmp(caller_pw->pw_name, caller_name) ||
+            !is_user_authorized(caller_name, real_uid)) return 1;
         update_timestamp(caller_name);
     } else if (real_uid != 0) {
         /* Refresh active timestamp */
@@ -336,6 +340,7 @@ int main(int argc, char *argv[]) {
     if (initgroups(target_pw->pw_name, target_gid_val) != 0) {
         return 1;
     }
+    close(lock);
     if (setgid(target_gid_val) != 0) {
         fprintf(stderr, "sudo: unable to set gid to %d\n", target_gid_val);
         return 1;

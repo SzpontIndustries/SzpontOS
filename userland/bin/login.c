@@ -19,21 +19,23 @@ int main(void) {
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &sane)) return 1;
     char name[64];
     for (;;) {
-        bool ok = terminal_line("login: ", name, sizeof(name), false) &&
-                  terminal_authenticate(name, "Password: ");
+        int lock = terminal_line("login: ", name, sizeof(name), false) ?
+                   terminal_authenticate(name, "Password: ") : -1;
         if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &sane)) return 1;
-        struct passwd *pw = ok ? getpwnam(name) : NULL;
+        struct passwd *pw = lock >= 0 ? getpwnam(name) : NULL;
         if (pw && pw->pw_uid >= 1000) {
             if (prepare_login_session(pw, &parent, false, false)) {
                 perror("login: cannot start session");
                 return 1;
             }
+            close(lock);
             char arg0[128];
             if (snprintf(arg0, sizeof(arg0), "-%s", strrchr(pw->pw_shell, '/') + 1) >= (int)sizeof(arg0)) return 1;
             execl(pw->pw_shell, arg0, (char *)NULL);
             perror("login: cannot execute shell");
             return 127;
         }
+        if (lock >= 0) close(lock);
         fputs("Login incorrect\n", stderr);
         sleep(2);
     }
