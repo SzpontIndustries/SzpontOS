@@ -1934,11 +1934,15 @@ def duplicate_root_rescue(build, image, folder, parts, code, template):
             sparse_copy(image, candidate)
             shutil.copyfile(template, variables)
             spare_gpt(image, spare, disk_id, esp_id, root_id)
+            disks = ((spare, "/dev/sda"), (candidate, "/dev/sdb")) if case == "duplicate" else ()
+            before = [(disk, device, fingerprint(disk)) for disk, device in disks]
             with UefiGuest(build, candidate, variables, code, 4, f"installer-root-{case}", spare=spare) as guest:
                 if case == "unique":
                     check_disk_boot(guest, guid, "/dev/sdb2")
                 else:
                     check_rescue(guest, "[BOOT] Ambiguous root PARTUUID; using rescue")
+            changed = [f"{disk.name} ({device})" for disk, device, digest in before if fingerprint(disk) != digest]
+            require(not changed, f"UEFI root PARTUUID: {case}: modified {', '.join(changed)}: {guest.log}")
         print(f"PASS UEFI root PARTUUID: {case}", flush=True)
 
 

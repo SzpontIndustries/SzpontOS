@@ -218,6 +218,68 @@ class CopyInterruption(unittest.TestCase):
             self.rescue(truncate=True)
 
 
+class DuplicateRootRescue(unittest.TestCase):
+    size = installer.MIB + 8192
+    root_start = 4096
+
+    def boot(self, case='duplicate', device=None, offset=None):
+        self.output = StringIO()
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(self.output), patch.multiple(
+                installer, UefiGuest=DEFAULT, root_guid_cases=DEFAULT, spare_gpt=DEFAULT,
+                sparse_copy=DEFAULT) as mocks:
+            folder = Path(tmp)
+            image = folder / 'installed.img'
+            parts = [{'partuuid': 'esp'}, {'partuuid': 'root', 'start': self.root_start // 512}]
+            mocks['root_guid_cases'].return_value = [(case, 'disk', 'esp', 'root' if case == 'duplicate' else 'other')]
+
+            def prepare(source, target, *ids):
+                with target.open('wb') as disk:
+                    disk.write(target.name.encode())
+                    disk.truncate(self.size)
+
+            mocks['sparse_copy'].side_effect = mocks['spare_gpt'].side_effect = prepare
+            session = mocks['UefiGuest'].return_value
+            guest = session.__enter__.return_value
+            guest.log = folder / f'installer-root-{case}.log'
+            if case == 'unique':
+                guest.boot = '[BOOT] Starting /bin/init from /dev/sdb2 as PID 1'
+                guest.command.side_effect = ['/dev/sdb2 on / type ext2 (rw)',
+                                             'root=PARTUUID=root rootfstype=ext2 rw szpontinstall.require_commit']
+            else:
+                guest.boot = '[BOOT] Ambiguous root PARTUUID; using rescue\nSzpontOS UEFI rescue:'
+                guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
+
+            def shutdown(*args):
+                if device:
+                    launch = mocks['UefiGuest'].call_args
+                    disk = {'/dev/sda': launch.kwargs['spare'], '/dev/sdb': launch.args[1]}[device]
+                    if offset is None:
+                        os.truncate(disk, self.size - 1)
+                    else:
+                        installer.flip_byte(disk, offset)
+
+            session.__exit__.side_effect = shutdown
+            installer.duplicate_root_rescue(folder, image, folder, parts, *make_firmware(folder))
+            session.__exit__.assert_called_once()
+            self.assertIn(f'PASS UEFI root PARTUUID: {case}', self.output.getvalue())
+
+    def test_unchanged_disks(self):
+        self.boot()
+
+    def test_unique_allows_root_write(self):
+        self.boot('unique', '/dev/sdb', self.root_start + 1024)
+
+    def test_duplicate_rejects_writes_and_truncation_on_either_disk(self):
+        for device, name in (('/dev/sda', 'spare.img'), ('/dev/sdb', 'disk.img')):
+            for offset in (512, self.root_start + 1024, self.size - 1, None):
+                with self.subTest(device=device, offset=offset):
+                    with self.assertRaises(RuntimeError) as error:
+                        self.boot(device=device, offset=offset)
+                    for text in ('UEFI root PARTUUID: duplicate', name, device, 'installer-root-duplicate.log'):
+                        self.assertIn(text, str(error.exception))
+                    self.assertNotIn('PASS', self.output.getvalue())
+
+
 class PowerLoss(unittest.TestCase):
     def serial_guest(self, data):
         guest = installer.Guest.__new__(installer.Guest)
