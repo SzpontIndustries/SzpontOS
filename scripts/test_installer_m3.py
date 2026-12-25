@@ -971,6 +971,69 @@ class M3Reporting(unittest.TestCase):
         path.unlink()
         self.assert_input_failure(path, blocked=True)
 
+    def assert_unsafe_report(self, iso, test_iso, reason):
+        with patch.object(tempfile, 'TemporaryDirectory') as workspace, \
+                patch.object(tempfile, 'NamedTemporaryFile') as temporary, \
+                patch.object(installer, 'Guest') as guest, \
+                self.assertRaisesRegex(SystemExit, f'^BLOCKED M3 preflight: .*{reason}') as error:
+            installer.qualify_m3(iso, test_iso)
+        self.assertIn(str(self.report), str(error.exception))
+        self.steps['m3_preflight'].assert_not_called()
+        workspace.assert_not_called()
+        temporary.assert_not_called()
+        guest.assert_not_called()
+        self.assertFalse(list(self.report.parent.glob('.m3-report-*')))
+
+    def test_report_is_main_iso(self):
+        self.report.write_bytes(b'ISO\x00payload')
+        for other in (None, self.test_iso):
+            with self.subTest(other=other):
+                self.assert_unsafe_report(self.report, other, 'conflicts with input')
+                self.assertEqual(self.report.read_bytes(), b'ISO\x00payload')
+
+    def test_future_report_aliases(self):
+        alias = self.iso.parent.parent / 'alias'
+        alias.symlink_to(self.iso.parent, target_is_directory=True)
+        self.test_iso.unlink()
+        self.test_iso.symlink_to(alias / self.report.name)
+        for path in (alias / self.report.name, self.test_iso.parent / '..' / 'cli' / self.report.name,
+                     self.test_iso):
+            with self.subTest(path=path):
+                self.assert_unsafe_report(self.iso, path, 'conflicts with input')
+                self.assertFalse(self.report.exists())
+
+    def test_report_shares_input_inode(self):
+        for path in self.inputs:
+            with self.subTest(path=path):
+                self.report.hardlink_to(path)
+                self.assert_unsafe_report(self.iso, self.test_iso, 'conflicts with input')
+                self.assertTrue(self.report.samefile(path))
+                self.report.unlink()
+
+    def test_report_symlink_and_non_regular_targets(self):
+        for target in (self.iso, self.iso.parent / 'missing'):
+            self.report.symlink_to(target)
+            self.assert_unsafe_report(self.iso, self.test_iso, 'regular file')
+            self.assertEqual(self.report.readlink(), target)
+            self.report.unlink()
+        os.mkfifo(self.report)
+        self.assert_unsafe_report(self.iso, self.test_iso, 'regular file')
+        self.assertTrue(self.report.is_fifo())
+
+    def test_report_identity_unavailable(self):
+        self.report.write_bytes(b'previous')
+        original = Path.stat
+
+        def denied(path, **kwargs):
+            if path == inaccessible:
+                raise PermissionError('metadata denied')
+            return original(path, **kwargs)
+
+        for inaccessible in (self.report, self.inputs[-1]):
+            with self.subTest(path=inaccessible), patch.object(Path, 'stat', denied):
+                self.assert_unsafe_report(self.iso, self.test_iso, 'identity.*metadata denied')
+                self.assertEqual(self.report.read_bytes(), b'previous')
+
     def test_reference_read_error(self):
         path = self.test_iso.parent / 'szpontos-kernel'
         fingerprint = installer.fingerprint

@@ -1491,6 +1491,28 @@ def m3_inputs(iso):
     return {"iso": iso, "kernel": iso.parent / "szpontos-kernel", "initramfs": iso.parent / "initramfs.tar"}
 
 
+def check_m3_report(report, paths):
+    def identity(path, *, follow_symlinks=True):
+        try:
+            try:
+                info = path.stat() if follow_symlinks else path.lstat()
+            except FileNotFoundError:
+                # A missing input (including a dangling link) may name the future report.
+                info = None
+            return path.resolve(), info
+        except (OSError, RuntimeError) as exc:
+            raise DependencyError(f"cannot establish identity of {path} for M3 report {report}: {exc}") from exc
+
+    destination, previous = identity(report, follow_symlinks=False)
+    if previous is not None and not stat.S_ISREG(previous.st_mode):
+        raise DependencyError(f"M3 report must be a regular file, not a symlink or special object: {report}")
+    for path in paths:
+        resolved, source = identity(path)
+        if resolved == destination or (previous is not None and source is not None
+                                       and os.path.samestat(previous, source)):
+            raise DependencyError(f"M3 report {report} conflicts with input {path}")
+
+
 def m3_preflight(iso, test_iso):
     build = iso.parent
     try:
@@ -1543,11 +1565,18 @@ def write_m3_report(path, report):
 def qualify_m3(iso, test_iso=None, *, editor=False):
     run_start = time.monotonic()
     build = iso.parent
-    build.mkdir(parents=True, exist_ok=True)
     media = {"desktop": iso} if test_iso is None else {"cli": iso, "interruption": test_iso}
+    paths = {profile: m3_inputs(medium) for profile, medium in media.items()}
+    report_path = build / "m3-report.json"
+    try:
+        build.mkdir(parents=True, exist_ok=True)
+        check_m3_report(report_path, (path for files in paths.values() for path in files.values()))
+    except (DependencyError, OSError) as exc:
+        raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
+
     inputs = {
-        profile: {kind: {"path": str(path), "sha256": None} for kind, path in m3_inputs(medium).items()}
-        for profile, medium in media.items()
+        profile: {kind: {"path": str(path), "sha256": None} for kind, path in files.items()}
+        for profile, files in paths.items()
     }
     report = {
         "version": 1, "revision": None, "started_at": time.time(), "stages": [],
@@ -1565,8 +1594,6 @@ def qualify_m3(iso, test_iso=None, *, editor=False):
                 except OSError as exc:
                     raise OSError(f"cannot fingerprint {path}: {exc}") from exc
                 yield entry, digest
-
-    report_path = build / "m3-report.json"
 
     def publish(status, current=None, error=None):
         report.update(status=status, current_stage=current, error=error,
@@ -1746,10 +1773,13 @@ def main():
     scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
     scenario.add_argument("--power-loss", action="store_true", help="kill installed guest after sync and reboot its disk")
     args = parser.parse_args()
-    if args.m3:
-        return qualify_m3(args.iso.resolve(), args.m3.resolve())
-    if args.desktop or args.desktop_boot:
-        return qualify_m3(args.iso.resolve(), editor=args.desktop)
+    if args.m3 or args.desktop or args.desktop_boot:
+        try:
+            iso = args.iso.resolve()
+            test_iso = args.m3.resolve() if args.m3 else None
+        except (OSError, RuntimeError) as exc:
+            raise SystemExit(f"BLOCKED M3 preflight: cannot resolve ISO identity: {exc}") from exc
+        return qualify_m3(iso, test_iso, editor=args.desktop)
     iso = args.iso.resolve(strict=True)
     try:
         iso_only = args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
