@@ -198,7 +198,9 @@ def run(iso, machine, cpus, image=None, spare=None, block_size=None, verify_only
                 command("umount /mnt")
                 command(f"mount -t ext2 -o rw /dev/{dev} /mnt")
                 require("EXT2WRITECHECK_PASS" in command("ext2writecheck"), "Ext2 write paths")
-                require("EXT2_FULL_PASS" in command("ext2writecheck fill", timeout=150), "Ext2 ENOSPC")
+                markers = command("ext2writecheck fill", timeout=150).splitlines()
+                require("EXT2_FULL_PASS" in markers, "Ext2 ENOSPC")
+                require("EXT2_ATOMIC_ENOSPC_PASS" in markers, "Ext2 atomic save recovery")
                 command("umount /mnt")
                 command("mount -a")
                 command("echo persistence-check > /home/persistence.txt")
@@ -233,6 +235,9 @@ def verify_disk(image):
         file.seek(1024 + 58)
         require(file.read(2) == b"\x01\0", "Ext2 volume was not cleanly unmounted")
     subprocess.run([tool("e2fsck"), "-fn", image], check=True)
+    recovered = subprocess.check_output([tool("debugfs"), "-R", "cat /recovered.txt", image])
+    expected = b"".join(bytes([letter]) * 1024 for letter in b"ABCDEFGH") + b"\n"
+    require(recovered == expected, "debugfs: incorrect /recovered.txt after ENOSPC")
     for path, content in [("Documents/desktop-check.txt", "Zażółć gęślą jaźń\nSzpontOS\n"),
                           (".config/szpontos/appearance.conf", "theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n")]:
         data = subprocess.check_output([tool("debugfs"), "-R", f"cat /szpont/{path}", image])

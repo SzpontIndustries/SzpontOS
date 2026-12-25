@@ -187,7 +187,62 @@ static int check_indirect(int single, int doubly, int reserve, size_t bs) {
     return 0;
 }
 
+static const char document[] = "/mnt/recovered.txt";
+static const char temporary[] = "/mnt/.recovered.tmp";
+static const char original[] = "Original document before ENOSPC\n";
+static char replacement[8193];
+
+static int check_document(const char *path, ino_t ino, const char *expected, size_t length) {
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    CHECK(fd >= 0 && !fstat(fd, &st) && st.st_ino == ino);
+    CHECK(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0640 && st.st_size == (off_t)length);
+    CHECK(read(fd, data, length) == (ssize_t)length && !memcmp(data, expected, length));
+    CHECK(!close(fd));
+    return 0;
+}
+
+static int recover_document(int reserve, size_t bs, ino_t ino) {
+    struct statfs before, after;
+    struct stat st;
+    for (size_t i = 0; i < sizeof(replacement) - 1; ++i)
+        replacement[i] = 'A' + i / 1024;
+    replacement[sizeof(replacement) - 1] = '\n';
+
+    /* check_indirect left no free blocks. Release just one direct block. */
+    CHECK(!ftruncate(reserve, sizeof(replacement) - bs));
+    CHECK(!fstatfs(reserve, &before) && before.f_bfree == 1);
+    int fd = open(temporary, O_CREAT | O_EXCL | O_RDWR, 0600);
+    CHECK(fd >= 0);
+    ssize_t n = write(fd, replacement, sizeof(replacement));
+    CHECK(n == (ssize_t)bs);
+    size_t left = sizeof(replacement) - n;
+    errno = 0;
+    CHECK(write(fd, replacement + n, left) == -1 && errno == ENOSPC);
+    CHECK(!fstatfs(fd, &after) && !after.f_bfree);
+    CHECK(!fstat(fd, &st) && st.st_size == n);
+    CHECK(pread(fd, data, n, 0) == n && !memcmp(data, replacement, n));
+    CHECK(!close(fd) && !unlink(temporary));
+    CHECK(stat(temporary, &st) == -1 && errno == ENOENT);
+    CHECK(!check_document(document, ino, original, sizeof(original) - 1));
+    CHECK(!fstatfs(reserve, &after) && after.f_bfree == before.f_bfree && after.f_ffree == before.f_ffree);
+
+    CHECK(!ftruncate(reserve, 0));
+    int directory = open("/mnt", O_RDONLY | O_DIRECTORY);
+    CHECK(directory >= 0);
+    fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && write(fd, replacement, sizeof(replacement)) == sizeof(replacement));
+    CHECK(!fchmod(fd, 0640) && !fstat(fd, &st) && st.st_ino != ino);
+    CHECK(!fsync(fd) && !close(fd));
+    CHECK(!rename(temporary, document) && !fsync(directory) && !close(directory));
+    CHECK(!check_document(document, st.st_ino, replacement, sizeof(replacement)));
+    CHECK(stat(temporary, &st) == -1 && errno == ENOENT);
+    return 0;
+}
+
 static int fill_disk(void) {
+    struct statfs initial;
+    CHECK(!statfs("/mnt", &initial) && initial.f_type == 0xef53);
     const char *path = "/mnt/.fill";
     int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
     int single = open("/mnt/.single", O_RDWR | O_CREAT | O_EXCL, 0600);
@@ -199,6 +254,15 @@ static int fill_disk(void) {
     size_t free_blocks = fs.f_bfree;
     size_t bs = fs.f_bsize;
     CHECK(bs == 1024 || bs == 4096);
+    int spare = open("/mnt/.save-reserve", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(spare >= 0 && write(spare, data, sizeof(replacement)) == sizeof(replacement));
+    int doc = open(document, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    struct stat old;
+    CHECK(doc >= 0 && write(doc, original, sizeof(original) - 1) == sizeof(original) - 1);
+    CHECK(!fchmod(doc, 0640) && !fsync(doc) && !fstat(doc, &old) && !close(doc));
+    /* Reserve directory space while the volume can still grow. */
+    int slot = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(slot >= 0 && !close(slot) && !unlink(temporary));
     CHECK(write(reserve, data, 8 * bs) == (ssize_t)(8 * bs));
     CHECK(write(doubly, "D", 1) == 1);
     size_t bytes = 0;
@@ -213,13 +277,18 @@ static int fill_disk(void) {
     struct stat st;
     CHECK(!fstat(fd, &st) && (size_t)st.st_size == bytes && bytes > SIZE);
     CHECK(!check_indirect(single, doubly, reserve, bs));
+    CHECK(!recover_document(spare, bs, old.st_ino));
+    CHECK(!close(spare) && !unlink("/mnt/.save-reserve"));
     CHECK(pread(fd, data, 1, bytes - 1) == 1 && data[0] == (unsigned char)((bytes - 1) * 37 + 11));
     CHECK(!ftruncate(single, 0) && !ftruncate(doubly, 0));
     CHECK(!close(single) && !close(doubly) && !close(reserve));
     CHECK(!unlink("/mnt/.single") && !unlink("/mnt/.double") && !unlink("/mnt/.reserve"));
     CHECK(!ftruncate(fd, 0) && !fsync(fd));
-    CHECK(!fstatfs(fd, &fs) && fs.f_bfree == free_blocks);
     CHECK(!close(fd) && !unlink(path));
+    /* Only the replacement remains, entirely in direct blocks. */
+    CHECK(!statfs("/mnt", &fs) && fs.f_bfree + (sizeof(replacement) + bs - 1) / bs == initial.f_bfree);
+    CHECK(fs.f_ffree + 1 == initial.f_ffree);
+    puts("EXT2_ATOMIC_ENOSPC_PASS");
     puts("EXT2_FULL_PASS");
     return 0;
 }

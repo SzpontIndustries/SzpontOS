@@ -728,6 +728,14 @@ i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
 Przed testami trwałości etap `inspect-committed` (także w `make check-installer-uefi`) uruchamia ponownie ISO z zatwierdzoną instalacją. Inspekcja ma potwierdzić zgodność `fstab` i znacznika z PARTUUID oraz zaznaczyć, że nie zweryfikowano możliwości rozruchu. Log i parametry QEMU: `build/cli/partitions-installer-inspect-committed.{log,json}`.
 
+## Zapis atomowy po zapełnieniu Ext2
+
+W ramach `make check-kernel` skrypt `scripts/test_kernel.py` uruchamia `ext2writecheck fill` na `/mnt` w dwóch konfiguracjach QEMU: `pc` (bloki 1024 B) i `q35` (4096 B). Przed zapełnieniem woluminu test tworzy dokument `recovered.txt` w trybie `0640`, odkłada rezerwę i przygotowuje miejsce na wpis `.recovered.tmp`. Po sprawdzeniu przydziałów pośrednich przez `check_indirect()` na tym samym pełnym woluminie zwalnia jeden blok.
+
+Pierwszy `write` do pliku tymczasowego musi zapisać dokładnie jeden blok z 8193 bajtów, a próba dopisania reszty musi zwrócić `ENOSPC`. Po usunięciu niepełnej kopii test sprawdza brak jej nazwy, inode, rozmiar, tryb i całą treść oryginału oraz powrót liczników wolnych bloków i inode do stanu sprzed próby.
+
+Po zwolnieniu reszty rezerwy test ponawia pełny zapis, wykonuje `fsync` pliku, `rename` i `fsync` katalogu. Po sprzątaniu pozostaje jeden inode i 9 lub 3 bloki danych. Host wymaga obu markerów: `EXT2_FULL_PASS` i `EXT2_ATOMIC_ENOSPC_PASS`. Przed ponownym rozruchem i po nim `verify_disk()` uruchamia `e2fsck -fn` i przez `debugfs` porównuje wszystkie bajty `/recovered.txt` na obrazie: po 1024 powtórzenia kolejnych liter od `A` do `H` i końcowy `\n`.
+
 ## Weryfikacja plików Ext2 i ESP
 
 Etap `verify-content` można uruchomić osobno przez `make check-installer-verify-content`. Na niezależnej kopii sparse instalacji gościa host zmienia pierwszy bajt `/bin/init`. Przez `debugfs` porównuje cały plik i potwierdza zachowanie rozmiaru, typu, trybu, UID i GID, a przez `e2fsck -fn` sprawdza Ext2.
