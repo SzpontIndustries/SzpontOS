@@ -12,6 +12,7 @@ typedef struct {
     const uint8_t *metadata;
     const esp_file_t *files;
     int reader;
+    int reservation; /* Reinstall only; independent of the read-only verifier. */
     void *context;
     void (*stage)(void *, install_stage_t);
     install_error_t (*revalidate)(void *);

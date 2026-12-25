@@ -3,6 +3,7 @@
 #include <kernel/kprint.h>
 #include <kernel/string.h>
 #include <mm/heap.h>
+#include <uapi/linux/szpont_block.h>
 
 /* On-disk little-endian layouts on x86_64. Only the fixed part of a GPT
  * entry is needed, but its full advertised stride participates in the CRC. */
@@ -37,6 +38,7 @@ typedef struct {
     block_device_t *parts;
     size_t count, capacity;
     bool reserved; /* Installer holds the physical I/O slot for the whole scan. */
+    const struct szpont_blk_reinstall *reinstall;
     int error;
 } partition_result_t;
 
@@ -190,6 +192,13 @@ static void scan_gpt(block_device_t *disk, uint8_t *sector, partition_result_t *
     if (!primary) klog_warn("GPT: %s using backup table", disk->name);
     if (!backup) klog_warn("GPT: %s invalid backup table", disk->name);
     const gpt_header_t *h = primary ? &a : &b;
+    if (result->reinstall) {
+        const struct szpont_blk_reinstall *pin = result->reinstall;
+        if (!primary || !backup || a.size != sizeof(a) || b.size != sizeof(b) ||
+            a.count != 128 || a.stride != 128 || a.entries != 2 || b.entries != a.last + 1 ||
+            a.first != 2 + 16384 / disk->sector_size || a.last + 2 + 16384 / disk->sector_size != disk->sector_count ||
+            memcmp(a.guid, pin->disk_guid, 16) || a.entries_crc != pin->entries_crc) goto out;
+    }
     /* The usable range excludes both arrays, including relocated or larger
      * arrays and the reserved space for a damaged copy. */
     result->data_begin = h->first;
@@ -198,6 +207,13 @@ static void scan_gpt(block_device_t *disk, uint8_t *sector, partition_result_t *
     for (uint32_t i = 0; i < h->count; ++i) {
         const gpt_entry_t *entry = (const gpt_entry_t *)(table + i * h->stride);
         if (!memcmp(entry->type, null_guid, 16)) continue;
+        if (result->reinstall) {
+            /* Root and home share a type GUID. Require the exact role label
+             * as well as order, so a swapped pair cannot authorize a format. */
+            static const uint16_t labels[3][36] = {u"SzpontESP", u"SzpontRoot", u"SzpontHome"};
+            if (i >= 3 || entry->attributes || !memcmp(entry->guid, h->guid, 16) ||
+                memcmp(entry + 1, labels[i], sizeof(labels[i]))) goto out;
+        }
         if (!memcmp(entry->guid, null_guid, 16) || entry->first < h->first || entry->last > h->last) goto out;
         block_device_t *part = add_partition(disk, result, i + 1, entry->first, entry->last);
         if (!part) goto out;
@@ -284,6 +300,68 @@ static int select_partitions(block_device_t *disk, partition_result_t *result) {
     if (count != result->count) result->status = PARTITION_INCOMPLETE;
     result->count = count;
     return 0;
+}
+
+/* Reread both copies under the same hardware slot as admission. Enforce the
+ * installer's role order independently of supplied extents and live aliases. */
+int partition_check_reinstall_locked(block_device_t *disk, const struct szpont_blk_reinstall *pin) {
+    static const uint8_t esp[16] = {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,
+                                    0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b};
+    static const uint8_t linux_fs[16] = {0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,
+                                         0x8e,0x79,0x3d,0x69,0xd8,0x47,0x7d,0xe4};
+    if ((disk->sector_size != 512 && disk->sector_size != 4096) ||
+        disk->sector_size != pin->sector_size || disk->sector_count != pin->sector_count) return -22;
+    uint64_t mib = 1048576 / disk->sector_size;
+    uint64_t journal = SZPONT_REINSTALL_JOURNAL_BYTES / disk->sector_size;
+    block_device_t parts[3];
+    partition_result_t result;
+    partition_result_init(&result, parts, 3);
+    result.reserved = true;
+    result.reinstall = pin;
+    uint8_t *buf = kmalloc(SZPONT_REINSTALL_JOURNAL_BYTES);
+    if (!buf) return -12;
+    int rc = -22;
+    if (!scan_disk(disk, buf, &result)) {
+        if (result.status == PARTITION_IO_ERROR) rc = -5;
+        else if (result.error) rc = result.error;
+        goto out;
+    }
+    if (result.status != PARTITION_GPT || result.count != 3 || result.data_begin != disk->data_begin ||
+        result.data_end != disk->data_end || parts[0].start_lba != mib || mib - journal < result.data_begin ||
+        parts[0].sector_count != 512 * mib || parts[1].sector_count < 512 * mib ||
+        parts[2].sector_count < 128 * mib || result.data_end - parts[2].start_lba - parts[2].sector_count >= mib)
+        goto out;
+    const struct szpont_blk_extent *roles[] = {&pin->esp, &pin->root, &pin->home};
+    uint64_t next = mib;
+    for (unsigned i = 0; i < 3; ++i) {
+        const block_device_t *part = &parts[i];
+        if (part->partition != i + 1 || part->start_lba != next || part->sector_count % mib ||
+            memcmp(part->gpt_type, i ? linux_fs : esp, 16) || roles[i]->start_lba != next ||
+            memcmp(part->partuuid, roles[i]->partuuid, 37)) goto out;
+        next += part->sector_count;
+        if (roles[i]->end_lba != next) goto out;
+        for (unsigned j = 0; j < i; ++j)
+            if (!memcmp(part->partuuid, parts[j].partuuid, 37)) goto out;
+    }
+    if (block_read_locked(disk, mib - journal, journal, buf)) { rc = -5; goto out; }
+    /* During ordered erasure only the first sector is guaranteed to remain.
+     * Userland authenticates the complete payload before leaving inspection. */
+    for (size_t i = 0; i < SZPONT_REINSTALL_JOURNAL_BYTES; ++i) {
+        if (!buf[i]) continue;
+        bool clearing = !memcmp(buf + 32, "SZDONE02", 8);
+        if (!clearing && memcmp(buf + 32, "SZKEEP02", 8)) goto out;
+        for (unsigned j = 0; j < 3; ++j) {
+            size_t off = SZPONT_REINSTALL_IDS_OFFSET + j * 37;
+            if (clearing && off + 37 > disk->sector_size) break;
+            if (memcmp(buf + off, parts[j].partuuid, 37)) goto out;
+        }
+        break;
+    }
+    rc = 0;
+out:
+    memset(buf, 0, SZPONT_REINSTALL_JOURNAL_BYTES);
+    kfree(buf);
+    return rc;
 }
 
 int partition_scan_reserved_locked(struct file_descriptor *owner, block_device_t *disk) {

@@ -3220,7 +3220,15 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
             if (proc->euid) rc = -1;
             else if (!copy_from_user(&pin, (uintptr_t)argp, sizeof(pin))) rc = -14;
             else rc = block_reserve_esp_repair(file, &pin);
-        } else if (request == SZPONT_BLK_RESCAN_RESERVED)
+        } else if (request == SZPONT_BLK_RESERVE_REINSTALL) {
+            struct szpont_blk_reinstall pin;
+            if (proc->euid) rc = -1;
+            else if (!copy_from_user(&pin, (uintptr_t)argp, sizeof(pin))) rc = -14;
+            else rc = block_reserve_reinstall(file, &pin);
+        } else if (request == SZPONT_BLK_REINSTALL_FORMAT || request == SZPONT_BLK_REINSTALL_DEPLOY ||
+                   request == SZPONT_BLK_REINSTALL_FINAL || request == SZPONT_BLK_REINSTALL_CLEANUP)
+            rc = proc->euid ? -1 : block_reinstall_transition(file, request);
+        else if (request == SZPONT_BLK_RESCAN_RESERVED)
             rc = block_rescan_reserved(file);
         else if (request == SZPONT_BLK_GET_RESERVED_INFO) {
             struct szpont_blk_reserved_info info;
@@ -3234,7 +3242,8 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
 
     if (request == SZPONT_BLK_GET_RESERVED_INFO || request == SZPONT_BLK_RESCAN_RESERVED ||
         request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT ||
-        request == SZPONT_BLK_RESERVE_ESP_REPAIR) return -9;
+        request == SZPONT_BLK_RESERVE_ESP_REPAIR ||
+        (request >= SZPONT_BLK_RESERVE_REINSTALL && request <= SZPONT_BLK_REINSTALL_CLEANUP)) return -9;
     if (fd == 0 || fd == 1 || fd == 2) {
         return tty_ioctl(request, argp, false);
     }
@@ -4220,10 +4229,20 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         }
         if (a4 == (VFS_MOUNT_REMOUNT | VFS_MOUNT_RO) && !a5)
             return vfs_remount_readonly(target);
-        if (a4 & ~(uint64_t)(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY) || a5) return -22;
+        if (a4 & ~(uint64_t)(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY)) return -22;
         if (copy_string_from_user(source, a1, sizeof(source)) < 0 ||
             copy_string_from_user(type, a3, sizeof(type)) < 0) return -14;
-        return vfs_mount_device(source, target, type, a4);
+        file_descriptor_t *reservation = NULL;
+        if (a5) {
+            int fd;
+            if (!(a4 & SZPONT_MS_OWNER_ONLY)) return -22;
+            if (!copy_from_user(&fd, a5, sizeof(fd))) return -14;
+            reservation = fd_get(proc, fd);
+            if (!reservation) return -9;
+        }
+        int rc = vfs_mount_device(source, target, type, a4, reservation);
+        if (rc && reservation) fd_release(reservation);
+        return rc;
     }
     case SYS_sync:
         return bflush(NULL);

@@ -11,6 +11,7 @@ struct file_descriptor;
 struct szpont_blk_reserved_info;
 struct szpont_blk_layout;
 struct szpont_blk_esp_repair;
+struct szpont_blk_reinstall;
 
 typedef enum {
     PARTITION_INCOMPLETE = 0, /* Also the initial state before boot discovery. */
@@ -38,8 +39,11 @@ typedef struct block_device {
     uint32_t max_sectors;
     bool read_only;
     bool mounted;
+    bool mount_writable;
     struct file_descriptor *owner; /* Physical disk only, protected by registry_lock. */
     const struct block_device *repair_esp; /* Immutable published extent pinned by owner. */
+    const struct block_device *reinstall_root, *reinstall_home, *reinstall_esp;
+    unsigned long reinstall_phase;
     bool replace_map; /* One-shot permission belonging to owner. */
     size_t retired_at; /* Old partition alias; registry length that supersedes it. */
     size_t partition_generation; /* Monotonic publication ID for whole disks. */
@@ -68,6 +72,7 @@ int block_register_partitions(const block_device_t *disk, block_device_t *parts,
  * continuously through discovery and publication. */
 int block_read_locked(block_device_t *disk, uint64_t lba, uint32_t count, void *buffer);
 int partition_scan_reserved_locked(struct file_descriptor *owner, block_device_t *disk);
+int partition_check_reinstall_locked(block_device_t *disk, const struct szpont_blk_reinstall *pin);
 int block_publish_reserved_partitions_locked(struct file_descriptor *owner, block_device_t *disk,
                                              block_device_t *parts, size_t count, uint64_t begin, uint64_t end);
 
@@ -81,12 +86,17 @@ void block_scan_partitions(void); /* Boot only, before concurrent I/O. */
 partition_status_t block_partition_status(const block_device_t *disk);
 const char *partition_status_name(partition_status_t status);
 bool block_is_mounted(block_device_t *dev);
-bool block_claim_mount(block_device_t *dev);
+bool block_claim_mount_mode(block_device_t *dev, struct file_descriptor *reservation, bool readonly);
+static inline bool block_claim_mount(block_device_t *dev) {
+    return block_claim_mount_mode(dev, NULL, false);
+}
 void block_release_mount(block_device_t *dev);
 int block_reserve(struct file_descriptor *file);
 int block_reserve_replace(struct file_descriptor *file);
 int block_reserve_layout(struct file_descriptor *file, const struct szpont_blk_layout *layout);
 int block_reserve_esp_repair(struct file_descriptor *file, const struct szpont_blk_esp_repair *pin);
+int block_reserve_reinstall(struct file_descriptor *file, const struct szpont_blk_reinstall *pin);
+int block_reinstall_transition(struct file_descriptor *file, unsigned long phase);
 int block_rescan_reserved(struct file_descriptor *file);
 int block_get_reserved_info(struct file_descriptor *file, struct szpont_blk_reserved_info *info);
 void block_release_reservation(struct file_descriptor *file);
@@ -101,6 +111,7 @@ size_t block_device_get_count(void);
 block_device_t *block_device_get_by_index(size_t index);
 int block_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buffer);
 int block_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer);
+int block_writeback(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer);
 int block_flush(block_device_t *dev);
 ssize_t block_read_bytes(block_device_t *dev, off_t offset, size_t size, void *buffer);
 ssize_t block_write_bytes(block_device_t *dev, off_t offset, size_t size, const void *buffer);

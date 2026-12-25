@@ -20,6 +20,7 @@ typedef struct vfs_mount {
     vfs_mount_info_t info;
     vfs_node_t *node;
     process_t *owner;
+    file_descriptor_t *reservation;
     uint32_t refs;
     bool changing;
 } vfs_mount_t;
@@ -178,8 +179,10 @@ void vfs_set_cwd_mount(process_t *proc, vfs_mount_t *mount) {
 
 /* Reserve the slot and claim the device before issuing any I/O. The name
  * stays reserved during unmount, including the final hardware flush. */
-int vfs_mount_device(const char *source, const char *target, const char *type, uint32_t flags) {
+int vfs_mount_device(const char *source, const char *target, const char *type, uint32_t flags,
+                     file_descriptor_t *reservation) {
     if (strcmp(type, "ext2")) return -19;
+    if (reservation && !(flags & SZPONT_MS_OWNER_ONLY)) return -13;
     process_t *proc = sched_get_current_process();
     if (flags & ~(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY) || !*target ||
         ((flags & SZPONT_MS_OWNER_ONLY) && !proc)) return -22;
@@ -228,7 +231,7 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
     vfs_node_t *root = NULL;
     /* Claiming the disk can wait for an in-flight raw write. The reserved
      * mount slot protects the path without holding the VFS spinlock. */
-    bool claimed = block_claim_mount(dev);
+    bool claimed = block_claim_mount_mode(dev, reservation, flags & VFS_MOUNT_RO);
     int rc = claimed ? binvalidate(dev) : -16;
     if (!rc) rc = ext2_mount(dev, flags & VFS_MOUNT_RO, &root);
     spinlock_acquire(&g_vfs_lock);
@@ -237,6 +240,7 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
         if (claimed) block_release_mount(dev);
     } else {
         root->mount = slot;
+        slot->reservation = reservation;
         slot->node = root;
         slot->changing = false;
         g_mount_count++;
@@ -269,6 +273,7 @@ int vfs_unmount(const char *target) {
     }
     slot->changing = true;
     vfs_node_t *root = slot->node;
+    file_descriptor_t *reservation = slot->reservation;
     spinlock_release(&g_vfs_lock);
     int rc = root->ops->unmount(root);
     spinlock_acquire(&g_vfs_lock);
@@ -278,6 +283,7 @@ int vfs_unmount(const char *target) {
         g_mount_count--;
     }
     spinlock_release(&g_vfs_lock);
+    if (!rc && reservation) fd_release(reservation);
     if (!rc) klog_info("VFS: Unmounted '%s'", path);
     return rc;
 }

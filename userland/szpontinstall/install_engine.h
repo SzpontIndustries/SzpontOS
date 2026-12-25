@@ -151,7 +151,7 @@ typedef struct {
 /* Read-only mount of a resolved root. NULL manifest requests metadata only. */
 struct reinstall_snapshot;
 void install_inspect_root(install_result_t *result, install_target_t *target, struct reinstall_snapshot *snapshot,
-                          const install_manifest_t *manifest, deploy_progress_t progress, void *context);
+                          int reservation, const install_manifest_t *manifest, deploy_progress_t progress, void *context);
 
 /* Synchronous, borrowed snapshot. Each visited stage starts at completed=0;
  * copy and verification also report entry counts. The return value is final

@@ -64,4 +64,29 @@ struct szpont_blk_esp_repair {
 };
 #define SZPONT_BLK_RESERVE_ESP_REPAIR 0x12f5UL
 
+/* Existing SzpontOS GPT only. All extents are half-open logical LBAs.
+ * In inspection mode only private read-only mounts are allowed. Pass &fd
+ * as mount data with SZPONT_MS_OWNER_ONLY; mounts retain the reservation. */
+struct szpont_blk_extent {
+    uint64_t start_lba, end_lba;
+    char partuuid[37];
+};
+struct szpont_blk_reinstall {
+    uint64_t generation, write_generation, sector_size, sector_count;
+    uint8_t disk_guid[16]; /* EFI byte order */
+    uint32_t entries_crc;
+    struct szpont_blk_extent esp, root, home;
+};
+#define SZPONT_REINSTALL_JOURNAL_BYTES 16384U
+#define SZPONT_REINSTALL_IDS_OFFSET 458U /* SZKEEP02/SZDONE02, first PARTUUID */
+#define SZPONT_BLK_RESERVE_REINSTALL 0x12f6UL
+/* One-way transitions with no mounted views. FORMAT allows raw writes,
+ * DEPLOY only private root writeback, FINAL read-only verification and
+ * CLEANUP only recovery record erasure with no further mounts.
+ * Already published installations can go directly from inspection to FINAL. */
+#define SZPONT_BLK_REINSTALL_FORMAT 0x12f7UL
+#define SZPONT_BLK_REINSTALL_DEPLOY 0x12f8UL
+#define SZPONT_BLK_REINSTALL_FINAL  0x12f9UL
+#define SZPONT_BLK_REINSTALL_CLEANUP 0x12faUL
+
 #endif

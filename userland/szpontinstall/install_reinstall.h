@@ -16,7 +16,8 @@ typedef struct reinstall_snapshot {
 bool install_manifest_identity(const install_manifest_t *, uint8_t digest[32]);
 bool install_verify_reinstall(const install_manifest_t *, const char *, const install_root_t *,
                               install_target_t *, deploy_progress_t, void *);
-bool install_retry_home(install_result_t *, install_target_t *, reinstall_snapshot_t *);
+bool install_retry_home(install_result_t *, install_target_t *, reinstall_snapshot_t *, int reservation);
+install_error_t install_reinstall_reserve(const install_repair_t *);
 install_error_t install_reinstall_prepare(const install_repair_t *, install_target_t *, reinstall_snapshot_t *);
 install_error_t install_reinstall_execute(const install_repair_t *, reinstall_snapshot_t *,
     const install_reinstall_target_t *, const install_manifest_t *, install_target_t *, deploy_progress_t);

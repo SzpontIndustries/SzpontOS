@@ -659,10 +659,16 @@ static int check_partition(const char *device, const uint8_t uuid[16]) {
     return partition_uuid(device, actual) || memcmp(actual, uuid, 16);
 }
 
-static int mount_home(const char *device, bool readonly) {
+static int mount_volume(const char *device, const char *path, bool readonly, int reservation) {
+    unsigned long flags = readonly ? MS_RDONLY : 0;
+    if (reservation < 0) return mount(device, path, "ext2", flags, NULL);
+    return mount(device, path, "ext2", flags | SZPONT_MS_OWNER_ONLY, &reservation);
+}
+
+static int mount_home(const char *device, bool readonly, int reservation) {
     struct stat st;
     if (lstat(HOME_TARGET, &st) || !valid_boot_directory_metadata(&st)) return fail("invalid mountpoint", HOME_TARGET);
-    if (mount(device, HOME_TARGET, "ext2", readonly ? MS_RDONLY : 0, NULL)) return io_failure("mount home", device);
+    if (mount_volume(device, HOME_TARGET, readonly, reservation)) return io_failure("mount home", device);
     return 0;
 }
 
@@ -701,7 +707,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
      * account pass. Commit never needs write access to the home volume. */
     if (*root->home_path) {
         bool readonly = root->preserved || phase != COPY_SYSTEM;
-        if (mount_home(root->home_path, readonly)) return -1;
+        if (mount_home(root->home_path, readonly, root->preserved ? root->reservation : -1)) return -1;
         *home_mounted = true;
         struct statfs home;
         if (statfs(HOME_TARGET, &home) || home.f_type != 0xef53 || home.f_bsize != INSTALL_EXT2_BLOCK ||
@@ -787,13 +793,14 @@ static bool managed_fstab(const install_result_t *r) {
            used == (size_t)n && !memcmp(data, expected, used);
 }
 
-bool install_retry_home(install_result_t *r, install_target_t *target, reinstall_snapshot_t *s) {
-    if (*target != TARGET_PRIVATE || check_partition(r->home_path, s->home_uuid) ||
-        mount(r->home_path, TARGET, "ext2", MS_RDONLY, NULL)) return false;
+bool install_retry_home(install_result_t *r, install_target_t *target, reinstall_snapshot_t *s, int reservation) {
+    if (reservation < 0 || *target != TARGET_PRIVATE || check_partition(r->home_path, s->home_uuid) ||
+        mount_volume(r->home_path, TARGET, true, reservation)) return false;
     *target = TARGET_MOUNTED;
     struct statfs fs;
     bool ok = !statfs(TARGET, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
-        (fs.f_flags & MS_RDONLY) && !memcmp(&fs.f_fsid, s->home_uuid, sizeof(fs.f_fsid)) &&
+        (fs.f_flags & MS_RDONLY) && (fs.f_flags & SZPONT_MS_OWNER_ONLY) &&
+        !memcmp(&fs.f_fsid, s->home_uuid, sizeof(fs.f_fsid)) &&
         install_accounts_validate(&s->accounts, TARGET);
     if (umount(TARGET)) return false;
     *target = TARGET_PRIVATE;
@@ -801,9 +808,9 @@ bool install_retry_home(install_result_t *r, install_target_t *target, reinstall
 }
 
 void install_inspect_root(install_result_t *r, install_target_t *target, reinstall_snapshot_t *snapshot,
-                          const install_manifest_t *m, deploy_progress_t progress, void *context) {
+                          int reservation, const install_manifest_t *m, deploy_progress_t progress, void *context) {
     if (*target != TARGET_PRIVATE) return;
-    if (mount(r->root_path, TARGET, "ext2", MS_RDONLY | (snapshot ? SZPONT_MS_OWNER_ONLY : 0), NULL)) {
+    if ((snapshot && reservation < 0) || mount_volume(r->root_path, TARGET, true, reservation)) {
         io_failure("mount Ext2 read-only", r->root_path);
         return;
     }
@@ -828,7 +835,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
         if ((r->repairing || snapshot) && r->inspection == INSPECT_COMMITTED) {
             if (!read_binding(&r->binding)) r->detail = "Missing or invalid installation boot identity";
             else if (*r->home_path) {
-                if (mount_home(r->home_path, true)) r->detail = "Cannot inspect separate /home";
+                if (mount_home(r->home_path, true, reservation)) r->detail = "Cannot inspect separate /home";
                 else {
                     struct statfs home;
                     if (statfs(HOME_TARGET, &home) || home.f_type != 0xef53 || !(home.f_flags & MS_RDONLY) ||
@@ -857,7 +864,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
         if (m && r->fstab == FSTAB_VALID && r->inspection != INSPECT_UNKNOWN) {
             if (progress) progress(context, VERIFY_SYSTEM, m->bytes, 0, m->count);
             bool separate = *r->home_path != 0;
-            int rc = separate ? mount_home(r->home_path, true) : 0;
+            int rc = separate ? mount_home(r->home_path, true, reservation) : 0;
             bool mounted = separate && !rc;
             if (!rc) rc = verify_files(m, progress, context);
             if (!rc) rc = verify_installed_settings(NULL);
@@ -882,7 +889,7 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
                          enum deploy_phase first) {
     if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
     if (!root || (root->preserved ? (!commit || root->account || !*root->home_path ||
-        !root->before_commit || !root->published) : !install_account_valid(root->account)))
+        root->reservation < 0 || !root->before_commit || !root->published) : !install_account_valid(root->account)))
         return fail("invalid installation account", TARGET);
     if (install_config_error(root->config)) return fail("invalid installation configuration", TARGET);
     fstab_t table;
@@ -900,9 +907,7 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
         if (!rc && *root->home_path) rc = check_partition(root->home_path, root->home_uuid);
         if (rc) break;
         bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
-        unsigned long flags = verify ? MS_RDONLY : 0;
-        if (root->preserved) flags |= SZPONT_MS_OWNER_ONLY;
-        if (mount(device, TARGET, "ext2", flags, NULL)) {
+        if (mount_volume(device, TARGET, verify, root->preserved ? root->reservation : -1)) {
             rc = io_failure("mount Ext2", device);
             break;
         }

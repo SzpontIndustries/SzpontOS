@@ -1,6 +1,7 @@
 /* SzpontOS block devices. Registered devices live for the kernel lifetime. */
 #include <drivers/block.h>
 #include <fs/devfs.h>
+#include <fs/bcache.h>
 #include <fs/sysfs.h>
 #include <kernel/kprint.h>
 #include <kernel/string.h>
@@ -96,8 +97,11 @@ int block_preflight_partitions(const block_device_t *disk, block_device_t *parts
  * once per publication attempt: the wait queue contains self-references. */
 static void init_device_runtime(block_device_t *dev) {
     dev->mounted = false;
+    dev->mount_writable = false;
     dev->owner = NULL;
     dev->repair_esp = NULL;
+    dev->reinstall_phase = 0;
+    dev->reinstall_root = dev->reinstall_home = dev->reinstall_esp = NULL;
     dev->replace_map = false;
     dev->retired_at = 0;
     dev->partition_generation = 1;
@@ -188,6 +192,7 @@ bool block_is_mounted(block_device_t *dev) {
 void block_release_mount(block_device_t *dev) {
     spinlock_acquire(&registry_lock);
     dev->mounted = false;
+    dev->mount_writable = false;
     spinlock_release(&registry_lock);
 }
 
@@ -210,15 +215,27 @@ static void end_io(block_device_t *dev) {
     wait_queue_wake_one(&dev->available);
 }
 
-bool block_claim_mount(block_device_t *dev) {
+bool block_claim_mount_mode(block_device_t *dev, file_descriptor_t *reservation, bool readonly) {
     if (!dev) return false;
     /* Drain any raw writer before reserving its physical range. A mount must
      * not start reading metadata while an earlier alias write is in flight. */
     begin_io(dev);
     spinlock_acquire(&registry_lock);
-    bool available = !stale_partition(dev) && !disk_of(dev)->owner &&
+    block_device_t *disk = disk_of(dev);
+    bool available = !stale_partition(dev) && disk->owner == reservation &&
                      !mounted_range(dev, 0, dev->sector_count * dev->sector_size);
-    if (available) dev->mounted = true;
+    if (reservation) {
+        bool mountable = disk->reinstall_phase == SZPONT_BLK_RESERVE_REINSTALL ||
+                         disk->reinstall_phase == SZPONT_BLK_REINSTALL_DEPLOY ||
+                         disk->reinstall_phase == SZPONT_BLK_REINSTALL_FINAL;
+        available = available && mountable &&
+                    ((dev == disk->reinstall_home && readonly) ||
+                     (dev == disk->reinstall_root && (readonly || disk->reinstall_phase == SZPONT_BLK_REINSTALL_DEPLOY)));
+    }
+    if (available) {
+        dev->mounted = true;
+        dev->mount_writable = !readonly;
+    }
     spinlock_release(&registry_lock);
     end_io(dev);
     return available;
@@ -277,7 +294,7 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
     spinlock_acquire(&block_namespace_lock);
     rc = check_registry_locked(disk, children, count, replace != NULL);
     if (!rc && owner) {
-        if (parent->owner != owner || parent->repair_esp || file_device(owner) != parent) rc = -13;
+        if (parent->owner != owner || parent->repair_esp || parent->reinstall_phase || file_device(owner) != parent) rc = -13;
         else if (mounted_range(parent, 0, parent->sector_count * parent->sector_size)) rc = -16;
         else rc = reservation_access(owner, parent);
         if (!rc && replace && (!parent->replace_map || parent->partition_table != PARTITION_STALE)) rc = -13;
@@ -371,7 +388,7 @@ int block_rescan_reserved(file_descriptor_t *file) {
     block_device_t *disk = file_device(file);
     begin_io(disk);
     spinlock_acquire(&registry_lock);
-    if (disk->repair_esp) rc = -13;
+    if (disk->repair_esp || disk->reinstall_phase) rc = -13;
     else if (has_children_locked(disk) && !(disk->replace_map && disk->partition_table == PARTITION_STALE))
         rc = -17;
     spinlock_release(&registry_lock);
@@ -416,7 +433,7 @@ static int reserve_disk(file_descriptor_t *file, bool replace, uint64_t generati
      * The syscall pins file; the disk must not take a circular reference. */
     begin_io(disk);
     spinlock_acquire(&registry_lock);
-    bool busy = (disk->owner && (disk->owner != file || disk->repair_esp || repair)) ||
+    bool busy = (disk->owner && (disk->owner != file || disk->repair_esp || disk->reinstall_phase || repair)) ||
                 mounted_range(disk, 0, disk->sector_count * disk->sector_size);
     if (busy) rc = -16;
     else if (generation && generation != disk->partition_generation) rc = -11; /* EAGAIN: refresh selection */
@@ -464,6 +481,85 @@ int block_reserve_esp_repair(file_descriptor_t *file, const struct szpont_blk_es
     return reserve_disk(file, false, pin->generation, 0, pin);
 }
 
+/* Match every live view, including duplicate PARTUUIDs on other disks. The
+ * hardware slot prevents writes and publication while we check the media. */
+static int reinstall_views_locked(block_device_t *disk, const struct szpont_blk_reinstall *pin,
+                                  block_device_t *views[3]) {
+    if (disk->owner || mounted_range(disk, 0, disk->sector_count * disk->sector_size)) return -16;
+    if (disk->partition_table != PARTITION_GPT || disk->partition_generation != pin->generation ||
+        disk->write_generation != pin->write_generation) return -11;
+    const struct szpont_blk_extent *roles[] = {&pin->esp, &pin->root, &pin->home};
+    for (size_t i = 0; i < device_count; ++i) {
+        block_device_t *part = devices[i];
+        if (!part->parent || part->retired_at) continue;
+        if (part->parent != disk) {
+            for (unsigned j = 0; j < 3; ++j)
+                if (!memcmp(part->partuuid, roles[j]->partuuid, 37)) return -22;
+            continue;
+        }
+        unsigned j = part->partition - 1;
+        if (j >= 3 || views[j] || part->sector_size != disk->sector_size ||
+            part->start_lba != roles[j]->start_lba || part->start_lba + part->sector_count != roles[j]->end_lba ||
+            memcmp(part->partuuid, roles[j]->partuuid, 37)) return -11;
+        if (part->read_only) return -30;
+        views[j] = part;
+    }
+    return views[0] && views[1] && views[2] ? 0 : -11;
+}
+
+int block_reserve_reinstall(file_descriptor_t *file, const struct szpont_blk_reinstall *pin) {
+    block_device_t *disk = file_device(file);
+    int rc = reservation_access(file, disk);
+    if (rc) return rc;
+    if ((file->flags & 3) != O_RDWR || !pin->generation || !pin->write_generation) return -22;
+    block_device_t *views[3] = {0};
+    begin_io(disk);
+    spinlock_acquire(&registry_lock);
+    rc = reinstall_views_locked(disk, pin, views);
+    spinlock_release(&registry_lock);
+    /* Never flush old data into a new transaction. Busy/dirty cache entries
+     * make admission fail before even the recovery record can be written. */
+    if (!rc) rc = binvalidate(disk);
+    for (unsigned i = 0; !rc && i < 3; ++i) rc = binvalidate(views[i]);
+    if (!rc) rc = partition_check_reinstall_locked(disk, pin);
+    if (!rc) {
+        spinlock_acquire(&registry_lock);
+        memset(views, 0, sizeof(views));
+        rc = reinstall_views_locked(disk, pin, views);
+        if (!rc) {
+            disk->owner = file;
+            disk->reinstall_esp = views[0];
+            disk->reinstall_root = views[1];
+            disk->reinstall_home = views[2];
+            disk->reinstall_phase = SZPONT_BLK_RESERVE_REINSTALL;
+        }
+        spinlock_release(&registry_lock);
+    }
+    end_io(disk);
+    return rc;
+}
+
+int block_reinstall_transition(file_descriptor_t *file, unsigned long phase) {
+    block_device_t *disk = file_device(file);
+    int rc = reservation_access(file, disk);
+    if (rc) return rc;
+    begin_io(disk);
+    spinlock_acquire(&registry_lock);
+    unsigned long old = disk->reinstall_phase;
+    if (disk->owner != file || !old || disk->partition_table != PARTITION_GPT) rc = -13;
+    else if (mounted_range(disk, 0, disk->sector_count * disk->sector_size)) rc = -16;
+    else if ((old == SZPONT_BLK_RESERVE_REINSTALL &&
+              (phase == SZPONT_BLK_REINSTALL_FORMAT || phase == SZPONT_BLK_REINSTALL_FINAL)) ||
+             (old == SZPONT_BLK_REINSTALL_FORMAT && phase == SZPONT_BLK_REINSTALL_DEPLOY) ||
+             (old == SZPONT_BLK_REINSTALL_DEPLOY && phase == SZPONT_BLK_REINSTALL_FINAL) ||
+             (old == SZPONT_BLK_REINSTALL_FINAL && phase == SZPONT_BLK_REINSTALL_CLEANUP))
+        disk->reinstall_phase = phase;
+    else rc = -22;
+    spinlock_release(&registry_lock);
+    end_io(disk);
+    return rc;
+}
+
 void block_release_reservation(file_descriptor_t *file) {
     block_device_t *disk = file_device(file);
     if (!disk || disk->parent) return;
@@ -471,6 +567,8 @@ void block_release_reservation(file_descriptor_t *file) {
     if (disk->owner == file) {
         disk->owner = NULL;
         disk->repair_esp = NULL;
+        disk->reinstall_phase = 0;
+        disk->reinstall_root = disk->reinstall_home = disk->reinstall_esp = NULL;
         disk->reserved_slots = 0;
         disk->replace_map = false;
     }
@@ -520,18 +618,29 @@ int block_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buffer) 
     return rc;
 }
 
-int block_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer) {
+static int write_sectors(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer, bool writeback) {
     if (!dev) return -19;
     if (lba > dev->sector_count || count > dev->sector_count - lba) return -22;
     begin_io(dev);
     /* Writeback may write its own mounted view, never a mounted alias. */
     spinlock_acquire(&registry_lock);
-    bool busy = disk_of(dev)->owner ||
-                (!dev->mounted && mounted_range(dev, lba * dev->sector_size, count * dev->sector_size));
+    block_device_t *disk = disk_of(dev);
+    bool private_root = writeback && disk->reinstall_phase == SZPONT_BLK_REINSTALL_DEPLOY &&
+                        dev == disk->reinstall_root && dev->mounted && dev->mount_writable;
+    bool busy = (disk->owner && !private_root) || (dev->mounted && !dev->mount_writable) ||
+                (!dev->mounted && mounted_range(dev, lba * dev->sector_size, (uint64_t)count * dev->sector_size));
     spinlock_release(&registry_lock);
     int rc = busy ? -16 : transfer(dev, lba, count, (uint8_t *)buffer, true);
     end_io(dev);
     return rc;
+}
+
+int block_write(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer) {
+    return write_sectors(dev, lba, count, buffer, false);
+}
+
+int block_writeback(block_device_t *dev, uint64_t lba, uint32_t count, const void *buffer) {
+    return write_sectors(dev, lba, count, buffer, true);
 }
 
 int block_flush(block_device_t *dev) {
@@ -545,6 +654,10 @@ int block_flush(block_device_t *dev) {
     return rc;
 }
 
+static bool inside(uint64_t start, size_t size, uint64_t first, uint64_t end) {
+    return start >= first && start < end && size <= end - start;
+}
+
 /* Check physical bytes before any splitting or sector read-modify-write.
  * GPT bounds are sector aligned, so every touched sector is also contained. */
 static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t offset, size_t size) {
@@ -556,7 +669,17 @@ static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t o
     const block_device_t *esp = disk->repair_esp;
     int rc = 0;
     if ((disk->owner && disk->owner != file) || mounted_range(dev, offset, size)) rc = -16;
-    else if (esp) {
+    else if (disk->reinstall_phase) {
+        uint64_t first = disk->reinstall_esp->start_lba * disk->sector_size;
+        uint64_t root = disk->reinstall_root->start_lba * disk->sector_size;
+        uint64_t home = disk->reinstall_home->start_lba * disk->sector_size;
+        bool format = disk->reinstall_phase == SZPONT_BLK_REINSTALL_FORMAT;
+        bool journal = !(offset % disk->sector_size) && !(size % disk->sector_size) &&
+                       inside(offset, size, first - SZPONT_REINSTALL_JOURNAL_BYTES, first);
+        bool allowed = (journal && (format || disk->reinstall_phase == SZPONT_BLK_REINSTALL_CLEANUP)) ||
+                       (format && (inside(offset, size, first, root) || inside(offset, size, root, home)));
+        if (dev != disk || !file || !allowed) rc = -13;
+    } else if (esp) {
         uint64_t start = dev->start_lba * dev->sector_size + offset;
         uint64_t first = esp->start_lba * disk->sector_size;
         uint64_t end = first + esp->sector_count * disk->sector_size;

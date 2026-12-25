@@ -6,6 +6,10 @@
 #include "kernel/src/fs/devfs.c"
 #include "kernel/src/drivers/block.c"
 #include "kernel/src/drivers/partition.c"
+#include "kernel/src/fs/bcache.c"
+#define crc32 installer_crc32
+#include "userland/szpontinstall/install_gpt.c"
+#undef crc32
 #define spinlock_acquire_irqsave(lock, flags) do { *(flags) = 0; spinlock_acquire(lock); } while (0)
 #define spinlock_release_irqrestore(lock, flags) do { (void)(flags); spinlock_release(lock); } while (0)
 #include "kernel/src/fs/fdtable.c"
@@ -172,6 +176,62 @@ static void rescan(int argc, char **argv) {
     printf("PASS reserved GPT rescan %zu: ownership, rollback, retry and stale aliases\n", disk.sector_size);
 }
 
+static void reinstall(void) {
+    layout_t p;
+    layout_options_t opts = {.root_mib = 512, .separate_home = true};
+    disk.sector_count = 1200 * 1048576ULL / disk.sector_size;
+    owner.node->length = disk.sector_count * disk.sector_size;
+    assert(!install_plan_layout(disk.sector_size, disk.sector_count, opts, &p));
+    uint8_t metadata[INSTALL_GPT_MAX], ids[4][16] = {{1},{2},{3},{4}};
+    assert(!encode(p, metadata, ids));
+    media = calloc(1, owner.node->length);
+    assert(media && !block_reserve_replace(&owner));
+    assert(block_file_write(&owner, 0, p.usable_start * p.sector, metadata) > 0);
+    assert(block_file_write(&owner, p.usable_end * p.sector, (p.total - p.usable_end) * p.sector,
+                            metadata + p.usable_start * p.sector) > 0);
+    assert(!block_rescan_reserved(&owner));
+    block_release_reservation(&owner);
+    block_device_t *root = block_device_get("sda2"), *home = block_device_get("sda3");
+    struct szpont_blk_reinstall pin = {.generation = disk.partition_generation,
+        .write_generation = disk.write_generation, .sector_size = p.sector, .sector_count = p.total,
+        .esp = {p.esp_start, p.root_start}, .root = {p.root_start, p.root_end}, .home = {p.root_end, p.home_end}};
+    memcpy(pin.disk_guid, ids[0], 16);
+    memcpy(&pin.entries_crc, metadata + p.sector + 88, 4);
+    strcpy(pin.esp.partuuid, block_device_get("sda1")->partuuid);
+    strcpy(pin.root.partuuid, root->partuuid);
+    strcpy(pin.home.partuuid, home->partuuid);
+    off_t journal = p.esp_start * p.sector - SZPONT_REINSTALL_JOURNAL_BYTES;
+    media[journal] = 1;
+    assert(block_reserve_reinstall(&owner, &pin) == -EINVAL && !disk.owner);
+    media[journal] = 0;
+    assert(!block_reserve_reinstall(&owner, &pin));
+    assert(block_reserve(&owner) == -EBUSY && block_rescan_reserved(&owner) == -EACCES);
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FORMAT));
+    off_t edges[] = {journal, p.esp_start * p.sector, p.root_start * p.sector, p.root_end * p.sector};
+    for (unsigned i = 0; i < 4; ++i) assert(block_file_write_begin(&owner, edges[i] - 1, 2) == -EACCES);
+    assert(block_file_write_begin(&owner, 0, 1) == -EACCES);
+    assert(block_file_write_begin(&owner, owner.node->length - 1, 1) == -EACCES);
+    assert(disk.write_generation == pin.write_generation && !block_claim_mount(root));
+    assert(block_file_write(&owner, edges[2], 1, metadata) == 1);
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_DEPLOY));
+    assert(block_file_write_begin(&owner, edges[2], 1) == -EACCES);
+    assert(!block_claim_mount_mode(home, &owner, false) && block_claim_mount_mode(home, &owner, true));
+    assert(block_claim_mount_mode(root, &owner, false));
+    assert(block_writeback(home, 0, 1, metadata) == -EBUSY && !block_writeback(root, 0, 1, metadata));
+    assert(block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FINAL) == -EBUSY);
+    block_release_mount(home);
+    block_release_mount(root);
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FINAL));
+    assert(!block_claim_mount_mode(root, &owner, false));
+    assert(block_file_write_begin(&owner, journal, p.sector) == -EACCES);
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_CLEANUP));
+    assert(block_file_write(&owner, journal, p.sector, metadata) == (ssize_t)p.sector);
+    assert(block_file_write_begin(&owner, edges[1], p.sector) == -EACCES);
+    block_release_reservation(&owner);
+    assert(block_reserve_reinstall(&owner, &pin) == -EAGAIN);
+    free(media);
+}
+
 int main(int argc, char **argv) {
     static vfs_node_t root;
     if (argc > 1) {
@@ -319,6 +379,8 @@ int main(int argc, char **argv) {
     assert(held->ops->read(held, 0, sizeof(buf), buf) == -ENODEV);
     assert(held->ops->write(held, 0, sizeof(buf), buf) == -ENODEV);
     assert(!block_claim_mount(old) && block_claim_mount(block_device_get("sda1")));
+    block_release_mount(block_device_get("sda1"));
+    reinstall();
     puts("PASS runtime GPT: atomic registry, DevFS and SysFS publication, rollback and retry");
     return 0;
 }

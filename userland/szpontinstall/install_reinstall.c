@@ -2,7 +2,6 @@
 #include "install_reinstall.h"
 #include <crypt.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <linux/szpont_block.h>
 #include <stdio.h>
 #include <string.h>
@@ -12,13 +11,16 @@
 /* SZKEEP02 is immutable until the destination has been committed and read
  * back. SZDONE02 authorizes sector-wise erasure, header sector last. Its
  * complete payload can be reconstructed from the verified destination. */
-enum { JOURNAL_BYTES = 16384 };
+enum { JOURNAL_BYTES = SZPONT_REINSTALL_JOURNAL_BYTES };
 typedef union {
     struct { uint8_t digest[32]; reinstall_snapshot_t data; } record;
     uint8_t bytes[JOURNAL_BYTES];
 } journal_t;
 _Static_assert(sizeof(journal_t) == JOURNAL_BYTES, "retry record exceeds alignment slot");
-_Static_assert(offsetof(journal_t, record.data.esp_id) <= 512, "recovery header must fit one sector");
+_Static_assert(offsetof(journal_t, record.data.esp_id) == SZPONT_REINSTALL_IDS_OFFSET &&
+               offsetof(journal_t, record.data.root_id) == SZPONT_REINSTALL_IDS_OFFSET + 37 &&
+               offsetof(journal_t, record.data.home_id) == SZPONT_REINSTALL_IDS_OFFSET + 74,
+               "kernel recovery identity layout");
 static const journal_t empty;
 
 static off_t slot(layout_t p) { return p.esp_start * p.sector - JOURNAL_BYTES; }
@@ -116,7 +118,7 @@ static bool recover(const install_repair_t *op, install_target_t *target, reinst
         } else if (r->root.commit != IDENTITY_MISSING) return false;
         if (!volumes(op, saved, saved->root_uuid)) return false;
         *s = *saved;
-        if (!install_retry_home(r, target, s) || memcmp(s, saved, sizeof(*s))) return false;
+        if (!install_retry_home(r, target, s, op->reservation) || memcmp(s, saved, sizeof(*s))) return false;
     }
     *s = *saved;
     r->binding = s->original;
@@ -168,14 +170,33 @@ static bool store(const install_repair_t *op, int fd, off_t offset, const void *
            pread(op->reader, check, size, offset) == (ssize_t)size && !memcmp(check, data, size);
 }
 
-static install_error_t reserve(const install_repair_t *op, int fd) {
-    struct szpont_blk_layout pin = {.generation = op->disk->generation, .replace = SZPONT_BLK_KEEP_GPT};
-    if (ioctl(fd, SZPONT_BLK_RESERVE_LAYOUT, &pin)) return errno == EAGAIN ? INSTALL_CHANGED : INSTALL_RESERVATION;
+static bool same_gpt(const install_repair_t *op) {
     uint8_t current[INSTALL_GPT_MAX];
     layout_t p = op->result->plan;
-    if (install_repair_read_gpt(fd, p, current) ||
-        memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector)) return INSTALL_CHANGED;
-    return INSTALL_OK;
+    return !install_repair_read_gpt(op->reservation, p, current) &&
+           !memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector);
+}
+
+install_error_t install_reinstall_reserve(const install_repair_t *op) {
+    install_result_t *r = op->result;
+    layout_t p = r->plan;
+    struct szpont_blk_reinstall pin = {
+        .generation = op->disk->generation, .write_generation = op->disk->write_generation,
+        .sector_size = p.sector, .sector_count = p.total,
+        .esp = {.start_lba = p.esp_start, .end_lba = p.root_start},
+        .root = {.start_lba = p.root_start, .end_lba = p.root_end},
+        .home = {.start_lba = p.root_end, .end_lba = p.home_end}
+    };
+    memcpy(pin.disk_guid, op->metadata + p.sector + 56, sizeof(pin.disk_guid));
+    memcpy(&pin.entries_crc, op->metadata + p.sector + 88, sizeof(pin.entries_crc));
+    memcpy(pin.esp.partuuid, op->esp->partuuid, sizeof(pin.esp.partuuid));
+    memcpy(pin.root.partuuid, r->partuuid, sizeof(pin.root.partuuid));
+    memcpy(pin.home.partuuid, r->home_partuuid, sizeof(pin.home.partuuid));
+    if (ioctl(op->reservation, SZPONT_BLK_RESERVE_REINSTALL, &pin)) {
+        r->detail = "Cannot protect existing GPT, home and reinstall record";
+        return errno == EAGAIN ? INSTALL_CHANGED : INSTALL_RESERVATION;
+    }
+    return same_gpt(op) ? INSTALL_OK : INSTALL_CHANGED;
 }
 
 typedef struct {
@@ -189,22 +210,20 @@ static bool owned(const transaction_t *tx) {
            matches(&j, tx->snapshot, tx->op->result->plan.sector);
 }
 
-/* Whole-disk ownership must be dropped while Ext2 is mounted. Reacquire
- * between the read-only verification pass and publication of the marker. */
+/* The same reservation spans both passes. Raw root and ESP writes have
+ * already been disabled permanently for this open description. */
 static bool before_commit(const void *context) {
     const transaction_t *tx = context;
     const install_repair_t *op = tx->op;
     install_result_t *r = op->result;
     op->stage(op->context, STAGE_REVALIDATE);
-    int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
-    if (fd < 0) return false;
-    bool ok = !reserve(op, fd) && owned(tx);
+    bool ok = same_gpt(op) && owned(tx);
     if (ok) {
         op->stage(op->context, STAGE_VERIFY_ESP);
         r->cause.esp = install_esp_verify(op->reader, r->plan, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
         ok = r->cause.esp == ESP_OK;
     }
-    return !close(fd) && ok;
+    return ok;
 }
 
 static void published(const void *context) {
@@ -261,17 +280,13 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
                                 install_target_t *target, deploy_progress_t progress) {
     const install_repair_t *op = tx->op;
     install_result_t *r = op->result;
+    int fd = op->reservation;
+    if (ioctl(fd, SZPONT_BLK_REINSTALL_FINAL, NULL)) return INSTALL_RESERVATION;
     if (!install_verify_reinstall(manifest, r->root_path, dest, target, progress, op->context))
         return INSTALL_VERIFICATION;
-    op->stage(op->context, STAGE_RESERVE);
-    int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
-    if (fd < 0) return INSTALL_OPEN;
-    install_error_t error = reserve(op, fd);
-    if (!error) {
-        op->stage(op->context, STAGE_REVALIDATE);
-        error = op->revalidate(op->context);
-    }
-    if (!error && !owned(tx)) error = INSTALL_CHANGED;
+    op->stage(op->context, STAGE_REVALIDATE);
+    install_error_t error = op->revalidate(op->context);
+    if (!error && (!same_gpt(op) || !owned(tx))) error = INSTALL_CHANGED;
     if (!error) {
         op->stage(op->context, STAGE_VERIFY_ESP);
         r->cause.esp = install_esp_verify(op->reader, r->plan, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
@@ -279,9 +294,8 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
     }
     if (!error && write) {
         op->stage(op->context, STAGE_CLEAR_RECOVERY);
-        if (fsync(fd) || !scrub(op, fd, s)) error = INSTALL_CLEANUP;
+        if (ioctl(fd, SZPONT_BLK_REINSTALL_CLEANUP, NULL) || fsync(fd) || !scrub(op, fd, s)) error = INSTALL_CLEANUP;
     }
-    if (close(fd) && !error) error = INSTALL_CLOSE;
     return error;
 }
 
@@ -292,7 +306,8 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     if (blake2b256(r->prepared.snapshot, s, sizeof(*s))) return INSTALL_METADATA;
     if (expected && memcmp(expected, &r->prepared, sizeof(*expected))) return INSTALL_CHANGED;
     transaction_t tx = {op, s};
-    install_root_t dest = {.preserved = &s->accounts, .config = &s->config, .binding = s->destination,
+    install_root_t dest = {.preserved = &s->accounts, .reservation = op->reservation,
+                           .config = &s->config, .binding = s->destination,
                            .before_commit = before_commit, .published = published, .commit_context = &tx};
     memcpy(dest.home_uuid, s->home_uuid, 16);
     strcpy(dest.partuuid, r->partuuid);
@@ -324,17 +339,14 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     install_error_t error = r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
     if (!distinct(s)) error = INSTALL_METADATA;
     if (!error) {
-        op->stage(op->context, STAGE_RESERVE);
-        int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
-        if (fd < 0) error = INSTALL_OPEN;
-        else {
-            error = reserve(op, fd);
-            if (!error) {
-                op->stage(op->context, STAGE_REVALIDATE);
-                error = op->revalidate(op->context);
-            }
-            if (!error && expected) error = format(op, fd, s, root, esp);
-            if (close(fd) && !error) error = INSTALL_CLOSE;
+        op->stage(op->context, STAGE_REVALIDATE);
+        error = op->revalidate(op->context);
+        if (!error && !same_gpt(op)) error = INSTALL_CHANGED;
+        if (!error && expected) {
+            int fd = op->reservation;
+            if (ioctl(fd, SZPONT_BLK_REINSTALL_FORMAT, NULL)) error = INSTALL_RESERVATION;
+            if (!error) error = format(op, fd, s, root, esp);
+            if (!error && ioctl(fd, SZPONT_BLK_REINSTALL_DEPLOY, NULL)) error = INSTALL_RESERVATION;
         }
     }
     install_esp_release_image(esp);

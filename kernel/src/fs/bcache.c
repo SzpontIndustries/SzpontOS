@@ -193,7 +193,7 @@ int bwrite(buffer_t *buf) {
     uint64_t lba = (uint64_t)buf->block_no * (buf->block_size / buf->dev->sector_size);
     uint32_t count = (uint32_t)(buf->block_size / buf->dev->sector_size);
 
-    int res = block_write(buf->dev, lba, count, buf->data);
+    int res = block_writeback(buf->dev, lba, count, buf->data);
     buf->dirty = res != 0;
     return res;
 }

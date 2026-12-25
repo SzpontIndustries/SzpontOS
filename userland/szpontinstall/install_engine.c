@@ -393,6 +393,7 @@ typedef struct {
     const install_binding_t *expected_binding;
     const install_reinstall_target_t *expected_reinstall;
     reinstall_snapshot_t *snapshot;
+    int reservation;
     uint64_t verified_generation;
     install_progress_t progress;
     void *context;
@@ -623,7 +624,8 @@ static install_error_t read_root(run_t *run, install_target_t *target, install_m
     begin(run, STAGE_MOUNTPOINT);
     if (install_target_create(target)) return INSTALL_TARGET;
     begin(run, STAGE_INSPECT);
-    install_inspect_root(r, target, run->snapshot, manifest ? *manifest : NULL, deployment_progress, run);
+    install_inspect_root(r, target, run->snapshot, run->snapshot ? run->reservation : -1,
+                         manifest ? *manifest : NULL, deployment_progress, run);
     if (*target != TARGET_PRIVATE) return INSTALL_CLEANUP;
     if (r->inspection == INSPECT_UNKNOWN) {
         r->detail = "cannot safely read Ext2 installation metadata";
@@ -716,6 +718,14 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
     install_repair_t op = {.result = r, .disk = d, .esp = esp, .metadata = metadata,
                            .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate,
                            .checkpoint = checkpoint};
+    if (r->reinstalling) {
+        begin(run, STAGE_RESERVE);
+        run->reservation = open(r->checked_disk, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (run->reservation < 0) return INSTALL_OPEN;
+        op.reservation = run->reservation;
+        install_error_t admission = install_reinstall_reserve(&op);
+        if (admission) return admission;
+    }
     install_error_t error = inspect_root(run, target, NULL);
     if (r->reinstalling && *target == TARGET_PRIVATE) {
         error = install_reinstall_prepare(&op, target, run->snapshot);
@@ -899,7 +909,8 @@ install_result_t install_run(const install_request_t *request, install_progress_
 
 install_result_t install_run_checked(const install_request_t *request, install_progress_t progress, void *context,
                                      const device_t *inventory, int inventory_count) {
-    run_t run = {.progress = progress, .context = context, .inventory = inventory, .count = inventory_count};
+    run_t run = {.progress = progress, .context = context, .inventory = inventory, .count = inventory_count,
+                 .reservation = -1};
     install_result_t *r = &run.result;
     r->esp = (install_esp_result_t){.check.status = CHECK_NOT_RUN, .cause = ESP_OK};
     r->root = (install_root_result_t){.check.status = CHECK_NOT_RUN, .inspection = INSPECT_UNKNOWN,
@@ -983,6 +994,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     install_stage_t last = r->stage;
     begin(&run, STAGE_CLEANUP);
     int cleanup = install_target_release(&target);
+    if (run.reservation >= 0 && close(run.reservation) && !r->error) r->error = INSTALL_CLOSE;
     r->cleanup = cleanup || target == TARGET_MOUNTED || r->error == INSTALL_CLEANUP ? CLEANUP_FAILED : CLEANUP_OK;
     install_boot_release(boot);
     free(manifest);

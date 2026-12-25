@@ -143,7 +143,9 @@ typedef struct vfs_mount_info {
 void vfs_init(void);
 int vfs_mount(const char *path, vfs_node_t *node);
 int vfs_mount_fs(const char *path, vfs_node_t *node, const char *source, const char *type, uint32_t flags);
-int vfs_mount_device(const char *source, const char *target, const char *type, uint32_t flags);
+/* On success the mount consumes the optional reservation reference. */
+int vfs_mount_device(const char *source, const char *target, const char *type, uint32_t flags,
+                     file_descriptor_t *reservation);
 int vfs_unmount(const char *path);
 int vfs_move_mount(const char *source, const char *target);
 int vfs_pivot_root(const char *new_root, const char *put_old);

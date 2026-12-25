@@ -19,6 +19,7 @@ typedef struct {
     char partuuid[37];
     const install_account_t *account;
     const install_accounts_t *preserved;
+    int reservation; /* Only for preserved installations. */
     bool (*before_commit)(const void *context);
     void (*published)(const void *context);
     const void *commit_context;
