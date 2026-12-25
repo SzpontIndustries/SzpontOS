@@ -134,7 +134,8 @@ def check_fstab(root, guid, path=FSTAB):
 
 def check_missing(root, missing, present):
     listing = run("debugfs", "-R", "ls -p /etc", root, stdout=subprocess.PIPE, text=True, timeout=30).stdout
-    require(f"/{Path(present).name}/" in listing and f"/{Path(missing).name}/" not in listing, listing)
+    require(f"/{Path(missing).name}/" not in listing, f"{missing}: expected absent, got present")
+    require(f"/{Path(present).name}/" in listing, f"{present}: expected present in /etc: {listing}")
 
 
 def check_rescue_archive(rescue, live):
@@ -1155,6 +1156,31 @@ def changed_guid(guid):
 DUAL_CASES = {"partuuid-fstab-missing": "missing", "partuuid-fstab-partuuid": "partuuid"}
 
 
+def commit_snapshot(root, case):
+    if case == "missing":
+        check_missing(root, MARKER, FSTAB)
+        return None
+    path = "/real-etc/szpontinstall.commit" if case == "etc-symlink" else MARKER
+    return path, inode(root, path)[1:5], contents(root, path)
+
+
+def check_commit_snapshot(root, snapshot):
+    if snapshot is None:
+        check_missing(root, MARKER, FSTAB)
+        return
+    path, metadata, data = snapshot
+    if path != MARKER:
+        link = inode(root, "/etc")
+        require(link[1] == "symlink" and 'Fast link dest: "real-etc"' in link[-1],
+                "/etc: expected symlink to real-etc")
+    actual = inode(root, path)[1:5]
+    for field, before, after in zip(("type", "mode", "UID", "GID"), metadata, actual, strict=True):
+        if field == "mode":
+            before, after = f"{before:04o}", f"{after:04o}"
+        require(before == after, f"{path}: changed {field}: expected {before}, got {after}")
+    require(contents(root, path) == data, f"{path}: changed contents")
+
+
 def mutate_commit(root, case, guid):
     if case == "partuuid-init":
         mutate_commit(root, "partuuid", guid)
@@ -1895,6 +1921,8 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                 require(partitions(candidate) == parts, f"{case}: changed GPT")
             else:
                 boot_variant(image, candidate, parts, case, mutate)
+                if name == "commit" and case != "valid":
+                    marker = commit_snapshot(tmp / "root.img", case)
             state = RESCUE_INSPECTIONS.get((name, case))
             metadata = METADATA_CASES[case] if name == "metadata" else None
             if metadata:
@@ -1926,9 +1954,11 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                 with rejected_root(candidate, parts[1], f"metadata-{case}", case=case,
                                    metadata_snapshot=metadata_snapshot):
                     pass
-            elif name in ("fstab", "library") and not disk_boot:
+            elif not disk_boot:
                 with rejected_root(candidate, parts[1], f"{name}-{case}") as snapshot:
-                    if name == "fstab":
+                    if name == "commit":
+                        check_commit_snapshot(snapshot, marker)
+                    elif name == "fstab":
                         check_fstab_variant(snapshot, case, guid)
                     else:
                         check_fstab(snapshot, guid)

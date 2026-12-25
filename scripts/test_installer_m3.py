@@ -320,6 +320,11 @@ class FstabRescue(unittest.TestCase):
         files = {installer.FSTAB: b'PARTUUID=original / ext2 rw 0 1\n',
                  installer.MARKER: installer.PREFIX + b'original\n'}
         rejected = ('missing', 'partuuid', 'ext4', 'duplicate', 'symlink')
+        if name == 'commit':
+            rejected = ('missing', 'uid', 'gid', 'mode', 'partuuid', 'etc-symlink',
+                        *installer.DUAL_CASES, 'partuuid-init')
+            disk_test.run('debugfs', '-w', '-R', 'mkdir /bin', root, capture_output=True)
+            files[installer.INIT] = b'init bytes'
         if name == 'library':
             rejected = ('missing-library', 'library-cycle', 'library-escape', 'empty-library',
                         'library-directory', 'library-17-links', *installer.LIBRARY_METADATA_CASES)
@@ -345,6 +350,18 @@ class FstabRescue(unittest.TestCase):
             _, candidate, _, _, _, phase = uefi.call_args.args
             if phase == f'installer-{name}-{rejected[0]}' and fault == 'dirty':
                 installer.flip_byte(candidate, start + 1024 + 58)
+            elif name == 'commit' and phase == f'installer-commit-{fault}':
+                # Restoring the original marker undoes just the selected mutation.
+                replacement = root
+                if fault == 'etc-symlink':
+                    replacement = folder / 'changed.img'
+                    installer.extract(candidate, parts[1], replacement)
+                    marker = '/real-etc/szpontinstall.commit'
+                    for command in (f'rm {marker}', f'symlink {marker} fstab'):
+                        disk_test.run('debugfs', '-w', '-R', command, replacement, capture_output=True)
+                with candidate.open('r+b') as disk:
+                    disk.seek(start)
+                    disk.write(replacement.read_bytes())
             elif phase == 'installer-library-library-cycle' and fault in files:
                 installer.flip_byte(candidate, candidate.read_bytes().index(files[fault], start))
             elif fault == 'repair' and phase in ('installer-fstab-ext4', 'installer-library-library-17-links'):
@@ -370,6 +387,21 @@ class FstabRescue(unittest.TestCase):
         mocks['check_disk_boot'].assert_called_once_with(uefi.return_value.__enter__.return_value,
                                                        'original', '/dev/sda2')
         self.assertEqual(mocks['check_rescue'].call_count, len(rejected))
+
+    def test_rejected_commits_and_valid_boot(self):
+        self.exercise(name='commit')
+
+    def test_commit_changes_at_shutdown(self):
+        for case, reason in (('missing', 'expected absent, got present'),
+                             ('uid', 'changed UID: expected 1000, got 0'),
+                             ('gid', 'changed GID: expected 1000, got 0'),
+                             ('mode', 'changed mode: expected 0600, got 0644'),
+                             ('partuuid', 'changed contents'),
+                             ('etc-symlink', 'changed type: expected regular, got symlink')):
+            path = '/real-etc' if case == 'etc-symlink' else '/etc'
+            error = rf'commit-{case}: root check after rescue failed: {path}/szpontinstall\.commit: {reason}'
+            with self.subTest(case=case), self.assertRaisesRegex(RuntimeError, error):
+                self.exercise(case, name='commit')
 
     def test_rejected_libraries_and_16_link_boot(self):
         self.exercise(name='library')
