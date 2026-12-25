@@ -224,6 +224,72 @@ class M3ProfileSeparation(unittest.TestCase):
         self.tools.assert_called_once_with('all')
 
 
+class ManifestRefusal(unittest.TestCase):
+    profiles = (('cli', '/szpontinstall/cli.manifest', 'desktop'),
+                ('desktop', '/etc/szpontinstall.manifest', 'cli'))
+
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.disks = [folder / 'target.img', folder / 'neighbor.img']
+        for disk in self.disks:
+            disk.write_bytes(disk.name.encode())
+
+    @staticmethod
+    def refusal(path):
+        return (f'{path}: cannot load manifest: invalid header, length or checksum\n'
+                'source verification failed; target /dev/sda was not modified')
+
+    def test_profile_isolation(self):
+        for profile, path, other in self.profiles:
+            with self.subTest(profile=profile):
+                guest = Mock()
+                guest.command.return_value = self.refusal(path)
+                installer.check_manifest_refusal(guest, self.disks, profile)
+                saved = f'/tmp/{profile}.saved'
+                self.assertEqual(guest.command.call_args_list, [
+                    call(f'cat {path} > {saved}'), call(f'echo invalid > {path}'),
+                    call(f'/usr/bin/szpontinstall --verify-source --profile {other}', timeout=300),
+                    call(f'{installer.PREFLIGHT} --profile {profile}', status=1), call('mount'), call('ls /'),
+                    call(f'{installer.INSTALL} --profile {profile}', status=1), call('mount'), call('ls /'),
+                    call(f'cat {saved} > {path}')])
+
+    def test_each_refusal_checks_both_disks(self):
+        for (profile, path, _), operation, disk in product(self.profiles, (installer.PREFLIGHT, installer.INSTALL), self.disks):
+            with self.subTest(profile=profile, operation=operation, disk=disk.name):
+                def command(text, **kwargs):
+                    if text == f'{operation} --profile {profile}':
+                        with disk.open('ab') as stream:
+                            stream.write(b'!')
+                    return self.refusal(path)
+
+                guest = Mock()
+                guest.command.side_effect = command
+                with self.assertRaisesRegex(RuntimeError, f'{operation} --profile {profile}: modified {disk.name}'):
+                    installer.check_manifest_refusal(guest, self.disks, profile)
+                guest.command.assert_called_with(f'cat /tmp/{profile}.saved > {path}')
+
+    def test_invalid_refusal_output(self):
+        for (profile, path, _), stage in product(self.profiles, ('', 'Installation ready', *installer.STAGES[1:])):
+            with self.subTest(profile=profile, stage=stage):
+                guest = Mock()
+                guest.command.return_value = self.refusal(path) + stage if stage else 'missing diagnostics'
+                with self.assertRaises(RuntimeError):
+                    installer.check_manifest_refusal(guest, self.disks, profile)
+                guest.command.assert_called_with(f'cat /tmp/{profile}.saved > {path}')
+
+    def test_restore_preserves_original_failure(self):
+        for profile, path, _ in self.profiles:
+            with self.subTest(profile=profile):
+                guest = Mock()
+                failure = RuntimeError('opposite profile failed')
+                guest.command.side_effect = ['', '', failure, RuntimeError('restore failed')]
+                with self.assertRaises(RuntimeError) as caught:
+                    installer.check_manifest_refusal(guest, self.disks, profile)
+                self.assertIs(caught.exception, failure)
+                self.assertIn('restore failed', failure.__notes__[0])
+                guest.command.assert_called_with(f'cat /tmp/{profile}.saved > {path}')
+
+
 class M3Desktop(unittest.TestCase):
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -330,7 +396,7 @@ class M3Desktop(unittest.TestCase):
         for profile, change in product(('cli', 'desktop'), (None, 'startup', 'installation', 'shutdown')):
             with self.subTest(profile=profile, change=change), tempfile.TemporaryDirectory(dir=self.build) as tmp, \
                     patch.object(installer.tarfile, 'open'), \
-                    patch.multiple(installer, Guest=DEFAULT, check_cli_manifest_refusal=DEFAULT,
+                    patch.multiple(installer, Guest=DEFAULT, check_manifest_refusal=DEFAULT,
                                    check_wizard_progress=DEFAULT, inspect=DEFAULT, check_cli_payload=DEFAULT,
                                    wizard_gpt_failure=DEFAULT, check_desktop_payload=DEFAULT,
                                    check_desktop_only=DEFAULT, partitions=DEFAULT, boot_variant=DEFAULT,
@@ -350,6 +416,7 @@ class M3Desktop(unittest.TestCase):
                     return DEFAULT
 
                 def install(command, timeout):
+                    mocks['check_manifest_refusal'].assert_called_once_with(guest, [image, neighbor], profile)
                     # Keep the target small for the desktop corruption test's fingerprints.
                     image.write_bytes(b'installed')
                     if change == 'installation':
@@ -372,11 +439,9 @@ class M3Desktop(unittest.TestCase):
                 disks = [image, neighbor]
                 if profile == 'cli':
                     name = 'installer-cli-from-desktop'
-                    mocks['check_cli_manifest_refusal'].assert_called_once_with(guest, disks)
                     mocks['wizard_gpt_failure'].assert_not_called()
                 else:
                     name = 'installer-desktop'
-                    mocks['check_cli_manifest_refusal'].assert_not_called()
                     mocks['wizard_gpt_failure'].assert_called_once()
                     medium, work, selected = mocks['wizard_gpt_failure'].call_args.args
                     self.assertEqual((medium, work.parent, selected), (self.iso, folder, profile))

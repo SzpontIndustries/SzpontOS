@@ -64,11 +64,28 @@ samej sesji QEMU co instalacja. Próba awarii GPT desktopu odbywa się osobno.
 brak zmian oraz zmianę bajtu przy starcie, podczas instalacji lub przy zamykaniu
 maszyny. Symulacja działa bez QEMU.
 
+Przed uruchomieniem kreatora z pełnego ISO test zapisuje kopię manifestu
+w `/tmp` gościa i uszkadza wyłącznie manifest wybranego profilu w RAM:
+
+| Scenariusz | Uszkodzony manifest | Polecenie, które nadal musi zwrócić 0 |
+|---|---|---|
+| `make check-installer-cli-from-desktop` | `/szpontinstall/cli.manifest` | `szpontinstall --verify-source --profile desktop` |
+| `make check-installer-desktop-uefi` | `/etc/szpontinstall.manifest` | `szpontinstall --verify-source --profile cli` |
+
+Dla wybranego profilu `--preflight` i `--install` z potwierdzeniem wymazania
+`/dev/sda` muszą zwrócić 1, wskazać ścieżkę wadliwego manifestu, błąd nagłówka,
+długości lub sumy kontrolnej oraz potwierdzić brak zmian na celu. Test wyklucza
+gotowość do instalacji, zapis GPT, formatowanie FAT32 i Ext2 oraz wdrażanie systemu.
+Po każdej odmowie sprawdza brak montowania Ext2 i katalogu `/install` oraz porównuje
+odciski `/dev/sda` i `/dev/sdb` ze stanem sprzed próby. Przywraca manifest przed
+instalacją w tej samej sesji, a przy błędzie również podejmuje próbę przywrócenia.
+Ewentualny błąd przywracania uzupełnia pierwotną diagnozę. `make check-partitions-host`
+sprawdza oba profile, w tym zmianę każdego dysku przy każdej odmowie i obsługę błędów.
+
 `make check-installer-cli-from-desktop` (`--cli-from-desktop`) wybiera CLI
 w kreatorze pełnego ISO. Liczniki kopiowania i weryfikacji muszą odpowiadać
 `szpontinstall/cli.manifest`. Dla desktopu i nośnika wyłącznie CLI obowiązuje
-`etc/szpontinstall.manifest`. Po próbach odmowy instalacji z uszkodzonym
-manifestem test przywraca manifest CLI i instaluje system na `/dev/sda`.
+`etc/szpontinstall.manifest`.
 
 Test sprawdza brak `startx` i `szpontdesktop` na Ext2 i dwukrotnie uruchamia
 `--verify-all` dla profilu CLI z pełnego ISO. Następnie, tak samo jak po instalacji
