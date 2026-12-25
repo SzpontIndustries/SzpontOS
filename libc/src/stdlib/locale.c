@@ -14,6 +14,10 @@ static const char keys[LC_ALL][16] = {
 };
 static enum language active[LC_ALL];
 
+size_t __szpont_mb_cur_max(void) {
+    return active[LC_CTYPE] == C_LOCALE ? 1 : 4;
+}
+
 static enum language lookup(const char *name, size_t len) {
     if (len == 5 && !memcmp(name, "POSIX", 5)) return C_LOCALE;
     for (int i = 0; i < LANGUAGE_COUNT; ++i)

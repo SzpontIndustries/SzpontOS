@@ -11,7 +11,8 @@ extern "C" {
 #define EXIT_FAILURE 1
 
 #ifndef MB_CUR_MAX
-#define MB_CUR_MAX 4
+size_t __szpont_mb_cur_max(void);
+#define MB_CUR_MAX (__szpont_mb_cur_max())
 #endif
 
 #ifndef MB_LEN_MAX

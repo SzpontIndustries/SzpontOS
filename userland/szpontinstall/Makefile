@@ -18,7 +18,7 @@ ifeq ($(INSTALLER_INTERRUPTION),1)
 ifneq ($(PROFILE):$(notdir $(abspath $(BUILD_DIR))),cli:cli-interruption)
 $(error INSTALLER_INTERRUPTION requires the dedicated cli-interruption build)
 endif
-$(OBJ_DIR)/install_deploy.o: private USER_CFLAGS += -DSZPONTINSTALL_TEST_INTERRUPTION
+$(OBJ_DIR)/install_deploy.o: USER_CFLAGS += -DSZPONTINSTALL_TEST_INTERRUPTION
 endif
 
 .PHONY: all clean

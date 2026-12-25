@@ -7,195 +7,204 @@
 #include <wctype.h>
 #include <ctype.h>
 #include <string.h>
+#include <stdlib.h>
+#include <errno.h>
 
-size_t mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *ps) {
-    (void)ps;
-    if (!s)
-        return 0;
-    if (n == 0)
-        return (size_t)-2;
-
-    unsigned char c = (unsigned char)*s;
-    if (c == 0) {
-        if (pwc)
-            *pwc = 0;
-        return 0;
-    }
-
-    if (c < 0x80) {
-        if (pwc)
-            *pwc = (wchar_t)c;
-        return 1;
-    } else if ((c & 0xE0) == 0xC0) {
-        if (n < 2)
-            return (size_t)-2;
-        if (pwc)
-            *pwc = ((c & 0x1F) << 6) | (s[1] & 0x3F);
-        return 2;
-    } else if ((c & 0xF0) == 0xE0) {
-        if (n < 3)
-            return (size_t)-2;
-        if (pwc)
-            *pwc = ((c & 0x0F) << 12) | ((s[1] & 0x3F) << 6) | (s[2] & 0x3F);
-        return 3;
-    } else if ((c & 0xF8) == 0xF0) {
-        if (n < 4)
-            return (size_t)-2;
-        if (pwc)
-            *pwc = ((c & 0x07) << 18) | ((s[1] & 0x3F) << 12) | ((s[2] & 0x3F) << 6) | (s[3] & 0x3F);
-        return 4;
-    }
-
-    if (pwc)
-        *pwc = (wchar_t)c;
-    return 1;
+static int scalar(unsigned int c) {
+    return c <= 0x10ffff && !(c >= 0xd800 && c <= 0xdfff);
 }
 
-size_t mbrlen(const char *s, size_t n, mbstate_t *ps) {
-    return mbrtowc(NULL, s, n, ps);
-}
-
-size_t wcrtomb(char *s, wchar_t wc, mbstate_t *ps) {
-    (void)ps;
-    if (!s)
-        return 1;
-
-    if (wc < 0x80) {
-        s[0] = (char)wc;
-        return 1;
-    } else if (wc < 0x800) {
-        s[0] = (char)(0xC0 | (wc >> 6));
-        s[1] = (char)(0x80 | (wc & 0x3F));
-        return 2;
-    } else if (wc < 0x10000) {
-        s[0] = (char)(0xE0 | (wc >> 12));
-        s[1] = (char)(0x80 | ((wc >> 6) & 0x3F));
-        s[2] = (char)(0x80 | (wc & 0x3F));
-        return 3;
-    } else {
-        s[0] = (char)(0xF0 | (wc >> 18));
-        s[1] = (char)(0x80 | ((wc >> 12) & 0x3F));
-        s[2] = (char)(0x80 | ((wc >> 6) & 0x3F));
-        s[3] = (char)(0x80 | (wc & 0x3F));
-        return 4;
-    }
+static size_t invalid_sequence(mbstate_t *ps) {
+    *ps = (mbstate_t){0};
+    errno = EILSEQ;
+    return (size_t)-1;
 }
 
 int mbsinit(const mbstate_t *ps) {
-    return (ps == NULL || ps->count == 0);
+    return !ps || !ps->count;
+}
+
+size_t mbrtowc(wchar_t *pwc, const char *s, size_t n, mbstate_t *ps) {
+    static mbstate_t implicit;
+    if (!ps) ps = &implicit;
+    if (!s) {
+        pwc = NULL;
+        s = "";
+        n = 1;
+    }
+    if (!n) return (size_t)-2;
+
+    /* count is the number of missing bytes; value holds the payload so far. */
+    size_t used = 0;
+    int left = ps->count;
+    unsigned int value = ps->value;
+    if (!left) {
+        unsigned char lead = s[used++];
+        if (lead < 0x80) {
+            if (pwc) *pwc = lead;
+            return lead != 0;
+        }
+        if (lead < 0xc2 || lead > 0xf4) return invalid_sequence(ps);
+        left = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+        value = lead & (0x3f >> left);
+    }
+    if (MB_CUR_MAX == 1 || left < 1 || left > 3) return invalid_sequence(ps);
+    while (left) {
+        if (used == n) {
+            *ps = (mbstate_t){left, value};
+            return (size_t)-2;
+        }
+        unsigned char c = s[used++];
+        /* Reject impossible prefixes immediately. After two bytes of a
+           four-byte sequence value is >= 16, distinct from E0 and ED. */
+        if (c < 0x80 || c > 0xbf ||
+            (left == 2 && value == 0 && c < 0xa0) ||
+            (left == 2 && value == 13 && c >= 0xa0) ||
+            (left == 3 && value == 0 && c < 0x90) ||
+            (left == 3 && value == 4 && c >= 0x90))
+            return invalid_sequence(ps);
+        value = (value << 6) | (c & 0x3f);
+        --left;
+    }
+    *ps = (mbstate_t){0};
+    if (pwc) *pwc = value;
+    return used;
+}
+
+size_t mbrlen(const char *s, size_t n, mbstate_t *ps) {
+    static mbstate_t implicit;
+    return mbrtowc(NULL, s, n, ps ? ps : &implicit);
+}
+
+size_t wcrtomb(char *s, wchar_t wc, mbstate_t *ps) {
+    static mbstate_t implicit;
+    if (!ps) ps = &implicit;
+    if (!s) {
+        *ps = (mbstate_t){0};
+        return 1;
+    }
+    if (!mbsinit(ps)) return invalid_sequence(ps);
+    if (wc < 0x80) {
+        *s = (char)wc;
+        return 1;
+    }
+    if (MB_CUR_MAX == 1 || !scalar(wc)) return invalid_sequence(ps);
+    size_t len = wc < 0x800 ? 2 : wc < 0x10000 ? 3 : 4;
+    for (size_t i = len - 1; i; --i) {
+        s[i] = (char)(0x80 | (wc & 0x3f));
+        wc >>= 6;
+    }
+    s[0] = (char)((len == 2 ? 0xc0 : len == 3 ? 0xe0 : 0xf0) | wc);
+    return len;
+}
+
+size_t mbsnrtowcs(wchar_t *dest, const char **src, size_t nms, size_t len, mbstate_t *ps) {
+    static mbstate_t implicit;
+    if (!ps) ps = &implicit;
+    if (!src || !*src) return 0;
+    mbstate_t copy = *ps;
+    if (!dest) ps = &copy;
+    const char *s = *src;
+    size_t count = 0;
+    while (nms && (!dest || count < len)) {
+        size_t n = mbrtowc(dest ? dest + count : NULL, s, nms, ps);
+        if (n == (size_t)-1) {
+            count = (size_t)-1;
+            break;
+        }
+        if (n == (size_t)-2) {
+            s += nms;
+            break;
+        }
+        if (!n) {
+            s = NULL;
+            break;
+        }
+        s += n;
+        nms -= n;
+        ++count;
+    }
+    if (dest) *src = s;
+    return count;
+}
+
+size_t wcsnrtombs(char *dest, const wchar_t **src, size_t nwc, size_t len, mbstate_t *ps) {
+    static mbstate_t implicit;
+    if (!ps) ps = &implicit;
+    if (!src || !*src) return 0;
+    mbstate_t copy = *ps;
+    if (!dest) ps = &copy;
+    const wchar_t *s = *src;
+    size_t count = 0;
+    while (nwc && (!dest || count < len)) {
+        char buf[MB_LEN_MAX];
+        size_t n = wcrtomb(buf, *s, ps);
+        if (n == (size_t)-1) {
+            count = (size_t)-1;
+            break;
+        }
+        if (dest) {
+            if (n > len - count) break;
+            memcpy(dest + count, buf, n);
+        }
+        if (!*s) {
+            s = NULL;
+            break;
+        }
+        count += n;
+        ++s;
+        --nwc;
+    }
+    if (dest) *src = s;
+    return count;
 }
 
 size_t mbsrtowcs(wchar_t *dest, const char **src, size_t len, mbstate_t *ps) {
-    (void)ps;
-    if (!src || !*src)
-        return 0;
-    const char *s = *src;
-    size_t count = 0;
-    while (*s && (!dest || count < len)) {
-        wchar_t wc;
-        size_t n = mbrtowc(&wc, s, 4, NULL);
-        if (n == (size_t)-1 || n == (size_t)-2)
-            return (size_t)-1;
-        if (n == 0)
-            break;
-        if (dest)
-            dest[count] = wc;
-        s += n;
-        count++;
-    }
-    if (dest && count < len)
-        dest[count] = 0;
-    if (*s == 0)
-        *src = NULL;
-    else
-        *src = s;
-    return count;
+    static mbstate_t implicit;
+    return mbsnrtowcs(dest, src, SIZE_MAX, len, ps ? ps : &implicit);
 }
 
 size_t wcsrtombs(char *dest, const wchar_t **src, size_t len, mbstate_t *ps) {
-    (void)ps;
-    if (!src || !*src)
-        return 0;
-    const wchar_t *w = *src;
-    size_t count = 0;
-    while (*w) {
-        char buf[8];
-        size_t n = wcrtomb(buf, *w, NULL);
-        if (dest) {
-            if (count + n > len)
-                break;
-            memcpy(dest + count, buf, n);
-        }
-        count += n;
-        w++;
-    }
-    if (dest && count < len)
-        dest[count] = '\0';
-    if (*w == 0)
-        *src = NULL;
-    else
-        *src = w;
-    return count;
+    static mbstate_t implicit;
+    return wcsnrtombs(dest, src, SIZE_MAX, len, ps ? ps : &implicit);
 }
 
 int mbtowc(wchar_t *pwc, const char *s, size_t n) {
-    return (int)mbrtowc(pwc, s, n, NULL);
-}
-
-int wctomb(char *s, wchar_t wc) {
-    return (int)wcrtomb(s, wc, NULL);
+    mbstate_t state = {0};
+    size_t used = mbrtowc(pwc, s, n, &state);
+    if (used == (size_t)-2) {
+        errno = EILSEQ;
+        return -1;
+    }
+    return (int)used;
 }
 
 int mblen(const char *s, size_t n) {
-    return (int)mbrtowc(NULL, s, n, NULL);
+    return mbtowc(NULL, s, n);
+}
+
+int wctomb(char *s, wchar_t wc) {
+    mbstate_t state = {0};
+    return s ? (int)wcrtomb(s, wc, &state) : 0;
 }
 
 size_t mbstowcs(wchar_t *dest, const char *src, size_t n) {
-    if (!src)
-        return 0;
-    size_t count = 0;
-    while (*src && (!dest || count < n)) {
-        wchar_t wc;
-        size_t len = mbrtowc(&wc, src, 4, NULL);
-        if (len == (size_t)-1 || len == (size_t)-2)
-            return (size_t)-1;
-        if (len == 0)
-            break;
-        if (dest)
-            dest[count] = wc;
-        src += len;
-        count++;
-    }
-    if (dest && count < n)
-        dest[count] = 0;
-    return count;
+    mbstate_t state = {0};
+    return mbsrtowcs(dest, &src, n, &state);
 }
 
 size_t wcstombs(char *dest, const wchar_t *src, size_t n) {
-    if (!src)
-        return 0;
-    size_t count = 0;
-    while (*src) {
-        char buf[8];
-        size_t len = wcrtomb(buf, *src, NULL);
-        if (dest) {
-            if (count + len > n)
-                break;
-            memcpy(dest + count, buf, len);
-        }
-        count += len;
-        src++;
-    }
-    if (dest && count < n)
-        dest[count] = '\0';
-    return count;
+    mbstate_t state = {0};
+    return wcsrtombs(dest, &src, n, &state);
 }
 
 int wcwidth(wchar_t c) {
     if (c == 0)
         return 0;
-    if (c < 32 || (c >= 0x7f && c < 0xa0))
+    if (!iswprint(c))
         return -1;
+    if (c >= 0x300 && c <= 0x36f) return 0;
+    if (c >= 0x1f300 && c <= 0x1faff) return 2;
     if (c >= 0x1100 && (c <= 0x115f || c == 0x2329 || c == 0x232a || (c >= 0x2e80 && c <= 0xa4cf && c != 0x303f) ||
                         (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe10 && c <= 0xfe19) ||
                         (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6))) {
@@ -328,28 +337,29 @@ wchar_t *wcsstr(const wchar_t *haystack, const wchar_t *needle) {
 }
 
 int iswalnum(wint_t wc) {
-    return (wc < 128) ? isalnum((int)wc) : 1;
+    return iswalpha(wc) || iswdigit(wc);
 }
 int iswalpha(wint_t wc) {
-    return (wc < 128) ? isalpha((int)wc) : 1;
+    return iswupper(wc) || iswlower(wc);
 }
 int iswblank(wint_t wc) {
     return (wc == ' ' || wc == '\t');
 }
 int iswcntrl(wint_t wc) {
-    return (wc < 32 || wc == 127);
+    return wc < 32 || wc == 127 || (wc >= 0x80 && wc < 0xa0 && MB_CUR_MAX > 1);
 }
 int iswdigit(wint_t wc) {
     return (wc >= '0' && wc <= '9');
 }
 int iswgraph(wint_t wc) {
-    return (wc > 32 && wc < 127);
+    return iswprint(wc) && !iswspace(wc);
 }
 int iswlower(wint_t wc) {
-    return (wc >= 'a' && wc <= 'z');
+    return towupper(wc) != wc;
 }
 int iswprint(wint_t wc) {
-    return (wc >= 32 && wc != 127);
+    if (wc < 0xa0) return wc >= 32 && wc < 127;
+    return scalar(wc) && MB_CUR_MAX > 1;
 }
 int iswpunct(wint_t wc) {
     return (wc < 128) ? ispunct((int)wc) : 0;
@@ -358,17 +368,29 @@ int iswspace(wint_t wc) {
     return (wc < 128) ? isspace((int)wc) : 0;
 }
 int iswupper(wint_t wc) {
-    return (wc >= 'A' && wc <= 'Z');
+    return towlower(wc) != wc;
 }
 int iswxdigit(wint_t wc) {
     return (wc < 128) ? isxdigit((int)wc) : 0;
 }
 
+static const wchar_t polish_case[][2] = {
+    {L'Ą', L'ą'}, {L'Ć', L'ć'}, {L'Ę', L'ę'}, {L'Ł', L'ł'}, {L'Ń', L'ń'},
+    {L'Ó', L'ó'}, {L'Ś', L'ś'}, {L'Ź', L'ź'}, {L'Ż', L'ż'}
+};
+
+static wint_t polish_map(wint_t wc, int upper) {
+    if (wc < 128 || wc > 0x17c || MB_CUR_MAX == 1) return wc;
+    for (size_t i = 0; i < sizeof(polish_case) / sizeof(polish_case[0]); ++i)
+        if (polish_case[i][upper] == wc) return polish_case[i][!upper];
+    return wc;
+}
+
 wint_t towlower(wint_t wc) {
-    return (wc >= 'A' && wc <= 'Z') ? (wc + ('a' - 'A')) : wc;
+    return (wc >= 'A' && wc <= 'Z') ? wc + ('a' - 'A') : polish_map(wc, 0);
 }
 wint_t towupper(wint_t wc) {
-    return (wc >= 'a' && wc <= 'z') ? (wc - ('a' - 'A')) : wc;
+    return (wc >= 'a' && wc <= 'z') ? wc - ('a' - 'A') : polish_map(wc, 1);
 }
 
 wctype_t wctype(const char *property) {
@@ -586,8 +608,7 @@ long double wcstold(const wchar_t *nptr, wchar_t **endptr) {
 }
 
 wint_t btowc(int c) {
-    if (c == EOF) return WEOF;
-    return (wint_t)(unsigned char)c;
+    return (unsigned)c < 128 ? (wint_t)c : WEOF;
 }
 
 int wctob(wint_t c) {

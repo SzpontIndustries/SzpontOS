@@ -48,6 +48,8 @@ size_t wcrtomb(char *s, wchar_t wc, mbstate_t *ps);
 int mbsinit(const mbstate_t *ps);
 size_t mbsrtowcs(wchar_t *dest, const char **src, size_t len, mbstate_t *ps);
 size_t wcsrtombs(char *dest, const wchar_t **src, size_t len, mbstate_t *ps);
+size_t mbsnrtowcs(wchar_t *dest, const char **src, size_t nms, size_t len, mbstate_t *ps);
+size_t wcsnrtombs(char *dest, const wchar_t **src, size_t nwc, size_t len, mbstate_t *ps);
 size_t mbstowcs(wchar_t *dest, const char *src, size_t n);
 size_t wcstombs(char *dest, const wchar_t *src, size_t n);
 int mbtowc(wchar_t *pwc, const char *s, size_t n);

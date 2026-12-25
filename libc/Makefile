@@ -77,7 +77,7 @@ all: libc sysroot
 libc: $(CRT0_O) $(LIBC_A) $(LIBC_SO) $(LIBM_A) $(LIBM_SO) $(LIBDL_A)
 
 # Compile Libc C sources
-$(BUILD_DIR)/libc/src/stdlib/crypt.o: private USER_CFLAGS += -I$(ARGON_DIR)/include -I$(ARGON_DIR)/src
+$(BUILD_DIR)/libc/src/stdlib/crypt.o: USER_CFLAGS += -I$(ARGON_DIR)/include -I$(ARGON_DIR)/src
 $(ARGON_OBJS): $(BUILD_DIR)/libc/argon2/%.o: $(ARGON_DIR)/src/%.c $(ARGON_INPUTS)
 	@mkdir -p $(dir $@)
 	@$(CC) $(USER_CFLAGS) -Wno-type-limits -DARGON2_NO_THREADS -fvisibility=hidden -I$(ARGON_DIR)/include -c $< -o $@
