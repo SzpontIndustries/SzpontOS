@@ -782,8 +782,19 @@ def verification_hints(disk):
             f"For a desktop installation, use the full ISO: {command} --profile desktop"]
 
 
+def check_verification_summary(output, *, success, include_esp, profile="cli", disk="/dev/sda"):
+    scope = "ESP and Ext2 match" if include_esp else "Ext2 only"
+    summary = f"Verification passed: {disk}, profile {profile}, {scope}."
+    if profile == "cli":
+        summary += " Desktop-only files were not checked."
+    expected = [summary] if success else []
+    require([line for line in output.splitlines() if "Verification passed:" in line] == expected,
+            f"expected verification summaries: {expected}\n{output}")
+
+
 def check_verification(guest, *, status, diagnosis, comparison, additional=None):
     output = guest.command(VERIFY, status=status, timeout=300)
+    check_verification_summary(output, success=status == 0, include_esp=False)
     check_root_output(output, diagnosis, comparison, additional)
     check_iso_cleanup(guest, VERIFY)
 
@@ -930,6 +941,7 @@ def verify_esp(iso, image, parts):
 def check_all_output(output, esp_changed, root_changed, *, uncommitted=False, profile="cli", expected_count=None,
                      path=INIT):
     root_mismatch = root_changed or uncommitted
+    check_verification_summary(output, success=not (esp_changed or root_mismatch), include_esp=True, profile=profile)
     expected = [f"/dev/sda: ESP: {'mismatch' if esp_changed else 'match'}",
                 f"/dev/sda: Ext2: {'mismatch' if root_mismatch else 'match'}"]
     if esp_changed:

@@ -242,6 +242,13 @@ Instalator podstawia ścieżkę wybranego dysku. Inspekcja nie rozpoznaje profil
 
 `--verify` i `--verify-all` wypisują wybrany profil porównania: `File comparison profile: cli` (domyślny) albo `File comparison profile: desktop` (po dodaniu `--profile desktop`). Zgodność plików CLI nie potwierdza zgodności plików desktopu.
 
+Linia `File comparison profile:` zapowiada zakres porównania. Dopiero końcowa linia `Verification passed:` oznacza sukces całego polecenia. Przykłady dla `/dev/sda`:
+
+- `szpontinstall --verify --disk /dev/sda --profile desktop` z pełnego ISO kończy się wynikiem `Verification passed: /dev/sda, profile desktop, Ext2 only.` Metadane i wymagane pliki desktopu na Ext2 są zgodne. Stan ESP pozostaje nieznany.
+- `szpontinstall --verify-all --disk /dev/sda` (także z `--profile cli`) kończy się wynikiem `Verification passed: /dev/sda, profile cli, ESP and Ext2 match. Desktop-only files were not checked.` ESP i zakres CLI na Ext2 są zgodne. Nawet uszkodzony plik wymagany wyłącznie przez desktop nie zmieni tego wyniku.
+
+Zgodność z manifestem nie gwarantuje rozruchu UEFI. Sprawdź rozruch z dysku po odłączeniu ISO.
+
 Sama inspekcja nie sprawdza ESP. Nawet gdy zwróci `0` i potwierdzi zgodność metadanych, uszkodzenie samego `boot/limine/limine.conf` spowoduje, że `--verify-all` zwróci `1`, wskaże ten plik i wypisze `ESP: mismatch` oraz `Ext2: match`.
 
 | Wynik inspekcji | Bezpieczny kolejny krok |

@@ -217,6 +217,13 @@ szpontinstall --install --disk /dev/sdX --profile desktop --confirm-erase /dev/s
 Po `Installation complete.` wykonaj `poweroff`, odłącz ISO i uruchom dysk w trybie
 UEFI. Poleceniem `mount` sprawdź, czy `/` jest na Ext2 w trybie `rw`.
 
+Przy późniejszej kontroli z tego samego ISO wybierz profil instalacji. Przykłady dla `/dev/sda`:
+
+- `szpontinstall --verify --disk /dev/sda` → `Verification passed: /dev/sda, profile cli, Ext2 only. Desktop-only files were not checked.` Zgodność dotyczy tylko Ext2 w zakresie CLI. Pliki wyłącznie desktopowe i ESP pozostają poza kontrolą.
+- `szpontinstall --verify-all --disk /dev/sda --profile desktop` → `Verification passed: /dev/sda, profile desktop, ESP and Ext2 match.` Z pełnego ISO potwierdzono zgodność ESP oraz plików Ext2 wymaganych przez profil desktop.
+
+Zgodność z manifestem nie gwarantuje rozruchu UEFI. Sprawdź go bez ISO.
+
 Szczegóły: [instalacja z ISO i generowanie obrazu na hoście](docs/instalacja.md).
 W ramach [testów QEMU/OVMF](docs/testy-instalatora.md) uruchom na hoście
 `make check-installer-m3` dla kwalifikacji CLI, `make check-installer-desktop-uefi`

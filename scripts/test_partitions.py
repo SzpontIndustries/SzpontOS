@@ -195,6 +195,7 @@ def set_scan_result(path, value):
 
 
 def inspection_cli(work, binary, marker, table):
+    from test_installer_uefi import check_verification_summary
     from test_installer_uefi import FILE_RESULTS, INSPECTION_MESSAGES, UNCOMMITTED, verification_hints
 
     def check(state, *, bad_table=False, io=False, disk='/dev/sda'):
@@ -206,6 +207,9 @@ def inspection_cli(work, binary, marker, table):
             require(not os.path.lexists(work / 'mountdir'), result)
             require(result.returncode == int(io or (verify and state != 'committed')), result)
             lines = result.stdout.splitlines()
+            check_verification_summary(result.stdout, success=verify and result.returncode == 0,
+                                       include_esp=False, disk=disk)
+            require('Verification passed:' not in result.stderr, result)
             expected = []
             if not verify and not io:
                 expected = (['Next step: Back up your data and check /etc, the commit marker and /etc/fstab.']
@@ -337,6 +341,7 @@ def inspection_cli(work, binary, marker, table):
     result = subprocess.run([binary, '--verify', '--disk', '/dev/sda', '--profile', 'desktop'],
                             cwd=work, text=True, capture_output=True, timeout=5)
     require(result.returncode == 1 and 'desktop profile unavailable' in result.stderr, result)
+    require('Verification passed:' not in result.stdout + result.stderr, result)
     require([line for line in result.stdout.splitlines() if 'File comparison profile:' in line] ==
             ['File comparison profile: desktop'], result)
 
@@ -752,6 +757,8 @@ def deployment_host(folder, binary):
 
 
 def verify_all_cli(work, image, guid, offset):
+    from test_installer_uefi import check_verification_summary
+
     inspected = work / 'inspected'
     shutil.rmtree(inspected)
     shutil.copytree(work / 'live', inspected, symlinks=True, ignore=shutil.ignore_patterns('szpontinstall'))
@@ -773,6 +780,9 @@ def verify_all_cli(work, image, guid, offset):
         result = subprocess.run([work / 'deploy-regression', '--verify-all', '--disk', '/dev/sda', *args],
                                 cwd=work, env=env, text=True, capture_output=True, timeout=10)
         require(result.returncode == int(esp != 'match' or root != 'match'), result)
+        check_verification_summary(result.stdout, success=esp == root == 'match', include_esp=True,
+                                   profile=profile or 'cli')
+        require('Verification passed:' not in result.stderr, result)
         require([line for line in result.stdout.splitlines() if 'File comparison profile:' in line] ==
                 [f'File comparison profile: {profile or "cli"}'], result)
         require(before == (sparse_digest(image), shell.read_bytes()) and not (work / 'mountdir').exists(), result)
@@ -797,6 +807,7 @@ def verify_all_cli(work, image, guid, offset):
     check('skip', 'skip', 'mounted partition')
     check('skip', 'skip', 'mounted partition', profile='desktop')
     mounted.write_text('0\n')
+    check('match', 'match', profile='cli')
     with image.open('r+b', buffering=0) as disk:
         byte = os.pread(disk.fileno(), 1, offset)
         for esp in ('match', config):

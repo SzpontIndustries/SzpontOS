@@ -25,6 +25,9 @@ FAILED = "File verification against the current ISO failed. This alone does not 
 UNCHECKED = "Files not checked against the current ISO."
 REQUIRES_FSTAB = "File comparison requires a matching root entry in /etc/fstab."
 PROFILE = "File comparison profile: cli"
+CLI_ROOT = "Verification passed: /dev/sda, profile cli, Ext2 only. Desktop-only files were not checked."
+CLI_ALL = "Verification passed: /dev/sda, profile cli, ESP and Ext2 match. Desktop-only files were not checked."
+DESKTOP_ALL = "Verification passed: /dev/sda, profile desktop, ESP and Ext2 match."
 SOURCE = PROFILE + "\nChecking the current ISO manifest and live files..."
 START = "Verifying 123456 bytes on /dev/sda2..."
 DONE = "Verified: 123/123 entries"
@@ -138,13 +141,26 @@ class AllVerificationTest(unittest.TestCase):
                           "/dev/sda: ESP: " + ("mismatch" if esp else "match"),
                           self.esp_error if esp else "",
                           "/dev/sda: Ext2: " + ("mismatch" if root else "match"),
-                          COMMITTED, FAILED if root else MATCH, self.recovery[esp, root]])
+                          COMMITTED, FAILED if root else MATCH, self.recovery[esp, root],
+                          "" if esp or root else CLI_ALL])
+
+    def test_requires_exact_success_scope(self):
+        output = self.response(False, False)
+        for wrong in ("", CLI_ROOT, DESKTOP_ALL, CLI_ALL.split(" Desktop-only")[0],
+                      CLI_ALL.replace("sda", "sdb"), CLI_ALL + "\n" + CLI_ALL):
+            with self.subTest(wrong=wrong), self.assertRaises(RuntimeError):
+                check_all_output(output.replace(CLI_ALL, wrong), False, False)
+        for esp, root in ((True, False), (False, True), (True, True)):
+            with self.subTest(esp=esp, root=root), self.assertRaises(RuntimeError):
+                check_all_output(self.response(esp, root) + CLI_ALL, esp, root)
 
     def test_complete_files_without_commit(self):
         recovery = self.backup + "uncommitted Ext2 installation."
         output = "\n".join([SOURCE, START, DONE, "/dev/sda: ESP: match", "/dev/sda: Ext2: mismatch",
                             MISSING, MATCH, recovery])
         check_all_output(output, False, False, uncommitted=True)
+        with self.assertRaises(RuntimeError):
+            check_all_output(output + "\n" + CLI_ALL, False, False, uncommitted=True)
         for line, wrong in ((MISSING, COMMITTED), (MATCH, FAILED), (MATCH, UNCHECKED), (MATCH, ERROR),
                             (DONE, "Verified: 122/123 entries"), ("ESP: match", "ESP: mismatch"),
                             ("Ext2: mismatch", "Ext2: match"), (recovery, self.recovery[False, True])):
@@ -352,7 +368,7 @@ class AllVerificationTest(unittest.TestCase):
         guest = guest_class.return_value.__enter__.return_value
         desktop = "File comparison profile: desktop"
         match = self.response(False, False)
-        valid = match.replace(PROFILE, desktop).replace(DONE, "Verified: 2/2 entries")
+        valid = match.replace(PROFILE, desktop).replace(CLI_ALL, DESKTOP_ALL).replace(DONE, "Verified: 2/2 entries")
         cli = match.replace(DONE, "Verified: 1/1 entries")
         failure = self.response(False, True).replace(PROFILE, desktop).replace("/bin/init", path)
         guest.command.side_effect = (self.inspection + [valid, *self.cleanup] * 2 + self.inspection +
@@ -378,7 +394,7 @@ class AllVerificationTest(unittest.TestCase):
 
         guest = guest_class.return_value.__enter__.return_value
         profile = "File comparison profile: desktop"
-        output = self.response(False, False).replace(PROFILE, profile)
+        output = self.response(False, False).replace(PROFILE, profile).replace(CLI_ALL, DESKTOP_ALL)
         responses = self.inspection + [output, *self.cleanup] * 2 + self.inspection
 
         def verify(lines):
@@ -524,7 +540,8 @@ class VerificationTest(unittest.TestCase):
         self.check_response(SOURCE, START, "szpontinstall: /install/etc: mode or owner verification failed",
                             COMMITTED, FAILED, diagnosis=INSPECTION_MESSAGES["committed"], comparison="etc-mode")
         self.check_response(SOURCE, START, DONE, MISSING, MATCH)
-        self.check_response(SOURCE, START, DONE, COMMITTED, MATCH, status=0, diagnosis=INSPECTION_MESSAGES["committed"])
+        self.check_response(SOURCE, START, DONE, COMMITTED, MATCH, CLI_ROOT,
+                            status=0, diagnosis=INSPECTION_MESSAGES["committed"])
         self.check_response(SOURCE, START, ERROR, COMMITTED, FAILED,
                             diagnosis=INSPECTION_MESSAGES["committed"], comparison="failed")
 

@@ -375,6 +375,13 @@ static void print_checks(const install_request_t *request, const install_result_
     }
 }
 
+static void print_verification_summary(const install_request_t *request) {
+    bool desktop = request->profile == PROFILE_DESKTOP;
+    printf("Verification passed: %s, profile %s, %s.%s\n", request->disk, desktop ? "desktop" : "cli",
+           request->mode == INSTALL_VERIFY_ALL ? "ESP and Ext2 match" : "Ext2 only",
+           desktop ? "" : " Desktop-only files were not checked.");
+}
+
 static int run(install_request_t request, const char *option) {
     install_mode_t mode = request.mode;
     if (mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ALL)
@@ -395,6 +402,7 @@ static int run(install_request_t request, const char *option) {
     if (mode == INSTALL_VERIFY_ALL) {
         print_checks(&request, &r);
         print_recovery(&r);
+        if (!r.error) print_verification_summary(&request);
         if (r.esp.check.status != CHECK_NOT_RUN) return r.error ? 1 : 0;
     }
     if (r.error == INSTALL_SOURCE) {
@@ -404,6 +412,7 @@ static int run(install_request_t request, const char *option) {
     if (mode == INSTALL_VERIFY && (!r.error || r.error == INSTALL_VERIFICATION)) {
         print_inspection(&request, &r);
         print_files(r.files);
+        if (!r.error) print_verification_summary(&request);
         return r.error ? 1 : 0;
     }
     if (r.error) {
