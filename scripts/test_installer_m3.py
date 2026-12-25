@@ -396,17 +396,21 @@ class FstabRescue(unittest.TestCase):
 
 
 class TwoDiskRescue(unittest.TestCase):
-    size = installer.MIB + 8192
-    root_start = 4096
+    size = 3 * installer.MIB
+    root_start = installer.MIB + 512
+    root_end = size - 33 * 512 - 1  # Last writable byte, before backup GPT.
+    boots = (('unique', None, 'root'), ('primary', installer.MBR_CASES[0], 'inventory'))
 
-    def boot(self, case='duplicate', device=None, offset=None, *, inventory=None):
+    def boot(self, case='duplicate', device=None, offset=None, *, inventory=None, geometry=None, resize=-1):
         self.output = StringIO()
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(self.output), patch.multiple(
                 installer, UefiGuest=DEFAULT, root_guid_cases=DEFAULT, spare_gpt=DEFAULT,
                 sparse_copy=DEFAULT) as mocks:
             folder = Path(tmp)
             image = folder / 'installed.img'
-            parts = [{'partuuid': 'esp'}, {'partuuid': 'root', 'start': self.root_start // 512}]
+            if geometry is None:
+                geometry = {'start': self.root_start // 512, 'end': self.root_end // 512}
+            parts = [{'partuuid': 'esp'}, {'partuuid': 'root', **geometry}]
             mocks['root_guid_cases'].return_value = [(case, 'disk', 'esp', 'root' if case == 'duplicate' else 'other')]
 
             def prepare(source, target, *ids):
@@ -418,6 +422,7 @@ class TwoDiskRescue(unittest.TestCase):
             session = mocks['UefiGuest'].return_value
             guest = session.__enter__.return_value
             scenario = installer.duplicate_root_rescue
+            self.launch = mocks['UefiGuest']
             label, prefix = 'root PARTUUID', 'root'
             reason = '[BOOT] Ambiguous root PARTUUID; using rescue'
             responses = []
@@ -442,7 +447,7 @@ class TwoDiskRescue(unittest.TestCase):
                     launch = mocks['UefiGuest'].call_args
                     disk = {'/dev/sda': launch.kwargs['spare'], '/dev/sdb': launch.args[1]}[device]
                     if offset is None:
-                        os.truncate(disk, disk.stat().st_size - 1)
+                        os.truncate(disk, disk.stat().st_size + resize)
                     else:
                         installer.flip_byte(disk, offset)
 
@@ -456,8 +461,49 @@ class TwoDiskRescue(unittest.TestCase):
     def test_unchanged_disks(self):
         self.boot()
 
-    def test_unique_allows_root_write(self):
-        self.boot('unique', '/dev/sdb', self.root_start + 1024)
+    def test_successful_boot_allows_both_root_boundaries(self):
+        for case, inventory, _ in self.boots:
+            for offset in (self.root_start, self.root_end):
+                with self.subTest(case=case, offset=offset):
+                    self.boot(case, '/dev/sdb', offset, inventory=inventory)
+
+    def test_successful_boot_protects_neighbor_and_everything_outside_root(self):
+        for case, inventory, prefix in self.boots:
+            for device, area, offsets in (
+                    ('/dev/sda', 'whole disk', (512,)),
+                    ('/dev/sdb', 'before root', (512, installer.MIB, self.root_start - 1)),
+                    ('/dev/sdb', 'after root', (self.root_end + 1, self.size - 1))):
+                for offset in offsets:
+                    with self.subTest(case=case, device=device, offset=offset):
+                        with self.assertRaises(RuntimeError) as error:
+                            self.boot(case, device, offset, inventory=inventory)
+                        for text in (f': {case}:', device, area, f'installer-{prefix}-{case}.log'):
+                            self.assertIn(text, str(error.exception))
+                        self.assertNotIn('PASS', self.output.getvalue())
+
+    def test_successful_boot_rejects_image_resize(self):
+        for case, inventory, _ in self.boots:
+            for device in ('/dev/sda', '/dev/sdb'):
+                for delta in (-1, 1):
+                    with self.subTest(case=case, device=device, delta=delta):
+                        with self.assertRaisesRegex(RuntimeError, f'{case}: .*{device}.*image size'):
+                            self.boot(case, device, inventory=inventory, resize=delta)
+
+    def test_invalid_root_geometry_prevents_launch(self):
+        for geometry in ({'start': 1}, {'start': 0, 'end': 2}, {'start': 3, 'end': 2},
+                         {'start': 1, 'end': self.size // 512}, {'start': 1, 'end': '2'}):
+            with self.subTest(geometry=geometry):
+                with self.assertRaisesRegex(RuntimeError, 'unique: .*sdb.*invalid root geometry'):
+                    self.boot('unique', geometry=geometry)
+                self.launch.assert_not_called()
+
+    def test_successful_boot_reads_only_protected_ranges(self):
+        for case, inventory, _ in self.boots:
+            with self.subTest(case=case), patch.object(installer, 'range_fingerprint',
+                                                       wraps=installer.range_fingerprint) as digest:
+                self.boot(case, inventory=inventory)
+                reads = [call.args[1:3] for call in digest.call_args_list if call.args[0].name == 'disk.img']
+                self.assertEqual(reads, [(0, self.root_start), (self.root_end + 1, self.size)] * 2)
 
     def test_inventory_allows_root_write_only_on_primary_boot(self):
         for inventory in installer.MBR_CASES:

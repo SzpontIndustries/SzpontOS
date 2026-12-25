@@ -1728,18 +1728,21 @@ def verify_all(iso, image, parts):
             verify_all_from_iso(iso, candidate, variant, esp_changed=esp, root_changed=root)
 
 
-def root_fingerprint(image, root):
-    start = root["start"] * 512
-    end = (root["end"] + 1) * 512
+def range_fingerprint(image, start, end, region):
     digest = hashlib.sha256()
-    with image.open("rb") as disk:
+    # Avoid buffered read-ahead into an adjacent writable partition.
+    with image.open("rb", buffering=0) as disk:
         disk.seek(start)
         for offset in range(start, end, MIB):
             count = min(MIB, end - offset)
             chunk = disk.read(count)
-            require(len(chunk) == count, f"unexpected EOF in root partition at image byte {offset + len(chunk)}")
+            require(len(chunk) == count, f"unexpected EOF in {region} at image byte {offset + len(chunk)}")
             digest.update(chunk)
     return digest.digest()
+
+
+def root_fingerprint(image, root):
+    return range_fingerprint(image, root["start"] * 512, (root["end"] + 1) * 512, "root partition")
 
 
 def interruption_case(iso, folder, code, template, name, stop):
@@ -1960,11 +1963,32 @@ def duplicate_root_inspection(iso, image, parts):
 
 
 @contextmanager
-def checked_rescue_guest(build, candidate, variables, code, name, spare, label, protected):
-    before = [(disk, device, fingerprint(disk)) for disk, device in protected]
+def checked_rescue_guest(build, candidate, variables, code, name, spare, label, writable_root=None):
+    size = candidate.stat().st_size
+    spare_size = spare.stat().st_size
+    regions = [("whole disk", 0, size)]
+    if writable_root is not None:
+        start, end = writable_root.get("start"), writable_root.get("end")
+        log = build / f"uefi-4cpu-{name}.log"
+        require(type(start) is int and type(end) is int and 0 < start <= end and (end + 1) * 512 < size,
+                f"{label}: {candidate.name} (/dev/sdb): invalid root geometry: LBA {start}..{end}, "
+                f"size {size}; QEMU not started ({log})")
+        regions = [("before root", 0, start * 512), ("after root", (end + 1) * 512, size)]
+    disks = [(spare, "/dev/sda", spare_size, [("whole disk", 0, spare_size)]),
+             (candidate, "/dev/sdb", size, regions)]
+    before = {(disk, area): range_fingerprint(disk, lo, hi, area)
+              for disk, _, _, ranges in disks for area, lo, hi in ranges}
     with UefiGuest(build, candidate, variables, code, 4, name, spare=spare) as guest:
         yield guest
-    changed = [f"{disk.name} ({device})" for disk, device, digest in before if fingerprint(disk) != digest]
+    changed = []
+    for disk, device, expected, ranges in disks:
+        actual = disk.stat().st_size
+        if actual != expected:
+            changed.append(f"{disk.name} ({device}) image size {expected} -> {actual}")
+            continue
+        for area, lo, hi in ranges:
+            if range_fingerprint(disk, lo, hi, area) != before[disk, area]:
+                changed.append(f"{disk.name} ({device}) {area} [{lo}, {hi})")
     require(not changed, f"{label}: modified {', '.join(changed)}: {guest.log}")
 
 
@@ -1977,9 +2001,8 @@ def duplicate_root_rescue(build, image, folder, parts, code, template):
             sparse_copy(image, candidate)
             shutil.copyfile(template, variables)
             spare_gpt(image, spare, disk_id, esp_id, root_id)
-            disks = ((spare, "/dev/sda"), (candidate, "/dev/sdb")) if case == "duplicate" else ()
             with checked_rescue_guest(build, candidate, variables, code, f"installer-root-{case}", spare,
-                                      f"UEFI root PARTUUID: {case}", disks) as guest:
+                                      f"UEFI root PARTUUID: {case}", parts[1] if case == "unique" else None) as guest:
                 if case == "unique":
                     check_disk_boot(guest, guid, "/dev/sdb2")
                 else:
@@ -2035,11 +2058,8 @@ def incomplete_inventory_rescue(build, image, folder, parts, code, template):
             sparse_copy(image, candidate)
             shutil.copyfile(template, variables)
             spare_mbr(spare, kind)
-            disks = [(spare, "/dev/sda")]
-            if case != "primary":
-                disks.append((candidate, "/dev/sdb"))
             with checked_rescue_guest(build, candidate, variables, code, f"installer-inventory-{case}", spare,
-                                      f"UEFI block inventory: {case}", disks) as guest:
+                                      f"UEFI block inventory: {case}", parts[1] if case == "primary" else None) as guest:
                 table = guest.command("cat /sys/class/block/sda/partition_table")
                 require(expected in table.splitlines(), f"expected {expected} on sda: {table}")
                 if case == "primary":
