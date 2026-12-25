@@ -21,8 +21,8 @@ import uuid
 import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
-                       check_ext2, extract, fingerprint, inode, inode_size, prepared_gpt, run, sparse_copy,
-                       sparse_range, stream_debugfs)
+                       check_ext2, check_ext2_structure, extract, fingerprint, inode, inode_size, prepared_gpt,
+                       run, sparse_copy, sparse_range, stream_debugfs)
 from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from library_mutations import LIBRARY_CASES, mutate_library
@@ -1381,6 +1381,10 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
 
     # Verify the interrupted disk before a second boot can change it.
     check_synced_files("before")
+    try:
+        check_ext2_structure(snapshot)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"before reboot: {scenario}: Ext2 structure check failed: {exc}") from exc
     with snapshot.open("rb") as disk:
         disk.seek(1024 + 56)
         header = disk.read(4)

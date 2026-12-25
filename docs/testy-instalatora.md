@@ -720,6 +720,8 @@ do odczytu, wadliwego manifestu i brakującego pliku EFI.
 
 W obu testach po potwierdzeniu `SIGKILL`, **przed drugim rozruchem**, host tworzy kopię sparse partycji root w granicach GPT. `debugfs` bez naprawy porównuje dokładne bajty nowej wersji i pliku kontrolnego (łącznie z końcowym `\n`), ograniczając odczyty do oczekiwanych długości. Lista `/etc` musi zawierać oba pliki i nie może zawierać nazwy tymczasowej. Każdy błąd w tej fazie (`before reboot`) wyklucza uruchomienie drugiej maszyny.
 
+Na tej samej kopii `power-loss` i `power-loss-fsync` wymuszają pełną kontrolę struktury Ext2 przez `e2fsck -fn` (limit 120 s). Kontrola nie naprawia obrazu ani nie zmienia `s_state`. Niezerowy kod wyjścia lub przekroczenie limitu przerywa test przed drugim startem QEMU z nazwą wariantu i fazą `before reboot`. Spójny wolumin z `s_state=0` przechodzi kontrolę struktury i nadal wymaga rescue. Poza tymi scenariuszami `check_ext2()` wymaga również czystego odmontowania (`s_state=1`).
+
 Sygnatura i stan Ext2 z tej samej kopii określają oczekiwany wynik startu bez ISO: dla czystego Ext2 rozruch z dysku i odczyt pliku kontrolnego, dla nieczystego odmowa montowania do zapisu i działająca powłoka rescue. Po wyłączeniu gościa host w obu wariantach powtarza kontrolę obu plików i katalogu na świeżej kopii partycji (`after reboot`). Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-{write,reboot}.{log,json}`.
 
 `make check-installer-uefi` instaluje system z ISO CLI na tymczasowym obrazie sparse,

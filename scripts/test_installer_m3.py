@@ -225,6 +225,26 @@ class PowerLoss(unittest.TestCase):
         self.exercise(False, fault='sync')
         self.exercise(False, fault='sync', fsync=True)
 
+    def test_structurally_valid_dirty_ext2_stays_dirty(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image = Path(folder) / 'root.img'
+            with image.open('wb') as disk:
+                disk.truncate(8 * disk_test.MIB)
+            disk_test.run('mke2fs', '-q', '-t', 'ext2', image)
+            with image.open('r+b') as disk:
+                disk.seek(1024 + 58)
+                disk.write(b'\0\0')
+            before = image.read_bytes()
+            disk_test.check_ext2_structure(image)
+            self.assertEqual(image.read_bytes(), before)
+            with self.assertRaisesRegex(RuntimeError, 'unclean volume'):
+                disk_test.check_ext2(image)
+
+    def test_structure_failure_prevents_second_boot(self):
+        for fsync, fault in product((True, False), ('structure', 'timeout')):
+            with self.subTest(fsync=fsync, fault=fault):
+                self.exercise(True, phase='before', fault=fault, fsync=fsync)
+
     def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
@@ -318,10 +338,29 @@ class PowerLoss(unittest.TestCase):
 
         barrier.side_effect = interrupt
         complete = [('cat', control), ('cat', document), ('ls -p', Path('/etc'))]
+        scenario = 'power-loss-fsync' if fsync else 'power-loss'
+        candidate = folder / f'{scenario}.img'
+        snapshot = folder / f'{scenario}-root.img'
+        real_run = subprocess.run
+        fsck = Mock()
+
+        def run(args, **kwargs):
+            if args[0] != 'e2fsck':
+                return real_run(args, **kwargs)
+            first.__exit__.assert_called_once()
+            factory.assert_called_once()
+            self.assertEqual(snapshot.read_bytes(), candidate.read_bytes()[512:2048])
+            fsck(args, **kwargs)
+            if fault == 'structure':
+                raise subprocess.CalledProcessError(4, args)
+            if fault == 'timeout':
+                raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+            return subprocess.CompletedProcess(args, 0)
 
         def boot(build, image, *args):
             self.assertEqual(image, candidate)
             if factory.call_count == 2:
+                fsck.assert_called_once()
                 self.assertEqual(checks, complete)
                 barrier.assert_called_once()
                 first.poweroff.assert_not_called()
@@ -331,7 +370,6 @@ class PowerLoss(unittest.TestCase):
                     disk.write(b'rebooted')
             return first if factory.call_count == 1 else second
 
-        candidate = folder / ('power-loss-fsync.img' if fsync else 'power-loss.img')
         factory.side_effect = boot
         if fault == 'sync':
             with self.assertRaisesRegex(RuntimeError, f'{operation}: status 1'):
@@ -343,12 +381,19 @@ class PowerLoss(unittest.TestCase):
         result = nullcontext()
         if phase:
             result = self.assertRaisesRegex(RuntimeError, rf'^{phase} reboot:')
-        with redirect_stdout(StringIO()), result as error:
+        with patch.object(subprocess, 'run', side_effect=run), redirect_stdout(StringIO()), result as error:
             installer.power_loss(folder, base, folder, [None, root], 'code', base, fsync=fsync)
         self.assertEqual(base.read_bytes(), original)
         self.assertEqual(factory.call_count, 1 if phase == 'before' else 2)
+        if phase != 'before' or fault in ('structure', 'timeout'):
+            fsck.assert_called_once_with(('e2fsck', '-fn', snapshot), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT)
         if error:
             message = str(error.exception)
+            if fault in ('structure', 'timeout'):
+                self.assertIn(f'{scenario}: Ext2 structure check failed', message)
+                self.assertIn('non-zero exit status 4' if fault == 'structure' else
+                              f'timed out after {disk_test.EXT2_CHECK_TIMEOUT}s: e2fsck -fn', message)
+                return
             reason = {'missing': 'cannot read', 'old': 'old version',
                       'temporary': 'deleted entry reappeared'}.get(fault, 'incorrect contents')
             self.assertIn(reason, message)

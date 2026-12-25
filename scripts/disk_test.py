@@ -441,11 +441,15 @@ def inode_size(text):
     return int(fields[0])
 
 
+def check_ext2_structure(image):
+    run("e2fsck", "-fn", image, timeout=EXT2_CHECK_TIMEOUT)
+
+
 def check_ext2(image):
     with image.open("rb") as disk:
         disk.seek(1024 + 58)
         require(disk.read(2) == b"\x01\0", f"unclean volume: {image}")
-    run("e2fsck", "-fn", image, timeout=EXT2_CHECK_TIMEOUT)
+    check_ext2_structure(image)
 
 
 def check_esp(esp, folder, kernel, limine, partuuid):
