@@ -517,6 +517,7 @@ class DesktopState:
     document: DesktopFile
     controls: tuple[DesktopFile, ...] = ()
     absent: tuple[AbsentEntry, ...] = ()
+    check_editor_temps: bool = False
 
     @property
     def files(self) -> tuple[DesktopFile, ...]:
@@ -587,12 +588,13 @@ def offline_contents(root, path, size, timeout=30):
     return bytes(data)
 
 
-def check_offline_directory(root, directory, entries, timeout=30):
+def check_offline_directory(root, directory, entries, timeout=30, *, check_editor_temps=False):
     missing = {b".", b".."}
     deleted = set()
     for entry in entries:
         names = deleted if isinstance(entry, AbsentEntry) else missing
         names.add(os.fsencode(Path(entry.path).name))
+    expected = missing.copy()
     label = f"debugfs ls {directory}"
     row = bytearray()
 
@@ -614,6 +616,8 @@ def check_offline_directory(root, directory, entries, timeout=30):
             name = match[1]
             if name in deleted:
                 raise RuntimeError(f"deleted entry reappeared: {directory / os.fsdecode(name)}")
+            if check_editor_temps and name not in expected and re.fullmatch(rb"\.szpontedit-[a-zA-Z0-9_-]{6}", name):
+                raise RuntimeError(f"{label}: unexpected SzpontEdit temporary entry: {os.fsdecode(name)}")
             missing.discard(name)
             row.clear()
 
@@ -650,7 +654,8 @@ def check_offline_entries(root, state: DesktopState):
     for entry in (*state.files, *state.absent):
         directories.setdefault(Path(entry.path).parent, []).append(entry)
     for directory, entries in directories.items():
-        check_offline_directory(root, directory, entries)
+        check_offline_directory(root, directory, entries,
+                                check_editor_temps=state.check_editor_temps and directory == Path(state.document.path).parent)
 
 
 def check_offline_desktop(image, state: DesktopState):
@@ -675,7 +680,8 @@ def initial_desktop_state(*, editor: bool) -> DesktopState:
     if not editor:
         return DesktopState(DesktopFile(f"/home/szpont/{token}.txt", f"{token}\n"))
     document = DesktopFile("/home/szpont/desktop-check.txt", f"{token}\n", DesktopMetadata(1000, 1000, 0o600))
-    return DesktopState(document, absent=(AbsentEntry(f"/home/szpont/{token}-delete.txt"),))
+    return DesktopState(document, absent=(AbsentEntry(f"/home/szpont/{token}-delete.txt"),),
+                        check_editor_temps=True)
 
 
 def append_desktop_marker(guest, state: DesktopState, prefix: str) -> DesktopState:

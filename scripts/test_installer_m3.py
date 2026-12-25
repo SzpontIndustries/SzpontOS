@@ -386,7 +386,34 @@ class OfflineDirectory(unittest.TestCase):
 
         entries = (installer.DesktopFile('/home/szpont/document', 'ok\n'), installer.AbsentEntry('/home/szpont/old'))
         with patch.object(subprocess, 'Popen', side_effect=launch):
-            installer.check_offline_directory('root.img', self.home, entries, timeout)
+            installer.check_offline_directory('root.img', self.home, entries, timeout, check_editor_temps=True)
+
+    def test_editor_temp_interrupts_listing(self):
+        rows = self.listing + b'/43/100600/1000/1000/.szpontedit-aZ9_-0/0/\n'
+        self.interrupted(f'os.write(1, {rows!r})', r'unexpected SzpontEdit temporary entry: \.szpontedit-aZ9_-0')
+
+    def test_real_ext2_editor_temps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            image = Path(tmp) / 'root.img'
+            source = Path(tmp) / 'source'
+            home = source / 'home/szpont'
+            home.mkdir(parents=True)
+            (source / 'tmp').mkdir()
+            for name in ('notes.txt', '.szpontedit-abc12', '.szpontedit-abc1234', '.szpontedit-abc12!',
+                         'xszpontedit-abc123', '.szpontedit-abc123.txt', '.szpontedit-Az_9-0'):
+                (home / name).touch()
+            (source / 'tmp/.szpontedit-123456').touch()
+            with image.open('wb') as disk:
+                disk.truncate(8 * disk_test.MIB)
+            disk_test.run('mke2fs', '-q', '-t', 'ext2', '-d', source, image)
+            document = installer.DesktopFile('/home/szpont/notes.txt', '')
+            control = installer.DesktopFile('/home/szpont/.szpontedit-Az_9-0', '')
+            installer.check_offline_directory(image, self.home, (document,))
+            with self.assertRaisesRegex(RuntimeError, r'/home/szpont: .*\.szpontedit-Az_9-0'):
+                installer.check_offline_directory(image, self.home, (document,), check_editor_temps=True)
+            state = installer.DesktopState(document, controls=(control,), check_editor_temps=True,
+                                           absent=(installer.AbsentEntry('/tmp/old'),))
+            installer.check_offline_entries(image, state)
 
     def test_many_extra_entries(self):
         self.read_directory(f'os.write(2, b"debugfs 1.47.2 (1-Jan-2025)\\n")\n'
@@ -639,6 +666,12 @@ class InstalledDesktop(unittest.TestCase):
     def test_offline_control_reappeared(self):
         self.home += b'/43/100644/0/0/desktop-abc-delete.txt/12/\n'
         self.offline_failure('deleted entry reappeared')
+
+    def test_offline_editor_temp_split_across_chunks(self):
+        # read_stream delivers one byte per chunk, including the suffix and LF.
+        self.home += b'/43/100600/1000/1000/.szpontedit-0_a-Z9/0/\n'
+        self.offline_failure(r'debugfs ls /home/szpont: unexpected SzpontEdit temporary entry: \.szpontedit-0_a-Z9')
+        self.listing.assert_called_once()
 
     def test_shared_state_multiple_controls(self):
         document = installer.DesktopFile('/home/szpont/desktop-check.txt', self.final,

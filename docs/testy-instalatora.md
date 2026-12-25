@@ -243,7 +243,16 @@ Po przekroczeniu limitu kończy proces i odbiera jego status. Komunikat błędu
 `stat` zawiera ścieżkę i ma najwyżej 512 znaków.
 
 Na tej samej kopii `debugfs` wykonuje `ls -p /home/szpont`. Test wymaga wpisów
-`.`, `..` i `desktop-check.txt` oraz braku usuniętego pliku. Odrzuca błędne
+`.`, `..` i `desktop-check.txt` oraz braku usuniętego pliku. W tym samym
+odczycie po obu sesjach SzpontEdit sprawdza, czy w katalogu dokumentu nie
+pozostał nieoczekiwany wpis o pełnej nazwie pasującej do wzorca
+`\.szpontedit-[a-zA-Z0-9_-]{6}` (szablon edytora i alfabet `mkstemp`).
+Jawnie zadeklarowane pliki kontrolne w tym katalogu są dozwolone i nadal
+podlegają weryfikacji. Podobne nazwy z krótszym lub dłuższym sufiksem nie
+wywołują błędu. Test zgłasza katalog i pierwszą nieoczekiwaną nazwę.
+Wariant bez edytora pomija tę kontrolę.
+
+Test odrzuca błędne
 wiersze, w tym ostatni wiersz bez LF, i diagnostykę błędów nawet przy zerowym
 kodzie wyjścia `debugfs`. Czyta listing do końca, składając wiersze z kolejnych
 porcji danych. Pamięta tylko bieżący wiersz i nazwy objęte kontrolą. Limit
