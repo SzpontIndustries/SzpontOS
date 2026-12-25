@@ -44,6 +44,10 @@ run-installer: iso-cli
 run-installed:
 	@python3 scripts/run_installer_qemu.py -- "$$INSTALLER_DIR"
 
+.PHONY: check-persistent-cli
+check-persistent-cli: iso-cli
+	@python3 scripts/test_persistent_cli.py "$(BUILD_DIR)/cli/$(OS_NAME).iso"
+
 .PHONY: run-installer-desktop run-installed-desktop check-persistent-desktop
 DESKTOP_INSTALLER_DIR ?= installer-uefi-desktop
 override export DESKTOP_INSTALLER_DIR := $(value DESKTOP_INSTALLER_DIR)

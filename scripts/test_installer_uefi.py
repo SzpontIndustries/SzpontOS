@@ -420,11 +420,28 @@ def installed_disk_regions(image, device, profile, log):
     return size, regions
 
 
+def cli_markers():
+    return {f"{directory}/cli-check.txt": f"cli-{uuid.uuid4().hex}"
+            for directory in ("/home/szpont", "/etc")}
+
+
+def check_cli_boot(guest, guid, markers, phase):
+    check_running_root(guest, guid, "/dev/sda2")
+    require("SzpontOS" in guest.command("uname -s").splitlines(), "CLI shell failed")
+    if phase == "first":
+        for path, token in markers.items():
+            guest.command(f"echo {token} > {path}")
+        guest.command("/bin/sync")
+    else:
+        for path, token in markers.items():
+            check_cli_marker(guest, path, token)
+    guest.poweroff()
+
+
 def boot_installed_cli(build, image, guid, code, template, name):
     variables = image.parent / "vars.fd"
     shutil.copyfile(template, variables)
-    markers = {f"{directory}/cli-check.txt": f"cli-{uuid.uuid4().hex}"
-               for directory in ("/home/szpont", "/etc")}
+    markers = cli_markers()
     size, regions = installed_disk_regions(image, "/dev/sda", "cli", build / f"uefi-4cpu-{name}-first.log")
     disks = [(image, "/dev/sda", size, regions)]
     baseline = image_baseline(disks)
@@ -435,16 +452,7 @@ def boot_installed_cli(build, image, guid, code, template, name):
 
         log = build / f"uefi-4cpu-{name}-{phase}.log"
         with checked_image_session(session, disks, baseline, f"UEFI cli {phase}", log) as guest:
-            check_running_root(guest, guid, "/dev/sda2")
-            require("SzpontOS" in guest.command("uname -s").splitlines(), "CLI shell failed")
-            if phase == "first":
-                for path, token in markers.items():
-                    guest.command(f"echo {token} > {path}")
-                guest.command("/bin/sync")
-            else:
-                for path, token in markers.items():
-                    check_cli_marker(guest, path, token)
-            guest.poweroff()
+            check_cli_boot(guest, guid, markers, phase)
         action = "synced" if phase == "first" else "verified"
         print(f"PASS UEFI CLI without ISO: {phase}, Ext2 console without X11, {action} {', '.join(markers)}", flush=True)
 

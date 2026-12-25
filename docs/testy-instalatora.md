@@ -1041,6 +1041,27 @@ Po udanym rozruchu z dysku i zamknięciu drugiej sesji QEMU host na tej samej ś
 
 Dla `s_state=0` oba scenariusze wymagają po rescue identycznego SHA-256 całej logicznej partycji root, włącznie z zerami w lukach kopii sparse. Host oblicza sumę po kontroli struktury, a następnie porównuje ją z sumą świeżej kopii po kontroli plików i katalogu. Zmiana choćby jednego bajtu root podczas rescue powoduje błąd z nazwą scenariusza i fazą `after reboot`. Test hostowy sprawdza pierwszy i ostatni bajt partycji.
 
+## Test produkcyjnego launchera CLI
+
+`make check-persistent-cli` buduje `iso-cli` i uruchamia trzy procesy QEMU.
+W odróżnieniu od kwalifikacji `UefiGuest`, która składa własne polecenia
+rozruchu z dysku, wszystkie trzy sesje korzystają z produkcyjnego launchera
+CLI (q35, 512 MiB, 2 vCPU, AHCI, OVMF, konsola szeregowa). Test blokuje
+nowy katalog `build/cli/persistent-cli-*/` na cały przebieg i nie używa `INSTALLER_DIR`.
+
+1. `live`: `szpontinstall --interactive` dostaje numer dysku `1`, profil `1`
+   i pełne potwierdzenie `/dev/sda`. Test sprawdza postęp, weryfikację instalacji
+   i po `poweroff` odczytuje PARTUUID drugiej partycji z GPT.
+2. `first`: bez ISO gość zapisuje różne losowe znaczniki w `/home/szpont/cli-check.txt`
+   i `/etc/cli-check.txt`, wykonuje `/bin/sync` i `poweroff`.
+3. `reboot`: ponownie bez ISO test sprawdza typ, rozmiar i dokładną treść obu plików.
+
+Oba starty z dysku używają tego samego `system.raw` i prywatnego `OVMF_VARS.fd`
+z sesji live, bez ponownego kopiowania szablonu. Każdy sprawdza PARTUUID,
+root `/dev/sda2` zamontowany jako Ext2 do zapisu i działanie powłoki (`uname -s`).
+W katalogu testu pozostają obrazy, logi COM1 oraz osobne pliki `.json` (polecenie QEMU)
+i `.log` (konsola) dla każdej uruchomionej fazy, również po błędzie.
+
 ## Samodzielny test trzech zimnych rozruchów CLI
 
 ```sh
