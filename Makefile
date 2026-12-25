@@ -99,6 +99,7 @@ iso-cli: limine
 	@$(MAKE) PROFILE=cli BUILD_DIR=$(abspath $(BUILD_DIR))/cli iso
 
 check-host:
+	@python3 scripts/test_kernel_profiles.py
 	@python3 scripts/test_installer_payload.py
 	@python3 scripts/test_uefi_tools.py
 	@python3 scripts/test_disk_images.py
@@ -108,6 +109,10 @@ check-host:
 UEFI_TOOLS_PROFILE ?= all
 check-uefi-tools:
 	@python3 scripts/uefi_tools.py --profile "$(UEFI_TOOLS_PROFILE)"
+
+.PHONY: check-ext2
+check-ext2: iso-cli
+	@python3 scripts/test_kernel.py $(BUILD_DIR)/cli/$(OS_NAME).iso --ext2-only
 
 check-kernel: check-host iso-cli
 	@python3 scripts/test_kernel.py $(BUILD_DIR)/cli/$(OS_NAME).iso

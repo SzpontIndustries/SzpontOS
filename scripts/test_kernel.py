@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the standalone CLI ISO in QEMU with disposable disks."""
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -223,7 +224,8 @@ def run(iso, machine, cpus, image=None, spare=None, block_size=None, verify_only
             require("TmpFS In-Memory filesystem PASSED" in command("tmpfstest"), "tmpfstest")
             require("[EPOLLTEST] ALL TESTS PASSED!" in command("epolltest"), "epoll ET regression")
             command("sharedcheck", "File=1 private=0 shared=1")
-        print(f"PASS {name}")
+        if not image:
+            print(f"PASS {name}")
     finally:
         proc.terminate()
         try:
@@ -252,24 +254,45 @@ def verify_disk(image):
         require(data == content.encode(), f"debugfs: incorrect {path}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("iso", type=Path)
-    parser.add_argument("--gpu-only", action="store_true", help="Run only the VirtIO-GPU negotiation tests")
-    args = parser.parse_args()
-    iso = args.iso.resolve(strict=True)
+def run_gpu(iso):
     with tempfile.TemporaryDirectory(prefix="szgpu-") as tmp:
         for cpus, vectors in ((1, 3), (4, 3), (4, 0)):
             for packed in ("off", "on"):
                 for indirect in ("off", "on"):
                     run(iso, "q35", cpus, packed=packed, indirect=indirect, vectors=vectors,
                         monitor=Path(tmp).resolve() / f"{cpus}-{vectors}-{packed}-{indirect}.sock")
-    if args.gpu_only:
-        return
+
+
+def verify_scratch(spare):
+    with spare.open("rb") as f:
+        n = 132 * 1024
+        f.seek(-n - 2, os.SEEK_END)
+        expected = bytes((i * 37 + 11) & 255 for i in range(n))
+        require(f.read() == b"\0" + expected + b"\0", "scratch disk content mismatch")
+
+
+def run_ext2(iso, machine, cpus, size, block):
+    @contextmanager
+    def stage(phase):
+        name = f"{machine}-{cpus}cpu-{phase}"
+        label = f"Ext2 {name} ({block} B)"
+        log = iso.parent / (name + ".log")
+        print(f"START {label}", flush=True)
+        start = time.monotonic()
+        # Preparation may fail before QEMU writes its serial transcript.
+        log.write_bytes(b"")
+        try:
+            yield
+        except Exception as exc:
+            message = f"FAIL {label} in {time.monotonic() - start:.2f}s, see {log}: {exc}"
+            with log.open("a") as stream:
+                print(f"\n{message}", file=stream)
+            raise RuntimeError(message) from exc
+        print(f"PASS {label} in {time.monotonic() - start:.2f}s", flush=True)
+
     with tempfile.TemporaryDirectory(dir=iso.parent) as temp:
         folder = Path(temp)
-        for cpus, machine, size, block in [(1, "pc", 32, 1024), (4, "q35", 48, 4096)]:
-            run(iso, machine, cpus)
+        with stage("save"):
             image = folder / f"ext2-{size}.img"
             make_ext2_image(image, size, block)
             spare = folder / "scratch.img"
@@ -278,6 +301,7 @@ def main():
                 f.truncate(8 * 1024 * 1024)
             run(iso, machine, cpus, image, spare, block)
             verify_disk(image)
+        with stage("verify"):
             limited = folder / f"inodes-{block}.img"
             with limited.open("xb") as f:
                 f.truncate(8 * 1024 * 1024)
@@ -289,6 +313,7 @@ def main():
             run(iso, machine, cpus, image, limited, block, verify_only=True)
             verify_recovery(limited)
             verify_disk(image)
+        with stage("retry"):
             data_block = int(subprocess.check_output([tool("debugfs"), "-R", "blocks /szpont.txt", image]))
             fault = folder / "blkdebug.conf"
             fault.write_text('[inject-error]\nevent = "none"\nerrno = "5"\nonce = "on"\n'
@@ -297,18 +322,33 @@ def main():
             require(subprocess.check_output([tool("debugfs"), "-R", "cat /szpont.txt", image]).startswith(b"retry"),
                     "retried bytes missing from disk")
             verify_disk(image)
-            with spare.open("rb") as f:
-                n = 132 * 1024
-                f.seek(-n - 2, os.SEEK_END)
-                expected = bytes((i * 37 + 11) & 255 for i in range(n))
-                require(f.read() == b"\0" + expected + b"\0", "scratch disk content mismatch")
+            verify_scratch(spare)
+        with stage("fallback"):
             with image.open("r+b") as f:
                 f.seek(1024 + 58)
                 f.write(b"\0\0")
-            run(iso, machine, cpus, image, fallback=True)
+            run(iso, machine, cpus, image, block_size=block, fallback=True)
             with image.open("rb") as f:
                 f.seek(1024 + 58)
                 require(f.read(2) == b"\0\0", "dirty volume was modified")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("iso", type=Path)
+    profiles = parser.add_mutually_exclusive_group()
+    profiles.add_argument("--gpu-only", action="store_true", help="Run only the VirtIO-GPU negotiation tests")
+    profiles.add_argument("--ext2-only", action="store_true", help="Run only the Ext2 disk tests")
+    args = parser.parse_args(argv)
+    iso = args.iso.resolve(strict=True)
+    if not args.ext2_only:
+        run_gpu(iso)
+    if args.gpu_only:
+        return
+    for machine, cpus, size, block in [("pc", 1, 32, 1024), ("q35", 4, 48, 4096)]:
+        if not args.ext2_only:
+            run(iso, machine, cpus)
+        run_ext2(iso, machine, cpus, size, block)
 
 
 if __name__ == "__main__":
