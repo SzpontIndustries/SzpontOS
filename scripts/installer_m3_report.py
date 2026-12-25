@@ -1,5 +1,6 @@
 """Version 1 qualification reports for the M3 UEFI installer tests."""
 from contextlib import ExitStack, contextmanager
+import errno
 import fcntl
 import json
 import os
@@ -85,15 +86,34 @@ class M3Report:
 
     def _logs(self, directory):
         snapshot = {}
-        patterns = {"*installer*.*": (".log", ".json")}
+
+        def record(path, fd=None):
+            try:
+                info = os.stat(path if fd is None else path.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return  # Removed between enumeration and stat.
+            if stat.S_ISREG(info.st_mode):
+                snapshot[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+
+        for path in directory.glob("*installer*.*"):
+            if path.suffix in (".log", ".json"):
+                record(path)
         if "desktop" in self._inputs:
-            patterns["desktop-uefi-*/*"] = (".log", ".json", ".ppm")
-        for pattern, suffixes in patterns.items():
-            for path in directory.glob(pattern):
-                if path.suffix in suffixes:
-                    info = path.stat()
-                    if stat.S_ISREG(info.st_mode):
-                        snapshot[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+            for folder in directory.glob("desktop-uefi-*"):
+                # Pin the directory so a concurrent symlink swap cannot redirect stat.
+                try:
+                    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        raise
+                    continue
+                try:
+                    for name in os.listdir(fd):
+                        path = folder / name
+                        if path.suffix in (".log", ".json", ".ppm"):
+                            record(path, fd)
+                finally:
+                    os.close(fd)
         return snapshot
 
     @contextmanager

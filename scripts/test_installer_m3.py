@@ -785,6 +785,47 @@ class M3Desktop(unittest.TestCase):
         self.assertEqual((failed['name'], failed['status'], failed['artifacts']),
                          ('input-integrity', 'FAIL', []))
 
+    def test_desktop_artifacts_ignore_links_and_removed_files(self):
+        outside = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = self.build / 'desktop-uefi-run'
+        directory.mkdir()
+        (self.build / 'installer-broken.log').symlink_to(outside / 'missing')
+        changed = [self.build / 'installer-run.log', directory / 'run.json', directory / 'screen.ppm']
+        for path in changed:
+            path.write_text('old')
+        removed = directory / 'removed.log'
+        original_stat = os.stat
+
+        def remove_before_stat(path, *args, **kwargs):
+            if Path(path).name == removed.name:
+                removed.unlink()
+            return original_stat(path, *args, **kwargs)
+
+        def boot(*args, **kwargs):
+            external = outside / 'external.log'
+            external.touch()
+            (self.build / 'installer-linked.log').symlink_to(external)
+            (self.build / 'desktop-uefi-linked').symlink_to(outside)
+            (directory / 'linked.log').symlink_to(external)
+            removed.touch()
+            for path in changed:
+                path.write_text('updated')
+
+        self.boot.side_effect = boot
+        with patch.object(os, 'stat', remove_before_stat):
+            self.qualify()
+        self.assertFalse(removed.exists())
+        stage = self.snapshot()['stages'][0]
+        self.assertEqual((stage['name'], stage['status']), ('desktop-boot', 'PASS'))
+        self.assertCountEqual(stage['artifacts'], map(str, changed))
+
+    def test_desktop_failure_precedes_scan_error(self):
+        self.boot.side_effect = RuntimeError('login timeout')
+        with patch.object(installer.M3Report, '_logs', side_effect=[{}, PermissionError('scan denied')]):
+            with self.assertRaisesRegex(SystemExit, '^FAIL M3 desktop-boot: login timeout'):
+                self.qualify()
+        self.assertEqual(self.snapshot()['error'], 'login timeout')
+
     def test_desktop_failure_artifacts(self):
         directory = self.build / 'desktop-uefi-run'
         directory.mkdir()
