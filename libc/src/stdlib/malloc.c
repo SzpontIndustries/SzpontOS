@@ -624,11 +624,41 @@ char *mktemp(char *template) {
     return template;
 }
 
-int mkstemp(char *template) {
-    char *name = mktemp(template);
-    if (!name)
+int mkstemps(char *template, int suffixlen) {
+    static const char alphabet[] =
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    size_t len = template ? strlen(template) : 0;
+    if (suffixlen < 0 || len < (size_t)suffixlen + 6) {
+        errno = EINVAL;
         return -1;
-    return open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    }
+    char *slot = template + len - suffixlen - 6;
+    if (memcmp(slot, "XXXXXX", 6) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    uint64_t seed;
+    if (getentropy(&seed, sizeof(seed)) < 0)
+        return -1;
+
+    /* Walk distinct 36-bit names from a random per-call starting point. */
+    for (unsigned attempt = 0; attempt < 256; ++attempt) {
+        uint64_t value = seed + attempt;
+        for (int i = 0; i < 6; ++i) {
+            slot[i] = alphabet[value & 63];
+            value >>= 6;
+        }
+        int fd = open(template, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0 || errno != EEXIST)
+            return fd;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+int mkstemp(char *template) {
+    return mkstemps(template, 0);
 }
 
 char *mkdtemp(char *template) {
@@ -642,20 +672,6 @@ char *mkdtemp(char *template) {
     if (mkdir(name, 0700) < 0)
         return NULL;
     return name;
-}
-
-int mkstemps(char *template, int suffixlen) {
-    if (!template || suffixlen < 0)
-        return -1;
-    size_t len = strlen(template);
-    if (len < (size_t)suffixlen + 6)
-        return -1;
-    char *x = template + len - suffixlen - 6;
-    if (strncmp(x, "XXXXXX", 6) != 0)
-        return -1;
-    static unsigned int counter = 1000;
-    snprintf(x, 7, "%06u", counter++);
-    return open(template, O_RDWR | O_CREAT | O_EXCL, 0600);
 }
 
 char *realpath(const char *path, char *resolved_path) {

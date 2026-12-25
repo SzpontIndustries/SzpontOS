@@ -28,6 +28,24 @@ with tempfile.TemporaryDirectory(prefix="szpontos-regression-") as tmp:
             failed.append(name)
     if platform.system() == "Linux":
         try:
+            # Keep the actual SzpontOS functions, without interposing its allocator on libc.
+            obj = pathlib.Path(tmp) / "malloc.o"
+            funcs = pathlib.Path(tmp) / "mkstemp.o"
+            binary = pathlib.Path(tmp) / "mkstemp"
+            subprocess.run(["cc", "-std=c17", "-O2", "-ffreestanding", "-ffunction-sections",
+                            "-fdata-sections", "-nostdinc", "-Ilibc/include", "-Ikernel/include/uapi",
+                            "-Derrno=sz_errno", "-Dopen=checked_open", "-Dmkstemp=sz_mkstemp",
+                            "-Dmkstemps=sz_mkstemps", "-c", "libc/src/stdlib/malloc.c", "-o", obj],
+                           cwd=ROOT, check=True)
+            subprocess.run(["ld", "-r", "--gc-sections", "-u", "sz_mkstemp", "-u", "sz_mkstemps",
+                            obj, "-o", funcs], check=True)
+            subprocess.run(["cc", "-std=c17", "-Wall", "-Wextra", "-Werror", funcs,
+                            ROOT / "scripts/tests/mkstemp_regression.c", "-o", binary], check=True)
+            subprocess.run([binary], cwd=tmp, check=True, timeout=10)
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            print(f"FAIL mkstemp — {exc}", file=sys.stderr)
+            failed.append("mkstemp")
+        try:
             binary = pathlib.Path(tmp) / "epolltest-linux"
             subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
                             str(ROOT / "userland/bin/epolltest.c"), "-o", str(binary)], check=True)
