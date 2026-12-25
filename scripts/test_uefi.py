@@ -209,15 +209,20 @@ def boot_mutation_checks(build, image, folder, parts, code, template):
         print(f"PASS rescue after {case}", flush=True)
 
 
-def fault_session(build, candidate, variables, code, writable, **options):
+def fault_sessions(build, candidate, variables, code, writable):
     phase = candidate.stem
     label = f"UEFI {phase}"
     log = build / f"uefi-4cpu-{phase}.log"
     size = candidate.stat().st_size
     regions = outside_partition_ranges(writable, size, label, log)
     disks = [(candidate, "/dev/sda", size, regions)]
-    start = partial(UefiGuest, build, candidate, variables, code, 4, phase, **options)
-    return checked_image_session(start, disks, image_baseline(disks), label, log)
+    baseline = image_baseline(disks)
+
+    def session(name=phase, **options):
+        start = partial(UefiGuest, build, candidate, variables, code, 4, name, **options)
+        return checked_image_session(start, disks, baseline, f"UEFI {name}", build / f"uefi-4cpu-{name}.log")
+
+    return session
 
 
 def flush_failure(build, image, folder, parts, code, template):
@@ -228,14 +233,37 @@ def flush_failure(build, image, folder, parts, code, template):
     # The first flush follows mounting rw. Refuse the switch and retain rescue.
     candidate = folder / "flush-error.img"
     sparse_copy(image, candidate)
-    with fault_session(build, candidate, variables, code, [("root", parts[1])], fault=fault) as guest:
+    session = fault_sessions(build, candidate, variables, code, [("root", parts[1])])
+    with session(fault=fault) as guest:
         check_root_failure(guest, parts[1]["partuuid"], "Input/output error")
         check_rescue_shell(guest)
     print("PASS root mount flush error returns to rescue", flush=True)
 
 
 def shutdown_failure(build, image, folder, parts, code, template):
-    shutdown_retry(build, image, folder, parts, code, template, home=False)
+    candidate, session = shutdown_retry(build, image, folder, parts, code, template, home=False)
+    with session("shutdown-reboot") as guest:
+        require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot,
+                "disk init did not start after shutdown retry")
+        require("using rescue" not in guest.boot and "SzpontOS UEFI rescue:" not in guest.boot,
+                "entered rescue after shutdown retry")
+        mounts = guest.command("mount").splitlines()
+        require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after reboot")
+        require("/dev/sda3 on /home type ext2 (rw)" in mounts, "/home not rw after reboot")
+        path = "/etc/flush-retry.txt"
+        size = guest.command(f"wc -c {path}")
+        require(any(line.split() == [str(len(b'flush-retry\n')), path] for line in size.splitlines()),
+                "wrong flush-retry size after reboot")
+        require("\nflush-retry\n__PART_STATUS_0\n" in guest.command(f"cat {path}"),
+                "wrong flush-retry content after reboot")
+        guest.command("echo reboot-write > /home/szpont/reboot-write.txt")
+        output = guest.poweroff()
+        require("VFS: Unmounted '/home'" in output and "Remounted '/' read-only" in output
+                and "Power down machine" in output, "unclean poweroff after reboot")
+    check_shutdown_disk(candidate, parts, "shutdown-reboot", {
+        2: (path, b"flush-retry\n"), 3: ("/szpont/reboot-write.txt", b"reboot-write\n"),
+    })
+    print("PASS disk reboot and persistent write after shutdown retry", flush=True)
 
 
 def home_shutdown_failure(build, image, folder, parts, code, template):
@@ -257,9 +285,10 @@ def shutdown_retry(build, image, folder, parts, code, template, *, home):
         require(disk.read(512) == bytes(512), "fault-release sector contains data")
     # QMP writes zeroes back to the release sector, so the entire gap stays protected.
     writable = [("root", parts[1]), ("home", parts[2])]
+    session = fault_sessions(build, candidate, variables, code, writable)
     # Keep the QMP socket path short even when the checkout is deeply nested.
     with tempfile.TemporaryDirectory(prefix="szuefi-") as tmp:
-        with fault_session(build, candidate, variables, code, writable, qmp=Path(tmp) / "qmp") as guest:
+        with session(qmp=Path(tmp) / "qmp") as guest:
             require("[BOOT] Starting /bin/init" in guest.boot, "disk init did not start")
             home_mount = "/dev/sda3 on /home type ext2 (rw)"
             if home:
@@ -290,16 +319,22 @@ def shutdown_retry(build, image, folder, parts, code, template, *, home):
             if home:
                 require("VFS: Unmounted '/home'" in output, "retry did not unmount /home")
             require("Power down machine" in output and "Remounted '/' read-only" in output, "retry did not freeze root")
-    for part in parts[1:]:
-        extracted = folder / f"after-{phase}-retry-{part['number']}.img"
-        extract(candidate, part, extracted)
-        check_ext2(extracted)
-        if part["number"] == (3 if home else 2):
-            data = run("debugfs", "-R", f"cat {path}", extracted,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
-            require(data == b"flush-retry\n", "shutdown retry did not preserve file bytes")
+    check_shutdown_disk(candidate, parts, f"{phase}-retry", {3 if home else 2: (path, b"flush-retry\n")})
     target = "/home unmount" if home else "root flush"
     print(f"PASS {target} failure cancels shutdown; retry flushes and powers off cleanly", flush=True)
+    return candidate, session
+
+
+def check_shutdown_disk(candidate, parts, phase, files):
+    for part in parts[1:]:
+        extracted = candidate.parent / f"after-{phase}-{part['number']}.img"
+        extract(candidate, part, extracted)
+        check_ext2(extracted)
+        if part["number"] in files:
+            path, expected = files[part["number"]]
+            data = run("debugfs", "-R", f"cat {path}", extracted,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+            require(data == expected, f"{phase} did not preserve file bytes: {path}")
 
 
 def rejection_checks(root, kernel, limine, folder):

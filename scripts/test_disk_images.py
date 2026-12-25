@@ -327,18 +327,44 @@ class FaultIntegrityTests(unittest.TestCase):
         self.image.write_bytes(bytes(96 * 512))
         self.template = self.folder / "vars.fd"
         self.template.touch()
+        self.boots = []
+        self.reboot = Mock(boot="[BOOT] Starting /bin/init from /dev/sda2 as PID 1")
+        self.responses = {
+            "mount": self.root_rw + "\n" + self.home_rw,
+            "wc -c /etc/flush-retry.txt": "12 /etc/flush-retry.txt\n",
+            "cat /etc/flush-retry.txt": "cat /etc/flush-retry.txt\nflush-retry\n__PART_STATUS_0\n",
+            "echo reboot-write > /home/szpont/reboot-write.txt": "",
+        }
+        self.reboot.command.side_effect = self.responses.__getitem__
+        self.reboot.poweroff.return_value = "VFS: Unmounted '/home'\nRemounted '/' read-only\nPower down machine"
         self.parts = [{"start": 35, "end": 38},
                       {"number": 2, "start": 40, "end": 49, "partuuid": "guid"},
                       {"number": 3, "start": 52, "end": 59}]
 
     def exercise(self, scenario, sector=None, stage=None, failure=None, *, cancellation=None,
-                 mounts=None, contents="flush-retry", persisted=b"flush-retry\n"):
+                 mounts=None, contents="flush-retry", persisted=b"flush-retry\n", reboot_sector=None):
         shutdown = scenario is not test_uefi.flush_failure
         home = scenario is test_uefi.home_shutdown_failure
+        self.boots.clear()
 
         @contextmanager
         def session(build, image, variables, code, cpus, phase, **options):
             self.assertNotEqual(image, self.image)
+            self.boots.append((image, variables, phase))
+            if phase == "shutdown-reboot":
+                self.assertEqual(options, {})
+                self.assertEqual(self.boots[0], (image, variables, "shutdown-error"))
+                self.assertEqual(check.call_count, 2)
+                with image.open("rb") as disk:
+                    disk.seek(40 * 512)
+                    self.assertEqual(disk.read(4), b"root")
+                self.reboot.log = build / f"uefi-{cpus}cpu-{phase}.log"
+                yield self.reboot
+                if reboot_sector is not None:
+                    with image.open("r+b") as disk:
+                        disk.seek(reboot_sector * 512)
+                        disk.write(b"!")
+                return
             guest = Mock(log=build / f"uefi-{cpus}cpu-{phase}.log")
             if shutdown:
                 guest.boot = "[BOOT] Starting /bin/init"
@@ -388,8 +414,21 @@ class FaultIntegrityTests(unittest.TestCase):
                     raise failure
 
         extract, check, run = Mock(), Mock(), Mock(return_value=Mock(stdout=persisted))
-        with patch.multiple(test_uefi, UefiGuest=session, extract=extract, check_ext2=check, run=run):
+        if shutdown and not home:
+            run.side_effect = [Mock(stdout=persisted), Mock(stdout=persisted), Mock(stdout=b"reboot-write\n")]
+        baseline = Mock(wraps=image_baseline)
+        with patch.multiple(test_uefi, UefiGuest=session, extract=extract, check_ext2=check, run=run,
+                            image_baseline=baseline):
             scenario(self.folder, self.image, self.folder, self.parts, None, self.template)
+        baseline.assert_called_once()
+        if shutdown and not home:
+            self.assertEqual(len(self.boots), 2)
+            self.reboot.command.assert_has_calls([call(command) for command in self.responses])
+            self.reboot.poweroff.assert_called_once()
+            self.assertEqual([args.args[1] for args in extract.call_args_list], self.parts[1:] * 2)
+            self.assertEqual(check.call_args_list, [call(args.args[2]) for args in extract.call_args_list])
+            self.assertEqual([args.args[2] for args in run.call_args_list],
+                             ["cat /etc/flush-retry.txt"] * 2 + ["cat /szpont/reboot-write.txt"])
         if home:
             self.assertEqual([args.args[1] for args in extract.call_args_list], self.parts[1:])
             root_image, home_image = [args.args[2] for args in extract.call_args_list]
@@ -397,6 +436,31 @@ class FaultIntegrityTests(unittest.TestCase):
             self.assertEqual(check.call_args_list, [call(root_image), call(home_image)])
             run.assert_called_once_with("debugfs", "-R", "cat /szpont/flush-retry.txt", home_image,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_shutdown_reboot_integrity_gate(self):
+        for options, error, boots in [({"sector": 35}, "before root", 1),
+                                      ({"persisted": b"flush-retry"}, "did not preserve", 1),
+                                      ({"reboot_sector": 60}, "after home", 2)]:
+            with self.subTest(options=options):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.exercise(test_uefi.shutdown_failure, **options)
+                self.assertEqual(len(self.boots), boots)
+
+    def test_shutdown_reboot_rejects_bad_guest_state(self):
+        for boot, replies, error in [
+            ("[BOOT] Starting /bin/init", {}, "disk init"),
+            (self.reboot.boot + "\nusing rescue", {}, "entered rescue"),
+            (self.reboot.boot, {"mount": self.home_rw}, "root not rw"),
+            (self.reboot.boot, {"mount": self.root_rw}, "/home not rw"),
+            (self.reboot.boot, {"wc -c /etc/flush-retry.txt": "13 /etc/flush-retry.txt"}, "wrong .* size"),
+            (self.reboot.boot, {"cat /etc/flush-retry.txt": "\nflush-retry\n\n__PART_STATUS_0\n"}, "wrong .* content"),
+        ]:
+            with self.subTest(error=error), patch.dict(self.responses, replies), patch.object(self.reboot, "boot", boot):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    self.exercise(test_uefi.shutdown_failure)
+        self.reboot.poweroff.return_value = "Power down machine"
+        with self.assertRaisesRegex(RuntimeError, "unclean poweroff"):
+            self.exercise(test_uefi.shutdown_failure)
 
     def test_home_shutdown_rejects_wrong_failure_mounts_and_data_loss(self):
         for options, error in [
