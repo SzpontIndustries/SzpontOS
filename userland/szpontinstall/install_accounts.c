@@ -76,35 +76,134 @@ static bool read_record(const char *path, char *buf, size_t size) {
     return true;
 }
 
-/* Extract only the variable fields. Exact regeneration below checks every
- * delimiter, service record, UID, membership and the absence of extra rows. */
-static bool recover(install_account_t *a, unsigned index, char *text) {
-    for (int i = 0; i < 3; i++) {
-        text = strchr(text, '\n');
-        if (!text) return false;
-        ++text;
+static bool number(const char *text, unsigned *id) {
+    if (!text || !*text || *text == '0') return false;
+    unsigned value = 0;
+    for (; *text; ++text) {
+        unsigned digit = *text - '0';
+        if (digit > 9 || value > (2147483647u - digit) / 10) return false;
+        value = value * 10 + digit;
     }
-    char *end = strchr(text, ':');
-    if (!end || end - text > 32) return false;
-    *end = 0;
-    if (!index) strcpy(a->name, text);
-    text = end + 1;
-    if (!index) {
-        const char prefix[] = "x:1000:1000:";
-        if (strncmp(text, prefix, sizeof(prefix)-1)) return false;
-        text += sizeof(prefix)-1;
+    *id = value;
+    return true;
+}
+
+static unsigned member(const install_accounts_t *a, const char *name) {
+    for (unsigned i = 0; i < a->count; ++i)
+        if (!strcmp(name, a->users[i].name)) return 1u << i;
+    return 0;
+}
+
+/* System identities must match the live policy. Parse every variable field,
+ * retaining record order (including supplementary group membership). */
+bool install_accounts_validate(install_accounts_t *a, const char *home) {
+    char buf[4096], path[256], names[KEEP_GROUPS][33];
+    unsigned gids[KEEP_GROUPS], groups = 0, shadow = 0, admins = 0;
+    a->count = 0;
+    memset(a->users, 0, sizeof(a->users));
+    if (!metadata(home, S_IFDIR | 0755, 0)) return false;
+    for (unsigned file = 0; file < 3; ++file) {
+        const char *format = files[file].format;
+        size_t prefix = (file == 2 ? strstr(format, "wheel:") : strchr(format, '%')) - format;
+        size_t n = strnlen(a->records[file], sizeof(buf));
+        if (n == sizeof(buf) || n <= prefix || a->records[file][n-1] != '\n' ||
+            memcmp(a->records[file], format, prefix)) return false;
+        strcpy(buf, a->records[file] + prefix);
+        char *next = buf;
+        while (next && *next) {
+            char *row = strsep(&next, "\n");
+            char *name = strsep(&row, ":"), *password = strsep(&row, ":");
+            if (!row || !*name || strlen(name) > 32) return false;
+            unsigned bit = member(a, name);
+            if (file == 1) {
+                if (!bit || (shadow & bit) || strcmp(row, "::::::") || strlen(password) >= 128 ||
+                    !crypt_validhash(password)) return false;
+                shadow |= bit;
+                continue;
+            }
+            unsigned id;
+            if (strcmp(password, "x") || !number(strsep(&row, ":"), &id) || !row) return false;
+            if (!file) {
+                unsigned gid;
+                if (bit || a->count == KEEP_USERS || id < 1000 || !number(strsep(&row, ":"), &gid) ||
+                    (gid < 1000 && gid != 100)) return false;
+                char *full = strsep(&row, ":");
+                snprintf(path, sizeof(path), "/home/%s:/bin/sh", name);
+                if (!row || !identity_valid(name, full) || strcmp(row, path)) return false;
+                for (unsigned i = 0; i < a->count; ++i) if (id == a->users[i].uid) return false;
+                struct stat st;
+                snprintf(path, sizeof(path), "%s/%s", home, name);
+                if (lstat(path, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 0722) != 0700 ||
+                    st.st_uid != id || st.st_gid != gid) return false;
+                strcpy(a->users[a->count].name, name);
+                a->users[a->count].uid = id;
+                a->users[a->count++].gid = gid;
+                continue;
+            }
+            if (groups == KEEP_GROUPS) return false;
+            for (unsigned i = 0; i < groups; ++i)
+                if (!strcmp(names[i], name) || gids[i] == id) return false;
+            if (id == 10) {
+                if (strcmp(name, "wheel") || strncmp(row, "root,", 5)) return false;
+                row += 5;
+            } else if (id == 100) {
+                if (strcmp(name, "users")) return false;
+            } else if (id < 101 || !identity_valid(name, name)) return false;
+            strcpy(names[groups], name);
+            gids[groups++] = id;
+            unsigned mask = 0;
+            if (*row) while (row) {
+                bit = member(a, strsep(&row, ","));
+                if (!bit || (mask & bit)) return false;
+                mask |= bit;
+            }
+            if (id == 10) admins = mask;
+        }
     }
-    end = strchr(text, ':');
-    if (!end || end - text >= (index ? (int)sizeof(a->hash) : (int)sizeof(a->full_name))) return false;
-    *end = 0;
-    strcpy(index ? a->hash : a->full_name, text);
-    return index ? install_account_valid(a) : identity_valid(a->name, a->full_name);
+    for (unsigned i = 0; i < a->count; ++i) {
+        unsigned j = 0;
+        while (j < groups && gids[j] != a->users[i].gid) ++j;
+        if (j == groups) return false;
+    }
+    return admins && shadow == (1u << a->count) - 1;
+}
+
+bool install_accounts_read(const char *root, install_accounts_t *a) {
+    char path[256], policy[128], expected[128];
+    memset(a, 0, sizeof(*a));
+    snprintf(path, sizeof(path), "%s/etc", root);
+    if (!metadata(path, S_IFDIR | 0755, 0)) return false;
+    for (unsigned i = 0; i < 4; ++i) {
+        snprintf(path, sizeof(path), "%s/%s", root, files[i].path);
+        if (!metadata(path, S_IFREG | files[i].mode, 0) ||
+            !read_record(path, i == 3 ? policy : a->records[i], i == 3 ? sizeof(policy) : sizeof(a->records[i]))) return false;
+    }
+    snprintf(expected, sizeof(expected), files[3].format, "");
+    snprintf(path, sizeof(path), "%s/home", root);
+    return !strcmp(policy, expected) && install_accounts_validate(a, path);
+}
+
+bool install_accounts_restore(const char *root, const install_accounts_t *a, bool verify) {
+    if (verify) {
+        install_accounts_t actual;
+        return install_accounts_read(root, &actual) && !memcmp(&actual, a, sizeof(actual));
+    }
+    char path[256], policy[128];
+    snprintf(policy, sizeof(policy), files[3].format, "");
+    for (unsigned i = 0; i < 4; ++i) {
+        snprintf(path, sizeof(path), "%s/%s", root, files[i].path);
+        const char *text = i == 3 ? policy : a->records[i];
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) return false;
+        ssize_t n = write(fd, text, strlen(text));
+        if (close(fd) || n != (ssize_t)strlen(text) || chown(path, 0, 0) || chmod(path, files[i].mode)) return false;
+    }
+    return true;
 }
 
 static bool account_pass(const char *root, const install_account_t *expected, bool create) {
-    install_account_t disk = {0};
-    const install_account_t *a = expected ? expected : &disk;
-    if ((create || expected) && !install_account_valid(expected)) return false;
+    const install_account_t *a = expected;
+    if (!install_account_valid(expected)) return false;
     char path[256], text[512], actual[512];
     if (!root || !*root || strlen(root) > 160) return false;
     snprintf(path, sizeof(path), "%s/etc", root);
@@ -115,10 +214,6 @@ static bool account_pass(const char *root, const install_account_t *expected, bo
         snprintf(path, sizeof(path), "%s/%s", root, files[i].path);
         if (!create) {
             if (!metadata(path, S_IFREG | files[i].mode, 0) || !read_record(path, actual, sizeof(actual))) return false;
-            if (!expected && i < 2) {
-                strcpy(text, actual);
-                if (!recover(&disk, i, text)) return false;
-            }
         }
         const char *second = i == 0 ? a->full_name : i == 1 ? a->hash : a->name;
         int n = snprintf(text, sizeof(text), files[i].format, a->name, second, a->name, a->name);
@@ -143,5 +238,9 @@ bool install_accounts_write(const char *root, const install_account_t *a) {
 }
 
 bool install_accounts_verify(const char *root, const install_account_t *expected) {
+    if (!expected) {
+        install_accounts_t accounts;
+        return install_accounts_read(root, &accounts);
+    }
     return account_pass(root, expected, false);
 }

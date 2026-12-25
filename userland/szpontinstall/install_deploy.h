@@ -18,6 +18,9 @@ typedef struct {
     uint8_t ext2_uuid[16];
     char partuuid[37];
     const install_account_t *account;
+    const install_accounts_t *preserved;
+    bool (*before_commit)(const void *context);
+    const void *commit_context;
     const install_config_t *config;
     char home_path[40], home_partuuid[37];
     uint8_t home_uuid[16];

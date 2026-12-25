@@ -182,7 +182,7 @@ static void print_preflight_ready(const char *disk, layout_t plan,
 
 static void progress(void *context, const install_result_t *r, uint64_t bytes, unsigned done, unsigned total) {
     const install_request_t *request = context;
-    if (r->repairing) {
+    if (r->repairing || r->reinstalling) {
         puts(install_stage_name(r->stage));
         return;
     }
@@ -519,20 +519,25 @@ static int run(install_request_t request, const char *option) {
     return 0;
 }
 
-static int repair_boot(const char *disk) {
+static int existing_system(const char *disk, bool reinstall) {
     device_t *devices = NULL;
     int count = install_enumerate(&devices, inventory_warning);
     if (count < 0) {
         fputs("Cannot enumerate disks.\n", stderr);
         return 1;
     }
-    install_request_t request = {.mode = INSTALL_REPAIR_CHECK, .disk = disk};
+    install_request_t request = {.mode = reinstall ? INSTALL_REINSTALL_CHECK : INSTALL_REPAIR_CHECK, .disk = disk};
     install_result_t r = install_run_checked(&request, progress, &request, devices, count);
     if (!r.error) {
         printf("SzpontOS %s: %s PARTUUID=%s\n", r.binding.profile == PROFILE_DESKTOP ? "Desktop" : "CLI",
                r.root_path, r.partuuid);
         if (*r.home_path) printf("Home: %s PARTUUID=%s\n", r.home_path, r.home_partuuid);
-        printf("Rebuild only the 512 MiB FAT32 ESP on %s (LBA [%lu,%lu)). All ESP contents will be lost.\n"
+        if (reinstall) {
+            printf("%s on %s: erase root %s and rebuild ESP. Keep GPT and /home read-only.\n"
+                   "Preserve accounts (UID:GID), passwords and groups: %s\nType %s to confirm: ",
+                   r.prepared.retry ? "Retry interrupted reinstall" : "Reinstall", disk, r.root_path,
+                   r.prepared.accounts, disk);
+        } else printf("Rebuild only the 512 MiB FAT32 ESP on %s (LBA [%lu,%lu)). All ESP contents will be lost.\n"
                "Restore BOOTX64.EFI, kernel, initramfs and limine.conf. Preserve GPT, root and /home.\n"
                "Type %s to confirm: ", disk, (unsigned long)r.plan.esp_start, (unsigned long)r.plan.root_start, disk);
         fflush(stdout);
@@ -543,24 +548,32 @@ static int repair_boot(const char *disk) {
             *end = 0;
         }
         if (!end || strcmp(line, disk)) {
-            puts("Repair cancelled. Disk unchanged.");
+            puts("Operation cancelled. Disk unchanged.");
             free(devices);
             return 1;
         }
         install_binding_t binding = r.binding;
-        request.mode = INSTALL_REPAIR_BOOT;
-        request.confirm_repair = line;
-        request.expected_binding = &binding;
+        install_reinstall_target_t prepared = r.prepared;
+        if (reinstall) {
+            request.mode = INSTALL_REINSTALL_KEEP_HOME;
+            request.confirm_reinstall = line;
+            request.expected_reinstall = &prepared;
+        } else {
+            request.mode = INSTALL_REPAIR_BOOT;
+            request.confirm_repair = line;
+            request.expected_binding = &binding;
+        }
         r = install_run_checked(&request, progress, &request, devices, count);
     }
     free(devices);
-    if (r.error || r.state != DISK_REPAIRED) {
-        fprintf(stderr, "UEFI repair failed at %s: %s. %s\n", install_stage_name(r.stage),
+    if (r.error || r.state != (reinstall ? DISK_INSTALL_VERIFIED : DISK_REPAIRED)) {
+        fprintf(stderr, "%s failed at %s: %s. %s\n", reinstall ? "Reinstall" : "UEFI repair", install_stage_name(r.stage),
                 r.detail ? r.detail : diagnostic(&r, request.mode),
-                r.state == DISK_UNCHANGED ? "Disk unchanged." : "ESP may be incomplete.");
+                r.state == DISK_UNCHANGED ? "Disk unchanged." : reinstall ? "Retry with --reinstall --keep-home." : "ESP may be incomplete.");
         return 1;
     }
-    puts("UEFI repair verified. Remove the ISO and run reboot to start from disk.");
+    puts(reinstall ? "Reinstallation verified. Remove the ISO and reboot." :
+         "UEFI repair verified. Remove the ISO and run reboot to start from disk.");
     return 0;
 }
 
@@ -570,6 +583,7 @@ static void usage(FILE *stream) {
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --inspect --disk /dev/sdX\n"
                     "       szpontinstall --repair-boot /dev/sdX\n"
+                    "       szpontinstall --reinstall --disk /dev/sdX --keep-home\n"
                     "       szpontinstall --verify --disk /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --verify-esp --disk /dev/sdX\n"
                     "       szpontinstall --verify-all --disk /dev/sdX [--profile cli|desktop]\n"
@@ -611,7 +625,9 @@ static void usage(FILE *stream) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--repair-boot")) return repair_boot(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "--repair-boot")) return existing_system(argv[2], false);
+    if (argc == 5 && !strcmp(argv[1], "--reinstall") && !strcmp(argv[2], "--disk") &&
+        !strcmp(argv[4], "--keep-home")) return existing_system(argv[3], true);
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = 0;
     layout_options_t layout = {0};

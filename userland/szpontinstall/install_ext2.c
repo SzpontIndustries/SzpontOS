@@ -254,6 +254,13 @@ ext2_result_t install_ext2_prepare(layout_t p, ext2_context_t **out) {
     return prepare(p, false, out);
 }
 
+ext2_result_t install_ext2_resume(layout_t p, const uint8_t uuid[16], ext2_context_t **out) {
+    if (!uuid || !memcmp(uuid, (uint8_t[16]){0}, 16)) return EXT2_INVALID_PLAN;
+    ext2_result_t rc = prepare(p, false, out);
+    if (rc == EXT2_OK) memcpy((*out)->uuid, uuid, 16);
+    return rc;
+}
+
 ext2_result_t install_ext2_prepare_home(layout_t p, ext2_context_t **out) {
     return prepare(p, true, out);
 }

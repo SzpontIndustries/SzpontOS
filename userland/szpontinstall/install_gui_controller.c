@@ -21,6 +21,8 @@ struct install_gui_controller {
     install_account_t account;
     install_config_t config;
     bool repair;
+    bool reinstall;
+    install_reinstall_target_t prepared;
     install_binding_t binding;
     char path[40];
     pid_t child;
@@ -98,7 +100,10 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     install_request_t request = {.mode = confirmation ? INSTALL_UEFI : INSTALL_PREFLIGHT,
         .layout = c->layout, .config = &c->config, .disk = c->path, .confirm_erase = confirmation, .profile = c->profile,
         .replace_partitions = c->replace_partitions, .account = confirmation ? &c->account : NULL};
-    if (c->repair) {
+    if (c->reinstall) {
+        request = (install_request_t){.mode = confirmation ? INSTALL_REINSTALL_KEEP_HOME : INSTALL_REINSTALL_CHECK,
+            .disk = c->path, .confirm_reinstall = confirmation, .expected_reinstall = confirmation ? &c->prepared : NULL};
+    } else if (c->repair) {
         request = (install_request_t){.mode = confirmation ? INSTALL_REPAIR_BOOT : INSTALL_REPAIR_CHECK,
             .disk = c->path, .confirm_repair = confirmation, .expected_binding = confirmation ? &c->binding : NULL};
     }
@@ -109,7 +114,8 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     u.success = r.error == INSTALL_OK && r.cleanup != CLEANUP_FAILED &&
         (confirmation ? r.state == (c->repair ? DISK_REPAIRED : DISK_INSTALL_VERIFIED) :
          r.state == DISK_UNCHANGED && !r.refusal && matched);
-    if (c->repair && u.success) {
+    if ((c->repair || c->reinstall) && u.success) {
+        u.prepared = r.prepared;
         u.binding = r.binding;
         strcpy(u.root_path, r.root_path);
         strcpy(u.partuuid, r.partuuid);
@@ -125,7 +131,7 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         strcpy(u.root_path, r.root_path);
         strcpy(u.partuuid, r.partuuid);
     } else {
-        u.safe_to_reselect = (request.mode == INSTALL_UEFI || c->repair) && r.error != INSTALL_OK &&
+        u.safe_to_reselect = (request.mode == INSTALL_UEFI || c->repair || c->reinstall) && r.error != INSTALL_OK &&
             r.state == DISK_UNCHANGED && (r.cleanup == CLEANUP_OK || r.cleanup == CLEANUP_NOT_NEEDED);
         /* /install can become unavailable between preflight and mkdir. */
         if (u.safe_to_reselect && matched && r.refusal == REFUSAL_MOUNTPOINT)
@@ -205,6 +211,7 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
     }
     c->client_fd = client_fd;
     c->repair = view->repair;
+    c->reinstall = view->reinstall;
     c->layout = view->layout;
     c->config = view->config ? *view->config : install_config_defaults();
     c->profile = profile;
@@ -226,7 +233,7 @@ bool install_gui_install(install_gui_controller_t *c, const char *confirmation, 
     if (error) *error = NULL;
     if (!c || c->writing || !c->passed) return false;
     c->passed = false;
-    return confirmation && !strcmp(c->path, confirmation) && (c->repair || install_account_valid(&c->account)) &&
+    return confirmation && !strcmp(c->path, confirmation) && (c->repair || c->reinstall || install_account_valid(&c->account)) &&
            start(c, confirmation, error);
 }
 
@@ -258,6 +265,7 @@ bool install_gui_receive(install_gui_controller_t *c, install_gui_update_t *upda
     if (c->log_close_failed) gui_log_failure(update);
     c->passed = update->success;
     if (c->repair && !c->writing && c->passed) c->binding = update->binding;
+    if (c->reinstall && !c->writing && c->passed) c->prepared = update->prepared;
     return true;
 }
 

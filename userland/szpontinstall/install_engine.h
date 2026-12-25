@@ -11,8 +11,17 @@
 typedef enum {
     INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_VERIFY,
     INSTALL_VERIFY_ESP, INSTALL_VERIFY_ALL, INSTALL_WRITE_GPT, INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI,
-    INSTALL_REPAIR_CHECK, INSTALL_REPAIR_BOOT
+    INSTALL_REPAIR_CHECK, INSTALL_REPAIR_BOOT, INSTALL_REINSTALL_CHECK, INSTALL_REINSTALL_KEEP_HOME
 } install_mode_t;
+
+typedef struct {
+    char disk[40], root[40], home[40], home_partuuid[37];
+    uint64_t generation, write_generation;
+    install_binding_t binding;
+    uint8_t snapshot[32];
+    char accounts[KEEP_USERS * 60];
+    bool retry;
+} install_reinstall_target_t;
 
 typedef struct {
     install_mode_t mode;
@@ -28,6 +37,8 @@ typedef struct {
     layout_options_t layout;
     const char *confirm_repair; /* exact disk path, with pinned inventory */
     const install_binding_t *expected_binding;
+    const char *confirm_reinstall;
+    const install_reinstall_target_t *expected_reinstall;
 } install_request_t;
 
 typedef enum {
@@ -130,11 +141,14 @@ typedef struct {
     char root_conflict_path[40]; /* lexicographically first other match */
     unsigned root_extra_matches; /* beyond the two reported paths */
     bool repairing;
+    bool reinstalling;
+    install_reinstall_target_t prepared;
     install_binding_t binding;
 } install_result_t;
 
 /* Read-only mount of a resolved root. NULL manifest requests metadata only. */
-void install_inspect_root(install_result_t *result, install_target_t *target,
+struct reinstall_snapshot;
+void install_inspect_root(install_result_t *result, install_target_t *target, struct reinstall_snapshot *snapshot,
                           const install_manifest_t *manifest, deploy_progress_t progress, void *context);
 
 /* Synchronous, borrowed snapshot. Each visited stage starts at completed=0;

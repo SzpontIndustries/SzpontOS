@@ -14,6 +14,7 @@
 #include "../install_commit.h"
 #include "install_boot.h"
 #include "install_repair.h"
+#include "install_reinstall.h"
 #include "../block_identity.h"
 
 typedef struct {
@@ -390,6 +391,8 @@ typedef struct {
     layout_options_t layout;
     bool replace_partitions;
     const install_binding_t *expected_binding;
+    const install_reinstall_target_t *expected_reinstall;
+    reinstall_snapshot_t *snapshot;
     install_progress_t progress;
     void *context;
 } run_t;
@@ -399,7 +402,7 @@ static bool inventory_matches(const run_t *run, const device_t *list, int count)
     if (count != run->count) return false;
     for (int i = 0; i < count; i++) {
         const device_t *a = &run->inventory[i], *b = &list[i];
-        if (run->result.repairing && !strcmp(a->name, run->result.checked_disk + 5) &&
+        if ((run->result.repairing || run->result.reinstalling) && !strcmp(a->name, run->result.checked_disk + 5) &&
             a->write_generation != b->write_generation) return false;
         if (strcmp(a->name, b->name) || strcmp(a->parent, b->parent) ||
             strcmp(a->model, b->model) || strcmp(a->partuuid, b->partuuid) ||
@@ -528,7 +531,8 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
 
 static bool inspecting(install_mode_t mode) {
     return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP ||
-           mode == INSTALL_VERIFY_ALL || mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT;
+           mode == INSTALL_VERIFY_ALL || mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT ||
+           mode == INSTALL_REINSTALL_CHECK || mode == INSTALL_REINSTALL_KEEP_HOME;
 }
 
 static install_error_t inspect_layout(run_t *run, const device_t *disk, const device_t *list,
@@ -618,7 +622,7 @@ static install_error_t read_root(run_t *run, install_target_t *target, install_m
     begin(run, STAGE_MOUNTPOINT);
     if (install_target_create(target)) return INSTALL_TARGET;
     begin(run, STAGE_INSPECT);
-    install_inspect_root(r, target, manifest ? *manifest : NULL, deployment_progress, run);
+    install_inspect_root(r, target, run->snapshot, manifest ? *manifest : NULL, deployment_progress, run);
     if (*target != TARGET_PRIVATE) return INSTALL_CLEANUP;
     if (r->inspection == INSPECT_UNKNOWN) {
         r->detail = "cannot safely read Ext2 installation metadata";
@@ -670,11 +674,12 @@ static install_error_t repair_revalidate(void *context) {
     return same ? INSTALL_OK : INSTALL_CHANGED;
 }
 
-static install_error_t repair_boot(run_t *run, const device_t *d, const device_t *list, int count,
-                                   install_target_t *target, install_boot_t **boot, int reader) {
+static install_error_t existing_system(run_t *run, const device_t *d, const device_t *list, int count,
+                                       install_target_t *target, install_boot_t **boot, int reader,
+                                       install_manifest_t **manifest) {
     install_result_t *r = &run->result;
     if (!d->generation || !d->write_generation || strcmp(d->mode, "rw")) {
-        r->detail = "Repair requires a writable disk with known generations";
+        r->detail = "Expected a writable disk with known generations";
         return INSTALL_UNSAFE;
     }
     uint8_t metadata[INSTALL_GPT_MAX];
@@ -691,9 +696,21 @@ static install_error_t repair_boot(run_t *run, const device_t *d, const device_t
             }
         }
     }
+    if (r->reinstalling && !*r->home_path) {
+        r->detail = "Reinstallation requires a separate /home partition";
+        return INSTALL_UNSAFE;
+    }
+    install_repair_t op = {.result = r, .disk = d, .metadata = metadata,
+                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate};
     install_error_t error = inspect_root(run, target, NULL);
-    if (error) return error;
-    if (r->inspection != INSPECT_COMMITTED || r->fstab != FSTAB_VALID) {
+    if (r->reinstalling && *target == TARGET_PRIVATE) {
+        error = install_reinstall_prepare(&op, target, run->snapshot);
+        if (error) return error;
+        begin(run, STAGE_SOURCE);
+        *manifest = install_manifest_load(r->binding.profile);
+        if (!*manifest) return INSTALL_SOURCE;
+    } else if (error) return error;
+    else if (r->inspection != INSPECT_COMMITTED || r->fstab != FSTAB_VALID) {
         r->detail = r->fstab != FSTAB_VALID ? "Missing or inconsistent fstab" : "Missing or invalid installation commit";
         return INSTALL_ROOT;
     }
@@ -704,15 +721,20 @@ static install_error_t repair_boot(run_t *run, const device_t *d, const device_t
     if (!*boot) return INSTALL_BOOT_SOURCE;
     install_binding_t expected;
     if (!install_boot_bind(*boot, r->plan, metadata, r->binding.profile, &expected) ||
-        memcmp(&expected, &r->binding, sizeof(expected))) {
+        (r->reinstalling ? memcmp(expected.gpt, r->binding.gpt, sizeof(expected.gpt)) :
+                           memcmp(&expected, &r->binding, sizeof(expected)))) {
         r->detail = "ISO boot files or GPT do not match the committed installation";
         return INSTALL_UNSAFE;
     }
     limine_config_t config;
     esp_file_t files[INSTALL_BOOT_FILES + 1];
     if (!boot_files(*boot, r->partuuid, &config, files)) return INSTALL_METADATA;
-    install_repair_t op = {.result = r, .disk = d, .metadata = metadata, .files = files,
-                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate};
+    op.files = files;
+    if (r->reinstalling) {
+        r->prepared.binding = expected;
+        return install_reinstall_execute(&op, run->snapshot, run->expected_reinstall, *manifest,
+                                         target, deployment_progress);
+    }
     return install_repair_execute(&op, run->expected_binding != NULL);
 }
 
@@ -737,14 +759,17 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
                 return INSTALL_UNSAFE;
             }
             if (mode == INSTALL_VERIFY_ESP) return verify_esp(run, disk, boot);
-            if (r->repairing) {
+            if (r->repairing || r->reinstalling) {
                 if (!run->inventory) {
                     run->inventory = list;
                     run->count = count;
                 }
                 int reader = open(disk, O_RDONLY | O_NOFOLLOW);
                 if (reader < 0) return INSTALL_OPEN;
-                error = repair_boot(run, d, list, count, target, boot, reader);
+                reinstall_snapshot_t snapshot = {0};
+                if (r->reinstalling) run->snapshot = &snapshot;
+                error = existing_system(run, d, list, count, target, boot, reader, manifest);
+                run->snapshot = NULL;
                 if (close(reader) && !error) return INSTALL_CLOSE;
                 return error;
             }
@@ -866,7 +891,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     if (r->detail) return *r;
     run.layout = request->layout;
     install_mode_t mode = request->mode;
-    if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_REPAIR_BOOT) return *r;
+    if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_REINSTALL_KEEP_HOME) return *r;
     if (request->replace_partitions) {
         if (!inventory || inventory_count <= 0 || (mode != INSTALL_PREFLIGHT && mode != INSTALL_UEFI)) return *r;
         run.replace_partitions = true;
@@ -880,7 +905,15 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         strcpy(disk, path);
     }
     r->repairing = mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT;
-    if (r->repairing) strcpy(r->checked_disk, disk);
+    r->reinstalling = mode == INSTALL_REINSTALL_CHECK || mode == INSTALL_REINSTALL_KEEP_HOME;
+    if (r->repairing || r->reinstalling) strcpy(r->checked_disk, disk);
+    if (r->reinstalling && (request->account || request->config || request->layout.separate_home ||
+        request->layout.use_all || request->layout.root_mib)) return *r;
+    if (mode == INSTALL_REINSTALL_KEEP_HOME) {
+        if (!inventory || inventory_count <= 0 || !request->expected_reinstall || !request->confirm_reinstall ||
+            strcmp(request->confirm_reinstall, disk)) return *r;
+        run.expected_reinstall = request->expected_reinstall;
+    } else if (request->expected_reinstall || request->confirm_reinstall) return *r;
     if (mode == INSTALL_REPAIR_BOOT) {
         if (!inventory || inventory_count <= 0 || !request->expected_binding || !request->confirm_repair ||
             strcmp(request->confirm_repair, disk)) return *r;
@@ -893,7 +926,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
             return *r;
         }
     } else if (request->confirm_erase) return *r;
-    if (r->repairing && geteuid()) {
+    if ((r->repairing || r->reinstalling) && geteuid()) {
         r->error = INSTALL_PERMISSION;
         return *r;
     }
@@ -947,7 +980,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         if (mode == INSTALL_WRITE_GPT) r->state = DISK_GPT_VERIFIED;
         if (mode == INSTALL_PREPARE) r->state = DISK_PREPARED;
         if (mode == INSTALL_DEPLOY) r->state = DISK_DEPLOYED;
-        if (mode == INSTALL_UEFI) r->state = DISK_INSTALL_VERIFIED;
+        if (mode == INSTALL_UEFI || mode == INSTALL_REINSTALL_KEEP_HOME) r->state = DISK_INSTALL_VERIFIED;
         if (mode == INSTALL_REPAIR_BOOT) r->state = DISK_REPAIRED;
     }
     return *r;
