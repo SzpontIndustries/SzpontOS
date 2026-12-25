@@ -1512,7 +1512,7 @@ class OfflineDirectory(unittest.TestCase):
     home = Path('/home/szpont')
     listing = b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/document/3/\n'
 
-    def read_directory(self, code, timeout=3):
+    def read_directory(self, code, timeout=3, *, temp_pattern=None):
         popen = subprocess.Popen
 
         def launch(args, **kwargs):
@@ -1522,11 +1522,33 @@ class OfflineDirectory(unittest.TestCase):
 
         entries = (installer.DesktopFile('/home/szpont/document', 'ok\n'), installer.AbsentEntry('/home/szpont/old'))
         with patch.object(subprocess, 'Popen', side_effect=launch):
-            installer.check_offline_directory('root.img', self.home, entries, timeout, check_editor_temps=True)
+            installer.check_offline_directory('root.img', self.home, entries, timeout, check_editor_temps=True,
+                                              temp_pattern=temp_pattern)
 
     def test_editor_temp_interrupts_listing(self):
         rows = self.listing + b'/43/100600/1000/1000/.szpontedit-aZ9_-0/0/\n'
         self.interrupted(f'os.write(1, {rows!r})', r'unexpected SzpontEdit temporary entry: \.szpontedit-aZ9_-0')
+
+    def test_settings_temp_split_across_chunks(self):
+        rows = self.listing + b'/43/100600/1000/1000/.szpont-ABC123/0/\n'
+        code = f'os.write(1, {rows[:65]!r})\nos.write(1, {rows[65:]!r})'
+        with self.assertRaisesRegex(RuntimeError, r'unexpected temporary entry: /home/szpont/\.szpont-ABC123'):
+            self.read_directory(code, temp_pattern=rb'\.szpont-[A-Za-z0-9_-]{6}')
+
+    def test_settings_temp_unrelated_files_are_allowed(self):
+        rows = self.listing + b'/43/100600/1000/1000/custom.conf/0/\n'
+        self.read_directory(f'os.write(1, {rows!r})', temp_pattern=rb'\.szpont-[A-Za-z0-9_-]{6}')
+        self.assertEqual(self.child.returncode, 0)
+
+    def test_settings_temp_incomplete_listing_fails(self):
+        rows = self.listing.replace(b'/42/100600/1000/1000/document/3/\n', b'')
+        with self.assertRaisesRegex(RuntimeError, 'incomplete listing: missing document'):
+            self.read_directory(f'os.write(1, {rows!r})', temp_pattern=rb'\.szpont-[A-Za-z0-9_-]{6}')
+
+    def test_settings_temp_read_limit_fails(self):
+        with patch.object(installer, 'OFFLINE_LIST_LIMIT', 16384):
+            self.interrupted(f'os.write(1, {self.listing!r} + b"\\n" * 16384)',
+                             'exceeded 16384 bytes on stdout')
 
     def test_real_ext2_editor_temps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -4219,7 +4241,8 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual(self.steps['power_loss'].call_args_list, [call(*args), call(*args, fsync=True)])
         self.steps['boot_check'].assert_called_once_with(
             self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware,
-            check_document=installer.check_cli_document)
+            check_document=installer.check_cli_document,
+            check_settings_directory=installer.check_cli_settings_directory)
         self.assertEqual(stages[-6:], ['uefi', 'workspace-cleanup', 'incomplete-inventory-install',
                                        'failures', 'interruption', 'input-integrity'])
         self.steps['incomplete_inventory_install'].assert_called_once()

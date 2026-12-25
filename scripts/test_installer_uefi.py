@@ -620,7 +620,8 @@ def offline_contents(root, path, size, timeout=30):
     return bytes(data)
 
 
-def check_offline_directory(root, directory, entries, timeout=30, *, check_editor_temps=False):
+def check_offline_directory(root, directory, entries, timeout=30, *, check_editor_temps=False,
+                            temp_pattern=None):
     missing = {b".", b".."}
     deleted = set()
     for entry in entries:
@@ -648,6 +649,8 @@ def check_offline_directory(root, directory, entries, timeout=30, *, check_edito
             name = match[1]
             if name in deleted:
                 raise RuntimeError(f"deleted entry reappeared: {directory / os.fsdecode(name)}")
+            if temp_pattern is not None and name not in expected and re.fullmatch(temp_pattern, name):
+                raise RuntimeError(f"{label}: unexpected temporary entry: {directory / os.fsdecode(name)}")
             if check_editor_temps and name not in expected and re.fullmatch(rb"\.szpontedit-[a-zA-Z0-9_-]{6}", name):
                 raise RuntimeError(f"{label}: unexpected SzpontEdit temporary entry: {os.fsdecode(name)}")
             missing.discard(name)
@@ -714,6 +717,16 @@ def check_cli_document(root, phase):
         check_offline_directory(root, Path(path).parent, (DesktopFile(path, text), AbsentEntry(path + ".new")))
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"{phase} boot: {path}: {exc}") from exc
+
+
+def check_cli_settings_directory(root, phase):
+    directory = Path("/home/szpont/.config/szpontos")
+    profile = directory / "appearance.conf"
+    try:
+        check_offline_directory(root, directory, (DesktopFile(str(profile), ""),),
+                                temp_pattern=rb"\.szpont-[A-Za-z0-9_-]{6}")
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{phase} boot: {directory}: {exc}") from exc
 
 
 def check_offline_link(root, link: DesktopLink):
@@ -2628,7 +2641,8 @@ def m3_cli_stages(iso, test_iso, firmware, stage):
             power_loss(build, image, folder, parts, *firmware, fsync=True)
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
-            boot_check(build, image, folder, parts, *firmware, check_document=check_cli_document)
+            boot_check(build, image, folder, parts, *firmware, check_document=check_cli_document,
+                       check_settings_directory=check_cli_settings_directory)
         with stage("workspace-cleanup"):
             workspace.close()
     with stage("incomplete-inventory-install"), m3_workspace(build, "installer-inventory-") as tmp:
@@ -2715,7 +2729,8 @@ def main():
         if args.rescue:
             return rescue_variants(iso, image, folder, parts, *firmware, name=args.rescue)
         inspect_from_iso(iso, image, state="committed")
-        boot_check(iso.parent, image, folder, parts, *firmware, check_document=check_cli_document)
+        boot_check(iso.parent, image, folder, parts, *firmware, check_document=check_cli_document,
+                   check_settings_directory=check_cli_settings_directory)
 
 
 if __name__ == "__main__":

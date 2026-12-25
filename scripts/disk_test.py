@@ -547,7 +547,8 @@ def check_persistent_bytes(phase, path, expected, actual):
                        f"expected={len(expected)} actual={len(actual)} first differing byte offset={offset}")
 
 
-def boot_check(build, image, folder, parts, code, template, *, check_document=None):
+def boot_check(build, image, folder, parts, code, template, *, check_document=None,
+               check_settings_directory=None):
     separate_home = len(parts) == 3
     variables = folder / "OVMF_VARS.fd"
     shutil.copyfile(template, variables)
@@ -645,6 +646,8 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
             if not separate_home:
                 if check_document is not None:
                     check_document(extracted, phase)
+                if check_settings_directory is not None:
+                    check_settings_directory(extracted, phase)
                 if phase == "first":
                     check_replacement_counts(replacements)
                 profile = "/home/szpont/.config/szpontos/appearance.conf"

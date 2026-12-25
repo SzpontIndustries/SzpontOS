@@ -150,6 +150,7 @@ class BootIntegrityTests(unittest.TestCase):
         self.commands = Mock()
         self.checked = Mock()
         self.document = Mock()
+        self.settings_directory = Mock()
         self.program = b"uname"
         self.third_data = b"persistent-home-updated\n"
         self.third_result = "HOMECHECK_PASS uid=1000 gid=1000"
@@ -232,7 +233,7 @@ class BootIntegrityTests(unittest.TestCase):
                             retry_fsync=retry, extract=Mock(), check_ext2=self.checked,
                             check_replacement_counts=Mock(), inode=stat, run=debugfs):
             disk_test.boot_check(self.folder, self.image, self.folder, self.parts, None, template,
-                                 check_document=self.document)
+                             check_document=self.document, check_settings_directory=self.settings_directory)
 
     def separate_home(self, start=52):
         self.parts[0]["end"] = 39
@@ -317,7 +318,10 @@ class BootIntegrityTests(unittest.TestCase):
         self.assertEqual(self.checked.call_args_list, [call(self.folder / f"after-{phase}-2.img")
                                                       for phase in ("first", "second", "third")])
         self.assertEqual(self.document.call_args_list, [call(self.folder / f"after-{phase}-2.img", phase)
-                                                       for phase in ("first", "second", "third")])
+                                                        for phase in ("first", "second", "third")])
+        self.assertEqual(self.settings_directory.call_args_list,
+                         [call(self.folder / f"after-{phase}-2.img", phase)
+                          for phase in ("first", "second", "third")])
         for name, action in zip(self.boots, ("create", "update", "verify-updated")):
             commands = getattr(self.commands, name).call_args_list
             self.assertEqual([c.args[0] for c in commands if c.args[0].startswith("homecheck ")],
@@ -371,6 +375,15 @@ class BootIntegrityTests(unittest.TestCase):
         self.third_appearance = self.appearance
         with self.assertRaisesRegex(RuntimeError, "third boot: persistent bytes: .*appearance.conf"):
             self.boot()
+
+    def test_settings_directory_callback_runs_after_every_cli_boot(self):
+        failure = RuntimeError("second boot: /home/szpont/.config/szpontos: stale .szpont-ABC123")
+        self.settings_directory.side_effect = [None, failure]
+        with self.assertRaisesRegex(RuntimeError, r"second boot: /home/szpont/\.config/szpontos: stale"):
+            self.boot()
+        self.assertEqual(self.settings_directory.call_args_list,
+                         [call(self.folder / "after-first-2.img", "first"),
+                          call(self.folder / "after-second-2.img", "second")])
 
     def test_third_teardown_checks_original_disk_without_neighbor(self):
         def corrupt(image, spare):

@@ -223,6 +223,16 @@ wersji po drugim rozruchu, cofnięcie ustawień po trzecim oraz błędny typ, tr
 właściciela. Diagnostyka zawiera fazę i ścieżkę `appearance.conf`, a kontrola GPT,
 ESP, wolnych obszarów i sąsiedniego dysku pozostaje aktywna.
 
+Po każdym z trzech `poweroff` kontrola strumieniowa `debugfs ls -p` sprawdza także
+pełny listing `/home/szpont/.config/szpontos`. Odrzuca nieoczekiwane nazwy
+`.szpont-XXXXXX`, zgodne z sześcioma znakami zestawu używanego przez `mkstemp`
+w `homecheck save`, i podaje fazę, katalog oraz nazwę wpisu. `appearance.conf`
+oraz inne, niezwiązane pliki użytkownika są dozwolone; dotychczasowe kontrole
+treści i metadanych `appearance.conf` nadal obowiązują. Parser zachowuje limity
+wiersza i całego strumienia, także gdy wpis przychodzi w kilku fragmentach.
+Weryfikacja korzysta z już wyodrębnionego obrazu partycji w tej samej ścieżce
+offline, bez kolejnej ekstrakcji.
+
 W tych samych sesjach `homecheck` sprawdza `/home/szpont/Documents/cli-check.txt`:
 
 1. `first` tworzy szkic `Zażółć gęślą jaźń\nWersja 1\n`.
