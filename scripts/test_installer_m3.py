@@ -376,8 +376,8 @@ class M3Desktop(unittest.TestCase):
         with patch('sys.argv', ['installer', option, str(self.iso)]):
             installer.main()
 
-    def snapshot(self):
-        return json.loads((self.build / 'm3-report.json').read_text())
+    def snapshot(self, name='m3-report.json'):
+        return json.loads((self.build / name).read_text())
 
     def test_gui_verification_before_boot(self):
         for failure in (None, 'cli', 'desktop'):
@@ -528,6 +528,66 @@ class M3Desktop(unittest.TestCase):
                     mocks[f'check_{profile}_payload'].assert_called_once()
                     self.assertEqual(mocks['verify_all_from_iso'].call_count, 1 if profile == 'cli' else 3)
                     mocks['boot_installed_cli' if profile == 'cli' else 'boot_variant'].assert_called_once()
+
+    @patch.object(installer, 'cli_from_desktop')
+    def test_cli_from_desktop_report(self, install):
+        self.qualify('--desktop')
+        desktop = self.snapshot()
+        self.boot.reset_mock()
+        log = self.build / 'uefi-4cpu-installer-cli-from-desktop-reboot.log'
+        install.side_effect = lambda *args: log.write_text('reboot complete')
+        self.qualify('--cli-from-desktop')
+        self.tools.assert_called_with('uefi')
+        self.boot.assert_not_called()
+        folder = install.call_args.args[2]
+        install.assert_called_once_with(self.iso, folder / 'installed.img', folder, 'code', 'vars')
+        self.assertFalse(folder.exists())
+        self.assertEqual(self.snapshot(), desktop)
+        report = self.snapshot('m3-report-cli-from-desktop.json')
+        self.assertEqual((report['status'], report['revision']), ('PASS', 'abc123'))
+        for key in ('isos', 'references'):
+            self.assertEqual(report[key], desktop[key])
+        self.assertEqual([(s['name'], s['status'], s['artifacts']) for s in report['stages']],
+                         [('cli-from-desktop', 'PASS', [str(log)]), ('input-integrity', 'PASS', [])])
+        for stage in report['stages']:
+            self.assertGreaterEqual(stage['duration_s'], 0)
+
+    @patch.object(installer, 'cli_from_desktop')
+    def test_cli_from_desktop_failure(self, install):
+        log = self.build / 'partitions-installer-cli-from-desktop.log'
+
+        def fail(*args):
+            log.write_text('install failed')
+            raise RuntimeError('install failed')
+
+        install.side_effect = fail
+        with self.assertRaisesRegex(SystemExit, '^FAIL M3 cli-from-desktop: install failed'):
+            self.qualify('--cli-from-desktop')
+        report = self.snapshot('m3-report-cli-from-desktop.json')
+        self.assertEqual((report['status'], report['current_stage']), ('FAIL', 'cli-from-desktop'))
+        stage, = report['stages']
+        self.assertEqual((stage['status'], stage['artifacts']), ('FAIL', [str(log)]))
+
+    @patch.object(installer, 'cli_from_desktop')
+    def test_cli_from_desktop_missing_iso(self, install):
+        self.iso.unlink()
+        with self.assertRaisesRegex(SystemExit, '^BLOCKED M3 preflight: missing build artifact'):
+            self.qualify('--cli-from-desktop')
+        install.assert_not_called()
+        report = self.snapshot('m3-report-cli-from-desktop.json')
+        self.assertEqual((report['status'], report['stages']), ('BLOCKED', []))
+
+    @patch.object(installer, 'cli_from_desktop')
+    def test_cli_from_desktop_integrity(self, install):
+        path = self.files['initramfs']
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        install.side_effect = lambda *args: path.write_bytes(b'changed')
+        with self.assertRaisesRegex(SystemExit, '^FAIL M3 input-integrity: SHA-256 changed'):
+            self.qualify('--cli-from-desktop')
+        report = self.snapshot('m3-report-cli-from-desktop.json')
+        self.assertEqual((report['status'], report['current_stage']), ('FAIL', 'input-integrity'))
+        self.assertEqual(report['references']['desktop']['initramfs']['sha256'], digest)
+        self.assertNotIn('PASS M3', self.output.getvalue())
 
     def test_desktop_profiles(self):
         for option, stage, editor in [('--desktop', 'desktop-uefi', True), ('--desktop-boot', 'desktop-boot', False)]:

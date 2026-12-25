@@ -1564,12 +1564,12 @@ def m3_digest(path):
         raise OSError(f"cannot fingerprint {path}: {exc}") from exc
 
 
-def qualify_m3(iso, test_iso=None, *, editor=False):
+def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False):
     run_start = time.monotonic()
     build = iso.parent
     media = {"desktop": iso} if test_iso is None else {"cli": iso, "interruption": test_iso}
     paths = {profile: m3_inputs(medium) for profile, medium in media.items()}
-    report_path = build / "m3-report.json"
+    report_path = build / ("m3-report-cli-from-desktop.json" if cli_profile else "m3-report.json")
     try:
         build.mkdir(parents=True, exist_ok=True)
         check_m3_report(report_path, (path for files in paths.values() for path in files.values()))
@@ -1593,10 +1593,17 @@ def qualify_m3(iso, test_iso=None, *, editor=False):
                 report.record_digest(profile, kind, digest)
 
     if test_iso is None:
-        with report.stage("desktop-uefi" if editor else "desktop-boot"), tempfile.TemporaryDirectory(
+        stage = "desktop-uefi" if editor else "desktop-boot"
+        if cli_profile:
+            stage = "cli-from-desktop"
+        with report.stage(stage), tempfile.TemporaryDirectory(
                 prefix="installer-uefi-", dir=build) as tmp:
             folder = Path(tmp)
-            desktop_boot(iso, folder / "installed.img", folder, *firmware, editor=editor)
+            image = folder / "installed.img"
+            if cli_profile:
+                cli_from_desktop(iso, image, folder, *firmware)
+            else:
+                desktop_boot(iso, image, folder, *firmware, editor=editor)
     else:
         m3_cli_stages(iso, test_iso, firmware, report.stage)
     with report.stage("input-integrity"):
@@ -1691,13 +1698,13 @@ def main():
     scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
     scenario.add_argument("--power-loss", action="store_true", help="kill installed guest after sync and reboot its disk")
     args = parser.parse_args()
-    if args.m3 or args.desktop or args.desktop_boot:
+    if args.m3 or args.desktop or args.desktop_boot or args.cli_from_desktop:
         try:
             iso = args.iso.resolve()
             test_iso = args.m3.resolve() if args.m3 else None
         except (OSError, RuntimeError) as exc:
             raise SystemExit(f"BLOCKED M3 preflight: cannot resolve ISO identity: {exc}") from exc
-        return qualify_m3(iso, test_iso, editor=args.desktop)
+        return qualify_m3(iso, test_iso, editor=args.desktop, cli_profile=args.cli_from_desktop)
     iso = args.iso.resolve(strict=True)
     try:
         iso_only = args.failures or args.preflight or args.incomplete_inventory_install or args.duplicate_root_inspection
@@ -1729,8 +1736,6 @@ def main():
                     else:
                         boot_installed_desktop(iso.parent, installed, guid, *firmware, spare=neighbor)
             return
-        if args.cli_from_desktop:
-            return cli_from_desktop(iso, image, folder, *firmware)
         if args.preflight:
             return preflight(iso, image)
         if args.interruption:
