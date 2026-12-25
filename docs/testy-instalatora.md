@@ -228,8 +228,14 @@ Po wykryciu nadmiaru lub przekroczeniu limitu 30 s test kończy proces `debugfs`
 Po błędzie usuwa kopię roboczą i podaje ścieżkę dokumentu oraz przyczynę.
 Na tej samej kopii `debugfs` wykonuje `ls -p /home/szpont`. Test wymaga wpisów
 `.`, `..` i `desktop-check.txt` oraz braku usuniętego pliku. Odrzuca błędne
-wiersze i diagnostykę błędów nawet przy zerowym kodzie wyjścia `debugfs`.
-Test usuwa kopię partycji również po błędzie.
+wiersze, w tym ostatni wiersz bez LF, i diagnostykę błędów nawet przy zerowym
+kodzie wyjścia `debugfs`. Czyta listing do końca, składając wiersze z kolejnych
+porcji danych. Pamięta tylko bieżący wiersz i nazwy objęte kontrolą. Limit
+wiersza wynosi 1024 bajty bez LF, a całego `stdout` listingu — 16 MiB.
+Zarówno dla `ls -p`, jak i `cat` test równocześnie odczytuje `stderr` (do 4 KiB)
+i stosuje jeden limit 30 s na odczyt obu strumieni oraz zakończenie polecenia.
+Po przekroczeniu limitu kończy proces, odbiera jego status i podaje przyczynę
+ze ścieżką katalogu lub pliku. Test usuwa kopię partycji również po błędzie.
 
 Log instalacji to `build/partitions-installer-desktop.log`. Logi obu rozruchów,
 konfiguracje QEMU i zrzuty PPM pozostają w wypisanym katalogu `build/desktop-uefi-*`.

@@ -576,58 +576,101 @@ def check_desktop_marker(guest, document: DesktopFile):
             f"incorrect desktop marker: {path}, see {guest.log}")
 
 
+DEBUGFS_STDERR_LIMIT = 4096
+OFFLINE_LIST_LIMIT = 16 * 1024 * 1024
+OFFLINE_ROW_LIMIT = 1024
+
+
 def check_debugfs_errors(stderr, command):
     # debugfs can exit successfully even after a partial read.
-    errors = [line for line in stderr.splitlines() if not re.fullmatch(r"debugfs [0-9.]+ \(.*\)", line)]
-    require(not errors, f"debugfs {command}: {errors}")
+    for line in stderr.splitlines():
+        if not re.fullmatch(r"debugfs [0-9.]+ \(.*\)", line):
+            raise RuntimeError(f"debugfs {command}: {line!r}"[:512])
 
 
-def offline_contents(root, path, size, timeout=30):
-    args = ("debugfs", "-R", f"cat {path}", root)
+def stream_debugfs(root, operation, path, limit, consume, timeout=30):
+    args = ("debugfs", "-R", f"{operation} {path}", root)
+    name = operation.split()[0]
     deadline = time.monotonic() + timeout
-    data, errors = bytearray(), bytearray()
+    errors = bytearray()
+    total = 0
     with selectors.DefaultSelector() as pipes, subprocess.Popen(
             args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
         try:
-            pipes.register(child.stdout, selectors.EVENT_READ, (data, size + 1))
-            pipes.register(child.stderr, selectors.EVENT_READ, (errors, 4096))
+            pipes.register(child.stdout, selectors.EVENT_READ)
+            pipes.register(child.stderr, selectors.EVENT_READ)
             while pipes.get_map():
                 remaining = deadline - time.monotonic()
                 ready = pipes.select(remaining) if remaining > 0 else []
                 if not ready:
                     raise subprocess.TimeoutExpired(args, timeout)
                 for key, _ in ready:
-                    buffer, limit = key.data
-                    chunk = os.read(key.fd, limit - len(buffer))
+                    stdout = key.fileobj is child.stdout
+                    budget = limit - total if stdout else DEBUGFS_STDERR_LIMIT - len(errors)
+                    chunk = os.read(key.fd, min(8192, budget + 1))
                     if not chunk:
                         pipes.unregister(key.fd)
                         continue
-                    buffer.extend(chunk)
-                    require(len(data) <= size, f"debugfs cat exceeded {size} bytes")
-                    require(len(errors) < 4096, "debugfs cat: excessive diagnostics")
+                    if stdout:
+                        total += len(chunk)
+                        require(total <= limit, f"debugfs {name} exceeded {limit} bytes on stdout: {path}")
+                        consume(chunk)
+                    else:
+                        errors.extend(chunk)
+                        require(len(errors) <= DEBUGFS_STDERR_LIMIT,
+                                f"debugfs {name} {path}: excessive diagnostics on stderr (limit {DEBUGFS_STDERR_LIMIT} bytes)")
             status = child.wait(timeout=max(0, deadline - time.monotonic()))
             if status:
                 raise subprocess.CalledProcessError(status, args)
         finally:
             if child.returncode is None:
                 child.kill()  # Popen.__exit__ waits for the child.
-    check_debugfs_errors(errors.decode(errors="replace"), args[2])
+    check_debugfs_errors(errors.decode(errors="replace"), f"{name} {path}")
+
+
+def offline_contents(root, path, size, timeout=30):
+    data = bytearray()
+    stream_debugfs(root, "cat", path, size, data.extend, timeout)
     return bytes(data)
 
 
-def offline_names(root, directory: Path) -> set[str]:
-    result = run("debugfs", "-R", f"ls -p {directory}", root, stdout=subprocess.PIPE,
-                 stderr=subprocess.PIPE, text=True, timeout=30)
-    check_debugfs_errors(result.stderr, f"ls {directory}")
-    names = set()
-    for row in result.stdout.splitlines():
-        if not row:
-            continue
-        entry = re.fullmatch(r"/[0-9]+/[0-7]+/[0-9]+/[0-9]+/([^/]+)/[0-9]*/", row)
-        require(entry, f"debugfs ls {directory}: invalid entry {row!r}")
-        names.add(entry[1])
-    require({".", ".."} <= names, f"debugfs ls {directory}: incomplete listing")
-    return names
+def check_offline_directory(root, directory, entries, timeout=30):
+    missing = {b".", b".."}
+    deleted = set()
+    for entry in entries:
+        names = deleted if isinstance(entry, AbsentEntry) else missing
+        names.add(os.fsencode(Path(entry.path).name))
+    label = f"debugfs ls {directory}"
+    row = bytearray()
+
+    def consume(chunk):
+        start = 0
+        while start < len(chunk):
+            end = chunk.find(b"\n", start)
+            stop = len(chunk) if end < 0 else end
+            require(len(row) + stop - start <= OFFLINE_ROW_LIMIT,
+                    f"{label}: row exceeded {OFFLINE_ROW_LIMIT} bytes")
+            row.extend(chunk[start:stop])
+            if end < 0:
+                return
+            start = end + 1
+            if not row:
+                continue
+            match = re.fullmatch(rb"/[0-9]+/[0-7]+/[0-9]+/[0-9]+/([^/]+)/[0-9]*/", row)
+            require(match, f"{label}: invalid entry")
+            name = match[1]
+            if name in deleted:
+                raise RuntimeError(f"deleted entry reappeared: {directory / os.fsdecode(name)}")
+            missing.discard(name)
+            row.clear()
+
+    try:
+        stream_debugfs(root, "ls -p", directory, OFFLINE_LIST_LIMIT, consume, timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{label}: timed out after {timeout}s") from exc
+    require(not row, f"{label}: incomplete listing: unterminated row")
+    if missing:
+        raise RuntimeError(f"{label}: incomplete listing: missing {os.fsdecode(min(missing))}")
 
 
 def check_offline_file(root, document: DesktopFile):
@@ -646,16 +689,11 @@ def check_offline_file(root, document: DesktopFile):
 
 
 def check_offline_entries(root, state: DesktopState):
-    listings = {}
+    directories = {}
     for entry in (*state.files, *state.absent):
-        path = Path(entry.path)
-        if path.parent not in listings:
-            listings[path.parent] = offline_names(root, path.parent)
-        present = path.name in listings[path.parent]
-        if isinstance(entry, AbsentEntry):
-            require(not present, f"deleted entry reappeared: {path}")
-        else:
-            require(present, f"debugfs ls {path.parent}: incomplete listing: missing {path.name}")
+        directories.setdefault(Path(entry.path).parent, []).append(entry)
+    for directory, entries in directories.items():
+        check_offline_directory(root, directory, entries)
 
 
 def check_offline_desktop(image, state: DesktopState):

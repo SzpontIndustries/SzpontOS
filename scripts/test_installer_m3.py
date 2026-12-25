@@ -313,6 +313,58 @@ class InstalledCLI(unittest.TestCase):
             self.exercise()
 
 
+class OfflineDirectory(unittest.TestCase):
+    home = Path('/home/szpont')
+    listing = b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/document/3/\n'
+
+    def read_directory(self, code, timeout=3):
+        popen = subprocess.Popen
+
+        def launch(args, **kwargs):
+            self.assertEqual(args, ('debugfs', '-R', 'ls -p /home/szpont', 'root.img'))
+            self.child = popen([sys.executable, '-c', 'import os, time\n' + code], **kwargs)
+            return self.child
+
+        entries = (installer.DesktopFile('/home/szpont/document', 'ok\n'), installer.AbsentEntry('/home/szpont/old'))
+        with patch.object(subprocess, 'Popen', side_effect=launch):
+            installer.check_offline_directory('root.img', self.home, entries, timeout)
+
+    def test_many_extra_entries(self):
+        self.read_directory(f'os.write(2, b"debugfs 1.47.2 (1-Jan-2025)\\n")\n'
+                            f'os.write(1, {self.listing!r})\n'
+                            'for i in range(50000): print(f"/{i+50}/100644/0/0/extra-{i}/1/")')
+        self.assertEqual(self.child.returncode, 0)
+
+    def test_partial_listing_error_at_status_zero(self):
+        with self.assertRaisesRegex(RuntimeError, 'debugfs ls /home/szpont: .*Input/output error') as error:
+            self.read_directory(f'os.write(1, {self.listing!r})\n'
+                                'os.write(2, b"ls: Input/output error " + b"x" * 3000)')
+        self.assertLessEqual(len(str(error.exception)), 512)
+        self.assertEqual(self.child.returncode, 0)
+
+    def interrupted(self, code, reason, timeout=3):
+        with self.assertRaisesRegex(RuntimeError, reason) as error:
+            self.read_directory(code + '\ntime.sleep(10)', timeout)
+        self.assertIn(str(self.home), str(error.exception))
+        self.assertLess(len(str(error.exception)), 512)
+        self.assertLess(self.child.returncode, 0)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(self.child.pid, os.WNOHANG)
+
+    def test_long_row(self):
+        self.interrupted(f'os.write(1, b"x" * {installer.OFFLINE_ROW_LIMIT + 1})', 'row exceeded')
+
+    def test_stdout_limit(self):
+        with patch.object(installer, 'OFFLINE_LIST_LIMIT', 16384):
+            self.interrupted(f'os.write(1, {self.listing!r} + b"\\n" * 16384)', 'exceeded 16384 bytes on stdout')
+
+    def test_stderr_limit(self):
+        self.interrupted(f'os.write(2, b"x" * {installer.DEBUGFS_STDERR_LIMIT + 1})', 'excessive diagnostics')
+
+    def test_timeout(self):
+        self.interrupted('os.close(1)\nos.close(2)', 'timed out', timeout=0.2)
+
+
 class InstalledDesktop(unittest.TestCase):
     deleted = '/home/szpont/desktop-abc-delete.txt'
     replaced = 'desktop-abc\nreplace-abc\n'
@@ -365,9 +417,19 @@ class InstalledDesktop(unittest.TestCase):
         self.stat = self.enterContext(patch.object(installer, 'inode', return_value=(42, 'regular', 0o600, 1000, 1000, text)))
         self.reader = installer.offline_contents
         self.data = self.enterContext(patch.object(installer, 'offline_contents', return_value=self.final.encode()))
-        self.listing = self.enterContext(patch.object(installer, 'run', return_value=subprocess.CompletedProcess(
-            [], 0, '/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/desktop-check.txt/35/\n\n',
-            'debugfs 1.47.2 (1-Jan-2025)\n')))
+        self.home = b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/desktop-check.txt/35/\n\n'
+        self.listing = Mock()
+        stream = installer.stream_debugfs
+
+        def read_stream(root, operation, path, limit, consume, timeout):
+            if operation == 'cat':
+                return stream(root, operation, path, limit, consume, timeout)
+            self.listing(root, operation, path, limit, timeout)
+            rows = self.home if path == Path('/home/szpont') else b'/2/040755/0/0/.//\n/1/040755/0/0/..//\n'
+            for byte in rows:
+                consume(bytes([byte]))
+
+        self.enterContext(patch.object(installer, 'stream_debugfs', read_stream))
         self.offline = Mock()
         for name in ('parts', 'extract', 'ext2', 'fsck', 'stat', 'data', 'listing'):
             self.offline.attach_mock(getattr(self, name), name)
@@ -468,8 +530,7 @@ class InstalledDesktop(unittest.TestCase):
                 if self.data.called:
                     expected.append(call.data(root, path, len(self.final.encode())))
                 if self.listing.called:
-                    expected.append(call.listing('debugfs', '-R', 'ls -p /home/szpont', root,
-                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30))
+                    expected.append(call.listing(root, 'ls -p', Path('/home/szpont'), installer.OFFLINE_LIST_LIMIT, 30))
         self.assertEqual(self.offline.mock_calls, expected)
         self.assertFalse(root.parent.exists())
         self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes)
@@ -509,7 +570,7 @@ class InstalledDesktop(unittest.TestCase):
         self.reboot.launch.assert_not_called()
 
     def test_offline_control_reappeared(self):
-        self.listing.return_value.stdout += '/43/100644/0/0/desktop-abc-delete.txt/12/\n'
+        self.home += b'/43/100644/0/0/desktop-abc-delete.txt/12/\n'
         self.offline_failure('deleted entry reappeared')
 
     def test_shared_state_multiple_controls(self):
@@ -534,12 +595,10 @@ class InstalledDesktop(unittest.TestCase):
         self.parts.return_value = [{}, dict(start=1, end=3)]
         self.stat.side_effect = [self.stat.return_value, (43, 'regular', 0o640, 12, 34, 'User: 12 Group: 34 Size: 3\n')]
         self.data.side_effect = [self.final.encode(), control.text.encode()]
-        home = self.listing.return_value
-        home.stdout += '/43/100640/12/34/extra/3/\n'
-        self.listing.side_effect = [home, subprocess.CompletedProcess([], 0, '/2/040755/0/0/.//\n/1/040755/0/0/..//\n', '')]
+        self.home += b'/43/100640/12/34/extra/3/\n'
         installer.check_offline_desktop(self.image, state)
         self.assertEqual(self.data.call_args_list, [call(ANY, document.path, 35), call(ANY, control.path, 3)])
-        self.assertEqual([args.args[2] for args in self.listing.call_args_list], ['ls -p /home/szpont', 'ls -p /tmp'])
+        self.assertEqual([args.args[2] for args in self.listing.call_args_list], [Path('/home/szpont'), Path('/tmp')])
 
     def test_offline_missing_control_in_listing(self):
         state = installer.DesktopState(installer.DesktopFile('/home/szpont/desktop-check.txt', self.final),
@@ -549,12 +608,16 @@ class InstalledDesktop(unittest.TestCase):
         self.listing.assert_called_once()
 
     def test_offline_empty_listing(self):
-        self.listing.return_value.stdout = ''
+        self.home = b''
         self.offline_failure('debugfs ls /home/szpont: incomplete listing')
 
-    def test_offline_partial_listing_error(self):
-        self.listing.return_value.stderr += 'ls: Input/output error while reading directory\n'
-        self.offline_failure('debugfs ls /home/szpont: .*Input/output error')
+    def test_offline_partial_listing(self):
+        self.home += b'/43/100644/0/0/other/12/'
+        self.offline_failure('debugfs ls /home/szpont: incomplete listing: unterminated row')
+
+    def test_offline_invalid_row(self):
+        self.home += b'bad entry\n'
+        self.offline_failure('debugfs ls /home/szpont: invalid entry')
 
     def test_offline_dirty_superblock(self):
         self.root_bytes[1024 + 58] = 0
