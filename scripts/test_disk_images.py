@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import disk_test
 import make_ext2_disk as generator
@@ -314,7 +314,10 @@ class BootIntegrityTests(unittest.TestCase):
 
 
 class FaultIntegrityTests(unittest.TestCase):
-    scenarios = (test_uefi.flush_failure, test_uefi.shutdown_failure)
+    scenarios = (test_uefi.flush_failure, test_uefi.shutdown_failure, test_uefi.home_shutdown_failure)
+    cancellation = "[INIT] Could not cleanly unmount filesystem; shutdown cancelled: Input/output error"
+    root_rw = "/dev/sda2 on / type ext2 (rw)"
+    home_rw = "/dev/sda3 on /home type ext2 (rw)"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -328,8 +331,10 @@ class FaultIntegrityTests(unittest.TestCase):
                       {"number": 2, "start": 40, "end": 49, "partuuid": "guid"},
                       {"number": 3, "start": 52, "end": 59}]
 
-    def exercise(self, scenario, sector=None, stage=None, failure=None):
-        shutdown = scenario is test_uefi.shutdown_failure
+    def exercise(self, scenario, sector=None, stage=None, failure=None, *, cancellation=None,
+                 mounts=None, contents="flush-retry", persisted=b"flush-retry\n"):
+        shutdown = scenario is not test_uefi.flush_failure
+        home = scenario is test_uefi.home_shutdown_failure
 
         @contextmanager
         def session(build, image, variables, code, cpus, phase, **options):
@@ -338,8 +343,13 @@ class FaultIntegrityTests(unittest.TestCase):
             if shutdown:
                 guest.boot = "[BOOT] Starting /bin/init"
                 guest.until.return_value = "Root flush failed; shutdown cancelled"
-                guest.command.return_value = "/dev/sda2 on / type ext2 (rw)\nflush-retry"
+                guest.command.return_value = self.root_rw + "\nflush-retry"
                 guest.poweroff.return_value = "Remounted '/' read-only\nPower down machine"
+                if home:
+                    both = self.root_rw + "\n" + self.home_rw
+                    guest.until.return_value = self.cancellation if cancellation is None else cancellation
+                    guest.command.side_effect = [both, "", both if mounts is None else mounts, contents]
+                    guest.poweroff.return_value = "VFS: Unmounted '/home'\n" + guest.poweroff.return_value
             else:
                 guest.boot = ("[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=guid "
                               "(Input/output error); using rescue\n" + disk_test.RESCUE_HELP)
@@ -353,6 +363,15 @@ class FaultIntegrityTests(unittest.TestCase):
                 if shutdown:
                     guest.flush_errors.assert_called_with(False, 60 * 512)
                     guest.poweroff.assert_called_once()
+                if home:
+                    guest.assert_has_calls([
+                        call.command("mount"), call.flush_errors(True),
+                        call.command("echo flush-retry > /home/szpont/flush-retry.txt"),
+                        call.proc.stdin.write(b"poweroff\n"), call.proc.stdin.flush(),
+                        call.until(ANY, timeout=30), call.command("mount"),
+                        call.command("cat /home/szpont/flush-retry.txt"),
+                        call.flush_errors(False, 60 * 512), call.poweroff(),
+                    ])
             finally:
                 with image.open("r+b") as disk:
                     disk.seek(40 * 512)
@@ -368,9 +387,28 @@ class FaultIntegrityTests(unittest.TestCase):
                 if stage == "close":
                     raise failure
 
-        with patch.multiple(test_uefi, UefiGuest=session, extract=Mock(), check_ext2=Mock(),
-                            run=Mock(return_value=Mock(stdout=b"flush-retry\n"))):
+        extract, check, run = Mock(), Mock(), Mock(return_value=Mock(stdout=persisted))
+        with patch.multiple(test_uefi, UefiGuest=session, extract=extract, check_ext2=check, run=run):
             scenario(self.folder, self.image, self.folder, self.parts, None, self.template)
+        if home:
+            self.assertEqual([args.args[1] for args in extract.call_args_list], self.parts[1:])
+            root_image, home_image = [args.args[2] for args in extract.call_args_list]
+            self.assertNotEqual(root_image, home_image)
+            self.assertEqual(check.call_args_list, [call(root_image), call(home_image)])
+            run.assert_called_once_with("debugfs", "-R", "cat /szpont/flush-retry.txt", home_image,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def test_home_shutdown_rejects_wrong_failure_mounts_and_data_loss(self):
+        for options, error in [
+            ({"cancellation": "Root flush failed; shutdown cancelled"}, "missing PID 1"),
+            ({"cancellation": self.cancellation + "\nPower down machine"}, "hardware shutdown"),
+            ({"mounts": self.home_rw}, "root not rw"),
+            ({"mounts": self.root_rw + "\n/dev/sda3 on /home type ext2 (ro)"}, "/home not rw"),
+            ({"contents": "cat /home/szpont/flush-retry.txt"}, "lost bytes"),
+            ({"persisted": b"flush-retry"}, "did not preserve"),
+        ]:
+            with self.subTest(options=options), self.assertRaisesRegex(RuntimeError, error):
+                self.exercise(test_uefi.home_shutdown_failure, **options)
 
     def test_allowed_writes_and_zero_release(self):
         for scenario in self.scenarios:
@@ -392,8 +430,9 @@ class FaultIntegrityTests(unittest.TestCase):
         with self.image.open("r+b") as disk:
             disk.seek(60 * 512)
             disk.write(b"!")
-        with self.assertRaisesRegex(RuntimeError, "fault-release sector contains data"):
-            self.exercise(test_uefi.shutdown_failure)
+        for scenario in (test_uefi.shutdown_failure, test_uefi.home_shutdown_failure):
+            with self.assertRaisesRegex(RuntimeError, "fault-release sector contains data"):
+                self.exercise(scenario)
 
     def test_guest_failure_preserves_cause_and_teardown_diagnostics(self):
         for scenario in self.scenarios:

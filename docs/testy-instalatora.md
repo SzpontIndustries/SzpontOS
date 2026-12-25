@@ -606,6 +606,16 @@ musi być zerowy przed startem i nadal podlega porównaniu po zamknięciu gości
 Jeśli start, praca lub zamknięcie gościa kończy się wyjątkiem, host również
 sprawdza obraz i dołącza wykryte różnice do pierwotnego błędu.
 
+Test `poweroff` działa na dwóch niezależnych kopiach. Na pierwszej odmontowuje
+`/home` przed włączeniem błędów flush, aby sprawdzić błąd przy przełączaniu root
+na `ro`. Na drugiej pozostawia `/home` zamontowane i zapisuje plik na `/dev/sda3`.
+PID 1 musi zgłosić `Input/output error` przy odmontowaniu i anulować wyłączenie
+bez `Power down machine`. Po powrocie powłoki `/dev/sda2` na `/` i `/dev/sda3`
+na `/home` muszą nadal działać w trybie `rw`, a plik zachować treść. Po wyłączeniu
+awarii ponowny `poweroff` musi odmontować `/home` i przełączyć root na `ro`.
+Host sprawdza znacznik czystego Ext2 i `e2fsck -fn` na obu partycjach oraz
+porównuje bajty pliku odczytane przez `debugfs` z właściwej partycji.
+
 Po komunikacie `SzpontOS UEFI rescue:` przyczyny przejścia do powłoki ratunkowej
 szukaj we wcześniejszym komunikacie `[BOOT]` procesu PID 1. W rescue sprawdź
 parametry rozruchu (`cat /proc/cmdline`), urządzenia (`ls /dev`) i bieżące

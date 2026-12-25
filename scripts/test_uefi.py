@@ -235,9 +235,20 @@ def flush_failure(build, image, folder, parts, code, template):
 
 
 def shutdown_failure(build, image, folder, parts, code, template):
-    candidate = folder / "shutdown-error.img"
+    shutdown_retry(build, image, folder, parts, code, template, home=False)
+
+
+def home_shutdown_failure(build, image, folder, parts, code, template):
+    shutdown_retry(build, image, folder, parts, code, template, home=True)
+
+
+def shutdown_retry(build, image, folder, parts, code, template, *, home):
+    phase = "home-shutdown" if home else "shutdown"
+    path = "/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt"
+    guest_path = "/home" + path if home else path
+    candidate = folder / f"{phase}-error.img"
     sparse_copy(image, candidate)
-    variables = folder / "vars-shutdown.fd"
+    variables = folder / f"vars-{phase}.fd"
     shutil.copyfile(template, variables)
     gap = (parts[-1]["end"] + 1) * 512
     require(gap + 512 <= candidate.stat().st_size - 33 * 512, "missing unused GPT alignment gap")
@@ -250,31 +261,45 @@ def shutdown_failure(build, image, folder, parts, code, template):
     with tempfile.TemporaryDirectory(prefix="szuefi-") as tmp:
         with fault_session(build, candidate, variables, code, writable, qmp=Path(tmp) / "qmp") as guest:
             require("[BOOT] Starting /bin/init" in guest.boot, "disk init did not start")
-            guest.command("umount /home")
+            home_mount = "/dev/sda3 on /home type ext2 (rw)"
+            if home:
+                require(home_mount in guest.command("mount"), "missing separate rw /home before shutdown")
+            else:
+                guest.command("umount /home")
             guest.flush_errors(True)
-            guest.command("echo flush-retry > /etc/flush-retry.txt")
+            guest.command(f"echo flush-retry > {guest_path}")
             guest.proc.stdin.write(b"poweroff\n")
             guest.proc.stdin.flush()
             output = guest.until(r"Type 'help'[\s\S]*?[#$] ", timeout=30)
-            require("Root flush failed; shutdown cancelled" in output, "shutdown ignored the root flush error")
+            if home:
+                require("[INIT] Could not cleanly unmount filesystem; shutdown cancelled: Input/output error" in output,
+                        "missing PID 1 cancellation after /home unmount EIO")
+            else:
+                require("Root flush failed; shutdown cancelled" in output, "shutdown ignored the root flush error")
             require("Power down machine" not in output, "hardware shutdown continued after flush error")
-            require("/dev/sda2 on / type ext2 (rw)" in guest.command("mount"), "failed remount became readonly")
+            mounts = guest.command("mount")
+            require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after cancellation")
+            if home:
+                require(home_mount in mounts, "/home not rw after cancellation")
             with candidate.open("rb") as disk:
                 disk.seek(parts[1]["start"] * 512 + 1024 + 58)
                 require(disk.read(2) == b"\0\0", "failed flush marked root clean")
-            require("flush-retry" in guest.command("cat /etc/flush-retry.txt"), "lost bytes after failed flush")
+            require("flush-retry" in guest.command(f"cat {guest_path}").splitlines(), "lost bytes after failed flush")
             guest.flush_errors(False, gap)
             output = guest.poweroff()
+            if home:
+                require("VFS: Unmounted '/home'" in output, "retry did not unmount /home")
             require("Power down machine" in output and "Remounted '/' read-only" in output, "retry did not freeze root")
     for part in parts[1:]:
-        extracted = folder / f"after-shutdown-retry-{part['number']}.img"
+        extracted = folder / f"after-{phase}-retry-{part['number']}.img"
         extract(candidate, part, extracted)
         check_ext2(extracted)
-        if part["number"] == 2:
-            data = run("debugfs", "-R", "cat /etc/flush-retry.txt", extracted,
+        if part["number"] == (3 if home else 2):
+            data = run("debugfs", "-R", f"cat {path}", extracted,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
             require(data == b"flush-retry\n", "shutdown retry did not preserve file bytes")
-    print("PASS root flush failure cancels shutdown; retry flushes and powers off cleanly", flush=True)
+    target = "/home unmount" if home else "root flush"
+    print(f"PASS {target} failure cancels shutdown; retry flushes and powers off cleanly", flush=True)
 
 
 def rejection_checks(root, kernel, limine, folder):
@@ -351,6 +376,7 @@ def main():
         boot_mutation_checks(build, image, folder, parts, code, template)
         flush_failure(build, image, folder, parts, code, template)
         shutdown_failure(build, image, folder, parts, code, template)
+        home_shutdown_failure(build, image, folder, parts, code, template)
 
 
 if __name__ == "__main__":
