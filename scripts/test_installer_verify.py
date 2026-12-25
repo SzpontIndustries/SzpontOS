@@ -11,7 +11,7 @@ import zlib
 
 from disk_test import check_ext2, inode, run
 from uefi_tools import require_tools
-from installer_manifest import ManifestRecord, check_full_iso_manifests, read_manifest
+from installer_manifest import MANIFEST_RECORD, ManifestRecord, check_full_iso_manifests, read_manifest
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
                                   check_all_output, check_desktop_only, check_metadata_snapshot, esp_fault_offsets,
@@ -313,6 +313,32 @@ class AllVerificationTest(unittest.TestCase):
         iso, _ = self.live_iso({MAIN: encode_manifest(entries)})
         with tarfile.open(iso.parent / "initramfs.tar") as live:
             self.assertEqual(read_manifest(live, MAIN), entries)
+
+    def test_manifest_string_fields_require_canonical_nul_padding(self):
+        valid = ManifestRecord(1, 2, 0o644, 0, 0, b"f", b"bin/tool", b"")
+        cases = (
+            ("embedded NUL", b"bin\0tool".ljust(256, b"\0"), b"".ljust(104, b"\0"), "path"),
+            ("nonzero padding", b"bin/tool\0X".ljust(256, b"\0"), b"".ljust(104, b"\0"), "path"),
+            ("missing path terminator", b"p" * 256, b"".ljust(104, b"\0"), "path"),
+            ("missing link terminator", b"bin/tool\0".ljust(256, b"\0"), b"l" * 104, "link"),
+            ("link nonzero padding", b"bin/tool\0".ljust(256, b"\0"), b"link\0X".ljust(104, b"\0"), "link"),
+        )
+        for target_name in (MAIN, CLI):
+            other_name = CLI if target_name == MAIN else MAIN
+            for reason, path, link, field in cases:
+                raw_record = MANIFEST_RECORD.pack(1, 2, 0o644, 0, 0, b"f", path, link)
+                malformed = struct.pack("<8sII", b"SZDEP001", 1, zlib.crc32(raw_record)) + raw_record
+                iso, _ = self.live_iso({target_name: malformed, other_name: encode_manifest([valid])})
+                with self.subTest(manifest=target_name, reason=reason), \
+                        tarfile.open(iso.parent / "initramfs.tar") as live, \
+                        self.assertRaisesRegex(RuntimeError, rf"{target_name}: record 1 {field}"):
+                    check_full_iso_manifests(live)
+
+        iso, _ = self.live_iso({MAIN: encode_manifest([valid]), CLI: encode_manifest([valid])})
+        with tarfile.open(iso.parent / "initramfs.tar") as live:
+            desktop, cli = check_full_iso_manifests(live)
+        self.assertEqual(desktop[b"bin/tool"], valid)
+        self.assertEqual(cli[b"bin/tool"], valid)
 
     def test_full_iso_manifest_contract(self):
         tool = ManifestRecord(123, 42, 0o755, 0, 0, b"f", b"bin/tool", b"")

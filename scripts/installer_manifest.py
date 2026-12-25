@@ -46,8 +46,21 @@ def read_manifest(live: tarfile.TarFile, name: str) -> list[ManifestRecord]:
         raise RuntimeError(f"{name}: cannot read manifest: {exc}") from exc
     require(len(records) == size, f"{name}: truncated records")
     require(zlib.crc32(records) == crc, f"{name}: CRC32 mismatch")
-    return [ManifestRecord(length, checksum, mode, uid, gid, kind, path.rstrip(b"\0"), link.rstrip(b"\0"))
-            for length, checksum, mode, uid, gid, kind, path, link in MANIFEST_RECORD.iter_unpack(records)]
+
+    def string_field(raw: bytes, field: str, record: int) -> bytes:
+        terminator = raw.find(b"\0")
+        require(terminator >= 0, f"{name}: record {record} {field} is not NUL-terminated")
+        require(not any(raw[terminator + 1:]),
+                f"{name}: record {record} {field} has nonzero padding after NUL")
+        return raw[:terminator]
+
+    result = []
+    for index, (length, checksum, mode, uid, gid, kind, path, link) in enumerate(
+            MANIFEST_RECORD.iter_unpack(records), 1):
+        result.append(ManifestRecord(length, checksum, mode, uid, gid, kind,
+                                     string_field(path, "path", index),
+                                     string_field(link, "link", index)))
+    return result
 
 
 def check_full_iso_manifests(live: tarfile.TarFile) -> tuple[dict[bytes, ManifestRecord], dict[bytes, ManifestRecord]]:
