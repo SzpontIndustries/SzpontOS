@@ -3,6 +3,8 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 
+#include <locale.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +12,7 @@
 #include <unistd.h>
 
 int main(int argc, char *argv[]) {
+    setlocale(LC_ALL, "");
     bool utc = false;
     bool rfc2822 = false;
     bool iso8601 = false;
@@ -43,51 +46,27 @@ int main(int argc, char *argv[]) {
 
     struct tm tm_buf;
     if (!(utc ? gmtime_r(&ts.tv_sec, &tm_buf) : localtime_r(&ts.tv_sec, &tm_buf))) return 1;
-    struct tm wall = tm_buf;
-    long offset = (timegm(&wall) - ts.tv_sec) / 60;
-    char zone[16], iso_zone[16];
-    long minutes = offset < 0 ? -offset : offset;
-    snprintf(zone, sizeof(zone), "%c%02ld%02ld", offset < 0 ? '-' : '+', minutes / 60, minutes % 60);
-    snprintf(iso_zone, sizeof(iso_zone), "%.3s:%s", zone, zone + 3);
-
-    if (format) {
-        if (strcmp(format, "%s") == 0) {
-            printf("%ld\n", (long)ts.tv_sec);
-            return 0;
+    if (!format) {
+        if (rfc2822) {
+            setlocale(LC_TIME, "C"); /* RFC 2822 requires English abbreviations. */
+            format = "%a, %d %b %Y %T %z";
+        } else if (iso8601) {
+            format = tm_buf.tm_gmtoff ? "%FT%T%:z" : "%FT%TZ";
+        } else {
+            format = "%c %Z";
         }
-        if (!strcmp(format, "%z")) { puts(zone); return 0; }
-        char out[256];
-        strftime(out, sizeof(out), format, &tm_buf);
-        printf("%s\n", out);
-        return 0;
     }
-
-    if (rfc2822) {
-        static const char *WDAYS[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-        static const char *MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-        printf("%s, %02d %s %04d %02d:%02d:%02d %s\n",
-               WDAYS[tm_buf.tm_wday % 7], tm_buf.tm_mday, MONTHS[tm_buf.tm_mon % 12],
-               1900 + tm_buf.tm_year, tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, zone);
-        return 0;
+    if (!*format) return puts("") < 0;
+    for (size_t size = 256; size <= 1024 * 1024; size *= 2) {
+        char *out = malloc(size);
+        if (!out) break;
+        if (strftime(out, size, format, &tm_buf)) {
+            int failed = puts(out) < 0;
+            free(out);
+            return failed;
+        }
+        free(out);
     }
-
-    if (iso8601) {
-        printf("%04d-%02d-%02dT%02d:%02d:%02d%s\n",
-               1900 + tm_buf.tm_year, tm_buf.tm_mon + 1, tm_buf.tm_mday,
-               tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, offset ? iso_zone : "Z");
-        return 0;
-    }
-
-    char *str = asctime(&tm_buf);
-    if (str) {
-        char buf[64];
-        static const char *WDAYS[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-        static const char *MONTHS[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-        snprintf(buf, sizeof(buf), "%s %s %2d %02d:%02d:%02d %s %04d\n",
-                 WDAYS[tm_buf.tm_wday % 7], MONTHS[tm_buf.tm_mon % 12], tm_buf.tm_mday,
-                 tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, offset ? zone : "UTC", 1900 + tm_buf.tm_year);
-        printf("%s", buf);
-    }
-
-    return 0;
+    fprintf(stderr, "date: cannot format date\n");
+    return 1;
 }

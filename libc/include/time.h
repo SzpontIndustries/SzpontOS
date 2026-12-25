@@ -41,6 +41,8 @@ struct tm {
     int tm_wday;  /* Day of the week (0-6, Sunday = 0) */
     int tm_yday;  /* Day in the year (0-365) */
     int tm_isdst; /* Daylight saving time flag */
+    long tm_gmtoff; /* Seconds east of UTC */
+    const char *tm_zone;
 };
 
 struct timespec {

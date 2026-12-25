@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <langinfo.h>
 #include <pthread.h>
 #include <stdlib.h>
 
@@ -155,6 +156,8 @@ struct tm *gmtime_r(const time_t *timep, struct tm *result) {
     result->tm_mon = month;
     result->tm_mday = days + 1;
     result->tm_isdst = 0;
+    result->tm_gmtoff = 0;
+    result->tm_zone = "UTC";
 
     return result;
 }
@@ -163,9 +166,10 @@ struct tm *gmtime(const time_t *timep) {
     return gmtime_r(timep, &g_tm);
 }
 
-typedef struct { int offset, dst; } zone_type_t;
+typedef struct { int offset, dst; const char *name; } zone_type_t;
 typedef struct {
     const unsigned char *times, *indices, *types;
+    const char *names;
     unsigned count, width;
     int eu_rules;
 } zone_t;
@@ -202,6 +206,8 @@ static zone_t parse_zone(const unsigned char *p, size_t size) {
         zone_t z = {.times = p + 44, .count = count, .width = width};
         z.indices = z.times + width * count;
         z.types = z.indices + count;
+        z.names = (const char *)(z.types + 6 * types);
+        if (z.names[chars - 1]) return invalid;
         for (unsigned i = 0; i < count; ++i)
             if (z.indices[i] >= types || (i && transition(&z, i) <= transition(&z, i - 1))) return invalid;
         for (unsigned i = 0; i < types; ++i) {
@@ -269,10 +275,25 @@ static zone_type_t zone_at(time_t t) {
         /* Last Sundays of March and October at 01:00 UTC. */
         long start = march - (march + 4) % 7, end = october - (october + 4) % 7;
         int dst = t >= start * 86400 + 3600 && t < end * 86400 + 3600;
-        return (zone_type_t){3600 + 3600 * dst, dst};
+        return (zone_type_t){3600 + 3600 * dst, dst, dst ? "CEST" : "CET"};
     }
     const unsigned char *type = zone.types + 6 * (lo ? zone.indices[lo - 1] : 0);
-    return (zone_type_t){(int32_t)be32(type), type[4]};
+    return (zone_type_t){(int32_t)be32(type), type[4], zone.names + type[5]};
+}
+
+/* Called under zone_lock. Copies of struct tm may outlive a TZif reload. */
+static const char *zone_name(const char *name) {
+    struct entry { struct entry *next; char text[]; };
+    static struct entry *names;
+    if (!name) return "UTC";
+    for (struct entry *p = names; p; p = p->next)
+        if (!strcmp(p->text, name)) return p->text;
+    struct entry *p = malloc(sizeof(*p) + strlen(name) + 1);
+    if (!p) return NULL;
+    strcpy(p->text, name);
+    p->next = names;
+    names = p;
+    return p->text;
 }
 
 static struct tm *to_local(time_t t, struct tm *result) {
@@ -280,6 +301,9 @@ static struct tm *to_local(time_t t, struct tm *result) {
     if (__builtin_add_overflow(t, type.offset, &t)) { errno = EOVERFLOW; return NULL; }
     if (!gmtime_r(&t, result)) return NULL;
     result->tm_isdst = type.dst;
+    result->tm_gmtoff = type.offset;
+    result->tm_zone = zone_name(type.name);
+    if (!result->tm_zone) { errno = ENOMEM; return NULL; }
     return result;
 }
 
@@ -355,11 +379,132 @@ time_t mktime(struct tm *tm) {
     return t;
 }
 
+/* The Thursday of an ISO week determines its week-based year. */
+static int iso_week(const struct tm *tm, long *year) {
+    long thursday = (long)tm->tm_yday + 3 - (tm->tm_wday + 6) % 7;
+    if (thursday < 0) {
+        --*year;
+        thursday += 365 + leap_year(*year);
+    } else if (thursday >= 365 + leap_year(*year)) {
+        thursday -= 365 + leap_year(*year);
+        ++*year;
+    }
+    return thursday / 7 + 1;
+}
+
+struct time_output { char *next; size_t left; };
+
+static int format_time(struct time_output *out, const char *fmt, const struct tm *tm) {
+    while (*fmt) {
+        if (*fmt != '%') {
+            if (!out->left) return 0;
+            *out->next++ = *fmt++;
+            --out->left;
+            continue;
+        }
+        const char *start = fmt++;
+        char modifier = 0;
+        if (*fmt == 'E' || *fmt == 'O' || (*fmt == ':' && fmt[1] == 'z')) modifier = *fmt++;
+        char code = *fmt;
+        if (code) ++fmt;
+        char buf[48];
+        const char *text = NULL, *sub = NULL;
+        long year = (long)tm->tm_year + 1900, number = 0;
+        int width = 2;
+        switch (code) {
+        case '%': text = "%"; break;
+        case 'n': text = "\n"; break;
+        case 't': text = "\t"; break;
+        case 'a': case 'A':
+            if ((unsigned)tm->tm_wday > 6) return 0;
+            text = nl_langinfo((code == 'a' ? ABDAY_1 : DAY_1) + tm->tm_wday);
+            break;
+        case 'b': case 'h': case 'B':
+            if ((unsigned)tm->tm_mon > 11) return 0;
+            text = nl_langinfo((code != 'B' ? ABMON_1 : modifier == 'O' ? ALTMON_1 : MON_1) + tm->tm_mon);
+            break;
+        case 'c': sub = nl_langinfo(D_T_FMT); break;
+        case 'x': sub = nl_langinfo(D_FMT); break;
+        case 'X': sub = nl_langinfo(T_FMT); break;
+        case 'r': sub = nl_langinfo(T_FMT_AMPM); break;
+        case 'D': sub = "%m/%d/%y"; break;
+        case 'F': sub = "%Y-%m-%d"; break;
+        case 'R': sub = "%H:%M"; break;
+        case 'T': sub = "%H:%M:%S"; break;
+        case 'p': text = nl_langinfo(tm->tm_hour < 12 ? AM_STR : PM_STR); break;
+        case 'C': number = floor_div(year, 100); break;
+        case 'Y': number = year; width = 4; break;
+        case 'y': number = (year % 100 + 100) % 100; break;
+        case 'm': number = (long)tm->tm_mon + 1; break;
+        case 'd': case 'e': number = tm->tm_mday; break;
+        case 'H': case 'k': number = tm->tm_hour; break;
+        case 'I': case 'l': number = tm->tm_hour % 12 ? tm->tm_hour % 12 : 12; break;
+        case 'M': number = tm->tm_min; break;
+        case 'S': number = tm->tm_sec; break;
+        case 'j': number = (long)tm->tm_yday + 1; width = 3; break;
+        case 'u': number = tm->tm_wday ? tm->tm_wday : 7; width = 1; break;
+        case 'w': number = tm->tm_wday; width = 1; break;
+        case 'U': number = ((long)tm->tm_yday + 7 - tm->tm_wday) / 7; break;
+        case 'W': number = ((long)tm->tm_yday + 7 - (tm->tm_wday + 6) % 7) / 7; break;
+        case 'G': case 'g': case 'V':
+            number = iso_week(tm, &year);
+            if (code == 'G') { number = year; width = 4; }
+            if (code == 'g') number = (year % 100 + 100) % 100;
+            break;
+        case 's': case 'z': case 'Z': {
+            struct tm local;
+            const struct tm *z = tm;
+            if (!tm->tm_zone) {
+                local = *tm;
+                mktime(&local);
+                if (!local.tm_zone) return 0;
+                z = &local;
+            }
+            if (code == 's') {
+                number = wall_seconds(z) - z->tm_gmtoff;
+                width = 1;
+            } else if (code == 'Z') text = z->tm_zone;
+            else {
+                long minutes = z->tm_gmtoff / 60;
+                if (minutes < 0) minutes = -minutes;
+                snprintf(buf, sizeof(buf), "%c%02ld%s%02ld", z->tm_gmtoff < 0 ? '-' : '+',
+                         minutes / 60, modifier == ':' ? ":" : "", minutes % 60);
+                text = buf;
+            }
+            break;
+        }
+        default:
+            memcpy(buf, start, fmt - start);
+            buf[fmt - start] = 0;
+            text = buf;
+        }
+        if (sub) {
+            if (!format_time(out, sub, tm)) return 0;
+            continue;
+        }
+        if (!text) {
+            int spaces = code == 'e' || code == 'k' || code == 'l';
+            snprintf(buf, sizeof(buf), spaces ? "%*ld" : "%0*ld", width, number);
+            text = buf;
+        }
+        size_t len = strlen(text);
+        if (len > out->left) return 0;
+        memcpy(out->next, text, len);
+        out->next += len;
+        out->left -= len;
+    }
+    return 1;
+}
+
 size_t strftime(char *s, size_t max, const char *format, const struct tm *tm) {
-    if (!s || !format || !tm || max == 0)
+    if (!s || !format || !tm || !max) return 0;
+    struct time_output out = {s, max - 1};
+    if (!format_time(&out, format, tm)) {
+        s[0] = 0;
         return 0;
-    return snprintf(s, max, "%04d-%02d-%02d %02d:%02d:%02d", 1900 + tm->tm_year, tm->tm_mon + 1, tm->tm_mday,
-                    tm->tm_hour, tm->tm_min, tm->tm_sec);
+    }
+    *out.next = 0;
+    return out.next - s;
 }
 
 double difftime(time_t time1, time_t time0) {

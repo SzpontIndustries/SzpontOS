@@ -50,6 +50,30 @@ extern "C" {
 #define YESEXPR 36
 #define NOEXPR 37
 #define CRNCYSTR 38
+#define ABMON_1 39
+#define ABMON_2 40
+#define ABMON_3 41
+#define ABMON_4 42
+#define ABMON_5 43
+#define ABMON_6 44
+#define ABMON_7 45
+#define ABMON_8 46
+#define ABMON_9 47
+#define ABMON_10 48
+#define ABMON_11 49
+#define ABMON_12 50
+#define ALTMON_1 51
+#define ALTMON_2 52
+#define ALTMON_3 53
+#define ALTMON_4 54
+#define ALTMON_5 55
+#define ALTMON_6 56
+#define ALTMON_7 57
+#define ALTMON_8 58
+#define ALTMON_9 59
+#define ALTMON_10 60
+#define ALTMON_11 61
+#define ALTMON_12 62
 
 char *nl_langinfo(nl_item item);
 
