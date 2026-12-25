@@ -41,7 +41,10 @@ sh: | skeleton
 bin: | skeleton lib
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/bin
 
-szpontinstall: | skeleton lib
+ifneq ($(PROFILE),cli)
+szpontinstall: | lib
+endif
+szpontinstall: | skeleton
 	@$(MAKE) -C $(ROOT_DIR)/userland/szpontinstall
 
 szpontlogin: | skeleton lib

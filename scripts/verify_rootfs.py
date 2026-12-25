@@ -153,6 +153,7 @@ REQUIRED_BINARIES = [
     "bin/chmod",
     "bin/kill",
     "usr/bin/killall",
+    "usr/bin/rename",
     "usr/bin/szpontinstall",
     "usr/bin/szpontinstall-gui",
     "usr/bin/sudo",
@@ -256,7 +257,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
         directories = ["bin", "dev", "etc/rc.d", "home", "home/szpont", "lib", "mnt", "proc", "sys", "tmp", "usr/tbin"]
         binaries = ["bin/" + name for name in ("init", "sh", "cat", "chmod", "df", "hostname", "ls",
                                                "mkdir", "mount", "umount", "poweroff", "reboot", "sync", "uname")]
-        binaries.append("usr/bin/szpontinstall")
+        binaries.extend(("usr/bin/rename", "usr/bin/szpontinstall"))
         libraries = ["lib/libc.so", "lib/libm.so", f"lib/{INSTALL_LIBRARY}"]
         configs = ["etc/ttys", "etc/rc", "etc/rc.conf", "etc/profile", "etc/shrc"]
 

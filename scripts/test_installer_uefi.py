@@ -1188,30 +1188,47 @@ def power_loss(build, image, folder, parts, code, template):
     guid = root["partuuid"]
     path = "/etc/power-loss.txt"
     token = f"synced-{uuid.uuid4().hex}"
+    document = "/etc/power-loss-document.txt"
+    temp = document + ".new"
+    old = f"old-{uuid.uuid4().hex}"
+    new = f"new-{uuid.uuid4().hex}"
     candidate = folder / "power-loss.img"
     variables = folder / "power-loss-vars.fd"
     sparse_copy(image, candidate)
     shutil.copyfile(template, variables)
     with UefiGuest(build, candidate, variables, code, 4, "installer-power-loss-write") as guest:
         check_running_root(guest, guid, "/dev/sda2")
+        guest.command(f"echo {old} > {document}")
+        guest.command("/bin/sync")
+        require(old in guest.command(f"cat {document}").splitlines(),
+                f"before rename: missing original contents in {document}")
         guest.command(f"echo {token} > {path}")
+        guest.command(f"echo {new} > {temp}")
+        guest.command(f"/usr/bin/rename {temp} {document}")
         guest.interrupt_after_sync()
 
     start = root["start"] * 512
     length = (root["end"] + 1) * 512 - start
-    expected = (token + "\n").encode()
+    files = (DesktopFile(path, token + "\n"), DesktopFile(document, new + "\n"))
     snapshot = folder / "power-loss-root.img"
 
-    def check_synced_file(phase):
+    def check_synced_files(phase):
         sparse_range(candidate, snapshot, start, 0, length)
+        for entry in files:
+            try:
+                actual = offline_contents(snapshot, entry.path, entry.size)
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(f"{phase} reboot: cannot read {entry.path}: {exc}") from exc
+            if entry.path == document and actual == (old + "\n").encode():
+                raise RuntimeError(f"{phase} reboot: old version retained in {document}")
+            require(actual == entry.text.encode(), f"{phase} reboot: incorrect contents in {entry.path}")
         try:
-            actual = offline_contents(snapshot, path, len(expected))
+            check_offline_directory(snapshot, Path(document).parent, (*files, AbsentEntry(temp)))
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError(f"{phase} reboot: cannot read {path}: {exc}") from exc
-        require(actual == expected, f"{phase} reboot: lost or damaged synced file {path}")
+            raise RuntimeError(f"{phase} reboot: directory check for {temp}: {exc}") from exc
 
     # Verify the interrupted disk before a second boot can change it.
-    check_synced_file("before")
+    check_synced_files("before")
     with snapshot.open("rb") as disk:
         disk.seek(1024 + 56)
         header = disk.read(4)
@@ -1229,8 +1246,8 @@ def power_loss(build, image, folder, parts, code, template):
         guest.poweroff()
 
     # Rescue does not mount root. Check exact bytes offline in both cases.
-    check_synced_file("after")
-    print(f"PASS installer power loss: {outcome}, synced bytes preserved", flush=True)
+    check_synced_files("after")
+    print(f"PASS installer power loss: {outcome}, synced file and rename preserved", flush=True)
 
 
 def check_iso_cleanup(guest, command):

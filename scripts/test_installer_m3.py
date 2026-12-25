@@ -157,7 +157,7 @@ class PowerLoss(unittest.TestCase):
             guest.interrupt_after_sync()
         guest.proc.kill.assert_not_called()
 
-    def exercise(self, dirty, *, before=None, after=None):
+    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
         original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452) + b'outside root'
@@ -170,32 +170,61 @@ class PowerLoss(unittest.TestCase):
         first.boot = '[BOOT] Starting /bin/init from /dev/sda2 as PID 1'
         mounts = '/dev/sda2 on / type ext2 (rw)'
         cmdline = 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit'
-        first.command.side_effect = [mounts, cmdline, '']
-        data = self.enterContext(patch.object(installer, 'offline_contents'))
+        control = '/etc/power-loss.txt'
+        document = '/etc/power-loss-document.txt'
+        temp = document + '.new'
+        target = control if control_fault else document
+        writes = {}
 
-        def read(snapshot, path, size):
+        def command(text):
+            if text.startswith('echo '):
+                _, token, redirect, path = text.split()
+                self.assertEqual(redirect, '>')
+                writes[path] = token
+                return ''
+            if text == f'cat {document}':
+                return writes[document]
+            return {'mount': mounts, 'cat /proc/cmdline': cmdline, '/bin/sync': '',
+                    f'/usr/bin/rename {temp} {document}': ''}[text]
+
+        first.command.side_effect = command
+        checks = []
+
+        def read(snapshot, operation, path, size, consume, timeout):
             first.__exit__.assert_called_once()
             self.assertEqual(snapshot.read_bytes(), candidate.read_bytes()[512:2048])
-            self.assertEqual(path, '/etc/power-loss.txt')
-            expected = (first.command.call_args.args[0].split()[1] + '\n').encode()
-            self.assertEqual(size, len(expected))
+            checks.append((operation, path))
             if factory.call_count == 2:
                 second.poweroff.assert_called_once()
-                fault = after
-            else:
-                fault = before
-            if fault == 'missing':
-                raise RuntimeError('File not found')
-            if fault == 'short':
-                return expected[:-1]
-            if fault == 'changed':
-                return b'X' + expected[1:]
-            return expected
+            inject = phase == ('before' if factory.call_count == 1 else 'after')
+            if operation == 'ls -p':
+                names = ['.', '..', Path(control).name, Path(document).name]
+                if inject and fault == 'temporary':
+                    names.append(Path(temp).name)
+                for name in names:
+                    consume(f'/12/100644/0/0/{name}/10/\n'.encode())
+                return
+            expected = (writes[{control: control, document: temp}[path]] + '\n').encode()
+            self.assertEqual(size, len(expected))
+            if inject and path == target:
+                if fault == 'missing':
+                    raise RuntimeError('File not found')
+                if fault == 'old':
+                    expected = (writes[document] + '\n').encode()
+                elif fault == 'short':
+                    expected = expected[:-1]
+                elif fault == 'changed':
+                    expected = b'X' + expected[1:]
+            consume(expected)
 
-        data.side_effect = read
+        self.enterContext(patch.object(installer, 'stream_debugfs', side_effect=read))
 
         def interrupt():
-            token = first.command.call_args.args[0].split()[1]
+            self.assertEqual(len(set(writes.values())), 3)
+            self.assertEqual(first.command.call_args_list[2:], [
+                call(f'echo {writes[document]} > {document}'), call('/bin/sync'), call(f'cat {document}'),
+                call(f'echo {writes[control]} > {control}'), call(f'echo {writes[temp]} > {temp}'),
+                call(f'/usr/bin/rename {temp} {document}')])
             if dirty:
                 with candidate.open('r+b') as disk:
                     disk.seek(512 + 1024 + 58)
@@ -205,14 +234,15 @@ class PowerLoss(unittest.TestCase):
                 second.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
             else:
                 second.boot = first.boot
-                second.command.side_effect = [mounts, cmdline, token]
+                second.command.side_effect = [mounts, cmdline, writes[control]]
 
         first.interrupt_after_sync.side_effect = interrupt
+        complete = [('cat', control), ('cat', document), ('ls -p', Path('/etc'))]
 
         def boot(build, image, *args):
             self.assertEqual(image, candidate)
             if factory.call_count == 2:
-                data.assert_called_once()
+                self.assertEqual(checks, complete)
                 first.interrupt_after_sync.assert_called_once()
                 first.poweroff.assert_not_called()
                 self.assertEqual(image.read_bytes()[512 + 1024 + 58], int(not dirty))
@@ -224,15 +254,23 @@ class PowerLoss(unittest.TestCase):
         candidate = folder / 'power-loss.img'
         factory.side_effect = boot
         result = nullcontext()
-        if before or after:
-            phase = 'before' if before else 'after'
-            result = self.assertRaisesRegex(RuntimeError, rf'{phase} reboot: .* /etc/power-loss\.txt')
-        with redirect_stdout(StringIO()), result:
+        if phase:
+            result = self.assertRaisesRegex(RuntimeError, rf'^{phase} reboot:')
+        with redirect_stdout(StringIO()), result as error:
             installer.power_loss(folder, base, folder, [None, root], 'code', base)
         self.assertEqual(base.read_bytes(), original)
-        self.assertEqual(factory.call_count, 1 if before else 2)
-        self.assertEqual(data.call_count, factory.call_count)
-        if before:
+        self.assertEqual(factory.call_count, 1 if phase == 'before' else 2)
+        if error:
+            message = str(error.exception)
+            reason = {'missing': 'cannot read', 'old': 'old version',
+                      'temporary': 'deleted entry reappeared'}.get(fault, 'incorrect contents')
+            self.assertIn(reason, message)
+            self.assertIn(temp if fault == 'temporary' else target, message)
+            for token in writes.values():
+                self.assertNotIn(token, message)
+        else:
+            self.assertEqual(checks, complete * 2)
+        if phase == 'before':
             second.poweroff.assert_not_called()
             return
         second.poweroff.assert_called_once()
@@ -241,16 +279,16 @@ class PowerLoss(unittest.TestCase):
         self.exercise(dirty=True)
         self.exercise(dirty=False)
 
-    def test_reboot_cannot_hide_lost_data(self):
-        for dirty in (True, False):
-            for fault in ('missing', 'short', 'changed'):
-                with self.subTest(dirty=dirty, fault=fault):
-                    self.exercise(dirty, before=fault)
+    def test_control_loss(self):
+        for dirty, phase, fault in product((True, False), ('before', 'after'), ('missing', 'short', 'changed')):
+            with self.subTest(dirty=dirty, phase=phase, fault=fault):
+                self.exercise(dirty, phase=phase, fault=fault, control_fault=True)
 
-    def test_loss_after_reboot(self):
-        for dirty in (True, False):
-            with self.subTest(dirty=dirty):
-                self.exercise(dirty, after='changed')
+    def test_replacement_loss(self):
+        faults = ('missing', 'short', 'changed', 'old', 'temporary')
+        for dirty, phase, fault in product((True, False), ('before', 'after'), faults):
+            with self.subTest(dirty=dirty, phase=phase, fault=fault):
+                self.exercise(dirty, phase=phase, fault=fault)
 
 
 class ReplacementCounts(unittest.TestCase):

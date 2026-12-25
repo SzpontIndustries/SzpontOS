@@ -210,7 +210,7 @@ def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
     commands = 'init sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
-    programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/szpontinstall'))
+    programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall'))
     for item in members:
         if item.name in programs or item.name.startswith(('lib/', 'etc/', 'home/', 'usr/tbin/')):
             yield item

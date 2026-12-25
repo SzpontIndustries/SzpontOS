@@ -199,7 +199,7 @@ class InstallerPayload(unittest.TestCase):
                         paths, base = set(desktop), set(subset)
                         self.assertEqual(manifest_count(live, 'desktop', full_iso=True), len(paths))
                         self.assertEqual(manifest_count(live, 'cli', full_iso=True), len(base))
-                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall',
+                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/rename', b'usr/bin/szpontinstall',
                                          b'lib/libszpontinstall.so'} <= base < paths)
                         self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)
                     for name in ('rescue', 'newroot', 'run'):
