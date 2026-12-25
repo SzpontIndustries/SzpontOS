@@ -46,7 +46,8 @@ deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
   usuwa ostrzeżenie bez zmiany inode. Po dalszej edycji można zapisać nową wersję.
 
 Test sprawdza też odmowę po zewnętrznej zmianie treści, uprawnień lub podmianie
-inode przy identycznej treści. Bez `chown` i uprawnień administratora zmienia
+inode przy identycznej treści. Sprawdza obie fazy kontroli oraz odmowę nadpisania
+pliku utworzonego po wybraniu wolnej nazwy w „Save as”. Bez `chown` i uprawnień administratora zmienia
 osobno oczekiwany UID lub GID dokumentu i potwierdzonego celu „Save as”.
 Przechwytuje też `fstat`, by zasymulować inną własność pliku tymczasowego.
 Odmowa musi zachować treść, inode, tryb, UID i GID obu plików, usunąć plik
@@ -289,7 +290,7 @@ oraz dokładnej treści kopii, UID i GID 1000 i trybu 0600.
 W kolejnym scenariuszu SzpontEdit otwiera `linked.txt` (`local-<UUID>`)
 i dopisuje `pending-<UUID>` w buforze. Powłoka zastępuje plik dowiązaniem
 symbolicznym do `/home/szpont/target.txt` z niezależnym wierszem `control-<UUID>`.
-Ctrl+S musi zgłosić `Save rejected: file changed on disk`. Przed zapisem,
+Ctrl+S musi zgłosić `Save rejected: file unavailable on disk`. Przed zapisem,
 po odmowie, po odzyskaniu obu wierszy przez „Save as” do `salvaged.txt`
 i po restarcie test sprawdza samo dowiązanie (`readlink`) i osobno plik
 docelowy. Po wyłączeniu ograniczony odczyt `debugfs stat` sprawdza typ

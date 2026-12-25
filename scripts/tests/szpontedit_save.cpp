@@ -104,20 +104,43 @@ static void exercise(bool save_as) {
     fail_directory = true;
     save(doc.path, "fourth", StoreResult::SyncPending);
     auto fourth = doc.identity;
+    Destination snapshot(path);
     dirs_before = directories;
     files_before = files;
+    auto conflict = [&](const char *reason) {
+        // A fresh snapshot checks the sync-only retry. A stale one with new
+        // edits must reach the second check after writing the temporary file.
+        save(path, "fourth", StoreResult::Rejected);
+        assert(error.find(reason) != std::string::npos && doc.sync_pending);
+        error.clear();
+        assert(doc.save(snapshot, "fifth", error) == StoreResult::Rejected);
+        assert(error.find(reason) != std::string::npos && error.find("Save as") != std::string::npos);
+        assert(doc.sync_pending && doc.saved == "fourth" && same_file(doc.identity, fourth));
+    };
     put(path, "external");
-    save(doc.path, "fourth", StoreResult::Rejected);
+    conflict("contents changed");
     assert(Destination(path).before == "external");
     put(path, "fourth");
     assert(chmod(path.c_str(), (fourth.st_mode & 0777) ^ 0040) == 0);
-    save(doc.path, "fourth", StoreResult::Rejected);
+    conflict("permissions changed");
     assert(doc.identity.st_mode == fourth.st_mode);
     put("replacement", "fourth");
     assert(chmod("replacement", fourth.st_mode & 0777) == 0);
     assert(rename("replacement", path.c_str()) == 0);
-    save(doc.path, "fourth", StoreResult::Rejected);
+    conflict("replaced");
     assert(doc.dirty("fourth") && same_file(doc.identity, fourth));
+
+    Destination free_name("new-copy");
+    assert(free_name.state == FileResult::Missing);
+    put(free_name.path, "other writer");
+    Destination created(free_name.path);
+    error.clear();
+    assert(doc.save(free_name, "fifth", error) == StoreResult::Rejected);
+    assert(error.find("created") != std::string::npos && error.find("Save as") != std::string::npos);
+    assert(doc.path == path && doc.saved == "fourth" && doc.sync_pending && same_file(doc.identity, fourth));
+    Destination intact(free_name.path);
+    assert(intact.before == "other writer" && same_file(intact.expected, created.expected));
+    assert(unlink(free_name.path.c_str()) == 0);
     assert(directories == dirs_before && files == files_before);
     if (save_as) assert(Destination("original").before == "old");
 }
@@ -168,7 +191,7 @@ static void recover_symlink() {
     for (const auto &snapshot : {replaced, opened}) {
         error.clear();
         assert(doc.save(snapshot, edits, error) == StoreResult::Rejected);
-        assert(error.find("Save as") != std::string::npos);
+        assert(error.find("unavailable") != std::string::npos && error.find("Save as") != std::string::npos);
         assert(doc.dirty(edits) && doc.saved == opened.before && doc.path == opened.path);
         intact();
     }

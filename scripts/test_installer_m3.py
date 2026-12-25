@@ -960,7 +960,7 @@ class InstalledDesktop(unittest.TestCase):
                 call.key('ctrl', 'end'), call.type('pending-abc'), call.key('ret'),
                 call.command(f'/bin/rm {self.linked}'), call.command(f'/usr/bin/ln -s {self.target} {self.linked}'),
                 *link_checks, call.key('ctrl', 's'),
-                call.wait(r'\[SzpontEdit\] Save rejected: file changed on disk\n', ANY, timeout=10), *link_checks,
+                call.wait(r'\[SzpontEdit\] Save rejected: file unavailable on disk\n', ANY, timeout=10), *link_checks,
                 call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
                 call.type(self.salvaged), call.key('ret'),
                 *(call.command(f'{cmd} {self.salvaged}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),

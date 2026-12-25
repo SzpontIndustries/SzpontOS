@@ -831,7 +831,7 @@ def check_symlink_document(guest, state: DesktopState) -> DesktopState:
     check_replacement()
     start = guest.mark()
     guest.key("ctrl", "s")
-    guest.wait(r"\[SzpontEdit\] Save rejected: file changed on disk\n", start, timeout=10)
+    guest.wait(r"\[SzpontEdit\] Save rejected: file unavailable on disk\n", start, timeout=10)
     check_replacement()
     guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
     wait_for_document(guest, copy)

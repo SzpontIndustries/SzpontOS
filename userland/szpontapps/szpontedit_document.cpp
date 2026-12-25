@@ -55,10 +55,59 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
 
 namespace {
 
-StoreResult reject_deleted(std::string &error) {
-    error = "The file was deleted. Use Save as to recover your edits.";
-    std::printf("[SzpontEdit] Save rejected: file deleted on disk\n");
-    return StoreResult::Rejected;
+enum class Conflict { None, Deleted, Unavailable, Created, Contents, Replaced, Ownership, Permissions };
+
+// A null identity means Save as observed an absent destination.
+Conflict classify(const Destination &current, const std::string &before, const struct stat *identity) {
+    if (current.state == FileResult::Missing) return identity ? Conflict::Deleted : Conflict::None;
+    if (current.state != FileResult::Ok) return Conflict::Unavailable;
+    if (!identity) return Conflict::Created;
+    if (current.before != before) return Conflict::Contents;
+    if (!same_file(current.expected, *identity)) return Conflict::Replaced;
+    if (!same_ownership(current.expected, *identity)) return Conflict::Ownership;
+    if ((current.expected.st_mode & 0777) != (identity->st_mode & 0777)) return Conflict::Permissions;
+    return Conflict::None;
+}
+
+enum class Phase { OpenDocument, Destination };
+
+bool report_conflict(Conflict conflict, Phase phase, std::string &error) {
+    const bool opened = phase == Phase::OpenDocument;
+    const char *reason;
+    switch (conflict) {
+    case Conflict::Deleted:
+        error = "The file was deleted. Use Save as to recover your edits.";
+        reason = "file deleted on disk";
+        break;
+    case Conflict::Unavailable:
+        error = "The file is unavailable for saving. Use Save as to keep your edits.";
+        reason = opened ? "file unavailable on disk" : "destination unavailable";
+        break;
+    case Conflict::Created:
+        error = "The destination was created by another writer. Use Save as to keep your edits.";
+        reason = "destination created";
+        break;
+    case Conflict::Contents:
+        error = "File contents changed on disk. Use Save as to keep your edits.";
+        reason = opened ? "file changed on disk" : "destination changed";
+        break;
+    case Conflict::Replaced:
+        error = "The file was replaced on disk. Use Save as to keep your edits.";
+        reason = opened ? "file replaced on disk" : "destination replaced";
+        break;
+    case Conflict::Ownership:
+        error = "File ownership changed. Use Save as to keep your edits.";
+        reason = opened ? "file ownership changed on disk" : "destination ownership changed";
+        break;
+    case Conflict::Permissions:
+        error = "File permissions changed. Use Save as to keep your edits.";
+        reason = opened ? "file permissions changed on disk" : "destination permissions changed";
+        break;
+    case Conflict::None:
+        return false;
+    }
+    std::printf("[SzpontEdit] Save rejected: %s\n", reason);
+    return true;
 }
 
 StoreResult sync_document(const std::string &path, std::string &error) {
@@ -67,8 +116,10 @@ StoreResult sync_document(const std::string &path, std::string &error) {
     return StoreResult::SyncPending;
 }
 
-StoreResult store_file(const std::string &path, const std::string &contents, bool exists,
-                       const std::string &before, const struct stat &expected, struct stat &saved, std::string &error) {
+StoreResult store_file(const Destination &target, const std::string &contents, struct stat &saved, std::string &error) {
+    const auto &path = target.path;
+    const auto &expected = target.expected;
+    const bool exists = target.state == FileResult::Ok;
     auto slash = path.find_last_of('/');
     auto temporary = (slash == std::string::npos ? std::string{} : path.substr(0, slash + 1)) + ".szpontedit-XXXXXX";
     int fd = mkstemp(temporary.data());
@@ -81,30 +132,8 @@ StoreResult store_file(const std::string &path, const std::string &contents, boo
         offset += static_cast<size_t>(size);
     }
     if (ok) {
-        std::string latest;
-        struct stat current {};
-        auto state = load_file(path, latest, current);
-        if (exists && state == FileResult::Missing) {
-            reject_deleted(error);
-            ok = false;
-        } else if ((exists && (state != FileResult::Ok || latest != before)) ||
-            (!exists && state != FileResult::Missing)) {
-            error = "The destination changed. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: destination changed\n");
-            ok = false;
-        } else if (exists && !same_file(current, expected)) {
-            error = "The destination was replaced. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: destination replaced\n");
-            ok = false;
-        } else if (exists && !same_ownership(current, expected)) {
-            error = "The destination ownership changed. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: destination ownership changed\n");
-            ok = false;
-        } else if (exists && (current.st_mode & 0777) != (expected.st_mode & 0777)) {
-            error = "The destination permissions changed. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: destination permissions changed\n");
-            ok = false;
-        }
+        auto conflict = classify(Destination(path), target.before, exists ? &expected : nullptr);
+        ok = !report_conflict(conflict, Phase::Destination, error);
     }
     struct stat written {};
     auto inspect_temporary = [&]() {
@@ -139,38 +168,18 @@ bool Document::dirty(const std::string &text) const { return sync_pending || tex
 
 StoreResult Document::save(const Destination &target, const std::string &text, std::string &error) {
     if (target.path == path) {
-        if (target.state == FileResult::Missing) return reject_deleted(error);
-        if (target.state != FileResult::Ok || target.before != saved) {
-            error = "The file changed on disk. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: file changed on disk\n");
-            return StoreResult::Rejected;
-        }
-        if (!same_file(target.expected, identity)) {
-            error = "The file was replaced on disk. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: file replaced on disk\n");
-            return StoreResult::Rejected;
-        }
-        if (!same_ownership(target.expected, identity)) {
-            error = "File ownership changed. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: file ownership changed on disk\n");
-            return StoreResult::Rejected;
-        }
-        if ((target.expected.st_mode & 0777) != (identity.st_mode & 0777)) {
-            error = "File permissions changed. Use Save as to keep your edits.";
-            std::printf("[SzpontEdit] Save rejected: file permissions changed on disk\n");
-            return StoreResult::Rejected;
-        }
+        auto conflict = classify(target, saved, &identity);
+        if (report_conflict(conflict, Phase::OpenDocument, error)) return StoreResult::Rejected;
         if (sync_pending && text == saved) {
             auto result = sync_document(path, error);
             sync_pending = result == StoreResult::SyncPending;
             return result;
         }
     } else if (target.state != FileResult::Ok && target.state != FileResult::Missing) {
-        error = "The destination is unavailable for saving.";
+        report_conflict(Conflict::Unavailable, Phase::Destination, error);
         return StoreResult::Rejected;
     }
-    auto result = store_file(target.path, text, target.state == FileResult::Ok,
-                             target.before, target.expected, identity, error);
+    auto result = store_file(target, text, identity, error);
     if (result != StoreResult::Rejected) {
         path = target.path;
         saved = text;
