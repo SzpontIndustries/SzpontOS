@@ -1760,6 +1760,7 @@ static int drm_ioctl_syncobj_wait(struct drm_syncobj_wait *user_req) {
     uint64_t timeout_ns = (req.timeout_nsec > 0) ? (uint64_t)req.timeout_nsec : 0;
 
     while (1) {
+        if (process_exit_pending()) return -4;
         spinlock_acquire(&g_drm_lock);
         uint32_t ready_count = 0;
         uint32_t first_ready = 0;

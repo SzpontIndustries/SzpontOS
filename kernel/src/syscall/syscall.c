@@ -252,6 +252,7 @@ static int64_t sys_read(int fd, void *buf, size_t count) {
             while (read_bytes < count) {
                 char c = 0;
                 while (!c) {
+                    if (process_exit_pending()) return -4;
                     if (keyboard_has_char()) {
                         c = keyboard_getc();
                     } else if (!tty_serial_separate() && serial_received()) {
@@ -1573,12 +1574,8 @@ static int64_t sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4
             if (arg2 <= 1 || arg2 > 0x7fffffff) return -22;
             return process_revoke_scope((pid_t)arg2);
         }
-        if (arg2 || proc->pid <= 1 || proc->login_scope) return -22;
-        if (option == PR_SZPONT_TERMINAL) {
-            if (proc->ppid != 1 || proc->terminal_scope) return -1;
-            proc->terminal_scope = proc->pid;
-        } else proc->login_scope = proc->pid;
-        return 0;
+        if (arg2) return -22;
+        return process_register_scope(option == PR_SZPONT_TERMINAL);
     case PR_SET_NAME: {
         char name[TASK_COMM_LEN];
         memset(name, 0, sizeof(name));
@@ -1819,6 +1816,10 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
         return -12; /* -ENOMEM */
 
     child_t->tid = process_alloc_tid();
+    if (child_t->tid < 0) {
+        kfree(child_t);
+        return -11;
+    }
     child_t->process = proc;
     child_t->state = THREAD_READY;
     child_t->running_cpu = -1;
@@ -1892,11 +1893,9 @@ static int64_t sys_clone(uint64_t flags, uintptr_t child_stack, uintptr_t ptid, 
     if (!process_attach_thread(proc, child_t)) {
         pmm_free_pages(stack_phys, stack_pages);
         kfree(child_t);
-        return -1;
+        return -11;
     }
-    sched_add_thread(child_t);
-
-    return child_t->tid;
+    return tid32;
 }
 
 /* Linux clone3(2) struct clone_args (x86_64, first 64 bytes are stable ABI). */
@@ -2086,15 +2085,13 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     if (!parent)
         return -1;
 
-    process_t *child = process_create(parent->name);
+    if (!parent->pagemap || process_exit_pending()) return -11;
+    process_t *child = process_alloc_child(parent);
     if (!child)
         return -12; /* -ENOMEM */
 
-    child->ppid = parent->pid;
     child->pgid = parent->pgid;
     child->sid = parent->sid;
-    child->terminal_scope = parent->terminal_scope;
-    child->login_scope = parent->login_scope;
     child->has_ctty = parent->has_ctty;
     child->ctty = parent->ctty;
     child->uid = parent->uid;
@@ -2126,26 +2123,10 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     vfs_set_cwd_mount(child, parent->cwd_mount);
 
     /* Clone address space */
-    if (parent->pagemap) {
-        pagemap_t *old_pagemap = child->pagemap;
-        child->pagemap = vmm_clone_address_space(parent->pagemap);
-        vmm_destroy_address_space(old_pagemap);
-        if (!child->pagemap) {
-            process_destroy_unstarted(child);
-            return -12; /* -ENOMEM */
-        }
-        if (!memfd_fork_clone(parent, child) || !vfs_clone_mappings(parent, child)) {
-            process_destroy_unstarted(child);
-            return -12; /* -ENOMEM */
-        }
-    }
-
-    /* Free default standard streams allocated by process_create */
-    for (int i = 0; i < 3; i++) {
-        if (child->fds[i]) {
-            kfree(child->fds[i]);
-            child->fds[i] = NULL;
-        }
+    child->pagemap = vmm_clone_address_space(parent->pagemap);
+    if (!child->pagemap || !memfd_fork_clone(parent, child) || !vfs_clone_mappings(parent, child)) {
+        process_destroy_unstarted(child);
+        return -12;
     }
 
     /* Clone open file descriptors */
@@ -2159,14 +2140,12 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     /* Allocate and initialize child thread */
     thread_t *parent_t = sched_get_current_thread();
     if (!parent_t) {
-        process_close_all_fds(child);
         process_destroy_unstarted(child);
         return -1;
     }
 
     thread_t *child_t = (thread_t *)kzalloc(sizeof(thread_t));
     if (!child_t) {
-        process_close_all_fds(child);
         process_destroy_unstarted(child);
         return -12; /* -ENOMEM */
     }
@@ -2202,7 +2181,6 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     uintptr_t stack_phys = pmm_alloc_pages(stack_pages);
     if (!stack_phys) {
         kfree(child_t);
-        process_close_all_fds(child);
         process_destroy_unstarted(child);
         return -12; /* -ENOMEM */
     }
@@ -2211,14 +2189,12 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     if ((flags & CLONE_CHILD_SETTID) && !copy_to_user_pagemap(child->pagemap, ctid, &tid32, sizeof(tid32))) {
         pmm_free_pages(stack_phys, stack_pages);
         kfree(child_t);
-        process_close_all_fds(child);
         process_destroy_unstarted(child);
         return -14; /* -EFAULT */
     }
     if ((flags & CLONE_PARENT_SETTID) && !copy_to_user(ptid, &tid32, sizeof(tid32))) {
         pmm_free_pages(stack_phys, stack_pages);
         kfree(child_t);
-        process_close_all_fds(child);
         process_destroy_unstarted(child);
         return -14; /* -EFAULT */
     }
@@ -2250,47 +2226,15 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
 
     child_t->rsp = (uintptr_t)sp;
 
-    child->vfork_done = false;
-    process_attach_thread(child, child_t);
-    sched_add_thread(child_t);
-
-    pid_t child_pid = child->pid;
-    bool vfork_suspend = (flags & CLONE_VFORK) != 0;
-    if (vfork_suspend) {
-        /* Suspend the parent until the child releases via exec or exit.
-         * Polling (not a foreign waitqueue) keeps the blocked parent's
-         * lifetime tied to its own stack: the child may be reaped by a
-         * sibling thread while we wait, so re-resolve by pid each tick. */
-        for (;;) {
-            process_t *c = process_get_by_pid(child_pid);
-            bool done = false;
-            if (!c) {
-                done = true; /* Reaped: release observed. */
-            } else {
-                done = c->vfork_done || c->status == PROCESS_ZOMBIE || c->status == PROCESS_DEAD;
-            }
-            if (done)
-                break;
-            /* A fatal signal to the parent aborts the wait. */
-            uint32_t fatal_mask = (1U << SIGHUP) | (1U << SIGINT) | (1U << SIGQUIT) | (1U << SIGKILL) |
-                                  (1U << SIGTERM) | (1U << SIGSEGV) | (1U << SIGILL);
-            thread_t *self = sched_get_current_thread();
-            process_t *self_proc = sched_get_current_process();
-            uint32_t pend = 0;
-            uint32_t blocked = 0;
-            if (self_proc)
-                pend = self_proc->pending_signals;
-            if (self) {
-                pend |= self->thread_pending;
-                blocked = self->blocked_signals;
-            }
-            if (pend & fatal_mask & ~blocked)
-                break;
-            thread_sleep(2);
-        }
+    if (!process_publish_child(parent, child, child_t)) {
+        pmm_free_pages(stack_phys, stack_pages);
+        kfree(child_t);
+        process_destroy_unstarted(child);
+        return -11;
     }
-
-    return child_pid;
+    /* Another thread may already have reaped the child. */
+    if (flags & CLONE_VFORK) process_wait_vfork(parent, tid32);
+    return tid32;
 }
 
 static int64_t sys_fork(void) {
@@ -2488,7 +2432,7 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
     vmm_destroy_address_space(old_map);
 
     /* A successful exec releases a vfork parent blocked in sys_vfork. */
-    proc->vfork_done = true;
+    process_release_vfork(proc);
 
     /* Close all FD_CLOEXEC file descriptors */
     for (int i = 0; i < MAX_FD; i++) {
@@ -3551,6 +3495,7 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
     uint64_t timeout_ticks = (timeout > 0) ? ((uint64_t)timeout * freq + 999) / 1000 : 0;
 
     while (1) {
+        if (process_exit_pending()) return -4;
         const void *wait_nodes[MAX_FD];
         size_t wait_count = 0;
         bool has_external = false;

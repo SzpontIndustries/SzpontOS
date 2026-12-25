@@ -96,6 +96,10 @@ int futex_wait(uintptr_t uaddr, int val, const struct timespec *timeout) {
     spinlock_release_irqrestore(&bucket->lock, bflags);
 
     while (__atomic_load_n(&curr->futex_uaddr, __ATOMIC_ACQUIRE) != 0) {
+        if (process_exit_pending()) {
+            futex_remove_thread(curr);
+            return -4;
+        }
         if (has_timeout) {
             if (pit_get_ticks() >= expire_ticks) {
                 spinlock_acquire_irqsave(&bucket->lock, &bflags);

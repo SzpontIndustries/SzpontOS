@@ -5,10 +5,11 @@ global arch_switch_context
 global arch_enter_user_mode
 global arch_thread_trampoline
 extern thread_exit
+extern wait_queue_wake_all
 
 section .text
 
-; void arch_switch_context(uintptr_t *old_rsp_ptr, uintptr_t new_rsp, void *old_fpu, const void *new_fpu)
+; arch_switch_context(old_rsp_ptr, new_rsp, old_fpu, new_fpu, running_cpu_ptr, retired)
 ; RDI: old_rsp_ptr
 ; RSI: new_rsp
 ; RDX: old_fpu (512 bytes aligned 16)
@@ -32,14 +33,25 @@ arch_switch_context:
     ; Save current RSP into *old_rsp_ptr
     mov [rdi], rsp
 
-    ; If running_cpu_ptr (R8) is non-NULL, mark previous thread as no longer running (-1)
+    ; Leave the old stack before publishing that it is safe to reclaim.
+    mov rsp, rsi
     test r8, r8
     jz .no_clear_flag
     mov dword [r8], -1
 .no_clear_flag:
 
-    ; Load new RSP
-    mov rsp, rsi
+    ; R9 is the retirement queue only on a zombie's final switch. The new
+    ; context has not been restored yet; preserve RCX and align for C.
+    test r9, r9
+    jz .no_retire
+    mov rbx, rsp
+    mov r12, rcx
+    mov rdi, r9
+    and rsp, -16
+    call wait_queue_wake_all
+    mov rcx, r12
+    mov rsp, rbx
+.no_retire:
 
     ; Restore FPU/SSE state if new_fpu is provided
     test rcx, rcx

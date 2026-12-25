@@ -146,6 +146,7 @@ static ssize_t evdev_dev_read_common(evdev_device_t *dev, void *buf, size_t coun
     size_t read_events = 0;
 
     while (1) {
+        if (process_exit_pending()) return -4;
         uint64_t flags;
         spinlock_acquire_irqsave(&dev->lock, &flags);
         if (dev->count > 0) {

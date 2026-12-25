@@ -19,9 +19,10 @@ static volatile bool g_sched_started = false;
 
 static thread_t *g_idle_threads[SMP_MAX_CPUS] = {0};
 static process_t *g_idle_proc = NULL;
+static wait_queue_t g_retired;
 
 extern void arch_switch_context(uintptr_t *old_rsp, uintptr_t new_rsp, void *old_fpu, const void *new_fpu,
-                                volatile int32_t *running_cpu);
+                                volatile int32_t *running_cpu, wait_queue_t *retired);
 
 /* Publish the new CPU id into the next thread's rseq area (glibc ≥ 2.35).
  * Uses an explicit pagemap lookup because copy_to_user() resolves against
@@ -78,6 +79,7 @@ void sched_init_cpu(uint32_t cpu_id) {
 }
 
 void sched_init(void) {
+    wait_queue_init(&g_retired);
     spinlock_init(&g_sched_lock);
     list_init(&g_ready_queue);
     list_init(&g_sleeping_queue);
@@ -218,6 +220,27 @@ bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms
     return woken_flag ? __atomic_load_n(woken_flag, __ATOMIC_ACQUIRE) : true;
 }
 
+/* waitpid has already detached this child. Finish reclamation even when a
+ * signal is pending; only the final context switch releases the old stack. */
+void sched_wait_retired(thread_t *thread) {
+    thread_t *curr = sched_get_current_thread();
+    while (__atomic_load_n(&thread->running_cpu, __ATOMIC_ACQUIRE) != -1) {
+        wait_node_t node;
+        wait_queue_prepare(&g_retired, &node, NULL);
+        uint64_t flags;
+        spinlock_acquire_irqsave(&g_sched_lock, &flags);
+        if (__atomic_load_n(&thread->running_cpu, __ATOMIC_ACQUIRE) != -1 &&
+            !__atomic_load_n(&node.woken, __ATOMIC_ACQUIRE)) {
+            list_remove(&curr->sched_node);
+            curr->state = THREAD_BLOCKED;
+            sched_yield_locked(flags);
+        } else {
+            spinlock_release_irqrestore(&g_sched_lock, flags);
+        }
+        wait_queue_cancel(&g_retired, &node);
+    }
+}
+
 void sched_block_on_waitq(volatile bool *woken_flag) {
     sched_block_on_waitq_timeout(woken_flag, 0, false);
 }
@@ -238,7 +261,7 @@ bool sched_block_on_futex(volatile uintptr_t *uaddr_slot, uint64_t wakeup_tick, 
         }
         return false;
     }
-    if (!uaddr_slot || __atomic_load_n(uaddr_slot, __ATOMIC_ACQUIRE) == 0) {
+    if (process_exit_pending() || !uaddr_slot || __atomic_load_n(uaddr_slot, __ATOMIC_ACQUIRE) == 0) {
         spinlock_release_irqrestore(&g_sched_lock, flags);
         return false;
     }
@@ -369,8 +392,9 @@ static void sched_yield_locked(uint64_t flags) {
         const void *new_fpu = next ? next->fpu_state : NULL;
         volatile int32_t *prev_running_flag = (prev && prev != idle) ? &prev->running_cpu : NULL;
 
+        wait_queue_t *retired = prev && prev->state == THREAD_ZOMBIE ? &g_retired : NULL;
         spinlock_release(&g_sched_lock);
-        arch_switch_context(old_rsp_ptr, next->rsp, old_fpu, new_fpu, prev_running_flag);
+        arch_switch_context(old_rsp_ptr, next->rsp, old_fpu, new_fpu, prev_running_flag, retired);
         spinlock_irqrestore(flags);
     } else {
         spinlock_release_irqrestore(&g_sched_lock, flags);
@@ -416,6 +440,12 @@ void thread_sleep(uint32_t ms) {
         if (proc) {
             process_exit(proc->exit_code ? proc->exit_code : 128);
         }
+        return;
+    }
+    /* Pair with request_exit_locked's wakeup even if it raced the initial
+     * signal check before we acquired g_sched_lock. */
+    if (process_exit_pending()) {
+        spinlock_release_irqrestore(&g_sched_lock, flags);
         return;
     }
     list_remove(&curr->sched_node);

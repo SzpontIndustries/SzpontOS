@@ -44,6 +44,8 @@ typedef struct process {
     pid_t pgid;
     pid_t sid;
     pid_t terminal_scope, login_scope;
+    /* Sticky publication barrier for scope revocation and group exit. */
+    bool closing;
     bool has_ctty;
     vfs_node_t *ctty;
 
@@ -123,7 +125,11 @@ typedef struct proc_info {
 
 void process_init(void);
 process_t *process_create(const char *name);
-process_t *process_fork(process_t *parent);
+process_t *process_alloc_child(process_t *parent);
+bool process_publish_child(process_t *parent, process_t *child, thread_t *first);
+void process_wait_vfork(process_t *parent, pid_t pid);
+void process_release_vfork(process_t *child);
+bool process_exit_pending(void);
 void process_exit(int exit_code);
 void process_destroy_unstarted(process_t *proc);
 pid_t process_waitpid(pid_t pid, int *status, int options);
@@ -148,6 +154,7 @@ int process_setpgid(pid_t pid, pid_t pgid);
 pid_t process_getpgid(pid_t pid);
 pid_t process_setsid(void);
 pid_t process_getsid(pid_t pid);
+int process_register_scope(bool terminal);
 int process_revoke_scope(pid_t leader);
 
 int process_setgroups(size_t size, const gid_t *list);

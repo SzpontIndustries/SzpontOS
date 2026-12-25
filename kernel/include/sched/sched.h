@@ -18,6 +18,7 @@ process_t *sched_get_current_process(void);
 
 void sched_add_thread(thread_t *thread);
 void sched_remove_thread(thread_t *thread);
+void sched_wait_retired(thread_t *thread);
 void sched_block_current_thread(void);
 void sched_unblock_thread(thread_t *thread);
 bool sched_block_on_futex(volatile uintptr_t *uaddr_slot, uint64_t wakeup_tick, bool timed);

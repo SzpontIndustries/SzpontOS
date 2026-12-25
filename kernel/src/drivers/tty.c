@@ -151,9 +151,10 @@ static bool input_available(tty_state_t *tty) {
     return tty == &serial ? serial_received() : keyboard_has_char();
 }
 
-static char tty_get_raw_key(tty_state_t *tty) {
+static int tty_get_raw_key(tty_state_t *tty) {
     while (1) {
-        if (input_available(tty)) return tty == &serial ? serial_getc() : keyboard_getc();
+        if (process_exit_pending()) return -4;
+        if (input_available(tty)) return (unsigned char)(tty == &serial ? serial_getc() : keyboard_getc());
         thread_t *curr = sched_get_current_thread();
         if (curr) {
             wait_node_t wn;
@@ -199,7 +200,9 @@ ssize_t tty_read(void *buffer, size_t count, bool uart) {
     if (!(tty->termios.c_lflag & TTY_LFLAG_ICANON)) {
         size_t nread = 0;
         while (nread < count) {
-            char c = tty_get_raw_key(tty);
+            int key = tty_get_raw_key(tty);
+            if (key < 0) return nread ? (ssize_t)nread : key;
+            char c = (char)key;
 
             /* Check Signals if ISIG enabled (suppressed in graphics mode) */
             if ((tty->termios.c_lflag & TTY_LFLAG_ISIG) && (uart || !fb_is_graphics_mode())) {
@@ -247,7 +250,9 @@ ssize_t tty_read(void *buffer, size_t count, bool uart) {
 
     /* Canonical Mode (ICANON enabled) */
     while (!tty->ready) {
-        char c = tty_get_raw_key(tty);
+        int key = tty_get_raw_key(tty);
+        if (key < 0) return key;
+        char c = (char)key;
 
         /* Signal checks (suppressed in graphics mode) */
         if ((tty->termios.c_lflag & TTY_LFLAG_ISIG) && (uart || !fb_is_graphics_mode())) {

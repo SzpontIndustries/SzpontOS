@@ -27,6 +27,7 @@ static ssize_t inotify_vfs_read(vfs_node_t *node, off_t offset, size_t size, voi
     size_t bytes_copied = 0;
 
     while (1) {
+        if (process_exit_pending()) return -4;
         spinlock_acquire(&inst->lock);
         if (inst->events_head != NULL) {
             break;

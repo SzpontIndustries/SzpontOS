@@ -56,6 +56,7 @@ static ssize_t socket_vfs_read(vfs_node_t *node, off_t offset, size_t size, void
             return -11; /* -EAGAIN */
         }
         while (sock->rx_len == 0) {
+            if (process_exit_pending()) return -4;
             if (sock->state == SS_CLOSED || !sock->peer || sock->peer->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
@@ -75,6 +76,7 @@ static ssize_t socket_vfs_read(vfs_node_t *node, off_t offset, size_t size, void
             return -11; /* -EAGAIN */
         }
         while (sock->dgram_count == 0) {
+            if (process_exit_pending()) return -4;
             if (sock->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
@@ -95,6 +97,7 @@ static ssize_t socket_vfs_read(vfs_node_t *node, off_t offset, size_t size, void
             return -11; /* -EAGAIN */
         }
         while (sock->rx_len == 0) {
+            if (process_exit_pending()) return -4;
             if (sock->state == SS_CLOSED || (sock->type == SOCK_STREAM && (sock->tcp_state == TCP_STATE_CLOSE_WAIT || sock->tcp_state == TCP_STATE_CLOSED))) {
                 return 0; /* EOF */
             }
@@ -190,6 +193,7 @@ static ssize_t socket_vfs_write(vfs_node_t *node, off_t offset, size_t size, con
         }
 
         while (peer->rx_len >= SOCK_RX_BUF_SIZE) {
+            if (process_exit_pending()) return -4;
             if (peer->state == SS_CLOSED)
                 return -1;
             wait_node_t wn;
@@ -598,6 +602,7 @@ int sys_accept(int fd, struct sockaddr *addr, uint32_t *addrlen) {
 
     /* Wait for child socket in accept_queue */
     while (1) {
+        if (process_exit_pending()) return -4;
         if (sock->state != SS_LISTENING)
             return -1;
 
@@ -826,6 +831,7 @@ ssize_t sys_sendto(int fd, const void *buf, size_t len, int flags, const struct 
         }
 
         while (peer->rx_len >= SOCK_RX_BUF_SIZE) {
+            if (process_exit_pending()) return -4;
             if (peer->state == SS_CLOSED)
                 return -1;
             wait_node_t wn;
@@ -961,6 +967,7 @@ ssize_t sys_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
             return -11; /* -EAGAIN */
         }
         while (sock->rx_len == 0) {
+            if (process_exit_pending()) return -4;
             if (sock->state == SS_CLOSED || !sock->peer || sock->peer->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
@@ -980,6 +987,7 @@ ssize_t sys_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
             return -11; /* -EAGAIN */
         }
         while (sock->dgram_count == 0) {
+            if (process_exit_pending()) return -4;
             if (sock->state == SS_CLOSED) {
                 return 0; /* EOF */
             }
@@ -1000,6 +1008,7 @@ ssize_t sys_recvfrom(int fd, void *buf, size_t len, int flags, struct sockaddr *
             return -11; /* -EAGAIN */
         }
         while (sock->rx_len == 0) {
+            if (process_exit_pending()) return -4;
             if (sock->state == SS_CLOSED || (sock->type == SOCK_STREAM && (sock->tcp_state == TCP_STATE_CLOSE_WAIT || sock->tcp_state == TCP_STATE_CLOSED))) {
                 return 0; /* EOF */
             }

@@ -289,6 +289,10 @@ int sys_kevent(int kq_fd, const struct kevent *changelist, int nchanges, struct 
     }
 
     while (ready_events == 0 && eventlist && nevents > 0) {
+        if (process_exit_pending()) {
+            spinlock_release(&kq->lock);
+            return -4;
+        }
         netif_poll_all();
         usb_poll();
         keyboard_poll_hardware();
