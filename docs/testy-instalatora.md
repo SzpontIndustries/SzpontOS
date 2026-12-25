@@ -111,6 +111,23 @@ przy zgodnym stanie dokumentu, w tym bitach specjalnych.
 Wynik `PASS` dotyczy operacji na plikach i stanu
 dokumentu używanego przez GUI; test nie uruchamia X11 ani QEMU.
 
+## Trwała podmiana przez `rename --fsync` na hoście
+
+`make check-rename-fsync-host` kompiluje rzeczywisty `userland/bin/rename.c` z
+linkerowym `--wrap=fsync` i `--wrap=rename`, a następnie uruchamia go na plikach
+w katalogu tymczasowym. Wrapper rozpoznaje deskryptor katalogu przez `fstat` i
+`S_ISDIR`, więc test nie zależy od kolejności wywołań ani numerów deskryptorów.
+Operacje, których test nie wstrzykuje, trafiają do funkcji systemowych.
+
+Test wymaga dla sukcesu kolejności `fsync` pliku, `rename`, `fsync` katalogu,
+statusu 0 i dokładnych bajtów celu. Przy wymuszonym `EIO` pliku oczekuje statusu
+1, diagnostyki `rename: fsync source`, braku `rename` oraz niezmienionych obu
+plików. Przy `EIO` katalogu oczekuje statusu 1 i diagnostyki
+`rename: fsync directory`, ale także potwierdza, że podmiana już nastąpiła:
+źródło zniknęło, a cel zawiera nowe dane. Ten ostatni stan nie jest traktowany
+jako dowód trwałości na dysku. `check-installer-m3-host` uruchamia ten test
+przed pozostałą kwalifikacją hostową.
+
 ## Desktopowy initramfs na hoście
 
 `make check-installer-desktop-payload` buduje w razie potrzeby `build/initramfs.tar`

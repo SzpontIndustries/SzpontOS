@@ -130,8 +130,16 @@ check-szpontedit-host:
 		-Wl,--wrap=mkstemp,--wrap=write,--wrap=close,--wrap=fsync,--wrap=fstat,--wrap=fchmod,--wrap=rename -o "$$tmp/test"; \
 		(cd "$$tmp" && ./test)
 
+.PHONY: check-rename-fsync-host
+check-rename-fsync-host:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		cc -std=c17 -Wall -Wextra -D_GNU_SOURCE -Dmain=rename_program_main -c userland/bin/rename.c -o "$$tmp/rename.o"; \
+		cc -std=c17 -Wall -Wextra -D_GNU_SOURCE -c scripts/tests/rename_fsync.c -o "$$tmp/test.o"; \
+		cc "$$tmp/rename.o" "$$tmp/test.o" -Wl,--wrap=fsync,--wrap=rename -o "$$tmp/test"; \
+		"$$tmp/test"
+
 .PHONY: check-partitions-host check-installer-m3-host
-check-installer-m3-host:
+check-installer-m3-host: check-rename-fsync-host
 	@python3 scripts/test_installer_m3.py
 
 check-partitions-host:
