@@ -188,6 +188,8 @@ def boot_mutation_checks(build, image, folder, parts, code, template):
                 require("Short read or I/O error loading PT_LOAD" in guest.boot, "ELF segment read error was ignored")
             if case in DIRECTORY_CASES or case in INIT_CASES or case in LIBRARY_CASES:
                 reason = "executable /bin/init" if case in INIT_CASES else "mount directories"
+                if case == "bin-symlink":
+                    reason = "directory /bin"
                 if case in LIBRARY_CASES:
                     reason = f"library {LIBRARY_CASES[case][0]}"
                 require(f"[BOOT] Missing or invalid {reason}; using rescue" in guest.boot and

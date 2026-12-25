@@ -2,6 +2,7 @@
 """Host-only live installer packaging checks; no ISO or VM required."""
 from collections import Counter
 from contextlib import redirect_stdout
+from copy import copy
 import io
 import os
 from pathlib import Path
@@ -30,7 +31,8 @@ MAX_PATH = MAX_COMPONENT + '/' + 'y' * 118
 MOUNT_DIRS = ('dev', 'proc', 'sys', 'tmp', 'run', 'rescue', 'mnt', 'var/run')
 
 # Mode, UID, GID and generator diagnostic (None means valid).
-ETC_CASES = (
+BOOT_PATHS = ('etc', 'bin', 'bin/init')
+BOOT_CASES = (
     (0o755, 0, 0, None),
     (0o750, 0, 0, None),
     (0o755, 1000, 0, 'UID 1000'),
@@ -103,6 +105,7 @@ def invalid_manifests():
         yield name, []
         yield name, [(name, 'd')]
     yield 'bin/init', [('bin/init', 'l')]
+    yield 'bin/init', [('bin/init', 'f')]
     yield 'bin/sh', [('bin/sh', 'f')]
 
 
@@ -292,17 +295,17 @@ class InstallerPayload(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, 'invalid or duplicate install path'):
                         deployment_manifest(self.root, members + dirs)
-        without_etc = [m for m in members if m.name != 'etc']
-        for mode, uid, gid, reason in ETC_CASES:
-            with self.subTest(mode=oct(mode), uid=uid, gid=gid):
-                etc = tarfile.TarInfo('etc')
-                etc.type = tarfile.DIRTYPE
-                etc.mode, etc.uid, etc.gid = mode, uid, gid
-                if reason is None:
-                    deployment_manifest(self.root, without_etc + [etc])
-                else:
-                    with self.assertRaisesRegex(ValueError, f'etc: .*{reason}'):
-                        deployment_manifest(self.root, without_etc + [etc])
+        for path in BOOT_PATHS:
+            item = copy(next(m for m in members if m.name == path))
+            changed = [m for m in members if m.name != path] + [item]
+            for mode, uid, gid, reason in BOOT_CASES:
+                with self.subTest(path=path, mode=oct(mode), uid=uid, gid=gid):
+                    item.mode, item.uid, item.gid = mode, uid, gid
+                    if reason is None:
+                        deployment_manifest(self.root, changed)
+                    else:
+                        with self.assertRaisesRegex(ValueError, f'^{path}: .*{reason}'):
+                            deployment_manifest(self.root, changed)
         for library, target, reason in LIBRARY_CASES:
             with self.subTest(library=library, target=target):
                 link = tarfile.TarInfo(library)

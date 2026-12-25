@@ -1268,13 +1268,22 @@ METADATA_CASES = {
     # The ISO manifest records /etc as 0755 but excludes the generated fstab.
     "etc-0750": MetadataCase("/etc", "mode", 0o750, "committed", "disk", "etc-mode"),
     "fstab-0600": MetadataCase(FSTAB, "mode", 0o600, "committed", "disk", "match"),
+    # Boot trust is independent of both installation identity and exact ISO modes.
+    "bin-uid": MetadataCase("/bin", "uid", 1000, "committed", "rescue", "bin-mode"),
+    "bin-group-write": MetadataCase("/bin", "mode", 0o775, "committed", "rescue", "bin-mode"),
+    "bin-0750": MetadataCase("/bin", "mode", 0o750, "committed", "disk", "bin-mode"),
+    "init-gid": MetadataCase(INIT, "gid", 1000, "committed", "rescue", "init-mode"),
+    "init-other-write": MetadataCase(INIT, "mode", 0o757, "committed", "rescue", "init-mode"),
+    "init-0750": MetadataCase(INIT, "mode", 0o750, "committed", "disk", "init-mode"),
 }
 
 
 def mutate_metadata(root, case, guid):
     spec = METADATA_CASES[case]
-    expected = {path: inode(root, path)[:5] for path in ("/etc", FSTAB)}
-    require(expected["/etc"][1:] == ("directory", 0o755, 0, 0), "unexpected original /etc metadata")
+    expected = {path: inode(root, path)[:5] for path in ("/etc", FSTAB, "/bin", INIT)}
+    for path in ("/etc", "/bin", INIT):
+        kind = "regular" if path == INIT else "directory"
+        require(expected[path][1:] == (kind, 0o755, 0, 0), f"unexpected original {path} metadata")
     check_fstab(root, guid)
     number, kind, mode, uid, gid = expected[spec.path]
     fields = dict(mode=mode, uid=uid, gid=gid)
@@ -1516,6 +1525,8 @@ def check_root_output(output, diagnosis, comparison, additional=None, *, profile
     expected_errors = {
         "failed": [f"szpontinstall: /install{path}: content verification failed"],
         "etc-mode": ["szpontinstall: /install/etc: mode or owner verification failed"],
+        "bin-mode": ["szpontinstall: /install/bin: mode or owner verification failed"],
+        "init-mode": ["szpontinstall: /install/bin/init: mode or owner verification failed"],
     }
     lines = output.splitlines()
     require([line for line in lines if "File comparison profile:" in line] == [f"File comparison profile: {profile}"], output)
@@ -1864,6 +1875,9 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
             with UefiGuest(iso.parent, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
                 if disk_boot:
                     check_disk_boot(guest, guid, "/dev/sda2")
+                elif metadata and metadata.path in ("/bin", INIT):
+                    kind = "directory" if metadata.path == "/bin" else "executable"
+                    check_rescue(guest, f"[BOOT] Missing or invalid {kind} {metadata.path}; using rescue")
                 elif name == "library":
                     check_rescue(guest, f"[BOOT] Missing or invalid library {LIBRARY_CASES[case][0]}; using rescue")
                 else:
@@ -2511,7 +2525,7 @@ def main():
     scenario.add_argument("--fstab-rescue", dest="rescue", action="store_const", const="fstab",
                           help="boot extended and rejected root fstabs")
     scenario.add_argument("--metadata-rescue", dest="rescue", action="store_const", const="metadata",
-                          help="inspect, verify and boot /etc and fstab inode variants")
+                          help="inspect, verify and boot /etc, fstab, /bin and init inode variants")
     scenario.add_argument("--library-rescue", dest="rescue", action="store_const", const="library",
                           help="boot valid and rejected installed library links")
     scenario.add_argument("--duplicate-root-inspection", action="store_true",

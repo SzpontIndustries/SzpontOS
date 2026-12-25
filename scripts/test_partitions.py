@@ -401,7 +401,7 @@ def profile_arguments_host(work, binary):
 def deployment_host(folder, binary):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
-    from test_installer_payload import (ETC_CASES, LIBRARY_CASES, MAX_PATH, MOUNT_DIRS,
+    from test_installer_payload import (BOOT_CASES, BOOT_PATHS, LIBRARY_CASES, MAX_PATH, MOUNT_DIRS,
                                         add_library_targets, depth_cases, invalid_manifests)
     work = folder / 'deploy-host'
     profile_arguments_host(work, binary)
@@ -412,6 +412,8 @@ def deployment_host(folder, binary):
                  'etc/rc', 'etc/ttys', 'tmp/session'):
         (live / name).write_bytes(bytes(range(256)) * 131)
         (live / name).chmod(0o751)
+    for name in BOOT_PATHS:
+        (live / name).chmod(0o755)  # Both inspection copies must match the archived modes.
     (live / 'lib/libpthread.so').symlink_to('libc.so')
     add_library_targets(live)
     (live / 'etc/fstab').write_text('/dev/live /home ext2 ro 0 0\n')
@@ -419,10 +421,11 @@ def deployment_host(folder, binary):
     manifest = live / 'etc/szpontinstall.manifest'
     with tarfile.open(work / 'live.tar', 'w') as archive:
         for path in live.iterdir():
-            archive.add(path, arcname=path.name, filter=lambda info: fix_ownership(info) if info.name == 'etc' else info)
+            archive.add(path, arcname=path.name, filter=lambda info: fix_ownership(info) if info.name in BOOT_PATHS else info)
         members = archive.getmembers()
-        etc_info = archive.getmember('etc')
-        require(etc_info.isdir() and (etc_info.uid, etc_info.gid, etc_info.mode) == (0, 0, 0o755), 'archive /etc metadata')
+        for name in BOOT_PATHS:
+            info = archive.getmember(name)
+            require((info.uid, info.gid, info.mode) == (0, 0, 0o755), f'archive /{name} metadata')
         original = deployment_manifest(live, members)
         require(b'etc/szpontinstall.commit' not in original, 'live commit included in manifest')
         manifest.write_bytes(original)
@@ -659,19 +662,19 @@ def deployment_host(folder, binary):
                     and 'was not modified' in result.stderr and 'GPT: writing' not in result.stdout
                     and sparse_digest(image) == before, f'depth {len(chain)}: {result}')
         shutil.rmtree(live / chain[0])
+    for name in BOOT_PATHS:
+        for mode, uid, gid, reason in BOOT_CASES:
+            write_rows([row[:2] + (mode, uid, gid) + row[5:] if row[6].rstrip(b'\0') == name.encode()
+                        else row for row in rows])
+            if reason is None:
+                check_preflight()
+                continue
+            for command in (('--verify-source',), *install_commands):
+                result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+                require(result.returncode == 1 and f'{name}: invalid manifest entry' in result.stderr and
+                        'GPT: writing' not in result.stdout and not os.path.lexists(mountpoint) and
+                        sparse_digest(image) == before, f'{name} {mode:04o} {uid}:{gid}: {result}')
     image.unlink()
-
-    without_etc = [row for row in rows if row[6].rstrip(b'\0') != b'etc']
-    for mode, uid, gid, reason in ETC_CASES:
-        write_rows(without_etc + [(0, 0, mode, uid, gid, b'd', b'etc', b'')])
-        if reason is None:
-            check_preflight()
-            continue
-        for command in (('--verify-source',), preflight, ('--deploy', *args[1:]), args):
-            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
-            require(result.returncode == 1 and 'etc: invalid manifest entry' in result.stderr and
-                    'GPT: writing' not in result.stdout and not os.path.lexists(mountpoint),
-                    f'etc {mode:04o} {uid}:{gid}: {result}')
 
     for library, target, reason in LIBRARY_CASES:
         path = live / library
@@ -732,7 +735,6 @@ def deployment_host(folder, binary):
             (child / key).write_text(f'{value}\n')
     etc = work / 'inspected/etc'
     shutil.copytree(live, etc.parent, symlinks=True, ignore=shutil.ignore_patterns('szpontinstall'))
-    etc.chmod(0o755)  # Match the archived directory regardless of the host umask.
     (etc.parent / 'home').mkdir(exist_ok=True)
     (etc.parent / 'home/notes').write_text('user data\n')
     (etc / 'fstab').write_text(f'PARTUUID={uuid.UUID(int=2)} / ext2 rw 0 1\n# local settings\n')
@@ -763,7 +765,6 @@ def verify_all_cli(work, image, guid, offset):
     shutil.rmtree(inspected)
     shutil.copytree(work / 'live', inspected, symlinks=True, ignore=shutil.ignore_patterns('szpontinstall'))
     etc = inspected / 'etc'
-    etc.chmod(0o755)
     (etc / 'fstab').write_text(f'PARTUUID={guid} / ext2 rw 0 1\n')
     (etc / 'szpontinstall.commit').write_text(f'SZPONTINSTALL 1\nPARTUUID={guid}\n')
     for name in ('fstab', 'szpontinstall.commit'):

@@ -7,16 +7,20 @@
 #define INSTALL_FSTAB_LIMIT 4096
 #define INSTALL_FSTAB_FORMAT "PARTUUID=%s / ext2 rw 0 1\n"
 
-static inline bool valid_etc_permissions(uid_t uid, gid_t gid, mode_t mode) {
+static inline bool valid_boot_permissions(uid_t uid, gid_t gid, mode_t mode) {
     return uid == 0 && gid == 0 && !(mode & 0022);
 }
 
-static inline bool valid_etc_metadata(const struct stat *st) {
-    return S_ISDIR(st->st_mode) && valid_etc_permissions(st->st_uid, st->st_gid, st->st_mode);
+static inline bool valid_boot_directory_metadata(const struct stat *st) {
+    return S_ISDIR(st->st_mode) && valid_boot_permissions(st->st_uid, st->st_gid, st->st_mode);
+}
+
+static inline bool valid_init_metadata(uid_t uid, gid_t gid, mode_t mode, off_t size) {
+    return valid_boot_permissions(uid, gid, mode) && size > 0 && (mode & 0111);
 }
 
 static inline bool valid_fstab_metadata(const struct stat *st) {
-    return S_ISREG(st->st_mode) && st->st_uid == 0 && st->st_gid == 0 && !(st->st_mode & 0022);
+    return S_ISREG(st->st_mode) && valid_boot_permissions(st->st_uid, st->st_gid, st->st_mode);
 }
 
 /* Parse complete records in place. Only the root mount belongs to the
@@ -70,7 +74,7 @@ static inline install_identity_t check_identity_paths(const char *etc, const cha
     install_identity_t result = {.commit = IDENTITY_UNCHECKED, .fstab = IDENTITY_UNCHECKED};
     struct stat st;
     if (lstat(etc, &st)) result.etc = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
-    else result.etc = valid_etc_metadata(&st) ? IDENTITY_VALID : IDENTITY_INVALID;
+    else result.etc = valid_boot_directory_metadata(&st) ? IDENTITY_VALID : IDENTITY_INVALID;
     if (result.etc != IDENTITY_VALID) return result;
 
     result.commit = check_install_commit(commit, uuid);

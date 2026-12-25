@@ -190,13 +190,19 @@ static int validate(install_manifest_t *m, const char *source, install_profile_t
         const entry_t *e = lookup(m, m->count, runtime[i]);
         if (!e || e->kind != 'd') return fail("missing or invalid required manifest entry", runtime[i]);
     }
-    const entry_t *etc = lookup(m, m->count, "etc");
-    if (!etc || etc->kind != 'd' || !valid_etc_permissions(etc->uid, etc->gid, etc->mode))
-        return fail("invalid manifest entry: expected root:root directory without group or other write access", "etc");
+    static const char *const directories[] = {"etc", "bin"};
+    for (unsigned i = 0; i < sizeof(directories) / sizeof(*directories); i++) {
+        const entry_t *e = lookup(m, m->count, directories[i]);
+        if (!e || e->kind != 'd' || !valid_boot_permissions(e->uid, e->gid, e->mode))
+            return fail("invalid manifest entry: expected root:root directory without group or other write access", directories[i]);
+    }
+    const entry_t *init = lookup(m, m->count, "bin/init");
+    if (!init || init->kind != 'f' || !valid_init_metadata(init->uid, init->gid, init->mode, init->size))
+        return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", "bin/init");
     if (validate_library(m, "lib/libc.so") || validate_library(m, "lib/libm.so") ||
         validate_library(m, "lib/libszpontinstall.so")) return -1;
     static const struct { const char *path; bool executable; } required[] = {
-        {"bin/init", true}, {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
+        {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };
     if (profile == PROFILE_DESKTOP) {
         static const char *const programs[] = {"usr/bin/startx", "usr/bin/Xorg", "usr/bin/szpontlogin",

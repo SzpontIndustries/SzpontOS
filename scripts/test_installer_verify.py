@@ -499,6 +499,7 @@ class VerificationTest(unittest.TestCase):
             etc.mkdir(parents=True)
             etc.chmod(0o755)
             (source / "bin").mkdir()
+            (source / "bin").chmod(0o755)
             (source / "bin/init").write_bytes(b"\x7fELF\0init")
             (source / "bin/init").chmod(0o755)
             desktop = "/usr/bin/szpontdesktop"
@@ -511,7 +512,7 @@ class VerificationTest(unittest.TestCase):
                 entry.chmod(0o644)
             base = folder / "base.img"
             subprocess.run(["mke2fs", "-q", "-t", "ext2", "-d", source, base, "8M"], check=True)
-            commands = [f"set_inode_field {path} {field} 0\n" for path in ("/etc", MARKER, FSTAB)
+            commands = [f"set_inode_field {path} {field} 0\n" for path in ("/etc", MARKER, FSTAB, "/bin", "/bin/init")
                         for field in ("uid", "gid")]
             subprocess.run(["debugfs", "-w", "-f", "-", base], input="".join(commands), text=True, check=True)
             root = folder / "root.img"
@@ -539,6 +540,22 @@ class VerificationTest(unittest.TestCase):
                         check_missing(root, FSTAB, MARKER)
                     else:
                         self.assertEqual(contents(root, FSTAB), f"PARTUUID={wrong} / ext2 rw 0 1\n".encode())
+
+            for case, path, fields, boot, comparison in (
+                    ("bin-uid", "/bin", (0o755, 1000, 0), "rescue", "bin-mode"),
+                    ("bin-group-write", "/bin", (0o775, 0, 0), "rescue", "bin-mode"),
+                    ("bin-0750", "/bin", (0o750, 0, 0), "disk", "bin-mode"),
+                    ("init-gid", "/bin/init", (0o755, 0, 1000), "rescue", "init-mode"),
+                    ("init-other-write", "/bin/init", (0o757, 0, 0), "rescue", "init-mode"),
+                    ("init-0750", "/bin/init", (0o750, 0, 0), "disk", "init-mode")):
+                with self.subTest(case=case):
+                    shutil.copyfile(base, root)
+                    mutate_metadata(root, case, guid)
+                    check_ext2(root)
+                    self.assertEqual(inode(root, path)[2:5], fields)
+                    self.assertEqual(contents(root, "/bin/init"), b"\x7fELF\0init")
+                    spec = METADATA_CASES[case]
+                    self.assertEqual((spec.state, spec.boot, spec.comparison), ("committed", boot, comparison))
 
             for path, mode, safe, state in (("/etc", 0o755, 0o750, "invalid-etc"),
                                             (FSTAB, 0o644, 0o600, "invalid-fstab")):

@@ -179,11 +179,15 @@ static void boot_system_root(char *argv[]) {
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
-    struct stat init_st;
-    if (!is_boot_directory("/newroot/bin") || lstat("/newroot/bin/init", &init_st) ||
-        !S_ISREG(init_st.st_mode) || init_st.st_size <= 0 || !(init_st.st_mode & 0111) ||
-        access("/newroot/bin/init", X_OK)) {
-        fprintf(stderr, "[BOOT] Missing or invalid executable /bin/init; using rescue\n");
+    struct stat st;
+    if (lstat("/newroot/bin", &st) || !valid_boot_directory_metadata(&st))
+        rejected = "directory /bin";
+    else if (lstat("/newroot/bin/init", &st) || !S_ISREG(st.st_mode) ||
+             !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size) ||
+             access("/newroot/bin/init", X_OK))
+        rejected = "executable /bin/init";
+    if (rejected) {
+        fprintf(stderr, "[BOOT] Missing or invalid %s; using rescue\n", rejected);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }

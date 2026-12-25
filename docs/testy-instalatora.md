@@ -586,8 +586,11 @@ Testy UEFI obu obrazów sprawdzają kolejność komunikatów i treść instrukcj
 `scripts/test_installer_payload.py` porównuje oba archiwa bajt po bajcie oraz
 sprawdza treść i uprawnienia `/etc/rc` (`root:root`, `0755`) i dostępność narzędzi.
 
-Dla dowiązania w miejscu `/bin` lub `/bin/init`, pustego `init` i pliku bez bitów wykonywania test
-wymaga komunikatu `[BOOT] Missing or invalid executable /bin/init; using rescue` bez
+Przed przeniesieniem montowań i `pivot_root` PID 1 wymaga rzeczywistego katalogu `/bin`
+i zwykłego, niepustego, wykonywalnego pliku `/bin/init`. Oba muszą należeć do `root:root`
+i nie mogą pozwalać na zapis grupie ani pozostałym użytkownikom. Dowiązanie lub błędne
+metadane katalogu skutkują komunikatem `[BOOT] Missing or invalid directory /bin; using rescue`,
+a błąd pliku — `[BOOT] Missing or invalid executable /bin/init; using rescue`. Test wyklucza
 `Starting /bin/init from`. PID 1 odmontowuje odrzuconą partycję, a powłoka rescue działa
 z `/` na ramfs, bez zamontowanego Ext2.
 
@@ -891,7 +894,9 @@ Po zakończeniu UEFI w każdym z pięciu odrzuconych wariantów host ponownie wy
 
 ## Prawa i właściciele plików
 
-`make check-installer-metadata-rescue` (`--metadata-rescue`, profil `uefi`, GNU `cp` i `dd`) uruchamia etap M3 `metadata-rescue` po jednej instalacji z ISO CLI. W M3 korzysta z istniejącej instalacji. Na każdej z dziesięciu niezależnych kopii sparse `debugfs` zmienia jedno pole i-węzła. Host odczytuje numer, typ, tryb, UID i GID obu i-węzłów oraz treść znacznika i `fstab`, sprawdza Ext2 przez `e2fsck -fn` i porównuje układ GPT z oryginałem. `make check-partitions-host` sprawdza tę samą macierz na małym Ext2 bez QEMU.
+`python3 scripts/test_installer_payload.py` i `make check-partitions-host` sprawdzają osobno `/etc`, `/bin` i `/bin/init`. Generator oraz instalator akceptują `root:root` z trybami `0755` i `0750`, a odrzucają UID 1000, GID 1000, `0775`, `0757` i `0777`. Test instalatora przelicza CRC zmienionego manifestu i sprawdza odmowę przed zapisem GPT oraz niezmieniony obraz dysku.
+
+`make check-installer-metadata-rescue` (`--metadata-rescue`, profil `uefi`, GNU `cp` i `dd`) uruchamia etap M3 `metadata-rescue` po jednej instalacji z ISO CLI. W M3 korzysta z istniejącej instalacji. Na każdej z szesnastu niezależnych kopii sparse `debugfs` zmienia jedno pole i-węzła. Host odczytuje numer, typ, tryb, UID i GID wszystkich czterech i-węzłów oraz treść znacznika i `fstab`, sprawdza Ext2 przez `e2fsck -fn` i porównuje układ GPT z oryginałem. `make check-partitions-host` sprawdza tę samą macierz na małym Ext2 bez QEMU.
 
 | Ścieżka | Osobne zmiany | Diagnoza ISO | `--verify` | Rozruch bez ISO |
 | --- | --- | --- | --- | --- |
@@ -899,8 +904,11 @@ Po zakończeniu UEFI w każdym z pięciu odrzuconych wariantów host ponownie wy
 | `/etc/fstab` | UID 1000, GID 1000, `0664`, `0646` | `invalid-fstab` | 1, bez porównania plików | rescue ze wskazaniem `/etc/fstab` |
 | `/etc` | `0750` | `committed` | 1, tryb `/install/etc` różni się od `0755` w manifeście ISO | start z `/dev/sda2` |
 | `/etc/fstab` | `0600` | `committed` | 0, generowany `fstab` nie należy do manifestu | start z `/dev/sda2` |
+| `/bin` | UID 1000, `0775` | `committed` | 1, różnica metadanych `/install/bin` | rescue ze wskazaniem `/bin` |
+| `/bin/init` | GID 1000, `0757` | `committed` | 1, różnica metadanych `/install/bin/init` | rescue ze wskazaniem `/bin/init` |
+| `/bin`, `/bin/init` | `0750` osobno | `committed` | 1, tryb różni się od `0755` w ISO | start z `/dev/sda2` |
 
-Każda kopia przechodzi dwie pary `--inspect` i `--verify` w jednej sesji ISO. Po każdej komendzie test wyklucza pozostawienie montowania Ext2 lub katalogu `/install`. Po pierwszej parze i po wyłączeniu gościa porównuje SHA-256 całego dysku z wartością sprzed sesji. Dopiero potem uruchamia tę samą kopię przez OVMF. Logi i parametry QEMU: `build/cli/partitions-installer-inspect-metadata-<wariant>.{log,json}` i `build/cli/uefi-4cpu-installer-metadata-<wariant>.{log,json}`. Warianty mają prefiks `etc-` lub `fstab-` i końcówkę `uid`, `gid`, `group-write`, `other-write` albo odpowiednio `0750` lub `0600`.
+Każda kopia przechodzi dwie pary `--inspect` i `--verify` w jednej sesji ISO. Po każdej komendzie test wyklucza pozostawienie montowania Ext2 lub katalogu `/install`. Po pierwszej parze i po wyłączeniu gościa porównuje SHA-256 całego dysku z wartością sprzed sesji. Dopiero potem uruchamia tę samą kopię przez OVMF. Po odmowie sprawdza `/` na ramfs, brak montowań Ext2 i działanie `uname -s` w rescue. Logi i parametry QEMU: `build/cli/partitions-installer-inspect-metadata-<wariant>.{log,json}` i `build/cli/uefi-4cpu-installer-metadata-<wariant>.{log,json}`. Warianty mają prefiks `etc-`, `fstab-`, `bin-` lub `init-` i końcówkę `uid`, `gid`, `group-write`, `other-write`, `0750` lub `0600`.
 
 ## Dowiązania bibliotek
 

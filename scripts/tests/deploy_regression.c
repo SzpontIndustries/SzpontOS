@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <stdbool.h>
 
 static int short_write, target_opens, interrupt_read;
 static ino_t unreadable;
@@ -101,6 +102,11 @@ static int mock_fstat(int fd, struct stat *st) {
 }
 
 static unsigned marker_checks, table_checks;
+static bool boot_binary_path(const char *path) {
+    return !strcmp(path, TARGET "/bin") || !strcmp(path, TARGET "/bin/init") ||
+           !strcmp(path, "target/bin") || !strcmp(path, "target/bin/init");
+}
+
 static int mock_lstat(const char *path, struct stat *st) {
     if (!strcmp(path, MARKER)) marker_checks++;
     if (!strcmp(path, TARGET "/etc/fstab")) table_checks++;
@@ -109,7 +115,7 @@ static int mock_lstat(const char *path, struct stat *st) {
     int rc = lstat(path, st);
     if (!rc && (!strcmp(path, TARGET "/etc") || !strcmp(path, "target/etc"))) mock_metadata(st, etc_path);
     if (!rc && fault == WRONG_OWNER && !strcmp(path, TARGET "/bin/sh")) st->st_uid++;
-    if (!rc && !strcmp(path, MARKER)) st->st_uid = st->st_gid = 0;
+    if (!rc && (!strcmp(path, MARKER) || boot_binary_path(path))) st->st_uid = st->st_gid = 0;
     if (!rc && (!strcmp(path, TARGET "/etc/fstab") || !strcmp(path, "target/etc/fstab") ||
                 !strcmp(path, "test-fstab"))) {
         fstab_inode = st->st_ino;
@@ -128,7 +134,7 @@ static int mock_mkdir(const char *path, mode_t mode) {
 }
 
 static int mock_chown(const char *path, uid_t uid, gid_t gid) {
-    if (!strcmp(path, TARGET "/etc") || !strcmp(path, "target/etc") || !strcmp(path, MARKER) ||
+    if (boot_binary_path(path) || !strcmp(path, TARGET "/etc") || !strcmp(path, "target/etc") || !strcmp(path, MARKER) ||
         !strcmp(path, TARGET "/etc/fstab") || !strcmp(path, "target/etc/fstab")) {
         assert(!uid && !gid);
         if (!strcmp(path, MARKER)) {
