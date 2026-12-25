@@ -74,6 +74,7 @@ RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS) + VOLATILE_PREFIXES
 GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit')
 MANIFEST = 'etc/szpontinstall.manifest'
 CLI_MANIFEST = 'cli.manifest'
+DEPLOYMENT_RECORD = struct.Struct('<IIHHHc256s104sx')
 
 
 def validate_library(entries, library):
@@ -169,10 +170,7 @@ def validate_deployment(members):
             raise ValueError(f'missing or invalid required install entry: {os.fsdecode(path)}')
 
 
-def deployment_manifest(source_dir, members):
-    """SZDEP001: little-endian count, CRC32, then sorted install_deploy records."""
-    record = struct.Struct('<IIHHHc256s104sx')
-    records = bytearray()
+def deployment_members(members):
     # Leave live state and stale disk identities out of the target tree.
     selected = []
     for item in members:
@@ -182,23 +180,31 @@ def deployment_manifest(source_dir, members):
         selected.append(item)
     selected.sort(key=lambda item: os.fsencode(item.name))
     validate_deployment(selected)
-    for item in selected:
-        path = os.fsencode(item.name)
-        link = b''
-        crc = 0
-        if item.isdir():
-            kind = b'd'
-        elif item.issym() or item.islnk():  # initramfs exposes both as links
-            kind = b'l'
-            link = os.fsencode(item.linkname)
-        else:
-            kind = b'f'
-            with open(os.path.join(source_dir, item.name), 'rb') as src:
-                while chunk := src.read(65536):
-                    crc = zlib.crc32(chunk, crc)
-        records.extend(record.pack(item.size, crc, item.mode & 0o7777,
-                                   item.uid, item.gid, kind, path, link))
-    return struct.pack('<8sII', b'SZDEP001', len(records) // record.size, zlib.crc32(records)) + records
+    return selected
+
+
+def deployment_record(source_dir, item):
+    link = b''
+    crc = 0
+    if item.isdir():
+        kind = b'd'
+    elif item.issym() or item.islnk():  # initramfs exposes both as links
+        kind = b'l'
+        link = os.fsencode(item.linkname)
+    else:
+        kind = b'f'
+        with open(os.path.join(source_dir, item.name), 'rb') as src:
+            while chunk := src.read(65536):
+                crc = zlib.crc32(chunk, crc)
+    return DEPLOYMENT_RECORD.pack(item.size, crc, item.mode & 0o7777,
+                                  item.uid, item.gid, kind, os.fsencode(item.name), link)
+
+
+def assemble_manifest(records):
+    """SZDEP001: little-endian count, CRC32, then sorted install_deploy records."""
+    count = len(records) // DEPLOYMENT_RECORD.size
+    return struct.pack('<8sII', b'SZDEP001', count, zlib.crc32(records)) + records
+
 
 def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
@@ -210,6 +216,28 @@ def cli_members(members):
             yield item
         elif item.isdir() and (not item.name.startswith('usr/') or item.name in ('usr/bin', 'usr/lib', 'usr/sbin', 'usr/tbin', 'usr/share')):
             yield item
+
+
+def deployment_manifests(source_dir, members, *, full_iso):
+    selected = deployment_members(members)
+    cli_names = set()
+    if full_iso:
+        subset = list(cli_members(selected))
+        validate_deployment(subset)
+        cli_names = {item.name for item in subset}
+
+    records = bytearray()
+    cli_records = bytearray()
+    for item in selected:
+        record = deployment_record(source_dir, item)
+        records.extend(record)
+        if item.name in cli_names:
+            cli_records.extend(record)
+    return assemble_manifest(records), assemble_manifest(cli_records) if full_iso else None
+
+
+def deployment_manifest(source_dir, members):
+    return deployment_manifests(source_dir, members, full_iso=False)[0]
 
 
 def optimize_rootfs(source_dir):
@@ -330,9 +358,9 @@ def create_initramfs(source_dir, output_file, *, kernel, efi, cli=False, test_na
                     print(f"  + {arcname}")
 
         add_boot_dirs(tar)
-        data = deployment_manifest(source_dir, tar.getmembers())
-        if not cli:
-            payload[CLI_MANIFEST] = deployment_manifest(source_dir, cli_members(tar.getmembers()))
+        data, cli_data = deployment_manifests(source_dir, tar.getmembers(), full_iso=not cli)
+        if cli_data is not None:
+            payload[CLI_MANIFEST] = cli_data
         manifest = tarfile.TarInfo(MANIFEST)
         manifest.size = len(data)
         manifest.mode = 0o444

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host-only live installer packaging checks; no ISO or VM required."""
+from collections import Counter
 from contextlib import redirect_stdout
 import io
 import os
@@ -10,11 +11,12 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, check_full_iso_manifests, read_manifest
-from make_initramfs import (ESP_BUDGET, create_initramfs, deployment_manifest,
-                            installer_payload, validate_deployment)
+from make_initramfs import (ESP_BUDGET, cli_members, create_initramfs, deployment_manifest,
+                            deployment_manifests, installer_payload, validate_deployment)
 from make_system_disk import rescue_archive
 from rescue_archive import add_boot_dirs, fix_ownership
 from test_installer_uefi import manifest_count
@@ -235,16 +237,39 @@ class InstallerPayload(unittest.TestCase):
                     self.assertIn(b'x11_enable="NO"', rescue.extractfile('etc/rc.conf').read())
                     self.assertNotIn('usr/bin/szpontinstall', rescue.getnames())
 
+    def archive_members(self):
+        with tarfile.open(fileobj=io.BytesIO(), mode='w') as archive:
+            for path in self.root.iterdir():
+                archive.add(path, arcname=path.name, filter=fix_ownership)
+            add_boot_dirs(archive)
+            return archive.getmembers()
+
+    def test_shared_manifest_reads(self):
+        (self.root / 'etc/duży').write_bytes(b'x' * 65537)
+        members = self.archive_members()
+        with patch('builtins.open', wraps=open) as opened:
+            main, cli = deployment_manifests(self.root, reversed(members), full_iso=True)
+        reads = Counter(Path(call.args[0]).relative_to(self.root).as_posix()
+                        for call in opened.call_args_list)
+        files = {m.name for m in members if m.isfile() and m.name != 'etc/fstab'}
+        self.assertEqual(reads, Counter(files))
+        self.assertEqual(main, deployment_manifest(self.root, members))
+        self.assertEqual(cli, deployment_manifest(self.root, cli_members(members)))
+
+        # The full tree resolves this link, but CLI excludes its target.
+        (self.root / 'lib/libm.so').unlink()
+        (self.root / 'lib/libm.so').symlink_to('/usr/lib/extra.so.1')
+        members = self.archive_members()
+        deployment_manifest(self.root, members)
+        with self.assertRaisesRegex(ValueError, 'lib/libm.so.*missing target'):
+            deployment_manifests(self.root, members, full_iso=True)
+
     def test_deployment_contract(self):
         add_library_targets(self.root)
         (self.root / MAX_PATH).mkdir(parents=True)
         (self.root / 'lib/libpthread.so').unlink(missing_ok=True)
         (self.root / 'lib/libpthread.so').symlink_to('libc.so')
-        with tarfile.open(fileobj=io.BytesIO(), mode='w') as archive:
-            for path in self.root.iterdir():
-                archive.add(path, arcname=path.name, filter=fix_ownership)
-            add_boot_dirs(archive)
-            members = [m for m in archive.getmembers() if m.name != 'etc/fstab']
+        members = [m for m in self.archive_members() if m.name != 'etc/fstab']
         data = deployment_manifest(self.root, members)
         paths = [row[0].rstrip(b'\0') for row in self.records(data, b'SZDEP001', '<15x256s105x')]
         self.assertIn(os.fsencode(MAX_PATH), paths)
