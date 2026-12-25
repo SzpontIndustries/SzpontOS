@@ -34,16 +34,29 @@ from test_kernel import require
 from uefi_tools import DependencyError, check_tools
 
 
-INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
+def installer_command(operation, disk=None, *, confirm_erase=None, profile=None):
+    args = ["/usr/bin/szpontinstall", operation]
+    if operation != "--verify-source":
+        if not disk:
+            raise ValueError(f"{operation} requires a target disk")
+        args.extend(("--disk", disk))
+        if confirm_erase is not None:
+            args.extend(("--confirm-erase", confirm_erase))
+    if profile is not None:
+        args.extend(("--profile", profile))
+    return " ".join(args)
+
+
+INSTALL = installer_command("--install", "/dev/sda", confirm_erase="/dev/sda")
+DEPLOY = installer_command("--deploy", "/dev/sda", confirm_erase="/dev/sda")
+PREFLIGHT = installer_command("--preflight", "/dev/sda")
+VERIFY_SOURCE = installer_command("--verify-source")
+INSPECT = installer_command("--inspect", "/dev/sda")
+VERIFY = installer_command("--verify", "/dev/sda")
+VERIFY_ESP = installer_command("--verify-esp", "/dev/sda")
+VERIFY_ALL = installer_command("--verify-all", "/dev/sda")
 WIZARD_INPUT = ("echo {number} > /tmp/wizard-input; echo {profile} >> /tmp/wizard-input; "
                 "echo {disk} >> /tmp/wizard-input; /usr/bin/szpontinstall --interactive < /tmp/wizard-input")
-DEPLOY = INSTALL.replace("--install", "--deploy")
-PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
-VERIFY_SOURCE = "/usr/bin/szpontinstall --verify-source"
-INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
-VERIFY = "/usr/bin/szpontinstall --verify --disk /dev/sda"
-VERIFY_ESP = "/usr/bin/szpontinstall --verify-esp --disk /dev/sda"
-VERIFY_ALL = "/usr/bin/szpontinstall --verify-all --disk /dev/sda"
 LIMINE_CONFIG = "boot/limine/limine.conf"
 INIT = "/bin/init"
 DESKTOP = "/usr/bin/szpontdesktop"
@@ -333,9 +346,9 @@ def check_manifest_refusal(guest, disks, profile):
     # Only the live RAM copy is changed; the wizard reuses this guest.
     with saved_live_file(guest, manifest, f"/tmp/{profile}.saved"):
         guest.command(f"echo invalid > {manifest}")
-        guest.command(f"/usr/bin/szpontinstall --verify-source --profile {other}", timeout=300)
-        for operation in (PREFLIGHT, INSTALL):
-            command = f"{operation} --profile {profile}"
+        guest.command(installer_command("--verify-source", profile=other), timeout=300)
+        for command in (installer_command("--preflight", "/dev/sda", profile=profile),
+                        installer_command("--install", "/dev/sda", confirm_erase="/dev/sda", profile=profile)):
             output = guest.command(command, status=1)
             require(f"{manifest}: cannot load manifest: invalid header, length or checksum" in output and
                     "source verification failed; target /dev/sda was not modified" in output, output)
@@ -1831,9 +1844,7 @@ def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=
                         profile="cli", path=INIT):
     require(profile in ("cli", "desktop"), f"unknown verification profile: {profile}")
     require(full_iso or profile == "cli", "desktop verification requires the full ISO")
-    command = VERIFY_ALL
-    if full_iso:
-        command += f" --profile {profile}"
+    command = installer_command("--verify-all", "/dev/sda", profile=profile if full_iso else None)
     with tarfile.open(iso.parent / "initramfs.tar") as live:
         count = manifest_count(live, profile, full_iso=full_iso)
     before = fingerprint(image)
@@ -2313,11 +2324,11 @@ def check_source_refusals(guest, target, disks):
         require('szpontos-box' in original.splitlines(), original)
         # Preserve the 12 ASCII bytes plus newline so only the content check fails.
         guest.command('echo szpontos-alt > /etc/hostname')
-        for operation in (VERIFY_SOURCE, PREFLIGHT, INSTALL):
-            command = operation.replace('/dev/sda', target)
+        for command in (VERIFY_SOURCE, installer_command("--preflight", target),
+                        installer_command("--install", target, confirm_erase=target)):
             output = guest.command(command, status=1, timeout=300)
             require('szpontinstall: /etc/hostname: content verification failed' in output.splitlines(), output)
-            if operation != VERIFY_SOURCE:
+            if command != VERIFY_SOURCE:
                 require(f'szpontinstall: source verification failed; target {target} was not modified'
                         in output.splitlines(), output)
             check_refusal_effects(guest, command, output, disks)
@@ -2326,7 +2337,7 @@ def check_source_refusals(guest, target, disks):
 
 
 def check_confirmation_refusals(guest, target, disks):
-    mismatch = INSTALL.replace('/dev/sda', target, 1)
+    mismatch = installer_command("--install", target, confirm_erase="/dev/sda")
     wizard = wizard_input(1, number=2, disk='/dev/sda')
     for command, status in ((mismatch, 2), (wizard, 1)):
         output = guest.command(command, status=status, timeout=300)
@@ -2347,9 +2358,9 @@ def check_confirmation_refusals(guest, target, disks):
 
 def preflight(iso, image):
     target = "/dev/sdb"
-    probe = PREFLIGHT.replace("/dev/sda", target)
-    install = INSTALL.replace("/dev/sda", target)
-    deploy = DEPLOY.replace("/dev/sda", target)
+    probe = installer_command("--preflight", target)
+    install = installer_command("--install", target, confirm_erase=target)
+    deploy = installer_command("--deploy", target, confirm_erase=target)
     wizard = wizard_input(1, number=2, disk=target)
     small = adjacent_disk(image.parent)
     size = small.stat().st_size
@@ -2359,8 +2370,9 @@ def preflight(iso, image):
     before = fingerprint(image)
     disks = (('/dev/sda', small, size, untouched), (target, image, target_size, before))
     with Guest(iso, "installer-preflight", [small, image], 512) as guest:
-        for operation in (VERIFY_SOURCE, probe, install):
-            command = operation + ' --profile desktop'
+        for command in (installer_command("--verify-source", profile="desktop"),
+                        installer_command("--preflight", target, profile="desktop"),
+                        installer_command("--install", target, confirm_erase=target, profile="desktop")):
             output = guest.command(command, status=1)
             require('desktop profile unavailable; use the full ISO' in output and
                     'usr/bin/startx: missing or invalid desktop executable' in output, output)
@@ -2382,7 +2394,7 @@ def preflight(iso, image):
             require(match and 0 < int(match[1]) <= int(match[2]), output)
         require(not any(stage in output for stage in STAGES[1:]), output)
         require(fingerprint(image) == before, "successful preflight modified target")
-        guest.command(install.split(' --confirm-erase')[0], status=2)
+        guest.command(installer_command("--install", target), status=2)
         check_confirmation_refusals(guest, target, disks)
         guest.command('echo occupied > /install')
         for command in (probe, install, deploy):

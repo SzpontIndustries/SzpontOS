@@ -1297,6 +1297,37 @@ class ReplacementCounts(unittest.TestCase):
             disk_test.check_replacement_counts(self.report((996, 98), (996, 98)))
 
 
+class InstallerCommands(unittest.TestCase):
+    def test_disk_commands(self):
+        for operation, disk, confirmation, expected in (
+                ('--preflight', '/dev/sda', None, '/usr/bin/szpontinstall --preflight --disk /dev/sda'),
+                ('--preflight', '/dev/sdb', None, '/usr/bin/szpontinstall --preflight --disk /dev/sdb'),
+                ('--install', '/dev/sda', '/dev/sda',
+                 '/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda'),
+                ('--install', '/dev/sdb', None, '/usr/bin/szpontinstall --install --disk /dev/sdb'),
+                ('--install', '/dev/sdb', '/dev/sdb',
+                 '/usr/bin/szpontinstall --install --disk /dev/sdb --confirm-erase /dev/sdb'),
+                ('--install', '/dev/sdb', '/dev/sda',
+                 '/usr/bin/szpontinstall --install --disk /dev/sdb --confirm-erase /dev/sda'),
+                ('--deploy', '/dev/sda', '/dev/sda',
+                 '/usr/bin/szpontinstall --deploy --disk /dev/sda --confirm-erase /dev/sda'),
+                ('--deploy', '/dev/sdb', '/dev/sdb',
+                 '/usr/bin/szpontinstall --deploy --disk /dev/sdb --confirm-erase /dev/sdb')):
+            with self.subTest(command=expected):
+                self.assertEqual(installer.installer_command(operation, disk, confirm_erase=confirmation), expected)
+
+    def test_profiles_and_source_scope(self):
+        command = installer.installer_command
+        self.assertEqual(command('--verify-source', '/dev/sdb', confirm_erase='/dev/sda'),
+                         '/usr/bin/szpontinstall --verify-source')
+        self.assertEqual(command('--verify-source', profile='desktop'),
+                         '/usr/bin/szpontinstall --verify-source --profile desktop')
+        self.assertEqual(command('--preflight', '/dev/sda', profile='cli'),
+                         '/usr/bin/szpontinstall --preflight --disk /dev/sda --profile cli')
+        self.assertEqual(command('--install', '/dev/sdb', confirm_erase='/dev/sdb', profile='desktop'),
+                         '/usr/bin/szpontinstall --install --disk /dev/sdb --confirm-erase /dev/sdb --profile desktop')
+
+
 class SecondDiskWizard(unittest.TestCase):
     progress = '''1) /dev/sda
 2) /dev/sdb
@@ -1418,7 +1449,7 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                         f'capacity={installer.SIZE} bytes\nGPT plan:\nExt2 geometry:\nExt2 blocks: required=1 available=2\n'
                         'Ext2 inodes: required=1 available=2\nUEFI resources: valid; ESP capacity sufficient.\n'
                         'Installation ready. No disk changes made.')
-            if cmd in (install, install.replace('--install', '--deploy')):
+            if cmd in (install, '/usr/bin/szpontinstall --deploy --disk /dev/sdb --confirm-erase /dev/sdb'):
                 return '/install: private mountpoint already exists'
             if cmd == 'cat /install':
                 return 'occupied'
@@ -1460,7 +1491,7 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                 call(probe, status=1, timeout=300), call('mount'), call('ls /'),
                 call(install, status=1, timeout=300), call('mount'), call('ls /'),
                 call(self.restore), call(verify, timeout=300),
-                call(probe, timeout=300), call(install.split(' --confirm-erase')[0], status=2),
+                call(probe, timeout=300), call('/usr/bin/szpontinstall --install --disk /dev/sdb', status=2),
                 call(wrong_install, status=2, timeout=300), call('mount'), call('ls /'),
                 call(wrong_wizard, status=1, timeout=300), call('mount'), call('ls /'),
                 call('echo occupied > /install')])
