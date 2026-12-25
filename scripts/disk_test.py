@@ -9,9 +9,12 @@ import shlex
 import signal
 import shutil
 import socket
+import stat
 import struct
 import subprocess
+import sys
 import tarfile
+import tempfile
 import time
 import uuid
 import zlib
@@ -81,6 +84,25 @@ def assemble_image(image, candidate, part, root):
     sparse_range(image, candidate, end, end, image.stat().st_size - end)
 
 
+def publish_guest_artifact(path, data):
+    """Replace one complete artifact without opening the destination for writing."""
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    try:
+        with tmp:
+            tmp.write(data)
+        try:
+            mode = path.lstat().st_mode
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(mode):
+                raise OSError(f"refusing to replace non-regular guest artifact: {path}")
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
+
+
 class Guest:
     boot_timeout = 40
     fatal_serial = None
@@ -113,7 +135,10 @@ class Guest:
         metadata = {**guest_versions(),
                     "profile": "desktop" if desktop else "cli", "firmware": "SeaBIOS", "cpus": cpus, "disk": "AHCI",
                     "logical_sector_size": sector, "command": args}
-        self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
+        self.start(args, metadata)
+
+    def start(self, args, metadata):
+        publish_guest_artifact(self.log.with_suffix(".json"), (json.dumps(metadata, indent=2) + "\n").encode())
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
     def __enter__(self):
@@ -124,7 +149,7 @@ class Guest:
             raise
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, kind, error, traceback):
         self.proc.terminate()
         try:
             tail, _ = self.proc.communicate(timeout=3)
@@ -132,7 +157,12 @@ class Guest:
             self.proc.kill()
             tail, _ = self.proc.communicate()
         self.output.extend(tail)
-        self.log.write_bytes(self.output)
+        try:
+            publish_guest_artifact(self.log, self.output)
+        except OSError as exc:
+            if error is None:
+                raise
+            print(f"cannot publish guest log {self.log}: {exc}", file=sys.stderr)
 
     def until(self, pattern, timeout=40, *, offset=None):
         if offset is None:
@@ -228,8 +258,7 @@ class UefiGuest(Guest):
         metadata = {**guest_versions(),
                     "firmware": str(code), "profile": "desktop installed" if desktop else "cli installed",
                     "cpus": cpus, "disk": "AHCI", "command": args}
-        self.log.with_suffix(".json").write_text(json.dumps(metadata, indent=2) + "\n")
-        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.start(args, metadata)
 
     def flush_errors(self, enabled, release_offset=None):
         """Arm blkdebug after boot, without depending on a count of early flushes."""

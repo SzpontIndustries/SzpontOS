@@ -351,6 +351,10 @@ sprawdza przygotowanie dysku z ISO w ramach testów partycji.
 
 `RUN M3` rozpoczyna etap, a `DONE M3` podaje czas jego wykonania w sekundach. `PASS M3` potwierdza zaliczenie wszystkich etapów i podaje łączny czas kwalifikacji. `FAIL M3` podaje czas nieudanego etapu i czas od początku kwalifikacji. Sekcja `Logs` wymienia tylko logi konsoli `.log` i parametry QEMU `.json` utworzone lub nadpisane w tym etapie w `build/cli/*installer*` (dla przerwania: `build/cli-interruption/*installer*`) albo `none`, jeśli ich brak.
 
+**Publikacja artefaktów QEMU.** `Guest` i `UefiGuest` publikują osobno metadane `.json` przed uruchomieniem QEMU i pełny log szeregowy `.log` po zakończeniu procesu. Każdy plik zapisują do prywatnego pliku tymczasowego w katalogu docelowym, zamykają go i atomowo zastępują nazwę docelową przez `os.replace()`. Błąd zapisu lub publikacji pozostawia poprzednią wersję danego pliku i powoduje usunięcie pliku tymczasowego.
+
+Skrypt odrzuca dowiązania symboliczne i pliki specjalne (w tym FIFO) bez otwierania ich do zapisu. Pozostałe dowiązania twarde do zastępowanego pliku zachowują starą treść. Jeśli scenariusz już zgłosił wyjątek, błąd publikacji logu trafia na `stderr`, a pierwotny wyjątek pozostaje przyczyną niepowodzenia. W przeciwnym razie sam błąd publikacji przerywa test.
+
 **Raport M3 (wersja 1).** `--m3` zapisuje `build/cli/m3-report.json`, a `--desktop` i `--desktop-boot` zapisują `build/m3-report.json`. `make check-installer-cli-from-desktop` zapisuje osobny `build/m3-report-cli-from-desktop.json`, zachowując wynik kwalifikacji desktopowej.
 
 `--gui` zapisuje oba wyniki SzpontUI w `build/m3-report-gui.json`. Każdy profil ma własny katalog roboczy i jeden obraz docelowy używany we wszystkich trzech etapach:

@@ -17,6 +17,95 @@ from unittest.mock import DEFAULT, MagicMock, Mock, call, patch
 import test_installer_uefi as installer
 
 
+class GuestArtifacts(unittest.TestCase):
+    def setUp(self):
+        self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.launch = self.enterContext(patch('disk_test.subprocess.Popen'))
+        self.launch.return_value.communicate.return_value = (b'\xfftail\r\n', None)
+        self.enterContext(patch('disk_test.guest_versions', return_value={'revision': 'abc'}))
+        self.enterContext(patch.object(installer.Guest, 'until', return_value='ready'))
+
+    def bios(self):
+        return installer.Guest(self.build / 'boot.iso', 'test', [], 512)
+
+    def uefi(self):
+        return installer.UefiGuest(self.build, 'disk', 'vars', 'code', 4, 'test')
+
+    def test_replace_hardlinks_with_complete_private_files(self):
+        original = self.build / 'original'
+        original.write_bytes(b'old')
+        for factory, stem in ((self.bios, 'partitions-test'), (self.uefi, 'uefi-4cpu-test')):
+            with self.subTest(stem=stem):
+                log = self.build / (stem + '.log')
+                config = log.with_suffix('.json')
+                for path in (log, config):
+                    path.hardlink_to(original)
+                with factory() as guest:
+                    guest.output.extend(b'boot\x00')
+                    self.assertEqual(log.read_bytes(), b'old')
+                    metadata = json.loads(config.read_bytes())
+                    self.assertEqual(metadata['command'], self.launch.call_args.args[0])
+                    self.assertEqual(metadata['revision'], 'abc')
+                    self.assertEqual(config.read_bytes(), (json.dumps(metadata, indent=2) + '\n').encode())
+                self.assertEqual(log.read_bytes(), b'boot\x00\xfftail\r\n')
+                self.assertEqual(original.read_bytes(), b'old')
+                for path in (log, config):
+                    self.assertEqual(path.stat().st_mode & 0o077, 0)
+
+    def test_refuse_symlink_and_fifo(self):
+        target = self.build / 'target'
+        target.write_bytes(b'untouched')
+        config = self.build / 'uefi-4cpu-test.json'
+        config.symlink_to(target)
+        with self.assertRaisesRegex(OSError, 'non-regular'):
+            self.uefi()
+        self.launch.assert_not_called()
+        self.assertTrue(config.is_symlink())
+        self.assertEqual(target.read_bytes(), b'untouched')
+
+        log = self.build / 'partitions-test.log'
+        os.mkfifo(log)
+        # A reader keeps a regression to direct writes from hanging the suite.
+        reader = os.open(log, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        with self.assertRaisesRegex(OSError, 'non-regular'), self.bios():
+            pass
+        self.assertTrue(log.is_fifo())
+        self.assertEqual(os.read(reader, 1), b'')
+        self.assertEqual(set(self.build.iterdir()), {target, config, log, log.with_suffix('.json')})
+
+    def test_partial_write_preserves_metadata(self):
+        config = self.build / 'partitions-test.json'
+        config.write_bytes(b'{}\n')
+        tmp = tempfile.NamedTemporaryFile(dir=self.build, delete=False)
+        write = tmp.write
+
+        def fail(data):
+            write(data[:5])
+            raise OSError('disk full')
+
+        with patch.object(tempfile, 'NamedTemporaryFile', return_value=tmp), \
+                patch.object(tmp, 'write', side_effect=fail), self.assertRaisesRegex(OSError, 'disk full'):
+            self.bios()
+        self.launch.assert_not_called()
+        self.assertEqual(config.read_bytes(), b'{}\n')
+        self.assertEqual(list(self.build.iterdir()), [config])
+
+    def test_failed_replace_preserves_log_and_scenario_error(self):
+        guest = self.uefi()
+        guest.log.write_bytes(b'previous')
+        failure = RuntimeError('scenario failed')
+        stderr = StringIO()
+        with patch('disk_test.os.replace', side_effect=OSError('replace failed')), \
+                redirect_stderr(stderr), self.assertRaises(RuntimeError) as caught, guest:
+            raise failure
+        self.assertIs(caught.exception, failure)
+        self.assertIn(str(guest.log), stderr.getvalue())
+        self.assertIn('replace failed', stderr.getvalue())
+        self.assertEqual(guest.log.read_bytes(), b'previous')
+        self.assertEqual(set(self.build.iterdir()), {guest.log, guest.log.with_suffix('.json')})
+
+
 class RescueArchive(unittest.TestCase):
     def setUp(self):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
