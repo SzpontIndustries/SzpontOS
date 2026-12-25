@@ -79,11 +79,21 @@ static const entry_t *lookup(const install_manifest_t *m, unsigned end, const ch
 static const char *const runtime[] = {"dev", "proc", "sys", "tmp", "run", "rescue", "mnt", "var/run"};
 static const char *const volatile_prefix[] = {"var/lib/xkb/", "var/log/"};
 
+static bool canonical_field(const char *field, size_t size) {
+    bool terminated = false;
+    for (size_t i = 0; i < size; i++) {
+        if (!field[i]) terminated = true;
+        else if (terminated) return false;
+    }
+    return terminated;
+}
+
 /* Strict ordering and an earlier directory record for every parent ensure
  * no destination ever traverses a manifest link. Never reuse existing nodes. */
 static bool valid_entry(const install_manifest_t *m, unsigned i) {
     const entry_t *e = &m->entries[i];
-    if (e->reserved || e->mode > 07777 || e->path[255] || e->link[103] || !e->path[0] ||
+    if (!canonical_field(e->path, sizeof(e->path)) || !canonical_field(e->link, sizeof(e->link)) ||
+        e->reserved || e->mode > 07777 || !e->path[0] ||
         e->path[0] == '/' || strlen(e->path) + sizeof(TARGET "/") > 256 ||
         (i && strcmp(e[-1].path, e->path) >= 0)) return false;
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;

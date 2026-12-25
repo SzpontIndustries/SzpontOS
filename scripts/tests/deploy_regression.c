@@ -1083,7 +1083,7 @@ int main(int argc, char **argv) {
         if (inspecting) {
             int expected = getenv("TEST_NO_MOUNT") ? 0 : 1;
             assert(mounts == expected && unmounts == expected && !syncs && !unreadable);
-        }
+        } else assert(!mounts && !unmounts && !syncs);
         assert(!target_opens);
         return rc;
     }
@@ -1102,6 +1102,18 @@ int main(int argc, char **argv) {
         const entry_t *dir = lookup(m, m->count, dirs[i]);
         assert(dir && dir->kind == 'd');
     }
+    const entry_t *found = lookup(m, m->count, "lib/libpthread.so");
+    assert(found);
+    unsigned link_index = found - m->entries;
+    entry_t *link = &m->entries[link_index];
+    assert(valid_entry(m, link_index));
+    link->path[strlen(link->path) + 1] = 'x';
+    assert(!valid_entry(m, link_index));
+    link->path[strlen(link->path) + 1] = 0;
+    link->link[sizeof(link->link) - 2] = 'x';
+    assert(!valid_entry(m, link_index));
+    link->link[sizeof(link->link) - 2] = 0;
+    assert(valid_entry(m, link_index));
     entry_t first = m->entries[0];
     strcpy(m->entries[0].path, "..");
     assert(!valid_entry(m, 0));

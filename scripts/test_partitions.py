@@ -658,6 +658,21 @@ def deployment_host(folder, binary):
         body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
         manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
 
+    for name, field in ((b'bin/sh', 6), (b'bin/sh', 7), (b'lib/libpthread.so', 7)):
+        index = next(i for i, row in enumerate(rows) if row[6].rstrip(b'\0') == name)
+        row = rows[index]
+        # Hide a byte before the final NUL, or remove termination entirely.
+        for malformed in (row[field][:-2] + b'!\0', row[field].replace(b'\0', b'x')):
+            changed = rows.copy()
+            changed[index] = row[:field] + (malformed,) + row[field + 1:]
+            write_rows(changed)
+            for command in install_commands:
+                result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+                require(result.returncode == 1 and f'invalid manifest entry {index + 1}\n' in result.stderr
+                        and 'target /dev/sda was not modified' in result.stderr and 'GPT: writing' not in result.stdout
+                        and not os.path.lexists(mountpoint) and sparse_digest(image) == before,
+                        f'{name} field {field}: {result}')
+
     for chain, valid in depth_cases():
         (live / chain[-1]).mkdir(parents=True)
         write_rows(rows + [(0, 0, 0o755, 0, 0, b'd', name.encode(), b'') for name in chain])
