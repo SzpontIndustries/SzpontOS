@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import make_ext2_disk as generator
 from disk_test import MIB, assemble_image, fingerprint, sparse_copy, sparse_range
+from image_integrity import image_baseline, image_diagnostics, range_fingerprint
 
 
 class DiskImageTests(unittest.TestCase):
@@ -58,6 +59,36 @@ class DiskImageTests(unittest.TestCase):
             disk.write(b"!")
         self.assertNotEqual(fingerprint(self.copy), expected)
         self.assertEqual(fingerprint(self.image), expected)
+
+    def test_whole_and_partial_fingerprints(self):
+        payload = b"GPT" + bytes(MIB) + b"root" + b"backup"
+        self.image.write_bytes(payload)
+        self.assertEqual(fingerprint(self.image), hashlib.sha256(payload).digest())
+        for start, end in [(0, len(payload)), (3, MIB + 7), (MIB + 7, len(payload)), (3, 3)]:
+            with self.subTest(start=start, end=end):
+                self.assertEqual(range_fingerprint(self.image, start, end, "region"),
+                                 hashlib.sha256(payload[start:end]).digest())
+
+    def test_truncated_image_reports_size_and_exact_eof(self):
+        self.image.write_bytes(b"GPTbackup")
+        disks = [(self.image, "/dev/sdb", 9, [("backup", 3, 9)])]
+        before = image_baseline(disks)
+        self.image.write_bytes(b"GPTba")
+        self.assertEqual(image_diagnostics(disks, before, "boot", "session.log"),
+                         "boot: modified source.img (/dev/sdb) image size 9 -> 5 [5, 9); "
+                         "source.img (/dev/sdb) backup [3, 9) read failed: "
+                         "unexpected EOF in backup at image byte 5: session.log")
+
+    def test_image_read_failure(self):
+        self.image.write_bytes(b"GPT")
+        disks = [(self.image, "/dev/sda", 3, [("GPT", 0, 3)])]
+        before = image_baseline(disks)
+        with patch.object(Path, "open") as opened:
+            opened.return_value.__enter__.return_value.read.side_effect = OSError("I/O error")
+            with self.assertRaisesRegex(OSError, "I/O error"):
+                fingerprint(self.image)
+            self.assertEqual(image_diagnostics(disks, before, "boot", "session.log"),
+                             "boot: source.img (/dev/sda) GPT [0, 3) read failed: I/O error: session.log")
 
     def test_overwrite_unaligned_range(self):
         payload = bytes(MIB) + b"data" + bytes(37)

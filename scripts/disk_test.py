@@ -1,5 +1,4 @@
 """Shared serial QEMU guests, offline disk inspection and cold-boot checks."""
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -21,8 +20,8 @@ import uuid
 import zlib
 
 import uefi_tools
+from image_integrity import MIB, fingerprint
 
-MIB = 1024 * 1024
 METADATA_TIMEOUT = 15
 DEBUGFS_STDERR_LIMIT = 4096
 DEBUGFS_STAT_LIMIT = 4 * MIB  # stat includes the block map, even for large binaries.
@@ -60,17 +59,6 @@ def guest_versions():
     revision = run("git", "rev-parse", "HEAD", stdout=subprocess.PIPE, text=True).stdout
     qemu = run("qemu-system-x86_64", "--version", stdout=subprocess.PIPE, text=True).stdout
     return {"revision": revision.strip(), "qemu": qemu.splitlines()[0]}
-
-
-def fingerprint(image):
-    # Read holes as logical zero bytes, including any trailing hole.
-    with image.open("rb") as disk:
-        if hasattr(hashlib, "file_digest"):
-            return hashlib.file_digest(disk, "sha256").digest()
-        digest = hashlib.sha256()
-        while chunk := disk.read(MIB):
-            digest.update(chunk)
-        return digest.digest()
 
 
 def sparse_copy(source, destination, *, timeout=IMAGE_COPY_TIMEOUT):

@@ -20,9 +20,11 @@ import time
 import uuid
 import zlib
 
+import image_integrity
 from disk_test import (INSTALL_RANGES, MIB, RESCUE_HELP, Guest, UefiGuest, assemble_image, boot_check, check_esp,
-                       check_ext2, check_ext2_structure, extract, fingerprint, inode, inode_size, prepared_gpt,
+                       check_ext2, check_ext2_structure, extract, inode, inode_size, prepared_gpt,
                        run, sparse_copy, sparse_range, stream_debugfs)
+from image_integrity import fingerprint, outside_root_ranges, range_fingerprint
 from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from library_mutations import LIBRARY_METADATA_CASES, check_library_variant, library_entry, mutate_library
@@ -1805,26 +1807,6 @@ def verify_all(iso, image, parts):
             verify_all_from_iso(iso, candidate, variant, esp_changed=esp, root_changed=root)
 
 
-def outside_root_ranges(root, size, label, log):
-    start, end = root.get("start"), root.get("end")
-    require(type(start) is int and type(end) is int and 0 < start <= end and (end + 1) * 512 < size,
-            f"{label}: invalid root geometry: LBA {start}..{end}, size {size}; QEMU not started ({log})")
-    return [("before root", 0, start * 512), ("after root", (end + 1) * 512, size)]
-
-
-def range_fingerprint(image, start, end, region):
-    digest = hashlib.sha256()
-    # Avoid buffered read-ahead into an adjacent writable partition.
-    with image.open("rb", buffering=0) as disk:
-        disk.seek(start)
-        for offset in range(start, end, MIB):
-            count = min(MIB, end - offset)
-            chunk = disk.read(count)
-            require(len(chunk) == count, f"unexpected EOF in {region} at image byte {offset + len(chunk)}")
-            digest.update(chunk)
-    return digest.digest()
-
-
 def root_fingerprint(image, root):
     return range_fingerprint(image, root["start"] * 512, (root["end"] + 1) * 512, "root partition")
 
@@ -2078,33 +2060,11 @@ def duplicate_root_inspection(iso, image, parts):
 
 
 def image_baseline(disks):
-    return {(disk, area): range_fingerprint(disk, lo, hi, area)
-            for disk, _, _, ranges in disks for area, lo, hi in ranges}
+    return image_integrity.image_baseline(disks, range_fingerprint)
 
 
 def image_diagnostics(disks, before, label, log):
-    changed, errors = [], []
-    for disk, device, expected, ranges in disks:
-        image = f"{disk.name} ({device})"
-        try:
-            actual = disk.stat().st_size
-        except OSError as exc:
-            errors.append(f"{image} stat failed: {exc}")
-            continue
-        if actual != expected:
-            changed.append(f"{image} image size {expected} -> {actual} [{min(expected, actual)}, {max(expected, actual)})")
-        for area, lo, hi in ranges:
-            region = f"{image} {area} [{lo}, {hi})"
-            try:
-                digest = range_fingerprint(disk, lo, hi, area)
-            except (OSError, RuntimeError) as exc:
-                errors.append(f"{region} read failed: {exc}")
-                continue
-            if digest != before[disk, area]:
-                changed.append(region)
-    if changed:
-        errors.insert(0, f"modified {', '.join(changed)}")
-    return f"{label}: {'; '.join(errors)}: {log}" if errors else None
+    return image_integrity.image_diagnostics(disks, before, label, log, range_fingerprint)
 
 
 @contextmanager
