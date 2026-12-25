@@ -13,11 +13,12 @@ typedef struct {
     const device_t *selected;
     bool desktop;
     bool replace_partitions;
+    layout_options_t layout;
 } install_view_t;
 
 /* Pointer-free so a worker may send the result to a UI process. */
 typedef struct {
-    char status[160], layout[112], ranges[112];
+    char status[160], layout[112], ranges[160];
     install_refusal_t refusal;
     char advice[96], command[80];
     bool stale;

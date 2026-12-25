@@ -9,6 +9,7 @@
 
 struct file_descriptor;
 struct szpont_blk_reserved_info;
+struct szpont_blk_layout;
 
 typedef enum {
     PARTITION_INCOMPLETE = 0, /* Also the initial state before boot discovery. */
@@ -38,6 +39,8 @@ typedef struct block_device {
     struct file_descriptor *owner; /* Physical disk only, protected by registry_lock. */
     bool replace_map; /* One-shot permission belonging to owner. */
     size_t retired_at; /* Old partition alias; registry length that supersedes it. */
+    size_t partition_generation; /* Monotonic publication ID for whole disks. */
+    size_t reserved_slots;
     bool busy;
     wait_queue_t available;
     void *driver_data;     /* Driver private context */
@@ -78,6 +81,7 @@ bool block_claim_mount(block_device_t *dev);
 void block_release_mount(block_device_t *dev);
 int block_reserve(struct file_descriptor *file);
 int block_reserve_replace(struct file_descriptor *file);
+int block_reserve_layout(struct file_descriptor *file, const struct szpont_blk_layout *layout);
 int block_rescan_reserved(struct file_descriptor *file);
 int block_get_reserved_info(struct file_descriptor *file, struct szpont_blk_reserved_info *info);
 void block_release_reservation(struct file_descriptor *file);

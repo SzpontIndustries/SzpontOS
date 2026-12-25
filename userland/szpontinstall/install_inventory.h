@@ -12,6 +12,7 @@ typedef struct device {
     char name[32], parent[32], model[41], partuuid[37];
     const char *table, *mode, *mounted;
     uint64_t partition, sector, size, start; /* zero denotes unknown */
+    uint64_t generation;
     const struct device *disk;
     bool is_partition;
 } device_t;

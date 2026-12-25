@@ -90,6 +90,15 @@ preview_result_t install_preview_result(const install_result_t *r) {
     }
     layout_t p = r->plan;
     if (p.sector && r->error == INSTALL_OK) {
+        if (p.home_end) {
+            snprintf(out.layout, sizeof(out.layout), "GPT, 512 MiB FAT32 ESP, Ext2: / %lu MiB, /home %lu MiB.",
+                     (unsigned long)((p.root_end - p.root_start) * p.sector / 1048576),
+                     (unsigned long)((p.home_end - p.root_end) * p.sector / 1048576));
+            snprintf(out.ranges, sizeof(out.ranges), "LBA: ESP [%lu,%lu) / [%lu,%lu) /home [%lu,%lu)",
+                     (unsigned long)p.esp_start, (unsigned long)p.root_start, (unsigned long)p.root_start,
+                     (unsigned long)p.root_end, (unsigned long)p.root_end, (unsigned long)p.home_end);
+            return out;
+        }
         snprintf(out.layout, sizeof(out.layout), "GPT, %lu MiB FAT32 ESP, %lu MiB Ext2 root (/).",
                  (unsigned long)((p.root_start - p.esp_start) * p.sector / 1048576),
                  (unsigned long)((p.root_end - p.root_start) * p.sector / 1048576));
@@ -108,7 +117,7 @@ preview_result_t install_preview(const install_view_t *view, install_profile_t p
     char path[40];
     snprintf(path, sizeof(path), "/dev/%s", view->selected->name);
     install_request_t request = {.mode = INSTALL_PREFLIGHT, .disk = path, .profile = profile,
-                                 .replace_partitions = view->replace_partitions};
+                                 .layout = view->layout, .replace_partitions = view->replace_partitions};
     install_result_t r = install_run_checked(&request, NULL, NULL, view->devices, view->count);
     return install_preview_result(&r);
 }

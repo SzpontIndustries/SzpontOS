@@ -17,6 +17,7 @@
 
 typedef struct {
     uint8_t metadata[INSTALL_GPT_MAX];
+    uint64_t published_generation;
     install_root_t root;
 } prepared_t;
 
@@ -47,6 +48,9 @@ static void load_device(device_t *d, const char *name, inventory_read_t *invento
         d->partition = decimal(p.number.text, 1024 * 1024 / 128);
         if (strlen(p.uuid.text) < sizeof(d->partuuid)) strcpy(d->partuuid, p.uuid.text);
     } else {
+        attribute_t generation = attribute(name, "partition_generation", inventory);
+        d->generation = decimal(generation.text, UINT64_MAX);
+        if (generation.state != ABSENT && !d->generation) inventory->failed = true;
         attribute_t model = attribute(name, "model", inventory);
         if (strlen(model.text) < sizeof(d->model) && strspn(model.text, " ") < strlen(model.text))
             strcpy(d->model, model.text);
@@ -165,9 +169,9 @@ static const char *check_disk(const device_t *d, bool inspect, install_refusal_t
     return NULL;
 }
 
-static const char *plan_layout(const device_t *d, layout_t *plan, install_refusal_t *refusal) {
+static const char *plan_layout(const device_t *d, layout_options_t options, layout_t *plan, install_refusal_t *refusal) {
     const char *error = check_disk(d, false, refusal);
-    return error ? error : install_layout(d->sector, d->size / (d->sector / 512), plan);
+    return error ? error : install_plan_layout(d->sector, d->size / (d->sector / 512), options, plan);
 }
 
 static bool partition_guid(char uuid[37], layout_t plan, const uint8_t *metadata, unsigned index) {
@@ -185,7 +189,7 @@ typedef struct {
 
 typedef struct {
     fat32_context_t *esp;
-    ext2_context_t *root;
+    ext2_context_t *root, *home;
     limine_config_t config;
     esp_file_t files[INSTALL_BOOT_FILES + 1];
 } full_prepared_t;
@@ -219,6 +223,7 @@ static bool boot_files(const install_boot_t *boot, const char *partuuid,
 }
 
 static void release_full(full_prepared_t *full) {
+    install_ext2_release(full->home);
     install_ext2_release(full->root);
     install_fat32_release(full->esp);
 }
@@ -267,6 +272,19 @@ static install_error_t prepare_in_memory(install_result_t *r, prepared_t *prepar
     r->cause.ext2 = install_ext2_prepare(plan, &full->root);
     if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
     install_ext2_uuid(full->root, prepared->root.ext2_uuid);
+    if (plan.home_end) {
+        if (!partition_guid(prepared->root.home_partuuid, plan, prepared->metadata, 2)) {
+            r->detail = "invalid home PARTUUID";
+            return INSTALL_METADATA;
+        }
+        r->cause.ext2 = install_ext2_prepare_home(plan, &full->home);
+        if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
+        install_ext2_uuid(full->home, prepared->root.home_uuid);
+        if (!memcmp(prepared->root.ext2_uuid, prepared->root.home_uuid, 16)) {
+            r->detail = "duplicate Ext2 UUID";
+            return INSTALL_METADATA;
+        }
+    }
     return INSTALL_OK;
 }
 
@@ -279,14 +297,14 @@ static bool has_partition_nodes(const device_t *list, int count, const device_t 
 static bool published_layout(const device_t *list, int count, const char *name,
                              layout_t plan, const uint8_t *metadata) {
     const uint64_t scale = plan.sector / 512;
-    const uint64_t bounds[] = {plan.esp_start, plan.root_start, plan.root_end};
-    bool seen[2] = {false, false};
+    const uint64_t bounds[] = {plan.esp_start, plan.root_start, plan.root_end, plan.home_end};
+    bool seen[3] = {false};
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
         if (!p->disk || strcmp(p->disk->name, name)) continue;
         if (strcmp(p->disk->table, "gpt") || p->disk->size != plan.total * scale ||
             p->disk->sector != plan.sector || p->sector != plan.sector ||
-            (metadata && strcmp(p->mode, "rw")) || p->partition < 1 || p->partition > 2) return false;
+            (metadata && strcmp(p->mode, "rw")) || p->partition < 1 || p->partition > (plan.home_end ? 3u : 2u)) return false;
         unsigned index = p->partition - 1;
         if (seen[index] || p->start != bounds[index] * scale ||
             p->size != (bounds[index + 1] - bounds[index]) * scale) return false;
@@ -295,18 +313,21 @@ static bool published_layout(const device_t *list, int count, const char *name,
         if (metadata && (!partition_guid(uuid, plan, metadata, index) || strcmp(uuid, p->partuuid))) return false;
         seen[index] = true;
     }
-    return seen[0] && seen[1];
+    return seen[0] && seen[1] && (!plan.home_end || seen[2]);
 }
 
 /* A publication failure does not undo verified on-disk preparation. */
-static install_publication_t rescan_reserved(int fd, const char *name, layout_t plan, const uint8_t *metadata,
+static install_publication_t rescan_reserved(int fd, const char *name, layout_t plan, prepared_t *prepared,
                                              bool deploy) {
     if (ioctl(fd, SZPONT_BLK_RESCAN_RESERVED, NULL) != 0)
         return errno == EEXIST ? PUBLICATION_EXISTING : PUBLICATION_FAILED;
     device_t *list;
     int count = enumerate(&list, NULL, deploy ? INVENTORY_STRICT : INVENTORY_RELAXED, NULL);
     if (count < 0) return PUBLICATION_UNREADABLE;
-    bool matches = published_layout(list, count, name, plan, metadata);
+    bool matches = published_layout(list, count, name, plan, prepared->metadata);
+    for (int i = 0; matches && i < count; ++i)
+        if (!list[i].is_partition && !strcmp(list[i].name, name))
+            prepared->published_generation = list[i].generation;
     free(list);
     return matches ? PUBLICATION_READY : PUBLICATION_MISMATCH;
 }
@@ -326,21 +347,33 @@ static const char *select_root(install_result_t *r, const device_t *list, int co
     return "ambiguous root PARTUUID";
 }
 
+static const char *select_home(install_result_t *r, const device_t *list, int count, const device_t *home) {
+    if (!home || !canonical_partuuid(home->partuuid)) return "invalid home PARTUUID";
+    for (int i = 0; i < count; ++i)
+        if (&list[i] != home && !strcasecmp(list[i].partuuid, home->partuuid)) return "ambiguous home PARTUUID";
+    snprintf(r->home_path, sizeof(r->home_path), "/dev/%s", home->name);
+    strcpy(r->home_partuuid, home->partuuid);
+    return NULL;
+}
+
 static const char *resolve_root(install_result_t *r, const char *name, const prepared_t *prepared) {
     device_t *list;
     int count = enumerate(&list, NULL, INVENTORY_STRICT, r);
     if (count == INCOMPLETE_IDENTITY) return r->detail;
     if (count < 0) return "cannot rediscover deployment target";
     const char *error = "stale, mounted or mismatched deployment target";
-    const device_t *root = NULL;
+    const device_t *root = NULL, *home = NULL;
     if (!published_layout(list, count, name, r->plan, prepared->metadata)) goto done;
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
         if (!p->disk || strcmp(p->disk->name, name)) continue;
-        if (strcmp(p->mounted, "0") || strcmp(p->disk->mounted, "0") || strcmp(p->disk->mode, "rw")) goto done;
+        if (p->disk->generation != prepared->published_generation || strcmp(p->mounted, "0") ||
+            strcmp(p->disk->mounted, "0") || strcmp(p->disk->mode, "rw")) goto done;
         if (p->partition == 2) root = p;
+        if (p->partition == 3) home = p;
     }
     if (root) error = select_root(r, list, count, root);
+    if (!error && r->plan.home_end) error = select_home(r, list, count, home);
 done:
     free(list);
     return error;
@@ -351,6 +384,7 @@ typedef struct {
     const device_t *inventory;
     int count;
     install_profile_t profile;
+    layout_options_t layout;
     bool replace_partitions;
     install_progress_t progress;
     void *context;
@@ -365,7 +399,7 @@ static bool inventory_matches(const run_t *run, const device_t *list, int count)
             strcmp(a->model, b->model) || strcmp(a->partuuid, b->partuuid) ||
             strcmp(a->mode, b->mode) || strcmp(a->mounted, b->mounted) ||
             a->is_partition != b->is_partition || a->size != b->size ||
-            a->start != b->start || a->sector != b->sector || a->partition != b->partition ||
+            a->generation != b->generation || a->start != b->start || a->sector != b->sector || a->partition != b->partition ||
             (!a->is_partition && strcmp(a->table, b->table))) return false;
     }
     return true;
@@ -391,9 +425,9 @@ static void deployment_progress(void *context, enum deploy_phase phase, uint64_t
 static install_error_t revalidate_disk(install_result_t *r, const device_t *before, const device_t *current) {
     if (!current || current->is_partition) return INSTALL_CHANGED;
     layout_t plan;
-    r->detail = plan_layout(current, &plan, NULL);
+    r->detail = plan_layout(current, r->plan.options, &plan, NULL);
     if (r->detail) return INSTALL_UNSAFE;
-    if (current->size != before->size || current->sector != before->sector ||
+    if (current->generation != before->generation || current->size != before->size || current->sector != before->sector ||
         strcmp(current->table, before->table) || strcmp(current->model, before->model))
         return INSTALL_CHANGED;
     return INSTALL_OK;
@@ -419,9 +453,12 @@ static install_error_t revalidate_inventory(run_t *run, const device_t *before,
         ? INSTALL_EXISTING_NODES : revalidate_disk(r, before, current);
     if (!inventory_matches(run, list, count)) error = INSTALL_CHANGED;
     if (!error && prepared) {
-        for (int i = 0; i < count; i++) {
-            if (list[i].is_partition && !strcasecmp(list[i].partuuid, prepared->root.partuuid)) {
-                inventory_error(r, &list[i], "generated root PARTUUID already in use");
+        for (unsigned j = 0; !error && j < (r->plan.home_end ? 3u : 2u); ++j) {
+            char uuid[37];
+            if (!partition_guid(uuid, r->plan, prepared->metadata, j)) { error = INSTALL_METADATA; break; }
+            for (int i = 0; i < count; i++) {
+                if (!list[i].is_partition || strcasecmp(list[i].partuuid, uuid)) continue;
+                inventory_error(r, &list[i], j == 1 ? "generated root PARTUUID already in use" : "generated PARTUUID already in use");
                 error = INSTALL_UNSAFE;
                 break;
             }
@@ -433,7 +470,11 @@ static install_error_t revalidate_inventory(run_t *run, const device_t *before,
 
 static install_error_t reserve(run_t *run, int fd, const device_t *before, bool check_inventory) {
     unsigned long command = run->replace_partitions ? SZPONT_BLK_RESERVE_REPLACE : SZPONT_BLK_RESERVE;
-    if (ioctl(fd, command, NULL) != 0) {
+    struct szpont_blk_layout layout = {.generation = before->generation, .replace = run->replace_partitions,
+                                       .partitions = run->result.plan.home_end ? 3 : 2};
+    bool pin = check_inventory && before->generation;
+    if (ioctl(fd, pin ? SZPONT_BLK_RESERVE_LAYOUT : command, pin ? &layout : NULL) != 0) {
+        if (pin && (errno == EAGAIN || errno == EEXIST)) return INSTALL_CHANGED;
         if (run->replace_partitions) run->result.detail = errno == ENOSPC
             ? "No free partition slots. Reboot into the live ISO."
             : "Cannot reserve disk for partition replacement.";
@@ -464,13 +505,17 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
     begin(run, STAGE_EXT2);
     r->cause.ext2 = install_ext2_write_prepared_disk(fd, full->root);
     if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
+    if (full->home) {
+        r->cause.ext2 = install_ext2_write_prepared_disk(fd, full->home);
+        if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
+    }
     if (boot) {
         begin(run, STAGE_ESP);
         r->cause.esp = install_esp_populate_disk(fd, full->esp, full->files, INSTALL_BOOT_FILES + 1);
         if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
     }
     begin(run, STAGE_PUBLISH);
-    r->publication = rescan_reserved(fd, name, r->plan, prepared->metadata, deploy);
+    r->publication = rescan_reserved(fd, name, r->plan, prepared, deploy);
     return deploy && r->publication != PUBLICATION_READY ? INSTALL_PUBLICATION : INSTALL_OK;
 }
 
@@ -489,7 +534,7 @@ static install_error_t inspect_layout(run_t *run, const device_t *disk, const de
         begin(run, STAGE_TARGET);
         if (install_target_check()) return INSTALL_TARGET;
     }
-    const device_t *root = NULL;
+    const device_t *root = NULL, *home = NULL;
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
         if (p->disk != disk) continue;
@@ -499,12 +544,15 @@ static install_error_t inspect_layout(run_t *run, const device_t *disk, const de
             return INSTALL_UNSAFE;
         }
         if (p->partition == 2) root = p;
+        if (p->partition == 3) home = p;
     }
     if (!strcmp(disk->table, "unrecognized")) {
         r->inspection = INSPECT_UNRECOGNIZED;
         return INSTALL_OK;
     }
-    if (strcmp(disk->table, "gpt") || install_layout(disk->sector, disk->size / (disk->sector / 512), &r->plan) ||
+    layout_options_t detected = {.root_mib = root ? root->size / 2048 : 0, .separate_home = home != NULL};
+    if (strcmp(disk->table, "gpt") || !detected.root_mib ||
+        install_plan_layout(disk->sector, disk->size / (disk->sector / 512), detected, &r->plan) ||
         !published_layout(list, count, disk->name, r->plan, NULL)) {
         r->inspection = INSPECT_OTHER_LAYOUT;
         return INSTALL_OK;
@@ -515,6 +563,7 @@ static install_error_t inspect_layout(run_t *run, const device_t *disk, const de
         return INSTALL_ROOT;
     }
     r->detail = select_root(r, list, count, root);
+    if (!r->detail && home) r->detail = select_home(r, list, count, home);
     return r->detail ? INSTALL_ROOT : INSTALL_OK;
 }
 
@@ -630,7 +679,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
             return inspect_root(run, target, mode == INSTALL_INSPECT ? NULL : manifest);
         }
         if (!d->is_partition) snprintf(r->checked_disk, sizeof(r->checked_disk), "/dev/%s", d->name);
-        r->detail = plan_layout(d, &r->plan, &r->refusal);
+        r->detail = plan_layout(d, run->layout, &r->plan, &r->refusal);
         if (r->detail) return INSTALL_UNSAFE;
         r->table = d->table;
         if (deploy || preflight) {
@@ -710,6 +759,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     begin(run, STAGE_RESOLVE);
     r->detail = resolve_root(r, d->name, &prepared);
     if (r->detail) return INSTALL_ROOT;
+    strcpy(prepared.root.home_path, r->home_path);
     prepared.root.account = account;
     return install_deploy(*manifest, r->root_path, &prepared.root, mode == INSTALL_UEFI,
                           target, deployment_progress, run) ? INSTALL_DEPLOYMENT : INSTALL_OK;
@@ -732,6 +782,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     if (!request) return *r;
     if (request->profile != PROFILE_CLI && request->profile != PROFILE_DESKTOP) return *r;
     run.profile = request->profile;
+    run.layout = request->layout;
     install_mode_t mode = request->mode;
     if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_UEFI) return *r;
     if (request->replace_partitions) {

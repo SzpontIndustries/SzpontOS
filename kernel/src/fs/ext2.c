@@ -1342,7 +1342,7 @@ static bool ext2_valid_groups(ext2_fs_t *fs) {
     uint64_t free_blocks = 0, free_inodes = 0;
     for (uint32_t i = 0; i < fs->group_count; ++i) {
         uint32_t first = ext2_group_first(fs, i), end = first + ext2_group_blocks(fs, i);
-        uint32_t data = first + (ext2_has_super(i, fs->sb.s_feature_ro_compat & 1) ? reserved : 0);
+        uint64_t data = (uint64_t)first + (ext2_has_super(i, fs->sb.s_feature_ro_compat & 1) ? reserved : 0);
         ext2_group_desc_t *gd = &fs->group_descs[i];
         uint32_t blocks = gd->bg_block_bitmap, inodes = gd->bg_inode_bitmap, table = gd->bg_inode_table;
         if (blocks < data || blocks >= end || inodes < data || inodes >= end || blocks == inodes ||
@@ -1411,15 +1411,21 @@ int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
         fs->inode_size < sizeof(ext2_inode_t) || fs->block_size % fs->inode_size ||
         sb->s_blocks_per_group > fs->block_size * 8 || sb->s_inodes_per_group > fs->block_size * 8 ||
         fs->group_count * sb->s_inodes_per_group != sb->s_inodes_count ||
-        !fs->group_count || fs->group_count > 1024 ||
-        sb->s_blocks_count > dev->sector_count * dev->sector_size / fs->block_size) {
+        !fs->group_count || !dev->sector_size || fs->block_size % dev->sector_size ||
+        sb->s_blocks_count > dev->sector_count / (fs->block_size / dev->sector_size)) {
         kfree(fs); return EINVAL_ERR;
     }
     size_t table_size = fs->group_count * sizeof(ext2_group_desc_t);
+    /* The entire primary descriptor table must fit in group zero, ahead
+     * of both bitmaps and the inode table. Bound allocation from geometry. */
+    size_t desc_blocks = DIV_ROUND_UP(table_size, fs->block_size);
+    size_t inode_blocks = DIV_ROUND_UP((size_t)sb->s_inodes_per_group * fs->inode_size, fs->block_size);
+    if (3 + desc_blocks + inode_blocks > ext2_group_blocks(fs, 0)) {
+        kfree(fs); return EINVAL_ERR;
+    }
     fs->group_descs = kmalloc(table_size);
     if (!fs->group_descs) { kfree(fs); return -12; }
     uint32_t first_desc = fs->block_size == 1024 ? 2 : 1;
-    size_t desc_blocks = DIV_ROUND_UP(table_size, fs->block_size);
     for (size_t i = 0; i < desc_blocks; ++i) {
         buffer_t *buf = bread(dev, first_desc + i, fs->block_size);
         if (!buf) { kfree(fs->group_descs); kfree(fs); return EIO_ERR; }

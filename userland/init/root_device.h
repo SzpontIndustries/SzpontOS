@@ -80,7 +80,7 @@ static struct root_device scan_root(DIR *devices, const char *partuuid, struct r
     return result;
 }
 
-static struct root_device find_root_device(const char *partuuid) {
+static struct root_device find_partition_device(const char *partuuid) {
     for (unsigned scan = 0; ; ++scan) {
         if (scan) usleep(100000);
         DIR *devices = opendir(BLOCK_ROOT);
@@ -95,6 +95,10 @@ static struct root_device find_root_device(const char *partuuid) {
         }
         if (result.status != ROOT_MISSING || scan + 1 == 20) return result;
     }
+}
+
+static inline struct root_device find_root_device(const char *partuuid) {
+    return find_partition_device(partuuid);
 }
 
 #endif

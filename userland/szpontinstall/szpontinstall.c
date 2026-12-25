@@ -170,7 +170,9 @@ static void print_preflight_ready(const char *disk, layout_t plan,
     printf("Preflight: %s\n", disk);
     printf("Disk geometry: logical_sector=%lu B capacity=%lu bytes (%lu logical sectors)\n",
            (unsigned long)plan.sector, (unsigned long)(plan.total * plan.sector), (unsigned long)plan.total);
-    printf("GPT plan: ESP=[%lu,%lu) root=[%lu,%lu) LBA\n",
+    if (plan.home_end) printf("GPT plan: ESP=[%lu,%lu) root=[%lu,%lu) home=[%lu,%lu) LBA\n",
+        plan.esp_start, plan.root_start, plan.root_start, plan.root_end, plan.root_end, plan.home_end);
+    else printf("GPT plan: ESP=[%lu,%lu) root=[%lu,%lu) LBA\n",
            (unsigned long)plan.esp_start, (unsigned long)plan.root_start,
            (unsigned long)plan.root_start, (unsigned long)plan.root_end);
     print_capacity(full);
@@ -191,13 +193,15 @@ static void progress(void *context, const install_result_t *r, uint64_t bytes, u
         if (request->mode != INSTALL_WRITE_GPT) puts("GPT: writing and verifying partition table...");
         break;
     case STAGE_FAT32: puts("FAT32: formatting and verifying ESP..."); break;
-    case STAGE_EXT2: puts("Ext2: formatting and verifying root partition..."); break;
+    case STAGE_EXT2: puts(r->plan.home_end ? "Ext2: formatting and verifying root and home partitions..." :
+                          "Ext2: formatting and verifying root partition..."); break;
     case STAGE_ESP: puts("ESP: installing and verifying UEFI boot files..."); break;
     case STAGE_COPY:
     case STAGE_VERIFY:
         if (done) printf("%s: %u/%u entries\n", verify ? "Verified" : "Copied", done, total);
         else {
             if (!verify) printf("Root: %s PARTUUID=%s\n", r->root_path, r->partuuid);
+            if (!verify && *r->home_path) printf("Home: %s PARTUUID=%s\n", r->home_path, r->home_partuuid);
             printf("%s %lu bytes on %s...\n", verify ? "Verifying" : "Deploying", (unsigned long)bytes, r->root_path);
         }
         break;
@@ -460,6 +464,7 @@ static int run(install_request_t request, const char *option) {
     if (mode == INSTALL_INSPECT) {
         print_inspection(&request, &r);
         if (r.root_path[0]) printf("Root: %s PARTUUID=%s\n", r.root_path, r.partuuid);
+        if (r.home_path[0]) printf("Home: %s PARTUUID=%s\n", r.home_path, r.home_partuuid);
         print_inspection_next_step(disk, &r);
         return 0;
     }
@@ -479,7 +484,7 @@ static int run(install_request_t request, const char *option) {
         const char *reboot = publication_error(r.publication);
         printf("%s: disk prepared (GPT, FAT32 and Ext2 verified).\n", disk);
         if (reboot) printf("%s Reboot required before using the new partitions.\n", reboot);
-        else puts("Both partitions are ready for immediate use.");
+        else puts(p.home_end ? "All three partitions are ready for immediate use." : "Both partitions are ready for immediate use.");
         puts("System and boot files still need to be copied. The disk is not bootable yet.");
         return 0;
     }
@@ -498,9 +503,13 @@ static int run(install_request_t request, const char *option) {
     printf("Alignment gap       [%lu,%lu)  %lu sectors\n", p.usable_start, p.esp_start,
            p.esp_start - p.usable_start);
     printf("1 ESP FAT32 (EF00)  [%lu,%lu)  512 MiB\n", p.esp_start, p.root_start);
-    printf("2 Linux Ext2 (8300) [%lu,%lu)  8192 MiB  / (includes /home)\n", p.root_start, p.root_end);
-    uint64_t free_lbas = p.usable_end - p.root_end;
-    printf("Free after Ext2     [%lu,%lu)  %lu sectors (%lu B)\n", p.root_end, p.usable_end,
+    printf("2 Linux Ext2 (8300) [%lu,%lu)  %lu MiB  /%s\n", p.root_start, p.root_end,
+           (p.root_end - p.root_start) * p.sector / 1048576, p.home_end ? "" : " (includes /home)");
+    if (p.home_end) printf("3 Linux Ext2 (8300) [%lu,%lu)  %lu MiB  /home\n", p.root_end, p.home_end,
+                           (p.home_end - p.root_end) * p.sector / 1048576);
+    uint64_t end = p.home_end ? p.home_end : p.root_end;
+    uint64_t free_lbas = p.usable_end - end;
+    printf("Free after Ext2     [%lu,%lu)  %lu sectors (%lu B)\n", end, p.usable_end,
            free_lbas, free_lbas * p.sector);
     printf("Backup GPT          [%lu,%lu)\n", p.usable_end, p.total);
     return 0;
@@ -533,13 +542,13 @@ static void usage(FILE *stream) {
                     "--deploy (root): erase and prepare a fresh disk, copy the live system and verify it.\n"
                     "Destroys data. Does not install a bootloader.\n"
                     "--list and --dry-run read sysfs only. No options: list and help.\n"
-                    "GPT plan: 512 MiB FAT32 ESP and 8192 MiB Ext2 root. Whole disks only.\n"
+                    "GPT: 512 MiB ESP. --root-mib N|max (default 8192), --separate-home uses the remainder.\n"
                     "--write-gpt (root): both paths must match exactly. Replaces the partition table;\n"
                     "data may be lost. Writes only protective MBR and both GPT copies, no filesystems.\n"
                     "--prepare-disk (root): both paths must match exactly. Replaces GPT and formats\n"
                     "FAT32 and Ext2, destroying data. Does not copy system or boot files.\n"
                     "Partial writes cannot be rolled back. Reboot after --write-gpt or if live\n"
-                    "rescan cannot verify both new partitions (including existing partition nodes).\n"
+                    "rescan cannot verify all new partitions (including existing partition nodes).\n"
                     "Even damaged partition attributes exclude a disk. Orphans appear only in the full list.\n"
                     "unknown = missing, unreadable or invalid field; model and PARTUUID are optional.\n"
                     "Sizes and starts use 512-byte units, displayed in IEC units. Read errors go to stderr.\n"
@@ -552,10 +561,18 @@ static void usage(FILE *stream) {
 int main(int argc, char **argv) {
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = 0;
+    layout_options_t layout = {0};
     bool list = false, interactive = false, profile_set = false, help = false;
     install_profile_t profile = PROFILE_CLI;
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--profile")) {
+        if (!strcmp(argv[i], "--root-mib")) {
+            if (layout.root_mib || layout.use_all || ++i == argc || !install_parse_root(argv[i], &layout)) {
+                fprintf(stderr, "szpontinstall: specify --root-mib once with a positive MiB count or max\n");
+                return 2;
+            }
+        } else if (!strcmp(argv[i], "--separate-home") && !layout.separate_home) {
+            layout.separate_home = true;
+        } else if (!strcmp(argv[i], "--profile")) {
             if (profile_set) {
                 fprintf(stderr, "szpontinstall: duplicate --profile; specify it only once\n");
                 return 2;
@@ -610,6 +627,11 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    if ((layout.root_mib || layout.use_all || layout.separate_home) &&
+        (interactive || help || (mode != INSTALL_PLAN && mode != INSTALL_PREFLIGHT && mode < INSTALL_WRITE_GPT))) {
+        fprintf(stderr, "szpontinstall: layout options require a planning or installation mode\n");
+        return 2;
+    }
     bool supports_profile = interactive || mode == INSTALL_VERIFY_SOURCE || mode == INSTALL_PREFLIGHT ||
                             mode == INSTALL_DEPLOY || mode == INSTALL_UEFI || mode == INSTALL_VERIFY ||
                             mode == INSTALL_VERIFY_ALL;
@@ -648,7 +670,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (mode) return run((install_request_t){.mode = mode, .disk = disk, .confirm_erase = confirm,
-                                             .inventory_warning = inventory_warning, .profile = profile}, option);
+                                             .inventory_warning = inventory_warning, .profile = profile, .layout = layout}, option);
     device_t *devices;
     int count = install_enumerate(&devices, inventory_warning);
     if (count < 0) {

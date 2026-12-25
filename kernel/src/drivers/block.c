@@ -45,6 +45,13 @@ static int prepare_candidate(block_device_t *dev) {
     return validate_geometry(dev) ? -22 : 0;
 }
 
+static size_t free_slots_locked(const block_device_t *disk) {
+    size_t available = BLOCK_MAX_DEVICES - device_count;
+    for (size_t i = 0; i < device_count; ++i)
+        if (devices[i] != disk) available -= devices[i]->reserved_slots;
+    return available;
+}
+
 /* Caller holds registry_lock. Single registration (disk == NULL) checks
  * names and capacity only; partition batches also require a live parent. */
 static int check_registry_locked(const block_device_t *disk, const block_device_t *batch, size_t count,
@@ -60,7 +67,7 @@ static int check_registry_locked(const block_device_t *disk, const block_device_
         }
     }
     if (!found) return -19; /* ENODEV */
-    return count > BLOCK_MAX_DEVICES - device_count ? -28 : 0;
+    return count > free_slots_locked(disk) ? -28 : 0;
 }
 
 static int preflight_batch(const block_device_t *disk, block_device_t *parts, size_t count, bool replace) {
@@ -92,6 +99,8 @@ static void init_device_runtime(block_device_t *dev) {
     dev->owner = NULL;
     dev->replace_map = false;
     dev->retired_at = 0;
+    dev->partition_generation = 1;
+    dev->reserved_slots = 0;
     dev->partition_table = PARTITION_INCOMPLETE;
     dev->busy = false;
     wait_queue_init(&dev->available);
@@ -288,6 +297,8 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
             parent->replace_map = false;
         }
         devfs_attach_block_nodes_locked(nodes, count, replace);
+        parent->reserved_slots = 0;
+        __atomic_store_n(&parent->partition_generation, base + count, __ATOMIC_RELEASE);
         if (owner) {
             sysfs_attach_block_trees_locked(trees, count, replace);
             parent->data_begin = begin;
@@ -366,7 +377,7 @@ int block_rescan_reserved(file_descriptor_t *file) {
     return rc;
 }
 
-static int reserve_disk(file_descriptor_t *file, bool replace) {
+static int reserve_disk(file_descriptor_t *file, bool replace, uint64_t generation, size_t slots) {
     block_device_t *disk = file_device(file);
     int rc = reservation_access(file, disk);
     if (rc) return rc;
@@ -378,16 +389,19 @@ static int reserve_disk(file_descriptor_t *file, bool replace) {
     bool busy = (disk->owner && disk->owner != file) ||
                 mounted_range(disk, 0, disk->sector_count * disk->sector_size);
     if (busy) rc = -16;
+    else if (generation && generation != disk->partition_generation) rc = -11; /* EAGAIN: refresh selection */
+    else if (slots && !replace && has_children_locked(disk)) rc = -17;
+    else if (slots > free_slots_locked(disk)) rc = -28;
     else if (replace) {
         if ((disk->partition_table != PARTITION_GPT && disk->partition_table != PARTITION_MBR) ||
             !has_children_locked(disk)) rc = -22;
-        /* Allow room for the installer's ESP and root before any raw writes. */
-        else if (BLOCK_MAX_DEVICES - device_count < 2) rc = -28;
+        else if (free_slots_locked(disk) < 2) rc = -28;
         for (size_t i = 0; !rc && i < device_count; ++i)
             if (devices[i]->parent == disk && !devices[i]->retired_at && devices[i]->read_only) rc = -30;
     }
     if (!rc) {
         disk->owner = file;
+        if (slots) disk->reserved_slots = slots;
         if (replace) disk->replace_map = true;
     }
     spinlock_release(&registry_lock);
@@ -396,11 +410,17 @@ static int reserve_disk(file_descriptor_t *file, bool replace) {
 }
 
 int block_reserve(file_descriptor_t *file) {
-    return reserve_disk(file, false);
+    return reserve_disk(file, false, 0, 0);
 }
 
 int block_reserve_replace(file_descriptor_t *file) {
-    return reserve_disk(file, true);
+    return reserve_disk(file, true, 0, 0);
+}
+
+int block_reserve_layout(file_descriptor_t *file, const struct szpont_blk_layout *layout) {
+    if (!layout->generation || layout->replace > 1 || layout->partitions < 2 || layout->partitions > 3)
+        return -22;
+    return reserve_disk(file, layout->replace, layout->generation, layout->partitions);
 }
 
 void block_release_reservation(file_descriptor_t *file) {
@@ -409,6 +429,7 @@ void block_release_reservation(file_descriptor_t *file) {
     spinlock_acquire(&registry_lock);
     if (disk->owner == file) {
         disk->owner = NULL;
+        disk->reserved_slots = 0;
         disk->replace_map = false;
     }
     spinlock_release(&registry_lock);

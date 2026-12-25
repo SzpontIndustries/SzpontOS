@@ -103,11 +103,12 @@ static const char *identity_status_name(identity_status_t status) {
     }
 }
 
-static const char *invalid_install_path(const char *partuuid, identity_status_t *status) {
+static const char *invalid_install_path(const char *partuuid, identity_status_t *status, char home[37]) {
     install_identity_t id = check_install_identity("/newroot", partuuid, IDENTITY_INSPECT);
     if (id.etc != IDENTITY_VALID) { *status = id.etc; return "/etc"; }
     if (id.commit != IDENTITY_VALID) { *status = id.commit; return "/" INSTALL_COMMIT_PATH; }
     if (id.fstab != IDENTITY_VALID) { *status = id.fstab; return "/" INSTALL_FSTAB_PATH; }
+    strcpy(home, id.home);
     return NULL;
 }
 
@@ -196,7 +197,8 @@ static void boot_system_root(char *argv[]) {
         return;
     }
     identity_status_t identity_status = IDENTITY_UNCHECKED;
-    const char *rejected = options.require_commit ? invalid_install_path(options.partuuid, &identity_status) : NULL;
+    char home_uuid[37] = {0};
+    const char *rejected = options.require_commit ? invalid_install_path(options.partuuid, &identity_status, home_uuid) : NULL;
     if (rejected) {
         fprintf(stderr, "[BOOT] %s %s for PARTUUID=%s; using rescue\n",
                 identity_status_name(identity_status), rejected, options.partuuid);
@@ -245,9 +247,19 @@ static void boot_system_root(char *argv[]) {
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
+    if (*home_uuid) {
+        struct root_device home = find_partition_device(home_uuid);
+        if (home.status != ROOT_FOUND || !strcmp(home.path, device) || !is_boot_directory("/newroot/home") ||
+            mount(home.path, "/newroot/home", "ext2", options.readonly ? MS_RDONLY : 0, NULL)) {
+            fprintf(stderr, "[BOOT] Cannot uniquely resolve and mount required /home PARTUUID=%s; using rescue\n", home_uuid);
+            if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
+            return;
+        }
+    }
     if (move_boot_mounts("/newroot", false) || pivot_root("/newroot", "/newroot/rescue")) {
         /* Restore any mounts already moved, including after a partial move. */
         move_boot_mounts("/newroot", true);
+        if (*home_uuid) umount("/newroot/home");
         umount("/newroot");
         fprintf(stderr, "[BOOT] Cannot switch root; using rescue\n");
         return;
@@ -262,6 +274,7 @@ static void boot_system_root(char *argv[]) {
     fprintf(stderr, "[BOOT] Cannot start /bin/init (%s: %s); restoring rescue\n",
             exec_category, strerror(exec_error));
     /* /rescue/newroot is the original mount directory in the initramfs. */
+    if (*home_uuid && umount("/home")) perror("[BOOT] Cannot unmount /home");
     if (!move_boot_mounts("/rescue", false) && !pivot_root("/rescue", "/rescue/newroot")) {
         umount("/newroot");
         return;

@@ -11,9 +11,9 @@ enum { RESERVED = 32, BACKUP = 6, SERIAL = 67, CLUSTER_BYTES = 4096 };
 
 fat32_result_t install_fat32_geometry(layout_t p, fat32_geometry_t *out) {
     layout_t expected;
-    if (!out || install_layout(p.sector, p.total, &expected) || p.total > INT64_MAX / p.sector ||
+    if (!out || install_plan_layout(p.sector, p.total, p.options, &expected) || p.total > INT64_MAX / p.sector ||
         p.usable_start != expected.usable_start || p.usable_end != expected.usable_end ||
-        p.esp_start != expected.esp_start || p.root_end != expected.root_end ||
+        p.esp_start != expected.esp_start || p.root_end != expected.root_end || p.home_end != expected.home_end ||
         p.root_start <= p.esp_start || p.root_start >= p.root_end)
         return FAT32_INVALID_PLAN;
 

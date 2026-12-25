@@ -23,6 +23,7 @@ typedef struct {
      * PREFLIGHT/UEFI. Ordinary installs require a disk without partitions. */
     bool replace_partitions;
     const install_account_t *account; /* required for deployment, borrowed during the run */
+    layout_options_t layout;
 } install_request_t;
 
 typedef enum {
@@ -120,6 +121,7 @@ typedef struct {
     ext2_geometry_t geometry;
     uint64_t available_blocks;
     char root_path[40], partuuid[37];
+    char home_path[40], home_partuuid[37];
     char root_conflict_path[40]; /* lexicographically first other match */
     unsigned root_extra_matches; /* beyond the two reported paths */
 } install_result_t;

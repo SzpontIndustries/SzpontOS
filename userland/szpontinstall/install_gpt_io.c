@@ -23,6 +23,8 @@ static gpt_io_result_t write_and_verify(int fd, layout_t p, const uint8_t *data,
 
     size_t sector = p.sector, primary = p.usable_start * sector;
     size_t table = primary - 2 * sector;
+    if ((p.total - p.usable_end) * sector != table + sector ||
+        (p.home_end ? p.home_end : p.root_end) > p.usable_end) return GPT_IO_INVALID_PLAN;
     off_t backup = p.usable_end * sector;
     const uint8_t *second = data + primary;
     if (install_write_all(fd, backup, second, table)) return GPT_IO_BACKUP_TABLE;

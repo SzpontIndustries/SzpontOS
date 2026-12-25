@@ -42,6 +42,7 @@ ext2_result_t install_ext2_generate(ext2_geometry_t geometry, uint32_t index,
  * target against the captured plan immediately before formatting. */
 typedef struct ext2_context ext2_context_t;
 ext2_result_t install_ext2_prepare(layout_t plan, ext2_context_t **out);
+ext2_result_t install_ext2_prepare_home(layout_t plan, ext2_context_t **out);
 void install_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]);
 void install_ext2_release(ext2_context_t *ctx);
 ext2_result_t install_ext2_write_prepared_disk(int fd, ext2_context_t *ctx);

@@ -5,6 +5,7 @@
 
 #define INSTALL_FSTAB_PATH "etc/fstab"
 #define INSTALL_FSTAB_LIMIT 4096
+#define INSTALL_HOME_FORMAT "PARTUUID=%s /home ext2 rw 0 2\n"
 #define INSTALL_FSTAB_FORMAT "PARTUUID=%s / ext2 rw 0 1\n"
 
 static inline bool valid_boot_permissions(uid_t uid, gid_t gid, mode_t mode) {
@@ -23,9 +24,9 @@ static inline bool valid_fstab_metadata(const struct stat *st) {
     return S_ISREG(st->st_mode) && valid_boot_permissions(st->st_uid, st->st_gid, st->st_mode);
 }
 
-/* Parse complete records in place. Only the root mount belongs to the
- * installation identity; options and other mount sources may change. */
-static inline bool valid_fstab_root(char *data, const char *uuid) {
+/* A non-NULL home output requests the complete managed mount identity. */
+static inline bool parse_install_mounts(char *data, const char *uuid, char home[37]) {
+    if (home) home[0] = 0;
     bool found = false;
     char *lines = NULL;
     for (char *line = strtok_r(data, "\n", &lines); line; line = strtok_r(NULL, "\n", &lines)) {
@@ -37,6 +38,12 @@ static inline bool valid_fstab_root(char *data, const char *uuid) {
         }
         if (!count) continue;
         if (count < 4) return false;
+        if (home && !strcmp(field[1], "/home")) {
+            if (*home || strncmp(field[0], "PARTUUID=", 9) || !canonical_partuuid(field[0] + 9) ||
+                !strcmp(field[0] + 9, uuid) || strcmp(field[2], "ext2") || strcmp(field[3], "rw")) return false;
+            strcpy(home, field[0] + 9);
+            continue;
+        }
         if (strcmp(field[1], "/")) continue;
         if (found || strncmp(field[0], "PARTUUID=", 9) || strcmp(field[0] + 9, uuid) ||
             strcmp(field[2], "ext2")) return false;
@@ -45,7 +52,7 @@ static inline bool valid_fstab_root(char *data, const char *uuid) {
     return found;
 }
 
-static inline identity_status_t check_install_fstab(const char *path, const char *uuid) {
+static inline identity_status_t read_install_fstab(const char *path, const char *uuid, char home[37]) {
     char data[INSTALL_FSTAB_LIMIT + 1];
     if (!canonical_partuuid(uuid)) return IDENTITY_INVALID;
     size_t used;
@@ -53,7 +60,11 @@ static inline identity_status_t check_install_fstab(const char *path, const char
     if (status != IDENTITY_VALID) return status;
     if (data[used - 1] != '\n' || memchr(data, 0, used)) return IDENTITY_INVALID;
     data[used] = 0;
-    return valid_fstab_root(data, uuid) ? IDENTITY_VALID : IDENTITY_INVALID;
+    return parse_install_mounts(data, uuid, home) ? IDENTITY_VALID : IDENTITY_INVALID;
+}
+
+static inline identity_status_t check_install_fstab(const char *path, const char *uuid) {
+    return read_install_fstab(path, uuid, NULL);
 }
 
 static inline bool valid_install_fstab(const char *path, const char *uuid) {
@@ -62,6 +73,7 @@ static inline bool valid_install_fstab(const char *path, const char *uuid) {
 
 typedef struct {
     identity_status_t etc, commit, fstab;
+    char home[37];
 } install_identity_t;
 
 typedef enum { IDENTITY_BOOT, IDENTITY_INSPECT } identity_mode_t;
@@ -77,10 +89,13 @@ static inline install_identity_t check_identity_paths(const char *etc, const cha
     else result.etc = valid_boot_directory_metadata(&st) ? IDENTITY_VALID : IDENTITY_INVALID;
     if (result.etc != IDENTITY_VALID) return result;
 
-    result.commit = check_install_commit(commit, uuid);
+    char required[37];
+    result.commit = read_install_commit(commit, uuid, required);
     /* Inspection needs fstab even for an absent or malformed marker. */
     if (result.commit == IDENTITY_VALID || (mode == IDENTITY_INSPECT && result.commit != IDENTITY_IO))
-        result.fstab = check_install_fstab(fstab, uuid);
+        result.fstab = read_install_fstab(fstab, uuid, result.home);
+    if (result.commit == IDENTITY_VALID && result.fstab == IDENTITY_VALID && strcmp(required, result.home))
+        result.fstab = IDENTITY_INVALID;
     return result;
 }
 

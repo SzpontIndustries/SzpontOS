@@ -14,6 +14,8 @@
 #define INSTALL_COMMIT_OPTION "szpontinstall.require_commit"
 #define INSTALL_COMMIT_PREFIX "SZPONTINSTALL 1\nPARTUUID="
 #define INSTALL_COMMIT_SIZE (sizeof(INSTALL_COMMIT_PREFIX) - 1 + 36 + 1)
+#define INSTALL_HOME_PREFIX "HOME_PARTUUID="
+#define INSTALL_HOME_COMMIT_SIZE (INSTALL_COMMIT_SIZE + sizeof(INSTALL_HOME_PREFIX) - 1 + 36 + 1)
 #define INSTALL_COMMIT_UID 0
 #define INSTALL_COMMIT_GID 0
 #define INSTALL_COMMIT_MODE 0644
@@ -34,7 +36,7 @@ static inline bool canonical_partuuid(const char *uuid) {
 
 static inline bool valid_commit_metadata(const struct stat *st) {
     return S_ISREG(st->st_mode) && st->st_uid == INSTALL_COMMIT_UID && st->st_gid == INSTALL_COMMIT_GID &&
-           (st->st_mode & 07777) == INSTALL_COMMIT_MODE && st->st_size == INSTALL_COMMIT_SIZE;
+           (st->st_mode & 07777) == INSTALL_COMMIT_MODE && (st->st_size == INSTALL_COMMIT_SIZE || st->st_size == INSTALL_HOME_COMMIT_SIZE);
 }
 
 /* Only an initial ENOENT establishes absence. A disappearing file, short
@@ -66,15 +68,28 @@ static inline identity_status_t read_identity(const char *path, char *data, size
     return IDENTITY_VALID;
 }
 
-static inline identity_status_t check_install_commit(const char *path, const char *uuid) {
-    char expected[INSTALL_COMMIT_SIZE + 1], data[sizeof(expected)];
+static inline identity_status_t read_install_commit(const char *path, const char *uuid, char home[37]) {
+    char expected[INSTALL_COMMIT_SIZE + 1], data[INSTALL_HOME_COMMIT_SIZE + 1];
+    home[0] = 0;
     if (!canonical_partuuid(uuid) ||
         snprintf(expected, sizeof(expected), INSTALL_COMMIT_PREFIX "%s\n", uuid) != INSTALL_COMMIT_SIZE)
         return IDENTITY_INVALID;
     size_t used;
     identity_status_t status = read_identity(path, data, sizeof(data), valid_commit_metadata, &used);
     if (status != IDENTITY_VALID) return status;
-    return memcmp(data, expected, used) ? IDENTITY_INVALID : IDENTITY_VALID;
+    if (memcmp(data, expected, INSTALL_COMMIT_SIZE)) return IDENTITY_INVALID;
+    if (used == INSTALL_COMMIT_SIZE) return IDENTITY_VALID;
+    if (used != INSTALL_HOME_COMMIT_SIZE || data[used - 1] != '\n' ||
+        memcmp(data + INSTALL_COMMIT_SIZE, INSTALL_HOME_PREFIX, sizeof(INSTALL_HOME_PREFIX) - 1))
+        return IDENTITY_INVALID;
+    memcpy(home, data + used - 37, 36);
+    home[36] = 0;
+    return canonical_partuuid(home) && strcmp(home, uuid) ? IDENTITY_VALID : IDENTITY_INVALID;
+}
+
+static inline identity_status_t check_install_commit(const char *path, const char *uuid) {
+    char home[37];
+    return read_install_commit(path, uuid, home);
 }
 
 static inline bool valid_install_commit(const char *path, const char *uuid) {

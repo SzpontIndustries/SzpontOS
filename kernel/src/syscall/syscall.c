@@ -3205,7 +3205,12 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
             rc = proc->euid ? -1 : block_reserve(file);
         else if (request == SZPONT_BLK_RESERVE_REPLACE)
             rc = proc->euid ? -1 : block_reserve_replace(file);
-        else if (request == SZPONT_BLK_RESCAN_RESERVED)
+        else if (request == SZPONT_BLK_RESERVE_LAYOUT) {
+            struct szpont_blk_layout layout;
+            if (proc->euid) rc = -1;
+            else if (!copy_from_user(&layout, (uintptr_t)argp, sizeof(layout))) rc = -14;
+            else rc = block_reserve_layout(file, &layout);
+        } else if (request == SZPONT_BLK_RESCAN_RESERVED)
             rc = block_rescan_reserved(file);
         else if (request == SZPONT_BLK_GET_RESERVED_INFO) {
             struct szpont_blk_reserved_info info;
@@ -3218,7 +3223,7 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
     }
 
     if (request == SZPONT_BLK_GET_RESERVED_INFO || request == SZPONT_BLK_RESCAN_RESERVED ||
-        request == SZPONT_BLK_RESERVE_REPLACE) return -9;
+        request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT) return -9;
     if (fd == 0 || fd == 1 || fd == 2) {
         return tty_ioctl(request, argp);
     }

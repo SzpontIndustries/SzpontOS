@@ -37,7 +37,7 @@ static ext2_group_t group_info(ext2_geometry_t g, uint32_t i) {
 ext2_result_t install_ext2_size(uint64_t bytes, ext2_geometry_t *out) {
     uint64_t blocks = bytes / BLOCK;
     if (blocks > UINT32_MAX) return EXT2_OVERFLOW;
-    if (!out || bytes % BLOCK || !blocks || blocks > 1024 * GROUP) return EXT2_INVALID_GEOMETRY;
+    if (!out || bytes % BLOCK || !blocks) return EXT2_INVALID_GEOMETRY;
 
     ext2_geometry_t g = {.blocks = blocks, .groups = (blocks + GROUP - 1) / GROUP};
     g.descriptor_blocks = (g.groups * DESC + BLOCK - 1) / BLOCK;
@@ -58,13 +58,20 @@ ext2_result_t install_ext2_size(uint64_t bytes, ext2_geometry_t *out) {
     return EXT2_OK;
 }
 
-ext2_result_t install_ext2_geometry(layout_t p, ext2_geometry_t *out) {
-    layout_t expected;
+static ext2_result_t partition_geometry(layout_t p, bool home, ext2_geometry_t *out) {
     if (p.sector && p.total > INT64_MAX / p.sector) return EXT2_OVERFLOW;
-    if (install_layout(p.sector, p.total, &expected) || p.usable_start != expected.usable_start ||
-        p.usable_end != expected.usable_end || p.esp_start != expected.esp_start ||
-        p.root_start != expected.root_start || p.root_end != expected.root_end) return EXT2_INVALID_PLAN;
-    return install_ext2_size((p.root_end - p.root_start) * p.sector, out);
+    if (!install_layout_valid(p) || (home && !p.home_end)) return EXT2_INVALID_PLAN;
+    uint64_t bytes = (home ? p.home_end - p.root_end : p.root_end - p.root_start) * p.sector;
+    ext2_result_t rc = install_ext2_size(bytes, out);
+    /* A tiny final group may not fit its own inode table and backup GDT.
+     * Leave only that tail outside the filesystem, preserving GPT alignment. */
+    if (rc == EXT2_INVALID_GEOMETRY && bytes % (GROUP * BLOCK))
+        rc = install_ext2_size(bytes - bytes % (GROUP * BLOCK), out);
+    return rc;
+}
+
+ext2_result_t install_ext2_geometry(layout_t p, ext2_geometry_t *out) {
+    return partition_geometry(p, false, out);
 }
 
 ext2_result_t install_ext2_group(ext2_geometry_t g, uint32_t index, ext2_group_t *out) {
@@ -118,10 +125,8 @@ static void bitmap(uint8_t *p, uint32_t total, uint32_t free_count) {
         p[bit / 8] &= ~(1u << (bit % 8));
 }
 
-ext2_result_t install_ext2_generate(ext2_geometry_t g, uint32_t index, uint8_t *out, size_t capacity) {
-    ext2_group_t group;
-    ext2_result_t rc = install_ext2_group(g, index, &group);
-    if (rc != EXT2_OK) return rc;
+static ext2_result_t generate_group(ext2_geometry_t g, uint32_t index, ext2_group_t group,
+                                    uint8_t *out, size_t capacity) {
     size_t length = (group.inode_table - group.first) * BLOCK;
     if (!out || capacity < length) return EXT2_SHORT_BUFFER;
     if (group.super_offset != UINT64_MAX) {
@@ -141,6 +146,13 @@ ext2_result_t install_ext2_generate(ext2_geometry_t g, uint32_t index, uint8_t *
     bitmap(out + length - 2 * BLOCK, group.blocks, group.free_blocks);
     bitmap(out + length - BLOCK, g.inodes_per_group, group.free_inodes);
     return EXT2_OK;
+}
+
+ext2_result_t install_ext2_generate(ext2_geometry_t g, uint32_t index, uint8_t *out, size_t capacity) {
+    ext2_group_t group;
+    ext2_result_t rc = install_ext2_group(g, index, &group);
+    if (rc != EXT2_OK) return rc;
+    return generate_group(g, index, group, out, capacity);
 }
 
 enum { CHUNK = 16 * BLOCK };
@@ -172,10 +184,8 @@ static ext2_result_t transfer(int fd, off_t pos, const uint8_t *buf, size_t len,
 static ext2_result_t metadata(int fd, off_t base, ext2_geometry_t g, const uint8_t uuid[16],
                               uint8_t *buf, uint8_t *primary, int verify) {
     for (uint32_t i = 0; i < g.groups; ++i) {
-        ext2_group_t group;
-        ext2_result_t rc = install_ext2_group(g, i, &group);
-        if (rc != EXT2_OK) return rc;
-        rc = install_ext2_generate(g, i, buf, CHUNK);
+        ext2_group_t group = group_info(g, i);
+        ext2_result_t rc = generate_group(g, i, group, buf, (size_t)(primary - buf));
         if (rc != EXT2_OK) return rc;
         if (group.super_offset != UINT64_MAX)
             memcpy(buf + group.super_offset % BLOCK + 104, uuid, 16);
@@ -213,25 +223,39 @@ struct ext2_context {
     layout_t plan;
     ext2_geometry_t geometry;
     uint8_t uuid[16];
-    uint8_t buf[CHUNK + BLOCK];
+    off_t base;
+    size_t capacity;
+    uint8_t buf[];
 };
 
-ext2_result_t install_ext2_prepare(layout_t p, ext2_context_t **out) {
+static ext2_result_t prepare(layout_t p, bool home, ext2_context_t **out) {
     if (!out) return EXT2_INVALID_PLAN;
     ext2_geometry_t g;
-    ext2_result_t rc = install_ext2_geometry(p, &g);
+    ext2_result_t rc = partition_geometry(p, home, &g);
     if (rc != EXT2_OK) return rc;
     uint8_t uuid[16];
     if (getentropy(uuid, sizeof(uuid))) return EXT2_ENTROPY;
     uuid[6] = (uuid[6] & 0x0f) | 0x40;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
-    ext2_context_t *ctx = malloc(sizeof(*ctx));
+    size_t capacity = (3UL + g.descriptor_blocks) * BLOCK;
+    if (capacity < CHUNK) capacity = CHUNK;
+    ext2_context_t *ctx = malloc(sizeof(*ctx) + capacity + BLOCK);
     if (!ctx) return EXT2_NO_MEMORY;
+    ctx->capacity = capacity;
+    ctx->base = (home ? p.root_end : p.root_start) * p.sector;
     ctx->plan = p;
     ctx->geometry = g;
     memcpy(ctx->uuid, uuid, sizeof(uuid));
     *out = ctx;
     return EXT2_OK;
+}
+
+ext2_result_t install_ext2_prepare(layout_t p, ext2_context_t **out) {
+    return prepare(p, false, out);
+}
+
+ext2_result_t install_ext2_prepare_home(layout_t p, ext2_context_t **out) {
+    return prepare(p, true, out);
 }
 
 void install_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]) {
@@ -242,7 +266,7 @@ void install_ext2_release(ext2_context_t *ctx) {
     free(ctx);
 }
 
-static ext2_result_t format_root(int fd, ext2_context_t *ctx, int disk) {
+static ext2_result_t format_partition(int fd, ext2_context_t *ctx, int disk) {
     if (!ctx) return EXT2_INVALID_PLAN;
     layout_t p = ctx->plan;
     install_target_t target = install_check_target(fd, p, disk);
@@ -256,8 +280,8 @@ static ext2_result_t format_root(int fd, ext2_context_t *ctx, int disk) {
     }
     ext2_geometry_t g = ctx->geometry;
     uint8_t *buf = ctx->buf, *uuid = ctx->uuid;
-    uint8_t *primary = buf + CHUNK;
-    off_t base = p.root_start * p.sector;
+    uint8_t *primary = buf + ctx->capacity;
+    off_t base = ctx->base;
     ext2_result_t rc = metadata(fd, base, g, uuid, buf, primary, 0);
     if (rc == EXT2_OK && install_sync(fd)) rc = EXT2_SYNC;
     if (rc == EXT2_OK) rc = metadata(fd, base, g, uuid, buf, primary, 1);
@@ -269,14 +293,14 @@ static ext2_result_t format_root(int fd, ext2_context_t *ctx, int disk) {
 }
 
 ext2_result_t install_ext2_write_prepared_disk(int fd, ext2_context_t *ctx) {
-    return format_root(fd, ctx, 1);
+    return format_partition(fd, ctx, 1);
 }
 
 static ext2_result_t write_root(int fd, layout_t plan, int disk) {
     ext2_context_t *ctx;
     ext2_result_t rc = install_ext2_prepare(plan, &ctx);
     if (rc != EXT2_OK) return rc;
-    rc = format_root(fd, ctx, disk);
+    rc = format_partition(fd, ctx, disk);
     install_ext2_release(ctx);
     return rc;
 }

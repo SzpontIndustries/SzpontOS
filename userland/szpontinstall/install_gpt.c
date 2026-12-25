@@ -5,15 +5,46 @@
 enum { HEADER_SIZE = 92, ENTRY_SIZE = 128, ENTRIES = 128, TABLE_SIZE = ENTRIES * ENTRY_SIZE };
 
 const char *install_layout(uint64_t sector, uint64_t total, layout_t *plan) {
+    return install_plan_layout(sector, total, (layout_options_t){0}, plan);
+}
+
+bool install_parse_root(const char *value, layout_options_t *options) {
+    if (!value || !*value || !options) return false;
+    bool all = !strcmp(value, "max");
+    uint64_t size = 0;
+    if (!all) {
+        for (; *value; ++value) {
+            unsigned digit = *value - '0';
+            if (digit > 9 || size > (UINT32_MAX - digit) / 10) return false;
+            size = size * 10 + digit;
+        }
+        if (!size) return false;
+    }
+    options->root_mib = size;
+    options->use_all = all;
+    return true;
+}
+
+const char *install_plan_layout(uint64_t sector, uint64_t total, layout_options_t options, layout_t *plan) {
     if (sector != 512 && sector != 4096) return "unsupported logical sector size";
     if (!plan || total > UINT64_MAX / sector) return "invalid disk geometry";
     uint64_t mib = 1024 * 1024 / sector;
     uint64_t copy = 1 + TABLE_SIZE / sector;
     uint64_t root = mib + 512 * mib;
-    uint64_t end = root + 8192 * mib;
-    if (total < end + copy) return "insufficient capacity for ESP, Ext2 and backup GPT";
+    if (total < root + copy) return "insufficient capacity for ESP and backup GPT";
+    uint64_t available = (total - copy - root) / mib;
+    if (options.use_all && (options.root_mib || options.separate_home))
+        return "Choose a root size in MiB to leave space for /home.";
+    uint64_t size = options.use_all ? available : options.root_mib ? options.root_mib : 8192;
+    if (size < 512 || size > available || size > UINT32_MAX / 256)
+        return "Root must fit on disk and be 512 MiB to 16777215 MiB.";
+    uint64_t home = options.separate_home ? available - size : 0;
+    if (options.separate_home && (home < 128 || home > UINT32_MAX / 256))
+        return "Leave 128 MiB to 16777215 MiB for /home.";
+    uint64_t end = root + size * mib;
     *plan = (layout_t){.sector = sector, .total = total, .usable_start = 1 + copy,
-                       .usable_end = total - copy, .esp_start = mib, .root_start = root, .root_end = end};
+                       .usable_end = total - copy, .esp_start = mib, .root_start = root, .root_end = end,
+                       .home_end = home ? end + home * mib : 0, .options = options};
     return NULL;
 }
 
@@ -62,21 +93,24 @@ static void header(uint8_t *h, const layout_t *p, const uint8_t *id, uint32_t ta
     le32(h + 16, crc32(h, HEADER_SIZE));
 }
 
-static const char *validate_layout(layout_t p, const uint8_t *out, size_t capacity) {
+bool install_layout_valid(layout_t p) {
     layout_t expected;
-    const char *error = install_layout(p.sector, p.total, &expected);
-    if (error) return error;
-    if (p.usable_start != expected.usable_start || p.usable_end != expected.usable_end ||
-        p.esp_start != expected.esp_start || p.root_start != expected.root_start ||
-        p.root_end != expected.root_end) return "inconsistent GPT layout";
+    return !install_plan_layout(p.sector, p.total, p.options, &expected) &&
+        p.usable_start == expected.usable_start && p.usable_end == expected.usable_end &&
+        p.esp_start == expected.esp_start && p.root_start == expected.root_start &&
+        p.root_end == expected.root_end && p.home_end == expected.home_end;
+}
+
+static const char *validate_layout(layout_t p, const uint8_t *out, size_t capacity) {
+    if (!install_layout_valid(p)) return "inconsistent GPT layout";
     size_t bytes = 3 * p.sector + 2 * TABLE_SIZE;
     if (!out || capacity < bytes) return "insufficient GPT buffer";
     return NULL;
 }
 
-static const char *encode(layout_t p, uint8_t *out, uint8_t ids[3][16]) {
+static const char *encode(layout_t p, uint8_t *out, uint8_t ids[4][16]) {
     size_t bytes = 3 * p.sector + 2 * TABLE_SIZE;
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < (p.home_end ? 4u : 3u); i++) {
         /* UUIDv4, with the first three fields in EFI byte order. */
         ids[i][7] = (ids[i][7] & 0x0f) | 0x40;
         ids[i][8] = (ids[i][8] & 0x3f) | 0x80;
@@ -101,6 +135,7 @@ static const char *encode(layout_t p, uint8_t *out, uint8_t ids[3][16]) {
     uint8_t *table = out + 2 * p.sector;
     entry(table, esp, ids[1], p.esp_start, p.root_start, "SzpontESP");
     entry(table + ENTRY_SIZE, linux_fs, ids[2], p.root_start, p.root_end, "SzpontRoot");
+    if (p.home_end) entry(table + 2 * ENTRY_SIZE, linux_fs, ids[3], p.root_end, p.home_end, "SzpontHome");
     memcpy(table + TABLE_SIZE, table, TABLE_SIZE);
     uint32_t crc = crc32(table, TABLE_SIZE);
     header(out + p.sector, &p, ids[0], crc, 0);
@@ -111,19 +146,20 @@ static const char *encode(layout_t p, uint8_t *out, uint8_t ids[3][16]) {
 const char *install_gpt(layout_t p, uint8_t *out, size_t capacity, int (*entropy)(void *, size_t)) {
     const char *error = validate_layout(p, out, capacity);
     if (error) return error;
-    uint8_t ids[3][16];
-    if (!entropy || entropy(ids, sizeof(ids))) return "cannot obtain randomness for GPT GUIDs";
+    uint8_t ids[4][16];
+    if (!entropy || entropy(ids, p.home_end ? sizeof(ids) : 48)) return "cannot obtain randomness for GPT GUIDs";
     return encode(p, out, ids);
 }
 
 const char *install_gpt_validate(layout_t p, const uint8_t *data, size_t capacity) {
     const char *error = validate_layout(p, data, capacity);
     if (error) return error;
-    /* Only the three GUIDs vary. Rebuild both copies, including CRCs and padding. */
-    uint8_t ids[3][16], expected[INSTALL_GPT_MAX];
+    /* Only the GUIDs vary. Rebuild both copies, including CRCs and padding. */
+    uint8_t ids[4][16], expected[INSTALL_GPT_MAX];
     memcpy(ids[0], data + p.sector + 56, 16);
     memcpy(ids[1], data + 2 * p.sector + 16, 16);
     memcpy(ids[2], data + 2 * p.sector + ENTRY_SIZE + 16, 16);
+    if (p.home_end) memcpy(ids[3], data + 2 * p.sector + 2 * ENTRY_SIZE + 16, 16);
     error = encode(p, expected, ids);
     if (error) return error;
     return memcmp(data, expected, 3 * p.sector + 2 * TABLE_SIZE) ? "invalid GPT metadata" : NULL;

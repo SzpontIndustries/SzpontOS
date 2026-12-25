@@ -30,6 +30,8 @@ class InstallerWindow final : public Window {
     std::shared_ptr<CheckBox> replace = std::make_shared<CheckBox>("Replace existing partitions");
     std::shared_ptr<Button> refresh = std::make_shared<Button>("Refresh (F5)");
     std::shared_ptr<DiskConfirmation> confirmation = std::make_shared<DiskConfirmation>();
+    std::shared_ptr<TextBox> root_size = std::make_shared<TextBox>();
+    std::shared_ptr<CheckBox> separate_home = std::make_shared<CheckBox>("Separate /home");
     std::shared_ptr<TextBox> full_name = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> username = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> password = std::make_shared<TextBox>();
@@ -51,6 +53,8 @@ class InstallerWindow final : public Window {
         profiles->set_visible(page == Select);
         replace->set_visible(page == Select && children_count > 0);
         refresh->set_visible(page == Select);
+        root_size->set_visible(page == Select);
+        separate_home->set_visible(page == Select);
         for (auto &field : {full_name, username, password, repeat}) field->set_visible(page == Account);
         password->clear();
         repeat->clear();
@@ -117,7 +121,7 @@ class InstallerWindow final : public Window {
         select_disk(index);
         if (!install_disk_at(&view, 0))
             notice(view.count < 0 ? "Cannot read the disk inventory." : "No installation disk detected.",
-                   "Connect a writable disk of at least 8706 MiB and refresh. In QEMU use make run-installer-desktop.");
+                   "Connect a writable disk and refresh. In QEMU use make run-installer-desktop.");
         else if (index < 0) notice("Select a target disk to continue.");
         set_focused_widget(disks.get());
     }
@@ -197,6 +201,11 @@ class InstallerWindow final : public Window {
 
     void start_check() {
         if (page != Select || !view.selected) return;
+        view.layout = {};
+        const auto &size = root_size->text();
+        if (size.find('\0') != std::string::npos || (!size.empty() && !install_parse_root(size.c_str(), &view.layout)))
+            return notice("Enter a positive root size in MiB or max.");
+        view.layout.separate_home = separate_home->is_checked();
         view.replace_partitions = children_count && replace->is_checked();
         const char *error;
         controller = install_gui_preflight(&view, profiles->selected(), Application::instance()->backend().connection_fd(), &error);
@@ -258,7 +267,7 @@ class InstallerWindow final : public Window {
 
     void paint_selection(Painter &p) const {
         auto &t = current_theme();
-        title(p, "Install SzpontOS", "Choose a whole disk and the system you want to install.");
+        title(p, "Install SzpontOS", "Root: enter MiB or max. Separate /home uses the remainder.");
         auto heading = t.default_font().with_weight(FontWeight::Bold);
         Rect left = disks->bounds();
         int y = left.y - ui_px(28);
@@ -294,9 +303,9 @@ class InstallerWindow final : public Window {
         int left = map.x + ui_px(18), w = map.width - ui_px(36);
         label(p, {left, map.y + ui_px(7), w, ui_px(24)}, "New GPT layout", t.default_font().with_weight(FontWeight::Bold), t.text_primary());
         label(p, {left, map.y + ui_px(7), w, ui_px(24)}, "UEFI   /   Limine", t.caption_font(), t.text_secondary(), TextAlignment::Right);
-        partition_map(p, {left, map.y + ui_px(37), w, ui_px(74)}, progress.plan);
-        if (!compact()) label(p, {left, map.bottom() - ui_px(30), w, ui_px(20)}, progress.preview.ranges,
-                              t.mono_font(), t.text_secondary());
+        partition_map(p, {left, map.y + ui_px(compact() ? 24 : 37), w, ui_px(74)}, progress.plan);
+        label(p, {left, map.bottom() - ui_px(compact() ? 20 : 30), w, ui_px(20)}, progress.preview.ranges,
+              t.mono_font().with_size(ui_px(11)), t.text_secondary());
 
         int y = confirmation->pos().y - ui_px(compact() ? 105 : 126);
         std::string warning = "All data on " + path + " will be erased.";
@@ -407,9 +416,12 @@ public:
         if (fullscreen) set_override_redirect(true);
         else backend.set_window_size_hints(backend_handle(), {0, 0}, {1, 1}, {ui_px(720), ui_px(500)});
         set_position({(screen.width - width()) / 2, (screen.height - height()) / 2});
-        for (auto &w : std::vector<std::shared_ptr<Widget>>{disks, partitions, profiles, replace, refresh,
+        for (auto &w : std::vector<std::shared_ptr<Widget>>{disks, partitions, profiles, replace, refresh, root_size, separate_home,
                                                            full_name, username, password, repeat,
                                                            confirmation, review, install, back, power}) add_child(w);
+        root_size->set_placeholder("Root: 8192 MiB");
+        root_size->on_text_changed.connect([this](const std::string &) { notice(); });
+        separate_home->on_toggled.connect([this](bool) { notice(); });
         full_name->set_placeholder("Full name");
         username->set_placeholder("Username");
         password->set_placeholder("Password (10-126 bytes)");
@@ -514,6 +526,8 @@ public:
         Rect action{body.right() - ui_px(194), bar_y, ui_px(194), ui_px(40)};
         for (auto &b : {review, install, power}) b->set_bounds(action);
         back->set_bounds({body.x, bar_y, ui_px(112), action.height});
+        root_size->set_bounds({body.x + ui_px(126), bar_y, ui_px(155), action.height});
+        separate_home->set_bounds({body.x + ui_px(292), bar_y, action.x - body.x - ui_px(296), action.height});
     }
 
     void on_paint(Painter &p) override {

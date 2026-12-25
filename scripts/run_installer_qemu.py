@@ -114,8 +114,9 @@ def prepare(directory, code, template, iso, *, desktop=False):
         raise SystemExit(f'Invalid private OVMF variables: {variables}')
     if iso:
         if disk not in existing:
-            with new_image(disk, DISK_SIZE) as image:
-                image.truncate(DISK_SIZE)
+            size = (64 << 30) if desktop else DISK_SIZE
+            with new_image(disk, size) as image:
+                image.truncate(size)
         if variables not in existing:
             with new_image(variables, template_size) as dst, template.open('rb') as src:
                 shutil.copyfileobj(src, dst)

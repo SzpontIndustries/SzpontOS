@@ -186,9 +186,10 @@ inline void partition_map(Painter &p, Rect r, const layout_t &plan) {
     if (!plan.sector || !plan.total) return;
     auto &t = current_theme();
     uint64_t lengths[] = {plan.root_start - plan.esp_start, plan.root_end - plan.root_start,
-                          plan.usable_end - plan.root_end};
-    const char *names[] = {"EFI boot  /  FAT32", "System & home  /  Ext2", "Unallocated"};
-    Color colors[] = {t.warning(), t.accent(), t.control_border()};
+                          (plan.home_end ? plan.home_end : plan.usable_end) - plan.root_end};
+    const char *names[] = {"EFI boot  /  FAT32", plan.home_end ? "Root  /  Ext2" : "System & home  /  Ext2",
+                           plan.home_end ? "/home  /  Ext2" : "Unallocated"};
+    Color colors[] = {t.warning(), t.accent(), plan.home_end ? t.text_secondary() : t.control_border()};
     int x = r.x, gap = ui_px(3);
     int free_width = r.width - gap * 2;
     for (int i = 0; i < 3; ++i) {

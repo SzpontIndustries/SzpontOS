@@ -27,6 +27,11 @@ static size_t gen_block_mounted(char *buf, size_t size, void *arg) {
     return ksnprintf(buf, size, "%d\n", block_is_mounted(arg));
 }
 
+static size_t gen_partition_generation(char *buf, size_t size, void *arg) {
+    block_device_t *dev = arg;
+    return ksnprintf(buf, size, "%lu\n", __atomic_load_n(&dev->partition_generation, __ATOMIC_ACQUIRE));
+}
+
 static size_t gen_partition_table(char *buf, size_t size, void *arg) {
     return ksnprintf(buf, size, "%s\n", partition_status_name(block_partition_status(arg)));
 }
@@ -365,7 +370,8 @@ int sysfs_prepare_block_tree(block_device_t *dev, vfs_node_t **out) {
     if (!sysfs_create_file(disk, "size", value) ||
         !sysfs_create_file(disk, "ro", dev->read_only ? "1\n" : "0\n") ||
         !sysfs_create_dynamic_file(disk, "mounted", gen_block_mounted, dev)) goto fail;
-    if (!dev->parent && !sysfs_create_dynamic_file(disk, "partition_table", gen_partition_table, dev))
+    if (!dev->parent && (!sysfs_create_dynamic_file(disk, "partition_table", gen_partition_table, dev) ||
+                         !sysfs_create_dynamic_file(disk, "partition_generation", gen_partition_generation, dev)))
         goto fail;
     ksnprintf(value, sizeof(value), "%lu\n", dev->sector_size);
     if (!sysfs_create_file(queue, "logical_block_size", value)) goto fail;

@@ -35,4 +35,13 @@ struct szpont_blk_reserved_info {
  * never redirected. Closing the reservation drops the permission. */
 #define SZPONT_BLK_RESERVE_REPLACE 0x12f3UL
 
+/* Pin the selected sysfs partition_generation and reserve registry space
+ * for the entire replacement batch before allowing the first write. */
+struct szpont_blk_layout {
+    uint64_t generation;
+    uint32_t partitions;
+    uint32_t replace;
+};
+#define SZPONT_BLK_RESERVE_LAYOUT 0x12f4UL
+
 #endif

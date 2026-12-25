@@ -148,8 +148,27 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
            profile == PROFILE_DESKTOP ? "desktop" : "cli", path);
     install_request_t preflight = {.mode = INSTALL_PREFLIGHT, .disk = path, .inventory_warning = warning,
                                    .profile = profile};
+    char input_size[32], home[8];
+    fputs("Root size in MiB (Enter = 8192, max = all available): ", stdout);
+    fflush(stdout);
+    if (line(input_size, sizeof(input_size)) != 1 ||
+        (*input_size && !install_parse_root(input_size, &preflight.layout))) {
+        puts("Invalid root size. Installation cancelled.");
+        free(devices);
+        return 1;
+    }
+    if (!preflight.layout.use_all) {
+        fputs("Use remaining space for separate /home? [y/N]: ", stdout);
+        fflush(stdout);
+        if (line(home, sizeof(home)) != 1 || (*home && (home[1] || !strchr("yYnN", *home)))) {
+            puts("Installation cancelled.");
+            free(devices);
+            return 1;
+        }
+        preflight.layout.separate_home = *home == 'y' || *home == 'Y';
+    }
     progress_view_t view = {.started = install_monotonic_ms()};
-    install_result_t check = install_run(&preflight, show_progress, &view);
+    install_result_t check = install_run_checked(&preflight, show_progress, &view, devices, count);
     if (check.error) {
         show_failure(path, profile, &check, diagnostic(&check, preflight.mode), view.started);
         free(devices);
