@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import disk_test
 import make_ext2_disk
@@ -109,6 +109,77 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(image.read(), b"data")
         self.assertEqual(variables.read_bytes(), b"modified")
         self.assertEqual(self.variables.read_bytes(), b"firmware")
+
+    def test_persistent_image_retry_after_io_error(self):
+        iso = self.bin.parent / 'live.iso'
+        iso.touch()
+        create = tempfile.NamedTemporaryFile
+
+        def fail_copy(src, dst):
+            dst.write(src.read(2))
+            raise OSError('copy failed')
+
+        def faulty_image(**kwargs):
+            image = create(**kwargs)
+            if failure == 'truncate':
+                image.truncate = MagicMock(side_effect=OSError('truncate failed'))
+                return image
+
+            def fail_close(*args):
+                image.close()
+                raise OSError('close failed')
+
+            wrapper = MagicMock()
+            wrapper.name = image.name
+            wrapper.__enter__.return_value = image
+            wrapper.__exit__.side_effect = fail_close
+            return wrapper
+
+        def prepare():
+            with run_installer_qemu.locked_directory(directory, create=False):
+                run_installer_qemu.prepare(directory, self.code, self.variables, iso)
+
+        for name, failure in (('system.raw', 'truncate'), ('system.raw', 'close'),
+                              ('OVMF_VARS.fd', 'copy'), ('OVMF_VARS.fd', 'close')):
+            with self.subTest(name=name, failure=failure):
+                directory = self.bin.parent / f'{name}-{failure}'
+                directory.mkdir()
+                disk = directory / 'system.raw'
+                variables = directory / 'OVMF_VARS.fd'
+                previous = {directory / 'installer.serial.log': b'live log',
+                            directory / 'installed.serial.log': b'boot log',
+                            variables if name == disk.name else disk: b'original'}
+                for path, data in previous.items():
+                    path.write_bytes(data)
+                fault = (patch('shutil.copyfileobj', fail_copy) if failure == 'copy' else
+                         patch('tempfile.NamedTemporaryFile', faulty_image))
+                with fault, self.assertRaisesRegex(OSError, f'{failure} failed'):
+                    prepare()
+                self.assertEqual(set(directory.iterdir()), set(previous))
+                prepare()
+                for path, data in previous.items():
+                    self.assertEqual(path.read_bytes(), data)
+                if name == disk.name:
+                    self.assertEqual(disk.stat().st_size, 12 << 30)
+                else:
+                    self.assertEqual(variables.read_bytes(), self.variables.read_bytes())
+
+    def test_persistent_image_publication_collision(self):
+        directory = self.bin.parent / 'vm'
+        iso = self.bin.parent / 'live.iso'
+        iso.touch()
+        disk = directory / 'system.raw'
+        link = os.link
+
+        def collide(src, dst, **kwargs):
+            disk.write_bytes(b'other installation')
+            link(src, dst, **kwargs)
+
+        with run_installer_qemu.locked_directory(directory, create=True), \
+                patch('os.link', collide), self.assertRaises(FileExistsError):
+            run_installer_qemu.prepare(directory, self.code, self.variables, iso)
+        self.assertEqual(list(directory.iterdir()), [disk])
+        self.assertEqual(disk.read_bytes(), b'other installation')
 
     def test_persistent_lock_across_exec(self):
         root = self.bin.parent

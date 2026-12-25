@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import tempfile
 
 from uefi_tools import (DependencyError, firmware, pflash_args, qemu_path,
                         system_device_args, system_drive_args)
@@ -67,6 +68,20 @@ def validate_paths(outputs, code, template, iso):
     return existing
 
 
+@contextmanager
+def new_image(path, size):
+    image = tempfile.NamedTemporaryFile(dir=path.parent, prefix=f'.{path.name}.', delete=False)
+    try:
+        with image:
+            yield image
+        if os.lstat(image.name).st_size != size:
+            raise OSError(f'Unexpected image size: {path}')
+        # Publish only after close succeeds. Unlike rename, link never replaces a destination.
+        os.link(image.name, path, follow_symlinks=False)
+    finally:
+        os.unlink(image.name)
+
+
 def prepare(directory, code, template, iso):
     disk = directory / 'system.raw'
     variables = directory / 'OVMF_VARS.fd'
@@ -76,14 +91,16 @@ def prepare(directory, code, template, iso):
     if directory.is_symlink():
         raise SystemExit(f'Refusing symbolic link: {directory}')
     existing = validate_paths(outputs, code, template, iso)
-    if variables in existing and existing[variables].st_size != template.stat().st_size:
+    template_size = template.stat().st_size
+    if variables in existing and existing[variables].st_size != template_size:
         raise SystemExit(f'Invalid private OVMF variables: {variables}')
     if iso:
         if disk not in existing:
-            with disk.open('xb') as image:
-                image.truncate(12 << 30)
+            disk_size = 12 << 30
+            with new_image(disk, disk_size) as image:
+                image.truncate(disk_size)
         if variables not in existing:
-            with template.open('rb') as src, variables.open('xb') as dst:
+            with new_image(variables, template_size) as dst, template.open('rb') as src:
                 shutil.copyfileobj(src, dst)
         existing = validate_paths(outputs, code, template, iso)
     for path in (disk, variables):
