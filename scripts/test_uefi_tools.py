@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Host-only diagnostics tests with an isolated PATH and QEMU prefix."""
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import select
 import subprocess
 import sys
 import tempfile
@@ -107,6 +109,67 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(image.read(), b"data")
         self.assertEqual(variables.read_bytes(), b"modified")
         self.assertEqual(self.variables.read_bytes(), b"firmware")
+
+    def test_persistent_lock_across_exec(self):
+        root = self.bin.parent
+        directory = root / 'machines' / 'vm'
+        alias = root / 'alias'
+        alias.symlink_to(directory.parent)
+        iso = root / 'live.iso'
+        iso.touch()
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        # Signal readiness after exec, then stay alive until stdin closes.
+        (self.bin / 'qemu-system-x86_64').write_text(
+            f'#!{sys.executable}\nimport sys\n'
+            'print("started", file=sys.stderr, flush=True)\nsys.stdin.read()\n')
+        launcher = [sys.executable, run_installer_qemu.__file__]
+        live = ['--iso', str(iso)]
+
+        def run(path, *options):
+            return subprocess.run([*launcher, path, *options], stdin=subprocess.DEVNULL,
+                                  capture_output=True, text=True, timeout=5)
+
+        for options in (live, ['--desktop']):
+            with self.subTest(holder=options), subprocess.Popen(
+                    [*launcher, directory, *options], stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as holder:
+                try:
+                    self.assertTrue(select.select([holder.stderr], [], [], 5)[0])
+                    self.assertEqual(holder.stderr.readline(), 'started\n')
+                    for flags in ([], live, ['--desktop'], ['--desktop', *live]):
+                        result = run(alias / 'vm', *flags)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn('Installation directory already in use', result.stderr)
+                        self.assertNotIn('started', result.stderr)
+                    other = run(root / 'other', *live)
+                    self.assertEqual(other.returncode, 0, other.stderr)
+                    self.assertEqual(other.stderr, 'started\n')
+                finally:
+                    holder.kill()
+            retry = run(directory)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            self.assertEqual(retry.stderr, 'started\n')
+
+    def test_lock_precedes_preparation_and_releases_on_error(self):
+        directory = self.bin.parent / 'vm'
+        directory.mkdir()
+        iso = self.bin.parent / 'live.iso'
+        iso.touch()
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run([sys.executable, run_installer_qemu.__file__, directory, '--iso', iso],
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('already in use', result.stderr)
+        self.assertEqual(list(directory.iterdir()), [])
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        log = directory / 'installed.serial.log'
+        log.symlink_to(self.code)
+        self.assert_refused(directory, log, iso)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertEqual(list(directory.iterdir()), [log])
 
     def assert_refused(self, directory, problem, iso=None):
         args = ['launcher', str(directory)]

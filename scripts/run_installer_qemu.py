@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Boot live media or its persistent q35 installation."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import os
 from pathlib import Path
 import shutil
@@ -8,6 +10,28 @@ import stat
 
 from uefi_tools import (DependencyError, firmware, pflash_args, qemu_path,
                         system_device_args, system_drive_args)
+
+
+@contextmanager
+def locked_directory(directory, *, create):
+    if directory.is_symlink():
+        raise SystemExit(f'Refusing symbolic link: {directory}')
+    if create:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError as exc:
+        raise SystemExit(f'Missing directory {directory}; run make run-installer first') from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SystemExit(f'Installation directory already in use: {directory}') from exc
+        if not os.path.samestat(os.fstat(fd), directory.lstat()):
+            raise SystemExit(f'Installation directory changed: {directory}')
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def validate_paths(outputs, code, template, iso):
@@ -55,7 +79,6 @@ def prepare(directory, code, template, iso):
     if variables in existing and existing[variables].st_size != template.stat().st_size:
         raise SystemExit(f'Invalid private OVMF variables: {variables}')
     if iso:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if disk not in existing:
             with disk.open('xb') as image:
                 image.truncate(12 << 30)
@@ -97,10 +120,13 @@ def main():
         parser.error('qemu-system-x86_64 not found')
     if args.iso and not args.iso.is_file():
         parser.error(f'Missing ISO: {args.iso}')
-    if args.iso:
-        print('Live: Install SzpontOS (F8)' if args.desktop else 'Live CLI: szpontinstall --interactive')
-    command = qemu_command(qemu, args.directory, args.iso, args.desktop)
-    os.execv(qemu, command)
+    with locked_directory(args.directory, create=args.iso is not None) as fd:
+        if args.iso:
+            print('Live: Install SzpontOS (F8)' if args.desktop else 'Live CLI: szpontinstall --interactive')
+        command = qemu_command(qemu, args.directory, args.iso, args.desktop)
+        # Keep the flock across exec; the kernel releases it when QEMU exits.
+        os.set_inheritable(fd, True)
+        os.execv(qemu, command)
 
 
 if __name__ == '__main__':

@@ -193,8 +193,15 @@ Jeśli autodetekcja firmware zawiedzie, ustaw parę `OVMF_CODE` i `OVMF_VARS`.
 [Fragmenty logów z instalacji i ponownych rozruchów](docs/uefi-cli.serial.log).
 
 **Katalog instalacji CLI i Desktop:** dla każdej maszyny wybierz osobny,
-prywatny katalog bez dowiązania symbolicznego. Nie używaj go równocześnie
-w kilku procesach QEMU. `system.raw`, `OVMF_VARS.fd` i oba logi muszą być
+prywatny katalog bez dowiązania symbolicznego. Przed przygotowaniem plików
+launcher blokuje katalog przez `flock`. Drugi start (live lub z dysku, CLI
+lub Desktop) dla tego samego katalogu, nawet pod inną ścieżką, kończy się
+od razu komunikatem `Installation directory already in use` bez zmian w plikach.
+Po zakończeniu QEMU lub błędzie przygotowania blokada znika automatycznie.
+Nie trzeba usuwać żadnych plików. Maszyny z różnymi `INSTALLER_DIR` mogą
+działać równocześnie, jeśli wskazują na odrębne katalogi.
+
+`system.raw`, `OVMF_VARS.fd` i oba logi muszą być
 odrębnymi zwykłymi plikami bez dowiązań symbolicznych ani dodatkowych dowiązań
 twardych. Żaden z nich nie może być obrazem ISO, plikiem `OVMF_CODE` ani
 szablonem `OVMF_VARS`. Launcher sprawdza również nieaktywny log przed
