@@ -241,6 +241,7 @@ typedef struct elf_loaded_so {
 
 typedef struct elf_exec_info {
     uintptr_t entry;
+    uintptr_t program_entry;
     uintptr_t user_stack;
     uintptr_t brk_start;
     uintptr_t base_vaddr;
@@ -250,9 +251,22 @@ typedef struct elf_exec_info {
     char interp_path[256];
 } elf_exec_info_t;
 
-int elf_load_binary(vfs_node_t *file, pagemap_t *map, uintptr_t *out_entry, uintptr_t *out_user_stack,
-                    uintptr_t *out_brk_start);
+#define ELF_MAX_ARGS 128
+#define ELF_MAX_ENVS 256
+#define ELF_STRING_BYTES 4096
+#define ELF_INITIAL_STACK_BYTES (256 * 1024)
+
+typedef struct elf_startup {
+    const char *path;
+    const char *const *argv;
+    const char *const *envp;
+    size_t argc, envc;
+    uid_t uid, euid;
+    gid_t gid, egid;
+} elf_startup_t;
+
 int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info);
+int elf_build_initial_stack(pagemap_t *map, elf_exec_info_t *info, const elf_startup_t *startup);
 process_t *elf_spawn(const char *path, const char *name);
 
 #endif /* SZPONTOS_FS_ELF_H */

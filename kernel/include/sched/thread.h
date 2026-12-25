@@ -59,6 +59,8 @@ typedef struct thread {
 } thread_t;
 
 thread_t *thread_create(struct process *proc, void (*entry_point)(void), bool is_user);
+thread_t *thread_create_with_context(struct process *proc, void (*entry_point)(void),
+                                     uintptr_t user_entry, uintptr_t user_stack);
 void thread_exit(int code);
 void thread_sleep(uint32_t ms);
 

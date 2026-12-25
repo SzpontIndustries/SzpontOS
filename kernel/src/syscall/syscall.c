@@ -2296,9 +2296,29 @@ static int64_t sys_setpriority(int which, id_t who, int prio) {
     return process_setpriority(which, who, prio);
 }
 
-#define MAX_EXEC_ARGS 128
-#define MAX_EXEC_ENVS 256
-#define MAX_EXEC_STRLEN 4096
+/* Snapshot one NULL-terminated vector while the caller's map is still active.
+ * Read the terminator even at the limit: never silently truncate a request. */
+static int exec_copy_vector(char *const user[], const char **strings, size_t limit,
+                            size_t *count, char *scratch, size_t *budget) {
+    if (!user) return 0;
+    uintptr_t slot = (uintptr_t)user;
+    for (;;) {
+        uintptr_t ptr;
+        if (!copy_from_user(&ptr, slot, sizeof(ptr))) return -14;
+        if (!ptr) return 0;
+        if (*count == limit) return -7;
+        ssize_t len = copy_string_from_user(scratch, ptr, ELF_STRING_BYTES + 1);
+        if (len < 0) return verify_user_read(ptr, ELF_STRING_BYTES) ? -7 : -14;
+        size_t bytes = (size_t)len + 1;
+        if (bytes > *budget) return -7;
+        char *copy = kmalloc(bytes);
+        if (!copy) return -12;
+        memcpy(copy, scratch, bytes);
+        strings[(*count)++] = copy;
+        *budget -= bytes;
+        slot += sizeof(ptr);
+    }
+}
 
 static int64_t sys_execve(const char *pathname, char *const argv[], char *const envp[]) {
     if (!pathname)
@@ -2323,87 +2343,40 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
     if (!proc || !t)
         return -1;
 
-    /* Copy argv strings to temporary kernel storage */
-    int argc = 0;
-    char **k_argv = (char **)kzalloc(MAX_EXEC_ARGS * sizeof(char *));
-    if (!k_argv) return -12; /* -ENOMEM */
-
-    if (argv) {
-        for (int i = 0; i < MAX_EXEC_ARGS - 1; i++) {
-            const char *u_str = NULL;
-            if (!get_user_buffer(&u_str, &argv[i], sizeof(const char *)))
-                break;
-            if (!u_str)
-                break;
-            char *buf = (char *)kmalloc(MAX_EXEC_STRLEN);
-            if (!buf) break;
-            if (!get_user_string(buf, u_str, MAX_EXEC_STRLEN)) {
-                kfree(buf);
-                break;
-            }
-            k_argv[argc++] = buf;
-        }
-    }
-    k_argv[argc] = NULL;
-
-    /* Copy envp strings to temporary kernel storage */
-    int envc = 0;
-    char **k_envp = (char **)kzalloc(MAX_EXEC_ENVS * sizeof(char *));
-    if (!k_envp) {
-        for (int i = 0; i < argc; i++) kfree(k_argv[i]);
-        kfree(k_argv);
+    const char **strings = kmalloc((ELF_MAX_ARGS + ELF_MAX_ENVS) * sizeof(*strings));
+    char *scratch = kmalloc(ELF_STRING_BYTES + 1);
+    if (!strings || !scratch) {
+        kfree(strings);
+        kfree(scratch);
         return -12;
     }
+    bool setuid = file->permissions & 04000;
+    bool setgid = file->permissions & 02000;
+    elf_startup_t startup = {
+        .path = path_copy, .argv = strings, .envp = strings + ELF_MAX_ARGS,
+        .uid = proc->uid, .euid = setuid ? file->uid : proc->euid,
+        .gid = proc->gid, .egid = setgid ? file->gid : proc->egid
+    };
+    size_t budget = ELF_INITIAL_STACK_BYTES;
+    int rc = exec_copy_vector(argv, strings, ELF_MAX_ARGS, &startup.argc, scratch, &budget);
+    if (!rc) rc = exec_copy_vector(envp, strings + ELF_MAX_ARGS, ELF_MAX_ENVS,
+                                   &startup.envc, scratch, &budget);
+    kfree(scratch);
 
-    if (envp) {
-        for (int i = 0; i < MAX_EXEC_ENVS - 1; i++) {
-            const char *u_str = NULL;
-            if (!get_user_buffer(&u_str, &envp[i], sizeof(const char *)))
-                break;
-            if (!u_str)
-                break;
-            char *buf = (char *)kmalloc(MAX_EXEC_STRLEN);
-            if (!buf) break;
-            if (!get_user_string(buf, u_str, MAX_EXEC_STRLEN)) {
-                kfree(buf);
-                break;
-            }
-            k_envp[envc++] = buf;
-        }
-    }
-    k_envp[envc] = NULL;
-
-    /* If no environment was provided, supply standard minimal defaults */
-    if (envc == 0) {
-        const char *def_envs[] = {
-            "PATH=/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin",
-            "USER=root",
-            "HOME=/root",
-            "SHELL=/bin/sh",
-            "TERM=xterm-256color",
-            "MAGIC=/etc/magic:/usr/share/misc/magic",
-            NULL
-        };
-        for (int i = 0; def_envs[i] && envc < MAX_EXEC_ENVS - 1; i++) {
-            char *buf = (char *)kmalloc(strlen(def_envs[i]) + 1);
-            if (buf) {
-                strcpy(buf, def_envs[i]);
-                k_envp[envc++] = buf;
-            }
-        }
-        k_envp[envc] = NULL;
-    }
-
-    pagemap_t *new_map = vmm_create_address_space();
+    pagemap_t *new_map = NULL;
     elf_exec_info_t elf_info;
-
-    if (elf_load_binary_info(file, new_map, &elf_info) != 0) {
-        vmm_destroy_address_space(new_map);
-        for (int i = 0; i < argc; i++) kfree(k_argv[i]);
-        kfree(k_argv);
-        for (int i = 0; i < envc; i++) kfree(k_envp[i]);
-        kfree(k_envp);
-        return -1;
+    if (!rc) {
+        new_map = vmm_create_address_space();
+        if (!new_map) rc = -12;
+        else if (elf_load_binary_info(file, new_map, &elf_info) != 0) rc = -8;
+        else rc = elf_build_initial_stack(new_map, &elf_info, &startup);
+    }
+    for (size_t i = 0; i < startup.argc; i++) kfree((void *)startup.argv[i]);
+    for (size_t i = 0; i < startup.envc; i++) kfree((void *)startup.envp[i]);
+    kfree(strings);
+    if (rc) {
+        if (new_map) vmm_destroy_address_space(new_map);
+        return rc;
     }
 
     pagemap_t *old_map = proc->pagemap;
@@ -2442,132 +2415,22 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
     }
 
     /* Handle SUID and SGID execution bits */
-    if (file->permissions & 04000) {
-        proc->euid = file->uid;
-        proc->suid = file->uid;
+    if (setuid) {
+        proc->euid = startup.euid;
+        proc->suid = startup.euid;
     }
-    if (file->permissions & 02000) {
-        proc->egid = file->gid;
-        proc->sgid = file->gid;
+    if (setgid) {
+        proc->egid = startup.egid;
+        proc->sgid = startup.egid;
     }
     proc->dumpable = (proc->euid == proc->uid && proc->egid == proc->gid);
 
-    /* Setup user stack with environment strings, argument strings, auxv, and pointer arrays */
-    uintptr_t sp = elf_info.user_stack;
-    uintptr_t envp_ptrs[MAX_EXEC_ENVS];
-    uintptr_t argv_ptrs[MAX_EXEC_ARGS];
-
-    /* 1. Copy envp strings onto user stack (highest addresses) */
-    for (int i = envc - 1; i >= 0; i--) {
-        size_t slen = strlen(k_envp[i]) + 1;
-        sp -= slen;
-        memcpy((void *)sp, k_envp[i], slen);
-        envp_ptrs[i] = sp;
-    }
-
-    /* 2. Copy argv strings onto user stack */
-    for (int i = argc - 1; i >= 0; i--) {
-        size_t slen = strlen(k_argv[i]) + 1;
-        sp -= slen;
-        memcpy((void *)sp, k_argv[i], slen);
-        argv_ptrs[i] = sp;
-    }
-
-    /* Clean up temporary kernel string copies */
-    for (int i = 0; i < argc; i++) kfree(k_argv[i]);
-    kfree(k_argv);
-    for (int i = 0; i < envc; i++) kfree(k_envp[i]);
-    kfree(k_envp);
-
-    /* 3. 16 random bytes for AT_RANDOM */
-    sp &= ~15ULL; /* 16-byte align */
-    sp -= 16;
-    uintptr_t random_ptr = sp;
-    random_get_bytes((void *)random_ptr, 16);
-
-    /* 4. Prepare Auxiliary Vector (System V AMD64 ABI) */
-    struct {
-        uint64_t a_type;
-        uint64_t a_val;
-    } auxv[] = {
-        { AT_SECURE, 0 },
-        { AT_HWCAP2, 0 },
-        { AT_HWCAP, 0 },
-        { AT_RANDOM, random_ptr },
-        { AT_PAGESZ, PAGE_SIZE },
-        { AT_CLKTCK, 100 },
-        { AT_UID, (uint64_t)proc->uid },
-        { AT_EUID, (uint64_t)proc->euid },
-        { AT_GID, (uint64_t)proc->gid },
-        { AT_EGID, (uint64_t)proc->egid },
-        { AT_ENTRY, (uint64_t)elf_info.entry },
-        { AT_PHDR, (uint64_t)elf_info.phdr_vaddr },
-        { AT_PHENT, (uint64_t)elf_info.phent },
-        { AT_PHNUM, (uint64_t)elf_info.phnum },
-        { AT_BASE, (elf_info.interp_path[0] != '\0') ? (uint64_t)elf_info.base_vaddr : 0 },
-        { AT_EXECFN, (argc > 0) ? argv_ptrs[0] : 0 },
-        { AT_NULL, 0 }
-    };
-    size_t auxv_count = sizeof(auxv) / sizeof(auxv[0]);
-
-    /*
-     * System V AMD64 ABI layout on entry to _start:
-     *   [rsp]                          = argc
-     *   [rsp + 8 .. rsp + 8*argc]      = argv[0] .. argv[argc-1]
-     *   [rsp + 8*(argc+1)]             = NULL
-     *   [rsp + 8*(argc+2) ..]          = envp[0] .. envp[envc-1]
-     *   [rsp + 8*(argc+2+envc)]        = NULL
-     *   [rsp + 8*(argc+3+envc) ..]     = auxv[0] .. auxv[N]
-     *
-     * Total 64-bit words pushed = 1 (argc) + argc + 1 (NULL) + envc + 1 (NULL) + (auxv_count * 2).
-     * Since (auxv_count * 2) is even, total_words % 2 == (argc + envc + 3) % 2.
-     * To ensure (sp % 16 == 0) when sp points to argc:
-     * if (total_words % 2 != 0), pad with 8 bytes before pushing auxv.
-     */
-    size_t total_words = 1 + (size_t)argc + 1 + (size_t)envc + 1 + (auxv_count * 2);
-    if ((total_words % 2) != 0) {
-        sp -= 8;
-        *(uint64_t *)sp = 0;
-    }
-
-    /* Push auxv in reverse order */
-    for (int i = (int)auxv_count - 1; i >= 0; i--) {
-        sp -= 8;
-        *(uint64_t *)sp = auxv[i].a_val;
-        sp -= 8;
-        *(uint64_t *)sp = auxv[i].a_type;
-    }
-
-    /* Push envp NULL terminator */
-    sp -= 8;
-    *(uint64_t *)sp = 0;
-
-    /* Push envp pointers in reverse order */
-    for (int i = envc - 1; i >= 0; i--) {
-        sp -= 8;
-        *(uint64_t *)sp = envp_ptrs[i];
-    }
-
-    /* Push argv NULL terminator */
-    sp -= 8;
-    *(uint64_t *)sp = 0;
-
-    /* Push argv pointers in reverse order */
-    for (int i = argc - 1; i >= 0; i--) {
-        sp -= 8;
-        *(uint64_t *)sp = argv_ptrs[i];
-    }
-
-    /* Push argc */
-    sp -= 8;
-    *(uint64_t *)sp = (uint64_t)argc;
-
     t->user_entry = elf_info.entry;
-    t->user_stack = sp;
+    t->user_stack = elf_info.user_stack;
 
     /* Jump directly into new executable in Ring 3 */
     vfs_release_lookups(exec_thread);
-    arch_enter_user_mode(elf_info.entry, sp);
+    arch_enter_user_mode(elf_info.entry, elf_info.user_stack);
     return 0;
 }
 

@@ -312,6 +312,11 @@ bool process_is_main_thread(process_t *proc, thread_t *t) {
 
 thread_t *thread_create(process_t *proc, void (*entry_point)(void), bool is_user) {
     UNUSED(is_user);
+    return thread_create_with_context(proc, entry_point, 0, 0);
+}
+
+thread_t *thread_create_with_context(process_t *proc, void (*entry_point)(void),
+                                     uintptr_t user_entry, uintptr_t user_stack) {
     if (!proc)
         return NULL;
 
@@ -319,6 +324,8 @@ thread_t *thread_create(process_t *proc, void (*entry_point)(void), bool is_user
     if (!t)
         return NULL;
     t->process = proc;
+    t->user_entry = user_entry;
+    t->user_stack = user_stack;
     t->state = THREAD_READY;
     t->running_cpu = -1;
     list_init(&t->sched_node);
