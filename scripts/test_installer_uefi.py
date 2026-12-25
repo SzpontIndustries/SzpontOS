@@ -1712,7 +1712,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso", type=Path)
     scenario = parser.add_mutually_exclusive_group()
-    scenario.add_argument("--gui", action="store_true", help="install CLI and desktop through SzpontUI and boot each disk under UEFI")
+    scenario.add_argument("--gui", action="store_true", help="install CLI and desktop through SzpontUI, verify from ISO and boot each disk under UEFI")
     scenario.add_argument("--cli-from-desktop", action="store_true", help="install CLI from desktop ISO and boot without X11")
     scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across disk-only UEFI boots")
     scenario.add_argument("--desktop-boot", action="store_true", help="verify szpontlogin and home persistence across disk-only UEFI boots")
@@ -1764,6 +1764,12 @@ def main():
                     target = Path(tmp_profile)
                     installed = target / "installed.img"
                     guid = gui_install(iso, installed, target, profile, device, mismatch)
+                    # With the neighbor detached, even the desktop target is /dev/sda.
+                    try:
+                        verify_all_from_iso(iso, installed, f"gui-{profile}", full_iso=True, profile=profile)
+                    except Exception as exc:
+                        log = iso.parent / f"partitions-installer-verify-all-gui-{profile}.log"
+                        raise RuntimeError(f"GUI {profile} verification failed: {exc}; see {log}") from exc
                     if profile == "cli":
                         boot_installed_cli(iso.parent, installed, guid, *firmware, name="installer-gui-cli")
                     else:

@@ -126,7 +126,16 @@ ESP, Ext2, `fstab`, znacznik instalacji i zawartość profilu (m.in. `szpontdesk
 tylko na desktopie). Przy błędzie raportuje profil, oczekiwany dysk, ostatni stan kreatora
 i ścieżkę do `partitions-installer-gui-<profil>-<etap>.log`.
 
-Po inspekcji każdego profilu test uruchamia pod OVMF dokładnie ten sam obraz,
+Po inspekcji hostowej każdego profilu test uruchamia pełne ISO w nowej maszynie
+z samym obrazem docelowym. Jest on teraz widoczny jako `/dev/sda`, także dla
+desktopu instalowanego na `/dev/sdb`. Między dwiema inspekcjami instalacji
+test dwukrotnie wykonuje `--verify-all --disk /dev/sda --profile <profil>`.
+Sprawdza ESP i zawartość Ext2 według manifestu wybranego profilu, a po każdym
+poleceniu kontroluje sprzątanie montowań i niezmienność SHA-256 obrazu.
+Po wyłączeniu gościa ponownie porównuje sumę. Błąd blokuje rozruch z dysku;
+diagnostyka wskazuje profil i `partitions-installer-verify-all-gui-<profil>.log`.
+
+Po udanej weryfikacji test uruchamia pod OVMF dokładnie ten sam obraz,
 bez ISO i sąsiedniego dysku. Wymaga profilu narzędzi `uefi` i tworzy osobną
 kopię OVMF VARS dla każdej instalacji. Przy każdym rozruchu porównuje PARTUUID
 z GPT, sprawdza start PID 1 z `/dev/sda2` i montowanie `/` jako Ext2 `rw`.

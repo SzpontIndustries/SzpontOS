@@ -229,7 +229,9 @@ W ramach [testów QEMU/OVMF](docs/testy-instalatora.md) uruchom na hoście
 `make check-installer-m3` dla kwalifikacji CLI, `make check-installer-desktop-uefi`
 dla desktopu lub `make check-installer-cli-from-desktop` dla CLI z pełnego ISO.
 `make check-installer-gui-uefi` instaluje oba profile przez kreator SzpontUI
-i uruchamia te same dyski bez ISO. Sprawdza powłokę CLI bez X11 oraz ekran
+i przed pierwszym rozruchem każdego dysku dwukrotnie sprawdza ESP i Ext2
+poleceniem `--verify-all` z pełnego ISO z manifestem danego profilu.
+Podczas dwóch rozruchów bez ISO sprawdza powłokę CLI bez X11 oraz ekran
 logowania desktopu i trwałość pliku w `/home/szpont` po ponownym rozruchu.
 
 `make check-installer-power-loss` uruchamia kopię sparse instalacji bez ISO.

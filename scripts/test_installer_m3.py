@@ -244,6 +244,63 @@ class M3Desktop(unittest.TestCase):
     def snapshot(self):
         return json.loads((self.build / 'm3-report.json').read_text())
 
+    def test_gui_verification_before_boot(self):
+        for failure in (None, 'cli', 'desktop'):
+            with self.subTest(failure=failure), patch.object(installer.tarfile, 'open'), \
+                    patch.multiple(installer, manifest_count=DEFAULT, blank=DEFAULT, adjacent_disk=DEFAULT,
+                                   fingerprint=DEFAULT, InstallerGuiGuest=DEFAULT, gui_session=DEFAULT,
+                                   inspect=DEFAULT, check_cli_payload=DEFAULT, check_desktop_payload=DEFAULT,
+                                   verify_all_from_iso=DEFAULT, boot_installed_cli=DEFAULT,
+                                   boot_installed_desktop=DEFAULT) as mocks:
+                steps = Mock()
+                for name in ('inspect', 'check_cli_payload', 'check_desktop_payload', 'verify_all_from_iso',
+                             'boot_installed_cli', 'boot_installed_desktop'):
+                    steps.attach_mock(mocks[name], name)
+                mocks['inspect'].return_value = [None, {'partuuid': 'guid'}]
+                mocks['adjacent_disk'].side_effect = lambda folder: folder / 'neighbor.img'
+
+                def session(guest, profile, phase, count, device, mismatch):
+                    if phase == 'install':
+                        disks = mocks['InstallerGuiGuest'].call_args.args[2]
+                        steps.install(profile, device, disks)
+
+                def verify(iso, image, variant, *, full_iso, profile):
+                    if profile == failure:
+                        raise RuntimeError('Ext2 mismatch')
+
+                mocks['gui_session'].side_effect = session
+                mocks['verify_all_from_iso'].side_effect = verify
+                if failure:
+                    with self.assertRaisesRegex(RuntimeError, f'GUI {failure} verification failed: Ext2 mismatch') as err:
+                        self.qualify('--gui')
+                    log = self.build / f'partitions-installer-verify-all-gui-{failure}.log'
+                    self.assertIn(str(log), str(err.exception))
+                else:
+                    self.qualify('--gui')
+
+                expected = []
+                for index, profile in enumerate(('cli', 'desktop')):
+                    image = mocks['blank'].call_args_list[index].args[0]
+                    folder = image.parent
+                    disks = [image, folder / 'neighbor.img']
+                    if profile == 'cli':
+                        expected.append(call.install('cli', '/dev/sda', disks))
+                        payload = call.check_cli_payload(folder / 'root.img')
+                    else:
+                        expected.append(call.install('desktop', '/dev/sdb', disks[::-1]))
+                        payload = call.check_desktop_payload(self.iso, folder / 'root.img')
+                    expected.extend([call.inspect(self.build, image, folder), payload,
+                                     call.verify_all_from_iso(self.iso, image, f'gui-{profile}',
+                                                              full_iso=True, profile=profile)])
+                    if failure == profile:
+                        break
+                    if profile == 'cli':
+                        expected.append(call.boot_installed_cli(self.build, image, 'guid', 'code', 'vars',
+                                                                name='installer-gui-cli'))
+                    else:
+                        expected.append(call.boot_installed_desktop(self.build, image, 'guid', 'code', 'vars'))
+                self.assertEqual(steps.mock_calls, expected)
+
     @patch.object(installer, 'desktop_iso_wizard', return_value='guid')
     @patch.object(installer, 'check_cli_payload')
     @patch.object(installer, 'verify_all_from_iso')
