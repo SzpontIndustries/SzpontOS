@@ -7,11 +7,45 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import DEFAULT, MagicMock, Mock, call, patch
 
 import test_installer_uefi as installer
+
+
+class RescueArchive(unittest.TestCase):
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.rescue = folder / 'rescue.tar'
+        self.size = installer.MIB + 17
+        self.rescue.write_bytes(bytes(self.size))
+        archive = folder / 'initramfs.tar'
+        with tarfile.open(archive, 'w') as live:
+            live.add(self.rescue, arcname='szpontinstall/initramfs.tar')
+        self.live = self.enterContext(tarfile.open(archive))
+
+    def test_identical_with_partial_final_block(self):
+        installer.check_rescue_archive(self.rescue, self.live)
+
+    def test_size_mismatch_before_extraction(self):
+        with patch.object(self.live, 'extractfile') as extract:
+            for size in (self.size - 1, self.size + 1):
+                os.truncate(self.rescue, size)
+                with self.assertRaisesRegex(RuntimeError, f'size {size} bytes, expected {self.size}'):
+                    installer.check_rescue_archive(self.rescue, self.live)
+            extract.assert_not_called()
+
+    def test_first_difference_at_edges_and_block_boundary(self):
+        for offset in (self.size - 1, installer.MIB, installer.MIB - 1, 0):
+            with self.subTest(offset=offset):
+                # Keep later differences to verify that the earliest one wins.
+                with self.rescue.open('r+b') as disk:
+                    disk.seek(offset)
+                    disk.write(b'\xff')
+                with self.assertRaisesRegex(RuntimeError, f'byte offset {offset}$'):
+                    installer.check_rescue_archive(self.rescue, self.live)
 
 
 class PowerLoss(unittest.TestCase):

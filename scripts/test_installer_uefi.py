@@ -136,6 +136,25 @@ def check_missing(root, missing, present):
     require(f"/{Path(present).name}/" in listing and f"/{Path(missing).name}/" not in listing, listing)
 
 
+def check_rescue_archive(rescue, live):
+    member = live.getmember("szpontinstall/initramfs.tar")
+    require(member.isfile(), f"{member.name} is not a regular file")
+    size = rescue.stat().st_size
+    error = "ESP rescue archive differs from live payload"
+    require(size == member.size, f"{error}: size {size} bytes, expected {member.size}")
+    with rescue.open("rb") as disk, live.extractfile(member) as payload:
+        for offset in range(0, size, MIB):
+            count = min(MIB, size - offset)
+            actual = disk.read(count)
+            expected = payload.read(count)
+            if actual != expected:
+                first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                             min(len(actual), len(expected)))
+                raise RuntimeError(f"{error} at byte offset {offset + first}")
+            require(len(actual) == count, f"short rescue archive read at byte offset {offset + len(actual)}")
+        require(not disk.read(1), f"{error} at byte offset {size}")
+
+
 def inspect(build, image, folder, *, committed=True):
     parts = partitions(image)
     guid = parts[1]["partuuid"]
@@ -160,8 +179,7 @@ def inspect(build, image, folder, *, committed=True):
     else:
         check_missing(root, MARKER, FSTAB)
     with tarfile.open(build / "initramfs.tar") as live:
-        require((folder / "rescue.tar").read_bytes() == live.extractfile("szpontinstall/initramfs.tar").read(),
-                "ESP rescue archive differs from live payload")
+        check_rescue_archive(folder / "rescue.tar", live)
         for name in ("bin/init", "bin/sh", "bin/uname", "usr/bin/szpontinstall", "etc/rc", "etc/shadow",
                      "lib/libszpontinstall.so", "tmp", "home/szpont", "run", "rescue", "newroot"):
             info = live.getmember(name)
