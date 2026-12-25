@@ -456,6 +456,8 @@ class InstalledDesktop(unittest.TestCase):
     interrupted = 'interrupted-abc\n'
     deleted = '/home/szpont/desktop-abc-delete.txt'
     original = '/home/szpont/conflict.txt'
+    protected = '/home/szpont/protected.txt'
+    protected_text = 'protected-abc\n'
     recovered = '/home/szpont/recovered.txt'
     external = 'external-abc\n'
     buffer = 'base-abc\nedit-abc\n'
@@ -516,7 +518,8 @@ class InstalledDesktop(unittest.TestCase):
         self.data = self.enterContext(patch.object(installer, 'offline_contents', return_value=self.final.encode()))
         self.home = (b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n' +
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
-        self.controls = {self.leftover: self.interrupted, self.original: self.external, self.recovered: self.buffer}
+        self.controls = {self.leftover: self.interrupted, self.original: self.external,
+                         self.protected: self.protected_text, self.recovered: self.buffer}
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
             self.home += f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
@@ -549,7 +552,8 @@ class InstalledDesktop(unittest.TestCase):
                  replacement=replaced, replacement_meta=f'1000 1000 100600 {replaced_size}',
                  restored=replaced, reboot_meta=f'1000 1000 100600 {replaced_size}', size_error=0, control='desktop-abc',
                  missing='No such file or directory', shortened=final, short_meta=f'1000 1000 100600 {final_size}',
-                 after_save=external, after_reboot=external, recovered_text=buffer, reboot_leftover=interrupted):
+                 after_save=external, after_reboot=external, recovered_text=buffer, reboot_leftover=interrupted,
+                 after_confirm=protected_text, confirmed_mode='100600', reboot_mode='100600'):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
@@ -570,6 +574,10 @@ class InstalledDesktop(unittest.TestCase):
 
             if editor and guest is self.first:
                 replies[f'echo interrupted-abc > {self.leftover}'] = ''
+                replies[f'echo protected-abc > {self.protected}'] = ''
+                replies[f'/bin/chown 1000:1000 {self.protected}'] = ''
+                replies[f'/bin/chmod 0644 {self.protected}'] = ''
+                replies[f'/bin/chmod 0600 {self.protected}'] = ''
 
             def respond(command, guest=guest, replies=replies, **kw):
                 if command in replies:
@@ -585,14 +593,23 @@ class InstalledDesktop(unittest.TestCase):
                 file = command.split()[-1]
                 self.assertIn(file, (path, *self.controls))
                 if file in self.controls:
+                    mode = '100600'
                     if file == self.leftover:
                         self.assertTrue(editor)
                         data = reboot_leftover if guest is self.reboot else self.interrupted
                     elif file == self.original:
                         data = after_reboot if guest is self.reboot else (after_save if saved == 2 else self.external)
+                    elif file == self.protected:
+                        data = self.protected_text
+                        if guest is self.reboot:
+                            mode = reboot_mode
+                        elif call(f'/bin/chmod 0600 {file}') not in guest.command.call_args_list:
+                            mode = '100644'
+                        elif 'destination permissions changed' in guest.wait.call_args.args[0]:
+                            data, mode = after_confirm, confirmed_mode
                     else:
                         data = recovered_text if guest is self.reboot else self.buffer
-                    meta = f'1000 1000 100600 {len(data)}'
+                    meta = f'1000 1000 {mode} {len(data)}'
                 size = len(data.encode()) + (size_error if file == path and guest is self.first and not saved else 0)
                 return {
                     f'/bin/ls --numeric-stat {file}': f'{command}\n{meta} {file}\n__PART_STATUS_0\n',
@@ -627,13 +644,22 @@ class InstalledDesktop(unittest.TestCase):
                 call.wait(r'\[SzpontEdit\] Awaiting replacement confirmation\n', ANY, timeout=10),
                 call.command(f'echo desktop-abc > {self.deleted}'), *checks, call.key('tab'), call.key('ret'),
                 call.wait(r'\[SzpontEdit\] Save rejected: destination changed\n', ANY, timeout=10), *checks,
+                call.command(f'echo protected-abc > {self.protected}')])
+            protected_checks = [call.command(f'{cmd} {self.protected}') for cmd in ('cat', 'wc -c', '/bin/ls --numeric-stat')]
+            self.first.assert_has_calls([call.command(f'/bin/chmod 0644 {self.protected}'), *protected_checks,
+                                         call.key('ctrl', 'shift', 's')])
+            self.first.assert_has_calls([
+                call.wait(r'\[SzpontEdit\] Awaiting replacement confirmation\n', ANY, timeout=10),
+                call.command(f'/bin/chmod 0600 {self.protected}'), *protected_checks, call.key('tab'), call.key('ret'),
+                call.wait(r'\[SzpontEdit\] Save rejected: destination permissions changed\n', ANY, timeout=10),
+                *protected_checks,
                 call.key('ctrl', 'shift', 's')])
             self.first.command.assert_has_calls([call('/bin/sync'), call(f'/bin/rm {self.deleted}')])
             self.reboot.command.assert_any_call(f'/bin/ls --numeric-stat {self.deleted}', status=1)
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
-                                                             call(self.recovered)])
+                                                             call(self.protected), call(self.recovered)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -647,7 +673,8 @@ class InstalledDesktop(unittest.TestCase):
                                          *original_reads, call.command(f'echo pending > {self.deleted}'),
                                          call.key('ctrl', 'shift', 's')])
             self.reboot.assert_has_calls([metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
-                                          *leftover_reads, *original_reads, *(call.command(f'{cmd} {self.recovered}')
+                                          *leftover_reads, *original_reads, *(call.command(f'{cmd} {file}')
+                                                             for file in (self.protected, self.recovered)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -693,7 +720,35 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 4, call(.8), call(.65), call(1.0)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 5, call(.8), call(.65), call(1.0)])
+
+    def test_permission_conflict_overwrote_target(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: incorrect desktop marker: ' + self.protected):
+            self.exercise(edited=self.appended, after_confirm=self.buffer)
+
+    def test_permission_conflict_restored_old_mode(self):
+        with self.assertRaisesRegex(RuntimeError, self.protected + ': mode expected 100600, got 100644'):
+            self.exercise(edited=self.appended, confirmed_mode='100644')
+
+    def test_permission_conflict_no_rejection(self):
+        def wait(pattern, *args, **kwargs):
+            if 'destination permissions changed' in pattern:
+                raise TimeoutError('no permission rejection')
+
+        self.first.wait.side_effect = wait
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: no permission rejection'):
+            self.exercise(edited=self.appended)
+        self.assertNotIn(call(self.recovered), self.first.type.call_args_list)
+
+    def test_permission_conflict_mode_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: .*protected.txt: mode expected 100600, got 100644'):
+            self.exercise(edited=self.appended, reboot_mode='100644')
+
+    def test_permission_conflict_mode_offline(self):
+        ino, kind, _, *rest = self.control_stats[self.protected]
+        self.control_stats[self.protected] = (ino, kind, 0o644, *rest)
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: .*protected.txt: mode expected 0600, got 0644'):
+            self.exercise(edited=self.appended)
 
     def test_editor_overwrote_changed_destination(self):
         self.first.command.side_effect = ['', '', '\nexternal\n', '9 target\n', '\neditor\n', '7 target\n']

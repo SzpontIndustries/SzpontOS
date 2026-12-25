@@ -24,9 +24,16 @@ FileResult load_file(const std::string &path, std::string &data, mode_t *mode = 
     struct stat status {};
     if (lstat(path.c_str(), &status) != 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
     if (!S_ISREG(status.st_mode)) return FileResult::Unavailable;
-    if (status.st_size > static_cast<off_t>(TextArea::max_bytes)) return FileResult::TooLarge;
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return FileResult::Unavailable;
+    if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
+        close(fd);
+        return FileResult::Unavailable;
+    }
+    if (status.st_size > static_cast<off_t>(TextArea::max_bytes)) {
+        close(fd);
+        return FileResult::TooLarge;
+    }
     if (mode) *mode = status.st_mode & 0777;
     data.clear();
     char buffer[8192];
@@ -52,26 +59,32 @@ bool store_file(const std::string &path, const std::string &contents, bool exist
     auto temporary = (slash == std::string::npos ? std::string{} : path.substr(0, slash + 1)) + ".szpontedit-XXXXXX";
     int fd = mkstemp(temporary.data());
     if (fd < 0) { error = "Could not create a file in this folder."; return false; }
-    bool ok = !exists || fchmod(fd, mode) == 0;
-    for (size_t offset = 0; ok && offset < contents.size();) {
+    bool ok = true;
+    for (size_t offset = 0; offset < contents.size();) {
         auto size = write(fd, contents.data() + offset, contents.size() - offset);
         if (size < 0 && errno == EINTR) continue;
         if (size <= 0) { ok = false; break; }
         offset += static_cast<size_t>(size);
     }
-    if (ok) ok = fsync(fd) == 0;
-    ok = close(fd) == 0 && ok;
-    if (!ok) error = "Could not write the document. The original was kept.";
     if (ok) {
         std::string latest;
-        auto state = load_file(path, latest);
+        mode_t latest_mode = 0;
+        auto state = load_file(path, latest, &latest_mode);
         if ((exists && (state != FileResult::Ok || latest != before)) ||
             (!exists && state != FileResult::Missing)) {
             error = "The destination changed. Use Save as to keep your edits.";
             std::printf("[SzpontEdit] Save rejected: destination changed\n");
             ok = false;
+        } else if (exists && latest_mode != mode) {
+            error = "The destination permissions changed. Use Save as to keep your edits.";
+            std::printf("[SzpontEdit] Save rejected: destination permissions changed\n");
+            ok = false;
         }
     }
+    if (ok && exists) ok = fchmod(fd, mode) == 0;
+    if (ok) ok = fsync(fd) == 0;
+    if (close(fd) != 0) ok = false;
+    if (!ok && error.empty()) error = "Could not write the document. The original was kept.";
     if (ok && rename(temporary.c_str(), path.c_str()) != 0) {
         ok = false;
         error = "The document could not replace the destination file.";

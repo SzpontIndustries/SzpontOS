@@ -210,6 +210,25 @@ Zmianę sprzed Ctrl+S wykrywa `before != saved_` w `save_to`; kontrola
 `pending`. Po `Awaiting replacement confirmation` powłoka zmienia jego zawartość
 na `desktop-<UUID>`. Test potwierdza zastąpienie (Tab, Enter), wymaga komunikatu
 `Save rejected: destination changed` i ponownie sprawdza treść pliku kontrolnego.
+
+Niezależnie test tworzy `/home/szpont/protected.txt` z wierszem `protected-<UUID>`,
+ustawia UID:GID `1000:1000` i tryb `0644`, po czym sprawdza treść i metadane.
+Podczas kolejnego potwierdzenia „Zapisz jako” powłoka wykonuje wyłącznie
+`chmod 0600`. Przed potwierdzeniem, po odmowie, po restarcie i podczas kontroli
+offline Ext2 test wymaga niezmienionej treści, rozmiaru, typu i właściciela
+oraz trybu `0600`. W ciągu 10 s od potwierdzenia musi pojawić się nowy komunikat
+`[SzpontEdit] Save rejected: destination permissions changed`.
+
+SzpontEdit otwiera cel z `O_NOFOLLOW`, sprawdza typ, rozmiar i tryb przez
+`fstat` na deskryptorze używanym do odczytu i pilnuje limitu także podczas
+czytania. Zapisuje bufor do prywatnego pliku `mkstemp` (`0600`), a następnie
+ponownie odczytuje cel i porównuje treść oraz bity dostępu (`0777`) ze stanem
+sprzed potwierdzenia. Przy konflikcie zamyka i usuwa plik tymczasowy, zachowując
+bufor. Po udanej walidacji przywraca tryb istniejącego celu przez `fchmod`,
+wykonuje `fsync`, zamyka plik i zastępuje cel przez `rename`. Porównanie nie
+jest atomowe z `rename`: nie wyklucza późniejszej zmiany, podmiany na plik
+o tej samej treści i trybie ani zmian samych UID, GID czy bitów specjalnych.
+
 Test sprawdza zewnętrzny wiersz i rozmiar przed Ctrl+S, po odmowie oraz po
 zapisaniu obu wierszy bufora przez Ctrl+Shift+S do `/home/szpont/recovered.txt`.
 Oba pliki muszą zachować niezależne treści po restarcie i w kontroli offline

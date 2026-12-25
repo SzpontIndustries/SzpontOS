@@ -693,20 +693,44 @@ def append_desktop_marker(guest, state: DesktopState, prefix: str) -> DesktopSta
     return replace(state, document=document)
 
 
-def check_replacement_conflict(guest, path, token):
+def begin_replacement(guest, path):
     # The confirmation dialog holds save_to's snapshot until we invoke store_file.
-    control = DesktopFile(path, f"{token}\n")
-    guest.command(f"echo pending > {path}")
     start = guest.mark()
     guest.choose_document(path, "ctrl", "shift", "s", wait_after_submit=False)
     guest.wait(r"\[SzpontEdit\] Awaiting replacement confirmation\n", start, timeout=10)
-    guest.command(f"echo {token} > {path}")
+
+
+def expect_replacement_rejection(guest, control, reason):
     check_desktop_marker(guest, control)
+    check_document_metadata(guest, control)
     start = guest.mark()
     guest.key("tab")  # Cancel -> Replace file
     guest.key("ret")
-    guest.wait(r"\[SzpontEdit\] Save rejected: destination changed\n", start, timeout=10)
+    guest.wait(rf"\[SzpontEdit\] Save rejected: {reason}\n", start, timeout=10)
     check_desktop_marker(guest, control)
+    check_document_metadata(guest, control)
+
+
+def check_replacement_conflict(guest, path, token):
+    guest.command(f"echo pending > {path}")
+    begin_replacement(guest, path)
+    guest.command(f"echo {token} > {path}")
+    expect_replacement_rejection(guest, DesktopFile(path, f"{token}\n"), "destination changed")
+
+
+def check_permission_conflict(guest, token) -> DesktopFile:
+    path = "/home/szpont/protected.txt"
+    control = DesktopFile(path, f"protected-{token}\n", DesktopMetadata(1000, 1000, 0o644))
+    guest.command(f"echo protected-{token} > {path}")
+    guest.command(f"/bin/chown 1000:1000 {path}")
+    guest.command(f"/bin/chmod 0644 {path}")
+    check_desktop_marker(guest, control)
+    check_document_metadata(guest, control)
+    begin_replacement(guest, path)
+    guest.command(f"/bin/chmod 0600 {path}")
+    protected = replace(control, metadata=replace(control.metadata, mode=0o600))
+    expect_replacement_rejection(guest, protected, "destination permissions changed")
+    return protected
 
 
 def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
@@ -732,11 +756,12 @@ def check_editor_conflict(guest, state: DesktopState, control_token: str) -> Des
     for entry in state.absent:
         check_replacement_conflict(guest, entry.path, control_token)
 
+    protected = check_permission_conflict(guest, token)
     guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
     wait_for_document(guest, copy)
     check_document_metadata(guest, copy)
     check_desktop_marker(guest, external)
-    return replace(state, controls=(*state.controls, external, copy))
+    return replace(state, controls=(*state.controls, external, protected, copy))
 
 
 def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> DesktopState:
