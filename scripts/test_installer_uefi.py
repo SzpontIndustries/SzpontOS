@@ -737,9 +737,21 @@ def verify_reboot_session(guest, state: DesktopState, *, editor: bool) -> Deskto
     guest.launch("szpontedit")
     guest.choose_document(state.document.path, "ctrl", "o")
     state = append_desktop_marker(guest, state, "reboot-")
+    check_document_metadata(guest, state.document)
     guest.capture("reboot-szpontedit")
+
+    marker = "short-" + uuid.uuid4().hex
+    shortened = replace(state.document, text=marker + "\n")
+    require(shortened.size < 4096 < state.document.size,
+            f"expected multiblock shrink, got {state.document.size} -> {shortened.size} bytes")
+    guest.key("ctrl", "a")
+    guest.type(marker)
+    guest.key("ret")
+    guest.key("ctrl", "s")
+    wait_for_document(guest, shortened)
+    check_document_metadata(guest, shortened)
     guest.key("alt", "f4")
-    return state
+    return replace(state, document=shortened)
 
 
 def desktop_boot(iso, image, folder, code, template, *, editor=False):

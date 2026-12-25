@@ -456,7 +456,8 @@ class InstalledDesktop(unittest.TestCase):
     # The short mock UUID needs nine doublings: 256 lines still fit in 4096 bytes.
     body = 'desktop-abc\n' * 512
     replaced = body + 'replace-abc\n'
-    final = replaced + 'reboot-abc\n'
+    appended = replaced + 'reboot-abc\n'
+    final = 'short-abc\n'
     replaced_size = len(replaced.encode())
     final_size = len(final.encode())
 
@@ -531,7 +532,7 @@ class InstalledDesktop(unittest.TestCase):
     def exercise(self, spare=None, extra='', edited=None, first_meta='1000 1000 100600 12',
                  replacement=replaced, replacement_meta=f'1000 1000 100600 {replaced_size}',
                  restored=replaced, reboot_meta=f'1000 1000 100600 {replaced_size}', size_error=0, control='desktop-abc',
-                 missing='No such file or directory'):
+                 missing='No such file or directory', shortened=final, short_meta=f'1000 1000 100600 {final_size}'):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
@@ -552,12 +553,13 @@ class InstalledDesktop(unittest.TestCase):
                 if command in replies:
                     return replies[command]
                 # Reads (including retries) see the same version until Ctrl+S.
-                saved = call('ctrl', 's') in guest.key.call_args_list
+                saved = guest.key.call_args_list.count(call('ctrl', 's'))
                 data, meta = 'desktop-abc\n' + extra, first_meta
                 if guest is self.first and saved:
                     data, meta = replacement, replacement_meta
                 elif guest is self.reboot and editor:
-                    data, meta = edited if saved else restored, reboot_meta
+                    data, meta = [(restored, reboot_meta), (edited, f'1000 1000 100600 {len(self.appended.encode())}'),
+                                  (shortened, short_meta)][saved]
                 size = len(data.encode()) + (size_error if guest is self.first and not saved else 0)
                 return {
                     f'/bin/ls --numeric-stat {path}': f'{command}\n{meta} {path}\n__PART_STATUS_0\n',
@@ -601,8 +603,10 @@ class InstalledDesktop(unittest.TestCase):
                                           call.wait(ANY, ANY, timeout=20),
                                           call.key('ctrl', 'a'), call.type(path), call.key('ret'),
                                           call.key('ctrl', 'end'), call.type('reboot-abc'), call.key('ret'),
-                                          call.key('ctrl', 's'), *reads, call.capture('reboot-szpontedit')])
-            self.assertEqual(self.reboot.type.call_args_list, [call(path), call('reboot-abc')])
+                                          call.key('ctrl', 's'), *reads, metadata, call.capture('reboot-szpontedit'),
+                                          call.key('ctrl', 'a'), call.type('short-abc'), call.key('ret'),
+                                          call.key('ctrl', 's'), *reads, metadata, call.key('alt', 'f4')])
+            self.assertEqual(self.reboot.type.call_args_list, [call(path), call('reboot-abc'), call('short-abc')])
         else:
             self.assertEqual(self.offline.mock_calls, [])
             self.first.key.assert_not_called()
@@ -636,14 +640,14 @@ class InstalledDesktop(unittest.TestCase):
             return DEFAULT
 
         self.data.side_effect = read
-        self.exercise(edited=self.final)
+        self.exercise(edited=self.appended)
         self.data.assert_called_once()
         # Only Ctrl+O needs the post-dialog wait.
         self.assertEqual(self.sleep.call_args_list, [call(.8), call(.65), call(.8), call(.65), call(1.0)])
 
     def offline_failure(self, reason, **checks):
         with self.assertRaisesRegex(RuntimeError, rf'UEFI desktop offline: /home/szpont/desktop-check\.txt: {reason}'):
-            self.exercise(edited=self.final)
+            self.exercise(edited=self.appended)
         self.assertNotIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
         self.check_offline_copy(**checks)
 
@@ -750,8 +754,9 @@ class InstalledDesktop(unittest.TestCase):
     def test_offline_malformed_size(self):
         self.invalid_size(f'Size: {self.final_size}x', 'missing or invalid inode size')
 
-    def test_offline_small_size(self):
-        self.invalid_size('Size: 4096', f'size expected {self.final_size}, got 4096')
+    def test_offline_stale_multiblock_size(self):
+        old_size = len(self.appended.encode())
+        self.invalid_size(f'Size: {old_size}', f'size expected {self.final_size}, got {old_size}')
 
     def test_offline_huge_size(self):
         self.invalid_size('Size: 8589934592', f'size expected {self.final_size}, got 8589934592')
@@ -770,7 +775,7 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_offline_cat_success(self):
         self.cat_process(f'import os; os.write(1, {self.data.return_value!r})')
-        self.exercise(edited=self.final)
+        self.exercise(edited=self.appended)
         self.assertEqual(self.child.returncode, 0)
 
     def test_offline_cat_overflow(self):
@@ -808,13 +813,16 @@ class InstalledDesktop(unittest.TestCase):
         self.data.return_value = self.final[:-1].encode() + b'\r'
         self.offline_failure('contents expected')
 
-    def test_offline_reordered_markers(self):
-        self.data.return_value = self.body.encode() + b'reboot-abc\nreplace-abc\n'
+    def test_offline_stale_tail_same_size(self):
+        self.data.return_value = (self.final[:6] + self.replaced[6:self.final_size]).encode()
         self.offline_failure('contents expected')
 
     def test_offline_second_block_corruption(self):
-        self.data.return_value = self.corrupt_second_block(self.final).encode()
-        self.offline_failure('contents expected .* at byte 4096')
+        document = installer.DesktopFile('/home/szpont/desktop-check.txt', self.appended)
+        self.stat.return_value = (42, 'regular', 0o600, 1000, 1000, f'User: 1000 Group: 1000 Size: {document.size}\n')
+        self.data.return_value = self.corrupt_second_block(self.appended).encode()
+        with self.assertRaisesRegex(RuntimeError, 'contents expected .* at byte 4096'):
+            installer.check_offline_file(self.image, document)
 
     def test_offline_type(self):
         self.stat.return_value = (42, 'symlink', 0o600, 1000, 1000, '')
@@ -895,18 +903,18 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_editor_failed_replacement(self):
         with self.save_timeout('first'):
-            self.exercise(edited=self.final, replacement='desktop-abc\n')
+            self.exercise(edited=self.appended, replacement='desktop-abc\n')
         self.first.key.assert_called_with('ctrl', 's')
         self.launch.assert_called_once()
 
     def test_editor_replacement_changed_mode(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: .*mode expected 100600, got 100644'):
-            self.exercise(edited=self.final, replacement_meta=f'1000 1000 100644 {self.replaced_size}')
+            self.exercise(edited=self.appended, replacement_meta=f'1000 1000 100644 {self.replaced_size}')
         self.launch.assert_called_once()
 
     def check_restored_contents(self, restored):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker'):
-            self.exercise(edited=self.final, restored=restored)
+            self.exercise(edited=self.appended, restored=restored)
         self.reboot.launch.assert_not_called()
         self.extract.assert_not_called()
 
@@ -924,15 +932,32 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_editor_truncated_replacement(self):
         with self.save_timeout('first'):
-            self.exercise(edited=self.final, replacement=self.replaced[:4096])
+            self.exercise(edited=self.appended, replacement=self.replaced[:4096])
         self.launch.assert_called_once()
 
     def test_editor_second_block_corruption_on_reboot(self):
         self.check_restored_contents(self.corrupt_second_block(self.replaced))
 
-    def test_editor_second_block_corruption_on_final_save(self):
+    def test_editor_second_block_corruption_on_append(self):
         with self.save_timeout('reboot'):
-            self.exercise(edited=self.corrupt_second_block(self.final))
+            self.exercise(edited=self.corrupt_second_block(self.appended))
+        self.assertNotIn(call('short-abc'), self.reboot.type.call_args_list)
+        self.extract.assert_not_called()
+
+    def test_editor_shrink_left_old_tail(self):
+        with self.save_timeout('reboot'):
+            self.exercise(edited=self.appended, shortened=self.final + self.appended[self.final_size:])
+        self.extract.assert_not_called()
+
+    def test_editor_shrink_stale_inode_size(self):
+        old_size = len(self.appended.encode())
+        with self.assertRaisesRegex(RuntimeError, f'UEFI desktop reboot: .*size expected {self.final_size}, got {old_size}'):
+            self.exercise(edited=self.appended, short_meta=f'1000 1000 100600 {old_size}')
+        self.extract.assert_not_called()
+
+    def test_editor_shrink_changed_mode(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: .*mode expected 100600, got 100644'):
+            self.exercise(edited=self.appended, short_meta=f'1000 1000 100644 {self.final_size}')
         self.extract.assert_not_called()
 
     def test_editor_extra_bytes_on_reboot(self):
@@ -956,7 +981,7 @@ class InstalledDesktop(unittest.TestCase):
         with self.save_timeout('reboot'):
             self.exercise(edited='reboot-abc\n' + self.replaced)
 
-    def test_editor_lost_replacement_on_final_save(self):
+    def test_editor_lost_replacement_on_append(self):
         with self.save_timeout('reboot'):
             self.exercise(edited=self.body + 'reboot-abc\n')
 

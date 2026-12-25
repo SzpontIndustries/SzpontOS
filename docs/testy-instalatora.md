@@ -197,8 +197,14 @@ Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
 Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec
 (Ctrl+End), dopisuje `reboot-<UUID>` i zapisuje plik (Ctrl+S).
+Przed skróceniem sprawdza cały wieloblokowy dokument (ponad 4096 bajtów),
+w tym kolejność znaczników `replace-<UUID>` i `reboot-<UUID>`, oraz metadane.
+W tym samym oknie zaznacza całość (Ctrl+A), wpisuje `short-<UUID>` z nowym
+UUID, naciska Enter i zapisuje przez Ctrl+S. Teraz oczekuje tylko tego wiersza
+z końcowym LF (39 bajtów). Przez `/bin/ls --numeric-stat` ponownie sprawdza
+rozmiar, typ, UID, GID i tryb pliku.
 
-Po każdym z trzech zapisów test od razu sprawdza przez konsolę szeregową treść i kolejność
+Po każdym z czterech zapisów test od razu sprawdza przez konsolę szeregową treść i kolejność
 wierszy (`cat`), a po ich dopasowaniu dokładną liczbę bajtów (`wc -c`). Pierwszy
 zgodny odczyt kończy oczekiwanie. Jeśli pliku jeszcze nie ma, widać poprzednią
 wersję lub rozmiar się nie zgadza, test ponawia odczyt co 200 ms. Oba polecenia
@@ -222,11 +228,11 @@ superblok, niezerowy kod wyjścia lub przekroczenie limitu przerywają test
 z komunikatem `UEFI desktop offline`. Dopiero po udanej kontroli `debugfs`
 odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
 Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
-`0600` o UID i GID 1000 oraz zgodności każdego bajtu: po wszystkich kopiach
-wiersza `desktop-<UUID>` muszą wystąpić dokładnie po jednym `replace-<UUID>`
-i `reboot-<UUID>`, w tej kolejności. Każdy wiersz kończy pojedynczy bajt LF.
+`0600` o UID i GID 1000 oraz zgodności każdego bajtu z krótkim wierszem
+`short-<UUID>` zakończonym LF, bez pozostałości poprzedniej treści.
 Testy hostowe symulują ucięcie pliku do 4096 bajtów i zmianę jednego bajtu
-w drugim bloku bez zmiany rozmiaru. Przed `debugfs cat` test wymaga,
+w drugim bloku bez zmiany rozmiaru, a po skróceniu także zachowany fragment
+starej treści, nieaktualny rozmiar inode i zmianę uprawnień. Przed `debugfs cat` test wymaga,
 aby rozmiar pliku z `debugfs stat` był poprawną liczbą dziesiętną równą liczbie
 oczekiwanych bajtów. Ze standardowego wyjścia `cat` odczytuje najwyżej tyle
 bajtów plus jeden, aby wykryć nadmiar danych mimo poprawnych metadanych.
