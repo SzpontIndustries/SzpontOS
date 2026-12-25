@@ -742,23 +742,54 @@ def replace_identical(guest, document: DesktopFile):
     guest.command(f"/usr/bin/rename {temp} {document.path}")
 
 
-def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
-    token = uuid.uuid4().hex
-    path = "/home/szpont/conflict.txt"
-    external = DesktopFile(path, f"external-{token}\n")
-    copy = DesktopFile("/home/szpont/recovered.txt", f"base-{token}\nedit-{token}\n", state.document.metadata)
-    guest.command(f"echo base-{token} > {path}")
+def open_and_edit(guest, original: DesktopFile, edit: str):
+    path = original.path
+    guest.command(f"echo {original.text.rstrip()} > {path}")
     guest.command(f"/bin/chown 1000:1000 {path}")
     guest.command(f"/bin/chmod 0600 {path}")
-    original = DesktopFile(path, f"base-{token}\n", state.document.metadata)
     check_desktop_marker(guest, original)
     check_document_metadata(guest, original)
     start = guest.mark()
     guest.choose_document(path, "ctrl", "o", wait_after_submit=False)
     guest.wait(r"\[SzpontEdit\] Document opened\n", start, timeout=10)
     guest.key("ctrl", "end")
-    guest.type(f"edit-{token}")
+    guest.type(edit)
     guest.key("ret")
+
+
+def check_absent(guest, entry: AbsentEntry):
+    output = guest.command(f"/bin/ls --numeric-stat {entry.path}", status=1)
+    require(f"{entry.path}: No such file or directory" in output.splitlines(),
+            f"cannot confirm deletion of {entry.path}: {output!r}")
+
+
+def check_deleted_document(guest, state: DesktopState) -> DesktopState:
+    token = uuid.uuid4().hex
+    original = DesktopFile("/home/szpont/removed.txt", f"source-{token}\n", state.document.metadata)
+    removed = AbsentEntry(original.path)
+    edit = f"unsaved-{token}"
+    copy = DesktopFile("/home/szpont/rescued.txt", original.text + edit + "\n", original.metadata)
+    open_and_edit(guest, original, edit)
+    guest.command(f"/bin/rm {original.path}")
+    check_absent(guest, removed)
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: file deleted on disk\n", start, timeout=10)
+    check_absent(guest, removed)
+    guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
+    wait_for_document(guest, copy)
+    check_document_metadata(guest, copy)
+    check_absent(guest, removed)
+    return replace(state, controls=(*state.controls, copy), absent=(*state.absent, removed))
+
+
+def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
+    token = uuid.uuid4().hex
+    path = "/home/szpont/conflict.txt"
+    external = DesktopFile(path, f"external-{token}\n")
+    copy = DesktopFile("/home/szpont/recovered.txt", f"base-{token}\nedit-{token}\n", state.document.metadata)
+    original = DesktopFile(path, f"base-{token}\n", state.document.metadata)
+    open_and_edit(guest, original, f"edit-{token}")
     guest.command(f"echo external-{token} > {path}")
     check_desktop_marker(guest, external)
 
@@ -820,9 +851,11 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     check_document_metadata(guest, state.document)
     guest.capture("first-szpontedit")
     state = check_editor_conflict(guest, state, token)
+    pending_removals = state.absent  # Never clean up an accidentally recreated document.
+    state = check_deleted_document(guest, state)
     guest.key("alt", "f4")
     guest.command("/bin/sync")
-    for entry in state.absent:
+    for entry in pending_removals:
         guest.command(f"/bin/rm {entry.path}")
     return state
 
@@ -830,9 +863,7 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
 def verify_reboot_session(guest, state: DesktopState, *, editor: bool) -> DesktopState:
     """Verify state after a cold reboot and return the final expected state."""
     for entry in state.absent:
-        output = guest.command(f"/bin/ls --numeric-stat {entry.path}", status=1)
-        require(f"{entry.path}: No such file or directory" in output.splitlines(),
-                f"cannot confirm deletion of {entry.path}: {output!r}")
+        check_absent(guest, entry)
     for document in state.files:
         check_document_metadata(guest, document)
         check_desktop_marker(guest, document)

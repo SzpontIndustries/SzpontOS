@@ -97,8 +97,36 @@ static void exercise(bool save_as) {
     if (save_as) assert(Destination("original").before == "old");
 }
 
+static void recover_deleted() {
+    put("deleted", "base\n");
+    Destination opened("deleted");
+    Document doc{opened.path, opened.before, opened.expected};
+    const std::string edits = "base\nedit\n";
+    std::string error;
+    assert(unlink("deleted") == 0);
+    for (const auto &target : {Destination("deleted"), opened}) {
+        // Also cover deletion between taking the snapshot and committing the save.
+        error.clear();
+        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(error.find("deleted") != std::string::npos && error.find("Save as") != std::string::npos);
+        assert(doc.dirty(edits) && doc.saved == opened.before && doc.path == opened.path);
+        assert(Destination("deleted").state == FileResult::Missing);
+    }
+    assert(mkdir("deleted", 0700) == 0);
+    error.clear();
+    assert(doc.save(Destination("deleted"), edits, error) == StoreResult::Rejected);
+    assert(!error.empty() && error.find("deleted") == std::string::npos);
+    assert(rmdir("deleted") == 0);
+    error.clear();
+    assert(doc.save(Destination("recovered"), edits, error) == StoreResult::Saved);
+    check(doc, "recovered", edits, false);
+    assert((doc.identity.st_mode & 07777) == 0600);
+    assert(Destination("deleted").state == FileResult::Missing);
+}
+
 int main() {
     exercise(false);
     exercise(true);
+    recover_deleted();
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
 }

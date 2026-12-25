@@ -268,6 +268,14 @@ Oba pliki muszą zachować niezależne treści po restarcie i w kontroli offline
 Ext2. Testy hostowe obejmują nadpisanie mimo odmowy, brak sygnału odmowy
 i błędne dane każdego z plików po restarcie.
 
+Następnie edytor otwiera osobny `removed.txt` z wierszem `source-<UUID>`
+i dopisuje `unsaved-<UUID>` w buforze. Powłoka usuwa plik. Ctrl+S musi
+zgłosić `Save rejected: file deleted on disk` i wskazać „Save as”. Test
+potwierdza ENOENT przed Ctrl+S, po odmowie, po odzyskaniu obu wierszy
+do `rescued.txt` przez Ctrl+Shift+S oraz po restarcie. Inny błąd odczytu
+nie potwierdza usunięcia. Po restarcie i offline test wymaga braku oryginału
+oraz dokładnej treści kopii, UID i GID 1000 i trybu 0600.
+
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
 Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec

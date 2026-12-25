@@ -31,7 +31,7 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
     if (lstat(path.c_str(), &status) != 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
     if (!S_ISREG(status.st_mode)) return FileResult::Unavailable;
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return FileResult::Unavailable;
+    if (fd < 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
     if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
         close(fd);
         return FileResult::Unavailable;
@@ -60,6 +60,12 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
 
 enum class StoreResult { Rejected, SyncPending, Saved };
 
+StoreResult reject_deleted(std::string &error) {
+    error = "The file was deleted. Use Save as to recover your edits.";
+    std::printf("[SzpontEdit] Save rejected: file deleted on disk\n");
+    return StoreResult::Rejected;
+}
+
 StoreResult sync_document(const std::string &path, std::string &error) {
     if (sync_parent_directory(path)) return StoreResult::Saved;
     error = "File replaced; folder sync failed. Save again to retry.";
@@ -83,7 +89,10 @@ StoreResult store_file(const std::string &path, const std::string &contents, boo
         std::string latest;
         struct stat current {};
         auto state = load_file(path, latest, current);
-        if ((exists && (state != FileResult::Ok || latest != before)) ||
+        if (exists && state == FileResult::Missing) {
+            reject_deleted(error);
+            ok = false;
+        } else if ((exists && (state != FileResult::Ok || latest != before)) ||
             (!exists && state != FileResult::Missing)) {
             error = "The destination changed. Use Save as to keep your edits.";
             std::printf("[SzpontEdit] Save rejected: destination changed\n");
@@ -133,6 +142,7 @@ struct Document {
 
     StoreResult save(const Destination &target, const std::string &text, std::string &error) {
         if (target.path == path) {
+            if (target.state == FileResult::Missing) return reject_deleted(error);
             if (target.state != FileResult::Ok || target.before != saved) {
                 error = "The file changed on disk. Use Save as to keep your edits.";
                 std::printf("[SzpontEdit] Save rejected: file changed on disk\n");

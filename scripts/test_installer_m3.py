@@ -528,6 +528,9 @@ class InstalledDesktop(unittest.TestCase):
     protected = '/home/szpont/protected.txt'
     protected_text = 'protected-abc\n'
     recovered = '/home/szpont/recovered.txt'
+    removed = '/home/szpont/removed.txt'
+    rescued = '/home/szpont/rescued.txt'
+    rescue_text = 'source-abc\nunsaved-abc\n'
     external = 'external-abc\n'
     base = 'base-abc\n'
     buffer = 'base-abc\nedit-abc\n'
@@ -589,7 +592,7 @@ class InstalledDesktop(unittest.TestCase):
         self.home = (b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n' +
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
         self.controls = {self.leftover: self.interrupted, self.original: self.base,
-                         self.protected: self.protected_text, self.recovered: self.buffer}
+                         self.protected: self.protected_text, self.recovered: self.buffer, self.rescued: self.rescue_text}
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
             self.home += f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
@@ -624,7 +627,9 @@ class InstalledDesktop(unittest.TestCase):
                  missing='No such file or directory', shortened=final, short_meta=f'1000 1000 100600 {final_size}',
                  after_save=external, after_reboot=base, recovered_text=buffer, reboot_leftover=interrupted,
                  after_rename=base, after_replace=protected_text, first_copy=buffer,
-                 after_confirm=protected_text, confirmed_mode='100600', reboot_mode='100600'):
+                 after_confirm=protected_text, confirmed_mode='100600', reboot_mode='100600',
+                 removed_error='No such file or directory', reboot_removed='No such file or directory',
+                 rescue_first=rescue_text, rescue_reboot=rescue_text):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
@@ -644,6 +649,12 @@ class InstalledDesktop(unittest.TestCase):
             }
 
             if editor and guest is self.first:
+                replies[f'echo source-abc > {self.removed}'] = ''
+                replies[f'/bin/chown 1000:1000 {self.removed}'] = ''
+                replies[f'/bin/chmod 0600 {self.removed}'] = ''
+                replies[f'cat {self.removed}'] = f'cat {self.removed}\nsource-abc\n__PART_STATUS_0\n'
+                replies[f'wc -c {self.removed}'] = f'11 {self.removed}\n__PART_STATUS_0\n'
+                replies[f'/bin/rm {self.removed}'] = ''
                 for target, line in ((self.original, 'base-abc'), (self.protected, 'protected-abc')):
                     replies[f'echo {line} > {target}.new'] = ''
                     replies[f'/bin/chown 1000:1000 {target}.new'] = ''
@@ -662,6 +673,16 @@ class InstalledDesktop(unittest.TestCase):
                     return replies[command]
                 # Reads (including retries) see the same version until Ctrl+S.
                 saved = guest.key.call_args_list.count(call('ctrl', 's'))
+                if command == f'/bin/ls --numeric-stat {self.removed}':
+                    if guest is self.reboot:
+                        reason = reboot_removed
+                    elif call(f'/bin/rm {self.removed}') not in guest.command.call_args_list:
+                        return f'1000 1000 100600 11 {self.removed}\n__PART_STATUS_0\n'
+                    else:
+                        reason = removed_error if saved == 4 else 'No such file or directory'
+                    if reason is None:
+                        return f'1000 1000 100600 23 {self.removed}\n__PART_STATUS_0\n'
+                    return f'{self.removed}: {reason}\n__PART_STATUS_1\n'
                 data, meta = 'desktop-abc\n' + extra, first_meta
                 if guest is self.first and saved:
                     data, meta = replacement, replacement_meta
@@ -696,6 +717,8 @@ class InstalledDesktop(unittest.TestCase):
                             data, mode = after_confirm, confirmed_mode
                         elif 'destination replaced' in guest.wait.call_args.args[0]:
                             data = after_replace
+                    elif file == self.rescued:
+                        data = rescue_reboot if guest is self.reboot else rescue_first
                     else:
                         data = recovered_text if guest is self.reboot else first_copy
                     meta = f'1000 1000 {mode} {len(data)}'
@@ -754,10 +777,24 @@ class InstalledDesktop(unittest.TestCase):
                 *protected_checks, call.key('ctrl', 'shift', 's')])
             self.first.command.assert_has_calls([call('/bin/sync'), call(f'/bin/rm {self.deleted}')])
             self.reboot.command.assert_any_call(f'/bin/ls --numeric-stat {self.deleted}', status=1)
+            absent = call.command(f'/bin/ls --numeric-stat {self.removed}', status=1)
+            self.first.assert_has_calls([
+                call.key('ctrl', 'o'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
+                call.type(self.removed), call.key('ret'), call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
+                call.key('ctrl', 'end'), call.type('unsaved-abc'), call.key('ret'),
+                call.command(f'/bin/rm {self.removed}'), absent, call.key('ctrl', 's'),
+                call.wait(r'\[SzpontEdit\] Save rejected: file deleted on disk\n', ANY, timeout=10), absent,
+                call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
+                call.type(self.rescued), call.key('ret'),
+                *(call.command(f'{cmd} {self.rescued}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                call.command(f'/bin/ls --numeric-stat {self.rescued}'), absent])
+            self.assertEqual(self.first.command.call_args_list.count(call(f'/bin/rm {self.removed}')), 1)
+            self.reboot.assert_has_calls([absent])
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
-                                                             call(self.protected), call(self.protected), call(self.recovered)])
+                                                             call(self.protected), call(self.protected), call(self.recovered),
+                                                             call(self.removed), call('unsaved-abc'), call(self.rescued)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -780,7 +817,7 @@ class InstalledDesktop(unittest.TestCase):
                                          call.key('ctrl', 'shift', 's')])
             self.reboot.assert_has_calls([metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
                                           *leftover_reads, *(call.command(f'{cmd} {file}')
-                                                             for file in (self.original, self.protected, self.recovered)
+                                                             for file in (self.original, self.protected, self.recovered, self.rescued)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -826,7 +863,37 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 6, call(.8), call(.65), call(1.0)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 8, call(.8), call(.65), call(1.0)])
+
+    def test_deleted_document_recreated_by_save(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: cannot confirm deletion of ' + self.removed):
+            self.exercise(edited=self.appended, removed_error=None)
+
+    def test_deleted_document_lookup_failed(self):
+        with self.assertRaisesRegex(RuntimeError, 'cannot confirm deletion of ' + self.removed):
+            self.exercise(edited=self.appended, removed_error='Input/output error')
+
+    def test_deleted_document_lost_edits(self):
+        with self.assertRaisesRegex(RuntimeError, 'save timeout .*rescued.txt'):
+            self.exercise(edited=self.appended, rescue_first='source-abc\n')
+
+    def test_deleted_document_reappeared_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: cannot confirm deletion of ' + self.removed):
+            self.exercise(edited=self.appended, reboot_removed=None)
+
+    def test_deleted_document_corrupt_copy_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.rescued):
+            self.exercise(edited=self.appended, rescue_reboot=self.rescue_text.replace('unsaved', 'changed'))
+
+    def test_deleted_document_reappeared_offline(self):
+        self.home += b'/70/100600/1000/1000/removed.txt/11/\n'
+        self.offline_failure('deleted entry reappeared')
+
+    def test_deleted_document_copy_mode_offline(self):
+        ino, kind, _, *rest = self.control_stats[self.rescued]
+        self.control_stats[self.rescued] = (ino, kind, 0o644, *rest)
+        with self.assertRaisesRegex(RuntimeError, self.rescued + ': mode expected 0600, got 0644'):
+            self.exercise(edited=self.appended)
 
     def test_inode_conflict_overwrote_document(self):
         with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.original):
