@@ -335,6 +335,10 @@ class FaultIntegrityTests(unittest.TestCase):
             "mount": self.root_rw + "\n" + self.home_rw,
             self.marker_stat: f"{self.marker_stat}\n0 0 100644 12 {{marker}}\n__PART_STATUS_0\n",
             self.marker_cat: f"{self.marker_cat}\nflush-retry\n__PART_STATUS_0\n",
+            "/bin/ls --numeric-stat {after_file}":
+                "/bin/ls --numeric-stat {after_file}\n0 0 100644 13 {after_file}\n__PART_STATUS_0\n",
+            "cat {after_file}": "cat {after_file}\nafter-cancel\n__PART_STATUS_0\n",
+            "echo after-cancel > {after_file}": "",
             "echo reboot-write > {new_file}": "",
         }
         self.reboot.poweroff.return_value = "VFS: Unmounted '/home'\nRemounted '/' read-only\nPower down machine"
@@ -349,6 +353,7 @@ class FaultIntegrityTests(unittest.TestCase):
         home = scenario is test_uefi.home_shutdown_failure
         prefix = "home-shutdown" if home else "shutdown"
         paths = dict(marker="/home/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt",
+                     after_file="/home/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt",
                      new_file="/etc/reboot-write.txt" if home else "/home/szpont/reboot-write.txt")
         responses = {cmd.format(**paths): reply.format(**paths) for cmd, reply in self.responses.items()}
         self.reboot.reset_mock()
@@ -384,12 +389,31 @@ class FaultIntegrityTests(unittest.TestCase):
                 guest.command.side_effect = {
                     "umount /home": "", "echo flush-retry > /etc/flush-retry.txt": "",
                     "mount": self.root_rw, "cat /etc/flush-retry.txt": contents,
+                    "echo after-cancel > /etc/after-cancel.txt": "",
+                    self.marker_stat.format(marker=paths["marker"]):
+                        self.marker_stat.format(marker=paths["marker"]) +
+                        f"\n0 0 100644 12 {paths['marker']}\n__PART_STATUS_0\n",
+                    self.marker_cat.format(marker=paths["marker"]):
+                        self.marker_cat.format(marker=paths["marker"]) + "\nflush-retry\n__PART_STATUS_0\n",
+                    self.marker_stat.format(marker=paths["after_file"]):
+                        self.marker_stat.format(marker=paths["after_file"]) +
+                        f"\n0 0 100644 13 {paths['after_file']}\n__PART_STATUS_0\n",
+                    f"cat {paths['after_file']}":
+                        f"cat {paths['after_file']}\nafter-cancel\n__PART_STATUS_0\n",
                 }.__getitem__
                 guest.poweroff.return_value = "Remounted '/' read-only\nPower down machine"
                 if home:
                     both = self.root_rw + "\n" + self.home_rw
                     guest.until.return_value = self.cancellation if cancellation is None else cancellation
-                    guest.command.side_effect = [both, "", both if mounts is None else mounts, contents]
+                    guest.command.side_effect = [both, "", both if mounts is None else mounts, contents,
+                                                 "",
+                                                 self.marker_stat.format(marker=paths["marker"]) +
+                                                 f"\n0 0 100644 12 {paths['marker']}\n__PART_STATUS_0\n",
+                                                 self.marker_cat.format(marker=paths["marker"]) +
+                                                 "\nflush-retry\n__PART_STATUS_0\n",
+                                                 self.marker_stat.format(marker=paths["after_file"]) +
+                                                 f"\n0 0 100644 13 {paths['after_file']}\n__PART_STATUS_0\n",
+                                                 f"cat {paths['after_file']}\nafter-cancel\n__PART_STATUS_0\n"]
                     guest.poweroff.return_value = "VFS: Unmounted '/home'\n" + guest.poweroff.return_value
             else:
                 guest.boot = ("[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=guid "
@@ -411,7 +435,12 @@ class FaultIntegrityTests(unittest.TestCase):
                         call.proc.stdin.write(b"poweroff\n"), call.proc.stdin.flush(),
                         call.until(ANY, timeout=30), call.command("mount"),
                         call.command("cat /home/szpont/flush-retry.txt"),
-                        call.flush_errors(False, 60 * 512), call.poweroff(),
+                        call.flush_errors(False, 60 * 512),
+                        call.command("echo after-cancel > /home/szpont/after-cancel.txt"),
+                        call.command("/bin/ls --numeric-stat /home/szpont/flush-retry.txt"),
+                        call.command("cat /home/szpont/flush-retry.txt"),
+                        call.command("/bin/ls --numeric-stat /home/szpont/after-cancel.txt"),
+                        call.command("cat /home/szpont/after-cancel.txt"), call.poweroff(),
                     ])
             finally:
                 with image.open("r+b") as disk:
@@ -429,8 +458,9 @@ class FaultIntegrityTests(unittest.TestCase):
                     raise failure
 
         extract, check, run = Mock(), Mock(), Mock()
-        after = [reboot_write, reboot_marker] if home else [reboot_marker, reboot_write]
-        run.side_effect = [Mock(stdout=data) for data in [persisted, *after]]
+        after = ([reboot_write, reboot_marker, b"after-cancel\n"] if home else
+                 [reboot_marker, b"after-cancel\n", reboot_write])
+        run.side_effect = [Mock(stdout=data) for data in [persisted, b"after-cancel\n", *after]]
         baseline = Mock(wraps=image_baseline)
         with patch.multiple(test_uefi, UefiGuest=session, extract=extract, check_ext2=check, run=run,
                             image_baseline=baseline):
@@ -438,16 +468,23 @@ class FaultIntegrityTests(unittest.TestCase):
         baseline.assert_called_once()
         if shutdown:
             self.assertEqual(len(self.boots), 2)
-            self.reboot.command.assert_has_calls([call(command) for command in responses])
+            self.reboot.command.assert_has_calls([call(command) for command in responses
+                                                  if not command.startswith("echo after-cancel")])
             self.reboot.poweroff.assert_called_once()
             self.assertEqual([args.args[1] for args in extract.call_args_list], self.parts[1:] * 2)
             self.assertEqual(check.call_args_list, [call(args.args[2]) for args in extract.call_args_list])
             images = [args.args[2] for args in extract.call_args_list]
             self.assertEqual(len(set(images)), 4)
             marker = "/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt"
-            files = [(marker, images[1] if home else images[0]),
-                     ("/etc/reboot-write.txt" if home else marker, images[2]),
-                     (marker if home else "/szpont/reboot-write.txt", images[3])]
+            after = "/home/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
+            if home:
+                files = [(marker, images[1]), (after, images[1]),
+                         ("/etc/reboot-write.txt", images[2]),
+                         (marker, images[3]), (after, images[3])]
+            else:
+                files = [(marker, images[0]), (after, images[0]),
+                         (marker, images[2]), (after, images[2]),
+                         ("/szpont/reboot-write.txt", images[3])]
             self.assertEqual(run.call_args_list, [
                 call("debugfs", "-R", f"cat {path}", disk, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 for path, disk in files])

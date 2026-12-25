@@ -626,16 +626,21 @@ sesji blokuje rozruch. Obie sesje korzystają z jednej migawki chronionych zakre
 W drugim starcie `/bin/init` z `/dev/sda2` musi
 działać jako PID 1 bez rescue, a root i `/home` z `/dev/sda3` muszą być `rw`.
 Gość tak samo jak w próbie CLI sprawdza przez `/bin/ls --numeric-stat` i `cat`
-zwykły plik (`flush-retry` z jednym LF, 12 bajtów), zapisuje `reboot-write` z LF
-na drugiej partycji i wykonuje czysty `poweroff`.
+zwykły plik (`flush-retry` z jednym LF, 12 bajtów). Po usunięciu błędu flush,
+ale przed ponowieniem `poweroff`, zapisuje na tej samej partycji niezależny
+`after-cancel.txt` (`after-cancel` z jednym LF), po czym sprawdza oba pliki.
+W drugim rozruchu ponownie sprawdza oba znaczniki z poprzedniej sesji, zapisuje
+`reboot-write` z LF na drugiej partycji i wykonuje czysty `poweroff`.
 
 | Próba | Znacznik sprzed awarii | Nowy zapis | Log drugiego startu |
 |---|---|---|---|
-| Flush root | `/etc/flush-retry.txt` | `/home/szpont/reboot-write.txt` | `uefi-4cpu-shutdown-reboot.log` |
-| Odmontowanie `/home` | `/home/szpont/flush-retry.txt` | `/etc/reboot-write.txt` | `uefi-4cpu-home-shutdown-reboot.log` |
+| Flush root | `/etc/flush-retry.txt`, `/etc/after-cancel.txt` | `/home/szpont/reboot-write.txt` | `uefi-4cpu-shutdown-reboot.log` |
+| Odmontowanie `/home` | `/home/szpont/flush-retry.txt`, `/home/szpont/after-cancel.txt` | `/etc/reboot-write.txt` | `uefi-4cpu-home-shutdown-reboot.log` |
 
-Host ponownie sprawdza oba woluminy Ext2 oraz dokładne bajty obu plików przez
-`debugfs`. Diagnostyka błędu wskazuje log odpowiedniej sesji.
+Host ponownie sprawdza oba woluminy Ext2 oraz dokładne bajty wszystkich trzech
+plików przez `debugfs`. Kontrola po pierwszym wyłączeniu obejmuje oba znaczniki
+zapisane przed ponowieniem shutdown, a po drugim także `reboot-write.txt`.
+Diagnostyka błędu wskazuje log odpowiedniej sesji.
 
 Po komunikacie `SzpontOS UEFI rescue:` przyczyny przejścia do powłoki ratunkowej
 szukaj we wcześniejszym komunikacie `[BOOT]` procesu PID 1. W rescue sprawdź

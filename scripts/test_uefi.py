@@ -252,7 +252,8 @@ def shutdown_recovery(build, image, folder, parts, code, template, *, home):
     phase = "home-shutdown" if home else "shutdown"
     path = "/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt"
     guest_path = "/home" + path if home else path
-    marker = {3 if home else 2: (path, b"flush-retry\n")}
+    after_path = "/home/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
+    marker = {3 if home else 2: [(path, b"flush-retry\n"), (after_path, b"after-cancel\n")]}
     name = f"{phase}-error"
     try:
         candidate, session = shutdown_retry(build, image, folder, parts, code, template,
@@ -260,9 +261,15 @@ def shutdown_recovery(build, image, folder, parts, code, template, *, home):
         check_shutdown_disk(candidate, parts, f"{phase}-retry", marker)
         name = f"{phase}-reboot"
         new_path = "/etc/reboot-write.txt" if home else "/szpont/reboot-write.txt"
-        shutdown_reboot(session, name, guest_path, new_path if home else "/home" + new_path)
+        guest_markers = {
+            number: [(("/home" + path if home and not path.startswith("/home/") else path), expected)
+                     for path, expected in entries]
+            for number, entries in marker.items()
+        }
+        shutdown_reboot(session, name, guest_markers, new_path if home else "/home" + new_path)
+        new_marker = {2 if home else 3: [(new_path, b"reboot-write\n")]}
         check_shutdown_disk(candidate, parts, name, {
-            **marker, 2 if home else 3: (new_path, b"reboot-write\n"),
+            **marker, **new_marker,
         })
     except Exception as exc:
         log = build / f"uefi-4cpu-{name}.log"
@@ -272,7 +279,7 @@ def shutdown_recovery(build, image, folder, parts, code, template, *, home):
     print(f"PASS {phase}: disk reboot and persistent write after shutdown retry", flush=True)
 
 
-def shutdown_reboot(session, name, marker, new_path):
+def shutdown_reboot(session, name, markers, new_path):
     with session(name) as guest:
         require("using rescue" not in guest.boot and "SzpontOS UEFI rescue:" not in guest.boot,
                 "entered rescue after shutdown retry")
@@ -281,7 +288,9 @@ def shutdown_reboot(session, name, marker, new_path):
         mounts = guest.command("mount").splitlines()
         require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after reboot")
         require("/dev/sda3 on /home type ext2 (rw)" in mounts, "/home not rw after reboot")
-        check_cli_marker(guest, marker, "flush-retry")
+        for files in markers.values():
+            for path, expected in files:
+                check_cli_marker(guest, path, expected.removesuffix(b"\n").decode())
         guest.command(f"echo reboot-write > {new_path}")
         output = guest.poweroff()
         require("VFS: Unmounted '/home'" in output and "Remounted '/' read-only" in output
@@ -330,6 +339,10 @@ def shutdown_retry(build, image, folder, parts, code, template, *, home, phase, 
                 require(disk.read(2) == b"\0\0", "failed flush marked root clean")
             require("flush-retry" in guest.command(f"cat {guest_path}").splitlines(), "lost bytes after failed flush")
             guest.flush_errors(False, gap)
+            after_path = "/home/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
+            guest.command(f"echo after-cancel > {after_path}")
+            check_cli_marker(guest, guest_path, "flush-retry")
+            check_cli_marker(guest, after_path, "after-cancel")
             output = guest.poweroff()
             if home:
                 require("VFS: Unmounted '/home'" in output, "retry did not unmount /home")
@@ -344,8 +357,7 @@ def check_shutdown_disk(candidate, parts, phase, files):
         extracted = candidate.parent / f"after-{phase}-{part['number']}.img"
         extract(candidate, part, extracted)
         check_ext2(extracted)
-        if part["number"] in files:
-            path, expected = files[part["number"]]
+        for path, expected in files.get(part["number"], ()):
             data = run("debugfs", "-R", f"cat {path}", extracted,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
             require(data == expected, f"{phase} did not preserve file bytes: {path}")
