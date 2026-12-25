@@ -252,17 +252,20 @@ def shutdown_recovery(build, image, folder, parts, code, template, *, home):
     phase = "home-shutdown" if home else "shutdown"
     path = "/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt"
     guest_path = "/home" + path if home else path
-    after_path = "/home/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
+    after_path = "/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
     marker = {3 if home else 2: [(path, b"flush-retry\n"), (after_path, b"after-cancel\n")]}
     name = f"{phase}-error"
     try:
+        print(f"RUN {phase}: inject failure, cancel and retry; {build}/uefi-4cpu-{name}.log", flush=True)
         candidate, session = shutdown_retry(build, image, folder, parts, code, template,
                                             home=home, phase=phase, guest_path=guest_path)
         check_shutdown_disk(candidate, parts, f"{phase}-retry", marker)
+        print(f"PASS {phase}: retry disk checks", flush=True)
         name = f"{phase}-reboot"
+        print(f"RUN {phase}: reboot; {build}/uefi-4cpu-{name}.log", flush=True)
         new_path = "/etc/reboot-write.txt" if home else "/szpont/reboot-write.txt"
         guest_markers = {
-            number: [(("/home" + path if home and not path.startswith("/home/") else path), expected)
+            number: [(("/home" + path if home else path), expected)
                      for path, expected in entries]
             for number, entries in marker.items()
         }
@@ -279,12 +282,16 @@ def shutdown_recovery(build, image, folder, parts, code, template, *, home):
     print(f"PASS {phase}: disk reboot and persistent write after shutdown retry", flush=True)
 
 
+def check_shutdown_boot(guest, stage):
+    require("using rescue" not in guest.boot and "SzpontOS UEFI rescue:" not in guest.boot,
+            f"entered rescue {stage}")
+    require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot,
+            f"disk init did not start {stage}")
+
+
 def shutdown_reboot(session, name, markers, new_path):
     with session(name) as guest:
-        require("using rescue" not in guest.boot and "SzpontOS UEFI rescue:" not in guest.boot,
-                "entered rescue after shutdown retry")
-        require("[BOOT] Starting /bin/init from /dev/sda2 as PID 1" in guest.boot,
-                "disk init did not start after shutdown retry")
+        check_shutdown_boot(guest, "after shutdown retry")
         mounts = guest.command("mount").splitlines()
         require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after reboot")
         require("/dev/sda3 on /home type ext2 (rw)" in mounts, "/home not rw after reboot")
@@ -313,11 +320,12 @@ def shutdown_retry(build, image, folder, parts, code, template, *, home, phase, 
     # Keep the QMP socket path short even when the checkout is deeply nested.
     with tempfile.TemporaryDirectory(prefix="szuefi-") as tmp:
         with session(qmp=Path(tmp) / "qmp") as guest:
-            require("[BOOT] Starting /bin/init" in guest.boot, "disk init did not start")
+            check_shutdown_boot(guest, "before shutdown")
             home_mount = "/dev/sda3 on /home type ext2 (rw)"
-            if home:
-                require(home_mount in guest.command("mount"), "missing separate rw /home before shutdown")
-            else:
+            mounts = guest.command("mount").splitlines()
+            require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw before shutdown")
+            require(home_mount in mounts, "missing separate rw /home before shutdown")
+            if not home:
                 guest.command("umount /home")
             guest.flush_errors(True)
             guest.command(f"echo flush-retry > {guest_path}")
@@ -330,19 +338,25 @@ def shutdown_retry(build, image, folder, parts, code, template, *, home, phase, 
             else:
                 require("Root flush failed; shutdown cancelled" in output, "shutdown ignored the root flush error")
             require("Power down machine" not in output, "hardware shutdown continued after flush error")
-            mounts = guest.command("mount")
+            require("using rescue" not in output and "SzpontOS UEFI rescue:" not in output,
+                    "entered rescue after cancellation")
+            mounts = guest.command("mount").splitlines()
             require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after cancellation")
             if home:
                 require(home_mount in mounts, "/home not rw after cancellation")
+            else:
+                require(not any(" on /home type " in line for line in mounts), "unexpected /home after cancellation")
             with candidate.open("rb") as disk:
                 disk.seek(parts[1]["start"] * 512 + 1024 + 58)
                 require(disk.read(2) == b"\0\0", "failed flush marked root clean")
             require("flush-retry" in guest.command(f"cat {guest_path}").splitlines(), "lost bytes after failed flush")
+            print(f"PASS {phase}: shutdown cancelled, rw state and original write verified", flush=True)
             guest.flush_errors(False, gap)
             after_path = "/home/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
             guest.command(f"echo after-cancel > {after_path}")
             check_cli_marker(guest, guest_path, "flush-retry")
             check_cli_marker(guest, after_path, "after-cancel")
+            print(f"PASS {phase}: read back {after_path} before retry", flush=True)
             output = guest.poweroff()
             if home:
                 require("VFS: Unmounted '/home'" in output, "retry did not unmount /home")
@@ -408,6 +422,8 @@ def rejection_checks(root, kernel, limine, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build", type=Path, help="CLI build directory containing rootfs and szpontos-kernel")
+    parser.add_argument("--shutdown-recovery", action="store_true",
+                        help="run only shutdown recovery after root flush and /home unmount failures")
     args = parser.parse_args()
     try:
         code, template = check_tools("uefi")
@@ -416,26 +432,28 @@ def main():
     build = args.build.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="uefi-test-", dir=build) as tmp:
         folder = Path(tmp)
-        root = folder / "rootfs"
-        shutil.copytree(build / "rootfs", root, symlinks=True)
-        (root / "etc/image-test.txt").write_text("UEFI-system-image\n")
-        (root / "etc/image-test.txt").chmod(0o640)
-        os.link(root / "etc/image-test.txt", root / "etc/image-test-hardlink")
-        (root / "etc/image-test-symlink").symlink_to("image-test.txt")
-        (root / "etc/image-test-absolute").symlink_to("/etc/image-test.txt")
-        # Required shared libraries can also use absolute guest symlinks.
-        (root / "lib/libm.so").rename(root / "lib/real-libm.so")
-        (root / "lib/libm.so").symlink_to("/lib/real-libm.so")
         kernel, limine = build / "szpontos-kernel", ROOT / "limine-bin"
-        rejection_checks(root, kernel, limine, folder)
+        root = build / "rootfs"
+        if not args.shutdown_recovery:
+            root = shutil.copytree(root, folder / "rootfs", symlinks=True)
+            (root / "etc/image-test.txt").write_text("UEFI-system-image\n")
+            (root / "etc/image-test.txt").chmod(0o640)
+            os.link(root / "etc/image-test.txt", root / "etc/image-test-hardlink")
+            (root / "etc/image-test-symlink").symlink_to("image-test.txt")
+            (root / "etc/image-test-absolute").symlink_to("/etc/image-test.txt")
+            # Required shared libraries can also use absolute guest symlinks.
+            (root / "lib/libm.so").rename(root / "lib/real-libm.so")
+            (root / "lib/libm.so").symlink_to("/lib/real-libm.so")
+            rejection_checks(root, kernel, limine, folder)
         image = folder / "system.img"
-        build_image(root, kernel, limine, image, profile="cli", root_mib=64, esp_mib=64, home_mib=32)
-        parts, _ = verify_contents(image, folder, root, kernel, limine)
-        with tarfile.open(folder / "rescue.tar") as rescue:
-            require(rescue.getmember("lib/real-libm.so").size > 0, "missing rescue-only library fixture")
-        boot_check(build, image, folder, parts, code, template)
-        boot_mutation_checks(build, image, folder, parts, code, template)
-        flush_failure(build, image, folder, parts, code, template)
+        parts = build_image(root, kernel, limine, image, profile="cli", root_mib=64, esp_mib=64, home_mib=32)
+        if not args.shutdown_recovery:
+            parts, _ = verify_contents(image, folder, root, kernel, limine)
+            with tarfile.open(folder / "rescue.tar") as rescue:
+                require(rescue.getmember("lib/real-libm.so").size > 0, "missing rescue-only library fixture")
+            boot_check(build, image, folder, parts, code, template)
+            boot_mutation_checks(build, image, folder, parts, code, template)
+            flush_failure(build, image, folder, parts, code, template)
         shutdown_failure(build, image, folder, parts, code, template)
         home_shutdown_failure(build, image, folder, parts, code, template)
 

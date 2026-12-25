@@ -609,6 +609,21 @@ musi być zerowy przed startem i nadal podlega porównaniu po zamknięciu gości
 Jeśli start, praca lub zamknięcie gościa kończy się wyjątkiem, host również
 sprawdza obraz i dołącza wykryte różnice do pierwotnego błędu.
 
+### Odzyskiwanie po anulowaniu shutdown
+
+`make check-uefi-shutdown-recovery` buduje profil CLI i uruchamia tylko dwie
+próby odzyskiwania w QEMU/OVMF (po dwa starty z dysku). Dla gotowego profilu
+użyj `python3 scripts/test_uefi.py --shutdown-recovery build/cli`. Bez selektora
+`make check-uefi` nadal wykonuje pełną kwalifikację, w tym obie próby.
+
+`RUN shutdown` oznacza błąd flush root, a `RUN home-shutdown` błąd odmontowania
+`/home`. Pierwszy log każdej próby to `build/cli/uefi-4cpu-<wariant>-error.log`;
+`error` oznacza wstrzyknięcie awarii. Kolejne `PASS` potwierdzają anulowanie
+i stan `rw`, odczyt `after-cancel.txt` przed ponowieniem oraz czyste wyłączenie.
+`retry disk checks` potwierdza kontrolę obrazu przed `RUN …: reboot`. Dopiero
+`PASS …: disk reboot and persistent write after shutdown retry` dla **obu** prób
+potwierdza trwałość po restarcie. Logi drugiego startu z tabeli są w `build/cli/`.
+
 Test `poweroff` działa na dwóch niezależnych kopiach. Na pierwszej odmontowuje
 `/home` przed włączeniem błędów flush, aby sprawdzić błąd przy przełączaniu root
 na `ro`. Na drugiej pozostawia `/home` zamontowane i zapisuje plik na `/dev/sda3`.
@@ -632,7 +647,7 @@ ale przed ponowieniem `poweroff`, zapisuje na tej samej partycji niezależny
 W drugim rozruchu ponownie sprawdza oba znaczniki z poprzedniej sesji, zapisuje
 `reboot-write` z LF na drugiej partycji i wykonuje czysty `poweroff`.
 
-| Próba | Znacznik sprzed awarii | Nowy zapis | Log drugiego startu |
+| Próba | Pliki sprzed ponowienia `poweroff` | Zapis po restarcie | Log drugiego startu |
 |---|---|---|---|
 | Flush root | `/etc/flush-retry.txt`, `/etc/after-cancel.txt` | `/home/szpont/reboot-write.txt` | `uefi-4cpu-shutdown-reboot.log` |
 | Odmontowanie `/home` | `/home/szpont/flush-retry.txt`, `/home/szpont/after-cancel.txt` | `/etc/reboot-write.txt` | `uefi-4cpu-home-shutdown-reboot.log` |

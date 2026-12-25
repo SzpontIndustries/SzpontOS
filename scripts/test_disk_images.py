@@ -4,6 +4,7 @@ import hashlib
 from contextlib import contextmanager
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import ANY, Mock, call, patch
@@ -346,9 +347,31 @@ class FaultIntegrityTests(unittest.TestCase):
                       {"number": 2, "start": 40, "end": 49, "partuuid": "guid"},
                       {"number": 3, "start": 52, "end": 59}]
 
+    def test_shutdown_selector_and_default_order(self):
+        root = self.folder / "rootfs"
+        (root / "etc").mkdir(parents=True)
+        (root / "lib").mkdir()
+        (root / "lib/libm.so").touch()
+        full = ["rejection_checks", "build_image", "verify_contents", "boot_check",
+                "boot_mutation_checks", "flush_failure", "shutdown_failure", "home_shutdown_failure"]
+        for flags, expected in [(["--shutdown-recovery"], ["build_image", *full[-2:]]), ([], full)]:
+            calls = Mock()
+            calls.verify_contents.return_value = (self.parts, [])
+            calls.build_image.return_value = self.parts
+            with patch.object(sys, "argv", ["test_uefi.py", *flags, str(self.folder)]), \
+                    patch.multiple(test_uefi, check_tools=Mock(return_value=(None, self.template)),
+                                   **{name: getattr(calls, name) for name in full}), \
+                    patch.object(test_uefi.tarfile, "open") as archive:
+                archive.return_value.__enter__.return_value.getmember.return_value.size = 1
+                test_uefi.main()
+            self.assertEqual([entry[0] for entry in calls.mock_calls], expected)
+            self.assertEqual(archive.called, not flags)
+            self.assertEqual(calls.shutdown_failure.call_args, calls.home_shutdown_failure.call_args)
+            self.assertEqual(calls.shutdown_failure.call_args.args[3], self.parts)
+
     def exercise(self, scenario, sector=None, stage=None, failure=None, *, cancellation=None,
                  mounts=None, contents="flush-retry", persisted=b"flush-retry\n", reboot_sector=None,
-                 reboot_marker=b"flush-retry\n", reboot_write=b"reboot-write\n"):
+                 reboot_marker=b"flush-retry\n", reboot_write=b"reboot-write\n", after_read="after-cancel"):
         shutdown = scenario is not test_uefi.flush_failure
         home = scenario is test_uefi.home_shutdown_failure
         prefix = "home-shutdown" if home else "shutdown"
@@ -384,36 +407,20 @@ class FaultIntegrityTests(unittest.TestCase):
                 return
             guest = Mock(log=build / f"uefi-{cpus}cpu-{phase}.log")
             if shutdown:
-                guest.boot = "[BOOT] Starting /bin/init"
-                guest.until.return_value = "Root flush failed; shutdown cancelled"
-                guest.command.side_effect = {
-                    "umount /home": "", "echo flush-retry > /etc/flush-retry.txt": "",
-                    "mount": self.root_rw, "cat /etc/flush-retry.txt": contents,
-                    "echo after-cancel > /etc/after-cancel.txt": "",
-                    self.marker_stat.format(marker=paths["marker"]):
-                        self.marker_stat.format(marker=paths["marker"]) +
-                        f"\n0 0 100644 12 {paths['marker']}\n__PART_STATUS_0\n",
-                    self.marker_cat.format(marker=paths["marker"]):
-                        self.marker_cat.format(marker=paths["marker"]) + "\nflush-retry\n__PART_STATUS_0\n",
-                    self.marker_stat.format(marker=paths["after_file"]):
-                        self.marker_stat.format(marker=paths["after_file"]) +
-                        f"\n0 0 100644 13 {paths['after_file']}\n__PART_STATUS_0\n",
-                    f"cat {paths['after_file']}":
-                        f"cat {paths['after_file']}\nafter-cancel\n__PART_STATUS_0\n",
-                }.__getitem__
+                guest.boot = "[BOOT] Starting /bin/init from /dev/sda2 as PID 1"
+                expected = self.cancellation if home else "Root flush failed; shutdown cancelled"
+                guest.until.return_value = expected if cancellation is None else cancellation
+                both = self.root_rw + "\n" + self.home_rw
+                remaining = both if home else self.root_rw
+                guest.command.side_effect = [
+                    both, *([] if home else [""]), "", remaining if mounts is None else mounts, contents, "",
+                    self.marker_stat.format(**paths) + f"\n0 0 100644 12 {paths['marker']}\n__PART_STATUS_0\n",
+                    self.marker_cat.format(**paths) + "\nflush-retry\n__PART_STATUS_0\n",
+                    f"/bin/ls --numeric-stat {paths['after_file']}\n0 0 100644 13 {paths['after_file']}\n__PART_STATUS_0\n",
+                    f"cat {paths['after_file']}\n{after_read}\n__PART_STATUS_0\n",
+                ]
                 guest.poweroff.return_value = "Remounted '/' read-only\nPower down machine"
                 if home:
-                    both = self.root_rw + "\n" + self.home_rw
-                    guest.until.return_value = self.cancellation if cancellation is None else cancellation
-                    guest.command.side_effect = [both, "", both if mounts is None else mounts, contents,
-                                                 "",
-                                                 self.marker_stat.format(marker=paths["marker"]) +
-                                                 f"\n0 0 100644 12 {paths['marker']}\n__PART_STATUS_0\n",
-                                                 self.marker_cat.format(marker=paths["marker"]) +
-                                                 "\nflush-retry\n__PART_STATUS_0\n",
-                                                 self.marker_stat.format(marker=paths["after_file"]) +
-                                                 f"\n0 0 100644 13 {paths['after_file']}\n__PART_STATUS_0\n",
-                                                 f"cat {paths['after_file']}\nafter-cancel\n__PART_STATUS_0\n"]
                     guest.poweroff.return_value = "VFS: Unmounted '/home'\n" + guest.poweroff.return_value
             else:
                 guest.boot = ("[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=guid "
@@ -476,7 +483,7 @@ class FaultIntegrityTests(unittest.TestCase):
             images = [args.args[2] for args in extract.call_args_list]
             self.assertEqual(len(set(images)), 4)
             marker = "/szpont/flush-retry.txt" if home else "/etc/flush-retry.txt"
-            after = "/home/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
+            after = "/szpont/after-cancel.txt" if home else "/etc/after-cancel.txt"
             if home:
                 files = [(marker, images[1]), (after, images[1]),
                          ("/etc/reboot-write.txt", images[2]),
@@ -488,6 +495,18 @@ class FaultIntegrityTests(unittest.TestCase):
             self.assertEqual(run.call_args_list, [
                 call("debugfs", "-R", f"cat {path}", disk, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 for path, disk in files])
+
+    def test_shutdown_cancellation_gate(self):
+        for scenario, message in zip(self.scenarios[1:], ["Root flush failed; shutdown cancelled", self.cancellation]):
+            for options, error in [({"cancellation": message + "\nPower down machine"}, "hardware shutdown"),
+                                   ({"cancellation": message + "\nusing rescue"}, "entered rescue"),
+                                   ({"mounts": self.home_rw}, "root not rw"),
+                                   ({"after_read": "wrong"}, "incorrect marker content: .*after-cancel")]:
+                with self.subTest(scenario=scenario.__name__, options=options):
+                    with self.assertRaisesRegex(RuntimeError, error) as caught:
+                        self.exercise(scenario, **options)
+                    self.assertEqual(len(self.boots), 1)
+                    self.assert_phase_log(caught.exception)
 
     def test_shutdown_reboot_integrity_gate(self):
         for scenario in self.scenarios[1:]:
