@@ -500,6 +500,12 @@ W pierwszym rozruchu test zapisuje losowy znacznik w `/home/szpont`, wykonuje
 `sync` i `poweroff`. W drugim porównuje treść i liczbę bajtów pliku, w tym
 końcowy znak nowej linii. W `build/desktop-uefi-*` pozostają osobne pary
 `.log` i `.json` dla `first` i `reboot` z konsolą szeregową i konfiguracją QEMU.
+Przed pierwszym rozruchem test zapisuje rozmiar obrazu i SHA-256 obu zakresów
+poza geometrią partycji root; po każdym wyłączeniu sprawdza je ponownie, zatem
+zapis GPT, ESP, wolnego miejsca lub końca obrazu jest wykrywany niezależnie
+dla `first` i `reboot`, a zmiany wewnątrz root pozostają dozwolone. Przy GUI
+z sąsiednim dyskiem pierwszy rozruch dodatkowo kontroluje jego cały obraz;
+diagnostyka podaje fazę, urządzenie, zakres bajtów i log sesji.
 
 ## Profile narzędzi hosta
 

@@ -1118,12 +1118,27 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
     artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=build))
     print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
     state = initial_desktop_state(editor=editor)
+    root = partitions(image)[1]
+    size = image.stat().st_size
+    target = "/dev/sdb" if spare else "/dev/sda"
+    regions = outside_root_ranges(root, size, f"UEFI desktop first: {image.name} ({target})",
+                                  artifacts / "uefi-4cpu-first.log")
+    disks = [(image, target, size, regions)]
+    if spare:
+        spare_size = spare.stat().st_size
+        disks.append((spare, "/dev/sda", spare_size, [("whole disk", 0, spare_size)]))
+    baseline = image_baseline(disks)
     for phase, neighbor in (("first", spare), ("reboot", None)):
-        device = "/dev/sdb2" if neighbor else "/dev/sda2"
-        if neighbor:
-            untouched = fingerprint(neighbor)
-        machine = InstalledDesktop(artifacts, image, variables, code, phase, spare=neighbor)
-        with installed_session(machine, "desktop", phase) as guest:
+        if phase == "reboot":
+            disks = [(image, "/dev/sda", size, regions)]
+        device = disks[0][1] + "2"
+
+        def session():
+            machine = InstalledDesktop(artifacts, image, variables, code, phase, spare=neighbor)
+            return installed_session(machine, "desktop", phase)
+
+        log = artifacts / f"uefi-4cpu-{phase}.log"
+        with checked_image_session(session, disks, baseline, f"UEFI desktop {phase}", log) as guest:
             # Xorg startup output on COM1 can splice into shell status lines.
             guest.wait(LOGIN_READY, timeout=guest.boot_timeout)
             check_running_root(guest, guid, device)
@@ -1140,9 +1155,6 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
             if editor:
                 guest.logout()
             guest.poweroff()
-        if neighbor:
-            require(fingerprint(neighbor) == untouched,
-                    f"UEFI desktop {phase}: modified /dev/sda ({neighbor.name}); see {machine.log}")
         if editor:
             check_offline_desktop(image, state)
         print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {state.document.path}", flush=True)
@@ -2062,7 +2074,12 @@ def duplicate_root_inspection(iso, image, parts):
         print(f"PASS CLI ISO root PARTUUID: {case}", flush=True)
 
 
-def rescue_image_diagnostics(disks, before, label, log):
+def image_baseline(disks):
+    return {(disk, area): range_fingerprint(disk, lo, hi, area)
+            for disk, _, _, ranges in disks for area, lo, hi in ranges}
+
+
+def image_diagnostics(disks, before, label, log):
     changed, errors = [], []
     for disk, device, expected, ranges in disks:
         image = f"{disk.name} ({device})"
@@ -2072,7 +2089,7 @@ def rescue_image_diagnostics(disks, before, label, log):
             errors.append(f"{image} stat failed: {exc}")
             continue
         if actual != expected:
-            changed.append(f"{image} image size {expected} -> {actual}")
+            changed.append(f"{image} image size {expected} -> {actual} [{min(expected, actual)}, {max(expected, actual)})")
         for area, lo, hi in ranges:
             region = f"{image} {area} [{lo}, {hi})"
             try:
@@ -2100,17 +2117,23 @@ def checked_rescue_guest(build, candidate, variables, code, name, spare, label, 
         spare_size = spare.stat().st_size
         disks.append((spare, "/dev/sda", spare_size, [("whole disk", 0, spare_size)]))
     disks.append((candidate, device, size, regions))
-    before = {(disk, area): range_fingerprint(disk, lo, hi, area)
-              for disk, _, _, ranges in disks for area, lo, hi in ranges}
+    before = image_baseline(disks)
+    session = partial(UefiGuest, build, candidate, variables, code, 4, name, spare=spare)
+    with checked_image_session(session, disks, before, label, log) as guest:
+        yield guest
+
+
+@contextmanager
+def checked_image_session(start_session, disks, before, label, log):
     try:
-        with UefiGuest(build, candidate, variables, code, 4, name, spare=spare) as guest:
+        with start_session() as guest:
             log = guest.log
             yield guest
     except BaseException as failure:
-        if diagnostic := rescue_image_diagnostics(disks, before, label, log):
+        if diagnostic := image_diagnostics(disks, before, label, log):
             failure.add_note(diagnostic)
         raise
-    if diagnostic := rescue_image_diagnostics(disks, before, label, log):
+    if diagnostic := image_diagnostics(disks, before, label, log):
         raise RuntimeError(diagnostic)
 
 

@@ -1499,12 +1499,13 @@ class InstalledDesktop(unittest.TestCase):
         self.output = self.enterContext(redirect_stdout(StringIO()))
         self.root_bytes = bytearray(b'R' * (3 * 512))
         self.root_bytes[1024 + 58:1024 + 60] = b'\x01\0'
-        self.image.write_bytes(b'X' * 512 + self.root_bytes)
+        self.image.write_bytes(b'X' * 512 + self.root_bytes + bytes(512))
         (self.build / 'root.img').write_bytes(b'old')
 
         def partitions(image):
-            self.assertEqual(self.shutdown.call_count, 2)
-            self.reboot.poweroff.assert_called_once()
+            if self.launch.called:
+                self.assertEqual(self.shutdown.call_count, 2)
+                self.reboot.poweroff.assert_called_once()
             self.assertEqual(image, self.image)
             return [dict(start=0, end=0), dict(start=1, end=3)]
 
@@ -1941,7 +1942,7 @@ class InstalledDesktop(unittest.TestCase):
                                           call.key('ctrl', 's'), *reads, metadata, call.key('alt', 'f4')])
             self.assertEqual(self.reboot.type.call_args_list, [call('szpontedit'), call(path), call('reboot-abc'), call('short-abc')])
         else:
-            self.assertEqual(self.offline.mock_calls, [])
+            self.assertEqual(self.offline.mock_calls, [call.parts(self.image)])
             self.first.key.assert_not_called()
             self.reboot.key.assert_not_called()
             self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
@@ -1953,7 +1954,7 @@ class InstalledDesktop(unittest.TestCase):
         self.extract.assert_called_once_with(self.image, dict(start=1, end=3), ANY)
         root = self.extract.call_args.args[2]
         path = '/home/szpont/desktop-check.txt'
-        expected = [call.parts(self.image), call.extract(self.image, ANY, root), call.ext2(root)]
+        expected = [call.parts(self.image), call.parts(self.image), call.extract(self.image, ANY, root), call.ext2(root)]
         if not dirty:
             expected.append(call.fsck((uefi_tools.executable('e2fsck'), '-fn', root), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT))
             if not fsck_failed:
@@ -1969,7 +1970,7 @@ class InstalledDesktop(unittest.TestCase):
                         expected.append(call.listing(root, 'ls -p', Path(self.folder), installer.OFFLINE_LIST_LIMIT, 30))
         self.assertEqual(self.offline.mock_calls, expected)
         self.assertFalse(root.parent.exists())
-        self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes)
+        self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes + bytes(512))
         self.assertEqual((self.build / 'root.img').read_bytes(), b'old')
 
     def test_editor_reopens_document(self):
@@ -2425,7 +2426,7 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_offline_dirty_superblock(self):
         self.root_bytes[1024 + 58] = 0
-        self.image.write_bytes(b'X' * 512 + self.root_bytes)
+        self.image.write_bytes(b'X' * 512 + self.root_bytes + bytes(512))
         self.offline_failure('unclean volume', dirty=True)
 
     def test_offline_fsck_error(self):
@@ -2785,9 +2786,61 @@ class InstalledDesktop(unittest.TestCase):
             self.neighbor.write_bytes(b'modified')
 
         self.shutdown.side_effect = change
-        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop first: modified /dev/sda .*neighbor\.img'):
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop first: modified neighbor\.img \(/dev/sda\) whole disk \[0, 8\)'):
             self.exercise(self.neighbor)
         self.launch.assert_called_once()
+
+    def test_root_writes_allowed_without_hashing_root(self):
+        self.first.poweroff.side_effect = lambda: installer.flip_byte(self.image, 512)
+        self.reboot.poweroff.side_effect = lambda: installer.flip_byte(self.image, 2047)
+        with patch.object(installer, 'range_fingerprint', wraps=installer.range_fingerprint) as digest:
+            self.exercise(self.neighbor)
+        self.assertEqual([c.args[1:3] for c in digest.call_args_list if c.args[0] == self.image],
+                         [(0, 512), (2048, 2560)] * 3)
+        self.assertEqual([c.args[1:3] for c in digest.call_args_list if c.args[0] == self.neighbor],
+                         [(0, 8)] * 2)
+
+    def test_outside_root_and_resize_after_each_shutdown(self):
+        original = self.image.read_bytes()
+        for phase, offset in product(('first', 'reboot'), (0, 511, 2048, 2559, -1, 2560)):
+            with self.subTest(phase=phase, offset=offset):
+                self.launch.reset_mock()
+                self.shutdown.reset_mock()
+                self.image.write_bytes(original)
+                count = 1 if phase == 'first' else 2
+
+                def change(*args):
+                    if self.shutdown.call_count == count:
+                        if offset in (-1, 2560):
+                            self.image.write_bytes(original[:-1] if offset == -1 else original + b'X')
+                        else:
+                            installer.flip_byte(self.image, offset)
+                    return False
+
+                self.shutdown.side_effect = change
+                with self.assertRaises(RuntimeError) as error:
+                    self.exercise(self.neighbor)
+                device = '/dev/sdb' if phase == 'first' else '/dev/sda'
+                region = {-1: 'image size 2560 -> 2559', 2560: 'image size 2560 -> 2561'}.get(
+                    offset, 'before root [0, 512)' if offset < 512 else 'after root [2048, 2560)')
+                for text in (f'UEFI desktop {phase}:', f'installed.img ({device})', region, f'uefi-4cpu-{phase}.log'):
+                    self.assertIn(text, str(error.exception))
+                self.assertEqual(self.launch.call_count, count)
+
+    def test_failed_login_preserves_disk_diagnostic(self):
+        self.first.wait.side_effect = RuntimeError('login timeout')
+        self.shutdown.side_effect = lambda *args: installer.flip_byte(self.image, 2048)
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: login timeout') as error:
+            self.exercise()
+        note, = error.exception.__notes__
+        self.assertIn('installed.img (/dev/sda) after root [2048, 2560)', note)
+        self.assertIn('uefi-4cpu-first.log', note)
+
+    def test_editor_reboot_uses_preboot_baseline(self):
+        self.inspections.side_effect = lambda image, state: installer.flip_byte(image, 511)
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop reboot: .*sda.*before root'):
+            self.exercise(edited=self.appended)
+        self.inspections.assert_called_once()
 
     def test_extra_marker_bytes(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker'):
