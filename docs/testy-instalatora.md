@@ -1050,9 +1050,9 @@ Dla `s_state=0` oba scenariusze wymagają po rescue identycznego SHA-256 całej 
 
 ## Test produkcyjnego launchera CLI
 
-`make check-persistent-cli` buduje `iso-cli` i uruchamia trzy procesy QEMU.
+`make check-persistent-cli` buduje `iso-cli` i uruchamia cztery procesy QEMU.
 W odróżnieniu od kwalifikacji `UefiGuest`, która składa własne polecenia
-rozruchu z dysku, wszystkie trzy sesje korzystają z produkcyjnego launchera
+rozruchu z dysku, wszystkie cztery sesje korzystają z produkcyjnego launchera
 CLI (q35, 512 MiB, 2 vCPU, AHCI, OVMF, konsola szeregowa). Test blokuje
 nowy katalog `build/cli/persistent-cli-*/` na cały przebieg i nie używa `INSTALLER_DIR`.
 
@@ -1060,11 +1060,20 @@ nowy katalog `build/cli/persistent-cli-*/` na cały przebieg i nie używa `INSTA
    i pełne potwierdzenie `/dev/sda`. Test sprawdza postęp, weryfikację instalacji
    i po `poweroff` odczytuje PARTUUID drugiej partycji z GPT.
 2. `first`: bez ISO gość zapisuje różne losowe znaczniki w `/home/szpont/cli-check.txt`
-   i `/etc/cli-check.txt`, wykonuje `/bin/sync` i `poweroff`.
-3. `reboot`: ponownie bez ISO test sprawdza typ, rozmiar i dokładną treść obu plików.
+   i `/etc/cli-check.txt`, wykonuje `/bin/sync` i `poweroff`. Po zakończeniu
+   QEMU host zapamiętuje rozmiar i SHA-256 całego `system.raw`.
+3. `live-return`: po powrocie do tego samego ISO test wymaga root na ramfs
+   i obecności `/szpontinstall/initramfs.tar`. Na `/dev/sda` polecenie `--inspect`
+   musi potwierdzić zgodność `fstab` i znacznika zatwierdzenia z PARTUUID.
+   `--preflight`, `--install` i `--deploy` muszą zwrócić kod 1 z diagnozą
+   istniejących partycji i wskazówką bezpiecznej inspekcji. Po inspekcji,
+   po każdej odmowie i po zakończeniu QEMU host porównuje rozmiar i SHA-256
+   obrazu z wartościami z fazy `first`. Błąd wskazuje `live-return.log`.
+4. `reboot`: ponownie bez ISO test wymaga pierwotnego PARTUUID oraz sprawdza
+   typ, rozmiar i dokładną treść obu plików. Utratę danych zgłasza z `reboot.log`.
 
-Oba starty z dysku używają tego samego `system.raw` i prywatnego `OVMF_VARS.fd`
-z sesji live, bez ponownego kopiowania szablonu. Każdy sprawdza PARTUUID,
+Wszystkie sesje używają tego samego `system.raw` i prywatnego `OVMF_VARS.fd`
+bez ponownego kopiowania szablonu. Każdy start z dysku sprawdza PARTUUID,
 root `/dev/sda2` zamontowany jako Ext2 do zapisu i działanie powłoki (`uname -s`).
 W katalogu testu pozostają obrazy, logi COM1 oraz osobne pliki `.json` (polecenie QEMU)
 i `.log` (konsola) dla każdej uruchomionej fazy, również po błędzie.

@@ -1605,8 +1605,14 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     print(f"PASS installer {scenario}: {outcome}, synced file and rename preserved", flush=True)
 
 
-def check_iso_cleanup(guest, command, *, occupied=False, expected_mount=None):
-    mounts = guest.command("mount")
+def checked_iso_command(guest, command, disks, **kwargs):
+    output = guest.command(command, **kwargs)
+    check_preflight_disks(command, disks)
+    return output
+
+
+def check_iso_cleanup(guest, command, *, occupied=False, expected_mount=None, disks=()):
+    mounts = checked_iso_command(guest, "mount", disks)
     ext2 = [line for line in mounts.splitlines() if 'ext2' in line]
     if expected_mount:
         require(expected_mount in ext2, f'{command}: missing {expected_mount}\n{mounts}')
@@ -1617,7 +1623,7 @@ def check_iso_cleanup(guest, command, *, occupied=False, expected_mount=None):
         require(any(line.split() == ['9', '/install'] for line in sizes) and
                 'occupied' in guest.command('cat /install').splitlines(), f'{command}: /install obstacle changed')
     else:
-        require("install" not in guest.command("ls /").split(), f"{command}: left /install behind")
+        require("install" not in checked_iso_command(guest, "ls /", disks).split(), f"{command}: left /install behind")
 
 
 def check_existing_nodes_hint(output, disk):
@@ -1628,10 +1634,9 @@ def check_existing_nodes_hint(output, disk):
             and 'Use the installed profile. Desktop requires the full ISO.' in output, output)
 
 
-def check_reinstall_refusals(guest, disks):
+def check_reinstall_refusals(guest, disks, *, state):
     for command in (PREFLIGHT, INSTALL, DEPLOY):
-        output = guest.command(command, status=1, timeout=40)
-        check_preflight_disks(command, disks)
+        output = checked_iso_command(guest, command, disks, status=1, timeout=40)
         expected = ([f"szpontinstall: Preflight refused for /dev/sda: {EXISTING_NODES}; no disk changes made"]
                     if command == PREFLIGHT else
                     [f"szpontinstall: /dev/sda: {EXISTING_NODES}", f"szpontinstall: {ABORTED}"])
@@ -1639,8 +1644,8 @@ def check_reinstall_refusals(guest, disks):
         require(diagnostics == expected, f"{command}: unexpected refusal\n{output}")
         require(not any(stage in output for stage in STAGES), f"{command}: started installation work\n{output}")
         check_existing_nodes_hint(output, '/dev/sda')
-        check_iso_cleanup(guest, command)
-        print(f"PASS interrupted disk refusal: {command}", flush=True)
+        check_iso_cleanup(guest, command, disks=disks if state == 'committed' else ())
+        print(f"PASS {state} disk refusal: {command}", flush=True)
 
 
 INSPECTION_MESSAGES = {
@@ -1750,7 +1755,7 @@ def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additi
                 check_verification(guest, status=1, diagnosis=UNCOMMITTED, comparison="match")
                 if attempt == 0:
                     check_preflight_disks("initial ISO diagnostics (--inspect, --verify)", disks)
-                    check_reinstall_refusals(guest, disks)
+                    check_reinstall_refusals(guest, disks, state=state)
             elif comparison is not None:
                 status = 0 if state == "committed" and comparison == "match" else 1
                 check_verification(guest, status=status, diagnosis=INSPECTION_MESSAGES[state],

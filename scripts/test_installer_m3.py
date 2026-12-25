@@ -20,6 +20,7 @@ from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 import disk_test
 import test_installer_uefi as installer
 import test_partitions
+import test_persistent_cli as persistent
 import uefi_tools
 
 
@@ -1781,6 +1782,13 @@ class ExistingPartitions(unittest.TestCase):
                 installer.check_existing_nodes_hint(output, disk)
 
 
+def existing_nodes_refusal(cmd, hint=existing_nodes_hint('/dev/sda')):
+    if cmd == installer.PREFLIGHT:
+        return (f'szpontinstall: Preflight refused for /dev/sda: {installer.EXISTING_NODES}; '
+                f'no disk changes made\n{hint}')
+    return f'szpontinstall: /dev/sda: {installer.EXISTING_NODES}\nszpontinstall: {installer.ABORTED}\n{hint}'
+
+
 class InterruptedReinstall(unittest.TestCase):
     refusals = (installer.PREFLIGHT, installer.INSTALL, installer.DEPLOY)
     diagnostics = (installer.INSPECT, installer.VERIFY)
@@ -1815,10 +1823,7 @@ class InterruptedReinstall(unittest.TestCase):
                         + installer.FILE_RESULTS['match'])
             self.assertIn(cmd, self.refusals)
             self.assertEqual(kwargs, dict(status=1, timeout=40))
-            if cmd == installer.PREFLIGHT:
-                return (f'szpontinstall: Preflight refused for /dev/sda: {installer.EXISTING_NODES}; '
-                        f'no disk changes made\n{hint}')
-            return f'szpontinstall: /dev/sda: {installer.EXISTING_NODES}\nszpontinstall: {installer.ABORTED}\n{hint}'
+            return existing_nodes_refusal(cmd, hint)
 
         self.guest.command.side_effect = command
         installer.inspect_from_iso(None, self.image, state='interrupted', neighbor=self.neighbor)
@@ -1860,7 +1865,7 @@ class InterruptedReinstall(unittest.TestCase):
             self.inspect()
 
 
-class InstalledCLI(unittest.TestCase):
+class CLIDiskSessions(unittest.TestCase):
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.template = self.build / 'template.fd'
@@ -1876,9 +1881,122 @@ class InstalledCLI(unittest.TestCase):
             guest.log = self.build / f'{phase}.log'
             guest.boot = '[BOOT] Starting /bin/init from /dev/sda2 as PID 1'
             guest.output = b"[INIT] Started terminal session '/bin/sh' on console"
-            guest.command.side_effect = self.command
-        self.factory = self.enterContext(patch.object(installer, 'UefiGuest', side_effect=self.boot))
+            guest.command.side_effect = lambda cmd, phase=phase: self.command(cmd, phase)
         self.enterContext(redirect_stdout(StringIO()))
+
+    def command(self, command, phase):
+        if command == 'mount':
+            return '/dev/sda2 on / type ext2 (rw)'
+        if command == 'cat /proc/cmdline':
+            return 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit'
+        if command == 'uname -s':
+            return 'SzpontOS'
+        if command.startswith('echo '):
+            self.assertEqual(phase, 'first')
+            _, token, redirect, path = command.split()
+            self.assertEqual(redirect, '>')
+            self.files[path] = token + '\n'
+            return ''
+        if command == '/bin/sync':
+            self.assertEqual(len(set(self.files.values())), 2)
+            return ''
+        self.assertEqual(phase, 'reboot')
+        path = command.split()[-1]
+        self.assertIn(command, (f'/bin/ls --numeric-stat {path}', f'cat {path}'))
+        if path not in self.files:
+            raise RuntimeError(f'missing {path}')
+        data = self.files[path]
+        if command == f'/bin/ls --numeric-stat {path}':
+            data = f'0 0 100644 {len(data.encode())} {path}\n'
+        return f'{command}\n{data}__PART_STATUS_0\n'
+
+
+class PersistentCLI(CLIDiskSessions):
+    refusals = (installer.PREFLIGHT, installer.INSTALL, installer.DEPLOY)
+
+    def setUp(self):
+        super().setUp()
+        self.iso = self.build / 'cli.iso'
+        self.image = self.build / 'system.raw'
+        self.image.write_bytes(b'disk')
+        def finish_first_boot(*args):
+            self.image.write_bytes(b'synced')
+
+        self.first.__exit__.side_effect = finish_first_boot
+        self.live, self.again = MagicMock(), MagicMock()
+        for guest in (self.live, self.again):
+            guest.__enter__.return_value = guest
+        self.live.command.return_value = 'Installation complete. UEFI boot files and Ext2 system verified [elapsed 1s]'
+        self.again.command.side_effect = self.live_command
+        self.damage = None
+        self.enterContext(patch.object(persistent, 'check_wizard_progress'))
+        self.gpt = self.enterContext(patch.object(persistent, 'partitions', return_value=[{}, {'partuuid': 'guid'}]))
+        self.launch = self.enterContext(patch.object(persistent, 'LauncherGuest', side_effect=[
+            self.live, self.first, self.again, self.reboot]))
+
+    def live_command(self, cmd, **kwargs):
+        if cmd == self.damage:
+            self.image.write_bytes(b'Xynced')
+        if cmd == 'mount':
+            return 'rootfs on / type ramfs (rw)'
+        if cmd == 'ls /szpontinstall':
+            return 'initramfs.tar'
+        if cmd == 'ls /':
+            return 'szpontinstall'
+        if cmd == installer.INSPECT:
+            return '/dev/sda: ' + installer.INSPECTION_MESSAGES['committed']
+        self.assertIn(cmd, self.refusals)
+        self.assertEqual(kwargs, dict(status=1, timeout=40))
+        return existing_nodes_refusal(cmd)
+
+    def exercise(self):
+        persistent.run('qemu', self.build, self.iso)
+
+    def test_four_boots_and_all_refusals(self):
+        self.exercise()
+        self.assertEqual(self.launch.call_args_list, [call('qemu', self.build, 'live', self.iso),
+                                                      call('qemu', self.build, 'first'),
+                                                      call('qemu', self.build, 'live-return', self.iso),
+                                                      call('qemu', self.build, 'reboot')])
+        self.gpt.assert_called_once_with(self.image)
+        self.assertEqual(self.first.command.call_args, call('/bin/sync'))
+        commands = [c.args[0] for c in self.again.command.call_args_list]
+        self.assertEqual(commands, ['mount', 'ls /szpontinstall'] + [
+            step for cmd in (installer.INSPECT, *self.refusals) for step in (cmd, 'mount', 'ls /')])
+        self.again.poweroff.assert_called_once_with()
+        for path in ('/home/szpont/cli-check.txt', '/etc/cli-check.txt'):
+            self.reboot.command.assert_any_call(f'cat {path}')
+
+    def test_stop_at_first_write(self):
+        for cmd in (installer.INSPECT, *self.refusals):
+            with self.subTest(cmd=cmd):
+                self.damage = cmd
+                self.launch.side_effect = [self.live, self.first, self.again, self.reboot]
+                with self.assertRaisesRegex(RuntimeError, r'live-return: .*SHA-256 changed.*live-return\.log'):
+                    self.exercise()
+                self.assertEqual(self.again.command.call_args.args, (cmd,))
+                self.reboot.__enter__.assert_not_called()
+
+    def test_shutdown_resize(self):
+        self.again.__exit__.side_effect = lambda *args: self.image.write_bytes(b'')
+        with self.assertRaisesRegex(RuntimeError, r'live-return: after shutdown: .*size changed.*live-return\.log'):
+            self.exercise()
+
+    def test_wrong_boot(self):
+        self.again.command.side_effect = self.first.command
+        with self.assertRaisesRegex(RuntimeError, r'live-return: expected live ramfs.*live-return\.log'):
+            self.exercise()
+
+    def test_lost_marker_after_live(self):
+        self.again.poweroff.side_effect = lambda: self.files.pop('/etc/cli-check.txt')
+        with self.assertRaisesRegex(RuntimeError, r'UEFI cli reboot: missing /etc/cli-check.txt.*reboot\.log'):
+            self.exercise()
+
+
+class InstalledCLI(CLIDiskSessions):
+    def setUp(self):
+        super().setUp()
+        self.factory = self.enterContext(patch.object(installer, 'UefiGuest', side_effect=self.boot))
 
     def boot(self, build, image, variables, code, cpus, name):
         self.assertEqual((build, image, variables, code, cpus),
@@ -1891,32 +2009,6 @@ class InstalledCLI(unittest.TestCase):
         self.first.__exit__.assert_called_once()
         self.assertEqual(variables.read_bytes(), b'updated')
         return self.reboot
-
-    def command(self, command):
-        if command == 'mount':
-            return '/dev/sda2 on / type ext2 (rw)'
-        if command == 'cat /proc/cmdline':
-            return 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit'
-        if command == 'uname -s':
-            return 'SzpontOS'
-        if command.startswith('echo '):
-            self.assertEqual(self.factory.call_count, 1)
-            _, token, redirect, path = command.split()
-            self.assertEqual(redirect, '>')
-            self.files[path] = token + '\n'
-            return ''
-        if command == '/bin/sync':
-            self.assertEqual(len(set(self.files.values())), 2)
-            return ''
-        self.assertEqual(self.factory.call_count, 2)
-        path = command.split()[-1]
-        self.assertIn(command, (f'/bin/ls --numeric-stat {path}', f'cat {path}'))
-        if path not in self.files:
-            raise RuntimeError(f'missing {path}')
-        data = self.files[path]
-        if command == f'/bin/ls --numeric-stat {path}':
-            data = f'0 0 100644 {len(data.encode())} {path}\n'
-        return f'{command}\n{data}__PART_STATUS_0\n'
 
     def exercise(self, name='installer-cli-from-desktop'):
         installer.boot_installed_cli(self.build, self.image, 'guid', 'code', self.template, name)

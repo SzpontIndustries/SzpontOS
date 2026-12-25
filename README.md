@@ -190,11 +190,14 @@ brakujące pliki: rzadki obraz RAW `system.raw` (12 GiB) i prywatny `OVMF_VARS.f
 Logi COM1 dopisuje do `installer.serial.log` lub `installed.serial.log`.
 Aby użyć innego katalogu, podaj ten sam `INSTALLER_DIR=...` przy obu celach.
 
-`make check-persistent-cli` automatyzuje instalację i dwa starty bez ISO
+`make check-persistent-cli` automatyzuje instalację, start z dysku, powrót
+do instalatora live i końcowy start bez ISO na jednej maszynie
 w osobnym `build/cli/persistent-cli-*/`. W odróżnieniu od kwalifikacji
 `UefiGuest` używa poleceń QEMU z `run-installer` i `run-installed` (2 vCPU)
-także dla sesji live. Sprawdza root Ext2, konsolę i trwałość plików
-w `/home/szpont` oraz `/etc`. [Przebieg i logi](docs/testy-instalatora.md#test-produkcyjnego-launchera-cli).
+także dla sesji live. Po inspekcji i każdej odmowie ponownej instalacji
+porównuje rozmiar i SHA-256 `system.raw`. Ostatni start sprawdza PARTUUID
+root Ext2 i treść plików w `/home/szpont` oraz `/etc`.
+[Przebieg i logi](docs/testy-instalatora.md#test-produkcyjnego-launchera-cli).
 
 **Gdy rozruch bez ISO się nie powiedzie:** jeśli brakuje katalogu, dysku lub
 prywatnego NVRAM, launcher wskazuje brakującą ścieżkę i podaje polecenie live
