@@ -1,5 +1,6 @@
 #pragma once
 
+#include <SzpontUI/Core/TextLimits.hpp>
 #include <SzpontUI/Widgets/Widget.hpp>
 #include <string_view>
 
@@ -7,7 +8,7 @@ namespace SzpontUI {
 
 class TextArea final : public Widget {
 public:
-    static constexpr size_t max_bytes = 2 * 1024 * 1024;
+    static constexpr size_t max_bytes = max_text_bytes;
 
     TextArea();
     const std::string &text() const { return text_; }

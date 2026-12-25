@@ -1,9 +1,15 @@
 // Run in a private temporary directory (make check-szpontedit-host).
-#define SZPONTEDIT_DOCUMENT_ONLY
-#include "../../userland/szpontapps/szpontedit.cpp"
+#include "szpontedit_document.hpp"
+#include <SzpontUI/Core/TextLimits.hpp>
 #include <cassert>
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <unistd.h>
+
+using namespace SzpontEdit;
 
 static int directories, files;
 static bool fail_directory, fail_file;
@@ -220,6 +226,13 @@ static void ownership_conflicts(Change change) {
 }
 
 int main() {
+    std::string text(SzpontUI::max_text_bytes, 'x');
+    put("limit", text);
+    Destination full("limit");
+    assert(full.state == FileResult::Ok && full.before == text);
+    put("limit", text + "x");
+    assert(Destination("limit").state == FileResult::TooLarge);
+
     exercise(false);
     exercise(true);
     recover_deleted();

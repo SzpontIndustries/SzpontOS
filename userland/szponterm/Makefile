@@ -32,7 +32,7 @@ $(TARGET_BIN): $(OBJS) $(CRT0_O) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTERM] $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib \
+	@$(CC) $(USER_CXX_LDFLAGS) \
 		$(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $(OBJS) $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib \
 		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \

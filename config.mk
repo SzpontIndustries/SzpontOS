@@ -387,6 +387,7 @@ endif
 
 # Userland C++ Compilation Flags
 USER_CXXFLAGS := \
+    --sysroot=$(SYSROOT_DIR) \
     -D__szpontos__ \
     -D__unix__ \
     -ffreestanding \
@@ -413,6 +414,9 @@ USER_CXXFLAGS := \
 ifeq ($(TOOLCHAIN_TYPE),clang)
     USER_CXXFLAGS += -target $(ARCH)-unknown-none-elf
 endif
+
+# C++ executables use crtbegin.o/crtend.o, even on PIE-by-default hosts.
+USER_CXX_LDFLAGS := -no-pie -nostdlib -B$(SYSROOT_DIR)/usr/lib
 
 USER_LDFLAGS := \
     -nostdlib \
