@@ -55,10 +55,18 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
 
 namespace {
 
-enum class Conflict { None, Deleted, Unavailable, Created, Contents, Replaced, Ownership, Permissions };
+enum class Conflict { None, Deleted, Unavailable, Created, Contents, Replaced, Ownership, Permissions, MultipleLinks };
+
+Conflict replacement_conflict(const Destination &target) {
+    if (target.state == FileResult::Missing) return Conflict::None;
+    if (target.state != FileResult::Ok) return Conflict::Unavailable;
+    // rename would detach this name from the other names for the same inode.
+    return target.expected.st_nlink > 1 ? Conflict::MultipleLinks : Conflict::None;
+}
 
 // A null identity means Save as observed an absent destination.
-Conflict classify(const Destination &current, const std::string &before, const struct stat *identity) {
+Conflict classify(const Destination &current, const std::string &before, const struct stat *identity,
+                  bool sync_only = false) {
     if (current.state == FileResult::Missing) return identity ? Conflict::Deleted : Conflict::None;
     if (current.state != FileResult::Ok) return Conflict::Unavailable;
     if (!identity) return Conflict::Created;
@@ -66,7 +74,7 @@ Conflict classify(const Destination &current, const std::string &before, const s
     if (!same_file(current.expected, *identity)) return Conflict::Replaced;
     if (!same_ownership(current.expected, *identity)) return Conflict::Ownership;
     if ((current.expected.st_mode & 0777) != (identity->st_mode & 0777)) return Conflict::Permissions;
-    return Conflict::None;
+    return sync_only ? Conflict::None : replacement_conflict(current);
 }
 
 enum class Phase { OpenDocument, Destination };
@@ -102,6 +110,10 @@ bool report_conflict(Conflict conflict, Phase phase, std::string &error) {
     case Conflict::Permissions:
         error = "File permissions changed. Use Save as to keep your edits.";
         reason = opened ? "file permissions changed on disk" : "destination permissions changed";
+        break;
+    case Conflict::MultipleLinks:
+        error = "The file has multiple hard links. Use Save as with a new name to keep your edits.";
+        reason = opened ? "file has multiple hard links" : "destination has multiple hard links";
         break;
     case Conflict::None:
         return false;
@@ -168,15 +180,15 @@ bool Document::dirty(const std::string &text) const { return sync_pending || tex
 
 StoreResult Document::save(const Destination &target, const std::string &text, std::string &error) {
     if (target.path == path) {
-        auto conflict = classify(target, saved, &identity);
+        const bool sync_only = sync_pending && text == saved;
+        auto conflict = classify(target, saved, &identity, sync_only);
         if (report_conflict(conflict, Phase::OpenDocument, error)) return StoreResult::Rejected;
-        if (sync_pending && text == saved) {
+        if (sync_only) {
             auto result = sync_document(path, error);
             sync_pending = result == StoreResult::SyncPending;
             return result;
         }
-    } else if (target.state != FileResult::Ok && target.state != FileResult::Missing) {
-        report_conflict(Conflict::Unavailable, Phase::Destination, error);
+    } else if (report_conflict(replacement_conflict(target), Phase::Destination, error)) {
         return StoreResult::Rejected;
     }
     auto result = store_file(target, text, identity, error);

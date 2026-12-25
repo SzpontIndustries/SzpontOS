@@ -201,6 +201,71 @@ static void recover_symlink() {
     intact();
 }
 
+static void hard_link_conflicts() {
+    put("shared", "base");
+    assert(chmod("shared", 0640) == 0);
+    Destination single("shared");
+    Document opened{single.path, single.before, single.expected};
+    assert(link("shared", "alias") == 0);
+    Destination linked("shared");
+    assert(linked.state == FileResult::Ok && linked.before == "base");
+    Document reopened{linked.path, linked.before, linked.expected};
+    std::string edits = "unsaved edits";
+    std::string error;
+    auto intact = [](const Destination &original) {
+        for (const auto &name : {original.path, std::string("alias")}) {
+            Destination disk(name);
+            assert(disk.state == FileResult::Ok && disk.before == original.before);
+            assert(same_file(disk.expected, original.expected) && disk.expected.st_nlink == 2);
+            assert(same_ownership(disk.expected, original.expected));
+            assert(disk.expected.st_mode == original.expected.st_mode);
+        }
+    };
+    auto reject = [&](Document &doc, const Destination &target, const Destination &original) {
+        auto prior = doc;
+        error.clear();
+        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(error.find("multiple hard links") != std::string::npos && error.find("Save as") != std::string::npos);
+        check(doc, prior.path, prior.saved, prior.sync_pending);
+        assert(doc.dirty(edits) && same_file(doc.identity, prior.identity));
+        assert(doc.identity.st_nlink == prior.identity.st_nlink);
+        intact(original);
+        for (const auto &entry : std::filesystem::directory_iterator("."))
+            assert(entry.path().filename().string().find(".szpontedit-") != 0);
+    };
+    reject(reopened, linked, single);
+    reject(opened, linked, single);
+    reject(opened, single, single); // Link created after the destination snapshot.
+    error.clear();
+    assert(opened.save(Destination("independent"), edits, error) == StoreResult::Saved);
+    check(opened, "independent", edits, false);
+    assert(!same_file(opened.identity, single.expected) && opened.identity.st_nlink == 1);
+    intact(single);
+
+    // Save as over a different document, with both fresh and stale snapshots.
+    edits += " again";
+    reject(opened, linked, single);
+    reject(opened, single, single);
+
+    assert(unlink("alias") == 0);
+    error.clear();
+    assert(reopened.save(Destination("shared"), "solo", error) == StoreResult::Saved);
+    check(reopened, "shared", "solo", false);
+    assert(!same_file(reopened.identity, single.expected));
+    fail_directory = true;
+    error.clear();
+    assert(reopened.save(Destination("shared"), "updated", error) == StoreResult::SyncPending);
+    Destination updated("shared");
+    assert(link("shared", "alias") == 0);
+    int dirs_before = directories, files_before = files;
+    reject(reopened, Destination("shared"), updated);
+    error.clear();
+    assert(reopened.save(Destination("shared"), "updated", error) == StoreResult::Saved);
+    assert(directories == dirs_before + 1 && files == files_before);
+    check(reopened, "shared", "updated", false);
+    intact(updated);
+}
+
 static void ownership_conflicts(Change change) {
     put("source", "old");
     put("existing", "other");
@@ -260,6 +325,7 @@ int main() {
     exercise(true);
     recover_deleted();
     recover_symlink();
+    hard_link_conflicts();
     ownership_conflicts(Change::Uid);
     ownership_conflicts(Change::Gid);
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");

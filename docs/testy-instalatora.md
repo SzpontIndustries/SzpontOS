@@ -53,7 +53,22 @@ Przechwytuje też `fstat`, by zasymulować inną własność pliku tymczasowego.
 Odmowa musi zachować treść, inode, tryb, UID i GID obu plików, usunąć plik
 tymczasowy i pozostawić bufor do odzyskania przez „Save as”. Konflikt własności
 przy ponowieniu Ctrl+S nie może wywołać synchronizacji katalogu ani skasować
-`sync_pending`. Wynik `PASS` dotyczy operacji na plikach i stanu
+`sync_pending`.
+
+Test tworzy drugą nazwę pliku przez `link()` przed otwarciem dokumentu, po jego
+otwarciu oraz po pobraniu migawki `Destination`. Plik można odczytać, ale gdy
+`st_nlink > 1`, Ctrl+S i „Save as” nad takim celem odmawiają zastąpienia inode.
+Kontrola obejmuje też ponowny odczyt celu po zapisaniu pliku tymczasowego.
+Po prefiksie `[SzpontEdit] Save rejected:` pojawia się `file has multiple hard links`
+dla otwartego dokumentu lub `destination has multiple hard links` dla celu „Save as”
+i ponownej walidacji. Obie nazwy zachowują wspólny inode, treść, tryb, UID, GID
+i liczbę dowiązań. Nie pozostaje plik `.szpontedit-*`. Stan dokumentu i zmiany
+w buforze pozostają dostępne do zapisu pod wolną nazwą w niezależnym inode.
+Po usunięciu dodatkowego dowiązania Ctrl+S znów zapisuje dokument. Przy
+`sync_pending` bez dalszych zmian Ctrl+S może ponowić samo `fsync` katalogu
+nawet z dodatkowym dowiązaniem, bo nie zastępuje pliku.
+
+Wynik `PASS` dotyczy operacji na plikach i stanu
 dokumentu używanego przez GUI; test nie uruchamia X11 ani QEMU.
 
 ## Desktopowy initramfs na hoście
@@ -256,7 +271,7 @@ przez `rename` na inny inode o identycznych bajtach i trybie `0600`. Po Tab
 i Enter oczekuje `[SzpontEdit] Save rejected: destination replaced` i sprawdza
 zachowanie pliku zewnętrznego.
 
-SzpontEdit otwiera cel z `O_NOFOLLOW`, pobiera typ, rozmiar, tryb, UID, GID i parę
+SzpontEdit otwiera cel z `O_NOFOLLOW`, pobiera typ, rozmiar, tryb, UID, GID, liczbę dowiązań i parę
 `(st_dev, st_ino)` przez
 `fstat` na deskryptorze używanym do odczytu i pilnuje limitu także podczas
 czytania. Ctrl+S porównuje właściciela i grupę ze stanem z otwarcia lub ostatniego
