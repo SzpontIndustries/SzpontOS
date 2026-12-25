@@ -472,10 +472,7 @@ class InstalledDesktop(UefiGuest, DesktopControls):
         # The shell and X11 share COM1. Include bytes already read with the prompt.
         self.until(pattern, timeout, offset=after)
 
-    def append_document(self, path, marker):
-        self.launch("szpontedit")
-        self.choose_document(path, "ctrl", "o")
-        # The first save already terminated the original line. Never retype it.
+    def append_to_open_document(self, marker):
         self.key("ctrl", "end")
         self.type(marker)
         self.key("ret")
@@ -532,11 +529,11 @@ def check_document_metadata(guest, path, expected):
     return actual
 
 
-def check_desktop_marker(guest, path, token):
+def check_desktop_marker(guest, path, expected):
     output = guest.command(f"cat {path}")
     size = guest.command(f"wc -c {path}")
-    require(f"\n{token}\n" in output and
-            any(line.split() == [str(len(token) + 1), path] for line in size.splitlines()),
+    require(f"\n{expected}" in output and
+            any(line.split() == [str(len(expected.encode())), path] for line in size.splitlines()),
             f"incorrect desktop marker: {path}, see {guest.log}")
 
 
@@ -645,32 +642,39 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
                 guest.capture(phase + "-desktop")
                 if phase == "first":
                     guest.save_document(path, token, wait_after_submit=False)
-                    expected = f"{token}\n"
+                    wait_for_document(guest, path, f"{token}\n")
+                    created = check_document_metadata(guest, path, dict(uid=1000, gid=1000, mode=0o100600,
+                                                                        size=len(token.encode()) + 1))
+                    # Ctrl+S now replaces the existing file via SzpontEdit's rename.
+                    replacement = "replace-" + uuid.uuid4().hex
+                    guest.append_to_open_document(replacement)
+                    expected = f"{token}\n{replacement}\n"
+                    wait_for_document(guest, path, expected)
+                    saved = check_document_metadata(guest, path, dict(created, size=len(expected.encode())))
                 else:
                     output = guest.command(f"/bin/ls --numeric-stat {deleted}", status=1)
                     require(f"{deleted}: No such file or directory" in output.splitlines(),
                             f"cannot confirm deletion of {deleted}: {output!r}")
                     check_document_metadata(guest, path, saved)
+                    check_desktop_marker(guest, path, expected)
+                    guest.launch("szpontedit")
+                    guest.choose_document(path, "ctrl", "o")
                     marker = "reboot-" + uuid.uuid4().hex
-                    guest.append_document(path, marker)
-                    expected = f"{token}\n{marker}\n"
-                wait_for_document(guest, path, expected)
-                if phase == "first":
-                    # SzpontEdit creates a private regular file via mkstemp as szpont.
-                    saved = check_document_metadata(guest, path, dict(uid=1000, gid=1000, mode=0o100600,
-                                                                       size=len(expected.encode())))
+                    guest.append_to_open_document(marker)
+                    expected += f"{marker}\n"
+                    wait_for_document(guest, path, expected)
                 guest.capture(phase + "-szpontedit")
                 guest.key("alt", "f4")
                 if phase == "first":
                     guest.command(f"echo {token} > {deleted}")
-                    check_desktop_marker(guest, deleted, token)
+                    check_desktop_marker(guest, deleted, f"{token}\n")
                     guest.command("/bin/sync")
                     guest.command(f"/bin/rm {deleted}")
             elif phase == "first":
                 guest.command(f"echo {token} > {path}")
                 guest.command("/bin/sync")
             else:
-                check_desktop_marker(guest, path, token)
+                check_desktop_marker(guest, path, f"{token}\n")
             guest.fatal_serial = None  # Logout and poweroff can now end X11 normally.
             if editor:
                 guest.logout()

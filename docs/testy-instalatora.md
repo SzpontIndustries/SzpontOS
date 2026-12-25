@@ -184,11 +184,17 @@ W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
 `/home/szpont/desktop-check.txt`. Dopiero po potwierdzeniu treści i liczby bajtów
 odczytuje przez `/bin/ls --numeric-stat`
 w gościu UID i GID (1000:1000), tryb (zwykły plik `0600`) i rozmiar w bajtach.
-Po ponownym zalogowaniu porównuje te pola z pierwszym odczytem, a dopiero potem otwiera ten sam plik
-w SzpontEdit (Ctrl+O), przechodzi na koniec (Ctrl+End), dopisuje tylko nowy
-losowy znacznik i zapisuje plik (Ctrl+S).
+W tym samym oknie przechodzi na koniec dokumentu (Ctrl+End), dopisuje wiersz
+`replace-<UUID>` i zapisuje go przez Ctrl+S. SzpontEdit zastępuje istniejący
+plik przez `rename`. Test potwierdza oba wiersze, ponownie sprawdza właściciela,
+grupę i tryb oraz zapamiętuje metadane z nowym rozmiarem.
 
-Po obu zapisach test od razu sprawdza przez konsolę szeregową treść i kolejność
+Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
+oraz sprawdza oba wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
+Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec
+(Ctrl+End), dopisuje `reboot-<UUID>` i zapisuje plik (Ctrl+S).
+
+Po każdym z trzech zapisów test od razu sprawdza przez konsolę szeregową treść i kolejność
 wierszy (`cat`), a po ich dopasowaniu dokładną liczbę bajtów (`wc -c`). Pierwszy
 zgodny odczyt kończy oczekiwanie. Jeśli pliku jeszcze nie ma, widać poprzednią
 wersję lub rozmiar się nie zgadza, test ponawia odczyt co 200 ms. Oba polecenia
@@ -212,7 +218,8 @@ superblok, niezerowy kod wyjścia lub przekroczenie limitu przerywają test
 z komunikatem `UEFI desktop offline`. Dopiero po udanej kontroli `debugfs`
 odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
 Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
-`0600` o UID i GID 1000 oraz dokładnie dwóch znaczników w kolejności zapisu,
+`0600` o UID i GID 1000 oraz dokładnie trzech znaczników w kolejności zapisu
+(`desktop-<UUID>`, `replace-<UUID>`, `reboot-<UUID>`),
 każdego zakończonego pojedynczym bajtem LF. Przed `debugfs cat` test wymaga,
 aby rozmiar pliku z `debugfs stat` był poprawną liczbą dziesiętną równą liczbie
 oczekiwanych bajtów. Ze standardowego wyjścia `cat` odczytuje najwyżej tyle
