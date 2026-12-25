@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import fcntl
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import tempfile
@@ -16,8 +17,14 @@ DISK_SIZE = 12 << 30
 SECTOR_SIZE = 512
 
 
+def recovery_command(directory, desktop):
+    target, variable = (('run-installer-desktop', 'DESKTOP_INSTALLER_DIR') if desktop else
+                        ('run-installer', 'INSTALLER_DIR'))
+    return shlex.join(['make', target, f'{variable}={directory}'])
+
+
 @contextmanager
-def locked_directory(directory, *, create):
+def locked_directory(directory, *, create, desktop=False):
     if directory.is_symlink():
         raise SystemExit(f'Refusing symbolic link: {directory}')
     if create:
@@ -25,7 +32,8 @@ def locked_directory(directory, *, create):
     try:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError as exc:
-        raise SystemExit(f'Missing directory {directory}; run make run-installer first') from exc
+        raise SystemExit(f'Missing directory {directory}; to create a new machine, run:\n'
+                         f'{recovery_command(directory, desktop)}') from exc
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -81,7 +89,7 @@ def new_image(path, size):
         os.unlink(image.name)
 
 
-def prepare(directory, code, template, iso):
+def prepare(directory, code, template, iso, *, desktop=False):
     disk = directory / 'system.raw'
     variables = directory / 'OVMF_VARS.fd'
     live_log = directory / 'installer.serial.log'
@@ -107,15 +115,18 @@ def prepare(directory, code, template, iso):
             with new_image(variables, template_size) as dst, template.open('rb') as src:
                 shutil.copyfileobj(src, dst)
         existing, _ = validate_paths(outputs, code, template, iso)
-    for path in (disk, variables):
-        if path not in existing:
-            raise SystemExit(f'Expected regular file {path}; run make run-installer first')
+    if disk not in existing:
+        raise SystemExit(f'Missing disk: {disk}. Check the installation directory and your backup first. '
+                         f'Only to create a new blank disk, run:\n{recovery_command(directory, desktop)}')
+    if variables not in existing:
+        raise SystemExit(f'Missing private OVMF variables: {variables}. Restore from backup or '
+                         f'create a fresh copy from the template with:\n{recovery_command(directory, desktop)}')
     return disk, variables, live_log if iso else boot_log
 
 
 def qemu_command(qemu, directory, iso, desktop, display='default'):
     code, template = firmware(qemu)
-    disk, variables, log = prepare(directory, code, template, iso)
+    disk, variables, log = prepare(directory, code, template, iso, desktop=desktop)
     machine = (['-M', 'q35,i8042=on', '-m', '2G', '-smp', '4', '-vga', 'virtio', '-display', display]
                if desktop else ['-M', 'q35', '-m', '512M', '-smp', '2', '-display', 'none'])
     command = [qemu, *machine, '-cpu', 'max', '-monitor', 'none', '-nic', 'none', '-no-reboot',
@@ -141,7 +152,7 @@ def main():
         parser.error('qemu-system-x86_64 not found')
     if args.iso and not args.iso.is_file():
         parser.error(f'Missing ISO: {args.iso}')
-    with locked_directory(args.directory, create=args.iso is not None) as fd:
+    with locked_directory(args.directory, create=args.iso is not None, desktop=args.desktop) as fd:
         if args.iso:
             print('Live: Install SzpontOS (F8)' if args.desktop else 'Live CLI: szpontinstall --interactive')
         command = qemu_command(qemu, args.directory, args.iso, args.desktop)

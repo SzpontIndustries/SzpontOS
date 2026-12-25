@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -249,8 +250,10 @@ class ToolTests(unittest.TestCase):
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.assertEqual(list(directory.iterdir()), [log])
 
-    def assert_refused(self, directory, problem, iso=None):
+    def assert_refused(self, directory, problem, iso=None, *, desktop=False):
         args = ['launcher', str(directory)]
+        if desktop:
+            args.append('--desktop')
         if iso:
             args.extend(['--iso', str(iso)])
         with patch('sys.argv', args), patch('os.execv') as execute, redirect_stdout(io.StringIO()):
@@ -259,6 +262,64 @@ class ToolTests(unittest.TestCase):
         execute.assert_not_called()
         self.assertIn(str(problem), str(error.exception))
         return str(error.exception)
+
+    @patch.object(run_installer_qemu, 'DISK_SIZE', 512)
+    def test_missing_machine_recovery_and_retry(self):
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        root = self.bin.parent
+        makefile = Path(__file__).resolve().parents[1] / 'mk/qemu.mk'
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(root)
+        # Exercise the actual Make recipes without building an ISO or starting QEMU.
+        (self.bin / 'python3').symlink_to(sys.executable)
+        Path('scripts').mkdir()
+        Path('scripts/run_installer_qemu.py').write_text('import json, sys\nprint(json.dumps(sys.argv[1:]))\n')
+
+        def make_args(command):
+            result = subprocess.run(
+                ['make', '-f', makefile, '-o', 'iso-cli', '-o', 'live.iso', 'ISO_IMAGE=live.iso',
+                 'BUILD_DIR=build', 'OS_NAME=live', *command[1:]], check=True, capture_output=True,
+                text=True, env={'PATH': f'{self.bin}:{os.defpath}'}, timeout=5)
+            return json.loads(result.stdout)
+
+        for desktop, target, variable, default in (
+            (False, 'run-installer', 'INSTALLER_DIR', 'installer-uefi'),
+            (True, 'run-installer-desktop', 'DESKTOP_INSTALLER_DIR', 'installer-uefi-desktop'),
+        ):
+            flags = ['--desktop'] if desktop else []
+            for directory in (Path(default), root / f'''{default} '"$HOME; `pwd` & [1]'''):
+                with self.subTest(directory=directory):
+                    disk = directory / 'system.raw'
+                    variables = directory / 'OVMF_VARS.fd'
+                    files = {disk: b'd' * 512, variables: b'modified',
+                             directory / 'installer.serial.log': b'live log',
+                             directory / 'installed.serial.log': b'boot log'}
+                    for missing, reason in ((directory, 'Missing directory'), (disk, 'Missing disk'),
+                                            (variables, 'Missing private OVMF variables')):
+                        with self.subTest(missing=missing):
+                            if missing != directory:
+                                missing.unlink()
+                            message = self.assert_refused(directory, missing, desktop=desktop)
+                            self.assertIn(reason, message)
+                            if missing == disk:
+                                self.assertIn('directory and your backup', message)
+                            command = shlex.split(message.split('\n', 1)[1])
+                            self.assertEqual(command, ['make', target, f'{variable}={directory}'])
+                            if missing == directory:
+                                self.assertFalse(directory.exists())
+                                iso = 'live.iso' if desktop else 'build/cli/live.iso'
+                                self.assertEqual(make_args(command), [*flags, '--iso', iso, '--', str(directory)])
+                                directory.mkdir()
+                                for path, data in files.items():
+                                    path.write_bytes(data)
+                            else:
+                                self.assertEqual({p: p.read_bytes() for p in directory.iterdir()},
+                                                 {p: data for p, data in files.items() if p != missing})
+                                missing.write_bytes(files[missing])
+                            with patch('sys.argv', ['launcher', str(directory), *flags]), \
+                                    patch('os.execv') as execute, redirect_stdout(io.StringIO()):
+                                run_installer_qemu.main()
+                                execute.assert_called_once()
 
     def test_invalid_firmware_refusal_and_retry(self):
         pair = {'OVMF_CODE': self.code, 'OVMF_VARS': self.variables}

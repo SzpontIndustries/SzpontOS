@@ -190,6 +190,22 @@ brakujące pliki: rzadki obraz RAW `system.raw` (12 GiB) i prywatny `OVMF_VARS.f
 Logi COM1 dopisuje do `installer.serial.log` lub `installed.serial.log`.
 Aby użyć innego katalogu, podaj ten sam `INSTALLER_DIR=...` przy obu celach.
 
+**Gdy rozruch bez ISO się nie powiedzie:** jeśli brakuje katalogu, dysku lub
+prywatnego NVRAM, launcher wskazuje brakującą ścieżkę i podaje polecenie live
+dla tej samej maszyny, np. `make run-installer 'INSTALLER_DIR=Moja maszyna'`
+lub `make run-installer-desktop 'DESKTOP_INSTALLER_DIR=Mój pulpit'`.
+Przy odmowie nie uruchamia QEMU, nie tworzy katalogu ani plików i nie zmienia
+obrazów ani logów.
+
+- Jeśli katalog nie istnieje, sprawdź ścieżkę. Dla nowej maszyny użyj podanego polecenia.
+- Jeśli w katalogu brakuje `system.raw`, **najpierw sprawdź katalog i kopię
+  zapasową**. Tryb live utworzy pusty dysk, nie odzyska poprzedniej instalacji.
+- Jeśli brakuje `OVMF_VARS.fd`, przywróć go z kopii lub użyj trybu live,
+  aby utworzyć nowy NVRAM z szablonu `OVMF_VARS`.
+
+Po naprawie ponów `make run-installed` lub `make run-installed-desktop`
+z tym samym katalogiem.
+
 `OVMF_CODE` (kod firmware) i `OVMF_VARS` (szablon NVRAM) muszą wskazywać dwa
 odrębne, czytelne i niepuste pliki. Identyczna zawartość jest dozwolona, ale
 ta sama ścieżka lub dowiązanie symboliczne albo twarde do tego samego pliku

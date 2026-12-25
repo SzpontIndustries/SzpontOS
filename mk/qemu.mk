@@ -35,20 +35,23 @@ run-cli: iso-cli
 
 # Persistent UEFI installation disk; the launcher creates it only once.
 INSTALLER_DIR ?= installer-uefi
+# Pass literal directory names through both Make and the recipe shell.
+override export INSTALLER_DIR := $(value INSTALLER_DIR)
 run-installer: iso-cli
-	@python3 scripts/run_installer_qemu.py "$(INSTALLER_DIR)" --iso "$(BUILD_DIR)/cli/$(OS_NAME).iso"
+	@python3 scripts/run_installer_qemu.py --iso "$(BUILD_DIR)/cli/$(OS_NAME).iso" -- "$$INSTALLER_DIR"
 
 # Boot the disk made by run-installer without attaching an ISO.
 run-installed:
-	@python3 scripts/run_installer_qemu.py "$(INSTALLER_DIR)"
+	@python3 scripts/run_installer_qemu.py -- "$$INSTALLER_DIR"
 
 .PHONY: run-installer-desktop run-installed-desktop check-persistent-desktop
 DESKTOP_INSTALLER_DIR ?= installer-uefi-desktop
+override export DESKTOP_INSTALLER_DIR := $(value DESKTOP_INSTALLER_DIR)
 run-installer-desktop: $(ISO_IMAGE)
-	@python3 scripts/run_installer_qemu.py "$(DESKTOP_INSTALLER_DIR)" --desktop --iso "$(ISO_IMAGE)"
+	@python3 scripts/run_installer_qemu.py --desktop --iso "$(ISO_IMAGE)" -- "$$DESKTOP_INSTALLER_DIR"
 
 run-installed-desktop:
-	@python3 scripts/run_installer_qemu.py "$(DESKTOP_INSTALLER_DIR)" --desktop
+	@python3 scripts/run_installer_qemu.py --desktop -- "$$DESKTOP_INSTALLER_DIR"
 
 check-persistent-desktop: $(ISO_IMAGE)
 	@python3 scripts/test_persistent_desktop.py "$(ISO_IMAGE)"
