@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 import disk_test
 import make_ext2_disk as generator
+import test_uefi
 from disk_test import MIB, assemble_image, fingerprint, sparse_copy, sparse_range
 from image_integrity import image_baseline, image_diagnostics, range_fingerprint
 
@@ -310,6 +311,100 @@ class BootIntegrityTests(unittest.TestCase):
         self.assertIn("disk.img (/dev/sda) after root [30720, 32768) read failed: unexpected EOF",
                       failure.__notes__[0])
         self.assertIn("uefi-1cpu-installer-first.log", failure.__notes__[0])
+
+
+class FaultIntegrityTests(unittest.TestCase):
+    scenarios = (test_uefi.flush_failure, test_uefi.shutdown_failure)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.image = self.folder / "system.img"
+        self.image.write_bytes(bytes(96 * 512))
+        self.template = self.folder / "vars.fd"
+        self.template.touch()
+        self.parts = [{"start": 35, "end": 38},
+                      {"number": 2, "start": 40, "end": 49, "partuuid": "guid"},
+                      {"number": 3, "start": 52, "end": 59}]
+
+    def exercise(self, scenario, sector=None, stage=None, failure=None):
+        shutdown = scenario is test_uefi.shutdown_failure
+
+        @contextmanager
+        def session(build, image, variables, code, cpus, phase, **options):
+            self.assertNotEqual(image, self.image)
+            guest = Mock(log=build / f"uefi-{cpus}cpu-{phase}.log")
+            if shutdown:
+                guest.boot = "[BOOT] Starting /bin/init"
+                guest.until.return_value = "Root flush failed; shutdown cancelled"
+                guest.command.return_value = "/dev/sda2 on / type ext2 (rw)\nflush-retry"
+                guest.poweroff.return_value = "Remounted '/' read-only\nPower down machine"
+            else:
+                guest.boot = ("[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=guid "
+                              "(Input/output error); using rescue\n" + disk_test.RESCUE_HELP)
+                guest.command.return_value = "rootfs on / type ramfs\nSzpontOS"
+            try:
+                if stage == "start":
+                    raise failure
+                if stage == "command":
+                    guest.command.side_effect = failure
+                yield guest
+                if shutdown:
+                    guest.flush_errors.assert_called_with(False, 60 * 512)
+                    guest.poweroff.assert_called_once()
+            finally:
+                with image.open("r+b") as disk:
+                    disk.seek(40 * 512)
+                    disk.write(b"root")
+                    if shutdown:
+                        disk.seek(52 * 512)
+                        disk.write(b"home")
+                        disk.seek(60 * 512)
+                        disk.write(bytes(512))
+                    if sector is not None:
+                        disk.seek(sector * 512)
+                        disk.write(b"!")
+                if stage == "close":
+                    raise failure
+
+        with patch.multiple(test_uefi, UefiGuest=session, extract=Mock(), check_ext2=Mock(),
+                            run=Mock(return_value=Mock(stdout=b"flush-retry\n"))):
+            scenario(self.folder, self.image, self.folder, self.parts, None, self.template)
+
+    def test_allowed_writes_and_zero_release(self):
+        for scenario in self.scenarios:
+            self.exercise(scenario)
+        with self.assertRaisesRegex(RuntimeError, "after root"):
+            self.exercise(test_uefi.flush_failure, 52)
+
+    def test_protected_sectors_and_size(self):
+        for scenario in self.scenarios:
+            tail = "after root" if scenario is test_uefi.flush_failure else "after home"
+            middle = "after root" if scenario is test_uefi.flush_failure else "between root and home"
+            for sector, region in [(1, "before root"), (35, "before root"), (39, "before root"),
+                                   (50, middle), (60, tail), (62, tail), (95, tail), (96, "image size")]:
+                with self.subTest(scenario=scenario.__name__, sector=sector):
+                    with self.assertRaisesRegex(RuntimeError, f"modified .*{region}"):
+                        self.exercise(scenario, sector)
+
+    def test_nonzero_release_prevents_start(self):
+        with self.image.open("r+b") as disk:
+            disk.seek(60 * 512)
+            disk.write(b"!")
+        with self.assertRaisesRegex(RuntimeError, "fault-release sector contains data"):
+            self.exercise(test_uefi.shutdown_failure)
+
+    def test_guest_failure_preserves_cause_and_teardown_diagnostics(self):
+        for scenario in self.scenarios:
+            for stage in ("start", "command", "close"):
+                with self.subTest(scenario=scenario.__name__, stage=stage):
+                    failure = TimeoutError(stage)
+                    with self.assertRaises(TimeoutError) as error:
+                        self.exercise(scenario, 35, stage, failure)
+                    self.assertIs(error.exception, failure)
+                    self.assertIn("before root [0, 20480)", failure.__notes__[0])
+                    self.assertIn("uefi-4cpu-", failure.__notes__[0])
 
 
 if __name__ == "__main__":

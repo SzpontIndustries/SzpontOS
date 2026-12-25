@@ -597,6 +597,15 @@ a w gościu weryfikuje trwałość `/home` i wykonuje `blockcheck freeze`.
 powłoka rescue działa z `/` na ramfs bez montowań Ext2. Dla brakującej i nieczystej
 partycji test porównuje też sumy SHA-256 całego obrazu przed rozruchem i po nim.
 
+Przy błędzie flush podczas montowania host dopuszcza zmiany tylko w root, więc
+chroni też niezamontowane `/home`. Przy anulowaniu i ponowieniu `poweroff` zapis
+jest dozwolony w root i `/home`. W obu przypadkach przed startem QEMU host mierzy
+rozmiar kopii sparse i oblicza SHA-256 pozostałych obszarów (obie kopie GPT, ESP,
+luki wyrównania i końcówka obrazu). Sektor używany przez QMP do wyłączenia awarii
+musi być zerowy przed startem i nadal podlega porównaniu po zamknięciu gościa.
+Jeśli start, praca lub zamknięcie gościa kończy się wyjątkiem, host również
+sprawdza obraz i dołącza wykryte różnice do pierwotnego błędu.
+
 Po komunikacie `SzpontOS UEFI rescue:` przyczyny przejścia do powłoki ratunkowej
 szukaj we wcześniejszym komunikacie `[BOOT]` procesu PID 1. W rescue sprawdź
 parametry rozruchu (`cat /proc/cmdline`), urządzenia (`ls /dev`) i bieżące

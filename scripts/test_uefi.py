@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Validate GPT/FAT/Ext2 images and boot twice from AHCI in OVMF without a CD."""
 import argparse
+from functools import partial
 import os
 from pathlib import Path
 import shutil
@@ -14,6 +15,7 @@ from make_system_disk import MAX_FILE, MAX_VOLUME, MIB, ROOT, build_image, run, 
 from test_kernel import require
 from disk_test import (RESCUE_HELP, UefiGuest, assemble_image, boot_check, check_esp, check_ext2, extract,
                        fingerprint, inode, inode_size, sparse_copy)
+from image_integrity import checked_image_session, image_baseline, outside_partition_ranges
 from library_mutations import LIBRARY_CASES, mutate_library
 from uefi_tools import DependencyError, check_tools
 
@@ -207,6 +209,17 @@ def boot_mutation_checks(build, image, folder, parts, code, template):
         print(f"PASS rescue after {case}", flush=True)
 
 
+def fault_session(build, candidate, variables, code, writable, **options):
+    phase = candidate.stem
+    label = f"UEFI {phase}"
+    log = build / f"uefi-4cpu-{phase}.log"
+    size = candidate.stat().st_size
+    regions = outside_partition_ranges(writable, size, label, log)
+    disks = [(candidate, "/dev/sda", size, regions)]
+    start = partial(UefiGuest, build, candidate, variables, code, 4, phase, **options)
+    return checked_image_session(start, disks, image_baseline(disks), label, log)
+
+
 def flush_failure(build, image, folder, parts, code, template):
     fault = folder / "flush.conf"
     fault.write_text('[inject-error]\nevent = "none"\niotype = "flush"\nerrno = "5"\nonce = "on"\n')
@@ -215,7 +228,7 @@ def flush_failure(build, image, folder, parts, code, template):
     # The first flush follows mounting rw. Refuse the switch and retain rescue.
     candidate = folder / "flush-error.img"
     sparse_copy(image, candidate)
-    with UefiGuest(build, candidate, variables, code, 4, "flush-error", fault=fault) as guest:
+    with fault_session(build, candidate, variables, code, [("root", parts[1])], fault=fault) as guest:
         check_root_failure(guest, parts[1]["partuuid"], "Input/output error")
         check_rescue_shell(guest)
     print("PASS root mount flush error returns to rescue", flush=True)
@@ -231,9 +244,11 @@ def shutdown_failure(build, image, folder, parts, code, template):
     with candidate.open("rb") as disk:
         disk.seek(gap)
         require(disk.read(512) == bytes(512), "fault-release sector contains data")
+    # QMP writes zeroes back to the release sector, so the entire gap stays protected.
+    writable = [("root", parts[1]), ("home", parts[2])]
     # Keep the QMP socket path short even when the checkout is deeply nested.
     with tempfile.TemporaryDirectory(prefix="szuefi-") as tmp:
-        with UefiGuest(build, candidate, variables, code, 4, "shutdown-error", qmp=Path(tmp) / "qmp") as guest:
+        with fault_session(build, candidate, variables, code, writable, qmp=Path(tmp) / "qmp") as guest:
             require("[BOOT] Starting /bin/init" in guest.boot, "disk init did not start")
             guest.command("umount /home")
             guest.flush_errors(True)
