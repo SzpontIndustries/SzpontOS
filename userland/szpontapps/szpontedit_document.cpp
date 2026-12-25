@@ -135,7 +135,15 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
     auto slash = path.find_last_of('/');
     auto temporary = (slash == std::string::npos ? std::string{} : path.substr(0, slash + 1)) + ".szpontedit-XXXXXX";
     int fd = mkstemp(temporary.data());
-    if (fd < 0) { error = "Could not create a file in this folder."; return StoreResult::Rejected; }
+    if (fd < 0) {
+        if (errno == EACCES || errno == EPERM) {
+            error = "No write permission in this folder. Use Save as in another folder.";
+            std::printf("[SzpontEdit] Save rejected: temporary file permission denied\n");
+        } else {
+            error = "Could not create a file in this folder.";
+        }
+        return StoreResult::Rejected;
+    }
     bool ok = true;
     for (size_t offset = 0; offset < contents.size();) {
         auto size = write(fd, contents.data() + offset, contents.size() - offset);

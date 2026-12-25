@@ -667,11 +667,12 @@ def check_offline_link(root, link: DesktopLink):
 
 def check_offline_entries(root, state: DesktopState):
     directories = {}
+    document_dirs = {Path(file.path).parent for file in state.files}
     for entry in (*state.files, *state.links, *state.absent):
         directories.setdefault(Path(entry.path).parent, []).append(entry)
     for directory, entries in directories.items():
         check_offline_directory(root, directory, entries,
-                                check_editor_temps=state.check_editor_temps and directory == Path(state.document.path).parent)
+                                check_editor_temps=state.check_editor_temps and directory in document_dirs)
 
 
 def check_offline_desktop(image, state: DesktopState):
@@ -840,6 +841,29 @@ def check_symlink_document(guest, state: DesktopState) -> DesktopState:
     return replace(state, controls=(*state.controls, target, copy), links=(*state.links, link))
 
 
+def check_directory_denial(guest, state: DesktopState) -> DesktopState:
+    token = uuid.uuid4().hex
+    folder = "/home/szpont/locked"
+    original = DesktopFile(f"{folder}/source.txt", f"original-{token}\n", state.document.metadata)
+    edit = f"draft-{token}"
+    copy = DesktopFile("/home/szpont/draft.txt", original.text + edit + "\n", original.metadata)
+    guest.command(f"/bin/mkdir {folder}")
+    guest.command(f"/bin/chmod 0755 {folder}")
+    open_and_edit(guest, original, edit)
+    guest.command(f"/bin/chmod 0555 {folder}")
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: temporary file permission denied\n", start, timeout=10)
+    check_desktop_marker(guest, original)
+    check_document_metadata(guest, original)
+    guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
+    wait_for_document(guest, copy)
+    check_document_metadata(guest, copy)
+    check_desktop_marker(guest, original)
+    check_document_metadata(guest, original)
+    return replace(state, controls=(*state.controls, original, copy))
+
+
 def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
     token = uuid.uuid4().hex
     path = "/home/szpont/conflict.txt"
@@ -911,6 +935,7 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     pending_removals = state.absent  # Never clean up an accidentally recreated document.
     state = check_deleted_document(guest, state)
     state = check_symlink_document(guest, state)
+    state = check_directory_denial(guest, state)
     guest.key("alt", "f4")
     guest.command("/bin/sync")
     for entry in pending_removals:

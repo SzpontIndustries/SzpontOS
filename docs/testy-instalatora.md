@@ -55,6 +55,11 @@ tymczasowy i pozostawić bufor do odzyskania przez „Save as”. Konflikt włas
 przy ponowieniu Ctrl+S nie może wywołać synchronizacji katalogu ani skasować
 `sync_pending`.
 
+Osobny przypadek pozostawia plik zapisywalny, ale zmienia tryb katalogu na
+0555. Test uruchomiony jako root porzuca uprawnienia w prywatnym katalogu.
+Rzeczywista odmowa `mkstemp` musi zachować oryginalny inode, treść i stan
+niezapisanych zmian. „Save as” zapisuje cały bufor w katalogu nadrzędnym.
+
 Test tworzy drugą nazwę pliku przez `link()` przed otwarciem dokumentu, po jego
 otwarciu oraz po pobraniu migawki `Destination`. Plik można odczytać, ale gdy
 `st_nlink > 1`, Ctrl+S i „Save as” nad takim celem odmawiają zastąpienia inode.
@@ -313,6 +318,12 @@ docelowy. Po wyłączeniu ograniczony odczyt `debugfs stat` sprawdza typ
 Cel i odzyskana kopia muszą pozostać zwykłymi plikami o oczekiwanej treści,
 UID i GID 1000 oraz trybie 0600.
 
+Na koniec test otwiera `/home/szpont/locked/source.txt` (0600, UID i GID 1000)
+z wierszem `original-<UUID>`, dopisuje `draft-<UUID>` i ustawia tryb katalogu
+`locked` na 0555. Ctrl+S musi zgłosić `Save rejected: temporary file permission denied`,
+a nie konflikt treści. Test sprawdza oryginał przed i po odzyskaniu obu wierszy
+przez Ctrl+Shift+S do `/home/szpont/draft.txt`, bez ponownego wpisywania tekstu.
+
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
 Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec
@@ -370,7 +381,7 @@ Po przekroczeniu limitu kończy proces i odbiera jego status. Komunikat błędu
 
 Na tej samej kopii `debugfs` wykonuje `ls -p /home/szpont`. Test wymaga wpisów
 `.`, `..` i `desktop-check.txt` oraz braku usuniętego pliku. W tym samym
-odczycie po obu sesjach SzpontEdit sprawdza, czy w katalogu dokumentu nie
+odczycie oraz w `ls -p /home/szpont/locked` po obu sesjach SzpontEdit sprawdza, czy nie
 pozostał nieoczekiwany wpis o pełnej nazwie pasującej do wzorca
 `\.szpontedit-[a-zA-Z0-9_-]{6}` (szablon edytora i alfabet `mkstemp`).
 Wśród nazw pasujących do wzorca wymagany jest wyłącznie wpis `.szpontedit-Az_9-0`.

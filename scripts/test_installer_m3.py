@@ -669,6 +669,11 @@ class InstalledDesktop(unittest.TestCase):
     link_after_save = link_after_reboot = target
     target_after_save = target_after_reboot = target_text
     salvage_after_reboot = salvage_text
+    folder = '/home/szpont/locked'
+    locked = folder + '/source.txt'
+    draft = '/home/szpont/draft.txt'
+    locked_text = locked_after_save = 'original-abc\n'
+    draft_text = draft_after_reboot = 'original-abc\ndraft-abc\n'
     external = 'external-abc\n'
     base = 'base-abc\n'
     buffer = 'base-abc\nedit-abc\n'
@@ -731,10 +736,16 @@ class InstalledDesktop(unittest.TestCase):
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
         self.controls = {self.leftover: self.interrupted, self.original: self.base,
                          self.protected: self.protected_text, self.recovered: self.buffer, self.rescued: self.rescue_text,
-                         self.target: self.target_text, self.salvaged: self.salvage_text}
+                         self.target: self.target_text, self.salvaged: self.salvage_text,
+                         self.locked: self.locked_text, self.draft: self.draft_text}
+        self.locked_rows = b'/61/040555/0/0/.//\n/20/040755/1000/1000/..//\n'
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
-            self.home += f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
+            row = f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
+            if file == self.locked:
+                self.locked_rows += row
+            else:
+                self.home += row
             self.control_stats[file] = (ino, 'regular', 0o600, 1000, 1000, f'User: 1000 Group: 1000 Size: {len(data)}\n')
         self.home += f'/60/120777/0/0/linked.txt/{len(self.target)}/\n'.encode()
         self.control_stats[self.linked] = (60, 'symlink', 0o777, 0, 0,
@@ -749,6 +760,8 @@ class InstalledDesktop(unittest.TestCase):
                 return stream(root, operation, path, limit, consume, timeout)
             self.listing(root, operation, path, limit, timeout)
             rows = self.home if path == Path('/home/szpont') else b'/2/040755/0/0/.//\n/1/040755/0/0/..//\n'
+            if path == Path(self.folder):
+                rows = self.locked_rows
             for byte in rows:
                 consume(bytes([byte]))
 
@@ -791,7 +804,10 @@ class InstalledDesktop(unittest.TestCase):
             }
 
             if editor and guest is self.first:
-                for file, line in ((self.target, 'control-abc'), (self.linked, 'local-abc')):
+                replies[f'/bin/mkdir {self.folder}'] = ''
+                replies[f'/bin/chmod 0755 {self.folder}'] = ''
+                replies[f'/bin/chmod 0555 {self.folder}'] = ''
+                for file, line in ((self.target, 'control-abc'), (self.linked, 'local-abc'), (self.locked, 'original-abc')):
                     replies[f'echo {line} > {file}'] = ''
                     replies[f'/bin/chown 1000:1000 {file}'] = ''
                     replies[f'/bin/chmod 0600 {file}'] = ''
@@ -881,6 +897,10 @@ class InstalledDesktop(unittest.TestCase):
                             self.target_after_save if saved == 5 else self.target_text)
                     elif file == self.salvaged:
                         data = self.salvage_after_reboot if guest is self.reboot else self.salvage_text
+                    elif file == self.locked:
+                        data = self.locked_after_save if saved == 6 else self.locked_text
+                    elif file == self.draft:
+                        data = self.draft_after_reboot if guest is self.reboot else self.draft_text
                     else:
                         data = recovered_text if guest is self.reboot else first_copy
                     meta = f'1000 1000 {mode} {len(data)}'
@@ -909,7 +929,7 @@ class InstalledDesktop(unittest.TestCase):
             guest.poweroff.assert_called_once()
         if editor:
             self.check_offline_copy()
-            self.listing.assert_called_once()
+            self.assertEqual(self.listing.call_count, 2)
             leftover_reads = [call.command(f'{cmd} {self.leftover}') for cmd in ('cat', 'wc -c')]
             self.first.assert_has_calls([call.command(f'echo interrupted-abc > {self.leftover}'), *leftover_reads,
                                          call.command('/bin/sync'), call.launch('szpontedit')])
@@ -965,12 +985,23 @@ class InstalledDesktop(unittest.TestCase):
                 call.type(self.salvaged), call.key('ret'),
                 *(call.command(f'{cmd} {self.salvaged}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.salvaged}'), *link_checks])
+            source_checks = [call.command(f'{cmd} {self.locked}') for cmd in ('cat', 'wc -c', '/bin/ls --numeric-stat')]
+            self.first.assert_has_calls([
+                call.type(self.locked), call.key('ret'), call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
+                call.key('ctrl', 'end'), call.type('draft-abc'), call.key('ret'),
+                call.command(f'/bin/chmod 0555 {self.folder}'), call.key('ctrl', 's'),
+                call.wait(r'\[SzpontEdit\] Save rejected: temporary file permission denied\n', ANY, timeout=10),
+                *source_checks, call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
+                call.type(self.draft), call.key('ret'),
+                *(call.command(f'{cmd} {self.draft}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                call.command(f'/bin/ls --numeric-stat {self.draft}'), *source_checks])
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
                                                              call(self.protected), call(self.protected), call(self.recovered),
                                                              call(self.removed), call('unsaved-abc'), call(self.rescued),
-                                                             call(self.linked), call('pending-abc'), call(self.salvaged)])
+                                                             call(self.linked), call('pending-abc'), call(self.salvaged),
+                                                             call(self.locked), call('draft-abc'), call(self.draft)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -994,7 +1025,7 @@ class InstalledDesktop(unittest.TestCase):
             self.reboot.assert_has_calls([readlink, metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
                                           *leftover_reads, *(call.command(f'{cmd} {file}')
                                                              for file in (self.original, self.protected, self.recovered, self.rescued,
-                                                                          self.target, self.salvaged)
+                                                                          self.target, self.salvaged, self.locked, self.draft)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -1029,6 +1060,8 @@ class InstalledDesktop(unittest.TestCase):
                         expected.extend([call.stat(root, file), call.data(root, file, len(text))])
                     expected.append(call.stat(root, self.linked))
                     expected.append(call.listing(root, 'ls -p', Path('/home/szpont'), installer.OFFLINE_LIST_LIMIT, 30))
+                    if self.listing.call_count > 1:
+                        expected.append(call.listing(root, 'ls -p', Path(self.folder), installer.OFFLINE_LIST_LIMIT, 30))
         self.assertEqual(self.offline.mock_calls, expected)
         self.assertFalse(root.parent.exists())
         self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes)
@@ -1041,7 +1074,21 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 10, call(.8), call(.65), call(1.0)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 12, call(.8), call(.65), call(1.0)])
+
+    def test_denied_save_changed_original(self):
+        self.locked_after_save = 'modified-abc\n'
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.locked):
+            self.exercise(edited=self.appended)
+
+    def test_denied_save_copy_corrupted_on_reboot(self):
+        self.draft_after_reboot = self.draft_text.replace('draft', 'wrong')
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.draft):
+            self.exercise(edited=self.appended)
+
+    def test_denied_save_left_temporary_file(self):
+        self.locked_rows += b'/62/100600/1000/1000/.szpontedit-123456/0/\n'
+        self.offline_failure(r'debugfs ls /home/szpont/locked: unexpected SzpontEdit temporary entry: \.szpontedit-123456')
 
     def test_save_followed_symlink(self):
         self.target_after_save = self.salvage_text

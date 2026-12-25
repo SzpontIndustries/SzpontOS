@@ -313,6 +313,37 @@ static void ownership_conflicts(Change change) {
     assert(unlink("rescued") == 0);
 }
 
+static void recover_denied() {
+    // Root bypasses directory mode checks. Drop privileges in a private workspace.
+    assert(mkdir("permission-test", 0700) == 0 && chdir("permission-test") == 0);
+    if (geteuid() == 0) {
+        assert(chown(".", 65534, 65534) == 0);
+        assert(setgid(65534) == 0 && setuid(65534) == 0);
+    }
+    assert(mkdir("locked", 0700) == 0);
+    put("locked/source", "original\n");
+    Destination opened("locked/source");
+    Document doc{opened.path, opened.before, opened.expected};
+    const std::string buffer = opened.before + "unsaved\nlast line\n";
+    assert(chmod("locked", 0555) == 0);
+    assert(access(opened.path.c_str(), W_OK) == 0);
+    std::string error;
+    assert(doc.save(Destination(opened.path), buffer, error) == StoreResult::Rejected);
+    assert(error.find("write permission in this folder") != std::string::npos);
+    assert(error.find("Save as") != std::string::npos);
+    check(doc, opened.path, "original\n", false);
+    assert(doc.dirty(buffer));
+    error.clear();
+    assert(doc.save(Destination("copy"), buffer, error) == StoreResult::Saved && error.empty());
+    check(doc, "copy", "original\nunsaved\nlast line\n", false);
+    Destination original(opened.path);
+    assert(original.before == opened.before && same_file(original.expected, opened.expected));
+    for (const auto &dir : {"locked", "."})
+        for (const auto &entry : std::filesystem::directory_iterator(dir))
+            assert(entry.path().filename().string().find(".szpontedit-") != 0);
+    assert(chmod("locked", 0700) == 0);
+}
+
 int main() {
     std::string text(SzpontUI::max_text_bytes, 'x');
     put("limit", text);
@@ -328,5 +359,6 @@ int main() {
     hard_link_conflicts();
     ownership_conflicts(Change::Uid);
     ownership_conflicts(Change::Gid);
+    recover_denied();
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
 }
