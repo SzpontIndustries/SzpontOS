@@ -479,7 +479,6 @@ class InstalledDesktop(UefiGuest, DesktopControls):
         self.type(marker)
         self.key("ret")
         self.key("ctrl", "s")
-        time.sleep(1.0)
 
     def __exit__(self, kind, error, traceback):
         try:
@@ -490,6 +489,33 @@ class InstalledDesktop(UefiGuest, DesktopControls):
                     print(f"Cannot capture failure screen: {exc}", flush=True)
         finally:
             super().__exit__(kind, error, traceback)
+
+
+def wait_for_document(guest, path, expected, timeout=10):
+    deadline = time.monotonic() + timeout
+    count = str(len(expected.encode()))
+    failure = f"SzpontEdit save timeout after {timeout}s: {path}, expected {expected!r} ({count} bytes)"
+
+    def remaining():
+        budget = deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError(failure)
+        return budget
+
+    def read(command):
+        # A read can race the first rename. Only tolerate a completed command's
+        # file error; serial failures must abort the session immediately.
+        text = guest.command(command, status=(0, 1), timeout=remaining())
+        return "" if "__PART_STATUS_1" in text.splitlines() else text
+
+    while True:
+        output = read(f"cat {path}")
+        if f"\n{expected}" in output:
+            size = read(f"wc -c {path}")
+            if any(line.split() == [count, path] for line in size.splitlines()):
+                remaining()  # Reject a late reply even if the byte count matches.
+                return
+        time.sleep(min(.2, remaining()))
 
 
 def check_document_metadata(guest, path, expected):
@@ -532,22 +558,19 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
                 guest.login()
                 guest.capture(phase + "-desktop")
                 if phase == "first":
-                    guest.save_document(path, token)
+                    guest.save_document(path, token, wait_after_submit=False)
                     expected = f"{token}\n"
-                    # SzpontEdit creates a private regular file via mkstemp as szpont.
-                    saved = check_document_metadata(guest, path, dict(uid=1000, gid=1000, mode=0o100600,
-                                                                       size=len(expected.encode())))
                 else:
                     check_document_metadata(guest, path, saved)
                     marker = "reboot-" + uuid.uuid4().hex
                     guest.append_document(path, marker)
                     expected = f"{token}\n{marker}\n"
+                wait_for_document(guest, path, expected)
+                if phase == "first":
+                    # SzpontEdit creates a private regular file via mkstemp as szpont.
+                    saved = check_document_metadata(guest, path, dict(uid=1000, gid=1000, mode=0o100600,
+                                                                       size=len(expected.encode())))
                 guest.capture(phase + "-szpontedit")
-                output = guest.command(f"cat {path}")
-                size = guest.command(f"wc -c {path}")
-                require(f"\n{expected}" in output and
-                        any(line.split() == [str(len(expected)), path] for line in size.splitlines()),
-                        f"incorrect SzpontEdit document: {path}, expected {expected!r}")
                 guest.key("alt", "f4")
             elif phase == "first":
                 guest.command(f"echo {token} > {path}")

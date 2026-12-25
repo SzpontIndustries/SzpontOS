@@ -323,6 +323,9 @@ class InstalledDesktop(unittest.TestCase):
         self.launch = self.enterContext(patch('disk_test.subprocess.Popen'))
         self.enterContext(patch('disk_test.guest_versions', return_value={}))
         self.enterContext(patch.object(installer.uuid, 'uuid4', return_value=Mock(hex='abc')))
+        self.now = 0
+        self.enterContext(patch.object(installer.time, 'monotonic', lambda: self.now))
+        self.sleep = self.enterContext(patch.object(installer.time, 'sleep', side_effect=self.advance))
         self.first, self.reboot = Mock(), Mock()
         def connect(machine):
             guest = self.first if self.launch.call_count == 1 else self.reboot
@@ -338,20 +341,27 @@ class InstalledDesktop(unittest.TestCase):
         self.shutdown = self.enterContext(patch.object(installer.InstalledDesktop, '__exit__', return_value=False))
         self.enterContext(redirect_stdout(StringIO()))
 
+    def advance(self, seconds):
+        self.now += seconds
+
     def exercise(self, spare=None, extra='', edited=None, first_meta='1000 1000 100600 12',
-                 reboot_meta='1000 1000 100600 12'):
+                 reboot_meta='1000 1000 100600 12', size_error=0):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
-        self.enterContext(patch.object(installer.time, 'sleep'))
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
             data = edited if editor and guest is self.reboot else 'desktop-abc\n' + extra
             guest.boot = f'[BOOT] Starting /bin/init from {device} as PID 1'
-            replies = [f'{device} on / type ext2 (rw)',
-                       'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit']
-            if editor:
-                meta = first_meta if guest is self.first else reboot_meta
-                replies.append(f'/bin/ls --numeric-stat {path}\n{meta} {path}\n__PART_STATUS_0\n')
-            guest.command.side_effect = replies + [f'cat {path}\n{data}', f'{len(data)} {path}']
+            meta = first_meta if guest is self.first else reboot_meta
+            size = len(data.encode()) + (size_error if guest is self.first else 0)
+            replies = {
+                'mount': f'{device} on / type ext2 (rw)',
+                'cat /proc/cmdline': 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit',
+                f'echo desktop-abc > {path}': '', '/bin/sync': '',
+                f'/bin/ls --numeric-stat {path}': f'/bin/ls --numeric-stat {path}\n{meta} {path}\n__PART_STATUS_0\n',
+                f'cat {path}': f'cat {path}\n{data}__PART_STATUS_0\n',
+                f'wc -c {path}': f'{size} {path}\n__PART_STATUS_0\n',
+            }
+            guest.command.side_effect = lambda command, replies=replies, **kw: replies[command]
         installer.boot_installed_desktop(self.build, self.image, 'guid', 'code', self.template,
                                          spare=spare, editor=editor)
         self.assertEqual(self.launch.call_count, 2)
@@ -370,20 +380,57 @@ class InstalledDesktop(unittest.TestCase):
         if editor:
             self.first.type.assert_has_calls([call('desktop-abc'), call(path)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
-            self.first.assert_has_calls([metadata, call.capture('first-szpontedit')])
+            reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
+            self.first.assert_has_calls([call.key('ret'), *reads, metadata, call.capture('first-szpontedit')])
             self.reboot.assert_has_calls([metadata, call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
                                           call.key('ctrl', 'a'), call.type(path), call.key('ret'),
                                           call.key('ctrl', 'end'), call.type('reboot-abc'), call.key('ret'),
-                                          call.key('ctrl', 's'), call.capture('reboot-szpontedit')])
+                                          call.key('ctrl', 's'), *reads, call.capture('reboot-szpontedit')])
             self.assertEqual(self.reboot.type.call_args_list, [call(path), call('reboot-abc')])
         else:
             self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
             self.reboot.launch.assert_not_called()
-        self.reboot.command.assert_has_calls([call(f'cat {path}'), call(f'wc -c {path}')])
+            self.reboot.command.assert_has_calls([call(f'cat {path}'), call(f'wc -c {path}')])
 
     def test_editor_reopens_document(self):
         self.exercise(edited='desktop-abc\nreboot-abc\n')
+        # Only Ctrl+O needs the post-dialog wait.
+        self.assertEqual(self.sleep.call_args_list, [call(.8), call(.65), call(.8), call(.65), call(1.0)])
+
+    def test_editor_missing_then_stale(self):
+        guest = Mock()
+        guest.command.side_effect = lambda *a, **kw: installer.Guest.command(guest, *a, **kw)
+        guest.until.side_effect = ['cat: missing\n__PART_STATUS_1\n', 'cat file\nold\n__PART_STATUS_0\n',
+                                  'cat file\nold\nnew\n__PART_STATUS_0\n', '8 file\n__PART_STATUS_0\n']
+        installer.wait_for_document(guest, 'file', 'old\nnew\n')
+        self.assertEqual(self.sleep.call_args_list, [call(.2), call(.2)])
+        self.assertEqual(guest.until.call_count, 4)
+
+    def test_editor_command_budget(self):
+        def respond(command, *, status, timeout):
+            self.assertAlmostEqual(timeout, 1 - self.now)
+            self.advance(.4)
+            return 'cat file\ntext\n' if command == 'cat file' else '4 file\n'
+
+        guest = Mock()
+        guest.command.side_effect = respond
+        with self.assertRaisesRegex(TimeoutError, 'after 1s: file'):
+            installer.wait_for_document(guest, 'file', 'text\n', timeout=1)
+        self.assertEqual(guest.command.call_count, 2)
+        self.assertEqual(self.now, 1)
+
+    def test_editor_console_failure_is_final(self):
+        for error in (TimeoutError('serial timeout'), BrokenPipeError(), RuntimeError('QEMU exited'),
+                      RuntimeError('boot failed: X11 session ended')):
+            with self.subTest(error=error):
+                guest = Mock()
+                guest.command.side_effect = error
+                with self.assertRaises(type(error)) as raised:
+                    installer.wait_for_document(guest, 'file', 'text\n')
+                self.assertIs(raised.exception, error)
+                guest.command.assert_called_once()
+                self.sleep.assert_not_called()
 
     def test_editor_wrong_initial_owner(self):
         with self.assertRaisesRegex(RuntimeError, r'UEFI desktop first: /home/szpont/desktop-check\.txt: uid expected 1000, got 0'):
@@ -412,13 +459,22 @@ class InstalledDesktop(unittest.TestCase):
     def test_editor_changed_size(self):
         self.check_reboot_change('1000 1000 100600 11', 'size expected 12, got 11')
 
+    def save_timeout(self, phase):
+        return self.assertRaisesRegex(RuntimeError, rf'UEFI desktop {phase}: SzpontEdit save timeout after 10s: '
+                                      rf'/home/szpont/desktop-check\.txt.*uefi-4cpu-{phase}\.log')
+
+    def test_editor_wrong_size(self):
+        with self.save_timeout('first'):
+            self.exercise(edited='', size_error=1)
+        self.assertNotIn(call('/bin/ls --numeric-stat /home/szpont/desktop-check.txt'), self.first.command.call_args_list)
+        self.launch.assert_called_once()
+
     def test_editor_saved_new_document(self):
-        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop reboot: incorrect SzpontEdit .*uefi-4cpu-reboot\.log'):
+        with self.save_timeout('reboot'):
             self.exercise(edited='reboot-abc\n')
-        self.reboot.capture.assert_called_with('reboot-szpontedit')
 
     def test_editor_prepended_marker(self):
-        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect SzpontEdit'):
+        with self.save_timeout('reboot'):
             self.exercise(edited='reboot-abc\ndesktop-abc\n')
 
     def test_gui_port_change(self):

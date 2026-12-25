@@ -116,13 +116,13 @@ class DesktopControls:
         self.wait(r"\[szpontlogin\] Returned to sign-in", start, timeout=25)
         return start
 
-    def save_document(self, path, text):
+    def save_document(self, path, text, *, wait_after_submit=True):
         self.launch("szpontedit")
         self.type(text)
         self.key("ret")
-        self.choose_document(path, "ctrl", "shift", "s")
+        self.choose_document(path, "ctrl", "shift", "s", wait_after_submit=wait_after_submit)
 
-    def choose_document(self, path, *shortcut):
+    def choose_document(self, path, *shortcut, wait_after_submit=True):
         start = self.mark()
         self.key(*shortcut)
         self.wait(APP_DRAWN, start, timeout=20)
@@ -130,7 +130,8 @@ class DesktopControls:
         self.key("ctrl", "a")
         self.type(path)
         self.key("ret")
-        time.sleep(1.0)
+        if wait_after_submit:
+            time.sleep(1.0)
 
 
 class Guest(SerialGuest, DesktopControls):

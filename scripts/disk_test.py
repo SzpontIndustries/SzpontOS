@@ -189,7 +189,8 @@ class Guest:
         self.proc.stdin.flush()
         text = self.until(r"(?m)^__PART_STATUS_\d+\n", timeout)
         actual = int(re.search(r"(?m)^__PART_STATUS_(\d+)", text)[1])
-        require(actual == status, f"{command}: status {actual}, expected {status}\n{text[-1200:]}")
+        accepted = status if isinstance(status, tuple) else (status,)
+        require(actual in accepted, f"{command}: status {actual}, expected {status}\n{text[-1200:]}")
         return text
 
     def qmp(self, command, **arguments):
