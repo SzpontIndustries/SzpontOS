@@ -1050,9 +1050,9 @@ Dla `s_state=0` oba scenariusze wymagają po rescue identycznego SHA-256 całej 
 
 ## Test produkcyjnego launchera CLI
 
-`make check-persistent-cli` buduje `iso-cli` i uruchamia cztery procesy QEMU.
+`make check-persistent-cli` buduje `iso-cli` i uruchamia sześć procesów QEMU.
 W odróżnieniu od kwalifikacji `UefiGuest`, która składa własne polecenia
-rozruchu z dysku, wszystkie cztery sesje korzystają z produkcyjnego launchera
+rozruchu z dysku, wszystkie sesje korzystają z produkcyjnego launchera
 CLI (q35, 512 MiB, 2 vCPU, AHCI, OVMF, konsola szeregowa). Test blokuje
 nowy katalog `build/cli/persistent-cli-*/` na cały przebieg i nie używa `INSTALLER_DIR`.
 
@@ -1069,11 +1069,21 @@ nowy katalog `build/cli/persistent-cli-*/` na cały przebieg i nie używa `INSTA
    istniejących partycji i wskazówką bezpiecznej inspekcji. Po inspekcji,
    po każdej odmowie i po zakończeniu QEMU host porównuje rozmiar i SHA-256
    obrazu z wartościami z fazy `first`. Błąd wskazuje `live-return.log`.
-4. `reboot`: ponownie bez ISO test wymaga pierwotnego PARTUUID oraz sprawdza
+4. `reboot`: bez ISO, z dotychczasowym NVRAM, test wymaga pierwotnego PARTUUID oraz sprawdza
    typ, rozmiar i dokładną treść obu plików. Utratę danych zgłasza z `reboot.log`.
+   Po zakończeniu QEMU host ponownie zapisuje rozmiar i SHA-256 `system.raw`
+   i zmienia nazwę prywatnego `OVMF_VARS.fd` na `OVMF_VARS.before-recovery.fd`.
+   Próba przygotowania startu installed musi zakończyć się odmową z powodu
+   braku NVRAM, bez uruchamiania QEMU, tworzenia plików ani zmiany dysku.
+5. `recovery-live`: produkcyjny launcher tworzy nowy `OVMF_VARS.fd` z szablonu.
+   Test powtarza inspekcję zatwierdzonej instalacji i odmowy z `live-return`.
+   Wszystkie porównania dysku, w tym po wyłączeniu live, odnoszą się do odcisku
+   sprzed zmiany nazwy NVRAM. Log konsoli: `recovery-live.log`.
+6. `recovery-boot`: bez ISO i bez przywracania starego NVRAM test powtarza
+   kontrole z `reboot` z tym samym PARTUUID i tymi samymi znacznikami
+   z `first`. Log konsoli: `recovery-boot.log`.
 
-Wszystkie sesje używają tego samego `system.raw` i prywatnego `OVMF_VARS.fd`
-bez ponownego kopiowania szablonu. Każdy start z dysku sprawdza PARTUUID,
+Wszystkie sesje używają tego samego `system.raw`. Każdy start z dysku sprawdza PARTUUID,
 root `/dev/sda2` zamontowany jako Ext2 do zapisu i działanie powłoki (`uname -s`).
 W katalogu testu pozostają logi COM1 oraz osobne pliki `.json` (polecenie QEMU)
 i `.log` (konsola) dla każdej uruchomionej fazy.
@@ -1107,7 +1117,8 @@ katalogu maszyny, z jednym `system.raw` i prywatnym `OVMF_VARS.fd`:
 pierwszym rozruchem ścieżkę nowego katalogu obok ISO (`build/cli/persistent-cli-*/`
 lub `build/persistent-desktop-*/`). Blokada obejmuje wszystkie sesje QEMU
 i sprzątanie. Dopiero gdy cały scenariusz zakończy się sukcesem i ostatni gość
-zostanie zamknięty, test usuwa `system.raw` i `OVMF_VARS.fd`. Zachowuje logi,
+zostanie zamknięty, test usuwa `system.raw` i `OVMF_VARS.fd`, a w CLI także
+diagnostyczny `OVMF_VARS.before-recovery.fd`. Zachowuje logi,
 zrzuty ekranu i wszystkie pozostałe pliki. Sprzątanie nie podąża za dowiązaniami
 symbolicznymi ani nie obejmuje maszyn `INSTALLER_DIR` i `DESKTOP_INSTALLER_DIR`.
 

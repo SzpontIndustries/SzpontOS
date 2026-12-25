@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Exercise the CLI launcher through installation, disk boot, live return and reboot."""
+"""Exercise CLI installation, persistent disk boots, live return and NVRAM recovery."""
 import shutil
 
 from disk_test import Guest
 from image_integrity import fingerprint
-from persistent_test_artifacts import parse_args, qualification_artifacts
+from persistent_test_artifacts import SAVED_VARS, parse_args, qualification_artifacts
 from run_installer_qemu import qemu_command
 from test_installer_uefi import (INSPECT, INSPECTION_MESSAGES, check_cli_boot, check_diagnosis,
                                  check_iso_cleanup, check_preflight_disks, check_reinstall_refusals,
@@ -21,11 +21,30 @@ class LauncherGuest(Guest):
         self.start(args, {'command': args})
 
 
-def revisit_live(qemu, directory, iso):
-    image = directory / 'system.raw'
+def check_missing_nvram(qemu, directory, disks):
+    variables = directory / 'OVMF_VARS.fd'
+    variables.rename(directory / SAVED_VARS)
+    entries = set(directory.iterdir())
     try:
-        disks = [('/dev/sda', image, image.stat().st_size, fingerprint(image))]
-        with LauncherGuest(qemu, directory, 'live-return', iso) as guest:
+        qemu_command(qemu, directory, None, desktop=False)
+    except SystemExit as exc:
+        require(str(exc).startswith(f'Missing private OVMF variables: {variables}.'),
+                f'unexpected installed refusal: {exc}')
+    else:
+        raise RuntimeError('installed accepted missing NVRAM')
+    require(set(directory.iterdir()) == entries, 'installed changed files with missing NVRAM')
+    check_preflight_disks('after installed refusal', disks)
+    print('PASS installed refused missing NVRAM, system.raw unchanged', flush=True)
+
+
+def revisit_live(qemu, directory, iso, *, recover=False):
+    phase = 'recovery-live' if recover else 'live-return'
+    image = directory / 'system.raw'
+    disks = [('/dev/sda', image, image.stat().st_size, fingerprint(image))]
+    if recover:
+        check_missing_nvram(qemu, directory, disks)
+    try:
+        with LauncherGuest(qemu, directory, phase, iso) as guest:
             mounts = checked_iso_command(guest, 'mount', disks)
             require('rootfs on / type ramfs' in mounts and 'ext2' not in mounts,
                     f'expected live ramfs root: {mounts}')
@@ -37,9 +56,14 @@ def revisit_live(qemu, directory, iso):
             check_reinstall_refusals(guest, disks, state='committed')
             guest.poweroff()
         check_preflight_disks('after shutdown', disks)
+        if recover:
+            variables = directory / 'OVMF_VARS.fd'
+            saved = directory / SAVED_VARS
+            require(variables.stat().st_size == saved.stat().st_size and not variables.samefile(saved),
+                    'expected fresh private OVMF variables')
     except Exception as exc:
-        raise RuntimeError(f"UEFI cli live-return: {exc}; see {directory / 'live-return.log'}") from exc
-    print('PASS live-return: committed installation, system.raw unchanged', flush=True)
+        raise RuntimeError(f'UEFI cli {phase}: {exc}; see {directory / phase}.log') from exc
+    print(f'PASS {phase}: committed installation, system.raw unchanged', flush=True)
 
 
 def run(qemu, directory, iso):
@@ -52,7 +76,7 @@ def run(qemu, directory, iso):
     print(f'PASS live: installed CLI, root PARTUUID={guid}', flush=True)
 
     markers = cli_markers()
-    for phase in ('first', 'reboot'):
+    for phase in ('first', 'reboot', 'recovery-boot'):
         machine = LauncherGuest(qemu, directory, phase)
         with installed_session(machine, 'cli', phase) as guest:
             check_cli_boot(guest, guid, markers, phase)
@@ -60,6 +84,8 @@ def run(qemu, directory, iso):
         print(f"PASS CLI {phase} without ISO: {action} {', '.join(markers)}", flush=True)
         if phase == 'first':
             revisit_live(qemu, directory, iso)
+        elif phase == 'reboot':
+            revisit_live(qemu, directory, iso, recover=True)
 
 
 if __name__ == '__main__':

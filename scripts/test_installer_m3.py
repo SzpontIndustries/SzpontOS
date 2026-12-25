@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
 import disk_test
-from persistent_test_artifacts import qualification_artifacts
+from persistent_test_artifacts import SAVED_VARS, qualification_artifacts
 from run_installer_qemu import locked_directory
 import test_installer_uefi as installer
 import test_partitions
@@ -42,7 +42,7 @@ def make_firmware(folder):
 
 
 class PersistentArtifacts(unittest.TestCase):
-    images = ('system.raw', 'OVMF_VARS.fd')
+    images = ('system.raw', 'OVMF_VARS.fd', SAVED_VARS)
     evidence = ('live.log', 'first.json', 'verified.ppm', 'installer.serial.log', 'other.raw')
 
     def setUp(self):
@@ -58,9 +58,11 @@ class PersistentArtifacts(unittest.TestCase):
         for name in self.images + self.evidence:
             (directory / name).write_text(name)
 
-    def check_released(self, directory, *, retained=True):
+    def check_released(self, directory, *, retained=True, desktop=False):
         with locked_directory(directory, create=False):
             expected = self.evidence + (self.images if retained else ())
+            if desktop and not retained:
+                expected += (SAVED_VARS,)
             self.assertCountEqual(os.listdir(directory), expected)
             for name in expected:
                 self.assertEqual((directory / name).read_text(), name)
@@ -80,7 +82,7 @@ class PersistentArtifacts(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, 'already in use'):
                         with locked_directory(directory, create=False):
                             self.fail('qualification directory was not locked')
-                self.check_released(directory, retained=keep)
+                self.check_released(directory, retained=keep, desktop=desktop)
 
     def test_failure_and_interruption(self):
         for error in (RuntimeError, KeyboardInterrupt, SystemExit):
@@ -92,15 +94,15 @@ class PersistentArtifacts(unittest.TestCase):
                 self.assertIn(str(directory), err.getvalue())
                 self.check_released(directory)
 
-    def test_linked_image_prevents_removal_of_either_image(self):
-        for link in (os.symlink, os.link):
-            with self.subTest(link=link), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
-                with self.assertRaisesRegex(RuntimeError, 'OVMF_VARS.fd'):
+    def test_linked_image_prevents_removal_of_any_image(self):
+        for link, name in product((os.symlink, os.link), self.images):
+            with self.subTest(link=link, name=name), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+                with self.assertRaisesRegex(RuntimeError, name):
                     with qualification_artifacts(self.iso) as directory:
                         self.populate(directory)
-                        variables = directory / 'OVMF_VARS.fd'
-                        variables.unlink()
-                        link(self.machine / variables.name, variables)
+                        image = directory / name
+                        image.unlink()
+                        link(self.machine / name, image)
                 self.check_released(directory)
 
     def test_replaced_directory_does_not_redirect_cleanup(self):
@@ -2082,22 +2084,45 @@ class PersistentCLI(CLIDiskSessions):
     def setUp(self):
         super().setUp()
         self.iso = self.build / 'cli.iso'
+        self.iso.write_bytes(b'iso')
+        self.variables = self.build / 'OVMF_VARS.fd'
+        self.variables.write_bytes(b'updated')
+        code = self.build / 'code.fd'
+        code.write_bytes(b'code')
+        self.enterContext(patch('run_installer_qemu.firmware', return_value=(code, self.template)))
+        self.enterContext(patch.multiple('run_installer_qemu', DISK_SIZE=4, SECTOR_SIZE=1))
         self.image = self.build / 'system.raw'
         self.image.write_bytes(b'disk')
         def finish_first_boot(*args):
             self.image.write_bytes(b'synced')
 
         self.first.__exit__.side_effect = finish_first_boot
-        self.live, self.again = MagicMock(), MagicMock()
-        for guest in (self.live, self.again):
+        self.live, self.again, self.recovery, self.recovered = [MagicMock() for _ in range(4)]
+        for guest in (self.live, self.again, self.recovery, self.recovered):
             guest.__enter__.return_value = guest
+        self.recovered.log = self.build / 'recovery-boot.log'
+        self.recovered.boot = self.reboot.boot
+        self.recovered.output = self.reboot.output
+        self.recovered.command.side_effect = lambda cmd: self.command(cmd, 'reboot')
         self.live.command.return_value = 'Installation complete. UEFI boot files and Ext2 system verified [elapsed 1s]'
         self.again.command.side_effect = self.live_command
+        self.recovery.command.side_effect = self.live_command
         self.damage = None
         self.enterContext(patch.object(persistent, 'check_wizard_progress'))
         self.gpt = self.enterContext(patch.object(persistent, 'partitions', return_value=[{}, {'partuuid': 'guid'}]))
-        self.launch = self.enterContext(patch.object(persistent, 'LauncherGuest', side_effect=[
-            self.live, self.first, self.again, self.reboot]))
+        self.launch = self.enterContext(patch.object(persistent, 'LauncherGuest', side_effect=self.launch_guest))
+
+    def launch_guest(self, qemu, directory, phase, iso=None):
+        if phase == 'recovery-live':
+            self.reboot.__exit__.assert_called_once()
+            self.assertFalse(self.variables.exists())
+            self.assertEqual((directory / SAVED_VARS).read_bytes(), b'updated')
+        if phase == 'recovery-boot':
+            self.recovery.__exit__.assert_called_once()
+        persistent.qemu_command(qemu, directory, iso, desktop=False)
+        self.assertEqual(self.variables.read_bytes(), b'initial' if phase.startswith('recovery-') else b'updated')
+        return {'live': self.live, 'first': self.first, 'live-return': self.again, 'reboot': self.reboot,
+                'recovery-live': self.recovery, 'recovery-boot': self.recovered}[phase]
 
     def live_command(self, cmd, **kwargs):
         if cmd == self.damage:
@@ -2117,20 +2142,62 @@ class PersistentCLI(CLIDiskSessions):
     def exercise(self):
         persistent.run('qemu', self.build, self.iso)
 
-    def test_four_boots_and_all_refusals(self):
-        self.exercise()
+    def test_six_boots_and_all_refusals(self):
+        with patch.object(persistent, 'qemu_command', wraps=persistent.qemu_command) as command:
+            self.exercise()
+        self.assertEqual(command.call_args_list[4:], [call('qemu', self.build, iso, desktop=False)
+                                                     for iso in (None, self.iso, None)])
         self.assertEqual(self.launch.call_args_list, [call('qemu', self.build, 'live', self.iso),
                                                       call('qemu', self.build, 'first'),
                                                       call('qemu', self.build, 'live-return', self.iso),
-                                                      call('qemu', self.build, 'reboot')])
+                                                      call('qemu', self.build, 'reboot'),
+                                                      call('qemu', self.build, 'recovery-live', self.iso),
+                                                      call('qemu', self.build, 'recovery-boot')])
         self.gpt.assert_called_once_with(self.image)
         self.assertEqual(self.first.command.call_args, call('/bin/sync'))
         commands = [c.args[0] for c in self.again.command.call_args_list]
         self.assertEqual(commands, ['mount', 'ls /szpontinstall'] + [
             step for cmd in (installer.INSPECT, *self.refusals) for step in (cmd, 'mount', 'ls /')])
         self.again.poweroff.assert_called_once_with()
+        self.assertEqual(self.recovery.command.call_args_list, self.again.command.call_args_list)
+        self.recovery.poweroff.assert_called_once_with()
+        self.assertEqual(self.recovered.command.call_args_list, self.reboot.command.call_args_list)
+        self.recovered.poweroff.assert_called_once_with()
         for path in ('/home/szpont/cli-check.txt', '/etc/cli-check.txt'):
             self.reboot.command.assert_any_call(f'cat {path}')
+
+    def test_missing_nvram_requires_specific_refusal(self):
+        for outcome, error in (([], 'installed accepted'), (SystemExit('Missing disk'), 'unexpected installed refusal')):
+            with self.subTest(error=error), patch.object(persistent, 'qemu_command', side_effect=[outcome]):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    persistent.revisit_live('qemu', self.build, self.iso, recover=True)
+                (self.build / SAVED_VARS).rename(self.variables)
+                self.launch.assert_not_called()
+
+    def test_refusal_must_leave_directory_and_disk_unchanged(self):
+        original = persistent.qemu_command
+
+        def refuse(*args, **kwargs):
+            target.write_bytes(b'xxxx')
+            return original(*args, **kwargs)
+
+        for target, error in ((self.build / 'unexpected', 'changed files'), (self.image, 'SHA-256 changed')):
+            with self.subTest(target=target), patch.object(persistent, 'qemu_command', side_effect=refuse):
+                with self.assertRaisesRegex(RuntimeError, error):
+                    persistent.revisit_live('qemu', self.build, self.iso, recover=True)
+                (self.build / SAVED_VARS).rename(self.variables)
+                self.launch.assert_not_called()
+
+    def test_recovery_shutdown_write(self):
+        self.recovery.__exit__.side_effect = lambda *args: self.image.write_bytes(b'Xynced')
+        with self.assertRaisesRegex(RuntimeError, r'recovery-live: after shutdown: .*SHA-256 changed.*recovery-live\.log'):
+            self.exercise()
+        self.recovered.__enter__.assert_not_called()
+
+    def test_lost_marker_after_recovery(self):
+        self.recovery.poweroff.side_effect = lambda: self.files.pop('/home/szpont/cli-check.txt')
+        with self.assertRaisesRegex(RuntimeError, r'recovery-boot: missing /home/szpont/cli-check.txt.*recovery-boot\.log'):
+            self.exercise()
 
     def test_stop_at_first_write(self):
         for cmd in (installer.INSPECT, *self.refusals):

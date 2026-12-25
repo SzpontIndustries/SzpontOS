@@ -203,17 +203,22 @@ podaj tę samą ścieżkę, np. `make run-installer 'INSTALLER_DIR=Moja maszyna'
 i `make run-installed 'INSTALLER_DIR=Moja maszyna'`.
 
 `make check-persistent-cli` automatyzuje instalację, start z dysku, powrót
-do instalatora live i końcowy start bez ISO na jednej maszynie
+do instalatora live i restart bez ISO z zachowanym NVRAM na jednej maszynie
 w osobnym `build/cli/persistent-cli-*/`. W odróżnieniu od kwalifikacji
 `UefiGuest` używa poleceń QEMU z `run-installer` i `run-installed` (2 vCPU)
 także dla sesji live. Po inspekcji i każdej odmowie ponownej instalacji
-porównuje rozmiar i SHA-256 `system.raw`. Ostatni start sprawdza PARTUUID
-root Ext2 i treść plików w `/home/szpont` oraz `/etc`.
+porównuje rozmiar i SHA-256 `system.raw`. Następnie po wyłączeniu QEMU
+odkłada prywatny NVRAM jako `OVMF_VARS.before-recovery.fd` i sprawdza,
+że tryb installed odmawia startu bez tworzenia plików. Tryb live odtwarza
+NVRAM z szablonu i rozpoznaje instalację bez zmiany dysku. Ostatni start
+bez ISO potwierdza pierwotny PARTUUID root Ext2 i dokładną treść obu
+znaczników w `/home/szpont` oraz `/etc`.
 [Przebieg i logi](docs/testy-instalatora.md#test-produkcyjnego-launchera-cli).
 
 Oba testy `check-persistent-*` wypisują ścieżkę do własnego katalogu obok ISO
 i blokują go na cały przebieg. Po udanym zamknięciu ostatniego gościa usuwają
-tylko `system.raw` i `OVMF_VARS.fd`. Logi, zrzuty ekranu i pozostałe dowody
+`system.raw`, `OVMF_VARS.fd` oraz w CLI `OVMF_VARS.before-recovery.fd`.
+Logi, zrzuty ekranu i pozostałe dowody
 zostają. Po błędzie lub przerwaniu test zachowuje również obrazy i ponownie
 podaje ścieżkę. Aby zachować obrazy także po sukcesie, uruchom skrypt
 z [opcją `--keep-images`](docs/testy-instalatora.md#artefakty-kwalifikacji-cli-i-desktop).
