@@ -306,8 +306,10 @@ class AllVerificationTest(unittest.TestCase):
         return iso, image
 
     def test_full_manifest_records(self):
-        entries = [ManifestRecord(size=0, crc32=0, mode=0o777, uid=1, gid=2,
+        entries = [ManifestRecord(0, 0, 0o755, 0, 0, b"d", b"bin", b""),
+                   ManifestRecord(size=0, crc32=0, mode=0o777, uid=1, gid=2,
                                   kind=b"l", path=b"bin/alias", link=b"tool"),
+                   ManifestRecord(0, 0, 0o7777, 0, 0, b"f", b"bin/empty", b""),
                    ManifestRecord(size=123, crc32=0xf1234567, mode=0o4755, uid=42, gid=17,
                                   kind=b"f", path=b"bin/tool", link=b"")]
         tool = entries[-1]
@@ -316,6 +318,46 @@ class AllVerificationTest(unittest.TestCase):
         with tarfile.open(iso.parent / "initramfs.tar") as live:
             for name in (MAIN, CLI):
                 self.assertEqual(read_manifest(live, name), entries)
+
+    @patch("test_installer_uefi.Guest")
+    def test_manifest_metadata_before_guest(self, guest_class):
+        directory = ManifestRecord(0, 0, 0o755, 0, 0, b"d", b"bin", b"")
+        file = directory._replace(kind=b"f", path=b"bin/tool")
+        alias = file._replace(kind=b"l", link=b"tool", path=b"bin/alias")
+        cases = (
+            (file, "kind", b"\xff", r"kind b'\xff'"),
+            (file, "mode", 0o10000, "mode 0o10000"),
+            (file, "link", b"bad\n\xff", r"link b'bad\n\xff'"),
+            (directory, "link", b"tool", "link b'tool'"),
+            (alias, "link", b"", "link b''"),
+            (directory, "size", 1, "size 1"),
+            (alias, "size", 42, "size 42"),
+            (directory, "crc32", 1, "crc32 0x00000001"),
+            (alias, "crc32", 0xf1234567, "crc32 0xf1234567"),
+        )
+        first = directory._replace(path=b"app")
+        for entry, field, value, diagnostic in cases:
+            valid = encode_manifest([first, entry])
+            malformed = encode_manifest([first, entry._replace(**{field: value})])
+            stale = valid[:MANIFEST_HEADER.size] + malformed[MANIFEST_HEADER.size:]
+            for profile, name in (("desktop", MAIN), ("cli", CLI)):
+                for data, reason in ((stale, "CRC32 mismatch"), (malformed, f"record 2 {diagnostic}")):
+                    with self.subTest(profile=profile, kind=entry.kind, field=field, reason=reason):
+                        members = {MAIN: valid, CLI: valid}
+                        members[name] = data
+                        iso, image = self.live_iso(members)
+                        with self.assertRaises(RuntimeError) as error:
+                            verify_all_from_iso(iso, image, profile, full_iso=True, profile=profile)
+                        self.assertTrue(str(error.exception).startswith(f"{name}: {reason}"), error.exception)
+                        guest_class.assert_not_called()
+
+            # Identical corruption would pass a comparison of the two indexes.
+            iso, _ = self.live_iso({MAIN: malformed, CLI: malformed})
+            with self.subTest(kind=entry.kind, field=field, both=True), \
+                    tarfile.open(iso.parent / "initramfs.tar") as live:
+                with self.assertRaises(RuntimeError) as error:
+                    check_full_iso_manifests(live)
+                self.assertIn(f"{MAIN}: record 2 {diagnostic}", str(error.exception))
 
     def test_manifest_path_order(self):
         a, b, c, d = b"bin/tool", b"bin/tool2", b"bin/\x80", b"bin/\xff"
@@ -408,7 +450,10 @@ class AllVerificationTest(unittest.TestCase):
                 (desktop, [alias, tool._replace(uid=1, gid=2)], "bin/tool.*uid, gid")):
             with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
                 check(main, subset)
-        for field, value in dict(size=124, crc32=43, mode=0o700, uid=1, gid=2, kind=b"d").items():
+        empty = tool._replace(size=0, crc32=0)
+        with self.assertRaisesRegex(RuntimeError, "bin/tool.*kind"):
+            check([alias, gui, empty], [alias, empty._replace(kind=b"d")])
+        for field, value in dict(size=124, crc32=43, mode=0o700, uid=1, gid=2).items():
             with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, f"bin/tool.*{field}"):
                 check(desktop, [alias, tool._replace(**{field: value})])
 

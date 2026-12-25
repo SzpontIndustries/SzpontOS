@@ -62,6 +62,13 @@ def read_manifest(live: tarfile.TarFile, name: str) -> list[ManifestRecord]:
                 f"{name}: record {index} reserved byte is nonzero")
         path = string_field(path, "path", index)
         link = string_field(link, "link", index)
+        record = f"{name}: record {index}"
+        require(kind in (b"d", b"f", b"l"), f"{record} kind {kind!r} is invalid")
+        require(mode <= 0o7777, f"{record} mode {mode:#o} exceeds 0o7777")
+        require(bool(link) == (kind == b"l"), f"{record} link {link!r} is invalid for kind {kind!r}")
+        if kind != b"f":
+            require(length == 0, f"{record} size {length} must be zero for kind {kind!r}")
+            require(checksum == 0, f"{record} crc32 {checksum:#010x} must be zero for kind {kind!r}")
         if result and result[-1].path >= path:
             previous = result[-1].path
             if previous == path:
