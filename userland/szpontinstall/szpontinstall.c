@@ -491,20 +491,20 @@ static int run(install_request_t request, const char *option) {
 
 static void usage(FILE *stream) {
     fprintf(stream, "Usage: szpontinstall [--list] [--disk /dev/sdX] | --help\n"
-                    "       szpontinstall --verify-source\n"
+                    "       szpontinstall --verify-source [--profile cli|desktop]\n"
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --inspect --disk /dev/sdX\n"
-                    "       szpontinstall --verify --disk /dev/sdX\n"
+                    "       szpontinstall --verify --disk /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --verify-esp --disk /dev/sdX\n"
-                    "       szpontinstall --verify-all --disk /dev/sdX\n"
-                    "       szpontinstall --preflight --disk /dev/sdX\n"
+                    "       szpontinstall --verify-all --disk /dev/sdX [--profile cli|desktop]\n"
+                    "       szpontinstall --preflight --disk /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --write-gpt --disk /dev/sdX --confirm-erase /dev/sdX\n"
                     "       szpontinstall --prepare-disk --disk /dev/sdX --confirm-erase /dev/sdX\n"
-                    "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX\n"
-                     "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX\n"
+                    "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX [--profile cli|desktop]\n"
+                    "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --interactive [--profile cli|desktop]\n"
-                    "--profile cli|desktop: select system files for --verify-source, --preflight, --deploy,\n"
-                    "--install, --verify or --verify-all. Default: cli; --interactive prompts unless set.\n"
+                    "Default profile: cli. Desktop requires the full ISO.\n"
+                    "--interactive prompts for a profile unless you specify --profile.\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
                     "--verify: check installation metadata and required files against this ISO read-only.\n"
@@ -535,17 +535,27 @@ static void usage(FILE *stream) {
 int main(int argc, char **argv) {
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = 0;
-    bool list = false, interactive = false, profile_set = false;
+    bool list = false, interactive = false, profile_set = false, help = false;
     install_profile_t profile = PROFILE_CLI;
-    if (argc == 2 && !strcmp(argv[1], "--help")) {
-        usage(stdout);
-        return 0;
-    }
     for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--profile") && !profile_set && i + 1 < argc &&
-            (!strcmp(argv[i + 1], "cli") || !strcmp(argv[i + 1], "desktop"))) {
-            profile = !strcmp(argv[++i], "desktop") ? PROFILE_DESKTOP : PROFILE_CLI;
+        if (!strcmp(argv[i], "--profile")) {
+            if (profile_set) {
+                fprintf(stderr, "szpontinstall: duplicate --profile; specify it only once\n");
+                return 2;
+            }
+            if (i + 1 == argc || !argv[i + 1][0] || !strncmp(argv[i + 1], "--", 2)) {
+                fprintf(stderr, "szpontinstall: missing value for --profile; use --profile cli or --profile desktop\n");
+                return 2;
+            }
+            const char *value = argv[++i];
+            if (!strcmp(value, "desktop")) profile = PROFILE_DESKTOP;
+            else if (strcmp(value, "cli")) {
+                fprintf(stderr, "szpontinstall: unknown profile '%s'; use --profile cli or --profile desktop\n", value);
+                return 2;
+            }
             profile_set = true;
+        } else if (!strcmp(argv[i], "--help") && !help) {
+            help = true;
         } else if (!strcmp(argv[i], "--interactive") && !interactive) {
             interactive = true;
         } else if (!strcmp(argv[i], "--verify-source") && !mode && !list) {
@@ -583,6 +593,17 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    bool supports_profile = interactive || mode == INSTALL_VERIFY_SOURCE || mode == INSTALL_PREFLIGHT ||
+                            mode == INSTALL_DEPLOY || mode == INSTALL_UEFI || mode == INSTALL_VERIFY ||
+                            mode == INSTALL_VERIFY_ALL;
+    if (profile_set && (help || !supports_profile)) {
+        fprintf(stderr, "szpontinstall: --profile is not supported in this mode; remove --profile and its value\n");
+        return 2;
+    }
+    if (help) {
+        usage(argc == 2 ? stdout : stderr);
+        return argc == 2 ? 0 : 2;
+    }
     if (interactive) {
         if (list || mode || disk || confirm) { usage(stderr); return 2; }
         return install_interactive(profile_set ? &profile : NULL, inventory_warning, diagnostic);
@@ -590,11 +611,6 @@ int main(int argc, char **argv) {
     if (mode == INSTALL_VERIFY_SOURCE) {
         if (disk || confirm) { usage(stderr); return 2; }
         return run((install_request_t){.mode = mode, .profile = profile}, "--verify-source");
-    }
-    if (profile_set && mode != INSTALL_PREFLIGHT && mode != INSTALL_DEPLOY && mode != INSTALL_UEFI &&
-        mode != INSTALL_VERIFY && mode != INSTALL_VERIFY_ALL) {
-        usage(stderr);
-        return 2;
     }
     bool commit = mode == INSTALL_WRITE_GPT || mode == INSTALL_PREPARE || mode == INSTALL_DEPLOY || mode == INSTALL_UEFI;
     const char *option = mode == INSTALL_UEFI ? "--install" : mode == INSTALL_DEPLOY ? "--deploy" :

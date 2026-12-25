@@ -350,12 +350,56 @@ def fresh_install_disk(work):
     return disk
 
 
+def profile_arguments_host(work, binary):
+    # Before creating block/ or live/: neither help nor argument errors need a disk or ISO.
+    def run(*args):
+        return subprocess.run([binary, *args], cwd=work, text=True, capture_output=True, timeout=5)
+
+    help_result = run('--help')
+    text = help_result.stdout
+    require(help_result.returncode == 0 and not help_result.stderr and 'Exit: 0' in text, help_result)
+    for phrase in ('Default profile: cli', 'Desktop requires the full ISO',
+                   '--interactive prompts for a profile unless you specify --profile'):
+        require(phrase in text, help_result)
+
+    disk = ('--disk', '/dev/sdX')
+    erase = (*disk, '--confirm-erase', '/dev/sdX')
+    supported = [('--verify-source',), ('--verify', *disk), ('--verify-all', *disk),
+                 ('--preflight', *disk), ('--deploy', *erase), ('--install', *erase), ('--interactive',)]
+    unsupported = [('--dry-run', *disk), ('--inspect', *disk), ('--verify-esp', *disk),
+                   ('--write-gpt', *erase), ('--prepare-disk', *erase)]
+    lines = [line.strip() for line in text.splitlines() if 'szpontinstall ' in line]
+    suffix = ' [--profile cli|desktop]'
+    require('Usage: szpontinstall [--list] [--disk /dev/sdX] | --help' in lines, text)
+    for args in supported + unsupported:
+        expected = 'szpontinstall ' + ' '.join(args) + (suffix if args in supported else '')
+        require(lines.count(expected) == 1, f'{expected}: {lines}')
+    require(text.count(suffix) == len(supported), text)
+
+    def reject(args, message):
+        result = run(*args)
+        require(result.returncode == 2 and not result.stdout and
+                result.stderr == f'szpontinstall: {message}\n', result)
+
+    install = ('--install', *erase)
+    choices = 'use --profile cli or --profile desktop'
+    for tail in [(), ('',), ('--verify-source',)]:
+        reject((*install, '--profile', *tail), f'missing value for --profile; {choices}')
+    reject((*install, '--profile', 'unknown'), f"unknown profile 'unknown'; {choices}")
+    for value in ('cli', 'desktop'):
+        reject(('--profile', 'cli', *install, '--profile', value), 'duplicate --profile; specify it only once')
+    for args in unsupported + [(), ('--list',), ('--help',), disk]:
+        reject((*args, '--profile', 'desktop'),
+               '--profile is not supported in this mode; remove --profile and its value')
+
+
 def deployment_host(folder, binary):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
     from test_installer_payload import (ETC_CASES, LIBRARY_CASES, MAX_PATH, MOUNT_DIRS,
                                         add_library_targets, depth_cases, invalid_manifests)
     work = folder / 'deploy-host'
+    profile_arguments_host(work, binary)
     live = work / 'live'
     for name in (*MOUNT_DIRS, 'bin', 'etc', 'lib', MAX_PATH):
         (live / name).mkdir(parents=True, exist_ok=True)

@@ -70,7 +70,9 @@ przyczynę błędu.
 
 W konsoli live uruchom jako root `szpontinstall --interactive`, aby wybrać dysk
 z listy, następnie profil (`1` — CLI, `2` — desktop na pełnym ISO) i po
-sprawdzeniu planu potwierdzić dysk pełną ścieżką. Kreator pokazuje
+sprawdzeniu planu potwierdzić dysk pełną ścieżką. Jeśli podasz `--profile cli`
+lub `--profile desktop` przy `--interactive`, kreator pominie pytanie o profil.
+Nadal musisz wybrać i potwierdzić dysk. Kreator pokazuje
 etap i czas od rozpoczęcia instalacji. Przy kopiowaniu i weryfikacji Ext2
 wyświetla liczbę przetworzonych wpisów manifestu; pozostałe etapy, takie jak
 zapis ESP czy synchronizacja, pokazuje bez procentów. Przy błędzie podaje etap
@@ -92,9 +94,20 @@ pełną weryfikację, wykonaj polecenie dla wybranego profilu:
 Weryfikacja nie zatwierdza instalacji. Nie próbuj uruchamiać niezatwierdzonego systemu.
 
 Te same czynności można wykonać poleceniami nieinteraktywnymi opisanymi poniżej.
-Domyślny profil to CLI. Aby zainstalować desktop, dodaj `--profile desktop`
+Domyślny profil poleceń nieinteraktywnych to CLI, także na pełnym ISO.
+Aby zainstalować desktop, użyj pełnego ISO i dodaj `--profile desktop`
 do `--verify-source`, `--preflight` i `--install` (lub `--deploy`). Przy
 późniejszym `--verify` i `--verify-all` wskaż ten sam profil i użyj tego samego ISO.
+
+`szpontinstall --help` działa bez sysfs i oznacza te siedem trybów składnią
+`[--profile cli|desktop]`. Błąd argumentów kończy polecenie z kodem `2` przed
+dostępem do dysku. Komunikat na stderr wskazuje, jak poprawić polecenie:
+
+- `missing value for --profile` — wpisz `cli` albo `desktop` bezpośrednio po opcji;
+- `unknown profile` — zastąp podaną nazwę przez `cli` albo `desktop`;
+- `duplicate --profile` — zostaw tylko jedną opcję z wybranym profilem;
+- `--profile is not supported in this mode` — usuń opcję razem z wartością
+  (np. przy `--inspect` lub `--verify-esp`).
 
 Na ISO CLI polecenia `--verify-source`, `--preflight` i `--install` z `--profile desktop`
 zwracają kod `1` i komunikat `desktop profile unavailable; use the full ISO`
