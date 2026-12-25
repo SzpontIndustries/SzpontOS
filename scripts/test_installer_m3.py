@@ -555,6 +555,8 @@ class OfflineInode(unittest.TestCase):
             (source / 'tmp').chmod(0o1777)
             (source / 'a file').write_bytes(b'ok\n')
             (source / 'a file').chmod(0o640)
+            (source / 'alias').hardlink_to(source / 'a file')
+            (source / 'duplicate').write_bytes(b'ok\n')
             (source / 'link').symlink_to('a file')
             with image.open('wb') as disk:
                 disk.truncate(8 * disk_test.MIB)
@@ -562,6 +564,10 @@ class OfflineInode(unittest.TestCase):
             regular = disk_test.inode(image, '/a file')
             self.assertEqual(regular[1:3], ('regular', 0o640))
             self.assertEqual(disk_test.inode_size(regular[5]), 3)
+            shared = installer.DesktopFile('/alias', 'ok\n', identity=(regular[0], 2))
+            installer.check_offline_file(image, shared)
+            with self.assertRaisesRegex(RuntimeError, 'inode expected'):
+                installer.check_offline_file(image, installer.replace(shared, path='/duplicate'))
             self.assertEqual(disk_test.inode(image, '/tmp')[1:3], ('directory', 0o1777))
             link = disk_test.inode(image, '/link')
             self.assertEqual(link[1], 'symlink')
@@ -680,6 +686,11 @@ class InstalledDesktop(unittest.TestCase):
     private_text = private_first = private_after_reboot = 'group-abc\nprivate-abc\n'
     changed_gid = reboot_gid = 0
     private_gid = 1000
+    shared = '/home/szpont/shared.txt'
+    alias = '/home/szpont/alias.txt'
+    separate = '/home/szpont/separate.txt'
+    shared_text = 'shared-abc\n'
+    separate_text = 'shared-abc\nextra-abc\n'
     external = 'external-abc\n'
     base = 'base-abc\n'
     buffer = 'base-abc\nedit-abc\n'
@@ -746,17 +757,21 @@ class InstalledDesktop(unittest.TestCase):
                          self.protected: self.protected_text, self.recovered: self.buffer, self.rescued: self.rescue_text,
                          self.target: self.target_text, self.salvaged: self.salvage_text,
                          self.locked: self.locked_text, self.draft: self.draft_text,
-                         self.grouped: self.group_text, self.private: self.private_text}
+                         self.grouped: self.group_text, self.private: self.private_text,
+                         self.shared: self.shared_text, self.alias: self.shared_text, self.separate: self.separate_text}
+        self.identities = {self.shared: (70, 2), self.alias: (70, 2), self.separate: (71, 1)}
         self.locked_rows = b'/61/040555/0/0/.//\n/20/040755/1000/1000/..//\n'
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
+            ino, links = self.identities.get(file, (ino, 1))
             gid = 0 if file == self.grouped else 1000
             row = f'/{ino}/100600/1000/{gid}/{Path(file).name}/{len(data)}/\n'.encode()
             if file == self.locked:
                 self.locked_rows += row
             else:
                 self.home += row
-            self.control_stats[file] = (ino, 'regular', 0o600, 1000, gid, f'User: 1000 Group: {gid} Size: {len(data)}\n')
+            self.control_stats[file] = (ino, 'regular', 0o600, 1000, gid,
+                                        f'User: 1000 Group: {gid} Size: {len(data)}\nLinks: {links}   Blockcount: 8\n')
         self.home += f'/60/120777/0/0/linked.txt/{len(self.target)}/\n'.encode()
         self.control_stats[self.linked] = (60, 'symlink', 0o777, 0, 0,
                                            f'User: 0 Group: 0 Size: {len(self.target)}\nFast link dest: "{self.target}"\n')
@@ -779,6 +794,31 @@ class InstalledDesktop(unittest.TestCase):
         self.offline = Mock()
         for name in ('parts', 'extract', 'ext2', 'fsck', 'stat', 'data', 'listing'):
             self.offline.attach_mock(getattr(self, name), name)
+
+        # Keep first-shutdown data independent of faults injected into the final image.
+        self.first_stats = self.control_stats.copy()
+        self.first_stats['/home/szpont/desktop-check.txt'] = (
+            41, 'regular', 0o600, 1000, 1000, f'User: 1000 Group: 1000 Size: {self.replaced_size}\n')
+        first_data = {**self.controls, '/home/szpont/desktop-check.txt': self.replaced}
+        first_home = self.home.replace(b'/42/', b'/41/').replace(
+            f'desktop-check.txt/{self.final_size}/'.encode(), f'desktop-check.txt/{self.replaced_size}/'.encode())
+        first_locked = self.locked_rows
+        check = installer.check_offline_desktop
+
+        def inspect(image, state):
+            if self.shutdown.call_count != 1:
+                return check(image, state)
+            self.first.poweroff.assert_called_once()
+            self.assertEqual(self.launch.call_count, 1)
+            with (patch.object(installer, 'partitions', return_value=[{}, dict(start=1, end=3)]),
+                  patch.object(installer, 'extract', disk_test.extract), patch.object(installer, 'check_ext2'),
+                  patch.object(installer, 'inode', lambda root, file: self.first_stats[file]),
+                  patch.object(installer, 'offline_contents', lambda root, file, size: first_data[file].encode()),
+                  patch.object(self, 'home', first_home), patch.object(self, 'locked_rows', first_locked),
+                  patch.object(self, 'listing')):
+                check(image, state)
+
+        self.inspections = self.enterContext(patch.object(installer, 'check_offline_desktop', side_effect=inspect))
 
     def advance(self, seconds):
         self.now += seconds
@@ -818,8 +858,9 @@ class InstalledDesktop(unittest.TestCase):
                 replies[f'/bin/chmod 0755 {self.folder}'] = ''
                 replies[f'/bin/chmod 0555 {self.folder}'] = ''
                 replies[f'/bin/chown 1000:0 {self.grouped}'] = ''
+                replies[f'/usr/bin/ln {self.shared} {self.alias}'] = ''
                 for file, line in ((self.target, 'control-abc'), (self.linked, 'local-abc'),
-                                   (self.locked, 'original-abc'), (self.grouped, 'group-abc')):
+                                   (self.locked, 'original-abc'), (self.grouped, 'group-abc'), (self.shared, 'shared-abc')):
                     replies[f'echo {line} > {file}'] = ''
                     replies[f'/bin/chown 1000:1000 {file}'] = ''
                     replies[f'/bin/chmod 0600 {file}'] = ''
@@ -923,6 +964,11 @@ class InstalledDesktop(unittest.TestCase):
                     elif file == self.private:
                         data = self.private_after_reboot if guest is self.reboot else self.private_first
                         gid = self.private_gid
+                    elif file in self.identities:
+                        if command.startswith('/bin/ls --inode-stat '):
+                            ino, links = self.identities[file]
+                            return f'{command}\n{ino} {links} {file}\n__PART_STATUS_0\n'
+                        data = self.separate_text if file == self.separate else self.shared_text
                     else:
                         data = recovered_text if guest is self.reboot else first_copy
                     meta = f'1000 {gid} {mode} {len(data)}'
@@ -950,6 +996,7 @@ class InstalledDesktop(unittest.TestCase):
             guest.command.assert_has_calls([call('mount'), call('cat /proc/cmdline')])
             guest.poweroff.assert_called_once()
         if editor:
+            self.assertEqual(self.inspections.call_count, 2)
             self.check_offline_copy()
             self.assertEqual(self.listing.call_count, 2)
             leftover_reads = [call.command(f'{cmd} {self.leftover}') for cmd in ('cat', 'wc -c')]
@@ -1031,13 +1078,17 @@ class InstalledDesktop(unittest.TestCase):
                 *(call.command(f'{cmd} {self.private}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.private}'), *group_checks])
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
+            self.first.assert_has_calls([call.type('extra-abc'), call.key('ret'),
+                                         call.command(f'/usr/bin/ln {self.shared} {self.alias}'),
+                                         call.command(f'/bin/ls --inode-stat {self.shared}')])
             self.assertEqual(self.first.type.call_args_list, [call('szpontedit'), call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
                                                              call(self.protected), call(self.protected), call(self.recovered),
                                                              call(self.removed), call('unsaved-abc'), call(self.rescued),
                                                              call(self.linked), call('pending-abc'), call(self.salvaged),
                                                              call(self.locked), call('draft-abc'), call(self.draft),
-                                                             call(self.grouped), call('private-abc'), call(self.private)])
+                                                             call(self.grouped), call('private-abc'), call(self.private),
+                                                             call(self.shared), call('extra-abc'), call(self.separate)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -1064,6 +1115,8 @@ class InstalledDesktop(unittest.TestCase):
                                                                           self.target, self.salvaged, self.locked, self.draft,
                                                                           self.grouped, self.private)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
+                                          *(call.command(f'{cmd} {file}') for file in self.identities
+                                            for cmd in ('/bin/ls --inode-stat', '/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('meta_l'), call.type('szpontedit'), call.key('ret'),
                                           call.wait(r'\[SzpontEdit\] Editor ready\n', ANY, timeout=20), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -1113,7 +1166,52 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 15, call(.8), call(.65), call(.65)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 17, call(.8), call(.65), call(.65)])
+
+    def test_hardlink_missing_rejection(self):
+        def wait(pattern, *args, **kwargs):
+            if 'file has multiple hard links' in pattern:
+                raise TimeoutError('no hard link rejection')
+
+        self.first.wait.side_effect = wait
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: no hard link rejection'):
+            self.exercise(edited=self.appended)
+        self.first.key.assert_called_with('ctrl', 's')
+        self.assertNotIn(call(self.separate), self.first.type.call_args_list)
+
+    def test_hardlink_split_before_save(self):
+        self.identities[self.alias] = (72, 2)
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: ' + self.alias + ': inode expected 70, got 72'):
+            self.exercise(edited=self.appended)
+        self.first.key.assert_called_with('ret')
+
+    def test_hardlink_copy_reuses_original(self):
+        self.identities[self.separate] = (70, 1)
+        with self.assertRaisesRegex(RuntimeError, self.separate + ': recovery reused shared inode'):
+            self.exercise(edited=self.appended)
+
+    def test_hardlink_split_first_shutdown(self):
+        self.first_stats[self.alias] = (72, *self.first_stats[self.alias][1:])
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: ' + self.alias + ': inode expected 70, got 72'):
+            self.exercise(edited=self.appended)
+        self.launch.assert_called_once()
+
+    def test_hardlink_split_after_reboot_identical_bytes_and_counts(self):
+        self.control_stats[self.shared] = (72, *self.control_stats[self.shared][1:])
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: ' + self.shared + ': inode expected 70, got 72'):
+            self.exercise(edited=self.appended)
+        self.reboot.poweroff.assert_called_once()
+
+    def test_hardlink_wrong_count_after_reboot(self):
+        *meta, text = self.control_stats[self.alias]
+        self.control_stats[self.alias] = (*meta, text.replace('Links: 2', 'Links: 1'))
+        with self.assertRaisesRegex(RuntimeError, self.alias + ': links expected 2'):
+            self.exercise(edited=self.appended)
+
+    def test_hardlink_recovery_lost_edit(self):
+        self.controls[self.separate] = self.separate_text.replace('extra', 'stale')
+        with self.assertRaisesRegex(RuntimeError, self.separate + ': contents expected'):
+            self.exercise(edited=self.appended)
 
     def test_ownership_conflict_no_rejection(self):
         def wait(pattern, *args, **kwargs):

@@ -344,13 +344,22 @@ z wierszem `original-<UUID>`, dopisuje `draft-<UUID>` i ustawia tryb katalogu
 a nie konflikt treści. Test sprawdza oryginał przed i po odzyskaniu obu wierszy
 przez Ctrl+Shift+S do `/home/szpont/draft.txt`, bez ponownego wpisywania tekstu.
 
-Na koniec edytor otwiera `/home/szpont/group.txt` i dopisuje `private-<UUID>`
+Następnie edytor otwiera `/home/szpont/group.txt` i dopisuje `private-<UUID>`
 do bufora. Konsola roota przez `chown 1000:0` zmienia tylko GID, bez podmiany
 inode. UID 1000 i tryb 0600 nadal pozwalają edytorowi odczytać plik. Po Ctrl+S
 test wymaga `[SzpontEdit] Save rejected: file ownership changed on disk`.
 Oryginał musi zachować wiersz `group-<UUID>` i GID 0, a kopia zapisana przez
 Ctrl+Shift+S do `/home/szpont/private.txt` oba wiersze, UID i GID 1000 oraz
 tryb 0600. Test sprawdza oba pliki także po zimnym restarcie i offline.
+
+Na koniec po dopisaniu `extra-<UUID>` w buforze `/home/szpont/shared.txt`
+konsola tworzy dowiązanie twarde `alias.txt` w tym samym katalogu. Przed Ctrl+S
+test odczytuje przez `/bin/ls --inode-stat` wspólny numer inode i wymaga dwóch
+dowiązań. Po `[SzpontEdit] Save rejected: file has multiple hard links` obie
+nazwy muszą nadal wskazywać ten sam inode z wierszem `shared-<UUID>`.
+Ctrl+Shift+S zapisuje oba wiersze do `separate.txt` na osobnym inode z jednym
+dowiązaniem. Po obu wyłączeniach `debugfs stat` porównuje numery inode i pola
+`Links:` z wartościami z sesji, więc nawet podmiana na identyczną kopię przerywa test.
 
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
@@ -383,7 +392,7 @@ sprawdza znacznik i liczbę bajtów, wykonuje `/bin/sync` i usuwa plik przez
 `/bin/ls --numeric-stat` statusu 1 i komunikatu `No such file or directory`
 dla pliku kontrolnego. Inny błąd odczytu nie potwierdza usunięcia.
 
-Po zamknięciu drugiej maszyny QEMU, przed końcowym `PASS`, tylko scenariusz
+Po każdym z dwóch zamknięć QEMU, przed odpowiednim `PASS`, tylko scenariusz
 z SzpontEdit ponownie odczytuje GPT dysku instalacji i kopiuje aktualną partycję
 root do tymczasowego obrazu sparse. Na tej kopii `check_ext2()` sprawdza stan
 superbloku, a następnie uruchamia `e2fsck -fn` z limitem 120 sekund. Nieczysty
@@ -391,7 +400,8 @@ superblok, niezerowy kod wyjścia lub przekroczenie limitu przerywają test
 z komunikatem `UEFI desktop offline`. Dopiero po udanej kontroli `debugfs`
 odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
 Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
-`0600` o UID i GID 1000 oraz zgodności każdego bajtu z krótkim wierszem
+`0600` o UID i GID 1000 oraz zgodności każdego bajtu po pierwszym wyłączeniu
+z dokumentem wieloblokowym, a po drugim z krótkim wierszem
 `short-<UUID>` zakończonym LF, bez pozostałości poprzedniej treści.
 Testy hostowe symulują ucięcie pliku do 4096 bajtów i zmianę jednego bajtu
 w drugim bloku bez zmiany rozmiaru, a po skróceniu także zachowany fragment

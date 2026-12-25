@@ -501,6 +501,7 @@ class DesktopFile:
     path: str
     text: str
     metadata: DesktopMetadata | None = None
+    identity: tuple[int, int] | None = None  # Ext2 inode number and link count
 
     @property
     def size(self) -> int:
@@ -560,8 +561,21 @@ def wait_for_document(guest, document: DesktopFile, timeout=10):
         time.sleep(min(.2, remaining()))
 
 
+def document_identity(guest, path, links):
+    output = guest.command(f"/bin/ls --inode-stat {path}")
+    rows = re.findall(rf"^([1-9][0-9]*) ([0-9]+) {re.escape(path)}$", output, re.M)
+    require(len(rows) == 1, f"{path}: expected one inode row: {output!r}")
+    number, count = map(int, rows[0])
+    require(count == links, f"{path}: links expected {links}, got {count}")
+    return number, count
+
+
 def check_document_metadata(guest, document: DesktopFile):
     path, meta = document.path, document.metadata
+    if document.identity is not None:
+        number, links = document.identity
+        actual, _ = document_identity(guest, path, links)
+        require(actual == number, f"{path}: inode expected {number}, got {actual}")
     if meta is None:
         return
     expected = dict(uid=meta.uid, gid=meta.gid, mode=stat.S_IFREG | meta.mode, size=document.size)
@@ -638,8 +652,13 @@ def check_offline_directory(root, directory, entries, timeout=30, *, check_edito
 
 
 def check_offline_file(root, document: DesktopFile):
-    _, kind, mode, uid, gid, text = inode(root, document.path)
+    number, kind, mode, uid, gid, text = inode(root, document.path)
     require(kind == "regular", f"type expected regular, got {kind}")
+    if document.identity is not None:
+        expected_number, links = document.identity
+        require(number == expected_number, f"inode expected {expected_number}, got {number}")
+        counts = re.findall(r"^Links:[ \t]+([0-9]+)(?=\s|$)", text, re.M)
+        require(counts == [str(links)], f"links expected {links}, got {counts}")
     meta = document.metadata
     if meta is not None:
         require(mode == meta.mode, f"mode expected {meta.mode:04o}, got {mode:04o}")
@@ -896,6 +915,36 @@ def check_ownership_conflict(guest, state: DesktopState) -> DesktopState:
     return replace(state, controls=(*state.controls, changed, copy))
 
 
+def check_hardlinked_document(guest, state: DesktopState) -> DesktopState:
+    token = uuid.uuid4().hex
+    original = DesktopFile("/home/szpont/shared.txt", f"shared-{token}\n", state.document.metadata)
+    alias = "/home/szpont/alias.txt"
+    edit = f"extra-{token}"
+    copy = DesktopFile("/home/szpont/separate.txt", original.text + edit + "\n", original.metadata)
+    open_and_edit(guest, original, edit)
+    guest.command(f"/usr/bin/ln {original.path} {alias}")
+    original = replace(original, identity=document_identity(guest, original.path, 2))
+    sibling = replace(original, path=alias)
+
+    def check_pair():
+        for file in (original, sibling):
+            check_document_metadata(guest, file)
+            check_desktop_marker(guest, file)
+
+    check_pair()
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: file has multiple hard links\n", start, timeout=10)
+    check_pair()
+    guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
+    wait_for_document(guest, copy)
+    check_document_metadata(guest, copy)
+    copy = replace(copy, identity=document_identity(guest, copy.path, 1))
+    require(copy.identity[0] != original.identity[0], f"{copy.path}: recovery reused shared inode")
+    check_pair()
+    return replace(state, controls=(*state.controls, original, sibling, copy))
+
+
 def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
     token = uuid.uuid4().hex
     path = "/home/szpont/conflict.txt"
@@ -969,6 +1018,7 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     state = check_symlink_document(guest, state)
     state = check_directory_denial(guest, state)
     state = check_ownership_conflict(guest, state)
+    state = check_hardlinked_document(guest, state)
     guest.key("alt", "f4")
     guest.command("/bin/sync")
     for entry in pending_removals:
@@ -1044,7 +1094,7 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
         if neighbor:
             require(fingerprint(neighbor) == untouched,
                     f"UEFI desktop {phase}: modified /dev/sda ({neighbor.name}); see {machine.log}")
-        if editor and phase == "reboot":
+        if editor:
             check_offline_desktop(image, state)
         print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {state.document.path}", flush=True)
 
