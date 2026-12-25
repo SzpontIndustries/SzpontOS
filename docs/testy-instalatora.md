@@ -45,6 +45,12 @@ deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
   dalszych zmian weryfikuje plik i ponawia tylko synchronizację katalogu. Sukces
   usuwa ostrzeżenie bez zmiany inode. Po dalszej edycji można zapisać nową wersję.
 
+Przy zwykłym zapisie i zastępowaniu istniejącego celu przez „Save as” test
+wymusza jednorazowy błąd `EPERM` z `fchmod` pliku tymczasowego. Sprawdza, że
+edytor nie wywołał `rename`, usunął plik tymczasowy i zachował niezapisane zmiany
+oraz dotychczasowe pliki. Ponowienie musi zapisać nową treść z trybem celu
+(`0600` lub `0640`), nawet gdy źródło „Save as” ma inne uprawnienia.
+
 Test sprawdza też odmowę po zewnętrznej zmianie treści, uprawnień lub podmianie
 inode przy identycznej treści. Sprawdza obie fazy kontroli oraz odmowę nadpisania
 pliku utworzonego po wybraniu wolnej nazwy w „Save as”. Bez `chown` i uprawnień administratora zmienia

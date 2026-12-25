@@ -122,7 +122,7 @@ check-szpontedit-host:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 		c++ -std=c++17 -Wall -Wextra -Iuserland/lib/libszpontui/include \
 		-Iuserland/szpontapps scripts/tests/szpontedit_save.cpp userland/szpontapps/szpontedit_document.cpp \
-		-Wl,--wrap=fsync,--wrap=fstat -o "$$tmp/test"; \
+		-Wl,--wrap=fsync,--wrap=fstat,--wrap=fchmod,--wrap=rename -o "$$tmp/test"; \
 		(cd "$$tmp" && ./test)
 
 .PHONY: check-partitions-host

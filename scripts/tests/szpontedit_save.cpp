@@ -11,8 +11,24 @@
 
 using namespace SzpontEdit;
 
-static int directories, files;
-static bool fail_directory, fail_file;
+static int directories, files, renames;
+static bool fail_directory, fail_file, fail_fchmod;
+
+extern "C" int __real_fchmod(int fd, mode_t mode);
+extern "C" int __wrap_fchmod(int fd, mode_t mode) {
+    if (fail_fchmod) {
+        fail_fchmod = false;
+        errno = EPERM;
+        return -1;
+    }
+    return __real_fchmod(fd, mode);
+}
+
+extern "C" int __real_rename(const char *from, const char *to);
+extern "C" int __wrap_rename(const char *from, const char *to) {
+    ++renames;
+    return __real_rename(from, to);
+}
 
 enum class Change { None, Uid, Gid };
 static Change temporary_change;
@@ -367,6 +383,44 @@ static void ownership_conflicts(Change change) {
     assert(unlink("rescued") == 0);
 }
 
+static void recover_fchmod(bool save_as, mode_t mode) {
+    put("mode-source", "original\n");
+    assert(chmod("mode-source", save_as ? mode ^ 0040 : mode) == 0);
+    Destination opened("mode-source");
+    Document doc{opened.path, opened.before, opened.expected};
+    if (save_as) {
+        put("mode-copy", "previous copy\n");
+        assert(chmod("mode-copy", mode) == 0);
+    }
+    Destination target(save_as ? "mode-copy" : opened.path);
+    assert(target.state == FileResult::Ok && (target.expected.st_mode & 07777) == mode);
+    const std::string edits = opened.before + "pending edits\n";
+    std::string error;
+    auto intact = [](const Destination &before) {
+        Destination disk(before.path);
+        assert(disk.state == FileResult::Ok && disk.before == before.before);
+        assert(same_file(disk.expected, before.expected) && same_ownership(disk.expected, before.expected));
+        assert(disk.expected.st_mode == before.expected.st_mode);
+    };
+
+    const int prior = renames;
+    fail_fchmod = true;
+    assert(doc.save(target, edits, error) == StoreResult::Rejected);
+    assert(!fail_fchmod && renames == prior && error.find("original was kept") != std::string::npos);
+    check(doc, opened.path, opened.before, false);
+    assert(doc.dirty(edits) && same_file(doc.identity, opened.expected));
+    intact(target);
+    for (const auto &entry : std::filesystem::directory_iterator("."))
+        assert(entry.path().filename().string().find(".szpontedit-") != 0);
+
+    error.clear();
+    assert(doc.save(target, edits, error) == StoreResult::Saved && error.empty());
+    check(doc, target.path, edits, false);
+    assert(renames == prior + 1 && !same_file(doc.identity, target.expected));
+    assert((doc.identity.st_mode & 07777) == mode);
+    if (save_as) intact(opened);
+}
+
 static void recover_denied() {
     // Root bypasses directory mode checks. Drop privileges in a private workspace.
     assert(mkdir("permission-test", 0700) == 0 && chdir("permission-test") == 0);
@@ -414,6 +468,10 @@ int main() {
     for (mode_t bit : {S_ISUID, S_ISGID, S_ISVTX}) special_bit_conflicts(bit);
     ownership_conflicts(Change::Uid);
     ownership_conflicts(Change::Gid);
+    for (mode_t mode : {0600, 0640}) {
+        recover_fchmod(false, mode);
+        recover_fchmod(true, mode);
+    }
     recover_denied();
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
 }
