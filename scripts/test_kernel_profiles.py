@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check kernel profile routing without QEMU or filesystem utilities."""
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import hashlib
 import io
 from pathlib import Path
 import tempfile
@@ -11,6 +12,8 @@ import test_kernel as kernel
 
 
 class KernelProfiles(unittest.TestCase):
+    clean_image = b"\x01" * (1024 * 1024 + 16)
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -18,15 +21,20 @@ class KernelProfiles(unittest.TestCase):
         self.iso.touch()
         self.argv = [str(self.iso)]
 
-    def test_ext2_only(self):
+    @contextmanager
+    def ext2_sessions(self):
         with patch.object(kernel, "run", autospec=True) as run, \
                 patch.object(kernel, "make_ext2_image") as create, \
                 patch.object(kernel, "verify_disk") as verify, \
                 patch.object(kernel, "verify_recovery") as recovery, \
                 patch.object(kernel, "verify_scratch"), patch.object(kernel, "tool"), \
                 patch.object(kernel, "subprocess") as commands, redirect_stdout(io.StringIO()):
-            create.side_effect = lambda image, size, block: image.touch()
+            create.side_effect = lambda image, size, block: image.write_bytes(self.clean_image)
             commands.check_output.side_effect = [b"10", b"retry"] * 2
+            yield run, create, verify, recovery
+
+    def test_ext2_only(self):
+        with self.ext2_sessions() as (run, create, verify, recovery):
             kernel.main(self.argv + ["--ext2-only"])
 
         self.assertEqual(run.call_count, 8)
@@ -41,6 +49,24 @@ class KernelProfiles(unittest.TestCase):
                 call(*disk, block_size=block, fault=image.parent / "blkdebug.conf"),
                 call(*disk, block_size=block, fallback=True),
             ])
+
+    def test_fallback_detects_disk_changes(self):
+        state = 1024 + 58
+        before = self.clean_image[:state] + b"\0\0" + self.clean_image[state + 2:]
+        for change, after in [("overwrite", before[:-1] + b"X"), ("truncate", before[:-1]),
+                              ("extend", before + b"X"), ("state", self.clean_image)]:
+            with self.subTest(change=change), self.ext2_sessions() as (run, *_):
+                def session(iso, machine, cpus, image, *args, **kwargs):
+                    if kwargs.get("fallback"):
+                        image.write_bytes(after)
+
+                run.side_effect = session
+                with self.assertRaisesRegex(RuntimeError, "FAIL Ext2 pc-1cpu-fallback") as error:
+                    kernel.main(self.argv + ["--ext2-only"])
+                diagnostics = (f"expected {len(before)} B SHA-256={hashlib.sha256(before).hexdigest()}, "
+                               f"actual {len(after)} B SHA-256={hashlib.sha256(after).hexdigest()}")
+                self.assertIn(diagnostics, str(error.exception))
+                self.assertIn(diagnostics, (self.iso.parent / "pc-1cpu-fallback.log").read_text())
 
     def test_gpu_only_and_default(self):
         with patch.object(kernel, "run") as run, patch.object(kernel, "run_ext2") as ext2:

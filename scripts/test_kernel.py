@@ -2,6 +2,7 @@
 """Exercise the standalone CLI ISO in QEMU with disposable disks."""
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -271,6 +272,14 @@ def verify_scratch(spare):
         require(f.read() == b"\0" + expected + b"\0", "scratch disk content mismatch")
 
 
+def image_fingerprint(image):
+    digest = hashlib.sha256()
+    with image.open("rb") as f:
+        while chunk := f.read(1024 * 1024):
+            digest.update(chunk)
+        return f.tell(), digest.hexdigest()
+
+
 def run_ext2(iso, machine, cpus, size, block):
     @contextmanager
     def stage(phase):
@@ -327,10 +336,16 @@ def run_ext2(iso, machine, cpus, size, block):
             with image.open("r+b") as f:
                 f.seek(1024 + 58)
                 f.write(b"\0\0")
+            expected_size, expected_hash = image_fingerprint(image)
             run(iso, machine, cpus, image, block_size=block, fallback=True)
+            actual_size, actual_hash = image_fingerprint(image)
             with image.open("rb") as f:
                 f.seek(1024 + 58)
-                require(f.read(2) == b"\0\0", "dirty volume was modified")
+                state = f.read(2)
+            require(state == b"\0\0" and actual_size == expected_size and actual_hash == expected_hash,
+                    f"dirty volume was modified (state={state!r}): "
+                    f"expected {expected_size} B SHA-256={expected_hash}, "
+                    f"actual {actual_size} B SHA-256={actual_hash}")
 
 
 def main(argv=None):

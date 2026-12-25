@@ -744,7 +744,7 @@ Osiem sesji QEMU obejmuje po cztery etapy dla `pc` (1 CPU, 1024 B) i `q35` (4 CP
 - `save` — zapis i wyczerpanie bloków, następnie restart;
 - `verify` — kontrola trwałości po zmianie kolejności dysków i wyczerpanie inode na osobnym obrazie;
 - `retry` — ponowienie zapisu po pojedynczym błędzie I/O (`WRITEBACK_RETRY_PASS`) i kontrola danych przez `debugfs`;
-- `fallback` — przejście na ulotny `/home` bez zmiany znacznika nieczystego woluminu.
+- `fallback` — przejście na ulotny `/home` oraz zapis i odczyt `ram-profile` bez zmiany odrzuconego woluminu. Po wyzerowaniu pola stanu superbloku i zamknięciu pliku host przed startem QEMU zapisuje rozmiar i oblicza strumieniowo SHA-256 całego obrazu. Po zakończeniu sesji sprawdza znacznik, rozmiar i odcisk. Przy rozbieżności komunikat `FAIL` i log etapu zawierają oczekiwany i rzeczywisty rozmiar oraz oba odciski.
 
 Skrypt podaje konfigurację, etap i czas razem z kontrolami hosta. Przy błędzie wskazuje log obok ISO, np. `build/cli/q35-4cpu-retry.log`.
 
