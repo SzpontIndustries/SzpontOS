@@ -9,7 +9,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
+from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, check_full_iso_manifests
 from test_kernel import require
 from test_partitions import compile_installer_host, fresh_install_disk
 
@@ -35,8 +35,9 @@ def unpack_live(archive, live):
 
 
 def check_desktop(archive, live):
+    desktop, _ = check_full_iso_manifests(archive)
     files = set()
-    for entry in read_manifest(archive, MAIN_MANIFEST):
+    for entry in desktop.values():
         name = os.fsdecode(entry.path)
         item = archive.getmember(name)
         # Guest ownership and special mode bits stay in the original manifest.

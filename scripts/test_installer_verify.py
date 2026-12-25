@@ -11,7 +11,7 @@ from unittest.mock import Mock, call, patch
 import zlib
 
 from disk_test import check_ext2, inode
-from installer_manifest import ManifestRecord, read_manifest
+from installer_manifest import ManifestRecord, check_full_iso_manifests, read_manifest
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
                                  check_all_output, check_desktop_only, esp_fault_offsets, mutate_commit, mutate_content, mutate_metadata,
@@ -36,10 +36,13 @@ MAIN = "etc/szpontinstall.manifest"
 CLI = "szpontinstall/cli.manifest"
 
 
-def manifest(entries):
-    records = b"".join(struct.pack("<IIHHHc256s104sx", 0, 0, 0o755, 0, 0, kind, path, b"")
-                       for kind, path in entries)
+def encode_manifest(entries):
+    records = b"".join(struct.pack("<IIHHHc256s104sx", *entry) for entry in entries)
     return struct.pack("<8sII", b"SZDEP001", len(entries), zlib.crc32(records)) + records
+
+
+def manifest(entries):
+    return encode_manifest([ManifestRecord(0, 0, 0o755, 0, 0, kind, path, b"") for kind, path in entries])
 
 
 def files(count):
@@ -306,11 +309,35 @@ class AllVerificationTest(unittest.TestCase):
                                   kind=b"f", path=b"bin/tool", link=b""),
                    ManifestRecord(size=0, crc32=0, mode=0o777, uid=1, gid=2,
                                   kind=b"l", path=b"bin/alias", link=b"tool")]
-        records = b"".join(struct.pack("<IIHHHc256s104sx", *entry) for entry in entries)
-        data = struct.pack("<8sII", b"SZDEP001", len(entries), zlib.crc32(records)) + records
-        iso, _ = self.live_iso({MAIN: data})
+        iso, _ = self.live_iso({MAIN: encode_manifest(entries)})
         with tarfile.open(iso.parent / "initramfs.tar") as live:
             self.assertEqual(read_manifest(live, MAIN), entries)
+
+    def test_full_iso_manifest_contract(self):
+        tool = ManifestRecord(123, 42, 0o755, 0, 0, b"f", b"bin/tool", b"")
+        alias = ManifestRecord(0, 0, 0o777, 0, 0, b"l", b"bin/alias", b"tool")
+        gui = tool._replace(path=b"bin/gui")
+        cli = [tool, alias]
+        desktop = [gui, alias, tool]
+
+        def check(main, subset):
+            # Recompute both manifest checksums after each semantic change.
+            iso, _ = self.live_iso({MAIN: encode_manifest(main), CLI: encode_manifest(subset)})
+            with tarfile.open(iso.parent / "initramfs.tar") as live:
+                check_full_iso_manifests(live)
+
+        check(desktop, cli)
+        for main, subset, reason in (
+                ([gui, alias], cli, "missing CLI path.*bin/tool"),
+                (desktop + [gui], cli, "duplicate path.*bin/gui"),
+                (desktop, cli + [tool], "duplicate path.*bin/tool"),
+                (desktop, [tool, alias._replace(link=b"gui")], "bin/alias.*link"),
+                (desktop, [tool._replace(uid=1, gid=2), alias], "bin/tool.*uid, gid")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(RuntimeError, reason):
+                check(main, subset)
+        for field, value in dict(size=124, crc32=43, mode=0o700, uid=1, gid=2, kind=b"d").items():
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, f"bin/tool.*{field}"):
+                check(desktop, [tool._replace(**{field: value}), alias])
 
     @patch("test_installer_uefi.Guest")
     def test_invalid_manifest_before_guest(self, guest_class):

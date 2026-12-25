@@ -48,3 +48,23 @@ def read_manifest(live: tarfile.TarFile, name: str) -> list[ManifestRecord]:
     require(zlib.crc32(records) == crc, f"{name}: CRC32 mismatch")
     return [ManifestRecord(length, checksum, mode, uid, gid, kind, path.rstrip(b"\0"), link.rstrip(b"\0"))
             for length, checksum, mode, uid, gid, kind, path, link in MANIFEST_RECORD.iter_unpack(records)]
+
+
+def check_full_iso_manifests(live: tarfile.TarFile) -> tuple[dict[bytes, ManifestRecord], dict[bytes, ManifestRecord]]:
+    """Return desktop and CLI indexes after checking the CLI subset record by record."""
+    def index(name):
+        records = {}
+        for entry in read_manifest(live, name):
+            require(entry.path not in records, f"{name}: duplicate path {entry.path!r}")
+            records[entry.path] = entry
+        return records
+
+    desktop = index(MAIN_MANIFEST)
+    cli = index(CLI_MANIFEST)
+    for path, entry in cli.items():
+        require(path in desktop, f"{MAIN_MANIFEST}: missing CLI path {path!r}")
+        if desktop[path] != entry:
+            fields = [field for field in ManifestRecord._fields
+                      if getattr(desktop[path], field) != getattr(entry, field)]
+            raise RuntimeError(f"{path!r}: desktop and CLI differ in {', '.join(fields)}")
+    return desktop, cli

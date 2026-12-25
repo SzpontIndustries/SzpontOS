@@ -12,6 +12,7 @@ import tempfile
 import unittest
 import zlib
 
+from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, check_full_iso_manifests, read_manifest
 from make_initramfs import (ESP_BUDGET, create_initramfs, deployment_manifest,
                             installer_payload, validate_deployment)
 from make_system_disk import rescue_archive
@@ -187,25 +188,24 @@ class InstallerPayload(unittest.TestCase):
                 self.package(cli)
                 self.assertFalse((self.root / 'szpontinstall').exists())
                 with tarfile.open(self.output) as live:
-                    manifest = live.extractfile('etc/szpontinstall.manifest').read()
-                    paths = {row[0].rstrip(b'\0') for row in self.records(manifest, b'SZDEP001', '<15x256s105x')}
+                    self.assertEqual(CLI_MANIFEST in live.getnames(), not cli)
+                    if cli:
+                        paths = {entry.path for entry in read_manifest(live, MAIN_MANIFEST)}
+                        self.assertEqual(manifest_count(live, 'cli'), len(paths))
+                    else:
+                        desktop, subset = check_full_iso_manifests(live)
+                        paths, base = set(desktop), set(subset)
+                        self.assertEqual(manifest_count(live, 'desktop', full_iso=True), len(paths))
+                        self.assertEqual(manifest_count(live, 'cli', full_iso=True), len(base))
+                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall',
+                                         b'lib/libszpontinstall.so'} <= base < paths)
+                        self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)
                     for name in ('rescue', 'newroot', 'run'):
                         self.assertIn(name.encode(), paths)
                         self.assertTrue(live.getmember(name).isdir())
                     self.assertIn(b'usr/bin/szpontinstall', paths)
                     self.assertIn(b'lib/libszpontinstall.so', paths)
                     self.assertGreater(live.getmember('lib/libszpontinstall.so').size, 0)
-                    self.assertEqual('szpontinstall/cli.manifest' in live.getnames(), not cli)
-                    if cli:
-                        self.assertEqual(manifest_count(live, 'cli'), len(paths))
-                    else:
-                        self.assertEqual(manifest_count(live, 'desktop', full_iso=True), len(paths))
-                        subset = live.extractfile('szpontinstall/cli.manifest').read()
-                        base = {row[0].rstrip(b'\0') for row in self.records(subset, b'SZDEP001', '<15x256s105x')}
-                        self.assertEqual(manifest_count(live, 'cli', full_iso=True), len(base))
-                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/szpontinstall',
-                                         b'lib/libszpontinstall.so'} <= base < paths)
-                        self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)
                     self.assertIn('etc/fstab', live.getnames())
                     self.assertNotIn(b'etc/fstab', paths)
                     self.assertNotIn(b'etc/szpontinstall.manifest', paths)
