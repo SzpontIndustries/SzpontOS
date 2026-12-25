@@ -537,6 +537,7 @@ def check_offline_document(image, path, expected):
         with m3_workspace(image.parent, "desktop-ext2-") as tmp:
             root = tmp / "root.img"
             extract(image, partitions(image)[1], root)
+            check_ext2(root)
             _, kind, mode, uid, gid, _ = inode(root, path)
             require(kind == "regular", f"type expected regular, got {kind}")
             require(mode == 0o600, f"mode expected 0600, got {mode:04o}")

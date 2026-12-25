@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
+import disk_test
 import test_installer_uefi as installer
 import uefi_tools
 
@@ -340,18 +341,26 @@ class InstalledDesktop(unittest.TestCase):
         self.enterContext(patch.object(installer.InstalledDesktop, '__enter__', connect))
         self.shutdown = self.enterContext(patch.object(installer.InstalledDesktop, '__exit__', return_value=False))
         self.output = self.enterContext(redirect_stdout(StringIO()))
-        self.image.write_bytes(b'X' * 512 + b'R' * 512)
+        self.root_bytes = bytearray(b'R' * (3 * 512))
+        self.root_bytes[1024 + 58:1024 + 60] = b'\x01\0'
+        self.image.write_bytes(b'X' * 512 + self.root_bytes)
         (self.build / 'root.img').write_bytes(b'old')
 
         def partitions(image):
             self.assertEqual(self.shutdown.call_count, 2)
             self.reboot.poweroff.assert_called_once()
             self.assertEqual(image, self.image)
-            return [dict(start=0, end=0), dict(start=1, end=1)]
+            return [dict(start=0, end=0), dict(start=1, end=3)]
 
         self.parts = self.enterContext(patch.object(installer, 'partitions', side_effect=partitions))
+        self.extract = self.enterContext(patch.object(installer, 'extract', wraps=disk_test.extract))
+        self.ext2 = self.enterContext(patch.object(installer, 'check_ext2', wraps=disk_test.check_ext2))
+        self.fsck = self.enterContext(patch('disk_test.subprocess.run', return_value=None))
         self.stat = self.enterContext(patch.object(installer, 'inode', return_value=(42, 'regular', 0o600, 1000, 1000, '')))
         self.data = self.enterContext(patch.object(installer, 'contents', return_value=b'desktop-abc\nreboot-abc\n'))
+        self.offline = Mock()
+        for name in ('parts', 'extract', 'ext2', 'fsck', 'stat', 'data'):
+            self.offline.attach_mock(getattr(self, name), name)
 
     def advance(self, seconds):
         self.now += seconds
@@ -391,7 +400,7 @@ class InstalledDesktop(unittest.TestCase):
             guest.poweroff.assert_called_once()
         if editor:
             self.check_offline_copy()
-            self.data.assert_called_once_with(self.stat.call_args.args[0], path)
+            self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.first.type.assert_has_calls([call('desktop-abc'), call(path)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
@@ -403,36 +412,57 @@ class InstalledDesktop(unittest.TestCase):
                                           call.key('ctrl', 's'), *reads, call.capture('reboot-szpontedit')])
             self.assertEqual(self.reboot.type.call_args_list, [call(path), call('reboot-abc')])
         else:
-            self.parts.assert_not_called()
-            self.stat.assert_not_called()
-            self.data.assert_not_called()
+            self.assertEqual(self.offline.mock_calls, [])
             self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
             self.reboot.launch.assert_not_called()
             self.reboot.command.assert_has_calls([call(f'cat {path}'), call(f'wc -c {path}')])
 
-    def check_offline_copy(self):
+    def check_offline_copy(self, *, dirty=False, fsck_failed=False):
         self.assertEqual(self.launch.call_count, 2)
-        self.parts.assert_called_once_with(self.image)
-        self.stat.assert_called_once_with(ANY, '/home/szpont/desktop-check.txt')
-        self.assertFalse(self.stat.call_args.args[0].exists())
-        self.assertEqual(self.image.read_bytes(), b'X' * 512 + b'R' * 512)
+        self.extract.assert_called_once_with(self.image, dict(start=1, end=3), ANY)
+        root = self.extract.call_args.args[2]
+        path = '/home/szpont/desktop-check.txt'
+        expected = [call.parts(self.image), call.extract(self.image, ANY, root), call.ext2(root)]
+        if not dirty:
+            expected.append(call.fsck(('e2fsck', '-fn', root), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT))
+            if not fsck_failed:
+                expected.append(call.stat(root, path))
+                if self.data.called:
+                    expected.append(call.data(root, path))
+        self.assertEqual(self.offline.mock_calls, expected)
+        self.assertFalse(root.parent.exists())
+        self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes)
         self.assertEqual((self.build / 'root.img').read_bytes(), b'old')
 
     def test_editor_reopens_document(self):
         def read(root, path):
-            self.assertEqual(root.read_bytes(), b'R' * 512)
+            self.assertEqual(root.read_bytes(), self.root_bytes)
             return DEFAULT
 
         self.data.side_effect = read
         self.exercise(edited='desktop-abc\nreboot-abc\n')
+        self.data.assert_called_once()
         # Only Ctrl+O needs the post-dialog wait.
         self.assertEqual(self.sleep.call_args_list, [call(.8), call(.65), call(.8), call(.65), call(1.0)])
 
-    def offline_failure(self, reason):
+    def offline_failure(self, reason, **checks):
         with self.assertRaisesRegex(RuntimeError, rf'UEFI desktop offline: /home/szpont/desktop-check\.txt: {reason}'):
             self.exercise(edited='desktop-abc\nreboot-abc\n')
         self.assertNotIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
-        self.check_offline_copy()
+        self.check_offline_copy(**checks)
+
+    def test_offline_dirty_superblock(self):
+        self.root_bytes[1024 + 58] = 0
+        self.image.write_bytes(b'X' * 512 + self.root_bytes)
+        self.offline_failure('unclean volume', dirty=True)
+
+    def test_offline_fsck_error(self):
+        self.fsck.side_effect = subprocess.CalledProcessError(4, ['e2fsck', '-fn'])
+        self.offline_failure('Command .*e2fsck.*non-zero exit status 4', fsck_failed=True)
+
+    def test_offline_fsck_timeout(self):
+        self.fsck.side_effect = subprocess.TimeoutExpired('e2fsck', disk_test.EXT2_CHECK_TIMEOUT)
+        self.offline_failure(f'host tool timed out after {disk_test.EXT2_CHECK_TIMEOUT}s: e2fsck -fn', fsck_failed=True)
 
     def test_offline_missing(self):
         self.stat.side_effect = RuntimeError('missing inode')

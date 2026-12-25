@@ -200,8 +200,12 @@ Drugą sesję dokumentują `reboot-szpontedit.ppm` i `uefi-4cpu-reboot.log`.
 
 Po zamknięciu drugiej maszyny QEMU, przed końcowym `PASS`, tylko scenariusz
 z SzpontEdit ponownie odczytuje GPT dysku instalacji i kopiuje aktualną partycję
-root do tymczasowego obrazu sparse. Bez montowania Ext2 ani trzeciego rozruchu
-`debugfs` odczytuje `/home/szpont/desktop-check.txt`. Test wymaga zwykłego pliku
+root do tymczasowego obrazu sparse. Na tej kopii `check_ext2()` sprawdza stan
+superbloku, a następnie uruchamia `e2fsck -fn` z limitem 120 sekund. Nieczysty
+superblok, niezerowy kod wyjścia lub przekroczenie limitu przerywają test
+z komunikatem `UEFI desktop offline`. Dopiero po udanej kontroli `debugfs`
+odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
+Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
 `0600` o UID i GID 1000 oraz dokładnie dwóch znaczników w kolejności zapisu,
 każdego zakończonego pojedynczym bajtem LF. Błąd wskazuje ścieżkę i przyczynę.
 Test usuwa kopię partycji również po błędzie.
