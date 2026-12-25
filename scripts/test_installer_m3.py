@@ -169,7 +169,7 @@ class CopyInterruption(unittest.TestCase):
     start = 8 * 512
     end = start + installer.MIB + 512
 
-    def rescue(self, *, writes=(), truncate=False):
+    def rescue(self, *, writes=(), truncate=False, change_neighbor=False):
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()), patch.multiple(
                 installer, Guest=DEFAULT, UefiGuest=DEFAULT, prepared_gpt=DEFAULT, blank=DEFAULT,
                 adjacent_disk=DEFAULT) as mocks:
@@ -193,6 +193,8 @@ class CopyInterruption(unittest.TestCase):
             guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
 
             def shutdown(*args):
+                if change_neighbor:
+                    installer.flip_byte(neighbor, 0)
                 for offset in writes:
                     installer.flip_byte(image, offset)
                 if truncate:
@@ -200,6 +202,7 @@ class CopyInterruption(unittest.TestCase):
 
             uefi.__exit__.side_effect = shutdown
             installer.interruption_case(folder / 'boot.iso', folder, *make_firmware(folder), 'copy', installer.COPY_STOP)
+            mocks['UefiGuest'].assert_called_once()
             uefi.__exit__.assert_called_once()
 
     def test_unchanged_root(self):
@@ -211,10 +214,17 @@ class CopyInterruption(unittest.TestCase):
                 self.rescue(writes=[offset])
 
     def test_writes_outside_root(self):
-        self.rescue(writes=[512, self.start - 1, self.end])
+        for offset, area in ((512, 'before root'), (self.start - 1, 'before root'),
+                             (self.end, 'after root'), (self.end + 511, 'after root')):
+            with self.subTest(offset=offset), self.assertRaisesRegex(RuntimeError, f'copy: .*sdb.*{area}'):
+                self.rescue(writes=[offset])
+
+    def test_neighbor_write(self):
+        with self.assertRaisesRegex(RuntimeError, 'copy: .*sda.*whole disk'):
+            self.rescue(change_neighbor=True)
 
     def test_truncated_root(self):
-        with self.assertRaisesRegex(RuntimeError, f'unexpected EOF in root partition at image byte {self.end - 1}'):
+        with self.assertRaisesRegex(RuntimeError, f'copy: .*sdb.*image size .* -> {self.end - 1}'):
             self.rescue(truncate=True)
 
 
@@ -252,10 +262,16 @@ class CommitInterruption(unittest.TestCase):
             disk_test.run('debugfs', '-w', '-R', command, original, capture_output=True)
         start = root['start'] * 512
         data = original.read_bytes()
-        image.write_bytes(bytes(start) + data + b'trailer')
+        image.write_bytes(bytes(start) + data + bytes(512))
 
         def shutdown(*args):
-            if fault == 'marker':
+            if fault == 'esp':
+                installer.flip_byte(image, start - 1)
+            elif fault == 'backup-gpt':
+                installer.flip_byte(image, start + len(data))
+            elif fault == 'neighbor':
+                installer.flip_byte(neighbor, 0)
+            elif fault == 'marker':
                 updated = folder / 'updated.img'
                 updated.write_bytes(data)
                 disk_test.run('debugfs', '-w', '-R', f'write {fstab} {installer.MARKER}', updated, capture_output=True)
@@ -285,6 +301,15 @@ class CommitInterruption(unittest.TestCase):
 
     def test_fresh_root_after_shutdown(self):
         self.exercise()
+
+    def test_writes_outside_root(self):
+        for fault, area in (('esp', 'before root'), ('backup-gpt', 'after root')):
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, f'before-commit: .*sdb.*{area}'):
+                self.exercise(fault)
+
+    def test_neighbor_write(self):
+        with self.assertRaisesRegex(RuntimeError, 'before-commit: .*sda.*whole disk'):
+            self.exercise('neighbor')
 
     def test_dirty_root(self):
         with self.assertRaisesRegex(RuntimeError, 'before-commit: .*unclean volume'):

@@ -1863,7 +1863,7 @@ def interruption_case(iso, folder, code, template, name, stop):
 
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
-    with UefiGuest(iso.parent, image, variables, code, 4, phase, spare=neighbor) as guest:
+    with checked_rescue_guest(iso.parent, image, variables, code, phase, neighbor, phase, root) as guest:
         if stop == COPY_STOP:
             check_rescue(guest, f"[BOOT] Cannot mount /dev/sdb2 on /newroot for PARTUUID={guid} "
                                 "(Read-only file system); using rescue")
@@ -1878,7 +1878,6 @@ def interruption_case(iso, folder, code, template, name, stop):
         with rejected_root(image, root, phase) as snapshot:
             check_fstab(snapshot, guid)
             check_missing(snapshot, MARKER, FSTAB)
-    require(fingerprint(neighbor) == untouched, f"{phase}: UEFI boot changed adjacent disk")
     print(f"PASS {phase} without ISO", flush=True)
 
 
