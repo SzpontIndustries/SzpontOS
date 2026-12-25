@@ -384,6 +384,7 @@ typedef struct {
     const device_t *inventory;
     int count;
     install_profile_t profile;
+    install_config_t config;
     layout_options_t layout;
     bool replace_partitions;
     install_progress_t progress;
@@ -761,6 +762,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     if (r->detail) return INSTALL_ROOT;
     strcpy(prepared.root.home_path, r->home_path);
     prepared.root.account = account;
+    prepared.root.config = &run->config;
     return install_deploy(*manifest, r->root_path, &prepared.root, mode == INSTALL_UEFI,
                           target, deployment_progress, run) ? INSTALL_DEPLOYMENT : INSTALL_OK;
 }
@@ -782,6 +784,9 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     if (!request) return *r;
     if (request->profile != PROFILE_CLI && request->profile != PROFILE_DESKTOP) return *r;
     run.profile = request->profile;
+    run.config = request->config ? *request->config : install_config_defaults();
+    r->detail = install_config_error(&run.config);
+    if (r->detail) return *r;
     run.layout = request->layout;
     install_mode_t mode = request->mode;
     if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_UEFI) return *r;

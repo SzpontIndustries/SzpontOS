@@ -32,12 +32,14 @@
 #include <pwd.h>
 #include <grp.h>
 #include "../terminal_auth.h"
+#include "../session_settings.h"
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "boot_options.h"
 #include "root_device.h"
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
+static char session_lang[144], session_zone[144], session_layout[160];
 static bool installed_system;
 
 static bool is_boot_directory(const char *path) {
@@ -465,6 +467,7 @@ static pid_t start_session(session_t *sp) {
             "ENV=/etc/shrc",
             "COLORTERM=truecolor",
             term_env,
+            session_lang, session_layout, session_zone,
             NULL
         };
 
@@ -658,6 +661,7 @@ static init_state_t state_single_user(void) {
             "SHELL=/bin/sh",
             "TERM=xterm-256color",
             "COLORTERM=truecolor",
+            session_lang, session_layout, session_zone,
             NULL
         };
         execve(argv[0], argv, envp);
@@ -712,6 +716,7 @@ static init_state_t state_runcom(void) {
             "SHELL=/bin/sh",
             "TERM=xterm-256color",
             "COLORTERM=truecolor",
+            session_lang, session_layout, session_zone,
             NULL
         };
         execve(argv[0], argv, envp);
@@ -1111,6 +1116,10 @@ int main(int argc, char *argv[]) {
     }
 
     boot_system_root(argv);
+    load_session_settings();
+    snprintf(session_lang, sizeof(session_lang), "LANG=%s", getenv("LANG") ?: "C.UTF-8");
+    snprintf(session_layout, sizeof(session_layout), "XKB_DEFAULT_LAYOUT=%s", getenv("XKB_DEFAULT_LAYOUT") ?: "us");
+    snprintf(session_zone, sizeof(session_zone), "TZ=%s", getenv("TZ") ?: ":/etc/localtime");
 
     printf("\n" COLOR_CYAN "========================================================" COLOR_RESET "\n");
     printf("  " COLOR_GREEN "[INIT]" COLOR_RESET " " COLOR_WHITE "SzpontOS System Init Process (PID 1) Started" COLOR_RESET "\n");

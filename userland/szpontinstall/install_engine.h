@@ -23,6 +23,7 @@ typedef struct {
      * PREFLIGHT/UEFI. Ordinary installs require a disk without partitions. */
     bool replace_partitions;
     const install_account_t *account; /* required for deployment, borrowed during the run */
+    const install_config_t *config; /* NULL selects the system defaults */
     layout_options_t layout;
 } install_request_t;
 

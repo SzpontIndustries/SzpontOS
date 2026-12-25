@@ -79,6 +79,9 @@ static const entry_t *lookup(const install_manifest_t *m, unsigned end, const ch
 
 static const char *const runtime[] = {"dev", "proc", "sys", "tmp", "run", "rescue", "mnt", "var/run"};
 static const char *const volatile_prefix[] = {"var/lib/xkb/", "var/log/"};
+static const char *const settings[] = {"etc/hostname", "etc/environment", "etc/timezone", "etc/localtime",
+                                       "etc/X11/xorg.conf", "etc/X11/xorg-sw.conf"};
+enum { SETTING_COUNT = sizeof(settings) / sizeof(settings[0]) };
 
 static bool canonical_field(const char *field, size_t size) {
     bool terminated = false;
@@ -98,6 +101,7 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
         e->path[0] == '/' || strlen(e->path) + sizeof(TARGET "/") > 256 ||
         (i && strcmp(e[-1].path, e->path) >= 0)) return false;
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;
+    for (unsigned j = 0; j < SETTING_COUNT; ++j) if (!strcmp(e->path, settings[j])) return false;
     if (install_account_path(e->path) || !strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH) || !strcmp(e->path, MANIFEST)) return false;
     if ((e->kind == 'l') != !!e->link[0] || (e->kind != 'f' && (e->size || e->crc))) return false;
     for (unsigned j = 0; j < sizeof(runtime) / sizeof(*runtime); j++) {
@@ -145,6 +149,8 @@ static int check_entry(const entry_t *e, const char *path, bool installed) {
 }
 
 static int stream(const entry_t *e, const char *path, const char *output);
+static int read_setting(const char *path, char *data);
+static const char layout_pattern[] = "Option \"XkbLayout\" \"us\"";
 
 static int validate_library(const install_manifest_t *m, const char *library) {
     char path[256], seen[16][256];
@@ -211,12 +217,39 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
         const entry_t *e = lookup(m, m->count, runtime[i]);
         if (!e || e->kind != 'd') return fail("missing or invalid required manifest entry", runtime[i]);
     }
-    static const char *const directories[] = {"etc", "bin", "home"};
+    static const char *const directories[] = {"etc", "etc/X11", "bin", "home"};
     for (unsigned i = 0; i < sizeof(directories) / sizeof(*directories); i++) {
         const entry_t *e = lookup(m, m->count, directories[i]);
         if (!e || e->kind != 'd' || !valid_boot_permissions(e->uid, e->gid, e->mode) ||
             (strcmp(e->path, "bin") && e->mode != 0755))
             return fail("invalid manifest entry: expected root:root directory without group or other write access", directories[i]);
+    }
+    const entry_t *xkb = lookup(m, m->count, "usr/share/X11/xkb");
+    if (!xkb || xkb->kind != 'l' || strcmp(xkb->link, "../xkeyboard-config-2"))
+        return fail("invalid XKB resource link", "usr/share/X11/xkb");
+    static const char *const assets[] = {
+        "usr/share/zoneinfo/UTC", "usr/share/zoneinfo/Europe/Warsaw",
+        "usr/share/szpontinstall/xorg.conf", "usr/share/szpontinstall/xorg-sw.conf",
+        "usr/share/xkeyboard-config-2/rules/base", "usr/share/xkeyboard-config-2/symbols/pl",
+        "usr/share/xkeyboard-config-2/symbols/us", "usr/share/xkeyboard-config-2/symbols/pc",
+        "usr/share/xkeyboard-config-2/keycodes/evdev", "usr/share/xkeyboard-config-2/types/complete",
+        "usr/share/xkeyboard-config-2/compat/complete"
+    };
+    for (unsigned i = 0; i < sizeof(assets) / sizeof(*assets); ++i) {
+        const entry_t *e = lookup(m, m->count, assets[i]);
+        if (!e || e->kind != 'f' || !e->size || (i < 4 && e->size > INSTALL_EXT2_BLOCK))
+            return fail("missing or invalid regional asset", assets[i]);
+        if (i < 4) {
+            char path[256], data[INSTALL_EXT2_BLOCK + 1];
+            if (snprintf(path, sizeof(path), "%s/%s", source, e->path) >= 256 || read_setting(path, data) != (int)e->size)
+                return fail("cannot read regional asset", e->path);
+            if (i < 2) {
+                if (e->size < 44 || memcmp(data, "TZif", 4)) return fail("invalid TZif", path);
+            } else {
+                char *layout = strstr(data, layout_pattern);
+                if (!layout || strstr(layout + 1, layout_pattern)) return fail("invalid XKB template", path);
+            }
+        }
     }
     const entry_t *sudo = lookup(m, m->count, "usr/bin/sudo");
     if (!sudo || sudo->kind != 'f' || !sudo->size || sudo->uid || sudo->gid || sudo->mode != 04755)
@@ -230,7 +263,7 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
         {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };
     if (profile == PROFILE_DESKTOP) {
-        static const char *const programs[] = {"usr/bin/startx", "usr/bin/Xorg", "usr/bin/szpontlogin",
+        static const char *const programs[] = {"usr/bin/startx", "usr/bin/Xorg", "usr/bin/xkbcomp", "usr/bin/szpontlogin",
                                                "usr/bin/szpontdesktop"};
         static const char *const libraries[] = {"usr/lib/libX11.so.6", "usr/lib/libXfont2.so.2",
                                                 "usr/lib/libszpontui.so.1", "usr/lib/libstdc++.so.6"};
@@ -306,7 +339,7 @@ install_manifest_t *install_manifest_load(install_profile_t profile) {
 bool install_requirements(const install_manifest_t *m, bool commit, install_requirements_t *out) {
     if (!m || !out) return false;
     /* Four account files, eight home directories, fstab and optional marker. */
-    uint64_t generated = commit ? 14 : 13;
+    uint64_t generated = SETTING_COUNT + (commit ? 14 : 13);
     install_requirements_t need = {2 * generated, generated + m->count};
     for (unsigned i = 0; i < m->count; i++) {
         const entry_t *e = &m->entries[i];
@@ -451,6 +484,69 @@ static int write_generated(const entry_t *e, const char *path, const char *text)
     return 0;
 }
 
+/* All generated settings fit one Ext2 block, including the binary TZif. */
+static int read_setting(const char *path, char *data) {
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= INSTALL_EXT2_BLOCK &&
+              read_exact(fd, data, st.st_size);
+    if (close(fd) || !ok) return -1;
+    data[st.st_size] = 0;
+    return st.st_size;
+}
+
+static int deploy_settings(const install_config_t *c, bool verify) {
+    if (install_config_error(c)) return fail("invalid regional settings", TARGET);
+    char data[INSTALL_EXT2_BLOCK + 1], actual[INSTALL_EXT2_BLOCK + 1], path[256];
+    for (unsigned i = 0; i < SETTING_COUNT; ++i) {
+        int n;
+        if (i == 0 || i == 2) n = snprintf(data, sizeof(data), "%s\n", i ? c->timezone : c->hostname);
+        else if (i == 1) n = snprintf(data, sizeof(data), "LANG=%s\nTZ=%s\nXKB_DEFAULT_LAYOUT=%s\n",
+                                     c->language, c->timezone, c->keyboard);
+        else if (i == 3) {
+            snprintf(path, sizeof(path), LIVE_ROOT "/usr/share/zoneinfo/%s", c->timezone);
+            n = read_setting(path, data);
+            if (n < 44 || memcmp(data, "TZif", 4)) return fail("invalid zone data", path);
+        } else {
+            snprintf(path, sizeof(path), LIVE_ROOT "/usr/share/szpontinstall/%s", strrchr(settings[i], '/') + 1);
+            n = read_setting(path, data);
+            char *layout = n > 0 ? strstr(data, layout_pattern) : NULL;
+            if (!layout || strstr(layout + 1, layout_pattern)) return fail("invalid XKB template", path);
+            memcpy(layout + sizeof(layout_pattern) - sizeof("us\""), c->keyboard, 2);
+        }
+        snprintf(path, sizeof(path), TARGET "/%s", settings[i]);
+        if (n <= 0 || n > INSTALL_EXT2_BLOCK) return fail("invalid generated size", path);
+        entry_t e = {.kind = 'f', .mode = 0644, .size = n};
+        if (verify) {
+            if (check_entry(&e, path, true) || read_setting(path, actual) != n || memcmp(data, actual, n))
+                return fail("configuration verification failed", path);
+        } else if (write_generated(&e, path, data)) return -1;
+    }
+    return 0;
+}
+
+static int verify_installed_settings(void) {
+    install_config_t c = {0};
+    char data[INSTALL_EXT2_BLOCK + 1];
+    int n = read_setting(TARGET "/etc/hostname", data);
+    if (n < 2 || n > (int)sizeof(c.hostname)) return -1;
+    memcpy(c.hostname, data, n - 1);
+    if (read_setting(TARGET "/etc/environment", data) < 0) return -1;
+    char *fields[] = {c.language, c.timezone, c.keyboard};
+    size_t lengths[] = {sizeof(c.language), sizeof(c.timezone), sizeof(c.keyboard)};
+    char *line = data;
+    for (unsigned i = 0; i < 3; ++i) {
+        char *value = strchr(line, '=');
+        if (!value) return -1;
+        char *end = strchr(++value, '\n');
+        if (!end || (size_t)(end - value) >= lengths[i]) return -1;
+        memcpy(fields[i], value, end - value);
+        line = end + 1;
+    }
+    return deploy_settings(&c, true);
+}
+
 static int deploy_fstab(const fstab_t *table, const char *path, bool verify) {
     if (!verify) return write_generated(&table->entry, path, table->text);
     if (check_entry(&table->entry, path, true)) return -1;
@@ -544,6 +640,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
             !!(home.f_flags & MS_RDONLY) != readonly || memcmp(&home.f_fsid, root->home_uuid, sizeof(home.f_fsid)))
             return fail("unexpected home filesystem or mount mode", HOME_TARGET);
     }
+    if (deploy_settings(root->config, phase != COPY_SYSTEM)) return -1;
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
         if (!install_accounts_verify(TARGET, root->account)) return fail("account verification failed", TARGET);
         if (commit_pass(root, verify)) return -1;
@@ -614,6 +711,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
             int rc = separate ? mount_home(r->home_path, true) : 0;
             bool mounted = separate && !rc;
             if (!rc) rc = verify_files(m, progress, context);
+            if (!rc) rc = verify_installed_settings();
             if (!rc && !install_accounts_verify(TARGET, NULL)) rc = fail("account verification failed", TARGET);
             if (mounted && umount(HOME_TARGET)) {
                 io_failure("unmount failed", HOME_TARGET);
@@ -633,6 +731,7 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
                    bool commit, install_target_t *target, deploy_progress_t progress, void *context) {
     if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
     if (!root || !install_account_valid(root->account)) return fail("invalid installation account", TARGET);
+    if (install_config_error(root->config)) return fail("invalid installation configuration", TARGET);
     fstab_t table;
     if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
     int rc = -1;

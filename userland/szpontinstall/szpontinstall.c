@@ -530,6 +530,8 @@ static void usage(FILE *stream) {
                     "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --interactive [--profile cli|desktop]\n"
                     "Default profile: cli. Desktop requires the full ISO.\n"
+                    "Plan, preflight, deploy or install: --language C.UTF-8|en_US.UTF-8|pl_PL.UTF-8\n"
+                    "  --keyboard us|pl --timezone UTC|Europe/Warsaw --hostname NAME\n"
                     "--interactive prompts for a profile unless you specify --profile.\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
@@ -564,7 +566,26 @@ int main(int argc, char **argv) {
     layout_options_t layout = {0};
     bool list = false, interactive = false, profile_set = false, help = false;
     install_profile_t profile = PROFILE_CLI;
+    install_config_t config = install_config_defaults();
+    struct { const char *option; char *value; size_t capacity; bool seen; } fields[] = {
+        {"--language", config.language, sizeof(config.language), false},
+        {"--keyboard", config.keyboard, sizeof(config.keyboard), false},
+        {"--timezone", config.timezone, sizeof(config.timezone), false},
+        {"--hostname", config.hostname, sizeof(config.hostname), false}
+    };
+    bool configured = false;
     for (int i = 1; i < argc; i++) {
+        unsigned j = 0;
+        while (j < sizeof(fields) / sizeof(*fields) && strcmp(argv[i], fields[j].option)) ++j;
+        if (j < sizeof(fields) / sizeof(*fields)) {
+            if (fields[j].seen || ++i == argc || strlen(argv[i]) >= fields[j].capacity) {
+                fprintf(stderr, "szpontinstall: invalid or duplicate %s\n", fields[j].option);
+                return 2;
+            }
+            configured = fields[j].seen = true;
+            strcpy(fields[j].value, argv[i]);
+            continue;
+        }
         if (!strcmp(argv[i], "--root-mib")) {
             if (layout.root_mib || layout.use_all || ++i == argc || !install_parse_root(argv[i], &layout)) {
                 fprintf(stderr, "szpontinstall: specify --root-mib once with a positive MiB count or max\n");
@@ -627,6 +648,12 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
+    const char *error = install_config_error(&config);
+    if (error || (configured && (help || interactive || (mode != INSTALL_PLAN && mode != INSTALL_PREFLIGHT &&
+                                                         mode != INSTALL_DEPLOY && mode != INSTALL_UEFI)))) {
+        fprintf(stderr, "szpontinstall: %s\n", error ? error : "settings require a planning or installation mode");
+        return 2;
+    }
     if ((layout.root_mib || layout.use_all || layout.separate_home) &&
         (interactive || help || (mode != INSTALL_PLAN && mode != INSTALL_PREFLIGHT && mode < INSTALL_WRITE_GPT))) {
         fprintf(stderr, "szpontinstall: layout options require a planning or installation mode\n");
@@ -670,7 +697,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (mode) return run((install_request_t){.mode = mode, .disk = disk, .confirm_erase = confirm,
-                                             .inventory_warning = inventory_warning, .profile = profile, .layout = layout}, option);
+                                             .inventory_warning = inventory_warning, .profile = profile, .layout = layout,
+                                             .config = &config}, option);
     device_t *devices;
     int count = install_enumerate(&devices, inventory_warning);
     if (count < 0) {

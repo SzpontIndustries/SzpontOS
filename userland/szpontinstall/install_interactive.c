@@ -146,8 +146,28 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     install_profile_t profile = preset ? *preset : (selected == 2 ? PROFILE_DESKTOP : PROFILE_CLI);
     printf("\nProfile: %s\nPreflight for %s (no disk changes) ...\n",
            profile == PROFILE_DESKTOP ? "desktop" : "cli", path);
+    install_config_t config = install_config_defaults();
+    struct { const char *label; char *value; size_t capacity; } fields[] = {
+        {"Language (C.UTF-8, en_US.UTF-8, pl_PL.UTF-8)", config.language, sizeof(config.language)},
+        {"Keyboard (us, pl)", config.keyboard, sizeof(config.keyboard)},
+        {"Time zone (UTC, Europe/Warsaw)", config.timezone, sizeof(config.timezone)},
+        {"Computer name", config.hostname, sizeof(config.hostname)}
+    };
+    for (unsigned i = 0; i < sizeof(fields) / sizeof(*fields); ++i) {
+        char value[128];
+        printf("%s [%s]: ", fields[i].label, fields[i].value);
+        fflush(stdout);
+        if (line(value, sizeof(value)) != 1 || strlen(value) >= fields[i].capacity) {
+            puts("Invalid input. Installation cancelled.");
+            free(devices);
+            return 1;
+        }
+        if (*value) strcpy(fields[i].value, value);
+    }
+    const char *error = install_config_error(&config);
+    if (error) { puts(error); free(devices); return 1; }
     install_request_t preflight = {.mode = INSTALL_PREFLIGHT, .disk = path, .inventory_warning = warning,
-                                   .profile = profile};
+                                   .profile = profile, .config = &config};
     char input_size[32], home[8];
     fputs("Root size in MiB (Enter = 8192, max = all available): ", stdout);
     fflush(stdout);
@@ -176,6 +196,8 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     }
     preview_result_t preview = install_preview_result(&check);
     printf("Plan: %s\n%s\n", preview.layout, preview.ranges);
+    printf("Host: %s   Language: %s   XKB: %s   Time zone: %s\n", config.hostname, config.language,
+           config.keyboard, config.timezone);
     printf("Type the full path %s to confirm, or q to cancel: ", path);
     fflush(stdout);
     char confirmation[256];

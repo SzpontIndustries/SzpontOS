@@ -72,7 +72,8 @@ RUNTIME_DIRS = (b'dev', b'proc', b'sys', b'tmp', b'run', b'rescue', b'mnt', b'va
 VOLATILE_PREFIXES = (b'var/lib/xkb/', b'var/log/')
 RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS) + VOLATILE_PREFIXES
 GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit', b'etc/passwd', b'etc/shadow',
-                   b'etc/group', b'etc/sudoers')
+                   b'etc/group', b'etc/sudoers', b'etc/hostname', b'etc/environment',
+                   b'etc/timezone', b'etc/localtime', b'etc/X11/xorg.conf', b'etc/X11/xorg-sw.conf')
 MANIFEST = 'etc/szpontinstall.manifest'
 CLI_MANIFEST = 'cli.manifest'
 DEPLOYMENT_RECORD = struct.Struct('<IIHHHc256s104sx')
@@ -212,13 +213,43 @@ def assemble_manifest(records):
     return struct.pack('<8sII', b'SZDEP001', count, zlib.crc32(records)) + records
 
 
+def install_regional_assets(root):
+    from zoneinfo import TZPATH, ZoneInfo
+
+    for name in ('UTC', 'Europe/Warsaw'):
+        source = next((Path(base) / name for base in TZPATH if (Path(base) / name).is_file()), None)
+        if not source:
+            raise RuntimeError(f'Missing tzdata for {name}; install tzdata or set PYTHONTZPATH')
+        data = source.read_bytes()
+        ZoneInfo.from_file(io.BytesIO(data), key=name)
+        if len(data) > 4096:
+            raise RuntimeError(f'{name}: TZif exceeds reserved block')
+        dest = root / 'usr/share/zoneinfo' / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        dest.chmod(0o644)
+    for name in ('xorg.conf', 'xorg-sw.conf'):
+        data = (root / 'etc/X11' / name).read_bytes()
+        if len(data) >= 4096 or data.count(b'Option "XkbLayout" "us"') != 1:
+            raise RuntimeError(f'Invalid XKB template: {name}')
+        dest = root / 'usr/share/szpontinstall' / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+        dest.chmod(0o644)
+    for name in ('rules/base', 'symbols/us', 'symbols/pl', 'symbols/pc', 'keycodes/evdev', 'types/complete', 'compat/complete'):
+        if not (root / 'usr/share/X11/xkb' / name).is_file():
+            raise RuntimeError(f'Missing XKB resource: {name}')
+
+
 def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
     commands = 'init sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
     programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall', 'usr/bin/sudo'))
     for item in members:
-        if item.name in programs or item.name.startswith(('lib/', 'etc/', 'home/', 'usr/tbin/')):
+        if (item.name in programs or item.name in ('usr/share/X11', 'usr/share/X11/xkb') or
+                item.name.startswith(('lib/', 'etc/', 'home/', 'usr/tbin/', 'usr/share/zoneinfo',
+                                      'usr/share/xkeyboard-config-2', 'usr/share/szpontinstall'))):
             yield item
         elif item.isdir() and (not item.name.startswith('usr/') or item.name in ('usr/bin', 'usr/lib', 'usr/sbin', 'usr/tbin', 'usr/share')):
             yield item
@@ -395,6 +426,7 @@ if __name__ == "__main__":
     profile.add_argument('--tests', nargs='*', metavar='TEST')
     args = parser.parse_args()
     try:
+        install_regional_assets(Path(args.source))
         create_initramfs(args.source, args.output, kernel=args.kernel, efi=args.efi,
                           cli=args.cli is not None, test_names=args.cli or args.tests or ())
     except (OSError, RuntimeError, ValueError) as error:

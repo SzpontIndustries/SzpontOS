@@ -47,6 +47,7 @@ CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_
 .PHONY: cli-rootfs
 cli-rootfs:
 	@$(MAKE) -j$(JOBS) -C libc sysroot
+	@$(MAKE) -j$(JOBS) xkeyboard-config
 	@$(MAKE) -C userland sh init szpontinstall
 	@$(MAKE) -j$(JOBS) -C userland/bin $(CLI_TARGETS)
 	@awk '$$1 == "serial" && $$4 == "onifdesktop" { $$4 = "on" } $$1 != "console"' \

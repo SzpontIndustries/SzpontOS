@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "install_accounts.h"
+#include "install_config.h"
 
 typedef struct install_manifest install_manifest_t;
 typedef enum { PROFILE_CLI, PROFILE_DESKTOP } install_profile_t;
@@ -16,6 +17,7 @@ typedef struct {
     uint8_t ext2_uuid[16];
     char partuuid[37];
     const install_account_t *account;
+    const install_config_t *config;
     char home_path[40], home_partuuid[37];
     uint8_t home_uuid[16];
 } install_root_t;

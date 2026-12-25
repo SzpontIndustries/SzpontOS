@@ -12,8 +12,12 @@ using namespace Installer;
 extern "C" bool install_gui_filter(const void *native_event, unsigned long window, const char *path);
 
 class InstallerWindow final : public Window {
-    enum Page { Select, Checking, Account, Confirm, Installing, Finished, Unavailable };
-    Page page = Select;
+    enum Page { Welcome, Language, Keyboard, Zone, Host, Profile, Select, Checking, Account, Confirm, Installing, Finished, Unavailable };
+    Page page = Welcome;
+    install_config_t config = install_config_defaults();
+    install_account_t saved_account{};
+    std::shared_ptr<ListBox> choices[3];
+    std::shared_ptr<TextBox> hostname = std::make_shared<TextBox>();
     bool fullscreen;
     bool power_requested = false;
     install_view_t view{};
@@ -50,7 +54,9 @@ class InstallerWindow final : public Window {
         set_focused_widget(nullptr);
         disks->set_visible(page == Select);
         partitions->set_visible(page == Select);
-        profiles->set_visible(page == Select);
+        for (int i = 0; i < 3; ++i) choices[i]->set_visible(page == Language + i);
+        hostname->set_visible(page == Host);
+        profiles->set_visible(page == Profile);
         replace->set_visible(page == Select && children_count > 0);
         refresh->set_visible(page == Select);
         root_size->set_visible(page == Select);
@@ -58,16 +64,19 @@ class InstallerWindow final : public Window {
         for (auto &field : {full_name, username, password, repeat}) field->set_visible(page == Account);
         password->clear();
         repeat->clear();
-        review->set_text(page == Account ? "Review installation" : "Check disk");
-        review->set_visible(page == Select || page == Account);
-        review->set_enabled(view.selected != nullptr);
+        review->set_text(page == Account ? "Review installation" : page == Select ? "Check disk" : "Next");
+        review->set_visible(page <= Select || page == Account);
+        review->set_enabled(page != Select || view.selected != nullptr);
         confirmation->clear();
         confirmation->set_visible(page == Confirm);
         install->set_visible(page == Confirm);
         install->set_enabled(false);
         back->set_visible(page != Installing);
-        back->set_text(page == Confirm || page == Account ? "Back" : page == Finished || page == Unavailable ? "Close" : "Cancel");
+        back->set_text(page == Finished || page == Unavailable ? "Close" : page == Welcome || working() ? "Cancel" : "Back");
         power->set_visible(page == Finished && progress.success && fullscreen);
+        if (page >= Language && page <= Zone) set_focused_widget(choices[page - Language].get());
+        if (page == Host) set_focused_widget(hostname.get());
+        if (page == Profile) set_focused_widget(profiles.get());
         if (page == Select) set_focused_widget(disks.get());
         if (page == Account) set_focused_widget(full_name.get());
         if (page == Confirm) set_focused_widget(confirmation.get());
@@ -131,8 +140,6 @@ class InstallerWindow final : public Window {
         install_gui_finish(controller);
         controller = nullptr;
         if (stale) reload();
-        view.replace_partitions = false;
-        replace->set_checked(false);
         notice(message, help, diagnostic);
         show_page(Select);
         fprintf(stderr, "GUI select %s: %s\n", path.c_str(), status.c_str());
@@ -164,16 +171,20 @@ class InstallerWindow final : public Window {
             if (field->text().find('\0') != std::string::npos)
                 return notice("Remove invalid characters from the account fields.");
         }
-        install_account_t account{};
-        const char *error = install_account_prepare(&account, username->text().c_str(), full_name->text().c_str(),
-                                                    password->text().c_str(), repeat->text().c_str());
-        password->clear();
-        repeat->clear();
-        if (error) {
-            password->set_focus();
-            return notice(error);
+        if (!password->text().empty() || !repeat->text().empty() || !saved_account.hash[0] ||
+            username->text() != saved_account.name || full_name->text() != saved_account.full_name) {
+            saved_account = {};
+            const char *error = install_account_prepare(&saved_account, username->text().c_str(), full_name->text().c_str(),
+                                                        password->text().c_str(), repeat->text().c_str());
+            password->clear();
+            repeat->clear();
+            if (error) {
+                saved_account = {};
+                password->set_focus();
+                return notice(error);
+            }
         }
-        if (!install_gui_account(controller, &account)) return return_to_selection("Check the disk again.");
+        if (!install_gui_account(controller, &saved_account)) return return_to_selection("Check the disk again.");
         notice();
         show_page(Confirm);
         fprintf(stderr, "GUI confirm %s\n", path.c_str());
@@ -202,6 +213,7 @@ class InstallerWindow final : public Window {
     void start_check() {
         if (page != Select || !view.selected) return;
         view.layout = {};
+        view.config = &config;
         const auto &size = root_size->text();
         if (size.find('\0') != std::string::npos || (!size.empty() && !install_parse_root(size.c_str(), &view.layout)))
             return notice("Enter a positive root size in MiB or max.");
@@ -227,9 +239,35 @@ class InstallerWindow final : public Window {
         watch();
     }
 
+    void advance() {
+        if (page == Account) return prepare_account();
+        if (page == Select) return start_check();
+        if (page > Profile) return;
+        if (page >= Language && page <= Zone) {
+            int index = choices[page - Language]->selected();
+            if (index < 0) return notice("Select an option to continue.");
+            if (page == Language) strcpy(config.language, install_languages[index]);
+            if (page == Keyboard) strcpy(config.keyboard, install_keyboards[index]);
+            if (page == Zone) strcpy(config.timezone, install_timezones[index]);
+        }
+        if (page == Host) {
+            const auto &name = hostname->text();
+            if (name.size() >= sizeof(config.hostname) || name.find('\0') != std::string::npos)
+                return notice("Enter a computer name of at most 63 characters.");
+            strcpy(config.hostname, name.c_str());
+            if (auto error = install_config_error(&config)) return notice(error);
+        }
+        notice();
+        show_page(static_cast<Page>(page + 1));
+    }
+
     void go_back() {
         if (page == Confirm) return show_page(Account);
-        if (page == Account) return return_to_selection("Account setup cancelled. Run the check again.");
+        if (page == Account) return return_to_selection("Check the disk again after editing your choices.");
+        if (page > Welcome && page <= Select) {
+            notice();
+            return show_page(static_cast<Page>(page - 1));
+        }
         close();
     }
 
@@ -276,9 +314,7 @@ class InstallerWindow final : public Window {
         if (view.selected && strcmp(view.selected->table, "unrecognized"))
             label(p, {partition_area.x, y, partition_area.width, ui_px(22)}, view.selected->table,
                   t.caption_font(), t.text_secondary(), TextAlignment::Right);
-        label(p, {body.x, profiles->pos().y - ui_px(31), body.width / 2, ui_px(24)},
-              "Installation profile", heading, t.text_primary());
-        int top = profiles->bounds().bottom() + ui_px(8);
+        int top = body.bottom() - ui_px(62);
         if (!status.empty()) {
             label(p, {body.x, top, body.width, ui_px(20)}, status, t.default_font(), t.warning());
             label(p, {body.x, top + ui_px(20), body.width, ui_px(18)}, advice, t.caption_font(), t.text_secondary());
@@ -297,11 +333,12 @@ class InstallerWindow final : public Window {
 
     void paint_review(Painter &p) const {
         auto &t = current_theme();
-        title(p, "Review disk changes", username->text() + "    /    " + target_summary());
+        title(p, "Review installation", username->text() + "@" + config.hostname + "    /    " + target_summary());
         Rect map{body.x, body.y + ui_px(70), body.width, ui_px(compact() ? 116 : 147)};
         p.fill_rounded_rect(map, ui_px(12), t.control_bg());
         int left = map.x + ui_px(18), w = map.width - ui_px(36);
-        label(p, {left, map.y + ui_px(7), w, ui_px(24)}, "New GPT layout", t.default_font().with_weight(FontWeight::Bold), t.text_primary());
+        label(p, {left, map.y + ui_px(7), w, ui_px(24)}, std::string(config.language) + "   /   XKB: " +
+              config.keyboard + "   /   " + config.timezone, t.default_font().with_weight(FontWeight::Bold), t.text_primary());
         label(p, {left, map.y + ui_px(7), w, ui_px(24)}, "UEFI   /   Limine", t.caption_font(), t.text_secondary(), TextAlignment::Right);
         partition_map(p, {left, map.y + ui_px(compact() ? 24 : 37), w, ui_px(74)}, progress.plan);
         label(p, {left, map.bottom() - ui_px(compact() ? 20 : 30), w, ui_px(20)}, progress.preview.ranges,
@@ -416,7 +453,21 @@ public:
         if (fullscreen) set_override_redirect(true);
         else backend.set_window_size_hints(backend_handle(), {0, 0}, {1, 1}, {ui_px(720), ui_px(500)});
         set_position({(screen.width - width()) / 2, (screen.height - height()) / 2});
-        for (auto &w : std::vector<std::shared_ptr<Widget>>{disks, partitions, profiles, replace, refresh, root_size, separate_home,
+        const char *const *options[] = {install_languages, install_keyboards, install_timezones};
+        const char *descriptions[][3] = {{"System default", "English (United States)", "Polski"},
+                                         {"English (US)", "Polish (programmer)"},
+                                         {"Coordinated Universal Time", "Central European time with daylight saving"}};
+        for (int i = 0; i < 3; ++i) {
+            choices[i] = std::make_shared<ListBox>();
+            std::vector<ListEntry> rows;
+            for (int j = 0; options[i][j]; ++j) rows.push_back({options[i][j], descriptions[i][j], {}});
+            choices[i]->set_entries(std::move(rows));
+            choices[i]->set_selected(0);
+            add_child(choices[i]);
+        }
+        hostname->set_text(config.hostname);
+        hostname->on_return_pressed.connect([this](const std::string &) { advance(); });
+        for (auto &w : std::vector<std::shared_ptr<Widget>>{hostname, disks, partitions, profiles, replace, refresh, root_size, separate_home,
                                                            full_name, username, password, repeat,
                                                            confirmation, review, install, back, power}) add_child(w);
         root_size->set_placeholder("Root: 8192 MiB");
@@ -446,7 +497,7 @@ public:
         });
         confirmation->on_return_pressed.connect([this](const std::string &) { confirm(); });
         refresh->on_click.connect([this] { reload(); });
-        review->on_click.connect([this] { if (page == Account) prepare_account(); else start_check(); });
+        review->on_click.connect([this] { advance(); });
         install->on_click.connect([this] { confirm(); });
         back->on_click.connect([this] { go_back(); });
         power->on_click.connect([this] {
@@ -468,7 +519,7 @@ public:
             show_page(Unavailable);
         } else {
             reload(true);
-            show_page(Select);
+            show_page(Welcome);
         }
     }
 
@@ -513,12 +564,14 @@ public:
             ++row;
         }
         int tile_height = ui_px(compact() ? 60 : 76);
-        int tile_y = body.bottom() - tile_height - ui_px(66);
+        int tile_y = body.bottom() - ui_px(66);
         int list_h = tile_y - ui_px(38) - y;
         disks->set_bounds({body.x, y, half, list_h});
         partition_area = {body.x + half + gap, y, half, list_h};
         partitions->set_bounds(partition_area);
-        profiles->set_bounds({body.x, tile_y, body.width, tile_height});
+        profiles->set_bounds({body.x, y, body.width, tile_height});
+        hostname->set_bounds({body.x, y, body.width, ui_px(42)});
+        for (auto &list : choices) list->set_bounds({body.x, y, body.width, list_h});
         replace->set_bounds({body.right() - ui_px(230), tile_y - ui_px(34), ui_px(230), ui_px(30)});
         refresh->set_bounds({body.right() - ui_px(130), body.y + ui_px(2), ui_px(130), ui_px(34)});
         confirmation->set_bounds({body.x, body.bottom() - ui_px(46), body.width, ui_px(42)});
@@ -542,18 +595,34 @@ public:
             if (fullscreen) p.draw_rounded_rect(panel, ui_px(20), t.surface_border());
         }
         header(p);
-        if (page == Select) paint_selection(p);
+        if (page < Select) {
+            static const char *titles[] = {"Welcome to SzpontOS", "System language", "Keyboard layout", "Time zone",
+                                           "Computer name", "Installation profile"};
+            static const char *hints[] = {"Set up your system, choose a disk and create an administrator account.",
+                "Choose the default language for applications and the shell.", "Choose the keyboard layout for Xorg and sign-in.",
+                "The hardware clock stays in UTC.", "Use letters, digits and internal hyphens (up to 63 characters).",
+                "Choose the graphical desktop or a command-line system."};
+            title(p, titles[page], hints[page]);
+            if (page == Welcome) {
+                p.draw_bitmap({body.x, body.y + ui_px(100)}, app_icon("szpont", "szpont", ui_px(76)));
+                label(p, {body.x + ui_px(96), body.y + ui_px(110), body.width - ui_px(96), ui_px(48)},
+                      "You can review all settings before erasing the target disk.", t.default_font(), t.text_primary());
+            }
+            if (!status.empty()) label(p, {body.x, body.bottom() - ui_px(40), body.width, ui_px(32)}, status, t.default_font(), t.warning());
+        }
+        else if (page == Select) paint_selection(p);
         else if (page == Account) {
             title(p, "Create your administrator account", "Username: start with a lowercase letter, then a-z, 0-9, _ or - (32 max).");
             label(p, {body.x, body.bottom() - ui_px(36), body.width, ui_px(32)},
-                  status.empty() ? "Use your password to sign in and authorize commands with sudo." : status,
+                  !status.empty() ? status : saved_account.hash[0] ? "Leave both password fields blank to keep the password for this account." :
+                  "Use your password to sign in and authorize commands with sudo.",
                   t.default_font(), status.empty() ? t.text_secondary() : t.warning());
         }
         else if (page == Confirm) paint_review(p);
         else if (working()) paint_progress(p);
         else paint_result(p);
         Rect footer{body.x, back->pos().y, body.width, back->height()};
-        std::string hint = page == Select ? "UEFI   /   GPT   /   8706 MiB minimum" :
+        std::string hint = page < Select ? "Setup   /   " + std::to_string(page + 1) + " of 6" :
                            page == Confirm ? "Changes cannot be undone." :
                            page == Installing ? "Installing   /   Do not power off" :
                            page == Finished ? "Log: " INSTALL_GUI_LOG : "";
@@ -563,7 +632,7 @@ public:
     void on_key_down(KeyEvent &event) override {
         if (event.keysym() == XK_Escape) go_back();
         else if (page == Select && event.keysym() == XK_F5) reload();
-        else if (page == Select && (event.keysym() == XK_Return || event.keysym() == XK_KP_Enter)) start_check();
+        else if (page <= Select && (event.keysym() == XK_Return || event.keysym() == XK_KP_Enter)) advance();
         else Window::on_key_down(event);
     }
 };

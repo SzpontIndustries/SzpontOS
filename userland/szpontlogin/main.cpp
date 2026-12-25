@@ -5,6 +5,7 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include "../install_session.h"
+#include "../session_settings.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -603,6 +604,7 @@ protected:
 };
 
 int main(int argc, char **argv) {
+    load_session_settings();
     Application app(argc, argv, false);
     auto &backend = X11Backend::instance();
     if (!backend.display()) return 1;

@@ -19,6 +19,7 @@ struct install_gui_controller {
     install_profile_t profile;
     layout_options_t layout;
     install_account_t account;
+    install_config_t config;
     char path[40];
     pid_t child;
     size_t used;
@@ -93,7 +94,7 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     worker_t w = {.path = c->path, .fd = fd, .log.stream = log};
     install_gui_update_t u = {.final = true};
     install_request_t request = {.mode = confirmation ? INSTALL_UEFI : INSTALL_PREFLIGHT,
-        .layout = c->layout, .disk = c->path, .confirm_erase = confirmation, .profile = c->profile,
+        .layout = c->layout, .config = &c->config, .disk = c->path, .confirm_erase = confirmation, .profile = c->profile,
         .replace_partitions = c->replace_partitions, .account = confirmation ? &c->account : NULL};
     install_result_t r = install_run_checked(&request, progress, &w, c->inventory, c->count);
     u.stage = r.stage;
@@ -192,6 +193,7 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
     }
     c->client_fd = client_fd;
     c->layout = view->layout;
+    c->config = view->config ? *view->config : install_config_defaults();
     c->profile = profile;
     c->replace_partitions = view->replace_partitions;
     snprintf(c->path, sizeof(c->path), "/dev/%s", view->selected->name);

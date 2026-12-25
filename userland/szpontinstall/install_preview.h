@@ -14,6 +14,7 @@ typedef struct {
     bool desktop;
     bool replace_partitions;
     layout_options_t layout;
+    const install_config_t *config;
 } install_view_t;
 
 /* Pointer-free so a worker may send the result to a UI process. */

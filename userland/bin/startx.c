@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+#include "../session_settings.h"
 
 #define COLOR_RESET   "\033[0m"
 #define COLOR_BOLD    "\033[1m"
@@ -88,6 +89,7 @@ static void print_banner(void) {
 }
 
 int main(int argc, char *argv[]) {
+    load_session_settings();
     print_banner();
 
     const char *display = ":0";

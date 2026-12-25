@@ -187,8 +187,7 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
 
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
-        setenv("LANG", "C.UTF-8", 1);
-        setenv("LC_ALL", "C.UTF-8", 1);
+        setenv("LANG", "C.UTF-8", 0);
         char buf[32];
         snprintf(buf, sizeof(buf), "%d", rows_);
         setenv("LINES", buf, 1);
