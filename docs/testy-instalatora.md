@@ -743,10 +743,14 @@ Osiem sesji QEMU obejmuje po cztery etapy dla `pc` (1 CPU, 1024 B) i `q35` (4 CP
 
 - `save` — zapis i wyczerpanie bloków, następnie restart;
 - `verify` — kontrola trwałości po zmianie kolejności dysków i wyczerpanie inode na osobnym obrazie;
-- `retry` — ponowienie zapisu po pojedynczym błędzie I/O (`WRITEBACK_RETRY_PASS`) i kontrola danych przez `debugfs`;
+- `retry` — ponowienie zapisu po pojedynczym błędzie I/O (`WRITEBACK_RETRY_PASS`) i kontrola całego pliku przed odmontowaniem oraz po nim;
 - `fallback` — przejście na ulotny `/home` oraz zapis i odczyt `ram-profile` bez zmiany odrzuconego woluminu. Po wyzerowaniu pola stanu superbloku i zamknięciu pliku host przed startem QEMU zapisuje rozmiar i oblicza strumieniowo SHA-256 całego obrazu. Po zakończeniu sesji sprawdza znacznik, rozmiar i odcisk. Przy rozbieżności komunikat `FAIL` i log etapu zawierają oczekiwany i rzeczywisty rozmiar oraz oba odciski.
 
 Skrypt podaje konfigurację, etap i czas razem z kontrolami hosta. Przy błędzie wskazuje log obok ISO, np. `build/cli/q35-4cpu-retry.log`.
+
+Przed sesją `retry` host odczytuje przez `debugfs` całą treść `/szpont.txt` i numer jego jedynego bloku danych. `blkdebug` odrzuca pierwszy zapis tego bloku. Po nadpisaniu pierwszych pięciu bajtów przez `retry` gość wymaga `EIO` z `fsync`, sprawdza odczyt prefiksu i ponawia synchronizację przez `fdatasync` bez kolejnego zapisu. Po sukcesie `ext2writecheck retry`, przed `poweroff`, host wykonuje `pread` z obrazu RAW pod wcześniejszym adresem bloku. Bez dodatkowego `sync` ani odmontowania porównuje wszystkie bajty pliku z prefiksem `retry` i niezmienionym sufiksem oryginału. Krótki odczyt oznacza błąd.
+
+Ten odczyt potwierdza widoczność danych dla hosta po `fdatasync` i `close`. Nie sprawdza wtedy metadanych ani odporności na utratę zasilania: dane mogą nadal być w pamięci podręcznej hosta. Po kontrolowanym odmontowaniu `/home` host sprawdza przez `debugfs` dokładną treść i długość pliku, a przez `e2fsck -fn` spójność woluminu.
 
 W ramach `make check-kernel` skrypt `scripts/test_kernel.py` uruchamia `ext2writecheck fill` na `/mnt` w dwóch konfiguracjach QEMU: `pc` (bloki 1024 B) i `q35` (4096 B). Przed zapełnieniem woluminu test tworzy dokument `recovered.txt` w trybie `0640`, odkłada rezerwę i przygotowuje miejsce na wpis `.recovered.tmp`. Po sprawdzeniu przydziałów pośrednich przez `check_indirect()` na tym samym pełnym woluminie zwalnia jeden blok.
 

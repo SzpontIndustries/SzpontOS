@@ -3,6 +3,7 @@
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,6 +14,8 @@ import test_kernel as kernel
 
 class KernelProfiles(unittest.TestCase):
     clean_image = b"\x01" * (1024 * 1024 + 16)
+    original = b"SzpontOS\0\xff\n"
+    retried = b"retrytOS\0\xff\n"
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -22,7 +25,7 @@ class KernelProfiles(unittest.TestCase):
         self.argv = [str(self.iso)]
 
     @contextmanager
-    def ext2_sessions(self):
+    def ext2_sessions(self, final=retried):
         with patch.object(kernel, "run", autospec=True) as run, \
                 patch.object(kernel, "make_ext2_image") as create, \
                 patch.object(kernel, "verify_disk") as verify, \
@@ -30,7 +33,7 @@ class KernelProfiles(unittest.TestCase):
                 patch.object(kernel, "verify_scratch"), patch.object(kernel, "tool"), \
                 patch.object(kernel, "subprocess") as commands, redirect_stdout(io.StringIO()):
             create.side_effect = lambda image, size, block: image.write_bytes(self.clean_image)
-            commands.check_output.side_effect = [b"10", b"retry"] * 2
+            commands.check_output.side_effect = [self.original, b"10 \n", final] * 2
             yield run, create, verify, recovery
 
     def test_ext2_only(self):
@@ -46,9 +49,73 @@ class KernelProfiles(unittest.TestCase):
             self.assertEqual(run.call_args_list[offset:offset + 4], [
                 call(*disk, image.parent / "scratch.img", block),
                 call(*disk, image.parent / f"inodes-{block}.img", block, verify_only=True),
-                call(*disk, block_size=block, fault=image.parent / "blkdebug.conf"),
+                call(*disk, block_size=block, fault=kernel.RetryFault(
+                    image.parent / "blkdebug.conf", 10 * block, self.retried)),
                 call(*disk, block_size=block, fallback=True),
             ])
+
+    def test_retry_mapping(self):
+        image = self.iso.parent / "disk.img"
+        image.write_bytes(self.clean_image)
+        for mapping in (b"", b"0", b"10 11", b"10\n10", b"-1", b"1024"):
+            with self.subTest(mapping=mapping), patch.object(kernel, "tool"), \
+                    patch.object(kernel.subprocess, "check_output", side_effect=[self.original, mapping]):
+                with self.assertRaisesRegex(RuntimeError, "one data block"):
+                    kernel.prepare_retry(image, 1024)
+
+    def test_retry_before_poweroff(self):
+        image = self.iso.parent / "disk.img"
+        image.write_bytes(self.clean_image)
+        with patch.object(kernel, "tool"), patch.object(kernel.subprocess, "check_output",
+                                                       side_effect=[self.original, b"10\n"]):
+            fault = kernel.prepare_retry(image, 4096)
+        self.assertIn('sector = "80"', fault.config.read_text())
+        with image.open("r+b") as disk:
+            disk.seek(10 * 4096)
+            disk.write(self.retried)
+
+        ok = b"\n__STATUS_0\n"
+        replies = iter([b"Type 'help'\n# ", b"tmpfs on /tmp type tmpfs\nsys on /sys type sysfs\n"
+                        b"/dev/sda on /home type ext2 (rw)" + ok, b"/dev/sda 1M 0M /home" + ok, ok,
+                        b"WRITEBACK_RETRY_PASS" + ok, ok, b"VFS: Unmounted '/home'"])
+        events = []
+        pread = os.pread
+
+        def read_reply(fd, count):
+            reply = next(replies)
+            if b"WRITEBACK_RETRY_PASS" in reply:
+                events.append("success")
+            return reply
+
+        def read_disk(fd, count, offset):
+            events.append((count, offset))
+            return pread(fd, count, offset)
+
+        with patch.object(kernel.subprocess, "Popen") as popen, patch.object(kernel.select, "select", return_value=([1], [], [])), \
+                patch.object(os, "read", read_reply), patch.object(os, "pread", read_disk), redirect_stdout(io.StringIO()):
+            proc = popen.return_value
+            proc.stdin.write.side_effect = events.append
+            proc.communicate.return_value = (b"", None)
+            proc.returncode = 0
+            kernel.run(self.iso, "q35", 4, image, block_size=4096, fault=fault)
+        self.assertEqual(events[events.index("success") - 1:], [
+            b"ext2writecheck retry; echo __STATUS_$?\n", "success", (len(self.retried), 10 * 4096),
+            b"cd /home/szpont; echo __STATUS_$?\n", b"poweroff\n"])
+
+    def test_retry_raw_rejects_stale_corrupt_and_short_reads(self):
+        image = self.iso.parent / "disk.img"
+        fault = kernel.RetryFault(image.parent / "blkdebug.conf", 1024, self.retried)
+        for content in (self.original, self.retried[:-1] + b"X", self.retried[:-1]):
+            with self.subTest(content=content):
+                image.write_bytes(bytes(1024) + content)
+                with self.assertRaisesRegex(RuntimeError, "RAW"):
+                    fault.verify_raw(image)
+
+    def test_retry_after_unmount_checks_exact_content(self):
+        for final in (self.retried[:-1], self.retried + b"X", self.retried[:-1] + b"X"):
+            with self.subTest(final=final), self.ext2_sessions(final):
+                with self.assertRaisesRegex(RuntimeError, "pc-1cpu-retry .*debugfs: incorrect /szpont.txt"):
+                    kernel.main(self.argv + ["--ext2-only"])
 
     def test_fallback_detects_disk_changes(self):
         state = 1024 + 58

@@ -2,6 +2,7 @@
 """Exercise the standalone CLI ISO in QEMU with disposable disks."""
 import argparse
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -69,6 +70,40 @@ def check_gpu(boot, monitor, packed, indirect, screen, color=None):
             print(f"  VirtIO-GPU packed={packed}, indirect={indirect}, negotiated {sorted(accepted)}, scanout {width}x{height}")
 
 
+@dataclass(frozen=True)
+class RetryFault:
+    config: Path
+    offset: int
+    expected: bytes
+
+    def verify_raw(self, image):
+        with image.open("rb") as disk:
+            actual = os.pread(disk.fileno(), len(self.expected), self.offset)
+        require(len(actual) == len(self.expected),
+                f"short RAW read at {self.offset}: {len(actual)} of {len(self.expected)} bytes")
+        require(actual == self.expected,
+                f"RAW /szpont.txt after fdatasync at {self.offset}: expected {self.expected!r}, got {actual!r}")
+
+
+def retry_content(image):
+    return subprocess.check_output([tool("debugfs"), "-R", "cat /szpont.txt", image], timeout=30)
+
+
+def prepare_retry(image, block):
+    original = retry_content(image)
+    prefix = b"retry"
+    require(len(prefix) < len(original) <= block and not original.startswith(prefix),
+            "debugfs: expected a single-block /szpont.txt with a distinct prefix and a suffix")
+    mapping = subprocess.check_output([tool("debugfs"), "-R", "blocks /szpont.txt", image], timeout=30).strip()
+    require(mapping.isdigit() and 0 < int(mapping) < image.stat().st_size // block,
+            f"debugfs: expected one data block for /szpont.txt, got {mapping!r}")
+    offset = int(mapping) * block
+    config = image.parent / "blkdebug.conf"
+    config.write_text('[inject-error]\nevent = "none"\nerrno = "5"\nonce = "on"\n'
+                      f'iotype = "write"\nsector = "{offset // 512}"\n')
+    return RetryFault(config, offset, prefix + original[len(prefix):])
+
+
 def run(iso, machine, cpus, image=None, spare=None, block_size=None, verify_only=False, fallback=False, fault=None,
         packed=None, monitor=None, indirect="on", vectors=3):
     phase = 'fallback' if fallback else 'verify' if verify_only else 'save' if image else 'live'
@@ -86,7 +121,7 @@ def run(iso, machine, cpus, image=None, spare=None, block_size=None, verify_only
                      "-qmp", f"unix:{monitor},server=on,wait=off"])
     for index, path in enumerate((spare, image) if verify_only else (image, spare)):
         if fault and path == image:
-            drive = {"driver": "blkdebug", "config": str(fault), "node-name": "fault-disk",
+            drive = {"driver": "blkdebug", "config": str(fault.config), "node-name": "fault-disk",
                      "image": {"driver": "file", "filename": str(image), "locking": "on"}}
             args.extend(["-blockdev", json.dumps(drive), "-device", "ide-hd,drive=fault-disk,bus=ide.0,werror=report"])
         elif path:
@@ -180,6 +215,7 @@ def run(iso, machine, cpus, image=None, spare=None, block_size=None, verify_only
             require("volatile" not in command("mount -a"), "mount -a was not idempotent")
             if fault:
                 require("WRITEBACK_RETRY_PASS" in command("ext2writecheck retry"), "writeback retry")
+                fault.verify_raw(image)
             else:
                 require("HOMECHECK_PASS" in command(f"homecheck {phase}"), "home profile")
             if verify_only:
@@ -323,13 +359,9 @@ def run_ext2(iso, machine, cpus, size, block):
             verify_recovery(limited)
             verify_disk(image)
         with stage("retry"):
-            data_block = int(subprocess.check_output([tool("debugfs"), "-R", "blocks /szpont.txt", image]))
-            fault = folder / "blkdebug.conf"
-            fault.write_text('[inject-error]\nevent = "none"\nerrno = "5"\nonce = "on"\n'
-                             f'iotype = "write"\nsector = "{data_block * block // 512}"\n')
+            fault = prepare_retry(image, block)
             run(iso, machine, cpus, image, block_size=block, fault=fault)
-            require(subprocess.check_output([tool("debugfs"), "-R", "cat /szpont.txt", image]).startswith(b"retry"),
-                    "retried bytes missing from disk")
+            require(retry_content(image) == fault.expected, "debugfs: incorrect /szpont.txt after retry")
             verify_disk(image)
             verify_scratch(spare)
         with stage("fallback"):
