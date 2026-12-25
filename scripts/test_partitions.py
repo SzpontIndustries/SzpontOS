@@ -195,7 +195,7 @@ def set_scan_result(path, value):
 
 
 def inspection_cli(work, binary, marker, table):
-    from test_installer_uefi import FILE_RESULTS, INSPECTION_MESSAGES, UNCOMMITTED
+    from test_installer_uefi import FILE_RESULTS, INSPECTION_MESSAGES, UNCOMMITTED, verification_hints
 
     def check(state, *, bad_table=False, io=False, disk='/dev/sda'):
         for option in ('--inspect', '--verify'):
@@ -206,11 +206,14 @@ def inspection_cli(work, binary, marker, table):
             require(not os.path.lexists(work / 'mountdir'), result)
             require(result.returncode == int(io or (verify and state != 'committed')), result)
             lines = result.stdout.splitlines()
-            hint = ('Back up your data and check /etc, the commit marker and /etc/fstab.'
-                    if bad_table or state == 'invalid-etc' else f'szpontinstall --verify-all --disk {disk}')
-            hints = [line for line in lines if 'Next step:' in line]
-            require(hints == ([] if verify or io else [f'Next step: {hint}']) and
-                    'Next step:' not in result.stderr, result)
+            expected = []
+            if not verify and not io:
+                expected = (['Next step: Back up your data and check /etc, the commit marker and /etc/fstab.']
+                            if bad_table or state == 'invalid-etc' else verification_hints(disk))
+            hints = [line for line in lines if 'Next step:' in line or '--verify-all' in line]
+            require(hints == expected and 'Next step:' not in result.stderr and '--verify-all' not in result.stderr, result)
+            profiles = [line for line in lines if 'File comparison profile:' in line]
+            require(profiles == (['File comparison profile: cli'] if verify else []), result)
             if io:
                 require('cannot safely read Ext2 installation metadata' in result.stderr and
                         not any(line.startswith((f'{disk}:', 'Inconsistent metadata:')) for line in lines), result)
@@ -240,7 +243,8 @@ def inspection_cli(work, binary, marker, table):
                                 env=dict(os.environ, TEST_NO_MOUNT='1'), capture_output=True, timeout=5)
         require(result.returncode == int(diagnosis is None) and 'Next step:' not in result.stderr, result)
         expected = ['Next step: Identify the disk contents and back up your data.'] if diagnosis else []
-        require([line for line in result.stdout.splitlines() if 'Next step:' in line] == expected, result)
+        require([line for line in result.stdout.splitlines() if 'Next step:' in line] == expected and
+                '--verify-all' not in result.stdout + result.stderr, result)
         if diagnosis:
             require(f'/dev/sdb: {diagnosis}' in result.stdout.splitlines(), result)
     for partial in (False, True):
@@ -329,6 +333,12 @@ def inspection_cli(work, binary, marker, table):
     check('invalid-etc')
     marker.parent.chmod(0o755)
     marker.write_bytes(good_marker)
+
+    result = subprocess.run([binary, '--verify', '--disk', '/dev/sda', '--profile', 'desktop'],
+                            cwd=work, text=True, capture_output=True, timeout=5)
+    require(result.returncode == 1 and 'desktop profile unavailable' in result.stderr, result)
+    require([line for line in result.stdout.splitlines() if 'File comparison profile:' in line] ==
+            ['File comparison profile: desktop'], result)
 
 
 def fresh_install_disk(work):
@@ -693,13 +703,16 @@ def verify_all_cli(work, image, guid, offset):
     good = shell.read_bytes()
     config = 'boot/limine/limine.conf'
 
-    def check(esp, root, reason=None, *, area=None):
+    def check(esp, root, reason=None, *, area=None, profile=None):
         env = dict(os.environ, TEST_ESP_IMAGE='missing' if esp == 'error' else str(image),
                    TEST_ESP_RESULT=esp, TEST_ROOT_RESULT=root)
         before = sparse_digest(image), shell.read_bytes()
-        result = subprocess.run([work / 'deploy-regression', '--verify-all', '--disk', '/dev/sda'],
+        args = ['--profile', profile] if profile else []
+        result = subprocess.run([work / 'deploy-regression', '--verify-all', '--disk', '/dev/sda', *args],
                                 cwd=work, env=env, text=True, capture_output=True, timeout=10)
         require(result.returncode == int(esp != 'match' or root != 'match'), result)
+        require([line for line in result.stdout.splitlines() if 'File comparison profile:' in line] ==
+                [f'File comparison profile: {profile or "cli"}'], result)
         require(before == (sparse_digest(image), shell.read_bytes()) and not (work / 'mountdir').exists(), result)
         for part, status in [('ESP', esp), ('Ext2', root)]:
             label = {config: 'mismatch', 'cleanup': 'error', 'skip': 'not run',
@@ -720,6 +733,7 @@ def verify_all_cli(work, image, guid, offset):
     mounted = work / 'block/root/mounted'
     mounted.write_text('1\n')
     check('skip', 'skip', 'mounted partition')
+    check('skip', 'skip', 'mounted partition', profile='desktop')
     mounted.write_text('0\n')
     with image.open('r+b', buffering=0) as disk:
         byte = os.pread(disk.fileno(), 1, offset)

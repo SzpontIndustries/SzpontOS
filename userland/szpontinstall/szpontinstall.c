@@ -303,7 +303,8 @@ static void print_inspection_next_step(const char *disk, const install_result_t 
     case INSPECT_NO_COMMIT:
     case INSPECT_INVALID_COMMIT:
         if (r->fstab == FSTAB_VALID) {
-            printf("Next step: szpontinstall --verify-all --disk %s\n", disk);
+            printf("Next step: For a CLI installation: szpontinstall --verify-all --disk %s\n", disk);
+            printf("For a desktop installation, use the full ISO: szpontinstall --verify-all --disk %s --profile desktop\n", disk);
             break;
         }
         /* A bad commit marker can also hide a missing or invalid fstab. */
@@ -375,8 +376,10 @@ static void print_checks(const install_request_t *request, const install_result_
 }
 
 static int run(install_request_t request, const char *option) {
-    install_result_t r = install_run(&request, progress, &request);
     install_mode_t mode = request.mode;
+    if (mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ALL)
+        printf("File comparison profile: %s\n", request.profile == PROFILE_DESKTOP ? "desktop" : "cli");
+    install_result_t r = install_run(&request, progress, &request);
     const char *disk = request.disk;
     layout_t p = r.plan;
     bool preflight = mode == INSTALL_PREFLIGHT;

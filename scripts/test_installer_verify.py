@@ -20,7 +20,8 @@ ERROR = "szpontinstall: /install/bin/init: content verification failed"
 FAILED = "File verification against the current ISO failed. This alone does not prove disk damage."
 UNCHECKED = "Files not checked against the current ISO."
 REQUIRES_FSTAB = "File comparison requires a matching root entry in /etc/fstab."
-SOURCE = "Checking the current ISO manifest and live files..."
+PROFILE = "File comparison profile: cli"
+SOURCE = PROFILE + "\nChecking the current ISO manifest and live files..."
 START = "Verifying 123456 bytes on /dev/sda2..."
 DONE = "Verified: 123/123 entries"
 
@@ -105,7 +106,8 @@ class EspVerificationTest(unittest.TestCase):
 class AllVerificationTest(unittest.TestCase):
     esp_error = "szpontinstall: ESP: file content mismatch: boot/limine/limine.conf"
     cleanup = ["rootfs on / type ramfs", "bin etc usr"]
-    hint = "Next step: szpontinstall --verify-all --disk /dev/sda"
+    hint = ("Next step: For a CLI installation: szpontinstall --verify-all --disk /dev/sda\n"
+            "For a desktop installation, use the full ISO: szpontinstall --verify-all --disk /dev/sda --profile desktop")
     inspection = [f"{COMMITTED}\n{hint}", *cleanup]
     backup = "Recovery: Back up your data. Use the original installation ISO to check the "
     recovery = {
@@ -197,7 +199,7 @@ class AllVerificationTest(unittest.TestCase):
 
     def test_requires_both_results_and_causes(self):
         output = self.response(True, True)
-        for line in ("/dev/sda: ESP: mismatch", "/dev/sda: Ext2: mismatch", self.esp_error, ERROR):
+        for line in (PROFILE, "/dev/sda: ESP: mismatch", "/dev/sda: Ext2: mismatch", self.esp_error, ERROR):
             for replacement in ("", line + "\n" + line, line + " unexpected"):
                 with self.subTest(line=line, replacement=replacement), self.assertRaises(RuntimeError):
                     check_all_output(output.replace(line, replacement), True, True)
@@ -212,6 +214,8 @@ class AllVerificationTest(unittest.TestCase):
         image = Path(self.enterContext(tempfile.TemporaryDirectory())) / "disk"
         image.write_bytes(b"base")
         for hint in ("", self.hint + "\n" + self.hint, self.hint.replace("sda", "sdb"),
+                     self.hint.splitlines()[0], self.hint.replace("full ISO", "ISO"),
+                     self.hint.replace("--profile desktop", "--profile cli"),
                      self.hint.replace("--verify-all", "--verify"), self.hint + " ; ls"):
             with self.subTest(hint=hint):
                 guest.command.reset_mock()

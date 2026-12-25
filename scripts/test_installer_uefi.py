@@ -723,6 +723,12 @@ def check_diagnosis(output, message, *, additional=None):
     require(diagnoses == expected, f"expected {expected}\n{output}")
 
 
+def verification_hints(disk):
+    command = f"szpontinstall --verify-all --disk {disk}"
+    return [f"Next step: For a CLI installation: {command}",
+            f"For a desktop installation, use the full ISO: {command} --profile desktop"]
+
+
 def check_verification(guest, *, status, diagnosis, comparison, additional=None):
     output = guest.command(VERIFY, status=status, timeout=300)
     check_root_output(output, diagnosis, comparison, additional)
@@ -736,6 +742,7 @@ def check_root_output(output, diagnosis, comparison, additional=None):
         "etc-mode": ["szpontinstall: /install/etc: mode or owner verification failed"],
     }
     lines = output.splitlines()
+    require([line for line in lines if "File comparison profile:" in line] == ["File comparison profile: cli"], output)
     bad_fstab = INSPECTION_MESSAGES["invalid-fstab"] in (diagnosis, additional)
     explanation = "File comparison requires a matching root entry in /etc/fstab."
     require(lines.count(explanation) == int(bad_fstab), output)
@@ -895,9 +902,8 @@ def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=
         if not root_changed:
             output = guest.command(INSPECT)
             check_diagnosis(output, INSPECTION_MESSAGES["committed"])
-            hints = [line for line in output.splitlines() if "Next step:" in line]
-            expected = f"Next step: {VERIFY_ALL.removeprefix('/usr/bin/')}"
-            require(hints == [expected], f"expected exactly one {expected}\n{output}")
+            hints = [line for line in output.splitlines() if "Next step:" in line or "--verify-all" in line]
+            require(hints == verification_hints("/dev/sda"), f"expected exactly one Next step: and desktop command\n{output}")
             check_read_only(INSPECT)
 
         # Run the validated command by absolute path, never arbitrary guest output.

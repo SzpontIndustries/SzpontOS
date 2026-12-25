@@ -205,7 +205,14 @@ szpontinstall --inspect --disk /dev/sdX
 
 `--inspect` przyjmuje cały dysk, także tylko do odczytu. Nie przyjmuje `--confirm-erase`, nie potrzebuje manifestu ani plików EFI z ISO. Tylko dla zgodnej geometrii GPT i jednoznacznego PARTUUID root montuje Ext2 w prywatnym `/install` z `MS_RDONLY`. Nie zapisuje danych ani nie publikuje partycji.
 
-Po udanej inspekcji jedna linia `Next step:` podpowiada dalszą czynność. Przy zgodnym wpisie root w `fstab` wykonaj wskazane polecenie `szpontinstall --verify-all --disk /dev/sdX` z tego samego ISO. Instalator podstawia ścieżkę wybranego dysku. Przy odmowie lub błędzie sprzątania nie podaje wskazówki.
+Po udanej inspekcji jedna linia `Next step:` podpowiada dalszą czynność. Przy zgodnym wpisie root w `fstab` pokazuje polecenie dla CLI, a kolejna linia podaje wariant dla desktopu. Wybierz **tylko polecenie dla profilu użytego przy instalacji** i uruchom je z tego samego ISO:
+
+- CLI (również z pełnego ISO): `szpontinstall --verify-all --disk /dev/sdX`.
+- Desktop (wymaga pełnego ISO): `szpontinstall --verify-all --disk /dev/sdX --profile desktop`.
+
+Instalator podstawia ścieżkę wybranego dysku. Inspekcja nie rozpoznaje profilu na podstawie manifestów na nośniku. Przy odmowie lub błędzie sprzątania nie podaje wskazówki.
+
+`--verify` i `--verify-all` wypisują wybrany profil porównania: `File comparison profile: cli` (domyślny) albo `File comparison profile: desktop` (po dodaniu `--profile desktop`). Zgodność plików CLI nie potwierdza zgodności plików desktopu.
 
 Sama inspekcja nie sprawdza ESP. Nawet gdy zwróci `0` i potwierdzi zgodność metadanych, uszkodzenie samego `boot/limine/limine.conf` spowoduje, że `--verify-all` zwróci `1`, wskaże ten plik i wypisze `ESP: mismatch` oraz `Ext2: match`.
 
