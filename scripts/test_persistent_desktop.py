@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Check Desktop persistence across installation, disk boot, live return and reboot."""
+"""Check Desktop persistence across live reentry, reboot and private NVRAM recovery."""
 import re
 import shutil
 import uuid
 
 from disk_test import require
-from image_integrity import fingerprint
+from persistent_recovery import live_revisit
 from persistent_test_artifacts import parse_args, qualification_artifacts
-from run_installer_qemu import qemu_command
+import run_installer_qemu as launcher
 from test_installer_uefi import (DesktopFile, DesktopMetadata, InstalledDesktop, LOGIN_READY,
                                  check_document_metadata, check_preflight_disks, check_running_root, check_stages,
-                                 partitions, wait_for_document)
+                                 check_desktop_marker, installed_session, partitions, wait_for_document)
+
+
+def qemu_binary():
+    qemu = shutil.which('qemu-system-x86_64')
+    if not qemu:
+        raise SystemExit('qemu-system-x86_64 not found')
+    return qemu
 
 
 class LauncherGuest(InstalledDesktop):
@@ -23,10 +30,7 @@ class LauncherGuest(InstalledDesktop):
         self.log = directory / f'{phase}.log'
         self.output = bytearray()
         self.qmp_path = directory / f'{phase}.sock'
-        qemu = shutil.which('qemu-system-x86_64')
-        if not qemu:
-            raise SystemExit('qemu-system-x86_64 not found')
-        args = qemu_command(qemu, directory, iso, desktop=True, display='none')
+        args = launcher.qemu_command(qemu_binary(), directory, iso, desktop=True, display='none')
         args.extend(['-qmp', f'unix:{self.qmp_path},server=on,wait=off'])
         self.start(args, {'command': args})
 
@@ -54,11 +58,9 @@ def install(directory, iso):
         guest.poweroff()
 
 
-def revisit_live(directory, iso):
-    image = directory / 'system.raw'
-    try:
-        disks = [('/dev/sda', image, image.stat().st_size, fingerprint(image))]
-        with LauncherGuest(directory, 'live-return', iso) as guest:
+def revisit_live(directory, iso, *, recover=False):
+    with live_revisit(qemu_binary(), directory, desktop=True, recover=recover) as (phase, disks):
+        with LauncherGuest(directory, phase, iso) as guest:
             guest.fatal_serial = re.compile(
                 r'GUI (?:confirm|Preflight passed|Worker lost|Failed at|Request failed|Preparing private mountpoint|'
                 r'Reserving target disk|GPT:|FAT32:|Ext2:|ESP:|Publishing partitions|Writing installation commit|'
@@ -68,15 +70,11 @@ def revisit_live(directory, iso):
             expected = 'GUI select /dev/sda: /dev/sda: Existing partitions detected. Disk unchanged.\n'
             require(re.findall(r'GUI select .*\n', preview) == [expected], f'unexpected refusal: {preview}')
             check_stages(preview, ('GUI checking /dev/sda profile=desktop\n', expected))
-            guest.capture('live-return')
+            guest.capture(phase)
             check_preflight_disks('after refusal', disks)
             guest.key('esc')
             guest.until(r'Returned to sign-in', 40)
             guest.poweroff()
-        check_preflight_disks('after shutdown', disks)
-    except Exception as exc:
-        raise RuntimeError(f"UEFI desktop live-return: {exc}; see {directory / 'live-return.log'}") from exc
-    print('PASS live-return: existing partitions, system.raw unchanged', flush=True)
 
 
 def run(directory, iso):
@@ -85,20 +83,24 @@ def run(directory, iso):
     token = uuid.uuid4().hex[:12]
     path = '/home/szpont/Documents/persistent.txt'
     document = DesktopFile(path, token + '\n', DesktopMetadata(1000, 1000, 0o600))
-    for phase in ('first', 'reboot'):
-        with LauncherGuest(directory, phase) as guest:
+    for phase in ('first', 'reboot', 'recovery-boot'):
+        with installed_session(LauncherGuest(directory, phase), 'desktop', phase) as guest:
             check_running_root(guest, guid, '/dev/sda2')
             guest.login()
             guest.capture(phase + '-desktop')
             if phase == 'first':
                 guest.save_document(path, token)
-            wait_for_document(guest, document)
+                wait_for_document(guest, document)
+            else:
+                check_desktop_marker(guest, document)
             check_document_metadata(guest, document)
             guest.logout()
             guest.poweroff()
         print(f'PASS {phase}: {guid} {path}', flush=True)
         if phase == 'first':
             revisit_live(directory, iso)
+        elif phase == 'reboot':
+            revisit_live(directory, iso, recover=True)
 
 
 if __name__ == '__main__':

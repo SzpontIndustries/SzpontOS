@@ -19,6 +19,7 @@ from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
 import disk_test
 from persistent_test_artifacts import SAVED_VARS, qualification_artifacts
+import run_installer_qemu as launcher
 from run_installer_qemu import locked_directory
 import test_installer_uefi as installer
 import test_partitions
@@ -58,11 +59,9 @@ class PersistentArtifacts(unittest.TestCase):
         for name in self.images + self.evidence:
             (directory / name).write_text(name)
 
-    def check_released(self, directory, *, retained=True, desktop=False):
+    def check_released(self, directory, *, retained=True):
         with locked_directory(directory, create=False):
             expected = self.evidence + (self.images if retained else ())
-            if desktop and not retained:
-                expected += (SAVED_VARS,)
             self.assertCountEqual(os.listdir(directory), expected)
             for name in expected:
                 self.assertEqual((directory / name).read_text(), name)
@@ -82,23 +81,23 @@ class PersistentArtifacts(unittest.TestCase):
                     with self.assertRaisesRegex(SystemExit, 'already in use'):
                         with locked_directory(directory, create=False):
                             self.fail('qualification directory was not locked')
-                self.check_released(directory, retained=keep, desktop=desktop)
+                self.check_released(directory, retained=keep)
 
     def test_failure_and_interruption(self):
-        for error in (RuntimeError, KeyboardInterrupt, SystemExit):
-            with self.subTest(error=error), redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+        for error, desktop in product((RuntimeError, KeyboardInterrupt, SystemExit), (False, True)):
+            with self.subTest(error=error, desktop=desktop), redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
                 with self.assertRaisesRegex(error, 'guest stopped'):
-                    with qualification_artifacts(self.iso) as directory:
+                    with qualification_artifacts(self.iso, desktop=desktop) as directory:
                         self.populate(directory)
                         raise error('guest stopped')
                 self.assertIn(str(directory), err.getvalue())
                 self.check_released(directory)
 
     def test_linked_image_prevents_removal_of_any_image(self):
-        for link, name in product((os.symlink, os.link), self.images):
-            with self.subTest(link=link, name=name), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+        for link, name, desktop in product((os.symlink, os.link), self.images, (False, True)):
+            with self.subTest(link=link, name=name, desktop=desktop), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 with self.assertRaisesRegex(RuntimeError, name):
-                    with qualification_artifacts(self.iso) as directory:
+                    with qualification_artifacts(self.iso, desktop=desktop) as directory:
                         self.populate(directory)
                         image = directory / name
                         image.unlink()
@@ -1995,47 +1994,134 @@ class PersistentDesktop(unittest.TestCase):
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.iso = self.build / 'desktop.iso'
+        self.iso.write_bytes(b'iso')
+        self.variables = self.build / 'OVMF_VARS.fd'
+        self.variables.write_bytes(b'updated')
+        code, template = self.build / 'code.fd', self.build / 'template.fd'
+        code.write_bytes(b'code')
+        template.write_bytes(b'initial')
+        self.enterContext(patch.object(desktop, 'qemu_binary', return_value='qemu'))
+        self.enterContext(patch.object(launcher, 'firmware', return_value=(code, template)))
+        self.enterContext(patch.multiple(launcher, DISK_SIZE=4, SECTOR_SIZE=1))
         self.image = self.build / 'system.raw'
         self.image.write_bytes(b'disk')
-        self.live, self.first, self.again, self.reboot = guests = [MagicMock() for _ in range(4)]
-        for guest in guests:
+        phases = ('live', 'first', 'live-return', 'reboot', 'recovery-live', 'recovery-boot')
+        self.guests = {phase: MagicMock() for phase in phases}
+        self.live, self.first, self.again, self.reboot, self.recovery, self.recovered = self.guests.values()
+        for phase, guest in self.guests.items():
             guest.__enter__.return_value = guest
-        self.launch = self.enterContext(patch.object(desktop, 'LauncherGuest', side_effect=guests))
+            guest.log = self.build / f'{phase}.log'
+        self.launch = self.enterContext(patch.object(desktop, 'LauncherGuest', side_effect=self.launch_guest))
         self.live.until.side_effect = ['GUI ready /dev/sda\n',
             self.checking + 'GUI Preflight passed: Disk unchanged.\nGUI confirm /dev/sda\n',
             'GUI Ext2: copying system\nGUI Ext2: verifying system\nGUI Installation verified Disk installed. Cleanup: OK.',
             'Returned to sign-in']
-        self.first.__exit__.side_effect = lambda *args: self.image.write_bytes(b'synced')
-        self.again.log = self.build / 'live-return.log'
-        self.again.until.side_effect = self.serial
+        self.first.poweroff.side_effect = lambda: self.image.write_bytes(b'synced')
+        for guest in (self.again, self.recovery):
+            guest.until.side_effect = lambda pattern, timeout, g=guest: self.serial(g, pattern, timeout)
         self.preview = self.checking + self.refusal
         self.gpt = self.enterContext(patch.object(desktop, 'partitions', return_value=[{}, {'partuuid': 'guid'}]))
         self.root = self.enterContext(patch.object(desktop, 'check_running_root'))
         self.content = self.enterContext(patch.object(desktop, 'wait_for_document'))
-        self.metadata = self.enterContext(patch.object(desktop, 'check_document_metadata'))
+        for guest in (self.first, self.reboot, self.recovered):
+            guest.command.side_effect = self.document_command
 
-    def serial(self, pattern, timeout):
+    def launch_guest(self, directory, phase, iso=None):
+        if phase == 'recovery-live':
+            self.reboot.__exit__.assert_called_once()
+            self.assertFalse(self.variables.exists())
+            self.assertEqual((directory / SAVED_VARS).read_bytes(), b'updated')
+        if phase == 'recovery-boot':
+            self.recovery.__exit__.assert_called_once()
+        launcher.qemu_command('qemu', directory, iso, desktop=True, display='none')
+        self.assertEqual(self.variables.read_bytes(), b'initial' if phase.startswith('recovery-') else b'updated')
+        return self.guests[phase]
+
+    def document_command(self, cmd):
+        path, token = self.first.save_document.call_args.args
+        size = len(token) + 1
+        return {f'wc -c {path}': f'{size} {path}\n', f'cat {path}': f'{cmd}\n{token}\n__PART_STATUS_0\n',
+                f'/bin/ls --numeric-stat {path}': f'1000 1000 100600 {size} {path}\n'}[cmd]
+
+    def serial(self, guest, pattern, timeout):
         self.assertTrue(0 < timeout <= 300)
         replies = {1: 'GUI ready /dev/sda\n', 2: self.preview, 3: 'Returned to sign-in'}
-        self.again.output = replies[self.again.key.call_count].encode()
+        guest.output = replies[guest.key.call_count].encode()
         # Exercise the real fatal markers and expire immediately on incomplete output.
-        return disk_test.Guest.until(self.again, pattern, 0, offset=0)
+        return disk_test.Guest.until(guest, pattern, 0, offset=0)
 
-    def test_four_boots_preserve_document(self):
-        desktop.run(self.build, self.iso)
+    def test_six_boots_preserve_document(self):
+        with patch.object(launcher, 'qemu_command', wraps=launcher.qemu_command) as command:
+            desktop.run(self.build, self.iso)
+        self.assertEqual(command.call_args_list[4:], [call('qemu', self.build, None, desktop=True),
+            call('qemu', self.build, self.iso, desktop=True, display='none'),
+            call('qemu', self.build, None, desktop=True, display='none')])
         self.assertEqual(self.launch.call_args_list, [call(self.build, 'live', self.iso), call(self.build, 'first'),
-                                                     call(self.build, 'live-return', self.iso), call(self.build, 'reboot')])
-        self.assertEqual(self.again.key.call_args_list, [call('f8'), call('ret'), call('esc')])
-        self.again.capture.assert_called_once_with('live-return')
-        self.again.poweroff.assert_called_once_with()
+            call(self.build, 'live-return', self.iso), call(self.build, 'reboot'),
+            call(self.build, 'recovery-live', self.iso), call(self.build, 'recovery-boot')])
+        for phase in ('live-return', 'recovery-live'):
+            guest = self.guests[phase]
+            self.assertEqual(guest.key.call_args_list, [call('f8'), call('ret'), call('esc')])
+            guest.capture.assert_called_once_with(phase)
+            guest.poweroff.assert_called_once_with()
         self.gpt.assert_called_once_with(self.image)
-        boots = (self.first, self.reboot)
+        boots = (self.first, self.reboot, self.recovered)
         self.assertEqual(self.root.call_args_list, [call(g, 'guid', '/dev/sda2') for g in boots])
         path, token = self.first.save_document.call_args.args
-        self.reboot.save_document.assert_not_called()
         document = installer.DesktopFile(path, token + '\n', installer.DesktopMetadata(1000, 1000, 0o600))
-        for check in (self.content, self.metadata):
-            self.assertEqual(check.call_args_list, [call(g, document) for g in boots])
+        self.content.assert_called_once_with(self.first, document)
+        for phase in ('reboot', 'recovery-boot'):
+            guest = self.guests[phase]
+            guest.login.assert_called_once_with()
+            guest.capture.assert_called_once_with(phase + '-desktop')
+            guest.save_document.assert_not_called()
+            guest.command.assert_any_call(f'cat {path}')
+            guest.command.assert_any_call(f'/bin/ls --numeric-stat {path}')
+            guest.poweroff.assert_called_once_with()
+
+    def test_wrong_installed_refusal(self):
+        with patch.object(launcher, 'qemu_command', side_effect=SystemExit('Missing disk')):
+            with self.assertRaisesRegex(RuntimeError, 'unexpected installed refusal'):
+                desktop.revisit_live(self.build, self.iso, recover=True)
+        self.launch.assert_not_called()
+
+    def test_recovery_refusal_write(self):
+        self.recovery.capture.side_effect = lambda name: self.image.write_bytes(b'synceX')
+        with self.assertRaisesRegex(RuntimeError, r'recovery-live: after refusal: .*SHA-256 changed.*recovery-live\.log'):
+            desktop.run(self.build, self.iso)
+        self.recovery.poweroff.assert_not_called()
+
+    def test_recovery_shutdown_resize(self):
+        self.recovery.poweroff.side_effect = lambda: self.image.write_bytes(b'')
+        with self.assertRaisesRegex(RuntimeError, r'recovery-live: after shutdown: .*size changed'):
+            desktop.run(self.build, self.iso)
+        self.recovered.__enter__.assert_not_called()
+
+    def test_recovery_rejects_truncated_nvram(self):
+        self.recovery.poweroff.side_effect = lambda: self.variables.write_bytes(b'short')
+        with self.assertRaisesRegex(RuntimeError, 'recovery-live: expected fresh private'):
+            desktop.run(self.build, self.iso)
+        self.recovered.__enter__.assert_not_called()
+
+    def test_recovery_rejects_reused_nvram(self):
+        def reuse():
+            self.variables.unlink()
+            os.link(self.build / SAVED_VARS, self.variables)
+
+        self.recovery.poweroff.side_effect = reuse
+        with self.assertRaisesRegex(RuntimeError, 'recovery-live: expected fresh private'):
+            desktop.run(self.build, self.iso)
+        self.recovered.__enter__.assert_not_called()
+
+    def test_recovery_lost_document(self):
+        self.recovered.command.side_effect = lambda cmd: 'No such file\n'
+        with self.assertRaisesRegex(RuntimeError, r'recovery-boot: incorrect desktop marker.*recovery-boot\.log'):
+            desktop.run(self.build, self.iso)
+
+    def test_recovery_changed_mode(self):
+        self.recovered.command.side_effect = lambda cmd: self.document_command(cmd).replace('100600 ', '100644 ')
+        with self.assertRaisesRegex(RuntimeError, r'recovery-boot: .*mode expected 100600, got 100644.*recovery-boot\.log'):
+            desktop.run(self.build, self.iso)
 
     def test_reject_unexpected_gui_outcomes(self):
         for event in ('confirm /dev/sda', 'Worker lost', 'Reserving target disk', 'Ext2: copying system'):
@@ -2119,7 +2205,7 @@ class PersistentCLI(CLIDiskSessions):
             self.assertEqual((directory / SAVED_VARS).read_bytes(), b'updated')
         if phase == 'recovery-boot':
             self.recovery.__exit__.assert_called_once()
-        persistent.qemu_command(qemu, directory, iso, desktop=False)
+        launcher.qemu_command(qemu, directory, iso, desktop=False)
         self.assertEqual(self.variables.read_bytes(), b'initial' if phase.startswith('recovery-') else b'updated')
         return {'live': self.live, 'first': self.first, 'live-return': self.again, 'reboot': self.reboot,
                 'recovery-live': self.recovery, 'recovery-boot': self.recovered}[phase]
@@ -2143,7 +2229,7 @@ class PersistentCLI(CLIDiskSessions):
         persistent.run('qemu', self.build, self.iso)
 
     def test_six_boots_and_all_refusals(self):
-        with patch.object(persistent, 'qemu_command', wraps=persistent.qemu_command) as command:
+        with patch.object(launcher, 'qemu_command', wraps=launcher.qemu_command) as command:
             self.exercise()
         self.assertEqual(command.call_args_list[4:], [call('qemu', self.build, iso, desktop=False)
                                                      for iso in (None, self.iso, None)])
@@ -2168,21 +2254,21 @@ class PersistentCLI(CLIDiskSessions):
 
     def test_missing_nvram_requires_specific_refusal(self):
         for outcome, error in (([], 'installed accepted'), (SystemExit('Missing disk'), 'unexpected installed refusal')):
-            with self.subTest(error=error), patch.object(persistent, 'qemu_command', side_effect=[outcome]):
+            with self.subTest(error=error), patch.object(launcher, 'qemu_command', side_effect=[outcome]):
                 with self.assertRaisesRegex(RuntimeError, error):
                     persistent.revisit_live('qemu', self.build, self.iso, recover=True)
                 (self.build / SAVED_VARS).rename(self.variables)
                 self.launch.assert_not_called()
 
     def test_refusal_must_leave_directory_and_disk_unchanged(self):
-        original = persistent.qemu_command
+        original = launcher.qemu_command
 
         def refuse(*args, **kwargs):
             target.write_bytes(b'xxxx')
             return original(*args, **kwargs)
 
         for target, error in ((self.build / 'unexpected', 'changed files'), (self.image, 'SHA-256 changed')):
-            with self.subTest(target=target), patch.object(persistent, 'qemu_command', side_effect=refuse):
+            with self.subTest(target=target), patch.object(launcher, 'qemu_command', side_effect=refuse):
                 with self.assertRaisesRegex(RuntimeError, error):
                     persistent.revisit_live('qemu', self.build, self.iso, recover=True)
                 (self.build / SAVED_VARS).rename(self.variables)

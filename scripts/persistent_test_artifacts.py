@@ -36,9 +36,7 @@ def qualification_artifacts(iso, *, desktop=False, keep_images=False):
             # Validate all entries before removing any, relative to the locked directory.
             if not os.path.samestat(os.fstat(fd), directory.lstat()):
                 raise RuntimeError(f'Qualification directory changed: {directory}')
-            images = ('system.raw', 'OVMF_VARS.fd')
-            if not desktop:
-                images += (SAVED_VARS,)
+            images = ('system.raw', 'OVMF_VARS.fd', SAVED_VARS)
             for name in images:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

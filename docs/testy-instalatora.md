@@ -1090,7 +1090,7 @@ i `.log` (konsola) dla każdej uruchomionej fazy.
 
 ## Test produkcyjnego launchera Desktop
 
-`make check-persistent-desktop` uruchamia cztery sesje QEMU w tym samym
+`make check-persistent-desktop` uruchamia sześć sesji QEMU w tym samym
 katalogu maszyny, z jednym `system.raw` i prywatnym `OVMF_VARS.fd`:
 
 1. `live`: z pełnego ISO test otwiera instalator klawiszem F8, sprawdza
@@ -1110,6 +1110,18 @@ katalogu maszyny, z jednym `system.raw` i prywatnym `OVMF_VARS.fd`:
 4. `reboot`: ponownie bez ISO test wymaga tego samego PARTUUID i tak jak
    w fazie `first` sprawdza dokładną treść dokumentu, UID i GID `1000:1000`
    oraz tryb `0600`.
+5. `recovery-live`: po wyłączeniu QEMU host zapamiętuje rozmiar i pełny
+   SHA-256 `system.raw` i przenosi `OVMF_VARS.fd` do `OVMF_VARS.before-recovery.fd`.
+   Launcher Desktop musi odmówić startu bez ISO z powodu braku prywatnego
+   NVRAM, bez utworzenia plików ani zmiany dysku. Start z pełnego ISO odtwarza
+   NVRAM z szablonu. Test powtarza kontrolę z `live-return` i porównuje obraz
+   ze stanem po `reboot` zarówno po odmowie GUI, jak i po wyłączeniu QEMU.
+   Sprawdza też, czy nowy NVRAM jest oddzielnym plikiem o pierwotnym rozmiarze.
+   Dowody: `recovery-live.log` i `recovery-live.ppm`.
+6. `recovery-boot`: bez ISO, z nowym NVRAM, test sprawdza pierwotny PARTUUID
+   `/dev/sda2`, loguje się jako `szpont` i weryfikuje treść oraz metadane
+   dokumentu z `first` bez ponownego zapisu. Dowody: `recovery-boot.log`
+   i `recovery-boot-desktop.ppm`.
 
 ## Artefakty kwalifikacji CLI i Desktop
 
@@ -1117,7 +1129,7 @@ katalogu maszyny, z jednym `system.raw` i prywatnym `OVMF_VARS.fd`:
 pierwszym rozruchem ścieżkę nowego katalogu obok ISO (`build/cli/persistent-cli-*/`
 lub `build/persistent-desktop-*/`). Blokada obejmuje wszystkie sesje QEMU
 i sprzątanie. Dopiero gdy cały scenariusz zakończy się sukcesem i ostatni gość
-zostanie zamknięty, test usuwa `system.raw` i `OVMF_VARS.fd`, a w CLI także
+zostanie zamknięty, test usuwa `system.raw`, `OVMF_VARS.fd` oraz
 diagnostyczny `OVMF_VARS.before-recovery.fd`. Zachowuje logi,
 zrzuty ekranu i wszystkie pozostałe pliki. Sprzątanie nie podąża za dowiązaniami
 symbolicznymi ani nie obejmuje maszyn `INSTALLER_DIR` i `DESKTOP_INSTALLER_DIR`.

@@ -175,8 +175,12 @@ Obraz `system.raw`, prywatny OVMF i logi COM1 trafiają do osobnego katalogu
 nowym obrazie w `build/persistent-desktop-*/`, zachowując logi i zrzuty ekranu.
 Między rozruchami z dysku test ponownie otwiera instalator z ISO (F8).
 Wymaga odmowy z powodu istniejących partycji i porównuje rozmiar oraz pełny
-SHA-256 `system.raw` po odmowie i po wyłączeniu. Ostatni rozruch bez ISO
-sprawdza pierwotny PARTUUID, treść dokumentu i metadane `1000:1000`, `0600`.
+SHA-256 `system.raw` po odmowie i po wyłączeniu. Po zwykłym restarcie test
+odkłada prywatny NVRAM i sprawdza, czy launcher odmawia startu bez ISO
+bez tworzenia plików ani zmiany dysku. Następnie start z ISO odtwarza NVRAM
+z szablonu, a test powtarza kontrolę odmowy w GUI. Ostatni rozruch bez ISO
+sprawdza pierwotny PARTUUID, logowanie i treść dokumentu wraz z metadanymi
+`1000:1000`, `0600`, bez ponownego zapisu.
 Zobacz [przebieg testu Desktop](docs/testy-instalatora.md#test-produkcyjnego-launchera-desktop).
 
 [Fragmenty logów z instalacji graficznej i dwóch rozruchów](docs/uefi-desktop.serial.log).
@@ -217,7 +221,7 @@ znaczników w `/home/szpont` oraz `/etc`.
 
 Oba testy `check-persistent-*` wypisują ścieżkę do własnego katalogu obok ISO
 i blokują go na cały przebieg. Po udanym zamknięciu ostatniego gościa usuwają
-`system.raw`, `OVMF_VARS.fd` oraz w CLI `OVMF_VARS.before-recovery.fd`.
+`system.raw`, `OVMF_VARS.fd` oraz `OVMF_VARS.before-recovery.fd`.
 Logi, zrzuty ekranu i pozostałe dowody
 zostają. Po błędzie lub przerwaniu test zachowuje również obrazy i ponownie
 podaje ścieżkę. Aby zachować obrazy także po sukcesie, uruchom skrypt
