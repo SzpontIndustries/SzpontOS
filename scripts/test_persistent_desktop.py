@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Drive the persistent QEMU launcher through one live and two disk boots."""
+"""Check Desktop persistence across installation, disk boot, live return and reboot."""
+import re
 import shutil
 import uuid
 
+from disk_test import require
+from image_integrity import fingerprint
 from persistent_test_artifacts import parse_args, qualification_artifacts
 from run_installer_qemu import qemu_command
 from test_installer_uefi import (DesktopFile, DesktopMetadata, InstalledDesktop, LOGIN_READY,
-                                 check_document_metadata, check_running_root, check_stages,
+                                 check_document_metadata, check_preflight_disks, check_running_root, check_stages,
                                  partitions, wait_for_document)
 
 
@@ -28,11 +31,15 @@ class LauncherGuest(InstalledDesktop):
         self.start(args, {'command': args})
 
 
+def start_check(guest):
+    guest.key('f8')
+    guest.until(r'GUI ready /dev/sda\n', 40)
+    guest.key('ret')
+
+
 def install(directory, iso):
     with LauncherGuest(directory, 'live', iso) as guest:
-        guest.key('f8')
-        guest.until(r'GUI ready /dev/sda', 40)
-        guest.key('ret')
+        start_check(guest)
         preview = guest.until(r'GUI confirm /dev/sda|GUI Preflight failed', 300)
         check_stages(preview, ('GUI checking /dev/sda profile=desktop', 'GUI Preflight passed:',
                                'Disk unchanged.', 'GUI confirm /dev/sda'))
@@ -47,7 +54,33 @@ def install(directory, iso):
         guest.poweroff()
 
 
-def boot(directory):
+def revisit_live(directory, iso):
+    image = directory / 'system.raw'
+    try:
+        disks = [('/dev/sda', image, image.stat().st_size, fingerprint(image))]
+        with LauncherGuest(directory, 'live-return', iso) as guest:
+            guest.fatal_serial = re.compile(
+                r'GUI (?:confirm|Preflight passed|Worker lost|Failed at|Request failed|Preparing private mountpoint|'
+                r'Reserving target disk|GPT:|FAT32:|Ext2:|ESP:|Publishing partitions|Writing installation commit|'
+                r'Installation|Installing|closed; installation continues).*')
+            start_check(guest)
+            preview = guest.until(r'GUI select .*\n', 300)
+            expected = 'GUI select /dev/sda: /dev/sda: Existing partitions detected. Disk unchanged.\n'
+            require(re.findall(r'GUI select .*\n', preview) == [expected], f'unexpected refusal: {preview}')
+            check_stages(preview, ('GUI checking /dev/sda profile=desktop\n', expected))
+            guest.capture('live-return')
+            check_preflight_disks('after refusal', disks)
+            guest.key('esc')
+            guest.until(r'Returned to sign-in', 40)
+            guest.poweroff()
+        check_preflight_disks('after shutdown', disks)
+    except Exception as exc:
+        raise RuntimeError(f"UEFI desktop live-return: {exc}; see {directory / 'live-return.log'}") from exc
+    print('PASS live-return: existing partitions, system.raw unchanged', flush=True)
+
+
+def run(directory, iso):
+    install(directory, iso)
     guid = partitions(directory / 'system.raw')[1]['partuuid']
     token = uuid.uuid4().hex[:12]
     path = '/home/szpont/Documents/persistent.txt'
@@ -64,10 +97,11 @@ def boot(directory):
             guest.logout()
             guest.poweroff()
         print(f'PASS {phase}: {guid} {path}', flush=True)
+        if phase == 'first':
+            revisit_live(directory, iso)
 
 
 if __name__ == '__main__':
     args = parse_args(__doc__)
     with qualification_artifacts(args.iso, desktop=True, keep_images=args.keep_images) as directory:
-        install(directory, args.iso)
-        boot(directory)
+        run(directory, args.iso)

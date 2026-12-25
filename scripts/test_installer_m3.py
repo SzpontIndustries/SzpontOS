@@ -23,6 +23,7 @@ from run_installer_qemu import locked_directory
 import test_installer_uefi as installer
 import test_partitions
 import test_persistent_cli as persistent
+import test_persistent_desktop as desktop
 import uefi_tools
 
 
@@ -1983,6 +1984,96 @@ class CLIDiskSessions(unittest.TestCase):
         if command == f'/bin/ls --numeric-stat {path}':
             data = f'0 0 100644 {len(data.encode())} {path}\n'
         return f'{command}\n{data}__PART_STATUS_0\n'
+
+
+class PersistentDesktop(unittest.TestCase):
+    checking = 'GUI checking /dev/sda profile=desktop\n'
+    refusal = 'GUI select /dev/sda: /dev/sda: Existing partitions detected. Disk unchanged.\n'
+
+    def setUp(self):
+        self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.iso = self.build / 'desktop.iso'
+        self.image = self.build / 'system.raw'
+        self.image.write_bytes(b'disk')
+        self.live, self.first, self.again, self.reboot = guests = [MagicMock() for _ in range(4)]
+        for guest in guests:
+            guest.__enter__.return_value = guest
+        self.launch = self.enterContext(patch.object(desktop, 'LauncherGuest', side_effect=guests))
+        self.live.until.side_effect = ['GUI ready /dev/sda\n',
+            self.checking + 'GUI Preflight passed: Disk unchanged.\nGUI confirm /dev/sda\n',
+            'GUI Ext2: copying system\nGUI Ext2: verifying system\nGUI Installation verified Disk installed. Cleanup: OK.',
+            'Returned to sign-in']
+        self.first.__exit__.side_effect = lambda *args: self.image.write_bytes(b'synced')
+        self.again.log = self.build / 'live-return.log'
+        self.again.until.side_effect = self.serial
+        self.preview = self.checking + self.refusal
+        self.gpt = self.enterContext(patch.object(desktop, 'partitions', return_value=[{}, {'partuuid': 'guid'}]))
+        self.root = self.enterContext(patch.object(desktop, 'check_running_root'))
+        self.content = self.enterContext(patch.object(desktop, 'wait_for_document'))
+        self.metadata = self.enterContext(patch.object(desktop, 'check_document_metadata'))
+
+    def serial(self, pattern, timeout):
+        self.assertTrue(0 < timeout <= 300)
+        replies = {1: 'GUI ready /dev/sda\n', 2: self.preview, 3: 'Returned to sign-in'}
+        self.again.output = replies[self.again.key.call_count].encode()
+        # Exercise the real fatal markers and expire immediately on incomplete output.
+        return disk_test.Guest.until(self.again, pattern, 0, offset=0)
+
+    def test_four_boots_preserve_document(self):
+        desktop.run(self.build, self.iso)
+        self.assertEqual(self.launch.call_args_list, [call(self.build, 'live', self.iso), call(self.build, 'first'),
+                                                     call(self.build, 'live-return', self.iso), call(self.build, 'reboot')])
+        self.assertEqual(self.again.key.call_args_list, [call('f8'), call('ret'), call('esc')])
+        self.again.capture.assert_called_once_with('live-return')
+        self.again.poweroff.assert_called_once_with()
+        self.gpt.assert_called_once_with(self.image)
+        boots = (self.first, self.reboot)
+        self.assertEqual(self.root.call_args_list, [call(g, 'guid', '/dev/sda2') for g in boots])
+        path, token = self.first.save_document.call_args.args
+        self.reboot.save_document.assert_not_called()
+        document = installer.DesktopFile(path, token + '\n', installer.DesktopMetadata(1000, 1000, 0o600))
+        for check in (self.content, self.metadata):
+            self.assertEqual(check.call_args_list, [call(g, document) for g in boots])
+
+    def test_reject_unexpected_gui_outcomes(self):
+        for event in ('confirm /dev/sda', 'Worker lost', 'Reserving target disk', 'Ext2: copying system'):
+            with self.subTest(event=event):
+                self.again.reset_mock()
+                self.launch.side_effect = [self.again]
+                self.preview = self.checking + f'GUI {event}\n' + self.refusal
+                with self.assertRaisesRegex(RuntimeError, rf'live-return: .*{event}.*live-return\.log'):
+                    desktop.revisit_live(self.build, self.iso)
+
+    def test_wrong_diagnosis(self):
+        self.preview = self.checking + self.refusal.replace('Existing partitions detected', 'Unknown mount state')
+        with self.assertRaisesRegex(RuntimeError, r'live-return: unexpected refusal'):
+            desktop.run(self.build, self.iso)
+        self.reboot.__enter__.assert_not_called()
+
+    def test_interrupted_check(self):
+        self.preview = self.checking
+        with self.assertRaisesRegex(RuntimeError, r'live-return: timeout .*live-return\.log'):
+            desktop.run(self.build, self.iso)
+        self.again.__exit__.assert_called_once()
+        self.reboot.__enter__.assert_not_called()
+
+    def test_refusal_write(self):
+        self.again.capture.side_effect = lambda name: self.image.write_bytes(b'synceX')
+        with self.assertRaisesRegex(RuntimeError, r'live-return: after refusal: .*SHA-256 changed.*live-return\.log'):
+            desktop.run(self.build, self.iso)
+        self.again.poweroff.assert_not_called()
+
+    def test_interrupted_shutdown(self):
+        self.again.poweroff.side_effect = RuntimeError('QEMU exited')
+        with self.assertRaisesRegex(RuntimeError, r'live-return: QEMU exited.*live-return\.log'):
+            desktop.run(self.build, self.iso)
+        self.reboot.__enter__.assert_not_called()
+
+    def test_shutdown_resize(self):
+        self.again.__exit__.side_effect = lambda *args: self.image.write_bytes(b'')
+        with self.assertRaisesRegex(RuntimeError, r'live-return: after shutdown: .*size changed.*live-return\.log'):
+            desktop.run(self.build, self.iso)
+        self.reboot.__enter__.assert_not_called()
 
 
 class PersistentCLI(CLIDiskSessions):

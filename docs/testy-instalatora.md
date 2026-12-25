@@ -1078,6 +1078,29 @@ root `/dev/sda2` zamontowany jako Ext2 do zapisu i działanie powłoki (`uname -
 W katalogu testu pozostają logi COM1 oraz osobne pliki `.json` (polecenie QEMU)
 i `.log` (konsola) dla każdej uruchomionej fazy.
 
+## Test produkcyjnego launchera Desktop
+
+`make check-persistent-desktop` uruchamia cztery sesje QEMU w tym samym
+katalogu maszyny, z jednym `system.raw` i prywatnym `OVMF_VARS.fd`:
+
+1. `live`: z pełnego ISO test otwiera instalator klawiszem F8, sprawdza
+   profil Desktop, potwierdza `/dev/sda` i wymaga weryfikacji instalacji.
+   Po wyłączeniu odczytuje PARTUUID partycji głównej z GPT.
+2. `first`: bez ISO użytkownik `szpont` zapisuje w SzpontEdit losowy tekst
+   w `/home/szpont/Documents/persistent.txt`. Po wylogowaniu i wyłączeniu
+   maszyny host zapamiętuje rozmiar i SHA-256 całego `system.raw`.
+3. `live-return`: z tego samego ISO test naciska F8 i Enter (Check profile).
+   Po `GUI checking /dev/sda profile=desktop` wymaga dokładnie komunikatu
+   `GUI select /dev/sda: /dev/sda: Existing partitions detected. Disk unchanged.`
+   Ekran potwierdzenia, rozpoczęcie instalacji, utrata workera lub przekroczenie
+   czasu oznaczają błąd (180 s na rozruch, 40 s na otwarcie GUI, 300 s na kontrolę).
+   Test zapisuje `live-return.ppm`, sprawdza obraz, wraca przez Esc do logowania
+   (40 s) i wyłącza maszynę. Po zakończeniu QEMU ponownie porównuje rozmiar
+   i pełny SHA-256 z fazą `first`. Błąd wskazuje `live-return.log`.
+4. `reboot`: ponownie bez ISO test wymaga tego samego PARTUUID i tak jak
+   w fazie `first` sprawdza dokładną treść dokumentu, UID i GID `1000:1000`
+   oraz tryb `0600`.
+
 ## Artefakty kwalifikacji CLI i Desktop
 
 `make check-persistent-cli` i `make check-persistent-desktop` wypisują przed

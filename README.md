@@ -173,6 +173,12 @@ Obraz `system.raw`, prywatny OVMF i logi COM1 trafiają do osobnego katalogu
 `installer-uefi-desktop/` (zmiana: `DESKTOP_INSTALLER_DIR=...` przy obu celach).
 `make check-persistent-desktop` wykonuje ten scenariusz klawiaturą QMP na
 nowym obrazie w `build/persistent-desktop-*/`, zachowując logi i zrzuty ekranu.
+Między rozruchami z dysku test ponownie otwiera instalator z ISO (F8).
+Wymaga odmowy z powodu istniejących partycji i porównuje rozmiar oraz pełny
+SHA-256 `system.raw` po odmowie i po wyłączeniu. Ostatni rozruch bez ISO
+sprawdza pierwotny PARTUUID, treść dokumentu i metadane `1000:1000`, `0600`.
+Zobacz [przebieg testu Desktop](docs/testy-instalatora.md#test-produkcyjnego-launchera-desktop).
+
 [Fragmenty logów z instalacji graficznej i dwóch rozruchów](docs/uefi-desktop.serial.log).
 
 **Trwała instalacja CLI w QEMU** (wymaga QEMU x86_64 i OVMF):
