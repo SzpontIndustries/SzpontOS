@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Host-only M3 stage timing and artifact attribution."""
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
+import errno
 import hashlib
 from io import StringIO
 from itertools import product
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tarfile
@@ -148,14 +150,61 @@ class RescueArchive(unittest.TestCase):
                     installer.check_rescue_archive(self.rescue, self.live)
 
 
+class SyncUtility(unittest.TestCase):
+    def test_raw_flush_result(self):
+        root = Path(__file__).resolve().parents[1]
+        binary = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'sync'
+        subprocess.run(['cc', '-Wall', '-Wextra', '-Dsyscall=test_syscall', 'userland/bin/sync.c',
+                        'scripts/tests/sync_syscall.c', '-o', binary], cwd=root, check=True)
+        env = dict(os.environ, LC_ALL='C')
+        env.pop('SYNC_TEST_EIO', None)
+        ok = subprocess.run([binary], env=env, capture_output=True, check=True)
+        self.assertEqual(ok.stderr, b'')
+        failed = subprocess.run([binary], env=dict(env, SYNC_TEST_EIO='1'), capture_output=True)
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(failed.stderr, f'sync: {os.strerror(errno.EIO)}\n'.encode())
+
+
 class PowerLoss(unittest.TestCase):
-    def test_missing_sync_ack_does_not_kill(self):
+    def serial_guest(self, data):
         guest = installer.Guest.__new__(installer.Guest)
         guest.proc = Mock()
-        guest.until = Mock(side_effect=RuntimeError('missing checkpoint'))
-        with self.assertRaisesRegex(RuntimeError, 'missing checkpoint'):
+        guest.log = 'serial.log'
+        guest.output = bytearray(b'__SYNC_STATUS_0\n')  # stale acknowledgement
+        reader, writer = os.pipe()
+        guest.proc.stdout = self.enterContext(os.fdopen(reader, 'rb'))
+        with os.fdopen(writer, 'wb') as serial:
+            serial.write(data)
+        guest.proc.wait.return_value = -signal.SIGKILL
+        return guest
+
+    def test_complete_sync_ack_kills(self):
+        guest = self.serial_guest(b'/bin/sync; echo __SYNC_STATUS_$?\r\n__SYNC_STATUS_0\r\n')
+        guest.interrupt_after_sync()
+        guest.proc.stdin.write.assert_called_once_with(b'/bin/sync; echo __SYNC_STATUS_$?\n')
+        guest.proc.kill.assert_called_once_with()
+        guest.proc.wait.assert_called_once_with(timeout=10)
+
+    def test_failed_sync_stops_immediately(self):
+        guest = self.serial_guest(b'sync: Input/output error\n__SYNC_STATUS_17\n__SYNC_STATUS_0\n')
+        with self.assertRaisesRegex(RuntimeError, '/bin/sync: status 17'):
             guest.interrupt_after_sync()
         guest.proc.kill.assert_not_called()
+
+    def test_incomplete_sync_ack_does_not_kill(self):
+        guest = self.serial_guest(b'prefix__SYNC_STATUS_0\n__SYNC_STATUS_0x\n__SYNC_STATUS_0')
+        with self.assertRaisesRegex(RuntimeError, 'QEMU exited'):
+            guest.interrupt_after_sync()
+        guest.proc.kill.assert_not_called()
+
+    def test_missing_sync_ack_does_not_kill(self):
+        guest = self.serial_guest(b'')
+        with patch('disk_test.select.select', return_value=([], [], [])), self.assertRaises(TimeoutError):
+            guest.interrupt_after_sync()
+        guest.proc.kill.assert_not_called()
+
+    def test_sync_failure_prevents_second_boot(self):
+        self.exercise(False, fault='sync')
 
     def exercise(self, dirty, *, phase=None, fault=None, control_fault=False):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -220,6 +269,8 @@ class PowerLoss(unittest.TestCase):
         self.enterContext(patch.object(installer, 'stream_debugfs', side_effect=read))
 
         def interrupt():
+            if fault == 'sync':
+                raise RuntimeError('/bin/sync: status 1')
             self.assertEqual(len(set(writes.values())), 3)
             self.assertEqual(first.command.call_args_list[2:], [
                 call(f'echo {writes[document]} > {document}'), call('/bin/sync'), call(f'cat {document}'),
@@ -253,6 +304,12 @@ class PowerLoss(unittest.TestCase):
 
         candidate = folder / 'power-loss.img'
         factory.side_effect = boot
+        if fault == 'sync':
+            with self.assertRaisesRegex(RuntimeError, '/bin/sync: status 1'):
+                installer.power_loss(folder, base, folder, [None, root], 'code', base)
+            factory.assert_called_once()
+            self.assertEqual(checks, [])
+            return
         result = nullcontext()
         if phase:
             result = self.assertRaisesRegex(RuntimeError, rf'^{phase} reboot:')

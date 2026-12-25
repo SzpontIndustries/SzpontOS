@@ -211,17 +211,25 @@ class Guest:
                             break
                 return reply["return"]
 
+    def _kill_and_wait(self):
+        self.proc.kill()
+        require(self.proc.wait(timeout=10) == -signal.SIGKILL, f"unexpected QEMU exit: {self.log}")
+
     def interrupt_at(self, command, checkpoint, timeout):
         self.proc.stdin.write((command + "\n").encode())
         self.proc.stdin.flush()
         output = self.until(r"(?m)^" + re.escape(checkpoint) + r"\n", timeout)
-        self.proc.kill()
-        require(self.proc.wait(timeout=10) == -signal.SIGKILL, f"unexpected QEMU exit: {self.log}")
+        self._kill_and_wait()
         return output
 
     def interrupt_after_sync(self):
-        # Only a complete output line with the expanded exit status can match.
-        self.interrupt_at("/bin/sync; echo __SYNC_STATUS_$?", "__SYNC_STATUS_0", timeout=40)
+        self.proc.stdin.write(b"/bin/sync; echo __SYNC_STATUS_$?\n")
+        self.proc.stdin.flush()
+        pattern = r"(?m)^__SYNC_STATUS_([0-9]+)\n"
+        output = self.until(pattern, timeout=40)
+        status = re.search(pattern, output)[1]
+        require(status == "0", f"/bin/sync: status {status}, see {self.log}")
+        self._kill_and_wait()
 
     def poweroff(self):
         self.proc.stdin.write(b"poweroff\n")
