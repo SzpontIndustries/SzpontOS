@@ -870,6 +870,32 @@ def check_directory_denial(guest, state: DesktopState) -> DesktopState:
     return replace(state, controls=(*state.controls, original, copy))
 
 
+def check_ownership_conflict(guest, state: DesktopState) -> DesktopState:
+    token = uuid.uuid4().hex
+    original = DesktopFile("/home/szpont/group.txt", f"group-{token}\n", state.document.metadata)
+    edit = f"private-{token}"
+    copy = DesktopFile("/home/szpont/private.txt", original.text + edit + "\n", original.metadata)
+    open_and_edit(guest, original, edit)
+    # Change the group in place; owner read access survives even with mode 0600.
+    guest.command(f"/bin/chown 1000:0 {original.path}")
+    changed = replace(original, metadata=replace(original.metadata, gid=0))
+
+    def check_original():
+        check_desktop_marker(guest, changed)
+        check_document_metadata(guest, changed)
+
+    check_original()
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: file ownership changed on disk\n", start, timeout=10)
+    check_original()
+    guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
+    wait_for_document(guest, copy)
+    check_document_metadata(guest, copy)
+    check_original()
+    return replace(state, controls=(*state.controls, changed, copy))
+
+
 def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
     token = uuid.uuid4().hex
     path = "/home/szpont/conflict.txt"
@@ -942,6 +968,7 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     state = check_deleted_document(guest, state)
     state = check_symlink_document(guest, state)
     state = check_directory_denial(guest, state)
+    state = check_ownership_conflict(guest, state)
     guest.key("alt", "f4")
     guest.command("/bin/sync")
     for entry in pending_removals:

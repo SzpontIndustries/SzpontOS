@@ -674,6 +674,12 @@ class InstalledDesktop(unittest.TestCase):
     draft = '/home/szpont/draft.txt'
     locked_text = locked_after_save = 'original-abc\n'
     draft_text = draft_after_reboot = 'original-abc\ndraft-abc\n'
+    grouped = '/home/szpont/group.txt'
+    private = '/home/szpont/private.txt'
+    group_text = group_after_reboot = 'group-abc\n'
+    private_text = private_first = private_after_reboot = 'group-abc\nprivate-abc\n'
+    changed_gid = reboot_gid = 0
+    private_gid = 1000
     external = 'external-abc\n'
     base = 'base-abc\n'
     buffer = 'base-abc\nedit-abc\n'
@@ -739,16 +745,18 @@ class InstalledDesktop(unittest.TestCase):
         self.controls = {self.leftover: self.interrupted, self.original: self.base,
                          self.protected: self.protected_text, self.recovered: self.buffer, self.rescued: self.rescue_text,
                          self.target: self.target_text, self.salvaged: self.salvage_text,
-                         self.locked: self.locked_text, self.draft: self.draft_text}
+                         self.locked: self.locked_text, self.draft: self.draft_text,
+                         self.grouped: self.group_text, self.private: self.private_text}
         self.locked_rows = b'/61/040555/0/0/.//\n/20/040755/1000/1000/..//\n'
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
-            row = f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
+            gid = 0 if file == self.grouped else 1000
+            row = f'/{ino}/100600/1000/{gid}/{Path(file).name}/{len(data)}/\n'.encode()
             if file == self.locked:
                 self.locked_rows += row
             else:
                 self.home += row
-            self.control_stats[file] = (ino, 'regular', 0o600, 1000, 1000, f'User: 1000 Group: 1000 Size: {len(data)}\n')
+            self.control_stats[file] = (ino, 'regular', 0o600, 1000, gid, f'User: 1000 Group: {gid} Size: {len(data)}\n')
         self.home += f'/60/120777/0/0/linked.txt/{len(self.target)}/\n'.encode()
         self.control_stats[self.linked] = (60, 'symlink', 0o777, 0, 0,
                                            f'User: 0 Group: 0 Size: {len(self.target)}\nFast link dest: "{self.target}"\n')
@@ -809,7 +817,9 @@ class InstalledDesktop(unittest.TestCase):
                 replies[f'/bin/mkdir {self.folder}'] = ''
                 replies[f'/bin/chmod 0755 {self.folder}'] = ''
                 replies[f'/bin/chmod 0555 {self.folder}'] = ''
-                for file, line in ((self.target, 'control-abc'), (self.linked, 'local-abc'), (self.locked, 'original-abc')):
+                replies[f'/bin/chown 1000:0 {self.grouped}'] = ''
+                for file, line in ((self.target, 'control-abc'), (self.linked, 'local-abc'),
+                                   (self.locked, 'original-abc'), (self.grouped, 'group-abc')):
                     replies[f'echo {line} > {file}'] = ''
                     replies[f'/bin/chown 1000:1000 {file}'] = ''
                     replies[f'/bin/chmod 0600 {file}'] = ''
@@ -868,6 +878,7 @@ class InstalledDesktop(unittest.TestCase):
                     data, meta = 'local-abc\n', '1000 1000 100600 10'
                 if file in self.controls:
                     mode = '100600'
+                    gid = 1000
                     if file == self.leftover:
                         self.assertTrue(editor)
                         data = reboot_leftover if guest is self.reboot else self.interrupted
@@ -903,9 +914,18 @@ class InstalledDesktop(unittest.TestCase):
                         data = self.locked_after_save if saved == 6 else self.locked_text
                     elif file == self.draft:
                         data = self.draft_after_reboot if guest is self.reboot else self.draft_text
+                    elif file == self.grouped:
+                        data = self.group_text
+                        if guest is self.reboot:
+                            data, gid = self.group_after_reboot, self.reboot_gid
+                        elif call(f'/bin/chown 1000:0 {file}') in guest.command.call_args_list:
+                            gid = self.changed_gid
+                    elif file == self.private:
+                        data = self.private_after_reboot if guest is self.reboot else self.private_first
+                        gid = self.private_gid
                     else:
                         data = recovered_text if guest is self.reboot else first_copy
-                    meta = f'1000 1000 {mode} {len(data)}'
+                    meta = f'1000 {gid} {mode} {len(data)}'
                 size = len(data.encode()) + (size_error if file == path and guest is self.first and not saved else 0)
                 return {
                     f'/bin/ls --numeric-stat {file}': f'{command}\n{meta} {file}\n__PART_STATUS_0\n',
@@ -1000,13 +1020,24 @@ class InstalledDesktop(unittest.TestCase):
                 call.type(self.draft), call.key('ret'),
                 *(call.command(f'{cmd} {self.draft}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.draft}'), *source_checks])
+            group_checks = [call.command(f'{cmd} {self.grouped}') for cmd in ('cat', 'wc -c', '/bin/ls --numeric-stat')]
+            self.first.assert_has_calls([
+                call.type(self.grouped), call.key('ret'), call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
+                call.key('ctrl', 'end'), call.type('private-abc'), call.key('ret'),
+                call.command(f'/bin/chown 1000:0 {self.grouped}'), *group_checks, call.key('ctrl', 's'),
+                call.wait(r'\[SzpontEdit\] Save rejected: file ownership changed on disk\n', ANY, timeout=10),
+                *group_checks, call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
+                call.type(self.private), call.key('ret'),
+                *(call.command(f'{cmd} {self.private}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                call.command(f'/bin/ls --numeric-stat {self.private}'), *group_checks])
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.assertEqual(self.first.type.call_args_list, [call('szpontedit'), call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
                                                              call(self.protected), call(self.protected), call(self.recovered),
                                                              call(self.removed), call('unsaved-abc'), call(self.rescued),
                                                              call(self.linked), call('pending-abc'), call(self.salvaged),
-                                                             call(self.locked), call('draft-abc'), call(self.draft)])
+                                                             call(self.locked), call('draft-abc'), call(self.draft),
+                                                             call(self.grouped), call('private-abc'), call(self.private)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -1030,7 +1061,8 @@ class InstalledDesktop(unittest.TestCase):
             self.reboot.assert_has_calls([readlink, metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
                                           *leftover_reads, *(call.command(f'{cmd} {file}')
                                                              for file in (self.original, self.protected, self.recovered, self.rescued,
-                                                                          self.target, self.salvaged, self.locked, self.draft)
+                                                                          self.target, self.salvaged, self.locked, self.draft,
+                                                                          self.grouped, self.private)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('meta_l'), call.type('szpontedit'), call.key('ret'),
                                           call.wait(r'\[SzpontEdit\] Editor ready\n', ANY, timeout=20), call.key('ctrl', 'o'),
@@ -1081,7 +1113,58 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 13, call(.8), call(.65), call(.65)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 15, call(.8), call(.65), call(.65)])
+
+    def test_ownership_conflict_no_rejection(self):
+        def wait(pattern, *args, **kwargs):
+            if 'file ownership changed on disk' in pattern:
+                raise TimeoutError('no ownership rejection')
+
+        self.first.wait.side_effect = wait
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: no ownership rejection'):
+            self.exercise(edited=self.appended)
+        self.assertNotIn(call(self.private), self.first.type.call_args_list)
+
+    def test_ownership_change_ignored(self):
+        self.changed_gid = 1000
+        with self.assertRaisesRegex(RuntimeError, self.grouped + ': gid expected 0, got 1000'):
+            self.exercise(edited=self.appended)
+
+    def test_ownership_copy_inherited_external_group(self):
+        self.private_gid = 0
+        with self.assertRaisesRegex(RuntimeError, self.private + ': gid expected 1000, got 0'):
+            self.exercise(edited=self.appended)
+
+    def test_ownership_copy_lost_edit(self):
+        self.private_first = self.group_text
+        with self.assertRaisesRegex(RuntimeError, 'SzpontEdit save timeout after 10s: ' + self.private):
+            self.exercise(edited=self.appended)
+
+    def test_ownership_group_lost_on_reboot(self):
+        self.reboot_gid = 1000
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: ' + self.grouped + ': gid expected 0'):
+            self.exercise(edited=self.appended)
+
+    def test_ownership_original_corrupted_on_reboot(self):
+        self.group_after_reboot = 'wrong-abc\n'
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.grouped):
+            self.exercise(edited=self.appended)
+
+    def test_ownership_copy_corrupted_on_reboot(self):
+        self.private_after_reboot = self.private_text.replace('private', 'changed')
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.private):
+            self.exercise(edited=self.appended)
+
+    def test_ownership_wrong_group_offline(self):
+        ino, kind, mode, uid, _, text = self.control_stats[self.grouped]
+        self.control_stats[self.grouped] = (ino, kind, mode, uid, 1000, text)
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: ' + self.grouped + ': gid expected 0'):
+            self.exercise(edited=self.appended)
+
+    def test_ownership_copy_corrupted_offline(self):
+        self.controls[self.private] = self.private_text.replace('private', 'changed')
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: ' + self.private + ': contents expected'):
+            self.exercise(edited=self.appended)
 
     def test_denied_save_changed_original(self):
         self.locked_after_save = 'modified-abc\n'

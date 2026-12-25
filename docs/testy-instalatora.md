@@ -332,11 +332,19 @@ docelowy. Po wyłączeniu ograniczony odczyt `debugfs stat` sprawdza typ
 Cel i odzyskana kopia muszą pozostać zwykłymi plikami o oczekiwanej treści,
 UID i GID 1000 oraz trybie 0600.
 
-Na koniec test otwiera `/home/szpont/locked/source.txt` (0600, UID i GID 1000)
+Następnie test otwiera `/home/szpont/locked/source.txt` (0600, UID i GID 1000)
 z wierszem `original-<UUID>`, dopisuje `draft-<UUID>` i ustawia tryb katalogu
 `locked` na 0555. Ctrl+S musi zgłosić `Save rejected: temporary file permission denied`,
 a nie konflikt treści. Test sprawdza oryginał przed i po odzyskaniu obu wierszy
 przez Ctrl+Shift+S do `/home/szpont/draft.txt`, bez ponownego wpisywania tekstu.
+
+Na koniec edytor otwiera `/home/szpont/group.txt` i dopisuje `private-<UUID>`
+do bufora. Konsola roota przez `chown 1000:0` zmienia tylko GID, bez podmiany
+inode. UID 1000 i tryb 0600 nadal pozwalają edytorowi odczytać plik. Po Ctrl+S
+test wymaga `[SzpontEdit] Save rejected: file ownership changed on disk`.
+Oryginał musi zachować wiersz `group-<UUID>` i GID 0, a kopia zapisana przez
+Ctrl+Shift+S do `/home/szpont/private.txt` oba wiersze, UID i GID 1000 oraz
+tryb 0600. Test sprawdza oba pliki także po zimnym restarcie i offline.
 
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
