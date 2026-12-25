@@ -261,17 +261,60 @@ class AllVerificationTest(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         check_desktop_only(live, "/usr/bin/szpontdesktop")
 
-    @patch("test_installer_uefi.Guest")
-    def test_desktop_full_iso(self, guest_class):
+    def full_iso(self, *, include_cli=True):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         iso, image = folder / "full.iso", folder / "installed.img"
         image.write_bytes(b"base")
         with tarfile.open(folder / "initramfs.tar", "w") as live:
             for path, count in (("etc/szpontinstall.manifest", 123), ("szpontinstall/cli.manifest", 42)):
+                if not include_cli and path == "szpontinstall/cli.manifest":
+                    continue
                 header = struct.pack("<8sII", b"SZDEP001", count, 0)
                 member = tarfile.TarInfo(path)
                 member.size = len(header)
                 live.addfile(member, BytesIO(header))
+        return iso, image
+
+    @patch("test_installer_uefi.Guest")
+    def test_cli_full_iso(self, guest_class):
+        iso, image = self.full_iso(include_cli=False)
+        with self.assertRaisesRegex(RuntimeError, "missing CLI manifest"):
+            verify_all_from_iso(iso, image, "cli-from-desktop", full_iso=True, profile="cli")
+        guest_class.assert_not_called()
+
+        iso, image = self.full_iso()
+        guest = guest_class.return_value.__enter__.return_value
+        output = self.response(False, False).replace(DONE, "Verified: 42/42 entries")
+        responses = self.inspection + [output, *self.cleanup] * 2 + self.inspection
+
+        def verify(lines):
+            guest.command.side_effect = lines
+            verify_all_from_iso(iso, image, "cli-from-desktop", full_iso=True, profile="cli")
+
+        verify(responses)
+        guest_class.assert_called_once_with(iso, "installer-verify-all-cli-from-desktop", [image], 512, desktop=True)
+        cleanup = [call("mount"), call("ls /")]
+        inspect = [call(INSPECT), *cleanup]
+        command = "/usr/bin/szpontinstall --verify-all --disk /dev/sda --profile cli"
+        self.assertEqual(guest.command.call_args_list,
+                         inspect + [call(command, status=0, timeout=900), *cleanup] * 2 + inspect)
+        guest.poweroff.assert_called_once_with()
+        for index, wrong in ((3, output.replace(PROFILE, "File comparison profile: desktop")),
+                             (3, self.response(False, False)), (6, self.response(False, False)),
+                             (6, output.replace("ESP: match", "ESP: mismatch")),
+                             (6, output.replace("Ext2: match", "Ext2: mismatch")),
+                             (7, "/dev/sda2 on /install type ext2"), (8, "bin install"), (9, MISSING)):
+            with self.subTest(index=index, wrong=wrong), self.assertRaises(RuntimeError):
+                invalid = responses.copy()
+                invalid[index] = wrong
+                verify(invalid)
+        guest.poweroff.side_effect = lambda: image.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "changed the cli-from-desktop disk"):
+            verify(responses)
+
+    @patch("test_installer_uefi.Guest")
+    def test_desktop_full_iso(self, guest_class):
+        iso, image = self.full_iso()
 
         guest = guest_class.return_value.__enter__.return_value
         profile = "File comparison profile: desktop"
@@ -280,7 +323,7 @@ class AllVerificationTest(unittest.TestCase):
 
         def verify(lines):
             guest.command.side_effect = lines
-            verify_all_from_iso(iso, image, "desktop", profile="desktop")
+            verify_all_from_iso(iso, image, "desktop", full_iso=True, profile="desktop")
 
         verify(responses)
         guest_class.assert_called_once_with(iso, "installer-verify-all-desktop", [image], 512, desktop=True)
@@ -307,7 +350,8 @@ class AllVerificationTest(unittest.TestCase):
 
         def verify_corrupt(lines):
             guest.command.side_effect = lines
-            verify_all_from_iso(iso, image, "desktop-content", profile="desktop", root_changed=True, path=path)
+            verify_all_from_iso(iso, image, "desktop-content", full_iso=True, profile="desktop",
+                                root_changed=True, path=path)
 
         guest.reset_mock()
         verify_corrupt(negative)

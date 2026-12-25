@@ -139,6 +139,31 @@ class M3Desktop(unittest.TestCase):
     def snapshot(self):
         return json.loads((self.build / 'm3-report.json').read_text())
 
+    @patch.object(installer, 'desktop_iso_wizard', return_value='guid')
+    @patch.object(installer, 'check_cli_payload')
+    @patch.object(installer, 'verify_all_from_iso')
+    @patch.object(installer, 'boot_installed_cli')
+    def test_cli_from_desktop_verification(self, boot, verify, payload, wizard):
+        image = self.build / 'installed.img'
+
+        def check(iso, disk, variant, *, full_iso, profile):
+            wizard.assert_called_once_with(self.iso, image, self.build, 'cli')
+            payload.assert_called_once_with(self.build / 'root.img')
+            boot.assert_not_called()
+            self.assertEqual((iso, disk, variant, full_iso, profile),
+                             (self.iso, image, 'cli-from-desktop', True, 'cli'))
+            raise RuntimeError('final inspection failed')
+
+        verify.side_effect = check
+        with self.assertRaisesRegex(RuntimeError, 'final inspection failed'):
+            installer.cli_from_desktop(self.iso, image, self.build, 'code', 'vars')
+        boot.assert_not_called()
+        verify.side_effect = None
+        verify.reset_mock()
+        installer.cli_from_desktop(self.iso, image, self.build, 'code', 'vars')
+        verify.assert_called_once_with(self.iso, image, 'cli-from-desktop', full_iso=True, profile='cli')
+        boot.assert_called_once_with(self.build, image, 'guid', 'code', 'vars', 'installer-cli-from-desktop')
+
     def test_desktop_profiles(self):
         for option, stage, editor in [('--desktop', 'desktop-uefi', True), ('--desktop-boot', 'desktop-boot', False)]:
             with self.subTest(option=option):
@@ -181,7 +206,8 @@ class M3Desktop(unittest.TestCase):
     def test_desktop_verification_failure(self, boot, verify, payload, wizard):
         paths = [self.build / f'partitions-installer-verify-all-desktop.{suffix}' for suffix in ('log', 'json')]
 
-        def fail(iso, image, variant, *, profile):
+        def fail(iso, image, variant, *, full_iso, profile):
+            self.assertTrue(full_iso)
             wizard.assert_called_once_with(self.iso, image, image.parent, 'desktop')
             payload.assert_called_once_with(self.iso, image.parent / 'root.img')
             self.assertEqual((iso, variant, profile), (self.iso, 'desktop', 'desktop'))
@@ -211,7 +237,8 @@ class M3Desktop(unittest.TestCase):
         paths = [self.build / f'partitions-installer-verify-all-{name}.{suffix}'
                  for name in ('desktop', 'desktop-content') for suffix in ('log', 'json')]
 
-        def session(iso, disk, name, **options):
+        def session(iso, disk, name, *, full_iso, **options):
+            self.assertTrue(full_iso)
             self.assertEqual(iso, self.iso)
             if name == 'desktop':
                 disk.write_bytes(b'original')

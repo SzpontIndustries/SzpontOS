@@ -329,6 +329,7 @@ def check_cli_payload(root):
 def cli_from_desktop(iso, image, folder, code, template):
     guid = desktop_iso_wizard(iso, image, folder, "cli")
     check_cli_payload(folder / "root.img")
+    verify_all_from_iso(iso, image, "cli-from-desktop", full_iso=True, profile="cli")
     boot_installed_cli(iso.parent, image, guid, code, template, "installer-cli-from-desktop")
 
 
@@ -387,14 +388,15 @@ def check_desktop_only(live, path):
 def desktop_install(iso, image, folder):
     guid = desktop_iso_wizard(iso, image, folder, "desktop")
     check_desktop_payload(iso, folder / "root.img")
-    verify_all_from_iso(iso, image, "desktop", profile="desktop")
+    verify_all_from_iso(iso, image, "desktop", full_iso=True, profile="desktop")
     with tarfile.open(iso.parent / "initramfs.tar") as live:
         check_desktop_only(live, DESKTOP)
     before = fingerprint(image)
     with tempfile.TemporaryDirectory(prefix="verify-all-desktop-", dir=folder) as tmp:
         candidate = Path(tmp) / "desktop-content.img"
         boot_variant(image, candidate, partitions(image), "desktop-content", partial(mutate_content, path=DESKTOP))
-        verify_all_from_iso(iso, candidate, "desktop-content", root_changed=True, profile="desktop", path=DESKTOP)
+        verify_all_from_iso(iso, candidate, "desktop-content", full_iso=True, profile="desktop",
+                            root_changed=True, path=DESKTOP)
     require(fingerprint(image) == before, "desktop corruption test changed the original disk")
     print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
     return guid
@@ -926,16 +928,20 @@ def check_all_output(output, esp_changed, root_changed, *, uncommitted=False, pr
                       profile=profile, expected_count=expected_count, path=path)
 
 
-def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False, profile="cli", path=INIT):
+def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False, full_iso=False,
+                        profile="cli", path=INIT):
     require(profile in ("cli", "desktop"), f"unknown verification profile: {profile}")
-    desktop = profile == "desktop"
-    command = VERIFY_ALL + " --profile desktop" if desktop else VERIFY_ALL
+    require(full_iso or profile == "cli", "desktop verification requires the full ISO")
+    command = VERIFY_ALL
     count = None
-    if desktop:
+    if full_iso:
+        command += f" --profile {profile}"
         with tarfile.open(iso.parent / "initramfs.tar") as live:
+            if profile == "cli":
+                require("szpontinstall/cli.manifest" in live.getnames(), "missing CLI manifest on full ISO")
             count = manifest_count(live, profile)
     before = fingerprint(image)
-    with Guest(iso, f"installer-verify-all-{variant}", [image], 512, desktop=desktop) as guest:
+    with Guest(iso, f"installer-verify-all-{variant}", [image], 512, desktop=full_iso) as guest:
         def check_read_only(command):
             check_iso_cleanup(guest, command)
             require(fingerprint(image) == before, f"{command} changed the {variant} disk: {guest.log}")
@@ -952,7 +958,7 @@ def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=
             inspect_committed()
         # Use only the host-selected command, never the guest's hints.
         for _ in range(2):
-            output = guest.command(command, status=int(esp_changed or root_changed), timeout=900 if desktop else 300)
+            output = guest.command(command, status=int(esp_changed or root_changed), timeout=900 if full_iso else 300)
             check_all_output(output, esp_changed, root_changed, profile=profile, expected_count=count, path=path)
             check_read_only(command)
         # A fresh read-only mount must still be possible after the second check.
