@@ -2,7 +2,7 @@
 """Qualify live ISO installation, cold boots and destructive failure boundaries."""
 import argparse
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import hashlib
 import mmap
@@ -489,9 +489,44 @@ class InstalledDesktop(UefiGuest, DesktopControls):
             super().__exit__(kind, error, traceback)
 
 
-def wait_for_document(guest, path, expected, timeout=10):
+@dataclass(frozen=True)
+class DesktopMetadata:
+    uid: int
+    gid: int
+    mode: int  # Permission bits; guest numeric-stat also includes S_IFREG.
+
+
+@dataclass(frozen=True)
+class DesktopFile:
+    path: str
+    text: str
+    metadata: DesktopMetadata | None = None
+
+    @property
+    def size(self) -> int:
+        return len(self.text.encode())
+
+
+@dataclass(frozen=True)
+class AbsentEntry:
+    path: str
+
+
+@dataclass(frozen=True)
+class DesktopState:
+    document: DesktopFile
+    controls: tuple[DesktopFile, ...] = ()
+    absent: tuple[AbsentEntry, ...] = ()
+
+    @property
+    def files(self) -> tuple[DesktopFile, ...]:
+        return (self.document, *self.controls)
+
+
+def wait_for_document(guest, document: DesktopFile, timeout=10):
+    path, expected = document.path, document.text
     deadline = time.monotonic() + timeout
-    count = str(len(expected.encode()))
+    count = str(document.size)
     failure = f"SzpontEdit save timeout after {timeout}s: {path}, expected {expected!r} ({count} bytes)"
 
     def remaining():
@@ -516,7 +551,11 @@ def wait_for_document(guest, path, expected, timeout=10):
         time.sleep(min(.2, remaining()))
 
 
-def check_document_metadata(guest, path, expected):
+def check_document_metadata(guest, document: DesktopFile):
+    path, meta = document.path, document.metadata
+    if meta is None:
+        return
+    expected = dict(uid=meta.uid, gid=meta.gid, mode=stat.S_IFREG | meta.mode, size=document.size)
     output = guest.command(f"/bin/ls --numeric-stat {path}")
     rows = re.findall(rf"^([0-9]+) ([0-9]+) ([0-7]+) ([0-9]+) {re.escape(path)}$", output, re.M)
     require(len(rows) == 1, f"{path}: expected one numeric metadata row, got {len(rows)}: {output!r}")
@@ -526,14 +565,14 @@ def check_document_metadata(guest, path, expected):
         fmt = 'o' if field == 'mode' else 'd'
         require(actual[field] == value,
                 f"{path}: {field} expected {value:{fmt}}, got {actual[field]:{fmt}}")
-    return actual
 
 
-def check_desktop_marker(guest, path, expected):
+def check_desktop_marker(guest, document: DesktopFile):
+    path = document.path
     output = guest.command(f"cat {path}")
     size = guest.command(f"wc -c {path}")
-    require(f"\n{expected}" in output and
-            any(line.split() == [str(len(expected.encode())), path] for line in size.splitlines()),
+    require(f"\n{document.text}" in output and
+            any(line.split() == [str(document.size), path] for line in size.splitlines()),
             f"incorrect desktop marker: {path}, see {guest.log}")
 
 
@@ -576,8 +615,7 @@ def offline_contents(root, path, size, timeout=30):
     return bytes(data)
 
 
-def check_offline_home(root, path, deleted):
-    directory = Path(path).parent
+def offline_names(root, directory: Path) -> set[str]:
     result = run("debugfs", "-R", f"ls -p {directory}", root, stdout=subprocess.PIPE,
                  stderr=subprocess.PIPE, text=True, timeout=30)
     check_debugfs_errors(result.stderr, f"ls {directory}")
@@ -588,29 +626,114 @@ def check_offline_home(root, path, deleted):
         entry = re.fullmatch(r"/[0-9]+/[0-7]+/[0-9]+/[0-9]+/([^/]+)/[0-9]*/", row)
         require(entry, f"debugfs ls {directory}: invalid entry {row!r}")
         names.add(entry[1])
-    require({".", "..", Path(path).name} <= names, f"debugfs ls {directory}: incomplete listing")
-    require(Path(deleted).name not in names, f"deleted entry reappeared: {deleted}")
+    require({".", ".."} <= names, f"debugfs ls {directory}: incomplete listing")
+    return names
 
 
-def check_offline_document(image, path, expected, deleted):
+def check_offline_file(root, document: DesktopFile):
+    _, kind, mode, uid, gid, text = inode(root, document.path)
+    require(kind == "regular", f"type expected regular, got {kind}")
+    meta = document.metadata
+    if meta is not None:
+        require(mode == meta.mode, f"mode expected {meta.mode:04o}, got {mode:04o}")
+        require(uid == meta.uid, f"uid expected {meta.uid}, got {uid}")
+        require(gid == meta.gid, f"gid expected {meta.gid}, got {gid}")
+    size = inode_size(text)
+    expected = document.text.encode()
+    require(size == len(expected), f"size expected {len(expected)}, got {size}")
+    actual = offline_contents(root, document.path, size)
+    require(actual == expected, f"contents expected {expected!r}, got {actual[:128]!r} ({len(actual)} bytes)")
+
+
+def check_offline_entries(root, state: DesktopState):
+    listings = {}
+    for entry in (*state.files, *state.absent):
+        path = Path(entry.path)
+        if path.parent not in listings:
+            listings[path.parent] = offline_names(root, path.parent)
+        present = path.name in listings[path.parent]
+        if isinstance(entry, AbsentEntry):
+            require(not present, f"deleted entry reappeared: {path}")
+        else:
+            require(present, f"debugfs ls {path.parent}: incomplete listing: missing {path.name}")
+
+
+def check_offline_desktop(image, state: DesktopState):
     # The install-time root.img predates both desktop sessions.
+    path = state.document.path
     try:
         with m3_workspace(image.parent, "desktop-ext2-") as tmp:
             root = tmp / "root.img"
             extract(image, partitions(image)[1], root)
             check_ext2(root)
-            _, kind, mode, uid, gid, text = inode(root, path)
-            require(kind == "regular", f"type expected regular, got {kind}")
-            require(mode == 0o600, f"mode expected 0600, got {mode:04o}")
-            require(uid == 1000, f"uid expected 1000, got {uid}")
-            require(gid == 1000, f"gid expected 1000, got {gid}")
-            size = inode_size(text)
-            require(size == len(expected), f"size expected {len(expected)}, got {size}")
-            actual = offline_contents(root, path, size)
-            require(actual == expected, f"contents expected {expected!r}, got {actual[:128]!r} ({len(actual)} bytes)")
-            check_offline_home(root, path, deleted)
+            for document in state.files:
+                path = document.path
+                check_offline_file(root, document)
+            path = state.document.path
+            check_offline_entries(root, state)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"UEFI desktop offline: {path}: {exc}") from exc
+
+
+def initial_desktop_state(*, editor: bool) -> DesktopState:
+    token = "desktop-" + uuid.uuid4().hex
+    if not editor:
+        return DesktopState(DesktopFile(f"/home/szpont/{token}.txt", f"{token}\n"))
+    document = DesktopFile("/home/szpont/desktop-check.txt", f"{token}\n", DesktopMetadata(1000, 1000, 0o600))
+    return DesktopState(document, absent=(AbsentEntry(f"/home/szpont/{token}-delete.txt"),))
+
+
+def append_desktop_marker(guest, state: DesktopState, prefix: str) -> DesktopState:
+    marker = prefix + uuid.uuid4().hex
+    guest.append_to_open_document(marker)
+    document = replace(state.document, text=state.document.text + marker + "\n")
+    wait_for_document(guest, document)
+    return replace(state, document=document)
+
+
+def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> DesktopState:
+    document = state.document
+    token = document.text.removesuffix("\n")
+    if not editor:
+        guest.command(f"echo {token} > {document.path}")
+        guest.command("/bin/sync")
+        return state
+
+    guest.save_document(document.path, token, wait_after_submit=False)
+    wait_for_document(guest, document)
+    check_document_metadata(guest, document)
+    # Ctrl+S replaces the existing file via SzpontEdit's rename.
+    state = append_desktop_marker(guest, state, "replace-")
+    check_document_metadata(guest, state.document)
+    guest.capture("first-szpontedit")
+    guest.key("alt", "f4")
+    for entry in state.absent:
+        guest.command(f"echo {token} > {entry.path}")
+        check_desktop_marker(guest, DesktopFile(entry.path, document.text))
+    guest.command("/bin/sync")
+    for entry in state.absent:
+        guest.command(f"/bin/rm {entry.path}")
+    return state
+
+
+def verify_reboot_session(guest, state: DesktopState, *, editor: bool) -> DesktopState:
+    """Verify state after a cold reboot and return the final expected state."""
+    for entry in state.absent:
+        output = guest.command(f"/bin/ls --numeric-stat {entry.path}", status=1)
+        require(f"{entry.path}: No such file or directory" in output.splitlines(),
+                f"cannot confirm deletion of {entry.path}: {output!r}")
+    for document in state.files:
+        check_document_metadata(guest, document)
+        check_desktop_marker(guest, document)
+    if not editor:
+        return state
+
+    guest.launch("szpontedit")
+    guest.choose_document(state.document.path, "ctrl", "o")
+    state = append_desktop_marker(guest, state, "reboot-")
+    guest.capture("reboot-szpontedit")
+    guest.key("alt", "f4")
+    return state
 
 
 def desktop_boot(iso, image, folder, code, template, *, editor=False):
@@ -623,9 +746,7 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
     shutil.copyfile(template, variables)
     artifacts = Path(tempfile.mkdtemp(prefix="desktop-uefi-", dir=build))
     print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
-    token = "desktop-" + uuid.uuid4().hex
-    path = "/home/szpont/desktop-check.txt" if editor else f"/home/szpont/{token}.txt"
-    deleted = f"/home/szpont/{token}-delete.txt"
+    state = initial_desktop_state(editor=editor)
     for phase, neighbor in (("first", spare), ("reboot", None)):
         device = "/dev/sdb2" if neighbor else "/dev/sda2"
         if neighbor:
@@ -640,41 +761,10 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
                 guest.capture(phase + "-login")
                 guest.login()
                 guest.capture(phase + "-desktop")
-                if phase == "first":
-                    guest.save_document(path, token, wait_after_submit=False)
-                    wait_for_document(guest, path, f"{token}\n")
-                    created = check_document_metadata(guest, path, dict(uid=1000, gid=1000, mode=0o100600,
-                                                                        size=len(token.encode()) + 1))
-                    # Ctrl+S now replaces the existing file via SzpontEdit's rename.
-                    replacement = "replace-" + uuid.uuid4().hex
-                    guest.append_to_open_document(replacement)
-                    expected = f"{token}\n{replacement}\n"
-                    wait_for_document(guest, path, expected)
-                    saved = check_document_metadata(guest, path, dict(created, size=len(expected.encode())))
-                else:
-                    output = guest.command(f"/bin/ls --numeric-stat {deleted}", status=1)
-                    require(f"{deleted}: No such file or directory" in output.splitlines(),
-                            f"cannot confirm deletion of {deleted}: {output!r}")
-                    check_document_metadata(guest, path, saved)
-                    check_desktop_marker(guest, path, expected)
-                    guest.launch("szpontedit")
-                    guest.choose_document(path, "ctrl", "o")
-                    marker = "reboot-" + uuid.uuid4().hex
-                    guest.append_to_open_document(marker)
-                    expected += f"{marker}\n"
-                    wait_for_document(guest, path, expected)
-                guest.capture(phase + "-szpontedit")
-                guest.key("alt", "f4")
-                if phase == "first":
-                    guest.command(f"echo {token} > {deleted}")
-                    check_desktop_marker(guest, deleted, f"{token}\n")
-                    guest.command("/bin/sync")
-                    guest.command(f"/bin/rm {deleted}")
-            elif phase == "first":
-                guest.command(f"echo {token} > {path}")
-                guest.command("/bin/sync")
+            if phase == "first":
+                state = prepare_desktop_session(guest, state, editor=editor)
             else:
-                check_desktop_marker(guest, path, f"{token}\n")
+                state = verify_reboot_session(guest, state, editor=editor)
             guest.fatal_serial = None  # Logout and poweroff can now end X11 normally.
             if editor:
                 guest.logout()
@@ -683,8 +773,8 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
             require(fingerprint(neighbor) == untouched,
                     f"UEFI desktop {phase}: modified /dev/sda ({neighbor.name}); see {machine.log}")
         if editor and phase == "reboot":
-            check_offline_document(image, path, expected.encode(), deleted)
-        print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {path}", flush=True)
+            check_offline_desktop(image, state)
+        print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {state.document.path}", flush=True)
 
 
 def changed_guid(guid):

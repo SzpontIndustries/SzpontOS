@@ -512,6 +512,42 @@ class InstalledDesktop(unittest.TestCase):
         self.listing.return_value.stdout += '/43/100644/0/0/desktop-abc-delete.txt/12/\n'
         self.offline_failure('deleted entry reappeared')
 
+    def test_shared_state_multiple_controls(self):
+        document = installer.DesktopFile('/home/szpont/desktop-check.txt', self.final,
+                                         installer.DesktopMetadata(1000, 1000, 0o600))
+        control = installer.DesktopFile('/home/szpont/extra', 'ż\n', installer.DesktopMetadata(12, 34, 0o640))
+        state = installer.DesktopState(document, controls=(control,), absent=(
+            installer.AbsentEntry(self.deleted), installer.AbsentEntry('/home/szpont/old'),
+            installer.AbsentEntry('/tmp/extra')))
+        self.reboot.command.side_effect = [
+            *(f'{entry.path}: No such file or directory\n' for entry in state.absent),
+            f'1000 1000 100600 35 {document.path}', f'\n{self.final}', f'35 {document.path}',
+            f'12 34 100640 3 {control.path}', '\nż\n', f'3 {control.path}',
+        ]
+        self.assertIs(installer.verify_reboot_session(self.reboot, state, editor=False), state)
+        self.reboot.command.assert_has_calls([
+            *(call(f'/bin/ls --numeric-stat {entry.path}', status=1) for entry in state.absent),
+            *(call(f'{cmd} {file.path}') for file in state.files for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
+        ])
+
+        self.parts.side_effect = None
+        self.parts.return_value = [{}, dict(start=1, end=3)]
+        self.stat.side_effect = [self.stat.return_value, (43, 'regular', 0o640, 12, 34, 'User: 12 Group: 34 Size: 3\n')]
+        self.data.side_effect = [self.final.encode(), control.text.encode()]
+        home = self.listing.return_value
+        home.stdout += '/43/100640/12/34/extra/3/\n'
+        self.listing.side_effect = [home, subprocess.CompletedProcess([], 0, '/2/040755/0/0/.//\n/1/040755/0/0/..//\n', '')]
+        installer.check_offline_desktop(self.image, state)
+        self.assertEqual(self.data.call_args_list, [call(ANY, document.path, 35), call(ANY, control.path, 3)])
+        self.assertEqual([args.args[2] for args in self.listing.call_args_list], ['ls -p /home/szpont', 'ls -p /tmp'])
+
+    def test_offline_missing_control_in_listing(self):
+        state = installer.DesktopState(installer.DesktopFile('/home/szpont/desktop-check.txt', self.final),
+                                       controls=(installer.DesktopFile('/home/szpont/extra', 'extra\n'),))
+        with self.assertRaisesRegex(RuntimeError, 'incomplete listing: missing extra'):
+            installer.check_offline_entries(self.image, state)
+        self.listing.assert_called_once()
+
     def test_offline_empty_listing(self):
         self.listing.return_value.stdout = ''
         self.offline_failure('debugfs ls /home/szpont: incomplete listing')
@@ -634,7 +670,7 @@ class InstalledDesktop(unittest.TestCase):
         guest.command.side_effect = lambda *a, **kw: installer.Guest.command(guest, *a, **kw)
         guest.until.side_effect = ['cat: missing\n__PART_STATUS_1\n', 'cat file\nold\n__PART_STATUS_0\n',
                                   'cat file\nold\nnew\n__PART_STATUS_0\n', '8 file\n__PART_STATUS_0\n']
-        installer.wait_for_document(guest, 'file', 'old\nnew\n')
+        installer.wait_for_document(guest, installer.DesktopFile('file', 'old\nnew\n'))
         self.assertEqual(self.sleep.call_args_list, [call(.2), call(.2)])
         self.assertEqual(guest.until.call_count, 4)
 
@@ -647,7 +683,7 @@ class InstalledDesktop(unittest.TestCase):
         guest = Mock()
         guest.command.side_effect = respond
         with self.assertRaisesRegex(TimeoutError, 'after 1s: file'):
-            installer.wait_for_document(guest, 'file', 'text\n', timeout=1)
+            installer.wait_for_document(guest, installer.DesktopFile('file', 'text\n'), timeout=1)
         self.assertEqual(guest.command.call_count, 2)
         self.assertEqual(self.now, 1)
 
@@ -658,7 +694,7 @@ class InstalledDesktop(unittest.TestCase):
                 guest = Mock()
                 guest.command.side_effect = error
                 with self.assertRaises(type(error)) as raised:
-                    installer.wait_for_document(guest, 'file', 'text\n')
+                    installer.wait_for_document(guest, installer.DesktopFile('file', 'text\n'))
                 self.assertIs(raised.exception, error)
                 guest.command.assert_called_once()
                 self.sleep.assert_not_called()
