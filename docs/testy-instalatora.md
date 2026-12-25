@@ -53,14 +53,22 @@ ani manifestu.
 
 ## Instalacja desktopu w QEMU
 
+Przy instalacji z pełnego ISO kreator dla obu profili (CLI i desktop) otrzymuje
+cel `/dev/sda` i oznaczony dysk kontrolny `/dev/sdb` (32 MiB). Test porównuje
+SHA-256 całego obrazu `/dev/sdb` przed uruchomieniem maszyny i po jej zamknięciu.
+Zmiana choćby jednego bajtu przerywa kwalifikację przed inspekcją, weryfikacją
+i rozruchem. Komunikat wskazuje profil i `/dev/sdb`. Kontrola korzysta z tej
+samej sesji QEMU co instalacja. Próba awarii GPT desktopu odbywa się osobno.
+
+`make check-partitions-host` sprawdza dla każdego profilu cztery przypadki:
+brak zmian oraz zmianę bajtu przy starcie, podczas instalacji lub przy zamykaniu
+maszyny. Symulacja działa bez QEMU.
+
 `make check-installer-cli-from-desktop` (`--cli-from-desktop`) wybiera CLI
 w kreatorze pełnego ISO. Liczniki kopiowania i weryfikacji muszą odpowiadać
 `szpontinstall/cli.manifest`. Dla desktopu i nośnika wyłącznie CLI obowiązuje
 `etc/szpontinstall.manifest`. Po próbach odmowy instalacji z uszkodzonym
 manifestem test przywraca manifest CLI i instaluje system na `/dev/sda`.
-Porównuje SHA-256 całego obrazu sąsiedniego dysku `/dev/sdb` sprzed uruchomienia
-gościa i po jego zamknięciu. Zmiana choćby jednego bajtu przerywa kwalifikację
-przed inspekcją i rozruchem.
 
 Test sprawdza brak `startx` i `szpontdesktop` na Ext2 i dwukrotnie uruchamia
 `--verify-all` dla profilu CLI z pełnego ISO. Po rozruchu UEFI bez ISO potwierdza

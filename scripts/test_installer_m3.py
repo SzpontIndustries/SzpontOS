@@ -3,6 +3,7 @@
 from contextlib import nullcontext, redirect_stdout
 import hashlib
 from io import StringIO
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -164,18 +165,20 @@ class M3Desktop(unittest.TestCase):
         verify.assert_called_once_with(self.iso, image, 'cli-from-desktop', full_iso=True, profile='cli')
         boot.assert_called_once_with(self.build, image, 'guid', 'code', 'vars', 'installer-cli-from-desktop')
 
-    def test_cli_from_desktop_adjacent_disk(self):
-        for change in (None, 'startup', 'installation', 'shutdown'):
-            with self.subTest(change=change), tempfile.TemporaryDirectory(dir=self.build) as tmp, \
+    def test_desktop_iso_adjacent_disk(self):
+        for profile, change in product(('cli', 'desktop'), (None, 'startup', 'installation', 'shutdown')):
+            with self.subTest(profile=profile, change=change), tempfile.TemporaryDirectory(dir=self.build) as tmp, \
+                    patch.object(installer.tarfile, 'open'), \
                     patch.multiple(installer, Guest=DEFAULT, check_cli_manifest_refusal=DEFAULT,
                                    check_wizard_progress=DEFAULT, inspect=DEFAULT, check_cli_payload=DEFAULT,
+                                   wizard_gpt_failure=DEFAULT, check_desktop_payload=DEFAULT,
+                                   check_desktop_only=DEFAULT, partitions=DEFAULT, boot_variant=DEFAULT,
                                    verify_all_from_iso=DEFAULT, boot_installed_cli=DEFAULT) as mocks:
                 folder = Path(tmp)
                 image = folder / 'installed.img'
                 neighbor = folder / 'neighbor.img'
                 session = mocks['Guest'].return_value
                 guest = session.__enter__.return_value
-                guest.command.return_value = '2) Desktop'
                 mocks['inspect'].return_value = [None, {'partuuid': 'guid'}]
 
                 def modify(*args, **kwargs):
@@ -184,27 +187,50 @@ class M3Desktop(unittest.TestCase):
                         disk.write(b'\x01')
                     return DEFAULT
 
+                def install(command, timeout):
+                    # Keep the target small for the desktop corruption test's fingerprints.
+                    image.write_bytes(b'installed')
+                    if change == 'installation':
+                        modify()
+                    return '2) Desktop'
+
+                guest.command.side_effect = install
                 if change == 'startup':
                     session.__enter__.side_effect = modify
-                elif change == 'installation':
-                    guest.command.side_effect = modify
                 elif change == 'shutdown':
                     session.__exit__.side_effect = modify
 
-                error = self.assertRaisesRegex(RuntimeError, 'CLI installation.* /dev/sdb')
+                error = self.assertRaisesRegex(RuntimeError, f'{profile} installation.* /dev/sdb')
                 with error if change else nullcontext():
-                    installer.cli_from_desktop(self.iso, image, folder, 'code', 'vars')
+                    if profile == 'cli':
+                        installer.cli_from_desktop(self.iso, image, folder, 'code', 'vars')
+                    else:
+                        installer.desktop_install(self.iso, image, folder)
 
                 disks = [image, neighbor]
-                mocks['Guest'].assert_called_once_with(self.iso, 'installer-cli-from-desktop', disks, 512, desktop=True)
-                mocks['check_cli_manifest_refusal'].assert_called_once_with(guest, disks)
+                if profile == 'cli':
+                    name = 'installer-cli-from-desktop'
+                    mocks['check_cli_manifest_refusal'].assert_called_once_with(guest, disks)
+                    mocks['wizard_gpt_failure'].assert_not_called()
+                else:
+                    name = 'installer-desktop'
+                    mocks['check_cli_manifest_refusal'].assert_not_called()
+                    mocks['wizard_gpt_failure'].assert_called_once()
+                    medium, work, selected = mocks['wizard_gpt_failure'].call_args.args
+                    self.assertEqual((medium, work.parent, selected), (self.iso, folder, profile))
+                mocks['Guest'].assert_called_once_with(self.iso, name, disks, 512, desktop=True)
+                mocks['check_wizard_progress'].assert_called_once_with(self.iso, '2) Desktop', profile)
                 guest.poweroff.assert_called_once_with()
                 session.__exit__.assert_called_once_with(None, None, None)
-                for step in ('inspect', 'check_cli_payload', 'verify_all_from_iso', 'boot_installed_cli'):
-                    if change:
+                if change:
+                    for step in ('inspect', 'check_cli_payload', 'check_desktop_payload', 'verify_all_from_iso',
+                                 'boot_installed_cli', 'boot_variant'):
                         mocks[step].assert_not_called()
-                    else:
-                        mocks[step].assert_called_once()
+                else:
+                    mocks['inspect'].assert_called_once_with(self.build, image, folder)
+                    mocks[f'check_{profile}_payload'].assert_called_once()
+                    self.assertEqual(mocks['verify_all_from_iso'].call_count, 1 if profile == 'cli' else 2)
+                    mocks['boot_installed_cli' if profile == 'cli' else 'boot_variant'].assert_called_once()
 
     def test_desktop_profiles(self):
         for option, stage, editor in [('--desktop', 'desktop-uefi', True), ('--desktop-boot', 'desktop-boot', False)]:

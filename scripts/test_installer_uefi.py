@@ -304,11 +304,9 @@ def desktop_iso_wizard(iso, image, folder, profile):
     blank(image)
     choice = {"cli": 1, "desktop": 2}[profile]
     name = "installer-cli-from-desktop" if profile == "cli" else "installer-desktop"
-    disks = [image]
-    if profile == "cli":
-        neighbor = adjacent_disk(folder)
-        untouched = fingerprint(neighbor)
-        disks.append(neighbor)
+    neighbor = adjacent_disk(folder)
+    untouched = fingerprint(neighbor)
+    disks = [image, neighbor]
     with Guest(iso, name, disks, 512, desktop=True) as guest:
         if profile == "cli":
             check_cli_manifest_refusal(guest, disks)
@@ -316,8 +314,7 @@ def desktop_iso_wizard(iso, image, folder, profile):
         require("2) Desktop" in output, output)
         check_wizard_progress(iso, output, profile)
         guest.poweroff()
-    if profile == "cli":
-        require(fingerprint(neighbor) == untouched, "CLI installation from desktop ISO modified /dev/sdb")
+    require(fingerprint(neighbor) == untouched, f"{profile} installation from desktop ISO modified /dev/sdb")
     return inspect(iso.parent, image, folder)[1]["partuuid"]
 
 
