@@ -1415,6 +1415,9 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     variables = folder / f"{scenario}-vars.fd"
     sparse_copy(image, candidate)
     shutil.copyfile(template, variables)
+    size = candidate.stat().st_size
+    regions = outside_root_ranges(root, size, scenario, build / f"uefi-4cpu-installer-{scenario}-write.log")
+    baseline = {area: range_fingerprint(candidate, lo, hi, area) for area, lo, hi in regions}
     with UefiGuest(build, candidate, variables, code, 4, f"installer-{scenario}-write") as guest:
         check_running_root(guest, guid, "/dev/sda2")
         guest.command(f"echo {old} > {document}")
@@ -1438,6 +1441,11 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     snapshot = folder / f"{scenario}-root.img"
 
     def check_synced_files(phase):
+        actual_size = candidate.stat().st_size
+        require(actual_size == size, f"{phase} reboot: {scenario}: image size {size} -> {actual_size}")
+        for area, lo, hi in regions:
+            require(range_fingerprint(candidate, lo, hi, area) == baseline[area],
+                    f"{phase} reboot: {scenario}: modified {area} [{lo}, {hi})")
         sparse_range(candidate, snapshot, start, 0, length)
         for entry in files:
             try:
@@ -1782,6 +1790,13 @@ def verify_all(iso, image, parts):
             verify_all_from_iso(iso, candidate, variant, esp_changed=esp, root_changed=root)
 
 
+def outside_root_ranges(root, size, label, log):
+    start, end = root.get("start"), root.get("end")
+    require(type(start) is int and type(end) is int and 0 < start <= end and (end + 1) * 512 < size,
+            f"{label}: invalid root geometry: LBA {start}..{end}, size {size}; QEMU not started ({log})")
+    return [("before root", 0, start * 512), ("after root", (end + 1) * 512, size)]
+
+
 def range_fingerprint(image, start, end, region):
     digest = hashlib.sha256()
     # Avoid buffered read-ahead into an adjacent writable partition.
@@ -2053,12 +2068,8 @@ def checked_rescue_guest(build, candidate, variables, code, name, spare, label, 
     regions = [("whole disk", 0, size)]
     device = "/dev/sda" if spare is None else "/dev/sdb"
     if writable_root is not None:
-        start, end = writable_root.get("start"), writable_root.get("end")
         log = build / f"uefi-4cpu-{name}.log"
-        require(type(start) is int and type(end) is int and 0 < start <= end and (end + 1) * 512 < size,
-                f"{label}: {candidate.name} ({device}): invalid root geometry: LBA {start}..{end}, "
-                f"size {size}; QEMU not started ({log})")
-        regions = [("before root", 0, start * 512), ("after root", (end + 1) * 512, size)]
+        regions = outside_root_ranges(writable_root, size, f"{label}: {candidate.name} ({device})", log)
     disks = []
     if spare is not None:
         spare_size = spare.stat().st_size

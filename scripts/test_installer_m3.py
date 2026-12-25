@@ -754,7 +754,7 @@ class PowerLoss(unittest.TestCase):
             with self.subTest(fsync=fsync, fault=fault):
                 self.exercise(False, phase='after', fault=fault, fsync=fsync)
 
-    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False, reboot_offset=None):
+    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False, offset=None):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
         original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452) + b'outside root'
@@ -862,6 +862,18 @@ class PowerLoss(unittest.TestCase):
 
         if fault == 'unclean':
             second.__exit__.side_effect = leave_unclean
+        elif fault == 'outside':
+            def change_byte(*args):
+                if phase == 'before':
+                    barrier.assert_called_once()
+                else:
+                    second.poweroff.assert_called_once()
+                with candidate.open('r+b') as disk:
+                    disk.seek(offset)
+                    disk.write(bytes([original[offset] ^ 1]))
+
+            guest = first if phase == 'before' else second
+            guest.__exit__.side_effect = change_byte
 
         def run(args, **kwargs):
             if Path(args[0]).name != 'e2fsck':
@@ -891,10 +903,9 @@ class PowerLoss(unittest.TestCase):
                 barrier.assert_called_once()
                 first.poweroff.assert_not_called()
                 self.assertEqual(image.read_bytes()[512 + 1024 + 58], int(not dirty))
-                offset = reboot_offset if dirty else 512 + 1024 + 52  # s_mnt_count on normal boot
-                if offset is not None:
+                if not dirty or fault == 'root':
                     with image.open('r+b') as disk:
-                        disk.seek(offset)
+                        disk.seek(offset if dirty else 512 + 1024 + 52)  # s_mnt_count on normal boot
                         disk.write(b'\x01')
             return first if factory.call_count == 1 else second
 
@@ -919,7 +930,11 @@ class PowerLoss(unittest.TestCase):
             expected += 1
         check = call((uefi_tools.executable('e2fsck'), '-fn', snapshot), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT)
         self.assertEqual(fsck.call_args_list, [check] * expected)
-        if fault == 'root':
+        if fault == 'outside':
+            region = 'before root [0, 512)' if offset < 512 else f'after root [2048, {len(original)})'
+            self.assertIn(f'{scenario}: modified {region}', str(error.exception))
+            self.assertEqual(checks, [] if phase == 'before' else complete)
+        elif fault == 'root':
             self.assertIn(f'{scenario}: rescue modified dirty Ext2 root', str(error.exception))
             self.assertEqual(checks, complete * 2)
         elif error:
@@ -954,12 +969,12 @@ class PowerLoss(unittest.TestCase):
     def test_rescue_rejects_changes_at_root_edges(self):
         for fsync, offset in product((True, False), (512, 2047)):
             with self.subTest(fsync=fsync, offset=offset):
-                self.exercise(True, phase='after', fault='root', fsync=fsync, reboot_offset=offset)
+                self.exercise(True, phase='after', fault='root', fsync=fsync, offset=offset)
 
-    def test_rescue_ignores_changes_outside_root(self):
-        for fsync, offset in product((True, False), (511, 2048)):
-            with self.subTest(fsync=fsync, offset=offset):
-                self.exercise(True, fsync=fsync, reboot_offset=offset)
+    def test_writes_outside_root(self):
+        for dirty, fsync, phase, offset in product((True, False), (True, False), ('before', 'after'), (511, 2048)):
+            with self.subTest(dirty=dirty, fsync=fsync, phase=phase, offset=offset):
+                self.exercise(dirty, phase=phase, fault='outside', fsync=fsync, offset=offset)
 
     def test_control_loss(self):
         faults = ('missing', 'short', 'changed')
