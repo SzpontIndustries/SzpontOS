@@ -686,9 +686,10 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
     r->detail = install_repair_read_gpt(reader, r->plan, metadata);
     if (r->detail) return INSTALL_UNSAFE;
     if (!published_layout(list, count, d->name, r->plan, metadata)) return INSTALL_CHANGED;
+    const device_t *esp = NULL;
     for (int i = 0; i < count; ++i) {
-        const device_t *esp = &list[i];
-        if (esp->disk != d || esp->partition != 1) continue;
+        if (list[i].disk != d || list[i].partition != 1) continue;
+        esp = &list[i];
         for (int j = 0; j < count; ++j) {
             if (i != j && !strcasecmp(esp->partuuid, list[j].partuuid)) {
                 r->detail = "Ambiguous ESP PARTUUID";
@@ -696,11 +697,12 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
             }
         }
     }
+    if (!esp) return INSTALL_CHANGED;
     if (r->reinstalling && !*r->home_path) {
         r->detail = "Reinstallation requires a separate /home partition";
         return INSTALL_UNSAFE;
     }
-    install_repair_t op = {.result = r, .disk = d, .metadata = metadata,
+    install_repair_t op = {.result = r, .disk = d, .esp = esp, .metadata = metadata,
                            .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate};
     install_error_t error = inspect_root(run, target, NULL);
     if (r->reinstalling && *target == TARGET_PRIVATE) {

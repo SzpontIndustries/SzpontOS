@@ -202,6 +202,7 @@ static void scan_gpt(block_device_t *disk, uint8_t *sector, partition_result_t *
         block_device_t *part = add_partition(disk, result, i + 1, entry->first, entry->last);
         if (!part) goto out;
         format_guid(part->partuuid, entry->guid);
+        memcpy(part->gpt_type, entry->type, sizeof(part->gpt_type));
         part->read_only = (entry->attributes & (1ULL << 60)) != 0;
     }
     result->status = primary && backup ? PARTITION_GPT : PARTITION_GPT_DEGRADED;

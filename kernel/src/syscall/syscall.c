@@ -190,15 +190,10 @@ static uint64_t user_protection(int prot) {
 
 /* Block operations may sleep. Stage transfers in bounded kernel memory so
  * drivers never retain a userspace address across an I/O completion. */
-static ssize_t block_user_io(file_descriptor_t *file, uintptr_t user, size_t count, off_t off, bool write, bool append) {
+static ssize_t staged_user_io(file_descriptor_t *file, uintptr_t user, size_t count, off_t off, bool write, bool append) {
     vfs_node_t *node = file->node;
     if ((write && (file->flags & 3) == O_RDONLY) || (!write && (file->flags & 3) == O_WRONLY))
         return -9;
-    /* Check the entire raw write before splitting it into staging buffers. */
-    if (node->flags == VFS_TYPE_BLOCKDEVICE && write && count) {
-        if (off < 0) return -22;
-        if ((uint64_t)off >= node->length || count > node->length - off) return -28;
-    }
     size_t capacity = MIN(count, 128UL * 1024);
     void *tmp = kmalloc(capacity);
     if (!tmp) return -12;
@@ -211,7 +206,7 @@ static ssize_t block_user_io(file_descriptor_t *file, uintptr_t user, size_t cou
             break;
         }
         if (write && node->flags == VFS_TYPE_BLOCKDEVICE)
-            result = block_file_write(file, off + done, n, tmp);
+            result = block_file_write_locked(file, off + done, n, tmp);
         else if (append) result = node->ops->append(node, n, tmp, &file->offset);
         else result = write ? node->ops->write(node, off + done, n, tmp) : node->ops->read(node, off + done, n, tmp);
         if (result <= 0) break;
@@ -224,6 +219,17 @@ static ssize_t block_user_io(file_descriptor_t *file, uintptr_t user, size_t cou
     }
     kfree(tmp);
     return done ? (ssize_t)done : result;
+}
+
+static ssize_t block_user_io(file_descriptor_t *file, uintptr_t user, size_t count, off_t off, bool write, bool append) {
+    bool raw = write && file->node->flags == VFS_TYPE_BLOCKDEVICE;
+    if (raw) {
+        int rc = block_file_write_begin(file, off, count);
+        if (rc) return rc;
+    }
+    ssize_t result = staged_user_io(file, user, count, off, write, append);
+    if (raw) block_file_write_end(file);
+    return result;
 }
 
 static int64_t sys_read(int fd, void *buf, size_t count) {
@@ -2744,6 +2750,36 @@ static int64_t sys_readv(int fd, const struct iovec_k *iov, int iovcnt) {
     return total;
 }
 
+/* Pin one open description and snapshot one offset for the entire vector.
+ * Calling sys_write for each element would let a valid prefix reach the ESP
+ * before discovering that a later element crosses its end. */
+static ssize_t block_writev(file_descriptor_t *file, const struct iovec_k *iov, int count) {
+    off_t start = file->offset;
+    size_t length = 0;
+    for (int i = 0; i < count; ++i) {
+        if (iov[i].iov_len > INT64_MAX - length) return -22;
+        length += iov[i].iov_len;
+    }
+    if (!length) return 0;
+    int rc = block_file_write_begin(file, start, length);
+    if (rc) return rc;
+    ssize_t done = 0;
+    for (int i = 0; i < count; ++i) {
+        size_t n = iov[i].iov_len;
+        if (!n) continue;
+        ssize_t bytes = staged_user_io(file, (uintptr_t)iov[i].iov_base, n, start + done, true, false);
+        if (bytes < 0) {
+            if (!done) done = bytes;
+            break;
+        }
+        done += bytes;
+        if ((size_t)bytes < n) break;
+    }
+    if (done > 0) file->offset = start + done;
+    block_file_write_end(file);
+    return done;
+}
+
 static int64_t sys_writev(int fd, const struct iovec_k *iov, int iovcnt) {
     if (!iov || iovcnt <= 0)
         return 0;
@@ -2752,6 +2788,13 @@ static int64_t sys_writev(int fd, const struct iovec_k *iov, int iovcnt) {
     struct iovec_k kiov[128];
     if (!get_user_buffer(kiov, iov, iovcnt * sizeof(struct iovec_k)))
         return -14; /* -EFAULT */
+    file_descriptor_t *file = fd_get(sched_get_current_process(), fd);
+    if (file && file->node && file->node->flags == VFS_TYPE_BLOCKDEVICE) {
+        ssize_t result = block_writev(file, kiov, iovcnt);
+        fd_release(file);
+        return result;
+    }
+    if (file) fd_release(file);
     int64_t total = 0;
     for (int i = 0; i < iovcnt; i++) {
         if (!kiov[i].iov_base || kiov[i].iov_len == 0)
@@ -3228,6 +3271,11 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
             if (proc->euid) rc = -1;
             else if (!copy_from_user(&layout, (uintptr_t)argp, sizeof(layout))) rc = -14;
             else rc = block_reserve_layout(file, &layout);
+        } else if (request == SZPONT_BLK_RESERVE_ESP_REPAIR) {
+            struct szpont_blk_esp_repair pin;
+            if (proc->euid) rc = -1;
+            else if (!copy_from_user(&pin, (uintptr_t)argp, sizeof(pin))) rc = -14;
+            else rc = block_reserve_esp_repair(file, &pin);
         } else if (request == SZPONT_BLK_RESCAN_RESERVED)
             rc = block_rescan_reserved(file);
         else if (request == SZPONT_BLK_GET_RESERVED_INFO) {
@@ -3241,7 +3289,8 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
     }
 
     if (request == SZPONT_BLK_GET_RESERVED_INFO || request == SZPONT_BLK_RESCAN_RESERVED ||
-        request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT) return -9;
+        request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT ||
+        request == SZPONT_BLK_RESERVE_ESP_REPAIR) return -9;
     if (fd == 0 || fd == 1 || fd == 2) {
         return tty_ioctl(request, argp, false);
     }

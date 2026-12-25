@@ -97,6 +97,7 @@ int block_preflight_partitions(const block_device_t *disk, block_device_t *parts
 static void init_device_runtime(block_device_t *dev) {
     dev->mounted = false;
     dev->owner = NULL;
+    dev->repair_esp = NULL;
     dev->replace_map = false;
     dev->retired_at = 0;
     dev->partition_generation = 1;
@@ -276,7 +277,7 @@ static int register_batch(const block_device_t *disk, block_device_t *parts, siz
     spinlock_acquire(&block_namespace_lock);
     rc = check_registry_locked(disk, children, count, replace != NULL);
     if (!rc && owner) {
-        if (parent->owner != owner || file_device(owner) != parent) rc = -13;
+        if (parent->owner != owner || parent->repair_esp || file_device(owner) != parent) rc = -13;
         else if (mounted_range(parent, 0, parent->sector_count * parent->sector_size)) rc = -16;
         else rc = reservation_access(owner, parent);
         if (!rc && replace && (!parent->replace_map || parent->partition_table != PARTITION_STALE)) rc = -13;
@@ -370,7 +371,8 @@ int block_rescan_reserved(file_descriptor_t *file) {
     block_device_t *disk = file_device(file);
     begin_io(disk);
     spinlock_acquire(&registry_lock);
-    if (has_children_locked(disk) && !(disk->replace_map && disk->partition_table == PARTITION_STALE))
+    if (disk->repair_esp) rc = -13;
+    else if (has_children_locked(disk) && !(disk->replace_map && disk->partition_table == PARTITION_STALE))
         rc = -17;
     spinlock_release(&registry_lock);
     if (!rc) rc = partition_scan_reserved_locked(file, disk);
@@ -378,7 +380,34 @@ int block_rescan_reserved(file_descriptor_t *file) {
     return rc;
 }
 
-static int reserve_disk(file_descriptor_t *file, bool replace, uint64_t generation, size_t slots) {
+/* Both locks held. Count all live ESPs, including read-only ones, before
+ * comparing the caller's expectation. Never select an extent by UUID alone. */
+static int pin_esp_locked(block_device_t *disk, const struct szpont_blk_esp_repair *pin) {
+    static const uint8_t esp_type[16] = {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,
+                                         0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b};
+    if (disk->partition_table != PARTITION_GPT || disk->write_generation != pin->write_generation)
+        return -11;
+    const block_device_t *esp = NULL;
+    for (size_t i = 0; i < device_count; ++i) {
+        const block_device_t *part = devices[i];
+        if (!part->parent || part->retired_at) continue;
+        if (part->parent == disk && !memcmp(part->gpt_type, esp_type, sizeof(esp_type))) {
+            if (esp) return -22;
+            esp = part;
+        } else if (!memcmp(part->partuuid, pin->partuuid, sizeof(pin->partuuid))) return -22;
+    }
+    if (!esp || esp->partition != pin->partition || esp->start_lba != pin->start_lba ||
+        esp->sector_count != pin->sector_count || memcmp(esp->partuuid, pin->partuuid, sizeof(pin->partuuid)))
+        return -11;
+    if (esp->read_only) return -30;
+    if (esp->start_lba < disk->data_begin || esp->start_lba >= disk->data_end ||
+        esp->sector_count > disk->data_end - esp->start_lba) return -22;
+    disk->repair_esp = esp;
+    return 0;
+}
+
+static int reserve_disk(file_descriptor_t *file, bool replace, uint64_t generation, size_t slots,
+                        const struct szpont_blk_esp_repair *repair) {
     block_device_t *disk = file_device(file);
     int rc = reservation_access(file, disk);
     if (rc) return rc;
@@ -387,10 +416,11 @@ static int reserve_disk(file_descriptor_t *file, bool replace, uint64_t generati
      * The syscall pins file; the disk must not take a circular reference. */
     begin_io(disk);
     spinlock_acquire(&registry_lock);
-    bool busy = (disk->owner && disk->owner != file) ||
+    bool busy = (disk->owner && (disk->owner != file || disk->repair_esp || repair)) ||
                 mounted_range(disk, 0, disk->sector_count * disk->sector_size);
     if (busy) rc = -16;
     else if (generation && generation != disk->partition_generation) rc = -11; /* EAGAIN: refresh selection */
+    else if (repair) rc = pin_esp_locked(disk, repair);
     else if (generation && !slots && (disk->partition_table != PARTITION_GPT ||
              !has_children_locked(disk) || disk->replace_map)) rc = -22;
     else if (slots && !replace && has_children_locked(disk)) rc = -17;
@@ -413,19 +443,25 @@ static int reserve_disk(file_descriptor_t *file, bool replace, uint64_t generati
 }
 
 int block_reserve(file_descriptor_t *file) {
-    return reserve_disk(file, false, 0, 0);
+    return reserve_disk(file, false, 0, 0, NULL);
 }
 
 int block_reserve_replace(file_descriptor_t *file) {
-    return reserve_disk(file, true, 0, 0);
+    return reserve_disk(file, true, 0, 0, NULL);
 }
 
 int block_reserve_layout(file_descriptor_t *file, const struct szpont_blk_layout *layout) {
     if (layout->generation && layout->replace == SZPONT_BLK_KEEP_GPT && !layout->partitions)
-        return reserve_disk(file, false, layout->generation, 0);
+        return reserve_disk(file, false, layout->generation, 0, NULL);
     if (!layout->generation || layout->replace > 1 || layout->partitions < 2 || layout->partitions > 3)
         return -22;
-    return reserve_disk(file, layout->replace, layout->generation, layout->partitions);
+    return reserve_disk(file, layout->replace, layout->generation, layout->partitions, NULL);
+}
+
+int block_reserve_esp_repair(file_descriptor_t *file, const struct szpont_blk_esp_repair *pin) {
+    if (!pin->generation || !pin->write_generation || !pin->partition || !pin->sector_count ||
+        strnlen(pin->partuuid, sizeof(pin->partuuid)) != 36) return -22;
+    return reserve_disk(file, false, pin->generation, 0, pin);
 }
 
 void block_release_reservation(file_descriptor_t *file) {
@@ -434,6 +470,7 @@ void block_release_reservation(file_descriptor_t *file) {
     spinlock_acquire(&registry_lock);
     if (disk->owner == file) {
         disk->owner = NULL;
+        disk->repair_esp = NULL;
         disk->reserved_slots = 0;
         disk->replace_map = false;
     }
@@ -508,6 +545,41 @@ int block_flush(block_device_t *dev) {
     return rc;
 }
 
+/* Check physical bytes before any splitting or sector read-modify-write.
+ * GPT bounds are sector aligned, so every touched sector is also contained. */
+static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t offset, size_t size) {
+    if (!dev || offset < 0) return -22;
+    uint64_t capacity = dev->sector_count * dev->sector_size;
+    if ((uint64_t)offset >= capacity || size > capacity - offset) return -28;
+    block_device_t *disk = disk_of(dev);
+    spinlock_acquire(&registry_lock);
+    const block_device_t *esp = disk->repair_esp;
+    int rc = 0;
+    if ((disk->owner && disk->owner != file) || mounted_range(dev, offset, size)) rc = -16;
+    else if (esp) {
+        uint64_t start = dev->start_lba * dev->sector_size + offset;
+        uint64_t first = esp->start_lba * disk->sector_size;
+        uint64_t end = first + esp->sector_count * disk->sector_size;
+        if (start < first || start >= end || size > end - start) rc = -13;
+    }
+    spinlock_release(&registry_lock);
+    return rc;
+}
+
+int block_file_write_begin(file_descriptor_t *file, off_t offset, size_t size) {
+    block_device_t *dev = file_device(file);
+    if (!dev) return -19;
+    if ((file->flags & 3) == O_RDONLY) return -9;
+    begin_io(dev);
+    int rc = check_raw_write(dev, file, offset, size);
+    if (rc) end_io(dev);
+    return rc;
+}
+
+void block_file_write_end(file_descriptor_t *file) {
+    end_io(file->node->device_data);
+}
+
 static ssize_t byte_io(block_device_t *dev, off_t offset, size_t size, uint8_t *buf, bool writing,
                        file_descriptor_t *file) {
     if (!dev || !buf || offset < 0) return -22;
@@ -523,18 +595,16 @@ static ssize_t byte_io(block_device_t *dev, off_t offset, size_t size, uint8_t *
         scratch = kmalloc(sector);
         if (!scratch) return -12;
     }
-    begin_io(dev);
+    /* A file writer already holds the slot for the entire staged request. */
+    if (!file) begin_io(dev);
     size_t done = 0;
     int rc = 0;
     if (writing) {
-        spinlock_acquire(&registry_lock);
-        file_descriptor_t *owner = disk_of(dev)->owner;
-        bool busy = (owner && owner != file) || mounted_range(dev, offset, size);
-        spinlock_release(&registry_lock);
-        if (busy) {
-            end_io(dev);
+        rc = check_raw_write(dev, file, offset, size);
+        if (rc) {
+            if (!file) end_io(dev);
             kfree(scratch);
-            return -16;
+            return rc;
         }
     }
     while (done < size) {
@@ -558,7 +628,7 @@ static ssize_t byte_io(block_device_t *dev, off_t offset, size_t size, uint8_t *
         if (rc) break;
         done += bytes;
     }
-    end_io(dev);
+    if (!file) end_io(dev);
     kfree(scratch);
     return done ? (ssize_t)done : rc;
 }
@@ -571,6 +641,15 @@ ssize_t block_write_bytes(block_device_t *dev, off_t offset, size_t size, const 
     return byte_io(dev, offset, size, (uint8_t *)buf, true, NULL);
 }
 
-ssize_t block_file_write(file_descriptor_t *file, off_t offset, size_t size, const void *buf) {
+ssize_t block_file_write_locked(file_descriptor_t *file, off_t offset, size_t size, const void *buf) {
     return byte_io(file_device(file), offset, size, (uint8_t *)buf, true, file);
+}
+
+ssize_t block_file_write(file_descriptor_t *file, off_t offset, size_t size, const void *buf) {
+    if (!size) return 0;
+    int rc = block_file_write_begin(file, offset, size);
+    if (rc) return rc;
+    ssize_t result = block_file_write_locked(file, offset, size, buf);
+    block_file_write_end(file);
+    return result;
 }

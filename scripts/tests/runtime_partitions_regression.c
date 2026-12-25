@@ -48,6 +48,7 @@ static block_device_t disk = {.name = "sda", .sector_count = 100000, .sector_siz
     .max_sectors = 32, .read_blocks = read_disk, .write_blocks = write_disk};
 static const block_device_t layout[] = {
     {.name = "sda1", .parent = &disk, .partition = 1, .start_lba = 256, .sector_count = 16384,
+     .gpt_type = {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,0xba,0x4b,0,0xa0,0xc9,0x3e,0xc9,0x3b},
      .partuuid = "12345678-9abc-def0-1234-56789abcdef1"},
     {.name = "sda2", .parent = &disk, .partition = 2, .start_lba = 16640, .sector_count = 80000,
      .partuuid = "12345678-9abc-def0-1234-56789abcdef2"},
@@ -265,6 +266,29 @@ int main(int argc, char **argv) {
     attr(lookup(g_block_dir, "sda2"), "mounted", "1\n");
     assert(block_reserve_replace(&owner) == -EBUSY);
     block_release_mount(block_device_get("sda2"));
+
+    struct szpont_blk_esp_repair repair = {.generation = disk.partition_generation,
+        .write_generation = disk.write_generation, .partition = 1, .start_lba = layout[0].start_lba,
+        .sector_count = layout[0].sector_count};
+    strcpy(repair.partuuid, layout[0].partuuid);
+    ++repair.generation;
+    assert(block_reserve_esp_repair(&owner, &repair) == -EAGAIN && !disk.owner);
+    --repair.generation;
+    assert(!block_reserve_esp_repair(&owner, &repair));
+    assert(block_reserve(&owner) == -EBUSY && block_reserve_replace(&owner) == -EBUSY);
+    assert(block_rescan_reserved(&owner) == -EACCES && !block_claim_mount(block_device_get("sda2")));
+    off_t end = layout[1].start_lba * disk.sector_size;
+    media = calloc(1, end + disk.sector_size);
+    uint8_t value = 42;
+    assert(media && block_file_write(&owner, 0, 1, &value) == -EACCES);
+    assert(block_file_write_begin(&owner, end - 131072, 131073) == -EACCES);
+    assert(block_file_write(&owner, end - 1, 2, &value) == -EACCES);
+    assert(block_write_bytes(block_device_get("sda1"), 0, 1, &value) == -EBUSY);
+    assert(disk.write_generation == repair.write_generation && !reads && !disk.busy);
+    assert(block_file_write(&owner, end - 1, 1, &value) == 1 && media[end - 1] == value && !media[end]);
+    block_release_reservation(&owner);
+    free(media);
+    media = NULL;
 
     /* A new map reuses one name, removes another and adds a third. Failed
      * staging must leave both namespaces intact. Never retarget old opens. */

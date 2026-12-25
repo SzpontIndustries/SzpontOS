@@ -34,15 +34,19 @@ const char *install_repair_read_gpt(int fd, layout_t p, uint8_t metadata[INSTALL
 
 static install_error_t repair_reserved(const install_repair_t *op, int fd, const esp_image_t *image) {
     install_result_t *r = op->result;
-    struct szpont_blk_layout pin = {.generation = op->disk->generation, .replace = SZPONT_BLK_KEEP_GPT};
-    if (ioctl(fd, SZPONT_BLK_RESERVE_LAYOUT, &pin)) {
+    layout_t p = r->plan;
+    struct szpont_blk_esp_repair pin = {
+        .generation = op->disk->generation, .write_generation = op->disk->write_generation,
+        .partition = op->esp->partition, .start_lba = p.esp_start, .sector_count = p.root_start - p.esp_start
+    };
+    memcpy(pin.partuuid, op->esp->partuuid, sizeof(pin.partuuid));
+    if (ioctl(fd, SZPONT_BLK_RESERVE_ESP_REPAIR, &pin)) {
         if (errno == EAGAIN) return INSTALL_CHANGED;
-        r->detail = "Cannot reserve existing GPT; disk busy or unavailable";
+        r->detail = "Cannot reserve existing ESP; disk busy or unavailable";
         return INSTALL_RESERVATION;
     }
     op->stage(op->context, STAGE_REVALIDATE);
     uint8_t current[INSTALL_GPT_MAX];
-    layout_t p = r->plan;
     r->detail = install_repair_read_gpt(fd, p, current);
     if (r->detail || memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector))
         return INSTALL_CHANGED;

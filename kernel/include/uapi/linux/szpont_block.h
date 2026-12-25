@@ -47,4 +47,17 @@ struct szpont_blk_layout {
  * or granting permission to replace its children. */
 #define SZPONT_BLK_KEEP_GPT 2U
 
+/* Root, writable whole disk. All fields identify the expected existing ESP;
+ * only the kernel's published GPT defines the writable extent. No rescan or
+ * change of reservation is allowed until the last description reference. */
+struct szpont_blk_esp_repair {
+    uint64_t generation;
+    uint64_t write_generation;
+    uint64_t start_lba;
+    uint64_t sector_count;
+    uint32_t partition;
+    char partuuid[37]; /* canonical lowercase GPT UUID including NUL */
+};
+#define SZPONT_BLK_RESERVE_ESP_REPAIR 0x12f5UL
+
 #endif

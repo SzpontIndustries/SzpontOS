@@ -8,6 +8,7 @@ const char *install_repair_read_gpt(int fd, layout_t plan, uint8_t metadata[INST
 typedef struct {
     install_result_t *result;
     const device_t *disk;
+    const device_t *esp;
     const uint8_t *metadata;
     const esp_file_t *files;
     int reader;
