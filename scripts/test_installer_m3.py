@@ -3802,6 +3802,66 @@ class M3Reporting(unittest.TestCase):
         self.now += 0.5
         raise RuntimeError('stopped')
 
+    def test_image_read_costs(self):
+        def check(iso, image):
+            image.write_bytes(b'x' * 2048)
+            ranges = installer.outside_root_ranges({'start': 1, 'end': 2}, 2048, 'test', 'log')
+            disks = [(image, '/dev/sda', 2048, ranges)]
+            before = installer.image_baseline(disks)
+            self.assertIsNone(installer.image_diagnostics(disks, before, 'test', 'log'))
+            self.assertEqual(installer.fingerprint(image), hashlib.sha256(b'x' * 2048).digest())
+
+        self.steps['preflight'].side_effect = check
+        with patch.object(time, 'monotonic_ns', side_effect=range(0, 10000, 7)):
+            installer.qualify_m3(self.iso, self.test_iso)
+        data = self.snapshot()
+        inputs = [*self.inputs, *self.firmware]
+        size = sum(p.stat().st_size for p in inputs)
+        initial = data['preflight_reads']
+        self.assertEqual(initial, data['stages'][-1]['image_reads'])
+        self.assertEqual([r['path'] for r in initial['ranges']], list(map(str, inputs)))
+        self.assertEqual((initial['bytes'], initial['operations']), (size, 2 * len(inputs)))
+        self.assertEqual(data['stages'][0]['image_reads'],
+                         dict(bytes=0, operations=0, duration_ns=0, ranges=[]))
+        stage = data['stages'][1]['image_reads']
+        self.assertEqual([(r['region'], r['start'], r['end']) for r in stage['ranges']],
+                         [('before root', 0, 512), ('after root', 1536, 2048)] * 2 + [('whole disk', 0, None)])
+        self.assertTrue(all(r['complete'] for r in stage['ranges']))
+        self.assertEqual((stage['bytes'], stage['operations'], stage['duration_ns']), (4096, 6, 42))
+        operations = 4 * len(inputs) + 6
+        self.assertEqual(data['image_reads'], dict(bytes=2 * size + 4096, operations=operations,
+                                                  duration_ns=operations * 7))
+
+    def test_partial_image_read_failure(self):
+        for cause in (OSError('disk error'), KeyboardInterrupt()):
+            def check(iso, image):
+                disk = MagicMock()
+                disk.read.side_effect = [b'abc', cause]
+                with patch.object(Path, 'open', return_value=nullcontext(disk)):
+                    installer.fingerprint(image)
+
+            self.steps['preflight'].side_effect = check
+            with self.subTest(cause=cause), self.assertRaises(SystemExit) as error:
+                installer.qualify_m3(self.iso, self.test_iso)
+            self.assertIs(error.exception.__cause__, cause)
+            data = self.snapshot()
+            self.assertEqual((data['status'], data['current_stage'], data['error']),
+                             ('FAIL', 'preflight-install', str(cause) or 'KeyboardInterrupt'))
+            read, = data['stages'][-1]['image_reads']['ranges']
+            self.assertEqual((read['bytes'], read['operations'], read['complete']), (3, 2, False))
+            self.assertEqual(data['image_reads']['bytes'], data['preflight_reads']['bytes'] + 3)
+
+    def test_short_range_read(self):
+        def check(iso, image):
+            image.write_bytes(b'abc')
+            installer.range_fingerprint(image, 1, 4, 'after root')
+
+        self.steps['preflight'].side_effect = check
+        with self.assertRaisesRegex(SystemExit, 'unexpected EOF in after root at image byte 3'):
+            installer.qualify_m3(self.iso, self.test_iso)
+        read, = self.snapshot()['stages'][-1]['image_reads']['ranges']
+        self.assertEqual((read['bytes'], read['operations'], read['complete']), (2, 1, False))
+
     def test_workspace_create_failure(self):
         with patch.object(tempfile, 'TemporaryDirectory', side_effect=OSError('disk full')):
             with self.assertRaisesRegex(SystemExit, '^FAIL M3 workspace-create: disk full'):

@@ -823,7 +823,23 @@ Etap `cli-from-desktop` obejmuje instalację CLI, kontrolę izolacji profilu, we
 - `firmware` zawiera wpisy `OVMF_CODE` i `OVMF_VARS` z rzeczywistą ścieżką `path` i początkową sumą `sha256` (64 cyfry szesnastkowe, przed obliczeniem `null`). Jeśli nie udało się ustalić pary, sekcja jest pusta. `OVMF_VARS` oznacza niezmienny szablon. QEMU zapisuje zmienne w prywatnych kopiach, których `input-integrity` nie porównuje.
 - `isos` opisuje obrazy ISO, a `references` zawiera wpisy `kernel` (`szpontos-kernel`) i `initramfs` (`initramfs.tar`) dla każdego profilu. Klucze obu sekcji to `cli` i `interruption` dla `--m3` lub `desktop` dla pełnego ISO (także przy `--cli-from-desktop`). Każdy plik ma pola `path` i `sha256` (początkowa suma lub `null` przed jej obliczeniem).
 - `started_at` to czas startu w sekundach Unix, `duration_s` to czas od startu do ostatniej aktualizacji mierzony zegarem monotonicznym. `status` przyjmuje `RUNNING`, `PASS`, `FAIL` lub `BLOCKED` (blokada w `preflight`). `current_stage` wskazuje etap aktywny lub zakończony błędem, `error` podaje przyczynę; brak wartości oznacza `null`.
-- `stages` zawiera rozpoczęte etapy w kolejności wykonania, każdy z polami `name`, `status`, `duration_s`, `artifacts` (lista ścieżek z `Logs`) i `error`. Po nagłym zatrzymaniu procesu ostatni wpis `RUNNING` z `duration_s: null` wskazuje niedokończony etap. Wyniki wcześniejszych etapów pozostają w raporcie.
+- `stages` zawiera rozpoczęte etapy w kolejności wykonania, każdy z polami `name`, `status`, `duration_s`, `artifacts` (lista ścieżek z `Logs`), `image_reads` i `error`. Po nagłym zatrzymaniu procesu ostatni wpis `RUNNING` z `duration_s: null` wskazuje niedokończony etap. Wyniki wcześniejszych etapów pozostają w raporcie.
+
+**Koszt odczytów SHA-256.** Główne pole `image_reads` sumuje liczniki z `preflight_reads`
+i wszystkich `stages[].image_reads`, w tym `input-integrity`. `bytes` oznacza liczbę
+faktycznie zwróconych bajtów logicznych (także zer z dziur w plikach rzadkich),
+`operations` liczy wywołania `read()` łącznie z EOF, błędem i przerwaniem, a `duration_ns`
+sumuje ich czas w nanosekundach według zegara monotonicznego. Pomiar nie obejmuje
+otwierania pliku, `seek`, obliczeń SHA-256, innych kontroli zawartości ani I/O QEMU.
+
+`preflight_reads` i `stages[].image_reads` zawierają też listę `ranges` w kolejności
+prób obliczenia sumy. Każdy wpis ma te same trzy liczniki, `path`, opis `region`,
+bajtowy zakres `[start, end)` (`end: null` oznacza odczyt do EOF) i `complete`.
+Przykładowo dwa zakresy `before root` i `after root` pomijają zapisywalny root.
+Powtórne kontrole liczą się osobno. `complete: false` zachowuje koszt nieukończonej
+próby; przy błędzie otwarcia liczniki są zerowe. Ukończenie odczytu nie oznacza
+zgodności sum. Etap bez odczytów ma zera i `ranges: []`. Dane odzwierciedlają
+ostatnią atomowo opublikowaną migawkę, bez zapisu raportu po każdym bloku.
 
 Narzędzia hosta mają domyślnie 15 s na wywołanie (m.in. `debugfs`, `mtype`, odczyt rewizji Git i wersji QEMU). Kontrola ESP przez `fsck.fat` ma 60 s, a `e2fsck` i kopiowanie przez `cp`, `dd` lub `mcopy` — 120 s. Jawne limity mają pierwszeństwo, np. 5 s na próbę `cp` w preflight i 30 s na kontrolę FAT po błędzie instalacji.
 

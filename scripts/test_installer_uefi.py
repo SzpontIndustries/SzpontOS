@@ -2463,6 +2463,13 @@ def m3_digest(path):
         raise OSError(f"cannot fingerprint {path}: {exc}") from exc
 
 
+def m3_input_reads(paths):
+    """Use the same ordered, measured full-file reads for both integrity passes."""
+    for profile, files in paths.items():
+        for kind, path in files.items():
+            yield profile, kind, path, m3_digest(path)
+
+
 def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False, gui=False):
     run_start = time.monotonic()
     media = {"desktop": iso} if test_iso is None else {"cli": iso, "interruption": test_iso}
@@ -2487,7 +2494,7 @@ def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False, gui=False
 
 def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
     build = iso.parent
-    baseline = []
+    baseline = {}
     # Even a BLOCKED report must wait until all known firmware paths are safe.
     dependency_error = None
     try:
@@ -2508,11 +2515,9 @@ def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
         except (OSError, subprocess.SubprocessError):
             pass  # A source archive may lack Git metadata.
         m3_check_media(iso, test_iso)
-        for profile, files in paths.items():
-            for kind, path in files.items():
-                digest = m3_digest(path)
-                baseline.append((path, digest))
-                report.record_digest(profile, kind, digest)
+        for profile, kind, path, digest in m3_input_reads(paths):
+            baseline[profile, kind] = digest
+            report.record_digest(profile, kind, digest)
 
     if gui:
         m3_gui_stages(iso, firmware, report.stage)
@@ -2529,8 +2534,8 @@ def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
     else:
         m3_cli_stages(iso, test_iso, firmware, report.stage)
     with report.stage("input-integrity"):
-        for path, digest in baseline:
-            require(m3_digest(path) == digest, f"SHA-256 changed: {path}")
+        for profile, kind, path, digest in m3_input_reads(paths):
+            require(digest == baseline[profile, kind], f"SHA-256 changed: {path}")
     report.finish()
 
 

@@ -10,6 +10,13 @@ import sys
 import tempfile
 import time
 
+from image_integrity import collect_reads
+
+
+def read_totals(entries):
+    return {key: sum(entry[key] for entry in entries)
+            for key in ("bytes", "operations", "duration_ns")}
+
 
 @contextmanager
 def lock_m3_directories(directories):
@@ -42,6 +49,7 @@ class M3Report:
         }
         self._data = {
             "version": 1, "revision": None, "started_at": time.time(), "stages": [],
+            "preflight_reads": {"ranges": []},
             "firmware": {},
             "isos": {profile: files["iso"] for profile, files in self._inputs.items()},
             "references": {profile: {k: v for k, v in files.items() if k != "iso"}
@@ -49,6 +57,11 @@ class M3Report:
         }
 
     def _publish(self, status, current=None, error=None):
+        # Recompute from the snapshot so repeated publications never double count.
+        groups = [self._data["preflight_reads"], *(s["image_reads"] for s in self._data["stages"])]
+        for group in groups:
+            group.update(read_totals(group["ranges"]))
+        self._data["image_reads"] = read_totals(groups)
         self._data.update(status=status, current_stage=current, error=error,
                           duration_s=time.monotonic() - self._start)
         tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
@@ -71,7 +84,8 @@ class M3Report:
     @contextmanager
     def preflight(self):
         try:
-            yield
+            with collect_reads(self._data["preflight_reads"]["ranges"]):
+                yield
         except SystemExit as exc:
             self._publish_failure("BLOCKED", "preflight", str(exc))
             raise
@@ -127,7 +141,8 @@ class M3Report:
     def stage(self, name, directory=None):
         if directory is None:
             directory = self.path.parent
-        entry = dict(name=name, status="RUNNING", duration_s=None, artifacts=[], error=None)
+        entry = dict(name=name, status="RUNNING", duration_s=None, artifacts=[], error=None,
+                     image_reads={"ranges": []})
         self._data["stages"].append(entry)
         start = time.monotonic()
         end = None
@@ -138,7 +153,8 @@ class M3Report:
             print(f"RUN M3 {name}", flush=True)
             try:
                 previous = self._logs(directory)
-                yield
+                with collect_reads(entry["image_reads"]["ranges"]):
+                    yield
             except (Exception, SystemExit, KeyboardInterrupt) as exc:
                 failure = exc
             end = time.monotonic()

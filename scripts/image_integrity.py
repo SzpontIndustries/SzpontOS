@@ -1,8 +1,21 @@
 """Host-side SHA-256 checks for logical disk images and half-open byte ranges."""
 import hashlib
+import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 MIB = 1024 * 1024
+_reads = ContextVar("image_reads", default=None)
+
+
+@contextmanager
+def collect_reads(records):
+    """Attribute fingerprints, including those in shared guest helpers, to this scope."""
+    token = _reads.set(records)
+    try:
+        yield
+    finally:
+        _reads.reset(token)
 
 
 def fingerprint(image):
@@ -11,6 +24,18 @@ def fingerprint(image):
 
 def range_fingerprint(image, start, end, region):
     """Hash [start, end) exactly, or read to EOF when end is None."""
+    records = _reads.get()
+    if records is None:
+        return _hash_range(image, start, end, region, None)
+    record = dict(path=str(image), region=region, start=start, end=end,
+                  bytes=0, operations=0, duration_ns=0, complete=False)
+    records.append(record)
+    digest = _hash_range(image, start, end, region, record)
+    record["complete"] = True
+    return digest
+
+
+def _hash_range(image, start, end, region, record):
     digest = hashlib.sha256()
     # Read holes as zeroes, without buffered read-ahead into a writable partition.
     with image.open("rb", buffering=0) as disk:
@@ -19,7 +44,16 @@ def range_fingerprint(image, start, end, region):
         offset = start
         while end is None or offset < end:
             count = MIB if end is None else min(MIB, end - offset)
-            chunk = disk.read(count)
+            if record is None:
+                chunk = disk.read(count)
+            else:
+                record["operations"] += 1
+                began = time.monotonic_ns()
+                try:
+                    chunk = disk.read(count)
+                finally:
+                    record["duration_ns"] += time.monotonic_ns() - began
+                record["bytes"] += len(chunk)
             offset += len(chunk)
             if end is not None and len(chunk) != count:
                 raise RuntimeError(f"unexpected EOF in {region} at image byte {offset}")
