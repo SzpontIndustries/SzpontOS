@@ -262,6 +262,72 @@ class SyncUtility(unittest.TestCase):
         self.assertEqual(failed.stderr, f'sync: {os.strerror(errno.EIO)}\n'.encode())
 
 
+class InstallationNeighbor(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.iso = self.folder / 'boot.iso'
+        self.neighbor = self.folder / 'neighbor.img'
+        self.neighbor.write_bytes(b'neighbor')
+        self.enterContext(redirect_stdout(StringIO()))
+        self.enterContext(patch.object(installer, 'adjacent_disk', return_value=self.neighbor))
+        self.enterContext(patch.object(installer, 'blank', side_effect=lambda path: path.write_bytes(bytes(16))))
+        self.factory = self.enterContext(patch.object(installer, 'Guest'))
+        self.session = self.factory.return_value
+        self.guest = self.session.__enter__.return_value
+        self.guest.log = self.folder / 'actual.log'
+
+    def test_write_fault_timeout_and_final_byte_changed_at_exit(self):
+        refusal = MagicMock()
+        refusal.__enter__.return_value.command.return_value = f'{installer.EXISTING_NODES}\n{installer.ABORTED}'
+        self.factory.side_effect = [refusal, self.session]
+        failure = TimeoutError('GPT timed out')
+        self.guest.command.side_effect = failure
+        self.session.__exit__.side_effect = lambda *args: installer.flip_byte(self.neighbor, 7)
+        reads = []
+        with patch.object(installer, 'run'), patch.object(installer, 'SIZE', 16), \
+                installer.image_integrity.collect_reads(reads), self.assertRaises(TimeoutError) as error:
+            installer.failures(self.iso, self.folder)
+        self.assertIs(error.exception, failure)
+        self.assertEqual(failure.__notes__, [f'--install gpt: modified neighbor.img (/dev/sdb) whole disk [0, 8): '
+                                           f'{self.guest.log}'])
+        self.assertNotIn(str(self.folder / 'target-gpt.img'), [read['path'] for read in reads])
+
+    def test_wizard_startup_failure_and_missing_neighbor(self):
+        failure = RuntimeError('startup failed')
+
+        def startup():
+            self.neighbor.unlink()
+            raise failure
+
+        self.session.__enter__.side_effect = startup
+        with self.assertRaises(RuntimeError) as error:
+            installer.wizard_gpt_failure(self.iso, self.folder, 'desktop')
+        self.assertIs(error.exception, failure)
+        note, = failure.__notes__
+        self.assertIn('desktop wizard GPT failure: neighbor.img (/dev/sdb) stat failed', note)
+        self.assertIn(str(self.folder / 'partitions-installer-wizard-gpt.log'), note)
+
+    def test_desktop_iso_shutdown_failure_and_truncation(self):
+        failure = OSError('shutdown failed')
+        image = self.folder / 'installed.img'
+
+        def shutdown():
+            image.write_bytes(b'installed')
+            self.neighbor.write_bytes(b'neigh')
+            raise failure
+
+        self.guest.command.return_value = '2) Desktop'
+        self.guest.poweroff.side_effect = shutdown
+        with patch.object(installer, 'check_manifest_refusal'), patch.object(installer, 'check_wizard_progress'), \
+                self.assertRaises(OSError) as error:
+            installer.desktop_iso_wizard(self.iso, image, self.folder, 'cli')
+        self.assertIs(error.exception, failure)
+        note, = failure.__notes__
+        self.assertIn('cli installation from desktop ISO: modified neighbor.img (/dev/sdb) image size 8 -> 5', note)
+        self.assertIn(str(self.guest.log), note)
+        self.assertNotIn(image.name, note)
+
+
 class CopyInterruption(unittest.TestCase):
     start = 8 * 512
     end = start + installer.MIB + 512
@@ -3854,7 +3920,13 @@ class M3Desktop(unittest.TestCase):
                              'boot_installed_cli', 'boot_installed_desktop'):
                     steps.attach_mock(mocks[name], name)
                 mocks['inspect'].return_value = [None, {'partuuid': 'guid'}]
-                mocks['adjacent_disk'].side_effect = lambda folder: folder / 'neighbor.img'
+                def adjacent(folder):
+                    neighbor = folder / 'neighbor.img'
+                    neighbor.write_bytes(b'neighbor')
+                    return neighbor
+
+                mocks['blank'].side_effect = Path.touch
+                mocks['adjacent_disk'].side_effect = adjacent
                 inputs = [*self.files.values(), *self.firmware]
                 mocks['fingerprint'].side_effect = lambda path: fingerprint(path) if path in inputs else b'disk'
                 artifacts = {}
@@ -4001,7 +4073,7 @@ class M3Desktop(unittest.TestCase):
                 elif change == 'shutdown':
                     session.__exit__.side_effect = modify
 
-                error = self.assertRaisesRegex(RuntimeError, f'{profile} installation.* /dev/sdb')
+                error = self.assertRaisesRegex(RuntimeError, rf'{profile} installation.*neighbor.img \(/dev/sdb\)')
                 with error if change else nullcontext():
                     if profile == 'cli':
                         installer.cli_from_desktop(self.iso, image, folder, 'code', 'vars')

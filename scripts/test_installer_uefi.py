@@ -297,17 +297,17 @@ def gui_install(iso, image, folder, profile, device, mismatch):
     # Guest assigns AHCI ports in list order, regardless of the installation target.
     disks = {device: image, mismatch: neighbor}
     ahci = [disks["/dev/sda"], disks["/dev/sdb"]]
-    original, untouched = fingerprint(image), fingerprint(neighbor)
+    protected = [whole_disk(neighbor, mismatch), whole_disk(image, device)]
+    before = image_baseline(protected)
     for phase in ("cancel", "mismatch", "install"):
         name = f"installer-gui-{profile}-{phase}"
         print(f"RUN {name} target={device}", flush=True)
         guest = InstallerGuiGuest(iso, name, ahci, 512, desktop=True, qmp=folder / (phase + ".sock"))
         try:
-            with guest:
+            checked = protected[:1] if phase == "install" else protected
+            with checked_image_session(lambda: guest, checked, before, name, guest.log):
                 gui_session(guest, profile, phase, count, device, mismatch)
-            require(fingerprint(neighbor) == untouched, f"modified {mismatch}")
             if phase != "install":
-                require(fingerprint(image) == original, f"modified {device}")
                 continue
             guid = inspect(iso.parent, image, folder)[1]["partuuid"]
             if profile == "cli":
@@ -318,7 +318,8 @@ def gui_install(iso, image, folder, profile, device, mismatch):
             text = guest.output.decode(errors="replace").replace("\r", "")
             states = re.findall(r"(?:GUI |Request failed: |__GUI_STATUS_\d|/dev/sd[ab] |Display Manager ready\.).*", text)
             last = states[-1] if states else "boot"
-            raise RuntimeError(f"{name} target={device}: last state: {last}; {exc}; see {guest.log}") from exc
+            exc.add_note(f"{name} target={device}: last state: {last}; see {guest.log}")
+            raise
     print(f"PASS GUI {profile} target={device}: cancellation, mismatch, detached install, ESP, Ext2 and neighbor", flush=True)
     return guid, neighbor
 
@@ -366,15 +367,13 @@ def desktop_iso_wizard(iso, image, folder, profile):
     choice = {"cli": 1, "desktop": 2}[profile]
     name = "installer-cli-from-desktop" if profile == "cli" else "installer-desktop"
     neighbor = adjacent_disk(folder)
-    untouched = fingerprint(neighbor)
     disks = [image, neighbor]
-    with Guest(iso, name, disks, 512, desktop=True) as guest:
+    with installer_session(iso, name, disks, f"{profile} installation from desktop ISO", desktop=True) as guest:
         check_manifest_refusal(guest, disks, profile)
         output = guest.command(wizard_input(choice), timeout=900)
         require("2) Desktop" in output, output)
         check_wizard_progress(iso, output, profile, full_iso=True)
         guest.poweroff()
-    require(fingerprint(neighbor) == untouched, f"{profile} installation from desktop ISO modified /dev/sdb")
     return inspect(iso.parent, image, folder)[1]["partuuid"]
 
 
@@ -1927,8 +1926,7 @@ def interruption_case(iso, folder, code, template, name, stop):
     image = folder / "target.img"
     blank(image)
     neighbor = adjacent_disk(folder)
-    untouched = fingerprint(neighbor)
-    with Guest(iso, phase, [image, neighbor], 512) as guest:
+    with installer_session(iso, phase, [image, neighbor], phase) as guest:
         if stop:
             guest.command(f"export SZPONTINSTALL_STOP={stop}")
             checkpoint = f"SZPONTINSTALL_TEST: {stop}"
@@ -1943,7 +1941,6 @@ def interruption_case(iso, folder, code, template, name, stop):
         else:
             check_stages(guest.command(INSTALL, timeout=300), STAGES)
             guest.poweroff()
-    require(fingerprint(neighbor) == untouched, f"{phase}: installation changed adjacent disk")
 
     if stop == COPY_STOP:
         # A writable mount persists the dirty flag. Never repair this image before boot.
@@ -1958,16 +1955,14 @@ def interruption_case(iso, folder, code, template, name, stop):
         guid = root["partuuid"]
         if stop == COMMIT_STOP:
             inspect_from_iso(iso, image, state="interrupted")
-            before = fingerprint(image)
-            with Guest(iso, "installer-verify-all-interrupted", [image, neighbor], 512) as guest:
+            with installer_session(iso, "installer-verify-all-interrupted", [image, neighbor],
+                                   f"{phase}: ISO verification", readonly=True) as guest:
                 output = guest.command(VERIFY_ALL, status=1, timeout=300)
                 check_all_output(output, esp_changed=False, root_changed=False, uncommitted=True)
                 check_iso_cleanup(guest, VERIFY_ALL)
                 check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES["interrupted"])
                 check_iso_cleanup(guest, INSPECT)
                 guest.poweroff()
-            require(fingerprint(image) == before, f"{phase}: ISO verification changed target disk")
-            require(fingerprint(neighbor) == untouched, f"{phase}: ISO verification changed adjacent disk")
 
     variables = folder / "vars.fd"
     shutil.copyfile(template, variables)
@@ -2157,6 +2152,21 @@ def duplicate_root_inspection(iso, image, parts):
 
 def image_baseline(disks):
     return image_integrity.image_baseline(disks, range_fingerprint)
+
+
+def whole_disk(image, device):
+    size = image.stat().st_size
+    return image, device, size, [("whole disk", 0, size)]
+
+
+def installer_session(iso, name, disks, label, *, readonly=False, **options):
+    target, neighbor = disks
+    protected = [whole_disk(neighbor, "/dev/sdb")]
+    if readonly:
+        protected.append(whole_disk(target, "/dev/sda"))
+    session = partial(Guest, iso, name, disks, 512, **options)
+    log = iso.parent / f"partitions-{name}.log"
+    return checked_image_session(session, protected, image_baseline(protected), label, log)
 
 
 def image_diagnostics(disks, before, label, log):
@@ -2460,7 +2470,6 @@ def adjacent_disk(folder):
 
 def failures(iso, folder):
     neighbor = adjacent_disk(folder)
-    untouched = fingerprint(neighbor)
     incomplete = "installation incomplete; disk may have been modified"
     cases = (
         ("partitioned", None, (), EXISTING_NODES),
@@ -2476,23 +2485,20 @@ def failures(iso, folder):
         blank(image)
         if fault is None:
             run("sfdisk", "--quiet", image, input="label: gpt\nstart=2048, size=16384\n", text=True, timeout=30)
-            before = fingerprint(image)
-        with Guest(iso, f"installer-{name}", [image, neighbor], 512, fail_write_lba=fault) as guest:
+        with installer_session(iso, f"installer-{name}", [image, neighbor], f"--install {name}",
+                               readonly=fault is None, fail_write_lba=fault) as guest:
             output = guest.command(INSTALL, status=1, timeout=300)
             guest.poweroff()
-        require(fingerprint(neighbor) == untouched, f"{name}: modified /dev/sdb")
         require(image.stat().st_size == SIZE, f"{name}: target size changed")
         markers = (*STAGES, *errors, ABORTED, incomplete)
         observed = re.findall("|".join(map(re.escape, markers)), output)
         require(observed == [*stages, *errors, ABORTED if fault is None else incomplete], output)
-        if fault is None:
-            require(fingerprint(image) == before, "refusal modified target")
-        elif name == "gpt":
+        if name == "gpt":
             prepared_gpt(image, failed_primary_header=True)
             check_blank_ranges(image, INSTALL_RANGES, "GPT")
         elif name == "fat32":
             check_fat32_failure(image)
-        else:
+        elif name == "esp":
             check_esp_failure(image, folder)
         print(f"PASS --install {name}: exit 1, stage boundary, offline state and neighbor", flush=True)
 
@@ -2503,10 +2509,10 @@ def wizard_gpt_failure(iso, folder, profile, neighbor=None):
     desktop = profile == "desktop"
     if neighbor is None:
         neighbor = adjacent_disk(folder)
-    untouched = fingerprint(neighbor)
     image = folder / "target-wizard-gpt.img"
     blank(image)
-    with Guest(iso, "installer-wizard-gpt", [image, neighbor], 512, fail_write_lba=1, desktop=desktop) as guest:
+    with installer_session(iso, "installer-wizard-gpt", [image, neighbor], f"{profile} wizard GPT failure",
+                           fail_write_lba=1, desktop=desktop) as guest:
         output = guest.command(wizard_input(2 if desktop else 1), status=1, timeout=900 if desktop else 300)
         check_stages(output, ("Installing on /dev/sda", "GPT: writing partition table",
                               "failed at GPT: writing partition table: primary GPT header write failed",
@@ -2522,7 +2528,6 @@ def wizard_gpt_failure(iso, folder, profile, neighbor=None):
                                                             "--confirm-erase", "boot the installed disk")), output)
         guest.poweroff()
     prepared_gpt(image, failed_primary_header=True)
-    require(fingerprint(neighbor) == untouched, "wizard GPT failure modified /dev/sdb")
     print(f"PASS {profile} wizard GPT failure: stage, write status and recovery commands", flush=True)
 
 

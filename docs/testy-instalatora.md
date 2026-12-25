@@ -1248,7 +1248,11 @@ Na tej samej kopii host sprawdza treść i metadane `fstab` i znacznika commit. 
 
 ## Odmowy i błędy zapisu
 
-`make check-installer-failures` (profil `partitions`, bez OVMF) uruchamia z ISO CLI trzy próby `--install` na tymczasowych obrazach sparse. Sprawdza odmowę zapisu na dysku z partycją oraz błędy zapisu wymuszone przez QEMU `blkdebug`: nagłówka podstawowej GPT i drugiego klastra `BOOTX64.EFI` po sformatowaniu Ext2. Każda próba ma limit 300 s na polecenie instalatora i musi zakończyć się kodem 1. Po wyłączeniu maszyny test sprawdza stan obrazu i sumę SHA-256 sąsiedniego dysku. Osobne logi i parametry QEMU znajdziesz w `build/cli/partitions-installer-{partitioned,gpt,esp}.{log,json}`.
+`make check-installer-failures` (profil `partitions`, bez OVMF) uruchamia z ISO CLI cztery próby `--install` na tymczasowych obrazach sparse. Sprawdza odmowę zapisu na dysku z partycją oraz błędy zapisu wymuszone przez QEMU `blkdebug`: nagłówka podstawowej GPT, sektora rozruchowego FAT32 i drugiego klastra `BOOTX64.EFI` po sformatowaniu Ext2. Każda próba ma limit 300 s na polecenie instalatora i musi zakończyć się kodem 1. Po wyłączeniu maszyny test sprawdza stan obrazu. Osobne logi i parametry QEMU znajdziesz w `build/cli/partitions-installer-{partitioned,gpt,fat32,esp}.{log,json}`.
+
+W tych próbach, w kreatorze z błędem GPT, przy instalacji z ISO desktopowego, w GUI i przy przerwaniu instalacji host porównuje rozmiar i SHA-256 całego sąsiedniego obrazu przed startem i po zamknięciu sesji QEMU. Sąsiadem jest `/dev/sdb` lub `/dev/sda`, gdy GUI instaluje na drugim dysku. Kontrola sąsiada nie haszuje zapisywalnego celu. Przy odmowie zapisu na dysku z partycją, anulowaniu i niezgodnym potwierdzeniu w GUI oraz weryfikacji przerwanej instalacji z ISO chronione są oba obrazy.
+
+Po udanej sesji zmiana bajtu, skrócenie lub usunięcie obrazu przerywa test. Jeśli sesja już zakończyła się błędem (także po przekroczeniu limitu czasu), `checked_image_session` zachowuje pierwotny wyjątek i przez `add_note()` dołącza opis naruszenia z nazwą fazy, urządzeniem, nazwą obrazu i ścieżką logu QEMU.
 
 ## Przerwanie instalacji
 
