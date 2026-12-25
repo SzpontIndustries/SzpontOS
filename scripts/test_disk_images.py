@@ -158,6 +158,9 @@ class BootIntegrityTests(unittest.TestCase):
         self.appearance = b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
         self.updated_appearance = b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n"
         self.third_appearance = self.updated_appearance
+        self.first_inode = 41
+        self.second_inode = 43
+        self.third_inode = 43
         self.second_metadata = ("regular", 0o600, 1000, 1000)
         self.second_appearance = self.updated_appearance
 
@@ -211,15 +214,21 @@ class BootIntegrityTests(unittest.TestCase):
                         [Path(command).name if "rename-check" in command else command.split('/')[1]])
 
         def stat(image, path):
+            if path == "/home/szpont/Documents/cli-check.txt":
+                number = (self.first_inode if image.name == "after-first-2.img" else
+                          self.second_inode if image.name == "after-second-2.img" else self.third_inode)
+                return number, "regular", 0o600, 1000, 1000, "Links: 1\n"
             if path == self.profile:
                 if image.name == "after-second-2.img":
                     if self.second_metadata is None:
                         raise RuntimeError(f"debugfs stat {path}: incomplete or invalid inode metadata")
-                    return (43, *self.second_metadata)
-                return 43, "regular", 0o600, 1000, 1000
+                    return (self.second_inode, *self.second_metadata, "Links: 1\n")
+                number = (self.first_inode if image.name == "after-first-2.img" else
+                          self.second_inode if image.name == "after-second-2.img" else self.third_inode)
+                return number, "regular", 0o600, 1000, 1000, "Links: 1\n"
             mode = {"etc": 0o640, "usr": 0o755}.get(path.split('/')[1], 0o600)
             owner = 1000 if path in ("/home/szpont/persist.txt", "/szpont/persist.txt") else 0
-            return 42, "regular", mode, owner, owner
+            return 42, "regular", mode, owner, owner, "Links: 1\n"
 
         def retry(guest, offset):
             self.assertEqual(offset, 35 * 512)
@@ -345,6 +354,16 @@ class BootIntegrityTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "appearance.conf"):
             self.boot()
         self.assertEqual(self.boots, ["installer-first", "installer-second"])
+
+    def test_second_boot_requires_new_document_and_settings_inodes(self):
+        self.second_inode = self.first_inode
+        with self.assertRaisesRegex(RuntimeError, r"second boot: .*inode was not replaced"):
+            self.boot()
+
+    def test_third_boot_requires_second_boot_inodes(self):
+        self.third_inode = 44
+        with self.assertRaisesRegex(RuntimeError, r"third boot: .*inode expected 43, got 44"):
+            self.boot()
 
     def test_second_boot_rejects_changed_appearance(self):
         self.second_appearance = self.updated_appearance.replace(b"150", b"125")

@@ -547,6 +547,22 @@ def check_persistent_bytes(phase, path, expected, actual):
                        f"expected={len(expected)} actual={len(actual)} first differing byte offset={offset}")
 
 
+def check_cli_inode(root, phase, path, expected=None, *, replace=False):
+    try:
+        number, kind, _, _, _, text = inode(root, path)
+        require(kind == "regular", f"type expected regular, got {kind}")
+        links = re.findall(r"^Links:[ \t]+([0-9]+)(?=\s|$)", text, re.M)
+        require(links == ["1"], f"Links expected 1, got {links}")
+        if expected is not None:
+            if replace:
+                require(number != expected, f"inode was not replaced: still {number}")
+            else:
+                require(number == expected, f"inode expected {expected}, got {number}")
+        return number
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{phase} boot: {path}: {exc}") from exc
+
+
 def boot_check(build, image, folder, parts, code, template, *, check_document=None,
                check_settings_directory=None):
     separate_home = len(parts) == 3
@@ -576,6 +592,7 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
     boots = [("first", 1, "create"), ("second", 4, "update")]
     if not separate_home:
         boots.append(("third", 1, "verify-updated"))
+    inode_state = {}
     for phase, cpus, action in boots:
         name = prefix + phase
         neighbor = spare if phase == "second" else None
@@ -657,6 +674,14 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
                               if phase == "first" else
                               b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n")
                 paths.append((profile, appearance))
+                document = "/home/szpont/Documents/cli-check.txt"
+                for persistent_path in (document, profile):
+                    try:
+                        inode_state[persistent_path] = check_cli_inode(
+                            extracted, phase, persistent_path, inode_state.get(persistent_path),
+                            replace=phase == "second")
+                    except RuntimeError:
+                        raise
                 paths.append(("/home/szpont/rename-check/document.txt", b"X" * 8193))
                 retry = "/home/szpont/rename-check/retry.txt"
                 require(inode(extracted, retry)[:5] == (retry_ino, "regular", 0o600, 0, 0),

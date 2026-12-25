@@ -44,7 +44,7 @@ class CliDocument(unittest.TestCase):
             consume(payload[:3])
             consume(payload[3:])
 
-        stat = (4, *meta, f'Size: {len(data) if size is None else size}')
+        stat = (4, *meta, f'Size: {len(data) if size is None else size}\nLinks: 1\n')
         with patch.object(installer, 'inode', return_value=stat), patch.object(installer, 'stream_debugfs', stream):
             installer.check_cli_document('root.img', phase)
 
@@ -70,6 +70,23 @@ class CliDocument(unittest.TestCase):
             self.check('third', self.updated, size=99)
         with self.assertRaisesRegex(RuntimeError, 'third boot: .*cli-check.txt.new'):
             self.check('third', self.updated, temp=True)
+
+    def test_inode_diagnostics_include_phase_path_and_links(self):
+        path = '/home/szpont/Documents/cli-check.txt'
+        with patch.object(disk_test, 'inode', return_value=(7, 'regular', 0o600, 1000, 1000,
+                                                            'Size: 1\nLinks: 2\n')):
+            with self.assertRaisesRegex(RuntimeError, rf'third boot: {path}: Links expected 1'):
+                disk_test.check_cli_inode('root.img', 'third', path)
+
+    def test_inode_replacement_and_persistence_contract(self):
+        path = '/home/szpont/.config/szpontos/appearance.conf'
+        with patch.object(disk_test, 'inode', side_effect=[
+                (11, 'regular', 0o600, 1000, 1000, 'Links: 1\n'),
+                (12, 'regular', 0o600, 1000, 1000, 'Links: 1\n'),
+                (12, 'regular', 0o600, 1000, 1000, 'Links: 1\n')]):
+            first = disk_test.check_cli_inode('root.img', 'first', path)
+            second = disk_test.check_cli_inode('root.img', 'second', path, first, replace=True)
+            self.assertEqual(disk_test.check_cli_inode('root.img', 'third', path, second), 12)
 
 
 class GuestArtifacts(unittest.TestCase):
