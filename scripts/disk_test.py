@@ -634,7 +634,10 @@ def boot_check(build, image, folder, parts, code, template):
                 profile = "/home/szpont/.config/szpontos/appearance.conf"
                 require(inode(extracted, profile)[1:5] == ("regular", 0o600, 1000, 1000),
                         f"{phase} boot: persistent metadata: {profile}")
-                paths.append((profile, b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"))
+                appearance = (b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
+                              if phase == "first" else
+                              b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n")
+                paths.append((profile, appearance))
                 paths.append(("/home/szpont/rename-check/document.txt", b"X" * 8193))
                 retry = "/home/szpont/rename-check/retry.txt"
                 require(inode(extracted, retry)[:5] == (retry_ino, "regular", 0o600, 0, 0),

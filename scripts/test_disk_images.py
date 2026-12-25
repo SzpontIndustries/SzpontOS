@@ -127,8 +127,10 @@ class BootIntegrityTests(unittest.TestCase):
         self.third_result = "HOMECHECK_PASS uid=1000 gid=1000"
         self.profile = "/home/szpont/.config/szpontos/appearance.conf"
         self.appearance = b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
+        self.updated_appearance = b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n"
+        self.third_appearance = self.updated_appearance
         self.second_metadata = ("regular", 0o600, 1000, 1000)
-        self.second_appearance = self.appearance
+        self.second_appearance = self.updated_appearance
 
     @contextmanager
     def guest(self, build, image, variables, code, cpus, name, *, spare, qmp):
@@ -165,7 +167,10 @@ class BootIntegrityTests(unittest.TestCase):
 
         def debugfs(tool, flag, command, extracted, **kwargs):
             if command == f"cat {self.profile}":
-                return Mock(stdout=self.second_appearance if extracted.name == "after-second-2.img" else self.appearance)
+                expected = self.second_appearance if extracted.name == "after-second-2.img" else self.appearance
+                if extracted.name == "after-third-2.img":
+                    expected = self.third_appearance
+                return Mock(stdout=expected)
             if command.startswith("dump "):
                 Path(command.split('"')[1]).write_bytes(b"uname")
                 return
@@ -299,7 +304,7 @@ class BootIntegrityTests(unittest.TestCase):
         self.assertEqual(self.boots, ["installer-first", "installer-second"])
 
     def test_second_boot_rejects_changed_appearance(self):
-        self.second_appearance = self.appearance.replace(b"125", b"150")
+        self.second_appearance = self.updated_appearance.replace(b"150", b"125")
         with self.assertRaisesRegex(RuntimeError, "second boot: persistent bytes: .*appearance.conf"):
             self.boot()
 
@@ -321,6 +326,11 @@ class BootIntegrityTests(unittest.TestCase):
     def test_third_boot_rejects_stale_offline_home(self):
         self.third_data = b"persistent-home\n"
         with self.assertRaisesRegex(RuntimeError, "persistent bytes: /home/szpont/persist.txt"):
+            self.boot()
+
+    def test_third_boot_rejects_rolled_back_appearance(self):
+        self.third_appearance = self.appearance
+        with self.assertRaisesRegex(RuntimeError, "third boot: persistent bytes: .*appearance.conf"):
             self.boot()
 
     def test_third_teardown_checks_original_disk_without_neighbor(self):

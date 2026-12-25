@@ -208,6 +208,21 @@ startem. Przy błędzie gościa diagnostyka integralności uzupełnia pierwotny 
 Brak pliku, zmiana danych, rescue lub start X11 przerywa test ze wskazaniem fazy
 i logu. Dla `--cli-from-desktop` są to `build/uefi-4cpu-installer-cli-from-desktop-<first|reboot>.log`.
 
+### Trzy rozruchy CLI i atomowa aktualizacja ustawień
+
+Kwalifikacja obrazu CLI wykonuje trzy rozruchy tego samego dysku: `first` uruchamia
+`homecheck create` i zapisuje początkowy `appearance.conf`, `second` uruchamia
+`homecheck update`, sprawdza poprzednią treść i publikuje wersję zaktualizowaną,
+a `third` uruchamia wyłącznie `homecheck verify-updated`. Aktualizacja używa pliku
+tymczasowego, `fsync` pliku, `rename` i `fsync` katalogu. Otwarty deskryptor starego
+pliku musi nadal czytać pierwotne bajty, a po `rename` mieć `st_nlink == 0`.
+
+Po każdym rozruchu host odczytuje właściwą dla fazy wersję z Ext2 i wymaga zwykłego
+pliku `0600` należącego do `1000:1000`. Regresje odrzucają pozostawienie starej
+wersji po drugim rozruchu, cofnięcie ustawień po trzecim oraz błędny typ, tryb lub
+właściciela. Diagnostyka zawiera fazę i ścieżkę `appearance.conf`, a kontrola GPT,
+ESP, wolnych obszarów i sąsiedniego dysku pozostaje aktywna.
+
 `make check-installer-desktop-uefi` porównuje zakres obu profili przed rozruchem
 desktopu. Po sprawdzeniu oryginału test potwierdza, że tylko manifest desktopowy
 wymienia `/usr/bin/szpontdesktop`, i zmienia jeden bajt tego pliku na kopii
