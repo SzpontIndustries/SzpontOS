@@ -307,6 +307,75 @@ class CommitInterruption(unittest.TestCase):
         self.exercise(control=True)
 
 
+class FstabRescue(unittest.TestCase):
+    def exercise(self, fault=None):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(redirect_stdout(StringIO()))
+        root = folder / 'root.img'
+        with root.open('wb') as disk:
+            disk.truncate(4 * installer.MIB)
+        disk_test.run('mke2fs', '-q', '-t', 'ext2', root)
+        source = folder / 'source'
+        disk_test.run('debugfs', '-w', '-R', 'mkdir /etc', root, capture_output=True)
+        for path, data in ((installer.FSTAB, b'PARTUUID=original / ext2 rw 0 1\n'),
+                           (installer.MARKER, installer.PREFIX + b'original\n')):
+            source.write_bytes(data)
+            source.chmod(0o644)
+            disk_test.run('debugfs', '-w', '-R', f'write {source} {path}', root, capture_output=True)
+        image = folder / 'disk.img'
+        start = 4096
+        image.write_bytes(bytes(start) + root.read_bytes() + bytes(512))
+        parts = [{}, dict(start=start // 512, end=(start + root.stat().st_size) // 512 - 1, partuuid='original')]
+        mocks = self.enterContext(patch.multiple(
+            installer, UefiGuest=DEFAULT, partitions=DEFAULT, inspect_from_iso=DEFAULT,
+            check_disk_boot=DEFAULT, check_rescue=DEFAULT))
+        mocks['partitions'].return_value = parts
+        uefi = mocks['UefiGuest']
+        checked = []
+        structure = disk_test.check_ext2_structure
+
+        def shutdown(*args):
+            _, candidate, _, _, _, phase = uefi.call_args.args
+            if phase == 'installer-fstab-missing' and fault == 'dirty':
+                installer.flip_byte(candidate, start + 1024 + 58)
+            elif phase == 'installer-fstab-ext4' and fault == 'repair':
+                with candidate.open('r+b') as disk:
+                    disk.seek(start)
+                    disk.write(root.read_bytes())
+
+        def verify(snapshot):
+            if uefi.called and snapshot.parent == uefi.call_args.args[1].parent:
+                checked.append(uefi.call_args.args[-1])
+                if fault == 'structure':
+                    raise subprocess.CalledProcessError(4, 'e2fsck')
+            structure(snapshot)
+
+        uefi.return_value.__exit__.side_effect = shutdown
+        with patch.object(disk_test, 'check_ext2_structure', side_effect=verify):
+            installer.rescue_variants(folder / 'boot.iso', image, folder, parts, *make_firmware(folder), name='fstab')
+        self.assertEqual(checked, [f'installer-fstab-{case}' for case in
+                                   ('missing', 'partuuid', 'ext4', 'duplicate', 'symlink')])
+        self.assertEqual(uefi.call_count, 6)
+        mocks['check_disk_boot'].assert_called_once_with(uefi.return_value.__enter__.return_value,
+                                                       'original', '/dev/sda2')
+        self.assertEqual(mocks['check_rescue'].call_count, 5)
+
+    def test_rejected_variants_and_valid_boot(self):
+        self.exercise()
+
+    def test_dirty_after_shutdown(self):
+        with self.assertRaisesRegex(RuntimeError, 'fstab-missing: .*unclean volume'):
+            self.exercise('dirty')
+
+    def test_structure_failure(self):
+        with self.assertRaisesRegex(RuntimeError, 'fstab-missing: .*e2fsck'):
+            self.exercise('structure')
+
+    def test_rescue_repaired_fstab(self):
+        with self.assertRaisesRegex(RuntimeError, 'fstab-ext4: .*fstab contents'):
+            self.exercise('repair')
+
+
 class TwoDiskRescue(unittest.TestCase):
     size = installer.MIB + 8192
     root_start = 4096

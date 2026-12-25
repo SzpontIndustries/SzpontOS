@@ -1201,39 +1201,49 @@ def mutate_commit(root, case, guid):
         check_commit(root, guid, mode, uid, gid)
 
 
+def fstab_variant_data(case, guid):
+    entry = f"PARTUUID={guid} / ext2 rw 0 1\n"
+    return {
+        "valid": "# Installed system\n" + entry + "tmpfs /tmp tmpfs rw 0 0\n",
+        "partuuid": entry.replace(guid, changed_guid(guid)),
+        "ext4": entry.replace("ext2", "ext4"),
+        "duplicate": entry * 2,
+    }[case].encode()
+
+
+def check_fstab_variant(root, case, guid):
+    if case == "symlink":
+        link = inode(root, FSTAB)
+        require(link[1] == "symlink" and 'Fast link dest: "fstab.real"' in link[-1], link[-1])
+        check_fstab(root, guid, path=FSTAB + ".real")
+    elif case == "missing":
+        check_missing(root, FSTAB, MARKER)
+    else:
+        require(inode(root, FSTAB)[1:5] == ("regular", 0o644, 0, 0), f"{case}: fstab metadata")
+        require(contents(root, FSTAB) == fstab_variant_data(case, guid), f"{case}: fstab contents")
+    check_commit(root, guid)
+
+
 def mutate_fstab(root, case, guid):
     def edit(command):
         run("debugfs", "-w", "-R", command, root.name, cwd=root.parent, timeout=30)
 
-    entry = f"PARTUUID={guid} / ext2 rw 0 1\n"
     if case == "symlink":
         # Move the original inode without changing its link count.
         edit(f"ln {FSTAB} {FSTAB}.real")
         edit(f"unlink {FSTAB}")
         edit(f"symlink {FSTAB} fstab.real")
-        link = inode(root, FSTAB)
-        require(link[1] == "symlink" and 'Fast link dest: "fstab.real"' in link[-1], link[-1])
-        require(contents(root, FSTAB + ".real") == entry.encode(), "incorrect fstab symlink target")
     elif case == "missing":
         edit(f"rm {FSTAB}")
-        check_missing(root, FSTAB, MARKER)
     else:
-        data = {
-            "valid": "# Installed system\n" + entry + "tmpfs /tmp tmpfs rw 0 0\n",
-            "partuuid": entry.replace(guid, changed_guid(guid)),
-            "ext4": entry.replace("ext2", "ext4"),
-            "duplicate": entry * 2,
-        }[case].encode()
         source = root.parent / "fstab"
-        source.write_bytes(data)
+        source.write_bytes(fstab_variant_data(case, guid))
         source.chmod(0o644)
         edit(f"rm {FSTAB}")
         edit(f"write {source.name} {FSTAB}")
         for field in ("uid", "gid"):
             edit(f"set_inode_field {FSTAB} {field} 0")
-        require(inode(root, FSTAB)[1:5] == ("regular", 0o644, 0, 0), f"{case}: fstab metadata")
-        require(contents(root, FSTAB) == data, f"{case}: fstab contents")
-    check_commit(root, guid)
+    check_fstab_variant(root, case, guid)
 
 
 @dataclass(frozen=True)
@@ -1854,6 +1864,14 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                 else:
                     rejected = metadata.path if metadata else ("/etc" if case == "etc-symlink" else path)
                     check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")
+            if name == "fstab" and case != "valid":
+                snapshot = tmp / "root-after-rescue.img"
+                try:
+                    extract(candidate, parts[1], snapshot)
+                    check_ext2(snapshot)
+                    check_fstab_variant(snapshot, case, guid)
+                except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                    raise RuntimeError(f"fstab-{case}: root check after rescue failed: {exc}") from exc
             print(f"PASS UEFI installation {name}: {case}", flush=True)
 
 

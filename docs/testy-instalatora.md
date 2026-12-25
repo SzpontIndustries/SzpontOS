@@ -870,6 +870,8 @@ Log instalacji i parametry QEMU znajdziesz w `build/cli/partitions-installer-uef
 
 Komentarz i dodatkowy wpis dla `/tmp` mają pozwolić na start `/bin/init` z `/dev/sda2` jako `/` (Ext2, `rw`). Brak pliku, inny PARTUUID, typ `ext4`, dwa wpisy `/` lub dowiązanie do poprawnego pliku muszą skutkować komunikatem `[BOOT] Missing or invalid /etc/fstab for PARTUUID=<UUID partycji root>; using rescue` i przejść te same kontrole powłoki rescue co przy błędnym znaczniku. Logi i parametry QEMU: `build/cli/partitions-installer-uefi.{log,json}` oraz `build/cli/uefi-4cpu-installer-fstab-{valid,missing,partuuid,ext4,duplicate,symlink}.{log,json}`.
 
+Po zakończeniu UEFI w każdym z pięciu odrzuconych wariantów host ponownie wyodrębnia partycję root z uruchomionej kopii dysku. Sprawdza czyste odmontowanie Ext2 (`s_state = 1`) i strukturę (`e2fsck -fn`), a następnie przez `debugfs` potwierdza poprawny znacznik instalacji i zachowanie celowo błędnej konfiguracji: brak pliku, dokładną treść i metadane wpisów albo dowiązanie do `fstab.real` i zawartość celu. Kontrola niczego nie naprawia i nie wymaga dodatkowego startu QEMU. Wariant `valid` zachowuje standardową kontrolę rozruchu z dysku.
+
 ## Prawa i właściciele plików
 
 `make check-installer-metadata-rescue` (`--metadata-rescue`, profil `uefi`, GNU `cp` i `dd`) uruchamia etap M3 `metadata-rescue` po jednej instalacji z ISO CLI. W M3 korzysta z istniejącej instalacji. Na każdej z dziesięciu niezależnych kopii sparse `debugfs` zmienia jedno pole i-węzła. Host odczytuje numer, typ, tryb, UID i GID obu i-węzłów oraz treść znacznika i `fstab`, sprawdza Ext2 przez `e2fsck -fn` i porównuje układ GPT z oryginałem. `make check-partitions-host` sprawdza tę samą macierz na małym Ext2 bez QEMU.
