@@ -71,9 +71,19 @@ w kreatorze pełnego ISO. Liczniki kopiowania i weryfikacji muszą odpowiadać
 manifestem test przywraca manifest CLI i instaluje system na `/dev/sda`.
 
 Test sprawdza brak `startx` i `szpontdesktop` na Ext2 i dwukrotnie uruchamia
-`--verify-all` dla profilu CLI z pełnego ISO. Po rozruchu UEFI bez ISO potwierdza
-PARTUUID, montowanie `/dev/sda2` jako `/` oraz działanie powłoki na konsoli bez
-startu X11.
+`--verify-all` dla profilu CLI z pełnego ISO. Następnie, tak samo jak po instalacji
+CLI przez GUI (`--gui`), uruchamia dwie niezależne sesje QEMU bez ISO na tym
+samym obrazie dysku i z tą samą kopią OVMF VARS. W obu sprawdza PARTUUID z GPT,
+start PID 1 z `/dev/sda2`, montowanie tej partycji jako `/` (Ext2 `rw`), wynik
+`uname -s` w powłoce konsoli oraz brak X11.
+
+1. `first`: zapisuje różne, losowe znaczniki w `/home/szpont/cli-check.txt`
+   i `/etc/cli-check.txt`, wykonuje `/bin/sync` i czeka na zakończenie `poweroff`.
+2. `reboot`: bez ponownego zapisu porównuje treść obu plików (`cat`) i liczbę
+   bajtów (`ls -l` katalogu, wraz z końcowym znakiem nowej linii), po czym wyłącza gościa.
+
+Brak pliku, zmiana danych, rescue lub start X11 przerywa test ze wskazaniem fazy
+i logu. Dla `--cli-from-desktop` są to `build/uefi-4cpu-installer-cli-from-desktop-<first|reboot>.log`.
 
 `make check-installer-desktop-uefi` porównuje zakres obu profili przed rozruchem
 desktopu. Po sprawdzeniu oryginału test potwierdza, że tylko manifest desktopowy
@@ -122,12 +132,13 @@ kopię OVMF VARS dla każdej instalacji. Przy każdym rozruchu porównuje PARTUU
 z GPT, sprawdza start PID 1 z `/dev/sda2` i montowanie `/` jako Ext2 `rw`.
 Na desktopie oznacza to zmianę nazwy partycji z `/dev/sdb2` na `/dev/sda2`
 przy zachowaniu PARTUUID odczytanego po instalacji.
-W CLI wykonuje `uname -s` w powłoce konsoli i wyklucza start X11. Na desktopie
+W CLI wykonuje opisane wyżej dwa rozruchy z kontrolą trwałości danych w
+`/home/szpont` i `/etc` oraz sprawdzeniem konsoli bez X11. Na desktopie
 dwukrotnie czeka na ekran logowania. Przy pierwszym starcie zapisuje unikalny
 plik w `/home/szpont` i wykonuje `sync`, a po ponownym uruchomieniu sprawdza
 treść i rozmiar pliku. Rescue, niezgodny PARTUUID, przedwczesne zakończenie X11
 lub przekroczenie limitu czasu przerywa test z nazwą profilu, etapem i ścieżką
-do logu: `build/uefi-4cpu-installer-gui-cli.log` lub
+do logu: `build/uefi-4cpu-installer-gui-cli-<first|reboot>.log` lub
 `build/desktop-uefi-*/uefi-4cpu-<first|reboot>.log`.
 
 `make check-installer-desktop-uefi` uruchamia pełne `build/szpontos.iso`, wybiera

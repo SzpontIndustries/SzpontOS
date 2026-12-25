@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import DEFAULT, Mock, patch
+from unittest.mock import DEFAULT, MagicMock, Mock, call, patch
 
 import test_installer_uefi as installer
 
@@ -73,6 +73,110 @@ class PowerLoss(unittest.TestCase):
         self.exercise(dirty=False)
         with self.assertRaisesRegex(RuntimeError, 'lost or damaged'):
             self.exercise(dirty=True, lost=True)
+
+
+class InstalledCLI(unittest.TestCase):
+    def setUp(self):
+        self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.template = self.build / 'template.fd'
+        self.template.write_bytes(b'initial')
+        self.image = self.build / 'installed.img'
+        self.files = {}
+        self.first, self.reboot = MagicMock(), MagicMock()
+        for phase, guest in [('first', self.first), ('reboot', self.reboot)]:
+            guest.__enter__.return_value = guest
+            guest.log = self.build / f'{phase}.log'
+            guest.boot = '[BOOT] Starting /bin/init from /dev/sda2 as PID 1'
+            guest.output = b"[INIT] Started terminal session '/bin/sh' on console"
+            guest.command.side_effect = self.command
+        self.factory = self.enterContext(patch.object(installer, 'UefiGuest', side_effect=self.boot))
+        self.enterContext(redirect_stdout(StringIO()))
+
+    def boot(self, build, image, variables, code, cpus, name):
+        self.assertEqual((build, image, variables, code, cpus),
+                         (self.build, self.image, self.build / 'vars.fd', 'code', 4))
+        if self.factory.call_count == 1:
+            self.assertEqual(variables.read_bytes(), b'initial')
+            variables.write_bytes(b'updated')
+            return self.first
+        self.first.poweroff.assert_called_once()
+        self.first.__exit__.assert_called_once()
+        self.assertEqual(variables.read_bytes(), b'updated')
+        return self.reboot
+
+    def command(self, command):
+        if command == 'mount':
+            return '/dev/sda2 on / type ext2 (rw)'
+        if command == 'cat /proc/cmdline':
+            return 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit'
+        if command == 'uname -s':
+            return 'SzpontOS'
+        if command.startswith('echo '):
+            self.assertEqual(self.factory.call_count, 1)
+            _, token, redirect, path = command.split()
+            self.assertEqual(redirect, '>')
+            self.files[path] = token + '\n'
+            return ''
+        if command == '/bin/sync':
+            self.assertEqual(len(set(self.files.values())), 2)
+            return ''
+        self.assertEqual(self.factory.call_count, 2)
+        path = command.split()[-1]
+        if command == f'ls -l {path}':
+            return ''.join(f'-rw-r--r-- {len(data):7d} {Path(file).name}\n'
+                           for file, data in self.files.items() if str(Path(file).parent) == path)
+        if path not in self.files:
+            raise RuntimeError(f'missing {path}')
+        self.assertEqual(command, f'cat {path}')
+        return f'{command}\n{self.files[path]}__PART_STATUS_0\n'
+
+    def exercise(self, name='installer-cli-from-desktop'):
+        installer.boot_installed_cli(self.build, self.image, 'guid', 'code', self.template, name)
+
+    def test_two_disk_boots(self):
+        self.exercise('installer-gui-cli')
+        self.assertEqual([item.args[-1] for item in self.factory.call_args_list],
+                         ['installer-gui-cli-first', 'installer-gui-cli-reboot'])
+        self.assertEqual({Path(path).parent for path in self.files}, {Path('/home/szpont'), Path('/etc')})
+        for guest in (self.first, self.reboot):
+            guest.command.assert_has_calls([call('mount'), call('cat /proc/cmdline'), call('uname -s')])
+            guest.poweroff.assert_called_once()
+        self.assertEqual(self.first.command.call_args, call('/bin/sync'))
+        for path in self.files:
+            self.reboot.command.assert_any_call(f'cat {path}')
+
+    def test_missing_home(self):
+        self.first.poweroff.side_effect = lambda: self.files.pop('/home/szpont/cli-check.txt')
+        with self.assertRaisesRegex(RuntimeError, r'UEFI cli reboot: missing /home/szpont/.*reboot\.log'):
+            self.exercise()
+
+    def test_extra_etc_bytes(self):
+        def append():
+            self.files['/etc/cli-check.txt'] += 'extra\n'
+
+        self.first.poweroff.side_effect = append
+        with self.assertRaisesRegex(RuntimeError, r'UEFI cli reboot: incorrect .* /etc/.*reboot\.log'):
+            self.exercise()
+
+    def test_wrong_marker_same_size(self):
+        def replace():
+            self.files['/home/szpont/cli-check.txt'] = self.files['/etc/cli-check.txt']
+
+        self.first.poweroff.side_effect = replace
+        with self.assertRaisesRegex(RuntimeError, r'UEFI cli reboot: incorrect .* /home/szpont/.*reboot\.log'):
+            self.exercise()
+
+    def test_rescue_stops_before_reboot(self):
+        self.first.__enter__.side_effect = RuntimeError('SzpontOS UEFI rescue:')
+        with self.assertRaisesRegex(RuntimeError, r'UEFI cli first: .*rescue:.*first\.log'):
+            self.exercise()
+        self.factory.assert_called_once()
+        self.first.command.assert_not_called()
+
+    def test_x11_in_shutdown_tail(self):
+        self.reboot.output += b'\n[startx]'
+        with self.assertRaisesRegex(RuntimeError, r'UEFI cli reboot: .*startx.*reboot\.log'):
+            self.exercise()
 
 
 class M3ProfileSeparation(unittest.TestCase):

@@ -360,25 +360,54 @@ def cli_from_desktop(iso, image, folder, code, template):
 
 @contextmanager
 def installed_session(guest, profile, phase):
-    guest.fatal_serial = re.compile(r"SzpontOS UEFI rescue:|Graphical (?:desktop )?session terminated|X11 session ended")
+    fatal = r"SzpontOS UEFI rescue:|Graphical (?:desktop )?session terminated|X11 session ended"
+    if profile == "cli":
+        fatal += r"|graphical desktop|\[startx\]"
+    guest.fatal_serial = re.compile(fatal)
     try:
         with guest:
             yield guest
+        if profile == "cli":
+            # Include the serial tail collected at QEMU shutdown.
+            if failure := guest.fatal_serial.search(guest.output.decode(errors="replace")):
+                raise RuntimeError(f"unexpected CLI boot output: {failure[0]}")
+            require(b"[INIT] Started terminal session '/bin/sh' on console" in guest.output,
+                    "missing console shell")
     except Exception as exc:
         raise RuntimeError(f"UEFI {profile} {phase}: {exc}; see {guest.log}") from exc
+
+
+def check_cli_marker(guest, path, token):
+    output = guest.command(f"cat {path}")
+    # The CLI manifest omits wc; ls -l lists mode, byte count and basename.
+    directory, filename = path.rsplit("/", 1)
+    listing = guest.command(f"ls -l {directory}")
+    require(f"\n{token}\n" in output and
+            any(line.startswith("-") and line.split()[1:] == [str(len(token) + 1), filename]
+                for line in listing.splitlines()),
+            f"incorrect persistent marker: {path}")
 
 
 def boot_installed_cli(build, image, guid, code, template, name):
     variables = image.parent / "vars.fd"
     shutil.copyfile(template, variables)
-    with installed_session(UefiGuest(build, image, variables, code, 4, name), "cli", "first") as guest:
-        check_running_root(guest, guid, "/dev/sda2")
-        require("SzpontOS" in guest.command("uname -s").splitlines(), f"CLI shell: {guest.log}")
-        guest.poweroff()
-    require(b"[INIT] Started terminal session '/bin/sh' on console" in guest.output and
-            b"graphical desktop" not in guest.output and b"[startx]" not in guest.output,
-            f"expected console shell without X11: {guest.log}")
-    print("PASS CLI from desktop ISO: Ext2 and disk-only UEFI console without X11", flush=True)
+    markers = {f"{directory}/cli-check.txt": f"cli-{uuid.uuid4().hex}"
+               for directory in ("/home/szpont", "/etc")}
+    for phase in ("first", "reboot"):
+        machine = UefiGuest(build, image, variables, code, 4, f"{name}-{phase}")
+        with installed_session(machine, "cli", phase) as guest:
+            check_running_root(guest, guid, "/dev/sda2")
+            require("SzpontOS" in guest.command("uname -s").splitlines(), "CLI shell failed")
+            if phase == "first":
+                for path, token in markers.items():
+                    guest.command(f"echo {token} > {path}")
+                guest.command("/bin/sync")
+            else:
+                for path, token in markers.items():
+                    check_cli_marker(guest, path, token)
+            guest.poweroff()
+        action = "synced" if phase == "first" else "verified"
+        print(f"PASS UEFI CLI without ISO: {phase}, Ext2 console without X11, {action} {', '.join(markers)}", flush=True)
 
 
 def check_desktop_payload(iso, root):
