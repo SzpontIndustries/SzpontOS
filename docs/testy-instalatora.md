@@ -193,6 +193,23 @@ przez Ctrl+S. SzpontEdit zastępuje istniejący plik przez `rename`. Test
 porównuje całą treść i rozmiar z modelem `DesktopState` oraz ponownie
 sprawdza właściciela, grupę i tryb.
 
+W tej samej sesji powłoka tworzy `/home/szpont/conflict.txt` z wierszem
+`base-<UUID>`. Test otwiera go przez Ctrl+O i czeka na `Document opened`
+z SzpontEdit. Dopisuje w buforze `edit-<UUID>`, a przez powłokę zastępuje
+plik wierszem `external-<UUID>`. Po Ctrl+S wymaga w ciągu 10 s nowego komunikatu
+`[SzpontEdit] Save rejected: file changed on disk` na konsoli szeregowej.
+Zmianę sprzed Ctrl+S wykrywa `before != saved_` w `save_to`; kontrola
+`latest != before` w `store_file` jest sprawdzana osobno. Test wybiera przez
+„Zapisz jako” istniejący plik kontrolny `desktop-<UUID>-delete.txt` z tekstem
+`pending`. Po `Awaiting replacement confirmation` powłoka zmienia jego zawartość
+na `desktop-<UUID>`. Test potwierdza zastąpienie (Tab, Enter), wymaga komunikatu
+`Save rejected: destination changed` i ponownie sprawdza treść pliku kontrolnego.
+Test sprawdza zewnętrzny wiersz i rozmiar przed Ctrl+S, po odmowie oraz po
+zapisaniu obu wierszy bufora przez Ctrl+Shift+S do `/home/szpont/recovered.txt`.
+Oba pliki muszą zachować niezależne treści po restarcie i w kontroli offline
+Ext2. Testy hostowe obejmują nadpisanie mimo odmowy, brak sygnału odmowy
+i błędne dane każdego z plików po restarcie.
+
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
 Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec
@@ -204,7 +221,7 @@ UUID, naciska Enter i zapisuje przez Ctrl+S. Teraz oczekuje tylko tego wiersza
 z końcowym LF (39 bajtów). Przez `/bin/ls --numeric-stat` ponownie sprawdza
 rozmiar, typ, UID, GID i tryb pliku.
 
-Po każdym z czterech zapisów test od razu sprawdza przez konsolę szeregową treść i kolejność
+Po każdym udanym zapisie edytora test od razu sprawdza przez konsolę szeregową treść i kolejność
 wierszy (`cat`), a po ich dopasowaniu dokładną liczbę bajtów (`wc -c`). Pierwszy
 zgodny odczyt kończy oczekiwanie. Jeśli pliku jeszcze nie ma, widać poprzednią
 wersję lub rozmiar się nie zgadza, test ponawia odczyt co 200 ms. Oba polecenia

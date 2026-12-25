@@ -692,6 +692,52 @@ def append_desktop_marker(guest, state: DesktopState, prefix: str) -> DesktopSta
     return replace(state, document=document)
 
 
+def check_replacement_conflict(guest, path, token):
+    # The confirmation dialog holds save_to's snapshot until we invoke store_file.
+    control = DesktopFile(path, f"{token}\n")
+    guest.command(f"echo pending > {path}")
+    start = guest.mark()
+    guest.choose_document(path, "ctrl", "shift", "s", wait_after_submit=False)
+    guest.wait(r"\[SzpontEdit\] Awaiting replacement confirmation\n", start, timeout=10)
+    guest.command(f"echo {token} > {path}")
+    check_desktop_marker(guest, control)
+    start = guest.mark()
+    guest.key("tab")  # Cancel -> Replace file
+    guest.key("ret")
+    guest.wait(r"\[SzpontEdit\] Save rejected: destination changed\n", start, timeout=10)
+    check_desktop_marker(guest, control)
+
+
+def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
+    token = uuid.uuid4().hex
+    path = "/home/szpont/conflict.txt"
+    external = DesktopFile(path, f"external-{token}\n")
+    copy = DesktopFile("/home/szpont/recovered.txt", f"base-{token}\nedit-{token}\n", state.document.metadata)
+    guest.command(f"echo base-{token} > {path}")
+    start = guest.mark()
+    guest.choose_document(path, "ctrl", "o", wait_after_submit=False)
+    guest.wait(r"\[SzpontEdit\] Document opened\n", start, timeout=10)
+    guest.key("ctrl", "end")
+    guest.type(f"edit-{token}")
+    guest.key("ret")
+    guest.command(f"echo external-{token} > {path}")
+    check_desktop_marker(guest, external)
+
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: file changed on disk\n", start, timeout=10)
+    check_desktop_marker(guest, external)
+
+    for entry in state.absent:
+        check_replacement_conflict(guest, entry.path, control_token)
+
+    guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
+    wait_for_document(guest, copy)
+    check_document_metadata(guest, copy)
+    check_desktop_marker(guest, external)
+    return replace(state, controls=(*state.controls, external, copy))
+
+
 def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> DesktopState:
     document = state.document
     token = document.text.removesuffix("\n")
@@ -712,10 +758,8 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     state = append_desktop_marker(guest, state, "replace-")
     check_document_metadata(guest, state.document)
     guest.capture("first-szpontedit")
+    state = check_editor_conflict(guest, state, token)
     guest.key("alt", "f4")
-    for entry in state.absent:
-        guest.command(f"echo {token} > {entry.path}")
-        check_desktop_marker(guest, DesktopFile(entry.path, document.text))
     guest.command("/bin/sync")
     for entry in state.absent:
         guest.command(f"/bin/rm {entry.path}")

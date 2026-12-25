@@ -453,6 +453,10 @@ class OfflineDirectory(unittest.TestCase):
 
 class InstalledDesktop(unittest.TestCase):
     deleted = '/home/szpont/desktop-abc-delete.txt'
+    original = '/home/szpont/conflict.txt'
+    recovered = '/home/szpont/recovered.txt'
+    external = 'external-abc\n'
+    buffer = 'base-abc\nedit-abc\n'
     # The short mock UUID needs nine doublings: 256 lines still fit in 4096 bytes.
     body = 'desktop-abc\n' * 512
     replaced = body + 'replace-abc\n'
@@ -510,6 +514,13 @@ class InstalledDesktop(unittest.TestCase):
         self.data = self.enterContext(patch.object(installer, 'offline_contents', return_value=self.final.encode()))
         self.home = (b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n' +
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
+        self.controls = {self.original: self.external, self.recovered: self.buffer}
+        self.control_stats = {}
+        for ino, (file, data) in enumerate(self.controls.items(), 50):
+            self.home += f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
+            self.control_stats[file] = (ino, 'regular', 0o600, 1000, 1000, f'User: 1000 Group: 1000 Size: {len(data)}\n')
+        self.stat.side_effect = lambda root, file: self.control_stats.get(file, DEFAULT)
+        self.data.side_effect = self.control_contents
         self.listing = Mock()
         stream = installer.stream_debugfs
 
@@ -529,10 +540,14 @@ class InstalledDesktop(unittest.TestCase):
     def advance(self, seconds):
         self.now += seconds
 
+    def control_contents(self, root, file, size):
+        return self.controls[file].encode() if file in self.controls else DEFAULT
+
     def exercise(self, spare=None, extra='', edited=None, first_meta='1000 1000 100600 12',
                  replacement=replaced, replacement_meta=f'1000 1000 100600 {replaced_size}',
                  restored=replaced, reboot_meta=f'1000 1000 100600 {replaced_size}', size_error=0, control='desktop-abc',
-                 missing='No such file or directory', shortened=final, short_meta=f'1000 1000 100600 {final_size}'):
+                 missing='No such file or directory', shortened=final, short_meta=f'1000 1000 100600 {final_size}',
+                 after_save=external, after_reboot=external, recovered_text=buffer):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
@@ -541,6 +556,8 @@ class InstalledDesktop(unittest.TestCase):
                 'mount': f'{device} on / type ext2 (rw)',
                 'cat /proc/cmdline': 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit',
                 f'echo desktop-abc > {path}': '', '/bin/sync': '',
+                f'echo base-abc > {self.original}': '', f'echo external-abc > {self.original}': '',
+                f'echo pending > {self.deleted}': '',
                 f'echo desktop-abc > {self.deleted}': '',
                 f'cat {self.deleted}': f'cat {self.deleted}\n{control}\n__PART_STATUS_0\n',
                 f'wc -c {self.deleted}': f'12 {self.deleted}\n__PART_STATUS_0\n',
@@ -560,11 +577,19 @@ class InstalledDesktop(unittest.TestCase):
                 elif guest is self.reboot and editor:
                     data, meta = [(restored, reboot_meta), (edited, f'1000 1000 100600 {len(self.appended.encode())}'),
                                   (shortened, short_meta)][saved]
+                file = command.split()[-1]
+                self.assertIn(file, (path, *self.controls))
+                if file in self.controls:
+                    if file == self.original:
+                        data = after_reboot if guest is self.reboot else (after_save if saved == 2 else self.external)
+                    else:
+                        data = recovered_text if guest is self.reboot else self.buffer
+                    meta = f'1000 1000 100600 {len(data)}'
                 size = len(data.encode()) + (size_error if guest is self.first and not saved else 0)
                 return {
-                    f'/bin/ls --numeric-stat {path}': f'{command}\n{meta} {path}\n__PART_STATUS_0\n',
-                    f'cat {path}': f'{command}\n{data}__PART_STATUS_0\n',
-                    f'wc -c {path}': f'{size} {path}\n__PART_STATUS_0\n',
+                    f'/bin/ls --numeric-stat {file}': f'{command}\n{meta} {file}\n__PART_STATUS_0\n',
+                    f'cat {file}': f'{command}\n{data}__PART_STATUS_0\n',
+                    f'wc -c {file}': f'{size} {file}\n__PART_STATUS_0\n',
                 }[command]
 
             guest.command.side_effect = respond
@@ -586,19 +611,33 @@ class InstalledDesktop(unittest.TestCase):
         if editor:
             self.check_offline_copy()
             self.listing.assert_called_once()
-            self.first.command.assert_has_calls([call(f'echo desktop-abc > {self.deleted}'),
-                                                 call(f'cat {self.deleted}'), call(f'wc -c {self.deleted}'),
-                                                 call('/bin/sync'), call(f'/bin/rm {self.deleted}')])
+            checks = [call.command(f'{cmd} {self.deleted}') for cmd in ('cat', 'wc -c')]
+            self.first.assert_has_calls([
+                call.wait(r'\[SzpontEdit\] Awaiting replacement confirmation\n', ANY, timeout=10),
+                call.command(f'echo desktop-abc > {self.deleted}'), *checks, call.key('tab'), call.key('ret'),
+                call.wait(r'\[SzpontEdit\] Save rejected: destination changed\n', ANY, timeout=10), *checks,
+                call.key('ctrl', 'shift', 's')])
+            self.first.command.assert_has_calls([call('/bin/sync'), call(f'/bin/rm {self.deleted}')])
             self.reboot.command.assert_any_call(f'/bin/ls --numeric-stat {self.deleted}', status=1)
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
-            self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc')])
+            self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc'),
+                                                             call(self.original), call('edit-abc'), call(self.deleted),
+                                                             call(self.recovered)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
             self.first.assert_has_calls([call.key('ret'), *reads, metadata, *double * 9, call.key('ctrl', 'end'),
                                          call.type('replace-abc'), call.key('ret'), call.key('ctrl', 's'),
                                          *reads, metadata, call.capture('first-szpontedit')])
+            original_reads = [call.command(f'{cmd} {self.original}') for cmd in ('cat', 'wc -c')]
+            self.first.assert_has_calls([call.command(f'echo external-abc > {self.original}'), *original_reads,
+                                         call.key('ctrl', 's'),
+                                         call.wait(r'\[SzpontEdit\] Save rejected: file changed on disk\n', ANY, timeout=10),
+                                         *original_reads, call.command(f'echo pending > {self.deleted}'),
+                                         call.key('ctrl', 'shift', 's')])
             self.reboot.assert_has_calls([metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
+                                          *original_reads, *(call.command(f'{cmd} {self.recovered}')
+                                                             for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
                                           call.key('ctrl', 'a'), call.type(path), call.key('ret'),
@@ -628,6 +667,8 @@ class InstalledDesktop(unittest.TestCase):
                 if self.data.called:
                     expected.append(call.data(root, path, len(self.final.encode())))
                 if self.listing.called:
+                    for file, text in ((self.original, self.external), (self.recovered, self.buffer)):
+                        expected.extend([call.stat(root, file), call.data(root, file, len(text))])
                     expected.append(call.listing(root, 'ls -p', Path('/home/szpont'), installer.OFFLINE_LIST_LIMIT, 30))
         self.assertEqual(self.offline.mock_calls, expected)
         self.assertFalse(root.parent.exists())
@@ -637,13 +678,40 @@ class InstalledDesktop(unittest.TestCase):
     def test_editor_reopens_document(self):
         def read(root, path, size):
             self.assertEqual(root.read_bytes(), self.root_bytes)
-            return DEFAULT
+            return self.control_contents(root, path, size)
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.data.assert_called_once()
-        # Only Ctrl+O needs the post-dialog wait.
-        self.assertEqual(self.sleep.call_args_list, [call(.8), call(.65), call(.8), call(.65), call(1.0)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 4, call(.8), call(.65), call(1.0)])
+
+    def test_editor_overwrote_changed_destination(self):
+        self.first.command.side_effect = ['', '', '\nexternal\n', '9 target\n', '\neditor\n', '7 target\n']
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: target'):
+            installer.check_replacement_conflict(self.first, 'target', 'external')
+
+    def test_editor_conflict_overwrote_original(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: incorrect desktop marker: ' + self.original):
+            self.exercise(edited=self.appended, after_save=self.buffer)
+        self.assertNotIn(call(self.recovered), self.first.type.call_args_list)
+        self.launch.assert_called_once()
+
+    def test_editor_conflict_no_rejection(self):
+        def wait(pattern, *args, **kwargs):
+            if 'Save rejected' in pattern:
+                raise TimeoutError('no rejection')
+
+        self.first.wait.side_effect = wait
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: no rejection'):
+            self.exercise(edited=self.appended)
+        self.assertNotIn(call(self.recovered), self.first.type.call_args_list)
+
+    def test_editor_conflict_original_reverted_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.original):
+            self.exercise(edited=self.appended, after_reboot=self.buffer)
+
+    def test_editor_conflict_copy_corrupted_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.recovered):
+            self.exercise(edited=self.appended, recovered_text=self.buffer.replace('edit', 'base'))
 
     def offline_failure(self, reason, **checks):
         with self.assertRaisesRegex(RuntimeError, rf'UEFI desktop offline: /home/szpont/desktop-check\.txt: {reason}'):
@@ -763,6 +831,9 @@ class InstalledDesktop(unittest.TestCase):
 
     def cat_process(self, code, timeout=3):
         def read(root, path, size):
+            if path in self.controls:
+                return self.control_contents(root, path, size)
+
             def launch(args, **kwargs):
                 self.assertEqual(args, ('debugfs', '-R', f'cat {path}', root))
                 self.child = self.popen([sys.executable, '-c', code], **kwargs)

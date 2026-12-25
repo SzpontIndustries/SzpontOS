@@ -68,6 +68,7 @@ bool store_file(const std::string &path, const std::string &contents, bool exist
         if ((exists && (state != FileResult::Ok || latest != before)) ||
             (!exists && state != FileResult::Missing)) {
             error = "The destination changed. Use Save as to keep your edits.";
+            std::printf("[SzpontEdit] Save rejected: destination changed\n");
             ok = false;
         }
     }
@@ -227,6 +228,7 @@ private:
         text_->set_text(std::move(contents));
         status("UTF-8");
         focus_editor();
+        std::printf("[SzpontEdit] Document opened\n");
     }
 
     void save_document(bool choose) {
@@ -240,6 +242,7 @@ private:
         auto state = load_file(destination, before, &mode);
         if (destination == path_ && (state != FileResult::Ok || before != saved_)) {
             status("The file changed on disk. Use Save as to keep your edits.", true);
+            std::printf("[SzpontEdit] Save rejected: file changed on disk\n");
             return;
         }
         if (state != FileResult::Ok && state != FileResult::Missing) {
@@ -258,10 +261,11 @@ private:
             status("Saved");
             focus_editor();
         };
-        if (destination != path_ && state == FileResult::Ok)
+        if (destination != path_ && state == FileResult::Ok) {
             dialog_->present("Replace the existing file?", "Saving here will replace the previous contents.",
                              "Replace file", std::move(write));
-        else write();
+            std::printf("[SzpontEdit] Awaiting replacement confirmation\n");
+        } else write();
     }
 
     void toggle_search() {
