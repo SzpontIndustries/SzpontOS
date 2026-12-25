@@ -146,9 +146,15 @@ def qemu_command(qemu, directory, iso, desktop, display='default'):
     return command
 
 
+def machine_directory(value):
+    if not value:
+        raise argparse.ArgumentTypeError('provide a non-empty directory path')
+    return Path(value)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('directory', type=Path)
+    parser.add_argument('directory', type=machine_directory)
     parser.add_argument('--iso', type=Path)
     parser.add_argument('--desktop', action='store_true', help='enable VirtIO VGA and the graphical console')
     args = parser.parse_args()

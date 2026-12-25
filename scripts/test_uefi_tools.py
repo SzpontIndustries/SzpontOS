@@ -264,6 +264,72 @@ class ToolTests(unittest.TestCase):
         self.assertIn(str(problem), str(error.exception))
         return str(error.exception)
 
+    def test_empty_machine_directory_and_retry(self):
+        scripts = Path(__file__).resolve().parent
+        work = self.bin.parent / 'work'
+        work.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(work)
+        Path('scripts').symlink_to(scripts)
+        Path('live.iso').write_bytes(b'live')
+        (self.bin / 'python3').symlink_to(sys.executable)
+        (self.bin / 'qemu-system-x86_64').write_text('#!/bin/sh\necho "QEMU $@"\n')
+        env = dict(PATH=f'{self.bin}:{os.defpath}', OVMF_CODE=str(self.code),
+                   OVMF_VARS=str(self.variables))
+
+        def make(target, *settings):
+            return subprocess.run(
+                ['make', '-f', scripts.parent / 'mk/qemu.mk', '-o', 'iso-cli', '-o', 'live.iso',
+                 'ISO_IMAGE=live.iso', 'BUILD_DIR=.', 'OS_NAME=live', target, *settings],
+                env=env, capture_output=True, text=True, timeout=5)
+
+        def snapshot():
+            return {p: p.read_bytes() if p.is_file() and p.stat().st_size <= 512 else None
+                    for p in work.iterdir()}
+
+        Path('cli').mkdir()
+        Path('cli/live.iso').write_bytes(b'live')
+        message = 'argument directory: provide a non-empty directory path'
+        for populated in (False, True):
+            if populated:
+                Path('system.raw').write_bytes(b'd' * 512)
+                Path('OVMF_VARS.fd').write_bytes(b'modified')
+                Path('installer.serial.log').write_bytes(b'live log')
+                Path('installed.serial.log').write_bytes(b'boot log')
+            before = snapshot()
+            for desktop, live in product((False, True), repeat=2):
+                target = ('run-installer' if live else 'run-installed') + ('-desktop' if desktop else '')
+                variable = 'DESKTOP_INSTALLER_DIR' if desktop else 'INSTALLER_DIR'
+                flags = (['--desktop'] if desktop else []) + (['--iso', 'live.iso'] if live else [])
+                with self.subTest(target=target, populated=populated):
+                    errors = io.StringIO()
+                    with patch('sys.argv', ['launcher', *flags, '--', '']), redirect_stderr(errors), \
+                            patch('shutil.which') as lookup, \
+                            patch.object(run_installer_qemu, 'locked_directory') as lock, \
+                            self.assertRaises(SystemExit) as exit_status:
+                        run_installer_qemu.main()
+                    self.assertEqual(exit_status.exception.code, 2)
+                    self.assertIn(message, errors.getvalue())
+                    lookup.assert_not_called()
+                    lock.assert_not_called()
+                    self.assertEqual(snapshot(), before)
+                    result = make(target, f'{variable}=')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual(snapshot(), before)
+
+        os.truncate('system.raw', run_installer_qemu.DISK_SIZE)
+        for suffix, variable, default in (('', 'INSTALLER_DIR', 'installer-uefi'),
+                                          ('-desktop', 'DESKTOP_INSTALLER_DIR', 'installer-uefi-desktop')):
+            for directory in (default, '.', f'Moja maszyna{suffix} $HOME; [1]'):
+                settings = [] if directory == default else [f'{variable}={directory}']
+                for target in ('run-installer', 'run-installed'):
+                    with self.subTest(target=target + suffix, directory=directory):
+                        result = make(target + suffix, *settings)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertIn(f'Disk: {Path(directory) / "system.raw"};', result.stdout)
+                        self.assertIn('QEMU -M', result.stdout)
+
     @patch.object(run_installer_qemu, 'DISK_SIZE', 512)
     def test_missing_machine_recovery_and_retry(self):
         os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))

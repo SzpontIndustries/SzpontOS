@@ -194,7 +194,13 @@ Zobacz [przebieg testu Desktop](docs/testy-instalatora.md#test-produkcyjnego-lau
 Katalog `installer-uefi/` przetrwa `make clean`. Launcher live tworzy tylko
 brakujące pliki: rzadki obraz RAW `system.raw` (12 GiB) i prywatny `OVMF_VARS.fd`.
 Logi COM1 dopisuje do `installer.serial.log` lub `installed.serial.log`.
-Aby użyć innego katalogu, podaj ten sam `INSTALLER_DIR=...` przy obu celach.
+Pominięcie `INSTALLER_DIR` (CLI) lub `DESKTOP_INSTALLER_DIR` (Desktop) wybiera
+domyślnie odpowiednio `installer-uefi/` lub `installer-uefi-desktop/`.
+Jawne `INSTALLER_DIR=` lub `DESKTOP_INSTALLER_DIR=` powoduje błąd zarówno
+przy starcie live, jak i z dysku. Aby użyć bieżącego katalogu, podaj jawnie
+`INSTALLER_DIR=.` lub `DESKTOP_INSTALLER_DIR=.`. Przy obu uruchomieniach
+podaj tę samą ścieżkę, np. `make run-installer 'INSTALLER_DIR=Moja maszyna'`
+i `make run-installed 'INSTALLER_DIR=Moja maszyna'`.
 
 `make check-persistent-cli` automatyzuje instalację, start z dysku, powrót
 do instalatora live i końcowy start bez ISO na jednej maszynie
