@@ -14,12 +14,14 @@
 #include <unistd.h>
 
 #define SESSION_PARENT "SZPONT_SESSION_PARENT"
+#define SESSION_INODE "SZPONT_SESSION_INODE"
 #define SESSION_PREFIX "/run/szpont-"
 #define SESSION_TEXT_CONSOLE 42
 
 typedef struct {
     char path[64];
     ino_t inode;
+    pid_t revoked;
 } session_parent_t;
 
 static inline int revoke_session(pid_t leader) {
@@ -45,18 +47,32 @@ static inline int create_session_parent(session_parent_t *parent) {
     if (check_run()) return -1;
     snprintf(parent->path, sizeof(parent->path), SESSION_PREFIX "%d-%u", getpid(), ++serial);
     if (mkdir(parent->path, 0711)) return -1;
-    if (chmod(parent->path, 0711) || lstat(parent->path, &st) || !S_ISDIR(st.st_mode) ||
-        st.st_uid || st.st_gid || (st.st_mode & 07777) != 0711) {
-        rmdir(parent->path);
+    if (lstat(parent->path, &st)) {
+        /* Preserve the identity for rollback even if path lookup failed. */
+        DIR *dir = opendir("/run");
+        if (!dir) return -1;
+        struct dirent *entry;
+        while ((entry = readdir(dir))) {
+            if (!strcmp(entry->d_name, parent->path + sizeof("/run/") - 1)) {
+                parent->inode = entry->d_ino;
+                break;
+            }
+        }
+        closedir(dir);
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode) || st.st_uid || st.st_gid || (st.st_mode & 0022)) {
         errno = EACCES;
         return -1;
     }
     parent->inode = st.st_ino;
-    return 0;
+    parent->revoked = 0;
+    return chmod(parent->path, 0711);
 }
 
 static inline int session_parent(session_parent_t *parent) {
     const char *path = getenv(SESSION_PARENT);
+    const char *identity = getenv(SESSION_INODE);
     struct stat st;
     const size_t prefix = sizeof(SESSION_PREFIX) - 1;
     if (!path || strncmp(path, SESSION_PREFIX, prefix) || !path[prefix] ||
@@ -67,58 +83,93 @@ static inline int session_parent(session_parent_t *parent) {
         errno = EACCES;
         return -1;
     }
+    char expected[32];
+    snprintf(expected, sizeof(expected), "%lu", (unsigned long)st.st_ino);
+    if (!identity || strcmp(identity, expected)) { errno = EACCES; return -1; }
     strcpy(parent->path, path);
     parent->inode = st.st_ino;
+    parent->revoked = 0;
     return 0;
 }
 
-/* The root-owned parent is sealed before walking. Do not follow links,
- * and reopen after deletion because tmpfs compacts its directory indices. */
-static inline int remove_runtime_tree(char path[256]) {
-    size_t len = strlen(path);
-    for (;;) {
-        DIR *dir = opendir(path);
-        if (!dir) return -1;
-        struct dirent *entry;
-        errno = 0;
-        do { entry = readdir(dir); }
-        while (entry && (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")));
-        if (!entry) {
-            int error = errno;
-            closedir(dir);
-            if (error) { errno = error; return -1; }
-            return 0;
-        }
-        if (!*entry->d_name || strchr(entry->d_name, '/') || len + 1 + strlen(entry->d_name) >= 256) {
-            closedir(dir);
-            errno = EINVAL;
-            return -1;
-        }
-        ino_t inode = entry->d_ino;
-        path[len] = '/';
-        strcpy(path + len + 1, entry->d_name);
+/* Restart at index zero after each mutation: tmpfs compacts its entries. */
+static inline int runtime_entry(const char *dirpath, ino_t inode, char path[256], struct stat *st) {
+    DIR *dir = opendir(dirpath);
+    if (!dir) return -1;
+    if (fstat(dirfd(dir), st) || !S_ISDIR(st->st_mode) || st->st_ino != inode) {
         closedir(dir);
-        struct stat st;
-        if (lstat(path, &st)) return -1;
-        if (st.st_ino != inode) { errno = EACCES; return -1; }
-        if (S_ISDIR(st.st_mode)) {
-            if (remove_runtime_tree(path) || rmdir(path)) return -1;
-        } else if (unlink(path)) return -1;
-        path[len] = 0;
+        errno = EACCES;
+        return -1;
     }
+    struct dirent *entry;
+    errno = 0;
+    do { entry = readdir(dir); }
+    while (entry && (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")));
+    int error = errno;
+    ino_t expected = entry ? entry->d_ino : 0;
+    if (entry && (!expected || !*entry->d_name || strchr(entry->d_name, '/') ||
+                  snprintf(path, 256, "%s/%s", dirpath, entry->d_name) >= 256)) error = EINVAL;
+    if (closedir(dir)) return -1;
+    if (error) { errno = error; return -1; }
+    if (!expected) return 0;
+    if (lstat(path, st)) return -1;
+    if (st->st_ino != expected) { errno = EACCES; return -1; }
+    return 1;
 }
 
-/* A greeter has at most one login at a time. PID 1 retains the same
- * parent across exec and can finish cleanup if either X endpoint dies. */
-static inline int clean_session_parent(const session_parent_t *parent, bool final) {
+/* Only the sealed, root-owned parent holds work items. A published login
+ * is named PID-inode; .inode is an already revoked subtree. Moving each
+ * directory up keeps paths within the VFS limit even after deep renames.
+ * Return 1 to yield to other terminals, 0 when done, -1 to retry later. */
+static inline int cleanup_batch(session_parent_t *parent, bool final, bool standalone) {
     struct stat st;
-    char path[256];
-    if (check_run() || lstat(parent->path, &st)) return -1;
+    if (check_run()) return -1;
+    if (lstat(parent->path, &st)) return final && errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(st.st_mode) || st.st_uid || st.st_gid || (st.st_mode & 0022) ||
         st.st_ino != parent->inode) { errno = EACCES; return -1; }
-    strcpy(path, parent->path);
-    if (chmod(path, 0700) || remove_runtime_tree(path)) return -1;
-    return final ? rmdir(path) : chmod(path, 0711);
+    if (chmod(parent->path, 0700)) return -1;
+    for (unsigned i = 0; i < 64; ++i) {
+        char path[256], child[256], work[96];
+        int found = runtime_entry(parent->path, parent->inode, path, &st);
+        if (found < 0) return -1;
+        if (!found) return final ? rmdir(parent->path) : chmod(parent->path, 0711);
+        if (!S_ISDIR(st.st_mode)) { errno = EACCES; return -1; }
+        const char *name = path + strlen(parent->path) + 1;
+        if (*name == '.') {
+            snprintf(work, sizeof(work), ".%lu", (unsigned long)st.st_ino);
+            if (strcmp(work, name)) { errno = EACCES; return -1; }
+        } else {
+            char *end;
+            long pid = strtol(name, &end, 10);
+            /* A root-owned numeric directory can remain between mkdir and publication. */
+            snprintf(work, sizeof(work), "%ld-%lu", pid, (unsigned long)st.st_ino);
+            if (!*end && !st.st_uid && !st.st_gid) snprintf(work, sizeof(work), "%ld", pid);
+            if (pid <= 1 || pid > 0x7fffffff || strcmp(name, work)) { errno = EACCES; return -1; }
+            if (standalone && parent->revoked != pid) {
+                if (revoke_session((pid_t)pid)) return -1;
+                parent->revoked = (pid_t)pid;
+            }
+        }
+        found = runtime_entry(path, st.st_ino, child, &st);
+        if (found < 0) return -1;
+        if (!found) {
+            if (rmdir(path)) return -1;
+        } else if (!S_ISDIR(st.st_mode)) {
+            if (unlink(child)) return -1;
+        } else {
+            snprintf(work, sizeof(work), "%s/.%lu", parent->path, (unsigned long)st.st_ino);
+            struct stat existing;
+            if (!lstat(work, &existing)) { errno = EEXIST; return -1; }
+            if (errno != ENOENT || rename(child, work)) return -1;
+        }
+    }
+    return 1;
+}
+
+static inline int clean_session_parent(session_parent_t *parent, bool final) {
+    int result;
+    do { result = cleanup_batch(parent, final, false); } while (result > 0);
+    return result;
 }
 
 static inline int check_runtime(const char *path, uid_t uid, gid_t gid, ino_t *inode) {
@@ -146,10 +197,12 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
         errno = EACCES;
         return -1;
     }
-    char runtime[96];
+    char pending[96], runtime[128];
     ino_t inode = 0;
-    snprintf(runtime, sizeof(runtime), "%s/%d", parent->path, getpid());
-    if (mkdir(runtime, 0700) || check_runtime(runtime, 0, 0, &inode) ||
+    snprintf(pending, sizeof(pending), "%s/%d", parent->path, getpid());
+    if (mkdir(pending, 0700) || check_runtime(pending, 0, 0, &inode)) return -1;
+    snprintf(runtime, sizeof(runtime), "%s-%lu", pending, (unsigned long)inode);
+    if (rename(pending, runtime) || check_runtime(runtime, 0, 0, &inode) ||
         chown(runtime, pw->pw_uid, pw->pw_gid) || check_runtime(runtime, pw->pw_uid, pw->pw_gid, &inode))
         return -1;
     signal(SIGTTIN, SIG_DFL);

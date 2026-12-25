@@ -203,23 +203,29 @@ static vfs_node_t *tmpfs_dir_finddir(vfs_node_t *node, const char *name) {
     return NULL;
 }
 
-static int tmpfs_add_child(tmpfs_node_t *parent, tmpfs_node_t *child) {
-    spinlock_acquire(&parent->lock);
+static int tmpfs_reserve_child_locked(tmpfs_node_t *parent) {
     if (parent->child_count >= parent->child_capacity) {
         size_t new_cap = (parent->child_capacity == 0) ? 16 : parent->child_capacity * 2;
         tmpfs_node_t **new_children = (tmpfs_node_t **)kmalloc(new_cap * sizeof(tmpfs_node_t *));
-        if (!new_children) {
-            spinlock_release(&parent->lock);
-            return -1;
-        }
+        if (!new_children) return -12;
         if (parent->children && parent->child_count > 0) {
             memcpy(new_children, parent->children, parent->child_count * sizeof(tmpfs_node_t *));
-            kfree(parent->children);
         }
+        kfree(parent->children);
         parent->children = new_children;
         parent->child_capacity = new_cap;
     }
 
+    return 0;
+}
+
+static int tmpfs_add_child(tmpfs_node_t *parent, tmpfs_node_t *child) {
+    spinlock_acquire(&parent->lock);
+    int error = tmpfs_reserve_child_locked(parent);
+    if (error) {
+        spinlock_release(&parent->lock);
+        return error;
+    }
     parent->children[parent->child_count++] = child;
     child->parent = parent;
     spinlock_release(&parent->lock);
@@ -414,7 +420,14 @@ static int tmpfs_dir_rename(vfs_node_t *old_parent, const char *old_name, vfs_no
     if (!old_p || !new_p || !old_name || !new_name)
         return -1;
 
-    spinlock_acquire(&old_p->lock);
+    /* Reserve before detaching: a failed move must leave the whole subtree
+     * reachable at its original name. Lock both directories in address order. */
+    tmpfs_node_t *first = (uintptr_t)old_p < (uintptr_t)new_p ? old_p : new_p;
+    tmpfs_node_t *second = first == old_p ? new_p : old_p;
+    spinlock_acquire(&first->lock);
+    if (second != first) spinlock_acquire(&second->lock);
+    int result = 0;
+    tmpfs_node_t *victim = NULL;
     tmpfs_node_t *target = NULL;
     size_t target_idx = 0;
     for (size_t i = 0; i < old_p->child_count; i++) {
@@ -426,27 +439,41 @@ static int tmpfs_dir_rename(vfs_node_t *old_parent, const char *old_name, vfs_no
     }
 
     if (!target) {
-        spinlock_release(&old_p->lock);
-        return -1; /* ENOENT */
+        result = -2;
+        goto out;
     }
 
-    /* Remove from old parent */
-    for (size_t j = target_idx; j < old_p->child_count - 1; j++) {
-        old_p->children[j] = old_p->children[j + 1];
+    size_t dst = 0;
+    while (dst < new_p->child_count && strcmp(new_p->children[dst]->node.name, new_name)) ++dst;
+    if (dst < new_p->child_count) {
+        tmpfs_node_t *existing = new_p->children[dst];
+        if (existing == target) goto out;
+        if (existing->node.flags == VFS_TYPE_DIRECTORY && existing->child_count) {
+            result = -39;
+            goto out;
+        }
+        victim = existing;
+        victim->parent = NULL;
+        victim->node.nlink = 0;
+        new_p->children[dst] = target;
+    } else if (old_p != new_p) {
+        result = tmpfs_reserve_child_locked(new_p);
+        if (result) goto out;
+        new_p->children[new_p->child_count++] = target;
     }
-    old_p->child_count--;
-    spinlock_release(&old_p->lock);
-
-    /* Unlink if target exists in new parent */
-    tmpfs_dir_unlink(new_parent, new_name);
-
-    /* Add to new parent */
-    tmpfs_add_child(new_p, target);
-
-    /* Rename */
+    if (old_p != new_p || victim) {
+        for (size_t j = target_idx; j + 1 < old_p->child_count; j++)
+            old_p->children[j] = old_p->children[j + 1];
+        old_p->child_count--;
+    }
+    target->parent = new_p;
     strncpy(target->node.name, new_name, sizeof(target->node.name) - 1);
     target->node.name[sizeof(target->node.name) - 1] = '\0';
-    return 0;
+out:
+    if (second != first) spinlock_release(&second->lock);
+    spinlock_release(&first->lock);
+    if (victim) tmpfs_release(&victim->node);
+    return result;
 }
 
 static int tmpfs_chmod(vfs_node_t *node, mode_t mode) {

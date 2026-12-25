@@ -51,43 +51,24 @@ static void stop_child(pid_t pid) {
         usleep(25000);
     }
     kill(pid, SIGKILL);
-    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+    while (waitpid(pid, NULL, 0) < 0 && errno != ECHILD) usleep(25000);
 }
 
 static int finish(int status) {
     stop_child(g_client_pid);
     stop_child(g_server_pid);
-    /* PID 1 owns managed terminals. When started from a live shell instead,
-     * recover the login leader from the root-only namespace left by a dead
-     * greeter. Never take a PID from the user-writable directory itself. */
+    unlink(g_sock_path);
+    /* Managed terminals return to PID 1 for whole-scope revocation. A live
+     * shell must only revoke the nested login, never its own terminal. */
     if (standalone.inode) {
-        DIR *dir = opendir(standalone.path);
-        if (!dir) return 1;
-        struct dirent *entry;
-        for (;;) {
-            errno = 0;
-            entry = readdir(dir);
-            if (!entry) {
-                int error = errno;
-                closedir(dir);
-                if (error) return 1;
-                break;
-            }
-            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-            char *end;
-            long leader = strtol(entry->d_name, &end, 10);
-            struct stat st;
-            char path[96];
-            snprintf(path, sizeof(path), "%s/%ld", standalone.path, leader);
-            if (*end || leader <= 1 || leader > 0x7fffffff || lstat(path, &st) ||
-                !S_ISDIR(st.st_mode) || st.st_ino != entry->d_ino || revoke_session((pid_t)leader)) {
-                closedir(dir);
-                return 1;
+        int result;
+        while ((result = cleanup_batch(&standalone, true, true)) != 0) {
+            if (result < 0) {
+                perror("[startx] Retrying session cleanup");
+                sleep(1);
             }
         }
-        if (clean_session_parent(&standalone, true)) status = 1;
     }
-    unlink(g_sock_path);
     printf("\033[2J\033[H\033[?25h[startx] Returning to TTY.\n");
     return status;
 }
@@ -319,7 +300,10 @@ int main(int argc, char *argv[]) {
     if (argc == 1 && !geteuid()) {
         unsetenv("XDG_RUNTIME_DIR");
         if (!getenv(SESSION_PARENT)) {
-            if (create_session_parent(&standalone) || setenv(SESSION_PARENT, standalone.path, 1))
+            char identity[32];
+            if (create_session_parent(&standalone)) return finish(1);
+            snprintf(identity, sizeof(identity), "%lu", (unsigned long)standalone.inode);
+            if (setenv(SESSION_PARENT, standalone.path, 1) || setenv(SESSION_INODE, identity, 1))
                 return finish(1);
         }
     }

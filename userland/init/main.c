@@ -320,12 +320,17 @@ static inline const char *get_startx_path(void) {
 #define SE_IFEXISTS   0x2
 #define SE_SECURE     0x4
 
+typedef enum { SESSION_READY, SESSION_RUNNING, SESSION_REAPED, SESSION_CLEANING } session_phase_t;
+
 typedef struct session {
     char device[64];
     char command[128];
     char type[32];
     int flags;
     pid_t pid;
+    session_phase_t phase;
+    pid_t leader, revoker;
+    time_t cleanup_at;
     time_t started;
     int respawn_count;
     bool is_desktop, running_desktop;
@@ -380,19 +385,14 @@ static void sig_handler(int sig) {
     g_requested_signal = sig;
 }
 
-static void free_sessions(void) {
-    session_t *curr = g_sessions;
-    while (curr) {
-        session_t *next = curr->next;
-        free(curr);
-        curr = next;
-    }
-    g_sessions = NULL;
+static time_t session_time(void) {
+    struct timespec now;
+    return clock_gettime(CLOCK_MONOTONIC, &now) ? time(NULL) : now.tv_sec;
 }
 
 static session_t *find_session_by_pid(pid_t pid) {
     for (session_t *s = g_sessions; s != NULL; s = s->next) {
-        if (s->pid == pid) {
+        if (s->pid == pid || s->revoker == pid) {
             return s;
         }
     }
@@ -404,15 +404,41 @@ static const char *session_command(const session_t *sp) {
     return policy == POLICY_INSTALLED ? "/bin/login" : sp->command;
 }
 
-static void finish_session(session_t *sp) {
-    if (revoke_session(sp->pid)) perror("[INIT] revoke session");
-    else if (sp->runtime.inode && clean_session_parent(&sp->runtime, true))
-        perror("[INIT] remove runtime");
-    sp->runtime.inode = 0;
+static void session_reaped(session_t *sp) {
+    sp->leader = sp->pid;
     sp->pid = 0;
+    sp->phase = SESSION_REAPED;
+}
+
+/* PR_SZPONT_REVOKE can wait for a driver for 30 seconds. Keep the scope
+ * key in init and reap the helper through the normal child dispatcher. */
+static void finish_session(session_t *sp, time_t now) {
+    if (sp->revoker || now < sp->cleanup_at) return;
+    if (sp->phase == SESSION_REAPED) {
+        pid_t child = fork();
+        if (!child) _exit(revoke_session(sp->leader) ? 1 : 0);
+        if (child < 0) {
+            perror("[INIT] fork session revoker");
+            sp->cleanup_at = now + 1;
+        } else sp->revoker = child;
+        return;
+    }
+    if (sp->phase != SESSION_CLEANING) return;
+    int result = sp->runtime.inode ? cleanup_batch(&sp->runtime, true, false) : 0;
+    if (result < 0) {
+        perror("[INIT] remove runtime");
+        sp->cleanup_at = now + 1;
+    } else if (!result) {
+        memset(&sp->runtime, 0, sizeof(sp->runtime));
+        sp->leader = 0;
+        sp->cleanup_at = 0;
+        sp->phase = SESSION_READY;
+    }
 }
 
 static pid_t start_session(session_t *sp) {
+    if (sp->phase != SESSION_READY || !(sp->flags & SE_ON) || sp->retry_at > session_time()) return 0;
+    sp->retry_at = 0;
     char devpath[128];
     if (sp->device[0] == '/') {
         strncpy(devpath, sp->device, sizeof(devpath) - 1);
@@ -434,24 +460,22 @@ static pid_t start_session(session_t *sp) {
             close(fd);
         }
     }
-    sp->retry_at = 0;
-    char runtime_env[96];
+    char runtime_env[96], inode_env[64];
     if (policy == POLICY_INSTALLED || sp->is_desktop) {
         if (create_session_parent(&sp->runtime)) {
             perror("[INIT] create session runtime");
-            sp->retry_at = time(NULL) + GETTY_SLEEP;
+            if (sp->runtime.inode) sp->phase = SESSION_CLEANING;
+            sp->retry_at = session_time() + GETTY_SLEEP;
             return -1;
         }
         snprintf(runtime_env, sizeof(runtime_env), SESSION_PARENT "=%s", sp->runtime.path);
+        snprintf(inode_env, sizeof(inode_env), SESSION_INODE "=%lu", (unsigned long)sp->runtime.inode);
     }
     pid_t pid = fork();
     if (pid < 0) {
-        sp->retry_at = time(NULL) + GETTY_SLEEP;
+        sp->retry_at = session_time() + GETTY_SLEEP;
         perror("[INIT] fork session");
-        if (sp->runtime.inode) {
-            clean_session_parent(&sp->runtime, true);
-            sp->runtime.inode = 0;
-        }
+        if (sp->runtime.inode) sp->phase = SESSION_CLEANING;
         return -1;
     }
     if (pid == 0) {
@@ -488,10 +512,13 @@ static pid_t start_session(session_t *sp) {
             "COLORTERM=truecolor",
             term_env,
             session_lang, session_layout, session_zone,
-            NULL, NULL, NULL
+            NULL, NULL, NULL, NULL
         };
-        size_t next = sizeof(envp) / sizeof(envp[0]) - 3;
-        if (sp->runtime.inode) envp[next++] = runtime_env;
+        size_t next = sizeof(envp) / sizeof(envp[0]) - 4;
+        if (sp->runtime.inode) {
+            envp[next++] = runtime_env;
+            envp[next++] = inode_env;
+        }
         if (policy == POLICY_LIVE) envp[next++] = "SZPONT_LIVE=1";
 
         const char *cmd_to_run = session_command(sp);
@@ -540,8 +567,9 @@ static pid_t start_session(session_t *sp) {
     }
 
     sp->pid = pid;
+    sp->phase = SESSION_RUNNING;
     sp->running_desktop = sp->is_desktop;
-    sp->started = time(NULL);
+    sp->started = session_time();
     printf(COLOR_GREEN "[INIT] Started %s session '%s' on %s (PID %d)" COLOR_RESET "\n",
            sp->is_desktop ? "graphical desktop" : "terminal",
            session_command(sp),
@@ -789,7 +817,7 @@ static init_state_t state_runcom(void) {
 
 static init_state_t state_read_ttys(void) {
     printf(COLOR_CYAN "[INIT] Loading terminal sessions configuration..." COLOR_RESET "\n");
-    free_sessions();
+    /* Keep unfinished cleanup across maintenance mode and cancelled shutdown. */
     parse_ttys();
 
     for (session_t *s = g_sessions; s != NULL; s = s->next) {
@@ -880,11 +908,14 @@ static init_state_t state_multi_user(void) {
         /* One reap path for managers and orphans. Backoff is per terminal:
          * a missing executable must not stall PID 1 or the other login. */
         bool delayed = false;
-        time_t now = time(NULL);
+        time_t now = session_time();
         for (session_t *s = g_sessions; s; s = s->next) {
-            if (!(s->flags & SE_ON) || s->pid || !s->retry_at) continue;
-            if (now >= s->retry_at) start_session(s);
-            if (s->retry_at) delayed = true;
+            bool finishing = s->phase == SESSION_REAPED || s->phase == SESSION_CLEANING;
+            if (finishing) finish_session(s, now);
+            if (s->phase == SESSION_READY && (s->flags & SE_ON) && (finishing || s->retry_at))
+                start_session(s);
+            if ((s->phase == SESSION_REAPED && !s->revoker) || s->phase == SESSION_CLEANING ||
+                ((s->flags & SE_ON) && s->retry_at)) delayed = true;
         }
         int status;
         pid_t pid = waitpid(-1, &status, delayed ? WNOHANG : 0);
@@ -894,9 +925,18 @@ static init_state_t state_multi_user(void) {
         }
         session_t *sp = find_session_by_pid(pid);
         if (!sp) continue;
-        finish_session(sp);
+        now = session_time();
+        if (pid == sp->revoker) {
+            sp->revoker = 0;
+            if (WIFEXITED(status) && !WEXITSTATUS(status)) sp->phase = SESSION_CLEANING;
+            else {
+                fprintf(stderr, "[INIT] Retrying scope %d on %s\n", sp->leader, sp->device);
+                sp->cleanup_at = now + 1;
+            }
+            continue;
+        }
+        session_reaped(sp);
         if (!(sp->flags & SE_ON)) continue;
-        now = time(NULL);
         if (now - sp->started < GETTY_SPACING) ++sp->respawn_count;
         else sp->respawn_count = 0;
         if (sp->running_desktop && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
@@ -907,7 +947,7 @@ static init_state_t state_multi_user(void) {
             sp->retry_at = now + GETTY_SLEEP;
             sp->respawn_count = 0;
             fprintf(stderr, "[INIT] Delaying restart on %s for %d seconds\n", sp->device, GETTY_SLEEP);
-        } else start_session(sp);
+        }
     }
 }
 
@@ -1014,8 +1054,14 @@ static init_state_t state_death(void) {
         usleep(100000);
     }
 
-    for (session_t *s = g_sessions; s; s = s->next)
-        if (s->pid > 0) finish_session(s);
+    for (session_t *s = g_sessions; s; s = s->next) {
+        /* Shutdown reaps children in bulk, including any revocation helper. */
+        s->revoker = 0;
+        if (s->pid > 0) session_reaped(s);
+        if (s->phase == SESSION_REAPED && !revoke_session(s->leader)) s->phase = SESSION_CLEANING;
+        while (s->phase == SESSION_CLEANING && s->cleanup_at <= session_time())
+            finish_session(s, session_time());
+    }
 
     /* Sessions may hold both open documents and a cwd inside /home. */
     printf(COLOR_CYAN "[INIT] Flushing filesystem buffers..." COLOR_RESET "\n");
