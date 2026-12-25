@@ -1256,6 +1256,13 @@ class MetadataCase:
     comparison: str = "unchecked"
 
 
+@dataclass(frozen=True)
+class MetadataSnapshot:
+    objects: dict
+    fstab: bytes
+    commit: bytes
+
+
 METADATA_CASES = {
     "etc-uid": MetadataCase("/etc", "uid", 1000, "invalid-etc", "rescue"),
     "etc-gid": MetadataCase("/etc", "gid", 1000, "invalid-etc", "rescue"),
@@ -1289,16 +1296,23 @@ def mutate_metadata(root, case, guid):
     fields = dict(mode=mode, uid=uid, gid=gid)
     fields[spec.field] = spec.value
     expected[spec.path] = (number, kind, fields["mode"], fields["uid"], fields["gid"])
+    snapshot = MetadataSnapshot({path: expected[path] for path in ("/etc", FSTAB)},
+                                f"PARTUUID={guid} / ext2 rw 0 1\n".encode(),
+                                PREFIX + guid.encode() + b"\n")
     value = spec.value
     if spec.field == "mode":
         file_type = stat.S_IFDIR if kind == "directory" else stat.S_IFREG
         value = f"0{file_type | value:o}"
     run("debugfs", "-w", "-R", f"set_inode_field {spec.path} {spec.field} {value}", root, timeout=30)
-    for path, metadata in expected.items():
+    return snapshot
+
+
+def check_metadata_snapshot(root, case, snapshot):
+    for path, expected in snapshot.objects.items():
         actual = inode(root, path)[:5]
-        require(actual == metadata, f"{case}: {path}: expected {metadata}, got {actual}")
-    check_commit(root, guid)
-    require(contents(root, FSTAB) == f"PARTUUID={guid} / ext2 rw 0 1\n".encode(), f"{case}: changed fstab")
+        require(actual == expected, f"{case}: {path}: expected {expected}, got {actual}")
+    require(contents(root, FSTAB) == snapshot.fstab, f"{case}: changed fstab contents")
+    require(contents(root, MARKER) == snapshot.commit, f"{case}: changed commit contents")
 
 
 def mutate_installed_library(root, case, guid):
@@ -1866,7 +1880,17 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
             candidate = tmp / "disk.img"
             variables = tmp / "vars.fd"
             shutil.copyfile(template, variables)
-            boot_variant(image, candidate, parts, case, mutate)
+            metadata_snapshot = None
+            if name == "metadata":
+                part = parts[1]
+                sparse_copy(image.parent / "root.img", tmp / "root.img")
+                metadata_snapshot = mutate_metadata(tmp / "root.img", case, part["partuuid"])
+                check_ext2(tmp / "root.img")
+                check_metadata_snapshot(tmp / "root.img", case, metadata_snapshot)
+                assemble_image(image, candidate, part, tmp / "root.img")
+                require(partitions(candidate) == parts, f"{case}: changed GPT")
+            else:
+                boot_variant(image, candidate, parts, case, mutate)
             state = RESCUE_INSPECTIONS.get((name, case))
             metadata = METADATA_CASES[case] if name == "metadata" else None
             if metadata:
@@ -1894,7 +1918,10 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                     rejected = metadata.path if metadata else ("/etc" if case == "etc-symlink" else path)
                     category = "missing" if case == "missing" else "invalid"
                     check_rescue(guest, f"[BOOT] {category} {rejected} for PARTUUID={guid}; using rescue")
-            if name in ("fstab", "library") and not disk_boot:
+            if name == "metadata" and not disk_boot:
+                with rejected_root(candidate, parts[1], f"metadata-{case}") as snapshot:
+                    check_metadata_snapshot(snapshot, case, metadata_snapshot)
+            elif name in ("fstab", "library") and not disk_boot:
                 with rejected_root(candidate, parts[1], f"{name}-{case}") as snapshot:
                     if name == "fstab":
                         check_fstab_variant(snapshot, case, guid)

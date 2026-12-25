@@ -1082,6 +1082,38 @@ class OfflineInode(unittest.TestCase):
                 installer.check_offline_link(image, installer.DesktopLink('/link', 'b file'))
 
 
+class MetadataRescueValidation(unittest.TestCase):
+    def test_rejects_changed_metadata_and_contents(self):
+        snapshot = installer.MetadataSnapshot(
+            {'/etc': (10, 'directory', 0o755, 0, 0),
+             installer.FSTAB: (11, 'regular', 0o644, 0, 0)},
+            b'PARTUUID=guid / ext2 rw 0 1\n', b'SZPONTINSTALL 1\nPARTUUID=guid\n')
+        entries = dict(snapshot.objects)
+        contents = {installer.FSTAB: snapshot.fstab, installer.MARKER: snapshot.commit}
+        with patch.object(installer, 'inode', side_effect=lambda root, path: (*entries[path], '')), \
+                patch.object(installer, 'contents', side_effect=lambda root, path: contents[path]):
+            installer.check_metadata_snapshot('root.img', 'baseline', snapshot)
+            for path, field, value in (
+                    ('/etc', 0, 99), ('/etc', 1, 'regular'), ('/etc', 2, 0o700),
+                    ('/etc', 3, 1000), ('/etc', 4, 1000),
+                    (installer.FSTAB, 0, 99), (installer.FSTAB, 1, 'directory'),
+                    (installer.FSTAB, 2, 0o600), (installer.FSTAB, 3, 1000),
+                    (installer.FSTAB, 4, 1000)):
+                original = entries[path]
+                changed = list(original)
+                changed[field] = value
+                entries[path] = tuple(changed)
+                with self.subTest(path=path, field=field), self.assertRaises(RuntimeError):
+                    installer.check_metadata_snapshot('root.img', 'changed', snapshot)
+                entries[path] = original
+            for path in (installer.FSTAB, installer.MARKER):
+                original = contents[path]
+                contents[path] = b'changed\n'
+                with self.subTest(path=path), self.assertRaises(RuntimeError):
+                    installer.check_metadata_snapshot('root.img', 'changed', snapshot)
+                contents[path] = original
+
+
 class OfflineDirectory(unittest.TestCase):
     home = Path('/home/szpont')
     listing = b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/document/3/\n'
