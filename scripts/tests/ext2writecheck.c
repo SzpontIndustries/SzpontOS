@@ -202,12 +202,70 @@ static int check_document(const char *path, ino_t ino, const char *expected, siz
     return 0;
 }
 
-static int recover_document(int reserve, size_t bs, ino_t ino) {
-    struct statfs before, after;
-    struct stat st;
+static int prepare_document(struct stat *old) {
+    int doc = open(document, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    CHECK(doc >= 0 && write(doc, original, sizeof(original) - 1) == sizeof(original) - 1);
+    CHECK(!fchmod(doc, 0640) && !fsync(doc) && !fstat(doc, old) && !close(doc));
     for (size_t i = 0; i < sizeof(replacement) - 1; ++i)
         replacement[i] = 'A' + i / 1024;
     replacement[sizeof(replacement) - 1] = '\n';
+    return 0;
+}
+
+static int retry_document(ino_t ino) {
+    struct stat st;
+    int directory = open("/mnt", O_RDONLY | O_DIRECTORY);
+    CHECK(directory >= 0);
+    int fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && write(fd, replacement, sizeof(replacement)) == sizeof(replacement));
+    CHECK(!fchmod(fd, 0640) && !fstat(fd, &st) && st.st_ino != ino);
+    CHECK(!fsync(fd) && !close(fd));
+    CHECK(!rename(temporary, document) && !fsync(directory) && !close(directory));
+    CHECK(!check_document(document, st.st_ino, replacement, sizeof(replacement)));
+    CHECK(stat(temporary, &st) == -1 && errno == ENOENT);
+    return 0;
+}
+
+static int fill_inodes(void) {
+    struct statfs initial, full, fs;
+    struct stat old, st;
+    CHECK(!statfs("/mnt", &initial) && initial.f_type == 0xef53);
+    CHECK(initial.f_ffree > 1 && initial.f_ffree <= 32);
+    CHECK(!prepare_document(&old));
+
+    /* Short names keep all entries in the existing root directory block. */
+    char path[32];
+    unsigned count = initial.f_ffree - 1;
+    for (unsigned i = 0; i < count; ++i) {
+        snprintf(path, sizeof(path), "/mnt/i%u", i);
+        int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        CHECK(fd >= 0 && !close(fd));
+    }
+    CHECK(!statfs("/mnt", &full) && !full.f_ffree && full.f_bavail > 0);
+    CHECK(full.f_bfree + 1 == initial.f_bfree);
+    errno = 0;
+    CHECK(open(temporary, O_CREAT | O_EXCL | O_WRONLY, 0600) == -1 && errno == ENOSPC);
+    CHECK(stat(temporary, &st) == -1 && errno == ENOENT);
+    CHECK(!check_document(document, old.st_ino, original, sizeof(original) - 1));
+    CHECK(!statfs("/mnt", &fs) && !fs.f_ffree && fs.f_bfree == full.f_bfree);
+
+    CHECK(!unlink("/mnt/i0"));
+    CHECK(!statfs("/mnt", &fs) && fs.f_ffree == 1 && fs.f_bfree == full.f_bfree);
+    CHECK(!retry_document(old.st_ino));
+    for (unsigned i = 1; i < count; ++i) {
+        snprintf(path, sizeof(path), "/mnt/i%u", i);
+        CHECK(!unlink(path));
+    }
+    CHECK(!statfs("/mnt", &fs) && fs.f_ffree + 1 == initial.f_ffree);
+    size_t bs = initial.f_bsize;
+    CHECK(bs && fs.f_bfree + (sizeof(replacement) + bs - 1) / bs == initial.f_bfree);
+    puts("EXT2_INODE_ENOSPC_PASS");
+    return 0;
+}
+
+static int recover_document(int reserve, size_t bs, ino_t ino) {
+    struct statfs before, after;
+    struct stat st;
 
     /* check_indirect left no free blocks. Release just one direct block. */
     CHECK(!ftruncate(reserve, sizeof(replacement) - bs));
@@ -228,16 +286,7 @@ static int recover_document(int reserve, size_t bs, ino_t ino) {
     CHECK(!fstatfs(reserve, &after) && after.f_bfree == before.f_bfree && after.f_ffree == before.f_ffree);
 
     CHECK(!ftruncate(reserve, 0));
-    int directory = open("/mnt", O_RDONLY | O_DIRECTORY);
-    CHECK(directory >= 0);
-    fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY, 0600);
-    CHECK(fd >= 0 && write(fd, replacement, sizeof(replacement)) == sizeof(replacement));
-    CHECK(!fchmod(fd, 0640) && !fstat(fd, &st) && st.st_ino != ino);
-    CHECK(!fsync(fd) && !close(fd));
-    CHECK(!rename(temporary, document) && !fsync(directory) && !close(directory));
-    CHECK(!check_document(document, st.st_ino, replacement, sizeof(replacement)));
-    CHECK(stat(temporary, &st) == -1 && errno == ENOENT);
-    return 0;
+    return retry_document(ino);
 }
 
 static int fill_disk(void) {
@@ -256,10 +305,8 @@ static int fill_disk(void) {
     CHECK(bs == 1024 || bs == 4096);
     int spare = open("/mnt/.save-reserve", O_RDWR | O_CREAT | O_EXCL, 0600);
     CHECK(spare >= 0 && write(spare, data, sizeof(replacement)) == sizeof(replacement));
-    int doc = open(document, O_WRONLY | O_CREAT | O_EXCL, 0600);
     struct stat old;
-    CHECK(doc >= 0 && write(doc, original, sizeof(original) - 1) == sizeof(original) - 1);
-    CHECK(!fchmod(doc, 0640) && !fsync(doc) && !fstat(doc, &old) && !close(doc));
+    CHECK(!prepare_document(&old));
     /* Reserve directory space while the volume can still grow. */
     int slot = open(temporary, O_WRONLY | O_CREAT | O_EXCL, 0600);
     CHECK(slot >= 0 && !close(slot) && !unlink(temporary));
@@ -338,6 +385,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "replace")) return replace_document();
     if (argc == 2 && !strcmp(argv[1], "retry")) return retry_writeback();
     if (argc == 2 && !strcmp(argv[1], "fill")) return fill_disk();
+    if (argc == 2 && !strcmp(argv[1], "inodes")) return fill_inodes();
     const char *path = "/mnt/.ext2-writecheck";
     const char *renamed = "/mnt/.ext2-writecheck-renamed";
     unlink(path);

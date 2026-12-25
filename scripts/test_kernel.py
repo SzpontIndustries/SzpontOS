@@ -182,6 +182,10 @@ def run(iso, machine, cpus, image=None, spare=None, block_size=None, verify_only
                 require("HOMECHECK_PASS" in command(f"homecheck {phase}"), "home profile")
             if verify_only:
                 require("persistence-check" in command("cat /home/persistence.txt"), "persistent Ext2 data")
+                command(f"mount -t ext2 -o rw /dev/{dev[:2]}a /mnt")
+                markers = command("ext2writecheck inodes", timeout=30).splitlines()
+                require(markers.count("EXT2_INODE_ENOSPC_PASS") == 1, "Ext2 inode exhaustion recovery")
+                command("umount /mnt")
             elif not fault:
                 command("umount /home")
                 command(f"mount -t ext2 -o ro /dev/{dev} /mnt")
@@ -230,14 +234,18 @@ def run(iso, machine, cpus, image=None, spare=None, block_size=None, verify_only
         log.write_bytes(output)
 
 
-def verify_disk(image):
+def verify_recovery(image):
     with image.open("rb") as file:
         file.seek(1024 + 58)
         require(file.read(2) == b"\x01\0", "Ext2 volume was not cleanly unmounted")
-    subprocess.run([tool("e2fsck"), "-fn", image], check=True)
-    recovered = subprocess.check_output([tool("debugfs"), "-R", "cat /recovered.txt", image])
+    subprocess.run([tool("e2fsck"), "-fn", image], check=True, timeout=30)
+    recovered = subprocess.check_output([tool("debugfs"), "-R", "cat /recovered.txt", image], timeout=30)
     expected = b"".join(bytes([letter]) * 1024 for letter in b"ABCDEFGH") + b"\n"
     require(recovered == expected, "debugfs: incorrect /recovered.txt after ENOSPC")
+
+
+def verify_disk(image):
+    verify_recovery(image)
     for path, content in [("Documents/desktop-check.txt", "Zażółć gęślą jaźń\nSzpontOS\n"),
                           (".config/szpontos/appearance.conf", "theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n")]:
         data = subprocess.check_output([tool("debugfs"), "-R", f"cat /szpont/{path}", image])
@@ -270,7 +278,14 @@ def main():
                 f.truncate(8 * 1024 * 1024)
             run(iso, machine, cpus, image, spare, block)
             verify_disk(image)
-            run(iso, machine, cpus, image, spare, block, verify_only=True)
+            limited = folder / f"inodes-{block}.img"
+            with limited.open("xb") as f:
+                f.truncate(8 * 1024 * 1024)
+            subprocess.run([tool("mke2fs"), "-q", "-t", "ext2", "-b", str(block), "-I", "256", "-N", "32",
+                            "-O", "none,filetype,sparse_super,large_file", "-E", "root_owner=0:0", limited],
+                           check=True, timeout=30)
+            run(iso, machine, cpus, image, limited, block, verify_only=True)
+            verify_recovery(limited)
             verify_disk(image)
             data_block = int(subprocess.check_output([tool("debugfs"), "-R", "blocks /szpont.txt", image]))
             fault = folder / "blkdebug.conf"

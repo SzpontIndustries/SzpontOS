@@ -743,6 +743,10 @@ Pierwszy `write` do pliku tymczasowego musi zapisać dokładnie jeden blok z 819
 
 Po zwolnieniu reszty rezerwy test ponawia pełny zapis, wykonuje `fsync` pliku, `rename` i `fsync` katalogu. Po sprzątaniu pozostaje jeden inode i 9 lub 3 bloki danych. Host wymaga obu markerów: `EXT2_FULL_PASS` i `EXT2_ATOMIC_ENOSPC_PASS`. Przed ponownym rozruchem i po nim `verify_disk()` uruchamia `e2fsck -fn` i przez `debugfs` porównuje wszystkie bajty `/recovered.txt` na obrazie: po 1024 powtórzenia kolejnych liter od `A` do `H` i końcowy `\n`.
 
+W drugiej sesji CLI obu konfiguracji `ext2writecheck inodes` (limit 30 s) używa osobnego obrazu Ext2 o rozmiarze 8 MiB z 32 inode. Po utworzeniu dokumentu test zajmuje pozostałe inode pustymi plikami. `statfs` musi wykazać `f_ffree == 0` i `f_bavail > 0`. Próba utworzenia `.recovered.tmp` musi zwrócić `ENOSPC` bez pozostawienia wpisu ani zmiany oryginału.
+
+Po usunięciu jednego pustego pliku test wymaga dokładnie jednego wolnego inode i ponawia zapis przez `fsync`, `rename` i `fsync` katalogu. Po usunięciu pozostałych pustych plików sprawdza bilans jednego dokumentu i wypisuje `EXT2_INODE_ENOSPC_PASS`. Po odmontowaniu i wyłączeniu gościa host sprawdza obraz przez `e2fsck -fn` i porównuje treść dokumentu przez `debugfs`.
+
 ## Weryfikacja plików Ext2 i ESP
 
 Etap `verify-content` można uruchomić osobno przez `make check-installer-verify-content`. Na niezależnej kopii sparse instalacji gościa host zmienia pierwszy bajt `/bin/init`. Przez `debugfs` porównuje cały plik i potwierdza zachowanie rozmiaru, typu, trybu, UID i GID, a przez `e2fsck -fn` sprawdza Ext2.
