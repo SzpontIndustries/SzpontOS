@@ -380,6 +380,39 @@ class PowerLoss(unittest.TestCase):
                 self.exercise(dirty, phase=phase, fault=fault, fsync=fsync)
 
 
+class FsyncRecovery(unittest.TestCase):
+    errors = 'FSYNC_EIO attempt=1 inode=42\nFSYNC_EIO attempt=2 inode=42\n'
+    success = 'FSYNC_RECOVERED inode=42\n__RETRY_STATUS_0\n'
+
+    def test_release_only_between_second_error_and_retry(self):
+        guest = Mock()
+        guest.until.side_effect = [self.errors, self.success]
+        self.assertEqual(disk_test.retry_fsync(guest, 40960), 42)
+        self.assertEqual(guest.mock_calls, [
+            call.flush_errors(True), call.proc.stdin.write(b'ext2writecheck flush-retry; echo __RETRY_STATUS_$?\n'),
+            call.proc.stdin.flush(), call.until(ANY), call.flush_errors(False, 40960),
+            call.proc.stdin.write(b'\n'), call.proc.stdin.flush(), call.until(ANY)])
+
+    def test_incomplete_errors_or_changed_inode_cannot_release(self):
+        for output in (self.errors.split('\n', 1)[1], self.errors.replace('42', '43', 1),
+                       self.errors.replace('attempt=1', 'attempt=2'), self.errors + self.success):
+            with self.subTest(output=output):
+                guest = Mock()
+                guest.until.return_value = output
+                with self.assertRaisesRegex(RuntimeError, 'two fsync EIOs'):
+                    disk_test.retry_fsync(guest, 40960)
+                guest.flush_errors.assert_called_once_with(True)
+
+    def test_recovery_requires_original_inode_and_zero_exit(self):
+        for output in ('__RETRY_STATUS_0\n', self.success.replace('42', '43'),
+                       self.success.replace('STATUS_0', 'STATUS_1')):
+            with self.subTest(output=output):
+                guest = Mock()
+                guest.until.side_effect = [self.errors, output]
+                with self.assertRaisesRegex(RuntimeError, 'fsync retry failed'):
+                    disk_test.retry_fsync(guest, 40960)
+
+
 class ReplacementCounts(unittest.TestCase):
     def report(self, *measured):
         samples = [(1000, 100), (996, 98), *measured]

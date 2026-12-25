@@ -35,15 +35,16 @@ silnika, błędy dziennika, niepełną lub brakującą ramkę i błędny kod wyj
 
 `make check-szpontedit-host` wymaga kompilatora C++17 i linkera z `--wrap`.
 Test uruchamia kod zapisu edytora bez GUI w katalogu tymczasowym. Tylko testowy
-program przechwytuje `fsync` i zwraca jednorazowo `EIO` dla wybranego rodzaju
+program przechwytuje `fsync` i zwraca `EIO` dla wybranego rodzaju
 deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
 
 - Przed `rename` błąd synchronizacji pliku pozostawia poprzedni dokument i jego
   stan referencyjny, także gdy wcześniejszy zapis nadal wymaga synchronizacji.
 - Po `rename` nowe bajty są już widoczne pod docelową ścieżką. Błąd synchronizacji
-  katalogu pozostawia znacznik zmian i ostrzeżenie przy zamykaniu. Ctrl+S bez
-  dalszych zmian weryfikuje plik i ponawia tylko synchronizację katalogu. Sukces
-  usuwa ostrzeżenie bez zmiany inode. Po dalszej edycji można zapisać nową wersję.
+  katalogu pozostawia znacznik zmian i ostrzeżenie przy zamykaniu. Pierwsze Ctrl+S
+  bez dalszych zmian ponownie otrzymuje `EIO`, następne synchronizuje katalog.
+  Obie próby zachowują inode bez dodatkowego `rename` ani plików `.szpontedit-*`.
+  Dopiero sukces usuwa ostrzeżenie. Po dalszej edycji można zapisać nową wersję.
 
 Przy zwykłym zapisie i zastępowaniu istniejącego celu przez „Save as” test
 wymusza jednorazowy błąd `EPERM` z `fchmod` pliku tymczasowego. Sprawdza, że
@@ -695,7 +696,8 @@ i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
 - Pierwszy start (1 CPU, `sda`): test zapisuje pliki w `/etc` i `/usr`, a `homecheck create` tworzy plik użytkownika z UID i GID 1000.
 - Następnie `ext2writecheck replace` działa w jednej sesji CLI bez zapisów desktopu. Seria 0 mierzy stan przed utworzeniem katalogu i dokumentu, a seria 1 rozgrzewa oba wpisy katalogowe. Każda z serii 1–4 wykonuje sześć zastąpień przez `rename` (naprzemiennie 65537 i 8193 bajty), z `fsync` pliku i katalogu. Po `sync` liczniki `statfs` wolnych bloków i inode w seriach 2–4 muszą być takie jak po rozgrzewce. Błąd wskazuje serię, wartości początkowe i końcowe oraz różnice.
-- Po obu wyłączeniach host wykonuje `e2fsck -fn` i porównuje przez `debugfs` całą treść `/home/szpont/rename-check/document.txt` (8193 bajty `X`).
+- Host przez QMP włącza błąd `flush` w `blkdebug`. `ext2writecheck flush-retry` zapisuje `retry.txt` w tym samym katalogu i wymaga dwóch kolejnych `fsync` z `EIO`. Po każdym sprawdza odczyt, inode, metadane i brak plików tymczasowych. Po drugim potwierdzeniu host wyłącza awarię i wznawia gościa przez konsolę. Trzeci `fsync` musi się udać na tym samym otwartym deskryptorze, bez ponownego zapisu. Po restarcie `ext2writecheck flush-check` ponawia kontrolę pliku i katalogu.
+- Po obu wyłączeniach host wykonuje `e2fsck -fn` i porównuje przez `debugfs` całą treść `/home/szpont/rename-check/document.txt` (8193 bajty `X`) oraz `retry.txt` (`fsync-recovered\n`, ten sam inode, tryb `0600`, UID i GID 0).
 - Drugi start (4 CPU, `sdb`): test odczytuje te pliki, uruchamia zachowany program i sprawdza aktualizację danych użytkownika przez `homecheck update`.
 - Przy obu startach PID 1 musi użyć drugiej partycji z tym samym PARTUUID, `/` ma być na Ext2 `rw`, a `/home` pozostaje na `/`. Próba przygotowania zamontowanego dysku musi zakończyć się odmową. Po każdym `poweroff` host sprawdza spójność Ext2.
 

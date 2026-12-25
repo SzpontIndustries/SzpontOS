@@ -492,6 +492,25 @@ def check_replacement_counts(output):
                 f"inodes={inodes}->{free_inodes} ({free_inodes-inodes:+d}); samples={samples}")
 
 
+def retry_fsync(guest, gap):
+    guest.flush_errors(True)
+    guest.proc.stdin.write(b"ext2writecheck flush-retry; echo __RETRY_STATUS_$?\n")
+    guest.proc.stdin.flush()
+    output = guest.until(r"(?m)^(?:FSYNC_EIO attempt=2 inode=\d+|__RETRY_STATUS_\d+)\n")
+    attempts = re.findall(r"(?m)^FSYNC_EIO attempt=(\d+) inode=([1-9]\d*)\n", output)
+    require(len(attempts) == 2 and attempts == [('1', attempts[0][1]), ('2', attempts[0][1])]
+            and not re.search(r"(?m)^(?:FSYNC_RECOVERED|__RETRY_STATUS_)", output),
+            f"expected two fsync EIOs on one inode: {output[-1200:]}")
+    ino = int(attempts[0][1])
+    guest.flush_errors(False, gap)
+    guest.proc.stdin.write(b"\n")
+    guest.proc.stdin.flush()
+    output = guest.until(r"(?m)^__RETRY_STATUS_\d+\n")
+    require(re.findall(r"(?m)^__RETRY_STATUS_(\d+)\n", output) == ['0'] and
+            f"FSYNC_RECOVERED inode={ino}" in output.splitlines(), f"fsync retry failed: {output[-1200:]}")
+    return ino
+
+
 def boot_check(build, image, folder, parts, code, template):
     separate_home = len(parts) == 3
     variables = folder / "OVMF_VARS.fd"
@@ -499,10 +518,18 @@ def boot_check(build, image, folder, parts, code, template):
     spare = folder / "spare.img"
     with spare.open("xb") as file:
         file.truncate((8 if separate_home else 8706) * MIB)
+    if not separate_home:
+        gap = (parts[0]["start"] - 1) * 512
+        require(gap >= 34 * 512, "missing unused GPT alignment gap before ESP")
+        with image.open("rb") as disk:
+            disk.seek(gap)
+            require(disk.read(512) == bytes(512), "fault-release sector contains data")
     for phase, cpus in (("first", 1), ("second", 4)):
         disk = "sda" if phase == "first" else "sdb"
-        with UefiGuest(build, image, variables, code, cpus, phase if separate_home else "installer-" + phase,
-                       spare=spare if phase == "second" else None) as guest:
+        with tempfile.TemporaryDirectory(prefix="szuefi-") as tmp, UefiGuest(
+                build, image, variables, code, cpus, phase if separate_home else "installer-" + phase,
+                qmp=Path(tmp) / "qmp" if not separate_home and phase == "first" else None,
+                spare=spare if phase == "second" else None) as guest:
             require(f"[BOOT] Starting /bin/init from /dev/{disk}2 as PID 1" in guest.boot, "disk init did not start")
             mounts = guest.command("mount")
             require(f"/dev/{disk}2 on / type ext2 (rw)" in mounts, mounts)
@@ -542,7 +569,10 @@ def boot_check(build, image, folder, parts, code, template):
                 require("HOMECHECK_PASS uid=1000 gid=1000" in output.splitlines(), output)
                 if phase == "first":
                     replacements = guest.command("ext2writecheck replace")
+                    retry_ino = retry_fsync(guest, gap)
                 else:
+                    output = guest.command("ext2writecheck flush-check")
+                    require(f"FSYNC_RECOVERED inode={retry_ino}" in output.splitlines(), output)
                     home_data = b"persistent-home-updated\n"
             guest.poweroff()
         print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)
@@ -555,6 +585,10 @@ def boot_check(build, image, folder, parts, code, template):
                 if phase == "first":
                     check_replacement_counts(replacements)
                 paths.append(("/home/szpont/rename-check/document.txt", b"X" * 8193))
+                retry = "/home/szpont/rename-check/retry.txt"
+                require(inode(extracted, retry)[:5] == (retry_ino, "regular", 0o600, 0, 0),
+                        f"fsync retry metadata after {phase} boot")
+                paths.append((retry, b"fsync-recovered\n"))
             if part["number"] == 2:
                 require(inode(extracted, "/etc/persist.txt")[2:5] == (0o640, 0, 0), "persistent mode and owner")
                 require(inode(extracted, "/usr/bin/persistent-uname")[2:5] == (0o755, 0, 0), "installed program metadata")

@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -27,6 +28,51 @@ static int retry_writeback(void) {
     CHECK(pread(fd, data, 5, 0) == 5 && !memcmp(data, "retry", 5));
     CHECK(fdatasync(fd) == 0 && close(fd) == 0);
     puts("WRITEBACK_RETRY_PASS");
+    return 0;
+}
+
+static const char retry_path[] = "/home/szpont/rename-check/retry.txt";
+static const char payload[] = "fsync-recovered\n";
+
+static int check_retry_file(int fd, ino_t ino) {
+    struct stat st, named;
+    CHECK(!fstat(fd, &st) && !stat(retry_path, &named));
+    CHECK(st.st_ino == ino && named.st_ino == ino && st.st_nlink == 1);
+    CHECK(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0600 && !st.st_uid && !st.st_gid);
+    CHECK(st.st_size == sizeof(payload) - 1 && pread(fd, data, sizeof(payload), 0) == st.st_size);
+    CHECK(!memcmp(data, payload, sizeof(payload) - 1));
+    DIR *dir = opendir("/home/szpont/rename-check");
+    CHECK(dir);
+    int found = 0;
+    struct dirent *entry;
+    errno = 0;
+    while ((entry = readdir(dir))) {
+        CHECK(strncmp(entry->d_name, ".szpontedit-", 12) && strcmp(entry->d_name, "document.tmp"));
+        if (!strcmp(entry->d_name, "retry.txt")) ++found;
+    }
+    CHECK(!errno && !closedir(dir) && found == 1);
+    return 0;
+}
+
+static int retry_flush(int create) {
+    int fd = open(retry_path, create ? O_CREAT | O_EXCL | O_RDWR : O_RDONLY, 0600);
+    struct stat st;
+    CHECK(fd >= 0 && !fstat(fd, &st));
+    if (create) {
+        CHECK(write(fd, payload, sizeof(payload) - 1) == sizeof(payload) - 1);
+        for (int attempt = 1; attempt <= 2; ++attempt) {
+            errno = 0;
+            CHECK(fsync(fd) == -1 && errno == EIO);
+            CHECK(!check_retry_file(fd, st.st_ino));
+            printf("FSYNC_EIO attempt=%d inode=%lu\n", attempt, (unsigned long)st.st_ino);
+        }
+        /* The host releases blkdebug before sending this newline. */
+        char ack;
+        CHECK(!fflush(stdout) && read(STDIN_FILENO, &ack, 1) == 1 && ack == '\n');
+        CHECK(!fsync(fd));
+    }
+    CHECK(!check_retry_file(fd, st.st_ino) && !close(fd));
+    printf("FSYNC_RECOVERED inode=%lu\n", (unsigned long)st.st_ino);
     return 0;
 }
 
@@ -150,6 +196,8 @@ static int replace_document(void) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "flush-retry")) return retry_flush(1);
+    if (argc == 2 && !strcmp(argv[1], "flush-check")) return retry_flush(0);
     if (argc == 2 && !strcmp(argv[1], "replace")) return replace_document();
     if (argc == 2 && !strcmp(argv[1], "retry")) return retry_writeback();
     if (argc == 2 && !strcmp(argv[1], "fill")) return fill_disk();

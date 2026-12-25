@@ -103,10 +103,20 @@ static void exercise(bool save_as) {
     assert(error.find("sync failed") != std::string::npos);
     auto first = doc.identity;
     int dirs_before = directories, files_before = files;
+    const int renamed = renames;
+    fail_directory = true;
+    save(doc.path, "first", StoreResult::SyncPending);
+    check(doc, path, "first", true);
+    assert(same_file(first, doc.identity) && renames == renamed);
+    assert(directories == dirs_before + 1 && files == files_before);
+    for (const auto &entry : std::filesystem::directory_iterator("."))
+        assert(entry.path().filename().string().find(".szpontedit-") != 0);
     save(doc.path, "first", StoreResult::Saved);
     check(doc, path, "first", false);
-    assert(same_file(first, doc.identity));
-    assert(directories == dirs_before + 1 && files == files_before);
+    assert(same_file(first, doc.identity) && renames == renamed);
+    assert(directories == dirs_before + 2 && files == files_before);
+    for (const auto &entry : std::filesystem::directory_iterator("."))
+        assert(entry.path().filename().string().find(".szpontedit-") != 0);
 
     fail_directory = true;
     save(doc.path, "second", StoreResult::SyncPending);
