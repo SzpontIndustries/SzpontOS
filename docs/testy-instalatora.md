@@ -180,6 +180,12 @@ weryfikuje FAT32, pliki EFI, jądro, archiwum ratunkowe i PARTUUID w Limine.
 Następnie dwukrotnie uruchamia ten sam dysk pod OVMF bez ISO (profil narzędzi
 `uefi`). Przy każdym starcie sprawdza PID 1, PARTUUID i montowanie `/dev/sda2`
 jako `/` w trybie `rw`, po czym loguje użytkownika `szpont` w SzpontDesktop.
+Przed pierwszym zapisem edytora powłoka tworzy `/home/szpont/.szpontedit-Az_9-0`
+z osobnym wierszem `interrupted-<UUID>` zakończonym LF. Test sprawdza treść
+i liczbę bajtów (`cat`, `wc -c`), po czym wykonuje `/bin/sync`. Plik symuluje
+pozostałość po przerwanym zapisie. Scenariusz sprawdza współistnienie z takim
+plikiem, bez wymuszania kolizji nazw `mkstemp`.
+
 W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
 `/home/szpont/desktop-check.txt`. Dopiero po potwierdzeniu treści i liczby bajtów
 odczytuje przez `/bin/ls --numeric-stat`
@@ -270,8 +276,11 @@ Na tej samej kopii `debugfs` wykonuje `ls -p /home/szpont`. Test wymaga wpisów
 odczycie po obu sesjach SzpontEdit sprawdza, czy w katalogu dokumentu nie
 pozostał nieoczekiwany wpis o pełnej nazwie pasującej do wzorca
 `\.szpontedit-[a-zA-Z0-9_-]{6}` (szablon edytora i alfabet `mkstemp`).
-Jawnie zadeklarowane pliki kontrolne w tym katalogu są dozwolone i nadal
-podlegają weryfikacji. Podobne nazwy z krótszym lub dłuższym sufiksem nie
+Wśród nazw pasujących do wzorca wymagany jest wyłącznie wpis `.szpontedit-Az_9-0`.
+Po restarcie i w kontroli offline po drugim wyłączeniu treść i rozmiar tego
+pliku muszą być identyczne jak przed pierwszym zapisem. Regresje hostowe
+obejmują brak wpisu, nadpisanie bez zmiany długości, skrócenie oraz dodatkowy
+plik tymczasowy. Podobne nazwy z krótszym lub dłuższym sufiksem nie
 wywołują błędu. Test zgłasza katalog i pierwszą nieoczekiwaną nazwę.
 Wariant bez edytora pomija tę kontrolę.
 

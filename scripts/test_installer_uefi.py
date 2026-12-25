@@ -680,7 +680,8 @@ def initial_desktop_state(*, editor: bool) -> DesktopState:
     if not editor:
         return DesktopState(DesktopFile(f"/home/szpont/{token}.txt", f"{token}\n"))
     document = DesktopFile("/home/szpont/desktop-check.txt", f"{token}\n", DesktopMetadata(1000, 1000, 0o600))
-    return DesktopState(document, absent=(AbsentEntry(f"/home/szpont/{token}-delete.txt"),),
+    leftover = DesktopFile("/home/szpont/.szpontedit-Az_9-0", f"interrupted-{uuid.uuid4().hex}\n")
+    return DesktopState(document, controls=(leftover,), absent=(AbsentEntry(f"/home/szpont/{token}-delete.txt"),),
                         check_editor_temps=True)
 
 
@@ -746,6 +747,11 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
         guest.command("/bin/sync")
         return state
 
+    leftover, = state.controls
+    leftover_token = leftover.text.removesuffix("\n")
+    guest.command(f"echo {leftover_token} > {leftover.path}")
+    check_desktop_marker(guest, leftover)
+    guest.command("/bin/sync")
     guest.save_document(document.path, token, wait_after_submit=False)
     wait_for_document(guest, document)
     check_document_metadata(guest, document)

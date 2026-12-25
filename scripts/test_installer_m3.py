@@ -452,6 +452,8 @@ class OfflineDirectory(unittest.TestCase):
 
 
 class InstalledDesktop(unittest.TestCase):
+    leftover = '/home/szpont/.szpontedit-Az_9-0'
+    interrupted = 'interrupted-abc\n'
     deleted = '/home/szpont/desktop-abc-delete.txt'
     original = '/home/szpont/conflict.txt'
     recovered = '/home/szpont/recovered.txt'
@@ -514,7 +516,7 @@ class InstalledDesktop(unittest.TestCase):
         self.data = self.enterContext(patch.object(installer, 'offline_contents', return_value=self.final.encode()))
         self.home = (b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n' +
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
-        self.controls = {self.original: self.external, self.recovered: self.buffer}
+        self.controls = {self.leftover: self.interrupted, self.original: self.external, self.recovered: self.buffer}
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
             self.home += f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
@@ -547,7 +549,7 @@ class InstalledDesktop(unittest.TestCase):
                  replacement=replaced, replacement_meta=f'1000 1000 100600 {replaced_size}',
                  restored=replaced, reboot_meta=f'1000 1000 100600 {replaced_size}', size_error=0, control='desktop-abc',
                  missing='No such file or directory', shortened=final, short_meta=f'1000 1000 100600 {final_size}',
-                 after_save=external, after_reboot=external, recovered_text=buffer):
+                 after_save=external, after_reboot=external, recovered_text=buffer, reboot_leftover=interrupted):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
@@ -566,6 +568,9 @@ class InstalledDesktop(unittest.TestCase):
                                                           else f'0 0 100644 12 {self.deleted}\n__PART_STATUS_0\n'),
             }
 
+            if editor and guest is self.first:
+                replies[f'echo interrupted-abc > {self.leftover}'] = ''
+
             def respond(command, guest=guest, replies=replies, **kw):
                 if command in replies:
                     return replies[command]
@@ -580,12 +585,15 @@ class InstalledDesktop(unittest.TestCase):
                 file = command.split()[-1]
                 self.assertIn(file, (path, *self.controls))
                 if file in self.controls:
-                    if file == self.original:
+                    if file == self.leftover:
+                        self.assertTrue(editor)
+                        data = reboot_leftover if guest is self.reboot else self.interrupted
+                    elif file == self.original:
                         data = after_reboot if guest is self.reboot else (after_save if saved == 2 else self.external)
                     else:
                         data = recovered_text if guest is self.reboot else self.buffer
                     meta = f'1000 1000 100600 {len(data)}'
-                size = len(data.encode()) + (size_error if guest is self.first and not saved else 0)
+                size = len(data.encode()) + (size_error if file == path and guest is self.first and not saved else 0)
                 return {
                     f'/bin/ls --numeric-stat {file}': f'{command}\n{meta} {file}\n__PART_STATUS_0\n',
                     f'cat {file}': f'{command}\n{data}__PART_STATUS_0\n',
@@ -611,6 +619,9 @@ class InstalledDesktop(unittest.TestCase):
         if editor:
             self.check_offline_copy()
             self.listing.assert_called_once()
+            leftover_reads = [call.command(f'{cmd} {self.leftover}') for cmd in ('cat', 'wc -c')]
+            self.first.assert_has_calls([call.command(f'echo interrupted-abc > {self.leftover}'), *leftover_reads,
+                                         call.command('/bin/sync'), call.launch('szpontedit')])
             checks = [call.command(f'{cmd} {self.deleted}') for cmd in ('cat', 'wc -c')]
             self.first.assert_has_calls([
                 call.wait(r'\[SzpontEdit\] Awaiting replacement confirmation\n', ANY, timeout=10),
@@ -636,7 +647,7 @@ class InstalledDesktop(unittest.TestCase):
                                          *original_reads, call.command(f'echo pending > {self.deleted}'),
                                          call.key('ctrl', 'shift', 's')])
             self.reboot.assert_has_calls([metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
-                                          *original_reads, *(call.command(f'{cmd} {self.recovered}')
+                                          *leftover_reads, *original_reads, *(call.command(f'{cmd} {self.recovered}')
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -667,7 +678,7 @@ class InstalledDesktop(unittest.TestCase):
                 if self.data.called:
                     expected.append(call.data(root, path, len(self.final.encode())))
                 if self.listing.called:
-                    for file, text in ((self.original, self.external), (self.recovered, self.buffer)):
+                    for file, text in self.controls.items():
                         expected.extend([call.stat(root, file), call.data(root, file, len(text))])
                     expected.append(call.listing(root, 'ls -p', Path('/home/szpont'), installer.OFFLINE_LIST_LIMIT, 30))
         self.assertEqual(self.offline.mock_calls, expected)
@@ -738,6 +749,33 @@ class InstalledDesktop(unittest.TestCase):
     def test_offline_control_reappeared(self):
         self.home += b'/43/100644/0/0/desktop-abc-delete.txt/12/\n'
         self.offline_failure('deleted entry reappeared')
+
+    def test_editor_leftover_overwritten_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.leftover):
+            self.exercise(edited=self.appended, reboot_leftover='X' + self.interrupted[1:])
+        self.reboot.launch.assert_not_called()
+
+    def test_editor_leftover_extra_bytes_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.leftover):
+            self.exercise(edited=self.appended, reboot_leftover=self.interrupted + 'extra\n')
+        self.reboot.launch.assert_not_called()
+
+    def test_offline_editor_leftover_missing(self):
+        self.home = b''.join(row for row in self.home.splitlines(keepends=True) if b'/.szpontedit-Az_9-0/' not in row)
+        self.offline_failure(r'debugfs ls /home/szpont: incomplete listing: missing \.szpontedit-Az_9-0')
+
+    def test_offline_editor_leftover_overwritten(self):
+        self.controls[self.leftover] = 'X' + self.interrupted[1:]
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop offline: /home/szpont/\.szpontedit-Az_9-0: contents expected'):
+            self.exercise(edited=self.appended)
+
+    def test_offline_editor_leftover_truncated(self):
+        *meta, text = self.control_stats[self.leftover]
+        size = len(self.interrupted)
+        self.control_stats[self.leftover] = (*meta, text.replace(f'Size: {size}', f'Size: {size-1}'))
+        with self.assertRaisesRegex(RuntimeError, rf'\.szpontedit-Az_9-0: size expected {size}, got {size-1}'):
+            self.exercise(edited=self.appended)
+        self.data.assert_called_once_with(ANY, '/home/szpont/desktop-check.txt', self.final_size)
 
     def test_offline_editor_temp_split_across_chunks(self):
         # read_stream delivers one byte per chunk, including the suffix and LF.
