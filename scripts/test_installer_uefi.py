@@ -1429,8 +1429,16 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     shutil.copyfile(template, variables)
     size = candidate.stat().st_size
     regions = outside_root_ranges(root, size, scenario, build / f"uefi-4cpu-installer-{scenario}-write.log")
-    baseline = {area: range_fingerprint(candidate, lo, hi, area) for area, lo, hi in regions}
-    with UefiGuest(build, candidate, variables, code, 4, f"installer-{scenario}-write") as guest:
+    disks = [(candidate, "/dev/sda", size, regions)]
+    baseline = image_baseline(disks)
+
+    def session(stage, phase):
+        name = f"installer-{scenario}-{stage}"
+        start_guest = partial(UefiGuest, build, candidate, variables, code, 4, name)
+        return checked_image_session(start_guest, disks, baseline, f"{phase} reboot: {scenario}: {stage}",
+                                     build / f"uefi-4cpu-{name}.log")
+
+    with session("write", "before") as guest:
         check_running_root(guest, guid, "/dev/sda2")
         guest.command(f"echo {old} > {document}")
         if fsync:
@@ -1453,11 +1461,6 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     snapshot = folder / f"{scenario}-root.img"
 
     def check_synced_files(phase):
-        actual_size = candidate.stat().st_size
-        require(actual_size == size, f"{phase} reboot: {scenario}: image size {size} -> {actual_size}")
-        for area, lo, hi in regions:
-            require(range_fingerprint(candidate, lo, hi, area) == baseline[area],
-                    f"{phase} reboot: {scenario}: modified {area} [{lo}, {hi})")
         sparse_range(candidate, snapshot, start, 0, length)
         for entry in files:
             try:
@@ -1485,7 +1488,7 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     dirty = header[2] == 0
     before = fingerprint(snapshot) if dirty else None
     snapshot.unlink()  # Keep the next copy sparse too.
-    with UefiGuest(build, candidate, variables, code, 4, f"installer-{scenario}-reboot") as guest:
+    with session("reboot", "after") as guest:
         if dirty:
             check_rescue(guest, f"[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID={guid} "
                                 "(Read-only file system); using rescue")

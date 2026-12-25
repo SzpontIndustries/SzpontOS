@@ -800,6 +800,11 @@ class PowerLoss(unittest.TestCase):
         self.exercise(False, fault='sync')
         self.exercise(False, fault='sync', fsync=True)
 
+    def test_failed_session_reports_damage_at_shutdown(self):
+        for fsync, fault, damage in product((True, False), ('sync', 'boot'), ('edges', 'truncate')):
+            with self.subTest(fsync=fsync, fault=fault, damage=damage):
+                self.exercise(False, fault=fault, fsync=fsync, damage=damage)
+
     def test_structurally_valid_dirty_ext2_stays_dirty(self):
         with tempfile.TemporaryDirectory() as folder:
             image = Path(folder) / 'root.img'
@@ -825,7 +830,8 @@ class PowerLoss(unittest.TestCase):
             with self.subTest(fsync=fsync, fault=fault):
                 self.exercise(False, phase='after', fault=fault, fsync=fsync)
 
-    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False, offset=None):
+    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False, offset=None,
+                 damage=None):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
         original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452) + b'outside root'
@@ -890,6 +896,7 @@ class PowerLoss(unittest.TestCase):
 
         barrier = first.interrupt_after_success if fsync else first.interrupt_after_sync
         operation = '/usr/bin/rename --fsync' if fsync else '/bin/sync'
+        failure = RuntimeError(f'{operation}: status 1') if fault == 'sync' else TimeoutError('boot timed out')
 
         def interrupt(*args):
             self.assertEqual(len(set(writes.values())), 3)
@@ -905,7 +912,7 @@ class PowerLoss(unittest.TestCase):
                 self.assertEqual(first.command.call_args_list[2:], [old, *baseline, control_write, new,
                                                                      call(f'/usr/bin/rename {temp} {document}')])
             if fault == 'sync':
-                raise RuntimeError(f'{operation}: status 1')
+                raise failure
             if dirty:
                 with candidate.open('r+b') as disk:
                     disk.seek(512 + 1024 + 58)
@@ -915,11 +922,13 @@ class PowerLoss(unittest.TestCase):
                 second.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
             else:
                 second.boot = first.boot
-                second.command.side_effect = [mounts, cmdline, writes[control]]
+                second.command.side_effect = failure if fault == 'boot' else [mounts, cmdline, writes[control]]
 
         barrier.side_effect = interrupt
         complete = [('cat', control), ('cat', document), ('ls -p', Path('/etc'))]
         scenario = 'power-loss-fsync' if fsync else 'power-loss'
+        first.log = folder / f'uefi-4cpu-installer-{scenario}-write.log'
+        second.log = folder / f'uefi-4cpu-installer-{scenario}-reboot.log'
         candidate = folder / f'{scenario}.img'
         snapshot = folder / f'{scenario}-root.img'
         real_run = subprocess.run
@@ -931,7 +940,17 @@ class PowerLoss(unittest.TestCase):
                 disk.seek(512 + 1024 + 58)
                 disk.write(b'\0\0')
 
-        if fault == 'unclean':
+        if damage:
+            def corrupt(*args):
+                installer.flip_byte(candidate, 511)
+                if damage == 'edges':
+                    installer.flip_byte(candidate, 2048)
+                else:
+                    os.truncate(candidate, 2048)
+
+            guest = first if fault == 'sync' else second
+            guest.__exit__.side_effect = corrupt
+        elif fault == 'unclean':
             second.__exit__.side_effect = leave_unclean
         elif fault == 'outside':
             def change_byte(*args):
@@ -981,17 +1000,35 @@ class PowerLoss(unittest.TestCase):
             return first if factory.call_count == 1 else second
 
         factory.side_effect = boot
-        if fault == 'sync':
-            with self.assertRaisesRegex(RuntimeError, f'{operation}: status 1'):
+        if fault in ('sync', 'boot'):
+            writing = fault == 'sync'
+            with patch.object(subprocess, 'run', side_effect=run), self.assertRaises(type(failure)) as error:
                 installer.power_loss(folder, base, folder, [None, root], 'code', base, fsync=fsync)
-            factory.assert_called_once()
+            self.assertIs(error.exception, failure)
+            self.assertEqual(str(failure), f'{operation}: status 1' if writing else 'boot timed out')
+            self.assertEqual(factory.call_count, 1 if writing else 2)
             first.poweroff.assert_not_called()
-            self.assertEqual(checks, [])
+            self.assertEqual(checks, [] if writing else complete)
+            self.assertEqual(fsck.call_count, 0 if writing else 1)
+            self.assertFalse(snapshot.exists())
+            if not damage:
+                self.assertFalse(hasattr(failure, '__notes__'))
+                return
+            note, = failure.__notes__
+            label = f'before reboot: {scenario}: write' if writing else f'after reboot: {scenario}: reboot'
+            self.assertIn(label, note)
+            self.assertIn(str(first.log if writing else second.log), note)
+            self.assertIn('before root [0, 512)', note)
+            self.assertIn(f'after root [2048, {len(original)})', note)
+            if damage == 'truncate':
+                self.assertIn(f'image size {len(original)} -> 2048', note)
+                self.assertIn('read failed: unexpected EOF', note)
             return
         result = nullcontext()
         if phase:
             result = self.assertRaisesRegex(RuntimeError, rf'^{phase} reboot:')
-        with patch.object(subprocess, 'run', side_effect=run), redirect_stdout(StringIO()), result as error:
+        with patch.object(subprocess, 'run', side_effect=run), redirect_stdout(StringIO()), result as error, \
+             patch.object(installer, 'range_fingerprint', wraps=installer.range_fingerprint) as digest:
             installer.power_loss(folder, base, folder, [None, root], 'code', base, fsync=fsync)
         self.assertEqual(base.read_bytes(), original)
         self.assertEqual(factory.call_count, 1 if phase == 'before' else 2)
@@ -1003,7 +1040,8 @@ class PowerLoss(unittest.TestCase):
         self.assertEqual(fsck.call_args_list, [check] * expected)
         if fault == 'outside':
             region = 'before root [0, 512)' if offset < 512 else f'after root [2048, {len(original)})'
-            self.assertIn(f'{scenario}: modified {region}', str(error.exception))
+            self.assertIn(f'modified {candidate.name} (/dev/sda) {region}', str(error.exception))
+            self.assertIn(str(first.log if phase == 'before' else second.log), str(error.exception))
             self.assertEqual(checks, [] if phase == 'before' else complete)
         elif fault == 'root':
             self.assertIn(f'{scenario}: rescue modified dirty Ext2 root', str(error.exception))
@@ -1027,6 +1065,8 @@ class PowerLoss(unittest.TestCase):
                 self.assertNotIn(token, message)
         else:
             self.assertEqual(checks, complete * 2)
+            self.assertEqual(digest.call_args_list, [call(candidate, 0, 512, 'before root'),
+                                                     call(candidate, 2048, len(original), 'after root')] * 3)
         if phase == 'before':
             second.poweroff.assert_not_called()
             return
