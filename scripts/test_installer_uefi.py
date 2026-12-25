@@ -1856,22 +1856,27 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                                  additional=INSPECTION_MESSAGES["invalid-fstab"], comparison="unchecked")
             elif state:
                 inspect_from_iso(iso, candidate, state=state)
+            disk_boot = (metadata and metadata.boot == "disk") or case in ("valid", "library-16-links")
             with UefiGuest(iso.parent, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
-                if (metadata and metadata.boot == "disk") or case in ("valid", "library-16-links"):
+                if disk_boot:
                     check_disk_boot(guest, guid, "/dev/sda2")
                 elif name == "library":
                     check_rescue(guest, f"[BOOT] Missing or invalid library {LIBRARY_CASES[case][0]}; using rescue")
                 else:
                     rejected = metadata.path if metadata else ("/etc" if case == "etc-symlink" else path)
                     check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")
-            if name == "fstab" and case != "valid":
+            if name in ("fstab", "library") and not disk_boot:
                 snapshot = tmp / "root-after-rescue.img"
                 try:
                     extract(candidate, parts[1], snapshot)
                     check_ext2(snapshot)
-                    check_fstab_variant(snapshot, case, guid)
+                    if name == "fstab":
+                        check_fstab_variant(snapshot, case, guid)
+                    else:
+                        check_fstab(snapshot, guid)
+                        check_commit(snapshot, guid)
                 except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-                    raise RuntimeError(f"fstab-{case}: root check after rescue failed: {exc}") from exc
+                    raise RuntimeError(f"{name}-{case}: root check after rescue failed: {exc}") from exc
             print(f"PASS UEFI installation {name}: {case}", flush=True)
 
 

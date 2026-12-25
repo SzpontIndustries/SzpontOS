@@ -308,7 +308,7 @@ class CommitInterruption(unittest.TestCase):
 
 
 class FstabRescue(unittest.TestCase):
-    def exercise(self, fault=None):
+    def exercise(self, fault=None, *, name='fstab'):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(redirect_stdout(StringIO()))
         root = folder / 'root.img'
@@ -317,8 +317,15 @@ class FstabRescue(unittest.TestCase):
         disk_test.run('mke2fs', '-q', '-t', 'ext2', root)
         source = folder / 'source'
         disk_test.run('debugfs', '-w', '-R', 'mkdir /etc', root, capture_output=True)
-        for path, data in ((installer.FSTAB, b'PARTUUID=original / ext2 rw 0 1\n'),
-                           (installer.MARKER, installer.PREFIX + b'original\n')):
+        files = {installer.FSTAB: b'PARTUUID=original / ext2 rw 0 1\n',
+                 installer.MARKER: installer.PREFIX + b'original\n'}
+        rejected = ('missing', 'partuuid', 'ext4', 'duplicate', 'symlink')
+        if name == 'library':
+            rejected = ('missing-library', 'library-cycle', 'library-escape', 'empty-library',
+                        'library-directory', 'library-17-links')
+            disk_test.run('debugfs', '-w', '-R', 'mkdir /lib', root, capture_output=True)
+            files.update({'/lib/libc.so': b'libc', '/lib/libm.so': b'libm'})
+        for path, data in files.items():
             source.write_bytes(data)
             source.chmod(0o644)
             disk_test.run('debugfs', '-w', '-R', f'write {source} {path}', root, capture_output=True)
@@ -336,8 +343,10 @@ class FstabRescue(unittest.TestCase):
 
         def shutdown(*args):
             _, candidate, _, _, _, phase = uefi.call_args.args
-            if phase == 'installer-fstab-missing' and fault == 'dirty':
+            if phase == f'installer-{name}-{rejected[0]}' and fault == 'dirty':
                 installer.flip_byte(candidate, start + 1024 + 58)
+            elif phase == 'installer-library-library-cycle' and fault in files:
+                installer.flip_byte(candidate, candidate.read_bytes().index(files[fault], start))
             elif phase == 'installer-fstab-ext4' and fault == 'repair':
                 with candidate.open('r+b') as disk:
                     disk.seek(start)
@@ -352,13 +361,23 @@ class FstabRescue(unittest.TestCase):
 
         uefi.return_value.__exit__.side_effect = shutdown
         with patch.object(disk_test, 'check_ext2_structure', side_effect=verify):
-            installer.rescue_variants(folder / 'boot.iso', image, folder, parts, *make_firmware(folder), name='fstab')
-        self.assertEqual(checked, [f'installer-fstab-{case}' for case in
-                                   ('missing', 'partuuid', 'ext4', 'duplicate', 'symlink')])
-        self.assertEqual(uefi.call_count, 6)
+            installer.rescue_variants(folder / 'boot.iso', image, folder, parts, *make_firmware(folder), name=name)
+        self.assertEqual(checked, [f'installer-{name}-{case}' for case in rejected])
+        self.assertEqual(uefi.call_count, len(rejected) + 1)
         mocks['check_disk_boot'].assert_called_once_with(uefi.return_value.__enter__.return_value,
                                                        'original', '/dev/sda2')
-        self.assertEqual(mocks['check_rescue'].call_count, 5)
+        self.assertEqual(mocks['check_rescue'].call_count, len(rejected))
+
+    def test_rejected_libraries_and_16_link_boot(self):
+        self.exercise(name='library')
+
+    def test_library_damage_after_shutdown(self):
+        for fault, reason in (('dirty', 'missing-library: .*unclean volume'),
+                              ('structure', 'missing-library: .*e2fsck'),
+                              (installer.FSTAB, 'library-cycle: .*incorrect installed fstab'),
+                              (installer.MARKER, 'library-cycle: .*incorrect installation commit')):
+            with self.subTest(fault=fault), self.assertRaisesRegex(RuntimeError, reason):
+                self.exercise(fault, name='library')
 
     def test_rejected_variants_and_valid_boot(self):
         self.exercise()

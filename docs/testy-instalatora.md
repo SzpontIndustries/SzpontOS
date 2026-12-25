@@ -891,6 +891,8 @@ Każda kopia przechodzi dwie pary `--inspect` i `--verify` w jednej sesji ISO. P
 
 Łańcuch 16 dowiązań do zainstalowanej `libm.so` (wliczając dowiązanie katalogu) ma uruchomić PID 1 z `/dev/sda2` i zamontować `/` jako Ext2 `rw`. Brak celu, cykl i pusty plik dla `libc.so` oraz wyjście poza root, katalog i 17 dowiązań dla `libm.so` wymagają komunikatu `[BOOT] Missing or invalid library /lib/libc.so; using rescue` lub odpowiednika dla `/lib/libm.so`. Test wyklucza próbę startu dyskowego `/bin/init`, sprawdza ramfs jako `/`, brak montowań Ext2 i wynik `uname -s` w rescue.
 
+Po zamknięciu UEFI w każdym z sześciu odrzuconych wariantów host ponownie wyodrębnia root z uruchomionej kopii dysku. Sprawdza czyste odmontowanie Ext2 (`s_state = 1`), strukturę (`e2fsck -fn`) oraz treść i metadane `fstab` i znacznika commit. Błąd wskazuje nazwę wariantu. Kontrola nie wymaga dodatkowego startu QEMU.
+
 ## Odmowy i błędy zapisu
 
 `make check-installer-failures` (profil `partitions`, bez OVMF) uruchamia z ISO CLI trzy próby `--install` na tymczasowych obrazach sparse. Sprawdza odmowę zapisu na dysku z partycją oraz błędy zapisu wymuszone przez QEMU `blkdebug`: nagłówka podstawowej GPT i drugiego klastra `BOOTX64.EFI` po sformatowaniu Ext2. Każda próba ma limit 300 s na polecenie instalatora i musi zakończyć się kodem 1. Po wyłączeniu maszyny test sprawdza stan obrazu i sumę SHA-256 sąsiedniego dysku. Osobne logi i parametry QEMU znajdziesz w `build/cli/partitions-installer-{partitioned,gpt,esp}.{log,json}`.
