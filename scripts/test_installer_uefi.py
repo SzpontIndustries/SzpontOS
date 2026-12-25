@@ -327,8 +327,8 @@ def check_manifest_refusal(guest, disks, profile):
 
 def desktop_iso_wizard(iso, image, folder, profile):
     if profile == "desktop":
-        with tempfile.TemporaryDirectory(prefix="wizard-gpt-", dir=folder) as tmp:
-            wizard_gpt_failure(iso, Path(tmp), profile)
+        with m3_workspace(folder, "wizard-gpt-") as tmp:
+            wizard_gpt_failure(iso, tmp, profile)
     blank(image)
     choice = {"cli": 1, "desktop": 2}[profile]
     name = "installer-cli-from-desktop" if profile == "cli" else "installer-desktop"
@@ -444,8 +444,8 @@ def desktop_install(iso, image, folder):
     with tarfile.open(iso.parent / "initramfs.tar") as live:
         check_desktop_only(live, DESKTOP)
     before = fingerprint(image)
-    with tempfile.TemporaryDirectory(prefix="verify-all-desktop-", dir=folder) as tmp:
-        candidate = Path(tmp) / "desktop-content.img"
+    with m3_workspace(folder, "verify-all-desktop-") as tmp:
+        candidate = tmp / "desktop-content.img"
         boot_variant(image, candidate, partitions(image), "desktop-content", partial(mutate_content, path=DESKTOP))
         damaged = fingerprint(candidate)
         verify_all_from_iso(iso, candidate, "desktop-content-cli", full_iso=True, profile="cli")
@@ -910,8 +910,8 @@ def verify_from_iso(iso, image, *, changed):
 
 def verify_content(iso, image, parts):
     verify_from_iso(iso, image, changed=False)
-    with tempfile.TemporaryDirectory(prefix="verify-content-", dir=image.parent) as tmp:
-        candidate = Path(tmp) / "changed.img"
+    with m3_workspace(image.parent, "verify-content-") as tmp:
+        candidate = tmp / "changed.img"
         boot_variant(image, candidate, parts, "verify-content", mutate_content)
         verify_from_iso(iso, candidate, changed=True)
 
@@ -969,8 +969,8 @@ def verify_esp(iso, image, parts):
     offsets = installed_esp_offsets(image, parts)
     verify_esp_from_iso(iso, image, "valid", guid)
     for variant, offset in offsets.items():
-        with tempfile.TemporaryDirectory(prefix="verify-esp-", dir=image.parent) as tmp:
-            candidate = Path(tmp) / f"{variant}.img"
+        with m3_workspace(image.parent, "verify-esp-") as tmp:
+            candidate = tmp / f"{variant}.img"
             sparse_copy(image, candidate)
             flip_byte(candidate, offset)
             verify_esp_from_iso(iso, candidate, variant, guid)
@@ -1044,8 +1044,8 @@ def verify_all(iso, image, parts):
     offset = installed_esp_offsets(image, parts)["config"]
     verify_all_from_iso(iso, image, "valid")
     for variant, esp, root in (("esp", True, False), ("root", False, True), ("both", True, True)):
-        with tempfile.TemporaryDirectory(prefix="verify-all-", dir=image.parent) as tmp:
-            candidate = Path(tmp) / f"{variant}.img"
+        with m3_workspace(image.parent, "verify-all-") as tmp:
+            candidate = tmp / f"{variant}.img"
             if root:
                 boot_variant(image, candidate, parts, f"verify-all-{variant}", mutate_content)
             else:
@@ -1118,8 +1118,8 @@ def interruption_case(iso, folder, code, template, name, stop):
 def interruption(iso, folder, code, template):
     print("QEMU SIGKILL models abrupt VM termination, not controller write-cache loss", flush=True)
     for name, stop in (("copy", COPY_STOP), ("before-commit", COMMIT_STOP), ("control", None)):
-        with tempfile.TemporaryDirectory(prefix=f"{name}-", dir=folder) as tmp:
-            interruption_case(iso, Path(tmp), code, template, name, stop)
+        with m3_workspace(folder, f"{name}-") as tmp:
+            interruption_case(iso, tmp, code, template, name, stop)
 
 
 def rescue_variants(iso, image, folder, parts, code, template, *, name):
@@ -1138,9 +1138,9 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
         cases = ("valid", "missing", "uid", "gid", "mode", "partuuid", "etc-symlink", *DUAL_CASES, "partuuid-init")
     for case in cases:
         print(f"RUN UEFI installation {name}: {case}", flush=True)
-        with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
-            candidate = Path(tmp) / "disk.img"
-            variables = Path(tmp) / "vars.fd"
+        with m3_workspace(folder, f"{case}-") as tmp:
+            candidate = tmp / "disk.img"
+            variables = tmp / "vars.fd"
             shutil.copyfile(template, variables)
             boot_variant(image, candidate, parts, case, mutate)
             state = RESCUE_INSPECTIONS.get((name, case))
@@ -1249,8 +1249,8 @@ def duplicate_root_rescue(build, image, folder, parts, code, template):
     guid = parts[1]["partuuid"]
     for case, disk_id, esp_id, root_id in root_guid_cases(image, parts):
         print(f"RUN UEFI root PARTUUID: {case}", flush=True)
-        with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
-            candidate, spare, variables = (Path(tmp) / name for name in ("disk.img", "spare.img", "vars.fd"))
+        with m3_workspace(folder, f"{case}-") as tmp:
+            candidate, spare, variables = (tmp / name for name in ("disk.img", "spare.img", "vars.fd"))
             sparse_copy(image, candidate)
             shutil.copyfile(template, variables)
             spare_gpt(image, spare, disk_id, esp_id, root_id)
@@ -1305,8 +1305,8 @@ def incomplete_inventory_install(iso, folder):
 def incomplete_inventory_rescue(build, image, folder, parts, code, template):
     for case, kind, expected in MBR_CASES:
         print(f"RUN UEFI block inventory: {case}", flush=True)
-        with tempfile.TemporaryDirectory(prefix=f"{case}-", dir=folder) as tmp:
-            candidate, spare, variables = (Path(tmp) / name for name in ("disk.img", "spare.img", "vars.fd"))
+        with m3_workspace(folder, f"{case}-") as tmp:
+            candidate, spare, variables = (tmp / name for name in ("disk.img", "spare.img", "vars.fd"))
             sparse_copy(image, candidate)
             shutil.copyfile(template, variables)
             spare_mbr(spare, kind)
@@ -1512,6 +1512,23 @@ def wizard_gpt_failure(iso, folder, profile, neighbor=None):
     print(f"PASS {profile} wizard GPT failure: stage, write status and recovery commands", flush=True)
 
 
+@contextmanager
+def m3_workspace(parent, prefix=None):
+    """Fail on cleanup unless a scenario failure is already propagating."""
+    workspace = tempfile.TemporaryDirectory(prefix=prefix, dir=parent)
+    try:
+        yield Path(workspace.name)
+    except BaseException:
+        try:
+            workspace.cleanup()
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:
+            reason = str(exc) or type(exc).__name__
+            print(f"M3 workspace-cleanup {workspace.name}: {reason}", file=sys.stderr)
+        raise
+    else:
+        workspace.cleanup()
+
+
 def m3_inputs(iso):
     return {"iso": iso, "kernel": iso.parent / "szpontos-kernel", "initramfs": iso.parent / "initramfs.tar"}
 
@@ -1562,8 +1579,8 @@ def m3_preflight(iso, test_iso):
             if shared:
                 raise DependencyError(f"interruption requires a separate {kind}: {cli} and {interruption}")
         # Probe the exact copy options: coreutils version banners vary by distribution.
-        with tempfile.TemporaryDirectory(dir=build) as tmp:
-            source, copy = Path(tmp) / "source", Path(tmp) / "copy"
+        with m3_workspace(build) as tmp:
+            source, copy = tmp / "source", tmp / "copy"
             source.write_bytes(b"abc")
             sparse_copy(source, copy, timeout=5)
             sparse_range(source, copy, skip=2, seek=1, count=1)
@@ -1623,9 +1640,7 @@ def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
         stage = "desktop-uefi" if editor else "desktop-boot"
         if cli_profile:
             stage = "cli-from-desktop"
-        with report.stage(stage), tempfile.TemporaryDirectory(
-                prefix="installer-uefi-", dir=build) as tmp:
-            folder = Path(tmp)
+        with report.stage(stage), m3_workspace(build, "installer-uefi-") as folder:
             image = folder / "installed.img"
             if cli_profile:
                 cli_from_desktop(iso, image, folder, *firmware)
@@ -1646,8 +1661,7 @@ def m3_gui_stages(iso, firmware, stage):
         name = f"gui-{profile}"
         with ExitStack() as workspace:
             with stage(f"{name}-install"):
-                tmp = tempfile.TemporaryDirectory(prefix=f"installer-{name}-", dir=build)
-                folder = Path(workspace.enter_context(tmp))
+                folder = workspace.enter_context(m3_workspace(build, f"installer-{name}-"))
                 image = folder / "installed.img"
                 guid, neighbor = gui_install(iso, image, folder, profile, device, mismatch)
             with stage(f"{name}-verify-all"):
@@ -1668,11 +1682,9 @@ def m3_gui_stages(iso, firmware, stage):
 
 def m3_cli_stages(iso, test_iso, firmware, stage):
     build = iso.parent
-    workspace = None
-    try:
+    with ExitStack() as workspace:
         with stage("workspace-create"):
-            workspace = tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build)
-            folder = Path(workspace.name)
+            folder = workspace.enter_context(m3_workspace(build, "installer-uefi-"))
         image = folder / "installed.img"
         with stage("preflight-install"):
             preflight(iso, image)
@@ -1700,24 +1712,14 @@ def m3_cli_stages(iso, test_iso, firmware, stage):
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
             boot_check(build, image, folder, parts, *firmware)
-    except BaseException:
-        # Starting another stage would overwrite the original failure report.
-        if workspace is not None:
-            try:
-                workspace.cleanup()
-            except (Exception, SystemExit, KeyboardInterrupt) as exc:
-                reason = str(exc) or type(exc).__name__
-                print(f"M3 workspace-cleanup {workspace.name}: {reason}", file=sys.stderr)
-        raise
-    with stage("workspace-cleanup"):
-        workspace.cleanup()
-    with stage("incomplete-inventory-install"), tempfile.TemporaryDirectory(prefix="installer-inventory-", dir=build) as tmp:
-        incomplete_inventory_install(iso, Path(tmp))
-    with stage("failures"), tempfile.TemporaryDirectory(prefix="installer-failures-", dir=build) as tmp:
-        failures(iso, Path(tmp))
-    with stage("interruption", test_iso.parent), tempfile.TemporaryDirectory(
-            prefix="installer-interruption-", dir=test_iso.parent) as tmp:
-        interruption(test_iso, Path(tmp), *firmware)
+        with stage("workspace-cleanup"):
+            workspace.close()
+    with stage("incomplete-inventory-install"), m3_workspace(build, "installer-inventory-") as tmp:
+        incomplete_inventory_install(iso, tmp)
+    with stage("failures"), m3_workspace(build, "installer-failures-") as tmp:
+        failures(iso, tmp)
+    with stage("interruption", test_iso.parent), m3_workspace(test_iso.parent, "installer-interruption-") as tmp:
+        interruption(test_iso, tmp, *firmware)
 
 
 def main():

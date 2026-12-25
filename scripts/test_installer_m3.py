@@ -1121,9 +1121,67 @@ class M3Reporting(unittest.TestCase):
                 step.assert_not_called()
         self.assertNotIn('PASS M3', self.output.getvalue())
 
+    def deny_cleanup(self, prefix='installer-uefi-'):
+        cleanup = tempfile.TemporaryDirectory.cleanup
+
+        def remove(workspace):
+            # Release the real directory and its finalizer before simulating an error.
+            cleanup(workspace)
+            if Path(workspace.name).name.startswith(prefix):
+                raise OSError('remove denied')
+
+        return patch.object(tempfile.TemporaryDirectory, 'cleanup', autospec=True, side_effect=remove)
+
+    def test_scenario_cleanup_failures(self):
+        cases = [
+            ('desktop-boot', 'desktop_boot', {}, '', 'installer-uefi-', 1),
+            ('desktop-uefi', 'desktop_boot', {'editor': True}, '', 'installer-uefi-', 1),
+            ('cli-from-desktop', 'cli_from_desktop', {'cli_profile': True}, '-cli-from-desktop', 'installer-uefi-', 1),
+            ('gui-cli-boot', 'boot_installed_cli', {'gui': True}, '-gui', 'installer-gui-cli-', 1),
+            ('gui-desktop-boot', 'boot_installed_desktop', {'gui': True}, '-gui', 'installer-gui-desktop-', 2),
+            ('interruption', 'interruption', {'test_iso': self.test_iso}, '', 'installer-interruption-', 4),
+        ]
+        for (stage, step, options, suffix, prefix, count), failed in product(cases, (False, True)):
+            with self.subTest(stage=stage, failed=failed), redirect_stderr(StringIO()) as stderr, \
+                    patch.multiple(installer, desktop_boot=DEFAULT, cli_from_desktop=DEFAULT,
+                                   gui_install=DEFAULT, verify_all_from_iso=DEFAULT,
+                                   boot_installed_cli=DEFAULT, boot_installed_desktop=DEFAULT) as steps:
+                steps['gui_install'].return_value = ('guid', None)
+                steps['interruption'] = self.steps['interruption']
+                build = self.test_iso.parent if stage == 'interruption' else self.iso.parent
+                if 'desktop' in stage and step != 'cli_from_desktop':
+                    log = Path(tempfile.mkdtemp(prefix='desktop-uefi-', dir=build)) / 'first.ppm'
+                else:
+                    log = build / f'installer-{stage}-{failed}.log'
+                cause = RuntimeError('guest stopped')
+
+                def run(*args, **kwargs):
+                    log.write_bytes(b'evidence')
+                    if failed:
+                        raise cause
+
+                steps[step].side_effect = run
+                reason = 'guest stopped' if failed else 'remove denied'
+                with self.deny_cleanup(prefix) as cleanup, \
+                        self.assertRaisesRegex(SystemExit, f'^FAIL M3 {stage}: {reason}') as error:
+                    installer.qualify_m3(self.iso, **options)
+                cleaned = [Path(c.args[0].name) for c in cleanup.call_args_list]
+                self.assertEqual(len(cleaned), count)
+                self.assertEqual(len(set(cleaned)), count)
+                self.assertFalse(any(path.exists() for path in cleaned))
+                if failed:
+                    self.assertIs(error.exception.__cause__, cause)
+                    self.assertIn(f'M3 workspace-cleanup {cleaned[-1]}: remove denied', stderr.getvalue())
+                report = json.loads((self.iso.parent / f'm3-report{suffix}.json').read_text())
+                self.assertEqual((report['status'], report['current_stage'], report['error']),
+                                 ('FAIL', stage, reason))
+                self.assertEqual(report['stages'][-1]['artifacts'], [str(log)])
+                self.assertEqual(log.read_bytes(), b'evidence')
+                self.assertNotIn('PASS M3', self.output.getvalue())
+
     def test_workspace_cleanup_failure(self):
         self.steps['preflight'].side_effect = self.preflight
-        with patch.object(tempfile.TemporaryDirectory, 'cleanup', side_effect=OSError('remove denied')) as cleanup:
+        with self.deny_cleanup() as cleanup:
             with self.assertRaisesRegex(SystemExit, '^FAIL M3 workspace-cleanup: remove denied'):
                 installer.qualify_m3(self.iso, self.test_iso)
         cleanup.assert_called_once()
@@ -1148,7 +1206,7 @@ class M3Reporting(unittest.TestCase):
             raise cause
 
         self.steps['inspect'].side_effect = inspect
-        with patch.object(tempfile.TemporaryDirectory, 'cleanup', side_effect=OSError('remove denied')) as cleanup:
+        with self.deny_cleanup() as cleanup:
             with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
                 installer.qualify_m3(self.iso, self.test_iso)
         cleanup.assert_called_once()
