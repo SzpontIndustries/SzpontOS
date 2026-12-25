@@ -114,6 +114,65 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(variables.read_bytes(), b"modified")
         self.assertEqual(self.variables.read_bytes(), b"firmware")
 
+    def test_local_paths_in_installer_command(self):
+        work = self.bin.parent / 'local, files'
+        work.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(work)
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        iso = Path('file:live, image.iso')
+        iso.write_bytes(b'installer')
+        Path('live, image.iso').write_bytes(b'other')
+        machine = Path('file:vm')
+        for directory, marker in ((machine, b'expected'), (Path('vm'), b'neighbor')):
+            directory.mkdir()
+            with (directory / 'system.raw').open('wb') as disk:
+                disk.write(marker)
+                disk.truncate(run_installer_qemu.DISK_SIZE)
+            (directory / 'OVMF_VARS.fd').write_bytes(marker)
+
+        def encoded(path):
+            return str(work / path).replace(',', ',,')
+
+        def check_command(qemu, command):
+            fd = os.open(machine, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+            drives = [command[i + 1] for i, arg in enumerate(command) if arg == '-drive']
+            expected = [encoded(self.code), encoded(machine / 'OVMF_VARS.fd'),
+                        encoded(machine / 'system.raw') + ',file.locking=on']
+            if live:
+                expected.append(encoded(iso))
+            self.assertCountEqual([drive.split(',file=', 1)[1] for drive in drives], expected)
+            log = machine / ('installer.serial.log' if live else 'installed.serial.log')
+            self.assertIn(f',logfile={encoded(log)},logappend=on', command[command.index('-chardev') + 1])
+
+        for desktop, live in product((False, True), repeat=2):
+            argv = ['launcher', str(machine)]
+            if desktop:
+                argv.append('--desktop')
+            if live:
+                argv.extend(['--iso', str(iso)])
+            with self.subTest(desktop=desktop, live=live), patch('sys.argv', argv), \
+                    patch('os.execv', side_effect=check_command) as execute, redirect_stdout(io.StringIO()):
+                run_installer_qemu.main()
+                execute.assert_called_once()
+
+    def test_qemu_path_preserves_parent_after_symlink(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.bin.parent)
+        Path('target/child').mkdir(parents=True)
+        Path('link').symlink_to('target/child')
+        Path('target/live.iso').write_bytes(b'expected')
+        Path('live.iso').write_bytes(b'other')
+        path = Path('link/../live.iso')
+        argument = Path(uefi_tools.qemu_path(path).replace(',,', ','))
+        self.assertTrue(argument.is_absolute())
+        self.assertTrue(argument.samefile(path))
+
     def test_persistent_image_retry_after_io_error(self):
         iso = self.bin.parent / 'live.iso'
         iso.write_bytes(b'live')

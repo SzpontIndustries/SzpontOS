@@ -124,7 +124,9 @@ def firmware(qemu):
 
 
 def qemu_path(path):
-    return str(path).replace(',', ',,')
+    # A leading slash rules out QEMU protocols such as file:. Keep '..' for
+    # the kernel to interpret after following any intermediate symlinks.
+    return str(Path(path).absolute()).replace(',', ',,')
 
 
 def pflash_args(code, variables):

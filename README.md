@@ -277,6 +277,13 @@ Po zakończeniu QEMU lub błędzie przygotowania blokada znika automatycznie.
 Nie trzeba usuwać żadnych plików. Maszyny z różnymi `INSTALLER_DIR` mogą
 działać równocześnie, jeśli wskazują na odrębne katalogi.
 
+Launcher przekazuje QEMU bezwzględne ścieżki do dysku, prywatnego NVRAM,
+kodu OVMF, ISO i logów szeregowych. Dzięki temu `file:vm` oznacza lokalny
+katalog o tej nazwie, a nie protokół `file:` i sąsiedni katalog `vm`.
+Ścieżki mogą zawierać spacje i przecinki. Launcher zachowuje `..`, aby po
+przejściu przez pośrednie dowiązanie symboliczne QEMU otworzyło ten sam
+plik, który sprawdził launcher.
+
 `system.raw`, `OVMF_VARS.fd` i oba logi muszą być
 odrębnymi zwykłymi plikami bez dowiązań symbolicznych ani dodatkowych dowiązań
 twardych. Żaden z nich nie może być obrazem ISO, plikiem `OVMF_CODE` ani
