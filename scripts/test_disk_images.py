@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Host-only checks for UEFI regression disk copies."""
+"""Host-only checks for Ext2 publication and UEFI regression disk copies."""
 import hashlib
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
+import make_ext2_disk as generator
 from disk_test import MIB, assemble_image, fingerprint, sparse_copy, sparse_range
 
 
@@ -14,6 +17,31 @@ class DiskImageTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.image = Path(tmp.name) / "source.img"
         self.copy = Path(tmp.name) / "copy.img"
+
+    def test_failed_ext2_creation_is_atomic(self):
+        self.image.write_bytes(b"previous")
+        for tool in ("mke2fs", "debugfs", "e2fsck"):
+            def execute(args, *, timeout, check, **kwargs):
+                self.assertTrue(check)
+                self.assertTrue(0 < timeout < float("inf"))
+                if args[0] == tool:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                return subprocess.CompletedProcess(args, 0, stderr="debugfs 1.47.0 (5-Feb-2023)\n")
+
+            for output, replace in [(self.image, True), (self.copy, False)]:
+                with self.subTest(tool=tool, replace=replace), patch.object(generator, "tool", side_effect=lambda n: n), \
+                        patch.object(subprocess, "run", side_effect=execute):
+                    with self.assertRaisesRegex(subprocess.SubprocessError, f"timed out .*{tool}"):
+                        generator.make_ext2_image(output, replace=replace)
+                    self.assertEqual(self.image.read_bytes(), b"previous")
+                    self.assertEqual(list(self.image.parent.iterdir()), [self.image])
+
+    def test_brew_lookup_timeout(self):
+        with patch.object(generator.shutil, "which", side_effect=[None, None, "brew"]), \
+                patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("brew", 15)) as run:
+            with self.assertRaisesRegex(subprocess.SubprocessError, "timed out .*brew --prefix e2fsprogs"):
+                generator.tool("debugfs")
+        self.assertTrue(0 < run.call_args.kwargs["timeout"] < float("inf"))
 
     def test_sparse_fingerprint(self):
         with self.image.open("wb") as disk:

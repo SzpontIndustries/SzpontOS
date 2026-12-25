@@ -107,7 +107,7 @@ initramfs: $(BUILD_DIR)/initramfs.tar
 # ==============================================================================
 # Generate ext2 Disk Image
 # ==============================================================================
-$(DISK_IMAGE): scripts/make_ext2_disk.py $(SKELETON_FILES)
+$(DISK_IMAGE): scripts/make_ext2_disk.py scripts/disk_test.py $(SKELETON_FILES)
 	@mkdir -p $(BUILD_DIR)
 	@echo "  [EXT2] Generowanie obrazu dysku ext2 $(DISK_IMAGE)..."
 	@python3 scripts/make_ext2_disk.py --replace-template $(DISK_IMAGE)

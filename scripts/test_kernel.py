@@ -14,12 +14,8 @@ import subprocess
 import tempfile
 import time
 
+from disk_test import EXT2_CHECK_TIMEOUT, require, run as host_run, stream_debugfs
 from make_ext2_disk import make_ext2_image, tool
-
-
-def require(condition, message):
-    if not condition:
-        raise RuntimeError(message)
 
 
 def check_gpu(boot, monitor, packed, indirect, screen, color=None):
@@ -85,16 +81,18 @@ class RetryFault:
                 f"RAW /szpont.txt after fdatasync at {self.offset}: expected {self.expected!r}, got {actual!r}")
 
 
-def retry_content(image):
-    return subprocess.check_output([tool("debugfs"), "-R", "cat /szpont.txt", image], timeout=30)
+def debugfs_read(image, operation, path, limit):
+    data = bytearray()
+    stream_debugfs(image, operation, path, limit, data.extend, timeout=30, executable=tool("debugfs"))
+    return bytes(data)
 
 
 def prepare_retry(image, block):
-    original = retry_content(image)
+    original = debugfs_read(image, "cat", "/szpont.txt", block)
     prefix = b"retry"
     require(len(prefix) < len(original) <= block and not original.startswith(prefix),
             "debugfs: expected a single-block /szpont.txt with a distinct prefix and a suffix")
-    mapping = subprocess.check_output([tool("debugfs"), "-R", "blocks /szpont.txt", image], timeout=30).strip()
+    mapping = debugfs_read(image, "blocks", "/szpont.txt", 64).strip()
     require(mapping.isdigit() and 0 < int(mapping) < image.stat().st_size // block,
             f"debugfs: expected one data block for /szpont.txt, got {mapping!r}")
     offset = int(mapping) * block
@@ -277,9 +275,9 @@ def verify_recovery(image):
     with image.open("rb") as file:
         file.seek(1024 + 58)
         require(file.read(2) == b"\x01\0", "Ext2 volume was not cleanly unmounted")
-    subprocess.run([tool("e2fsck"), "-fn", image], check=True, timeout=30)
-    recovered = subprocess.check_output([tool("debugfs"), "-R", "cat /recovered.txt", image], timeout=30)
+    host_run(tool("e2fsck"), "-fn", image, timeout=EXT2_CHECK_TIMEOUT)
     expected = b"".join(bytes([letter]) * 1024 for letter in b"ABCDEFGH") + b"\n"
+    recovered = debugfs_read(image, "cat", "/recovered.txt", len(expected))
     require(recovered == expected, "debugfs: incorrect /recovered.txt after ENOSPC")
 
 
@@ -287,8 +285,9 @@ def verify_disk(image):
     verify_recovery(image)
     for path, content in [("Documents/desktop-check.txt", "Zażółć gęślą jaźń\nSzpontOS\n"),
                           (".config/szpontos/appearance.conf", "theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n")]:
-        data = subprocess.check_output([tool("debugfs"), "-R", f"cat /szpont/{path}", image])
-        require(data == content.encode(), f"debugfs: incorrect {path}")
+        expected = content.encode()
+        data = debugfs_read(image, "cat", f"/szpont/{path}", len(expected))
+        require(data == expected, f"debugfs: incorrect {path}")
 
 
 def run_gpu(iso):
@@ -328,7 +327,7 @@ def run_ext2(iso, machine, cpus, size, block):
         log.write_bytes(b"")
         try:
             yield
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             message = f"FAIL {label} in {time.monotonic() - start:.2f}s, see {log}: {exc}"
             with log.open("a") as stream:
                 print(f"\n{message}", file=stream)
@@ -351,17 +350,18 @@ def run_ext2(iso, machine, cpus, size, block):
             with limited.open("xb") as f:
                 f.truncate(8 * 1024 * 1024)
             # Two groups of 16 inodes: filling the second must skip the full first group.
-            subprocess.run([tool("mke2fs"), "-q", "-t", "ext2", "-b", str(block), "-I", "256", "-N", "32",
-                            "-g", str(4 * 1024 * 1024 // block),
-                            "-O", "none,filetype,sparse_super,large_file", "-E", "root_owner=0:0", limited],
-                           check=True, timeout=30)
+            host_run(tool("mke2fs"), "-q", "-t", "ext2", "-b", str(block), "-I", "256", "-N", "32",
+                     "-g", str(4 * 1024 * 1024 // block),
+                     "-O", "none,filetype,sparse_super,large_file", "-E", "root_owner=0:0", limited,
+                     timeout=EXT2_CHECK_TIMEOUT)
             run(iso, machine, cpus, image, limited, block, verify_only=True)
             verify_recovery(limited)
             verify_disk(image)
         with stage("retry"):
             fault = prepare_retry(image, block)
             run(iso, machine, cpus, image, block_size=block, fault=fault)
-            require(retry_content(image) == fault.expected, "debugfs: incorrect /szpont.txt after retry")
+            actual = debugfs_read(image, "cat", "/szpont.txt", len(fault.expected))
+            require(actual == fault.expected, "debugfs: incorrect /szpont.txt after retry")
             verify_disk(image)
             verify_scratch(spare)
         with stage("fallback"):

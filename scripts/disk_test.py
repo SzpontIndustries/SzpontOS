@@ -20,8 +20,6 @@ import time
 import uuid
 import zlib
 
-from test_kernel import require
-
 MIB = 1024 * 1024
 METADATA_TIMEOUT = 15
 DEBUGFS_STDERR_LIMIT = 4096
@@ -30,6 +28,11 @@ FAT_CHECK_TIMEOUT = 60
 EXT2_CHECK_TIMEOUT = 120
 IMAGE_COPY_TIMEOUT = 120
 INSTALL_RANGES = [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)]
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
 
 
 def run(*args, timeout=METADATA_TIMEOUT, **kwargs):
@@ -374,8 +377,8 @@ def check_debugfs_errors(stderr, command):
             raise RuntimeError(f"debugfs {command}: {line!r}"[:512])
 
 
-def stream_debugfs(root, operation, path, limit, consume, timeout=30):
-    args = ("debugfs", "-R", f"{operation} {path}", root)
+def stream_debugfs(root, operation, path, limit, consume, timeout=30, *, executable="debugfs"):
+    args = (executable, "-R", f"{operation} {path}", root)
     name = operation.split()[0]
     deadline = time.monotonic() + timeout
     errors = bytearray()

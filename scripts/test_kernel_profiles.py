@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import call, patch
 
+import make_ext2_disk as generator
 import test_kernel as kernel
 
 
@@ -31,9 +32,10 @@ class KernelProfiles(unittest.TestCase):
                 patch.object(kernel, "verify_disk") as verify, \
                 patch.object(kernel, "verify_recovery") as recovery, \
                 patch.object(kernel, "verify_scratch"), patch.object(kernel, "tool"), \
-                patch.object(kernel, "subprocess") as commands, redirect_stdout(io.StringIO()):
+                patch.object(kernel, "host_run"), patch.object(kernel, "debugfs_read") as read, \
+                redirect_stdout(io.StringIO()):
             create.side_effect = lambda image, size, block: image.write_bytes(self.clean_image)
-            commands.check_output.side_effect = [self.original, b"10 \n", final] * 2
+            read.side_effect = [self.original, b"10 \n", final] * 2
             yield run, create, verify, recovery
 
     def test_ext2_only(self):
@@ -58,16 +60,14 @@ class KernelProfiles(unittest.TestCase):
         image = self.iso.parent / "disk.img"
         image.write_bytes(self.clean_image)
         for mapping in (b"", b"0", b"10 11", b"10\n10", b"-1", b"1024"):
-            with self.subTest(mapping=mapping), patch.object(kernel, "tool"), \
-                    patch.object(kernel.subprocess, "check_output", side_effect=[self.original, mapping]):
+            with self.subTest(mapping=mapping), patch.object(kernel, "debugfs_read", side_effect=[self.original, mapping]):
                 with self.assertRaisesRegex(RuntimeError, "one data block"):
                     kernel.prepare_retry(image, 1024)
 
     def test_retry_before_poweroff(self):
         image = self.iso.parent / "disk.img"
         image.write_bytes(self.clean_image)
-        with patch.object(kernel, "tool"), patch.object(kernel.subprocess, "check_output",
-                                                       side_effect=[self.original, b"10\n"]):
+        with patch.object(kernel, "debugfs_read", side_effect=[self.original, b"10\n"]):
             fault = kernel.prepare_retry(image, 4096)
         self.assertIn('sector = "80"', fault.config.read_text())
         with image.open("r+b") as disk:
@@ -157,6 +157,55 @@ class KernelProfiles(unittest.TestCase):
             self.assertIn("--gpu-only", errors.getvalue())
             self.assertIn("--ext2-only", errors.getvalue())
             run.assert_not_called()
+
+    def test_debugfs_binary_and_limits(self):
+        executable = self.iso.with_name("debugfs")
+        banner = b"debugfs 1.47.0 (5-Feb-2023)\n"
+        for data, stderr, error in [
+                (self.original, banner, None),
+                (self.original, banner + b"cat: read error\n", "read error"),
+                (self.original + b"X", banner, "exceeded .* bytes on stdout"),
+                (self.original, b"x" * 4097, "excessive diagnostics")]:
+            executable.write_text(f'#!/usr/bin/env python3\nimport os\nos.write(1, {data!r})\nos.write(2, {stderr!r})\n')
+            executable.chmod(0o755)
+            with self.subTest(error=error), patch.object(kernel, "tool", return_value=str(executable)):
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, f"debugfs .*{error}"):
+                        kernel.debugfs_read(self.iso, "cat", "/szpont.txt", len(self.original))
+                else:
+                    self.assertEqual(kernel.debugfs_read(self.iso, "cat", "/szpont.txt", len(self.original)), self.original)
+
+    def test_preparation_timeout_kills_child_before_boot(self):
+        executable = self.iso.with_name("mke2fs")
+        pid = self.iso.with_name("pid")
+        executable.write_text('#!/bin/sh\necho $$ > "${0%/*}/pid"\nexec sleep 10\n')
+        executable.chmod(0o755)
+        with patch.object(generator, "tool", return_value=str(executable)), \
+                patch.object(generator, "EXT2_CHECK_TIMEOUT", 0.3):
+            self.assert_save_failure("timed out .*mke2fs")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(pid.read_text()), 0)
+
+    def assert_save_failure(self, reason):
+        log = self.iso.with_name("pc-1cpu-save.log")
+        with patch.object(kernel, "run") as boot, redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "FAIL Ext2 pc-1cpu-save") as error:
+                kernel.main(self.argv + ["--ext2-only"])
+            boot.assert_not_called()
+        self.assertRegex(str(error.exception), reason)
+        self.assertIn(str(log), str(error.exception))
+        self.assertIn(str(error.exception), log.read_text())
+
+    def test_preparation_errors_in_stage_log(self):
+        with patch.object(generator, "tool", side_effect=SystemExit("Missing mke2fs")):
+            self.assert_save_failure("Missing mke2fs")
+        with patch.object(generator, "tool", side_effect=lambda name: name), \
+                patch.object(generator, "run") as run:
+            run.side_effect = kernel.subprocess.CalledProcessError(7, ["mke2fs"])
+            self.assert_save_failure("mke2fs.*exit status 7")
+            run.side_effect = None
+            run.return_value.stderr = "debugfs write failed\n"
+            self.assert_save_failure("debugfs -w: .*write failed")
 
     def test_failure_identifies_stage_and_log(self):
         with patch.object(kernel, "make_ext2_image", side_effect=OSError("disk full")), \

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 import uefi_tools
+from disk_test import EXT2_CHECK_TIMEOUT, METADATA_TIMEOUT, check_debugfs_errors, run
 
 SKELETON = Path(__file__).resolve().parents[1] / "userland/skeleton"
 
@@ -17,7 +18,8 @@ def tool(name):
     # Non-root shells often omit the system sbin directories.
     path = shutil.which(name) or shutil.which(name, path=uefi_tools.STANDARD_PATH)
     if not path and shutil.which("brew"):
-        prefix = subprocess.check_output(["brew", "--prefix", "e2fsprogs"], text=True).strip()
+        prefix = run("brew", "--prefix", "e2fsprogs", text=True, stdout=subprocess.PIPE,
+                     timeout=METADATA_TIMEOUT).stdout.strip()
         path = shutil.which(name, path=str(Path(prefix) / "sbin"))
     if not path:
         raise SystemExit(f"Missing {name}. Install e2fsprogs and add its sbin directory to PATH.")
@@ -58,15 +60,16 @@ def make_ext2_image(output_path, size_mib=32, block_size=1024, *, replace=False,
 
         with image.open("xb") as f:
             f.truncate(size_mib * 1024 * 1024)
-        subprocess.run([tool("mke2fs"), "-q", "-t", "ext2", "-b", str(block_size), "-I", "256",
-                        "-O", "none,filetype,sparse_super,large_file", "-E", "root_owner=0:0",
-                        "-L", label, "-d", tree, image], check=True)
-        result = subprocess.run([tool("debugfs"), "-w", "-f", "-", image], input="".join(commands),
-                                text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
-        errors = [line for line in result.stderr.splitlines() if not line.startswith("debugfs ")]
-        if errors:
-            raise SystemExit("\n".join(errors))
-        subprocess.run([tool("e2fsck"), "-fn", image], check=True)
+        run(tool("mke2fs"), "-q", "-t", "ext2", "-b", str(block_size), "-I", "256",
+            "-O", "none,filetype,sparse_super,large_file", "-E", "root_owner=0:0",
+            "-L", label, "-d", tree, image, timeout=EXT2_CHECK_TIMEOUT)
+        result = run(tool("debugfs"), "-w", "-f", "-", image, input="".join(commands),
+                     text=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=EXT2_CHECK_TIMEOUT)
+        try:
+            check_debugfs_errors(result.stderr, "-w")
+        except RuntimeError as exc:
+            raise SystemExit(str(exc)) from exc
+        run(tool("e2fsck"), "-fn", image, timeout=EXT2_CHECK_TIMEOUT)
         if replace:
             image.replace(output)
         else:
