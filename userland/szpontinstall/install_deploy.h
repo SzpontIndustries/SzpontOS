@@ -19,7 +19,7 @@ typedef struct {
     char partuuid[37];
     const install_account_t *account;
     const install_accounts_t *preserved;
-    int reservation; /* Only for preserved installations. */
+    int reservation; /* Borrowed whole-disk description for all deployment passes. */
     bool (*before_commit)(const void *context);
     void (*published)(const void *context);
     const void *commit_context;
@@ -40,7 +40,7 @@ int install_target_release(install_target_t *target);
 
 /* Caller prepares a private target before disk I/O and releases it on every exit.
  * Deployment leaves it mounted only on unmount failure.
- * Caller must release the whole-disk reservation and resolve the GPT identity first.
+ * Caller resolves GPT identity and retains the reservation through cleanup.
  * With commit, write and verify /etc/szpontinstall.commit: regular file (no symlink),
  * UID/GID 0:0, exactly 0644 without special bits, exactly INSTALL_COMMIT_SIZE bytes
  * containing "SZPONTINSTALL 1\nPARTUUID=<canonical lowercase root PARTUUID>\n".

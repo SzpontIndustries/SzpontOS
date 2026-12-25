@@ -37,7 +37,26 @@ static bool mount_access(const vfs_mount_t *m, process_t *proc) {
 }
 
 void vfs_release_mount_owner(process_t *proc) {
+    /* Descriptors have been closed, but each mount still pins its disk.
+     * Drain children first while the exiting owner can still unmount them.
+     * Failed flushes remain isolated and available for root to retry. */
+    bool attempted[MAX_MOUNTS] = {0};
     spinlock_acquire(&g_vfs_lock);
+    for (;;) {
+        size_t deepest = MAX_MOUNTS;
+        for (size_t i = 0; i < MAX_MOUNTS; ++i) {
+            vfs_mount_t *m = &g_mounts[i];
+            if (attempted[i] || m->owner != proc || !m->reservation || m->changing) continue;
+            if (deepest == MAX_MOUNTS || strlen(m->info.path) > strlen(g_mounts[deepest].info.path)) deepest = i;
+        }
+        if (deepest == MAX_MOUNTS) break;
+        char path[sizeof(g_mounts[0].info.path)];
+        strcpy(path, g_mounts[deepest].info.path);
+        attempted[deepest] = true;
+        spinlock_release(&g_vfs_lock);
+        vfs_unmount(path);
+        spinlock_acquire(&g_vfs_lock);
+    }
     for (size_t i = 0; i < MAX_MOUNTS; ++i)
         if (g_mounts[i].owner == proc) g_mounts[i].owner = NULL;
     spinlock_release(&g_vfs_lock);
@@ -205,7 +224,7 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
         if (!m->node && !m->changing) {
             if (!slot) slot = m;
         } else if (!strncmp(path, m->info.path, strlen(m->info.path)) && path[strlen(m->info.path)] == '/') {
-            if (m->changing || !mount_access(m, proc)) {
+            if (m->changing || !mount_access(m, proc) || (m->reservation && m->reservation != reservation)) {
                 spinlock_release(&g_vfs_lock);
                 return -16;
             }

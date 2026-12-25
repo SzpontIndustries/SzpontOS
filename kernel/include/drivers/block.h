@@ -12,6 +12,7 @@ struct szpont_blk_reserved_info;
 struct szpont_blk_layout;
 struct szpont_blk_esp_repair;
 struct szpont_blk_reinstall;
+struct szpont_blk_fresh;
 
 typedef enum {
     PARTITION_INCOMPLETE = 0, /* Also the initial state before boot discovery. */
@@ -44,6 +45,9 @@ typedef struct block_device {
     const struct block_device *repair_esp; /* Immutable published extent pinned by owner. */
     const struct block_device *reinstall_root, *reinstall_home, *reinstall_esp;
     unsigned long reinstall_phase;
+    pid_t layout_pid;
+    uint64_t published_write;
+    struct szpont_blk_fresh *fresh;
     bool replace_map; /* One-shot permission belonging to owner. */
     size_t retired_at; /* Old partition alias; registry length that supersedes it. */
     size_t partition_generation; /* Monotonic publication ID for whole disks. */
@@ -72,7 +76,8 @@ int block_register_partitions(const block_device_t *disk, block_device_t *parts,
  * continuously through discovery and publication. */
 int block_read_locked(block_device_t *disk, uint64_t lba, uint32_t count, void *buffer);
 int partition_scan_reserved_locked(struct file_descriptor *owner, block_device_t *disk);
-int partition_check_reinstall_locked(block_device_t *disk, const struct szpont_blk_reinstall *pin);
+int partition_check_install_locked(block_device_t *disk, const struct szpont_blk_reinstall *pin,
+                                   const struct szpont_blk_fresh *fresh);
 int block_publish_reserved_partitions_locked(struct file_descriptor *owner, block_device_t *disk,
                                              block_device_t *parts, size_t count, uint64_t begin, uint64_t end);
 
@@ -96,6 +101,7 @@ int block_reserve_replace(struct file_descriptor *file);
 int block_reserve_layout(struct file_descriptor *file, const struct szpont_blk_layout *layout);
 int block_reserve_esp_repair(struct file_descriptor *file, const struct szpont_blk_esp_repair *pin);
 int block_reserve_reinstall(struct file_descriptor *file, const struct szpont_blk_reinstall *pin);
+int block_fresh_transition(struct file_descriptor *file, unsigned long phase, const struct szpont_blk_fresh *pin);
 int block_reinstall_transition(struct file_descriptor *file, unsigned long phase);
 int block_rescan_reserved(struct file_descriptor *file);
 int block_get_reserved_info(struct file_descriptor *file, struct szpont_blk_reserved_info *info);

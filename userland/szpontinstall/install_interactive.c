@@ -55,6 +55,7 @@ static void show_failure(const char *path, install_profile_t profile, const inst
     fputs(" [", stderr);
     show_elapsed(stderr, started, install_monotonic_ms());
     fprintf(stderr, "]. %s\n", r->state == DISK_UNCHANGED ? "Disk writes did not start; disk was not modified."
+            : r->state == DISK_COMMITTED_PENDING ? "Commit pending verification. Do not erase or reinstall."
             : "Disk writes started; disk may have been partially modified.");
     if (r->cleanup == CLEANUP_FAILED)
         fputs("Cleanup failed; check the private mountpoint before continuing.\n", stderr);

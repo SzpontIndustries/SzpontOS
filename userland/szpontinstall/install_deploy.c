@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
@@ -618,7 +619,8 @@ static int commit_pass(const install_root_t *root, bool verify) {
         if (n != INSTALL_HOME_COMMIT_SIZE - INSTALL_COMMIT_SIZE) return fail("invalid home commit", path);
         marker.size = INSTALL_HOME_COMMIT_SIZE;
     }
-    if (!root->preserved) return write_generated(&marker, path, text);
+    struct stat existing;
+    if (!lstat(path, &existing) || errno != ENOENT) return fail("cannot establish absence of commit", path);
     const char *pending = TARGET "/" PENDING_COMMIT;
     char home[37];
     if (write_generated(&marker, pending, text) || sync_volume(TARGET) ||
@@ -687,7 +689,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     if (statfs(TARGET, &fs)) return io_failure("statfs", TARGET);
     if (fs.f_type != 0xef53 || fs.f_bsize != INSTALL_EXT2_BLOCK || memcmp(&fs.f_fsid, root->ext2_uuid, sizeof(fs.f_fsid)) ||
         !!(fs.f_flags & MS_RDONLY) != verify) return fail("unexpected Ext2 identity or mount mode", TARGET);
-    if (root->preserved) {
+    {
         const entry_t dir = {.kind = 'd', .mode = 0755};
         if (!(fs.f_flags & SZPONT_MS_OWNER_ONLY) || check_entry(&dir, TARGET, true))
             return fail("unexpected root metadata or mount isolation", TARGET);
@@ -697,7 +699,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
         if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", TARGET);
         if (!install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
         if (populate(m, LIVE_ROOT, TARGET, false, progress, context)) return -1;
-    } else if (phase == VERIFY_SYSTEM || root->preserved) {
+    } else {
         /* Check the actual /home mountpoint before covering it. On the
          * publication mount run without callbacks through the rename. */
         if (verify_files(m, phase == VERIFY_SYSTEM ? progress : NULL, context) ||
@@ -707,11 +709,11 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
      * account pass. Commit never needs write access to the home volume. */
     if (*root->home_path) {
         bool readonly = root->preserved || phase != COPY_SYSTEM;
-        if (mount_home(root->home_path, readonly, root->preserved ? root->reservation : -1)) return -1;
+        if (mount_home(root->home_path, readonly, root->reservation)) return -1;
         *home_mounted = true;
         struct statfs home;
         if (statfs(HOME_TARGET, &home) || home.f_type != 0xef53 || home.f_bsize != INSTALL_EXT2_BLOCK ||
-            (root->preserved && (!(home.f_flags & SZPONT_MS_OWNER_ONLY) || check_partition(root->home_path, root->home_uuid))) ||
+            !(home.f_flags & SZPONT_MS_OWNER_ONLY) || check_partition(root->home_path, root->home_uuid) ||
             !!(home.f_flags & MS_RDONLY) != readonly || memcmp(&home.f_fsid, root->home_uuid, sizeof(home.f_fsid)))
             return fail("unexpected home filesystem or mount mode", HOME_TARGET);
     }
@@ -719,11 +721,6 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     if (root->preserved) {
         if (!install_accounts_restore(TARGET, root->preserved, phase != COPY_SYSTEM))
             return fail("preserved account validation failed", TARGET);
-        if (phase == WRITE_COMMIT) {
-            struct stat st;
-            if (!lstat(TARGET "/" INSTALL_COMMIT_PATH, &st) || errno != ENOENT)
-                return fail("cannot establish absence of commit", TARGET);
-        }
     } else if (phase == COPY_SYSTEM) {
         if (!install_accounts_write(TARGET, root->account)) return fail("account creation failed", TARGET);
     } else if (!install_accounts_verify(TARGET, root->account)) return fail("account verification failed", TARGET);
@@ -888,8 +885,9 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
                          bool commit, install_target_t *target, deploy_progress_t progress, void *context,
                          enum deploy_phase first) {
     if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
-    if (!root || (root->preserved ? (!commit || root->account || !*root->home_path ||
-        root->reservation < 0 || !root->before_commit || !root->published) : !install_account_valid(root->account)))
+    if (!root || root->reservation < 0 || (commit && !root->published) ||
+        (root->preserved ? (!commit || root->account || !*root->home_path || !root->before_commit)
+                         : !install_account_valid(root->account)))
         return fail("invalid installation account", TARGET);
     if (install_config_error(root->config)) return fail("invalid installation configuration", TARGET);
     fstab_t table;
@@ -903,18 +901,22 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
         if (phase == WRITE_COMMIT && root->before_commit && !root->before_commit(root->commit_context))
             return fail("target changed before commit", device);
         if (progress) progress(context, phase, m->bytes + table.entry.size, 0, m->count);
+        if (!root->preserved && (phase == WRITE_COMMIT || phase == last)) {
+            unsigned long next = phase == WRITE_COMMIT ? SZPONT_BLK_FRESH_COMMIT : SZPONT_BLK_FRESH_FINAL;
+            if (ioctl(root->reservation, next, NULL)) return io_failure("validate reserved deployment", device);
+        }
         rc = check_partition(device, root->ext2_uuid);
         if (!rc && *root->home_path) rc = check_partition(root->home_path, root->home_uuid);
         if (rc) break;
         bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
-        if (mount_volume(device, TARGET, verify, root->preserved ? root->reservation : -1)) {
+        if (mount_volume(device, TARGET, verify, root->reservation)) {
             rc = io_failure("mount Ext2", device);
             break;
         }
         *target = TARGET_MOUNTED;
         bool home_mounted = false;
         /* The block claim now excludes overlapping raw writes and mounts. */
-        if (root->preserved) rc = check_partition(device, root->ext2_uuid);
+        rc = check_partition(device, root->ext2_uuid);
         if (!rc) rc = mounted_pass(m, root, &table, phase, commit, progress, context, &home_mounted);
         /* A published marker is authoritative even if the subsequent sync
          * fails. Never roll it back into a destructive retry. */

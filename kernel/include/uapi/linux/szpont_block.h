@@ -89,4 +89,17 @@ struct szpont_blk_reinstall {
 #define SZPONT_BLK_REINSTALL_FINAL  0x12f9UL
 #define SZPONT_BLK_REINSTALL_CLEANUP 0x12faUL
 
+/* RESERVE_LAYOUT with publication slots seals raw I/O at successful rescan.
+ * DEPLOY takes the newly published map (absent home fields are zero).
+ * COMMIT and FINAL take NULL and require all views unmounted. COMMIT
+ * disallows writable home; FINAL disallows all writes, also for non-UEFI
+ * deployments which skip COMMIT. No transition releases the reservation. */
+struct szpont_blk_fresh {
+    struct szpont_blk_reinstall map;
+    uint8_t root_uuid[16], home_uuid[16];
+};
+#define SZPONT_BLK_FRESH_DEPLOY 0x12fbUL
+#define SZPONT_BLK_FRESH_COMMIT 0x12fcUL
+#define SZPONT_BLK_FRESH_FINAL  0x12fdUL
+
 #endif

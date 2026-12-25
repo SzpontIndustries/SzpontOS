@@ -453,7 +453,9 @@ static int run(install_request_t request, const char *option) {
                             "Check devices with szpontinstall --list. With the system powered off, disconnect the "
                             "unneeded copy, then boot and retry.\n");
         }
-        if (mode == INSTALL_UEFI || (mode == INSTALL_DEPLOY && r.state == DISK_UNCHANGED))
+        if (r.state == DISK_COMMITTED_PENDING)
+            fprintf(stderr, "Commit published or pending verification. Do not erase. Run szpontinstall --inspect --disk %s\n", disk);
+        else if (mode == INSTALL_UEFI || (mode == INSTALL_DEPLOY && r.state == DISK_UNCHANGED))
             fprintf(stderr, "szpontinstall: %s\n", r.state != DISK_UNCHANGED
                     ? "installation incomplete; disk may have been modified"
                     : "installation aborted; disk was not modified");

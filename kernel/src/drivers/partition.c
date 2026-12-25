@@ -304,7 +304,8 @@ static int select_partitions(block_device_t *disk, partition_result_t *result) {
 
 /* Reread both copies under the same hardware slot as admission. Enforce the
  * installer's role order independently of supplied extents and live aliases. */
-int partition_check_reinstall_locked(block_device_t *disk, const struct szpont_blk_reinstall *pin) {
+int partition_check_install_locked(block_device_t *disk, const struct szpont_blk_reinstall *pin,
+                                   const struct szpont_blk_fresh *fresh) {
     static const uint8_t esp[16] = {0x28,0x73,0x2a,0xc1,0x1f,0xf8,0xd2,0x11,
                                     0xba,0x4b,0x00,0xa0,0xc9,0x3e,0xc9,0x3b};
     static const uint8_t linux_fs[16] = {0xaf,0x3d,0xc6,0x0f,0x83,0x84,0x72,0x47,
@@ -326,14 +327,16 @@ int partition_check_reinstall_locked(block_device_t *disk, const struct szpont_b
         else if (result.error) rc = result.error;
         goto out;
     }
-    if (result.status != PARTITION_GPT || result.count != 3 || result.data_begin != disk->data_begin ||
+    unsigned count = fresh && !pin->home.end_lba ? 2 : 3;
+    if (result.status != PARTITION_GPT || result.count != count || result.data_begin != disk->data_begin ||
         result.data_end != disk->data_end || parts[0].start_lba != mib || mib - journal < result.data_begin ||
         parts[0].sector_count != 512 * mib || parts[1].sector_count < 512 * mib ||
-        parts[2].sector_count < 128 * mib || result.data_end - parts[2].start_lba - parts[2].sector_count >= mib)
+        (count == 3 && (parts[2].sector_count < 128 * mib ||
+                        result.data_end - parts[2].start_lba - parts[2].sector_count >= mib)))
         goto out;
     const struct szpont_blk_extent *roles[] = {&pin->esp, &pin->root, &pin->home};
     uint64_t next = mib;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < count; ++i) {
         const block_device_t *part = &parts[i];
         if (part->partition != i + 1 || part->start_lba != next || part->sector_count % mib ||
             memcmp(part->gpt_type, i ? linux_fs : esp, 16) || roles[i]->start_lba != next ||
@@ -342,6 +345,23 @@ int partition_check_reinstall_locked(block_device_t *disk, const struct szpont_b
         if (roles[i]->end_lba != next) goto out;
         for (unsigned j = 0; j < i; ++j)
             if (!memcmp(part->partuuid, parts[j].partuuid, 37)) goto out;
+    }
+    if (fresh) {
+        if (count == 2 && (pin->home.start_lba || memcmp(pin->home.partuuid, (char[37]){0}, 37) ||
+                           memcmp(fresh->home_uuid, null_guid, 16))) goto out;
+        if (!memcmp(fresh->root_uuid, fresh->home_uuid, 16)) goto out;
+        for (unsigned i = 1; i < count; ++i) {
+            const uint8_t *uuid = i == 1 ? fresh->root_uuid : fresh->home_uuid;
+            if (block_read_locked(disk, parts[i].start_lba, 4096 / disk->sector_size, buf)) {
+                rc = -5;
+                goto out;
+            }
+            const uint8_t *sb = buf + 1024;
+            if (sb[56] != 0x53 || sb[57] != 0xef || !memcmp(uuid, null_guid, 16) ||
+                memcmp(sb + 104, uuid, 16)) goto out;
+        }
+        rc = 0;
+        goto out;
     }
     if (block_read_locked(disk, mib - journal, journal, buf)) { rc = -5; goto out; }
     /* During ordered erasure only the first sector is guaranteed to remain.

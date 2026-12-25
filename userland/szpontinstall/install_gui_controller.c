@@ -147,7 +147,7 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         snprintf(u.message, sizeof(u.message), "Failed at %s (%d): %.56s", install_stage_name(r.stage), r.error, reason);
     }
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
-             u.committed_pending ? "Do not format root. Confirm cleanup only." :
+             u.committed_pending ? (c->reinstall ? "Do not format root. Confirm cleanup only." : "Do not erase or reinstall.") :
              r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (c->repair ? "ESP repaired." :
              r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared." : "Disk installed.") :
              c->repair ? "ESP may be incomplete." : "Disk may be partially modified.",

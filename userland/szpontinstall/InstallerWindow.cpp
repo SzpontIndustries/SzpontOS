@@ -528,7 +528,7 @@ class InstallerWindow final : public Window {
             label(p, {body.x, cy + (dy < 0 ? -ui_px(-dy) : ui_px(dy)), body.width, ui_px(30)},
                   text, font, color, TextAlignment::Center);
         };
-        line(-60, page == Unavailable ? "Start from the live ISO" : progress.committed_pending ? "System committed, check cleanup" :
+        line(-60, page == Unavailable ? "Start from the live ISO" : progress.committed_pending ? "System committed, check disk" :
              finalizing ? (ok ? "Cleanup verified" : "Cleanup not verified") : existing && !reinstalling ? (ok ? "UEFI repair verified" : "UEFI repair failed") : ok ? "Installation verified" : "Installation not verified",
              t.title_font().with_size(ui_px(25)), t.text_primary());
         if (page == Unavailable) {
@@ -542,7 +542,8 @@ class InstallerWindow final : public Window {
         } else {
             line(-10, progress.message, t.default_font(), t.warning());
             line(22, progress.outcome, t.default_font(), t.text_primary());
-            line(64, progress.committed_pending ? "Recheck with the same ISO. Only clear the recovery record." :
+            line(64, progress.committed_pending ? (reinstalling ? "Recheck with the same ISO. Only clear the recovery record." :
+                 "Inspect the installation from the same ISO before booting.") :
                  "Check the installation log and the disk before trying again.", t.default_font(), t.text_secondary());
             line(100, reinstalling ? "szpontinstall --reinstall --disk " + path + " --keep-home" :
                  "szpontinstall --inspect --disk " + path, t.mono_font(), t.text_secondary());

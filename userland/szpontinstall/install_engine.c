@@ -19,7 +19,7 @@
 
 typedef struct {
     uint8_t metadata[INSTALL_GPT_MAX];
-    uint64_t published_generation;
+    uint64_t published_generation, published_write;
     install_root_t root;
 } prepared_t;
 
@@ -329,8 +329,10 @@ static install_publication_t rescan_reserved(int fd, const char *name, layout_t 
     if (count < 0) return PUBLICATION_UNREADABLE;
     bool matches = published_layout(list, count, name, plan, prepared->metadata);
     for (int i = 0; matches && i < count; ++i)
-        if (!list[i].is_partition && !strcmp(list[i].name, name))
+        if (!list[i].is_partition && !strcmp(list[i].name, name)) {
             prepared->published_generation = list[i].generation;
+            prepared->published_write = list[i].write_generation;
+        }
     free(list);
     return matches ? PUBLICATION_READY : PUBLICATION_MISMATCH;
 }
@@ -370,7 +372,8 @@ static const char *resolve_root(install_result_t *r, const char *name, const pre
     for (int i = 0; i < count; i++) {
         const device_t *p = &list[i];
         if (!p->disk || strcmp(p->disk->name, name)) continue;
-        if (p->disk->generation != prepared->published_generation || strcmp(p->mounted, "0") ||
+        if (p->disk->generation != prepared->published_generation ||
+            p->disk->write_generation != prepared->published_write || strcmp(p->mounted, "0") ||
             strcmp(p->disk->mounted, "0") || strcmp(p->disk->mode, "rw")) goto done;
         if (p->partition == 2) root = p;
         if (p->partition == 3) home = p;
@@ -380,6 +383,34 @@ static const char *resolve_root(install_result_t *r, const char *name, const pre
 done:
     free(list);
     return error;
+}
+
+static bool admit_fresh(int fd, layout_t p, const prepared_t *prepared) {
+    struct szpont_blk_fresh pin = {.map = {
+        .generation = prepared->published_generation, .write_generation = prepared->published_write,
+        .sector_size = p.sector, .sector_count = p.total,
+        .esp = {.start_lba = p.esp_start, .end_lba = p.root_start},
+        .root = {.start_lba = p.root_start, .end_lba = p.root_end}
+    }};
+    memcpy(pin.map.disk_guid, prepared->metadata + p.sector + 56, 16);
+    memcpy(&pin.map.entries_crc, prepared->metadata + p.sector + 88, sizeof(pin.map.entries_crc));
+    if (!partition_guid(pin.map.esp.partuuid, p, prepared->metadata, 0)) return false;
+    strcpy(pin.map.root.partuuid, prepared->root.partuuid);
+    memcpy(pin.root_uuid, prepared->root.ext2_uuid, 16);
+    if (p.home_end) {
+        pin.map.home.start_lba = p.root_end;
+        pin.map.home.end_lba = p.home_end;
+        strcpy(pin.map.home.partuuid, prepared->root.home_partuuid);
+        memcpy(pin.home_uuid, prepared->root.home_uuid, 16);
+    }
+    return !ioctl(fd, SZPONT_BLK_FRESH_DEPLOY, &pin);
+}
+
+typedef struct { install_result_t *result; } fresh_commit_t;
+
+static void fresh_published(const void *context) {
+    const fresh_commit_t *commit = context;
+    commit->result->state = DISK_COMMITTED_PENDING;
 }
 
 typedef struct {
@@ -484,7 +515,8 @@ static install_error_t reserve(run_t *run, int fd, const device_t *before, bool 
     unsigned long command = run->replace_partitions ? SZPONT_BLK_RESERVE_REPLACE : SZPONT_BLK_RESERVE;
     struct szpont_blk_layout layout = {.generation = before->generation, .replace = run->replace_partitions,
                                        .partitions = run->result.plan.home_end ? 3 : 2};
-    bool pin = check_inventory && before->generation;
+    if (check_inventory && !before->generation) return INSTALL_CHANGED;
+    bool pin = check_inventory;
     if (ioctl(fd, pin ? SZPONT_BLK_RESERVE_LAYOUT : command, pin ? &layout : NULL) != 0) {
         if (pin && (errno == EAGAIN || errno == EEXIST)) return INSTALL_CHANGED;
         if (run->replace_partitions) run->result.detail = errno == ENOSPC
@@ -871,7 +903,7 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     install_error_t error = INSTALL_OK;
     if (!preflight && mode != INSTALL_PLAN) {
         begin(run, STAGE_RESERVE);
-        fd = open(disk, O_RDWR);
+        fd = open(disk, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0) return INSTALL_OPEN;
         error = reserve(run, fd, d, deploy);
     }
@@ -887,7 +919,8 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     if (!error && (deploy || preflight)) error = revalidate_inventory(run, d, &prepared);
     if (!error && fd >= 0) error = write_reserved(run, fd, d->name, &prepared, &full, deploy, *boot != NULL);
     release_full(&full);
-    if (fd >= 0) {
+    if (deploy && fd >= 0) run->reservation = fd;
+    else if (fd >= 0) {
         if (!error) begin(run, STAGE_CLOSE);
         if (close(fd) < 0 && !error) return INSTALL_CLOSE;
     }
@@ -896,6 +929,13 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     begin(run, STAGE_RESOLVE);
     r->detail = resolve_root(r, d->name, &prepared);
     if (r->detail) return INSTALL_ROOT;
+    if (!admit_fresh(run->reservation, r->plan, &prepared)) {
+        r->detail = "Cannot validate reserved GPT and prepared Ext2 volumes";
+        return INSTALL_CHANGED;
+    }
+    prepared.root.reservation = run->reservation;
+    prepared.root.published = fresh_published;
+    prepared.root.commit_context = &(fresh_commit_t){r};
     strcpy(prepared.root.home_path, r->home_path);
     prepared.root.account = account;
     prepared.root.config = &run->config;
