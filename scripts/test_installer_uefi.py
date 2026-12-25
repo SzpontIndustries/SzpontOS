@@ -531,6 +531,23 @@ def check_document_metadata(guest, path, expected):
     return actual
 
 
+def check_offline_document(image, path, expected):
+    # The install-time root.img predates both desktop sessions.
+    try:
+        with m3_workspace(image.parent, "desktop-ext2-") as tmp:
+            root = tmp / "root.img"
+            extract(image, partitions(image)[1], root)
+            _, kind, mode, uid, gid, _ = inode(root, path)
+            require(kind == "regular", f"type expected regular, got {kind}")
+            require(mode == 0o600, f"mode expected 0600, got {mode:04o}")
+            require(uid == 1000, f"uid expected 1000, got {uid}")
+            require(gid == 1000, f"gid expected 1000, got {gid}")
+            actual = contents(root, path)
+            require(actual == expected, f"contents expected {expected!r}, got {actual[:128]!r} ({len(actual)} bytes)")
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"UEFI desktop offline: {path}: {exc}") from exc
+
+
 def desktop_boot(iso, image, folder, code, template, *, editor=False):
     guid = desktop_install(iso, image, folder)
     boot_installed_desktop(iso.parent, image, guid, code, template, editor=editor)
@@ -588,6 +605,8 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
         if neighbor:
             require(fingerprint(neighbor) == untouched,
                     f"UEFI desktop {phase}: modified /dev/sda ({neighbor.name}); see {machine.log}")
+        if editor and phase == "reboot":
+            check_offline_document(image, path, expected.encode())
         print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {path}", flush=True)
 
 

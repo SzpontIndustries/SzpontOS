@@ -339,7 +339,19 @@ class InstalledDesktop(unittest.TestCase):
 
         self.enterContext(patch.object(installer.InstalledDesktop, '__enter__', connect))
         self.shutdown = self.enterContext(patch.object(installer.InstalledDesktop, '__exit__', return_value=False))
-        self.enterContext(redirect_stdout(StringIO()))
+        self.output = self.enterContext(redirect_stdout(StringIO()))
+        self.image.write_bytes(b'X' * 512 + b'R' * 512)
+        (self.build / 'root.img').write_bytes(b'old')
+
+        def partitions(image):
+            self.assertEqual(self.shutdown.call_count, 2)
+            self.reboot.poweroff.assert_called_once()
+            self.assertEqual(image, self.image)
+            return [dict(start=0, end=0), dict(start=1, end=1)]
+
+        self.parts = self.enterContext(patch.object(installer, 'partitions', side_effect=partitions))
+        self.stat = self.enterContext(patch.object(installer, 'inode', return_value=(42, 'regular', 0o600, 1000, 1000, '')))
+        self.data = self.enterContext(patch.object(installer, 'contents', return_value=b'desktop-abc\nreboot-abc\n'))
 
     def advance(self, seconds):
         self.now += seconds
@@ -378,6 +390,8 @@ class InstalledDesktop(unittest.TestCase):
             guest.command.assert_has_calls([call('mount'), call('cat /proc/cmdline')])
             guest.poweroff.assert_called_once()
         if editor:
+            self.check_offline_copy()
+            self.data.assert_called_once_with(self.stat.call_args.args[0], path)
             self.first.type.assert_has_calls([call('desktop-abc'), call(path)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
@@ -389,14 +403,72 @@ class InstalledDesktop(unittest.TestCase):
                                           call.key('ctrl', 's'), *reads, call.capture('reboot-szpontedit')])
             self.assertEqual(self.reboot.type.call_args_list, [call(path), call('reboot-abc')])
         else:
+            self.parts.assert_not_called()
+            self.stat.assert_not_called()
+            self.data.assert_not_called()
             self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
             self.reboot.launch.assert_not_called()
             self.reboot.command.assert_has_calls([call(f'cat {path}'), call(f'wc -c {path}')])
 
+    def check_offline_copy(self):
+        self.assertEqual(self.launch.call_count, 2)
+        self.parts.assert_called_once_with(self.image)
+        self.stat.assert_called_once_with(ANY, '/home/szpont/desktop-check.txt')
+        self.assertFalse(self.stat.call_args.args[0].exists())
+        self.assertEqual(self.image.read_bytes(), b'X' * 512 + b'R' * 512)
+        self.assertEqual((self.build / 'root.img').read_bytes(), b'old')
+
     def test_editor_reopens_document(self):
+        def read(root, path):
+            self.assertEqual(root.read_bytes(), b'R' * 512)
+            return DEFAULT
+
+        self.data.side_effect = read
         self.exercise(edited='desktop-abc\nreboot-abc\n')
         # Only Ctrl+O needs the post-dialog wait.
         self.assertEqual(self.sleep.call_args_list, [call(.8), call(.65), call(.8), call(.65), call(1.0)])
+
+    def offline_failure(self, reason):
+        with self.assertRaisesRegex(RuntimeError, rf'UEFI desktop offline: /home/szpont/desktop-check\.txt: {reason}'):
+            self.exercise(edited='desktop-abc\nreboot-abc\n')
+        self.assertNotIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
+        self.check_offline_copy()
+
+    def test_offline_missing(self):
+        self.stat.side_effect = RuntimeError('missing inode')
+        self.offline_failure('missing inode')
+
+    def test_offline_read_error(self):
+        self.data.side_effect = OSError('read failed')
+        self.offline_failure('read failed')
+
+    def test_offline_first_version(self):
+        self.data.return_value = b'desktop-abc\n'
+        self.offline_failure('contents expected')
+
+    def test_offline_extra_bytes(self):
+        self.data.return_value += b'\x00'
+        self.offline_failure('contents expected')
+
+    def test_offline_wrong_line_ending(self):
+        self.data.return_value = b'desktop-abc\nreboot-abc\r'
+        self.offline_failure('contents expected')
+
+    def test_offline_type(self):
+        self.stat.return_value = (42, 'symlink', 0o600, 1000, 1000, '')
+        self.offline_failure('type expected regular, got symlink')
+
+    def test_offline_mode(self):
+        self.stat.return_value = (42, 'regular', 0o644, 1000, 1000, '')
+        self.offline_failure('mode expected 0600, got 0644')
+
+    def test_offline_uid(self):
+        self.stat.return_value = (42, 'regular', 0o600, 0, 1000, '')
+        self.offline_failure('uid expected 1000, got 0')
+
+    def test_offline_gid(self):
+        self.stat.return_value = (42, 'regular', 0o600, 1000, 42, '')
+        self.offline_failure('gid expected 1000, got 42')
 
     def test_editor_missing_then_stale(self):
         guest = Mock()

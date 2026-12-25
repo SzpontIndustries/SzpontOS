@@ -198,6 +198,14 @@ limit, oczekiwaną treść i rozmiar oraz ścieżkę logu. Błąd komunikacji, z
 QEMU lub krytyczny błąd sesji przerywa test bez ponawiania.
 Drugą sesję dokumentują `reboot-szpontedit.ppm` i `uefi-4cpu-reboot.log`.
 
+Po zamknięciu drugiej maszyny QEMU, przed końcowym `PASS`, tylko scenariusz
+z SzpontEdit ponownie odczytuje GPT dysku instalacji i kopiuje aktualną partycję
+root do tymczasowego obrazu sparse. Bez montowania Ext2 ani trzeciego rozruchu
+`debugfs` odczytuje `/home/szpont/desktop-check.txt`. Test wymaga zwykłego pliku
+`0600` o UID i GID 1000 oraz dokładnie dwóch znaczników w kolejności zapisu,
+każdego zakończonego pojedynczym bajtem LF. Błąd wskazuje ścieżkę i przyczynę.
+Test usuwa kopię partycji również po błędzie.
+
 Log instalacji to `build/partitions-installer-desktop.log`. Logi obu rozruchów,
 konfiguracje QEMU i zrzuty PPM pozostają w wypisanym katalogu `build/desktop-uefi-*`.
 Po przekroczeniu limitu oczekiwania na komunikat konsoli test podaje wzorzec,
