@@ -1261,6 +1261,7 @@ class MetadataSnapshot:
     objects: dict
     fstab: bytes
     commit: bytes
+    init: bytes
 
 
 METADATA_CASES = {
@@ -1296,9 +1297,9 @@ def mutate_metadata(root, case, guid):
     fields = dict(mode=mode, uid=uid, gid=gid)
     fields[spec.field] = spec.value
     expected[spec.path] = (number, kind, fields["mode"], fields["uid"], fields["gid"])
-    snapshot = MetadataSnapshot({path: expected[path] for path in ("/etc", FSTAB)},
+    snapshot = MetadataSnapshot(expected,
                                 f"PARTUUID={guid} / ext2 rw 0 1\n".encode(),
-                                PREFIX + guid.encode() + b"\n")
+                                PREFIX + guid.encode() + b"\n", contents(root, INIT))
     value = spec.value
     if spec.field == "mode":
         file_type = stat.S_IFDIR if kind == "directory" else stat.S_IFREG
@@ -1313,6 +1314,7 @@ def check_metadata_snapshot(root, case, snapshot):
         require(actual == expected, f"{case}: {path}: expected {expected}, got {actual}")
     require(contents(root, FSTAB) == snapshot.fstab, f"{case}: changed fstab contents")
     require(contents(root, MARKER) == snapshot.commit, f"{case}: changed commit contents")
+    require(contents(root, INIT) == snapshot.init, f"{case}: changed init contents")
 
 
 def mutate_installed_library(root, case, guid):
@@ -1772,12 +1774,14 @@ def root_fingerprint(image, root):
 
 
 @contextmanager
-def rejected_root(image, part, variant):
+def rejected_root(image, part, variant, *, case=None, metadata_snapshot=None):
     """Read the booted disk after guest shutdown, never the pre-boot fixture."""
     snapshot = image.parent / "root-after-rescue.img"
     try:
         extract(image, part, snapshot)
         check_ext2(snapshot)
+        if metadata_snapshot is not None:
+            check_metadata_snapshot(snapshot, case, metadata_snapshot)
         yield snapshot
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"{variant}: root check after rescue failed: {exc}") from exc
@@ -1919,8 +1923,9 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                     category = "missing" if case == "missing" else "invalid"
                     check_rescue(guest, f"[BOOT] {category} {rejected} for PARTUUID={guid}; using rescue")
             if name == "metadata" and not disk_boot:
-                with rejected_root(candidate, parts[1], f"metadata-{case}") as snapshot:
-                    check_metadata_snapshot(snapshot, case, metadata_snapshot)
+                with rejected_root(candidate, parts[1], f"metadata-{case}", case=case,
+                                   metadata_snapshot=metadata_snapshot):
+                    pass
             elif name in ("fstab", "library") and not disk_boot:
                 with rejected_root(candidate, parts[1], f"{name}-{case}") as snapshot:
                     if name == "fstab":

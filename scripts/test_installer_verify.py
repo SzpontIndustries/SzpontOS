@@ -14,8 +14,9 @@ from disk_test import check_ext2, inode
 from installer_manifest import ManifestRecord, check_full_iso_manifests, read_manifest
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
-                                 check_all_output, check_desktop_only, esp_fault_offsets, mutate_commit, mutate_content, mutate_metadata,
-                                 desktop_install, verify_all, verify_all_from_iso, verify_esp, verify_esp_from_iso)
+                                  check_all_output, check_desktop_only, check_metadata_snapshot, esp_fault_offsets,
+                                  mutate_commit, mutate_content, mutate_metadata, desktop_install, verify_all,
+                                  verify_all_from_iso, verify_esp, verify_esp_from_iso)
 
 
 MISSING = "/dev/sda: Root fstab matches; no commit marker. Installation is uncommitted."
@@ -550,8 +551,9 @@ class VerificationTest(unittest.TestCase):
                     ("init-0750", "/bin/init", (0o750, 0, 0), "disk", "init-mode")):
                 with self.subTest(case=case):
                     shutil.copyfile(base, root)
-                    mutate_metadata(root, case, guid)
+                    snapshot = mutate_metadata(root, case, guid)
                     check_ext2(root)
+                    check_metadata_snapshot(root, case, snapshot)
                     self.assertEqual(inode(root, path)[2:5], fields)
                     self.assertEqual(contents(root, "/bin/init"), b"\x7fELF\0init")
                     spec = METADATA_CASES[case]
@@ -565,8 +567,9 @@ class VerificationTest(unittest.TestCase):
                         continue
                     with self.subTest(case=case):
                         shutil.copyfile(base, root)
-                        mutate_metadata(root, case, guid)
+                        snapshot = mutate_metadata(root, case, guid)
                         check_ext2(root)
+                        check_metadata_snapshot(root, case, snapshot)
                         observed.add(inode(root, path)[2:5] + (spec.state, spec.boot, spec.comparison))
                 rejected = (state, "rescue", "unchecked")
                 self.assertEqual(observed, {(mode, 1000, 0) + rejected, (mode, 0, 1000) + rejected,

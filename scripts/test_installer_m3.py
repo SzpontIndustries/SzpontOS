@@ -1086,19 +1086,28 @@ class MetadataRescueValidation(unittest.TestCase):
     def test_rejects_changed_metadata_and_contents(self):
         snapshot = installer.MetadataSnapshot(
             {'/etc': (10, 'directory', 0o755, 0, 0),
-             installer.FSTAB: (11, 'regular', 0o644, 0, 0)},
-            b'PARTUUID=guid / ext2 rw 0 1\n', b'SZPONTINSTALL 1\nPARTUUID=guid\n')
+             installer.FSTAB: (11, 'regular', 0o644, 0, 0),
+             '/bin': (12, 'directory', 0o755, 0, 0),
+             installer.INIT: (13, 'regular', 0o755, 0, 0)},
+            b'PARTUUID=guid / ext2 rw 0 1\n', b'SZPONTINSTALL 1\nPARTUUID=guid\n',
+            b'init bytes')
         entries = dict(snapshot.objects)
         contents = {installer.FSTAB: snapshot.fstab, installer.MARKER: snapshot.commit}
+        contents[installer.INIT] = snapshot.init
         with patch.object(installer, 'inode', side_effect=lambda root, path: (*entries[path], '')), \
                 patch.object(installer, 'contents', side_effect=lambda root, path: contents[path]):
             installer.check_metadata_snapshot('root.img', 'baseline', snapshot)
             for path, field, value in (
                     ('/etc', 0, 99), ('/etc', 1, 'regular'), ('/etc', 2, 0o700),
                     ('/etc', 3, 1000), ('/etc', 4, 1000),
-                    (installer.FSTAB, 0, 99), (installer.FSTAB, 1, 'directory'),
-                    (installer.FSTAB, 2, 0o600), (installer.FSTAB, 3, 1000),
-                    (installer.FSTAB, 4, 1000)):
+                     (installer.FSTAB, 0, 99), (installer.FSTAB, 1, 'directory'),
+                     (installer.FSTAB, 2, 0o600), (installer.FSTAB, 3, 1000),
+                     (installer.FSTAB, 4, 1000),
+                     ('/bin', 0, 99), ('/bin', 1, 'regular'), ('/bin', 2, 0o700),
+                     ('/bin', 3, 1000), ('/bin', 4, 1000),
+                     (installer.INIT, 0, 99), (installer.INIT, 1, 'directory'),
+                     (installer.INIT, 2, 0o700), (installer.INIT, 3, 1000),
+                     (installer.INIT, 4, 1000)):
                 original = entries[path]
                 changed = list(original)
                 changed[field] = value
@@ -1106,7 +1115,7 @@ class MetadataRescueValidation(unittest.TestCase):
                 with self.subTest(path=path, field=field), self.assertRaises(RuntimeError):
                     installer.check_metadata_snapshot('root.img', 'changed', snapshot)
                 entries[path] = original
-            for path in (installer.FSTAB, installer.MARKER):
+            for path in (installer.FSTAB, installer.MARKER, installer.INIT):
                 original = contents[path]
                 contents[path] = b'changed\n'
                 with self.subTest(path=path), self.assertRaises(RuntimeError):
