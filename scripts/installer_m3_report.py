@@ -162,7 +162,8 @@ class M3Report:
                 end = time.monotonic()
             entry["duration_s"] = end - start
 
-        reason = str(failure) or type(failure).__name__
+        # SystemExit and the JSON report do not render traceback notes automatically.
+        reason = "\n".join([str(failure) or type(failure).__name__, *getattr(failure, "__notes__", ())])
         entry.update(status="FAIL", error=reason)
         self._publish_failure("FAIL", name, reason)
         artifacts = "\n".join(entry["artifacts"]) or "none"

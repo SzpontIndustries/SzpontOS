@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
@@ -632,6 +633,33 @@ class SingleDiskRescue(unittest.TestCase):
                                                   'UEFI installation fstab: valid', root)
         return folder, image, factory, guest, context
 
+    def test_failed_boot_and_shutdown_write_reach_console_and_report(self):
+        folder, _, factory, guest, context = self.run_guest(self.root_end + 1)
+        guest.boot = '[BOOT] Starting /bin/init from /dev/sda2 as PID 1'
+        failure = TimeoutError('mount timed out')
+        guest.command.side_effect = failure
+        report = installer.M3Report(folder / 'report.json', {}, time.monotonic())
+        with self.assertRaises(SystemExit) as exit_error:
+            with report.stage('fstab-rescue'), context:
+                installer.check_disk_boot(guest, 'root', '/dev/sda2')
+        factory.assert_called_once()
+        self.assertIs(exit_error.exception.__cause__, failure)
+        data = json.loads(report.path.read_text())
+        self.assertEqual(data['error'], data['stages'][0]['error'])
+        self.assertIn(data['error'], str(exit_error.exception))
+        for text in ('mount timed out', 'UEFI installation fstab: valid', 'candidate.img (/dev/sda)',
+                     f'after root [{self.root_end + 1}, {self.size})', str(guest.log)):
+            self.assertIn(text, data['error'])
+
+    def test_unchanged_images_preserve_original_exception(self):
+        for failure in (RuntimeError('boot failed'), KeyboardInterrupt(), SystemExit(2)):
+            with self.subTest(failure=failure):
+                _, _, _, _, context = self.run_guest()
+                with self.assertRaises(type(failure)) as error, context:
+                    raise failure
+                self.assertIs(error.exception, failure)
+                self.assertFalse(hasattr(failure, '__notes__'))
+
     def test_single_disk_protects_gpt_esp_and_root_boundaries(self):
         for offset, area in ((0, 'before root'), (installer.MIB - 1, 'before root'),
                              (self.root_start - 1, 'before root'), (self.root_end + 1, 'after root'),
@@ -667,6 +695,49 @@ class SingleDiskRescue(unittest.TestCase):
                     with context:
                         pass
                 factory.assert_not_called()
+
+
+class RescueFailureDiagnostics(unittest.TestCase):
+    def test_failed_rescue_checks_remaining_disks_and_ranges_after_shutdown(self):
+        for fault in ('missing', 'resize', 'read'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                spare, image = folder / 'spare.img', folder / 'disk.img'
+                for disk in (spare, image):
+                    disk.write_bytes(bytes(1536))
+                session = MagicMock()
+                guest = session.__enter__.return_value
+                guest.log = folder / 'rescue.log'
+                guest.boot = 'unexpected boot'
+                digest = installer.range_fingerprint
+
+                def shutdown(*args):
+                    if fault == 'missing':
+                        spare.unlink()
+                    elif fault == 'resize':
+                        os.truncate(spare, 1537)
+                    else:
+                        installer.flip_byte(spare, 0)
+                    installer.flip_byte(image, 1024)
+
+                def fingerprint(disk, lo, hi, area):
+                    if fault == 'read' and session.__exit__.called and area == 'before root':
+                        raise OSError('disk I/O error')
+                    return digest(disk, lo, hi, area)
+
+                session.__exit__.side_effect = shutdown
+                with patch.object(installer, 'UefiGuest', return_value=session), \
+                     patch.object(installer, 'range_fingerprint', side_effect=fingerprint), \
+                     self.assertRaisesRegex(RuntimeError, 'expected rescue') as error:
+                    with installer.checked_rescue_guest(folder, image, 'vars', 'code', 'test', spare,
+                                                        'rescue', {'start': 1, 'end': 1}):
+                        installer.check_rescue(guest, 'rescue')
+                note = '\n'.join(error.exception.__notes__)
+                self.assertIn('disk.img (/dev/sdb) after root [1024, 1536)', note)
+                self.assertIn('spare.img (/dev/sda)', note)
+                self.assertIn(str(guest.log), note)
+                self.assertIn({'missing': 'stat failed', 'resize': 'image size 1536 -> 1537',
+                               'read': 'before root [0, 512) read failed: disk I/O error'}[fault], note)
 
 
 class PowerLoss(unittest.TestCase):

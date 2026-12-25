@@ -869,6 +869,10 @@ Po udanym rozruchu (`unique` i `primary`) zapisy są dozwolone wyłącznie na `/
 
 Zmiana chronionego bajtu (także w ESP lub dowolnej kopii GPT), skrócenie lub wydłużenie obrazu oznacza `FAIL` ze wskazaniem wariantu, urządzenia, obszaru lub zmiany rozmiaru oraz logu QEMU. Testy hostowe M3 symulują te zmiany przy zamykaniu sesji bez uruchamiania QEMU.
 
+W jedno- i dwudyskowych sesjach `checked_rescue_guest` host sprawdza obrazy po zamknięciu QEMU także wtedy, gdy zawiedzie kontrola powłoki rescue lub rozruchu z dysku. Dzięki temu wykrywa również zapisy przy wyłączaniu gościa. Brak obrazu, zmiana rozmiaru lub błąd odczytu nie przerywa kontroli pozostałych dostępnych zakresów i dysków. Każdy chroniony zakres jest odczytywany raz przed sesją i raz po niej.
+
+Pierwotny wyjątek scenariusza pozostaje przyczyną awarii. Konsola i pola `error` etapu oraz całego raportu M3 pokazują po nim wykryte zmiany i błędy kontroli wraz z nazwą obrazu, urządzeniem, zakresem bajtów `[początek, koniec)` dla błędów zakresu oraz ścieżką logu QEMU. Jeśli obrazy są niezmienione, wyjątek lub przerwanie jest przekazywane bez dodatkowego komunikatu.
+
 `make check-installer-incomplete-inventory-install` (`--incomplete-inventory-install`, profil `partitions`) powtarza etap M3 `incomplete-inventory-install` między `uefi` a `failures`. W każdej sesji ISO CLI widzi pusty cel 8706 MiB jako `/dev/sda` i MBR 4 MiB jako `/dev/sdb`. Test odczytuje `/sys/class/block/sdb/partition_table`:
 
 - Dwie partycje podstawowe (`0x83`): status `mbr`, `--preflight` zwraca 0 i potwierdza gotowość.

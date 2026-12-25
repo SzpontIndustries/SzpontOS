@@ -2062,13 +2062,38 @@ def duplicate_root_inspection(iso, image, parts):
         print(f"PASS CLI ISO root PARTUUID: {case}", flush=True)
 
 
+def rescue_image_diagnostics(disks, before, label, log):
+    changed, errors = [], []
+    for disk, device, expected, ranges in disks:
+        image = f"{disk.name} ({device})"
+        try:
+            actual = disk.stat().st_size
+        except OSError as exc:
+            errors.append(f"{image} stat failed: {exc}")
+            continue
+        if actual != expected:
+            changed.append(f"{image} image size {expected} -> {actual}")
+        for area, lo, hi in ranges:
+            region = f"{image} {area} [{lo}, {hi})"
+            try:
+                digest = range_fingerprint(disk, lo, hi, area)
+            except (OSError, RuntimeError) as exc:
+                errors.append(f"{region} read failed: {exc}")
+                continue
+            if digest != before[disk, area]:
+                changed.append(region)
+    if changed:
+        errors.insert(0, f"modified {', '.join(changed)}")
+    return f"{label}: {'; '.join(errors)}: {log}" if errors else None
+
+
 @contextmanager
 def checked_rescue_guest(build, candidate, variables, code, name, spare, label, writable_root=None):
     size = candidate.stat().st_size
     regions = [("whole disk", 0, size)]
     device = "/dev/sda" if spare is None else "/dev/sdb"
+    log = build / f"uefi-4cpu-{name}.log"
     if writable_root is not None:
-        log = build / f"uefi-4cpu-{name}.log"
         regions = outside_root_ranges(writable_root, size, f"{label}: {candidate.name} ({device})", log)
     disks = []
     if spare is not None:
@@ -2077,18 +2102,16 @@ def checked_rescue_guest(build, candidate, variables, code, name, spare, label, 
     disks.append((candidate, device, size, regions))
     before = {(disk, area): range_fingerprint(disk, lo, hi, area)
               for disk, _, _, ranges in disks for area, lo, hi in ranges}
-    with UefiGuest(build, candidate, variables, code, 4, name, spare=spare) as guest:
-        yield guest
-    changed = []
-    for disk, device, expected, ranges in disks:
-        actual = disk.stat().st_size
-        if actual != expected:
-            changed.append(f"{disk.name} ({device}) image size {expected} -> {actual}")
-            continue
-        for area, lo, hi in ranges:
-            if range_fingerprint(disk, lo, hi, area) != before[disk, area]:
-                changed.append(f"{disk.name} ({device}) {area} [{lo}, {hi})")
-    require(not changed, f"{label}: modified {', '.join(changed)}: {guest.log}")
+    try:
+        with UefiGuest(build, candidate, variables, code, 4, name, spare=spare) as guest:
+            log = guest.log
+            yield guest
+    except BaseException as failure:
+        if diagnostic := rescue_image_diagnostics(disks, before, label, log):
+            failure.add_note(diagnostic)
+        raise
+    if diagnostic := rescue_image_diagnostics(disks, before, label, log):
+        raise RuntimeError(diagnostic)
 
 
 def duplicate_root_rescue(build, image, folder, parts, code, template):
