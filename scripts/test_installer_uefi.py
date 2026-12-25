@@ -733,12 +733,26 @@ def check_permission_conflict(guest, token) -> DesktopFile:
     return protected
 
 
+def replace_identical(guest, document: DesktopFile):
+    # Allocate while the original still exists so Ext2 cannot reuse its inode.
+    temp = document.path + ".new"
+    guest.command(f"echo {document.text.rstrip()} > {temp}")
+    guest.command(f"/bin/chown 1000:1000 {temp}")
+    guest.command(f"/bin/chmod 0600 {temp}")
+    guest.command(f"/usr/bin/rename {temp} {document.path}")
+
+
 def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
     token = uuid.uuid4().hex
     path = "/home/szpont/conflict.txt"
     external = DesktopFile(path, f"external-{token}\n")
     copy = DesktopFile("/home/szpont/recovered.txt", f"base-{token}\nedit-{token}\n", state.document.metadata)
     guest.command(f"echo base-{token} > {path}")
+    guest.command(f"/bin/chown 1000:1000 {path}")
+    guest.command(f"/bin/chmod 0600 {path}")
+    original = DesktopFile(path, f"base-{token}\n", state.document.metadata)
+    check_desktop_marker(guest, original)
+    check_document_metadata(guest, original)
     start = guest.mark()
     guest.choose_document(path, "ctrl", "o", wait_after_submit=False)
     guest.wait(r"\[SzpontEdit\] Document opened\n", start, timeout=10)
@@ -753,15 +767,31 @@ def check_editor_conflict(guest, state: DesktopState, control_token: str) -> Des
     guest.wait(r"\[SzpontEdit\] Save rejected: file changed on disk\n", start, timeout=10)
     check_desktop_marker(guest, external)
 
+    guest.command(f"echo base-{token} > {path}")
+    check_desktop_marker(guest, original)
+    check_document_metadata(guest, original)
+    replace_identical(guest, original)
+    check_desktop_marker(guest, original)
+    check_document_metadata(guest, original)
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: file replaced on disk\n", start, timeout=10)
+    check_desktop_marker(guest, original)
+    check_document_metadata(guest, original)
+
     for entry in state.absent:
         check_replacement_conflict(guest, entry.path, control_token)
 
     protected = check_permission_conflict(guest, token)
+    begin_replacement(guest, protected.path)
+    replace_identical(guest, protected)
+    expect_replacement_rejection(guest, protected, "destination replaced")
     guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
     wait_for_document(guest, copy)
     check_document_metadata(guest, copy)
-    check_desktop_marker(guest, external)
-    return replace(state, controls=(*state.controls, external, protected, copy))
+    check_desktop_marker(guest, original)
+    check_document_metadata(guest, original)
+    return replace(state, controls=(*state.controls, original, protected, copy))
 
 
 def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> DesktopState:

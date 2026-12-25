@@ -20,8 +20,11 @@ using namespace SzpontUI;
 
 enum class FileResult { Ok, Missing, Unavailable, TooLarge };
 
-FileResult load_file(const std::string &path, std::string &data, mode_t *mode = nullptr) {
-    struct stat status {};
+bool same_file(const struct stat &a, const struct stat &b) {
+    return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+FileResult load_file(const std::string &path, std::string &data, struct stat &status) {
     if (lstat(path.c_str(), &status) != 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
     if (!S_ISREG(status.st_mode)) return FileResult::Unavailable;
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -34,7 +37,6 @@ FileResult load_file(const std::string &path, std::string &data, mode_t *mode = 
         close(fd);
         return FileResult::TooLarge;
     }
-    if (mode) *mode = status.st_mode & 0777;
     data.clear();
     char buffer[8192];
     FileResult result = FileResult::Ok;
@@ -54,7 +56,7 @@ FileResult load_file(const std::string &path, std::string &data, mode_t *mode = 
 }
 
 bool store_file(const std::string &path, const std::string &contents, bool exists,
-                const std::string &before, mode_t mode, std::string &error) {
+                const std::string &before, const struct stat &expected, struct stat &saved, std::string &error) {
     auto slash = path.find_last_of('/');
     auto temporary = (slash == std::string::npos ? std::string{} : path.substr(0, slash + 1)) + ".szpontedit-XXXXXX";
     int fd = mkstemp(temporary.data());
@@ -68,21 +70,27 @@ bool store_file(const std::string &path, const std::string &contents, bool exist
     }
     if (ok) {
         std::string latest;
-        mode_t latest_mode = 0;
-        auto state = load_file(path, latest, &latest_mode);
+        struct stat current {};
+        auto state = load_file(path, latest, current);
         if ((exists && (state != FileResult::Ok || latest != before)) ||
             (!exists && state != FileResult::Missing)) {
             error = "The destination changed. Use Save as to keep your edits.";
             std::printf("[SzpontEdit] Save rejected: destination changed\n");
             ok = false;
-        } else if (exists && latest_mode != mode) {
+        } else if (exists && !same_file(current, expected)) {
+            error = "The destination was replaced. Use Save as to keep your edits.";
+            std::printf("[SzpontEdit] Save rejected: destination replaced\n");
+            ok = false;
+        } else if (exists && (current.st_mode & 0777) != (expected.st_mode & 0777)) {
             error = "The destination permissions changed. Use Save as to keep your edits.";
             std::printf("[SzpontEdit] Save rejected: destination permissions changed\n");
             ok = false;
         }
     }
-    if (ok && exists) ok = fchmod(fd, mode) == 0;
+    if (ok && exists) ok = fchmod(fd, expected.st_mode & 0777) == 0;
     if (ok) ok = fsync(fd) == 0;
+    struct stat written {};
+    if (ok) ok = fstat(fd, &written) == 0;
     if (close(fd) != 0) ok = false;
     if (!ok && error.empty()) error = "Could not write the document. The original was kept.";
     if (ok && rename(temporary.c_str(), path.c_str()) != 0) {
@@ -94,6 +102,7 @@ bool store_file(const std::string &path, const std::string &contents, bool exist
         error = "The document was replaced, but the folder could not be synced to disk.";
         return false;
     }
+    if (ok) saved = written;
     return ok;
 }
 
@@ -229,7 +238,8 @@ private:
 
     void open_file(const std::string &path) {
         std::string contents;
-        auto result = load_file(path, contents);
+        struct stat opened {};
+        auto result = load_file(path, contents, opened);
         if (result != FileResult::Ok || !Utf8::valid(contents)) {
             if (result == FileResult::TooLarge) status("The file exceeds the 2 MiB editor limit.", true);
             else if (result == FileResult::Ok) status("This file is not a UTF-8 text document.", true);
@@ -237,6 +247,7 @@ private:
             return;
         }
         path_ = path;
+        saved_stat_ = opened;
         saved_ = contents;
         text_->set_text(std::move(contents));
         status("UTF-8");
@@ -251,20 +262,25 @@ private:
 
     void save_to(const std::string &destination) {
         std::string before;
-        mode_t mode = 0600;
-        auto state = load_file(destination, before, &mode);
+        struct stat expected {};
+        auto state = load_file(destination, before, expected);
         if (destination == path_ && (state != FileResult::Ok || before != saved_)) {
             status("The file changed on disk. Use Save as to keep your edits.", true);
             std::printf("[SzpontEdit] Save rejected: file changed on disk\n");
+            return;
+        }
+        if (destination == path_ && !same_file(expected, saved_stat_)) {
+            status("The file was replaced on disk. Use Save as to keep your edits.", true);
+            std::printf("[SzpontEdit] Save rejected: file replaced on disk\n");
             return;
         }
         if (state != FileResult::Ok && state != FileResult::Missing) {
             status("The destination is unavailable for saving.", true);
             return;
         }
-        auto write = [this, destination, before = std::move(before), mode, state]() {
+        auto write = [this, destination, before = std::move(before), expected, state]() {
             std::string error;
-            if (!store_file(destination, text_->text(), state == FileResult::Ok, before, mode, error)) {
+            if (!store_file(destination, text_->text(), state == FileResult::Ok, before, expected, saved_stat_, error)) {
                 status(error, true);
                 return;
             }
@@ -311,6 +327,7 @@ private:
     std::shared_ptr<FilePicker> picker_;
     Rect status_rect_;
     std::string path_, saved_, status_;
+    struct stat saved_stat_ {};
     bool error_{false}, allow_close_{false};
 };
 

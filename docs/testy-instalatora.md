@@ -205,7 +205,15 @@ z SzpontEdit. Dopisuje w buforze `edit-<UUID>`, a przez powłokę zastępuje
 plik wierszem `external-<UUID>`. Po Ctrl+S wymaga w ciągu 10 s nowego komunikatu
 `[SzpontEdit] Save rejected: file changed on disk` na konsoli szeregowej.
 Zmianę sprzed Ctrl+S wykrywa `before != saved_` w `save_to`; kontrola
-`latest != before` w `store_file` jest sprawdzana osobno. Test wybiera przez
+`latest != before` w `store_file` jest sprawdzana osobno.
+
+Po odmowie powłoka przywraca `base-<UUID>` i tworzy obok `conflict.txt.new`
+z tymi samymi bajtami, UID:GID `1000:1000` i trybem `0600`. Oba pliki istnieją
+jednocześnie, więc mają różne inode. `/usr/bin/rename` zastępuje otwarty plik.
+Test sprawdza treść i metadane przed podmianą, po niej i po Ctrl+S. W ciągu
+10 s wymaga komunikatu `[SzpontEdit] Save rejected: file replaced on disk`.
+
+Test wybiera przez
 „Zapisz jako” istniejący plik kontrolny `desktop-<UUID>-delete.txt` z tekstem
 `pending`. Po `Awaiting replacement confirmation` powłoka zmienia jego zawartość
 na `desktop-<UUID>`. Test potwierdza zastąpienie (Tab, Enter), wymaga komunikatu
@@ -218,18 +226,25 @@ Podczas kolejnego potwierdzenia „Zapisz jako” powłoka wykonuje wyłącznie
 offline Ext2 test wymaga niezmienionej treści, rozmiaru, typu i właściciela
 oraz trybu `0600`. W ciągu 10 s od potwierdzenia musi pojawić się nowy komunikat
 `[SzpontEdit] Save rejected: destination permissions changed`.
+Test ponownie wybiera `protected.txt` i podczas potwierdzania podmienia go
+przez `rename` na inny inode o identycznych bajtach i trybie `0600`. Po Tab
+i Enter oczekuje `[SzpontEdit] Save rejected: destination replaced` i sprawdza
+zachowanie pliku zewnętrznego.
 
-SzpontEdit otwiera cel z `O_NOFOLLOW`, sprawdza typ, rozmiar i tryb przez
+SzpontEdit otwiera cel z `O_NOFOLLOW`, pobiera typ, rozmiar, tryb i parę
+`(st_dev, st_ino)` przez
 `fstat` na deskryptorze używanym do odczytu i pilnuje limitu także podczas
 czytania. Zapisuje bufor do prywatnego pliku `mkstemp` (`0600`), a następnie
-ponownie odczytuje cel i porównuje treść oraz bity dostępu (`0777`) ze stanem
+ponownie odczytuje cel i porównuje tożsamość, treść oraz bity dostępu (`0777`) ze stanem
 sprzed potwierdzenia. Przy konflikcie zamyka i usuwa plik tymczasowy, zachowując
 bufor. Po udanej walidacji przywraca tryb istniejącego celu przez `fchmod`,
-wykonuje `fsync`, zamyka plik i zastępuje cel przez `rename`. Porównanie nie
-jest atomowe z `rename`: nie wyklucza późniejszej zmiany, podmiany na plik
-o tej samej treści i trybie ani zmian samych UID, GID czy bitów specjalnych.
+wykonuje `fsync` i pobiera tożsamość pliku tymczasowego przez `fstat` przed
+zamknięciem deskryptora. Po udanym zapisie używa jej przy kolejnym Ctrl+S,
+ponieważ własny `rename` też zmienia inode. Porównanie nie jest atomowe
+z `rename`: nie wyklucza późniejszej zmiany, ponownego użycia tego samego
+numeru inode ani zmian samych UID, GID czy bitów specjalnych.
 
-Test sprawdza zewnętrzny wiersz i rozmiar przed Ctrl+S, po odmowie oraz po
+Test sprawdza zewnętrzny wiersz `base-<UUID>` i rozmiar przed Ctrl+S, po odmowie oraz po
 zapisaniu obu wierszy bufora przez Ctrl+Shift+S do `/home/szpont/recovered.txt`.
 Oba pliki muszą zachować niezależne treści po restarcie i w kontroli offline
 Ext2. Testy hostowe obejmują nadpisanie mimo odmowy, brak sygnału odmowy

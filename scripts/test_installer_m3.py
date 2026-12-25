@@ -529,6 +529,7 @@ class InstalledDesktop(unittest.TestCase):
     protected_text = 'protected-abc\n'
     recovered = '/home/szpont/recovered.txt'
     external = 'external-abc\n'
+    base = 'base-abc\n'
     buffer = 'base-abc\nedit-abc\n'
     # The short mock UUID needs nine doublings: 256 lines still fit in 4096 bytes.
     body = 'desktop-abc\n' * 512
@@ -587,7 +588,7 @@ class InstalledDesktop(unittest.TestCase):
         self.data = self.enterContext(patch.object(installer, 'offline_contents', return_value=self.final.encode()))
         self.home = (b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n' +
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
-        self.controls = {self.leftover: self.interrupted, self.original: self.external,
+        self.controls = {self.leftover: self.interrupted, self.original: self.base,
                          self.protected: self.protected_text, self.recovered: self.buffer}
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
@@ -621,7 +622,8 @@ class InstalledDesktop(unittest.TestCase):
                  replacement=replaced, replacement_meta=f'1000 1000 100600 {replaced_size}',
                  restored=replaced, reboot_meta=f'1000 1000 100600 {replaced_size}', size_error=0, control='desktop-abc',
                  missing='No such file or directory', shortened=final, short_meta=f'1000 1000 100600 {final_size}',
-                 after_save=external, after_reboot=external, recovered_text=buffer, reboot_leftover=interrupted,
+                 after_save=external, after_reboot=base, recovered_text=buffer, reboot_leftover=interrupted,
+                 after_rename=base, after_replace=protected_text, first_copy=buffer,
                  after_confirm=protected_text, confirmed_mode='100600', reboot_mode='100600'):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
@@ -642,6 +644,13 @@ class InstalledDesktop(unittest.TestCase):
             }
 
             if editor and guest is self.first:
+                for target, line in ((self.original, 'base-abc'), (self.protected, 'protected-abc')):
+                    replies[f'echo {line} > {target}.new'] = ''
+                    replies[f'/bin/chown 1000:1000 {target}.new'] = ''
+                    replies[f'/bin/chmod 0600 {target}.new'] = ''
+                    replies[f'/usr/bin/rename {target}.new {target}'] = ''
+                replies[f'/bin/chown 1000:1000 {self.original}'] = ''
+                replies[f'/bin/chmod 0600 {self.original}'] = ''
                 replies[f'echo interrupted-abc > {self.leftover}'] = ''
                 replies[f'echo protected-abc > {self.protected}'] = ''
                 replies[f'/bin/chown 1000:1000 {self.protected}'] = ''
@@ -667,7 +676,16 @@ class InstalledDesktop(unittest.TestCase):
                         self.assertTrue(editor)
                         data = reboot_leftover if guest is self.reboot else self.interrupted
                     elif file == self.original:
-                        data = after_reboot if guest is self.reboot else (after_save if saved == 2 else self.external)
+                        commands = guest.command.call_args_list
+                        if guest is self.reboot:
+                            data = after_reboot
+                        elif saved == 3:
+                            data = after_rename
+                        elif (commands.count(call(f'echo base-abc > {file}')) == 2 or
+                              call(f'echo external-abc > {file}') not in commands):
+                            data = self.base
+                        else:
+                            data = after_save if saved == 2 else self.external
                     elif file == self.protected:
                         data = self.protected_text
                         if guest is self.reboot:
@@ -676,8 +694,10 @@ class InstalledDesktop(unittest.TestCase):
                             mode = '100644'
                         elif 'destination permissions changed' in guest.wait.call_args.args[0]:
                             data, mode = after_confirm, confirmed_mode
+                        elif 'destination replaced' in guest.wait.call_args.args[0]:
+                            data = after_replace
                     else:
-                        data = recovered_text if guest is self.reboot else self.buffer
+                        data = recovered_text if guest is self.reboot else first_copy
                     meta = f'1000 1000 {mode} {len(data)}'
                 size = len(data.encode()) + (size_error if file == path and guest is self.first and not saved else 0)
                 return {
@@ -723,12 +743,21 @@ class InstalledDesktop(unittest.TestCase):
                 call.wait(r'\[SzpontEdit\] Save rejected: destination permissions changed\n', ANY, timeout=10),
                 *protected_checks,
                 call.key('ctrl', 'shift', 's')])
+            self.first.assert_has_calls([
+                call.wait(r'\[SzpontEdit\] Awaiting replacement confirmation\n', ANY, timeout=10),
+                call.command(f'echo protected-abc > {self.protected}.new'),
+                call.command(f'/bin/chown 1000:1000 {self.protected}.new'),
+                call.command(f'/bin/chmod 0600 {self.protected}.new'),
+                call.command(f'/usr/bin/rename {self.protected}.new {self.protected}'),
+                *protected_checks, call.key('tab'), call.key('ret'),
+                call.wait(r'\[SzpontEdit\] Save rejected: destination replaced\n', ANY, timeout=10),
+                *protected_checks, call.key('ctrl', 'shift', 's')])
             self.first.command.assert_has_calls([call('/bin/sync'), call(f'/bin/rm {self.deleted}')])
             self.reboot.command.assert_any_call(f'/bin/ls --numeric-stat {self.deleted}', status=1)
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
-                                                             call(self.protected), call(self.recovered)])
+                                                             call(self.protected), call(self.protected), call(self.recovered)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -736,14 +765,22 @@ class InstalledDesktop(unittest.TestCase):
                                          call.type('replace-abc'), call.key('ret'), call.key('ctrl', 's'),
                                          *reads, metadata, call.capture('first-szpontedit')])
             original_reads = [call.command(f'{cmd} {self.original}') for cmd in ('cat', 'wc -c')]
+            original_checks = [*original_reads, call.command(f'/bin/ls --numeric-stat {self.original}')]
             self.first.assert_has_calls([call.command(f'echo external-abc > {self.original}'), *original_reads,
                                          call.key('ctrl', 's'),
                                          call.wait(r'\[SzpontEdit\] Save rejected: file changed on disk\n', ANY, timeout=10),
-                                         *original_reads, call.command(f'echo pending > {self.deleted}'),
+                                         *original_reads, call.command(f'echo base-abc > {self.original}'), *original_checks,
+                                         call.command(f'echo base-abc > {self.original}.new'),
+                                         call.command(f'/bin/chown 1000:1000 {self.original}.new'),
+                                         call.command(f'/bin/chmod 0600 {self.original}.new'),
+                                         call.command(f'/usr/bin/rename {self.original}.new {self.original}'),
+                                         *original_checks, call.key('ctrl', 's'),
+                                         call.wait(r'\[SzpontEdit\] Save rejected: file replaced on disk\n', ANY, timeout=10),
+                                         *original_checks, call.command(f'echo pending > {self.deleted}'),
                                          call.key('ctrl', 'shift', 's')])
             self.reboot.assert_has_calls([metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
-                                          *leftover_reads, *original_reads, *(call.command(f'{cmd} {file}')
-                                                             for file in (self.protected, self.recovered)
+                                          *leftover_reads, *(call.command(f'{cmd} {file}')
+                                                             for file in (self.original, self.protected, self.recovered)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -789,7 +826,33 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 5, call(.8), call(.65), call(1.0)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 6, call(.8), call(.65), call(1.0)])
+
+    def test_inode_conflict_overwrote_document(self):
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.original):
+            self.exercise(edited=self.appended, after_rename=self.buffer)
+
+    def test_inode_conflict_no_rejection(self):
+        def wait(pattern, *args, **kwargs):
+            if 'file replaced on disk' in pattern:
+                raise TimeoutError('no inode rejection')
+
+        self.first.wait.side_effect = wait
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: no inode rejection'):
+            self.exercise(edited=self.appended)
+        self.assertNotIn(call(self.recovered), self.first.type.call_args_list)
+
+    def test_inode_conflict_overwrote_save_as_target(self):
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.protected):
+            self.exercise(edited=self.appended, after_replace=self.buffer)
+
+    def test_inode_conflict_lost_unsaved_buffer(self):
+        with self.assertRaisesRegex(RuntimeError, 'save timeout .*recovered.txt'):
+            self.exercise(edited=self.appended, first_copy=self.base)
+
+    def test_second_save_still_has_first_version(self):
+        with self.assertRaisesRegex(RuntimeError, 'save timeout .*short-abc'):
+            self.exercise(edited=self.appended, shortened=self.appended)
 
     def test_permission_conflict_overwrote_target(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: incorrect desktop marker: ' + self.protected):
@@ -842,7 +905,7 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_editor_conflict_original_reverted_on_reboot(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.original):
-            self.exercise(edited=self.appended, after_reboot=self.buffer)
+            self.exercise(edited=self.appended, after_reboot='edit-abc\n')
 
     def test_editor_conflict_copy_corrupted_on_reboot(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker: ' + self.recovered):
