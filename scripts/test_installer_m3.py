@@ -34,10 +34,10 @@ class CliDocument(unittest.TestCase):
     updated = 'Zażółć gęślą jaźń\nSzpontOS\n'.encode()
 
     def test_hostile_name_diagnostic_preserves_phase_and_path(self):
-        rendered = disk_test.diagnostic_name(b"niepoprawny-\xff.new")
-        self.assertIn("niepoprawny-", rendered)
-        self.assertIn(".new", rendered)
-        self.assertNotIn("UnicodeEncodeError", rendered)
+        with self.assertRaises(RuntimeError) as error:
+            disk_test.check_persistent_bytes('third', b'/bad-\xff\n\x1b.new', b'', b'x')
+        self.assertEqual(str(error.exception).encode('utf-8'),
+                         br'third boot: /bad-\udcff\n\x1b.new: extra data: expected=0 actual=1 first differing byte offset=0')
 
     def check(self, phase, data, *, meta=('regular', 0o600, 1000, 1000), temp=False, size=None):
         listing = b'/2/40755/0/0/.//\n/3/40755/0/0/..//\n/4/100600/1000/1000/cli-check.txt/36/\n'
@@ -46,7 +46,9 @@ class CliDocument(unittest.TestCase):
 
         def stream(root, operation, path, limit, consume, *args):
             payload = {'cat': data, 'ls -p': listing}[operation]
-            self.assertLessEqual(len(payload), limit)
+            if operation == 'cat':
+                self.assertEqual(limit, len(self.updated) + 1)
+                payload = payload[:limit]
             consume(payload[:3])
             consume(payload[3:])
 
@@ -62,10 +64,24 @@ class CliDocument(unittest.TestCase):
                                     ('third', self.updated[:3] + b'!' + self.updated[4:], 3),
                                     ('third', self.updated[:-1], len(self.updated) - 1),
                                     ('third', self.updated + b'extra', len(self.updated))]:
+            kind = ('truncated' if len(data) < len(self.updated) else
+                    'extra data' if len(data) > len(self.updated) else 'content changed')
             with self.subTest(phase=phase, data=data), self.assertRaisesRegex(
                     RuntimeError, f'{phase} boot: /home/szpont/Documents/cli-check.txt: '
-                    f'expected={len(self.updated)} actual={len(data)} first differing byte offset={offset}'):
+                    f'{kind}: expected={len(self.updated)} actual={len(data)} '
+                    f'first differing byte offset={offset}$'):
                 self.check(phase, data)
+
+    def test_early_difference_stops_before_next_chunk(self):
+        def stream(root, operation, path, limit, consume):
+            self.assertEqual(limit, 37)
+            consume(b'X')
+            self.fail('continued after mismatch')
+
+        stat = (4, 'regular', 0o600, 1000, 1000, 'Size: 8589934592\n')
+        with patch.object(installer, 'inode', return_value=stat), patch.object(installer, 'stream_debugfs', stream), \
+                self.assertRaisesRegex(RuntimeError, 'content changed: expected=36 actual=8589934592 first differing byte offset=0$'):
+            installer.check_cli_document('root.img', 'third')
 
     def test_third_boot_requires_metadata_and_no_temp(self):
         for meta in [('symlink', 0o600, 1000, 1000), ('regular', 0o640, 1000, 1000),
@@ -198,6 +214,20 @@ class RescueArchive(unittest.TestCase):
     def test_identical_with_partial_final_block(self):
         installer.check_rescue_archive(self.rescue, self.live)
 
+    def test_payload_stops_at_first_changed_block(self):
+        item = self.live.getmember('szpontinstall/initramfs.tar')
+
+        def stream(root, operation, path, limit, consume):
+            self.assertEqual((operation, path, limit), ('cat', '/' + item.name, self.size + 1))
+            consume(bytes(8192))
+            consume(b'x')
+            self.fail('continued after payload mismatch')
+
+        with patch.object(installer, 'stream_debugfs', stream), self.assertRaisesRegex(
+                RuntimeError, rf'^installed payload: /{item.name}: content changed: '
+                rf'expected={self.size} actual={self.size} first differing byte offset=8192$'):
+            installer.check_payload_file('root.img', 'installed payload', self.live, item, f'Size: {self.size}')
+
     def test_size_mismatch_before_extraction(self):
         with patch.object(self.live, 'extractfile') as extract:
             for size in (self.size - 1, self.size + 1):
@@ -213,7 +243,7 @@ class RescueArchive(unittest.TestCase):
                 with self.rescue.open('r+b') as disk:
                     disk.seek(offset)
                     disk.write(b'\xff')
-                with self.assertRaisesRegex(RuntimeError, f'byte offset {offset}$'):
+                with self.assertRaisesRegex(RuntimeError, f'content changed: expected={self.size} actual={self.size} first differing byte offset={offset}$'):
                     installer.check_rescue_archive(self.rescue, self.live)
 
 
@@ -1146,8 +1176,8 @@ class PowerLoss(unittest.TestCase):
         elif user_fault:
             message = str(error.exception)
             self.assertIn(user, message)
-            reason = {'missing': 'File not found', 'temporary': user + '.new', 'old': 'contents expected',
-                      'short': 'contents expected', 'changed': 'contents expected'}.get(fault, f'{fault} expected')
+            reason = {'missing': 'File not found', 'temporary': user + '.new', 'old': 'content changed',
+                      'short': 'truncated', 'changed': 'content changed'}.get(fault, f'{fault} expected')
             self.assertIn(reason, message)
         elif error:
             message = str(error.exception)
@@ -1161,7 +1191,7 @@ class PowerLoss(unittest.TestCase):
                 self.assertIn(reasons[fault], message)
                 return
             reason = {'missing': 'cannot read', 'old': 'old version',
-                      'temporary': 'deleted entry reappeared'}.get(fault, 'incorrect contents')
+                      'temporary': 'deleted entry reappeared', 'short': 'truncated'}.get(fault, 'content changed')
             self.assertIn(reason, message)
             self.assertIn(temp if fault == 'temporary' else target, message)
             for token in writes.values():
@@ -2273,7 +2303,7 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_hardlink_recovery_lost_edit(self):
         self.controls[self.separate] = self.separate_text.replace('extra', 'stale')
-        with self.assertRaisesRegex(RuntimeError, self.separate + ': contents expected'):
+        with self.assertRaisesRegex(RuntimeError, self.separate + ': content changed'):
             self.exercise(edited=self.appended)
 
     def test_ownership_conflict_no_rejection(self):
@@ -2324,7 +2354,7 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_ownership_copy_corrupted_offline(self):
         self.controls[self.private] = self.private_text.replace('private', 'changed')
-        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: ' + self.private + ': contents expected'):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: ' + self.private + ': content changed'):
             self.exercise(edited=self.appended)
 
     def test_denied_save_changed_original(self):
@@ -2550,7 +2580,7 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_offline_sibling_overwritten(self):
         self.controls[self.sibling] = 'X' + self.notes[1:]
-        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: .*notes.txt: contents expected'):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop offline: .*notes.txt: content changed'):
             self.exercise(edited=self.appended)
 
     def test_offline_sibling_truncated(self):
@@ -2582,7 +2612,7 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_offline_editor_leftover_overwritten(self):
         self.controls[self.leftover] = 'X' + self.interrupted[1:]
-        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop offline: /home/szpont/\.szpontedit-Az_9-0: contents expected'):
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop offline: /home/szpont/\.szpontedit-Az_9-0: content changed'):
             self.exercise(edited=self.appended)
 
     def test_offline_editor_leftover_truncated(self):
@@ -2729,25 +2759,25 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_offline_first_version(self):
         self.data.return_value = b'desktop-abc\n'
-        self.offline_failure('contents expected')
+        self.offline_failure('content changed')
 
     def test_offline_extra_bytes(self):
         self.data.return_value += b'\x00'
-        self.offline_failure('contents expected')
+        self.offline_failure('extra data')
 
     def test_offline_wrong_line_ending(self):
         self.data.return_value = self.final[:-1].encode() + b'\r'
-        self.offline_failure('contents expected')
+        self.offline_failure('content changed')
 
     def test_offline_stale_tail_same_size(self):
         self.data.return_value = (self.final[:6] + self.replaced[6:self.final_size]).encode()
-        self.offline_failure('contents expected')
+        self.offline_failure('content changed')
 
     def test_offline_second_block_corruption(self):
         document = installer.DesktopFile('/home/szpont/desktop-check.txt', self.appended)
         self.stat.return_value = (42, 'regular', 0o600, 1000, 1000, f'User: 1000 Group: 1000 Size: {document.size}\n')
         self.data.return_value = self.corrupt_second_block(self.appended).encode()
-        with self.assertRaisesRegex(RuntimeError, 'contents expected .* at byte 4096'):
+        with self.assertRaisesRegex(RuntimeError, 'content changed: .*first differing byte offset=4096'):
             installer.check_offline_file(self.image, document)
 
     def test_offline_type(self):

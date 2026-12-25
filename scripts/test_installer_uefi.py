@@ -24,6 +24,7 @@ import image_integrity
 from disk_test import (INSTALL_RANGES, MIB, RESCUE_HELP, Guest, UefiGuest, assemble_image, boot_check, check_esp,
                        check_cli_marker, check_ext2, check_ext2_structure, extract, inode, inode_size, prepared_gpt,
                        run, sparse_copy, sparse_range, stream_debugfs)
+from byte_diagnostics import ByteDifference, compare_bytes, diagnostic_name, stream_compare
 from image_integrity import fingerprint, outside_root_ranges, range_fingerprint
 from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
@@ -146,17 +147,22 @@ def check_rescue_archive(rescue, live):
     size = rescue.stat().st_size
     error = "ESP rescue archive differs from live payload"
     require(size == member.size, f"{error}: size {size} bytes, expected {member.size}")
-    with rescue.open("rb") as disk, live.extractfile(member) as payload:
-        for offset in range(0, size, MIB):
-            count = min(MIB, size - offset)
-            actual = disk.read(count)
-            expected = payload.read(count)
-            if actual != expected:
-                first = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
-                             min(len(actual), len(expected)))
-                raise RuntimeError(f"{error} at byte offset {offset + first}")
-            require(len(actual) == count, f"short rescue archive read at byte offset {offset + len(actual)}")
-        require(not disk.read(1), f"{error} at byte offset {size}")
+
+    def read_archive(limit, consume):
+        with rescue.open("rb") as disk:
+            while limit and (chunk := disk.read(min(MIB, limit))):
+                consume(chunk)
+                limit -= len(chunk)
+
+    with live.extractfile(member) as payload:
+        stream_compare("ESP rescue", rescue, payload, read_archive, size=size, expected_size=member.size)
+
+
+def check_payload_file(root, phase, live, item, stat):
+    path = '/' + item.name
+    with live.extractfile(item) as source:
+        stream_compare(phase, path, source, partial(stream_debugfs, root, 'cat', path),
+                       size=inode_size(stat), expected_size=item.size)
 
 
 def inspect(build, image, folder, *, committed=True):
@@ -190,10 +196,10 @@ def inspect(build, image, folder, *, committed=True):
             actual = inode(root, "/" + name)
             require(actual[2:5] == (info.mode, info.uid, info.gid), f"metadata: {name}")
             if info.isfile():
-                data = contents(root, "/" + name)
-                require(data == live.extractfile(info).read(), f"installed bytes: {name}")
+                check_payload_file(root, "installed payload", live, info, actual[-1])
                 if name == "bin/uname":
-                    require(b"libc.so\0" in data, "expected dynamic uname")
+                    with live.extractfile(info) as source:
+                        require(b"libc.so\0" in source.read(), "expected dynamic uname")
     for directory, forbidden in (("/", "szpontinstall"), ("/etc", "szpontinstall.manifest")):
         listing = run("debugfs", "-R", f"ls -p {directory}", root, stdout=subprocess.PIPE,
                       stderr=subprocess.PIPE, text=True).stdout
@@ -431,10 +437,13 @@ def check_desktop_payload(iso, root):
                 require(link[1] == "symlink" and f'"{item.linkname}"' in link[-1], f"desktop link: {name}")
                 name = str(Path(name).parent / item.linkname)
                 item = live.getmember(name)
-            require(item.isfile() and item.size and inode(root, "/" + name)[1:5] ==
+            actual = inode(root, "/" + name)
+            require(item.isfile() and item.size and actual[1:5] ==
                     ("regular", item.mode, item.uid, item.gid), f"desktop metadata: {name}")
-            require(contents(root, "/" + name) == live.extractfile(item).read(), f"desktop bytes: {name}")
-    require(b'x11_enable="YES"' in contents(root, "/etc/rc.conf").splitlines(), "X11 disabled")
+            check_payload_file(root, "desktop payload", live, item, actual[-1])
+            if name == "etc/rc.conf":
+                with live.extractfile(item) as source:
+                    require(b'x11_enable="YES"' in source.read().splitlines(), "X11 disabled")
 
 
 def check_desktop_only(live, path):
@@ -648,7 +657,7 @@ def check_offline_directory(root, directory, entries, timeout=30, *, check_edito
             require(match, f"{label}: invalid entry")
             name = match[1]
             if name in deleted:
-                raise RuntimeError(f"deleted entry reappeared: {directory / os.fsdecode(name)}")
+                raise RuntimeError(f"deleted entry reappeared: {diagnostic_name(directory / os.fsdecode(name))}")
             if temp_pattern is not None and name not in expected and re.fullmatch(temp_pattern, name):
                 raise RuntimeError(f"{label}: unexpected temporary entry: {directory / os.fsdecode(name)}")
             if check_editor_temps and name not in expected and re.fullmatch(rb"\.szpontedit-[a-zA-Z0-9_-]{6}", name):
@@ -662,10 +671,10 @@ def check_offline_directory(root, directory, entries, timeout=30, *, check_edito
         raise RuntimeError(f"{label}: timed out after {timeout}s") from exc
     require(not row, f"{label}: incomplete listing: unterminated row")
     if missing:
-        raise RuntimeError(f"{label}: incomplete listing: missing {os.fsdecode(min(missing))}")
+        raise RuntimeError(f"{label}: incomplete listing: missing {diagnostic_name(min(missing))}")
 
 
-def check_offline_file(root, document: DesktopFile):
+def check_offline_file(root, document: DesktopFile, phase="UEFI desktop offline"):
     number, kind, mode, uid, gid, text = inode(root, document.path)
     require(kind == "regular", f"type expected regular, got {kind}")
     if document.identity is not None:
@@ -682,11 +691,7 @@ def check_offline_file(root, document: DesktopFile):
     expected = document.text.encode()
     require(size == len(expected), f"size expected {len(expected)}, got {size}")
     actual = offline_contents(root, document.path, size)
-    if actual != expected:
-        offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
-                      min(len(actual), len(expected)))
-        raise RuntimeError(f"contents expected {expected[offset:offset+32]!r} at byte {offset}, "
-                           f"got {actual[offset:offset+32]!r} ({len(actual)} bytes)")
+    compare_bytes(phase, document.path, expected, actual)
 
 
 def check_cli_document(root, phase):
@@ -698,23 +703,10 @@ def check_cli_document(root, phase):
         require((kind, mode, uid, gid) == ("regular", 0o600, 1000, 1000),
                 f"expected regular 0600 1000:1000, got {kind} {mode:04o} {uid}:{gid}")
         size = inode_size(stat)
-        actual = bytearray()
-
-        def mismatch(length):
-            offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
-                          min(len(actual), len(expected)))
-            raise RuntimeError(f"expected={len(expected)} actual={length} first differing byte offset={offset}")
-
-        def consume(chunk):
-            actual.extend(chunk)
-            # A longer file can differ no later than the expected EOF.
-            if len(actual) > len(expected):
-                mismatch(max(size, len(actual)))
-
-        stream_debugfs(root, "cat", path, max(size, len(expected) + 1), consume)
-        if actual != expected or size != len(expected):
-            mismatch(size if size != len(expected) else len(actual))
+        stream_compare(f"{phase} boot", path, expected, partial(stream_debugfs, root, "cat", path), size=size)
         check_offline_directory(root, Path(path).parent, (DesktopFile(path, text), AbsentEntry(path + ".new")))
+    except ByteDifference:
+        raise
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"{phase} boot: {path}: {exc}") from exc
 
@@ -764,6 +756,8 @@ def check_offline_desktop(image, state: DesktopState):
                 check_offline_link(root, link)
             path = state.document.path
             check_offline_entries(root, state)
+    except ByteDifference:
+        raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"UEFI desktop offline: {path}: {exc}") from exc
 
@@ -1524,14 +1518,16 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
                 raise RuntimeError(f"{phase} reboot: cannot read {entry.path}: {exc}") from exc
             if entry.path == document and actual == (old + "\n").encode():
                 raise RuntimeError(f"{phase} reboot: old version retained in {document}")
-            require(actual == entry.text.encode(), f"{phase} reboot: incorrect contents in {entry.path}")
+            compare_bytes(f"{phase} reboot", entry.path, entry.text.encode(), actual)
         try:
             check_offline_directory(snapshot, Path(document).parent, (*files, AbsentEntry(temp)))
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"{phase} reboot: directory check for {temp}: {exc}") from exc
         try:
-            check_offline_file(snapshot, user_doc)
+            check_offline_file(snapshot, user_doc, f"{phase} reboot: {scenario}")
             check_offline_directory(snapshot, Path(user_path).parent, (user_doc, AbsentEntry(user_path + ".new")))
+        except ByteDifference:
+            raise
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"{phase} reboot: {scenario}: {user_path}: {exc}") from exc
 

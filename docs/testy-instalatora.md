@@ -234,6 +234,26 @@ i logu. Dla `--cli-from-desktop` są to `build/uefi-4cpu-installer-cli-from-desk
 
 ### Trzy rozruchy CLI i atomowa aktualizacja ustawień oraz dokumentu UTF-8
 
+#### Kontrakt diagnostyki różnic bajtowych
+
+Kontrole dokumentu UTF-8, `appearance.conf` oraz payloadów używają wspólnego
+formatu:
+
+```
+<faza>: <ścieżka>: <rodzaj>: expected=<N> actual=<M> first differing byte offset=<O>
+```
+
+Faza to np. `second boot` lub `desktop payload`. Rodzaj to `content changed`,
+`truncated` albo `extra data`. `O` wskazuje pierwszy różny bajt od zera lub
+koniec krótszego pliku, gdy wspólny prefiks jest identyczny. Przy przerwanym
+odczycie `actual>=M` zastępuje `actual=M`, jeśli rozmiar inode jest nieznany
+lub mniejszy niż liczba odebranych bajtów. Porównanie strumieniowe ma limit
+`expected + 1` bajtów i nie gromadzi całego pliku. Komunikat nie zawiera
+treści plików; znaki sterujące i niepoprawne bajty nazw są zapisywane
+w postaci sekwencji ucieczki, np. `\n` i `\udcff`.
+
+#### Test hostowy Ext2
+
 `make check-installer-cli-ext2-host` (także w `make check-installer-m3-host`)
 wymaga Pythona 3 i narzędzi `mke2fs`, `debugfs`, `e2fsck` z e2fsprogs. Test
 tworzy tymczasowy obraz Ext2 o rozmiarze 8 MiB bez montowania, roota i QEMU.
@@ -1005,7 +1025,7 @@ Błąd po dowolnej sesji blokuje kolejne starty. Diagnostyka wskazuje fazę, urz
 - Przy każdym starcie PID 1 musi użyć drugiej partycji z tym samym PARTUUID, `/` ma być na Ext2 `rw`, a `/home` pozostaje na `/`. Próba przygotowania zamontowanego dysku musi zakończyć się odmową.
 - Po każdym `poweroff` host wykonuje `e2fsck -fn` i przez `debugfs` sprawdza dane systemowe, oczekiwaną wersję pliku użytkownika, całą treść `/home/szpont/rename-check/document.txt` (8193 bajty `X`) oraz `retry.txt` (`fsync-recovered\n`, ten sam inode, tryb `0600`, UID i GID 0).
 
-Komunikat `second boot: persistent bytes: /etc/persist.txt: truncated: expected=15 actual=12 first differing byte offset=12`
+Komunikat `second boot: /etc/persist.txt: truncated: expected=15 actual=12 first differing byte offset=12`
 oznacza, że po drugim rozruchu brakuje trzech końcowych bajtów. `offset` liczy bajty od zera
 w pliku, nie w obrazie dysku. Przy zgodnym początku wskazuje pierwszy brakujący (`truncated`)
 lub nadmiarowy bajt (`extra data`). `content changed` wskazuje pierwszą zmianę przed końcem

@@ -99,6 +99,15 @@ class DiskTimeouts(unittest.TestCase):
             disk_test.stream_persistent_bytes('root.img', 'first', '/document', b'abc', timeout=0.5)
         self.assertEqual(self.child.returncode, -signal.SIGKILL)
 
+    def test_first_difference_kills_blocked_writer(self):
+        self.persistent_child("os.write(1, b'X'); time.sleep(10)")
+        with self.assertRaisesRegex(RuntimeError, r'^third boot: /document: content changed: '
+                                    r'expected=3 actual>=1 first differing byte offset=0$'):
+            disk_test.stream_persistent_bytes('root.img', 'third', '/document', b'abc', timeout=2)
+        self.assertEqual(self.child.returncode, -signal.SIGKILL)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(self.child.pid, os.WNOHANG)
+
     def test_persistent_partial_read_exit_error(self):
         self.persistent_child("os.write(1, b'a'); os._exit(7)")
         with self.assertRaises(subprocess.CalledProcessError) as error:

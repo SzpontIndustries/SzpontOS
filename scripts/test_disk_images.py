@@ -119,7 +119,7 @@ class PersistentBytesTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as error:
             disk_test.check_persistent_bytes("second", "/home/szpont/document.txt", expected, actual)
         self.assertEqual(str(error.exception),
-                         f"second boot: persistent bytes: /home/szpont/document.txt: {reason}: "
+                         f"second boot: /home/szpont/document.txt: {reason}: "
                          f"expected={len(expected)} actual={len(actual)} first differing byte offset={offset}")
 
     def test_empty_file(self):
@@ -167,7 +167,7 @@ class PersistentBytesTests(unittest.TestCase):
             with self.subTest(tail=tail, size=size), patch.object(disk_test, "stream_debugfs", stream), \
                     self.assertRaises(RuntimeError) as error:
                 disk_test.stream_persistent_bytes(self.image, "second", "/document", b"X" * 8193, size=size)
-            self.assertEqual(str(error.exception), f"second boot: persistent bytes: /document: {reason}: "
+            self.assertEqual(str(error.exception), f"second boot: /document: {reason}: "
                              f"expected=8193 actual{actual} first differing byte offset={offset}")
 
 
@@ -242,7 +242,7 @@ class CliExt2Tests(unittest.TestCase):
         self.write(self.profile, self.light, replace=True)
         with self.assertRaises(RuntimeError) as error:
             self.check("third", second)
-        self.assertIn(f"third boot: persistent bytes: {self.profile}:", str(error.exception))
+        self.assertIn(f"third boot: {self.profile}: content changed:", str(error.exception))
         self.assertRegex(str(error.exception), r"first differing byte offset=6$")
 
     def test_inode_transitions(self):
@@ -436,7 +436,7 @@ class BootIntegrityTests(unittest.TestCase):
         self.separate_data += b"!" * 100
         with self.assertRaises(RuntimeError) as error:
             self.boot()
-        self.assertEqual(str(error.exception), "first boot: persistent bytes: /home/szpont/persist.txt: "
+        self.assertEqual(str(error.exception), "first boot: /home/szpont/persist.txt: "
                          "extra data: expected=16 actual=116 first differing byte offset=16")
         self.assertEqual(self.extract.call_count, 2)
 
@@ -527,7 +527,7 @@ class BootIntegrityTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as error:
             self.boot()
         self.assertEqual(str(error.exception),
-                         "first boot: persistent bytes: /usr/bin/persistent-uname: content changed: "
+                         "first boot: /usr/bin/persistent-uname: content changed: "
                          "expected=5 actual=5 first differing byte offset=0")
 
     def test_second_boot_rejects_missing_appearance(self):
@@ -548,7 +548,7 @@ class BootIntegrityTests(unittest.TestCase):
 
     def test_second_boot_rejects_changed_appearance(self):
         self.second_appearance = self.updated_appearance.replace(b"150", b"125")
-        with self.assertRaisesRegex(RuntimeError, "second boot: persistent bytes: .*appearance.conf"):
+        with self.assertRaisesRegex(RuntimeError, "second boot: .*appearance.conf"):
             self.boot()
 
     def test_second_boot_rejects_appearance_metadata(self):
@@ -568,12 +568,12 @@ class BootIntegrityTests(unittest.TestCase):
 
     def test_third_boot_rejects_stale_offline_home(self):
         self.third_data = b"persistent-home\n"
-        with self.assertRaisesRegex(RuntimeError, "persistent bytes: /home/szpont/persist.txt"):
+        with self.assertRaisesRegex(RuntimeError, "boot: /home/szpont/persist.txt"):
             self.boot()
 
     def test_third_boot_rejects_rolled_back_appearance(self):
         self.third_appearance = self.appearance
-        with self.assertRaisesRegex(RuntimeError, "third boot: persistent bytes: .*appearance.conf"):
+        with self.assertRaisesRegex(RuntimeError, "third boot: .*appearance.conf"):
             self.boot()
 
     def test_settings_directory_callback_runs_after_every_cli_boot(self):

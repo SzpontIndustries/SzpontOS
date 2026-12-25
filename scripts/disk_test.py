@@ -21,6 +21,7 @@ import uuid
 import zlib
 
 import uefi_tools
+from byte_diagnostics import compare_bytes, diagnostic_name, stream_compare
 from image_integrity import MIB, checked_image_session, fingerprint, image_baseline, outside_partition_ranges
 
 METADATA_TIMEOUT = 15
@@ -535,53 +536,13 @@ def retry_fsync(guest, gap):
 
 
 def check_persistent_bytes(phase, path, expected, actual):
-    if actual == expected:
-        return
-    for offset, (want, got) in enumerate(zip(expected, actual)):
-        if want != got:
-            reason = "content changed"
-            break
-    else:
-        offset = min(len(expected), len(actual))
-        reason = "truncated" if len(actual) < len(expected) else "extra data"
-    _persistent_bytes_error(phase, path, len(expected), len(actual), reason, offset)
-
-
-def _persistent_bytes_error(phase, path, expected_length, actual_length, reason, offset, *, lower_bound=False):
-    relation = ">=" if lower_bound else "="
-    raise RuntimeError(f"{phase} boot: persistent bytes: {path}: {reason}: "
-                       f"expected={expected_length} actual{relation}{actual_length} "
-                       f"first differing byte offset={offset}")
+    compare_bytes(f"{phase} boot", path, expected, actual)
 
 
 def stream_persistent_bytes(image, phase, path, expected, *, guest_path=None, size=None, timeout=30):
     """Compare partition-relative path, allowing one byte beyond the expected EOF."""
-    label = guest_path or path
-    offset = 0
-
-    def compare(chunk):
-        nonlocal offset
-        end = offset + len(chunk)
-        want = expected[offset:end]
-        if chunk != want:
-            index = next((i for i, (a, b) in enumerate(zip(want, chunk)) if a != b), len(want))
-            reason = "extra data" if index == len(want) else "content changed"
-            unknown = size is None or size < end
-            _persistent_bytes_error(phase, label, len(expected), end if unknown else size,
-                                    reason, offset + index, lower_bound=unknown)
-        offset = end
-
-    stream_debugfs(image, "cat", path, len(expected) + 1, compare, timeout)
-    # Only a clean exit (including stderr validation) establishes EOF.
-    if offset < len(expected):
-        _persistent_bytes_error(phase, label, len(expected), offset, "truncated", offset)
-
-
-def diagnostic_name(value):
-    """Render filesystem names without allowing hostile bytes to break diagnostics."""
-    if isinstance(value, bytes):
-        return os.fsdecode(value)
-    return str(value).encode(errors="surrogateescape").decode(errors="replace")
+    stream_compare(f"{phase} boot", guest_path or path, expected,
+                   lambda limit, consume: stream_debugfs(image, "cat", path, limit, consume, timeout), size=size)
 
 
 def check_cli_inode(root, phase, path, expected=None, *, replace=False):
