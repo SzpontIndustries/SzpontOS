@@ -1936,7 +1936,9 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
             elif state:
                 inspect_from_iso(iso, candidate, state=state)
             disk_boot = (metadata and metadata.boot == "disk") or case in ("valid", "library-16-links")
-            with UefiGuest(iso.parent, candidate, variables, code, 4, f"installer-{name}-{case}") as guest:
+            with checked_rescue_guest(iso.parent, candidate, variables, code,
+                                      f"installer-{name}-{case}", None,
+                                      f"UEFI installation {name}: {case}", parts[1]) as guest:
                 if disk_boot:
                     check_disk_boot(guest, guid, "/dev/sda2")
                 elif metadata and metadata.path in ("/bin", INIT):
@@ -2049,17 +2051,20 @@ def duplicate_root_inspection(iso, image, parts):
 @contextmanager
 def checked_rescue_guest(build, candidate, variables, code, name, spare, label, writable_root=None):
     size = candidate.stat().st_size
-    spare_size = spare.stat().st_size
     regions = [("whole disk", 0, size)]
+    device = "/dev/sda" if spare is None else "/dev/sdb"
     if writable_root is not None:
         start, end = writable_root.get("start"), writable_root.get("end")
         log = build / f"uefi-4cpu-{name}.log"
         require(type(start) is int and type(end) is int and 0 < start <= end and (end + 1) * 512 < size,
-                f"{label}: {candidate.name} (/dev/sdb): invalid root geometry: LBA {start}..{end}, "
+                f"{label}: {candidate.name} ({device}): invalid root geometry: LBA {start}..{end}, "
                 f"size {size}; QEMU not started ({log})")
         regions = [("before root", 0, start * 512), ("after root", (end + 1) * 512, size)]
-    disks = [(spare, "/dev/sda", spare_size, [("whole disk", 0, spare_size)]),
-             (candidate, "/dev/sdb", size, regions)]
+    disks = []
+    if spare is not None:
+        spare_size = spare.stat().st_size
+        disks.append((spare, "/dev/sda", spare_size, [("whole disk", 0, spare_size)]))
+    disks.append((candidate, device, size, regions))
     before = {(disk, area): range_fingerprint(disk, lo, hi, area)
               for disk, _, _, ranges in disks for area, lo, hi in ranges}
     with UefiGuest(build, candidate, variables, code, 4, name, spare=spare) as guest:

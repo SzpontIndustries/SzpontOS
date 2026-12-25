@@ -579,6 +579,71 @@ class TwoDiskRescue(unittest.TestCase):
                     self.assertNotIn('PASS', self.output.getvalue())
 
 
+class SingleDiskRescue(unittest.TestCase):
+    size = 3 * installer.MIB
+    root_start = installer.MIB
+    root_end = 2 * installer.MIB - 1
+
+    def run_guest(self, fault=None, *, geometry=None):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        image = folder / 'candidate.img'
+        image.write_bytes(bytes(self.size))
+        root = {'start': self.root_start // 512, 'end': self.root_end // 512}
+        if geometry is not None:
+            root = geometry
+        factory = self.enterContext(patch.object(installer, 'UefiGuest'))
+        guest = factory.return_value.__enter__.return_value
+        guest.log = folder / 'installer-fstab-valid.log'
+
+        def shutdown(*args):
+            if fault == 'resize':
+                os.truncate(image, self.size - 1)
+            elif fault is not None:
+                installer.flip_byte(image, fault)
+
+        factory.return_value.__exit__.side_effect = shutdown
+        context = installer.checked_rescue_guest(folder, image, folder / 'vars.fd', 'code',
+                                                  'installer-fstab-valid', None,
+                                                  'UEFI installation fstab: valid', root)
+        return folder, image, factory, guest, context
+
+    def test_single_disk_protects_gpt_esp_and_root_boundaries(self):
+        for offset, area in ((0, 'before root'), (installer.MIB - 1, 'before root'),
+                             (self.root_start - 1, 'before root'), (self.root_end + 1, 'after root'),
+                             (self.size - 1, 'after root')):
+            with self.subTest(offset=offset):
+                folder, image, factory, guest, context = self.run_guest(offset)
+                with self.assertRaisesRegex(RuntimeError, rf'/dev/sda.*{area}'):
+                    with context:
+                        pass
+                factory.assert_called_once()
+                self.assertIn('installer-fstab-valid.log', str(guest.log))
+
+    def test_writable_root_changes_are_allowed(self):
+        for offset in (self.root_start, self.root_start + 1024, self.root_end):
+            with self.subTest(offset=offset):
+                _, _, factory, _, context = self.run_guest(offset)
+                with context:
+                    pass
+                factory.assert_called_once()
+
+    def test_single_disk_resize_is_rejected(self):
+        _, _, _, _, context = self.run_guest('resize')
+        with self.assertRaisesRegex(RuntimeError, '/dev/sda.*image size'):
+            with context:
+                pass
+
+    def test_invalid_geometry_prevents_qemu_and_names_single_disk(self):
+        for geometry in ({'start': 1}, {'start': 0, 'end': 2},
+                         {'start': 3, 'end': 2}, {'start': 1, 'end': self.size // 512}):
+            with self.subTest(geometry=geometry):
+                _, _, factory, _, context = self.run_guest(geometry=geometry)
+                with self.assertRaisesRegex(RuntimeError, 'fstab: valid: .*\\(/dev/sda\\): invalid root geometry'):
+                    with context:
+                        pass
+                factory.assert_not_called()
+
+
 class PowerLoss(unittest.TestCase):
     def serial_guest(self, data):
         guest = installer.Guest.__new__(installer.Guest)

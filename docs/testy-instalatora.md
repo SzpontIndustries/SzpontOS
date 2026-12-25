@@ -665,6 +665,14 @@ użytkownika na oryginale. Ostatnie trzy etapy z gościem mają osobne dyski. Ty
 | `interruption` | `make check-installer-interruption` | `uefi` |
 | `input-integrity` | na końcu kwalifikacji CLI i desktopu | host |
 
+Warianty `metadata-rescue`, `library-rescue`, `fstab-rescue` i `commit-rescue`
+przed startem QEMU sprawdzają geometrię partycji root, a po inspekcji ISO
+zapamiętują SHA-256 dysku poza zapisywalnym root. Bez dysku sąsiedniego cel
+to `/dev/sda`; z sąsiadem `/dev/sdb`. Po zamknięciu gościa porównują rozmiar
+obrazu oraz zakresy przed i za root, obejmujące GPT, ESP i końcową kopię GPT.
+Zmiany w root podlegają dotychczasowym kontrolom Ext2, metadanych, bibliotek,
+`fstab` i znacznika commit.
+
 Jeśli `workspace-create` nie utworzy katalogu, kwalifikacja kończy się `FAIL`
 przed instalacją i uruchomieniem QEMU. Po udanym `uefi` etap `workspace-cleanup`
 usuwa katalog ze wspólnym obrazem `installed.img`. Błąd usuwania daje `FAIL`,
