@@ -439,6 +439,9 @@ class OfflineInode(unittest.TestCase):
             link = disk_test.inode(image, '/link')
             self.assertEqual(link[1], 'symlink')
             self.assertIn('Fast link dest: "a file"', link[5])
+            installer.check_offline_link(image, installer.DesktopLink('/link', 'a file'))
+            with self.assertRaisesRegex(RuntimeError, 'expected symlink target'):
+                installer.check_offline_link(image, installer.DesktopLink('/link', 'b file'))
 
 
 class OfflineDirectory(unittest.TestCase):
@@ -531,6 +534,14 @@ class InstalledDesktop(unittest.TestCase):
     removed = '/home/szpont/removed.txt'
     rescued = '/home/szpont/rescued.txt'
     rescue_text = 'source-abc\nunsaved-abc\n'
+    linked = '/home/szpont/linked.txt'
+    target = '/home/szpont/target.txt'
+    salvaged = '/home/szpont/salvaged.txt'
+    target_text = 'control-abc\n'
+    salvage_text = 'local-abc\npending-abc\n'
+    link_after_save = link_after_reboot = target
+    target_after_save = target_after_reboot = target_text
+    salvage_after_reboot = salvage_text
     external = 'external-abc\n'
     base = 'base-abc\n'
     buffer = 'base-abc\nedit-abc\n'
@@ -592,11 +603,15 @@ class InstalledDesktop(unittest.TestCase):
         self.home = (b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n' +
                      f'/42/100600/1000/1000/desktop-check.txt/{self.final_size}/\n\n'.encode())
         self.controls = {self.leftover: self.interrupted, self.original: self.base,
-                         self.protected: self.protected_text, self.recovered: self.buffer, self.rescued: self.rescue_text}
+                         self.protected: self.protected_text, self.recovered: self.buffer, self.rescued: self.rescue_text,
+                         self.target: self.target_text, self.salvaged: self.salvage_text}
         self.control_stats = {}
         for ino, (file, data) in enumerate(self.controls.items(), 50):
             self.home += f'/{ino}/100600/1000/1000/{Path(file).name}/{len(data)}/\n'.encode()
             self.control_stats[file] = (ino, 'regular', 0o600, 1000, 1000, f'User: 1000 Group: 1000 Size: {len(data)}\n')
+        self.home += f'/60/120777/0/0/linked.txt/{len(self.target)}/\n'.encode()
+        self.control_stats[self.linked] = (60, 'symlink', 0o777, 0, 0,
+                                           f'User: 0 Group: 0 Size: {len(self.target)}\nFast link dest: "{self.target}"\n')
         self.stat.side_effect = lambda root, file: self.control_stats.get(file, DEFAULT)
         self.data.side_effect = self.control_contents
         self.listing = Mock()
@@ -649,6 +664,12 @@ class InstalledDesktop(unittest.TestCase):
             }
 
             if editor and guest is self.first:
+                for file, line in ((self.target, 'control-abc'), (self.linked, 'local-abc')):
+                    replies[f'echo {line} > {file}'] = ''
+                    replies[f'/bin/chown 1000:1000 {file}'] = ''
+                    replies[f'/bin/chmod 0600 {file}'] = ''
+                replies[f'/bin/rm {self.linked}'] = ''
+                replies[f'/usr/bin/ln -s {self.target} {self.linked}'] = ''
                 replies[f'echo source-abc > {self.removed}'] = ''
                 replies[f'/bin/chown 1000:1000 {self.removed}'] = ''
                 replies[f'/bin/chmod 0600 {self.removed}'] = ''
@@ -673,6 +694,12 @@ class InstalledDesktop(unittest.TestCase):
                     return replies[command]
                 # Reads (including retries) see the same version until Ctrl+S.
                 saved = guest.key.call_args_list.count(call('ctrl', 's'))
+                if command == f'/usr/bin/readlink {self.linked}':
+                    dest = self.link_after_reboot if guest is self.reboot else (
+                        self.link_after_save if saved == 5 else self.target)
+                    if dest is None:
+                        raise RuntimeError('readlink: not a symbolic link')
+                    return f'{command}\n{dest}\n__PART_STATUS_0\n'
                 if command == f'/bin/ls --numeric-stat {self.removed}':
                     if guest is self.reboot:
                         reason = reboot_removed
@@ -690,7 +717,10 @@ class InstalledDesktop(unittest.TestCase):
                     data, meta = [(restored, reboot_meta), (edited, f'1000 1000 100600 {len(self.appended.encode())}'),
                                   (shortened, short_meta)][saved]
                 file = command.split()[-1]
-                self.assertIn(file, (path, *self.controls))
+                self.assertIn(file, (path, self.linked, *self.controls))
+                if file == self.linked:
+                    self.assertNotIn(call(f'/bin/rm {file}'), guest.command.call_args_list)
+                    data, meta = 'local-abc\n', '1000 1000 100600 10'
                 if file in self.controls:
                     mode = '100600'
                     if file == self.leftover:
@@ -719,6 +749,11 @@ class InstalledDesktop(unittest.TestCase):
                             data = after_replace
                     elif file == self.rescued:
                         data = rescue_reboot if guest is self.reboot else rescue_first
+                    elif file == self.target:
+                        data = self.target_after_reboot if guest is self.reboot else (
+                            self.target_after_save if saved == 5 else self.target_text)
+                    elif file == self.salvaged:
+                        data = self.salvage_after_reboot if guest is self.reboot else self.salvage_text
                     else:
                         data = recovered_text if guest is self.reboot else first_copy
                     meta = f'1000 1000 {mode} {len(data)}'
@@ -790,11 +825,25 @@ class InstalledDesktop(unittest.TestCase):
                 call.command(f'/bin/ls --numeric-stat {self.rescued}'), absent])
             self.assertEqual(self.first.command.call_args_list.count(call(f'/bin/rm {self.removed}')), 1)
             self.reboot.assert_has_calls([absent])
+            readlink = call.command(f'/usr/bin/readlink {self.linked}')
+            link_checks = [readlink, *(call.command(f'{cmd} {self.target}')
+                                       for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c'))]
+            self.first.assert_has_calls([
+                call.type(self.linked), call.key('ret'), call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
+                call.key('ctrl', 'end'), call.type('pending-abc'), call.key('ret'),
+                call.command(f'/bin/rm {self.linked}'), call.command(f'/usr/bin/ln -s {self.target} {self.linked}'),
+                *link_checks, call.key('ctrl', 's'),
+                call.wait(r'\[SzpontEdit\] Save rejected: file changed on disk\n', ANY, timeout=10), *link_checks,
+                call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
+                call.type(self.salvaged), call.key('ret'),
+                *(call.command(f'{cmd} {self.salvaged}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                call.command(f'/bin/ls --numeric-stat {self.salvaged}'), *link_checks])
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
                                                              call(self.protected), call(self.protected), call(self.recovered),
-                                                             call(self.removed), call('unsaved-abc'), call(self.rescued)])
+                                                             call(self.removed), call('unsaved-abc'), call(self.rescued),
+                                                             call(self.linked), call('pending-abc'), call(self.salvaged)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
             reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
@@ -815,9 +864,10 @@ class InstalledDesktop(unittest.TestCase):
                                          call.wait(r'\[SzpontEdit\] Save rejected: file replaced on disk\n', ANY, timeout=10),
                                          *original_checks, call.command(f'echo pending > {self.deleted}'),
                                          call.key('ctrl', 'shift', 's')])
-            self.reboot.assert_has_calls([metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
+            self.reboot.assert_has_calls([readlink, metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
                                           *leftover_reads, *(call.command(f'{cmd} {file}')
-                                                             for file in (self.original, self.protected, self.recovered, self.rescued)
+                                                             for file in (self.original, self.protected, self.recovered, self.rescued,
+                                                                          self.target, self.salvaged)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -850,6 +900,7 @@ class InstalledDesktop(unittest.TestCase):
                 if self.listing.called:
                     for file, text in self.controls.items():
                         expected.extend([call.stat(root, file), call.data(root, file, len(text))])
+                    expected.append(call.stat(root, self.linked))
                     expected.append(call.listing(root, 'ls -p', Path('/home/szpont'), installer.OFFLINE_LIST_LIMIT, 30))
         self.assertEqual(self.offline.mock_calls, expected)
         self.assertFalse(root.parent.exists())
@@ -863,7 +914,47 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 8, call(.8), call(.65), call(1.0)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 10, call(.8), call(.65), call(1.0)])
+
+    def test_save_followed_symlink(self):
+        self.target_after_save = self.salvage_text
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: ' + self.target + ': size expected'):
+            self.exercise(edited=self.appended)
+
+    def test_save_replaced_symlink(self):
+        self.link_after_save = None
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: readlink: not a symbolic link'):
+            self.exercise(edited=self.appended)
+
+    def test_symlink_redirected_on_reboot(self):
+        self.link_after_reboot = self.salvaged
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: ' + self.linked + ': expected symlink target'):
+            self.exercise(edited=self.appended)
+
+    def test_symlink_target_modified_on_reboot(self):
+        self.target_after_reboot = 'changed-abc\n'
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.target):
+            self.exercise(edited=self.appended)
+
+    def test_symlink_copy_corrupted_on_reboot(self):
+        self.salvage_after_reboot = self.salvage_text.replace('pending', 'changed')
+        with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: ' + self.salvaged):
+            self.exercise(edited=self.appended)
+
+    def test_offline_symlink_replaced_by_regular_file(self):
+        self.control_stats[self.linked] = self.control_stats[self.target]
+        with self.assertRaisesRegex(RuntimeError, self.linked + ': type expected symlink, got regular'):
+            self.exercise(edited=self.appended)
+
+    def test_offline_symlink_wrong_destination(self):
+        *meta, text = self.control_stats[self.linked]
+        self.control_stats[self.linked] = (*meta, text.replace('target.txt', 'decoy1.txt'))
+        with self.assertRaisesRegex(RuntimeError, self.linked + ': expected symlink target'):
+            self.exercise(edited=self.appended)
+
+    def test_offline_symlink_missing_from_directory(self):
+        self.home = b''.join(row for row in self.home.splitlines(keepends=True) if b'/linked.txt/' not in row)
+        self.offline_failure(r'debugfs ls /home/szpont: incomplete listing: missing linked\.txt')
 
     def test_deleted_document_recreated_by_save(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: cannot confirm deletion of ' + self.removed):

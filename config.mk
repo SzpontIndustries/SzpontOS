@@ -257,6 +257,8 @@ USER_USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/file \
     $(ROOTFS_DIR)/usr/bin/curl \
     $(ROOTFS_DIR)/usr/bin/nc \
+    $(ROOTFS_DIR)/usr/bin/ln \
+    $(ROOTFS_DIR)/usr/bin/readlink \
     $(ROOTFS_DIR)/usr/bin/rename \
     $(ROOTFS_DIR)/usr/bin/httpd \
     $(ROOTFS_DIR)/usr/bin/httpget \

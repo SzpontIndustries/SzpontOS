@@ -508,6 +508,12 @@ class DesktopFile:
 
 
 @dataclass(frozen=True)
+class DesktopLink:
+    path: str
+    target: str
+
+
+@dataclass(frozen=True)
 class AbsentEntry:
     path: str
 
@@ -518,6 +524,7 @@ class DesktopState:
     controls: tuple[DesktopFile, ...] = ()
     absent: tuple[AbsentEntry, ...] = ()
     check_editor_temps: bool = False
+    links: tuple[DesktopLink, ...] = ()
 
     @property
     def files(self) -> tuple[DesktopFile, ...]:
@@ -649,9 +656,18 @@ def check_offline_file(root, document: DesktopFile):
                            f"got {actual[offset:offset+32]!r} ({len(actual)} bytes)")
 
 
+def check_offline_link(root, link: DesktopLink):
+    # Short Ext2 links live in the inode. Use only the bounded stat output.
+    _, kind, _, _, _, text = inode(root, link.path)
+    require(kind == "symlink", f"type expected symlink, got {kind}")
+    require(inode_size(text) == len(link.target.encode()), "incorrect symlink size")
+    targets = [line for line in text.splitlines() if line.startswith("Fast link dest:")]
+    require(targets == [f'Fast link dest: "{link.target}"'], f"expected symlink target {link.target}")
+
+
 def check_offline_entries(root, state: DesktopState):
     directories = {}
-    for entry in (*state.files, *state.absent):
+    for entry in (*state.files, *state.links, *state.absent):
         directories.setdefault(Path(entry.path).parent, []).append(entry)
     for directory, entries in directories.items():
         check_offline_directory(root, directory, entries,
@@ -669,6 +685,9 @@ def check_offline_desktop(image, state: DesktopState):
             for document in state.files:
                 path = document.path
                 check_offline_file(root, document)
+            for link in state.links:
+                path = link.path
+                check_offline_link(root, link)
             path = state.document.path
             check_offline_entries(root, state)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
@@ -742,15 +761,19 @@ def replace_identical(guest, document: DesktopFile):
     guest.command(f"/usr/bin/rename {temp} {document.path}")
 
 
-def open_and_edit(guest, original: DesktopFile, edit: str):
+def create_document(guest, original: DesktopFile):
     path = original.path
     guest.command(f"echo {original.text.rstrip()} > {path}")
     guest.command(f"/bin/chown 1000:1000 {path}")
     guest.command(f"/bin/chmod 0600 {path}")
     check_desktop_marker(guest, original)
     check_document_metadata(guest, original)
+
+
+def open_and_edit(guest, original: DesktopFile, edit: str):
+    create_document(guest, original)
     start = guest.mark()
-    guest.choose_document(path, "ctrl", "o", wait_after_submit=False)
+    guest.choose_document(original.path, "ctrl", "o", wait_after_submit=False)
     guest.wait(r"\[SzpontEdit\] Document opened\n", start, timeout=10)
     guest.key("ctrl", "end")
     guest.type(edit)
@@ -781,6 +804,40 @@ def check_deleted_document(guest, state: DesktopState) -> DesktopState:
     check_document_metadata(guest, copy)
     check_absent(guest, removed)
     return replace(state, controls=(*state.controls, copy), absent=(*state.absent, removed))
+
+
+def check_desktop_link(guest, link: DesktopLink):
+    output = guest.command(f"/usr/bin/readlink {link.path}")
+    require(output.splitlines().count(link.target) == 1, f"{link.path}: expected symlink target {link.target}")
+
+
+def check_symlink_document(guest, state: DesktopState) -> DesktopState:
+    token = uuid.uuid4().hex
+    original = DesktopFile("/home/szpont/linked.txt", f"local-{token}\n", state.document.metadata)
+    target = DesktopFile("/home/szpont/target.txt", f"control-{token}\n", original.metadata)
+    link = DesktopLink(original.path, target.path)
+    edit = f"pending-{token}"
+    copy = DesktopFile("/home/szpont/salvaged.txt", original.text + edit + "\n", original.metadata)
+
+    def check_replacement():
+        check_desktop_link(guest, link)
+        check_document_metadata(guest, target)
+        check_desktop_marker(guest, target)
+
+    create_document(guest, target)
+    open_and_edit(guest, original, edit)
+    guest.command(f"/bin/rm {link.path}")
+    guest.command(f"/usr/bin/ln -s {link.target} {link.path}")
+    check_replacement()
+    start = guest.mark()
+    guest.key("ctrl", "s")
+    guest.wait(r"\[SzpontEdit\] Save rejected: file changed on disk\n", start, timeout=10)
+    check_replacement()
+    guest.choose_document(copy.path, "ctrl", "shift", "s", wait_after_submit=False)
+    wait_for_document(guest, copy)
+    check_document_metadata(guest, copy)
+    check_replacement()
+    return replace(state, controls=(*state.controls, target, copy), links=(*state.links, link))
 
 
 def check_editor_conflict(guest, state: DesktopState, control_token: str) -> DesktopState:
@@ -853,6 +910,7 @@ def prepare_desktop_session(guest, state: DesktopState, *, editor: bool) -> Desk
     state = check_editor_conflict(guest, state, token)
     pending_removals = state.absent  # Never clean up an accidentally recreated document.
     state = check_deleted_document(guest, state)
+    state = check_symlink_document(guest, state)
     guest.key("alt", "f4")
     guest.command("/bin/sync")
     for entry in pending_removals:
@@ -864,6 +922,8 @@ def verify_reboot_session(guest, state: DesktopState, *, editor: bool) -> Deskto
     """Verify state after a cold reboot and return the final expected state."""
     for entry in state.absent:
         check_absent(guest, entry)
+    for link in state.links:
+        check_desktop_link(guest, link)
     for document in state.files:
         check_document_metadata(guest, document)
         check_desktop_marker(guest, document)

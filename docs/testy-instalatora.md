@@ -276,6 +276,17 @@ do `rescued.txt` przez Ctrl+Shift+S oraz po restarcie. Inny błąd odczytu
 nie potwierdza usunięcia. Po restarcie i offline test wymaga braku oryginału
 oraz dokładnej treści kopii, UID i GID 1000 i trybu 0600.
 
+W kolejnym scenariuszu SzpontEdit otwiera `linked.txt` (`local-<UUID>`)
+i dopisuje `pending-<UUID>` w buforze. Powłoka zastępuje plik dowiązaniem
+symbolicznym do `/home/szpont/target.txt` z niezależnym wierszem `control-<UUID>`.
+Ctrl+S musi zgłosić `Save rejected: file changed on disk`. Przed zapisem,
+po odmowie, po odzyskaniu obu wierszy przez „Save as” do `salvaged.txt`
+i po restarcie test sprawdza samo dowiązanie (`readlink`) i osobno plik
+docelowy. Po wyłączeniu ograniczony odczyt `debugfs stat` sprawdza typ
+`symlink`, długość i dokładny cel krótkiego dowiązania (`Fast link dest`).
+Cel i odzyskana kopia muszą pozostać zwykłymi plikami o oczekiwanej treści,
+UID i GID 1000 oraz trybie 0600.
+
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
 Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec

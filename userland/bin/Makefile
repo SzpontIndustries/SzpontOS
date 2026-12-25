@@ -50,10 +50,12 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/httpget \
     $(ROOTFS_DIR)/usr/bin/id \
     $(ROOTFS_DIR)/usr/bin/killall \
+    $(ROOTFS_DIR)/usr/bin/ln \
     $(ROOTFS_DIR)/usr/bin/lspci \
     $(ROOTFS_DIR)/usr/bin/lsusb \
     $(ROOTFS_DIR)/usr/bin/makaljer \
     $(ROOTFS_DIR)/usr/bin/nc \
+    $(ROOTFS_DIR)/usr/bin/readlink \
     $(ROOTFS_DIR)/usr/bin/rename \
     $(ROOTFS_DIR)/usr/bin/startx \
     $(ROOTFS_DIR)/usr/bin/sudo \

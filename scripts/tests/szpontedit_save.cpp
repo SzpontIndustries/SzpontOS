@@ -124,9 +124,39 @@ static void recover_deleted() {
     assert(Destination("deleted").state == FileResult::Missing);
 }
 
+static void recover_symlink() {
+    put("linked", "local\n");
+    put("target", "control\n");
+    Destination opened("linked");
+    Document doc{opened.path, opened.before, opened.expected};
+    const std::string edits = "local\npending\n";
+    std::string error;
+    assert(unlink("linked") == 0 && symlink("target", "linked") == 0);
+    auto intact = [] {
+        char dest[32];
+        assert(readlink("linked", dest, sizeof(dest)) == 6);
+        assert(std::string(dest, 6) == "target");
+        assert(Destination("target").before == "control\n");
+    };
+    Destination replaced("linked");
+    assert(replaced.state == FileResult::Unavailable && replaced.before.empty());
+    for (const auto &snapshot : {replaced, opened}) {
+        error.clear();
+        assert(doc.save(snapshot, edits, error) == StoreResult::Rejected);
+        assert(error.find("Save as") != std::string::npos);
+        assert(doc.dirty(edits) && doc.saved == opened.before && doc.path == opened.path);
+        intact();
+    }
+    error.clear();
+    assert(doc.save(Destination("salvaged"), edits, error) == StoreResult::Saved);
+    check(doc, "salvaged", edits, false);
+    intact();
+}
+
 int main() {
     exercise(false);
     exercise(true);
     recover_deleted();
+    recover_symlink();
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
 }
