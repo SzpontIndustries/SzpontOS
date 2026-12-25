@@ -1414,10 +1414,15 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
             outcome = "clean Ext2, disk boot"
         guest.poweroff()
 
-    # Rescue does not mount root. Check exact bytes offline in both cases.
+    # Only rescue leaves the entire partition unchanged.
     check_synced_files("after")
     if dirty:
         require(fingerprint(snapshot) == before, f"after reboot: {scenario}: rescue modified dirty Ext2 root")
+    else:
+        try:
+            check_ext2(snapshot)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"after reboot: {scenario}: Ext2 check failed: {exc}") from exc
     print(f"PASS installer {scenario}: {outcome}, synced file and rename preserved", flush=True)
 
 
