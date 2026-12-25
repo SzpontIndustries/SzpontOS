@@ -46,6 +46,13 @@ deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
   Obie próby zachowują inode bez dodatkowego `rename` ani plików `.szpontedit-*`.
   Dopiero sukces usuwa ostrzeżenie. Po dalszej edycji można zapisać nową wersję.
 
+Test wymusza też `EROFS` i `ENOSPC` przy tworzeniu pliku tymczasowego oraz
+`ENOSPC` i `EIO` po zapisaniu pierwszych trzech bajtów. Sprawdza, czy przy braku
+miejsca edytor proponuje zwolnienie miejsca lub „Save as” w innej lokalizacji.
+Błąd `close` jest zgłaszany tylko wtedy, gdy wcześniej nie zawiodły `write` ani
+`fsync`. Po każdej odmowie test sprawdza oryginał, niezapisany bufor, usunięcie
+pliku tymczasowego i skuteczne ponowienie zapisu.
+
 Przy zapisie przez Ctrl+S i zastępowaniu istniejącego celu przez „Save as” test
 w osobnych próbach wymusza jednorazowy błąd `EPERM` lub `EIO` z `fchmod` pliku
 tymczasowego. Wtedy edytor odrzuca zapis przed `fsync`. Test symuluje też sukces

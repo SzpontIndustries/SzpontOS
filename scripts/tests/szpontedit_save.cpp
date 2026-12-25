@@ -18,6 +18,46 @@ static bool fail_directory, fail_file;
 static int fchmod_error;
 static mode_t fchmod_mode_xor;
 static std::function<void()> after_file_sync;
+static int temporary_fd = -1;
+static int create_error, write_error, close_error;
+
+extern "C" int __real_mkstemp(char *name);
+extern "C" int __wrap_mkstemp(char *name) {
+    assert(temporary_fd == -1);
+    if (create_error) {
+        errno = std::exchange(create_error, 0);
+        return -1;
+    }
+    temporary_fd = __real_mkstemp(name);
+    return temporary_fd;
+}
+
+extern "C" ssize_t __real_write(int fd, const void *data, size_t count);
+extern "C" ssize_t __wrap_write(int fd, const void *data, size_t count) {
+    if (fd != temporary_fd || !write_error) return __real_write(fd, data, count);
+    // Commit a real prefix before failing the next write.
+    if (lseek(fd, 0, SEEK_CUR) == 0) {
+        assert(count > 3);
+        return __real_write(fd, data, 3);
+    }
+    assert(lseek(fd, 0, SEEK_CUR) == 3);
+    errno = std::exchange(write_error, 0);
+    return -1;
+}
+
+extern "C" int __real_close(int fd);
+extern "C" int __wrap_close(int fd) {
+    int result = __real_close(fd);
+    if (fd == temporary_fd) {
+        temporary_fd = -1;
+        if (close_error) {
+            assert(result == 0);
+            errno = std::exchange(close_error, 0);
+            return -1;
+        }
+    }
+    return result;
+}
 
 extern "C" int __real_fchmod(int fd, mode_t mode);
 extern "C" int __wrap_fchmod(int fd, mode_t mode) {
@@ -101,6 +141,7 @@ static void exercise(bool save_as) {
 
     fail_file = true;
     save(path, "first", StoreResult::Rejected);
+    assert(error.find("File sync failed: I/O error") != std::string::npos);
     check(doc, "original", "old", false);
     assert(doc.dirty("first"));
     if (save_as) assert(Destination(path).state == FileResult::Missing);
@@ -109,7 +150,7 @@ static void exercise(bool save_as) {
     save(path, "first", StoreResult::SyncPending);
     check(doc, path, "first", true);
     assert(!same_file(opened.expected, doc.identity));
-    assert(error.find("sync failed") != std::string::npos);
+    assert(error.find("File replaced; folder sync failed") != std::string::npos);
     auto first = doc.identity;
     int dirs_before = directories, files_before = files;
     const int renamed = renames;
@@ -402,6 +443,43 @@ static void ownership_conflicts(Change change) {
     assert(unlink("rescued") == 0);
 }
 
+static void recover_io_errors() {
+    put("io-source", "original");
+    Destination opened("io-source");
+    Document doc{opened.path, opened.before, opened.expected};
+    std::string error;
+    auto retry = [&](const char *reason, bool reaches_sync) {
+        Destination before(doc.path);
+        const std::string edits = before.before + " pending";
+        const int prior = renames, dirs_before = directories, files_before = files;
+        assert(doc.save(before, edits, error) == StoreResult::Rejected);
+        assert(temporary_fd == -1 && !create_error && !write_error && !close_error && !fail_file);
+        assert(error.find(reason) != std::string::npos && error.find("Save as") != std::string::npos);
+        assert(files == files_before + reaches_sync && directories == dirs_before && renames == prior);
+        check(doc, before.path, before.before, false);
+        assert(doc.dirty(edits) && same_file(doc.identity, before.expected));
+        for (const auto &entry : std::filesystem::directory_iterator("."))
+            assert(entry.path().filename().string().find(".szpontedit-") != 0);
+        assert(doc.save(before, edits, error) == StoreResult::Saved && error.empty());
+        check(doc, before.path, edits, false);
+        assert(renames == prior + 1 && directories == dirs_before + 1);
+    };
+    create_error = EROFS;
+    retry("read-only filesystem", false);
+    create_error = ENOSPC;
+    retry("no space left. Free up space", false);
+    write_error = ENOSPC;
+    close_error = EIO;
+    retry("Write failed: no space left. Free up space", false);
+    write_error = EIO;
+    retry("Write failed: I/O error", false);
+    fail_file = true;
+    close_error = ENOSPC;
+    retry("File sync failed: I/O error", true);
+    close_error = EIO;
+    retry("File close failed: I/O error", true);
+}
+
 static void recover_fchmod(bool save_as, mode_t mode, int failure, mode_t mode_xor = 0) {
     put("mode-source", "original\n");
     assert(chmod("mode-source", save_as ? mode ^ 0040 : mode) == 0);
@@ -430,6 +508,9 @@ static void recover_fchmod(bool save_as, mode_t mode, int failure, mode_t mode_x
     if (mode_xor) {
         assert(error.find("Temporary file permissions") != std::string::npos);
         assert(error.find("Save again") != std::string::npos);
+    } else {
+        assert(error.find(failure == EPERM ? "permission denied" : "I/O error") != std::string::npos);
+        assert(error.find("Save as") != std::string::npos);
     }
     const int expected_syncs = files_before + (mode_xor ? 1 : 0);
     assert(files == expected_syncs && directories == dirs_before && renames == prior);
@@ -540,6 +621,7 @@ int main() {
 
     exercise(false);
     exercise(true);
+    recover_io_errors();
     recover_deleted();
     recover_symlink();
     hard_link_conflicts();

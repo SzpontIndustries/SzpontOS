@@ -136,6 +136,28 @@ StoreResult sync_document(const std::string &path, std::string &error) {
     return StoreResult::SyncPending;
 }
 
+bool report_save_error(int cause, const char *operation, std::string &error) {
+    error = operation;
+    switch (cause) {
+    case ENOSPC:
+        error += ": no space left. Free up space or use Save as elsewhere.";
+        break;
+    case EROFS:
+        error += ": read-only filesystem. Use Save as on a writable disk.";
+        break;
+    case EACCES:
+    case EPERM:
+        error += ": permission denied. The original was kept. Use Save as elsewhere.";
+        break;
+    case EIO:
+        error += ": I/O error. The original was kept. Use Save as on another disk.";
+        break;
+    default:
+        error += ". The original was kept. Save again or use Save as.";
+    }
+    return false;
+}
+
 StoreResult store_file(const Destination &target, const std::string &contents, struct stat &saved, std::string &error) {
     const auto &path = target.path;
     const auto &expected = target.expected;
@@ -144,19 +166,24 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
     auto temporary = (slash == std::string::npos ? std::string{} : path.substr(0, slash + 1)) + ".szpontedit-XXXXXX";
     int fd = mkstemp(temporary.data());
     if (fd < 0) {
-        if (errno == EACCES || errno == EPERM) {
+        const int cause = errno;
+        if (cause == EACCES || cause == EPERM) {
             error = "No write permission in this folder. Use Save as in another folder.";
             std::printf("[SzpontEdit] Save rejected: temporary file permission denied\n");
         } else {
-            error = "Could not create a file in this folder.";
+            report_save_error(cause, "File creation failed", error);
         }
         return StoreResult::Rejected;
     }
     bool ok = true;
     for (size_t offset = 0; offset < contents.size();) {
         auto size = write(fd, contents.data() + offset, contents.size() - offset);
-        if (size < 0 && errno == EINTR) continue;
-        if (size <= 0) { ok = false; break; }
+        if (size <= 0) {
+            const int cause = size < 0 ? errno : EIO;
+            if (cause == EINTR) continue;
+            ok = report_save_error(cause, "Write failed", error);
+            break;
+        }
         offset += static_cast<size_t>(size);
     }
     auto destination_unchanged = [&]() {
@@ -166,7 +193,7 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
     if (ok) ok = destination_unchanged();
     struct stat written {};
     auto inspect_temporary = [&]() {
-        if (fstat(fd, &written) != 0) return false;
+        if (fstat(fd, &written) != 0) return report_save_error(errno, "File check failed", error);
         if (!exists || same_ownership(written, expected)) return true;
         error = "Saving would change file ownership. Use Save as to keep your edits.";
         std::printf("[SzpontEdit] Save rejected: temporary file ownership mismatch\n");
@@ -174,20 +201,23 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
     };
     const mode_t permissions = expected.st_mode & 0777;
     // Never grant the destination's group permissions to a different group.
-    if (ok && exists) ok = inspect_temporary() && fchmod(fd, permissions) == 0;
-    if (ok) ok = fsync(fd) == 0 && inspect_temporary();
+    if (ok && exists) {
+        ok = inspect_temporary();
+        if (ok && fchmod(fd, permissions) != 0)
+            ok = report_save_error(errno, "Setting permissions failed", error);
+    }
+    if (ok && fsync(fd) != 0) ok = report_save_error(errno, "File sync failed", error);
+    if (ok) ok = inspect_temporary();
     if (ok && exists && (written.st_mode & 07777) != permissions) {
         error = "Temporary file permissions did not match. The original was kept. Save again to retry.";
         std::printf("[SzpontEdit] Save rejected: temporary file permissions mismatch\n");
         ok = false;
     }
-    if (close(fd) != 0) ok = false;
-    if (!ok && error.empty()) error = "Could not write the document. The original was kept.";
+    // Always close, but keep the first failure if cleanup also fails.
+    if (close(fd) != 0 && ok) ok = report_save_error(errno, "File close failed", error);
     if (ok) ok = destination_unchanged();
-    if (ok && rename(temporary.c_str(), path.c_str()) != 0) {
-        ok = false;
-        error = "The document could not replace the destination file.";
-    }
+    if (ok && rename(temporary.c_str(), path.c_str()) != 0)
+        ok = report_save_error(errno, "File replacement failed", error);
     if (!ok) {
         unlink(temporary.c_str());
         return StoreResult::Rejected;
@@ -203,6 +233,7 @@ Destination::Destination(const std::string &name) : path(name), state(load_file(
 bool Document::dirty(const std::string &text) const { return sync_pending || text != saved; }
 
 StoreResult Document::save(const Destination &target, const std::string &text, std::string &error) {
+    error.clear();
     if (target.path == path) {
         const bool sync_only = sync_pending && text == saved;
         auto conflict = classify(target, saved, &identity, sync_only);
