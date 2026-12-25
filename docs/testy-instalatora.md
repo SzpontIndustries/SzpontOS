@@ -984,14 +984,24 @@ archiwum ratunkowego z ISO, wpisy Limine (normalny z `szpontinstall.require_comm
 i ratunkowy), UUID Ext2 oraz zgodność `fstab` i znacznika z PARTUUID root.
 
 `make check-installer-preflight` (Python 3.11+, profil `partitions`) uruchamia ISO CLI w QEMU.
-Najpierw sprawdza `--verify-source`, `--preflight --disk /dev/sda` oraz
-`--install --disk /dev/sda --confirm-erase /dev/sda` z `--profile desktop`.
+Najpierw sprawdza `--verify-source`, `--preflight --disk /dev/sdb` oraz
+`--install --disk /dev/sdb --confirm-erase /dev/sdb` z `--profile desktop`.
 Każda próba musi zwrócić kod `1`, wskazać pełne ISO i brak `usr/bin/startx`,
 bez rozpoczęcia zapisu GPT, formatowania ani wdrażania plików. Po każdej odmowie
 test sprawdza brak montowań Ext2 i katalogu `/install`, a po serii porównuje
 sumy SHA-256 obrazów `/dev/sda` i `/dev/sdb` z początkowymi.
 
-W tej samej sesji test sprawdza poprawny preflight CLI oraz odmowę `--install`
+Po odmowie dla zbyt małego `/dev/sda` test zapisuje `/etc/hostname` w `/tmp/hostname.saved`
+i w RAM gościa zamienia `szpontos-box` na `szpontos-alt` (13 bajtów ze znakiem nowej
+linii). Manifest pozostaje bez zmian. Te same trzy polecenia dla domyślnego profilu CLI
+muszą zwrócić `1` i `etc/hostname: content verification failed`. Preflight i poprawnie
+potwierdzona instalacja muszą też wskazać `target /dev/sdb was not modified`.
+Po każdej odmowie test wyklucza rozpoczęcie zapisu GPT, ESP i Ext2, porównuje rozmiar
+i SHA-256 obu obrazów ze stanem początkowym oraz sprawdza brak montowań Ext2 i `/install`.
+Przywraca oryginał także po wyjątku. Jeśli przywracanie również zawiedzie, dopisuje
+informację do pierwotnego błędu.
+
+W tej samej sesji test wymaga sukcesu `--verify-source` i preflight CLI oraz odmowy `--install`
 i `--deploy` przy zajętym `/install`. Po usunięciu przeszkody instaluje CLI przez
 kreator i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2.
 Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host`

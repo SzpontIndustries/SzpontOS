@@ -39,6 +39,7 @@ WIZARD_INPUT = ("echo {number} > /tmp/wizard-input; echo {profile} >> /tmp/wizar
                 "echo {disk} >> /tmp/wizard-input; /usr/bin/szpontinstall --interactive < /tmp/wizard-input")
 DEPLOY = INSTALL.replace("--install", "--deploy")
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
+VERIFY_SOURCE = "/usr/bin/szpontinstall --verify-source"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
 VERIFY = "/usr/bin/szpontinstall --verify --disk /dev/sda"
 VERIFY_ESP = "/usr/bin/szpontinstall --verify-esp --disk /dev/sda"
@@ -309,15 +310,28 @@ def gui_install(iso, image, folder, profile, device, mismatch):
     return guid, neighbor
 
 
+@contextmanager
+def saved_live_file(guest, path, saved):
+    restore = f"cat {saved} > {path}"
+    guest.command(f"cat {path} > {saved}")
+    try:
+        yield
+    except BaseException as failure:
+        try:
+            guest.command(restore)
+        except BaseException as error:
+            failure.add_note(f"Failed to restore {path}: {error}")
+        raise
+    else:
+        guest.command(restore)
+
+
 def check_manifest_refusal(guest, disks, profile):
     manifest = "/" + FULL_ISO_MANIFESTS[profile]
     other = "desktop" if profile == "cli" else "cli"
     before = {disk: fingerprint(disk) for disk in disks}
     # Only the live RAM copy is changed; the wizard reuses this guest.
-    saved = f"/tmp/{profile}.saved"
-    restore = f"cat {saved} > {manifest}"
-    guest.command(f"cat {manifest} > {saved}")
-    try:
+    with saved_live_file(guest, manifest, f"/tmp/{profile}.saved"):
         guest.command(f"echo invalid > {manifest}")
         guest.command(f"/usr/bin/szpontinstall --verify-source --profile {other}", timeout=300)
         for operation in (PREFLIGHT, INSTALL):
@@ -329,14 +343,6 @@ def check_manifest_refusal(guest, disks, profile):
             check_iso_cleanup(guest, command)
             for disk, digest in before.items():
                 require(fingerprint(disk) == digest, f"{command}: modified {disk.name}")
-    except BaseException as failure:
-        try:
-            guest.command(restore)
-        except Exception as error:
-            failure.add_note(f"Failed to restore {manifest}: {error}")
-        raise
-    else:
-        guest.command(restore)
 
 
 def desktop_iso_wizard(iso, image, folder, profile):
@@ -2291,6 +2297,34 @@ def check_esp_failure(image, folder):
     require(re.findall(r"^/\d+/\d+/\d+/\d+/([^/]+)/", listing, re.M) == [".", ".."], listing)
 
 
+def check_refusal_effects(guest, command, output, disks):
+    forbidden = STAGES[1:] + ('Installing on', 'Reserving target disk', 'ESP: writing',
+                              'Ext2: copying system', 'Installation ready')
+    require(not any(stage in output for stage in forbidden), f'{command}: started installation work\n{output}')
+    for device, path, size, digest in disks:
+        require(path.stat().st_size == size, f'{command}: {device} size changed')
+        require(fingerprint(path) == digest, f'{command}: {device} SHA-256 changed')
+    check_iso_cleanup(guest, command)
+
+
+def check_source_refusals(guest, target, disks):
+    with saved_live_file(guest, '/etc/hostname', '/tmp/hostname.saved'):
+        original = guest.command('cat /tmp/hostname.saved')
+        require('szpontos-box' in original.splitlines(), original)
+        # Preserve the 12 ASCII bytes plus newline so only the content check fails.
+        guest.command('echo szpontos-alt > /etc/hostname')
+        for operation in (VERIFY_SOURCE, PREFLIGHT, INSTALL):
+            command = operation.replace('/dev/sda', target)
+            output = guest.command(command, status=1, timeout=300)
+            require('szpontinstall: /etc/hostname: content verification failed' in output.splitlines(), output)
+            if operation != VERIFY_SOURCE:
+                require(f'szpontinstall: source verification failed; target {target} was not modified'
+                        in output.splitlines(), output)
+            check_refusal_effects(guest, command, output, disks)
+    output = guest.command(VERIFY_SOURCE, timeout=300)
+    require('Live system files and UEFI boot assets verified.' in output.splitlines(), output)
+
+
 def check_confirmation_refusals(guest, target, disks):
     mismatch = INSTALL.replace('/dev/sda', target, 1)
     wizard = wizard_input(1, number=2, disk='/dev/sda')
@@ -2307,12 +2341,8 @@ def check_confirmation_refusals(guest, target, disks):
                                   'Profile number', 'Profile: cli', f'Preflight for {target}',
                                   'Plan: GPT, 512 MiB FAT32 ESP, 8192 MiB Ext2 root (/).', prompt, refusal))
             require(output.split(prompt, 1)[1].lstrip().splitlines()[0] == refusal, output)
-        forbidden = STAGES + ('Installing on', 'Reserving target disk', 'ESP: writing', 'Ext2: copying system')
-        require(not any(stage in output for stage in forbidden), f'{command}: started installation work\n{output}')
-        for device, path, size, digest in disks:
-            require(path.stat().st_size == size, f'{command}: {device} size changed')
-            require(fingerprint(path) == digest, f'{command}: {device} SHA-256 changed')
-        check_iso_cleanup(guest, command)
+        require(STAGES[0] not in output, f'{command}: started installation work\n{output}')
+        check_refusal_effects(guest, command, output, disks)
 
 
 def preflight(iso, image):
@@ -2327,8 +2357,9 @@ def preflight(iso, image):
     blank(image)
     target_size = image.stat().st_size
     before = fingerprint(image)
+    disks = (('/dev/sda', small, size, untouched), (target, image, target_size, before))
     with Guest(iso, "installer-preflight", [small, image], 512) as guest:
-        for operation in ('/usr/bin/szpontinstall --verify-source', probe, install):
+        for operation in (VERIFY_SOURCE, probe, install):
             command = operation + ' --profile desktop'
             output = guest.command(command, status=1)
             require('desktop profile unavailable; use the full ISO' in output and
@@ -2339,6 +2370,7 @@ def preflight(iso, image):
         require(fingerprint(small) == untouched, 'desktop refusal modified /dev/sda')
         output = guest.command(PREFLIGHT, status=1)
         require('Preflight refused for /dev/sda: insufficient capacity' in output, output)
+        check_source_refusals(guest, target, disks)
         output = guest.command(probe, timeout=300)
         check_stages(output, ("Verifying live system files", f"Preflight: {target}", "Disk geometry:",
                               "GPT plan:", "Ext2 geometry:", "Ext2 blocks:", "Ext2 inodes:",
@@ -2351,8 +2383,7 @@ def preflight(iso, image):
         require(not any(stage in output for stage in STAGES[1:]), output)
         require(fingerprint(image) == before, "successful preflight modified target")
         guest.command(install.split(' --confirm-erase')[0], status=2)
-        check_confirmation_refusals(guest, target, (('/dev/sda', small, size, untouched),
-                                                    (target, image, target_size, before)))
+        check_confirmation_refusals(guest, target, disks)
         guest.command('echo occupied > /install')
         for command in (probe, install, deploy):
             output = guest.command(command, status=1)

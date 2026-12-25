@@ -1344,7 +1344,12 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                  'Type the full path /dev/sdb to confirm, or q to cancel: '
                  'Confirmation did not match; installation cancelled.\n')
 
-    def run_preflight(self, change=None, *, attempt=None, output=None, damage=None, leftover=None):
+    content_error = 'szpontinstall: /etc/hostname: content verification failed'
+    target_error = 'szpontinstall: source verification failed; target /dev/sdb was not modified'
+    restore = 'cat /tmp/hostname.saved > /etc/hostname'
+
+    def run_preflight(self, change=None, *, attempt=None, output=None, damage=None, leftover=None,
+                      restore_error=False):
         wizard = ('echo 2 > /tmp/wizard-input; echo 1 >> /tmp/wizard-input; '
                   'echo /dev/sdb >> /tmp/wizard-input; /usr/bin/szpontinstall --interactive < /tmp/wizard-input')
         probe = '/usr/bin/szpontinstall --preflight --disk /dev/sdb'
@@ -1352,6 +1357,10 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
         wrong_install = '/usr/bin/szpontinstall --install --disk /dev/sdb --confirm-erase /dev/sda'
         wrong_wizard = wizard.replace('/dev/sdb', '/dev/sda')
         attempts = {wrong_install: ('cli', self.mismatch), wrong_wizard: ('wizard', self.cancelled)}
+        verify = '/usr/bin/szpontinstall --verify-source'
+        refused = self.content_error + '\n' + self.target_error
+        changed_source = {verify: ('source', self.content_error), probe: ('probe', refused),
+                          install: ('install', refused)}
         active = None
         refusals = iter(['/install: private mountpoint already exists',
                          f'Preflight refused for /dev/sdb: {installer.EXISTING_NODES}',
@@ -1359,10 +1368,25 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
 
         def command(cmd, status=0, timeout=40):
             nonlocal active
+            self.assertNotIn('manifest', cmd)
+            if cmd == self.restore:
+                active = None
+                for operation in changed_source:
+                    attempts.pop(operation)
+                if restore_error:
+                    raise RuntimeError('restore failed')
+                return ''
             if damage and active == attempt:
                 self.fail(f'continued to {cmd} after {attempt} modified a disk')
+            if cmd == 'cat /tmp/hostname.saved':
+                return 'szpontos-box\n'
+            if cmd == 'echo szpontos-alt > /etc/hostname':
+                attempts.update(changed_source)
+                return ''
             if cmd in attempts:
                 active, expected = attempts[cmd]
+                if cmd in changed_source:
+                    self.assertEqual(status, 1)
                 if active == attempt:
                     if damage:
                         index, action = damage
@@ -1379,6 +1403,9 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                     return '/dev/sdb2 on /install type ext2' if cmd == 'mount' else 'bin install usr'
                 return ''
             active = None
+            if cmd == verify:
+                self.assertEqual(status, 0)
+                return 'Live system files and UEFI boot assets verified.'
             if cmd.endswith(' --profile desktop'):
                 self.assertIn(cmd.split(' --profile')[0], ('/usr/bin/szpontinstall --verify-source', probe, install))
                 return 'desktop profile unavailable; use the full ISO\nusr/bin/startx: missing or invalid desktop executable'
@@ -1421,11 +1448,18 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
         with patch.object(installer, 'Guest') as launch, patch.object(installer, 'blank',
                 side_effect=lambda image, size=512: image.write_bytes(bytes(size))), redirect_stdout(StringIO()):
             guest = launch.return_value.__enter__.return_value
+            self.guest = guest
             guest.command.side_effect = command
             launch.return_value.__exit__.side_effect = shutdown
             installer.preflight(self.iso, self.image)
             launch.assert_called_once()
             guest.command.assert_has_calls([
+                call('cat /etc/hostname > /tmp/hostname.saved'), call('cat /tmp/hostname.saved'),
+                call('echo szpontos-alt > /etc/hostname'),
+                call(verify, status=1, timeout=300), call('mount'), call('ls /'),
+                call(probe, status=1, timeout=300), call('mount'), call('ls /'),
+                call(install, status=1, timeout=300), call('mount'), call('ls /'),
+                call(self.restore), call(verify, timeout=300),
                 call(probe, timeout=300), call(install.split(' --confirm-erase')[0], status=2),
                 call(wrong_install, status=2, timeout=300), call('mount'), call('ls /'),
                 call(wrong_wizard, status=1, timeout=300), call('mount'), call('ls /'),
@@ -1452,8 +1486,33 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                 wrong = marker.replace('/dev/sdb', '/dev/sda') if '/dev/sdb' in marker else ''
                 self.run_preflight(attempt='wizard', output=self.cancelled.replace(marker, wrong))
 
-    def test_confirmation_checks_both_images_before_continuing(self):
-        for attempt in ('cli', 'wizard'):
+    def test_source_refusal_diagnostics_and_restoration(self):
+        for attempt in ('source', 'probe', 'install'):
+            expected = self.content_error
+            if attempt != 'source':
+                expected += '\n' + self.target_error
+            invalid = [expected.replace('hostname', 'hosts'),
+                       expected.replace('content verification failed', 'type or size differs from manifest')]
+            if attempt != 'source':
+                invalid.extend((self.content_error, expected.replace('/dev/sdb', '/dev/sda')))
+            for stage in ('GPT: writing', 'FAT32: formatting', 'Ext2: formatting', 'ESP: installing',
+                          'ESP: writing', 'Ext2: copying system'):
+                invalid.append(expected + '\n' + stage)
+            for output in invalid:
+                with self.subTest(attempt=attempt, output=output):
+                    with self.assertRaises(RuntimeError):
+                        self.run_preflight(attempt=attempt, output=output)
+                    self.guest.command.assert_called_with(self.restore)
+
+    def test_source_restore_failure_preserves_first_error(self):
+        with self.assertRaisesRegex(RuntimeError, '^restore failed$'):
+            self.run_preflight(restore_error=True)
+        with self.assertRaisesRegex(RuntimeError, '^unexpected refusal$') as failure:
+            self.run_preflight(attempt='install', output='unexpected refusal', restore_error=True)
+        self.assertEqual(failure.exception.__notes__, ['Failed to restore /etc/hostname: restore failed'])
+
+    def test_refusals_check_both_images_before_continuing(self):
+        for attempt in ('cli', 'wizard', 'source', 'probe', 'install'):
             for index, device in enumerate(('/dev/sda', '/dev/sdb')):
                 for action, reason in (('write', 'SHA-256'), ('truncate', 'size')):
                     with self.subTest(attempt=attempt, device=device, action=action), \
