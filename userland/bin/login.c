@@ -4,7 +4,8 @@
 
 int main(void) {
     struct termios sane;
-    if (geteuid() || getsid(0) != getpid() || tcsetpgrp(STDIN_FILENO, getpgrp()) ||
+    session_parent_t parent;
+    if (geteuid() || session_parent(&parent) || getsid(0) != getpid() || tcsetpgrp(STDIN_FILENO, getpgrp()) ||
         tcgetattr(STDIN_FILENO, &sane)) return 1;
     sane.c_iflag = ICRNL;
     sane.c_oflag = OPOST | ONLCR;
@@ -23,7 +24,7 @@ int main(void) {
         if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &sane)) return 1;
         struct passwd *pw = ok ? getpwnam(name) : NULL;
         if (pw && pw->pw_uid >= 1000) {
-            if (prepare_login_session(pw, false, false)) {
+            if (prepare_login_session(pw, &parent, false, false)) {
                 perror("login: cannot start session");
                 return 1;
             }

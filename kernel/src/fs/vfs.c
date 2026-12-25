@@ -608,7 +608,8 @@ static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, i
         } else if (strcmp(token, "..") == 0) {
             /* Handled in normalization */
         } else {
-            if (!current->ops || !current->ops->finddir) {
+            /* A readable leaf must not bypass a private ancestor. */
+            if (!current->ops || !current->ops->finddir || vfs_check_permission(current, VFS_EXEC)) {
                 return NULL;
             }
             vfs_node_t *next = current->ops->finddir(current, token);

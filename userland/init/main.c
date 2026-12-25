@@ -329,6 +329,7 @@ typedef struct session {
     time_t started;
     int respawn_count;
     bool is_desktop, running_desktop;
+    session_parent_t runtime;
     time_t retry_at;
     struct termios initial;
     bool have_initial;
@@ -403,6 +404,14 @@ static const char *session_command(const session_t *sp) {
     return policy == POLICY_INSTALLED ? "/bin/login" : sp->command;
 }
 
+static void finish_session(session_t *sp) {
+    if (revoke_session(sp->pid)) perror("[INIT] revoke session");
+    else if (sp->runtime.inode && clean_session_parent(&sp->runtime, true))
+        perror("[INIT] remove runtime");
+    sp->runtime.inode = 0;
+    sp->pid = 0;
+}
+
 static pid_t start_session(session_t *sp) {
     char devpath[128];
     if (sp->device[0] == '/') {
@@ -426,10 +435,23 @@ static pid_t start_session(session_t *sp) {
         }
     }
     sp->retry_at = 0;
+    char runtime_env[96];
+    if (policy == POLICY_INSTALLED || sp->is_desktop) {
+        if (create_session_parent(&sp->runtime)) {
+            perror("[INIT] create session runtime");
+            sp->retry_at = time(NULL) + GETTY_SLEEP;
+            return -1;
+        }
+        snprintf(runtime_env, sizeof(runtime_env), SESSION_PARENT "=%s", sp->runtime.path);
+    }
     pid_t pid = fork();
     if (pid < 0) {
         sp->retry_at = time(NULL) + GETTY_SLEEP;
         perror("[INIT] fork session");
+        if (sp->runtime.inode) {
+            clean_session_parent(&sp->runtime, true);
+            sp->runtime.inode = 0;
+        }
         return -1;
     }
     if (pid == 0) {
@@ -466,9 +488,11 @@ static pid_t start_session(session_t *sp) {
             "COLORTERM=truecolor",
             term_env,
             session_lang, session_layout, session_zone,
-            policy == POLICY_LIVE ? "SZPONT_LIVE=1" : NULL,
-            NULL
+            NULL, NULL, NULL
         };
+        size_t next = sizeof(envp) / sizeof(envp[0]) - 3;
+        if (sp->runtime.inode) envp[next++] = runtime_env;
+        if (policy == POLICY_LIVE) envp[next++] = "SZPONT_LIVE=1";
 
         const char *cmd_to_run = session_command(sp);
         if (policy == POLICY_INSTALLED) {
@@ -870,13 +894,12 @@ static init_state_t state_multi_user(void) {
         }
         session_t *sp = find_session_by_pid(pid);
         if (!sp) continue;
-        revoke_session(pid);
-        sp->pid = 0;
+        finish_session(sp);
         if (!(sp->flags & SE_ON)) continue;
         now = time(NULL);
         if (now - sp->started < GETTY_SPACING) ++sp->respawn_count;
         else sp->respawn_count = 0;
-        if (sp->running_desktop) {
+        if (sp->running_desktop && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
             sp->is_desktop = false;
             printf("[INIT] Graphical session ended. Returning to %s on %s.\n", session_command(sp), sp->device);
         }
@@ -990,6 +1013,9 @@ static init_state_t state_death(void) {
         while (waitpid(-1, &status, WNOHANG) > 0) {}
         usleep(100000);
     }
+
+    for (session_t *s = g_sessions; s; s = s->next)
+        if (s->pid > 0) finish_session(s);
 
     /* Sessions may hold both open documents and a cwd inside /home. */
     printf(COLOR_CYAN "[INIT] Flushing filesystem buffers..." COLOR_RESET "\n");

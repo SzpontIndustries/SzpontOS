@@ -20,7 +20,7 @@
 #include <sys/un.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
-#include "../session_settings.h"
+#include "../login_session.h"
 
 #define COLOR_RESET   "\033[0m"
 #define COLOR_BOLD    "\033[1m"
@@ -33,6 +33,7 @@
 
 static pid_t g_server_pid = -1;
 static pid_t g_client_pid = -1;
+static session_parent_t standalone;
 static char g_sock_path[128] = "/tmp/.X11-unix/X0";
 
 static volatile sig_atomic_t stopping;
@@ -56,6 +57,36 @@ static void stop_child(pid_t pid) {
 static int finish(int status) {
     stop_child(g_client_pid);
     stop_child(g_server_pid);
+    /* PID 1 owns managed terminals. When started from a live shell instead,
+     * recover the login leader from the root-only namespace left by a dead
+     * greeter. Never take a PID from the user-writable directory itself. */
+    if (standalone.inode) {
+        DIR *dir = opendir(standalone.path);
+        if (!dir) return 1;
+        struct dirent *entry;
+        for (;;) {
+            errno = 0;
+            entry = readdir(dir);
+            if (!entry) {
+                int error = errno;
+                closedir(dir);
+                if (error) return 1;
+                break;
+            }
+            if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+            char *end;
+            long leader = strtol(entry->d_name, &end, 10);
+            struct stat st;
+            char path[96];
+            snprintf(path, sizeof(path), "%s/%ld", standalone.path, leader);
+            if (*end || leader <= 1 || leader > 0x7fffffff || lstat(path, &st) ||
+                !S_ISDIR(st.st_mode) || st.st_ino != entry->d_ino || revoke_session((pid_t)leader)) {
+                closedir(dir);
+                return 1;
+            }
+        }
+        if (clean_session_parent(&standalone, true)) status = 1;
+    }
     unlink(g_sock_path);
     printf("\033[2J\033[H\033[?25h[startx] Returning to TTY.\n");
     return status;
@@ -285,7 +316,13 @@ int main(int argc, char *argv[]) {
     setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 0);
     setenv("XDG_SESSION_TYPE", "x11", 0);
     setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 0);
-    setenv("XDG_RUNTIME_DIR", "/tmp", 0);
+    if (argc == 1 && !geteuid()) {
+        unsetenv("XDG_RUNTIME_DIR");
+        if (!getenv(SESSION_PARENT)) {
+            if (create_session_parent(&standalone) || setenv(SESSION_PARENT, standalone.path, 1))
+                return finish(1);
+        }
+    }
     setenv("USER", "root", 0);
     setenv("HOME", "/root", 0);
     setenv("SHELL", "/bin/sh", 0);
@@ -325,6 +362,7 @@ int main(int argc, char *argv[]) {
         }
         if (done == g_client_pid) {
             g_client_pid = -1;
+            if (argc == 1) return finish(WIFEXITED(status) && WEXITSTATUS(status) == SESSION_TEXT_CONSOLE ? 0 : 1);
             return finish(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
         }
     }

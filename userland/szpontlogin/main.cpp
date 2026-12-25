@@ -224,8 +224,13 @@ public:
         });
         restart_->on_click.connect([this]() { confirm_power(false); });
         power_off_->on_click.connect([this]() { confirm_power(true); });
-        console_->on_click.connect([]() { Application::instance()->quit(); });
-        leave_->on_click.connect([]() { Application::instance()->quit(); });
+        auto console = [this]() {
+            if (session_ > 0) return;
+            console_requested_ = true;
+            Application::instance()->quit();
+        };
+        console_->on_click.connect(console);
+        leave_->on_click.connect(console);
         dialog_->on_dismissed.connect([this]() { power_->set_focus(); });
         load_accounts();
     }
@@ -309,6 +314,8 @@ public:
         if (users_.empty()) console_->set_focus();
         else password_->set_focus();
     }
+
+    bool console_requested() const { return console_requested_; }
 
     void install() {
         if (!installer_->is_visible() || session_ > 0 || dialog_->is_visible() || restart_->is_visible()) return;
@@ -439,7 +446,7 @@ private:
 
         // Fork before rendering again: getpwnam owns a single static record.
         int reply[2];
-        if (pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) {
+        if (session_parent(&runtime_) || pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) {
             set_status("The session could not be started.", true);
             return;
         }
@@ -467,7 +474,7 @@ private:
         };
         auto *display = X11Backend::instance().display();
         close(ConnectionNumber(display));
-        if (prepare_login_session(account, true, installer_->is_visible())) fail();
+        if (prepare_login_session(account, &runtime_, true, installer_->is_visible())) fail();
 
         std::vector<std::string> arguments;
         const auto &command = config_.session_command;
@@ -508,7 +515,10 @@ private:
         auto result = waitpid(session_, &status, WNOHANG);
         if (result == 0 || (result < 0 && errno == EINTR)) return;
         if (installing_) kill(-session_, SIGTERM);
-        else revoke_session(session_);
+        else if (revoke_session(session_) || clean_session_parent(&runtime_, false)) {
+            perror("[szpontlogin] Session cleanup failed");
+            _exit(1); // Let PID 1 revoke the entire terminal and restart X.
+        }
         session_ = -1;
         if (reply_ >= 0) close(reply_);
         reply_ = -1;
@@ -548,6 +558,7 @@ private:
     std::shared_ptr<Button> power_{std::make_shared<Button>("Power")};
     std::shared_ptr<Button> installer_{std::make_shared<Button>("Install SzpontOS (F8)")};
     bool installing_{false};
+    bool console_requested_{false};
     std::shared_ptr<ListBox> accounts_{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
     std::shared_ptr<Button> sign_in_{std::make_shared<Button>("Sign in")};
@@ -562,6 +573,7 @@ private:
     std::unique_ptr<BitmapSurface> wallpaper_;
     std::string wallpaper_path_, time_, date_, status_;
     pid_t session_{-1};
+    session_parent_t runtime_{};
     int reply_{-1};
     bool launch_failed_{false};
     bool caps_{false};
@@ -619,5 +631,5 @@ int main(int argc, char **argv) {
     fflush(stdout);
     int status = app.exec();
     backend.set_raw_event_filter({});
-    return status;
+    return view->console_requested() ? SESSION_TEXT_CONSOLE : (status ? status : 1);
 }
