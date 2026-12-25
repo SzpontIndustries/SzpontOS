@@ -2,6 +2,15 @@
 
 ## Odzyskiwanie przerwanego zapisu UTF-8
 
+`make check-installer-m3-host` uruchamia także rzeczywistą ścieżkę C w `homecheck`
+w prywatnym katalogu tymczasowym. Proces ma logiczną tożsamość `1000:1000`, a
+wrapper hostowy wymusza `EPERM` dla każdego `fchown`; regresja musi przejść bez
+wywołania tej funkcji. Własność dokumentu pochodzi z `open(..., O_CREAT)` przez
+użytkownika, tryb `0640` jest ustawiany przez `fchmod`, a `commit_file` wykonuje
+`write`, `fsync` i `close`. Celowo przerwany zapis korzysta z tego samego etapu
+deskryptora dla dokumentu, lecz osobno zamyka niepełny `.new` i nie wykonuje
+`rename`.
+
 Hostowy przebieg CLI uruchamia `homecheck utf8-crash` przy pierwszym rozruchu.
 Polecenie zapisuje kontrolowany plik `.new` z nazwą `niepoprawny-zażółć.new`,
 pozostawia go po przerwaniu i nie podmienia celu `recovery-zażółć.txt`. Taki

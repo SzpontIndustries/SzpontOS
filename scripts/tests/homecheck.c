@@ -15,7 +15,9 @@
 #endif
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "homecheck line %d: %s (errno=%d)\n", __LINE__, #expr, errno); return 1; } } while (0)
+#ifndef HOME
 #define HOME "/home/szpont"
+#endif
 #define PERSIST HOME "/persist.txt"
 #define CONFIG HOME "/.config/szpontos"
 #define DOC HOME "/Documents/desktop-check.txt"
@@ -33,11 +35,16 @@ static const char updated[] = "persistent-home-updated\n";
 static const char appearance[] = "theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n";
 static const char appearance_updated[] = "theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n";
 
-static int commit_file(int fd, const char *temp, const char *dir, const char *file,
-                       const char *data, mode_t mode) {
+static int commit_file(int fd, const char *data, mode_t mode) {
     CHECK(fd >= 0 && fchmod(fd, mode) == 0);
     CHECK(write(fd, data, strlen(data)) == (ssize_t)strlen(data));
     CHECK(fsync(fd) == 0 && close(fd) == 0);
+    return 0;
+}
+
+static int publish_file(int fd, const char *temp, const char *dir, const char *file,
+                        const char *data, mode_t mode) {
+    CHECK(!commit_file(fd, data, mode));
     CHECK(rename(temp, file) == 0);
     fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(fd >= 0 && fsync(fd) == 0 && close(fd) == 0);
@@ -47,7 +54,7 @@ static int commit_file(int fd, const char *temp, const char *dir, const char *fi
 static int save(const char *dir, const char *file, const char *data, mode_t mode) {
     char temp[128];
     snprintf(temp, sizeof(temp), "%s/.szpont-XXXXXX", dir);
-    return commit_file(mkstemp(temp), temp, dir, file, data, mode);
+    return publish_file(mkstemp(temp), temp, dir, file, data, mode);
 }
 
 static int verify_file(int fd, const char *data, mode_t mode, int links, int close_fd,
@@ -101,7 +108,7 @@ static int check_cli_document(const char *action) {
     const char *data = initial ? draft : document;
     if (!readonly) {
         int fd = open(CLI_TEMP, O_CREAT | O_EXCL | O_WRONLY, 0600);
-        CHECK(!commit_file(fd, CLI_TEMP, HOME "/Documents", CLI_DOC, data, 0600));
+        CHECK(!publish_file(fd, CLI_TEMP, HOME "/Documents", CLI_DOC, data, 0600));
         if (original >= 0) CHECK(!verify_file(original, draft, 0600, 0, 1, label));
         CHECK(lstat(CLI_TEMP, &st) == -1 && errno == ENOENT);
     }
@@ -121,8 +128,7 @@ int main(int argc, char **argv) {
         CHECK(!mkdir("Documents", 0755) || errno == EEXIST);
         CHECK(lstat(UTF8_DOC, &st) == -1 && errno == ENOENT);
         int fd = open(UTF8_DOC, O_CREAT | O_EXCL | O_WRONLY, 0640);
-        CHECK(fd >= 0 && write(fd, draft, strlen(draft)) == (ssize_t)strlen(draft));
-        CHECK(!fchown(fd, 1000, 1000) && !fsync(fd) && !close(fd));
+        CHECK(!commit_file(fd, draft, 0640));
         fd = open(UTF8_TEMP, O_CREAT | O_EXCL | O_WRONLY, 0600);
         CHECK(fd >= 0 && write(fd, "Zażółć", strlen("Zażółć")) == (ssize_t)strlen("Zażółć"));
         CHECK(!close(fd)); /* Deliberately leave .new and preserve destination. */
@@ -154,7 +160,7 @@ int main(int argc, char **argv) {
         }
         const char *data = initial ? draft : document;
         int fd = open(LOSS_TEMP, O_CREAT | O_EXCL | O_WRONLY, 0600);
-        CHECK(!commit_file(fd, LOSS_TEMP, HOME "/Documents", LOSS_DOC, data, 0640));
+        CHECK(!publish_file(fd, LOSS_TEMP, HOME "/Documents", LOSS_DOC, data, 0640));
         CHECK(lstat(LOSS_TEMP, &st) == -1 && errno == ENOENT);
         CHECK(!verify(open(LOSS_DOC, O_RDONLY), data, 0640, 1, 1));
         puts("HOMECHECK_PASS uid=1000 gid=1000");

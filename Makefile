@@ -138,8 +138,15 @@ check-rename-fsync-host:
 		cc "$$tmp/rename.o" "$$tmp/test.o" -Wl,--wrap=fsync,--wrap=rename -o "$$tmp/test"; \
 		"$$tmp/test"
 
-.PHONY: check-partitions-host check-installer-m3-host
-check-installer-m3-host: check-rename-fsync-host
+.PHONY: check-homecheck-host check-partitions-host check-installer-m3-host
+check-homecheck-host:
+	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+		cc -std=c17 -Wall -Wextra -D_GNU_SOURCE -Dmain=homecheck_main -DHOME='"."' -c scripts/tests/homecheck.c -o "$$tmp/homecheck.o"; \
+		cc -std=c17 -Wall -Wextra -D_GNU_SOURCE -c scripts/tests/homecheck_host.c -o "$$tmp/test.o"; \
+		cc "$$tmp/homecheck.o" "$$tmp/test.o" -Wl,--wrap=setuid,--wrap=setgid,--wrap=getuid,--wrap=geteuid,--wrap=getgid,--wrap=getegid,--wrap=fchown,--wrap=fstat,--wrap=statfs -o "$$tmp/test"; \
+		( cd "$$tmp" && ./test utf8-crash )
+
+check-installer-m3-host: check-rename-fsync-host check-homecheck-host
 	@python3 scripts/test_installer_m3.py
 
 check-partitions-host:
