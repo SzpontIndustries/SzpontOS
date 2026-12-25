@@ -58,7 +58,7 @@ class ToolTests(unittest.TestCase):
 
     def test_persistent_installer(self):
         directory = self.bin.parent / "vm,1"
-        iso = self.bin.parent / "cli.iso"
+        iso = self.bin.parent / "cli,1.iso"
         iso.touch()
         (self.descriptors / "q35.json").write_text(json.dumps(self.descriptor))
 
@@ -75,6 +75,11 @@ class ToolTests(unittest.TestCase):
         self.assertEqual(live[live.index('-display') + 1], 'none')
         gui_live = launch('--desktop', '--iso', str(iso))
         gui_disk = launch('--desktop')
+        for command in (live, gui_live):
+            self.assertTrue(any('cli,,1.iso' in arg for arg in command))
+            self.assertTrue(any('vm,,1/installer.serial.log' in arg for arg in command))
+        for name in ('installer.serial.log', 'installed.serial.log'):
+            (directory / name).write_bytes(b'previous boot')
         for command in (gui_live, gui_disk):
             self.assertEqual(command[command.index('-display') + 1], 'default')
             self.assertEqual(command[command.index('-vga') + 1], 'virtio')
@@ -94,6 +99,7 @@ class ToolTests(unittest.TestCase):
         launch("--iso", str(iso))
         iso.unlink()
         installed = launch()
+        self.assertTrue(any('vm,,1/installed.serial.log' in arg for arg in installed))
         self.assertFalse(any("ide-cd" in arg or str(iso) in arg for arg in installed))
         self.assertTrue(any("vm,,1/system.raw" in arg and arg in live for arg in installed))
         with disk.open("rb") as image:
@@ -101,6 +107,74 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(image.read(), b"data")
         self.assertEqual(variables.read_bytes(), b"modified")
         self.assertEqual(self.variables.read_bytes(), b"firmware")
+
+    def assert_refused(self, directory, problem, iso=None):
+        args = ['launcher', str(directory)]
+        if iso:
+            args.extend(['--iso', str(iso)])
+        with patch('sys.argv', args), patch('os.execv') as execute, redirect_stdout(io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                run_installer_qemu.main()
+        execute.assert_not_called()
+        self.assertIn(str(problem), str(error.exception))
+
+    def test_unsafe_outputs_before_creation(self):
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        iso = self.bin.parent / 'live.iso'
+        iso.write_bytes(b'live')
+        for name in ('system.raw', 'OVMF_VARS.fd', 'installer.serial.log', 'installed.serial.log'):
+            for kind in ('symlink', 'dangling', 'hardlink', 'fifo', 'directory', 'input'):
+                with self.subTest(name=name, kind=kind):
+                    directory = self.bin.parent / f'{name}-{kind}'
+                    directory.mkdir()
+                    path = directory / name
+                    if kind == 'symlink':
+                        path.symlink_to(self.code)
+                    elif kind == 'dangling':
+                        path.symlink_to('missing')
+                    elif kind == 'hardlink':
+                        os.link(self.bin / 'git', path)
+                    elif kind == 'fifo':
+                        os.mkfifo(path)
+                    elif kind == 'directory':
+                        path.mkdir()
+                    else:
+                        path.write_bytes(b'firmware')
+                    self.assert_refused(directory, path, path if kind == 'input' else iso)
+                    self.assertEqual(list(directory.iterdir()), [path])
+                    if kind == 'input':
+                        self.assertEqual(path.read_bytes(), b'firmware')
+        self.assertEqual(self.code.read_bytes(), b'firmware')
+        self.assertEqual(self.variables.read_bytes(), b'firmware')
+        self.assertEqual(iso.read_bytes(), b'live')
+
+    def test_serial_log_collisions(self):
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        directory = self.bin.parent / 'vm'
+        directory.mkdir()
+        disk = directory / 'system.raw'
+        variables = directory / 'OVMF_VARS.fd'
+        live = directory / 'installer.serial.log'
+        boot = directory / 'installed.serial.log'
+        iso = self.bin.parent / 'live.iso'
+        for path in (disk, variables, iso):
+            path.write_bytes(b'original')
+        for log, other in ((live, boot), (boot, live)):
+            other.write_bytes(b'previous')
+            for target in (disk, variables, self.code, self.variables, iso, other):
+                with self.subTest(log=log.name, target=target.name):
+                    before = target.read_bytes()
+                    os.link(target, log)
+                    self.assert_refused(directory, log, iso)
+                    self.assert_refused(directory, log)
+                    self.assertEqual(target.read_bytes(), before)
+                    log.unlink()
+            other.unlink()
+        disk.unlink()
+        variables.write_bytes(b'short')
+        self.assert_refused(directory, variables, iso)
+        self.assertFalse(disk.exists())
+        self.assertEqual(variables.read_bytes(), b'short')
 
     def test_descriptor_selection(self):
         (self.descriptors / "00.json").write_text("{")

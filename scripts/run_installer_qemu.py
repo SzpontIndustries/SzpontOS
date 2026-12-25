@@ -4,34 +4,74 @@ import argparse
 import os
 from pathlib import Path
 import shutil
+import stat
 
 from uefi_tools import (DependencyError, firmware, pflash_args, qemu_path,
                         system_device_args, system_drive_args)
 
 
-def prepare(directory, template, live):
+def validate_paths(outputs, code, template, iso):
+    # Follow read-only input aliases, but never follow a writable symlink.
+    seen = {}
+    for path in (code, template, iso):
+        if path is None:
+            continue
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f'Expected regular input file: {path}')
+        seen[info.st_dev, info.st_ino] = path
+
+    existing = {}
+    for path in outputs:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            raise SystemExit(f'Refusing symbolic link: {path}')
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f'Expected regular output file: {path}')
+        identity = info.st_dev, info.st_ino
+        if identity in seen:
+            raise SystemExit(f'File collision: {path} and {seen[identity]}')
+        seen[identity] = path
+        existing[path] = info
+
+    for path, info in existing.items():
+        if info.st_nlink != 1:
+            raise SystemExit(f'Refusing hard-linked file: {path}')
+    return existing
+
+
+def prepare(directory, code, template, iso):
     disk = directory / 'system.raw'
     variables = directory / 'OVMF_VARS.fd'
-    if live:
+    live_log = directory / 'installer.serial.log'
+    boot_log = directory / 'installed.serial.log'
+    outputs = disk, variables, live_log, boot_log
+    if directory.is_symlink():
+        raise SystemExit(f'Refusing symbolic link: {directory}')
+    existing = validate_paths(outputs, code, template, iso)
+    if variables in existing and existing[variables].st_size != template.stat().st_size:
+        raise SystemExit(f'Invalid private OVMF variables: {variables}')
+    if iso:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if not disk.exists():
+        if disk not in existing:
             with disk.open('xb') as image:
                 image.truncate(12 << 30)
-        if not variables.exists():
+        if variables not in existing:
             with template.open('rb') as src, variables.open('xb') as dst:
                 shutil.copyfileobj(src, dst)
+        existing = validate_paths(outputs, code, template, iso)
     for path in (disk, variables):
-        if path.is_symlink() or not path.is_file():
+        if path not in existing:
             raise SystemExit(f'Expected regular file {path}; run make run-installer first')
-    if variables.stat().st_size != template.stat().st_size or variables.samefile(template):
-        raise SystemExit(f'Invalid private OVMF variables: {variables}')
-    return disk, variables
+    return disk, variables, live_log if iso else boot_log
 
 
 def qemu_command(qemu, directory, iso, desktop, display='default'):
     code, template = firmware(qemu)
-    disk, variables = prepare(directory, template, bool(iso))
-    log = directory / ('installer.serial.log' if iso else 'installed.serial.log')
+    disk, variables, log = prepare(directory, code, template, iso)
     machine = (['-M', 'q35,i8042=on', '-m', '2G', '-smp', '4', '-vga', 'virtio', '-display', display]
                if desktop else ['-M', 'q35', '-m', '512M', '-smp', '2', '-display', 'none'])
     command = [qemu, *machine, '-cpu', 'max', '-monitor', 'none', '-nic', 'none', '-no-reboot',

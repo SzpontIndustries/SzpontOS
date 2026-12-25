@@ -192,6 +192,15 @@ Aby użyć innego katalogu, podaj ten sam `INSTALLER_DIR=...` przy obu celach.
 Jeśli autodetekcja firmware zawiedzie, ustaw parę `OVMF_CODE` i `OVMF_VARS`.
 [Fragmenty logów z instalacji i ponownych rozruchów](docs/uefi-cli.serial.log).
 
+**Katalog instalacji CLI i Desktop:** dla każdej maszyny wybierz osobny,
+prywatny katalog bez dowiązania symbolicznego. Nie używaj go równocześnie
+w kilku procesach QEMU. `system.raw`, `OVMF_VARS.fd` i oba logi muszą być
+odrębnymi zwykłymi plikami bez dowiązań symbolicznych ani dodatkowych dowiązań
+twardych. Żaden z nich nie może być obrazem ISO, plikiem `OVMF_CODE` ani
+szablonem `OVMF_VARS`. Launcher sprawdza również nieaktywny log przed
+utworzeniem brakujących obrazów. Prywatny `OVMF_VARS.fd` musi mieć taki sam
+rozmiar jak szablon.
+
 | Polecenie na hoście | Obraz ISO | Dostępne profile instalacji |
 | --- | --- | --- |
 | `make iso-cli` | `build/cli/szpontos.iso` | tylko `cli` |
