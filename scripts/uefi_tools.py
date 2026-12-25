@@ -56,16 +56,18 @@ def input_file_stat(path, kind) -> os.stat_result:
 
 
 def firmware_stats(code, variables):
-    inputs = {}
+    by_role = {}
     errors = []
     for key, path in (("OVMF_CODE", code), ("OVMF_VARS", variables)):
         try:
-            inputs[path] = input_file_stat(path, "firmware")
+            by_role[key] = input_file_stat(path, "firmware")
         except DependencyError as exc:
             errors.append(f"{key}: {exc}")
     if errors:
         raise DependencyError("; ".join(errors))
-    return inputs
+    if os.path.samestat(by_role["OVMF_CODE"], by_role["OVMF_VARS"]):
+        raise DependencyError(f"OVMF_CODE ({code}) and OVMF_VARS ({variables}) refer to the same file")
+    return {code: by_role["OVMF_CODE"], variables: by_role["OVMF_VARS"]}
 
 
 def firmware_pair(code, variables):

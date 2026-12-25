@@ -189,12 +189,18 @@ Katalog `installer-uefi/` przetrwa `make clean`. Launcher live tworzy tylko
 brakujące pliki: rzadki obraz RAW `system.raw` (12 GiB) i prywatny `OVMF_VARS.fd`.
 Logi COM1 dopisuje do `installer.serial.log` lub `installed.serial.log`.
 Aby użyć innego katalogu, podaj ten sam `INSTALLER_DIR=...` przy obu celach.
-Autodetekcja pomija deskryptory z pustym obrazem firmware. Jeśli nie znajdzie
-poprawnej pary, sprawdź zgłoszone ścieżki lub ustaw `OVMF_CODE` i `OVMF_VARS`.
-Obie zmienne muszą wskazywać czytelne, niepuste pliki. Jeśli podana para jest
-wadliwa, launcher CLI i Desktop (live i z dysku) zgłasza błędne wejścia
-bez uruchamiania QEMU, tworzenia obrazów ani zmian w dysku, NVRAM i logach.
-Po poprawieniu pary wystarczy ponowić polecenie.
+
+`OVMF_CODE` (kod firmware) i `OVMF_VARS` (szablon NVRAM) muszą wskazywać dwa
+odrębne, czytelne i niepuste pliki. Identyczna zawartość jest dozwolona, ale
+ta sama ścieżka lub dowiązanie symboliczne albo twarde do tego samego pliku
+nie spełnia tego warunku. Autodetekcja pomija wadliwe deskryptory i szuka
+kolejnej poprawnej pary. Przy ręcznym ustawieniu zmiennych launcher nie
+próbuje zastąpić błędnej pary przez autodetekcję.
+
+W CLI i Desktop, zarówno w trybie live, jak i przy rozruchu bez ISO, launcher
+sprawdza parę przed przygotowaniem trwałej maszyny. W razie błędu nie uruchamia
+QEMU ani nie tworzy i nie modyfikuje dysku, prywatnego NVRAM ani obu logów.
+Po poprawieniu konfiguracji wystarczy ponowić polecenie.
 
 W trybie live CLI i Desktop obraz ISO musi być czytelnym, niepustym zwykłym
 plikiem. Jeśli jest pusty, launcher podaje jego ścieżkę i kończy pracę przed

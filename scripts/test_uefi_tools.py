@@ -260,38 +260,49 @@ class ToolTests(unittest.TestCase):
         self.assertIn(str(problem), str(error.exception))
         return str(error.exception)
 
-    def test_empty_firmware_refusal_and_retry(self):
+    def test_invalid_firmware_refusal_and_retry(self):
         pair = {'OVMF_CODE': self.code, 'OVMF_VARS': self.variables}
-        os.environ.update({key: str(path) for key, path in pair.items()})
+        symlink = self.bin.parent / 'symlink.fd'
+        symlink.symlink_to(self.code)
+        hardlink = self.bin.parent / 'hardlink.fd'
+        os.link(self.code, hardlink)
         iso = self.bin.parent / 'live.iso'
         iso.write_bytes(b'live')
         live = ['--iso', str(iso)]
         modes = (live, ['--desktop', *live], [], ['--desktop'])
 
-        def launch(options, empty=()):
+        def launch(options, problems=()):
             with patch('sys.argv', ['launcher', str(directory), *options]), \
                     patch('os.execv') as execute, redirect_stdout(io.StringIO()):
-                if empty:
+                if problems:
                     with self.assertRaises(uefi_tools.DependencyError) as error:
                         run_installer_qemu.main()
                     execute.assert_not_called()
-                    for key in empty:
-                        self.assertIn(f'{key}: empty firmware file: {pair[key]}', str(error.exception))
+                    for problem in problems:
+                        self.assertIn(problem, str(error.exception))
                 else:
                     run_installer_qemu.main()
                     execute.assert_called_once()
 
-        for empty in (('OVMF_CODE',), ('OVMF_VARS',), tuple(pair)):
-            with self.subTest(empty=empty):
-                directory = self.bin.parent / '-'.join(empty)
+        cases = [('code', ('OVMF_CODE',), self.variables),
+                 ('vars', ('OVMF_VARS',), self.variables),
+                 ('both', tuple(pair), self.variables),
+                 ('same', (), self.code), ('symlink', (), symlink), ('hardlink', (), hardlink)]
+        for name, empty, template in cases:
+            with self.subTest(case=name):
+                directory = self.bin.parent / name
                 directory.mkdir()
+                os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(template))
                 for key in empty:
                     pair[key].write_bytes(b'')
+                problems = [f'{key}: empty firmware file: {pair[key]}' for key in empty]
+                if not empty:
+                    problems = ['OVMF_CODE', 'OVMF_VARS', 'same file', str(self.code), str(template)]
                 with self.assertRaises(uefi_tools.DependencyError):
-                    run_installer_qemu.prepare(directory, self.code, self.variables, iso)
+                    run_installer_qemu.prepare(directory, self.code, template, iso)
                 self.assertEqual(list(directory.iterdir()), [])
                 for options in modes:
-                    launch(options, empty)
+                    launch(options, problems)
                     self.assertEqual(list(directory.iterdir()), [])
 
                 disk = directory / 'system.raw'
@@ -302,8 +313,9 @@ class ToolTests(unittest.TestCase):
                     path.write_bytes(data)
                 os.truncate(disk, run_installer_qemu.DISK_SIZE)
                 before = {path: path.stat() for path in previous}
-                for invalid in (empty, ()):
+                for invalid in (problems, ()):
                     if not invalid:
+                        os.environ['OVMF_VARS'] = str(self.variables)
                         for key in empty:
                             pair[key].write_bytes(b'firmware')
                     for options in modes:
@@ -483,6 +495,20 @@ class ToolTests(unittest.TestCase):
         self.assertIn(f"OVMF_VARS={self.variables}", output)
         self.variables.unlink()
         self.assertIn(str(self.variables), self.check("uefi", 1))
+
+    def test_shared_firmware_descriptor_fallback(self):
+        alias = self.bin.parent / 'alias.fd'
+        os.link(self.code, alias)
+        bad = self.descriptors / '00.json'
+        with patch.dict(self.descriptor['mapping']['nvram-template'], filename=str(alias)):
+            bad.write_text(json.dumps(self.descriptor))
+        self.assertIn(str(bad), self.check('uefi', 1))
+
+        # The second descriptor uses distinct files with identical contents.
+        (self.descriptors / '01.json').write_text(json.dumps(self.descriptor))
+        self.assertIn(f'OVMF_VARS={self.variables}', self.check('uefi'))
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(alias))
+        self.assertIn('same file', self.check('uefi', 1))
 
     def test_empty_firmware_descriptor_fallback(self):
         empty = self.bin.parent / 'empty.fd'
