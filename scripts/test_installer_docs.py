@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 GUIDES = ('docs/instalacja.md', 'docs/testy-instalatora.md')
 GUI_GUIDES = ('README.md', 'docs/instalacja.md')
 CLI_TARGETS = ('check-homecheck-host', 'check-installer-cli-ext2-host',
-               'check-installer-m3-host', 'check-uefi-tools', 'check-installer-m3')
+               'check-installer-m3-host', 'check-uefi-tools', 'check-installer-uefi', 'check-installer-m3')
 GUI_RESULT = re.compile(r'/usr/bin/szpontinstall-gui[ \t]*;[ \t]*echo[ \t]+\$\?')
 PROFILE_MODES = {'--interactive', '--verify-source', '--preflight', '--deploy',
                  '--install', '--verify', '--verify-all'}

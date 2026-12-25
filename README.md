@@ -275,15 +275,25 @@ make check-installer-cli-ext2-host # trzy stany plików na tymczasowym obrazie E
 make check-installer-m3-host       # zestaw hostowy M3, w tym oba testy powyżej
 ```
 
-**Pełna kwalifikacja UEFI** wymaga QEMU i OVMF. Sprawdź narzędzia, a następnie
-uruchom kwalifikację z katalogu głównego repozytorium:
+**Samodzielny test trzech rozruchów CLI** wymaga QEMU i OVMF. Z katalogu głównego repozytorium uruchom:
 
 ```sh
 make check-uefi-tools
+make check-installer-uefi
+```
+
+Gość instaluje system z ISO CLI. Po kontroli obrazu na hoście i inspekcji z ISO
+test wykonuje trzy zimne rozruchy. W `build/cli/` zapisuje logi konsoli (`.log`)
+i parametry QEMU (`.json`) dla każdej sesji. Nie generuje `m3-report.json`.
+
+**Pełna kwalifikacja M3** obejmuje te same kontrole trwałości w etapie `uefi`,
+a także m.in. scenariusze rescue, utraty zasilania i przerwania instalacji:
+
+```sh
 make check-installer-m3
 ```
 
-W etapie `uefi` ten sam zainstalowany dysk startuje trzy razy bez ISO.
+W obu testach ten sam zainstalowany dysk startuje trzy razy bez ISO.
 Tylko w `second` dodatkowy `spare.img` zajmuje `/dev/sda`. Zmiana nazwy
 dysku jest oczekiwana; `root=PARTUUID=…` musi pozostać ten sam.
 
@@ -296,7 +306,7 @@ dysku jest oczekiwana; `root=PARTUUID=…` musi pozostać ten sam.
 W logu szukaj `[BOOT] Starting /bin/init from /dev/sda2 as PID 1`
 (w `second`: `/dev/sdb2`), montowania `/` jako `type ext2 (rw)` i linii
 `HOMECHECK_PASS uid=1000 gid=1000`. Po każdym `poweroff` host dodatkowo
-sprawdza Ext2. Wynik całej kwalifikacji to `PASS M3` lub, przy błędzie etapu,
+sprawdza Ext2. Tylko pełna kwalifikacja CLI wypisuje `PASS M3` lub, przy błędzie etapu,
 `FAIL M3`. Zobacz sekcję `Logs` i raport `build/cli/m3-report.json`.
 
 **Co ma przetrwać restart?** `first` tworzy oba pliki, `second` sprawdza

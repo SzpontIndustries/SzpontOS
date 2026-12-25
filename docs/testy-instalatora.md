@@ -699,7 +699,8 @@ make check-uefi-tools UEFI_TOOLS_PROFILE=image # tylko generator
 make check-uefi-tools UEFI_TOOLS_PROFILE=m3-host # bez QEMU i OVMF
 ```
 
-`make check-partitions-host` sprawdza zależności przed pierwszym testem. Dla e2fsprogs
+`make check-partitions-host` sprawdza zależności przed pierwszym testem. Dla narzędzi
+e2fsprogs, `sgdisk`, `sfdisk`, `mkfs.fat` i `fsck.fat`
 testy najpierw przeszukują `PATH`, a następnie standardowe katalogi systemowe.
 Komunikat `outside PATH` podaje używany katalog i polecenie `export` dla powłoki.
 Jeśli programu nie znaleziono, `not found` wskazuje pakiet do zainstalowania.
@@ -1019,10 +1020,27 @@ Po udanym rozruchu z dysku i zamknięciu drugiej sesji QEMU host na tej samej ś
 
 Dla `s_state=0` oba scenariusze wymagają po rescue identycznego SHA-256 całej logicznej partycji root, włącznie z zerami w lukach kopii sparse. Host oblicza sumę po kontroli struktury, a następnie porównuje ją z sumą świeżej kopii po kontroli plików i katalogu. Zmiana choćby jednego bajtu root podczas rescue powoduje błąd z nazwą scenariusza i fazą `after reboot`. Test hostowy sprawdza pierwszy i ostatni bajt partycji.
 
-`make check-installer-uefi` instaluje system z ISO CLI na tymczasowym obrazie sparse,
-sprawdza go na hoście i trzykrotnie uruchamia bez ISO z tą samą kopią OVMF VARS.
-Obraz przygotowany na hoście z osobną partycją `/home` nadal przechodzi dwa rozruchy. Logi konsoli
-i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
+## Samodzielny test trzech zimnych rozruchów CLI
+
+```sh
+make check-uefi-tools
+make check-installer-uefi
+```
+
+Gość instaluje system z ISO CLI na tymczasowym obrazie sparse. Po kontroli GPT, ESP
+i Ext2 na hoście druga sesja ISO sprawdza zatwierdzoną instalację przez `--inspect`.
+Następnie trzy osobne procesy QEMU uruchamiają ten sam dysk bez ISO z tą samą kopią OVMF VARS.
+Po każdej udanej kontroli host wypisuje `PASS UEFI AHCI without ISO` z nazwą fazy.
+
+W `build/cli/` każda sesja ma log konsoli `.log` i parametry QEMU `.json`:
+`partitions-installer-uefi`, `partitions-installer-inspect-committed`,
+`uefi-1cpu-installer-first`, `uefi-4cpu-installer-second` i `uefi-1cpu-installer-third`.
+Krótki test nie aktualizuje `build/cli/m3-report.json`. Ten raport tworzy pełna
+[kwalifikacja M3](#kwalifikacja-m3), która obejmuje też scenariusze awarii i przerwania instalacji:
+
+```sh
+make check-installer-m3
+```
 
 Przed pierwszym startem instalacji dwupartycyjnej host zapisuje rozmiar obrazu i skróty SHA-256 zakresów przed i za root (obie kopie GPT, ESP i wolne miejsce). Po zamknięciu każdej sesji QEMU porównuje je z tą samą migawką. Sektor tuż przed ESP musi początkowo zawierać same zera. `retry_fsync` zapisuje tam ponownie 512 zer przez QMP, a sektor nadal podlega porównaniu. Przy drugim starcie host dodatkowo sprawdza rozmiar i skrót całego `spare.img` (`/dev/sda`), a system przechodzi na `/dev/sdb`.
 

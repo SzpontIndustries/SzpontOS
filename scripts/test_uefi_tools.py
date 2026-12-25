@@ -118,7 +118,7 @@ class ToolTests(unittest.TestCase):
 
     def test_aggregate_and_path(self):
         os.environ["PATH"] = str(self.bin / "missing")
-        (self.bin / "sfdisk").rename(self.sbin / "sfdisk")
+        (self.bin / "mdir").rename(self.sbin / "mdir")
         output = self.check("all", 1)
         for word in ("mtools", "gdisk", "dosfstools", "e2fsprogs", "binutils", "util-linux",
                      "qemu-system-x86_64", "OVMF", "not found", "outside PATH", str(self.sbin)):
@@ -127,6 +127,21 @@ class ToolTests(unittest.TestCase):
         self.assertIn("outside PATH", self.check("partitions", 1))
         os.environ["PATH"] += os.pathsep + str(self.sbin)
         self.check("partitions")
+
+    def test_disk_tools_outside_path(self):
+        (self.descriptors / 'q35.json').write_text(json.dumps(self.descriptor))
+        names = ('sgdisk', 'sfdisk', 'mkfs.fat', 'fsck.fat')
+        for name in names:
+            (self.bin / name).unlink()
+            tool = self.sbin / name
+            tool.write_text(f'#!{sys.executable}\nprint({name!r})\n')
+            tool.chmod(0o755)
+        output = self.check('all')
+        for name in names:
+            self.assertIn(name, output)
+            result = disk_test.run(name, stdout=subprocess.PIPE, text=True)
+            self.assertEqual(result.stdout.strip(), name)
+        self.assertEqual(os.environ['PATH'], str(self.bin))
 
     def test_ext2_tool_lookup(self):
         for name in ("mke2fs", "debugfs", "e2fsck"):

@@ -31,7 +31,7 @@ def make_disk(path, scheme, sector, filesystem, size_mib=48):
     layout += f"start={10 * MIB // sector}, size={32 * MIB // sector}\n"
     if scheme == "dos":
         layout += f"start={43 * MIB // sector}, size={MIB // sector}\nstart={45 * MIB // sector}, size={MIB // sector}\n"
-    subprocess.run(["sfdisk", "--quiet", "--sector-size", str(sector), path],
+    subprocess.run([executable("sfdisk"), "--quiet", "--sector-size", str(sector), path],
                    input=layout, text=True, check=True, stdout=subprocess.DEVNULL)
     with path.open("r+b") as disk, filesystem.open("rb") as source:
         disk.seek(MIB)
@@ -1371,7 +1371,7 @@ def generated_fat32(parser, image, sector, total):
             out.write(read(MIB, 2 * MIB))
             out.truncate(end - MIB)
 
-    subprocess.run(['fsck.fat', '-n', esp], check=True)
+    subprocess.run([executable('fsck.fat'), '-n', esp], check=True)
     subprocess.run(['mdir', '-i', esp, '::/'], check=True)
     sample = image.with_name('sample.bin')
     sample.write_bytes(bytes(range(256)) * 65)
@@ -1379,7 +1379,7 @@ def generated_fat32(parser, image, sector, total):
     sample.unlink()
     subprocess.run(['mcopy', '-i', esp, '::/TEST.BIN', sample], check=True)
     require(sample.read_bytes() == bytes(range(256)) * 65, 'ESP mtools round trip')
-    subprocess.run(['fsck.fat', '-n', esp], check=True)
+    subprocess.run([executable('fsck.fat'), '-n', esp], check=True)
 
     with image.open('r+b', buffering=0) as disk:
         subprocess.run([parser, 'populate', str(sector), str(total)], stdin=disk, check=True, timeout=15)
@@ -1393,7 +1393,7 @@ def generated_fat32(parser, image, sector, total):
             out.write(read(MIB, 2 * MIB))
             out.truncate(end - MIB)
 
-    subprocess.run(['fsck.fat', '-n', esp], check=True)
+    subprocess.run([executable('fsck.fat'), '-n', esp], check=True)
     files = {'boot/limine/limine.conf': (1, 197), 'boot/initramfs.tar': (2, 8192),
              'EFI/BOOT/BOOTX64.EFI': (3, 4097), 'boot/szpontos-kernel': (4, 65535)}
     listing = subprocess.check_output(['mdir', '-b', '-s', '-i', esp, '::/'], text=True)
@@ -1607,8 +1607,8 @@ def deploy_system(iso, folder):
 
 
 def check_prepared_filesystems(image, entries):
-    subprocess.run(['sfdisk', '--verify', image], check=True, timeout=15)
-    check_filesystem(image, entries[0], '.fat', ['fsck.fat', '-n'])
+    subprocess.run([executable('sfdisk'), '--verify', image], check=True, timeout=15)
+    check_filesystem(image, entries[0], '.fat', [executable('fsck.fat'), '-n'])
     check_filesystem(image, entries[1], '.ext2', [executable('e2fsck'), '-fn'])
 
 

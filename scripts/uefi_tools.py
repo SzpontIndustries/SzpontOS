@@ -28,7 +28,9 @@ PROFILES = {"image": IMAGE, "ext2": EXT2, "m3-host": M3_HOST,
             "partitions-host": PARTITIONS_HOST, "partitions": PARTITIONS,
             "uefi": UEFI, "all": {**UEFI, **PARTITIONS}}
 
-# Only e2fsprogs callers execute fallback paths. Never change the caller's PATH.
+# Only allow fallback for disk utilities invoked through executable().
+DISK_TOOLS = {name: PROFILES['all'][name] for name in
+              (*EXT2, 'dumpe2fs', 'sgdisk', 'sfdisk', 'mkfs.fat', 'fsck.fat')}
 STANDARD_PATH = os.pathsep.join(str(Path(directory).with_name(name))
                                 for directory in os.defpath.split(os.pathsep)
                                 for name in ("sbin", "bin"))
@@ -112,11 +114,11 @@ def lookup(name):
 
 
 def executable(name):
-    if name not in EXT2 and name != "dumpe2fs":
+    if name not in DISK_TOOLS:
         return name
     path, _ = lookup(name)
     if not path:
-        raise DependencyError(f"{name}: not found; install e2fsprogs")
+        raise DependencyError(f"{name}: not found; install {DISK_TOOLS[name]}")
     # Some debugfs commands run with cwd set to the image directory.
     return os.path.abspath(path)
 
@@ -145,13 +147,13 @@ def check_tools(profile):
             errors.append(f"{name}: not found; install {package}")
         elif outside:
             directory = Path(paths[name]).parent
-            if package == "e2fsprogs":
+            if DISK_TOOLS.get(name) == package:
                 fallback.setdefault(directory, []).append(name)
             else:
                 errors.append(f'{name} ({package}): outside PATH; export PATH="$PATH":{shlex.quote(str(directory))}')
 
     for directory, names in fallback.items():
-        print(f'e2fsprogs: using {", ".join(names)} from {directory} outside PATH; '
+        print(f'disk tools: using {", ".join(names)} from {directory} outside PATH; '
               f'export PATH="$PATH":{shlex.quote(str(directory))}', file=sys.stderr)
 
     pair = None
