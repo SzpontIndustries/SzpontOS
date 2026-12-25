@@ -24,12 +24,13 @@ class DiskImageTests(unittest.TestCase):
             def execute(args, *, timeout, check, **kwargs):
                 self.assertTrue(check)
                 self.assertTrue(0 < timeout < float("inf"))
-                if args[0] == tool:
+                if Path(args[0]).name == tool:
                     raise subprocess.TimeoutExpired(args, timeout)
                 return subprocess.CompletedProcess(args, 0, stderr="debugfs 1.47.0 (5-Feb-2023)\n")
 
             for output, replace in [(self.image, True), (self.copy, False)]:
-                with self.subTest(tool=tool, replace=replace), patch.object(generator, "tool", side_effect=lambda n: n), \
+                with self.subTest(tool=tool, replace=replace), \
+                        patch.object(generator, "tool", side_effect=lambda n: str(self.image.parent / n)), \
                         patch.object(subprocess, "run", side_effect=execute):
                     with self.assertRaisesRegex(subprocess.SubprocessError, f"timed out .*{tool}"):
                         generator.make_ext2_image(output, replace=replace)

@@ -5,10 +5,14 @@ import io
 import json
 import os
 from pathlib import Path
+import runpy
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import disk_test
 import make_ext2_disk
 import uefi_tools
 
@@ -24,7 +28,7 @@ class ToolTests(unittest.TestCase):
         for directory in (self.bin, self.sbin, self.descriptors):
             directory.mkdir(parents=True)
         for name in ("readelf sgdisk mcopy mkfs.fat fsck.fat mke2fs e2fsck debugfs dumpe2fs "
-                     "mtype mdir qemu-system-x86_64 git sfdisk cc").split():
+                     "mtype mdir qemu-system-x86_64 git sfdisk cc cp dd").split():
             (self.bin / name).touch(mode=0o755)
         self.code, self.variables = root / "code.fd", root / "vars.fd"
         for path in (self.code, self.variables):
@@ -84,6 +88,42 @@ class ToolTests(unittest.TestCase):
             (self.bin / name).unlink()
             self.assertEqual(make_ext2_disk.tool(name), str(self.sbin / name))
         self.assertEqual(os.environ["PATH"], str(self.bin))
+
+    def test_m3_host_executes_selected_tools(self):
+        os.environ['OVMF_CODE'] = 'invalid'
+        for path in self.bin.iterdir():
+            if path.name not in (*uefi_tools.M3_HOST, 'cc'):
+                path.unlink()
+        for folder in (self.bin, self.sbin):
+            for name in uefi_tools.EXT2:
+                tool = folder / name
+                tool.write_text(f'#!{sys.executable}\nprint({folder.name!r})\n')
+                tool.chmod(0o755)
+        for folder in (self.bin, self.sbin):
+            output = self.check('m3-host')
+            if folder == self.sbin:
+                self.assertIn('outside PATH', output)
+                self.assertIn(f'export PATH="$PATH":{folder}', output)
+            else:
+                self.assertNotIn('outside PATH', output)
+            for name in uefi_tools.EXT2:
+                result = disk_test.run(name, stdout=subprocess.PIPE, text=True)
+                self.assertEqual(result.stdout.strip(), folder.name)
+            data = bytearray()
+            disk_test.stream_debugfs('root.img', 'cat', '/file', 32, data.extend)
+            self.assertEqual(data.decode().strip(), folder.name)
+            for name in uefi_tools.EXT2:
+                (folder / name).unlink()
+        self.assertEqual(os.environ['PATH'], str(self.bin))
+
+    def test_missing_ext2_stops_standalone_suites(self):
+        (self.bin / 'mke2fs').unlink()
+        for suite in ('test_installer_m3.py', 'test_installer_verify.py'):
+            with self.subTest(suite=suite), patch('unittest.main') as start, \
+                    self.assertRaises(SystemExit) as error:
+                runpy.run_path(str(Path(__file__).with_name(suite)), run_name='__main__')
+            start.assert_not_called()
+            self.assertEqual(str(error.exception).splitlines()[1:], ['mke2fs: not found; install e2fsprogs'])
 
     def test_image_only(self):
         os.environ["OVMF_CODE"] = "invalid"

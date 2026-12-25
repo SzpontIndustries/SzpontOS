@@ -524,16 +524,24 @@ Oprócz narzędzi do budowy systemu potrzebne są Python 3.9+ oraz zależności 
 | Profil | Narzędzia hosta |
 |---|---|
 | `image` | `readelf` (binutils), `sgdisk` (gdisk/gptfdisk), `mkfs.fat` i `fsck.fat` (dosfstools), `mcopy` (mtools), `mke2fs` i `e2fsck` (e2fsprogs). Generator nie wymaga QEMU ani OVMF. |
-| `partitions-host` | `sfdisk` (util-linux, pakiet `fdisk` na Debianie/Ubuntu), `mke2fs`, `debugfs` i `e2fsck` (e2fsprogs), `fsck.fat` (dosfstools), `mdir` i `mcopy` (mtools), kompilator C17 z pthreads (`CC`, domyślnie `cc`). |
+| `ext2` | `mke2fs`, `debugfs` i `e2fsck` (e2fsprogs) dla `python3 scripts/test_installer_verify.py`. |
+| `m3-host` | `ext2`, GNU `cp` i `dd` oraz kompilator C (`CC`, domyślnie `cc`) dla `make check-installer-m3-host` lub `python3 scripts/test_installer_m3.py`. |
+| `partitions-host` | `m3-host` oraz `sfdisk` (util-linux, pakiet `fdisk` na Debianie/Ubuntu), `fsck.fat` (dosfstools), `mdir` i `mcopy` (mtools). Kompilator musi obsługiwać C17 i pthreads. |
 | `partitions` | Wszystko z `partitions-host` oraz `dumpe2fs`, Git i `qemu-system-x86_64`. |
-| `uefi` | Wszystko z `image` oraz `mtype` (mtools), `debugfs` i `dumpe2fs` (e2fsprogs), Git, `qemu-system-x86_64` (qemu-system-x86) i OVMF (ovmf/edk2-ovmf). |
+| `uefi` | Wszystko z `image` oraz GNU `cp` i `dd`, `mtype` (mtools), `debugfs` i `dumpe2fs` (e2fsprogs), Git, `qemu-system-x86_64` (qemu-system-x86) i OVMF (ovmf/edk2-ovmf). |
 | `all` | Suma `uefi` i `partitions`, domyślny profil kontroli. |
 
 ```sh
 export PATH="$PATH:/usr/sbin:/sbin"
 make check-uefi-tools                         # wszystkie profile, bez budowy i startu VM
 make check-uefi-tools UEFI_TOOLS_PROFILE=image # tylko generator
+make check-uefi-tools UEFI_TOOLS_PROFILE=m3-host # bez QEMU i OVMF
 ```
+
+`make check-partitions-host` sprawdza zależności przed pierwszym testem. Dla e2fsprogs
+testy najpierw przeszukują `PATH`, a następnie standardowe katalogi systemowe.
+Komunikat `outside PATH` podaje używany katalog i polecenie `export` dla powłoki.
+Jeśli programu nie znaleziono, `not found` wskazuje pakiet do zainstalowania.
 
 Kontrola sprawdza dostępność plików i programów. Wymagana jest wersja `mke2fs -d`
 czytająca archiwa tar przez libarchive, a do testów

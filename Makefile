@@ -130,8 +130,12 @@ check-szpontedit-host:
 		-Wl,--wrap=mkstemp,--wrap=write,--wrap=close,--wrap=fsync,--wrap=fstat,--wrap=fchmod,--wrap=rename -o "$$tmp/test"; \
 		(cd "$$tmp" && ./test)
 
-.PHONY: check-partitions-host
+.PHONY: check-partitions-host check-installer-m3-host
+check-installer-m3-host:
+	@python3 scripts/test_installer_m3.py
+
 check-partitions-host:
+	@python3 scripts/uefi_tools.py --profile partitions-host
 	@python3 scripts/test_disk_timeouts.py
 	@python3 scripts/test_installer_m3.py
 	@python3 scripts/test_installer_verify.py

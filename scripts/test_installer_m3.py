@@ -154,7 +154,7 @@ class SyncUtility(unittest.TestCase):
     def test_raw_flush_result(self):
         root = Path(__file__).resolve().parents[1]
         binary = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'sync'
-        subprocess.run(['cc', '-Wall', '-Wextra', '-Dsyscall=test_syscall', 'userland/bin/sync.c',
+        subprocess.run([*uefi_tools.host_cc(), '-Wall', '-Wextra', '-Dsyscall=test_syscall', 'userland/bin/sync.c',
                         'scripts/tests/sync_syscall.c', '-o', binary], cwd=root, check=True)
         env = dict(os.environ, LC_ALL='C')
         env.pop('SYNC_TEST_EIO', None)
@@ -774,7 +774,7 @@ class PowerLoss(unittest.TestCase):
             second.__exit__.side_effect = leave_unclean
 
         def run(args, **kwargs):
-            if args[0] != 'e2fsck':
+            if Path(args[0]).name != 'e2fsck':
                 return real_run(args, **kwargs)
             first.__exit__.assert_called_once()
             after = factory.call_count == 2
@@ -827,7 +827,7 @@ class PowerLoss(unittest.TestCase):
         expected = int(phase != 'before' or fsck_fault)
         if not dirty and phase != 'before' and (phase is None or fsck_fault):
             expected += 1
-        check = call(('e2fsck', '-fn', snapshot), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT)
+        check = call((uefi_tools.executable('e2fsck'), '-fn', snapshot), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT)
         self.assertEqual(fsck.call_args_list, [check] * expected)
         if fault == 'root':
             self.assertIn(f'{scenario}: rescue modified dirty Ext2 root', str(error.exception))
@@ -1163,7 +1163,7 @@ class OfflineDirectory(unittest.TestCase):
         popen = subprocess.Popen
 
         def launch(args, **kwargs):
-            self.assertEqual(args, ('debugfs', '-R', 'ls -p /home/szpont', 'root.img'))
+            self.assertEqual(args, (uefi_tools.executable('debugfs'), '-R', 'ls -p /home/szpont', 'root.img'))
             self.child = popen([sys.executable, '-c', 'import os, time\n' + code], **kwargs)
             return self.child
 
@@ -1779,7 +1779,7 @@ class InstalledDesktop(unittest.TestCase):
         path = '/home/szpont/desktop-check.txt'
         expected = [call.parts(self.image), call.extract(self.image, ANY, root), call.ext2(root)]
         if not dirty:
-            expected.append(call.fsck(('e2fsck', '-fn', root), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT))
+            expected.append(call.fsck((uefi_tools.executable('e2fsck'), '-fn', root), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT))
             if not fsck_failed:
                 expected.append(call.stat(root, path))
                 if self.data.called:
@@ -2291,7 +2291,7 @@ class InstalledDesktop(unittest.TestCase):
                 return self.control_contents(root, path, size)
 
             def launch(args, **kwargs):
-                self.assertEqual(args, ('debugfs', '-R', f'cat {path}', root))
+                self.assertEqual(args, (uefi_tools.executable('debugfs'), '-R', f'cat {path}', root))
                 self.child = self.popen([sys.executable, '-c', code], **kwargs)
                 return self.child
 
@@ -4046,4 +4046,5 @@ class M3Reporting(unittest.TestCase):
 
 
 if __name__ == '__main__':
+    uefi_tools.require_tools('m3-host')
     unittest.main()

@@ -3,14 +3,14 @@ from io import BytesIO
 from pathlib import Path
 import shutil
 import struct
-import subprocess
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 import zlib
 
-from disk_test import check_ext2, inode
+from disk_test import check_ext2, inode, run
+from uefi_tools import require_tools
 from installer_manifest import ManifestRecord, check_full_iso_manifests, read_manifest
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
@@ -512,10 +512,10 @@ class VerificationTest(unittest.TestCase):
             for entry in etc.iterdir():
                 entry.chmod(0o644)
             base = folder / "base.img"
-            subprocess.run(["mke2fs", "-q", "-t", "ext2", "-d", source, base, "8M"], check=True)
+            run("mke2fs", "-q", "-t", "ext2", "-d", source, base, "8M")
             commands = [f"set_inode_field {path} {field} 0\n" for path in ("/etc", MARKER, FSTAB, "/bin", "/bin/init")
                         for field in ("uid", "gid")]
-            subprocess.run(["debugfs", "-w", "-f", "-", base], input="".join(commands), text=True, check=True)
+            run("debugfs", "-w", "-f", "-", base, input="".join(commands), text=True)
             root = folder / "root.img"
             shutil.copyfile(base, root)
             mutate_content(root, "desktop-content", guid, path=desktop)
@@ -671,4 +671,5 @@ class VerificationTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    require_tools("ext2")
     unittest.main()

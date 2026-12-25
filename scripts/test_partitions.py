@@ -19,7 +19,7 @@ import zlib
 from make_ext2_disk import make_ext2_image
 from disk_test import Guest, prepared_gpt, validate_gpt
 from test_kernel import require
-from uefi_tools import DependencyError, check_tools
+from uefi_tools import DependencyError, check_tools, executable
 
 MIB = 1024 * 1024
 
@@ -1129,10 +1129,10 @@ def generated_ext2(parser, folder):
         image = folder / 'reference.ext2'
         with image.open('wb') as disk:
             disk.truncate(size)
-        subprocess.run(['mke2fs', '-q', '-t', 'ext2', '-r', '1', '-b', '4096', '-g', '32768',
+        subprocess.run([executable('mke2fs'), '-q', '-t', 'ext2', '-r', '1', '-b', '4096', '-g', '32768',
                         '-I', '256', '-i', '16384', '-m', '5', '-E', 'nodiscard,lazy_itable_init=1',
                         '-O', 'none,filetype,sparse_super,large_file', image], check=True)
-        dump = subprocess.check_output(['dumpe2fs', '-g', image], text=True, env=dict(os.environ, LC_ALL='C'))
+        dump = subprocess.check_output([executable('dumpe2fs'), '-g', image], text=True, env=dict(os.environ, LC_ALL='C'))
         rows = [line.split(':') for line in dump.splitlines() if line[:1].isdigit()]
         with image.open('rb') as disk:
             disk.seek(1024)
@@ -1225,10 +1225,10 @@ def formatted_ext2(parser, image, sector, total):
             out.write(inodes)
             if not i:
                 out.write(disk.read(4096))
-    subprocess.run(['e2fsck', '-fn', root], check=True)
+    subprocess.run([executable('e2fsck'), '-fn', root], check=True)
 
     def debug(command):
-        return subprocess.check_output(['debugfs', '-R', command, root], text=True, env=dict(os.environ, LC_ALL='C'))
+        return subprocess.check_output([executable('debugfs'), '-R', command, root], text=True, env=dict(os.environ, LC_ALL='C'))
 
     stat = debug('stat /')
     require(re.search(r'Inode: 2\s+Type: directory\s+Mode:\s+0755', stat) and
@@ -1481,7 +1481,7 @@ def reserved_ext2(iso, image, entries):
         guest.command('umount /mnt')
         check_sysfs(guest, 'sda2', {'mounted': 0})
     require(outside() == before, 'mount or file operations changed bytes outside Ext2')
-    check_filesystem(image, entries[1], '.ext2', ['e2fsck', '-fn'])
+    check_filesystem(image, entries[1], '.ext2', [executable('e2fsck'), '-fn'])
     print('PASS reserved-ext2: dup, unchanged GPT/ESP, reboot, rw, file I/O and e2fsck', flush=True)
 
 
@@ -1575,7 +1575,7 @@ def deploy_system(iso, folder):
 def check_prepared_filesystems(image, entries):
     subprocess.run(['sfdisk', '--verify', image], check=True, timeout=15)
     check_filesystem(image, entries[0], '.fat', ['fsck.fat', '-n'])
-    check_filesystem(image, entries[1], '.ext2', ['e2fsck', '-fn'])
+    check_filesystem(image, entries[1], '.ext2', [executable('e2fsck'), '-fn'])
 
 
 def prepare_blank_disk(iso, folder):

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import sys
 
 
 IMAGE = {
@@ -14,18 +15,20 @@ IMAGE = {
     "mke2fs": "e2fsprogs", "e2fsck": "e2fsprogs",
 }
 EXT2 = {"mke2fs": "e2fsprogs", "e2fsck": "e2fsprogs", "debugfs": "e2fsprogs"}
+M3_HOST = {**EXT2, "cp": "GNU coreutils", "dd": "GNU coreutils"}
 GUEST = {
     "git": "git", "qemu-system-x86_64": "qemu-system-x86 / qemu-system-x86_64",
-    **EXT2, "dumpe2fs": "e2fsprogs",
+    **M3_HOST, "dumpe2fs": "e2fsprogs",
 }
-PARTITIONS_HOST = {**EXT2, "sfdisk": "util-linux (Debian/Ubuntu: fdisk)",
+PARTITIONS_HOST = {**M3_HOST, "sfdisk": "util-linux (Debian/Ubuntu: fdisk)",
                    "fsck.fat": "dosfstools", "mdir": "mtools", "mcopy": "mtools"}
 PARTITIONS = {**GUEST, **PARTITIONS_HOST}
 UEFI = {**IMAGE, **GUEST, "mtype": "mtools"}
-PROFILES = {"image": IMAGE, "partitions-host": PARTITIONS_HOST, "partitions": PARTITIONS,
+PROFILES = {"image": IMAGE, "ext2": EXT2, "m3-host": M3_HOST,
+            "partitions-host": PARTITIONS_HOST, "partitions": PARTITIONS,
             "uefi": UEFI, "all": {**UEFI, **PARTITIONS}}
 
-# Search standard locations only for hints. Never silently change the caller's PATH.
+# Only e2fsprogs callers execute fallback paths. Never change the caller's PATH.
 STANDARD_PATH = os.pathsep.join(str(Path(directory).with_name(name))
                                 for directory in os.defpath.split(os.pathsep)
                                 for name in ("sbin", "bin"))
@@ -84,12 +87,33 @@ def firmware(qemu):
     raise DependencyError("\n".join(errors))
 
 
+def lookup(name):
+    path = shutil.which(name)
+    if path:
+        return path, False
+    return shutil.which(name, path=STANDARD_PATH), True
+
+
+def executable(name):
+    if name not in EXT2 and name != "dumpe2fs":
+        return name
+    path, _ = lookup(name)
+    if not path:
+        raise DependencyError(f"{name}: not found; install e2fsprogs")
+    # Some debugfs commands run with cwd set to the image directory.
+    return os.path.abspath(path)
+
+
+def host_cc():
+    return shlex.split(os.getenv("CC", "cc"))
+
+
 def check_tools(profile):
     required = PROFILES[profile].copy()
     errors = []
-    if "sfdisk" in required:
+    if profile == "m3-host" or "sfdisk" in required:
         try:
-            compiler = shlex.split(os.getenv("CC", "cc"))
+            compiler = host_cc()
             if not compiler or not compiler[0]:
                 raise ValueError("empty compiler command")
             required[compiler[0]] = "host C compiler (gcc / clang; check CC)"
@@ -97,14 +121,21 @@ def check_tools(profile):
             errors.append(f"Invalid CC: {exc}")
 
     paths = {}
+    fallback = {}
     for name, package in required.items():
-        paths[name] = shutil.which(name)
+        paths[name], outside = lookup(name)
         if not paths[name]:
-            paths[name] = shutil.which(name, path=STANDARD_PATH)
-            if paths[name]:
-                errors.append(f"{name} ({package}): outside PATH; add {Path(paths[name]).parent} to PATH")
+            errors.append(f"{name}: not found; install {package}")
+        elif outside:
+            directory = Path(paths[name]).parent
+            if package == "e2fsprogs":
+                fallback.setdefault(directory, []).append(name)
             else:
-                errors.append(f"{name}: not found; install {package}")
+                errors.append(f'{name} ({package}): outside PATH; export PATH="$PATH":{shlex.quote(str(directory))}')
+
+    for directory, names in fallback.items():
+        print(f'e2fsprogs: using {", ".join(names)} from {directory} outside PATH; '
+              f'export PATH="$PATH":{shlex.quote(str(directory))}', file=sys.stderr)
 
     pair = None
     if profile in ("uefi", "all"):
@@ -118,6 +149,13 @@ def check_tools(profile):
                                    if os.getenv(key))
         raise DependencyError(f"{profile} dependencies:\n" + "\n".join(errors), firmware_paths=candidates)
     return pair
+
+
+def require_tools(profile):
+    try:
+        check_tools(profile)
+    except DependencyError as exc:
+        raise SystemExit(str(exc)) from None
 
 
 def main():

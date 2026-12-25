@@ -14,7 +14,7 @@ import uuid
 import zlib
 
 from rescue_archive import add_boot_dirs, add_text, elf_dependencies, fix_ownership, rescue_archive
-from uefi_tools import check_tools
+from uefi_tools import check_tools, executable
 from verify_rootfs import target_path, verify_rootfs
 
 MIB = 1024 * 1024
@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(name, *args, **kwargs):
-    return subprocess.run([name, *map(str, args)], check=True, **kwargs)
+    return subprocess.run([executable(name), *map(str, args)], check=True, **kwargs)
 
 
 def validate_tree(root):

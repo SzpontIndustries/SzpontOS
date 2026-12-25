@@ -20,6 +20,8 @@ import time
 import uuid
 import zlib
 
+import uefi_tools
+
 MIB = 1024 * 1024
 METADATA_TIMEOUT = 15
 DEBUGFS_STDERR_LIMIT = 4096
@@ -47,7 +49,8 @@ def require(condition, message):
 
 def run(*args, timeout=METADATA_TIMEOUT, **kwargs):
     try:
-        return subprocess.run(args, check=True, timeout=timeout, **kwargs)
+        command = (uefi_tools.executable(args[0]), *args[1:])
+        return subprocess.run(command, check=True, timeout=timeout, **kwargs)
     except subprocess.TimeoutExpired as exc:
         command = shlex.join(map(os.fsdecode, args))
         raise subprocess.SubprocessError(f"host tool timed out after {timeout}s: {command}") from exc
@@ -388,7 +391,7 @@ def check_debugfs_errors(stderr, command):
 
 
 def stream_debugfs(root, operation, path, limit, consume, timeout=30, *, executable="debugfs"):
-    args = (executable, "-R", f"{operation} {path}", root)
+    args = (uefi_tools.executable(executable), "-R", f"{operation} {path}", root)
     name = operation.split()[0]
     deadline = time.monotonic() + timeout
     errors = bytearray()

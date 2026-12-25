@@ -16,7 +16,7 @@ SKELETON = Path(__file__).resolve().parents[1] / "userland/skeleton"
 
 def tool(name):
     # Non-root shells often omit the system sbin directories.
-    path = shutil.which(name) or shutil.which(name, path=uefi_tools.STANDARD_PATH)
+    path, _ = uefi_tools.lookup(name)
     if not path and shutil.which("brew"):
         prefix = run("brew", "--prefix", "e2fsprogs", text=True, stdout=subprocess.PIPE,
                      timeout=METADATA_TIMEOUT).stdout.strip()

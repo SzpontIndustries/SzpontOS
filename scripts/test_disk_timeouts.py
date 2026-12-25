@@ -42,6 +42,7 @@ class DiskTimeouts(unittest.TestCase):
             self.assertIn(detail, str(error.exception))
 
     def test_stat_limits_kill_and_reap(self):
+        self.enterContext(patch.object(disk_test.uefi_tools, 'executable', return_value='debugfs'))
         popen = subprocess.Popen
         for code, reason in (("os.write(1, b'x' * 16385)", "stdout"),
                              ("os.write(2, b'x' * 4097)", "stderr"),
