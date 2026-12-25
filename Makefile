@@ -207,7 +207,9 @@ check-installer-uefi: iso-cli
 check-installer-cli-from-desktop: iso
 	@python3 scripts/test_installer_uefi.py --cli-from-desktop "$(ISO_IMAGE)"
 
-.PHONY: check-installer-desktop-uefi
+.PHONY: check-installer-desktop-uefi check-installer-desktop-three-boots
+check-installer-desktop-three-boots: check-installer-desktop-uefi
+
 check-installer-desktop-uefi: iso
 	@python3 scripts/test_installer_uefi.py --desktop "$(ISO_IMAGE)"
 

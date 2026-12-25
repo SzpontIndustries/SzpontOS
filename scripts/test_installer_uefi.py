@@ -376,7 +376,7 @@ def cli_from_desktop(iso, image, folder, code, template):
 
 
 @contextmanager
-def installed_session(guest, profile, phase):
+def installed_session(guest, profile, phase, *, device=None):
     fatal = r"SzpontOS UEFI rescue:|Graphical (?:desktop )?session terminated|X11 session ended"
     if profile == "cli":
         fatal += r"|graphical desktop|\[startx\]"
@@ -391,7 +391,8 @@ def installed_session(guest, profile, phase):
             require(b"[INIT] Started terminal session '/bin/sh' on console" in guest.output,
                     "missing console shell")
     except Exception as exc:
-        raise RuntimeError(f"UEFI {profile} {phase}: {exc}; see {guest.log}") from exc
+        location = f"; root {device}" if device else ""
+        raise RuntimeError(f"UEFI {profile} {phase}: {exc}{location}; see {guest.log}") from exc
 
 
 def installed_disk_regions(image, device, profile, log):
@@ -745,7 +746,7 @@ def check_offline_entries(root, state: DesktopState):
 
 
 def check_offline_desktop(image, state: DesktopState):
-    # The install-time root.img predates both desktop sessions.
+    # The install-time root.img predates all desktop sessions.
     path = state.document.path
     try:
         with m3_workspace(image.parent, "desktop-ext2-") as tmp:
@@ -1171,35 +1172,42 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
         spare_size = spare.stat().st_size
         disks.append((spare, "/dev/sda", spare_size, [("whole disk", 0, spare_size)]))
     baseline = image_baseline(disks)
-    for phase, neighbor in (("first", spare), ("reboot", None)):
-        if phase == "reboot":
+    for phase, neighbor in (("first", spare), ("reboot", None), ("third", None)):
+        if phase != "first":
             disks = [(image, "/dev/sda", size, regions)]
         device = disks[0][1] + "2"
+        log = artifacts / f"uefi-4cpu-{phase}.log"
 
         def session():
-            machine = InstalledDesktop(artifacts, image, variables, code, phase, spare=neighbor)
-            return installed_session(machine, "desktop", phase)
+            try:
+                machine = InstalledDesktop(artifacts, image, variables, code, phase, spare=neighbor)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                raise RuntimeError(f"UEFI desktop {phase}: {exc}; root {device}; see {log}") from exc
+            return installed_session(machine, "desktop", phase, device=device)
 
-        log = artifacts / f"uefi-4cpu-{phase}.log"
         with checked_image_session(session, disks, baseline, f"UEFI desktop {phase}", log) as guest:
             # Xorg startup output on COM1 can splice into shell status lines.
+            guest.wait(r"\[startx\] Starting X11 Server: /usr/bin/Xorg :0", timeout=guest.boot_timeout)
             guest.wait(LOGIN_READY, timeout=guest.boot_timeout)
             check_running_root(guest, guid, device)
-            if editor:
-                time.sleep(.8)
-                guest.capture(phase + "-login")
-                guest.login()
-                guest.capture(phase + "-desktop")
+            time.sleep(.8)
+            guest.capture(phase + "-login")
+            guest.login()
+            guest.capture(phase + "-desktop")
             if phase == "first":
                 state = prepare_desktop_session(guest, state, editor=editor)
             else:
-                state = verify_reboot_session(guest, state, editor=editor)
-            guest.fatal_serial = None  # Logout and poweroff can now end X11 normally.
-            if editor:
-                guest.logout()
+                # Only the second session edits the document. The third must
+                # observe the shortened version without rewriting it.
+                state = verify_reboot_session(guest, state, editor=editor and phase == "reboot")
+            guest.logout()
+            guest.fatal_serial = None  # Poweroff can now end X11 normally.
             guest.poweroff()
         if editor:
-            check_offline_desktop(image, state)
+            try:
+                check_offline_desktop(image, state)
+            except RuntimeError as exc:
+                raise RuntimeError(f"UEFI desktop {phase}: {exc}; root {device}; see {log}") from exc
         print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {state.document.path}", flush=True)
 
 
@@ -2666,8 +2674,8 @@ def main():
     scenario = parser.add_mutually_exclusive_group()
     scenario.add_argument("--gui", action="store_true", help="install CLI and desktop through SzpontUI, verify from ISO and boot each disk under UEFI")
     scenario.add_argument("--cli-from-desktop", action="store_true", help="install CLI from desktop ISO and boot without X11")
-    scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across disk-only UEFI boots")
-    scenario.add_argument("--desktop-boot", action="store_true", help="verify szpontlogin and home persistence across disk-only UEFI boots")
+    scenario.add_argument("--desktop", action="store_true", help="install desktop and verify SzpontEdit persistence across three disk-only UEFI boots")
+    scenario.add_argument("--desktop-boot", action="store_true", help="verify desktop login and home persistence across three disk-only UEFI boots")
     scenario.add_argument("--m3", type=Path, metavar="INTERRUPTION_ISO", help="qualify all installer scenarios")
     scenario.add_argument("--failures", action="store_true", help="exercise refusal and injected write failures")
     scenario.add_argument("--preflight", action="store_true", help="verify non-destructive UEFI readiness checks")

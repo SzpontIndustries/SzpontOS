@@ -1844,9 +1844,9 @@ class InstalledDesktop(unittest.TestCase):
         self.now = 0
         self.enterContext(patch.object(installer.time, 'monotonic', lambda: self.now))
         self.sleep = self.enterContext(patch.object(installer.time, 'sleep', side_effect=self.advance))
-        self.first, self.reboot = Mock(), Mock()
+        self.first, self.reboot, self.third = Mock(), Mock(), Mock()
         def connect(machine):
-            guest = self.first if self.launch.call_count == 1 else self.reboot
+            guest = (self.first, self.reboot, self.third)[self.launch.call_count - 1]
             machine.boot = guest.boot
             guest.launch.side_effect = machine.launch
             guest.machine = machine
@@ -1867,7 +1867,7 @@ class InstalledDesktop(unittest.TestCase):
 
         def partitions(image):
             if self.launch.called:
-                self.assertEqual(self.shutdown.call_count, 2)
+                self.assertEqual(self.shutdown.call_count, self.launch.call_count)
                 self.reboot.poweroff.assert_called_once()
             self.assertEqual(image, self.image)
             return [dict(start=0, end=0), dict(start=1, end=3)]
@@ -1968,14 +1968,16 @@ class InstalledDesktop(unittest.TestCase):
                  after_rename=base, after_replace=protected_text, first_copy=buffer,
                  after_confirm=protected_text, confirmed_mode='100600', reboot_mode='100600',
                  removed_error='No such file or directory', reboot_removed='No such file or directory',
-                 rescue_first=rescue_text, rescue_reboot=rescue_text):
+                 rescue_first=rescue_text, rescue_reboot=rescue_text, third_text=None, third_guid='guid'):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
-        for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
+        for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'),
+                              (self.reboot, '/dev/sda2'), (self.third, '/dev/sda2')):
             guest.boot = f'[BOOT] Starting /bin/init from {device} as PID 1'
+            guid = third_guid if guest is self.third else 'guid'
             replies = {
                 'mount': f'{device} on / type ext2 (rw)',
-                'cat /proc/cmdline': 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit',
+                'cat /proc/cmdline': f'root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit',
                 f'echo desktop-abc > {path}': '', '/bin/sync': '',
                 f'echo base-abc > {self.original}': '', f'echo external-abc > {self.original}': '',
                 f'echo pending > {self.deleted}': '',
@@ -2038,7 +2040,7 @@ class InstalledDesktop(unittest.TestCase):
                         raise RuntimeError('readlink: not a symbolic link')
                     return f'{command}\n{dest}\n__PART_STATUS_0\n'
                 if command == f'/bin/ls --numeric-stat {self.removed}':
-                    if guest is self.reboot:
+                    if guest is not self.first:
                         reason = reboot_removed
                     elif call(f'/bin/rm {self.removed}') not in guest.command.call_args_list:
                         return f'1000 1000 100600 11 {self.removed}\n__PART_STATUS_0\n'
@@ -2048,6 +2050,11 @@ class InstalledDesktop(unittest.TestCase):
                         return f'1000 1000 100600 23 {self.removed}\n__PART_STATUS_0\n'
                     return f'{self.removed}: {reason}\n__PART_STATUS_1\n'
                 data, meta = 'desktop-abc\n' + extra, first_meta
+                if guest is self.third:
+                    if editor:
+                        data, meta = shortened, short_meta
+                    if third_text is not None:
+                        data = third_text
                 if guest is self.first and saved:
                     data, meta = replacement, replacement_meta
                 elif guest is self.reboot and editor:
@@ -2072,7 +2079,7 @@ class InstalledDesktop(unittest.TestCase):
                         data = self.notes_after_save if guest is self.first and saved else self.notes
                     elif file == self.original:
                         commands = guest.command.call_args_list
-                        if guest is self.reboot:
+                        if guest is not self.first:
                             data = after_reboot
                         elif saved == 3:
                             data = after_rename
@@ -2083,7 +2090,7 @@ class InstalledDesktop(unittest.TestCase):
                             data = after_save if saved == 2 else self.external
                     elif file == self.protected:
                         data = self.protected_text
-                        if guest is self.reboot:
+                        if guest is not self.first:
                             mode = reboot_mode
                         elif call(f'/bin/chmod 0600 {file}') not in guest.command.call_args_list:
                             mode = '100644'
@@ -2104,7 +2111,7 @@ class InstalledDesktop(unittest.TestCase):
                         data = self.draft_after_reboot if guest is self.reboot else self.draft_text
                     elif file == self.grouped:
                         data = self.group_text
-                        if guest is self.reboot:
+                        if guest is not self.first:
                             data, gid = self.group_after_reboot, self.reboot_gid
                         elif call(f'/bin/chown 1000:0 {file}') in guest.command.call_args_list:
                             gid = self.changed_gid
@@ -2137,9 +2144,10 @@ class InstalledDesktop(unittest.TestCase):
             guest.command.side_effect = respond
         installer.boot_installed_desktop(self.build, self.image, 'guid', 'code', self.template,
                                          spare=spare, editor=editor)
-        self.assertEqual(self.launch.call_count, 2)
+        self.assertEqual(self.launch.call_count, 3)
         for index, invocation in enumerate(self.launch.call_args_list):
             args = invocation.args[0]
+            self.assertFalse(any('cdrom' in arg or '.iso' in arg for arg in args))
             attached = spare and index == 0
             self.assertEqual([arg for arg in args if arg.startswith('ide-hd,drive=spare,')],
                              ['ide-hd,drive=spare,bus=ide.0'] if attached else [])
@@ -2147,13 +2155,17 @@ class InstalledDesktop(unittest.TestCase):
             system, = (arg for arg in args if 'drive=system,' in arg)
             self.assertIn(f'bus=ide.{1 if attached else 0},', system)
             self.assertEqual(json.loads(args[args.index('-blockdev') + 1])['file']['filename'], str(self.image))
-        for guest in (self.first, self.reboot):
+        for guest in (self.first, self.reboot, self.third):
             guest.command.assert_has_calls([call('mount'), call('cat /proc/cmdline')])
+            guest.login.assert_called_once()
+            guest.logout.assert_called_once()
             guest.poweroff.assert_called_once()
+        self.third.command.assert_any_call(f'cat {path}')
+        self.third.launch.assert_not_called()
         if editor:
-            self.assertEqual(self.inspections.call_count, 2)
-            self.check_offline_copy()
-            self.assertEqual(self.listing.call_count, 2)
+            self.assertEqual(self.inspections.call_count, 3)
+            self.check_offline_copy(third=True)
+            self.assertEqual(self.listing.call_count, 4)
             leftover_reads = [call.command(f'{cmd} {self.leftover}') for cmd in ('wc -c', 'cat', 'wc -c')]
             self.first.assert_has_calls([call.command(f'echo interrupted-abc > {self.leftover}'), *leftover_reads,
                                          call.command('/bin/sync'), call.launch('szpontedit'), call.key('meta_l'),
@@ -2312,12 +2324,22 @@ class InstalledDesktop(unittest.TestCase):
             self.reboot.launch.assert_not_called()
             self.reboot.command.assert_has_calls([call(f'wc -c {path}'), call(f'cat {path}'), call(f'wc -c {path}')])
 
-    def check_offline_copy(self, *, dirty=False, fsck_failed=False):
-        self.assertEqual(self.launch.call_count, 2)
-        self.extract.assert_called_once_with(self.image, dict(start=1, end=3), ANY)
-        root = self.extract.call_args.args[2]
+    def check_offline_copy(self, *, dirty=False, fsck_failed=False, third=False):
+        self.assertEqual(self.launch.call_count, 3 if third else 2)
+        self.assertEqual(self.extract.call_args_list, [call(self.image, dict(start=1, end=3), ANY)] * (2 if third else 1))
+        roots = [invocation.args[2] for invocation in self.extract.call_args_list]
+        self.assertEqual(len(set(roots)), len(roots))
+        expected = [call.parts(self.image)]
+        for root in roots:
+            self.assertFalse(root.parent.exists())
+            expected.extend(self.offline_checks(root, dirty, fsck_failed))
+        self.assertEqual(self.offline.mock_calls, expected)
+        self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes + bytes(512))
+        self.assertEqual((self.build / 'root.img').read_bytes(), b'old')
+
+    def offline_checks(self, root, dirty, fsck_failed):
         path = '/home/szpont/desktop-check.txt'
-        expected = [call.parts(self.image), call.parts(self.image), call.extract(self.image, ANY, root), call.ext2(root)]
+        expected = [call.parts(self.image), call.extract(self.image, ANY, root), call.ext2(root)]
         if not dirty:
             expected.append(call.fsck((uefi_tools.executable('e2fsck'), '-fn', root), check=True, timeout=disk_test.EXT2_CHECK_TIMEOUT))
             if not fsck_failed:
@@ -2331,10 +2353,7 @@ class InstalledDesktop(unittest.TestCase):
                     expected.append(call.listing(root, 'ls -p', Path('/home/szpont'), installer.OFFLINE_LIST_LIMIT, 30))
                     if self.listing.call_count > 1:
                         expected.append(call.listing(root, 'ls -p', Path(self.folder), installer.OFFLINE_LIST_LIMIT, 30))
-        self.assertEqual(self.offline.mock_calls, expected)
-        self.assertFalse(root.parent.exists())
-        self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes + bytes(512))
-        self.assertEqual((self.build / 'root.img').read_bytes(), b'old')
+        return expected
 
     def test_editor_reopens_document(self):
         def read(root, path, size):
@@ -2343,7 +2362,7 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 19, call(.8), call(.65), call(.65)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 19, call(.8), call(.65), call(.65), call(.8)])
 
     def test_special_bit_missing_before_open(self):
         self.sticky_mode = '100600'
@@ -3159,18 +3178,19 @@ class InstalledDesktop(unittest.TestCase):
         with patch.object(installer, 'range_fingerprint', wraps=installer.range_fingerprint) as digest:
             self.exercise(self.neighbor)
         self.assertEqual([c.args[1:3] for c in digest.call_args_list if c.args[0] == self.image],
-                         [(0, 512), (2048, 2560)] * 3)
+                         [(0, 512), (2048, 2560)] * 4)
         self.assertEqual([c.args[1:3] for c in digest.call_args_list if c.args[0] == self.neighbor],
                          [(0, 8)] * 2)
 
     def test_outside_root_and_resize_after_each_shutdown(self):
         original = self.image.read_bytes()
-        for phase, offset in product(('first', 'reboot'), (0, 511, 2048, 2559, -1, 2560)):
+        phases = ('first', 'reboot', 'third')
+        for phase, offset in product(phases, (0, 511, 2048, 2559, -1, 2560)):
             with self.subTest(phase=phase, offset=offset):
                 self.launch.reset_mock()
                 self.shutdown.reset_mock()
                 self.image.write_bytes(original)
-                count = 1 if phase == 'first' else 2
+                count = phases.index(phase) + 1
 
                 def change(*args):
                     if self.shutdown.call_count == count:
@@ -3208,6 +3228,26 @@ class InstalledDesktop(unittest.TestCase):
     def test_extra_marker_bytes(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker'):
             self.exercise(self.neighbor, extra='extra\n')
+
+    def test_third_boot_rejects_changed_marker(self):
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop third: incorrect desktop marker.*sda2.*uefi-4cpu-third.log'):
+            self.exercise(self.neighbor, third_text='desktop-xyz\n')
+
+    def test_third_boot_requires_desktop(self):
+        self.third.login.side_effect = TimeoutError('desktop not ready')
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop third: desktop not ready.*sda2.*uefi-4cpu-third.log'):
+            self.exercise()
+        self.third.poweroff.assert_not_called()
+
+    def test_third_boot_rejects_wrong_partuuid(self):
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop third: .*PARTUUID=wrong.*sda2.*uefi-4cpu-third.log'):
+            self.exercise(third_guid='wrong')
+        self.third.login.assert_not_called()
+
+    def test_third_boot_rejects_editor_rollback(self):
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop third: incorrect desktop marker.*sda2.*uefi-4cpu-third.log'):
+            self.exercise(edited=self.appended, third_text=self.replaced)
+        self.third.launch.assert_not_called()
 
 
 class M3DirectoryLocks(unittest.TestCase):

@@ -338,21 +338,22 @@ Po instalacji desktopu wykonaj na hoście szybki test rozruchu i zapisu:
 make check-installer-desktop-boot
 ```
 
-Ten test odpowiada opcji `--desktop-boot`: nie loguje użytkownika do pulpitu,
-ale uruchamia zainstalowany dysk dwa razy bez ISO. W pierwszym rozruchu zapisuje
-znacznik w `/home/szpont`, wykonuje `sync` i wyłącza system; w drugim odczytuje
+Ten test odpowiada opcji `--desktop-boot`: trzy razy uruchamia zainstalowany dysk
+bez ISO i loguje użytkownika do pulpitu. W pierwszym rozruchu zapisuje
+znacznik w `/home/szpont`, wykonuje `sync` i wyłącza system; w drugim i trzecim odczytuje
 ten sam plik i porównuje jego treść, rozmiar oraz końcowy znak nowej linii.
 
 Pełna kwalifikacja z logowaniem do desktopu i scenariuszem SzpontEdit wymaga:
 
 ```sh
-make check-installer-desktop-uefi
+make check-installer-desktop-three-boots
 ```
 
-To test opcji `--desktop`. Oczekuj poprawnego PARTUUID, komunikatów PID 1 o
+To alias `make check-installer-desktop-uefi` (`--desktop`). Oczekuj poprawnego PARTUUID, komunikatów PID 1 o
 montowaniu `/dev/sda2` jako `/` w trybie `rw`, gotowości `szpontlogin` oraz
-`[SzpontEdit] Editor ready` i `Document opened`; po ponownym rozruchu plik
-zapisany w `/home/szpont/desktop-check.txt` musi mieć tę samą treść. Zapis w systemie live
+`[SzpontEdit] Editor ready` i `Document opened`. Druga sesja sprawdza i skraca
+`/home/szpont/desktop-check.txt`. Trzecia sprawdza skróconą treść i pliki kontrolne
+z pierwszej sesji. Zapis w systemie live
 uruchomionym z ISO jest dostępny tylko do restartu i nie jest trwały bez
 zapisywalnego katalogu `/home`.
 

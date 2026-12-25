@@ -375,14 +375,14 @@ poleceniu kontroluje sprzątanie montowań i niezmienność SHA-256 obrazu.
 Po wyłączeniu gościa ponownie porównuje sumę. Błąd blokuje rozruch z dysku;
 diagnostyka wskazuje profil i `partitions-installer-verify-all-gui-<profil>.log`.
 
-Po udanej weryfikacji test dwukrotnie uruchamia ten sam obraz pod OVMF bez ISO.
+Po udanej weryfikacji test uruchamia ten sam obraz pod OVMF bez ISO: dwa razy dla CLI i trzy dla desktopu.
 Wymaga profilu narzędzi `uefi` i tworzy osobną kopię OVMF VARS dla każdej
 instalacji. Przy każdym rozruchu sprawdza PARTUUID z GPT odczytany po instalacji,
 start PID 1 z oczekiwanej partycji i montowanie jej jako `/` na Ext2 `rw`.
 W CLI oba rozruchy odbywają się bez sąsiada (`/dev/sda2`) z opisaną wyżej
 kontrolą trwałości danych w `/home/szpont` i `/etc` oraz konsoli bez X11.
 
-Na desktopie test za każdym razem czeka na ekran logowania:
+Na desktopie test za każdym razem loguje użytkownika i czeka na gotowość pulpitu:
 
 1. `first`: na pierwszym porcie AHCI podłącza oryginalny `neighbor.img` z instalacji,
    na drugim dysk systemowy (`/dev/sdb2`). Zapisuje unikalny plik w `/home/szpont`
@@ -390,17 +390,27 @@ Na desktopie test za każdym razem czeka na ekran logowania:
    sprzed rozruchu. Zmiana przerywa kwalifikację przed drugim startem.
 2. `reboot`: po odłączeniu sąsiada wymaga `/dev/sda2` z tym samym PARTUUID
    oraz dokładnej treści i liczby bajtów pliku, w tym końcowego znaku nowej linii.
+3. `third`: po kolejnym wyłączeniu ponawia kontrolę na samym dysku systemowym.
 
 Rescue, niezgodny PARTUUID, przedwczesne zakończenie X11
 lub przekroczenie limitu czasu przerywa test z nazwą profilu, etapem i ścieżką
 do logu: `build/uefi-4cpu-installer-gui-cli-<first|reboot>.log` lub
-`build/desktop-uefi-*/uefi-4cpu-<first|reboot>.log`.
+`build/desktop-uefi-*/uefi-4cpu-<first|reboot|third>.log`.
+
+### Trzy zimne rozruchy desktopu
+
+Uruchom `make check-installer-desktop-three-boots` (alias poniższego celu).
+Po instalacji test porównuje SHA-256 całego sąsiedniego dysku `/dev/sdb`
+z wartością sprzed instalacji. Każdy start używa nowego procesu QEMU, tego
+samego obrazu systemu i tej samej roboczej kopii OVMF VARS. Test wymaga kolejno
+komunikatów `startx` o uruchomieniu Xorg, `szpontlogin` o gotowości i
+`szpontdesktop` o rozpoczęciu sesji. Każdą sesję kończy wylogowanie i `poweroff`.
 
 `make check-installer-desktop-uefi` uruchamia pełne `build/szpontos.iso`, wybiera
 desktop w kreatorze i wyłącza gościa. Test porównuje pliki Xorg, SzpontDesktop
 i bibliotek na Ext2 z initramfs, sprawdza `fstab` i znacznik instalacji oraz
 weryfikuje FAT32, pliki EFI, jądro, archiwum ratunkowe i PARTUUID w Limine.
-Następnie dwukrotnie uruchamia ten sam dysk pod OVMF bez ISO (profil narzędzi
+Następnie trzykrotnie uruchamia ten sam dysk pod OVMF bez ISO (profil narzędzi
 `uefi`). Przy każdym starcie sprawdza PID 1, PARTUUID i montowanie `/dev/sda2`
 jako `/` w trybie `rw`, po czym loguje użytkownika `szpont` w SzpontDesktop.
 Przed pierwszym zapisem edytora powłoka tworzy `/home/szpont/.szpontedit-Az_9-0`
@@ -409,7 +419,7 @@ i liczbę bajtów (`cat`, `wc -c`), po czym wykonuje `/bin/sync`. Plik symuluje
 pozostałość po przerwanym zapisie. Scenariusz sprawdza współistnienie z takim
 plikiem, bez wymuszania kolizji nazw `mkstemp`.
 
-W obu sesjach test czeka do 20 s na `[SzpontEdit] Editor ready` od znacznika
+W dwóch pierwszych sesjach test czeka do 20 s na `[SzpontEdit] Editor ready` od znacznika
 konsoli sprzed uruchomienia edytora. Okno zgłasza gotowość tylko raz, gdy
 uzyska fokus X11 i przekaże wejście do pola tekstowego. Stary wpis, połączenie
 innej aplikacji ani komunikat MIT-SHM nie wystarczają. Po przekroczeniu limitu
@@ -575,16 +585,18 @@ sprawdza znacznik i liczbę bajtów, wykonuje `/bin/sync` i usuwa plik przez
 `/bin/ls --numeric-stat` statusu 1 i komunikatu `No such file or directory`
 dla pliku kontrolnego. Inny błąd odczytu nie potwierdza usunięcia.
 
-Po każdym z dwóch zamknięć QEMU, przed odpowiednim `PASS`, tylko scenariusz
+W trzeciej sesji test bez uruchamiania edytora sprawdza skrócony dokument,
+pliki kontrolne z pierwszej sesji, ich metadane, dowiązania i brak usuniętych wpisów.
+Po każdym z trzech zamknięć QEMU, przed odpowiednim `PASS`, tylko scenariusz
 z SzpontEdit ponownie odczytuje GPT dysku instalacji i kopiuje aktualną partycję
 root do tymczasowego obrazu sparse. Na tej kopii `check_ext2()` sprawdza stan
 superbloku, a następnie uruchamia `e2fsck -fn` z limitem 120 sekund. Nieczysty
 superblok, niezerowy kod wyjścia lub przekroczenie limitu przerywają test
 z komunikatem `UEFI desktop offline`. Dopiero po udanej kontroli `debugfs`
 odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
-Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
+Ext2 na hoście. Test wymaga zwykłego pliku
 `0600` o UID i GID 1000 oraz zgodności każdego bajtu po pierwszym wyłączeniu
-z dokumentem wieloblokowym, a po drugim z krótkim wierszem
+z dokumentem wieloblokowym, a po drugim i trzecim z krótkim wierszem
 `short-<UUID>` zakończonym LF, bez pozostałości poprzedniej treści.
 Testy hostowe symulują ucięcie pliku do 4096 bajtów i zmianę jednego bajtu
 w drugim bloku bez zmiany rozmiaru, a po skróceniu także zachowany fragment
@@ -627,26 +639,26 @@ i stosuje jeden limit 30 s na odczyt obu strumieni oraz zakończenie polecenia.
 Po przekroczeniu limitu kończy proces, odbiera jego status i podaje przyczynę
 ze ścieżką katalogu lub pliku. Test usuwa kopię partycji również po błędzie.
 
-Log instalacji to `build/partitions-installer-desktop.log`. Logi obu rozruchów,
+Log instalacji to `build/partitions-installer-desktop.log`. Logi trzech rozruchów,
 konfiguracje QEMU i zrzuty PPM pozostają w wypisanym katalogu `build/desktop-uefi-*`.
 Po przekroczeniu limitu oczekiwania na komunikat konsoli test podaje wzorzec,
 limit i ścieżkę logu. Jeśli QMP odpowiada, zapisuje też ekran błędu.
 
 `make check-installer-desktop-boot` (`--desktop-boot`) wykonuje tę samą instalację
-z ISO i inspekcję offline, ale sprawdza trwałość bez logowania do pulpitu.
-Oba rozruchy OVMF używają jednego dysku AHCI, bez ISO i osobnego obrazu `/home`,
+z ISO i inspekcję przed rozruchem, ale sprawdza trwałość bez edytora.
+Trzy rozruchy OVMF używają jednego dysku AHCI, bez ISO i osobnego obrazu `/home`,
 z 2 GiB RAM i VirtIO VGA. Test wymaga właściwego PARTUUID, PID 1 z `/dev/sda2`,
 Ext2 zamontowanego jako `/` w trybie `rw` i gotowości `szpontlogin` niezależnie
 od kolejności komunikatów GUI i powłoki. Rescue, przedwczesne zakończenie X11
 lub przekroczenie limitu oczekiwania (180 s na powłokę i 180 s na GUI) to błąd.
 W pierwszym rozruchu test zapisuje losowy znacznik w `/home/szpont`, wykonuje
-`sync` i `poweroff`. W drugim porównuje treść i liczbę bajtów pliku, w tym
+`sync` i `poweroff`. W drugim i trzecim porównuje treść i liczbę bajtów pliku, w tym
 końcowy znak nowej linii. W `build/desktop-uefi-*` pozostają osobne pary
-`.log` i `.json` dla `first` i `reboot` z konsolą szeregową i konfiguracją QEMU.
+`.log` i `.json` dla `first`, `reboot` i `third` z konsolą szeregową i konfiguracją QEMU.
 Przed pierwszym rozruchem test zapisuje rozmiar obrazu i SHA-256 obu zakresów
 poza geometrią partycji root; po każdym wyłączeniu sprawdza je ponownie, zatem
 zapis GPT, ESP, wolnego miejsca lub końca obrazu jest wykrywany niezależnie
-dla `first` i `reboot`, a zmiany wewnątrz root pozostają dozwolone. Przy GUI
+dla każdej z trzech faz, a zmiany wewnątrz root pozostają dozwolone. Przy GUI
 z sąsiednim dyskiem pierwszy rozruch dodatkowo kontroluje jego cały obraz;
 diagnostyka podaje fazę, urządzenie, zakres bajtów i log sesji.
 
