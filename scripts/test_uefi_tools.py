@@ -99,7 +99,9 @@ class ToolTests(unittest.TestCase):
             image.write(b"data")
         variables.write_bytes(b"modified")
         launch("--iso", str(iso))
+        launch("--desktop", "--iso", str(iso))
         iso.unlink()
+        launch("--desktop")
         installed = launch()
         self.assertTrue(any('vm,,1/installed.serial.log' in arg for arg in installed))
         self.assertFalse(any("ide-cd" in arg or str(iso) in arg for arg in installed))
@@ -151,6 +153,8 @@ class ToolTests(unittest.TestCase):
                             variables if name == disk.name else disk: b'original'}
                 for path, data in previous.items():
                     path.write_bytes(data)
+                if disk in previous:
+                    os.truncate(disk, run_installer_qemu.DISK_SIZE)
                 fault = (patch('shutil.copyfileobj', fail_copy) if failure == 'copy' else
                          patch('tempfile.NamedTemporaryFile', faulty_image))
                 with fault, self.assertRaisesRegex(OSError, f'{failure} failed'):
@@ -158,7 +162,10 @@ class ToolTests(unittest.TestCase):
                 self.assertEqual(set(directory.iterdir()), set(previous))
                 prepare()
                 for path, data in previous.items():
-                    self.assertEqual(path.read_bytes(), data)
+                    expected_size = run_installer_qemu.DISK_SIZE if path == disk else len(data)
+                    self.assertEqual(path.stat().st_size, expected_size)
+                    with path.open('rb') as src:
+                        self.assertEqual(src.read(len(data)), data)
                 if name == disk.name:
                     self.assertEqual(disk.stat().st_size, 12 << 30)
                 else:
@@ -251,6 +258,54 @@ class ToolTests(unittest.TestCase):
                 run_installer_qemu.main()
         execute.assert_not_called()
         self.assertIn(str(problem), str(error.exception))
+        return str(error.exception)
+
+    def test_invalid_disk_size_and_retry(self):
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        iso = self.bin.parent / 'live.iso'
+        iso.touch()
+        minimum = 12 << 30
+        for size in (0, minimum - 512, minimum + 1):
+            with self.subTest(size=size):
+                directory = self.bin.parent / f'vm-{size}'
+                directory.mkdir()
+                disk = directory / 'system.raw'
+                variables = directory / 'OVMF_VARS.fd'
+                disk.write_bytes(b'data' if size else b'')
+                os.truncate(disk, size)
+                before = disk.stat()
+                logs = {directory / 'installer.serial.log': b'live log',
+                        directory / 'installed.serial.log': b'boot log'}
+                for path, data in logs.items():
+                    path.write_bytes(data)
+                for media in (iso, None):
+                    if media is None:
+                        variables.write_bytes(b'modified')
+                    message = self.assert_refused(directory, disk, media)
+                    self.assertIn(f'{size} bytes', message)
+                    self.assertIn('backup', message)
+                    self.assertEqual(variables.exists(), media is None)
+                    self.assertTrue(os.path.samestat(before, disk.stat()))
+                    self.assertEqual(disk.stat().st_size, size)
+                    with disk.open('rb') as src:
+                        self.assertEqual(src.read(4), b'data' if size else b'')
+                    for path, data in logs.items():
+                        self.assertEqual(path.read_bytes(), data)
+
+                # Restore a larger image with one extra logical sector.
+                with disk.open('wb') as dst:
+                    dst.seek(minimum + 512 - 4)
+                    dst.write(b'tail')
+                for options in (['--iso', str(iso)], ['--desktop']):
+                    with patch('sys.argv', ['launcher', str(directory), *options]), \
+                            patch('os.execv') as execute, redirect_stdout(io.StringIO()):
+                        run_installer_qemu.main()
+                    execute.assert_called_once()
+                self.assertEqual(variables.read_bytes(), b'modified')
+                self.assertEqual(disk.stat().st_size, minimum + 512)
+                with disk.open('rb') as src:
+                    src.seek(-4, 2)
+                    self.assertEqual(src.read(), b'tail')
 
     def test_unsafe_outputs_before_creation(self):
         os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))

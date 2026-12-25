@@ -12,6 +12,9 @@ import tempfile
 from uefi_tools import (DependencyError, firmware, pflash_args, qemu_path,
                         system_device_args, system_drive_args)
 
+DISK_SIZE = 12 << 30
+SECTOR_SIZE = 512
+
 
 @contextmanager
 def locked_directory(directory, *, create):
@@ -91,14 +94,20 @@ def prepare(directory, code, template, iso):
     if directory.is_symlink():
         raise SystemExit(f'Refusing symbolic link: {directory}')
     existing = validate_paths(outputs, code, template, iso)
+    if disk in existing:
+        size = existing[disk].st_size
+        if size < DISK_SIZE or size % SECTOR_SIZE:
+            raise SystemExit(
+                f'Invalid disk size for {disk}: {size} bytes; expected at least '
+                f'{DISK_SIZE >> 30} GiB and a multiple of {SECTOR_SIZE} bytes. '
+                'Check your backup before restoring the disk image.')
     template_size = template.stat().st_size
     if variables in existing and existing[variables].st_size != template_size:
         raise SystemExit(f'Invalid private OVMF variables: {variables}')
     if iso:
         if disk not in existing:
-            disk_size = 12 << 30
-            with new_image(disk, disk_size) as image:
-                image.truncate(disk_size)
+            with new_image(disk, DISK_SIZE) as image:
+                image.truncate(DISK_SIZE)
         if variables not in existing:
             with new_image(variables, template_size) as dst, template.open('rb') as src:
                 shutil.copyfileobj(src, dst)

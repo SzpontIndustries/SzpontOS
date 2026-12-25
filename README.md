@@ -206,7 +206,10 @@ odrębnymi zwykłymi plikami bez dowiązań symbolicznych ani dodatkowych dowią
 twardych. Żaden z nich nie może być obrazem ISO, plikiem `OVMF_CODE` ani
 szablonem `OVMF_VARS`. Launcher sprawdza również nieaktywny log przed
 utworzeniem brakujących obrazów. Prywatny `OVMF_VARS.fd` musi mieć taki sam
-rozmiar jak szablon.
+rozmiar jak szablon. Istniejący `system.raw` może być większy niż 12 GiB,
+ale musi mieć co najmniej 12 GiB i rozmiar podzielny przez 512 bajtów.
+Jeśli rozmiar jest nieprawidłowy, launcher przerywa start bez zmian w plikach.
+Przed przywróceniem obrazu sprawdź kopię zapasową.
 
 | Polecenie na hoście | Obraz ISO | Dostępne profile instalacji |
 | --- | --- | --- |
