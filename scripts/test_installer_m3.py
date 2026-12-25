@@ -314,6 +314,8 @@ class InstalledCLI(unittest.TestCase):
 
 
 class InstalledDesktop(unittest.TestCase):
+    deleted = '/home/szpont/desktop-abc-delete.txt'
+
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.template = self.build / 'template.fd'
@@ -358,15 +360,19 @@ class InstalledDesktop(unittest.TestCase):
         self.fsck = self.enterContext(patch('disk_test.subprocess.run', return_value=None))
         self.stat = self.enterContext(patch.object(installer, 'inode', return_value=(42, 'regular', 0o600, 1000, 1000, '')))
         self.data = self.enterContext(patch.object(installer, 'contents', return_value=b'desktop-abc\nreboot-abc\n'))
+        self.listing = self.enterContext(patch.object(installer, 'run', return_value=subprocess.CompletedProcess(
+            [], 0, '/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/desktop-check.txt/23/\n\n',
+            'debugfs 1.47.2 (1-Jan-2025)\n')))
         self.offline = Mock()
-        for name in ('parts', 'extract', 'ext2', 'fsck', 'stat', 'data'):
+        for name in ('parts', 'extract', 'ext2', 'fsck', 'stat', 'data', 'listing'):
             self.offline.attach_mock(getattr(self, name), name)
 
     def advance(self, seconds):
         self.now += seconds
 
     def exercise(self, spare=None, extra='', edited=None, first_meta='1000 1000 100600 12',
-                 reboot_meta='1000 1000 100600 12', size_error=0):
+                 reboot_meta='1000 1000 100600 12', size_error=0, control='desktop-abc',
+                 missing='No such file or directory'):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
@@ -378,6 +384,12 @@ class InstalledDesktop(unittest.TestCase):
                 'mount': f'{device} on / type ext2 (rw)',
                 'cat /proc/cmdline': 'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit',
                 f'echo desktop-abc > {path}': '', '/bin/sync': '',
+                f'echo desktop-abc > {self.deleted}': '',
+                f'cat {self.deleted}': f'cat {self.deleted}\n{control}\n__PART_STATUS_0\n',
+                f'wc -c {self.deleted}': f'12 {self.deleted}\n__PART_STATUS_0\n',
+                f'/bin/rm {self.deleted}': '',
+                f'/bin/ls --numeric-stat {self.deleted}': (f'{self.deleted}: {missing}\n__PART_STATUS_1\n' if missing
+                                                          else f'0 0 100644 12 {self.deleted}\n__PART_STATUS_0\n'),
                 f'/bin/ls --numeric-stat {path}': f'/bin/ls --numeric-stat {path}\n{meta} {path}\n__PART_STATUS_0\n',
                 f'cat {path}': f'cat {path}\n{data}__PART_STATUS_0\n',
                 f'wc -c {path}': f'{size} {path}\n__PART_STATUS_0\n',
@@ -400,6 +412,11 @@ class InstalledDesktop(unittest.TestCase):
             guest.poweroff.assert_called_once()
         if editor:
             self.check_offline_copy()
+            self.listing.assert_called_once()
+            self.first.command.assert_has_calls([call(f'echo desktop-abc > {self.deleted}'),
+                                                 call(f'cat {self.deleted}'), call(f'wc -c {self.deleted}'),
+                                                 call('/bin/sync'), call(f'/bin/rm {self.deleted}')])
+            self.reboot.command.assert_any_call(f'/bin/ls --numeric-stat {self.deleted}', status=1)
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.first.type.assert_has_calls([call('desktop-abc'), call(path)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
@@ -429,6 +446,9 @@ class InstalledDesktop(unittest.TestCase):
                 expected.append(call.stat(root, path))
                 if self.data.called:
                     expected.append(call.data(root, path))
+                if self.listing.called:
+                    expected.append(call.listing('debugfs', '-R', 'ls -p /home/szpont', root,
+                                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30))
         self.assertEqual(self.offline.mock_calls, expected)
         self.assertFalse(root.parent.exists())
         self.assertEqual(self.image.read_bytes(), b'X' * 512 + self.root_bytes)
@@ -450,6 +470,34 @@ class InstalledDesktop(unittest.TestCase):
             self.exercise(edited='desktop-abc\nreboot-abc\n')
         self.assertNotIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
         self.check_offline_copy(**checks)
+
+    def test_control_must_exist_before_removal(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: incorrect desktop marker'):
+            self.exercise(edited='', control='wrong-token')
+        self.assertNotIn(call(f'/bin/rm {self.deleted}'), self.first.command.call_args_list)
+        self.launch.assert_called_once()
+
+    def test_control_reappeared_on_reboot(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: cannot confirm deletion'):
+            self.exercise(edited='', missing=None)
+        self.reboot.launch.assert_not_called()
+
+    def test_control_lookup_error(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: cannot confirm deletion'):
+            self.exercise(edited='', missing='Input/output error')
+        self.reboot.launch.assert_not_called()
+
+    def test_offline_control_reappeared(self):
+        self.listing.return_value.stdout += '/43/100644/0/0/desktop-abc-delete.txt/12/\n'
+        self.offline_failure('deleted entry reappeared')
+
+    def test_offline_empty_listing(self):
+        self.listing.return_value.stdout = ''
+        self.offline_failure('debugfs ls /home/szpont: incomplete listing')
+
+    def test_offline_partial_listing_error(self):
+        self.listing.return_value.stderr += 'ls: Input/output error while reading directory\n'
+        self.offline_failure('debugfs ls /home/szpont: .*Input/output error')
 
     def test_offline_dirty_superblock(self):
         self.root_bytes[1024 + 58] = 0

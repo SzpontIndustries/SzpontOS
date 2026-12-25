@@ -531,7 +531,33 @@ def check_document_metadata(guest, path, expected):
     return actual
 
 
-def check_offline_document(image, path, expected):
+def check_desktop_marker(guest, path, token):
+    output = guest.command(f"cat {path}")
+    size = guest.command(f"wc -c {path}")
+    require(f"\n{token}\n" in output and
+            any(line.split() == [str(len(token) + 1), path] for line in size.splitlines()),
+            f"incorrect desktop marker: {path}, see {guest.log}")
+
+
+def check_offline_home(root, path, deleted):
+    directory = Path(path).parent
+    result = run("debugfs", "-R", f"ls -p {directory}", root, stdout=subprocess.PIPE,
+                 stderr=subprocess.PIPE, text=True, timeout=30)
+    # debugfs can exit successfully even after a partial directory read.
+    errors = [line for line in result.stderr.splitlines() if not re.fullmatch(r"debugfs [0-9.]+ \(.*\)", line)]
+    require(not errors, f"debugfs ls {directory}: {errors}")
+    names = set()
+    for row in result.stdout.splitlines():
+        if not row:
+            continue
+        entry = re.fullmatch(r"/[0-9]+/[0-7]+/[0-9]+/[0-9]+/([^/]+)/[0-9]*/", row)
+        require(entry, f"debugfs ls {directory}: invalid entry {row!r}")
+        names.add(entry[1])
+    require({".", "..", Path(path).name} <= names, f"debugfs ls {directory}: incomplete listing")
+    require(Path(deleted).name not in names, f"deleted entry reappeared: {deleted}")
+
+
+def check_offline_document(image, path, expected, deleted):
     # The install-time root.img predates both desktop sessions.
     try:
         with m3_workspace(image.parent, "desktop-ext2-") as tmp:
@@ -545,6 +571,7 @@ def check_offline_document(image, path, expected):
             require(gid == 1000, f"gid expected 1000, got {gid}")
             actual = contents(root, path)
             require(actual == expected, f"contents expected {expected!r}, got {actual[:128]!r} ({len(actual)} bytes)")
+            check_offline_home(root, path, deleted)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"UEFI desktop offline: {path}: {exc}") from exc
 
@@ -561,6 +588,7 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
     print(f"Installed desktop logs and screenshots: {artifacts}", flush=True)
     token = "desktop-" + uuid.uuid4().hex
     path = "/home/szpont/desktop-check.txt" if editor else f"/home/szpont/{token}.txt"
+    deleted = f"/home/szpont/{token}-delete.txt"
     for phase, neighbor in (("first", spare), ("reboot", None)):
         device = "/dev/sdb2" if neighbor else "/dev/sda2"
         if neighbor:
@@ -579,6 +607,9 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
                     guest.save_document(path, token, wait_after_submit=False)
                     expected = f"{token}\n"
                 else:
+                    output = guest.command(f"/bin/ls --numeric-stat {deleted}", status=1)
+                    require(f"{deleted}: No such file or directory" in output.splitlines(),
+                            f"cannot confirm deletion of {deleted}: {output!r}")
                     check_document_metadata(guest, path, saved)
                     marker = "reboot-" + uuid.uuid4().hex
                     guest.append_document(path, marker)
@@ -590,15 +621,16 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
                                                                        size=len(expected.encode())))
                 guest.capture(phase + "-szpontedit")
                 guest.key("alt", "f4")
+                if phase == "first":
+                    guest.command(f"echo {token} > {deleted}")
+                    check_desktop_marker(guest, deleted, token)
+                    guest.command("/bin/sync")
+                    guest.command(f"/bin/rm {deleted}")
             elif phase == "first":
                 guest.command(f"echo {token} > {path}")
                 guest.command("/bin/sync")
             else:
-                output = guest.command(f"cat {path}")
-                size = guest.command(f"wc -c {path}")
-                require(f"\n{token}\n" in output and
-                        any(line.split() == [str(len(token) + 1), path] for line in size.splitlines()),
-                         f"incorrect desktop marker: {path}, see {guest.log}")
+                check_desktop_marker(guest, path, token)
             guest.fatal_serial = None  # Logout and poweroff can now end X11 normally.
             if editor:
                 guest.logout()
@@ -607,7 +639,7 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
             require(fingerprint(neighbor) == untouched,
                     f"UEFI desktop {phase}: modified /dev/sda ({neighbor.name}); see {machine.log}")
         if editor and phase == "reboot":
-            check_offline_document(image, path, expected.encode())
+            check_offline_document(image, path, expected.encode(), deleted)
         print(f"PASS UEFI desktop without ISO: {phase}, {device} PARTUUID={guid}, login and {path}", flush=True)
 
 

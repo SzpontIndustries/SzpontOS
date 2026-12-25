@@ -198,6 +198,12 @@ limit, oczekiwaną treść i rozmiar oraz ścieżkę logu. Błąd komunikacji, z
 QEMU lub krytyczny błąd sesji przerywa test bez ponawiania.
 Drugą sesję dokumentują `reboot-szpontedit.ppm` i `uefi-4cpu-reboot.log`.
 
+W pierwszej sesji test tworzy też `/home/szpont/desktop-<UUID>-delete.txt`,
+sprawdza znacznik i liczbę bajtów, wykonuje `/bin/sync` i usuwa plik przez
+`/bin/rm`. Po restarcie, przed otwarciem zachowanego dokumentu, wymaga od
+`/bin/ls --numeric-stat` statusu 1 i komunikatu `No such file or directory`
+dla pliku kontrolnego. Inny błąd odczytu nie potwierdza usunięcia.
+
 Po zamknięciu drugiej maszyny QEMU, przed końcowym `PASS`, tylko scenariusz
 z SzpontEdit ponownie odczytuje GPT dysku instalacji i kopiuje aktualną partycję
 root do tymczasowego obrazu sparse. Na tej kopii `check_ext2()` sprawdza stan
@@ -208,6 +214,9 @@ odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
 Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
 `0600` o UID i GID 1000 oraz dokładnie dwóch znaczników w kolejności zapisu,
 każdego zakończonego pojedynczym bajtem LF. Błąd wskazuje ścieżkę i przyczynę.
+Na tej samej kopii `debugfs` wykonuje `ls -p /home/szpont`. Test wymaga wpisów
+`.`, `..` i `desktop-check.txt` oraz braku usuniętego pliku. Odrzuca błędne
+wiersze i diagnostykę błędów nawet przy zerowym kodzie wyjścia `debugfs`.
 Test usuwa kopię partycji również po błędzie.
 
 Log instalacji to `build/partitions-installer-desktop.log`. Logi obu rozruchów,
