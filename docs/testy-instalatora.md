@@ -213,7 +213,12 @@ z komunikatem `UEFI desktop offline`. Dopiero po udanej kontroli `debugfs`
 odczytuje `/home/szpont/desktop-check.txt` z tej samej kopii, bez montowania
 Ext2 ani trzeciego rozruchu. Test wymaga zwykłego pliku
 `0600` o UID i GID 1000 oraz dokładnie dwóch znaczników w kolejności zapisu,
-każdego zakończonego pojedynczym bajtem LF. Błąd wskazuje ścieżkę i przyczynę.
+każdego zakończonego pojedynczym bajtem LF. Przed `debugfs cat` test wymaga,
+aby rozmiar pliku z `debugfs stat` był poprawną liczbą dziesiętną równą liczbie
+oczekiwanych bajtów. Ze standardowego wyjścia `cat` odczytuje najwyżej tyle
+bajtów plus jeden, aby wykryć nadmiar danych mimo poprawnych metadanych.
+Po wykryciu nadmiaru lub przekroczeniu limitu 30 s test kończy proces `debugfs`.
+Po błędzie usuwa kopię roboczą i podaje ścieżkę dokumentu oraz przyczynę.
 Na tej samej kopii `debugfs` wykonuje `ls -p /home/szpont`. Test wymaga wpisów
 `.`, `..` i `desktop-check.txt` oraz braku usuniętego pliku. Odrzuca błędne
 wiersze i diagnostykę błędów nawet przy zerowym kodzie wyjścia `debugfs`.

@@ -9,6 +9,7 @@ import mmap
 import os
 from pathlib import Path
 import re
+import selectors
 import shutil
 import stat
 import struct
@@ -21,7 +22,7 @@ import uuid
 import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
-                       check_ext2, extract, fingerprint, inode, prepared_gpt, run, sparse_copy, sparse_range)
+                       check_ext2, extract, fingerprint, inode, inode_size, prepared_gpt, run, sparse_copy, sparse_range)
 from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from library_mutations import LIBRARY_CASES, mutate_library
@@ -539,13 +540,50 @@ def check_desktop_marker(guest, path, token):
             f"incorrect desktop marker: {path}, see {guest.log}")
 
 
+def check_debugfs_errors(stderr, command):
+    # debugfs can exit successfully even after a partial read.
+    errors = [line for line in stderr.splitlines() if not re.fullmatch(r"debugfs [0-9.]+ \(.*\)", line)]
+    require(not errors, f"debugfs {command}: {errors}")
+
+
+def offline_contents(root, path, size, timeout=30):
+    args = ("debugfs", "-R", f"cat {path}", root)
+    deadline = time.monotonic() + timeout
+    data, errors = bytearray(), bytearray()
+    with selectors.DefaultSelector() as pipes, subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            pipes.register(child.stdout, selectors.EVENT_READ, (data, size + 1))
+            pipes.register(child.stderr, selectors.EVENT_READ, (errors, 4096))
+            while pipes.get_map():
+                remaining = deadline - time.monotonic()
+                ready = pipes.select(remaining) if remaining > 0 else []
+                if not ready:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                for key, _ in ready:
+                    buffer, limit = key.data
+                    chunk = os.read(key.fd, limit - len(buffer))
+                    if not chunk:
+                        pipes.unregister(key.fd)
+                        continue
+                    buffer.extend(chunk)
+                    require(len(data) <= size, f"debugfs cat exceeded {size} bytes")
+                    require(len(errors) < 4096, "debugfs cat: excessive diagnostics")
+            status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            if status:
+                raise subprocess.CalledProcessError(status, args)
+        finally:
+            if child.returncode is None:
+                child.kill()  # Popen.__exit__ waits for the child.
+    check_debugfs_errors(errors.decode(errors="replace"), args[2])
+    return bytes(data)
+
+
 def check_offline_home(root, path, deleted):
     directory = Path(path).parent
     result = run("debugfs", "-R", f"ls -p {directory}", root, stdout=subprocess.PIPE,
                  stderr=subprocess.PIPE, text=True, timeout=30)
-    # debugfs can exit successfully even after a partial directory read.
-    errors = [line for line in result.stderr.splitlines() if not re.fullmatch(r"debugfs [0-9.]+ \(.*\)", line)]
-    require(not errors, f"debugfs ls {directory}: {errors}")
+    check_debugfs_errors(result.stderr, f"ls {directory}")
     names = set()
     for row in result.stdout.splitlines():
         if not row:
@@ -564,12 +602,14 @@ def check_offline_document(image, path, expected, deleted):
             root = tmp / "root.img"
             extract(image, partitions(image)[1], root)
             check_ext2(root)
-            _, kind, mode, uid, gid, _ = inode(root, path)
+            _, kind, mode, uid, gid, text = inode(root, path)
             require(kind == "regular", f"type expected regular, got {kind}")
             require(mode == 0o600, f"mode expected 0600, got {mode:04o}")
             require(uid == 1000, f"uid expected 1000, got {uid}")
             require(gid == 1000, f"gid expected 1000, got {gid}")
-            actual = contents(root, path)
+            size = inode_size(text)
+            require(size == len(expected), f"size expected {len(expected)}, got {size}")
+            actual = offline_contents(root, path, size)
             require(actual == expected, f"contents expected {expected!r}, got {actual[:128]!r} ({len(actual)} bytes)")
             check_offline_home(root, path, deleted)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:

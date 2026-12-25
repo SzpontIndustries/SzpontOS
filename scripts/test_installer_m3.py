@@ -323,6 +323,7 @@ class InstalledDesktop(unittest.TestCase):
         self.image = self.build / 'installed.img'
         self.neighbor = self.build / 'neighbor.img'
         self.neighbor.write_bytes(b'original')
+        self.popen = subprocess.Popen
         self.launch = self.enterContext(patch('disk_test.subprocess.Popen'))
         self.enterContext(patch('disk_test.guest_versions', return_value={}))
         self.enterContext(patch.object(installer.uuid, 'uuid4', return_value=Mock(hex='abc')))
@@ -358,8 +359,10 @@ class InstalledDesktop(unittest.TestCase):
         self.extract = self.enterContext(patch.object(installer, 'extract', wraps=disk_test.extract))
         self.ext2 = self.enterContext(patch.object(installer, 'check_ext2', wraps=disk_test.check_ext2))
         self.fsck = self.enterContext(patch('disk_test.subprocess.run', return_value=None))
-        self.stat = self.enterContext(patch.object(installer, 'inode', return_value=(42, 'regular', 0o600, 1000, 1000, '')))
-        self.data = self.enterContext(patch.object(installer, 'contents', return_value=b'desktop-abc\nreboot-abc\n'))
+        text = 'User: 1000   Group: 1000   Project: 0   Size: 23\nFragment: Address: 0 Number: 0 Size: 0\n'
+        self.stat = self.enterContext(patch.object(installer, 'inode', return_value=(42, 'regular', 0o600, 1000, 1000, text)))
+        self.reader = installer.offline_contents
+        self.data = self.enterContext(patch.object(installer, 'offline_contents', return_value=b'desktop-abc\nreboot-abc\n'))
         self.listing = self.enterContext(patch.object(installer, 'run', return_value=subprocess.CompletedProcess(
             [], 0, '/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/desktop-check.txt/23/\n\n',
             'debugfs 1.47.2 (1-Jan-2025)\n')))
@@ -445,7 +448,7 @@ class InstalledDesktop(unittest.TestCase):
             if not fsck_failed:
                 expected.append(call.stat(root, path))
                 if self.data.called:
-                    expected.append(call.data(root, path))
+                    expected.append(call.data(root, path, 23))
                 if self.listing.called:
                     expected.append(call.listing('debugfs', '-R', 'ls -p /home/szpont', root,
                                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30))
@@ -455,7 +458,7 @@ class InstalledDesktop(unittest.TestCase):
         self.assertEqual((self.build / 'root.img').read_bytes(), b'old')
 
     def test_editor_reopens_document(self):
-        def read(root, path):
+        def read(root, path, size):
             self.assertEqual(root.read_bytes(), self.root_bytes)
             return DEFAULT
 
@@ -515,6 +518,62 @@ class InstalledDesktop(unittest.TestCase):
     def test_offline_missing(self):
         self.stat.side_effect = RuntimeError('missing inode')
         self.offline_failure('missing inode')
+        self.data.assert_not_called()
+
+    def invalid_size(self, field, reason):
+        *metadata, text = self.stat.return_value
+        self.stat.return_value = (*metadata, text.replace('Size: 23', field))
+        self.offline_failure(reason)
+        self.data.assert_not_called()
+        self.listing.assert_not_called()
+
+    def test_offline_missing_size(self):
+        self.invalid_size('', 'missing or invalid inode size')
+
+    def test_offline_malformed_size(self):
+        self.invalid_size('Size: 23x', 'missing or invalid inode size')
+
+    def test_offline_small_size(self):
+        self.invalid_size('Size: 12', 'size expected 23, got 12')
+
+    def test_offline_huge_size(self):
+        self.invalid_size('Size: 8589934592', 'size expected 23, got 8589934592')
+
+    def cat_process(self, code, timeout=3):
+        def read(root, path, size):
+            def launch(args, **kwargs):
+                self.assertEqual(args, ('debugfs', '-R', f'cat {path}', root))
+                self.child = self.popen([sys.executable, '-c', code], **kwargs)
+                return self.child
+
+            with patch.object(subprocess, 'Popen', side_effect=launch):
+                return self.reader(root, path, size, timeout=timeout)
+
+        self.data.side_effect = read
+
+    def test_offline_cat_success(self):
+        self.cat_process(f'import os; os.write(1, {self.data.return_value!r})')
+        self.exercise(edited='desktop-abc\nreboot-abc\n')
+        self.assertEqual(self.child.returncode, 0)
+
+    def test_offline_cat_overflow(self):
+        self.cat_process(f'import os; os.write(1, {self.data.return_value!r})\nwhile True: os.write(1, b"x" * 65536)')
+        self.offline_failure('debugfs cat exceeded 23 bytes')
+        self.assertLess(self.child.returncode, 0)
+
+    def test_offline_cat_timeout(self):
+        self.cat_process('import time; time.sleep(10)', timeout=0.1)
+        self.offline_failure('Command .*debugfs.*timed out')
+        self.assertLess(self.child.returncode, 0)
+
+    def test_offline_cat_error(self):
+        self.cat_process('raise SystemExit(4)')
+        self.offline_failure('Command .*debugfs.*non-zero exit status 4')
+        self.assertEqual(self.child.returncode, 4)
+
+    def test_offline_cat_diagnostic(self):
+        self.cat_process('import os; os.write(2, b"cat: Input/output error")')
+        self.offline_failure('debugfs cat .*Input/output error')
 
     def test_offline_read_error(self):
         self.data.side_effect = OSError('read failed')

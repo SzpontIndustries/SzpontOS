@@ -359,6 +359,14 @@ def inode(image, name):
     return int(match[1]), match[2], int(match[3], 8), int(match[4]), int(match[5]), text
 
 
+def inode_size(text):
+    # debugfs also reports a separate Size in the Fragment line.
+    fields = re.findall(r"\bSize:([^\n]*)", text.partition("Fragment:")[0])
+    require(len(fields) == 1 and re.fullmatch(r"[ \t]+[0-9]+[ \t]*", fields[0]),
+            "missing or invalid inode size")
+    return int(fields[0])
+
+
 def check_ext2(image):
     with image.open("rb") as disk:
         disk.seek(1024 + 58)

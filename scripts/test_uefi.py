@@ -3,7 +3,6 @@
 import argparse
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -14,7 +13,7 @@ from make_initramfs import fix_ownership
 from make_system_disk import MAX_FILE, MAX_VOLUME, MIB, ROOT, build_image, run, target_path, verify_gpt
 from test_kernel import require
 from disk_test import (UefiGuest, assemble_image, boot_check, check_esp, check_ext2, extract,
-                       fingerprint, inode, sparse_copy)
+                       fingerprint, inode, inode_size, sparse_copy)
 from library_mutations import LIBRARY_CASES, mutate_library
 from uefi_tools import DependencyError, check_tools
 
@@ -96,8 +95,7 @@ def invalidate_init(root, case):
     for command in commands:
         run("debugfs", "-w", "-R", command, root, timeout=30)
     actual = inode(root, executable)
-    size = re.search(r"\bSize:\s+(\d+)", actual[5])
-    require(actual[1] == "regular" and size and (int(size[1]) == 0) == (case == "empty-init"), case)
+    require(actual[1] == "regular" and (inode_size(actual[5]) == 0) == (case == "empty-init"), case)
     require(bool(actual[2] & 0o111) == (case != "nonexec-init"), case)
     if case in ("init-symlink", "bin-symlink"):
         link = inode(root, path)
