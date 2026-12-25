@@ -1598,10 +1598,19 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     print(f"PASS installer {scenario}: {outcome}, synced file and rename preserved", flush=True)
 
 
-def check_iso_cleanup(guest, command):
+def check_iso_cleanup(guest, command, *, occupied=False, expected_mount=None):
     mounts = guest.command("mount")
-    require("ext2" not in mounts and "/install" not in mounts, f"{command}: leftover mount\n{mounts}")
-    require("install" not in guest.command("ls /").split(), f"{command}: left /install behind")
+    ext2 = [line for line in mounts.splitlines() if 'ext2' in line]
+    if expected_mount:
+        require(expected_mount in ext2, f'{command}: missing {expected_mount}\n{mounts}')
+        ext2.remove(expected_mount)
+    require(not ext2 and "/install" not in mounts, f"{command}: leftover mount\n{mounts}")
+    if occupied:
+        sizes = guest.command('wc -c /install').splitlines()
+        require(any(line.split() == ['9', '/install'] for line in sizes) and
+                'occupied' in guest.command('cat /install').splitlines(), f'{command}: /install obstacle changed')
+    else:
+        require("install" not in guest.command("ls /").split(), f"{command}: left /install behind")
 
 
 def check_reinstall_refusals(guest):
@@ -2308,14 +2317,24 @@ def check_esp_failure(image, folder):
     require(re.findall(r"^/\d+/\d+/\d+/\d+/([^/]+)/", listing, re.M) == [".", ".."], listing)
 
 
-def check_refusal_effects(guest, command, output, disks):
-    forbidden = STAGES[1:] + ('Installing on', 'Reserving target disk', 'ESP: writing',
-                              'Ext2: copying system', 'Installation ready')
-    require(not any(stage in output for stage in forbidden), f'{command}: started installation work\n{output}')
+def check_preflight_disks(command, disks):
     for device, path, size, digest in disks:
         require(path.stat().st_size == size, f'{command}: {device} size changed')
         require(fingerprint(path) == digest, f'{command}: {device} SHA-256 changed')
-    check_iso_cleanup(guest, command)
+
+
+def check_refusal_effects(guest, command, output, disks, *, occupied=False, expected_mount=None,
+                          wizard_target=None):
+    if wizard_target:
+        # The wizard announces the selection before checking target availability.
+        prefix, failure, rest = output.partition('failed at Checking target availability:')
+        prefix = re.sub(rf'^Installing on {re.escape(wizard_target)}$', '', prefix, count=1, flags=re.M)
+        output = prefix + failure + rest
+    forbidden = STAGES[1:] + ('Installing on', 'Reserving target disk', 'ESP: writing',
+                              'Ext2: copying system', 'Installation ready')
+    require(not any(stage in output for stage in forbidden), f'{command}: started installation work\n{output}')
+    check_preflight_disks(command, disks)
+    check_iso_cleanup(guest, command, occupied=occupied, expected_mount=expected_mount)
 
 
 def check_source_refusals(guest, target, disks):
@@ -2337,11 +2356,12 @@ def check_source_refusals(guest, target, disks):
 
 
 def check_confirmation_refusals(guest, target, disks):
+    missing = installer_command("--install", target)
     mismatch = installer_command("--install", target, confirm_erase="/dev/sda")
     wizard = wizard_input(1, number=2, disk='/dev/sda')
-    for command, status in ((mismatch, 2), (wizard, 1)):
+    for command, status in ((missing, 2), (mismatch, 2), (wizard, 1)):
         output = guest.command(command, status=status, timeout=300)
-        if command == mismatch:
+        if command != wizard:
             diagnostics = [line for line in output.splitlines() if line.startswith('szpontinstall:')]
             require(diagnostics == ['szpontinstall: --install requires matching --disk and --confirm-erase paths'], output)
         else:
@@ -2376,12 +2396,10 @@ def preflight(iso, image):
             output = guest.command(command, status=1)
             require('desktop profile unavailable; use the full ISO' in output and
                     'usr/bin/startx: missing or invalid desktop executable' in output, output)
-            require(not any(stage in output for stage in STAGES[1:]), output)
-            check_iso_cleanup(guest, command)
-        require(fingerprint(image) == before, f'desktop refusal modified {target}')
-        require(fingerprint(small) == untouched, 'desktop refusal modified /dev/sda')
+            check_refusal_effects(guest, command, output, disks)
         output = guest.command(PREFLIGHT, status=1)
         require('Preflight refused for /dev/sda: insufficient capacity' in output, output)
+        check_refusal_effects(guest, PREFLIGHT, output, disks)
         check_source_refusals(guest, target, disks)
         output = guest.command(probe, timeout=300)
         check_stages(output, ("Verifying live system files", f"Preflight: {target}", "Disk geometry:",
@@ -2393,35 +2411,36 @@ def preflight(iso, image):
             match = re.search(rf"Ext2 {unit}: required=(\d+) available=(\d+)", output)
             require(match and 0 < int(match[1]) <= int(match[2]), output)
         require(not any(stage in output for stage in STAGES[1:]), output)
-        require(fingerprint(image) == before, "successful preflight modified target")
-        guest.command(installer_command("--install", target), status=2)
+        check_preflight_disks(probe, disks)
         check_confirmation_refusals(guest, target, disks)
         guest.command('echo occupied > /install')
         for command in (probe, install, deploy):
             output = guest.command(command, status=1)
-            require('/install: private mountpoint already exists' in output and 'GPT: writing' not in output, output)
-            require('occupied' in guest.command('cat /install').splitlines(), 'mountpoint obstacle changed')
+            require('/install: private mountpoint already exists' in output, output)
+            check_refusal_effects(guest, command, output, disks, occupied=True)
         output = guest.command(wizard, status=1)
         require(f"{target}: failed at Checking target availability: private mountpoint unavailable" in output
                 and "Disk writes did not start; disk was not modified." in output
                 and not any(marker in output for marker in ("Installation complete.", "partially modified",
                                                             "Recovery (profile:", "--inspect", "--verify-all")), output)
-        require(fingerprint(image) == before, 'occupied mountpoint refusal modified target')
+        check_refusal_effects(guest, wizard, output, disks, occupied=True, wizard_target=target)
         guest.command('rm /install')
         output = guest.command(wizard, timeout=300)
         check_wizard_progress(iso, output, disk=target)
         require('install' not in guest.command('ls /').split(), 'installer left /install behind')
-        installed = fingerprint(image)
+        check_preflight_disks(wizard, disks[:1])
+        require(image.stat().st_size == target_size, f'{wizard}: {target} size changed')
+        disks = (disks[0], (target, image, target_size, fingerprint(image)))
         output = guest.command(probe, status=1)
         require(f'Preflight refused for {target}: {EXISTING_NODES}' in output, output)
+        check_refusal_effects(guest, probe, output, disks)
         guest.command(f'mount -t ext2 -o ro {target}2 /mnt')
         output = guest.command(probe, status=1)
         require(f'Preflight refused for {target}: disk or child partition is mounted' in output, output)
+        check_refusal_effects(guest, probe, output, disks, expected_mount=f'{target}2 on /mnt type ext2 (ro)')
         guest.command('umount /mnt')
         guest.poweroff()
-    require(small.stat().st_size == size, '/dev/sda size changed after shutdown')
-    require(fingerprint(small) == untouched, '/dev/sda SHA-256 changed after shutdown')
-    require(fingerprint(image) == installed, f'refusal modified {target}')
+    check_preflight_disks('after shutdown', disks)
     print(f"PASS preflight: same-session wizard installation on {target}, /dev/sda unchanged", flush=True)
 
 

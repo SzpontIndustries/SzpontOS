@@ -1378,24 +1378,43 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
     content_error = 'szpontinstall: /etc/hostname: content verification failed'
     target_error = 'szpontinstall: source verification failed; target /dev/sdb was not modified'
     restore = 'cat /tmp/hostname.saved > /etc/hostname'
+    busy_wizard = ('Installing on /dev/sdb\n'
+                   '/dev/sdb: failed at Checking target availability: private mountpoint unavailable. '
+                   'Disk writes did not start; disk was not modified.')
+    readonly = '/dev/sdb2 on /mnt type ext2 (ro)'
 
-    def run_preflight(self, change=None, *, attempt=None, output=None, damage=None, leftover=None,
-                      restore_error=False):
+    def run_preflight(self, *, shutdown_damage=None, attempt=None, output=None, damage=None, leftover=None,
+                      restore_error=False, mounts=None, obstacle='occupied'):
         wizard = ('echo 2 > /tmp/wizard-input; echo 1 >> /tmp/wizard-input; '
                   'echo /dev/sdb >> /tmp/wizard-input; /usr/bin/szpontinstall --interactive < /tmp/wizard-input')
         probe = '/usr/bin/szpontinstall --preflight --disk /dev/sdb'
         install = '/usr/bin/szpontinstall --install --disk /dev/sdb --confirm-erase /dev/sdb'
         wrong_install = '/usr/bin/szpontinstall --install --disk /dev/sdb --confirm-erase /dev/sda'
         wrong_wizard = wizard.replace('/dev/sdb', '/dev/sda')
-        attempts = {wrong_install: ('cli', self.mismatch), wrong_wizard: ('wizard', self.cancelled)}
+        missing = '/usr/bin/szpontinstall --install --disk /dev/sdb'
+        attempts = {missing: ('missing', self.mismatch), wrong_install: ('cli', self.mismatch),
+                    wrong_wizard: ('wizard', self.cancelled),
+                    installer.PREFLIGHT: ('capacity', 'Preflight refused for /dev/sda: insufficient capacity')}
         verify = '/usr/bin/szpontinstall --verify-source'
+        desktop = ('desktop profile unavailable; use the full ISO\n'
+                   'usr/bin/startx: missing or invalid desktop executable')
+        for name, cmd in (('desktop-source', verify), ('desktop-probe', probe), ('desktop-install', install)):
+            attempts[cmd + ' --profile desktop'] = (name, desktop)
         refused = self.content_error + '\n' + self.target_error
         changed_source = {verify: ('source', self.content_error), probe: ('probe', refused),
                           install: ('install', refused)}
         active = None
-        refusals = iter(['/install: private mountpoint already exists',
-                         f'Preflight refused for /dev/sdb: {installer.EXISTING_NODES}',
-                         'Preflight refused for /dev/sdb: disk or child partition is mounted'])
+        busy = '/install: private mountpoint already exists'
+        occupied = {probe: ('busy-probe', busy), install: ('busy-install', busy),
+                    install.replace('--install', '--deploy'): ('busy-deploy', busy),
+                    wizard: ('busy-wizard', self.busy_wizard)}
+
+        def corrupt(index, action):
+            with launch.call_args.args[2][index].open('r+b') as disk:
+                if action == 'write':
+                    disk.write(b'X')
+                else:
+                    disk.truncate(1)
 
         def command(cmd, status=0, timeout=40):
             nonlocal active
@@ -1414,50 +1433,53 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
             if cmd == 'echo szpontos-alt > /etc/hostname':
                 attempts.update(changed_source)
                 return ''
+            if cmd == 'echo occupied > /install':
+                attempts.update(occupied)
+                return ''
+            if cmd == 'rm /install':
+                for operation in occupied:
+                    attempts.pop(operation)
+                return ''
+            if cmd == 'mount -t ext2 -o ro /dev/sdb2 /mnt':
+                attempts[probe] = ('mounted', 'Preflight refused for /dev/sdb: disk or child partition is mounted')
+                return ''
             if cmd in attempts:
                 active, expected = attempts[cmd]
-                if cmd in changed_source:
-                    self.assertEqual(status, 1)
+                self.assertEqual(status, 2 if active in ('missing', 'cli') else 1)
                 if active == attempt:
+                    self.refused_command = cmd
                     if damage:
-                        index, action = damage
-                        with launch.call_args.args[2][index].open('r+b') as disk:
-                            if action == 'write':
-                                disk.write(b'X')
-                            else:
-                                disk.truncate(1)
+                        corrupt(*damage)
                     if output is not None:
                         return output
                 return expected
             if active and cmd in ('mount', 'ls /'):
                 if active == attempt and cmd == leftover:
                     return '/dev/sdb2 on /install type ext2' if cmd == 'mount' else 'bin install usr'
+                if active == 'mounted' and cmd == 'mount':
+                    return self.readonly if mounts is None else mounts
                 return ''
+            if active and active.startswith('busy-'):
+                text = obstacle if active == attempt else 'occupied'
+                if cmd == 'wc -c /install':
+                    return f'{len(text) + 1} /install'
+                if cmd == 'cat /install':
+                    return text
             active = None
             if cmd == verify:
                 self.assertEqual(status, 0)
                 return 'Live system files and UEFI boot assets verified.'
-            if cmd.endswith(' --profile desktop'):
-                self.assertIn(cmd.split(' --profile')[0], ('/usr/bin/szpontinstall --verify-source', probe, install))
-                return 'desktop profile unavailable; use the full ISO\nusr/bin/startx: missing or invalid desktop executable'
-            if cmd == installer.PREFLIGHT:
-                return 'Preflight refused for /dev/sda: insufficient capacity'
             if cmd == probe:
-                if status:
-                    return next(refusals)
+                self.assertEqual(status, 0)
                 return (f'Verifying live system files\nPreflight: /dev/sdb\nDisk geometry: logical_sector=512 B '
                         f'capacity={installer.SIZE} bytes\nGPT plan:\nExt2 geometry:\nExt2 blocks: required=1 available=2\n'
                         'Ext2 inodes: required=1 available=2\nUEFI resources: valid; ESP capacity sufficient.\n'
                         'Installation ready. No disk changes made.')
-            if cmd in (install, '/usr/bin/szpontinstall --deploy --disk /dev/sdb --confirm-erase /dev/sdb'):
-                return '/install: private mountpoint already exists'
-            if cmd == 'cat /install':
-                return 'occupied'
             if cmd == wizard:
-                if status:
-                    return ('/dev/sdb: failed at Checking target availability: private mountpoint unavailable. '
-                            'Disk writes did not start; disk was not modified.')
-                self.image.write_bytes(b'installed')
+                self.assertEqual(status, 0)
+                with self.image.open('r+b') as disk:
+                    disk.write(b'installed')
+                attempts[probe] = ('existing', f'Preflight refused for /dev/sdb: {installer.EXISTING_NODES}')
                 return self.progress
             return ''
 
@@ -1467,17 +1489,15 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
             guest.poweroff.assert_called_once()
             first, second = launch.call_args.args[2]
             self.assertEqual(second, self.image)
-            with first.open('r+b') as disk:
+            with first.open('rb') as disk:
                 disk.seek(installer.MIB)
                 self.assertEqual(disk.read(18), b'adjacent AHCI disk')
-                if change == 'write':
-                    disk.seek(0)
-                    disk.write(b'X')
-                elif change == 'truncate':
-                    disk.truncate(installer.MIB)
+            if shutdown_damage:
+                corrupt(*shutdown_damage)
 
         with patch.object(installer, 'Guest') as launch, patch.object(installer, 'blank',
-                side_effect=lambda image, size=512: image.write_bytes(bytes(size))), redirect_stdout(StringIO()):
+                side_effect=lambda image, size=512: image.write_bytes(bytes(min(size, 2 * installer.MIB)))), \
+                redirect_stdout(StringIO()):
             guest = launch.return_value.__enter__.return_value
             self.guest = guest
             guest.command.side_effect = command
@@ -1491,13 +1511,15 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                 call(probe, status=1, timeout=300), call('mount'), call('ls /'),
                 call(install, status=1, timeout=300), call('mount'), call('ls /'),
                 call(self.restore), call(verify, timeout=300),
-                call(probe, timeout=300), call('/usr/bin/szpontinstall --install --disk /dev/sdb', status=2),
+                call(probe, timeout=300), call(missing, status=2, timeout=300), call('mount'), call('ls /'),
                 call(wrong_install, status=2, timeout=300), call('mount'), call('ls /'),
                 call(wrong_wizard, status=1, timeout=300), call('mount'), call('ls /'),
                 call('echo occupied > /install')])
-            guest.command.assert_has_calls([call(wizard, status=1), call('rm /install'), call(wizard, timeout=300)])
-            guest.command.assert_has_calls([call(probe, status=1), call('mount -t ext2 -o ro /dev/sdb2 /mnt'),
-                                            call(probe, status=1), call('umount /mnt')])
+            guest.command.assert_has_calls([call(wizard, status=1), call('mount'), call('wc -c /install'),
+                                            call('cat /install'), call('rm /install'), call(wizard, timeout=300)])
+            guest.command.assert_has_calls([call(probe, status=1), call('mount'), call('ls /'),
+                                            call('mount -t ext2 -o ro /dev/sdb2 /mnt'),
+                                            call(probe, status=1), call('mount'), call('ls /'), call('umount /mnt')])
 
     def test_device_order_and_confirmation(self):
         self.run_preflight()
@@ -1543,23 +1565,45 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
         self.assertEqual(failure.exception.__notes__, ['Failed to restore /etc/hostname: restore failed'])
 
     def test_refusals_check_both_images_before_continuing(self):
-        for attempt in ('cli', 'wizard', 'source', 'probe', 'install'):
+        for attempt in ('cli', 'wizard', 'source', 'probe', 'install', 'desktop-source', 'desktop-probe',
+                        'desktop-install', 'capacity', 'missing', 'busy-probe', 'busy-install', 'busy-deploy',
+                        'busy-wizard', 'existing', 'mounted'):
             for index, device in enumerate(('/dev/sda', '/dev/sdb')):
                 for action, reason in (('write', 'SHA-256'), ('truncate', 'size')):
-                    with self.subTest(attempt=attempt, device=device, action=action), \
-                            self.assertRaisesRegex(RuntimeError, f'{device} {reason} changed'):
-                        self.run_preflight(attempt=attempt, damage=(index, action))
+                    with self.subTest(attempt=attempt, device=device, action=action):
+                        with self.assertRaises(RuntimeError) as failure:
+                            self.run_preflight(attempt=attempt, damage=(index, action))
+                        self.assertEqual(str(failure.exception), f'{self.refused_command}: {device} {reason} changed')
+                        self.guest.poweroff.assert_not_called()
+            if attempt.startswith('busy-'):
+                for text in ('', 'replaced', 'occupied\nextra'):
+                    with self.subTest(attempt=attempt, text=text), self.assertRaisesRegex(RuntimeError, 'obstacle'):
+                        self.run_preflight(attempt=attempt, obstacle=text)
+                continue
+            if attempt == 'mounted':
+                continue
             for cmd, reason in (('mount', 'leftover mount'), ('ls /', 'left /install behind')):
                 with self.subTest(attempt=attempt, cmd=cmd), self.assertRaisesRegex(RuntimeError, reason):
                     self.run_preflight(attempt=attempt, leftover=cmd)
 
-    def test_first_disk_write_at_shutdown(self):
-        with self.assertRaisesRegex(RuntimeError, '/dev/sda SHA-256 changed'):
-            self.run_preflight('write')
+    def test_mounted_refusal_preserves_only_readonly_partition(self):
+        for mounts in ('', self.readonly.replace('ro', 'rw'), self.readonly.replace('sdb2', 'sda2'),
+                       self.readonly.replace('/mnt', '/install'), self.readonly + '\n/dev/sda2 on /tmp type ext2 (ro)'):
+            with self.subTest(mounts=mounts), self.assertRaisesRegex(RuntimeError, 'missing|leftover mount'):
+                self.run_preflight(mounts=mounts)
 
-    def test_first_disk_truncated_at_shutdown(self):
-        with self.assertRaisesRegex(RuntimeError, '/dev/sda size changed'):
-            self.run_preflight('truncate')
+    def test_busy_wizard_allows_only_target_announcement_before_refusal(self):
+        for output in (self.busy_wizard.replace('Installing on /dev/sdb', 'Installing on /dev/sda'),
+                       self.busy_wizard + '\nInstalling on /dev/sdb', self.busy_wizard + '\nGPT: writing'):
+            with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, 'started installation work'):
+                self.run_preflight(attempt='busy-wizard', output=output)
+
+    def test_both_disks_at_shutdown(self):
+        for index, device in enumerate(('/dev/sda', '/dev/sdb')):
+            for action, reason in (('write', 'SHA-256'), ('truncate', 'size')):
+                with self.subTest(device=device, action=action), \
+                        self.assertRaisesRegex(RuntimeError, f'after shutdown: {device} {reason} changed'):
+                    self.run_preflight(shutdown_damage=(index, action))
 
 
 class InstalledCLI(unittest.TestCase):

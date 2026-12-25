@@ -988,8 +988,10 @@ Najpierw sprawdza `--verify-source`, `--preflight --disk /dev/sdb` oraz
 `--install --disk /dev/sdb --confirm-erase /dev/sdb` z `--profile desktop`.
 Każda próba musi zwrócić kod `1`, wskazać pełne ISO i brak `usr/bin/startx`,
 bez rozpoczęcia zapisu GPT, formatowania ani wdrażania plików. Po każdej odmowie
-test sprawdza brak montowań Ext2 i katalogu `/install`, a po serii porównuje
-sumy SHA-256 obrazów `/dev/sda` i `/dev/sdb` z początkowymi.
+w całym scenariuszu, przed kolejnym poleceniem instalatora, host porównuje rozmiar
+i SHA-256 obu obrazów (`/dev/sda`, `/dev/sdb`) z ich wzorcami. Zmiana przerywa test
+z nazwą polecenia, urządzenia i rodzajem zmiany. Domyślnie gość nie może mieć
+montowań Ext2 ani wpisu `/install`.
 
 Po odmowie dla zbyt małego `/dev/sda` test zapisuje `/etc/hostname` w `/tmp/hostname.saved`
 i w RAM gościa zamienia `szpontos-box` na `szpontos-alt` (13 bajtów ze znakiem nowej
@@ -1001,9 +1003,18 @@ i SHA-256 obu obrazów ze stanem początkowym oraz sprawdza brak montowań Ext2 
 Przywraca oryginał także po wyjątku. Jeśli przywracanie również zawiedzie, dopisuje
 informację do pierwotnego błędu.
 
-W tej samej sesji test wymaga sukcesu `--verify-source` i preflight CLI oraz odmowy `--install`
-i `--deploy` przy zajętym `/install`. Po usunięciu przeszkody instaluje CLI przez
-kreator i ponawia preflight na dysku z partycjami oraz z zamontowanym Ext2.
+W tej samej sesji po sukcesie `--verify-source` i preflight CLI test sprawdza brak
+potwierdzenia oraz błędną ścieżkę w CLI i kreatorze. Przy zajętym `/install` każda
+odmowa (`--preflight`, `--install`, `--deploy`, kreator) musi zachować plik z treścią
+`occupied` i końcowym znakiem nowej linii. Kreator może wypisać `Installing on /dev/sdb`
+przed odmową na etapie sprawdzania dostępności celu.
+
+Po usunięciu przeszkody kreator instaluje CLI. Host aktualizuje tylko wzorzec SHA-256
+`/dev/sdb`. Sprawdza odmowę preflight dla istniejących partycji, a potem dla zamontowanej
+partycji, wymagając zachowania jedynego montowania Ext2: `/dev/sdb2 on /mnt type ext2 (ro)`.
+Po wyłączeniu QEMU ponownie kontroluje oba obrazy, nadal względem początkowego wzorca
+dla `/dev/sda`. `make check-installer-m3-host` symuluje zapis jednego bajtu i skrócenie
+każdego obrazu przy każdej odmowie oraz przy wyłączeniu.
 Log: `build/cli/partitions-installer-preflight.log`. `make check-partitions-host`
 sprawdza te same trzy odmowy dla profilu desktop, a także odmowę dla dysku tylko
 do odczytu, wadliwego manifestu i brakującego pliku EFI.
