@@ -165,6 +165,59 @@ class SyncUtility(unittest.TestCase):
         self.assertEqual(failed.stderr, f'sync: {os.strerror(errno.EIO)}\n'.encode())
 
 
+class CopyInterruption(unittest.TestCase):
+    start = 8 * 512
+    end = start + installer.MIB + 512
+
+    def rescue(self, *, writes=(), truncate=False):
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()), patch.multiple(
+                installer, Guest=DEFAULT, UefiGuest=DEFAULT, prepared_gpt=DEFAULT, blank=DEFAULT,
+                adjacent_disk=DEFAULT) as mocks:
+            folder = Path(tmp)
+            neighbor = folder / 'neighbor.img'
+            neighbor.write_bytes(b'adjacent disk')
+            mocks['adjacent_disk'].return_value = neighbor
+            image = folder / 'target.img'
+            with image.open('wb') as disk:
+                disk.truncate(self.end + 512)
+                disk.seek(self.start + 1024 + 56)
+                disk.write(b'\x53\xef\0\0')
+            mocks['prepared_gpt'].return_value = [(1, 8, 'esp'), (8, self.end // 512, 'root')]
+            live = mocks['Guest'].return_value.__enter__.return_value
+            live.interrupt_at.return_value = '\n'.join((*installer.SYSTEM_STAGES[:-2], 'Copied: 1/2 entries',
+                                                      f'SZPONTINSTALL_TEST: {installer.COPY_STOP}'))
+            uefi = mocks['UefiGuest'].return_value
+            guest = uefi.__enter__.return_value
+            guest.boot = ('[BOOT] Cannot mount /dev/sdb2 on /newroot for PARTUUID=root '
+                          '(Read-only file system); using rescue\nSzpontOS UEFI rescue:')
+            guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
+
+            def shutdown(*args):
+                for offset in writes:
+                    installer.flip_byte(image, offset)
+                if truncate:
+                    os.truncate(image, self.end - 1)
+
+            uefi.__exit__.side_effect = shutdown
+            installer.interruption_case(folder / 'boot.iso', folder, *make_firmware(folder), 'copy', installer.COPY_STOP)
+            uefi.__exit__.assert_called_once()
+
+    def test_unchanged_root(self):
+        self.rescue()
+
+    def test_write_within_root(self):
+        for offset in (self.start, self.start + 8192, self.end - 1):
+            with self.subTest(offset=offset), self.assertRaisesRegex(RuntimeError, 'rescue modified incomplete Ext2 root'):
+                self.rescue(writes=[offset])
+
+    def test_writes_outside_root(self):
+        self.rescue(writes=[512, self.start - 1, self.end])
+
+    def test_truncated_root(self):
+        with self.assertRaisesRegex(RuntimeError, f'unexpected EOF in root partition at image byte {self.end - 1}'):
+            self.rescue(truncate=True)
+
+
 class PowerLoss(unittest.TestCase):
     def serial_guest(self, data):
         guest = installer.Guest.__new__(installer.Guest)

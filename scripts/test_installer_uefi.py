@@ -1713,6 +1713,20 @@ def verify_all(iso, image, parts):
             verify_all_from_iso(iso, candidate, variant, esp_changed=esp, root_changed=root)
 
 
+def root_fingerprint(image, root):
+    start = root["start"] * 512
+    end = (root["end"] + 1) * 512
+    digest = hashlib.sha256()
+    with image.open("rb") as disk:
+        disk.seek(start)
+        for offset in range(start, end, MIB):
+            count = min(MIB, end - offset)
+            chunk = disk.read(count)
+            require(len(chunk) == count, f"unexpected EOF in root partition at image byte {offset + len(chunk)}")
+            digest.update(chunk)
+    return digest.digest()
+
+
 def interruption_case(iso, folder, code, template, name, stop):
     phase = f"installer-interruption-{name}"
     print(f"RUN {phase}", flush=True)
@@ -1744,6 +1758,7 @@ def interruption_case(iso, folder, code, template, name, stop):
         with image.open("rb") as disk:
             disk.seek(root["start"] * 512 + 1024 + 56)
             require(disk.read(4) == b"\x53\xef\0\0", "expected dirty Ext2 during copy")
+        root_before = root_fingerprint(image, root)
     else:
         guid = inspect(iso.parent, image, folder, committed=stop is None)[1]["partuuid"]
         if stop == COMMIT_STOP:
@@ -1769,6 +1784,8 @@ def interruption_case(iso, folder, code, template, name, stop):
             check_rescue(guest, f"[BOOT] Missing or invalid {MARKER} for PARTUUID={guid}; using rescue")
         else:
             check_disk_boot(guest, guid, "/dev/sdb2")
+    if stop == COPY_STOP:
+        require(root_fingerprint(image, root) == root_before, f"{phase}: rescue modified incomplete Ext2 root")
     require(fingerprint(neighbor) == untouched, f"{phase}: UEFI boot changed adjacent disk")
     print(f"PASS {phase} without ISO", flush=True)
 
