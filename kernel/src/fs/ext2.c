@@ -204,10 +204,14 @@ static int ext2_bitmap_bit(ext2_fs_t *fs, uint32_t bitmap_block, uint32_t bit,
 
 static int ext2_alloc_block(ext2_fs_t *fs, uint32_t *out) {
     if (!fs || !out || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
+    /* Writable mounts validate both levels of counters against the bitmaps. */
+    if (!fs->sb.s_free_blocks_count) return ENOSPC_ERR;
     for (uint32_t group = 0; group < fs->group_count; ++group) {
+        ext2_group_desc_t *gd = &fs->group_descs[group];
+        if (!gd->bg_free_blocks_count) continue;
         uint32_t count = ext2_group_blocks(fs, group);
-        if (!count || !fs->group_descs[group].bg_block_bitmap) continue;
-        buffer_t *buf = bread(fs->dev, fs->group_descs[group].bg_block_bitmap, fs->block_size);
+        if (!gd->bg_block_bitmap || gd->bg_free_blocks_count > count) return EIO_ERR;
+        buffer_t *buf = bread(fs->dev, gd->bg_block_bitmap, fs->block_size);
         if (!buf) return EIO_ERR;
         uint32_t bit = count;
         for (uint32_t i = 0; i < count; ++i) {
@@ -218,14 +222,14 @@ static int ext2_alloc_block(ext2_fs_t *fs, uint32_t *out) {
         }
         if (bit == count) {
             brelse(buf);
-            continue;
+            return EIO_ERR;
         }
         buf->data[bit >> 3] |= (uint8_t)(1U << (bit & 7));
         buf->dirty = true;
         int rc = bwrite(buf);
         brelse(buf);
         if (rc) return rc;
-        fs->group_descs[group].bg_free_blocks_count--;
+        gd->bg_free_blocks_count--;
         fs->sb.s_free_blocks_count--;
         rc = ext2_sync_group(fs, group);
         if (!rc) rc = ext2_sync_super(fs);
@@ -238,7 +242,7 @@ static int ext2_alloc_block(ext2_fs_t *fs, uint32_t *out) {
         }
         return 0;
     }
-    return ENOSPC_ERR;
+    return EIO_ERR; /* Superblock advertised space but no group did. */
 }
 
 static int ext2_free_block(ext2_fs_t *fs, uint32_t block_no) {
@@ -260,12 +264,15 @@ static int ext2_free_block(ext2_fs_t *fs, uint32_t block_no) {
 
 static int ext2_alloc_inode(ext2_fs_t *fs, uint16_t mode, uid_t uid, gid_t gid, uint32_t *out) {
     if (!fs || !out || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
+    if (!fs->sb.s_free_inodes_count) return ENOSPC_ERR;
     for (uint32_t group = 0; group < fs->group_count; ++group) {
-        if (!fs->group_descs[group].bg_inode_bitmap) continue;
-        buffer_t *buf = bread(fs->dev, fs->group_descs[group].bg_inode_bitmap, fs->block_size);
-        if (!buf) return EIO_ERR;
+        ext2_group_desc_t *gd = &fs->group_descs[group];
+        if (!gd->bg_free_inodes_count) continue;
         uint32_t count = MIN(fs->sb.s_inodes_per_group,
                              fs->sb.s_inodes_count - group * fs->sb.s_inodes_per_group);
+        if (!gd->bg_inode_bitmap || gd->bg_free_inodes_count > count) return EIO_ERR;
+        buffer_t *buf = bread(fs->dev, gd->bg_inode_bitmap, fs->block_size);
+        if (!buf) return EIO_ERR;
         uint32_t bit = count;
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t ino = group * fs->sb.s_inodes_per_group + i + 1;
@@ -277,14 +284,14 @@ static int ext2_alloc_inode(ext2_fs_t *fs, uint16_t mode, uid_t uid, gid_t gid, 
         }
         if (bit == count) {
             brelse(buf);
-            continue;
+            return EIO_ERR;
         }
         buf->data[bit >> 3] |= (uint8_t)(1U << (bit & 7));
         buf->dirty = true;
         int rc = bwrite(buf);
         brelse(buf);
         if (rc) return rc;
-        fs->group_descs[group].bg_free_inodes_count--;
+        gd->bg_free_inodes_count--;
         fs->sb.s_free_inodes_count--;
         rc = ext2_sync_group(fs, group);
         if (!rc) rc = ext2_sync_super(fs);
@@ -302,7 +309,7 @@ static int ext2_alloc_inode(ext2_fs_t *fs, uint16_t mode, uid_t uid, gid_t gid, 
         *out = ino;
         return 0;
     }
-    return ENOSPC_ERR;
+    return EIO_ERR; /* Superblock advertised inodes but no group did. */
 }
 
 static int ext2_free_inode_number(ext2_fs_t *fs, uint32_t ino) {

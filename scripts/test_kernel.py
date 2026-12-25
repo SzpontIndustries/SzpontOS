@@ -281,7 +281,9 @@ def main():
             limited = folder / f"inodes-{block}.img"
             with limited.open("xb") as f:
                 f.truncate(8 * 1024 * 1024)
+            # Two groups of 16 inodes: filling the second must skip the full first group.
             subprocess.run([tool("mke2fs"), "-q", "-t", "ext2", "-b", str(block), "-I", "256", "-N", "32",
+                            "-g", str(4 * 1024 * 1024 // block),
                             "-O", "none,filetype,sparse_super,large_file", "-E", "root_owner=0:0", limited],
                            check=True, timeout=30)
             run(iso, machine, cpus, image, limited, block, verify_only=True)

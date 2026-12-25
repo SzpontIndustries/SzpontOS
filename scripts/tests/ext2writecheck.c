@@ -249,9 +249,11 @@ static int fill_inodes(void) {
     CHECK(!check_document(document, old.st_ino, original, sizeof(original) - 1));
     CHECK(!statfs("/mnt", &fs) && !fs.f_ffree && fs.f_bfree == full.f_bfree);
 
-    CHECK(!unlink("/mnt/i0"));
+    struct stat released;
+    CHECK(!stat("/mnt/i0", &released) && !unlink("/mnt/i0"));
     CHECK(!statfs("/mnt", &fs) && fs.f_ffree == 1 && fs.f_bfree == full.f_bfree);
     CHECK(!retry_document(old.st_ino));
+    CHECK(!stat(document, &st) && st.st_ino == released.st_ino);
     for (unsigned i = 1; i < count; ++i) {
         snprintf(path, sizeof(path), "/mnt/i%u", i);
         CHECK(!unlink(path));
@@ -267,7 +269,14 @@ static int recover_document(int reserve, size_t bs, ino_t ino) {
     struct statfs before, after;
     struct stat st;
 
-    /* check_indirect left no free blocks. Release just one direct block. */
+    /* Reclaim the only free block, then release it again for the save. */
+    off_t last = sizeof(replacement) - 1;
+    CHECK(!check_enospc(reserve, last + bs, sizeof(replacement), 0));
+    CHECK(!ftruncate(reserve, last));
+    CHECK(!fstatfs(reserve, &before) && before.f_bfree == 1);
+    CHECK(pwrite(reserve, "R", 1, last) == 1);
+    CHECK(!fstatfs(reserve, &after) && !after.f_bfree);
+    CHECK(pread(reserve, data, 1, last) == 1 && data[0] == 'R');
     CHECK(!ftruncate(reserve, sizeof(replacement) - bs));
     CHECK(!fstatfs(reserve, &before) && before.f_bfree == 1);
     int fd = open(temporary, O_CREAT | O_EXCL | O_RDWR, 0600);
