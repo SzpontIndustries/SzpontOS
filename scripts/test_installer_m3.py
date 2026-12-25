@@ -173,6 +173,31 @@ class M3Desktop(unittest.TestCase):
         self.assertEqual(failed['status'], 'FAIL')
         self.assertCountEqual(failed['artifacts'], map(str, paths))
 
+    @patch.object(installer, 'desktop_boot', installer.desktop_boot)
+    @patch.object(installer, 'desktop_iso_wizard')
+    @patch.object(installer, 'check_desktop_payload')
+    @patch.object(installer, 'verify_all_from_iso')
+    @patch.object(installer, 'boot_installed_desktop')
+    def test_desktop_verification_failure(self, boot, verify, payload, wizard):
+        paths = [self.build / f'partitions-installer-verify-all-desktop.{suffix}' for suffix in ('log', 'json')]
+
+        def fail(iso, image, variant, *, profile):
+            wizard.assert_called_once_with(self.iso, image, image.parent, 'desktop')
+            payload.assert_called_once_with(self.iso, image.parent / 'root.img')
+            self.assertEqual((iso, variant, profile), (self.iso, 'desktop', 'desktop'))
+            for path in paths:
+                path.touch()
+            raise RuntimeError('incomplete desktop verification')
+
+        verify.side_effect = fail
+        with self.assertRaisesRegex(SystemExit, '^FAIL M3 desktop-uefi: incomplete desktop verification'):
+            self.qualify('--desktop')
+        boot.assert_not_called()
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage']), ('FAIL', 'desktop-uefi'))
+        failed, = report['stages']
+        self.assertCountEqual(failed['artifacts'], map(str, paths))
+
     def test_desktop_input_changes(self):
         for kind, path in self.files.items():
             with self.subTest(kind=kind):

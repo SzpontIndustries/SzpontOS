@@ -291,6 +291,12 @@ Przy każdej niezgodności najpierw zabezpiecz dane. Do diagnostyki użyj tego s
 
 Jeśli znacznika zatwierdzenia brakuje lub jest niepoprawny, `Recovery:` wskazuje niezatwierdzoną instalację Ext2, nawet gdy wymagane pliki są zgodne z ISO. Przy równoczesnej niezgodności ESP wskazuje też tę partycję. Nie twórz znacznika ręcznie.
 
+### Kwalifikacja desktopu przed pierwszym rozruchem
+
+Po instalacji z pełnego ISO `make check-installer-desktop-uefi` ponownie uruchamia system live z tego samego ISO. Przed pierwszym rozruchem z dysku test dwukrotnie wykonuje `/usr/bin/szpontinstall --verify-all --disk /dev/sda --profile desktop`. Obie próby muszą zwrócić `0`, wypisać dokładnie jedną linię `File comparison profile: desktop`, potwierdzić `ESP: match`, `Ext2: match` i zgodność znacznika oraz `fstab` z PARTUUID. Obie liczby w końcowym `Verified: N/N entries` muszą odpowiadać liczbie wpisów manifestu desktopowego.
+
+Przed pierwszą i po drugiej próbie test sprawdza diagnozę i wskazówki `--inspect`. Po każdej operacji sprawdza usunięcie montowania i katalogu `/install` oraz niezmienność obrazu dysku. Po wyłączeniu gościa ponownie porównuje odcisk obrazu. Błąd zatrzymuje próbę rozruchu z dysku. Raport `m3-report.json` wskazuje log `partitions-installer-verify-all-desktop.log` i metadane sesji `.json`.
+
 ## Generator obrazu CLI na hoście
 
 Na Linuksie uruchom `bash scripts/setup_linux.sh` (instalacja pakietów używa `sudo`).

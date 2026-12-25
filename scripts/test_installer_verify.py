@@ -1,7 +1,10 @@
 """Host regressions for installer --verify console responses."""
+from io import BytesIO
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
@@ -162,7 +165,8 @@ class AllVerificationTest(unittest.TestCase):
             self.assertEqual((base, layout, mutate), (image, parts, mutate_content))
             candidate.write_bytes(base.read_bytes()[:-1] + b"X")
 
-        def session(iso, name, images, sector):
+        def session(iso, name, images, sector, *, desktop):
+            self.assertFalse(desktop)
             variant, esp, root = next(cases)
             self.assertEqual(name, f"installer-verify-all-{variant}")
             self.assertFalse(any(path.exists() for path in copies))
@@ -178,7 +182,7 @@ class AllVerificationTest(unittest.TestCase):
             self.assertEqual(disk.read_bytes(), expected)
             guest = guest_class.return_value.__enter__.return_value
             initial = [] if root else self.inspection
-            guest.command.side_effect = initial + [self.response(esp, root), *self.cleanup] * 2 + [COMMITTED, *self.cleanup]
+            guest.command.side_effect = initial + [self.response(esp, root), *self.cleanup] * 2 + self.inspection
             return guest_class.return_value
 
         boot.side_effect = change_root
@@ -234,10 +238,54 @@ class AllVerificationTest(unittest.TestCase):
             guest.command.side_effect = self.inspection + attempt + second
             with self.assertRaises(RuntimeError):
                 verify_all_from_iso(None, image, "valid")
-        guest.command.side_effect = self.inspection + attempt * 2 + [COMMITTED, *self.cleanup]
+        guest.command.side_effect = self.inspection + attempt * 2 + self.inspection
         guest.poweroff.side_effect = lambda: image.write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "changed the valid disk"):
             verify_all_from_iso(None, image, "valid")
+
+    @patch("test_installer_uefi.Guest")
+    def test_desktop_full_iso(self, guest_class):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        iso, image = folder / "full.iso", folder / "installed.img"
+        image.write_bytes(b"base")
+        with tarfile.open(folder / "initramfs.tar", "w") as live:
+            for path, count in (("etc/szpontinstall.manifest", 123), ("szpontinstall/cli.manifest", 42)):
+                header = struct.pack("<8sII", b"SZDEP001", count, 0)
+                member = tarfile.TarInfo(path)
+                member.size = len(header)
+                live.addfile(member, BytesIO(header))
+
+        guest = guest_class.return_value.__enter__.return_value
+        profile = "File comparison profile: desktop"
+        output = self.response(False, False).replace(PROFILE, profile)
+        responses = self.inspection + [output, *self.cleanup] * 2 + self.inspection
+
+        def verify(lines):
+            guest.command.side_effect = lines
+            verify_all_from_iso(iso, image, "desktop", profile="desktop")
+
+        verify(responses)
+        guest_class.assert_called_once_with(iso, "installer-verify-all-desktop", [image], 512, desktop=True)
+        cleanup = [call("mount"), call("ls /")]
+        inspect = [call(INSPECT), *cleanup]
+        command = "/usr/bin/szpontinstall --verify-all --disk /dev/sda --profile desktop"
+        self.assertEqual(guest.command.call_args_list,
+                         inspect + [call(command, status=0, timeout=900), *cleanup] * 2 + inspect)
+        guest.poweroff.assert_called_once_with()
+
+        for index, wrong in ((3, output.replace(profile, PROFILE)), (6, output + "\n" + profile),
+                             (6, output.replace(DONE, "Verified: 122/123 entries")),
+                             (3, output.replace(DONE, "Verified: 42/42 entries")),
+                             (6, output.replace(COMMITTED, MISSING)), (7, "/dev/sda2 on /install type ext2"),
+                             (8, "bin install"), (9, COMMITTED), (9, self.inspection[0] + " ; ls")):
+            with self.subTest(index=index, wrong=wrong), self.assertRaises(RuntimeError):
+                invalid = responses.copy()
+                invalid[index] = wrong
+                verify(invalid)
+
+        guest.poweroff.side_effect = lambda: image.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError, "changed the desktop disk"):
+            verify(responses)
 
 
 class VerificationTest(unittest.TestCase):

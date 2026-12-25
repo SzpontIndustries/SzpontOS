@@ -370,6 +370,7 @@ def check_desktop_payload(iso, root):
 def desktop_install(iso, image, folder):
     guid = desktop_iso_wizard(iso, image, folder, "desktop")
     check_desktop_payload(iso, folder / "root.img")
+    verify_all_from_iso(iso, image, "desktop", profile="desktop")
     print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
     return guid
 
@@ -735,14 +736,14 @@ def check_verification(guest, *, status, diagnosis, comparison, additional=None)
     check_iso_cleanup(guest, VERIFY)
 
 
-def check_root_output(output, diagnosis, comparison, additional=None):
+def check_root_output(output, diagnosis, comparison, additional=None, *, profile="cli", expected_count=None):
     check_diagnosis(output, diagnosis, additional=additional)
     expected_errors = {
         "failed": [f"szpontinstall: /install{INIT}: content verification failed"],
         "etc-mode": ["szpontinstall: /install/etc: mode or owner verification failed"],
     }
     lines = output.splitlines()
-    require([line for line in lines if "File comparison profile:" in line] == ["File comparison profile: cli"], output)
+    require([line for line in lines if "File comparison profile:" in line] == [f"File comparison profile: {profile}"], output)
     bad_fstab = INSPECTION_MESSAGES["invalid-fstab"] in (diagnosis, additional)
     explanation = "File comparison requires a matching root entry in /etc/fstab."
     require(lines.count(explanation) == int(bad_fstab), output)
@@ -759,6 +760,9 @@ def check_root_output(output, diagnosis, comparison, additional=None):
         require(len(starts) == 1 and re.fullmatch(r"Verifying \d+ bytes on /dev/sda2\.\.\.", starts[0]), output)
         if comparison == "match":
             require(progress and re.fullmatch(r"Verified: ([1-9]\d*)/\1 entries", progress[-1]), output)
+            if expected_count is not None:
+                expected = f"Verified: {expected_count}/{expected_count} entries"
+                require(progress[-1] == expected, f"expected {expected}\n{output}")
     require(not any(stage in output for stage in COMMIT_STAGES), output)
 
 
@@ -868,7 +872,7 @@ def verify_esp(iso, image, parts):
             verify_esp_from_iso(iso, candidate, variant, guid)
 
 
-def check_all_output(output, esp_changed, root_changed, *, uncommitted=False):
+def check_all_output(output, esp_changed, root_changed, *, uncommitted=False, profile="cli", expected_count=None):
     root_mismatch = root_changed or uncommitted
     expected = [f"/dev/sda: ESP: {'mismatch' if esp_changed else 'match'}",
                 f"/dev/sda: Ext2: {'mismatch' if root_mismatch else 'match'}"]
@@ -889,31 +893,41 @@ def check_all_output(output, esp_changed, root_changed, *, uncommitted=False):
             f"expected exactly one {recovery}\n{output}")
     root = "\n".join(line for line in lines if line not in checks)
     diagnosis = UNCOMMITTED if uncommitted else INSPECTION_MESSAGES["committed"]
-    check_root_output(root, diagnosis, "failed" if root_changed else "match")
+    check_root_output(root, diagnosis, "failed" if root_changed else "match",
+                      profile=profile, expected_count=expected_count)
 
 
-def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False):
+def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False, profile="cli"):
+    require(profile in ("cli", "desktop"), f"unknown verification profile: {profile}")
+    desktop = profile == "desktop"
+    command = VERIFY_ALL + " --profile desktop" if desktop else VERIFY_ALL
+    count = None
+    if desktop:
+        with tarfile.open(iso.parent / "initramfs.tar") as live:
+            count = manifest_count(live, profile)
     before = fingerprint(image)
-    with Guest(iso, f"installer-verify-all-{variant}", [image], 512) as guest:
+    with Guest(iso, f"installer-verify-all-{variant}", [image], 512, desktop=desktop) as guest:
         def check_read_only(command):
             check_iso_cleanup(guest, command)
             require(fingerprint(image) == before, f"{command} changed the {variant} disk: {guest.log}")
 
-        if not root_changed:
+        def inspect_committed():
             output = guest.command(INSPECT)
             check_diagnosis(output, INSPECTION_MESSAGES["committed"])
-            hints = [line for line in output.splitlines() if "Next step:" in line or "--verify-all" in line]
-            require(hints == verification_hints("/dev/sda"), f"expected exactly one Next step: and desktop command\n{output}")
+            if not root_changed:
+                hints = [line for line in output.splitlines() if "Next step:" in line or "--verify-all" in line]
+                require(hints == verification_hints("/dev/sda"), f"expected exactly one Next step: and desktop command\n{output}")
             check_read_only(INSPECT)
 
-        # Run the validated command by absolute path, never arbitrary guest output.
+        if not root_changed:
+            inspect_committed()
+        # Use only the host-selected command, never the guest's hints.
         for _ in range(2):
-            output = guest.command(VERIFY_ALL, status=int(esp_changed or root_changed), timeout=300)
-            check_all_output(output, esp_changed, root_changed)
-            check_read_only(VERIFY_ALL)
+            output = guest.command(command, status=int(esp_changed or root_changed), timeout=900 if desktop else 300)
+            check_all_output(output, esp_changed, root_changed, profile=profile, expected_count=count)
+            check_read_only(command)
         # A fresh read-only mount must still be possible after the second check.
-        check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES["committed"])
-        check_read_only(INSPECT)
+        inspect_committed()
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO verification changed the {variant} disk: {guest.log}")
     print(f"PASS repeated read-only ISO ESP and Ext2 verification: {variant}", flush=True)
