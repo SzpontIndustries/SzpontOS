@@ -55,11 +55,15 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
 
 namespace {
 
-enum class Conflict { None, Deleted, Unavailable, Created, Contents, Replaced, Ownership, Permissions, MultipleLinks };
+enum class Conflict {
+    None, Deleted, Unavailable, Created, Contents, Replaced, Ownership, Permissions, SpecialBits, MultipleLinks
+};
 
 Conflict replacement_conflict(const Destination &target) {
     if (target.state == FileResult::Missing) return Conflict::None;
     if (target.state != FileResult::Ok) return Conflict::Unavailable;
+    // Never transfer special permissions to a new inode or silently discard them.
+    if (target.expected.st_mode & (S_ISUID | S_ISGID | S_ISVTX)) return Conflict::SpecialBits;
     // rename would detach this name from the other names for the same inode.
     return target.expected.st_nlink > 1 ? Conflict::MultipleLinks : Conflict::None;
 }
@@ -73,7 +77,7 @@ Conflict classify(const Destination &current, const std::string &before, const s
     if (current.before != before) return Conflict::Contents;
     if (!same_file(current.expected, *identity)) return Conflict::Replaced;
     if (!same_ownership(current.expected, *identity)) return Conflict::Ownership;
-    if ((current.expected.st_mode & 0777) != (identity->st_mode & 0777)) return Conflict::Permissions;
+    if ((current.expected.st_mode & 07777) != (identity->st_mode & 07777)) return Conflict::Permissions;
     return sync_only ? Conflict::None : replacement_conflict(current);
 }
 
@@ -108,8 +112,12 @@ bool report_conflict(Conflict conflict, Phase phase, std::string &error) {
         reason = opened ? "file ownership changed on disk" : "destination ownership changed";
         break;
     case Conflict::Permissions:
-        error = "File permissions changed. Use Save as to keep your edits.";
+        error = "File permissions changed. Use Save as with a new name to keep your edits.";
         reason = opened ? "file permissions changed on disk" : "destination permissions changed";
+        break;
+    case Conflict::SpecialBits:
+        error = "The file has special permission bits. Use Save as with a new name to keep your edits.";
+        reason = opened ? "file has special permission bits" : "destination has special permission bits";
         break;
     case Conflict::MultipleLinks:
         error = "The file has multiple hard links. Use Save as with a new name to keep your edits.";

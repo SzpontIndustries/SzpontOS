@@ -73,6 +73,14 @@ Po usunięciu dodatkowego dowiązania Ctrl+S znów zapisuje dokument. Przy
 `sync_pending` bez dalszych zmian Ctrl+S może ponowić samo `fsync` katalogu
 nawet z dodatkowym dowiązaniem, bo nie zastępuje pliku.
 
+Test sprawdza osobno `S_ISUID`, `S_ISGID` i `S_ISVTX`. Ctrl+S i „Save as”
+odmawiają zastąpienia pliku z takim bitem i sugerują zapis pod nową nazwą.
+Zmiana samego bitu po otwarciu dokumentu lub pobraniu migawki `Destination`
+powoduje konflikt uprawnień. Oryginał zachowuje treść, inode, UID, GID i pełny
+tryb. Nie pozostaje plik `.szpontedit-*`, a bufor można odzyskać pod nową
+nazwą z trybem `0600`. Ponowienie samego `fsync` katalogu jest możliwe tylko
+przy zgodnym stanie dokumentu, w tym bitach specjalnych.
+
 Wynik `PASS` dotyczy operacji na plikach i stanu
 dokumentu używanego przez GUI; test nie uruchamia X11 ani QEMU.
 
@@ -287,17 +295,17 @@ SzpontEdit otwiera cel z `O_NOFOLLOW`, pobiera typ, rozmiar, tryb, UID, GID, lic
 `fstat` na deskryptorze używanym do odczytu i pilnuje limitu także podczas
 czytania. Ctrl+S porównuje właściciela i grupę ze stanem z otwarcia lub ostatniego
 zastąpienia pliku. Edytor zapisuje bufor do prywatnego pliku `mkstemp` (`0600`), a następnie
-ponownie odczytuje cel i porównuje tożsamość, treść, UID, GID oraz bity dostępu (`0777`) ze stanem
+ponownie odczytuje cel i porównuje tożsamość, treść, UID, GID oraz pełny tryb uprawnień (`07777`) ze stanem
 sprzed potwierdzenia. Przy konflikcie zamyka i usuwa plik tymczasowy, zachowując
 bufor. Przed `fchmod` i po `fsync` sprawdza przez `fstat`, czy plik tymczasowy
 ma ten sam UID i GID co istniejący cel. Niezgodność powoduje osobny komunikat
 o konflikcie własności i odmowę `rename`. Dla nowego celu nie ma tego ograniczenia.
-Po udanej walidacji celu edytor przywraca jego tryb przez `fchmod`,
+Po udanej walidacji istniejącego celu edytor kopiuje tylko bity `0777` przez `fchmod`,
 wykonuje `fsync` i pobiera tożsamość pliku tymczasowego przez `fstat` przed
 zamknięciem deskryptora. Po udanym zapisie używa jej przy kolejnym Ctrl+S,
 ponieważ własny `rename` też zmienia inode. Porównanie nie jest atomowe
-z `rename`: nie wyklucza późniejszej zmiany, ponownego użycia tego samego
-numeru inode ani zmian samych bitów specjalnych.
+z `rename`: nie wyklucza późniejszej zmiany ani ponownego użycia tego samego
+numeru inode.
 
 Test sprawdza zewnętrzny wiersz `base-<UUID>` i rozmiar przed Ctrl+S, po odmowie oraz po
 zapisaniu obu wierszy bufora przez Ctrl+Shift+S do `/home/szpont/recovered.txt`.

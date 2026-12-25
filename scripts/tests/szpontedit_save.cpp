@@ -266,6 +266,60 @@ static void hard_link_conflicts() {
     intact(updated);
 }
 
+static void special_bit_conflicts(mode_t bit) {
+    put("special", "original");
+    put("ordinary", "source");
+    assert(chmod("special", 0640) == 0);
+    Destination plain("special"), source("ordinary");
+    Document opened{plain.path, plain.before, plain.expected};
+    Document other{source.path, source.before, source.expected};
+    assert(chmod("special", 0640 | bit) == 0);
+    Destination special("special");
+    assert((special.expected.st_mode & 07777) == (0640 | bit));
+    Document reopened{special.path, special.before, special.expected};
+    const std::string edits = "unsaved edits";
+    std::string error;
+    auto reject = [&](Document &doc, const Destination &target, const char *reason) {
+        auto prior = doc;
+        error.clear();
+        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(error.find(reason) != std::string::npos && error.find("Save as with a new name") != std::string::npos);
+        assert(doc.dirty(edits) && doc.path == prior.path && doc.saved == prior.saved);
+        assert(same_file(doc.identity, prior.identity) && same_ownership(doc.identity, prior.identity));
+        assert(doc.identity.st_mode == prior.identity.st_mode && doc.sync_pending == prior.sync_pending);
+        check(reopened, special.path, special.before, false);
+        check(other, source.path, source.before, false);
+        for (const auto &entry : std::filesystem::directory_iterator("."))
+            assert(entry.path().filename().string().find(".szpontedit-") != 0);
+    };
+    reject(reopened, special, "special permission bits");
+    reject(other, special, "special permission bits");
+    reject(opened, special, "permissions changed");
+    reject(opened, plain, "permissions changed");
+    reject(other, plain, "permissions changed");
+
+    int dirs_before = directories, files_before = files;
+    opened.sync_pending = true;
+    error.clear();
+    assert(opened.save(special, opened.saved, error) == StoreResult::Rejected);
+    assert(opened.sync_pending && directories == dirs_before && files == files_before);
+    reopened.sync_pending = true;
+    error.clear();
+    assert(reopened.save(special, reopened.saved, error) == StoreResult::Saved);
+    assert(directories == dirs_before + 1 && files == files_before);
+    check(reopened, special.path, special.before, false);
+
+    for (auto doc : {reopened, other}) {
+        error.clear();
+        assert(doc.save(Destination("private-copy"), edits, error) == StoreResult::Saved);
+        check(doc, "private-copy", edits, false);
+        assert((doc.identity.st_mode & 07777) == 0600 && !same_file(doc.identity, special.expected));
+        check(reopened, special.path, special.before, false);
+        assert(unlink("private-copy") == 0);
+    }
+    assert(unlink("special") == 0);
+}
+
 static void ownership_conflicts(Change change) {
     put("source", "old");
     put("existing", "other");
@@ -357,6 +411,7 @@ int main() {
     recover_deleted();
     recover_symlink();
     hard_link_conflicts();
+    for (mode_t bit : {S_ISUID, S_ISGID, S_ISVTX}) special_bit_conflicts(bit);
     ownership_conflicts(Change::Uid);
     ownership_conflicts(Change::Gid);
     recover_denied();
