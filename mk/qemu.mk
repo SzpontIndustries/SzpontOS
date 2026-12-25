@@ -42,6 +42,17 @@ run-installer: iso-cli
 run-installed:
 	@python3 scripts/run_installer_qemu.py "$(INSTALLER_DIR)"
 
+.PHONY: run-installer-desktop run-installed-desktop check-persistent-desktop
+DESKTOP_INSTALLER_DIR ?= installer-uefi-desktop
+run-installer-desktop: $(ISO_IMAGE)
+	@python3 scripts/run_installer_qemu.py "$(DESKTOP_INSTALLER_DIR)" --desktop --iso "$(ISO_IMAGE)"
+
+run-installed-desktop:
+	@python3 scripts/run_installer_qemu.py "$(DESKTOP_INSTALLER_DIR)" --desktop
+
+check-persistent-desktop: $(ISO_IMAGE)
+	@python3 scripts/test_persistent_desktop.py "$(ISO_IMAGE)"
+
 # Run in graphical QEMU with GDB debug stub
 debug: $(ISO_IMAGE)
 	@./scripts/run_qemu.sh $(ISO_IMAGE) --debug

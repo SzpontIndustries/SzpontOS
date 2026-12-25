@@ -167,7 +167,8 @@ def check_appearance(guest, size, scale_200):
     time.sleep(1.0)
     light = guest.capture("login-light")
     assert brightness(light, .17, .14) > brightness(dark, .17, .14) + 360, "Greeter theme did not change"
-    for _ in range(3):
+    # Live greeter: theme -> power -> installer -> accounts -> password.
+    for _ in range(4):
         guest.key("tab")
     guest.type("incorrect")
     guest.key("ret")

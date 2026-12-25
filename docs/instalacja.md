@@ -13,7 +13,13 @@ Podłącz pusty dysk o pojemności co najmniej 8706 MiB. Jeśli chcesz
 utworzyć gotowy plik obrazu bez uruchamiania instalatora w gościu, przejdź do
 [generatora na hoście](#generator-obrazu-cli-na-hoście).
 
-Na desktopowym ISO możesz otworzyć **SzpontOS Installer** z menu aplikacji.
+W QEMU `make run-installer-desktop` podłącza pełne ISO oraz osobny dysk
+`installer-uefi-desktop/system.raw`. Na ekranie logowania live wybierz
+**Install SzpontOS (F8)**. Po zamknięciu okna poczekaj na powrót ekranu
+logowania z wynikiem bieżącej próby. Po **Installation verified** wyłącz
+system przez **Power → Power off**. Uruchom `make run-installed-desktop`
+bez ISO. Oba cele akceptują ten sam parametr `DESKTOP_INSTALLER_DIR=...`.
+
 Aby odczytać kod zakończenia, uruchom instalator jako root w terminalu X11.
 Wykonaj całą linię i pozostaw terminal otwarty:
 
@@ -45,7 +51,7 @@ aby rozpocząć instalację.
   brak pełnego wyniku końcowego wykluczają automatyczny powrót do wyboru.
 - **Wynik:** Esc zamyka okno.
 
-Poczekaj na powrót do powłoki. Nawet po zamknięciu okna instalator czeka na
+Przy uruchomieniu w terminalu poczekaj na powrót do powłoki. Nawet po zamknięciu okna instalator czeka na
 zakończenie procesu roboczego i sprawdza jego status oraz końcowy komunikat.
 `echo $?` natychmiast wypisze kod zakończenia tego uruchomienia instalatora:
 

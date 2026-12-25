@@ -72,6 +72,16 @@ class ToolTests(unittest.TestCase):
             launch()
         self.assertFalse(directory.exists())
         live = launch("--iso", str(iso))
+        self.assertEqual(live[live.index('-display') + 1], 'none')
+        gui_live = launch('--desktop', '--iso', str(iso))
+        gui_disk = launch('--desktop')
+        for command in (gui_live, gui_disk):
+            self.assertEqual(command[command.index('-display') + 1], 'default')
+            self.assertEqual(command[command.index('-vga') + 1], 'virtio')
+            self.assertIn('q35,i8042=on', command)
+            self.assertTrue(any('vm,,1/system.raw' in arg for arg in command))
+        self.assertTrue(any('ide-cd' in arg and 'bootindex=1' in arg for arg in gui_live))
+        self.assertFalse(any('ide-cd' in arg or 'media=cdrom' in arg for arg in gui_disk))
         self.assertTrue(any("ide-cd" in arg and "bootindex=1" in arg for arg in live))
         disk = directory / "system.raw"
         variables = directory / "OVMF_VARS.fd"

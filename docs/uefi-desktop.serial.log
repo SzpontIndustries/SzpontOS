@@ -1,0 +1,45 @@
+# 2026-12-25 | 55781f9 + desktop launcher and popup focus changes
+# QEMU 10.0.2 q35, OVMF, VirtIO VGA, 4 vCPU, 2 GiB RAM. Selected COM1 lines, ANSI removed.
+# Full ISO SHA256 411af83befc5876fc692a477a2edbbddbd2adf6fe0678e621da65bfa0345ec36
+# python3 scripts/test_persistent_desktop.py build/szpontos.iso
+
+# Live ISO, fresh 12 GiB RAW. QMP: F8, Enter, /dev/sda, Enter.
+BdsDxe: starting Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0)
+[szpontlogin] Display Manager ready.
+GUI ready /dev/sda
+GUI checking /dev/sda profile=desktop
+GUI Preflight passed: GPT, 512 MiB FAT32 ESP, 8192 MiB Ext2 root (/). Disk unchanged. Cleanup: OK.
+GUI confirm /dev/sda
+GUI Ext2: copying system 1027/1027 manifest entries
+GUI Ext2: verifying system 1027/1027 manifest entries
+GUI Verifying installation commit
+GUI Installation verified Disk installed. Cleanup: OK.
+[szpontlogin] Returned to sign-in.
+[INIT] Power down machine.
+
+# First boot without ISO. Save from SzpontEdit, read back over COM1.
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+[BOOT] Starting /bin/init from /dev/sda2 as PID 1
+[startx] Starting X11 Server: /usr/bin/Xorg :0...
+[szpontlogin] Display Manager ready.
+/dev/sda2 on / type ext2 (rw)
+root=PARTUUID=73288cac-3607-4fa2-a021-6d7d0434814b rootfstype=ext2 rw szpontinstall.require_commit
+[szpontdesktop] Szpont Experience Desktop Environment ready.
+[SzpontEdit] Editor ready
+root@szpontos-box:/# cat /home/szpont/Documents/persistent.txt; echo __PART_STATUS_$?
+5cf6424d8206
+1000 1000 100600 13 /home/szpont/Documents/persistent.txt
+[INIT] Power down machine.
+
+# Second cold boot without ISO, same RAW and VARS.
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+[BOOT] Starting /bin/init from /dev/sda2 as PID 1
+[startx] Starting X11 Server: /usr/bin/Xorg :0...
+[szpontlogin] Display Manager ready.
+/dev/sda2 on / type ext2 (rw)
+root=PARTUUID=73288cac-3607-4fa2-a021-6d7d0434814b rootfstype=ext2 rw szpontinstall.require_commit
+[szpontdesktop] Szpont Experience Desktop Environment ready.
+root@szpontos-box:/# cat /home/szpont/Documents/persistent.txt; echo __PART_STATUS_$?
+5cf6424d8206
+1000 1000 100600 13 /home/szpont/Documents/persistent.txt
+[INIT] Power down machine.

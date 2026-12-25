@@ -208,7 +208,7 @@ public:
     LoginView(SzpontUI::Window &window, LoginConfig config)
         : Widget("Login"), window_(window), config_(std::move(config)) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 theme_, power_, accounts_, password_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
+                 theme_, power_, installer_, accounts_, password_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
             add_child(item);
         }
 
@@ -222,6 +222,10 @@ public:
         power_off_->set_visible(false);
         leave_->set_visible(false);
         console_->set_visible(false);
+        // The live boot payload is deliberately omitted from installed roots.
+        installer_->set_visible(geteuid() == 0 && access("/szpontinstall/inventory", R_OK) == 0 &&
+                                access("/usr/bin/szpontinstall-gui", X_OK) == 0);
+        installer_->on_click.connect([this] { install(); });
 
         accounts_->on_selected.connect([this](int index) { choose_user(index); });
         accounts_->on_activated.connect([this](int index) { choose_user(index); password_->set_focus(); });
@@ -272,6 +276,7 @@ public:
         sign_in_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
         console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
         theme_->set_bounds({gutter, height() - 55, 116, 35});
+        installer_->set_bounds({width() / 2 - 100, height() - 55, 200, 35});
         power_->set_bounds({width() - gutter - 112, height() - 55, 112, 35});
         restart_->set_bounds({power_->bounds().x, height() - 178, 112, 35});
         power_off_->set_bounds({power_->bounds().x, height() - 137, 112, 35});
@@ -330,6 +335,20 @@ public:
         XFlush(backend.display());
         if (users_.empty()) console_->set_focus();
         else password_->set_focus();
+    }
+
+    void install() {
+        if (!installer_->is_visible() || session_ > 0 || dialog_->is_visible() || restart_->is_visible()) return;
+        password_->clear();
+        session_ = fork();
+        if (!session_) {
+            close(ConnectionNumber(X11Backend::instance().display()));
+            if (setsid() >= 0) execl("/usr/bin/szpontinstall-gui", "szpontinstall-gui", (char *)nullptr);
+            _exit(125);
+        }
+        if (session_ < 0) return set_status("Cannot start the installer.", true);
+        installing_ = true;
+        window_.hide();
     }
 
     void handle_escape() {
@@ -539,7 +558,14 @@ private:
 
         load_accounts();
         const bool failed = launch_failed_ || result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0;
-        set_status(failed ? "The desktop session ended unexpectedly. Try signing in again." : "", failed);
+        if (installing_) {
+            const bool closed = result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 1;
+            set_status(!failed ? "Installation verified. Power off and remove the ISO." :
+                       closed ? "Installer closed without a verified installation." : "Installer failed.", failed);
+            installing_ = false;
+        } else {
+            set_status(failed ? "The desktop session ended unexpectedly. Try signing in again." : "", failed);
+        }
         window_.show();
         focus_login();
         tick();
@@ -551,6 +577,8 @@ private:
     LoginConfig config_;
     std::shared_ptr<Button> theme_{std::make_shared<Button>("Light theme")};
     std::shared_ptr<Button> power_{std::make_shared<Button>("Power")};
+    std::shared_ptr<Button> installer_{std::make_shared<Button>("Install SzpontOS (F8)")};
+    bool installing_{false};
     std::shared_ptr<ListBox> accounts_{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
     std::shared_ptr<Button> sign_in_{std::make_shared<Button>("Sign in")};
@@ -596,6 +624,11 @@ int main(int argc, char **argv) {
     XSelectInput(backend.display(), backend.root_window(), StructureNotifyMask);
     backend.set_raw_event_filter([&](const void *native) {
         const auto &event = *static_cast<const XEvent *>(native);
+        if (event.type == KeyPress && !event.xkey.send_event &&
+            event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_F8)) {
+            view->install();
+            return true;
+        }
         if (event.type == ConfigureNotify && event.xconfigure.window == backend.root_window()) {
             window->resize({event.xconfigure.width, event.xconfigure.height});
             return true;

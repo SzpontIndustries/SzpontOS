@@ -127,6 +127,7 @@ def publish_guest_artifact(path, data):
 
 class Guest:
     boot_timeout = 40
+    boot_pattern = r"Type 'help'[\s\S]*?[#$] "
     fatal_serial = None
 
     def machine_args(self, cpus, desktop):
@@ -165,7 +166,7 @@ class Guest:
 
     def __enter__(self):
         try:
-            self.boot = self.until(r"Type 'help'[\s\S]*?[#$] ", self.boot_timeout)
+            self.boot = self.until(self.boot_pattern, self.boot_timeout)
         except BaseException as exc:
             self.__exit__(type(exc), exc, exc.__traceback__)
             raise

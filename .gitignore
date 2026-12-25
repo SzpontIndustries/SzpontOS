@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 /installer-uefi/
+/installer-uefi-desktop/
 *.iso
 *.o
 *.bin

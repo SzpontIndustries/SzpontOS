@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot the CLI ISO or its persistent q35 installation."""
+"""Boot live media or its persistent q35 installation."""
 import argparse
 import os
 from pathlib import Path
@@ -28,30 +28,38 @@ def prepare(directory, template, live):
     return disk, variables
 
 
+def qemu_command(qemu, directory, iso, desktop, display='default'):
+    code, template = firmware(qemu)
+    disk, variables = prepare(directory, template, bool(iso))
+    log = directory / ('installer.serial.log' if iso else 'installed.serial.log')
+    machine = (['-M', 'q35,i8042=on', '-m', '2G', '-smp', '4', '-vga', 'virtio', '-display', display]
+               if desktop else ['-M', 'q35', '-m', '512M', '-smp', '2', '-display', 'none'])
+    command = [qemu, *machine, '-cpu', 'max', '-monitor', 'none', '-nic', 'none', '-no-reboot',
+               '-chardev', f'stdio,id=console,signal=off,logfile={qemu_path(log)},logappend=on',
+               '-serial', 'chardev:console',
+               *pflash_args(code, variables), *system_drive_args(disk),
+               *system_device_args(bootindex=2 if iso else 1)]
+    if iso:
+        command += ['-drive', f'if=none,id=live,format=raw,readonly=on,media=cdrom,file={qemu_path(iso)}',
+                    '-device', 'ide-cd,drive=live,bus=ide.2,bootindex=1']
+    print(f'Disk: {disk}; serial: {log}', flush=True)
+    return command
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('directory', type=Path)
     parser.add_argument('--iso', type=Path)
+    parser.add_argument('--desktop', action='store_true', help='enable VirtIO VGA and the graphical console')
     args = parser.parse_args()
     qemu = shutil.which('qemu-system-x86_64')
     if not qemu:
         parser.error('qemu-system-x86_64 not found')
     if args.iso and not args.iso.is_file():
-        parser.error(f'Missing CLI ISO: {args.iso}')
-    code, template = firmware(qemu)
-    disk, variables = prepare(args.directory, template, bool(args.iso))
-    log = args.directory / ('installer.serial.log' if args.iso else 'installed.serial.log')
-    command = [qemu, '-M', 'q35', '-cpu', 'max', '-m', '512M', '-smp', '2',
-               '-display', 'none', '-monitor', 'none', '-nic', 'none', '-no-reboot',
-               '-chardev', f'stdio,id=console,signal=off,logfile={qemu_path(log)},logappend=on',
-               '-serial', 'chardev:console',
-               *pflash_args(code, variables), *system_drive_args(disk),
-               *system_device_args(bootindex=2 if args.iso else 1)]
+        parser.error(f'Missing ISO: {args.iso}')
     if args.iso:
-        command += ['-drive', f'if=none,id=live,format=raw,readonly=on,media=cdrom,file={qemu_path(args.iso)}',
-                    '-device', 'ide-cd,drive=live,bus=ide.2,bootindex=1']
-        print('Live CLI: szpontinstall --interactive')
-    print(f'Disk: {disk}; serial: {log}', flush=True)
+        print('Live: Install SzpontOS (F8)' if args.desktop else 'Live CLI: szpontinstall --interactive')
+    command = qemu_command(qemu, args.directory, args.iso, args.desktop)
     os.execv(qemu, command)
 
 

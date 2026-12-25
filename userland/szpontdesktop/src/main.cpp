@@ -70,7 +70,9 @@ public:
                 apply_appearance();
                 return true;
             }
-            if (event.type == FocusOut) {
+            // Mapping a popup under the pointer then giving it keyboard focus
+            // drops implicit pointer focus, even though it remains the target.
+            if (event.type == FocusOut && event.xfocus.detail != NotifyPointer) {
                 if (auto *handle = static_cast<X11WindowData *>(launcher_.backend_handle());
                     handle && event.xfocus.window == handle->x_win && event.xfocus.mode == NotifyNormal) {
                     launcher_.dismiss();

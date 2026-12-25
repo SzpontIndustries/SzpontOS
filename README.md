@@ -156,6 +156,25 @@ make bear
 
 ### Instalacja CLI lub desktopu i pierwszy rozruch UEFI bez ISO
 
+**Trwała instalacja graficzna w QEMU** (QEMU x86_64 z oknem i OVMF):
+
+1. Uruchom `make run-installer-desktop`. Na ekranie logowania pełnego ISO
+   wybierz **Install SzpontOS (F8)** przed zalogowaniem.
+2. Wybierz pusty dysk i profil **Desktop**, następnie **Check profile**.
+   Sprawdź plan GPT. Wpisanie dokładnej ścieżki (domyślnie `/dev/sda`)
+   i Enter potwierdza wymazanie całego wybranego dysku.
+3. Poczekaj na **Installation verified** i **Cleanup: OK**. Naciśnij Esc,
+   a na ekranie logowania wybierz **Power → Power off** i potwierdź.
+4. `make run-installed-desktop` uruchamia ten sam dysk bez ISO. Zaloguj się
+   jako `szpont`, zapisz dokument w SzpontEdit w `/home/szpont/Documents/`,
+   wyloguj się (Alt+Q), wyłącz system i ponownie uruchom ten sam cel.
+
+Obraz `system.raw`, prywatny OVMF i logi COM1 trafiają do osobnego katalogu
+`installer-uefi-desktop/` (zmiana: `DESKTOP_INSTALLER_DIR=...` przy obu celach).
+`make check-persistent-desktop` wykonuje ten scenariusz klawiaturą QMP na
+nowym obrazie w `build/persistent-desktop-*/`, zachowując logi i zrzuty ekranu.
+[Fragmenty logów z instalacji graficznej i dwóch rozruchów](docs/uefi-desktop.serial.log).
+
 **Trwała instalacja CLI w QEMU** (wymaga QEMU x86_64 i OVMF):
 
 1. Na hoście wykonaj `make run-installer`. W konsoli live wpisz
@@ -183,7 +202,9 @@ W systemie live wybierz jedną z metod:
 
 - **Kreator terminalowy** (oba ISO): jako root uruchom `szpontinstall --interactive`.
   Wybierz dysk i profil, sprawdź plan i potwierdź instalację pełną ścieżką dysku.
-- **Instalator graficzny** (pełne ISO): w terminalu X11 jako root wykonaj całą linię:
+- **Instalator graficzny** (pełne ISO): wybierz **Install SzpontOS (F8)** na
+  ekranie logowania live. Aby zamiast tego odczytać kod wyjścia w terminalu
+  X11, jako root wykonaj całą linię:
 
   ```sh
   /usr/bin/szpontinstall-gui; echo $?
@@ -194,7 +215,8 @@ W systemie live wybierz jedną z metod:
   Na ekranie potwierdzenia Esc wraca do wyboru, kasuje wpis i unieważnia plan.
   Na ekranie wyboru, podczas sprawdzania i na ekranie wyniku Esc zamyka okno.
   **Podczas zapisu Esc zamyka okno, ale proces roboczy kontynuuje instalację.**
-  Pozostaw terminal otwarty. Powłoka poczeka na zakończenie instalatora
+  Przy starcie przez F8 poczekaj na wynik na ekranie logowania. Przy starcie
+  z terminala pozostaw go otwarty. Powłoka poczeka na zakończenie instalatora
   i natychmiast wypisze kod tej próby:
 
   - `0` — instalacja zweryfikowana. Możesz wykonać `poweroff`.
