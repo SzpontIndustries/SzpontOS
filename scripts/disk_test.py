@@ -464,6 +464,22 @@ def check_installer(guest, disk, partuuid):
         require("GPT dry-run: /dev/sda" in plan and "No writes." in plan, plan)
 
 
+def check_replacement_counts(output):
+    samples = []
+    for line in output.splitlines():
+        if line.startswith("EXT2_REPLACE"):
+            match = re.fullmatch(r"EXT2_REPLACE series=(\d+) blocks=(\d+) inodes=(\d+)", line)
+            require(match, f"invalid Ext2 replacement sample: {line}")
+            samples.append(tuple(map(int, match.groups())))
+    require([s[0] for s in samples] == list(range(5)), f"invalid Ext2 replacement series: {samples}")
+    # Series 0 precedes directory creation. Only compare equal-size, warmed states.
+    _, blocks, inodes = samples[1]
+    for series, free_blocks, free_inodes in samples[2:]:
+        require((free_blocks, free_inodes) == (blocks, inodes),
+                f"Ext2 rename series={series}: blocks={blocks}->{free_blocks} ({free_blocks-blocks:+d}), "
+                f"inodes={inodes}->{free_inodes} ({free_inodes-inodes:+d}); samples={samples}")
+
+
 def boot_check(build, image, folder, parts, code, template):
     separate_home = len(parts) == 3
     variables = folder / "OVMF_VARS.fd"
@@ -512,7 +528,9 @@ def boot_check(build, image, folder, parts, code, template):
                 action = "create" if phase == "first" else "update"
                 output = guest.command(f"homecheck {action}")
                 require("HOMECHECK_PASS uid=1000 gid=1000" in output.splitlines(), output)
-                if phase == "second":
+                if phase == "first":
+                    replacements = guest.command("ext2writecheck replace")
+                else:
                     home_data = b"persistent-home-updated\n"
             guest.poweroff()
         print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)
@@ -521,6 +539,10 @@ def boot_check(build, image, folder, parts, code, template):
             extract(image, part, extracted)
             check_ext2(extracted)
             paths = []
+            if not separate_home:
+                if phase == "first":
+                    check_replacement_counts(replacements)
+                paths.append(("/home/szpont/rename-check/document.txt", b"X" * 8193))
             if part["number"] == 2:
                 require(inode(extracted, "/etc/persist.txt")[2:5] == (0o640, 0, 0), "persistent mode and owner")
                 require(inode(extracted, "/usr/bin/persistent-uname")[2:5] == (0o755, 0, 0), "installed program metadata")

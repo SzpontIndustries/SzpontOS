@@ -110,7 +110,47 @@ static int fill_disk(void) {
     return 0;
 }
 
+static int replacement_sample(int series) {
+    struct statfs fs;
+    sync();
+    CHECK(!statfs("/home/szpont", &fs) && fs.f_type == 0xef53);
+    printf("EXT2_REPLACE series=%d blocks=%lu inodes=%lu\n", series, fs.f_bfree, fs.f_ffree);
+    return 0;
+}
+
+static int replace_document(void) {
+    const char *dir = "/home/szpont/rename-check";
+    const char *path = "/home/szpont/rename-check/document.txt";
+    const char *temp = "/home/szpont/rename-check/document.tmp";
+    CHECK(!replacement_sample(0));
+    CHECK(!mkdir(dir, 0700));
+    int fd = open(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    CHECK(fd >= 0 && !close(fd));
+    int directory = open(dir, O_RDONLY | O_DIRECTORY);
+    CHECK(directory >= 0);
+
+    /* Warm both directory slots, then repeat the same allocation pattern.
+       Alternate indirect and direct blocks, ending each series at 8193 bytes. */
+    for (int series = 1; series <= 4; ++series) {
+        for (int i = 0; i < 6; ++i) {
+            size_t size = i % 2 ? 8193 : 65537;
+            memset(data, 'A' + (series - 1) * 6 + i, size);
+            fd = open(temp, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            CHECK(fd >= 0 && write(fd, data, size) == (ssize_t)size);
+            CHECK(!fsync(fd) && !close(fd));
+            CHECK(!rename(temp, path) && !fsync(directory));
+        }
+        struct stat st;
+        CHECK(!stat(path, &st) && st.st_size == 8193);
+        CHECK(stat(temp, &st) == -1 && errno == ENOENT);
+        CHECK(!replacement_sample(series));
+    }
+    CHECK(!close(directory));
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "replace")) return replace_document();
     if (argc == 2 && !strcmp(argv[1], "retry")) return retry_writeback();
     if (argc == 2 && !strcmp(argv[1], "fill")) return fill_disk();
     const char *path = "/mnt/.ext2-writecheck";

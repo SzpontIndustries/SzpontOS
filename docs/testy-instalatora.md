@@ -554,6 +554,8 @@ sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Logi konsoli
 i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
 - Pierwszy start (1 CPU, `sda`): test zapisuje pliki w `/etc` i `/usr`, a `homecheck create` tworzy plik użytkownika z UID i GID 1000.
+- Następnie `ext2writecheck replace` działa w jednej sesji CLI bez zapisów desktopu. Seria 0 mierzy stan przed utworzeniem katalogu i dokumentu, a seria 1 rozgrzewa oba wpisy katalogowe. Każda z serii 1–4 wykonuje sześć zastąpień przez `rename` (naprzemiennie 65537 i 8193 bajty), z `fsync` pliku i katalogu. Po `sync` liczniki `statfs` wolnych bloków i inode w seriach 2–4 muszą być takie jak po rozgrzewce. Błąd wskazuje serię, wartości początkowe i końcowe oraz różnice.
+- Po obu wyłączeniach host wykonuje `e2fsck -fn` i porównuje przez `debugfs` całą treść `/home/szpont/rename-check/document.txt` (8193 bajty `X`).
 - Drugi start (4 CPU, `sdb`): test odczytuje te pliki, uruchamia zachowany program i sprawdza aktualizację danych użytkownika przez `homecheck update`.
 - Przy obu startach PID 1 musi użyć drugiej partycji z tym samym PARTUUID, `/` ma być na Ext2 `rw`, a `/home` pozostaje na `/`. Próba przygotowania zamontowanego dysku musi zakończyć się odmową. Po każdym `poweroff` host sprawdza spójność Ext2.
 

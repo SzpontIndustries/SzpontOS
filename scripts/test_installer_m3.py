@@ -209,6 +209,31 @@ class PowerLoss(unittest.TestCase):
             self.exercise(dirty=True, lost=True)
 
 
+class ReplacementCounts(unittest.TestCase):
+    def report(self, *measured):
+        samples = [(1000, 100), (996, 98), *measured]
+        return '\n'.join(f'EXT2_REPLACE series={i} blocks={blocks} inodes={inodes}'
+                         for i, (blocks, inodes) in enumerate(samples))
+
+    def test_directory_and_document_allocated_once(self):
+        disk_test.check_replacement_counts(self.report((996, 98), (996, 98), (996, 98)))
+
+    def test_recurring_loss(self):
+        for blocks, inodes in [(1, 0), (0, 1), (3, 1)]:
+            with self.subTest(blocks=blocks, inodes=inodes):
+                output = self.report(*[(996 - i * blocks, 98 - i * inodes) for i in range(1, 4)])
+                with self.assertRaises(RuntimeError) as error:
+                    disk_test.check_replacement_counts(output)
+                self.assertIn(f'series=2: blocks=996->{996-blocks} ({-blocks:+d}), '
+                              f'inodes=98->{98-inodes} ({-inodes:+d})', str(error.exception))
+
+    def test_intermediate_loss_and_missing_sample(self):
+        with self.assertRaisesRegex(RuntimeError, 'series=3'):
+            disk_test.check_replacement_counts(self.report((996, 98), (995, 98), (996, 98)))
+        with self.assertRaisesRegex(RuntimeError, 'invalid Ext2 replacement series'):
+            disk_test.check_replacement_counts(self.report((996, 98), (996, 98)))
+
+
 class InstalledCLI(unittest.TestCase):
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))
