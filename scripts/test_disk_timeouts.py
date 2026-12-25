@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Host tool deadlines and M3 failure reporting, without launching a VM."""
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -40,6 +41,26 @@ class DiskTimeouts(unittest.TestCase):
         for detail in (sys.executable, "0.1s", "time.sleep(10)"):
             self.assertIn(detail, str(error.exception))
 
+    def test_stat_limits_kill_and_reap(self):
+        popen = subprocess.Popen
+        for code, reason in (("os.write(1, b'x' * 16385)", "stdout"),
+                             ("os.write(2, b'x' * 4097)", "stderr"),
+                             ("os.close(1); os.close(2)", "timed out")):
+            def launch(args, **kwargs):
+                self.assertEqual(args, ('debugfs', '-R', 'stat "/a file"', 'root.img'))
+                self.child = popen([sys.executable, '-c', f'import os,time; {code}; time.sleep(10)'], **kwargs)
+                return self.child
+
+            with self.subTest(reason=reason), patch.object(subprocess, 'Popen', side_effect=launch), \
+                    patch.object(disk_test, 'DEBUGFS_STAT_LIMIT', 16384), patch.object(disk_test, 'METADATA_TIMEOUT', 0.5):
+                with self.assertRaisesRegex((RuntimeError, subprocess.SubprocessError), reason) as error:
+                    disk_test.inode('root.img', '/a file')
+                self.assertIn('/a file', str(error.exception))
+                self.assertLessEqual(len(str(error.exception)), 512)
+                self.assertEqual(self.child.returncode, -signal.SIGKILL)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(self.child.pid, os.WNOHANG)
+
     def test_version_deadlines(self):
         with patch.object(subprocess, "run") as run:
             run.return_value.stdout = "version\n"
@@ -72,7 +93,7 @@ class DiskTimeouts(unittest.TestCase):
             (iso.parent / "initramfs.tar").touch()
             with (self.mock_firmware(tmp), patch.object(installer, "m3_check_media"), patch.object(installer, "preflight"),
                   patch.object(installer, "inspect", side_effect=lambda *args: disk_test.inode(iso, "/etc")),
-                  patch.object(subprocess, "run", side_effect=expire),
+                  patch.object(disk_test, "stream_debugfs", side_effect=subprocess.TimeoutExpired("debugfs", 15)),
                   self.assertRaisesRegex(SystemExit, r"^FAIL M3 inspect: .*15s: debugfs .*stat .*?/etc") as error):
                 installer.qualify_m3(iso, iso.parent / "other.iso")
             self.assertIn("Passed: workspace-create, preflight-install", str(error.exception))

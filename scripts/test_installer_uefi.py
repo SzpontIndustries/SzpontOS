@@ -9,7 +9,6 @@ import mmap
 import os
 from pathlib import Path
 import re
-import selectors
 import shutil
 import stat
 import struct
@@ -22,7 +21,8 @@ import uuid
 import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
-                       check_ext2, extract, fingerprint, inode, inode_size, prepared_gpt, run, sparse_copy, sparse_range)
+                       check_ext2, extract, fingerprint, inode, inode_size, prepared_gpt, run, sparse_copy,
+                       sparse_range, stream_debugfs)
 from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from library_mutations import LIBRARY_CASES, mutate_library
@@ -576,56 +576,8 @@ def check_desktop_marker(guest, document: DesktopFile):
             f"incorrect desktop marker: {path}, see {guest.log}")
 
 
-DEBUGFS_STDERR_LIMIT = 4096
 OFFLINE_LIST_LIMIT = 16 * 1024 * 1024
 OFFLINE_ROW_LIMIT = 1024
-
-
-def check_debugfs_errors(stderr, command):
-    # debugfs can exit successfully even after a partial read.
-    for line in stderr.splitlines():
-        if not re.fullmatch(r"debugfs [0-9.]+ \(.*\)", line):
-            raise RuntimeError(f"debugfs {command}: {line!r}"[:512])
-
-
-def stream_debugfs(root, operation, path, limit, consume, timeout=30):
-    args = ("debugfs", "-R", f"{operation} {path}", root)
-    name = operation.split()[0]
-    deadline = time.monotonic() + timeout
-    errors = bytearray()
-    total = 0
-    with selectors.DefaultSelector() as pipes, subprocess.Popen(
-            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
-        try:
-            pipes.register(child.stdout, selectors.EVENT_READ)
-            pipes.register(child.stderr, selectors.EVENT_READ)
-            while pipes.get_map():
-                remaining = deadline - time.monotonic()
-                ready = pipes.select(remaining) if remaining > 0 else []
-                if not ready:
-                    raise subprocess.TimeoutExpired(args, timeout)
-                for key, _ in ready:
-                    stdout = key.fileobj is child.stdout
-                    budget = limit - total if stdout else DEBUGFS_STDERR_LIMIT - len(errors)
-                    chunk = os.read(key.fd, min(8192, budget + 1))
-                    if not chunk:
-                        pipes.unregister(key.fd)
-                        continue
-                    if stdout:
-                        total += len(chunk)
-                        require(total <= limit, f"debugfs {name} exceeded {limit} bytes on stdout: {path}")
-                        consume(chunk)
-                    else:
-                        errors.extend(chunk)
-                        require(len(errors) <= DEBUGFS_STDERR_LIMIT,
-                                f"debugfs {name} {path}: excessive diagnostics on stderr (limit {DEBUGFS_STDERR_LIMIT} bytes)")
-            status = child.wait(timeout=max(0, deadline - time.monotonic()))
-            if status:
-                raise subprocess.CalledProcessError(status, args)
-        finally:
-            if child.returncode is None:
-                child.kill()  # Popen.__exit__ waits for the child.
-    check_debugfs_errors(errors.decode(errors="replace"), f"{name} {path}")
 
 
 def offline_contents(root, path, size, timeout=30):

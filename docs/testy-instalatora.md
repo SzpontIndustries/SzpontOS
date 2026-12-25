@@ -226,6 +226,16 @@ oczekiwanych bajtów. Ze standardowego wyjścia `cat` odczytuje najwyżej tyle
 bajtów plus jeden, aby wykryć nadmiar danych mimo poprawnych metadanych.
 Po wykryciu nadmiaru lub przekroczeniu limitu 30 s test kończy proces `debugfs`.
 Po błędzie usuwa kopię roboczą i podaje ścieżkę dokumentu oraz przyczynę.
+
+Odczyt i-węzła przez `debugfs stat` ma wspólny limit 15 s na oba strumienie
+i zakończenie procesu. Limit `stdout` wynosi 4 MiB, aby pomieścić również listę
+bloków dużego pliku. Na `stderr` (do 4 KiB) test dopuszcza tylko wiersz wersji
+`debugfs`. Każda inna diagnostyka oznacza FAIL przed `cat`, nawet przy kodzie
+wyjścia 0 i pozornie poprawnych metadanych. Test wymaga numeru i-węzła, typu,
+trybu ósemkowego, UID, GID i rozmiaru z wiersza właściciela (nie z `Fragment`).
+Po przekroczeniu limitu kończy proces i odbiera jego status. Komunikat błędu
+`stat` zawiera ścieżkę i ma najwyżej 512 znaków.
+
 Na tej samej kopii `debugfs` wykonuje `ls -p /home/szpont`. Test wymaga wpisów
 `.`, `..` i `desktop-check.txt` oraz braku usuniętego pliku. Odrzuca błędne
 wiersze, w tym ostatni wiersz bez LF, i diagnostykę błędów nawet przy zerowym

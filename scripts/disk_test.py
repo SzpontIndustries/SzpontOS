@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import select
+import selectors
 import shlex
 import signal
 import shutil
@@ -23,6 +24,8 @@ from test_kernel import require
 
 MIB = 1024 * 1024
 METADATA_TIMEOUT = 15
+DEBUGFS_STDERR_LIMIT = 4096
+DEBUGFS_STAT_LIMIT = 4 * MIB  # stat includes the block map, even for large binaries.
 FAT_CHECK_TIMEOUT = 60
 EXT2_CHECK_TIMEOUT = 120
 IMAGE_COPY_TIMEOUT = 120
@@ -352,11 +355,70 @@ def extract(image, part, output):
         destination.truncate()
 
 
+def check_debugfs_errors(stderr, command):
+    # debugfs can exit successfully even after a partial read.
+    for line in stderr.splitlines():
+        if not re.fullmatch(r"debugfs [0-9.]+ \(.*\)", line):
+            raise RuntimeError(f"debugfs {command}: {line!r}"[:512])
+
+
+def stream_debugfs(root, operation, path, limit, consume, timeout=30):
+    args = ("debugfs", "-R", f"{operation} {path}", root)
+    name = operation.split()[0]
+    deadline = time.monotonic() + timeout
+    errors = bytearray()
+    total = 0
+    with selectors.DefaultSelector() as pipes, subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            pipes.register(child.stdout, selectors.EVENT_READ)
+            pipes.register(child.stderr, selectors.EVENT_READ)
+            while pipes.get_map():
+                remaining = deadline - time.monotonic()
+                ready = pipes.select(remaining) if remaining > 0 else []
+                if not ready:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                for key, _ in ready:
+                    stdout = key.fileobj is child.stdout
+                    budget = limit - total if stdout else DEBUGFS_STDERR_LIMIT - len(errors)
+                    chunk = os.read(key.fd, min(8192, budget + 1))
+                    if not chunk:
+                        pipes.unregister(key.fd)
+                        continue
+                    if stdout:
+                        total += len(chunk)
+                        require(total <= limit, f"debugfs {name} exceeded {limit} bytes on stdout: {path}"[:512])
+                        consume(chunk)
+                    else:
+                        errors.extend(chunk)
+                        require(len(errors) <= DEBUGFS_STDERR_LIMIT,
+                                f"debugfs {name} {path}: excessive diagnostics on stderr (limit {DEBUGFS_STDERR_LIMIT} bytes)"[:512])
+            status = child.wait(timeout=max(0, deadline - time.monotonic()))
+            if status:
+                raise subprocess.CalledProcessError(status, args)
+        finally:
+            if child.returncode is None:
+                child.kill()  # Popen.__exit__ waits for the child.
+    check_debugfs_errors(errors.decode(errors="replace"), f"{name} {path}")
+
+
 def inode(image, name):
-    text = run("debugfs", "-R", f'stat "{name}"', image, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True).stdout
-    match = re.search(r"Inode: (\d+).*?Type: (\S+).*?Mode:\s+0*(\d+).*?User:\s+(\d+)\s+Group:\s+(\d+)", text, re.S)
-    require(match, f"missing inode {name}: {text}")
-    return int(match[1]), match[2], int(match[3], 8), int(match[4]), int(match[5]), text
+    data = bytearray()
+    command = f'stat "{name}"'
+    try:
+        stream_debugfs(image, "stat", f'"{name}"', DEBUGFS_STAT_LIMIT, data.extend, METADATA_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise subprocess.SubprocessError(
+            f"host tool timed out after {METADATA_TIMEOUT}s: debugfs -R {command}"[:512]) from exc
+    except subprocess.CalledProcessError as exc:
+        raise subprocess.SubprocessError(f"debugfs {command}: exit status {exc.returncode}"[:512]) from exc
+
+    text = data.decode(errors="replace")
+    header = re.match(r"Inode:[ \t]+([0-9]{1,10})[ \t]+Type:[ \t]+(\S+)[ \t]+Mode:[ \t]+(0?[0-7]{4})(?=\s)", text)
+    owner = re.search(r"^User:[ \t]+([0-9]{1,10})[ \t]+Group:[ \t]+([0-9]{1,10})"
+                      r"(?:[ \t]+Project:[ \t]+[0-9]+)?[ \t]+Size:[ \t]+[0-9]{1,20}[ \t]*\n", text, re.M)
+    require(header and owner, f"debugfs {command}: incomplete or invalid inode metadata"[:512])
+    return int(header[1]), header[2], int(header[3], 8), int(owner[1]), int(owner[2]), text
 
 
 def inode_size(text):

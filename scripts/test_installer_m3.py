@@ -313,6 +313,65 @@ class InstalledCLI(unittest.TestCase):
             self.exercise()
 
 
+class OfflineInode(unittest.TestCase):
+    stat = (b'Inode: 42   Type: regular    Mode:  0600   Flags: 0x0\n'
+            b'User: 1000   Group: 1001   Project: 0   Size: 3\n')
+
+    def read_stat(self, data):
+        def stream(root, operation, path, limit, consume, timeout):
+            self.assertEqual((root, operation, path, timeout), ('root.img', 'stat', '"/a file"', 15))
+            self.assertGreaterEqual(limit, len(data))
+            for byte in data:
+                consume(bytes([byte]))
+
+        with patch.object(disk_test, 'stream_debugfs', stream):
+            return disk_test.inode('root.img', '/a file')
+
+    def test_split_fields_and_large_block_map(self):
+        data = self.stat + b'BLOCKS:\n' + b'(12345):12345, ' * 10000 + b'\n'
+        self.assertEqual(self.read_stat(data), (42, 'regular', 0o600, 1000, 1001, data.decode()))
+
+    def test_invalid_metadata(self):
+        for field in (b'42', b'regular', b'0600', b'1000', b'1001', b'Size: 3'):
+            with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, '/a file'):
+                self.read_stat(self.stat.replace(field, b'') + b'Fragment: Address: 0 Number: 0 Size: 0\n')
+        for mode in (b'0680', b'0600x', b'060'):
+            with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, '/a file'):
+                self.read_stat(self.stat.replace(b'0600', mode))
+
+    def test_partial_stat_fails_before_cat(self):
+        popen = subprocess.Popen
+        code = (f'import os; os.write(1, {self.stat!r}); '
+                'os.write(2, b"debugfs 1.47.2 (1-Jan-2025)\\nstat: Input/output error " + b"x" * 3000)')
+        with (patch.object(subprocess, 'Popen', side_effect=lambda args, **kw: popen([sys.executable, '-c', code], **kw)),
+              patch.object(installer, 'offline_contents') as cat,
+              self.assertRaisesRegex(RuntimeError, 'debugfs stat .*a file.*Input/output error') as error):
+            installer.check_offline_file('root.img', installer.DesktopFile('/a file', 'ok\n'))
+        cat.assert_not_called()
+        self.assertLessEqual(len(str(error.exception)), 512)
+
+    def test_real_ext2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            image = folder / 'root.img'
+            source = folder / 'source'
+            (source / 'tmp').mkdir(parents=True)
+            (source / 'tmp').chmod(0o1777)
+            (source / 'a file').write_bytes(b'ok\n')
+            (source / 'a file').chmod(0o640)
+            (source / 'link').symlink_to('a file')
+            with image.open('wb') as disk:
+                disk.truncate(8 * disk_test.MIB)
+            disk_test.run('mke2fs', '-q', '-t', 'ext2', '-d', source, image)
+            regular = disk_test.inode(image, '/a file')
+            self.assertEqual(regular[1:3], ('regular', 0o640))
+            self.assertEqual(disk_test.inode_size(regular[5]), 3)
+            self.assertEqual(disk_test.inode(image, '/tmp')[1:3], ('directory', 0o1777))
+            link = disk_test.inode(image, '/link')
+            self.assertEqual(link[1], 'symlink')
+            self.assertIn('Fast link dest: "a file"', link[5])
+
+
 class OfflineDirectory(unittest.TestCase):
     home = Path('/home/szpont')
     listing = b'/20/040755/1000/1000/.//\n/19/040755/0/0/..//\n/42/100600/1000/1000/document/3/\n'
@@ -359,7 +418,7 @@ class OfflineDirectory(unittest.TestCase):
             self.interrupted(f'os.write(1, {self.listing!r} + b"\\n" * 16384)', 'exceeded 16384 bytes on stdout')
 
     def test_stderr_limit(self):
-        self.interrupted(f'os.write(2, b"x" * {installer.DEBUGFS_STDERR_LIMIT + 1})', 'excessive diagnostics')
+        self.interrupted(f'os.write(2, b"x" * {disk_test.DEBUGFS_STDERR_LIMIT + 1})', 'excessive diagnostics')
 
     def test_timeout(self):
         self.interrupted('os.close(1)\nos.close(2)', 'timed out', timeout=0.2)
