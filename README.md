@@ -224,6 +224,45 @@ Przy późniejszej kontroli z tego samego ISO wybierz profil instalacji. Przykł
 
 Zgodność z manifestem nie gwarantuje rozruchu UEFI. Sprawdź go bez ISO.
 
+### Diagnostyka trwałości zainstalowanego desktopu
+
+Po instalacji desktopu wykonaj na hoście szybki test rozruchu i zapisu:
+
+```sh
+make check-installer-desktop-boot
+```
+
+Ten test odpowiada opcji `--desktop-boot`: nie loguje użytkownika do pulpitu,
+ale uruchamia zainstalowany dysk dwa razy bez ISO. W pierwszym rozruchu zapisuje
+znacznik w `/home/szpont`, wykonuje `sync` i wyłącza system; w drugim odczytuje
+ten sam plik i porównuje jego treść, rozmiar oraz końcowy znak nowej linii.
+
+Pełna kwalifikacja z logowaniem do desktopu i scenariuszem SzpontEdit wymaga:
+
+```sh
+make check-installer-desktop-uefi
+```
+
+To test opcji `--desktop`. Oczekuj poprawnego PARTUUID, komunikatów PID 1 o
+montowaniu `/dev/sda2` jako `/` w trybie `rw`, gotowości `szpontlogin` oraz
+`[SzpontEdit] Editor ready` i `Document opened`; po ponownym rozruchu plik
+zapisany w `/home/szpont/desktop-check.txt` musi mieć tę samą treść. Zapis w systemie live
+uruchomionym z ISO jest dostępny tylko do restartu i nie jest trwały bez
+zapisywalnego katalogu `/home`.
+
+Log instalacji znajduje się w `build/partitions-installer-desktop.log`, a logi
+rozruchów, konfiguracje QEMU i zrzuty ekranu w `build/desktop-uefi-*`.
+Po komunikacie `SzpontOS UEFI rescue:` odczytaj wcześniejszy komunikat `[BOOT]`,
+zwłaszcza `Root device for PARTUUID=... not found`, `Ambiguous root PARTUUID`
+albo `Cannot mount ...`; z tego samego ISO sprawdź cały dysk poleceniem
+`szpontinstall --inspect --disk /dev/sdX`, usuń niejednoznaczny dysk lub napraw
+`fstab` i ponów próbę. Jeśli po restarcie brakuje
+`/home/szpont/desktop-check.txt`, zachowaj logi, sprawdź instalację z tym samym
+ISO i użyj instrukcji odzyskiwania; nie twórz pliku ani znacznika ręcznie.
+
+Szczegółowe kryteria obu testów opisują [testy instalatora](docs/testy-instalatora.md),
+a procedurę inspekcji, rescue i odzyskiwania — [instrukcja instalacji](docs/instalacja.md).
+
 Szczegóły: [instalacja z ISO i generowanie obrazu na hoście](docs/instalacja.md).
 W ramach [testów QEMU/OVMF](docs/testy-instalatora.md) uruchom na hoście
 `make check-installer-m3` dla kwalifikacji CLI, `make check-installer-desktop-uefi`
