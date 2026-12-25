@@ -331,6 +331,8 @@ Narzędzia hosta mają domyślnie 15 s na wywołanie (m.in. `debugfs`, `mtype`, 
 
 Po przekroczeniu limitu host kończy proces i podaje czas oraz polecenie z argumentami. `BLOCKED M3 preflight` oznacza problem przed rozpoczęciem etapów, a `FAIL M3 <etap>` wskazuje etap i przyczynę awarii. Jeśli zawiódł odczyt wersji przed startem maszyny, logów gościa może jeszcze nie być. `make check-partitions-host` sprawdza timeout i oba komunikaty bez QEMU.
 
+Jeśli zapis lub `os.replace()` zawiedzie podczas publikacji `FAIL` albo `BLOCKED`, skrypt wypisuje na stderr osobny komunikat ze ścieżką raportu i błędem publikacji. Zachowuje pierwotną przyczynę, a przy `FAIL` także nazwę etapu, listę artefaktów i wcześniejsze udane etapy. Na dysku pozostaje ostatni poprawnie opublikowany JSON (może nadal wskazywać `RUNNING`), a skrypt usuwa plik tymczasowy `.m3-report-*`. Błąd publikacji `RUNNING` lub `PASS` przerywa kwalifikację bez komunikatu `PASS M3`.
+
 ## Instalacja i trwałość
 
 W etapie `inspect` host odczytuje GPT, ESP i Ext2. Sprawdza m.in. zgodność

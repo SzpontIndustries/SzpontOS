@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Host-only M3 stage timing and artifact attribution."""
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 from io import StringIO
 from itertools import product
@@ -866,11 +866,56 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual(report['stages'], [])
         self.assertIsNone(report['isos']['cli']['sha256'])
 
-    def test_failed_replace_preserves_snapshot(self):
-        installer.write_m3_report(self.report, {'status': 'RUNNING'})
-        with patch.object(os, 'replace', side_effect=OSError('write failed')), self.assertRaises(OSError):
-            installer.write_m3_report(self.report, {'status': 'PASS'})
-        self.assertEqual(self.snapshot(), {'status': 'RUNNING'})
+    def test_failed_replace_preserves_stage_failure_and_snapshot(self):
+        log = self.iso.parent / 'installer-inspect.log'
+        cause = RuntimeError('inspection stopped')
+        snapshots = []
+
+        def inspect(*args):
+            snapshots.append(self.snapshot())
+            log.touch()
+            self.enterContext(patch.object(os, 'replace', side_effect=OSError('replace failed')))
+            raise cause
+
+        self.steps['inspect'].side_effect = inspect
+        with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+            installer.qualify_m3(self.iso, self.test_iso)
+        self.assertIs(error.exception.__cause__, cause)
+        message = str(error.exception)
+        self.assertTrue(message.startswith('FAIL M3 inspect: inspection stopped\n'))
+        self.assertIn(f'Logs:\n{log}\nPassed: preflight-install', message)
+        self.assertIn(f'FAIL report {self.report}: replace failed', stderr.getvalue())
+        self.assertEqual(self.snapshot(), snapshots[0])
+        self.assertFalse(list(self.iso.parent.glob('.m3-report-*')))
+
+    def fail_report_write(self, status):
+        dump = json.dump
+
+        def write(report, stream, **kwargs):
+            if report['status'] == status:
+                stream.write('{')
+                raise OSError('disk full')
+            dump(report, stream, **kwargs)
+
+        return patch.object(json, 'dump', write)
+
+    def test_failed_write_preserves_preflight_failure(self):
+        for cause in (SystemExit('BLOCKED M3 preflight: missing OVMF'), OSError('missing OVMF')):
+            with self.subTest(cause=cause), self.fail_report_write('BLOCKED'), redirect_stderr(StringIO()) as stderr:
+                self.steps['m3_preflight'].side_effect = cause
+                with self.assertRaises(SystemExit) as error:
+                    installer.qualify_m3(self.iso, self.test_iso)
+                self.assertEqual(str(error.exception), 'BLOCKED M3 preflight: missing OVMF')
+                self.assertIs(error.exception if isinstance(cause, SystemExit) else error.exception.__cause__, cause)
+                self.assertIn(f'BLOCKED report {self.report}: disk full', stderr.getvalue())
+                self.assertEqual(self.snapshot()['status'], 'RUNNING')
+                self.assertFalse(list(self.iso.parent.glob('.m3-report-*')))
+
+    def test_failed_pass_write_fails_qualification(self):
+        with self.fail_report_write('PASS'), self.assertRaisesRegex(OSError, 'disk full'):
+            installer.qualify_m3(self.iso, self.test_iso)
+        self.assertNotIn('PASS M3', self.output.getvalue())
+        self.assertEqual(self.snapshot()['status'], 'RUNNING')
         self.assertFalse(list(self.iso.parent.glob('.m3-report-*')))
 
 

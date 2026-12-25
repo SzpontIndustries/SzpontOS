@@ -14,6 +14,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -1582,10 +1583,18 @@ def qualify_m3(iso, test_iso=None, *, editor=False):
                     raise OSError(f"cannot fingerprint {path}: {exc}") from exc
                 yield entry, digest
 
+    report_path = build / "m3-report.json"
+
     def publish(status, current=None, error=None):
         report.update(status=status, current_stage=current, error=error,
                       duration_s=time.monotonic() - run_start)
-        write_m3_report(build / "m3-report.json", report)
+        write_m3_report(report_path, report)
+
+    def publish_failure(status, current, error):
+        try:
+            publish(status, current, error)
+        except Exception as exc:
+            print(f"Cannot publish M3 {status} report {report_path}: {exc}", file=sys.stderr)
 
     publish("RUNNING", "preflight")
     try:
@@ -1598,10 +1607,10 @@ def qualify_m3(iso, test_iso=None, *, editor=False):
         for entry, digest in fingerprints():
             entry["sha256"] = digest
     except SystemExit as exc:
-        publish("BLOCKED", "preflight", str(exc))
+        publish_failure("BLOCKED", "preflight", str(exc))
         raise
     except OSError as exc:
-        publish("BLOCKED", "preflight", str(exc))
+        publish_failure("BLOCKED", "preflight", str(exc))
         raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
     passed = []
 
@@ -1644,7 +1653,7 @@ def qualify_m3(iso, test_iso=None, *, editor=False):
         if failure is not None:
             reason = str(failure) or type(failure).__name__
             entry.update(status="FAIL", error=reason)
-            publish("FAIL", name, reason)
+            publish_failure("FAIL", name, reason)
             artifacts = "\n".join(entry["artifacts"]) or "none"
             raise SystemExit(f"FAIL M3 {name}: {reason}\nStage: {end - start:.3f}s, total: {end - run_start:.3f}s\n"
                              f"Logs:\n{artifacts}\n"
