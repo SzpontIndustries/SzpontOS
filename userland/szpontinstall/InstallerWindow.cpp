@@ -542,7 +542,8 @@ class InstallerWindow final : public Window {
         } else {
             line(-10, progress.message, t.default_font(), t.warning());
             line(22, progress.outcome, t.default_font(), t.text_primary());
-            line(64, "Check the installation log and the disk before trying again.", t.default_font(), t.text_secondary());
+            line(64, progress.committed_pending ? "Recheck with the same ISO. Only clear the recovery record." :
+                 "Check the installation log and the disk before trying again.", t.default_font(), t.text_secondary());
             line(100, reinstalling ? "szpontinstall --reinstall --disk " + path + " --keep-home" :
                  "szpontinstall --inspect --disk " + path, t.mono_font(), t.text_secondary());
         }

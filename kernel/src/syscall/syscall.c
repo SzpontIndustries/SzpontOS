@@ -4220,7 +4220,7 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         }
         if (a4 == (VFS_MOUNT_REMOUNT | VFS_MOUNT_RO) && !a5)
             return vfs_remount_readonly(target);
-        if (a4 & ~(uint64_t)VFS_MOUNT_RO || a5) return -22;
+        if (a4 & ~(uint64_t)(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY) || a5) return -22;
         if (copy_string_from_user(source, a1, sizeof(source)) < 0 ||
             copy_string_from_user(type, a3, sizeof(type)) < 0) return -14;
         return vfs_mount_device(source, target, type, a4);

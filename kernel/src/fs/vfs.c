@@ -1,4 +1,5 @@
 #include <fs/vfs.h>
+#include <uapi/linux/szpont_block.h>
 #include <fs/pipe.h>
 #include <fs/inotify.h>
 #include <fs/ext2.h>
@@ -18,6 +19,7 @@
 typedef struct vfs_mount {
     vfs_mount_info_t info;
     vfs_node_t *node;
+    process_t *owner;
     uint32_t refs;
     bool changing;
 } vfs_mount_t;
@@ -26,6 +28,19 @@ static vfs_node_t *g_vfs_root = NULL;
 static vfs_mount_t g_mounts[MAX_MOUNTS];
 static size_t g_mount_count = 0;
 static spinlock_t g_vfs_lock = SPINLOCK_INIT;
+
+/* The covered directory's permissions are not consulted by prefix lookup.
+ * Publish ownership with the slot, before any path can acquire a reference. */
+static bool mount_access(const vfs_mount_t *m, process_t *proc) {
+    return !(m->info.flags & SZPONT_MS_OWNER_ONLY) || (proc && m->owner == proc);
+}
+
+void vfs_release_mount_owner(process_t *proc) {
+    spinlock_acquire(&g_vfs_lock);
+    for (size_t i = 0; i < MAX_MOUNTS; ++i)
+        if (g_mounts[i].owner == proc) g_mounts[i].owner = NULL;
+    spinlock_release(&g_vfs_lock);
+}
 
 void vfs_init(void) {
     spinlock_init(&g_vfs_lock);
@@ -165,7 +180,9 @@ void vfs_set_cwd_mount(process_t *proc, vfs_mount_t *mount) {
  * stays reserved during unmount, including the final hardware flush. */
 int vfs_mount_device(const char *source, const char *target, const char *type, uint32_t flags) {
     if (strcmp(type, "ext2")) return -19;
-    if (flags & ~VFS_MOUNT_RO || !*target) return -22;
+    process_t *proc = sched_get_current_process();
+    if (flags & ~(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY) || !*target ||
+        ((flags & SZPONT_MS_OWNER_ONLY) && !proc)) return -22;
     char path[256];
     vfs_resolve_path(target, path, sizeof(path));
     if (strlen(path) >= sizeof(g_mounts[0].info.path)) return -36;
@@ -184,6 +201,12 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
         vfs_mount_t *m = &g_mounts[i];
         if (!m->node && !m->changing) {
             if (!slot) slot = m;
+        } else if (!strncmp(path, m->info.path, strlen(m->info.path)) && path[strlen(m->info.path)] == '/') {
+            if (m->changing || !mount_access(m, proc)) {
+                spinlock_release(&g_vfs_lock);
+                return -16;
+            }
+            flags |= m->info.flags & SZPONT_MS_OWNER_ONLY;
         } else if (!strcmp(path, m->info.path) ||
                    (!strncmp(m->info.path, path, strlen(path)) && m->info.path[strlen(path)] == '/')) {
             spinlock_release(&g_vfs_lock);
@@ -199,6 +222,7 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
     ksnprintf(slot->info.name, sizeof(slot->info.name), "/dev/%s", dev->name);
     strcpy(slot->info.type, type);
     slot->info.flags = flags;
+    slot->owner = flags & SZPONT_MS_OWNER_ONLY ? proc : NULL;
     spinlock_release(&g_vfs_lock);
 
     vfs_node_t *root = NULL;
@@ -238,7 +262,8 @@ int vfs_unmount(const char *target) {
             return -16;
         }
     }
-    if (!slot || slot->changing || slot->refs || !vfs_managed_node(slot->node) || !slot->node->ops->unmount) {
+    if (!slot || slot->changing || slot->refs || (slot->owner && slot->owner != sched_get_current_process()) ||
+        !vfs_managed_node(slot->node) || !slot->node->ops->unmount) {
         spinlock_release(&g_vfs_lock);
         return slot ? -16 : -22;
     }
@@ -359,7 +384,8 @@ int vfs_remount_readonly(const char *target) {
     vfs_mount_t *mount = NULL;
     for (size_t i = 0; i < MAX_MOUNTS; ++i)
         if (g_mounts[i].node && !strcmp(g_mounts[i].info.path, path)) mount = &g_mounts[i];
-    if (!mount || mount->changing || !mount->node->ops || !mount->node->ops->remount_readonly) {
+    if (!mount || mount->changing || !mount_access(mount, sched_get_current_process()) ||
+        !mount->node->ops || !mount->node->ops->remount_readonly) {
         spinlock_release(&g_vfs_lock);
         return -22;
     }
@@ -461,7 +487,11 @@ int vfs_statfs(vfs_node_t *node, struct statfs *stats) {
     stats->f_flags = mount->info.flags;
     stats->f_namelen = sizeof(node->name) - 1;
     stats->f_frsize = stats->f_bsize = PAGE_SIZE;
-    if (root->ops && root->ops->statfs) return root->ops->statfs(root, stats);
+    if (root->ops && root->ops->statfs) {
+        int rc = root->ops->statfs(root, stats);
+        if (!rc) stats->f_flags |= mount->info.flags & SZPONT_MS_OWNER_ONLY;
+        return rc;
+    }
     if (!strcmp(type, "devfs")) stats->f_type = 0x1373;
     else if (!strcmp(type, "procfs")) stats->f_type = 0x9fa0;
     else if (!strcmp(type, "sysfs")) stats->f_type = 0x62656572;
@@ -565,7 +595,7 @@ static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, i
         size_t mlen = strlen(prefix);
         if (mlen <= longest || strncmp(norm_path, prefix, mlen) ||
             (norm_path[mlen] && norm_path[mlen] != '/')) continue;
-        if (g_mounts[i].changing) {
+        if (g_mounts[i].changing || !mount_access(&g_mounts[i], sched_get_current_process())) {
             spinlock_release(&g_vfs_lock);
             return NULL;
         }

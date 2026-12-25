@@ -121,7 +121,11 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         strcpy(u.root_path, r.root_path);
         strcpy(u.partuuid, r.partuuid);
     }
-    if (!confirmation) {
+    if (u.committed_pending) {
+        snprintf(u.message, sizeof(u.message), "System committed. Finalization failed at %s.", install_stage_name(r.stage));
+        strcpy(u.root_path, r.root_path);
+        strcpy(u.partuuid, r.partuuid);
+    } else if (!confirmation) {
         if (!matched && (r.checked_disk[0] || r.refusal || r.error == INSTALL_OK))
             u.preview = install_preview_result(&(install_result_t){.error = INSTALL_CHANGED});
         else u.preview = install_preview_result(&r);
@@ -130,10 +134,6 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     } else if (u.success) {
         strcpy(u.message, c->reinstall && r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared and verified" :
                c->repair ? "UEFI repair verified" : "Installation verified");
-    } else if (u.committed_pending) {
-        strcpy(u.message, "System committed. Recovery record cleanup not verified.");
-        strcpy(u.root_path, r.root_path);
-        strcpy(u.partuuid, r.partuuid);
     } else {
         u.safe_to_reselect = (request.mode == INSTALL_UEFI || c->repair || c->reinstall) && r.error != INSTALL_OK &&
             r.state == DISK_UNCHANGED && (r.cleanup == CLEANUP_OK || r.cleanup == CLEANUP_NOT_NEEDED);
@@ -147,7 +147,7 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         snprintf(u.message, sizeof(u.message), "Failed at %s (%d): %.56s", install_stage_name(r.stage), r.error, reason);
     }
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
-             u.committed_pending ? "Recheck with Reinstall, keep /home." :
+             u.committed_pending ? "Do not format root. Confirm cleanup only." :
              r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (c->repair ? "ESP repaired." :
              r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared." : "Disk installed.") :
              c->repair ? "ESP may be incomplete." : "Disk may be partially modified.",

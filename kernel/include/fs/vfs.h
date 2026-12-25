@@ -151,6 +151,7 @@ int vfs_remount_readonly(const char *path);
 int vfs_pin_lookup(vfs_node_t *node);
 void vfs_release_lookups(struct thread *thread);
 void vfs_set_cwd_mount(struct process *proc, struct vfs_mount *mount);
+void vfs_release_mount_owner(struct process *proc);
 /* RAM and disk filesystems may both provide retain/close lifetime hooks. */
 bool vfs_managed_node(vfs_node_t *node);
 int vfs_retain_file(vfs_node_t *node);

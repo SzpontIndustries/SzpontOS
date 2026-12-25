@@ -207,6 +207,11 @@ static bool before_commit(const void *context) {
     return !close(fd) && ok;
 }
 
+static void published(const void *context) {
+    const transaction_t *tx = context;
+    tx->op->result->state = DISK_COMMITTED_PENDING;
+}
+
 static install_error_t format(const install_repair_t *op, int fd, const reinstall_snapshot_t *s,
                               ext2_context_t *root, const esp_image_t *esp) {
     install_result_t *r = op->result;
@@ -273,7 +278,6 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
         if (r->cause.esp != ESP_OK) error = INSTALL_ESP_ERROR;
     }
     if (!error && write) {
-        r->state = DISK_COMMITTED_PENDING;
         op->stage(op->context, STAGE_CLEAR_RECOVERY);
         if (fsync(fd) || !scrub(op, fd, s)) error = INSTALL_CLEANUP;
     }
@@ -289,12 +293,13 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     if (expected && memcmp(expected, &r->prepared, sizeof(*expected))) return INSTALL_CHANGED;
     transaction_t tx = {op, s};
     install_root_t dest = {.preserved = &s->accounts, .config = &s->config, .binding = s->destination,
-                           .before_commit = before_commit, .commit_context = &tx};
+                           .before_commit = before_commit, .published = published, .commit_context = &tx};
     memcpy(dest.home_uuid, s->home_uuid, 16);
     strcpy(dest.partuuid, r->partuuid);
     strcpy(dest.home_path, r->home_path);
     strcpy(dest.home_partuuid, r->home_partuuid);
     if (r->prepared.action == REINSTALL_FINALIZE) {
+        if (expected) published(&tx);
         memcpy(dest.ext2_uuid, s->root_uuid, 16);
         return finalize(&tx, s, expected != NULL, manifest, &dest, target, progress);
     }
@@ -340,7 +345,6 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     if (install_deploy(manifest, r->root_path, &dest, true, target, progress, op->context))
         return INSTALL_DEPLOYMENT;
 
-    r->state = DISK_COMMITTED_PENDING;
     if (!op->checkpoint(op->context)) return INSTALL_ENUMERATION;
     return finalize(&tx, s, true, manifest, &dest, target, progress);
 }

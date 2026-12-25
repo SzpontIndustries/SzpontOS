@@ -570,7 +570,9 @@ static int existing_system(const char *disk, bool reinstall) {
     }
     free(devices);
     if (r.state == DISK_COMMITTED_PENDING) {
-        fprintf(stderr, "System committed. Cleanup not verified. Recheck with --reinstall --disk %s --keep-home.\n", disk);
+        fprintf(stderr, "System committed. Finalization failed at %s. Do not format root.\n"
+                "Recheck with --reinstall --disk %s --keep-home. Confirm only recovery record cleanup.\n",
+                install_stage_name(r.stage), disk);
         return 1;
     }
     if (r.error || r.state != (reinstall ? DISK_INSTALL_VERIFIED : DISK_REPAIRED)) {

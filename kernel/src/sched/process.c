@@ -645,6 +645,7 @@ static void finish_exit(process_t *proc, thread_t *curr) {
     memfd_process_exit(proc);
     shm_process_exit(proc);
     process_close_all_fds(proc);
+    vfs_release_mount_owner(proc);
 
     spinlock_irqsave();
     sched_remove_thread(curr);

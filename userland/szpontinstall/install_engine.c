@@ -430,10 +430,6 @@ static void deployment_progress(void *context, enum deploy_phase phase, uint64_t
         [SYNC_SYSTEM] = STAGE_SYNC_SYSTEM, [SYNC_COMMIT] = STAGE_SYNC_COMMIT
     };
     run->result.stage = stages[phase];
-    /* The rename has succeeded. A sync or unmount error now requires a
-     * fresh inspection, never an automatic return to the format path. */
-    if (run->result.reinstalling && phase == SYNC_COMMIT)
-        run->result.state = DISK_COMMITTED_PENDING;
     if (run->progress) run->progress(run->context, &run->result, bytes, completed, total);
 }
 
@@ -1004,6 +1000,8 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     } else if (cleanup && !r->error) r->error = INSTALL_CLEANUP;
     else r->stage = last;
     if (mode == INSTALL_VERIFY_ALL && r->esp.check.status != CHECK_NOT_RUN) aggregate_checks(r);
+    if (r->error && r->reinstalling && r->prepared.action == REINSTALL_FINALIZE)
+        r->state = DISK_COMMITTED_PENDING;
     if (!r->error) {
         if (mode == INSTALL_WRITE_GPT) r->state = DISK_GPT_VERIFIED;
         if (mode == INSTALL_PREPARE) r->state = DISK_PREPARED;

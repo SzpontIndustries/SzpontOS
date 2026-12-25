@@ -3,6 +3,10 @@
 
 #include <stdint.h>
 
+/* mount(2): only the mounting process may traverse or change this mount.
+ * Nested mounts inherit isolation. After owner exit root may unmount it. */
+#define SZPONT_MS_OWNER_ONLY 0x10000000U
+
 /* ioctl(fd, SZPONT_BLK_RESERVE, NULL): root, writable whole disk.
  * Excludes mounts and other writers until the last open-description reference. */
 #define SZPONT_BLK_RESERVE 0x12f0UL

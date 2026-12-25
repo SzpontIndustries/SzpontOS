@@ -20,6 +20,7 @@ typedef struct {
     const install_account_t *account;
     const install_accounts_t *preserved;
     bool (*before_commit)(const void *context);
+    void (*published)(const void *context);
     const void *commit_context;
     const install_config_t *config;
     char home_path[40], home_partuuid[37];
