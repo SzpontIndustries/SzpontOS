@@ -821,6 +821,8 @@ W wariancie `duplicate` test porównuje SHA-256 obu pełnych obrazów logicznych
 
 Po zmianie typu drugiego wpisu na rozszerzony `0x0f` SysFS musi zwrócić `incomplete`. PID 1 ma dokładnie raz zgłosić `[BOOT] Incomplete block inventory at /dev/sda: cannot establish partition identity: incomplete partition scan; using rescue`. Test sprawdza działanie `uname -s` w powłoce rescue, ramfs na `/`, brak montowań Ext2 i brak startu dyskowego init. Logi i parametry QEMU: `build/cli/uefi-4cpu-installer-inventory-{primary,extended}.{log,json}`.
 
+Przed startem QEMU i po jego zamknięciu test porównuje SHA-256 całego pomocniczego obrazu MBR (`/dev/sda`). Wariant `primary` dopuszcza zapisy na root (`/dev/sdb2`). Przy każdej odmowie rozruchu z powodu niepełnego skanu test chroni również cały obraz instalacji (`/dev/sdb`), w tym GPT, ESP i obszary poza partycjami. Zmiana choćby jednego bajtu lub skrócenie chronionego obrazu oznacza `FAIL`. Testy hostowe M3 symulują te zmiany przy zamykaniu sesji bez uruchamiania QEMU.
+
 `make check-installer-incomplete-inventory-install` (`--incomplete-inventory-install`, profil `partitions`) powtarza etap M3 `incomplete-inventory-install` między `uefi` a `failures`. W każdej sesji ISO CLI widzi pusty cel 8706 MiB jako `/dev/sda` i MBR 4 MiB jako `/dev/sdb`. Test odczytuje `/sys/class/block/sdb/partition_table`:
 
 - Dwie partycje podstawowe (`0x83`): status `mbr`, `--preflight` zwraca 0 i potwierdza gotowość.

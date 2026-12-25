@@ -218,11 +218,11 @@ class CopyInterruption(unittest.TestCase):
             self.rescue(truncate=True)
 
 
-class DuplicateRootRescue(unittest.TestCase):
+class TwoDiskRescue(unittest.TestCase):
     size = installer.MIB + 8192
     root_start = 4096
 
-    def boot(self, case='duplicate', device=None, offset=None):
+    def boot(self, case='duplicate', device=None, offset=None, *, inventory=None):
         self.output = StringIO()
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(self.output), patch.multiple(
                 installer, UefiGuest=DEFAULT, root_guid_cases=DEFAULT, spare_gpt=DEFAULT,
@@ -240,34 +240,71 @@ class DuplicateRootRescue(unittest.TestCase):
             mocks['sparse_copy'].side_effect = mocks['spare_gpt'].side_effect = prepare
             session = mocks['UefiGuest'].return_value
             guest = session.__enter__.return_value
-            guest.log = folder / f'installer-root-{case}.log'
-            if case == 'unique':
+            scenario = installer.duplicate_root_rescue
+            label, prefix = 'root PARTUUID', 'root'
+            reason = '[BOOT] Ambiguous root PARTUUID; using rescue'
+            responses = []
+            if inventory:
+                scenario = installer.incomplete_inventory_rescue
+                label, prefix = 'block inventory', 'inventory'
+                reason = ('[BOOT] Incomplete block inventory at /dev/sda: cannot establish '
+                          'partition identity: incomplete partition scan; using rescue')
+                responses.append(inventory[2])
+            guest.log = folder / f'installer-{prefix}-{case}.log'
+            if case in ('unique', 'primary'):
                 guest.boot = '[BOOT] Starting /bin/init from /dev/sdb2 as PID 1'
-                guest.command.side_effect = ['/dev/sdb2 on / type ext2 (rw)',
-                                             'root=PARTUUID=root rootfstype=ext2 rw szpontinstall.require_commit']
+                responses.extend(['/dev/sdb2 on / type ext2 (rw)',
+                                  'root=PARTUUID=root rootfstype=ext2 rw szpontinstall.require_commit'])
             else:
-                guest.boot = '[BOOT] Ambiguous root PARTUUID; using rescue\nSzpontOS UEFI rescue:'
-                guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
+                guest.boot = f'{reason}\nSzpontOS UEFI rescue:'
+                responses.extend(['rootfs on / type ramfs', 'SzpontOS'])
+            guest.command.side_effect = responses
 
             def shutdown(*args):
                 if device:
                     launch = mocks['UefiGuest'].call_args
                     disk = {'/dev/sda': launch.kwargs['spare'], '/dev/sdb': launch.args[1]}[device]
                     if offset is None:
-                        os.truncate(disk, self.size - 1)
+                        os.truncate(disk, disk.stat().st_size - 1)
                     else:
                         installer.flip_byte(disk, offset)
 
             session.__exit__.side_effect = shutdown
-            installer.duplicate_root_rescue(folder, image, folder, parts, *make_firmware(folder))
+            with patch.object(installer, 'MBR_CASES', (inventory,)) if inventory else nullcontext():
+                scenario(folder, image, folder, parts, *make_firmware(folder))
             session.__exit__.assert_called_once()
-            self.assertIn(f'PASS UEFI root PARTUUID: {case}', self.output.getvalue())
+            self.assertEqual(guest.command.call_count, len(responses))
+            self.assertIn(f'PASS UEFI {label}: {case}', self.output.getvalue())
 
     def test_unchanged_disks(self):
         self.boot()
 
     def test_unique_allows_root_write(self):
         self.boot('unique', '/dev/sdb', self.root_start + 1024)
+
+    def test_inventory_allows_root_write_only_on_primary_boot(self):
+        for inventory in installer.MBR_CASES:
+            case = inventory[0]
+            with self.subTest(case=case):
+                if case == 'primary':
+                    self.boot(case, '/dev/sdb', self.root_start + 1024, inventory=inventory)
+                else:
+                    self.boot(case, inventory=inventory)
+
+    def test_inventory_protects_entire_disks_through_shutdown(self):
+        for inventory in installer.MBR_CASES:
+            case = inventory[0]
+            disks = [('/dev/sda', 'spare.img', (466, 4 * installer.MIB - 1, None))]
+            if case != 'primary':
+                disks.append(('/dev/sdb', 'disk.img', (512, self.root_start - 1, self.root_start + 1024, None)))
+            for device, name, offsets in disks:
+                for offset in offsets:
+                    with self.subTest(case=case, device=device, offset=offset):
+                        with self.assertRaises(RuntimeError) as error:
+                            self.boot(case, device, offset, inventory=inventory)
+                        for text in (f'UEFI block inventory: {case}', name, device, f'installer-inventory-{case}.log'):
+                            self.assertIn(text, str(error.exception))
+                        self.assertNotIn('PASS', self.output.getvalue())
 
     def test_duplicate_rejects_writes_and_truncation_on_either_disk(self):
         for device, name in (('/dev/sda', 'spare.img'), ('/dev/sdb', 'disk.img')):

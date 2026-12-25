@@ -1925,6 +1925,15 @@ def duplicate_root_inspection(iso, image, parts):
         print(f"PASS CLI ISO root PARTUUID: {case}", flush=True)
 
 
+@contextmanager
+def checked_rescue_guest(build, candidate, variables, code, name, spare, label, protected):
+    before = [(disk, device, fingerprint(disk)) for disk, device in protected]
+    with UefiGuest(build, candidate, variables, code, 4, name, spare=spare) as guest:
+        yield guest
+    changed = [f"{disk.name} ({device})" for disk, device, digest in before if fingerprint(disk) != digest]
+    require(not changed, f"{label}: modified {', '.join(changed)}: {guest.log}")
+
+
 def duplicate_root_rescue(build, image, folder, parts, code, template):
     guid = parts[1]["partuuid"]
     for case, disk_id, esp_id, root_id in root_guid_cases(image, parts):
@@ -1935,14 +1944,12 @@ def duplicate_root_rescue(build, image, folder, parts, code, template):
             shutil.copyfile(template, variables)
             spare_gpt(image, spare, disk_id, esp_id, root_id)
             disks = ((spare, "/dev/sda"), (candidate, "/dev/sdb")) if case == "duplicate" else ()
-            before = [(disk, device, fingerprint(disk)) for disk, device in disks]
-            with UefiGuest(build, candidate, variables, code, 4, f"installer-root-{case}", spare=spare) as guest:
+            with checked_rescue_guest(build, candidate, variables, code, f"installer-root-{case}", spare,
+                                      f"UEFI root PARTUUID: {case}", disks) as guest:
                 if case == "unique":
                     check_disk_boot(guest, guid, "/dev/sdb2")
                 else:
                     check_rescue(guest, "[BOOT] Ambiguous root PARTUUID; using rescue")
-            changed = [f"{disk.name} ({device})" for disk, device, digest in before if fingerprint(disk) != digest]
-            require(not changed, f"UEFI root PARTUUID: {case}: modified {', '.join(changed)}: {guest.log}")
         print(f"PASS UEFI root PARTUUID: {case}", flush=True)
 
 
@@ -1994,7 +2001,11 @@ def incomplete_inventory_rescue(build, image, folder, parts, code, template):
             sparse_copy(image, candidate)
             shutil.copyfile(template, variables)
             spare_mbr(spare, kind)
-            with UefiGuest(build, candidate, variables, code, 4, f"installer-inventory-{case}", spare=spare) as guest:
+            disks = [(spare, "/dev/sda")]
+            if case != "primary":
+                disks.append((candidate, "/dev/sdb"))
+            with checked_rescue_guest(build, candidate, variables, code, f"installer-inventory-{case}", spare,
+                                      f"UEFI block inventory: {case}", disks) as guest:
                 table = guest.command("cat /sys/class/block/sda/partition_table")
                 require(expected in table.splitlines(), f"expected {expected} on sda: {table}")
                 if case == "primary":
