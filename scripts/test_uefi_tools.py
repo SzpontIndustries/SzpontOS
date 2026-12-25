@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import disk_test
 import make_ext2_disk
+import run_installer_qemu
 import uefi_tools
 
 
@@ -54,6 +55,42 @@ class ToolTests(unittest.TestCase):
                 code = exc.code
         self.assertEqual(code, status, output.getvalue())
         return output.getvalue()
+
+    def test_persistent_installer(self):
+        directory = self.bin.parent / "vm,1"
+        iso = self.bin.parent / "cli.iso"
+        iso.touch()
+        (self.descriptors / "q35.json").write_text(json.dumps(self.descriptor))
+
+        def launch(*options):
+            with patch("sys.argv", ["launcher", str(directory), *options]), \
+                    patch("os.execv") as execute, redirect_stdout(io.StringIO()):
+                run_installer_qemu.main()
+            return execute.call_args.args[1]
+
+        with self.assertRaises(SystemExit):
+            launch()
+        self.assertFalse(directory.exists())
+        live = launch("--iso", str(iso))
+        self.assertTrue(any("ide-cd" in arg and "bootindex=1" in arg for arg in live))
+        disk = directory / "system.raw"
+        variables = directory / "OVMF_VARS.fd"
+        self.assertEqual(disk.stat().st_size, 12 << 30)
+        self.assertEqual(variables.read_bytes(), self.variables.read_bytes())
+        with disk.open("r+b") as image:
+            image.seek(-4, 2)
+            image.write(b"data")
+        variables.write_bytes(b"modified")
+        launch("--iso", str(iso))
+        iso.unlink()
+        installed = launch()
+        self.assertFalse(any("ide-cd" in arg or str(iso) in arg for arg in installed))
+        self.assertTrue(any("vm,,1/system.raw" in arg and arg in live for arg in installed))
+        with disk.open("rb") as image:
+            image.seek(-4, 2)
+            self.assertEqual(image.read(), b"data")
+        self.assertEqual(variables.read_bytes(), b"modified")
+        self.assertEqual(self.variables.read_bytes(), b"firmware")
 
     def test_descriptor_selection(self):
         (self.descriptors / "00.json").write_text("{")

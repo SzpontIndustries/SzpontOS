@@ -268,10 +268,7 @@ class UefiGuest(Guest):
         self.log = build / f"uefi-{cpus}cpu-{phase}.log"
         self.output = bytearray()
         self.qmp_path = qmp
-        args = [*self.machine_args(cpus, desktop),
-                "-drive", f"if=pflash,format=raw,readonly=on,file={str(code).replace(',', ',,')}",
-                "-drive", f"if=pflash,format=raw,file={str(variables).replace(',', ',,')}",
-                ]
+        args = self.machine_args(cpus, desktop) + uefi_tools.pflash_args(code, variables)
         if desktop:
             args.extend(["-vga", "virtio"])
         if spare:
@@ -288,8 +285,8 @@ class UefiGuest(Guest):
                      "file": {"driver": "file", "node-name": "system-file", "filename": str(image), "locking": "on"}}
             args.extend(["-blockdev", json.dumps(drive)])
         else:
-            args.extend(["-drive", f"if=none,id=system,format=raw,file={str(image).replace(',', ',,')},file.locking=on"])
-        args.extend(["-device", f"ide-hd,id=uefi-system,drive=system,bus=ide.{1 if spare else 0},bootindex=0,werror=report"])
+            args.extend(uefi_tools.system_drive_args(image))
+        args.extend(uefi_tools.system_device_args(port=1 if spare else 0))
         metadata = {**guest_versions(),
                     "firmware": str(code), "profile": "desktop installed" if desktop else "cli installed",
                     "cpus": cpus, "disk": "AHCI", "command": args}

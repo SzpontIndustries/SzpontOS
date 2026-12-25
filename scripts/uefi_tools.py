@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check disk image and guest test prerequisites without running host tools."""
+"""Shared QEMU firmware, drive options and dependency checks."""
 import argparse
 import json
 import os
@@ -85,6 +85,23 @@ def firmware(qemu):
     errors.append("No suitable x86_64 q35 UEFI descriptor for QEMU; install ovmf / edk2-ovmf "
                   "or set OVMF_CODE and OVMF_VARS to a matching pair")
     raise DependencyError("\n".join(errors))
+
+
+def qemu_path(path):
+    return str(path).replace(',', ',,')
+
+
+def pflash_args(code, variables):
+    return ["-drive", f"if=pflash,format=raw,readonly=on,file={qemu_path(code)}",
+            "-drive", f"if=pflash,format=raw,file={qemu_path(variables)}"]
+
+
+def system_drive_args(image):
+    return ["-drive", f"if=none,id=system,format=raw,file={qemu_path(image)},file.locking=on"]
+
+
+def system_device_args(port=0, bootindex=0):
+    return ["-device", f"ide-hd,id=uefi-system,drive=system,bus=ide.{port},bootindex={bootindex},werror=report"]
 
 
 def lookup(name):

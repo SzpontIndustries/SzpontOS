@@ -1,7 +1,7 @@
 # SzpontOS QEMU Emulator Execution Rules
 # Included by root Makefile
 
-.PHONY: run run-virtio run-virgl run-ps2 run-usb run-stress run-cli debug
+.PHONY: run run-virtio run-virgl run-ps2 run-usb run-stress run-cli run-installer run-installed debug
 
 # NOTE (single-shot fix): $(ISO_IMAGE) already depends on `build`,
 # so listing both would re-introduce the parallel race. Depend only on ISO.
@@ -32,6 +32,15 @@ run-stress: $(ISO_IMAGE)
 # Run in headless QEMU (terminal only)
 run-cli: iso-cli
 	@./scripts/run_qemu.sh $(BUILD_DIR)/cli/$(OS_NAME).iso --headless
+
+# Persistent UEFI installation disk; the launcher creates it only once.
+INSTALLER_DIR ?= installer-uefi
+run-installer: iso-cli
+	@python3 scripts/run_installer_qemu.py "$(INSTALLER_DIR)" --iso "$(BUILD_DIR)/cli/$(OS_NAME).iso"
+
+# Boot the disk made by run-installer without attaching an ISO.
+run-installed:
+	@python3 scripts/run_installer_qemu.py "$(INSTALLER_DIR)"
 
 # Run in graphical QEMU with GDB debug stub
 debug: $(ISO_IMAGE)

@@ -156,6 +156,23 @@ make bear
 
 ### Instalacja CLI lub desktopu i pierwszy rozruch UEFI bez ISO
 
+**Trwała instalacja CLI w QEMU** (wymaga QEMU x86_64 i OVMF):
+
+1. Na hoście wykonaj `make run-installer`. W konsoli live wpisz
+   `szpontinstall --interactive`. Wybierz dysk `1` i profil CLI `1`.
+   Sprawdź plan i potwierdź wymazanie dysku, wpisując `/dev/sda`.
+2. Po `Installation complete` wpisz `poweroff`. Na hoście wykonaj
+   `make run-installed`, aby uruchomić ten sam dysk bez ISO.
+3. W gościu wpisz `echo test > /home/szpont/proba`, potem `poweroff`.
+   Po kolejnym `make run-installed` sprawdź `cat /home/szpont/proba`.
+
+Katalog `installer-uefi/` przetrwa `make clean`. Launcher live tworzy tylko
+brakujące pliki: rzadki obraz RAW `system.raw` (12 GiB) i prywatny `OVMF_VARS.fd`.
+Logi COM1 dopisuje do `installer.serial.log` lub `installed.serial.log`.
+Aby użyć innego katalogu, podaj ten sam `INSTALLER_DIR=...` przy obu celach.
+Jeśli autodetekcja firmware zawiedzie, ustaw parę `OVMF_CODE` i `OVMF_VARS`.
+[Fragmenty logów z instalacji i ponownych rozruchów](docs/uefi-cli.serial.log).
+
 | Polecenie na hoście | Obraz ISO | Dostępne profile instalacji |
 | --- | --- | --- |
 | `make iso-cli` | `build/cli/szpontos.iso` | tylko `cli` |

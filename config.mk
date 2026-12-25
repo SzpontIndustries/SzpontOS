@@ -30,8 +30,11 @@ JOBS  ?= $(NPROC)
 # Version guard: MAKE_VERSION is e.g. "3.81" or "4.4.1".
 MAKE_GE_4 := $(shell expr "$(MAKE_VERSION)" ">=" "4.0" 2>/dev/null || echo 0)
 ifeq ($(MAKE_GE_4),1)
+# A buffered COM1 prompt would only become visible after QEMU exits.
+ifeq ($(filter run-installer run-installed,$(MAKECMDGOALS)),)
 ifeq ($(filter --output-sync%,$(MAKEFLAGS)),)
 MAKEFLAGS += --output-sync=recurse
+endif
 endif
 endif
 

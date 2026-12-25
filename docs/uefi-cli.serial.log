@@ -1,0 +1,46 @@
+# 2026-12-25 | e77f7ef + persistent launcher changes | QEMU 10.0.2 q35, OVMF, 2 vCPU
+# Selected COM1 lines, ANSI escapes removed. Same RAW and VARS across all five runs.
+# CLI ISO SHA256 ab0db5fc14add5f2591d33dd6a40a07e06a3c22b45ac9d16cb53e9661070de89
+
+# make run-installer | szpontinstall --interactive | answers: 1, 1, /dev/sda
+BdsDxe: starting Boot0001 "UEFI QEMU DVD-ROM QM00005 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x2,0xFFFF,0x0)
+1) /dev/sda  model=QEMU HARDDISK  capacity=12 GiB  partition_table=unrecognized
+Plan: GPT, 512 MiB FAT32 ESP, 8192 MiB Ext2 root (/).
+Type the full path /dev/sda to confirm, or q to cancel:
+Installing on /dev/sda
+ESP: writing and verifying UEFI boot files [elapsed 34.0 s]
+Ext2: verifying system: 370/370 manifest entries (100%) [elapsed 40.8 s]
+Verifying installation commit [elapsed 41.0 s]
+Installation complete. UEFI boot files and Ext2 system verified [elapsed 41.0 s].
+[INIT] Power down machine.
+
+# make run-installed
+BdsDxe: starting Boot0002 "UEFI QEMU HARDDISK QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)
+[BOOT] Starting /bin/init from /dev/sda2 as PID 1
+/dev/sda2 on / type ext2 (rw)
+root=PARTUUID=c207f58f-e1e7-4c5e-9bfb-7d9def982f9a rootfstype=ext2 rw szpontinstall.require_commit
+root@szpontos-box:/# echo szpont-persistent-755 > /home/szpont/probe; echo __PART_STATUS_$?
+__PART_STATUS_0
+[INIT] Power down machine.
+
+# make run-installed
+[BOOT] Starting /bin/init from /dev/sda2 as PID 1
+/dev/sda2 on / type ext2 (rw)
+root=PARTUUID=c207f58f-e1e7-4c5e-9bfb-7d9def982f9a rootfstype=ext2 rw szpontinstall.require_commit
+root@szpontos-box:/# cat /home/szpont/probe; echo __PART_STATUS_$?
+szpont-persistent-755
+[INIT] Power down machine.
+
+# make run-installer | szpontinstall --list
+/dev/sda  12 GiB  rw  sector=512 B  mounted=0  partition_table=gpt  model=QEMU HARDDISK
+  |- /dev/sda1  512 MiB  rw  sector=512 B  mounted=0  partition=1  start=1 MiB
+     PARTUUID=6d04deaf-6460-4102-8960-5fb087ca329d
+  |- /dev/sda2  8 GiB  rw  sector=512 B  mounted=0  partition=2  start=513 MiB
+     PARTUUID=c207f58f-e1e7-4c5e-9bfb-7d9def982f9a
+[INIT] Power down machine.
+
+# make run-installed
+[BOOT] Starting /bin/init from /dev/sda2 as PID 1
+/dev/sda2 on / type ext2 (rw)
+szpont-persistent-755
+[INIT] Power down machine.
