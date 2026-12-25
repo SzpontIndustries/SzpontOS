@@ -7,12 +7,15 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <utility>
 #include <unistd.h>
 
 using namespace SzpontEdit;
 
 static int directories, files, renames;
 static bool fail_directory, fail_file, fail_fchmod;
+static std::function<void()> after_file_sync;
 
 extern "C" int __real_fchmod(int fd, mode_t mode);
 extern "C" int __wrap_fchmod(int fd, mode_t mode) {
@@ -59,7 +62,10 @@ extern "C" int __wrap_fsync(int fd) {
         errno = EIO;
         return -1;
     }
-    return __real_fsync(fd);
+    int result = __real_fsync(fd);
+    if (result == 0 && !directory && after_file_sync)
+        std::exchange(after_file_sync, nullptr)();
+    return result;
 }
 
 static void put(const std::string &path, const std::string &text) {
@@ -431,6 +437,56 @@ static void recover_fchmod(bool save_as, mode_t mode) {
     if (save_as) intact(opened);
 }
 
+static void sync_conflicts() {
+    auto exercise_change = [](const char *reason, void (*change)(const char *), bool save_as = false) {
+        put("sync-source", "original");
+        assert(chmod("sync-source", 0600) == 0);
+        Destination opened("sync-source");
+        Document doc{opened.path, opened.before, opened.expected};
+        Destination target(save_as ? "sync-copy" : opened.path);
+        assert(target.state == (save_as ? FileResult::Missing : FileResult::Ok));
+        Destination external = target;
+        after_file_sync = [&] {
+            change(target.path.c_str());
+            external = Destination(target.path);
+        };
+
+        const int prior = renames, dirs_before = directories, files_before = files;
+        const std::string edits = "unsaved edits\n";
+        std::string error;
+        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(!after_file_sync && files == files_before + 1 && directories == dirs_before && renames == prior);
+        assert(error.find(reason) != std::string::npos && error.find("Save as") != std::string::npos);
+        assert(doc.path == opened.path && doc.saved == opened.before && !doc.sync_pending && doc.dirty(edits));
+        assert(same_file(doc.identity, opened.expected) && same_ownership(doc.identity, opened.expected));
+        assert(doc.identity.st_mode == opened.expected.st_mode);
+        if (save_as) check(doc, opened.path, opened.before, false);
+        for (const auto &entry : std::filesystem::directory_iterator("."))
+            assert(entry.path().filename().string().find(".szpontedit-") != 0);
+
+        Destination disk(target.path);
+        assert(disk.state == external.state && disk.before == external.before);
+        if (disk.state != FileResult::Missing) {
+            assert(disk.state == FileResult::Ok && same_file(disk.expected, external.expected));
+            assert(disk.expected.st_mode == external.expected.st_mode);
+        }
+        error.clear();
+        assert(doc.save(Destination("sync-recovery"), edits, error) == StoreResult::Saved && error.empty());
+        check(doc, "sync-recovery", edits, false);
+        assert(unlink("sync-recovery") == 0);
+    };
+    exercise_change("contents changed", [](const char *path) { put(path, "external"); });
+    exercise_change("replaced", [](const char *path) {
+        put("sync-replacement", "original");
+        assert(chmod("sync-replacement", 0600) == 0);
+        // Only count renames performed by the editor.
+        assert(__real_rename("sync-replacement", path) == 0);
+    });
+    exercise_change("deleted", [](const char *path) { assert(unlink(path) == 0); });
+    exercise_change("permissions changed", [](const char *path) { assert(chmod(path, 0640) == 0); });
+    exercise_change("created", [](const char *path) { put(path, "other writer"); }, true);
+}
+
 static void recover_denied() {
     // Root bypasses directory mode checks. Drop privileges in a private workspace.
     assert(mkdir("permission-test", 0700) == 0 && chdir("permission-test") == 0);
@@ -482,6 +538,7 @@ int main() {
         recover_fchmod(false, mode);
         recover_fchmod(true, mode);
     }
+    sync_conflicts();
     recover_denied();
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
 }

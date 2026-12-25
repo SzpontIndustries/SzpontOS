@@ -159,10 +159,11 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
         if (size <= 0) { ok = false; break; }
         offset += static_cast<size_t>(size);
     }
-    if (ok) {
+    auto destination_unchanged = [&]() {
         auto conflict = classify(Destination(path), target.before, exists ? &expected : nullptr);
-        ok = !report_conflict(conflict, Phase::Destination, error);
-    }
+        return !report_conflict(conflict, Phase::Destination, error);
+    };
+    if (ok) ok = destination_unchanged();
     struct stat written {};
     auto inspect_temporary = [&]() {
         if (fstat(fd, &written) != 0) return false;
@@ -176,6 +177,7 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
     if (ok) ok = fsync(fd) == 0 && inspect_temporary();
     if (close(fd) != 0) ok = false;
     if (!ok && error.empty()) error = "Could not write the document. The original was kept.";
+    if (ok) ok = destination_unchanged();
     if (ok && rename(temporary.c_str(), path.c_str()) != 0) {
         ok = false;
         error = "The document could not replace the destination file.";

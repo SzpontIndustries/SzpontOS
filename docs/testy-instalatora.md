@@ -52,9 +52,19 @@ edytor nie wywołał `rename`, usunął plik tymczasowy i zachował niezapisane 
 oraz dotychczasowe pliki. Ponowienie musi zapisać nową treść z trybem celu
 (`0600` lub `0640`), nawet gdy źródło „Save as” ma inne uprawnienia.
 
-Test sprawdza też odmowę po zewnętrznej zmianie treści, uprawnień lub podmianie
-inode przy identycznej treści. Sprawdza obie fazy kontroli oraz odmowę nadpisania
-pliku utworzonego po wybraniu wolnej nazwy w „Save as”. Bez `chown` i uprawnień administratora zmienia
+Edytor porównuje cel z pierwotną migawką po zapisaniu bajtów do pliku tymczasowego
+i ponownie po udanym `fsync`, kontroli metadanych i zamknięciu deskryptora,
+tuż przed `rename`. Druga kontrola ogranicza okno wyścigu, ale nie zapewnia
+atomowego compare-and-swap: inny proces może zmienić cel między odczytem a `rename`.
+
+Po udanej synchronizacji pliku tymczasowego, przed powrotem z `__wrap_fsync`,
+test jednorazowo zmienia treść lub uprawnienia celu, podmienia inode przy
+identycznej treści, usuwa plik albo tworzy go pod wolną nazwą „Save as”.
+Edytor musi zgłosić właściwy konflikt, usunąć plik tymczasowy bez `rename`
+i zachować zewnętrzną zmianę oraz tożsamość dokumentu. Test odzyskuje niezapisany
+bufor przez „Save as” pod inną nazwą.
+
+Bez `chown` i uprawnień administratora test zmienia
 osobno oczekiwany UID lub GID dokumentu i potwierdzonego celu „Save as”.
 Przechwytuje też `fstat`, by zasymulować inną własność pliku tymczasowego.
 Odmowa musi zachować treść, inode, tryb, UID i GID obu plików, usunąć plik
