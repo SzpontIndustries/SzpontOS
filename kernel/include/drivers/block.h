@@ -40,6 +40,7 @@ typedef struct block_device {
     bool replace_map; /* One-shot permission belonging to owner. */
     size_t retired_at; /* Old partition alias; registry length that supersedes it. */
     size_t partition_generation; /* Monotonic publication ID for whole disks. */
+    uint64_t write_generation; /* Includes writes through partition aliases. */
     size_t reserved_slots;
     bool busy;
     wait_queue_t available;

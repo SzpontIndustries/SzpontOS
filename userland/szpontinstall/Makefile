@@ -10,7 +10,7 @@ BLOCKCHECK := $(ROOTFS_DIR)/usr/tbin/blockcheck
 
 ENGINE := $(ROOTFS_DIR)/lib/libszpontinstall.so
 ENGINE_OBJS := $(addprefix $(OBJ_DIR)/install_,engine.o gpt.o gpt_io.o io.o ext2.o fat32.o \
-                deploy.o accounts.o config.o boot.o preview.o progress.o)
+                deploy.o accounts.o config.o boot.o repair.o preview.o progress.o)
 INSTALLER_OBJS := $(OBJ_DIR)/szpontinstall.o $(OBJ_DIR)/install_interactive.o
 BLOCKCHECK_OBJ := $(OBJ_DIR)/blockcheck.o
 
@@ -69,4 +69,5 @@ $(INSTALLER) $(BLOCKCHECK): $(CRT0_O) $(ENGINE)
 clean:
 	@rm -rf $(OBJ_DIR) $(ENGINE) $(INSTALLER) $(GUI) $(BLOCKCHECK)
 
+$(OBJ_DIR)/install_engine.o $(OBJ_DIR)/install_repair.o: install_repair.h
 -include $(wildcard $(OBJ_DIR)/*.d)

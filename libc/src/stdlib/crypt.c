@@ -1,8 +1,14 @@
 /* SzpontOS password records: PHC Argon2id, version 19. */
 #include <argon2.h>
+#include <limits.h>
+#include <blake2/blake2.h>
 #include <crypt.h>
 #include <string.h>
 #include <sys/random.h>
+
+int blake2b256(void *digest, const void *data, size_t size) {
+    return blake2b(digest, 32, data, size, NULL, 0);
+}
 
 /* Bound resource use before passing an on-disk record to the decoder. */
 int crypt_validhash(const char *encoded) {

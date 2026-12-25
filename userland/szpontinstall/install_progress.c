@@ -9,6 +9,10 @@ const char *install_stage_name(install_stage_t stage) {
     case STAGE_TARGET: return "Checking target availability";
     case STAGE_SOURCE: return "Checking live system files";
     case STAGE_BOOT_SOURCE: return "Checking UEFI boot source";
+    case STAGE_INSPECT: return "Reading Ext2 installation identity";
+    case STAGE_PREPARE_ESP: return "Preparing FAT32 image in memory";
+    case STAGE_SYNC_ESP: return "Synchronizing ESP";
+    case STAGE_VERIFY_ESP: return "Reading back FAT32 and UEFI files";
     case STAGE_MOUNTPOINT: return "Preparing private mountpoint";
     case STAGE_RESERVE: return "Reserving target disk";
     case STAGE_REVALIDATE: return "Rechecking reserved disk";

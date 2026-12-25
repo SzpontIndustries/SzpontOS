@@ -9,6 +9,7 @@ z automatyczną optymalizacją rozmiaru:
 """
 
 import argparse
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -62,7 +63,9 @@ def installer_payload(root, kernel, efi):
     # byte length, CRC32). Only the three assets are copied onto the ESP.
     records = b''.join(struct.pack('<32sII', name.encode(), len(data), zlib.crc32(data))
                        for name, data in assets.items())
+    identity = b''.join(hashlib.blake2b(data, digest_size=32).digest() for data in assets.values())
     assets['inventory'] = struct.pack('<8sII', b'SZBOOT01', len(assets), zlib.crc32(records)) + records
+    assets['boot.id'] = identity
     return assets
 
 
@@ -71,7 +74,7 @@ RUNTIME_DIRS = (b'dev', b'proc', b'sys', b'tmp', b'run', b'rescue', b'mnt', b'va
 # likewise belong to the running system; only the directories are installable.
 VOLATILE_PREFIXES = (b'var/lib/xkb/', b'var/log/')
 RUNTIME_PREFIXES = tuple(d + b'/' for d in RUNTIME_DIRS) + VOLATILE_PREFIXES
-GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit', b'etc/passwd', b'etc/shadow',
+GENERATED_FILES = (b'etc/fstab', b'etc/szpontinstall.commit', b'etc/szpontinstall.boot', b'etc/passwd', b'etc/shadow',
                    b'etc/group', b'etc/sudoers', b'etc/hostname', b'etc/environment',
                    b'etc/timezone', b'etc/localtime', b'etc/X11/xorg.conf', b'etc/X11/xorg-sw.conf')
 MANIFEST = 'etc/szpontinstall.manifest'

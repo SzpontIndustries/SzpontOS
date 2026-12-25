@@ -13,6 +13,7 @@
 #include "install_inventory.h"
 #include "../install_commit.h"
 #include "install_boot.h"
+#include "install_repair.h"
 #include "../block_identity.h"
 
 typedef struct {
@@ -50,6 +51,7 @@ static void load_device(device_t *d, const char *name, inventory_read_t *invento
     } else {
         attribute_t generation = attribute(name, "partition_generation", inventory);
         d->generation = decimal(generation.text, UINT64_MAX);
+        d->write_generation = decimal(attribute(name, "write_generation", inventory).text, UINT64_MAX);
         if (generation.state != ABSENT && !d->generation) inventory->failed = true;
         attribute_t model = attribute(name, "model", inventory);
         if (strlen(model.text) < sizeof(d->model) && strspn(model.text, " ") < strlen(model.text))
@@ -387,6 +389,7 @@ typedef struct {
     install_config_t config;
     layout_options_t layout;
     bool replace_partitions;
+    const install_binding_t *expected_binding;
     install_progress_t progress;
     void *context;
 } run_t;
@@ -396,6 +399,8 @@ static bool inventory_matches(const run_t *run, const device_t *list, int count)
     if (count != run->count) return false;
     for (int i = 0; i < count; i++) {
         const device_t *a = &run->inventory[i], *b = &list[i];
+        if (run->result.repairing && !strcmp(a->name, run->result.checked_disk + 5) &&
+            a->write_generation != b->write_generation) return false;
         if (strcmp(a->name, b->name) || strcmp(a->parent, b->parent) ||
             strcmp(a->model, b->model) || strcmp(a->partuuid, b->partuuid) ||
             strcmp(a->mode, b->mode) || strcmp(a->mounted, b->mounted) ||
@@ -406,7 +411,8 @@ static bool inventory_matches(const run_t *run, const device_t *list, int count)
     return true;
 }
 
-static void begin(run_t *run, install_stage_t stage) {
+static void begin(void *context, install_stage_t stage) {
+    run_t *run = context;
     run->result.stage = stage;
     if (run->progress) run->progress(run->context, &run->result, 0, 0, 0);
 }
@@ -522,7 +528,7 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
 
 static bool inspecting(install_mode_t mode) {
     return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP ||
-           mode == INSTALL_VERIFY_ALL;
+           mode == INSTALL_VERIFY_ALL || mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT;
 }
 
 static install_error_t inspect_layout(run_t *run, const device_t *disk, const device_t *list,
@@ -613,7 +619,7 @@ static install_error_t read_root(run_t *run, install_target_t *target, install_m
     if (install_target_create(target)) return INSTALL_TARGET;
     begin(run, STAGE_INSPECT);
     install_inspect_root(r, target, manifest ? *manifest : NULL, deployment_progress, run);
-    if (*target == TARGET_MOUNTED) return INSTALL_CLEANUP;
+    if (*target != TARGET_PRIVATE) return INSTALL_CLEANUP;
     if (r->inspection == INSPECT_UNKNOWN) {
         r->detail = "cannot safely read Ext2 installation metadata";
         return INSTALL_ROOT;
@@ -652,6 +658,64 @@ static void aggregate_checks(install_result_t *r) {
     r->detail = result->detail;
 }
 
+/* The publication ID protects the map, while write_generation covers writes
+ * through any alias between the read-only Ext2 mount and exclusive access. */
+static install_error_t repair_revalidate(void *context) {
+    run_t *run = context;
+    device_t *now = NULL;
+    int count = enumerate(&now, NULL, INVENTORY_STRICT, &run->result);
+    if (count < 0) return INSTALL_ENUMERATION;
+    bool same = inventory_matches(run, now, count);
+    free(now);
+    return same ? INSTALL_OK : INSTALL_CHANGED;
+}
+
+static install_error_t repair_boot(run_t *run, const device_t *d, const device_t *list, int count,
+                                   install_target_t *target, install_boot_t **boot, int reader) {
+    install_result_t *r = &run->result;
+    if (!d->generation || !d->write_generation || strcmp(d->mode, "rw")) {
+        r->detail = "Repair requires a writable disk with known generations";
+        return INSTALL_UNSAFE;
+    }
+    uint8_t metadata[INSTALL_GPT_MAX];
+    r->detail = install_repair_read_gpt(reader, r->plan, metadata);
+    if (r->detail) return INSTALL_UNSAFE;
+    if (!published_layout(list, count, d->name, r->plan, metadata)) return INSTALL_CHANGED;
+    for (int i = 0; i < count; ++i) {
+        const device_t *esp = &list[i];
+        if (esp->disk != d || esp->partition != 1) continue;
+        for (int j = 0; j < count; ++j) {
+            if (i != j && !strcasecmp(esp->partuuid, list[j].partuuid)) {
+                r->detail = "Ambiguous ESP PARTUUID";
+                return INSTALL_UNSAFE;
+            }
+        }
+    }
+    install_error_t error = inspect_root(run, target, NULL);
+    if (error) return error;
+    if (r->inspection != INSPECT_COMMITTED || r->fstab != FSTAB_VALID) {
+        r->detail = r->fstab != FSTAB_VALID ? "Missing or inconsistent fstab" : "Missing or invalid installation commit";
+        return INSTALL_ROOT;
+    }
+    if (r->detail) return INSTALL_ROOT;
+    if (run->expected_binding && memcmp(run->expected_binding, &r->binding, sizeof(r->binding))) return INSTALL_CHANGED;
+    begin(run, STAGE_BOOT_SOURCE);
+    *boot = install_boot_load();
+    if (!*boot) return INSTALL_BOOT_SOURCE;
+    install_binding_t expected;
+    if (!install_boot_bind(*boot, r->plan, metadata, r->binding.profile, &expected) ||
+        memcmp(&expected, &r->binding, sizeof(expected))) {
+        r->detail = "ISO boot files or GPT do not match the committed installation";
+        return INSTALL_UNSAFE;
+    }
+    limine_config_t config;
+    esp_file_t files[INSTALL_BOOT_FILES + 1];
+    if (!boot_files(*boot, r->partuuid, &config, files)) return INSTALL_METADATA;
+    install_repair_t op = {.result = r, .disk = d, .metadata = metadata, .files = files,
+                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate};
+    return install_repair_execute(&op, run->expected_binding != NULL);
+}
+
 static install_error_t execute(run_t *run, install_mode_t mode, const char *disk,
                                const device_t *list, int count, install_target_t *target,
                                install_manifest_t **manifest, install_boot_t **boot, const install_account_t *account) {
@@ -673,6 +737,17 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
                 return INSTALL_UNSAFE;
             }
             if (mode == INSTALL_VERIFY_ESP) return verify_esp(run, disk, boot);
+            if (r->repairing) {
+                if (!run->inventory) {
+                    run->inventory = list;
+                    run->count = count;
+                }
+                int reader = open(disk, O_RDONLY | O_NOFOLLOW);
+                if (reader < 0) return INSTALL_OPEN;
+                error = repair_boot(run, d, list, count, target, boot, reader);
+                if (close(reader) && !error) return INSTALL_CLOSE;
+                return error;
+            }
             if (mode == INSTALL_VERIFY_ALL) {
                 verify_esp(run, disk, boot);
                 r->detail = NULL;
@@ -748,6 +823,8 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         error = prepare_in_memory(r, &prepared, mode != INSTALL_WRITE_GPT && mode != INSTALL_PLAN,
                                   *manifest, *boot, &full);
     }
+    if (!error && *boot && !install_boot_bind(*boot, r->plan, prepared.metadata, run->profile, &prepared.root.binding))
+        error = INSTALL_METADATA;
     if (!error && (deploy || preflight)) error = revalidate_inventory(run, d, &prepared);
     if (!error && fd >= 0) error = write_reserved(run, fd, d->name, &prepared, &full, deploy, *boot != NULL);
     release_full(&full);
@@ -789,7 +866,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     if (r->detail) return *r;
     run.layout = request->layout;
     install_mode_t mode = request->mode;
-    if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_UEFI) return *r;
+    if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_REPAIR_BOOT) return *r;
     if (request->replace_partitions) {
         if (!inventory || inventory_count <= 0 || (mode != INSTALL_PREFLIGHT && mode != INSTALL_UEFI)) return *r;
         run.replace_partitions = true;
@@ -802,13 +879,24 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         if (!path || strncmp(path, "/dev/", 5) || !install_valid_name(path + 5)) return *r;
         strcpy(disk, path);
     }
-    if (mode >= INSTALL_WRITE_GPT) {
+    r->repairing = mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT;
+    if (r->repairing) strcpy(r->checked_disk, disk);
+    if (mode == INSTALL_REPAIR_BOOT) {
+        if (!inventory || inventory_count <= 0 || !request->expected_binding || !request->confirm_repair ||
+            strcmp(request->confirm_repair, disk)) return *r;
+        run.expected_binding = request->expected_binding;
+    } else if (request->confirm_repair || request->expected_binding) return *r;
+    if (mode >= INSTALL_WRITE_GPT && mode <= INSTALL_UEFI) {
         if (!request->confirm_erase || strcmp(disk, request->confirm_erase)) return *r;
         if (geteuid() != 0) {
             r->error = INSTALL_PERMISSION;
             return *r;
         }
     } else if (request->confirm_erase) return *r;
+    if (r->repairing && geteuid()) {
+        r->error = INSTALL_PERMISSION;
+        return *r;
+    }
     if ((mode == INSTALL_DEPLOY || mode == INSTALL_UEFI) && !install_account_valid(request->account)) {
         r->detail = "A valid administrator account is required";
         return *r;
@@ -860,6 +948,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         if (mode == INSTALL_PREPARE) r->state = DISK_PREPARED;
         if (mode == INSTALL_DEPLOY) r->state = DISK_DEPLOYED;
         if (mode == INSTALL_UEFI) r->state = DISK_INSTALL_VERIFIED;
+        if (mode == INSTALL_REPAIR_BOOT) r->state = DISK_REPAIRED;
     }
     return *r;
 }

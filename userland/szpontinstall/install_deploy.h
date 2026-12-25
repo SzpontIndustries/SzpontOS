@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include "install_accounts.h"
 #include "install_config.h"
+#include "install_boot.h"
 
 typedef struct install_manifest install_manifest_t;
 typedef enum { PROFILE_CLI, PROFILE_DESKTOP } install_profile_t;
@@ -20,13 +21,14 @@ typedef struct {
     const install_config_t *config;
     char home_path[40], home_partuuid[37];
     uint8_t home_uuid[16];
+    install_binding_t binding;
 } install_root_t;
 
 /* Owns a validated snapshot of the live manifest. Release with free(). */
 install_manifest_t *install_manifest_load(install_profile_t profile);
 bool install_requirements(const install_manifest_t *manifest, bool commit, install_requirements_t *out);
 bool install_capacity_ok(install_requirements_t required, uint64_t blocks, uint64_t inodes);
-typedef enum { TARGET_UNOWNED, TARGET_PRIVATE, TARGET_MOUNTED } install_target_t;
+typedef enum { TARGET_UNOWNED, TARGET_PRIVATE, TARGET_MOUNTED, TARGET_HOME_MOUNTED } install_target_t;
 int install_target_check(void);
 int install_target_create(install_target_t *target);
 int install_target_release(install_target_t *target);

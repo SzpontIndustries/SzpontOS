@@ -23,6 +23,7 @@
 #define LIVE_ROOT ""
 #endif
 #define MANIFEST "etc/szpontinstall.manifest"
+#define BOOT_BINDING "etc/szpontinstall.boot"
 #define CLI_MANIFEST LIVE_ROOT "/szpontinstall/cli.manifest"
 #define FSTAB INSTALL_FSTAB_PATH
 #define HOME_TARGET TARGET "/home"
@@ -102,7 +103,8 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
         (i && strcmp(e[-1].path, e->path) >= 0)) return false;
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;
     for (unsigned j = 0; j < SETTING_COUNT; ++j) if (!strcmp(e->path, settings[j])) return false;
-    if (install_account_path(e->path) || !strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH) || !strcmp(e->path, MANIFEST)) return false;
+    if (install_account_path(e->path) || !strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH) ||
+        !strcmp(e->path, BOOT_BINDING) || !strcmp(e->path, MANIFEST)) return false;
     if ((e->kind == 'l') != !!e->link[0] || (e->kind != 'f' && (e->size || e->crc))) return false;
     for (unsigned j = 0; j < sizeof(runtime) / sizeof(*runtime); j++) {
         size_t n = strlen(runtime[j]);
@@ -341,8 +343,8 @@ install_manifest_t *install_manifest_load(install_profile_t profile) {
 
 bool install_requirements(const install_manifest_t *m, bool commit, install_requirements_t *out) {
     if (!m || !out) return false;
-    /* Four account files, eight home directories, fstab and optional marker. */
-    uint64_t generated = SETTING_COUNT + (commit ? 14 : 13);
+    /* Four account files, eight home directories, fstab, optional binding and marker. */
+    uint64_t generated = SETTING_COUNT + (commit ? 15 : 13);
     install_requirements_t need = {2 * generated, generated + m->count};
     for (unsigned i = 0; i < m->count; i++) {
         const entry_t *e = &m->entries[i];
@@ -562,6 +564,20 @@ static int identity_failure(identity_status_t status, const char *path) {
                 "missing or invalid installation metadata", path);
 }
 
+static bool binding_metadata(const struct stat *st) {
+    return valid_fstab_metadata(st) && (st->st_mode & 07777) == 0444 &&
+           st->st_size == sizeof(install_binding_t);
+}
+
+static bool read_binding(install_binding_t *binding) {
+    char data[sizeof(*binding) + 1];
+    size_t used;
+    if (read_identity(TARGET "/" BOOT_BINDING, data, sizeof(data), binding_metadata, &used) != IDENTITY_VALID ||
+        used != sizeof(*binding)) return false;
+    memcpy(binding, data, used);
+    return true;
+}
+
 static int commit_pass(const install_root_t *root, bool verify) {
     const char *path = TARGET "/" INSTALL_COMMIT_PATH;
     if (verify) {
@@ -644,6 +660,14 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
             return fail("unexpected home filesystem or mount mode", HOME_TARGET);
     }
     if (deploy_settings(root->config, phase != COPY_SYSTEM)) return -1;
+    if (commit) {
+        install_binding_t actual;
+        if (phase == COPY_SYSTEM) {
+            entry_t entry = {.kind = 'f', .mode = 0444, .size = sizeof(root->binding)};
+            if (write_generated(&entry, TARGET "/" BOOT_BINDING, (const char *)&root->binding)) return -1;
+        } else if (!read_binding(&actual) || memcmp(&actual, &root->binding, sizeof(actual)))
+            return fail("boot binding verification failed", BOOT_BINDING);
+    }
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
         if (!install_accounts_verify(TARGET, root->account)) return fail("account verification failed", TARGET);
         if (commit_pass(root, verify)) return -1;
@@ -673,6 +697,14 @@ int install_target_create(install_target_t *target) {
 }
 
 int install_target_release(install_target_t *target) {
+    if (*target == TARGET_HOME_MOUNTED) {
+        if (umount(HOME_TARGET)) return -1;
+        *target = TARGET_MOUNTED;
+    }
+    if (*target == TARGET_MOUNTED) {
+        if (umount(TARGET)) return -1;
+        *target = TARGET_PRIVATE;
+    }
     if (*target != TARGET_PRIVATE) return 0;
     if (rmdir(TARGET)) return io_failure("remove private mountpoint", TARGET);
     *target = TARGET_UNOWNED;
@@ -685,6 +717,19 @@ static install_inspection_t inspect_metadata(install_identity_t id) {
     if (id.commit == IDENTITY_INVALID) return INSPECT_INVALID_COMMIT;
     if (id.fstab != IDENTITY_VALID) return INSPECT_INVALID_FSTAB;
     return id.commit == IDENTITY_MISSING ? INSPECT_NO_COMMIT : INSPECT_COMMITTED;
+}
+
+/* The ordinary boot parser accepts additional mounts. For automatic repair
+ * require the exact managed layout, including rw options and fsck order. */
+static bool managed_fstab(const install_result_t *r) {
+    char data[161], expected[161];
+    size_t used;
+    int n = *r->home_partuuid
+        ? snprintf(expected, sizeof(expected), INSTALL_FSTAB_FORMAT INSTALL_HOME_FORMAT, r->partuuid, r->home_partuuid)
+        : snprintf(expected, sizeof(expected), INSTALL_FSTAB_FORMAT, r->partuuid);
+    return n > 0 && (size_t)n < sizeof(expected) &&
+           read_identity(TARGET "/" FSTAB, data, sizeof(data), valid_fstab_metadata, &used) == IDENTITY_VALID &&
+           used == (size_t)n && !memcmp(data, expected, used);
 }
 
 void install_inspect_root(install_result_t *r, install_target_t *target,
@@ -700,8 +745,25 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
         (fs.f_flags & MS_RDONLY)) {
         install_identity_t id = check_install_identity(TARGET, r->partuuid, IDENTITY_INSPECT);
         if (id.fstab == IDENTITY_VALID && strcmp(id.home, r->home_partuuid)) id.fstab = IDENTITY_INVALID;
+        if (r->repairing && id.fstab == IDENTITY_VALID && !managed_fstab(r)) id.fstab = IDENTITY_INVALID;
         r->root.commit = id.commit;
         r->inspection = inspect_metadata(id);
+        if (r->repairing && r->inspection == INSPECT_COMMITTED) {
+            if (!read_binding(&r->binding)) r->detail = "Missing or invalid installation boot identity";
+            else if (*r->home_path) {
+                if (mount_home(r->home_path, true)) r->detail = "Cannot inspect separate /home";
+                else {
+                    struct statfs home;
+                    if (statfs(HOME_TARGET, &home) || home.f_type != 0xef53 || !(home.f_flags & MS_RDONLY) ||
+                        home.f_bsize != INSTALL_EXT2_BLOCK || !memcmp(&home.f_fsid, &fs.f_fsid, sizeof(fs.f_fsid)))
+                        r->detail = "Invalid separate /home filesystem";
+                    if (umount(HOME_TARGET)) {
+                        *target = TARGET_HOME_MOUNTED;
+                        return;
+                    }
+                }
+            }
+        }
         switch (id.fstab) {
         case IDENTITY_VALID: r->fstab = FSTAB_VALID; break;
         case IDENTITY_MISSING: r->fstab = FSTAB_MISSING; break;
@@ -717,6 +779,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target,
             if (!rc) rc = verify_installed_settings();
             if (!rc && !install_accounts_verify(TARGET, NULL)) rc = fail("account verification failed", TARGET);
             if (mounted && umount(HOME_TARGET)) {
+                *target = TARGET_HOME_MOUNTED;
                 io_failure("unmount failed", HOME_TARGET);
                 return;
             }
@@ -752,7 +815,10 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
         *target = TARGET_MOUNTED;
         bool home_mounted = false;
         rc = mounted_pass(m, root, &table, phase, commit, progress, context, &home_mounted);
-        if (home_mounted && umount(HOME_TARGET)) return io_failure("unmount failed", HOME_TARGET);
+        if (home_mounted && umount(HOME_TARGET)) {
+            *target = TARGET_HOME_MOUNTED;
+            return io_failure("unmount failed", HOME_TARGET);
+        }
         if (umount(TARGET)) return io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
         *target = TARGET_PRIVATE;
         if (rc) break;

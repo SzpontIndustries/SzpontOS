@@ -43,5 +43,8 @@ struct szpont_blk_layout {
     uint32_t replace;
 };
 #define SZPONT_BLK_RESERVE_LAYOUT 0x12f4UL
+/* layout.replace: pin an existing GPT without requesting publication slots
+ * or granting permission to replace its children. */
+#define SZPONT_BLK_KEEP_GPT 2U
 
 #endif

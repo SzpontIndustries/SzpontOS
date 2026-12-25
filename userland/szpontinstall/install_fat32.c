@@ -298,13 +298,13 @@ static esp_result_t plan_esp(layout_t p, const esp_file_t *files, size_t count, 
     return allocate_files(files, count, out->geometry.clusters, out->extents);
 }
 
-static esp_result_t prepare_metadata(esp_plan_t *out, layout_t p, const uint8_t *bpb) {
+static esp_result_t prepare_metadata(esp_plan_t *out, layout_t p, const uint8_t serial[4]) {
     out->metadata = calloc(1, out->len);
     if (!out->metadata) return ESP_NO_MEMORY;
     /* Only the serial varies. Require the backup to match the primary. */
     generate(out->metadata, p, out->geometry, 0);
-    memcpy(out->metadata + SERIAL, bpb + SERIAL, 4);
-    memcpy(out->metadata + BACKUP * p.sector + SERIAL, bpb + SERIAL, 4);
+    memcpy(out->metadata + SERIAL, serial, 4);
+    memcpy(out->metadata + BACKUP * p.sector + SERIAL, serial, 4);
     populate_metadata(out->metadata, p, out->geometry, out->extents);
     return ESP_OK;
 }
@@ -315,6 +315,59 @@ static esp_result_t compare_esp(int fd, const esp_plan_t *plan, const char **mis
     int rc = install_verify(fd, plan->base, plan->metadata, plan->len);
     if (rc) return rc < 0 ? ESP_READ : ESP_MISMATCH;
     return stream_files(fd, plan->root, plan->extents, 1, mismatch);
+}
+
+struct esp_image {
+    layout_t layout;
+    esp_plan_t plan;
+};
+
+esp_result_t install_esp_prepare_image(layout_t p, uint32_t serial, const esp_file_t *files,
+                                       size_t count, esp_image_t **out) {
+    esp_image_t *image = calloc(1, sizeof(*image));
+    if (!image) return ESP_NO_MEMORY;
+    image->layout = p;
+    esp_plan_t *plan = &image->plan;
+    esp_result_t rc = plan_esp(p, files, count, plan);
+    if (!rc) {
+        uint8_t id[4];
+        le32(id, serial);
+        rc = prepare_metadata(plan, p, id);
+    }
+    if (rc) free(image);
+    else *out = image;
+    return rc;
+}
+
+void install_esp_release_image(esp_image_t *image) {
+    if (image) free(image->plan.metadata);
+    free(image);
+}
+
+esp_result_t install_esp_write_image(int fd, const esp_image_t *image) {
+    if (install_check_target(fd, image->layout, 1) != TARGET_OK) return ESP_RESERVATION_FAILED;
+    const esp_plan_t *plan = &image->plan;
+    size_t sector = image->layout.sector;
+    esp_result_t rc = stream_files(fd, plan->root, plan->extents, 0, NULL);
+    if (rc) return rc;
+    /* Publish the primary BPB only after both FATs and all files are durable. */
+    for (size_t at = sector; at < plan->len;) {
+        size_t n = plan->len - at;
+        if (n > CLUSTER_BYTES) n = CLUSTER_BYTES;
+        if (install_write_exact(fd, plan->base + at, plan->metadata + at, n)) return ESP_WRITE;
+        at += n;
+    }
+    if (install_sync(fd)) return ESP_SYNC;
+    if (install_write_exact(fd, plan->base, plan->metadata, sector)) return ESP_WRITE;
+    return ESP_OK;
+}
+
+esp_result_t install_esp_sync_image(int fd, const esp_image_t *image) {
+    if (install_sync(fd)) return ESP_SYNC;
+    /* install_esp_verify derives the serial from the BPB. Also check it
+     * against the prepared volume, even if both copies changed together. */
+    int rc = install_verify(fd, image->plan.base, image->plan.metadata, image->layout.sector);
+    return rc < 0 ? ESP_READ : rc ? ESP_MISMATCH : ESP_OK;
 }
 
 esp_result_t install_esp_verify(int fd, layout_t p, const esp_file_t *files,
@@ -332,7 +385,7 @@ esp_result_t install_esp_verify(int fd, layout_t p, const esp_file_t *files,
     ssize_t n;
     do n = pread(fd, bpb, p.sector, plan.base); while (n < 0 && errno == EINTR);
     if (n != (ssize_t)p.sector) return ESP_READ;
-    result = prepare_metadata(&plan, p, bpb);
+    result = prepare_metadata(&plan, p, bpb + SERIAL);
     if (result != ESP_OK) return result;
     result = compare_esp(fd, &plan, mismatch);
     free(plan.metadata);
@@ -352,7 +405,7 @@ static esp_result_t populate(int fd, const fat32_context_t *ctx, const esp_file_
     off_t base = plan.base, root = plan.root;
     int rc = install_verify(fd, base, ctx->metadata, ctx->len);
     if (rc) return rc < 0 ? ESP_READ : ESP_NOT_EMPTY;
-    result = prepare_metadata(&plan, p, ctx->metadata);
+    result = prepare_metadata(&plan, p, ctx->metadata + SERIAL);
     if (result != ESP_OK) return result;
     size_t extra = plan.len - ctx->len;
     const uint8_t *expected = plan.metadata;

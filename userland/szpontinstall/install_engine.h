@@ -10,7 +10,8 @@
 
 typedef enum {
     INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_VERIFY,
-    INSTALL_VERIFY_ESP, INSTALL_VERIFY_ALL, INSTALL_WRITE_GPT, INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI
+    INSTALL_VERIFY_ESP, INSTALL_VERIFY_ALL, INSTALL_WRITE_GPT, INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI,
+    INSTALL_REPAIR_CHECK, INSTALL_REPAIR_BOOT
 } install_mode_t;
 
 typedef struct {
@@ -25,6 +26,8 @@ typedef struct {
     const install_account_t *account; /* required for deployment, borrowed during the run */
     const install_config_t *config; /* NULL selects the system defaults */
     layout_options_t layout;
+    const char *confirm_repair; /* exact disk path, with pinned inventory */
+    const install_binding_t *expected_binding;
 } install_request_t;
 
 typedef enum {
@@ -32,12 +35,13 @@ typedef enum {
     STAGE_MOUNTPOINT, STAGE_RESERVE, STAGE_REVALIDATE, STAGE_PREFLIGHT,
     STAGE_GPT, STAGE_FAT32, STAGE_EXT2, STAGE_ESP, STAGE_PUBLISH, STAGE_CLOSE,
     STAGE_RESOLVE, STAGE_COPY, STAGE_VERIFY, STAGE_COMMIT, STAGE_VERIFY_COMMIT,
-    STAGE_CLEANUP, STAGE_INSPECT, STAGE_VERIFY_ESP, STAGE_SYNC_SYSTEM, STAGE_SYNC_COMMIT
+    STAGE_CLEANUP, STAGE_INSPECT, STAGE_VERIFY_ESP, STAGE_SYNC_SYSTEM, STAGE_SYNC_COMMIT,
+    STAGE_PREPARE_ESP, STAGE_SYNC_ESP
 } install_stage_t;
 
 typedef enum {
     DISK_UNCHANGED, DISK_INCOMPLETE, DISK_GPT_VERIFIED, DISK_PREPARED,
-    DISK_DEPLOYED, DISK_INSTALL_VERIFIED
+    DISK_DEPLOYED, DISK_INSTALL_VERIFIED, DISK_REPAIRED
 } install_state_t;
 
 /* Evidence from the existing disk, independent of this run's write state. */
@@ -125,6 +129,8 @@ typedef struct {
     char home_path[40], home_partuuid[37];
     char root_conflict_path[40]; /* lexicographically first other match */
     unsigned root_extra_matches; /* beyond the two reported paths */
+    bool repairing;
+    install_binding_t binding;
 } install_result_t;
 
 /* Read-only mount of a resolved root. NULL manifest requests metadata only. */

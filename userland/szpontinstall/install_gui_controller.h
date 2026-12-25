@@ -22,6 +22,7 @@ typedef struct {
     preview_result_t preview;
     layout_t plan;
     char root_path[40], partuuid[37];
+    install_binding_t binding;
 } install_gui_update_t;
 
 /* Snapshot the enumerated view and start a read-only check. The child closes

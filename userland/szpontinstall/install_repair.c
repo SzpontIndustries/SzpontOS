@@ -1,0 +1,92 @@
+#define _POSIX_C_SOURCE 200809L
+#include "install_repair.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/szpont_block.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static bool read_region(int fd, off_t at, uint8_t *out, size_t size) {
+    while (size) {
+        ssize_t n = pread(fd, out, size, at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0 || (size_t)n > size) return false;
+        out += n;
+        at += n;
+        size -= n;
+    }
+    return true;
+}
+
+const char *install_repair_read_gpt(int fd, layout_t p, uint8_t metadata[INSTALL_GPT_MAX]) {
+    struct stat st;
+    if (!install_layout_valid(p) || p.total > INT64_MAX / p.sector || fstat(fd, &st) ||
+        !S_ISBLK(st.st_mode) || st.st_size != (off_t)(p.total * p.sector)) return "Invalid disk geometry";
+    size_t primary = p.usable_start * p.sector;
+    size_t backup = (p.total - p.usable_end) * p.sector;
+    if (!read_region(fd, 0, metadata, primary) ||
+        !read_region(fd, p.usable_end * p.sector, metadata + primary, backup))
+        return "Cannot read both GPT copies";
+    return install_gpt_validate(p, metadata, primary + backup);
+}
+
+static install_error_t repair_reserved(const install_repair_t *op, int fd, const esp_image_t *image) {
+    install_result_t *r = op->result;
+    struct szpont_blk_layout pin = {.generation = op->disk->generation, .replace = SZPONT_BLK_KEEP_GPT};
+    if (ioctl(fd, SZPONT_BLK_RESERVE_LAYOUT, &pin)) {
+        if (errno == EAGAIN) return INSTALL_CHANGED;
+        r->detail = "Cannot reserve existing GPT; disk busy or unavailable";
+        return INSTALL_RESERVATION;
+    }
+    op->stage(op->context, STAGE_REVALIDATE);
+    uint8_t current[INSTALL_GPT_MAX];
+    layout_t p = r->plan;
+    r->detail = install_repair_read_gpt(fd, p, current);
+    if (r->detail || memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector))
+        return INSTALL_CHANGED;
+    install_error_t error = op->revalidate(op->context);
+    if (error) return error;
+
+    op->stage(op->context, STAGE_ESP);
+    r->cause.esp = install_esp_write_image(fd, image);
+    if (r->cause.esp == ESP_RESERVATION_FAILED) return INSTALL_RESERVATION;
+    r->state = DISK_INCOMPLETE;
+    if (r->cause.esp == ESP_SYNC) r->stage = STAGE_SYNC_ESP;
+    if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
+    op->stage(op->context, STAGE_SYNC_ESP);
+    r->cause.esp = install_esp_sync_image(fd, image);
+    if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
+    op->stage(op->context, STAGE_VERIFY_ESP);
+    /* Keep the writer open and exclusive through the independent readback. */
+    r->cause.esp = install_esp_verify(op->reader, p, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
+    return r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
+}
+
+install_error_t install_repair_execute(const install_repair_t *op, bool write) {
+    install_result_t *r = op->result;
+    op->stage(op->context, STAGE_PREPARE_ESP);
+    uint32_t serial;
+    if (getentropy(&serial, sizeof(serial))) {
+        r->detail = "Cannot generate FAT32 volume ID";
+        return INSTALL_METADATA;
+    }
+    esp_image_t *image = NULL;
+    r->cause.esp = install_esp_prepare_image(r->plan, serial, op->files, INSTALL_BOOT_FILES + 1, &image);
+    if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
+    install_error_t error;
+    if (!write) error = op->revalidate(op->context);
+    else {
+        op->stage(op->context, STAGE_RESERVE);
+        int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
+        if (fd < 0) error = INSTALL_OPEN;
+        else {
+            error = repair_reserved(op, fd, image);
+            if (!error) op->stage(op->context, STAGE_CLOSE);
+            if (close(fd) && !error) error = INSTALL_CLOSE;
+        }
+    }
+    install_esp_release_image(image);
+    return error;
+}

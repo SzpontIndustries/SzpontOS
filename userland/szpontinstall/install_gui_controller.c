@@ -20,6 +20,8 @@ struct install_gui_controller {
     layout_options_t layout;
     install_account_t account;
     install_config_t config;
+    bool repair;
+    install_binding_t binding;
     char path[40];
     pid_t child;
     size_t used;
@@ -96,13 +98,22 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     install_request_t request = {.mode = confirmation ? INSTALL_UEFI : INSTALL_PREFLIGHT,
         .layout = c->layout, .config = &c->config, .disk = c->path, .confirm_erase = confirmation, .profile = c->profile,
         .replace_partitions = c->replace_partitions, .account = confirmation ? &c->account : NULL};
+    if (c->repair) {
+        request = (install_request_t){.mode = confirmation ? INSTALL_REPAIR_BOOT : INSTALL_REPAIR_CHECK,
+            .disk = c->path, .confirm_repair = confirmation, .expected_binding = confirmation ? &c->binding : NULL};
+    }
     install_result_t r = install_run_checked(&request, progress, &w, c->inventory, c->count);
     u.stage = r.stage;
     u.plan = r.plan;
     bool matched = !strcmp(r.checked_disk, c->path);
     u.success = r.error == INSTALL_OK && r.cleanup != CLEANUP_FAILED &&
-        (confirmation ? r.state == DISK_INSTALL_VERIFIED :
+        (confirmation ? r.state == (c->repair ? DISK_REPAIRED : DISK_INSTALL_VERIFIED) :
          r.state == DISK_UNCHANGED && !r.refusal && matched);
+    if (c->repair && u.success) {
+        u.binding = r.binding;
+        strcpy(u.root_path, r.root_path);
+        strcpy(u.partuuid, r.partuuid);
+    }
     if (!confirmation) {
         if (!matched && (r.checked_disk[0] || r.refusal || r.error == INSTALL_OK))
             u.preview = install_preview_result(&(install_result_t){.error = INSTALL_CHANGED});
@@ -110,11 +121,11 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         snprintf(u.message, sizeof(u.message), "Preflight %s: %.108s", u.success ? "passed" : "failed",
                  u.success ? u.preview.layout : u.preview.status);
     } else if (u.success) {
-        strcpy(u.message, "Installation verified");
+        strcpy(u.message, c->repair ? "UEFI repair verified" : "Installation verified");
         strcpy(u.root_path, r.root_path);
         strcpy(u.partuuid, r.partuuid);
     } else {
-        u.safe_to_reselect = request.mode == INSTALL_UEFI && r.error != INSTALL_OK &&
+        u.safe_to_reselect = (request.mode == INSTALL_UEFI || c->repair) && r.error != INSTALL_OK &&
             r.state == DISK_UNCHANGED && (r.cleanup == CLEANUP_OK || r.cleanup == CLEANUP_NOT_NEEDED);
         /* /install can become unavailable between preflight and mkdir. */
         if (u.safe_to_reselect && matched && r.refusal == REFUSAL_MOUNTPOINT)
@@ -122,11 +133,12 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         const char *reason = r.error == INSTALL_CHANGED ? "disk inventory changed" :
             r.error == INSTALL_TARGET ? "private mountpoint /install unavailable" :
             r.error == INSTALL_EXISTING_NODES ? "fresh disk required" :
-            r.detail ? r.detail : "installation incomplete";
+            r.detail ? r.detail : c->repair ? "UEFI repair incomplete" : "installation incomplete";
         snprintf(u.message, sizeof(u.message), "Failed at %s (%d): %.56s", install_stage_name(r.stage), r.error, reason);
     }
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
-             r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? "Disk installed." : "Disk may be partially modified.",
+             r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (c->repair ? "ESP repaired." : "Disk installed.") :
+             c->repair ? "ESP may be incomplete." : "Disk may be partially modified.",
              r.cleanup == CLEANUP_FAILED ? "FAILED" : r.cleanup == CLEANUP_OK ? "OK" : "not needed");
     gui_log_write(&w.log, w.path, &u);
     if (fclose(log) != 0 || w.log.failed) gui_log_failure(&u);
@@ -192,6 +204,7 @@ install_gui_controller_t *install_gui_preflight(const install_view_t *view, inst
         if (d->disk) d->disk = c->inventory + (d->disk - view->devices);
     }
     c->client_fd = client_fd;
+    c->repair = view->repair;
     c->layout = view->layout;
     c->config = view->config ? *view->config : install_config_defaults();
     c->profile = profile;
@@ -213,7 +226,8 @@ bool install_gui_install(install_gui_controller_t *c, const char *confirmation, 
     if (error) *error = NULL;
     if (!c || c->writing || !c->passed) return false;
     c->passed = false;
-    return confirmation && !strcmp(c->path, confirmation) && install_account_valid(&c->account) && start(c, confirmation, error);
+    return confirmation && !strcmp(c->path, confirmation) && (c->repair || install_account_valid(&c->account)) &&
+           start(c, confirmation, error);
 }
 
 int install_gui_fd(const install_gui_controller_t *c) {
@@ -243,6 +257,7 @@ bool install_gui_receive(install_gui_controller_t *c, install_gui_update_t *upda
     }
     if (c->log_close_failed) gui_log_failure(update);
     c->passed = update->success;
+    if (c->repair && !c->writing && c->passed) c->binding = update->binding;
     return true;
 }
 

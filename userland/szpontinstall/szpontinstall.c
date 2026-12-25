@@ -182,6 +182,10 @@ static void print_preflight_ready(const char *disk, layout_t plan,
 
 static void progress(void *context, const install_result_t *r, uint64_t bytes, unsigned done, unsigned total) {
     const install_request_t *request = context;
+    if (r->repairing) {
+        puts(install_stage_name(r->stage));
+        return;
+    }
     bool verify = r->stage == STAGE_VERIFY || r->stage == STAGE_VERIFY_COMMIT;
     switch (r->stage) {
     case STAGE_SOURCE:
@@ -515,11 +519,57 @@ static int run(install_request_t request, const char *option) {
     return 0;
 }
 
+static int repair_boot(const char *disk) {
+    device_t *devices = NULL;
+    int count = install_enumerate(&devices, inventory_warning);
+    if (count < 0) {
+        fputs("Cannot enumerate disks.\n", stderr);
+        return 1;
+    }
+    install_request_t request = {.mode = INSTALL_REPAIR_CHECK, .disk = disk};
+    install_result_t r = install_run_checked(&request, progress, &request, devices, count);
+    if (!r.error) {
+        printf("SzpontOS %s: %s PARTUUID=%s\n", r.binding.profile == PROFILE_DESKTOP ? "Desktop" : "CLI",
+               r.root_path, r.partuuid);
+        if (*r.home_path) printf("Home: %s PARTUUID=%s\n", r.home_path, r.home_partuuid);
+        printf("Rebuild only the 512 MiB FAT32 ESP on %s (LBA [%lu,%lu)). All ESP contents will be lost.\n"
+               "Restore BOOTX64.EFI, kernel, initramfs and limine.conf. Preserve GPT, root and /home.\n"
+               "Type %s to confirm: ", disk, (unsigned long)r.plan.esp_start, (unsigned long)r.plan.root_start, disk);
+        fflush(stdout);
+        char line[64];
+        char *end = fgets(line, sizeof(line), stdin) ? strchr(line, '\n') : NULL;
+        if (end) {
+            if (end > line && end[-1] == '\r') --end;
+            *end = 0;
+        }
+        if (!end || strcmp(line, disk)) {
+            puts("Repair cancelled. Disk unchanged.");
+            free(devices);
+            return 1;
+        }
+        install_binding_t binding = r.binding;
+        request.mode = INSTALL_REPAIR_BOOT;
+        request.confirm_repair = line;
+        request.expected_binding = &binding;
+        r = install_run_checked(&request, progress, &request, devices, count);
+    }
+    free(devices);
+    if (r.error || r.state != DISK_REPAIRED) {
+        fprintf(stderr, "UEFI repair failed at %s: %s. %s\n", install_stage_name(r.stage),
+                r.detail ? r.detail : diagnostic(&r, request.mode),
+                r.state == DISK_UNCHANGED ? "Disk unchanged." : "ESP may be incomplete.");
+        return 1;
+    }
+    puts("UEFI repair verified. Remove the ISO and run reboot to start from disk.");
+    return 0;
+}
+
 static void usage(FILE *stream) {
     fprintf(stream, "Usage: szpontinstall [--list] [--disk /dev/sdX] | --help\n"
                     "       szpontinstall --verify-source [--profile cli|desktop]\n"
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --inspect --disk /dev/sdX\n"
+                    "       szpontinstall --repair-boot /dev/sdX\n"
                     "       szpontinstall --verify --disk /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --verify-esp --disk /dev/sdX\n"
                     "       szpontinstall --verify-all --disk /dev/sdX [--profile cli|desktop]\n"
@@ -561,6 +611,7 @@ static void usage(FILE *stream) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--repair-boot")) return repair_boot(argv[2]);
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = 0;
     layout_options_t layout = {0};

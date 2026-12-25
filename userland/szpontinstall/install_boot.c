@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_boot.h"
 #include "install_crc32.h"
+#include <crypt.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -30,9 +31,11 @@ static const struct {
 typedef struct {
     int fd;
     uint32_t size, crc;
+    uint8_t *snapshot;
 } source_t;
 
 struct install_boot {
+    uint8_t identity[INSTALL_BOOT_FILES][32];
     source_t sources[INSTALL_BOOT_FILES];
     esp_file_t files[INSTALL_BOOT_FILES];
 };
@@ -63,6 +66,10 @@ static int open_source(source_t *s, const char *path) {
 static int read_at(void *source, uint64_t offset, uint8_t *buf, size_t len) {
     source_t *s = source;
     if (offset > s->size || len > s->size - offset) return -1;
+    if (s->snapshot) {
+        memcpy(buf, s->snapshot + offset, len);
+        return 0;
+    }
     while (len) {
         size_t n = len < CHUNK ? len : CHUNK;
         ssize_t got = pread(s->fd, buf, n, (off_t)offset);
@@ -105,15 +112,20 @@ static int inventory(install_boot_t *boot) {
     return 0;
 }
 
-static int verify(source_t *s, unsigned index) {
+static int verify(source_t *s, unsigned index, const uint8_t expected[32]) {
     const char *path = assets[index].source;
     if (open_source(s, path)) return -1;
-    uint8_t buf[CHUNK];
+    uint8_t *data = malloc(s->size);
+    if (!data || read_at(s, 0, data, s->size)) {
+        free(data);
+        return fail(path, "cannot snapshot boot file");
+    }
+    s->snapshot = data;
     uint32_t crc = 0;
     for (uint32_t offset = 0; offset < s->size;) {
         size_t n = s->size - offset;
-        if (n > sizeof(buf)) n = sizeof(buf);
-        if (read_at(s, offset, buf, n)) return fail(path, "read failed or unexpected EOF");
+        if (n > CHUNK) n = CHUNK;
+        const uint8_t *buf = data + offset;
         if (!offset && index == KERNEL && (n < 64 || memcmp(buf, "\177ELF\2\1", 6) ||
                                           memcmp(buf + 18, "\x3e\0", 2)))
             return fail(path, "invalid x86_64 kernel ELF");
@@ -126,13 +138,29 @@ static int verify(source_t *s, unsigned index) {
         crc = install_crc32(crc, buf, n);
         offset += n;
     }
-    return crc == s->crc ? 0 : fail(path, "asset CRC32 mismatch");
+    if (crc != s->crc) return fail(path, "asset CRC32 mismatch");
+    uint8_t digest[32];
+    if (blake2b256(digest, data, s->size) || memcmp(digest, expected, sizeof(digest)))
+        return fail(path, "boot asset identity mismatch");
+    return 0;
+}
+
+bool install_boot_bind(const install_boot_t *boot, layout_t plan, const uint8_t *metadata,
+                       unsigned profile, install_binding_t *binding) {
+    if (!boot || !install_layout_valid(plan) || profile > 1) return false;
+    *binding = (install_binding_t){.version = "SZBIND01", .profile = profile};
+    memcpy(binding->assets, boot->identity, sizeof(binding->assets));
+    size_t bytes = (plan.usable_start + plan.total - plan.usable_end) * plan.sector;
+    return !blake2b256(binding->gpt, metadata, bytes) &&
+           !blake2b256(binding->checksum, binding, offsetof(install_binding_t, checksum));
 }
 
 void install_boot_release(install_boot_t *boot) {
     if (!boot) return;
-    for (unsigned i = 0; i < INSTALL_BOOT_FILES; i++)
+    for (unsigned i = 0; i < INSTALL_BOOT_FILES; i++) {
+        free(boot->sources[i].snapshot);
         if (boot->sources[i].fd >= 0) close(boot->sources[i].fd);
+    }
     free(boot);
 }
 
@@ -153,9 +181,13 @@ install_boot_t *install_boot_load(void) {
     }
     for (unsigned i = 0; i < INSTALL_BOOT_FILES; i++) boot->sources[i].fd = -1;
     if (inventory(boot)) goto error;
+    source_t id = {.size = sizeof(boot->identity)};
+    if (open_source(&id, BOOT_DIR "/boot.id")) goto error;
+    int rc = read_at(&id, 0, (uint8_t *)boot->identity, id.size);
+    if (close(id.fd) || rc) goto error;
     for (unsigned i = 0; i < INSTALL_BOOT_FILES; i++) {
         source_t *s = &boot->sources[i];
-        if (verify(s, i)) goto error;
+        if (verify(s, i, boot->identity[i])) goto error;
         boot->files[i] = (esp_file_t){assets[i].destination, s->size, read_at, s};
     }
     return boot;

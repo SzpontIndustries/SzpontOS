@@ -100,6 +100,7 @@ static void init_device_runtime(block_device_t *dev) {
     dev->replace_map = false;
     dev->retired_at = 0;
     dev->partition_generation = 1;
+    dev->write_generation = 1;
     dev->reserved_slots = 0;
     dev->partition_table = PARTITION_INCOMPLETE;
     dev->busy = false;
@@ -390,6 +391,8 @@ static int reserve_disk(file_descriptor_t *file, bool replace, uint64_t generati
                 mounted_range(disk, 0, disk->sector_count * disk->sector_size);
     if (busy) rc = -16;
     else if (generation && generation != disk->partition_generation) rc = -11; /* EAGAIN: refresh selection */
+    else if (generation && !slots && (disk->partition_table != PARTITION_GPT ||
+             !has_children_locked(disk) || disk->replace_map)) rc = -22;
     else if (slots && !replace && has_children_locked(disk)) rc = -17;
     else if (slots > free_slots_locked(disk)) rc = -28;
     else if (replace) {
@@ -418,6 +421,8 @@ int block_reserve_replace(file_descriptor_t *file) {
 }
 
 int block_reserve_layout(file_descriptor_t *file, const struct szpont_blk_layout *layout) {
+    if (layout->generation && layout->replace == SZPONT_BLK_KEEP_GPT && !layout->partitions)
+        return reserve_disk(file, false, layout->generation, 0);
     if (!layout->generation || layout->replace > 1 || layout->partitions < 2 || layout->partitions > 3)
         return -22;
     return reserve_disk(file, layout->replace, layout->generation, layout->partitions);
@@ -455,6 +460,8 @@ static int transfer(block_device_t *dev, uint64_t lba, uint32_t count, uint8_t *
             /* A failed command may already have changed some sectors. */
             __atomic_store_n(&dev->partition_table, PARTITION_STALE, __ATOMIC_RELEASE);
         }
+        /* Count even failed commands: a prefix may have reached the medium. */
+        if (writing) __atomic_add_fetch(&dev->write_generation, 1, __ATOMIC_RELEASE);
         int rc = writing ? dev->write_blocks(dev, lba, n, buf) : dev->read_blocks(dev, lba, n, buf);
         if (rc) return rc == -1 ? -5 : rc;
         count -= n;

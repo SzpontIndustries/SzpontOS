@@ -47,6 +47,14 @@ typedef enum {
 /* Validate names, descriptors and cluster capacity without any I/O. */
 esp_result_t install_esp_validate(const fat32_context_t *ctx, const esp_file_t *files, size_t count);
 
+/* Complete metadata and extents borrowing immutable, memory-backed files. */
+typedef struct esp_image esp_image_t;
+esp_result_t install_esp_prepare_image(layout_t plan, uint32_t serial, const esp_file_t *files,
+                                       size_t count, esp_image_t **image);
+esp_result_t install_esp_write_image(int fd, const esp_image_t *image);
+esp_result_t install_esp_sync_image(int fd, const esp_image_t *image);
+void install_esp_release_image(esp_image_t *image);
+
 /* Compare the installed ESP on an O_RDONLY whole disk/image, without a
  * reservation. On ESP_MISMATCH, *mismatch is NULL for metadata or the static
  * path of the first differing file. All other results clear *mismatch. */

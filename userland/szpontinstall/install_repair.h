@@ -1,0 +1,20 @@
+#ifndef INSTALL_REPAIR_H
+#define INSTALL_REPAIR_H
+
+#include "install_engine.h"
+
+const char *install_repair_read_gpt(int fd, layout_t plan, uint8_t metadata[INSTALL_GPT_MAX]);
+
+typedef struct {
+    install_result_t *result;
+    const device_t *disk;
+    const uint8_t *metadata;
+    const esp_file_t *files;
+    int reader;
+    void *context;
+    void (*stage)(void *, install_stage_t);
+    install_error_t (*revalidate)(void *);
+} install_repair_t;
+
+install_error_t install_repair_execute(const install_repair_t *repair, bool write);
+#endif
