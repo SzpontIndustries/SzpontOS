@@ -112,6 +112,8 @@ class DiskImageTests(unittest.TestCase):
 
 
 class PersistentBytesTests(unittest.TestCase):
+    image = Path("persistent.img")
+
     def assert_mismatch(self, expected, actual, reason, offset):
         with self.assertRaises(RuntimeError) as error:
             disk_test.check_persistent_bytes("second", "/home/szpont/document.txt", expected, actual)
@@ -136,6 +138,37 @@ class PersistentBytesTests(unittest.TestCase):
     def test_changed_byte_precedes_eof(self):
         self.assert_mismatch(b"abcdef", b"aXX", "content changed", 1)
 
+    def test_streamed_document_accepts_fragmented_8193_bytes(self):
+        expected = b"X" * 8193
+        fragments = [expected[:1], expected[1:4097], expected[4097:8192], expected[8192:]]
+
+        def stream(_image, _operation, _path, limit, consume, timeout):
+            self.assertEqual(limit, 8194)
+            for fragment in fragments:
+                consume(fragment)
+
+        with patch.object(disk_test, "stream_debugfs", side_effect=stream):
+            disk_test.stream_persistent_bytes(self.image, "first", "/document", expected)
+
+    def test_streamed_differences(self):
+        for tail, size, reason, actual, offset in (
+                (b"", None, "truncated", "=8192", 8192),
+                (b"Y", None, "content changed", ">=8193", 8192),
+                (b"YZ", 9000, "content changed", "=9000", 8192),
+                (b"XX", None, "extra data", ">=8194", 8193),
+                (b"XX", 9000, "extra data", "=9000", 8193)):
+            def stream(image, operation, path, limit, consume, timeout):
+                consume(b"X" * 8192)
+                if tail:
+                    consume(tail)
+                    self.fail("read continued after mismatch")
+
+            with self.subTest(tail=tail, size=size), patch.object(disk_test, "stream_debugfs", stream), \
+                    self.assertRaises(RuntimeError) as error:
+                disk_test.stream_persistent_bytes(self.image, "second", "/document", b"X" * 8193, size=size)
+            self.assertEqual(str(error.exception), f"second boot: persistent bytes: /document: {reason}: "
+                             f"expected=8193 actual{actual} first differing byte offset={offset}")
+
 
 class BootIntegrityTests(unittest.TestCase):
     def setUp(self):
@@ -152,6 +185,8 @@ class BootIntegrityTests(unittest.TestCase):
         self.document = Mock()
         self.settings_directory = Mock()
         self.program = b"uname"
+        self.separate_data = b"persistent-home\n"
+        self.extract = Mock()
         self.third_data = b"persistent-home-updated\n"
         self.third_result = "HOMECHECK_PASS uid=1000 gid=1000"
         self.profile = "/home/szpont/.config/szpontos/appearance.conf"
@@ -206,22 +241,11 @@ class BootIntegrityTests(unittest.TestCase):
         binary.write_bytes(b"uname")
 
         def debugfs(tool, flag, command, extracted, **kwargs):
-            if command == f"cat {self.profile}":
-                expected = self.second_appearance if extracted.name == "after-second-2.img" else self.appearance
-                if extracted.name == "after-third-2.img":
-                    expected = self.third_appearance
-                return Mock(stdout=expected)
-            if command.startswith("dump "):
-                Path(command.split('"')[1]).write_bytes(self.program)
-                return
-            home = {"after-second-2.img": b"persistent-home-updated\n",
-                    "after-third-2.img": self.third_data}.get(extracted.name, b"persistent-home\n")
-            return Mock(stdout={"document.txt": b"X" * 8193, "retry.txt": b"fsync-recovered\n",
-                                "etc": b"persistent-etc\n", "usr": b"persistent-usr\n", "szpont": b"persistent-home\n",
-                                "home": home}
-                        [Path(command).name if "rename-check" in command else command.split('/')[1]])
+            self.assertTrue(command.startswith("dump "))
+            Path(command.split('"')[1]).write_bytes(self.program)
 
         def stat(image, path):
+            text = f"Size: {len(contents(image, path))}\nLinks: 1\n"
             if path == "/home/szpont/Documents/cli-check.txt":
                 number = (self.first_inode if image.name == "after-first-2.img" else
                           self.second_inode if image.name == "after-second-2.img" else self.third_inode)
@@ -230,13 +254,39 @@ class BootIntegrityTests(unittest.TestCase):
                 if image.name == "after-second-2.img":
                     if self.second_metadata is None:
                         raise RuntimeError(f"debugfs stat {path}: incomplete or invalid inode metadata")
-                    return (self.second_inode, *self.second_metadata, "Links: 1\n")
+                    return (self.second_inode, *self.second_metadata, text)
                 number = (self.first_inode if image.name == "after-first-2.img" else
                           self.second_inode if image.name == "after-second-2.img" else self.third_inode)
-                return number, "regular", 0o600, 1000, 1000, "Links: 1\n"
+                return number, "regular", 0o600, 1000, 1000, text
             mode = {"etc": 0o640, "usr": 0o755}.get(path.split('/')[1], 0o600)
             owner = 1000 if path in ("/home/szpont/persist.txt", "/szpont/persist.txt") else 0
-            return 42, "regular", mode, owner, owner, "Links: 1\n"
+            return 42, "regular", mode, owner, owner, text
+
+        def contents(image, path):
+            if path == self.profile:
+                data = self.second_appearance if image.name == "after-second-2.img" else self.appearance
+                if image.name == "after-third-2.img":
+                    data = self.third_appearance
+            else:
+                home = {"after-second-2.img": b"persistent-home-updated\n",
+                        "after-third-2.img": self.third_data}.get(image.name, b"persistent-home\n")
+                data = {"/home/szpont/rename-check/document.txt": b"X" * 8193,
+                        "/home/szpont/rename-check/retry.txt": b"fsync-recovered\n",
+                        "/usr/bin/persistent-uname": self.program,
+                        "/home/szpont/Documents/cli-check.txt": b"document",
+                        "/etc/persist.txt": b"persistent-etc\n",
+                        "/usr/persist.txt": b"persistent-usr\n",
+                        "/home/szpont/persist.txt": home,
+                        "/szpont/persist.txt": self.separate_data}[path]
+            return data
+
+        def stream(image, operation, path, limit, consume, timeout):
+            self.assertEqual(operation, "cat")
+            if image.name.endswith("-3.img"):
+                self.assertEqual(path, "/szpont/persist.txt")
+            data = contents(image, path)[:limit]
+            for start in range(0, len(data), 17):
+                consume(data[start:start + 17])
 
         def retry(guest, offset):
             self.assertEqual(offset, 35 * 512)
@@ -247,8 +297,9 @@ class BootIntegrityTests(unittest.TestCase):
 
         # Scale down the sparse neighbor; keep real sector offsets and hashing.
         with patch.multiple(disk_test, MIB=1 if len(self.parts) == 2 else MIB, UefiGuest=self.guest, check_installer=Mock(),
-                            retry_fsync=retry, extract=Mock(), check_ext2=self.checked,
-                            check_replacement_counts=Mock(), inode=stat, run=debugfs):
+                            retry_fsync=retry, extract=self.extract, check_ext2=self.checked,
+                            check_replacement_counts=Mock(), inode=stat, run=debugfs,
+                            stream_debugfs=stream):
             disk_test.boot_check(self.folder, self.image, self.folder, self.parts, None, template,
                              check_document=self.document, check_settings_directory=self.settings_directory)
 
@@ -270,6 +321,16 @@ class BootIntegrityTests(unittest.TestCase):
         self.assertEqual(self.boots, ["first", "second"])
         self.commands.second.assert_any_call("cat /home/szpont/persist.txt")
         self.commands.second.assert_any_call("blockcheck freeze")
+        self.assertEqual(self.extract.call_count, 4)
+
+    def test_separate_home_reports_guest_path_and_inode_size(self):
+        self.separate_home()
+        self.separate_data += b"!" * 100
+        with self.assertRaises(RuntimeError) as error:
+            self.boot()
+        self.assertEqual(str(error.exception), "first boot: persistent bytes: /home/szpont/persist.txt: "
+                         "extra data: expected=16 actual=116 first differing byte offset=16")
+        self.assertEqual(self.extract.call_count, 2)
 
     def test_home_invalid_geometry_prevents_start(self):
         self.separate_home()
@@ -332,6 +393,7 @@ class BootIntegrityTests(unittest.TestCase):
         with patch.object(disk_test, "image_baseline", wraps=image_baseline) as baseline:
             self.boot()
         self.assertEqual(self.boots, ["installer-first", "installer-second", "installer-third"])
+        self.assertEqual(self.extract.call_count, 3)
         self.assertEqual(self.checked.call_args_list, [call(self.folder / f"after-{phase}-2.img")
                                                       for phase in ("first", "second", "third")])
         self.assertEqual(self.document.call_args_list, [call(self.folder / f"after-{phase}-2.img", phase)

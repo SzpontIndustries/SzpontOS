@@ -411,7 +411,8 @@ def stream_debugfs(root, operation, path, limit, consume, timeout=30, *, executa
                 for key, _ in ready:
                     stdout = key.fileobj is child.stdout
                     budget = limit - total if stdout else DEBUGFS_STDERR_LIMIT - len(errors)
-                    chunk = os.read(key.fd, min(8192, budget + 1))
+                    # Probe for overflow only after delivering the full budget.
+                    chunk = os.read(key.fd, min(8192, budget or 1))
                     if not chunk:
                         pipes.unregister(key.fd)
                         continue
@@ -543,8 +544,37 @@ def check_persistent_bytes(phase, path, expected, actual):
     else:
         offset = min(len(expected), len(actual))
         reason = "truncated" if len(actual) < len(expected) else "extra data"
+    _persistent_bytes_error(phase, path, len(expected), len(actual), reason, offset)
+
+
+def _persistent_bytes_error(phase, path, expected_length, actual_length, reason, offset, *, lower_bound=False):
+    relation = ">=" if lower_bound else "="
     raise RuntimeError(f"{phase} boot: persistent bytes: {path}: {reason}: "
-                       f"expected={len(expected)} actual={len(actual)} first differing byte offset={offset}")
+                       f"expected={expected_length} actual{relation}{actual_length} "
+                       f"first differing byte offset={offset}")
+
+
+def stream_persistent_bytes(image, phase, path, expected, *, guest_path=None, size=None, timeout=30):
+    """Compare partition-relative path, allowing one byte beyond the expected EOF."""
+    label = guest_path or path
+    offset = 0
+
+    def compare(chunk):
+        nonlocal offset
+        end = offset + len(chunk)
+        want = expected[offset:end]
+        if chunk != want:
+            index = next((i for i, (a, b) in enumerate(zip(want, chunk)) if a != b), len(want))
+            reason = "extra data" if index == len(want) else "content changed"
+            unknown = size is None or size < end
+            _persistent_bytes_error(phase, label, len(expected), end if unknown else size,
+                                    reason, offset + index, lower_bound=unknown)
+        offset = end
+
+    stream_debugfs(image, "cat", path, len(expected) + 1, compare, timeout)
+    # Only a clean exit (including stderr validation) establishes EOF.
+    if offset < len(expected):
+        _persistent_bytes_error(phase, label, len(expected), offset, "truncated", offset)
 
 
 def diagnostic_name(value):
@@ -685,12 +715,13 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
                 if phase == "first":
                     check_replacement_counts(replacements)
                 profile = "/home/szpont/.config/szpontos/appearance.conf"
-                require(inode(extracted, profile)[1:5] == ("regular", 0o600, 1000, 1000),
+                profile_stat = inode(extracted, profile)
+                require(profile_stat[1:5] == ("regular", 0o600, 1000, 1000),
                         f"{phase} boot: persistent metadata: {profile}")
                 appearance = (b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
                               if phase == "first" else
                               b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n")
-                paths.append((profile, appearance))
+                paths.append((profile, appearance, inode_size(profile_stat[5])))
                 document = "/home/szpont/Documents/cli-check.txt"
                 for persistent_path in (document, profile):
                     try:
@@ -699,26 +730,29 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
                             replace=phase == "second")
                     except RuntimeError:
                         raise
-                paths.append(("/home/szpont/rename-check/document.txt", b"X" * 8193))
+                paths.append(("/home/szpont/rename-check/document.txt", b"X" * 8193, None))
                 retry = "/home/szpont/rename-check/retry.txt"
-                require(inode(extracted, retry)[:5] == (retry_ino, "regular", 0o600, 0, 0),
+                retry_stat = inode(extracted, retry)
+                require(retry_stat[:5] == (retry_ino, "regular", 0o600, 0, 0),
                         f"fsync retry metadata after {phase} boot")
-                paths.append((retry, b"fsync-recovered\n"))
+                paths.append((retry, b"fsync-recovered\n", inode_size(retry_stat[5])))
             if part["number"] == 2:
-                require(inode(extracted, "/etc/persist.txt")[2:5] == (0o640, 0, 0), "persistent mode and owner")
+                etc_stat = inode(extracted, "/etc/persist.txt")
+                require(etc_stat[2:5] == (0o640, 0, 0), "persistent mode and owner")
                 require(inode(extracted, "/usr/bin/persistent-uname")[2:5] == (0o755, 0, 0), "installed program metadata")
                 binary = folder / f"persistent-uname-{phase}"
                 run("debugfs", "-R", f'dump /usr/bin/persistent-uname "{binary}"', extracted,
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
                 check_persistent_bytes(phase, "/usr/bin/persistent-uname",
                                        (build / "rootfs/bin/uname").read_bytes(), binary.read_bytes())
-                paths.extend([("/etc/persist.txt", b"persistent-etc\n"), ("/usr/persist.txt", b"persistent-usr\n")])
+                paths.extend([("/etc/persist.txt", b"persistent-etc\n", inode_size(etc_stat[5])),
+                              ("/usr/persist.txt", b"persistent-usr\n", None)])
             if not separate_home or part["number"] == 3:
                 home = "/szpont/persist.txt" if separate_home else "/home/szpont/persist.txt"
-                require(inode(extracted, home)[1:5] == ("regular", 0o600, 1000, 1000), "persistent home metadata")
-                paths.append((home, home_data))
-            for path, content in paths:
-                data = run("debugfs", "-R", f"cat {path}", extracted, stdout=subprocess.PIPE, stderr=subprocess.PIPE).stdout
+                home_stat = inode(extracted, home)
+                require(home_stat[1:5] == ("regular", 0o600, 1000, 1000), "persistent home metadata")
+                paths.append((home, home_data, inode_size(home_stat[5])))
+            for path, content, file_size in paths:
                 guest_path = f"/home{path}" if part["number"] == 3 else path
-                check_persistent_bytes(phase, guest_path, content, data)
+                stream_persistent_bytes(extracted, phase, path, content, guest_path=guest_path, size=file_size)
         print(f"PASS UEFI AHCI without ISO: {phase} boot, {cpus} CPU", flush=True)

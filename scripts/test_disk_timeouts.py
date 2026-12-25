@@ -62,6 +62,54 @@ class DiskTimeouts(unittest.TestCase):
                 with self.assertRaises(ChildProcessError):
                     os.waitpid(self.child.pid, os.WNOHANG)
 
+    def persistent_child(self, code):
+        popen = subprocess.Popen
+
+        def launch(args, **kwargs):
+            self.assertEqual(args, ('debugfs', '-R', 'cat /document', 'root.img'))
+            self.child = popen([sys.executable, '-c', 'import os,time; ' + code], **kwargs)
+            return self.child
+
+        self.enterContext(patch.object(disk_test.uefi_tools, 'executable', return_value='debugfs'))
+        self.enterContext(patch.object(subprocess, 'Popen', side_effect=launch))
+
+    def test_persistent_overflow_stops_at_one_extra_byte(self):
+        self.persistent_child("os.write(1, b'X' * (8 * 1024 * 1024)); time.sleep(10)")
+        read = os.read
+        reads = []
+
+        def measured(fd, count):
+            data = read(fd, count)
+            if hasattr(self, 'child') and fd == self.child.stdout.fileno():
+                reads.append((count, len(data)))
+            return data
+
+        with patch.object(os, 'read', measured), self.assertRaisesRegex(
+                RuntimeError, r'extra data: expected=8193 actual>=8194 first differing byte offset=8193'):
+            disk_test.stream_persistent_bytes('root.img', 'first', '/document', b'X' * 8193, timeout=2)
+        self.assertEqual(sum(length for _, length in reads), 8194)
+        self.assertLessEqual(max(count for count, _ in reads), 8192)
+        self.assertEqual(self.child.returncode, -signal.SIGKILL)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(self.child.pid, os.WNOHANG)
+
+    def test_persistent_partial_read_timeout(self):
+        self.persistent_child("os.write(1, b'a'); time.sleep(10)")
+        with self.assertRaises(subprocess.TimeoutExpired):
+            disk_test.stream_persistent_bytes('root.img', 'first', '/document', b'abc', timeout=0.5)
+        self.assertEqual(self.child.returncode, -signal.SIGKILL)
+
+    def test_persistent_partial_read_exit_error(self):
+        self.persistent_child("os.write(1, b'a'); os._exit(7)")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            disk_test.stream_persistent_bytes('root.img', 'first', '/document', b'abc')
+        self.assertEqual(error.exception.returncode, 7)
+
+    def test_persistent_partial_read_stderr(self):
+        self.persistent_child("os.write(1, b'a'); os.write(2, b'read error')")
+        with self.assertRaisesRegex(RuntimeError, 'debugfs cat /document: .*read error'):
+            disk_test.stream_persistent_bytes('root.img', 'first', '/document', b'abc')
+
     def test_version_deadlines(self):
         with patch.object(subprocess, "run") as run:
             run.return_value.stdout = "version\n"

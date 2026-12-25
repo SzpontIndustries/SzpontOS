@@ -234,6 +234,20 @@ i logu. Dla `--cli-from-desktop` są to `build/uefi-4cpu-installer-cli-from-desk
 
 ### Trzy rozruchy CLI i atomowa aktualizacja ustawień oraz dokumentu UTF-8
 
+Po każdym rozruchu `stream_debugfs` porównuje wynik `debugfs cat` z wzorcem
+w pamięci. Czyta stdout fragmentami do 8192 bajtów, łącznie najwyżej o jeden
+bajt więcej niż długość wzorca (8194 dla dokumentu `rename-check/document.txt`).
+Pierwsza różnica przerywa odczyt i kończy proces. Limit dotyczy bajtów pobranych
+z potoku przez hosta, nie wewnętrznych odczytów `debugfs` z Ext2.
+
+Raport podaje fazę, ścieżkę gościa i offset od zera. Po przerwaniu odczytu
+korzysta z rozmiaru inode z wcześniejszego `stat` lub podaje dolną granicę
+(`actual>=N`), gdy rozmiar jest nieznany. Dopiero poprawne zakończenie `debugfs`
+potwierdza obcięcie i jego dokładny rozmiar. Timeout (30 s), niezerowy status
+i błędy na stderr mają osobną diagnostykę. Oba układy korzystają z już wyodrębnionych
+partycji. Przy osobnym `/home` host czyta `/szpont/persist.txt`, ale raportuje
+`/home/szpont/persist.txt`.
+
 Kwalifikacja obrazu CLI wykonuje trzy rozruchy tego samego dysku: `first` uruchamia
 `homecheck create` i zapisuje początkowy `appearance.conf`, `second` uruchamia
 `homecheck update`, sprawdza poprzednią treść i publikuje wersję zaktualizowaną,
