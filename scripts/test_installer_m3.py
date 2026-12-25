@@ -1297,6 +1297,117 @@ class ReplacementCounts(unittest.TestCase):
             disk_test.check_replacement_counts(self.report((996, 98), (996, 98)))
 
 
+class SecondDiskWizard(unittest.TestCase):
+    progress = '''1) /dev/sda
+2) /dev/sdb
+Available profiles:
+1) CLI
+Profile number (q to cancel):
+Profile: cli
+Preflight for /dev/sdb (no disk changes) ...
+Type the full path /dev/sdb to confirm, or q to cancel:
+Installing on /dev/sdb
+GPT: writing partition table
+ESP: writing and verifying UEFI boot files
+Ext2: copying system: 0/1 manifest entries (0%) [elapsed 0.0 s]
+Ext2: copying system: 1/1 manifest entries (100%) [elapsed 0.1 s]
+Ext2: synchronizing system files
+Ext2: verifying system: 0/1 manifest entries (0%) [elapsed 0.2 s]
+Ext2: verifying system: 1/1 manifest entries (100%) [elapsed 0.3 s]
+Writing installation commit
+Ext2: synchronizing installation commit
+Verifying installation commit
+Cleaning up mountpoint
+Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].'''
+
+    def setUp(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.iso = folder / 'cli.iso'
+        self.image = folder / 'installed.img'
+        self.enterContext(patch.object(installer.tarfile, 'open'))
+        self.enterContext(patch.object(installer, 'manifest_count', return_value=1))
+
+    def test_target_messages(self):
+        installer.check_wizard_progress(self.iso, self.progress, disk='/dev/sdb')
+        installer.check_wizard_progress(self.iso, self.progress.replace('/dev/sdb', '/dev/sda'))
+        for prompt in ('Preflight for', 'Type the full path', 'Installing on'):
+            with self.subTest(prompt=prompt), self.assertRaises(RuntimeError):
+                output = self.progress.replace(f'{prompt} /dev/sdb', f'{prompt} /dev/sda')
+                installer.check_wizard_progress(self.iso, output, disk='/dev/sdb')
+        for extra in ('Installing on /dev/sda', 'Installing on /dev/sdb2'):
+            with self.subTest(extra=extra), self.assertRaises(RuntimeError):
+                installer.check_wizard_progress(self.iso, self.progress + '\n' + extra, disk='/dev/sdb')
+
+    def run_preflight(self, change=None):
+        wizard = ('echo 2 > /tmp/wizard-input; echo 1 >> /tmp/wizard-input; '
+                  'echo /dev/sdb >> /tmp/wizard-input; /usr/bin/szpontinstall --interactive < /tmp/wizard-input')
+        probe = '/usr/bin/szpontinstall --preflight --disk /dev/sdb'
+        install = '/usr/bin/szpontinstall --install --disk /dev/sdb --confirm-erase /dev/sdb'
+        refusals = iter(['/install: private mountpoint already exists',
+                         f'Preflight refused for /dev/sdb: {installer.EXISTING_NODES}',
+                         'Preflight refused for /dev/sdb: disk or child partition is mounted'])
+
+        def command(cmd, status=0, timeout=40):
+            if cmd.endswith(' --profile desktop'):
+                self.assertIn(cmd.split(' --profile')[0], ('/usr/bin/szpontinstall --verify-source', probe, install))
+                return 'desktop profile unavailable; use the full ISO\nusr/bin/startx: missing or invalid desktop executable'
+            if cmd == installer.PREFLIGHT:
+                return 'Preflight refused for /dev/sda: insufficient capacity'
+            if cmd == probe:
+                if status:
+                    return next(refusals)
+                return (f'Verifying live system files\nPreflight: /dev/sdb\nDisk geometry: logical_sector=512 B '
+                        f'capacity={installer.SIZE} bytes\nGPT plan:\nExt2 geometry:\nExt2 blocks: required=1 available=2\n'
+                        'Ext2 inodes: required=1 available=2\nUEFI resources: valid; ESP capacity sufficient.\n'
+                        'Installation ready. No disk changes made.')
+            if cmd in (install, install.replace('--install', '--deploy')):
+                return '/install: private mountpoint already exists'
+            if cmd == 'cat /install':
+                return 'occupied'
+            if cmd == wizard:
+                if status:
+                    return ('/dev/sdb: failed at Checking target availability: private mountpoint unavailable. '
+                            'Disk writes did not start; disk was not modified.')
+                self.image.write_bytes(b'installed')
+                return self.progress
+            return ''
+
+        def shutdown(*args):
+            guest.poweroff.assert_called_once()
+            first, second = launch.call_args.args[2]
+            self.assertEqual(second, self.image)
+            with first.open('r+b') as disk:
+                disk.seek(installer.MIB)
+                self.assertEqual(disk.read(18), b'adjacent AHCI disk')
+                if change == 'write':
+                    disk.seek(0)
+                    disk.write(b'X')
+                elif change == 'truncate':
+                    disk.truncate(installer.MIB)
+
+        with patch.object(installer, 'Guest') as launch, patch.object(installer, 'blank',
+                side_effect=lambda image, size=512: image.write_bytes(bytes(size))), redirect_stdout(StringIO()):
+            guest = launch.return_value.__enter__.return_value
+            guest.command.side_effect = command
+            launch.return_value.__exit__.side_effect = shutdown
+            installer.preflight(self.iso, self.image)
+            launch.assert_called_once()
+            guest.command.assert_has_calls([call(wizard, status=1), call('rm /install'), call(wizard, timeout=300)])
+            guest.command.assert_has_calls([call(probe, status=1), call('mount -t ext2 -o ro /dev/sdb2 /mnt'),
+                                            call(probe, status=1), call('umount /mnt')])
+
+    def test_device_order_and_confirmation(self):
+        self.run_preflight()
+
+    def test_first_disk_write_at_shutdown(self):
+        with self.assertRaisesRegex(RuntimeError, '/dev/sda SHA-256 changed'):
+            self.run_preflight('write')
+
+    def test_first_disk_truncated_at_shutdown(self):
+        with self.assertRaisesRegex(RuntimeError, '/dev/sda size changed'):
+            self.run_preflight('truncate')
+
+
 class InstalledCLI(unittest.TestCase):
     def setUp(self):
         self.build = Path(self.enterContext(tempfile.TemporaryDirectory()))

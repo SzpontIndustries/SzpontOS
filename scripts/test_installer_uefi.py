@@ -35,9 +35,8 @@ from uefi_tools import DependencyError, check_tools
 
 
 INSTALL = "/usr/bin/szpontinstall --install --disk /dev/sda --confirm-erase /dev/sda"
-WIZARD_INPUT = ("echo 1 > /tmp/wizard-input; echo {profile} >> /tmp/wizard-input; echo /dev/sda >> /tmp/wizard-input; "
-          "/usr/bin/szpontinstall --interactive < /tmp/wizard-input")
-WIZARD = WIZARD_INPUT.format(profile=1)
+WIZARD_INPUT = ("echo {number} > /tmp/wizard-input; echo {profile} >> /tmp/wizard-input; "
+                "echo {disk} >> /tmp/wizard-input; /usr/bin/szpontinstall --interactive < /tmp/wizard-input")
 DEPLOY = INSTALL.replace("--install", "--deploy")
 PREFLIGHT = "/usr/bin/szpontinstall --preflight --disk /dev/sda"
 INSPECT = "/usr/bin/szpontinstall --inspect --disk /dev/sda"
@@ -78,13 +77,18 @@ def manifest_count(live, profile, *, full_iso=False):
     return len(read_manifest(live, name))
 
 
-def check_wizard_progress(iso, output, profile="cli", *, full_iso=False):
+def wizard_input(profile, *, number=1, disk="/dev/sda"):
+    return WIZARD_INPUT.format(number=number, profile=profile, disk=disk)
+
+
+def check_wizard_progress(iso, output, profile="cli", *, full_iso=False, disk="/dev/sda"):
+    targets = re.findall(r"(?:Preflight for|Type the full path|Installing on) (\S+)", output)
+    require(targets == [disk] * 3, output)
+    installing = f"Installing on {disk}"
     check_stages(output, ("Available profiles:", "1) CLI", "Profile number", f"Profile: {profile}",
-                          "Preflight for /dev/sda", "Type the full path /dev/sda to confirm", "Installing on /dev/sda"))
-    start = output.find("Installing on /dev/sda")
-    require(start >= 0, output)
-    output = output[start:]
-    check_stages(output, ("Installing on /dev/sda", "GPT: writing partition table",
+                          f"Preflight for {disk}", f"Type the full path {disk} to confirm", installing))
+    output = output[output.index(installing):]
+    check_stages(output, (installing, "GPT: writing partition table",
                           "ESP: writing and verifying UEFI boot files", "Ext2: copying system",
                           "Ext2: synchronizing system files", "Ext2: verifying system",
                           "Writing installation commit", "Ext2: synchronizing installation commit",
@@ -347,7 +351,7 @@ def desktop_iso_wizard(iso, image, folder, profile):
     disks = [image, neighbor]
     with Guest(iso, name, disks, 512, desktop=True) as guest:
         check_manifest_refusal(guest, disks, profile)
-        output = guest.command(WIZARD_INPUT.format(profile=choice), timeout=900)
+        output = guest.command(wizard_input(choice), timeout=900)
         require("2) Desktop" in output, output)
         check_wizard_progress(iso, output, profile, full_iso=True)
         guest.poweroff()
@@ -2280,25 +2284,30 @@ def check_esp_failure(image, folder):
 
 
 def preflight(iso, image):
-    small = image.parent / "small.img"
-    blank(small, 32 * MIB)
+    target = "/dev/sdb"
+    probe = PREFLIGHT.replace("/dev/sda", target)
+    install = INSTALL.replace("/dev/sda", target)
+    deploy = DEPLOY.replace("/dev/sda", target)
+    wizard = wizard_input(1, number=2, disk=target)
+    small = adjacent_disk(image.parent)
+    size = small.stat().st_size
     untouched = fingerprint(small)
     blank(image)
     before = fingerprint(image)
-    with Guest(iso, "installer-preflight", [image, small], 512) as guest:
-        for operation in ('/usr/bin/szpontinstall --verify-source', PREFLIGHT, INSTALL):
+    with Guest(iso, "installer-preflight", [small, image], 512) as guest:
+        for operation in ('/usr/bin/szpontinstall --verify-source', probe, install):
             command = operation + ' --profile desktop'
             output = guest.command(command, status=1)
             require('desktop profile unavailable; use the full ISO' in output and
                     'usr/bin/startx: missing or invalid desktop executable' in output, output)
             require(not any(stage in output for stage in STAGES[1:]), output)
             check_iso_cleanup(guest, command)
-        require(fingerprint(image) == before, 'desktop refusal modified /dev/sda')
-        require(fingerprint(small) == untouched, 'desktop refusal modified /dev/sdb')
-        output = guest.command(PREFLIGHT.replace('/dev/sda', '/dev/sdb'), status=1)
-        require('Preflight refused for /dev/sdb: insufficient capacity' in output, output)
-        output = guest.command(PREFLIGHT, timeout=300)
-        check_stages(output, ("Verifying live system files", "Preflight: /dev/sda", "Disk geometry:",
+        require(fingerprint(image) == before, f'desktop refusal modified {target}')
+        require(fingerprint(small) == untouched, 'desktop refusal modified /dev/sda')
+        output = guest.command(PREFLIGHT, status=1)
+        require('Preflight refused for /dev/sda: insufficient capacity' in output, output)
+        output = guest.command(probe, timeout=300)
+        check_stages(output, ("Verifying live system files", f"Preflight: {target}", "Disk geometry:",
                               "GPT plan:", "Ext2 geometry:", "Ext2 blocks:", "Ext2 inodes:",
                               "UEFI resources: valid; ESP capacity sufficient.",
                               "Installation ready. No disk changes made."))
@@ -2308,32 +2317,34 @@ def preflight(iso, image):
             require(match and 0 < int(match[1]) <= int(match[2]), output)
         require(not any(stage in output for stage in STAGES[1:]), output)
         require(fingerprint(image) == before, "successful preflight modified target")
-        guest.command(INSTALL.split(' --confirm-erase')[0], status=2)
+        guest.command(install.split(' --confirm-erase')[0], status=2)
         guest.command('echo occupied > /install')
-        for command in (PREFLIGHT, INSTALL, DEPLOY):
+        for command in (probe, install, deploy):
             output = guest.command(command, status=1)
             require('/install: private mountpoint already exists' in output and 'GPT: writing' not in output, output)
             require('occupied' in guest.command('cat /install').splitlines(), 'mountpoint obstacle changed')
-        output = guest.command(WIZARD, status=1)
-        require("failed at Checking target availability: private mountpoint unavailable" in output
+        output = guest.command(wizard, status=1)
+        require(f"{target}: failed at Checking target availability: private mountpoint unavailable" in output
                 and "Disk writes did not start; disk was not modified." in output
                 and not any(marker in output for marker in ("Installation complete.", "partially modified",
                                                             "Recovery (profile:", "--inspect", "--verify-all")), output)
         require(fingerprint(image) == before, 'occupied mountpoint refusal modified target')
         guest.command('rm /install')
-        output = guest.command(WIZARD, timeout=300)
-        check_wizard_progress(iso, output)
+        output = guest.command(wizard, timeout=300)
+        check_wizard_progress(iso, output, disk=target)
         require('install' not in guest.command('ls /').split(), 'installer left /install behind')
         installed = fingerprint(image)
-        output = guest.command(PREFLIGHT, status=1)
-        require('existing partition nodes' in output, output)
-        guest.command('mount -t ext2 -o ro /dev/sda2 /mnt')
-        output = guest.command(PREFLIGHT, status=1)
-        require('is mounted' in output, output)
+        output = guest.command(probe, status=1)
+        require(f'Preflight refused for {target}: {EXISTING_NODES}' in output, output)
+        guest.command(f'mount -t ext2 -o ro {target}2 /mnt')
+        output = guest.command(probe, status=1)
+        require(f'Preflight refused for {target}: disk or child partition is mounted' in output, output)
         guest.command('umount /mnt')
         guest.poweroff()
-    require(fingerprint(small) == untouched and fingerprint(image) == installed, 'refusal modified disk')
-    print("PASS preflight: unchanged images and same-session wizard installation", flush=True)
+    require(small.stat().st_size == size, '/dev/sda size changed after shutdown')
+    require(fingerprint(small) == untouched, '/dev/sda SHA-256 changed after shutdown')
+    require(fingerprint(image) == installed, f'refusal modified {target}')
+    print(f"PASS preflight: same-session wizard installation on {target}, /dev/sda unchanged", flush=True)
 
 
 def adjacent_disk(folder):
@@ -2394,7 +2405,7 @@ def wizard_gpt_failure(iso, folder, profile, neighbor=None):
     image = folder / "target-wizard-gpt.img"
     blank(image)
     with Guest(iso, "installer-wizard-gpt", [image, neighbor], 512, fail_write_lba=1, desktop=desktop) as guest:
-        output = guest.command(WIZARD_INPUT.format(profile=2 if desktop else 1), status=1, timeout=900 if desktop else 300)
+        output = guest.command(wizard_input(2 if desktop else 1), status=1, timeout=900 if desktop else 300)
         check_stages(output, ("Installing on /dev/sda", "GPT: writing partition table",
                               "failed at GPT: writing partition table: primary GPT header write failed",
                               "Disk writes started; disk may have been partially modified.",
