@@ -402,7 +402,8 @@ def deployment_host(folder, binary):
     from make_initramfs import deployment_manifest
     from rescue_archive import fix_ownership
     from test_installer_payload import (BOOT_CASES, BOOT_PATHS, LIBRARY_CASES, MAX_PATH, MOUNT_DIRS,
-                                        add_library_targets, depth_cases, invalid_manifests)
+                                        add_library_targets, depth_cases, invalid_manifests,
+                                        library_metadata_cases)
     work = folder / 'deploy-host'
     profile_arguments_host(work, binary)
     live = work / 'live'
@@ -416,12 +417,19 @@ def deployment_host(folder, binary):
         (live / name).chmod(0o755)  # Both inspection copies must match the archived modes.
     (live / 'lib/libpthread.so').symlink_to('libc.so')
     add_library_targets(live)
+    def boot_member(name):
+        return name in BOOT_PATHS + ('lib', 'usr', 'usr/lib', 'usr/lib/runtime.1') or name.startswith('lib/')
+
+    for path in live.rglob('*'):
+        if boot_member(str(path.relative_to(live))) and not path.is_symlink() and path.is_dir():
+            path.chmod(0o755)
     (live / 'etc/fstab').write_text('/dev/live /home ext2 ro 0 0\n')
     (live / 'etc/szpontinstall.commit').write_text('stale\n')
     manifest = live / 'etc/szpontinstall.manifest'
     with tarfile.open(work / 'live.tar', 'w') as archive:
         for path in live.iterdir():
-            archive.add(path, arcname=path.name, filter=lambda info: fix_ownership(info) if info.name in BOOT_PATHS else info)
+            archive.add(path, arcname=path.name, filter=lambda info: fix_ownership(info)
+                        if boot_member(info.name) else info)
         members = archive.getmembers()
         for name in BOOT_PATHS:
             info = archive.getmember(name)
@@ -674,6 +682,25 @@ def deployment_host(folder, binary):
                 require(result.returncode == 1 and f'{name}: invalid manifest entry' in result.stderr and
                         'GPT: writing' not in result.stdout and not os.path.lexists(mountpoint) and
                         sparse_digest(image) == before, f'{name} {mode:04o} {uid}:{gid}: {result}')
+    library = 'lib/libm.so'
+    path = live / library
+    path.rename(work / 'saved-library')
+    path.symlink_to('dir/runtime.1')
+    linked = [row for row in rows if row[6].rstrip(b'\0') != library.encode()]
+    linked.append((0, 0, 0o777, 0, 0, b'l', library.encode(), b'dir/runtime.1'))
+    for name, mode, uid, gid, reason in library_metadata_cases():
+        write_rows([row[:2] + (mode, uid, gid) + row[5:] if row[6].rstrip(b'\0') == name.encode()
+                    else row for row in linked])
+        if reason is None:
+            check_preflight()
+            continue
+        for command in (('--verify-source',), *install_commands):
+            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+            require(result.returncode == 1 and reason in result.stderr and 'GPT: writing' not in result.stdout
+                    and not os.path.lexists(mountpoint) and sparse_digest(image) == before,
+                    f'{name} {mode:04o} {uid}:{gid}: {result}')
+    path.unlink()
+    (work / 'saved-library').rename(path)
     image.unlink()
 
     for library, target, reason in LIBRARY_CASES:

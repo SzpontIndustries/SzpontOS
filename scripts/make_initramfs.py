@@ -94,6 +94,8 @@ def validate_library(entries, library):
                 reject('missing target' if path else 'directory target')
             if not item.isdir():
                 break
+            if item.uid != 0 or item.gid != 0 or item.mode & 0o022:
+                reject('unsafe directory metadata')
         else:
             reject('directory target')
         if item.isfile():
@@ -101,6 +103,8 @@ def validate_library(entries, library):
                 reject('not a directory')
             if not item.size:
                 reject('empty file')
+            if item.uid != 0 or item.gid != 0 or item.mode & 0o022:
+                reject('unsafe library metadata')
             return
         target = os.fsencode(item.linkname)
         if path in seen:

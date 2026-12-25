@@ -25,7 +25,7 @@ from disk_test import (INSTALL_RANGES, MIB, RESCUE_HELP, Guest, UefiGuest, assem
                        run, sparse_copy, sparse_range, stream_debugfs)
 from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
-from library_mutations import LIBRARY_CASES, check_library_variant, mutate_library
+from library_mutations import LIBRARY_METADATA_CASES, check_library_variant, library_entry, mutate_library
 from test_desktop import DesktopControls, LOGIN_READY
 from test_kernel import require
 from uefi_tools import DependencyError, check_tools
@@ -1852,7 +1852,8 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
     elif name == "library":
         mutate = mutate_installed_library
         cases = ("library-16-links", "missing-library", "library-cycle", "library-escape",
-                 "empty-library", "library-directory", "library-17-links")
+                 "empty-library", "library-directory", "library-17-links",
+                 *LIBRARY_METADATA_CASES)
     elif name == "fstab":
         path, mutate = FSTAB, mutate_fstab
         cases = ("valid", "missing", "partuuid", "ext4", "duplicate", "symlink")
@@ -1886,7 +1887,8 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                     kind = "directory" if metadata.path == "/bin" else "executable"
                     check_rescue(guest, f"[BOOT] Missing or invalid {kind} {metadata.path}; using rescue")
                 elif name == "library":
-                    check_rescue(guest, f"[BOOT] Missing or invalid library {LIBRARY_CASES[case][0]}; using rescue")
+                    library = library_entry(case)[0]
+                    check_rescue(guest, f"[BOOT] Missing or invalid library {library}; using rescue")
                 else:
                     rejected = metadata.path if metadata else ("/etc" if case == "etc-symlink" else path)
                     check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")

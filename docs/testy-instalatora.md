@@ -912,7 +912,9 @@ Każda kopia przechodzi dwie pary `--inspect` i `--verify` w jednej sesji ISO. P
 
 ## Dowiązania bibliotek
 
-`make check-installer-library-rescue` (`--library-rescue`, profil `uefi`, GNU `cp` i `dd`) powtarza etap M3 `library-rescue`. Po jednej instalacji przez `szpontinstall --install` z ISO CLI test uruchamia bez ISO siedem kopii z osobnymi zmiennymi OVMF. Każda zachowuje GPT i ESP. Przed startem `debugfs` potwierdza dowiązania, znacznik i `fstab`, a `e2fsck -fn` sprawdza Ext2. Logi: `build/cli/uefi-4cpu-installer-library-*.{log,json}`.
+`make check-installer-library-rescue` (`--library-rescue`, profil `uefi`, GNU `cp` i `dd`) powtarza etap M3 `library-rescue`. Po jednej instalacji przez `szpontinstall --install` z ISO CLI test uruchamia bez ISO 15 kopii z osobnymi zmiennymi OVMF. Każda zachowuje GPT i ESP. Przed startem `debugfs` potwierdza dowiązania, znacznik i `fstab`, a `e2fsck -fn` sprawdza Ext2. Logi: `build/cli/uefi-4cpu-installer-library-*.{log,json}`.
+
+Generator manifestu, instalator i PID 1 wymagają `root:root` oraz braku bitów `0022` dla każdego katalogu na ścieżce biblioteki i końcowego pliku regularnego. Tryb samego dowiązania nie podlega tej kontroli. Osiem wariantów kieruje `/lib/libm.so` do `/lib/runtime/libm.so` i zmienia osobno UID, GID, zapis grupy lub zapis pozostałych dla katalogu `runtime` albo pliku. Po rescue test ponownie sprawdza tryb i właściciela obu obiektów.
 
 Łańcuch 16 dowiązań do zainstalowanej `libm.so` (wliczając dowiązanie katalogu) ma uruchomić PID 1 z `/dev/sda2` i zamontować `/` jako Ext2 `rw`. Brak celu, cykl i pusty plik dla `libc.so` oraz wyjście poza root, katalog i 17 dowiązań dla `libm.so` wymagają komunikatu `[BOOT] Missing or invalid library /lib/libc.so; using rescue` lub odpowiednika dla `/lib/libm.so`. Test wyklucza próbę startu dyskowego `/bin/init`, sprawdza ramfs jako `/`, brak montowań Ext2 i wynik `uname -s` w rescue.
 

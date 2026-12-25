@@ -150,6 +150,10 @@ static int validate_library(const install_manifest_t *m, const char *library) {
             e = lookup(m, m->count, path);
             if (slash) *slash = '/';
             if (!e || e->kind != 'd' || !slash) break;
+            if (!valid_boot_permissions(e->uid, e->gid, e->mode)) {
+                reason = "unsafe directory metadata";
+                goto invalid;
+            }
             part = slash + 1;
         }
         if (!e) { reason = *path ? "missing target" : "directory target"; break; }
@@ -157,6 +161,10 @@ static int validate_library(const install_manifest_t *m, const char *library) {
         if (e->kind == 'f') {
             if (slash) { reason = "not a directory"; break; }
             if (!e->size) { reason = "empty file"; break; }
+            if (!valid_boot_permissions(e->uid, e->gid, e->mode)) {
+                reason = "unsafe library metadata";
+                break;
+            }
             return 0;
         }
         target = e->link;

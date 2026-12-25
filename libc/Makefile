@@ -115,6 +115,7 @@ $(LIBC_SO): $(LIBC_OBJS) $(ROOT_DIR)/libc/Makefile | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/lib $(BUILD_DIR)/libc
 	@echo "  [LD-SO] $@"
 	@$(LD) -shared --hash-style=sysv -soname libc.so $(LIBC_OBJS) -o $@
+	@chmod go-w $@
 
 # Build Libm static library (.a)
 $(LIBM_A): $(BUILD_DIR)/libc/src/math/math.o
@@ -127,6 +128,7 @@ $(LIBM_SO): $(BUILD_DIR)/libc/src/math/math.o $(ROOT_DIR)/libc/Makefile | $(ROOT
 	@mkdir -p $(ROOTFS_DIR)/lib
 	@echo "  [LD-SO] $@"
 	@$(LD) -shared --hash-style=sysv -soname libm.so $< -o $@
+	@chmod go-w $@
 
 # Build Libdl static library (.a)
 $(LIBDL_A):

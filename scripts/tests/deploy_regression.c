@@ -103,8 +103,13 @@ static int mock_fstat(int fd, struct stat *st) {
 
 static unsigned marker_checks, table_checks;
 static bool boot_binary_path(const char *path) {
-    return !strcmp(path, TARGET "/bin") || !strcmp(path, TARGET "/bin/init") ||
-           !strcmp(path, "target/bin") || !strcmp(path, "target/bin/init");
+    const char *relative;
+    if (!strncmp(path, TARGET "/", sizeof(TARGET))) relative = path + sizeof(TARGET);
+    else if (!strncmp(path, "target/", 7)) relative = path + 7;
+    else return false;
+    return !strcmp(relative, "bin") || !strcmp(relative, "bin/init") || !strcmp(relative, "lib") ||
+           !strncmp(relative, "lib/", 4) || !strcmp(relative, "usr") || !strcmp(relative, "usr/lib") ||
+           !strcmp(relative, "usr/lib/runtime.1");
 }
 
 static int mock_lstat(const char *path, struct stat *st) {

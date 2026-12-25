@@ -61,8 +61,9 @@ static bool valid_boot_library(const char *library) {
             if (slash) *slash = 0;
             if (lstat(path, &st)) return false;
             if (S_ISLNK(st.st_mode)) break;
-            if (!slash) return S_ISREG(st.st_mode) && st.st_size > 0;
-            if (!S_ISDIR(st.st_mode)) return false;
+            if (!slash) return valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode) &&
+                               S_ISREG(st.st_mode) && st.st_size > 0;
+            if (!valid_boot_directory_metadata(&st)) return false;
             *slash = '/';
             part = slash + 1;
         }

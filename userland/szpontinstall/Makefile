@@ -54,6 +54,7 @@ $(ENGINE_OBJS) $(INSTALLER_OBJS) $(BLOCKCHECK_OBJ) $(GUI_C_OBJS): | $(SYSROOT_ST
 $(ENGINE): $(ENGINE_OBJS) | $(LIBC_SO) $(LIBM_SO)
 	@echo "  [LD]  $@"
 	@$(LD) -shared --hash-style=sysv -soname $(@F) -z defs $^ -L$(ROOTFS_DIR)/lib -lm -lc -o $@
+	@chmod go-w $@
 
 $(INSTALLER): $(INSTALLER_OBJS)
 $(BLOCKCHECK): $(BLOCKCHECK_OBJ)

@@ -43,11 +43,21 @@ BOOT_CASES = (
 )
 
 
+def library_metadata_cases():
+    for path in ('lib', 'usr', 'usr/lib', 'usr/lib/runtime.1'):
+        regular = path.endswith('runtime.1')
+        for mode, uid, gid, reason in BOOT_CASES:
+            diagnostic = 'unsafe library metadata' if regular else 'unsafe directory metadata'
+            yield path, mode & (0o666 if regular else 0o777), uid, gid, diagnostic if reason else None
+
+
 def add_library_targets(root):
     """Shared guest tree, including unrelated links that need not resolve."""
     (root / 'usr/lib').mkdir(parents=True, exist_ok=True)
     (root / 'usr/lib/runtime.1').write_bytes(b'library')
+    (root / 'usr/lib/runtime.1').chmod(0o644)
     (root / 'lib/empty').touch()
+    (root / 'lib/empty').chmod(0o644)
     (root / 'lib/version').symlink_to('/usr//lib/./runtime.1')
     (root / 'lib/dir').symlink_to('../usr/lib')
     (root / 'lib/cycle').symlink_to('./libm.so')
@@ -153,6 +163,8 @@ class InstallerPayload(unittest.TestCase):
                        input=''.join(f'void {name}(void) {{}}\n' for name in api))
         for suffix, symbol in zip(('', '-gui'), api):
             self.link_client(suffix, symbol)
+        for name in ('lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so', 'usr/lib/extra.so.1'):
+            (root / name).chmod(0o755)
 
     def link_client(self, suffix, symbol, *extra):
         subprocess.run(['cc', '-nostdlib', '-x', 'c', '-', '-x', 'none', self.engine,
@@ -319,6 +331,18 @@ class InstallerPayload(unittest.TestCase):
                         deployment_manifest(self.root, changed)
                     self.assertIn(library, str(error.exception))
                     self.assertIn('target ', str(error.exception))
+        link = tarfile.TarInfo('lib/libm.so')
+        link.type, link.linkname, link.mode = tarfile.SYMTYPE, 'dir/runtime.1', 0o777
+        for path, mode, uid, gid, reason in library_metadata_cases():
+            with self.subTest(path=path, mode=oct(mode), uid=uid, gid=gid):
+                changed_item = copy(next(m for m in members if m.name == path))
+                changed_item.mode, changed_item.uid, changed_item.gid = mode, uid, gid
+                changed = [m for m in members if m.name not in (link.name, path)] + [link, changed_item]
+                if reason is None:
+                    deployment_manifest(self.root, changed)
+                else:
+                    with self.assertRaisesRegex(ValueError, reason):
+                        deployment_manifest(self.root, changed)
         for remove, additions in invalid_manifests():
             with self.subTest(remove=remove, additions=additions):
                 changed = [m for m in members if m.name != remove]

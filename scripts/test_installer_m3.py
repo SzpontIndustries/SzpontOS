@@ -322,7 +322,7 @@ class FstabRescue(unittest.TestCase):
         rejected = ('missing', 'partuuid', 'ext4', 'duplicate', 'symlink')
         if name == 'library':
             rejected = ('missing-library', 'library-cycle', 'library-escape', 'empty-library',
-                        'library-directory', 'library-17-links')
+                        'library-directory', 'library-17-links', *installer.LIBRARY_METADATA_CASES)
             disk_test.run('debugfs', '-w', '-R', 'mkdir /lib', root, capture_output=True)
             files.update({'/lib/libc.so': b'libc', '/lib/libm.so': b'libm'})
         for path, data in files.items():

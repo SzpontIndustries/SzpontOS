@@ -99,6 +99,8 @@ $(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(MODULES_STAMP) $(THIRDPARTY_STAM
 	@if [ -d artwork ]; then cp -r artwork/* $(ROOTFS_DIR)/usr/share/artwork/ 2>/dev/null || true; fi
 	@if [ -f artwork/szpont-detected.jpg ]; then cp artwork/szpont-detected.jpg $(ROOTFS_DIR)/usr/share/artwork/szpont-detected.png 2>/dev/null || true; fi
 	@rm -f $(ROOTFS_DIR)/lib/*.a $(ROOTFS_DIR)/usr/lib/*.a
+	# Desktop libraries may inherit group write access from the host umask.
+	@find $(ROOTFS_DIR)/usr/lib -type f -name '*.so*' -exec chmod go-w {} +
 	@$(PACK_INITRAMFS) --tests $(notdir $(USER_TEST_PROGS))
 endif
 
