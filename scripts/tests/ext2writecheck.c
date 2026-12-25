@@ -129,13 +129,78 @@ static int check_links(const char *path, const char *other) {
     return 0;
 }
 
+static int check_enospc(int fd, off_t offset, off_t size, size_t available) {
+    struct statfs fs;
+    struct stat st;
+    CHECK(!fstatfs(fd, &fs) && fs.f_bfree == available);
+    for (int i = 0; i < 2; ++i) {
+        CHECK(pwrite(fd, "X", 1, offset) == -1 && errno == ENOSPC);
+        CHECK(!fstatfs(fd, &fs) && fs.f_bfree == available);
+        CHECK(!fstat(fd, &st) && st.st_size == size);
+        CHECK(pread(fd, data, 1, size) == 0);
+    }
+    return 0;
+}
+
+static int check_indirect(int single, int doubly, int reserve, size_t bs) {
+    off_t first = 12 * bs;
+    off_t second = first + (bs / 4) * bs;
+    off_t sibling = second + (bs / 4) * bs;
+    struct statfs fs;
+    struct stat st;
+
+    /* Consume any remainder too small for the fill file's next branch.
+     * The reserve stays entirely within the twelve direct blocks. */
+    CHECK(!fstatfs(reserve, &fs) && fs.f_bfree < 3);
+    size_t tail = fs.f_bfree * bs;
+    if (tail) CHECK(write(reserve, data, tail) == (ssize_t)tail);
+    CHECK(!ftruncate(reserve, 6 * bs));
+    CHECK(!fstatfs(single, &fs) && fs.f_bfree == 2);
+    CHECK(pwrite(single, "AB", 2, first - 1) == 1);
+    CHECK(!fstatfs(single, &fs) && fs.f_bfree == 1);
+    CHECK(!fstat(single, &st) && st.st_size == first);
+    CHECK(!check_enospc(single, first, first, 1));
+    CHECK(pread(single, data, 2, first - 1) == 1 && data[0] == 'A');
+    CHECK(!ftruncate(reserve, 5 * bs));
+    CHECK(pwrite(single, "B", 1, first) == 1);
+    CHECK(pread(single, data, 2, first - 1) == 2 && !memcmp(data, "AB", 2));
+
+    CHECK(!ftruncate(reserve, 4 * bs));
+    CHECK(!check_enospc(doubly, second, 1, 1));
+    CHECK(!ftruncate(reserve, 3 * bs));
+    CHECK(!check_enospc(doubly, second, 1, 2));
+    CHECK(pread(doubly, data, 1, 0) == 1 && data[0] == 'D');
+    CHECK(!ftruncate(reserve, 2 * bs));
+    CHECK(pwrite(doubly, "E", 1, second) == 1);
+    CHECK(pread(doubly, data, 1, second) == 1 && data[0] == 'E');
+
+    /* The root now belongs to a successful write; only the leaf is new. */
+    CHECK(!ftruncate(reserve, bs));
+    CHECK(!check_enospc(doubly, sibling, second + 1, 1));
+    CHECK(pread(doubly, data, 1, second) == 1 && data[0] == 'E');
+    CHECK(!ftruncate(reserve, 0));
+    CHECK(pwrite(doubly, "F", 1, sibling) == 1);
+    CHECK(!fstatfs(doubly, &fs) && !fs.f_bfree);
+    CHECK(pread(doubly, data, 1, sibling) == 1 && data[0] == 'F');
+    CHECK(pread(doubly, data, 1, second) == 1 && data[0] == 'E');
+    CHECK(pread(doubly, data, 1, 0) == 1 && data[0] == 'D');
+    return 0;
+}
+
 static int fill_disk(void) {
     const char *path = "/mnt/.fill";
     int fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
-    CHECK(fd >= 0);
+    int single = open("/mnt/.single", O_RDWR | O_CREAT | O_EXCL, 0600);
+    int doubly = open("/mnt/.double", O_RDWR | O_CREAT | O_EXCL, 0600);
+    int reserve = open("/mnt/.reserve", O_RDWR | O_CREAT | O_EXCL, 0600);
+    CHECK(fd >= 0 && single >= 0 && doubly >= 0 && reserve >= 0);
     struct statfs fs;
     CHECK(!fstatfs(fd, &fs));
     size_t free_blocks = fs.f_bfree;
+    size_t bs = fs.f_bsize;
+    CHECK(bs == 1024 || bs == 4096);
+    CHECK(write(reserve, data, 8 * bs) == (ssize_t)(8 * bs));
+    CHECK(write(doubly, "D", 1) == 1);
     size_t bytes = 0;
     for (;;) {
         fill(bytes, CHUNK);
@@ -147,8 +212,11 @@ static int fill_disk(void) {
     }
     struct stat st;
     CHECK(!fstat(fd, &st) && (size_t)st.st_size == bytes && bytes > SIZE);
-    CHECK(!fstatfs(fd, &fs) && fs.f_bfree < 3);
+    CHECK(!check_indirect(single, doubly, reserve, bs));
     CHECK(pread(fd, data, 1, bytes - 1) == 1 && data[0] == (unsigned char)((bytes - 1) * 37 + 11));
+    CHECK(!ftruncate(single, 0) && !ftruncate(doubly, 0));
+    CHECK(!close(single) && !close(doubly) && !close(reserve));
+    CHECK(!unlink("/mnt/.single") && !unlink("/mnt/.double") && !unlink("/mnt/.reserve"));
     CHECK(!ftruncate(fd, 0) && !fsync(fd));
     CHECK(!fstatfs(fd, &fs) && fs.f_bfree == free_blocks);
     CHECK(!close(fd) && !unlink(path));

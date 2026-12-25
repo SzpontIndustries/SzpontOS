@@ -385,45 +385,49 @@ static int ext2_alloc_inode_block(ext2_fs_t *fs, ext2_inode_t *inode, uint32_t i
         return rc;
     }
     index -= 12;
-    if (index < ppb) {
-        if (!inode->i_block[12]) {
-            rc = ext2_alloc_block(fs, &inode->i_block[12]);
-            if (rc) return rc;
-            inode->i_blocks += ext2_sectors_per_block(fs);
-        }
-        rc = ext2_alloc_block(fs, &block);
-        if (!rc) {
-            inode->i_blocks += ext2_sectors_per_block(fs);
-            rc = ext2_set_pointer(fs, inode->i_block[12], index, block);
-        }
-        if (out) *out = block;
-        return rc;
+    bool doubly = index >= ppb;
+    if (doubly) index -= ppb;
+    uint32_t slot = doubly ? 13 : 12;
+    uint32_t root = inode->i_block[slot];
+    uint32_t leaf = root;
+    if (doubly && root) {
+        buffer_t *buf = bread(fs->dev, root, fs->block_size);
+        if (!buf) return EIO_ERR;
+        leaf = ((uint32_t *)buf->data)[index / ppb];
+        brelse(buf);
     }
-    index -= ppb;
-    uint32_t outer = index / ppb;
-    uint32_t inner = index % ppb;
-    if (!inode->i_block[13]) {
-        rc = ext2_alloc_block(fs, &inode->i_block[13]);
+
+    /* Keep the missing branch detached until the data block is reserved.
+     * Only successfully allocated metadata belongs to this attempt. */
+    bool new_root = doubly && !root;
+    bool new_leaf = !leaf;
+    if (new_root) {
+        rc = ext2_alloc_block(fs, &root);
         if (rc) return rc;
-        inode->i_blocks += ext2_sectors_per_block(fs);
     }
-    buffer_t *one = bread(fs->dev, inode->i_block[13], fs->block_size);
-    if (!one) return EIO_ERR;
-    uint32_t second = ((uint32_t *)one->data)[outer];
-    brelse(one);
-    if (!second) {
-        rc = ext2_alloc_block(fs, &second);
-        if (rc) return rc;
-        inode->i_blocks += ext2_sectors_per_block(fs);
-        rc = ext2_set_pointer(fs, inode->i_block[13], outer, second);
-        if (rc) return rc;
+    if (new_leaf) {
+        rc = ext2_alloc_block(fs, &leaf);
+        if (rc) goto free_root;
     }
     rc = ext2_alloc_block(fs, &block);
-    if (!rc) {
-        inode->i_blocks += ext2_sectors_per_block(fs);
-        rc = ext2_set_pointer(fs, second, inner, block);
+    if (rc) {
+        if (new_leaf && ext2_free_block(fs, leaf)) rc = EIO_ERR;
+        goto free_root;
     }
+
+    rc = ext2_set_pointer(fs, leaf, index % ppb, block);
+    if (rc) return rc;
+    if (doubly && new_leaf) {
+        rc = ext2_set_pointer(fs, root, index / ppb, leaf);
+        if (rc) return rc;
+    }
+    inode->i_block[slot] = doubly ? root : leaf;
+    inode->i_blocks += (1U + new_root + new_leaf) * ext2_sectors_per_block(fs);
     if (out) *out = block;
+    return 0;
+
+free_root:
+    if (new_root && ext2_free_block(fs, root)) return EIO_ERR;
     return rc;
 }
 
@@ -577,8 +581,9 @@ static ssize_t ext2_write_locked(ext2_node_info_t *info, off_t offset, size_t si
     /* A short write must still publish its allocated blocks and exact size. */
     if (!done) return rc;
     if ((uint64_t)offset + done > info->inode.i_size) info->inode.i_size = (uint32_t)((uint64_t)offset + done);
-    rc = ext2_write_inode(info->fs, info->ino, &info->inode);
-    return rc ? rc : (ssize_t)done;
+    int inode_rc = ext2_write_inode(info->fs, info->ino, &info->inode);
+    if (inode_rc) return inode_rc;
+    return rc == EIO_ERR ? rc : (ssize_t)done;
 }
 
 static ssize_t ext2_write(vfs_node_t *node, off_t offset, size_t size, const void *buffer) {
