@@ -300,7 +300,8 @@ python3 scripts/test_installer_uefi.py build/cli/szpontos.iso --m3 build/cli-int
 Przed startem maszyn [skrypt kwalifikacji](../scripts/test_installer_uefi.py) sprawdza
 zależności, kopiowanie plików z obszarami niezapisanymi (sparse), odrębność ISO
 i ich katalogów oraz obecność `initramfs.tar` i `szpontos-kernel` obok każdego ISO.
-Następnie host oblicza SHA-256 wszystkich sześciu plików. Brak pliku lub błąd
+Następnie host oblicza SHA-256 tych sześciu plików oraz obu plików firmware
+wybranych przez `uefi_tools.py`: `OVMF_CODE` i szablonu `OVMF_VARS`. Brak pliku lub błąd
 odczytu kończy `preflight` wynikiem `BLOCKED` przed uruchomieniem gościa.
 
 Etapy wykonują się w kolejności z tabeli. M3 używa jednej instalacji bazowej
@@ -340,7 +341,7 @@ etapu. Wtórny błąd `workspace-cleanup` trafia osobno na stderr. Raport i komu
 końcowy zachowują nazwę etapu, przyczynę i artefakty pierwotnej awarii.
 
 Przed ogłoszeniem `PASS M3` etap `input-integrity` ponownie oblicza SHA-256
-obu ISO i czterech wzorców. Zmiana zawartości (także bez zmiany rozmiaru),
+obu ISO, czterech wzorców i obu plików firmware. Zmiana zawartości (także bez zmiany rozmiaru),
 usunięcie pliku lub błąd odczytu skutkuje `FAIL M3 input-integrity` ze ścieżką
 pliku. Raport zachowuje początkowe sumy.
 
@@ -370,17 +371,18 @@ Przed sprawdzeniem miejsca publikacji skrypt zakłada wyłączną blokadę `floc
 
 Jeśli choć jeden katalog jest zajęty, druga kwalifikacja natychmiast kończy się niezerowym kodem i komunikatem `BLOCKED M3 preflight: qualification directory busy` ze ścieżką katalogu. Nie uruchamia QEMU ani nie zapisuje `RUNNING` czy `BLOCKED`; raporty i artefakty pozostają bez zmian. Dotyczy to także aliasów katalogów i scenariuszy z różnymi nazwami raportów. Równoległe kwalifikacje wymagają rozłącznych katalogów obu zestawów nośników.
 
-Przed pierwszym zapisem `RUNNING` skrypt porównuje ścieżkę raportu z ISO, jądrem i initramfs każdego nośnika (w `--m3` także nośnika przerwania). Uwzględnia `..`, aliasy katalogów, dowiązania symboliczne, również do jeszcze nieistniejącego raportu, oraz tożsamość istniejących plików (urządzenie i numer i-węzła).
+Przed pierwszym zapisem raportu skrypt porównuje jego ścieżkę z ISO, jądrem i initramfs każdego nośnika (w `--m3` także nośnika przerwania) oraz z `OVMF_CODE` i źródłowym `OVMF_VARS`. Uwzględnia `..`, aliasy katalogów, dowiązania symboliczne, również do jeszcze nieistniejącego raportu, oraz tożsamość istniejących plików (urządzenie i numer i-węzła).
 
 Kolizja, błąd ustalania tożsamości lub obiekt inny niż zwykły plik pod nazwą raportu (w tym dowiązanie symboliczne) kończy próbę komunikatem `BLOCKED M3 preflight` bez zapisu raportu, tworzenia pliku tymczasowego lub katalogu roboczego i bez uruchamiania QEMU. Poprzedni raport może więc dotyczyć wcześniejszego wywołania.
 
-Po tej kontroli skrypt atomowo zastępuje poprzedni raport przed sprawdzeniem zależności. Zwykły brak narzędzia lub pliku wejściowego nadal skutkuje publikacją `BLOCKED`. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.
+Po wykryciu firmware i kontroli kolizji skrypt atomowo zastępuje poprzedni raport. Zwykły brak narzędzia lub pliku wejściowego nadal skutkuje publikacją `BLOCKED`. Skrypt zapisuje JSON w pliku tymczasowym obok głównego ISO i publikuje go przez `os.replace()` na początku i końcu każdego etapu. Raport pozostaje po usunięciu obrazów roboczych i nie trafia do `Logs`.
 
 Scenariusze z pełnego ISO używają profilu narzędzi `uefi` (`--m3`: `all`). Przed uruchomieniem gościa host sprawdza dostępność ISO, jądra i initramfs oraz oblicza ich SHA-256. Brak zależności lub pliku daje `BLOCKED M3 preflight` z przyczyną. Etap `desktop-uefi` lub `desktop-boot` uwzględnia w `Logs` także nowe lub zmienione logi, konfiguracje JSON i zrzuty `.ppm` z `build/desktop-uefi-*`.
 
-Etap `cli-from-desktop` obejmuje instalację CLI, kontrolę izolacji profilu, weryfikację instalacji i dwa rozruchy z dysku ze sprawdzeniem trwałości danych. Błąd którejkolwiek kontroli daje `FAIL` z artefaktami etapu. We wszystkich scenariuszach z pełnego ISO warunkiem `PASS` jest następnie przejście `input-integrity`, które ponownie sprawdza wszystkie trzy pliki. W `--gui` oba profile korzystają z sum obliczonych przed instalacją CLI i jednej kontroli po rozruchach desktopu. Zmiana sumy lub błąd odczytu daje `FAIL`, a raport zachowuje początkowe sumy.
+Etap `cli-from-desktop` obejmuje instalację CLI, kontrolę izolacji profilu, weryfikację instalacji i dwa rozruchy z dysku ze sprawdzeniem trwałości danych. Błąd którejkolwiek kontroli daje `FAIL` z artefaktami etapu. We wszystkich scenariuszach z pełnego ISO warunkiem `PASS` jest następnie przejście `input-integrity`, które ponownie sprawdza ISO, jądro, initramfs i oba pliki firmware. W `--gui` oba profile korzystają z sum obliczonych przed instalacją CLI i jednej kontroli po rozruchach desktopu. Zmiana sumy lub błąd odczytu daje `FAIL`, a raport zachowuje początkowe sumy.
 
 - `version`: `1`; `revision`: Git HEAD lub `null`, gdy niedostępny.
+- `firmware` zawiera wpisy `OVMF_CODE` i `OVMF_VARS` z rzeczywistą ścieżką `path` i początkową sumą `sha256` (64 cyfry szesnastkowe, przed obliczeniem `null`). Jeśli nie udało się ustalić pary, sekcja jest pusta. `OVMF_VARS` oznacza niezmienny szablon. QEMU zapisuje zmienne w prywatnych kopiach, których `input-integrity` nie porównuje.
 - `isos` opisuje obrazy ISO, a `references` zawiera wpisy `kernel` (`szpontos-kernel`) i `initramfs` (`initramfs.tar`) dla każdego profilu. Klucze obu sekcji to `cli` i `interruption` dla `--m3` lub `desktop` dla pełnego ISO (także przy `--cli-from-desktop`). Każdy plik ma pola `path` i `sha256` (początkowa suma lub `null` przed jej obliczeniem).
 - `started_at` to czas startu w sekundach Unix, `duration_s` to czas od startu do ostatniej aktualizacji mierzony zegarem monotonicznym. `status` przyjmuje `RUNNING`, `PASS`, `FAIL` lub `BLOCKED` (blokada w `preflight`). `current_stage` wskazuje etap aktywny lub zakończony błędem, `error` podaje przyczynę; brak wartości oznacza `null`.
 - `stages` zawiera rozpoczęte etapy w kolejności wykonania, każdy z polami `name`, `status`, `duration_s`, `artifacts` (lista ścieżek z `Logs`) i `error`. Po nagłym zatrzymaniu procesu ostatni wpis `RUNNING` z `duration_s: null` wskazuje niedokończony etap. Wyniki wcześniejszych etapów pozostają w raporcie.

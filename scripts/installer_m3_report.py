@@ -42,6 +42,7 @@ class M3Report:
         }
         self._data = {
             "version": 1, "revision": None, "started_at": time.time(), "stages": [],
+            "firmware": {},
             "isos": {profile: files["iso"] for profile, files in self._inputs.items()},
             "references": {profile: {k: v for k, v in files.items() if k != "iso"}
                            for profile, files in self._inputs.items()},
@@ -68,7 +69,6 @@ class M3Report:
 
     @contextmanager
     def preflight(self):
-        self._publish("RUNNING", "preflight")
         try:
             yield
         except SystemExit as exc:
@@ -77,6 +77,11 @@ class M3Report:
         except OSError as exc:
             self._publish_failure("BLOCKED", "preflight", str(exc))
             raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
+
+    def start_preflight(self, firmware):
+        files = {kind: {"path": str(path), "sha256": None} for kind, path in firmware.items()}
+        self._inputs["firmware"] = self._data["firmware"] = files
+        self._publish("RUNNING", "preflight")
 
     def set_revision(self, revision):
         self._data["revision"] = revision

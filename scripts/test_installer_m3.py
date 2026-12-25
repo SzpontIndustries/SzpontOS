@@ -15,6 +15,14 @@ import unittest
 from unittest.mock import DEFAULT, MagicMock, Mock, call, patch
 
 import test_installer_uefi as installer
+import uefi_tools
+
+
+def make_firmware(folder):
+    pair = folder / 'code.fd', folder / 'template.fd'
+    for path in pair:
+        path.write_bytes(path.name.encode())
+    return uefi_tools.firmware_pair(*pair)
 
 
 class GuestArtifacts(unittest.TestCase):
@@ -384,7 +392,7 @@ class M3DirectoryLocks(unittest.TestCase):
                 path.touch()
         self.enterContext(redirect_stdout(StringIO()))
         self.enterContext(patch.object(installer, 'run')).return_value.stdout = 'abc123'
-        self.preflight = self.enterContext(patch.object(installer, 'm3_preflight', return_value=()))
+        self.preflight = self.enterContext(patch.object(installer, 'm3_preflight', return_value=make_firmware(root)))
         self.stages = self.enterContext(patch.object(installer, 'm3_cli_stages'))
 
     def child(self, iso, *args):
@@ -392,10 +400,13 @@ class M3DirectoryLocks(unittest.TestCase):
         # tool checks and guest work. The caller holds its locks until exit.
         code = '''
 from unittest.mock import DEFAULT, patch
+from pathlib import Path
+import sys
 import test_installer_uefi as installer
 with patch.multiple(installer, m3_preflight=DEFAULT, m3_cli_stages=DEFAULT,
                     m3_gui_stages=DEFAULT, desktop_boot=DEFAULT):
-    installer.m3_preflight.return_value = ()
+    root = Path(sys.argv[1]).resolve().parent.parent
+    installer.m3_preflight.return_value = root / 'code.fd', root / 'template.fd'
     installer.main()
 '''
         return subprocess.run([sys.executable, '-c', code, iso, *args], cwd=Path(__file__).resolve().parent,
@@ -464,7 +475,7 @@ class M3ProfileSeparation(unittest.TestCase):
             medium.parent.mkdir()
             for path in installer.m3_inputs(medium).values():
                 path.touch()
-        self.tools = self.enterContext(patch.object(installer, 'check_tools'))
+        self.tools = self.enterContext(patch.object(installer, 'check_tools', return_value=make_firmware(root)))
 
     def assert_blocked(self, medium, reason):
         with patch.object(tempfile, 'TemporaryDirectory') as work, \
@@ -497,6 +508,7 @@ class M3ProfileSeparation(unittest.TestCase):
 
     def test_separate_profiles(self):
         self.assertEqual(installer.m3_preflight(self.iso, self.test_iso), self.tools.return_value)
+        installer.m3_check_media(self.iso, self.test_iso)
         self.tools.assert_called_once_with('all')
 
 
@@ -574,7 +586,8 @@ class M3Desktop(unittest.TestCase):
                       'initramfs': self.build / 'initramfs.tar'}
         for path in self.files.values():
             path.write_bytes(path.name.encode())
-        self.tools = self.enterContext(patch.object(installer, 'check_tools', return_value=('code', 'vars')))
+        self.firmware = make_firmware(self.build)
+        self.tools = self.enterContext(patch.object(installer, 'check_tools', return_value=self.firmware))
         self.boot = self.enterContext(patch.object(installer, 'desktop_boot'))
         self.enterContext(patch.object(installer, 'run')).return_value.stdout = 'abc123\n'
         self.output = self.enterContext(redirect_stdout(StringIO()))
@@ -604,7 +617,8 @@ class M3Desktop(unittest.TestCase):
                     steps.attach_mock(mocks[name], name)
                 mocks['inspect'].return_value = [None, {'partuuid': 'guid'}]
                 mocks['adjacent_disk'].side_effect = lambda folder: folder / 'neighbor.img'
-                mocks['fingerprint'].side_effect = lambda path: fingerprint(path) if path in self.files.values() else b'disk'
+                inputs = [*self.files.values(), *self.firmware]
+                mocks['fingerprint'].side_effect = lambda path: fingerprint(path) if path in inputs else b'disk'
                 artifacts = {}
 
                 def record(stage, filename):
@@ -643,8 +657,8 @@ class M3Desktop(unittest.TestCase):
                 self.assertEqual((report['status'], report['current_stage']), ('FAIL' if failure else 'PASS', failed))
                 self.assertEqual([(s['name'], s['status'], s['artifacts']) for s in report['stages']],
                                  [(s, 'FAIL' if s == failed else 'PASS', artifacts.get(s, [])) for s in executed])
-                inputs = [c.args[0] for c in mocks['fingerprint'].call_args_list if c.args[0] in self.files.values()]
-                self.assertEqual(inputs, list(self.files.values()) * (1 if failure else 2))
+                reads = [c.args[0] for c in mocks['fingerprint'].call_args_list if c.args[0] in inputs]
+                self.assertEqual(reads, inputs * (1 if failure else 2))
                 folders = [c.args[0].parent for c in mocks['blank'].call_args_list]
                 self.assertEqual(len(set(folders)), 1 if failure == 'cli' else 2)
                 self.assertFalse(any(folder.exists() for folder in folders))
@@ -666,10 +680,10 @@ class M3Desktop(unittest.TestCase):
                     if failure == profile:
                         break
                     if profile == 'cli':
-                        expected.append(call.boot_installed_cli(self.build, image, 'guid', 'code', 'vars',
+                        expected.append(call.boot_installed_cli(self.build, image, 'guid', *self.firmware,
                                                                 name='installer-gui-cli'))
                     else:
-                        expected.append(call.boot_installed_desktop(self.build, image, 'guid', 'code', 'vars',
+                        expected.append(call.boot_installed_desktop(self.build, image, 'guid', *self.firmware,
                                                                     spare=disks[1]))
                 self.assertEqual(steps.mock_calls, expected)
 
@@ -790,12 +804,12 @@ class M3Desktop(unittest.TestCase):
         self.tools.assert_called_with('uefi')
         self.boot.assert_not_called()
         folder = install.call_args.args[2]
-        install.assert_called_once_with(self.iso, folder / 'installed.img', folder, 'code', 'vars')
+        install.assert_called_once_with(self.iso, folder / 'installed.img', folder, *self.firmware)
         self.assertFalse(folder.exists())
         self.assertEqual(self.snapshot(), desktop)
         report = self.snapshot('m3-report-cli-from-desktop.json')
         self.assertEqual((report['status'], report['revision']), ('PASS', 'abc123'))
-        for key in ('isos', 'references'):
+        for key in ('isos', 'references', 'firmware'):
             self.assertEqual(report[key], desktop[key])
         self.assertEqual([(s['name'], s['status'], s['artifacts']) for s in report['stages']],
                          [('cli-from-desktop', 'PASS', [str(log)]), ('input-integrity', 'PASS', [])])
@@ -845,7 +859,7 @@ class M3Desktop(unittest.TestCase):
                 self.qualify(option)
                 self.tools.assert_called_with('uefi')
                 folder = self.boot.call_args.args[2]
-                self.boot.assert_called_with(self.iso, folder / 'installed.img', folder, 'code', 'vars', editor=editor)
+                self.boot.assert_called_with(self.iso, folder / 'installed.img', folder, *self.firmware, editor=editor)
                 report = self.snapshot()
                 self.assertEqual(report['status'], 'PASS')
                 self.assertEqual([s['name'] for s in report['stages']], [stage, 'input-integrity'])
@@ -1030,7 +1044,7 @@ class M3Desktop(unittest.TestCase):
                     self.assertEqual(stage['status'], 'FAIL')
                 else:
                     self.assertEqual(stage['status'], 'PASS')
-                    boot.assert_called_once_with(self.build, wizard.call_args.args[1], 'guid', 'code', 'vars', editor=True)
+                    boot.assert_called_once_with(self.build, wizard.call_args.args[1], 'guid', *self.firmware, editor=True)
 
     def test_desktop_input_changes(self):
         for kind, path in self.files.items():
@@ -1062,6 +1076,49 @@ class M3Desktop(unittest.TestCase):
         self.tools.side_effect = installer.DependencyError('missing OVMF')
         self.assert_blocked('missing OVMF')
 
+    def test_private_vars_are_not_inputs(self):
+        expected = {key: {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+                    for key, path in zip(('OVMF_CODE', 'OVMF_VARS'), self.firmware)}
+
+        def boot(iso, image, folder, code, template, **kwargs):
+            self.assertEqual(self.snapshot()['firmware'], expected)
+            variables = folder / 'vars.fd'
+            installer.shutil.copyfile(template, variables)
+            variables.write_bytes(b'updated by guest')
+
+        self.boot.side_effect = boot
+        self.qualify()
+        self.assertEqual(self.snapshot()['status'], 'PASS')
+        self.assertEqual(self.snapshot()['firmware'], expected)
+
+    def test_firmware_collision_before_publication(self):
+        report = self.build / 'm3-report.json'
+        for index, path in enumerate(self.firmware):
+            for alias in (False, True):
+                with self.subTest(path=path, alias=alias), patch.object(os, 'replace') as publish:
+                    report.hardlink_to(path)
+                    pair = list(self.firmware)
+                    if not alias:
+                        pair[index] = report
+                    self.tools.return_value = tuple(pair)
+                    with self.assertRaisesRegex(SystemExit, '^BLOCKED M3 preflight: .*conflicts with input'):
+                        self.qualify()
+                    publish.assert_not_called()
+                    self.assertTrue(report.samefile(path))
+                    report.unlink()
+        self.boot.assert_not_called()
+
+    def test_missing_tool_cannot_overwrite_firmware(self):
+        report = self.build / 'm3-report.json'
+        report.write_bytes(b'firmware')
+        self.tools.side_effect = uefi_tools.check_tools
+        with patch.dict(os.environ, OVMF_CODE=str(report), OVMF_VARS=str(self.firmware[1])), \
+                patch.object(uefi_tools.shutil, 'which', return_value=None), \
+                self.assertRaisesRegex(SystemExit, '^BLOCKED M3 preflight: .*conflicts with input'):
+            self.qualify()
+        self.assertEqual(report.read_bytes(), b'firmware')
+        self.boot.assert_not_called()
+
 
 class M3Reporting(unittest.TestCase):
     def setUp(self):
@@ -1085,7 +1142,9 @@ class M3Reporting(unittest.TestCase):
             rescue_variants=DEFAULT, duplicate_root_rescue=DEFAULT,
             incomplete_inventory_rescue=DEFAULT, power_loss=DEFAULT, boot_check=DEFAULT, incomplete_inventory_install=DEFAULT,
             failures=DEFAULT, interruption=DEFAULT))
-        self.steps['m3_preflight'].return_value = ('code', 'template')
+        self.firmware = make_firmware(root)
+        self.steps['m3_preflight'].return_value = self.firmware
+        self.enterContext(patch.object(installer, 'm3_check_media'))
 
     def snapshot(self):
         return json.loads(self.report.read_text())
@@ -1364,7 +1423,7 @@ class M3Reporting(unittest.TestCase):
         self.steps['preflight'].assert_called_once()
         image = self.steps['preflight'].call_args.args[1]
         self.steps['incomplete_inventory_rescue'].assert_called_once_with(
-            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
+            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
         failed = self.snapshot()['stages'][-1]
         self.assertEqual((failed['name'], failed['status'], failed['artifacts']),
                          ('incomplete-inventory-rescue', 'FAIL', [str(log)]))
@@ -1416,9 +1475,9 @@ class M3Reporting(unittest.TestCase):
         inventory = stages.index('incomplete-inventory-rescue')
         self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'power-loss'))
         self.steps['power_loss'].assert_called_once_with(
-            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
+            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
         self.steps['boot_check'].assert_called_once_with(
-            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
+            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
         self.assertEqual(stages[-6:], ['uefi', 'workspace-cleanup', 'incomplete-inventory-install',
                                        'failures', 'interruption', 'input-integrity'])
         self.steps['incomplete_inventory_install'].assert_called_once()
@@ -1458,7 +1517,7 @@ class M3Reporting(unittest.TestCase):
             self.assertEqual((failed['name'], failed['status'], failed['error']), (stage, status, report['error']))
 
     def test_same_size_input_change(self):
-        for path in self.inputs:
+        for path in [*self.inputs, *self.firmware]:
             with self.subTest(path=path):
                 original = path.read_bytes()
                 self.steps['interruption'].side_effect = lambda *args: path.write_bytes(original[::-1])
@@ -1472,6 +1531,25 @@ class M3Reporting(unittest.TestCase):
         self.steps['interruption'].side_effect = lambda *args: path.unlink()
         self.assert_input_failure(path)
         self.assertEqual(self.snapshot()['references']['interruption']['initramfs']['sha256'], digest)
+
+    def test_removed_firmware_keeps_initial_digest(self):
+        for key, path in zip(('OVMF_CODE', 'OVMF_VARS'), self.firmware):
+            with self.subTest(key=key):
+                original = path.read_bytes()
+                self.steps['interruption'].side_effect = lambda *args: path.unlink()
+                self.assert_input_failure(path)
+                self.assertEqual(self.snapshot()['firmware'][key], {
+                    'path': str(path), 'sha256': hashlib.sha256(original).hexdigest()})
+                path.write_bytes(original)
+
+    def test_unavailable_firmware_blocks_scenarios(self):
+        for key, path in zip(('OVMF_CODE', 'OVMF_VARS'), self.firmware):
+            with self.subTest(key=key):
+                original = path.read_bytes()
+                path.unlink()
+                self.assert_input_failure(path, blocked=True)
+                self.assertIsNone(self.snapshot()['firmware'][key]['sha256'])
+                path.write_bytes(original)
 
     def test_missing_reference_blocks_preflight(self):
         path = self.iso.parent / 'szpontos-kernel'
@@ -1563,8 +1641,8 @@ class M3Reporting(unittest.TestCase):
             snapshots.append(self.snapshot())
             raise SystemExit('BLOCKED M3 preflight: missing OVMF')
 
-        self.steps['m3_preflight'].side_effect = blocked
-        with self.assertRaisesRegex(SystemExit, 'missing OVMF'):
+        with patch.object(installer, 'm3_check_media', side_effect=blocked), \
+                self.assertRaisesRegex(SystemExit, 'missing OVMF'):
             installer.qualify_m3(self.iso, self.test_iso)
         self.assertEqual(snapshots[0]['stages'], [])
         report = self.snapshot()
@@ -1609,8 +1687,7 @@ class M3Reporting(unittest.TestCase):
     def test_failed_write_preserves_preflight_failure(self):
         for cause in (SystemExit('BLOCKED M3 preflight: missing OVMF'), OSError('missing OVMF')):
             with self.subTest(cause=cause), self.fail_report_write('BLOCKED'), redirect_stderr(StringIO()) as stderr:
-                self.steps['m3_preflight'].side_effect = cause
-                with self.assertRaises(SystemExit) as error:
+                with patch.object(installer, 'm3_check_media', side_effect=cause), self.assertRaises(SystemExit) as error:
                     installer.qualify_m3(self.iso, self.test_iso)
                 self.assertEqual(str(error.exception), 'BLOCKED M3 preflight: missing OVMF')
                 self.assertIs(error.exception if isinstance(cause, SystemExit) else error.exception.__cause__, cause)

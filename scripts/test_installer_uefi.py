@@ -1556,9 +1556,12 @@ def check_m3_report(report, paths):
 
 
 def m3_preflight(iso, test_iso):
+    return check_tools("uefi" if test_iso is None else "all")
+
+
+def m3_check_media(iso, test_iso):
     build = iso.parent
     try:
-        firmware = check_tools("uefi" if test_iso is None else "all")
         if not hasattr(hashlib, "file_digest"):
             raise DependencyError("Python 3.11+ required for disk fingerprints")
         for medium in (iso, test_iso):
@@ -1568,7 +1571,7 @@ def m3_preflight(iso, test_iso):
                 if not path.is_file():
                     raise DependencyError(f"missing build artifact: {path}")
         if test_iso is None:
-            return firmware  # Desktop boots reuse one disk without sparse copies.
+            return  # Desktop boots reuse one disk without sparse copies.
         for kind, cli, interruption in (("build directory", build, test_iso.parent),
                                         ("ISO", iso, test_iso)):
             try:
@@ -1587,7 +1590,6 @@ def m3_preflight(iso, test_iso):
             sparse_range(source, copy, skip=1, seek=3, count=1)
             if copy.read_bytes() != b"accb":
                 raise DependencyError("sparse copy requires GNU cp and dd with byte offsets")
-        return firmware
     except (DependencyError, OSError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
 
@@ -1614,7 +1616,11 @@ def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False, gui=False
             raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
 
         report = M3Report(report_path, paths, run_start)
-        run_m3(iso, test_iso, paths, report, editor=editor, cli_profile=cli_profile, gui=gui)
+        try:
+            run_m3(iso, test_iso, paths, report, editor=editor, cli_profile=cli_profile, gui=gui)
+        except DependencyError as exc:
+            # Unsafe report destination: even a BLOCKED snapshot could destroy an input.
+            raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
 
 
 def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
@@ -1622,12 +1628,20 @@ def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
     baseline = []
     with report.preflight():
         try:
+            firmware = m3_preflight(iso, test_iso)
+        except DependencyError as exc:
+            check_m3_report(report.path, exc.firmware_paths)
+            raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
+        check_m3_report(report.path, firmware)
+        paths["firmware"] = dict(zip(("OVMF_CODE", "OVMF_VARS"), firmware, strict=True))
+        report.start_preflight(paths["firmware"])
+        try:
             revision = run("git", "rev-parse", "HEAD", cwd=Path(__file__).resolve().parent,
                            capture_output=True, text=True).stdout.strip()
             report.set_revision(revision)
         except (OSError, subprocess.SubprocessError):
             pass  # A source archive may lack Git metadata.
-        firmware = m3_preflight(iso, test_iso)
+        m3_check_media(iso, test_iso)
         for profile, files in paths.items():
             for kind, path in files.items():
                 digest = m3_digest(path)

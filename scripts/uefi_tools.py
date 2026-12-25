@@ -32,7 +32,9 @@ STANDARD_PATH = os.pathsep.join(str(Path(directory).with_name(name))
 
 
 class DependencyError(RuntimeError):
-    pass
+    def __init__(self, message, *, firmware_paths=()):
+        super().__init__(message)
+        self.firmware_paths = firmware_paths
 
 
 def firmware_pair(code, variables):
@@ -111,7 +113,10 @@ def check_tools(profile):
         except (RuntimeError, OSError, ValueError) as exc:
             errors.append(f"OVMF: {exc}")
     if errors:
-        raise DependencyError(f"{profile} dependencies:\n" + "\n".join(errors))
+        # A missing host tool must not hide a firmware input from report path checks.
+        candidates = pair or tuple(Path(os.environ[key]) for key in ("OVMF_CODE", "OVMF_VARS")
+                                   if os.getenv(key))
+        raise DependencyError(f"{profile} dependencies:\n" + "\n".join(errors), firmware_paths=candidates)
     return pair
 
 

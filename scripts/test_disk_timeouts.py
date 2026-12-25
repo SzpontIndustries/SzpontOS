@@ -18,6 +18,12 @@ def expire(args, *, timeout, **kwargs):
 
 
 class DiskTimeouts(unittest.TestCase):
+    def mock_firmware(self, folder):
+        pair = Path(folder) / "code.fd", Path(folder) / "template.fd"
+        for path in pair:
+            path.touch()
+        return patch.object(installer, "check_tools", return_value=pair)
+
     def test_child_killed_and_reaped(self):
         children = []
         popen = subprocess.Popen
@@ -49,7 +55,7 @@ class DiskTimeouts(unittest.TestCase):
                 medium.parent.mkdir()
                 for name in (medium.name, "initramfs.tar", "szpontos-kernel"):
                     (medium.parent / name).touch()
-            with (patch.object(installer, "check_tools"), patch.object(installer.hashlib, "file_digest", create=True),
+            with (self.mock_firmware(tmp), patch.object(installer.hashlib, "file_digest", create=True),
                   patch.object(subprocess, "run", side_effect=expire),
                   self.assertRaisesRegex(SystemExit, r"^BLOCKED M3 preflight: .*5s: cp --sparse=always")):
                 installer.qualify_m3(iso, test_iso)
@@ -64,7 +70,7 @@ class DiskTimeouts(unittest.TestCase):
             (iso.parent / "other.iso").touch()
             (iso.parent / "szpontos-kernel").touch()
             (iso.parent / "initramfs.tar").touch()
-            with (patch.object(installer, "m3_preflight"), patch.object(installer, "preflight"),
+            with (self.mock_firmware(tmp), patch.object(installer, "m3_check_media"), patch.object(installer, "preflight"),
                   patch.object(installer, "inspect", side_effect=lambda *args: disk_test.inode(iso, "/etc")),
                   patch.object(subprocess, "run", side_effect=expire),
                   self.assertRaisesRegex(SystemExit, r"^FAIL M3 inspect: .*15s: debugfs .*stat .*?/etc") as error):
