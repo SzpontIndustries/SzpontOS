@@ -1,5 +1,6 @@
 """Shared serial QEMU guests, offline disk inspection and cold-boot checks."""
 import json
+from functools import partial
 import os
 from pathlib import Path
 import re
@@ -20,7 +21,7 @@ import uuid
 import zlib
 
 import uefi_tools
-from image_integrity import MIB, fingerprint
+from image_integrity import MIB, checked_image_session, fingerprint, image_baseline, outside_root_ranges
 
 METADATA_TIMEOUT = 15
 DEBUGFS_STDERR_LIMIT = 4096
@@ -532,12 +533,32 @@ def boot_check(build, image, folder, parts, code, template):
         with image.open("rb") as disk:
             disk.seek(gap)
             require(disk.read(512) == bytes(512), "fault-release sector contains data")
+        # retry_fsync writes zeroes back to this sector; hash it like any other gap.
+        size = image.stat().st_size
+        regions = outside_root_ranges(parts[1], size, f"UEFI CLI first: {image.name} (/dev/sda)",
+                                      build / "uefi-1cpu-installer-first.log")
+        baseline = image_baseline([(image, "/dev/sda", size, regions)])
+
     for phase, cpus in (("first", 1), ("second", 4)):
         disk = "sda" if phase == "first" else "sdb"
-        with tempfile.TemporaryDirectory(prefix="szuefi-") as tmp, UefiGuest(
-                build, image, variables, code, cpus, phase if separate_home else "installer-" + phase,
-                qmp=Path(tmp) / "qmp" if not separate_home and phase == "first" else None,
-                spare=spare if phase == "second" else None) as guest:
+        name = phase if separate_home else "installer-" + phase
+        neighbor = spare if phase == "second" else None
+
+        def session(tmp):
+            start = partial(UefiGuest, build, image, variables, code, cpus, name, spare=neighbor,
+                            qmp=Path(tmp) / "qmp" if not separate_home and phase == "first" else None)
+            if separate_home:
+                return start()
+            disks = [(image, f"/dev/{disk}", size, regions)]
+            if neighbor is not None:
+                spare_size = neighbor.stat().st_size
+                adjacent = (neighbor, "/dev/sda", spare_size, [("whole disk", 0, spare_size)])
+                baseline.update(image_baseline([adjacent]))
+                disks.append(adjacent)
+            log = build / f"uefi-{cpus}cpu-{name}.log"
+            return checked_image_session(start, disks, baseline, f"UEFI CLI {phase}", log)
+
+        with tempfile.TemporaryDirectory(prefix="szuefi-") as tmp, session(tmp) as guest:
             require(f"[BOOT] Starting /bin/init from /dev/{disk}2 as PID 1" in guest.boot, "disk init did not start")
             mounts = guest.command("mount")
             require(f"/dev/{disk}2 on / type ext2 (rw)" in mounts, mounts)

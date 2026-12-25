@@ -795,6 +795,10 @@ Dla `s_state=0` oba scenariusze wymagają po rescue identycznego SHA-256 całej 
 sprawdza go na hoście i dwukrotnie uruchamia przez OVMF bez ISO. Logi konsoli
 i parametry QEMU trafiają do `build/cli/*installer*.{log,json}`.
 
+Przed pierwszym startem instalacji dwupartycyjnej host zapisuje rozmiar obrazu i skróty SHA-256 zakresów przed i za root (obie kopie GPT, ESP i wolne miejsce). Po zamknięciu każdej sesji QEMU porównuje je z tą samą migawką. Sektor tuż przed ESP musi początkowo zawierać same zera. `retry_fsync` zapisuje tam ponownie 512 zer przez QMP, a sektor nadal podlega porównaniu. Przy drugim starcie host dodatkowo sprawdza rozmiar i skrót całego `spare.img` (`/dev/sda`), a system przechodzi na `/dev/sdb`.
+
+Błąd po pierwszej sesji blokuje drugi start. Diagnostyka wskazuje fazę, urządzenie, zakres bajtów `[początek, koniec)` i log QEMU. Jeśli sama sesja zawiodła, host dołącza wynik nieudanej kontroli do pierwotnego wyjątku.
+
 - Pierwszy start (1 CPU, `sda`): test zapisuje pliki w `/etc` i `/usr`, a `homecheck create` tworzy plik użytkownika z UID i GID 1000.
 - Następnie `ext2writecheck replace` działa w jednej sesji CLI bez zapisów desktopu. Seria 0 mierzy stan przed utworzeniem katalogu i dokumentu, a seria 1 rozgrzewa oba wpisy katalogowe. Każda z serii 1–4 wykonuje sześć zastąpień przez `rename` (naprzemiennie 65537 i 8193 bajty), z `fsync` pliku i katalogu. Po `sync` liczniki `statfs` wolnych bloków i inode w seriach 2–4 muszą być takie jak po rozgrzewce. Błąd wskazuje serię, wartości początkowe i końcowe oraz różnice.
 - Host przez QMP włącza błąd `flush` w `blkdebug`. `ext2writecheck flush-retry` zapisuje `retry.txt` w tym samym katalogu i wymaga dwóch kolejnych `fsync` z `EIO`. Po każdym sprawdza odczyt, inode, metadane i brak plików tymczasowych. Po drugim potwierdzeniu host wyłącza awarię i wznawia gościa przez konsolę. Trzeci `fsync` musi się udać na tym samym otwartym deskryptorze, bez ponownego zapisu. Po restarcie `ext2writecheck flush-check` ponawia kontrolę pliku i katalogu.

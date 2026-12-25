@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Host-only checks for Ext2 publication and UEFI regression disk copies."""
 import hashlib
+from contextlib import contextmanager
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import disk_test
 import make_ext2_disk as generator
 from disk_test import MIB, assemble_image, fingerprint, sparse_copy, sparse_range
 from image_integrity import image_baseline, image_diagnostics, range_fingerprint
@@ -105,6 +107,134 @@ class DiskImageTests(unittest.TestCase):
         root.write_bytes(replacement)
         assemble_image(self.image, self.copy, {"start": 3, "end": 4098}, root)
         self.assertEqual(self.copy.read_bytes(), prefix + replacement + suffix)
+
+
+class BootIntegrityTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.image = self.folder / "disk.img"
+        self.image.write_bytes(bytes(64 * 512))
+        self.parts = [{"start": 36}, {"number": 2, "start": 40, "end": 59, "partuuid": "guid"}]
+        self.boots = []
+        self.teardown = Mock()
+
+    @contextmanager
+    def guest(self, build, image, variables, code, cpus, name, *, spare, qmp):
+        self.boots.append(name)
+        device = "/dev/sdb" if spare else "/dev/sda"
+        guest = Mock(log=build / f"uefi-{cpus}cpu-{name}.log",
+                     boot=f"[BOOT] Starting /bin/init from {device}2 as PID 1")
+        guest.command.return_value = (f"{device}2 on / type ext2 (rw)\nroot=PARTUUID=guid\n"
+                                     "disk or child partition is mounted\nSzpontOS\npersistent-etc\n"
+                                     "persistent-usr\nHOMECHECK_PASS uid=1000 gid=1000\nFSYNC_RECOVERED inode=42")
+        try:
+            yield guest
+        finally:
+            self.teardown(image, spare)
+
+    def boot(self):
+        template = self.folder / "template"
+        template.touch()
+        binary = self.folder / "rootfs/bin/uname"
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"uname")
+
+        def debugfs(tool, flag, command, extracted, **kwargs):
+            if command.startswith("dump "):
+                Path(command.split('"')[1]).write_bytes(b"uname")
+                return
+            updated = "second" in extracted.name
+            return Mock(stdout={"document.txt": b"X" * 8193, "retry.txt": b"fsync-recovered\n",
+                                "etc": b"persistent-etc\n", "usr": b"persistent-usr\n",
+                                "home": b"persistent-home-updated\n" if updated else b"persistent-home\n"}
+                        [Path(command).name if "rename-check" in command else command.split('/')[1]])
+
+        def stat(image, path):
+            mode = {"etc": 0o640, "usr": 0o755}.get(path.split('/')[1], 0o600)
+            owner = 1000 if path == "/home/szpont/persist.txt" else 0
+            return 42, "regular", mode, owner, owner
+
+        def retry(guest, offset):
+            self.assertEqual(offset, 35 * 512)
+            with self.image.open("r+b") as disk:
+                disk.seek(offset)
+                disk.write(bytes(512))
+            return 42
+
+        # Scale down the sparse neighbor; keep real sector offsets and hashing.
+        with patch.multiple(disk_test, MIB=1, UefiGuest=self.guest, check_installer=Mock(),
+                            retry_fsync=retry, extract=Mock(), check_ext2=Mock(),
+                            check_replacement_counts=Mock(), inode=stat, run=debugfs):
+            disk_test.boot_check(self.folder, self.image, self.folder, self.parts, None, template)
+
+    def test_root_writes_and_zero_release_keep_original_snapshot(self):
+        def change_root(image, spare):
+            with image.open("r+b") as disk:
+                disk.seek(60 * 512 - 1 if spare else 40 * 512)
+                disk.write(b"!")
+
+        self.teardown.side_effect = change_root
+        with patch.object(disk_test, "image_baseline", wraps=image_baseline) as baseline:
+            self.boot()
+        self.assertEqual(self.boots, ["installer-first", "installer-second"])
+        self.assertEqual([disk.name for call in baseline.call_args_list for disk, *_ in call.args[0]],
+                         ["disk.img", "spare.img"])
+
+    def test_first_teardown_corruption_blocks_reboot(self):
+        for offset in (512, 35 * 512, 36 * 512, 63 * 512):
+            with self.subTest(offset=offset):
+                self.boots.clear()
+                self.image.write_bytes(bytes(64 * 512))
+                (self.folder / "spare.img").unlink(missing_ok=True)
+
+                def corrupt(image, spare):
+                    with image.open("r+b") as disk:
+                        disk.seek(offset)
+                        disk.write(b"!")
+
+                self.teardown.side_effect = corrupt
+                region = "after root [30720, 32768)" if offset >= 30720 else "before root [0, 20480)"
+                with self.assertRaises(RuntimeError) as error:
+                    self.boot()
+                self.assertIn(f"UEFI CLI first: modified disk.img (/dev/sda) {region}", str(error.exception))
+                self.assertIn("uefi-1cpu-installer-first.log", str(error.exception))
+                self.assertEqual(self.boots, ["installer-first"])
+
+    def test_second_teardown_reports_both_devices_and_size(self):
+        def corrupt(image, spare):
+            if spare:
+                with spare.open("r+b") as disk:
+                    disk.seek(-1, 2)
+                    disk.write(b"!")
+                with image.open("r+b") as disk:
+                    disk.seek(60 * 512)
+                    disk.write(b"!")
+                    disk.truncate(32769)
+
+        self.teardown.side_effect = corrupt
+        with self.assertRaises(RuntimeError) as error:
+            self.boot()
+        for text in ("UEFI CLI second", "disk.img (/dev/sdb) image size 32768 -> 32769 [32768, 32769)",
+                     "disk.img (/dev/sdb) after root [30720, 32768)", "spare.img (/dev/sda) whole disk [0, 8706)",
+                     "uefi-4cpu-installer-second.log"):
+            self.assertIn(text, str(error.exception))
+
+    def test_close_failure_keeps_read_diagnostics(self):
+        failure = TimeoutError("QEMU shutdown")
+
+        def fail(image, spare):
+            image.write_bytes(bytes(31000))
+            raise failure
+
+        self.teardown.side_effect = fail
+        with self.assertRaises(TimeoutError) as error:
+            self.boot()
+        self.assertIs(error.exception, failure)
+        self.assertIn("disk.img (/dev/sda) after root [30720, 32768) read failed: unexpected EOF",
+                      failure.__notes__[0])
+        self.assertIn("uefi-1cpu-installer-first.log", failure.__notes__[0])
 
 
 if __name__ == "__main__":

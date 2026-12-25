@@ -2097,18 +2097,8 @@ def checked_rescue_guest(build, candidate, variables, code, name, spare, label, 
         yield guest
 
 
-@contextmanager
 def checked_image_session(start_session, disks, before, label, log):
-    try:
-        with start_session() as guest:
-            log = guest.log
-            yield guest
-    except BaseException as failure:
-        if diagnostic := image_diagnostics(disks, before, label, log):
-            failure.add_note(diagnostic)
-        raise
-    if diagnostic := image_diagnostics(disks, before, label, log):
-        raise RuntimeError(diagnostic)
+    return image_integrity.checked_image_session(start_session, disks, before, label, log, image_diagnostics)
 
 
 def duplicate_root_rescue(build, image, folder, parts, code, template):

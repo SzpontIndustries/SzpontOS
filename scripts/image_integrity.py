@@ -1,5 +1,6 @@
 """Host-side SHA-256 checks for logical disk images and half-open byte ranges."""
 import hashlib
+from contextlib import contextmanager
 
 MIB = 1024 * 1024
 
@@ -63,3 +64,18 @@ def image_diagnostics(disks, before, label, log, read_range=range_fingerprint):
     if changed:
         errors.insert(0, f"modified {', '.join(changed)}")
     return f"{label}: {'; '.join(errors)}: {log}" if errors else None
+
+
+@contextmanager
+def checked_image_session(start_session, disks, before, label, log, diagnostics=image_diagnostics):
+    """Check after guest teardown, preserving any startup, guest or teardown failure."""
+    try:
+        with start_session() as guest:
+            log = guest.log
+            yield guest
+    except BaseException as failure:
+        if diagnostic := diagnostics(disks, before, label, log):
+            failure.add_note(diagnostic)
+        raise
+    if diagnostic := diagnostics(disks, before, label, log):
+        raise RuntimeError(diagnostic)
