@@ -14,14 +14,15 @@
 using namespace SzpontEdit;
 
 static int directories, files, renames;
-static bool fail_directory, fail_file, fail_fchmod;
+static bool fail_directory, fail_file;
+static int fchmod_error;
 static std::function<void()> after_file_sync;
 
 extern "C" int __real_fchmod(int fd, mode_t mode);
 extern "C" int __wrap_fchmod(int fd, mode_t mode) {
-    if (fail_fchmod) {
-        fail_fchmod = false;
-        errno = EPERM;
+    if (fchmod_error) {
+        assert((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR);
+        errno = std::exchange(fchmod_error, 0);
         return -1;
     }
     return __real_fchmod(fd, mode);
@@ -399,7 +400,7 @@ static void ownership_conflicts(Change change) {
     assert(unlink("rescued") == 0);
 }
 
-static void recover_fchmod(bool save_as, mode_t mode) {
+static void recover_fchmod(bool save_as, mode_t mode, int failure) {
     put("mode-source", "original\n");
     assert(chmod("mode-source", save_as ? mode ^ 0040 : mode) == 0);
     Destination opened("mode-source");
@@ -419,19 +420,22 @@ static void recover_fchmod(bool save_as, mode_t mode) {
         assert(disk.expected.st_mode == before.expected.st_mode);
     };
 
-    const int prior = renames;
-    fail_fchmod = true;
+    const int prior = renames, dirs_before = directories, files_before = files;
+    fchmod_error = failure;
     assert(doc.save(target, edits, error) == StoreResult::Rejected);
-    assert(!fail_fchmod && renames == prior && error.find("original was kept") != std::string::npos);
+    assert(fchmod_error == 0 && error.find("original was kept") != std::string::npos);
+    assert(files == files_before && directories == dirs_before && renames == prior);
     check(doc, opened.path, opened.before, false);
     assert(doc.dirty(edits) && same_file(doc.identity, opened.expected));
-    intact(target);
+    intact(opened);
+    if (save_as) intact(target);
     for (const auto &entry : std::filesystem::directory_iterator("."))
         assert(entry.path().filename().string().find(".szpontedit-") != 0);
 
     error.clear();
     assert(doc.save(target, edits, error) == StoreResult::Saved && error.empty());
     check(doc, target.path, edits, false);
+    assert(files == files_before + 1 && directories == dirs_before + 1);
     assert(renames == prior + 1 && !same_file(doc.identity, target.expected));
     assert((doc.identity.st_mode & 07777) == mode);
     if (save_as) intact(opened);
@@ -535,8 +539,10 @@ int main() {
     ownership_conflicts(Change::Uid);
     ownership_conflicts(Change::Gid);
     for (mode_t mode : {0600, 0640}) {
-        recover_fchmod(false, mode);
-        recover_fchmod(true, mode);
+        for (int failure : {EPERM, EIO}) {
+            recover_fchmod(false, mode, failure);
+            recover_fchmod(true, mode, failure);
+        }
     }
     sync_conflicts();
     recover_denied();

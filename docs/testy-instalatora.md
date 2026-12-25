@@ -46,9 +46,10 @@ deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
   Obie próby zachowują inode bez dodatkowego `rename` ani plików `.szpontedit-*`.
   Dopiero sukces usuwa ostrzeżenie. Po dalszej edycji można zapisać nową wersję.
 
-Przy zwykłym zapisie i zastępowaniu istniejącego celu przez „Save as” test
-wymusza jednorazowy błąd `EPERM` z `fchmod` pliku tymczasowego. Sprawdza, że
-edytor nie wywołał `rename`, usunął plik tymczasowy i zachował niezapisane zmiany
+Przy zapisie przez Ctrl+S i zastępowaniu istniejącego celu przez „Save as” test
+w osobnych próbach wymusza jednorazowy błąd `EPERM` lub `EIO` z `fchmod` pliku
+tymczasowego. Sprawdza, że edytor odrzucił zapis przed `fsync` i `rename`,
+usunął plik tymczasowy i zachował niezapisane zmiany
 oraz dotychczasowe pliki. Ponowienie musi zapisać nową treść z trybem celu
 (`0600` lub `0640`), nawet gdy źródło „Save as” ma inne uprawnienia.
 
