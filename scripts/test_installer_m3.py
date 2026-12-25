@@ -19,7 +19,15 @@ from unittest.mock import ANY, DEFAULT, MagicMock, Mock, call, patch
 
 import disk_test
 import test_installer_uefi as installer
+import test_partitions
 import uefi_tools
+
+
+def existing_nodes_hint(disk):
+    return ('Back up your data first. Choose another empty disk for installation.\n'
+            f'Next step: szpontinstall --inspect --disk {disk}\n'
+            'Only if inspection recommends it, run --verify-all from the original installation ISO.\n'
+            'Use the installed profile. Desktop requires the full ISO.')
 
 
 def make_firmware(folder):
@@ -1545,7 +1553,8 @@ Installation complete. UEFI boot files and Ext2 system verified [elapsed 0.4 s].
                 self.assertEqual(status, 0)
                 with self.image.open('r+b') as disk:
                     disk.write(b'installed')
-                attempts[probe] = ('existing', f'Preflight refused for /dev/sdb: {installer.EXISTING_NODES}')
+                attempts[probe] = ('existing', f'Preflight refused for /dev/sdb: {installer.EXISTING_NODES}\n'
+                                   + existing_nodes_hint('/dev/sdb'))
                 return self.progress
             return ''
 
@@ -1739,25 +1748,61 @@ class InventoryInstall(unittest.TestCase):
                     self.assertEqual(str(failure.exception), f'{label}: {device} {reason} changed')
 
 
+class ExistingPartitions(unittest.TestCase):
+    def test_hosted_cli_and_wizard(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        binary = test_partitions.compile_installer_host(folder)
+        work = binary.parent
+        first = test_partitions.fresh_install_disk(work)
+        second = first.with_name('sdb')
+        first.rename(second)
+        test_partitions.fresh_install_disk(work)
+        (second / 'partition_table').write_text('mbr\n')
+        child = second.with_name('sdb1')
+        child.mkdir()
+        (child / 'parent').write_text('sdb\n')
+        disk = '/dev/sdb'
+        for profile, mode in product(('cli', 'desktop'), ('--preflight', '--deploy', '--install', '--interactive')):
+            with self.subTest(profile=profile, mode=mode):
+                args = [binary, mode, '--profile', profile]
+                if mode != '--interactive':
+                    args.extend(('--disk', disk))
+                if mode in ('--deploy', '--install'):
+                    args.extend(('--confirm-erase', disk))
+                result = subprocess.run(args, cwd=work, input='2\n', text=True, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 1, result)
+                output = result.stdout + result.stderr
+                self.assertEqual(output.count(installer.EXISTING_NODES), 1, output)
+                unchanged = {'--preflight': 'no disk changes made',
+                             '--interactive': 'Disk writes did not start; disk was not modified.'}
+                self.assertIn(unchanged.get(mode, installer.ABORTED), output)
+                self.assertNotIn('Type the full path', output)
+                self.assertNotIn('Recovery (profile:', output)
+                installer.check_existing_nodes_hint(output, disk)
+
+
 class InterruptedReinstall(unittest.TestCase):
     refusals = (installer.PREFLIGHT, installer.INSTALL, installer.DEPLOY)
     diagnostics = (installer.INSPECT, installer.VERIFY)
 
     def setUp(self):
         self.image = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'interrupted.img'
+        self.neighbor = self.image.with_name('neighbor.img')
         self.enterContext(redirect_stdout(StringIO()))
         self.guest = self.enterContext(patch.object(installer, 'Guest')).return_value.__enter__.return_value
 
-    def inspect(self, damage=None, changed=b'Xisk'):
+    def inspect(self, damage=None, changed=b'Xisk', *, hint=existing_nodes_hint('/dev/sda'), adjacent=False):
         self.image.write_bytes(b'disk')
+        self.neighbor.write_bytes(b'disk')
+        victim = self.neighbor if adjacent else self.image
         self.commands = []
 
         def command(cmd, **kwargs):
             if cmd not in ('mount', 'ls /'):
                 if damage in self.refusals and damage in self.commands:
-                    self.image.write_bytes(b'disk')  # A later installer call could hide the write.
+                    victim.write_bytes(b'disk')  # A later installer call could hide the write.
                 elif cmd == damage:
-                    self.image.write_bytes(changed)
+                    victim.write_bytes(changed)
             self.commands.append(cmd)
             if cmd in ('mount', 'ls /'):
                 return ''
@@ -1772,20 +1817,29 @@ class InterruptedReinstall(unittest.TestCase):
             self.assertEqual(kwargs, dict(status=1, timeout=40))
             if cmd == installer.PREFLIGHT:
                 return (f'szpontinstall: Preflight refused for /dev/sda: {installer.EXISTING_NODES}; '
-                        'no disk changes made')
-            return f'szpontinstall: /dev/sda: {installer.EXISTING_NODES}\nszpontinstall: {installer.ABORTED}'
+                        f'no disk changes made\n{hint}')
+            return f'szpontinstall: /dev/sda: {installer.EXISTING_NODES}\nszpontinstall: {installer.ABORTED}\n{hint}'
 
         self.guest.command.side_effect = command
-        installer.inspect_from_iso(None, self.image, state='interrupted')
+        installer.inspect_from_iso(None, self.image, state='interrupted', neighbor=self.neighbor)
+
+    def test_invalid_inspection_hint_stops_reinstall_checks(self):
+        valid = existing_nodes_hint('/dev/sda')
+        for hint in ('', existing_nodes_hint('/dev/sdb'), valid + '\n' + valid,
+                     valid.replace('Only if inspection recommends it, ', '')):
+            with self.subTest(hint=hint), self.assertRaises(RuntimeError):
+                self.inspect(hint=hint)
+            self.assertEqual(self.commands[-1], installer.PREFLIGHT)
 
     def test_each_refusal_stops_before_cleanup_or_restoration(self):
-        for cmd, (changed, reason) in product(self.refusals, ((b'Xisk', 'SHA-256'), (b'dis', 'size'))):
-            with self.subTest(command=cmd, reason=reason):
+        changes = ((b'Xisk', 'SHA-256'), (b'dis', 'size'))
+        for cmd, (changed, reason), device in product(self.refusals, changes, ('/dev/sda', '/dev/sdb')):
+            with self.subTest(command=cmd, reason=reason, device=device):
                 with self.assertRaises(RuntimeError) as failure:
-                    self.inspect(cmd, changed)
-                self.assertEqual(str(failure.exception), f'{cmd}: /dev/sda {reason} changed')
+                    self.inspect(cmd, changed, adjacent=device == '/dev/sdb')
+                self.assertEqual(str(failure.exception), f'{cmd}: {device} {reason} changed')
                 self.assertEqual(self.commands[-1], cmd)
-                self.assertEqual(self.image.read_bytes(), changed)
+                self.assertEqual((self.image if device == '/dev/sda' else self.neighbor).read_bytes(), changed)
 
     def test_diagnostic_write_stops_before_preflight(self):
         for cmd in self.diagnostics:

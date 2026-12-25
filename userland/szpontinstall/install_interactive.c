@@ -25,6 +25,14 @@ static void show_progress(void *context, const install_result_t *r, uint64_t byt
     fflush(stdout);
 }
 
+void install_existing_nodes_hint(const char *path, const install_result_t *result) {
+    if (result->error != INSTALL_EXISTING_NODES || result->state != DISK_UNCHANGED) return;
+    fputs("Back up your data first. Choose another empty disk for installation.\n", stderr);
+    fprintf(stderr, "Next step: szpontinstall --inspect --disk %s\n", path);
+    fputs("Only if inspection recommends it, run --verify-all from the original installation ISO.\n"
+          "Use the installed profile. Desktop requires the full ISO.\n", stderr);
+}
+
 static void show_failure(const char *path, install_profile_t profile, const install_result_t *r,
                          const char *reason, int64_t started) {
     fprintf(stderr, "szpontinstall: %s: failed at %s: %s", path, install_stage_name(r->stage), reason);
@@ -35,7 +43,10 @@ static void show_failure(const char *path, install_profile_t profile, const inst
             : "Disk writes started; disk may have been partially modified.");
     if (r->cleanup == CLEANUP_FAILED)
         fputs("Cleanup failed; check the private mountpoint before continuing.\n", stderr);
-    if (r->state == DISK_UNCHANGED) return;
+    if (r->state == DISK_UNCHANGED) {
+        install_existing_nodes_hint(path, r);
+        return;
+    }
 
     const char *name = profile == PROFILE_DESKTOP ? "desktop" : "cli";
     fprintf(stderr, "Recovery (profile: %s): Back up your data first.\n", name);

@@ -426,6 +426,7 @@ static int run(install_request_t request, const char *option) {
         if (preflight) {
             fprintf(stderr, "szpontinstall: Preflight refused for %s: %s%s%s; no disk changes made\n",
                     disk, error, path ? ": " : "", path ? path : "");
+            install_existing_nodes_hint(disk, &r);
             return 1;
         }
         fprintf(stderr, "szpontinstall: %s: %s%s%s\n", disk, error, path ? ": " : "", path ? path : "");
@@ -442,6 +443,7 @@ static int run(install_request_t request, const char *option) {
             fprintf(stderr, "szpontinstall: %s\n", r.state != DISK_UNCHANGED
                     ? "installation incomplete; disk may have been modified"
                     : "installation aborted; disk was not modified");
+        install_existing_nodes_hint(disk, &r);
         return 1;
     }
     if (mode == INSTALL_VERIFY_ESP) {

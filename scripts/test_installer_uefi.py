@@ -1612,16 +1612,25 @@ def check_iso_cleanup(guest, command, *, occupied=False, expected_mount=None):
         require("install" not in guest.command("ls /").split(), f"{command}: left /install behind")
 
 
+def check_existing_nodes_hint(output, disk):
+    hints = [line for line in output.splitlines() if '--inspect' in line or '--verify-all' in line]
+    require(hints == [f'Next step: szpontinstall --inspect --disk {disk}',
+                      'Only if inspection recommends it, run --verify-all from the original installation ISO.']
+            and 'Back up your data first. Choose another empty disk for installation.' in output
+            and 'Use the installed profile. Desktop requires the full ISO.' in output, output)
+
+
 def check_reinstall_refusals(guest, disks):
     for command in (PREFLIGHT, INSTALL, DEPLOY):
         output = guest.command(command, status=1, timeout=40)
+        check_preflight_disks(command, disks)
         expected = ([f"szpontinstall: Preflight refused for /dev/sda: {EXISTING_NODES}; no disk changes made"]
                     if command == PREFLIGHT else
                     [f"szpontinstall: /dev/sda: {EXISTING_NODES}", f"szpontinstall: {ABORTED}"])
         diagnostics = [line for line in output.splitlines() if line.startswith("szpontinstall:")]
         require(diagnostics == expected, f"{command}: unexpected refusal\n{output}")
         require(not any(stage in output for stage in STAGES), f"{command}: started installation work\n{output}")
-        check_preflight_disks(command, disks)
+        check_existing_nodes_hint(output, '/dev/sda')
         check_iso_cleanup(guest, command)
         print(f"PASS interrupted disk refusal: {command}", flush=True)
 
@@ -1716,13 +1725,16 @@ def check_root_output(output, diagnosis, comparison, additional=None, *, profile
     require(not any(stage in output for stage in COMMIT_STAGES), output)
 
 
-def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additional=None):
+def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additional=None, neighbor=None):
     before = fingerprint(image)
-    if state == "interrupted":
-        disks = (("/dev/sda", image, image.stat().st_size, before),)
+    images = [image]
+    disks = [("/dev/sda", image, image.stat().st_size, before)]
+    if neighbor is not None:
+        images.append(neighbor)
+        disks.append(("/dev/sdb", neighbor, neighbor.stat().st_size, fingerprint(neighbor)))
     if comparison is None and state in RESCUE_INSPECTIONS.values():
         comparison = "match" if state == "invalid-commit" else "unchecked"
-    with Guest(iso, f"installer-inspect-{variant or state}", [image], 512) as guest:
+    with Guest(iso, f"installer-inspect-{variant or state}", images, 512) as guest:
         for attempt in range(2):
             check_diagnosis(guest.command(INSPECT), INSPECTION_MESSAGES[state], additional=additional)
             check_iso_cleanup(guest, INSPECT)
@@ -1739,6 +1751,8 @@ def inspect_from_iso(iso, image, *, state, variant=None, comparison=None, additi
                     require(fingerprint(image) == before, f"first ISO attempt changed the {state} disk: {guest.log}")
         guest.poweroff()
     require(fingerprint(image) == before, f"ISO session changed the {state} disk: {guest.log}")
+    if neighbor is not None:
+        check_preflight_disks('ISO after shutdown', disks[1:])
     print(f"PASS repeated read-only ISO inspection of {state} installation", flush=True)
 
 
@@ -1954,7 +1968,7 @@ def interruption_case(iso, folder, code, template, name, stop):
         root = inspect(iso.parent, image, folder, committed=stop is None)[1]
         guid = root["partuuid"]
         if stop == COMMIT_STOP:
-            inspect_from_iso(iso, image, state="interrupted")
+            inspect_from_iso(iso, image, state="interrupted", neighbor=neighbor)
             with installer_session(iso, "installer-verify-all-interrupted", [image, neighbor],
                                    f"{phase}: ISO verification", readonly=True) as guest:
                 output = guest.command(VERIFY_ALL, status=1, timeout=300)
@@ -2448,6 +2462,7 @@ def preflight(iso, image):
         disks = (disks[0], (target, image, target_size, fingerprint(image)))
         output = guest.command(probe, status=1)
         require(f'Preflight refused for {target}: {EXISTING_NODES}' in output, output)
+        check_existing_nodes_hint(output, target)
         check_refusal_effects(guest, probe, output, disks)
         guest.command(f'mount -t ext2 -o ro {target}2 /mnt')
         output = guest.command(probe, status=1)

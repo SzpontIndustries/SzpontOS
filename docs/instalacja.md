@@ -190,6 +190,8 @@ Poprawna MBR lub GPT oznacza, że proponowany układ zastąpiłby istniejącą t
 
 ### Kontrola gotowości i rezerwacja dysku
 
+Jeśli `--preflight`, `--deploy`, `--install` lub kreator wykryją partycje na wybranym dysku (`existing partition nodes`), instalator zwróci kod `1` i potwierdzi, że nie zmienił dysku. **Najpierw zabezpiecz dane.** Do nowej instalacji możesz wybrać inny pusty dysk. Aby sprawdzić zawartość wybranego urządzenia bez zapisu, użyj wskazanego polecenia, np. `szpontinstall --inspect --disk /dev/sdb` dla drugiego dysku. Uruchom `--verify-all` tylko wtedy, gdy zaleci to inspekcja. Użyj oryginalnego ISO i profilu systemu na dysku, który może się różnić od wybranego do nowej instalacji. Desktop wymaga pełnego ISO.
+
 `--preflight` odczytuje stan dysku z SysFS, sprawdza manifest i pliki systemowe oraz zasoby UEFI. Przygotowuje w pamięci GPT, FAT32, konfigurację Limine i Ext2. Raport podaje geometrię dysku i partycji, wymagane i dostępne bloki oraz i-węzły Ext2 (z uwzględnieniem znacznika instalacji i rezerwy roota), a także wynik kontroli miejsca na ESP. Kod `0` i `Installation ready.` oznaczają gotowość; kod `1` oznacza odmowę ze wskazaniem przyczyny, np. zbyt małej pojemności, montowania, trybu tylko do odczytu lub istniejących węzłów partycji.
 
 `--preflight`, `--deploy` i `--install` wymagają pełnej listy urządzeń z `/sys/class/block`. Błąd odczytu, nieprawidłowa nazwa urządzenia, partycja bez rozpoznanego dysku nadrzędnego lub brakujący albo wadliwy PARTUUID partycji GPT powodują odmowę. Dotyczy to także innych dysków, bo instalator musi sprawdzić jednoznaczność PARTUUID partycji systemowej. Partycje MBR bez PARTUUID są dozwolone. `--list` nadal pokazuje dostępne urządzenia i ostrzega o błędach odczytu oraz pominiętych nazwach.
