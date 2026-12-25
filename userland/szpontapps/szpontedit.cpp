@@ -27,6 +27,10 @@ bool same_file(const struct stat &a, const struct stat &b) {
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
+bool same_ownership(const struct stat &a, const struct stat &b) {
+    return a.st_uid == b.st_uid && a.st_gid == b.st_gid;
+}
+
 FileResult load_file(const std::string &path, std::string &data, struct stat &status) {
     if (lstat(path.c_str(), &status) != 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
     if (!S_ISREG(status.st_mode)) return FileResult::Unavailable;
@@ -101,16 +105,27 @@ StoreResult store_file(const std::string &path, const std::string &contents, boo
             error = "The destination was replaced. Use Save as to keep your edits.";
             std::printf("[SzpontEdit] Save rejected: destination replaced\n");
             ok = false;
+        } else if (exists && !same_ownership(current, expected)) {
+            error = "The destination ownership changed. Use Save as to keep your edits.";
+            std::printf("[SzpontEdit] Save rejected: destination ownership changed\n");
+            ok = false;
         } else if (exists && (current.st_mode & 0777) != (expected.st_mode & 0777)) {
             error = "The destination permissions changed. Use Save as to keep your edits.";
             std::printf("[SzpontEdit] Save rejected: destination permissions changed\n");
             ok = false;
         }
     }
-    if (ok && exists) ok = fchmod(fd, expected.st_mode & 0777) == 0;
-    if (ok) ok = fsync(fd) == 0;
     struct stat written {};
-    if (ok) ok = fstat(fd, &written) == 0;
+    auto inspect_temporary = [&]() {
+        if (fstat(fd, &written) != 0) return false;
+        if (!exists || same_ownership(written, expected)) return true;
+        error = "Saving would change file ownership. Use Save as to keep your edits.";
+        std::printf("[SzpontEdit] Save rejected: temporary file ownership mismatch\n");
+        return false;
+    };
+    // Never grant the destination's group permissions to a different group.
+    if (ok && exists) ok = inspect_temporary() && fchmod(fd, expected.st_mode & 0777) == 0;
+    if (ok) ok = fsync(fd) == 0 && inspect_temporary();
     if (close(fd) != 0) ok = false;
     if (!ok && error.empty()) error = "Could not write the document. The original was kept.";
     if (ok && rename(temporary.c_str(), path.c_str()) != 0) {
@@ -151,6 +166,11 @@ struct Document {
             if (!same_file(target.expected, identity)) {
                 error = "The file was replaced on disk. Use Save as to keep your edits.";
                 std::printf("[SzpontEdit] Save rejected: file replaced on disk\n");
+                return StoreResult::Rejected;
+            }
+            if (!same_ownership(target.expected, identity)) {
+                error = "File ownership changed. Use Save as to keep your edits.";
+                std::printf("[SzpontEdit] Save rejected: file ownership changed on disk\n");
                 return StoreResult::Rejected;
             }
             if ((target.expected.st_mode & 0777) != (identity.st_mode & 0777)) {

@@ -2,10 +2,28 @@
 #define SZPONTEDIT_DOCUMENT_ONLY
 #include "../../userland/szpontapps/szpontedit.cpp"
 #include <cassert>
+#include <filesystem>
 #include <fstream>
 
 static int directories, files;
 static bool fail_directory, fail_file;
+
+enum class Change { None, Uid, Gid };
+static Change temporary_change;
+
+static void change_owner(struct stat &st, Change change) {
+    if (change == Change::Uid) st.st_uid ^= 1;
+    if (change == Change::Gid) st.st_gid ^= 1;
+}
+
+extern "C" int __real_fstat(int fd, struct stat *st);
+extern "C" int __wrap_fstat(int fd, struct stat *st) {
+    int result = __real_fstat(fd, st);
+    // Only mkstemp opens a read/write descriptor during a save.
+    if (result == 0 && temporary_change != Change::None && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR)
+        change_owner(*st, temporary_change);
+    return result;
+}
 
 extern "C" int __real_fsync(int fd);
 extern "C" int __wrap_fsync(int fd) {
@@ -34,6 +52,7 @@ static void check(const Document &doc, const std::string &path, const std::strin
     assert(disk.state == FileResult::Ok && disk.before == text && doc.saved == text);
     assert(doc.path == path && same_file(doc.identity, disk.expected));
     assert(doc.identity.st_mode == disk.expected.st_mode);
+    assert(doc.identity.st_uid == disk.expected.st_uid && doc.identity.st_gid == disk.expected.st_gid);
     assert(doc.sync_pending == pending && doc.dirty(text) == pending);
 }
 
@@ -153,10 +172,59 @@ static void recover_symlink() {
     intact();
 }
 
+static void ownership_conflicts(Change change) {
+    put("source", "old");
+    put("existing", "other");
+    Destination opened("source"), existing("existing");
+    Document doc{opened.path, opened.before, opened.expected};
+    const std::string edits = "unsaved";
+    std::string error;
+    auto reject = [&](const Destination &target, const std::string &text) {
+        auto prior = doc;
+        int syncs = directories;
+        error.clear();
+        assert(doc.save(target, text, error) == StoreResult::Rejected);
+        assert(error.find("ownership") != std::string::npos && error.find("Save as") != std::string::npos);
+        assert(doc.dirty(text) && doc.sync_pending == prior.sync_pending && directories == syncs);
+        assert(doc.path == prior.path && doc.saved == prior.saved && same_file(doc.identity, prior.identity));
+        assert(same_ownership(doc.identity, prior.identity) && doc.identity.st_mode == prior.identity.st_mode);
+        for (const auto &before : {opened, existing})
+            check(Document{before.path, before.before, before.expected}, before.path, before.before, false);
+        for (const auto &entry : std::filesystem::directory_iterator("."))
+            assert(entry.path().filename().string().find(".szpontedit-") != 0);
+    };
+
+    change_owner(doc.identity, change);
+    reject(opened, edits);
+    doc.identity = opened.expected;
+    auto confirmed = existing;
+    change_owner(confirmed.expected, change);
+    reject(confirmed, edits);
+    temporary_change = change;
+    reject(opened, edits);
+    reject(existing, edits);
+    temporary_change = Change::None;
+
+    fail_directory = true;
+    assert(doc.save(opened, edits, error) == StoreResult::SyncPending);
+    opened = Destination("source");
+    change_owner(doc.identity, change);
+    reject(opened, edits);
+    const std::string further = "further edits";
+    reject(confirmed, further);
+    error.clear();
+    assert(doc.save(Destination("rescued"), further, error) == StoreResult::Saved);
+    check(doc, "rescued", further, false);
+    assert(Destination("source").before == edits && Destination("existing").before == existing.before);
+    assert(unlink("rescued") == 0);
+}
+
 int main() {
     exercise(false);
     exercise(true);
     recover_deleted();
     recover_symlink();
+    ownership_conflicts(Change::Uid);
+    ownership_conflicts(Change::Gid);
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
 }

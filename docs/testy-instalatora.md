@@ -46,7 +46,13 @@ deskryptora. Dla zwykłego zapisu i „Save as” sprawdza dwa momenty awarii:
   usuwa ostrzeżenie bez zmiany inode. Po dalszej edycji można zapisać nową wersję.
 
 Test sprawdza też odmowę po zewnętrznej zmianie treści, uprawnień lub podmianie
-inode przy identycznej treści. Wynik `PASS` dotyczy operacji na plikach i stanu
+inode przy identycznej treści. Bez `chown` i uprawnień administratora zmienia
+osobno oczekiwany UID lub GID dokumentu i potwierdzonego celu „Save as”.
+Przechwytuje też `fstat`, by zasymulować inną własność pliku tymczasowego.
+Odmowa musi zachować treść, inode, tryb, UID i GID obu plików, usunąć plik
+tymczasowy i pozostawić bufor do odzyskania przez „Save as”. Konflikt własności
+przy ponowieniu Ctrl+S nie może wywołać synchronizacji katalogu ani skasować
+`sync_pending`. Wynik `PASS` dotyczy operacji na plikach i stanu
 dokumentu używanego przez GUI; test nie uruchamia X11 ani QEMU.
 
 ## Desktopowy initramfs na hoście
@@ -249,18 +255,22 @@ przez `rename` na inny inode o identycznych bajtach i trybie `0600`. Po Tab
 i Enter oczekuje `[SzpontEdit] Save rejected: destination replaced` i sprawdza
 zachowanie pliku zewnętrznego.
 
-SzpontEdit otwiera cel z `O_NOFOLLOW`, pobiera typ, rozmiar, tryb i parę
+SzpontEdit otwiera cel z `O_NOFOLLOW`, pobiera typ, rozmiar, tryb, UID, GID i parę
 `(st_dev, st_ino)` przez
 `fstat` na deskryptorze używanym do odczytu i pilnuje limitu także podczas
-czytania. Zapisuje bufor do prywatnego pliku `mkstemp` (`0600`), a następnie
-ponownie odczytuje cel i porównuje tożsamość, treść oraz bity dostępu (`0777`) ze stanem
+czytania. Ctrl+S porównuje właściciela i grupę ze stanem z otwarcia lub ostatniego
+zastąpienia pliku. Edytor zapisuje bufor do prywatnego pliku `mkstemp` (`0600`), a następnie
+ponownie odczytuje cel i porównuje tożsamość, treść, UID, GID oraz bity dostępu (`0777`) ze stanem
 sprzed potwierdzenia. Przy konflikcie zamyka i usuwa plik tymczasowy, zachowując
-bufor. Po udanej walidacji przywraca tryb istniejącego celu przez `fchmod`,
+bufor. Przed `fchmod` i po `fsync` sprawdza przez `fstat`, czy plik tymczasowy
+ma ten sam UID i GID co istniejący cel. Niezgodność powoduje osobny komunikat
+o konflikcie własności i odmowę `rename`. Dla nowego celu nie ma tego ograniczenia.
+Po udanej walidacji celu edytor przywraca jego tryb przez `fchmod`,
 wykonuje `fsync` i pobiera tożsamość pliku tymczasowego przez `fstat` przed
 zamknięciem deskryptora. Po udanym zapisie używa jej przy kolejnym Ctrl+S,
 ponieważ własny `rename` też zmienia inode. Porównanie nie jest atomowe
 z `rename`: nie wyklucza późniejszej zmiany, ponownego użycia tego samego
-numeru inode ani zmian samych UID, GID czy bitów specjalnych.
+numeru inode ani zmian samych bitów specjalnych.
 
 Test sprawdza zewnętrzny wiersz `base-<UUID>` i rozmiar przed Ctrl+S, po odmowie oraz po
 zapisaniu obu wierszy bufora przez Ctrl+Shift+S do `/home/szpont/recovered.txt`.
