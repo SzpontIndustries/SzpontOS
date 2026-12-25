@@ -11,7 +11,6 @@
 #include <fs/vfs.h>
 #include <net/socket.h>
 #include <drivers/keyboard.h>
-#include <drivers/serial.h>
 #include <drivers/usb.h>
 #include <net/net.h>
 #include <arch/x86_64/pit.h>
@@ -122,15 +121,6 @@ static bool check_event_ready(process_t *proc, kqueue_entry_t *entry) {
         if (fd < 0 || fd >= MAX_FD || !proc->fds[fd])
             return false;
         file_descriptor_t *fdesc = proc->fds[fd];
-
-        if (fd == 0) {
-            keyboard_poll_hardware();
-            if (keyboard_has_char() || serial_received()) {
-                ev->data = 1;
-                return true;
-            }
-            return false;
-        }
 
         short rev = vfs_poll_node(fdesc, POLLIN | POLLRDNORM);
         if (rev & (POLLIN | POLLRDNORM | POLLHUP | POLLERR)) {

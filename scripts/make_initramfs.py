@@ -160,9 +160,9 @@ def validate_deployment(members):
     for path in RUNTIME_DIRS:
         if path not in entries or not entries[path].isdir():
             raise ValueError(f'missing or invalid install directory: {os.fsdecode(path)}')
-    for path in (b'etc', b'bin', b'bin/init'):
+    for path in (b'etc', b'bin', b'bin/init', b'bin/login'):
         item = entries.get(path)
-        if not item or (path != b'bin/init' and not item.isdir()):
+        if not item or (path in (b'etc', b'bin') and not item.isdir()):
             raise ValueError(f'missing or invalid install entry: {os.fsdecode(path)}')
         if item.uid != 0 or item.gid != 0:
             raise ValueError(f'{item.name}: expected root:root, got UID {item.uid}, GID {item.gid}')
@@ -170,10 +170,10 @@ def validate_deployment(members):
             raise ValueError(f'{item.name}: group or other write access in mode {item.mode:04o}')
     for path in (b'lib/libc.so', b'lib/libm.so', b'lib/libszpontinstall.so'):
         validate_library(entries, path)
-    for path in (b'bin/init', b'bin/sh', b'etc/rc', b'etc/ttys'):
+    for path in (b'bin/init', b'bin/login', b'bin/sh', b'etc/rc', b'etc/ttys'):
         item = entries.get(path)
         if (not item or item.isdir() or
-                (path in (b'bin/init', b'bin/sh') and not (item.isfile() and item.size and item.mode & 0o111))):
+                (path.startswith(b'bin/') and not (item.isfile() and item.size and item.mode & 0o111))):
             raise ValueError(f'missing or invalid required install entry: {os.fsdecode(path)}')
 
 
@@ -243,7 +243,7 @@ def install_regional_assets(root):
 
 def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
-    commands = 'init sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
+    commands = 'init login sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
     programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall', 'usr/bin/sudo'))
     for item in members:

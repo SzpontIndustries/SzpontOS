@@ -43,6 +43,7 @@ typedef struct process {
     pid_t ppid;
     pid_t pgid;
     pid_t sid;
+    pid_t terminal_scope, login_scope;
     bool has_ctty;
     vfs_node_t *ctty;
 
@@ -147,6 +148,7 @@ int process_setpgid(pid_t pid, pid_t pgid);
 pid_t process_getpgid(pid_t pid);
 pid_t process_setsid(void);
 pid_t process_getsid(pid_t pid);
+int process_revoke_scope(pid_t leader);
 
 int process_setgroups(size_t size, const gid_t *list);
 int process_getgroups(size_t size, gid_t *list);

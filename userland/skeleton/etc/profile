@@ -2,7 +2,7 @@
 # (C) Copyright by Szpont Industries. All rights reserved.
 
 export PATH=/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin
-export TERM=xterm-256color
+export TERM=${TERM:-xterm-256color}
 export COLORTERM=truecolor
 export ENV=/etc/shrc
 export USER=${USER:-root}

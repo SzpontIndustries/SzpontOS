@@ -5,7 +5,7 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include "../install_session.h"
-#include "../session_settings.h"
+#include "../login_session.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -93,9 +93,6 @@ struct UserInfo {
     std::string display_name;
     std::string monogram;
     uid_t uid{0};
-    gid_t gid{0};
-    std::string home;
-    std::string shell;
 };
 
 static std::string make_monogram(const std::string &name) {
@@ -149,9 +146,6 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
         if (u.display_name.empty()) u.display_name = uname;
         u.monogram = make_monogram(uname);
         u.uid = pw->pw_uid;
-        u.gid = pw->pw_gid;
-        u.home = home;
-        u.shell = shell;
 
         users.push_back(u);
     }
@@ -201,7 +195,7 @@ public:
         leave_->set_visible(false);
         console_->set_visible(false);
         // The live boot payload is deliberately omitted from installed roots.
-        installer_->set_visible(geteuid() == 0 && access("/szpontinstall/inventory", R_OK) == 0 &&
+        installer_->set_visible(geteuid() == 0 && getenv("SZPONT_LIVE") && access("/szpontinstall/inventory", R_OK) == 0 &&
                                 access("/usr/bin/szpontinstall-gui", X_OK) == 0);
         installer_->set_style(ButtonStyle::Primary);
         installer_->on_click.connect([this] { install(); });
@@ -443,11 +437,7 @@ private:
             return;
         }
 
-        const UserInfo user{account->pw_name, {}, {}, account->pw_uid, account->pw_gid,
-                            account->pw_dir && *account->pw_dir ? account->pw_dir : "/",
-                            account->pw_shell && *account->pw_shell ? account->pw_shell : "/bin/sh"};
-        set_status("Starting your session…");
-        window_.render_and_present();
+        // Fork before rendering again: getpwnam owns a single static record.
         int reply[2];
         if (pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) {
             set_status("The session could not be started.", true);
@@ -456,7 +446,7 @@ private:
         session_ = fork();
         if (session_ == 0) {
             close(reply[0]);
-            start_session(user, reply[1]);
+            start_session(account, reply[1]);
         }
         close(reply[1]);
         if (session_ < 0) {
@@ -469,7 +459,7 @@ private:
         window_.hide();
     }
 
-    [[noreturn]] void start_session(const UserInfo &user, int reply) {
+    [[noreturn]] void start_session(const struct passwd *account, int reply) {
         auto fail = [reply]() {
             int error = errno;
             write(reply, &error, sizeof(error));
@@ -477,22 +467,7 @@ private:
         };
         auto *display = X11Backend::instance().display();
         close(ConnectionNumber(display));
-        if (setsid() < 0) fail();
-        if (geteuid() == 0) {
-            if (initgroups(user.username.c_str(), user.gid) != 0 ||
-                setgid(user.gid) != 0 || setuid(user.uid) != 0) fail();
-        } else if (geteuid() != user.uid || getegid() != user.gid) {
-            errno = EPERM;
-            fail();
-        }
-        if (chdir(user.home.c_str()) != 0 && chdir("/") != 0) fail();
-        unsetenv("XDG_CONFIG_HOME");
-        unsetenv("XDG_DATA_HOME");
-        if (installer_->is_visible() && setenv("SZPONT_LIVE_INSTALLER", "1", 1)) fail();
-        if (setenv("HOME", user.home.c_str(), 1) || setenv("USER", user.username.c_str(), 1) ||
-            setenv("LOGNAME", user.username.c_str(), 1) || setenv("SHELL", user.shell.c_str(), 1) ||
-            setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1) ||
-            setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) || setenv("XDG_SESSION_TYPE", "x11", 1)) fail();
+        if (prepare_login_session(account, true, installer_->is_visible())) fail();
 
         std::vector<std::string> arguments;
         const auto &command = config_.session_command;
@@ -532,7 +507,8 @@ private:
         int status = 0;
         auto result = waitpid(session_, &status, WNOHANG);
         if (result == 0 || (result < 0 && errno == EINTR)) return;
-        kill(-session_, SIGTERM);
+        if (installing_) kill(-session_, SIGTERM);
+        else revoke_session(session_);
         session_ = -1;
         if (reply_ >= 0) close(reply_);
         reply_ = -1;
@@ -612,7 +588,13 @@ int main(int argc, char **argv) {
     window->set_app_id("szpontlogin");
     window->set_override_redirect(true);
     window->set_position({0, 0});
-    auto view = std::make_shared<LoginView>(*window, LoginConfig::load("/etc/szpontlogin.conf"));
+    auto config = LoginConfig::load("/etc/szpontlogin.conf");
+    if (!getenv("SZPONT_LIVE")) {
+        config.allow_root = false;
+        if (config.min_uid < 1000) config.min_uid = 1000;
+        config.default_user.clear();
+    }
+    auto view = std::make_shared<LoginView>(*window, config);
     window->view = view.get();
     window->set_root_widget(view);
     XSelectInput(backend.display(), backend.root_window(), StructureNotifyMask);

@@ -254,9 +254,12 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
     const entry_t *sudo = lookup(m, m->count, "usr/bin/sudo");
     if (!sudo || sudo->kind != 'f' || !sudo->size || sudo->uid || sudo->gid || sudo->mode != 04755)
         return fail("missing or invalid administrative executable", "usr/bin/sudo");
-    const entry_t *init = lookup(m, m->count, "bin/init");
-    if (!init || init->kind != 'f' || !valid_init_metadata(init->uid, init->gid, init->mode, init->size))
-        return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", "bin/init");
+    static const char *const supervisors[] = {"bin/init", "bin/login"};
+    for (unsigned i = 0; i < sizeof(supervisors) / sizeof(*supervisors); ++i) {
+        const entry_t *e = lookup(m, m->count, supervisors[i]);
+        if (!e || e->kind != 'f' || !valid_init_metadata(e->uid, e->gid, e->mode, e->size))
+            return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", supervisors[i]);
+    }
     if (validate_library(m, "lib/libc.so") || validate_library(m, "lib/libm.so") ||
         validate_library(m, "lib/libszpontinstall.so")) return -1;
     static const struct { const char *path; bool executable; } required[] = {

@@ -23,6 +23,8 @@ static inline void load_session_settings(void) {
         fclose(file);
     }
     setenv("LANG", "C.UTF-8", 0);
+    setenv("TZ", ":/etc/localtime", 0);
+    setenv("XKB_DEFAULT_LAYOUT", "us", 0);
     tzset();
 }
 #endif

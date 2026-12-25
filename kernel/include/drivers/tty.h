@@ -75,9 +75,10 @@ void tty_init(void);
 void tty_flush(void);
 void tty_register_poll_node(struct vfs_node *node);
 void tty_notify_input(void);
-ssize_t tty_read(void *buffer, size_t count);
-ssize_t tty_write(const void *buffer, size_t count);
-int tty_ioctl(uint64_t request, void *arg);
-bool tty_has_input(void);
+ssize_t tty_read(void *buffer, size_t count, bool uart);
+ssize_t tty_write(const void *buffer, size_t count, bool uart);
+int tty_ioctl(uint64_t request, void *arg, bool uart);
+bool tty_has_input(bool uart);
+bool tty_serial_separate(void);
 
 #endif /* SZPONTOS_DRIVERS_TTY_H */

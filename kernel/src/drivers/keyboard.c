@@ -1314,7 +1314,7 @@ failed:
 }
 
 bool keyboard_has_char(void) {
-    while (serial_received()) {
+    while (!tty_serial_separate() && serial_received()) {
         char c = serial_getc();
         keyboard_push_char(c);
     }

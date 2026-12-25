@@ -7,6 +7,7 @@
  */
 
 #include <stdio.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -34,36 +35,30 @@ static pid_t g_server_pid = -1;
 static pid_t g_client_pid = -1;
 static char g_sock_path[128] = "/tmp/.X11-unix/X0";
 
-static void cleanup_and_exit(int sig) {
-    (void)sig;
-    if (g_client_pid > 0) {
-        kill(g_client_pid, SIGTERM);
-        waitpid(g_client_pid, NULL, 0);
-        g_client_pid = -1;
+static volatile sig_atomic_t stopping;
+
+static void request_stop(int sig) {
+    stopping = sig;
+}
+
+static void stop_child(pid_t pid) {
+    if (pid <= 1) return;
+    kill(pid, SIGTERM);
+    for (int i = 0; i < 20; ++i) {
+        pid_t done = waitpid(pid, NULL, WNOHANG);
+        if (done == pid || (done < 0 && errno == ECHILD)) return;
+        usleep(25000);
     }
-    if (g_server_pid > 0) {
-        printf(COLOR_CYAN "[startx] Terminating SzpontX11 server (PID %d)..." COLOR_RESET "\n", g_server_pid);
-        kill(g_server_pid, SIGTERM);
-        bool exited = false;
-        int status = 0;
-        for (int i = 0; i < 20; i++) {
-            if (waitpid(g_server_pid, &status, WNOHANG) == g_server_pid) {
-                exited = true;
-                break;
-            }
-            usleep(25000);
-        }
-        if (!exited) {
-            kill(g_server_pid, SIGKILL);
-            waitpid(g_server_pid, NULL, 0);
-        }
-        g_server_pid = -1;
-    }
+    kill(pid, SIGKILL);
+    while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static int finish(int status) {
+    stop_child(g_client_pid);
+    stop_child(g_server_pid);
     unlink(g_sock_path);
-    printf("\033[2J\033[H\033[?25h");
-    fflush(stdout);
-    printf(COLOR_GREEN "[startx] X11 session ended cleanly. Returning to TTY." COLOR_RESET "\n");
-    exit(0);
+    printf("\033[2J\033[H\033[?25h[startx] Returning to TTY.\n");
+    return status;
 }
 
 static bool is_socket_ready(const char *path) {
@@ -105,16 +100,13 @@ int main(int argc, char *argv[]) {
         server_bin = "/bin/SzpontX11";
     }
 
-    /* Determine default client: Prefer Display/Login Manager if available */
     const char *client_bin = "/usr/bin/szpontlogin";
-    if (access("/usr/bin/szpontlogin", X_OK) != 0 && access("/bin/szpontlogin", X_OK) != 0) {
-        if (access("/usr/bin/szpontdesktop", X_OK) == 0) {
-            client_bin = "/usr/bin/szpontdesktop";
-        } else {
-            client_bin = "/bin/szpontdesktop";
-        }
-    } else if (access("/usr/bin/szpontlogin", X_OK) != 0) {
+    if (argc == 1 && access(client_bin, X_OK)) {
         client_bin = "/bin/szpontlogin";
+        if (access(client_bin, X_OK)) {
+            perror("[startx] Login manager unavailable");
+            return 1;
+        }
     }
     char *client_args[16];
     int client_argc = 0;
@@ -146,8 +138,8 @@ int main(int argc, char *argv[]) {
 
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
-    signal(SIGTERM, cleanup_and_exit);
-    signal(SIGHUP, cleanup_and_exit);
+    signal(SIGTERM, request_stop);
+    signal(SIGHUP, request_stop);
 
     /* Detect DRM driver to pick hardware accelerated or software fallback config */
     const char *config_path = "/etc/X11/xorg-sw.conf";
@@ -269,7 +261,11 @@ int main(int argc, char *argv[]) {
     /* 2. Wait for X Server to initialize socket (up to 15 seconds) */
     printf("[startx] Waiting for X server on display %s...\n", display);
     bool ready = false;
-    for (int i = 0; i < 300; i++) {
+    for (int i = 0; i < 300 && !stopping; i++) {
+        if (waitpid(g_server_pid, NULL, WNOHANG) == g_server_pid) {
+            g_server_pid = -1;
+            return finish(1);
+        }
         usleep(50000); /* 50 ms */
         if (is_socket_ready(g_sock_path)) {
             ready = true;
@@ -279,8 +275,7 @@ int main(int argc, char *argv[]) {
 
     if (!ready) {
         printf(COLOR_RED "[startx] Error: X server failed to initialize within timeout!" COLOR_RESET "\n");
-        cleanup_and_exit(0);
-        return 1;
+        return finish(1);
     }
 
     printf(COLOR_GREEN "[startx] X server ready! Setting DISPLAY=%s" COLOR_RESET "\n", display);
@@ -301,8 +296,7 @@ int main(int argc, char *argv[]) {
     g_client_pid = fork();
     if (g_client_pid < 0) {
         perror("[startx] Failed to fork client");
-        cleanup_and_exit(0);
-        return 1;
+        return finish(1);
     }
 
     if (g_client_pid == 0) {
@@ -317,14 +311,22 @@ int main(int argc, char *argv[]) {
     }
     setpgid(g_client_pid, g_client_pid);
 
-    /* 4. Wait for client to exit */
-    int status = 0;
-    waitpid(g_client_pid, &status, 0);
-    g_client_pid = -1;
-
-    printf(COLOR_CYAN "[startx] Graphical session terminated." COLOR_RESET "\n");
-
-    /* 5. Shut down server and cleanup */
-    cleanup_and_exit(0);
-    return 0;
+    /* The greeter remains alive across logouts. Losing either endpoint
+     * returns the terminal to init, even when the other process is stuck. */
+    while (!stopping) {
+        int status;
+        pid_t done = waitpid(-1, &status, 0);
+        if (done < 0 && errno == EINTR) continue;
+        if (done < 0) break;
+        if (done == g_server_pid) {
+            g_server_pid = -1;
+            fputs("[startx] X server exited unexpectedly.\n", stderr);
+            return finish(1);
+        }
+        if (done == g_client_pid) {
+            g_client_pid = -1;
+            return finish(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+        }
+    }
+    return finish(1);
 }

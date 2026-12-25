@@ -29,10 +29,9 @@
 #include <sys/ioctl.h>
 #include <mntent.h>
 #include <dirent.h>
-#include <pwd.h>
-#include <grp.h>
-#include "../terminal_auth.h"
-#include "../session_settings.h"
+#include <termios.h>
+#include <sys/kd.h>
+#include "../login_session.h"
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "boot_options.h"
@@ -40,7 +39,7 @@
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 static char session_lang[144], session_zone[144], session_layout[160];
-static bool installed_system;
+static enum { POLICY_RESCUE, POLICY_LIVE, POLICY_INSTALLED } policy = POLICY_RESCUE;
 
 static bool is_boot_directory(const char *path) {
     struct stat st;
@@ -152,6 +151,13 @@ static bool read_boot_cmdline(char line[BOOT_CMDLINE_LIMIT + 2]) {
  * probing happens before services or sessions can retain the old namespace. */
 static void boot_system_root(char *argv[]) {
     char line[BOOT_CMDLINE_LIMIT + 2];
+    /* The active disk root is authoritative even without a commit option or
+     * when procfs is temporarily unavailable after pivot_root. */
+    struct statfs fs;
+    if (getenv("SZPONT_DISK_ROOT") || (statfs("/", &fs) == 0 && fs.f_type == 0xef53)) {
+        policy = POLICY_INSTALLED;
+        return;
+    }
     struct boot_options options;
     if (!read_boot_cmdline(line)) {
         fprintf(stderr, "[BOOT] Cannot read complete /proc/cmdline; using rescue\n");
@@ -159,6 +165,8 @@ static void boot_system_root(char *argv[]) {
     }
     switch (parse_boot_options(line, &options)) {
     case BOOT_LIVE:
+        policy = POLICY_LIVE;
+        return;
     case BOOT_RESCUE:
         return;
     case BOOT_INVALID:
@@ -166,11 +174,6 @@ static void boot_system_root(char *argv[]) {
         return;
     case BOOT_ROOT:
         break;
-    }
-    struct statfs fs;
-    if (statfs("/", &fs) == 0 && fs.f_type == 0xef53) {
-        installed_system = options.require_commit;
-        return;
     }
     struct root_device root = find_root_device(options.partuuid);
     switch (root.status) {
@@ -267,7 +270,8 @@ static void boot_system_root(char *argv[]) {
         return;
     }
     printf("[BOOT] Starting /bin/init from %s as PID 1\n", device);
-    char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color", NULL};
+    char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color",
+                   "SZPONT_DISK_ROOT=1", NULL};
     execve("/bin/init", argv, env);
     int exec_error = errno;
     const char *exec_category = exec_error == ENOENT ? "missing" :
@@ -324,7 +328,10 @@ typedef struct session {
     pid_t pid;
     time_t started;
     int respawn_count;
-    bool is_desktop;
+    bool is_desktop, running_desktop;
+    time_t retry_at;
+    struct termios initial;
+    bool have_initial;
     struct session *next;
 } session_t;
 
@@ -391,6 +398,11 @@ static session_t *find_session_by_pid(pid_t pid) {
     return NULL;
 }
 
+static const char *session_command(const session_t *sp) {
+    if (sp->is_desktop) return PATH_STARTX;
+    return policy == POLICY_INSTALLED ? "/bin/login" : sp->command;
+}
+
 static pid_t start_session(session_t *sp) {
     char devpath[128];
     if (sp->device[0] == '/') {
@@ -406,26 +418,32 @@ static pid_t start_session(session_t *sp) {
         }
     }
 
+    if (!sp->have_initial) {
+        int fd = open(devpath, O_RDWR | O_NOCTTY);
+        if (fd >= 0) {
+            sp->have_initial = tcgetattr(fd, &sp->initial) == 0;
+            close(fd);
+        }
+    }
+    sp->retry_at = 0;
     pid_t pid = fork();
     if (pid < 0) {
-        printf(COLOR_RED "[INIT] fork() failed for %s: %s" COLOR_RESET "\n", sp->device, strerror(errno));
+        sp->retry_at = time(NULL) + GETTY_SLEEP;
+        perror("[INIT] fork session");
         return -1;
     }
-
     if (pid == 0) {
-        /* In child process */
-        setsid();
-
+        if (setsid() < 0 || prctl(PR_SZPONT_TERMINAL, 0UL, 0UL, 0UL, 0UL)) _exit(126);
         int fd = open(devpath, O_RDWR);
-        if (fd >= 0) {
-            ioctl(fd, TIOCSCTTY, 0);
-            dup2(fd, STDIN_FILENO);
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            if (fd > 2) {
-                close(fd);
-            }
+        if (fd < 0 || ioctl(fd, TIOCSCTTY, NULL) || tcsetpgrp(fd, getpgrp()) ||
+            dup2(fd, STDIN_FILENO) < 0 || dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0)
+            _exit(126);
+        if (fd > 2) close(fd);
+        if (!strcmp(devpath, PATH_CONSOLE)) {
+            ioctl(0, KDSETMODE, (void *)KD_TEXT);
+            ioctl(0, KDSKBMODE, (void *)K_XLATE);
         }
+        if (sp->have_initial && tcsetattr(0, TCSAFLUSH, &sp->initial)) _exit(126);
 
         /* Reset signal handlers */
         signal(SIGINT, SIG_DFL);
@@ -438,26 +456,6 @@ static pid_t start_session(session_t *sp) {
         char term_env[64];
         snprintf(term_env, sizeof(term_env), "TERM=%s", sp->type[0] ? sp->type : "xterm-256color");
 
-        /* A console switch or serial session must not bypass the greeter. */
-        if (installed_system && !sp->is_desktop) {
-            char name[64];
-            if (fd < 0 || !terminal_line("login: ", name, sizeof(name), false) ||
-                !terminal_authenticate(name, "Password: ")) {
-                fputs("Login incorrect\n", stderr);
-                sleep(2);
-                _exit(1);
-            }
-            struct passwd *pw = getpwnam(name);
-            if (!pw || pw->pw_uid < 1000 || initgroups(name, pw->pw_gid) ||
-                setgid(pw->pw_gid) || setuid(pw->pw_uid) || chdir(pw->pw_dir)) _exit(1);
-            if (setenv("USER", name, 1) || setenv("LOGNAME", name, 1) ||
-                setenv("HOME", pw->pw_dir, 1) || setenv("SHELL", pw->pw_shell, 1) ||
-                setenv("TERM", term_env + 5, 1) || setenv("ENV", "/etc/shrc", 1)) _exit(1);
-            execl(pw->pw_shell, "-sh", (char *)NULL);
-            _exit(127);
-        }
-        if (installed_system && access("/usr/bin/szpontlogin", X_OK)) _exit(127);
-
         char *envp[] = {
             "PATH=/bin:/usr/bin:/usr/tbin:/usr/local/bin:/usr/sbin:/sbin",
             "USER=root",
@@ -468,10 +466,17 @@ static pid_t start_session(session_t *sp) {
             "COLORTERM=truecolor",
             term_env,
             session_lang, session_layout, session_zone,
+            policy == POLICY_LIVE ? "SZPONT_LIVE=1" : NULL,
             NULL
         };
 
-        const char *cmd_to_run = sp->is_desktop ? PATH_STARTX : sp->command;
+        const char *cmd_to_run = session_command(sp);
+        if (policy == POLICY_INSTALLED) {
+            char *args[] = {(char *)cmd_to_run, NULL};
+            execve(cmd_to_run, args, envp);
+            perror(cmd_to_run);
+            _exit(127);
+        }
 
         /* Parse command into argv array */
         char cmd_copy[128];
@@ -501,7 +506,7 @@ static pid_t start_session(session_t *sp) {
         exec_bin[sizeof(exec_bin) - 1] = '\0';
 
         execve(exec_bin, argv, envp);
-        if (installed_system) _exit(127);
+
 
         /* Fallback if execve failed */
         char *fallback_argv[] = {PATH_BSHELL, NULL};
@@ -511,22 +516,25 @@ static pid_t start_session(session_t *sp) {
     }
 
     sp->pid = pid;
+    sp->running_desktop = sp->is_desktop;
     sp->started = time(NULL);
     printf(COLOR_GREEN "[INIT] Started %s session '%s' on %s (PID %d)" COLOR_RESET "\n",
            sp->is_desktop ? "graphical desktop" : "terminal",
-           sp->is_desktop ? PATH_STARTX : sp->command,
+           session_command(sp),
            sp->device, pid);
     return pid;
 }
 
 static void parse_ttys(void) {
-    /* The full live ISO supplies the same /etc/ttys to both install profiles.
-     * In text mode /dev/console accepts both keyboard and COM1 input. A
-     * second serial shell would consume a subset of each command. */
-    bool graphical = g_boot_desktop && access(PATH_STARTX, X_OK) == 0;
-    for (session_t *s = g_sessions; s; s = s->next)
-        if (s->is_desktop) graphical = true;
+    /* Installed terminals have independent line disciplines. Live and rescue
+     * text mode retain the traditional combined keyboard/COM1 console. */
+    bool separate = policy == POLICY_INSTALLED || (g_boot_desktop && access(PATH_STARTX, X_OK) == 0);
     FILE *f = fopen(PATH_TTYS, "r");
+    if (!f && g_sessions) return; /* Keep the active configuration on a failed reload. */
+    for (session_t *s = g_sessions; s; s = s->next) {
+        if (s->is_desktop || !strcmp(s->device, "serial")) separate = true;
+        s->flags = SE_OFF;
+    }
     if (!f) {
         printf(COLOR_YELLOW "[INIT] Warning: %s not found. Using default console configuration." COLOR_RESET "\n", PATH_TTYS);
         session_t *s1 = (session_t *)calloc(1, sizeof(session_t));
@@ -537,7 +545,7 @@ static void parse_ttys(void) {
         s1->next = g_sessions;
         g_sessions = s1;
 
-        if (!graphical) return;
+        if (!separate) return;
         session_t *s2 = (session_t *)calloc(1, sizeof(session_t));
         strcpy(s2->device, "serial");
         strcpy(s2->command, PATH_BSHELL);
@@ -607,7 +615,7 @@ static void parse_ttys(void) {
         int flags = SE_OFF;
         if (strcmp(status, "on") == 0) {
             flags |= SE_ON;
-        } else if (strcmp(status, "onifdesktop") == 0 && graphical) {
+        } else if (strcmp(status, "onifdesktop") == 0 && separate) {
             flags |= SE_ON | SE_IFEXISTS;
         } else if (strcmp(status, "onifexists") == 0) {
             flags |= (SE_ON | SE_IFEXISTS);
@@ -620,13 +628,18 @@ static void parse_ttys(void) {
             flags |= SE_SECURE;
         }
 
-        session_t *s = (session_t *)calloc(1, sizeof(session_t));
-        strncpy(s->device, dev, sizeof(s->device) - 1);
+        session_t *s = g_sessions;
+        while (s && strcmp(s->device, dev)) s = s->next;
+        if (!s) {
+            s = calloc(1, sizeof(*s));
+            if (!s) break;
+            strcpy(s->device, dev);
+            s->next = g_sessions;
+            g_sessions = s;
+        }
         strncpy(s->command, cmd, sizeof(s->command) - 1);
         strncpy(s->type, type[0] ? type : "xterm-256color", sizeof(s->type) - 1);
         s->flags = flags;
-        s->next = g_sessions;
-        g_sessions = s;
     }
     fclose(f);
 }
@@ -636,6 +649,10 @@ static void parse_ttys(void) {
 /* ========================================================================= */
 
 static init_state_t state_single_user(void) {
+    if (policy == POLICY_INSTALLED) {
+        g_boot_desktop = false;
+        return STATE_READ_TTYS;
+    }
     printf("\n" COLOR_YELLOW "========================================================" COLOR_RESET "\n");
     printf("  " COLOR_BOLD COLOR_RED "[INIT] ENTERING SINGLE-USER MAINTENANCE MODE" COLOR_RESET "\n");
     printf("  " COLOR_WHITE "Type 'exit' to boot into multi-user mode." COLOR_RESET "\n");
@@ -752,7 +769,7 @@ static init_state_t state_read_ttys(void) {
     parse_ttys();
 
     for (session_t *s = g_sessions; s != NULL; s = s->next) {
-        if ((s->flags & SE_ON) && s->pid == 0) {
+        if ((s->flags & SE_ON) && s->pid == 0 && !s->retry_at) {
             if (g_boot_desktop && strcmp(s->device, "console") == 0 && access(PATH_STARTX, X_OK) == 0) {
                 s->is_desktop = true;
                 g_boot_desktop = false;
@@ -836,62 +853,38 @@ static init_state_t state_multi_user(void) {
             }
         }
 
-        /* Wait for any child process or orphan */
-        int status = 0;
-        pid_t pid = waitpid(-1, &status, 0);
-        if (pid > 0) {
-            session_t *sp = find_session_by_pid(pid);
-            if (sp) {
-                sp->pid = 0;
-                time_t now = time(NULL);
-
-                if (now - sp->started < GETTY_SPACING) {
-                    sp->respawn_count++;
-                } else {
-                    sp->respawn_count = 0;
-                }
-
-                if (sp->is_desktop) {
-                    /* Desktop session terminated -> clean transition to console TTY shell */
-                    sp->is_desktop = false;
-                    sp->respawn_count = 0;
-                    printf(COLOR_CYAN "[INIT] Graphical desktop session terminated. Dropping to console TTY shell (%s)..." COLOR_RESET "\n",
-                           sp->command);
-                    start_session(sp);
-                } else {
-                    if (sp->respawn_count >= GETTY_NSPACE) {
-                        printf(COLOR_RED "[INIT] Alert: Session on %s respawning too rapidly! Throttling for %d seconds." COLOR_RESET "\n",
-                               sp->device, GETTY_SLEEP);
-                        sleep(GETTY_SLEEP);
-                        sp->respawn_count = 0;
-                    }
-
-                    if (sp->flags & SE_ON) {
-                        printf(COLOR_YELLOW "[INIT] Session on %s (PID %d) terminated. Respawning..." COLOR_RESET "\n",
-                               sp->device, pid);
-                        start_session(sp);
-                    }
-                }
-            }
-            /* Orphaned child reaped successfully! */
+        /* One reap path for managers and orphans. Backoff is per terminal:
+         * a missing executable must not stall PID 1 or the other login. */
+        bool delayed = false;
+        time_t now = time(NULL);
+        for (session_t *s = g_sessions; s; s = s->next) {
+            if (!(s->flags & SE_ON) || s->pid || !s->retry_at) continue;
+            if (now >= s->retry_at) start_session(s);
+            if (s->retry_at) delayed = true;
         }
-
-        /* Non-blocking drain for any additional zombies */
-        while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
-            session_t *s = find_session_by_pid(pid);
-            if (s) {
-                s->pid = 0;
-                if (s->is_desktop) {
-                    s->is_desktop = false;
-                    s->respawn_count = 0;
-                    printf(COLOR_CYAN "[INIT] Graphical desktop session terminated. Dropping to console TTY shell (%s)..." COLOR_RESET "\n",
-                           s->command);
-                    start_session(s);
-                } else if (s->flags & SE_ON) {
-                    start_session(s);
-                }
-            }
+        int status;
+        pid_t pid = waitpid(-1, &status, delayed ? WNOHANG : 0);
+        if (pid <= 0) {
+            if (!pid || errno == ECHILD) usleep(100000);
+            continue;
         }
+        session_t *sp = find_session_by_pid(pid);
+        if (!sp) continue;
+        revoke_session(pid);
+        sp->pid = 0;
+        if (!(sp->flags & SE_ON)) continue;
+        now = time(NULL);
+        if (now - sp->started < GETTY_SPACING) ++sp->respawn_count;
+        else sp->respawn_count = 0;
+        if (sp->running_desktop) {
+            sp->is_desktop = false;
+            printf("[INIT] Graphical session ended. Returning to %s on %s.\n", session_command(sp), sp->device);
+        }
+        if (sp->respawn_count >= GETTY_NSPACE) {
+            sp->retry_at = now + GETTY_SLEEP;
+            sp->respawn_count = 0;
+            fprintf(stderr, "[INIT] Delaying restart on %s for %d seconds\n", sp->device, GETTY_SLEEP);
+        } else start_session(sp);
     }
 }
 
@@ -900,7 +893,7 @@ static init_state_t state_clean_ttys(void) {
     parse_ttys();
 
     for (session_t *s = g_sessions; s != NULL; s = s->next) {
-        if ((s->flags & SE_ON) && s->pid == 0) {
+        if ((s->flags & SE_ON) && s->pid == 0 && !s->retry_at) {
             start_session(s);
         } else if (!(s->flags & SE_ON) && s->pid > 0) {
             kill(s->pid, SIGHUP);
@@ -1154,7 +1147,7 @@ int main(int argc, char *argv[]) {
     init_state_t state = STATE_RUNCOM;
     /* Probe the active root after the pivot/exec: the ESP contains only the
      * rescue environment, while the installed root owns the session policy. */
-    g_boot_desktop = is_desktop_configured();
+    g_boot_desktop = policy != POLICY_RESCUE && is_desktop_configured();
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "single") == 0) {
@@ -1169,7 +1162,7 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "-gui") == 0 ||
                    strcmp(argv[i], "gui") == 0 || strcmp(argv[i], "desktop") == 0 ||
                    strcmp(argv[i], "5") == 0) {
-            g_boot_desktop = true;
+            g_boot_desktop = policy != POLICY_RESCUE;
         }
     }
 

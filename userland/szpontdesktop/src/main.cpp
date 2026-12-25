@@ -224,15 +224,15 @@ private:
     }
 
     void logout() {
+        if (logout_pending_) return;
         if (wm_.clients().empty()) { app_.quit(); return; }
         for (const auto &window : wm_.clients()) wm_.close_window(window.get());
-        panel_.report("Close open applications to sign out");
+        panel_.report("Signing out…");
         logout_pending_ = true;
         app_.set_timeout(2500, [this]() {
             if (!logout_pending_) return;
             logout_pending_ = false;
-            if (wm_.clients().empty()) app_.quit();
-            else panel_.report("Session kept open");
+            app_.quit();
         });
     }
 

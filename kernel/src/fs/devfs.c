@@ -76,57 +76,15 @@ static ssize_t devfs_zero_write(vfs_node_t *node, off_t offset, size_t size, con
     return (ssize_t)size;
 }
 
-/* /dev/serial */
-static ssize_t devfs_serial_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
-    UNUSED(node);
-    UNUSED(offset);
-    if (!buffer || size == 0)
-        return 0;
-
-    while (!serial_received()) {
-        process_t *curr = sched_get_current_process();
-        thread_t *self = sched_get_current_thread();
-        uint32_t pend = curr ? curr->pending_signals : 0;
-        uint32_t mask = 0;
-        if (self) {
-            pend |= self->thread_pending;
-            mask = self->blocked_signals;
-        }
-        if (pend & ~mask) {
-            return -4; /* -EINTR */
-        }
-        thread_sleep(2);
-    }
-
-    char *buf = (char *)buffer;
-    buf[0] = (char)inb(COM1_PORT);
-    size_t count = 1;
-    while (count < size && serial_received()) {
-        buf[count++] = (char)inb(COM1_PORT);
-    }
-    return (ssize_t)count;
-}
-
-static ssize_t devfs_serial_write(vfs_node_t *node, off_t offset, size_t size, const void *buffer) {
-    UNUSED(node);
-    UNUSED(offset);
-    if (buffer && size > 0) {
-        serial_write((const char *)buffer, size);
-    }
-    return (ssize_t)size;
-}
-
-/* /dev/tty & /dev/console */
+/* The serial terminal has its own line buffer, termios and foreground job. */
 static ssize_t devfs_tty_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
-    UNUSED(node);
     UNUSED(offset);
-    return tty_read(buffer, size);
+    return tty_read(buffer, size, node->ops == &g_serial_ops);
 }
 
 static ssize_t devfs_tty_write(vfs_node_t *node, off_t offset, size_t size, const void *buffer) {
-    UNUSED(node);
     UNUSED(offset);
-    return tty_write(buffer, size);
+    return tty_write(buffer, size, node->ops == &g_serial_ops);
 }
 
 static int devfs_tty_open(vfs_node_t *node, uint32_t flags) {
@@ -136,8 +94,14 @@ static int devfs_tty_open(vfs_node_t *node, uint32_t flags) {
 }
 
 static int devfs_tty_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
-    UNUSED(node);
-    return tty_ioctl(request, (void *)arg);
+    return tty_ioctl(request, (void *)arg, node->ops == &g_serial_ops);
+}
+
+static short devfs_tty_poll(file_descriptor_t *file, short events) {
+    short ready = events & (POLLOUT | POLLWRNORM);
+    if ((events & (POLLIN | POLLRDNORM)) && tty_has_input(file->node->ops == &g_serial_ops))
+        ready |= events & (POLLIN | POLLRDNORM);
+    return ready;
 }
 
 /* /dev/psaux (PS/2 Mouse) */
@@ -694,15 +658,17 @@ void devfs_init(void) {
     g_zero_ops.read = devfs_zero_read;
     g_zero_ops.write = devfs_zero_write;
 
-    g_serial_ops.read = devfs_serial_read;
-    g_serial_ops.write = devfs_serial_write;
+    g_serial_ops.read = devfs_tty_read;
+    g_serial_ops.write = devfs_tty_write;
     g_serial_ops.open = devfs_tty_open;
     g_serial_ops.ioctl = devfs_tty_ioctl;
+    g_serial_ops.poll = devfs_tty_poll;
 
     g_tty_ops.read = devfs_tty_read;
     g_tty_ops.write = devfs_tty_write;
     g_tty_ops.open = devfs_tty_open;
     g_tty_ops.ioctl = devfs_tty_ioctl;
+    g_tty_ops.poll = devfs_tty_poll;
 
     g_psaux_ops.read = devfs_psaux_read;
     g_psaux_ops.write = devfs_psaux_write;
@@ -749,6 +715,7 @@ void devfs_init(void) {
     serial_dev->rdev = (4 << 8) | 64;
     serial_dev->ops = &g_serial_ops;
     devfs_register_device("serial", serial_dev);
+    tty_register_poll_node(serial_dev);
 
     vfs_node_t *tty_dev = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     tty_dev->flags = VFS_TYPE_CHARDEVICE;

@@ -14,6 +14,7 @@ BIN_PROGS := \
     $(ROOTFS_DIR)/bin/ifconfig \
     $(ROOTFS_DIR)/bin/insmod \
     $(ROOTFS_DIR)/bin/kill \
+    $(ROOTFS_DIR)/bin/login \
     $(ROOTFS_DIR)/bin/ls \
     $(ROOTFS_DIR)/bin/lsmod \
     $(ROOTFS_DIR)/bin/mkdir \

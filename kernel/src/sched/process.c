@@ -602,7 +602,7 @@ int process_send_signal(process_t *proc, int sig) {
 
     proc->pending_signals |= (1U << sig);
     signalfd_notify(proc, sig);
-    uintptr_t handler = proc->signal_handlers[sig];
+    uintptr_t handler = sig == SIGKILL ? SIG_DFL : proc->signal_handlers[sig];
 
     if (handler == SIG_IGN ||
         ((sig == SIGCHLD || sig == SIGWINCH || sig == SIGURG) && handler == SIG_DFL)) {
@@ -1180,6 +1180,29 @@ int process_tgkill(pid_t tgid, tid_t tid, int sig) {
         return process_send_signal(target_proc, sig);
     /* Wake waiters so a thread blocked in waitpid re-evaluates EINTR. */
     wait_queue_wake_all(&target_proc->wait_child);
+    return 0;
+}
+
+/* A terminal emulator can start new POSIX sessions. Revoke by inherited
+ * membership, never by uid (the same user can be logged in elsewhere). */
+int process_revoke_scope(pid_t leader) {
+    pid_t targets[64];
+    size_t count;
+    do {
+        count = 0;
+        spinlock_acquire(&g_process_lock);
+        list_node_t *pos;
+        list_for_each(pos, &g_process_list) {
+            process_t *p = container_of(pos, process_t, proc_list_node);
+            if (p->status == PROCESS_ACTIVE && (p->terminal_scope == leader || p->login_scope == leader)) {
+                targets[count++] = p->pid;
+                if (count == sizeof(targets) / sizeof(targets[0])) break;
+            }
+        }
+        spinlock_release(&g_process_lock);
+        /* Signal teardown closes descriptors and may itself take the lock. */
+        for (size_t i = 0; i < count; ++i) process_kill(targets[i], SIGKILL);
+    } while (count);
     return 0;
 }
 

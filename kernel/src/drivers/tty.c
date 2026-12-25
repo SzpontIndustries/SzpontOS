@@ -20,10 +20,23 @@
 
 #define TTY_LINE_BUF_SIZE 4096
 
-static termios_t g_tty_termios;
-static winsize_t g_tty_winsize;
+typedef struct {
+    termios_t termios;
+    winsize_t winsize;
+    pid_t foreground;
+    char line[TTY_LINE_BUF_SIZE];
+    size_t len, pos;
+    bool ready;
+} tty_state_t;
+
+static tty_state_t console, serial;
+static bool separate_serial;
 static spinlock_t g_tty_lock = SPINLOCK_INIT;
-static pid_t g_tty_fg_pgrp = 1;
+
+bool tty_serial_separate(void) {
+    return __atomic_load_n(&separate_serial, __ATOMIC_ACQUIRE);
+}
+
 static wait_queue_t g_tty_waitq;
 static vfs_node_t *g_tty_poll_nodes[8];
 static size_t g_tty_poll_node_count = 0;
@@ -46,66 +59,58 @@ static inline bool tty_get_user(void *dst, const void *src, size_t len) {
     return true;
 }
 
-/* Canonical line buffer */
-static char g_canon_buf[TTY_LINE_BUF_SIZE];
-static size_t g_canon_len = 0;
-static size_t g_canon_pos = 0;
-static bool g_line_ready = false;
 static int g_kbd_mode = 1; /* 1 = K_XLATE, 0 = K_RAW, 2 = K_MEDIUMRAW */
 
-static void tty_echo_char(char c) {
-    if (c == '\n') {
-        fb_console_putc('\r');
-        fb_console_putc('\n');
-        serial_putc('\r');
-        serial_putc('\n');
-    } else if (c == '\b') {
-        fb_console_putc('\b');
-        fb_console_putc(' ');
-        fb_console_putc('\b');
-        serial_putc('\b');
-        serial_putc(' ');
-        serial_putc('\b');
-    } else if ((uint8_t)c >= 32 || c == '\t') {
-        fb_console_putc(c);
-        serial_putc(c);
-    }
+static void tty_output(tty_state_t *tty, char c) {
+    if (tty == &console) fb_console_putc(c);
+    /* Keep graphical boot diagnostics visible on headless machines. */
+    if (tty == &serial || !tty_serial_separate() || fb_is_graphics_mode()) serial_putc(c);
 }
 
-static void tty_echo_str(const char *s) {
-    while (*s) {
-        tty_echo_char(*s++);
+static void tty_echo_char(tty_state_t *tty, char c) {
+    if (c == '\n' && tty == &console) fb_console_putc('\r');
+    if (c == '\b') {
+        tty_output(tty, '\b');
+        tty_output(tty, ' ');
     }
+    if ((uint8_t)c >= 32 || c == '\t' || c == '\n' || c == '\b') tty_output(tty, c);
+}
+
+static void tty_echo_str(tty_state_t *tty, const char *s) {
+    while (*s) tty_echo_char(tty, *s++);
 }
 
 void tty_init(void) {
+    tty_state_t *tty = &console;
+    tty->foreground = 1;
     spinlock_init(&g_tty_lock);
     wait_queue_init(&g_tty_waitq);
 
     /* Setup standard default POSIX termios flags */
-    g_tty_termios.c_iflag = TTY_IFLAG_ICRNL;
-    g_tty_termios.c_oflag = TTY_OFLAG_OPOST | TTY_OFLAG_ONLCR;
-    g_tty_termios.c_lflag = TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_ECHO | TTY_LFLAG_ECHOE | TTY_LFLAG_ECHOK;
+    tty->termios.c_iflag = TTY_IFLAG_ICRNL;
+    tty->termios.c_oflag = TTY_OFLAG_OPOST | TTY_OFLAG_ONLCR;
+    tty->termios.c_lflag = TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_ECHO | TTY_LFLAG_ECHOE | TTY_LFLAG_ECHOK;
 
-    memset(g_tty_termios.c_cc, 0, sizeof(g_tty_termios.c_cc));
-    g_tty_termios.c_cc[TTY_VINTR] = 0x03;  /* Ctrl+C */
-    g_tty_termios.c_cc[TTY_VQUIT] = 0x1C;  /* Ctrl+\ */
-    g_tty_termios.c_cc[TTY_VERASE] = 0x7F; /* Backspace / DEL */
-    g_tty_termios.c_cc[TTY_VKILL] = 0x15;  /* Ctrl+U */
-    g_tty_termios.c_cc[TTY_VEOF] = 0x04;   /* Ctrl+D */
-    g_tty_termios.c_cc[TTY_VSUSP] = 0x1A;  /* Ctrl+Z */
-    g_tty_termios.c_cc[TTY_VTIME] = 0;
-    g_tty_termios.c_cc[TTY_VMIN] = 1;
+    memset(tty->termios.c_cc, 0, sizeof(tty->termios.c_cc));
+    tty->termios.c_cc[TTY_VINTR] = 0x03;  /* Ctrl+C */
+    tty->termios.c_cc[TTY_VQUIT] = 0x1C;  /* Ctrl+\ */
+    tty->termios.c_cc[TTY_VERASE] = 0x7F; /* Backspace / DEL */
+    tty->termios.c_cc[TTY_VKILL] = 0x15;  /* Ctrl+U */
+    tty->termios.c_cc[TTY_VEOF] = 0x04;   /* Ctrl+D */
+    tty->termios.c_cc[TTY_VSUSP] = 0x1A;  /* Ctrl+Z */
+    tty->termios.c_cc[TTY_VTIME] = 0;
+    tty->termios.c_cc[TTY_VMIN] = 1;
 
-    g_tty_winsize.ws_row = 25;
-    g_tty_winsize.ws_col = 80;
-    g_tty_winsize.ws_xpixel = 1280;
-    g_tty_winsize.ws_ypixel = 960;
+    tty->winsize.ws_row = 25;
+    tty->winsize.ws_col = 80;
+    tty->winsize.ws_xpixel = 1280;
+    tty->winsize.ws_ypixel = 960;
 
-    g_canon_len = 0;
-    g_canon_pos = 0;
-    g_line_ready = false;
+    tty->len = 0;
+    tty->pos = 0;
+    tty->ready = false;
 
+    serial = console;
     klog_info("UNIX TTY: Driver initialized with canonical line discipline and signal support");
 }
 
@@ -128,28 +133,32 @@ void tty_notify_input(void) {
     }
 }
 
-void tty_flush(void) {
+static void flush_line(tty_state_t *tty) {
     uint64_t flags;
     spinlock_acquire_irqsave(&g_tty_lock, &flags);
-    g_canon_len = 0;
-    g_canon_pos = 0;
-    g_line_ready = false;
+    memset(tty->line, 0, sizeof(tty->line));
+    tty->len = 0;
+    tty->pos = 0;
+    tty->ready = false;
     spinlock_release_irqrestore(&g_tty_lock, flags);
 }
 
-static char tty_get_raw_key(void) {
+void tty_flush(void) {
+    flush_line(&console);
+}
+
+static bool input_available(tty_state_t *tty) {
+    return tty == &serial ? serial_received() : keyboard_has_char();
+}
+
+static char tty_get_raw_key(tty_state_t *tty) {
     while (1) {
-        if (keyboard_has_char()) {
-            return keyboard_getc();
-        }
-        if (serial_received()) {
-            return serial_getc();
-        }
+        if (input_available(tty)) return tty == &serial ? serial_getc() : keyboard_getc();
         thread_t *curr = sched_get_current_thread();
         if (curr) {
             wait_node_t wn;
             wait_queue_prepare(&g_tty_waitq, &wn, NULL);
-            if (keyboard_has_char() || serial_received()) {
+            if (input_available(tty)) {
                 wait_queue_cancel(&g_tty_waitq, &wn);
                 continue;
             }
@@ -160,23 +169,26 @@ static char tty_get_raw_key(void) {
     }
 }
 
-ssize_t tty_read(void *buffer, size_t count) {
+ssize_t tty_read(void *buffer, size_t count, bool uart) {
+    tty_state_t *tty = uart ? &serial : &console;
     if (!buffer || count == 0)
         return 0;
 
-    if (g_kbd_mode == 4) { /* K_OFF */
+    if (tty == &console && g_kbd_mode == 4) { /* K_OFF */
         return -11; /* -EAGAIN */
     }
 
     /* Raw / Medium-Raw scancode mode (used by Xorg kbd_drv) */
-    if (g_kbd_mode == 0 || g_kbd_mode == 2) {
+    if (tty == &console && (g_kbd_mode == 0 || g_kbd_mode == 2)) {
         if (!keyboard_has_raw_scancode()) {
             return -11; /* -EAGAIN */
         }
         size_t nread = 0;
         uint8_t *dst = (uint8_t *)buffer;
         while (nread < count && keyboard_has_raw_scancode()) {
-            dst[nread++] = keyboard_get_raw_scancode();
+            uint8_t code = keyboard_get_raw_scancode();
+            if (!tty_put_user(dst + nread, &code, 1)) return -14;
+            ++nread;
         }
         return (ssize_t)nread;
     }
@@ -184,54 +196,49 @@ ssize_t tty_read(void *buffer, size_t count) {
     char *buf = (char *)buffer;
 
     /* Raw Mode (ICANON disabled) */
-    if (!(g_tty_termios.c_lflag & TTY_LFLAG_ICANON)) {
+    if (!(tty->termios.c_lflag & TTY_LFLAG_ICANON)) {
         size_t nread = 0;
         while (nread < count) {
-            char c = tty_get_raw_key();
+            char c = tty_get_raw_key(tty);
 
             /* Check Signals if ISIG enabled (suppressed in graphics mode) */
-            if ((g_tty_termios.c_lflag & TTY_LFLAG_ISIG) && !fb_is_graphics_mode()) {
+            if ((tty->termios.c_lflag & TTY_LFLAG_ISIG) && (uart || !fb_is_graphics_mode())) {
                 int sig = 0;
-                if (c == (char)g_tty_termios.c_cc[TTY_VINTR]) {
+                if (c == (char)tty->termios.c_cc[TTY_VINTR]) {
                     sig = SIGINT;
-                } else if (c == (char)g_tty_termios.c_cc[TTY_VSUSP]) {
+                } else if (c == (char)tty->termios.c_cc[TTY_VSUSP]) {
                     sig = SIGTSTP;
-                } else if (c == (char)g_tty_termios.c_cc[TTY_VQUIT]) {
+                } else if (c == (char)tty->termios.c_cc[TTY_VQUIT]) {
                     sig = SIGQUIT;
                 }
 
                 if (sig != 0) {
-                    if (g_tty_fg_pgrp > 1) {
-                        process_signal_pgrp(g_tty_fg_pgrp, sig);
-                    } else {
-                        process_t *fg = process_get_foreground();
-                        if (fg)
-                            process_send_signal(fg, sig);
-                    }
+                    if (tty->foreground > 1) process_signal_pgrp(tty->foreground, sig);
                     continue;
                 }
             }
 
             /* ICRNL / INLCR / IGNCR Input Transformations */
             if (c == '\r') {
-                if (g_tty_termios.c_iflag & TTY_IFLAG_IGNCR) {
+                if (tty->termios.c_iflag & TTY_IFLAG_IGNCR) {
                     continue;
                 }
-                if (g_tty_termios.c_iflag & TTY_IFLAG_ICRNL) {
+                if (tty->termios.c_iflag & TTY_IFLAG_ICRNL) {
                     c = '\n';
                 }
             } else if (c == '\n') {
-                if (g_tty_termios.c_iflag & TTY_IFLAG_INLCR) {
+                if (tty->termios.c_iflag & TTY_IFLAG_INLCR) {
                     c = '\r';
                 }
             }
 
-            if (g_tty_termios.c_lflag & TTY_LFLAG_ECHO) {
-                tty_echo_char(c);
+            if (tty->termios.c_lflag & TTY_LFLAG_ECHO) {
+                tty_echo_char(tty, c);
             }
 
-            buf[nread++] = c;
-            if (nread >= count || !keyboard_has_char()) {
+            if (!tty_put_user(buf + nread, &c, 1)) return -14;
+            ++nread;
+            if (nread >= count || !input_available(tty)) {
                 break;
             }
         }
@@ -239,81 +246,75 @@ ssize_t tty_read(void *buffer, size_t count) {
     }
 
     /* Canonical Mode (ICANON enabled) */
-    while (!g_line_ready) {
-        char c = tty_get_raw_key();
+    while (!tty->ready) {
+        char c = tty_get_raw_key(tty);
 
         /* Signal checks (suppressed in graphics mode) */
-        if ((g_tty_termios.c_lflag & TTY_LFLAG_ISIG) && !fb_is_graphics_mode()) {
+        if ((tty->termios.c_lflag & TTY_LFLAG_ISIG) && (uart || !fb_is_graphics_mode())) {
             int sig = 0;
             const char *echo_str = NULL;
-            if (c == (char)g_tty_termios.c_cc[TTY_VINTR]) { /* Ctrl+C */
+            if (c == (char)tty->termios.c_cc[TTY_VINTR]) { /* Ctrl+C */
                 sig = SIGINT;
                 echo_str = "^C\n";
-                g_canon_len = 0;
-                g_canon_pos = 0;
-            } else if (c == (char)g_tty_termios.c_cc[TTY_VSUSP]) { /* Ctrl+Z */
+                tty->len = 0;
+                tty->pos = 0;
+            } else if (c == (char)tty->termios.c_cc[TTY_VSUSP]) { /* Ctrl+Z */
                 sig = SIGTSTP;
                 echo_str = "^Z\n";
-            } else if (c == (char)g_tty_termios.c_cc[TTY_VQUIT]) { /* Ctrl+\ */
+            } else if (c == (char)tty->termios.c_cc[TTY_VQUIT]) { /* Ctrl+\ */
                 sig = SIGQUIT;
                 echo_str = "^\\\n";
             }
 
             if (sig != 0) {
-                if (g_tty_fg_pgrp > 1) {
-                    process_signal_pgrp(g_tty_fg_pgrp, sig);
-                } else {
-                    process_t *fg = process_get_foreground();
-                    if (fg)
-                        process_send_signal(fg, sig);
-                }
-                if (echo_str && (g_tty_termios.c_lflag & TTY_LFLAG_ECHO)) {
-                    tty_echo_str(echo_str);
+                if (tty->foreground > 1) process_signal_pgrp(tty->foreground, sig);
+                if (echo_str && (tty->termios.c_lflag & TTY_LFLAG_ECHO)) {
+                    tty_echo_str(tty, echo_str);
                 }
                 continue;
             }
         }
 
         /* EOF (Ctrl+D) */
-        if (c == (char)g_tty_termios.c_cc[TTY_VEOF]) {
-            if (g_canon_len == 0) {
+        if (c == (char)tty->termios.c_cc[TTY_VEOF]) {
+            if (tty->len == 0) {
                 return 0; /* EOF */
             }
-            g_line_ready = true;
+            tty->ready = true;
             break;
         }
 
         /* Enter / Return */
         if (c == '\r' || c == '\n') {
-            if (g_tty_termios.c_iflag & TTY_IFLAG_ICRNL)
+            if (tty->termios.c_iflag & TTY_IFLAG_ICRNL)
                 c = '\n';
-            if (g_canon_len < TTY_LINE_BUF_SIZE - 1) {
-                g_canon_buf[g_canon_len++] = '\n';
+            if (tty->len < TTY_LINE_BUF_SIZE - 1) {
+                tty->line[tty->len++] = '\n';
             }
-            if (g_tty_termios.c_lflag & TTY_LFLAG_ECHO) {
-                tty_echo_char('\n');
+            if (tty->termios.c_lflag & TTY_LFLAG_ECHO) {
+                tty_echo_char(tty, '\n');
             }
-            g_line_ready = true;
+            tty->ready = true;
             break;
         }
 
         /* Backspace / Erase */
-        if (c == '\b' || c == 0x7F || c == (char)g_tty_termios.c_cc[TTY_VERASE]) {
-            if (g_canon_len > 0) {
-                g_canon_len--;
-                if (g_tty_termios.c_lflag & TTY_LFLAG_ECHO) {
-                    tty_echo_char('\b');
+        if (c == '\b' || c == 0x7F || c == (char)tty->termios.c_cc[TTY_VERASE]) {
+            if (tty->len > 0) {
+                tty->len--;
+                if (tty->termios.c_lflag & TTY_LFLAG_ECHO) {
+                    tty_echo_char(tty, '\b');
                 }
             }
             continue;
         }
 
         /* Kill Line (Ctrl+U) */
-        if (c == (char)g_tty_termios.c_cc[TTY_VKILL]) {
-            while (g_canon_len > 0) {
-                g_canon_len--;
-                if (g_tty_termios.c_lflag & TTY_LFLAG_ECHO) {
-                    tty_echo_char('\b');
+        if (c == (char)tty->termios.c_cc[TTY_VKILL]) {
+            while (tty->len > 0) {
+                tty->len--;
+                if (tty->termios.c_lflag & TTY_LFLAG_ECHO) {
+                    tty_echo_char(tty, '\b');
                 }
             }
             continue;
@@ -321,76 +322,77 @@ ssize_t tty_read(void *buffer, size_t count) {
 
         /* Word Erase (Ctrl+W) */
         if (c == 0x17) {
-            while (g_canon_len > 0 && g_canon_buf[g_canon_len - 1] == ' ') {
-                g_canon_len--;
-                if (g_tty_termios.c_lflag & TTY_LFLAG_ECHO)
-                    tty_echo_char('\b');
+            while (tty->len > 0 && tty->line[tty->len - 1] == ' ') {
+                tty->len--;
+                if (tty->termios.c_lflag & TTY_LFLAG_ECHO)
+                    tty_echo_char(tty, '\b');
             }
-            while (g_canon_len > 0 && g_canon_buf[g_canon_len - 1] != ' ') {
-                g_canon_len--;
-                if (g_tty_termios.c_lflag & TTY_LFLAG_ECHO)
-                    tty_echo_char('\b');
+            while (tty->len > 0 && tty->line[tty->len - 1] != ' ') {
+                tty->len--;
+                if (tty->termios.c_lflag & TTY_LFLAG_ECHO)
+                    tty_echo_char(tty, '\b');
             }
             continue;
         }
 
         /* Regular printable character */
-        if (g_canon_len < TTY_LINE_BUF_SIZE - 1) {
-            g_canon_buf[g_canon_len++] = c;
-            if (g_tty_termios.c_lflag & TTY_LFLAG_ECHO) {
-                tty_echo_char(c);
+        if (tty->len < TTY_LINE_BUF_SIZE - 1) {
+            tty->line[tty->len++] = c;
+            if (tty->termios.c_lflag & TTY_LFLAG_ECHO) {
+                tty_echo_char(tty, c);
             }
         }
     }
 
     /* Copy from canonical line buffer to user buffer */
-    size_t remaining = g_canon_len - g_canon_pos;
+    size_t remaining = tty->len - tty->pos;
     size_t to_copy = count < remaining ? count : remaining;
 
-    memcpy(buf, g_canon_buf + g_canon_pos, to_copy);
-    g_canon_pos += to_copy;
+    if (!tty_put_user(buf, tty->line + tty->pos, to_copy)) return -14;
+    memset(tty->line + tty->pos, 0, to_copy);
+    tty->pos += to_copy;
 
-    if (g_canon_pos >= g_canon_len) {
-        g_canon_len = 0;
-        g_canon_pos = 0;
-        g_line_ready = false;
+    if (tty->pos >= tty->len) {
+        tty->len = 0;
+        tty->pos = 0;
+        tty->ready = false;
     }
 
     return (ssize_t)to_copy;
 }
 
-ssize_t tty_write(const void *buffer, size_t count) {
+ssize_t tty_write(const void *buffer, size_t count, bool uart) {
+    tty_state_t *tty = uart ? &serial : &console;
     if (!buffer || count == 0)
         return 0;
-    const char *str = (const char *)buffer;
+    char chunk[256];
 
     for (size_t i = 0; i < count; i++) {
-        char c = str[i];
+        size_t index = i % sizeof(chunk);
+        if (!index && !tty_get_user(chunk, (const char *)buffer + i, MIN(count - i, sizeof(chunk)))) return -14;
+        char c = chunk[index];
         if (c == '\a') {
             speaker_beep(800, 50); /* Terminal Bell */
             continue;
         }
 
-        if (c == '\n' && (g_tty_termios.c_oflag & TTY_OFLAG_ONLCR)) {
-            fb_console_putc('\r');
-            fb_console_putc('\n');
-            serial_putc('\r');
-            serial_putc('\n');
-        } else {
-            fb_console_putc(c);
-            serial_putc(c);
+        if (c == '\n' && (tty->termios.c_oflag & TTY_OFLAG_ONLCR)) {
+            if (!uart) fb_console_putc('\r'); /* serial_putc translates LF itself */
         }
+        tty_output(tty, c);
     }
 
     return (ssize_t)count;
 }
 
-int tty_ioctl(uint64_t request, void *arg) {
+int tty_ioctl(uint64_t request, void *arg, bool uart) {
+    tty_state_t *tty = uart ? &serial : &console;
+    if (uart && (request >> 8) == 0x4b) return -25;
     switch (request) {
     case 0x5401: /* TCGETS */
         if (!arg)
             return -1;
-        if (!tty_put_user(arg, &g_tty_termios, sizeof(termios_t)))
+        if (!tty_put_user(arg, &tty->termios, sizeof(termios_t)))
             return -14; /* -EFAULT */
         return 0;
 
@@ -399,8 +401,9 @@ int tty_ioctl(uint64_t request, void *arg) {
     case 0x5404: /* TCSETSF */
         if (!arg)
             return -1;
-        if (!tty_get_user(&g_tty_termios, arg, sizeof(termios_t)))
+        if (!tty_get_user(&tty->termios, arg, sizeof(termios_t)))
             return -14; /* -EFAULT */
+        if (request == 0x5404) flush_line(tty);
         return 0;
 
     case 0x5413: { /* TIOCGWINSZ */
@@ -408,11 +411,11 @@ int tty_ioctl(uint64_t request, void *arg) {
             return -1;
         size_t cols = fb_get_cols();
         size_t rows = fb_get_rows();
-        g_tty_winsize.ws_col = (cols > 0) ? (uint16_t)cols : 80;
-        g_tty_winsize.ws_row = (rows > 0) ? (uint16_t)rows : 24;
-        g_tty_winsize.ws_xpixel = (uint16_t)fb_get_width();
-        g_tty_winsize.ws_ypixel = (uint16_t)fb_get_height();
-        if (!tty_put_user(arg, &g_tty_winsize, sizeof(winsize_t)))
+        tty->winsize.ws_col = (cols > 0) ? (uint16_t)cols : 80;
+        tty->winsize.ws_row = (rows > 0) ? (uint16_t)rows : 24;
+        tty->winsize.ws_xpixel = (uint16_t)fb_get_width();
+        tty->winsize.ws_ypixel = (uint16_t)fb_get_height();
+        if (!tty_put_user(arg, &tty->winsize, sizeof(winsize_t)))
             return -14; /* -EFAULT */
         return 0;
     }
@@ -420,14 +423,14 @@ int tty_ioctl(uint64_t request, void *arg) {
     case 0x5414: /* TIOCSWINSZ */
         if (!arg)
             return -1;
-        if (!tty_get_user(&g_tty_winsize, arg, sizeof(winsize_t)))
+        if (!tty_get_user(&tty->winsize, arg, sizeof(winsize_t)))
             return -14; /* -EFAULT */
         return 0;
 
     case 0x540F: /* TIOCGPGRP */ {
         if (!arg)
             return -1;
-        pid_t pgrp = g_tty_fg_pgrp ? g_tty_fg_pgrp : 1;
+        pid_t pgrp = tty->foreground ? tty->foreground : 1;
         if (!tty_put_user(arg, &pgrp, sizeof(pid_t)))
             return -14; /* -EFAULT */
         return 0;
@@ -440,19 +443,20 @@ int tty_ioctl(uint64_t request, void *arg) {
         if (!tty_get_user(&pgrp, arg, sizeof(pid_t)))
             return -14; /* -EFAULT */
         if (pgrp > 0)
-            g_tty_fg_pgrp = pgrp;
+            tty->foreground = pgrp;
         return 0;
     }
 
     case 0x540E: /* TIOCSCTTY */ {
         process_t *curr = sched_get_current_process();
         if (curr) {
+            if (uart && !curr->euid) __atomic_store_n(&separate_serial, true, __ATOMIC_RELEASE);
             curr->has_ctty = true;
             if (!curr->ctty) {
-                curr->ctty = vfs_lookup("/dev/console");
+                curr->ctty = vfs_lookup(uart ? "/dev/serial" : "/dev/console");
             }
             if (curr->pgid > 1) {
-                g_tty_fg_pgrp = curr->pgid;
+                tty->foreground = curr->pgid;
             }
         }
         return 0;
@@ -470,7 +474,7 @@ int tty_ioctl(uint64_t request, void *arg) {
     case 0x541B: { /* FIONREAD */
         if (!arg)
             return -1;
-        int avail = (keyboard_has_char() || serial_received()) ? 1 : 0;
+        int avail = tty_has_input(uart) ? 1 : 0;
         if (!tty_put_user(arg, &avail, sizeof(int)))
             return -14; /* -EFAULT */
         return 0;
@@ -574,9 +578,13 @@ int tty_ioctl(uint64_t request, void *arg) {
     case 0x540B: { /* TCFLSH */
         int queue = (int)(uintptr_t)arg;
         if (queue == 0 /* TCIFLUSH */ || queue == 2 /* TCIOFLUSH */) {
-            tty_flush();
-            keyboard_flush();
-            keyboard_raw_flush();
+            flush_line(tty);
+            if (uart) {
+                for (int i = 0; i < 16 && serial_received(); ++i) (void)serial_getc();
+            } else {
+                keyboard_flush();
+                keyboard_raw_flush();
+            }
         }
         return 0;
     }
@@ -596,13 +604,14 @@ int tty_ioctl(uint64_t request, void *arg) {
     }
 }
 
-bool tty_has_input(void) {
-    if (g_kbd_mode == 0 || g_kbd_mode == 2)
+bool tty_has_input(bool uart) {
+    tty_state_t *tty = uart ? &serial : &console;
+    if (tty == &console && (g_kbd_mode == 0 || g_kbd_mode == 2))
         return keyboard_has_raw_scancode();
-    if (g_kbd_mode == 4)
+    if (tty == &console && g_kbd_mode == 4)
         return false; /* K_OFF */
-    if (g_canon_len > g_canon_pos || g_line_ready)
+    if (tty->len > tty->pos || tty->ready)
         return true;
-    return (keyboard_has_char() || serial_received());
+    return input_available(tty);
 }
 

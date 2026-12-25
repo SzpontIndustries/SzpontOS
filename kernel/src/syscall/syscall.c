@@ -26,6 +26,7 @@
 #include <drivers/usb.h>
 #include <drivers/block.h>
 #include <uapi/linux/szpont_block.h>
+#include <uapi/linux/szpont_session.h>
 #include <drivers/rtc.h>
 #include <drivers/random.h>
 #include <arch/x86_64/gdt.h>
@@ -247,7 +248,7 @@ static int64_t sys_read(int fd, void *buf, size_t count) {
                 while (!c) {
                     if (keyboard_has_char()) {
                         c = keyboard_getc();
-                    } else if (serial_received()) {
+                    } else if (!tty_serial_separate() && serial_received()) {
                         c = serial_getc();
                     } else {
                         __asm__ volatile("sti" ::: "memory");
@@ -1557,6 +1558,21 @@ static int64_t sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4
         return -3; /* -ESRCH */
 
     switch (option) {
+    case PR_SZPONT_TERMINAL:
+    case PR_SZPONT_LOGIN:
+    case PR_SZPONT_REVOKE:
+        if (proc->euid != 0) return -1;
+        if (arg3 || arg4 || arg5) return -22;
+        if (option == PR_SZPONT_REVOKE) {
+            if (arg2 <= 1 || arg2 > 0x7fffffff) return -22;
+            return process_revoke_scope((pid_t)arg2);
+        }
+        if (arg2 || proc->pid <= 1 || proc->login_scope) return -22;
+        if (option == PR_SZPONT_TERMINAL) {
+            if (proc->ppid != 1 || proc->terminal_scope) return -1;
+            proc->terminal_scope = proc->pid;
+        } else proc->login_scope = proc->pid;
+        return 0;
     case PR_SET_NAME: {
         char name[TASK_COMM_LEN];
         memset(name, 0, sizeof(name));
@@ -2071,6 +2087,8 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     child->ppid = parent->pid;
     child->pgid = parent->pgid;
     child->sid = parent->sid;
+    child->terminal_scope = parent->terminal_scope;
+    child->login_scope = parent->login_scope;
     child->has_ctty = parent->has_ctty;
     child->ctty = parent->ctty;
     child->uid = parent->uid;
@@ -3225,7 +3243,7 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
     if (request == SZPONT_BLK_GET_RESERVED_INFO || request == SZPONT_BLK_RESCAN_RESERVED ||
         request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT) return -9;
     if (fd == 0 || fd == 1 || fd == 2) {
-        return tty_ioctl(request, argp);
+        return tty_ioctl(request, argp, false);
     }
 
     return -9; /* -EBADF */
@@ -3452,11 +3470,6 @@ short vfs_poll_node(file_descriptor_t *fdesc, short events) {
     } else if (strncmp(node->name, "inotify:", 8) == 0) {
         if ((events & POLLIN) && inotify_has_pollin(node))
             revents |= POLLIN;
-    } else if (strncmp(node->name, "tty", 3) == 0 || strcmp(node->name, "console") == 0 || strcmp(node->name, "serial") == 0) {
-        if ((events & POLLIN) && tty_has_input())
-            revents |= POLLIN;
-        if (events & POLLOUT)
-            revents |= POLLOUT;
     } else if (strcmp(node->name, "card0") == 0 || strcmp(node->name, "renderD128") == 0 || strncmp(node->name, "dri/", 4) == 0) {
         if ((events & POLLIN) && drm_has_events())
             revents |= POLLIN;
@@ -3503,7 +3516,9 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
                     } else {
                         has_external = true;
                     }
-                    if (node->flags == VFS_TYPE_CHARDEVICE && (!node->ops || !node->ops->poll)) {
+                    /* COM1 has no RX interrupt, including when multiplexed onto the console. */
+                    if (node->flags == VFS_TYPE_CHARDEVICE && (!node->ops || !node->ops->poll ||
+                        !strcmp(node->name, "serial") || !strcmp(node->name, "console") || !strncmp(node->name, "tty", 3))) {
                         has_external = true;
                     } else if (node->flags == VFS_TYPE_SOCKET && node->device_data) {
                         socket_t *sk = (socket_t *)node->device_data;

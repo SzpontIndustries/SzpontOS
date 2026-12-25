@@ -31,7 +31,7 @@ MAX_PATH = MAX_COMPONENT + '/' + 'y' * 118
 MOUNT_DIRS = ('dev', 'proc', 'sys', 'tmp', 'run', 'rescue', 'mnt', 'var/run')
 
 # Mode, UID, GID and generator diagnostic (None means valid).
-BOOT_PATHS = ('etc', 'bin', 'bin/init')
+BOOT_PATHS = ('etc', 'bin', 'bin/init', 'bin/login')
 BOOT_CASES = (
     (0o755, 0, 0, None),
     (0o750, 0, 0, None),
@@ -111,7 +111,7 @@ def invalid_manifests():
                   'bin/sh/child', 'lib/libpthread.so/child', 'etc/fstab', 'etc/szpontinstall.commit',
                   'etc/szpontinstall.manifest', 'var/lib/xkb/server-0.xkm', 'var/log/Xorg.0.log'):
         yield None, [(name, 'd')]
-    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so', 'etc/rc', 'etc/ttys'):
+    for name in ('bin/init', 'bin/login', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so', 'etc/rc', 'etc/ttys'):
         yield name, []
         yield name, [(name, 'd')]
     yield 'bin/init', [('bin/init', 'l')]
@@ -215,12 +215,13 @@ class InstallerPayload(unittest.TestCase):
                         paths, base = set(desktop), set(subset)
                         self.assertEqual(manifest_count(live, 'desktop', full_iso=True), len(paths))
                         self.assertEqual(manifest_count(live, 'cli', full_iso=True), len(base))
-                        self.assertTrue({b'bin/init', b'bin/sh', b'usr/bin/rename', b'usr/bin/szpontinstall',
+                        self.assertTrue({b'bin/init', b'bin/login', b'bin/sh', b'usr/bin/rename', b'usr/bin/szpontinstall',
                                          b'lib/libszpontinstall.so'} <= base < paths)
                         self.assertFalse({b'usr/bin/startx', b'usr/bin/Xorg', b'usr/bin/szpontdesktop'} & base)
                     for name in ('rescue', 'newroot', 'run'):
                         self.assertIn(name.encode(), paths)
                         self.assertTrue(live.getmember(name).isdir())
+                    self.assertIn(b'bin/login', paths)
                     self.assertIn(b'usr/bin/szpontinstall', paths)
                     self.assertIn(b'lib/libszpontinstall.so', paths)
                     self.assertGreater(live.getmember('lib/libszpontinstall.so').size, 0)

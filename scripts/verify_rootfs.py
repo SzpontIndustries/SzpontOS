@@ -130,6 +130,7 @@ REQUIRED_DIRS = [
 
 REQUIRED_BINARIES = [
     "bin/init",
+    "bin/login",
     "bin/sh",
     "usr/bin/szpontdesktop",
     "usr/bin/szpontlogin",
@@ -255,7 +256,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
     libraries, configs = REQUIRED_LIBRARIES, REQUIRED_CONFIGS
     if cli:
         directories = ["bin", "dev", "etc/rc.d", "home", "home/szpont", "lib", "mnt", "proc", "sys", "tmp", "usr/tbin"]
-        binaries = ["bin/" + name for name in ("init", "sh", "cat", "chmod", "df", "hostname", "ls",
+        binaries = ["bin/" + name for name in ("init", "login", "sh", "cat", "chmod", "df", "hostname", "ls",
                                                "mkdir", "mount", "umount", "poweroff", "reboot", "sync", "uname")]
         binaries.extend(("usr/bin/rename", "usr/bin/szpontinstall"))
         libraries = ["lib/libc.so", "lib/libm.so", f"lib/{INSTALL_LIBRARY}"]

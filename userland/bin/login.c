@@ -1,0 +1,39 @@
+/* SzpontOS console login. PID 1 supervises this session through shell exit. */
+#include "../login_session.h"
+#include "../terminal_auth.h"
+
+int main(void) {
+    struct termios sane;
+    if (geteuid() || getsid(0) != getpid() || tcsetpgrp(STDIN_FILENO, getpgrp()) ||
+        tcgetattr(STDIN_FILENO, &sane)) return 1;
+    sane.c_iflag = ICRNL;
+    sane.c_oflag = OPOST | ONLCR;
+    sane.c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK;
+    sane.c_cc[VINTR] = 3;
+    sane.c_cc[VEOF] = 4;
+    sane.c_cc[VERASE] = 127;
+    sane.c_cc[VKILL] = 21;
+    sane.c_cc[VQUIT] = 28;
+    sane.c_cc[VSUSP] = 26;
+    if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &sane)) return 1;
+    char name[64];
+    for (;;) {
+        bool ok = terminal_line("login: ", name, sizeof(name), false) &&
+                  terminal_authenticate(name, "Password: ");
+        if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &sane)) return 1;
+        struct passwd *pw = ok ? getpwnam(name) : NULL;
+        if (pw && pw->pw_uid >= 1000) {
+            if (prepare_login_session(pw, false, false)) {
+                perror("login: cannot start session");
+                return 1;
+            }
+            char arg0[128];
+            if (snprintf(arg0, sizeof(arg0), "-%s", strrchr(pw->pw_shell, '/') + 1) >= (int)sizeof(arg0)) return 1;
+            execl(pw->pw_shell, arg0, (char *)NULL);
+            perror("login: cannot execute shell");
+            return 127;
+        }
+        fputs("Login incorrect\n", stderr);
+        sleep(2);
+    }
+}
