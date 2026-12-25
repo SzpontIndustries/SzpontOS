@@ -69,7 +69,7 @@ class DiskTimeouts(unittest.TestCase):
                   patch.object(subprocess, "run", side_effect=expire),
                   self.assertRaisesRegex(SystemExit, r"^FAIL M3 inspect: .*15s: debugfs .*stat .*?/etc") as error):
                 installer.qualify_m3(iso, iso.parent / "other.iso")
-            self.assertIn("Passed: preflight-install", str(error.exception))
+            self.assertIn("Passed: workspace-create, preflight-install", str(error.exception))
             self.assertIsInstance(error.exception.__cause__.__cause__, subprocess.TimeoutExpired)
 
 

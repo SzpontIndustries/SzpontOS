@@ -665,6 +665,68 @@ class M3Reporting(unittest.TestCase):
         self.now += 0.5
         raise RuntimeError('stopped')
 
+    def test_workspace_create_failure(self):
+        with patch.object(tempfile, 'TemporaryDirectory', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(SystemExit, '^FAIL M3 workspace-create: disk full'):
+                installer.qualify_m3(self.iso, self.test_iso)
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage'], report['error']),
+                         ('FAIL', 'workspace-create', 'disk full'))
+        failed, = report['stages']
+        self.assertEqual((failed['name'], failed['status'], failed['error']),
+                         ('workspace-create', 'FAIL', 'disk full'))
+        for name, step in self.steps.items():
+            if name != 'm3_preflight':
+                step.assert_not_called()
+        self.assertNotIn('PASS M3', self.output.getvalue())
+
+    def test_workspace_cleanup_failure(self):
+        self.steps['preflight'].side_effect = self.preflight
+        with patch.object(tempfile.TemporaryDirectory, 'cleanup', side_effect=OSError('remove denied')) as cleanup:
+            with self.assertRaisesRegex(SystemExit, '^FAIL M3 workspace-cleanup: remove denied'):
+                installer.qualify_m3(self.iso, self.test_iso)
+        cleanup.assert_called_once()
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage'], report['error']),
+                         ('FAIL', 'workspace-cleanup', 'remove denied'))
+        stages = report['stages']
+        self.assertEqual([s['name'] for s in stages[-2:]], ['uefi', 'workspace-cleanup'])
+        self.assertTrue(all(s['status'] == 'PASS' for s in stages[:-1]))
+        self.assertEqual(stages[1]['artifacts'], [str(self.iso.parent / 'installer-first.log')])
+        self.assertEqual((stages[-1]['status'], stages[-1]['error']), ('FAIL', 'remove denied'))
+        for name in ('incomplete_inventory_install', 'failures', 'interruption'):
+            self.steps[name].assert_not_called()
+        self.assertNotIn('PASS M3', self.output.getvalue())
+
+    def test_workspace_cleanup_preserves_inspect_failure(self):
+        log = self.iso.parent / 'installer-inspect.log'
+        cause = RuntimeError('inspection stopped')
+
+        def inspect(*args):
+            log.touch()
+            raise cause
+
+        self.steps['inspect'].side_effect = inspect
+        with patch.object(tempfile.TemporaryDirectory, 'cleanup', side_effect=OSError('remove denied')) as cleanup:
+            with redirect_stderr(StringIO()) as stderr, self.assertRaises(SystemExit) as error:
+                installer.qualify_m3(self.iso, self.test_iso)
+        cleanup.assert_called_once()
+        self.assertRegex(stderr.getvalue(), 'M3 workspace-cleanup .*: remove denied')
+        self.assertIs(error.exception.__cause__, cause)
+        message = str(error.exception)
+        self.assertTrue(message.startswith('FAIL M3 inspect: inspection stopped\n'))
+        self.assertIn(f'Logs:\n{log}\n', message)
+        self.assertNotIn('remove denied', message)
+        report = self.snapshot()
+        self.assertEqual((report['status'], report['current_stage'], report['error']),
+                         ('FAIL', 'inspect', 'inspection stopped'))
+        self.assertEqual([(s['name'], s['status']) for s in report['stages']],
+                         [('workspace-create', 'PASS'), ('preflight-install', 'PASS'), ('inspect', 'FAIL')])
+        self.assertEqual(report['stages'][-1]['artifacts'], [str(log)])
+        self.steps['inspect_from_iso'].assert_not_called()
+        self.steps['incomplete_inventory_install'].assert_not_called()
+        self.assertNotIn('PASS M3', self.output.getvalue())
+
     def test_inspect_artifacts(self):
         build = self.iso.parent
         paths = [build / f'installer-{name}.{suffix}' for name in ('old', 'new') for suffix in ('log', 'json')]
@@ -692,12 +754,14 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual((report['status'], report['current_stage'], report['error']),
                          ('FAIL', 'inspect', 'stopped'))
         self.assertEqual(report['duration_s'], 1.75)
-        first, failed = report['stages']
-        self.assertEqual(first, running['stages'][0])
+        created, first, failed = report['stages']
+        self.assertEqual([created, first], running['stages'][:2])
+        self.assertFalse(self.steps['preflight'].call_args.args[1].parent.exists())
         self.assertEqual(first['artifacts'], [str(build / 'installer-first.log')])
         self.assertEqual((failed['status'], failed['duration_s'], failed['error']), ('FAIL', 0.5, 'stopped'))
         self.assertCountEqual(failed['artifacts'], map(str, paths))
         self.assertEqual(self.output.getvalue().splitlines(), [
+            'RUN M3 workspace-create', 'DONE M3 workspace-create: 0.000s',
             'RUN M3 preflight-install', 'DONE M3 preflight-install: 1.250s', 'RUN M3 inspect'])
 
     def test_no_artifacts(self):
@@ -817,17 +881,23 @@ class M3Reporting(unittest.TestCase):
         report = self.snapshot()
         self.assertEqual((report['status'], report['current_stage'], report['error']), ('FAIL', stage, 'stopped'))
         previous, failed = report['stages'][-2:]
-        self.assertEqual((previous['name'], previous['status']), ('uefi', 'PASS'))
+        self.assertEqual((previous['name'], previous['status']), ('workspace-cleanup', 'PASS'))
         self.assertEqual((failed['name'], failed['status'], failed['error']), (stage, 'FAIL', 'stopped'))
         self.assertCountEqual(failed['artifacts'], map(str, artifacts))
         self.steps['failures'].assert_not_called()
         self.steps['interruption'].assert_not_called()
 
     def test_success(self):
+        def independent_install(iso, folder):
+            image = self.steps['preflight'].call_args.args[1]
+            self.assertFalse(image.parent.exists())
+
         self.steps['preflight'].side_effect = self.preflight
+        self.steps['incomplete_inventory_install'].side_effect = independent_install
         installer.qualify_m3(self.iso, self.test_iso)
         lines = self.output.getvalue().splitlines()
         stages = [line.removeprefix('RUN M3 ') for line in lines if line.startswith('RUN M3 ')]
+        self.assertEqual(stages[:2], ['workspace-create', 'preflight-install'])
         content = stages.index('verify-content')
         self.assertEqual(stages[content + 1:content + 5],
                          ['verify-esp', 'verify-all', 'duplicate-root-inspection', 'commit-rescue'])
@@ -840,11 +910,13 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'power-loss'))
         self.steps['power_loss'].assert_called_once_with(
             self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
-        self.assertEqual(stages[-5:], ['uefi', 'incomplete-inventory-install', 'failures', 'interruption',
-                                       'input-integrity'])
+        self.steps['boot_check'].assert_called_once_with(
+            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, 'code', 'template')
+        self.assertEqual(stages[-6:], ['uefi', 'workspace-cleanup', 'incomplete-inventory-install',
+                                       'failures', 'interruption', 'input-integrity'])
         self.steps['incomplete_inventory_install'].assert_called_once()
-        self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if i == 0 else 0:.3f}s'
-                                         for i, name in enumerate(stages)])
+        self.assertEqual(lines[1:-1:2], [f'DONE M3 {name}: {1.25 if name == "preflight-install" else 0:.3f}s'
+                                         for name in stages])
         self.assertEqual(lines[-1], f"PASS M3: {', '.join(stages)} (total: 1.250s)")
         report = self.snapshot()
         self.assertEqual((report['version'], report['revision'], report['status']), (1, 'abc123', 'PASS'))
@@ -860,7 +932,7 @@ class M3Reporting(unittest.TestCase):
                     'path': str(reference), 'sha256': hashlib.sha256(reference.read_bytes()).hexdigest()})
         self.assertEqual([s['name'] for s in report['stages']], stages)
         self.assertTrue(all(s['status'] == 'PASS' for s in report['stages']))
-        self.assertTrue(all(not s['artifacts'] for s in report['stages'][1:]))
+        self.assertTrue(all(not s['artifacts'] for s in report['stages'] if s['name'] != 'preflight-install'))
 
     def assert_input_failure(self, path, *, blocked=False):
         status, stage = ('BLOCKED', 'preflight') if blocked else ('FAIL', 'input-integrity')
@@ -948,7 +1020,7 @@ class M3Reporting(unittest.TestCase):
         self.assertIs(error.exception.__cause__, cause)
         message = str(error.exception)
         self.assertTrue(message.startswith('FAIL M3 inspect: inspection stopped\n'))
-        self.assertIn(f'Logs:\n{log}\nPassed: preflight-install', message)
+        self.assertIn(f'Logs:\n{log}\nPassed: workspace-create, preflight-install', message)
         self.assertIn(f'FAIL report {self.report}: replace failed', stderr.getvalue())
         self.assertEqual(self.snapshot(), snapshots[0])
         self.assertFalse(list(self.iso.parent.glob('.m3-report-*')))

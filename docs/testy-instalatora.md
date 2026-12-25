@@ -304,6 +304,7 @@ użytkownika na oryginale. Ostatnie trzy etapy z gościem mają osobne dyski. Ty
 
 | Etapy w raporcie | Jak powtórzyć osobno | Profil |
 |---|---|---|
+| `workspace-create` | przed instalacją bazową CLI | host |
 | `preflight-install` | `make check-installer-preflight` | `partitions` |
 | `inspect`, `inspect-committed` | `make check-installer-uefi` (także rozruch) | `uefi` |
 | `verify-content` | `make check-installer-verify-content` | `uefi` |
@@ -318,10 +319,19 @@ użytkownika na oryginale. Ostatnie trzy etapy z gościem mają osobne dyski. Ty
 | `incomplete-inventory-rescue` | `make check-installer-incomplete-inventory-rescue` | `uefi` |
 | `power-loss` | `make check-installer-power-loss` | `uefi` |
 | `uefi` | `make check-installer-uefi` | `uefi` |
+| `workspace-cleanup` | po ostatnim użyciu instalacji bazowej CLI | host |
 | `incomplete-inventory-install` | `make check-installer-incomplete-inventory-install` | `partitions` |
 | `failures` | `make check-installer-failures` | `partitions` |
 | `interruption` | `make check-installer-interruption` | `uefi` |
 | `input-integrity` | na końcu kwalifikacji CLI i desktopu | host |
+
+Jeśli `workspace-create` nie utworzy katalogu, kwalifikacja kończy się `FAIL`
+przed instalacją i uruchomieniem QEMU. Po udanym `uefi` etap `workspace-cleanup`
+usuwa katalog ze wspólnym obrazem `installed.img`. Błąd usuwania daje `FAIL`,
+zachowuje wyniki wcześniejszych etapów i zatrzymuje kolejne scenariusze.
+Jeśli wcześniej zawiódł test, skrypt próbuje usunąć katalog bez otwierania nowego
+etapu. Wtórny błąd `workspace-cleanup` trafia osobno na stderr. Raport i komunikat
+końcowy zachowują nazwę etapu, przyczynę i artefakty pierwotnej awarii.
 
 Przed ogłoszeniem `PASS M3` etap `input-integrity` ponownie oblicza SHA-256
 obu ISO i czterech wzorców. Zmiana zawartości (także bez zmiany rozmiaru),

@@ -1690,8 +1690,11 @@ def qualify_m3(iso, test_iso=None, *, editor=False):
 
 def m3_cli_stages(iso, test_iso, firmware, stage):
     build = iso.parent
-    with tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build) as tmp:
-        folder = Path(tmp)
+    workspace = None
+    try:
+        with stage("workspace-create"):
+            workspace = tempfile.TemporaryDirectory(prefix="installer-uefi-", dir=build)
+            folder = Path(workspace.name)
         image = folder / "installed.img"
         with stage("preflight-install"):
             preflight(iso, image)
@@ -1719,6 +1722,17 @@ def m3_cli_stages(iso, test_iso, firmware, stage):
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
             boot_check(build, image, folder, parts, *firmware)
+    except BaseException:
+        # Starting another stage would overwrite the original failure report.
+        if workspace is not None:
+            try:
+                workspace.cleanup()
+            except (Exception, SystemExit, KeyboardInterrupt) as exc:
+                reason = str(exc) or type(exc).__name__
+                print(f"M3 workspace-cleanup {workspace.name}: {reason}", file=sys.stderr)
+        raise
+    with stage("workspace-cleanup"):
+        workspace.cleanup()
     with stage("incomplete-inventory-install"), tempfile.TemporaryDirectory(prefix="installer-inventory-", dir=build) as tmp:
         incomplete_inventory_install(iso, Path(tmp))
     with stage("failures"), tempfile.TemporaryDirectory(prefix="installer-failures-", dir=build) as tmp:
