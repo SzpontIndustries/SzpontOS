@@ -1,0 +1,118 @@
+"""Version 1 qualification reports for the M3 UEFI installer tests."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import time
+
+
+class M3Report:
+    def __init__(self, path, paths, run_start):
+        self.path = path
+        self._start = run_start
+        self._passed = []
+        self._inputs = {
+            profile: {kind: {"path": str(path), "sha256": None} for kind, path in files.items()}
+            for profile, files in paths.items()
+        }
+        self._data = {
+            "version": 1, "revision": None, "started_at": time.time(), "stages": [],
+            "isos": {profile: files["iso"] for profile, files in self._inputs.items()},
+            "references": {profile: {k: v for k, v in files.items() if k != "iso"}
+                           for profile, files in self._inputs.items()},
+        }
+
+    def _publish(self, status, current=None, error=None):
+        self._data.update(status=status, current_stage=current, error=error,
+                          duration_s=time.monotonic() - self._start)
+        tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent,
+                                          prefix=".m3-report-", delete=False)
+        try:
+            with tmp:
+                json.dump(self._data, tmp, indent=2)
+                tmp.write("\n")
+            os.replace(tmp.name, self.path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+    def _publish_failure(self, status, current, error):
+        try:
+            self._publish(status, current, error)
+        except Exception as exc:
+            print(f"Cannot publish M3 {status} report {self.path}: {exc}", file=sys.stderr)
+
+    @contextmanager
+    def preflight(self):
+        self._publish("RUNNING", "preflight")
+        try:
+            yield
+        except SystemExit as exc:
+            self._publish_failure("BLOCKED", "preflight", str(exc))
+            raise
+        except OSError as exc:
+            self._publish_failure("BLOCKED", "preflight", str(exc))
+            raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
+
+    def set_revision(self, revision):
+        self._data["revision"] = revision
+
+    def record_digest(self, profile, kind, digest):
+        self._inputs[profile][kind]["sha256"] = digest
+
+    def _logs(self, directory):
+        snapshot = {}
+        patterns = {"*installer*.*": (".log", ".json")}
+        if "desktop" in self._inputs:
+            patterns["desktop-uefi-*/*"] = (".log", ".json", ".ppm")
+        for pattern, suffixes in patterns.items():
+            for path in directory.glob(pattern):
+                if path.suffix in suffixes:
+                    info = path.stat()
+                    if stat.S_ISREG(info.st_mode):
+                        snapshot[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
+        return snapshot
+
+    @contextmanager
+    def stage(self, name, directory=None):
+        if directory is None:
+            directory = self.path.parent
+        entry = dict(name=name, status="RUNNING", duration_s=None, artifacts=[], error=None)
+        self._data["stages"].append(entry)
+        self._publish("RUNNING", name)
+        print(f"RUN M3 {name}", flush=True)
+        start = time.monotonic()
+        previous = None
+        failure = None
+        try:
+            previous = self._logs(directory)
+            yield
+        except (Exception, SystemExit, KeyboardInterrupt) as exc:
+            failure = exc
+        end = time.monotonic()
+        entry["duration_s"] = end - start
+        if previous is not None:
+            try:
+                current = self._logs(directory)
+                paths = sorted((p for p in current if current[p] != previous.get(p)), key=current.get)
+                entry["artifacts"] = list(map(str, paths))
+            except OSError as exc:
+                failure = failure or exc
+        if failure is not None:
+            reason = str(failure) or type(failure).__name__
+            entry.update(status="FAIL", error=reason)
+            self._publish_failure("FAIL", name, reason)
+            artifacts = "\n".join(entry["artifacts"]) or "none"
+            raise SystemExit(f"FAIL M3 {name}: {reason}\nStage: {end - start:.3f}s, total: {end - self._start:.3f}s\n"
+                             f"Logs:\n{artifacts}\n"
+                             f"Passed: {', '.join(self._passed) or 'none'}") from failure
+        entry["status"] = "PASS"
+        self._publish("RUNNING")
+        print(f"DONE M3 {name}: {end - start:.3f}s", flush=True)
+        self._passed.append(name)
+
+    def finish(self):
+        self._publish("PASS")
+        print(f"PASS M3: {', '.join(self._passed)} (total: {self._data['duration_s']:.3f}s)", flush=True)

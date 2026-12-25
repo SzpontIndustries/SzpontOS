@@ -5,7 +5,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 import hashlib
-import json
 import mmap
 import os
 from pathlib import Path
@@ -23,6 +22,7 @@ import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
                        check_ext2, extract, fingerprint, inode, prepared_gpt, run, sparse_copy, sparse_range)
+from installer_m3_report import M3Report
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from library_mutations import LIBRARY_CASES, mutate_library
 from test_desktop import DesktopControls, LOGIN_READY
@@ -1550,16 +1550,11 @@ def m3_preflight(iso, test_iso):
         raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
 
 
-def write_m3_report(path, report):
-    tmp = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                      prefix=".m3-report-", delete=False)
+def m3_digest(path):
     try:
-        with tmp:
-            json.dump(report, tmp, indent=2)
-            tmp.write("\n")
-        os.replace(tmp.name, path)
-    finally:
-        Path(tmp.name).unlink(missing_ok=True)
+        return fingerprint(path).hex()
+    except OSError as exc:
+        raise OSError(f"cannot fingerprint {path}: {exc}") from exc
 
 
 def qualify_m3(iso, test_iso=None, *, editor=False):
@@ -1574,117 +1569,33 @@ def qualify_m3(iso, test_iso=None, *, editor=False):
     except (DependencyError, OSError) as exc:
         raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
 
-    inputs = {
-        profile: {kind: {"path": str(path), "sha256": None} for kind, path in files.items()}
-        for profile, files in paths.items()
-    }
-    report = {
-        "version": 1, "revision": None, "started_at": time.time(), "stages": [],
-        "isos": {profile: files["iso"] for profile, files in inputs.items()},
-        "references": {profile: {k: v for k, v in files.items() if k != "iso"}
-                       for profile, files in inputs.items()},
-    }
-
-    def fingerprints():
-        for files in inputs.values():
-            for entry in files.values():
-                path = Path(entry["path"])
-                try:
-                    digest = fingerprint(path).hex()
-                except OSError as exc:
-                    raise OSError(f"cannot fingerprint {path}: {exc}") from exc
-                yield entry, digest
-
-    def publish(status, current=None, error=None):
-        report.update(status=status, current_stage=current, error=error,
-                      duration_s=time.monotonic() - run_start)
-        write_m3_report(report_path, report)
-
-    def publish_failure(status, current, error):
+    report = M3Report(report_path, paths, run_start)
+    baseline = []
+    with report.preflight():
         try:
-            publish(status, current, error)
-        except Exception as exc:
-            print(f"Cannot publish M3 {status} report {report_path}: {exc}", file=sys.stderr)
-
-    publish("RUNNING", "preflight")
-    try:
-        report["revision"] = run("git", "rev-parse", "HEAD", cwd=Path(__file__).resolve().parent,
-                                 capture_output=True, text=True).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass  # A source archive may lack Git metadata.
-    try:
+            revision = run("git", "rev-parse", "HEAD", cwd=Path(__file__).resolve().parent,
+                           capture_output=True, text=True).stdout.strip()
+            report.set_revision(revision)
+        except (OSError, subprocess.SubprocessError):
+            pass  # A source archive may lack Git metadata.
         firmware = m3_preflight(iso, test_iso)
-        for entry, digest in fingerprints():
-            entry["sha256"] = digest
-    except SystemExit as exc:
-        publish_failure("BLOCKED", "preflight", str(exc))
-        raise
-    except OSError as exc:
-        publish_failure("BLOCKED", "preflight", str(exc))
-        raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
-    passed = []
-
-    def logs(directory):
-        snapshot = {}
-        patterns = {"*installer*.*": (".log", ".json")}
-        if test_iso is None:
-            patterns["desktop-uefi-*/*"] = (".log", ".json", ".ppm")
-        for pattern, suffixes in patterns.items():
-            for path in directory.glob(pattern):
-                if path.suffix in suffixes:
-                    info = path.stat()
-                    if stat.S_ISREG(info.st_mode):
-                        snapshot[path] = (info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino)
-        return snapshot
-
-    @contextmanager
-    def stage(name, directory=build):
-        entry = dict(name=name, status="RUNNING", duration_s=None, artifacts=[], error=None)
-        report["stages"].append(entry)
-        publish("RUNNING", name)
-        print(f"RUN M3 {name}", flush=True)
-        start = time.monotonic()
-        previous = None
-        failure = None
-        try:
-            previous = logs(directory)
-            yield
-        except (Exception, SystemExit, KeyboardInterrupt) as exc:
-            failure = exc
-        end = time.monotonic()
-        entry["duration_s"] = end - start
-        if previous is not None:
-            try:
-                current = logs(directory)
-                paths = sorted((p for p in current if current[p] != previous.get(p)), key=current.get)
-                entry["artifacts"] = list(map(str, paths))
-            except OSError as exc:
-                failure = failure or exc
-        if failure is not None:
-            reason = str(failure) or type(failure).__name__
-            entry.update(status="FAIL", error=reason)
-            publish_failure("FAIL", name, reason)
-            artifacts = "\n".join(entry["artifacts"]) or "none"
-            raise SystemExit(f"FAIL M3 {name}: {reason}\nStage: {end - start:.3f}s, total: {end - run_start:.3f}s\n"
-                             f"Logs:\n{artifacts}\n"
-                             f"Passed: {', '.join(passed) or 'none'}") from failure
-        entry["status"] = "PASS"
-        publish("RUNNING")
-        print(f"DONE M3 {name}: {end - start:.3f}s", flush=True)
-        passed.append(name)
+        for profile, files in paths.items():
+            for kind, path in files.items():
+                digest = m3_digest(path)
+                baseline.append((path, digest))
+                report.record_digest(profile, kind, digest)
 
     if test_iso is None:
-        with stage("desktop-uefi" if editor else "desktop-boot"), tempfile.TemporaryDirectory(
+        with report.stage("desktop-uefi" if editor else "desktop-boot"), tempfile.TemporaryDirectory(
                 prefix="installer-uefi-", dir=build) as tmp:
             folder = Path(tmp)
             desktop_boot(iso, folder / "installed.img", folder, *firmware, editor=editor)
     else:
-        m3_cli_stages(iso, test_iso, firmware, stage)
-    with stage("input-integrity"):
-        for entry, digest in fingerprints():
-            require(digest == entry["sha256"], f"SHA-256 changed: {entry['path']}")
-    publish("PASS")
-    print(f"PASS M3: {', '.join(passed)} (total: {report['duration_s']:.3f}s)", flush=True)
+        m3_cli_stages(iso, test_iso, firmware, report.stage)
+    with report.stage("input-integrity"):
+        for path, digest in baseline:
+            require(m3_digest(path) == digest, f"SHA-256 changed: {path}")
+    report.finish()
 
 
 def m3_cli_stages(iso, test_iso, firmware, stage):

@@ -474,6 +474,26 @@ class M3Desktop(unittest.TestCase):
                 self.assertEqual(report['isos'], {'desktop': expected.pop('iso')})
                 self.assertEqual(report['references'], {'desktop': expected})
 
+    def test_desktop_artifacts_survive_integrity_failure(self):
+        directory = self.build / 'desktop-uefi-run'
+        directory.mkdir()
+        screenshot = directory / 'first.ppm'
+        screenshot.write_bytes(b'old')
+        (directory / 'old.log').touch()
+
+        def boot(*args, **kwargs):
+            screenshot.write_bytes(b'updated screenshot')
+            self.files['kernel'].write_bytes(b'changed')
+
+        self.boot.side_effect = boot
+        with self.assertRaisesRegex(SystemExit, '^FAIL M3 input-integrity: SHA-256 changed'):
+            self.qualify()
+        passed, failed = self.snapshot()['stages']
+        self.assertEqual((passed['name'], passed['status'], passed['artifacts']),
+                         ('desktop-boot', 'PASS', [str(screenshot)]))
+        self.assertEqual((failed['name'], failed['status'], failed['artifacts']),
+                         ('input-integrity', 'FAIL', []))
+
     def test_desktop_failure_artifacts(self):
         directory = self.build / 'desktop-uefi-run'
         directory.mkdir()
@@ -770,18 +790,26 @@ class M3Reporting(unittest.TestCase):
         self.assertEqual(self.failure('inspect'), ['none'])
 
     def test_interruption_directory(self):
+        snapshots = []
+
         def preflight(*args):
             self.preflight(*args)
             (self.test_iso.parent / 'installer-earlier.log').touch()
 
         def interruption(iso, *args):
+            snapshots.append(self.snapshot())
             for medium in (iso, self.iso):
                 (medium.parent / 'installer-stop.json').touch()
             self.stop()
 
         self.steps['preflight'].side_effect = preflight
         self.steps['interruption'].side_effect = interruption
-        self.assertEqual(self.failure('interruption'), [str(self.test_iso.parent / 'installer-stop.json')])
+        expected = [str(self.test_iso.parent / 'installer-stop.json')]
+        self.assertEqual(self.failure('interruption'), expected)
+        stages = self.snapshot()['stages']
+        self.assertEqual(stages[:-1], snapshots[0]['stages'][:-1])
+        self.assertEqual(stages[1]['artifacts'], [str(self.iso.parent / 'installer-first.log')])
+        self.assertEqual(stages[-1]['artifacts'], expected)
 
     def test_verify_esp_reuses_installation(self):
         log = self.iso.parent / 'partitions-installer-verify-esp-config.log'
