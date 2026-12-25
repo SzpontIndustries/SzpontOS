@@ -1208,13 +1208,13 @@ class InstalledCLI(unittest.TestCase):
             return ''
         self.assertEqual(self.factory.call_count, 2)
         path = command.split()[-1]
-        if command == f'ls -l {path}':
-            return ''.join(f'-rw-r--r-- {len(data):7d} {Path(file).name}\n'
-                           for file, data in self.files.items() if str(Path(file).parent) == path)
+        self.assertIn(command, (f'/bin/ls --numeric-stat {path}', f'cat {path}'))
         if path not in self.files:
             raise RuntimeError(f'missing {path}')
-        self.assertEqual(command, f'cat {path}')
-        return f'{command}\n{self.files[path]}__PART_STATUS_0\n'
+        data = self.files[path]
+        if command == f'/bin/ls --numeric-stat {path}':
+            data = f'0 0 100644 {len(data.encode())} {path}\n'
+        return f'{command}\n{data}__PART_STATUS_0\n'
 
     def exercise(self, name='installer-cli-from-desktop'):
         installer.boot_installed_cli(self.build, self.image, 'guid', 'code', self.template, name)
@@ -1240,7 +1240,7 @@ class InstalledCLI(unittest.TestCase):
             guest.poweroff.assert_called_once()
         self.assertEqual(self.first.command.call_args, call('/bin/sync'))
         for path in self.files:
-            self.reboot.command.assert_any_call(f'cat {path}')
+            self.reboot.command.assert_has_calls([call(f'/bin/ls --numeric-stat {path}'), call(f'cat {path}')])
 
     def test_invalid_geometry_stops_before_first_boot(self):
         self.parts.return_value[1]['end'] = 7

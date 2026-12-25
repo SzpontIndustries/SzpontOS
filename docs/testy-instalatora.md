@@ -176,8 +176,11 @@ start PID 1 z `/dev/sda2`, montowanie tej partycji jako `/` (Ext2 `rw`), wynik
 
 1. `first`: zapisuje różne, losowe znaczniki w `/home/szpont/cli-check.txt`
    i `/etc/cli-check.txt`, wykonuje `/bin/sync` i czeka na zakończenie `poweroff`.
-2. `reboot`: bez ponownego zapisu porównuje treść obu plików (`cat`) i liczbę
-   bajtów (`ls -l` katalogu, wraz z końcowym znakiem nowej linii), po czym wyłącza gościa.
+2. `reboot`: bez ponownego zapisu sprawdza oba znaczniki i wyłącza gościa.
+   `/bin/ls --numeric-stat` zwraca `uid gid tryb_ósemkowy bajty ścieżka`.
+   Test wymaga zwykłego pliku pod dokładną ścieżką (odrzuca dowiązania symboliczne),
+   sprawdza liczbę bajtów wraz z końcowym LF i porównuje jedyny wiersz z `cat`.
+   Profil CLI nie zawiera `wc`.
 
 Zarówno dla `--cli-from-desktop`, jak i dla CLI z kreatora `--gui` host przed
 `first` sprawdza geometrię root i oblicza sumy SHA-256 obszarów przed i za root.
@@ -621,7 +624,8 @@ kopię bez ISO, `blkdebug` i naprawy Ext2. Błąd którejkolwiek kontroli po pie
 sesji blokuje rozruch. Obie sesje korzystają z jednej migawki chronionych zakresów.
 W drugim starcie (`uefi-4cpu-shutdown-reboot.log`) `/bin/init` z `/dev/sda2` musi
 działać jako PID 1 bez rescue, a root i `/home` z `/dev/sda3` muszą być `rw`.
-Gość sprawdza rozmiar i treść `/etc/flush-retry.txt` (`flush-retry` z jednym LF),
+Gość tak samo jak w próbie CLI sprawdza przez `/bin/ls --numeric-stat` i `cat`
+zwykły plik `/etc/flush-retry.txt` (`flush-retry` z jednym LF, 12 bajtów),
 zapisuje `/home/szpont/reboot-write.txt` i wykonuje czysty `poweroff`. Host ponownie
 sprawdza oba woluminy Ext2 oraz dokładne bajty obu plików.
 

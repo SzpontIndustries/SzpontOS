@@ -47,6 +47,19 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def check_cli_marker(guest, path, token):
+    # CLI ships ls (lstat), but not wc. Count encoded bytes including echo's LF.
+    listing = guest.command(f"/bin/ls --numeric-stat {path}")
+    rows = re.findall(r"^\d+ \d+ ([0-7]+) ([0-9]+) (.+)$", listing, re.M | re.ASCII)
+    require(len(rows) == 1 and rows[0][2] == path, f"incorrect marker metadata: {path}: {listing!r}")
+    mode, size, _ = rows[0]
+    require(stat.S_ISREG(int(mode, 8)), f"incorrect marker type: {path}: {mode}")
+    expected = token + "\n"
+    require(int(size) == len(expected.encode()), f"incorrect marker size: {path}: {size} bytes")
+    output = guest.command(f"cat {path}")
+    require(f"\n{expected}__PART_STATUS_0\n" in output, f"incorrect marker content: {path}")
+
+
 def run(*args, timeout=METADATA_TIMEOUT, **kwargs):
     try:
         command = (uefi_tools.executable(args[0]), *args[1:])

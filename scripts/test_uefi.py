@@ -13,7 +13,7 @@ import tempfile
 from make_initramfs import fix_ownership
 from make_system_disk import MAX_FILE, MAX_VOLUME, MIB, ROOT, build_image, run, target_path, verify_gpt
 from test_kernel import require
-from disk_test import (RESCUE_HELP, UefiGuest, assemble_image, boot_check, check_esp, check_ext2, extract,
+from disk_test import (RESCUE_HELP, UefiGuest, assemble_image, boot_check, check_cli_marker, check_esp, check_ext2, extract,
                        fingerprint, inode, inode_size, sparse_copy)
 from image_integrity import checked_image_session, image_baseline, outside_partition_ranges
 from library_mutations import LIBRARY_CASES, mutate_library
@@ -251,11 +251,7 @@ def shutdown_failure(build, image, folder, parts, code, template):
         require("/dev/sda2 on / type ext2 (rw)" in mounts, "root not rw after reboot")
         require("/dev/sda3 on /home type ext2 (rw)" in mounts, "/home not rw after reboot")
         path = "/etc/flush-retry.txt"
-        size = guest.command(f"wc -c {path}")
-        require(any(line.split() == [str(len(b'flush-retry\n')), path] for line in size.splitlines()),
-                "wrong flush-retry size after reboot")
-        require("\nflush-retry\n__PART_STATUS_0\n" in guest.command(f"cat {path}"),
-                "wrong flush-retry content after reboot")
+        check_cli_marker(guest, path, "flush-retry")
         guest.command("echo reboot-write > /home/szpont/reboot-write.txt")
         output = guest.poweroff()
         require("VFS: Unmounted '/home'" in output and "Remounted '/' read-only" in output

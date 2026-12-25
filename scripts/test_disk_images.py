@@ -318,6 +318,8 @@ class FaultIntegrityTests(unittest.TestCase):
     cancellation = "[INIT] Could not cleanly unmount filesystem; shutdown cancelled: Input/output error"
     root_rw = "/dev/sda2 on / type ext2 (rw)"
     home_rw = "/dev/sda3 on /home type ext2 (rw)"
+    marker_stat = "/bin/ls --numeric-stat /etc/flush-retry.txt"
+    marker_cat = "cat /etc/flush-retry.txt"
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -331,8 +333,8 @@ class FaultIntegrityTests(unittest.TestCase):
         self.reboot = Mock(boot="[BOOT] Starting /bin/init from /dev/sda2 as PID 1")
         self.responses = {
             "mount": self.root_rw + "\n" + self.home_rw,
-            "wc -c /etc/flush-retry.txt": "12 /etc/flush-retry.txt\n",
-            "cat /etc/flush-retry.txt": "cat /etc/flush-retry.txt\nflush-retry\n__PART_STATUS_0\n",
+            self.marker_stat: f"{self.marker_stat}\n0 0 100644 12 /etc/flush-retry.txt\n__PART_STATUS_0\n",
+            self.marker_cat: f"{self.marker_cat}\nflush-retry\n__PART_STATUS_0\n",
             "echo reboot-write > /home/szpont/reboot-write.txt": "",
         }
         self.reboot.command.side_effect = self.responses.__getitem__
@@ -369,7 +371,10 @@ class FaultIntegrityTests(unittest.TestCase):
             if shutdown:
                 guest.boot = "[BOOT] Starting /bin/init"
                 guest.until.return_value = "Root flush failed; shutdown cancelled"
-                guest.command.return_value = self.root_rw + "\nflush-retry"
+                guest.command.side_effect = {
+                    "umount /home": "", "echo flush-retry > /etc/flush-retry.txt": "",
+                    "mount": self.root_rw, self.marker_cat: contents,
+                }.__getitem__
                 guest.poweroff.return_value = "Remounted '/' read-only\nPower down machine"
                 if home:
                     both = self.root_rw + "\n" + self.home_rw
@@ -379,7 +384,7 @@ class FaultIntegrityTests(unittest.TestCase):
             else:
                 guest.boot = ("[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=guid "
                               "(Input/output error); using rescue\n" + disk_test.RESCUE_HELP)
-                guest.command.return_value = "rootfs on / type ramfs\nSzpontOS"
+                guest.command.side_effect = {"mount": "rootfs on / type ramfs", "uname -s": "SzpontOS"}.__getitem__
             try:
                 if stage == "start":
                     raise failure
@@ -452,8 +457,6 @@ class FaultIntegrityTests(unittest.TestCase):
             (self.reboot.boot + "\nusing rescue", {}, "entered rescue"),
             (self.reboot.boot, {"mount": self.home_rw}, "root not rw"),
             (self.reboot.boot, {"mount": self.root_rw}, "/home not rw"),
-            (self.reboot.boot, {"wc -c /etc/flush-retry.txt": "13 /etc/flush-retry.txt"}, "wrong .* size"),
-            (self.reboot.boot, {"cat /etc/flush-retry.txt": "\nflush-retry\n\n__PART_STATUS_0\n"}, "wrong .* content"),
         ]:
             with self.subTest(error=error), patch.dict(self.responses, replies), patch.object(self.reboot, "boot", boot):
                 with self.assertRaisesRegex(RuntimeError, error):
@@ -461,6 +464,20 @@ class FaultIntegrityTests(unittest.TestCase):
         self.reboot.poweroff.return_value = "Power down machine"
         with self.assertRaisesRegex(RuntimeError, "unclean poweroff"):
             self.exercise(test_uefi.shutdown_failure)
+
+    def test_shutdown_reboot_rejects_invalid_marker(self):
+        for command, data, error in [
+            (self.marker_stat, "0 0 100644 13 /etc/flush-retry.txt\n", "size"),
+            (self.marker_stat, "0 0 100644 12 /tmp/flush-retry.txt\n", "metadata"),
+            (self.marker_stat, "0 0 120777 12 /etc/flush-retry.txt\n", "type"),
+            (self.marker_cat, "flush-retry", "content"),
+            (self.marker_cat, "flush-retry\nextra\n", "content"),
+            (self.marker_cat, "flush-wrong\n", "content"),
+        ]:
+            reply = f"{command}\n{data}__PART_STATUS_0\n"
+            with self.subTest(data=data), patch.dict(self.responses, {command: reply}):
+                with self.assertRaisesRegex(RuntimeError, f"incorrect marker {error}: /etc/flush-retry.txt"):
+                    self.exercise(test_uefi.shutdown_failure)
 
     def test_home_shutdown_rejects_wrong_failure_mounts_and_data_loss(self):
         for options, error in [

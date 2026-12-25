@@ -22,7 +22,7 @@ import zlib
 
 import image_integrity
 from disk_test import (INSTALL_RANGES, MIB, RESCUE_HELP, Guest, UefiGuest, assemble_image, boot_check, check_esp,
-                       check_ext2, check_ext2_structure, extract, inode, inode_size, prepared_gpt,
+                       check_cli_marker, check_ext2, check_ext2_structure, extract, inode, inode_size, prepared_gpt,
                        run, sparse_copy, sparse_range, stream_debugfs)
 from image_integrity import fingerprint, outside_root_ranges, range_fingerprint
 from installer_m3_report import M3Report, lock_m3_directories
@@ -382,17 +382,6 @@ def installed_session(guest, profile, phase):
                     "missing console shell")
     except Exception as exc:
         raise RuntimeError(f"UEFI {profile} {phase}: {exc}; see {guest.log}") from exc
-
-
-def check_cli_marker(guest, path, token):
-    output = guest.command(f"cat {path}")
-    # The CLI manifest omits wc; ls -l lists mode, byte count and basename.
-    directory, filename = path.rsplit("/", 1)
-    listing = guest.command(f"ls -l {directory}")
-    require(f"\n{token}\n" in output and
-            any(line.startswith("-") and line.split()[1:] == [str(len(token) + 1), filename]
-                for line in listing.splitlines()),
-            f"incorrect persistent marker: {path}")
 
 
 def installed_disk_regions(image, device, profile, log):
