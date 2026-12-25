@@ -231,9 +231,15 @@ z tym samym katalogiem.
 `OVMF_CODE` (kod firmware) i `OVMF_VARS` (szablon NVRAM) muszą wskazywać dwa
 odrębne, czytelne i niepuste pliki. Identyczna zawartość jest dozwolona, ale
 ta sama ścieżka lub dowiązanie symboliczne albo twarde do tego samego pliku
-nie spełnia tego warunku. Autodetekcja pomija wadliwe deskryptory i szuka
-kolejnej poprawnej pary. Przy ręcznym ustawieniu zmiennych launcher nie
-próbuje zastąpić błędnej pary przez autodetekcję.
+nie spełnia tego warunku.
+
+Autodetekcja wymaga niepustych ścieżek bezwzględnych w obu polach deskryptora
+QEMU: `mapping.executable.filename` i `mapping.nvram-template.filename`.
+Pomija błędne wpisy, nawet jeśli wskazane pliki istnieją w katalogu roboczym,
+i szuka kolejnej poprawnej pary. Jeśli jej nie znajdzie, komunikat wskazuje
+wadliwy deskryptor i rolę pliku (`OVMF_CODE` lub `OVMF_VARS`).
+Przy ręcznym ustawieniu obu zmiennych ścieżki względne są interpretowane od
+katalogu roboczego. Launcher nie zastępuje błędnej pary przez autodetekcję.
 
 W CLI i Desktop, zarówno w trybie live, jak i przy rozruchu bez ISO, launcher
 sprawdza parę przed przygotowaniem trwałej maszyny. W razie błędu nie uruchamia

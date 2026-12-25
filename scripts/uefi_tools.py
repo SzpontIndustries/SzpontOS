@@ -76,6 +76,17 @@ def firmware_pair(code, variables):
     return tuple(path.resolve(strict=True) for path in pair)
 
 
+def descriptor_pair(executable, template):
+    errors = []
+    for role, part in (("OVMF_CODE", executable), ("OVMF_VARS", template)):
+        name = part.get("filename")
+        if not isinstance(name, str) or not name or not Path(name).is_absolute():
+            errors.append(f"{role}: expected a non-empty absolute filename, got {name!r}")
+    if errors:
+        raise DependencyError("; ".join(errors))
+    return firmware_pair(executable["filename"], template["filename"])
+
+
 def supports_q35(target):
     return target["architecture"] == "x86_64" and any(
         "q35" in machine or machine in ("*", "pc-*") for machine in target.get("machines", ["*"])
@@ -104,7 +115,7 @@ def firmware(qemu):
                 if (mapping.get("device", "flash") != "flash" or
                         any(p.get("format", "raw") != "raw" for p in parts)):
                     continue
-                return firmware_pair(*(p["filename"] for p in parts))
+                return descriptor_pair(*parts)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError) as exc:
                 errors.append(f"{descriptor}: {exc}")
     errors.append("No suitable x86_64 q35 UEFI descriptor for QEMU; install ovmf / edk2-ovmf "

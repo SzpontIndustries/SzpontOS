@@ -602,6 +602,61 @@ class ToolTests(unittest.TestCase):
         self.variables.unlink()
         self.assertIn(str(self.variables), self.check("uefi", 1))
 
+    def test_descriptor_paths_independent_of_cwd(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.bin)
+        for path in (self.code, self.variables):
+            Path(path.name).write_bytes(b'local firmware')
+        mapping = self.descriptor['mapping']
+        cases = [('', None, ('OVMF_CODE', 'OVMF_VARS')),
+                 (self.code.name, str(self.variables), ('OVMF_CODE',)),
+                 (str(self.code), self.variables.name, ('OVMF_VARS',)),
+                 (self.code.name, self.variables.name, ('OVMF_CODE', 'OVMF_VARS'))]
+        bad = self.descriptors / '00.json'
+        for code, template, roles in cases:
+            with self.subTest(code=code, template=template), \
+                    patch.dict(mapping['executable'], filename=code), \
+                    patch.dict(mapping['nvram-template'], filename=template):
+                bad.write_text(json.dumps(self.descriptor))
+                output = self.check('uefi', 1)
+                self.assertIn(str(bad), output)
+                for role in roles:
+                    self.assertIn(f'{role}: expected a non-empty absolute filename', output)
+
+        (self.descriptors / '01.json').write_text(json.dumps(self.descriptor))
+        for cwd in (self.sbin, self.bin):
+            os.chdir(cwd)
+            self.assertEqual(uefi_tools.check_tools('uefi'), (self.code, self.variables))
+
+        os.environ.update(OVMF_CODE=self.code.name, OVMF_VARS=self.variables.name)
+        self.assertEqual(uefi_tools.check_tools('uefi'),
+                         (self.bin / self.code.name, self.bin / self.variables.name))
+        os.chdir(self.sbin)
+        self.assertIn('OVMF_CODE: not a readable', self.check('uefi', 1))
+
+    @patch.object(run_installer_qemu, 'DISK_SIZE', 512)
+    def test_relative_descriptor_launcher_refusal(self):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.bin.parent)
+        with patch.dict(self.descriptor['mapping']['executable'], filename=self.code.name):
+            (self.descriptors / 'bad.json').write_text(json.dumps(self.descriptor))
+        iso = Path('live.iso')
+        iso.write_bytes(b'live')
+        directory = Path('vm')
+        directory.mkdir()
+        previous = {'system.raw': b'x' * 512, 'OVMF_VARS.fd': b'private',
+                    'installer.serial.log': b'live', 'installed.serial.log': b'boot'}
+        for files in ({}, previous):
+            for name, data in files.items():
+                (directory / name).write_bytes(data)
+            for options in (['--iso', str(iso)], ['--desktop']):
+                with patch('sys.argv', ['launcher', str(directory), *options]), \
+                        patch('os.execv') as execute, redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(uefi_tools.DependencyError, 'bad.json: OVMF_CODE'):
+                        run_installer_qemu.main()
+                    execute.assert_not_called()
+                self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, files)
+
     def test_shared_firmware_descriptor_fallback(self):
         alias = self.bin.parent / 'alias.fd'
         os.link(self.code, alias)
