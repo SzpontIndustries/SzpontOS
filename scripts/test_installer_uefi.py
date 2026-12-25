@@ -22,7 +22,7 @@ import zlib
 
 from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
                        check_ext2, extract, fingerprint, inode, prepared_gpt, run, sparse_copy, sparse_range)
-from installer_m3_report import M3Report
+from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
 from library_mutations import LIBRARY_CASES, mutate_library
 from test_desktop import DesktopControls, LOGIN_READY
@@ -1584,18 +1584,24 @@ def m3_digest(path):
 
 def qualify_m3(iso, test_iso=None, *, editor=False, cli_profile=False, gui=False):
     run_start = time.monotonic()
-    build = iso.parent
     media = {"desktop": iso} if test_iso is None else {"cli": iso, "interruption": test_iso}
     paths = {profile: m3_inputs(medium) for profile, medium in media.items()}
     suffix = "-gui" if gui else "-cli-from-desktop" if cli_profile else ""
-    report_path = build / f"m3-report{suffix}.json"
-    try:
-        build.mkdir(parents=True, exist_ok=True)
-        check_m3_report(report_path, (path for files in paths.values() for path in files.values()))
-    except (DependencyError, OSError) as exc:
-        raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
+    report_path = iso.parent / f"m3-report{suffix}.json"
+    with ExitStack() as locks:
+        try:
+            iso.parent.mkdir(parents=True, exist_ok=True)
+            locks.enter_context(lock_m3_directories(medium.parent for medium in media.values()))
+            check_m3_report(report_path, (path for files in paths.values() for path in files.values()))
+        except (DependencyError, OSError) as exc:
+            raise SystemExit(f"BLOCKED M3 preflight: {exc}") from exc
 
-    report = M3Report(report_path, paths, run_start)
+        report = M3Report(report_path, paths, run_start)
+        run_m3(iso, test_iso, paths, report, editor=editor, cli_profile=cli_profile, gui=gui)
+
+
+def run_m3(iso, test_iso, paths, report, *, editor, cli_profile, gui):
+    build = iso.parent
     baseline = []
     with report.preflight():
         try:

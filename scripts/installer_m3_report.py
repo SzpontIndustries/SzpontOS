@@ -1,5 +1,6 @@
 """Version 1 qualification reports for the M3 UEFI installer tests."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,26 @@ import stat
 import sys
 import tempfile
 import time
+
+
+@contextmanager
+def lock_m3_directories(directories):
+    """Hold each distinct build directory until all reports and cleanup finish."""
+    with ExitStack() as descriptors:
+        unique = {}
+        for directory in directories:
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            descriptors.callback(os.close, fd)
+            info = os.fstat(fd)
+            unique.setdefault((info.st_dev, info.st_ino), (directory, fd))
+
+        for identity in sorted(unique):
+            directory, fd = unique[identity]
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SystemExit(f"BLOCKED M3 preflight: qualification directory busy: {directory}") from exc
+        yield
 
 
 class M3Report:

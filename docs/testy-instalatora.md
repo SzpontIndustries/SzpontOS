@@ -362,6 +362,10 @@ sprawdza przygotowanie dysku z ISO w ramach testów partycji.
 
 Błąd weryfikacji zatrzymuje próbę przed rozruchem. Przy awarii desktopu wpisy CLI pozostają w raporcie, a `Logs` wskazuje tylko artefakty nieudanego etapu. Dla `gui-desktop-boot` obejmuje to również logi, konfiguracje JSON i zrzuty `.ppm` z `build/desktop-uefi-*`.
 
+Przed sprawdzeniem miejsca publikacji skrypt zakłada wyłączną blokadę `flock` na katalogu ISO, a w `--m3` także na katalogu ISO przerwania. Blokuje rzeczywiste katalogi w kolejności par (urządzenie, numer i-węzła), pomijając powtórzenia. Blokady obowiązują do zakończenia publikacji wyniku i sprzątania, również przy błędzie lub przerwaniu.
+
+Jeśli choć jeden katalog jest zajęty, druga kwalifikacja natychmiast kończy się niezerowym kodem i komunikatem `BLOCKED M3 preflight: qualification directory busy` ze ścieżką katalogu. Nie uruchamia QEMU ani nie zapisuje `RUNNING` czy `BLOCKED`; raporty i artefakty pozostają bez zmian. Dotyczy to także aliasów katalogów i scenariuszy z różnymi nazwami raportów. Równoległe kwalifikacje wymagają rozłącznych katalogów obu zestawów nośników.
+
 Przed pierwszym zapisem `RUNNING` skrypt porównuje ścieżkę raportu z ISO, jądrem i initramfs każdego nośnika (w `--m3` także nośnika przerwania). Uwzględnia `..`, aliasy katalogów, dowiązania symboliczne, również do jeszcze nieistniejącego raportu, oraz tożsamość istniejących plików (urządzenie i numer i-węzła).
 
 Kolizja, błąd ustalania tożsamości lub obiekt inny niż zwykły plik pod nazwą raportu (w tym dowiązanie symboliczne) kończy próbę komunikatem `BLOCKED M3 preflight` bez zapisu raportu, tworzenia pliku tymczasowego lub katalogu roboczego i bez uruchamiania QEMU. Poprzedni raport może więc dotyczyć wcześniejszego wywołania.

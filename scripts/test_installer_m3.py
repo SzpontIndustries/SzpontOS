@@ -7,6 +7,8 @@ from itertools import product
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -280,6 +282,88 @@ class InstalledDesktop(unittest.TestCase):
     def test_extra_marker_bytes(self):
         with self.assertRaisesRegex(RuntimeError, 'UEFI desktop reboot: incorrect desktop marker'):
             self.exercise(self.neighbor, extra='extra\n')
+
+
+class M3DirectoryLocks(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.iso, self.interruption, self.other = [root / name / 'boot.iso'
+                                                   for name in ('cli', 'interruption', 'other')]
+        for medium in (self.iso, self.interruption, self.other):
+            medium.parent.mkdir()
+            for path in installer.m3_inputs(medium).values():
+                path.touch()
+        self.enterContext(redirect_stdout(StringIO()))
+        self.enterContext(patch.object(installer, 'run')).return_value.stdout = 'abc123'
+        self.preflight = self.enterContext(patch.object(installer, 'm3_preflight', return_value=()))
+        self.stages = self.enterContext(patch.object(installer, 'm3_cli_stages'))
+
+    def child(self, iso, *args):
+        # Run the actual argument parser and publication cycle, replacing only
+        # tool checks and guest work. The caller holds its locks until exit.
+        code = '''
+from unittest.mock import DEFAULT, patch
+import test_installer_uefi as installer
+with patch.multiple(installer, m3_preflight=DEFAULT, m3_cli_stages=DEFAULT,
+                    m3_gui_stages=DEFAULT, desktop_boot=DEFAULT):
+    installer.m3_preflight.return_value = ()
+    installer.main()
+'''
+        return subprocess.run([sys.executable, '-c', code, iso, *args], cwd=Path(__file__).resolve().parent,
+                              text=True, capture_output=True, timeout=10)
+
+    def test_active_qualification(self):
+        alias = self.iso.parent.parent / 'alias'
+        alias.symlink_to(self.iso.parent, target_is_directory=True)
+        report = self.iso.parent / 'm3-report.json'
+        log = self.interruption.parent / 'installer-interruption.log'
+        other_report = self.other.parent / report.name
+
+        def compete(*args):
+            log.write_bytes(b'active log\x00')
+            other_report.write_bytes(b'previous report')
+            self.assertEqual(json.loads(report.read_text())['status'], 'RUNNING')
+            before = {path: path.read_bytes() for path in (report, log, other_report)}
+            for command in ((self.iso, '--desktop-boot'), (alias / self.iso.name, '--gui'),
+                            (self.other, '--m3', self.interruption)):
+                with self.subTest(command=command):
+                    result = self.child(*command)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertRegex(result.stderr, '^BLOCKED M3 preflight: qualification directory busy:')
+                    self.assertEqual(result.stdout, '')
+                    self.assertEqual(before, {path: path.read_bytes() for path in before})
+                    self.assertFalse((self.iso.parent / 'm3-report-gui.json').exists())
+            result = self.child(self.other, '--desktop-boot')
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(other_report.read_text())['status'], 'PASS')
+
+        self.stages.side_effect = compete
+        installer.qualify_m3(self.iso, self.interruption)
+        self.stages.assert_called_once()
+        self.assertEqual(json.loads(report.read_text())['status'], 'PASS')
+        result = self.child(self.iso, '--m3', self.interruption)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_partial_acquisition(self):
+        first, last = sorted((self.iso.parent, self.interruption.parent),
+                             key=lambda path: (path.stat().st_dev, path.stat().st_ino))
+        with installer.lock_m3_directories([last]):
+            with self.assertRaisesRegex(SystemExit, '^BLOCKED M3 preflight: .*busy'):
+                installer.qualify_m3(self.iso, self.interruption)
+            result = self.child(first / 'boot.iso', '--desktop-boot')
+            self.assertEqual(result.returncode, 0, result.stderr)
+        installer.qualify_m3(self.iso, self.interruption)
+
+    def test_release_after_errors(self):
+        for step, error in ((self.preflight, SystemExit('blocked')),
+                            (self.preflight, KeyboardInterrupt()), (self.stages, RuntimeError('failed'))):
+            with self.subTest(error=error):
+                step.side_effect = error
+                with self.assertRaises(type(error)):
+                    installer.qualify_m3(self.iso, self.interruption)
+                step.side_effect = None
+                result = self.child(self.iso, '--m3', self.interruption)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class M3ProfileSeparation(unittest.TestCase):
