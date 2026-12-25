@@ -331,7 +331,11 @@ Po instalacji z pełnego ISO `make check-installer-desktop-uefi` ponownie urucha
 
 Przed pierwszą i po drugiej próbie test sprawdza diagnozę i wskazówki `--inspect`. Po każdej operacji sprawdza usunięcie montowania i katalogu `/install` oraz niezmienność obrazu dysku. Po wyłączeniu gościa ponownie porównuje odcisk obrazu. Błąd zatrzymuje próbę rozruchu z dysku. Raport `m3-report.json` wskazuje log `partitions-installer-verify-all-desktop.log` i metadane sesji `.json`.
 
-Następnie test potwierdza, że `/usr/bin/szpontdesktop` występuje w manifeście desktopowym, a nie występuje w CLI. Na osobnej kopii sparse zmienia jeden bajt tego pliku, zachowując rozmiar, właściciela, grupę, tryb, GPT, znacznik instalacji i `fstab`. Kontrola Ext2 musi przejść. Na tej kopii obie próby `--verify-all --disk /dev/sda --profile desktop` z pełnego ISO muszą zwrócić `1` i wypisać:
+Następnie test potwierdza, że `/usr/bin/szpontdesktop` występuje w manifeście desktopowym, a nie występuje w CLI. Na osobnej kopii sparse `desktop-content.img` zmienia jeden bajt tego pliku, zachowując rozmiar, właściciela, grupę, tryb, GPT, znacznik instalacji i `fstab`. Kontrola Ext2 musi przejść.
+
+Z tego samego pełnego ISO test najpierw dwukrotnie wykonuje `--verify-all --disk /dev/sda --profile cli` na uszkodzonej kopii. Obie próby muszą zwrócić `0`, `ESP: match`, `Ext2: match` i `Verified: N/N entries` dla liczby rekordów w `szpontinstall/cli.manifest`. Wynik CLI potwierdza zgodność plików wymaganych przez CLI. Nie potwierdza integralności dodatkowych programów desktopu.
+
+W nowej sesji z tego samego ISO i na tej samej kopii obie próby `--verify-all --disk /dev/sda --profile desktop` muszą zwrócić `1` i wypisać:
 
 ```text
 File comparison profile: desktop
@@ -340,7 +344,7 @@ szpontinstall: /install/usr/bin/szpontdesktop: content verification failed
 /dev/sda: Ext2: mismatch
 ```
 
-Po każdej próbie `/install` musi być odmontowany i usunięty, a odcisk kopii pozostać bez zmian. Raport M3 wskazuje osobne pliki `partitions-installer-verify-all-desktop-content.log` i `partitions-installer-verify-all-desktop-content.json` także przy niepowodzeniu sesji. Po sprawdzeniu odcisku oryginału test uruchamia z niego desktop przez UEFI bez ISO.
+Po każdej próbie `/install` musi być odmontowany i usunięty. Odcisk kopii musi pozostać taki sam od zmiany bajtu do końca obu sesji. Raport M3 wskazuje osobne pliki `.log` i `.json` dla `partitions-installer-verify-all-desktop-content-cli` oraz `partitions-installer-verify-all-desktop-content` także przy niepowodzeniu drugiej sesji. Po sprawdzeniu odcisku oryginału test uruchamia z niego desktop przez UEFI bez ISO. Żaden profil nie gwarantuje poprawnego rozruchu.
 
 ## Generator obrazu CLI na hoście
 

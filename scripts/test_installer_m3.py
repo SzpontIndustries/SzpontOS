@@ -180,6 +180,7 @@ class M3Desktop(unittest.TestCase):
                 session = mocks['Guest'].return_value
                 guest = session.__enter__.return_value
                 mocks['inspect'].return_value = [None, {'partuuid': 'guid'}]
+                mocks['boot_variant'].side_effect = lambda base, disk, *args: disk.write_bytes(b'damaged')
 
                 def modify(*args, **kwargs):
                     with neighbor.open('r+b') as disk:
@@ -229,7 +230,7 @@ class M3Desktop(unittest.TestCase):
                 else:
                     mocks['inspect'].assert_called_once_with(self.build, image, folder)
                     mocks[f'check_{profile}_payload'].assert_called_once()
-                    self.assertEqual(mocks['verify_all_from_iso'].call_count, 1 if profile == 'cli' else 2)
+                    self.assertEqual(mocks['verify_all_from_iso'].call_count, 1 if profile == 'cli' else 3)
                     mocks['boot_installed_cli' if profile == 'cli' else 'boot_variant'].assert_called_once()
 
     def test_desktop_profiles(self):
@@ -302,41 +303,61 @@ class M3Desktop(unittest.TestCase):
     @patch.object(installer, 'verify_all_from_iso')
     @patch.object(installer, 'boot_installed_desktop')
     def test_desktop_content_artifacts(self, boot, verify, variant, parts, exclusive, archive, payload, wizard):
+        names = ['desktop', 'desktop-content-cli', 'desktop-content']
         paths = [self.build / f'partitions-installer-verify-all-{name}.{suffix}'
-                 for name in ('desktop', 'desktop-content') for suffix in ('log', 'json')]
+                 for name in names for suffix in ('log', 'json')]
+
+        def corrupt(base, candidate, layout, case, mutate):
+            exclusive.assert_called_once_with(archive.return_value.__enter__.return_value, '/usr/bin/szpontdesktop')
+            self.assertEqual((base, layout, case), (wizard.call_args.args[1], parts.return_value, 'desktop-content'))
+            self.assertEqual(candidate.name, 'desktop-content.img')
+            self.assertNotEqual(candidate.parent, base.parent)
+            self.assertIs(mutate.func, installer.mutate_content)
+            self.assertEqual(mutate.keywords, {'path': '/usr/bin/szpontdesktop'})
+            candidate.write_bytes(b'damaged')
 
         def session(iso, disk, name, *, full_iso, **options):
             self.assertTrue(full_iso)
             self.assertEqual(iso, self.iso)
-            if name == 'desktop':
-                disk.write_bytes(b'original')
-                for path in paths[:2]:
-                    path.write_text(outcome)
-                return
+            self.assertEqual(name, names[verify.call_count - 1])
+            for suffix in ('log', 'json'):
+                (self.build / f'partitions-installer-verify-all-{name}.{suffix}').write_text(outcome)
             original = wizard.call_args.args[1]
-            exclusive.assert_called_with(archive.return_value.__enter__.return_value, '/usr/bin/szpontdesktop')
-            self.assertEqual(name, 'desktop-content')
+            if name == 'desktop':
+                self.assertEqual((disk, options), (original, dict(profile='desktop')))
+                disk.write_bytes(b'original')
+                return
+            variant.assert_called_once()
+            self.assertEqual(disk, variant.call_args.args[1])
+            self.assertEqual(disk.read_bytes(), b'damaged')
+            if name == 'desktop-content-cli':
+                self.assertEqual(options, dict(profile='cli'))
+                if outcome == 'cli-write':
+                    disk.write_bytes(b'changed')
+                return
             self.assertEqual(options, dict(profile='desktop', root_changed=True, path='/usr/bin/szpontdesktop'))
-            self.assertNotEqual(disk.parent, original.parent)
-            base, candidate, layout, case, mutate = variant.call_args.args
-            self.assertEqual((base, candidate, layout, case), (original, disk, parts.return_value, name))
-            self.assertIs(mutate.func, installer.mutate_content)
-            self.assertEqual(mutate.keywords, {'path': '/usr/bin/szpontdesktop'})
-            for path in paths[2:]:
-                path.write_text(outcome)
             if outcome == 'failure':
                 raise RuntimeError('missing desktop mismatch')
+            if outcome == 'desktop-write':
+                disk.write_bytes(b'changed')
             if outcome == 'modified':
                 original.write_bytes(b'changed')
 
+        variant.side_effect = corrupt
         verify.side_effect = session
-        for outcome, error in [('failure', 'missing desktop mismatch'), ('modified', 'changed the original disk'),
+        for outcome, error in [('cli-write', 'CLI verification changed the desktop-content disk'),
+                               ('desktop-write', 'desktop verification changed the desktop-content disk'),
+                               ('failure', 'missing desktop mismatch'), ('modified', 'changed the original disk'),
                                ('pass', None)]:
             with self.subTest(outcome=outcome):
+                for mock in (verify, variant, exclusive):
+                    mock.reset_mock()
                 with self.assertRaisesRegex(SystemExit, error) if error else nullcontext():
                     self.qualify('--desktop')
                 stage = self.snapshot()['stages'][0]
-                self.assertCountEqual(stage['artifacts'], map(str, paths))
+                sessions = 2 if outcome == 'cli-write' else 3
+                self.assertEqual(verify.call_count, sessions)
+                self.assertCountEqual(stage['artifacts'], map(str, paths[:2 * sessions]))
                 if error:
                     boot.assert_not_called()
                     self.assertEqual(stage['status'], 'FAIL')

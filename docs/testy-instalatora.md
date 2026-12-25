@@ -75,6 +75,24 @@ Test sprawdza brak `startx` i `szpontdesktop` na Ext2 i dwukrotnie uruchamia
 PARTUUID, montowanie `/dev/sda2` jako `/` oraz działanie powłoki na konsoli bez
 startu X11.
 
+`make check-installer-desktop-uefi` porównuje zakres obu profili przed rozruchem
+desktopu. Po sprawdzeniu oryginału test potwierdza, że tylko manifest desktopowy
+wymienia `/usr/bin/szpontdesktop`, i zmienia jeden bajt tego pliku na kopii
+`desktop-content.img`. Obie sesje korzystają z tego samego pełnego ISO i tej
+samej kopii. Każda wykonuje `--verify-all` dwukrotnie:
+
+| Kolejność i profil | Status każdej próby | ESP | Ext2 | Wymagany wynik |
+| --- | --- | --- | --- | --- |
+| 1. `cli` | `0` | `match` | `match` | `Verified: N/N entries`, gdzie N to liczba rekordów `szpontinstall/cli.manifest` |
+| 2. `desktop` | `1` | `match` | `mismatch` | `szpontinstall: /install/usr/bin/szpontdesktop: content verification failed` |
+
+`Ext2: match` dotyczy metadanych instalacji i plików wybranego manifestu.
+CLI nie sprawdza plików wyłącznie desktopowych, a nawet pełny profil nie
+porównuje całego dysku bajt po bajcie. Niezmienność kopii między sesjami
+i po nich oraz oryginału przed rozruchem test sprawdza osobno przez SHA-256.
+W razie błędu drugiej sesji raport M3 zachowuje log i metadane JSON obu
+wariantów: `desktop-content-cli` i `desktop-content`.
+
 `make check-installer-gui-uefi` uruchamia kreator SzpontUI z ISO desktopowego
 na osobnych parach dysków AHCI. Klawiaturą QMP wybiera dysk i profil:
 

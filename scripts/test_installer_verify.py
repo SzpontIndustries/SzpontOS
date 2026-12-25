@@ -14,7 +14,7 @@ from disk_test import check_ext2, inode
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
                                  check_all_output, check_desktop_only, esp_fault_offsets, mutate_commit, mutate_content, mutate_metadata,
-                                 verify_all, verify_all_from_iso, verify_esp, verify_esp_from_iso)
+                                 desktop_install, verify_all, verify_all_from_iso, verify_esp, verify_esp_from_iso)
 
 
 MISSING = "/dev/sda: Root fstab matches; no commit marker. Installation is uncommitted."
@@ -338,6 +338,39 @@ class AllVerificationTest(unittest.TestCase):
         guest.poweroff.side_effect = lambda: image.write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "changed the cli-from-desktop disk"):
             verify(responses)
+
+    @patch("test_installer_uefi.desktop_iso_wizard")
+    @patch("test_installer_uefi.check_desktop_payload")
+    @patch("test_installer_uefi.partitions")
+    @patch("test_installer_uefi.boot_variant")
+    @patch("test_installer_uefi.Guest")
+    def test_desktop_content_profile_scope(self, guest_class, variant, parts, payload, wizard):
+        path = "/usr/bin/szpontdesktop"
+        main = manifest([(b"f", b"file000"), (b"f", path[1:].encode())])
+        iso, image = self.live_iso({MAIN: main, CLI: files(1)})
+        variant.side_effect = lambda base, disk, *args: disk.write_bytes(b"damaged")
+        guest = guest_class.return_value.__enter__.return_value
+        desktop = "File comparison profile: desktop"
+        match = self.response(False, False)
+        valid = match.replace(PROFILE, desktop).replace(DONE, "Verified: 2/2 entries")
+        cli = match.replace(DONE, "Verified: 1/1 entries")
+        failure = self.response(False, True).replace(PROFILE, desktop).replace("/bin/init", path)
+        guest.command.side_effect = (self.inspection + [valid, *self.cleanup] * 2 + self.inspection +
+                                     self.inspection + [cli, *self.cleanup] * 2 + self.inspection +
+                                     [failure, *self.cleanup] * 2 + self.inspection)
+        desktop_install(iso, image, image.parent)
+        variant.assert_called_once()
+        candidate = variant.call_args.args[1]
+        self.assertEqual(guest_class.call_args_list, [
+            call(iso, "installer-verify-all-desktop", [image], 512, desktop=True),
+            call(iso, "installer-verify-all-desktop-content-cli", [candidate], 512, desktop=True),
+            call(iso, "installer-verify-all-desktop-content", [candidate], 512, desktop=True)])
+        command = "/usr/bin/szpontinstall --verify-all --disk /dev/sda --profile "
+        checks = [c for c in guest.command.call_args_list if "--verify-all" in c.args[0]]
+        self.assertEqual(checks, [call(command + profile, status=status, timeout=900)
+                                  for profile, status in (("desktop", 0), ("cli", 0), ("desktop", 1))
+                                  for _ in range(2)])
+        self.assertEqual(guest.poweroff.call_count, 3)
 
     @patch("test_installer_uefi.Guest")
     def test_desktop_full_iso(self, guest_class):

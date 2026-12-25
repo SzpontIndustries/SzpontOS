@@ -416,8 +416,12 @@ def desktop_install(iso, image, folder):
     with tempfile.TemporaryDirectory(prefix="verify-all-desktop-", dir=folder) as tmp:
         candidate = Path(tmp) / "desktop-content.img"
         boot_variant(image, candidate, partitions(image), "desktop-content", partial(mutate_content, path=DESKTOP))
+        damaged = fingerprint(candidate)
+        verify_all_from_iso(iso, candidate, "desktop-content-cli", full_iso=True, profile="cli")
+        require(fingerprint(candidate) == damaged, "CLI verification changed the desktop-content disk")
         verify_all_from_iso(iso, candidate, "desktop-content", full_iso=True, profile="desktop",
                             root_changed=True, path=DESKTOP)
+        require(fingerprint(candidate) == damaged, "desktop verification changed the desktop-content disk")
     require(fingerprint(image) == before, "desktop corruption test changed the original disk")
     print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
     return guid
