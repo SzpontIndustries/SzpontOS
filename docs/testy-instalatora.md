@@ -56,9 +56,16 @@ ani manifestu.
 `make check-installer-cli-from-desktop` (`--cli-from-desktop`) wybiera CLI
 w kreatorze pełnego ISO. Liczniki kopiowania i weryfikacji muszą odpowiadać
 `szpontinstall/cli.manifest`. Dla desktopu i nośnika wyłącznie CLI obowiązuje
-`etc/szpontinstall.manifest`. Test sprawdza brak `startx` i `szpontdesktop`
-na Ext2, a po rozruchu UEFI bez ISO potwierdza PARTUUID, montowanie `/dev/sda2`
-jako `/` oraz działanie powłoki na konsoli bez startu X11.
+`etc/szpontinstall.manifest`. Po próbach odmowy instalacji z uszkodzonym
+manifestem test przywraca manifest CLI i instaluje system na `/dev/sda`.
+Porównuje SHA-256 całego obrazu sąsiedniego dysku `/dev/sdb` sprzed uruchomienia
+gościa i po jego zamknięciu. Zmiana choćby jednego bajtu przerywa kwalifikację
+przed inspekcją i rozruchem.
+
+Test sprawdza brak `startx` i `szpontdesktop` na Ext2 i dwukrotnie uruchamia
+`--verify-all` dla profilu CLI z pełnego ISO. Po rozruchu UEFI bez ISO potwierdza
+PARTUUID, montowanie `/dev/sda2` jako `/` oraz działanie powłoki na konsoli bez
+startu X11.
 
 `make check-installer-gui-uefi` uruchamia kreator SzpontUI z ISO desktopowego
 na osobnych parach dysków AHCI. Klawiaturą QMP wybiera dysk i profil:
