@@ -492,6 +492,19 @@ class InstalledDesktop(UefiGuest, DesktopControls):
             super().__exit__(kind, error, traceback)
 
 
+def check_document_metadata(guest, path, expected):
+    output = guest.command(f"/bin/ls --numeric-stat {path}")
+    rows = re.findall(rf"^([0-9]+) ([0-9]+) ([0-7]+) ([0-9]+) {re.escape(path)}$", output, re.M)
+    require(len(rows) == 1, f"{path}: expected one numeric metadata row, got {len(rows)}: {output!r}")
+    uid, gid, mode, size = rows[0]
+    actual = dict(uid=int(uid), gid=int(gid), mode=int(mode, 8), size=int(size))
+    for field, value in expected.items():
+        fmt = 'o' if field == 'mode' else 'd'
+        require(actual[field] == value,
+                f"{path}: {field} expected {value:{fmt}}, got {actual[field]:{fmt}}")
+    return actual
+
+
 def desktop_boot(iso, image, folder, code, template, *, editor=False):
     guid = desktop_install(iso, image, folder)
     boot_installed_desktop(iso.parent, image, guid, code, template, editor=editor)
@@ -521,7 +534,11 @@ def boot_installed_desktop(build, image, guid, code, template, *, editor=False, 
                 if phase == "first":
                     guest.save_document(path, token)
                     expected = f"{token}\n"
+                    # SzpontEdit creates a private regular file via mkstemp as szpont.
+                    saved = check_document_metadata(guest, path, dict(uid=1000, gid=1000, mode=0o100600,
+                                                                       size=len(expected.encode())))
                 else:
+                    check_document_metadata(guest, path, saved)
                     marker = "reboot-" + uuid.uuid4().hex
                     guest.append_document(path, marker)
                     expected = f"{token}\n{marker}\n"

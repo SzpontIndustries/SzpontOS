@@ -147,10 +147,26 @@ static void ls_short(const char *path, bool show_all) {
 }
 
 static void usage(void) {
-    fprintf(stderr, "Usage: ls [-lahR] [directory...]\n");
+    fprintf(stderr, "Usage: ls [-lahR] [directory...]\n"
+                    "       ls --numeric-stat path  (uid gid octal-mode bytes path)\n");
 }
 
 int main(int argc, char *argv[]) {
+    if (argc > 1 && strcmp(argv[1], "--numeric-stat") == 0) {
+        if (argc != 3) {
+            usage();
+            return 1;
+        }
+        struct stat st;
+        if (lstat(argv[2], &st) != 0) {
+            perror(argv[2]);
+            return 1;
+        }
+        printf("%u %u %o %ld %s\n", (unsigned)st.st_uid, (unsigned)st.st_gid,
+               (unsigned)st.st_mode, (long)st.st_size, argv[2]);
+        return 0;
+    }
+
     bool opt_long = false;
     bool opt_all = false;
     bool opt_human = false;

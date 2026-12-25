@@ -181,7 +181,9 @@ Następnie dwukrotnie uruchamia ten sam dysk pod OVMF bez ISO (profil narzędzi
 `uefi`). Przy każdym starcie sprawdza PID 1, PARTUUID i montowanie `/dev/sda2`
 jako `/` w trybie `rw`, po czym loguje użytkownika `szpont` w SzpontDesktop.
 W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
-`/home/szpont/desktop-check.txt`. Po ponownym zalogowaniu otwiera ten sam plik
+`/home/szpont/desktop-check.txt`. Po zapisie odczytuje przez `/bin/ls --numeric-stat`
+w gościu UID i GID (1000:1000), tryb (zwykły plik `0600`) i rozmiar w bajtach.
+Po ponownym zalogowaniu porównuje te pola z pierwszym odczytem, a dopiero potem otwiera ten sam plik
 w SzpontEdit (Ctrl+O), przechodzi na koniec (Ctrl+End), dopisuje tylko nowy
 losowy znacznik i zapisuje plik (Ctrl+S). Po każdym zapisie przez konsolę
 szeregową sprawdza treść, kolejność wierszy i liczbę bajtów (`cat`, `wc -c`).

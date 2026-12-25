@@ -338,16 +338,20 @@ class InstalledDesktop(unittest.TestCase):
         self.shutdown = self.enterContext(patch.object(installer.InstalledDesktop, '__exit__', return_value=False))
         self.enterContext(redirect_stdout(StringIO()))
 
-    def exercise(self, spare=None, extra='', edited=None):
+    def exercise(self, spare=None, extra='', edited=None, first_meta='1000 1000 100600 12',
+                 reboot_meta='1000 1000 100600 12'):
         editor = edited is not None
         path = '/home/szpont/desktop-check.txt' if editor else '/home/szpont/desktop-abc.txt'
         self.enterContext(patch.object(installer.time, 'sleep'))
         for guest, device in ((self.first, '/dev/sdb2' if spare else '/dev/sda2'), (self.reboot, '/dev/sda2')):
             data = edited if editor and guest is self.reboot else 'desktop-abc\n' + extra
             guest.boot = f'[BOOT] Starting /bin/init from {device} as PID 1'
-            guest.command.side_effect = [f'{device} on / type ext2 (rw)',
-                                         'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit',
-                                         f'cat {path}\n{data}', f'{len(data)} {path}']
+            replies = [f'{device} on / type ext2 (rw)',
+                       'root=PARTUUID=guid rootfstype=ext2 rw szpontinstall.require_commit']
+            if editor:
+                meta = first_meta if guest is self.first else reboot_meta
+                replies.append(f'/bin/ls --numeric-stat {path}\n{meta} {path}\n__PART_STATUS_0\n')
+            guest.command.side_effect = replies + [f'cat {path}\n{data}', f'{len(data)} {path}']
         installer.boot_installed_desktop(self.build, self.image, 'guid', 'code', self.template,
                                          spare=spare, editor=editor)
         self.assertEqual(self.launch.call_count, 2)
@@ -365,7 +369,9 @@ class InstalledDesktop(unittest.TestCase):
             guest.poweroff.assert_called_once()
         if editor:
             self.first.type.assert_has_calls([call('desktop-abc'), call(path)])
-            self.reboot.assert_has_calls([call.launch('szpontedit'), call.key('ctrl', 'o'),
+            metadata = call.command(f'/bin/ls --numeric-stat {path}')
+            self.first.assert_has_calls([metadata, call.capture('first-szpontedit')])
+            self.reboot.assert_has_calls([metadata, call.launch('szpontedit'), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
                                           call.key('ctrl', 'a'), call.type(path), call.key('ret'),
                                           call.key('ctrl', 'end'), call.type('reboot-abc'), call.key('ret'),
@@ -378,6 +384,33 @@ class InstalledDesktop(unittest.TestCase):
 
     def test_editor_reopens_document(self):
         self.exercise(edited='desktop-abc\nreboot-abc\n')
+
+    def test_editor_wrong_initial_owner(self):
+        with self.assertRaisesRegex(RuntimeError, r'UEFI desktop first: /home/szpont/desktop-check\.txt: uid expected 1000, got 0'):
+            self.exercise(edited='', first_meta='0 1000 100600 12')
+        self.launch.assert_called_once()
+
+    def test_editor_wrong_initial_mode(self):
+        with self.assertRaisesRegex(RuntimeError, 'UEFI desktop first: .*mode expected 100600, got 100644'):
+            self.exercise(edited='', first_meta='1000 1000 100644 12')
+        self.launch.assert_called_once()
+
+    def check_reboot_change(self, meta, mismatch):
+        with self.assertRaisesRegex(RuntimeError, rf'UEFI desktop reboot: /home/szpont/desktop-check\.txt: {mismatch}; .*uefi-4cpu-reboot\.log'):
+            self.exercise(edited='', reboot_meta=meta)
+        self.reboot.launch.assert_not_called()
+
+    def test_editor_changed_uid(self):
+        self.check_reboot_change('0 1000 100600 12', 'uid expected 1000, got 0')
+
+    def test_editor_changed_gid(self):
+        self.check_reboot_change('1000 42 100600 12', 'gid expected 1000, got 42')
+
+    def test_editor_changed_mode(self):
+        self.check_reboot_change('1000 1000 100660 12', 'mode expected 100600, got 100660')
+
+    def test_editor_changed_size(self):
+        self.check_reboot_change('1000 1000 100600 11', 'size expected 12, got 11')
 
     def test_editor_saved_new_document(self):
         with self.assertRaisesRegex(RuntimeError, r'UEFI desktop reboot: incorrect SzpontEdit .*uefi-4cpu-reboot\.log'):
