@@ -57,6 +57,9 @@ def read_manifest(live: tarfile.TarFile, name: str) -> list[ManifestRecord]:
     result = []
     for index, (length, checksum, mode, uid, gid, kind, path, link) in enumerate(
             MANIFEST_RECORD.iter_unpack(records), 1):
+        # The trailing 'x' skips the reserved byte during unpacking.
+        require(records[index * MANIFEST_RECORD.size - 1] == 0,
+                f"{name}: record {index} reserved byte is nonzero")
         result.append(ManifestRecord(length, checksum, mode, uid, gid, kind,
                                      string_field(path, "path", index),
                                      string_field(link, "link", index)))

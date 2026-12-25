@@ -11,7 +11,7 @@ import zlib
 
 from disk_test import check_ext2, inode, run
 from uefi_tools import require_tools
-from installer_manifest import MANIFEST_RECORD, ManifestRecord, check_full_iso_manifests, read_manifest
+from installer_manifest import MANIFEST_HEADER, MANIFEST_RECORD, ManifestRecord, check_full_iso_manifests, read_manifest
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
                                   check_all_output, check_desktop_only, check_metadata_snapshot, esp_fault_offsets,
@@ -313,6 +313,31 @@ class AllVerificationTest(unittest.TestCase):
         iso, _ = self.live_iso({MAIN: encode_manifest(entries)})
         with tarfile.open(iso.parent / "initramfs.tar") as live:
             self.assertEqual(read_manifest(live, MAIN), entries)
+
+    def test_manifest_reserved_byte(self):
+        valid = files(5)
+        header = MANIFEST_HEADER.size
+        self.assertEqual(MANIFEST_RECORD.size, 376)
+        iso, _ = self.live_iso({MAIN: valid, CLI: valid})
+        with tarfile.open(iso.parent / "initramfs.tar") as live:
+            for index in check_full_iso_manifests(live):
+                self.assertEqual(encode_manifest(index.values()), valid)
+
+        for name in (MAIN, CLI):
+            for number in (1, 3, 5):
+                for value in (0x01, 0x80, 0xff):
+                    body = bytearray(valid[header:])
+                    body[number * MANIFEST_RECORD.size - 1] = value
+                    repaired = MANIFEST_HEADER.pack(b"SZDEP001", 5, zlib.crc32(body))
+                    for prefix, reason in ((valid[:header], "CRC32 mismatch"),
+                                           (repaired, f"record {number} reserved")):
+                        manifests = {MAIN: valid, CLI: valid}
+                        manifests[name] = prefix + body
+                        iso, _ = self.live_iso(manifests)
+                        with self.subTest(manifest=name, value=value, record=number, reason=reason), \
+                                tarfile.open(iso.parent / "initramfs.tar") as live, \
+                                self.assertRaisesRegex(RuntimeError, f"{name}: {reason}"):
+                            check_full_iso_manifests(live)
 
     def test_manifest_string_fields_require_canonical_nul_padding(self):
         valid = ManifestRecord(1, 2, 0o644, 0, 0, b"f", b"bin/tool", b"")

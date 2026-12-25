@@ -658,6 +658,30 @@ def deployment_host(folder, binary):
         body = b''.join(record.pack(*row) for row in sorted(changed, key=lambda row: row[6]))
         manifest.write_bytes(struct.pack('<8sII', b'SZDEP001', len(changed), zlib.crc32(body)) + body)
 
+    def manifest_refused(reason, case):
+        for command in install_commands:
+            result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
+            require(result.returncode == 1 and reason in result.stderr
+                    and 'target /dev/sda was not modified' in result.stderr and 'GPT: writing' not in result.stdout
+                    and not os.path.lexists(mountpoint) and sparse_digest(image) == before,
+                    f'{case}: {result}')
+
+    # CLI-only media use the main manifest; full media select the separate CLI file.
+    for target in (manifest, live / 'szpontinstall/cli.manifest'):
+        for number in (1, len(rows) // 2 + 1, len(rows)):
+            for value in (0x01, 0x80, 0xff):
+                body = bytearray(original[16:])  # Repacking with 'x' would clear reserved.
+                body[number * record.size - 1] = value
+                case = f'{target} record {number} reserved={value:#04x}'
+                target.write_bytes(original[:16] + body)
+                manifest_refused('invalid header, length or checksum', case)
+                target.write_bytes(struct.pack('<8sII', b'SZDEP001', len(rows), zlib.crc32(body)) + body)
+                manifest_refused(f'{target.relative_to(live)}: invalid manifest entry {number}: reserved', case)
+        target.write_bytes(original)
+        check_preflight()
+        if target != manifest:
+            target.unlink()
+
     for name, field in ((b'bin/sh', 6), (b'bin/sh', 7), (b'lib/libpthread.so', 7)):
         index = next(i for i, row in enumerate(rows) if row[6].rstrip(b'\0') == name)
         row = rows[index]
@@ -666,12 +690,7 @@ def deployment_host(folder, binary):
             changed = rows.copy()
             changed[index] = row[:field] + (malformed,) + row[field + 1:]
             write_rows(changed)
-            for command in install_commands:
-                result = subprocess.run([binary, *command], cwd=work, text=True, capture_output=True, timeout=5)
-                require(result.returncode == 1 and f'invalid manifest entry {index + 1}\n' in result.stderr
-                        and 'target /dev/sda was not modified' in result.stderr and 'GPT: writing' not in result.stdout
-                        and not os.path.lexists(mountpoint) and sparse_digest(image) == before,
-                        f'{name} field {field}: {result}')
+            manifest_refused(f'invalid manifest entry {index + 1}\n', f'{name} field {field}')
 
     for chain, valid in depth_cases():
         (live / chain[-1]).mkdir(parents=True)

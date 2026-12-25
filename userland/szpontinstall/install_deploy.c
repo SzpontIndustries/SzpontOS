@@ -197,10 +197,12 @@ invalid:
     return -1;
 }
 
-static int validate(install_manifest_t *m, const char *source, install_profile_t profile) {
+static int validate(install_manifest_t *m, const char *manifest_path, const char *source,
+                    install_profile_t profile) {
     for (unsigned i = 0; i < m->count; i++) {
         if (!valid_entry(m, i)) {
-            fprintf(stderr, "szpontinstall: invalid manifest entry %u\n", i + 1);
+            fprintf(stderr, "szpontinstall: %s: invalid manifest entry %u%s\n", manifest_path, i + 1,
+                    m->entries[i].reserved ? ": reserved byte is nonzero" : "");
             return -1;
         }
     }
@@ -272,7 +274,7 @@ static install_manifest_t *load(const char *path, const char *source, install_pr
     if (!m || !read_exact(fd, m->entries, size) || install_crc32(0, m->entries, size) != header.crc) goto invalid;
     close(fd);
     m->count = header.count;
-    if (!validate(m, source, profile)) return m;
+    if (!validate(m, path, source, profile)) return m;
     free(m);
     return NULL;
 invalid:
