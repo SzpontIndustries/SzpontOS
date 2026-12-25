@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import stat
 import sys
 
 
@@ -42,14 +43,29 @@ class DependencyError(RuntimeError):
         self.firmware_paths = firmware_paths
 
 
-def firmware_pair(code, variables):
-    pair = Path(code), Path(variables)
+def firmware_stats(code, variables):
+    inputs = {}
     errors = []
-    for key, path in zip(("OVMF_CODE", "OVMF_VARS"), pair):
-        if not path.is_file() or not os.access(path, os.R_OK):
+    for key, path in (("OVMF_CODE", code), ("OVMF_VARS", variables)):
+        try:
+            info = path.stat()
+        except OSError as exc:
+            errors.append(f"{key}: not a readable firmware file: {path}: {exc.strerror}")
+            continue
+        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
             errors.append(f"{key}: not a readable firmware file: {path}")
+        elif info.st_size == 0:
+            errors.append(f"{key}: empty firmware file: {path}")
+        else:
+            inputs[path] = info
     if errors:
         raise DependencyError("; ".join(errors))
+    return inputs
+
+
+def firmware_pair(code, variables):
+    pair = Path(code), Path(variables)
+    firmware_stats(*pair)
     return tuple(path.resolve(strict=True) for path in pair)
 
 

@@ -189,7 +189,12 @@ Katalog `installer-uefi/` przetrwa `make clean`. Launcher live tworzy tylko
 brakujące pliki: rzadki obraz RAW `system.raw` (12 GiB) i prywatny `OVMF_VARS.fd`.
 Logi COM1 dopisuje do `installer.serial.log` lub `installed.serial.log`.
 Aby użyć innego katalogu, podaj ten sam `INSTALLER_DIR=...` przy obu celach.
-Jeśli autodetekcja firmware zawiedzie, ustaw parę `OVMF_CODE` i `OVMF_VARS`.
+Autodetekcja pomija deskryptory z pustym obrazem firmware. Jeśli nie znajdzie
+poprawnej pary, sprawdź zgłoszone ścieżki lub ustaw `OVMF_CODE` i `OVMF_VARS`.
+Obie zmienne muszą wskazywać czytelne, niepuste pliki. Jeśli podana para jest
+wadliwa, launcher CLI i Desktop (live i z dysku) zgłasza błędne wejścia
+bez uruchamiania QEMU, tworzenia obrazów ani zmian w dysku, NVRAM i logach.
+Po poprawieniu pary wystarczy ponowić polecenie.
 [Fragmenty logów z instalacji i ponownych rozruchów](docs/uefi-cli.serial.log).
 
 **Katalog instalacji CLI i Desktop:** dla każdej maszyny wybierz osobny,

@@ -9,7 +9,7 @@ import shutil
 import stat
 import tempfile
 
-from uefi_tools import (DependencyError, firmware, pflash_args, qemu_path,
+from uefi_tools import (DependencyError, firmware, firmware_stats, pflash_args, qemu_path,
                         system_device_args, system_drive_args)
 
 DISK_SIZE = 12 << 30
@@ -40,14 +40,12 @@ def locked_directory(directory, *, create):
 
 def validate_paths(outputs, code, template, iso):
     # Follow read-only input aliases, but never follow a writable symlink.
-    seen = {}
-    for path in (code, template, iso):
-        if path is None:
-            continue
-        info = path.stat()
-        if not stat.S_ISREG(info.st_mode):
-            raise SystemExit(f'Expected regular input file: {path}')
-        seen[info.st_dev, info.st_ino] = path
+    inputs = firmware_stats(code, template)
+    if iso is not None:
+        inputs[iso] = iso.stat()
+        if not stat.S_ISREG(inputs[iso].st_mode):
+            raise SystemExit(f'Expected regular input file: {iso}')
+    seen = {(info.st_dev, info.st_ino): path for path, info in inputs.items()}
 
     existing = {}
     for path in outputs:
@@ -68,7 +66,7 @@ def validate_paths(outputs, code, template, iso):
     for path, info in existing.items():
         if info.st_nlink != 1:
             raise SystemExit(f'Refusing hard-linked file: {path}')
-    return existing
+    return existing, inputs[template].st_size
 
 
 @contextmanager
@@ -93,7 +91,7 @@ def prepare(directory, code, template, iso):
     outputs = disk, variables, live_log, boot_log
     if directory.is_symlink():
         raise SystemExit(f'Refusing symbolic link: {directory}')
-    existing = validate_paths(outputs, code, template, iso)
+    existing, template_size = validate_paths(outputs, code, template, iso)
     if disk in existing:
         size = existing[disk].st_size
         if size < DISK_SIZE or size % SECTOR_SIZE:
@@ -101,7 +99,6 @@ def prepare(directory, code, template, iso):
                 f'Invalid disk size for {disk}: {size} bytes; expected at least '
                 f'{DISK_SIZE >> 30} GiB and a multiple of {SECTOR_SIZE} bytes. '
                 'Check your backup before restoring the disk image.')
-    template_size = template.stat().st_size
     if variables in existing and existing[variables].st_size != template_size:
         raise SystemExit(f'Invalid private OVMF variables: {variables}')
     if iso:
@@ -111,7 +108,7 @@ def prepare(directory, code, template, iso):
         if variables not in existing:
             with new_image(variables, template_size) as dst, template.open('rb') as src:
                 shutil.copyfileobj(src, dst)
-        existing = validate_paths(outputs, code, template, iso)
+        existing, _ = validate_paths(outputs, code, template, iso)
     for path in (disk, variables):
         if path not in existing:
             raise SystemExit(f'Expected regular file {path}; run make run-installer first')

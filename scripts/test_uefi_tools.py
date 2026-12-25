@@ -260,6 +260,63 @@ class ToolTests(unittest.TestCase):
         self.assertIn(str(problem), str(error.exception))
         return str(error.exception)
 
+    def test_empty_firmware_refusal_and_retry(self):
+        pair = {'OVMF_CODE': self.code, 'OVMF_VARS': self.variables}
+        os.environ.update({key: str(path) for key, path in pair.items()})
+        iso = self.bin.parent / 'live.iso'
+        iso.touch()
+        live = ['--iso', str(iso)]
+        modes = (live, ['--desktop', *live], [], ['--desktop'])
+
+        def launch(options, empty=()):
+            with patch('sys.argv', ['launcher', str(directory), *options]), \
+                    patch('os.execv') as execute, redirect_stdout(io.StringIO()):
+                if empty:
+                    with self.assertRaises(uefi_tools.DependencyError) as error:
+                        run_installer_qemu.main()
+                    execute.assert_not_called()
+                    for key in empty:
+                        self.assertIn(f'{key}: empty firmware file: {pair[key]}', str(error.exception))
+                else:
+                    run_installer_qemu.main()
+                    execute.assert_called_once()
+
+        for empty in (('OVMF_CODE',), ('OVMF_VARS',), tuple(pair)):
+            with self.subTest(empty=empty):
+                directory = self.bin.parent / '-'.join(empty)
+                directory.mkdir()
+                for key in empty:
+                    pair[key].write_bytes(b'')
+                with self.assertRaises(uefi_tools.DependencyError):
+                    run_installer_qemu.prepare(directory, self.code, self.variables, iso)
+                self.assertEqual(list(directory.iterdir()), [])
+                for options in modes:
+                    launch(options, empty)
+                    self.assertEqual(list(directory.iterdir()), [])
+
+                disk = directory / 'system.raw'
+                previous = {disk: b'data', directory / 'OVMF_VARS.fd': b'modified',
+                            directory / 'installer.serial.log': b'live log',
+                            directory / 'installed.serial.log': b'boot log'}
+                for path, data in previous.items():
+                    path.write_bytes(data)
+                os.truncate(disk, run_installer_qemu.DISK_SIZE)
+                before = {path: path.stat() for path in previous}
+                for invalid in (empty, ()):
+                    if not invalid:
+                        for key in empty:
+                            pair[key].write_bytes(b'firmware')
+                    for options in modes:
+                        launch(options, invalid)
+                        self.assertEqual(set(directory.iterdir()), set(previous))
+                        for path, data in previous.items():
+                            info = path.stat()
+                            self.assertTrue(os.path.samestat(info, before[path]))
+                            self.assertEqual(info.st_size, before[path].st_size)
+                            self.assertEqual(info.st_mtime_ns, before[path].st_mtime_ns)
+                            with path.open('rb') as src:
+                                self.assertEqual(src.read(len(data)), data)
+
     def test_invalid_disk_size_and_retry(self):
         os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
         iso = self.bin.parent / 'live.iso'
@@ -378,6 +435,25 @@ class ToolTests(unittest.TestCase):
         self.assertIn(f"OVMF_VARS={self.variables}", output)
         self.variables.unlink()
         self.assertIn(str(self.variables), self.check("uefi", 1))
+
+    def test_empty_firmware_descriptor_fallback(self):
+        empty = self.bin.parent / 'empty.fd'
+        empty.touch()
+        bad = self.descriptors / '00.json'
+        with patch.dict(self.descriptor['mapping']['nvram-template'], filename=str(empty)):
+            bad.write_text(json.dumps(self.descriptor))
+        output = self.check('uefi', 1)
+        self.assertIn(f'{bad}: OVMF_VARS: empty firmware file: {empty}', output)
+        self.assertIn('No suitable', output)
+        (self.descriptors / '01.json').write_text(json.dumps(self.descriptor))
+        self.assertIn(f'OVMF_VARS={self.variables}', self.check('all'))
+
+        os.environ.update(OVMF_CODE=str(empty), OVMF_VARS=str(self.bin / 'missing'))
+        output = self.check('uefi', 1)
+        self.assertIn(f'OVMF_CODE: empty firmware file: {empty}', output)
+        self.assertIn('OVMF_VARS: not a readable firmware file:', output)
+        for profile in ('image', 'ext2', 'm3-host', 'partitions-host', 'partitions'):
+            self.check(profile)
 
     def test_aggregate_and_path(self):
         os.environ["PATH"] = str(self.bin / "missing")
