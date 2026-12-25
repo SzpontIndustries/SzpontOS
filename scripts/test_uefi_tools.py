@@ -61,7 +61,7 @@ class ToolTests(unittest.TestCase):
     def test_persistent_installer(self):
         directory = self.bin.parent / "vm,1"
         iso = self.bin.parent / "cli,1.iso"
-        iso.touch()
+        iso.write_bytes(b'live')
         (self.descriptors / "q35.json").write_text(json.dumps(self.descriptor))
 
         def launch(*options):
@@ -114,7 +114,7 @@ class ToolTests(unittest.TestCase):
 
     def test_persistent_image_retry_after_io_error(self):
         iso = self.bin.parent / 'live.iso'
-        iso.touch()
+        iso.write_bytes(b'live')
         create = tempfile.NamedTemporaryFile
 
         def fail_copy(src, dst):
@@ -174,7 +174,7 @@ class ToolTests(unittest.TestCase):
     def test_persistent_image_publication_collision(self):
         directory = self.bin.parent / 'vm'
         iso = self.bin.parent / 'live.iso'
-        iso.touch()
+        iso.write_bytes(b'live')
         disk = directory / 'system.raw'
         link = os.link
 
@@ -194,7 +194,7 @@ class ToolTests(unittest.TestCase):
         alias = root / 'alias'
         alias.symlink_to(directory.parent)
         iso = root / 'live.iso'
-        iso.touch()
+        iso.write_bytes(b'live')
         os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
         # Signal readiness after exec, then stay alive until stdin closes.
         (self.bin / 'qemu-system-x86_64').write_text(
@@ -232,7 +232,7 @@ class ToolTests(unittest.TestCase):
         directory = self.bin.parent / 'vm'
         directory.mkdir()
         iso = self.bin.parent / 'live.iso'
-        iso.touch()
+        iso.write_bytes(b'live')
         os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
         self.addCleanup(os.close, fd)
@@ -264,7 +264,7 @@ class ToolTests(unittest.TestCase):
         pair = {'OVMF_CODE': self.code, 'OVMF_VARS': self.variables}
         os.environ.update({key: str(path) for key, path in pair.items()})
         iso = self.bin.parent / 'live.iso'
-        iso.touch()
+        iso.write_bytes(b'live')
         live = ['--iso', str(iso)]
         modes = (live, ['--desktop', *live], [], ['--desktop'])
 
@@ -317,10 +317,58 @@ class ToolTests(unittest.TestCase):
                             with path.open('rb') as src:
                                 self.assertEqual(src.read(len(data)), data)
 
+    @patch.object(run_installer_qemu, 'DISK_SIZE', 512)
+    def test_empty_iso_refusal_and_retry(self):
+        os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
+        root = self.bin.parent
+        iso = root / 'live.iso'
+        media = root / 'media.iso'
+        iso.symlink_to(media)
+        qemu = str(self.bin / 'qemu-system-x86_64')
+
+        for desktop in (False, True):
+            with self.subTest(desktop=desktop):
+                directory = root / ('desktop' if desktop else 'cli')
+                directory.mkdir()
+                args = ['launcher', str(directory)] + (['--desktop'] if desktop else [])
+                live = [*args, '--iso', str(iso)]
+                media.write_bytes(b'')
+                for call, params in (
+                    (run_installer_qemu.prepare, (directory, self.code, self.variables, iso)),
+                    (run_installer_qemu.qemu_command, (qemu, directory, iso, desktop)),
+                ):
+                    with self.assertRaises(uefi_tools.DependencyError) as error:
+                        call(*params)
+                    self.assertIn(f'empty ISO file: {iso}', str(error.exception))
+                    self.assertEqual(list(directory.iterdir()), [])
+
+                existing = {directory / 'system.raw': b'd' * 512,
+                            directory / 'OVMF_VARS.fd': b'modified',
+                            directory / 'installer.serial.log': b'live log',
+                            directory / 'installed.serial.log': b'boot log'}
+                for previous in ({}, existing):
+                    for path, data in previous.items():
+                        path.write_bytes(data)
+                    media.write_bytes(b'')
+                    with patch('sys.argv', live), patch('os.execv') as execute, \
+                            redirect_stdout(io.StringIO()):
+                        with self.assertRaises(uefi_tools.DependencyError) as error:
+                            run_installer_qemu.main()
+                        execute.assert_not_called()
+                        self.assertIn(f'empty ISO file: {iso}', str(error.exception))
+                        self.assertEqual({p: p.read_bytes() for p in directory.iterdir()}, previous)
+                        media.write_bytes(b'live')
+                        run_installer_qemu.main()
+                        execute.assert_called_once()
+                    self.assertEqual((directory / 'system.raw').stat().st_size, 512)
+                    self.assertTrue((directory / 'OVMF_VARS.fd').is_file())
+                    for path, data in previous.items():
+                        self.assertEqual(path.read_bytes(), data)
+
     def test_invalid_disk_size_and_retry(self):
         os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
         iso = self.bin.parent / 'live.iso'
-        iso.touch()
+        iso.write_bytes(b'live')
         minimum = 12 << 30
         for size in (0, minimum - 512, minimum + 1):
             with self.subTest(size=size):

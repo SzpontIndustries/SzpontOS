@@ -9,8 +9,8 @@ import shutil
 import stat
 import tempfile
 
-from uefi_tools import (DependencyError, firmware, firmware_stats, pflash_args, qemu_path,
-                        system_device_args, system_drive_args)
+from uefi_tools import (DependencyError, firmware, firmware_stats, input_file_stat,
+                        pflash_args, qemu_path, system_device_args, system_drive_args)
 
 DISK_SIZE = 12 << 30
 SECTOR_SIZE = 512
@@ -42,9 +42,7 @@ def validate_paths(outputs, code, template, iso):
     # Follow read-only input aliases, but never follow a writable symlink.
     inputs = firmware_stats(code, template)
     if iso is not None:
-        inputs[iso] = iso.stat()
-        if not stat.S_ISREG(inputs[iso].st_mode):
-            raise SystemExit(f'Expected regular input file: {iso}')
+        inputs[iso] = input_file_stat(iso, 'ISO')
     seen = {(info.st_dev, info.st_ino): path for path, info in inputs.items()}
 
     existing = {}

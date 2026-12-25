@@ -195,6 +195,12 @@ Obie zmienne muszą wskazywać czytelne, niepuste pliki. Jeśli podana para jest
 wadliwa, launcher CLI i Desktop (live i z dysku) zgłasza błędne wejścia
 bez uruchamiania QEMU, tworzenia obrazów ani zmian w dysku, NVRAM i logach.
 Po poprawieniu pary wystarczy ponowić polecenie.
+
+W trybie live CLI i Desktop obraz ISO musi być czytelnym, niepustym zwykłym
+plikiem. Jeśli jest pusty, launcher podaje jego ścieżkę i kończy pracę przed
+uruchomieniem QEMU, bez tworzenia ani modyfikowania dysku, NVRAM i obu logów.
+Po zastąpieniu obrazu wystarczy ponowić polecenie. Rozruch z dysku nie wymaga ISO.
+
 [Fragmenty logów z instalacji i ponownych rozruchów](docs/uefi-cli.serial.log).
 
 **Katalog instalacji CLI i Desktop:** dla każdej maszyny wybierz osobny,

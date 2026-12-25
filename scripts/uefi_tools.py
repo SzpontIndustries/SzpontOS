@@ -43,21 +43,26 @@ class DependencyError(RuntimeError):
         self.firmware_paths = firmware_paths
 
 
+def input_file_stat(path, kind) -> os.stat_result:
+    try:
+        info = path.stat()
+    except OSError as exc:
+        raise DependencyError(f"not a readable {kind} file: {path}: {exc.strerror}") from exc
+    if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
+        raise DependencyError(f"not a readable {kind} file: {path}")
+    if info.st_size == 0:
+        raise DependencyError(f"empty {kind} file: {path}")
+    return info
+
+
 def firmware_stats(code, variables):
     inputs = {}
     errors = []
     for key, path in (("OVMF_CODE", code), ("OVMF_VARS", variables)):
         try:
-            info = path.stat()
-        except OSError as exc:
-            errors.append(f"{key}: not a readable firmware file: {path}: {exc.strerror}")
-            continue
-        if not stat.S_ISREG(info.st_mode) or not os.access(path, os.R_OK):
-            errors.append(f"{key}: not a readable firmware file: {path}")
-        elif info.st_size == 0:
-            errors.append(f"{key}: empty firmware file: {path}")
-        else:
-            inputs[path] = info
+            inputs[path] = input_file_stat(path, "firmware")
+        except DependencyError as exc:
+            errors.append(f"{key}: {exc}")
     if errors:
         raise DependencyError("; ".join(errors))
     return inputs
