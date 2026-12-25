@@ -775,6 +775,7 @@ static int device_fd = -1;
 static struct szpont_blk_reserved_info geometry;
 static bool reserved, rescanned;
 static const char *cli_case;
+static bool wizard;
 static unsigned writes, uuid_requests, buffers, releases, target_checks;
 static unsigned fat_buffers, fat_releases, fail_write_stage;
 static bool installing, deployed, esp_synced, esp_verified;
@@ -815,12 +816,15 @@ uid_t test_geteuid(void) { return effective_uid; }
 
 int test_open(const char *path, int flags, ...) {
     if (flags == O_RDWR) {
-        CHECK(!strcmp(path, "/dev/sda") && device_fd == -1);
+        CHECK(!strcmp(path, wizard ? "/dev/sdb" : "/dev/sda") && device_fd == -1);
+        /* The wizard also prepares filesystems before reservation. Start the
+         * write-phase assertions only when it opens the confirmed disk. */
+        if (wizard) cli_case = "install-write-gpt";
         if (installing || !strncmp(cli_case, "deploy-", 7)) {
             struct stat st;
             CHECK(!lstat("mountdir", &st) && S_ISDIR(st.st_mode) && (st.st_mode & 07777) == 0700);
         }
-        device_fd = dup(STDIN_FILENO);
+        device_fd = wizard ? open("install.img", flags) : dup(STDIN_FILENO);
         return device_fd;
     }
     CHECK(flags == (O_RDONLY | O_NONBLOCK));
@@ -985,8 +989,16 @@ static void engine_sequence(void) {
 static void installer_sequence(const char *scenario, uint64_t sector, uint64_t total) {
     bool engine = !strncmp(scenario, "engine-", 7);
     if (engine) scenario += 7;
-    cli_case = scenario;
     geometry = (struct szpont_blk_reserved_info){sector, total, total * sector};
+    if (!strcmp(scenario, "wizard-write-gpt")) {
+        wizard = installing = true;
+        fail_write_stage = 1;
+        char *args[] = {"szpontinstall", "--interactive", NULL};
+        CHECK(installer_main(2, args) == 1);
+        CHECK(reserved && writes && target_checks == 1 && !rescanned && !deployed);
+        return;
+    }
+    cli_case = scenario;
     bool gpt = !strcmp(scenario, "gpt");
     installing = !strncmp(scenario, "install", 7);
     bool success = !strcmp(scenario, "success") || !strcmp(scenario, "wrong-uuid") ||
@@ -1148,6 +1160,7 @@ ssize_t test_pwrite(int fd, const void *buf, size_t n, off_t pos) {
         ++writes;
         CHECK(fd == device_fd && reserved && !rescanned);
         if (fail_write_stage && target_checks == fail_write_stage) {
+            if (wizard && geometry.logical_sector_size == 4096) CHECK(!mkdir("mountdir/busy", 0700));
             errno = EIO;
             return -1;
         }

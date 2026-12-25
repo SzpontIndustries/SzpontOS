@@ -74,7 +74,22 @@ sprawdzeniu planu potwierdzić dysk pełną ścieżką. Kreator pokazuje
 etap i czas od rozpoczęcia instalacji. Przy kopiowaniu i weryfikacji Ext2
 wyświetla liczbę przetworzonych wpisów manifestu; pozostałe etapy, takie jak
 zapis ESP czy synchronizacja, pokazuje bez procentów. Przy błędzie podaje etap
-awarii i informuje, czy rozpoczęto zapis na dysk.
+awarii i informuje, czy rozpoczęto zapis na dysk. Osobno zgłasza błąd sprzątania
+prywatnego punktu montowania. Odmowa przed zapisem (także po zmianie listy
+urządzeń), anulowanie i błędne potwierdzenie kończą kreator z kodem `1` bez
+ostrzeżenia o częściowej instalacji.
+
+Jeśli awaria nastąpiła po rozpoczęciu zapisu, kreator zwraca `1` i podaje wybrany profil
+oraz polecenia dla całego dysku. **Najpierw zabezpiecz dane.** Do diagnostyki
+użyj oryginalnego ISO instalacji (dla desktopu wymagane jest pełne ISO).
+Sprawdź nazwę dysku po ponownym uruchomieniu. Dla `/dev/sda` zacznij od
+`szpontinstall --inspect --disk /dev/sda`. Tylko gdy wynik inspekcji zaleca
+pełną weryfikację, wykonaj polecenie dla wybranego profilu:
+
+- CLI: `szpontinstall --verify-all --disk /dev/sda --profile cli`;
+- desktop: `szpontinstall --verify-all --disk /dev/sda --profile desktop`.
+
+Weryfikacja nie zatwierdza instalacji. Nie próbuj uruchamiać niezatwierdzonego systemu.
 
 Te same czynności można wykonać poleceniami nieinteraktywnymi opisanymi poniżej.
 Domyślny profil to CLI. Aby zainstalować desktop, dodaj `--profile desktop`

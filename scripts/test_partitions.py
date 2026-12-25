@@ -411,6 +411,24 @@ def deployment_host(folder, binary):
         (disk / attr).write_text(previous)
     mountpoint = work / 'mountdir'
     require(not os.path.lexists(mountpoint), 'preflight created mountpoint')
+
+    def wizard_refused(answers, reason, **fault):
+        result = subprocess.run([binary, '--interactive'], cwd=work, input=answers, text=True,
+                                capture_output=True, timeout=5, env={**os.environ, **fault})
+        output = result.stdout + result.stderr
+        require(result.returncode == 1 and reason in output and not any(marker in output for marker in
+                ('Disk writes started', 'partially modified', 'Recovery (profile:', '--inspect', '--verify-all',
+                 'GPT: writing', 'Installation complete.')), result)
+        if 'failed at' in output:
+            require('Disk writes did not start; disk was not modified.' in output, result)
+
+    wizard_refused('q\n', 'Installation cancelled.')
+    wizard_refused('1\n1\n/dev/sdb\n', 'Confirmation did not match')
+    wizard_refused('1\n1\n', 'failed at Checking target availability', TEST_INSPECT_ERROR='1')
+    (work / 'pending').write_text('changed model\n')
+    wizard_refused('1\n1\n/dev/sda\n', 'disk inventory changed', TEST_WIZARD_CHANGE='1')
+    (disk / 'model').unlink()
+
     for command in (('--verify-source',), preflight, args):
         unavailable = subprocess.run([binary, *command, '--profile', 'desktop'], cwd=work, text=True,
                                      capture_output=True, timeout=5)
@@ -850,6 +868,19 @@ def install_host(work, parser, sector):
                         and 'GPT: writing' not in result.stdout, f'{case}: {result.stderr} {result.stdout}')
                 require(before == [digest(image, offset, MIB) for offset in ends], f'{case}: GPT regions changed')
                 require(not os.path.lexists(work / 'mountdir'), f'{case}: leaked mountpoint')
+    (block / 'sda').rename(block / 'sdb')
+    result = subprocess.run([parser, 'installer', 'wizard-write-gpt', str(sector), str(total)], cwd=work,
+                            input='1\n1\n/dev/sdb\n', capture_output=True, text=True, timeout=15)
+    (block / 'sdb').rename(block / 'sda')
+    require(result.returncode == 0 and 'failed at GPT: writing partition table: backup GPT table write failed' in result.stderr
+            and 'Disk writes started' in result.stderr and 'Installation complete.' not in result.stdout
+            and result.stderr.count('Recovery (profile: cli)') == 1 and 'desktop' not in result.stderr
+            and [line.strip() for line in result.stderr.splitlines() if 'szpontinstall --' in line] == [
+                'szpontinstall --inspect --disk /dev/sdb', 'szpontinstall --verify-all --disk /dev/sdb --profile cli']
+            and ('Cleanup failed;' in result.stderr) == (sector == 4096), result)
+    if sector == 4096:
+        (work / 'mountdir/busy').rmdir()
+        (work / 'mountdir').rmdir()
     for case, error in [('engine-install-reserve', None), ('engine-install-write-gpt', None),
                         ('engine-install-deploy', None), ('engine-install', None),
                         ('install-reserve', 'cannot reserve whole disk'), ('install-write-gpt', 'partial GPT write'),

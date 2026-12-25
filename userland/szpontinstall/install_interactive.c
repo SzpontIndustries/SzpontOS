@@ -25,13 +25,25 @@ static void show_progress(void *context, const install_result_t *r, uint64_t byt
     fflush(stdout);
 }
 
-static void show_failure(const char *path, const install_result_t *r, const char *reason, int64_t started) {
+static void show_failure(const char *path, install_profile_t profile, const install_result_t *r,
+                         const char *reason, int64_t started) {
     fprintf(stderr, "szpontinstall: %s: failed at %s: %s", path, install_stage_name(r->stage), reason);
     if (r->inventory_path[0]) fprintf(stderr, ": %s", r->inventory_path);
     fputs(" [", stderr);
     show_elapsed(stderr, started, install_monotonic_ms());
     fprintf(stderr, "]. %s\n", r->state == DISK_UNCHANGED ? "Disk writes did not start; disk was not modified."
             : "Disk writes started; disk may have been partially modified.");
+    if (r->cleanup == CLEANUP_FAILED)
+        fputs("Cleanup failed; check the private mountpoint before continuing.\n", stderr);
+    if (r->state == DISK_UNCHANGED) return;
+
+    const char *name = profile == PROFILE_DESKTOP ? "desktop" : "cli";
+    fprintf(stderr, "Recovery (profile: %s): Back up your data first.\n", name);
+    fputs("Run diagnostics from the original installation ISO.\n", stderr);
+    if (profile == PROFILE_DESKTOP) fputs("Desktop requires the full ISO.\n", stderr);
+    fprintf(stderr, "  szpontinstall --inspect --disk %s\n", path);
+    fputs("Only if inspection recommends file verification, run:\n", stderr);
+    fprintf(stderr, "  szpontinstall --verify-all --disk %s --profile %s\n", path, name);
 }
 
 static void show_disk(unsigned number, const device_t *disk, const device_t *all, int count) {
@@ -113,7 +125,7 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     progress_view_t view = {.started = install_monotonic_ms()};
     install_result_t check = install_run(&preflight, show_progress, &view);
     if (check.error) {
-        show_failure(path, &check, diagnostic(&check, preflight.mode), view.started);
+        show_failure(path, profile, &check, diagnostic(&check, preflight.mode), view.started);
         free(devices);
         return 1;
     }
@@ -134,7 +146,7 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     install_result_t result = install_run_checked(&request, show_progress, &view, devices, count);
     free(devices);
     if (result.error || result.state != DISK_INSTALL_VERIFIED) {
-        show_failure(path, &result, result.error == INSTALL_CHANGED ? "disk inventory changed; select the target again"
+        show_failure(path, profile, &result, result.error == INSTALL_CHANGED ? "disk inventory changed; select the target again"
                      : result.error ? diagnostic(&result, request.mode)
                      : "installation commit was not verified", view.started);
         return 1;

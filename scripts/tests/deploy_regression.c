@@ -29,6 +29,8 @@ int test_scandir(const char *path, struct dirent ***entries, int (*filter)(const
                  int (*compare)(const struct dirent **, const struct dirent **)) {
     assert(!strcmp(path, "block"));
     inventories++;
+    if (inventories == 2 && getenv("TEST_WIZARD_CHANGE"))
+        assert(!rename("pending", "block/sda/model"));
     if (activity) activity->scans++;
     return scandir(path, entries, filter, compare);
 }

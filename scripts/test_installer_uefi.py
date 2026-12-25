@@ -298,6 +298,9 @@ def check_cli_manifest_refusal(guest, disks):
 
 
 def desktop_iso_wizard(iso, image, folder, profile):
+    if profile == "desktop":
+        with tempfile.TemporaryDirectory(prefix="wizard-gpt-", dir=folder) as tmp:
+            wizard_gpt_failure(iso, Path(tmp), profile)
     blank(image)
     choice = {"cli": 1, "desktop": 2}[profile]
     name = "installer-cli-from-desktop" if profile == "cli" else "installer-desktop"
@@ -1335,7 +1338,8 @@ def preflight(iso, image):
         output = guest.command(WIZARD, status=1)
         require("failed at Checking target availability: private mountpoint unavailable" in output
                 and "Disk writes did not start; disk was not modified." in output
-                and "Installation complete." not in output, output)
+                and not any(marker in output for marker in ("Installation complete.", "partially modified",
+                                                            "Recovery (profile:", "--inspect", "--verify-all")), output)
         require(fingerprint(image) == before, 'occupied mountpoint refusal modified target')
         guest.command('rm /install')
         output = guest.command(WIZARD, timeout=300)
@@ -1400,18 +1404,34 @@ def failures(iso, folder):
             check_esp_failure(image, folder)
         print(f"PASS --install {name}: exit 1, stage boundary, offline state and neighbor", flush=True)
 
+    wizard_gpt_failure(iso, folder, "cli", neighbor)
+
+
+def wizard_gpt_failure(iso, folder, profile, neighbor=None):
+    desktop = profile == "desktop"
+    if neighbor is None:
+        neighbor = adjacent_disk(folder)
+    untouched = fingerprint(neighbor)
     image = folder / "target-wizard-gpt.img"
     blank(image)
-    with Guest(iso, "installer-wizard-gpt", [image, neighbor], 512, fail_write_lba=1) as guest:
-        output = guest.command(WIZARD, status=1, timeout=300)
+    with Guest(iso, "installer-wizard-gpt", [image, neighbor], 512, fail_write_lba=1, desktop=desktop) as guest:
+        output = guest.command(WIZARD_INPUT.format(profile=2 if desktop else 1), status=1, timeout=900 if desktop else 300)
         check_stages(output, ("Installing on /dev/sda", "GPT: writing partition table",
                               "failed at GPT: writing partition table: primary GPT header write failed",
-                              "Disk writes started; disk may have been partially modified."))
-        require("Installation complete." not in output and "FAT32: formatting ESP" not in output, output)
+                              "Disk writes started; disk may have been partially modified.",
+                              f"Recovery (profile: {profile}): Back up your data first.",
+                              "Run diagnostics from the original installation ISO.",
+                              "szpontinstall --inspect --disk /dev/sda",
+                              "Only if inspection recommends file verification, run:",
+                              f"szpontinstall --verify-all --disk /dev/sda --profile {profile}"))
+        require(all(output.count(marker) == 1 for marker in ("Recovery (profile:", "--inspect", "--verify-all"))
+                and output.count("Desktop requires the full ISO.") == int(desktop)
+                and not any(marker in output for marker in ("Installation complete.", "FAT32: formatting ESP",
+                                                            "--confirm-erase", "boot the installed disk")), output)
         guest.poweroff()
     prepared_gpt(image, failed_primary_header=True)
     require(fingerprint(neighbor) == untouched, "wizard GPT failure modified /dev/sdb")
-    print("PASS wizard GPT failure: failing stage and write status retained", flush=True)
+    print(f"PASS {profile} wizard GPT failure: stage, write status and recovery commands", flush=True)
 
 
 def m3_inputs(iso):
