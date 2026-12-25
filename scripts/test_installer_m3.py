@@ -703,6 +703,8 @@ class InstalledDesktop(unittest.TestCase):
         def connect(machine):
             guest = self.first if self.launch.call_count == 1 else self.reboot
             machine.boot = guest.boot
+            guest.launch.side_effect = machine.launch
+            guest.machine = machine
             machine.wait = guest.wait
             machine.command = guest.command
             machine.poweroff = guest.poweroff
@@ -932,7 +934,10 @@ class InstalledDesktop(unittest.TestCase):
             self.assertEqual(self.listing.call_count, 2)
             leftover_reads = [call.command(f'{cmd} {self.leftover}') for cmd in ('cat', 'wc -c')]
             self.first.assert_has_calls([call.command(f'echo interrupted-abc > {self.leftover}'), *leftover_reads,
-                                         call.command('/bin/sync'), call.launch('szpontedit')])
+                                         call.command('/bin/sync'), call.launch('szpontedit'), call.key('meta_l'),
+                                         call.type('szpontedit'), call.key('ret'),
+                                         call.wait(r'\[SzpontEdit\] Editor ready\n', ANY, timeout=20),
+                                         call.type('desktop-abc')])
             checks = [call.command(f'{cmd} {self.deleted}') for cmd in ('cat', 'wc -c')]
             self.first.assert_has_calls([
                 call.wait(r'\[SzpontEdit\] Awaiting replacement confirmation\n', ANY, timeout=10),
@@ -996,7 +1001,7 @@ class InstalledDesktop(unittest.TestCase):
                 *(call.command(f'{cmd} {self.draft}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.draft}'), *source_checks])
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
-            self.assertEqual(self.first.type.call_args_list, [call('desktop-abc'), call(path), call('replace-abc'),
+            self.assertEqual(self.first.type.call_args_list, [call('szpontedit'), call('desktop-abc'), call(path), call('replace-abc'),
                                                              call(self.original), call('edit-abc'), call(self.deleted),
                                                              call(self.protected), call(self.protected), call(self.recovered),
                                                              call(self.removed), call('unsaved-abc'), call(self.rescued),
@@ -1027,14 +1032,16 @@ class InstalledDesktop(unittest.TestCase):
                                                              for file in (self.original, self.protected, self.recovered, self.rescued,
                                                                           self.target, self.salvaged, self.locked, self.draft)
                                                              for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
-                                          call.launch('szpontedit'), call.key('ctrl', 'o'),
+                                          call.launch('szpontedit'), call.key('meta_l'), call.type('szpontedit'), call.key('ret'),
+                                          call.wait(r'\[SzpontEdit\] Editor ready\n', ANY, timeout=20), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
                                           call.key('ctrl', 'a'), call.type(path), call.key('ret'),
+                                          call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
                                           call.key('ctrl', 'end'), call.type('reboot-abc'), call.key('ret'),
                                           call.key('ctrl', 's'), *reads, metadata, call.capture('reboot-szpontedit'),
                                           call.key('ctrl', 'a'), call.type('short-abc'), call.key('ret'),
                                           call.key('ctrl', 's'), *reads, metadata, call.key('alt', 'f4')])
-            self.assertEqual(self.reboot.type.call_args_list, [call(path), call('reboot-abc'), call('short-abc')])
+            self.assertEqual(self.reboot.type.call_args_list, [call('szpontedit'), call(path), call('reboot-abc'), call('short-abc')])
         else:
             self.assertEqual(self.offline.mock_calls, [])
             self.first.key.assert_not_called()
@@ -1074,7 +1081,7 @@ class InstalledDesktop(unittest.TestCase):
 
         self.data.side_effect = read
         self.exercise(edited=self.appended)
-        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 12, call(.8), call(.65), call(1.0)])
+        self.assertEqual(self.sleep.call_args_list, [call(.8), *[call(.65)] * 13, call(.8), call(.65), call(.65)])
 
     def test_denied_save_changed_original(self):
         self.locked_after_save = 'modified-abc\n'
@@ -1467,6 +1474,61 @@ class InstalledDesktop(unittest.TestCase):
     def test_offline_gid(self):
         self.stat.return_value = (42, 'regular', 0o600, 1000, 42, '')
         self.offline_failure('gid expected 1000, got 42')
+
+    def simulate_editor_console(self, guest, *, ready=True, opened=True):
+        ready_line = b'[SzpontEdit] Editor ready\n'
+        opened_line = b'[SzpontEdit] Document opened\n'
+
+        def wait(pattern, after=0, timeout=100):
+            machine = guest.machine
+            if pattern == installer.LOGIN_READY:
+                machine.output.extend(ready_line + opened_line)
+                return
+            if 'Editor ready' in pattern:
+                self.assertEqual(guest.type.call_args_list, [call('szpontedit')])
+                machine.output.extend(b'NET: AF_UNIX connect successful!\n[SzpontUI] MIT-SHM dla okna\n')
+                reply = ready_line if ready else None
+            elif 'Document opened' in pattern:
+                reply = opened_line if opened else None
+            else:
+                return
+
+            def receive(*args):
+                self.advance(3 if reply else timeout)
+                return ([machine.proc.stdout] if reply else [], [], [])
+
+            with patch('disk_test.select.select', side_effect=receive) as poll, patch('disk_test.os.read', return_value=reply):
+                installer.InstalledDesktop.wait(machine, pattern, after, timeout)
+                poll.assert_called_once()
+
+        guest.wait.side_effect = wait
+
+    def test_editor_delayed_ready_and_open(self):
+        for guest in (self.first, self.reboot):
+            self.simulate_editor_console(guest)
+        self.exercise(edited=self.appended)
+
+    def check_startup_timeout(self, guest, phase):
+        self.simulate_editor_console(guest, ready=False)
+        with self.assertRaisesRegex(RuntimeError, f'UEFI desktop {phase}: SzpontEdit startup timeout after 20s'):
+            self.exercise(edited=self.appended)
+        self.assertEqual(guest.type.call_args_list, [call('szpontedit')])
+        self.assertEqual(guest.key.call_args_list, [call('meta_l'), call('ret')])
+
+    def test_editor_first_startup_timeout(self):
+        self.check_startup_timeout(self.first, 'first')
+
+    def test_editor_reboot_startup_timeout(self):
+        self.check_startup_timeout(self.reboot, 'reboot')
+
+    def test_editor_reboot_open_timeout(self):
+        self.simulate_editor_console(self.reboot, opened=False)
+        path = '/home/szpont/desktop-check.txt'
+        with self.assertRaisesRegex(RuntimeError, f'UEFI desktop reboot: SzpontEdit document open timeout after 10s: {path}'):
+            self.exercise(edited=self.appended)
+        self.assertEqual(self.reboot.type.call_args_list, [call('szpontedit'), call(path)])
+        self.reboot.key.assert_called_with('ret')
+        self.assertNotIn(call('ctrl', 'end'), self.reboot.key.call_args_list)
 
     def test_editor_missing_then_stale(self):
         guest = Mock()

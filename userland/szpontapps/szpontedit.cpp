@@ -26,7 +26,10 @@ public:
     EditorWindow() : Window({ui_px(707), ui_px(492)}, "Text Editor") {}
     Editor *editor{nullptr};
 protected:
+    void on_focus_in(Event &event) override;
     void on_key_down(KeyEvent &event) override;
+private:
+    bool ready_reported_{false};
 };
 
 class Editor final : public Widget {
@@ -65,7 +68,10 @@ public:
         else if (!argument.empty()) open_file(argument);
     }
 
-    void focus_editor() { text_->set_focus(); }
+    bool focus_editor() {
+        text_->set_focus();
+        return window_.focused_widget() == text_.get();
+    }
 
     void shortcut(KeyEvent &event) {
         const auto key = event.keysym();
@@ -229,6 +235,13 @@ private:
     std::string status_;
     bool error_{false}, allow_close_{false};
 };
+
+void EditorWindow::on_focus_in(Event &) {
+    if (ready_reported_ || !editor || !editor->focus_editor()) return;
+    ready_reported_ = true;
+    std::printf("[SzpontEdit] Editor ready\n");
+    std::fflush(stdout);
+}
 
 void EditorWindow::on_key_down(KeyEvent &event) {
     if (editor) editor->shortcut(event);

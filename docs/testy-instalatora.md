@@ -231,6 +231,12 @@ i liczbę bajtów (`cat`, `wc -c`), po czym wykonuje `/bin/sync`. Plik symuluje
 pozostałość po przerwanym zapisie. Scenariusz sprawdza współistnienie z takim
 plikiem, bez wymuszania kolizji nazw `mkstemp`.
 
+W obu sesjach test czeka do 20 s na `[SzpontEdit] Editor ready` od znacznika
+konsoli sprzed uruchomienia edytora. Okno zgłasza gotowość tylko raz, gdy
+uzyska fokus X11 i przekaże wejście do pola tekstowego. Stary wpis, połączenie
+innej aplikacji ani komunikat MIT-SHM nie wystarczają. Po przekroczeniu limitu
+`SzpontEdit startup timeout` test przerywa sesję przed wpisaniem tekstu lub Ctrl+O.
+
 W pierwszej sesji przez klawiaturę QMP zapisuje losowy tekst w SzpontEdit do
 `/home/szpont/desktop-check.txt`. Dopiero po potwierdzeniu treści i liczby bajtów
 odczytuje przez `/bin/ls --numeric-stat`
@@ -326,7 +332,11 @@ przez Ctrl+Shift+S do `/home/szpont/draft.txt`, bez ponownego wpisywania tekstu.
 
 Po restarcie i zalogowaniu test porównuje metadane ze stanem po zastąpieniu
 oraz sprawdza wszystkie wiersze i liczbę bajtów (`cat`, `wc -c`) bez ponawiania.
-Dopiero wtedy otwiera plik w SzpontEdit (Ctrl+O), przechodzi na koniec
+Dopiero wtedy uruchamia SzpontEdit i po potwierdzeniu gotowości wybiera plik
+przez Ctrl+O. Przy każdym otwarciu test czeka do 10 s na `[SzpontEdit] Document opened`
+od znacznika tuż przed zatwierdzeniem ścieżki. Brak potwierdzenia zatrzymuje
+edycję z błędem `SzpontEdit document open timeout` i ścieżką dokumentu.
+Po potwierdzeniu otwarcia test przechodzi na koniec
 (Ctrl+End), dopisuje `reboot-<UUID>` i zapisuje plik (Ctrl+S).
 Przed skróceniem sprawdza cały wieloblokowy dokument (ponad 4096 bajtów),
 w tym kolejność znaczników `replace-<UUID>` i `reboot-<UUID>`, oraz metadane.

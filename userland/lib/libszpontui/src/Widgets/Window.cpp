@@ -244,6 +244,10 @@ void Window::on_resize(ResizeEvent &event) {
 
 void Window::handle_backend_event(Event &event) {
     switch (event.type()) {
+        case EventType::GainedFocus:
+        case EventType::LostFocus:
+            Widget::handle_event(event);
+            break;
         case EventType::Paint: {
             auto &pe = static_cast<PaintEvent&>(event);
             invalidate_window(pe.dirty_rect());

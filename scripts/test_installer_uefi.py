@@ -771,11 +771,17 @@ def create_document(guest, original: DesktopFile):
     check_document_metadata(guest, original)
 
 
+def open_document(guest, path, timeout=10):
+    start = guest.choose_document(path, "ctrl", "o", wait_after_submit=False)
+    try:
+        guest.wait(r"\[SzpontEdit\] Document opened\n", start, timeout=timeout)
+    except TimeoutError as exc:
+        raise TimeoutError(f"SzpontEdit document open timeout after {timeout}s: {path}") from exc
+
+
 def open_and_edit(guest, original: DesktopFile, edit: str):
     create_document(guest, original)
-    start = guest.mark()
-    guest.choose_document(original.path, "ctrl", "o", wait_after_submit=False)
-    guest.wait(r"\[SzpontEdit\] Document opened\n", start, timeout=10)
+    open_document(guest, original.path)
     guest.key("ctrl", "end")
     guest.type(edit)
     guest.key("ret")
@@ -956,7 +962,7 @@ def verify_reboot_session(guest, state: DesktopState, *, editor: bool) -> Deskto
         return state
 
     guest.launch("szpontedit")
-    guest.choose_document(state.document.path, "ctrl", "o")
+    open_document(guest, state.document.path)
     state = append_desktop_marker(guest, state, "reboot-")
     check_document_metadata(guest, state.document)
     guest.capture("reboot-szpontedit")

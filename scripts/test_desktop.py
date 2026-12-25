@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LOGIN_READY = r"\[szpontlogin\] Display Manager ready\."
 DESKTOP_READY = r"\[szpontdesktop\] Szpont Experience Desktop Environment ready\."
 APP_DRAWN = r"SzpontUI.*MIT-SHM dla okna"
+EDITOR_READY = r"\[SzpontEdit\] Editor ready\n"
 
 
 class SerialGuest:
@@ -96,6 +97,13 @@ class DesktopControls:
         time.sleep(.65)
         self.type(name)
         self.key("ret")
+        if name == "szpontedit":
+            timeout = 20
+            try:
+                self.wait(EDITOR_READY, start, timeout=timeout)
+            except TimeoutError as exc:
+                raise TimeoutError(f"SzpontEdit startup timeout after {timeout}s waiting for editor focus") from exc
+            return
         # A newly started SzpontUI client opens its own X11 connection.
         self.wait(r"NET: AF_UNIX connect successful![\s\S]*?" + APP_DRAWN, start)
         time.sleep(0.55)
@@ -125,13 +133,19 @@ class DesktopControls:
     def choose_document(self, path, *shortcut, wait_after_submit=True):
         start = self.mark()
         self.key(*shortcut)
-        self.wait(APP_DRAWN, start, timeout=20)
+        timeout = 20
+        try:
+            self.wait(APP_DRAWN, start, timeout=timeout)
+        except TimeoutError as exc:
+            raise TimeoutError(f"SzpontEdit file picker timeout after {timeout}s: {path}") from exc
         time.sleep(.65)
         self.key("ctrl", "a")
         self.type(path)
+        submitted = self.mark()
         self.key("ret")
         if wait_after_submit:
             time.sleep(1.0)
+        return submitted
 
 
 class Guest(SerialGuest, DesktopControls):
