@@ -532,10 +532,13 @@ static int existing_system(const char *disk, bool reinstall) {
         printf("SzpontOS %s: %s PARTUUID=%s\n", r.binding.profile == PROFILE_DESKTOP ? "Desktop" : "CLI",
                r.root_path, r.partuuid);
         if (*r.home_path) printf("Home: %s PARTUUID=%s\n", r.home_path, r.home_partuuid);
-        if (reinstall) {
+        if (reinstall && r.prepared.action == REINSTALL_FINALIZE) {
+            printf("Reinstallation committed. Clear only the recovery record on %s.\n"
+                   "Keep GPT, ESP, root and /home unchanged. Type %s to confirm: ", disk, disk);
+        } else if (reinstall) {
             printf("%s on %s: erase root %s and rebuild ESP. Keep GPT and /home read-only.\n"
                    "Preserve accounts (UID:GID), passwords and groups: %s\nType %s to confirm: ",
-                   r.prepared.retry ? "Retry interrupted reinstall" : "Reinstall", disk, r.root_path,
+                   r.prepared.action == REINSTALL_RESUME ? "Resume interrupted reinstall" : "Reinstall", disk, r.root_path,
                    r.prepared.accounts, disk);
         } else printf("Rebuild only the 512 MiB FAT32 ESP on %s (LBA [%lu,%lu)). All ESP contents will be lost.\n"
                "Restore BOOTX64.EFI, kernel, initramfs and limine.conf. Preserve GPT, root and /home.\n"
@@ -566,13 +569,18 @@ static int existing_system(const char *disk, bool reinstall) {
         r = install_run_checked(&request, progress, &request, devices, count);
     }
     free(devices);
+    if (r.state == DISK_COMMITTED_PENDING) {
+        fprintf(stderr, "System committed. Cleanup not verified. Recheck with --reinstall --disk %s --keep-home.\n", disk);
+        return 1;
+    }
     if (r.error || r.state != (reinstall ? DISK_INSTALL_VERIFIED : DISK_REPAIRED)) {
         fprintf(stderr, "%s failed at %s: %s. %s\n", reinstall ? "Reinstall" : "UEFI repair", install_stage_name(r.stage),
                 r.detail ? r.detail : diagnostic(&r, request.mode),
                 r.state == DISK_UNCHANGED ? "Disk unchanged." : reinstall ? "Retry with --reinstall --keep-home." : "ESP may be incomplete.");
         return 1;
     }
-    puts(reinstall ? "Reinstallation verified. Remove the ISO and reboot." :
+    puts(reinstall && r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared and verified. Remove the ISO and reboot." :
+         reinstall ? "Reinstallation verified. Remove the ISO and reboot." :
          "UEFI repair verified. Remove the ISO and run reboot to start from disk.");
     return 0;
 }

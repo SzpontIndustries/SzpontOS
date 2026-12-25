@@ -22,6 +22,7 @@ class InstallerWindow final : public Window {
     bool fullscreen;
     bool power_requested = false;
     bool existing = false, reinstalling = false;
+    bool finalizing = false;
     int scanning = -1;
     bool refused = false;
     std::vector<ListEntry> candidates;
@@ -82,7 +83,7 @@ class InstallerWindow final : public Window {
         confirmation->clear();
         confirmation->set_visible(page == Confirm);
         install->set_visible(page == Confirm);
-        install->set_text(reinstalling ? "Reinstall system" : existing ? "Repair UEFI boot" : "Erase and install");
+        install->set_text(finalizing ? "Clear record" : reinstalling ? "Reinstall system" : existing ? "Repair UEFI boot" : "Erase and install");
         install->set_enabled(false);
         back->set_visible(page != Installing);
         back->set_text(page == Finished || page == Unavailable ? "Close" : page == Welcome || working() ? "Cancel" : "Back");
@@ -204,6 +205,8 @@ class InstallerWindow final : public Window {
         if (scanning >= 0) {
             std::string reason = progress.success ? "" : preview.status[0] ? preview.status : progress.message;
             std::string system = progress.binding.profile == PROFILE_DESKTOP ? "SzpontOS Desktop" : "SzpontOS CLI";
+            if (progress.prepared.action == REINSTALL_FINALIZE) system += " / Cleanup only";
+            if (progress.prepared.action == REINSTALL_RESUME) system += " / Interrupted";
             candidates.push_back({path + "    " + capacity(view.selected->size),
                                   progress.success ? system + "    " + progress.root_path : reason, {}});
             refusals.push_back(reason);
@@ -227,6 +230,7 @@ class InstallerWindow final : public Window {
         }
         if (!progress.plan.sector || !progress.plan.total)
             return return_to_selection("No verified partition layout was returned. Check the disk again.");
+        finalizing = reinstalling && progress.prepared.action == REINSTALL_FINALIZE;
         if (reinstalling) {
             std::vector<ListEntry> rows;
             std::string accounts = progress.prepared.accounts;
@@ -343,7 +347,7 @@ class InstallerWindow final : public Window {
     void go_back() {
         if (existing && page == Confirm) return return_to_selection("Select an existing installation.");
         if (existing && page == Select) {
-            existing = reinstalling = false;
+            existing = reinstalling = finalizing = false;
             reload(true);
             return show_page(Welcome);
         }
@@ -422,7 +426,8 @@ class InstallerWindow final : public Window {
 
     void paint_review(Painter &p) const {
         auto &t = current_theme();
-        if (reinstalling) title(p, progress.prepared.retry ? "Retry interrupted reinstall" : "Reinstall SzpontOS",
+        if (reinstalling) title(p, finalizing ? "System committed: finish cleanup" :
+            progress.prepared.action == REINSTALL_RESUME ? "Resume interrupted reinstall" : "Reinstall SzpontOS",
             path + "   /   Keep GPT and /home " + progress.prepared.home + "   /   " + progress.prepared.home_partuuid);
         else if (existing) title(p, "Napraw SzpontOS", std::string(progress.binding.profile == PROFILE_DESKTOP ? "Desktop" : "CLI") +
                              "   /   " + progress.root_path + "   /   PARTUUID=" + progress.partuuid);
@@ -439,7 +444,8 @@ class InstallerWindow final : public Window {
 
         int y = confirmation->pos().y - ui_px(compact() ? 105 : 126);
         std::string warning = "All data on " + path + " will be erased.";
-        if (reinstalling) warning = std::string("Erase root ") + progress.root_path + " and rebuild ESP on " + path + ". Keep /home read-only.";
+        if (finalizing) warning = "Clear only the recovery record on " + path + ". Keep GPT, ESP, root and /home.";
+        else if (reinstalling) warning = std::string("Erase root ") + progress.root_path + " and rebuild ESP on " + path + ". Keep /home read-only.";
         else if (existing) warning = "Replace only the 512 MiB ESP on " + path + ". Keep GPT, root and /home.";
         else if (children_count) warning += " Partitions to remove: " + std::to_string(children_count) + ".";
         Rect alert{body.x, y, body.width, ui_px(52)};
@@ -469,7 +475,7 @@ class InstallerWindow final : public Window {
     void paint_progress(Painter &p) const {
         auto &t = current_theme();
         bool writing = page == Installing;
-        title(p, writing ? (reinstalling ? "Reinstalling SzpontOS" : existing ? "Repairing UEFI boot" : "Installing SzpontOS") : "Checking your setup", target_summary());
+        title(p, writing ? (finalizing ? "Finalizing reinstallation" : reinstalling ? "Reinstalling SzpontOS" : existing ? "Repairing UEFI boot" : "Installing SzpontOS") : "Checking your setup", target_summary());
         int cy = body.y + body.height / 2;
         Rect card{body.x, cy - ui_px(86), body.width, ui_px(160)};
         p.fill_rounded_rect(card, ui_px(14), t.control_bg());
@@ -522,7 +528,8 @@ class InstallerWindow final : public Window {
             label(p, {body.x, cy + (dy < 0 ? -ui_px(-dy) : ui_px(dy)), body.width, ui_px(30)},
                   text, font, color, TextAlignment::Center);
         };
-        line(-60, page == Unavailable ? "Start from the live ISO" : existing && !reinstalling ? (ok ? "UEFI repair verified" : "UEFI repair failed") : ok ? "Installation verified" : "Installation not verified",
+        line(-60, page == Unavailable ? "Start from the live ISO" : progress.committed_pending ? "System committed, check cleanup" :
+             finalizing ? (ok ? "Cleanup verified" : "Cleanup not verified") : existing && !reinstalling ? (ok ? "UEFI repair verified" : "UEFI repair failed") : ok ? "Installation verified" : "Installation not verified",
              t.title_font().with_size(ui_px(25)), t.text_primary());
         if (page == Unavailable) {
             line(0, status, t.default_font(), t.text_primary());
@@ -536,7 +543,8 @@ class InstallerWindow final : public Window {
             line(-10, progress.message, t.default_font(), t.warning());
             line(22, progress.outcome, t.default_font(), t.text_primary());
             line(64, "Check the installation log and the disk before trying again.", t.default_font(), t.text_secondary());
-            line(100, "szpontinstall --inspect --disk " + path, t.mono_font(), t.text_secondary());
+            line(100, reinstalling ? "szpontinstall --reinstall --disk " + path + " --keep-home" :
+                 "szpontinstall --inspect --disk " + path, t.mono_font(), t.text_secondary());
         }
     }
 

@@ -14,13 +14,15 @@ typedef enum {
     INSTALL_REPAIR_CHECK, INSTALL_REPAIR_BOOT, INSTALL_REINSTALL_CHECK, INSTALL_REINSTALL_KEEP_HOME
 } install_mode_t;
 
+typedef enum { REINSTALL_FRESH, REINSTALL_RESUME, REINSTALL_FINALIZE } reinstall_action_t;
+
 typedef struct {
     char disk[40], root[40], home[40], home_partuuid[37];
     uint64_t generation, write_generation;
     install_binding_t binding;
     uint8_t snapshot[32];
     char accounts[KEEP_USERS * 60];
-    bool retry;
+    reinstall_action_t action;
 } install_reinstall_target_t;
 
 typedef struct {
@@ -47,12 +49,12 @@ typedef enum {
     STAGE_GPT, STAGE_FAT32, STAGE_EXT2, STAGE_ESP, STAGE_PUBLISH, STAGE_CLOSE,
     STAGE_RESOLVE, STAGE_COPY, STAGE_VERIFY, STAGE_COMMIT, STAGE_VERIFY_COMMIT,
     STAGE_CLEANUP, STAGE_INSPECT, STAGE_VERIFY_ESP, STAGE_SYNC_SYSTEM, STAGE_SYNC_COMMIT,
-    STAGE_PREPARE_ESP, STAGE_SYNC_ESP
+    STAGE_PREPARE_ESP, STAGE_SYNC_ESP, STAGE_CLEAR_RECOVERY
 } install_stage_t;
 
 typedef enum {
     DISK_UNCHANGED, DISK_INCOMPLETE, DISK_GPT_VERIFIED, DISK_PREPARED,
-    DISK_DEPLOYED, DISK_INSTALL_VERIFIED, DISK_REPAIRED
+    DISK_DEPLOYED, DISK_INSTALL_VERIFIED, DISK_REPAIRED, DISK_COMMITTED_PENDING
 } install_state_t;
 
 /* Evidence from the existing disk, independent of this run's write state. */

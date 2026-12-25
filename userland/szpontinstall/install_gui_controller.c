@@ -109,6 +109,7 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     }
     install_result_t r = install_run_checked(&request, progress, &w, c->inventory, c->count);
     u.stage = r.stage;
+    u.committed_pending = r.state == DISK_COMMITTED_PENDING;
     u.plan = r.plan;
     bool matched = !strcmp(r.checked_disk, c->path);
     u.success = r.error == INSTALL_OK && r.cleanup != CLEANUP_FAILED &&
@@ -127,7 +128,10 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         snprintf(u.message, sizeof(u.message), "Preflight %s: %.108s", u.success ? "passed" : "failed",
                  u.success ? u.preview.layout : u.preview.status);
     } else if (u.success) {
-        strcpy(u.message, c->repair ? "UEFI repair verified" : "Installation verified");
+        strcpy(u.message, c->reinstall && r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared and verified" :
+               c->repair ? "UEFI repair verified" : "Installation verified");
+    } else if (u.committed_pending) {
+        strcpy(u.message, "System committed. Recovery record cleanup not verified.");
         strcpy(u.root_path, r.root_path);
         strcpy(u.partuuid, r.partuuid);
     } else {
@@ -143,7 +147,9 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         snprintf(u.message, sizeof(u.message), "Failed at %s (%d): %.56s", install_stage_name(r.stage), r.error, reason);
     }
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
-             r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (c->repair ? "ESP repaired." : "Disk installed.") :
+             u.committed_pending ? "Recheck with Reinstall, keep /home." :
+             r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (c->repair ? "ESP repaired." :
+             r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared." : "Disk installed.") :
              c->repair ? "ESP may be incomplete." : "Disk may be partially modified.",
              r.cleanup == CLEANUP_FAILED ? "FAILED" : r.cleanup == CLEANUP_OK ? "OK" : "not needed");
     gui_log_write(&w.log, w.path, &u);

@@ -393,6 +393,7 @@ typedef struct {
     const install_binding_t *expected_binding;
     const install_reinstall_target_t *expected_reinstall;
     reinstall_snapshot_t *snapshot;
+    uint64_t verified_generation;
     install_progress_t progress;
     void *context;
 } run_t;
@@ -403,7 +404,7 @@ static bool inventory_matches(const run_t *run, const device_t *list, int count)
     for (int i = 0; i < count; i++) {
         const device_t *a = &run->inventory[i], *b = &list[i];
         if ((run->result.repairing || run->result.reinstalling) && !strcmp(a->name, run->result.checked_disk + 5) &&
-            a->write_generation != b->write_generation) return false;
+            (run->verified_generation ? run->verified_generation : a->write_generation) != b->write_generation) return false;
         if (strcmp(a->name, b->name) || strcmp(a->parent, b->parent) ||
             strcmp(a->model, b->model) || strcmp(a->partuuid, b->partuuid) ||
             strcmp(a->mode, b->mode) || strcmp(a->mounted, b->mounted) ||
@@ -429,6 +430,10 @@ static void deployment_progress(void *context, enum deploy_phase phase, uint64_t
         [SYNC_SYSTEM] = STAGE_SYNC_SYSTEM, [SYNC_COMMIT] = STAGE_SYNC_COMMIT
     };
     run->result.stage = stages[phase];
+    /* The rename has succeeded. A sync or unmount error now requires a
+     * fresh inspection, never an automatic return to the format path. */
+    if (run->result.reinstalling && phase == SYNC_COMMIT)
+        run->result.state = DISK_COMMITTED_PENDING;
     if (run->progress) run->progress(run->context, &run->result, bytes, completed, total);
 }
 
@@ -674,6 +679,16 @@ static install_error_t repair_revalidate(void *context) {
     return same ? INSTALL_OK : INSTALL_CHANGED;
 }
 
+/* Our own writes advanced the counter. Pin it again before the final
+ * read-only passes, then compare under exclusive reservation. */
+static bool checkpoint(void *context) {
+    run_t *run = context;
+    inventory_read_t scan = {0};
+    attribute_t attr = attribute(run->result.checked_disk + 5, "write_generation", &scan);
+    run->verified_generation = decimal(attr.text, UINT64_MAX);
+    return !scan.failed && run->verified_generation;
+}
+
 static install_error_t existing_system(run_t *run, const device_t *d, const device_t *list, int count,
                                        install_target_t *target, install_boot_t **boot, int reader,
                                        install_manifest_t **manifest) {
@@ -703,7 +718,8 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
         return INSTALL_UNSAFE;
     }
     install_repair_t op = {.result = r, .disk = d, .esp = esp, .metadata = metadata,
-                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate};
+                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate,
+                           .checkpoint = checkpoint};
     install_error_t error = inspect_root(run, target, NULL);
     if (r->reinstalling && *target == TARGET_PRIVATE) {
         error = install_reinstall_prepare(&op, target, run->snapshot);
@@ -733,6 +749,16 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
     if (!boot_files(*boot, r->partuuid, &config, files)) return INSTALL_METADATA;
     op.files = files;
     if (r->reinstalling) {
+        reinstall_snapshot_t *s = run->snapshot;
+        uint8_t digest[32];
+        if (!install_manifest_identity(*manifest, digest)) return INSTALL_SOURCE;
+        if (r->prepared.action != REINSTALL_FRESH &&
+            (memcmp(&expected, &s->destination, sizeof(expected)) || memcmp(digest, s->manifest, sizeof(digest)))) {
+            r->detail = "Use the installation media that started this reinstall";
+            return INSTALL_UNSAFE;
+        }
+        s->destination = expected;
+        memcpy(s->manifest, digest, sizeof(digest));
         r->prepared.binding = expected;
         return install_reinstall_execute(&op, run->snapshot, run->expected_reinstall, *manifest,
                                          target, deployment_progress);

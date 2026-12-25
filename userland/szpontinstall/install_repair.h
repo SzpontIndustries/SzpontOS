@@ -15,6 +15,7 @@ typedef struct {
     void *context;
     void (*stage)(void *, install_stage_t);
     install_error_t (*revalidate)(void *);
+    bool (*checkpoint)(void *);
 } install_repair_t;
 
 install_error_t install_repair_execute(const install_repair_t *repair, bool write);

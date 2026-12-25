@@ -6,6 +6,7 @@
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "install_crc32.h"
+#include <crypt.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -43,6 +44,10 @@ struct install_manifest {
     uint64_t bytes;
     entry_t entries[];
 };
+
+bool install_manifest_identity(const install_manifest_t *m, uint8_t digest[32]) {
+    return m && !blake2b256(digest, m->entries, m->count * sizeof(entry_t));
+}
 
 static int fail(const char *what, const char *path) {
     fprintf(stderr, "szpontinstall: %s: %s\n", path, what);
@@ -781,6 +786,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
         if (id.fstab == IDENTITY_VALID && strcmp(id.home, r->home_partuuid)) id.fstab = IDENTITY_INVALID;
         if ((r->repairing || snapshot) && id.fstab == IDENTITY_VALID && !managed_fstab(r)) id.fstab = IDENTITY_INVALID;
         r->root.commit = id.commit;
+        if (snapshot && id.etc == IDENTITY_MISSING) r->root.commit = IDENTITY_MISSING;
         r->inspection = inspect_metadata(id);
         if ((r->repairing || snapshot) && r->inspection == INSPECT_COMMITTED) {
             if (!read_binding(&r->binding)) r->detail = "Missing or invalid installation boot identity";
@@ -791,7 +797,9 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
                     if (statfs(HOME_TARGET, &home) || home.f_type != 0xef53 || !(home.f_flags & MS_RDONLY) ||
                         home.f_bsize != INSTALL_EXT2_BLOCK || !memcmp(&home.f_fsid, &fs.f_fsid, sizeof(fs.f_fsid)))
                         r->detail = "Invalid separate /home filesystem";
-                    else if (snapshot && (partition_uuid(r->home_path, snapshot->home_uuid) ||
+                    else if (snapshot && (partition_uuid(r->root_path, snapshot->previous_uuid) ||
+                             memcmp(&fs.f_fsid, snapshot->previous_uuid, sizeof(fs.f_fsid)) ||
+                             partition_uuid(r->home_path, snapshot->home_uuid) ||
                              memcmp(&home.f_fsid, snapshot->home_uuid, sizeof(home.f_fsid)) ||
                              !install_accounts_read(TARGET, &snapshot->accounts) ||
                              verify_installed_settings(&snapshot->config)))
@@ -832,8 +840,9 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
     *target = TARGET_PRIVATE;
 }
 
-int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,
-                   bool commit, install_target_t *target, deploy_progress_t progress, void *context) {
+static int deploy_passes(const install_manifest_t *m, const char *device, const install_root_t *root,
+                         bool commit, install_target_t *target, deploy_progress_t progress, void *context,
+                         enum deploy_phase first) {
     if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
     if (!root || (root->preserved ? (!commit || root->account || !*root->home_path) : !install_account_valid(root->account)))
         return fail("invalid installation account", TARGET);
@@ -842,7 +851,8 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
     if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
     int rc = -1;
     enum deploy_phase last = commit ? VERIFY_COMMIT : VERIFY_SYSTEM;
-    for (enum deploy_phase phase = COPY_SYSTEM; phase <= last; phase++) {
+    for (enum deploy_phase phase = first; phase <= last; phase++) {
+        if (first == VERIFY_SYSTEM && phase == WRITE_COMMIT) continue;
         if (phase == WRITE_COMMIT && root->before_commit && !root->before_commit(root->commit_context))
             return fail("target changed before commit", device);
         if (progress) progress(context, phase, m->bytes + table.entry.size, 0, m->count);
@@ -857,8 +867,8 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
         *target = TARGET_MOUNTED;
         bool home_mounted = false;
         rc = mounted_pass(m, root, &table, phase, commit, progress, context, &home_mounted);
-        if (rc && root->preserved && phase == WRITE_COMMIT && !unlink(TARGET "/" INSTALL_COMMIT_PATH))
-            sync_volume(TARGET);
+        /* A published marker is authoritative even if the subsequent sync
+         * fails. Never roll it back into a destructive retry. */
         if (home_mounted && umount(HOME_TARGET)) {
             *target = TARGET_HOME_MOUNTED;
             return io_failure("unmount failed", HOME_TARGET);
@@ -867,8 +877,18 @@ int install_deploy(const install_manifest_t *m, const char *device, const instal
         *target = TARGET_PRIVATE;
         if (rc) break;
 #ifdef SZPONTINSTALL_TEST_INTERRUPTION
-        if (commit && phase == VERIFY_SYSTEM) interruption_point("VERIFIED_UNMOUNTED_BEFORE_COMMIT");
+        if (commit && first == COPY_SYSTEM && phase == VERIFY_SYSTEM) interruption_point("VERIFIED_UNMOUNTED_BEFORE_COMMIT");
 #endif
     }
     return rc;
+}
+
+bool install_verify_reinstall(const install_manifest_t *m, const char *device, const install_root_t *root,
+                              install_target_t *target, deploy_progress_t progress, void *context) {
+    return !deploy_passes(m, device, root, true, target, progress, context, VERIFY_SYSTEM);
+}
+
+int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,
+                   bool commit, install_target_t *target, deploy_progress_t progress, void *context) {
+    return deploy_passes(m, device, root, commit, target, progress, context, COPY_SYSTEM);
 }

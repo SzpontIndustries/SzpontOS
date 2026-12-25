@@ -16,6 +16,7 @@ typedef struct {
     install_stage_t stage;
     unsigned done, total;
     bool final, success;
+    bool committed_pending;
     /* Confirmed pre-write refusal only. Finish and start a fresh preflight. */
     bool safe_to_reselect;
     char message[128], outcome[96];

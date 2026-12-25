@@ -9,23 +9,119 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-/* The managed GPT starts ESP at 1 MiB. Use its alignment gap, outside both
- * GPT copies and all filesystems, for a single durable retry record. Never
- * overwrite the only copy during a retry. No password hashes enter UI IPC. */
+/* SZKEEP02 is immutable until the destination has been committed and read
+ * back. SZDONE02 authorizes sector-wise erasure, header sector last. Its
+ * complete payload can be reconstructed from the verified destination. */
 enum { JOURNAL_BYTES = 16384 };
 typedef union {
-    struct { reinstall_snapshot_t data; uint8_t digest[32]; } record;
+    struct { uint8_t digest[32]; reinstall_snapshot_t data; } record;
     uint8_t bytes[JOURNAL_BYTES];
 } journal_t;
 _Static_assert(sizeof(journal_t) == JOURNAL_BYTES, "retry record exceeds alignment slot");
+_Static_assert(offsetof(journal_t, record.data.esp_id) <= 512, "recovery header must fit one sector");
+static const journal_t empty;
 
 static off_t slot(layout_t p) { return p.esp_start * p.sector - JOURNAL_BYTES; }
 
-static bool saved(const journal_t *j) {
+static bool encode(journal_t *j, const reinstall_snapshot_t *s) {
+    memset(j, 0, sizeof(*j));
+    j->record.data = *s;
+    return !blake2b256(j->record.digest, j->bytes + 32, sizeof(*j) - 32);
+}
+
+static bool matches(const journal_t *j, const reinstall_snapshot_t *s, size_t sector) {
+    journal_t expected;
+    if (!encode(&expected, s)) return false;
+    bool clearing = !memcmp(s->version, "SZDONE02", 8);
+    for (size_t i = 0; i < sizeof(*j); i += sector) {
+        if (!memcmp(j->bytes + i, expected.bytes + i, sector)) continue;
+        if (!clearing || !i || memcmp(j->bytes + i, empty.bytes, sector)) return false;
+    }
+    return true;
+}
+
+static bool binding_valid(const install_binding_t *b) {
     uint8_t digest[32];
-    return !memcmp(j->record.data.version, "SZKEEP01", 8) &&
-           !blake2b256(digest, &j->record.data, sizeof(j->record.data)) &&
-           !memcmp(digest, j->record.digest, sizeof(digest));
+    return !memcmp(b->version, "SZBIND01", 8) && b->profile <= PROFILE_DESKTOP &&
+           !blake2b256(digest, b, offsetof(install_binding_t, checksum)) &&
+           !memcmp(digest, b->checksum, sizeof(digest));
+}
+
+static bool read_slot(const install_repair_t *op, journal_t *j) {
+    return pread(op->reader, j, sizeof(*j), slot(op->result->plan)) == sizeof(*j);
+}
+
+static bool same_ids(const install_repair_t *op, const reinstall_snapshot_t *s) {
+    const install_result_t *r = op->result;
+    return !strncmp(s->esp_id, op->esp->partuuid, sizeof(s->esp_id)) &&
+           !strncmp(s->root_id, r->partuuid, sizeof(s->root_id)) &&
+           !strncmp(s->home_id, r->home_partuuid, sizeof(s->home_id));
+}
+
+static bool distinct(const reinstall_snapshot_t *s) {
+    return memcmp(s->previous_uuid, empty.bytes, 16) && memcmp(s->root_uuid, empty.bytes, 16) &&
+           memcmp(s->home_uuid, empty.bytes, 16) && memcmp(s->previous_uuid, s->root_uuid, 8) &&
+           memcmp(s->previous_uuid, s->home_uuid, 8) && memcmp(s->root_uuid, s->home_uuid, 8);
+}
+
+static bool volumes(const install_repair_t *op, const reinstall_snapshot_t *s, const uint8_t root[16]) {
+    layout_t p = op->result->plan;
+    uint8_t uuid[16];
+    return pread(op->reader, uuid, 16, p.root_start * p.sector + 1128) == 16 && !memcmp(uuid, root, 16) &&
+           pread(op->reader, uuid, 16, p.root_end * p.sector + 1128) == 16 && !memcmp(uuid, s->home_uuid, 16);
+}
+
+static bool recover(const install_repair_t *op, install_target_t *target, reinstall_snapshot_t *s,
+                    journal_t *j) {
+    install_result_t *r = op->result;
+    layout_t p = r->plan;
+    reinstall_snapshot_t *saved = &j->record.data;
+    reinstall_snapshot_t rebuilt;
+    bool clearing = !memcmp(saved->version, "SZDONE02", 8);
+    bool committed = r->inspection == INSPECT_COMMITTED;
+    if (clearing) {
+        if (!committed) return false;
+        /* Only the first logical sector must survive a partial scrub. */
+        rebuilt = *s;
+        rebuilt.original = saved->original;
+        memcpy(rebuilt.previous_uuid, saved->previous_uuid, 16);
+        memcpy(rebuilt.root_uuid, s->previous_uuid, 16);
+        rebuilt.destination = r->binding;
+        memcpy(rebuilt.manifest, saved->manifest, 32);
+        memcpy(rebuilt.version, "SZDONE02", 8);
+        if (!matches(j, &rebuilt, p.sector)) return false;
+        saved = &rebuilt;
+    } else if (memcmp(saved->version, "SZKEEP02", 8) || !matches(j, saved, p.sector)) return false;
+    if (!distinct(saved) || !same_ids(op, saved) || !binding_valid(&saved->original) ||
+        !binding_valid(&saved->destination) || saved->original.profile != saved->destination.profile ||
+        install_config_error(&saved->config)) return false;
+
+    r->prepared.action = REINSTALL_RESUME;
+    if (committed) {
+        bool old = !memcmp(s->previous_uuid, saved->previous_uuid, 16);
+        const install_binding_t *binding = old ? &saved->original : &saved->destination;
+        if ((!old && memcmp(s->previous_uuid, saved->root_uuid, 16)) ||
+            memcmp(binding, &r->binding, sizeof(*binding)) || memcmp(s->home_uuid, saved->home_uuid, 16) ||
+            memcmp(&s->accounts, &saved->accounts, sizeof(s->accounts)) ||
+            memcmp(&s->config, &saved->config, sizeof(s->config))) return false;
+        if (!old) r->prepared.action = REINSTALL_FINALIZE;
+    } else {
+        /* An unreadable mount is not proof of an interrupted format. Only
+         * accept the exact unpublished block, or a positively absent marker. */
+        if (r->inspection == INSPECT_UNKNOWN) {
+            uint8_t block[4096], unpublished[4096] = {0};
+            memcpy(unpublished + 1128, saved->root_uuid, 16);
+            if (pread(op->reader, block, sizeof(block), p.root_start * p.sector) != sizeof(block) ||
+                memcmp(block, unpublished, sizeof(block))) return false;
+        } else if (r->root.commit != IDENTITY_MISSING) return false;
+        if (!volumes(op, saved, saved->root_uuid)) return false;
+        *s = *saved;
+        if (!install_retry_home(r, target, s) || memcmp(s, saved, sizeof(*s))) return false;
+    }
+    *s = *saved;
+    r->binding = s->original;
+    r->detail = NULL;
+    return true;
 }
 
 install_error_t install_reinstall_prepare(const install_repair_t *op, install_target_t *target,
@@ -35,41 +131,20 @@ install_error_t install_reinstall_prepare(const install_repair_t *op, install_ta
     layout_t p = r->plan;
     journal_t j;
     if (!p.home_end || slot(p) < (off_t)(p.usable_start * p.sector) ||
-        pread(op->reader, j.bytes, sizeof(j), slot(p)) != sizeof(j)) return INSTALL_METADATA;
-    if (r->inspection == INSPECT_COMMITTED) {
-        if (r->detail || r->fstab != FSTAB_VALID || !s->accounts.count) return INSTALL_ROOT;
-        if (memcmp(j.bytes, "SZKEEP01", 8) && memcmp(j.bytes, (uint8_t[JOURNAL_BYTES]){0}, sizeof(j))) {
-            r->detail = "Reinstallation recovery area already in use";
-            return INSTALL_UNSAFE;
-        }
-        memcpy(s->version, "SZKEEP01", 8);
+        !read_slot(op, &j)) return INSTALL_METADATA;
+    strcpy(s->esp_id, op->esp->partuuid);
+    strcpy(s->root_id, r->partuuid);
+    strcpy(s->home_id, r->home_partuuid);
+    if (r->inspection == INSPECT_COMMITTED && (r->detail || r->fstab != FSTAB_VALID ||
+        !s->accounts.count || !binding_valid(&r->binding))) return INSTALL_ROOT;
+    if (!memcmp(&j, &empty, sizeof(j))) {
+        if (r->inspection != INSPECT_COMMITTED) return INSTALL_ROOT;
+        memcpy(s->version, "SZKEEP02", 8);
         s->original = r->binding;
-    } else {
-        /* Only resume our own interrupted transaction. The destination UUID
-         * is present even while the primary superblock is unpublished. */
-        uint8_t uuid[16];
-        if (!saved(&j) || r->root.commit == IDENTITY_VALID ||
-            pread(op->reader, uuid, 16, p.root_start * p.sector + 1024 + 104) != 16 ||
-            memcmp(uuid, j.record.data.root_uuid, 16) || !memcmp(uuid, (uint8_t[16]){0}, 16)) {
-            r->detail = "No completed installation or matching interrupted reinstall";
-            return INSTALL_ROOT;
-        }
-        *s = j.record.data;
-        if (install_config_error(&s->config) || !install_retry_home(r, target, s)) {
-            r->detail = "Recovery data does not match /home";
-            return INSTALL_ROOT;
-        }
-        r->detail = NULL;
-        r->binding = s->original;
-        t->retry = true;
-    }
-    uint8_t checksum[32];
-    if (memcmp(s->original.version, "SZBIND01", 8) || s->original.profile > PROFILE_DESKTOP ||
-        blake2b256(checksum, &s->original, offsetof(install_binding_t, checksum)) ||
-        memcmp(checksum, s->original.checksum, sizeof(checksum)) ||
-        blake2b256(t->snapshot, s, sizeof(*s))) {
-        r->detail = "Invalid installation binding";
-        return INSTALL_ROOT;
+        t->action = REINSTALL_FRESH;
+    } else if (!recover(op, target, s, &j)) {
+        r->detail = "Unrecognized or inconsistent reinstall record; refusing writes";
+        return INSTALL_UNSAFE;
     }
     strcpy(t->disk, r->checked_disk);
     strcpy(t->root, r->root_path);
@@ -87,10 +162,10 @@ install_error_t install_reinstall_prepare(const install_repair_t *op, install_ta
     return INSTALL_OK;
 }
 
-static bool store(int fd, off_t offset, const void *data, size_t size) {
+static bool store(const install_repair_t *op, int fd, off_t offset, const void *data, size_t size) {
     uint8_t check[JOURNAL_BYTES];
     return size <= sizeof(check) && pwrite(fd, data, size, offset) == (ssize_t)size && !fsync(fd) &&
-           pread(fd, check, size, offset) == (ssize_t)size && !memcmp(check, data, size);
+           pread(op->reader, check, size, offset) == (ssize_t)size && !memcmp(check, data, size);
 }
 
 static install_error_t reserve(const install_repair_t *op, int fd) {
@@ -103,15 +178,27 @@ static install_error_t reserve(const install_repair_t *op, int fd) {
     return INSTALL_OK;
 }
 
+typedef struct {
+    const install_repair_t *op;
+    const reinstall_snapshot_t *snapshot;
+} transaction_t;
+
+static bool owned(const transaction_t *tx) {
+    journal_t j;
+    return volumes(tx->op, tx->snapshot, tx->snapshot->root_uuid) && read_slot(tx->op, &j) &&
+           matches(&j, tx->snapshot, tx->op->result->plan.sector);
+}
+
 /* Whole-disk ownership must be dropped while Ext2 is mounted. Reacquire
  * between the read-only verification pass and publication of the marker. */
 static bool before_commit(const void *context) {
-    const install_repair_t *op = context;
+    const transaction_t *tx = context;
+    const install_repair_t *op = tx->op;
     install_result_t *r = op->result;
     op->stage(op->context, STAGE_REVALIDATE);
     int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
     if (fd < 0) return false;
-    bool ok = !reserve(op, fd);
+    bool ok = !reserve(op, fd) && owned(tx);
     if (ok) {
         op->stage(op->context, STAGE_VERIFY_ESP);
         r->cause.esp = install_esp_verify(op->reader, r->plan, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
@@ -124,18 +211,22 @@ static install_error_t format(const install_repair_t *op, int fd, const reinstal
                               ext2_context_t *root, const esp_image_t *esp) {
     install_result_t *r = op->result;
     layout_t p = r->plan;
-    journal_t j = {0};
-    j.record.data = *s;
-    if (blake2b256(j.record.digest, s, sizeof(*s))) return INSTALL_METADATA;
+    journal_t j;
+    bool fresh = r->prepared.action == REINSTALL_FRESH;
+    const uint8_t *uuid = r->inspection == INSPECT_COMMITTED ? s->previous_uuid : s->root_uuid;
+    if (!volumes(op, s, uuid) || !read_slot(op, &j) ||
+        (fresh ? memcmp(&j, &empty, sizeof(j)) != 0 : !matches(&j, s, p.sector))) return INSTALL_CHANGED;
+    if (!fresh && fsync(fd)) return INSTALL_METADATA;
+    if (fresh && !encode(&j, s)) return INSTALL_METADATA;
     r->state = DISK_INCOMPLETE;
-    if (!r->prepared.retry && !store(fd, slot(p), j.bytes, sizeof(j))) {
+    if (fresh && !store(op, fd, slot(p), j.bytes, sizeof(j))) {
         r->detail = "Cannot persist reinstall recovery record";
         return INSTALL_METADATA;
     }
     op->stage(op->context, STAGE_EXT2);
     uint8_t unpublished[4096] = {0};
-    memcpy(unpublished + 1024 + 104, s->root_uuid, 16);
-    if (!store(fd, p.root_start * p.sector, unpublished, sizeof(unpublished))) return INSTALL_EXT2_ERROR;
+    memcpy(unpublished + 1128, s->root_uuid, 16);
+    if (!store(op, fd, p.root_start * p.sector, unpublished, sizeof(unpublished))) return INSTALL_EXT2_ERROR;
     r->cause.ext2 = install_ext2_write_prepared_disk(fd, root);
     if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
     op->stage(op->context, STAGE_ESP);
@@ -149,11 +240,64 @@ static install_error_t format(const install_repair_t *op, int fd, const reinstal
     return r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
 }
 
+static bool scrub(const install_repair_t *op, int fd, reinstall_snapshot_t *s) {
+    layout_t p = op->result->plan;
+    journal_t j;
+    if (memcmp(s->version, "SZDONE02", 8)) {
+        memcpy(s->version, "SZDONE02", 8);
+        if (!encode(&j, s) || !store(op, fd, slot(p), j.bytes, p.sector)) return false;
+    }
+    return store(op, fd, slot(p) + p.sector, empty.bytes, sizeof(j) - p.sector) &&
+           store(op, fd, slot(p), empty.bytes, p.sector) && read_slot(op, &j) && !memcmp(&j, &empty, sizeof(j));
+}
+
+static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s, bool write,
+                                const install_manifest_t *manifest, const install_root_t *dest,
+                                install_target_t *target, deploy_progress_t progress) {
+    const install_repair_t *op = tx->op;
+    install_result_t *r = op->result;
+    if (!install_verify_reinstall(manifest, r->root_path, dest, target, progress, op->context))
+        return INSTALL_VERIFICATION;
+    op->stage(op->context, STAGE_RESERVE);
+    int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
+    if (fd < 0) return INSTALL_OPEN;
+    install_error_t error = reserve(op, fd);
+    if (!error) {
+        op->stage(op->context, STAGE_REVALIDATE);
+        error = op->revalidate(op->context);
+    }
+    if (!error && !owned(tx)) error = INSTALL_CHANGED;
+    if (!error) {
+        op->stage(op->context, STAGE_VERIFY_ESP);
+        r->cause.esp = install_esp_verify(op->reader, r->plan, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
+        if (r->cause.esp != ESP_OK) error = INSTALL_ESP_ERROR;
+    }
+    if (!error && write) {
+        r->state = DISK_COMMITTED_PENDING;
+        op->stage(op->context, STAGE_CLEAR_RECOVERY);
+        if (fsync(fd) || !scrub(op, fd, s)) error = INSTALL_CLEANUP;
+    }
+    if (close(fd) && !error) error = INSTALL_CLOSE;
+    return error;
+}
+
 install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_snapshot_t *s,
     const install_reinstall_target_t *expected, const install_manifest_t *manifest,
     install_target_t *target, deploy_progress_t progress) {
     install_result_t *r = op->result;
+    if (blake2b256(r->prepared.snapshot, s, sizeof(*s))) return INSTALL_METADATA;
     if (expected && memcmp(expected, &r->prepared, sizeof(*expected))) return INSTALL_CHANGED;
+    transaction_t tx = {op, s};
+    install_root_t dest = {.preserved = &s->accounts, .config = &s->config, .binding = s->destination,
+                           .before_commit = before_commit, .commit_context = &tx};
+    memcpy(dest.home_uuid, s->home_uuid, 16);
+    strcpy(dest.partuuid, r->partuuid);
+    strcpy(dest.home_path, r->home_path);
+    strcpy(dest.home_partuuid, r->home_partuuid);
+    if (r->prepared.action == REINSTALL_FINALIZE) {
+        memcpy(dest.ext2_uuid, s->root_uuid, 16);
+        return finalize(&tx, s, expected != NULL, manifest, &dest, target, progress);
+    }
     op->stage(op->context, STAGE_PREFLIGHT);
     r->cause.ext2 = install_ext2_geometry(r->plan, &r->geometry);
     if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
@@ -165,7 +309,7 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     uint32_t serial;
     if (getentropy(&serial, sizeof(serial))) return INSTALL_METADATA;
     ext2_context_t *root = NULL;
-    r->cause.ext2 = r->prepared.retry ? install_ext2_resume(r->plan, s->root_uuid, &root) :
+    r->cause.ext2 = r->prepared.action == REINSTALL_RESUME ? install_ext2_resume(r->plan, s->root_uuid, &root) :
                                         install_ext2_prepare(r->plan, &root);
     if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
     install_ext2_uuid(root, s->root_uuid);
@@ -173,7 +317,7 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     esp_image_t *esp = NULL;
     r->cause.esp = install_esp_prepare_image(r->plan, serial, op->files, INSTALL_BOOT_FILES + 1, &esp);
     install_error_t error = r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
-    if (!memcmp(s->root_uuid, s->home_uuid, 8)) error = INSTALL_METADATA;
+    if (!distinct(s)) error = INSTALL_METADATA;
     if (!error) {
         op->stage(op->context, STAGE_RESERVE);
         int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
@@ -192,22 +336,11 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     install_ext2_release(root);
     if (error || !expected) return error;
 
-    install_root_t dest = {.preserved = &s->accounts, .config = &s->config, .binding = r->prepared.binding,
-                           .before_commit = before_commit, .commit_context = op};
     memcpy(dest.ext2_uuid, s->root_uuid, 16);
-    memcpy(dest.home_uuid, s->home_uuid, 16);
-    strcpy(dest.partuuid, r->partuuid);
-    strcpy(dest.home_path, r->home_path);
-    strcpy(dest.home_partuuid, r->home_partuuid);
     if (install_deploy(manifest, r->root_path, &dest, true, target, progress, op->context))
         return INSTALL_DEPLOYMENT;
 
-    /* The new root is now committed. Erase only our own recovery record. */
-    int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
-    journal_t j;
-    if (fd < 0) return INSTALL_CLEANUP;
-    bool cleared = !reserve(op, fd) && pread(fd, j.bytes, sizeof(j), slot(r->plan)) == sizeof(j) &&
-        saved(&j) && !memcmp(&j.record.data, s, sizeof(*s)) &&
-        store(fd, slot(r->plan), (uint8_t[JOURNAL_BYTES]){0}, sizeof(j));
-    return close(fd) || !cleared ? INSTALL_CLEANUP : INSTALL_OK;
+    r->state = DISK_COMMITTED_PENDING;
+    if (!op->checkpoint(op->context)) return INSTALL_ENUMERATION;
+    return finalize(&tx, s, true, manifest, &dest, target, progress);
 }
