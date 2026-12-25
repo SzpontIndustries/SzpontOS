@@ -14,16 +14,17 @@
 #define PERSIST HOME "/persist.txt"
 #define CONFIG HOME "/.config/szpontos"
 #define DOC HOME "/Documents/desktop-check.txt"
+#define LOSS_DOC HOME "/Documents/power-loss.txt"
+#define LOSS_TEMP LOSS_DOC ".new"
 #define PROFILE CONFIG "/appearance.conf"
 
 static const char document[] = "Zażółć gęślą jaźń\nSzpontOS\n";
+static const char draft[] = "Zażółć gęślą jaźń\nWersja 1\n";
 static const char updated[] = "persistent-home-updated\n";
 static const char appearance[] = "theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n";
 
-static int save(const char *dir, const char *file, const char *data, mode_t mode) {
-    char temp[128];
-    snprintf(temp, sizeof(temp), "%s/.szpont-XXXXXX", dir);
-    int fd = mkstemp(temp);
+static int commit_file(int fd, const char *temp, const char *dir, const char *file,
+                       const char *data, mode_t mode) {
     CHECK(fd >= 0 && fchmod(fd, mode) == 0);
     CHECK(write(fd, data, strlen(data)) == (ssize_t)strlen(data));
     CHECK(fsync(fd) == 0 && close(fd) == 0);
@@ -31,6 +32,12 @@ static int save(const char *dir, const char *file, const char *data, mode_t mode
     fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     CHECK(fd >= 0 && fsync(fd) == 0 && close(fd) == 0);
     return 0;
+}
+
+static int save(const char *dir, const char *file, const char *data, mode_t mode) {
+    char temp[128];
+    snprintf(temp, sizeof(temp), "%s/.szpont-XXXXXX", dir);
+    return commit_file(mkstemp(temp), temp, dir, file, data, mode);
 }
 
 static int verify(int fd, const char *data, mode_t mode, int links) {
@@ -51,6 +58,23 @@ int main(int argc, char **argv) {
     struct statfs fs;
     CHECK(!statfs(HOME, &fs) && fs.f_type == 0xef53 && !(fs.f_flags & ST_RDONLY));
     CHECK(!chdir(HOME));
+    if (!strcmp(argv[1], "loss-draft") || !strcmp(argv[1], "loss-save")) {
+        struct stat st;
+        int initial = !strcmp(argv[1], "loss-draft");
+        if (initial) {
+            CHECK(!mkdir("Documents", 0755) || errno == EEXIST);
+            CHECK(lstat(LOSS_DOC, &st) == -1 && errno == ENOENT);
+        } else {
+            CHECK(!verify(open(LOSS_DOC, O_RDONLY), draft, 0640, 1));
+        }
+        const char *data = initial ? draft : document;
+        int fd = open(LOSS_TEMP, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        CHECK(!commit_file(fd, LOSS_TEMP, HOME "/Documents", LOSS_DOC, data, 0640));
+        CHECK(lstat(LOSS_TEMP, &st) == -1 && errno == ENOENT);
+        CHECK(!verify(open(LOSS_DOC, O_RDONLY), data, 0640, 1));
+        puts("HOMECHECK_PASS uid=1000 gid=1000");
+        return 0;
+    }
     if (!strcmp(argv[1], "verify-updated")) {
         struct stat st;
         CHECK(!lstat(PERSIST, &st) && S_ISREG(st.st_mode));

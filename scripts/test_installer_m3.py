@@ -831,7 +831,7 @@ class PowerLoss(unittest.TestCase):
                 self.exercise(False, phase='after', fault=fault, fsync=fsync)
 
     def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False, offset=None,
-                 damage=None):
+                 damage=None, user_fault=False):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
         original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452) + b'outside root'
@@ -847,10 +847,19 @@ class PowerLoss(unittest.TestCase):
         control = '/etc/power-loss.txt'
         document = '/etc/power-loss-document.txt'
         temp = document + '.new'
-        target = control if control_fault else document
+        user = '/home/szpont/Documents/power-loss.txt'
+        payload = 'Zażółć gęślą jaźń\nSzpontOS\n'.encode()
+        draft = '/usr/tbin/homecheck loss-draft'
+        save = '/usr/tbin/homecheck loss-save'
+        identity = f'/bin/ls --inode-stat {user}'
+        target = user if user_fault else control if control_fault else document
         writes = {}
 
         def command(text):
+            if text in (draft, save):
+                return 'HOMECHECK_PASS uid=1000 gid=1000\n'
+            if text == identity:
+                return f'42 1 {user}\n'
             if text.startswith('echo '):
                 _, token, redirect, path = text.split()
                 self.assertEqual(redirect, '>')
@@ -864,6 +873,20 @@ class PowerLoss(unittest.TestCase):
         first.command.side_effect = command
         checks = []
 
+        def user_inode(snapshot, path):
+            self.assertEqual(path, user)
+            checks.append(('stat', path))
+            fields = dict(inode=42, type='regular', mode=0o640, uid=1000, gid=1000, links=1, size=len(payload))
+            if user_fault and phase == ('before' if factory.call_count == 1 else 'after'):
+                if fault == 'missing':
+                    raise RuntimeError('File not found')
+                if fault in fields:
+                    fields[fault] = 'symlink' if fault == 'type' else fields[fault] + 1
+            return (fields['inode'], fields['type'], fields['mode'], fields['uid'], fields['gid'],
+                    f"Size: {fields['size']}\nLinks: {fields['links']}\n")
+
+        self.enterContext(patch.object(installer, 'inode', side_effect=user_inode))
+
         def read(snapshot, operation, path, size, consume, timeout):
             first.__exit__.assert_called_once()
             self.assertEqual(snapshot.read_bytes(), candidate.read_bytes()[512:2048])
@@ -873,19 +896,25 @@ class PowerLoss(unittest.TestCase):
                 second.__exit__.assert_called_once()
             inject = phase == ('before' if factory.call_count == 1 else 'after')
             if operation == 'ls -p':
+                if path == Path(user).parent:
+                    consume(b'/10/40755/1000/1000/.//\n/11/40755/1000/1000/..//\n')
+                    consume(f'/42/100640/1000/1000/power-loss.txt/{len(payload)}/\n'.encode())
+                    if inject and user_fault and fault == 'temporary':
+                        consume(b'/43/100640/1000/1000/power-loss.txt.new/0/\n')
+                    return
                 names = ['.', '..', Path(control).name, Path(document).name]
-                if inject and fault == 'temporary':
+                if inject and not user_fault and fault == 'temporary':
                     names.append(Path(temp).name)
                 for name in names:
                     consume(f'/12/100644/0/0/{name}/10/\n'.encode())
                 return
-            expected = (writes[{control: control, document: temp}[path]] + '\n').encode()
+            expected = payload if path == user else (writes[control if path == control else temp] + '\n').encode()
             self.assertEqual(size, len(expected))
             if inject and path == target:
                 if fault == 'missing':
                     raise RuntimeError('File not found')
                 if fault == 'old':
-                    expected = (writes[document] + '\n').encode()
+                    expected = payload.replace(b'SzpontOS', b'Wersja 1') if user_fault else (writes[document] + '\n').encode()
                 elif fault == 'short':
                     expected = expected[:-1]
                 elif fault == 'changed':
@@ -903,13 +932,14 @@ class PowerLoss(unittest.TestCase):
             old = call(f'echo {writes[document]} > {document}')
             control_write = call(f'echo {writes[control]} > {control}')
             new = call(f'echo {writes[temp]} > {temp}')
-            baseline = [call('/bin/sync'), call(f'cat {document}')]
+            baseline = [call('/bin/sync'), call(f'cat {document}'), call(save), call(identity)]
+            self.assertEqual(first.command.call_args_list[2], call(draft))
             if fsync:
                 self.assertEqual(args, (f'/usr/bin/rename --fsync {temp} {document}', 'RENAME_FSYNC'))
-                self.assertEqual(first.command.call_args_list[2:], [old, control_write, *baseline, new])
+                self.assertEqual(first.command.call_args_list[3:], [old, control_write, *baseline, new])
                 first.interrupt_after_sync.assert_not_called()
             else:
-                self.assertEqual(first.command.call_args_list[2:], [old, *baseline, control_write, new,
+                self.assertEqual(first.command.call_args_list[3:], [old, *baseline, control_write, new,
                                                                      call(f'/usr/bin/rename {temp} {document}')])
             if fault == 'sync':
                 raise failure
@@ -925,7 +955,8 @@ class PowerLoss(unittest.TestCase):
                 second.command.side_effect = failure if fault == 'boot' else [mounts, cmdline, writes[control]]
 
         barrier.side_effect = interrupt
-        complete = [('cat', control), ('cat', document), ('ls -p', Path('/etc'))]
+        complete = [('cat', control), ('cat', document), ('ls -p', Path('/etc')),
+                    ('stat', user), ('cat', user), ('ls -p', Path(user).parent)]
         scenario = 'power-loss-fsync' if fsync else 'power-loss'
         first.log = folder / f'uefi-4cpu-installer-{scenario}-write.log'
         second.log = folder / f'uefi-4cpu-installer-{scenario}-reboot.log'
@@ -1046,6 +1077,12 @@ class PowerLoss(unittest.TestCase):
         elif fault == 'root':
             self.assertIn(f'{scenario}: rescue modified dirty Ext2 root', str(error.exception))
             self.assertEqual(checks, complete * 2)
+        elif user_fault:
+            message = str(error.exception)
+            self.assertIn(user, message)
+            reason = {'missing': 'File not found', 'temporary': user + '.new', 'old': 'contents expected',
+                      'short': 'contents expected', 'changed': 'contents expected'}.get(fault, f'{fault} expected')
+            self.assertIn(reason, message)
         elif error:
             message = str(error.exception)
             if fsck_fault or fault == 'unclean':
@@ -1098,6 +1135,12 @@ class PowerLoss(unittest.TestCase):
         for dirty, fsync, phase, fault in product((True, False), (True, False), ('before', 'after'), faults):
             with self.subTest(dirty=dirty, fsync=fsync, phase=phase, fault=fault):
                 self.exercise(dirty, phase=phase, fault=fault, fsync=fsync)
+
+    def test_utf8_document_loss(self):
+        faults = ('missing', 'short', 'changed', 'old', 'temporary', 'size', 'type', 'mode', 'uid', 'gid', 'inode', 'links')
+        for dirty, fsync, phase, fault in product((True, False), (True, False), ('before', 'after'), faults):
+            with self.subTest(dirty=dirty, fsync=fsync, phase=phase, fault=fault):
+                self.exercise(dirty, phase=phase, fault=fault, fsync=fsync, user_fault=True)
 
 
 class FsyncRecovery(unittest.TestCase):

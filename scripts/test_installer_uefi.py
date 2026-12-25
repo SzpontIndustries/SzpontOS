@@ -1440,14 +1440,24 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
         return checked_image_session(start_guest, disks, baseline, f"{phase} reboot: {scenario}: {stage}",
                                      build / f"uefi-4cpu-{name}.log")
 
+    def save_user_document(guest, action):
+        output = guest.command(f"/usr/tbin/homecheck loss-{action}")
+        require("HOMECHECK_PASS uid=1000 gid=1000" in output.splitlines(),
+                f"{scenario}: homecheck loss-{action}: {output}")
+
     with session("write", "before") as guest:
         check_running_root(guest, guid, "/dev/sda2")
+        save_user_document(guest, "draft")
         guest.command(f"echo {old} > {document}")
         if fsync:
             guest.command(f"echo {token} > {path}")
         guest.command("/bin/sync")
         require(old in guest.command(f"cat {document}").splitlines(),
                 f"before rename: missing original contents in {document}")
+        save_user_document(guest, "save")
+        user_path = "/home/szpont/Documents/power-loss.txt"
+        user_doc = DesktopFile(user_path, "Zażółć gęślą jaźń\nSzpontOS\n", DesktopMetadata(1000, 1000, 0o640),
+                               document_identity(guest, user_path, 1))
         if not fsync:
             guest.command(f"echo {token} > {path}")
         guest.command(f"echo {new} > {temp}")
@@ -1476,6 +1486,11 @@ def power_loss(build, image, folder, parts, code, template, *, fsync=False):
             check_offline_directory(snapshot, Path(document).parent, (*files, AbsentEntry(temp)))
         except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f"{phase} reboot: directory check for {temp}: {exc}") from exc
+        try:
+            check_offline_file(snapshot, user_doc)
+            check_offline_directory(snapshot, Path(user_path).parent, (user_doc, AbsentEntry(user_path + ".new")))
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"{phase} reboot: {scenario}: {user_path}: {exc}") from exc
 
     # Verify the interrupted disk before a second boot can change it.
     check_synced_files("before")
