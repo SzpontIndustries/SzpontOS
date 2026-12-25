@@ -8,11 +8,12 @@ import tarfile
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
+import zlib
 
 from disk_test import check_ext2, inode
 from test_installer_uefi import (FSTAB, INSPECT, INSPECTION_MESSAGES, MARKER, METADATA_CASES, UNCOMMITTED, VERIFY,
                                  check_diagnosis, check_missing, check_verification, contents, inspect_from_iso,
-                                 check_all_output, esp_fault_offsets, mutate_commit, mutate_content, mutate_metadata,
+                                 check_all_output, check_desktop_only, esp_fault_offsets, mutate_commit, mutate_content, mutate_metadata,
                                  verify_all, verify_all_from_iso, verify_esp, verify_esp_from_iso)
 
 
@@ -243,6 +244,23 @@ class AllVerificationTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "changed the valid disk"):
             verify_all_from_iso(None, image, "valid")
 
+    def test_desktop_only_manifest(self):
+        def manifest(name):
+            record = struct.pack("<14xc256s105x", b"f", name)
+            return BytesIO(struct.pack("<8sII", b"SZDEP001", 1, zlib.crc32(record)) + record)
+
+        target = b"usr/bin/szpontdesktop"
+        for desktop, cli in ((target, b"bin/init"), (target + b"2", b"bin/init"), (target, target)):
+            live = Mock()
+            live.extractfile.side_effect = {"etc/szpontinstall.manifest": manifest(desktop),
+                                            "szpontinstall/cli.manifest": manifest(cli)}.__getitem__
+            with self.subTest(desktop=desktop, cli=cli):
+                if desktop == target and cli != target:
+                    check_desktop_only(live, "/usr/bin/szpontdesktop")
+                else:
+                    with self.assertRaises(RuntimeError):
+                        check_desktop_only(live, "/usr/bin/szpontdesktop")
+
     @patch("test_installer_uefi.Guest")
     def test_desktop_full_iso(self, guest_class):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -283,6 +301,30 @@ class AllVerificationTest(unittest.TestCase):
                 invalid[index] = wrong
                 verify(invalid)
 
+        path = "/usr/bin/szpontdesktop"
+        failure = self.response(False, True).replace(PROFILE, profile).replace("/bin/init", path)
+        negative = [failure, *self.cleanup] * 2 + self.inspection
+
+        def verify_corrupt(lines):
+            guest.command.side_effect = lines
+            verify_all_from_iso(iso, image, "desktop-content", profile="desktop", root_changed=True, path=path)
+
+        guest.reset_mock()
+        verify_corrupt(negative)
+        guest_class.assert_called_with(iso, "installer-verify-all-desktop-content", [image], 512, desktop=True)
+        self.assertEqual(guest.command.call_args_list, [call(command, status=1, timeout=900), *cleanup] * 2 + inspect)
+        for index, wrong in ((0, failure.replace(path, "/bin/init")), (3, failure.replace(profile, PROFILE)),
+                             (3, output), (3, failure + "\n" + DONE),
+                             (0, failure.replace(ERROR.replace("/bin/init", path), "")),
+                             (1, "/dev/sda2 on /install type ext2"), (5, "bin install")):
+            with self.subTest(index=index, wrong=wrong), self.assertRaises(RuntimeError):
+                invalid = negative.copy()
+                invalid[index] = wrong
+                verify_corrupt(invalid)
+
+        guest.poweroff.side_effect = lambda: image.write_bytes(b"corrupt changed")
+        with self.assertRaisesRegex(RuntimeError, "changed the desktop-content disk"):
+            verify_corrupt(negative)
         guest.poweroff.side_effect = lambda: image.write_bytes(b"changed")
         with self.assertRaisesRegex(RuntimeError, "changed the desktop disk"):
             verify(responses)
@@ -300,6 +342,10 @@ class VerificationTest(unittest.TestCase):
             (source / "bin").mkdir()
             (source / "bin/init").write_bytes(b"\x7fELF\0init")
             (source / "bin/init").chmod(0o755)
+            desktop = "/usr/bin/szpontdesktop"
+            (source / "usr/bin").mkdir(parents=True)
+            (source / desktop[1:]).write_bytes(b"\x7fELF\0desktop")
+            (source / desktop[1:]).chmod(0o755)
             (etc / "fstab").write_text(f"PARTUUID={guid} / ext2 rw 0 1\n")
             (etc / Path(MARKER).name).write_text(f"SZPONTINSTALL 1\nPARTUUID={guid}\n")
             for entry in etc.iterdir():
@@ -310,6 +356,12 @@ class VerificationTest(unittest.TestCase):
                         for field in ("uid", "gid")]
             subprocess.run(["debugfs", "-w", "-f", "-", base], input="".join(commands), text=True, check=True)
             root = folder / "root.img"
+            shutil.copyfile(base, root)
+            mutate_content(root, "desktop-content", guid, path=desktop)
+            check_ext2(root)
+            self.assertEqual(contents(root, desktop), b"\x7eELF\0desktop")
+            self.assertEqual(contents(root, "/bin/init"), b"\x7fELF\0init")
+            self.assertEqual(inode(root, desktop)[:5], inode(base, desktop)[:5])
             wrong = "0" + guid[1:]
             shutil.copyfile(base, root)
             mutate_commit(root, "partuuid-init", guid)

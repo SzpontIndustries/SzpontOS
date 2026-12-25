@@ -198,6 +198,57 @@ class M3Desktop(unittest.TestCase):
         failed, = report['stages']
         self.assertCountEqual(failed['artifacts'], map(str, paths))
 
+    @patch.object(installer, 'desktop_boot', installer.desktop_boot)
+    @patch.object(installer, 'desktop_iso_wizard', return_value='guid')
+    @patch.object(installer, 'check_desktop_payload')
+    @patch.object(installer.tarfile, 'open')
+    @patch.object(installer, 'check_desktop_only')
+    @patch.object(installer, 'partitions')
+    @patch.object(installer, 'boot_variant')
+    @patch.object(installer, 'verify_all_from_iso')
+    @patch.object(installer, 'boot_installed_desktop')
+    def test_desktop_content_artifacts(self, boot, verify, variant, parts, exclusive, archive, payload, wizard):
+        paths = [self.build / f'partitions-installer-verify-all-{name}.{suffix}'
+                 for name in ('desktop', 'desktop-content') for suffix in ('log', 'json')]
+
+        def session(iso, disk, name, **options):
+            self.assertEqual(iso, self.iso)
+            if name == 'desktop':
+                disk.write_bytes(b'original')
+                for path in paths[:2]:
+                    path.write_text(outcome)
+                return
+            original = wizard.call_args.args[1]
+            exclusive.assert_called_with(archive.return_value.__enter__.return_value, '/usr/bin/szpontdesktop')
+            self.assertEqual(name, 'desktop-content')
+            self.assertEqual(options, dict(profile='desktop', root_changed=True, path='/usr/bin/szpontdesktop'))
+            self.assertNotEqual(disk.parent, original.parent)
+            base, candidate, layout, case, mutate = variant.call_args.args
+            self.assertEqual((base, candidate, layout, case), (original, disk, parts.return_value, name))
+            self.assertIs(mutate.func, installer.mutate_content)
+            self.assertEqual(mutate.keywords, {'path': '/usr/bin/szpontdesktop'})
+            for path in paths[2:]:
+                path.write_text(outcome)
+            if outcome == 'failure':
+                raise RuntimeError('missing desktop mismatch')
+            if outcome == 'modified':
+                original.write_bytes(b'changed')
+
+        verify.side_effect = session
+        for outcome, error in [('failure', 'missing desktop mismatch'), ('modified', 'changed the original disk'),
+                               ('pass', None)]:
+            with self.subTest(outcome=outcome):
+                with self.assertRaisesRegex(SystemExit, error) if error else nullcontext():
+                    self.qualify('--desktop')
+                stage = self.snapshot()['stages'][0]
+                self.assertCountEqual(stage['artifacts'], map(str, paths))
+                if error:
+                    boot.assert_not_called()
+                    self.assertEqual(stage['status'], 'FAIL')
+                else:
+                    self.assertEqual(stage['status'], 'PASS')
+                    boot.assert_called_once_with(self.build, wizard.call_args.args[1], 'guid', 'code', 'vars', editor=True)
+
     def test_desktop_input_changes(self):
         for kind, path in self.files.items():
             with self.subTest(kind=kind):

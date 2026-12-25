@@ -297,6 +297,17 @@ Po instalacji z pełnego ISO `make check-installer-desktop-uefi` ponownie urucha
 
 Przed pierwszą i po drugiej próbie test sprawdza diagnozę i wskazówki `--inspect`. Po każdej operacji sprawdza usunięcie montowania i katalogu `/install` oraz niezmienność obrazu dysku. Po wyłączeniu gościa ponownie porównuje odcisk obrazu. Błąd zatrzymuje próbę rozruchu z dysku. Raport `m3-report.json` wskazuje log `partitions-installer-verify-all-desktop.log` i metadane sesji `.json`.
 
+Następnie test potwierdza, że `/usr/bin/szpontdesktop` występuje w manifeście desktopowym, a nie występuje w CLI. Na osobnej kopii sparse zmienia jeden bajt tego pliku, zachowując rozmiar, właściciela, grupę, tryb, GPT, znacznik instalacji i `fstab`. Kontrola Ext2 musi przejść. Na tej kopii obie próby `--verify-all --disk /dev/sda --profile desktop` z pełnego ISO muszą zwrócić `1` i wypisać:
+
+```text
+File comparison profile: desktop
+szpontinstall: /install/usr/bin/szpontdesktop: content verification failed
+/dev/sda: ESP: match
+/dev/sda: Ext2: mismatch
+```
+
+Po każdej próbie `/install` musi być odmontowany i usunięty, a odcisk kopii pozostać bez zmian. Raport M3 wskazuje osobne pliki `partitions-installer-verify-all-desktop-content.log` i `partitions-installer-verify-all-desktop-content.json` także przy niepowodzeniu sesji. Po sprawdzeniu odcisku oryginału test uruchamia z niego desktop przez UEFI bez ISO.
+
 ## Generator obrazu CLI na hoście
 
 Na Linuksie uruchom `bash scripts/setup_linux.sh` (instalacja pakietów używa `sudo`).

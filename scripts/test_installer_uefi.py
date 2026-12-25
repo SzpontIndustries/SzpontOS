@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 import mmap
@@ -39,6 +40,7 @@ VERIFY_ESP = "/usr/bin/szpontinstall --verify-esp --disk /dev/sda"
 VERIFY_ALL = "/usr/bin/szpontinstall --verify-all --disk /dev/sda"
 LIMINE_CONFIG = "boot/limine/limine.conf"
 INIT = "/bin/init"
+DESKTOP = "/usr/bin/szpontdesktop"
 MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
 COPY_STOP = "COPY_HALF_DONE"
@@ -367,10 +369,30 @@ def check_desktop_payload(iso, root):
     require(b'x11_enable="YES"' in contents(root, "/etc/rc.conf").splitlines(), "X11 disabled")
 
 
+def check_desktop_only(live, path):
+    record = struct.Struct("<14xc256s105x")
+    for name, expected in (("etc/szpontinstall.manifest", [b"f"]), ("szpontinstall/cli.manifest", [])):
+        data = live.extractfile(name).read()
+        magic, count, crc = struct.unpack_from("<8sII", data)
+        records = data[16:]
+        require(magic == b"SZDEP001" and count > 0 and len(records) == count * record.size and
+                zlib.crc32(records) == crc, f"invalid live manifest: {name}")
+        kinds = [kind for kind, entry in record.iter_unpack(records) if entry.rstrip(b"\0") == os.fsencode(path[1:])]
+        require(kinds == expected, f"{name}: expected {expected} for {path}, got {kinds}")
+
+
 def desktop_install(iso, image, folder):
     guid = desktop_iso_wizard(iso, image, folder, "desktop")
     check_desktop_payload(iso, folder / "root.img")
     verify_all_from_iso(iso, image, "desktop", profile="desktop")
+    with tarfile.open(iso.parent / "initramfs.tar") as live:
+        check_desktop_only(live, DESKTOP)
+    before = fingerprint(image)
+    with tempfile.TemporaryDirectory(prefix="verify-all-desktop-", dir=folder) as tmp:
+        candidate = Path(tmp) / "desktop-content.img"
+        boot_variant(image, candidate, partitions(image), "desktop-content", partial(mutate_content, path=DESKTOP))
+        verify_all_from_iso(iso, candidate, "desktop-content", root_changed=True, profile="desktop", path=DESKTOP)
+    require(fingerprint(image) == before, "desktop corruption test changed the original disk")
     print("PASS desktop ISO wizard installation, Xorg, SzpontDesktop and runtime libraries", flush=True)
     return guid
 
@@ -584,15 +606,15 @@ def mutate_installed_library(root, case, guid):
     check_fstab(root, guid)
 
 
-def mutate_content(root, case, guid, *, marker_guid=None):
-    metadata = inode(root, INIT)[:5]
-    original = contents(root, INIT)
-    require(metadata[1] == "regular" and original, f"expected non-empty regular file: {INIT}")
+def mutate_content(root, case, guid, *, marker_guid=None, path=INIT):
+    metadata = inode(root, path)[:5]
+    original = contents(root, path)
+    require(metadata[1] == "regular" and original, f"expected non-empty regular file: {path}")
     # Edit the data block in place; compare the entire readback, including length.
     byte = original[0] ^ 1
-    run("debugfs", "-w", "-R", f"zap_block -f {INIT} -o 0 -l 1 -p {byte} 0", root, timeout=30)
-    require(contents(root, INIT) == bytes([byte]) + original[1:], f"{case}: expected one changed byte in {INIT}")
-    require(inode(root, INIT)[:5] == metadata, f"{case}: changed inode or metadata for {INIT}")
+    run("debugfs", "-w", "-R", f"zap_block -f {path} -o 0 -l 1 -p {byte} 0", root, timeout=30)
+    require(contents(root, path) == bytes([byte]) + original[1:], f"{case}: expected one changed byte in {path}")
+    require(inode(root, path)[:5] == metadata, f"{case}: changed inode or metadata for {path}")
     check_commit(root, marker_guid if marker_guid is not None else guid)
     check_fstab(root, guid)
 
@@ -736,10 +758,10 @@ def check_verification(guest, *, status, diagnosis, comparison, additional=None)
     check_iso_cleanup(guest, VERIFY)
 
 
-def check_root_output(output, diagnosis, comparison, additional=None, *, profile="cli", expected_count=None):
+def check_root_output(output, diagnosis, comparison, additional=None, *, profile="cli", expected_count=None, path=INIT):
     check_diagnosis(output, diagnosis, additional=additional)
     expected_errors = {
-        "failed": [f"szpontinstall: /install{INIT}: content verification failed"],
+        "failed": [f"szpontinstall: /install{path}: content verification failed"],
         "etc-mode": ["szpontinstall: /install/etc: mode or owner verification failed"],
     }
     lines = output.splitlines()
@@ -758,11 +780,14 @@ def check_root_output(output, diagnosis, comparison, additional=None, *, profile
         require(not starts and not progress, output)
     else:
         require(len(starts) == 1 and re.fullmatch(r"Verifying \d+ bytes on /dev/sda2\.\.\.", starts[0]), output)
+        complete = r"Verified: ([1-9]\d*)/\1 entries"
         if comparison == "match":
-            require(progress and re.fullmatch(r"Verified: ([1-9]\d*)/\1 entries", progress[-1]), output)
+            require(progress and re.fullmatch(complete, progress[-1]), output)
             if expected_count is not None:
                 expected = f"Verified: {expected_count}/{expected_count} entries"
                 require(progress[-1] == expected, f"expected {expected}\n{output}")
+        else:
+            require(not any(re.fullmatch(complete, line) for line in progress), output)
     require(not any(stage in output for stage in COMMIT_STAGES), output)
 
 
@@ -872,7 +897,8 @@ def verify_esp(iso, image, parts):
             verify_esp_from_iso(iso, candidate, variant, guid)
 
 
-def check_all_output(output, esp_changed, root_changed, *, uncommitted=False, profile="cli", expected_count=None):
+def check_all_output(output, esp_changed, root_changed, *, uncommitted=False, profile="cli", expected_count=None,
+                     path=INIT):
     root_mismatch = root_changed or uncommitted
     expected = [f"/dev/sda: ESP: {'mismatch' if esp_changed else 'match'}",
                 f"/dev/sda: Ext2: {'mismatch' if root_mismatch else 'match'}"]
@@ -894,10 +920,10 @@ def check_all_output(output, esp_changed, root_changed, *, uncommitted=False, pr
     root = "\n".join(line for line in lines if line not in checks)
     diagnosis = UNCOMMITTED if uncommitted else INSPECTION_MESSAGES["committed"]
     check_root_output(root, diagnosis, "failed" if root_changed else "match",
-                      profile=profile, expected_count=expected_count)
+                      profile=profile, expected_count=expected_count, path=path)
 
 
-def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False, profile="cli"):
+def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=False, profile="cli", path=INIT):
     require(profile in ("cli", "desktop"), f"unknown verification profile: {profile}")
     desktop = profile == "desktop"
     command = VERIFY_ALL + " --profile desktop" if desktop else VERIFY_ALL
@@ -924,7 +950,7 @@ def verify_all_from_iso(iso, image, variant, *, esp_changed=False, root_changed=
         # Use only the host-selected command, never the guest's hints.
         for _ in range(2):
             output = guest.command(command, status=int(esp_changed or root_changed), timeout=900 if desktop else 300)
-            check_all_output(output, esp_changed, root_changed, profile=profile, expected_count=count)
+            check_all_output(output, esp_changed, root_changed, profile=profile, expected_count=count, path=path)
             check_read_only(command)
         # A fresh read-only mount must still be possible after the second check.
         inspect_committed()
