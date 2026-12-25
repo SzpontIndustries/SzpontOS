@@ -918,4 +918,6 @@ Przed rozruchem `before-commit` test ponownie uruchamia to samo ISO z oboma dysk
 
 Końcowe `--inspect` musi nadal zgłaszać brak znacznika. Po obu poleceniach test wyklucza pozostawione montowanie Ext2 i katalog `/install`, a po wyłączeniu gościa porównuje SHA-256 obu dysków. Następnie ten sam obraz bez ISO musi przejść do rescue z powodu brakującego znacznika.
 
+Po zamknięciu sesji UEFI w wariancie `before-commit` host ponownie wydobywa root do nowego pliku sparse według granic GPT sprzed rozruchu. Wymaga czystego superbloku (`s_state=1`), powodzenia `e2fsck -fn`, pierwotnego PARTUUID w `/etc/fstab` i dalszego braku `/etc/szpontinstall.commit`. Nie porównuje sumy całej partycji, ponieważ PID 1 przed odrzuceniem instalacji montuje root do zapisu i może zmienić metadane Ext2.
+
 W `build/cli-interruption/` pozostają osobne pliki `.log` i `.json` dla instalacji (`partitions-installer-interruption-<wariant>`), diagnostyki (`partitions-installer-inspect-interrupted` i `partitions-installer-verify-all-interrupted`) i rozruchu (`uefi-4cpu-installer-interruption-<wariant>`).

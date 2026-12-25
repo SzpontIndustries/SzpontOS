@@ -1765,7 +1765,8 @@ def interruption_case(iso, folder, code, template, name, stop):
             require(disk.read(4) == b"\x53\xef\0\0", "expected dirty Ext2 during copy")
         root_before = root_fingerprint(image, root)
     else:
-        guid = inspect(iso.parent, image, folder, committed=stop is None)[1]["partuuid"]
+        root = inspect(iso.parent, image, folder, committed=stop is None)[1]
+        guid = root["partuuid"]
         if stop == COMMIT_STOP:
             inspect_from_iso(iso, image, state="interrupted")
             before = fingerprint(image)
@@ -1791,6 +1792,16 @@ def interruption_case(iso, folder, code, template, name, stop):
             check_disk_boot(guest, guid, "/dev/sdb2")
     if stop == COPY_STOP:
         require(root_fingerprint(image, root) == root_before, f"{phase}: rescue modified incomplete Ext2 root")
+    elif stop == COMMIT_STOP:
+        # PID 1 mounts root writable before rejecting the missing commit.
+        snapshot = folder / "root-after-rescue.img"
+        try:
+            extract(image, root, snapshot)
+            check_ext2(snapshot)
+            check_fstab(snapshot, guid)
+            check_missing(snapshot, MARKER, FSTAB)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"{phase}: root check after rescue failed: {exc}") from exc
     require(fingerprint(neighbor) == untouched, f"{phase}: UEFI boot changed adjacent disk")
     print(f"PASS {phase} without ISO", flush=True)
 

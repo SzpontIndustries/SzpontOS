@@ -218,6 +218,95 @@ class CopyInterruption(unittest.TestCase):
             self.rescue(truncate=True)
 
 
+class CommitInterruption(unittest.TestCase):
+    def exercise(self, fault=None, *, control=False):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(redirect_stdout(StringIO()))
+        mocks = self.enterContext(patch.multiple(
+            installer, Guest=DEFAULT, UefiGuest=DEFAULT, blank=DEFAULT, adjacent_disk=DEFAULT,
+            inspect=DEFAULT, inspect_from_iso=DEFAULT, check_all_output=DEFAULT, check_iso_cleanup=DEFAULT,
+            check_diagnosis=DEFAULT, check_disk_boot=DEFAULT))
+        neighbor = folder / 'neighbor.img'
+        neighbor.write_bytes(b'neighbor')
+        mocks['adjacent_disk'].return_value = neighbor
+        image = folder / 'target.img'
+        original = folder / 'root.img'
+        root = dict(start=8, end=8 + 8192 - 1, partuuid='original')
+        mocks['inspect'].return_value = [{}, root]
+        live = mocks['Guest'].return_value.__enter__.return_value
+        live.command.return_value = '\n'.join(installer.STAGES)
+        live.interrupt_at.return_value = '\n'.join((*installer.SYSTEM_STAGES,
+                                                   f'SZPONTINSTALL_TEST: {installer.COMMIT_STOP}'))
+        uefi = mocks['UefiGuest'].return_value
+        guest = uefi.__enter__.return_value
+        guest.boot = (f'[BOOT] Missing or invalid {installer.MARKER} for PARTUUID=original; using rescue\n'
+                      'SzpontOS UEFI rescue:')
+        guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
+        with original.open('wb') as disk:
+            disk.truncate(4 * installer.MIB)
+        disk_test.run('mke2fs', '-q', '-t', 'ext2', original)
+        fstab = folder / 'fstab'
+        fstab.write_text('PARTUUID=original / ext2 rw 0 1\n')
+        fstab.chmod(0o644)
+        for command in ('mkdir /etc', f'write {fstab} /etc/fstab'):
+            disk_test.run('debugfs', '-w', '-R', command, original, capture_output=True)
+        start = root['start'] * 512
+        data = original.read_bytes()
+        image.write_bytes(bytes(start) + data + b'trailer')
+
+        def shutdown(*args):
+            if fault == 'marker':
+                updated = folder / 'updated.img'
+                updated.write_bytes(data)
+                disk_test.run('debugfs', '-w', '-R', f'write {fstab} {installer.MARKER}', updated, capture_output=True)
+                with image.open('r+b') as disk:
+                    disk.seek(start)
+                    disk.write(updated.read_bytes())
+            elif fault == 'fstab':
+                installer.flip_byte(image, start + data.index(b'original'))
+            else:
+                # A changed mount count is legal; a dirty superblock is not.
+                installer.flip_byte(image, start + 1024 + (58 if fault == 'dirty' else 52))
+
+        uefi.__exit__.side_effect = shutdown
+        extract = self.enterContext(patch.object(installer, 'extract', wraps=disk_test.extract))
+        name, stop = ('control', None) if control else ('before-commit', installer.COMMIT_STOP)
+        installer.interruption_case(folder / 'boot.iso', folder, *make_firmware(folder), name, stop)
+        mocks['UefiGuest'].assert_called_once()
+        uefi.__exit__.assert_called_once()
+        if control:
+            mocks['check_disk_boot'].assert_called_once_with(guest, 'original', '/dev/sdb2')
+            extract.assert_not_called()
+        else:
+            extract.assert_called_once_with(image, root, ANY)
+            snapshot = extract.call_args.args[2]
+            self.assertNotEqual(snapshot, original)
+            self.assertEqual(snapshot.read_bytes(), image.read_bytes()[start:start + len(data)])
+
+    def test_fresh_root_after_shutdown(self):
+        self.exercise()
+
+    def test_dirty_root(self):
+        with self.assertRaisesRegex(RuntimeError, 'before-commit: .*unclean volume'):
+            self.exercise('dirty')
+
+    def test_structure_failure(self):
+        with patch.object(disk_test, 'check_ext2_structure', side_effect=subprocess.CalledProcessError(4, 'e2fsck')), \
+                self.assertRaisesRegex(RuntimeError, 'before-commit: .*e2fsck'):
+            self.exercise()
+
+    def test_changed_fstab(self):
+        with self.assertRaisesRegex(RuntimeError, 'before-commit: .*incorrect installed fstab'):
+            self.exercise('fstab')
+
+    def test_unexpected_commit(self):
+        with self.assertRaisesRegex(RuntimeError, r'(?s)before-commit: .*szpontinstall\.commit'):
+            self.exercise('marker')
+
+    def test_control_boot(self):
+        self.exercise(control=True)
+
+
 class TwoDiskRescue(unittest.TestCase):
     size = installer.MIB + 8192
     root_start = 4096
