@@ -50,6 +50,8 @@ typedef struct pty_pair {
     size_t m2s_head;
     size_t m2s_tail;
     size_t m2s_count;
+    size_t m2s_ready; /* Bytes before the editable canonical suffix. */
+    uint8_t m2s_kind[PTY_BUFFER_SIZE];
 
     /* Slave -> Master buffer */
     char s2m_buf[PTY_BUFFER_SIZE];
@@ -66,6 +68,8 @@ typedef struct pty_pair {
     int slave_open_count;
     bool slave_hung_up;
 } pty_pair_t;
+
+enum { PTY_DATA, PTY_EOL, PTY_EOF };
 
 static pty_pair_t g_ptys[MAX_PTS];
 static spinlock_t g_pty_global_lock = SPINLOCK_INIT;
@@ -100,6 +104,7 @@ static ssize_t pty_master_read(vfs_node_t *node, off_t offset, size_t size, void
     if (read_bytes > 0) {
         wait_queue_wake_all(&pty->s2m_wq);
         vfs_poll_wake(slave);
+        vfs_poll_wake(node);
     }
 
     if (read_bytes == 0) {
@@ -110,6 +115,74 @@ static ssize_t pty_master_read(vfs_node_t *node, off_t offset, size_t size, void
     }
 
     return (ssize_t)read_bytes;
+}
+
+static int pty_set_termios(pty_pair_t *pty, uintptr_t arg, bool flush) {
+    termios_t settings;
+    if (!pty_get_user(&settings, (const void *)arg, sizeof(settings))) return -14;
+    spinlock_acquire(&pty->lock);
+    pty->term = settings;
+    if (flush) {
+        pty->m2s_head = pty->m2s_tail = pty->m2s_count = pty->m2s_ready = 0;
+    } else if (!(settings.c_lflag & TTY_LFLAG_ICANON)) {
+        pty->m2s_ready = pty->m2s_count;
+    }
+    spinlock_release(&pty->lock);
+    wait_queue_wake_all(&pty->m2s_wq);
+    vfs_poll_wake(pty->slave_node);
+    vfs_poll_wake(pty->master_node);
+    return 0;
+}
+
+/* Called with the pair locked. Reserve echo space before accepting input so
+ * backpressure cannot split an erase sequence or silently lose input. */
+static bool pty_input(pty_pair_t *pty, char c) {
+    unsigned flags = pty->term.c_lflag;
+    bool canon = flags & TTY_LFLAG_ICANON;
+    bool erase = canon && c && c == (char)pty->term.c_cc[TTY_VERASE];
+    bool kill = canon && c && c == (char)pty->term.c_cc[TTY_VKILL];
+    bool eof = canon && c && c == (char)pty->term.c_cc[TTY_VEOF];
+    if ((erase || kill) && pty->m2s_ready == pty->m2s_count) return true;
+    if (!erase && !kill && pty->m2s_count == PTY_BUFFER_SIZE) return false;
+
+    const char *echo = &c;
+    size_t length = 0;
+    if (!eof && ((flags & TTY_LFLAG_ECHO) || (canon && c == '\n' && (flags & TTY_LFLAG_ECHONL)))) {
+        length = 1;
+        if (erase && (flags & TTY_LFLAG_ECHOE)) {
+            echo = "\b \b";
+            length = 3;
+        } else if ((kill && (flags & TTY_LFLAG_ECHOK)) ||
+                   (c == '\n' && (pty->term.c_oflag & TTY_OFLAG_OPOST) && (pty->term.c_oflag & TTY_OFLAG_ONLCR))) {
+            echo = "\r\n";
+            length = 2;
+        }
+    }
+    if (pty->s2m_count + length > PTY_BUFFER_SIZE) return false;
+    for (size_t i = 0; i < length; ++i) {
+        pty->s2m_buf[pty->s2m_head] = echo[i];
+        pty->s2m_head = (pty->s2m_head + 1) % PTY_BUFFER_SIZE;
+        pty->s2m_count++;
+    }
+    if (erase || kill) {
+        do {
+            pty->m2s_head = (pty->m2s_head + PTY_BUFFER_SIZE - 1) % PTY_BUFFER_SIZE;
+            pty->m2s_count--;
+        } while (pty->m2s_count > pty->m2s_ready &&
+                 (kill || (pty->m2s_buf[pty->m2s_head] & 0xc0) == 0x80));
+        return true;
+    }
+    if (eof && pty->m2s_count > pty->m2s_ready) {
+        pty->m2s_kind[(pty->m2s_head + PTY_BUFFER_SIZE - 1) % PTY_BUFFER_SIZE] = PTY_EOL;
+    } else {
+        pty->m2s_kind[pty->m2s_head] = eof ? PTY_EOF : canon && c == '\n' ? PTY_EOL : PTY_DATA;
+        pty->m2s_buf[pty->m2s_head] = c;
+        pty->m2s_head = (pty->m2s_head + 1) % PTY_BUFFER_SIZE;
+        pty->m2s_count++;
+    }
+    if (!canon || eof || c == '\n' || (!pty->m2s_ready && pty->m2s_count == PTY_BUFFER_SIZE))
+        pty->m2s_ready = pty->m2s_count;
+    return true;
 }
 
 static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, const void *buffer) {
@@ -125,7 +198,7 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
         char c = src[written++];
 
         /* Signal handling if ISIG is enabled: route strictly to foreground process group */
-        if (pty->term.c_lflag & TTY_LFLAG_ISIG) {
+        if (c && (pty->term.c_lflag & TTY_LFLAG_ISIG)) {
             int sig = 0;
             if (c == (char)pty->term.c_cc[TTY_VINTR]) {
                 sig = SIGINT;
@@ -136,11 +209,14 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             }
 
             if (sig != 0) {
-                if (pty->fg_pgrp > 1) {
-                    process_signal_pgrp(pty->fg_pgrp, sig);
-                } else {
-                    process_signal_ctty(pty->slave_node, sig);
+                spinlock_acquire(&pty->lock);
+                pid_t foreground = pty->fg_pgrp;
+                if (!(pty->term.c_lflag & TTY_LFLAG_NOFLSH)) {
+                    pty->m2s_head = pty->m2s_tail;
+                    pty->m2s_count = pty->m2s_ready = 0;
                 }
+                spinlock_release(&pty->lock);
+                if (foreground > 1) process_signal_pgrp(foreground, sig);
                 continue;
             }
         }
@@ -160,20 +236,21 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
         }
 
         spinlock_acquire(&pty->lock);
-        if (pty->m2s_count < PTY_BUFFER_SIZE) {
-            pty->m2s_buf[pty->m2s_head] = c;
-            pty->m2s_head = (pty->m2s_head + 1) % PTY_BUFFER_SIZE;
-            pty->m2s_count++;
-        }
+        bool accepted = pty_input(pty, c);
         spinlock_release(&pty->lock);
+        if (!accepted) {
+            written--;
+            break;
+        }
     }
 
     if (written > 0) {
         wait_queue_wake_all(&pty->m2s_wq);
         vfs_poll_wake(pty->slave_node);
+        vfs_poll_wake(pty->master_node);
     }
 
-    return (ssize_t)written;
+    return written ? (ssize_t)written : -11;
 }
 
 static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
@@ -225,9 +302,7 @@ static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
     case 0x5404: /* TCSETSF */
         if (!arg)
             return -22;
-        if (!pty_get_user(&pty->term, (const void *)arg, sizeof(termios_t)))
-            return -14; /* -EFAULT */
-        return 0;
+        return pty_set_termios(pty, arg, request == 0x5404);
     case 0x540F: /* TIOCGPGRP */ {
         if (!arg)
             return -22;
@@ -280,15 +355,23 @@ static ssize_t pty_slave_read(vfs_node_t *node, off_t offset, size_t size, void 
             spinlock_release(&pty->lock);
             return 0; /* EOF */
         }
-        while (read_bytes < size && pty->m2s_count > 0) {
-            dst[read_bytes++] = pty->m2s_buf[pty->m2s_tail];
+        bool eof = false;
+        while (read_bytes < size && pty->m2s_ready > 0) {
+            int kind = pty->m2s_kind[pty->m2s_tail];
+            if (kind == PTY_EOF && read_bytes) break;
+            eof = kind == PTY_EOF;
+            if (!eof) dst[read_bytes++] = pty->m2s_buf[pty->m2s_tail];
             pty->m2s_tail = (pty->m2s_tail + 1) % PTY_BUFFER_SIZE;
             pty->m2s_count--;
+            pty->m2s_ready--;
+            if (kind != PTY_DATA) break;
         }
         spinlock_release(&pty->lock);
 
-        if (read_bytes > 0)
+        if (read_bytes > 0 || eof) {
+            vfs_poll_wake(pty->master_node);
             break;
+        }
 
         process_t *curr = sched_get_current_process();
         thread_t *pty_self = sched_get_current_thread();
@@ -305,7 +388,7 @@ static ssize_t pty_slave_read(vfs_node_t *node, off_t offset, size_t size, void 
         /* Block until input arrives from terminal client (e.g. xterm) */
         wait_node_t wn;
         wait_queue_prepare(&pty->m2s_wq, &wn, NULL);
-        if (pty->m2s_count > 0 || !pty->allocated) {
+        if (pty->m2s_ready > 0 || !pty->allocated) {
             wait_queue_cancel(&pty->m2s_wq, &wn);
             continue;
         }
@@ -442,9 +525,7 @@ static int pty_slave_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
     case 0x5404: /* TCSETSF */
         if (!arg)
             return -22;
-        if (!pty_get_user(&pty->term, (const void *)arg, sizeof(termios_t)))
-            return -14;
-        return 0;
+        return pty_set_termios(pty, arg, request == 0x5404);
     case 0x540E: /* TIOCSCTTY */ {
         process_t *curr = sched_get_current_process();
         if (curr) {
@@ -670,7 +751,7 @@ bool pty_node_has_pollin(vfs_node_t *node) {
         return pty->s2m_count > 0 || pty->slave_hung_up;
     }
     if (strncmp(node->name, "pts", 3) == 0 || (node->ops && node->ops->read == pty_slave_read)) {
-        return pty->m2s_count > 0;
+        return pty->m2s_ready > 0;
     }
     return false;
 }
@@ -680,7 +761,8 @@ bool pty_node_has_pollout(vfs_node_t *node) {
         return true;
     pty_pair_t *pty = (pty_pair_t *)node->device_data;
     if (strncmp(node->name, "ptmx", 4) == 0) {
-        return pty->m2s_count < PTY_BUFFER_SIZE;
+        return pty->m2s_count < PTY_BUFFER_SIZE &&
+               (!(pty->term.c_lflag & TTY_LFLAG_ECHO) || pty->s2m_count < PTY_BUFFER_SIZE);
     }
     if (strncmp(node->name, "pts", 3) == 0 || (node->ops && node->ops->read == pty_slave_read)) {
         return pty->s2m_count < PTY_BUFFER_SIZE;

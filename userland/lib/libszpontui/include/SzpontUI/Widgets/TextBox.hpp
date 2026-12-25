@@ -39,7 +39,7 @@ private:
     bool is_password_{false};
     size_t cursor_pos_{0};
     void insert(std::string_view text);
-    bool selected_{false};
+    size_t anchor_{0};
     bool cursor_visible_{true};
 };
 

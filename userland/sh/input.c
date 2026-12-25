@@ -160,6 +160,48 @@ term_putc(char c)
 }
 
 static void
+term_rewind(const char *line, int from, int to)
+{
+	for (int i = from; i < to; i++)
+		if ((line[i] & 0xc0) != 0x80)
+			term_putc('\b');
+}
+
+static int
+prev_char(const char *line, int pos)
+{
+	do { pos--; } while (pos > 0 && (line[pos] & 0xc0) == 0x80);
+	return pos;
+}
+
+static int
+next_char(const char *line, int pos)
+{
+	do { pos++; } while ((line[pos] & 0xc0) == 0x80);
+	return pos;
+}
+
+static void
+erase_tail(const char *line, int from, int len)
+{
+	for (int i = from; i < len; i++)
+		if ((line[i] & 0xc0) != 0x80)
+			term_putc(' ');
+	term_rewind(line, from, len);
+}
+
+static void
+delete_char(char *line, int *len, int pos)
+{
+	int end = next_char(line, pos);
+	memmove(line + pos, line + end, *len - end + 1);
+	*len -= end - pos;
+	term_write(line + pos, *len - pos);
+	term_write(" \b", 2);
+	term_rewind(line, pos, *len);
+}
+
+static void
 sh_tab_complete(char *line, int *len, int *cursor)
 {
 	int cur = *cursor;
@@ -253,8 +295,7 @@ sh_tab_complete(char *line, int *len, int *cursor)
 			*cursor = cur;
 
 			term_write(&line[cur - s_len - 1], *len - (cur - s_len - 1));
-			for (int k = 0; k < (*len - cur); k++)
-				term_putc('\b');
+			term_rewind(line, cur, *len);
 		}
 	} else if (match_count > 1) {
 		int common_len = prefix_len;
@@ -273,6 +314,8 @@ sh_tab_complete(char *line, int *len, int *cursor)
 			common_len++;
 		}
 
+		while ((size_t)common_len > prefix_len && (matches[0][common_len] & 0xc0) == 0x80)
+			common_len--;
 		if ((size_t)common_len > prefix_len) {
 			int add_len = common_len - prefix_len;
 			if (*len + add_len < SH_LINE_MAX - 2) {
@@ -284,8 +327,7 @@ sh_tab_complete(char *line, int *len, int *cursor)
 				*cursor = cur;
 
 				term_write(&line[cur - add_len], *len - (cur - add_len));
-				for (int k = 0; k < (*len - cur); k++)
-					term_putc('\b');
+				term_rewind(line, cur, *len);
 			}
 		} else {
 			term_write("\n", 1);
@@ -299,8 +341,7 @@ sh_tab_complete(char *line, int *len, int *cursor)
 			out2str(getprompt(NULL));
 			flushout(out2);
 			term_write(line, *len);
-			for (int k = *len; k > cur; k--)
-				term_putc('\b');
+			term_rewind(line, cur, *len);
 		}
 	}
 }
@@ -325,6 +366,8 @@ interactive_readline(int fd, char *buf, size_t max_size)
 	int hist_idx = s_history_count;
 	line[0] = '\0';
 	saved_line[0] = '\0';
+	char pending[4];
+	int used = 0, needed = 0;
 
 	while (1) {
 		char c;
@@ -344,21 +387,14 @@ interactive_readline(int fd, char *buf, size_t max_size)
 			break;
 		}
 
+		if ((c & 0xc0) != 0x80) used = needed = 0;
 		/* EOF (Ctrl+D) */
 		if (c == 0x04) {
 			if (len == 0) {
 				tcsetattr(fd, TCSANOW, &orig_term);
 				return 0;
 			}
-			if (cursor < len) {
-				memmove(&line[cursor], &line[cursor + 1], len - cursor - 1);
-				len--;
-				line[len] = '\0';
-				term_write(&line[cursor], len - cursor);
-				term_putc(' ');
-				for (int k = 0; k <= (len - cursor); k++)
-					term_putc('\b');
-			}
+			if (cursor < len) delete_char(line, &len, cursor);
 			continue;
 		}
 
@@ -387,22 +423,15 @@ interactive_readline(int fd, char *buf, size_t max_size)
 			flushout(out2);
 			if (len > 0) {
 				term_write(line, len);
-				for (int k = len; k > cursor; k--)
-					term_putc('\b');
+				term_rewind(line, cursor, len);
 			}
 			continue;
 		}
 
 		/* Ctrl+U (Clear whole line) */
 		if (c == 0x15) {
-			while (cursor > 0) {
-				term_putc('\b');
-				cursor--;
-			}
-			for (int k = 0; k < len; k++)
-				term_putc(' ');
-			for (int k = 0; k < len; k++)
-				term_putc('\b');
+			term_rewind(line, 0, cursor);
+			erase_tail(line, 0, len);
 			len = 0;
 			cursor = 0;
 			line[0] = '\0';
@@ -411,10 +440,7 @@ interactive_readline(int fd, char *buf, size_t max_size)
 
 		/* Ctrl+K (Kill to end of line) */
 		if (c == 0x0B) {
-			for (int k = cursor; k < len; k++)
-				term_putc(' ');
-			for (int k = cursor; k < len; k++)
-				term_putc('\b');
+			erase_tail(line, cursor, len);
 			len = cursor;
 			line[len] = '\0';
 			continue;
@@ -422,10 +448,8 @@ interactive_readline(int fd, char *buf, size_t max_size)
 
 		/* Ctrl+A (Beginning of line) */
 		if (c == 0x01) {
-			while (cursor > 0) {
-				term_putc('\b');
-				cursor--;
-			}
+			term_rewind(line, 0, cursor);
+			cursor = 0;
 			continue;
 		}
 
@@ -441,15 +465,9 @@ interactive_readline(int fd, char *buf, size_t max_size)
 		/* Backspace */
 		if (c == '\b' || c == 0x7F) {
 			if (cursor > 0) {
-				memmove(&line[cursor - 1], &line[cursor], len - cursor);
-				cursor--;
-				len--;
-				line[len] = '\0';
+				cursor = prev_char(line, cursor);
 				term_putc('\b');
-				term_write(&line[cursor], len - cursor);
-				term_putc(' ');
-				for (int k = 0; k <= (len - cursor); k++)
-					term_putc('\b');
+				delete_char(line, &len, cursor);
 			}
 			continue;
 		}
@@ -487,14 +505,8 @@ interactive_readline(int fd, char *buf, size_t max_size)
 								}
 								hist_idx--;
 								const char *hist = s_history[hist_idx % SH_HIST_MAX];
-								while (cursor > 0) {
-									term_putc('\b');
-									cursor--;
-								}
-								for (int k = 0; k < len; k++)
-									term_putc(' ');
-								for (int k = 0; k < len; k++)
-									term_putc('\b');
+								term_rewind(line, 0, cursor);
+								erase_tail(line, 0, len);
 								strncpy(line, hist, sizeof(line) - 1);
 								line[sizeof(line) - 1] = '\0';
 								len = strlen(line);
@@ -510,14 +522,8 @@ interactive_readline(int fd, char *buf, size_t max_size)
 								hist_idx++;
 								const char *src = (hist_idx == s_history_count) ?
 								    saved_line : s_history[hist_idx % SH_HIST_MAX];
-								while (cursor > 0) {
-									term_putc('\b');
-									cursor--;
-								}
-								for (int k = 0; k < len; k++)
-									term_putc(' ');
-								for (int k = 0; k < len; k++)
-									term_putc('\b');
+								term_rewind(line, 0, cursor);
+								erase_tail(line, 0, len);
 								strncpy(line, src, sizeof(line) - 1);
 								line[sizeof(line) - 1] = '\0';
 								len = strlen(line);
@@ -531,7 +537,7 @@ interactive_readline(int fd, char *buf, size_t max_size)
 						if ((seq[0] == '[' || seq[0] == 'O') && seq[1] == 'D') {
 							if (cursor > 0) {
 								term_putc('\b');
-								cursor--;
+								cursor = prev_char(line, cursor);
 							}
 							continue;
 						}
@@ -539,8 +545,9 @@ interactive_readline(int fd, char *buf, size_t max_size)
 						/* Right Arrow */
 						if ((seq[0] == '[' || seq[0] == 'O') && seq[1] == 'C') {
 							if (cursor < len) {
-								term_putc(line[cursor]);
-								cursor++;
+								int end = next_char(line, cursor);
+								term_write(line + cursor, end - cursor);
+								cursor = end;
 							}
 							continue;
 						}
@@ -548,10 +555,8 @@ interactive_readline(int fd, char *buf, size_t max_size)
 						/* Home */
 						if ((seq[0] == '[' && (seq[1] == 'H' || (seq[1] == '1' && seq[2] == '~') || (seq[1] == '7' && seq[2] == '~'))) ||
 						    (seq[0] == 'O' && seq[1] == 'H')) {
-							while (cursor > 0) {
-								term_putc('\b');
-								cursor--;
-							}
+							term_rewind(line, 0, cursor);
+							cursor = 0;
 							continue;
 						}
 
@@ -567,15 +572,7 @@ interactive_readline(int fd, char *buf, size_t max_size)
 
 						/* Delete (ESC [ 3 ~) */
 						if (seq[0] == '[' && seq[1] == '3' && seq[2] == '~') {
-							if (cursor < len) {
-								memmove(&line[cursor], &line[cursor + 1], len - cursor - 1);
-								len--;
-								line[len] = '\0';
-								term_write(&line[cursor], len - cursor);
-								term_putc(' ');
-								for (int k = 0; k <= (len - cursor); k++)
-									term_putc('\b');
-							}
+							if (cursor < len) delete_char(line, &len, cursor);
 							continue;
 						}
 					}
@@ -584,30 +581,31 @@ interactive_readline(int fd, char *buf, size_t max_size)
 			continue;
 		}
 
-		/* Regular printable character */
-		if ((unsigned char)c >= 32 && len < (int)sizeof(line) - 2) {
-			if (cursor == len) {
-				line[len++] = c;
-				cursor++;
-				line[len] = '\0';
-				term_putc(c);
-			} else {
-				memmove(&line[cursor + 1], &line[cursor], len - cursor);
-				line[cursor] = c;
-				len++;
-				cursor++;
-				line[len] = '\0';
-				term_write(&line[cursor - 1], len - cursor + 1);
-				for (int k = 0; k < (len - cursor); k++)
-					term_putc('\b');
-			}
+		/* Insert and redraw only once the entire UTF-8 character is available. */
+		unsigned char byte = c;
+		if (!used) {
+			if (byte < 32 || (byte >= 128 && byte < 0xc2) || byte > 0xf4) continue;
+			needed = byte < 128 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
+		}
+		pending[used++] = c;
+		if (used < needed) continue;
+		used = 0;
+		if (len + needed <= (int)sizeof(line) - 2) {
+			memmove(line + cursor + needed, line + cursor, len - cursor + 1);
+			memcpy(line + cursor, pending, needed);
+			len += needed;
+			term_write(line + cursor, len - cursor);
+			cursor += needed;
+			term_rewind(line, cursor, len);
 		}
 	}
 
 	tcsetattr(fd, TCSANOW, &orig_term);
 
-	if ((size_t)len + 2 > max_size)
+	if ((size_t)len + 2 > max_size) {
 		len = (int)max_size - 2;
+		while (len > 0 && (line[len] & 0xc0) == 0x80) len--;
+	}
 
 	memcpy(buf, line, len);
 	buf[len] = '\n';

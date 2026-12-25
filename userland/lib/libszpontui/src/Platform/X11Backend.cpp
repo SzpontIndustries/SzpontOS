@@ -1,9 +1,11 @@
 #include <SzpontUI/Platform/X11Backend.hpp>
+#include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Widgets/Window.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <clocale>
 #include <X11/keysym.h>
 #include <X11/Xlib.h>
+#include <X11/XKBlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <sys/ipc.h>
@@ -11,6 +13,9 @@
 #include <X11/extensions/XShm.h>
 #include <cstdio>
 #include <cstring>
+
+// Exported by the bundled libX11; shares XIM's legacy Latin-2 and UCS tables.
+extern "C" unsigned int KeySymToUcs4(KeySym);
 
 namespace SzpontUI {
 
@@ -88,6 +93,10 @@ bool X11Backend::initialize() {
     if (c_msk) XFreePixmap(dpy_, c_msk);
 
     setlocale(LC_CTYPE, "");
+    int opcode, error, major = XkbMajorVersion, minor = XkbMinorVersion;
+    constexpr unsigned maps = XkbMapNotifyMask | XkbNewKeyboardNotifyMask;
+    if (!XkbQueryExtension(dpy_, &opcode, &xkb_event_, &error, &major, &minor) ||
+        !XkbSelectEvents(dpy_, XkbUseCoreKbd, maps, maps)) xkb_event_ = -1;
     XSetLocaleModifiers("");
     input_method_ = XOpenIM(dpy_, nullptr, nullptr, nullptr);
 
@@ -166,6 +175,10 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
         data->input_context = XCreateIC(static_cast<XIM>(input_method_),
                                         XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
                                         XNClientWindow, x_win, XNFocusWindow, x_win, nullptr);
+        long filter = 0;
+        if (data->input_context && !XGetICValues(static_cast<XIC>(data->input_context),
+                                                  XNFilterEvents, &filter, nullptr))
+            XSelectInput(dpy_, x_win, swa.event_mask | filter);
     }
     windows_[x_win] = data;
     return data;
@@ -503,38 +516,70 @@ static KeyModifiers modifiers(unsigned int state) {
             (state & Mod1Mask) != 0, (state & Mod4Mask) != 0};
 }
 
-static std::string key_text(XKeyEvent &event, XIC input_context, KeySym &symbol) {
-    char buffer[128]{};
-    if (input_context) {
-        Status status;
-        int length = Xutf8LookupString(input_context, &event, buffer, sizeof(buffer), &symbol, &status);
-        if (status == XLookupChars || status == XLookupBoth)
-            return std::string(buffer, static_cast<size_t>(length));
-        if (symbol != NoSymbol) return {};
+static KeyModifiers lookup_key(XKeyEvent &event, KeySym &symbol) {
+    unsigned consumed = 0;
+    if (event.keycode)
+        XkbLookupKeySym(event.display, event.keycode, event.state, &consumed, &symbol);
+    // Only remove modifiers used by this key's XKB type. Keep Shift for selection.
+    return modifiers(event.state & ~(consumed & (ControlMask | Mod1Mask | Mod4Mask)));
+}
+
+static std::string symbol_text(KeySym symbol, KeySym &dead) {
+    if (IsModifierKey(symbol)) return {};
+    if (symbol == XK_dead_acute || symbol == XK_dead_ogonek ||
+        symbol == XK_dead_abovedot || symbol == XK_dead_stroke) {
+        dead = symbol;
+        return {};
     }
-    int length = XLookupString(&event, buffer, sizeof(buffer), &symbol, nullptr);
-    std::string text;
-    unsigned long codepoint = symbol & 0xffffff;
-    if (!length && (symbol & 0xff000000) == 0x01000000 && codepoint <= 0x10ffff) {
-        if (codepoint < 0x80) return std::string(1, static_cast<char>(codepoint));
-        if (codepoint < 0x800) text += static_cast<char>(0xc0 | (codepoint >> 6));
-        else {
-            if (codepoint >= 0x10000) {
-                text += static_cast<char>(0xf0 | (codepoint >> 18));
-                text += static_cast<char>(0x80 | ((codepoint >> 12) & 63));
-            } else {
-                text += static_cast<char>(0xe0 | (codepoint >> 12));
-            }
-            text += static_cast<char>(0x80 | ((codepoint >> 6) & 63));
+    unsigned cp = KeySymToUcs4(symbol);
+    if (symbol >= XK_KP_0 && symbol <= XK_KP_9) cp = '0' + symbol - XK_KP_0;
+    if (symbol >= XK_KP_Multiply && symbol <= XK_KP_Divide) cp = symbol & 0x7f;
+    if (symbol == XK_KP_Space) cp = ' ';
+    if (symbol == XK_KP_Equal) cp = '=';
+    if (dead) {
+        static constexpr struct { KeySym key; const char *base; const char32_t *result; } accents[] = {
+            {XK_dead_acute, "ACENOSZacenosz ", U"ÁĆÉŃÓŚŹáćéńóśź´"},
+            {XK_dead_ogonek, "AEae ", U"ĄĘąę˛"}, {XK_dead_abovedot, "Zz ", U"Żż˙"},
+            {XK_dead_stroke, "Ll ", U"Łł/"}
+        };
+        for (auto &accent : accents) {
+            if (dead != accent.key || !cp || cp >= 128) continue;
+            if (auto p = std::strchr(accent.base, cp)) cp = accent.result[p - accent.base];
         }
-        text += static_cast<char>(0x80 | (codepoint & 63));
+        dead = NoSymbol;
     }
-    for (int i = 0; i < length; ++i) {
-        auto byte = static_cast<unsigned char>(buffer[i]);
-        if (byte >= 128) text += static_cast<char>(0xc0 | (byte >> 6));
-        text += byte >= 128 ? static_cast<char>(0x80 | (byte & 63)) : buffer[i];
+    return cp >= 32 && cp != 127 ? Utf8::encode(cp) : std::string{};
+}
+
+static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbol) {
+    if (auto ic = static_cast<XIC>(data.input_context)) {
+        std::string buffer(64, '\0');
+        for (;;) {
+            Status status = XLookupNone;
+            KeySym result = NoSymbol;
+            int n = Xutf8LookupString(ic, &event, buffer.data(), static_cast<int>(buffer.size()), &result, &status);
+            if (status == XBufferOverflow && n > static_cast<int>(buffer.size()) && n <= 1024 * 1024) {
+                buffer.resize(n);
+                continue;
+            }
+            if (status == XLookupNone || status == XBufferOverflow) {
+                symbol = NoSymbol;
+                return {};
+            }
+            if (status == XLookupChars) symbol = NoSymbol;
+            else if (result != NoSymbol) symbol = result;
+            if ((status == XLookupChars || status == XLookupBoth) && n > 0 &&
+                static_cast<size_t>(n) <= buffer.size()) {
+                buffer.resize(n);
+                if (Utf8::valid(buffer)) {
+                    data.dead_key = NoSymbol;
+                    return buffer;
+                }
+            }
+            break;
+        }
     }
-    return text;
+    return symbol_text(symbol, data.dead_key);
 }
 
 void X11Backend::pump_events() {
@@ -543,6 +588,13 @@ void X11Backend::pump_events() {
     while (XPending(dpy_) > 0) {
         XEvent xev;
         XNextEvent(dpy_, &xev);
+
+        if (xev.type == MappingNotify || xev.type == xkb_event_) {
+            if (xev.type == MappingNotify) XRefreshKeyboardMapping(&xev.xmapping);
+            else XkbRefreshKeyboardMapping(&reinterpret_cast<XkbEvent *>(&xev)->map);
+            for (auto &entry : windows_) entry.second->dead_key = NoSymbol;
+            continue;
+        }
 
         if (xev.type == SelectionRequest && xev.xselectionrequest.selection == clipboard_) {
             const auto &request = xev.xselectionrequest;
@@ -682,15 +734,19 @@ void X11Backend::pump_events() {
             }
             case KeyPress: {
                 KeySym symbol = NoSymbol;
-                auto contents = key_text(xev.xkey, static_cast<XIC>(data->input_context), symbol);
+                auto mods = lookup_key(xev.xkey, symbol);
+                auto contents = key_text(xev.xkey, *data, symbol);
+                if (symbol == NoSymbol && contents.empty()) break;
+                if (symbol == NoSymbol) mods = {};
                 KeyEvent ke(EventType::KeyDown, xev.xkey.keycode, static_cast<uint32_t>(symbol),
-                            std::move(contents), modifiers(xev.xkey.state));
+                            std::move(contents), mods);
                 ui_win->handle_backend_event(ke);
                 break;
             }
             case KeyRelease: {
-                KeyEvent ke(EventType::KeyUp, xev.xkey.keycode, XLookupKeysym(&xev.xkey, 0),
-                            {}, modifiers(xev.xkey.state));
+                KeySym symbol = NoSymbol;
+                auto mods = lookup_key(xev.xkey, symbol);
+                KeyEvent ke(EventType::KeyUp, xev.xkey.keycode, symbol, {}, mods);
                 ui_win->handle_backend_event(ke);
                 break;
             }
@@ -701,6 +757,7 @@ void X11Backend::pump_events() {
                 break;
             }
             case FocusOut: {
+                data->dead_key = NoSymbol;
                 if (data->input_context) XUnsetICFocus(static_cast<XIC>(data->input_context));
                 Event fe(EventType::LostFocus);
                 ui_win->handle_backend_event(fe);

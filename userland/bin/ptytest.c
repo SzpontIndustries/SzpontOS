@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdbool.h>
+#include <termios.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
 
@@ -33,6 +34,9 @@ int main(int argc, char *argv[]) {
     }
 
     int pts_num = 0;
+    int unlock = 0;
+    if (ioctl(master_fd, TIOCGPTN, &pts_num) < 0 || ioctl(master_fd, TIOCSPTLCK, &unlock) < 0)
+        return 1;
 
     char pts_path[32];
     snprintf(pts_path, sizeof(pts_path), "/dev/pts%d", pts_num);
@@ -41,10 +45,6 @@ int main(int argc, char *argv[]) {
     int slave_fd = open(pts_path, O_RDWR);
     if (slave_fd < 0) {
         snprintf(pts_path, sizeof(pts_path), "/dev/pts/%d", pts_num);
-        slave_fd = open(pts_path, O_RDWR);
-    }
-    if (slave_fd < 0) {
-        snprintf(pts_path, sizeof(pts_path), "/dev/pts0");
         slave_fd = open(pts_path, O_RDWR);
     }
 
@@ -57,8 +57,14 @@ int main(int argc, char *argv[]) {
     printf("  Allocated master fd=%d, slave=%s (fd=%d)\n", master_fd, pts_path, slave_fd);
 
     /* 3. Master -> Slave communication */
-    const char *ping = "HELLO_FROM_MASTER";
-    if (write(master_fd, ping, strlen(ping)) <= 0) {
+    struct termios settings;
+    if (tcgetattr(slave_fd, &settings) < 0) return 1;
+    settings.c_lflag &= ~ECHO;
+    settings.c_lflag |= ICANON;
+    if (tcsetattr(slave_fd, TCSANOW, &settings) < 0) return 1;
+    const char *ping = "ąćęłńóśźżĄĆĘŁŃÓŚŹŻ\n";
+    const char *input = "ąćęłńóśźżĄĆĘŁŃÓŚŹą\177Ż\n";
+    if (write(master_fd, input, strlen(input)) != (ssize_t)strlen(input)) {
         fprintf(stderr, "ptytest: master write failed\n");
         close(master_fd);
         close(slave_fd);

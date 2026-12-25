@@ -1,4 +1,6 @@
 #include "TerminalSession.hpp"
+#include <SzpontUI/Core/Utf8.hpp>
+#include <wctype.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -56,26 +58,6 @@ uint32_t color_256(int idx) {
                (static_cast<uint32_t>(gray) << 8) | gray;
     }
     return DEFAULT_FG_COLOR;
-}
-
-std::string encode_utf8(uint32_t cp) {
-    std::string out;
-    if (cp < 0x80) {
-        out += static_cast<char>(cp);
-    } else if (cp < 0x800) {
-        out += static_cast<char>(0xC0 | (cp >> 6));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp < 0x10000) {
-        out += static_cast<char>(0xE0 | (cp >> 12));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    } else if (cp <= 0x10FFFF) {
-        out += static_cast<char>(0xF0 | (cp >> 18));
-        out += static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
-        out += static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
-        out += static_cast<char>(0x80 | (cp & 0x3F));
-    }
-    return out;
 }
 
 bool is_word_char(uint32_t cp) {
@@ -230,6 +212,8 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
 }
 
 void TerminalSession::close_session() {
+    pending_input_.clear();
+    input_offset_ = 0;
     if (master_fd_ >= 0) {
         close(master_fd_);
         master_fd_ = -1;
@@ -273,6 +257,12 @@ bool TerminalSession::read_pty() {
             break;
         }
     }
+    if (eof_or_err && utf8_rem_) {
+        utf8_rem_ = 0;
+        put_codepoint(0xfffd);
+        read_any = true;
+    }
+    if (read_any) flush_input();
     if (read_any && on_dirty) on_dirty();
     if (eof_or_err) {
         check_exited();
@@ -282,6 +272,7 @@ bool TerminalSession::read_pty() {
 
 bool TerminalSession::check_exited() {
     if (!alive_ || child_pid_ <= 1) return !alive_;
+    flush_input(); // Also retry a blocked paste when the child produces no output.
     int status = 0;
     pid_t res = waitpid(child_pid_, &status, WNOHANG);
     if (res == child_pid_) {
@@ -293,19 +284,28 @@ bool TerminalSession::check_exited() {
     return false;
 }
 
-void TerminalSession::write_input(std::string_view data) {
-    if (master_fd_ < 0 || data.empty()) return;
-    size_t off = 0;
-    while (off < data.size()) {
-        ssize_t n = write(master_fd_, data.data() + off, data.size() - off);
+void TerminalSession::flush_input() {
+    while (input_offset_ < pending_input_.size()) {
+        ssize_t n = write(master_fd_, pending_input_.data() + input_offset_,
+                          std::min<size_t>(4096, pending_input_.size() - input_offset_));
         if (n > 0) {
-            off += static_cast<size_t>(n);
-        } else if (errno == EINTR) {
+            input_offset_ += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
             continue;
+        } else if (!n || errno == EAGAIN || errno == EWOULDBLOCK) {
+            return;
         } else {
             break;
         }
     }
+    pending_input_.clear();
+    input_offset_ = 0;
+}
+
+void TerminalSession::write_input(std::string_view data) {
+    if (master_fd_ < 0 || data.empty()) return;
+    pending_input_.append(data);
+    flush_input();
     if (scroll_offset_ != 0) {
         scroll_offset_ = 0;
         if (on_dirty) on_dirty();
@@ -741,7 +741,11 @@ void TerminalSession::put_byte(uint8_t byte) {
         if (utf8_rem_ > 0) {
             if ((byte & 0xC0) == 0x80) {
                 utf8_cp_ = (utf8_cp_ << 6) | (byte & 0x3F);
-                if (--utf8_rem_ == 0) put_codepoint(utf8_cp_);
+                if (--utf8_rem_ == 0) {
+                    bool invalid = utf8_cp_ < utf8_min_ || utf8_cp_ > 0x10ffff ||
+                                   (utf8_cp_ >= 0xd800 && utf8_cp_ <= 0xdfff);
+                    put_codepoint(invalid ? 0xfffd : utf8_cp_);
+                }
                 return;
             }
             utf8_rem_ = 0;
@@ -769,15 +773,20 @@ void TerminalSession::put_byte(uint8_t byte) {
             // Ignored
         } else if (byte >= 32 && byte < 127) {
             put_codepoint(byte);
-        } else if ((byte & 0xE0) == 0xC0) {
+        } else if (byte >= 0xc2 && byte <= 0xdf) {
+            utf8_min_ = 0x80;
             utf8_cp_ = byte & 0x1F;
             utf8_rem_ = 1;
         } else if ((byte & 0xF0) == 0xE0) {
+            utf8_min_ = 0x800;
             utf8_cp_ = byte & 0x0F;
             utf8_rem_ = 2;
-        } else if ((byte & 0xF8) == 0xF0) {
+        } else if (byte >= 0xf0 && byte <= 0xf4) {
+            utf8_min_ = 0x10000;
             utf8_cp_ = byte & 0x07;
             utf8_rem_ = 3;
+        } else if (byte >= 128) {
+            put_codepoint(0xfffd);
         }
         return;
     }
@@ -901,7 +910,7 @@ std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
         std::string line_str;
         for (int c = c0; c <= c1; ++c) {
             uint32_t cp = (*row)[c].codepoint;
-            line_str += encode_utf8(cp >= 32 ? cp : ' ');
+            line_str += SzpontUI::Utf8::encode(cp >= 32 ? cp : ' ');
         }
         while (!line_str.empty() && line_str.back() == ' ') line_str.pop_back();
         out += line_str;
@@ -925,19 +934,25 @@ std::pair<TermCoord, TermCoord> TerminalSession::word_bounds_at(int abs_line, in
 
 std::vector<SearchMatch> TerminalSession::search(std::string_view query) const {
     std::vector<SearchMatch> matches;
-    if (query.empty()) return matches;
-    std::string q_lower(query);
-    for (char &c : q_lower) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (query.empty() || !SzpontUI::Utf8::valid(query)) return matches;
+    std::u32string q_lower;
+    for (size_t i = 0; i < query.size();) {
+        auto lead = static_cast<unsigned char>(query[i++]);
+        unsigned cp = lead < 128 ? lead : lead & (lead < 224 ? 31 : lead < 240 ? 15 : 7);
+        while (i < query.size() && SzpontUI::Utf8::continuation(query[i]))
+            cp = (cp << 6) | (query[i++] & 63);
+        q_lower += static_cast<char32_t>(towlower(cp));
+    }
 
     const int n = total_lines();
     for (int line = 0; line < n; ++line) {
         const auto *row = row_at(line);
         if (!row) continue;
-        std::string line_lower;
+        std::u32string line_lower;
         line_lower.reserve(row->size());
         for (const auto &cell : *row) {
             uint32_t cp = cell.codepoint;
-            line_lower += cp < 128 ? static_cast<char>(tolower(static_cast<unsigned char>(cp))) : '?';
+            line_lower += static_cast<char32_t>(towlower(cp));
         }
         size_t pos = 0;
         while ((pos = line_lower.find(q_lower, pos)) != std::string::npos) {

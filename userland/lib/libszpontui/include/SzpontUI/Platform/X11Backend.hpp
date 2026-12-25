@@ -27,6 +27,7 @@ struct X11WindowData {
     void *shm_info{nullptr};
     char *shmaddr{nullptr};
     void *input_context{nullptr};
+    unsigned long dead_key{0};
 };
 
 class X11Backend : public IPlatformBackend {
@@ -87,6 +88,7 @@ private:
     unsigned long default_cursor_{0};
     bool has_shm_{false};
     void *input_method_{nullptr};
+    int xkb_event_{-1};
     unsigned long clipboard_{0}, utf8_{0}, targets_{0}, clipboard_data_{0}, incr_{0};
     Window_X11 clipboard_owner_{0};
     Window_X11 clipboard_requestor_{0};

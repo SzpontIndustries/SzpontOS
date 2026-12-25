@@ -164,6 +164,10 @@ private:
     bool csi_space_{false};
     std::string osc_buf_;
 
+    std::string pending_input_;
+    size_t input_offset_{0};
+    void flush_input();
+    uint32_t utf8_min_{0};
     uint32_t utf8_cp_{0};
     int utf8_rem_{0};
 

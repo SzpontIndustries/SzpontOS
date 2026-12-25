@@ -25,12 +25,6 @@ Color brighten_bold(Color c) {
         c.a);
 }
 
-std::string encode_key_utf8(uint32_t sym, const std::string &text) {
-    if (!text.empty()) return text;
-    if (sym >= 0x20 && sym <= 0x7E) return std::string(1, static_cast<char>(sym));
-    return {};
-}
-
 } // namespace
 
 TerminalWidget::TerminalWidget(Window &window, std::vector<std::string> initial_exec,
@@ -1057,12 +1051,9 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         else if (sym == '[') seq = std::string(1, 0x1B);
         else if (sym == '\\') seq = std::string(1, 0x1C);
         else if (sym == ']') seq = std::string(1, 0x1D);
-    } else {
-        auto txt = encode_key_utf8(sym, event.text());
-        if (!txt.empty()) {
-            if (alt) seq = "\033" + txt;
-            else seq = txt;
-        }
+    } else if (!event.text().empty()) {
+        if (alt) seq = "\033";
+        seq += event.text();
     }
 
     if (!seq.empty()) {
