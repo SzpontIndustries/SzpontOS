@@ -600,6 +600,24 @@ def check_cli_inode(root, phase, path, expected=None, *, replace=False):
         raise RuntimeError(f"{diagnostic_name(phase)} boot: {diagnostic_name(path)}: {exc}") from exc
 
 
+def check_cli_files(root, phase, previous, *, check_document, check_settings_directory):
+    """Validate one offline CLI snapshot and return both inode numbers for the next boot."""
+    if check_document is not None:
+        check_document(root, phase)
+    if check_settings_directory is not None:
+        check_settings_directory(root, phase)
+    profile = "/home/szpont/.config/szpontos/appearance.conf"
+    profile_stat = inode(root, profile)
+    require(profile_stat[1:5] == ("regular", 0o600, 1000, 1000),
+            f"{phase} boot: persistent metadata: {profile}")
+    appearance = (b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
+                  if phase == "first" else
+                  b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n")
+    stream_persistent_bytes(root, phase, profile, appearance, size=inode_size(profile_stat[5]))
+    return {path: check_cli_inode(root, phase, path, previous.get(path), replace=phase == "second")
+            for path in ("/home/szpont/Documents/cli-check.txt", profile)}
+
+
 def boot_check(build, image, folder, parts, code, template, *, check_document=None,
                check_settings_directory=None):
     separate_home = len(parts) == 3
@@ -708,28 +726,10 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
             check_ext2(extracted)
             paths = []
             if not separate_home:
-                if check_document is not None:
-                    check_document(extracted, phase)
-                if check_settings_directory is not None:
-                    check_settings_directory(extracted, phase)
+                inode_state = check_cli_files(extracted, phase, inode_state, check_document=check_document,
+                                              check_settings_directory=check_settings_directory)
                 if phase == "first":
                     check_replacement_counts(replacements)
-                profile = "/home/szpont/.config/szpontos/appearance.conf"
-                profile_stat = inode(extracted, profile)
-                require(profile_stat[1:5] == ("regular", 0o600, 1000, 1000),
-                        f"{phase} boot: persistent metadata: {profile}")
-                appearance = (b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
-                              if phase == "first" else
-                              b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n")
-                paths.append((profile, appearance, inode_size(profile_stat[5])))
-                document = "/home/szpont/Documents/cli-check.txt"
-                for persistent_path in (document, profile):
-                    try:
-                        inode_state[persistent_path] = check_cli_inode(
-                            extracted, phase, persistent_path, inode_state.get(persistent_path),
-                            replace=phase == "second")
-                    except RuntimeError:
-                        raise
                 paths.append(("/home/szpont/rename-check/document.txt", b"X" * 8193, None))
                 retry = "/home/szpont/rename-check/retry.txt"
                 retry_stat = inode(extracted, retry)

@@ -11,6 +11,7 @@ from unittest.mock import ANY, Mock, call, patch
 
 import disk_test
 import make_ext2_disk as generator
+import test_installer_uefi as installer
 import test_uefi
 from disk_test import MIB, assemble_image, fingerprint, sparse_copy, sparse_range
 from image_integrity import image_baseline, image_diagnostics, range_fingerprint
@@ -168,6 +169,113 @@ class PersistentBytesTests(unittest.TestCase):
                 disk_test.stream_persistent_bytes(self.image, "second", "/document", b"X" * 8193, size=size)
             self.assertEqual(str(error.exception), f"second boot: persistent bytes: /document: {reason}: "
                              f"expected=8193 actual{actual} first differing byte offset={offset}")
+
+
+class CliExt2Tests(unittest.TestCase):
+    document = "/home/szpont/Documents/cli-check.txt"
+    profile = "/home/szpont/.config/szpontos/appearance.conf"
+    draft = "Zażółć gęślą jaźń\nWersja 1\n".encode("utf-8")
+    updated = "Zażółć gęślą jaźń\nSzpontOS\n".encode("utf-8")
+    light = b"theme=light\nscale=125\nwallpaper=\ntaskbar_align=center\n"
+    dark = b"theme=dark\nscale=150\nwallpaper=\ntaskbar_align=right\n"
+
+    def edit(self, *commands):
+        result = disk_test.run("debugfs", "-w", "-f", "-", self.image, cwd=self.image.parent,
+                               input="\n".join(commands) + "\n", text=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        disk_test.check_debugfs_errors(result.stderr, "-w")
+
+    def write(self, path, data, *, replace=False):
+        self.image.with_name("payload").write_bytes(data)
+        target = path + ".new" if replace else path
+        commands = [f"write payload {target}", f"set_inode_field {target} mode 0100600",
+                    f"set_inode_field {target} uid 1000", f"set_inode_field {target} gid 1000"]
+        if replace:
+            # Allocate before freeing the old inode. debugfs link/unlink leave links_count alone.
+            commands.extend([f"rm {path}", f"link {target} {path}", f"unlink {target}"])
+        self.edit(*commands)
+
+    def check(self, phase, previous):
+        return disk_test.check_cli_files(self.image, phase, previous,
+                                         check_document=installer.check_cli_document,
+                                         check_settings_directory=installer.check_cli_settings_directory)
+
+    def setUp(self):
+        self.image = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "root.img"
+        disk_test.run("mke2fs", "-q", "-t", "ext2", "-F", self.image, "8M", stdout=subprocess.DEVNULL)
+        self.edit("mkdir /home", "mkdir /home/szpont", "mkdir /home/szpont/Documents",
+                  "mkdir /home/szpont/.config", "mkdir /home/szpont/.config/szpontos")
+        self.write(self.document, self.draft)
+        self.write(self.profile, self.light)
+        self.first = self.check("first", {})
+
+    def update(self):
+        self.write(self.document, self.updated, replace=True)
+        self.write(self.profile, self.dark, replace=True)
+        return self.check("second", self.first)
+
+    def test_three_phases(self):
+        second = self.update()
+        for path in (self.document, self.profile):
+            self.assertNotEqual(self.first[path], second[path])
+        self.assertEqual(self.check("third", second), second)
+        disk_test.check_ext2(self.image)
+
+    def test_stale_document(self):
+        self.write(self.document, self.draft, replace=True)
+        self.write(self.profile, self.dark, replace=True)
+        with self.assertRaises(RuntimeError) as error:
+            self.check("second", self.first)
+        self.assertIn(f"second boot: {self.document}:", str(error.exception))
+        self.assertIn(f"first differing byte offset={self.updated.index(b'S')}", str(error.exception))
+
+    def test_changed_utf8_continuation_byte(self):
+        second = self.update()
+        self.write(self.document, self.updated.replace("ż".encode(), "ź".encode()), replace=True)
+        with self.assertRaises(RuntimeError) as error:
+            self.check("third", second)
+        self.assertIn(f"third boot: {self.document}:", str(error.exception))
+        self.assertRegex(str(error.exception), r"first differing byte offset=3$")
+
+    def test_rolled_back_settings(self):
+        second = self.update()
+        self.write(self.profile, self.light, replace=True)
+        with self.assertRaises(RuntimeError) as error:
+            self.check("third", second)
+        self.assertIn(f"third boot: persistent bytes: {self.profile}:", str(error.exception))
+        self.assertRegex(str(error.exception), r"first differing byte offset=6$")
+
+    def test_inode_transitions(self):
+        second = self.update()
+        # Replay the update without writing: correct bytes alone must not suffice.
+        with self.assertRaisesRegex(RuntimeError, f"second boot: {self.document}: inode was not replaced"):
+            self.check("second", second)
+        self.write(self.profile, self.dark, replace=True)
+        with self.assertRaisesRegex(RuntimeError, f"third boot: {self.profile}: inode expected"):
+            self.check("third", second)
+
+    def test_wrong_metadata(self):
+        second = self.update()
+        self.edit(f"link {self.profile} /home/alias", f"set_inode_field {self.profile} links_count 2")
+        with self.assertRaisesRegex(RuntimeError, f"third boot: {self.profile}: Links expected 1"):
+            self.check("third", second)
+        self.edit("rm /home/alias")
+        self.edit(f"set_inode_field {self.profile} uid 0")
+        with self.assertRaisesRegex(RuntimeError, f"third boot: persistent metadata: {self.profile}"):
+            self.check("third", second)
+        self.edit(f"set_inode_field {self.profile} uid 1000", f"set_inode_field {self.document} mode 0100640")
+        with self.assertRaisesRegex(RuntimeError, f"third boot: {self.document}: expected regular 0600"):
+            self.check("third", second)
+
+    def test_temporary_entries(self):
+        for path in (self.document + ".new", "/home/szpont/.config/szpontos/.szpont-AB12_-"):
+            with self.subTest(path=path):
+                self.write(path, b"partial")
+                with self.assertRaises(RuntimeError) as error:
+                    self.check("first", {})
+                self.assertIn("first boot:", str(error.exception))
+                self.assertIn(path, str(error.exception))
+                self.edit(f"rm {path}")
 
 
 class BootIntegrityTests(unittest.TestCase):

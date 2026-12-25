@@ -234,6 +234,25 @@ i logu. Dla `--cli-from-desktop` są to `build/uefi-4cpu-installer-cli-from-desk
 
 ### Trzy rozruchy CLI i atomowa aktualizacja ustawień oraz dokumentu UTF-8
 
+`make check-installer-cli-ext2-host` (także w `make check-installer-m3-host`)
+wymaga Pythona 3 i narzędzi `mke2fs`, `debugfs`, `e2fsck` z e2fsprogs. Test
+tworzy tymczasowy obraz Ext2 o rozmiarze 8 MiB bez montowania, roota i QEMU.
+Po każdym etapie uruchamia te same kontrole offline co test UEFI:
+
+1. `first`: `/home/szpont/Documents/cli-check.txt` zawiera dokładne bajty UTF-8
+   `Zażółć gęślą jaźń\nWersja 1\n`, a `/home/szpont/.config/szpontos/appearance.conf`
+   ma motyw `light`, skalę `125`, pustą tapetę i wyrównanie `center`.
+2. `second`: drugi wiersz dokumentu zmienia się na `SzpontOS\n`, ustawienia na
+   `dark`, `150`, pustą tapetę i `right`. `debugfs` tworzy każdy nowy plik przed
+   usunięciem starego, więc oba numery inode muszą się zmienić.
+3. `third`: bez zapisu oba pliki zachowują bajty i numery inode z `second`.
+
+W każdej fazie wymagane są zwykłe pliki `0600`, `1000:1000`, z jednym dowiązaniem,
+bez `cli-check.txt.new` ani `.szpont-XXXXXX`. Wynik `OK` oznacza także czysty
+`e2fsck -fn` oraz wykrycie celowych naruszeń tych warunków. Przy różnicy treści
+komunikat podaje fazę, ścieżkę i `first differing byte offset` liczony od zera:
+zamiana `ż` na `ź` w pierwszym wierszu daje offset 3, cofnięcie motywu daje 6.
+
 Po każdym rozruchu `stream_debugfs` porównuje wynik `debugfs cat` z wzorcem
 w pamięci. Czyta stdout fragmentami do 8192 bajtów, łącznie najwyżej o jeden
 bajt więcej niż długość wzorca (8194 dla dokumentu `rename-check/document.txt`).

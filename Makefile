@@ -146,7 +146,11 @@ check-homecheck-host:
 		cc "$$tmp/homecheck.o" "$$tmp/test.o" -Wl,--wrap=setuid,--wrap=setgid,--wrap=getuid,--wrap=geteuid,--wrap=getgid,--wrap=getegid,--wrap=fchown,--wrap=fstat,--wrap=statfs -o "$$tmp/test"; \
 		( cd "$$tmp" && ./test utf8-crash )
 
-check-installer-m3-host: check-rename-fsync-host check-homecheck-host
+.PHONY: check-installer-cli-ext2-host
+check-installer-cli-ext2-host:
+	@python3 scripts/test_disk_images.py CliExt2Tests
+
+check-installer-m3-host: check-rename-fsync-host check-homecheck-host check-installer-cli-ext2-host
 	@python3 scripts/test_installer_m3.py
 
 check-partitions-host:
