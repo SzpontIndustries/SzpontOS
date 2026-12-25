@@ -1824,7 +1824,7 @@ def interruption_case(iso, folder, code, template, name, stop):
             check_rescue(guest, f"[BOOT] Cannot mount /dev/sdb2 on /newroot for PARTUUID={guid} "
                                 "(Read-only file system); using rescue")
         elif stop == COMMIT_STOP:
-            check_rescue(guest, f"[BOOT] Missing or invalid {MARKER} for PARTUUID={guid}; using rescue")
+            check_rescue(guest, f"[BOOT] missing {MARKER} for PARTUUID={guid}; using rescue")
         else:
             check_disk_boot(guest, guid, "/dev/sdb2")
     if stop == COPY_STOP:
@@ -1884,14 +1884,16 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                 if disk_boot:
                     check_disk_boot(guest, guid, "/dev/sda2")
                 elif metadata and metadata.path in ("/bin", INIT):
-                    kind = "directory" if metadata.path == "/bin" else "executable"
-                    check_rescue(guest, f"[BOOT] Missing or invalid {kind} {metadata.path}; using rescue")
+                    category = "invalid metadata" if metadata.path == "/bin" else "invalid metadata or content"
+                    check_rescue(guest, f"[BOOT] {category} {metadata.path}; using rescue")
                 elif name == "library":
                     library = library_entry(case)[0]
-                    check_rescue(guest, f"[BOOT] Missing or invalid library {library}; using rescue")
+                    category = "missing" if case == "missing-library" else "invalid"
+                    check_rescue(guest, f"[BOOT] {category} library {library}; using rescue")
                 else:
                     rejected = metadata.path if metadata else ("/etc" if case == "etc-symlink" else path)
-                    check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")
+                    category = "missing" if case == "missing" else "invalid"
+                    check_rescue(guest, f"[BOOT] {category} {rejected} for PARTUUID={guid}; using rescue")
             if name in ("fstab", "library") and not disk_boot:
                 with rejected_root(candidate, parts[1], f"{name}-{case}") as snapshot:
                     if name == "fstab":

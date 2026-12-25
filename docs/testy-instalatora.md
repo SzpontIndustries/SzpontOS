@@ -589,9 +589,17 @@ sprawdza treść i uprawnienia `/etc/rc` (`root:root`, `0755`) i dostępność n
 Przed przeniesieniem montowań i `pivot_root` PID 1 wymaga rzeczywistego katalogu `/bin`
 i zwykłego, niepustego, wykonywalnego pliku `/bin/init`. Oba muszą należeć do `root:root`
 i nie mogą pozwalać na zapis grupie ani pozostałym użytkownikom. Dowiązanie lub błędne
-metadane katalogu skutkują komunikatem `[BOOT] Missing or invalid directory /bin; using rescue`,
-a błąd pliku — `[BOOT] Missing or invalid executable /bin/init; using rescue`. Test wyklucza
-`Starting /bin/init from`. PID 1 odmontowuje odrzuconą partycję, a powłoka rescue działa
+metadane katalogu skutkują komunikatem `[BOOT] invalid metadata /bin; using rescue`,
+a błąd metadanych lub pusty plik — `[BOOT] invalid metadata or content /bin/init; using rescue`.
+Brak, błędne metadane/zawartość i błąd odczytu są raportowane osobno wraz ze ścieżką.
+Niepoprawny ELF ujawniony przez `execve` daje kategorię `invalid content` dla `/bin/init`.
+Dotyczy to `/etc`, znacznika instalacji, `fstab` i bibliotek startowych; brak znacznika daje
+`[BOOT] missing /etc/szpontinstall.commit for PARTUUID=…; using rescue`, a wadliwy wpis
+`fstab` — `[BOOT] invalid /etc/fstab for PARTUUID=…; using rescue`. Testy UEFI sprawdzają
+reprezentatywne braki i błędne metadane/zawartość; odmowa montowania nieczystego Ext2
+sprawdza osobno diagnostykę błędu I/O przed walidacją metadanych. Test wyklucza
+`Starting /bin/init from`.
+PID 1 odmontowuje odrzuconą partycję, a powłoka rescue działa
 z `/` na ramfs, bez zamontowanego Ext2.
 
 `make check-uefi` sprawdza m.in. granicę 16 i 17 dowiązań. Osobny przypadek `bad-library`

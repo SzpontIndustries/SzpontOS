@@ -239,7 +239,7 @@ class CommitInterruption(unittest.TestCase):
                                                    f'SZPONTINSTALL_TEST: {installer.COMMIT_STOP}'))
         uefi = mocks['UefiGuest'].return_value
         guest = uefi.__enter__.return_value
-        guest.boot = (f'[BOOT] Missing or invalid {installer.MARKER} for PARTUUID=original; using rescue\n'
+        guest.boot = (f'[BOOT] missing {installer.MARKER} for PARTUUID=original; using rescue\n'
                       f'{disk_test.RESCUE_HELP}')
         guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
         with original.open('wb') as disk:

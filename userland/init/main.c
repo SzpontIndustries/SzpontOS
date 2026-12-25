@@ -43,7 +43,7 @@ static bool is_boot_directory(const char *path) {
 
 /* Only pass verified directory prefixes to lstat/readlink: following even
  * an intermediate absolute link in the live namespace could reach ramfs. */
-static bool valid_boot_library(const char *library) {
+static bool valid_boot_library(const char *library, identity_status_t *failure) {
     char path[256] = "/newroot/";
     char *name = path + strlen(path);
     if (strlen(path) + strlen(library) >= sizeof(path)) return false;
@@ -59,37 +59,51 @@ static bool valid_boot_library(const char *library) {
             if (++depth > 64 || !*part) return false;
             slash = strchr(part, '/');
             if (slash) *slash = 0;
-            if (lstat(path, &st)) return false;
+            if (lstat(path, &st)) { *failure = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO; return false; }
             if (S_ISLNK(st.st_mode)) break;
-            if (!slash) return valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode) &&
-                               S_ISREG(st.st_mode) && st.st_size > 0;
-            if (!valid_boot_directory_metadata(&st)) return false;
+            if (!slash) {
+                bool valid = valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode) && S_ISREG(st.st_mode) && st.st_size > 0;
+                if (!valid) *failure = IDENTITY_INVALID;
+                return valid;
+            }
+            if (!valid_boot_directory_metadata(&st)) { *failure = IDENTITY_INVALID; return false; }
             *slash = '/';
             part = slash + 1;
         }
 
         /* The hop budget also bounds cycles, including growing suffixes. */
-        if (++hops > 16) return false;
+        if (++hops > 16) { *failure = IDENTITY_INVALID; return false; }
         char target[256], expanded[256];
         ssize_t len = readlink(path, target, sizeof(target));
-        if (len <= 0 || (size_t)len >= sizeof(target) || len != st.st_size ||
-            memchr(target, 0, len)) return false;
+        if (len < 0) { *failure = IDENTITY_IO; return false; }
+        if (!len || (size_t)len >= sizeof(target) || len != st.st_size || memchr(target, 0, len)) {
+            *failure = IDENTITY_INVALID; return false;
+        }
         target[len] = 0;
         if (slash) *slash = '/';
         size_t prefix = target[0] == '/' ? 0 : (size_t)(part - name);
         memcpy(expanded, name, prefix);
         int n = snprintf(expanded + prefix, sizeof(expanded) - prefix, "%s%s", target, slash ? slash : "");
         if (n < 0 || prefix + n >= sizeof(expanded) || !normalize_library(expanded) ||
-            (size_t)(name - path) + strlen(expanded) >= sizeof(path)) return false;
+            (size_t)(name - path) + strlen(expanded) >= sizeof(path)) { *failure = IDENTITY_INVALID; return false; }
         strcpy(name, expanded);
     }
 }
 
-static const char *invalid_install_path(const char *partuuid) {
-    install_identity_t id = check_install_identity("/newroot", partuuid, IDENTITY_BOOT);
-    if (id.etc != IDENTITY_VALID) return "/etc";
-    if (id.commit != IDENTITY_VALID) return "/" INSTALL_COMMIT_PATH;
-    if (id.fstab != IDENTITY_VALID) return "/" INSTALL_FSTAB_PATH;
+static const char *identity_status_name(identity_status_t status) {
+    switch (status) {
+    case IDENTITY_MISSING: return "missing";
+    case IDENTITY_INVALID: return "invalid";
+    case IDENTITY_IO: return "I/O error reading";
+    default: return "invalid";
+    }
+}
+
+static const char *invalid_install_path(const char *partuuid, identity_status_t *status) {
+    install_identity_t id = check_install_identity("/newroot", partuuid, IDENTITY_INSPECT);
+    if (id.etc != IDENTITY_VALID) { *status = id.etc; return "/etc"; }
+    if (id.commit != IDENTITY_VALID) { *status = id.commit; return "/" INSTALL_COMMIT_PATH; }
+    if (id.fstab != IDENTITY_VALID) { *status = id.fstab; return "/" INSTALL_FSTAB_PATH; }
     return NULL;
 }
 
@@ -174,28 +188,42 @@ static void boot_system_root(char *argv[]) {
                 device, options.partuuid, strerror(error));
         return;
     }
-    const char *rejected = options.require_commit ? invalid_install_path(options.partuuid) : NULL;
+    identity_status_t identity_status = IDENTITY_UNCHECKED;
+    const char *rejected = options.require_commit ? invalid_install_path(options.partuuid, &identity_status) : NULL;
     if (rejected) {
-        fprintf(stderr, "[BOOT] Missing or invalid %s for PARTUUID=%s; using rescue\n", rejected, options.partuuid);
+        fprintf(stderr, "[BOOT] %s %s for PARTUUID=%s; using rescue\n",
+                identity_status_name(identity_status), rejected, options.partuuid);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
     struct stat st;
-    if (lstat("/newroot/bin", &st) || !valid_boot_directory_metadata(&st))
-        rejected = "directory /bin";
-    else if (lstat("/newroot/bin/init", &st) || !S_ISREG(st.st_mode) ||
-             !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size) ||
-             access("/newroot/bin/init", X_OK))
-        rejected = "executable /bin/init";
+    const char *failure = NULL;
+    if (lstat("/newroot/bin", &st)) {
+        failure = errno == ENOENT ? "missing" : "I/O error reading";
+        rejected = "/bin";
+    } else if (!valid_boot_directory_metadata(&st)) {
+        failure = "invalid metadata";
+        rejected = "/bin";
+    } else if (lstat("/newroot/bin/init", &st)) {
+        failure = errno == ENOENT ? "missing" : "I/O error reading";
+        rejected = "/bin/init";
+    } else if (!S_ISREG(st.st_mode) || !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size)) {
+        failure = "invalid metadata or content";
+        rejected = "/bin/init";
+    } else if (access("/newroot/bin/init", X_OK)) {
+        failure = errno == ENOENT ? "missing" : "I/O error reading";
+        rejected = "/bin/init";
+    } else rejected = NULL;
     if (rejected) {
-        fprintf(stderr, "[BOOT] Missing or invalid %s; using rescue\n", rejected);
+        fprintf(stderr, "[BOOT] %s %s; using rescue\n", failure, rejected);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
     const char *libraries[] = {"lib/libc.so", "lib/libm.so"};
     for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
-        if (valid_boot_library(libraries[i])) continue;
-        fprintf(stderr, "[BOOT] Missing or invalid library /%s; using rescue\n", libraries[i]);
+        identity_status_t library_status = IDENTITY_INVALID;
+        if (valid_boot_library(libraries[i], &library_status)) continue;
+        fprintf(stderr, "[BOOT] %s library /%s; using rescue\n", identity_status_name(library_status), libraries[i]);
         if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
         return;
     }
@@ -220,7 +248,12 @@ static void boot_system_root(char *argv[]) {
     printf("[BOOT] Starting /bin/init from %s as PID 1\n", device);
     char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color", NULL};
     execve("/bin/init", argv, env);
-    fprintf(stderr, "[BOOT] Disk init failed: %s; restoring rescue\n", strerror(errno));
+    int exec_error = errno;
+    const char *exec_category = exec_error == ENOENT ? "missing" :
+                                exec_error == ENOEXEC ? "invalid content" :
+                                exec_error == EACCES ? "invalid metadata" : "I/O error reading";
+    fprintf(stderr, "[BOOT] Cannot start /bin/init (%s: %s); restoring rescue\n",
+            exec_category, strerror(exec_error));
     /* /rescue/newroot is the original mount directory in the initramfs. */
     if (!move_boot_mounts("/rescue", false) && !pivot_root("/rescue", "/rescue/newroot")) {
         umount("/newroot");
