@@ -241,9 +241,13 @@ QEMU ani nie tworzy i nie modyfikuje dysku, prywatnego NVRAM ani obu logów.
 Po poprawieniu konfiguracji wystarczy ponowić polecenie.
 
 W trybie live CLI i Desktop obraz ISO musi być czytelnym, niepustym zwykłym
-plikiem. Jeśli jest pusty, launcher podaje jego ścieżkę i kończy pracę przed
-uruchomieniem QEMU, bez tworzenia ani modyfikowania dysku, NVRAM i obu logów.
-Po zastąpieniu obrazu wystarczy ponowić polecenie. Rozruch z dysku nie wymaga ISO.
+plikiem odrębnym od `OVMF_CODE` i `OVMF_VARS`. Wszystkie trzy wejścia muszą
+wskazywać różne pliki, także po uwzględnieniu dowiązań symbolicznych i twardych.
+Jeśli ISO jest puste lub wskazuje na plik firmware, launcher podaje ścieżkę ISO,
+a przy kolizji także nazwę i ścieżkę wejścia OVMF. Kończy pracę przed uruchomieniem
+QEMU, bez tworzenia ani modyfikowania dysku, NVRAM i obu logów. Wskaż odrębny
+obraz instalacyjny i ponów polecenie w tym samym katalogu maszyny. Rozruch
+z dysku nie wymaga ISO.
 
 [Fragmenty logów z instalacji i ponownych rozruchów](docs/uefi-cli.serial.log).
 

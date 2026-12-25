@@ -50,7 +50,12 @@ def validate_paths(outputs, code, template, iso):
     # Follow read-only input aliases, but never follow a writable symlink.
     inputs = firmware_stats(code, template)
     if iso is not None:
-        inputs[iso] = input_file_stat(iso, 'ISO')
+        iso_stat = input_file_stat(iso, 'ISO')
+        for role, path in (('OVMF_CODE', code), ('OVMF_VARS', template)):
+            if os.path.samestat(iso_stat, inputs[path]):
+                raise DependencyError(f'ISO ({iso}) and {role} ({path}) refer to the same file. '
+                                      'Use a separate installation ISO image.')
+        inputs[iso] = iso_stat
     seen = {(info.st_dev, info.st_ino): path for path, info in inputs.items()}
 
     existing = {}

@@ -3,6 +3,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import io
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -437,6 +438,50 @@ class ToolTests(unittest.TestCase):
                     self.assertTrue((directory / 'OVMF_VARS.fd').is_file())
                     for path, data in previous.items():
                         self.assertEqual(path.read_bytes(), data)
+
+    @patch.object(run_installer_qemu, 'DISK_SIZE', 512)
+    def test_firmware_iso_refusal_and_retry(self):
+        firmware = {'OVMF_CODE': self.code, 'OVMF_VARS': self.variables}
+        os.environ.update({role: str(path) for role, path in firmware.items()})
+        root = self.bin.parent
+        valid = root / 'live.iso'
+        valid.write_bytes(self.code.read_bytes())  # Equal contents, distinct files.
+        aliases = ('same', 'symlink', 'hardlink')
+        for role, alias, desktop, existing in product(firmware, aliases, (False, True), (False, True)):
+            with self.subTest(role=role, alias=alias, desktop=desktop, existing=existing):
+                name = f'{role}-{alias}-{desktop}-{existing}'
+                directory = root / name
+                directory.mkdir()
+                source = firmware[role]
+                iso = root / f'{name}.iso'
+                if alias == 'same':
+                    iso = source
+                elif alias == 'symlink':
+                    iso.symlink_to(source)
+                else:
+                    os.link(source, iso)
+
+                previous = {'system.raw': b'd' * 512, 'OVMF_VARS.fd': b'modified',
+                            'installer.serial.log': b'live log',
+                            'installed.serial.log': b'boot log'} if existing else {}
+                for filename, data in previous.items():
+                    (directory / filename).write_bytes(data)
+                args = ['launcher', str(directory)] + (['--desktop'] if desktop else [])
+                with patch('os.execv') as execute, redirect_stdout(io.StringIO()):
+                    with patch('sys.argv', [*args, '--iso', str(iso)]), \
+                            self.assertRaises(uefi_tools.DependencyError) as error:
+                        run_installer_qemu.main()
+                    execute.assert_not_called()
+                    message = str(error.exception)
+                    self.assertIn(f'ISO ({iso})', message)
+                    self.assertIn(f'{role} ({source})', message)
+                    self.assertIn('Use a separate installation ISO image', message)
+                    self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, previous)
+                    with patch('sys.argv', [*args, '--iso', str(valid)]):
+                        run_installer_qemu.main()
+                    execute.assert_called_once()
+                expected = previous or {'system.raw': bytes(512), 'OVMF_VARS.fd': b'firmware'}
+                self.assertEqual({p.name: p.read_bytes() for p in directory.iterdir()}, expected)
 
     def test_invalid_disk_size_and_retry(self):
         os.environ.update(OVMF_CODE=str(self.code), OVMF_VARS=str(self.variables))
