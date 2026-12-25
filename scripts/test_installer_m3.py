@@ -1032,19 +1032,19 @@ class InstalledDesktop(unittest.TestCase):
             self.assertEqual(self.inspections.call_count, 2)
             self.check_offline_copy()
             self.assertEqual(self.listing.call_count, 2)
-            leftover_reads = [call.command(f'{cmd} {self.leftover}') for cmd in ('cat', 'wc -c')]
+            leftover_reads = [call.command(f'{cmd} {self.leftover}') for cmd in ('wc -c', 'cat', 'wc -c')]
             self.first.assert_has_calls([call.command(f'echo interrupted-abc > {self.leftover}'), *leftover_reads,
                                          call.command('/bin/sync'), call.launch('szpontedit'), call.key('meta_l'),
                                          call.type('szpontedit'), call.key('ret'),
                                          call.wait(r'\[SzpontEdit\] Editor ready\n', ANY, timeout=20),
                                          call.type('desktop-abc')])
-            checks = [call.command(f'{cmd} {self.deleted}') for cmd in ('cat', 'wc -c')]
+            checks = [call.command(f'{cmd} {self.deleted}') for cmd in ('wc -c', 'cat', 'wc -c')]
             self.first.assert_has_calls([
                 call.wait(r'\[SzpontEdit\] Awaiting replacement confirmation\n', ANY, timeout=10),
                 call.command(f'echo desktop-abc > {self.deleted}'), *checks, call.key('tab'), call.key('ret'),
                 call.wait(r'\[SzpontEdit\] Save rejected: destination changed\n', ANY, timeout=10), *checks,
                 call.command(f'echo protected-abc > {self.protected}')])
-            protected_checks = [call.command(f'{cmd} {self.protected}') for cmd in ('cat', 'wc -c', '/bin/ls --numeric-stat')]
+            protected_checks = [call.command(f'{cmd} {self.protected}') for cmd in ('wc -c', 'cat', 'wc -c', '/bin/ls --numeric-stat')]
             self.first.assert_has_calls([call.command(f'/bin/chmod 0644 {self.protected}'), *protected_checks,
                                          call.key('ctrl', 'shift', 's')])
             self.first.assert_has_calls([
@@ -1073,13 +1073,13 @@ class InstalledDesktop(unittest.TestCase):
                 call.wait(r'\[SzpontEdit\] Save rejected: file deleted on disk\n', ANY, timeout=10), absent,
                 call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
                 call.type(self.rescued), call.key('ret'),
-                *(call.command(f'{cmd} {self.rescued}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                *(call.command(f'{cmd} {self.rescued}', status=(0, 1), timeout=ANY) for cmd in ('wc -c', 'cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.rescued}'), absent])
             self.assertEqual(self.first.command.call_args_list.count(call(f'/bin/rm {self.removed}')), 1)
             self.reboot.assert_has_calls([absent])
             readlink = call.command(f'/usr/bin/readlink {self.linked}')
             link_checks = [readlink, *(call.command(f'{cmd} {self.target}')
-                                       for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c'))]
+                                       for cmd in ('/bin/ls --numeric-stat', 'wc -c', 'cat', 'wc -c'))]
             self.first.assert_has_calls([
                 call.type(self.linked), call.key('ret'), call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
                 call.key('ctrl', 'end'), call.type('pending-abc'), call.key('ret'),
@@ -1088,9 +1088,9 @@ class InstalledDesktop(unittest.TestCase):
                 call.wait(r'\[SzpontEdit\] Save rejected: file unavailable on disk\n', ANY, timeout=10), *link_checks,
                 call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
                 call.type(self.salvaged), call.key('ret'),
-                *(call.command(f'{cmd} {self.salvaged}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                *(call.command(f'{cmd} {self.salvaged}', status=(0, 1), timeout=ANY) for cmd in ('wc -c', 'cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.salvaged}'), *link_checks])
-            source_checks = [call.command(f'{cmd} {self.locked}') for cmd in ('cat', 'wc -c', '/bin/ls --numeric-stat')]
+            source_checks = [call.command(f'{cmd} {self.locked}') for cmd in ('wc -c', 'cat', 'wc -c', '/bin/ls --numeric-stat')]
             self.first.assert_has_calls([
                 call.type(self.locked), call.key('ret'), call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
                 call.key('ctrl', 'end'), call.type('draft-abc'), call.key('ret'),
@@ -1098,9 +1098,9 @@ class InstalledDesktop(unittest.TestCase):
                 call.wait(r'\[SzpontEdit\] Save rejected: temporary file permission denied\n', ANY, timeout=10),
                 *source_checks, call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
                 call.type(self.draft), call.key('ret'),
-                *(call.command(f'{cmd} {self.draft}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                *(call.command(f'{cmd} {self.draft}', status=(0, 1), timeout=ANY) for cmd in ('wc -c', 'cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.draft}'), *source_checks])
-            group_checks = [call.command(f'{cmd} {self.grouped}') for cmd in ('cat', 'wc -c', '/bin/ls --numeric-stat')]
+            group_checks = [call.command(f'{cmd} {self.grouped}') for cmd in ('wc -c', 'cat', 'wc -c', '/bin/ls --numeric-stat')]
             self.first.assert_has_calls([
                 call.type(self.grouped), call.key('ret'), call.wait(r'\[SzpontEdit\] Document opened\n', ANY, timeout=10),
                 call.key('ctrl', 'end'), call.type('private-abc'), call.key('ret'),
@@ -1108,7 +1108,7 @@ class InstalledDesktop(unittest.TestCase):
                 call.wait(r'\[SzpontEdit\] Save rejected: file ownership changed on disk\n', ANY, timeout=10),
                 *group_checks, call.key('ctrl', 'shift', 's'), call.wait(ANY, ANY, timeout=20), call.key('ctrl', 'a'),
                 call.type(self.private), call.key('ret'),
-                *(call.command(f'{cmd} {self.private}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')),
+                *(call.command(f'{cmd} {self.private}', status=(0, 1), timeout=ANY) for cmd in ('wc -c', 'cat', 'wc -c')),
                 call.command(f'/bin/ls --numeric-stat {self.private}'), *group_checks])
             self.assertIn('PASS UEFI desktop without ISO: reboot', self.output.getvalue())
             self.first.assert_has_calls([call.type('extra-abc'), call.key('ret'),
@@ -1123,12 +1123,12 @@ class InstalledDesktop(unittest.TestCase):
                                                              call(self.grouped), call('private-abc'), call(self.private),
                                                              call(self.shared), call('extra-abc'), call(self.separate)])
             metadata = call.command(f'/bin/ls --numeric-stat {path}')
-            reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('cat', 'wc -c')]
+            reads = [call.command(f'{cmd} {path}', status=(0, 1), timeout=ANY) for cmd in ('wc -c', 'cat', 'wc -c')]
             double = [call.key('ctrl', key) for key in ('a', 'c', 'end', 'v')]
             self.first.assert_has_calls([call.key('ret'), *reads, metadata, *double * 9, call.key('ctrl', 'end'),
                                          call.type('replace-abc'), call.key('ret'), call.key('ctrl', 's'),
                                          *reads, metadata, call.capture('first-szpontedit')])
-            original_reads = [call.command(f'{cmd} {self.original}') for cmd in ('cat', 'wc -c')]
+            original_reads = [call.command(f'{cmd} {self.original}') for cmd in ('wc -c', 'cat', 'wc -c')]
             original_checks = [*original_reads, call.command(f'/bin/ls --numeric-stat {self.original}')]
             self.first.assert_has_calls([call.command(f'echo external-abc > {self.original}'), *original_reads,
                                          call.key('ctrl', 's'),
@@ -1142,14 +1142,14 @@ class InstalledDesktop(unittest.TestCase):
                                          call.wait(r'\[SzpontEdit\] Save rejected: file replaced on disk\n', ANY, timeout=10),
                                          *original_checks, call.command(f'echo pending > {self.deleted}'),
                                          call.key('ctrl', 'shift', 's')])
-            self.reboot.assert_has_calls([readlink, metadata, call.command(f'cat {path}'), call.command(f'wc -c {path}'),
+            self.reboot.assert_has_calls([readlink, metadata, call.command(f'wc -c {path}'), call.command(f'cat {path}'), call.command(f'wc -c {path}'),
                                           *leftover_reads, *(call.command(f'{cmd} {file}')
                                                              for file in (self.original, self.protected, self.recovered, self.rescued,
                                                                           self.target, self.salvaged, self.locked, self.draft,
                                                                           self.grouped, self.private)
-                                                             for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
+                                                             for cmd in ('/bin/ls --numeric-stat', 'wc -c', 'cat', 'wc -c')),
                                           *(call.command(f'{cmd} {file}') for file in self.identities
-                                            for cmd in ('/bin/ls --inode-stat', '/bin/ls --numeric-stat', 'cat', 'wc -c')),
+                                            for cmd in ('/bin/ls --inode-stat', '/bin/ls --numeric-stat', 'wc -c', 'cat', 'wc -c')),
                                           call.launch('szpontedit'), call.key('meta_l'), call.type('szpontedit'), call.key('ret'),
                                           call.wait(r'\[SzpontEdit\] Editor ready\n', ANY, timeout=20), call.key('ctrl', 'o'),
                                           call.wait(ANY, ANY, timeout=20),
@@ -1166,7 +1166,7 @@ class InstalledDesktop(unittest.TestCase):
             self.reboot.key.assert_not_called()
             self.first.command.assert_has_calls([call(f'echo desktop-abc > {path}'), call('/bin/sync')])
             self.reboot.launch.assert_not_called()
-            self.reboot.command.assert_has_calls([call(f'cat {path}'), call(f'wc -c {path}')])
+            self.reboot.command.assert_has_calls([call(f'wc -c {path}'), call(f'cat {path}'), call(f'wc -c {path}')])
 
     def check_offline_copy(self, *, dirty=False, fsck_failed=False):
         self.assertEqual(self.launch.call_count, 2)
@@ -1436,7 +1436,7 @@ class InstalledDesktop(unittest.TestCase):
             self.exercise(edited=self.appended)
 
     def test_editor_overwrote_changed_destination(self):
-        self.first.command.side_effect = ['', '', '\nexternal\n', '9 target\n', '\neditor\n', '7 target\n']
+        self.first.command.side_effect = ['', '', '9 target\n', '\nexternal\n', '9 target\n', '7 target\n']
         with self.assertRaisesRegex(RuntimeError, 'incorrect desktop marker: target'):
             installer.check_replacement_conflict(self.first, 'target', 'external')
 
@@ -1532,13 +1532,14 @@ class InstalledDesktop(unittest.TestCase):
             installer.AbsentEntry('/tmp/extra')))
         self.reboot.command.side_effect = [
             *(f'{entry.path}: No such file or directory\n' for entry in state.absent),
-            f'1000 1000 100600 {document.size} {document.path}', f'\n{self.final}', f'{document.size} {document.path}',
-            f'12 34 100640 3 {control.path}', '\nż\n', f'3 {control.path}',
+            f'1000 1000 100600 {document.size} {document.path}', f'{document.size} {document.path}',
+            f'\n{self.final}', f'{document.size} {document.path}',
+            f'12 34 100640 3 {control.path}', f'3 {control.path}', '\nż\n', f'3 {control.path}',
         ]
         self.assertIs(installer.verify_reboot_session(self.reboot, state, editor=False), state)
         self.reboot.command.assert_has_calls([
             *(call(f'/bin/ls --numeric-stat {entry.path}', status=1) for entry in state.absent),
-            *(call(f'{cmd} {file.path}') for file in state.files for cmd in ('/bin/ls --numeric-stat', 'cat', 'wc -c')),
+            *(call(f'{cmd} {file.path}') for file in state.files for cmd in ('/bin/ls --numeric-stat', 'wc -c', 'cat', 'wc -c')),
         ])
 
         self.parts.side_effect = None
@@ -1747,24 +1748,55 @@ class InstalledDesktop(unittest.TestCase):
     def test_editor_missing_then_stale(self):
         guest = Mock()
         guest.command.side_effect = lambda *a, **kw: installer.Guest.command(guest, *a, **kw)
-        guest.until.side_effect = ['cat: missing\n__PART_STATUS_1\n', 'cat file\nold\n__PART_STATUS_0\n',
-                                  'cat file\nold\nnew\n__PART_STATUS_0\n', '8 file\n__PART_STATUS_0\n']
+        size = '8 file\n__PART_STATUS_0\n'
+        guest.until.side_effect = ['wc: missing\n__PART_STATUS_1\n', '4 file\n__PART_STATUS_0\n',
+                                   size, 'cat: missing\n__PART_STATUS_1\n',
+                                   size, 'cat file\nold\nnew\n__PART_STATUS_0\n', size]
         installer.wait_for_document(guest, installer.DesktopFile('file', 'old\nnew\n'))
-        self.assertEqual(self.sleep.call_args_list, [call(.2), call(.2)])
-        self.assertEqual(guest.until.call_count, 4)
+        self.assertEqual(self.sleep.call_args_list, [call(.2)] * 3)
+        self.assertEqual([c.args[0] for c in guest.command.call_args_list],
+                         ['wc -c file'] * 3 + ['cat file', 'wc -c file', 'cat file', 'wc -c file'])
+
+    def test_editor_partial_blocks_only_stream_complete_document(self):
+        guest = Mock()
+        size = f'{self.replaced_size} file\n'
+        guest.command.side_effect = ['4096 file\n', '5120 file\n', '6144 file\n', size,
+                                     f'cat file\n{self.replaced}__PART_STATUS_0\n', size]
+        installer.wait_for_document(guest, installer.DesktopFile('file', self.replaced))
+        self.assertEqual([c.args[0] for c in guest.command.call_args_list],
+                         ['wc -c file'] * 4 + ['cat file', 'wc -c file'])
+
+    def test_editor_replaced_during_read(self):
+        guest = Mock()
+        probe = ['5 file\n', 'cat file\ntext\n__PART_STATUS_0\n']
+        guest.command.side_effect = [*probe, '9 file\n', *probe, '5 file\n']
+        installer.wait_for_document(guest, installer.DesktopFile('file', 'text\n'))
+        self.sleep.assert_called_once_with(.2)
+        self.assertEqual([c.args[0] for c in guest.command.call_args_list],
+                         ['wc -c file', 'cat file', 'wc -c file'] * 2)
+
+    def test_editor_partial_timeout_bounds_preview(self):
+        guest = Mock()
+        guest.command.return_value = '4096 file\n'
+        with self.assertRaises(TimeoutError) as error:
+            installer.wait_for_document(guest, installer.DesktopFile('file', self.replaced), timeout=.5)
+        self.assertLess(len(str(error.exception)), 256)
+        self.assertIn(f'{self.replaced_size} bytes', str(error.exception))
+        self.assertEqual([c.args[0] for c in guest.command.call_args_list], ['wc -c file'] * 3)
 
     def test_editor_command_budget(self):
         def respond(command, *, status, timeout):
             self.assertAlmostEqual(timeout, 1 - self.now)
             self.advance(.4)
-            return 'cat file\ntext\n' if command == 'cat file' else '4 file\n'
+            return 'cat file\ntext\n' if command == 'cat file' else '5 file\n'
 
         guest = Mock()
         guest.command.side_effect = respond
         with self.assertRaisesRegex(TimeoutError, 'after 1s: file'):
             installer.wait_for_document(guest, installer.DesktopFile('file', 'text\n'), timeout=1)
-        self.assertEqual(guest.command.call_count, 2)
-        self.assertEqual(self.now, 1)
+        self.assertEqual(guest.command.call_count, 3)
+        self.assertAlmostEqual(self.now, 1.2)
+        self.sleep.assert_not_called()
 
     def test_editor_console_failure_is_final(self):
         for error in (TimeoutError('serial timeout'), BrokenPipeError(), RuntimeError('QEMU exited'),

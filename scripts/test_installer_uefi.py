@@ -532,12 +532,26 @@ class DesktopState:
         return (self.document, *self.controls)
 
 
+def document_matches(read, document: DesktopFile):
+    path, count = document.path, str(document.size)
+
+    def size_matches():
+        output = read(f"wc -c {path}")
+        return any(line.split() == [count, path] for line in output.splitlines())
+
+    # Avoid streaming partial saves. A rename can also change the size during cat.
+    if not size_matches():
+        return False
+    output = read(f"cat {path}")
+    payload = output.partition("__PART_STATUS_0\n")[0]
+    return payload.endswith(f"\n{document.text}") and size_matches()
+
+
 def wait_for_document(guest, document: DesktopFile, timeout=10):
     path, expected = document.path, document.text
     deadline = time.monotonic() + timeout
-    count = str(document.size)
     preview = repr(expected) if len(expected) <= 128 else f"{expected[:64]!r}...{expected[-64:]!r}"
-    failure = f"SzpontEdit save timeout after {timeout}s: {path}, expected {preview} ({count} bytes)"
+    failure = f"SzpontEdit save timeout after {timeout}s: {path}, expected {preview} ({document.size} bytes)"
 
     def remaining():
         budget = deadline - time.monotonic()
@@ -549,15 +563,10 @@ def wait_for_document(guest, document: DesktopFile, timeout=10):
         # A read can race the first rename. Only tolerate a completed command's
         # file error; serial failures must abort the session immediately.
         text = guest.command(command, status=(0, 1), timeout=remaining())
+        remaining()  # Reject late replies, including the final size check.
         return "" if "__PART_STATUS_1" in text.splitlines() else text
 
-    while True:
-        output = read(f"cat {path}")
-        if f"\n{expected}" in output:
-            size = read(f"wc -c {path}")
-            if any(line.split() == [count, path] for line in size.splitlines()):
-                remaining()  # Reject a late reply even if the byte count matches.
-                return
+    while not document_matches(read, document):
         time.sleep(min(.2, remaining()))
 
 
@@ -592,11 +601,7 @@ def check_document_metadata(guest, document: DesktopFile):
 
 def check_desktop_marker(guest, document: DesktopFile):
     path = document.path
-    output = guest.command(f"cat {path}")
-    size = guest.command(f"wc -c {path}")
-    require(f"\n{document.text}" in output and
-            any(line.split() == [str(document.size), path] for line in size.splitlines()),
-            f"incorrect desktop marker: {path}, see {guest.log}")
+    require(document_matches(guest.command, document), f"incorrect desktop marker: {path}, see {guest.log}")
 
 
 OFFLINE_LIST_LIMIT = 16 * 1024 * 1024
