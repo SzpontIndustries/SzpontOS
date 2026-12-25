@@ -181,6 +181,14 @@ class BootIntegrityTests(unittest.TestCase):
             self.assertIsNone(qmp)
             guest.command.side_effect = lambda cmd, **kw: (
                 self.third_result if cmd == "homecheck verify-updated" else guest.command.return_value)
+        else:
+            guest.command.side_effect = lambda cmd, **kw: (
+                "HOMECHECK_INTERRUPTED phase=utf8-crash path=/home/szpont/Documents/recovery-zażółć.txt "
+                "entry=.recover-zażółć.new"
+                if cmd == "homecheck utf8-crash" else
+                "HOMECHECK_PASS phase=utf8-recover path=/home/szpont/Documents/recovery-zażółć.txt "
+                "entry=.recover-zażółć.new"
+                if cmd == "homecheck utf8-recover" else guest.command.return_value)
         if len(self.parts) == 3:
             guest.command.return_value += (f"\n{device}3 on /home type ext2 (rw)\nUEFI-system-image\n"
                                            "persistent-home\nROOT_FREEZE_PASS")
@@ -334,7 +342,10 @@ class BootIntegrityTests(unittest.TestCase):
         for name, action in zip(self.boots, ("create", "update", "verify-updated")):
             commands = getattr(self.commands, name).call_args_list
             self.assertEqual([c.args[0] for c in commands if c.args[0].startswith("homecheck ")],
-                             [f"homecheck {action}"])
+                             ([f"homecheck {action}", "homecheck utf8-crash"] if name == "installer-first" else
+                              [f"homecheck {action}", "homecheck utf8-recover"] if name == "installer-second" else
+                              [f"homecheck {action}"]))
+
         for cmd in ("mount", "cat /proc/cmdline", "cat /etc/persist.txt", "cat /usr/persist.txt",
                     "/usr/bin/persistent-uname -s"):
             getattr(self.commands, "installer-third").assert_any_call(cmd)

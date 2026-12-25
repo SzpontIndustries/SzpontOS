@@ -33,6 +33,12 @@ class CliDocument(unittest.TestCase):
     draft = 'Zażółć gęślą jaźń\nWersja 1\n'.encode()
     updated = 'Zażółć gęślą jaźń\nSzpontOS\n'.encode()
 
+    def test_hostile_name_diagnostic_preserves_phase_and_path(self):
+        rendered = disk_test.diagnostic_name(b"niepoprawny-\xff.new")
+        self.assertIn("niepoprawny-", rendered)
+        self.assertIn(".new", rendered)
+        self.assertNotIn("UnicodeEncodeError", rendered)
+
     def check(self, phase, data, *, meta=('regular', 0o600, 1000, 1000), temp=False, size=None):
         listing = b'/2/40755/0/0/.//\n/3/40755/0/0/..//\n/4/100600/1000/1000/cli-check.txt/36/\n'
         if temp:

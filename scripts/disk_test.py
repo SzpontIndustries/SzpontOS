@@ -547,6 +547,13 @@ def check_persistent_bytes(phase, path, expected, actual):
                        f"expected={len(expected)} actual={len(actual)} first differing byte offset={offset}")
 
 
+def diagnostic_name(value):
+    """Render filesystem names without allowing hostile bytes to break diagnostics."""
+    if isinstance(value, bytes):
+        return os.fsdecode(value)
+    return str(value).encode(errors="surrogateescape").decode(errors="replace")
+
+
 def check_cli_inode(root, phase, path, expected=None, *, replace=False):
     try:
         number, kind, _, _, _, text = inode(root, path)
@@ -560,7 +567,7 @@ def check_cli_inode(root, phase, path, expected=None, *, replace=False):
                 require(number == expected, f"inode expected {expected}, got {number}")
         return number
     except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"{phase} boot: {path}: {exc}") from exc
+        raise RuntimeError(f"{diagnostic_name(phase)} boot: {diagnostic_name(path)}: {exc}") from exc
 
 
 def boot_check(build, image, folder, parts, code, template, *, check_document=None,
@@ -654,6 +661,16 @@ def boot_check(build, image, folder, parts, code, template, *, check_document=No
                     output = guest.command("ext2writecheck flush-check")
                     require(f"FSYNC_RECOVERED inode={retry_ino}" in output.splitlines(), output)
                     home_data = b"persistent-home-updated\n"
+            if not separate_home and phase == "first":
+                output = guest.command("homecheck utf8-crash")
+                require(any(line.startswith("HOMECHECK_INTERRUPTED phase=utf8-crash path=")
+                            and "entry=" in line for line in output.splitlines()),
+                        f"utf8-crash first boot: {output}")
+            elif not separate_home and phase == "second":
+                output = guest.command("homecheck utf8-recover")
+                require(any(line.startswith("HOMECHECK_PASS phase=utf8-recover path=")
+                            and "entry=" in line for line in output.splitlines()),
+                        f"utf8-recover second boot: {output}")
             guest.poweroff()
         for part in parts[1:]:
             extracted = folder / f"after-{phase}-{part['number']}.img"

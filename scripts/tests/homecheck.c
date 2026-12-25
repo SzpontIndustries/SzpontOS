@@ -7,7 +7,12 @@
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
+
+#ifndef ST_RDONLY
+#define ST_RDONLY MS_RDONLY
+#endif
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "homecheck line %d: %s (errno=%d)\n", __LINE__, #expr, errno); return 1; } } while (0)
 #define HOME "/home/szpont"
@@ -19,6 +24,8 @@
 #define LOSS_DOC HOME "/Documents/power-loss.txt"
 #define LOSS_TEMP LOSS_DOC ".new"
 #define PROFILE CONFIG "/appearance.conf"
+#define UTF8_DOC HOME "/Documents/recovery-zażółć.txt"
+#define UTF8_TEMP HOME "/Documents/.recover-zażółć.new"
 
 static const char document[] = "Zażółć gęślą jaźń\nSzpontOS\n";
 static const char draft[] = "Zażółć gęślą jaźń\nWersja 1\n";
@@ -109,6 +116,33 @@ int main(int argc, char **argv) {
     struct statfs fs;
     CHECK(!statfs(HOME, &fs) && fs.f_type == 0xef53 && !(fs.f_flags & ST_RDONLY));
     CHECK(!chdir(HOME));
+    if (!strcmp(argv[1], "utf8-crash")) {
+        struct stat st;
+        CHECK(!mkdir("Documents", 0755) || errno == EEXIST);
+        CHECK(lstat(UTF8_DOC, &st) == -1 && errno == ENOENT);
+        int fd = open(UTF8_DOC, O_CREAT | O_EXCL | O_WRONLY, 0640);
+        CHECK(fd >= 0 && write(fd, draft, strlen(draft)) == (ssize_t)strlen(draft));
+        CHECK(!fchown(fd, 1000, 1000) && !fsync(fd) && !close(fd));
+        fd = open(UTF8_TEMP, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        CHECK(fd >= 0 && write(fd, "Zażółć", strlen("Zażółć")) == (ssize_t)strlen("Zażółć"));
+        CHECK(!close(fd)); /* Deliberately leave .new and preserve destination. */
+        CHECK(!verify(open(UTF8_DOC, O_RDONLY), draft, 0640, 1, 1));
+        puts("HOMECHECK_INTERRUPTED phase=utf8-crash path=" UTF8_DOC " entry=.recover-zażółć.new");
+        return 0;
+    }
+    if (!strcmp(argv[1], "utf8-recover")) {
+        struct stat st;
+        CHECK(!lstat(UTF8_TEMP, &st) && S_ISREG(st.st_mode));
+        int original = open(UTF8_DOC, O_RDONLY);
+        CHECK(!verify(original, draft, 0640, 1, 0));
+        CHECK(!unlink(UTF8_TEMP));
+        CHECK(!save(HOME "/Documents", UTF8_DOC, document, 0640));
+        CHECK(!verify(original, draft, 0640, 0, 1));
+        CHECK(lstat(UTF8_TEMP, &st) == -1 && errno == ENOENT);
+        CHECK(!verify(open(UTF8_DOC, O_RDONLY), document, 0640, 1, 1));
+        puts("HOMECHECK_PASS phase=utf8-recover path=" UTF8_DOC " entry=.recover-zażółć.new");
+        return 0;
+    }
     if (!strcmp(argv[1], "loss-draft") || !strcmp(argv[1], "loss-save")) {
         struct stat st;
         int initial = !strcmp(argv[1], "loss-draft");

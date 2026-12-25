@@ -1,5 +1,20 @@
 # Testy instalatora i kwalifikacja UEFI M3
 
+## Odzyskiwanie przerwanego zapisu UTF-8
+
+Hostowy przebieg CLI uruchamia `homecheck utf8-crash` przy pierwszym rozruchu.
+Polecenie zapisuje kontrolowany plik `.new` z nazwą `niepoprawny-zażółć.new`,
+pozostawia go po przerwaniu i nie podmienia celu `recovery-zażółć.txt`. Taki
+rozruch nie jest zaliczany jako zakończony zapis. Przy kolejnym rozruchu
+`homecheck utf8-recover` wykrywa i usuwa pozostałość, zapisuje dokładne bajty
+UTF-8, sprawdza typ regularny, tryb `0640`, właściciela `1000:1000` oraz jedną
+liczbę dowiązań. Otwarty deskryptor starego celu zachowuje poprzedni inode do
+chwili `rename`.
+
+Diagnostyka zawiera fazę, ścieżkę i nazwę wpisu. Nazwy z nieASCII oraz bajtami
+niepoprawnymi dla UTF-8 są renderowane przez `surrogateescape`, więc nie mogą
+wywołać `UnicodeEncodeError`.
+
 `make check-uefi` sprawdza obraz wygenerowany na hoście. [Kwalifikacja M3](#kwalifikacja-m3)
 sprawdza instalację wykonaną przez gościa z ISO na tymczasowym dysku i rozruch bez ISO.
 Ręczną instalację opisuje [instrukcja instalatora](instalacja.md). W przykładach
