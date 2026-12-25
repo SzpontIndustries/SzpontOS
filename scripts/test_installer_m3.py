@@ -347,7 +347,10 @@ class FstabRescue(unittest.TestCase):
                 installer.flip_byte(candidate, start + 1024 + 58)
             elif phase == 'installer-library-library-cycle' and fault in files:
                 installer.flip_byte(candidate, candidate.read_bytes().index(files[fault], start))
-            elif phase == 'installer-fstab-ext4' and fault == 'repair':
+            elif fault == 'repair' and phase in ('installer-fstab-ext4', 'installer-library-library-17-links'):
+                if name == 'library':
+                    # Keep the initial link and directory alias; shorten only the tail.
+                    installer.mutate_library(root, 'library-16-links')
                 with candidate.open('r+b') as disk:
                     disk.seek(start)
                     disk.write(root.read_bytes())
@@ -370,6 +373,10 @@ class FstabRescue(unittest.TestCase):
 
     def test_rejected_libraries_and_16_link_boot(self):
         self.exercise(name='library')
+
+    def test_rescue_shortened_library_chain(self):
+        with self.assertRaisesRegex(RuntimeError, 'library-17-links: .*expected symlink /lib/step13 '):
+            self.exercise('repair', name='library')
 
     def test_library_damage_after_shutdown(self):
         for fault, reason in (('dirty', 'missing-library: .*unclean volume'),

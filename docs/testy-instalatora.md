@@ -916,7 +916,9 @@ Każda kopia przechodzi dwie pary `--inspect` i `--verify` w jednej sesji ISO. P
 
 Łańcuch 16 dowiązań do zainstalowanej `libm.so` (wliczając dowiązanie katalogu) ma uruchomić PID 1 z `/dev/sda2` i zamontować `/` jako Ext2 `rw`. Brak celu, cykl i pusty plik dla `libc.so` oraz wyjście poza root, katalog i 17 dowiązań dla `libm.so` wymagają komunikatu `[BOOT] Missing or invalid library /lib/libc.so; using rescue` lub odpowiednika dla `/lib/libm.so`. Test wyklucza próbę startu dyskowego `/bin/init`, sprawdza ramfs jako `/`, brak montowań Ext2 i wynik `uname -s` w rescue.
 
-Po zamknięciu UEFI w każdym z sześciu odrzuconych wariantów host ponownie wyodrębnia root z uruchomionej kopii dysku. Sprawdza czyste odmontowanie Ext2 (`s_state = 1`), strukturę (`e2fsck -fn`) oraz treść i metadane `fstab` i znacznika commit. Błąd wskazuje nazwę wariantu. Kontrola nie wymaga dodatkowego startu QEMU.
+Po zamknięciu UEFI w każdym z sześciu odrzuconych wariantów host ponownie wyodrębnia root z uruchomionej kopii dysku. Tak jak dla błędnego `fstab` i `before-commit`, wymaga czystego odmontowania Ext2 (`s_state = 1`) i powodzenia `e2fsck -fn`. Błąd wskazuje nazwę wariantu.
+
+Na tej samej kopii host sprawdza treść i metadane `fstab` i znacznika commit. Przez `debugfs` tylko do odczytu ponownie sprawdza cele wszystkich dowiązań i przyczynę odrzucenia biblioteki. Nawet skrócenie łańcucha z 17 do 16 dowiązań oznacza błąd. Kontrola nie wymaga dodatkowego startu QEMU.
 
 ## Odmowy i błędy zapisu
 

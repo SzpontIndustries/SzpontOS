@@ -25,7 +25,7 @@ from disk_test import (INSTALL_RANGES, MIB, RESCUE_HELP, Guest, UefiGuest, assem
                        run, sparse_copy, sparse_range, stream_debugfs)
 from installer_m3_report import M3Report, lock_m3_directories
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, read_manifest
-from library_mutations import LIBRARY_CASES, mutate_library
+from library_mutations import LIBRARY_CASES, check_library_variant, mutate_library
 from test_desktop import DesktopControls, LOGIN_READY
 from test_kernel import require
 from uefi_tools import DependencyError, check_tools
@@ -1757,6 +1757,18 @@ def root_fingerprint(image, root):
     return range_fingerprint(image, root["start"] * 512, (root["end"] + 1) * 512, "root partition")
 
 
+@contextmanager
+def rejected_root(image, part, variant):
+    """Read the booted disk after guest shutdown, never the pre-boot fixture."""
+    snapshot = image.parent / "root-after-rescue.img"
+    try:
+        extract(image, part, snapshot)
+        check_ext2(snapshot)
+        yield snapshot
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"{variant}: root check after rescue failed: {exc}") from exc
+
+
 def interruption_case(iso, folder, code, template, name, stop):
     phase = f"installer-interruption-{name}"
     print(f"RUN {phase}", flush=True)
@@ -1819,14 +1831,9 @@ def interruption_case(iso, folder, code, template, name, stop):
         require(root_fingerprint(image, root) == root_before, f"{phase}: rescue modified incomplete Ext2 root")
     elif stop == COMMIT_STOP:
         # PID 1 mounts root writable before rejecting the missing commit.
-        snapshot = folder / "root-after-rescue.img"
-        try:
-            extract(image, root, snapshot)
-            check_ext2(snapshot)
+        with rejected_root(image, root, phase) as snapshot:
             check_fstab(snapshot, guid)
             check_missing(snapshot, MARKER, FSTAB)
-        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            raise RuntimeError(f"{phase}: root check after rescue failed: {exc}") from exc
     require(fingerprint(neighbor) == untouched, f"{phase}: UEFI boot changed adjacent disk")
     print(f"PASS {phase} without ISO", flush=True)
 
@@ -1884,17 +1891,13 @@ def rescue_variants(iso, image, folder, parts, code, template, *, name):
                     rejected = metadata.path if metadata else ("/etc" if case == "etc-symlink" else path)
                     check_rescue(guest, f"[BOOT] Missing or invalid {rejected} for PARTUUID={guid}; using rescue")
             if name in ("fstab", "library") and not disk_boot:
-                snapshot = tmp / "root-after-rescue.img"
-                try:
-                    extract(candidate, parts[1], snapshot)
-                    check_ext2(snapshot)
+                with rejected_root(candidate, parts[1], f"{name}-{case}") as snapshot:
                     if name == "fstab":
                         check_fstab_variant(snapshot, case, guid)
                     else:
                         check_fstab(snapshot, guid)
                         check_commit(snapshot, guid)
-                except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-                    raise RuntimeError(f"{name}-{case}: root check after rescue failed: {exc}") from exc
+                        check_library_variant(snapshot, case)
             print(f"PASS UEFI installation {name}: {case}", flush=True)
 
 
