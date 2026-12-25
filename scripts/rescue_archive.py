@@ -110,7 +110,18 @@ def rescue_archive(root, output):
                 archive.addfile(fix_ownership(info))
             else:
                 archive.add(root / name, arcname=name, recursive=False, filter=fix_ownership)
-        add_text(archive, "etc/rc", '#!/bin/sh\necho "SzpontOS UEFI rescue: system partition is available under /dev; mount it at /mnt."\n', 0o755)
+        add_text(archive, "etc/rc", '''#!/bin/sh
+echo "SzpontOS UEFI rescue: the rescue environment is active."
+echo "For the cause, see the earlier [BOOT] message from PID 1."
+echo "In rescue, check boot options, devices and current mounts:"
+echo "  cat /proc/cmdline"
+echo "  ls /dev"
+echo "  mount"
+echo "For disk inspection, boot the original ISO and run:"
+echo "  szpontinstall --list"
+echo "Replace /dev/sdX with the correct disk from that list:"
+echo "  szpontinstall --inspect --disk /dev/sdX"
+''', 0o755)
         add_text(archive, "etc/rc.conf", 'x11_enable="NO"\n')
         # The current console also receives COM1. Use one session until the
         # independent-terminal work lands, avoiding competing serial readers.

@@ -20,7 +20,7 @@ import time
 import uuid
 import zlib
 
-from disk_test import (INSTALL_RANGES, MIB, Guest, UefiGuest, assemble_image, boot_check, check_esp,
+from disk_test import (INSTALL_RANGES, MIB, RESCUE_HELP, Guest, UefiGuest, assemble_image, boot_check, check_esp,
                        check_ext2, check_ext2_structure, extract, fingerprint, inode, inode_size, prepared_gpt,
                        run, sparse_copy, sparse_range, stream_debugfs)
 from installer_m3_report import M3Report, lock_m3_directories
@@ -1340,7 +1340,8 @@ def check_disk_boot(guest, guid, device):
 
 
 def check_rescue(guest, reason):
-    require(guest.boot.splitlines().count(reason) == 1 and "SzpontOS UEFI rescue:" in guest.boot,
+    before, help_text, _ = guest.boot.partition(RESCUE_HELP)
+    require(help_text and reason in before.splitlines() and guest.boot.splitlines().count(reason) == 1,
             f"expected {reason}: {guest.log}")
     require("[BOOT] Starting /bin/init from" not in guest.boot and
             "Cannot unmount rejected root" not in guest.boot, str(guest.log))

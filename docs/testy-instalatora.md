@@ -573,6 +573,19 @@ sprawdza rozruch AHCI na 1 i 4 CPU, trwałość danych i tryb ratunkowy z ESP po
 powłoka rescue działa z `/` na ramfs bez montowań Ext2. Dla brakującej i nieczystej
 partycji test porównuje też sumy SHA-256 całego obrazu przed rozruchem i po nim.
 
+Po komunikacie `SzpontOS UEFI rescue:` przyczyny przejścia do powłoki ratunkowej
+szukaj we wcześniejszym komunikacie `[BOOT]` procesu PID 1. W rescue sprawdź
+parametry rozruchu (`cat /proc/cmdline`), urządzenia (`ls /dev`) i bieżące
+montowania (`mount` bez argumentów). Ratunkowy `/etc/rc` tylko wyświetla
+instrukcje. Nie montuje partycji, nie naprawia ich ani nie zapisuje danych na dysku.
+
+Do dalszej diagnostyki uruchom komputer z **oryginalnego ISO**. Dopiero tam
+wykonaj `szpontinstall --list`, a następnie `szpontinstall --inspect --disk /dev/sdX`,
+zastępując `/dev/sdX` nazwą właściwego dysku z listy. W rescue nie ma instalatora.
+Testy UEFI obu obrazów sprawdzają kolejność komunikatów i treść instrukcji.
+`scripts/test_installer_payload.py` porównuje oba archiwa bajt po bajcie oraz
+sprawdza treść i uprawnienia `/etc/rc` (`root:root`, `0755`) i dostępność narzędzi.
+
 Dla dowiązania w miejscu `/bin` lub `/bin/init`, pustego `init` i pliku bez bitów wykonywania test
 wymaga komunikatu `[BOOT] Missing or invalid executable /bin/init; using rescue` bez
 `Starting /bin/init from`. PID 1 odmontowuje odrzuconą partycję, a powłoka rescue działa

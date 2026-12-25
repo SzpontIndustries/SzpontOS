@@ -12,7 +12,7 @@ import tempfile
 from make_initramfs import fix_ownership
 from make_system_disk import MAX_FILE, MAX_VOLUME, MIB, ROOT, build_image, run, target_path, verify_gpt
 from test_kernel import require
-from disk_test import (UefiGuest, assemble_image, boot_check, check_esp, check_ext2, extract,
+from disk_test import (RESCUE_HELP, UefiGuest, assemble_image, boot_check, check_esp, check_ext2, extract,
                        fingerprint, inode, inode_size, sparse_copy)
 from library_mutations import LIBRARY_CASES, mutate_library
 from uefi_tools import DependencyError, check_tools
@@ -107,7 +107,8 @@ def invalidate_init(root, case):
 
 
 def check_rescue_shell(guest):
-    require("SzpontOS UEFI rescue:" in guest.boot, str(guest.log))
+    before, help_text, _ = guest.boot.partition(RESCUE_HELP)
+    require(help_text and "[BOOT]" in before, f"missing boot reason or rescue instructions: {guest.log}")
     mounts = guest.command("mount")
     require("rootfs on / type ramfs" in mounts and "ext2" not in mounts, mounts)
     require("SzpontOS" in guest.command("uname -s"), "rescue shell")

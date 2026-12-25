@@ -28,6 +28,16 @@ FAT_CHECK_TIMEOUT = 60
 EXT2_CHECK_TIMEOUT = 120
 IMAGE_COPY_TIMEOUT = 120
 INSTALL_RANGES = [(2048, 513 * 2048), (513 * 2048, 8705 * 2048)]
+RESCUE_HELP = """SzpontOS UEFI rescue: the rescue environment is active.
+For the cause, see the earlier [BOOT] message from PID 1.
+In rescue, check boot options, devices and current mounts:
+  cat /proc/cmdline
+  ls /dev
+  mount
+For disk inspection, boot the original ISO and run:
+  szpontinstall --list
+Replace /dev/sdX with the correct disk from that list:
+  szpontinstall --inspect --disk /dev/sdX"""
 
 
 def require(condition, message):

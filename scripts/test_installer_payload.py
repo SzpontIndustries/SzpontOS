@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 import zlib
 
+from disk_test import RESCUE_HELP
 from installer_manifest import CLI_MANIFEST, MAIN_MANIFEST, check_full_iso_manifests, read_manifest
 from make_initramfs import (ESP_BUDGET, cli_members, create_initramfs, deployment_manifest,
                             deployment_manifests, installer_payload, validate_deployment)
@@ -236,6 +237,14 @@ class InstallerPayload(unittest.TestCase):
                     self.assertIn(b'/bin/sh', rescue.extractfile('etc/ttys').read())
                     self.assertIn(b'x11_enable="NO"', rescue.extractfile('etc/rc.conf').read())
                     self.assertNotIn('usr/bin/szpontinstall', rescue.getnames())
+                    rc = rescue.getmember('etc/rc')
+                    self.assertTrue(rc.isfile())
+                    self.assertEqual((rc.mode, rc.uid, rc.gid), (0o755, 0, 0))
+                    expected = '#!/bin/sh\n' + ''.join(f'echo "{line}"\n' for line in RESCUE_HELP.splitlines())
+                    self.assertEqual(rescue.extractfile(rc).read(), expected.encode())
+                    for name in ('bin/sh', 'bin/cat', 'bin/ls', 'bin/mount'):
+                        tool = rescue.getmember(name)
+                        self.assertTrue(tool.isfile() and tool.size and tool.mode & 0o111, name)
 
     def archive_members(self):
         with tarfile.open(fileobj=io.BytesIO(), mode='w') as archive:

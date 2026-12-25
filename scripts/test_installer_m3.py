@@ -189,7 +189,7 @@ class CopyInterruption(unittest.TestCase):
             uefi = mocks['UefiGuest'].return_value
             guest = uefi.__enter__.return_value
             guest.boot = ('[BOOT] Cannot mount /dev/sdb2 on /newroot for PARTUUID=root '
-                          '(Read-only file system); using rescue\nSzpontOS UEFI rescue:')
+                          f'(Read-only file system); using rescue\n{disk_test.RESCUE_HELP}')
             guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
 
             def shutdown(*args):
@@ -240,7 +240,7 @@ class CommitInterruption(unittest.TestCase):
         uefi = mocks['UefiGuest'].return_value
         guest = uefi.__enter__.return_value
         guest.boot = (f'[BOOT] Missing or invalid {installer.MARKER} for PARTUUID=original; using rescue\n'
-                      'SzpontOS UEFI rescue:')
+                      f'{disk_test.RESCUE_HELP}')
         guest.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
         with original.open('wb') as disk:
             disk.truncate(4 * installer.MIB)
@@ -438,7 +438,7 @@ class TwoDiskRescue(unittest.TestCase):
                 responses.extend(['/dev/sdb2 on / type ext2 (rw)',
                                   'root=PARTUUID=root rootfstype=ext2 rw szpontinstall.require_commit'])
             else:
-                guest.boot = f'{reason}\nSzpontOS UEFI rescue:'
+                guest.boot = f'{reason}\n{disk_test.RESCUE_HELP}'
                 responses.extend(['rootfs on / type ramfs', 'SzpontOS'])
             guest.command.side_effect = responses
 
@@ -711,7 +711,7 @@ class PowerLoss(unittest.TestCase):
                     disk.seek(512 + 1024 + 58)
                     disk.write(b'\0')
                 second.boot = ('[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID=guid '
-                               '(Read-only file system); using rescue\nSzpontOS UEFI rescue:')
+                               f'(Read-only file system); using rescue\n{disk_test.RESCUE_HELP}')
                 second.command.side_effect = ['rootfs on / type ramfs', 'SzpontOS']
             else:
                 second.boot = first.boot
