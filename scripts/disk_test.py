@@ -223,12 +223,16 @@ class Guest:
         return output
 
     def interrupt_after_sync(self):
-        self.proc.stdin.write(b"/bin/sync; echo __SYNC_STATUS_$?\n")
+        self.interrupt_after_success("/bin/sync", "SYNC")
+
+    def interrupt_after_success(self, command, marker):
+        prefix = f"__{marker}_STATUS_"
+        self.proc.stdin.write(f"{command}; echo {prefix}$?\n".encode())
         self.proc.stdin.flush()
-        pattern = r"(?m)^__SYNC_STATUS_([0-9]+)\n"
+        pattern = r"(?m)^" + re.escape(prefix) + r"([0-9]+)\n"
         output = self.until(pattern, timeout=40)
         status = re.search(pattern, output)[1]
-        require(status == "0", f"/bin/sync: status {status}, see {self.log}")
+        require(status == "0", f"{command}: status {status}, see {self.log}")
         self._kill_and_wait()
 
     def poweroff(self):

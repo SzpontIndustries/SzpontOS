@@ -516,6 +516,7 @@ użytkownika na oryginale. Ostatnie trzy etapy z gościem mają osobne dyski. Ty
 | `duplicate-root-rescue` | `make check-installer-duplicate-root-rescue` | `uefi` |
 | `incomplete-inventory-rescue` | `make check-installer-incomplete-inventory-rescue` | `uefi` |
 | `power-loss` | `make check-installer-power-loss` | `uefi` |
+| `power-loss-fsync` | `make check-installer-power-loss-fsync` | `uefi` |
 | `uefi` | `make check-installer-uefi` | `uefi` |
 | `workspace-cleanup` | po ostatnim użyciu instalacji bazowej CLI | host |
 | `incomplete-inventory-install` | `make check-installer-incomplete-inventory-install` | `partitions` |
@@ -613,7 +614,9 @@ do odczytu, wadliwego manifestu i brakującego pliku EFI.
 
 `/bin/sync` sprawdza wynik `SYS_sync` bezpośrednio, ponieważ POSIX-owe `void sync(void)` nie zwraca statusu. Po błędzie `bflush` program wypisuje przyczynę na stderr (np. `sync: Input/output error` dla `EIO`) i zwraca status 1. Pełna linia z niezerowym statusem natychmiast przerywa test z podaniem statusu, bez kontrolowanego `SIGKILL` i drugiego rozruchu. Echo polecenia, niepełny znacznik i brak potwierdzenia nie upoważniają do przerwania maszyny przez `SIGKILL`.
 
-Po potwierdzeniu `SIGKILL`, **przed drugim rozruchem**, host tworzy kopię sparse partycji root w granicach GPT. `debugfs` bez naprawy porównuje dokładne bajty nowej wersji i pliku kontrolnego (łącznie z końcowym `\n`), ograniczając odczyty do oczekiwanych długości. Lista `/etc` musi zawierać oba pliki i nie może zawierać nazwy tymczasowej. Każdy błąd w tej fazie (`before reboot`) wyklucza uruchomienie drugiej maszyny.
+`make check-installer-power-loss-fsync` (`--power-loss-fsync`) zaczyna od osobnej kopii obrazu bazowego i zmiennych UEFI. Gość utrwala stary dokument i plik kontrolny jednym `/bin/sync`, po czym odczytuje starą wersję. Od utworzenia `.new` do `SIGKILL` nie ma globalnego `sync` ani kontrolowanego wyłączenia. `/usr/bin/rename --fsync OLD NEW` wymaga jednakowego prefiksu katalogu obu ścieżek, wykonuje `fsync` pliku źródłowego, zamyka go, zastępuje dokument przez `rename`, po czym wykonuje `fsync` katalogu i zamyka jego deskryptor. Błąd dowolnego etapu daje diagnostykę i niezerowy status. Host czeka do 40 s na pełną linię `__RENAME_FSYNC_STATUS_0` i natychmiast wysyła `SIGKILL`. Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-fsync-{write,reboot}.{log,json}`.
+
+W obu testach po potwierdzeniu `SIGKILL`, **przed drugim rozruchem**, host tworzy kopię sparse partycji root w granicach GPT. `debugfs` bez naprawy porównuje dokładne bajty nowej wersji i pliku kontrolnego (łącznie z końcowym `\n`), ograniczając odczyty do oczekiwanych długości. Lista `/etc` musi zawierać oba pliki i nie może zawierać nazwy tymczasowej. Każdy błąd w tej fazie (`before reboot`) wyklucza uruchomienie drugiej maszyny.
 
 Sygnatura i stan Ext2 z tej samej kopii określają oczekiwany wynik startu bez ISO: dla czystego Ext2 rozruch z dysku i odczyt pliku kontrolnego, dla nieczystego odmowa montowania do zapisu i działająca powłoka rescue. Po wyłączeniu gościa host w obu wariantach powtarza kontrolę obu plików i katalogu na świeżej kopii partycji (`after reboot`). Logi i parametry: `build/cli/uefi-4cpu-installer-power-loss-{write,reboot}.{log,json}`.
 

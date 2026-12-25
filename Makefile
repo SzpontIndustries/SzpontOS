@@ -191,6 +191,10 @@ check-installer-gui-uefi: iso
 check-installer-power-loss: iso-cli
 	@python3 scripts/test_installer_uefi.py --power-loss $(BUILD_DIR)/cli/$(OS_NAME).iso
 
+.PHONY: check-installer-power-loss-fsync
+check-installer-power-loss-fsync: iso-cli
+	@python3 scripts/test_installer_uefi.py --power-loss-fsync $(BUILD_DIR)/cli/$(OS_NAME).iso
+
 .PHONY: check-installer-verify-content
 check-installer-verify-content: iso-cli
 	@python3 scripts/test_installer_uefi.py --verify-content $(BUILD_DIR)/cli/$(OS_NAME).iso

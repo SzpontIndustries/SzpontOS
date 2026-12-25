@@ -170,7 +170,7 @@ class PowerLoss(unittest.TestCase):
         guest = installer.Guest.__new__(installer.Guest)
         guest.proc = Mock()
         guest.log = 'serial.log'
-        guest.output = bytearray(b'__SYNC_STATUS_0\n')  # stale acknowledgement
+        guest.output = bytearray(b'__SYNC_STATUS_0\n__RENAME_FSYNC_STATUS_0\n')  # stale acknowledgements
         reader, writer = os.pipe()
         guest.proc.stdout = self.enterContext(os.fdopen(reader, 'rb'))
         with os.fdopen(writer, 'wb') as serial:
@@ -203,10 +203,29 @@ class PowerLoss(unittest.TestCase):
             guest.interrupt_after_sync()
         guest.proc.kill.assert_not_called()
 
+    def test_fsync_ack_kills_only_on_complete_success(self):
+        command = '/usr/bin/rename --fsync a.new a'
+        request = b'/usr/bin/rename --fsync a.new a; echo __RENAME_FSYNC_STATUS_$?\n'
+        guest = self.serial_guest(request + b'__RENAME_FSYNC_STATUS_0\r\n')
+        guest.interrupt_after_success(command, 'RENAME_FSYNC')
+        guest.proc.stdin.write.assert_called_once_with(request)
+        guest.proc.kill.assert_called_once_with()
+        guest.proc.wait.assert_called_once_with(timeout=10)
+        for response, reason in [(b'', 'QEMU exited'), (request, 'QEMU exited'),
+                                 (b'__SYNC_STATUS_0\n__RENAME_FSYNC_STATUS_0', 'QEMU exited'),
+                                 (b'__RENAME_FSYNC_STATUS_0x\n', 'QEMU exited'),
+                                 (b'__RENAME_FSYNC_STATUS_1\n__RENAME_FSYNC_STATUS_0\n', 'status 1')]:
+            with self.subTest(response=response):
+                guest = self.serial_guest(response)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    guest.interrupt_after_success(command, 'RENAME_FSYNC')
+                guest.proc.kill.assert_not_called()
+
     def test_sync_failure_prevents_second_boot(self):
         self.exercise(False, fault='sync')
+        self.exercise(False, fault='sync', fsync=True)
 
-    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False):
+    def exercise(self, dirty, *, phase=None, fault=None, control_fault=False, fsync=False):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         base = folder / 'base.img'
         original = bytes(512 + 1024 + 56) + b'\x53\xef\1\0' + bytes(452) + b'outside root'
@@ -268,14 +287,24 @@ class PowerLoss(unittest.TestCase):
 
         self.enterContext(patch.object(installer, 'stream_debugfs', side_effect=read))
 
-        def interrupt():
-            if fault == 'sync':
-                raise RuntimeError('/bin/sync: status 1')
+        barrier = first.interrupt_after_success if fsync else first.interrupt_after_sync
+        operation = '/usr/bin/rename --fsync' if fsync else '/bin/sync'
+
+        def interrupt(*args):
             self.assertEqual(len(set(writes.values())), 3)
-            self.assertEqual(first.command.call_args_list[2:], [
-                call(f'echo {writes[document]} > {document}'), call('/bin/sync'), call(f'cat {document}'),
-                call(f'echo {writes[control]} > {control}'), call(f'echo {writes[temp]} > {temp}'),
-                call(f'/usr/bin/rename {temp} {document}')])
+            old = call(f'echo {writes[document]} > {document}')
+            control_write = call(f'echo {writes[control]} > {control}')
+            new = call(f'echo {writes[temp]} > {temp}')
+            baseline = [call('/bin/sync'), call(f'cat {document}')]
+            if fsync:
+                self.assertEqual(args, (f'/usr/bin/rename --fsync {temp} {document}', 'RENAME_FSYNC'))
+                self.assertEqual(first.command.call_args_list[2:], [old, control_write, *baseline, new])
+                first.interrupt_after_sync.assert_not_called()
+            else:
+                self.assertEqual(first.command.call_args_list[2:], [old, *baseline, control_write, new,
+                                                                     call(f'/usr/bin/rename {temp} {document}')])
+            if fault == 'sync':
+                raise RuntimeError(f'{operation}: status 1')
             if dirty:
                 with candidate.open('r+b') as disk:
                     disk.seek(512 + 1024 + 58)
@@ -287,14 +316,14 @@ class PowerLoss(unittest.TestCase):
                 second.boot = first.boot
                 second.command.side_effect = [mounts, cmdline, writes[control]]
 
-        first.interrupt_after_sync.side_effect = interrupt
+        barrier.side_effect = interrupt
         complete = [('cat', control), ('cat', document), ('ls -p', Path('/etc'))]
 
         def boot(build, image, *args):
             self.assertEqual(image, candidate)
             if factory.call_count == 2:
                 self.assertEqual(checks, complete)
-                first.interrupt_after_sync.assert_called_once()
+                barrier.assert_called_once()
                 first.poweroff.assert_not_called()
                 self.assertEqual(image.read_bytes()[512 + 1024 + 58], int(not dirty))
                 with image.open('r+b') as disk:
@@ -302,19 +331,20 @@ class PowerLoss(unittest.TestCase):
                     disk.write(b'rebooted')
             return first if factory.call_count == 1 else second
 
-        candidate = folder / 'power-loss.img'
+        candidate = folder / ('power-loss-fsync.img' if fsync else 'power-loss.img')
         factory.side_effect = boot
         if fault == 'sync':
-            with self.assertRaisesRegex(RuntimeError, '/bin/sync: status 1'):
-                installer.power_loss(folder, base, folder, [None, root], 'code', base)
+            with self.assertRaisesRegex(RuntimeError, f'{operation}: status 1'):
+                installer.power_loss(folder, base, folder, [None, root], 'code', base, fsync=fsync)
             factory.assert_called_once()
+            first.poweroff.assert_not_called()
             self.assertEqual(checks, [])
             return
         result = nullcontext()
         if phase:
             result = self.assertRaisesRegex(RuntimeError, rf'^{phase} reboot:')
         with redirect_stdout(StringIO()), result as error:
-            installer.power_loss(folder, base, folder, [None, root], 'code', base)
+            installer.power_loss(folder, base, folder, [None, root], 'code', base, fsync=fsync)
         self.assertEqual(base.read_bytes(), original)
         self.assertEqual(factory.call_count, 1 if phase == 'before' else 2)
         if error:
@@ -333,19 +363,21 @@ class PowerLoss(unittest.TestCase):
         second.poweroff.assert_called_once()
 
     def test_mount_policy_and_data(self):
-        self.exercise(dirty=True)
-        self.exercise(dirty=False)
+        for dirty, fsync in product((True, False), repeat=2):
+            with self.subTest(dirty=dirty, fsync=fsync):
+                self.exercise(dirty, fsync=fsync)
 
     def test_control_loss(self):
-        for dirty, phase, fault in product((True, False), ('before', 'after'), ('missing', 'short', 'changed')):
-            with self.subTest(dirty=dirty, phase=phase, fault=fault):
-                self.exercise(dirty, phase=phase, fault=fault, control_fault=True)
+        faults = ('missing', 'short', 'changed')
+        for dirty, fsync, phase, fault in product((True, False), (True, False), ('before', 'after'), faults):
+            with self.subTest(dirty=dirty, fsync=fsync, phase=phase, fault=fault):
+                self.exercise(dirty, phase=phase, fault=fault, control_fault=True, fsync=fsync)
 
     def test_replacement_loss(self):
         faults = ('missing', 'short', 'changed', 'old', 'temporary')
-        for dirty, phase, fault in product((True, False), ('before', 'after'), faults):
-            with self.subTest(dirty=dirty, phase=phase, fault=fault):
-                self.exercise(dirty, phase=phase, fault=fault)
+        for dirty, fsync, phase, fault in product((True, False), (True, False), ('before', 'after'), faults):
+            with self.subTest(dirty=dirty, fsync=fsync, phase=phase, fault=fault):
+                self.exercise(dirty, phase=phase, fault=fault, fsync=fsync)
 
 
 class ReplacementCounts(unittest.TestCase):
@@ -2684,8 +2716,9 @@ class M3Reporting(unittest.TestCase):
             self.iso, image, self.steps['inspect'].return_value)
         inventory = stages.index('incomplete-inventory-rescue')
         self.assertEqual((stages[inventory - 1], stages[inventory + 1]), ('duplicate-root-rescue', 'power-loss'))
-        self.steps['power_loss'].assert_called_once_with(
-            self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
+        self.assertEqual(stages[inventory + 2], 'power-loss-fsync')
+        args = (self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
+        self.assertEqual(self.steps['power_loss'].call_args_list, [call(*args), call(*args, fsync=True)])
         self.steps['boot_check'].assert_called_once_with(
             self.iso.parent, image, image.parent, self.steps['inspect'].return_value, *self.firmware)
         self.assertEqual(stages[-6:], ['uefi', 'workspace-cleanup', 'incomplete-inventory-install',

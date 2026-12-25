@@ -1183,7 +1183,7 @@ def check_rescue(guest, reason):
     require("SzpontOS" in guest.command("uname -s").splitlines(), f"rescue shell: {guest.log}")
 
 
-def power_loss(build, image, folder, parts, code, template):
+def power_loss(build, image, folder, parts, code, template, *, fsync=False):
     root = parts[1]
     guid = root["partuuid"]
     path = "/etc/power-loss.txt"
@@ -1192,25 +1192,32 @@ def power_loss(build, image, folder, parts, code, template):
     temp = document + ".new"
     old = f"old-{uuid.uuid4().hex}"
     new = f"new-{uuid.uuid4().hex}"
-    candidate = folder / "power-loss.img"
-    variables = folder / "power-loss-vars.fd"
+    scenario = "power-loss-fsync" if fsync else "power-loss"
+    candidate = folder / f"{scenario}.img"
+    variables = folder / f"{scenario}-vars.fd"
     sparse_copy(image, candidate)
     shutil.copyfile(template, variables)
-    with UefiGuest(build, candidate, variables, code, 4, "installer-power-loss-write") as guest:
+    with UefiGuest(build, candidate, variables, code, 4, f"installer-{scenario}-write") as guest:
         check_running_root(guest, guid, "/dev/sda2")
         guest.command(f"echo {old} > {document}")
+        if fsync:
+            guest.command(f"echo {token} > {path}")
         guest.command("/bin/sync")
         require(old in guest.command(f"cat {document}").splitlines(),
                 f"before rename: missing original contents in {document}")
-        guest.command(f"echo {token} > {path}")
+        if not fsync:
+            guest.command(f"echo {token} > {path}")
         guest.command(f"echo {new} > {temp}")
-        guest.command(f"/usr/bin/rename {temp} {document}")
-        guest.interrupt_after_sync()
+        if fsync:
+            guest.interrupt_after_success(f"/usr/bin/rename --fsync {temp} {document}", "RENAME_FSYNC")
+        else:
+            guest.command(f"/usr/bin/rename {temp} {document}")
+            guest.interrupt_after_sync()
 
     start = root["start"] * 512
     length = (root["end"] + 1) * 512 - start
     files = (DesktopFile(path, token + "\n"), DesktopFile(document, new + "\n"))
-    snapshot = folder / "power-loss-root.img"
+    snapshot = folder / f"{scenario}-root.img"
 
     def check_synced_files(phase):
         sparse_range(candidate, snapshot, start, 0, length)
@@ -1234,7 +1241,7 @@ def power_loss(build, image, folder, parts, code, template):
         header = disk.read(4)
     require(header in (b"\x53\xef\0\0", b"\x53\xef\1\0"), f"unexpected Ext2 header: {header!r}")
     snapshot.unlink()  # Keep the next copy sparse too.
-    with UefiGuest(build, candidate, variables, code, 4, "installer-power-loss-reboot") as guest:
+    with UefiGuest(build, candidate, variables, code, 4, f"installer-{scenario}-reboot") as guest:
         if header[2] == 0:
             check_rescue(guest, f"[BOOT] Cannot mount /dev/sda2 on /newroot for PARTUUID={guid} "
                                 "(Read-only file system); using rescue")
@@ -1247,7 +1254,7 @@ def power_loss(build, image, folder, parts, code, template):
 
     # Rescue does not mount root. Check exact bytes offline in both cases.
     check_synced_files("after")
-    print(f"PASS installer power loss: {outcome}, synced file and rename preserved", flush=True)
+    print(f"PASS installer {scenario}: {outcome}, synced file and rename preserved", flush=True)
 
 
 def check_iso_cleanup(guest, command):
@@ -2214,6 +2221,8 @@ def m3_cli_stages(iso, test_iso, firmware, stage):
             incomplete_inventory_rescue(build, image, folder, parts, *firmware)
         with stage("power-loss"):
             power_loss(build, image, folder, parts, *firmware)
+        with stage("power-loss-fsync"):
+            power_loss(build, image, folder, parts, *firmware, fsync=True)
         # Persistence writes to the original disk only after all copies have booted.
         with stage("uefi"):
             boot_check(build, image, folder, parts, *firmware)
@@ -2258,6 +2267,7 @@ def main():
                           help="verify ISO installer refusal with an incomplete neighboring MBR scan")
     scenario.add_argument("--interruption", action="store_true", help="boot mid-copy, pre-commit and committed disks")
     scenario.add_argument("--power-loss", action="store_true", help="kill installed guest after sync and reboot its disk")
+    scenario.add_argument("--power-loss-fsync", action="store_true", help="kill after file and directory fsync and reboot")
     args = parser.parse_args()
     if args.m3 or args.desktop or args.desktop_boot or args.cli_from_desktop or args.gui:
         try:
@@ -2287,8 +2297,8 @@ def main():
         if args.duplicate_root_inspection:
             return duplicate_root_inspection(iso, image, partitions(image))
         parts = inspect(iso.parent, image, folder)
-        if args.power_loss:
-            return power_loss(iso.parent, image, folder, parts, *firmware)
+        if args.power_loss or args.power_loss_fsync:
+            return power_loss(iso.parent, image, folder, parts, *firmware, fsync=args.power_loss_fsync)
         if args.verify_content:
             return verify_content(iso, image, parts)
         if args.verify_esp:
