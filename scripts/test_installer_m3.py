@@ -444,6 +444,43 @@ with patch.multiple(installer, m3_preflight=DEFAULT, m3_cli_stages=DEFAULT,
         result = self.child(self.iso, '--m3', self.interruption)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @patch.object(installer, 'm3_cli_stages', installer.m3_cli_stages)
+    @patch.object(installer, 'preflight')
+    @patch.object(installer, 'inspect')
+    @patch.object(installer, 'inspect_from_iso')
+    def test_interrupt_active_stage(self, committed, inspect, preflight):
+        report = self.iso.parent / 'm3-report.json'
+        log = self.iso.parent / 'installer-inspect.log'
+        cause = KeyboardInterrupt()
+
+        def interrupt(build, image, folder):
+            preflight.assert_called_once_with(self.iso, image)
+            self.assertTrue(folder.is_dir())
+            image.write_bytes(b'partial disk')
+            log.write_bytes(b'partial inspection')
+            running = json.loads(report.read_text())
+            self.assertEqual((running['status'], running['current_stage']), ('RUNNING', 'inspect'))
+            raise cause
+
+        inspect.side_effect = interrupt
+        with self.assertRaisesRegex(SystemExit, '^FAIL M3 inspect: KeyboardInterrupt') as error:
+            installer.qualify_m3(self.iso, self.interruption)
+        self.assertIs(error.exception.__cause__, cause)
+        committed.assert_not_called()
+        self.assertFalse(inspect.call_args.args[2].exists())
+        failed = json.loads(report.read_text())
+        self.assertEqual((failed['status'], failed['current_stage'], failed['error']),
+                         ('FAIL', 'inspect', 'KeyboardInterrupt'))
+        self.assertEqual([(s['name'], s['status']) for s in failed['stages']],
+                         [('workspace-create', 'PASS'), ('preflight-install', 'PASS'), ('inspect', 'FAIL')])
+        stage = failed['stages'][-1]
+        self.assertEqual((stage['error'], stage['artifacts']), ('KeyboardInterrupt', [str(log)]))
+        self.assertEqual(log.read_bytes(), b'partial inspection')
+
+        result = self.child(self.iso, '--m3', self.interruption)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(report.read_text())['status'], 'PASS')
+
     def test_partial_acquisition(self):
         first, last = sorted((self.iso.parent, self.interruption.parent),
                              key=lambda path: (path.stat().st_dev, path.stat().st_ino))
