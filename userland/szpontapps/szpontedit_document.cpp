@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <tuple>
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -546,12 +547,33 @@ RecoveryStore::~RecoveryStore() {
     if (fd_ >= 0) close(fd_);
 }
 
-bool RecoveryStore::claim(Recovery &item, std::string &error) {
+// Older CLI records can contain redundant separators or './'. Keep '..'
+// intact: resolving it lexically can cross a symlink.
+static void normalize_path(std::string &path) {
+    for (size_t i = 0; i < path.size();) {
+        if (path.compare(i, 2, "//") == 0) path.erase(i, 1);
+        else if (path.compare(i, 3, "/./") == 0) path.erase(i, 2);
+        else ++i;
+    }
+}
+
+// A matching name alone permits rescue as a copy, never an in-place save.
+static int match_base(const Document &doc, const Document &disk) {
+    if (!doc.parent.filesystem || !disk.version.filesystem || !same_generation(doc.parent, disk.parent) ||
+        !same_file(doc.identity, disk.identity) || !same_generation(doc.version, disk.version)) return 0;
+    return same_version(doc.version, disk.version) && same_metadata(doc.identity, disk.identity) &&
+           doc.saved == disk.saved ? 2 : 1;
+}
+
+bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested) {
     if (fd_ >= 0 || !prepare(error)) return false;
     int scan = dup(directory_->fd);
     if (scan < 0) return recovery_error(error, "scan");
     DIR *dir = fdopendir(scan);
     if (!dir) { close(scan); return recovery_error(error, "scan"); }
+    // Sequence numbers order slots within one session only. Compare the
+    // publication times of session winners, preferring the requested base.
+    std::tuple<int, time_t, long, unsigned long> best{};
     while (auto *entry = readdir(dir)) {
         std::string name(entry->d_name);
         if (name.size() != 14 || name.compare(0, 8, "session-")) continue;
@@ -562,13 +584,15 @@ bool RecoveryStore::claim(Recovery &item, std::string &error) {
             if (errno != ENOENT) recovery_error(error, "session open");
             continue;
         }
-        if (!private_file(lease) || flock(lease, LOCK_EX | LOCK_NB) != 0 || fversion(lease, &lease_) ||
-            !attached(base, lease_)) {
+        file_version_t token{}, slots[2]{};
+        if (!private_file(lease) || flock(lease, LOCK_EX | LOCK_NB) != 0 || fversion(lease, &token) ||
+            !attached(base, token)) {
             close(lease);
             continue;
         }
-        // Hold the same lock through the prompt and all subsequent edits.
-        slots_[0] = slots_[1] = {};
+        Recovery latest;
+        unsigned long newest = 0;
+        timespec modified{};
         for (unsigned slot = 0; slot < 2; ++slot) {
             auto path = base + (slot ? ".1" : ".0");
             int in = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -580,34 +604,58 @@ bool RecoveryStore::claim(Recovery &item, std::string &error) {
             unsigned long sequence = 0;
             file_version_t before{}, after{};
             bool known = private_file(in) && !fversion(in, &before);
-            bool valid = known && read_record(in, candidate, sequence) && sequence % 2 == slot;
-            if (known && !szpont_lversion(path.c_str(), &after) && same_version(before, after)) slots_[slot] = before;
+            struct stat st{};
+            bool valid = known && read_record(in, candidate, sequence) && sequence % 2 == slot && !fstat(in, &st);
+            if (known && !szpont_lversion(path.c_str(), &after) && same_version(before, after)) slots[slot] = before;
             else valid = false;
-            if (!valid) error = "Invalid recovery snapshot; file kept.";
-            else if (sequence > sequence_) {
-                sequence_ = sequence;
-                item = std::move(candidate);
+            if (!valid) {
+                if (!requested) error = "Invalid recovery snapshot; file kept.";
+            }
+            else if (sequence > newest) {
+                newest = sequence;
+                latest = std::move(candidate);
+                modified = st.st_mtim;
             }
             close(in);
         }
-        // Revalidate the selected slot together with its lease after the
-        // potentially long reads of both records, including a folder ABA.
-        file_version_t selected{};
-        auto path = base + (sequence_ % 2 ? ".1" : ".0");
-        auto epoch = szpont_tree_epoch();
-        if (sequence_ && directory_->valid() && attached(base, lease_) &&
-            !szpont_lversion(path.c_str(), &selected) && same_version(selected, slots_[sequence_ % 2]) &&
-            epoch == szpont_tree_epoch()) {
-            fd_ = lease;
-            file_ = base;
-            break;
+        // Save As can leave the previous path in the older slot. Never
+        // claim that slot independently of the current session document.
+        normalize_path(latest.document.path);
+        if (!newest || (requested && latest.document.path != requested->path)) {
+            close(lease);
+            continue;
         }
-        if (sequence_) recovery_error(error, "session check", EAGAIN);
-        sequence_ = 0;
-        close(lease);
+        auto rank = std::make_tuple(requested ? match_base(latest.document, *requested) : 0,
+                                    modified.tv_sec, modified.tv_nsec, slots[newest % 2].generation);
+        if (fd_ >= 0 && rank <= best) {
+            close(lease);
+            continue;
+        }
+        if (fd_ >= 0) close(fd_);
+        fd_ = lease;
+        file_ = base;
+        lease_ = token;
+        slots_[0] = slots[0];
+        slots_[1] = slots[1];
+        sequence_ = newest;
+        item = std::move(latest);
+        best = rank;
     }
     closedir(dir);
-    return fd_ >= 0;
+    if (fd_ < 0) return false;
+    // Keep the winning lock through the prompt, but recheck the namespace
+    // after scanning the other sessions (including a recovery folder ABA).
+    file_version_t selected{};
+    auto path = file_ + (sequence_ % 2 ? ".1" : ".0");
+    auto epoch = szpont_tree_epoch();
+    if (!prepare(error) || szpont_lversion(path.c_str(), &selected) ||
+        !same_version(selected, slots_[sequence_ % 2]) || epoch != szpont_tree_epoch()) {
+        close(fd_);
+        fd_ = -1;
+        sequence_ = 0;
+        return recovery_error(error, "session check", EAGAIN);
+    }
+    return true;
 }
 
 bool RecoveryStore::publish(const Document &doc, const std::string &text, std::string &error) {
@@ -703,6 +751,7 @@ void FileJob::run() {
     switch (op) {
     case Operation::Open:
     case Operation::Reload: {
+        if (op == Operation::Open) normalize_path(path);
         document.path = path;
         auto state = load_file(path, document.saved, document.identity, document.version, document.parent);
         if (state == FileResult::TooLarge) error = "The file exceeds the 2 MiB editor limit.";
@@ -712,6 +761,11 @@ void FileJob::run() {
             error = "This file is not a UTF-8 text document.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = "File changed while reading. Try again.";
+        if (op == Operation::Open) {
+            if (!error.empty()) document.version = {};
+            snapshot = std::make_unique<Recovery>();
+            if (!store->claim(*snapshot, recovery_error, &document)) snapshot.reset();
+        }
         break;
     }
     case Operation::Inspect:
@@ -737,15 +791,25 @@ void FileJob::run() {
         store->publish(*base, text, error);
         break;
     case Operation::Claim: {
-        Recovery item;
-        found = store->claim(item, error);
-        document = std::move(item.document);
-        text = std::move(item.text);
+        snapshot = std::make_unique<Recovery>();
+        if (!store->claim(*snapshot, recovery_error)) snapshot.reset();
+        else {
+            path = snapshot->document.path;
+            if (!path.empty() && load_file(path, document.saved, document.identity, document.version,
+                                            document.parent) != FileResult::Ok) document.version = {};
+        }
         break;
     }
     case Operation::Remove:
         store->remove(error);
         break;
+    }
+    if (snapshot && !snapshot->document.path.empty()) {
+        auto &doc = snapshot->document;
+        if (match_base(doc, document) != 2 || doc.inspect().change != DiskChange::Unchanged) {
+            doc = Document{};
+            doc.recovered = true;
+        }
     }
 }
 
@@ -793,6 +857,14 @@ void DocumentIO::work() {
         }
         auto job = std::move(pending_.front());
         pending_.pop_front();
+        // A superseded result awaiting GUI dispatch must not lock the
+        // requested snapshot out of the next scan in this same worker.
+        if (job->op == Operation::Open) {
+            for (auto it = done_.begin(); it != done_.end();) {
+                if ((*it)->snapshot && (*it)->generation != job->generation) it = done_.erase(it);
+                else ++it;
+            }
+        }
         pthread_mutex_unlock(&mutex_);
         job->run();
         pthread_mutex_lock(&mutex_);

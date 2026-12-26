@@ -63,7 +63,7 @@ public:
     ~RecoveryStore();
     bool publish(const Document &document, const std::string &text, std::string &error);
     bool remove(std::string &error);
-    bool claim(Recovery &recovery, std::string &error);
+    bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr);
 private:
     bool prepare(std::string &error);
     std::shared_ptr<Directory> directory_;
@@ -90,7 +90,8 @@ struct FileJob {
     Document document;
     Inspection inspection;
     StoreResult result{StoreResult::Rejected};
-    bool found{false};
+    std::unique_ptr<Recovery> snapshot;
+    std::string recovery_error;
 
     void run();
 };

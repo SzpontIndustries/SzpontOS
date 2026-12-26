@@ -173,25 +173,35 @@ public:
     }
 
     void recovered(std::shared_ptr<FileJob> item) {
-        if (!item->error.empty()) status(item->error, true);
-        if (!item->found) return;
-        auto label = item->document.path.empty() ? "Untitled" : item->document.path;
-        dialog_->present("Recover unsaved document?", label + "\n" + std::to_string(item->text.size()) + " bytes — UTF-8",
-            "Restore", [this, item]() {
+        if (!item->snapshot) {
+            if (!item->recovery_error.empty() && !error_) status(item->recovery_error, true);
+            return;
+        }
+        const bool detached = !item->path.empty() && item->snapshot->document.path.empty();
+        auto label = item->path.empty() ? "Untitled" : item->path;
+        label += item->op == Operation::Open && item->error.empty()
+            ? "\nCancel keeps the disk version and snapshot." : "\nCancel keeps the snapshot for later.";
+        dialog_->present(detached ? "File changed — recover a copy?" : "Recover unsaved document?", label,
+            detached ? "Restore copy" : "Restore", [this, item, detached]() {
                 if (!current(*item)) return;
+                retire_session();
                 ++generation_;
                 recovery_ = item->store;
-                document_ = std::make_shared<Document>(std::move(item->document));
+                recovery_published_ = true;
+                document_ = std::make_shared<Document>(std::move(item->snapshot->document));
                 if (destination_->is_visible()) show_go(false);
                 monitor_document();
-                text_->set_text(std::move(item->text));
-                status("Recovered unsaved document — UTF-8");
+                text_->set_text(std::move(item->snapshot->text));
+                status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — UTF-8");
+                if (item->generation == initial_generation_ && initial_position_.line && !jump(initial_position_))
+                    status(position_error, true);
                 focus_editor();
             },
             "Discard", [this, item]() {
+                if (!current(*item)) return;
                 auto job = request(Operation::Remove);
                 job->store = item->store;
-                job->scan_again = true;
+                job->scan_again = item->op == Operation::Claim;
                 io_.submit(std::move(job));
             });
     }
@@ -218,10 +228,7 @@ public:
 
     void open_initial(const std::string &argument, Position position) {
         if (argument.empty()) return offer_recovery();
-        char cwd[256]{};
-        if (argument.front() != '/' && getcwd(cwd, sizeof(cwd)))
-            open_file(std::string(cwd) + "/" + argument);
-        else open_file(argument);
+        open_file(argument);
         initial_generation_ = generation_;
         initial_position_ = position;
     }
@@ -366,9 +373,15 @@ private:
         switch (job->op) {
         case Operation::Open:
         case Operation::Reload:
-            if (current(*job)) {
+            if (current(*job) && !modal()) {
                 opened(*job);
-                if (job->generation == initial_generation_) offer_recovery();
+                if (job->op == Operation::Open) {
+                    // Installing the disk buffer may advance the revision. Bind
+                    // both prompt actions to that exact buffer, even on failure.
+                    job->base = document_;
+                    job->revision = revision_;
+                    recovered(std::move(job));
+                }
             } else if (job->generation == generation_) status("Open cancelled. New edits kept.");
             break;
         case Operation::Inspect:
@@ -615,6 +628,15 @@ private:
         ++generation_;
         auto job = request(reload ? Operation::Reload : Operation::Open);
         job->path = path;
+        if (!reload) {
+            if (path.empty()) return status("No file selected.", true);
+            if (path.front() != '/') {
+                char cwd[4096];
+                if (!getcwd(cwd, sizeof(cwd))) return status("Current folder unavailable.", true);
+                job->path = std::string(cwd) + "/" + path;
+            }
+            job->store = std::make_shared<RecoveryStore>();
+        }
         status(reload ? "Reloading…" : "Opening…");
         io_.submit(std::move(job));
     }
