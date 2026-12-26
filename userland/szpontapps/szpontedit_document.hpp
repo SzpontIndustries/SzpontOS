@@ -38,22 +38,38 @@ struct Destination {
     explicit Destination(const std::string &name);
 };
 
+struct Buffer {
+    // One tag per logical newline, independent of UTF-8 byte offsets.
+    static constexpr char lf = 'L', crlf = 'W', cr = 'C';
+    std::string text, endings;
+    char preferred{lf};
+    bool bom{false};
+    bool converted{false}; // Explicit conversion since the last disk baseline.
+
+    static Buffer decode(const std::string &bytes);
+    std::string serialize() const;
+    std::string format() const;
+    void edit(const std::string &contents, size_t cursor_line);
+};
+
 struct Document {
+    // saved is always the exact disk snapshot used for conflict checks.
     std::string path, saved;
+    Buffer baseline;
     struct stat identity {};
     file_version_t parent {};
     file_version_t version {};
     bool sync_pending{false};
     bool recovered{false};
 
-    bool dirty(const std::string &text) const;
+    bool dirty(const Buffer &buffer) const;
     Inspection inspect() const;
-    StoreResult save(const Destination &target, const std::string &text, std::string &error);
+    StoreResult save(const Destination &target, const Buffer &buffer, std::string &error);
 };
 
 struct Recovery {
     Document document;
-    std::string text;
+    Buffer buffer;
 };
 
 class RecoveryStore {
@@ -62,7 +78,7 @@ public:
     RecoveryStore(const RecoveryStore &) = delete;
     RecoveryStore &operator=(const RecoveryStore &) = delete;
     ~RecoveryStore();
-    bool publish(const Document &document, const std::string &text, std::string &error);
+    bool publish(const Document &document, const Buffer &buffer, std::string &error);
     bool remove(std::string &error);
     bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr);
 private:
@@ -90,7 +106,8 @@ struct FileJob {
     unsigned long generation, revision;
     std::shared_ptr<const Document> base;
     std::shared_ptr<RecoveryStore> store;
-    std::string path, text, error;
+    std::string path, error;
+    Buffer buffer;
     bool copy{false}, confirm{false}, close_after{false}, scan_again{false};
     std::unique_ptr<Destination> target;
     Document document;

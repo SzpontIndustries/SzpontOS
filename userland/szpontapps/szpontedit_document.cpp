@@ -405,10 +405,84 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
 
 Destination::Destination(const std::string &name) : path(name), state(load_file(path, before, expected, version, parent)) {}
 
-bool Document::dirty(const std::string &text) const { return recovered || sync_pending || text != saved; }
+Buffer Buffer::decode(const std::string &bytes) {
+    Buffer out;
+    out.bom = bytes.compare(0, 3, "\xef\xbb\xbf") == 0;
+    out.text.reserve(bytes.size());
+    size_t counts[128]{};
+    for (size_t i = out.bom ? 3 : 0; i < bytes.size(); ++i) {
+        char c = bytes[i];
+        if (c != '\r' && c != '\n') {
+            out.text += c;
+            continue;
+        }
+        char tag = lf;
+        if (c == '\r') {
+            tag = cr;
+            if (i + 1 < bytes.size() && bytes[i + 1] == '\n') { ++i; tag = crlf; }
+        }
+        out.text += '\n';
+        out.endings += tag;
+        ++counts[unsigned(tag)];
+    }
+    // Most frequent ending, first occurrence breaks ties.
+    auto most = *std::max_element(counts, counts + 128);
+    for (char tag : out.endings) {
+        if (counts[unsigned(tag)] == most) { out.preferred = tag; break; }
+    }
+    return out;
+}
 
-StoreResult Document::save(const Destination &target, const std::string &text, std::string &error) {
+void Buffer::edit(const std::string &contents, size_t cursor_line) {
+    // TextArea leaves the caret immediately after a replacement, including
+    // undo/redo. Anchor at that boundary even for repeated identical lines.
+    size_t count = std::count(contents.begin(), contents.end(), '\n');
+    size_t suffix = std::min(endings.size(), count - std::min(count, cursor_line));
+    if (count > endings.size()) endings.insert(endings.size() - suffix, count - endings.size(), preferred);
+    else if (count < endings.size()) endings.erase(count - suffix, endings.size() - count);
+    text = contents;
+}
+
+std::string Buffer::serialize() const {
+    std::string bytes;
+    bytes.reserve(text.size() + 3);
+    if (bom) bytes += "\xef\xbb\xbf";
+    size_t line = 0;
+    for (char c : text) {
+        if (c != '\n') { bytes += c; continue; }
+        char tag = endings[line++];
+        // A newly empty line between bare CR and LF must still decode as
+        // two breaks. Encode the second as CRLF in this ambiguous case.
+        if (tag != lf || (!bytes.empty() && bytes.back() == '\r')) bytes += '\r';
+        if (tag != cr) bytes += '\n';
+    }
+    return bytes;
+}
+
+static const char *ending_name(char tag) {
+    return tag == Buffer::lf ? "LF" : tag == Buffer::cr ? "CR" : "CRLF";
+}
+
+std::string Buffer::format() const {
+    std::string label = bom ? "UTF-8 BOM" : "UTF-8";
+    if (!endings.empty() && endings.find_first_not_of(endings.front()) != endings.npos) label += " Mixed";
+    else if (!endings.empty() && endings.front() != preferred) label += std::string(" ") + ending_name(endings.front());
+    return label + " / " + ending_name(preferred);
+}
+
+bool Document::dirty(const Buffer &buffer) const {
+    return recovered || sync_pending || buffer.bom != baseline.bom || buffer.preferred != baseline.preferred ||
+           buffer.text != baseline.text ||
+           buffer.endings != baseline.endings;
+}
+
+StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error) {
     error.clear();
+    auto text = buffer.serialize();
+    if (text.size() > SzpontUI::max_text_bytes) {
+        error = "File exceeds 2 MiB with this BOM and line ending format.";
+        return StoreResult::Rejected;
+    }
     Directory dir(folder(target.path));
     if (!dir.valid() || !same_generation(dir.id, target.parent) ||
         (target.path == path && !same_generation(parent, dir.id))) {
@@ -426,6 +500,7 @@ StoreResult Document::save(const Destination &target, const std::string &text, s
         if (sync_only) {
             auto result = sync_document(dir, error);
             sync_pending = result == StoreResult::SyncPending;
+            baseline = buffer;
             recovered = false;
             return result;
         }
@@ -436,7 +511,8 @@ StoreResult Document::save(const Destination &target, const std::string &text, s
     if (result == StoreResult::Saved || result == StoreResult::SyncPending) {
         path = target.path;
         parent = target.parent;
-        saved = text;
+        saved = std::move(text);
+        baseline = buffer;
         recovered = false;
         sync_pending = result == StoreResult::SyncPending;
     }
@@ -496,25 +572,46 @@ bool private_file(int fd) {
 bool read_record(int fd, Recovery &item, unsigned long &sequence) {
     RecoveryHeader h{};
     if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
-        std::memcmp(h.magic, recovery_magic, 7) || (h.magic[7] != '1' && h.magic[7] != '2') || !h.sequence ||
+        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < '1' || h.magic[7] > '3' || !h.sequence ||
         h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
-        h.text_size > SzpontUI::max_text_bytes || h.sync_pending > 1) return false;
+        h.text_size > (h.magic[7] == '3' ? 2 * SzpontUI::max_text_bytes + 3 : SzpontUI::max_text_bytes) ||
+        h.sync_pending > 1) return false;
     auto &doc = item.document;
     // Legacy snapshots have no trustworthy parent. Restore their text but
     // require an explicit new destination rather than adopting today's path.
     unsigned long expected{};
-    if (h.magic[7] == '2' && (!read_exact(fd, reinterpret_cast<char *>(&doc.parent), sizeof(doc.parent)) ||
+    if (h.magic[7] != '1' && (!read_exact(fd, reinterpret_cast<char *>(&doc.parent), sizeof(doc.parent)) ||
                               !read_exact(fd, reinterpret_cast<char *>(&expected), sizeof(expected)))) return false;
     doc.path.resize(h.path_size);
     doc.saved.resize(h.saved_size);
-    item.text.resize(h.text_size);
+    std::string payload(h.text_size, '\0');
     char extra;
     if (!read_exact(fd, doc.path.data(), doc.path.size()) ||
         !read_exact(fd, doc.saved.data(), doc.saved.size()) ||
-        !read_exact(fd, item.text.data(), item.text.size()) || read(fd, &extra, 1) != 0 ||
+        !read_exact(fd, payload.data(), payload.size()) || read(fd, &extra, 1) != 0 ||
         doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
-        !SzpontUI::Utf8::valid(doc.saved) || !SzpontUI::Utf8::valid(item.text)) return false;
-    if (h.magic[7] == '2' && checksum(h, doc, item.text) != expected) return false;
+        !SzpontUI::Utf8::valid(doc.saved) || !SzpontUI::Utf8::valid(payload)) return false;
+    if (h.magic[7] != '1' && checksum(h, doc, payload) != expected) return false;
+    doc.baseline = Buffer::decode(doc.saved);
+    auto &buffer = item.buffer;
+    if (h.magic[7] == '3') {
+        auto split = payload.find(':', 2);
+        if (split == payload.npos || split > SzpontUI::max_text_bytes + 2 ||
+            payload.size() - split - 1 > SzpontUI::max_text_bytes ||
+            payload[1] < '0' || payload[1] > '3') return false;
+        buffer.preferred = payload[0];
+        buffer.bom = (payload[1] - '0') & 1;
+        buffer.converted = (payload[1] - '0') & 2;
+        buffer.endings = payload.substr(2, split - 2);
+        buffer.text = payload.substr(split + 1);
+        if (std::string_view("LWC").find(buffer.preferred) == std::string_view::npos ||
+            buffer.endings.find_first_not_of("LWC") != std::string::npos ||
+            buffer.text.find('\r') != std::string::npos ||
+            buffer.endings.size() != size_t(std::count(buffer.text.begin(), buffer.text.end(), '\n'))) return false;
+    } else {
+        buffer = Buffer::decode(payload);
+        if (buffer.endings.empty()) buffer.preferred = doc.baseline.preferred;
+    }
     doc.version = h.version;
     doc.identity.st_dev = h.device;
     doc.identity.st_ino = h.inode;
@@ -667,7 +764,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     return true;
 }
 
-bool RecoveryStore::publish(const Document &doc, const std::string &text, std::string &error) {
+bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::string &error) {
     if (!prepare(error)) return false;
     if (fd_ < 0) {
         if (!SzpontUI::sync_parent_directory(directory_->path)) return recovery_error(error, "home sync");
@@ -692,10 +789,16 @@ bool RecoveryStore::publish(const Document &doc, const std::string &text, std::s
     int out = directory_->temporary(stage, ".stage-");
     if (out < 0) return recovery_error(error, "creation");
     const auto &id = doc.identity;
+    // R3 keeps logical text even when CRLF expansion would prevent saving.
+    // Include the default even for a document with no remaining line breaks.
+    std::string text{buffer.preferred, char('0' + buffer.bom + 2 * buffer.converted)};
+    text += buffer.endings;
+    text += ':';
+    text += buffer.text;
     RecoveryHeader h{{}, sequence_ + 1, doc.path.size(), doc.saved.size(), text.size(), doc.version,
                      id.st_dev, id.st_ino, id.st_mode, id.st_uid, id.st_gid, id.st_nlink, doc.sync_pending};
     std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
-    h.magic[7] = '2';
+    h.magic[7] = '3';
     auto sum = checksum(h, doc, text);
     auto append = [&](const char *data, size_t size) {
         while (size) {
@@ -791,9 +894,10 @@ bool changes(const Lines &base, const Lines &other, size_t side, std::vector<Edi
 
 bool compare_text(FileJob &job) {
     Lines lines[3];
-    const std::string *sources[] = {&job.base->saved, &job.text, &job.document.saved};
+    const Buffer *sources[] = {&job.base->baseline, &job.buffer, &job.document.baseline};
+    const char *labels[] = {"Base", "Local", "Disk"};
     for (size_t side = 0; side < 3; ++side) {
-        std::string_view rest(*sources[side]);
+        std::string_view rest(sources[side]->text);
         if (rest.size() > 512 * 1024) return false;
         while (!rest.empty()) {
             if (lines[side].size() >= 16384) return false;
@@ -801,6 +905,34 @@ bool compare_text(FileJob &job) {
             auto count = end == rest.npos ? rest.size() : end + 1;
             lines[side].push_back(rest.substr(0, count));
             rest.remove_prefix(count);
+        }
+    }
+    auto format_changed = [&](const Buffer &other) {
+        const auto &base = *sources[0];
+        return base.bom != other.bom || base.preferred != other.preferred ||
+               (base.endings != other.endings && (base.endings.size() == other.endings.size() ||
+                base.endings.find_first_not_of(base.preferred) != std::string::npos ||
+                other.endings.find_first_not_of(other.preferred) != std::string::npos));
+    };
+    if (format_changed(*sources[1]) || format_changed(*sources[2])) {
+        auto &fragment = job.fragments.emplace_back();
+        fragment.title = "UTF-8 and line endings";
+        for (size_t side = 0; side < 3; ++side) {
+            auto &source = *sources[side];
+            fragment.rows.push_back(std::string(labels[side]) + " @ " + source.format());
+            std::string row = "  ";
+            for (char tag : {Buffer::lf, Buffer::crlf, Buffer::cr})
+                row += std::string(ending_name(tag)) + ": " +
+                       std::to_string(std::count(source.endings.begin(), source.endings.end(), tag)) + "  ";
+            fragment.rows.push_back(std::move(row));
+            if (side && source.endings != sources[0]->endings) {
+                auto &base = sources[0]->endings;
+                size_t n = 0;
+                while (n < std::min(base.size(), source.endings.size()) && base[n] == source.endings[n]) ++n;
+                fragment.rows.push_back("  First difference at line " + std::to_string(n + 1) + ": " +
+                    (n < base.size() ? ending_name(base[n]) : "EOF") + " → " +
+                    (n < source.endings.size() ? ending_name(source.endings[n]) : "EOF"));
+            }
         }
     }
     std::vector<Edit> edits;
@@ -825,7 +957,6 @@ bool compare_text(FileJob &job) {
         auto &fragment = job.fragments.emplace_back();
         fragment.title = changed[1] ? (changed[2] ? "Local + external" : "Local only") : "External only";
         size_t gap = start - cursor[0];
-        const char *labels[] = {"Base", "Local", "Disk"};
         for (size_t side = 0; side < 3; ++side) {
             cursor[side] += gap;
             size_t count = end - start - removed[side] + added[side];
@@ -876,7 +1007,8 @@ void FileJob::run() {
             error = "File changed while reading. Try again.";
         else if (reviewed && match_base(*reviewed, document) != 2)
             error = "Disk changed again. Review before reloading.";
-        else if (op == Operation::Compare) {
+        else document.baseline = Buffer::decode(document.saved);
+        if (error.empty() && op == Operation::Compare) {
             if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
             else if (!compare_text(*this)) {
                 fragments.clear();
@@ -929,10 +1061,10 @@ void FileJob::run() {
             }
             document = std::move(*reviewed);
         } else document = *base;
-        result = document.save(*target, text, error);
+        result = document.save(*target, buffer, error);
         break;
     case Operation::Publish:
-        store->publish(*base, text, error);
+        store->publish(*base, buffer, error);
         break;
     case Operation::Claim: {
         snapshot = std::make_unique<Recovery>();

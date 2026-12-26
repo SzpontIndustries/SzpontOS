@@ -178,7 +178,22 @@ public:
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, text_, review_, dialog_}) add_child(item);
+                 compare_, format_, bom_, lf_, crlf_, cr_, text_, review_, dialog_}) add_child(item);
+        for (auto &button : {bom_, lf_, crlf_, cr_}) button->set_visible(false);
+        format_->on_click.connect([this]() {
+            bool show = !bom_->is_visible();
+            for (auto &button : {bom_, lf_, crlf_, cr_}) button->set_visible(show);
+            arrange(bounds());
+            update();
+        });
+        bom_->on_click.connect([this]() {
+            buffer_.bom = !buffer_.bom;
+            changed();
+            status(buffer_.bom ? "BOM will be written." : "BOM will be omitted.");
+        });
+        lf_->on_click.connect([this]() { convert(Buffer::lf); });
+        crlf_->on_click.connect([this]() { convert(Buffer::crlf); });
+        cr_->on_click.connect([this]() { convert(Buffer::cr); });
         save_->set_style(ButtonStyle::Primary);
         keep_->set_visible(false);
         copy_->set_visible(false);
@@ -240,12 +255,27 @@ public:
             text_->set_focus();
         });
         text_->on_changed.connect([this]() {
-            ++revision_;
-            selection_->set_accent(text_->selection_limited());
-            title();
-            update();
-            if (recovery_published_ && !saving_ && !closing_ && !dirty()) retire_session();
-            else schedule_recovery();
+            const auto &contents = text_->text();
+            if (contents.find('\r') != std::string::npos) {
+                // Clipboard input can include Windows or classic Mac breaks.
+                auto normalized = Buffer::decode(contents);
+                if (normalized.bom) normalized.text.insert(0, "\xef\xbb\xbf");
+                size_t row = text_->line() + std::count(normalized.endings.begin(), normalized.endings.end(), Buffer::cr);
+                auto column = text_->column();
+                buffer_.edit(normalized.text, row);
+                text_->set_text(std::move(normalized.text));
+                if (!text_->set_cursor(row, column)) text_->set_cursor(row);
+                return;
+            }
+            if (contents != buffer_.text) {
+                buffer_.edit(contents, text_->line());
+                // Undoing a join can reinsert a non-default separator. When
+                // back at the disk text, recover its exact map unless the
+                // user explicitly requested a document-wide conversion.
+                if (!buffer_.converted && contents == document_->baseline.text)
+                    buffer_.endings = document_->baseline.endings;
+            }
+            changed();
         });
         text_->on_cursor.connect([this]() {
             update(status_rect_);
@@ -317,7 +347,8 @@ public:
                 document_ = std::make_shared<Document>(std::move(item->snapshot->document));
                 if (destination_->is_visible()) show_go(false);
                 monitor_document();
-                text_->set_text(std::move(item->snapshot->text));
+                buffer_ = std::move(item->snapshot->buffer);
+                text_->set_text(buffer_.text);
                 status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — UTF-8");
                 if (item->generation == initial_generation_ && initial_position_.line && !jump(initial_position_))
                     status(position_error, true);
@@ -466,7 +497,19 @@ public:
             cancel_go_->set_bounds({right - w, y, w, row});
             y += row + gap;
         }
-        status_rect_ = {pad, height() - ui_px(33), width() - 2 * pad, ui_px(24)};
+        if (bom_->is_visible()) {
+            int w = std::min(ui_px(130), (width() - 2 * pad - 3 * gap) / 4);
+            int x = pad;
+            for (auto &button : {bom_, lf_, crlf_, cr_}) {
+                button->set_bounds({x, y, w, row});
+                x += w + gap;
+            }
+            y += row + gap;
+        }
+        int format_width = ui_px(196);
+        format_->set_bounds({pad, height() - row - pad, format_width, row});
+        status_rect_ = {pad + format_width + gap, height() - row - pad,
+                        width() - 2 * pad - format_width - gap, row};
         text_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
         review_->arrange({0, 0, width(), height()});
         dialog_->arrange({0, 0, width(), height()});
@@ -488,6 +531,26 @@ protected:
     }
 
 private:
+    void changed() {
+        ++revision_;
+        format_->set_text(buffer_.format());
+        bom_->set_text(buffer_.bom ? "Remove BOM" : "Add BOM");
+        selection_->set_accent(text_->selection_limited());
+        title();
+        update();
+        if (recovery_published_ && !saving_ && !closing_ && !dirty()) retire_session();
+        else schedule_recovery();
+    }
+
+    void convert(char ending) {
+        buffer_.converted = true;
+        buffer_.preferred = ending;
+        buffer_.endings.assign(buffer_.endings.size(), ending);
+        changed();
+        status("All lines: " + buffer_.format());
+        focus_editor();
+    }
+
     bool modal() const { return review_->is_visible() || dialog_->is_visible() || (picker_ && picker_->is_visible()); }
 
     std::unique_ptr<FileJob> request(Operation op) const {
@@ -573,7 +636,7 @@ private:
         recovery_published_ = true;
         auto job = request(Operation::Publish);
         job->store = recovery_;
-        job->text = text_->text();
+        job->buffer = buffer_;
         io_.submit(std::move(job));
     }
 
@@ -607,7 +670,7 @@ private:
         retire_session(true);
     }
 
-    bool dirty() const { return document_->dirty(text_->text()); }
+    bool dirty() const { return document_->dirty(buffer_); }
 
     void notice(std::string message, bool reviewable = true) {
         notice_ = std::move(message);
@@ -744,7 +807,7 @@ private:
         ++generation_;
         auto job = request(Operation::Compare);
         job->path = document_->path;
-        job->text = text_->text();
+        job->buffer = buffer_;
         status("Comparing base, local buffer and disk…");
         io_.submit(std::move(job));
     }
@@ -769,7 +832,7 @@ private:
                 job->reviewed = std::make_unique<Document>(std::move(item->document));
                 if (overwrite) {
                     saving_ = true;
-                    job->text = std::move(item->text);
+                    job->buffer = std::move(item->buffer);
                 }
                 status(overwrite ? "Saving…" : "Reloading…");
                 io_.submit(std::move(job));
@@ -835,7 +898,8 @@ private:
         document_ = std::make_shared<Document>(std::move(job.document));
         if (destination_->is_visible()) show_go(false);
         monitor_document();
-        text_->set_text(document_->saved);
+        buffer_ = document_->baseline;
+        text_->set_text(buffer_.text);
         status(reload ? "Reloaded — UTF-8" : "UTF-8");
         if (!reload && job.generation == initial_generation_ && initial_position_.line && !jump(initial_position_))
             status(position_error, true);
@@ -848,7 +912,7 @@ private:
         if (saving_) {
             if (!choose) {
                 repeat_save_ = request(Operation::Save);
-                repeat_save_->text = text_->text();
+                repeat_save_->buffer = buffer_;
             }
             status("Save in progress…");
             return;
@@ -861,7 +925,7 @@ private:
         ++generation_;
         auto job = request(Operation::Save);
         job->path = destination;
-        job->text = text_->text();
+        job->buffer = buffer_;
         job->copy = copy;
         job->close_after = close_after;
         saving_ = true;
@@ -894,6 +958,7 @@ private:
         // into the widget: undo history and intervening edits belong to it.
         if (job->result == StoreResult::Saved || job->result == StoreResult::SyncPending) {
             document_ = std::make_shared<Document>(std::move(job->document));
+            if (job->revision == revision_) buffer_.converted = false;
             monitor_document();
             title();
             cancel_recovery();
@@ -901,7 +966,7 @@ private:
             if (job->result == StoreResult::Saved) {
                 if (job->revision == revision_ && job->close_after) return finish_close();
                 if (!dirty()) retire_session();
-                if (again && again->revision != job->revision && document_->dirty(again->text)) {
+                if (again && again->revision != job->revision && document_->dirty(again->buffer)) {
                     again->base = document_;
                     again->path = document_->path;
                     again->close_after = job->close_after;
@@ -1002,6 +1067,12 @@ private:
     }
 
     EditorWindow &window_;
+    Buffer buffer_;
+    std::shared_ptr<Button> format_{std::make_shared<Button>(buffer_.format())};
+    std::shared_ptr<Button> bom_{std::make_shared<Button>("Add BOM")};
+    std::shared_ptr<Button> lf_{std::make_shared<Button>("All to LF")};
+    std::shared_ptr<Button> crlf_{std::make_shared<Button>("All to CRLF")};
+    std::shared_ptr<Button> cr_{std::make_shared<Button>("All to CR")};
     std::shared_ptr<Button> open_{std::make_shared<Button>("Open")};
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
