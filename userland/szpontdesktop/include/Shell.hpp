@@ -118,6 +118,7 @@ protected:
 
 private:
     WindowManager &wm_;
+    uint64_t list_revision_{};
     std::vector<unsigned long> roots_;
     std::shared_ptr<SzpontUI::ListBox> list_;
     std::shared_ptr<SzpontUI::Button> wait_, cancel_, force_;

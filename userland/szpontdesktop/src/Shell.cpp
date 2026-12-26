@@ -559,7 +559,7 @@ LogoutWindow::LogoutWindow(WindowManager &wm) : Window({1, 1}, "Log out"), wm_(w
     cancel_->on_click.connect([this] { on_cancel(); });
     force_->on_click.connect([this] { on_force(); });
     list_->on_activated.connect([this](int index) {
-        if (index < 0 || size_t(index) >= roots_.size()) return;
+        if (list_revision_ != wm_.client_revision() || index < 0 || size_t(index) >= roots_.size()) return;
         for (auto &entry : wm_.clients()) {
             if (entry->client != roots_[index]) continue;
             on_wait();
@@ -571,6 +571,7 @@ LogoutWindow::LogoutWindow(WindowManager &wm) : Window({1, 1}, "Log out"), wm_(w
 
 void LogoutWindow::present(Rect area, bool focus) {
     std::vector<ListEntry> entries;
+    list_revision_ = wm_.client_revision();
     roots_.clear();
     for (auto &entry : wm_.clients()) {
         if (entry->owner) continue;

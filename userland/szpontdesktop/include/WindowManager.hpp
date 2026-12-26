@@ -69,8 +69,10 @@ public:
     void resolve_close(uint64_t serial, RecoveryAction action);
     SzpontUI::Rect workarea() const { return workarea_; }
     void request_logout();
+    bool client_changes_pending() const;
     void cancel_logout();
-    void force_logout();
+    uint64_t client_revision() const { return client_revision_; }
+    bool force_logout(uint64_t reviewed_revision);
     ClientWindow *focused_client() const { return focused_; }
     ClientWindow *family_root(ClientWindow *window) const;
     void activate_family(ClientWindow *root);
@@ -125,6 +127,7 @@ private:
     SzpontUI::Rect drag_origin_;
     SzpontUI::Point resize_edges_; // -1: left/top, +1: right/bottom, 0: stationary.
     bool negotiating_{false};
+    uint64_t client_revision_{};
     uint64_t close_serial_{};
     uint32_t last_ping_time_{};
     bool shape_{false};

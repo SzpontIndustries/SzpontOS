@@ -79,11 +79,12 @@ public:
         remaining_.on_cancel = [this] { cancel_logout(); };
         remaining_.on_force = [this] {
             if (logout_ != Logout::Decision) return;
-            if (review_timer_) {
+            if (review_timer_ || !wm_.force_logout(decision_revision_)) {
+                decision_revision_ = wm_.client_revision();
+                schedule_review();
                 panel_.report("Window list changed. Review before forcing quit.");
                 return;
             }
-            wm_.force_logout();
             wait_for_clients();
         };
         panel_.on_launcher = [this]() { toggle_launcher(); };
@@ -444,7 +445,6 @@ private:
         if (install_prompt_ && install_prompt_->is_visible()) install_dialog_->dismiss();
         panel_.report("Signing out… Alt+Q for options");
         wait_for_clients();
-        wm_.request_logout();
         schedule_review();
     }
 
@@ -456,11 +456,9 @@ private:
             review_timer_ = 0;
             if (logout_ == Logout::Idle) return;
             reap();
-            if (wm_.clients().empty()) {
-                // The backend limits events per pump. Do not miss a queued MapRequest.
-                if (XPending(backend_.display())) return schedule_review();
-                return app_.quit();
-            }
+            if (wm_.clients().empty()) XSync(backend_.display(), False);
+            if (wm_.client_changes_pending()) return schedule_review();
+            if (wm_.clients().empty()) return app_.quit();
             wm_.request_logout();
             if (logout_ == Logout::Decision) remaining_.present(workarea_, false);
         });
@@ -475,6 +473,7 @@ private:
 
     void show_remaining(bool focus) {
         app_.cancel_timer(deadline_);
+        if (logout_ != Logout::Decision) decision_revision_ = wm_.client_revision();
         logout_ = Logout::Decision;
         remaining_.present(workarea_, focus);
     }
@@ -530,6 +529,7 @@ private:
     std::vector<pid_t> children_;
     ConnectionId theme_connection_{0}, profile_connection_{0};
     Logout logout_{Logout::Idle};
+    uint64_t decision_revision_{};
     TimerId deadline_{0}, review_timer_{0};
 };
 

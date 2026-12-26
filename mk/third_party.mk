@@ -34,17 +34,22 @@ $(FILE_BUILD_DIR)/Makefile $(CURL_BUILD_DIR)/Makefile $(FASTFETCH_BUILD_DIR)/Mak
 # ==============================================================================
 .PHONY: submodules-check
 submodules-check: argon2-check
-	@missing=""; \
+	@missing=""; uninitialized=""; \
 	for d in third_party/*/; do \
 		if [ -d "$$d" ] && [ -z "$$(ls -A "$$d" | grep -v '^\.git$$')" ]; then \
-			missing="$$missing $$d"; \
+			if [ -e "$$d.git" ]; then missing="$$missing $$d"; \
+			else uninitialized="$$uninitialized $${d%/}"; fi; \
 		fi; \
 	done; \
+	if [ -n "$$uninitialized" ]; then \
+		echo "  [ERR] Niezainicjalizowane podmoduly w tym worktree. Uruchom:"; \
+		echo "        git submodule update --init --$$uninitialized"; \
+	fi; \
 	if [ -n "$$missing" ]; then \
 		echo "  [ERR] Puste worktree submodulow (zwykly submodule update tego NIE naprawi):$$missing"; \
 		echo "        Sprawdz stan podmodulow i odtworz brakujace pliki po zabezpieczeniu lokalnych zmian."; \
-		exit 1; \
-	fi
+	fi; \
+	test -z "$$missing$$uninitialized"
 
 # Generate ncurses configure when the source is present. Never reset a
 # submodule here: its worktree can contain changes that belong to the user.

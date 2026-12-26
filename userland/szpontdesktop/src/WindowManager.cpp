@@ -321,6 +321,8 @@ bool WindowManager::read_window_relationship(ClientWindow &window, Atom property
 }
 
 void WindowManager::refresh_relationships() {
+    // A withdrawal followed by a map can reuse both the XID and the list slot.
+    ++client_revision_;
     for (auto &entry : clients_) entry->owner = nullptr;
     for (auto &entry : clients_) {
         if (!entry->transient_for_id) continue;
@@ -739,6 +741,11 @@ void WindowManager::close_window(ClientWindow *window, Time timestamp) {
     bool ping = false;
     bool sent = send_delete(*window, timestamp, &ping);
     if (!negotiating_) watch_close(*window, sent, ping);
+    else if (window->logout_request == CloseRequest::Pending ||
+             window->logout_request == CloseRequest::Unsupported) {
+        window->logout_request = sent ? CloseRequest::Requested : CloseRequest::Unsupported;
+        if (on_windows_changed) on_windows_changed();
+    }
     XFlush(display_);
 }
 
@@ -805,13 +812,46 @@ void WindowManager::cancel_logout() {
     for (auto &entry : clients_) entry->logout_request = CloseRequest::Pending;
 }
 
-void WindowManager::force_logout() {
-    if (!negotiating_) return;
+bool WindowManager::client_changes_pending() const {
+    // Inspect without dequeuing or reordering events. Pointer motion and
+    // repaints must not prevent logout, even under continuous input.
+    struct Changes {
+        Atom protocols, type, state;
+        bool pending;
+    } changes{atom("WM_PROTOCOLS"), atom("_NET_WM_WINDOW_TYPE"), atom("_NET_WM_STATE"), false};
+    XEvent ignored{};
+    XCheckIfEvent(display_, &ignored, [](Display *, XEvent *event, XPointer data) -> Bool {
+        auto &changes = *reinterpret_cast<Changes *>(data);
+        if (event->type == MapRequest || event->type == UnmapNotify || event->type == DestroyNotify)
+            changes.pending = true;
+        if (event->type == PropertyNotify) {
+            Atom name = event->xproperty.atom;
+            if (name == XA_WM_TRANSIENT_FOR || name == changes.protocols ||
+                name == changes.type || name == changes.state) changes.pending = true;
+        }
+        return False;
+    }, reinterpret_cast<XPointer>(&changes));
+    return changes.pending;
+}
+
+bool WindowManager::force_logout(uint64_t reviewed_revision) {
+    if (!negotiating_ || reviewed_revision != client_revision_) return false;
+    // Fence withdrawals and XID reuse between validation and XKillClient.
+    XGrabServer(display_);
+    XSync(display_, False);
+    if (client_changes_pending()) {
+        XUngrabServer(display_);
+        XFlush(display_);
+        return false;
+    }
     for (auto &entry : clients_) {
+        if (entry->logout_request == CloseRequest::Forced) continue;
         XKillClient(display_, entry->client);
         entry->logout_request = CloseRequest::Forced;
     }
+    XUngrabServer(display_);
     XFlush(display_);
+    return true;
 }
 
 bool WindowManager::send_delete(ClientWindow &window, Time timestamp, bool *ping) {
@@ -970,6 +1010,14 @@ bool WindowManager::handle_event(const XEvent &event) {
                 return true;
             }
             if (auto *window = find(event.xproperty.window)) {
+                if (negotiating_ && event.xproperty.window == window->client &&
+                    event.xproperty.atom == atom("WM_PROTOCOLS") &&
+                    window->logout_request == CloseRequest::Unsupported) {
+                    // Some clients publish WM_DELETE_WINDOW only after mapping.
+                    window->logout_request = CloseRequest::Pending;
+                    if (on_windows_changed) on_windows_changed();
+                    return true;
+                }
                 if (event.xproperty.atom == XA_WM_NORMAL_HINTS) {
                     const auto old = window->hints;
                     read_normal_hints(*window);
