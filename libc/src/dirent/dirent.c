@@ -4,34 +4,44 @@
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../pthread/tls.h"
 
 extern int64_t __syscall3(int64_t num, int64_t a1, int64_t a2, int64_t a3);
 #define SYS_getdents 78
+
+/* Linux returns a batch of variable length records. Keep the extra cursor
+ * private so the public DIR and the SzpontOS getdents ABI stay identical. */
+typedef struct {
+    DIR dir;
+    size_t pos, end;
+    unsigned char records[1024];
+} host_dir_t;
+
+static int host_layout(void) {
+    return __szpont_ld_ops && __szpont_ld_ops->linux_stat;
+}
 
 DIR *opendir(const char *name) {
     int fd = open(name, O_RDONLY);
     if (fd < 0)
         return NULL;
 
-    DIR *dir = (DIR *)malloc(sizeof(DIR));
+    DIR *dir = fdopendir(fd);
     if (!dir) {
         close(fd);
         errno = ENOMEM;
         return NULL;
     }
-    dir->fd = fd;
-    memset(&dir->current, 0, sizeof(struct dirent));
     return dir;
 }
 
 DIR *fdopendir(int fd) {
     if (fd < 0)
         return NULL;
-    DIR *dir = (DIR *)malloc(sizeof(DIR));
+    DIR *dir = calloc(1, host_layout() ? sizeof(host_dir_t) : sizeof(DIR));
     if (!dir)
         return NULL;
     dir->fd = fd;
-    memset(&dir->current, 0, sizeof(struct dirent));
     return dir;
 }
 
@@ -47,6 +57,30 @@ struct dirent *readdir(DIR *dirp) {
         return NULL;
     }
 
+    if (host_layout()) {
+        host_dir_t *h = (host_dir_t *)dirp;
+        if (h->pos == h->end) {
+            ssize_t n = __syscall3(SYS_getdents, dirp->fd, (int64_t)h->records, sizeof(h->records));
+            if (n < 0) errno = -n;
+            if (n <= 0) return NULL;
+            h->pos = 0;
+            h->end = n;
+        }
+        unsigned char *entry = h->records + h->pos;
+        uint16_t len;
+        if (h->end - h->pos < 20) { errno = EIO; return NULL; }
+        memcpy(&len, entry + 16, sizeof(len));
+        if (len < 20 || len > h->end - h->pos) { errno = EIO; return NULL; }
+        h->pos += len;
+        size_t size = strnlen((char *)entry + 18, len - 19);
+        if (size >= sizeof(dirp->current.d_name)) { errno = ENAMETOOLONG; return NULL; }
+        memcpy(dirp->current.d_name, entry + 18, size);
+        dirp->current.d_name[size] = 0;
+        memcpy(&dirp->current.d_ino, entry, sizeof(dirp->current.d_ino));
+        dirp->current.d_type = entry[len - 1];
+        dirp->current.d_namlen = size;
+        return &dirp->current;
+    }
     ssize_t bytes = __syscall3(SYS_getdents, dirp->fd, (int64_t)&dirp->current, sizeof(struct dirent));
     if (bytes <= 0) {
         if (bytes < 0) errno = (int)-bytes;
@@ -60,6 +94,7 @@ void rewinddir(DIR *dirp) {
     if (!dirp || dirp->fd < 0)
         return;
     lseek(dirp->fd, 0, SEEK_SET);
+    if (host_layout()) ((host_dir_t *)dirp)->end = ((host_dir_t *)dirp)->pos = 0;
 }
 
 int closedir(DIR *dirp) {

@@ -283,7 +283,7 @@ int main(int argc, char *argv[]) {
                            name_buf);
                 } else {
                     /* Safe linear GOP/KMS ShadowFB scanout avoids Gen9/glamor freezes on laptops */
-                    hardware_accel = 1;
+                    hardware_accel = 0;
                     unsetenv("CROCUS_GEN8");
                     unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
                     printf(COLOR_GREEN "[startx] Detected Intel GPU ('%s') -> KMS ShadowFB scanout enabled" COLOR_RESET "\n",
@@ -306,11 +306,14 @@ int main(int argc, char *argv[]) {
                     printf(COLOR_GREEN "[startx] Detected VirtIO 3D GPU ('%s') -> 3D hardware acceleration enabled (virgl)" COLOR_RESET "\n",
                            name_buf);
                 } else {
-                    hardware_accel = 0;
+                    hardware_accel = 1;
                     unsetenv("CROCUS_GEN8");
-                    unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
+                    setenv("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast", 1);
                     printf(COLOR_CYAN "[startx] Detected 2D VirtIO GPU -> using software 3D fallback" COLOR_RESET "\n");
                 }
+            } else if (strcmp(name_buf, "szpont-drm") == 0) {
+                hardware_accel = 1;
+                setenv("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast", 1);
             } else {
                 hardware_accel = 0;
                 unsetenv("CROCUS_GEN8");

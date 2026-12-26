@@ -6,10 +6,13 @@ compiler="${SZPONT_CC:-$(command -v x86_64-elf-gcc || command -v x86_64-linux-gn
 
 filtered_args=()
 has_shared=0
+native_interp=
 
 for arg in "$@"; do
     if [ "$arg" = "-pthread" ]; then
         filtered_args+=("-D_REENTRANT")
+    elif [[ "$arg" == -Wl,--dynamic-linker=* ]]; then
+        native_interp="$arg"
     elif [ "$arg" = "-shared" ]; then
         has_shared=1
         filtered_args+=("$arg")
@@ -18,7 +21,11 @@ for arg in "$@"; do
     fi
 done
 
-if [ "$has_shared" -eq 1 ]; then
+if [ -n "$native_interp" ] && [ "$has_shared" -eq 1 ]; then
+    exec "$compiler" -nostdlib "${filtered_args[@]}" "$SZPONT_BUILD_DIR/sysroot/usr/lib/dso_handle.o" -Wl,-z,undefs -lc -lm -lgcc
+elif [ -n "$native_interp" ]; then
+    exec "$compiler" -nostdlib -no-pie "$native_interp" "$SZPONT_BUILD_DIR/sysroot/usr/lib/crt0.o" "${filtered_args[@]}" -lc -lm -lgcc
+elif [ "$has_shared" -eq 1 ]; then
     exec "$compiler" "${filtered_args[@]}" -nostartfiles "$SZPONT_BUILD_DIR/sysroot/usr/lib/dso_handle.o" -Wl,-shared -Wl,-z,undefs
 else
     exec "$compiler" "${filtered_args[@]}"

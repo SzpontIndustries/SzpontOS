@@ -1,0 +1,9 @@
+--- a/hw/xfree86/glamor_egl/glamor_xf86_egl.c
++++ b/hw/xfree86/glamor_egl/glamor_xf86_egl.c
+@@ -63,5 +63,5 @@
+     glamor_egl_priv_t *glamor_egl;
+     OptionInfoPtr options;
+     const char *api = NULL;
+-    glamor_egl_conf_t glamor_egl_conf = {.fd = fd};
++    glamor_egl_conf_t glamor_egl_conf = {.fd = fd, .force_glamor = TRUE};
+     bool ret;

@@ -113,13 +113,15 @@ int __cxa_atexit(void (*destructor)(void *), void *arg, void *dso) {
     return 0;
 }
 
-void __cxa_finalize(void *dso) {
+static void finalize_matching(void *dso, uintptr_t base, size_t span) {
     for (;;) {
         lock_exits();
         cxa_exit_entry_t entry = {0};
         for (size_t i = g_cxa_count; i; --i) {
             cxa_exit_entry_t *e = &g_cxa_entries[i - 1];
             if (!e->destructor || (dso && e->dso != dso)) continue;
+            if (span && (uintptr_t)e->dso - base >= span &&
+                (uintptr_t)e->destructor - base >= span) continue;
             entry = *e;
             e->destructor = NULL;
             break;
@@ -129,4 +131,14 @@ void __cxa_finalize(void *dso) {
         if (!entry.destructor) return;
         entry.destructor(entry.arg);
     }
+}
+
+void __cxa_finalize(void *dso) {
+    finalize_matching(dso, 0, 0);
+}
+
+/* Freestanding DSOs do not necessarily link crtbegin's fini hook. */
+__attribute__((visibility("hidden")))
+void __szpont_finalize_image(uintptr_t base, size_t span) {
+    finalize_matching(NULL, base, span);
 }

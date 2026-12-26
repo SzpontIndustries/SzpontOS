@@ -1618,6 +1618,7 @@ $(ROOTFS_DIR)/usr/sbin/sshd: $(OPENSSH_BUILD_DIR)/Makefile | $(ROOTFS_DIR)/usr/l
 # X.Org X11 Server (x11libre/xserver), Drivers & XKB Configuration
 # ==============================================================================
 XSERVER_BUILD_DIR := $(BUILD_DIR)/third_party/xserver
+XSERVER_SOURCE_DIR := $(BUILD_DIR)/third_party/xserver-src
 XKBCOMP_BUILD_DIR := $(BUILD_DIR)/third_party/xkbcomp
 XKBCONFIG_BUILD_DIR := $(BUILD_DIR)/third_party/xkeyboard-config
 MOUSE_BUILD_DIR := $(BUILD_DIR)/third_party/xf86-input-mouse
@@ -1695,8 +1696,15 @@ $(ROOTFS_DIR)/usr/lib/libepoxy.so: $(BUILD_DIR)/szpontos_cross.ini | $(ROOTFS_DI
 $(ROOTFS_DIR)/lib/libepoxy.so: $(ROOTFS_DIR)/usr/lib/libepoxy.so
 	@ln -sf /usr/lib/libepoxy.so $@ 2>/dev/null || true
 
+# Scope native executable linking to Xorg. Its loadable drivers use the
+# same Meson compiler but must not inherit crt0 or an interpreter.
+$(BUILD_DIR)/xserver_cross.ini: $(BUILD_DIR)/szpontos_cross.ini mk/third_party.mk scripts/szpontos-gcc
+	@sed -e "s|^ar = .*|ar = '$(AR)'|" -e "s|^ranlib = .*|ranlib = '$(RANLIB)'|" \
+	    -e "s|^c_args = \\[|c_args = ['--sysroot=$(abspath $(SYSROOT_DIR))', |" \
+	    -e "s|^c_link_args = \\[|c_link_args = ['-Wl,--dynamic-linker=$(LDSO_PATH)', '-Wl,--export-dynamic', |" $< > $@
+
 XSERVER_MESON_OPTS := \
-	--cross-file $(BUILD_DIR)/szpontos_cross.ini \
+	--cross-file $(BUILD_DIR)/xserver_cross.ini \
 	-Dprefix=/usr \
 	-Dxorg=true \
 	-Dxephyr=false \
@@ -1734,7 +1742,16 @@ XSERVER_MESON_OPTS := \
 	-Dxkb_bin_dir=/usr/bin \
 	-Dxkb_output_dir=/var/lib/xkb
 
-$(XSERVER_BUILD_DIR)/build.ninja: $(BUILD_DIR)/szpontos_cross.ini | $(ROOTFS_DIR)/usr/lib/libdrm.so $(ROOTFS_DIR)/usr/lib/libgbm.so $(ROOTFS_DIR)/usr/lib/libpixman-1.so $(ROOTFS_DIR)/usr/lib/libxkbfile.so $(ROOTFS_DIR)/usr/lib/libXfont2.so $(ROOTFS_DIR)/usr/lib/libfontenc.so $(ROOTFS_DIR)/usr/lib/libpciaccess.so $(ROOTFS_DIR)/usr/lib/libGL.so $(ROOTFS_DIR)/usr/lib/libepoxy.so $(SYSROOT_STAMP)
+# XLibre rejects softpipe unconditionally in the xf86 frontend, even for
+# explicit AccelMethod=glamor. Enable its existing force_glamor setting on
+# the staged sources only. The ShadowFB profile never requests glamor.
+$(XSERVER_SOURCE_DIR)/.prepared: mk/patches/xserver-glamor-softpipe.patch third_party/xserver/meson.build third_party/xserver/hw/xfree86/glamor_egl/glamor_xf86_egl.c
+	@mkdir -p $(XSERVER_SOURCE_DIR)
+	@cp -R third_party/xserver/* $(XSERVER_SOURCE_DIR)/
+	@patch -s -d $(XSERVER_SOURCE_DIR) -p1 < $<
+	@touch $@
+
+$(XSERVER_BUILD_DIR)/build.ninja: $(BUILD_DIR)/xserver_cross.ini $(XSERVER_SOURCE_DIR)/.prepared | $(ROOTFS_DIR)/usr/lib/libdrm.so $(ROOTFS_DIR)/usr/lib/libgbm.so $(ROOTFS_DIR)/usr/lib/libpixman-1.so $(ROOTFS_DIR)/usr/lib/libxkbfile.so $(ROOTFS_DIR)/usr/lib/libXfont2.so $(ROOTFS_DIR)/usr/lib/libfontenc.so $(ROOTFS_DIR)/usr/lib/libpciaccess.so $(ROOTFS_DIR)/usr/lib/libGL.so $(ROOTFS_DIR)/usr/lib/libepoxy.so $(SYSROOT_STAMP) $(SYSROOT_DIR)$(LDSO_PATH)
 # NOTE: -Dpciaccess=true is REQUIRED (was false): the modesetting driver calls
 # ms_DRICreatePCIBusID() unconditionally but defines it only under
 # XSERVER_LIBPCIACCESS, so pciaccess=false breaks the build with an implicit
@@ -1742,11 +1759,13 @@ $(XSERVER_BUILD_DIR)/build.ninja: $(BUILD_DIR)/szpontos_cross.ini | $(ROOTFS_DIR
 	@mkdir -p $(XSERVER_BUILD_DIR)
 	@echo "  [CONF-XORG] Konfiguracja X.Org Server (meson cross-compile)..."
 	@PKG_PATH="$(abspath $(SYSROOT_DIR))/usr/lib/pkgconfig:$(abspath $(SYSROOT_DIR))/usr/share/pkgconfig"; \
-	if [ -f $(XSERVER_BUILD_DIR)/build.ninja ]; then \
-		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(XSERVER_BUILD_DIR) third_party/xserver $(XSERVER_MESON_OPTS) --reconfigure || \
-		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(XSERVER_BUILD_DIR) third_party/xserver $(XSERVER_MESON_OPTS) --wipe; \
+	if [ -f $(XSERVER_BUILD_DIR)/build.ninja ] && [ $(BUILD_DIR)/xserver_cross.ini -nt $(XSERVER_BUILD_DIR)/build.ninja ]; then \
+		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(XSERVER_BUILD_DIR) $(XSERVER_SOURCE_DIR) $(XSERVER_MESON_OPTS) --wipe; \
+	elif [ -f $(XSERVER_BUILD_DIR)/build.ninja ]; then \
+		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(XSERVER_BUILD_DIR) $(XSERVER_SOURCE_DIR) $(XSERVER_MESON_OPTS) --reconfigure || \
+		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(XSERVER_BUILD_DIR) $(XSERVER_SOURCE_DIR) $(XSERVER_MESON_OPTS) --wipe; \
 	else \
-		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(XSERVER_BUILD_DIR) third_party/xserver $(XSERVER_MESON_OPTS); \
+		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(XSERVER_BUILD_DIR) $(XSERVER_SOURCE_DIR) $(XSERVER_MESON_OPTS); \
 	fi
 	@if [ -f $(XSERVER_BUILD_DIR)/dix-config.h ]; then \
 		sed -i.bak -e 's|#define DRI_DRIVER_PATH ".*"|#define DRI_DRIVER_PATH "/usr/lib/dri:/lib/dri"|g' $(XSERVER_BUILD_DIR)/dix-config.h && rm -f $(XSERVER_BUILD_DIR)/dix-config.h.bak; \
@@ -1759,7 +1778,7 @@ $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg: $(XSERVER_BUILD_DIR)/build.ninja
 	fi
 	@ninja -j$(JOBS) -C $(XSERVER_BUILD_DIR)
 
-$(ROOTFS_DIR)/usr/bin/Xorg: $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg | $(ROOTFS_DIR)
+$(ROOTFS_DIR)/usr/bin/Xorg: $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg userland/skeleton/etc/X11/xorg.conf | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/lib/xorg/modules/drivers $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/drivers $(ROOTFS_DIR)/etc/X11 $(ROOTFS_DIR)/var/log $(ROOTFS_DIR)/var/lib/xkb
 	@DESTDIR=$(SYSROOT_DIR) ninja -j$(JOBS) -C $(XSERVER_BUILD_DIR) install
 	@test -f $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg || { echo "  [ERR] Xorg build nie utworzyl binarki Xorg"; exit 1; }

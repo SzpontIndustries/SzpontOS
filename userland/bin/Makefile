@@ -3,7 +3,7 @@ ROOT_DIR ?= $(abspath ../..)
 include $(ROOT_DIR)/config.mk
 include $(ROOT_DIR)/userland/ldso/ldso.mk
 
-NATIVE_CLI := $(ROOTFS_DIR)/bin/uname $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep)
+NATIVE_CLI := $(ROOTFS_DIR)/bin/uname $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep) $(ROOTFS_DIR)/usr/tbin/dltest
 $(NATIVE_CLI): $(ROOT_DIR)/userland/bin/Makefile | $(SYSROOT_DIR)$(LDSO_PATH)
 $(NATIVE_CLI): NATIVE_FLAGS := -Wl,--dynamic-linker=$(LDSO_PATH),-z,now,-z,relro
 
@@ -152,7 +152,7 @@ $(ROOTFS_DIR)/usr/tbin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_ST
 	@mkdir -p $(ROOTFS_DIR)/usr/tbin
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(filter-out $(CRT0_O),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
+	@$(CC) $(NATIVE_FLAGS) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(filter-out $(CRT0_O) $(ROOT_DIR)/userland/bin/Makefile,$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
 	@chmod +x $@
 
 # Build donut

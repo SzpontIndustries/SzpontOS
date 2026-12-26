@@ -24,7 +24,30 @@ typedef struct tls_tcb {
     void *allocation;
     uintptr_t stack_guard;
     void *slots[MAX_TLS_MODULES];
+    void *dynamic_maps[MAX_TLS_MODULES];
+    char dl_error[512];
+    int dl_pending;
 } tls_tcb_t;
+
+struct dl_phdr_info;
+typedef int (*phdr_callback_t)(struct dl_phdr_info *, size_t, void *);
+#define SZPONT_LD_ABI 1
+typedef void (*image_finalizer_t)(uintptr_t, size_t);
+typedef struct {
+    unsigned version, size;
+    void *(*open)(const char *, int, void *);
+    void *(*symbol)(void *, const char *, const char *, void *);
+    int (*close)(void *);
+    int (*address)(const void *, void *);
+    int (*iterate)(phdr_callback_t, void *);
+    void *(*tls)(size_t, size_t);
+    void (*thread_exit)(void);
+    void *(*pin)(void *);
+    void (*unpin)(void *);
+    int linux_stat;
+} ld_ops_t;
+extern const ld_ops_t *__szpont_ld_ops __attribute__((visibility("hidden")));
+tls_tcb_t *__szpont_current_tp(void) __attribute__((visibility("hidden")));
 
 static inline size_t tls_bytes(const tls_layout_t *l) {
     return l->size + l->align - 1 + sizeof(tls_tcb_t);

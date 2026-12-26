@@ -12,6 +12,7 @@ extern "C" {
 #define RTLD_NOLOAD 0x00004
 
 #define RTLD_DEFAULT ((void *)0)
+#define RTLD_NEXT ((void *)-1L)
 typedef struct {
     const char *dli_fname;
     void       *dli_fbase;
@@ -21,6 +22,7 @@ typedef struct {
 
 void *dlopen(const char *filename, int flags);
 void *dlsym(void *handle, const char *symbol);
+void *dlvsym(void *handle, const char *symbol, const char *version);
 int dlclose(void *handle);
 char *dlerror(void);
 int dladdr(const void *addr, Dl_info *info);

@@ -1,5 +1,6 @@
-/* SzpontOS x86-64 eager dynamic linker. No libc or TLS before handoff. */
-#include <elf.h>
+/* SzpontOS x86-64 dynamic linker. No libc or TLS before handoff. */
+#include <link.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -36,7 +37,32 @@ static void output(int fd, const char *s) {
 
 static void print(const char *s) { output(2, s); }
 
+/* Recovery is installed only while holding the recursive loader lock. */
+static void **recovery;
+static long loading_fd = -1;
+
+static tls_tcb_t *current(void) {
+    tls_tcb_t *tp;
+    __asm__ volatile("movq %%fs:0,%0" : "=r"(tp));
+    return tp;
+}
+
+static void error(const char *reason, const char *detail, const char *version) {
+    tls_tcb_t *tp = current();
+    const char *parts[] = {reason, detail ? ": " : "", detail, version ? "@" : "", version};
+    Word n = 0;
+    for (unsigned i = 0; i < 5; ++i)
+        for (const char *s = parts[i]; s && *s && n < sizeof(tp->dl_error)-1; ++s)
+            tp->dl_error[n++] = *s;
+    tp->dl_error[n] = 0;
+    tp->dl_pending = 1;
+}
+
 static _Noreturn void fail(const char *reason, const char *detail) {
+    if (recovery) {
+        error(reason, detail, 0);
+        __builtin_longjmp(recovery, 1);
+    }
     print("ld-szpontos: ");
     print(reason);
     if (detail) { print(": "); print(detail); }
@@ -85,12 +111,25 @@ typedef struct Object {
     Array relr, preinit, init_array, fini_array;
     Word init, fini, module;
     const Elf64_Phdr *tls;
-    bool visited, indirect;
+    bool visited, indirect, global, permanent, closing, initialized;
+    Word map, span, refs, pins, tls_users, bindings;
+    Word got, group;
+    bool lazy, bind_now;
+    const void *frames;
+    void (*unregister)(const void *);
 } Object;
 
 static Object graph[MAX_OBJECTS];
-static Object *order[MAX_OBJECTS];
-static Word ordered, initialized;
+static Object interpreter;
+static Elf64_Phdr headers[MAX_OBJECTS][MAX_PH];
+/* Stable slots for handles and dependency edges; dense lists preserve order. */
+static Object *active[MAX_OBJECTS], *order[MAX_OBJECTS];
+static Object *tls_owner[MAX_TLS_MODULES];
+static Word additions, removals, local_scope;
+static ld_ops_t operations;
+static image_finalizer_t finalize_image;
+static Word bit(const Object *o) { return 1UL << (o - graph); }
+static Word ordered;
 static tls_layout_t layout;
 static tls_tcb_t *initial_tp;
 static Word used;
@@ -184,6 +223,8 @@ static Word advance(Word addr, Word offset, Word minimum) {
     return addr + offset;
 }
 
+static Version *free_versions;
+
 static void versions(Object *o, Word addr, Word count, bool need) {
     static Version pool[4096];
     static Word allocated;
@@ -231,8 +272,10 @@ static void versions(Object *o, Word addr, Word count, bool need) {
             check(*name && !!step == (j + 1 < n));
             if (need || !j) {
                 check(hash == symbol_hash(name, false));
-                check(!version(o, index) && allocated < sizeof(pool)/sizeof(*pool));
-                Version *v = pool + allocated++;
+                check(!version(o, index) && (free_versions || allocated < sizeof(pool)/sizeof(*pool)));
+                Version *v = free_versions;
+                if (v) free_versions = v->next;
+                else v = pool + allocated++;
                 *v = (Version){name, provider, index, weak, o->versions};
                 o->versions = v;
             }
@@ -270,6 +313,8 @@ static void parse(Object *o) {
             if (d->d_tag == DT_GNU_HASH) gnu = d->d_un.d_ptr;
             if (d->d_tag == DT_RPATH) rpath = true;
             if (d->d_tag == DT_RUNPATH) runpath = true;
+            if (d->d_tag == DT_BIND_NOW || (d->d_tag == DT_FLAGS && (d->d_un.d_val & 8)) ||
+                (d->d_tag == 0x6ffffffb && (d->d_un.d_val & 1))) o->bind_now = true;
             if (d->d_tag == DT_VERSYM) {
                 check(!vs && d->d_un.d_ptr && !(d->d_un.d_ptr & 1));
                 vs = d->d_un.d_ptr;
@@ -292,6 +337,7 @@ static void parse(Object *o) {
     check(o->dyn && tags[DT_STRTAB] && tags[DT_STRSZ] && tags[DT_SYMTAB] &&
           tags[DT_SYMENT] == sizeof(Elf64_Sym) && !tags[DT_RELSZ]);
     o->strsz = tags[DT_STRSZ];
+    o->got = tags[DT_PLTGOT];
     o->str = range(o, tags[DT_STRTAB], o->strsz, PF_R);
     check(!o->str[0] && !o->str[o->strsz - 1]);
     if (tags[DT_SONAME]) o->soname = string(o, tags[DT_SONAME]);
@@ -382,7 +428,7 @@ static void read_at(int fd, Word offset, void *dst, Word size) {
     check(read_exact(fd, offset, dst, size));
 }
 
-static void close_fd(long fd) { call(SYS_close, fd, 0, 0, 0, 0, 0); }
+static void close_fd(long fd) { loading_fd = -1; call(SYS_close, fd, 0, 0, 0, 0, 0); }
 static long open_path(const char *path) { return call(SYS_open, (Word)path, 0, 0, 0, 0, 0); }
 
 static void read_cache(void) {
@@ -503,16 +549,12 @@ static void identity(int fd, Word *dev, Word *ino) {
     *ino = linux_stat ? st.linux_fields[1] : st.native.st_ino;
 }
 
-static Object *load(Object *owner, const char *name) {
-    /* Keep immutable copies outside the relocated images. Share the header
-     * budget across libraries instead of preallocating MAX_PH per object. */
-    static Elf64_Phdr headers[1024];
-    static Word consumed;
+static Object *load(Object *owner, const char *name, bool noload) {
     bool plain = true;
     for (const char *s = name; *s; ++s) if (*s == '/' || *s == '$') plain = false;
     if (plain) {
         for (Word i = 0; i < used; ++i)
-            if (graph[i].soname && equal(name, graph[i].soname)) return graph + i;
+            if (active[i]->soname && equal(name, active[i]->soname)) return active[i];
         for (Word i = 0; i < nedges; ++i)
             if (equal(name, edges[i].alias)) return edges[i].to;
     }
@@ -520,14 +562,16 @@ static Object *load(Object *owner, const char *name) {
     if (!owner) append(path, 0, name, PATH_CAP);
     long fd = owner ? find_library(path, owner, name) : open_path(path);
     if (fd < 0) fail("cannot open", name);
+    loading_fd = fd;
     Word dev, ino;
     identity(fd, &dev, &ino);
     for (Word i = 0; i < used; ++i) {
-        if ((ino && graph[i].ino == ino && graph[i].dev == dev) || equal(path, graph[i].path)) {
+        if ((ino && active[i]->ino == ino && active[i]->dev == dev) || (!ino && equal(path, active[i]->path))) {
             close_fd(fd);
-            return graph + i;
+            return active[i];
         }
     }
+    if (noload) fail("not loaded", name);
     check(used < MAX_OBJECTS);
     long len = call(SYS_lseek, fd, 0, 2, 0, 0, 0);
     Elf64_Ehdr h;
@@ -536,17 +580,16 @@ static Object *load(Object *owner, const char *name) {
     header(&h, !owner);
     Word bytes = h.e_phnum * sizeof(Elf64_Phdr);
     check(h.e_phoff <= (Word)len && bytes <= len - h.e_phoff);
-    check(consumed + h.e_phnum <= sizeof(headers)/sizeof(*headers));
-    read_at(fd, h.e_phoff, headers + consumed, bytes);
-    Object *o = &graph[used];
-    o->name = name;
+    Object *o = graph;
+    while (o->ph) ++o;
+    active[used++] = o;
+    o->ph = headers[o - graph];
+    read_at(fd, h.e_phoff, headers[o - graph], bytes);
     append(o->path, 0, path, PATH_CAP);
+    o->name = listing ? name : o->path;
     o->dev = dev;
     o->ino = ino;
     o->parent = owner;
-    o->ph = headers + consumed;
-    consumed += h.e_phnum;
-    ++used;
     o->nph = h.e_phnum;
     Word end = 0, align = PAGE;
     bool dynamic = false;
@@ -576,6 +619,8 @@ static Object *load(Object *owner, const char *name) {
     Word span = end + align - PAGE;
     long map = call(SYS_mmap, 0, span, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (map < 0) fail("cannot map", name);
+    o->map = map;
+    o->span = span;
     o->base = (map + align - 1) & ~(align - 1);
     Word cursor = map;
     for (Word i = 0; i < o->nph; ++i) {
@@ -627,6 +672,10 @@ static Word address(const Object *o, const Elf64_Sym *s, bool copy) {
 }
 
 static _Noreturn void missing(const Object *o, const char *name, const Version *wanted) {
+    if (recovery) {
+        error("undefined symbol", name, wanted ? wanted->name : 0);
+        __builtin_longjmp(recovery, 1);
+    }
     print("ld-szpontos: "); print(o->path); print(": undefined symbol: "); print(name);
     if (wanted) { print("@"); print(wanted->name); }
     print("\n");
@@ -647,11 +696,12 @@ static Definition resolve(const Object *o, const Elf64_Sym *ref, bool copy) {
     /* Normal references see the executable's interposing COPY definition.
      * Only the COPY source lookup must skip the executable. */
     for (Word i = copy ? 1 : 0; i < used; ++i) {
-        const Elf64_Sym *s = lookup(&graph[i], name, wanted);
+        if ((active[i]->closing && !o->closing) || (!active[i]->global && !((local_scope | o->group) & bit(active[i])))) continue;
+        const Elf64_Sym *s = lookup(active[i], name, wanted);
         if (!s) continue;
         if (!best || ELF64_ST_BIND(s->st_info) != STB_WEAK) {
             best = s;
-            provider = graph + i;
+            provider = active[i];
         }
         if (ELF64_ST_BIND(s->st_info) != STB_WEAK) break;
     }
@@ -705,12 +755,20 @@ static void assign_tls(Object *o) {
     if (!p) return;
     Word a = p->p_align ? p->p_align : 1;
     Word residue = p->p_vaddr & (a - 1);
-    /* The executable must be first: local-exec offsets are link-time constants. */
-    layout.size = ((layout.size + p->p_memsz + residue + a - 1) & ~(a - 1)) - residue;
-    check(layout.size <= MAX_IMAGE);
-    if (a > layout.align) layout.align = a;
-    o->module = ++layout.count;
-    layout.offset[o->module] = layout.size;
+    if (initial_tp) {
+        Word id = layout.count + 1;
+        while (id < MAX_TLS_MODULES && tls_owner[id]) ++id;
+        check(id < MAX_TLS_MODULES);
+        o->module = id;
+    } else {
+        o->module = ++layout.count;
+        /* The executable must be first: local-exec offsets are link-time constants. */
+        layout.size = ((layout.size + p->p_memsz + residue + a - 1) & ~(a - 1)) - residue;
+        check(layout.size <= MAX_IMAGE);
+        if (a > layout.align) layout.align = a;
+        layout.offset[o->module] = layout.size;
+    }
+    tls_owner[o->module] = o;
     layout.modules[o->module] = (szpont_tls_module_t){o->base + p->p_vaddr, p->p_filesz, p->p_memsz, a};
 }
 
@@ -726,28 +784,35 @@ static void start_tls(char **env, const unsigned char *random) {
         tp->stack_guard |= (Word)random[i] << (8 * i);
     check(!call(SYS_arch_prctl, 0x1002 /* ARCH_SET_FS */, (Word)tp, 0, 0, 0, 0));
     for (Word i = 1; i < used; ++i) {
-        Object *o = graph + i;
+        Object *o = active[i];
         if (!o->soname || !equal(o->soname, "libc.so")) continue;
         const Elf64_Sym *s = lookup(o, "__szpont_tls_start", 0);
         if (s) {
-            void (*start)(tls_tcb_t *, char **, void (*)(void)) = range(o, s->st_value, 1, PF_X);
-            start(tp, env, ld_fini);
+            image_finalizer_t (*start)(tls_tcb_t *, char **, void (*)(void), const ld_ops_t *) = range(o, s->st_value, 1, PF_X);
+            finalize_image = start(tp, env, ld_fini, &operations);
         }
     }
 }
 
 /* The freestanding libgcc unwinder has no dl_iterate_phdr backend. GCC's
  * hosted crtbegin assumes one, so publish GNU ld's PC-relative frame lists. */
-static void register_frames(void) {
+static void register_frames(Word first) {
+    void (*unreg)(const void *) = 0;
+    Word provider = 0;
     void (*reg)(const void *) = 0;
     for (Word i = 1; i < used && !reg; ++i) {
-        const Object *o = graph + i;
+        const Object *o = active[i];
         const Elf64_Sym *s = lookup(o, "__register_frame", 0);
-        if (s && ELF64_ST_TYPE(s->st_info) == STT_FUNC) reg = range(o, s->st_value, 1, PF_X);
+        const Elf64_Sym *u = lookup(o, "__deregister_frame", 0);
+        if (s && u && ELF64_ST_TYPE(s->st_info) == STT_FUNC) {
+            reg = range(o, s->st_value, 1, PF_X);
+            unreg = range(o, u->st_value, 1, PF_X);
+            provider = bit(o);
+        }
     }
     if (!reg) return;
-    for (Word i = 0; i < used; ++i) {
-        const Object *o = graph + i;
+    for (Word i = first; i < used; ++i) {
+        Object *o = active[i];
         for (Word j = 0; j < o->nph; ++j) {
             const Elf64_Phdr *p = o->ph + j;
             if (p->p_type != PT_GNU_EH_FRAME || p->p_filesz < 8) continue;
@@ -758,6 +823,16 @@ static void register_frames(void) {
             Word pos = p->p_vaddr + 4 + delta;
             const void *frames = range(o, pos, 4, PF_R);
             for (;;) {
+                /* Without crtend, GNU ld may end the final FDE exactly at
+                 * p_memsz. Only the zero-filled tail of our anonymous page
+                 * can stand in for the missing four-byte terminator. */
+                bool padded = false;
+                for (Word k = 0; o->span && k < o->nph; ++k) {
+                    const Elf64_Phdr *load = o->ph + k;
+                    if (load->p_type == PT_LOAD && pos == load->p_vaddr + load->p_memsz &&
+                        up(pos) - pos >= 4) padded = true;
+                }
+                if (padded) break;
                 uint32_t bytes;
                 __builtin_memcpy(&bytes, range(o, pos, 4, PF_R), 4);
                 if (!bytes) break;
@@ -765,7 +840,18 @@ static void register_frames(void) {
                 range(o, pos, 4UL + bytes, PF_R);
                 pos += 4UL + bytes;
             }
-            reg(frames);
+            if (pos != (Word)frames - o->base) {
+                o->frames = frames;
+                o->bindings |= provider;
+            }
+            break;
+        }
+    }
+    for (Word i = first; i < used; ++i) {
+        Object *o = active[i];
+        if (o->frames) {
+            reg(o->frames);
+            o->unregister = unreg;
         }
     }
 }
@@ -807,6 +893,7 @@ static Word tls_value(Definition d, Word type, Word addend) {
     Word id = d.owner->module;
     check(id && (!d.symbol || ELF64_ST_TYPE(d.symbol->st_info) == STT_TLS));
     if (type == R_X86_64_DTPMOD64) return id;
+    check(type != R_X86_64_TPOFF64 || id <= layout.count);
     Word value = d.symbol ? d.symbol->st_value : 0;
     check(value <= layout.modules[id].memsz &&
           (!d.symbol || d.symbol->st_size <= layout.modules[id].memsz - value));
@@ -819,11 +906,31 @@ enum Phase { BOOTSTRAP, RELATIVE, SYMBOLS, COPIES, IFUNCS, IRELATIVES };
  * slot, preserving other TLS writes made by resolvers on the initial TP. */
 static void store_indirect(const Object *o, Word *dst, Word value) {
     __builtin_memcpy(dst, &value, sizeof(value));
-    if (!o->module) return;
+    if (!o->module || o->module > layout.count) return;
     const szpont_tls_module_t *m = &layout.modules[o->module];
     Word offset = (Word)dst - m->image;
     if (m->filesz >= sizeof(value) && offset <= m->filesz - sizeof(value))
         __builtin_memcpy((char *)initial_tp->dtv[o->module] + offset, &value, sizeof(value));
+}
+
+extern void ld_trampoline(void);
+
+static void setup_plt(Object *o) {
+    if (o->bind_now || !o->got || !o->count[1]) return;
+    /* A full RELRO GOT cannot be patched after publication. */
+    for (Word i = 0; i < o->count[1]; ++i) {
+        const Elf64_Rela *r = o->rela[1] + i;
+        if (ELF64_R_TYPE(r->r_info) != R_X86_64_JUMP_SLOT) continue;
+        for (Word j = 0; j < o->nph; ++j) {
+            const Elf64_Phdr *p = o->ph + j;
+            if (p->p_type == PT_GNU_RELRO && r->r_offset >= down(p->p_vaddr) &&
+                r->r_offset < down(p->p_vaddr + p->p_memsz)) return;
+        }
+    }
+    Word *got = target(o, o->got, 3 * sizeof(Word));
+    got[1] = (Word)o;
+    got[2] = (Word)ld_trampoline;
+    o->lazy = true;
 }
 
 static void relocate(Object *o, enum Phase phase) {
@@ -854,7 +961,17 @@ static void relocate(Object *o, enum Phase phase) {
             if (copy ? phase != COPIES : (phase != SYMBOLS && phase != IFUNCS)) continue;
             check(index < o->nsym);
             const Elf64_Sym *ref = o->sym + index;
+            if (o->lazy && table && type == R_X86_64_JUMP_SLOT) {
+                if (phase == SYMBOLS) {
+                    check(index && !(r->r_offset & 7));
+                    string(o, ref->st_name);
+                    Word *slot = target(o, r->r_offset, sizeof(Word));
+                    *slot = (Word)range(o, *slot, 1, PF_X);
+                }
+                continue;
+            }
             Definition d = index ? resolve(o, ref, copy) : (Definition){o, 0};
+            if (d.owner && d.owner != o) o->bindings |= bit(d.owner);
             unsigned kind = d.symbol ? ELF64_ST_TYPE(d.symbol->st_info) : STT_NOTYPE;
             if (copy) {
                 check(o == graph && index && ref->st_value == r->r_offset && kind != STT_TLS && kind != STT_GNU_IFUNC);
@@ -885,31 +1002,28 @@ static void relocate(Object *o, enum Phase phase) {
     }
 }
 
-static void callback(Word fn, Word argc, const Word *argv, const Word *env) {
-    if (!fn || fn == (Word)-1) return;
-    for (Word i = 0; i < used; ++i) {
-        const Object *o = graph + i;
-        for (Word j = 0; j < o->nph; ++j) {
-            const Elf64_Phdr *p = o->ph + j;
-            if (p->p_type == PT_LOAD && (p->p_flags & PF_X) && fn - o->base - p->p_vaddr < p->p_memsz) {
-                ((void (*)(Word, const Word *, const Word *))fn)(argc, argv, env);
-                return;
-            }
+static void dependencies(Word first) {
+    /* Appending while scanning produces the process-wide BFS lookup scope. */
+    for (Word i = first; i < used; ++i) {
+        Object *o = active[i];
+        for (Word j = 0; j < o->ndyn; ++j) {
+            if (o->dyn[j].d_tag != DT_NEEDED) continue;
+            check(nedges < sizeof(edges)/sizeof(*edges));
+            const char *name = string(o, o->dyn[j].d_un.d_val);
+            edges[nedges].from = o;
+            edges[nedges].alias = name;
+            edges[nedges].to = load(o, name, false);
+            ++nedges;
         }
     }
-    fail("invalid initializer or finalizer", 0);
+
 }
 
-void ld_fini(void) {
-    while (initialized) {
-        Object *o = order[--initialized];
-        for (Word j = o->fini_array.count; j; --j) callback(o->fini_array.items[j-1], 0, 0, 0);
-        callback(o->fini, 0, 0, 0);
-    }
-}
+#include "runtime.h"
 
 static void main_object(const Word *aux) {
     Object *main = graph;
+    active[0] = main;
     used = 1;
     main->name = (const char *)aux[AT_EXECFN];
     check(main->name && *main->name);
@@ -949,14 +1063,18 @@ Word ld_start(const Word *stack, Word base) {
 
     const Elf64_Ehdr *h = (void *)base;
     header(h, false);
-    Object self = {.base = base, .ph = (void *)(base + h->e_phoff), .nph = h->e_phnum};
-    parse(&self);
-    relocate(&self, BOOTSTRAP);
-    permissions(&self);
-    relro(&self);
+    interpreter.base = base;
+    interpreter.ph = (void *)(base + h->e_phoff);
+    interpreter.nph = h->e_phnum;
+    interpreter.permanent = true;
+    parse(&interpreter);
+    relocate(&interpreter, BOOTSTRAP);
+    permissions(&interpreter);
+    relro(&interpreter);
 
     char uts[512];
     linux_stat = !call(SYS_uname, (Word)uts, 0, 0, 0, 0, 0) && equal(uts, "Linux");
+    operations.linux_stat = linux_stat;
     secure = aux[AT_SECURE] != 0;
     listing = !aux[AT_BASE];
     if (!secure) {
@@ -965,49 +1083,40 @@ Word ld_start(const Word *stack, Word base) {
     }
     if (listing) {
         if (argc != 3 || !equal((const char *)argv[1], "--list")) fail("usage: ld.so --list PROGRAM", 0);
-        load(0, (const char *)argv[2]);
-    } else main_object(aux);
-    read_cache();
-    /* Appending while scanning produces the process-wide BFS lookup scope. */
-    for (Word i = 0; i < used; ++i) {
-        Object *o = graph + i;
-        for (Word j = 0; j < o->ndyn; ++j) {
-            if (o->dyn[j].d_tag != DT_NEEDED) continue;
-            check(nedges < sizeof(edges)/sizeof(*edges));
-            const char *name = string(o, o->dyn[j].d_un.d_val);
-            edges[nedges].from = o;
-            edges[nedges].alias = name;
-            edges[nedges].to = load(o, name);
-            ++nedges;
+        load(0, (const char *)argv[2], false);
+    } else {
+        main_object(aux);
+        for (Word i = 0; i < graph->nph; ++i) {
+            const Elf64_Phdr *p = graph->ph + i;
+            if (p->p_type != PT_INTERP) continue;
+            const char *path = range(graph, p->p_vaddr, p->p_filesz, PF_R);
+            check(p->p_filesz && !path[p->p_filesz-1]);
+            append(interpreter.path, 0, path, PATH_CAP);
         }
     }
-    for (Word i = 0; i < used; ++i) verify_versions(graph + i);
+    read_cache();
+    dependencies(0);
+    for (Word i = 0; i < used; ++i) {
+        active[i]->global = active[i]->permanent = true;
+        verify_versions(active[i]);
+    }
     if (listing) {
         for (Word i = 1; i < used; ++i) {
-            output(1, graph[i].name); output(1, " => "); output(1, graph[i].path); output(1, "\n");
+            output(1, active[i]->name); output(1, " => "); output(1, active[i]->path); output(1, "\n");
         }
         call(SYS_exit, 0, 0, 0, 0, 0, 0);
         __builtin_unreachable();
     }
-    visit(graph);
     layout.align = 16;
-    for (Word i = 0; i < used; ++i) assign_tls(graph + i);
-    for (enum Phase phase = RELATIVE; phase <= COPIES; ++phase)
-        for (Word i = 0; i < used; ++i) relocate(graph + i, phase);
-    for (Word i = 0; i < used; ++i) permissions(graph + i);
-    const Word *env = argv + argc + 1;
-    start_tls((char **)env, (const unsigned char *)aux[AT_RANDOM]);
-    for (Word i = 0; i < ordered; ++i) {
-        relocate(order[i], IFUNCS);
-        relocate(order[i], IRELATIVES);
-    }
-    for (Word i = 0; i < used; ++i) relro(graph + i);
-    register_frames();
-    for (Word j = 0; j < graph->preinit.count; ++j) callback(graph->preinit.items[j], argc, argv, env);
-    while (initialized < ordered) {
-        Object *o = order[initialized++];
-        callback(o->init, argc, argv, env);
-        for (Word j = 0; j < o->init_array.count; ++j) callback(o->init_array.items[j], argc, argv, env);
-    }
+    arguments = argv;
+    environment = argv + argc + 1;
+    argument_count = argc;
+    prepare(0, (const unsigned char *)aux[AT_RANDOM], false);
+    additions = used + 1;
+    lock();
+    for (Word j = 0; j < graph->preinit.count; ++j) invoke(graph->preinit.items[j]);
+    initialize(0);
+    collect();
+    unlock();
     return aux[AT_ENTRY];
 }

@@ -1,6 +1,24 @@
 #include <stdio.h>
 #include <dlfcn.h>
+#include <link.h>
+#include <pthread.h>
+#include <string.h>
 typedef double (*math_func_t)(double);
+
+static pthread_barrier_t ready;
+static void *egl, *main_tls;
+
+static void *check_tls(void *failure) {
+    pthread_barrier_wait(&ready);
+    if (!egl) return failure;
+    void *other = dlsym(egl, "_mesa_glapi_tls_Context");
+    return other && other != main_tls ? NULL : failure;
+}
+
+static int find_dri(struct dl_phdr_info *info, size_t size, void *base) {
+    return size >= sizeof(*info) && info->dlpi_addr == (uintptr_t)base &&
+           info->dlpi_phnum && strstr(info->dlpi_name, "kms_swrast_dri.so");
+}
 
 int main(int argc, char *argv[]) {
     (void)argc;
@@ -22,38 +40,44 @@ int main(int argc, char *argv[]) {
         printf("[DLTEST] Failed to resolve 'cos': %s\n", dlerror());
     }
 
-    void *m_handle = dlopen("/usr/lib/xorg/modules/drivers/modesetting_drv.so", RTLD_LAZY);
-    if (!m_handle) {
-        printf("[DLTEST] Error opening modesetting_drv.so: %s\n", dlerror());
-    } else {
-        printf("[DLTEST] Successfully loaded modesetting_drv.so at %p!\n", m_handle);
-        void *sym = dlsym(m_handle, "modesettingModuleData");
-        if (sym) {
-            printf("[DLTEST] Successfully found 'modesettingModuleData' at %p!\n", sym);
-        } else {
-            printf("[DLTEST] Failed to find 'modesettingModuleData': %s\n", dlerror());
-        }
-    }
+    /* A driver needs Xorg's exports. Outside the server its failed load
+     * must roll back all dependencies and preserve the startup scope. */
+    if (dlopen("/usr/lib/xorg/modules/drivers/modesetting_drv.so", RTLD_NOW | RTLD_GLOBAL) ||
+        !dlerror() || dlerror() || dlsym(RTLD_DEFAULT, "drmGetBusid")) return 1;
+    dlerror();
+    void *libc = dlopen("libc.so", RTLD_NOLOAD | RTLD_NOW);
+    void *program = dlopen(NULL, RTLD_NOW);
+    if (!libc || !program || !dlsym(libc, "open") || dlsym(libc, "open") != dlsym(RTLD_DEFAULT, "open") ||
+        dlsym(program, "open") != dlsym(RTLD_NEXT, "open")) return 1;
+    dlclose(program);
+    dlclose(libc);
+    if (!cos_fn || cos_fn(0) != 1 || dlclose(handle)) return 1;
 
-    /* Test /proc/self/exe */
-    FILE *f = fopen("/proc/self/exe", "r");
-    if (f) {
-        char buf[128] = {0};
-        fgets(buf, sizeof(buf), f);
-        fclose(f);
-        printf("[DLTEST] /proc/self/exe content: '%s'\n", buf);
-    } else {
-        printf("[DLTEST] Failed to open /proc/self/exe\n");
-    }
-
-    void *sym_open = dlsym(RTLD_DEFAULT, "open");
-    printf("[DLTEST] dlsym(RTLD_DEFAULT, 'open') = %p\n", sym_open);
-
-    void *sym_busid = dlsym(RTLD_DEFAULT, "drmGetBusid");
-    printf("[DLTEST] dlsym(RTLD_DEFAULT, 'drmGetBusid') = %p\n", sym_busid);
-
-    /* Test dlclose */
-    dlclose(handle);
-    printf("[DLTEST] Dynamic loading test PASSED!\n");
+    pthread_t worker;
+    if (pthread_barrier_init(&ready, NULL, 2) || pthread_create(&worker, NULL, check_tls, &ready)) return 1;
+    egl = dlopen("libEGL.so.1", RTLD_LAZY);
+    if (egl) main_tls = dlvsym(egl, "_mesa_glapi_tls_Context", "libgallium-25.0.5.so");
+    pthread_barrier_wait(&ready);
+    void *result;
+    if (pthread_join(worker, &result) || result || !main_tls) goto failed;
+    pthread_barrier_destroy(&ready);
+    unsigned (*get_error)(void) = dlsym(egl, "eglGetError");
+    if (!get_error || get_error() != 0x3000 /* EGL_SUCCESS */ || dlsym(RTLD_DEFAULT, "eglInitialize")) goto failed;
+    dlerror();
+    void *global = dlopen("libEGL.so.1", RTLD_NOLOAD | RTLD_GLOBAL | RTLD_NOW);
+    if (global != egl || !dlsym(RTLD_DEFAULT, "eglInitialize")) goto failed;
+    void *dri = dlopen("/usr/lib/dri/kms_swrast_dri.so", RTLD_NOW);
+    if (!dri) goto failed;
+    const void **(*extensions)(void) = dlsym(dri, "__driDriverGetExtensions_kms_swrast");
+    Dl_info info;
+    if (!extensions || !extensions() || !dladdr(extensions, &info)) goto failed;
+    printf("[DLTEST] %s in %s\n", info.dli_sname, info.dli_fname);
+    if (!dl_iterate_phdr(find_dri, info.dli_fbase)) return 1;
+    if (dlclose(dri) || dladdr(extensions, &info) || dlclose(global) || dlclose(egl)) return 1;
+    puts("[DLTEST] Dynamic loading test PASSED!");
     return 0;
+failed:;
+    const char *reason = dlerror();
+    printf("[DLTEST] Mesa load failed: %s\n", reason ? reason : "unexpected runtime state");
+    return 1;
 }

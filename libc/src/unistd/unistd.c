@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <termios.h>
 #include <paths.h>
+#include "../pthread/tls.h"
 
 int errno = 0;
 
@@ -431,15 +432,37 @@ void *sbrk(intptr_t increment) {
     return (void *)cur;
 }
 
+/* Use the same ABI detection as ld.so when executing native programs in a
+ * Linux chroot. The host kernel writes 144 bytes, beyond struct stat. */
+static int host_stat(int fd, const char *path, struct stat *out, int flags) {
+    struct {
+        uint64_t dev, ino, nlink;
+        uint32_t mode, uid, gid, padding;
+        uint64_t rdev, size, blksize, blocks;
+        struct timespec atim, mtim, ctim;
+        uint64_t reserved[3];
+    } st;
+    if (!out) { errno = EFAULT; return -1; }
+    int64_t rc = path ? __syscall4(SYS_newfstatat, fd, (int64_t)path, (int64_t)&st, flags)
+                      : __syscall2(SYS_fstat, fd, (int64_t)&st);
+    if (rc < 0) return (int)__check_syscall(rc);
+    *out = (struct stat){st.dev, st.ino, st.mode, st.nlink, st.uid, st.gid, st.rdev,
+                         st.size, st.blksize, st.blocks, st.atim, st.mtim, st.ctim};
+    return 0;
+}
+
 int stat(const char *pathname, struct stat *statbuf) {
+    if (__szpont_ld_ops && __szpont_ld_ops->linux_stat) return host_stat(AT_FDCWD, pathname, statbuf, 0);
     return (int)__check_syscall(__syscall2(SYS_stat, (int64_t)pathname, (int64_t)statbuf));
 }
 
 int lstat(const char *pathname, struct stat *statbuf) {
+    if (__szpont_ld_ops && __szpont_ld_ops->linux_stat) return host_stat(AT_FDCWD, pathname, statbuf, AT_SYMLINK_NOFOLLOW);
     return (int)__check_syscall(__syscall2(SYS_lstat, (int64_t)pathname, (int64_t)statbuf));
 }
 
 int fstat(int fd, struct stat *statbuf) {
+    if (__szpont_ld_ops && __szpont_ld_ops->linux_stat) return host_stat(fd, NULL, statbuf, 0);
     return (int)__check_syscall(__syscall2(SYS_fstat, fd, (int64_t)statbuf));
 }
 
@@ -452,7 +475,12 @@ pid_t waitpid(pid_t pid, int *wstatus, int options) {
 }
 
 int uname(struct utsname *buf) {
-    return (int)__check_syscall(__syscall1(SYS_uname, (int64_t)buf));
+    /* Linux writes a sixth field (domainname) after the SzpontOS prefix. */
+    struct { struct utsname fields; char domainname[65]; } result;
+    if (!buf) { errno = EFAULT; return -1; }
+    int rc = (int)__check_syscall(__syscall1(SYS_uname, (int64_t)&result));
+    if (!rc) *buf = result.fields;
+    return rc;
 }
 
 char *getcwd(char *buf, size_t size) {
@@ -994,6 +1022,7 @@ int faccessat(int dirfd, const char *pathname, int mode, int flags) {
 }
 
 int fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
+    if (__szpont_ld_ops && __szpont_ld_ops->linux_stat) return host_stat(dirfd, pathname, statbuf, flags);
     return (int)__check_syscall(__syscall4(SYS_newfstatat, (int64_t)dirfd, (int64_t)pathname, (int64_t)statbuf, (int64_t)flags));
 }
 

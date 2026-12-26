@@ -45,6 +45,7 @@ __attribute__((visibility("default"))) size_t __szpont_tls_mod_count = 0;
 
 typedef struct __pthread_internal {
     tls_tcb_t *tp;
+    void *start_module;
     pthread_t tid;
     void *(*start_routine)(void *);
     void *arg;
@@ -83,11 +84,18 @@ static void adopt_main(tls_tcb_t *tp) {
     g_pthreads_initialized = 1;
 }
 
-void __szpont_tls_start(tls_tcb_t *tp, char **env, void (*fini)(void)) {
+const ld_ops_t *__szpont_ld_ops;
+
+extern void __szpont_finalize_image(uintptr_t, size_t);
+
+image_finalizer_t __szpont_tls_start(tls_tcb_t *tp, char **env, void (*fini)(void), const ld_ops_t *ops) {
+    if (ops->version != SZPONT_LD_ABI || ops->size < sizeof(*ops)) abort();
+    __szpont_ld_ops = ops;
     environ = env;
     __szpont_tls_mod_count = tp->layout->count + 1;
     adopt_main(tp);
     if (atexit(fini)) abort();
+    return __szpont_finalize_image;
 }
 
 static void pthread_init_main_thread(void) {
@@ -106,6 +114,10 @@ static inline pthread_internal_t *get_current_thread(void) {
     tls_tcb_t *tp;
     __asm__ volatile("movq %%fs:0, %0" : "=r"(tp));
     return tp->thread;
+}
+
+tls_tcb_t *__szpont_current_tp(void) {
+    return get_current_thread()->tp;
 }
 
 static int __pthread_trampoline(void *arg) {
@@ -198,8 +210,10 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
 
     int child_tid = 0;
     __atomic_store_n(&t->ready, 0, __ATOMIC_RELAXED);
+    if (__szpont_ld_ops) t->start_module = __szpont_ld_ops->pin((void *)start_routine);
     int res = __clone(__pthread_trampoline, (void *)stack_top, flags, t, &child_tid, t->tp, (int *)&t->clear_child_tid);
     if (res < 0 || child_tid <= 0) {
+        if (t->start_module) __szpont_ld_ops->unpin(t->start_module);
         release_thread(t);
         return EAGAIN;
     }
@@ -248,6 +262,10 @@ void pthread_exit(void *retval) {
     pthread_internal_t *self = get_current_thread();
     self->retval = retval;
     __pthread_run_destructors();
+    if (__szpont_ld_ops) {
+        if (self->start_module) __szpont_ld_ops->unpin(self->start_module);
+        __szpont_ld_ops->thread_exit();
+    }
 
     /* Terminate calling thread (SYS_exit clears clear_child_tid and futex-wakes joiners) */
     __syscall1(SYS_exit, 0);
@@ -556,6 +574,7 @@ void *__tls_get_addr(tls_index *ti) {
         if (ti->ti_offset > tp->layout->modules[mod].memsz) return NULL;
         return (char *)tp->dtv[mod] + ti->ti_offset;
     }
+    if (__szpont_ld_ops) return __szpont_ld_ops->tls(mod, ti->ti_offset);
     if (mod >= 64) return NULL;
     const szpont_tls_module_t *m = &__szpont_tls_modules[mod];
     if (!m->memsz && tp->layout != &legacy_layout) return NULL;

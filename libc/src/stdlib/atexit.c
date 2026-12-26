@@ -8,5 +8,6 @@ static void invoke(void *arg) {
 
 /* C and C++ callbacks share one reverse registration order. */
 int atexit(void (*function)(void)) {
-    return function ? __cxa_atexit(invoke, (void *)function, NULL) : -1;
+    /* The thunk lives in libc; keep the callback's image as its owner. */
+    return function ? __cxa_atexit(invoke, (void *)function, (void *)function) : -1;
 }
