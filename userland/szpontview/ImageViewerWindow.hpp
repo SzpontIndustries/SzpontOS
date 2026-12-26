@@ -48,17 +48,20 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    // Original loaded image
-    int orig_w_{0};
-    int orig_h_{0};
-    int rotation_deg_{0}; // 0, 90, 180, 270
-    SzpontUI::BitmapSurface original_surface_;
-
-    // View state
-    bool is_fit_{true};
-    float zoom_scale_{1.0f};
-    int pan_x_{0};
-    int pan_y_{0};
+    struct Document {
+        std::string path;
+        Snapshot expected;
+        SzpontUI::BitmapSurface original;
+    };
+    struct View {
+        bool fit{true};
+        float zoom{1};
+        int rotation{}, pan_x{}, pan_y{};
+    } view_, painted_;
+    struct Worker;
+    std::unique_ptr<Worker> worker_;
+    std::shared_ptr<Document> current_, loading_;
+    bool deferred_sync_{false};
 
     // Drag state
     bool is_dragging_{false};
@@ -68,7 +71,7 @@ private:
 
     // Cached scaled surface for current view
     SzpontUI::BitmapSurface rendered_surface_;
-    bool render_dirty_{false};
+    SzpontUI::Point rendered_offset_{};
 
     // UI Regions
     SzpontUI::Rect toolbar_rect_;
@@ -79,13 +82,15 @@ private:
     std::string status_;
     void choose_file();
     void navigate(bool forward);
-    void scan_directory();
+    bool scan_directory(const std::string &directory, std::vector<std::string> &entries);
     void stop_monitor();
     void drop_watch();
     void drain_events();
     void synchronize(bool notified);
     bool fail(const std::string &path, const std::string &reason);
-    void recompute_scaled_image();
+    bool request_render();
+    void receive_render();
+    void stop_worker();
     std::string filename_only(const std::string &path) const;
 };
 
