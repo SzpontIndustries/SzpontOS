@@ -7,6 +7,7 @@
 #include "../account_store.h"
 #include "../install_identity.h"
 #include "../install_library.h"
+#include "../install_runtime.h"
 #include "install_crc32.h"
 #include <crypt.h>
 #include <dirent.h>
@@ -66,7 +67,8 @@ struct install_manifest {
     uint64_t bytes;
     uint32_t boot_crc[7];
     unsigned runtime_count;
-    uint16_t runtime[3 + 11 * 17];
+    uint16_t runtime[RUNTIME_COUNT(boot_programs) +
+                     (RUNTIME_COUNT(boot_libraries) + RUNTIME_COUNT(desktop_libraries)) * 17];
     entry_t entries[];
 };
 
@@ -272,31 +274,29 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
             (strcmp(e->path, "bin") && e->mode != 0755))
             return fail("invalid manifest entry: expected root:root directory without group or other write access", directories[i]);
     }
-    const entry_t *xkb = lookup(m, m->count, "usr/share/X11/xkb");
-    if (!xkb || xkb->kind != 'l' || strcmp(xkb->link, "../xkeyboard-config-2"))
-        return fail("invalid XKB resource link", "usr/share/X11/xkb");
+    const entry_t *xkb = lookup(m, m->count, XKB_LINK);
+    if (!xkb || xkb->kind != 'l' || strcmp(xkb->link, XKB_TARGET))
+        return fail("invalid XKB resource link", XKB_LINK);
     static const char *const assets[] = {
         "usr/share/zoneinfo/UTC", "usr/share/zoneinfo/Europe/Warsaw",
         "usr/share/szpontinstall/xorg.conf", "usr/share/szpontinstall/xorg-sw.conf",
-        "usr/share/xkeyboard-config-2/rules/base", "usr/share/xkeyboard-config-2/symbols/pl",
-        "usr/share/xkeyboard-config-2/symbols/us", "usr/share/xkeyboard-config-2/symbols/pc",
-        "usr/share/xkeyboard-config-2/keycodes/evdev", "usr/share/xkeyboard-config-2/types/complete",
-        "usr/share/xkeyboard-config-2/compat/complete"
     };
+    for (unsigned i = 0; i < RUNTIME_COUNT(xkb_assets); ++i) {
+        const entry_t *e = lookup(m, m->count, xkb_assets[i]);
+        if (!e || e->kind != 'f' || !e->size) return fail("missing or invalid regional asset", xkb_assets[i]);
+    }
     for (unsigned i = 0; i < sizeof(assets) / sizeof(*assets); ++i) {
         const entry_t *e = lookup(m, m->count, assets[i]);
-        if (!e || e->kind != 'f' || !e->size || (i < 4 && e->size > INSTALL_EXT2_BLOCK))
+        if (!e || e->kind != 'f' || !e->size || e->size > INSTALL_EXT2_BLOCK)
             return fail("missing or invalid regional asset", assets[i]);
-        if (i < 4) {
-            char path[256], data[INSTALL_EXT2_BLOCK + 1];
-            if (snprintf(path, sizeof(path), "%s/%s", source, e->path) >= 256 || read_setting(path, data) != (int)e->size)
-                return fail("cannot read regional asset", e->path);
-            if (i < 2) {
-                if (e->size < 44 || memcmp(data, "TZif", 4)) return fail("invalid TZif", path);
-            } else {
-                char *layout = strstr(data, layout_pattern);
-                if (!layout || strstr(layout + 1, layout_pattern)) return fail("invalid XKB template", path);
-            }
+        char path[256], data[INSTALL_EXT2_BLOCK + 1];
+        if (snprintf(path, sizeof(path), "%s/%s", source, e->path) >= 256 || read_setting(path, data) != (int)e->size)
+            return fail("cannot read regional asset", e->path);
+        if (i < 2) {
+            if (e->size < 44 || memcmp(data, "TZif", 4)) return fail("invalid TZif", path);
+        } else {
+            char *layout = strstr(data, layout_pattern);
+            if (!layout || strstr(layout + 1, layout_pattern)) return fail("invalid XKB template", path);
         }
     }
     static const char *const tools[] = {"usr/bin/sudo", "usr/bin/passwd", "usr/bin/useradd", "usr/bin/userdel", "usr/bin/groupadd"};
@@ -305,35 +305,32 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
         if (!tool || tool->kind != 'f' || !tool->size || tool->uid || tool->gid || tool->mode != (i < 2 ? 04755 : 0755))
             return fail("missing or invalid administrative executable", tools[i]);
     }
-    static const char *const supervisors[] = {"bin/init", "bin/login", "bin/sh"};
-    for (unsigned i = 0; i < sizeof(supervisors) / sizeof(*supervisors); ++i) {
-        const entry_t *e = lookup(m, m->count, supervisors[i]);
-        if (!e || e->kind != 'f' || !valid_init_metadata(e->uid, e->gid, e->mode, e->size))
-            return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", supervisors[i]);
+    for (unsigned i = 0; i < RUNTIME_COUNT(boot_programs); ++i) {
+        const entry_t *e = lookup(m, m->count, boot_programs[i]);
+        if (!e || e->kind != 'f' || !valid_init_metadata(e->uid, e->gid, e->mode, e->size) ||
+            (i == 2 && !(e->mode & 0001)))
+            return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", boot_programs[i]);
         m->runtime[m->runtime_count++] = e - m->entries;
         m->boot_crc[i] = e->crc;
     }
-    if (validate_library(m, "lib/libc.so", &m->boot_crc[3]) || validate_library(m, "lib/libm.so", &m->boot_crc[4]) ||
-        validate_library(m, "lib/libszpontaccounts.so", &m->boot_crc[5]) ||
-        validate_library(m, "lib/libszpontinstall.so", &m->boot_crc[6])) return -1;
+    for (unsigned i = 0; i < RUNTIME_COUNT(boot_libraries); ++i)
+        if (validate_library(m, boot_libraries[i], &m->boot_crc[RUNTIME_COUNT(boot_programs) + i])) return -1;
     static const struct { const char *path; bool executable; } required[] = {
         {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };
     if (profile == PROFILE_DESKTOP) {
-        static const char *const programs[] = {"usr/bin/startx", "usr/bin/Xorg", "usr/bin/xkbcomp", "usr/bin/szpontlogin",
-                                               "usr/bin/szpontdesktop"};
-        static const char *const libraries[] = {"usr/lib/libX11.so.6", "usr/lib/libXfont2.so.2",
-                                                "usr/lib/libxcb.so.1", "usr/lib/libXau.so.6", "usr/lib/libXdmcp.so.6",
-                                                "usr/lib/libszpontui.so.1", "usr/lib/libstdc++.so.6"};
         if (!lookup(m, m->count, "usr/bin/startx") && !lookup(m, m->count, "usr/bin/Xorg"))
             fprintf(stderr, "szpontinstall: desktop profile unavailable; use the full ISO\n");
-        for (unsigned i = 0; i < sizeof(programs) / sizeof(*programs); i++) {
-            const entry_t *e = lookup(m, m->count, programs[i]);
-            if (!e || e->kind != 'f' || !e->size || !(e->mode & 0111))
-                return fail("missing or invalid desktop executable", programs[i]);
+        for (unsigned i = 0; i < RUNTIME_COUNT(desktop_programs); i++) {
+            const entry_t *e = lookup(m, m->count, desktop_programs[i]);
+            if (!e || e->kind != 'f' || !valid_init_metadata(e->uid, e->gid, e->mode, e->size) ||
+                (!strcmp(e->path, "usr/bin/szpontdesktop") && !(e->mode & 0001)))
+                return fail("missing or invalid desktop executable", desktop_programs[i]);
         }
-        for (unsigned i = 0; i < sizeof(libraries) / sizeof(*libraries); i++)
-            if (validate_library(m, libraries[i], NULL)) return -1;
+        const entry_t *greeter = lookup(m, m->count, GREETER_CONFIG);
+        if (!greeter || greeter->kind != 'f' || !greeter->size) return fail("invalid greeter configuration", GREETER_CONFIG);
+        for (unsigned i = 0; i < RUNTIME_COUNT(desktop_libraries); i++)
+            if (validate_library(m, desktop_libraries[i], NULL)) return -1;
     } else if (lookup(m, m->count, "usr/bin/startx") || lookup(m, m->count, "usr/bin/Xorg")) {
         return fail("expected CLI manifest", CLI_MANIFEST);
     }

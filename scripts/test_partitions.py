@@ -1056,7 +1056,8 @@ def install_host(work, parser, sector):
              '    module_path: boot():/boot/initramfs.tar\n')
     options = f'root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit'
     config = (f'timeout: 3\nserial: yes\n\n/SzpontOS\n{entry}    cmdline: {options}\n'
-              f'\n/SzpontOS rescue\n{entry}    cmdline: rescue {options}\n')
+              f'\n/SzpontOS rescue\n{entry}    cmdline: rescue {options}\n'
+              f'\n/SzpontOS text login\n{entry}    cmdline: {options} szpontinstall.text\n')
     offsets = []
     with image.open('rb') as disk:
         disk.seek(MIB)

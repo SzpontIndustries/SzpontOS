@@ -13,6 +13,7 @@
 
 #define INSTALL_COMMIT_PATH "etc/szpontinstall.commit"
 #define INSTALL_COMMIT_OPTION "szpontinstall.require_commit"
+#define INSTALL_TEXT_OPTION "szpontinstall.text"
 #define INSTALL_COMMIT_PREFIX "SZPONTINSTALL 1\nPARTUUID="
 #define INSTALL_COMMIT_SIZE (sizeof(INSTALL_COMMIT_PREFIX) - 1 + 36 + 1)
 #define INSTALL_HOME_PREFIX "HOME_PARTUUID="

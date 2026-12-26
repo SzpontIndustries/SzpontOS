@@ -41,6 +41,8 @@
 #include "../account_store.h"
 #include "../install_identity.h"
 #include "../install_library.h"
+#include "../install_runtime.h"
+#include "../szpontinstall/install_deploy.h"
 #include "boot_options.h"
 #include "root_device.h"
 
@@ -90,8 +92,12 @@ static identity_status_t check_elf(const char *path, off_t size, bool init, cons
 
 /* Only pass verified directory prefixes to lstat/readlink: following even
  * an intermediate absolute link in the live namespace could reach ramfs. */
-static bool valid_boot_library(const char *library, identity_status_t *failure, const uint32_t *crc) {
-    char path[256] = "/newroot/";
+enum component_kind { LIBRARY, PROGRAM, USER_PROGRAM, RESOURCE };
+static bool valid_component(const char *root, const char *library, enum component_kind kind,
+                            identity_status_t *failure, const uint32_t *crc) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/", root);
+    *failure = IDENTITY_INVALID;
     char *name = path + strlen(path);
     if (strlen(path) + strlen(library) >= sizeof(path)) return false;
     strcpy(name, library);
@@ -109,8 +115,12 @@ static bool valid_boot_library(const char *library, identity_status_t *failure, 
             if (lstat(path, &st)) { *failure = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO; return false; }
             if (S_ISLNK(st.st_mode)) break;
             if (!slash) {
-                bool valid = valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode) && S_ISREG(st.st_mode) && st.st_size > 0;
-                *failure = valid ? check_elf(path, st.st_size, false, crc) : IDENTITY_INVALID;
+                if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_uid || st.st_gid) return false;
+                if (kind == RESOURCE) return !access(path, R_OK);
+                if (!valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode)) return false;
+                if (kind != LIBRARY && (!(st.st_mode & 0111) || access(path, X_OK))) return false;
+                if (kind == USER_PROGRAM && !(st.st_mode & 0001)) return false;
+                *failure = check_elf(path, st.st_size, kind != LIBRARY, crc);
                 return *failure == IDENTITY_VALID;
             }
             if (!valid_boot_directory_metadata(&st)) { *failure = IDENTITY_INVALID; return false; }
@@ -192,7 +202,9 @@ static bool read_boot_cmdline(char line[BOOT_CMDLINE_LIMIT + 2]) {
     return true;
 }
 
+enum login_readiness { LOGIN_UNAVAILABLE, LOGIN_TEXT, LOGIN_DESKTOP };
 struct boot_plan {
+    enum login_readiness login;
     enum boot_mode source;
     struct boot_options options;
     struct root_entry *snapshot;
@@ -200,7 +212,6 @@ struct boot_plan {
     install_identity_t identity;
     install_volumes_t volumes;
     struct stat init;
-    identity_status_t libraries[4];
     install_source_t source_identity;
     account_state_t accounts;
     unsigned char journal[32];
@@ -286,7 +297,49 @@ static bool check_identity(struct boot_plan *p, bool initial) {
     return true;
 }
 
+static bool inspect_terminals(void);
+
+static bool desktop_missing(const char *path) {
+    fprintf(stderr, "[BOOT] Desktop unavailable: /%s missing or invalid; using /bin/login (retry with init 5)\n", path);
+    return false;
+}
+
+static bool desktop_ready(const char *root) {
+    identity_status_t status;
+    for (size_t i = 0; i < RUNTIME_COUNT(desktop_programs); ++i) {
+        enum component_kind kind = !strcmp(desktop_programs[i], "usr/bin/szpontdesktop") ? USER_PROGRAM : PROGRAM;
+        if (!valid_component(root, desktop_programs[i], kind, &status, NULL)) return desktop_missing(desktop_programs[i]);
+    }
+    for (size_t i = 0; i < RUNTIME_COUNT(desktop_libraries); ++i)
+        if (!valid_component(root, desktop_libraries[i], LIBRARY, &status, NULL)) return desktop_missing(desktop_libraries[i]);
+    for (size_t i = 0; i < RUNTIME_COUNT(xkb_assets); ++i)
+        if (!valid_component(root, xkb_assets[i], RESOURCE, &status, NULL)) return desktop_missing(xkb_assets[i]);
+    char path[128], link[64];
+    snprintf(path, sizeof(path), "%s/" XKB_LINK, root);
+    const char target[] = XKB_TARGET;
+    if (readlink(path, link, sizeof(link)) != sizeof(target) - 1 || memcmp(link, target, sizeof(target) - 1))
+        return desktop_missing(XKB_LINK);
+    const char *configs[] = {"etc/X11/xorg.conf", "etc/X11/xorg-sw.conf"};
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/etc/X11", root);
+    if (lstat(path, &st) || !valid_boot_directory_metadata(&st)) return desktop_missing("etc/X11");
+    for (size_t i = 0; i < RUNTIME_COUNT(configs); ++i) {
+        char data[4097];
+        size_t n;
+        snprintf(path, sizeof(path), "%s/%s", root, configs[i]);
+        if (read_identity(path, data, sizeof(data), valid_fstab_metadata, &n) != IDENTITY_VALID || memchr(data, 0, n))
+            return desktop_missing(configs[i]);
+        data[n] = 0;
+        if (!strstr(data, "XkbLayout") || !strstr(data, "Section \"Screen\"")) return desktop_missing(configs[i]);
+    }
+    if (!valid_component(root, GREETER_CONFIG, RESOURCE, &status, NULL)) return desktop_missing(GREETER_CONFIG);
+    if (access("/tmp", W_OK | X_OK)) return desktop_missing("tmp");
+    return true;
+}
+
 static bool inspect_runtime(struct boot_plan *p, bool initial) {
+    bool probe_desktop = initial || p->login == LOGIN_DESKTOP;
+    p->login = LOGIN_UNAVAILABLE;
     struct stat st;
     const uint32_t *crc = NULL;
     if (p->options.require_commit && memcmp(p->identity.volumes.root, (uint8_t[16]){0}, 16)) {
@@ -296,6 +349,10 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
         if (read_identity("/newroot/" INSTALL_BINDING_PATH, data, sizeof(data), valid_fstab_metadata, &used) != IDENTITY_VALID ||
             (used != sizeof(source) && used != sizeof(source.boot))) return reject_boot("runtime identity", "missing or invalid");
         memcpy(&source, data, used);
+        uint8_t binding_digest[32];
+        if (memcmp(source.boot.version, "SZBIND01", 8) || source.boot.profile > PROFILE_DESKTOP ||
+            blake2b256(binding_digest, &source.boot, offsetof(install_binding_t, checksum)) ||
+            memcmp(binding_digest, source.boot.checksum, 32)) return reject_boot("boot binding", "invalid profile or checksum");
         if (used == sizeof(source)) {
             uint8_t digest[32];
             if (memcmp(source.version, "SZDEP002", 8) || blake2b256(digest, &source, offsetof(install_source_t, checksum)) ||
@@ -316,18 +373,16 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
     if (!initial && (p->init.st_ino != st.st_ino || p->init.st_size != st.st_size || p->init.st_mode != st.st_mode))
         return reject_boot("/bin/init", "changed during inspection");
     p->init = st;
-    const char *programs[] = {"/newroot/bin/login", "/newroot/bin/sh"};
-    for (unsigned i = 0; crc && i < 2; ++i) {
-        if (lstat(programs[i], &st) || !S_ISREG(st.st_mode) ||
-            !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size) ||
-            check_elf(programs[i], st.st_size, true, &crc[i + 1]) != IDENTITY_VALID)
-            return reject_boot(programs[i], "invalid runtime executable");
+    identity_status_t status;
+    for (size_t i = 1; i < RUNTIME_COUNT(boot_programs); ++i) {
+        if (!valid_component("/newroot", boot_programs[i], i == 2 ? USER_PROGRAM : PROGRAM, &status, crc ? &crc[i] : NULL))
+            return reject_boot(boot_programs[i], identity_status_name(status));
     }
-    const char *libraries[] = {"lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so", "lib/libszpontinstall.so"};
-    for (size_t i = 0; i < (crc ? 4U : 3U); ++i) {
-        p->libraries[i] = IDENTITY_INVALID;
-        if (!valid_boot_library(libraries[i], &p->libraries[i], crc ? &crc[i + 3] : NULL))
-            return reject_boot(libraries[i], identity_status_name(p->libraries[i]));
+    /* The installer library was not part of the legacy login runtime. */
+    for (size_t i = 0; i < RUNTIME_COUNT(boot_libraries) - !crc; ++i) {
+        if (!valid_component("/newroot", boot_libraries[i], LIBRARY, &status,
+                             crc ? &crc[RUNTIME_COUNT(boot_programs) + i] : NULL))
+            return reject_boot(boot_libraries[i], identity_status_name(status));
     }
     size_t count = sizeof(boot_mounts) / sizeof(boot_mounts[0]);
     for (size_t i = 0; i <= count; ++i) {
@@ -336,6 +391,13 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
         if (lstat(path, &st)) return reject_boot(path, strerror(errno));
         if (!S_ISDIR(st.st_mode)) return reject_boot(path, "invalid mount directory");
     }
+    /* These live mounts move with PID 1; the staged mountpoints are empty. */
+    if (check_run() || access("/run", W_OK | X_OK)) return reject_boot("/run", "unsafe or unwritable session directory");
+    if (initial && !inspect_terminals()) return false;
+    p->login = LOGIN_TEXT;
+    bool desktop = p->source_identity.boot.version[0] ? p->source_identity.boot.profile == PROFILE_DESKTOP :
+                   !lstat("/newroot/usr/bin/startx", &st);
+    if (probe_desktop && !p->options.text && desktop && desktop_ready("/newroot")) p->login = LOGIN_DESKTOP;
     return true;
 }
 
@@ -359,13 +421,57 @@ static bool check_volumes(struct boot_plan *p, bool initial) {
     return !p->options.require_commit || check_transaction(p);
 }
 
+/* Use the validated post-replay image rather than a possibly half-published
+ * passwd file. UID < 1000 cannot authenticate through /bin/login. */
+static bool inspect_shells(const char *root, char *records) {
+    bool found = false;
+    char *row;
+    while ((row = strsep(&records, "\n"))) {
+        if (!*row) continue;
+        char *name = strsep(&row, ":");
+        strsep(&row, ":");
+        char *uid = strsep(&row, ":");
+        unsigned id;
+        if (!uid || !strcmp(uid, "0")) continue;
+        if (!account_number(uid, &id)) return reject_boot("/etc/passwd", "invalid UID");
+        if (id < 1000) continue;
+        for (int i = 0; i < 3 && row; ++i) strsep(&row, ":");
+        if (!row || *row != '/' || !row[1] || strchr(row, ':') || strstr(row, "/../") || strstr(row, "//"))
+            return reject_boot(name, "invalid login shell");
+        identity_status_t status;
+        if (!valid_component(root, row + 1, USER_PROGRAM, &status, NULL)) return reject_boot(row, "unusable account shell");
+        found = true;
+    }
+    return found || reject_boot("/etc/passwd", "no interactive accounts");
+}
+
+/* Unmanaged images preserve the skeleton's host group-write bit (root:root). */
+static bool legacy_metadata(const struct stat *st) {
+    return S_ISREG(st->st_mode) && !st->st_uid && !st->st_gid && !(st->st_mode & 0002);
+}
+
 static bool inspect_accounts(struct boot_plan *p, bool initial, bool diagnostic) {
-    if (!p->options.require_commit) return true;
     install_accounts_t db;
+    if (!p->options.require_commit) {
+        size_t n;
+        if (read_identity("/newroot/etc/passwd", db.records[0], sizeof(db.records[0]), legacy_metadata, &n) != IDENTITY_VALID ||
+            memchr(db.records[0], 0, n)) return reject_boot("/etc/passwd", "unusable legacy account records");
+        const char *files[] = {"etc/shadow", "etc/group", "etc/sudoers"};
+        identity_status_t status;
+        for (size_t i = 0; i < RUNTIME_COUNT(files); ++i)
+            if (!valid_component("/newroot", files[i], RESOURCE, &status, NULL)) return reject_boot(files[i], "login data unavailable");
+        db.records[0][n] = 0;
+        return inspect_shells("/newroot", db.records[0]);
+    }
     unsigned char journal[32];
     account_state_t state = account_inspect("/newroot", &db, journal);
     if (state == ACCOUNT_IO || (!diagnostic && state != ACCOUNT_READY && state != ACCOUNT_REDO && state != ACCOUNT_HOME_PENDING))
         return reject_boot("accounts", account_diagnostic(state));
+    if ((state == ACCOUNT_READY || state == ACCOUNT_REDO || state == ACCOUNT_HOME_PENDING) &&
+        !inspect_shells("/newroot", db.records[0])) {
+        p->login = LOGIN_UNAVAILABLE;
+        if (!diagnostic) return false;
+    }
     if (diagnostic) {
         unsigned char digest[32];
         bool valid = account_backup_inspect("/newroot", digest);
@@ -404,6 +510,9 @@ static bool inspect_boot(struct boot_plan *p, bool diagnostic) {
         p->home_mounted = true;
     }
     if (!inspect_accounts(p, true, diagnostic)) return false;
+    if (p->accounts == ACCOUNT_INVALID || p->accounts == ACCOUNT_BAD_JOURNAL) p->login = LOGIN_UNAVAILABLE;
+    fprintf(stderr, "[BOOT] Login: %s\n", p->login == LOGIN_DESKTOP ? "desktop and terminal ready" :
+            p->login == LOGIN_TEXT ? "authenticated text console" : "unavailable");
     fprintf(stderr, "[BOOT] %s root=%s home=%s; %s\n", p->options.require_commit ? "committed" : "unmanaged",
             p->devices.path, p->home_mounted ? p->devices.home_path : "on root",
             p->options.require_commit ? account_diagnostic(p->accounts) : "legacy account policy");
@@ -465,12 +574,16 @@ static bool repair_accounts(struct boot_plan *p, bool restore) {
 }
 
 static enum transition commit_boot(struct boot_plan *p, char *argv[]) {
+    if (p->login == LOGIN_UNAVAILABLE) return RESTORED;
     enum transition result = switch_boot_root("/newroot", "/newroot/rescue");
     if (result != SWITCHED) return result;
     printf("[BOOT] Starting /bin/init from %s as PID 1\n", p->devices.path);
     char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color",
-                   p->options.require_commit ? "SZPONT_DISK_ROOT=1" : "SZPONT_DISK_ROOT=legacy", NULL};
-    execve("/bin/init", argv, env);
+                   p->options.require_commit ? "SZPONT_DISK_ROOT=1" : "SZPONT_DISK_ROOT=legacy",
+                   p->login == LOGIN_DESKTOP ? "SZPONT_BOOT_LOGIN=desktop" : "SZPONT_BOOT_LOGIN=text", NULL};
+    /* Older installed init understands the text argument but not the environment key. */
+    char *text_args[] = {"/bin/init", "text", NULL};
+    execve("/bin/init", p->login == LOGIN_TEXT ? text_args : argv, env);
     perror("[BOOT] execve /bin/init; restoring rescue");
     /* /rescue/newroot is the original mount directory in the initramfs. */
     if (p->home_mounted) {
@@ -710,6 +823,7 @@ typedef struct session {
     time_t cleanup_at;
     time_t started;
     int respawn_count;
+    unsigned desktop_failures;
     bool is_desktop, running_desktop;
     int resume;
     session_parent_t runtime;
@@ -760,7 +874,7 @@ static bool is_desktop_configured(void) {
 }
 
 static void sig_handler(int sig) {
-    g_requested_signal = sig;
+    if (sig != SIGCHLD) g_requested_signal = sig;
 }
 
 static time_t session_time(void) {
@@ -960,39 +1074,19 @@ static pid_t start_session(session_t *sp) {
     return pid;
 }
 
-static void parse_ttys(void) {
-    /* Installed terminals have independent line disciplines. Live and rescue
-     * text mode retain the traditional combined keyboard/COM1 console. */
-    bool separate = policy == POLICY_INSTALLED || (g_boot_desktop && access(PATH_STARTX, X_OK) == 0);
-    FILE *f = fopen(PATH_TTYS, "r");
-    if (!f && g_sessions) return; /* Keep the active configuration on a failed reload. */
-    for (session_t *s = g_sessions; s; s = s->next) {
+static bool load_ttys(const char *path, session_t **list, bool installed, bool separate) {
+    struct stat st;
+    FILE *f = NULL;
+    if (!installed || (!lstat(path, &st) && S_ISREG(st.st_mode) && !st.st_uid &&
+                       !(st.st_mode & 0002) && st.st_size > 0 && st.st_size <= 65536))
+        f = fopen(path, "r");
+    if (!f && *list && !installed) return true;
+    for (session_t *s = *list; s; s = s->next) {
         if (s->is_desktop || !strcmp(s->device, "serial")) separate = true;
         s->flags = SE_OFF;
     }
-    if (!f) {
-        printf(COLOR_YELLOW "[INIT] Warning: %s not found. Using default console configuration." COLOR_RESET "\n", PATH_TTYS);
-        session_t *s1 = (session_t *)calloc(1, sizeof(session_t));
-        strcpy(s1->device, "console");
-        strcpy(s1->command, PATH_BSHELL);
-        strcpy(s1->type, "xterm-256color");
-        s1->flags = SE_ON | SE_SECURE;
-        s1->next = g_sessions;
-        g_sessions = s1;
-
-        if (!separate) return;
-        session_t *s2 = (session_t *)calloc(1, sizeof(session_t));
-        strcpy(s2->device, "serial");
-        strcpy(s2->command, PATH_BSHELL);
-        strcpy(s2->type, "vt100");
-        s2->flags = SE_ON | SE_IFEXISTS | SE_SECURE;
-        s2->next = g_sessions;
-        g_sessions = s2;
-        return;
-    }
-
     char line[256];
-    while (fgets(line, sizeof(line), f)) {
+    while (f && fgets(line, sizeof(line), f)) {
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
         if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') {
@@ -1047,6 +1141,9 @@ static void parse_ttys(void) {
             continue;
         }
 
+        /* Only these devices have independent line disciplines. Never open
+         * an arbitrary path from the installed configuration as PID 1. */
+        if (installed && strcmp(dev, "console") && strcmp(dev, "serial")) continue;
         int flags = SE_OFF;
         if (strcmp(status, "on") == 0) {
             flags |= SE_ON;
@@ -1063,20 +1160,67 @@ static void parse_ttys(void) {
             flags |= SE_SECURE;
         }
 
-        session_t *s = g_sessions;
+        session_t *s = *list;
         while (s && strcmp(s->device, dev)) s = s->next;
         if (!s) {
             s = calloc(1, sizeof(*s));
             if (!s) break;
             strcpy(s->device, dev);
-            s->next = g_sessions;
-            g_sessions = s;
+            s->next = *list;
+            *list = s;
         }
         strncpy(s->command, cmd, sizeof(s->command) - 1);
         strncpy(s->type, type[0] ? type : "xterm-256color", sizeof(s->type) - 1);
         s->flags = flags;
     }
-    fclose(f);
+    if (f) fclose(f);
+    if (!installed && *list) return true;
+    const char *devices[] = {"console", "serial"};
+    for (unsigned i = 0; i < (separate ? 2U : 1U); ++i) {
+        session_t *s = *list;
+        while (s && strcmp(s->device, devices[i])) s = s->next;
+        if (s && (s->flags & SE_ON)) continue;
+        if (!s) {
+            s = calloc(1, sizeof(*s));
+            if (!s) return false;
+            strcpy(s->device, devices[i]);
+            s->next = *list;
+            *list = s;
+        }
+        fprintf(stderr, "[INIT] %s: no usable %s entry; using %s\n", path, devices[i],
+                installed ? "/bin/login" : PATH_BSHELL);
+        strcpy(s->command, PATH_BSHELL);
+        strcpy(s->type, i ? "vt100" : "xterm-256color");
+        s->flags = SE_ON | SE_SECURE | (i ? SE_IFEXISTS : 0);
+    }
+    return true;
+}
+
+static bool inspect_terminals(void) {
+    session_t *list = NULL;
+    bool ok = load_ttys("/newroot/etc/ttys", &list, true, true);
+    while (list) {
+        session_t *next = list->next;
+        free(list);
+        list = next;
+    }
+    if (!ok) return reject_boot(PATH_TTYS, "cannot prepare login terminals");
+    int fd = open(PATH_CONSOLE, O_RDWR | O_NOCTTY);
+    struct termios tty;
+    if (fd < 0) return reject_boot(PATH_CONSOLE, strerror(errno));
+    ok = !tcgetattr(fd, &tty);
+    if (close(fd) || !ok) return reject_boot(PATH_CONSOLE, "terminal controls unavailable");
+    session_parent_t probe = {0};
+    int rc = create_session_parent(&probe);
+    if ((probe.inode && cleanup_batch(&probe, true, false)) || rc)
+        return reject_boot("/run", "cannot create and remove private login directory");
+    return true;
+}
+
+static void parse_ttys(void) {
+    bool installed = policy == POLICY_INSTALLED;
+    bool separate = installed || (g_boot_desktop && access(PATH_STARTX, X_OK) == 0);
+    if (!load_ttys(PATH_TTYS, &g_sessions, installed, separate)) perror("[INIT] terminal configuration");
 }
 
 /* ========================================================================= */
@@ -1218,6 +1362,22 @@ static init_state_t state_read_ttys(void) {
     return STATE_MULTI_USER;
 }
 
+static bool retry_desktop_ready(void) {
+    if (policy != POLICY_INSTALLED) return policy == POLICY_LIVE && access(PATH_STARTX, X_OK) == 0;
+    identity_status_t status;
+    if (!valid_component("", "bin/login", PROGRAM, &status, NULL)) return desktop_missing("bin/login");
+    for (size_t i = 0; i < RUNTIME_COUNT(boot_libraries) - 1; ++i)
+        if (!valid_component("", boot_libraries[i], LIBRARY, &status, NULL)) return desktop_missing(boot_libraries[i]);
+    const char *handoff = getenv("SZPONT_DISK_ROOT");
+    if (!handoff || strcmp(handoff, "legacy")) {
+        install_accounts_t db;
+        if (account_inspect("", &db, NULL) != ACCOUNT_READY || !inspect_shells("", db.records[0]))
+            return desktop_missing("etc/passwd");
+    }
+    if (check_run() || access("/run", W_OK | X_OK)) return desktop_missing("run");
+    return desktop_ready("");
+}
+
 static init_state_t state_multi_user(void) {
     while (1) {
         /* Check pending signals via sigpending() and signal handler */
@@ -1260,9 +1420,11 @@ static init_state_t state_multi_user(void) {
                         break;
                     }
                 }
-                if (con && !con->is_desktop && access(PATH_STARTX, X_OK) == 0) {
+                if (con && !con->is_desktop && retry_desktop_ready()) {
                     printf(COLOR_CYAN "[INIT] Switching session on console to graphical desktop (Runlevel 5)..." COLOR_RESET "\n");
                     con->is_desktop = true;
+                    con->desktop_failures = con->respawn_count = con->resume = 0;
+                    con->retry_at = 0;
                     if (con->pid > 0) {
                         kill(con->pid, SIGTERM);
                     } else {
@@ -1281,6 +1443,8 @@ static init_state_t state_multi_user(void) {
                 if (con && con->is_desktop) {
                     printf(COLOR_CYAN "[INIT] Switching session on console to TTY shell (Runlevel 3)..." COLOR_RESET "\n");
                     con->is_desktop = false;
+                    con->resume = con->respawn_count = 0;
+                    con->retry_at = 0;
                     if (con->pid > 0) {
                         kill(con->pid, SIGTERM);
                     } else {
@@ -1322,16 +1486,31 @@ static init_state_t state_multi_user(void) {
         }
         session_reaped(sp);
         if (!(sp->flags & SE_ON)) continue;
+        /* A requested runlevel change is not a failed start. The new command
+         * cannot run until the old scope and private Xauthority are gone. */
+        if (sp->running_desktop != sp->is_desktop) continue;
+        if (sp->running_desktop) {
+            int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+            if (code == SESSION_ROTATE || code == INSTALL_SESSION_START || !code) {
+                sp->desktop_failures = sp->respawn_count = 0;
+                sp->resume = code;
+                if (!code) {
+                    sp->is_desktop = false;
+                    printf("[INIT] Graphical session ended. Returning to %s on %s.\n", session_command(sp), sp->device);
+                }
+                continue;
+            }
+            if (policy == POLICY_INSTALLED) {
+                fprintf(stderr, "[INIT] startx failed (status %d, attempt %u/3)\n", status, ++sp->desktop_failures);
+                if (sp->desktop_failures >= 3) {
+                    sp->is_desktop = false;
+                    fputs("[INIT] Draining graphical session before /bin/login on console; retry with init 5\n", stderr);
+                } else sp->retry_at = now + 1;
+                continue;
+            }
+        }
         if (now - sp->started < GETTY_SPACING) ++sp->respawn_count;
         else sp->respawn_count = 0;
-        if (sp->running_desktop && sp->is_desktop && WIFEXITED(status) &&
-            (WEXITSTATUS(status) == SESSION_ROTATE || WEXITSTATUS(status) == INSTALL_SESSION_START)) {
-            /* Only pass the intent through the revocation/cleanup barrier. */
-            sp->resume = WEXITSTATUS(status);
-        } else if (sp->running_desktop && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
-            sp->is_desktop = false;
-            printf("[INIT] Graphical session ended. Returning to %s on %s.\n", session_command(sp), sp->device);
-        }
         if (sp->respawn_count >= GETTY_NSPACE) {
             sp->retry_at = now + GETTY_SLEEP;
             sp->respawn_count = 0;
@@ -1603,6 +1782,9 @@ int main(int argc, char *argv[]) {
             g_boot_desktop = policy != POLICY_RESCUE;
         }
     }
+
+    const char *decision = getenv("SZPONT_BOOT_LOGIN");
+    if (policy == POLICY_INSTALLED && decision && strcmp(decision, "desktop")) g_boot_desktop = false;
 
     /* Start State Machine Loop */
     while (1) {

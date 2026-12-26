@@ -200,7 +200,8 @@ def inspect(build, image, folder, *, committed=True):
     config = run("mtype", "-i", esp, f"::/{LIMINE_CONFIG}", stdout=subprocess.PIPE, text=True).stdout
     require(re.findall(r"^ +cmdline: (.*)$", config, re.M) == [
         f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit",
-        f"rescue root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit"], "Limine commit policy")
+        f"rescue root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit",
+        f"root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit szpontinstall.text"], "Limine commit policy")
     check_ext2(root)
     with root.open("rb") as disk:
         disk.seek(1024 + 104)

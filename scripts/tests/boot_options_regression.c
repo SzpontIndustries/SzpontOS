@@ -57,6 +57,9 @@ static const struct {
 int main(void) {
     char line[4097];
     struct boot_options options;
+    strcpy(line, ROOT " rw " COMMIT " szpontinstall.text");
+    assert(parse_boot_options(line, &options) == BOOT_ROOT && options.text && options.require_commit &&
+           !options.rescue && !strcmp(options.partuuid, GUID));
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         strcpy(line, cases[i].line);
         enum boot_mode mode = parse_boot_options(line, &options);

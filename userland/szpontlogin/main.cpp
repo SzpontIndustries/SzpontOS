@@ -545,7 +545,7 @@ private:
             // display whose cookie was handed to a desktop.
             if (!launch_failed_ && WIFEXITED(status) && WEXITSTATUS(status) == INSTALL_SESSION_START &&
                 installer_->is_visible()) _exit(INSTALL_SESSION_START);
-            _exit(SESSION_ROTATE);
+            _exit(!launch_failed_ && WIFEXITED(status) && !WEXITSTATUS(status) ? SESSION_ROTATE : 1);
         }
         session_ = -1;
         if (reply_ >= 0) close(reply_);

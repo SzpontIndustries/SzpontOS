@@ -214,8 +214,9 @@ static bool make_config(limine_config_t *config, const char *partuuid) {
     int n = snprintf(config->text, sizeof(config->text),
                      "timeout: 3\nserial: yes\n\n/SzpontOS\n%s"
                      "    cmdline: root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION "\n"
-                     "\n/SzpontOS rescue\n%s    cmdline: rescue root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION "\n",
-                     entry, partuuid, entry, partuuid);
+                     "\n/SzpontOS rescue\n%s    cmdline: rescue root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION "\n"
+                     "\n/SzpontOS text login\n%s    cmdline: root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION " " INSTALL_TEXT_OPTION "\n",
+                     entry, partuuid, entry, partuuid, entry, partuuid);
     if (n <= 0 || (size_t)n >= sizeof(config->text)) return false;
     config->len = n;
     return true;
