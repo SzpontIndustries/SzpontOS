@@ -2,6 +2,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Widgets/Window.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
+#include <hb.h>
 #include <clocale>
 #include <set>
 #include <tuple>
@@ -220,10 +221,20 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
     return data;
 }
 
+static void reset_composition(X11WindowData &data) {
+    data.compose = {};
+    data.local_keys.reset();
+    if (auto ic = static_cast<XIC>(data.input_context)) {
+        if (auto pending = Xutf8ResetIC(ic)) XFree(pending);
+    }
+}
+
 void X11Backend::destroy_window(void *handle) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
+    reset_composition(*data);
     if (data->input_context) XDestroyIC(static_cast<XIC>(data->input_context));
+    data->input_context = nullptr;
     cancel_window_pastes(data->x_win);
     if (primary_offer_.publisher == data->x_win) release_selection(XA_PRIMARY);
     if (clipboard_offer_.publisher == data->x_win) {
@@ -1598,38 +1609,173 @@ static KeyModifiers lookup_key(XKeyEvent &event, KeySym &symbol) {
     return modifiers(event.state & ~(consumed & (ControlMask | Mod1Mask | Mod4Mask)));
 }
 
-static std::string symbol_text(KeySym symbol, KeySym &dead) {
-    if (IsModifierKey(symbol)) return {};
-    if (symbol == XK_dead_acute || symbol == XK_dead_ogonek ||
-        symbol == XK_dead_abovedot || symbol == XK_dead_stroke) {
-        dead = symbol;
-        return {};
-    }
+static char32_t symbol_character(KeySym symbol) {
+    if (IsModifierKey(symbol)) return 0;
     unsigned cp = KeySymToUcs4(symbol);
     if (symbol >= XK_KP_0 && symbol <= XK_KP_9) cp = '0' + symbol - XK_KP_0;
     if (symbol >= XK_KP_Multiply && symbol <= XK_KP_Divide) cp = symbol & 0x7f;
     if (symbol == XK_KP_Space) cp = ' ';
     if (symbol == XK_KP_Equal) cp = '=';
-    if (dead) {
-        static constexpr struct { KeySym key; const char *base; const char32_t *result; } accents[] = {
-            {XK_dead_acute, "ACENOSZacenosz ", U"ÁĆÉŃÓŚŹáćéńóśź´"},
-            {XK_dead_ogonek, "AEae ", U"ĄĘąę˛"}, {XK_dead_abovedot, "Zz ", U"Żż˙"},
-            {XK_dead_stroke, "Ll ", U"Łł/"}
-        };
-        for (auto &accent : accents) {
-            if (dead != accent.key || !cp || cp >= 128) continue;
-            if (auto p = std::strchr(accent.base, cp)) cp = accent.result[p - accent.base];
-        }
-        dead = NoSymbol;
-    }
-    return cp >= 32 && cp != 127 ? Utf8::encode(cp) : std::string{};
+    return cp >= 32 && cp != 127 ? cp : 0;
 }
 
-static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbol) {
+struct Accent {
+    KeySym key;
+    char32_t spacing, combining;
+    std::u32string_view aliases;
+};
+
+static constexpr Accent accents[] = {
+    {XK_dead_acute,       U'´', 0x0301, U"'"},
+    {XK_dead_grave,       U'`', 0x0300, U""},
+    {XK_dead_circumflex,  U'^', 0x0302, U""},
+    {XK_dead_tilde,       U'~', 0x0303, U""},
+    {XK_dead_diaeresis,   U'¨', 0x0308, U"\""},
+    {XK_dead_abovedot,    U'˙', 0x0307, U"."},
+    {XK_dead_ogonek,      U'˛', 0x0328, U";,"},
+    {XK_dead_cedilla,     U'¸', 0x0327, U","},
+    {XK_dead_stroke,      U'/', 0,      U""},
+    {XK_dead_caron,       U'ˇ', 0x030c, U"v"},
+    {XK_dead_macron,      U'¯', 0x0304, U"-_"},
+    {XK_dead_breve,       U'˘', 0x0306, U"U"},
+    {XK_dead_abovering,   U'˚', 0x030a, U"o°"},
+    {XK_dead_doubleacute, U'˝', 0x030b, U"="},
+    {XK_dead_belowdot,    U'.', 0x0323, U"!"},
+};
+
+static const Accent *dead_accent(KeySym symbol) {
+    for (const auto &accent : accents)
+        if (symbol == accent.key) return &accent;
+    return nullptr;
+}
+
+static char32_t accented(const Accent &accent, char32_t base) {
+    if (base == U' ') return accent.spacing;
+    // Stroke letters have no canonical decomposition in Unicode.
+    if (accent.key == XK_dead_stroke) {
+        constexpr std::u32string_view bases = U"LlOoDdHhTt";
+        auto at = bases.find(base);
+        return at == bases.npos ? 0 : U"ŁłØøĐđĦħŦŧ"[at];
+    }
+    hb_codepoint_t result;
+    return hb_unicode_compose(hb_unicode_funcs_get_default(), base, accent.combining, &result)
+        ? result : 0;
+}
+
+static char32_t compose_pair(char32_t mark, char32_t base) {
+    for (const auto &accent : accents) {
+        if (mark != accent.spacing && accent.aliases.find(mark) == accent.aliases.npos) continue;
+        if (auto cp = accented(accent, base)) return cp;
+    }
+    return 0;
+}
+
+static std::string literal_prefix(const X11WindowData::Composition &state) {
+    std::string text;
+    if (auto accent = dead_accent(state.starter)) text = Utf8::encode(accent->spacing);
+    for (auto cp : state.prefix) text += Utf8::encode(cp);
+    return text;
+}
+
+static std::string compose_text(X11WindowData::Composition &state, KeySym symbol) {
+    const auto *dead = dead_accent(symbol);
+    if (symbol == XK_Multi_key || !state.starter) {
+        auto text = literal_prefix(state);
+        state = {symbol, {}};
+        return text;
+    }
+    if (auto accent = dead_accent(state.starter)) {
+        state = {};
+        if (dead == accent) return Utf8::encode(accent->spacing);
+        if (dead) {
+            state.starter = symbol;
+            return Utf8::encode(accent->spacing);
+        }
+        auto base = symbol_character(symbol);
+        if (auto cp = accented(*accent, base)) return Utf8::encode(cp);
+        return Utf8::encode(accent->spacing) + Utf8::encode(base);
+    }
+
+    state.prefix += dead ? dead->spacing : symbol_character(symbol);
+    if (state.prefix.size() == 1) return {};
+    static constexpr struct { std::u32string_view keys; char32_t result; } sequences[] = {
+        {U"..", U'…'}, {U"--.", U'–'}, {U"---", U'—'}, {U"<<", U'«'}, {U">>", U'»'},
+        {U",\"", U'„'}, {U"\",", U'„'}, {U"<\"", U'“'}, {U"\"<", U'“'},
+        {U">\"", U'”'}, {U"\">", U'”'}, {U"<'", U'‘'}, {U"'>", U'’'},
+        {U"'<", U'‘'}, {U">'", U'’'}, {U",'", U'‚'}, {U"  ", U'\u00a0'},
+        {U"oc", U'©'}, {U"co", U'©'}, {U"or", U'®'}, {U"ro", U'®'}, {U"tm", U'™'},
+        {U"=e", U'€'}, {U"e=", U'€'}, {U"C=", U'€'}, {U"+-", U'±'}, {U"xx", U'×'},
+        {U"->", U'→'}, {U"<-", U'←'}, {U"!=", U'≠'}, {U"<=", U'≤'}, {U">=", U'≥'},
+        {U"12", U'½'}, {U"14", U'¼'}, {U"34", U'¾'}, {U"oo", U'°'}, {U"ss", U'ß'},
+        {U"ae", U'æ'}, {U"AE", U'Æ'}, {U"oe", U'œ'}, {U"OE", U'Œ'},
+    };
+    for (const auto &seq : sequences) {
+        if (seq.keys.substr(0, state.prefix.size()) != state.prefix) continue;
+        if (seq.keys.size() > state.prefix.size()) return {};
+        state = {};
+        return Utf8::encode(seq.result);
+    }
+    char32_t cp = 0;
+    if (state.prefix.size() == 2) {
+        auto a = state.prefix[0], b = state.prefix[1];
+        cp = compose_pair(a, b);
+        if (!cp) cp = compose_pair(b, a);
+    }
+    auto text = cp ? Utf8::encode(cp) : literal_prefix(state);
+    state = {};
+    return text;
+}
+
+enum class KeyRoute { Normal, Local, Consumed };
+
+// Reserve supported sequences before XIM can consume the starter or discard
+// a failed prefix. Synthetic XIM commits (keycode 0) always go through Xlib.
+static KeyRoute route_key(XKeyEvent &event, X11WindowData &data) {
+    auto code = event.keycode;
+    if (!code || code >= data.local_keys.size()) return KeyRoute::Normal;
+    bool local = data.local_keys[code];
+    data.local_keys.reset(code);
+    if (event.type == KeyRelease) return local ? KeyRoute::Consumed : KeyRoute::Normal;
+
+    KeySym symbol = NoSymbol;
+    auto mods = lookup_key(event, symbol);
+    auto &state = data.compose;
+    if (IsModifierKey(symbol)) return KeyRoute::Normal;
+    if (state.starter && (symbol == XK_Escape || symbol == XK_BackSpace)) {
+        state = {};
+        data.local_keys.set(code);
+        return KeyRoute::Consumed;
+    }
+    if (mods.ctrl || mods.meta || mods.alt) {
+        state = {};
+        return KeyRoute::Normal;
+    }
+    if (symbol == XK_Multi_key || dead_accent(symbol) || (state.starter && symbol_character(symbol))) {
+        data.local_keys.set(code);
+        return KeyRoute::Local;
+    }
+    if (state.starter) {
+        // Commit the prefix before a navigation or function key.
+        auto text = literal_prefix(state);
+        state = {};
+        if (!text.empty() && data.ui_window) {
+            KeyEvent commit(EventType::KeyDown, 0, NoSymbol, std::move(text), {});
+            data.ui_window->handle_backend_event(commit);
+        }
+    }
+    return KeyRoute::Normal;
+}
+
+static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbol, KeyRoute route) {
+    if (route == KeyRoute::Local) {
+        auto text = compose_text(data.compose, symbol);
+        symbol = NoSymbol; // A text commit, never an application accelerator.
+        return text;
+    }
     // A legacy XIM can discard Latin-2 keysyms under the C locale even
     // though XKB resolved the AltGr level. These are direct Unicode input.
     if ((event.state & Mod5Mask) && KeySymToUcs4(symbol) >= 0x80)
-        return symbol_text(symbol, data.dead_key);
+        return Utf8::encode(symbol_character(symbol));
     if (auto ic = static_cast<XIC>(data.input_context)) {
         std::string buffer(64, '\0');
         for (;;) {
@@ -1650,14 +1796,15 @@ static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbo
                 static_cast<size_t>(n) <= buffer.size()) {
                 buffer.resize(n);
                 if (Utf8::valid(buffer)) {
-                    data.dead_key = NoSymbol;
+                    if (Utf8::next(buffer, 0) < buffer.size()) symbol = NoSymbol;
                     return buffer;
                 }
             }
             break;
         }
     }
-    return symbol_text(symbol, data.dead_key);
+    auto cp = symbol_character(symbol);
+    return cp ? Utf8::encode(cp) : std::string{};
 }
 
 void X11Backend::pump_events() {
@@ -1684,20 +1831,23 @@ void X11Backend::pump_events() {
             if (xev.type == MappingNotify) XRefreshKeyboardMapping(&xev.xmapping);
             else XkbRefreshKeyboardMapping(&reinterpret_cast<XkbEvent *>(&xev)->map);
             if (xev.type == MappingNotify && xev.xmapping.request == MappingPointer) continue;
-            for (auto &entry : windows_) {
-                entry.second->dead_key = NoSymbol;
-                if (auto ic = static_cast<XIC>(entry.second->input_context)) {
-                    if (auto pending = Xutf8ResetIC(ic)) XFree(pending);
-                }
-            }
+            for (auto &entry : windows_) reset_composition(*entry.second);
             continue;
         }
 
         if (clipboard_event(xev)) continue;
-        if (XFilterEvent(&xev, None)) continue;
-
-        if (raw_event_filter_ && raw_event_filter_(&xev)) {
-            continue;
+        KeyRoute route = KeyRoute::Normal;
+        if (xev.type == KeyPress || xev.type == KeyRelease || xev.type == FocusOut || xev.type == DestroyNotify) {
+            auto id = xev.type == DestroyNotify ? xev.xdestroywindow.window : xev.xany.window;
+            if (auto target = windows_.find(id); target != windows_.end()) {
+                if (xev.type == FocusOut || xev.type == DestroyNotify) reset_composition(*target->second);
+                else route = route_key(xev.xkey, *target->second);
+            }
+        }
+        if (route == KeyRoute::Consumed) continue;
+        if (route == KeyRoute::Normal) {
+            if (XFilterEvent(&xev, None)) continue;
+            if (raw_event_filter_ && raw_event_filter_(&xev)) continue;
         }
 
         auto it = windows_.find(xev.xany.window);
@@ -1757,7 +1907,7 @@ void X11Backend::pump_events() {
             case KeyPress: {
                 KeySym symbol = NoSymbol;
                 auto mods = lookup_key(xev.xkey, symbol);
-                auto contents = key_text(xev.xkey, *data, symbol);
+                auto contents = key_text(xev.xkey, *data, symbol, route);
                 if (symbol == NoSymbol && contents.empty()) break;
                 if (symbol == NoSymbol) mods = {};
                 KeyEvent ke(EventType::KeyDown, xev.xkey.keycode, static_cast<uint32_t>(symbol),
@@ -1780,7 +1930,6 @@ void X11Backend::pump_events() {
             }
             case FocusOut: {
                 if (xev.xfocus.mode == NotifyNormal) cancel_window_pastes(data->x_win, true);
-                data->dead_key = NoSymbol;
                 if (data->input_context) XUnsetICFocus(static_cast<XIC>(data->input_context));
                 Event fe(EventType::LostFocus);
                 ui_win->handle_backend_event(fe);

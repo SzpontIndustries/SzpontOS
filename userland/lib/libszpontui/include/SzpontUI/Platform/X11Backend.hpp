@@ -2,6 +2,8 @@
 
 #include <SzpontUI/Platform/PlatformBackend.hpp>
 #include <map>
+#include <bitset>
+#include <string>
 #include <vector>
 #include <chrono>
 #include <memory>
@@ -49,7 +51,11 @@ struct X11WindowData {
     void *shm_info{nullptr};
     char *shmaddr{nullptr};
     void *input_context{nullptr};
-    unsigned long dead_key{0};
+    struct Composition {
+        unsigned long starter{};
+        std::u32string prefix;
+    } compose;
+    std::bitset<256> local_keys;
 };
 
 class X11Backend : public IPlatformBackend {
