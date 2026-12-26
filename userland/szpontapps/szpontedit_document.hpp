@@ -36,10 +36,32 @@ struct Document {
     struct stat identity {};
     file_version_t version {};
     bool sync_pending{false};
+    bool recovered{false};
 
     bool dirty(const std::string &text) const;
     Inspection inspect() const;
     StoreResult save(const Destination &target, const std::string &text, std::string &error);
+};
+
+struct Recovery {
+    Document document;
+    std::string text;
+};
+
+class RecoveryStore {
+public:
+    RecoveryStore() = default;
+    RecoveryStore(const RecoveryStore &) = delete;
+    RecoveryStore &operator=(const RecoveryStore &) = delete;
+    ~RecoveryStore();
+    bool publish(const Document &document, const std::string &text, std::string &error);
+    bool remove(std::string &error);
+    bool claim(Recovery &recovery, std::string &error);
+private:
+    bool prepare(std::string &error);
+    std::string directory_, file_;
+    int fd_{-1};
+    unsigned long sequence_{0};
 };
 
 } // namespace SzpontEdit

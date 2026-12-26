@@ -60,21 +60,54 @@ public:
         next_->on_click.connect([this]() { find_next(); });
         query_->on_return_pressed.connect([this](const std::string &) { find_next(); });
         dialog_->on_dismissed.connect([this]() { text_->set_focus(); });
-        text_->on_changed.connect([this]() { title(); update(); });
+        text_->on_changed.connect([this]() { title(); update(); schedule_recovery(); });
         text_->on_cursor.connect([this]() { update(status_rect_); });
         window_.set_close_guard([this]() {
             if (dialog_->is_visible() || (picker_ && picker_->is_visible())) return false;
-            if (!dirty() || allow_close_) return true;
+            if (!dirty()) return discard_recovery();
+            if (allow_close_) return true;
             dialog_->present("Save changes before closing?",
                 document_.sync_pending ? "Folder sync failed. Save again to confirm your changes."
                                        : "Discarding will lose your unsaved changes.",
                 "Save", [this]() { save_document(false, true); },
-                "Discard", [this]() { allow_close_ = true; window_.close(); });
+                "Discard", [this]() {
+                    if (!discard_recovery()) return;
+                    allow_close_ = true;
+                    window_.close();
+                });
             return false;
         });
     }
 
-    ~Editor() override { stop_monitor(); }
+    ~Editor() override {
+        stop_monitor();
+        if (recovery_timer_) Application::instance()->cancel_timer(recovery_timer_);
+    }
+
+    void offer_recovery() {
+        std::string error;
+        auto store = std::make_shared<RecoveryStore>();
+        auto item = std::make_shared<Recovery>();
+        bool found = store->claim(*item, error);
+        if (!error.empty()) status(error, true);
+        if (!found) return;
+        auto label = item->document.path.empty() ? "Untitled" : item->document.path;
+        dialog_->present("Recover unsaved document?", label + "\n" + std::to_string(item->text.size()) + " bytes — UTF-8",
+            "Restore", [this, item, store]() {
+                recovery_ = store;
+                document_ = std::move(item->document);
+                monitor_document();
+                text_->set_text(std::move(item->text));
+                status("Recovered unsaved document — UTF-8");
+                focus_editor();
+            },
+            "Discard", [this, store]() {
+                std::string error;
+                if (!store->remove(error)) return status(error, true);
+                status("Recovery discarded");
+                offer_recovery();
+            });
+    }
 
     void check_disk() {
         if (document_.path.empty()) return;
@@ -166,6 +199,34 @@ protected:
     }
 
 private:
+    void schedule_recovery() {
+        // Bound the delay even if the user types continuously.
+        if (recovery_timer_) return;
+        recovery_timer_ = Application::instance()->set_timeout(900, [this]() {
+            recovery_timer_ = 0;
+            if (!dirty()) return;
+            std::string error;
+            if (!recovery_->publish(document_, text_->text(), error)) {
+                status(error, true);
+                recovery_timer_ = Application::instance()->set_timeout(5000, [this]() {
+                    recovery_timer_ = 0;
+                    schedule_recovery();
+                });
+            } else if (status_.find("Recovery ") == 0) status("Recovery copy saved");
+        });
+    }
+
+    bool discard_recovery() {
+        std::string error;
+        if (!recovery_->remove(error)) {
+            status(error, true);
+            return false;
+        }
+        if (recovery_timer_) Application::instance()->cancel_timer(recovery_timer_);
+        recovery_timer_ = 0;
+        return true;
+    }
+
     bool dirty() const { return document_.dirty(text_->text()); }
 
     void notice(std::string message) {
@@ -243,6 +304,12 @@ private:
         observed_ = {};
         if (!notice_.empty()) notice({});
         const auto &path = document_.path;
+        if (path.empty()) {
+            stop_monitor();
+            parent_.clear();
+            filename_.clear();
+            return;
+        }
         auto slash = path.find_last_of('/');
         auto parent = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
         auto filename = path.substr(slash + 1);
@@ -334,6 +401,7 @@ private:
             } else status(reason, true);
             return;
         }
+        if (!discard_recovery()) return;
         document_ = std::move(candidate);
         monitor_document();
         text_->set_text(document_.saved);
@@ -361,11 +429,15 @@ private:
             if (result == StoreResult::Saved || result == StoreResult::SyncPending) monitor_document();
             title();
             if (result == StoreResult::Saved) {
+                if (!discard_recovery()) return;
                 if (close_after) return window_.close();
                 status("Saved");
             }
             else if (result == StoreResult::Conflict) status("Save conflict: " + error, true);
-            else status(error, true);
+            else {
+                if (result == StoreResult::SyncPending) schedule_recovery();
+                status(error, true);
+            }
             focus_editor();
         };
         if (confirm) {
@@ -408,12 +480,14 @@ private:
     std::shared_ptr<FilePicker> picker_;
     Rect status_rect_, notice_rect_;
     Document document_;
+    std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
     std::string notice_, parent_, filename_;
     int watch_fd_{-1};
     TimerId poll_timer_{0}, batch_timer_{0};
     std::string status_;
     bool error_{false}, allow_close_{false};
+    TimerId recovery_timer_{0};
 };
 
 void EditorWindow::on_focus_in(Event &) {
@@ -441,5 +515,6 @@ int main(int argc, char **argv) {
     if (argc > 1) editor->open_initial(argv[1]);
     window->show();
     editor->focus_editor();
+    editor->offer_recovery();
     return app.exec();
 }

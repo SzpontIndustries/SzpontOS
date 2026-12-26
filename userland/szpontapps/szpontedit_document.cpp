@@ -6,10 +6,15 @@
 
 #include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
+#include <SzpontUI/Core/Utf8.hpp>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 namespace SzpontEdit {
@@ -316,7 +321,7 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
 
 Destination::Destination(const std::string &name) : path(name), state(load_file(path, before, expected, version)) {}
 
-bool Document::dirty(const std::string &text) const { return sync_pending || text != saved; }
+bool Document::dirty(const std::string &text) const { return recovered || sync_pending || text != saved; }
 
 StoreResult Document::save(const Destination &target, const std::string &text, std::string &error) {
     error.clear();
@@ -331,6 +336,7 @@ StoreResult Document::save(const Destination &target, const std::string &text, s
         if (sync_only) {
             auto result = sync_document(path, error);
             sync_pending = result == StoreResult::SyncPending;
+            recovered = false;
             return result;
         }
     } else if (report_conflict(replacement_conflict(target), Phase::Destination, error)) {
@@ -340,9 +346,207 @@ StoreResult Document::save(const Destination &target, const std::string &text, s
     if (result == StoreResult::Saved || result == StoreResult::SyncPending) {
         path = target.path;
         saved = text;
+        recovered = false;
         sync_pending = result == StoreResult::SyncPending;
     }
     return result;
+}
+
+namespace {
+
+// Fixed LP64 record. Keep the original bytes as well as the version token:
+// filesystem generation counters need not survive a reboot.
+struct RecoveryHeader {
+    char magic[8];
+    unsigned long sequence, path_size, saved_size, text_size;
+    file_version_t version;
+    unsigned long device, inode, mode, uid, gid, links, sync_pending;
+};
+constexpr char recovery_magic[8] = {'S','Z','E','D','I','T','R','1'};
+
+bool recovery_error(std::string &error, const char *operation, int cause = errno) {
+    error = std::string("Recovery ") + operation + " failed: " + std::strerror(cause);
+    return false;
+}
+
+bool read_exact(int fd, char *data, size_t size) {
+    while (size) {
+        auto n = read(fd, data, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        data += n;
+        size -= n;
+    }
+    return true;
+}
+
+bool private_file(int fd) {
+    struct stat st{};
+    return fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+           !(st.st_mode & 077) && st.st_nlink == 1;
+}
+
+bool read_record(int fd, Recovery &item, unsigned long &sequence) {
+    RecoveryHeader h{};
+    if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
+        std::memcmp(h.magic, recovery_magic, sizeof(h.magic)) || !h.sequence ||
+        h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
+        h.text_size > SzpontUI::max_text_bytes || h.sync_pending > 1) return false;
+    auto &doc = item.document;
+    doc.path.resize(h.path_size);
+    doc.saved.resize(h.saved_size);
+    item.text.resize(h.text_size);
+    char extra;
+    if (!read_exact(fd, doc.path.data(), doc.path.size()) ||
+        !read_exact(fd, doc.saved.data(), doc.saved.size()) ||
+        !read_exact(fd, item.text.data(), item.text.size()) || read(fd, &extra, 1) != 0 ||
+        doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
+        !SzpontUI::Utf8::valid(doc.saved) || !SzpontUI::Utf8::valid(item.text)) return false;
+    doc.version = h.version;
+    doc.identity.st_dev = h.device;
+    doc.identity.st_ino = h.inode;
+    doc.identity.st_mode = h.mode;
+    doc.identity.st_uid = h.uid;
+    doc.identity.st_gid = h.gid;
+    doc.identity.st_nlink = h.links;
+    doc.identity.st_size = h.saved_size;
+    doc.sync_pending = h.sync_pending;
+    doc.recovered = true;
+    sequence = h.sequence;
+    return true;
+}
+
+} // namespace
+
+bool RecoveryStore::prepare(std::string &error) {
+    const char *home = std::getenv("HOME");
+    if (!home || home[0] != '/') return recovery_error(error, "home lookup", EACCES);
+    directory_ = std::string(home) + "/.szpontedit-recovery";
+    if (mkdir(directory_.c_str(), 0700) != 0 && errno != EEXIST)
+        return recovery_error(error, "folder creation");
+    struct stat st{};
+    if (lstat(directory_.c_str(), &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077))
+        return recovery_error(error, "folder permissions", EACCES);
+    return true;
+}
+
+RecoveryStore::~RecoveryStore() {
+    // Closing a session only drops its lease. Never infer discard from exit.
+    if (fd_ >= 0) close(fd_);
+}
+
+bool RecoveryStore::claim(Recovery &item, std::string &error) {
+    if (fd_ >= 0 || !prepare(error)) return false;
+    DIR *dir = opendir(directory_.c_str());
+    if (!dir) return recovery_error(error, "scan");
+    while (auto *entry = readdir(dir)) {
+        std::string name(entry->d_name);
+        if (name.size() != 14 || name.compare(0, 8, "session-")) continue;
+        auto base = directory_ + "/" + name;
+        int lease = open(base.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (lease < 0) {
+            if (errno != ENOENT) recovery_error(error, "session open");
+            continue;
+        }
+        if (!private_file(lease) || flock(lease, LOCK_EX | LOCK_NB) != 0) {
+            close(lease);
+            continue;
+        }
+        // Hold the same lock through the prompt and all subsequent edits.
+        bool accessible = true;
+        for (auto suffix : {".0", ".1"}) {
+            int in = open((base + suffix).c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+            if (in < 0) {
+                if (errno != ENOENT) accessible = recovery_error(error, "snapshot open");
+                continue;
+            }
+            Recovery candidate;
+            unsigned long sequence = 0;
+            if (!read_record(in, candidate, sequence)) error = "Invalid recovery snapshot; file kept.";
+            else if (sequence > sequence_) {
+                sequence_ = sequence;
+                item = std::move(candidate);
+            }
+            close(in);
+        }
+        if (accessible && sequence_) {
+            fd_ = lease;
+            file_ = base;
+            break;
+        }
+        sequence_ = 0;
+        close(lease);
+    }
+    closedir(dir);
+    return fd_ >= 0;
+}
+
+bool RecoveryStore::publish(const Document &doc, const std::string &text, std::string &error) {
+    if (fd_ < 0) {
+        if (!prepare(error)) return false;
+        if (!SzpontUI::sync_parent_directory(directory_)) return recovery_error(error, "home sync");
+        file_ = directory_ + "/session-XXXXXX";
+        fd_ = mkstemp(file_.data());
+        if (fd_ < 0) return recovery_error(error, "session creation");
+        if (!private_file(fd_) || flock(fd_, LOCK_EX | LOCK_NB) || fsync(fd_) ||
+            !SzpontUI::sync_parent_directory(file_)) {
+            recovery_error(error, "session lock or sync");
+            unlink(file_.c_str());
+            close(fd_);
+            fd_ = -1;
+            return false;
+        }
+    }
+    // Alternate slots only after a successful directory barrier. A failed
+    // barrier can be retried without replacing the last durable generation.
+    auto target = file_ + (sequence_ % 2 ? ".0" : ".1");
+    auto stage = file_ + ".tmp";
+    if (unlink(stage.c_str()) && errno != ENOENT) return recovery_error(error, "stage cleanup");
+    int out = open(stage.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) return recovery_error(error, "creation");
+    const auto &id = doc.identity;
+    RecoveryHeader h{{}, sequence_ + 1, doc.path.size(), doc.saved.size(), text.size(), doc.version,
+                     id.st_dev, id.st_ino, id.st_mode, id.st_uid, id.st_gid, id.st_nlink, doc.sync_pending};
+    std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
+    auto append = [&](const char *data, size_t size) {
+        while (size) {
+            auto n = write(out, data, size);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return recovery_error(error, "write", n ? errno : EIO);
+            data += n;
+            size -= n;
+        }
+        return true;
+    };
+    bool ok = private_file(out) || recovery_error(error, "permissions", EACCES);
+    if (ok) ok = append(reinterpret_cast<const char *>(&h), sizeof(h)) &&
+                 append(doc.path.data(), doc.path.size()) && append(doc.saved.data(), doc.saved.size()) &&
+                 append(text.data(), text.size());
+    if (ok && fsync(out)) ok = recovery_error(error, "file sync");
+    if (close(out) && ok) ok = recovery_error(error, "close");
+    if (ok && rename(stage.c_str(), target.c_str())) ok = recovery_error(error, "publication");
+    if (!ok) {
+        unlink(stage.c_str());
+        return false;
+    }
+    if (!SzpontUI::sync_parent_directory(target)) return recovery_error(error, "folder sync");
+    ++sequence_;
+    return true;
+}
+
+bool RecoveryStore::remove(std::string &error) {
+    if (fd_ < 0) return true;
+    // Retire the older slot first, so interruption cannot resurrect stale edits.
+    const bool odd = sequence_ % 2;
+    for (auto suffix : {".tmp", odd ? ".0" : ".1", odd ? ".1" : ".0"}) {
+        if (unlink((file_ + suffix).c_str()) && errno != ENOENT) return recovery_error(error, "removal");
+    }
+    if (!SzpontUI::sync_parent_directory(file_)) return recovery_error(error, "removal sync");
+    if (unlink(file_.c_str()) && errno != ENOENT) return recovery_error(error, "session removal");
+    close(fd_);
+    fd_ = -1;
+    sequence_ = 0;
+    return true;
 }
 
 } // namespace SzpontEdit
