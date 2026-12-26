@@ -167,11 +167,13 @@ private:
     int randr_event_{-1};
     XID display_atom_{};
     unsigned long clipboard_{0}, utf8_{0}, targets_{0}, clipboard_data_{0}, incr_{0};
+    unsigned long multiple_{0}, timestamp_{0}, timestamp_property_{0}, atom_pair_{0};
     unsigned long mime_utf8_{0}, plain_{0}, text_atom_{0};
     using Clock = std::chrono::steady_clock;
     using Snapshot = std::shared_ptr<const std::string>;
     struct Offer {
         Window_X11 owner{}, publisher{};
+        XID timestamp{};
         ClipboardSnapshot formats;
     } clipboard_offer_, primary_offer_;
     Offer &offer(XID selection);

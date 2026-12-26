@@ -62,7 +62,7 @@ bool X11Backend::initialize() {
         "UTF8_STRING",
         "TARGETS",
         "_SZPONT_CLIPBOARD",
-        "INCR",
+        "INCR", "MULTIPLE", "TIMESTAMP", "_SZPONT_SERVER_TIME",
         "_NET_WM_NAME",
         "_NET_WORKAREA",
         "_NET_WM_WINDOW_TYPE",
@@ -85,19 +85,23 @@ bool X11Backend::initialize() {
     targets_ = atoms[3];
     clipboard_data_ = atoms[4];
     incr_ = atoms[5];
-    net_wm_name_ = atoms[6];
-    net_workarea_ = atoms[7];
-    net_wm_window_type_ = atoms[8];
-    net_wm_window_type_dialog_ = atoms[9];
-    mime_utf8_ = atoms[10];
-    plain_ = atoms[11];
-    text_atom_ = atoms[12];
-    wm_protocols_ = atoms[13];
-    net_wm_ping_ = atoms[14];
-    gnome_files_ = atoms[15];
-    uri_list_ = atoms[16];
-    szponter_files_ = atoms[17];
-    kde_cut_ = atoms[18];
+    multiple_ = atoms[6];
+    timestamp_ = atoms[7];
+    timestamp_property_ = atoms[8];
+    atom_pair_ = XInternAtom(dpy_, "ATOM_PAIR", False);
+    net_wm_name_ = atoms[9];
+    net_workarea_ = atoms[10];
+    net_wm_window_type_ = atoms[11];
+    net_wm_window_type_dialog_ = atoms[12];
+    mime_utf8_ = atoms[13];
+    plain_ = atoms[14];
+    text_atom_ = atoms[15];
+    wm_protocols_ = atoms[16];
+    net_wm_ping_ = atoms[17];
+    gnome_files_ = atoms[18];
+    uri_list_ = atoms[19];
+    szponter_files_ = atoms[20];
+    kde_cut_ = atoms[21];
 
     static const unsigned char cursor_bits[] = {
         0x01, 0x00, 0x03, 0x00, 0x07, 0x00, 0x0f, 0x00,
@@ -932,22 +936,29 @@ bool X11Backend::publish(XID selection, XID publisher, ClipboardSnapshot formats
     // A distinct identity even for successive snapshots from the same manager.
     XID id = XCreateSimpleWindow(dpy_, root_, 0, 0, 1, 1, 0, 0, 0);
     if (!id) return false;
+    XSelectInput(dpy_, id, PropertyChangeMask);
+    XChangeProperty(dpy_, id, timestamp_property_, XA_INTEGER, 32, PropModeReplace,
+                    nullptr, 0);
+    XFlush(dpy_);
+    XEvent stamp_event{};
+    XWindowEvent(dpy_, id, PropertyChangeMask, &stamp_event);
+    XID offer_time = static_cast<XID>(stamp_event.xproperty.time);
     if (source) {
         PeerRequests peer(dpy_);
         ServerLock lock(dpy_);
         XWindowAttributes attrs{};
         if (selection_current(source) && XGetSelectionOwner(dpy_, manager_atom_) == publisher &&
             XGetWindowAttributes(dpy_, requestor, &attrs))
-            XSetSelectionOwner(dpy_, clipboard_, id, time);
+            XSetSelectionOwner(dpy_, clipboard_, id, time ? time : offer_time);
     } else {
-        XSetSelectionOwner(dpy_, selection, id, CurrentTime);
+        XSetSelectionOwner(dpy_, selection, id, offer_time);
     }
     if (XGetSelectionOwner(dpy_, selection) != id) {
         XDestroyWindow(dpy_, id);
         return false;
     }
     release_selection(selection);
-    offer(selection) = {id, publisher, std::move(formats)};
+    offer(selection) = {id, publisher, time ? time : offer_time, std::move(formats)};
     return true;
 }
 
@@ -1488,51 +1499,89 @@ bool X11Backend::clipboard_event(const XEvent &event) {
     if (r.selection != clipboard_ && r.selection != XA_PRIMARY) return false;
     const auto &published = offer(r.selection);
     Atom property = r.property ? r.property : r.target;
-    TransferKey key{r.requestor, property};
     XEvent reply{};
     reply.xselection = {SelectionNotify, 0, True, dpy_, r.requestor, r.selection, r.target, None, r.time};
-    bool started = false, ok;
+    bool ok;
+    std::vector<TransferKey> started;
+    auto request_time_valid = [&] {
+        if (r.time == CurrentTime || !published.timestamp) return true;
+        return static_cast<int32_t>(static_cast<uint32_t>(r.time) -
+                                    static_cast<uint32_t>(published.timestamp)) >= 0;
+    };
+    auto convert = [&](Atom target, Atom destination) {
+        if (!destination || outgoing_.count({r.requestor, destination})) return false;
+        if (target == targets_) {
+            std::vector<Atom> types{targets_ , multiple_, timestamp_};
+            for (const auto &entry : published.formats) types.push_back(entry.first);
+            XChangeProperty(dpy_, r.requestor, destination, XA_ATOM, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(types.data()), types.size());
+            return true;
+        }
+        if (target == timestamp_) {
+            uint32_t value = static_cast<uint32_t>(published.timestamp);
+            XChangeProperty(dpy_, r.requestor, destination, XA_INTEGER, 32, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(&value), 1);
+            return true;
+        }
+        if (!published.formats.count(target)) return false;
+        auto bytes = published.formats.at(target);
+        Atom type = target == text_atom_ ? utf8_ : target;
+        unsigned long length = bytes->size();
+        if (length <= chunk_size(dpy_)) {
+            XChangeProperty(dpy_, r.requestor, destination, type, 8, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(bytes->data()), length);
+            return true;
+        }
+        if (outgoing_.size() >= transfer_limit) return false;
+        if (!added_masks_.count(r.requestor)) {
+            XWindowAttributes attrs{};
+            if (XGetWindowAttributes(dpy_, r.requestor, &attrs)) {
+                long extra = (PropertyChangeMask | StructureNotifyMask) & ~attrs.your_event_mask;
+                added_masks_[r.requestor] = extra;
+                if (extra) XSelectInput(dpy_, r.requestor, attrs.your_event_mask | extra);
+            }
+        }
+        if (!added_masks_.count(r.requestor)) return false;
+        TransferKey key{r.requestor, destination};
+        outgoing_.emplace(key, Outgoing{r.selection, bytes, type, 0, Clock::now() + idle_limit});
+        started.push_back(key);
+        XChangeProperty(dpy_, r.requestor, destination, incr_, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&length), 1);
+        return true;
+    };
     {
         PeerRequests peer(dpy_);
-        if (r.owner == published.owner && !published.formats.empty() && !outgoing_.count(key)) {
-            if (r.target == targets_) {
-                std::vector<Atom> types{targets_};
-                for (const auto &entry : published.formats) types.push_back(entry.first);
-                XChangeProperty(dpy_, r.requestor, property, XA_ATOM, 32, PropModeReplace,
-                                reinterpret_cast<const unsigned char *>(types.data()), types.size());
-                reply.xselection.property = property;
-            } else if (published.formats.count(r.target)) {
-                auto bytes = published.formats.at(r.target);
-                Atom type = r.target == text_atom_ ? utf8_ : r.target;
-                unsigned long length = bytes->size();
-                if (length <= chunk_size(dpy_)) {
-                    XChangeProperty(dpy_, r.requestor, property, type, 8, PropModeReplace,
-                                    reinterpret_cast<const unsigned char *>(bytes->data()), length);
-                    reply.xselection.property = property;
-                } else if (outgoing_.size() < transfer_limit) {
-                    if (!added_masks_.count(r.requestor)) {
-                        XWindowAttributes attrs{};
-                        if (XGetWindowAttributes(dpy_, r.requestor, &attrs)) {
-                            long extra = (PropertyChangeMask | StructureNotifyMask) & ~attrs.your_event_mask;
-                            added_masks_[r.requestor] = extra;
-                            if (extra) XSelectInput(dpy_, r.requestor, attrs.your_event_mask | extra);
-                        }
-                    }
-                    if (added_masks_.count(r.requestor)) {
-                        outgoing_.emplace(key, Outgoing{r.selection, bytes, type, 0, Clock::now() + idle_limit});
-                        started = true;
-                        XChangeProperty(dpy_, r.requestor, property, incr_, 32, PropModeReplace,
-                                        reinterpret_cast<const unsigned char *>(&length), 1);
-                        reply.xselection.property = property;
-                    }
+        bool owner_ok = r.owner == published.owner && !published.formats.empty() && request_time_valid();
+        if (owner_ok && r.target == multiple_) {
+            Property pairs;
+            if (r.property && XGetWindowProperty(dpy_, r.requestor, r.property, 0, 512, False,
+                                                 static_cast<Atom>(atom_pair_), &pairs.type, &pairs.format, &pairs.count,
+                                                 &pairs.more, &pairs.data) == Success &&
+                !pairs.more && pairs.type == atom_pair_ && pairs.format == 32 &&
+                pairs.count >= 2 && !(pairs.count & 1) && pairs.count <= 512) {
+                auto atoms = reinterpret_cast<const Atom *>(pairs.data);
+                std::set<Atom> properties;
+                bool valid = true;
+                for (unsigned long i = 0; i < pairs.count; i += 2)
+                    if (!atoms[i + 1] || !properties.insert(atoms[i + 1]).second ||
+                        atoms[i] == multiple_) valid = false;
+                if (valid) {
+                    for (unsigned long i = 0; i < pairs.count; i += 2)
+                        if (!convert(atoms[i], atoms[i + 1])) const_cast<Atom *>(atoms)[i + 1] = None;
+                    XChangeProperty(dpy_, r.requestor, r.property, static_cast<Atom>(atom_pair_), 32, PropModeReplace,
+                                    reinterpret_cast<const unsigned char *>(atoms), pairs.count);
+                    reply.xselection.property = r.property;
                 }
             }
+            if (pairs.data) XFree(pairs.data);
+        } else if (owner_ok && r.target != multiple_ && convert(r.target, property)) {
+            reply.xselection.property = property;
         }
         if (!peer.ok()) reply.xselection.property = None;
         XSendEvent(dpy_, r.requestor, False, NoEventMask, &reply);
         ok = peer.ok();
     }
-    if (started && !ok) stop_send(key);
+    if (!ok) for (const auto &key : started) stop_send(key);
     return true;
 }
 
