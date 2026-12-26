@@ -51,6 +51,7 @@ enum {
 extern int job_warning;		/* user was warned about stopped jobs */
 
 void setjobctl(int);
+void reclaimtty(void);
 void showjobs(int, int);
 struct job *makejob(union node *, int);
 pid_t forkshell(struct job *, union node *, int);
@@ -62,5 +63,6 @@ pid_t backgndpidval(void);
 char *commandtext(union node *);
 
 #if ! JOBS
+#define reclaimtty() ((void)0)
 #define setjobctl(on)	/* do nothing */
 #endif

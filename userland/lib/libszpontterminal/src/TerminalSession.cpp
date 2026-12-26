@@ -44,6 +44,13 @@ bool temporary_error(int code) {
     return code == EINTR || code == EAGAIN || code == EBUSY;
 }
 
+template<typename Operation>
+auto retry_interrupted(Operation operation) {
+    auto result = operation();
+    while (result < 0 && errno == EINTR) result = operation();
+    return result;
+}
+
 const uint32_t g_ansi_16[16] = {
     0xFF0E171B, // 0: Black
     0xFFF87171, // 1: Red
@@ -226,22 +233,40 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         }
     }
 
-    if (fcntl(master, F_SETFL, O_NONBLOCK) < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) < 0) {
+    int ready[2];
+    if (retry_interrupted([&] { return tcgetattr(slave, &initial_modes_); }) < 0 ||
+        fcntl(master, F_SETFL, O_NONBLOCK) < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) < 0 ||
+        pipe2(ready, O_CLOEXEC) < 0) {
+        int code = errno;
         close(master);
         close(slave);
+        errno = code;
         return false;
     }
     pid_t pid = fork();
     if (pid < 0) {
+        int code = errno;
+        close(ready[0]);
+        close(ready[1]);
         close(master);
         close(slave);
+        errno = code;
         return false;
     }
 
     if (pid == 0) {
+        close(ready[0]);
         close(master);
-        if (setsid() < 0 || ioctl(slave, TIOCSCTTY, nullptr) < 0 || tcsetpgrp(slave, getpid()) < 0)
+        auto report = [&](int code) {
+            return retry_interrupted([&] { return write(ready[1], &code, sizeof(code)); });
+        };
+        if (setsid() < 0 || retry_interrupted([&] { return ioctl(slave, TIOCSCTTY, nullptr); }) < 0 ||
+            retry_interrupted([&] { return tcsetpgrp(slave, getpid()); }) < 0 ||
+            dup2(slave, 0) < 0 || dup2(slave, 1) < 0 || dup2(slave, 2) < 0) {
+            report(errno);
             _exit(126);
+        }
+        if (slave > 2) close(slave);
 
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
@@ -254,12 +279,12 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         signal(SIGCHLD, SIG_DFL);
         sigset_t empty;
         sigemptyset(&empty);
-        if (sigprocmask(SIG_SETMASK, &empty, nullptr) < 0) _exit(126);
-
-        dup2(slave, 0);
-        dup2(slave, 1);
-        dup2(slave, 2);
-        if (slave > 2) close(slave);
+        if (sigprocmask(SIG_SETMASK, &empty, nullptr) < 0) {
+            report(errno);
+            _exit(126);
+        }
+        if (report(0) != sizeof(int)) _exit(126);
+        close(ready[1]);
 
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
@@ -295,7 +320,21 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         _exit(127);
     }
 
+    close(ready[1]);
     close(slave);
+    int code = 0;
+    auto count = retry_interrupted([&] { return read(ready[0], &code, sizeof(code)); });
+    if (count != sizeof(code)) code = count < 0 ? errno : EIO;
+    close(ready[0]);
+    if (code) {
+        close(master);
+        if (retry_interrupted([&] { return waitpid(pid, nullptr, WNOHANG); }) == 0) {
+            if (count != sizeof(code)) kill(pid, SIGKILL);
+            retry_interrupted([&] { return waitpid(pid, nullptr, 0); });
+        }
+        errno = code;
+        return false;
+    }
     // Only replace a completed screen once the new child owns its PTY.
     requested_ = confirmed_ = initial;
     cols_ = initial.ws_col;
@@ -422,11 +461,25 @@ void TerminalSession::begin_close(Activity targets) {
     shutdown_->advance();
 }
 
+int TerminalSession::release_pty() {
+    if (master_fd_ < 0) return 0;
+    int fd = master_fd_;
+    master_fd_ = -1;
+    // The fresh pair had no foreground group. Closing the master clears it
+    // after hangup delivery; the GUI belongs to a different session and
+    // must never install its own group. EIO means the last slave is gone.
+    int code = 0;
+    if (retry_interrupted([&] { return tcsetattr(fd, TCSANOW, &initial_modes_); }) < 0 && errno != EIO)
+        code = errno;
+    if (close(fd) < 0 && !code) code = errno;
+    return code;
+}
+
 void TerminalSession::detach() {
     cancel_resize();
     close_session();
-    if (master_fd_ >= 0) close(master_fd_);
-    master_fd_ = child_pid_ = -1;
+    release_pty();
+    child_pid_ = -1;
     alive_ = false;
     if (shutdown_) Shutdown::resume(std::move(shutdown_));
 }
@@ -494,8 +547,8 @@ bool TerminalSession::check_exited() {
         read_pty(); // Drain final output even if the embedding host reaped first.
         if (master_fd_ >= 0) {
             if (!hung_up_ && on_hangup) on_hangup();
-            close(master_fd_);
-            master_fd_ = -1;
+            int code = release_pty();
+            if (code && on_pty_error) on_pty_error(code);
         }
         if (!pending_input_.empty() && on_input_error) on_input_error(EIO);
         pending_input_.clear();

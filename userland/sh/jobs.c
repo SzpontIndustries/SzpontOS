@@ -102,6 +102,8 @@ struct job {
 	char pipefail;		/* pass any non-zero status */
 #if JOBS
 	char jobctl;		/* job running under job control */
+	char has_modes;
+	struct termios modes;	/* last foreground stop */
 	struct job *next;	/* job used after this one */
 #endif
 };
@@ -123,7 +125,7 @@ static int ttyfd = -1;
 #define DOWAIT_SIG_TRAP	0x4 /* if DOWAIT_SIG, abort on trapped signal only */
 
 #if JOBS
-static void restartjob(struct job *);
+static void restartjob(struct job *, int);
 #endif
 static void freejob(struct job *);
 static int waitcmdloop(struct job *);
@@ -151,6 +153,71 @@ static void showjob(struct job *, int);
 static int jobctl;
 
 #if JOBS
+static struct termios shell_modes;
+static int tty_job = -1;	/* jobtab can move while executing a trap */
+
+static int
+read_modes(struct termios *modes)
+{
+	int rc;
+	do {
+		rc = tcgetattr(ttyfd, modes);
+	} while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
+static int
+apply_modes(const struct termios *modes)
+{
+	int rc;
+	do {
+		rc = tcsetattr(ttyfd, TCSANOW, modes);
+	} while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
+static int
+foreground_group(pid_t group)
+{
+	int rc;
+	do {
+		rc = tcsetpgrp(ttyfd, group);
+	} while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
+static void
+save_shell_tty(struct job *jp)
+{
+	if (tty_job >= 0 || read_modes(&shell_modes) < 0) {
+		int err = errno;
+		if (!jp->nprocs)
+			freejob(jp);
+		if (tty_job >= 0)
+			error("terminal already in use by a foreground job");
+		error("tcgetattr: %s", strerror(err));
+	}
+	tty_job = jp - jobtab;
+}
+
+void
+reclaimtty(void)
+{
+	int mode_error, group_error;
+
+	if (!rootshell || tty_job < 0)
+		return;
+	tty_job = -1;
+	/* SIGTTOU is ignored under job control. Never skip the group
+	 * transfer if restoring the line discipline fails. */
+	mode_error = apply_modes(&shell_modes) < 0;
+	group_error = foreground_group(rootpid) < 0;
+	if (mode_error && apply_modes(&shell_modes) < 0)
+		warning("tcsetattr: %s", strerror(errno));
+	if (group_error && foreground_group(getpgrp()) < 0)
+		warning("tcsetpgrp: %s", strerror(errno));
+}
+
 static void
 jobctl_notty(void)
 {
@@ -225,12 +292,17 @@ setjobctl(int on)
 		setsignal(SIGTTOU);
 		setsignal(SIGTTIN);
 		setpgid(0, rootpid);
-		tcsetpgrp(ttyfd, rootpid);
+		if (foreground_group(rootpid) < 0) {
+			jobctl_notty();
+			return;
+		}
 	} else { /* turning job control off */
+		reclaimtty();
 		if (initialpgrp > 1) {
 			setpgid(0, initialpgrp);
 			if (ttyfd >= 0) {
-				tcsetpgrp(ttyfd, initialpgrp);
+				if (foreground_group(initialpgrp) < 0)
+					warning("tcsetpgrp: %s", strerror(errno));
 			}
 		}
 		if (ttyfd >= 0) {
@@ -251,7 +323,6 @@ int
 fgcmd(int argc __unused, char **argv __unused)
 {
 	struct job *jp;
-	pid_t pgrp;
 	int status;
 
 	nextopt("");
@@ -260,12 +331,8 @@ fgcmd(int argc __unused, char **argv __unused)
 		error("job not created under job control");
 	printjobcmd(jp);
 	flushout(&output);
-	pgrp = jp->ps[0].pid;
-	if (ttyfd >= 0 && tcsetpgrp(ttyfd, pgrp) < 0)
-		error("fg: tcsetpgrp: %s", strerror(errno));
-	restartjob(jp);
-	jp->foreground = 1;
 	INTOFF;
+	restartjob(jp, 1);
 	status = waitforjob(jp, (int *)NULL);
 	INTON;
 	return status;
@@ -284,8 +351,7 @@ bgcmd(int argc __unused, char **argv __unused)
 			error("job not created under job control");
 		if (jp->state == JOBDONE)
 			continue;
-		restartjob(jp);
-		jp->foreground = 0;
+		restartjob(jp, 0);
 		out1fmt("[%td] ", jp - jobtab + 1);
 		printjobcmd(jp);
 	} while (*argptr != NULL && *++argptr != NULL);
@@ -294,22 +360,29 @@ bgcmd(int argc __unused, char **argv __unused)
 
 
 static void
-restartjob(struct job *jp)
+restartjob(struct job *jp, int foreground)
 {
 	struct procstat *ps;
-	int i;
+	const char *operation;
+	int i, err;
 
 	if (jp->state == JOBDONE)
 		return;
-	setcurjob(jp);
 	INTOFF;
-	if (kill(-jp->ps[0].pid, SIGCONT) < 0) {
-		int err = errno;
-		if (ttyfd >= 0)
-			tcsetpgrp(ttyfd, rootpid);
-		INTON;
-		error("SIGCONT: %s", strerror(err));
+	if (foreground && ttyfd >= 0) {
+		save_shell_tty(jp);
+		operation = "fg: tcsetpgrp";
+		if (foreground_group(jp->ps[0].pid) < 0)
+			goto fail;
+		operation = "fg: tcsetattr";
+		if (jp->has_modes && apply_modes(&jp->modes) < 0)
+			goto fail;
 	}
+	operation = "SIGCONT";
+	if (kill(-jp->ps[0].pid, SIGCONT) < 0)
+		goto fail;
+	setcurjob(jp);
+	jp->foreground = foreground;
 	for (ps = jp->ps, i = jp->nprocs ; --i >= 0 ; ps++) {
 		if (WIFSTOPPED(ps->status)) {
 			ps->status = -1;
@@ -317,6 +390,12 @@ restartjob(struct job *jp)
 		}
 	}
 	INTON;
+	return;
+fail:
+	err = errno;
+	if (foreground)
+		reclaimtty();
+	error("%s: %s", operation, strerror(err));
 }
 #endif
 
@@ -811,6 +890,7 @@ makejob(union node *node __unused, int nprocs)
 	jp->pipefail = pipefailflag;
 #if JOBS
 	jp->jobctl = jobctl;
+	jp->has_modes = 0;
 	jp->next = NULL;
 #endif
 	if (nprocs > 1) {
@@ -911,11 +991,23 @@ forkshell(struct job *jp, union node *n, int mode)
 	if (mode == FORK_BG && (jp == NULL || jp->nprocs == 0))
 		checkzombies();
 	flushall();
+#if JOBS
+	/* The first child can change the terminal before fork returns. */
+	if (mode == FORK_FG && jp && jp->jobctl && !jp->nprocs && ttyfd >= 0)
+		save_shell_tty(jp);
+#endif
 	pid = fork();
 	if (pid == -1) {
+		int err = errno;
+#if JOBS
+		if (mode == FORK_FG)
+			reclaimtty();
+#endif
+		if (jp && !jp->nprocs)
+			freejob(jp);
 		TRACE(("Fork failed, errno=%d\n", errno));
 		INTON;
-		error("Cannot fork: %s", strerror(errno));
+		error("Cannot fork: %s", strerror(err));
 	}
 	if (pid == 0) {
 		struct job *p;
@@ -945,7 +1037,7 @@ forkshell(struct job *jp, union node *n, int mode)
 				 * Only for pipelines of three or more processes
 				 * could this be reduced to two calls.
 				 */
-				if (tcsetpgrp(ttyfd, pgrp) < 0)
+				if (foreground_group(pgrp) < 0)
 					error("tcsetpgrp failed, errno=%d", errno);
 			}
 			setsignal(SIGTSTP);
@@ -987,14 +1079,16 @@ forkshell(struct job *jp, union node *n, int mode)
 		}
 		return pid;
 	}
+#if JOBS
 	if (rootshell && mode != FORK_NOJOB && mflag) {
 		if (jp == NULL || jp->nprocs == 0)
 			pgrp = pid;
 		else
 			pgrp = jp->ps[0].pid;
 		if (setpgid(pid, pgrp) == 0 && mode == FORK_FG && ttyfd >= 0)
-			tcsetpgrp(ttyfd, pgrp);
+			foreground_group(pgrp);
 	}
+#endif
 	if (mode == FORK_BG) {
 		if (bgjob != NULL && bgjob->state == JOBDONE &&
 		    !bgjob->remembered && !iflag)
@@ -1105,14 +1199,29 @@ waitforjob(struct job *jp, int *signaled)
 	while (jp->state == 0)
 		if (dowait(DOWAIT_BLOCK | (Tflag ? DOWAIT_SIG |
 		    DOWAIT_SIG_TRAP : 0), jp) == -1) {
+			if (jp->state == 0 && errno != EINTR) {
+				int err = errno;
+#if JOBS
+				if (tty_job == jp - jobtab)
+					reclaimtty();
+#endif
+				error("wait: %s", strerror(err));
+			}
 			jobindex = jp - jobtab;
 			dotrap();
 			jp = jobtab + jobindex;
 		}
 #if JOBS
-	if (jp->jobctl) {
-		if (ttyfd >= 0 && tcsetpgrp(ttyfd, rootpid) < 0)
-			error("tcsetpgrp failed, errno=%d\n", errno);
+	if (propagate_int && tty_job == jp - jobtab) {
+		int err = 0;
+		if (jp->state == JOBSTOPPED) {
+			jp->has_modes = read_modes(&jp->modes) == 0;
+			if (!jp->has_modes)
+				err = errno;
+		}
+		reclaimtty();
+		if (err)
+			warning("tcgetattr: %s", strerror(err));
 	}
 	if (jp->state == JOBSTOPPED)
 		setcurjob(jp);

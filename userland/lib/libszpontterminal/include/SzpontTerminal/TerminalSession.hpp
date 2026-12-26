@@ -10,6 +10,7 @@
 #include <string_view>
 #include <sys/types.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <vector>
 
 namespace SzpontTerminal {
@@ -151,6 +152,7 @@ public:
 private:
     friend class TerminalWidget;
     void begin_close(Activity targets);
+    int release_pty();
     enum class ParserState { Normal, Esc, Intermediate, Csi, IgnoreCsi, String, StringEsc };
 
     void reset_terminal();
@@ -203,6 +205,7 @@ private:
     void put_graphic(Cell graphic);
 
     int master_fd_{-1};
+    termios initial_modes_{};
     pid_t child_pid_{-1};
     bool alive_{false};
     std::optional<int> exit_status_;

@@ -204,6 +204,7 @@ state4:
 static void
 reset(void)
 {
+	reclaimtty();
 	reseteval();
 	sh_history_finish(0);
 	resetinput();
