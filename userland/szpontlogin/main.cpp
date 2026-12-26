@@ -33,6 +33,13 @@
 
 using namespace SzpontUI;
 
+struct LoginLanguage {
+    bool polish;
+    const char *operator()(const char *english, const char *polish_text) const {
+        return polish ? polish_text : english;
+    }
+};
+
 struct LoginConfig {
     std::string session_command{"/usr/bin/szpontdesktop"};
     std::string session_name{"Szpont Experience"};
@@ -185,17 +192,25 @@ static bool authenticate_user(const std::string &username, const std::string &pa
 
 class LoginView final : public Widget {
 public:
-    LoginView(SzpontUI::Window &window, LoginConfig config)
-        : Widget("Login"), window_(window), config_(std::move(config)) {
+    LoginView(SzpontUI::Window &window, LoginConfig config, LoginLanguage language, const char *system_layout)
+        : Widget("Login"), window_(window), config_(std::move(config)), tr(language), system_layout_(system_layout) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 theme_, power_, installer_, accounts_, password_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
+                 theme_, power_, installer_, accounts_, password_, layout_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
             add_child(item);
         }
 
+        if (config_.title == "Welcome to SzpontOS")
+            config_.title = tr("Welcome to SzpontOS", "Witaj w SzpontOS");
+        // DialogPanel supplies its own cancel button, independent of the action label.
+        for (const auto &child : dialog_->children()) {
+            auto *button = dynamic_cast<Button *>(child.get());
+            if (button && button->text() == "Cancel") button->set_text(tr("Cancel", "Anuluj"));
+        }
         password_->set_password(true);
-        password_->set_placeholder("Password");
+        password_->set_placeholder(tr("Password", "Hasło"));
+        layout_->on_click.connect([this] { switch_layout(); });
         sign_in_->set_style(ButtonStyle::Primary);
-        theme_->set_symbol(Symbol::Sun);
+        update_theme_button();
         power_->set_symbol(Symbol::Power);
         accounts_->set_visible(false);
         restart_->set_visible(false);
@@ -215,8 +230,7 @@ public:
         theme_->on_click.connect([this]() {
             auto &theme = ThemeManager::instance();
             theme.select(theme.is_dark() ? "light" : "dark", 100, true);
-            theme_->set_text(theme.is_dark() ? "Light theme" : "Dark theme");
-            theme_->set_symbol(theme.is_dark() ? Symbol::Sun : Symbol::Moon);
+            update_theme_button();
         });
         power_->on_click.connect([this]() {
             bool open = !restart_->is_visible();
@@ -241,6 +255,7 @@ public:
         leave_->on_click.connect(console);
         dialog_->on_dismissed.connect([this]() { power_->set_focus(); });
         load_accounts();
+        restore_layout();
     }
 
     void arrange(Rect bounds) override {
@@ -258,15 +273,16 @@ public:
         int input_height = ThemeManager::instance().control_height() + 4;
         const int form_y = card_.bottom() - input_height * 2 - 60;
         accounts_->set_bounds({inner_x, card_.y + 136, inner_width, form_y - card_.y - 145});
-        password_->set_bounds({inner_x, form_y, inner_width, input_height});
+        password_->set_bounds({inner_x, form_y, inner_width - 92, input_height});
+        layout_->set_bounds({inner_x + inner_width - 84, form_y, 84, input_height});
         sign_in_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
         console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
-        theme_->set_bounds({gutter, height() - 55, 116, 35});
+        theme_->set_bounds({gutter, height() - 55, 140, 35});
         installer_->set_bounds({width() / 2 - 100, height() - 55, 200, 35});
-        power_->set_bounds({width() - gutter - 112, height() - 55, 112, 35});
-        restart_->set_bounds({power_->bounds().x, height() - 178, 112, 35});
-        power_off_->set_bounds({power_->bounds().x, height() - 137, 112, 35});
-        leave_->set_bounds({power_->bounds().x, height() - 96, 112, 35});
+        power_->set_bounds({width() - gutter - 140, height() - 55, 140, 35});
+        restart_->set_bounds({power_->bounds().x, height() - 178, 140, 35});
+        power_off_->set_bounds({power_->bounds().x, height() - 137, 140, 35});
+        leave_->set_bounds({power_->bounds().x, height() - 96, 140, 35});
         int clock_left = std::max(gutter, std::min(width() / 6, card_.x - gutter - 360));
         clock_rect_ = wide ? Rect{clock_left, height() / 2 - 82, card_.x - clock_left - gutter, 145}
                            : Rect{0, card_.y - 75, width(), 68};
@@ -288,6 +304,7 @@ public:
         auto now = time(nullptr);
         if (now != last_scan_) {
             last_scan_ = now;
+            refresh_layout();
             struct stat st;
             if (!lstat("/etc/shadow", &st) && (st.st_ino != shadow_inode_ || users_.empty())) {
                 load_accounts();
@@ -322,6 +339,14 @@ public:
 
     bool console_requested() const { return console_requested_; }
 
+    void switch_layout() {
+        if (session_ > 0 || dialog_->is_visible()) return;
+        if (restart_->is_visible()) power_->on_click();
+        refresh_layout();
+        apply_layout(active_layout_.empty() ? system_layout_ : active_layout_ == "pl" ? "us" : "pl");
+        focus_login();
+    }
+
     void install() {
         if (!installer_->is_visible() || session_ > 0 || dialog_->is_visible() || restart_->is_visible()) return;
         password_->clear();
@@ -333,7 +358,7 @@ public:
                                      ThemeManager::instance().is_dark() ? "dark" : "light", (char *)nullptr);
             _exit(125);
         }
-        if (session_ < 0) return set_status("Cannot start the installer.", true);
+        if (session_ < 0) return set_status(tr("Cannot start the installer.", "Nie można uruchomić instalatora."), true);
         installing_ = true;
         window_.hide();
     }
@@ -391,19 +416,47 @@ protected:
             painter.draw_text({card_.x + 24, card_.y + 83, card_.width - 48, 30},
                               users_[selected_].display_name, theme.title_font(), theme.text_primary());
             painter.draw_text({card_.x + 24, card_.y + 113, card_.width - 48, 20},
-                              users_.size() > 1 ? "Choose an account" : users_[selected_].username,
+                              users_.size() > 1 ? tr("Choose an account", "Wybierz konto") : users_[selected_].username,
                               theme.caption_font(), theme.text_secondary());
         } else {
             painter.draw_text({card_.x + 24, card_.y + 93, card_.width - 48, 28},
-                              "No accounts are available", theme.title_font(), theme.text_primary());
+                              tr("No accounts are available", "Brak dostępnych kont"), theme.title_font(), theme.text_primary());
         }
 
-        const auto status = status_.empty() && caps_ ? "Caps Lock is on" : status_;
+        const auto status = status_.empty() && caps_ ? tr("Caps Lock is on", "Caps Lock jest włączony") : status_;
         painter.draw_text(status_rect(), status, theme.caption_font(),
                           error_ ? theme.danger() : theme.text_secondary());
     }
 
 private:
+    void update_theme_button() {
+        bool dark = ThemeManager::instance().is_dark();
+        theme_->set_text(dark ? tr("Light theme", "Jasny motyw") : tr("Dark theme", "Ciemny motyw"));
+        theme_->set_symbol(dark ? Symbol::Sun : Symbol::Moon);
+    }
+
+    void refresh_layout() {
+        auto actual = X11Backend::instance().keyboard_layout();
+        if (actual == active_layout_ && !layout_->text().empty()) return;
+        password_->clear();
+        active_layout_ = std::move(actual);
+        layout_->set_text(active_layout_ == "pl" ? "PL (F6)" : active_layout_ == "us" ? "US (F6)" : "? (F6)");
+    }
+
+    void apply_layout(const std::string &requested) {
+        // Only change the running X server. The session profile belongs to the authenticated user.
+        bool applied = X11Backend::instance().set_keyboard_layout(requested);
+        refresh_layout();
+        if (!applied || active_layout_ != requested)
+            set_status(tr("Cannot switch keyboard layout.", "Nie można zmienić układu klawiatury."), true);
+        else set_status({});
+    }
+
+    void restore_layout() {
+        refresh_layout();
+        if (active_layout_ != system_layout_) apply_layout(system_layout_);
+    }
+
     Rect status_rect() const { return {card_.x + 24, card_.bottom() - 42, card_.width - 48, 24}; }
 
     void set_status(std::string text, bool error = false) {
@@ -444,11 +497,13 @@ private:
 
     void confirm_power(bool off) {
         power_->on_click();
-        dialog_->present(off ? "Turn off SzpontOS?" : "Restart SzpontOS?",
-                         off ? "The computer will shut down." : "The computer will restart.",
-                         off ? "Power off" : "Restart", [this, off]() {
+        dialog_->present(off ? tr("Turn off SzpontOS?", "Wyłączyć SzpontOS?")
+                             : tr("Restart SzpontOS?", "Uruchomić SzpontOS ponownie?"),
+                         off ? tr("The computer will shut down.", "Komputer zostanie wyłączony.")
+                             : tr("The computer will restart.", "Komputer uruchomi się ponownie."),
+                         off ? power_off_->text() : restart_->text(), [this, off]() {
             if (kill(1, off ? SIGUSR2 : SIGINT) != 0)
-                set_status("This power action could not be completed.", true);
+                set_status(tr("This power action could not be completed.", "Nie udało się wykonać tej operacji."), true);
         });
     }
 
@@ -461,7 +516,7 @@ private:
         if (!valid || !account || account->pw_uid != users_[selected_].uid || account->pw_gid != users_[selected_].gid ||
             (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid)) {
             if (lock >= 0) close(lock);
-            set_status("Sign-in failed. Check your password.", true);
+            set_status(tr("Sign-in failed. Check your password.", "Logowanie nie powiodło się. Sprawdź hasło."), true);
             password_->set_focus();
             return;
         }
@@ -470,7 +525,7 @@ private:
         int reply[2];
         if (session_parent(&runtime_) || pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) {
             close(lock);
-            set_status("The session could not be started.", true);
+            set_status(tr("The session could not be started.", "Nie można uruchomić sesji."), true);
             return;
         }
         session_ = fork();
@@ -482,7 +537,7 @@ private:
         close(reply[1]);
         if (session_ < 0) {
             close(reply[0]);
-            set_status("The session could not be started.", true);
+            set_status(tr("The session could not be started.", "Nie można uruchomić sesji."), true);
             return;
         }
         reply_ = reply[0];
@@ -552,35 +607,42 @@ private:
         reply_ = -1;
 
         load_accounts();
+        restore_layout();
         const bool power_off = WIFEXITED(status) && WEXITSTATUS(status) == INSTALL_SESSION_POWER_OFF;
         const bool failed = !power_off && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
         const bool closed = WIFEXITED(status) && WEXITSTATUS(status) == 1;
-        set_status(power_off ? "Installation verified. Shutting down..." :
-                   !failed ? "Installation verified. Power off and remove the ISO." :
-                   closed ? "Installer closed without a verified installation." : "Installer failed.", failed);
+        set_status(power_off ? tr("Installation verified. Shutting down...", "Instalacja sprawdzona. Wyłączanie...") :
+                   !failed ? tr("Installation verified. Power off and remove the ISO.", "Instalacja sprawdzona. Wyłącz komputer i wyjmij ISO.") :
+                   closed ? tr("Installer closed without a verified installation.", "Zamknięto instalator bez weryfikacji instalacji.") :
+                            tr("Installer failed.", "Błąd instalatora."), failed);
         installing_ = false;
         window_.show();
         focus_login();
         tick();
         puts("[szpontlogin] Returned to sign-in.");
         fflush(stdout);
-        if (power_off && kill(1, SIGUSR2) != 0) set_status("Power off failed. Use the Power menu.", true);
+        if (power_off && kill(1, SIGUSR2) != 0)
+            set_status(tr("Power off failed. Use the Power menu.", "Nie udało się wyłączyć. Użyj menu Zasilanie."), true);
     }
 
     SzpontUI::Window &window_;
     LoginConfig config_;
-    std::shared_ptr<Button> theme_{std::make_shared<Button>("Light theme")};
-    std::shared_ptr<Button> power_{std::make_shared<Button>("Power")};
-    std::shared_ptr<Button> installer_{std::make_shared<Button>("Install SzpontOS (F8)")};
+    const LoginLanguage tr;
+    const std::string system_layout_;
+    std::string active_layout_;
+    std::shared_ptr<Button> layout_{std::make_shared<Button>()};
+    std::shared_ptr<Button> theme_{std::make_shared<Button>()};
+    std::shared_ptr<Button> power_{std::make_shared<Button>(tr("Power", "Zasilanie"))};
+    std::shared_ptr<Button> installer_{std::make_shared<Button>(tr("Install SzpontOS (F8)", "Zainstaluj SzpontOS (F8)"))};
     bool installing_{false};
     bool console_requested_{false};
     std::shared_ptr<ListBox> accounts_{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
-    std::shared_ptr<Button> sign_in_{std::make_shared<Button>("Sign in")};
-    std::shared_ptr<Button> restart_{std::make_shared<Button>("Restart")};
-    std::shared_ptr<Button> power_off_{std::make_shared<Button>("Power off")};
-    std::shared_ptr<Button> leave_{std::make_shared<Button>("Text console")};
-    std::shared_ptr<Button> console_{std::make_shared<Button>("Return to console")};
+    std::shared_ptr<Button> sign_in_{std::make_shared<Button>(tr("Sign in", "Zaloguj się"))};
+    std::shared_ptr<Button> restart_{std::make_shared<Button>(tr("Restart", "Uruchom ponownie"))};
+    std::shared_ptr<Button> power_off_{std::make_shared<Button>(tr("Power off", "Wyłącz"))};
+    std::shared_ptr<Button> leave_{std::make_shared<Button>(tr("Text console", "Konsola tekstowa"))};
+    std::shared_ptr<Button> console_{std::make_shared<Button>(tr("Return to console", "Wróć do konsoli"))};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::vector<UserInfo> users_;
     size_t selected_{0};
@@ -599,7 +661,7 @@ private:
 
 class LoginWindow final : public SzpontUI::Window {
 public:
-    explicit LoginWindow(Size size) : Window(size, "SzpontOS Sign In") {}
+    LoginWindow(Size size, LoginLanguage tr) : Window(size, tr("SzpontOS Sign In", "Logowanie do SzpontOS")) {}
     LoginView *view{nullptr};
 
 protected:
@@ -620,10 +682,8 @@ int main(int argc, char **argv) {
     Application app(argc, argv, false);
     auto &backend = X11Backend::instance();
     if (!backend.display()) return 1;
-    if (backend.keyboard_layout() != session_layout(&system_region) &&
-        !backend.set_keyboard_layout(session_layout(&system_region)))
-        fputs("[szpontlogin] Cannot restore system XKB layout; using Xorg startup map.\n", stderr);
-    auto window = std::make_shared<LoginWindow>(backend.screen_size());
+    const LoginLanguage language{!strcmp(system_region.lang, "LANG=pl_PL.UTF-8")};
+    auto window = std::make_shared<LoginWindow>(backend.screen_size(), language);
     window->set_app_id("szpontlogin");
     window->set_override_redirect(true);
     window->set_position({0, 0});
@@ -633,12 +693,17 @@ int main(int argc, char **argv) {
         if (config.min_uid < 1000) config.min_uid = 1000;
         config.default_user.clear();
     }
-    auto view = std::make_shared<LoginView>(*window, config);
+    auto view = std::make_shared<LoginView>(*window, config, language, session_layout(&system_region));
     window->view = view.get();
     window->set_root_widget(view);
     XSelectInput(backend.display(), backend.root_window(), StructureNotifyMask);
     backend.set_raw_event_filter([&](const void *native) {
         const auto &event = *static_cast<const XEvent *>(native);
+        if (event.type == KeyPress && !event.xkey.send_event &&
+            event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_F6)) {
+            view->switch_layout();
+            return true;
+        }
         if (event.type == KeyPress && !event.xkey.send_event &&
             event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_F8)) {
             view->install();
