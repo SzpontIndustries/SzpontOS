@@ -12,7 +12,7 @@ ENGINE := $(ROOTFS_DIR)/lib/libszpontinstall.so
 ENGINE_OBJS := $(addprefix $(OBJ_DIR)/install_,engine.o gpt.o gpt_io.o io.o ext2.o fat32.o \
                 deploy.o recovery.o config.o boot.o repair.o reinstall.o fresh.o preview.o progress.o)
 INSTALLER_OBJS := $(OBJ_DIR)/szpontinstall.o $(OBJ_DIR)/install_interactive.o
-BLOCKCHECK_OBJ := $(OBJ_DIR)/blockcheck.o
+BLOCKCHECK_OBJ := $(BUILD_DIR)/userland/test/blockcheck.o
 
 ifeq ($(INSTALLER_INTERRUPTION),1)
 ifneq ($(PROFILE):$(notdir $(abspath $(BUILD_DIR))),cli:cli-interruption)
@@ -42,10 +42,10 @@ $(GUI): $(GUI_OBJ) $(ENGINE) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $
 		-lszpontinstall -lszpontaccounts -lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lstdc++ -lm -lc -o $@
 endif
 
-$(OBJ_DIR):
+$(OBJ_DIR) $(BUILD_DIR)/userland/test:
 	@mkdir -p $@
 
-$(BLOCKCHECK_OBJ): $(ROOT_DIR)/scripts/tests/blockcheck.c
+$(BLOCKCHECK_OBJ): $(ROOT_DIR)/userland/test/blockcheck.c | $(BUILD_DIR)/userland/test
 $(ENGINE_OBJS) $(INSTALLER_OBJS): $(OBJ_DIR)/%.o: %.c
 
 $(ENGINE_OBJS) $(INSTALLER_OBJS) $(BLOCKCHECK_OBJ) $(GUI_C_OBJS): | $(SYSROOT_STAMP) $(OBJ_DIR)
@@ -68,7 +68,7 @@ $(INSTALLER) $(BLOCKCHECK): $(CRT0_O) $(USER_LINK_DEPS) $(ENGINE)
 		-lszpontinstall -lszpontaccounts $(GUI_LIBS) -lm -lc -o $@
 
 clean:
-	@rm -rf $(OBJ_DIR) $(ENGINE) $(INSTALLER) $(GUI) $(BLOCKCHECK)
+	@rm -rf $(OBJ_DIR) $(ENGINE) $(INSTALLER) $(GUI) $(BLOCKCHECK) $(BLOCKCHECK_OBJ) $(BLOCKCHECK_OBJ:.o=.d)
 
 $(OBJ_DIR)/install_engine.o $(OBJ_DIR)/install_repair.o: install_repair.h
--include $(wildcard $(OBJ_DIR)/*.d)
+-include $(ENGINE_OBJS:.o=.d) $(INSTALLER_OBJS:.o=.d) $(GUI_OBJ:.o=.d) $(BLOCKCHECK_OBJ:.o=.d)

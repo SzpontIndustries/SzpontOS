@@ -6,7 +6,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "../ldso/cache.h"
+#include "../../libc/ldso/cache.h"
 
 static Cache cache;
 

@@ -48,7 +48,7 @@ with tempfile.TemporaryDirectory(prefix="szpontos-regression-") as tmp:
         try:
             binary = pathlib.Path(tmp) / "epolltest-linux"
             subprocess.run(["cc", "-std=c17", "-O2", "-Wall", "-Wextra", "-Werror", "-pthread",
-                            str(ROOT / "userland/bin/epolltest.c"), "-o", str(binary)], check=True)
+                            str(ROOT / "userland/test/epolltest.c"), "-o", str(binary)], check=True)
             subprocess.run([str(binary)], check=True, timeout=10)
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
             print(f"FAIL epolltest-linux — {exc}", file=sys.stderr)

@@ -1883,52 +1883,45 @@ $(ROOTFS_DIR)/usr/bin/Xorg: $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg userland/skelet
 	@ln -sf libglamoregl.so $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/glamoregl.so 2>/dev/null || true
 	@cp -f userland/skeleton/etc/X11/xorg.conf userland/skeleton/etc/X11/xorg-sw.conf $(ROOTFS_DIR)/etc/X11/
 
-MOUSE_SRCS := third_party/xf86-input-mouse/src/mouse.c third_party/xf86-input-mouse/src/pnp.c third_party/xf86-input-mouse/src/lnx_mouse.c
-MOUSE_OBJS := $(patsubst third_party/xf86-input-mouse/src/%.c, $(MOUSE_BUILD_DIR)/%.o, $(MOUSE_SRCS))
+# XLibre 25: use the target SDK for server/ABI macros and a private config.h
+# per driver for package metadata and libc capabilities.
+MOUSE_OBJS := $(addprefix $(MOUSE_BUILD_DIR)/,mouse.o pnp.o lnx_mouse.o)
+KBD_OBJS := $(addprefix $(KBD_BUILD_DIR)/,kbd.o at_scancode.o lnx_kbd.o lnx_KbdMap.o)
+XINPUT_CONFIGS := $(MOUSE_BUILD_DIR)/config.h $(KBD_BUILD_DIR)/config.h
+XINPUT_CFLAGS := -fPIC -D__linux__=1 -nostdinc -I$(SYSROOT_DIR)/usr/include/xorg \
+    -I$(SYSROOT_DIR)/usr/include/pixman-1 -I$(SYSROOT_DIR)/usr/include
 
-$(MOUSE_BUILD_DIR):
-	@mkdir -p $@
+$(XINPUT_CONFIGS): $(BUILD_DIR)/third_party/%/config.h: third_party/%/configure.ac scripts/xlibre_input_config.py mk/third_party.mk $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin/Xorg
+	@mkdir -p $(@D)
+	@python3 scripts/xlibre_input_config.py $< $(SYSROOT_DIR)/usr/lib/libc.so > $@.tmp && mv $@.tmp $@
 
-$(MOUSE_BUILD_DIR)/%.o: third_party/xf86-input-mouse/src/%.c | $(ROOTFS_DIR)/usr/bin/Xorg $(SYSROOT_STAMP) $(MOUSE_BUILD_DIR)
-	@echo "  [CC-XORG-MOUSE] $<"
-	@scripts/szpontos-gcc -fPIC -D__linux__=1 \
-	    -Ithird_party/xf86-input-mouse/include \
-	    -I$(SYSROOT_DIR)/usr/include/xorg \
-	    -I$(SYSROOT_DIR)/usr/include/pixman-1 \
-	    -I$(SYSROOT_DIR)/usr/include \
-	    -DPACKAGE_VERSION_MAJOR=1 -DPACKAGE_VERSION_MINOR=9 -DPACKAGE_VERSION_PATCHLEVEL=5 -DPACKAGE_VERSION=\"1.9.5\" \
-	    -c $< -o $@
+$(MOUSE_OBJS): $(MOUSE_BUILD_DIR)/%.o: third_party/xf86-input-mouse/src/%.c $(MOUSE_BUILD_DIR)/config.h
+$(KBD_OBJS): $(KBD_BUILD_DIR)/%.o: third_party/xf86-input-keyboard/src/%.c $(KBD_BUILD_DIR)/config.h
+$(MOUSE_OBJS): XINPUT_CFLAGS += -Ithird_party/xf86-input-mouse/include
+$(MOUSE_OBJS) $(KBD_OBJS): scripts/szpontos-gcc
+$(MOUSE_OBJS) $(KBD_OBJS):
+	@echo "  [CC-XINPUT] $<"
+	@scripts/szpontos-gcc -I$(@D) $(XINPUT_CFLAGS) -MD -MP -c $< -o $@
 
-$(ROOTFS_DIR)/usr/lib/xorg/modules/input/mouse_drv.so: $(MOUSE_OBJS) | $(ROOTFS_DIR) $(ROOTFS_DIR)/usr/bin/Xorg
-	@mkdir -p $(ROOTFS_DIR)/usr/lib/xorg/modules/input $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/input
-	@echo "  [LD-XORG-MOUSE] $@"
-	@scripts/szpontos-gcc -shared -fPIC -B$(SYSROOT_DIR)/usr/lib -L$(SYSROOT_DIR)/usr/lib -o $(MOUSE_BUILD_DIR)/mouse_drv.so $(MOUSE_OBJS)
-	@cp -f $(MOUSE_BUILD_DIR)/mouse_drv.so $(ROOTFS_DIR)/usr/lib/xorg/modules/input/
-	@cp -f $(MOUSE_BUILD_DIR)/mouse_drv.so $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/input/
-	@cp -f $(MOUSE_BUILD_DIR)/mouse_drv.so $(ROOTFS_DIR)/usr/lib/xorg/modules/
+-include $(MOUSE_OBJS:.o=.d) $(KBD_OBJS:.o=.d)
 
-KBD_SRCS := third_party/xf86-input-keyboard/src/kbd.c third_party/xf86-input-keyboard/src/at_scancode.c third_party/xf86-input-keyboard/src/lnx_kbd.c third_party/xf86-input-keyboard/src/lnx_KbdMap.c
-KBD_OBJS := $(patsubst third_party/xf86-input-keyboard/src/%.c, $(KBD_BUILD_DIR)/%.o, $(KBD_SRCS))
+$(MOUSE_BUILD_DIR)/mouse_drv.so: $(MOUSE_OBJS)
+$(KBD_BUILD_DIR)/kbd_drv.so: $(KBD_OBJS)
+$(MOUSE_BUILD_DIR)/mouse_drv.so $(KBD_BUILD_DIR)/kbd_drv.so:
+	@echo "  [LD-XINPUT] $@"
+	@scripts/szpontos-gcc -shared -fPIC -o $@ $^
 
-$(KBD_BUILD_DIR):
-	@mkdir -p $@
-
-$(KBD_BUILD_DIR)/%.o: third_party/xf86-input-keyboard/src/%.c | $(ROOTFS_DIR)/usr/bin/Xorg $(SYSROOT_STAMP) $(KBD_BUILD_DIR)
-	@echo "  [CC-XORG-KBD] $<"
-	@scripts/szpontos-gcc -fPIC -D__linux__=1 \
-	    -I$(SYSROOT_DIR)/usr/include/xorg \
-	    -I$(SYSROOT_DIR)/usr/include/pixman-1 \
-	    -I$(SYSROOT_DIR)/usr/include \
-	    -DPACKAGE_VERSION_MAJOR=1 -DPACKAGE_VERSION_MINOR=9 -DPACKAGE_VERSION_PATCHLEVEL=0 -DPACKAGE_VERSION=\"1.9.0\" \
-	    -c $< -o $@
-
-$(ROOTFS_DIR)/usr/lib/xorg/modules/input/kbd_drv.so: $(KBD_OBJS) | $(ROOTFS_DIR) $(ROOTFS_DIR)/usr/bin/Xorg
-	@mkdir -p $(KBD_BUILD_DIR) $(ROOTFS_DIR)/usr/lib/xorg/modules/input $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/input
-	@echo "  [LD-XORG-KBD] $@"
-	@scripts/szpontos-gcc -shared -fPIC -B$(SYSROOT_DIR)/usr/lib -L$(SYSROOT_DIR)/usr/lib -o $(KBD_BUILD_DIR)/kbd_drv.so $(KBD_OBJS)
-	@cp -f $(KBD_BUILD_DIR)/kbd_drv.so $(ROOTFS_DIR)/usr/lib/xorg/modules/input/
-	@cp -f $(KBD_BUILD_DIR)/kbd_drv.so $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/input/
-	@cp -f $(KBD_BUILD_DIR)/kbd_drv.so $(ROOTFS_DIR)/usr/lib/xorg/modules/
+# SDK input_drivers_dir, upstream inputdir and legacy module search paths.
+XINPUT_MODULE_ROOT := $(ROOTFS_DIR)/usr/lib/xorg/modules
+XINPUT_DIRS := $(XINPUT_MODULE_ROOT) $(addprefix $(XINPUT_MODULE_ROOT)/,\
+    xlibre-25 xlibre-25/drivers/input xlibre-25/input input)
+MOUSE_MODULES := $(addsuffix /mouse_drv.so,$(XINPUT_DIRS))
+KBD_MODULES := $(addsuffix /kbd_drv.so,$(XINPUT_DIRS))
+$(MOUSE_MODULES): $(MOUSE_BUILD_DIR)/mouse_drv.so
+$(KBD_MODULES): $(KBD_BUILD_DIR)/kbd_drv.so
+$(MOUSE_MODULES) $(KBD_MODULES):
+	@mkdir -p $(@D)
+	@cp -f $< $@
 
 # ==============================================================================
 # Mesa 3D Graphics Library (Gallium softpipe / swrast / EGL / GLES2)
@@ -2048,7 +2041,7 @@ ALL_THIRDPARTY_OUTPUTS := \
 	$(ROOTFS_DIR)/usr/bin/zsh $(ROOTFS_DIR)/usr/bin/fastfetch $(ROOTFS_DIR)/usr/bin/git $(ALL_ROOTFS_SOS) \
 	$(ROOTFS_DIR)/usr/bin/xterm $(ROOTFS_DIR)/usr/bin/openssl $(ROOTFS_DIR)/usr/bin/curl $(ROOTFS_DIR)/etc/ssl/cert.pem \
 	$(ROOTFS_DIR)/usr/sbin/sshd $(ROOTFS_DIR)/usr/bin/xkbcomp $(ROOTFS_DIR)/usr/share/X11/xkb $(ROOTFS_DIR)/usr/bin/Xorg \
-	$(ROOTFS_DIR)/usr/lib/xorg/modules/input/mouse_drv.so $(ROOTFS_DIR)/usr/lib/xorg/modules/input/kbd_drv.so
+	$(MOUSE_MODULES) $(KBD_MODULES)
 
 # NOTE (single-shot fix): third-party strictly chains after sysroot. Even though
 # individual lib rules already list SYSROOT_STAMP, this explicit dep guarantees
@@ -2106,7 +2099,7 @@ openssh: $(ROOTFS_DIR)/usr/sbin/sshd
 xkbcomp: $(ROOTFS_DIR)/usr/bin/xkbcomp
 xkeyboard-config: $(ROOTFS_DIR)/usr/share/X11/xkb
 xserver: $(ROOTFS_DIR)/usr/bin/Xorg
-mouse-drv: $(ROOTFS_DIR)/usr/lib/xorg/modules/input/mouse_drv.so
-kbd-drv: $(ROOTFS_DIR)/usr/lib/xorg/modules/input/kbd_drv.so
+mouse-drv: $(MOUSE_MODULES)
+kbd-drv: $(KBD_MODULES)
 mesa: $(ROOTFS_DIR)/usr/lib/libEGL.so
 

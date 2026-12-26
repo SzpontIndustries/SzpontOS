@@ -1,5 +1,5 @@
-LDSO_OBJ := $(BUILD_DIR)/userland/ldso
-LDSO_DIR := $(ROOT_DIR)/userland/ldso
+LDSO_OBJ := $(BUILD_DIR)/libc/ldso
+LDSO_DIR := $(ROOT_DIR)/libc/ldso
 
 $(LDSO_OBJ)/%.o: $(LDSO_DIR)/%.asm
 	@mkdir -p $(@D)

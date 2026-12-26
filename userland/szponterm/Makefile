@@ -1,7 +1,7 @@
 # SzpontOS Modern Tabbed Terminal Emulator (SzponTerm)
 ROOT_DIR ?= $(abspath ../..)
 include $(ROOT_DIR)/config.mk
-include $(ROOT_DIR)/userland/ldso/ldso.mk
+include $(ROOT_DIR)/libc/ldso/ldso.mk
 
 TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szponterm
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szponterm

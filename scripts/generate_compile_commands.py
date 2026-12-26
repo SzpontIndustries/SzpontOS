@@ -198,14 +198,13 @@ def args_for(rel_file, cc, cxx):
         extra = ["-I" + os.path.join(ROOT_DIR, "userland/szpontdesktop/include")]
         return base + extra + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp
     if rel_file.startswith("userland/"):
-        # bin/ (*.c and *.cpp: cpptest, szpontui_demo), init/, szpontlogin/,
-        # szponter/, szpontview/, szpontmon/ + scripts/tests use the same UI
+        # bin/, test/ (cpptest, szpontui_demo), init/, szpontlogin/,
+        # szponter/, szpontview/, szpontmon/ use the same UI
         # include superset; harmless where unused, vital where needed
         # (stb for makaljer, libdrm for drmtest, SzpontUI for desktops).
         return base + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp
     if rel_file.startswith("scripts/"):
-        # scripts/tests/corecheck.c builds freestanding with USER_CFLAGS,
-        # but *_regression.c unit-test kernel internals directly
+        # *_regression.c unit-test kernel internals directly
         # (#include <kernel/types.h> + #include "kernel/src/....c") and are
         # not part of the build - kernel flags are the only ones that parse.
         if "regression" in os.path.basename(rel_file):

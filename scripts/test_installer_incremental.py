@@ -30,7 +30,7 @@ esac
 
 
 def prepare(root, desktop):
-    files = [Path('config.mk'), SOURCE / 'Makefile', Path('scripts/tests/blockcheck.c')]
+    files = [Path('config.mk'), SOURCE / 'Makefile', Path('userland/test/blockcheck.c')]
     for directory in (SOURCE, Path('userland')):
         files.extend(p.relative_to(ROOT) for p in (ROOT / directory).glob('*.h'))
     for pattern in ('*.c', '*.cpp'):
@@ -80,8 +80,10 @@ def check(root, profile):
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         if result.returncode:
             raise SystemExit(f'FAIL {label}\n{result.stdout}')
-        expected = linked | {OBJECTS / (name + '.o') for name in rebuilt}
+        expected = linked | {(Path('build/userland/test') if name == 'blockcheck' else OBJECTS)
+                             / (name + '.o') for name in rebuilt}
         actual = {p.relative_to(root) for p in (root / OBJECTS).glob('*.o')}
+        actual.update(p.relative_to(root) for p in (root / 'build/userland/test').glob('*.o'))
         actual |= {p for p in programs | {GUI} if (root / p).is_file()}
         changed = {p for p in actual if (root / p).stat().st_mtime > 200}
         if changed != expected:
@@ -94,7 +96,7 @@ def check(root, profile):
             os.utime(root / path, (200, 200))
 
     def edit(name, rebuilt, linked):
-        path = root / ('scripts/tests' if name == 'blockcheck.c' else SOURCE) / name
+        path = root / ('userland/test' if name == 'blockcheck.c' else SOURCE) / name
         os.utime(path, (300, 300))
         build(name, rebuilt, linked)
         os.utime(path, (100, 100))

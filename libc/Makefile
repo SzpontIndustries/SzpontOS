@@ -75,7 +75,9 @@ LIBC_OBJS     := $(LIBC_C_OBJS) $(LIBC_ASM_OBJS) $(ARGON_OBJS)
 
 all: libc sysroot
 
-libc: $(CRT0_O) $(LIBC_A) $(LIBC_SO) $(LIBM_A) $(LIBM_SO) $(LIBDL_A)
+include $(ROOT_DIR)/libc/ldso/ldso.mk
+
+libc: ldso $(CRT0_O) $(LIBC_A) $(LIBC_SO) $(LIBM_A) $(LIBM_SO) $(LIBDL_A)
 
 # Compile Libc C sources
 $(BUILD_DIR)/libc/src/stdlib/crypt.o: USER_CFLAGS += -I$(ARGON_DIR)/include -I$(ARGON_DIR)/src

@@ -3,7 +3,7 @@
 
 ROOT_DIR := $(abspath .)
 include $(ROOT_DIR)/config.mk
-include $(ROOT_DIR)/userland/ldso/ldso.mk
+include $(ROOT_DIR)/libc/ldso/ldso.mk
 include $(ROOT_DIR)/mk/third_party.mk
 include $(ROOT_DIR)/mk/iso.mk
 include $(ROOT_DIR)/mk/qemu.mk
@@ -57,7 +57,7 @@ kernel: $(KERNEL_ELF)
 $(LIBC_SO) $(LIBM_SO) $(LIBC_A) $(LIBM_A) $(LIBDL_A) $(CRT0_O) $(CRTI_O) $(CRTN_O): | $(SYSROOT_STAMP)
 	@test -f $@ || { echo "  [ERR] $@ missing after sysroot build"; exit 1; }
 
-libc: $(SYSROOT_STAMP)
+libc: $(SYSROOT_STAMP) ldso
 
 $(SYSROOT_STAMP): $(LIBC_SRCS) $(SYSROOT_TP_SRCS) $(ROOT_DIR)/libc/Makefile $(ROOT_DIR)/config.mk | submodules-check
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/libc sysroot
@@ -78,7 +78,7 @@ $(MODULES_STAMP): $(MODULES_SRCS) $(SYSROOT_STAMP) $(ROOT_DIR)/modules/Makefile 
 
 modules: $(MODULES_STAMP)
 
-USERLAND_SRCS := $(shell find $(ROOT_DIR)/userland -type f 2>/dev/null) $(wildcard $(ROOT_DIR)/scripts/tests/*.c)
+USERLAND_SRCS := $(shell find $(ROOT_DIR)/userland -type f 2>/dev/null)
 .PHONY: missing-user-tests
 ifneq ($(filter-out $(wildcard $(USER_TEST_PROGS)),$(USER_TEST_PROGS)),)
 $(USERLAND_STAMP): missing-user-tests
@@ -146,7 +146,7 @@ check-rename-fsync-host:
 .PHONY: check-homecheck-host check-partitions-host check-installer-m3-host
 check-homecheck-host:
 	@set -eu; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
-		cc -std=c17 -Wall -Wextra -D_GNU_SOURCE -Dmain=homecheck_main -DHOME='"."' -c scripts/tests/homecheck.c -o "$$tmp/homecheck.o"; \
+		cc -std=c17 -Wall -Wextra -D_GNU_SOURCE -Dmain=homecheck_main -DHOME='"."' -c userland/test/homecheck.c -o "$$tmp/homecheck.o"; \
 		cc -std=c17 -Wall -Wextra -D_GNU_SOURCE -c scripts/tests/homecheck_host.c -o "$$tmp/test.o"; \
 		cc "$$tmp/homecheck.o" "$$tmp/test.o" -Wl,--wrap=setuid,--wrap=setgid,--wrap=getuid,--wrap=geteuid,--wrap=getgid,--wrap=getegid,--wrap=fchown,--wrap=fstat,--wrap=statfs -o "$$tmp/test"; \
 		( cd "$$tmp" && ./test utf8-crash )
