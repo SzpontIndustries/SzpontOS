@@ -11,6 +11,7 @@
 #include "../../install_session.h"
 #include "../../session_settings.h"
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <signal.h>
 #include <sys/wait.h>
@@ -28,7 +29,7 @@ public:
           apps_(XdgRegistry::scan_applications()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
-          panel_(apps_, wm_), launcher_(apps_) {}
+          panel_(apps_, wm_), launcher_(apps_), remaining_(wm_) {}
 
     ~DesktopSession() {
         backend_.set_raw_event_filter({});
@@ -41,9 +42,24 @@ public:
     bool initialize() {
         if (!wm_.initialize()) return false;
         region_atom_ = XInternAtom(backend_.display(), X11Backend::session_settings_atom, False);
-        wm_.on_windows_changed = [this]() { refresh_panel(); };
+        wm_.on_windows_changed = [this]() {
+            refresh_panel();
+            if (logout_ != Logout::Idle) schedule_review();
+        };
+        remaining_.on_wait = [this] { wait_for_clients(); };
+        remaining_.on_cancel = [this] { cancel_logout(); };
+        remaining_.on_force = [this] {
+            if (logout_ != Logout::Decision) return;
+            if (review_timer_) {
+                panel_.report("Window list changed. Review before forcing quit.");
+                return;
+            }
+            wm_.force_logout();
+            wait_for_clients();
+        };
         panel_.on_launcher = [this]() { toggle_launcher(); };
         panel_.on_session = [this]() {
+            if (logout_ != Logout::Idle) return show_remaining(true);
             launcher_.dismiss();
             panel_.set_launcher_active(false);
             if (session_.is_visible()) {
@@ -130,11 +146,25 @@ public:
     }
 
     void finish() {
-        for (const auto pid : children_) kill(-pid, SIGTERM);
-        usleep(100000);
         reap();
-        for (const auto pid : children_) kill(-pid, SIGKILL);
-        reap();
+        // Give clients that withdrew their last window time to exit normally.
+        auto drain = [this](int attempts) {
+            while (!children_.empty() && attempts-- > 0) {
+                usleep(10000);
+                reap();
+            }
+        };
+        drain(10);
+        for (int sig : {SIGTERM, SIGKILL}) {
+            for (pid_t pid : children_) {
+                if (pid <= 1) continue;
+                // Only target a group still led by our unreaped child.
+                const auto sid = getsid(0);
+                bool group = sid > 0 && getpgid(pid) == pid && pid != getpgrp() && getsid(pid) == sid;
+                kill(group ? -pid : pid, sig);
+            }
+            drain(30);
+        }
     }
 
 private:
@@ -151,6 +181,7 @@ private:
         refresh_panel();
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
+        if (remaining_.is_visible()) remaining_.present(workarea_, false);
     }
 
     void refresh_panel() {
@@ -158,6 +189,7 @@ private:
     }
 
     void toggle_launcher() {
+        if (logout_ != Logout::Idle) return show_remaining(true);
         session_.dismiss();
         panel_.set_session_active(false);
         if (launcher_.is_visible()) {
@@ -201,6 +233,7 @@ private:
     }
 
     void launch(const XdgApp &app) {
+        if (logout_ != Logout::Idle) return show_remaining(true);
         if (app.desktop_file == "/usr/share/applications/szpontinstall-gui.desktop" &&
             getenv("SZPONT_LIVE_INSTALLER")) return request_installer();
         auto pid = app.launch(config_.terminal);
@@ -240,23 +273,70 @@ private:
         else panel_.report(pin ? "Pinned to taskbar" : "Unpinned from taskbar");
     }
 
+    enum class Logout { Idle, Waiting, Decision };
+
     void logout() {
-        if (logout_pending_) return;
-        if (wm_.clients().empty()) { app_.quit(); return; }
-        for (const auto &window : wm_.clients()) wm_.close_window(window.get());
-        panel_.report("Signing out…");
-        logout_pending_ = true;
-        app_.set_timeout(2500, [this]() {
-            if (!logout_pending_) return;
-            logout_pending_ = false;
-            app_.quit();
+        if (logout_ != Logout::Idle) return show_remaining(true);
+        launcher_.dismiss();
+        session_.dismiss();
+        panel_.set_launcher_active(false);
+        panel_.set_session_active(false);
+        if (install_prompt_ && install_prompt_->is_visible()) install_dialog_->dismiss();
+        panel_.report("Signing out… Alt+Q for options");
+        wait_for_clients();
+        wm_.request_logout();
+        schedule_review();
+    }
+
+    void schedule_review() {
+        // Drain the current X event batch first: withdrawal and mapping a
+        // replacement window can happen together (including a modal picker).
+        if (review_timer_) return;
+        review_timer_ = app_.set_timeout(0, [this] {
+            review_timer_ = 0;
+            if (logout_ == Logout::Idle) return;
+            reap();
+            if (wm_.clients().empty()) {
+                // The backend limits events per pump. Do not miss a queued MapRequest.
+                if (XPending(backend_.display())) return schedule_review();
+                return app_.quit();
+            }
+            wm_.request_logout();
+            if (logout_ == Logout::Decision) remaining_.present(workarea_, false);
         });
+    }
+
+    void wait_for_clients() {
+        logout_ = Logout::Waiting;
+        if (remaining_.is_visible()) remaining_.hide();
+        restore_focus();
+        deadline_ = app_.set_timeout(2500, [this] { show_remaining(false); });
+    }
+
+    void show_remaining(bool focus) {
+        app_.cancel_timer(deadline_);
+        logout_ = Logout::Decision;
+        remaining_.present(workarea_, focus);
+    }
+
+    void cancel_logout() {
+        app_.cancel_timer(deadline_);
+        app_.cancel_timer(review_timer_);
+        review_timer_ = 0;
+        logout_ = Logout::Idle;
+        wm_.cancel_logout();
+        remaining_.hide();
+        restore_focus();
+        panel_.report("Logout cancelled");
     }
 
     void reap() {
         int status = 0;
         pid_t pid;
-        while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        for (;;) {
+            pid = waitpid(-1, &status, WNOHANG);
+            if (pid < 0 && errno == EINTR) continue;
+            if (pid <= 0) break;
             children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
             if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
                 panel_.report("The application could not be started");
@@ -274,13 +354,15 @@ private:
     PanelWindow panel_;
     LauncherWindow launcher_;
     SessionMenu session_;
+    LogoutWindow remaining_;
     std::unique_ptr<SzpontUI::Window> install_prompt_;
     std::shared_ptr<DialogPanel> install_dialog_;
     Rect workarea_;
     int panel_height_{0};
     std::vector<pid_t> children_;
     ConnectionId theme_connection_{0}, profile_connection_{0};
-    bool logout_pending_{false};
+    Logout logout_{Logout::Idle};
+    TimerId deadline_{0}, review_timer_{0};
 };
 
 } // namespace

@@ -454,6 +454,78 @@ void LauncherWindow::on_key_down(KeyEvent &event) {
     else if (event.keysym() == XK_Up) list_->move_selection(-1);
 }
 
+LogoutWindow::LogoutWindow(WindowManager &wm) : Window({1, 1}, "Log out"), wm_(wm),
+    list_(std::make_shared<ListBox>()), wait_(std::make_shared<Button>("Wait")),
+    cancel_(std::make_shared<Button>("Cancel logout")), force_(std::make_shared<Button>("Force quit all")) {
+    set_override_redirect(true);
+    set_visible(false);
+    add_child(list_);
+    add_child(wait_);
+    add_child(cancel_);
+    add_child(force_);
+    set_close_guard([this] { on_cancel(); return false; });
+    wait_->on_click.connect([this] { on_wait(); });
+    cancel_->on_click.connect([this] { on_cancel(); });
+    force_->on_click.connect([this] { on_force(); });
+    list_->on_activated.connect([this](int index) {
+        if (index < 0 || size_t(index) >= roots_.size()) return;
+        for (auto &entry : wm_.clients()) {
+            if (entry->client != roots_[index]) continue;
+            on_wait();
+            wm_.activate_family(entry.get());
+            return;
+        }
+    });
+}
+
+void LogoutWindow::present(Rect area, bool focus) {
+    std::vector<ListEntry> entries;
+    roots_.clear();
+    for (auto &entry : wm_.clients()) {
+        if (entry->owner) continue;
+        roots_.push_back(entry->client);
+        std::string detail = entry->logout_request == CloseRequest::Unsupported ? "No close protocol" :
+                             entry->logout_request == CloseRequest::Pending ? "Finish the dialog" : "Waiting for close";
+        entries.push_back({entry->title.empty() ? entry->app_id : entry->title, detail, {}});
+    }
+    list_->set_entries(std::move(entries), is_visible());
+    int pad = ui_px(12);
+    resize({std::min(ui_px(450), area.width - 2 * pad), std::min(ui_px(255), area.height - 2 * pad)});
+    set_position({area.right() - width() - pad, area.bottom() - height() - pad});
+    if (!is_visible()) {
+        show();
+        wait_->set_focus();
+        auto *handle = static_cast<X11WindowData *>(backend_handle());
+        if (handle) XRaiseWindow(X11Backend::instance().display(), handle->x_win);
+    }
+    if (focus) focus_popup(*this);
+}
+
+void LogoutWindow::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    int pad = ui_px(12), row = ThemeManager::instance().control_height();
+    int y = height() - pad - row, w = (width() - 4 * pad) / 3;
+    list_->set_bounds({pad, ui_px(60), width() - 2 * pad, y - pad - ui_px(60)});
+    int x = pad;
+    for (auto &button : {wait_, cancel_, force_}) {
+        button->set_bounds({x, y, w, row});
+        x += w + pad;
+    }
+}
+
+void LogoutWindow::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    painter.fill_rect({0, 0, width(), height()}, theme.surface());
+    painter.draw_text({ui_px(12), ui_px(6), width() - ui_px(24), ui_px(26)}, "Apps still open",
+                      theme.title_font(), theme.text_primary());
+    painter.draw_text({ui_px(12), ui_px(32), width() - ui_px(24), ui_px(22)},
+                      "Select an app to return. Forcing quit loses unsaved work.", theme.caption_font(), theme.danger());
+}
+
+void LogoutWindow::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) on_cancel();
+}
+
 SessionMenu::SessionMenu() : Window({200, 125}, "Session"),
     choices_(std::make_shared<ListBox>()) {
     set_override_redirect(true);

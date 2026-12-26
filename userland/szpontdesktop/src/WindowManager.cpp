@@ -604,22 +604,53 @@ void WindowManager::minimize_window(ClientWindow *window) {
 
 void WindowManager::close_window(ClientWindow *window) {
     if (!window) return;
+    if (!send_delete(*window) && !negotiating_) XKillClient(display_, window->client);
+    XFlush(display_);
+}
+
+void WindowManager::request_logout() {
+    negotiating_ = true;
+    // Keep the request on the managed window, not the reusable XID. A modal
+    // already open must finish before we ask its owner to close.
+    for (auto &entry : clients_) {
+        if (entry->owner || entry->modal || active_target(entry.get()) != entry.get() ||
+            entry->logout_request != CloseRequest::Pending) continue;
+        entry->logout_request = send_delete(*entry) ? CloseRequest::Requested : CloseRequest::Unsupported;
+    }
+    XFlush(display_);
+}
+
+void WindowManager::cancel_logout() {
+    negotiating_ = false;
+    for (auto &entry : clients_) entry->logout_request = CloseRequest::Pending;
+}
+
+void WindowManager::force_logout() {
+    if (!negotiating_) return;
+    for (auto &entry : clients_) {
+        XKillClient(display_, entry->client);
+        entry->logout_request = CloseRequest::Forced;
+    }
+    XFlush(display_);
+}
+
+bool WindowManager::send_delete(ClientWindow &window) {
     Atom *protocols = nullptr;
     int count = 0;
     Atom close = atom("WM_DELETE_WINDOW");
     bool supported = false;
-    if (XGetWMProtocols(display_, window->client, &protocols, &count)) {
+    if (XGetWMProtocols(display_, window.client, &protocols, &count)) {
         supported = std::find(protocols, protocols + count, close) != protocols + count;
         if (protocols) XFree(protocols);
     }
     if (supported) {
         XEvent event{};
-        event.xclient = {ClientMessage, 0, True, display_, window->client, atom("WM_PROTOCOLS"), 32, {}};
+        event.xclient = {ClientMessage, 0, True, display_, window.client, atom("WM_PROTOCOLS"), 32, {}};
         event.xclient.data.l[0] = close;
         event.xclient.data.l[1] = CurrentTime;
-        XSendEvent(display_, window->client, False, NoEventMask, &event);
-    } else XKillClient(display_, window->client);
-    XFlush(display_);
+        return XSendEvent(display_, window.client, False, NoEventMask, &event) != 0;
+    }
+    return false;
 }
 
 void WindowManager::remove(ClientWindow &window, bool destroyed) {

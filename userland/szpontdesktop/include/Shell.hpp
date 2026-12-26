@@ -83,6 +83,24 @@ private:
     std::shared_ptr<SzpontUI::ListBox> list_;
 };
 
+class LogoutWindow final : public SzpontUI::Window {
+public:
+    explicit LogoutWindow(WindowManager &wm);
+    void present(SzpontUI::Rect area, bool focus);
+    std::function<void()> on_wait, on_cancel, on_force;
+
+protected:
+    void on_resize(SzpontUI::ResizeEvent &event) override;
+    void on_paint(SzpontUI::Painter &painter) override;
+    void on_key_down(SzpontUI::KeyEvent &event) override;
+
+private:
+    WindowManager &wm_;
+    std::vector<unsigned long> roots_;
+    std::shared_ptr<SzpontUI::ListBox> list_;
+    std::shared_ptr<SzpontUI::Button> wait_, cancel_, force_;
+};
+
 class SessionMenu final : public SzpontUI::Window {
 public:
     SessionMenu();

@@ -52,11 +52,13 @@ public:
         text_->on_changed.connect([this]() { title(); update(); });
         text_->on_cursor.connect([this]() { update(status_rect_); });
         window_.set_close_guard([this]() {
-            if (!dirty() || allow_close_) {
-                if (picker_ && picker_->is_visible()) picker_->close();
-                return true;
-            }
-            confirm_discard([this]() { allow_close_ = true; window_.close(); });
+            if (dialog_->is_visible() || (picker_ && picker_->is_visible())) return false;
+            if (!dirty() || allow_close_) return true;
+            dialog_->present("Save changes before closing?",
+                document_.sync_pending ? "Folder sync failed. Save again to confirm your changes."
+                                       : "Discarding will lose your unsaved changes.",
+                "Save", [this]() { save_document(false, true); },
+                "Discard", [this]() { allow_close_ = true; window_.close(); });
             return false;
         });
     }
@@ -151,11 +153,11 @@ private:
         else choose_file(false);
     }
 
-    void choose_file(bool save) {
+    void choose_file(bool save, bool close_after = false) {
         if (picker_ && picker_->is_visible()) picker_->close();
         picker_ = std::make_shared<FilePicker>(save ? "Save Document" : "Open Document", save, document_.path, &window_);
-        picker_->on_path.connect([this, save](const std::string &selected) {
-            if (save) save_to(selected);
+        picker_->on_path.connect([this, save, close_after](const std::string &selected) {
+            if (save) save_to(selected, close_after);
             else open_file(selected);
         });
         picker_->show();
@@ -180,19 +182,22 @@ private:
         std::printf("[SzpontEdit] Document opened\n");
     }
 
-    void save_document(bool choose) {
-        if (choose || document_.path.empty()) choose_file(true);
-        else save_to(document_.path);
+    void save_document(bool choose, bool close_after = false) {
+        if (choose || document_.path.empty()) choose_file(true, close_after);
+        else save_to(document_.path, close_after);
     }
 
-    void save_to(const std::string &destination) {
+    void save_to(const std::string &destination, bool close_after) {
         Destination target(destination);
         bool confirm = destination != document_.path && target.state == FileResult::Ok;
-        auto write = [this, target = std::move(target)]() {
+        auto write = [this, close_after, target = std::move(target)]() {
             std::string error;
             auto result = document_.save(target, text_->text(), error);
             title();
-            if (result == StoreResult::Saved) status("Saved");
+            if (result == StoreResult::Saved) {
+                if (close_after) return window_.close();
+                status("Saved");
+            }
             else if (result == StoreResult::Conflict) status("Save conflict: " + error, true);
             else status(error, true);
             focus_editor();

@@ -45,7 +45,8 @@ class DialogPanel : public Widget {
 public:
     DialogPanel();
     void present(std::string title, std::string message, std::string action,
-                 std::function<void()> callback);
+                 std::function<void()> callback, std::string alternative = {},
+                 std::function<void()> alternate_callback = {});
     void dismiss();
     void arrange(Rect bounds) override;
     Signal<> on_dismissed;
@@ -59,6 +60,8 @@ private:
     std::string title_;
     std::string message_;
     std::function<void()> callback_;
+    std::function<void()> alternate_callback_;
+    std::shared_ptr<Button> alternative_;
     std::shared_ptr<Button> cancel_;
     std::shared_ptr<Button> confirm_;
 };

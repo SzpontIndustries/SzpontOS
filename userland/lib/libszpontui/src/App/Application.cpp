@@ -136,6 +136,7 @@ int Application::exec() {
             if (callback) callback();
             if (!running_) break;
         }
+        if (!running_) break;
         for (const auto &timer : timers_) {
             auto remaining = timer.next_fire - std::chrono::steady_clock::now();
             int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count());

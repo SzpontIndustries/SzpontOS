@@ -12,6 +12,7 @@
 namespace SzpontDesktop {
 
 enum class Placement { Floating, Left, Right, Maximized, Fullscreen };
+enum class CloseRequest { Pending, Requested, Unsupported, Forced };
 
 struct ClientWindow {
     Window client{None};
@@ -26,6 +27,7 @@ struct ClientWindow {
     ClientWindow *owner{nullptr};
     bool dialog{false};
     bool modal{false};
+    CloseRequest logout_request{CloseRequest::Pending};
 };
 
 class WindowManager {
@@ -39,6 +41,9 @@ public:
     void minimize_window(ClientWindow *window);
     void activate_window(ClientWindow *window);
     void close_window(ClientWindow *window);
+    void request_logout();
+    void cancel_logout();
+    void force_logout();
     ClientWindow *focused_client() const { return focused_; }
     ClientWindow *family_root(ClientWindow *window) const;
     void activate_family(ClientWindow *root);
@@ -50,6 +55,7 @@ public:
     std::function<void(int index)> on_quick_launch;
 
 private:
+    bool send_delete(ClientWindow &window);
     ClientWindow *find(Window id) const;
     ClientWindow *manage(Window id);
     void remove(ClientWindow &window, bool destroyed);
@@ -84,6 +90,7 @@ private:
     SzpontUI::Point drag_start_;
     SzpontUI::Rect drag_origin_;
     bool resizing_{false};
+    bool negotiating_{false};
     bool shape_{false};
     bool super_pressed_{false};
     bool super_alone_{false};

@@ -154,8 +154,16 @@ void ListBox::on_mouse_wheel(MouseEvent &event) {
 }
 
 DialogPanel::DialogPanel() : Widget("DialogPanel"),
+    alternative_(std::make_shared<Button>()),
     cancel_(std::make_shared<Button>("Cancel")), confirm_(std::make_shared<Button>()) {
     add_child(cancel_);
+    add_child(alternative_);
+    alternative_->set_visible(false);
+    alternative_->on_click.connect([this]() {
+        auto callback = std::move(alternate_callback_);
+        dismiss();
+        if (callback) callback();
+    });
     add_child(confirm_);
     cancel_->on_click.connect([this]() { dismiss(); });
     confirm_->set_style(ButtonStyle::Primary);
@@ -168,12 +176,17 @@ DialogPanel::DialogPanel() : Widget("DialogPanel"),
 }
 
 void DialogPanel::present(std::string title, std::string message, std::string action,
-                          std::function<void()> callback) {
+                          std::function<void()> callback, std::string alternative,
+                          std::function<void()> alternate_callback) {
     title_ = std::move(title);
     message_ = std::move(message);
     callback_ = std::move(callback);
+    alternate_callback_ = std::move(alternate_callback);
+    alternative_->set_text(std::move(alternative));
+    alternative_->set_visible(bool(alternate_callback_));
     confirm_->set_text(std::move(action));
     set_visible(true);
+    arrange(bounds());
     if (auto *win = window()) win->set_focus_scope(this);
     cancel_->set_focus();
     update();
@@ -188,6 +201,7 @@ void DialogPanel::dismiss() {
         win->set_focused_widget(nullptr);
     }
     callback_ = {};
+    alternate_callback_ = {};
     on_dismissed();
 }
 
@@ -199,8 +213,13 @@ void DialogPanel::arrange(Rect bounds) {
     int button_height = ThemeManager::instance().control_height();
     int x = card_.x + ui_px(20);
     int y = card_.bottom() - button_height - ui_px(16);
-    int button_width = (card_.width - ui_px(48)) / 2;
+    int count = alternate_callback_ ? 3 : 2;
+    int button_width = (card_.width - ui_px(40) - (count - 1) * ui_px(8)) / count;
     cancel_->set_bounds({x, y, button_width, button_height});
+    if (alternate_callback_) {
+        x += button_width + ui_px(8);
+        alternative_->set_bounds({x, y, button_width, button_height});
+    }
     confirm_->set_bounds({x + button_width + ui_px(8), y, button_width, button_height});
 }
 
