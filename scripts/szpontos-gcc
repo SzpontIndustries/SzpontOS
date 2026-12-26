@@ -4,7 +4,8 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 lib=${SZPONT_BUILD_DIR:-$root/build}/sysroot/usr/lib
 compiler=${SZPONT_CC:-$(command -v x86_64-elf-gcc || command -v x86_64-linux-gnu-gcc || echo gcc)}
 interp=${SZPONT_INTERP:-/lib/ld-szpontos-x86-64.so.1}
-args=()
+# Bash 3.2 treats an empty "${array[@]}" as unbound under set -u.
+args=(-no-pie)
 shared=false
 link=true
 skip=false
@@ -25,14 +26,27 @@ if ! $link || (($# == 0)); then
     exec "$compiler" "${@/#-pthread/-D_REENTRANT}"
 fi
 common=(-nostdlib "-B$lib/" "-L$lib")
+require_runtime() {
+    local file
+    for file in "$@"; do
+        if [[ ! -s $lib/$file || ! -r $lib/$file ]]; then
+            echo "szpontos-gcc: missing or unreadable runtime file: $lib/$file" >&2
+            exit 1
+        fi
+    done
+}
+require_runtime libc.so libm.so
+end=(-lc -lm -lgcc)
 if $shared; then
-    exec "$compiler" "${common[@]}" -no-pie -Wl,-shared,-z,undefs "${args[@]}" "$lib/dso_handle.o" -lc -lm -lgcc
+    require_runtime dso_handle.o
+    exec "$compiler" "${common[@]}" -Wl,-shared,-z,undefs "${args[@]}" "$lib/dso_handle.o" "${end[@]}"
 fi
+require_runtime crt0.o
 start=("$lib/crt0.o")
-end=()
 if [[ ${SZPONT_LANGUAGE:-c} == c++ ]]; then
+    require_runtime crti.o crtn.o libstdc++.so
     start+=("$lib/crti.o" "$("$compiler" -print-file-name=crtbegin.o)")
-    end+=("$("$compiler" -print-file-name=crtend.o)" "$lib/crtn.o" -lstdc++)
+    end=("$("$compiler" -print-file-name=crtend.o)" "$lib/crtn.o" -lstdc++ "${end[@]}")
 fi
-exec "$compiler" "${common[@]}" -no-pie "-Wl,--dynamic-linker=$interp,-z,now,-z,relro" \
-    "${start[@]}" "${args[@]}" "${end[@]}" -lc -lm -lgcc
+exec "$compiler" "${common[@]}" "-Wl,--dynamic-linker=$interp,-z,now,-z,relro" \
+    "${start[@]}" "${args[@]}" "${end[@]}"

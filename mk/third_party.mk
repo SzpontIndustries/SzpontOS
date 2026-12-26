@@ -110,13 +110,21 @@ $(LIBSTDCXX_A): $(LIBSTDCXX_SO)
 # ==============================================================================
 # GNU Ncurses (Cross-compiled via original Autotools)
 # ==============================================================================
-$(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure mk/third_party.mk $(PORT_ABI) $(SYSROOT_STAMP) | $(NCURSES_BUILD_DIR)
+$(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure third_party/ncurses/config.guess $(PORT_ABI) $(PORT_TOOLCHAIN) $(SYSROOT_STAMP) | $(NCURSES_BUILD_DIR)
 	@echo "  [CONF-NCURSES] Konfiguracja GNU Ncurses (Autotools cross-compile)..."
-	@cd $(NCURSES_BUILD_DIR) && \
-	../../../third_party/ncurses/configure \
+	@set -e; \
+	for file in crt0.o crti.o crtn.o dso_handle.o libc.so libm.so; do \
+	    path="$(SYSROOT_DIR)/usr/lib/$$file"; \
+	    test -r "$$path" && test -s "$$path" || { echo "  [ERR] Brak pliku sysroot: $$path" >&2; exit 1; }; \
+	done; \
+	build=$$(CC_FOR_BUILD="$(HOSTCC)" sh third_party/ncurses/config.guess); \
+	cd "$(NCURSES_BUILD_DIR)"; \
+	"$(ROOT_DIR)/third_party/ncurses/configure" \
+	    --build="$$build" \
 	    --host=x86_64-elf \
 	    --prefix=/usr \
-	    --with-build-cc=gcc \
+	    --with-build-cc="$(HOSTCC)" \
+	    --with-build-cpp="$(HOSTCC) -E" \
 	    --without-ada \
 	    --without-cxx \
 	    --without-tests \
@@ -134,13 +142,20 @@ $(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure mk/third_party.mk $
 	    --with-shared --without-normal --with-shlib-version=abi \
 	    --with-system-type=linux-gnu \
 	    CC="$(PORT_CC)" \
-	    CPP="$(CC) -E" \
+	    CPP="$(PORT_CC) -E" \
 	    AR="$(AR)" \
 	    RANLIB="$(RANLIB)" \
 	    CFLAGS="-O2 -ffreestanding -fno-builtin -isystem $(abspath $(SYSROOT_DIR))/usr/include -B$(abspath $(SYSROOT_DIR))/usr/lib" \
 	    CPPFLAGS="-nostdinc -isystem $(abspath $(SYSROOT_DIR))/usr/include" \
 	    LDFLAGS="-nostdlib -L$(abspath $(SYSROOT_DIR))/usr/lib -B$(abspath $(SYSROOT_DIR))/usr/lib" \
-	    LIBS="-lc"
+	    LIBS="-lc" || { \
+	        status=$$?; echo "  [ERR] $(NCURSES_BUILD_DIR)/config.log:" >&2; \
+	        awk '/^configure:[0-9]+: .*conftest/ { excerpt = "" } \
+	             { excerpt = excerpt $$0 ORS } \
+	             /^configure:[0-9]+: error:/ { exit } \
+	             END { printf "%s", excerpt }' config.log >&2 || :; \
+	        exit "$$status"; \
+	    }
 	@sed -i.bak 's/mkdir $$@/mkdir -p $$@/g' $(NCURSES_BUILD_DIR)/ncurses/Makefile && rm -f $(NCURSES_BUILD_DIR)/ncurses/Makefile.bak
 
 $(NCURSES_BUILD_DIR):

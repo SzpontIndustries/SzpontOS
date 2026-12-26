@@ -153,18 +153,18 @@ $(BUILD_DIR)/libc/dso_handle.o:
 # Sysroot Target (cross-compilation root for third-party libraries)
 # NOTE: SYSROOT_TP_SRCS (third-party header sources) are normal prereqs so a
 # sysroot stamped over not-yet-populated submodules refreshes exactly once.
-$(SYSROOT_STAMP): $(LIBC_A) $(CRT0_O) $(CRTI_O) $(CRTN_O) $(BUILD_DIR)/libc/dso_handle.o $(LIBM_A) $(LIBDL_A) $(LIBC_SO) $(LIBM_SO) $(LIBC_HEADERS) $(UAPI_HEADERS) $(SYSROOT_TP_SRCS)
+SYSROOT_RUNTIME := $(CRT0_O) $(CRTI_O) $(CRTN_O) $(BUILD_DIR)/libc/dso_handle.o \
+                   $(LIBC_A) $(LIBM_A) $(LIBDL_A) $(LIBC_SO) $(LIBM_SO)
+$(SYSROOT_STAMP): $(SYSROOT_RUNTIME) $(LIBC_HEADERS) $(UAPI_HEADERS) $(SYSROOT_TP_SRCS) $(ROOT_DIR)/libc/Makefile
 	@mkdir -p $(SYSROOT_DIR)/usr/include $(SYSROOT_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib/pkgconfig $(SYSROOT_DIR)/usr/share/pkgconfig $(SYSROOT_DIR)/usr/share/xcb $(SYSROOT_DIR)/usr/include/libdrm $(SYSROOT_DIR)/usr/include/drm $(SYSROOT_DIR)/usr/include/libxcvt $(SYSROOT_DIR)/usr/include/pixman-1 $(SYSROOT_DIR)/usr/include/X11/Xtrans $(SYSROOT_DIR)/usr/include/X11/extensions
 	@cp -R $(ROOT_DIR)/libc/include/. $(SYSROOT_DIR)/usr/include/
 	@if [ -d $(ROOT_DIR)/kernel/include/uapi ]; then cp -R $(ROOT_DIR)/kernel/include/uapi/. $(SYSROOT_DIR)/usr/include/; fi
-	@cp -f $(LIBC_A) $(CRT0_O) $(CRTI_O) $(CRTN_O) $(BUILD_DIR)/libc/dso_handle.o $(LIBM_A) $(LIBDL_A) $(SYSROOT_DIR)/usr/lib/ 2>/dev/null || true
-	@cp -f $(BUILD_DIR)/libc/dso_handle.o $(SYSROOT_DIR)/usr/lib/dso_handle.o 2>/dev/null || true
-	@cp -f $(LIBC_SO) $(LIBM_SO) $(SYSROOT_DIR)/usr/lib/ 2>/dev/null || true
-	@$(AR) rcs $(SYSROOT_DIR)/usr/lib/libpthread.a 2>/dev/null || true
-	@ln -sf libc.so $(SYSROOT_DIR)/usr/lib/libpthread.so 2>/dev/null || true
-	@ln -sf libc.so $(ROOTFS_DIR)/lib/libpthread.so 2>/dev/null || true
-	@$(AR) rcs $(SYSROOT_DIR)/usr/lib/librt.a 2>/dev/null || true
-	@ln -sf libc.so $(SYSROOT_DIR)/usr/lib/librt.so 2>/dev/null || true
+	@cp -f $(SYSROOT_RUNTIME) $(SYSROOT_DIR)/usr/lib/
+	@$(AR) rcs $(SYSROOT_DIR)/usr/lib/libpthread.a
+	@ln -sf libc.so $(SYSROOT_DIR)/usr/lib/libpthread.so
+	@ln -sf libc.so $(ROOTFS_DIR)/lib/libpthread.so
+	@$(AR) rcs $(SYSROOT_DIR)/usr/lib/librt.a
+	@ln -sf libc.so $(SYSROOT_DIR)/usr/lib/librt.so
 	@cp -R $(ROOT_DIR)/third_party/xorgproto/include/. $(SYSROOT_DIR)/usr/include/ 2>/dev/null || true
 	@if [ -f $(ROOT_DIR)/third_party/xorgproto/include/X11/Xpoll.h.in ]; then \
 	    sed -e 's|@USE_FDS_BITS@|fds_bits|g' $(ROOT_DIR)/third_party/xorgproto/include/X11/Xpoll.h.in > $(SYSROOT_DIR)/usr/include/X11/Xpoll.h; \
