@@ -228,15 +228,18 @@ struct ext2_context {
     uint8_t buf[];
 };
 
-static ext2_result_t prepare(layout_t p, bool home, ext2_context_t **out) {
+static ext2_result_t prepare(layout_t p, bool home, const uint8_t saved[16], ext2_context_t **out) {
     if (!out) return EXT2_INVALID_PLAN;
     ext2_geometry_t g;
     ext2_result_t rc = partition_geometry(p, home, &g);
     if (rc != EXT2_OK) return rc;
     uint8_t uuid[16];
-    if (getentropy(uuid, sizeof(uuid))) return EXT2_ENTROPY;
-    uuid[6] = (uuid[6] & 0x0f) | 0x40;
-    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    if (saved) memcpy(uuid, saved, sizeof(uuid));
+    else {
+        if (getentropy(uuid, sizeof(uuid))) return EXT2_ENTROPY;
+        uuid[6] = (uuid[6] & 0x0f) | 0x40;
+        uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    }
     size_t capacity = (3UL + g.descriptor_blocks) * BLOCK;
     if (capacity < CHUNK) capacity = CHUNK;
     ext2_context_t *ctx = malloc(sizeof(*ctx) + capacity + BLOCK);
@@ -251,18 +254,16 @@ static ext2_result_t prepare(layout_t p, bool home, ext2_context_t **out) {
 }
 
 ext2_result_t install_ext2_prepare(layout_t p, ext2_context_t **out) {
-    return prepare(p, false, out);
+    return prepare(p, false, NULL, out);
 }
 
 ext2_result_t install_ext2_resume(layout_t p, const uint8_t uuid[16], ext2_context_t **out) {
     if (!uuid || !memcmp(uuid, (uint8_t[16]){0}, 16)) return EXT2_INVALID_PLAN;
-    ext2_result_t rc = prepare(p, false, out);
-    if (rc == EXT2_OK) memcpy((*out)->uuid, uuid, 16);
-    return rc;
+    return prepare(p, false, uuid, out);
 }
 
 ext2_result_t install_ext2_prepare_home(layout_t p, ext2_context_t **out) {
-    return prepare(p, true, out);
+    return prepare(p, true, NULL, out);
 }
 
 void install_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]) {
@@ -301,6 +302,19 @@ static ext2_result_t format_partition(int fd, ext2_context_t *ctx, int disk) {
 
 ext2_result_t install_ext2_write_prepared_disk(int fd, ext2_context_t *ctx) {
     return format_partition(fd, ctx, 1);
+}
+
+ext2_result_t install_ext2_verify_initial(int fd, layout_t p, bool home, const uint8_t uuid[16]) {
+    if (!uuid || !memcmp(uuid, (uint8_t[16]){0}, 16)) return EXT2_INVALID_PLAN;
+    ext2_context_t *ctx;
+    ext2_result_t rc = prepare(p, home, uuid, &ctx);
+    if (rc != EXT2_OK) return rc;
+    uint8_t *primary = ctx->buf + ctx->capacity;
+    rc = metadata(fd, ctx->base, ctx->geometry, uuid, ctx->buf, primary, 1);
+    /* metadata() skips block zero: it is the formatter's last publication. */
+    if (rc == EXT2_OK) rc = transfer(fd, ctx->base, primary, BLOCK, 1);
+    free(ctx);
+    return rc;
 }
 
 static ext2_result_t write_root(int fd, layout_t plan, int disk) {

@@ -75,8 +75,11 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
 
 install_error_t install_repair_fresh_esp(const install_repair_t *op, const install_manifest_t *manifest, uint32_t serial) {
     install_result_t *r = op->result;
-    if (!manifest || r->recovery.state != RECOVERY_FRESH_ESP || r->recovery.record != RECORD_FRESH ||
-        !op->expected_recovery || op->expected_recovery->allowed != RECOVER_ESP) return INSTALL_UNSAFE;
+    if (!manifest || (r->recovery.state != RECOVERY_FRESH_ESP && r->recovery.state != RECOVERY_FRESH_PREPARING) ||
+        r->recovery.record != RECORD_FRESH || !op->expected_recovery ||
+        (r->recovery.state == RECOVERY_FRESH_ESP && op->expected_recovery->allowed != RECOVER_ESP) ||
+        (r->recovery.state == RECOVERY_FRESH_PREPARING && op->expected_recovery->allowed != RECOVER_RESUME))
+        return INSTALL_UNSAFE;
     op->stage(op->context, STAGE_PREPARE_ESP);
     esp_image_t *image = NULL;
     r->cause.esp = install_esp_prepare_image(r->plan, serial, op->files, INSTALL_BOOT_FILES + 1, &image);

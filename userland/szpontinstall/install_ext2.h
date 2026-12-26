@@ -47,6 +47,8 @@ ext2_result_t install_ext2_prepare_home(layout_t plan, ext2_context_t **out);
 void install_ext2_uuid(const ext2_context_t *ctx, uint8_t out[16]);
 void install_ext2_release(ext2_context_t *ctx);
 ext2_result_t install_ext2_write_prepared_disk(int fd, ext2_context_t *ctx);
+/* Compare all formatter-owned blocks, including the empty directory. */
+ext2_result_t install_ext2_verify_initial(int fd, layout_t plan, bool home, const uint8_t uuid[16]);
 
 /* Format the planned root partition in an exact-size O_RDWR regular image.
  * I/O errors may leave partial metadata. The caller owns the descriptor. */

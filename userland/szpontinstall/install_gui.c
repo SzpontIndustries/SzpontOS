@@ -10,6 +10,11 @@ install_gui_recovery_view_t install_gui_describe(const install_recovery_t *c) {
     static const char *const records[] = {"unchecked", "empty", "invalid", "SZKEEP02", "SZDONE02", "SZFRES01"};
     install_gui_recovery_view_t v = {.state = "Unknown or conflicting installation"};
     switch (c->state) {
+    case RECOVERY_FRESH_PREPARING:
+        v.state = "Empty Ext2 volumes verified";
+        v.action = "Finish and resume";
+        v.effects = "Finish ESP if needed and resume copying with the saved account and profile. Keep GPT and Ext2 UUIDs.";
+        break;
     case RECOVERY_FRESH_ESP:
         v.state = "Fresh installation needs ESP repair";
         v.action = "Repair ESP first";
@@ -62,6 +67,8 @@ install_gui_recovery_view_t install_gui_describe(const install_recovery_t *c) {
     }
     if (!c->allowed) v.action = NULL;
     if (!v.action) v.effects = c->state == RECOVERY_VERIFIED ? "Remove the ISO and restart to boot from disk." :
+        c->state == RECOVERY_INCOMPLETE && c->record == RECORD_FRESH ?
+        "Ext2 formatting incomplete or volume changed. Back up data and explicitly start a new installation." :
         "No recovery writes allowed. Check the installation media and inspect again.";
     snprintf(v.checks, sizeof(v.checks), "Profile: %s    Manifest: %s    ESP: %s    Commit: %s",
              !c->profile_known ? "unknown" : c->profile == PROFILE_DESKTOP ? "Desktop" : "CLI",

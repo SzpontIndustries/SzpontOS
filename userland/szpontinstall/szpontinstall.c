@@ -545,7 +545,8 @@ static int recover_disk(const char *disk, install_operation_t operation) {
         "fresh installation verified, commit pending", "runtime repair available",
         "reinstallation committed, ESP repair required before cleanup",
         "ESP and runtime damaged, repair ESP first",
-        "fresh installation interrupted, ESP repair required"};
+        "fresh installation interrupted, ESP repair required",
+        "empty Ext2 volumes verified, safe to finish preparation and resume copying"};
     static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02", "SZFRES01"};
     static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
     device_t *devices = NULL;
@@ -587,7 +588,10 @@ static int recover_disk(const char *disk, install_operation_t operation) {
                           c.allowed == RECOVER_RESUME ? "--recover-resume" : "--recover-cleanup", disk);
     else puts("Allowed recovery writes: none.");
     if (c.state == RECOVERY_UNCHANGED) printf("Check installation readiness: szpontinstall --preflight --disk %s\n", disk);
-    if (c.state == RECOVERY_INCOMPLETE) puts("Back up data before starting a new installation.");
+    if (c.state == RECOVERY_INCOMPLETE) {
+        if (c.record == RECORD_FRESH) puts("Ext2 formatting incomplete or volume changed. Recovery cannot reformat it.");
+        puts("Back up data before explicitly starting a new installation.");
+    }
     if (c.state == RECOVERY_VERIFIED) puts("Remove the ISO and reboot.");
     if (!result.error && operation) {
         if (c.allowed != (unsigned)operation) {
@@ -595,7 +599,8 @@ static int recover_disk(const char *disk, install_operation_t operation) {
             free(devices);
             return 1;
         }
-        puts(c.state == RECOVERY_FRESH ? "Resume copying the fresh installation without repartitioning or formatting." :
+        puts(c.state == RECOVERY_FRESH_PREPARING ? "Finish ESP if needed and resume copying with the saved account and profile. No Ext2 reformat." :
+             c.state == RECOVERY_FRESH ? "Resume copying the fresh installation without repartitioning or formatting." :
              c.state == RECOVERY_FRESH_COMMIT ? "Verify and publish the fresh installation commit without copying." :
              operation == RECOVER_ESP ? "Replace only the contents of the EFI system partition." :
              operation == RECOVER_RUNTIME ? "Repair runtime only. Keep GPT, ESP, accounts, settings and /home." :

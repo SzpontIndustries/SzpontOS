@@ -136,8 +136,12 @@ struct szpont_fresh_header {
 /* Same pin and empty journal as RESERVE_RUNTIME, but read-only mounts.
  * After unmount, REINSTALL_ESP is the only permitted transition. */
 #define SZPONT_BLK_RESERVE_RUNTIME_ESP 0x1305UL
-/* Terminal transition from FRESH_RECLAIM (NULL argument). Only the pinned
- * ESP may be written; release and reclaim before advancing the journal. */
+/* Terminal for FRESH_RECLAIM. Only the pinned ESP may be written. */
 #define SZPONT_BLK_FRESH_ESP 0x1306UL
+/* PREPARE takes a fresh pin and admits PREPARING only, without mounts.
+ * Optional ESP repair, then PUBLISH permits one PREPARING -> COPYING
+ * sector update. RESUME rechecks COPYING before private deployment. */
+#define SZPONT_BLK_FRESH_PUBLISH 0x1307UL
+#define SZPONT_BLK_FRESH_PREPARE 0x1308UL
 
 #endif

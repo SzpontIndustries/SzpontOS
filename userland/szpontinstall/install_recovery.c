@@ -77,6 +77,7 @@ install_operation_t install_recovery_operation(install_recovery_state_t state) {
     case RECOVERY_ESP_THEN_RUNTIME:
     case RECOVERY_REINSTALL_ESP:
     case RECOVERY_REPAIRABLE: return RECOVER_ESP;
+    case RECOVERY_FRESH_PREPARING: return RECOVER_RESUME;
     case RECOVERY_RUNTIME: return RECOVER_RUNTIME;
     default: return RECOVER_NONE;
     }

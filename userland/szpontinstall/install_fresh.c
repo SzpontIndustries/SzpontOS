@@ -66,12 +66,14 @@ install_error_t install_fresh_load(const install_repair_t *op, fresh_record_t *j
     }
     c->profile = j->data.binding.profile;
     c->profile_known = true;
-    if (h->phase == SZPONT_FRESH_PREPARING) {
+    bool preparing = h->phase == SZPONT_FRESH_PREPARING;
+    bool volumes_match = !memcmp(h->identity.root_uuid, c->root_uuid, 16) &&
+                         !memcmp(h->identity.home_uuid, c->home_uuid, 16);
+    if (preparing && !volumes_match) {
         c->state = RECOVERY_INCOMPLETE;
         return op->expected_recovery ? INSTALL_CHANGED : op->revalidate(op->context);
     }
-    if ((h->phase != SZPONT_FRESH_COPYING && h->phase != SZPONT_FRESH_COMMITTING) ||
-        memcmp(h->identity.root_uuid, c->root_uuid, 16) || memcmp(h->identity.home_uuid, c->home_uuid, 16))
+    if (!volumes_match || (!preparing && h->phase != SZPONT_FRESH_COPYING && h->phase != SZPONT_FRESH_COMMITTING))
         return INSTALL_CHANGED;
     op->stage(op->context, STAGE_SOURCE);
     *manifest = install_manifest_load(c->profile);
@@ -115,6 +117,48 @@ static bool verify_esp(const install_repair_t *op, uint32_t serial) {
     return r->cause.esp == ESP_OK;
 }
 
+/* PREPARE pins both GPT copies, all partition identities and UUIDs. No
+ * mount or Ext2 write is possible while comparing the formatter's output. */
+static install_error_t finish_preparation(const install_repair_t *op, fresh_record_t *j,
+                                          const install_manifest_t *manifest) {
+    install_result_t *r = op->result;
+    install_recovery_t *c = &r->recovery;
+    layout_t p = r->plan;
+    int fd = op->reservation;
+    op->stage(op->context, STAGE_INSPECT);
+    ext2_result_t ext = install_ext2_verify_initial(fd, p, false, c->root_uuid);
+    if (ext == EXT2_OK && p.home_end) ext = install_ext2_verify_initial(fd, p, true, c->home_uuid);
+    if (ext == EXT2_MISMATCH) {
+        c->state = RECOVERY_INCOMPLETE;
+        return op->expected_recovery ? INSTALL_CHANGED : op->revalidate(op->context);
+    }
+    if (ext != EXT2_OK) {
+        r->cause.ext2 = ext;
+        return INSTALL_EXT2_ERROR;
+    }
+    if (!verify_esp(op, j->data.esp_serial) && c->esp != CHECK_MISMATCH) return INSTALL_ESP_ERROR;
+    c->state = RECOVERY_FRESH_PREPARING;
+    c->commit = IDENTITY_MISSING;
+    if (op->revalidate(op->context) || !install_recovery_authorized(op)) return INSTALL_CHANGED;
+    if (!op->expected_recovery) return INSTALL_OK;
+    if (c->esp == CHECK_MISMATCH) {
+        install_error_t error = install_repair_fresh_esp(op, manifest, j->data.esp_serial);
+        if (error) return error;
+        if (!verify_esp(op, j->data.esp_serial)) return INSTALL_ESP_ERROR;
+        if (!op->checkpoint(op->context)) return INSTALL_CHANGED;
+    }
+    op->stage(op->context, STAGE_REVALIDATE);
+    uint8_t current[INSTALL_GPT_MAX];
+    if (!install_manifest_current(manifest, c->profile)) return INSTALL_SOURCE;
+    if (op->revalidate(op->context) || !matches(fd, j) || install_repair_read_gpt(fd, p, current) ||
+        memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector)) return INSTALL_CHANGED;
+    op->stage(op->context, STAGE_PUBLISH);
+    if (ioctl(fd, SZPONT_BLK_FRESH_PUBLISH, NULL)) return INSTALL_RESERVATION;
+    r->state = DISK_INCOMPLETE;
+    if (!install_fresh_publish(fd, j, SZPONT_FRESH_COPYING)) return INSTALL_METADATA;
+    return ioctl(fd, SZPONT_BLK_FRESH_RESUME, NULL) ? INSTALL_RESERVATION : INSTALL_OK;
+}
+
 install_error_t install_fresh_execute(const install_repair_t *op, fresh_record_t *j, const install_manifest_t *manifest,
                                       install_target_t *target, deploy_progress_t progress, bool recovering) {
     install_result_t *r = op->result;
@@ -122,7 +166,8 @@ install_error_t install_fresh_execute(const install_repair_t *op, fresh_record_t
     int fd = op->reservation;
     transaction_t tx = {op, j};
     struct szpont_blk_fresh pin = j->data.header.identity;
-    bool copying = j->data.header.phase == SZPONT_FRESH_COPYING;
+    bool preparing = j->data.header.phase == SZPONT_FRESH_PREPARING;
+    bool copying = preparing || j->data.header.phase == SZPONT_FRESH_COPYING;
     install_root_t root = {.reservation = fd, .binding = j->data.binding, .config = &j->data.config,
         .account = &j->data.administrator, .published = published, .commit_context = &tx,
         .before_commit = copying ? seal : NULL, .resume_copy = recovering && copying};
@@ -135,9 +180,14 @@ install_error_t install_fresh_execute(const install_repair_t *op, fresh_record_t
         pin.map.generation = c->generation;
         pin.map.write_generation = c->write_generation;
         op->stage(op->context, STAGE_RESERVE);
-        if (ioctl(fd, SZPONT_BLK_FRESH_RECLAIM, &pin)) return INSTALL_RESERVATION;
+        if (ioctl(fd, preparing ? SZPONT_BLK_FRESH_PREPARE : SZPONT_BLK_FRESH_RECLAIM, &pin)) return INSTALL_RESERVATION;
         if (!matches(fd, j)) return INSTALL_CHANGED;
         if (install_target_create(target)) return INSTALL_TARGET;
+    }
+    if (recovering && preparing) {
+        install_error_t error = finish_preparation(op, j, manifest);
+        if (error || !op->expected_recovery) return error;
+    } else if (recovering) {
         if (!verify_esp(op, j->data.esp_serial) && c->esp != CHECK_MISMATCH) return INSTALL_ESP_ERROR;
         root.inspect_for_esp = c->esp == CHECK_MISMATCH;
         c->commit = install_fresh_marker(r->root_path, &root, target, manifest);

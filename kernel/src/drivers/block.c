@@ -255,6 +255,8 @@ bool block_claim_mount_mode(block_device_t *dev, file_descriptor_t *reservation,
                      !mounted_range(dev, 0, dev->sector_count * dev->sector_size);
     if (reservation) {
         bool mountable = (disk->fresh && disk->reinstall_phase != SZPONT_BLK_FRESH_SEAL &&
+                          disk->reinstall_phase != SZPONT_BLK_FRESH_PREPARE &&
+                          disk->reinstall_phase != SZPONT_BLK_FRESH_PUBLISH &&
                           disk->reinstall_phase != SZPONT_BLK_FRESH_CLEANUP &&
                           disk->reinstall_phase != SZPONT_BLK_FRESH_ESP &&
                           disk->reinstall_phase != SZPONT_BLK_REINSTALL_ESP) ||
@@ -614,15 +616,18 @@ static int fresh_record_locked(block_device_t *disk, const struct szpont_blk_fre
     if (!rc) {
         struct szpont_blk_fresh identity = *pin;
         identity.map.generation = identity.map.write_generation = 0;
+        bool preparing = h->phase == SZPONT_FRESH_PREPARING;
         bool copying = h->phase == SZPONT_FRESH_COPYING;
         bool committing = h->phase == SZPONT_FRESH_COMMITTING;
         bool need_copy = phase == SZPONT_BLK_FRESH_START || phase == SZPONT_BLK_FRESH_SEAL ||
                          phase == SZPONT_BLK_FRESH_RESUME;
-        if (memcmp(h->magic, SZPONT_FRESH_MAGIC, 8) || h->reserved || !memcmp(h->operation, (uint8_t[16]){0}, 16) ||
-            memcmp(&identity, &h->identity, sizeof(identity)) ||
-            !((phase == SZPONT_BLK_FRESH_RECLAIM || phase == SZPONT_BLK_FRESH_ESP) ?
-              copying || committing : need_copy ? copying : committing)) rc = -22;
-        else if (phase == SZPONT_BLK_FRESH_START || phase == SZPONT_BLK_FRESH_RECLAIM)
+        bool need_prepare = phase == SZPONT_BLK_FRESH_PREPARE || phase == SZPONT_BLK_FRESH_PUBLISH ||
+                            (phase == SZPONT_BLK_FRESH_ESP && disk->reinstall_phase == SZPONT_BLK_FRESH_PREPARE);
+        bool valid = need_prepare ? preparing : need_copy ? copying :
+                     (phase == SZPONT_BLK_FRESH_RECLAIM || phase == SZPONT_BLK_FRESH_ESP) ? copying || committing : committing;
+        if (!valid || memcmp(h->magic, SZPONT_FRESH_MAGIC, 8) || h->reserved ||
+            !memcmp(h->operation, (uint8_t[16]){0}, 16) || memcmp(&identity, &h->identity, sizeof(identity))) rc = -22;
+        else if (phase == SZPONT_BLK_FRESH_START || phase == SZPONT_BLK_FRESH_RECLAIM || phase == SZPONT_BLK_FRESH_PREPARE)
             memcpy(operation, h->operation, 16);
         else if (memcmp(h->operation, disk->fresh_operation, 16)) rc = -11;
     }
@@ -636,7 +641,7 @@ int block_fresh_transition(file_descriptor_t *file, unsigned long phase, const s
     int rc = reservation_access(file, disk);
     if (rc) return rc;
     bool runtime = phase == SZPONT_BLK_RESERVE_RUNTIME || phase == SZPONT_BLK_RESERVE_RUNTIME_ESP;
-    bool reclaim = phase == SZPONT_BLK_FRESH_RECLAIM || runtime;
+    bool reclaim = phase == SZPONT_BLK_FRESH_RECLAIM || phase == SZPONT_BLK_FRESH_PREPARE || runtime;
     bool start = phase == SZPONT_BLK_FRESH_START;
     uint8_t operation[16] = {0};
     if ((file->flags & 3) != O_RDWR || !!pin != (phase == SZPONT_BLK_FRESH_DEPLOY || reclaim || start)) return -22;
@@ -661,6 +666,10 @@ int block_fresh_transition(file_descriptor_t *file, unsigned long phase, const s
         if (!pin || !((old == SZPONT_BLK_FRESH_RECLAIM && (phase == SZPONT_BLK_FRESH_RESUME ||
                        phase == SZPONT_BLK_FRESH_ESP ||
                        phase == SZPONT_BLK_FRESH_COMMIT || phase == SZPONT_BLK_FRESH_FINAL)) ||
+                      (old == SZPONT_BLK_FRESH_PREPARE && phase == SZPONT_BLK_FRESH_ESP) ||
+                      ((old == SZPONT_BLK_FRESH_PREPARE || old == SZPONT_BLK_FRESH_ESP) &&
+                       phase == SZPONT_BLK_FRESH_PUBLISH) ||
+                      (old == SZPONT_BLK_FRESH_PUBLISH && phase == SZPONT_BLK_FRESH_RESUME) ||
                       (old == SZPONT_BLK_FRESH_DEPLOY && phase == SZPONT_BLK_FRESH_SEAL) ||
                       (old == SZPONT_BLK_FRESH_SEAL && phase == SZPONT_BLK_FRESH_COMMIT) ||
                       (old == SZPONT_BLK_FRESH_FINAL && phase == SZPONT_BLK_FRESH_CLEANUP) ||
@@ -856,7 +865,7 @@ static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t o
         uint64_t end = first + disk->reinstall_esp->sector_count * disk->sector_size;
         if (!file || dev != disk || !inside(offset, size, first, end)) rc = -13;
     } else if (disk->layout_pid && disk->reinstall_phase) {
-        bool seal = disk->reinstall_phase == SZPONT_BLK_FRESH_SEAL;
+        bool seal = disk->reinstall_phase == SZPONT_BLK_FRESH_SEAL || disk->reinstall_phase == SZPONT_BLK_FRESH_PUBLISH;
         bool clear = disk->reinstall_phase == SZPONT_BLK_FRESH_CLEANUP;
         if (!disk->fresh || dev != disk || (!seal && !clear) ||
             offset != (off_t)(disk->reinstall_esp->start_lba * disk->sector_size - SZPONT_REINSTALL_JOURNAL_BYTES) ||
@@ -917,15 +926,17 @@ static ssize_t byte_io(block_device_t *dev, off_t offset, size_t size, uint8_t *
     int rc = 0;
     if (writing) {
         rc = check_raw_write(dev, file, offset, size);
-        if (!rc && dev->reinstall_phase == SZPONT_BLK_FRESH_SEAL) {
-            /* Sealing only changes the checksum and advances COPYING once. */
+        if (!rc && (dev->reinstall_phase == SZPONT_BLK_FRESH_SEAL ||
+                    dev->reinstall_phase == SZPONT_BLK_FRESH_PUBLISH)) {
+            bool publish = dev->reinstall_phase == SZPONT_BLK_FRESH_PUBLISH;
+            /* Only the checksum and phase may change, once. */
             struct szpont_fresh_header *h = kmalloc(sector);
             if (!h) rc = -12;
             else {
                 rc = block_read_locked(dev, offset / sector, 1, h);
-                if (!rc && h->phase != SZPONT_FRESH_COPYING) rc = -13;
+                if (!rc && h->phase != (publish ? SZPONT_FRESH_PREPARING : SZPONT_FRESH_COPYING)) rc = -13;
                 if (!rc) {
-                    h->phase = SZPONT_FRESH_COMMITTING;
+                    h->phase = publish ? SZPONT_FRESH_COPYING : SZPONT_FRESH_COMMITTING;
                     memcpy(h->checksum, buf, 32);
                     if (memcmp(h, buf, sector)) rc = -13;
                 }
