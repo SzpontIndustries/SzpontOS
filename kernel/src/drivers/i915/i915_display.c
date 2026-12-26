@@ -156,8 +156,7 @@ static void init_blitter(i915_device_t *dev, size_t bytes) {
         if (dev->shadow.cpu[0] == FB_COLOR_BG && dev->shadow.cpu[last] == FB_COLOR_BG) return;
     }
     /* Never reuse the destination of a potentially outstanding command. */
-    dev->bcs.wedged = !i915_ring_stop(dev);
-    if (!dev->bcs.wedged) __atomic_store_n(&dev->bcs.reading, 0, __ATOMIC_RELEASE);
+    if (!dev->bcs.wedged) dev->bcs.wedged = !i915_ring_stop(dev);
 }
 
 bool i915_display_init(i915_device_t *dev) {
@@ -231,9 +230,11 @@ int i915_present(uint32_t offset, uint32_t pitch) {
             if (!i915_copy(dev, dst->offset, offset, pitch, 0, 0, w, h)) {
                 i915_flush_range(dst->cpu, (size_t)dev->pitch * h);
                 copied = true;
-            } else if (dev->bcs.wedged) {
-                dst = &dev->console;
-                klog_err("i915: BLT timeout; quarantining shadow and using CPU scanout");
+            } else {
+                /* Only a confirmed stop makes the shadow safe to overwrite. */
+                if (dev->bcs.wedged) dst = &dev->console;
+                klog_err("i915: BLT failed; using CPU scanout%s",
+                         dev->bcs.wedged ? " with quarantined shadow" : "");
             }
         }
     }

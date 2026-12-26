@@ -81,12 +81,15 @@ bool i915_ring_stop(i915_device_t *dev) {
 
 /* Boot or DRM's sleepable KMS lock serializes submissions. One synchronous
  * request per cacheline-aligned slot keeps packets from straddling wrap. */
-int i915_submit(i915_device_t *dev, const uint32_t *commands, unsigned count) {
+int i915_submit(i915_device_t *dev, const uint32_t *commands, unsigned count,
+                uint32_t src, uint32_t dst) {
     i915_ring_t *r = &dev->bcs;
     if (!r->programmed || r->wedged || count > 8) return -5;
     uint32_t *slot = r->storage.cpu + r->tail / 4;
     volatile uint32_t *hws = r->storage.cpu + I915_RING_BUFFER_SIZE / 4;
-    uint32_t seq = ++r->seqno;
+    /* Keep a full-width software ticket across hardware breadcrumb wrap. */
+    uint64_t ticket = ++r->seqno;
+    uint32_t seq = (uint32_t)ticket;
     memset(slot, 0, SLOT_BYTES);
     uint32_t *cs = slot;
     /* Invalidate cached translations before reading a recycled BO. */
@@ -108,6 +111,7 @@ int i915_submit(i915_device_t *dev, const uint32_t *commands, unsigned count) {
     *cs++ = 0;
     *cs++ = 0;
     r->tail = (r->tail + SLOT_BYTES) % I915_RING_BUFFER_SIZE;
+    i915_blt_publish(dev, ticket, src, dst);
     __asm__ volatile("mfence" ::: "memory");
     i915_write32(BCS_TAIL, r->tail);
     i915_posting_read(BCS_TAIL);
@@ -115,11 +119,15 @@ int i915_submit(i915_device_t *dev, const uint32_t *commands, unsigned count) {
     do {
         if (hws[I915_GEM_HWS_INDEX] == seq && (i915_read32(BCS_HEAD) & HEAD_ADDR) == r->tail) {
             __asm__ volatile("mfence" ::: "memory");
+            i915_blt_finish(dev, ticket, false);
             return 0;
         }
         if (dev->active && rtc_get_monotonic_ns() - start > 50000) thread_sleep(1);
         else __asm__ volatile("pause");
     } while (rtc_get_monotonic_ns() - start < 100000000);
-    r->wedged = true;
+    /* A confirmed stop releases DMA ownership, but cannot turn a missing
+     * breadcrumb into success. Never restart this engine after a timeout. */
+    r->wedged = !i915_ring_stop(dev);
+    i915_blt_finish(dev, ticket, true);
     return -110;
 }

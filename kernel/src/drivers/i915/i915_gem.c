@@ -18,6 +18,7 @@ int i915_gem_init(i915_device_t *dev) {
     if (!dev)
         return -1;
 
+    wait_queue_init(&dev->bcs.completion);
     spinlock_acquire(&dev->lock);
     memset(dev->bos, 0, sizeof(dev->bos));
     dev->num_bos = 0;
@@ -205,22 +206,55 @@ int i915_gem_set_domain(i915_device_t *dev, struct drm_i915_gem_set_domain *args
 
 int i915_gem_wait(i915_device_t *dev, struct drm_i915_gem_wait *args) {
     if (!args || args->flags) return -22;
+    uint64_t start = rtc_get_monotonic_ns();
+    bool finite = args->timeout_ns >= 0;
+    uint64_t limit = (uint64_t)args->timeout_ns;
+    /* intel_ioctl holds the DRM reference across the entire wait. */
     i915_gem_bo_t *bo = i915_gem_find(dev, args->handle);
     if (!bo) return -2;
-    uint64_t start = rtc_get_monotonic_ns();
-    while (__atomic_load_n(&dev->bcs.reading, __ATOMIC_ACQUIRE) == bo->gtt_offset) {
-        uint64_t ns = rtc_get_monotonic_ns() - start;
-        if (args->timeout_ns >= 0 && ns >= (uint64_t)args->timeout_ns) return -62;
-        if (ns > 150000000) return -5;
-        thread_sleep(1);
+    thread_t *thread = sched_get_current_thread();
+    process_t *proc = sched_get_current_process();
+    wait_queue_t *queue = &dev->bcs.completion;
+    int ret = 0;
+    spinlock_acquire(&dev->lock);
+    uint64_t seq = bo->blt_seqno;
+    bool waiting = false;
+    for (;;) {
+        /* A later submission implies success: a failed ring is disabled.
+         * Never follow a new request on a frequently presented buffer. */
+        if (bo->blt_seqno != seq) break;
+        if (bo->blt_failed || !bo->blt_busy) {
+            if (waiting && finite && bo->blt_end_ns - start >= limit) ret = -62;
+            else if (bo->blt_failed) ret = -5;
+            break;
+        }
+        uint64_t elapsed = rtc_get_monotonic_ns() - start;
+        if (finite && elapsed >= limit) { ret = -62; break; }
+        if (process_exit_pending() || ((proc->pending_signals | thread->thread_pending) &
+                                      ~thread->blocked_signals)) { ret = -4; break; }
+        uint64_t ms = finite ? (limit - elapsed + 999999) / 1000000 : 0;
+        wait_node_t waiter;
+        wait_queue_prepare(queue, &waiter, NULL);
+        spinlock_release(&dev->lock);
+        wait_queue_commit_timeout(queue, &waiter, ms, finite);
+        spinlock_acquire(&dev->lock);
+        waiting = true;
     }
-    return 0;
+    spinlock_release(&dev->lock);
+    if (finite) {
+        uint64_t elapsed = rtc_get_monotonic_ns() - start;
+        args->timeout_ns = elapsed < limit ? limit - elapsed : 0;
+    }
+    return ret;
 }
 
 int i915_gem_busy(i915_device_t *dev, struct drm_i915_gem_busy *args) {
+    if (!args) return -22;
     i915_gem_bo_t *bo = i915_gem_find(dev, args->handle);
     if (!bo) return -2;
-    args->busy = __atomic_load_n(&dev->bcs.reading, __ATOMIC_ACQUIRE) == bo->gtt_offset;
+    spinlock_acquire(&dev->lock);
+    args->busy = bo->blt_busy;
+    spinlock_release(&dev->lock);
     return 0;
 }
 

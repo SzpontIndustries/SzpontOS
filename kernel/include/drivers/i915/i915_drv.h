@@ -8,6 +8,7 @@
 
 #include <kernel/types.h>
 #include <kernel/spinlock.h>
+#include <sched/waitqueue.h>
 #include <drivers/pci.h>
 #include <drm/drm.h>
 #include <drm/drm_mode.h>
@@ -26,7 +27,9 @@ typedef struct {
 
 typedef struct {
     i915_buffer_t storage;
-    uint32_t tail, seqno, reading;
+    uint32_t tail, reading; /* reading retains DRM's pin on unconfirmed stop */
+    uint64_t seqno;
+    wait_queue_t completion;
     uint32_t saved[7];
     bool programmed, wedged;
 } i915_ring_t;
@@ -49,6 +52,10 @@ typedef struct i915_gem_bo {
     uint64_t mmap_offset;
     bool is_dumb;
     bool is_batch;
+    /* Last BCS request, protected by dev->lock. */
+    uint64_t blt_seqno, blt_end_ns;
+    uint32_t blt_busy;
+    bool blt_failed;
     int refcount;
 } i915_gem_bo_t;
 
@@ -136,7 +143,10 @@ int i915_gem_mmap_user_full(i915_gem_bo_t *bo, void *addr, size_t length, uint64
  * ========================================================================= */
 bool i915_ring_init(i915_device_t *dev);
 bool i915_ring_stop(i915_device_t *dev);
-int i915_submit(i915_device_t *dev, const uint32_t *commands, unsigned count);
+int i915_submit(i915_device_t *dev, const uint32_t *commands, unsigned count,
+                uint32_t src, uint32_t dst);
+void i915_blt_publish(i915_device_t *dev, uint64_t seq, uint32_t src, uint32_t dst);
+void i915_blt_finish(i915_device_t *dev, uint64_t seq, bool failed);
 int i915_fill(i915_device_t *dev, uint32_t dst, uint32_t color);
 int i915_copy(i915_device_t *dev, uint32_t dst, uint32_t src, uint32_t stride,
               unsigned x, unsigned y, unsigned w, unsigned h);
