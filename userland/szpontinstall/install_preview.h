@@ -6,6 +6,8 @@ extern "C" {
 #endif
 #include "install_engine.h"
 
+typedef enum { GUI_FRESH, GUI_REPAIR, GUI_REINSTALL, GUI_RECOVER } install_gui_mode_t;
+
 /* The inventory owns all device pointers, including the current selection. */
 typedef struct {
     device_t *devices;
@@ -15,8 +17,7 @@ typedef struct {
     bool replace_partitions;
     layout_options_t layout;
     const install_config_t *config;
-    bool repair;
-    bool reinstall;
+    install_gui_mode_t mode;
 } install_view_t;
 
 /* Pointer-free so a worker may send the result to a UI process. */

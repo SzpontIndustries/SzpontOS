@@ -1,6 +1,55 @@
+#include "szpontinstall.h"
 #include <X11/Xlib.h>
 #include <stdbool.h>
 #include <stdio.h>
+
+install_gui_recovery_view_t install_gui_describe(const install_recovery_t *c) {
+    static const char *const files[] = {"unchecked", "match", "mismatch", "I/O error"};
+    static const char *const esp[] = {"unchecked", "match", "mismatch", "error"};
+    static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
+    static const char *const records[] = {"unchecked", "empty", "invalid", "SZKEEP02", "SZDONE02", "SZFRES01"};
+    install_gui_recovery_view_t v = {.state = "Unknown or conflicting installation"};
+    switch (c->state) {
+    case RECOVERY_FRESH:
+        v.state = "Fresh installation interrupted";
+        v.action = "Resume copying";
+        v.effects = "Resume copying and verify the system, then commit. Keep GPT and ESP. No formatting.";
+        break;
+    case RECOVERY_FRESH_COMMIT:
+        v.state = "Fresh installation ready to publish";
+        v.action = "Publish system";
+        v.effects = "Verify and publish the commit, then clear the record. No copying, formatting or GPT changes.";
+        break;
+    case RECOVERY_RESUMABLE:
+        v.state = "Reinstallation interrupted";
+        v.action = "Resume reinstall";
+        v.effects = "Erase root, reinstall the system and rebuild ESP. Keep GPT, accounts and separate /home.";
+        break;
+    case RECOVERY_PENDING:
+        v.state = "System committed, cleanup pending";
+        v.action = "Clear record";
+        v.effects = "Verify the system and ESP. Clear only the transaction record. Keep GPT, ESP, root and /home.";
+        break;
+    case RECOVERY_REPAIRABLE:
+        v.state = "UEFI boot files need repair";
+        v.action = "Repair ESP";
+        v.effects = "Replace only the EFI system partition contents. Keep GPT, root and /home.";
+        break;
+    case RECOVERY_VERIFIED: v.state = "System committed and verified"; break;
+    case RECOVERY_UNCHANGED: v.state = "No installation metadata found"; break;
+    case RECOVERY_INCOMPLETE: v.state = "Incomplete installation"; break;
+    default: break;
+    }
+    if (!c->allowed) v.action = NULL;
+    if (!v.action) v.effects = c->state == RECOVERY_VERIFIED ? "Remove the ISO and restart to boot from disk." :
+        "No recovery writes allowed. Check the installation media and inspect again.";
+    snprintf(v.checks, sizeof(v.checks), "Profile: %s    Manifest: %s    ESP: %s    Commit: %s",
+             !c->profile_known ? "unknown" : c->profile == PROFILE_DESKTOP ? "Desktop" : "CLI",
+             files[c->manifest], esp[c->esp], commits[c->commit]);
+    snprintf(v.transaction, sizeof(v.transaction), "Transaction: %s    Generation: %lu    Write generation: %lu",
+             records[c->record], c->generation, c->write_generation);
+    return v;
+}
 
 /* Native event filter for the installer window, before SzpontUI dispatch. */
 bool install_gui_filter(const void *native_event, unsigned long window, const char *path) {

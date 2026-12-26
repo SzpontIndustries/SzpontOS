@@ -17,6 +17,7 @@ typedef struct {
     unsigned done, total;
     bool final, success;
     bool committed_pending;
+    bool reinspect;
     /* Confirmed pre-write refusal only. Finish and start a fresh preflight. */
     bool safe_to_reselect;
     char message[128], outcome[96];
@@ -24,7 +25,10 @@ typedef struct {
     layout_t plan;
     char root_path[40], partuuid[37];
     install_binding_t binding;
-    install_reinstall_target_t prepared;
+    union {
+        install_reinstall_target_t prepared;
+        install_recovery_t recovery;
+    };
 } install_gui_update_t;
 
 /* Snapshot the enumerated view and start a read-only check. The child closes
@@ -46,6 +50,9 @@ int install_gui_fd(const install_gui_controller_t *controller);
  * A missing frame yields "Worker lost", never success. The final update also
  * checks the worker exit status and invalidates the event descriptor. */
 bool install_gui_receive(install_gui_controller_t *controller, install_gui_update_t *update);
+/* GUI variant: after the pipe closes, unwatch it and retry on timer ticks
+ * until the child has exited and the final result is available. */
+bool install_gui_receive_async(install_gui_controller_t *controller, install_gui_update_t *update);
 /* Unwatch the fd first. Call once to drain events, wait for any running worker
  * (without cancelling installation) and free the snapshot and controller.
  * Clear the caller's pointer. True only for verified install; NULL is safe. */

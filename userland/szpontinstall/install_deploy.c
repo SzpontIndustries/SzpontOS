@@ -32,7 +32,22 @@
 #define PENDING_COMMIT INSTALL_COMMIT_PATH ".pending"
 #define CLI_MANIFEST LIVE_ROOT "/szpontinstall/cli.manifest"
 #define FSTAB INSTALL_FSTAB_PATH
-#define HOME_TARGET TARGET "/home"
+/* A recovery worker can follow a killed installer whose private mounts
+ * were drained by the kernel but whose empty /install directory remains.
+ * Use a new, exclusively created directory with the same path budget. */
+static char target_dir[sizeof(TARGET)] = TARGET;
+
+void install_recovery_worker_target(void) {
+    snprintf(target_dir, sizeof(target_dir), "/r%06x", (unsigned)getpid() & 0xffffff);
+}
+
+static const char *target_file(char *out, size_t size, const char *suffix) {
+    snprintf(out, size, "%s%s", target_dir, suffix);
+    return out;
+}
+
+#define TARGET_FILE(suffix) target_file((char[sizeof(TARGET suffix)]){0}, sizeof(TARGET suffix), suffix)
+#define HOME_TARGET TARGET_FILE("/home")
 
 /* Little-endian USTAR metadata from scripts/make_initramfs.py. */
 typedef struct {
@@ -526,7 +541,7 @@ static int read_setting(const char *path, char *data) {
 }
 
 static int deploy_settings(const install_config_t *c, bool verify) {
-    if (install_config_error(c)) return fail("invalid regional settings", TARGET);
+    if (install_config_error(c)) return fail("invalid regional settings", target_dir);
     char data[INSTALL_EXT2_BLOCK + 1], actual[INSTALL_EXT2_BLOCK + 1], path[256];
     for (unsigned i = 0; i < SETTING_COUNT; ++i) {
         int n;
@@ -544,7 +559,7 @@ static int deploy_settings(const install_config_t *c, bool verify) {
             if (!layout || strstr(layout + 1, layout_pattern)) return fail("invalid XKB template", path);
             memcpy(layout + sizeof(layout_pattern) - sizeof("us\""), c->keyboard, 2);
         }
-        snprintf(path, sizeof(path), TARGET "/%s", settings[i]);
+        snprintf(path, sizeof(path), "%s/%s", target_dir, settings[i]);
         if (n <= 0 || n > INSTALL_EXT2_BLOCK) return fail("invalid generated size", path);
         entry_t e = {.kind = 'f', .mode = 0644, .size = n};
         if (verify) {
@@ -558,10 +573,10 @@ static int deploy_settings(const install_config_t *c, bool verify) {
 static int verify_installed_settings(install_config_t *out) {
     install_config_t c = {0};
     char data[INSTALL_EXT2_BLOCK + 1];
-    int n = read_setting(TARGET "/etc/hostname", data);
+    int n = read_setting(TARGET_FILE("/etc/hostname"), data);
     if (n < 2 || n > (int)sizeof(c.hostname)) return -1;
     memcpy(c.hostname, data, n - 1);
-    if (read_setting(TARGET "/etc/environment", data) < 0) return -1;
+    if (read_setting(TARGET_FILE("/etc/environment"), data) < 0) return -1;
     char *fields[] = {c.language, c.timezone, c.keyboard};
     size_t lengths[] = {sizeof(c.language), sizeof(c.timezone), sizeof(c.keyboard)};
     char *line = data;
@@ -602,7 +617,7 @@ static bool binding_metadata(const struct stat *st) {
 static bool read_binding(install_binding_t *binding) {
     char data[sizeof(*binding) + 1];
     size_t used;
-    if (read_identity(TARGET "/" BOOT_BINDING, data, sizeof(data), binding_metadata, &used) != IDENTITY_VALID ||
+    if (read_identity(TARGET_FILE("/" BOOT_BINDING), data, sizeof(data), binding_metadata, &used) != IDENTITY_VALID ||
         used != sizeof(*binding)) return false;
     memcpy(binding, data, used);
     return true;
@@ -611,15 +626,16 @@ static bool read_binding(install_binding_t *binding) {
 static int sync_volume(const char *path);
 
 static int commit_pass(const install_root_t *root, bool verify) {
-    const char *path = TARGET "/" INSTALL_COMMIT_PATH;
+    const char *path = TARGET_FILE("/" INSTALL_COMMIT_PATH);
     install_volumes_t volumes = {0}, staged;
     memcpy(volumes.root, root->ext2_uuid, 16);
     if (*root->home_partuuid) memcpy(volumes.home, root->home_uuid, 16);
     if (verify) {
-        install_identity_t id = check_install_identity(TARGET, root->partuuid, IDENTITY_BOOT);
-        if (id.etc != IDENTITY_VALID) return identity_failure(id.etc, TARGET "/etc");
+        install_identity_t id = check_identity_paths(TARGET_FILE("/etc"), path, TARGET_FILE("/" FSTAB),
+                                                     root->partuuid, IDENTITY_BOOT);
+        if (id.etc != IDENTITY_VALID) return identity_failure(id.etc, TARGET_FILE("/etc"));
         if (id.commit != IDENTITY_VALID) return identity_failure(id.commit, path);
-        if (id.fstab != IDENTITY_VALID) return identity_failure(id.fstab, TARGET "/" FSTAB);
+        if (id.fstab != IDENTITY_VALID) return identity_failure(id.fstab, TARGET_FILE("/" FSTAB));
         if (strcmp(id.home, root->home_partuuid) || memcmp(&id.volumes, &volumes, sizeof(volumes)))
             return fail("unexpected installation volumes", path);
         return 0;
@@ -639,9 +655,9 @@ static int commit_pass(const install_root_t *root, bool verify) {
     marker.size += VOLUME_SIZE;
     struct stat existing;
     if (!lstat(path, &existing) || errno != ENOENT) return fail("cannot establish absence of commit", path);
-    const char *pending = TARGET "/" PENDING_COMMIT;
+    const char *pending = TARGET_FILE("/" PENDING_COMMIT);
     char home[37];
-    if (write_generated(&marker, pending, text) || sync_volume(TARGET) ||
+    if (write_generated(&marker, pending, text) || sync_volume(target_dir) ||
         read_volume_commit(pending, root->partuuid, home, &staged) != IDENTITY_VALID ||
         memcmp(&staged, &volumes, sizeof(volumes)) ||
         strcmp(home, root->home_partuuid)) return fail("invalid staged installation commit", pending);
@@ -657,12 +673,12 @@ static int commit_pass(const install_root_t *root, bool verify) {
 }
 
 static int verify_files(const install_manifest_t *m, deploy_progress_t progress, void *context) {
-    return populate(m, LIVE_ROOT, TARGET, true, false, progress, context);
+    return populate(m, LIVE_ROOT, target_dir, true, false, progress, context);
 }
 
 static bool discard_generated(const char *name) {
     char path[256];
-    snprintf(path, sizeof(path), TARGET "/%s", name);
+    snprintf(path, sizeof(path), "%s/%s", target_dir, name);
     struct stat st;
     if (lstat(path, &st)) return errno == ENOENT;
     return S_ISREG(st.st_mode) && !st.st_uid && st.st_nlink == 1 && !unlink(path);
@@ -713,19 +729,19 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
                         bool *home_mounted) {
     bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
     struct statfs fs;
-    if (statfs(TARGET, &fs)) return io_failure("statfs", TARGET);
+    if (statfs(target_dir, &fs)) return io_failure("statfs", target_dir);
     if (fs.f_type != 0xef53 || fs.f_bsize != INSTALL_EXT2_BLOCK || memcmp(&fs.f_fsid, root->ext2_uuid, sizeof(fs.f_fsid)) ||
-        !!(fs.f_flags & MS_RDONLY) != verify) return fail("unexpected Ext2 identity or mount mode", TARGET);
+        !!(fs.f_flags & MS_RDONLY) != verify) return fail("unexpected Ext2 identity or mount mode", target_dir);
     {
         const entry_t dir = {.kind = 'd', .mode = 0755};
-        if (!(fs.f_flags & SZPONT_MS_OWNER_ONLY) || check_entry(&dir, TARGET, true))
-            return fail("unexpected root metadata or mount isolation", TARGET);
+        if (!(fs.f_flags & SZPONT_MS_OWNER_ONLY) || check_entry(&dir, target_dir, true))
+            return fail("unexpected root metadata or mount isolation", target_dir);
     }
     if (phase == COPY_SYSTEM) {
         install_requirements_t need;
-        if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", TARGET);
+        if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", target_dir);
         if (!root->resume_copy && !install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
-        if (populate(m, LIVE_ROOT, TARGET, false, root->resume_copy, progress, context)) return -1;
+        if (populate(m, LIVE_ROOT, target_dir, false, root->resume_copy, progress, context)) return -1;
         if (root->resume_copy) {
             for (unsigned i = 0; i < SETTING_COUNT; ++i) if (!discard_generated(settings[i])) return -1;
             if (!discard_generated(FSTAB) || !discard_generated(BOOT_BINDING)) return -1;
@@ -734,7 +750,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
         /* Check the actual /home mountpoint before covering it. On the
          * publication mount run without callbacks through the rename. */
         if (verify_files(m, phase == VERIFY_SYSTEM ? progress : NULL, context) ||
-            deploy_fstab(table, TARGET "/" FSTAB, true)) return -1;
+            deploy_fstab(table, TARGET_FILE("/" FSTAB), true)) return -1;
     }
     /* The manifest owns the mountpoint, but all descendants belong to the
      * account pass. Commit never needs write access to the home volume. */
@@ -750,17 +766,17 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     }
     if (deploy_settings(root->config, phase != COPY_SYSTEM)) return -1;
     if (root->preserved) {
-        if (!install_accounts_restore(TARGET, root->preserved, phase != COPY_SYSTEM))
-            return fail("preserved account validation failed", TARGET);
+        if (!install_accounts_restore(target_dir, root->preserved, phase != COPY_SYSTEM))
+            return fail("preserved account validation failed", target_dir);
     } else if (phase == COPY_SYSTEM) {
-        if (!(root->resume_copy ? install_accounts_resume(TARGET, root->account) : install_accounts_write(TARGET, root->account)))
-            return fail("account creation failed", TARGET);
-    } else if (!install_accounts_verify(TARGET, root->account)) return fail("account verification failed", TARGET);
+        if (!(root->resume_copy ? install_accounts_resume(target_dir, root->account) : install_accounts_write(target_dir, root->account)))
+            return fail("account creation failed", target_dir);
+    } else if (!install_accounts_verify(target_dir, root->account)) return fail("account verification failed", target_dir);
     if (commit && (!root->preserved || phase >= WRITE_COMMIT)) {
         install_binding_t actual;
         if (phase == COPY_SYSTEM || (root->preserved && phase == WRITE_COMMIT)) {
             entry_t entry = {.kind = 'f', .mode = 0444, .size = sizeof(root->binding)};
-            if (write_generated(&entry, TARGET "/" BOOT_BINDING, (const char *)&root->binding)) return -1;
+            if (write_generated(&entry, TARGET_FILE("/" BOOT_BINDING), (const char *)&root->binding)) return -1;
         }
         if (phase != COPY_SYSTEM && (!read_binding(&actual) || memcmp(&actual, &root->binding, sizeof(actual))))
             return fail("boot binding verification failed", BOOT_BINDING);
@@ -768,21 +784,21 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
         if (phase == WRITE_COMMIT && !root->preserved && !discard_generated(PENDING_COMMIT)) return -1;
         if (commit_pass(root, verify)) return -1;
-    } else if (phase == COPY_SYSTEM && deploy_fstab(table, TARGET "/" FSTAB, false)) return -1;
+    } else if (phase == COPY_SYSTEM && deploy_fstab(table, TARGET_FILE("/" FSTAB), false)) return -1;
     if (verify) return 0;
     if (progress) progress(context, phase == WRITE_COMMIT ? SYNC_COMMIT : SYNC_SYSTEM, 0, 0, 0);
     if (phase == COPY_SYSTEM && *home_mounted && !root->preserved && sync_volume(HOME_TARGET)) return -1;
-    return sync_volume(TARGET);
+    return sync_volume(target_dir);
 }
 
 int install_target_check(void) {
     struct stat st;
-    if (!lstat(TARGET, &st)) return fail("private mountpoint already exists", TARGET);
-    return errno == ENOENT ? 0 : io_failure("cannot inspect private mountpoint", TARGET);
+    if (!lstat(target_dir, &st)) return fail("private mountpoint already exists", target_dir);
+    return errno == ENOENT ? 0 : io_failure("cannot inspect private mountpoint", target_dir);
 }
 
 int install_target_create(install_target_t *target) {
-    if (mkdir(TARGET, 0700)) return io_failure("create private mountpoint", TARGET);
+    if (mkdir(target_dir, 0700)) return io_failure("create private mountpoint", target_dir);
     *target = TARGET_PRIVATE;
     return 0;
 }
@@ -793,11 +809,11 @@ int install_target_release(install_target_t *target) {
         *target = TARGET_MOUNTED;
     }
     if (*target == TARGET_MOUNTED) {
-        if (umount(TARGET)) return -1;
+        if (umount(target_dir)) return -1;
         *target = TARGET_PRIVATE;
     }
     if (*target != TARGET_PRIVATE) return 0;
-    if (rmdir(TARGET)) return io_failure("remove private mountpoint", TARGET);
+    if (rmdir(target_dir)) return io_failure("remove private mountpoint", target_dir);
     *target = TARGET_UNOWNED;
     return 0;
 }
@@ -819,20 +835,20 @@ static bool managed_fstab(const install_result_t *r) {
         ? snprintf(expected, sizeof(expected), INSTALL_FSTAB_FORMAT INSTALL_HOME_FORMAT, r->partuuid, r->home_partuuid)
         : snprintf(expected, sizeof(expected), INSTALL_FSTAB_FORMAT, r->partuuid);
     return n > 0 && (size_t)n < sizeof(expected) &&
-           read_identity(TARGET "/" FSTAB, data, sizeof(data), valid_fstab_metadata, &used) == IDENTITY_VALID &&
+           read_identity(TARGET_FILE("/" FSTAB), data, sizeof(data), valid_fstab_metadata, &used) == IDENTITY_VALID &&
            used == (size_t)n && !memcmp(data, expected, used);
 }
 
 bool install_retry_home(install_result_t *r, install_target_t *target, reinstall_snapshot_t *s, int reservation) {
     if (reservation < 0 || *target != TARGET_PRIVATE || check_partition(r->home_path, s->home_uuid) ||
-        mount_volume(r->home_path, TARGET, true, reservation)) return false;
+        mount_volume(r->home_path, target_dir, true, reservation)) return false;
     *target = TARGET_MOUNTED;
     struct statfs fs;
-    bool ok = !statfs(TARGET, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
+    bool ok = !statfs(target_dir, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
         (fs.f_flags & MS_RDONLY) && (fs.f_flags & SZPONT_MS_OWNER_ONLY) &&
         !memcmp(&fs.f_fsid, s->home_uuid, sizeof(fs.f_fsid)) &&
-        install_accounts_validate(&s->accounts, TARGET);
-    if (umount(TARGET)) return false;
+        install_accounts_validate(&s->accounts, target_dir);
+    if (umount(target_dir)) return false;
     *target = TARGET_PRIVATE;
     return ok;
 }
@@ -840,15 +856,16 @@ bool install_retry_home(install_result_t *r, install_target_t *target, reinstall
 void install_inspect_root(install_result_t *r, install_target_t *target, reinstall_snapshot_t *snapshot,
                           int reservation, const install_manifest_t *m, deploy_progress_t progress, void *context) {
     if (*target != TARGET_PRIVATE) return;
-    if ((snapshot && reservation < 0) || mount_volume(r->root_path, TARGET, true, reservation)) {
+    if ((snapshot && reservation < 0) || mount_volume(r->root_path, target_dir, true, reservation)) {
         io_failure("mount Ext2 read-only", r->root_path);
         return;
     }
     *target = TARGET_MOUNTED;
     struct statfs fs;
-    if (!statfs(TARGET, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
+    if (!statfs(target_dir, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
         (fs.f_flags & MS_RDONLY)) {
-        install_identity_t id = check_install_identity(TARGET, r->partuuid, IDENTITY_INSPECT);
+        install_identity_t id = check_identity_paths(TARGET_FILE("/etc"), TARGET_FILE("/" INSTALL_COMMIT_PATH),
+                                                     TARGET_FILE("/" FSTAB), r->partuuid, IDENTITY_INSPECT);
         if (*r->recovery.disk && id.commit == IDENTITY_VALID && !memcmp(id.volumes.root, (uint8_t[16]){0}, 16))
             id.commit = IDENTITY_INVALID;
         if (id.commit == IDENTITY_VALID && memcmp(id.volumes.root, (uint8_t[16]){0}, 16) &&
@@ -862,8 +879,8 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
             /* A failed metadata pass may leave an unsafe directory. Never
              * follow a replacement symlink or infer absence from bad mode. */
             struct stat st;
-            if (!lstat(TARGET "/etc", &st) && S_ISDIR(st.st_mode) &&
-                lstat(TARGET "/" INSTALL_COMMIT_PATH, &st) && errno == ENOENT)
+            if (!lstat(TARGET_FILE("/etc"), &st) && S_ISDIR(st.st_mode) &&
+                lstat(TARGET_FILE("/" INSTALL_COMMIT_PATH), &st) && errno == ENOENT)
                 r->root.commit = IDENTITY_MISSING;
         }
         r->inspection = inspect_metadata(id);
@@ -880,7 +897,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
                              memcmp(&fs.f_fsid, snapshot->previous_uuid, sizeof(fs.f_fsid)) ||
                              partition_uuid(r->home_path, snapshot->home_uuid) ||
                              memcmp(&home.f_fsid, snapshot->home_uuid, sizeof(home.f_fsid)) ||
-                             !install_accounts_read(TARGET, &snapshot->accounts) ||
+                             !install_accounts_read(target_dir, &snapshot->accounts) ||
                              verify_installed_settings(&snapshot->config)))
                         r->detail = "Invalid accounts, home ownership or regional settings";
                     if (umount(HOME_TARGET)) {
@@ -903,7 +920,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
             bool mounted = separate && !rc;
             if (!rc) rc = verify_files(m, progress, context);
             if (!rc) rc = verify_installed_settings(NULL);
-            if (!rc && !install_accounts_verify(TARGET, NULL)) rc = fail("account verification failed", TARGET);
+            if (!rc && !install_accounts_verify(target_dir, NULL)) rc = fail("account verification failed", target_dir);
             if (mounted && umount(HOME_TARGET)) {
                 *target = TARGET_HOME_MOUNTED;
                 io_failure("unmount failed", HOME_TARGET);
@@ -912,8 +929,8 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
             r->files = rc == DEPLOY_IO ? FILES_IO : rc ? FILES_FAILED : FILES_MATCH;
         }
     }
-    if (umount(TARGET)) {
-        io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
+    if (umount(target_dir)) {
+        io_failure("unmount failed; mountpoint retained, check before retry", target_dir);
         return;
     }
     *target = TARGET_PRIVATE;
@@ -926,7 +943,7 @@ static bool partial_tree(const install_manifest_t *m) {
         const entry_t *e = &m->entries[i];
         char path[256];
         struct stat st;
-        if (snprintf(path, sizeof(path), TARGET "/%s", e->path) >= 256) return false;
+        if (snprintf(path, sizeof(path), "%s/%s", target_dir, e->path) >= 256) return false;
         if (lstat(path, &st)) {
             if (errno != ENOENT) return false;
             continue;
@@ -942,22 +959,22 @@ static bool partial_tree(const install_manifest_t *m) {
 identity_status_t install_fresh_marker(const char *device, const install_root_t *root, install_target_t *target,
                                        const install_manifest_t *manifest) {
     if (*root->home_path) {
-        if (*target != TARGET_PRIVATE || mount_volume(root->home_path, TARGET, true, root->reservation)) return IDENTITY_IO;
+        if (*target != TARGET_PRIVATE || mount_volume(root->home_path, target_dir, true, root->reservation)) return IDENTITY_IO;
         *target = TARGET_MOUNTED;
-        if (umount(TARGET)) return IDENTITY_IO;
+        if (umount(target_dir)) return IDENTITY_IO;
         *target = TARGET_PRIVATE;
     }
-    if (*target != TARGET_PRIVATE || mount_volume(device, TARGET, true, root->reservation)) return IDENTITY_IO;
+    if (*target != TARGET_PRIVATE || mount_volume(device, target_dir, true, root->reservation)) return IDENTITY_IO;
     *target = TARGET_MOUNTED;
     struct stat st;
     identity_status_t status = IDENTITY_INVALID;
-    if (lstat(TARGET "/etc", &st)) status = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
+    if (lstat(TARGET_FILE("/etc"), &st)) status = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
     else if (S_ISDIR(st.st_mode) && !st.st_uid && !st.st_gid) {
-        if (lstat(TARGET "/" INSTALL_COMMIT_PATH, &st)) status = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
+        if (lstat(TARGET_FILE("/" INSTALL_COMMIT_PATH), &st)) status = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
         else if (!commit_pass(root, true)) status = IDENTITY_VALID;
     }
     if (root->resume_copy && status == IDENTITY_MISSING && !partial_tree(manifest)) status = IDENTITY_INVALID;
-    if (umount(TARGET)) return IDENTITY_IO;
+    if (umount(target_dir)) return IDENTITY_IO;
     *target = TARGET_PRIVATE;
     return status;
 }
@@ -965,12 +982,12 @@ identity_status_t install_fresh_marker(const char *device, const install_root_t 
 static int deploy_passes(const install_manifest_t *m, const char *device, const install_root_t *root,
                          bool commit, install_target_t *target, deploy_progress_t progress, void *context,
                          enum deploy_phase first, enum deploy_phase last) {
-    if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
+    if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", target_dir);
     if (!root || root->reservation < 0 || (commit && !root->published) ||
         (root->preserved ? (!commit || root->account || !*root->home_path || !root->before_commit)
                          : !install_account_valid(root->account)))
-        return fail("invalid installation account", TARGET);
-    if (install_config_error(root->config)) return fail("invalid installation configuration", TARGET);
+        return fail("invalid installation account", target_dir);
+    if (install_config_error(root->config)) return fail("invalid installation configuration", target_dir);
     fstab_t table;
     if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
     int rc = -1;
@@ -989,7 +1006,7 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
         if (!rc && *root->home_path) rc = check_partition(root->home_path, root->home_uuid);
         if (rc) break;
         bool verify = phase == VERIFY_SYSTEM || phase == VERIFY_COMMIT;
-        if (mount_volume(device, TARGET, verify, root->reservation)) {
+        if (mount_volume(device, target_dir, verify, root->reservation)) {
             rc = io_failure("mount Ext2", device);
             break;
         }
@@ -1004,7 +1021,7 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
             *target = TARGET_HOME_MOUNTED;
             return io_failure("unmount failed", HOME_TARGET);
         }
-        if (umount(TARGET)) return io_failure("unmount failed; mountpoint retained, check before retry", TARGET);
+        if (umount(target_dir)) return io_failure("unmount failed; mountpoint retained, check before retry", target_dir);
         *target = TARGET_PRIVATE;
         if (rc) break;
 #ifdef SZPONTINSTALL_TEST_INTERRUPTION

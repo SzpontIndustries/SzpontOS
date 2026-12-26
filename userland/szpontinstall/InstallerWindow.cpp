@@ -10,10 +10,8 @@
 using namespace SzpontUI;
 using namespace Installer;
 
-extern "C" bool install_gui_filter(const void *native_event, unsigned long window, const char *path);
-
 class InstallerWindow final : public Window {
-    enum Page { Welcome, Language, Keyboard, Zone, Host, Profile, Select, Checking, Account, Confirm, Installing, Finished, Unavailable };
+    enum Page { Welcome, Language, Keyboard, Zone, Host, Profile, Select, Checking, Account, Confirm, Recovery, Installing, Finished, Unavailable };
     Page page = Welcome;
     install_config_t config = install_config_defaults();
     install_account_t saved_account{};
@@ -21,8 +19,11 @@ class InstallerWindow final : public Window {
     std::shared_ptr<TextBox> hostname = std::make_shared<TextBox>();
     bool fullscreen;
     bool power_requested = false;
-    bool existing = false, reinstalling = false;
+    bool existing() const { return view.mode != GUI_FRESH; }
+    bool reinstalling() const { return view.mode == GUI_REINSTALL; }
+    bool recovering() const { return view.mode == GUI_RECOVER; }
     bool finalizing = false;
+    bool automatic_inspection = false;
     int scanning = -1;
     bool refused = false;
     std::vector<ListEntry> candidates;
@@ -50,6 +51,7 @@ class InstallerWindow final : public Window {
     std::shared_ptr<Button> review = std::make_shared<Button>("Check disk");
     std::shared_ptr<Button> repair = std::make_shared<Button>("Napraw SzpontOS");
     std::shared_ptr<Button> reinstall = std::make_shared<Button>("Reinstall, keep /home");
+    std::shared_ptr<Button> recover = std::make_shared<Button>("Recover installation");
     std::shared_ptr<ListBox> kept_accounts = std::make_shared<ListBox>();
     std::shared_ptr<Button> install = std::make_shared<Button>("Erase and install");
     std::shared_ptr<Button> back = std::make_shared<Button>();
@@ -58,6 +60,12 @@ class InstallerWindow final : public Window {
     bool compact() const { return panel.height < ui_px(570); }
     bool working() const { return page == Installing || page == Checking; }
     bool desktop() const { return profiles->selected() == PROFILE_DESKTOP; }
+    bool verified_disk() const {
+        return page == Recovery && progress.success && progress.recovery.state == RECOVERY_VERIFIED;
+    }
+    bool confirming() const {
+        return page == Confirm || (page == Recovery && progress.success && progress.recovery.allowed);
+    }
 
     void show_page(Page next) {
         page = next;
@@ -69,32 +77,36 @@ class InstallerWindow final : public Window {
         profiles->set_visible(page == Profile);
         repair->set_visible(page == Welcome);
         reinstall->set_visible(page == Welcome);
-        kept_accounts->set_visible(page == Confirm && reinstalling);
-        replace->set_visible(!existing && page == Select && children_count > 0);
-        refresh->set_visible(page == Select);
-        root_size->set_visible(!existing && page == Select);
-        separate_home->set_visible(!existing && page == Select);
+        recover->set_visible(page == Welcome);
+        kept_accounts->set_visible(page == Confirm && reinstalling());
+        replace->set_visible(!existing() && page == Select && children_count > 0);
+        refresh->set_text(page == Recovery ? "Inspect again" : "Refresh (F5)");
+        refresh->set_visible(page == Select || page == Recovery);
+        root_size->set_visible(!existing() && page == Select);
+        separate_home->set_visible(!existing() && page == Select);
         for (auto &field : {full_name, username, password, repeat}) field->set_visible(page == Account);
         password->clear();
         repeat->clear();
-        review->set_text(page == Account ? "Review installation" : page == Select ? "Check disk" : "Next");
+        review->set_text(page == Account ? "Review installation" : page == Select ? (recovering() ? "Inspect disk" : "Check disk") : "Next");
         review->set_visible(page <= Select || page == Account);
         review->set_enabled(page != Select || (view.selected && !refused));
         confirmation->clear();
-        confirmation->set_visible(page == Confirm);
-        install->set_visible(page == Confirm);
-        install->set_text(finalizing ? "Clear record" : reinstalling ? "Reinstall system" : existing ? "Repair UEFI boot" : "Erase and install");
+        confirmation->set_visible(confirming());
+        install->set_visible(confirming());
+        if (confirming()) install->set_text(page == Recovery ? install_gui_describe(&progress.recovery).action :
+            finalizing ? "Clear record" : reinstalling() ? "Reinstall system" : existing() ? "Repair UEFI boot" : "Erase and install");
         install->set_enabled(false);
         back->set_visible(page != Installing);
         back->set_text(page == Finished || page == Unavailable ? "Close" : page == Welcome || working() ? "Cancel" : "Back");
-        power->set_text(existing ? "Restart" : "Power off");
-        power->set_visible(page == Finished && progress.success && (fullscreen || existing));
+        power->set_text(existing() ? "Restart" : "Power off");
+        power->set_visible(verified_disk() || (page == Finished && progress.success && (fullscreen || existing())));
         if (page >= Language && page <= Zone) set_focused_widget(choices[page - Language].get());
         if (page == Host) set_focused_widget(hostname.get());
         if (page == Profile) set_focused_widget(profiles.get());
         if (page == Select) set_focused_widget(disks.get());
         if (page == Account) set_focused_widget(full_name.get());
-        if (page == Confirm) set_focused_widget(confirmation.get());
+        if (confirming()) set_focused_widget(confirmation.get());
+        else if (page == Recovery) set_focused_widget(refresh.get());
         if (page == Finished || page == Unavailable) set_focused_widget(back.get());
         update();
     }
@@ -107,6 +119,7 @@ class InstallerWindow final : public Window {
     }
 
     void select_disk(int index) {
+        automatic_inspection = false;
         view.selected = install_disk_at(&view, index);
         view.replace_partitions = false;
         replace->set_checked(false);
@@ -121,8 +134,8 @@ class InstallerWindow final : public Window {
         }
         children_count = static_cast<int>(rows.size());
         partitions->load(std::move(rows), view.selected != nullptr);
-        replace->set_visible(!existing && page == Select && children_count > 0);
-        refused = existing && index >= 0 && index < static_cast<int>(refusals.size()) && !refusals[index].empty();
+        replace->set_visible(!existing() && page == Select && children_count > 0);
+        refused = existing() && index >= 0 && index < static_cast<int>(refusals.size()) && !refusals[index].empty();
         if (refused) {
             review->set_enabled(false);
             return notice(refusals[index], "Choose another installation or refresh the disk list.");
@@ -132,7 +145,9 @@ class InstallerWindow final : public Window {
     }
 
     void reload(bool initial = false) {
+        auto mode = view.mode;
         install_refresh(&view, nullptr);
+        view.mode = mode;
         candidates.clear();
         refusals.clear();
         profiles->configure(view.desktop, initial);
@@ -147,7 +162,7 @@ class InstallerWindow final : public Window {
                                std::to_string(d.sector) + " B sectors", {}});
         }
         const int index = initial && !entries.empty() ? 0 : -1;
-        if (existing && !entries.empty()) {
+        if (existing() && !recovering() && !entries.empty()) {
             scanning = 0;
             return scan_next();
         }
@@ -158,7 +173,7 @@ class InstallerWindow final : public Window {
             notice(view.count < 0 ? "Cannot read the disk inventory." : "No installation disk detected.",
                    "Connect a writable disk and refresh. In QEMU use make run-installer-desktop.");
         else if (index < 0) notice("Select a target disk to continue.");
-        if (existing) show_page(Select);
+        if (existing()) show_page(Select);
         set_focused_widget(disks.get());
     }
 
@@ -166,8 +181,6 @@ class InstallerWindow final : public Window {
     void scan_next() {
         while (const auto *disk = install_disk_at(&view, scanning)) {
             view.selected = disk;
-            view.repair = !reinstalling;
-            view.reinstall = reinstalling;
             path = std::string("/dev/") + disk->name;
             const char *error = nullptr;
             controller = install_gui_preflight(&view, PROFILE_CLI, Application::instance()->backend().connection_fd(), &error);
@@ -193,14 +206,38 @@ class InstallerWindow final : public Window {
                              const std::string &help = {}, const std::string &diagnostic = {}) {
         install_gui_finish(controller);
         controller = nullptr;
-        if (stale && existing) return reload();
+        if (stale && existing()) return reload();
         if (stale) reload();
         notice(message, help, diagnostic);
         show_page(Select);
         fprintf(stderr, "GUI select %s: %s\n", path.c_str(), status.c_str());
     }
 
+    // Called only after reaping the previous worker. Keep just the path as
+    // a lookup key; never carry a write permission across an enumeration.
+    void reinspect() {
+        std::string target = path;
+        bool automatic = progress.reinspect;
+        install_gui_finish(controller);
+        controller = nullptr;
+        scanning = -1;
+        finalizing = false;
+        progress = {};
+        view.mode = GUI_RECOVER;
+        reload();
+        for (int i = 0; const auto *disk = install_disk_at(&view, i); ++i) {
+            if (target != std::string("/dev/") + disk->name) continue;
+            disks->set_selected(i);
+            select_disk(i);
+            automatic_inspection = automatic;
+            return start_check();
+        }
+        notice("Cannot inspect " + target + ". Refresh and select the disk again.", "No recovery writes allowed.");
+    }
+
     void completed() {
+        if (progress.reinspect) return reinspect();
+        if (recovering() && page == Checking) return show_page(Recovery);
         const auto &preview = progress.preview;
         if (scanning >= 0) {
             std::string reason = progress.success ? "" : preview.status[0] ? preview.status : progress.message;
@@ -230,8 +267,8 @@ class InstallerWindow final : public Window {
         }
         if (!progress.plan.sector || !progress.plan.total)
             return return_to_selection("No verified partition layout was returned. Check the disk again.");
-        finalizing = reinstalling && progress.prepared.action == REINSTALL_FINALIZE;
-        if (reinstalling) {
+        finalizing = reinstalling() && progress.prepared.action == REINSTALL_FINALIZE;
+        if (reinstalling()) {
             std::vector<ListEntry> rows;
             std::string accounts = progress.prepared.accounts;
             size_t start = 0;
@@ -243,7 +280,7 @@ class InstallerWindow final : public Window {
             }
             kept_accounts->set_entries(std::move(rows));
         }
-        show_page(existing ? Confirm : Account);
+        show_page(existing() ? Confirm : Account);
     }
 
     void prepare_account() {
@@ -271,48 +308,46 @@ class InstallerWindow final : public Window {
         fprintf(stderr, "GUI confirm %s\n", path.c_str());
     }
 
+    void receive(int fd) {
+        pollfd pipe{fd, POLLIN, 0};
+        do {
+            bool ready = install_gui_receive_async(controller, &progress);
+            if (fd >= 0 && install_gui_fd(controller) < 0) Application::instance()->unwatch_fd(fd);
+            if (!ready) break;
+            fprintf(stderr, "GUI %s %s\n", progress.message, progress.outcome);
+            if (progress.final) return completed();
+        } while (fd >= 0 && poll(&pipe, 1, 0) > 0);
+        update(body);
+    }
+
     void watch() {
         status.clear();
         started = install_monotonic_ms();
         progress = {};
         int fd = install_gui_fd(controller);
-        Application::instance()->watch_fd(fd, [this, fd] {
-            // Drain bursts of stage changes before presenting the next frame.
-            pollfd pipe{fd, POLLIN, 0};
-            do {
-                if (!install_gui_receive(controller, &progress)) break;
-                fprintf(stderr, "GUI %s %s\n", progress.message, progress.outcome);
-                if (progress.final) {
-                    Application::instance()->unwatch_fd(fd);
-                    return completed();
-                }
-            } while (poll(&pipe, 1, 0) > 0);
-            update(body);
-        });
+        Application::instance()->watch_fd(fd, [this, fd] { receive(fd); });
     }
 
     void start_check() {
         if (page != Select || !view.selected || refused) return;
         view.layout = {};
-        view.repair = existing && !reinstalling;
-        view.reinstall = reinstalling;
-        view.config = existing ? nullptr : &config;
+        view.config = existing() ? nullptr : &config;
         const auto &size = root_size->text();
-        if (!existing && (size.find('\0') != std::string::npos || (!size.empty() && !install_parse_root(size.c_str(), &view.layout))))
+        if (!existing() && (size.find('\0') != std::string::npos || (!size.empty() && !install_parse_root(size.c_str(), &view.layout))))
             return notice("Enter a positive root size in MiB or max.");
-        view.layout.separate_home = !existing && separate_home->is_checked();
-        view.replace_partitions = !existing && children_count && replace->is_checked();
+        view.layout.separate_home = !existing() && separate_home->is_checked();
+        view.replace_partitions = !existing() && children_count && replace->is_checked();
         const char *error;
-        controller = install_gui_preflight(&view, existing ? PROFILE_CLI : profiles->selected(), Application::instance()->backend().connection_fd(), &error);
+        controller = install_gui_preflight(&view, existing() ? PROFILE_CLI : profiles->selected(), Application::instance()->backend().connection_fd(), &error);
         if (!controller) return notice(error ? error : "Cannot start the disk and source checks.");
-        fprintf(stderr, "GUI checking %s profile=%s\n", path.c_str(), reinstalling ? "reinstall" : existing ? "repair" : desktop() ? "desktop" : "cli");
+        fprintf(stderr, "GUI checking %s profile=%s\n", path.c_str(), recovering() ? "recovery" : reinstalling() ? "reinstall" : existing() ? "repair" : desktop() ? "desktop" : "cli");
         if (view.replace_partitions) fprintf(stderr, "GUI replacement requested %s partitions=%d\n", path.c_str(), children_count);
         show_page(Checking);
         watch();
     }
 
     void confirm() {
-        if (page != Confirm) return;
+        if (!confirming()) return;
         if (confirmation->text() != path)
             return return_to_selection("Request failed: confirmation did not match");
         const char *error;
@@ -345,9 +380,11 @@ class InstallerWindow final : public Window {
     }
 
     void go_back() {
-        if (existing && page == Confirm) return return_to_selection("Select an existing installation.");
-        if (existing && page == Select) {
-            existing = reinstalling = finalizing = false;
+        if (page == Recovery) return return_to_selection("Select a disk for a new read-only inspection.");
+        if (existing() && page == Confirm) return return_to_selection("Select an existing installation.");
+        if (existing() && page == Select) {
+            view.mode = GUI_FRESH;
+            finalizing = false;
             reload(true);
             return show_page(Welcome);
         }
@@ -366,8 +403,8 @@ class InstallerWindow final : public Window {
         p.draw_bitmap({body.x, cy - ui_px(17)}, app_icon("szpont", "szpont", ui_px(34)));
         label(p, {body.x + ui_px(44), cy - ui_px(18), ui_px(205), ui_px(36)}, "SzpontOS Installer",
               t.title_font().with_size(ui_px(17)), t.text_primary());
-        const char *steps[] = {existing ? "Disk" : "Setup", existing ? "Check" : "Account", "Review", reinstalling ? "Reinstall" : existing ? "Repair" : "Install", "Finish"};
-        int current = page == Account || (existing && page == Checking) ? 1 : page == Confirm ? 2 : page == Installing ? 3 : page == Finished ? 4 : 0;
+        const char *steps[] = {existing() ? "Disk" : "Setup", existing() ? "Check" : "Account", "Review", recovering() ? "Recover" : reinstalling() ? "Reinstall" : existing() ? "Repair" : "Install", "Finish"};
+        int current = page == Account || (existing() && page == Checking) ? 1 : page == Confirm || page == Recovery ? 2 : page == Installing ? 3 : page == Finished ? 4 : 0;
         int step = std::min(ui_px(115), (body.width - ui_px(208)) / 5);
         for (int i = 0; i < 5 && step > ui_px(86); ++i) {
             int x = body.right() - (5 - i) * step + ui_px(15);
@@ -388,14 +425,16 @@ class InstallerWindow final : public Window {
     }
 
     std::string target_summary() const {
-        if (existing) return path + "    /    " + capacity(view.selected->size) + (reinstalling ? "    /    Keep /home" : "    /    UEFI boot repair");
+        if (recovering()) return path + "    /    " + capacity(view.selected->size) + "    /    " + view.selected->model;
+        if (existing()) return path + "    /    " + capacity(view.selected->size) + (reinstalling() ? "    /    Keep /home" : "    /    UEFI boot repair");
         return std::string(desktop() ? "Desktop" : "Command line") + "    /    " + path + "    /    " +
                capacity(view.selected->size) + (view.selected->model[0] ? std::string("    /    ") + view.selected->model : "");
     }
 
     void paint_selection(Painter &p) const {
         auto &t = current_theme();
-        if (existing) title(p, reinstalling ? "Reinstall SzpontOS" : "Napraw SzpontOS", "Select the disk with your existing CLI or Desktop installation and check it.");
+        if (recovering()) title(p, "Recover installation", "Select a disk to inspect its UEFI installation and transaction record without writing.");
+        else if (existing()) title(p, reinstalling() ? "Reinstall SzpontOS" : "Napraw SzpontOS", "Select the disk with your existing CLI or Desktop installation and check it.");
         else title(p, "Install SzpontOS", "Root: enter MiB or max. Separate /home uses the remainder.");
         auto heading = t.default_font().with_weight(FontWeight::Bold);
         Rect left = disks->bounds();
@@ -412,8 +451,9 @@ class InstallerWindow final : public Window {
             label(p, {body.x, top + ui_px(38), body.width, ui_px(18)}, command, t.mono_font(), t.text_secondary());
         } else {
             std::string hint = "Review the partition plan before any data is written.";
-            if (reinstalling) hint = "Check accounts and separate /home without writing. Reinstall replaces root and ESP.";
-            else if (existing) hint = "Check the installation without writing. Repair replaces only the EFI partition contents.";
+            if (recovering()) hint = "Only a verified recovery action can be confirmed after inspection.";
+            else if (reinstalling()) hint = "Check accounts and separate /home without writing. Reinstall replaces root and ESP.";
+            else if (existing()) hint = "Check the installation without writing. Repair replaces only the EFI partition contents.";
             else if (children_count) hint = replace->is_checked() ? "All partitions on " + path + " will be removed during installation."
                 : "For a full erase select Replace existing partitions. To keep /home, return to Welcome.";
             if (view.selected && strcmp(view.selected->mode, "rw")) hint = "Choose a disk with write access.";
@@ -424,35 +464,73 @@ class InstallerWindow final : public Window {
         }
     }
 
+    void paint_recovery(Painter &p) const {
+        auto &t = current_theme();
+        const auto &r = progress.recovery;
+        auto description = install_gui_describe(&r);
+        title(p, progress.success ? description.state : "Inspection failed", target_summary());
+        int y = body.y + ui_px(65);
+        int row = std::min(ui_px(31), (body.height - ui_px(152)) / 7);
+        auto line = [&](const std::string &text, Color color) {
+            label(p, {body.x, y, body.width, row}, text, t.default_font(), color);
+            y += row;
+        };
+        line(description.checks, t.text_primary());
+        line(description.transaction, t.text_primary());
+        auto partition = [&](const char *name, const char *id) {
+            std::string device;
+            for (int i = 0; *id && i < view.count; ++i) {
+                const auto &part = view.devices[i];
+                if (part.disk == view.selected && !strcmp(part.partuuid, id))
+                    device = std::string("/dev/") + part.name + "    " + capacity(part.size) + "    ";
+            }
+            line(std::string(name) + "    " + device + (*id ? std::string("PARTUUID=") + id : "not identified"), t.text_secondary());
+        };
+        partition("ESP", r.esp_id);
+        partition("Root", r.root_id);
+        if (r.root_id[0] && !r.home_id[0] && !progress.plan.home_end)
+            line("/home    On the root partition", t.text_secondary());
+        else partition("/home", r.home_id);
+        if (!progress.success) line(progress.message, t.warning());
+        else if (automatic_inspection) line("Previous operation not confirmed. These results are from a new disk inspection.", t.warning());
+        line(description.effects, confirming() ? t.danger() : verified_disk() ? t.success() : t.warning());
+        if (confirming()) paint_prompt(p);
+    }
+
     void paint_review(Painter &p) const {
         auto &t = current_theme();
-        if (reinstalling) title(p, finalizing ? "System committed: finish cleanup" :
+        if (reinstalling()) title(p, finalizing ? "System committed: finish cleanup" :
             progress.prepared.action == REINSTALL_RESUME ? "Resume interrupted reinstall" : "Reinstall SzpontOS",
             path + "   /   Keep GPT and /home " + progress.prepared.home + "   /   " + progress.prepared.home_partuuid);
-        else if (existing) title(p, "Napraw SzpontOS", std::string(progress.binding.profile == PROFILE_DESKTOP ? "Desktop" : "CLI") +
+        else if (existing()) title(p, "Napraw SzpontOS", std::string(progress.binding.profile == PROFILE_DESKTOP ? "Desktop" : "CLI") +
                              "   /   " + progress.root_path + "   /   PARTUUID=" + progress.partuuid);
         else title(p, "Review installation", username->text() + "@" + config.hostname + "    /    " + target_summary());
         Rect map{body.x, body.y + ui_px(70), body.width, ui_px(compact() ? 116 : 147)};
         p.fill_rounded_rect(map, ui_px(12), t.control_bg());
         int left = map.x + ui_px(18), w = map.width - ui_px(36);
-        label(p, {left, map.y + ui_px(7), w, ui_px(24)}, reinstalling ? "Preserved accounts (UID:GID), passwords and groups" : existing ? "Restore BOOTX64.EFI, kernel, initramfs and limine.conf" : std::string(config.language) + "   /   XKB: " +
+        label(p, {left, map.y + ui_px(7), w, ui_px(24)}, reinstalling() ? "Preserved accounts (UID:GID), passwords and groups" : existing() ? "Restore BOOTX64.EFI, kernel, initramfs and limine.conf" : std::string(config.language) + "   /   XKB: " +
               config.keyboard + "   /   " + config.timezone, t.default_font().with_weight(FontWeight::Bold), t.text_primary());
         label(p, {left, map.y + ui_px(7), w, ui_px(24)}, "UEFI   /   Limine", t.caption_font(), t.text_secondary(), TextAlignment::Right);
-        if (!reinstalling) partition_map(p, {left, map.y + ui_px(compact() ? 24 : 37), w, ui_px(74)}, progress.plan);
+        if (!reinstalling()) partition_map(p, {left, map.y + ui_px(compact() ? 24 : 37), w, ui_px(74)}, progress.plan);
         label(p, {left, map.bottom() - ui_px(compact() ? 20 : 30), w, ui_px(20)}, progress.preview.ranges,
               t.mono_font().with_size(ui_px(11)), t.text_secondary());
 
         int y = confirmation->pos().y - ui_px(compact() ? 105 : 126);
         std::string warning = "All data on " + path + " will be erased.";
         if (finalizing) warning = "Clear only the recovery record on " + path + ". Keep GPT, ESP, root and /home.";
-        else if (reinstalling) warning = std::string("Erase root ") + progress.root_path + " and rebuild ESP on " + path + ". Keep /home read-only.";
-        else if (existing) warning = "Replace only the 512 MiB ESP on " + path + ". Keep GPT, root and /home.";
+        else if (reinstalling()) warning = std::string("Erase root ") + progress.root_path + " and rebuild ESP on " + path + ". Keep /home read-only.";
+        else if (existing()) warning = "Replace only the 512 MiB ESP on " + path + ". Keep GPT, root and /home.";
         else if (children_count) warning += " Partitions to remove: " + std::to_string(children_count) + ".";
         Rect alert{body.x, y, body.width, ui_px(52)};
         p.fill_rounded_rect(alert, ui_px(10), Color::lerp(t.surface(), t.danger(), .1f));
         draw_symbol(p, Symbol::Info, {body.x + ui_px(16), y + ui_px(15), ui_px(22), ui_px(22)}, t.danger());
         label(p, {body.x + ui_px(48), y, body.width - ui_px(60), alert.height}, warning,
               t.default_font().with_weight(FontWeight::Bold), t.danger());
+        paint_prompt(p);
+    }
+
+    void paint_prompt(Painter &p) const {
+        auto &t = current_theme();
         Rect prompt{body.x, confirmation->pos().y - ui_px(33), body.width, ui_px(26)};
         label(p, prompt, "Type " + path + " to confirm the target disk", t.default_font(), t.text_primary());
         const auto &value = confirmation->text();
@@ -475,7 +553,8 @@ class InstallerWindow final : public Window {
     void paint_progress(Painter &p) const {
         auto &t = current_theme();
         bool writing = page == Installing;
-        title(p, writing ? (finalizing ? "Finalizing reinstallation" : reinstalling ? "Reinstalling SzpontOS" : existing ? "Repairing UEFI boot" : "Installing SzpontOS") : "Checking your setup", target_summary());
+        if (recovering()) title(p, writing ? "Recovering SzpontOS" : "Inspecting installation (read only)", target_summary());
+        else title(p, writing ? (finalizing ? "Finalizing reinstallation" : reinstalling() ? "Reinstalling SzpontOS" : existing() ? "Repairing UEFI boot" : "Installing SzpontOS") : "Checking your setup", target_summary());
         int cy = body.y + body.height / 2;
         Rect card{body.x, cy - ui_px(86), body.width, ui_px(160)};
         p.fill_rounded_rect(card, ui_px(14), t.control_bg());
@@ -503,7 +582,7 @@ class InstallerWindow final : public Window {
             label(p, info, writing ? "Keep the computer powered on until verification finishes." :
                   "Checking the disk, system files and boot loader. No disk changes yet.", t.default_font(), t.text_secondary());
         }
-        if (writing && !existing) {
+        if (writing && !existing()) {
             const char *names[] = {"Prepare", "Format", "UEFI", "Copy", "Verify", "Finalize"};
             int current = phase(progress.stage);
             for (int i = 0; i < 6; ++i) {
@@ -528,8 +607,8 @@ class InstallerWindow final : public Window {
             label(p, {body.x, cy + (dy < 0 ? -ui_px(-dy) : ui_px(dy)), body.width, ui_px(30)},
                   text, font, color, TextAlignment::Center);
         };
-        line(-60, page == Unavailable ? "Start from the live ISO" : progress.committed_pending ? "System committed, check disk" :
-             finalizing ? (ok ? "Cleanup verified" : "Cleanup not verified") : existing && !reinstalling ? (ok ? "UEFI repair verified" : "UEFI repair failed") : ok ? "Installation verified" : "Installation not verified",
+        line(-60, page == Unavailable ? "Start from the live ISO" : recovering() ? progress.message : progress.committed_pending ? "System committed, check disk" :
+             finalizing ? (ok ? "Cleanup verified" : "Cleanup not verified") : existing() && !reinstalling() ? (ok ? "UEFI repair verified" : "UEFI repair failed") : ok ? "Installation verified" : "Installation not verified",
              t.title_font().with_size(ui_px(25)), t.text_primary());
         if (page == Unavailable) {
             line(0, status, t.default_font(), t.text_primary());
@@ -537,15 +616,15 @@ class InstallerWindow final : public Window {
         } else if (ok) {
             line(-12, target_summary(), t.default_font(), t.text_primary());
             line(18, std::string(progress.root_path) + "   /   Ext2   /   PARTUUID=" + progress.partuuid, t.mono_font(), t.text_secondary());
-            line(65, existing ? "Remove the ISO and restart to boot from disk." : "Power off, remove the installation media, then boot from the disk in UEFI mode.", t.default_font(), t.text_primary());
+            line(65, existing() ? "Remove the ISO and restart to boot from disk." : "Power off, remove the installation media, then boot from the disk in UEFI mode.", t.default_font(), t.text_primary());
             line(107, progress.outcome, t.caption_font(), t.success());
         } else {
             line(-10, progress.message, t.default_font(), t.warning());
             line(22, progress.outcome, t.default_font(), t.text_primary());
-            line(64, progress.committed_pending ? (reinstalling ? "Recheck with the same ISO. Only clear the recovery record." :
+            line(64, progress.committed_pending ? (reinstalling() ? "Recheck with the same ISO. Only clear the recovery record." :
                  "Inspect the installation from the same ISO before booting.") :
                  "Check the installation log and the disk before trying again.", t.default_font(), t.text_secondary());
-            line(100, reinstalling ? "szpontinstall --reinstall --disk " + path + " --keep-home" :
+            line(100, reinstalling() ? "szpontinstall --reinstall --disk " + path + " --keep-home" :
                  "szpontinstall --inspect --disk " + path, t.mono_font(), t.text_secondary());
         }
     }
@@ -574,7 +653,7 @@ public:
         hostname->on_return_pressed.connect([this](const std::string &) { advance(); });
         for (auto &w : std::vector<std::shared_ptr<Widget>>{hostname, disks, partitions, profiles, replace, refresh, root_size, separate_home,
                                                            full_name, username, password, repeat,
-                                                           confirmation, review, repair, reinstall, kept_accounts, install, back, power}) add_child(w);
+                                                            confirmation, review, repair, reinstall, recover, kept_accounts, install, back, power}) add_child(w);
         root_size->set_placeholder("Root: 8192 MiB");
         root_size->on_text_changed.connect([this](const std::string &) { notice(); });
         separate_home->on_toggled.connect([this](bool) { notice(); });
@@ -597,26 +676,34 @@ public:
         power->set_symbol(Symbol::Power);
         confirmation->set_placeholder("Full disk path");
         confirmation->on_text_changed.connect([this](const std::string &value) {
-            install->set_enabled(page == Confirm && value == path);
+            install->set_enabled(confirming() && value == path);
             update(body);
         });
         confirmation->on_return_pressed.connect([this](const std::string &) { confirm(); });
-        refresh->on_click.connect([this] { reload(); });
+        refresh->on_click.connect([this] {
+            if (page == Recovery) reinspect();
+            else if (page == Select) reload();
+        });
         review->on_click.connect([this] { advance(); });
         repair->on_click.connect([this] {
             if (page != Welcome) return;
-            existing = true;
+            view.mode = GUI_REPAIR;
             reload(true);
         });
         reinstall->on_click.connect([this] {
             if (page != Welcome) return;
-            existing = reinstalling = true;
+            view.mode = GUI_REINSTALL;
+            reload(true);
+        });
+        recover->on_click.connect([this] {
+            if (page != Welcome) return;
+            view.mode = GUI_RECOVER;
             reload(true);
         });
         install->on_click.connect([this] { confirm(); });
         back->on_click.connect([this] { go_back(); });
         power->on_click.connect([this] {
-            if ((fullscreen || existing) && page == Finished && progress.success) {
+            if (verified_disk() || ((fullscreen || existing()) && page == Finished && progress.success)) {
                 power_requested = true;
                 close();
             }
@@ -647,6 +734,7 @@ public:
         show();
         auto *app = Application::instance();
         auto tick = app->set_interval(160, [this] {
+            if (working() && install_gui_fd(controller) < 0) return receive(-1);
             if (working()) update({body.x, body.y + body.height / 2 - ui_px(64), body.width, ui_px(112)});
         });
         app->exec();
@@ -654,8 +742,8 @@ public:
         X11Backend::instance().set_raw_event_filter({});
         int fd = install_gui_fd(controller);
         if (fd >= 0) app->unwatch_fd(fd);
-        if (!install_gui_finish(controller)) return 1;
-        if (existing && power_requested) return kill(1, SIGINT) ? 1 : 0;
+        if (!install_gui_finish(controller) && !verified_disk()) return 1;
+        if (existing() && power_requested) return kill(1, SIGINT) ? 1 : 0;
         return power_requested ? INSTALL_SESSION_POWER_OFF : 0;
     }
 
@@ -696,6 +784,7 @@ public:
         for (auto &b : {review, install, power}) b->set_bounds(action);
         repair->set_bounds({body.x + ui_px(96), body.y + ui_px(188), ui_px(205), action.height});
         reinstall->set_bounds({body.x + ui_px(315), body.y + ui_px(188), ui_px(220), action.height});
+        recover->set_bounds({body.x + ui_px(96), body.y + ui_px(240), ui_px(205), action.height});
         kept_accounts->set_bounds({body.x + ui_px(18), body.y + ui_px(103), body.width - ui_px(36), ui_px(compact() ? 60 : 82)});
         back->set_bounds({body.x, bar_y, ui_px(112), action.height});
         root_size->set_bounds({body.x + ui_px(126), bar_y, ui_px(155), action.height});
@@ -738,11 +827,12 @@ public:
                   t.default_font(), status.empty() ? t.text_secondary() : t.warning());
         }
         else if (page == Confirm) paint_review(p);
+        else if (page == Recovery) paint_recovery(p);
         else if (working()) paint_progress(p);
         else paint_result(p);
         Rect footer{body.x, back->pos().y, body.width, back->height()};
         std::string hint = page < Select ? "Setup   /   " + std::to_string(page + 1) + " of 6" :
-                           page == Confirm ? "Changes cannot be undone." :
+                           confirming() ? "Changes cannot be undone." :
                            page == Installing ? "Do not power off" :
                            page == Finished ? "Log: " INSTALL_GUI_LOG : "";
         label(p, footer, hint, t.caption_font(), page == Confirm ? t.warning() : t.text_secondary(), TextAlignment::Center);
@@ -751,6 +841,7 @@ public:
     void on_key_down(KeyEvent &event) override {
         if (event.keysym() == XK_Escape) go_back();
         else if (page == Select && event.keysym() == XK_F5) reload();
+        else if (page == Recovery && event.keysym() == XK_F5) reinspect();
         else if (page <= Select && (event.keysym() == XK_Return || event.keysym() == XK_KP_Enter)) advance();
         else Window::on_key_down(event);
     }

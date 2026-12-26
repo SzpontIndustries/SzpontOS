@@ -35,6 +35,8 @@ install_manifest_t *install_manifest_load(install_profile_t profile);
 bool install_requirements(const install_manifest_t *manifest, bool commit, install_requirements_t *out);
 bool install_capacity_ok(install_requirements_t required, uint64_t blocks, uint64_t inodes);
 typedef enum { TARGET_UNOWNED, TARGET_PRIVATE, TARGET_MOUNTED, TARGET_HOME_MOUNTED } install_target_t;
+/* Only in a dedicated recovery child, before any target operations. */
+void install_recovery_worker_target(void);
 int install_target_check(void);
 int install_target_create(install_target_t *target);
 int install_target_release(install_target_t *target);
