@@ -7,6 +7,7 @@
 #include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -194,13 +195,23 @@ enum class Conflict {
     None, Deleted, Unavailable, Created, Contents, Replaced, Ownership, Permissions, SpecialBits, MultipleLinks
 };
 
+Conflict replacement_conflict(const struct stat &target) {
+    // Never transfer special permissions to a new inode or silently discard them.
+    if (target.st_mode & (S_ISUID | S_ISGID | S_ISVTX)) return Conflict::SpecialBits;
+    // rename would detach this name from the other names for the same inode.
+    return target.st_nlink != 1 ? Conflict::MultipleLinks : Conflict::None;
+}
+
 Conflict replacement_conflict(const Destination &target) {
     if (target.state == FileResult::Missing) return Conflict::None;
     if (target.state != FileResult::Ok) return Conflict::Unavailable;
-    // Never transfer special permissions to a new inode or silently discard them.
-    if (target.expected.st_mode & (S_ISUID | S_ISGID | S_ISVTX)) return Conflict::SpecialBits;
-    // rename would detach this name from the other names for the same inode.
-    return target.expected.st_nlink > 1 ? Conflict::MultipleLinks : Conflict::None;
+    return replacement_conflict(target.expected);
+}
+
+Conflict metadata_conflict(const struct stat &current, const struct stat &identity, bool sync_only = false) {
+    if (!same_ownership(current, identity)) return Conflict::Ownership;
+    if ((current.st_mode & 07777) != (identity.st_mode & 07777)) return Conflict::Permissions;
+    return sync_only ? Conflict::None : replacement_conflict(current);
 }
 
 // A null identity means Save as observed an absent destination.
@@ -211,9 +222,7 @@ Conflict classify(const Destination &current, const std::string &before, const s
     if (!identity) return Conflict::Created;
     if (current.before != before) return Conflict::Contents;
     if (!same_file(current.expected, *identity)) return Conflict::Replaced;
-    if (!same_ownership(current.expected, *identity)) return Conflict::Ownership;
-    if ((current.expected.st_mode & 07777) != (identity->st_mode & 07777)) return Conflict::Permissions;
-    return sync_only ? Conflict::None : replacement_conflict(current);
+    return metadata_conflict(current.expected, *identity, sync_only);
 }
 
 enum class Phase { OpenDocument, Destination };
@@ -747,9 +756,113 @@ bool RecoveryStore::remove(std::string &error) {
     return true;
 }
 
+namespace {
+
+using Lines = std::vector<std::string_view>;
+struct Edit {
+    size_t start, end, inserted, side;
+};
+
+// Find the nearest common line on successive diagonals. Distant anchors
+// become one larger replacement, never a silently truncated preview.
+bool changes(const Lines &base, const Lines &other, size_t side, std::vector<Edit> &edits) {
+    size_t a = 0, b = 0, n = base.size(), m = other.size();
+    while (n && m && base[n - 1] == other[m - 1]) { --n; --m; }
+    size_t budget = 16 * 1024 * 1024;
+    while (a < n || b < m) {
+        if (a < n && b < m && base[a] == other[b]) { ++a; ++b; continue; }
+        size_t x = n, y = m;
+        for (size_t distance = 1; distance <= 128 && x == n && a < n && b < m; ++distance) {
+            for (size_t i = 0; i <= distance && a + i < n; ++i) {
+                size_t j = distance - i;
+                if (b + j >= m) continue;
+                auto cost = 16 + std::min(base[a + i].size(), other[b + j].size());
+                if (cost > budget) return false;
+                budget -= cost;
+                if (base[a + i] == other[b + j]) { x = a + i; y = b + j; break; }
+            }
+        }
+        edits.push_back({a, x, y - b, side});
+        a = x;
+        b = y;
+    }
+    return true;
+}
+
+bool compare_text(FileJob &job) {
+    Lines lines[3];
+    const std::string *sources[] = {&job.base->saved, &job.text, &job.document.saved};
+    for (size_t side = 0; side < 3; ++side) {
+        std::string_view rest(*sources[side]);
+        if (rest.size() > 512 * 1024) return false;
+        while (!rest.empty()) {
+            if (lines[side].size() >= 16384) return false;
+            auto end = rest.find('\n');
+            auto count = end == rest.npos ? rest.size() : end + 1;
+            lines[side].push_back(rest.substr(0, count));
+            rest.remove_prefix(count);
+        }
+    }
+    std::vector<Edit> edits;
+    if (!changes(lines[0], lines[1], 1, edits) || !changes(lines[0], lines[2], 2, edits)) return false;
+    std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) { return a.start < b.start; });
+
+    // Union overlapping base intervals, advancing each side independently
+    // so earlier insertions/deletions don't shift subsequent fragments.
+    size_t cursor[3]{}, rows = 0;
+    for (size_t i = 0; i < edits.size();) {
+        size_t start = edits[i].start, end = start;
+        size_t added[3]{}, removed[3]{};
+        bool changed[3]{};
+        while (i < edits.size() && (edits[i].start == start || edits[i].start < end)) {
+            auto &e = edits[i++];
+            end = std::max(end, e.end);
+            added[e.side] += e.inserted;
+            removed[e.side] += e.end - e.start;
+            changed[e.side] = true;
+        }
+        if (job.fragments.size() >= 2048) return false;
+        auto &fragment = job.fragments.emplace_back();
+        fragment.title = changed[1] ? (changed[2] ? "Local + external" : "Local only") : "External only";
+        size_t gap = start - cursor[0];
+        const char *labels[] = {"Base", "Local", "Disk"};
+        for (size_t side = 0; side < 3; ++side) {
+            cursor[side] += gap;
+            size_t count = end - start - removed[side] + added[side];
+            fragment.rows.push_back(std::string(labels[side]) + " @ " + std::to_string(cursor[side] + 1) +
+                                    (count ? "" : " (empty)"));
+            for (size_t k = 0; k < count; ++k) {
+                auto line = lines[side][cursor[side]++];
+                std::string row = "  ";
+                size_t columns = 0;
+                for (size_t p = 0; p < line.size();) {
+                    if (columns == 40) {
+                        fragment.rows.push_back(std::move(row));
+                        row = "↪ ";
+                        columns = 0;
+                    }
+                    auto next = SzpontUI::Utf8::next(line, p);
+                    unsigned char c = line[p];
+                    if (c < 32) row += SzpontUI::Utf8::encode(0x2400 + c);
+                    else row.append(line.substr(p, next - p));
+                    ++columns;
+                    p = next;
+                }
+                fragment.rows.push_back(std::move(row));
+            }
+        }
+        rows += fragment.rows.size();
+        if (rows > 32768) return false;
+    }
+    return true;
+}
+
+} // namespace
+
 void FileJob::run() {
     switch (op) {
     case Operation::Open:
+    case Operation::Compare:
     case Operation::Reload: {
         if (op == Operation::Open) normalize_path(path);
         document.path = path;
@@ -761,6 +874,25 @@ void FileJob::run() {
             error = "This file is not a UTF-8 text document.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = "File changed while reading. Try again.";
+        else if (reviewed && match_base(*reviewed, document) != 2)
+            error = "Disk changed again. Review before reloading.";
+        else if (op == Operation::Compare) {
+            if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
+            else if (!compare_text(*this)) {
+                fragments.clear();
+                error = "Too large or complex to compare (512 KiB / 16384 lines). Save a copy.";
+            } else {
+                inspection = base->inspect();
+                if (document.inspect().change != DiskChange::Unchanged)
+                    error = "Disk changed during comparison. Try again.";
+                switch (metadata_conflict(document.identity, base->identity)) {
+                case Conflict::None: break;
+                case Conflict::Ownership: overwrite_blocked = "Ownership changed. Save a copy."; break;
+                case Conflict::Permissions: overwrite_blocked = "Permissions changed. Save a copy."; break;
+                default: overwrite_blocked = "Protected or linked file. Save a copy."; break;
+                }
+            }
+        }
         if (op == Operation::Open) {
             if (!error.empty()) document.version = {};
             snapshot = std::make_unique<Recovery>();
@@ -784,7 +916,19 @@ void FileJob::run() {
                 break;
             }
         }
-        document = *base;
+        if (reviewed) {
+            // Only the worker's private baseline advances to the reviewed
+            // version. save() checks the fresh target and publish checks it
+            // again under the filesystem lock.
+            if (path != base->path || path != reviewed->path || !same_generation(base->parent, reviewed->parent) ||
+                metadata_conflict(reviewed->identity, base->identity) != Conflict::None ||
+                target->state != FileResult::Ok || !same_version(target->version, reviewed->version)) {
+                result = StoreResult::Conflict;
+                error = "Disk changed again. Review before replacing.";
+                break;
+            }
+            document = std::move(*reviewed);
+        } else document = *base;
         result = document.save(*target, text, error);
         break;
     case Operation::Publish:
@@ -835,6 +979,7 @@ void DocumentIO::submit(std::unique_ptr<FileJob> job) {
     for (auto it = pending_.begin(); it != pending_.end();) {
         auto op = (*it)->op;
         bool obsolete = (op == Operation::Inspect && job->op == Operation::Inspect) ||
+            (op == Operation::Compare && job->op == Operation::Compare) ||
             ((op == Operation::Open || op == Operation::Reload) &&
              (job->op == Operation::Open || job->op == Operation::Reload)) ||
             (op == Operation::Publish && (*it)->store == job->store &&

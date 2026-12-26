@@ -39,6 +39,126 @@ bool parse_position(std::string_view input, Position &position) {
     return true;
 }
 
+// A separate, read-only focus scope. No preview text enters the editor's
+// selection, undo stack, clipboard handling or recovery callbacks.
+class ReviewPanel final : public Widget {
+public:
+    ReviewPanel() : Widget("ReviewPanel") {
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite}) add_child(button);
+        previous_->on_click.connect([this]() { step(-1); });
+        next_->on_click.connect([this]() { step(1); });
+        overwrite->set_style(ButtonStyle::Danger);
+        set_visible(false);
+    }
+
+    void present(std::unique_ptr<FileJob> job) {
+        job_ = std::move(job);
+        index_ = first_ = offset_ = 0;
+        reload->set_enabled(true);
+        overwrite->set_enabled(job_->overwrite_blocked.empty());
+        previous_->set_enabled(job_->fragments.size() > 1);
+        next_->set_enabled(job_->fragments.size() > 1);
+        set_visible(true);
+        window()->set_focus_scope(this);
+        keep->set_focus();
+        update();
+    }
+
+    void observe(const Inspection &disk) {
+        if (!job_ || job_->inspection == disk || !reload->is_enabled()) return;
+        job_->overwrite_blocked = "Disk changed again. Esc, then F7 to refresh.";
+        overwrite->set_enabled(false);
+        reload->set_enabled(false);
+        keep->set_focus();
+        update();
+    }
+
+    std::shared_ptr<FileJob> dismiss() {
+        window()->set_focus_scope(nullptr);
+        set_visible(false);
+        return std::move(job_);
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int gap = ui_px(8), row = ThemeManager::instance().control_height();
+        int x = gap, y = gap;
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite}) {
+            int w = ui_px(100);
+            if (x > gap && x + w + gap > width()) { x = gap; y += row + gap; }
+            button->set_bounds({x, y, w, row});
+            x += w + gap;
+        }
+        top_ = y + row + gap;
+    }
+
+    std::shared_ptr<Button> keep{std::make_shared<Button>("Keep local")};
+    std::shared_ptr<Button> copy{std::make_shared<Button>("Save copy")};
+    std::shared_ptr<Button> reload{std::make_shared<Button>("Reload")};
+    std::shared_ptr<Button> overwrite{std::make_shared<Button>("Overwrite")};
+
+protected:
+    void on_key_down(KeyEvent &event) override {
+        switch (event.keysym()) {
+        case XK_Escape: keep->on_click(); break;
+        case XK_F3: step(event.modifiers().shift ? -1 : 1); break;
+        case XK_Up: scroll(-1); break;
+        case XK_Down: scroll(1); break;
+        case XK_Page_Up: scroll(-page_); break;
+        case XK_Page_Down: scroll(page_); break;
+        case XK_Left: offset_ = std::max(0, offset_ - ui_px(40)); update(); break;
+        case XK_Right: offset_ = std::min(ui_px(480), offset_ + ui_px(40)); update(); break;
+        default: return;
+        }
+        event.accept();
+    }
+    void on_mouse_wheel(MouseEvent &event) override { scroll(event.wheel() * 3); event.accept(); }
+
+    void on_paint(Painter &painter) override {
+        if (!job_) return;
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, theme.surface());
+        const int pad = ui_px(10), line = theme.mono_font().size() + ui_px(8);
+        const int w = width() - 2 * pad;
+        const auto &items = job_->fragments;
+        std::string heading = "No text differences — check file identity and permissions.";
+        if (!items.empty()) heading = "Change " + std::to_string(index_ + 1) + " / " +
+            std::to_string(items.size()) + " — " + items[index_].title;
+        painter.draw_text({pad, top_, w, line}, heading, theme.default_font(), theme.text_primary());
+        auto &blocked = job_->overwrite_blocked;
+        painter.draw_text({pad, height() - line - pad, w, line},
+            blocked.empty() ? "F3 / Shift+F3: change    Arrows / PgUp / PgDn: scroll    Esc: keep local" : blocked,
+            theme.caption_font(), blocked.empty() ? theme.text_secondary() : theme.danger());
+        if (items.empty()) return;
+        const auto &rows = items[index_].rows;
+        page_ = std::max(1, (height() - pad - top_) / line - 2);
+        first_ = std::min(first_, std::max(0, int(rows.size()) - page_));
+        painter.push_clip({pad, top_ + line, w, page_ * line});
+        for (int i = 0; i < page_ && first_ + i < int(rows.size()); ++i) {
+            const auto &row = rows[first_ + i];
+            bool label = row[0] == 'B' || row[0] == 'L' || row[0] == 'D';
+            int shift = label ? 0 : offset_;
+            painter.draw_text({pad - shift, top_ + (i + 1) * line, w + shift, line}, row,
+                label ? theme.default_font() : theme.mono_font(), label ? theme.text_secondary() : theme.text_primary());
+        }
+        painter.pop_clip();
+    }
+
+private:
+    void step(int delta) {
+        int count = int(job_->fragments.size());
+        if (!count) return;
+        index_ = (index_ + count + delta) % count;
+        first_ = offset_ = 0;
+        update();
+    }
+    void scroll(int delta) { first_ = std::max(0, first_ + delta); update(); }
+    std::shared_ptr<Button> previous_{std::make_shared<Button>("Previous")};
+    std::shared_ptr<Button> next_{std::make_shared<Button>("Next")};
+    std::shared_ptr<FileJob> job_;
+    int index_{0}, first_{0}, offset_{0}, top_{0}, page_{1};
+};
+
 class Editor;
 
 class EditorWindow final : public Window {
@@ -58,10 +178,16 @@ public:
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 text_, dialog_}) add_child(item);
+                 compare_, text_, review_, dialog_}) add_child(item);
         save_->set_style(ButtonStyle::Primary);
         keep_->set_visible(false);
         copy_->set_visible(false);
+        compare_->set_visible(false);
+        compare_->on_click.connect([this]() { compare(); });
+        review_->keep->on_click.connect([this]() { end_review(); });
+        review_->copy->on_click.connect([this]() { end_review(); choose_file(true, false, true); });
+        review_->reload->on_click.connect([this]() { resolve(false); });
+        review_->overwrite->on_click.connect([this]() { resolve(true); });
         query_->set_placeholder("Find");
         replacement_->set_placeholder("Replace with");
         search_visible(false);
@@ -212,6 +338,7 @@ public:
     }
 
     void inspected(const Inspection &current) {
+        review_->observe(current);
         if (current == observed_) return;
         observed_ = current;
         title();
@@ -245,6 +372,7 @@ public:
 
     void shortcut(KeyEvent &event) {
         const auto key = event.keysym();
+        if (review_->is_visible()) return;
         if (key == XK_Escape) {
             if (dialog_->is_visible()) dialog_->dismiss();
             else if (destination_->is_visible()) show_go(false);
@@ -252,6 +380,7 @@ public:
             return;
         }
         if (modal() || closing_) return;
+        if (key == XK_F7) { compare(); event.accept(); return; }
         if (key == XK_F6) {
             toggle_wrap();
             event.accept();
@@ -291,12 +420,13 @@ public:
         }
         int y = top + row + gap;
         if (!notice_.empty()) {
-            const int w = ui_px(116);
-            int available = width() - 2 * pad - 2 * (w + gap);
+            const int w = std::min(ui_px(108), (width() - 2 * pad - 2 * gap) / 3);
+            int available = width() - 2 * pad - 3 * (w + gap);
             if (available < ui_px(280)) {
                 notice_rect_ = {pad, y, width() - 2 * pad, row};
                 y += row;
             } else notice_rect_ = {pad, y, available, row};
+            compare_->set_bounds({width() - pad - 3 * w - 2 * gap, y, w, row});
             keep_->set_bounds({width() - pad - 2 * w - gap, y, w, row});
             copy_->set_bounds({width() - pad - w, y, w, row});
             y += row + gap;
@@ -338,6 +468,7 @@ public:
         }
         status_rect_ = {pad, height() - ui_px(33), width() - 2 * pad, ui_px(24)};
         text_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
+        review_->arrange({0, 0, width(), height()});
         dialog_->arrange({0, 0, width(), height()});
     }
 
@@ -357,7 +488,7 @@ protected:
     }
 
 private:
-    bool modal() const { return dialog_->is_visible() || (picker_ && picker_->is_visible()); }
+    bool modal() const { return review_->is_visible() || dialog_->is_visible() || (picker_ && picker_->is_visible()); }
 
     std::unique_ptr<FileJob> request(Operation op) const {
         auto job = std::make_unique<FileJob>(op, generation_, revision_);
@@ -371,6 +502,16 @@ private:
 
     void complete(std::unique_ptr<FileJob> job) {
         switch (job->op) {
+        case Operation::Compare:
+            if (job->generation != generation_ || modal()) break;
+            if (!current(*job)) return status("Buffer changed. Compare again (F7).", true);
+            if (!job->error.empty()) {
+                notice("Comparison unavailable. Keep local edits or save a copy.");
+                return status(job->error, true);
+            }
+            inspected(job->inspection);
+            review_->present(std::move(job));
+            break;
         case Operation::Open:
         case Operation::Reload:
             if (current(*job) && !modal()) {
@@ -397,7 +538,7 @@ private:
             if (job->store != recovery_ || job->base != document_ || job->revision != revision_ || closing_) break;
             if (!job->error.empty()) {
                 if (!error_ || status_.find("Recovery ") == 0) status(job->error, true);
-                notice("Recovery unavailable. Save a copy to keep your edits.");
+                notice("Recovery unavailable. Save a copy to keep your edits.", false);
                 schedule_recovery(5000);
             } else {
                 if (notice_.find("Recovery unavailable") == 0) notice({});
@@ -468,8 +609,9 @@ private:
 
     bool dirty() const { return document_->dirty(text_->text()); }
 
-    void notice(std::string message) {
+    void notice(std::string message, bool reviewable = true) {
         notice_ = std::move(message);
+        compare_->set_visible(reviewable && !notice_.empty() && !document_->path.empty());
         keep_->set_visible(!notice_.empty());
         copy_->set_visible(!notice_.empty());
         arrange(bounds());
@@ -594,6 +736,44 @@ private:
         ++generation_;
         if (dirty()) confirm_discard([this]() { choose_file(false); });
         else choose_file(false);
+    }
+
+    void compare() {
+        if (saving_ || closing_ || modal() || document_->path.empty()) return;
+        go_error_.clear();
+        ++generation_;
+        auto job = request(Operation::Compare);
+        job->path = document_->path;
+        job->text = text_->text();
+        status("Comparing base, local buffer and disk…");
+        io_.submit(std::move(job));
+    }
+
+    std::shared_ptr<FileJob> end_review() {
+        auto job = review_->dismiss();
+        status("Buffer kept. F7 to compare again.");
+        focus_editor();
+        update();
+        return job;
+    }
+
+    void resolve(bool overwrite) {
+        auto item = end_review();
+        dialog_->present(overwrite ? "Overwrite the reviewed file?" : "Reload the reviewed file?",
+            overwrite ? "All external edits will be replaced by your buffer." : "Unsaved local edits will be discarded.",
+            overwrite ? "Overwrite" : "Reload", [this, item, overwrite]() {
+                if (!current(*item)) return status("Buffer changed. Compare again (F7).", true);
+                ++generation_;
+                auto job = request(overwrite ? Operation::Save : Operation::Reload);
+                job->path = item->path;
+                job->reviewed = std::make_unique<Document>(std::move(item->document));
+                if (overwrite) {
+                    saving_ = true;
+                    job->text = std::move(item->text);
+                }
+                status(overwrite ? "Saving…" : "Reloading…");
+                io_.submit(std::move(job));
+            });
     }
 
     void action_reload() {
@@ -734,7 +914,8 @@ private:
             } else status(job->error, true);
         } else {
             if (job->result == StoreResult::Conflict) {
-                notice("Save conflict. Keep editing or save a copy elsewhere.");
+                if (job->path == document_->path) notice("Save conflict. Review changes (F7).");
+                else notice("Destination changed. Choose another name.", false);
                 status("Save conflict: " + job->error, true);
             } else status(job->error, true);
             if (dirty()) schedule_recovery();
@@ -824,6 +1005,8 @@ private:
     std::shared_ptr<Button> open_{std::make_shared<Button>("Open")};
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
+    std::shared_ptr<Button> compare_{std::make_shared<Button>("Review (F7)")};
+    std::shared_ptr<ReviewPanel> review_{std::make_shared<ReviewPanel>()};
     std::shared_ptr<Button> copy_{std::make_shared<Button>("Save copy")};
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
     std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};

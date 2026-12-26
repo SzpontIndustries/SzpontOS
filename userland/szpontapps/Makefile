@@ -15,11 +15,15 @@ CXXFLAGS_APPS := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 
 all: $(BINARIES)
 
+# Standalone builds must refresh the SDK just like the top-level build.
+# Depfiles track which exported headers actually require recompilation.
+include $(ROOT_DIR)/userland/lib/headers.mk
+
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 $(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
 $(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal
 
-$(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP)
+$(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(UI_HEADERS)
 	@mkdir -p $(dir $@)
 	@echo "  [CXX-APP] $<"
 	@$(CXX) $(CXXFLAGS_APPS) -MD -MP -c $< -o $@

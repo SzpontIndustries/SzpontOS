@@ -3,6 +3,7 @@
 #include <string>
 #include <memory>
 #include <deque>
+#include <vector>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -73,7 +74,12 @@ private:
     unsigned long sequence_{0};
 };
 
-enum class Operation { Open, Reload, Inspect, Save, Publish, Claim, Remove };
+struct ChangeFragment {
+    std::string title;
+    std::vector<std::string> rows;
+};
+
+enum class Operation { Open, Reload, Inspect, Compare, Save, Publish, Claim, Remove };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.
@@ -88,6 +94,9 @@ struct FileJob {
     bool copy{false}, confirm{false}, close_after{false}, scan_again{false};
     std::unique_ptr<Destination> target;
     Document document;
+    std::unique_ptr<Document> reviewed;
+    std::vector<ChangeFragment> fragments;
+    std::string overwrite_blocked;
     Inspection inspection;
     StoreResult result{StoreResult::Rejected};
     std::unique_ptr<Recovery> snapshot;
