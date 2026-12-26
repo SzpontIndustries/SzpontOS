@@ -1456,11 +1456,16 @@ private:
         mime_types_->on_selected.connect([this](int) { set_status({}); refresh_apps(); });
         app_list_->on_selected.connect([this](int i) {
             if (i < 0 || size_t(i) >= app_ids_.size()) return;
+            if (!app_base_[selected_mime()].valid()) { refresh_apps(); return; }
             auto prior = app_drafts_.find(selected_mime());
             bool was_reset = prior != app_drafts_.end() && prior->second.empty();
-            if (app_ids_[i] == current_id_) app_drafts_.erase(selected_mime());
-            else app_drafts_[selected_mime()] = app_ids_[i];
-            if (was_reset) refresh_apps();
+            if (app_ids_[i] == current_id_) {
+                app_drafts_.erase(selected_mime());
+                refresh_apps();
+            } else {
+                app_drafts_[selected_mime()] = app_ids_[i];
+                if (was_reset) refresh_apps();
+            }
             mark_dirty(false);
         });
         card->add_full_widget(mime_types_, 36);
@@ -1478,7 +1483,10 @@ private:
         const auto &mime = selected_mime();
         auto apps = XdgRegistry::scan_applications(mime);
         int error = 0;
-        auto current = XdgRegistry::default_application(mime, apps, &error);
+        XdgRegistry::Version version;
+        auto current = XdgRegistry::default_application(mime, apps, &error, &version);
+        // Live refresh may update the current label, never a pending edit's baseline.
+        if (!app_drafts_.count(mime)) app_base_[mime] = std::move(version);
         if (error) set_status(std::string("Read failed: ") + strerror(error), true);
         // Preserve a pending selection while the effective association is unchanged.
         if (live && current.id == current_id_ && apps.size() == app_ids_.size() &&
@@ -1506,22 +1514,26 @@ private:
 
     bool save_apps() {
         if (app_drafts_.empty()) return true;
-        const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
-        std::string dir = config && *config == '/' ? config : home && *home == '/' ? std::string(home) + "/.config" : "";
-        FileSnapshot before;
-        if (dir.empty() || !before.capture(dir + "/mimeapps.list")) {
-            save_error_ = "Cannot read default applications.";
+        using UpdateStatus = XdgRegistry::UpdateStatus;
+        auto result = XdgRegistry::update_defaults(app_drafts_, app_base_);
+        if (result.status == UpdateStatus::Conflict) {
+            app_conflict_ = result.mime;
+            conflict_version_ = std::move(result.current);
+            save_error_ = app_conflict_ + " changed elsewhere.";
             return false;
         }
-        bool ok = true;
-        for (const auto &[mime, id] : app_drafts_) {
-            ok = id.empty() ? XdgRegistry::reset_default(mime) : XdgRegistry::set_default(mime, id);
-            if (!ok) {
-                save_error_ = mime + ": " + strerror(errno);
-                break;
-            }
+        if (result.status == UpdateStatus::Failed) {
+            save_error_ = (result.mime.empty() ? "Default apps" : result.mime) + ": " + strerror(result.error);
+            return false;
         }
-        return remember_write(std::move(before), true) && ok;
+        if (result.status == UpdateStatus::Unchanged) return true;
+        bool synced = result.status == UpdateStatus::Published;
+        if (!synced) save_error_ = "Default apps published but sync failed. Rolled back.";
+        undo_.push_back([published = std::move(result)] {
+            auto undo = XdgRegistry::rollback_defaults(published);
+            return undo.status == UpdateStatus::Published || undo.status == UpdateStatus::Unchanged;
+        });
+        return synced;
     }
 
     void build_region_tab() {
@@ -1646,6 +1658,7 @@ private:
             return;
         }
         if (active_tab_ == apps_tab_) {
+            if (!app_base_[selected_mime()].valid()) { refresh_apps(); return; }
             app_drafts_[selected_mime()] = {};
             refresh_apps();
             mark_dirty(false);
@@ -1729,17 +1742,10 @@ private:
         set_status("Changes reverted.");
     }
 
-    bool remember_write(FileSnapshot before, bool may_be_unchanged = false) {
+    bool remember_write(FileSnapshot before) {
         if (lstat(before.path.c_str(), &before.published)) {
-            if (may_be_unchanged && !before.existed && errno == ENOENT) return true;
             save_error_ = "Cannot verify " + before.path;
             return false;
-        }
-        // XDG resets can be no-ops, and a batch can reuse the first inode.
-        if (may_be_unchanged && before.existed && before.original.st_dev == before.published.st_dev &&
-            before.original.st_ino == before.published.st_ino) {
-            FileSnapshot current;
-            if (current.capture(before.path) && current.data == before.data) return true;
         }
         undo_.push_back([file = std::move(before)] { return file.restore(); });
         return true;
@@ -1952,6 +1958,21 @@ private:
         TerminalProfiles::instance().refresh();
         saving_ = close_after_save_ = false;
         set_status(restored ? save_error_ : "Rollback incomplete. Check settings before retrying.", true);
+        if (!app_conflict_.empty()) {
+            auto mime = app_conflict_;
+            app_conflict_.clear();
+            mode_dialog_->present("Default changed: " + mime,
+                "Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only.",
+                "Keep mine", [this, mime] {
+                    app_base_[mime] = conflict_version_;
+                    set_status("Draft kept. Apply to overwrite " + mime + ".");
+                }, "Use external", [this, mime] {
+                    app_drafts_.erase(mime);
+                    if (active_tab_ == apps_tab_) refresh_apps();
+                    mark_dirty(false);
+                    set_status("Using external choice for " + mime + ".");
+                });
+        }
         update();
     }
 
@@ -2115,7 +2136,10 @@ private:
     std::shared_ptr<Label> current_app_{std::make_shared<Label>()};
     std::vector<std::string> app_ids_;
     std::string current_id_;
-    std::map<std::string, std::string> app_drafts_;
+    XdgRegistry::Choices app_drafts_;
+    XdgRegistry::Versions app_base_;
+    std::string app_conflict_;
+    XdgRegistry::Version conflict_version_;
     bool dirty_{false};
     bool sys_dirty_{false};
     bool login_dirty_{false};

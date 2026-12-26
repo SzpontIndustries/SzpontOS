@@ -312,54 +312,81 @@ static Association lookup(const std::string &data, const std::string &mime) {
     return match;
 }
 
+XdgRegistry::Version XdgRegistry::version_of(const std::string &directory, const std::string &mime,
+                                             const std::string &data) {
+    Version version;
+    version.directory = directory;
+    version.mime = mime;
+    // Include duplicate entries and fallback IDs, even for uninstalled apps.
+    auto match = lookup(data, mime);
+    version.ids = std::move(match.ids);
+    for (auto [pos, length] : match.lines) {
+        version.lines.append(data, pos, length);
+        if (version.lines.back() != '\n') version.lines += '\n';
+    }
+    return version;
+}
+
+int XdgRegistry::read_version(const std::string &mime, Version &version) {
+    version = {};
+    auto config = config_directory();
+    if (config.empty() || mime.empty()) return EINVAL;
+    std::string data;
+    if (int error = read_list(config + "/mimeapps.list", data)) return error;
+    version = version_of(config, mime, data);
+    return 0;
+}
+
 XdgApp XdgRegistry::default_application(const std::string &mime_type) {
     if (mime_type.empty()) return {};
     return default_application(mime_type, scan_applications(mime_type));
 }
 
 XdgApp XdgRegistry::default_application(const std::string &mime_type, const std::vector<XdgApp> &apps,
-                                        int *read_error) {
+                                        int *read_error, Version *version) {
     if (read_error) *read_error = 0;
+    if (version) *version = {};
     if (mime_type.empty()) return {};
+    if (apps.empty() && !version) return {};
+    Version local;
+    auto &user = version ? *version : local;
+    int error = read_version(mime_type, user);
+    if (read_error) *read_error = error;
     if (apps.empty()) return {};
-    std::vector<std::string> paths;
-    auto config = config_directory();
-    if (!config.empty()) paths.emplace_back(config + "/mimeapps.list");
-    paths.emplace_back("/etc/xdg/mimeapps.list");
-    for (const auto &path : paths) {
-        std::string data;
-        if (int error = read_list(path, data)) {
-            if (read_error) *read_error = error;
-            continue;
-        }
-        for (const auto &id : lookup(data, mime_type).ids) {
+    auto resolve = [&](const std::vector<std::string> &ids) -> const XdgApp * {
+        for (const auto &id : ids) {
             for (const auto &app : apps) {
-                if (app.id + ".desktop" == id) return app;
+                if (app.id + ".desktop" == id) return &app;
             }
         }
-    }
+        return nullptr;
+    };
+    if (const auto *app = resolve(user.ids)) return *app;
+    std::string system;
+    if (int err = read_list("/etc/xdg/mimeapps.list", system)) {
+        if (read_error && !error) *read_error = err;
+    } else if (const auto *app = resolve(lookup(system, mime_type).ids)) return *app;
     return apps.front();
 }
 
-static int replace_association(int dir, const std::string &path, const std::string &mime,
-                               const std::string &id) {
-    std::string original;
-    if (int error = read_list(path, original)) return error;
-    auto match = lookup(original, mime);
-    std::string data = original;
+static void replace_association(std::string &data, const std::string &mime, const std::string &lines) {
+    auto match = lookup(data, mime);
     for (auto i = match.lines.rbegin(); i != match.lines.rend(); ++i)
         data.erase(i->first, i->second);
-    if (!id.empty()) {
-        size_t pos = match.section;
+    if (!lines.empty()) {
+        size_t pos = match.lines.empty() ? match.section : match.lines.front().first;
         if (pos == std::string::npos) {
             if (!data.empty() && data.back() != '\n') data += '\n';
             data += "[Default Applications]\n";
             pos = data.size();
         }
         if (pos && data[pos - 1] != '\n') data.insert(pos++, "\n");
-        data.insert(pos, mime + "=" + id + ".desktop;\n");
+        data.insert(pos, lines);
     }
-    if (data == original) return 0;
+}
+
+static int publish_list(const std::string &path, const std::string &original,
+                        const std::string &data) {
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
     std::string temp = path + ".XXXXXX";
     int fd = mkstemp(temp.data());
@@ -379,42 +406,117 @@ static int replace_association(int dir, const std::string &path, const std::stri
     if (!error && latest != original) error = EAGAIN;
     if (!error && rename(temp.c_str(), path.c_str())) error = errno;
     if (error) unlink(temp.c_str());
-    else if (fsync(dir)) error = errno;
     return error;
 }
 
-static bool update_default(const std::string &mime, const std::string &id) {
-    const auto &types = XdgRegistry::document_types();
-    auto config = config_directory();
-    if (config.empty() || std::find(types.begin(), types.end(), mime) == types.end()) {
-        errno = EINVAL;
-        return false;
-    }
+static int open_config(const std::string &config) {
     for (size_t end = 1; end <= config.size(); ++end) {
         if (end != config.size() && config[end] != '/') continue;
         auto part = config.substr(0, end);
         struct stat st{};
         if (stat(part.c_str(), &st) && (errno != ENOENT || (mkdir(part.c_str(), 0700) && errno != EEXIST)))
-            return false;
+            return -1;
     }
-    // Lock a stable inode across the entire read/modify/rename transaction.
-    int dir = open(config.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dir < 0) return false;
-    int error = flock(dir, LOCK_EX) ? errno : replace_association(dir, config + "/mimeapps.list", mime, id);
-    if (close(dir) && !error) error = errno;
-    errno = error;
-    return !error;
+    return open(config.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
+XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions &base, const Versions *restore) {
+    Result result;
+    if (choices.empty()) {
+        result.status = UpdateStatus::Unchanged;
+        return result;
+    }
+    auto fail = [&](int error) {
+        result.error = error;
+        return std::move(result);
+    };
+    const auto &types = document_types();
+    auto config = config_directory();
+    if (config.empty()) return fail(EINVAL);
+    for (const auto &[mime, id] : choices) {
+        result.mime = mime;
+        auto expected = base.find(mime);
+        if (std::find(types.begin(), types.end(), mime) == types.end() || expected == base.end() ||
+            expected->second.directory != config || expected->second.mime != mime) return fail(EINVAL);
+        if (id.empty()) continue;
+        if (trim(id) != id || id.find_first_of(";\r\n/") != std::string::npos) return fail(EINVAL);
+        auto apps = scan_applications(mime);
+        if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) { return app.id == id; }))
+            return fail(ENOENT);
+    }
+    result.mime.clear();
+    // The directory inode survives rename. Hold it through the durability barrier.
+    struct Directory {
+        int fd;
+        ~Directory() { if (fd >= 0) close(fd); }
+    } dir{open_config(config)};
+    if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return fail(errno);
+    std::string path = config + "/mimeapps.list", original;
+    if (int error = read_list(path, original)) return fail(error);
+    std::string data = original;
+    for (const auto &[mime, id] : choices) {
+        auto current = version_of(config, mime, original);
+        if (current.lines != base.at(mime).lines) {
+            result.mime = mime;
+            result.current = std::move(current);
+            if (restore) continue; // Undo only keys still owned by this publication.
+            result.status = UpdateStatus::Conflict;
+            return fail(EAGAIN);
+        }
+        std::string lines = restore ? restore->at(mime).lines : id.empty() ? "" : mime + "=" + id + ".desktop;\n";
+        if (current.lines == lines) continue;
+        replace_association(data, mime, lines);
+        result.before.emplace(mime, std::move(current));
+        result.after.emplace(mime, version_of(config, mime, data));
+    }
+    if (data == original) result.status = UpdateStatus::Unchanged;
+    else {
+        if (int error = publish_list(path, original, data)) return fail(error);
+        result.status = UpdateStatus::Published;
+        if (fsync(dir.fd)) result.error = errno;
+        if (close(dir.fd) && !result.error) result.error = errno;
+        dir.fd = -1;
+        if (result.error) {
+            result.status = UpdateStatus::PublishedUnsynced;
+            return result;
+        }
+    }
+    if (!result.mime.empty()) {
+        result.status = UpdateStatus::Conflict;
+        result.error = EAGAIN;
+    }
+    return result;
+}
+
+XdgRegistry::Result XdgRegistry::update_defaults(const Choices &choices, const Versions &base) {
+    return transact(choices, base, nullptr);
+}
+
+XdgRegistry::Result XdgRegistry::rollback_defaults(const Result &published) {
+    if (published.status != UpdateStatus::Published && published.status != UpdateStatus::PublishedUnsynced) {
+        Result invalid;
+        invalid.error = EINVAL;
+        return invalid;
+    }
+    Choices keys;
+    for (const auto &entry : published.after) keys.emplace(entry.first, "");
+    return transact(keys, published.after, &published.before);
+}
+
+static bool update_default(const std::string &mime, const std::string &id) {
+    XdgRegistry::Version version;
+    if (int error = XdgRegistry::read_version(mime, version)) { errno = error; return false; }
+    auto result = XdgRegistry::update_defaults({{mime, id}}, {{mime, version}});
+    errno = result.error;
+    return !result.error;
 }
 
 bool XdgRegistry::set_default(const std::string &mime, const std::string &id) {
-    if (id.empty() || trim(id) != id || id.find_first_of(";\r\n/") != std::string::npos) {
+    if (id.empty()) {
         errno = EINVAL;
         return false;
     }
-    for (const auto &app : scan_applications(mime))
-        if (app.id == id) return update_default(mime, id);
-    errno = ENOENT;
-    return false;
+    return update_default(mime, id);
 }
 
 bool XdgRegistry::reset_default(const std::string &mime) {

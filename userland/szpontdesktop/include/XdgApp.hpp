@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <string>
 #include <vector>
 #include <sys/types.h>
@@ -28,16 +29,42 @@ struct XdgApp {
 
 class XdgRegistry {
 public:
+    // One version per MIME type, captured with the displayed application.
+    class Version {
+        friend class XdgRegistry;
+        std::string directory, mime, lines;
+        std::vector<std::string> ids;
+    public:
+        bool valid() const { return !directory.empty(); }
+    };
+    using Versions = std::map<std::string, Version>;
+    using Choices = std::map<std::string, std::string>; // empty ID removes the override
+    enum class UpdateStatus { Failed, Conflict, Unchanged, Published, PublishedUnsynced };
+    struct Result {
+        UpdateStatus status{UpdateStatus::Failed};
+        int error{};
+        std::string mime;
+        Version current; // conflicting version, for explicit rebase
+    private:
+        friend class XdgRegistry;
+        Versions before, after;
+    };
+    static int read_version(const std::string &mime, Version &version);
+    static Result update_defaults(const Choices &choices, const Versions &base);
+    static Result rollback_defaults(const Result &published);
     static const std::vector<std::string> &document_types();
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
     static XdgApp load_entry(const std::string &path);
     static std::vector<XdgApp> scan_applications(const std::string &mime_type = {});
     static XdgApp default_application(const std::string &mime_type);
     static XdgApp default_application(const std::string &mime_type, const std::vector<XdgApp> &candidates,
-                                      int *read_error = nullptr);
+                                      int *read_error = nullptr, Version *version = nullptr);
     static bool set_default(const std::string &mime_type, const std::string &id);
     static bool reset_default(const std::string &mime_type);
     static const XdgApp *find_by_id(const std::vector<XdgApp> &apps, const std::string &id);
+private:
+    static Result transact(const Choices &choices, const Versions &base, const Versions *restore);
+    static Version version_of(const std::string &directory, const std::string &mime, const std::string &data);
 };
 
 } // namespace SzpontDesktop
