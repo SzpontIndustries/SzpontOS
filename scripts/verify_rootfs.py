@@ -271,6 +271,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
         libraries = ["lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so", f"lib/{INSTALL_LIBRARY}"]
         configs = ["etc/ttys", "etc/rc", "etc/rc.conf", "etc/profile", "etc/shrc"]
 
+    binaries = [*binaries, 'lib/ld-szpontos-x86-64.so.1', 'usr/bin/env', 'usr/bin/head', 'usr/bin/grep']
     for asset in ([] if cli else DESKTOP_ASSETS):
         path = guest_path(asset)
         if not os.path.isfile(path) or os.path.getsize(path) == 0:

@@ -4,14 +4,14 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-static void head_fd(int fd, int max_lines) {
+static int head_fd(int fd, int max_lines) {
     char buf[1024];
     int line_count = 0;
-    ssize_t n;
+    ssize_t n = 0;
 
     while (line_count < max_lines && (n = read(fd, buf, sizeof(buf))) > 0) {
         for (ssize_t i = 0; i < n; i++) {
-            putchar(buf[i]);
+            if (putchar((unsigned char)buf[i]) == EOF) return 1;
             if (buf[i] == '\n') {
                 line_count++;
                 if (line_count >= max_lines)
@@ -19,6 +19,8 @@ static void head_fd(int fd, int max_lines) {
             }
         }
     }
+    if (n < 0) perror("head");
+    return n < 0;
 }
 
 int main(int argc, char *argv[]) {
@@ -33,14 +35,15 @@ int main(int argc, char *argv[]) {
     }
 
     if (first_file >= argc) {
-        head_fd(STDIN_FILENO, max_lines);
-        return 0;
+        return head_fd(STDIN_FILENO, max_lines);
     }
 
+    int status = 0;
     for (int i = first_file; i < argc; i++) {
         int fd = open(argv[i], O_RDONLY, 0);
         if (fd < 0) {
-            printf("head: cannot open '%s'\n", argv[i]);
+            fprintf(stderr, "head: cannot open '%s'\n", argv[i]);
+            status = 1;
             continue;
         }
 
@@ -48,9 +51,9 @@ int main(int argc, char *argv[]) {
             printf("==> %s <==\n", argv[i]);
         }
 
-        head_fd(fd, max_lines);
+        status |= head_fd(fd, max_lines);
         close(fd);
     }
 
-    return 0;
+    return status;
 }

@@ -3,6 +3,7 @@
 
 ROOT_DIR := $(abspath .)
 include $(ROOT_DIR)/config.mk
+include $(ROOT_DIR)/userland/ldso/ldso.mk
 include $(ROOT_DIR)/mk/third_party.mk
 include $(ROOT_DIR)/mk/iso.mk
 include $(ROOT_DIR)/mk/qemu.mk
@@ -61,7 +62,7 @@ libc: $(SYSROOT_STAMP)
 $(SYSROOT_STAMP): $(LIBC_SRCS) $(SYSROOT_TP_SRCS) $(ROOT_DIR)/libc/Makefile $(ROOT_DIR)/config.mk | submodules-check
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/libc sysroot
 
-sysroot: $(SYSROOT_STAMP)
+sysroot: $(SYSROOT_STAMP) ldso
 
 libdrm: $(ROOTFS_DIR)/usr/lib/libdrm.so
 
@@ -85,7 +86,7 @@ endif
 # Single owner of USERLAND_STAMP is top-level (userland/Makefile must NOT touch
 # it). Chained AFTER third-party so X11/mesa/openssl headers + .so files exist
 # before any userland compile starts. This was the main "repeat make" cause.
-$(USERLAND_STAMP): $(USERLAND_SRCS) $(THIRDPARTY_STAMP) $(ROOT_DIR)/userland/Makefile $(ROOT_DIR)/config.mk
+$(USERLAND_STAMP): $(USERLAND_SRCS) $(THIRDPARTY_STAMP) $(ROOT_DIR)/userland/Makefile $(ROOT_DIR)/config.mk $(SYSROOT_DIR)$(LDSO_PATH)
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland
 	@mkdir -p $(dir $@) && touch $@
 

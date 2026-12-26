@@ -1,6 +1,11 @@
 # SzpontOS Userland Core Utilities & Applications Makefile
 ROOT_DIR ?= $(abspath ../..)
 include $(ROOT_DIR)/config.mk
+include $(ROOT_DIR)/userland/ldso/ldso.mk
+
+NATIVE_CLI := $(ROOTFS_DIR)/bin/uname $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep)
+$(NATIVE_CLI): $(ROOT_DIR)/userland/bin/Makefile | $(SYSROOT_DIR)$(LDSO_PATH)
+$(NATIVE_CLI): NATIVE_FLAGS := -Wl,--dynamic-linker=$(LDSO_PATH),-z,now,-z,relro
 
 # Essential Rescue / Single-User Boot Binaries (/bin)
 BIN_PROGS := \
@@ -127,7 +132,7 @@ $(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STAMP) 
 	@mkdir -p $(ROOTFS_DIR)/bin
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
+	@$(CC) $(NATIVE_FLAGS) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(BUILD_DIR)/userland/bin/$*.o -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
 	@chmod +x $@
 
 # Link standard dynamic binaries in /usr/bin
@@ -135,7 +140,7 @@ $(ROOTFS_DIR)/usr/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) | $(SYSROOT_STA
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(filter-out $(CRT0_O),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
+	@$(CC) $(NATIVE_FLAGS) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(filter-out $(CRT0_O) $(ROOT_DIR)/userland/bin/Makefile,$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
 	@chmod $(if $(filter passwd sudo,$(@F)),4755,755) $@
 
 # Link standard test binaries

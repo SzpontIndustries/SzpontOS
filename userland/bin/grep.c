@@ -21,8 +21,8 @@ static void usage(void) {
     fprintf(stderr, "  -E  Interpret pattern as an extended regular expression\n");
 }
 
-static void grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, bool opt_n, bool opt_c, bool opt_l,
-                      bool multiple_files) {
+static int grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, bool opt_n, bool opt_c, bool opt_l,
+                     bool multiple_files) {
     char line[4096];
     size_t line_num = 0;
     size_t match_count = 0;
@@ -43,7 +43,7 @@ static void grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, 
             match_count++;
             if (opt_l) {
                 printf("%s\n", filename);
-                return;
+                return 0;
             }
             if (!opt_c) {
                 if (multiple_files) {
@@ -57,6 +57,10 @@ static void grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, 
         }
     }
 
+    if (ferror(f)) {
+        perror(filename);
+        return 2;
+    }
     if (opt_c) {
         if (multiple_files) {
             printf("%s:%zu\n", filename, match_count);
@@ -64,6 +68,7 @@ static void grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, 
             printf("%zu\n", match_count);
         }
     }
+    return match_count ? 0 : 1;
 }
 
 int main(int argc, char *argv[]) {
@@ -133,21 +138,24 @@ int main(int argc, char *argv[]) {
     int files_start = opt_idx;
     int file_count = argc - files_start;
 
+    int status = 1;
     if (file_count == 0) {
-        grep_file(stdin, "(standard input)", &preg, opt_v, opt_n, opt_c, opt_l, false);
+        status = grep_file(stdin, "(standard input)", &preg, opt_v, opt_n, opt_c, opt_l, false);
     } else {
         bool multiple = (file_count > 1);
         for (int i = files_start; i < argc; i++) {
             FILE *f = fopen(argv[i], "r");
             if (!f) {
                 perror(argv[i]);
+                status = 2;
                 continue;
             }
-            grep_file(f, argv[i], &preg, opt_v, opt_n, opt_c, opt_l, multiple);
+            int result = grep_file(f, argv[i], &preg, opt_v, opt_n, opt_c, opt_l, multiple);
+            if (result == 2 || status == 1) status = result;
             fclose(f);
         }
     }
 
     regfree(&preg);
-    return 0;
+    return status;
 }

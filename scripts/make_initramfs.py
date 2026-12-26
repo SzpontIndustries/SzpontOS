@@ -173,6 +173,8 @@ def validate_deployment(members):
             raise ValueError(f'{item.name}: group or other write access in mode {item.mode:04o}')
     for path in (b'lib/libc.so', b'lib/libm.so', b'lib/libszpontaccounts.so', b'lib/libszpontinstall.so'):
         validate_library(entries, path)
+    if b'bin/uname' in entries:
+        validate_library(entries, b'lib/ld-szpontos-x86-64.so.1')
     for path in (b'bin/init', b'bin/login', b'bin/sh', b'etc/rc', b'etc/ttys'):
         item = entries.get(path)
         if (not item or item.isdir() or
@@ -248,6 +250,7 @@ def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
     commands = 'init login sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
+    programs.update(('usr/bin/env', 'usr/bin/head', 'usr/bin/grep'))
     programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall', 'usr/bin/sudo'))
     programs.update('usr/bin/' + name for name in ('passwd', 'useradd', 'userdel', 'groupadd', 'id'))
     for item in members:

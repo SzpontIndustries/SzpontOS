@@ -80,6 +80,13 @@ static void elf_read_user_mem(pagemap_t *map, uintptr_t vaddr, void *dst, size_t
     }
 }
 
+static bool valid_header(const Elf64_Ehdr *h) {
+    return !memcmp(h->e_ident, "\177ELF", 4) && h->e_ident[4] == ELFCLASS64 &&
+           h->e_ident[5] == ELFDATA2LSB && h->e_ident[6] == 1 && h->e_version == 1 &&
+           h->e_machine == EM_X86_64 && h->e_ehsize == sizeof(*h) &&
+           (h->e_type == ET_EXEC || h->e_type == ET_DYN);
+}
+
 static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_vaddr, uintptr_t *out_memsz,
                              Elf64_Phdr **out_phdrs, size_t *out_phnum, uintptr_t *out_dyn_vaddr,
                              elf_tls_info_t *out_tls) {
@@ -92,11 +99,7 @@ static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_va
         return -1;
     }
 
-    if (ehdr.e_ident[0] != 0x7F || ehdr.e_ident[1] != 'E' || ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F') {
-        return -1;
-    }
-
-    if (ehdr.e_ident[4] != ELFCLASS64 || ehdr.e_machine != EM_X86_64) {
+    if (!valid_header(&ehdr)) {
         return -1;
     }
 
@@ -131,6 +134,8 @@ static int elf_load_segments(vfs_node_t *file, pagemap_t *map, uintptr_t base_va
 
         uintptr_t seg_vaddr = base_vaddr + p->p_vaddr;
         if (seg_vaddr < base_vaddr || !vmm_user_range(seg_vaddr, p->p_memsz) ||
+            (p->p_align > 1 && ((p->p_align & (p->p_align - 1)) ||
+             ((p->p_vaddr - p->p_offset) & (p->p_align - 1)))) ||
             p->p_filesz > p->p_memsz || p->p_offset > file->length ||
             p->p_filesz > file->length - p->p_offset) {
             kfree(phdrs);
@@ -575,22 +580,17 @@ static int elf_apply_relocations(pagemap_t *map, elf_loaded_so_t *target, elf_lo
 
 int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info) {
     if (!file || file->flags != VFS_TYPE_FILE || !file->ops || !file->ops->read || !map || !info)
-        return -1;
+        return -8;
 
     memset(info, 0, sizeof(*info));
 
     Elf64_Ehdr ehdr;
     if (file->ops->read(file, 0, sizeof(Elf64_Ehdr), &ehdr) != sizeof(Elf64_Ehdr)) {
         klog_error("ELF: Failed to read ELF header!");
-        return -1;
+        return -8;
     }
 
-    if (ehdr.e_ident[0] != 0x7F || ehdr.e_ident[1] != 'E' || ehdr.e_ident[2] != 'L' || ehdr.e_ident[3] != 'F') {
-        return -1;
-    }
-    if (ehdr.e_ident[4] != ELFCLASS64 || ehdr.e_machine != EM_X86_64) {
-        return -1;
-    }
+    if (!valid_header(&ehdr)) return -8;
 
     uintptr_t exe_base = (ehdr.e_type == ET_DYN) ? 0x0000000000400000ULL : 0;
     uintptr_t dyn_vaddr = 0;
@@ -600,37 +600,47 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
 
     /* Read program headers to check for PT_INTERP and PT_PHDR */
     if (ehdr.e_phentsize != sizeof(Elf64_Phdr) || !ehdr.e_phnum ||
-        ehdr.e_phoff > file->length || ehdr.e_phnum > (file->length - ehdr.e_phoff) / sizeof(Elf64_Phdr)) return -1;
+        ehdr.e_phoff > file->length || ehdr.e_phnum > (file->length - ehdr.e_phoff) / sizeof(Elf64_Phdr)) return -8;
     size_t phdr_size = ehdr.e_phnum * sizeof(Elf64_Phdr);
     Elf64_Phdr *raw_phdrs = (Elf64_Phdr *)kmalloc(phdr_size);
-    if (!raw_phdrs || file->ops->read(file, ehdr.e_phoff, phdr_size, raw_phdrs) != (ssize_t)phdr_size) {
-        if (raw_phdrs)
-            kfree(raw_phdrs);
-        return -1;
+    if (!raw_phdrs) return -12;
+    if (file->ops->read(file, ehdr.e_phoff, phdr_size, raw_phdrs) != (ssize_t)phdr_size) {
+        kfree(raw_phdrs);
+        return -8;
     }
 
-    uintptr_t phdr_vaddr = 0;
+    uintptr_t phdr_vaddr = 0, declared_phdr = 0;
+    bool executable_entry = false;
     for (size_t i = 0; i < ehdr.e_phnum; i++) {
         Elf64_Phdr *p = &raw_phdrs[i];
         if (p->p_type == PT_INTERP) {
             size_t path_len = p->p_filesz;
-            if (path_len > sizeof(info->interp_path) - 1)
-                path_len = sizeof(info->interp_path) - 1;
-            if (p->p_offset > file->length || path_len > file->length - p->p_offset ||
-                file->ops->read(file, p->p_offset, path_len, info->interp_path) != (ssize_t)path_len) {
+            if (info->interp_path[0] || path_len < 2 || path_len > sizeof(info->interp_path) ||
+                p->p_offset > file->length || path_len > file->length - p->p_offset ||
+                file->ops->read(file, p->p_offset, path_len, info->interp_path) != (ssize_t)path_len ||
+                info->interp_path[0] != '/' || strnlen(info->interp_path, path_len) != path_len - 1) {
                 kfree(raw_phdrs);
-                return -1;
+                return -8;
             }
-            info->interp_path[path_len] = '\0';
         } else if (p->p_type == PT_PHDR) {
-            phdr_vaddr = exe_base + p->p_vaddr;
+            if (declared_phdr || p->p_offset != ehdr.e_phoff || p->p_filesz < phdr_size ||
+                p->p_vaddr + exe_base < exe_base) {
+                kfree(raw_phdrs);
+                return -8;
+            }
+            declared_phdr = exe_base + p->p_vaddr;
+        } else if (p->p_type == PT_LOAD) {
+            if ((p->p_flags & PF_X) && ehdr.e_entry >= p->p_vaddr && ehdr.e_entry - p->p_vaddr < p->p_filesz)
+                executable_entry = true;
+            if ((p->p_flags & PF_R) && ehdr.e_phoff >= p->p_offset && p->p_filesz >= phdr_size &&
+                ehdr.e_phoff - p->p_offset <= p->p_filesz - phdr_size)
+                phdr_vaddr = exe_base + p->p_vaddr + (ehdr.e_phoff - p->p_offset);
         }
     }
     kfree(raw_phdrs);
 
-    if (phdr_vaddr == 0) {
-        phdr_vaddr = exe_base + ehdr.e_phoff;
-    }
+    if (!executable_entry || (info->interp_path[0] && (!phdr_vaddr ||
+        (declared_phdr && declared_phdr != phdr_vaddr)))) return -8;
     info->phdr_vaddr = phdr_vaddr;
     info->phnum = ehdr.e_phnum;
     info->phent = ehdr.e_phentsize ? ehdr.e_phentsize : sizeof(Elf64_Phdr);
@@ -638,17 +648,13 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
     info->entry = exe_base + ehdr.e_entry;
     info->program_entry = info->entry;
 
-    elf_loaded_so_t *loaded_sos = kmalloc(MAX_LOADED_SO * sizeof(elf_loaded_so_t));
-    if (!loaded_sos) {
-        return -1;
-    }
-    memset(loaded_sos, 0, MAX_LOADED_SO * sizeof(elf_loaded_so_t));
+    elf_loaded_so_t *loaded_sos = NULL;
     size_t loaded_so_count = 0;
+    elf_tls_info_t tls = {0};
 
-    if (elf_load_segments(file, map, exe_base, &exe_memsz, &exe_phdrs, &exe_phnum, &dyn_vaddr, &loaded_sos[0].tls) != 0) {
+    if (elf_load_segments(file, map, exe_base, &exe_memsz, &exe_phdrs, &exe_phnum, &dyn_vaddr, &tls) != 0) {
         klog_error("ELF: Failed to load executable segments!");
-        kfree(loaded_sos);
-        return -1;
+        return -8;
     }
 
     uintptr_t calculated_brk = exe_base + exe_memsz;
@@ -658,41 +664,64 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
     vfs_node_t *interp_file = NULL;
     if (info->interp_path[0] != '\0') {
         interp_file = vfs_lookup(info->interp_path);
-        if (!interp_file) {
-            /* Fallback: native SzpontOS binaries have linker-emitted dummy PT_INTERP, handled in-kernel */
+        if (!interp_file && (!strcmp(info->interp_path, "/lib64/ld-linux-x86-64.so.2") ||
+                             !strcmp(info->interp_path, "/lib/ld64.so.1") ||
+                             !strcmp(info->interp_path, "/lib/ld.so.1"))) {
+            /* Only the old toolchain defaults opt into the kernel linker. */
             info->interp_path[0] = '\0';
+        } else if (!interp_file || interp_file->flags != VFS_TYPE_FILE) {
+            kfree(exe_phdrs);
+            return interp_file ? -13 : -2;
         }
     }
 
-    if (interp_file && interp_file->flags == VFS_TYPE_FILE) {
+    if (interp_file) {
         Elf64_Ehdr interp_ehdr;
-        if (interp_file->ops->read(interp_file, 0, sizeof(Elf64_Ehdr), &interp_ehdr) != sizeof(Elf64_Ehdr)) {
+        if (!interp_file->ops || !interp_file->ops->read ||
+            interp_file->ops->read(interp_file, 0, sizeof(Elf64_Ehdr), &interp_ehdr) != sizeof(Elf64_Ehdr) ||
+            !valid_header(&interp_ehdr) || interp_ehdr.e_type != ET_DYN) {
             klog_error("ELF: Failed to read interpreter header!");
-            if (exe_phdrs)
-                kfree(exe_phdrs);
-            kfree(loaded_sos);
-            return -1;
+            goto load_failed;
         }
 
         uintptr_t interp_base = 0x0000710000000000ULL;
         uintptr_t interp_memsz = 0;
-        if (elf_load_segments(interp_file, map, interp_base, &interp_memsz, NULL, NULL, NULL, NULL) != 0) {
+        Elf64_Phdr *headers = NULL;
+        size_t count = 0;
+        if (calculated_brk > interp_base ||
+            elf_load_segments(interp_file, map, interp_base, &interp_memsz, &headers, &count, NULL, NULL) != 0) {
             klog_error("ELF: Failed to load interpreter segments!");
-            if (exe_phdrs)
-                kfree(exe_phdrs);
-            kfree(loaded_sos);
-            return -1;
+            goto load_failed;
         }
+
+        bool entry_ok = false, headers_ok = false;
+        for (size_t i = 0; i < count; ++i) {
+            Elf64_Phdr *p = &headers[i];
+            if (p->p_type == PT_INTERP) { entry_ok = false; break; }
+            if (p->p_type != PT_LOAD) continue;
+            if ((p->p_flags & PF_X) && interp_ehdr.e_entry >= p->p_vaddr &&
+                interp_ehdr.e_entry - p->p_vaddr < p->p_filesz) entry_ok = true;
+            if ((p->p_flags & PF_R) && !p->p_offset && !p->p_vaddr &&
+                p->p_filesz >= interp_ehdr.e_phoff + count * sizeof(*p)) headers_ok = true;
+        }
+        kfree(headers);
+        if (!entry_ok || !headers_ok) goto load_failed;
 
         /* For dynamic linker, AT_BASE is the interpreter's base address, and entry is interpreter entry */
         info->base_vaddr = interp_base;
         info->entry = interp_base + interp_ehdr.e_entry;
 
-        if (exe_phdrs)
-            kfree(exe_phdrs);
-        kfree(loaded_sos);
+        kfree(exe_phdrs);
+        return 0;
     } else {
         /* Native dynamic loading for SzpontOS binaries */
+        loaded_sos = kmalloc(MAX_LOADED_SO * sizeof(elf_loaded_so_t));
+        if (!loaded_sos) {
+            kfree(exe_phdrs);
+            return -12;
+        }
+        memset(loaded_sos, 0, MAX_LOADED_SO * sizeof(elf_loaded_so_t));
+        loaded_sos[0].tls = tls;
         /* Register main executable in loaded_sos[0] */
         strncpy(loaded_sos[0].name, "main", sizeof(loaded_sos[0].name) - 1);
         loaded_sos[0].base_vaddr = exe_base;
@@ -928,7 +957,7 @@ load_failed:
     }
     kfree(loaded_sos);
     kfree(exe_phdrs);
-    return -1;
+    return -8;
 }
 
 static int stack_string(pagemap_t *map, uintptr_t *sp, const char *str) {

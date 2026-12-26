@@ -81,6 +81,7 @@ def rescue_archive(root, output):
     configs = {f"etc/{name}" for name in ("profile", "shrc", "passwd", "group", "rc.shutdown")}
     files.update(configs)
     files.update(('lib/libc.so', 'lib/libm.so', 'bin/rm', 'usr/bin/passwd'))
+    files.update(('lib/ld-szpontos-x86-64.so.1', 'usr/bin/env', 'usr/bin/head', 'usr/bin/grep'))
     links = {}
     pending = list(files)
     while pending:

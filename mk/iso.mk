@@ -42,10 +42,10 @@ PACK_INITRAMFS = python3 scripts/make_initramfs.py "$(ROOTFS_DIR)" "$@" \
 ifeq ($(PROFILE),cli)
 CLI_BINS := cat chmod chown date df dmesg hostname ifconfig kill login ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname
 CLI_TESTS := blockcheck compattest corecheck epolltest eventfdtest eventpollcheck ext2writecheck homecheck inotifytest kqueuetest processcheck ptytest sharedcheck shmtest signalfdtest sysfstest threadtest timerfdtest tmpfstest unixtest
-CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,free killall rename sudo passwd useradd userdel groupadd id) \
+CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep free killall rename sudo passwd useradd userdel groupadd id) \
                $(addprefix $(ROOTFS_DIR)/usr/tbin/,$(filter-out blockcheck,$(CLI_TESTS)))
 .PHONY: cli-rootfs
-cli-rootfs:
+cli-rootfs: ldso
 	@$(MAKE) -j$(JOBS) -C libc sysroot
 	@$(MAKE) -j$(JOBS) xkeyboard-config
 	@$(MAKE) -C userland sh init szpontinstall

@@ -2354,8 +2354,10 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
     if (!rc) {
         new_map = vmm_create_address_space();
         if (!new_map) rc = -12;
-        else if (elf_load_binary_info(file, new_map, &elf_info) != 0) rc = -8;
-        else rc = elf_build_initial_stack(new_map, &elf_info, &startup);
+        else {
+            rc = elf_load_binary_info(file, new_map, &elf_info);
+            if (!rc) rc = elf_build_initial_stack(new_map, &elf_info, &startup);
+        }
     }
     for (size_t i = 0; i < startup.argc; i++) kfree((void *)startup.argv[i]);
     for (size_t i = 0; i < startup.envc; i++) kfree((void *)startup.envp[i]);
