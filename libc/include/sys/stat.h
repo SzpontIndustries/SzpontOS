@@ -82,6 +82,9 @@ int mkfifo(const char *pathname, mode_t mode);
 int mkfifoat(int dirfd, const char *pathname, mode_t mode);
 int mknod(const char *pathname, mode_t mode, dev_t dev);
 int mknodat(int dirfd, const char *pathname, mode_t mode, dev_t dev);
+#define UTIME_NOW  1073741823L
+#define UTIME_OMIT 1073741822L
+int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags);
 int futimens(int fd, const struct timespec times[2]);
 
 #ifdef __cplusplus

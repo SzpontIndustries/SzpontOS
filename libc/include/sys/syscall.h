@@ -122,6 +122,7 @@ extern "C" {
 #define SYS_setegid 126
 #define SYS_rt_sigpending 127
 #define SYS_mknod 133
+#define SYS_utime 132
 #define SYS_statfs 137
 #define SYS_fstatfs 138
 #define SYS_getpriority 140
@@ -153,6 +154,7 @@ extern "C" {
 #define SYS_clock_getres 229
 #define SYS_exit_group 231
 #define SYS_tgkill 234
+#define SYS_utimes 235
 #define SYS_openat 257
 #define SYS_mkdirat 258
 #define SYS_mknodat 259

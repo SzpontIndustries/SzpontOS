@@ -1247,35 +1247,55 @@ static int64_t sys_chmod(const char *path, mode_t mode) {
     return vfs_chmod(kpath, mode);
 }
 
-/* The null-path form of utimensat pins the open inode throughout the update. */
-static int64_t sys_futimens(int fd, uintptr_t user_times) {
+static int64_t sys_set_times(int call, int dirfd, const char *path, uintptr_t user_times, int flags) {
     enum { NOW = 1073741823, OMIT = 1073741822 };
+    if (flags & ~AT_SYMLINK_NOFOLLOW || (!path && flags)) return -22;
+    if (!path && call != SYS_utimensat) return -14;
     struct timespec_kernel times[2] = {{0, NOW}, {0, NOW}}, now;
-    if (user_times && !copy_from_user(times, user_times, sizeof(times))) return -14;
+    if (user_times && call == SYS_utime) {
+        int64_t seconds[2];
+        if (!copy_from_user(seconds, user_times, sizeof(seconds))) return -14;
+        for (int i = 0; i < 2; ++i) times[i] = (struct timespec_kernel){seconds[i], 0};
+    } else if (user_times && call == SYS_utimes) {
+        struct timeval_kernel tv[2];
+        if (!copy_from_user(tv, user_times, sizeof(tv))) return -14;
+        for (int i = 0; i < 2; ++i) {
+            if (tv[i].tv_usec < 0 || tv[i].tv_usec >= 1000000) return -22;
+            times[i] = (struct timespec_kernel){tv[i].tv_sec, tv[i].tv_usec * 1000};
+        }
+    } else if (user_times && !copy_from_user(times, user_times, sizeof(times))) return -14;
     bool current = times[0].tv_nsec == NOW && times[1].tv_nsec == NOW;
-    rtc_get_timespec(&now);
+    if (times[0].tv_nsec == NOW || times[1].tv_nsec == NOW) rtc_get_timespec(&now);
     for (int i = 0; i < 2; ++i) {
         int64_t ns = times[i].tv_nsec;
         if (ns == NOW) times[i] = now;
         else if (ns != OMIT && (ns < 0 || ns >= 1000000000)) return -22;
     }
     process_t *proc = sched_get_current_process();
-    file_descriptor_t *file = fd_get(proc, fd);
-    if (!file) return -9;
-    vfs_node_t *node = file->node;
-    int rc;
-    if (!node) rc = -9;
-    else if (times[0].tv_nsec == OMIT && times[1].tv_nsec == OMIT) rc = 0;
-    else if (vfs_readonly(node)) rc = -30;
-    else if (proc->euid && proc->euid != node->uid && (!current || vfs_check_permission(node, VFS_WRITE)))
-        rc = current ? -13 : -1;
-    else if (!node->ops || !node->ops->set_times) rc = -95;
-    else {
-        rc = node->ops->set_times(node, times[0].tv_nsec == OMIT ? NULL : &times[0],
-                                  times[1].tv_nsec == OMIT ? NULL : &times[1]);
-        if (!rc) inotify_file_event(file, IN_ATTRIB);
+    AT_PATH(target);
+    if (path) {
+        int rc = resolve_at(&target, dirfd, path, flags ? 0 : VFS_FOLLOW);
+        if (rc) return rc;
+    } else {
+        /* futimens pins the open inode, even after rename or unlink. */
+        target.base = fd_get(proc, dirfd);
+        if (!target.base || !target.base->node) return -9;
+        target.path.node = target.base->node;
     }
-    fd_release(file);
+    vfs_node_t *node = target.path.node;
+    if (times[0].tv_nsec == OMIT && times[1].tv_nsec == OMIT) return 0;
+    if (vfs_readonly(node)) return -30;
+    if (proc->euid && proc->euid != node->uid) {
+        if (!current) return -1;
+        if (vfs_check_permission(node, VFS_WRITE)) return -13;
+    }
+    if (!node->ops || !node->ops->set_times) return -95;
+    int rc = node->ops->set_times(node, times[0].tv_nsec == OMIT ? NULL : &times[0],
+                                  times[1].tv_nsec == OMIT ? NULL : &times[1]);
+    if (!rc) {
+        if (path) inotify_change(node, &target.path.entry, IN_ATTRIB);
+        else inotify_file_event(target.base, IN_ATTRIB);
+    }
     return rc;
 }
 
@@ -3764,9 +3784,12 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         return sys_readlink((const char *)a1, (char *)a2, (size_t)a3);
     case SYS_chmod:
         return sys_chmod((const char *)a1, (mode_t)a2);
+    case SYS_utime:
+        return sys_set_times(SYS_utime, AT_FDCWD, (const char *)a1, a2, 0);
+    case SYS_utimes:
+        return sys_set_times(SYS_utimes, AT_FDCWD, (const char *)a1, a2, 0);
     case SYS_utimensat:
-        if (a2) return -95; /* Only descriptor-based timestamp updates. */
-        return a4 ? -22 : sys_futimens((int)a1, a3);
+        return sys_set_times(SYS_utimensat, (int)a1, (const char *)a2, a3, (int)a4);
     case SYS_fchmod:
         return sys_fchmod((int)a1, (mode_t)a2);
     case SYS_chown:

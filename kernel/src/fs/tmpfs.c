@@ -729,6 +729,7 @@ static vfs_ops_t g_tmpfs_dir_ops = {.version = tmpfs_version, .stage = tmpfs_sta
 
 static vfs_ops_t g_tmpfs_symlink_ops = {.version = tmpfs_version,
                                         .get_times = tmpfs_get_times,
+                                        .set_times = tmpfs_set_times,
                                         .retain = tmpfs_retain,
                                         .close = tmpfs_release,
                                         .write = NULL,

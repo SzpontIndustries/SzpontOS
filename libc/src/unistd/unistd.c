@@ -709,6 +709,15 @@ mode_t umask(mode_t mask) {
     return (mode_t)__syscall1(SYS_umask, (int64_t)mask);
 }
 
+int utimensat(int dirfd, const char *path, const struct timespec times[2], int flags) {
+    /* A NULL path is reserved for the kernel's descriptor form. */
+    if (!path) {
+        errno = EFAULT;
+        return -1;
+    }
+    return (int)__check_syscall(__syscall4(SYS_utimensat, dirfd, (int64_t)path, (int64_t)times, flags));
+}
+
 int futimens(int fd, const struct timespec times[2]) {
     return (int)__check_syscall(__syscall4(SYS_utimensat, fd, 0, (int64_t)times, 0));
 }

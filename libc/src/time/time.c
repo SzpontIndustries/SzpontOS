@@ -86,16 +86,20 @@ int getitimer(int which, struct itimerval *curr_value) {
     return 0;
 }
 
+/* Let the kernel copy and convert the legacy layouts so faults yield EFAULT. */
+static int set_file_times(int number, const char *filename, const void *times) {
+    int64_t rc = __syscall2(number, (int64_t)filename, (int64_t)times);
+    if (rc >= 0) return 0;
+    errno = (int)-rc;
+    return -1;
+}
+
 int utimes(const char *filename, const struct timeval times[2]) {
-    (void)filename;
-    (void)times;
-    return 0;
+    return set_file_times(SYS_utimes, filename, times);
 }
 
 int utime(const char *filename, const struct utimbuf *times) {
-    (void)filename;
-    (void)times;
-    return 0;
+    return set_file_times(SYS_utime, filename, times);
 }
 
 static struct tm g_tm;

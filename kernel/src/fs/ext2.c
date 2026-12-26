@@ -1519,7 +1519,7 @@ static vfs_ops_t g_ext2_dir_ops = {
     .remount_readonly = ext2_remount_readonly,
 };
 static vfs_ops_t g_ext2_symlink_ops = {
-    .get_times = ext2_get_times,
+    .get_times = ext2_get_times, .set_times = ext2_set_times,
     .version = ext2_version,
     .readlink = ext2_readlink, .close = ext2_close, .retain = ext2_retain, .fsync = ext2_fsync,
 };

@@ -118,6 +118,7 @@
 #define SYS_setegid 126
 #define SYS_rt_sigpending 127
 #define SYS_mknod 133
+#define SYS_utime 132
 #define SYS_statfs 137
 #define SYS_fstatfs 138
 #define SYS_getpriority 140
