@@ -36,7 +36,7 @@ struct rlimit_k {
 typedef struct rlimit_k rlimit_k_t;
 
 /* EXITING is not waitable: its owner still uses the thread list and resources. */
-typedef enum { PROCESS_ACTIVE = 0, PROCESS_ZOMBIE = 1, PROCESS_DEAD = 2, PROCESS_EXITING = 3 } process_status_t;
+typedef enum { PROCESS_ACTIVE = 0, PROCESS_ZOMBIE = 1, PROCESS_DEAD = 2, PROCESS_EXITING = 3, PROCESS_STOPPED = 4 } process_status_t;
 
 typedef struct process {
     pid_t pid;
@@ -95,6 +95,8 @@ typedef struct process {
     int term_sig;
     int priority; /* Nice value: -20 (highest) to 19 (lowest), default 0 */
     uint64_t cpu_time_ns;
+    bool stop_event;
+    bool continue_event;
     wait_queue_t wait_child;
 
     /* Resource Limits */
@@ -149,6 +151,8 @@ process_t *process_get_foreground(void);
 void process_set_foreground(process_t *proc);
 void process_signal_ctty(vfs_node_t *ctty_node, int sig);
 void process_signal_pgrp(pid_t pgid, int sig);
+int process_ctty_set_pgrp(vfs_node_t *ctty, pid_t pgid);
+int process_ctty_acquire(vfs_node_t *ctty);
 void process_check_signals(void);
 size_t process_get_list(proc_info_t *buf, size_t max_count);
 

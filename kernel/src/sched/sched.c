@@ -295,6 +295,20 @@ void sched_unblock_thread(thread_t *thread) {
     spinlock_release_irqrestore(&g_sched_lock, flags);
 }
 
+void sched_stop_thread(thread_t *thread) {
+    if (!thread || thread->state == THREAD_ZOMBIE) return;
+    if (thread->state == THREAD_READY || thread->state == THREAD_SLEEPING ||
+        thread->state == THREAD_BLOCKED)
+        list_remove(&thread->sched_node);
+    thread->state = THREAD_STOPPED;
+}
+
+void sched_resume_thread(thread_t *thread) {
+    if (!thread || thread->state != THREAD_STOPPED) return;
+    thread->state = THREAD_READY;
+    list_add_tail(&g_ready_queue, &thread->sched_node);
+}
+
 static void sched_yield_locked(uint64_t flags) {
     if (!g_sched_started) {
         spinlock_release_irqrestore(&g_sched_lock, flags);

@@ -15,7 +15,8 @@ typedef enum {
     THREAD_RUNNING = 1,
     THREAD_BLOCKED = 2,
     THREAD_SLEEPING = 3,
-    THREAD_ZOMBIE = 4
+    THREAD_ZOMBIE = 4,
+    THREAD_STOPPED = 5
 } thread_state_t;
 
 typedef struct thread {
