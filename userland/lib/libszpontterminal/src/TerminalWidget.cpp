@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cerrno>
+#include <sys/wait.h>
 
 namespace SzpontTerminal {
 
@@ -122,6 +123,7 @@ TerminalWidget::~TerminalWidget() {
 void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
     auto session = state_.session;
     if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
+    close_requested_ = true;
     session->begin_close(std::move(reviewed));
     X11Backend::instance().cancel_pastes(session.get());
     if (auto *app = Application::instance()) app->watch_writable(session->master_fd(), false);
@@ -298,6 +300,19 @@ void TerminalWidget::arrange(Rect bounds) {
     update_layout_metrics();
 }
 
+std::string TerminalWidget::exit_label() const {
+    auto status = state_.session->exit_status();
+    if (!status) return {};
+    if (*status >= 0 && WIFEXITED(*status)) return "Exit " + std::to_string(WEXITSTATUS(*status));
+    if (*status >= 0 && WIFSIGNALED(*status)) return "Signal " + std::to_string(WTERMSIG(*status));
+    return "Exited";
+}
+
+void TerminalWidget::restart() {
+    if (!finished() || closing()) return;
+    if (!start(command_, custom_title_)) show_toast("Restart failed");
+}
+
 bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std::string &custom_title) {
     auto *app = Application::instance();
     if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive()) {
@@ -309,14 +324,23 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     int cols = state_.session->cols();
     int rows = state_.session->rows();
 
-    state_ = ViewState{};
-    sync_profile_colors();
-    auto session = state_.session;
+    ViewState next;
+    auto session = next.session;
     session->set_scrollback_limit(profile_.scrollback);
     if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_)) {
         error(errno);
         return false;
     }
+    state_ = std::move(next);
+    command_ = exec_args;
+    custom_title_ = custom_title;
+    close_requested_ = false;
+    selecting_ = dragging_scrollbar_ = menu_open_ = false;
+    click_streak_ = 0;
+    toast_text_.clear();
+    cursor_blink_on_ = true;
+    if (search_open_) toggle_search();
+    sync_profile_colors();
     int fd = session->master_fd();
     session->on_pty_error = [this](int code) { error(code); };
     session->on_hangup = [app, fd] { app->unwatch_fd(fd); };
@@ -359,6 +383,9 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     };
     session->on_closed = [this](int status) {
         stop_events();
+        menu_open_ = false;
+        state_.mouse_buttons = 0;
+        update();
         process_exited(status);
     };
     // A signal handler may remove the widget during dispatch.
@@ -378,6 +405,7 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     });
     start_blink();
     title_changed(session->title());
+    update();
     return true;
 }
 
@@ -464,7 +492,7 @@ void TerminalWidget::paste_clipboard() {
 }
 
 void TerminalWidget::request_paste(X11Backend::Channel channel) {
-    if (mode_ == Mode::Preview || !window() || closing()) return;
+    if (mode_ == Mode::Preview || !window() || closing() || finished()) return;
     auto session = state_.session;
     std::weak_ptr<TerminalSession> weak = session;
     X11Backend::instance().paste_text(window()->backend_handle(),
@@ -721,9 +749,9 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
     int dot_r = ui_px(7);
     int dot_y = status_rect_.y + (status_rect_.height - dot_r) / 2;
     painter.fill_rounded_rect({ui_px(10), dot_y, dot_r, dot_r}, dot_r / 2,
-                              sess.scroll_offset() > 0 ? theme.warning() : theme.success());
+                              finished() ? theme.text_muted() : sess.scroll_offset() > 0 ? theme.warning() : theme.success());
 
-    std::string left_msg = sess.title();
+    std::string left_msg = finished() ? exit_label() : sess.title();
     if (sess.scroll_offset() > 0) {
         left_msg += "  ·  SCROLL -" + std::to_string(sess.scroll_offset());
     }
@@ -740,6 +768,7 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
     int pt = font_size_override_ > 0 ? font_size_override_ : profile_.font_size;
     std::string right_msg = std::to_string(sess.cols()) + "x" + std::to_string(sess.rows()) +
                             "  ·  " + std::to_string(pt) + "pt  ·  UTF-8";
+    if (finished()) right_msg = "Ctrl+Shift+R: Restart";
     painter.draw_text({width() / 2, status_rect_.y, width() / 2 - ui_px(10), status_rect_.height},
                       right_msg, theme.caption_font(), theme.text_muted(),
                       TextAlignment::Right, VerticalAlignment::Center);
@@ -758,7 +787,7 @@ void TerminalWidget::paint_context_menu(Painter &painter, const Palette &pal) {
             painter.fill_rounded_rect(r, ui_px(5), theme.surface_active());
         }
         painter.draw_text({r.x + ui_px(10), r.y, r.width - ui_px(16), r.height},
-                          menu_items_[i], theme.caption_font(), theme.text_primary(),
+                          i == 1 && finished() ? "Restart" : menu_items_[i], theme.caption_font(), theme.text_primary(),
                           TextAlignment::Left, VerticalAlignment::Center);
         y += row_h;
     }
@@ -794,6 +823,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
             int idx = (event.y() - menu_rect_.y - ui_px(4)) / ui_px(28);
             menu_open_ = false;
             if (idx == 0) copy_selection();
+            else if (idx == 1 && finished()) restart();
             else if (idx == 1) paste_clipboard();
             else if (idx == 2) toggle_search();
             else if (idx == 3) clear_active();
@@ -958,12 +988,13 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     auto &sess = *state_.session;
-    bool application = sess.alt_screen() || sess.app_cursor() || sess.app_keypad();
+    bool application = sess.alive() && (sess.alt_screen() || sess.app_cursor() || sess.app_keypad());
     auto keep_alive = shared_from_this();
     shortcut(event, application);
     if (event.is_accepted()) return;
     // Terminal UI shortcuts
     if (ctrl && shift) {
+        if (finished() && (sym == XK_R || sym == XK_r)) { restart(); event.accept(); return; }
         if (sym == XK_C || sym == XK_c) { copy_selection(); event.accept(); return; }
         if (sym == XK_V || sym == XK_v) { paste_clipboard(); event.accept(); return; }
         if (sym == XK_F || sym == XK_f) { toggle_search(); event.accept(); return; }
@@ -990,6 +1021,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         }
     }
 
+    if (!sess.alive()) return;
     int modifier = 1 + shift + 2 * alt + 4 * ctrl;
     auto seq = special_key(sym, modifier, sess);
     if (!seq.empty()) {

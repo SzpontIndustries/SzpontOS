@@ -16,7 +16,7 @@ private:
     using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
     void request_close(Tab target, const Review &approved = {});
-    void remove_tab(int index);
+    void remove_tab(SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
     void open_preferences();
     void shortcut(SzpontUI::KeyEvent &event, bool application);

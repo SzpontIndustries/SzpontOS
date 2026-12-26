@@ -8,6 +8,11 @@ namespace SzponTerm {
 using namespace SzpontUI;
 using namespace SzpontTerminal;
 
+static std::string tab_title(const TerminalWidget &tab) {
+    if (!tab.finished()) return tab.title();
+    return "[" + tab.exit_label() + "] " + tab.title();
+}
+
 TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(window) {
     dialog_->on_dismissed.connect([this] {
         reviewed_tab_.reset();
@@ -51,7 +56,7 @@ void TerminalTabs::update_hints() {
 
 void TerminalTabs::sync_window_title() {
     if (tabs_.empty()) return;
-    const auto &title = tabs_[active_tab_]->title();
+    auto title = tab_title(*tabs_[active_tab_]);
     window_.set_title(title.empty() ? "SzponTerm" : title + " — SzponTerm");
     update(tab_bar_rect_);
 }
@@ -67,8 +72,12 @@ bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::s
     tab->title_changed.connect([this](const std::string &) { sync_window_title(); });
     tab->metrics_changed.connect([this] { update_hints(); });
     tab->process_exited.connect([this, view = tab.get()](int) {
-        auto it = std::find_if(tabs_.begin(), tabs_.end(), [view](const auto &t) { return t.get() == view; });
-        if (it != tabs_.end()) remove_tab(static_cast<int>(it - tabs_.begin()));
+        if (view->closing()) {
+            remove_tab(view);
+            return;
+        }
+        if (reviewed_tab_.lock().get() == view) dialog_->dismiss();
+        sync_window_title();
     });
     tab->shortcut.connect([this](KeyEvent &event, bool application) { shortcut(event, application); });
     tab->add_menu_action("New Tab", [this] { add_tab(); });
@@ -112,11 +121,17 @@ void TerminalTabs::request_close(Tab target, const Review &approved) {
     }
     // Commit only after every live session has passed the same review.
     if (!target) closing_window_ = true;
-    for (size_t i = 0; i < sessions.size(); ++i) sessions[i]->request_close(std::move(current[i]));
+    for (size_t i = 0; i < sessions.size(); ++i) {
+        // A reaped child will never send another process_exited signal.
+        if (sessions[i]->finished()) remove_tab(sessions[i].get());
+        else sessions[i]->request_close(std::move(current[i]));
+    }
 }
 
-void TerminalTabs::remove_tab(int index) {
-    if (index < 0 || static_cast<size_t>(index) >= tabs_.size()) return;
+void TerminalTabs::remove_tab(TerminalWidget *view) {
+    auto it = std::find_if(tabs_.begin(), tabs_.end(), [view](const auto &t) { return t.get() == view; });
+    if (it == tabs_.end()) return;
+    int index = static_cast<int>(it - tabs_.begin());
     bool dismiss = reviewed_tab_.lock() == tabs_[index];
     remove_child(tabs_[index]);
     tabs_.erase(tabs_.begin() + index);
@@ -218,7 +233,7 @@ void TerminalTabs::on_paint(Painter &painter) {
 
         int close_sz = ui_px(16);
         Rect close_box{box.right() - close_sz - ui_px(6), box.y + (box.height - close_sz) / 2, close_sz, close_sz};
-        std::string title = tabs_[i]->title();
+        std::string title = tab_title(*tabs_[i]);
         painter.push_clip({box.x + ui_px(8), box.y, std::max(10, close_box.x - box.x - ui_px(10)), box.height});
         painter.draw_text({box.x + ui_px(10), box.y, close_box.x - box.x - ui_px(12), box.height},
                           title, theme.caption_font(), active ? pal.fg : theme.text_secondary(),

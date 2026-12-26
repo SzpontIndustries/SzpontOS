@@ -203,22 +203,19 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
                             const std::vector<std::string> &exec_args,
                             const std::string &custom_title, int cell_width, int cell_height) {
     detach();
-    requested_ = geometry(cols, rows, cell_width, cell_height);
-    cols_ = requested_.ws_col;
-    rows_ = requested_.ws_row;
-    reset_terminal();
+    auto initial = geometry(cols, rows, cell_width, cell_height);
 
     int master = -1, slave = -1;
     // Inherit the line discipline and control characters of the fresh PTY.
-    if (openpty(&master, &slave, nullptr, nullptr, &requested_) < 0) {
+    if (openpty(&master, &slave, nullptr, nullptr, &initial) < 0) {
         return false;
     }
 
     // openpty treats its winsize as best effort. Establish it before exec
     // so curses never observes the driver's default grid during startup.
     winsize actual{};
-    if (ioctl(master, TIOCGWINSZ, &actual) < 0 || !same_size(actual, requested_)) {
-        for (int attempt = 0; ioctl(master, TIOCSWINSZ, &requested_) < 0; ++attempt) {
+    if (ioctl(master, TIOCGWINSZ, &actual) < 0 || !same_size(actual, initial)) {
+        for (int attempt = 0; ioctl(master, TIOCSWINSZ, &initial) < 0; ++attempt) {
             int code = errno;
             if (attempt < 3 && temporary_error(code)) continue;
             close(master);
@@ -227,7 +224,6 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
             return false;
         }
     }
-    confirmed_ = requested_;
 
     if (fcntl(master, F_SETFL, O_NONBLOCK) < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) < 0) {
         close(master);
@@ -299,6 +295,12 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     }
 
     close(slave);
+    // Only replace a completed screen once the new child owns its PTY.
+    requested_ = confirmed_ = initial;
+    cols_ = initial.ws_col;
+    rows_ = initial.ws_row;
+    reset_terminal();
+    exit_status_.reset();
     write_failed_ = false;
     master_fd_ = master;
     child_pid_ = pid;
@@ -494,6 +496,11 @@ bool TerminalSession::check_exited() {
             master_fd_ = -1;
         }
         if (!pending_input_.empty() && on_input_error) on_input_error(EIO);
+        pending_input_.clear();
+        input_offset_ = 0;
+        mouse_tracking_ = 0;
+        cursor_visible_ = false;
+        exit_status_ = status;
         alive_ = false;
         if (auto callback = on_closed) callback(status);
         return true;

@@ -1,4 +1,5 @@
 #pragma once
+#include <optional>
 
 #include <array>
 #include <cstdint>
@@ -108,6 +109,8 @@ public:
     int master_fd() const { return master_fd_; }
     pid_t child_pid() const { return child_pid_; }
     bool alive() const { return alive_; }
+    // Raw wait status; -1 if the host reaped the child first.
+    std::optional<int> exit_status() const { return exit_status_; }
     int cols() const { return cols_; }
     int rows() const { return rows_; }
     int cursor_x() const { return screen_.cursor.x; }
@@ -201,6 +204,7 @@ private:
     int master_fd_{-1};
     pid_t child_pid_{-1};
     bool alive_{false};
+    std::optional<int> exit_status_;
     bool direct_command_{};
     bool hung_up_{};
     struct Shutdown;

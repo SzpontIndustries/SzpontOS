@@ -20,7 +20,10 @@ public:
 
     bool start(const std::vector<std::string> &command = {}, const std::string &title = {});
     TerminalSession::Activity activity() const { return state_.session->activity(); }
-    bool closing() const { return state_.session->closing(); }
+    bool closing() const { return close_requested_; }
+    bool finished() const { return state_.session->exit_status().has_value(); }
+    std::string exit_label() const;
+    void restart();
     void request_close(TerminalSession::Activity reviewed);
     void set_preview(const TerminalProfile &draft, std::string_view sample);
     const std::string &title() const { return state_.session->title(); }
@@ -102,6 +105,9 @@ private:
     Mode mode_;
     std::string preview_sample_;
     ViewState state_;
+    bool close_requested_{};
+    std::vector<std::string> command_;
+    std::string custom_title_;
     SzpontUI::TimerId blink_timer_{}, child_timer_{}, bell_timer_{};
     TerminalProfile profile_;
     int font_size_override_{0};
