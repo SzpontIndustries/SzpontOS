@@ -80,10 +80,12 @@ include $(ROOT_DIR)/libc/ldso/ldso.mk
 libc: ldso $(CRT0_O) $(LIBC_A) $(LIBC_SO) $(LIBM_A) $(LIBM_SO) $(LIBDL_A)
 
 # Compile Libc C sources
-$(BUILD_DIR)/libc/src/stdlib/crypt.o: USER_CFLAGS += -I$(ARGON_DIR)/include -I$(ARGON_DIR)/src
-$(ARGON_OBJS): $(BUILD_DIR)/libc/argon2/%.o: $(ARGON_DIR)/src/%.c $(ARGON_INPUTS)
+$(BUILD_DIR)/libc/src/stdlib/crypt.o: USER_CFLAGS += $(ARGON_INCLUDES)
+$(BUILD_DIR)/libc/src/stdlib/crypt.o: $(ARGON_HEADERS) $(ROOT_DIR)/mk/argon2.mk
+$(ARGON_OBJS): $(BUILD_DIR)/libc/argon2/%.o: $(ARGON_DIR)/src/%.c $(ARGON_HEADERS) $(ROOT_DIR)/mk/argon2.mk
 	@mkdir -p $(dir $@)
-	@$(CC) $(USER_CFLAGS) -Wno-type-limits -DARGON2_NO_THREADS -fvisibility=hidden -I$(ARGON_DIR)/include -c $< -o $@
+	@$(CC) $(USER_CFLAGS) -Wno-type-limits -DARGON2_NO_THREADS -fvisibility=hidden $(ARGON_INCLUDES) \
+	    -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
 $(BUILD_DIR)/libc/%.o: $(ROOT_DIR)/libc/%.c
 	@mkdir -p $(dir $@)
@@ -233,7 +235,7 @@ $(SYSROOT_STAMP): $(SYSROOT_RUNTIME) $(LIBC_HEADERS) $(UAPI_HEADERS) $(SYSROOT_T
 	@rm -f $(SYSROOT_DIR)/usr/lib/*.la
 	@touch $@
 
-LIBC_DEPS := $(LIBC_C_OBJS:.o=.d)
+LIBC_DEPS := $(LIBC_C_OBJS:.o=.d) $(ARGON_OBJS:.o=.d)
 -include $(LIBC_DEPS)
 
 sysroot: $(SYSROOT_STAMP)

@@ -151,3 +151,6 @@
 [submodule "third_party/cairo"]
 	path = third_party/cairo
 	url = https://gitlab.freedesktop.org/cairo/cairo.git
+[submodule "third_party/argon2"]
+	path = third_party/argon2
+	url = https://github.com/P-H-C/phc-winner-argon2.git

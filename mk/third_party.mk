@@ -32,7 +32,7 @@ $(FILE_BUILD_DIR)/Makefile $(CURL_BUILD_DIR)/Makefile $(FASTFETCH_BUILD_DIR)/Mak
 # intentional local changes.
 # ==============================================================================
 .PHONY: submodules-check
-submodules-check:
+submodules-check: argon2-check
 	@missing=""; \
 	for d in third_party/*/; do \
 		if [ -d "$$d" ] && [ -z "$$(ls -A "$$d" | grep -v '^\.git$$')" ]; then \
