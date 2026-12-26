@@ -824,7 +824,11 @@ static int64_t sys_getdents(int fd, void *dirp, size_t count) {
     if (!f->node || !f->node->ops || !f->node->ops->readdir)
         return -1;
 
-    vfs_dirent_t *dent = f->node->ops->readdir(f->node, (uint32_t)f->offset);
+    vfs_dirent_t *dent = NULL;
+    if (f->node->ops->readdir_checked) {
+        int rc = f->node->ops->readdir_checked(f->node, (uint32_t)f->offset, &dent);
+        if (rc) return rc;
+    } else dent = f->node->ops->readdir(f->node, (uint32_t)f->offset);
     if (!dent)
         return 0;
 
@@ -1424,11 +1428,38 @@ static int64_t sys_fversion(int fd, uintptr_t out) {
     vfs_node_t *node = file->node;
     file_version_t version;
     int rc = -95;
-    if (node && node->flags == VFS_TYPE_FILE && node->ops && node->ops->version)
+    if (node && node->ops && node->ops->version)
         rc = node->ops->version(node, &version);
     fd_release(file);
     if (rc) return rc;
     return copy_to_user(out, &version, sizeof(version)) ? 0 : -14;
+}
+
+static int64_t sys_tree_op(unsigned op, uintptr_t path, uintptr_t to, uintptr_t data, uint64_t epoch) {
+    if (!op) return vfs_epoch();
+    char name[256], target[256];
+    if (copy_string_from_user(name, path, sizeof(name)) < 0 ||
+        (to && copy_string_from_user(target, to, sizeof(target)) < 0)) return -14;
+    if (op == 3) {
+        file_version_t pair[2];
+        if (!copy_from_user(pair, data, sizeof(pair))) return -14;
+        publish_guard_t guard = {.source = pair[0], .parent = pair[1], .tree = true, .epoch = epoch};
+        if (to && !epoch) return -22;
+        return vfs_publish(name, to ? target : NULL, to ? RENAME_NOREPLACE : 0, &guard);
+    }
+    file_version_t version;
+    int rc;
+    if (op == 1) {
+        vfs_node_t *node = vfs_lookup_nofollow_checked(name, &rc);
+        if (!node) return rc ? rc : -2;
+        if (!node->ops || !node->ops->version) return -95;
+        rc = node->ops->version(node, &version);
+    } else if (op == 2) {
+        if (!user_buffer((void *)data, sizeof(version), true)) return -14;
+        rc = vfs_stage(name, to ? target : NULL, &version);
+    } else return -22;
+    if (rc) return rc;
+    return copy_to_user(data, &version, sizeof(version)) ? 0 : -14;
 }
 
 static int64_t sys_publish_file(uintptr_t from, uintptr_t to, unsigned flags,
@@ -3820,6 +3851,8 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         return sys_ftruncate((int)a1, (off_t)a2);
     case SYS_rename:
         return sys_rename((const char *)a1, (const char *)a2);
+    case SYS_tree_op:
+        return sys_tree_op(a1, a2, a3, a4, a5);
     case SYS_fversion:
         return sys_fversion((int)a1, a2);
     case SYS_publish_file:

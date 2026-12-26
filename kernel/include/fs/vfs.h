@@ -27,10 +27,15 @@ typedef struct file_version {
 } file_version_t;
 
 typedef struct publish_guard {
-    file_version_t source, destination;
+    file_version_t source, destination, parent;
+    uint64_t epoch;
+    bool tree;
 } publish_guard_t;
 
 uint64_t vfs_unique_id(void);
+uint64_t vfs_epoch(void);
+void vfs_mutated(void);
+int vfs_stage(const char *path, const char *target, file_version_t *out);
 bool vfs_version_matches(const file_version_t *actual, const file_version_t *expected);
 int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const publish_guard_t *guard);
 
@@ -119,6 +124,8 @@ typedef struct vfs_ops {
     short (*poll)(struct file_descriptor *file, short events);
     /* Preserve storage errors for callers that must prove absence. */
     struct vfs_node *(*finddir_checked)(struct vfs_node *node, const char *name, int *error);
+    int (*stage)(struct vfs_node *, const char *, const char *, file_version_t *);
+    int (*readdir_checked)(struct vfs_node *, uint32_t, struct vfs_dirent **);
     int (*version)(struct vfs_node *, file_version_t *);
     /* Pin the newly created inode before releasing the namespace lock. */
     int (*create_pinned)(struct vfs_node *, const char *, mode_t, struct vfs_node **);

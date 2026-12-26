@@ -1222,6 +1222,29 @@ int fversion(int fd, file_version_t *version) {
     return 0;
 }
 
+static int tree_op(int op, const char *path, const char *to, const void *data, unsigned long epoch) {
+    int64_t rc = __syscall5(SYS_tree_op, op, (int64_t)path, (int64_t)to, (int64_t)data, epoch);
+    if (rc < 0) { errno = -rc; return -1; }
+    return 0;
+}
+
+int szpont_lversion(const char *path, file_version_t *version) {
+    return tree_op(1, path, NULL, version, 0);
+}
+
+int szpont_stage(const char *path, const char *target, file_version_t *version) {
+    return tree_op(2, path, target, version, 0);
+}
+
+unsigned long szpont_tree_epoch(void) { return __syscall1(SYS_tree_op, 0); }
+
+int szpont_publish_tree(const char *from, const char *to, const file_version_t *version,
+                        const file_version_t *parent, unsigned long epoch) {
+    file_version_t pair[2] = {*version, {0}};
+    if (parent) pair[1] = *parent;
+    return tree_op(3, from, to, pair, epoch);
+}
+
 int szpont_publish_file(const char *oldpath, const char *newpath, unsigned flags,
                         const file_version_t *source, const file_version_t *destination) {
     int64_t rc = __syscall5(SYS_publish_file, (int64_t)oldpath, (int64_t)newpath, flags,

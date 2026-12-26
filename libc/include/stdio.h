@@ -130,6 +130,12 @@ typedef struct file_version {
     unsigned long filesystem, inode, generation, changes;
 } file_version_t;
 int fversion(int fd, file_version_t *version);
+int szpont_lversion(const char *path, file_version_t *version);
+/* Exclusive create: null target creates a private directory, otherwise a link. */
+int szpont_stage(const char *path, const char *target, file_version_t *version);
+unsigned long szpont_tree_epoch(void);
+int szpont_publish_tree(const char *from, const char *to, const file_version_t *version,
+                        const file_version_t *parent, unsigned long epoch);
 /* Use RENAME_NOREPLACE with a null destination version for creation.
  * A null newpath removes only the matching staging file. */
 int szpont_publish_file(const char *oldpath, const char *newpath, unsigned flags,

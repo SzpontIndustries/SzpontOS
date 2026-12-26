@@ -1062,6 +1062,30 @@ int vfs_rmdir(const char *path) {
     return -1;
 }
 
+/* Optimistic fence for a multi-syscall tree validation pass. Writers bump
+ * this under their inode/namespace lock, before exposing changed versions. */
+static uint64_t mutation_epoch = 1;
+uint64_t vfs_epoch(void) { return __atomic_load_n(&mutation_epoch, __ATOMIC_SEQ_CST); }
+void vfs_mutated(void) { __atomic_add_fetch(&mutation_epoch, 1, __ATOMIC_SEQ_CST); }
+
+int vfs_stage(const char *path, const char *target, file_version_t *out) {
+    char parent_path[256], name[128];
+    const char *leaf = strrchr(path, '/');
+    leaf = leaf ? leaf + 1 : path;
+    if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return -22;
+    if (strlen(leaf) >= sizeof(name)) return -36;
+    if (vfs_split_parent(path, parent_path, sizeof(parent_path), name, sizeof(name))) return -22;
+    vfs_node_t *parent = vfs_lookup(parent_path);
+    if (!parent) return -2;
+    if (parent->flags != VFS_TYPE_DIRECTORY) return -20;
+    if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC)) return -13;
+    if (vfs_readonly(parent)) return -30;
+    if (!parent->ops || !parent->ops->stage) return -95;
+    int rc = parent->ops->stage(parent, name, target, out);
+    if (!rc) inotify_emit(parent_path, name, IN_CREATE | (target ? 0 : IN_ISDIR), 0);
+    return rc;
+}
+
 uint64_t vfs_unique_id(void) {
     static uint64_t serial;
     return __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
@@ -1092,7 +1116,7 @@ int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const 
     char old_parent_path[256], old_name[128];
     char new_parent_path[256], new_name[128];
 
-    if (guard) {
+    if (guard || (flags & RENAME_NOREPLACE)) {
         const char *from = strrchr(full_old, '/'), *to = strrchr(full_new, '/');
         if (!from || !to || !from[1] || !to[1]) return -22;
         if (strlen(from + 1) >= sizeof(old_name) || strlen(to + 1) >= sizeof(new_name)) return -36;
@@ -1110,6 +1134,7 @@ int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const 
         return -2;
     if (old_parent->mount != new_parent->mount) return -18;
     if (vfs_readonly(old_parent)) return -30;
+    if (guard && guard->tree && newpath && old_parent != new_parent) return -11;
 
     if (vfs_check_permission(old_parent, VFS_WRITE | VFS_EXEC) != 0 ||
         vfs_check_permission(new_parent, VFS_WRITE | VFS_EXEC) != 0) {

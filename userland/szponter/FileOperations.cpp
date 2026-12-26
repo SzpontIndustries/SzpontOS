@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
+#include <algorithm>
 
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE 0x00000001U
@@ -18,7 +20,8 @@ namespace Szponter::FileOperations {
 namespace {
 
 Result fail(int error, const char *where) {
-    return {false, error, std::string(where) + ": " + strerror(error)};
+    return {false, error, std::string(where) + ": " + strerror(error),
+            error == EAGAIN || error == EEXIST || error == ENOTEMPTY || error == ELOOP};
 }
 
 Result ok() { return {true, 0, {}}; }
@@ -34,147 +37,301 @@ bool descendant(const std::string &source, const std::string &destination) {
     if (!realpath(dst_parent.c_str(), parent_real)) return false;
     std::string target = std::string(parent_real) + (std::string(parent_real) == "/" ? "" : "/") + leaf;
     std::string root(source_real);
-    return target == root || (target.size() > root.size() && target.compare(0, root.size(), root) == 0 && target[root.size()] == '/');
+    return root == "/" || target == root || (target.size() > root.size() && target.compare(0, root.size(), root) == 0 && target[root.size()] == '/');
 }
 
-Result copy_node(const std::string &source, const std::string &destination);
+template<class F> auto retry(F fn) {
+    auto n = fn();
+    while (n < 0 && errno == EINTR) n = fn();
+    return n;
+}
 
-Result copy_file(const std::string &source, const std::string &destination, const struct stat &st) {
-    int in = open(source.c_str(), O_RDONLY);
+// close consumes the descriptor even on error. Never retry a recycled number.
+void finish(int fd, Result &r) {
+    if (close(fd) && r.ok) r = fail(errno, "close");
+}
+
+void flush(int fd, Result &r) {
+    if (r.ok && retry([&] { return fsync(fd); })) r = fail(errno, "sync destination");
+}
+
+bool same(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode &&
+           a.generation == b.generation && a.changes == b.changes;
+}
+
+Result check(const std::string &path, const file_version_t &expected, int fd = -1) {
+    file_version_t actual{};
+    if (retry([&] { return fd < 0 ? szpont_lversion(path.c_str(), &actual) : fversion(fd, &actual); }))
+        return fail(errno == ENOENT ? EAGAIN : errno, "verify object");
+    return same(actual, expected) ? ok() : fail(EAGAIN, "object changed");
+}
+
+bool fits(const std::string &path) {
+    if (path.empty() || path.size() >= 256 || std::count(path.begin(), path.end(), '/') > 64) return false;
+    auto leaf = path.substr(path.find_last_of('/') + 1);
+    return !leaf.empty() && leaf.size() < 128 && leaf != "." && leaf != "..";
+}
+
+// Preorder: parent indices survive vector growth. Reverse order is safe for
+// both directory finalization and removal, without enumerating a live tree.
+struct Entry {
+    std::string suffix, link;
+    size_t parent;
+    struct stat st{};
+    file_version_t source{}, staged{};
+};
+using Tree = std::vector<Entry>;
+
+Result snapshot(Tree &tree, const std::string &root, const std::string &suffix = {}, size_t parent = 0) {
+    std::string path = root + suffix;
+    if (!fits(path)) return fail(ENAMETOOLONG, "source path");
+    size_t index = tree.size();
+    Entry e{suffix, {}, parent};
+    auto epoch = szpont_tree_epoch();
+    if (retry([&] { return szpont_lversion(path.c_str(), &e.source); }) ||
+        retry([&] { return lstat(path.c_str(), &e.st); }))
+        return fail(errno == ENOENT ? EAGAIN : errno, "inspect source");
+    if (e.st.st_ino != e.source.inode) return fail(EAGAIN, "source replaced");
+    if (index && tree.front().source.filesystem != e.source.filesystem) return fail(EXDEV, "nested mount");
+    std::vector<std::string> names;
+    Result r = ok();
+    if (S_ISDIR(e.st.st_mode)) {
+        int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW); });
+        if (fd < 0) return fail(errno, "open directory");
+        DIR *dir = fdopendir(fd);
+        if (!dir) { r = fail(errno ? errno : ENOMEM, "open directory stream"); finish(fd, r); return r; }
+        r = check(path, e.source, fd);
+        while (r.ok) {
+            errno = 0;
+            auto *d = readdir(dir);
+            if (!d) {
+                if (errno == EINTR) continue;
+                if (errno) r = fail(errno, "read directory");
+                break;
+            }
+            if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+            if (!d->d_name[0] || strchr(d->d_name, '/')) { r = fail(EIO, "invalid directory entry"); break; }
+            names.emplace_back(d->d_name);
+        }
+        if (closedir(dir) && r.ok) r = fail(errno, "close directory");
+        if (!r.ok) return r;
+    } else if (S_ISLNK(e.st.st_mode)) {
+        char target[256];
+        auto n = retry([&] { return readlink(path.c_str(), target, sizeof(target)); });
+        if (n < 0) return fail(errno, "read link");
+        if (n >= (ssize_t)sizeof(target)) return fail(ENAMETOOLONG, "link target");
+        // Unlike file/directory reads, readlink is path-based. Reject even a
+        // temporary substitution followed by restoration of the original link.
+        if (!n || n != e.st.st_size || epoch != szpont_tree_epoch()) return fail(EAGAIN, "link changed");
+        e.link.assign(target, n);
+    } else if (!S_ISREG(e.st.st_mode)) return fail(EOPNOTSUPP, "special file");
+    r = check(path, e.source);
+    if (!r.ok) return r;
+    tree.push_back(e);
+    for (const auto &name : names) {
+        r = snapshot(tree, root, suffix + "/" + name, index);
+        if (!r.ok) return r;
+    }
+    return ok();
+}
+
+Result copy_file(Entry &e, const std::string &src, const std::string &dst) {
+    int in = retry([&] { return open(src.c_str(), O_RDONLY | O_NOFOLLOW); });
     if (in < 0) return fail(errno, "open source");
-    int out = open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL, st.st_mode & 0777);
-    if (out < 0) {
-        int error = errno;
-        close(in);
-        return fail(error, "create destination");
+    Result r = check(src, e.source, in);
+    int out = -1;
+    if (r.ok) {
+        out = retry([&] { return open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600); });
+        if (out < 0) r = fail(errno, "create file");
+    }
+    if (r.ok && retry([&] { return fversion(out, &e.staged); })) r = fail(errno, "identify file");
+    struct stat initial{};
+    if (r.ok && retry([&] { return fstat(out, &initial); })) r = fail(errno, "inspect staged file");
+    if (r.ok && (e.staged.changes || initial.st_size || initial.st_nlink != 1)) {
+        e.staged = {};
+        r = fail(EAGAIN, "staging file changed");
     }
     char buffer[32768];
-    Result result = ok();
-    for (;;) {
-        ssize_t got = read(in, buffer, sizeof(buffer));
-        if (got == 0) break;
-        if (got < 0) { result = fail(errno, "read source"); break; }
-        ssize_t written = 0;
-        while (written < got) {
-            ssize_t n = write(out, buffer + written, static_cast<size_t>(got - written));
-            if (n <= 0) { result = fail(n < 0 ? errno : EIO, "write destination"); break; }
-            written += n;
+    off_t remaining = e.st.st_size;
+    while (r.ok) {
+        auto n = retry([&] { return read(in, buffer, sizeof(buffer)); });
+        if (n < 0) { r = fail(errno, "read file"); break; }
+        if (n > remaining || (!n && remaining)) { r = fail(EAGAIN, "source size changed"); break; }
+        if (!n) break;
+        remaining -= n;
+        for (ssize_t done = 0; done < n;) {
+            auto wrote = retry([&] { return write(out, buffer + done, n - done); });
+            if (wrote <= 0) { r = fail(wrote ? errno : EIO, "write file"); break; }
+            done += wrote;
+            ++e.staged.changes; // one filesystem write per bounded request
         }
-        if (!result.ok) break;
     }
-    if (result.ok && fsync(out) != 0) result = fail(errno, "sync destination");
-    int close_error = close(out) == 0 ? 0 : errno;
-    close(in);
-    if (result.ok && close_error) result = fail(close_error, "close destination");
-    if (!result.ok) unlink(destination.c_str());
-    return result;
+    if (r.ok) r = check(src, e.source, in);
+    finish(in, r);
+    if (out >= 0) {
+        mode_t mode = e.st.st_mode & 0777;
+        if (r.ok && mode != (initial.st_mode & 0777)) {
+            if (retry([&] { return fchmod(out, mode); })) r = fail(errno, "set file permissions");
+            else ++e.staged.changes;
+        }
+        flush(out, r);
+        if (r.ok) r = check(dst, e.staged, out);
+        finish(out, r);
+    }
+    return r;
 }
 
-Result copy_node(const std::string &source, const std::string &destination) {
-    struct stat st{};
-    if (lstat(source.c_str(), &st) != 0) return fail(errno, "inspect source");
-    if (S_ISLNK(st.st_mode)) {
-        char target[4096];
-        ssize_t length = readlink(source.c_str(), target, sizeof(target) - 1);
-        if (length < 0) return fail(errno, "read symbolic link");
-        target[length] = '\0';
-        if (symlink(target, destination.c_str()) != 0) return fail(errno, "create symbolic link");
-        return ok();
-    }
-    if (S_ISREG(st.st_mode)) return copy_file(source, destination, st);
-    if (!S_ISDIR(st.st_mode)) return fail(EOPNOTSUPP, "copy special file");
-
-    if (mkdir(destination.c_str(), st.st_mode & 0777) != 0) return fail(errno, "create directory");
-    DIR *dir = opendir(source.c_str());
-    if (!dir) { int error = errno; rmdir(destination.c_str()); return fail(error, "open source directory"); }
-    Result result = ok();
-    while (auto *entry = readdir(dir)) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        std::string child_source = source + "/" + entry->d_name;
-        std::string child_destination = destination + "/" + entry->d_name;
-        result = copy_node(child_source, child_destination);
-        if (!result.ok) break;
-    }
-    closedir(dir);
-    if (result.ok && chmod(destination.c_str(), st.st_mode & 07777) != 0) result = fail(errno, "preserve directory mode");
-    return result;
-}
-
-Result temporary_path(const std::string &destination, std::string &out) {
-    auto slash = destination.find_last_of('/');
-    std::string parent = slash == std::string::npos ? "." : (slash == 0 ? "/" : destination.substr(0, slash));
-    std::string leaf = slash == std::string::npos ? destination : destination.substr(slash + 1);
-    for (unsigned attempt = 0; attempt != 100; ++attempt) {
-        out = parent + "/." + leaf + ".szponter-tmp-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
-        struct stat st{};
-        if (lstat(out.c_str(), &st) != 0 && errno == ENOENT) return ok();
-    }
-    return fail(EEXIST, "allocate temporary destination");
-}
-
-Result publish_copy(const std::string &source, const std::string &destination) {
-    std::string temporary;
-    Result result = temporary_path(destination, temporary);
-    if (!result.ok) return result;
-    result = copy_node(source, temporary);
-    if (!result.ok) {
-        Result cleanup = remove(temporary);
-        if (!cleanup.ok) result.detail += "; temporary cleanup failed: " + cleanup.detail;
-        return result;
-    }
-    sync();
-    if (renameat2(temporary.c_str(), destination.c_str(), RENAME_NOREPLACE) != 0) {
-        int error = errno;
-        Result cleanup = remove(temporary);
-        Result published = fail(error, "publish destination");
-        if (!cleanup.ok) published.detail += "; temporary cleanup failed: " + cleanup.detail;
-        return published;
+Result validate(const Tree &tree, const std::string &root, bool staged) {
+    for (const auto &e : tree) {
+        auto r = check(root + e.suffix, staged ? e.staged : e.source);
+        if (!r.ok) return r;
     }
     return ok();
 }
 
+Result erase(Tree &tree, const std::string &root, bool staged, const std::string &published = {}) {
+    Result result = ok();
+    for (size_t i = tree.size(); i-- > 0;) {
+        auto &e = tree[i];
+        auto &v = staged ? e.staged : e.source;
+        if (!v.filesystem) continue;
+        auto &parent = staged ? tree[e.parent].staged : tree[e.parent].source;
+        std::string path = root + e.suffix;
+        Result removed = ok();
+        for (int pass = 0; pass < 8; ++pass) {
+            // Fence the destination check against the source unlink, even
+            // when the two objects are on different volumes.
+            unsigned long epoch = 0;
+            if (!published.empty()) {
+                epoch = szpont_tree_epoch();
+                removed = check(published + e.suffix, e.staged);
+                if (!removed.ok) break;
+            }
+            if (!retry([&] { return szpont_publish_tree(path.c_str(), nullptr, &v, i ? &parent : nullptr, epoch); })) {
+                removed = ok();
+                break;
+            }
+            removed = fail(errno, "conditional removal");
+            if (!epoch || removed.error != EAGAIN || epoch == szpont_tree_epoch()) break;
+        }
+        if (!removed.ok) {
+            if (result.ok) result = removed;
+            if (!staged) break;
+        } else if (i) ++parent.changes;
+    }
+    return result;
+}
+
+Result stage(Tree &tree, const std::string &src, const std::string &tmp) {
+    for (size_t i = 0; i < tree.size(); ++i) {
+        auto &e = tree[i];
+        std::string path = tmp + e.suffix;
+        if (!fits(path)) return fail(ENAMETOOLONG, "temporary path");
+        if (i) {
+            auto &parent = tree[e.parent];
+            auto r = check(tmp + parent.suffix, parent.staged);
+            if (!r.ok) return r;
+        }
+        Result r = ok();
+        if (S_ISREG(e.st.st_mode)) r = copy_file(e, src + e.suffix, path);
+        else if (retry([&] { return szpont_stage(path.c_str(), e.link.empty() ? nullptr : e.link.c_str(), &e.staged); }))
+            r = fail(errno, "create directory or link");
+        if (i && e.staged.filesystem) ++tree[e.parent].staged.changes;
+        if (!r.ok) return r;
+    }
+    for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
+        if (!S_ISDIR(it->st.st_mode)) continue;
+        std::string path = tmp + it->suffix;
+        int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW); });
+        if (fd < 0) return fail(errno, "open staged directory");
+        auto r = check(path, it->staged, fd);
+        mode_t mode = it->st.st_mode & 0777;
+        if (r.ok && mode != 0700) {
+            if (retry([&] { return fchmod(fd, mode); })) r = fail(errno, "set directory permissions");
+            else ++it->staged.changes;
+        }
+        flush(fd, r);
+        finish(fd, r);
+        if (!r.ok) return r;
+    }
+    return ok();
+}
+
+Result publish_copy(const std::string &src, const std::string &dst, bool moving) {
+    Tree tree;
+    auto r = snapshot(tree, src);
+    if (!r.ok) return r;
+    for (const auto &entry : tree)
+        if (!fits(dst + entry.suffix)) return fail(ENAMETOOLONG, "destination path");
+    auto prefix = dst.substr(0, dst.find_last_of('/') + 1);
+    std::string parent = prefix.empty() ? "." : prefix;
+    int fd = retry([&] { return open(parent.c_str(), O_RDONLY | O_DIRECTORY); });
+    if (fd < 0) return fail(errno, "open destination directory");
+    std::string tmp;
+    for (unsigned attempt = 0; attempt < 100; ++attempt) {
+        tmp = prefix + ".szp-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
+        if (tmp == dst) continue;
+        r = stage(tree, src, tmp);
+        if (r.ok || tree.front().staged.filesystem || (r.error != EEXIST && r.error != ELOOP)) break;
+    }
+    flush(fd, r);
+    bool published = false;
+    if (r.ok) {
+        // The backend checks this fence while holding the rename lock. A
+        // concurrent unrelated write may require another validation pass.
+        for (int pass = 0; pass < 8; ++pass) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t directory{};
+            if (retry([&] { return fversion(fd, &directory); })) { r = fail(errno, "identify destination"); break; }
+            r = validate(tree, src, false);
+            if (r.ok) r = validate(tree, tmp, true);
+            if (!r.ok) break;
+            if (!retry([&] { return szpont_publish_tree(tmp.c_str(), dst.c_str(), &tree.front().staged, &directory, epoch); })) {
+                published = true;
+                break;
+            }
+            r = fail(errno, "publish destination");
+            if (r.error != EAGAIN) break;
+        }
+    }
+    if (published) flush(fd, r);
+    finish(fd, r);
+    if (!published) {
+        auto cleanup = erase(tree, tmp, true);
+        if (!cleanup.ok) r.detail += "; temporary data retained: " + tmp;
+        return r;
+    }
+    if (moving && r.ok) {
+        r = validate(tree, dst, true);
+        if (r.ok) r = validate(tree, src, false);
+        if (r.ok) r = erase(tree, src, false, dst);
+    }
+    r.published = true;
+    return r;
+}
+
+Result transfer(const std::string &src, const std::string &dst, bool moving) {
+    if (!fits(src) || !fits(dst)) return fail(ENAMETOOLONG, "invalid path");
+    struct stat st{};
+    if (retry([&] { return lstat(src.c_str(), &st); })) return fail(errno, "inspect source");
+    if (S_ISDIR(st.st_mode) && descendant(src, dst)) return fail(EINVAL, "destination is inside source");
+    if (moving) {
+        if (!retry([&] { return renameat2(src.c_str(), dst.c_str(), RENAME_NOREPLACE); })) return ok();
+        if (errno != EXDEV) return fail(errno, "move source");
+    }
+    return publish_copy(src, dst, moving);
+}
 } // namespace
 
-Result copy(const std::string &source, const std::string &destination) {
-    struct stat st{};
-    if (lstat(source.c_str(), &st) != 0) return fail(errno, "inspect source");
-    if (S_ISDIR(st.st_mode) && descendant(source, destination)) return fail(EINVAL, "destination is inside source");
-    return publish_copy(source, destination);
-}
-
-Result move(const std::string &source, const std::string &destination) {
-    struct stat st{};
-    if (lstat(source.c_str(), &st) != 0) return fail(errno, "inspect source");
-    if (S_ISDIR(st.st_mode) && descendant(source, destination)) return fail(EINVAL, "destination is inside source");
-    if (renameat2(source.c_str(), destination.c_str(), RENAME_NOREPLACE) == 0) return ok();
-    int error = errno;
-    if (error != EXDEV) return fail(error, "move source");
-    Result result = publish_copy(source, destination);
-    if (!result.ok) return result;
-    result = remove(source);
-    if (!result.ok) return {false, result.error, "published destination, but source cleanup failed: " + result.detail};
-    return ok();
-}
+Result copy(const std::string &src, const std::string &dst) { return transfer(src, dst, false); }
+Result move(const std::string &src, const std::string &dst) { return transfer(src, dst, true); }
 
 Result remove(const std::string &path) {
-    struct stat st{};
-    if (lstat(path.c_str(), &st) != 0) return fail(errno, "inspect removal target");
-    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        if (unlink(path.c_str()) != 0) return fail(errno, "remove file");
-        return ok();
-    }
-    DIR *dir = opendir(path.c_str());
-    if (!dir) return fail(errno, "open removal directory");
-    Result result = ok();
-    while (auto *entry = readdir(dir)) {
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        result = remove(path + "/" + entry->d_name);
-        if (!result.ok) break;
-    }
-    closedir(dir);
-    if (!result.ok) return result;
-    if (rmdir(path.c_str()) != 0) return fail(errno, "remove directory");
-    return ok();
+    Tree tree;
+    auto r = snapshot(tree, path);
+    if (r.ok) r = validate(tree, path, false);
+    return r.ok ? erase(tree, path, false) : r;
 }
 
 } // namespace Szponter::FileOperations

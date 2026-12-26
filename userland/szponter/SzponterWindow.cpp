@@ -104,59 +104,6 @@ std::string file_size(size_t bytes) {
     return text;
 }
 
-bool remove_path(const std::string &path, bool is_symlink, std::string &err_out) {
-    if (path.empty() || path == "/") {
-        err_out = "Refusing to remove root filesystem.";
-        return false;
-    }
-    if (is_symlink) {
-        if (unlink(path.c_str()) != 0) {
-            err_out = strerror(errno);
-            return false;
-        }
-        return true;
-    }
-    struct stat st {};
-    if (lstat(path.c_str(), &st) != 0) {
-        err_out = strerror(errno);
-        return false;
-    }
-    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        if (unlink(path.c_str()) != 0) {
-            err_out = strerror(errno);
-            return false;
-        }
-        return true;
-    }
-    DIR *dir = opendir(path.c_str());
-    if (!dir) {
-        err_out = strerror(errno);
-        return false;
-    }
-    bool ok = true;
-    while (auto *ent = readdir(dir)) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        std::string child = path + "/" + ent->d_name;
-        struct stat cst {};
-        if (lstat(child.c_str(), &cst) != 0) {
-            err_out = strerror(errno);
-            ok = false;
-            break;
-        }
-        if (!remove_path(child, S_ISLNK(cst.st_mode), err_out)) {
-            ok = false;
-            break;
-        }
-    }
-    closedir(dir);
-    if (!ok) return false;
-    if (rmdir(path.c_str()) != 0) {
-        err_out = strerror(errno);
-        return false;
-    }
-    return true;
-}
-
 std::string resolve_xdg_value(const std::string &raw, const std::string &home) {
     std::string val = unquote_value(raw);
     if (val.empty()) return {};
@@ -475,23 +422,32 @@ void SzponterWindow::navigation_state() {
 
 bool SzponterWindow::load_directory(const std::string &path, bool preserve_search) {
     std::string target = normalize_path(path);
-    DIR *dir = opendir(target.c_str());
+    DIR *dir;
+    do { dir = opendir(target.c_str()); } while (!dir && errno == EINTR);
     if (!dir) {
         error_ = "Could not open \"" + target + "\": " + strerror(errno);
         update();
         return false;
     }
     bool same_dir = (current_path_ == target);
-    current_path_ = target;
-    files_.clear();
-    error_.clear();
-
-    while (auto *entry = readdir(dir)) {
+    std::vector<FileItem> entries;
+    int read_error = 0;
+    for (;;) {
+        errno = 0;
+        auto *entry = readdir(dir);
+        if (!entry) {
+            if (errno == EINTR) continue;
+            read_error = errno;
+            break;
+        }
         std::string name(entry->d_name);
         if (name == "." || name == "..") continue;
-        std::string full = current_path_ == "/" ? current_path_ + name : current_path_ + "/" + name;
+        std::string full = target == "/" ? target + name : target + "/" + name;
         struct stat lst {};
-        if (lstat(full.c_str(), &lst) != 0) continue;
+        int rc;
+        do { rc = lstat(full.c_str(), &lst); } while (rc && errno == EINTR);
+        if (rc && errno == ENOENT) continue;
+        if (rc) { read_error = errno; break; }
 
         bool is_sym = S_ISLNK(lst.st_mode);
         bool broken = false;
@@ -502,10 +458,18 @@ bool SzponterWindow::load_directory(const std::string &path, bool preserve_searc
             else broken = true;
         }
         FileType ftype = broken ? FileType::Other : file_type(name, eff.st_mode);
-        files_.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
+        entries.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
                           !name.empty() && name.front() == '.', is_sym, broken});
     }
-    closedir(dir);
+    if (closedir(dir) && !read_error) read_error = errno;
+    if (read_error) {
+        error_ = "Could not refresh \"" + target + "\": " + strerror(read_error);
+        update();
+        return false;
+    }
+    current_path_ = target;
+    files_.swap(entries);
+    error_.clear();
 
     std::sort(files_.begin(), files_.end(), [](const auto &a, const auto &b) {
         if ((a.type == FileType::Directory) != (b.type == FileType::Directory))
@@ -774,7 +738,8 @@ void SzponterWindow::paste_clipboard(const std::string &requested_name) {
     if (!clipboard_valid_) return;
     struct stat source_stat{};
     if (lstat(clipboard_source_.c_str(), &source_stat) != 0 || source_stat.st_dev != clipboard_device_ || source_stat.st_ino != clipboard_inode_) {
-        error_ = "The source changed or disappeared.";
+        load_directory(current_path_, true);
+        error_ = "Conflict: the source changed or disappeared.";
         clipboard_valid_ = false;
         update(status_);
         return;
@@ -788,6 +753,7 @@ void SzponterWindow::paste_clipboard(const std::string &requested_name) {
     std::string destination = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
     struct stat existing{};
     if (lstat(destination.c_str(), &existing) == 0) {
+        load_directory(current_path_, true);
         dialog_->present("Name conflict", "Choose a new name for " + name, "Choose name", [this]() { begin_name_edit(nullptr, true); });
         return;
     }
@@ -796,7 +762,16 @@ void SzponterWindow::paste_clipboard(const std::string &requested_name) {
     auto result = clipboard_cut_ ? FileOperations::move(clipboard_source_, destination)
                                  : FileOperations::copy(clipboard_source_, destination);
     if (!result.ok) {
-        error_ = (clipboard_cut_ ? "Move failed: " : "Copy failed: ") + result.detail;
+        bool refreshed = load_directory(current_path_, true);
+        if (result.published) {
+            clipboard_valid_ = false;
+            if (refreshed) update_filter(name);
+            error_ = clipboard_cut_ ? "Copy published; source removal incomplete: "
+                                    : "Copy published; durability uncertain: ";
+        } else if (result.conflict) error_ = "Conflict; copy not published: ";
+        else error_ = clipboard_cut_ ? "Move failed: " : "Copy failed: ";
+        error_ += result.detail;
+        if (!refreshed) error_ += "; refresh failed";
         update(status_);
         return;
     }
@@ -819,13 +794,12 @@ void SzponterWindow::prompt_delete_selected() {
         ? "Permanently delete \"" + item.name + "\" and all its contents?"
         : "Permanently delete \"" + item.name + "\"?";
     dialog_->present(title, msg, "Delete", [this, item]() {
-        std::string err;
-        if (!remove_path(item.full_path, item.is_symlink, err)) {
-            error_ = "Could not delete \"" + item.name + "\": " + err;
-            update(status_);
-            return;
-        }
+        auto result = FileOperations::remove(item.full_path);
         load_directory(current_path_, true);
+        if (!result.ok) {
+            error_ = (result.conflict ? "Delete conflict: " : "Delete failed: ") + result.detail;
+            update(status_);
+        }
     });
 }
 
