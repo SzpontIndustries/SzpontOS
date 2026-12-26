@@ -3,155 +3,295 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <unistd.h>
 #include <string.h>
-#include <dirent.h>
 #include <sys/stat.h>
-#include <errno.h>
+#include <unistd.h>
 
-static int g_recursive = 0;
-static int g_force = 0;
-static int g_verbose = 0;
-static int g_dir = 0;
+/* VFS resolution and tree_op have narrower limits than libc PATH_MAX. */
+enum { PATH_CAP = 256, NAME_CAP = 128, MAX_DEPTH = 64 };
+static bool recursive, force, interactive, verbose, directories;
 
-static int remove_path(const char *path);
+typedef struct entry {
+    struct entry *parent, *next;
+    file_version_t version;
+    bool directory, linked, keep;
+    char path[PATH_CAP];
+} entry_t;
 
-static int remove_directory_contents(const char *dir_path) {
-    DIR *d = opendir(dir_path);
-    if (!d) {
-        if (!g_force) {
-            fprintf(stderr, "rm: cannot open directory '%s'\n", dir_path);
-        }
-        return -1;
+static int report(const char *action, const char *path, int error) {
+    const char *reason;
+    switch (error) {
+    case EAGAIN: reason = "entry or parent changed"; break;
+    case ENAMETOOLONG: reason = "path or component exceeds VFS limits"; break;
+    case ELOOP: reason = "refusing to traverse a symbolic link"; break;
+    case EOPNOTSUPP: reason = "filesystem does not support guarded removal"; break;
+    default: reason = strerror(error); break;
     }
+    fprintf(stderr, "rm: cannot %s '%s': %s\n", action, path, reason);
+    return -1;
+}
 
-    struct dirent *dent;
-    int err = 0;
+static bool same(const file_version_t *a, const file_version_t *b) {
+    return a->filesystem && a->filesystem == b->filesystem && a->inode == b->inode &&
+           a->generation == b->generation && a->changes == b->changes;
+}
 
-    while ((dent = readdir(d)) != NULL) {
-        if (strcmp(dent->d_name, ".") == 0 || strcmp(dent->d_name, "..") == 0) {
+static int verify(const entry_t *e) {
+    file_version_t now;
+    if (szpont_lversion(e->path, &now)) return errno == ENOENT ? EAGAIN : errno;
+    return same(&now, &e->version) ? 0 : EAGAIN;
+}
+
+static bool dot(const char *name) {
+    return !strcmp(name, ".") || !strcmp(name, "..");
+}
+
+static bool fits(const char *path) {
+    unsigned depth = 0;
+    while (*path) {
+        if (*path == '/') {
+            ++path;
             continue;
         }
-
-        char sub_path[512];
-        if (strcmp(dir_path, "/") == 0) {
-            snprintf(sub_path, sizeof(sub_path), "/%s", dent->d_name);
-        } else {
-            snprintf(sub_path, sizeof(sub_path), "%s/%s", dir_path, dent->d_name);
-        }
-
-        if (remove_path(sub_path) != 0) {
-            err = -1;
-        }
+        const char *start = path;
+        while (*path && *path != '/') ++path;
+        if (path - start >= NAME_CAP || ++depth > MAX_DEPTH) return false;
     }
-
-    closedir(d);
-    return err;
+    return true;
 }
 
-static int remove_path(const char *path) {
+/* lstat only protects the final component. Check search permission explicitly:
+ * an inaccessible ancestor can otherwise look like a missing leaf to -f. */
+static int check_prefixes(const char *path) {
+    char prefix[PATH_CAP];
+    strcpy(prefix, path);
+    char *p = prefix + 1;
+    for (;;) {
+        while (*p == '/') ++p;
+        while (*p && *p != '/') ++p;
+        char saved = *p;
+        *p = '\0';
+        struct stat st;
+        if (lstat(prefix, &st)) return errno;
+        if (!S_ISDIR(st.st_mode)) return S_ISLNK(st.st_mode) ? ELOOP : ENOTDIR;
+        if (access(prefix, X_OK)) return errno;
+        if (!saved) return 0;
+        *p++ = saved;
+    }
+}
+
+static int confirm(const char *action, const char *path) {
+    if (!interactive) return 1;
+    if (fprintf(stderr, "rm: %s '%s'? [y/N] ", action, path) < 0 || fflush(stderr))
+        return report("write prompt for", path, EIO);
+    int first = fgetc(stdin), c = first;
+    while (c != EOF && c != '\n') c = fgetc(stdin);
+    if (ferror(stdin)) return report("read answer for", path, errno ? errno : EIO);
+    return first == 'y' || first == 'Y';
+}
+
+static int inspect(entry_t *e, unsigned long inode) {
     struct stat st;
-    if (stat(path, &st) != 0) {
-        if (g_force)
+    if (szpont_lversion(e->path, &e->version)) return errno;
+    if (lstat(e->path, &st)) return errno == ENOENT ? EAGAIN : errno;
+    if (st.st_ino != e->version.inode || (inode && inode != st.st_ino)) return EAGAIN;
+    if (e->version.filesystem != e->parent->version.filesystem) return EXDEV;
+    e->directory = S_ISDIR(st.st_mode);
+    e->linked = !e->directory && st.st_nlink > 1;
+    return verify(e);
+}
+
+static int read_children(entry_t *e, entry_t **pending) {
+    int fd = open(e->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) return report("open directory", e->path, errno);
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        close(fd);
+        return report("open directory stream", e->path, ENOMEM);
+    }
+    file_version_t opened;
+    int error = fversion(fd, &opened) ? errno : 0;
+    if (!error && !same(&opened, &e->version)) error = EAGAIN;
+    while (!error) {
+        errno = 0;
+        struct dirent *d = readdir(dir);
+        if (!d) {
+            if (errno == EINTR) continue;
+            error = errno;
+            break;
+        }
+        if (dot(d->d_name)) continue;
+        if (!d->d_name[0] || strchr(d->d_name, '/')) {
+            error = EIO;
+            break;
+        }
+        entry_t *child = calloc(1, sizeof(*child));
+        if (!child) {
+            error = ENOMEM;
+            break;
+        }
+        int n = snprintf(child->path, PATH_CAP, "%s/%s", e->path, d->d_name);
+        if (n < 0 || n >= PATH_CAP || !fits(child->path)) {
+            free(child);
+            error = ENAMETOOLONG;
+            break;
+        }
+        child->parent = e;
+        child->next = *pending;
+        *pending = child;
+        error = inspect(child, d->d_ino);
+        if (error) {
+            closedir(dir);
+            return report("inspect", child->path, error == ENOENT ? EAGAIN : error);
+        }
+    }
+    if (closedir(dir) && !error) return report("close directory", e->path, errno);
+    if (!error) error = verify(e);
+    return error ? report("read directory", e->path, error) : 0;
+}
+
+/* Fence the whole ancestry check with an epoch. The guarded tree operation
+ * performs rmdir (including emptiness check) or unlink under the filesystem
+ * lock. Never fall back to a path-only removal after a failed comparison. */
+static int erase(entry_t *e) {
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        unsigned long epoch = szpont_tree_epoch();
+        if (!epoch) return EOPNOTSUPP;
+        for (entry_t *p = e; p; p = p->parent) {
+            int error = p->parent ? 0 : check_prefixes(p->path);
+            if (!error) error = verify(p);
+            if (error) return error;
+        }
+        if (!szpont_publish_tree(e->path, NULL, &e->version, &e->parent->version, epoch)) {
+            ++e->parent->version.changes;
+            /* Unlink also advances the inode shared by remaining hard links. */
+            if (e->linked)
+                for (entry_t *p = e->next; p; p = p->next)
+                    if (same(&p->version, &e->version)) ++p->version.changes;
             return 0;
-        fprintf(stderr, "rm: cannot remove '%s': No such file or directory\n", path);
+        }
+        int error = errno;
+        if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
+    }
+    return EAGAIN;
+}
+
+static int remove_tree(entry_t *root) {
+    /* Snapshot before mutating: getdents indexes shift on every removal.
+     * Reversing preorder also keeps each parent alive until its last child. */
+    entry_t *pending = root, *order = NULL;
+    int status = 0;
+    while (pending) {
+        entry_t *e = pending;
+        pending = e->next;
+        e->next = order;
+        order = e;
+        if (status || !recursive || !e->directory) continue;
+        int answer = confirm("descend into directory", e->path);
+        if (answer < 0) status = -1;
+        else if (!answer) e->keep = true;
+        else status = read_children(e, &pending);
+    }
+    bool complete = !status;
+    while (order) {
+        entry_t *e = order;
+        order = e->next;
+        if (complete && !e->keep) {
+            int answer = confirm(e->directory ? "remove directory" : "remove", e->path);
+            if (answer <= 0) {
+                e->keep = true;
+                if (answer < 0) status = -1;
+            } else {
+                int error = erase(e);
+                if (error) {
+                    status = report(e->directory ? "remove directory" : "remove", e->path, error);
+                    e->keep = true;
+                } else if (verbose && printf("removed %s'%s'\n", e->directory ? "directory " : "", e->path) < 0)
+                    status = report("write result for", e->path, EIO);
+            }
+        }
+        if (e->keep) e->parent->keep = true;
+        if (e != root) free(e);
+    }
+    return status;
+}
+
+static int remove_operand(const char *arg) {
+    entry_t parent = {0}, root = {.parent = &parent};
+    if (!*arg) return force ? 0 : report("remove", arg, ENOENT);
+    char cwd[PATH_CAP] = "";
+    if (*arg != '/') {
+        if (!getcwd(cwd, sizeof(cwd))) return report("resolve", arg, errno);
+        if (cwd[0] != '/') return report("resolve", arg, EIO);
+    }
+    int n = snprintf(root.path, PATH_CAP, "%s%s%s", cwd, *cwd && strcmp(cwd, "/") ? "/" : "", arg);
+    if (n <= 0 || n >= PATH_CAP || !fits(root.path)) return report("remove", arg, ENAMETOOLONG);
+    bool trailing = root.path[n - 1] == '/';
+    while (n > 1 && root.path[n - 1] == '/') root.path[--n] = '\0';
+    char *slash = strrchr(root.path, '/');
+    if (!slash || !slash[1] || dot(slash + 1)) {
+        fprintf(stderr, "rm: refusing to remove '%s'\n", arg);
         return -1;
     }
-
-    if (S_ISDIR(st.st_mode)) {
-        if (!g_recursive && !g_dir) {
-            fprintf(stderr, "rm: cannot remove '%s': Is a directory\n", path);
-            return -1;
-        }
-
-        if (g_recursive) {
-            if (remove_directory_contents(path) != 0 && !g_force) {
-                return -1;
-            }
-        }
-
-        if (unlink(path) != 0) {
-            if (!g_force) {
-                fprintf(stderr, "rm: cannot remove directory '%s'\n", path);
-                return -1;
-            }
-        } else {
-            if (g_verbose) {
-                printf("removed directory '%s'\n", path);
-            }
-        }
-        return 0;
-    }
-
-    /* Regular file / device / pipe */
-    if (unlink(path) != 0) {
-        if (!g_force) {
-            fprintf(stderr, "rm: cannot remove '%s'\n", path);
-            return -1;
-        }
-    } else {
-        if (g_verbose) {
-            printf("removed '%s'\n", path);
-        }
-    }
-
-    return 0;
+    memcpy(parent.path, root.path, slash == root.path ? 1 : (size_t)(slash - root.path));
+    int error = check_prefixes(parent.path);
+    if (!error && szpont_lversion(parent.path, &parent.version)) error = errno;
+    if (!error) error = inspect(&root, 0);
+    if (error == ENOENT && force) return 0;
+    if (!error) error = verify(&parent);
+    if (error) return report("inspect", arg, error);
+    if (trailing && !root.directory) return report("remove", arg, ENOTDIR);
+    if (root.directory && !recursive && !directories) return report("remove", arg, EISDIR);
+    return remove_tree(&root);
 }
 
-int main(int argc, char *argv[]) {
-    if (argc < 2) {
-        fprintf(stderr, "Usage: %s [-f] [-r|-R] [-v] [-d] <file...>\n", argv[0]);
-        return 1;
-    }
-
-    int file_count = 0;
-    int has_error = 0;
-
-    for (int i = 1; i < argc; i++) {
-        if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            const char *flag = argv[i] + 1;
-            if (strcmp(flag, "-recursive") == 0) {
-                g_recursive = 1;
-                continue;
-            }
-            if (strcmp(flag, "-force") == 0) {
-                g_force = 1;
-                continue;
-            }
-            if (strcmp(flag, "-verbose") == 0) {
-                g_verbose = 1;
-                continue;
-            }
-
-            while (*flag) {
-                if (*flag == 'r' || *flag == 'R')
-                    g_recursive = 1;
-                else if (*flag == 'f')
-                    g_force = 1;
-                else if (*flag == 'v')
-                    g_verbose = 1;
-                else if (*flag == 'd')
-                    g_dir = 1;
-                else {
-                    fprintf(stderr, "rm: invalid option -- '%c'\n", *flag);
-                    return 1;
-                }
-                flag++;
-            }
-        } else {
-            file_count++;
-            if (remove_path(argv[i]) != 0) {
-                has_error = 1;
+int main(int argc, char **argv) {
+    int count = 0, status = 0;
+    bool options = true;
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (!options || arg[0] != '-' || !arg[1]) {
+            argv[count++] = argv[i];
+            continue;
+        }
+        if (!strcmp(arg, "--")) {
+            options = false;
+            continue;
+        }
+        const char *flags = arg + 1;
+        if (!strcmp(arg, "--recursive")) flags = "r";
+        else if (!strcmp(arg, "--force")) flags = "f";
+        else if (!strcmp(arg, "--interactive")) flags = "i";
+        else if (!strcmp(arg, "--verbose")) flags = "v";
+        else if (!strcmp(arg, "--dir")) flags = "d";
+        for (; *flags; ++flags) {
+            switch (*flags) {
+            case 'r': case 'R': recursive = true; break;
+            case 'd': directories = true; break;
+            case 'v': verbose = true; break;
+            case 'f': force = true; interactive = false; break;
+            case 'i': interactive = true; force = false; break;
+            default:
+                fprintf(stderr, "rm: invalid option '%s'\nUsage: rm [-fiRrdv] [--] file...\n", arg);
+                return 1;
             }
         }
     }
-
-    if (file_count == 0 && !g_force) {
+    if (!count && !force) {
         fprintf(stderr, "rm: missing operand\n");
         return 1;
     }
-
-    return has_error ? 1 : 0;
+    for (int i = 0; i < count; ++i)
+        if (remove_operand(argv[i])) status = 1;
+    if (verbose && (fflush(stdout) || ferror(stdout))) {
+        fprintf(stderr, "rm: cannot write standard output\n");
+        status = 1;
+    }
+    return status;
 }
