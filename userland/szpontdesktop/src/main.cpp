@@ -270,10 +270,16 @@ private:
 
 int main(int argc, char **argv) {
     if (load_session_settings()) return 1;
-    if (argc == 3 && std::string(argv[1]) == "--launch-file") {
+    if (argc >= 2 && std::string(argv[1]) == "--launch-file") {
+        if (argc != 3 && argc != 4) {
+            fprintf(stderr, "Usage: szpontdesktop --launch-file ENTRY.desktop [DOCUMENT]\n");
+            return 2;
+        }
         auto app = SzpontDesktop::XdgRegistry::load_entry(argv[2]);
         auto config = SzpontDesktop::DesktopConfig::load();
-        return app.launch(config.terminal) > 0 ? 0 : 1;
+        if (app.launch(config.terminal, argc == 4 ? argv[3] : "") > 0) return 0;
+        perror(argv[2]);
+        return 1;
     }
     setpgid(0, 0);
     signal(SIGINT, SIG_IGN);

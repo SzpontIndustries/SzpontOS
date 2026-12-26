@@ -1,0 +1,5 @@
+[Default Applications]
+text/plain=szpontedit.desktop;
+image/png=szpontview.desktop;
+image/jpeg=szpontview.desktop;
+image/bmp=szpontview.desktop;

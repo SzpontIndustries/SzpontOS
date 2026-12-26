@@ -4,6 +4,7 @@ Name=Text Editor
 GenericName=Text Editor
 Comment=Open and edit plain text documents
 Exec=/usr/bin/szpontedit %f
+MimeType=text/plain;
 Icon=text-editor
 Categories=Utility;TextEditor;
 StartupWMClass=szpontedit

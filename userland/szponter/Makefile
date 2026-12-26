@@ -6,10 +6,12 @@ TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szponter
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szponter
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szponter
 
-SRCS := main.cpp SzponterWindow.cpp
+vpath %.cpp $(ROOT_DIR)/userland/szpontdesktop/src
+SRCS := main.cpp SzponterWindow.cpp XdgApp.cpp Config.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_SZPONTER := $(USER_CXXFLAGS) \
+	-I$(ROOT_DIR)/userland/szpontdesktop/include \
 	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \

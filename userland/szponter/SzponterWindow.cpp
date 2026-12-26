@@ -1,4 +1,6 @@
 #include "SzponterWindow.hpp"
+#include "Config.hpp"
+#include "XdgApp.hpp"
 #include <X11/keysym.h>
 #include <algorithm>
 #include <cctype>
@@ -83,11 +85,22 @@ bool is_known_text_name(const std::string &name) {
     return false;
 }
 
+std::string extension(const std::string &name) {
+    auto dot = name.find_last_of('.');
+    return dot == std::string::npos ? std::string{} : lower(name.substr(dot));
+}
+
+std::string image_mime(const std::string &ext) {
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".bmp") return "image/bmp";
+    return {};
+}
+
 FileType file_type(const std::string &name, mode_t mode) {
     if (S_ISDIR(mode)) return FileType::Directory;
-    auto dot = name.find_last_of('.');
-    auto ext = dot == std::string::npos ? std::string{} : lower(name.substr(dot));
-    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp") return FileType::Image;
+    auto ext = extension(name);
+    if (!image_mime(ext).empty()) return FileType::Image;
     if (ext == ".desktop") return FileType::DesktopApp;
     if (ext == ".txt" || ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
         ext == ".hpp" || ext == ".hh" || ext == ".py" || ext == ".sh" || ext == ".zsh" || ext == ".bash" ||
@@ -546,42 +559,24 @@ void SzponterWindow::open_item(const FileItem &item) {
         eff_type = FileType::Text;
     }
 
-    const char *program = nullptr;
-    switch (eff_type) {
-        case FileType::Image: program = "/usr/bin/szpontview"; break;
-        case FileType::Text: program = "/usr/bin/szpontedit"; break;
-        case FileType::DesktopApp: program = "/usr/bin/szpontdesktop"; break;
-        case FileType::Executable: program = item.full_path.c_str(); break;
-        default:
-            error_ = "No application is associated with \"" + item.name + "\".";
-            update();
-            return;
-    }
-    if (access(program, X_OK) != 0) {
-        error_ = std::string("Application unavailable: ") + program;
-        update();
-        return;
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        signal(SIGCHLD, SIG_DFL);
-        if (!current_path_.empty()) (void)chdir(current_path_.c_str());
-        char *path_args[] = {const_cast<char *>(program), const_cast<char *>(item.full_path.c_str()), nullptr};
-        if (eff_type == FileType::DesktopApp) {
-            char *const entry_args[] = {path_args[0], const_cast<char *>("--launch-file"), path_args[1], nullptr};
-            execv(program, entry_args);
-        } else {
-            if (eff_type == FileType::Executable) path_args[1] = nullptr;
-            execv(program, path_args);
-        }
-        _exit(127);
-    }
-    if (pid < 0) {
-        error_ = "Could not start \"" + item.name + "\".";
-        update();
+    using namespace SzpontDesktop;
+    if (eff_type == FileType::Executable) {
+        if (XdgApp::launch_command({item.full_path}, current_path_) < 0)
+            error_ = "Could not start \"" + item.name + "\": " + strerror(errno);
+    } else if (eff_type == FileType::DesktopApp) {
+        auto app = XdgRegistry::load_entry(item.full_path);
+        if (app.launch(DesktopConfig::load().terminal, {}, current_path_) < 0)
+            error_ = "Could not start \"" + item.name + "\": " + strerror(errno);
     } else {
-        update(status_);
+        auto mime = eff_type == FileType::Text ? "text/plain" : image_mime(extension(item.name));
+        auto app = XdgRegistry::default_application(mime);
+        if (app.exec.empty()) {
+            error_ = "No application is available for \"" + item.name + "\".";
+        } else if (app.launch(DesktopConfig::load().terminal, item.full_path, current_path_) < 0) {
+            error_ = "Could not start " + app.name + ": " + strerror(errno);
+        }
     }
+    update(status_);
 }
 
 void SzponterWindow::open_terminal() {
@@ -594,16 +589,8 @@ void SzponterWindow::open_terminal() {
         update();
         return;
     }
-    pid_t pid = fork();
-    if (pid == 0) {
-        signal(SIGCHLD, SIG_DFL);
-        if (!current_path_.empty()) (void)chdir(current_path_.c_str());
-        char *const args[] = {const_cast<char *>(program), nullptr};
-        execv(program, args);
-        _exit(127);
-    }
-    if (pid < 0) {
-        error_ = "Could not launch terminal.";
+    if (SzpontDesktop::XdgApp::launch_command({program}, current_path_) < 0) {
+        error_ = std::string("Could not launch terminal: ") + strerror(errno);
         update();
     }
 }
