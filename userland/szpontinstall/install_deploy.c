@@ -1364,7 +1364,10 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
         if (phase == WRITE_COMMIT && root->before_commit && !root->before_commit(root->commit_context))
             return fail("target changed before commit", device);
         if (progress) progress(context, phase, m->bytes + table.entry.size, 0, m->count);
-        if (!root->preserved && (phase == WRITE_COMMIT || phase == VERIFY_COMMIT || (!commit && phase == last))) {
+        /* A damaged ESP needs a read-only inspection under RECLAIM. FINAL
+         * would allow cleanup instead of the terminal ESP-only transition. */
+        if (!root->preserved && (phase == WRITE_COMMIT || (phase == VERIFY_COMMIT && !root->inspect_for_esp) ||
+                                 (!commit && phase == last))) {
             unsigned long next = phase == WRITE_COMMIT ? SZPONT_BLK_FRESH_COMMIT : SZPONT_BLK_FRESH_FINAL;
             if (ioctl(root->reservation, next, NULL)) return io_failure("validate reserved deployment", device);
         }

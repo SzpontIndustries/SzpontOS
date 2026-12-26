@@ -246,6 +246,29 @@ static void reinstall(void) {
     for (unsigned i = 0; i < 4; ++i) assert(block_file_write_begin(&owner, edges[i] - 1, 2) == -EACCES);
     assert(block_file_write(&owner, edges[1], 1, metadata) == 1);
     block_release_reservation(&owner);
+    struct szpont_fresh_header *h = (void *)(media + journal);
+    memcpy(h->magic, SZPONT_FRESH_MAGIC, 8);
+    h->operation[0] = 1;
+    h->identity = staged;
+    h->identity.map.generation = h->identity.map.write_generation = 0;
+    for (unsigned phase = SZPONT_FRESH_COPYING; phase <= SZPONT_FRESH_COMMITTING; ++phase) {
+        h->phase = phase;
+        staged.map.write_generation = disk.write_generation;
+        assert(!block_fresh_transition(&owner, SZPONT_BLK_FRESH_RECLAIM, &staged));
+        h->operation[0] = 2;
+        assert(block_fresh_transition(&owner, SZPONT_BLK_FRESH_ESP, NULL) == -EAGAIN);
+        h->operation[0] = 1;
+        assert(!block_fresh_transition(&owner, SZPONT_BLK_FRESH_ESP, NULL));
+        assert(!block_claim_mount_mode(root, &owner, true));
+        for (unsigned i = 0; i < 4; ++i) assert(block_file_write_begin(&owner, edges[i] - 1, 2) == -EACCES);
+        assert(block_file_write_begin(&owner, 0, 1) == -EACCES);
+        assert(block_file_write_begin(&owner, journal, p.sector) == -EACCES);
+        assert(block_file_write(&owner, edges[1], 1, metadata) == 1);
+        assert(block_fresh_transition(&owner, SZPONT_BLK_FRESH_RESUME, NULL) == -EINVAL);
+        assert(block_fresh_transition(&owner, SZPONT_BLK_FRESH_FINAL, NULL) == -EINVAL);
+        block_release_reservation(&owner);
+    }
+    memset(h, 0, sizeof(*h));
     pin.write_generation = disk.write_generation;
     assert(!block_reserve_reinstall(&owner, &pin));
     assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FORMAT));

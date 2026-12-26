@@ -30,12 +30,13 @@ static install_error_t reserve_esp(const install_repair_t *op, int fd) {
     return INSTALL_OK;
 }
 
-static install_error_t repair_reserved(const install_repair_t *op, int fd, const esp_image_t *image) {
+static install_error_t repair_reserved(const install_repair_t *op, int fd, const esp_image_t *image,
+                                       const install_manifest_t *fresh) {
     install_result_t *r = op->result;
     layout_t p = r->plan;
     bool pending = r->recovery.state == RECOVERY_REINSTALL_ESP;
     bool staged = r->recovery.state == RECOVERY_ESP_THEN_RUNTIME;
-    if (!pending && !staged) {
+    if (!pending && !staged && !fresh) {
         install_error_t admission = reserve_esp(op, fd);
         if (admission) return admission;
     }
@@ -44,13 +45,14 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
     r->detail = install_repair_read_gpt(fd, p, current);
     if (r->detail || memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector))
         return INSTALL_CHANGED;
+    if (fresh && !install_manifest_current(fresh, r->recovery.profile)) return INSTALL_SOURCE;
     install_error_t error = op->revalidate(op->context);
     if (error) return error;
     if (!install_recovery_authorized(op)) return INSTALL_CHANGED;
-    if (pending || staged) {
+    if (pending || staged || fresh) {
         if (!op->expected_recovery || (pending && r->recovery.manifest != FILES_MATCH) ||
             r->recovery.esp != CHECK_MISMATCH) return INSTALL_UNSAFE;
-        if (ioctl(fd, SZPONT_BLK_REINSTALL_ESP, NULL)) return INSTALL_RESERVATION;
+        if (ioctl(fd, fresh ? SZPONT_BLK_FRESH_ESP : SZPONT_BLK_REINSTALL_ESP, NULL)) return INSTALL_RESERVATION;
     }
 
     op->stage(op->context, STAGE_ESP);
@@ -62,10 +64,26 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
     op->stage(op->context, STAGE_SYNC_ESP);
     r->cause.esp = install_esp_sync_image(fd, image);
     if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
+    /* Fresh transactions independently verify files and the journal's
+     * original serial together in install_fresh_execute(). */
+    if (fresh) return INSTALL_OK;
     op->stage(op->context, STAGE_VERIFY_ESP);
     /* Keep the writer open and exclusive through the independent readback. */
     r->cause.esp = install_esp_verify(op->reader, p, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
     return r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
+}
+
+install_error_t install_repair_fresh_esp(const install_repair_t *op, const install_manifest_t *manifest, uint32_t serial) {
+    install_result_t *r = op->result;
+    if (!manifest || r->recovery.state != RECOVERY_FRESH_ESP || r->recovery.record != RECORD_FRESH ||
+        !op->expected_recovery || op->expected_recovery->allowed != RECOVER_ESP) return INSTALL_UNSAFE;
+    op->stage(op->context, STAGE_PREPARE_ESP);
+    esp_image_t *image = NULL;
+    r->cause.esp = install_esp_prepare_image(r->plan, serial, op->files, INSTALL_BOOT_FILES + 1, &image);
+    if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
+    install_error_t error = repair_reserved(op, op->reservation, image, manifest);
+    install_esp_release_image(image);
+    return error;
 }
 
 static install_error_t reserve_runtime(install_repair_t *op, const install_manifest_t *m,
@@ -158,13 +176,13 @@ install_error_t install_repair_execute(const install_repair_t *op, bool write) {
     install_error_t error;
     if (!write) error = op->revalidate(op->context);
     else if (r->recovery.state == RECOVERY_REINSTALL_ESP || r->recovery.state == RECOVERY_ESP_THEN_RUNTIME)
-        error = repair_reserved(op, op->reservation, image);
+        error = repair_reserved(op, op->reservation, image, NULL);
     else {
         op->stage(op->context, STAGE_RESERVE);
         int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);
         if (fd < 0) error = INSTALL_OPEN;
         else {
-            error = repair_reserved(op, fd, image);
+            error = repair_reserved(op, fd, image, NULL);
             if (!error) op->stage(op->context, STAGE_CLOSE);
             if (close(fd) && !error) error = INSTALL_CLOSE;
         }

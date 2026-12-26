@@ -3019,6 +3019,7 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
             else if (!copy_from_user(&pin, (uintptr_t)argp, sizeof(pin))) rc = -14;
             else rc = block_fresh_transition(file, request, &pin);
         } else if (request == SZPONT_BLK_FRESH_COMMIT || request == SZPONT_BLK_FRESH_FINAL ||
+                   request == SZPONT_BLK_FRESH_ESP ||
                    (request >= SZPONT_BLK_FRESH_RESUME && request <= SZPONT_BLK_FRESH_CLEANUP))
             rc = proc->euid ? -1 : block_fresh_transition(file, request, NULL);
         else if (request == SZPONT_BLK_REINSTALL_FORMAT || request == SZPONT_BLK_REINSTALL_DEPLOY ||

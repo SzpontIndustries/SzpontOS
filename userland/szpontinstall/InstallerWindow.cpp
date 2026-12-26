@@ -231,6 +231,7 @@ class InstallerWindow final : public Window {
         std::string target = path;
         bool automatic = progress.reinspect;
         bool repaired = automatic && progress.success && (progress.recovery.state == RECOVERY_REINSTALL_ESP ||
+                                                          progress.recovery.state == RECOVERY_FRESH_ESP ||
                                                           progress.recovery.state == RECOVERY_ESP_THEN_RUNTIME);
         install_gui_finish(controller);
         controller = nullptr;
@@ -520,7 +521,9 @@ class InstallerWindow final : public Window {
         else partition("/home", r.home_id);
         if (!progress.success) line(progress.message, t.warning());
         else if (repaired_esp && r.state == RECOVERY_PENDING)
-            line("ESP repair verified. Confirm cleanup separately to finish the reinstallation.", t.success());
+            line("ESP repair verified. Confirm cleanup separately to finish installation.", t.success());
+        else if (repaired_esp && (r.state == RECOVERY_FRESH || r.state == RECOVERY_FRESH_COMMIT))
+            line("ESP repair verified. Confirm the next installation step separately.", t.success());
         else if (automatic_inspection) line("These results are from a new disk inspection.", t.warning());
         line(description.effects, confirming() ? t.danger() : verified_disk() ? t.success() : t.warning());
         if (confirming()) paint_prompt(p);

@@ -256,6 +256,7 @@ bool block_claim_mount_mode(block_device_t *dev, file_descriptor_t *reservation,
     if (reservation) {
         bool mountable = (disk->fresh && disk->reinstall_phase != SZPONT_BLK_FRESH_SEAL &&
                           disk->reinstall_phase != SZPONT_BLK_FRESH_CLEANUP &&
+                          disk->reinstall_phase != SZPONT_BLK_FRESH_ESP &&
                           disk->reinstall_phase != SZPONT_BLK_REINSTALL_ESP) ||
                          disk->reinstall_phase == SZPONT_BLK_RESERVE_REINSTALL ||
                          disk->reinstall_phase == SZPONT_BLK_REINSTALL_DEPLOY ||
@@ -619,7 +620,8 @@ static int fresh_record_locked(block_device_t *disk, const struct szpont_blk_fre
                          phase == SZPONT_BLK_FRESH_RESUME;
         if (memcmp(h->magic, SZPONT_FRESH_MAGIC, 8) || h->reserved || !memcmp(h->operation, (uint8_t[16]){0}, 16) ||
             memcmp(&identity, &h->identity, sizeof(identity)) ||
-            !(phase == SZPONT_BLK_FRESH_RECLAIM ? copying || committing : need_copy ? copying : committing)) rc = -22;
+            !((phase == SZPONT_BLK_FRESH_RECLAIM || phase == SZPONT_BLK_FRESH_ESP) ?
+              copying || committing : need_copy ? copying : committing)) rc = -22;
         else if (phase == SZPONT_BLK_FRESH_START || phase == SZPONT_BLK_FRESH_RECLAIM)
             memcpy(operation, h->operation, 16);
         else if (memcmp(h->operation, disk->fresh_operation, 16)) rc = -11;
@@ -657,6 +659,7 @@ int block_fresh_transition(file_descriptor_t *file, unsigned long phase, const s
     } else {
         pin = disk->fresh;
         if (!pin || !((old == SZPONT_BLK_FRESH_RECLAIM && (phase == SZPONT_BLK_FRESH_RESUME ||
+                       phase == SZPONT_BLK_FRESH_ESP ||
                        phase == SZPONT_BLK_FRESH_COMMIT || phase == SZPONT_BLK_FRESH_FINAL)) ||
                       (old == SZPONT_BLK_FRESH_DEPLOY && phase == SZPONT_BLK_FRESH_SEAL) ||
                       (old == SZPONT_BLK_FRESH_SEAL && phase == SZPONT_BLK_FRESH_COMMIT) ||
@@ -848,7 +851,7 @@ static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t o
     int rc = 0;
     if ((disk->owner && disk->owner != file) || mounted_range(dev, offset, size)) rc = -16;
     else if (disk->layout_pid && !layout_owner(disk)) rc = -13;
-    else if (disk->reinstall_phase == SZPONT_BLK_REINSTALL_ESP) {
+    else if (disk->reinstall_phase == SZPONT_BLK_REINSTALL_ESP || disk->reinstall_phase == SZPONT_BLK_FRESH_ESP) {
         uint64_t first = disk->reinstall_esp->start_lba * disk->sector_size;
         uint64_t end = first + disk->reinstall_esp->sector_count * disk->sector_size;
         if (!file || dev != disk || !inside(offset, size, first, end)) rc = -13;

@@ -544,7 +544,8 @@ static int recover_disk(const char *disk, install_operation_t operation) {
         "ESP repair available", "reinstallation resumable", "fresh installation resumable",
         "fresh installation verified, commit pending", "runtime repair available",
         "reinstallation committed, ESP repair required before cleanup",
-        "ESP and runtime damaged, repair ESP first"};
+        "ESP and runtime damaged, repair ESP first",
+        "fresh installation interrupted, ESP repair required"};
     static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02", "SZFRES01"};
     static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
     device_t *devices = NULL;
@@ -564,6 +565,8 @@ static int recover_disk(const char *disk, install_operation_t operation) {
            commits[c.commit], check_status(c.esp), records[c.record]);
     print_files(c.manifest);
     bool staged = c.state == RECOVERY_ESP_THEN_RUNTIME;
+    if (c.state == RECOVERY_FRESH_ESP)
+        puts("Repair only ESP with its original volume ID. Keep GPT, root, /home and deployment progress.");
     if (c.allowed == RECOVER_RUNTIME || staged) {
         if (staged) puts("Stage 1 changes only ESP. Runtime repair requires a new inspection and separate confirmation.");
         if (c.runtime.pending || c.runtime.interrupted_mount) puts("Interrupted runtime repair. Resume verification and publication.");
@@ -608,8 +611,10 @@ static int recover_disk(const char *disk, install_operation_t operation) {
         request.confirm_recovery = disk;
         request.operation = operation;
         result = install_run_checked(&request, progress, &request, devices, count);
-        if (!result.error && result.state == DISK_RUNTIME_PENDING) {
-            puts("ESP repaired and verified. Runtime repair still required. Keep the same ISO attached. Inspecting again.");
+        if (!result.error && (result.state == DISK_RUNTIME_PENDING || result.state == DISK_FRESH_PENDING)) {
+            puts(result.state == DISK_FRESH_PENDING ?
+                 "ESP repaired and verified. Installation record retained. Keep the same ISO attached. Inspecting again." :
+                 "ESP repaired and verified. Runtime repair still required. Keep the same ISO attached. Inspecting again.");
             free(devices);
             return recover_disk(disk, RECOVER_NONE);
         }

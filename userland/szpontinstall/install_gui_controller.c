@@ -131,8 +131,11 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
                             r.recovery.state == RECOVERY_REINSTALL_ESP;
     bool runtime_pending = request.operation == RECOVER_ESP && r.state == DISK_RUNTIME_PENDING &&
                            r.recovery.state == RECOVERY_ESP_THEN_RUNTIME;
+    bool fresh_pending = request.operation == RECOVER_ESP && r.state == DISK_FRESH_PENDING &&
+                         r.recovery.state == RECOVERY_FRESH_ESP;
     u.success = r.error == INSTALL_OK && r.cleanup != CLEANUP_FAILED &&
-        (confirmation ? runtime_pending || repaired_pending || r.state == (esp_only ? DISK_REPAIRED : DISK_INSTALL_VERIFIED) :
+        (confirmation ? fresh_pending || runtime_pending || repaired_pending ||
+                        r.state == (esp_only ? DISK_REPAIRED : DISK_INSTALL_VERIFIED) :
          (r.state == DISK_UNCHANGED || pending) && !r.refusal && matched);
     if (recover) {
         u.recovery = r.recovery;
@@ -149,6 +152,8 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         if (u.success) strcpy(u.message, "Recovery inspection complete");
         else snprintf(u.message, sizeof(u.message), "Inspection failed at %s (%d): %.72s", install_stage_name(r.stage),
                       r.error, r.detail ? r.detail : "Check disk and installation media");
+    } else if (u.success && fresh_pending) {
+        strcpy(u.message, "ESP repair verified. Inspect again before continuing the fresh installation.");
     } else if (u.success && runtime_pending) {
         strcpy(u.message, "ESP repair verified. Inspect again and confirm runtime repair separately.");
     } else if (u.success && repaired_pending) {
@@ -181,7 +186,7 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     }
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
              inspecting ? "Read-only inspection." : u.success && runtime_pending ? "Runtime repair pending." :
-             u.success && repaired_pending ? "Recovery record retained." :
+             u.success && (fresh_pending || repaired_pending) ? "Recovery record retained." :
              u.committed_pending ? "Do not erase or reinstall." :
              r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (esp_only ? "ESP repaired." :
              request.operation == RECOVER_RUNTIME ? "Runtime repaired." :
@@ -320,12 +325,15 @@ static bool receive_update(install_gui_controller_t *c, install_gui_update_t *up
         if (c->mode == GUI_RECOVER) update->recovery.commit = IDENTITY_UNCHECKED;
         strcpy(update->outcome, c->writing ? "Disk may be partially modified. Cleanup unknown." :
                                               "Disk unchanged. Cleanup unknown.");
+        if (c->writing && c->mode == GUI_RECOVER && c->recovery.state == RECOVERY_FRESH_ESP)
+            strcpy(update->outcome, "ESP repair unconfirmed. Keep the ISO attached and inspect again.");
     } else *update = c->next;
     if (c->log_close_failed) gui_log_failure(update);
     update->reinspect = (c->writing || c->mode != GUI_RECOVER) &&
         (lost || update->committed_pending || (c->writing && c->mode == GUI_RECOVER) ||
          (c->writing && !update->success && !update->safe_to_reselect));
-    c->passed = update->success;
+    c->passed = update->success && !(c->writing && c->mode == GUI_RECOVER &&
+                                    c->recovery.state == RECOVERY_FRESH_ESP);
     if (c->mode == GUI_RECOVER && !c->writing) {
         const install_recovery_t *r = &update->recovery;
         c->passed = update->success && r->allowed && r->allowed == install_recovery_operation(r->state) &&

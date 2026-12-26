@@ -20,6 +20,7 @@ typedef struct {
     const install_account_t *account;
     const install_accounts_t *preserved;
     bool resume_copy;
+    bool inspect_for_esp;
     int reservation; /* Borrowed whole-disk description for all deployment passes. */
     bool (*before_commit)(const void *context);
     void (*published)(const void *context);

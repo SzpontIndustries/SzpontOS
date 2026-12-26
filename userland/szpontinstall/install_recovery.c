@@ -73,6 +73,7 @@ install_operation_t install_recovery_operation(install_recovery_state_t state) {
     case RECOVERY_FRESH:
     case RECOVERY_FRESH_COMMIT:
     case RECOVERY_RESUMABLE: return RECOVER_RESUME;
+    case RECOVERY_FRESH_ESP:
     case RECOVERY_ESP_THEN_RUNTIME:
     case RECOVERY_REINSTALL_ESP:
     case RECOVERY_REPAIRABLE: return RECOVER_ESP;

@@ -138,10 +138,11 @@ install_error_t install_fresh_execute(const install_repair_t *op, fresh_record_t
         if (ioctl(fd, SZPONT_BLK_FRESH_RECLAIM, &pin)) return INSTALL_RESERVATION;
         if (!matches(fd, j)) return INSTALL_CHANGED;
         if (install_target_create(target)) return INSTALL_TARGET;
-        if (!verify_esp(op, j->data.esp_serial)) return INSTALL_ESP_ERROR;
+        if (!verify_esp(op, j->data.esp_serial) && c->esp != CHECK_MISMATCH) return INSTALL_ESP_ERROR;
+        root.inspect_for_esp = c->esp == CHECK_MISMATCH;
         c->commit = install_fresh_marker(r->root_path, &root, target, manifest);
         if (c->commit == IDENTITY_VALID && !copying) {
-            published(&tx);
+            if (!root.inspect_for_esp) published(&tx);
             c->state = RECOVERY_PENDING;
         } else if (c->commit == IDENTITY_MISSING) {
             c->state = copying ? RECOVERY_FRESH : RECOVERY_FRESH_COMMIT;
@@ -155,8 +156,16 @@ install_error_t install_fresh_execute(const install_repair_t *op, fresh_record_t
                 return INSTALL_VERIFICATION;
             c->manifest = FILES_MATCH;
         }
+        if (root.inspect_for_esp) c->state = RECOVERY_FRESH_ESP;
         if (op->revalidate(op->context) || !install_recovery_authorized(op)) return INSTALL_CHANGED;
         if (!op->expected_recovery) return INSTALL_OK;
+        if (root.inspect_for_esp) {
+            install_error_t error = install_repair_fresh_esp(op, manifest, j->data.esp_serial);
+            if (error) return error;
+            if (!verify_esp(op, j->data.esp_serial)) return INSTALL_ESP_ERROR;
+            /* Never use the pre-repair decision to advance or clear the slot. */
+            return matches(op->reader, j) ? INSTALL_OK : INSTALL_CHANGED;
+        }
         if (copying && ioctl(fd, SZPONT_BLK_FRESH_RESUME, NULL)) return INSTALL_RESERVATION;
     }
     if (!recovering || c->state != RECOVERY_PENDING) {
