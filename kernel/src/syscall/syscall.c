@@ -90,7 +90,39 @@ extern void arch_enter_user_mode(uintptr_t rip, uintptr_t rsp);
 extern void arch_syscall_return(void);
 extern void syscall_arch_init(void);
 
-static void build_at_path(int dirfd, const char *pathname, char *out, size_t out_len);
+#define AT_FDCWD (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR 0x200
+#define AT_EACCESS 0x200
+#define AT_SYMLINK_FOLLOW 0x400
+
+typedef struct at_path {
+    file_descriptor_t *base;
+    vfs_path_t path;
+} at_path_t;
+
+static void release_at(at_path_t *at) {
+    if (at->base) fd_release(at->base);
+}
+
+/* Hold the description through every return, including both sides of linkat. */
+#define AT_PATH(name) at_path_t name __attribute__((cleanup(release_at))) = {0}
+
+static int resolve_at(at_path_t *at, int dirfd, const char *user_path, unsigned flags) {
+    /* copy_string_from_user writes the reserved last byte only on exhaustion,
+     * leaving it untouched on a fault. Allow all 255 bytes plus the NUL. */
+    char name[sizeof(at->path.path) + 1];
+    name[sizeof(name) - 1] = 1;
+    if (!user_path) return -14;
+    if (copy_string_from_user(name, (uintptr_t)user_path, sizeof(name)) < 0)
+        return name[sizeof(name) - 1] ? -14 : -36;
+    if (*name != '/' && dirfd != AT_FDCWD) {
+        at->base = fd_get(sched_get_current_process(), dirfd);
+        if (!at->base) return -9;
+        if (!at->base->node || at->base->node->flags != VFS_TYPE_DIRECTORY) return -20;
+    }
+    return vfs_walk_at(at->base, name, flags, &at->path);
+}
 
 #define S_IFMT 0170000
 #define S_IFIFO 0010000
@@ -376,86 +408,45 @@ __attribute__((unused)) static void ensure_std_fd(process_t *proc, int fd) {
     }
 }
 
-static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *required_parent) {
+static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
     process_t *proc = sched_get_current_process();
-    if (!proc || !kpath)
-        return -22; /* EINVAL */
-
-    char full_path[256];
-    if (vfs_resolve_path(kpath, full_path, sizeof(full_path)) != 0)
-        return -2; /* ENOENT */
-
-    /* Special handling for /dev/tty (process controlling terminal) */
-    vfs_entry_t entry = {0};
-    vfs_node_t *node = NULL;
-    if (strcmp(full_path, "/dev/tty") == 0) {
-        if (!proc->has_ctty || !proc->ctty) {
-            return -6; /* -ENXIO: No controlling terminal */
-        }
+    if (!proc) return -22;
+    bool exclusive = (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL);
+    unsigned opts = (flags & O_CREAT) ? VFS_CREATE : 0;
+    if (!exclusive && !(flags & 0x20000)) opts |= VFS_FOLLOW;
+    AT_PATH(target);
+    int error = resolve_at(&target, dirfd, pathname, opts);
+    if (error) return error;
+    const char *full_path = target.path.path;
+    vfs_entry_t entry = target.path.entry;
+    vfs_node_t *node = target.path.node;
+    if (exclusive && node) return -17;
+    if (node && node->flags == VFS_TYPE_SYMLINK) return -40;
+    if (!strcmp(full_path, "/dev/tty")) {
+        if (!proc->has_ctty || !proc->ctty) return -6;
         node = proc->ctty;
-    } else {
-        node = vfs_lookup_entry(full_path, !(flags & 0x20000), &entry);
-        if (node && node->flags == VFS_TYPE_SYMLINK) return -40;
     }
-    bool newly_created = false;
-    if (!node) {
-        /* File doesn't exist. Check if O_CREAT is set */
-        if (flags & O_CREAT) {
-            char parent_path[256];
-            char file_name[128];
-            strncpy(parent_path, full_path, sizeof(parent_path) - 1);
-            parent_path[sizeof(parent_path) - 1] = '\0';
-
-            char *last_slash = strrchr(parent_path, '/');
-            if (strlen(last_slash ? last_slash + 1 : parent_path) >= sizeof(file_name)) return -36;
-            if (!last_slash || last_slash == parent_path) {
-                strcpy(file_name, last_slash ? last_slash + 1 : parent_path);
-                strcpy(parent_path, "/");
-            } else {
-                strcpy(file_name, last_slash + 1);
-                *last_slash = '\0';
-            }
-
-            vfs_node_t *parent = vfs_lookup(parent_path);
-            if (required_parent && parent != required_parent) return -11;
-            if (!parent)
-                return -2; /* ENOENT */
-            if (parent->flags != VFS_TYPE_DIRECTORY)
-                return -20; /* ENOTDIR */
-
-            if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC) != 0) {
-                return -13; /* EACCES: Permission denied in parent directory */
-            }
-
-            if (vfs_readonly(parent)) return -30;
-            if (!parent->ops || !parent->ops->create)
-                return -38; /* ENOSYS */
-
-            mode_t actual_mode = (mode ? mode : 0666) & ~proc->umask;
-            int r;
-            if (parent->ops->create_pinned)
-                r = parent->ops->create_pinned(parent, file_name, actual_mode, &node);
-            else
-                r = parent->ops->create(parent, file_name, actual_mode);
-            if (r != 0)
-                return (r < 0) ? r : -5;
-
-            if (node) {
-                __atomic_store_n(&node->mount, parent->mount, __ATOMIC_RELEASE);
-                entry.parent = parent;
-                strcpy(entry.name, file_name);
-            } else node = vfs_lookup_entry(full_path, true, &entry);
-            if (!node)
-                return -2;
-            newly_created = true;
-            inotify_emit(parent, file_name, IN_CREATE);
-        } else {
-            return -2; /* ENOENT: File not found */
+    bool newly_created = !node;
+    if (newly_created) {
+        if (flags & 0x10000) return -20;
+        vfs_node_t *parent = entry.parent;
+        if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC)) return -13;
+        if (vfs_readonly(parent)) return -30;
+        if (!parent->ops || !parent->ops->create) return -38;
+        mode_t actual_mode = (mode ? mode : 0666) & ~proc->umask;
+        int rc = parent->ops->create_pinned ?
+            parent->ops->create_pinned(parent, entry.name, actual_mode, &node) :
+            parent->ops->create(parent, entry.name, actual_mode);
+        if (rc) return rc < 0 ? rc : -5;
+        inotify_emit(parent, entry.name, IN_CREATE);
+        /* Legacy filesystems lack create_pinned. Never re-walk the original
+         * pathname or follow a substituted symlink after creation. */
+        if (!node) {
+            if (!parent->ops->finddir) return -5;
+            node = parent->ops->finddir(parent, entry.name);
+            if (!node || node->flags != VFS_TYPE_FILE) return -11;
         }
-    } else {
-        if ((flags & O_CREAT) && (flags & O_EXCL)) {
-            return -17; /* EEXIST */
-        }
+        __atomic_store_n(&node->mount, parent->mount, __ATOMIC_RELEASE);
     }
 
     /* Check access permissions (POSIX: permission check is bypassed for newly created file) */
@@ -572,9 +563,7 @@ static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *
 }
 
 static int64_t sys_open(const char *path, int flags, mode_t mode) {
-    char name[256];
-    if (copy_string_from_user(name, (uintptr_t)path, sizeof(name)) < 0) return -14;
-    return open_path(name, flags, mode, NULL);
+    return sys_openat(AT_FDCWD, path, flags, mode);
 }
 
 static int64_t sys_pipe2(int *pipefd, int flags) {
@@ -841,22 +830,7 @@ static int64_t sys_getdents(int fd, void *dirp, size_t count) {
     return copy_size;
 }
 
-static int64_t sys_stat(const char *path, struct stat *buf) {
-    if (!path || !buf)
-        return -22;
-
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
-
-    char full_path[256];
-    if (vfs_resolve_path(kpath, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    vfs_node_t *node = vfs_lookup(full_path);
-    if (!node)
-        return -2;
-
+static int64_t stat_node(vfs_node_t *node, struct stat *buf) {
     struct stat kbuf;
     memset(&kbuf, 0, sizeof(struct stat));
     kbuf.st_dev = vfs_device_id(node);
@@ -884,99 +858,32 @@ static int64_t sys_stat(const char *path, struct stat *buf) {
     kbuf.st_gid = node->gid;
     kbuf.st_rdev = node->rdev;
 
-    if (!put_user_buffer(buf, &kbuf, sizeof(struct stat)))
+    if (!buf || !copy_to_user((uintptr_t)buf, &kbuf, sizeof(kbuf)))
         return -14; /* -EFAULT */
     return 0;
+}
+
+static int64_t sys_newfstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
+    if (flags & ~AT_SYMLINK_NOFOLLOW) return -22;
+    AT_PATH(target);
+    int rc = resolve_at(&target, dirfd, pathname, flags ? 0 : VFS_FOLLOW);
+    return rc ? rc : stat_node(target.path.node, buf);
+}
+
+static int64_t sys_stat(const char *path, struct stat *buf) {
+    return sys_newfstatat(AT_FDCWD, path, buf, 0);
 }
 
 static int64_t sys_lstat(const char *path, struct stat *buf) {
-    if (!path || !buf)
-        return -22;
-
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
-
-    char full_path[256];
-    if (vfs_resolve_path(kpath, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    int error;
-    vfs_node_t *node = vfs_lookup_nofollow_checked(full_path, &error);
-    if (!node)
-        return error;
-
-    struct stat kbuf;
-    memset(&kbuf, 0, sizeof(struct stat));
-    kbuf.st_dev = vfs_device_id(node);
-    kbuf.st_ino = node->inode;
-    kbuf.st_nlink = node->nlink;
-    if (node->ops && node->ops->get_times) node->ops->get_times(node, &kbuf.times);
-
-    uint32_t type_flag = S_IFREG;
-    if (node->flags == VFS_TYPE_DIRECTORY)
-        type_flag = S_IFDIR;
-    else if (node->flags == VFS_TYPE_CHARDEVICE)
-        type_flag = S_IFCHR;
-    else if (node->flags == VFS_TYPE_BLOCKDEVICE)
-        type_flag = S_IFBLK;
-    else if (node->flags == VFS_TYPE_PIPE)
-        type_flag = S_IFIFO;
-    else if (node->flags == VFS_TYPE_SYMLINK)
-        type_flag = S_IFLNK;
-    else if (node->flags == VFS_TYPE_SOCKET)
-        type_flag = S_IFSOCK;
-
-    kbuf.st_mode = type_flag | (node->permissions & 07777);
-    kbuf.st_size = node->length;
-    kbuf.st_uid = node->uid;
-    kbuf.st_gid = node->gid;
-    kbuf.st_rdev = node->rdev;
-
-    if (!put_user_buffer(buf, &kbuf, sizeof(struct stat)))
-        return -14; /* -EFAULT */
-    return 0;
+    return sys_newfstatat(AT_FDCWD, path, buf, AT_SYMLINK_NOFOLLOW);
 }
 
 static int64_t sys_fstat(int fd, struct stat *buf) {
-    process_t *proc = sched_get_current_process();
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd] || !buf)
-        return -1;
-
-    file_descriptor_t *f = proc->fds[fd];
-    if (!f->node)
-        return -1;
-
-    struct stat kbuf;
-    memset(&kbuf, 0, sizeof(struct stat));
-    kbuf.st_dev = vfs_device_id(f->node);
-    kbuf.st_ino = f->node->inode;
-    kbuf.st_nlink = f->node->nlink;
-    if (f->node->ops && f->node->ops->get_times) f->node->ops->get_times(f->node, &kbuf.times);
-
-    uint32_t type_flag = S_IFREG;
-    if (f->node->flags == VFS_TYPE_DIRECTORY)
-        type_flag = S_IFDIR;
-    else if (f->node->flags == VFS_TYPE_CHARDEVICE)
-        type_flag = S_IFCHR;
-    else if (f->node->flags == VFS_TYPE_BLOCKDEVICE)
-        type_flag = S_IFBLK;
-    else if (f->node->flags == VFS_TYPE_PIPE)
-        type_flag = S_IFIFO;
-    else if (f->node->flags == VFS_TYPE_SYMLINK)
-        type_flag = S_IFLNK;
-    else if (f->node->flags == VFS_TYPE_SOCKET)
-        type_flag = S_IFSOCK;
-
-    kbuf.st_mode = type_flag | (f->node->permissions & 07777);
-    kbuf.st_size = f->node->length;
-    kbuf.st_uid = f->node->uid;
-    kbuf.st_gid = f->node->gid;
-    kbuf.st_rdev = f->node->rdev;
-
-    if (!put_user_buffer(buf, &kbuf, sizeof(struct stat)))
-        return -14; /* -EFAULT */
-    return 0;
+    file_descriptor_t *f = fd_get(sched_get_current_process(), fd);
+    if (!f) return -9;
+    int64_t rc = f->node ? stat_node(f->node, buf) : -9;
+    fd_release(f);
+    return rc;
 }
 
 static int64_t sys_uname(struct utsname *buf) {
@@ -1582,12 +1489,12 @@ static int64_t sys_link(const char *oldpath, const char *newpath) {
 }
 
 static int64_t sys_linkat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath, int flags) {
-    (void)flags;
-    char full_old[256];
-    char full_new[256];
-    build_at_path(olddirfd, oldpath, full_old, sizeof(full_old));
-    build_at_path(newdirfd, newpath, full_new, sizeof(full_new));
-    return (int64_t)vfs_link(full_old, full_new);
+    if (flags & ~AT_SYMLINK_FOLLOW) return -22;
+    AT_PATH(source);
+    AT_PATH(dest);
+    int rc = resolve_at(&source, olddirfd, oldpath, flags ? VFS_FOLLOW : 0);
+    if (!rc) rc = resolve_at(&dest, newdirfd, newpath, VFS_CREATE);
+    return rc ? rc : vfs_link_at(source.path.node, &dest.path);
 }
 
 static int64_t sys_fork(void);
@@ -2902,116 +2809,21 @@ static int64_t sys_clock_settime(int clk_id, const struct timespec_kernel *tp) {
     return 0;
 }
 
-#define AT_FDCWD -100
-
-static void build_at_path(int dirfd, const char *pathname, char *out, size_t out_len) {
-    if (!pathname || !out || out_len == 0) {
-        if (out && out_len > 0) out[0] = '\0';
-        return;
-    }
-    char kname[256];
-    if (!get_user_string(kname, pathname, sizeof(kname))) {
-        out[0] = '\0';
-        return;
-    }
-    if (kname[0] == '/') {
-        strncpy(out, kname, out_len - 1);
-        out[out_len - 1] = '\0';
-        return;
-    }
-    process_t *proc = sched_get_current_process();
-    if (dirfd == AT_FDCWD || !proc || dirfd < 0 || dirfd >= MAX_FD || !proc->fds[dirfd]) {
-        vfs_resolve_path(kname, out, out_len);
-        return;
-    }
-    vfs_node_t *dir_node = proc->fds[dirfd]->node;
-    if (dir_node && dir_node->flags == VFS_TYPE_DIRECTORY) {
-        const char *base = proc->fds[dirfd]->open_path;
-        ksnprintf(out, out_len, "/%s/%s", base ? base : dir_node->name, kname);
-        char norm[256];
-        vfs_normalize_path(out, norm, sizeof(norm));
-        strncpy(out, norm, out_len - 1);
-        out[out_len - 1] = '\0';
-    } else {
-        vfs_resolve_path(kname, out, out_len);
-    }
-}
-
-static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
-    char full[256];
-    /* Exclusive sibling creation must not follow a recycled open_path. Keep
-     * the directory alive until create_pinned has returned the new inode. */
-    if (dirfd != AT_FDCWD && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
-        char leaf[256];
-        if (copy_string_from_user(leaf, (uintptr_t)pathname, sizeof(leaf)) < 0) return -14;
-        if (*leaf && !strchr(leaf, '/') && strcmp(leaf, ".") && strcmp(leaf, "..")) {
-            file_descriptor_t *dir = fd_get(sched_get_current_process(), dirfd);
-            if (!dir) return -9;
-            int64_t rc = -20;
-            if (dir->node && dir->node->flags == VFS_TYPE_DIRECTORY && dir->open_path) {
-                rc = -36;
-                if (strlen(dir->open_path) + strlen(leaf) + 2 <= sizeof(full)) {
-                    ksnprintf(full, sizeof(full), "%s/%s", dir->open_path, leaf);
-                    rc = open_path(full, flags, mode, dir->node);
-                }
-            }
-            fd_release(dir);
-            return rc;
-        }
-    }
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    return open_path(full, flags, mode, NULL);
-}
-
 static int64_t sys_mkdirat(int dirfd, const char *pathname, mode_t mode) {
-    char full[256];
-    if (dirfd != AT_FDCWD) {
-        char leaf[256];
-        ssize_t len = copy_string_from_user(leaf, (uintptr_t)pathname, sizeof(leaf));
-        if (len < 0) return -14;
-        if (!len) return -2;
-        if (!strchr(leaf, '/') && strcmp(leaf, ".") && strcmp(leaf, "..")) {
-            /* As for exclusive openat, never redirect creation to a recycled
-             * open_path. Keep the original node pinned through the mutation. */
-            process_t *proc = sched_get_current_process();
-            file_descriptor_t *dir = fd_get(proc, dirfd);
-            if (!dir) return -9;
-            vfs_node_t *parent = dir->node;
-            int rc;
-            if (!parent || parent->flags != VFS_TYPE_DIRECTORY) rc = -20;
-            else if (!dir->open_path || vfs_lookup(dir->open_path) != parent) rc = -11;
-            else if ((size_t)len >= sizeof(parent->name) ||
-                     strlen(dir->open_path) + len + (strcmp(dir->open_path, "/") != 0) >= sizeof(full)) rc = -36;
-            else if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC)) rc = -13;
-            else if (vfs_readonly(parent)) rc = -30;
-            else if (!parent->ops || !parent->ops->mkdir) rc = -1;
-            else if (parent->ops->finddir && parent->ops->finddir(parent, leaf)) rc = -17;
-            else {
-                rc = parent->ops->mkdir(parent, leaf, mode & ~proc->umask);
-                if (!rc) inotify_emit(parent, leaf, IN_CREATE | IN_ISDIR);
-            }
-            fd_release(dir);
-            return rc;
-        }
-    }
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    return sys_mkdir(full, mode);
+    AT_PATH(dest);
+    int rc = resolve_at(&dest, dirfd, pathname, VFS_CREATE | VFS_MKDIR);
+    if (rc) return rc;
+    return vfs_create_at(&dest.path, mode & ~sched_get_current_process()->umask, 0, true);
 }
 
 static int64_t sys_mknodat(int dirfd, const char *pathname, mode_t mode, dev_t dev) {
-    char full[256];
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    return vfs_mknod(full, mode, dev);
+    AT_PATH(dest);
+    int rc = resolve_at(&dest, dirfd, pathname, VFS_CREATE);
+    return rc ? rc : vfs_create_at(&dest.path, mode & ~sched_get_current_process()->umask, dev, false);
 }
 
 static int64_t sys_mknod(const char *pathname, mode_t mode, dev_t dev) {
-    return sys_mknodat(-100 /* AT_FDCWD */, pathname, mode, dev);
+    return sys_mknodat(AT_FDCWD, pathname, mode, dev);
 }
 
 static int64_t sys_fsync(int fd) {
@@ -3053,60 +2865,53 @@ static int64_t sys_flock(int fd, int operation) {
 }
 
 static int64_t sys_unlinkat(int dirfd, const char *pathname, int flags) {
-    char full[256];
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    if (flags & 0x200) { /* AT_REMOVEDIR */
-        return sys_rmdir(full);
-    }
-    return sys_unlink(full);
-}
-
-static int64_t sys_newfstatat(int dirfd, const char *pathname, struct stat *buf, int flags) {
-    char full[256];
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    if (flags & 0x100) { /* AT_SYMLINK_NOFOLLOW */
-        return sys_lstat(full, buf);
-    }
-    return sys_stat(full, buf);
+    if (flags & ~AT_REMOVEDIR) return -22;
+    AT_PATH(target);
+    int rc = resolve_at(&target, dirfd, pathname, VFS_REMOVE);
+    return rc ? rc : vfs_remove_at(&target.path, flags & AT_REMOVEDIR);
 }
 
 static int64_t sys_faccessat(int dirfd, const char *pathname, int mode, int flags) {
-    (void)flags;
-    char full[256];
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    return sys_access(full, mode);
+    if ((flags & ~(AT_SYMLINK_NOFOLLOW | AT_EACCESS)) || (mode & ~7)) return -22;
+    bool real_ids = !(flags & AT_EACCESS);
+    unsigned opts = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : VFS_FOLLOW;
+    AT_PATH(target);
+    int rc = resolve_at(&target, dirfd, pathname, opts | (real_ids ? VFS_REAL_IDS : 0));
+    return rc ? rc : vfs_access_node(target.path.node, mode, real_ids);
 }
 
 static int64_t sys_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
-    char full[256];
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    return sys_readlink(full, buf, bufsiz);
+    if (!bufsiz) return -22;
+    AT_PATH(target);
+    int rc = resolve_at(&target, dirfd, pathname, 0);
+    if (rc) return rc;
+    char data[256];
+    ssize_t n = vfs_readlink_node(target.path.node, data, bufsiz < sizeof(data) ? bufsiz : sizeof(data));
+    if (n > 0 && (!buf || !copy_to_user((uintptr_t)buf, data, (size_t)n))) return -14;
+    return n;
 }
 
 static int64_t sys_fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
-    (void)flags;
-    char full[256];
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    return sys_chmod(full, mode);
+    if (flags & ~AT_SYMLINK_NOFOLLOW) return -22;
+    AT_PATH(target);
+    int rc = resolve_at(&target, dirfd, pathname, flags ? 0 : VFS_FOLLOW);
+    if (rc) return rc;
+    uid_t uid = sched_get_current_process()->euid;
+    if (uid && uid != target.path.node->uid) return -1;
+    rc = vfs_chmod_node(target.path.node, mode);
+    if (!rc) inotify_change(target.path.node, &target.path.entry, IN_ATTRIB);
+    return rc;
 }
 
 static int64_t sys_fchownat(int dirfd, const char *pathname, uid_t uid, gid_t gid, int flags) {
-    (void)flags;
-    char full[256];
-    build_at_path(dirfd, pathname, full, sizeof(full));
-    if (full[0] == '\0')
-        return -14; /* -EFAULT */
-    return sys_chown(full, uid, gid);
+    if (flags & ~AT_SYMLINK_NOFOLLOW) return -22;
+    AT_PATH(target);
+    int rc = resolve_at(&target, dirfd, pathname, flags ? 0 : VFS_FOLLOW);
+    if (rc) return rc;
+    if (sched_get_current_process()->euid) return -1;
+    rc = vfs_chown_node(target.path.node, uid, gid);
+    if (!rc) inotify_change(target.path.node, &target.path.entry, IN_ATTRIB);
+    return rc;
 }
 
 static int64_t sys_lseek(int fd, off_t offset, int whence) {

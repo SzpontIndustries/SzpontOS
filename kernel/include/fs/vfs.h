@@ -211,6 +211,26 @@ typedef struct vfs_entry {
     vfs_node_t *parent;
     char name[128];
 } vfs_entry_t;
+/* The caller holds base until the operation completes. A missing final
+ * component is valid only for creation; entry then identifies its parent. */
+typedef struct vfs_path {
+    vfs_node_t *node;
+    vfs_entry_t entry;
+    char path[256];
+} vfs_path_t;
+enum {
+    VFS_FOLLOW = 1,
+    VFS_CREATE = 2,
+    VFS_MKDIR = 4,
+    VFS_REMOVE = 8,
+    VFS_REAL_IDS = 16,
+};
+int vfs_walk_at(file_descriptor_t *base, const char *path, unsigned flags, vfs_path_t *out);
+int vfs_create_at(vfs_path_t *dest, mode_t mode, dev_t dev, bool directory);
+int vfs_remove_at(vfs_path_t *target, bool directory);
+int vfs_link_at(vfs_node_t *source, vfs_path_t *dest);
+int vfs_access_node(vfs_node_t *node, int mode, bool real_ids);
+ssize_t vfs_readlink_node(vfs_node_t *node, char *buf, size_t size);
 vfs_node_t *vfs_lookup_entry(const char *path, bool follow, vfs_entry_t *entry);
 vfs_node_t *vfs_lookup(const char *path);
 vfs_node_t *vfs_lookup_nofollow(const char *path);

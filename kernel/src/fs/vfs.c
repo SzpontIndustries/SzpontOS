@@ -618,6 +618,16 @@ int vfs_resolve_path(const char *src, char *dst, size_t dst_size) {
     return 0;
 }
 
+static void pin_mount_locked(vfs_node_t *current) {
+    if (!vfs_managed_node(current)) return;
+    thread_t *thread = sched_get_current_thread();
+    uint32_t bit = 1U << (current->mount - g_mounts);
+    if (thread && !(thread->lookup_mounts & bit)) {
+        current->mount->refs++;
+        thread->lookup_mounts |= bit;
+    }
+}
+
 static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, int depth, int *error,
                                        vfs_entry_t *entry) {
     if (!path || !g_vfs_root || depth > 16)
@@ -645,14 +655,7 @@ static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, i
         strcpy(parent_dir, prefix);
         longest = mlen;
     }
-    if (vfs_managed_node(current)) {
-        thread_t *thread = sched_get_current_thread();
-        uint32_t bit = 1U << (current->mount - g_mounts);
-        if (thread && !(thread->lookup_mounts & bit)) {
-            current->mount->refs++;
-            thread->lookup_mounts |= bit;
-        }
-    }
+    pin_mount_locked(current);
     spinlock_release(&g_vfs_lock);
     subpath = norm_path + longest;
     if (*subpath == '/') subpath++;
@@ -770,7 +773,7 @@ vfs_node_t *vfs_lookup_nofollow_checked(const char *path, int *error) {
     return vfs_lookup_internal(path, false, 0, error, NULL);
 }
 
-int vfs_check_permission(vfs_node_t *node, int mask) {
+static int check_permission(vfs_node_t *node, int mask, bool real_ids) {
     if (!node)
         return -1;
 
@@ -779,7 +782,9 @@ int vfs_check_permission(vfs_node_t *node, int mask) {
         return 0; /* Kernel has full access */
 
     /* Superuser (root) bypasses normal checks */
-    if (curr->euid == 0) {
+    uid_t uid = real_ids ? curr->uid : curr->euid;
+    gid_t gid = real_ids ? curr->gid : curr->egid;
+    if (uid == 0) {
         /* If execute is requested on a file, at least one execute bit must be set */
         if ((mask & VFS_EXEC) && (node->flags != VFS_TYPE_DIRECTORY)) {
             if ((node->permissions & 0111) == 0) {
@@ -790,7 +795,7 @@ int vfs_check_permission(vfs_node_t *node, int mask) {
     }
 
     /* Owner check */
-    if (curr->euid == node->uid) {
+    if (uid == node->uid) {
         uint32_t owner_perm = (node->permissions >> 6) & 7;
         if ((owner_perm & mask) == (uint32_t)mask) {
             return 0;
@@ -799,7 +804,7 @@ int vfs_check_permission(vfs_node_t *node, int mask) {
     }
 
     /* Group check (primary and supplementary groups) */
-    bool group_match = (curr->egid == node->gid);
+    bool group_match = (gid == node->gid);
     if (!group_match) {
         for (int i = 0; i < curr->ngroups; i++) {
             if (curr->groups[i] == node->gid) {
@@ -823,6 +828,139 @@ int vfs_check_permission(vfs_node_t *node, int mask) {
     }
 
     return -1;
+}
+
+int vfs_check_permission(vfs_node_t *node, int mask) {
+    return check_permission(node, mask, false);
+}
+
+/* Cross only the mount at this component, checking owner and lifetime before
+ * dropping the table lock. Ordinary children inherit their parent's mount. */
+static int walk_mount(const char *path, vfs_node_t **node) {
+    *node = NULL;
+    int rc = 0;
+    spinlock_acquire(&g_vfs_lock);
+    for (size_t i = 0; i < MAX_MOUNTS; ++i) {
+        vfs_mount_t *m = &g_mounts[i];
+        if (strcmp(m->info.path, path)) continue;
+        if (m->changing || !m->node) rc = -16;
+        else if (!mount_access(m, sched_get_current_process())) rc = -13;
+        else {
+            *node = m->node;
+            pin_mount_locked(*node);
+        }
+        break;
+    }
+    spinlock_release(&g_vfs_lock);
+    return rc;
+}
+
+int vfs_walk_at(file_descriptor_t *base, const char *path, unsigned flags, vfs_path_t *out) {
+    if (!path || !*path) return -2;
+    *out = (vfs_path_t){0};
+    process_t *proc = sched_get_current_process();
+    const char *prefix = NULL;
+    if (*path != '/') {
+        if (base && (!base->node || base->node->flags != VFS_TYPE_DIRECTORY)) return -20;
+        prefix = base ? base->open_path : (proc && *proc->cwd ? proc->cwd : "/");
+        if (!prefix || *prefix != '/') return -11;
+    }
+
+    /* Keep the real ancestors for '..', including after symlink expansion.
+     * The saved spelling is only a hint for reconstructing this stack. Never
+     * continue into the caller's path until the pinned directory matches. */
+    vfs_node_t *parents[sizeof(out->path) / 2];
+    size_t depth = 0;
+    int links = 0;
+    char pending[sizeof(out->path)];
+    for (int phase = prefix ? 0 : 1; phase <= 1; ++phase) {
+        const char *part = phase ? path : prefix;
+        size_t length = strnlen(part, sizeof(pending));
+        if (length == sizeof(pending)) return -36;
+        memcpy(pending, part, length);
+        pending[length] = 0;
+        if (!phase && pending[0] != '/') return -11;
+        char *p = pending;
+        unsigned opts = phase ? flags : VFS_FOLLOW | (flags & VFS_REAL_IDS);
+        out->entry = (vfs_entry_t){0};
+        while (*p) {
+            if (*p == '/') {
+                depth = 0;
+                strcpy(out->path, "/");
+                int rc = walk_mount(out->path, &out->node);
+                if (rc || !out->node) return rc ? rc : -2;
+                while (*p == '/') ++p;
+                if (!*p) break;
+            }
+            vfs_node_t *dir = out->node;
+            if (dir->flags != VFS_TYPE_DIRECTORY) return -20;
+            if (check_permission(dir, VFS_EXEC, opts & VFS_REAL_IDS)) return -13;
+            char *name = p;
+            while (*p && *p != '/') ++p;
+            bool slash = *p != 0;
+            if (slash) *p++ = 0;
+            while (*p == '/') ++p;
+            bool last = !*p;
+            if (!strcmp(name, ".") || !strcmp(name, "..")) {
+                if (last && (opts & VFS_REMOVE)) return name[1] ? -39 : -22;
+                if (name[1] && depth) {
+                    out->node = parents[--depth];
+                    char *end = strrchr(out->path, '/');
+                    if (end == out->path) ++end;
+                    *end = 0;
+                }
+                continue;
+            }
+            size_t used = strlen(out->path), len = strlen(name);
+            if (len >= sizeof(out->entry.name) || used + (used > 1) + len >= sizeof(out->path)) return -36;
+            if (used > 1) out->path[used] = '/';
+            strcpy(out->path + used + (used > 1), name);
+            vfs_node_t *next;
+            int rc = walk_mount(out->path, &next);
+            if (rc) return rc;
+            bool mounted = next != NULL;
+            if (!mounted) {
+                if (!dir->ops || !dir->ops->finddir) return -20;
+                rc = -2;
+                next = dir->ops->finddir_checked ? dir->ops->finddir_checked(dir, name, &rc)
+                                                 : dir->ops->finddir(dir, name);
+                if (!next) {
+                    if (rc != -2 || !last || !(opts & VFS_CREATE) || (slash && !(opts & VFS_MKDIR)))
+                        return rc ? rc : -5;
+                } else {
+                    if (next->ptr) next = next->ptr;
+                    __atomic_store_n(&next->mount, dir->mount, __ATOMIC_RELEASE);
+                }
+            }
+            if (next && next->flags == VFS_TYPE_SYMLINK &&
+                (!last || (opts & VFS_FOLLOW) || (slash && !(opts & (VFS_REMOVE | VFS_CREATE))))) {
+                if (++links > 16) return -40;
+                char target[sizeof(pending)];
+                ssize_t n = vfs_readlink_node(next, target, sizeof(target));
+                if (n <= 0) return n ? (int)n : -2;
+                size_t rest = strlen(p);
+                if ((size_t)n + slash + rest >= sizeof(pending)) return -36;
+                memmove(pending + n + slash, p, rest + 1);
+                memcpy(pending, target, n);
+                if (slash) pending[n] = '/';
+                p = pending;
+                out->path[used] = 0;
+                continue;
+            }
+            if (next && slash && next->flags != VFS_TYPE_DIRECTORY) return -20;
+            if (last && !mounted) {
+                out->entry.parent = dir;
+                strcpy(out->entry.name, name);
+            }
+            parents[depth++] = dir;
+            out->node = next;
+        }
+        if (!phase && base) {
+            if (out->node != base->node) return -11;
+            out->node = base->node;
+        }
+    }
+    return 0;
 }
 
 static int vfs_split_parent(const char *path, char *parent_out, size_t parent_sz, char *name_out, size_t name_sz) {
@@ -928,159 +1066,71 @@ int vfs_chown_node(vfs_node_t *node, uid_t uid, gid_t gid) {
     return 0;
 }
 
-int vfs_mkdir(const char *path, mode_t mode) {
-    if (!path || !*path)
-        return -22;
-
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    if (vfs_lookup(full_path) != NULL)
-        return -17; /* EEXIST */
-
-    char parent_path[256];
-    char dir_name[128];
-    if (vfs_split_parent(full_path, parent_path, sizeof(parent_path), dir_name, sizeof(dir_name)) != 0)
-        return -2;
-
-    vfs_node_t *parent = vfs_lookup(parent_path);
-    if (!parent)
-        return -2; /* ENOENT */
-    if (parent->flags != VFS_TYPE_DIRECTORY)
-        return -20; /* ENOTDIR */
-
-    if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC) != 0) {
-        return -13; /* EACCES: Permission denied in parent directory */
-    }
-
+static int writable_parent(vfs_node_t *parent) {
+    if (!parent) return -16; /* root or mount point */
+    if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC)) return -13;
     if (vfs_readonly(parent)) return -30;
-    if (parent->ops && parent->ops->mkdir) {
-        int r = parent->ops->mkdir(parent, dir_name, mode);
-        if (r == 0) {
-            inotify_emit(parent, dir_name, IN_CREATE | IN_ISDIR);
-        }
-        return r;
-    }
+    return 0;
+}
 
-    return -1;
+int vfs_create_at(vfs_path_t *dest, mode_t mode, dev_t dev, bool directory) {
+    if (dest->node) return -17;
+    vfs_node_t *parent = dest->entry.parent;
+    const char *name = dest->entry.name;
+    int rc = writable_parent(parent);
+    if (rc) return rc;
+    vfs_ops_t *ops = parent->ops;
+    if (directory) {
+        if (!ops || !ops->mkdir) return -1;
+        rc = ops->mkdir(parent, name, mode);
+    } else if (ops && ops->mknod) {
+        rc = ops->mknod(parent, name, mode, dev);
+    } else if (ops && ops->create && (S_ISREG(mode) || !(mode & S_IFMT))) {
+        process_t *proc = sched_get_current_process();
+        rc = ops->create(parent, name, (mode ? mode : 0666) & (proc ? ~proc->umask : 0777));
+    } else return -38;
+    if (!rc) inotify_emit(parent, name, IN_CREATE | (directory ? IN_ISDIR : 0));
+    return rc;
+}
+
+int vfs_mkdir(const char *path, mode_t mode) {
+    vfs_path_t dest;
+    int rc = vfs_walk_at(NULL, path, VFS_CREATE | VFS_MKDIR, &dest);
+    return rc ? rc : vfs_create_at(&dest, mode, 0, true);
 }
 
 int vfs_mknod(const char *path, mode_t mode, dev_t dev) {
-    if (!path || !*path)
-        return -22;
+    vfs_path_t dest;
+    int rc = vfs_walk_at(NULL, path, VFS_CREATE, &dest);
+    return rc ? rc : vfs_create_at(&dest, mode, dev, false);
+}
 
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    if (vfs_lookup(full_path) != NULL)
-        return -17; /* EEXIST */
-
-    char parent_path[256];
-    char entry_name[128];
-    if (vfs_split_parent(full_path, parent_path, sizeof(parent_path), entry_name, sizeof(entry_name)) != 0)
-        return -2;
-
-    vfs_node_t *parent = vfs_lookup(parent_path);
-    if (!parent)
-        return -2; /* ENOENT */
-    if (parent->flags != VFS_TYPE_DIRECTORY)
-        return -20; /* ENOTDIR */
-
-    if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC) != 0)
-        return -13; /* EACCES */
-
-    if (vfs_readonly(parent)) return -30;
-    if (parent->ops && parent->ops->mknod) {
-        int r = parent->ops->mknod(parent, entry_name, mode, dev);
-        if (r == 0) {
-            inotify_emit(parent, entry_name, IN_CREATE);
-        }
-        return r;
-    }
-
-    if (S_ISREG(mode) || (mode & S_IFMT) == 0) {
-        if (parent->ops && parent->ops->create) {
-            process_t *proc = sched_get_current_process();
-            mode_t actual_mode = (mode ? mode : 0666) & (proc ? ~proc->umask : 0777);
-            int r = parent->ops->create(parent, entry_name, actual_mode);
-            if (r == 0) {
-                inotify_emit(parent, entry_name, IN_CREATE);
-            }
-            return r;
-        }
-    }
-
-    return -38; /* -ENOSYS */
+int vfs_remove_at(vfs_path_t *target, bool directory) {
+    vfs_node_t *parent = target->entry.parent;
+    const char *name = target->entry.name;
+    int rc = writable_parent(parent);
+    if (rc) return rc;
+    if (directory != (target->node->flags == VFS_TYPE_DIRECTORY)) return directory ? -20 : -21;
+    if (!parent->ops) return -1;
+    int (*remove)(vfs_node_t *, const char *) = directory && parent->ops->rmdir ?
+        parent->ops->rmdir : parent->ops->unlink;
+    if (!remove) return -1;
+    inotify_victim_t victim = inotify_snapshot(target->node);
+    rc = remove(parent, name);
+    if (!rc) inotify_remove(parent, name, victim, directory ? IN_ISDIR : 0);
+    return rc;
 }
 
 int vfs_unlink(const char *path) {
-    if (!path || !*path)
-        return -22;
-
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    char parent_path[256];
-    char entry_name[128];
-    if (vfs_split_parent(full_path, parent_path, sizeof(parent_path), entry_name, sizeof(entry_name)) != 0)
-        return -2;
-
-    vfs_node_t *parent = vfs_lookup(parent_path);
-    if (!parent)
-        return -2;
-    if (parent->flags != VFS_TYPE_DIRECTORY)
-        return -20;
-
-    if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC) != 0) {
-        return -13; /* EACCES: Permission denied */
-    }
-
-    if (vfs_readonly(parent)) return -30;
-    if (parent->ops && parent->ops->unlink) {
-        inotify_victim_t victim = inotify_snapshot(vfs_lookup_nofollow(full_path));
-        int r = parent->ops->unlink(parent, entry_name);
-        if (!r) inotify_remove(parent, entry_name, victim, 0);
-        return r;
-    }
-
-    return -1;
+    vfs_path_t target;
+    int rc = vfs_walk_at(NULL, path, VFS_REMOVE, &target);
+    return rc ? rc : vfs_remove_at(&target, false);
 }
 
 int vfs_rmdir(const char *path) {
-    if (!path || !*path)
-        return -22;
-
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    char parent_path[256];
-    char dir_name[128];
-    if (vfs_split_parent(full_path, parent_path, sizeof(parent_path), dir_name, sizeof(dir_name)) != 0)
-        return -2;
-
-    vfs_node_t *parent = vfs_lookup(parent_path);
-    if (!parent)
-        return -2;
-    if (parent->flags != VFS_TYPE_DIRECTORY)
-        return -20;
-
-    if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC) != 0) {
-        return -13; /* EACCES: Permission denied */
-    }
-
-    if (vfs_readonly(parent)) return -30;
-    if (parent->ops && (parent->ops->rmdir || parent->ops->unlink)) {
-        inotify_victim_t victim = inotify_snapshot(vfs_lookup_nofollow(full_path));
-        int r = parent->ops->rmdir ? parent->ops->rmdir(parent, dir_name) : parent->ops->unlink(parent, dir_name);
-        if (!r) inotify_remove(parent, dir_name, victim, IN_ISDIR);
-        return r;
-    }
-
-    return -1;
+    vfs_path_t target;
+    int rc = vfs_walk_at(NULL, path, VFS_REMOVE, &target);
+    return rc ? rc : vfs_remove_at(&target, true);
 }
 
 /* Optimistic fence for a multi-syscall tree validation pass. Writers bump
@@ -1256,62 +1306,34 @@ int vfs_symlink(const char *target, const char *linkpath) {
     return -1;
 }
 
-int vfs_link(const char *oldpath, const char *newpath) {
-    if (!oldpath || !newpath)
-        return -22; /* EINVAL */
-
-    char full_old[256];
-    if (vfs_resolve_path(oldpath, full_old, sizeof(full_old)) != 0)
-        return -2; /* ENOENT */
-
-    vfs_node_t *old_node = vfs_lookup(full_old);
-    if (!old_node)
-        return -2; /* ENOENT */
-
-    if (old_node->flags == VFS_TYPE_DIRECTORY)
-        return -1; /* EPERM */
-
-    char full_new[256];
-    if (vfs_resolve_path(newpath, full_new, sizeof(full_new)) != 0)
-        return -2; /* ENOENT */
-
-    char parent_path[256];
-    char link_name[128];
-    if (vfs_split_parent(full_new, parent_path, sizeof(parent_path), link_name, sizeof(link_name)) != 0)
-        return -2;
-
-    vfs_node_t *parent = vfs_lookup(parent_path);
-    if (!parent)
-        return -2;
-    if (parent->flags != VFS_TYPE_DIRECTORY)
-        return -20; /* ENOTDIR */
-
-    if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC) != 0)
-        return -13; /* EACCES */
-
-    if (old_node->mount != parent->mount) return -18;
-    if (vfs_readonly(parent)) return -30;
-    if (parent->ops && parent->ops->link) {
-        int rc = parent->ops->link(parent, old_node, link_name);
-        if (!rc) inotify_emit(parent, link_name, IN_CREATE);
-        return rc;
-    }
-
-    return -1;
+int vfs_link_at(vfs_node_t *source, vfs_path_t *dest) {
+    if (source->flags == VFS_TYPE_DIRECTORY) return -1;
+    if (dest->node) return -17;
+    vfs_node_t *parent = dest->entry.parent;
+    int rc = writable_parent(parent);
+    if (rc) return rc;
+    if (source->mount != parent->mount) return -18;
+    if (!parent->ops || !parent->ops->link) return -1;
+    rc = parent->ops->link(parent, source, dest->entry.name);
+    if (!rc) inotify_emit(parent, dest->entry.name, IN_CREATE);
+    return rc;
 }
 
+int vfs_link(const char *oldpath, const char *newpath) {
+    vfs_path_t source, dest;
+    int rc = vfs_walk_at(NULL, oldpath, VFS_FOLLOW, &source);
+    if (!rc) rc = vfs_walk_at(NULL, newpath, VFS_CREATE, &dest);
+    return rc ? rc : vfs_link_at(source.node, &dest);
+}
 
 ssize_t vfs_readlink(const char *path, char *buf, size_t bufsiz) {
-    if (!path || !buf || bufsiz == 0)
-        return -22;
+    vfs_path_t target;
+    int rc = vfs_walk_at(NULL, path, 0, &target);
+    return rc ? rc : vfs_readlink_node(target.node, buf, bufsiz);
+}
 
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    vfs_node_t *node = vfs_lookup_nofollow(full_path);
-    if (!node)
-        return -2;
+ssize_t vfs_readlink_node(vfs_node_t *node, char *buf, size_t bufsiz) {
+    if (!buf || !bufsiz) return -22;
     if (node->flags != VFS_TYPE_SYMLINK)
         return -22;
 
@@ -1329,34 +1351,16 @@ ssize_t vfs_readlink(const char *path, char *buf, size_t bufsiz) {
     return -1;
 }
 
+int vfs_access_node(vfs_node_t *node, int mode, bool real_ids) {
+    if (mode & ~7) return -22;
+    if ((mode & VFS_WRITE) && vfs_readonly(node)) return -30;
+    return check_permission(node, mode, real_ids) ? -13 : 0;
+}
+
 int vfs_access(const char *path, int mode) {
-    if (!path)
-        return -22;
-
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    vfs_node_t *node = vfs_lookup(full_path);
-    if (!node)
-        return -2;
-
-    if ((mode & 2) && vfs_readonly(node)) return -30;
-    if (mode == 0) /* F_OK */
-        return 0;
-
-    int mask = 0;
-    if (mode & 4) /* R_OK */
-        mask |= VFS_READ;
-    if (mode & 2) /* W_OK */
-        mask |= VFS_WRITE;
-    if (mode & 1) /* X_OK */
-        mask |= VFS_EXEC;
-
-    if (vfs_check_permission(node, mask) != 0)
-        return -13;
-
-    return 0;
+    vfs_path_t target;
+    int rc = vfs_walk_at(NULL, path, VFS_FOLLOW | VFS_REAL_IDS, &target);
+    return rc ? rc : vfs_access_node(target.node, mode, true);
 }
 
 /* Locks follow the open file description across dup/fork and are released
