@@ -32,6 +32,7 @@ struct NormalHints {
     SzpontUI::Size increment{1, 1};
     SzpontUI::Size aspect_base;
     SzpontUI::Size min_aspect, max_aspect;
+    int gravity{NorthWestGravity};
 
     bool fixed() const { return minimum == maximum; }
 };
@@ -96,7 +97,7 @@ private:
     void set_attention(ClientWindow &window, bool attention);
     bool send_delete(ClientWindow &window, Time timestamp = CurrentTime, bool *ping = nullptr);
     void watch_close(ClientWindow &window, bool sent, bool ping);
-    void cancel_blocked_closes();
+    void cancel_blocked_operations();
     ClientWindow *find(Window id) const;
     ClientWindow *manage(Window id);
     void remove(ClientWindow &window, bool destroyed);
@@ -122,6 +123,12 @@ private:
     void move(ClientWindow &window, SzpontUI::Point origin);
     void focus_previous();
     void start_drag(ClientWindow &window, const XButtonEvent &event, bool resize);
+    void begin_drag(ClientWindow &window, SzpontUI::Point start, SzpontUI::Point edges,
+                    unsigned button, bool keyboard);
+    void update_drag(SzpontUI::Point delta);
+    void drag_key(KeySym key, unsigned state);
+    void finish_drag(bool cancel);
+    void moveresize_window(ClientWindow &window, const long *data);
     int title_height(const ClientWindow &window) const;
     int border_thickness(const ClientWindow &window) const;
 
@@ -140,10 +147,14 @@ private:
     uint32_t last_action_{};
     uint32_t launch_time_{};
     std::string launch_id_, launch_class_;
-    ClientWindow *dragging_{nullptr};
-    SzpontUI::Point drag_start_;
-    SzpontUI::Rect drag_origin_;
-    SzpontUI::Point resize_edges_; // -1: left/top, +1: right/bottom, 0: stationary.
+    struct Drag {
+        ClientWindow *window{};
+        SzpontUI::Rect before, saved, origin;
+        Placement placement{};
+        SzpontUI::Point start, edges, key_delta;
+        unsigned button{};
+        bool keyboard{};
+    } drag_;
     bool negotiating_{false};
     uint64_t client_revision_{};
     uint64_t close_serial_{};

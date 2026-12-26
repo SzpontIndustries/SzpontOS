@@ -161,6 +161,7 @@ bool WindowManager::initialize() {
     std::vector<Atom> supported;
     for (const char *item : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
                              "_NET_CLIENT_LIST_STACKING", "_NET_RESTACK_WINDOW",
+                             "_NET_WM_MOVERESIZE", "_NET_MOVERESIZE_WINDOW",
                              "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
                              "_NET_WM_USER_TIME", "_NET_WM_USER_TIME_WINDOW", "_NET_WM_STATE_DEMANDS_ATTENTION",
                               "_NET_CURRENT_DESKTOP", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
@@ -178,7 +179,7 @@ bool WindowManager::initialize() {
     XChangeProperty(display_, root_, atom("_NET_CURRENT_DESKTOP"), XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(&zero), 1);
 
-    for (auto key : {XK_1, XK_2, XK_3, XK_4, XK_q, XK_w, XK_F4, XK_Tab, XK_F1, XK_space, XK_m}) {
+    for (auto key : {XK_1, XK_2, XK_3, XK_4, XK_q, XK_w, XK_F4, XK_F7, XK_F8, XK_Tab, XK_F1, XK_space, XK_m}) {
         auto code = XKeysymToKeycode(display_, key);
         if (!code) continue;
         for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask}) {
@@ -221,6 +222,7 @@ bool WindowManager::initialize() {
 }
 
 void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig &config) {
+    finish_drag(true);
     size_ = size;
     workarea_ = workarea;
     config_ = config;
@@ -247,6 +249,8 @@ void WindowManager::read_normal_hints(ClientWindow &window) {
     long supplied = 0;
     if (!XGetWMNormalHints(display_, window.client, &raw, &supplied)) return;
     const long flags = raw.flags & supplied;
+    if ((flags & PWinGravity) && raw.win_gravity >= NorthWestGravity && raw.win_gravity <= StaticGravity)
+        h.gravity = raw.win_gravity;
     if (flags & PMinSize) h.minimum = {std::max(1, raw.min_width), std::max(1, raw.min_height)};
     if ((flags & PBaseSize) && raw.base_width >= 0 && raw.base_height >= 0) {
         h.base = h.aspect_base = {raw.base_width, raw.base_height};
@@ -338,10 +342,11 @@ void WindowManager::refresh_relationships() {
         if (owner && owner->client == entry->transient_for_id && family_root(owner) != entry.get())
             entry->owner = owner;
     }
-    cancel_blocked_closes();
+    cancel_blocked_operations();
 }
 
-void WindowManager::cancel_blocked_closes() {
+void WindowManager::cancel_blocked_operations() {
+    if (drag_.window && active_target(drag_.window) != drag_.window) finish_drag(true);
     // A newly opened modal owns the decision, even if it closes before the timeout.
     for (auto &entry : clients_)
         if (entry->close_watch.serial && active_target(entry.get()) != entry.get())
@@ -643,10 +648,7 @@ void WindowManager::refresh_properties() {
 }
 
 void WindowManager::place(ClientWindow &window, Placement placement) {
-    if (dragging_ == &window) {
-        XUngrabPointer(display_, CurrentTime);
-        dragging_ = nullptr;
-    }
+    if (drag_.window == &window) finish_drag(true);
     if (window.hints.fixed() && placement != Placement::Fullscreen) placement = Placement::Floating;
     if (window.placement == Placement::Floating && placement != Placement::Floating)
         window.saved = window.geometry;
@@ -877,10 +879,7 @@ bool WindowManager::focus_client(ClientWindow *window, uint32_t time) {
     if (list) XFree(list);
     if (!direct && !protocol) return false;
     last_action_ = time;
-    if (dragging_ && dragging_ != window) {
-        XUngrabPointer(display_, CurrentTime);
-        dragging_ = nullptr;
-    }
+    if (drag_.window && drag_.window != window) finish_drag(true);
     set_minimized(family_root(window), false);
     auto *previous = focused_;
     if (previous && previous != window) {
@@ -935,10 +934,7 @@ void WindowManager::set_minimized(ClientWindow *root, bool minimized) {
         if (minimized) XUnmapWindow(display_, entry->frame);
         else XMapWindow(display_, entry->frame);
     }
-    if (dragging_ && dragging_->minimized) {
-        XUngrabPointer(display_, CurrentTime);
-        dragging_ = nullptr;
-    }
+    if (drag_.window && drag_.window->minimized) finish_drag(true);
 }
 
 void WindowManager::minimize_window(ClientWindow *window) {
@@ -1008,6 +1004,7 @@ void WindowManager::resolve_close(uint64_t serial, RecoveryAction action) {
 }
 
 void WindowManager::request_logout() {
+    finish_drag(true);
     negotiating_ = true;
     for (auto &entry : clients_) {
         if (entry->close_watch.serial && !entry->owner && !entry->modal)
@@ -1092,10 +1089,7 @@ bool WindowManager::send_delete(ClientWindow &window, Time timestamp, bool *ping
 }
 
 void WindowManager::remove(ClientWindow &window, bool destroyed) {
-    if (dragging_ == &window) {
-        XUngrabPointer(display_, CurrentTime);
-        dragging_ = nullptr;
-    }
+    if (drag_.window == &window) finish_drag(false);
     auto *owner = window.owner;
     for (auto &entry : clients_)
         if (entry->transient_for_id == window.client) entry->transient_for_id = None;
@@ -1125,7 +1119,6 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
 }
 
 void WindowManager::start_drag(ClientWindow &window, const XButtonEvent &event, bool resize) {
-    if (window.placement == Placement::Fullscreen || (resize && window.hints.fixed())) return;
     Point edges;
     if (resize) {
         if (event.window == root_) edges = {1, 1}; // Alt + right button
@@ -1137,20 +1130,142 @@ void WindowManager::start_drag(ClientWindow &window, const XButtonEvent &event, 
             if (edges == Point{}) return;
         }
     }
-    int delta = event.x_root - window.geometry.x;
-    if (window.placement != Placement::Floating) {
-        place(window, Placement::Floating);
-        if (!resize) {
-            move(window, {event.x_root - std::clamp(delta, 8, std::max(8, window.geometry.width - 30)),
-                          event.y_root - ui_px(15)});
+    begin_drag(window, {event.x_root, event.y_root}, edges, event.button, false);
+}
+
+void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, unsigned button, bool keyboard) {
+    if (drag_.window || negotiating_ || window.minimized || active_target(&window) != &window ||
+        window.placement == Placement::Fullscreen || (edges != Point{} && window.hints.fixed())) return;
+
+    if (XGrabPointer(display_, root_, False, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                     GrabModeAsync, GrabModeAsync, None, None, CurrentTime) != GrabSuccess) return;
+    if (XGrabKeyboard(display_, root_, False, GrabModeAsync, GrabModeAsync, CurrentTime) != GrabSuccess) {
+        XUngrabPointer(display_, CurrentTime);
+        return;
+    }
+    drag_ = {&window, window.geometry, window.saved, window.geometry, window.placement,
+             start, edges, {}, button, keyboard};
+    super_pressed_ = super_alone_ = false;
+    // The initiating release may have gone to the client before our grab.
+    if (!keyboard && button >= Button1 && button <= Button5) {
+        Window root, child;
+        int rx, ry, x, y;
+        unsigned mask;
+        if (!XQueryPointer(display_, root_, &root, &child, &rx, &ry, &x, &y, &mask) ||
+            !(mask & (Button1Mask << (button - Button1)))) {
+            finish_drag(false);
+            return;
         }
     }
-    if (XGrabPointer(display_, root_, False, ButtonReleaseMask | PointerMotionMask, GrabModeAsync,
-                     GrabModeAsync, None, None, CurrentTime) != GrabSuccess) return;
-    dragging_ = &window;
-    resize_edges_ = edges;
-    drag_start_ = {event.x_root, event.y_root};
-    drag_origin_ = window.geometry;
+    if (window.placement != Placement::Floating) {
+        window.placement = Placement::Floating;
+        auto bounds = constrain(window, window.saved);
+        if (!keyboard && edges == Point{}) {
+            int offset = std::clamp(start.x - window.geometry.x, 8, std::max(8, bounds.width - 30));
+            bounds.x = start.x - offset;
+            bounds.y = start.y - ui_px(15);
+        }
+        drag_.origin = constrain(window, bounds);
+        configure(window, drag_.origin);
+        publish_state(window);
+    }
+}
+
+void WindowManager::finish_drag(bool cancel) {
+    if (!drag_.window) return;
+    auto &window = *drag_.window;
+    XUngrabPointer(display_, CurrentTime);
+    XUngrabKeyboard(display_, CurrentTime);
+    if (cancel) {
+        const bool changed = window.placement != drag_.placement;
+        window.placement = drag_.placement;
+        window.saved = drag_.saved;
+        configure(window, drag_.before);
+        if (changed) publish_state(window);
+    }
+    drag_ = {};
+}
+
+void WindowManager::update_drag(Point delta) {
+    auto &window = *drag_.window;
+    auto bounds = drag_.origin;
+    const Point edges = drag_.edges;
+    if (edges == Point{}) {
+        move(window, bounds.pos() + delta);
+        return;
+    }
+    bounds.width += edges.x * delta.x;
+    bounds.height += edges.y * delta.y;
+    if (edges.x < 0) bounds.x += delta.x;
+    if (edges.y < 0) bounds.y += delta.y;
+    configure(window, constrain(window, bounds, edges));
+}
+
+void WindowManager::drag_key(KeySym key, unsigned state) {
+    if (key == XK_Escape || key == XK_Return || key == XK_KP_Enter) {
+        finish_drag(key == XK_Escape);
+        return;
+    }
+    Point direction;
+    if (key == XK_Left) direction.x = -1;
+    else if (key == XK_Right) direction.x = 1;
+    else if (key == XK_Up) direction.y = -1;
+    else if (key == XK_Down) direction.y = 1;
+    else return;
+
+    if (!drag_.keyboard) {
+        drag_.keyboard = true;
+        drag_.origin = drag_.window->geometry;
+    }
+    const int step = state & ControlMask ? 1 : ui_px(state & ShiftMask ? 32 : 8);
+    const Size inc = drag_.edges == Point{} ? Size{1, 1} : drag_.window->hints.increment;
+    // Accumulate unsnapped motion so sparse aspect/increment grids remain reachable.
+    auto advance = [step](int value, int sign, int grid, int limit) {
+        if (value * sign < 0) value = 0;
+        int stride = std::max(1, step / grid) * grid;
+        return std::clamp(value + sign * stride, -limit, limit);
+    };
+    auto &delta = drag_.key_delta;
+    delta.x = advance(delta.x, direction.x, inc.width, workarea_.width);
+    delta.y = advance(delta.y, direction.y, inc.height, workarea_.height);
+    update_drag(delta);
+    // Rebase on the accepted result. Reversing at a workarea or hint limit
+    // must not require undoing a long sequence of clamped key repeats.
+    const auto &actual = drag_.window->geometry;
+    if (actual.pos() != drag_.origin.pos() || actual.size() != drag_.origin.size()) {
+        drag_.origin = actual;
+        delta = {};
+    }
+}
+
+void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
+    const uint32_t flags = data[0];
+    const unsigned mask = (flags >> 8) & (CWX | CWY | CWWidth | CWHeight);
+    int gravity = flags & 0xff;
+    if (!gravity) gravity = window.hints.gravity;
+    if (!mask || gravity > StaticGravity || window.placement != Placement::Floating ||
+        window.minimized || drag_.window == &window || active_target(&window) != &window ||
+        ((mask & CWWidth) && (data[3] <= 0 || data[3] > 65535)) ||
+        ((mask & CWHeight) && (data[4] <= 0 || data[4] > 65535))) {
+        notify_geometry(window);
+        return;
+    }
+    const auto old = window.geometry;
+    auto bounds = old;
+    if (mask & CWWidth) bounds.width = data[3];
+    if (mask & CWHeight) bounds.height = data[4];
+    bounds = constrain(window, bounds);
+    // StaticGravity names the client origin. Other gravities align the
+    // corresponding reference points of the undecorated and framed window.
+    const int border = border_thickness(window), bar = title_height(window);
+    auto axis = [&](unsigned bit, long coordinate, int pos, int change, int leading, int extra, int factor) {
+        if (!(mask & bit)) return gravity == StaticGravity ? pos : pos + change * factor / 2;
+        int requested = std::clamp<int32_t>(static_cast<int32_t>(coordinate), -65535, 65535);
+        return requested - (gravity == StaticGravity ? leading : extra * factor / 2);
+    };
+    bounds.x = axis(CWX, data[1], old.x, old.width - bounds.width, border, 2 * border, (gravity - 1) % 3);
+    bounds.y = axis(CWY, data[2], old.y, old.height - bounds.height, border + bar, 2 * border + bar, (gravity - 1) / 3);
+    configure(window, constrain(window, bounds));
 }
 
 bool WindowManager::handle_event(const XEvent &event) {
@@ -1174,7 +1289,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 XConfigureWindow(display_, request.window, request.value_mask, &changes);
                 return true;
             }
-            if (window->placement == Placement::Floating &&
+            if (drag_.window != window && window->placement == Placement::Floating &&
                 (request.value_mask & (CWX | CWY | CWWidth | CWHeight))) {
                 auto bounds = window->geometry;
                 if (request.value_mask & CWWidth) bounds.width = request.width;
@@ -1310,6 +1425,30 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             auto *window = find(message.window);
             if (!window || message.format != 32) break;
+            if (message.message_type == atom("_NET_MOVERESIZE_WINDOW")) {
+                if (message.window == window->client) moveresize_window(*window, message.data.l);
+                return true;
+            }
+            if (message.message_type == atom("_NET_WM_MOVERESIZE")) {
+                if (message.window != window->client) return true;
+                const auto *data = message.data.l;
+                const long direction = data[2];
+                if (direction == 11) {
+                    if (drag_.window == window) finish_drag(true);
+                    return true;
+                }
+                if (window != focused_ || direction < 0 || direction > 10) return true;
+                // EWMH: clockwise from top left, move, keyboard size, keyboard move.
+                static constexpr Point edges[] = {{-1,-1}, {0,-1}, {1,-1}, {1,0}, {1,1}, {0,1},
+                                                  {-1,1}, {-1,0}, {}, {1,1}, {}};
+                if (direction >= 9) begin_drag(*window, {}, edges[direction], 0, true);
+                else if (data[3] >= 0 && data[3] <= 255 && data[0] >= -32768 && data[0] <= 32767 &&
+                         data[1] >= -32768 && data[1] <= 32767) {
+                    Point start{static_cast<int>(data[0]), static_cast<int>(data[1])};
+                    begin_drag(*window, start, edges[direction], data[3], false);
+                }
+                return true;
+            }
             if (message.message_type == atom("_NET_ACTIVE_WINDOW")) {
                 if (message.window != window->client) return true;
                 if (!request_activation(*window, message.data.l[0], static_cast<uint32_t>(message.data.l[1]),
@@ -1330,7 +1469,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                     set_attention(*window, message.data.l[0] == 1 || (message.data.l[0] == 2 && !window->attention));
                 if (state("_NET_WM_STATE_MODAL")) {
                     window->modal = message.data.l[0] == 1 || (message.data.l[0] == 2 && !window->modal);
-                    cancel_blocked_closes();
+                    cancel_blocked_operations();
                     publish_state(*window);
                     if (active_target(focused_) != focused_)
                         request_activation(*active_target(focused_), 1, 0, None);
@@ -1356,6 +1495,10 @@ bool WindowManager::handle_event(const XEvent &event) {
             break;
         }
         case ButtonPress: {
+            if (drag_.window) {
+                if (drag_.keyboard) finish_drag(event.xbutton.button == Button3);
+                return true;
+            }
             auto *window = find(event.xbutton.window);
             if (!window && event.xbutton.window == root_) window = find(event.xbutton.subwindow);
             if (!window) break;
@@ -1367,7 +1510,6 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             activate_window(window, event.xbutton.time);
             if (event.xbutton.window == root_ && (event.xbutton.state & Mod1Mask)) {
-                XUngrabPointer(display_, CurrentTime);
                 start_drag(*window, event.xbutton, event.xbutton.button == Button3);
                 return true;
             }
@@ -1397,26 +1539,18 @@ bool WindowManager::handle_event(const XEvent &event) {
             return true;
         }
         case MotionNotify: {
-            if (!dragging_) break;
-            Point delta{event.xmotion.x_root - drag_start_.x, event.xmotion.y_root - drag_start_.y};
-            if (resize_edges_ != Point{}) {
-                auto bounds = drag_origin_;
-                bounds.width += resize_edges_.x * delta.x;
-                bounds.height += resize_edges_.y * delta.y;
-                if (resize_edges_.x < 0) bounds.x += delta.x;
-                if (resize_edges_.y < 0) bounds.y += delta.y;
-                configure(*dragging_, constrain(*dragging_, bounds, resize_edges_));
-            } else {
-                move(*dragging_, drag_origin_.pos() + delta);
-            }
+            if (!drag_.window) break;
+            if (!drag_.keyboard) update_drag(Point{event.xmotion.x_root, event.xmotion.y_root} - drag_.start);
             return true;
         }
         case ButtonRelease: {
-            if (!dragging_) break;
-            XUngrabPointer(display_, CurrentTime);
-            auto &window = *dragging_;
-            dragging_ = nullptr;
-            if (resize_edges_ == Point{}) {
+            if (!drag_.window) break;
+            if (drag_.button && event.xbutton.button != drag_.button) return true;
+            auto &window = *drag_.window;
+            const bool snap = !drag_.keyboard && drag_.edges == Point{};
+            if (!drag_.keyboard) update_drag(Point{event.xbutton.x_root, event.xbutton.y_root} - drag_.start);
+            finish_drag(false);
+            if (snap) {
                 if (event.xbutton.y_root <= workarea_.top() + ui_px(5)) place(window, Placement::Maximized);
                 else if (event.xbutton.x_root <= workarea_.left() + ui_px(8)) place(window, Placement::Left);
                 else if (event.xbutton.x_root >= workarea_.right() - ui_px(9)) place(window, Placement::Right);
@@ -1426,6 +1560,10 @@ bool WindowManager::handle_event(const XEvent &event) {
         case KeyPress:
         case KeyRelease: {
             auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
+            if (drag_.window) {
+                if (event.type == KeyPress) drag_key(key, event.xkey.state);
+                return true;
+            }
             if (key == XK_Super_L || key == XK_Super_R) {
                 if (event.type == KeyPress && !super_pressed_) {
                     super_pressed_ = true;
@@ -1451,6 +1589,9 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (key >= XK_1 && key <= XK_4 && on_quick_launch) on_quick_launch(key - XK_1);
             else if (key == XK_F1 || key == XK_space) { if (on_toggle_app_menu) on_toggle_app_menu(); }
             else if (key == XK_F4 || key == XK_w) close_window(focused_, event.xkey.time);
+            else if (key == XK_F7 || key == XK_F8) {
+                if (focused_) begin_drag(*focused_, {}, key == XK_F8 ? Point{1, 1} : Point{}, 0, true);
+            }
             else if (key == XK_m) minimize_window(focused_);
             else if (key == XK_q) { if (on_session_exit_requested) on_session_exit_requested(); }
             else if (key == XK_Tab) {
