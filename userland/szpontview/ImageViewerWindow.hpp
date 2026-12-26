@@ -2,6 +2,7 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include <string>
+#include <set>
 #include <vector>
 #include <memory>
 #include <cstdio>
@@ -34,7 +35,7 @@ protected:
 
 private:
     std::string current_file_;
-    std::vector<std::string> folder_images_;
+    std::set<std::string> folder_images_;
     std::string directory_, navigation_cursor_;
     struct Snapshot {
         struct stat info{};
@@ -62,6 +63,9 @@ private:
     std::unique_ptr<Worker> worker_;
     std::shared_ptr<Document> current_, loading_;
     bool deferred_sync_{false};
+    bool index_pending_{false};
+    bool navigation_pending_{false};
+    bool navigation_forward_{true};
 
     // Drag state
     bool is_dragging_{false};
@@ -82,7 +86,7 @@ private:
     std::string status_;
     void choose_file();
     void navigate(bool forward);
-    bool scan_directory(const std::string &directory, std::vector<std::string> &entries);
+    void request_index();
     void stop_monitor();
     void drop_watch();
     void drain_events();

@@ -99,10 +99,19 @@ bool ImageViewerWindow::Snapshot::matches(const Snapshot &other) const {
            info.st_ctime == other.info.st_ctime && info.st_ctim.tv_nsec == other.info.st_ctim.tv_nsec;
 }
 
-// One running job, one replaceable request and one completion. The worker
+// Independent, replaceable render and directory requests. The worker
 // owns no Window references. Only it populates a new document's original;
 // after the first handoff that surface is immutable.
 struct ImageViewerWindow::Worker {
+    struct Index {
+        std::string directory;
+        uint64_t generation{};
+        std::unique_ptr<DIR, decltype(&closedir)> dir{nullptr, closedir};
+        std::set<std::string> entries;
+        Snapshot target;
+        std::string renamed;
+        bool failed{};
+    };
     struct Job {
         std::shared_ptr<Document> document;
         uint64_t generation{}, revision{};
@@ -118,6 +127,9 @@ struct ImageViewerWindow::Worker {
     pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
     std::atomic<uint64_t> generation{0}, revision{0};
     std::unique_ptr<Job> pending, ready;
+    std::unique_ptr<Index> pending_index, ready_index;
+    std::set<std::string> retired;
+    std::atomic<uint64_t> index_generation{0};
     bool stopping{}, started{};
     int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
@@ -125,14 +137,48 @@ struct ImageViewerWindow::Worker {
     bool stale(const Job &job) const { return obsolete(job) || revision.load() != job.revision; }
     bool decode(Job &job);
     void render(Job &job);
+    bool read_batch(Index &index);
+
+    void retire(std::set<std::string> &entries) {
+        if (entries.empty()) return;
+        std::set<std::string> previous;
+        pthread_mutex_lock(&mutex);
+        previous.swap(retired);
+        retired.swap(entries);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
 
     void run() {
+        std::unique_ptr<Index> index;
         for (;;) {
+            std::set<std::string> discarded;
             pthread_mutex_lock(&mutex);
-            while (!pending && !stopping) pthread_cond_wait(&wake, &mutex);
+            while (!pending && !pending_index && !index && retired.empty() && !stopping)
+                pthread_cond_wait(&wake, &mutex);
+            if (stopping) {
+                pthread_mutex_unlock(&mutex);
+                return;
+            }
             auto job = std::move(pending);
+            auto replacement = std::move(pending_index);
+            discarded.swap(retired);
             pthread_mutex_unlock(&mutex);
-            if (!job) return;
+            if (replacement) index.swap(replacement);
+            if (!job) {
+                if (!index) continue;
+                try {
+                    if (!read_batch(*index)) continue;
+                } catch (const std::bad_alloc &) { index->failed = true; }
+                index->dir.reset();
+                pthread_mutex_lock(&mutex);
+                bool publish = index_generation.load() == index->generation;
+                if (publish) ready_index.swap(index);
+                pthread_mutex_unlock(&mutex);
+                if (publish) while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+                index.reset();
+                continue;
+            }
             if (stale(*job)) continue;
             decoder_generation = &generation;
             decoder_ticket = job->generation;
@@ -164,7 +210,9 @@ struct ImageViewerWindow::Worker {
         pthread_mutex_lock(&mutex);
         stopping = true;
         ++generation;
+        ++index_generation;
         pending.reset();
+        pending_index.reset();
         pthread_cond_signal(&wake);
         pthread_mutex_unlock(&mutex);
     }
@@ -232,17 +280,22 @@ std::string ImageViewerWindow::filename_only(const std::string &path) const {
     return (slash != std::string::npos) ? path.substr(slash + 1) : path;
 }
 
-bool ImageViewerWindow::scan_directory(const std::string &directory, std::vector<std::string> &entries) {
-    std::unique_ptr<DIR, decltype(&closedir)> dir(opendir(directory.c_str()), closedir);
-    if (!dir) return false;
-    std::vector<std::string> images;
-    for (;;) {
+// Keep the stream and ordered index between slices. There is no final
+// uninterruptible sort, and renders take priority at every batch boundary.
+bool ImageViewerWindow::Worker::read_batch(Index &index) {
+    if (index_generation.load() != index.generation) return true;
+    if (!index.dir) {
+        index.dir.reset(opendir(index.directory.c_str()));
+        if (!index.dir) { index.failed = true; return true; }
+    }
+    for (int count = 0; count < 64; ++count) {
+        if (index_generation.load() != index.generation) return true;
         errno = 0;
-        auto *ent = readdir(dir.get());
+        auto *ent = readdir(index.dir.get());
         if (!ent) {
             if (errno == EINTR) continue;
-            if (errno) return false;
-            break;
+            index.failed = errno != 0;
+            return true;
         }
         std::string name = ent->d_name;
         size_t dot = name.find_last_of('.');
@@ -251,16 +304,38 @@ bool ImageViewerWindow::scan_directory(const std::string &directory, std::vector
         std::string ext = name.substr(dot);
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
         if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp") {
-            std::string full = directory;
+            std::string full = index.directory;
             if (full.back() != '/') full += '/';
             full += name;
             struct stat st{};
-            if (!stat(full.c_str(), &st) && S_ISREG(st.st_mode)) images.push_back(std::move(full));
+            if (stat(full.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
+            if (index.target.version.filesystem && st.st_dev == index.target.info.st_dev &&
+                st.st_ino == index.target.info.st_ino && (index.renamed.empty() || full < index.renamed)) {
+                Snapshot candidate;
+                if (candidate.lookup(full) && candidate.same_object(index.target)) index.renamed = full;
+            }
+            index.entries.insert(std::move(full));
         }
     }
-    std::sort(images.begin(), images.end());
-    entries.swap(images);
-    return true;
+    return false;
+}
+
+void ImageViewerWindow::request_index() {
+    if (!worker_ || worker_->stopping || directory_.empty()) return;
+    try {
+        auto index = std::make_unique<Worker::Index>();
+        index->directory = directory_;
+        index->target = displayed_;
+        pthread_mutex_lock(&worker_->mutex);
+        index->generation = ++worker_->index_generation;
+        worker_->pending_index.swap(index);
+        index_pending_ = true;
+        pthread_cond_signal(&worker_->wake);
+        pthread_mutex_unlock(&worker_->mutex);
+    } catch (const std::bad_alloc &) {
+        drop_watch();
+        fail(directory_, "Not enough memory to index folder");
+    }
 }
 
 bool ImageViewerWindow::fail(const std::string &path, const std::string &reason) {
@@ -437,6 +512,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
 bool ImageViewerWindow::open_image(const std::string &input) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     ++worker_->generation;
+    navigation_pending_ = false;
     loading_.reset();
     view_ = painted_;
     is_dragging_ = false;
@@ -487,8 +563,41 @@ void ImageViewerWindow::receive_render() try {
     while (eventfd_read(worker.fd, &count) < 0 && errno == EINTR) {}
     pthread_mutex_lock(&worker.mutex);
     auto job = std::move(worker.ready);
+    auto index = std::move(worker.ready_index);
     pthread_mutex_unlock(&worker.mutex);
-    if (!job || worker.stale(*job) || job->document != (loading_ ? loading_ : current_)) return;
+    if (index && index->generation == worker.index_generation.load() && index->directory == directory_) {
+        index_pending_ = false;
+        if (index->failed) {
+            drop_watch();
+            if (!loading_) navigation_pending_ = false;
+            fail(directory_, "Cannot read image folder");
+        } else {
+            folder_images_.swap(index->entries);
+            // A replacement at the old path wins over a possible rename.
+            if (!index->renamed.empty() && index->renamed != current_file_ &&
+                displayed_.same_object(index->target)) {
+                Snapshot named;
+                if (loading_) deferred_sync_ = true;
+                else if (!named.lookup(current_file_) && errno == ENOENT &&
+                    named.lookup(index->renamed) && named.same_object(displayed_)) {
+                    current_file_ = index->renamed;
+                    navigation_cursor_.clear();
+                    set_title("SzpontView - " + filename_only(current_file_));
+                    if (!navigation_pending_) open_image(current_file_);
+                }
+            }
+        }
+    }
+    if (index) worker.retire(index->entries);
+    auto resume_navigation = [this] {
+        if (!navigation_pending_ || loading_ || index_pending_) return;
+        navigation_pending_ = false;
+        navigate(navigation_forward_);
+    };
+    if (!job || worker.stale(*job) || job->document != (loading_ ? loading_ : current_)) {
+        resume_navigation();
+        return;
+    }
 
     const auto &doc = *job->document;
     // A queued result may have outlived a rename or an atomic replacement.
@@ -497,6 +606,7 @@ void ImageViewerWindow::receive_render() try {
     if (loading_ && !job->error && (!named.lookup(doc.path) || !doc.expected.matches(named)))
         job->error = "File changed before display";
     if (job->error) {
+        if (loading_) navigation_pending_ = false;
         loading_.reset();
         view_ = painted_;
         is_dragging_ = false;
@@ -512,7 +622,7 @@ void ImageViewerWindow::receive_render() try {
             if (changed_dir) {
                 stop_monitor();
                 directory_ = std::move(directory);
-                folder_images_.clear();
+                worker.retire(folder_images_);
             }
             current_ = std::move(loading_);
             displayed_ = observed_ = doc.expected;
@@ -535,6 +645,7 @@ void ImageViewerWindow::receive_render() try {
         deferred_sync_ = false;
         synchronize(true);
     }
+    resume_navigation();
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
@@ -544,19 +655,19 @@ void ImageViewerWindow::receive_render() try {
 void ImageViewerWindow::navigate(bool forward) try {
     // Navigation can precede the very first frame. Do not replace the live
     // directory watch until a document in the new folder actually succeeds.
-    std::vector<std::string> temporary;
-    auto *images = &folder_images_;
     const auto &cursor = loading_ ? loading_->path :
                          navigation_cursor_.empty() ? current_file_ : navigation_cursor_;
+    if (cursor.empty()) return;
     auto slash = cursor.rfind('/');
     std::string directory = slash ? cursor.substr(0, slash) : "/";
-    if (directory != directory_) {
-        scan_directory(directory, temporary);
-        images = &temporary;
+    if (directory != directory_ || index_pending_) {
+        navigation_pending_ = true;
+        navigation_forward_ = forward;
+        return;
     }
-    if (images->empty()) { fail(directory, "No images in folder"); return; }
-    auto begin = images->begin(), end = images->end();
-    auto it = forward ? std::upper_bound(begin, end, cursor) : std::lower_bound(begin, end, cursor);
+    if (folder_images_.empty()) { fail(directory, "No images in folder"); return; }
+    auto begin = folder_images_.begin(), end = folder_images_.end();
+    auto it = forward ? folder_images_.upper_bound(cursor) : folder_images_.lower_bound(cursor);
     if (forward && it == end) it = begin;
     if (!forward) it = std::prev(it == begin ? end : it);
     // Advance past a broken entry on the next click without changing the displayed image.
@@ -577,6 +688,8 @@ void ImageViewerWindow::drop_watch() {
 }
 
 void ImageViewerWindow::stop_monitor() {
+    ++worker_->index_generation;
+    index_pending_ = false;
     drop_watch();
     auto *app = Application::instance();
     if (poll_timer_) app->cancel_timer(poll_timer_);
@@ -618,18 +731,23 @@ void ImageViewerWindow::drain_events() {
 }
 
 void ImageViewerWindow::synchronize(bool notified) try {
-    bool rescan = notified;
+    // The live watch still belongs to the last successfully displayed file.
+    // Resolve its events after the pending open commits or fails.
+    if (loading_) { deferred_sync_ |= notified; return; }
     Snapshot folder;
     if (!folder.lookup(directory_, true)) {
+        ++worker_->index_generation;
+        index_pending_ = false;
+        navigation_pending_ = false;
         drop_watch();
-        folder_images_.clear();
+        worker_->retire(folder_images_);
         if (!missing_) fail(current_file_, "Folder unavailable; showing last image");
         missing_ = true;
         return;
     }
     if (!folder.same_object(folder_)) drop_watch();
-    if (watch_fd_ < 0) {
-        rescan = true;
+    const bool needs_watch = watch_fd_ < 0;
+    if (needs_watch) {
         int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (fd >= 0) {
             constexpr uint32_t mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB |
@@ -642,25 +760,15 @@ void ImageViewerWindow::synchronize(bool notified) try {
         }
     }
     // Arm before enumerating. A change during the scan queues another pass.
-    rescan = rescan || !folder.version.filesystem || !folder.matches(folder_);
+    // A fallback tick must not repeatedly cancel a slow but valid scan.
+    bool rescan = notified || !folder.matches(folder_) ||
+                  (!index_pending_ && (needs_watch || !folder.version.filesystem));
     folder_ = folder;
-    if (rescan && !scan_directory(directory_, folder_images_)) drop_watch();
+    if (rescan) request_index();
 
-    if (loading_) { deferred_sync_ |= notified; return; }
     Snapshot now;
     if (!now.lookup(current_file_)) {
-        // Prefer a replacement at the same path. Only follow a rename when
-        // the old name disappeared and the VFS generation still matches.
-        if (errno == ENOENT && rescan && displayed_.version.filesystem) {
-            for (const auto &candidate : folder_images_) {
-                Snapshot moved;
-                if (moved.lookup(candidate) && moved.same_object(displayed_)) {
-                    if (open_image(candidate)) return;
-                    missing_ = true;
-                    return;
-                }
-            }
-        }
+        if (!missing_ && !index_pending_ && errno == ENOENT) request_index();
         if (!missing_) fail(current_file_, "File removed or unavailable; showing last image");
         missing_ = true;
         return;
