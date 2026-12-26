@@ -1,5 +1,7 @@
 #pragma once
 
+#include "FileOperations.hpp"
+#include <functional>
 #include <SzpontUI/SzpontUI.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <stdio.h>
@@ -50,6 +52,7 @@ private:
     void update_filter(const std::string &select_name = {}, bool preserve_view = false);
     struct Scan;
     std::unique_ptr<Scan> scan_;
+    std::string pending_select_;
     void apply_scan(Scan &scan, bool preserve_view);
     void stop_monitor();
     void start_monitor(int fd);
@@ -136,6 +139,18 @@ private:
     } conflict_;
     void receive_paste(Paste request, const std::string &name, const SzpontUI::X11Backend::SelectionData &data);
     void paste_status(const std::string &message);
+    using Completion = std::function<void(FileOperations::Result, FileOperations::RemovePlan, bool)>;
+    void start_operation(FileOperations::Request request, Completion completion);
+    void poll_operation();
+    void release_cut(bool published);
+    void show_conflict(const Paste &offer, const std::string &name);
+    FileOperations::Executor executor_;
+    Completion completion_;
+    SzpontUI::TimerId operation_timer_{};
+    unsigned long operation_navigation_{}, cut_owner_{};
+    std::string operation_label_, progress_text_;
+    bool closing_{};
+    std::shared_ptr<SzpontUI::Button> cancel_operation_{std::make_shared<SzpontUI::Button>("Cancel")};
     unsigned long navigation_{};
     bool waiting_{};
 };

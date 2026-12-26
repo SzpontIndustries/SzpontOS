@@ -3,6 +3,8 @@
 #include <string>
 #include <stdio.h>
 #include <memory>
+#include <atomic>
+#include <pthread.h>
 
 namespace Szponter::FileOperations {
 
@@ -13,18 +15,61 @@ struct Result {
     bool conflict{false};
     bool published{false};
     bool partial{false};
+    bool source_retained{false};
+    bool cleanup_failed{false};
 };
 
 struct Transfer {
     file_version_t source, directory;
     bool moving;
 };
-Result transfer(const std::string &source, const std::string &destination, const Transfer &expected);
-
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
-Result prepare_remove(const std::string &path, const file_version_t &source,
-                      const file_version_t &directory, RemovePlan &plan);
-Result commit_remove(RemovePlan plan);
+
+enum class Operation { Copy, Move, Rename, PrepareDelete, Delete };
+enum class Phase { Scanning, Copying, Verifying, Publishing, Removing, Cleanup, Finished };
+enum class Gate { Open, Cancelled, Committed };
+
+struct Progress {
+    std::atomic<Phase> phase{Phase::Scanning};
+    std::atomic<Gate> gate{Gate::Open};
+    std::atomic<size_t> entries{}, bytes{}, total_entries{}, total_bytes{};
+
+    bool cancelled() const { return gate == Gate::Cancelled; }
+    bool commit() {
+        Gate expected = Gate::Open;
+        return gate.compare_exchange_strong(expected, Gate::Committed) || expected == Gate::Committed;
+    }
+};
+
+struct Request {
+    Operation operation;
+    std::string source, destination;
+    file_version_t version{}, directory{};
+    RemovePlan plan{};
+};
+
+// One joinable job per window. Only the atomic counters and gate are shared
+// while running; request data and results change hands at start/join.
+class Executor {
+public:
+    Executor() = default;
+    ~Executor();
+    Executor(const Executor &) = delete;
+    Executor &operator=(const Executor &) = delete;
+    int start(Request request);
+    bool active() const { return active_; }
+    const Progress &progress() const { return progress_; }
+    void cancel();
+    Result join(RemovePlan &plan);
+
+private:
+    static void *run(void *self);
+    pthread_t worker_{};
+    bool active_{};
+    Request request_{};
+    Progress progress_;
+    Result result_;
+};
 
 } // namespace Szponter::FileOperations

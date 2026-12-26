@@ -1,7 +1,6 @@
 #include "SzponterWindow.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
-#include "FileOperations.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
@@ -20,6 +19,8 @@
 
 namespace Szponter {
 using namespace SzpontUI;
+using FileOperations::Operation;
+using FileOperations::Phase;
 
 namespace {
 
@@ -293,6 +294,12 @@ public:
 SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     : Window({ui_px(w), ui_px(h)}, "Szponter") {
     set_app_id("szponter");
+    set_close_guard([this] {
+        if (!executor_.active()) return true;
+        closing_ = true;
+        executor_.cancel();
+        return false;
+    });
     on_close.connect([this] {
         stop_monitor();
         waiting_ = false;
@@ -302,10 +309,12 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, terminal_btn_,
              hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, open_with_btn_, places_, list_, dialog_, chooser_}) {
+             cancel_folder_btn_, open_with_btn_, places_, list_, cancel_operation_, dialog_, chooser_}) {
         add_child(widget);
     }
 
+    cancel_operation_->set_visible(false);
+    cancel_operation_->on_click.connect([this] { executor_.cancel(); });
     create_folder_btn_->set_style(ButtonStyle::Primary);
     new_folder_name_->set_placeholder("New folder name");
     new_folder_name_->set_visible(false);
@@ -646,6 +655,7 @@ void SzponterWindow::stop_monitor() {
     if (slice_timer_) app->cancel_timer(slice_timer_);
     poll_timer_ = batch_timer_ = slice_timer_ = 0;
     scan_.reset();
+    pending_select_.clear();
     dirty_ = false;
 }
 
@@ -761,7 +771,10 @@ void SzponterWindow::scan_slice() {
         if (!completed->error) apply_scan(*completed, true);
         else if (unavailable_) { unavailable(); return; }
         else if (completed->error == EAGAIN) dirty_ = true;
-        else checks_ = 8;
+        else {
+            pending_select_.clear();
+            checks_ = 8;
+        }
         if (dirty_) {
             dirty_ = false;
             schedule_scan();
@@ -802,6 +815,10 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
             button->set_enabled(true);
     }
     unavailable_ = false;
+    if (!pending_select_.empty()) {
+        restore = std::move(pending_select_);
+        pending_select_.clear();
+    }
     update_filter(restore, preserve_view);
 }
 
@@ -982,7 +999,7 @@ void SzponterWindow::toggle_hidden() {
 }
 
 void SzponterWindow::toggle_new_folder(bool show) {
-    if (show && unavailable_) return;
+    if (show && (unavailable_ || executor_.active())) return;
     creating_folder_ = show;
     new_folder_name_->set_visible(show);
     create_folder_btn_->set_visible(show);
@@ -1015,11 +1032,14 @@ void SzponterWindow::create_folder() {
         if (rename_target_.navigation != navigation_)
             return refresh_operation("Rename cancelled: active folder changed.");
         std::string full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
-        auto result = FileOperations::transfer(rename_target_.path, full,
-            {rename_target_.source, rename_target_.directory, true});
-        if (result.ok) return refresh_operation({}, name);
-        if (result.published) return refresh_operation("Renamed; durability uncertain: " + result.detail, name);
-        return refresh_operation((result.conflict ? "Rename conflict: " : "Rename failed: ") + result.detail);
+        return start_operation({Operation::Rename, rename_target_.path, full, rename_target_.source, rename_target_.directory},
+            [this, name](auto result, auto, bool current) {
+                std::string message;
+                if (result.published && !result.ok) message = "Renamed; durability uncertain: " + result.detail;
+                else if (!result.ok) message = (result.conflict ? "Rename conflict: " : "Rename failed: ") + result.detail;
+                if (current) refresh_operation(message, result.published ? name : "");
+                else paste_status(message.empty() ? "Renamed to " + name : message);
+            });
     }
     if (name_edit_is_paste_) {
         toggle_new_folder(false);
@@ -1049,14 +1069,18 @@ bool SzponterWindow::selected_item(FileItem &item) const {
 }
 
 void SzponterWindow::refresh_operation(std::string message, const std::string &select) {
-    if (load_directory(current_path_, true)) {
-        if (!select.empty()) {
-            if (select.front() == '.' && !show_hidden_) toggle_hidden();
-            if (lower(select).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
-            update_filter(select);
-        } else list_->set_selected(-1, false);
-    } else if (message.empty()) return;
-    else message += "; refresh failed";
+    // Discard a monitor snapshot started before publication. The replacement
+    // is sliced and tied to the same monitor epoch as its selection request.
+    if (slice_timer_) Application::instance()->cancel_timer(slice_timer_);
+    slice_timer_ = 0;
+    scan_.reset();
+    dirty_ = false;
+    pending_select_ = select;
+    if (!select.empty()) {
+        if (select.front() == '.' && !show_hidden_) toggle_hidden();
+        if (lower(select).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
+    }
+    schedule_scan();
     error_ = std::move(message);
     update(status_);
 }
@@ -1081,7 +1105,7 @@ bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) 
 }
 
 void SzponterWindow::begin_name_edit(const FileItem *item, bool paste) {
-    if (dialog_->is_visible()) return;
+    if (dialog_->is_visible() || executor_.active() || waiting_) return;
     if (item && !capture_selection(*item, rename_target_)) return;
     name_edit_is_rename_ = item != nullptr;
     name_edit_is_paste_ = paste;
@@ -1106,6 +1130,12 @@ void SzponterWindow::finish_name_edit() {
 }
 
 SzponterWindow::~SzponterWindow() {
+    if (operation_timer_) Application::instance()->cancel_timer(operation_timer_);
+    if (executor_.active()) {
+        executor_.cancel();
+        FileOperations::RemovePlan plan;
+        release_cut(executor_.join(plan).published);
+    }
     stop_monitor();
     waiting_ = false;
     X11Backend::instance().cancel_pastes(this);
@@ -1116,7 +1146,71 @@ void SzponterWindow::paste_status(const std::string &message) {
     update(status_);
 }
 
+void SzponterWindow::release_cut(bool published) {
+    if (!cut_owner_) return;
+    X11Backend::instance().end_cut(backend_handle(), cut_owner_, published);
+    cut_owner_ = 0;
+}
+
+void SzponterWindow::start_operation(FileOperations::Request request, Completion completion) {
+    auto operation = request.operation;
+    if (int error = executor_.start(std::move(request))) {
+        release_cut(false);
+        return paste_status(std::string("Cannot start file operation: ") + strerror(error));
+    }
+    operation_navigation_ = navigation_;
+    completion_ = std::move(completion);
+    operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
+                       operation == Operation::Rename ? "Rename" : "Delete";
+    progress_text_ = operation_label_ + "…";
+    error_.clear();
+    paste_btn_->set_enabled(false);
+    cancel_operation_->set_enabled(true);
+    cancel_operation_->set_visible(true);
+    layout_controls();
+    update(status_);
+    operation_timer_ = Application::instance()->set_interval(80, [this] { poll_operation(); });
+}
+
+void SzponterWindow::poll_operation() {
+    const auto &p = executor_.progress();
+    auto phase = p.phase.load();
+    if (phase != Phase::Finished) {
+        if (closing_) executor_.cancel();
+        cancel_operation_->set_enabled(p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup);
+        const char *action = phase == Phase::Cleanup ? "cleaning up" : p.cancelled() ? "cancelling" :
+            phase == Phase::Scanning ? "scanning" : phase == Phase::Copying ? "copying" :
+            phase == Phase::Verifying ? "verifying" : phase == Phase::Publishing ? "publishing" : "removing";
+        auto entries = std::to_string(p.total_entries.load());
+        auto bytes = file_size(p.total_bytes.load());
+        if (phase == Phase::Copying || phase == Phase::Removing) {
+            entries = std::to_string(p.entries.load()) + "/" + entries;
+            bytes = file_size(p.bytes.load()) + " / " + bytes;
+        }
+        progress_text_ = operation_label_ + ": " + action + " · " + entries + " items · " + bytes;
+        update(status_);
+        return;
+    }
+
+    Application::instance()->cancel_timer(operation_timer_);
+    operation_timer_ = 0;
+    FileOperations::RemovePlan plan;
+    auto result = executor_.join(plan);
+    release_cut(result.published);
+    auto completion = std::move(completion_);
+    progress_text_.clear();
+    cancel_operation_->set_visible(false);
+    paste_btn_->set_enabled(!unavailable_);
+    layout_controls();
+    update(status_);
+    if (closing_ && (result.ok || (result.error == ECANCELED && !result.published && !result.cleanup_failed)))
+        return close();
+    closing_ = false;
+    completion(std::move(result), std::move(plan), operation_navigation_ == navigation_ && current_directory());
+}
+
 void SzponterWindow::copy_selected(bool cut) {
+    if (cut_owner_) return;
     FileItem item;
     if (!selected_item(item)) return paste_status("Select a file or folder first.");
     file_version_t v{};
@@ -1130,13 +1224,11 @@ void SzponterWindow::copy_selected(bool cut) {
                  std::to_string(v.inode) + "\n" + std::to_string(v.generation) + "\n" +
                  std::to_string(v.changes) + "\n" + action;
     auto status = (cut ? "Cut: " : "Copied: ") + item.name;
-    auto cleared = [this, cut, status, folder = current_path_, source = item.full_path, v] {
-        if (folder != current_path_) return;
+    auto cleared = [this, cut, status, navigation = navigation_, source = item.full_path, v] {
+        if (navigation != navigation_) return;
         file_version_t current{};
         if (cut && (szpont_lversion(source.c_str(), &current) || !same_version(current, v))) {
-            auto previous = error_;
-            if (!load_directory(current_path_, true)) return;
-            error_ = previous;
+            schedule_scan();
         }
         if (error_ == status) error_.clear();
         update(status_);
@@ -1148,7 +1240,7 @@ void SzponterWindow::copy_selected(bool cut) {
 }
 
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
-    if (unavailable_ || waiting_ || creating_folder_ || dialog_->is_visible() || chooser_->is_visible()) return;
+    if (unavailable_ || waiting_ || executor_.active() || creating_folder_ || dialog_->is_visible() || chooser_->is_visible()) return;
     Paste request;
     if (!requested_name.empty()) request = conflict_;
     else {
@@ -1199,63 +1291,73 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     std::string destination = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
     if (name.size() >= 128 || destination.size() >= 256)
         return paste_status("Destination name or path is too long.");
-    auto conflict = [&] {
-        conflict_ = offer;
-        load_directory(current_path_, true);
-        dialog_->present("Name conflict", "Choose a new name for " + name, "Choose name", [this]() { begin_name_edit(nullptr, true); });
-    };
     struct stat existing{};
-    if (lstat(destination.c_str(), &existing) == 0) return conflict();
+    if (lstat(destination.c_str(), &existing) == 0) return show_conflict(offer, name);
     if (errno != ENOENT) return paste_status(std::string("Cannot check destination: ") + strerror(errno));
     auto &backend = X11Backend::instance();
     if (offer.cut ? !backend.begin_cut(backend_handle(), offer.owner) : !backend.selection_current(offer.owner)) {
         return paste_status("Clipboard changed or another move is in progress.");
     }
-    paste_status(offer.cut ? "Moving…" : "Copying…");
-    auto result = FileOperations::transfer(offer.path, destination, {offer.source, offer.directory, offer.cut});
-    if (offer.cut) backend.end_cut(backend_handle(), offer.owner, result.published);
-    if (!result.published && result.error == EEXIST && !lstat(destination.c_str(), &existing)) return conflict();
-    if (!result.ok) {
-        bool refreshed = load_directory(current_path_, true);
-        if (result.published) {
-            if (refreshed) update_filter(name);
-            error_ = offer.cut ? "Destination published; check source and destination: "
-                                    : "Copy published; durability uncertain: ";
-        } else if (result.conflict) error_ = "Conflict; destination not published: ";
-        else error_ = offer.cut ? "Move failed: " : "Copy failed: ";
-        error_ += result.detail;
-        if (!refreshed) error_ += "; refresh failed";
-        update(status_);
-        return;
-    }
-    error_.clear();
-    if (load_directory(current_path_, true)) update_filter(name);
+    if (offer.cut) cut_owner_ = offer.owner;
+    start_operation({offer.cut ? Operation::Move : Operation::Copy, offer.path, destination, offer.source, offer.directory},
+        [this, offer, name, destination](auto result, auto, bool current) {
+            struct stat existing{};
+            if (current && !result.published && !result.cleanup_failed && result.error == EEXIST && !chooser_->is_visible() &&
+                !lstat(destination.c_str(), &existing)) return show_conflict(offer, name);
+            std::string message;
+            if (result.ok) message = (offer.cut ? "Moved: " : "Copied: ") + name;
+            else if (result.partial) message = "Destination published; source partially deleted: " + result.detail;
+            else if (result.source_retained) message = "Destination published; source not removed: " + result.detail;
+            else if (result.published) message = "Destination published; durability uncertain: " + result.detail;
+            else if (result.error == ECANCELED) message = result.detail;
+            else if (result.conflict) message = "Conflict; destination not published: " + result.detail;
+            else message = (offer.cut ? "Move failed: " : "Copy failed: ") + result.detail;
+            if (current) refresh_operation(message, result.published ? name : "");
+            else paste_status(message);
+        });
+}
+
+void SzponterWindow::show_conflict(const Paste &offer, const std::string &name) {
+    conflict_ = offer;
+    schedule_scan();
+    dialog_->present("Name conflict", "Choose a new name for " + name, "Choose name", [this] {
+        if (conflict_.navigation == navigation_) begin_name_edit(nullptr, true);
+    });
 }
 
 void SzponterWindow::prompt_delete_selected() {
-    if (dialog_->is_visible()) return;
+    if (dialog_->is_visible() || executor_.active() || waiting_) return;
     FileItem item;
     Selection target;
     if (!selected_item(item) || !capture_selection(item, target)) return;
-    FileOperations::RemovePlan plan;
-    auto prepared = FileOperations::prepare_remove(target.path, target.source, target.directory, plan);
-    if (!prepared.ok)
-        return refresh_operation((prepared.conflict ? "Delete conflict: " : "Cannot prepare deletion: ") + prepared.detail);
-
     std::string title = item.is_symlink                  ? "Delete symbolic link?"
                       : item.type == FileType::Directory ? "Delete folder?"
                                                          : "Delete file?";
     std::string msg = (item.type == FileType::Directory && !item.is_symlink)
         ? "Permanently delete \"" + item.name + "\" and all its contents?"
         : "Permanently delete \"" + item.name + "\"?";
-    dialog_->present(title, msg, "Delete", [this, plan, navigation = target.navigation]() {
-        if (navigation != navigation_) return refresh_operation("Delete cancelled: active folder changed.");
-        auto result = FileOperations::commit_remove(plan);
-        if (result.ok) return refresh_operation({});
-        if (result.published) return refresh_operation("Deleted; durability uncertain: " + result.detail);
-        if (result.partial) return refresh_operation("Partially deleted: " + result.detail);
-        return refresh_operation((result.conflict ? "Delete conflict: " : "Delete failed: ") + result.detail);
-    });
+    start_operation({Operation::PrepareDelete, target.path, {}, target.source, target.directory},
+        [this, title, msg, target](auto prepared, auto plan, bool current) {
+            if (!prepared.ok) {
+                if (current && prepared.conflict) schedule_scan();
+                if (prepared.error == ECANCELED) return paste_status(prepared.detail);
+                return paste_status((prepared.conflict ? "Delete conflict: " : "Cannot prepare deletion: ") + prepared.detail);
+            }
+            if (!current || chooser_->is_visible()) return paste_status("Delete cancelled: active view changed.");
+            dialog_->present(title, msg, "Delete", [this, plan, target] {
+                if (target.navigation != navigation_) return paste_status("Delete cancelled: active folder changed.");
+                start_operation({Operation::Delete, target.path, {}, target.source, target.directory, plan},
+                    [this](auto result, auto, bool current) {
+                        std::string message = "Deleted.";
+                        if (result.partial) message = "Partially deleted: " + result.detail;
+                        else if (!result.ok && result.published) message = "Deleted; durability uncertain: " + result.detail;
+                        else if (result.error == ECANCELED) message = result.detail;
+                        else if (!result.ok) message = (result.conflict ? "Delete conflict: " : "Delete failed: ") + result.detail;
+                        if (current) refresh_operation(message);
+                        else paste_status(message);
+                    });
+            });
+        });
 }
 
 void SzponterWindow::layout_controls() {
@@ -1315,6 +1417,8 @@ void SzponterWindow::layout_controls() {
     places_->set_bounds({pad, y, side, list_h});
     list_->set_bounds({pad + side + gap, y, w - side - gap, list_h});
     status_ = {pad, height() - ui_px(28), w, ui_px(22)};
+    cancel_operation_->set_bounds({pad + w - ui_px(84), height() - ui_px(32), ui_px(84), ui_px(28)});
+    if (executor_.active()) status_.width -= ui_px(90);
     dialog_->arrange({0, 0, width(), height()});
     chooser_->arrange({0, 0, width(), height()});
 }
@@ -1328,7 +1432,9 @@ void SzponterWindow::on_paint(Painter &painter) {
     Window::on_paint(painter);
     auto &theme = current_theme();
     std::string text;
-    if (unavailable_) {
+    if (!progress_text_.empty()) {
+        text = progress_text_;
+    } else if (unavailable_) {
         text = "Folder unavailable — use Up to return to an accessible parent. Retrying…";
     } else if (!error_.empty()) {
         text = error_;
@@ -1372,6 +1478,11 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     }
 
     if (key == XK_Escape) {
+        if (executor_.active()) {
+            executor_.cancel();
+            event.accept();
+            return;
+        }
         if (creating_folder_) {
             toggle_new_folder(false);
             event.accept();
