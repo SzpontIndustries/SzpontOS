@@ -16,6 +16,8 @@ int scanout_init(scanout_t *s, uint32_t *staging, uint32_t *dma, uint32_t width,
     s->dma = dma;
     s->width = width;
     s->height = height;
+    s->generation = 1;
+    s->next_present = 1;
     memcpy(staging, dma, bytes);
     return 0;
 }
@@ -76,6 +78,10 @@ bool scanout_pending(scanout_t *s) {
 }
 
 bool scanout_begin(scanout_t *s, scanout_rect_t *rect) {
+    return scanout_begin_present(s, rect, NULL);
+}
+
+bool scanout_begin_present(scanout_t *s, scanout_rect_t *rect, uint64_t *token) {
     if (!s || !rect) return false;
     uint64_t flags;
     spinlock_acquire_irqsave(&s->lock, &flags);
@@ -86,6 +92,9 @@ bool scanout_begin(scanout_t *s, scanout_rect_t *rect) {
     *rect = s->damage;
     s->dirty = false;
     s->in_flight = true;
+    s->in_flight_present = (s->generation << 32) ^ s->next_present++;
+    if (s->in_flight_present == 0) s->in_flight_present = (s->generation << 32) | 1;
+    if (token) *token = s->in_flight_present;
     spinlock_release_irqrestore(&s->lock, flags);
     for (size_t row = rect->y; row < (size_t)rect->y + rect->height; ++row) {
         size_t offset = row * s->width + rect->x;
@@ -94,6 +103,43 @@ bool scanout_begin(scanout_t *s, scanout_rect_t *rect) {
         spinlock_release_irqrestore(&s->lock, flags);
     }
     return true;
+}
+
+uint64_t scanout_generation(scanout_t *s) {
+    if (!s) return 0;
+    uint64_t flags, generation;
+    spinlock_acquire_irqsave(&s->lock, &flags);
+    generation = s->generation;
+    spinlock_release_irqrestore(&s->lock, flags);
+    return generation;
+}
+
+void scanout_invalidate(scanout_t *s) {
+    if (!s) return;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&s->lock, &flags);
+    ++s->generation;
+    if (!s->generation) s->generation = 1;
+    s->in_flight = false;
+    s->in_flight_present = 0;
+    s->dirty = true;
+    s->damage = (scanout_rect_t){ 0, 0, s->width, s->height };
+    spinlock_release_irqrestore(&s->lock, flags);
+}
+
+void scanout_present_complete(scanout_t *s, uint64_t token, scanout_present_status_t status) {
+    if (!s) return;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&s->lock, &flags);
+    if (s->in_flight && s->in_flight_present == token) {
+        s->in_flight = false;
+        s->in_flight_present = 0;
+        if (status != SCANOUT_PRESENT_OK) {
+            s->dirty = true;
+            s->damage = (scanout_rect_t){ 0, 0, s->width, s->height };
+        }
+    }
+    spinlock_release_irqrestore(&s->lock, flags);
 }
 
 void scanout_complete(scanout_t *s) {

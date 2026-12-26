@@ -87,6 +87,23 @@ static void drm_wake_pollers(void) {
 
 static uint32_t g_next_bo_handle = 1;
 static uint32_t g_next_fb_id = 100;
+static int drm_bo_unref_locked(drm_dumb_bo_t *bo);
+
+static bool drm_mode_supported(const struct drm_mode_modeinfo *mode, uint32_t width, uint32_t height) {
+    return mode && mode->hdisplay == width && mode->vdisplay == height &&
+           width != 0 && height != 0 && width <= 8192 && height <= 8192;
+}
+
+static bool drm_bo_matches_fb(const drm_fb_t *fb, const drm_dumb_bo_t *bo) {
+    if (!fb || !bo || !bo->allocated || !bo->kernel_virt || !fb->width || !fb->height)
+        return false;
+    if (fb->bpp != 32 || (fb->pixel_format && fb->pixel_format != DRM_FORMAT_XRGB8888 &&
+                          fb->pixel_format != DRM_FORMAT_ARGB8888 && fb->pixel_format != DRM_FORMAT_XBGR8888 &&
+                          fb->pixel_format != DRM_FORMAT_ABGR8888)) return false;
+    if (fb->width > bo->width || fb->height > bo->height || fb->pitch < fb->width * 4 ||
+        bo->pitch < fb->pitch || (uint64_t)fb->pitch * fb->height > bo->size) return false;
+    return true;
+}
 
 static void drm_setup_default_mode(void) {
     size_t width = 0;
@@ -505,46 +522,44 @@ static int drm_ioctl_set_crtc(struct drm_mode_crtc *user_crtc) {
         return -14;
     struct drm_mode_crtc *crtc = &kcrtc;
 
+    if (crtc->crtc_id != g_crtc.crtc_id || crtc->x || crtc->y || !crtc->mode_valid)
+        return -22;
     spinlock_acquire(&g_drm_lock);
-
-    g_crtc.fb_id = crtc->fb_id;
-    g_crtc.x = crtc->x;
-    g_crtc.y = crtc->y;
-
-    if (crtc->mode_valid) {
-        memcpy(&g_crtc.mode, &crtc->mode, sizeof(struct drm_mode_modeinfo));
-        memcpy(&g_active_mode, &crtc->mode, sizeof(struct drm_mode_modeinfo));
-        g_crtc.mode_valid = true;
+    drm_fb_t *fb = drm_find_fb(crtc->fb_id);
+    drm_dumb_bo_t *bo = fb ? drm_find_bo(fb->bo_handle) : NULL;
+    if (!fb || !bo || !drm_bo_matches_fb(fb, bo) ||
+        !drm_mode_supported(&crtc->mode, fb->width, fb->height)) {
+        spinlock_release(&g_drm_lock);
+        return -22;
     }
-
-    /* Activate graphics mode and flush FB */
-    fb_set_graphics_mode(true);
-
-    klog_info("DRM: set_crtc called: crtc_id=%u, fb_id=%u, mode_valid=%d", crtc->crtc_id, crtc->fb_id, crtc->mode_valid);
-
-    drm_fb_t *fb = drm_find_fb(g_crtc.fb_id);
-    if (fb) {
-        drm_dumb_bo_t *bo = drm_find_bo(fb->bo_handle);
-        if (bo) {
-            klog_info("DRM: set_crtc found fb=%u, bo=%u, is_direct=%d, virt=%p", fb->fb_id, bo->handle, bo->is_direct_vram, bo->kernel_virt);
-            if (i915_is_active() && bo->i915_gtt_offset) {
-                i915_display_set_mode(i915_get_device(), bo->width, bo->height, (uint32_t)bo->i915_gtt_offset, bo->pitch);
-            }
-            if (bo->kernel_virt && !bo->is_direct_vram) {
-                uint32_t w = bo->width ? bo->width : fb_get_width();
-                uint32_t h = bo->height ? bo->height : fb_get_height();
-                uint32_t stride_pixels = bo->pitch ? (bo->pitch / 4) : fb_get_width();
-                drm_blit_to_screen((const uint32_t *)bo->kernel_virt, stride_pixels, 0, 0, w, h);
-            }
-        } else {
-            klog_warn("DRM: set_crtc bo not found for handle %u", fb->bo_handle);
-        }
-    } else {
-        klog_warn("DRM: set_crtc fb not found for fb_id %u", g_crtc.fb_id);
-    }
-
+    drm_crtc_state_t old = g_crtc;
+    bo->refcount++;
     spinlock_release(&g_drm_lock);
-    return 0;
+
+    int ret = 0;
+    if (i915_is_active() && bo->i915_gtt_offset)
+        ret = i915_display_set_mode(i915_get_device(), fb->width, fb->height,
+                                    (uint32_t)bo->i915_gtt_offset, fb->pitch);
+    if (!ret) {
+        drm_blit_to_screen((const uint32_t *)bo->kernel_virt, fb->pitch / 4,
+                           0, 0, fb->width, fb->height);
+    }
+    spinlock_acquire(&g_drm_lock);
+    if (!ret) {
+        g_crtc.fb_id = crtc->fb_id;
+        g_crtc.x = crtc->x; g_crtc.y = crtc->y;
+        g_crtc.mode = crtc->mode; g_crtc.mode_valid = true;
+        g_active_mode = crtc->mode;
+    } else {
+        g_crtc = old;
+    }
+    drm_bo_unref_locked(bo);
+    spinlock_release(&g_drm_lock);
+    if (!ret) {
+        fb_set_graphics_mode(true);
+        virtio_gpu_scanout_modeset();
+    }
+    return ret;
 }
 
 static int drm_ioctl_create_dumb(struct drm_mode_create_dumb *user_req) {
@@ -974,6 +989,15 @@ static int drm_ioctl_dirty_fb(struct drm_mode_fb_dirty_cmd *user_dirty) {
         return -2; /* -ENOENT */
     }
 
+    if (!drm_bo_matches_fb(fb, bo)) {
+        spinlock_release(&g_drm_lock);
+        return -22;
+    }
+    /* Device submission and user clip copying are deliberately outside the
+     * DRM lock. The reference pins the BO until the backend is done. */
+    bo->refcount++;
+    spinlock_release(&g_drm_lock);
+
     if (!bo->is_direct_vram) {
         uint32_t bo_w = bo->width ? bo->width : fb_get_width();
         uint32_t bo_h = bo->height ? bo->height : fb_get_height();
@@ -1016,6 +1040,8 @@ static int drm_ioctl_dirty_fb(struct drm_mode_fb_dirty_cmd *user_dirty) {
         }
     }
 
+    spinlock_acquire(&g_drm_lock);
+    drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
     return 0;
 }
@@ -1055,7 +1081,10 @@ static int drm_ioctl_page_flip(struct drm_mode_crtc_page_flip *user_flip) {
         return -22;
 
     spinlock_acquire(&g_drm_lock);
-
+    if (flip->crtc_id != g_crtc.crtc_id) {
+        spinlock_release(&g_drm_lock);
+        return -22;
+    }
     drm_fb_t *fb = drm_find_fb(flip->fb_id);
     if (!fb) {
         spinlock_release(&g_drm_lock);
@@ -1067,31 +1096,36 @@ static int drm_ioctl_page_flip(struct drm_mode_crtc_page_flip *user_flip) {
         spinlock_release(&g_drm_lock);
         return -22;
     }
-
-    /* Atomically update CRTC framebuffer scanout ID */
-    g_crtc.fb_id = flip->fb_id;
+    if (!drm_bo_matches_fb(fb, bo) || !drm_mode_supported(&g_crtc.mode, fb->width, fb->height)) {
+        spinlock_release(&g_drm_lock);
+        return -22;
+    }
+    bo->refcount++;
+    spinlock_release(&g_drm_lock);
 
     /* If i915 hardware GTT scanout is active, update device state */
+    int ret = 0;
     if (i915_is_active() && bo->i915_gtt_offset) {
-        i915_display_page_flip(i915_get_device(), (uint32_t)bo->i915_gtt_offset);
+        ret = i915_display_page_flip(i915_get_device(), (uint32_t)bo->i915_gtt_offset);
     }
     if (!bo->is_direct_vram) {
-        uint32_t w = bo->width ? bo->width : fb_get_width();
-        uint32_t h = bo->height ? bo->height : fb_get_height();
-        uint32_t stride_pixels = bo->pitch ? (bo->pitch / 4) : fb_get_width();
-        drm_blit_to_screen((const uint32_t *)bo->kernel_virt, stride_pixels, 0, 0, w, h);
+        drm_blit_to_screen((const uint32_t *)bo->kernel_virt, fb->pitch / 4, 0, 0, fb->width, fb->height);
     }
 
     bool wake = false;
-    if (flip->flags & DRM_MODE_PAGE_FLIP_EVENT) {
-        drm_queue_event_locked(DRM_EVENT_FLIP_COMPLETE, flip->crtc_id, flip->user_data);
-        wake = true;
+    spinlock_acquire(&g_drm_lock);
+    if (!ret) {
+        g_crtc.fb_id = flip->fb_id;
+        if (flip->flags & DRM_MODE_PAGE_FLIP_EVENT) {
+            drm_queue_event_locked(DRM_EVENT_FLIP_COMPLETE, flip->crtc_id, flip->user_data);
+            wake = true;
+        }
     }
-
+    drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
     if (wake)
         drm_wake_pollers();
-    return 0;
+    return ret;
 }
 
 static int drm_ioctl_wait_vblank(union drm_wait_vblank *user_vbl) {

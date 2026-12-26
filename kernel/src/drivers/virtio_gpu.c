@@ -43,6 +43,7 @@ static virtqueue_t g_ctrl_queue;
 static virtqueue_slot_t *g_ctrl_slots = NULL;
 static bool g_ctrl_failed = false;
 static bool g_dma_quarantined = false;
+static uint32_t g_recovery_attempts;
 static volatile uint16_t *g_ctrl_notify_addr = NULL;
 static int g_irq_vector = -1;
 static uint64_t g_irq_count;
@@ -139,11 +140,20 @@ static bool virtio_gpu_negotiate(uint64_t *accepted) {
  * descriptors. Disable this queue first; only reset acknowledgement permits
  * the initialization failure path to release its DMA allocations. */
 static void virtio_gpu_fail_queue(void) {
+    if (g_recovery_attempts < 2) {
+        ++g_recovery_attempts;
+        klog_warn("VirtIO-GPU: presentation queue fault, attempting bounded recovery (%u/2)", g_recovery_attempts);
+    }
     g_ctrl_failed = true;
-    __atomic_store_n(&g_virtio_gpu_active, false, __ATOMIC_RELEASE);
     g_has_virgl_3d = false;
     virtqueue_break(&g_ctrl_queue);
     virtio_gpu_reset();
+    /* The queue's descriptors and backing remain quarantined. Keep the last
+     * valid image available to the software path, but never submit to a queue
+     * whose ownership was not re-established. */
+    if (g_fb_virt && g_fb_size)
+        fb_blit_from_buffer(g_fb_virt, g_screen_width, 0, 0, g_screen_width, g_screen_height);
+    __atomic_store_n(&g_virtio_gpu_active, false, __ATOMIC_RELEASE);
 }
 
 static bool virtio_gpu_send_command(const void *cmd, size_t cmd_size,
@@ -320,15 +330,17 @@ void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 
 static bool virtio_gpu_present_pending(void) {
     scanout_rect_t rect;
-    if (!virtio_gpu_is_active() || !scanout_begin(&g_scanout, &rect)) return false;
+    uint64_t token = 0;
+    if (!virtio_gpu_is_active() || !scanout_begin_present(&g_scanout, &rect, &token)) return false;
     /* No GPU, DRM, console or damage lock held while submitting/waiting.
      * All runtime producers only write staging; this thread alone touches
      * command scratch, consumes used entries and updates scanout DMA. */
     if (!virtio_gpu_flush_sync(rect.x, rect.y, rect.width, rect.height)) {
         if (!g_ctrl_failed) virtio_gpu_fail_queue();
+        scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_ERROR);
         return false; /* Keep snapshot pinned, including after a failed reset. */
     }
-    scanout_complete(&g_scanout);
+    scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_OK);
     __atomic_fetch_add(&g_present_count, 1, __ATOMIC_RELAXED);
     return true;
 }
@@ -393,6 +405,12 @@ void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, siz
 
 bool virtio_gpu_is_active(void) {
     return __atomic_load_n(&g_virtio_gpu_active, __ATOMIC_ACQUIRE);
+}
+
+void virtio_gpu_scanout_modeset(void) {
+    if (!__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) return;
+    scanout_invalidate(&g_scanout);
+    wait_queue_wake_one(&g_present_wq);
 }
 
 void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h) {
@@ -748,6 +766,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     if (!g_ctrl_slots || virtqueue_init(&g_ctrl_queue, g_ctrl_qsize, ring_virt, ring_phys, ring_size, g_ctrl_slots))
         goto fail;
     g_ctrl_failed = false;
+    g_recovery_attempts = 0;
     wait_queue_init(&g_completion_wq);
     wait_queue_init(&g_present_wq);
     klog_info("VirtIO-GPU: Shared split queue initialized (%u descriptors)", g_ctrl_qsize);

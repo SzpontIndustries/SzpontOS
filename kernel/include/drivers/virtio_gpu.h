@@ -247,6 +247,8 @@ typedef struct __attribute__((packed)) {
 bool virtio_gpu_init(pci_device_t *pci_dev);
 bool virtio_gpu_is_active(void);
 bool virtio_gpu_has_virgl(void);
+/* Invalidate an in-flight CPU scanout after a successful modeset. */
+void virtio_gpu_scanout_modeset(void);
 pci_device_t *virtio_gpu_get_pci_dev(void);
 void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h);
 void *virtio_gpu_get_framebuffer(void);

@@ -44,13 +44,13 @@ void i915_get_resolution(uint32_t *w, uint32_t *h) {
 }
 
 int i915_display_set_mode(i915_device_t *dev, uint32_t width, uint32_t height, uint32_t gtt_offset, uint32_t pitch) {
-    if (!dev)
-        return -1;
+    if (!dev || !dev->active || !width || !height || width > 8192 || height > 8192 ||
+        width > UINT32_MAX / 4 || (pitch && pitch < width * 4) || !gtt_offset)
+        return -22;
 
-    dev->display_width = width;
-    dev->display_height = height;
-    dev->display_pitch = pitch ? pitch : (width * 4);
-    dev->current_fb_gtt_offset = gtt_offset;
+    uint32_t old_w = dev->display_width, old_h = dev->display_height;
+    uint32_t old_pitch = dev->display_pitch, old_surface = dev->current_fb_gtt_offset;
+    uint32_t new_pitch = pitch ? pitch : width * 4;
 
     /*
      * NOTE: We preserve UEFI GOP display plane registers (DSPSTRIDE / DSPASURF)
@@ -58,14 +58,28 @@ int i915_display_set_mode(i915_device_t *dev, uint32_t width, uint32_t height, u
      * out un-snooped DRAM. Screen updates are flushed synchronously to the
      * GOP scanout framebuffer via fb_blit_from_buffer.
      */
+    dev->display_width = width;
+    dev->display_height = height;
+    dev->display_pitch = new_pitch;
+    dev->current_fb_gtt_offset = gtt_offset;
+    if (!dev->display_width || !dev->display_height) {
+        dev->display_width = old_w; dev->display_height = old_h;
+        dev->display_pitch = old_pitch; dev->current_fb_gtt_offset = old_surface;
+        return -5;
+    }
     return 0;
 }
 
 int i915_display_page_flip(i915_device_t *dev, uint32_t gtt_offset) {
-    if (!dev)
-        return -1;
+    if (!dev || !dev->active || !gtt_offset)
+        return -22;
 
+    uint32_t old = dev->current_fb_gtt_offset;
     dev->current_fb_gtt_offset = gtt_offset;
+    if (!dev->current_fb_gtt_offset) {
+        dev->current_fb_gtt_offset = old;
+        return -5;
+    }
     return 0;
 }
 
