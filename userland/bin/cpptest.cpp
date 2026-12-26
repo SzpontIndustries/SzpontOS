@@ -9,6 +9,24 @@
 #include <memory>
 #include <algorithm>
 #include <typeinfo>
+#include <pthread.h>
+#include <cstdint>
+
+static int destroyed;
+struct ThreadState {
+    unsigned char bytes[1024];
+    ~ThreadState() { __atomic_add_fetch(&destroyed, 1, __ATOMIC_RELAXED); }
+};
+alignas(128) static thread_local ThreadState state;
+static thread_local volatile int seed = 42;
+
+static void *check_tls(void *arg) {
+    if (seed != 42 || state.bytes[1023] || reinterpret_cast<uintptr_t>(&state) % 128)
+        return nullptr;
+    seed = 7;
+    state.bytes[1023] = 1;
+    try { throw seed + 1; } catch (int value) { return value == 8 ? arg : nullptr; }
+}
 
 static int g_constructor_invoked = 0;
 
@@ -116,6 +134,19 @@ int main(int argc, char **argv) {
         return 5;
     }
 
+    std::cout << "[TEST 7] pthread TLS and thread_local destruction: ";
+    pthread_t workers[2];
+    state.bytes[1023] = 99;
+    seed = 23;
+    for (auto &worker : workers)
+        if (pthread_create(&worker, nullptr, check_tls, &worker)) return 6;
+    for (auto &worker : workers) {
+        void *result;
+        if (pthread_join(worker, &result) || result != &worker) return 6;
+    }
+    if (seed != 23 || state.bytes[1023] != 99 || __atomic_load_n(&destroyed, __ATOMIC_RELAXED) != 2)
+        return 6;
+    std::cout << "PASSED" << std::endl;
     std::cout << "========================================" << std::endl;
     std::cout << "ALL C++ RUNTIME TESTS COMPLETED SUCCESSFULLY!" << std::endl;
     std::cout << "========================================" << std::endl;

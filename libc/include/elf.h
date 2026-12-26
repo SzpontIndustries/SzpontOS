@@ -122,6 +122,11 @@ extern "C" {
 #define DT_FINI_ARRAYSZ 28
 #define DT_RUNPATH 29
 #define DT_FLAGS 30
+#define DT_PREINIT_ARRAY 32
+#define DT_PREINIT_ARRAYSZ 33
+#define DT_RELRSZ 35
+#define DT_RELR 36
+#define DT_RELRENT 37
 
 #define AT_NULL 0
 #define AT_IGNORE 1
@@ -160,6 +165,10 @@ extern "C" {
 #define R_X86_64_GOTPCREL 9
 #define R_X86_64_32 10
 #define R_X86_64_32S 11
+#define R_X86_64_DTPMOD64 16
+#define R_X86_64_DTPOFF64 17
+#define R_X86_64_TPOFF64 18
+#define R_X86_64_IRELATIVE 37
 
 #define ELF64_R_SYM(i) ((i) >> 32)
 #define ELF64_R_TYPE(i) ((i) & 0xFFFFFFFFL)
@@ -169,11 +178,14 @@ extern "C" {
 #define STB_LOCAL 0
 #define STB_GLOBAL 1
 #define STB_WEAK 2
+#define STB_GNU_UNIQUE 10
 #define STT_NOTYPE 0
 #define STT_OBJECT 1
 #define STT_FUNC 2
 #define STT_SECTION 3
 #define STT_FILE 4
+#define STT_TLS 6
+#define STT_GNU_IFUNC 10
 
 typedef struct {
     uint8_t e_ident[EI_NIDENT];

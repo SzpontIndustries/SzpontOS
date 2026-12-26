@@ -12,6 +12,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/syscall.h>
+#include "tls.h"
 
 #define ARCH_SET_FS 0x1002
 #define DEFAULT_STACK_SIZE (64 * 1024)
@@ -38,21 +39,12 @@ typedef struct pthread_key_entry {
 static pthread_key_entry_t g_keys[MAX_PTHREAD_KEYS];
 static pthread_spinlock_t g_key_lock = 0;
 
-#define MAX_TLS_MODULES 64
-#define MAX_STATIC_TLS_FALLBACK 256
-
-typedef struct {
-    uintptr_t image;
-    size_t filesz;
-    size_t memsz;
-    size_t align;
-} szpont_tls_module_t;
-
-__attribute__((visibility("default"))) szpont_tls_module_t __szpont_tls_modules[MAX_TLS_MODULES] = {0};
+/* Preserve the kernel and dlopen descriptor ABI for non-static modules. */
+__attribute__((visibility("default"))) szpont_tls_module_t __szpont_tls_modules[64] = {0};
 __attribute__((visibility("default"))) size_t __szpont_tls_mod_count = 0;
 
 typedef struct __pthread_internal {
-    struct __pthread_internal *self; /* Offset 0: %fs:0 points to self! */
+    tls_tcb_t *tp;
     pthread_t tid;
     void *(*start_routine)(void *);
     void *arg;
@@ -67,60 +59,63 @@ typedef struct __pthread_internal {
     int cancel_state;
     int cancel_type;
     int cancel_pending;
-    void *dtv[MAX_TLS_MODULES];
-    uint8_t static_tls[MAX_TLS_MODULES][MAX_STATIC_TLS_FALLBACK];
+    void *dynamic[64];
+    int joining;
     struct __pthread_internal *next;
 } pthread_internal_t;
 
 static pthread_internal_t *g_thread_list = NULL;
 static pthread_spinlock_t g_list_lock = 0;
 static pthread_internal_t g_main_thread;
+static const tls_layout_t legacy_layout = {.align = 16};
+static tls_tcb_t legacy_tp;
 static int g_pthreads_initialized = 0;
 
-static void pthread_init_main_thread(void) {
-    if (g_pthreads_initialized)
-        return;
-    memset(&g_main_thread, 0, sizeof(pthread_internal_t));
+static void adopt_main(tls_tcb_t *tp) {
+    tp->thread = &g_main_thread;
+    g_main_thread.tp = tp;
     g_main_thread.tid = (pthread_t)getpid();
-    g_main_thread.self = &g_main_thread;
     g_main_thread.clear_child_tid = (int)g_main_thread.tid;
     strncpy(g_main_thread.name, "main", sizeof(g_main_thread.name) - 1);
     g_main_thread.cancel_state = PTHREAD_CANCEL_ENABLE;
     g_main_thread.cancel_type = PTHREAD_CANCEL_DEFERRED;
     g_thread_list = &g_main_thread;
-
-    /* Set FS_BASE for main thread */
-    arch_prctl(ARCH_SET_FS, (unsigned long)&g_main_thread);
     g_pthreads_initialized = 1;
+}
+
+void __szpont_tls_start(tls_tcb_t *tp, char **env, void (*fini)(void)) {
+    environ = env;
+    __szpont_tls_mod_count = tp->layout->count + 1;
+    adopt_main(tp);
+    if (atexit(fini)) abort();
+}
+
+static void pthread_init_main_thread(void) {
+    if (g_pthreads_initialized) return;
+    legacy_tp.self = &legacy_tp;
+    legacy_tp.dtv = legacy_tp.slots;
+    legacy_tp.layout = &legacy_layout;
+    if (arch_prctl(ARCH_SET_FS, (unsigned long)&legacy_tp)) abort();
+    adopt_main(&legacy_tp);
 }
 
 static inline pthread_internal_t *get_current_thread(void) {
     if (!g_pthreads_initialized) {
         pthread_init_main_thread();
     }
-    pthread_internal_t *self = NULL;
-    __asm__ volatile("movq %%fs:0, %0" : "=r"(self));
-    if (!self || (uintptr_t)self < 4096) {
-        return &g_main_thread;
-    }
-    return self;
+    tls_tcb_t *tp;
+    __asm__ volatile("movq %%fs:0, %0" : "=r"(tp));
+    return tp->thread;
 }
 
 static int __pthread_trampoline(void *arg) {
     pthread_internal_t *t = (pthread_internal_t *)arg;
 
-    /* Set TLS base pointer (%fs:0) */
-    arch_prctl(ARCH_SET_FS, (unsigned long)t);
-
     /* Publication gate: wait until the creator has stored tids and linked
      * us into the thread list. Prevents exit-before-publish races where the
      * child clears clear_child_tid before the parent records it. */
-    int spins = 0;
     while (__atomic_load_n(&t->ready, __ATOMIC_ACQUIRE) == 0) {
         __builtin_ia32_pause();
-        if (++spins > 100000000) {
-            break; /* Failsafe: never hang forever on a dead creator. */
-        }
     }
 
     void *ret = t->start_routine(t->arg);
@@ -128,10 +123,41 @@ static int __pthread_trampoline(void *arg) {
     return 0;
 }
 
+static void release_thread(pthread_internal_t *t) {
+    if (t == &g_main_thread) return;
+    for (size_t i = 0; i < 64; ++i)
+        if (t->dynamic[i]) free(t->dynamic[i]);
+    free(t->tp->allocation);
+    free(t->stack_base);
+    free(t);
+}
+
+/* Only another thread can reclaim a detached stack, after kernel TID clear. */
+static void reap_detached(void) {
+    pthread_internal_t *dead = NULL;
+    while (__sync_lock_test_and_set(&g_list_lock, 1)) __builtin_ia32_pause();
+    pthread_internal_t **link = &g_thread_list;
+    while (*link) {
+        pthread_internal_t *t = *link;
+        if (t->detached && !__atomic_load_n(&t->clear_child_tid, __ATOMIC_ACQUIRE)) {
+            *link = t->next;
+            t->next = dead;
+            dead = t;
+        } else link = &t->next;
+    }
+    __sync_lock_release(&g_list_lock);
+    while (dead) {
+        pthread_internal_t *next = dead->next;
+        release_thread(dead);
+        dead = next;
+    }
+}
+
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
     if (!thread || !start_routine)
         return EINVAL;
     pthread_init_main_thread();
+    reap_detached();
 
     size_t stack_size = (attr && attr->stacksize) ? attr->stacksize : DEFAULT_STACK_SIZE;
     void *stack_base = malloc(stack_size);
@@ -149,7 +175,16 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
     t->detached = (attr && attr->detachstate == PTHREAD_CREATE_DETACHED) ? 1 : 0;
     t->stack_base = stack_base;
     t->stack_size = stack_size;
-    t->self = t;
+    const tls_layout_t *layout = g_main_thread.tp->layout;
+    void *memory = calloc(1, tls_bytes(layout));
+    if (!memory) {
+        free(stack_base);
+        free(t);
+        return ENOMEM;
+    }
+    t->tp = tls_install(memory, layout);
+    t->tp->thread = t;
+    t->tp->stack_guard = g_main_thread.tp->stack_guard;
     t->cancel_state = PTHREAD_CANCEL_ENABLE;
     t->cancel_type = PTHREAD_CANCEL_DEFERRED;
     strncpy(t->name, "worker", sizeof(t->name) - 1);
@@ -163,10 +198,9 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
 
     int child_tid = 0;
     __atomic_store_n(&t->ready, 0, __ATOMIC_RELAXED);
-    int res = __clone(__pthread_trampoline, (void *)stack_top, flags, t, &child_tid, t, (int *)&t->clear_child_tid);
-    if (res < 0) {
-        free(t);
-        free(stack_base);
+    int res = __clone(__pthread_trampoline, (void *)stack_top, flags, t, &child_tid, t->tp, (int *)&t->clear_child_tid);
+    if (res < 0 || child_tid <= 0) {
+        release_thread(t);
         return EAGAIN;
     }
 
@@ -189,36 +223,31 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
     return 0;
 }
 
+void __pthread_run_destructors(void) {
+    if (!g_pthreads_initialized) return;
+    pthread_internal_t *self = get_current_thread();
+    for (int pass = 0; pass < 4; ++pass) {
+        int ran = 0;
+        for (int i = 0; i < MAX_PTHREAD_KEYS; i++) {
+            if (!self->tsd[i]) continue;
+            while (__sync_lock_test_and_set(&g_key_lock, 1)) __builtin_ia32_pause();
+            void (*destroy)(void *) = g_keys[i].in_use ? g_keys[i].destructor : NULL;
+            __sync_lock_release(&g_key_lock);
+            if (destroy) {
+                void *val = self->tsd[i];
+                self->tsd[i] = NULL;
+                destroy(val);
+                ran = 1;
+            }
+        }
+        if (!ran) break;
+    }
+}
+
 void pthread_exit(void *retval) {
-    pthread_internal_t *self = (pthread_internal_t *)pthread_self();
-    if (!self || (uintptr_t)self < 4096) {
-        self = &g_main_thread;
-    }
-
+    pthread_internal_t *self = get_current_thread();
     self->retval = retval;
-
-    /* Run thread key destructors */
-    for (int i = 0; i < MAX_PTHREAD_KEYS; i++) {
-        if (g_keys[i].in_use && g_keys[i].destructor && self->tsd[i]) {
-            void *val = self->tsd[i];
-            self->tsd[i] = NULL;
-            g_keys[i].destructor(val);
-        }
-    }
-
-    /* Free any dynamically allocated TLS buffers */
-    for (int i = 0; i < MAX_TLS_MODULES; i++) {
-        if (self->dtv[i] && self->dtv[i] != self->static_tls[i]) {
-            free(self->dtv[i]);
-            self->dtv[i] = NULL;
-        }
-    }
-
-    if (self->detached) {
-        if (self->stack_base)
-            free(self->stack_base);
-        free(self);
-    }
+    __pthread_run_destructors();
 
     /* Terminate calling thread (SYS_exit clears clear_child_tid and futex-wakes joiners) */
     __syscall1(SYS_exit, 0);
@@ -237,12 +266,11 @@ int pthread_join(pthread_t thread, void **retval) {
     while (curr && curr->tid != thread) {
         curr = curr->next;
     }
+    int error = !curr ? ESRCH : curr->detached || curr->joining ? EINVAL :
+                curr == get_current_thread() ? EDEADLK : 0;
+    if (!error) curr->joining = 1;
     __sync_lock_release(&g_list_lock);
-
-    if (!curr)
-        return ESRCH;
-    if (curr->detached)
-        return EINVAL;
+    if (error) return error;
 
     /* Wait on clear_child_tid futex until the child thread exits.
      * Atomic snapshot + value-checked wait: the kernel clears the word then
@@ -274,9 +302,8 @@ int pthread_join(pthread_t thread, void **retval) {
     }
     __sync_lock_release(&g_list_lock);
 
-    if (curr->stack_base)
-        free(curr->stack_base);
-    free(curr);
+    release_thread(curr);
+    reap_detached();
 
     return 0;
 }
@@ -291,12 +318,11 @@ int pthread_detach(pthread_t thread) {
     while (curr && curr->tid != thread) {
         curr = curr->next;
     }
-    if (curr) {
-        curr->detached = 1;
-    }
+    int error = !curr ? ESRCH : curr->joining || curr->detached ? EINVAL : 0;
+    if (!error) curr->detached = 1;
     __sync_lock_release(&g_list_lock);
-
-    return curr ? 0 : ESRCH;
+    if (!error) reap_detached();
+    return error;
 }
 
 pthread_t pthread_self(void) {
@@ -503,18 +529,14 @@ int pthread_cancel(pthread_t thread) {
     while (curr && curr->tid != thread) {
         curr = curr->next;
     }
+    if (curr) __atomic_store_n(&curr->cancel_pending, 1, __ATOMIC_RELEASE);
     __sync_lock_release(&g_list_lock);
-
-    if (!curr)
-        return ESRCH;
-
-    curr->cancel_pending = 1;
-    return 0;
+    return curr ? 0 : ESRCH;
 }
 
 void pthread_testcancel(void) {
     pthread_internal_t *self = get_current_thread();
-    if (self->cancel_pending && self->cancel_state == PTHREAD_CANCEL_ENABLE) {
+    if (__atomic_load_n(&self->cancel_pending, __ATOMIC_ACQUIRE) && self->cancel_state == PTHREAD_CANCEL_ENABLE) {
         pthread_exit(PTHREAD_CANCELED);
     }
 }
@@ -525,45 +547,31 @@ typedef struct {
 } tls_index;
 
 void *__tls_get_addr(tls_index *ti) {
-    if (!g_pthreads_initialized) {
-        pthread_init_main_thread();
-    }
     pthread_internal_t *t = get_current_thread();
-    if (!ti)
-        return t;
-
-    unsigned long mod = ti->ti_module;
-    if (mod >= MAX_TLS_MODULES)
-        mod = 0;
-
-    if (!t->dtv[mod]) {
-        size_t memsz = 0;
-        size_t filesz = 0;
-        uintptr_t img = 0;
-
-        if (mod < MAX_TLS_MODULES && __szpont_tls_modules[mod].memsz > 0) {
-            memsz = __szpont_tls_modules[mod].memsz;
-            filesz = __szpont_tls_modules[mod].filesz;
-            img = __szpont_tls_modules[mod].image;
-        }
-
-        size_t alloc_sz = (memsz > 0) ? memsz : 4096;
-        alloc_sz = (alloc_sz + 15) & ~15ULL;
-
-        void *block = calloc(1, alloc_sz);
-        if (!block) {
-            block = t->static_tls[mod];
-            memset(block, 0, sizeof(t->static_tls[mod]));
-        }
-
-        if (img && filesz > 0 && block) {
-            memcpy(block, (const void *)img, filesz);
-        }
-
-        t->dtv[mod] = block;
+    tls_tcb_t *tp = t->tp;
+    if (!ti) return tp;
+    size_t mod = ti->ti_module;
+    if (mod >= MAX_TLS_MODULES) return NULL;
+    if (mod && mod <= tp->layout->count) {
+        if (ti->ti_offset > tp->layout->modules[mod].memsz) return NULL;
+        return (char *)tp->dtv[mod] + ti->ti_offset;
     }
-
-    return (void *)((uintptr_t)t->dtv[mod] + ti->ti_offset);
+    if (mod >= 64) return NULL;
+    const szpont_tls_module_t *m = &__szpont_tls_modules[mod];
+    if (!m->memsz && tp->layout != &legacy_layout) return NULL;
+    size_t size = m->memsz ? m->memsz : 4096;
+    if (ti->ti_offset > size) return NULL;
+    if (!tp->dtv[mod]) {
+        size_t a = m->align ? m->align : 16;
+        if ((a & (a - 1)) || size > SIZE_MAX - (a - 1) || m->filesz > size) return NULL;
+        void *raw = calloc(1, size + a - 1);
+        if (!raw) return NULL;
+        t->dynamic[mod] = raw;
+        void *block = (void *)(((uintptr_t)raw + a - 1) & ~(a - 1));
+        if (m->filesz) memcpy(block, (void *)m->image, m->filesz);
+        tp->dtv[mod] = block;
+    }
+    return (char *)tp->dtv[mod] + ti->ti_offset;
 }
 
 int pthread_setname_np(pthread_t thread, const char *name) {
@@ -577,14 +585,12 @@ int pthread_setname_np(pthread_t thread, const char *name) {
     while (curr && curr->tid != thread) {
         curr = curr->next;
     }
+    if (curr) {
+        strncpy(curr->name, name, sizeof(curr->name) - 1);
+        curr->name[sizeof(curr->name) - 1] = '\0';
+    }
     __sync_lock_release(&g_list_lock);
-
-    if (!curr)
-        return ESRCH;
-
-    strncpy(curr->name, name, sizeof(curr->name) - 1);
-    curr->name[sizeof(curr->name) - 1] = '\0';
-    return 0;
+    return curr ? 0 : ESRCH;
 }
 
 int pthread_getname_np(pthread_t thread, char *name, size_t len) {
@@ -598,13 +604,11 @@ int pthread_getname_np(pthread_t thread, char *name, size_t len) {
     while (curr && curr->tid != thread) {
         curr = curr->next;
     }
+    if (curr) {
+        strncpy(name, curr->name[0] ? curr->name : "thread", len - 1);
+        name[len - 1] = '\0';
+    }
     __sync_lock_release(&g_list_lock);
-
-    if (!curr)
-        return ESRCH;
-
-    strncpy(name, curr->name[0] ? curr->name : "thread", len - 1);
-    name[len - 1] = '\0';
-    return 0;
+    return curr ? 0 : ESRCH;
 }
 

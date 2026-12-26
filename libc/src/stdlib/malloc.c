@@ -390,14 +390,14 @@ size_t malloc_usable_size(void *ptr) {
     return block->size;
 }
 
-extern void __execute_atexit(void);
 extern void __cxa_finalize(void *dso);
 extern void __libc_fini_array(void);
+extern void __pthread_run_destructors(void);
 
 void exit(int status) {
+    __pthread_run_destructors();
     __cxa_finalize(NULL);
     __libc_fini_array();
-    __execute_atexit();
     _exit(status);
 }
 

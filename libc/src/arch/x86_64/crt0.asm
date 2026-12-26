@@ -48,6 +48,9 @@ _start:
     push rdi
     sub rsp, 8            ; Align stack to 16 bytes for call
 
+    ; Native ld.so registered its SysV finalizer before running constructors.
+    cmp r8d, 0x535a4c44
+    je .ready
     ; Call _init if present (runs crtbegin frame_dummy)
     mov rax, [_init wrt ..gotpc]
     test rax, rax
@@ -69,6 +72,7 @@ _start:
     lea rcx, [__preinit_array_end]
     call __libc_init_array wrt ..plt
 
+.ready:
     add rsp, 8
     pop rdi
     pop rsi

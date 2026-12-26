@@ -247,10 +247,10 @@ $(BUILD_DIR)/userland/bin/cpptest.o: $(ROOT_DIR)/userland/bin/cpptest.cpp | $(SY
 	@echo "  [CXX] $<"
 	@$(CXX) $(USER_CXXFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/cpptest.d -c $< -o $@
 
-$(ROOTFS_DIR)/usr/tbin/cpptest: $(BUILD_DIR)/userland/bin/cpptest.o $(CRT0_O) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
+$(ROOTFS_DIR)/usr/tbin/cpptest: $(BUILD_DIR)/userland/bin/cpptest.o $(CRT0_O) $(CRTI_O) $(CRTN_O) $(ROOT_DIR)/userland/bin/Makefile $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(SYSROOT_DIR)$(LDSO_PATH)
 	@mkdir -p $(ROOTFS_DIR)/usr/tbin
 	@echo "  [LD]  $@"
-	@$(CC) $(USER_CXX_LDFLAGS) $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $< $$($(CC) -print-file-name=crtend.o) $(CRTN_O) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lstdc++ -lm -lc -o $@
+	@$(CC) $(USER_CXX_LDFLAGS) -Wl,--dynamic-linker=$(LDSO_PATH),-z,now,-z,relro $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $< $$($(CC) -print-file-name=crtend.o) $(CRTN_O) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lstdc++ -lm -lc -o $@
 	@chmod +x $@
 
 # Native SzpontUI C++ Showcase Application

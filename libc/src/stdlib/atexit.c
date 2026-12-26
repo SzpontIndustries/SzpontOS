@@ -1,21 +1,12 @@
 #include <stdlib.h>
 
-#define MAX_ATEXIT 32
-static void (*g_atexit_funcs[MAX_ATEXIT])(void);
-static int g_atexit_count = 0;
+extern int __cxa_atexit(void (*destructor)(void *), void *arg, void *dso);
 
-int atexit(void (*function)(void)) {
-    if (!function || g_atexit_count >= MAX_ATEXIT)
-        return -1;
-    g_atexit_funcs[g_atexit_count++] = function;
-    return 0;
+static void invoke(void *arg) {
+    ((void (*)(void))arg)();
 }
 
-void __execute_atexit(void) {
-    while (g_atexit_count > 0) {
-        g_atexit_count--;
-        if (g_atexit_funcs[g_atexit_count]) {
-            g_atexit_funcs[g_atexit_count]();
-        }
-    }
+/* C and C++ callbacks share one reverse registration order. */
+int atexit(void (*function)(void)) {
+    return function ? __cxa_atexit(invoke, (void *)function, NULL) : -1;
 }

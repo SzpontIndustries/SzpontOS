@@ -3,6 +3,11 @@
 include $(ROOT_DIR)/mk/argon2.mk
 $(SYSROOT_STAMP): $(ARGON_INPUTS)
 
+# Autotools and Meson set CC/CXX to the wrappers themselves. Pass the actual
+# drivers separately, including when reusing a configured port build tree.
+export SZPONT_CC := $(CC_RAW)
+export SZPONT_CXX := $(CXX_RAW)
+
 # ==============================================================================
 # Git submodules guard (single-shot fix): cryptic "No rule to make target
 # `third_party/*/configure'" meant empty submodule dirs. Fail fast with a

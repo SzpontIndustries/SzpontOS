@@ -2,6 +2,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 SZPONT_BUILD_DIR="${SZPONT_BUILD_DIR:-$ROOT_DIR/build}"
+compiler="${SZPONT_CXX:-$(command -v x86_64-elf-g++ || command -v x86_64-linux-gnu-g++ || echo g++)}"
 
 filtered_args=()
 has_shared=0
@@ -18,7 +19,7 @@ for arg in "$@"; do
 done
 
 if [ "$has_shared" -eq 1 ]; then
-    exec x86_64-elf-g++ "${filtered_args[@]}" -nostartfiles "$SZPONT_BUILD_DIR/sysroot/usr/lib/dso_handle.o" -Wl,-shared -Wl,-z,undefs
+    exec "$compiler" "${filtered_args[@]}" -nostartfiles "$SZPONT_BUILD_DIR/sysroot/usr/lib/dso_handle.o" -Wl,-shared -Wl,-z,undefs
 else
-    exec x86_64-elf-g++ "${filtered_args[@]}"
+    exec "$compiler" "${filtered_args[@]}"
 fi

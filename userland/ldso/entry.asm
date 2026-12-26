@@ -2,6 +2,7 @@ bits 64
 default rel
 global _start
 extern ld_start
+extern ld_fini
 extern __ehdr_start
 ; Identify a standalone self-relocator to the legacy kernel ELF loader.
 section .note.szpontos note alloc noexec nowrite align=4
@@ -17,5 +18,6 @@ _start:
     call ld_start
     mov rsp, r12
     xor ebp, ebp
-    xor edx, edx
+    lea rdx, [rel ld_fini]   ; SysV rtld_fini
+    mov r8d, 0x535a4c44     ; distinguish legacy kernel entry
     jmp rax

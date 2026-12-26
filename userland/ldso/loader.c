@@ -5,6 +5,7 @@
 #include <sys/syscall.h>
 #include <sys/stat.h>
 #include "cache.h"
+#include "../../libc/src/pthread/tls.h"
 
 typedef uintptr_t Word;
 enum { PAGE = 4096, MAX_PH = 128, MAX_OBJECTS = 64, MAX_IMAGE = 256 << 20,
@@ -63,6 +64,7 @@ typedef struct Version {
     struct Version *next;
 } Version;
 
+typedef struct { const Word *items; Word count; } Array;
 typedef struct Object {
     Word base, nph, ndyn, nsym, strsz;
     const Elf64_Phdr *ph;
@@ -80,9 +82,17 @@ typedef struct Object {
     bool gnu;
     const Elf64_Rela *rela[2];
     Word count[2];
+    Array relr, preinit, init_array, fini_array;
+    Word init, fini, module;
+    const Elf64_Phdr *tls;
+    bool visited, indirect;
 } Object;
 
 static Object graph[MAX_OBJECTS];
+static Object *order[MAX_OBJECTS];
+static Word ordered, initialized;
+static tls_layout_t layout;
+static tls_tcb_t *initial_tp;
 static Word used;
 static struct { Object *from, *to; const char *alias; } edges[2048];
 static Word nedges;
@@ -233,12 +243,23 @@ static void versions(Object *o, Word addr, Word count, bool need) {
     }
 }
 
+static Array array(const Object *o, Word addr, Word bytes) {
+    check(!(bytes % sizeof(Word)) && !(addr % sizeof(Word)) && (addr || !bytes));
+    return (Array){bytes ? range(o, addr, bytes, PF_R) : 0, bytes / sizeof(Word)};
+}
+
 static void parse(Object *o) {
-    Word tags[DT_FLAGS + 1] = {0}, gnu = 0;
+    Word tags[DT_RELRENT + 1] = {0}, gnu = 0, seen = 0;
     Word ver[4] = {0}, vs = 0;
     bool rpath = false, runpath = false;
     for (Word i = 0; i < o->nph; ++i) {
         const Elf64_Phdr *p = o->ph + i;
+        if (p->p_type == PT_TLS) {
+            check(!o->tls && p->p_filesz <= p->p_memsz && p->p_memsz <= MAX_IMAGE &&
+                  p->p_align <= MAX_IMAGE && !(p->p_align & (p->p_align - 1)));
+            if (p->p_filesz) range(o, p->p_vaddr, p->p_filesz, PF_R);
+            o->tls = p;
+        }
         if (p->p_type != PT_DYNAMIC) continue;
         check(!o->dyn && p->p_filesz && !(p->p_filesz % sizeof(Elf64_Dyn)));
         o->dyn = range(o, p->p_vaddr, p->p_filesz, PF_R);
@@ -258,8 +279,13 @@ static void parse(Object *o) {
                 check(!ver[k] && d->d_un.d_val);
                 ver[k] = d->d_un.d_val;
             }
-            if ((Word)d->d_tag <= DT_FLAGS) tags[d->d_tag] = d->d_un.d_val;
-            check(d->d_tag != DT_TEXTREL && d->d_tag != 36 /* DT_RELR */);
+            if ((Word)d->d_tag <= DT_RELRENT && d->d_tag != DT_NEEDED) {
+                Word bit = 1UL << d->d_tag;
+                check(!(seen & bit));
+                seen |= bit;
+                tags[d->d_tag] = d->d_un.d_val;
+            }
+            check(d->d_tag != DT_TEXTREL);
         }
         check(o->ndyn < limit);
     }
@@ -290,15 +316,30 @@ static void parse(Object *o) {
             check(k < 2 || (v && (o->sym[i].st_shndx || v->provider)));
         }
     }
+    o->preinit = array(o, tags[DT_PREINIT_ARRAY], tags[DT_PREINIT_ARRAYSZ]);
+    o->init_array = array(o, tags[DT_INIT_ARRAY], tags[DT_INIT_ARRAYSZ]);
+    o->fini_array = array(o, tags[DT_FINI_ARRAY], tags[DT_FINI_ARRAYSZ]);
+    if (tags[DT_INIT]) o->init = (Word)range(o, tags[DT_INIT], 1, PF_X);
+    if (tags[DT_FINI]) o->fini = (Word)range(o, tags[DT_FINI], 1, PF_X);
+    Word packed = (1UL << DT_RELR) | (1UL << DT_RELRSZ) | (1UL << DT_RELRENT);
+    if (seen & packed) {
+        check((seen & packed) == packed && tags[DT_RELRENT] == sizeof(Word));
+        o->relr = array(o, tags[DT_RELR], tags[DT_RELRSZ]);
+    }
+    check(!(seen & (1UL << DT_RELAENT)) || tags[DT_RELAENT] == sizeof(Elf64_Rela));
     for (unsigned i = 0; i < 2; ++i) {
-        Word bytes = tags[i ? DT_PLTRELSZ : DT_RELASZ];
+        unsigned size_tag = i ? DT_PLTRELSZ : DT_RELASZ;
+        Word bytes = tags[size_tag], addr = tags[i ? DT_JMPREL : DT_RELA];
+        check(!addr || (seen & (1UL << size_tag)));
         if (!bytes) continue;
-        Word addr = tags[i ? DT_JMPREL : DT_RELA];
-        check(addr && !(bytes % sizeof(Elf64_Rela)) &&
+        check(addr && !(addr & 7) && !(bytes % sizeof(Elf64_Rela)) &&
               (i ? tags[DT_PLTREL] == DT_RELA : tags[DT_RELAENT] == sizeof(Elf64_Rela)));
         o->rela[i] = range(o, addr, bytes, PF_R);
         o->count[i] = bytes / sizeof(Elf64_Rela);
+        check(!o->relr.count || addr + bytes <= tags[DT_RELR] || tags[DT_RELR] + tags[DT_RELRSZ] <= addr);
     }
+    check(!o->count[0] || !o->count[1] || tags[DT_RELA] + tags[DT_RELASZ] <= tags[DT_JMPREL] ||
+          tags[DT_JMPREL] + tags[DT_PLTRELSZ] <= tags[DT_RELA]);
 }
 
 static void protect(Word start, Word end, int prot) {
@@ -306,7 +347,7 @@ static void protect(Word start, Word end, int prot) {
         fail("mprotect failed", 0);
 }
 
-static void finish(const Object *o) {
+static void permissions(const Object *o) {
     for (Word i = 0; i < o->nph; ++i) {
         const Elf64_Phdr *p = o->ph + i;
         if (p->p_type != PT_LOAD || !p->p_memsz) continue;
@@ -314,6 +355,9 @@ static void finish(const Object *o) {
                    (p->p_flags & PF_X ? PROT_EXEC : 0);
         protect(o->base + down(p->p_vaddr), o->base + up(p->p_vaddr + p->p_memsz), prot);
     }
+}
+
+static void relro(const Object *o) {
     for (Word i = 0; i < o->nph; ++i) {
         const Elf64_Phdr *p = o->ph + i;
         if (p->p_type != PT_GNU_RELRO || !p->p_memsz) continue;
@@ -566,7 +610,7 @@ static const Elf64_Sym *lookup(const Object *o, const char *name, const Version 
         const Elf64_Sym *s = o->sym + index;
         unsigned bind = ELF64_ST_BIND(s->st_info), visibility = s->st_other & 3;
         if ((!o->gnu || (chain | 1) == (hash | 1)) && s->st_shndx &&
-            (bind == STB_GLOBAL || bind == STB_WEAK) && (visibility == 0 || visibility == 3) &&
+            (bind == STB_GLOBAL || bind == STB_WEAK || bind == STB_GNU_UNIQUE) && (visibility == 0 || visibility == 3) &&
             equal(name, string(o, s->st_name)) && matches(o, index, wanted)) {
             if (bind != STB_WEAK) return s;
             if (!weak) weak = s;
@@ -590,11 +634,13 @@ static _Noreturn void missing(const Object *o, const char *name, const Version *
     __builtin_unreachable();
 }
 
-static Word resolve(const Object *o, const Elf64_Sym *ref, bool copy) {
+typedef struct { const Object *owner; const Elf64_Sym *symbol; } Definition;
+
+static Definition resolve(const Object *o, const Elf64_Sym *ref, bool copy) {
     unsigned tag = o->versym ? o->versym[ref - o->sym] & 0x7fff : 1;
     const Version *wanted = version(o, tag);
     if (!copy && ref->st_shndx && (!tag || ELF64_ST_BIND(ref->st_info) == STB_LOCAL || (ref->st_other & 3)))
-        return address(o, ref, false);
+        return (Definition){o, ref};
     const char *name = string(o, ref->st_name);
     const Elf64_Sym *best = 0;
     const Object *provider = 0;
@@ -611,9 +657,9 @@ static Word resolve(const Object *o, const Elf64_Sym *ref, bool copy) {
     }
     if (best) {
         check(!copy || (best->st_size >= ref->st_size && (best->st_other & 3) != 3));
-        return address(provider, best, copy);
+        return (Definition){provider, best};
     }
-    if (ELF64_ST_BIND(ref->st_info) == STB_WEAK) return 0;
+    if (ELF64_ST_BIND(ref->st_info) == STB_WEAK) return (Definition){0};
     missing(o, name, wanted);
 }
 
@@ -645,9 +691,144 @@ static void verify_versions(const Object *o) {
     }
 }
 
-enum Phase { BOOTSTRAP, RELATIVE, SYMBOLS, COPIES };
+/* Mark on entry to cut cycles. Postorder is independent of BFS symbol scope. */
+static void visit(Object *o) {
+    if (o->visited) return;
+    o->visited = true;
+    for (Word i = 0; i < nedges; ++i)
+        if (edges[i].from == o) visit(edges[i].to);
+    order[ordered++] = o;
+}
 
-static void relocate(const Object *o, enum Phase phase) {
+static void assign_tls(Object *o) {
+    const Elf64_Phdr *p = o->tls;
+    if (!p) return;
+    Word a = p->p_align ? p->p_align : 1;
+    Word residue = p->p_vaddr & (a - 1);
+    /* The executable must be first: local-exec offsets are link-time constants. */
+    layout.size = ((layout.size + p->p_memsz + residue + a - 1) & ~(a - 1)) - residue;
+    check(layout.size <= MAX_IMAGE);
+    if (a > layout.align) layout.align = a;
+    o->module = ++layout.count;
+    layout.offset[o->module] = layout.size;
+    layout.modules[o->module] = (szpont_tls_module_t){o->base + p->p_vaddr, p->p_filesz, p->p_memsz, a};
+}
+
+void ld_fini(void);
+
+static void start_tls(char **env, const unsigned char *random) {
+    long mem = call(SYS_mmap, 0, tls_bytes(&layout), PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem < 0) fail("cannot allocate initial TLS", 0);
+    tls_tcb_t *tp = tls_install((void *)mem, &layout);
+    initial_tp = tp;
+    if (random) for (unsigned i = 1; i < sizeof(Word); ++i)
+        tp->stack_guard |= (Word)random[i] << (8 * i);
+    check(!call(SYS_arch_prctl, 0x1002 /* ARCH_SET_FS */, (Word)tp, 0, 0, 0, 0));
+    for (Word i = 1; i < used; ++i) {
+        Object *o = graph + i;
+        if (!o->soname || !equal(o->soname, "libc.so")) continue;
+        const Elf64_Sym *s = lookup(o, "__szpont_tls_start", 0);
+        if (s) {
+            void (*start)(tls_tcb_t *, char **, void (*)(void)) = range(o, s->st_value, 1, PF_X);
+            start(tp, env, ld_fini);
+        }
+    }
+}
+
+/* The freestanding libgcc unwinder has no dl_iterate_phdr backend. GCC's
+ * hosted crtbegin assumes one, so publish GNU ld's PC-relative frame lists. */
+static void register_frames(void) {
+    void (*reg)(const void *) = 0;
+    for (Word i = 1; i < used && !reg; ++i) {
+        const Object *o = graph + i;
+        const Elf64_Sym *s = lookup(o, "__register_frame", 0);
+        if (s && ELF64_ST_TYPE(s->st_info) == STT_FUNC) reg = range(o, s->st_value, 1, PF_X);
+    }
+    if (!reg) return;
+    for (Word i = 0; i < used; ++i) {
+        const Object *o = graph + i;
+        for (Word j = 0; j < o->nph; ++j) {
+            const Elf64_Phdr *p = o->ph + j;
+            if (p->p_type != PT_GNU_EH_FRAME || p->p_filesz < 8) continue;
+            const unsigned char *h = range(o, p->p_vaddr, 8, PF_R);
+            if (h[0] != 1 || h[1] != 0x1b) continue; /* DW_EH_PE_pcrel | sdata4 */
+            int32_t delta;
+            __builtin_memcpy(&delta, h + 4, sizeof(delta));
+            Word pos = p->p_vaddr + 4 + delta;
+            const void *frames = range(o, pos, 4, PF_R);
+            for (;;) {
+                uint32_t bytes;
+                __builtin_memcpy(&bytes, range(o, pos, 4, PF_R), 4);
+                if (!bytes) break;
+                check(bytes >= 4 && bytes < MAX_IMAGE);
+                range(o, pos, 4UL + bytes, PF_R);
+                pos += 4UL + bytes;
+            }
+            reg(frames);
+        }
+    }
+}
+
+static void *target(const Object *o, Word offset, Word bytes) {
+    Word dst = (Word)range(o, offset, bytes, PF_W);
+    /* Relocations must not change records still to be interpreted. */
+    Word start = (Word)o->relr.items;
+    check(dst + bytes <= start || dst >= start + o->relr.count * sizeof(Word));
+    for (unsigned i = 0; i < 2; ++i) {
+        start = (Word)o->rela[i];
+        check(dst + bytes <= start || dst >= start + o->count[i] * sizeof(Elf64_Rela));
+    }
+    return (void *)dst;
+}
+
+static void packed_relative(const Object *o) {
+    Word cursor = 0;
+    for (Word i = 0; i < o->relr.count; ++i) {
+        Word entry = o->relr.items[i];
+        if (!(entry & 1)) {
+            check(!(entry & 7) && entry >= cursor && entry + 8 > entry);
+            Word *dst = target(o, entry, sizeof(Word));
+            *dst += o->base;
+            cursor = entry + 8;
+        } else {
+            check(cursor && cursor + 63 * 8 > cursor);
+            for (Word bits = entry >> 1; bits; bits &= bits - 1) {
+                Word *dst = target(o, cursor + 8 * __builtin_ctzl(bits), sizeof(Word));
+                *dst += o->base;
+            }
+            cursor += 63 * 8;
+        }
+    }
+}
+
+static Word tls_value(Definition d, Word type, Word addend) {
+    if (!d.owner) return type == R_X86_64_DTPMOD64 ? 0 : addend;
+    Word id = d.owner->module;
+    check(id && (!d.symbol || ELF64_ST_TYPE(d.symbol->st_info) == STT_TLS));
+    if (type == R_X86_64_DTPMOD64) return id;
+    Word value = d.symbol ? d.symbol->st_value : 0;
+    check(value <= layout.modules[id].memsz &&
+          (!d.symbol || d.symbol->st_size <= layout.modules[id].memsz - value));
+    return value + addend - (type == R_X86_64_TPOFF64 ? layout.offset[id] : 0);
+}
+
+enum Phase { BOOTSTRAP, RELATIVE, SYMBOLS, COPIES, IFUNCS, IRELATIVES };
+
+/* A resolver can itself initialize a pointer in .tdata. Mirror only that
+ * slot, preserving other TLS writes made by resolvers on the initial TP. */
+static void store_indirect(const Object *o, Word *dst, Word value) {
+    __builtin_memcpy(dst, &value, sizeof(value));
+    if (!o->module) return;
+    const szpont_tls_module_t *m = &layout.modules[o->module];
+    Word offset = (Word)dst - m->image;
+    if (m->filesz >= sizeof(value) && offset <= m->filesz - sizeof(value))
+        __builtin_memcpy((char *)initial_tp->dtv[o->module] + offset, &value, sizeof(value));
+}
+
+static void relocate(Object *o, enum Phase phase) {
+    if (phase <= RELATIVE) packed_relative(o);
+    if (phase == IFUNCS && !o->indirect) return;
     for (unsigned table = 0; table < 2; ++table) {
         for (Word i = 0; i < o->count[table]; ++i) {
             const Elf64_Rela *r = &o->rela[table][i];
@@ -656,28 +837,74 @@ static void relocate(const Object *o, enum Phase phase) {
             if (type == R_X86_64_RELATIVE) {
                 if (phase == BOOTSTRAP || phase == RELATIVE) {
                     check(index == 0);
-                    Word *dst = range(o, r->r_offset, sizeof(Word), PF_W);
+                    Word *dst = target(o, r->r_offset, sizeof(Word));
                     *dst = o->base + r->r_addend;
                 }
                 continue;
             }
             check(phase != BOOTSTRAP);
+            if (type == R_X86_64_IRELATIVE) {
+                check(!index);
+                Word *dst = target(o, r->r_offset, sizeof(Word));
+                Word (*fn)(void) = range(o, r->r_addend, 1, PF_X);
+                if (phase == IRELATIVES) store_indirect(o, dst, fn());
+                continue;
+            }
             bool copy = type == R_X86_64_COPY;
-            if (phase != (copy ? COPIES : SYMBOLS)) continue;
+            if (copy ? phase != COPIES : (phase != SYMBOLS && phase != IFUNCS)) continue;
             check(index < o->nsym);
             const Elf64_Sym *ref = o->sym + index;
+            Definition d = index ? resolve(o, ref, copy) : (Definition){o, 0};
+            unsigned kind = d.symbol ? ELF64_ST_TYPE(d.symbol->st_info) : STT_NOTYPE;
             if (copy) {
-                check(o == graph && index && ref->st_value == r->r_offset);
-                unsigned char *dst = range(o, r->r_offset, ref->st_size, PF_W);
-                const unsigned char *src = (void *)resolve(o, ref, true);
+                check(o == graph && index && ref->st_value == r->r_offset && kind != STT_TLS && kind != STT_GNU_IFUNC);
+                unsigned char *dst = target(o, r->r_offset, ref->st_size);
+                const unsigned char *src = d.symbol ? (void *)address(d.owner, d.symbol, true) : 0;
                 for (Word j = 0; j < ref->st_size; ++j) dst[j] = src ? src[j] : 0;
             } else {
+                Word *dst = target(o, r->r_offset, sizeof(Word));
+                if (type == R_X86_64_DTPMOD64 || type == R_X86_64_DTPOFF64 || type == R_X86_64_TPOFF64) {
+                    if (phase == SYMBOLS) *dst = tls_value(d, type, r->r_addend);
+                    continue;
+                }
                 check(type == R_X86_64_64 || type == R_X86_64_GLOB_DAT || type == R_X86_64_JUMP_SLOT);
-                Word *dst = range(o, r->r_offset, sizeof(Word), PF_W);
-                Word value = index ? resolve(o, ref, false) : 0;
-                *dst = type == R_X86_64_64 ? value + r->r_addend : value;
+                check(kind != STT_TLS);
+                Word value = 0;
+                if (kind == STT_GNU_IFUNC) {
+                    Word (*fn)(void) = range(d.owner, d.symbol->st_value, 1, PF_X);
+                    o->indirect = true;
+                    if (phase != IFUNCS) continue;
+                    value = fn();
+                } else if (phase == IFUNCS) continue;
+                else if (d.symbol) value = address(d.owner, d.symbol, false);
+                if (type == R_X86_64_64) value += r->r_addend;
+                if (phase == IFUNCS) store_indirect(o, dst, value);
+                else __builtin_memcpy(dst, &value, sizeof(value));
             }
         }
+    }
+}
+
+static void callback(Word fn, Word argc, const Word *argv, const Word *env) {
+    if (!fn || fn == (Word)-1) return;
+    for (Word i = 0; i < used; ++i) {
+        const Object *o = graph + i;
+        for (Word j = 0; j < o->nph; ++j) {
+            const Elf64_Phdr *p = o->ph + j;
+            if (p->p_type == PT_LOAD && (p->p_flags & PF_X) && fn - o->base - p->p_vaddr < p->p_memsz) {
+                ((void (*)(Word, const Word *, const Word *))fn)(argc, argv, env);
+                return;
+            }
+        }
+    }
+    fail("invalid initializer or finalizer", 0);
+}
+
+void ld_fini(void) {
+    while (initialized) {
+        Object *o = order[--initialized];
+        for (Word j = o->fini_array.count; j; --j) callback(o->fini_array.items[j-1], 0, 0, 0);
+        callback(o->fini, 0, 0, 0);
     }
 }
 
@@ -725,7 +952,8 @@ Word ld_start(const Word *stack, Word base) {
     Object self = {.base = base, .ph = (void *)(base + h->e_phoff), .nph = h->e_phnum};
     parse(&self);
     relocate(&self, BOOTSTRAP);
-    finish(&self);
+    permissions(&self);
+    relro(&self);
 
     char uts[512];
     linux_stat = !call(SYS_uname, (Word)uts, 0, 0, 0, 0, 0) && equal(uts, "Linux");
@@ -761,8 +989,25 @@ Word ld_start(const Word *stack, Word base) {
         call(SYS_exit, 0, 0, 0, 0, 0, 0);
         __builtin_unreachable();
     }
+    visit(graph);
+    layout.align = 16;
+    for (Word i = 0; i < used; ++i) assign_tls(graph + i);
     for (enum Phase phase = RELATIVE; phase <= COPIES; ++phase)
         for (Word i = 0; i < used; ++i) relocate(graph + i, phase);
-    for (Word i = 0; i < used; ++i) finish(graph + i);
+    for (Word i = 0; i < used; ++i) permissions(graph + i);
+    const Word *env = argv + argc + 1;
+    start_tls((char **)env, (const unsigned char *)aux[AT_RANDOM]);
+    for (Word i = 0; i < ordered; ++i) {
+        relocate(order[i], IFUNCS);
+        relocate(order[i], IRELATIVES);
+    }
+    for (Word i = 0; i < used; ++i) relro(graph + i);
+    register_frames();
+    for (Word j = 0; j < graph->preinit.count; ++j) callback(graph->preinit.items[j], argc, argv, env);
+    while (initialized < ordered) {
+        Object *o = order[initialized++];
+        callback(o->init, argc, argv, env);
+        for (Word j = 0; j < o->init_array.count; ++j) callback(o->init_array.items[j], argc, argv, env);
+    }
     return aux[AT_ENTRY];
 }
