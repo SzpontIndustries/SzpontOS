@@ -352,7 +352,7 @@ private:
         refresh_panel();
         if (!autostarted_) {
             autostarted_ = true;
-            for (const auto &command : config_.autostart) launch(command);
+            for (const auto &command : config_.autostart) launch(command, false);
         }
     }
 
@@ -574,26 +574,30 @@ private:
         focus_popup(*install_prompt_);
     }
 
-    void launch(const XdgApp &app) {
+    void launch(const XdgApp &app, bool interactive = true) {
         if (logout_ != Logout::Idle) return show_remaining(true);
         if (app.desktop_file == "/usr/share/applications/szpontinstall-gui.desktop" &&
             getenv("SZPONT_LIVE_INSTALLER")) return request_installer();
         auto pid = app.launch(config_.terminal);
-        if (pid > 0) children_.push_back(pid);
+        if (pid > 0) {
+            children_.push_back(pid);
+            if (interactive) wm_.expect_launch(app.id, app.startup_class);
+        }
         else panel_.report("Could not start " + app.name, "Nie udało się uruchomić: " + app.name);
     }
 
-    void launch(const std::string &id) {
+    void launch(const std::string &id, bool interactive = true) {
         if (const auto *app = XdgRegistry::find_by_id(*apps_, id)) {
             if (id != "szponterm" || config_.terminal == "/usr/bin/szponterm") {
-                launch(*app);
+                launch(*app, interactive);
                 return;
             }
         }
         XdgApp fallback;
+        fallback.id = id;
         fallback.name = id;
         fallback.exec = id == "szponterm" ? config_.terminal : id;
-        launch(fallback);
+        launch(fallback, interactive);
     }
 
     void pin_app(const std::string &id, bool pin) {

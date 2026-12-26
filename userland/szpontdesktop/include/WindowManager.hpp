@@ -50,6 +50,7 @@ struct ClientWindow {
     ClientWindow *owner{nullptr};
     bool dialog{false};
     bool modal{false};
+    bool attention{false};
     CloseRequest logout_request{CloseRequest::Pending};
     CloseWatch close_watch;
 };
@@ -63,7 +64,8 @@ public:
     bool handle_event(const XEvent &event);
 
     void minimize_window(ClientWindow *window);
-    void activate_window(ClientWindow *window);
+    void activate_window(ClientWindow *window, Time time = CurrentTime);
+    void expect_launch(const std::string &id, const std::string &startup_class);
     void close_window(ClientWindow *window, Time timestamp = CurrentTime);
     ClientWindow *expired_close(uint64_t serial = 0);
     void resolve_close(uint64_t serial, RecoveryAction action);
@@ -75,7 +77,8 @@ public:
     bool force_logout(uint64_t reviewed_revision);
     ClientWindow *focused_client() const { return focused_; }
     ClientWindow *family_root(ClientWindow *window) const;
-    void activate_family(ClientWindow *root);
+    ClientWindow *attention_target(ClientWindow *root) const;
+    void activate_family(ClientWindow *root, Time time = CurrentTime);
     const std::vector<std::unique_ptr<ClientWindow>> &clients() const { return clients_; }
 
     std::function<void()> on_windows_changed;
@@ -84,6 +87,13 @@ public:
     std::function<void(int index)> on_quick_launch;
 
 private:
+    uint32_t server_time();
+    bool user_time(Window client, uint32_t &time) const;
+    bool request_activation(ClientWindow &window, long source, uint32_t time, Window requester);
+    void map_client(ClientWindow &window);
+    ClientWindow *family_target(ClientWindow *root) const;
+    bool focus_client(ClientWindow *window, uint32_t time);
+    void set_attention(ClientWindow &window, bool attention);
     bool send_delete(ClientWindow &window, Time timestamp = CurrentTime, bool *ping = nullptr);
     void watch_close(ClientWindow &window, bool sent, bool ping);
     void cancel_blocked_closes();
@@ -127,6 +137,9 @@ private:
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
     std::vector<ClientWindow *> recent_;
     ClientWindow *focused_{nullptr};
+    uint32_t last_action_{};
+    uint32_t launch_time_{};
+    std::string launch_id_, launch_class_;
     ClientWindow *dragging_{nullptr};
     SzpontUI::Point drag_start_;
     SzpontUI::Rect drag_origin_;

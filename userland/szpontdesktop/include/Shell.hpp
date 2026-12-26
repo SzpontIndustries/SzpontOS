@@ -74,6 +74,7 @@ private:
         std::string id, name, icon;
         bool pinned{false};
         std::vector<WindowId> windows;
+        bool attention{false};
     };
 
     class GroupMenu final : public SzpontUI::Window {

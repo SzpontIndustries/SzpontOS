@@ -246,6 +246,7 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog a
             item = std::prev(items_.end());
         }
         item->windows.push_back({root->client, root->frame});
+        if (wm_.attention_target(root)) item->attention = true;
     }
 
     int margin_x = ui_px(12);
@@ -386,6 +387,11 @@ void PanelWindow::on_paint(Painter &painter) {
 
         int iy = cell.y + (cell.height - side) / 2 - ui_px(1);
         painter.draw_bitmap({cell.x + (cell.width - side) / 2, iy}, app_icon(item.icon, item.id, side));
+        if (item.attention) {
+            int dot = ui_px(8);
+            painter.fill_rounded_rect({cell.right() - dot - ui_px(2), cell.y + ui_px(2), dot, dot},
+                                      dot / 2, theme.accent());
+        }
 
         if (active) {
             int pw = ui_px(18), ph = ui_px(3);
@@ -503,7 +509,7 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
         const auto &cell = item_rects_[index - first_];
         group_.open(item, pos().x + cell.x + cell.width / 2);
     } else if (auto *root = action_target(item.windows.front())) {
-        if (root == wm_.family_root(wm_.focused_client())) wm_.minimize_window(root);
+        if (!item.attention && root == wm_.family_root(wm_.focused_client())) wm_.minimize_window(root);
         else wm_.activate_family(root);
     }
 }
@@ -597,6 +603,7 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
         if (opening ? root == active : id == previous) selected = static_cast<int>(rows_.size());
         rows_.push_back(id);
         entries.push_back({root->title.empty() ? heading_ : root->title,
+                           wm.attention_target(root) ? shell_text("Needs attention", "Wymaga uwagi") :
                            root->minimized ? shell_text("Minimized", "Zminimalizowane") :
                            root == active ? shell_text("Active", "Aktywne") : "", item.icon});
     }

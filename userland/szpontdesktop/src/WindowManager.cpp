@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 
 namespace SzpontDesktop {
 using SzpontUI::Rect;
@@ -24,6 +25,9 @@ using SzpontUI::Symbol;
 using SzpontUI::ui_px;
 
 namespace {
+// X timestamps wrap every 2^32 milliseconds, even on LP64.
+bool later(uint32_t a, uint32_t b) { return static_cast<int32_t>(a - b) > 0; }
+
 int redirect_error = 0;
 int claim_error(Display *, XErrorEvent *event) { redirect_error = event->error_code; return 0; }
 
@@ -158,6 +162,7 @@ bool WindowManager::initialize() {
     for (const char *item : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
                              "_NET_CLIENT_LIST_STACKING", "_NET_RESTACK_WINDOW",
                              "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
+                             "_NET_WM_USER_TIME", "_NET_WM_USER_TIME_WINDOW", "_NET_WM_STATE_DEMANDS_ATTENTION",
                               "_NET_CURRENT_DESKTOP", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
                               "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN",
                               "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MODAL",
@@ -207,7 +212,7 @@ bool WindowManager::initialize() {
             XWindowAttributes attributes{};
             if (children[i] != check_window_ && XGetWindowAttributes(display_, children[i], &attributes) &&
                 attributes.map_state == IsViewable && !attributes.override_redirect)
-                activate_window(manage(children[i]));
+                if (auto *window = manage(children[i])) map_client(*window);
         }
     }
     if (children) XFree(children);
@@ -424,7 +429,8 @@ ClientWindow *WindowManager::manage(Window id) {
     refresh_relationships();
     configure(*client, geometry);
     XMapWindow(display_, id);
-    XMapWindow(display_, client->frame);
+    client->minimized = family_root(client)->minimized;
+    if (!client->minimized) XMapWindow(display_, client->frame);
     publish_state(*client);
     return client;
 }
@@ -594,6 +600,7 @@ void WindowManager::publish_state(const ClientWindow &window) {
     }
     if (window.placement == Placement::Fullscreen) states.push_back(atom("_NET_WM_STATE_FULLSCREEN"));
     if (window.modal) states.push_back(atom("_NET_WM_STATE_MODAL"));
+    if (window.attention) states.push_back(atom("_NET_WM_STATE_DEMANDS_ATTENTION"));
     XChangeProperty(display_, window.client, atom("_NET_WM_STATE"), XA_ATOM, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(states.data()), states.size());
     Atom state = atom("WM_STATE");
@@ -737,19 +744,139 @@ void WindowManager::align_family(ClientWindow &window) {
     }
 }
 
-void WindowManager::activate_family(ClientWindow *root) {
-    auto *target = active_target(root);
-    if (target == root) {
-        for (auto *candidate : recent_) {
-            if (family_root(candidate) == root) { target = candidate; break; }
-        }
-    }
-    activate_window(target);
+uint32_t WindowManager::server_time() {
+    // Only consume our own round trip, leaving close-watch clocks in the queue.
+    Atom clock = atom("_SZPONT_FOCUS_CLOCK");
+    struct ClockRequest { Window window; Atom atom; unsigned long serial; };
+    ClockRequest request{check_window_, clock, NextRequest(display_)};
+    XChangeProperty(display_, check_window_, clock, XA_INTEGER, 8, PropModeReplace, nullptr, 0);
+    XEvent event{};
+    XIfEvent(display_, &event, [](Display *, XEvent *e, XPointer arg) -> Bool {
+        const auto &r = *reinterpret_cast<ClockRequest *>(arg);
+        return e->type == PropertyNotify && !e->xproperty.send_event && e->xproperty.window == r.window &&
+               e->xproperty.atom == r.atom && e->xproperty.serial == r.serial;
+    }, reinterpret_cast<XPointer>(&request));
+    return event.xproperty.time;
 }
 
-void WindowManager::activate_window(ClientWindow *window) {
+bool WindowManager::user_time(Window client, uint32_t &time) const {
+    auto read = [&](Window id, Atom property, Atom type, uint32_t &value) {
+        Atom actual = None;
+        int format = 0;
+        unsigned long count = 0, remaining = 0;
+        unsigned char *data = nullptr;
+        bool ok = XGetWindowProperty(display_, id, property, 0, 1, False, type, &actual, &format,
+                                     &count, &remaining, &data) == Success && actual == type &&
+                  format == 32 && count == 1 && !remaining && data;
+        if (ok) value = *reinterpret_cast<unsigned long *>(data);
+        if (data) XFree(data);
+        return ok;
+    };
+    uint32_t helper = None;
+    Atom property = atom("_NET_WM_USER_TIME");
+    if (read(client, atom("_NET_WM_USER_TIME_WINDOW"), XA_WINDOW, helper) && helper &&
+        read(helper, property, XA_CARDINAL, time)) return true;
+    return read(client, property, XA_CARDINAL, time);
+}
+
+void WindowManager::expect_launch(const std::string &id, const std::string &startup_class) {
+    last_action_ = launch_time_ = server_time();
+    launch_id_ = id;
+    launch_class_ = startup_class;
+}
+
+void WindowManager::set_attention(ClientWindow &window, bool attention) {
+    if (&window == focused_) attention = false;
+    if (window.attention == attention) return;
+    window.attention = attention;
+    publish_state(window);
+    if (on_windows_changed) on_windows_changed();
+}
+
+bool WindowManager::request_activation(ClientWindow &window, long source, uint32_t time, Window requester) {
+    // EWMH: 2 is an explicit pager action; legacy (0) gets application policy.
+    if (source < 0 || source > 2) return false;
+    const bool pager = source == 2;
+    uint32_t hint = 0;
+    auto *target = active_target(&window);
+    if (!pager && user_time(window.client, hint)) {
+        if (!hint) return false;
+        if (!time) time = hint;
+    }
+    if (!pager && target != &window && user_time(target->client, hint) && !hint) return false;
+    if (!pager && requester && (!focused_ || focused_->client != requester)) return false;
+    if (!time && !pager && focused_ && &window != focused_ &&
+        !(window.owner && family_root(&window) == family_root(focused_))) return false;
+
+    const uint32_t now = server_time();
+    if (time) {
+        // Also consult input delivered directly to the foreground application.
+        uint32_t active_time = 0;
+        if (now - time > 10000 || (last_action_ && later(last_action_, time)) ||
+            (focused_ && user_time(focused_->client, active_time) && active_time &&
+             !later(active_time, now) && later(active_time, time))) return false;
+    }
+    return focus_client(target, time ? time : now);
+}
+
+void WindowManager::map_client(ClientWindow &window) {
+    // Native applications may not implement startup notification. Match only
+    // the next window of the explicitly launched app, never arbitrary maps.
+    uint32_t launch = 0;
+    if (launch_time_ && !window.app_id.empty() &&
+        (!strcasecmp(window.app_id.c_str(), launch_id_.c_str()) ||
+         !strcasecmp(window.app_id.c_str(), launch_class_.c_str()))) {
+        launch = launch_time_;
+        launch_time_ = 0;
+    }
+    if (request_activation(window, 1, launch, None)) return;
+    if (focused_ && family_root(&window) != family_root(focused_)) {
+        restack(window, focused_->frame, Below);
+    } else refresh_properties();
+}
+
+ClientWindow *WindowManager::attention_target(ClientWindow *root) const {
+    for (const auto &entry : clients_)
+        if (entry->attention && family_root(entry.get()) == root) return entry.get();
+    return nullptr;
+}
+
+ClientWindow *WindowManager::family_target(ClientWindow *root) const {
+    auto *target = active_target(root);
+    if (target != root) return target;
+    if (auto *attention = attention_target(root)) return attention;
+    for (auto *candidate : recent_)
+        if (family_root(candidate) == root) return candidate;
+    return root;
+}
+
+void WindowManager::activate_family(ClientWindow *root, Time time) {
+    activate_window(family_target(root), time);
+}
+
+void WindowManager::activate_window(ClientWindow *window, Time time) {
     window = active_target(window);
-    if (!window) return;
+    if (!window || focus_client(window, time ? time : server_time())) return;
+    // A no-input utility can still be shown and raised by the user.
+    set_minimized(family_root(window), false);
+    raise_family(window);
+    set_attention(*window, false);
+    refresh_properties();
+}
+
+bool WindowManager::focus_client(ClientWindow *window, uint32_t time) {
+    if (!window || !time) return false;
+    XWMHints *hints = XGetWMHints(display_, window->client);
+    const bool direct = !hints || !(hints->flags & InputHint) || hints->input;
+    if (hints) XFree(hints);
+    Atom *list = nullptr;
+    int count = 0;
+    Atom take_focus = atom("WM_TAKE_FOCUS");
+    const bool protocol = XGetWMProtocols(display_, window->client, &list, &count) && list &&
+                          std::find(list, list + count, take_focus) != list + count;
+    if (list) XFree(list);
+    if (!direct && !protocol) return false;
+    last_action_ = time;
     if (dragging_ && dragging_ != window) {
         XUngrabPointer(display_, CurrentTime);
         dragging_ = nullptr;
@@ -768,37 +895,36 @@ void WindowManager::activate_window(ClientWindow *window) {
     recent_.insert(recent_.begin(), window);
     raise_family(window);
 
-    XWMHints *hints = XGetWMHints(display_, window->client);
-    bool direct_focus = !hints || !(hints->flags & InputHint) || hints->input;
-    if (hints) XFree(hints);
-    if (direct_focus) XSetInputFocus(display_, window->client, RevertToPointerRoot, CurrentTime);
-    Atom *list = nullptr;
-    int count = 0;
-    if (XGetWMProtocols(display_, window->client, &list, &count)) {
-        Atom take_focus = atom("WM_TAKE_FOCUS");
-        if (std::find(list, list + count, take_focus) != list + count) {
-            XEvent event{};
-            event.xclient = {ClientMessage, 0, True, display_, window->client, atom("WM_PROTOCOLS"), 32, {}};
-            event.xclient.data.l[0] = take_focus;
-            event.xclient.data.l[1] = CurrentTime;
-            XSendEvent(display_, window->client, False, NoEventMask, &event);
-        }
-        if (list) XFree(list);
+    if (direct) XSetInputFocus(display_, window->client, RevertToPointerRoot, time);
+    if (protocol) {
+        XEvent event{};
+        event.xclient = {ClientMessage, 0, True, display_, window->client, atom("WM_PROTOCOLS"), 32, {}};
+        event.xclient.data.l[0] = take_focus;
+        event.xclient.data.l[1] = time;
+        XSendEvent(display_, window->client, False, NoEventMask, &event);
+    }
+    for (auto *entry = window; entry; entry = entry->owner) {
+        if (!entry->attention) continue;
+        entry->attention = false;
+        publish_state(*entry);
     }
     refresh_properties();
     XFlush(display_);
+    return true;
 }
 
 void WindowManager::focus_previous() {
-    auto item = std::find_if(recent_.begin(), recent_.end(), [](auto *window) { return !window->minimized; });
-    if (item != recent_.end()) activate_window(*item);
-    else {
-        for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it) {
-            if (!(*it)->minimized) { activate_window(*it); return; }
-        }
-        XSetInputFocus(display_, root_, RevertToPointerRoot, CurrentTime);
-        refresh_properties();
+    auto time = server_time();
+    for (auto *window : recent_)
+        if (!window->minimized && focus_client(active_target(window), time)) return;
+    for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it) {
+        auto *target = active_target(*it);
+        uint32_t hint = 0;
+        if (target->minimized || (user_time(target->client, hint) && !hint)) continue;
+        if (focus_client(target, time)) return;
     }
+    XSetInputFocus(display_, root_, RevertToPointerRoot, time);
+    refresh_properties();
 }
 
 void WindowManager::set_minimized(ClientWindow *root, bool minimized) {
@@ -991,7 +1117,8 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
     refresh_relationships();
     if (active && owner && !owner->minimized) {
         auto *root = family_root(owner);
-        activate_window(active_target(root) == root ? owner : root);
+        auto *target = active_target(root);
+        if (!focus_client(target == root ? owner : target, server_time())) focus_previous();
     }
     else if (active) focus_previous();
     else refresh_properties();
@@ -1027,10 +1154,14 @@ void WindowManager::start_drag(ClientWindow &window, const XButtonEvent &event, 
 }
 
 bool WindowManager::handle_event(const XEvent &event) {
+    if (!event.xany.send_event && (event.type == KeyPress || event.type == ButtonPress)) {
+        uint32_t stamp = event.type == KeyPress ? event.xkey.time : event.xbutton.time;
+        if (stamp && (!last_action_ || later(stamp, last_action_))) last_action_ = stamp;
+    }
     switch (event.type) {
         case MapRequest: {
             auto *window = manage(event.xmaprequest.window);
-            if (window) activate_window(window);
+            if (window) map_client(*window);
             else XMapWindow(display_, event.xmaprequest.window);
             return true;
         }
@@ -1074,12 +1205,25 @@ bool WindowManager::handle_event(const XEvent &event) {
         }
         case FocusIn: {
             auto *window = find(event.xfocus.window);
-            if (window && event.xfocus.mode == NotifyNormal && !window->minimized &&
-                active_target(window) != window) {
+            if (window && window != focused_ && !event.xfocus.send_event &&
+                event.xfocus.mode == NotifyNormal && event.xfocus.detail != NotifyPointer) {
                 Window actual = None;
                 int revert = 0;
                 XGetInputFocus(display_, &actual, &revert);
-                if (actual == window->client) activate_window(window);
+                // A globally active client may focus a child. Ignore queued
+                // notifications if focus has already moved elsewhere.
+                while (actual && actual != PointerRoot && actual != root_ && actual != window->client) {
+                    Window root, parent, *children = nullptr;
+                    unsigned count = 0;
+                    if (!XQueryTree(display_, actual, &root, &parent, &children, &count)) break;
+                    if (children) XFree(children);
+                    actual = parent;
+                }
+                if (actual == window->client) {
+                    auto time = server_time();
+                    if (!focused_ || !focus_client(focused_, time))
+                        XSetInputFocus(display_, root_, RevertToPointerRoot, time);
+                }
             }
             break;
         }
@@ -1140,14 +1284,14 @@ bool WindowManager::handle_event(const XEvent &event) {
                     if (!read_window_relationship(*window, event.xproperty.atom)) return true;
                     refresh_relationships();
                     auto *root = family_root(window);
-                    if (family_root(focused_) == root) activate_window(focused_);
-                    else {
-                        set_minimized(root, root->minimized);
-                        // A late WM_TRANSIENT_FOR can join an iconic family.
-                        // Repair it in place without raising it over other apps.
-                        align_family(*root);
-                        refresh_properties();
-                    }
+                    auto *target = active_target(focused_);
+                    if (family_root(focused_) == root && target != focused_ &&
+                        request_activation(*target, 1, 0, None)) return true;
+                    set_minimized(root, root->minimized);
+                    // A late WM_TRANSIENT_FOR can join an iconic family.
+                    // Repair it in place without raising it over other apps.
+                    align_family(*root);
+                    refresh_properties();
                     return true;
                 }
             }
@@ -1166,7 +1310,11 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             auto *window = find(message.window);
             if (!window || message.format != 32) break;
-            if (message.message_type == atom("_NET_ACTIVE_WINDOW")) activate_window(window);
+            if (message.message_type == atom("_NET_ACTIVE_WINDOW")) {
+                if (message.window != window->client) return true;
+                if (!request_activation(*window, message.data.l[0], static_cast<uint32_t>(message.data.l[1]),
+                                        static_cast<uint32_t>(message.data.l[2]))) set_attention(*window, true);
+            }
             else if (message.message_type == atom("_NET_RESTACK_WINDOW"))
                 restack(*window, static_cast<uint32_t>(message.data.l[1]), message.data.l[2]);
             else if (message.message_type == atom("_NET_CLOSE_WINDOW")) close_window(window, message.data.l[0]);
@@ -1178,17 +1326,20 @@ bool WindowManager::handle_event(const XEvent &event) {
                     auto id = static_cast<long>(atom(name));
                     return message.data.l[1] == id || message.data.l[2] == id;
                 };
+                if (state("_NET_WM_STATE_DEMANDS_ATTENTION"))
+                    set_attention(*window, message.data.l[0] == 1 || (message.data.l[0] == 2 && !window->attention));
                 if (state("_NET_WM_STATE_MODAL")) {
                     window->modal = message.data.l[0] == 1 || (message.data.l[0] == 2 && !window->modal);
                     cancel_blocked_closes();
                     publish_state(*window);
-                    if (active_target(focused_) != focused_) activate_window(focused_);
+                    if (active_target(focused_) != focused_)
+                        request_activation(*active_target(focused_), 1, 0, None);
                 }
                 Placement wanted;
                 if (state("_NET_WM_STATE_FULLSCREEN")) wanted = Placement::Fullscreen;
                 else if (state("_NET_WM_STATE_MAXIMIZED_VERT") && state("_NET_WM_STATE_MAXIMIZED_HORZ"))
                     wanted = Placement::Maximized;
-                else return state("_NET_WM_STATE_MODAL");
+                else return state("_NET_WM_STATE_MODAL") || state("_NET_WM_STATE_DEMANDS_ATTENTION");
                 bool enable = message.data.l[0] == 1 ||
                               (message.data.l[0] == 2 && window->placement != wanted);
                 if (enable || window->placement == wanted)
@@ -1211,10 +1362,10 @@ bool WindowManager::handle_event(const XEvent &event) {
             auto *target = active_target(window);
             if (target != window) {
                 XAllowEvents(display_, AsyncPointer, event.xbutton.time);
-                activate_window(target);
+                activate_window(target, event.xbutton.time);
                 return true;
             }
-            activate_window(window);
+            activate_window(window, event.xbutton.time);
             if (event.xbutton.window == root_ && (event.xbutton.state & Mod1Mask)) {
                 XUngrabPointer(display_, CurrentTime);
                 start_drag(*window, event.xbutton, event.xbutton.button == Button3);
@@ -1316,7 +1467,11 @@ bool WindowManager::handle_event(const XEvent &event) {
                         const size_t step = reverse ? families.size() - 1 : 1;
                         next = (static_cast<size_t>(it - families.begin()) + step) % families.size();
                     }
-                    activate_family(families[next]);
+                    // Skip no-input utilities instead of getting stuck on one.
+                    for (size_t i = 0; i < families.size(); ++i) {
+                        if (focus_client(family_target(families[next]), event.xkey.time)) break;
+                        next = (next + (reverse ? families.size() - 1 : 1)) % families.size();
+                    }
                 }
             } else break;
             return true;
