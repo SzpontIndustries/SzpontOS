@@ -17,25 +17,14 @@ extern void (*__fini_array_end[])(void) __attribute__((weak));
 /* Exported __dso_handle for C++ static object destruction */
 void *__dso_handle __attribute__((weak)) = &__dso_handle;
 
-/* Global array populated by the ELF loader for shared library constructors */
-uintptr_t __szpont_so_init_array[64] = {0};
-size_t __szpont_so_init_count = 0;
-static int legacy_initialized;
+static int static_initialized;
 
 /* Run preinit and init arrays (constructors) */
 void __libc_init_array(void (*init_start[])(void), void (*init_end[])(void),
                        void (*preinit_start[])(void), void (*preinit_end[])(void)) {
-    if (legacy_initialized) return;
-    legacy_initialized = 1;
-    /* 1. Run shared library constructors */
-    for (size_t i = 0; i < __szpont_so_init_count && i < 64; i++) {
-        if (__szpont_so_init_array[i]) {
-            void (*fn)(void) = (void (*)(void))__szpont_so_init_array[i];
-            fn();
-        }
-    }
-
-    /* 2. Run executable preinit array */
+    if (static_initialized) return;
+    static_initialized = 1;
+    /* Run executable preinit array */
     if ((uintptr_t)preinit_start >= 0x400000 && (uintptr_t)preinit_end >= 0x400000 &&
         preinit_start < preinit_end && (size_t)(preinit_end - preinit_start) < 65536) {
         size_t count = (size_t)(preinit_end - preinit_start);
@@ -53,7 +42,7 @@ void __libc_init_array(void (*init_start[])(void), void (*init_end[])(void),
         }
     }
 
-    /* 3. Run executable init array */
+    /* Run executable init array */
     if ((uintptr_t)init_start >= 0x400000 && (uintptr_t)init_end >= 0x400000 &&
         init_start < init_end && (size_t)(init_end - init_start) < 65536) {
         size_t count = (size_t)(init_end - init_start);
@@ -74,8 +63,8 @@ void __libc_init_array(void (*init_start[])(void), void (*init_end[])(void),
 
 /* Run fini array (destructors) in reverse order */
 void __libc_fini_array(void) {
-    if (!legacy_initialized) return; /* native ld.so owns the entire graph */
-    legacy_initialized = 0;
+    if (!static_initialized) return; /* native ld.so owns the entire graph */
+    static_initialized = 0;
     if (__fini_array_start && __fini_array_end) {
         size_t count = (size_t)(__fini_array_end - __fini_array_start);
         for (size_t i = count; i > 0; i--) {

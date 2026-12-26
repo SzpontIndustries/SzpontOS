@@ -39,10 +39,6 @@ typedef struct pthread_key_entry {
 static pthread_key_entry_t g_keys[MAX_PTHREAD_KEYS];
 static pthread_spinlock_t g_key_lock = 0;
 
-/* Preserve the kernel and dlopen descriptor ABI for non-static modules. */
-__attribute__((visibility("default"))) szpont_tls_module_t __szpont_tls_modules[64] = {0};
-__attribute__((visibility("default"))) size_t __szpont_tls_mod_count = 0;
-
 typedef struct __pthread_internal {
     tls_tcb_t *tp;
     void *start_module;
@@ -60,7 +56,6 @@ typedef struct __pthread_internal {
     int cancel_state;
     int cancel_type;
     int cancel_pending;
-    void *dynamic[64];
     int joining;
     struct __pthread_internal *next;
 } pthread_internal_t;
@@ -68,8 +63,8 @@ typedef struct __pthread_internal {
 static pthread_internal_t *g_thread_list = NULL;
 static pthread_spinlock_t g_list_lock = 0;
 static pthread_internal_t g_main_thread;
-static const tls_layout_t legacy_layout = {.align = 16};
-static tls_tcb_t legacy_tp;
+static const tls_layout_t static_layout = {.align = 16};
+static tls_tcb_t static_tp;
 static int g_pthreads_initialized = 0;
 
 static void adopt_main(tls_tcb_t *tp) {
@@ -92,7 +87,6 @@ image_finalizer_t __szpont_tls_start(tls_tcb_t *tp, char **env, void (*fini)(voi
     if (ops->version != SZPONT_LD_ABI || ops->size < sizeof(*ops)) abort();
     __szpont_ld_ops = ops;
     environ = env;
-    __szpont_tls_mod_count = tp->layout->count + 1;
     adopt_main(tp);
     if (atexit(fini)) abort();
     return __szpont_finalize_image;
@@ -100,11 +94,11 @@ image_finalizer_t __szpont_tls_start(tls_tcb_t *tp, char **env, void (*fini)(voi
 
 static void pthread_init_main_thread(void) {
     if (g_pthreads_initialized) return;
-    legacy_tp.self = &legacy_tp;
-    legacy_tp.dtv = legacy_tp.slots;
-    legacy_tp.layout = &legacy_layout;
-    if (arch_prctl(ARCH_SET_FS, (unsigned long)&legacy_tp)) abort();
-    adopt_main(&legacy_tp);
+    static_tp.self = &static_tp;
+    static_tp.dtv = static_tp.slots;
+    static_tp.layout = &static_layout;
+    if (arch_prctl(ARCH_SET_FS, (unsigned long)&static_tp)) abort();
+    adopt_main(&static_tp);
 }
 
 static inline pthread_internal_t *get_current_thread(void) {
@@ -137,8 +131,6 @@ static int __pthread_trampoline(void *arg) {
 
 static void release_thread(pthread_internal_t *t) {
     if (t == &g_main_thread) return;
-    for (size_t i = 0; i < 64; ++i)
-        if (t->dynamic[i]) free(t->dynamic[i]);
     free(t->tp->allocation);
     free(t->stack_base);
     free(t);
@@ -574,23 +566,7 @@ void *__tls_get_addr(tls_index *ti) {
         if (ti->ti_offset > tp->layout->modules[mod].memsz) return NULL;
         return (char *)tp->dtv[mod] + ti->ti_offset;
     }
-    if (__szpont_ld_ops) return __szpont_ld_ops->tls(mod, ti->ti_offset);
-    if (mod >= 64) return NULL;
-    const szpont_tls_module_t *m = &__szpont_tls_modules[mod];
-    if (!m->memsz && tp->layout != &legacy_layout) return NULL;
-    size_t size = m->memsz ? m->memsz : 4096;
-    if (ti->ti_offset > size) return NULL;
-    if (!tp->dtv[mod]) {
-        size_t a = m->align ? m->align : 16;
-        if ((a & (a - 1)) || size > SIZE_MAX - (a - 1) || m->filesz > size) return NULL;
-        void *raw = calloc(1, size + a - 1);
-        if (!raw) return NULL;
-        t->dynamic[mod] = raw;
-        void *block = (void *)(((uintptr_t)raw + a - 1) & ~(a - 1));
-        if (m->filesz) memcpy(block, (void *)m->image, m->filesz);
-        tp->dtv[mod] = block;
-    }
-    return (char *)tp->dtv[mod] + ti->ti_offset;
+    return __szpont_ld_ops ? __szpont_ld_ops->tls(mod, ti->ti_offset) : NULL;
 }
 
 int pthread_setname_np(pthread_t thread, const char *name) {

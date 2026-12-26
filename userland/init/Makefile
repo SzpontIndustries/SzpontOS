@@ -22,12 +22,12 @@ $(TARGET): $(SRCS) $(ROOT_DIR)/userland/szpontinstall/install_gpt.c $(ROOT_DIR)/
            $(ROOT_DIR)/userland/install_commit.h $(ROOT_DIR)/userland/install_library.h $(ROOT_DIR)/kernel/include/uapi/linux/szpont_block.h \
            $(ROOT_DIR)/userland/szpontinstall/install_boot.h $(ROOT_DIR)/userland/szpontinstall/install_record.h \
            $(ROOT_DIR)/userland/szpontinstall/install_deploy.h $(ROOT_DIR)/userland/szpontinstall/install_crc32.h \
-           $(ACCOUNTS_SO) $(CRT0_O) $(LIBC_SO) | $(ROOTFS_DIR)
+           $(ACCOUNTS_SO) $(CRT0_O) $(USER_LINK_DEPS) $(LIBC_SO) | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/bin $(BUILD_DIR)/userland/init
 	@echo "  [CC]  $<"
 	@$(CC) $(USER_CFLAGS) -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $(INIT_DIR)/main.o
 	@$(CC) $(USER_CFLAGS) -isystem $(abspath $(SYSROOT_DIR))/usr/include -c $(ROOT_DIR)/userland/szpontinstall/install_gpt.c -o $(INIT_DIR)/install_gpt.o
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(OBJS) -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lszpontaccounts -lc -o $@
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(OBJS) -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lszpontaccounts -lc -o $@
 	@chmod +x $@
 	@ln -sf init $(ROOTFS_DIR)/bin/telinit

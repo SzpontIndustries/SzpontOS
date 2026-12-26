@@ -233,6 +233,10 @@ static int validate_library(install_manifest_t *m, const char *library, uint32_t
         if (e->kind == 'f') {
             if (slash) { reason = "not a directory"; break; }
             if (!e->size) { reason = "empty file"; break; }
+            if (!strcmp(library, NATIVE_LOADER) && !(e->mode & 0001)) {
+                reason = "interpreter is not executable";
+                break;
+            }
             if (!valid_boot_permissions(e->uid, e->gid, e->mode)) {
                 reason = "unsafe library metadata";
                 break;
@@ -329,8 +333,7 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
         if (validate_library(m, boot_libraries[i], &m->boot_crc[RUNTIME_COUNT(boot_programs) + i])) return -1;
     /* Include the interpreter in transactional ISO repair without changing
      * the fixed seven CRC slots in existing SZDEP002 boot records. */
-    const char *loader = "lib/ld-szpontos-x86-64.so.1";
-    if (lookup(m, m->count, "bin/uname") && validate_library(m, loader, NULL)) return -1;
+    if (validate_library(m, NATIVE_LOADER, NULL)) return -1;
     static const struct { const char *path; bool executable; } required[] = {
         {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };

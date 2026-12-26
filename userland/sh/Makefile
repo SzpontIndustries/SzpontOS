@@ -55,10 +55,10 @@ $(BUILD_SH)/%.o: $(SH_DIR)/%.c | $(BUILD_SH)
 $(BUILD_SH):
 	@mkdir -p $(BUILD_SH)
 
-$(TARGET): $(OBJS) $(CRT0_O) $(LIBC_SO) | $(ROOTFS_DIR)
+$(TARGET): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(LIBC_SO) | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/bin
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(OBJS) -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lc -o $@
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(OBJS) -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lc -o $@
 	@chmod +x $@
 
 clean:

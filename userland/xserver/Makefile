@@ -20,10 +20,10 @@ $(BUILD_DIR)/userland/xserver/%.o: $(ROOT_DIR)/userland/xserver/src/%.c $(HDRS) 
 $(BUILD_DIR)/userland/xserver:
 	@mkdir -p $@
 
-$(TARGET): $(OBJS) $(CRT0_O) $(LIBC_SO) $(LIBM_SO) | $(ROOTFS_DIR)
+$(TARGET): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(LIBC_SO) $(LIBM_SO) | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin
 	@echo "  [LD-SZPONTX11] $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $(OBJS) \
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(OBJS) \
 	    -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -ldrm -lpixman-1 -lm -lc -o $@
 	@chmod +x $@
 	@ln -sf /usr/bin/SzpontX11 $(ROOTFS_DIR)/bin/SzpontX11

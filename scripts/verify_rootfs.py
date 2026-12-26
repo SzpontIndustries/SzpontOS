@@ -17,7 +17,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 
-def target_path(root, name):
+def target_path(root, name, members=None):
     """Resolve guest symlinks inside root, including absolute guest paths."""
     pending = list(PurePosixPath(name).parts)
     resolved = []
@@ -31,6 +31,8 @@ def target_path(root, name):
                 resolved.pop()
             continue
         path = root.joinpath(*resolved, part)
+        if members is not None and path.relative_to(root).as_posix() not in members:
+            raise RuntimeError(f'Missing archive component: /{path.relative_to(root)}')
         if path.is_symlink():
             links += 1
             if links > 40:
@@ -59,7 +61,7 @@ def read_dynamic(name, path, *, symbols=False):
         header = file.read(20)
     if header[:6] != b'\x7fELF\x02\x01' or header[18:20] != b'\x3e\0':
         raise RuntimeError(f'Expected a little-endian x86_64 ELF: /{name}')
-    args = [find_readelf(), '-dW']
+    args = [find_readelf(), '-ldW']
     if symbols:
         args.append('--dyn-syms')
     result = subprocess.run([*args, path], capture_output=True, text=True, env=dict(os.environ, LC_ALL='C'))
@@ -67,6 +69,64 @@ def read_dynamic(name, path, *, symbols=False):
         raise RuntimeError(f'Cannot inspect ELF /{name}: {result.stderr.strip()}')
     needed = re.findall(r'\(NEEDED\).*?\[([^\]]*)\]', result.stdout)
     return needed, result.stdout
+
+
+INTERPRETER = 'lib/ld-szpontos-x86-64.so.1'
+
+
+def elf_dependencies(root, name, path, members=None):
+    name = str(name)
+    needed, info = read_dynamic(name, path)
+    with path.open('rb') as file:
+        header = file.read(32)
+    kind = int.from_bytes(header[16:18], 'little')
+    if kind == 1 and name.endswith('.sko'):
+        return []
+    library = name.startswith(('lib/', 'usr/lib/'))
+    dynamic = re.search(r'^\s*DYNAMIC\s', info, re.M)
+    if kind not in (2, 3) or (library and (kind != 3 or not dynamic)):
+        raise RuntimeError(f'/{name}: invalid ELF image type')
+    program = not library and bool(dynamic or needed)
+    expected = ['/' + INTERPRETER] if program else []
+    if (len(re.findall(r'^\s*INTERP\s', info, re.M)) != len(expected) or
+            re.findall(r'Requesting program interpreter: ([^\]]*)\]', info) != expected):
+        raise RuntimeError(f'/{name}: expected PT_INTERP {expected}')
+    if name == INTERPRETER and (needed or not any(header[24:32]) or not path.stat().st_mode & 0o001):
+        raise RuntimeError(f'/{name}: interpreter must be executable and self-contained')
+    dependencies = [INTERPRETER] if program else []
+    for lib in needed:
+        if not lib or '/' in lib:
+            raise RuntimeError(f'/{name}: invalid DT_NEEDED library {lib!r}')
+        for base in ('lib', 'usr/lib'):
+            dependency = f'{base}/{lib}'
+            if members is not None and dependency not in members:
+                continue
+            if target_path(root, dependency, members).is_file():
+                dependencies.append(dependency)
+                break
+        else:
+            raise RuntimeError(f'/{name}: missing DT_NEEDED library {lib} in /lib or /usr/lib')
+    return dependencies
+
+
+def verify_elf_tree(root, members=None):
+    """Check each shipped ELF and resolve every edge within this image."""
+    loader = target_path(root, INTERPRETER, members)
+    elf_dependencies(root, INTERPRETER, loader, members)
+    paths = root.rglob('*') if members is None else (root / name for name in sorted(members))
+    for path in paths:
+        if path == loader or path.is_symlink() or not path.is_file():
+            continue
+        name = path.relative_to(root).as_posix()
+        with path.open('rb') as file:
+            magic = file.read(4)
+        if magic == b'\x7fELF':
+            elf_dependencies(root, name, path, members)
+        elif name.startswith(('lib/', 'usr/lib/')) and '.so' in path.name:
+            raise RuntimeError(f'/{name}: expected ELF shared library')
+        elif (name.startswith(('bin/', 'sbin/', 'usr/bin/', 'usr/sbin/', 'usr/tbin/', 'usr/libexec/'))
+              and path.stat().st_mode & 0o111 and not magic.startswith(b'#!')):
+            raise RuntimeError(f'/{name}: expected ELF executable or interpreter script')
 
 
 def verify_installer(root, cli):
@@ -132,6 +192,8 @@ REQUIRED_BINARIES = [
     "bin/init",
     "bin/login",
     "bin/sh",
+    "usr/bin/git",
+    "usr/bin/openssl",
     "usr/bin/szpontdesktop",
     "usr/bin/szpontlogin",
     "usr/bin/szponter",
@@ -271,7 +333,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
         libraries = ["lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so", f"lib/{INSTALL_LIBRARY}"]
         configs = ["etc/ttys", "etc/rc", "etc/rc.conf", "etc/profile", "etc/shrc"]
 
-    binaries = [*binaries, 'lib/ld-szpontos-x86-64.so.1', 'usr/bin/env', 'usr/bin/head', 'usr/bin/grep', 'sbin/ldconfig']
+    binaries = [*binaries, INTERPRETER, 'usr/bin/env', 'usr/bin/head', 'usr/bin/grep', 'sbin/ldconfig']
     configs = [*configs, 'etc/ld.so.cache']
     for asset in ([] if cli else DESKTOP_ASSETS):
         path = guest_path(asset)
@@ -305,6 +367,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
             errors.append(f"Brak biblioteki współdzielonej: /{l}")
 
     try:
+        verify_elf_tree(Path(rootfs_dir))
         verify_installer(Path(rootfs_dir), cli)
     except (OSError, RuntimeError) as exc:
         errors.append(str(exc))

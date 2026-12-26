@@ -287,6 +287,9 @@ USER_USR_BIN_PROGS := \
 # Userland Programs List (/usr/tbin - System & Driver Test Suites)
 USER_TEST_PROGS := \
     $(ROOTFS_DIR)/usr/tbin/blockcheck \
+    $(ROOTFS_DIR)/usr/tbin/ext2writecheck \
+    $(ROOTFS_DIR)/usr/tbin/homecheck \
+    $(ROOTFS_DIR)/usr/tbin/sharedcheck \
     $(ROOTFS_DIR)/usr/tbin/dltest \
     $(ROOTFS_DIR)/usr/tbin/mathtest \
     $(ROOTFS_DIR)/usr/tbin/threadtest \
@@ -419,13 +422,13 @@ ifeq ($(TOOLCHAIN_TYPE),clang)
     USER_CXXFLAGS += -target $(ARCH)-unknown-none-elf
 endif
 
-# C++ executables use crtbegin.o/crtend.o, even on PIE-by-default hosts.
-USER_CXX_LDFLAGS := -no-pie -nostdlib -B$(SYSROOT_DIR)/usr/lib
-
-USER_LDFLAGS := \
-    -nostdlib \
-    -m elf_x86_64 \
-    -z max-page-size=0x1000
+# Only final executable links use this ABI. DSOs and ld.so use -shared.
+LDSO_PATH := /lib/ld-szpontos-x86-64.so.1
+export SZPONT_INTERP := $(LDSO_PATH)
+USER_LDFLAGS := -no-pie -nostdlib -B$(SYSROOT_DIR)/usr/lib \
+    -Wl,--dynamic-linker=$(LDSO_PATH),-z,now,-z,relro
+USER_CXX_LDFLAGS := $(USER_LDFLAGS)
+USER_LINK_DEPS := $(ROOT_DIR)/config.mk $(CURDIR)/Makefile
 
 MODULE_CFLAGS := $(CFLAGS) -mcmodel=kernel -fno-pic -fno-pie
 

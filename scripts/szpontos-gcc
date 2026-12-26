@@ -1,32 +1,38 @@
 #!/bin/bash
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SZPONT_BUILD_DIR="${SZPONT_BUILD_DIR:-$ROOT_DIR/build}"
-compiler="${SZPONT_CC:-$(command -v x86_64-elf-gcc || command -v x86_64-linux-gnu-gcc || echo gcc)}"
-
-filtered_args=()
-has_shared=0
-native_interp=
-
+set -eu
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+lib=${SZPONT_BUILD_DIR:-$root/build}/sysroot/usr/lib
+compiler=${SZPONT_CC:-$(command -v x86_64-elf-gcc || command -v x86_64-linux-gnu-gcc || echo gcc)}
+interp=${SZPONT_INTERP:-/lib/ld-szpontos-x86-64.so.1}
+args=()
+shared=false
+link=true
+skip=false
 for arg in "$@"; do
-    if [ "$arg" = "-pthread" ]; then
-        filtered_args+=("-D_REENTRANT")
-    elif [[ "$arg" == -Wl,--dynamic-linker=* ]]; then
-        native_interp="$arg"
-    elif [ "$arg" = "-shared" ]; then
-        has_shared=1
-        filtered_args+=("$arg")
-    else
-        filtered_args+=("$arg")
-    fi
+    if $skip; then skip=false; continue; fi
+    case "$arg" in
+        -pthread) arg=-D_REENTRANT ;;
+        -c|-S|-E|-M|-MM|-fsyntax-only|-r|-Wl,-r|-static|-static-pie|--version|-dump*|-print-*|-Wl,--no-dynamic-linker) link=false ;;
+        -shared|-Wl,-shared|-Wl,--shared) shared=true ;;
+        -Wl,--dynamic-linker|-Wl,-dynamic-linker) skip=true; continue ;;
+        -Wl,--dynamic-linker[=,]*|-Wl,-dynamic-linker[=,]*) continue ;;
+        */crt0.o|crt0.o) continue ;; # Older generated build files supply their own crt0.
+    esac
+    args+=("$arg")
 done
-
-if [ -n "$native_interp" ] && [ "$has_shared" -eq 1 ]; then
-    exec "$compiler" -nostdlib "${filtered_args[@]}" "$SZPONT_BUILD_DIR/sysroot/usr/lib/dso_handle.o" -Wl,-z,undefs -lc -lm -lgcc
-elif [ -n "$native_interp" ]; then
-    exec "$compiler" -nostdlib -no-pie "$native_interp" "$SZPONT_BUILD_DIR/sysroot/usr/lib/crt0.o" "${filtered_args[@]}" -lc -lm -lgcc
-elif [ "$has_shared" -eq 1 ]; then
-    exec "$compiler" "${filtered_args[@]}" -nostartfiles "$SZPONT_BUILD_DIR/sysroot/usr/lib/dso_handle.o" -Wl,-shared -Wl,-z,undefs
-else
-    exec "$compiler" "${filtered_args[@]}"
+if ! $link || (($# == 0)); then
+    # Pass non-links and standalone images through without changing CRT inputs.
+    exec "$compiler" "${@/#-pthread/-D_REENTRANT}"
 fi
+common=(-nostdlib "-B$lib/" "-L$lib")
+if $shared; then
+    exec "$compiler" "${common[@]}" -no-pie -Wl,-shared,-z,undefs "${args[@]}" "$lib/dso_handle.o" -lc -lm -lgcc
+fi
+start=("$lib/crt0.o")
+end=()
+if [[ ${SZPONT_LANGUAGE:-c} == c++ ]]; then
+    start+=("$lib/crti.o" "$("$compiler" -print-file-name=crtbegin.o)")
+    end+=("$("$compiler" -print-file-name=crtend.o)" "$lib/crtn.o" -lstdc++)
+fi
+exec "$compiler" "${common[@]}" -no-pie "-Wl,--dynamic-linker=$interp,-z,now,-z,relro" \
+    "${start[@]}" "${args[@]}" "${end[@]}" -lc -lm -lgcc

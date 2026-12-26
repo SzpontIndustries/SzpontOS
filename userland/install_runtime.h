@@ -2,6 +2,8 @@
 #define SZPONT_INSTALL_RUNTIME_H
 #include <stdint.h>
 
+#define NATIVE_LOADER "lib/ld-szpontos-x86-64.so.1"
+
 /* The order of these two lists is the SZDEP002 crc[] wire format. */
 static const char *const boot_programs[] = {"bin/init", "bin/login", "bin/sh"};
 static const char *const boot_libraries[] = {
@@ -34,7 +36,7 @@ static const char *const xkb_assets[] = {
 enum {
     RUNTIME_LINK_LIMIT = 16,
     RUNTIME_MANIFEST_MAX = RUNTIME_COUNT(boot_programs) + RUNTIME_COUNT(desktop_programs) +
-        (RUNTIME_COUNT(boot_libraries) + RUNTIME_COUNT(desktop_libraries)) * (RUNTIME_LINK_LIMIT + 1) +
+        (1 + RUNTIME_COUNT(boot_libraries) + RUNTIME_COUNT(desktop_libraries)) * (RUNTIME_LINK_LIMIT + 1) +
         RUNTIME_COUNT(xkb_assets) + 2, /* XKB link and greeter */
     RUNTIME_XORG_COUNT = 2
 };

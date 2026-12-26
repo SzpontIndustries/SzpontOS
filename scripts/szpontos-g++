@@ -1,25 +1,5 @@
 #!/bin/bash
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-SZPONT_BUILD_DIR="${SZPONT_BUILD_DIR:-$ROOT_DIR/build}"
-compiler="${SZPONT_CXX:-$(command -v x86_64-elf-g++ || command -v x86_64-linux-gnu-g++ || echo g++)}"
-
-filtered_args=()
-has_shared=0
-
-for arg in "$@"; do
-    if [ "$arg" = "-pthread" ]; then
-        filtered_args+=("-D_REENTRANT")
-    elif [ "$arg" = "-shared" ]; then
-        has_shared=1
-        filtered_args+=("$arg")
-    else
-        filtered_args+=("$arg")
-    fi
-done
-
-if [ "$has_shared" -eq 1 ]; then
-    exec "$compiler" "${filtered_args[@]}" -nostartfiles "$SZPONT_BUILD_DIR/sysroot/usr/lib/dso_handle.o" -Wl,-shared -Wl,-z,undefs
-else
-    exec "$compiler" "${filtered_args[@]}"
-fi
+set -eu
+export SZPONT_CC=${SZPONT_CXX:-$(command -v x86_64-elf-g++ || command -v x86_64-linux-gnu-g++ || echo g++)}
+export SZPONT_LANGUAGE=c++
+exec "$(dirname "${BASH_SOURCE[0]}")/szpontos-gcc" "$@"

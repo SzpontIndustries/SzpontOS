@@ -3,7 +3,7 @@ import io
 from pathlib import PurePosixPath
 import tarfile
 
-from verify_rootfs import read_dynamic, target_path
+from verify_rootfs import INTERPRETER, elf_dependencies, target_path
 
 
 def add_boot_dirs(archive):
@@ -58,22 +58,6 @@ def add_text(archive, name, text, mode=0o644):
     archive.addfile(info, io.BytesIO(data))
 
 
-def elf_dependencies(root, name, path):
-    needed, _ = read_dynamic(name, path)
-    dependencies = []
-    for lib in needed:
-        if not lib or '/' in lib:
-            raise RuntimeError(f'/{name}: invalid DT_NEEDED library {lib!r}')
-        for base in ('lib', 'usr/lib'):
-            dependency = f'{base}/{lib}'
-            if target_path(root, dependency).is_file():
-                dependencies.append(dependency)
-                break
-        else:
-            raise RuntimeError(f'/{name}: missing DT_NEEDED library {lib} in /lib or /usr/lib')
-    return dependencies
-
-
 def rescue_archive(root, output):
     bins = ("init", "sh", "cat", "chmod", "df", "hostname", "ls", "mkdir", "mount", "umount", "poweroff", "reboot", "sync", "uname")
     # Dependencies are selected recursively, including library symlink targets.
@@ -81,7 +65,7 @@ def rescue_archive(root, output):
     configs = {f"etc/{name}" for name in ("profile", "shrc", "passwd", "group", "rc.shutdown")}
     files.update(configs)
     files.update(('lib/libc.so', 'lib/libm.so', 'bin/rm', 'usr/bin/passwd'))
-    files.update(('lib/ld-szpontos-x86-64.so.1', 'usr/bin/env', 'usr/bin/head', 'usr/bin/grep'))
+    files.update((INTERPRETER, 'usr/bin/env', 'usr/bin/head', 'usr/bin/grep'))
     links = {}
     pending = list(files)
     while pending:

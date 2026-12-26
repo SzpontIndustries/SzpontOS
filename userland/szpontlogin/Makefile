@@ -25,7 +25,7 @@ $(BUILD_OBJ): main.cpp | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
 	@echo "  [CXX-SZPONTLOGIN] $<"
 	@$(CXX) $(CXXFLAGS_LOGIN) -MMD -MP -MF $(BUILD_DIR)/userland/szpontlogin/main.d -c $< -o $@
 
-$(TARGET_BIN): $(BUILD_OBJ) $(CRT0_O) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
+$(TARGET_BIN): $(BUILD_OBJ) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTLOGIN] $@"

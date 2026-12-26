@@ -1,4 +1,3 @@
-LDSO_PATH := /lib/ld-szpontos-x86-64.so.1
 LDSO_OBJ := $(BUILD_DIR)/userland/ldso
 LDSO_DIR := $(ROOT_DIR)/userland/ldso
 

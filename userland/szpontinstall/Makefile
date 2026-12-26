@@ -33,7 +33,7 @@ $(OBJ_DIR)/InstallerWindow.o: InstallerWindow.cpp | $(SYSROOT_STAMP) $(OBJ_DIR)
 		-isystem $(SYSROOT_DIR)/usr/include/freetype2 -isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
 		-isystem $(SYSROOT_DIR)/usr/include/pixman-1 -MMD -MP -MF $(@:.o=.d) -c $< -o $@
 
-$(GUI): $(GUI_OBJ) $(ENGINE) $(CRT0_O) $(CRTI_O) $(CRTN_O) | $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
+$(GUI): $(GUI_OBJ) $(ENGINE) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
 	@mkdir -p $(@D)
 	@echo "  [LD]  $@"
 	@$(CC) $(USER_CXX_LDFLAGS) $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) \
@@ -59,11 +59,11 @@ $(ENGINE): $(ENGINE_OBJS) $(ACCOUNTS_SO) | $(LIBC_SO) $(LIBM_SO)
 
 $(INSTALLER): $(INSTALLER_OBJS)
 $(BLOCKCHECK): $(BLOCKCHECK_OBJ)
-$(INSTALLER) $(BLOCKCHECK): $(CRT0_O) $(ENGINE)
+$(INSTALLER) $(BLOCKCHECK): $(CRT0_O) $(USER_LINK_DEPS) $(ENGINE)
 	@mkdir -p $(@D)
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(SYSROOT_DIR)/usr/lib \
+	@$(CC) $(USER_LDFLAGS) \
 		$(filter %.o,$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(SYSROOT_DIR)/usr/lib \
 		-lszpontinstall -lszpontaccounts $(GUI_LIBS) -lm -lc -o $@
 

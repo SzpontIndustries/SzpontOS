@@ -45,10 +45,9 @@ CLI_TESTS := blockcheck compattest corecheck epolltest eventfdtest eventpollchec
 CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep free killall rename sudo passwd useradd userdel groupadd id) \
                $(addprefix $(ROOTFS_DIR)/usr/tbin/,$(filter-out blockcheck,$(CLI_TESTS)))
 .PHONY: cli-rootfs
-cli-rootfs: ldso $(LDSO_OBJ)/host-ldconfig
-	@$(MAKE) -j$(JOBS) -C libc sysroot
+cli-rootfs: $(SYSROOT_STAMP) ldso $(LDSO_OBJ)/host-ldconfig
 	@$(MAKE) -j$(JOBS) xkeyboard-config
-	@$(MAKE) -C userland sh init szpontinstall
+	@$(MAKE) -j$(JOBS) -C userland sh init szpontinstall
 	@$(MAKE) -j$(JOBS) -C userland/bin $(CLI_TARGETS) $(ROOTFS_DIR)/sbin/ldconfig
 	@$(GENERATE_LD_CACHE)
 	@awk '$$1 == "serial" && $$4 == "onifdesktop" { $$4 = "on" } { print }' \

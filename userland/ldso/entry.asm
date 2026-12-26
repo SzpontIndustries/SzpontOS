@@ -4,10 +4,6 @@ global _start
 extern ld_start
 extern ld_fini
 extern __ehdr_start
-; Identify a standalone self-relocator to the legacy kernel ELF loader.
-section .note.szpontos note alloc noexec nowrite align=4
-    dd 9, 0, 0x535a4c44
-    db 'SzpontOS', 0, 0, 0, 0
 section .text
 _start:
     cld
@@ -19,7 +15,7 @@ _start:
     mov rsp, r12
     xor ebp, ebp
     lea rdx, [rel ld_fini]   ; SysV rtld_fini
-    mov r8d, 0x535a4c44     ; distinguish legacy kernel entry
+    mov r8d, 0x535a4c44     ; CRT: constructors already ran
     jmp rax
 
 ; SysV PLT0 pushes the object over the relocation index. Preserve the

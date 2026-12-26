@@ -51,33 +51,42 @@ static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 static enum { POLICY_RESCUE, POLICY_LIVE, POLICY_INSTALLED } policy = POLICY_RESCUE;
 
 /* Refuse truncation and non-executable entry points before dirtying Ext2. */
-static identity_status_t inspect_elf(int fd, uint64_t size, bool init) {
+enum component_kind { LIBRARY, INTERPRETER, PROGRAM, USER_PROGRAM, RESOURCE };
+static identity_status_t inspect_elf(int fd, uint64_t size, enum component_kind kind) {
+    bool program = kind == PROGRAM || kind == USER_PROGRAM;
     Elf64_Ehdr h;
     if (size < sizeof(h)) return IDENTITY_INVALID;
     if (pread(fd, &h, sizeof(h), 0) != sizeof(h)) return IDENTITY_IO;
     if (memcmp(h.e_ident, ELFMAG "\2\1\1", 7) || h.e_machine != EM_X86_64 ||
-        (h.e_type != ET_DYN && (!init || h.e_type != ET_EXEC)) || h.e_version != EV_CURRENT ||
+        (h.e_type != ET_DYN && (!program || h.e_type != ET_EXEC)) || h.e_version != EV_CURRENT ||
         h.e_ehsize != sizeof(h) || h.e_phentsize != sizeof(Elf64_Phdr) ||
         h.e_phoff > size || h.e_phnum > (size - h.e_phoff) / sizeof(Elf64_Phdr)) return IDENTITY_INVALID;
-    bool executable = false, dynamic = false;
+    bool executable = false, dynamic = false, interpreted = false;
     for (unsigned i = 0; i < h.e_phnum; ++i) {
         Elf64_Phdr ph;
         if (pread(fd, &ph, sizeof(ph), h.e_phoff + i * sizeof(ph)) != sizeof(ph)) return IDENTITY_IO;
         if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset) return IDENTITY_INVALID;
         if (ph.p_type == PT_DYNAMIC && ph.p_filesz) dynamic = true;
+        if (ph.p_type == PT_INTERP) {
+            char path[sizeof("/" NATIVE_LOADER)];
+            if (!program || interpreted || ph.p_filesz != sizeof(path)) return IDENTITY_INVALID;
+            if (pread(fd, path, sizeof(path), ph.p_offset) != sizeof(path)) return IDENTITY_IO;
+            if (memcmp(path, "/" NATIVE_LOADER, sizeof(path))) return IDENTITY_INVALID;
+            interpreted = true;
+        }
         if (ph.p_type != PT_LOAD) continue;
         if (ph.p_filesz > ph.p_memsz || ph.p_vaddr > UINT64_MAX - ph.p_memsz) return IDENTITY_INVALID;
         if ((ph.p_flags & PF_X) && h.e_entry >= ph.p_vaddr && h.e_entry - ph.p_vaddr < ph.p_filesz)
             executable = true;
     }
-    return (init ? executable : dynamic) ? IDENTITY_VALID : IDENTITY_INVALID;
+    if (!dynamic || (program && !interpreted) || (kind != LIBRARY && !executable)) return IDENTITY_INVALID;
+    return IDENTITY_VALID;
 }
 
-enum component_kind { LIBRARY, PROGRAM, USER_PROGRAM, RESOURCE };
 static identity_status_t check_content(const char *path, off_t size, enum component_kind kind, const uint32_t *expected) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return IDENTITY_IO;
-    identity_status_t status = kind == RESOURCE ? IDENTITY_VALID : inspect_elf(fd, size, kind != LIBRARY);
+    identity_status_t status = kind == RESOURCE ? IDENTITY_VALID : inspect_elf(fd, size, kind);
     if (status == IDENTITY_VALID && expected) {
         uint8_t buffer[8192];
         uint32_t crc = 0;
@@ -120,7 +129,7 @@ static bool valid_component(const char *root, const char *library, enum componen
                 if (kind == RESOURCE && !crc) return !access(path, R_OK);
                 if (!valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode)) return false;
                 if (kind != LIBRARY && kind != RESOURCE && (!(st.st_mode & 0111) || access(path, X_OK))) return false;
-                if (kind == USER_PROGRAM && !(st.st_mode & 0001)) return false;
+                if ((kind == USER_PROGRAM || kind == INTERPRETER) && !(st.st_mode & 0001)) return false;
                 *failure = check_content(path, st.st_size, kind, crc);
                 return *failure == IDENTITY_VALID;
             }
@@ -453,6 +462,8 @@ static bool desktop_ready(const char *root, const struct runtime_view *view) {
 static bool core_ready(const char *root, const struct runtime_view *view, bool staged) {
     const uint32_t *crc = view->length >= sizeof(install_source_t) ? view->record.runtime.source.crc : NULL;
     identity_status_t status;
+    if (!valid_component(root, NATIVE_LOADER, INTERPRETER, &status, NULL))
+        return staged ? reject_boot(NATIVE_LOADER, identity_status_name(status)) : desktop_missing(NATIVE_LOADER);
     for (size_t i = 0; i < RUNTIME_COUNT(boot_programs); ++i) {
         if (!valid_component(root, boot_programs[i], i == 2 ? USER_PROGRAM : PROGRAM, &status, crc ? &crc[i] : NULL))
             return staged ? reject_boot(boot_programs[i], identity_status_name(status)) : desktop_missing(boot_programs[i]);

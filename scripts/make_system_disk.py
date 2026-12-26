@@ -13,9 +13,9 @@ import tempfile
 import uuid
 import zlib
 
-from rescue_archive import add_boot_dirs, add_text, elf_dependencies, fix_ownership, rescue_archive
+from rescue_archive import add_boot_dirs, add_text, fix_ownership, rescue_archive
 from uefi_tools import check_tools, executable
-from verify_rootfs import target_path, verify_rootfs
+from verify_rootfs import elf_dependencies, target_path, verify_rootfs
 
 MIB = 1024 * 1024
 BLOCK = 4096

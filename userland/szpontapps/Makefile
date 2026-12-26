@@ -22,7 +22,7 @@ $(OBJECT_DIR)/%.o: %.cpp | $(SYSROOT_STAMP)
 
 $(ROOTFS_DIR)/usr/bin/szpontedit: $(OBJECT_DIR)/szpontedit_document.o
 
-$(ROOTFS_DIR)/usr/bin/%: $(OBJECT_DIR)/%.o $(CRT0_O) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so
+$(ROOTFS_DIR)/usr/bin/%: $(OBJECT_DIR)/%.o $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so
 	@mkdir -p $(dir $@)
 	@echo "  [LD-APP] $@"
 	@$(CC) $(USER_CXX_LDFLAGS) \

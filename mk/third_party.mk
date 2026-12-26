@@ -7,6 +7,22 @@ $(SYSROOT_STAMP): $(ARGON_INPUTS)
 # drivers separately, including when reusing a configured port build tree.
 export SZPONT_CC := $(CC_RAW)
 export SZPONT_CXX := $(CXX_RAW)
+PORT_CC := $(ROOT_DIR)/scripts/szpontos-gcc
+PORT_TOOLS := CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)"
+PORT_CPP := $(CC) -E -isystem $(abspath $(SYSROOT_DIR))/usr/include
+PORT_ABI := config.mk mk/third_party.mk scripts/szpontos-gcc scripts/szpontos-g++ $(CRT0_O)
+OPENSSL_STAMP := $(OPENSSL_BUILD_DIR)/.built
+
+# Libtool embeds the archiver and compiler in its generated script. A make
+# variable override alone cannot switch an existing build to another toolchain.
+PORT_TOOLCHAIN := $(BUILD_DIR)/third_party/.port-toolchain
+.PHONY: check-port-toolchain
+$(PORT_TOOLCHAIN): check-port-toolchain | $(BUILD_DIR)/third_party
+	@set -e; tmp="$@.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
+	    for tool in $(CC) $(LD) $(AR) $(RANLIB); do command -v "$$tool"; done > "$$tmp"; \
+	    if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
+
+$(FILE_BUILD_DIR)/Makefile $(CURL_BUILD_DIR)/Makefile $(FASTFETCH_BUILD_DIR)/Makefile: $(PORT_TOOLCHAIN)
 
 # ==============================================================================
 # Git submodules guard (single-shot fix): cryptic "No rule to make target
@@ -180,7 +196,7 @@ $(NANO_BUILD_DIR)/%.o: third_party/nano/src/%.c $(NANO_BUILD_DIR)/revision.h | $
 $(ROOTFS_DIR)/usr/bin/nano: $(NANO_OBJS) $(LIBNCURSES_A) | $(ROOTFS_DIR) $(LIBC_SO) $(LIBM_SO) $(CRT0_O)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin
 	@echo "  [LD-NANO] $@"
-	@$(CC) $(USER_CFLAGS) -nostdlib $(CRT0_O) $(NANO_OBJS) -L$(ROOTFS_DIR)/usr/lib -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lncurses -lm -lc -o $@
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(NANO_OBJS) -L$(ROOTFS_DIR)/usr/lib -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lncurses -lm -lc -o $@
 	@chmod +x $@
 	@ln -sf /usr/bin/nano $(ROOTFS_DIR)/bin/nano
 
@@ -226,7 +242,8 @@ $(FILE_BUILD_DIR):
 $(ROOTFS_DIR)/usr/bin/file: $(FILE_BUILD_DIR)/Makefile | $(LIBC_A) $(CRT0_O) $(LIBM_A) $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/lib
 	@echo "  [MAKE-FILE] Kompilacja GNU file (-j$(JOBS))..."
-	@$(MAKE) -j$(JOBS) -C $(FILE_BUILD_DIR)/src file_LDADD="$(abspath $(SYSROOT_DIR))/usr/lib/crt0.o libmagic.la -lm"
+	@rm -f $(FILE_BUILD_DIR)/src/file
+	@$(MAKE) -j$(JOBS) -C $(FILE_BUILD_DIR)/src $(PORT_TOOLS) CCLD="$(PORT_CC)" file_LDADD="libmagic.la -lm"
 	@cp $(FILE_BUILD_DIR)/src/file $@
 	@ln -sf /usr/bin/file $(ROOTFS_DIR)/bin/file
 
@@ -274,7 +291,8 @@ $(ZSH_BUILD_DIR):
 $(ROOTFS_DIR)/usr/bin/zsh: $(ZSH_BUILD_DIR)/Makefile | $(LIBNCURSES_A) $(LIBC_A) $(CRT0_O) $(LIBM_A) $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin
 	@echo "  [MAKE-ZSH] Kompilacja powłoki Zsh (-j$(JOBS))..."
-	@$(MAKE) -j$(JOBS) -C $(ZSH_BUILD_DIR)/Src zsh
+	@rm -f $(ZSH_BUILD_DIR)/Src/zsh
+	@$(MAKE) -j$(JOBS) -C $(ZSH_BUILD_DIR)/Src CC="$(PORT_CC)" CPP="$(PORT_CPP)" zsh
 	@cp $(ZSH_BUILD_DIR)/Src/zsh $@
 	@ln -sf /usr/bin/zsh $(ROOTFS_DIR)/bin/zsh
 
@@ -283,7 +301,7 @@ $(ROOTFS_DIR)/bin/zsh: $(ROOTFS_DIR)/usr/bin/zsh
 # ==============================================================================
 # Fastfetch (CMake cross-compile)
 # ==============================================================================
-$(FASTFETCH_BUILD_DIR)/Makefile: third_party/fastfetch/CMakeLists.txt $(ROOTFS_DIR)/usr/lib/libdrm.so | $(SYSROOT_STAMP) $(LIBC_A) $(CRT0_O) $(LIBM_A) $(LIBDL_A) $(FASTFETCH_BUILD_DIR)
+$(FASTFETCH_BUILD_DIR)/Makefile: third_party/fastfetch/CMakeLists.txt $(PORT_ABI) $(ROOTFS_DIR)/usr/lib/libdrm.so | $(SYSROOT_STAMP) $(LIBC_A) $(CRT0_O) $(LIBM_A) $(LIBDL_A) $(FASTFETCH_BUILD_DIR)
 	@echo "  [CONF-FASTFETCH] Konfiguracja Fastfetch (CMake cross-compile)..."
 	@rm -f $(FASTFETCH_BUILD_DIR)/CMakeCache.txt
 	@cd $(FASTFETCH_BUILD_DIR) && \
@@ -293,8 +311,8 @@ $(FASTFETCH_BUILD_DIR)/Makefile: third_party/fastfetch/CMakeLists.txt $(ROOTFS_D
 	    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
 	    -DCMAKE_C_COMPILER="$(shell which -a $(CC) 2>/dev/null | grep -v '\.bear' | head -n 1 || which $(CC) 2>/dev/null || echo $(CC))" \
 	    -DCMAKE_C_FLAGS="--sysroot=$(abspath $(SYSROOT_DIR)) -isystem $(abspath $(SYSROOT_DIR))/usr/include -D__linux__=1 -D__unix__=1 -ffreestanding -fno-builtin -O2" \
-	    -DCMAKE_EXE_LINKER_FLAGS="-nostdlib -L$(abspath $(SYSROOT_DIR))/usr/lib -B$(abspath $(SYSROOT_DIR))/usr/lib $(abspath $(SYSROOT_DIR))/usr/lib/crt0.o" \
-	    -DCMAKE_C_STANDARD_LIBRARIES="-Wl,--start-group $(abspath $(SYSROOT_DIR))/usr/lib/libc.a $(abspath $(SYSROOT_DIR))/usr/lib/libm.a $(abspath $(SYSROOT_DIR))/usr/lib/libdl.a -Wl,--end-group" \
+	    -DCMAKE_EXE_LINKER_FLAGS="$(USER_LDFLAGS) -L$(SYSROOT_DIR)/usr/lib $(CRT0_O)" \
+	    -DCMAKE_C_STANDARD_LIBRARIES="-lm -lc -lgcc" \
 	    -DBINARY_LINK_TYPE=dlopen \
 	    -DENABLE_VULKAN=OFF \
 	    -DENABLE_WAYLAND=OFF \
@@ -385,7 +403,7 @@ $(ROOTFS_DIR)/usr/bin/git: $(LIBZ_A) $(OPENSSL_STAMP) $(ROOTFS_DIR)/usr/bin/curl
 	    AR="$(AR)" \
 	    RANLIB="$(RANLIB)" \
 	    CFLAGS="-O2 -ffreestanding -fno-builtin -isystem $(abspath $(SYSROOT_DIR))/usr/include -B$(abspath $(SYSROOT_DIR))/usr/lib" \
-	    LDFLAGS="-nostdlib -L$(abspath $(SYSROOT_DIR))/usr/lib -B$(abspath $(SYSROOT_DIR))/usr/lib $(abspath $(SYSROOT_DIR))/usr/lib/crt0.o" \
+	    LDFLAGS="$(USER_LDFLAGS) -L$(SYSROOT_DIR)/usr/lib $(CRT0_O)" \
 	    uname_S=Linux uname_M=x86_64 \
 	    git git-remote-http git-http-fetch
 	@cp third_party/git/git $@
@@ -1274,24 +1292,31 @@ $(ROOTFS_DIR)/usr/lib/libXaw.so: $(XAW_OBJS) | $(ROOTFS_DIR)/usr/lib/libXmu.so $
 $(XTERM_BUILD_DIR):
 	@mkdir -p $@
 
+# Keep libraries after the objects even with cached configure output and
+# toolchains that enable --as-needed by default.
+XTERM_LDFLAGS := -L$(ROOTFS_DIR)/usr/lib -L$(ROOTFS_DIR)/lib -L$(SYSROOT_DIR)/usr/lib -Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib
+XTERM_LIBS := -lXaw7 -lXmu -lXt -lSM -lICE -lXpm -lXext -lX11 -lxcb -lXau -lXdmcp -lncurses -lm -lc
+
 $(XTERM_BUILD_DIR)/Makefile: | $(XTERM_BUILD_DIR) $(ROOTFS_DIR)/usr/lib/libXaw.so $(ROOTFS_DIR)/usr/lib/libXmu.so $(ROOTFS_DIR)/usr/lib/libXt.so $(ROOTFS_DIR)/usr/lib/libXpm.so $(ROOTFS_DIR)/usr/lib/libXext.so $(ROOTFS_DIR)/usr/lib/libSM.so $(ROOTFS_DIR)/usr/lib/libICE.so $(ROOTFS_DIR)/usr/lib/libX11.so $(LIBNCURSES_A) $(ROOTFS_DIR)
 	@echo "  [CONF-XTERM] Konfiguracja xterm (Autotools out-of-tree)..."
 	@cd $(XTERM_BUILD_DIR) && \
-	CC="$(CC) -nostdlib $(abspath $(SYSROOT_DIR))/usr/lib/crt0.o" \
+	CC="$(PORT_CC)" \
 	CPP="$(CC) -E -isystem $(abspath $(SYSROOT_DIR))/usr/include" \
 	CFLAGS="-O2 -ffreestanding -isystem $(abspath $(SYSROOT_DIR))/usr/include -DUSE_SYSV_PGRP=1 -DUSE_POSIX_TERMIOS=1" \
-	LDFLAGS="-L$(abspath $(ROOTFS_DIR))/usr/lib -L$(abspath $(ROOTFS_DIR))/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -Wl,-rpath-link=$(abspath $(ROOTFS_DIR))/usr/lib -lXaw7 -lXmu -lXt -lSM -lICE -lXpm -lXext -lX11 -lxcb -lXau -lXdmcp -lncurses -lm -lc" \
+	LDFLAGS="$(XTERM_LDFLAGS)" LIBS="$(XTERM_LIBS)" \
 	$(abspath third_party/xterm)/configure --host=x86_64-elf --without-xinerama --disable-imake --disable-setuid --disable-setgid --disable-freetype --without-pcre --without-pcre2 --disable-luit
 
 $(ROOTFS_DIR)/usr/bin/xterm: $(XTERM_BUILD_DIR)/Makefile | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/etc/X11/app-defaults $(ROOTFS_DIR)/usr/share/X11/app-defaults $(ROOTFS_DIR)/usr/lib/X11/app-defaults
 	@echo "  [MAKE-XTERM] Kompilacja oficjalnego upstream xterm (-j$(JOBS))..."
 	@cd $(XTERM_BUILD_DIR) && \
-	$(MAKE) -j$(JOBS) EXTRA_CFLAGS="-DUSE_SYSV_PGRP=1 -DHAVE_GRANTPT_PTY_ISATTY=1 -DUSE_POSIX_TERMIOS=1" && \
+	rm -f xterm resize && \
+	$(MAKE) -j$(JOBS) CC="$(PORT_CC)" CPP="$(PORT_CPP)" LDFLAGS="$(XTERM_LDFLAGS)" LIBS="$(XTERM_LIBS)" \
+	    EXTRA_CFLAGS="-DUSE_SYSV_PGRP=1 -DHAVE_GRANTPT_PTY_ISATTY=1 -DUSE_POSIX_TERMIOS=1" && \
 	cp -f xterm $(abspath $(ROOTFS_DIR))/usr/bin/xterm && \
-	cp -f resize $(abspath $(ROOTFS_DIR))/usr/bin/resize 2>/dev/null || true && \
+	cp -f resize $(abspath $(ROOTFS_DIR))/usr/bin/resize && \
 	ln -sf /usr/bin/xterm $(abspath $(ROOTFS_DIR))/bin/xterm && \
-	ln -sf /usr/bin/resize $(abspath $(ROOTFS_DIR))/bin/resize 2>/dev/null || true
+	ln -sf /usr/bin/resize $(abspath $(ROOTFS_DIR))/bin/resize
 	@if [ -f userland/skeleton/etc/X11/app-defaults/XTerm ]; then \
 		cp -f userland/skeleton/etc/X11/app-defaults/XTerm $(ROOTFS_DIR)/etc/X11/app-defaults/XTerm; \
 		cp -f userland/skeleton/etc/X11/app-defaults/XTerm $(ROOTFS_DIR)/etc/X11/app-defaults/XTerm-color; \
@@ -1411,12 +1436,10 @@ OPENSSL_APP_OBJS = \
 	$(OPENSSL_BUILD_DIR)/apps/openssl-bin-version.o \
 	$(OPENSSL_BUILD_DIR)/apps/openssl-bin-x509.o
 
-OPENSSL_STAMP := $(OPENSSL_BUILD_DIR)/.built
-
 $(OPENSSL_STAMP): $(OPENSSL_BUILD_DIR)/Makefile | $(LIBC_SO) $(LIBM_SO) $(CRT0_O) $(LIBC_A) $(ROOTFS_DIR)
 	@mkdir -p $(OPENSSL_BUILD_DIR) $(OPENSSL_BUILD_DIR)/ssl $(OPENSSL_BUILD_DIR)/crypto $(OPENSSL_BUILD_DIR)/apps $(OPENSSL_BUILD_DIR)/providers $(ROOTFS_DIR)/usr/lib $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin $(SYSROOT_DIR)/usr/lib $(SYSROOT_DIR)/usr/include/openssl $(SYSROOT_DIR)/usr/lib/pkgconfig $(SYSROOT_DIR)/usr/share/pkgconfig
 	@echo "  [MAKE-OPENSSL] Kompilacja OpenSSL (libcrypto, libssl, CLI)..."
-	@$(MAKE) -j$(JOBS) -C $(OPENSSL_BUILD_DIR) build_sw
+	@$(MAKE) -j$(JOBS) -C $(OPENSSL_BUILD_DIR) $(PORT_TOOLS) build_sw
 	@$(LD) -shared -soname libcrypto.so.4 -o $(OPENSSL_BUILD_DIR)/libcrypto.so.4 --whole-archive $(OPENSSL_BUILD_DIR)/libcrypto.a --no-whole-archive -L$(abspath $(SYSROOT_DIR))/usr/lib -lc -lm
 	@rm -f $(OPENSSL_BUILD_DIR)/libcrypto.so
 	@ln -sf libcrypto.so.4 $(OPENSSL_BUILD_DIR)/libcrypto.so
@@ -1439,11 +1462,6 @@ $(OPENSSL_STAMP): $(OPENSSL_BUILD_DIR)/Makefile | $(LIBC_SO) $(LIBM_SO) $(CRT0_O
 	@cp -f $(OPENSSL_BUILD_DIR)/libssl.so.4 $(ROOTFS_DIR)/usr/lib/libssl.so.4
 	@ln -sf libssl.so.4 $(ROOTFS_DIR)/usr/lib/libssl.so
 	@cp -f $(OPENSSL_BUILD_DIR)/libssl.a $(SYSROOT_DIR)/usr/lib/ 2>/dev/null || true
-	@$(CC) $(USER_CFLAGS) -nostdlib $(abspath $(SYSROOT_DIR))/usr/lib/crt0.o -o $(ROOTFS_DIR)/usr/bin/openssl \
-	    $(OPENSSL_APP_OBJS) \
-	    $(OPENSSL_BUILD_DIR)/apps/libapps.a \
-	    -L$(OPENSSL_BUILD_DIR) -L$(abspath $(SYSROOT_DIR))/usr/lib -lssl -lcrypto -ldl -lc -lm
-	@ln -sf /usr/bin/openssl $(ROOTFS_DIR)/bin/openssl
 	@touch $@
 
 $(ROOTFS_DIR)/usr/lib/libcrypto.so: $(OPENSSL_STAMP)
@@ -1456,9 +1474,10 @@ $(ROOTFS_DIR)/usr/lib/libssl.so: $(OPENSSL_STAMP)
 	@cp -f $(OPENSSL_BUILD_DIR)/libssl.so.4 $(ROOTFS_DIR)/usr/lib/libssl.so.4
 	@ln -sf libssl.so.4 $(ROOTFS_DIR)/usr/lib/libssl.so
 
-$(ROOTFS_DIR)/usr/bin/openssl: $(OPENSSL_STAMP)
+$(ROOTFS_DIR)/usr/bin/openssl: $(OPENSSL_STAMP) $(ROOTFS_DIR)/usr/lib/libssl.so $(ROOTFS_DIR)/usr/lib/libcrypto.so
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin
-	@if [ -f $(OPENSSL_BUILD_DIR)/apps/openssl ]; then cp -f $(OPENSSL_BUILD_DIR)/apps/openssl $@; fi
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) -o $@ $(OPENSSL_APP_OBJS) \
+	    $(OPENSSL_BUILD_DIR)/apps/libapps.a -L$(SYSROOT_DIR)/usr/lib -lssl -lcrypto -ldl -lc -lm -lgcc
 	@ln -sf /usr/bin/openssl $(ROOTFS_DIR)/bin/openssl
 
 $(ROOTFS_DIR)/bin/openssl: $(ROOTFS_DIR)/usr/bin/openssl
@@ -1545,7 +1564,7 @@ $(ROOTFS_DIR)/usr/bin/curl: $(ROOTFS_DIR)/usr/lib/libcurl.so $(ROOTFS_DIR)/usr/l
 	@echo "  [MAKE-CURL] Kompilacja narzędzia CLI cURL..."
 	@$(MAKE) -j$(JOBS) -C $(CURL_BUILD_DIR)/src curl-config2setopts.o curl-tool_main.o
 	@$(MAKE) -j$(JOBS) -C $(CURL_BUILD_DIR)/src curl
-	@$(CC) $(USER_CFLAGS) -nostdlib $(abspath $(SYSROOT_DIR))/usr/lib/crt0.o -o $@ \
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) -o $@ \
 	    $(CURL_BUILD_DIR)/src/curl-*.o \
 	    $(CURL_BUILD_DIR)/src/toolx/curl-*.o \
 	    $(CURL_BUILD_DIR)/lib/.libs/libcurlu.a \
@@ -1599,10 +1618,12 @@ $(OPENSSH_BUILD_DIR)/Makefile: third_party/openssh/configure | $(ROOTFS_DIR)/usr
 	@sed -i.bak 's|/\* #undef HAVE_SETRESUID \*/|#define HAVE_SETRESUID 1|' $(OPENSSH_BUILD_DIR)/config.h && rm -f $(OPENSSH_BUILD_DIR)/config.h.bak
 	@sed -i.bak 's|/\* #undef HAVE_SETRESGID \*/|#define HAVE_SETRESGID 1|' $(OPENSSH_BUILD_DIR)/config.h && rm -f $(OPENSSH_BUILD_DIR)/config.h.bak
 	@sed -i.bak 's|/\* #undef NO_UID_RESTORATION_TEST \*/|#define NO_UID_RESTORATION_TEST 1|' $(OPENSSH_BUILD_DIR)/config.h && rm -f $(OPENSSH_BUILD_DIR)/config.h.bak
+SSH_PROGRAMS := sshd sshd-session sshd-auth ssh-keygen ssh sftp-server
 $(ROOTFS_DIR)/usr/sbin/sshd: $(OPENSSH_BUILD_DIR)/Makefile | $(ROOTFS_DIR)/usr/lib/libssl.so $(ROOTFS_DIR)/usr/lib/libcrypto.so $(LIBZ_A) $(SYSROOT_STAMP) $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/sbin $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/usr/libexec $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/etc/ssh $(ROOTFS_DIR)/var/empty
 	@echo "  [MAKE-OPENSSH] Kompilacja OpenSSH (sshd, sshd-session, sshd-auth, ssh-keygen, ssh)..."
-	@$(MAKE) -j$(JOBS) -C $(OPENSSH_BUILD_DIR) sshd sshd-session sshd-auth ssh-keygen ssh sftp-server
+	@rm -f $(addprefix $(OPENSSH_BUILD_DIR)/,$(SSH_PROGRAMS))
+	@$(MAKE) -j$(JOBS) -C $(OPENSSH_BUILD_DIR) $(PORT_TOOLS) LD="$(PORT_CC)" $(SSH_PROGRAMS)
 	@cp -f $(OPENSSH_BUILD_DIR)/sshd $(ROOTFS_DIR)/usr/sbin/sshd
 	@cp -f $(OPENSSH_BUILD_DIR)/sshd-session $(ROOTFS_DIR)/usr/libexec/sshd-session
 	@cp -f $(OPENSSH_BUILD_DIR)/sshd-auth $(ROOTFS_DIR)/usr/libexec/sshd-auth
@@ -1651,12 +1672,13 @@ $(XKBCOMP_BUILD_DIR)/Makefile: third_party/xkbcomp/configure | $(ROOTFS_DIR)/usr
 	    --prefix=/usr \
 	    CC="$(CC)" \
 	    CFLAGS="-O2 -ffreestanding -fno-builtin -isystem $(abspath $(SYSROOT_DIR))/usr/include -B$(abspath $(SYSROOT_DIR))/usr/lib" \
-	    LDFLAGS="-nostdlib -L$(abspath $(SYSROOT_DIR))/usr/lib -B$(abspath $(SYSROOT_DIR))/usr/lib $(abspath $(SYSROOT_DIR))/usr/lib/crt0.o" \
+	    LDFLAGS="$(USER_LDFLAGS) -L$(SYSROOT_DIR)/usr/lib $(CRT0_O)" \
 	    LIBS="-lxkbfile -lX11 -lxcb -lXau -lXdmcp -lc -lm"
 
-$(XKBCOMP_BUILD_DIR)/xkbcomp: $(XKBCOMP_BUILD_DIR)/Makefile
+$(XKBCOMP_BUILD_DIR)/xkbcomp: $(XKBCOMP_BUILD_DIR)/Makefile $(PORT_ABI)
 	@echo "  [MAKE-XKBCOMP] Kompilacja xkbcomp (-j$(JOBS))..."
-	@$(MAKE) -j$(JOBS) -C $(XKBCOMP_BUILD_DIR)
+	@rm -f $@
+	@$(MAKE) -j$(JOBS) -C $(XKBCOMP_BUILD_DIR) $(PORT_TOOLS) CCLD="$(PORT_CC)"
 
 $(ROOTFS_DIR)/usr/bin/xkbcomp: $(XKBCOMP_BUILD_DIR)/xkbcomp | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin
@@ -1698,10 +1720,10 @@ $(ROOTFS_DIR)/lib/libepoxy.so: $(ROOTFS_DIR)/usr/lib/libepoxy.so
 
 # Scope native executable linking to Xorg. Its loadable drivers use the
 # same Meson compiler but must not inherit crt0 or an interpreter.
-$(BUILD_DIR)/xserver_cross.ini: $(BUILD_DIR)/szpontos_cross.ini mk/third_party.mk scripts/szpontos-gcc
+$(BUILD_DIR)/xserver_cross.ini: $(BUILD_DIR)/szpontos_cross.ini $(PORT_ABI)
 	@sed -e "s|^ar = .*|ar = '$(AR)'|" -e "s|^ranlib = .*|ranlib = '$(RANLIB)'|" \
 	    -e "s|^c_args = \\[|c_args = ['--sysroot=$(abspath $(SYSROOT_DIR))', |" \
-	    -e "s|^c_link_args = \\[|c_link_args = ['-Wl,--dynamic-linker=$(LDSO_PATH)', '-Wl,--export-dynamic', |" $< > $@
+	    -e "s|^c_link_args = \\[|c_link_args = ['-Wl,--export-dynamic', |" $< > $@
 
 XSERVER_MESON_OPTS := \
 	--cross-file $(BUILD_DIR)/xserver_cross.ini \
@@ -1976,6 +1998,10 @@ ALL_THIRDPARTY_OUTPUTS := \
 # (libc, crt0, pkg-config shims) are fully installed.
 # submodules-check is order-only: the check runs every time (fail-fast) but a
 # phony prereq must NOT force THIRDPARTY_STAMP out of date on every run.
+# Re-enter cached upstream builds when the target executable ABI changes.
+$(addprefix $(ROOTFS_DIR)/usr/bin/,nano file zsh git xterm openssl curl) \
+    $(ROOTFS_DIR)/usr/sbin/sshd: $(PORT_ABI) | $(SYSROOT_STAMP) $(SYSROOT_DIR)$(LDSO_PATH)
+
 $(THIRDPARTY_STAMP): $(SYSROOT_STAMP) $(ALL_THIRDPARTY_OUTPUTS) | submodules-check
 	@mkdir -p $(dir $@)
 	@touch $@

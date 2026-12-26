@@ -28,57 +28,13 @@
 #define PF_W 2
 #define PF_R 4
 
-/* Dynamic Array Tags */
-#define DT_NULL 0
-#define DT_NEEDED 1
-#define DT_PLTRELSZ 2
-#define DT_PLTGOT 3
-#define DT_HASH 4
-#define DT_STRTAB 5
-#define DT_SYMTAB 6
-#define DT_RELA 7
-#define DT_RELASZ 8
-#define DT_RELAENT 9
-#define DT_STRSZ 10
-#define DT_SYMENT 11
-#define DT_INIT 12
-#define DT_FINI 13
-#define DT_SONAME 14
-#define DT_RPATH 15
-#define DT_SYMBOLIC 16
-#define DT_REL 17
-#define DT_RELSZ 18
-#define DT_RELENT 19
-#define DT_PLTREL 20
-#define DT_DEBUG 21
-#define DT_TEXTREL 22
-#define DT_JMPREL 23
-#define DT_BIND_NOW 24
-#define DT_INIT_ARRAY 25
-#define DT_FINI_ARRAY 26
-#define DT_INIT_ARRAYSZ 27
-#define DT_FINI_ARRAYSZ 28
-#define DT_RUNPATH 29
-#define DT_FLAGS 30
-
 /* x86_64 Relocation Types */
 #define R_X86_64_NONE 0
 #define R_X86_64_64 1        /* Direct 64 bit: S + A */
 #define R_X86_64_PC32 2      /* PC relative 32 bit signed: S + A - P */
-#define R_X86_64_GOT32 3     /* 32 bit GOT entry: G + A */
 #define R_X86_64_PLT32 4     /* 32 bit PLT address: L + A - P */
-#define R_X86_64_COPY 5      /* Copy symbol at runtime */
-#define R_X86_64_GLOB_DAT 6  /* Create GOT entry: S */
-#define R_X86_64_JUMP_SLOT 7 /* Create PLT entry: S */
-#define R_X86_64_RELATIVE 8  /* Adjust by program base: B + A */
-#define R_X86_64_GOTPCREL 9  /* 32 bit signed pc relative offset to GOT: G + GOT + A - P */
 #define R_X86_64_32 10       /* Direct 32 bit zero extended: S + A */
 #define R_X86_64_32S 11      /* Direct 32 bit sign extended: S + A */
-#define R_X86_64_DTPMOD64 16 /* ID of module containing symbol */
-#define R_X86_64_DTPOFF64 17 /* Offset in TLS block */
-#define R_X86_64_TPOFF64 18  /* Offset in initial TLS block */
-#define R_X86_64_DTPOFF32 21 /* Offset in TLS block 32-bit */
-#define R_X86_64_TPOFF32 23  /* Offset in initial TLS block 32-bit */
 
 #define ELF64_R_SYM(i) ((i) >> 32)
 #define ELF64_R_TYPE(i) ((i) & 0xFFFFFFFFL)
@@ -162,14 +118,6 @@ typedef struct {
 } Elf64_Shdr;
 
 typedef struct {
-    int64_t d_tag;
-    union {
-        uint64_t d_val;
-        uint64_t d_ptr;
-    } d_un;
-} Elf64_Dyn;
-
-typedef struct {
     uint32_t st_name;
     uint8_t st_info;
     uint8_t st_other;
@@ -191,53 +139,6 @@ typedef struct {
         void *a_ptr;
     } a_un;
 } Elf64_Auxv;
-
-typedef struct elf_tls_info {
-    uintptr_t image;
-    size_t filesz;
-    size_t memsz;
-    size_t align;
-} elf_tls_info_t;
-
-typedef struct szpont_tls_module {
-    uintptr_t image;
-    size_t filesz;
-    size_t memsz;
-    size_t align;
-} szpont_tls_module_t;
-
-typedef struct szpont_loaded_so {
-    char name[64];
-    uintptr_t base_vaddr;
-    uintptr_t dyn_vaddr;
-    size_t tls_mod_id;
-} szpont_loaded_so_t;
-
-typedef struct elf_loaded_so {
-    char name[64];
-    uintptr_t base_vaddr;
-    uintptr_t mem_size;
-    uintptr_t dyn_vaddr;
-    Elf64_Sym *symtab;
-    size_t sym_count;
-    char *strtab;
-    size_t str_size;
-    uint32_t *hashtab;
-    uint32_t nbucket;
-    uint32_t nchain;
-    uint32_t *buckets;
-    uint32_t *chains;
-    Elf64_Rela *rela;
-    size_t rela_count;
-    Elf64_Rela *jmprel;
-    size_t jmprel_count;
-    uintptr_t *pltgot;
-    uintptr_t init_func;
-    uintptr_t fini_func;
-    uintptr_t init_array;
-    size_t init_array_sz;
-    elf_tls_info_t tls;
-} elf_loaded_so_t;
 
 typedef struct elf_exec_info {
     uintptr_t entry;

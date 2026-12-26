@@ -23,7 +23,7 @@ import struct
 import zlib
 
 from rescue_archive import add_boot_dirs, fix_ownership, rescue_archive
-from verify_rootfs import verify_rootfs
+from verify_rootfs import INTERPRETER, verify_elf_tree, verify_rootfs
 
 INSTALLER_DIR = 'szpontinstall'
 # install_gpt.c: 512 MiB ESP. Reserve 4 MiB for both FATs, reserved
@@ -108,6 +108,8 @@ def validate_library(entries, library):
                 reject('not a directory')
             if not item.size:
                 reject('empty file')
+            if library == INTERPRETER.encode() and not item.mode & 0o001:
+                reject('interpreter is not executable')
             if item.uid != 0 or item.gid != 0 or item.mode & 0o022:
                 reject('unsafe library metadata')
             return
@@ -173,8 +175,7 @@ def validate_deployment(members):
             raise ValueError(f'{item.name}: group or other write access in mode {item.mode:04o}')
     for path in (b'lib/libc.so', b'lib/libm.so', b'lib/libszpontaccounts.so', b'lib/libszpontinstall.so'):
         validate_library(entries, path)
-    if b'bin/uname' in entries:
-        validate_library(entries, b'lib/ld-szpontos-x86-64.so.1')
+    validate_library(entries, INTERPRETER.encode())
     for path in (b'bin/init', b'bin/login', b'bin/sh', b'etc/rc', b'etc/ttys'):
         item = entries.get(path)
         if (not item or item.isdir() or
@@ -250,12 +251,18 @@ def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
     commands = 'init login sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
+    # The desktop test binaries depend on /usr/lib, absent in this profile.
+    programs.update('usr/tbin/' + name for name in (
+        'blockcheck', 'compattest', 'corecheck', 'epolltest', 'eventfdtest', 'eventpollcheck',
+        'ext2writecheck', 'homecheck', 'inotifytest', 'kqueuetest', 'processcheck', 'ptytest',
+        'sharedcheck', 'shmtest', 'signalfdtest', 'sysfstest', 'threadtest', 'timerfdtest',
+        'tmpfstest', 'unixtest'))
     programs.update(('usr/bin/env', 'usr/bin/head', 'usr/bin/grep', 'sbin/ldconfig'))
     programs.update(('usr/bin/free', 'usr/bin/killall', 'usr/bin/rename', 'usr/bin/szpontinstall', 'usr/bin/sudo'))
     programs.update('usr/bin/' + name for name in ('passwd', 'useradd', 'userdel', 'groupadd', 'id'))
     for item in members:
         if (item.name in programs or item.name in ('usr/share/X11', 'usr/share/X11/xkb') or
-                item.name.startswith(('lib/', 'etc/', 'home/', 'usr/tbin/', 'usr/share/zoneinfo',
+                item.name.startswith(('lib/', 'etc/', 'home/', 'usr/share/zoneinfo',
                                       'usr/share/xkeyboard-config-2', 'usr/share/szpontinstall'))):
             yield item
         elif item.isdir() and (not item.name.startswith('usr/') or item.name in ('usr/bin', 'usr/lib', 'usr/sbin', 'usr/tbin', 'usr/share')):
@@ -264,11 +271,13 @@ def cli_members(members):
 
 def deployment_manifests(source_dir, members, *, full_iso):
     selected = deployment_members(members)
+    verify_elf_tree(Path(source_dir), {item.name for item in selected})
     cli_names = set()
     if full_iso:
         subset = list(cli_members(selected))
         validate_deployment(subset)
         cli_names = {item.name for item in subset}
+        verify_elf_tree(Path(source_dir), cli_names)
 
     records = bytearray()
     cli_records = bytearray()

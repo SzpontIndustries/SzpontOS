@@ -7,7 +7,7 @@
 #define MAX_TLS_MODULES 65 /* slot zero is reserved */
 typedef struct {
     uintptr_t image;
-    size_t filesz, memsz, align; /* also the legacy kernel descriptor */
+    size_t filesz, memsz, align;
 } szpont_tls_module_t;
 
 typedef struct {
