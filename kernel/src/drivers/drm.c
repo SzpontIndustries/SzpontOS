@@ -88,7 +88,10 @@ static void kms_unlock(void) {
  * FIFO under g_drm_lock. A queued request never holds a file reference. */
 static scanout_clock_t g_clock;
 static uint64_t g_epoch, g_flip_target;
-static drm_dumb_bo_t *g_retiring;
+/* Legacy flips pin the retiring BO; targeted flips pin the source until
+ * commit. KMS excludes RMFB of the queued FB and resets on master close. */
+static drm_dumb_bo_t *g_flip_pin;
+static drm_fb_t *g_queued_fb;
 static drm_client_t *g_pending;
 static wait_queue_t g_work, g_modeset;
 static thread_t *g_worker;
@@ -457,7 +460,9 @@ static int drm_ioctl_get_cap(struct drm_get_cap *user_cap) {
         cap.value = 0;
         break;
     case DRM_CAP_PAGE_FLIP_TARGET:
-        cap.value = 0;
+        /* Only VirtIO has a fenced, independently staged surface swap on
+         * our software timeline. GOP can alias VRAM; IVB waits its own edge. */
+        cap.value = g_virtual && virtio_gpu_is_active();
         break;
     case DRM_CAP_CRTC_IN_VBLANK_EVENT:
         cap.value = 1;
@@ -610,16 +615,20 @@ static bool viewport_valid(const drm_fb_t *fb, const drm_dumb_bo_t *bo, const dr
 
 /* KMS ownership spans validation, device completion and publication. RMFB
  * and last close cannot invalidate the source while the queue sleeps. */
-static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, bool flip) {
+static drm_dumb_bo_t *pin_crtc_fb(file_descriptor_t *file, const drm_fb_t *fb, const drm_crtc_state_t *state) {
+    if (!fb || fb->owner != file) return NULL;
     spinlock_acquire(&g_drm_lock);
-    drm_fb_t *fb = drm_find_fb(state->fb_id);
-    drm_dumb_bo_t *bo = fb ? drm_find_bo(fb->bo_handle) : NULL;
-    if (!fb || fb->owner != file || !viewport_valid(fb, bo, state)) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-    bo->refcount++;
+    drm_dumb_bo_t *bo = drm_find_bo(fb->bo_handle);
+    if (viewport_valid(fb, bo, state)) ++bo->refcount;
+    else bo = NULL;
     spinlock_release(&g_drm_lock);
+    return bo;
+}
+
+static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, bool flip) {
+    drm_fb_t *fb = drm_find_fb(state->fb_id);
+    drm_dumb_bo_t *bo = pin_crtc_fb(file, fb, state);
+    if (!bo) return -22;
     size_t stride = fb->pitch / 4;
     const uint32_t *src = (const uint32_t *)bo->kernel_virt + state->y * stride + state->x;
     uint32_t w = state->mode.hdisplay, h = state->mode.vdisplay;
@@ -1035,6 +1044,7 @@ static int drm_ioctl_rm_fb(file_descriptor_t *file, uint32_t *user) {
     if (!copy_from_user(&id, (uintptr_t)user, sizeof(id))) return -14;
     drm_fb_t *fb = drm_find_fb(id);
     if (!fb || fb->owner != file) return -22;
+    if (fb == g_queued_fb && id != g_crtc.fb_id) return -16;
     if (id == g_crtc.fb_id && disable_crtc()) return -5;
     spinlock_acquire(&g_drm_lock);
     remove_fb_locked(fb);
@@ -1105,10 +1115,11 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
 
 static void retire_flip(void) {
     g_flip_target = 0;
-    if (!g_retiring) return;
+    g_queued_fb = NULL;
+    if (!g_flip_pin) return;
     spinlock_acquire(&g_drm_lock);
-    drm_bo_unref_locked(g_retiring);
-    g_retiring = NULL;
+    drm_bo_unref_locked(g_flip_pin);
+    g_flip_pin = NULL;
     spinlock_release(&g_drm_lock);
 }
 
@@ -1121,18 +1132,22 @@ static void unlink_pending(drm_client_t **link) {
     c->reserved = 0;
 }
 
+static void notify_cancelled(drm_client_t *c) {
+    spinlock_acquire(&g_drm_lock);
+    c->cancelled = true;
+    ++c->cancel_generation;
+    spinlock_release(&g_drm_lock);
+    wait_queue_wake_all(&c->readers);
+    vfs_poll_notify(c->node, POLLERR);
+}
+
 static void reset_timeline(void) {
     ++g_epoch;
     retire_flip();
     while (g_pending) {
         drm_client_t *c = g_pending;
         unlink_pending(&g_pending);
-        spinlock_acquire(&g_drm_lock);
-        c->cancelled = true;
-        ++c->cancel_generation;
-        spinlock_release(&g_drm_lock);
-        wait_queue_wake_all(&c->readers);
-        vfs_poll_notify(c->node, POLLERR);
+        notify_cancelled(c);
     }
     uint32_t frame;
     bool hw = g_crtc.mode_valid && g_intel && i915_display_frame(&frame);
@@ -1181,11 +1196,44 @@ static void complete_events(drm_client_t *c, const drm_pending_t *events, size_t
     }
 }
 
+/* Only one flip may be outstanding. Resolve its reservation after the fence,
+ * preserving unrelated vblank/sequence requests even on a failed swap. */
+static uint64_t present_queued_fb(void) {
+    file_descriptor_t *file = g_queued_fb->owner;
+    drm_client_t *c = client(file);
+    drm_crtc_state_t state = g_crtc;
+    state.fb_id = g_queued_fb->fb_id;
+    int ret = commit_crtc(file, &state, true);
+    uint64_t delay = scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), NULL);
+    for (size_t i = 0; i < c->reserved; ++i) {
+        drm_pending_t ev = c->pending[i];
+        if (ev.type != DRM_EVENT_FLIP_COMPLETE) continue;
+        if (ret) {
+            --c->reserved;
+            memmove(c->pending + i, c->pending + i + 1, (c->reserved - i) * sizeof(ev));
+        } else {
+            /* A late worker or slow upload must not backdate presentation. */
+            ev.target = g_clock.sequence;
+            while (i + 1 < c->reserved && c->pending[i + 1].target < ev.target) {
+                c->pending[i] = c->pending[i + 1];
+                ++i;
+            }
+            c->pending[i] = ev;
+        }
+        break;
+    }
+    if (ret) notify_cancelled(c);
+    return delay;
+}
+
 static uint64_t service_timeline(void) {
     uint32_t frame;
     bool hw = g_clock.hardware && i915_display_frame(&frame);
     uint64_t delay = scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), hw ? &frame : NULL);
-    if (g_flip_target && g_clock.sequence >= g_flip_target) retire_flip();
+    if (g_flip_target && g_clock.sequence >= g_flip_target) {
+        if (g_queued_fb) delay = present_queued_fb();
+        retire_flip();
+    }
     for (drm_client_t **link = &g_pending; *link;) {
         drm_client_t *c = *link;
         size_t n = 0;
@@ -1251,21 +1299,42 @@ static void schedule_event(file_descriptor_t *file, drm_pending_t event) {
     wait_queue_wake_one(&g_work);
 }
 
-static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_page_flip *user) {
-    struct drm_mode_crtc_page_flip flip;
+static int drm_ioctl_page_flip(file_descriptor_t *file, void *user) {
+    struct drm_mode_crtc_page_flip_target flip;
+    _Static_assert(sizeof(flip) == sizeof(struct drm_mode_crtc_page_flip), "page flip ABI");
     if (!copy_from_user(&flip, (uintptr_t)user, sizeof(flip))) return -14;
-    if (!g_crtc.mode_valid || !g_crtc.fb_id || flip.crtc_id != g_crtc.crtc_id || flip.reserved ||
-        (flip.flags & ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC))) return -22;
+    uint32_t target = flip.flags & DRM_MODE_PAGE_FLIP_TARGET;
+    if (!g_crtc.mode_valid || !g_crtc.fb_id || flip.crtc_id != g_crtc.crtc_id ||
+        (flip.flags & ~DRM_MODE_PAGE_FLIP_FLAGS) || (!target && flip.sequence) ||
+        target == DRM_MODE_PAGE_FLIP_TARGET ||
+        (target && (!g_virtual || !g_clock.period_ns || (flip.flags & DRM_MODE_PAGE_FLIP_ASYNC)))) return -22;
     bool event = flip.flags & DRM_MODE_PAGE_FLIP_EVENT;
     /* IVB commits already waited for the actual surface and frame edge. */
     bool sync = !g_intel && !(flip.flags & DRM_MODE_PAGE_FLIP_ASYNC);
     service_timeline();
     if (g_flip_target) return -16;
+    if (target) {
+        /* Subtract on the wire before extending: ffffffff -> 0 is +1. */
+        uint32_t delta = flip.sequence;
+        if (target == DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE) delta -= (uint32_t)g_clock.sequence;
+        if (delta > 1 || delta > UINT64_MAX - g_clock.sequence) return -22;
+        sync = delta != 0;
+    }
     int ret = prepare_submission(client(file), event, sync);
     if (ret) return ret;
     drm_fb_t *old = drm_find_fb(g_crtc.fb_id);
     drm_crtc_state_t state = g_crtc;
     state.fb_id = flip.fb_id;
+    if (target && sync) {
+        drm_fb_t *fb = drm_find_fb(state.fb_id);
+        g_flip_pin = pin_crtc_fb(file, fb, &state);
+        if (!g_flip_pin) return -22;
+        g_queued_fb = fb;
+        g_flip_target = g_clock.sequence + 1;
+        if (event) schedule_event(file, (drm_pending_t){g_flip_target, flip.user_data, DRM_EVENT_FLIP_COMPLETE});
+        else wait_queue_wake_one(&g_work);
+        return 0;
+    }
     ret = commit_crtc(file, &state, true);
     if (ret) return ret;
     /* SET_SCANOUT + FLUSH fences (or the GOP copy) have completed. Keep the
@@ -1273,8 +1342,8 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_pag
     service_timeline();
     if (sync) {
         spinlock_acquire(&g_drm_lock);
-        g_retiring = old ? drm_find_bo(old->bo_handle) : NULL;
-        if (g_retiring) ++g_retiring->refcount;
+        g_flip_pin = old ? drm_find_bo(old->bo_handle) : NULL;
+        if (g_flip_pin) ++g_flip_pin->refcount;
         spinlock_release(&g_drm_lock);
         g_flip_target = g_clock.sequence + 1;
         wait_queue_wake_one(&g_work);
@@ -2657,7 +2726,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_rm_fb(file, (uint32_t *)argp);
 
     case DRM_IOCTL_MODE_PAGE_FLIP:
-        return drm_ioctl_page_flip(file, (struct drm_mode_crtc_page_flip *)argp);
+        return drm_ioctl_page_flip(file, argp);
 
     case DRM_IOCTL_MODE_DIRTYFB:
         return drm_ioctl_dirty_fb(file, (struct drm_mode_fb_dirty_cmd *)argp);
@@ -2803,6 +2872,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
 int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     if (!get_client(file)) return -12;
     switch (request) {
+    case DRM_IOCTL_GET_CAP:
     case DRM_IOCTL_MODE_GETRESOURCES:
     case DRM_IOCTL_MODE_GETCONNECTOR:
     case DRM_IOCTL_MODE_GETENCODER:
