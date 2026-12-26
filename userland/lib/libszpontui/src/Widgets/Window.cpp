@@ -191,6 +191,19 @@ void Window::render_and_present() {
     needs_redraw_ = false;
 }
 
+void Window::release_input_targets(const Object *subtree) {
+    auto removed = [subtree](const Object *target) {
+        for (; target; target = target->parent()) {
+            if (target == subtree) return true;
+        }
+        return false;
+    };
+    if (removed(hovered_widget_)) hovered_widget_ = nullptr;
+    if (removed(captured_mouse_widget_)) captured_mouse_widget_ = nullptr;
+    if (removed(focus_scope_)) focus_scope_ = nullptr;
+    if (removed(focused_widget_)) set_focused_widget(nullptr);
+}
+
 void Window::set_focused_widget(Widget *w) {
     if (focused_widget_ == w) return;
     if (focused_widget_) {

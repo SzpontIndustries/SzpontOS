@@ -1,12 +1,18 @@
 #pragma once
 
-#include <SzpontUI/Theme/Theme.hpp>
+#include <SzpontTerminal/TerminalProfile.hpp>
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <SzpontUI/Widgets/TextBox.hpp>
 #include <algorithm>
 #include <cstdlib>
 
-namespace SzpontUI {
+namespace SzpontTerminal {
+
+using SzpontUI::Widget;
+using SzpontUI::Signal;
+using SzpontUI::TextBox;
+using SzpontUI::Switch;
+using SzpontUI::SegmentedControl;
 
 // Both editors use the same draft and choices, but lay out their own rows.
 class TerminalControls {
@@ -83,4 +89,4 @@ private:
     Signal<> reload_;
 };
 
-} // namespace SzpontUI
+} // namespace SzpontTerminal

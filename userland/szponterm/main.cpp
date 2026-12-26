@@ -2,7 +2,7 @@
  * SzpontOS — SzponTerm Modern Tabbed Terminal Emulator
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
-#include "TerminalWidget.hpp"
+#include "TerminalTabs.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
 #include <cstdlib>
@@ -50,15 +50,12 @@ int main(int argc, char *argv[]) {
     auto window = std::make_shared<Window>(Size{init_w, init_h},
                                            custom_title.empty() ? "SzponTerm" : custom_title);
     window->set_app_id("szponterm");
+    window->on_close.connect([&app] { app.quit(0); });
 
-    auto terminal = std::make_shared<SzponTerm::TerminalWidget>(*window, std::move(exec_cmd), custom_title);
+    auto terminal = std::make_shared<SzponTerm::TerminalTabs>(*window);
     window->set_root_widget(terminal);
-    terminal->start();
+    if (!terminal->add_tab(exec_cmd, custom_title)) return 1;
     window->show();
-    terminal->set_focus();
-
-    app.set_interval(520, [terminal]() { terminal->tick_cursor_blink(); });
-    app.set_interval(250, [terminal]() { terminal->check_children(); });
 
     return app.exec();
 }

@@ -7,6 +7,12 @@ Widget::Widget(std::string name) : Object(std::move(name)) {}
 
 Widget::~Widget() = default;
 
+void Widget::remove_child(std::shared_ptr<Object> child) {
+    if (!child || child->parent() != this) return;
+    if (auto *win = window()) win->release_input_targets(child.get());
+    Object::remove_child(std::move(child));
+}
+
 Window *Widget::window() {
     Object *cur = this;
     while (cur) {

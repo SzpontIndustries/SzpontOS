@@ -7,7 +7,7 @@ TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szponterm
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szponterm
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szponterm
 
-SRCS := main.cpp TerminalSession.cpp TerminalWidget.cpp
+SRCS := main.cpp TerminalTabs.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_TERM := $(filter-out -MMD,$(USER_CXXFLAGS)) \
@@ -29,7 +29,7 @@ $(BUILD_OBJ_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@echo "  [CXX-SZPONTERM] $<"
 	@$(CXX) $(CXXFLAGS_TERM) -MD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
 
-$(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(SYSROOT_DIR)$(LDSO_PATH)
+$(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libszpontterminal.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(SYSROOT_DIR)$(LDSO_PATH)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTERM] $@"
@@ -37,7 +37,7 @@ $(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(LIBC_SO
 		$(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $(OBJS) $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib \
 		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \
-		-lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lXext -lxcb -lXau -lXdmcp -lstdc++ -lm -lc -o $@
+		-lszpontterminal -lszpontui -lstdc++ -lm -lc -o $@
 	@chmod +x $@
 
 $(SYMLINK_BIN): $(TARGET_BIN)
@@ -47,4 +47,4 @@ $(SYMLINK_BIN): $(TARGET_BIN)
 clean:
 	@rm -rf $(BUILD_OBJ_DIR) $(TARGET_BIN) $(SYMLINK_BIN)
 
--include $(wildcard $(BUILD_OBJ_DIR)/*.d)
+-include $(OBJS:.o=.d)

@@ -22,6 +22,7 @@ public:
     // Hierarchy & Windows
     Window *window();
     const Window *window() const;
+    void remove_child(std::shared_ptr<Object> child) override;
 
     // Geometry
     Rect bounds() const { return bounds_; }

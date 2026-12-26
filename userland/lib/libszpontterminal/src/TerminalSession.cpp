@@ -1,4 +1,4 @@
-#include "TerminalSession.hpp"
+#include <SzpontTerminal/TerminalSession.hpp>
 #include <SzpontSession/session_settings.h>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <wctype.h>
@@ -16,7 +16,7 @@
 #include <termios.h>
 #include <unistd.h>
 
-namespace SzponTerm {
+namespace SzpontTerminal {
 
 namespace {
 
@@ -256,6 +256,11 @@ void TerminalSession::close_session() {
     alive_ = false;
 }
 
+void TerminalSession::feed(std::string_view bytes) {
+    for (unsigned char byte : bytes) put_byte(byte);
+    if (on_dirty) on_dirty();
+}
+
 bool TerminalSession::read_pty() {
     if (master_fd_ < 0) return false;
     char buf[8192];
@@ -272,6 +277,8 @@ bool TerminalSession::read_pty() {
             break;
         } else {
             if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            // A closed slave may report EIO rather than EOF.
+            if (errno != EIO && on_pty_error) on_pty_error(errno);
             eof_or_err = true;
             break;
         }
@@ -283,9 +290,7 @@ bool TerminalSession::read_pty() {
     }
     flush_input(); // POLLOUT can arrive without any terminal output.
     if (read_any && on_dirty) on_dirty();
-    if (eof_or_err) {
-        check_exited();
-    }
+    if (eof_or_err && alive_ && on_hangup) on_hangup();
     return read_any;
 }
 
@@ -294,11 +299,14 @@ bool TerminalSession::check_exited() {
     flush_input(); // Also retry a blocked paste when the child produces no output.
     int status = 0;
     pid_t res = waitpid(child_pid_, &status, WNOHANG);
-    if (res == child_pid_) {
+    // An embedding application may already have reaped this child.
+    if (res == child_pid_ || (res < 0 && errno == ECHILD)) {
         child_pid_ = -1;
         alive_ = false;
+        if (res < 0) status = -1;
+        else read_pty(); // Drain final output if the timer ran before the fd callback.
         if (!pending_input_.empty() && on_input_error) on_input_error(EIO);
-        if (auto callback = on_closed) callback();
+        if (auto callback = on_closed) callback(status);
         return true;
     }
     return false;
@@ -409,7 +417,7 @@ void TerminalSession::resize(int cols, int rows) {
         struct winsize ws {};
         ws.ws_col = static_cast<unsigned short>(cols_);
         ws.ws_row = static_cast<unsigned short>(rows_);
-        ioctl(master_fd_, TIOCSWINSZ, &ws);
+        if (ioctl(master_fd_, TIOCSWINSZ, &ws) < 0 && on_pty_error) on_pty_error(errno);
     }
     if (on_dirty) on_dirty();
 }
@@ -1187,4 +1195,4 @@ std::vector<SearchMatch> TerminalSession::search(std::string_view query) const {
     return matches;
 }
 
-} // namespace SzponTerm
+} // namespace SzpontTerminal

@@ -3,7 +3,8 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
-#include <SzpontUI/Theme/TerminalControls.hpp>
+#include <SzpontTerminal/TerminalControls.hpp>
+#include <SzpontTerminal/TerminalWidget.hpp>
 #include <SzpontSession/session_settings.h>
 #include "XdgApp.hpp"
 #include <cerrno>
@@ -32,6 +33,7 @@
 #include <vector>
 
 using namespace SzpontUI;
+using namespace SzpontTerminal;
 using SzpontDesktop::XdgRegistry;
 
 namespace {
@@ -766,7 +768,7 @@ public:
 
     ~SettingsCenter() override {
         ThemeManager::instance().appearance_changed.disconnect(appearance_connection_);
-        ThemeManager::instance().terminal_changed.disconnect(terminal_connection_);
+        TerminalProfiles::instance().changed.disconnect(terminal_connection_);
     }
 
     void refresh_live_stats() {
@@ -894,9 +896,16 @@ private:
 
     bool terminal_dirty() const { return !(terminal_.draft() == saved_terminal_); }
 
+    void preview_terminal() {
+        terminal_preview_->set_preview(terminal_.draft(),
+            "\033[1;32mszpont\033[0m:\033[36m~\033[0m $ echo UTF-8\r\n"
+            "Zażółć gęślą jaźń\r\n\033[1;32mszpont\033[0m:\033[36m~\033[0m $ ");
+    }
+
     void reload_terminal() {
-        saved_terminal_ = ThemeManager::instance().read_terminal_profile();
+        saved_terminal_ = TerminalProfiles::instance().read();
         terminal_.load(saved_terminal_);
+        preview_terminal();
         update(header_rect_);
     }
 
@@ -904,15 +913,16 @@ private:
         terminal_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("TerminalPage");
         auto card = std::make_shared<SectionCard>("Szponterm", "Appearance and history apply to all open tabs.");
+        card->add_full_widget(terminal_preview_, 180);
         for (const auto &row : terminal_.rows()) card->add_row(row.label, {}, row.control);
         page->add_card(card);
         pages_.push_back(page);
         reload_terminal();
-        terminal_.changed.connect([this] { mark_dirty(false); });
-        terminal_connection_ = ThemeManager::instance().terminal_changed.connect([this] {
+        terminal_.changed.connect([this] { preview_terminal(); mark_dirty(false); });
+        terminal_connection_ = TerminalProfiles::instance().changed.connect([this] {
             if (saving_) return;
             if (!terminal_dirty()) reload_terminal();
-            else if (!(terminal_.draft() == ThemeManager::instance().terminal_profile()))
+            else if (!(terminal_.draft() == TerminalProfiles::instance().current()))
                 set_status("Terminal changed elsewhere. Reload first.", true);
         });
     }
@@ -1498,6 +1508,7 @@ private:
     void reset_defaults() {
         if (active_tab_ == terminal_tab_) {
             terminal_.load(TerminalProfile{});
+            preview_terminal();
             mark_dirty(false);
             set_status("Terminal defaults loaded. Click Apply to save.");
             return;
@@ -1703,11 +1714,12 @@ private:
         std::string error;
         if (terminal_dirty()) {
             saving_ = true;
-            auto result = manager.save_terminal_profile(terminal_.draft(), saved_terminal_, error);
+            auto result = TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, error);
             saving_ = false;
             if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-                saved_terminal_ = manager.terminal_profile();
+                saved_terminal_ = TerminalProfiles::instance().current();
                 terminal_.load(saved_terminal_);
+                preview_terminal();
                 update(header_rect_);
             }
             if (result != ProfileSave::Saved) {
@@ -1786,6 +1798,7 @@ private:
     ConnectionId appearance_connection_{};
     bool syncing_appearance_{false}, saving_{false};
     TerminalControls terminal_;
+    std::shared_ptr<TerminalWidget> terminal_preview_{std::make_shared<TerminalWidget>(TerminalWidget::Mode::Preview)};
     TerminalProfile saved_terminal_;
     ConnectionId terminal_connection_{};
     int terminal_tab_{-1};

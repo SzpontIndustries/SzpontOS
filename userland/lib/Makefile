@@ -9,7 +9,4 @@ all: libs
 
 frameworks: $(SDK_HEADERS) $(SDK_LIBS)
 
-ifneq ($(PROFILE),cli)
-include $(FRAMEWORK_DIR)/libszpontui/ui.mk
-endif
-libs: frameworks $(UI_LIBS)
+libs: frameworks $(UI_LIBS) $(TERMINAL_LIBS)

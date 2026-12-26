@@ -1,6 +1,7 @@
 #pragma once
 
-#include "TerminalSession.hpp"
+#include <SzpontTerminal/TerminalSession.hpp>
+#include <SzpontTerminal/TerminalProfile.hpp>
 #include <SzpontUI/SzpontUI.hpp>
 #include <array>
 #include <chrono>
@@ -9,54 +10,36 @@
 #include <string>
 #include <vector>
 
-namespace SzponTerm {
+namespace SzpontTerminal {
 
 class TerminalWidget final : public SzpontUI::Widget {
 public:
-    TerminalWidget(SzpontUI::Window &window, std::vector<std::string> initial_exec,
-                   std::string initial_title);
+    enum class Mode { Interactive, Preview };
+    explicit TerminalWidget(Mode mode = Mode::Interactive);
     ~TerminalWidget() override;
 
-    void start();
-    void add_tab(const std::vector<std::string> &exec_args = {},
-                 const std::string &custom_title = {});
-    void close_tab(int index);
-    void switch_tab(int index);
+    bool start(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void set_preview(const TerminalProfile &draft, std::string_view sample);
+    const std::string &title() const { return state_.session->title(); }
+    bool search_open() const { return search_open_; }
+    SzpontUI::Signal<const std::string &> title_changed;
+    SzpontUI::Signal<int> process_exited; // waitpid status, -1 if reaped by host
+    SzpontUI::Signal<int> error;          // errno
+    SzpontUI::Signal<> metrics_changed;
+    SzpontUI::Signal<SzpontUI::KeyEvent &, bool> shortcut; // application cursor/keypad mode
+    void add_menu_action(std::string label, std::function<void()> action);
+
     void toggle_search();
     void zoom(int delta);
     void reset_zoom();
     void copy_selection();
     void paste_clipboard();
     void clear_active();
-    void open_preferences();
-    void tick_cursor_blink();
-    void check_children();
-    void apply_profile();
     void arrange(SzpontUI::Rect bounds) override;
 
     int cell_width() const { return cell_w_; }
     int cell_height() const { return cell_h_; }
     SzpontUI::Size chrome_size() const;
-
-protected:
-    void on_paint(SzpontUI::Painter &painter) override;
-    void on_mouse_down(SzpontUI::MouseEvent &event) override;
-    void on_mouse_move(SzpontUI::MouseEvent &event) override;
-    void on_mouse_up(SzpontUI::MouseEvent &event) override;
-    void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
-    void on_key_down(SzpontUI::KeyEvent &event) override;
-    void on_focus_in(SzpontUI::Event &event) override;
-    void on_focus_out(SzpontUI::Event &event) override;
-
-private:
-    struct TabState {
-        std::shared_ptr<TerminalSession> session;
-        std::vector<SearchMatch> matches;
-        int active_match{-1};
-        int mouse_buttons{};
-        TermCoord last_mouse{-1, -1};
-        bool alternate{};
-    };
 
     struct Palette {
         SzpontUI::Color bg;
@@ -69,10 +52,33 @@ private:
     };
 
     Palette current_palette() const;
-    bool tab_bar_visible() const;
+
+protected:
+    void on_paint(SzpontUI::Painter &painter) override;
+    void on_mouse_down(SzpontUI::MouseEvent &event) override;
+    void on_mouse_move(SzpontUI::MouseEvent &event) override;
+    void on_mouse_up(SzpontUI::MouseEvent &event) override;
+    void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
+    void on_key_down(SzpontUI::KeyEvent &event) override;
+    void on_focus_in(SzpontUI::Event &event) override;
+    void on_focus_out(SzpontUI::Event &event) override;
+
+private:
+    struct ViewState {
+        std::shared_ptr<TerminalSession> session{std::make_shared<TerminalSession>()};
+        std::vector<SearchMatch> matches;
+        int active_match{-1};
+        int mouse_buttons{};
+        TermCoord last_mouse{-1, -1};
+        bool alternate{};
+    };
+
+    void stop_events();
+    void start_blink();
+    void tick_cursor_blink();
+    void apply_profile(const TerminalProfile &profile);
     void update_font_metrics();
     void update_layout_metrics();
-    void sync_window_title();
     void run_search(bool advance = false, int dir = 1);
     std::shared_ptr<SzpontUI::GlyphBitmap> resolve_glyph(uint32_t codepoint);
     bool draw_special_glyph(SzpontUI::Painter &painter, uint32_t cp, SzpontUI::Rect cell,
@@ -81,16 +87,16 @@ private:
     void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false);
     void reset_blink();
     void show_toast(std::string text);
-    void paint_tab_bar(SzpontUI::Painter &painter, const Palette &pal);
     void paint_terminal(SzpontUI::Painter &painter, const Palette &pal);
     void paint_scrollbar(SzpontUI::Painter &painter, const Palette &pal);
     void paint_status_bar(SzpontUI::Painter &painter, const Palette &pal);
     void paint_context_menu(SzpontUI::Painter &painter, const Palette &pal);
 
-    SzpontUI::Window &window_;
-    std::vector<std::string> initial_exec_;
-    std::string initial_title_;
-    SzpontUI::TerminalProfile profile_;
+    Mode mode_;
+    std::string preview_sample_;
+    ViewState state_;
+    SzpontUI::TimerId blink_timer_{}, child_timer_{}, bell_timer_{};
+    TerminalProfile profile_;
     int font_size_override_{0};
 
     SzpontUI::Font mono_font_{"DejaVu Sans Mono", 14, SzpontUI::FontWeight::Regular};
@@ -101,31 +107,12 @@ private:
     std::array<bool, 128> ascii_resolved_{};
     std::map<uint32_t, std::shared_ptr<SzpontUI::GlyphBitmap>> unicode_cache_;
 
-    std::vector<TabState> tabs_;
-    int active_tab_{0};
-
     // Layout regions
-    SzpontUI::Rect tab_bar_rect_;
     SzpontUI::Rect canvas_rect_;
     SzpontUI::Rect grid_rect_;
     SzpontUI::Rect scrollbar_rect_;
     SzpontUI::Rect status_rect_;
     SzpontUI::Rect search_bar_rect_;
-
-    struct TabHit {
-        SzpontUI::Rect box;
-        SzpontUI::Rect close_box;
-    };
-    std::vector<TabHit> tab_hits_;
-    SzpontUI::Rect new_tab_btn_;
-    SzpontUI::Rect find_btn_;
-    SzpontUI::Rect zoom_out_btn_;
-    SzpontUI::Rect zoom_in_btn_;
-    SzpontUI::Rect clear_btn_;
-    SzpontUI::Rect prefs_btn_;
-
-    // Standalone terminal preferences dialog
-    std::shared_ptr<SzpontUI::Window> prefs_win_;
 
     // Search overlay widgets
     bool search_open_{false};
@@ -138,7 +125,8 @@ private:
     bool menu_open_{false};
     SzpontUI::Rect menu_rect_;
     int menu_hovered_{-1};
-    std::vector<std::string> menu_items_{"Copy", "Paste", "Find", "New Tab", "Clear", "Zoom +", "Zoom -", "Preferences"};
+    std::vector<std::string> menu_items_{"Copy", "Paste", "Find", "Clear", "Zoom +", "Zoom -"};
+    std::vector<std::function<void()>> menu_actions_;
 
     // Interaction state
     bool selecting_{false};
@@ -157,4 +145,4 @@ private:
     SzpontUI::ConnectionId term_conn_{0};
 };
 
-} // namespace SzponTerm
+} // namespace SzpontTerminal

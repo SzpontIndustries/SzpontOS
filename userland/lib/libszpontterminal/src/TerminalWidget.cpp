@@ -1,5 +1,4 @@
-#include "TerminalWidget.hpp"
-#include <SzpontUI/Theme/TerminalControls.hpp>
+#include <SzpontTerminal/TerminalWidget.hpp>
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Font/GlyphCache.hpp>
 #include <X11/keysym.h>
@@ -8,7 +7,7 @@
 #include <cstdio>
 #include <cerrno>
 
-namespace SzponTerm {
+namespace SzpontTerminal {
 
 using namespace SzpontUI;
 
@@ -86,14 +85,9 @@ std::string special_key(uint32_t sym, int modifier, const TerminalSession &sessi
 
 } // namespace
 
-TerminalWidget::TerminalWidget(Window &window, std::vector<std::string> initial_exec,
-                               std::string initial_title)
-    : Widget("TerminalWidget"),
-      window_(window),
-      initial_exec_(std::move(initial_exec)),
-      initial_title_(std::move(initial_title)) {
-    set_focusable(true);
-    set_wants_tab(true);
+TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode) {
+    set_focusable(mode == Mode::Interactive);
+    set_wants_tab(mode == Mode::Interactive);
 
     search_box_->set_placeholder("Find in terminal…");
     search_box_->set_visible(false);
@@ -113,32 +107,51 @@ TerminalWidget::TerminalWidget(Window &window, std::vector<std::string> initial_
     add_child(search_close_);
 
     auto &tm = ThemeManager::instance();
-    profile_ = tm.terminal_profile();
-    update_font_metrics();
-
-    theme_conn_ = tm.changed.connect([this]() { apply_profile(); });
-    term_conn_ = tm.terminal_changed.connect([this]() { apply_profile(); });
-}
-
-void TerminalWidget::start() {
-    if (tabs_.empty()) {
-        update_layout_metrics();
-        add_tab(initial_exec_, initial_title_);
+    if (mode_ == Mode::Interactive) {
+        auto &profiles = TerminalProfiles::instance();
+        profile_ = profiles.current();
+        term_conn_ = profiles.changed.connect([this] { apply_profile(TerminalProfiles::instance().current()); });
     }
+    update_font_metrics();
+    theme_conn_ = tm.changed.connect([this] { apply_profile(profile_); });
 }
 
 TerminalWidget::~TerminalWidget() {
-    auto &tm = ThemeManager::instance();
-    tm.changed.disconnect(theme_conn_);
-    tm.terminal_changed.disconnect(term_conn_);
+    ThemeManager::instance().changed.disconnect(theme_conn_);
+    if (term_conn_) TerminalProfiles::instance().changed.disconnect(term_conn_);
+    stop_events();
+}
+
+void TerminalWidget::stop_events() {
+    auto &session = *state_.session;
     if (auto *app = Application::instance()) {
-        for (const auto &t : tabs_) {
-            if (t.session && t.session->master_fd() >= 0) {
-                app->unwatch_fd(t.session->master_fd());
-                X11Backend::instance().cancel_pastes(t.session.get());
-            }
-        }
+        if (session.master_fd() >= 0) app->unwatch_fd(session.master_fd());
+        if (blink_timer_) app->cancel_timer(blink_timer_);
+        if (child_timer_) app->cancel_timer(child_timer_);
+        if (bell_timer_) app->cancel_timer(bell_timer_);
+        X11Backend::instance().cancel_pastes(&session);
     }
+    blink_timer_ = child_timer_ = bell_timer_ = 0;
+    bell_flash_ = false;
+    session.close_session();
+}
+
+void TerminalWidget::start_blink() {
+    auto *app = Application::instance();
+    if (app && !blink_timer_) blink_timer_ = app->set_interval(520, [this] { tick_cursor_blink(); });
+}
+
+void TerminalWidget::set_preview(const TerminalProfile &draft, std::string_view sample) {
+    if (mode_ != Mode::Preview) return;
+    preview_sample_ = sample;
+    apply_profile(draft);
+    start_blink();
+    update();
+}
+
+void TerminalWidget::add_menu_action(std::string label, std::function<void()> action) {
+    menu_items_.push_back(std::move(label));
+    menu_actions_.push_back(std::move(action));
 }
 
 TerminalWidget::Palette TerminalWidget::current_palette() const {
@@ -174,18 +187,11 @@ TerminalWidget::Palette TerminalWidget::current_palette() const {
     return pal;
 }
 
-bool TerminalWidget::tab_bar_visible() const {
-    if (profile_.tab_mode == "never") return false;
-    if (profile_.tab_mode == "multiple") return tabs_.size() > 1;
-    return true;
-}
-
 Size TerminalWidget::chrome_size() const {
     int pad = profile_.padding == "compact" ? ui_px(8) : (profile_.padding == "relaxed" ? ui_px(18) : ui_px(12));
-    int top_h = tab_bar_visible() ? ui_px(36) : 0;
     int bot_h = profile_.status_bar ? ui_px(24) : 0;
     int sb_w = ui_px(10);
-    return {pad * 2 + sb_w, top_h + bot_h + pad * 2};
+    return {pad * 2 + sb_w, bot_h + pad * 2};
 }
 
 void TerminalWidget::update_font_metrics() {
@@ -226,27 +232,22 @@ std::shared_ptr<GlyphBitmap> TerminalWidget::resolve_glyph(uint32_t codepoint) {
     return bmp;
 }
 
-void TerminalWidget::apply_profile() {
-    const auto &next = ThemeManager::instance().terminal_profile();
+void TerminalWidget::apply_profile(const TerminalProfile &next) {
     if (next.font_size != profile_.font_size) font_size_override_ = 0;
     profile_ = next;
     update_font_metrics();
-    for (auto &t : tabs_) {
-        if (t.session) t.session->set_scrollback_limit(profile_.scrollback);
-    }
+    state_.session->set_scrollback_limit(profile_.scrollback);
     update_layout_metrics();
     update();
 }
 
 void TerminalWidget::update_layout_metrics() {
     const int pad = profile_.padding == "compact" ? ui_px(8) : (profile_.padding == "relaxed" ? ui_px(18) : ui_px(12));
-    const int top_h = tab_bar_visible() ? ui_px(36) : 0;
     const int bot_h = profile_.status_bar ? ui_px(24) : 0;
     const int sb_w = ui_px(10);
 
-    tab_bar_rect_ = {0, 0, width(), top_h};
-    status_rect_ = {0, std::max(top_h, height() - bot_h), width(), bot_h};
-    canvas_rect_ = {0, top_h, width(), std::max(cell_h_ + 2 * pad, height() - top_h - bot_h)};
+    status_rect_ = {0, std::max(0, height() - bot_h), width(), bot_h};
+    canvas_rect_ = {0, 0, width(), std::max(cell_h_ + 2 * pad, height() - bot_h)};
     scrollbar_rect_ = {std::max(0, width() - sb_w), canvas_rect_.y, sb_w, canvas_rect_.height};
     grid_rect_ = {pad, canvas_rect_.y + pad,
                   std::max(cell_w_, canvas_rect_.width - 2 * pad - sb_w),
@@ -254,8 +255,10 @@ void TerminalWidget::update_layout_metrics() {
 
     int cols = std::clamp(grid_rect_.width / std::max(1, cell_w_), 16, 256);
     int rows = std::clamp(grid_rect_.height / std::max(1, cell_h_), 4, 128);
-    for (auto &t : tabs_) {
-        if (t.session) t.session->resize(cols, rows);
+    state_.session->resize(cols, rows);
+    if (mode_ == Mode::Preview) {
+        state_.session->feed("\033c");
+        state_.session->feed(preview_sample_);
     }
 
     if (search_open_) {
@@ -273,10 +276,7 @@ void TerminalWidget::update_layout_metrics() {
                               inner_h});
     }
 
-    Size chrome = chrome_size();
-    X11Backend::instance().set_window_size_hints(
-        window_.backend_handle(), chrome, {cell_w_, cell_h_},
-        {chrome.width + 24 * cell_w_, chrome.height + 6 * cell_h_});
+    metrics_changed();
 }
 
 void TerminalWidget::arrange(Rect bounds) {
@@ -284,16 +284,14 @@ void TerminalWidget::arrange(Rect bounds) {
     update_layout_metrics();
 }
 
-void TerminalWidget::sync_window_title() {
-    if (active_tab_ >= 0 && static_cast<size_t>(active_tab_) < tabs_.size() && tabs_[active_tab_].session) {
-        const auto &t = tabs_[active_tab_].session->title();
-        window_.set_title(t.empty() ? "SzponTerm" : t + " — SzponTerm");
+bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std::string &custom_title) {
+    auto *app = Application::instance();
+    if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive()) {
+        error(state_.session->alive() ? EBUSY : EINVAL);
+        return false;
     }
-}
-
-void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const std::string &custom_title) {
-    // A new tab can precede delivery of the config directory notification.
-    ThemeManager::instance().refresh_profile(true);
+    TerminalProfiles::instance().refresh();
+    update_layout_metrics();
     int cols = std::clamp(grid_rect_.width / std::max(1, cell_w_), 16, 256);
     int rows = std::clamp(grid_rect_.height / std::max(1, cell_h_), 4, 128);
     if (width() <= 0 || height() <= 0) {
@@ -301,27 +299,27 @@ void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const st
         rows = 28;
     }
 
-    auto session = std::make_shared<TerminalSession>();
+    state_ = ViewState{};
+    auto session = state_.session;
     session->set_scrollback_limit(profile_.scrollback);
-    if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title)) return;
-
+    if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title)) {
+        error(errno);
+        return false;
+    }
     int fd = session->master_fd();
-    std::weak_ptr<TerminalSession> weak_sess = session;
-    session->on_dirty = [this, weak_sess]() {
-        auto session = weak_sess.lock();
-        for (auto &tab : tabs_) {
-            if (!session || tab.session != session) continue;
-            if (!session->mouse_tracking() || tab.alternate != session->alt_screen()) {
-                tab.mouse_buttons = 0;
-                tab.last_mouse = {-1, -1};
-            }
-            if (tab.alternate != session->alt_screen()) {
-                tab.alternate = session->alt_screen();
-                if (&tab == &tabs_[active_tab_]) selecting_ = false;
-                tab.matches.clear();
-                tab.active_match = -1;
-            }
-            break;
+    session->on_pty_error = [this](int code) { error(code); };
+    session->on_hangup = [app, fd] { app->unwatch_fd(fd); };
+    session->on_dirty = [this] {
+        auto &session = state_.session;
+        if (!session->mouse_tracking() || state_.alternate != session->alt_screen()) {
+            state_.mouse_buttons = 0;
+            state_.last_mouse = {-1, -1};
+        }
+        if (state_.alternate != session->alt_screen()) {
+            state_.alternate = session->alt_screen();
+            selecting_ = false;
+            state_.matches.clear();
+            state_.active_match = -1;
         }
         update();
     };
@@ -332,77 +330,44 @@ void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const st
         if (error == EMSGSIZE) show_toast("Paste rejected: 1 MiB limit");
         else if (error == EILSEQ) show_toast("Paste rejected: embedded end marker or NUL");
         else show_toast(error == ENOBUFS ? "Terminal input queue full" : "PTY write failed");
+        this->error(error);
     };
-    session->on_title_changed = [this](const std::string &) {
-        sync_window_title();
+    session->on_title_changed = [this](const std::string &title) {
+        title_changed(title);
         update();
     };
-    session->on_bell = [this]() {
+    session->on_bell = [this, app] {
         bell_flash_ = true;
         update();
-        if (auto *app = Application::instance()) {
-            app->set_timeout(120, [this]() { bell_flash_ = false; update(); });
-        }
-    };
-    session->on_closed = [this, weak_sess]() {
-        auto locked = weak_sess.lock();
-        if (!locked) return;
-        for (size_t i = 0; i < tabs_.size(); ++i) {
-            if (tabs_[i].session == locked) {
-                close_tab(static_cast<int>(i));
-                break;
-            }
-        }
-    };
-
-    if (auto *app = Application::instance()) {
-        app->watch_fd(fd, [weak_sess]() {
-            if (auto s = weak_sess.lock()) s->read_pty();
+        if (bell_timer_) app->cancel_timer(bell_timer_);
+        bell_timer_ = app->set_timeout(120, [this] {
+            bell_timer_ = 0;
+            bell_flash_ = false;
+            update();
         });
-    }
-
-    TabState ts;
-    ts.session = std::move(session);
-    tabs_.push_back(std::move(ts));
-    switch_tab(static_cast<int>(tabs_.size()) - 1);
-    update_layout_metrics();
-}
-
-void TerminalWidget::close_tab(int index) {
-    if (index < 0 || static_cast<size_t>(index) >= tabs_.size()) return;
-    auto sess = tabs_[index].session;
-    if (sess) {
-        sess->on_dirty = {};
-        sess->on_title_changed = {};
-        sess->on_bell = {};
-        sess->on_closed = {};
-        sess->on_input_error = {};
-        sess->on_write_pending = {};
-        if (auto *app = Application::instance(); app && sess->master_fd() >= 0) {
-            app->unwatch_fd(sess->master_fd());
+    };
+    session->on_closed = [this](int status) {
+        stop_events();
+        process_exited(status);
+    };
+    // A signal handler may remove the widget during dispatch.
+    std::weak_ptr<TerminalWidget> weak = std::static_pointer_cast<TerminalWidget>(shared_from_this());
+    app->watch_fd(fd, [weak] {
+        if (auto self = weak.lock()) {
+            auto session = self->state_.session;
+            session->read_pty();
+            session->check_exited();
         }
-        sess->close_session();
-        X11Backend::instance().cancel_pastes(sess.get());
-    }
-    tabs_.erase(tabs_.begin() + index);
-    if (tabs_.empty()) {
-        if (auto *app = Application::instance()) app->quit(0);
-        return;
-    }
-    active_tab_ = std::clamp(active_tab_, 0, static_cast<int>(tabs_.size()) - 1);
-    sync_window_title();
-    update_layout_metrics();
-    update();
-}
-
-void TerminalWidget::switch_tab(int index) {
-    if (tabs_.empty()) return;
-    selecting_ = dragging_scrollbar_ = false;
-    active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
-    menu_open_ = false;
-    sync_window_title();
-    if (search_open_) run_search(false, 1);
-    update();
+    });
+    child_timer_ = app->set_interval(250, [weak] {
+        if (auto self = weak.lock()) {
+            auto session = self->state_.session;
+            session->check_exited();
+        }
+    });
+    start_blink();
+    title_changed(session->title());
+    return true;
 }
 
 void TerminalWidget::toggle_search() {
@@ -416,41 +381,36 @@ void TerminalWidget::toggle_search() {
         search_box_->set_focus();
         run_search(false, 1);
     } else {
-        for (auto &t : tabs_) {
-            t.matches.clear();
-            t.active_match = -1;
-        }
+        state_.matches.clear();
+        state_.active_match = -1;
         set_focus();
     }
     update();
 }
 
 void TerminalWidget::run_search(bool advance, int dir) {
-    if (tabs_.empty()) return;
-    auto &tab = tabs_[active_tab_];
-    if (!tab.session) return;
     const auto &q = search_box_->text();
     if (q.empty()) {
-        tab.matches.clear();
-        tab.active_match = -1;
+        state_.matches.clear();
+        state_.active_match = -1;
         update();
         return;
     }
-    if (!advance || tab.matches.empty()) {
-        tab.matches = tab.session->search(q);
-        tab.active_match = tab.matches.empty() ? -1 : static_cast<int>(tab.matches.size()) - 1;
-    } else if (!tab.matches.empty()) {
-        int n = static_cast<int>(tab.matches.size());
-        tab.active_match = ((tab.active_match + dir) % n + n) % n;
+    if (!advance || state_.matches.empty()) {
+        state_.matches = state_.session->search(q);
+        state_.active_match = state_.matches.empty() ? -1 : static_cast<int>(state_.matches.size()) - 1;
+    } else if (!state_.matches.empty()) {
+        int n = static_cast<int>(state_.matches.size());
+        state_.active_match = ((state_.active_match + dir) % n + n) % n;
     }
-    if (tab.active_match >= 0 && static_cast<size_t>(tab.active_match) < tab.matches.size()) {
-        const auto &m = tab.matches[tab.active_match];
-        int first = tab.session->visible_first_line();
-        int last = first + tab.session->rows() - 1;
+    if (state_.active_match >= 0 && static_cast<size_t>(state_.active_match) < state_.matches.size()) {
+        const auto &m = state_.matches[state_.active_match];
+        int first = state_.session->visible_first_line();
+        int last = first + state_.session->rows() - 1;
         if (m.line < first || m.line > last) {
-            int target_first = std::max(0, m.line - tab.session->rows() / 2);
-            int target_offset = std::max(0, tab.session->scrollback_count() - target_first);
-            tab.session->scroll_to(target_offset);
+            int target_first = std::max(0, m.line - state_.session->rows() / 2);
+            int target_offset = std::max(0, state_.session->scrollback_count() - target_first);
+            state_.session->scroll_to(target_offset);
         }
     }
     update();
@@ -474,22 +434,20 @@ void TerminalWidget::reset_zoom() {
 }
 
 void TerminalWidget::copy_selection() {
-    if (tabs_.empty()) return;
-    auto &tab = tabs_[active_tab_];
-    if (!tab.session) return;
-    const auto &sel = tab.session->selection();
+    if (mode_ == Mode::Preview || !window()) return;
+    const auto &sel = state_.session->selection();
     if (!sel.active) return;
-    auto text = tab.session->extract_text(sel.anchor, sel.end);
+    auto text = state_.session->extract_text(sel.anchor, sel.end);
     if (!text.empty()) {
-        show_toast(X11Backend::instance().copy_text(window_.backend_handle(), text) ? "Copied" : "Copy failed");
+        show_toast(X11Backend::instance().copy_text(window()->backend_handle(), text) ? "Copied" : "Copy failed");
     }
 }
 
 void TerminalWidget::paste_clipboard() {
-    if (tabs_.empty()) return;
-    auto session = tabs_[active_tab_].session;
+    if (mode_ == Mode::Preview || !window()) return;
+    auto session = state_.session;
     std::weak_ptr<TerminalSession> weak = session;
-    X11Backend::instance().paste_text(window_.backend_handle(),
+    X11Backend::instance().paste_text(window()->backend_handle(),
         [weak, widget = weak_from_this(), framed = session->bracketed_paste()](X11Backend::PasteResult text) {
             auto self = std::dynamic_pointer_cast<TerminalWidget>(widget.lock());
             auto s = weak.lock();
@@ -501,14 +459,15 @@ void TerminalWidget::paste_clipboard() {
 }
 
 void TerminalWidget::clear_active() {
-    if (tabs_.empty()) return;
-    auto &tab = tabs_[active_tab_];
-    if (tab.session) tab.session->clear_scrollback_and_screen();
+    state_.session->clear_scrollback_and_screen();
     show_toast("Cleared");
 }
 
 void TerminalWidget::tick_cursor_blink() {
-    if (!profile_.cursor_blink || !is_focused()) {
+    for (auto *p = parent(); p; p = p->parent()) {
+        if (auto *widget = dynamic_cast<Widget *>(p); widget && !widget->is_visible()) return;
+    }
+    if (!profile_.cursor_blink || (mode_ != Mode::Preview && !is_focused())) {
         if (!cursor_blink_on_) {
             cursor_blink_on_ = true;
             update();
@@ -517,12 +476,6 @@ void TerminalWidget::tick_cursor_blink() {
     }
     cursor_blink_on_ = !cursor_blink_on_;
     update();
-}
-
-void TerminalWidget::check_children() {
-    for (int i = static_cast<int>(tabs_.size()) - 1; i >= 0; --i) {
-        if (auto session = tabs_[i].session) session->check_exited();
-    }
 }
 
 void TerminalWidget::reset_blink() {
@@ -578,95 +531,21 @@ void TerminalWidget::on_paint(Painter &painter) {
     auto pal = current_palette();
     painter.fill_rect({0, 0, width(), height()}, pal.bg);
 
-    if (tab_bar_visible()) paint_tab_bar(painter, pal);
     paint_terminal(painter, pal);
     paint_scrollbar(painter, pal);
     if (profile_.status_bar) paint_status_bar(painter, pal);
     if (menu_open_) paint_context_menu(painter, pal);
 }
 
-void TerminalWidget::paint_tab_bar(Painter &painter, const Palette &pal) {
-    auto &theme = current_theme();
-    painter.fill_rect(tab_bar_rect_, pal.chrome_bg);
-    painter.fill_rect({0, tab_bar_rect_.bottom() - 1, width(), 1}, pal.chrome_border);
-
-    const int pad = ui_px(6);
-    const int btn_h = ui_px(24);
-    const int btn_y = (tab_bar_rect_.height - btn_h) / 2;
-
-    // Right utility buttons: Prefs | Clear | A+ | A- | Find | +
-    int rx = width() - pad;
-    auto place_right = [&](int w) -> Rect {
-        rx -= w;
-        Rect r{rx, btn_y, w, btn_h};
-        rx -= ui_px(4);
-        return r;
-    };
-    prefs_btn_ = place_right(ui_px(46));
-    clear_btn_ = place_right(ui_px(44));
-    zoom_in_btn_ = place_right(ui_px(28));
-    zoom_out_btn_ = place_right(ui_px(28));
-    find_btn_ = place_right(ui_px(42));
-    new_tab_btn_ = place_right(ui_px(28));
-
-    auto draw_util = [&](const Rect &r, const std::string &label, bool highlight = false) {
-        painter.fill_rounded_rect(r, ui_px(6), highlight ? pal.accent.with_opacity(0.2f) : theme.control_bg());
-        painter.draw_rounded_rect(r, ui_px(6), highlight ? pal.accent : theme.control_border(), 1);
-        painter.draw_text(r, label, theme.caption_font(), highlight ? pal.accent : theme.text_primary(),
-                          TextAlignment::Center, VerticalAlignment::Center);
-    };
-    draw_util(new_tab_btn_, "+");
-    draw_util(find_btn_, "Find", search_open_);
-    draw_util(zoom_out_btn_, "A-");
-    draw_util(zoom_in_btn_, "A+");
-    draw_util(clear_btn_, "Clear");
-    draw_util(prefs_btn_, "Prefs", prefs_win_ && prefs_win_->is_visible());
-
-    // Tabs on left
-    tab_hits_.clear();
-    int avail_w = std::max(ui_px(80), rx - pad);
-    int n = std::max(1, static_cast<int>(tabs_.size()));
-    int tab_w = std::clamp((avail_w - (n - 1) * ui_px(4)) / n, ui_px(88), ui_px(184));
-    int x = pad;
-    for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (x + ui_px(64) > rx) break;
-        int w = std::min(tab_w, rx - x);
-        Rect box{x, ui_px(4), w, tab_bar_rect_.height - ui_px(4)};
-        bool active = static_cast<int>(i) == active_tab_;
-        if (active) {
-            painter.fill_rounded_rect({box.x, box.y, box.width, box.height + ui_px(4)}, ui_px(7), pal.bg);
-            painter.fill_rect({box.x + ui_px(8), box.y + 1, std::max(4, box.width - ui_px(16)), ui_px(2)}, pal.accent);
-        } else {
-            painter.fill_rounded_rect({box.x, box.y + ui_px(2), box.width, box.height - ui_px(4)},
-                                      ui_px(6), theme.control_bg().with_opacity(0.75f));
-        }
-
-        int close_sz = ui_px(16);
-        Rect close_box{box.right() - close_sz - ui_px(6), box.y + (box.height - close_sz) / 2, close_sz, close_sz};
-        std::string title = tabs_[i].session ? tabs_[i].session->title() : "sh";
-        painter.push_clip({box.x + ui_px(8), box.y, std::max(10, close_box.x - box.x - ui_px(10)), box.height});
-        painter.draw_text({box.x + ui_px(10), box.y, close_box.x - box.x - ui_px(12), box.height},
-                          title, theme.caption_font(), active ? pal.fg : theme.text_secondary(),
-                          TextAlignment::Left, VerticalAlignment::Center);
-        painter.pop_clip();
-        draw_symbol(painter, Symbol::Close, close_box.shrunk_by({ui_px(3)}), theme.text_muted());
-
-        tab_hits_.push_back({box, close_box});
-        x += w + ui_px(4);
-    }
-}
-
 void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
-    const auto &tab = tabs_[active_tab_];
-    const auto &sess = *tab.session;
+    const auto &sess = *state_.session;
 
     painter.push_clip(canvas_rect_);
     if (bell_flash_) {
         painter.fill_rect(canvas_rect_, pal.accent.with_opacity(0.14f));
     }
 
-    const auto &sel = tab.session->selection();
+    const auto &sel = state_.session->selection();
     TermCoord sel_a = sel.anchor, sel_b = sel.end;
     if (sel_b < sel_a) std::swap(sel_a, sel_b);
     const int first_abs = sess.visible_first_line();
@@ -693,11 +572,11 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                 }
             }
 
-            if (search_open_ && !tab.matches.empty()) {
-                for (size_t mi = 0; mi < tab.matches.size(); ++mi) {
-                    const auto &m = tab.matches[mi];
+            if (search_open_ && !state_.matches.empty()) {
+                for (size_t mi = 0; mi < state_.matches.size(); ++mi) {
+                    const auto &m = state_.matches[mi];
                     if (m.line == abs_line && c >= m.start_col && c < m.start_col + m.length) {
-                        bool is_cur = static_cast<int>(mi) == tab.active_match;
+                        bool is_cur = static_cast<int>(mi) == state_.active_match;
                         painter.fill_rect(cr, is_cur ? pal.accent.with_opacity(0.55f)
                                                      : current_theme().warning().with_opacity(0.28f));
                         break;
@@ -730,7 +609,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
 
     // Cursor
     if (sess.scroll_offset() == 0 && sess.cursor_visible() &&
-        (!profile_.cursor_blink || cursor_blink_on_ || !is_focused())) {
+        (!profile_.cursor_blink || cursor_blink_on_ || (mode_ != Mode::Preview && !is_focused()))) {
         int cx = grid_rect_.x + sess.cursor_x() * cell_w_;
         int cy = grid_rect_.y + sess.cursor_y() * cell_h_;
         Rect cr{cx, cy, cell_w_, cell_h_};
@@ -739,7 +618,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
         if (profile_.cursor_style == "underline") shape = CursorShape::Underline;
         else if (profile_.cursor_style == "beam") shape = CursorShape::Beam;
 
-        if (!is_focused()) {
+        if ((mode_ != Mode::Preview && !is_focused())) {
             painter.draw_rect(cr, pal.cursor, 1);
         } else if (shape == CursorShape::Underline) {
             int h = std::max(2, ui_px(2));
@@ -773,8 +652,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
 }
 
 void TerminalWidget::paint_scrollbar(Painter &painter, const Palette &pal) {
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
-    const auto &sess = *tabs_[active_tab_].session;
+    const auto &sess = *state_.session;
     int sb_count = sess.scrollback_count();
     if (sb_count <= 0) return;
 
@@ -793,9 +671,8 @@ void TerminalWidget::paint_scrollbar(Painter &painter, const Palette &pal) {
 }
 
 void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
     auto &theme = current_theme();
-    const auto &sess = *tabs_[active_tab_].session;
+    const auto &sess = *state_.session;
 
     painter.fill_rect(status_rect_, pal.chrome_bg);
     painter.fill_rect({0, status_rect_.y, width(), 1}, pal.chrome_border);
@@ -811,9 +688,9 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
     }
     if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) {
         left_msg += "  ·  " + toast_text_;
-    } else if (search_open_ && !tabs_[active_tab_].matches.empty()) {
-        left_msg += "  ·  Match " + std::to_string(tabs_[active_tab_].active_match + 1) +
-                    "/" + std::to_string(tabs_[active_tab_].matches.size());
+    } else if (search_open_ && !state_.matches.empty()) {
+        left_msg += "  ·  Match " + std::to_string(state_.active_match + 1) +
+                    "/" + std::to_string(state_.matches.size());
     }
     painter.draw_text({ui_px(24), status_rect_.y, std::max(40, width() / 2), status_rect_.height},
                       left_msg, theme.caption_font(), theme.text_secondary(),
@@ -847,20 +724,18 @@ void TerminalWidget::paint_context_menu(Painter &painter, const Palette &pal) {
 }
 
 TermCoord TerminalWidget::hit_cell(Point pos) const {
-    if (tabs_.empty() || !tabs_[active_tab_].session) return {};
-    const auto &sess = *tabs_[active_tab_].session;
+    const auto &sess = *state_.session;
     int c = std::clamp((pos.x - grid_rect_.x) / std::max(1, cell_w_), 0, sess.cols() - 1);
     int r = std::clamp((pos.y - grid_rect_.y) / std::max(1, cell_h_), 0, sess.rows() - 1);
     return {sess.visible_first_line() + r, c};
 }
 
 void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release) {
-    auto &tab = tabs_[active_tab_];
-    auto &sess = *tab.session;
+    auto &sess = *state_.session;
     int col = std::clamp((event.x() - grid_rect_.x) / cell_w_, 0, sess.cols() - 1);
     int row = std::clamp((event.y() - grid_rect_.y) / cell_h_, 0, sess.rows() - 1);
-    if ((code & 32) && tab.last_mouse == TermCoord{row, col}) return;
-    tab.last_mouse = {row, col};
+    if ((code & 32) && state_.last_mouse == TermCoord{row, col}) return;
+    state_.last_mouse = {row, col};
     if (event.modifiers().alt) code |= 8;
     if (event.modifiers().ctrl) code |= 16;
     sess.send_mouse(code, col, row, !release);
@@ -868,6 +743,7 @@ void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release) {
 }
 
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
+    if (mode_ == Mode::Preview || !window()) return;
     set_focus();
     reset_blink();
 
@@ -879,11 +755,10 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
             if (idx == 0) copy_selection();
             else if (idx == 1) paste_clipboard();
             else if (idx == 2) toggle_search();
-            else if (idx == 3) add_tab();
-            else if (idx == 4) clear_active();
-            else if (idx == 5) zoom(1);
-            else if (idx == 6) zoom(-1);
-            else if (idx == 7) open_preferences();
+            else if (idx == 3) clear_active();
+            else if (idx == 4) zoom(1);
+            else if (idx == 5) zoom(-1);
+            else if (idx >= 6 && static_cast<size_t>(idx - 6) < menu_actions_.size()) menu_actions_[idx - 6]();
             update();
             return;
         }
@@ -891,34 +766,11 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
         update();
     }
 
-    // Tab bar clicks
-    if (tab_bar_visible() && tab_bar_rect_.contains(event.pos()) && event.button() == MouseButton::Left) {
-        if (new_tab_btn_.contains(event.pos())) { add_tab(); return; }
-        if (find_btn_.contains(event.pos())) { toggle_search(); return; }
-        if (zoom_out_btn_.contains(event.pos())) { zoom(-1); return; }
-        if (zoom_in_btn_.contains(event.pos())) { zoom(1); return; }
-        if (clear_btn_.contains(event.pos())) { clear_active(); return; }
-        if (prefs_btn_.contains(event.pos())) { open_preferences(); return; }
-        for (size_t i = 0; i < tab_hits_.size(); ++i) {
-            if (tab_hits_[i].close_box.contains(event.pos())) {
-                close_tab(static_cast<int>(i));
-                return;
-            }
-            if (tab_hits_[i].box.contains(event.pos())) {
-                switch_tab(static_cast<int>(i));
-                return;
-            }
-        }
-        return;
-    }
-
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
-    auto &tab = tabs_[active_tab_];
-    auto &sess = *tab.session;
+    auto &sess = *state_.session;
 
     if (sess.mouse_tracking() && !event.modifiers().shift && grid_rect_.contains(event.pos())) {
         int button = mouse_button(event.button());
-        tab.mouse_buttons |= 1 << button;
+        state_.mouse_buttons |= 1 << button;
         report_mouse(event, button);
         return;
     }
@@ -983,6 +835,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_move(MouseEvent &event) {
+    if (mode_ == Mode::Preview || !window()) return;
     if (menu_open_) {
         int next = -1;
         if (menu_rect_.contains(event.pos())) {
@@ -992,9 +845,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
         if (next != menu_hovered_) { menu_hovered_ = next; update(); }
         return;
     }
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
-    auto &tab = tabs_[active_tab_];
-    auto &sess = *tab.session;
+    auto &sess = *state_.session;
 
     if (dragging_scrollbar_) {
         int track_h = std::max(1, scrollbar_rect_.height - ui_px(8));
@@ -1014,20 +865,19 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
         update();
         return;
     }
-    if (event.modifiers().shift || (!tab.mouse_buttons && !grid_rect_.contains(event.pos()))) return;
-    if (sess.mouse_tracking() == 1003 || (sess.mouse_tracking() == 1002 && tab.mouse_buttons)) {
+    if (event.modifiers().shift || (!state_.mouse_buttons && !grid_rect_.contains(event.pos()))) return;
+    if (sess.mouse_tracking() == 1003 || (sess.mouse_tracking() == 1002 && state_.mouse_buttons)) {
         int button = 0;
-        while (button < 3 && !(tab.mouse_buttons & (1 << button))) ++button;
+        while (button < 3 && !(state_.mouse_buttons & (1 << button))) ++button;
         report_mouse(event, 32 | button);
     }
 }
 
 void TerminalWidget::on_mouse_up(MouseEvent &event) {
-    if (tabs_.empty()) return;
-    auto &active = tabs_[active_tab_];
+    if (mode_ == Mode::Preview || !window()) return;
     int button = mouse_button(event.button());
-    if (active.mouse_buttons & (1 << button)) {
-        active.mouse_buttons &= ~(1 << button);
+    if (state_.mouse_buttons & (1 << button)) {
+        state_.mouse_buttons &= ~(1 << button);
         report_mouse(event, button, true);
         return;
     }
@@ -1035,11 +885,11 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
     dragging_scrollbar_ = false;
     if (selecting_) {
         selecting_ = false;
-        const auto &sel = active.session->selection();
+        const auto &sel = state_.session->selection();
         if (sel.active) {
-            auto text = active.session->extract_text(sel.anchor, sel.end);
+            auto text = state_.session->extract_text(sel.anchor, sel.end);
             if (!text.empty()) {
-                X11Backend::instance().copy_text(window_.backend_handle(), text);
+                X11Backend::instance().copy_text(window()->backend_handle(), text);
             }
         }
         return;
@@ -1047,8 +897,8 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
-    auto &sess = *tabs_[active_tab_].session;
+    if (mode_ == Mode::Preview || !window()) return;
+    auto &sess = *state_.session;
     if (sess.mouse_tracking() && !event.modifiers().shift && grid_rect_.contains(event.pos())) {
         report_mouse(event, event.wheel() < 0 ? 64 : 65);
     } else {
@@ -1058,6 +908,7 @@ void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
 }
 
 void TerminalWidget::on_key_down(KeyEvent &event) {
+    if (mode_ == Mode::Preview || !window()) return;
     reset_blink();
     const uint32_t sym = event.keysym();
     const bool ctrl = event.modifiers().ctrl;
@@ -1070,32 +921,18 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         return;
     }
 
+    auto &sess = *state_.session;
+    bool application = sess.alt_screen() || sess.app_cursor() || sess.app_keypad();
+    auto keep_alive = shared_from_this();
+    shortcut(event, application);
+    if (event.is_accepted()) return;
     // Terminal UI shortcuts
     if (ctrl && shift) {
-        if (sym == XK_T || sym == XK_t) { add_tab(); event.accept(); return; }
-        if (sym == XK_W || sym == XK_w) { close_tab(active_tab_); event.accept(); return; }
         if (sym == XK_C || sym == XK_c) { copy_selection(); event.accept(); return; }
         if (sym == XK_V || sym == XK_v) { paste_clipboard(); event.accept(); return; }
         if (sym == XK_F || sym == XK_f) { toggle_search(); event.accept(); return; }
         if (sym == XK_K || sym == XK_k) { clear_active(); event.accept(); return; }
-        if (sym == XK_P || sym == XK_p) { open_preferences(); event.accept(); return; }
-        if (sym == XK_Tab || sym == XK_ISO_Left_Tab) {
-            int n = static_cast<int>(tabs_.size());
-            if (n > 1) switch_tab((active_tab_ - 1 + n) % n);
-            event.accept();
-            return;
-        }
     }
-    if (ctrl && (sym == XK_Tab)) {
-        int n = static_cast<int>(tabs_.size());
-        if (n > 1) switch_tab((active_tab_ + 1) % n);
-        event.accept();
-        return;
-    }
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
-    auto &tab = tabs_[active_tab_];
-    auto &sess = *tab.session;
-    bool application = sess.alt_screen() || sess.app_cursor() || sess.app_keypad();
     if (ctrl && (sym == XK_plus || sym == XK_equal || (!application && sym == XK_KP_Add))) {
         zoom(1); event.accept(); return;
     }
@@ -1104,12 +941,6 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
     if (ctrl && sym == XK_0) {
         reset_zoom(); event.accept(); return;
-    }
-    if (!application && alt && sym >= XK_1 && sym <= XK_9) {
-        int idx = static_cast<int>(sym - XK_1);
-        if (idx < static_cast<int>(tabs_.size())) switch_tab(idx);
-        event.accept();
-        return;
     }
 
     if (!application && !alt) {
@@ -1167,101 +998,4 @@ void TerminalWidget::on_focus_out(Event &) {
     update();
 }
 
-void TerminalWidget::open_preferences() {
-    if (prefs_win_ && prefs_win_->is_visible()) {
-        prefs_win_->show();
-        return;
-    }
-
-    prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, "SzponTerm Preferences");
-    prefs_win_->set_app_id("szponterm");
-    prefs_win_->set_close_guard([this]() {
-        if (prefs_win_) prefs_win_->hide();
-        update();
-        return false;
-    });
-
-    class PrefsRoot final : public Widget {
-    public:
-        explicit PrefsRoot(std::function<void()> close) : Widget("TermPrefs") {
-            reload();
-            reload_btn_->on_click.connect([this] { reload(); });
-            cancel_btn_->on_click.connect(close);
-            save_btn_->set_style(ButtonStyle::Primary);
-            save_btn_->on_click.connect([this, close] {
-                auto &manager = ThemeManager::instance();
-                auto result = manager.save_terminal_profile(controls_.draft(), saved_, error_);
-                if (result == ProfileSave::Saved) {
-                    close();
-                    return;
-                }
-                if (result == ProfileSave::PublishedUnsynced) {
-                    saved_ = manager.terminal_profile();
-                    controls_.load(saved_);
-                }
-                update();
-            });
-            for (const auto &row : controls_.rows()) add_child(row.control);
-            add_child(reload_btn_);
-            add_child(cancel_btn_);
-            add_child(save_btn_);
-        }
-
-        void reload() {
-            saved_ = ThemeManager::instance().read_terminal_profile();
-            controls_.load(saved_);
-            error_.clear();
-            update();
-        }
-
-        void arrange(Rect b) override {
-            Widget::arrange(b);
-            int pad = ui_px(18);
-            int y = ui_px(56);
-            int row_h = ui_px(42);
-            int ctrl_w = std::clamp(width() * 52 / 100, ui_px(160), ui_px(280));
-            int ch = ThemeManager::instance().control_height();
-            for (const auto &row : controls_.rows()) {
-                int cw = dynamic_cast<Switch *>(row.control.get()) ? ui_px(56) : ctrl_w;
-                row.control->arrange({width() - pad - cw, y + (row_h - ch) / 2, cw, ch});
-                y += row_h;
-            }
-            int bw = ui_px(88);
-            int by = height() - pad - ch;
-            reload_btn_->arrange({pad, by, bw, ch});
-            save_btn_->arrange({width() - pad - bw, by, bw, ch});
-            cancel_btn_->arrange({save_btn_->pos().x - ui_px(8) - bw, by, bw, ch});
-        }
-
-    protected:
-        void on_paint(Painter &painter) override {
-            auto &theme = current_theme();
-            painter.fill_rect({0, 0, width(), height()}, theme.background());
-            int pad = ui_px(18);
-            painter.draw_text({pad, ui_px(14), width() - 2 * pad, ui_px(26)},
-                              "SzponTerm Preferences", theme.title_font(), theme.text_primary());
-            painter.fill_rect({pad, ui_px(46), width() - 2 * pad, 1}, theme.surface_border());
-
-            for (const auto &row : controls_.rows()) {
-                painter.draw_text({pad, row.control->pos().y, width() / 2, row.control->height()},
-                                  row.label, theme.default_font(), theme.text_primary(),
-                                  TextAlignment::Left, VerticalAlignment::Center);
-            }
-            painter.draw_text({pad, save_btn_->pos().y - ui_px(28), width() - 2 * pad, ui_px(24)},
-                              error_, theme.caption_font(), theme.danger());
-        }
-
-    private:
-        TerminalControls controls_;
-        TerminalProfile saved_;
-        std::string error_;
-        std::shared_ptr<Button> reload_btn_{std::make_shared<Button>("Reload")};
-        std::shared_ptr<Button> cancel_btn_{std::make_shared<Button>("Cancel")};
-        std::shared_ptr<Button> save_btn_{std::make_shared<Button>("Save")};
-    };
-
-    prefs_win_->set_root_widget(std::make_shared<PrefsRoot>([this] { prefs_win_->hide(); }));
-    prefs_win_->show();
-}
-
-} // namespace SzponTerm
+} // namespace SzpontTerminal

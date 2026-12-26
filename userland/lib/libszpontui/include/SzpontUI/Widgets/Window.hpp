@@ -50,6 +50,8 @@ protected:
     void on_key_up(KeyEvent &event) override;
 
 private:
+    friend class Widget;
+    void release_input_targets(const Object *subtree);
     std::string title_;
     void *backend_handle_{nullptr};
     BitmapSurface backbuffer_;

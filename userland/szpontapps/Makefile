@@ -16,7 +16,8 @@ CXXFLAGS_APPS := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 all: $(BINARIES)
 
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
-$(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o
+$(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
+$(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP)
 	@mkdir -p $(dir $@)
@@ -32,7 +33,7 @@ $(ROOTFS_DIR)/usr/bin/%: $(OBJECT_DIR)/%.o $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O)
 		$(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $(filter $(OBJECT_DIR)/%.o,$^) \
 		$$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib \
-		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib -lszpontui -lstdc++ -lm -lc -o $@
+		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib $(APP_LIBS) -lszpontui -lstdc++ -lm -lc -o $@
 	@chmod +x $@
 
 -include $(wildcard $(OBJECT_DIR)/*.d)

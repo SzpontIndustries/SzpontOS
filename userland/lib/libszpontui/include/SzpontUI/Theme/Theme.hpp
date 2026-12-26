@@ -58,20 +58,7 @@ struct Appearance {
     int border_width{-1};
 };
 
-struct TerminalProfile {
-    int font_size{14};
-    std::string cursor_style{"block"};
-    bool cursor_blink{true};
-    std::string palette{"theme"};
-    int scrollback{5000};
-    std::string tab_mode{"always"};
-    bool status_bar{true};
-    std::string padding{"normal"};
-    std::string shell{"/bin/sh"};
-};
-
 bool operator==(const Appearance &a, const Appearance &b);
-bool operator==(const TerminalProfile &a, const TerminalProfile &b);
 
 enum class ProfileSave { Failed, Conflict, PublishedUnsynced, Saved };
 
@@ -90,7 +77,6 @@ public:
     std::vector<ThemeInfo> themes(bool system_only = false) const;
 
     const Appearance &appearance() const { return appearance_; }
-    const TerminalProfile &terminal_profile() const { return terminal_profile_; }
     const std::string &active_id() const { return active_id_; }
     bool is_dark() const { return dark_; }
     int scale(int pixels) const { return (pixels * scale_ + 50) / 100; }
@@ -98,7 +84,8 @@ public:
     int control_height() const { return scale(control_height_); }
     Signal<> changed;
     Signal<> appearance_changed;
-    Signal<> terminal_changed;
+    // Empty name requests a full rescan (watch reset, overflow or polling).
+    Signal<const std::string &> configuration_changed;
 
     void enable_profile();
     int watch_fd() const { return watch_fd_; }
@@ -109,16 +96,12 @@ public:
     bool save_appearance(const Appearance &appearance, std::string &error);
     ProfileSave save_appearance(const Appearance &appearance, const Appearance &expected,
                                 std::string &error);
-    TerminalProfile read_terminal_profile() const;
-    ProfileSave save_terminal_profile(const TerminalProfile &profile, const TerminalProfile &expected,
-                                      std::string &error);
 
 private:
     ThemeManager();
     ~ThemeManager();
     std::shared_ptr<Theme> theme_;
     Appearance appearance_;
-    TerminalProfile terminal_profile_;
     std::string active_id_{"dark"};
     int scale_{100};
     int spacing_{8};

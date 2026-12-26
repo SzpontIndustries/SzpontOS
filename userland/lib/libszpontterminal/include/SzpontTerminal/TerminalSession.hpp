@@ -8,7 +8,7 @@
 #include <sys/types.h>
 #include <vector>
 
-namespace SzponTerm {
+namespace SzpontTerminal {
 
 constexpr uint32_t DEFAULT_BG_COLOR = 0x00000000u;
 constexpr uint32_t DEFAULT_FG_COLOR = 0x00000001u;
@@ -64,6 +64,9 @@ public:
                const std::string &custom_title = {});
     void close_session();
 
+    TerminalSession(const TerminalSession &) = delete;
+    TerminalSession &operator=(const TerminalSession &) = delete;
+    void feed(std::string_view bytes);
     bool read_pty();
     bool check_exited();
     void write_input(std::string_view data);
@@ -109,7 +112,9 @@ public:
     std::function<void()> on_dirty;
     std::function<void(const std::string &)> on_title_changed;
     std::function<void()> on_bell;
-    std::function<void()> on_closed;
+    std::function<void(int)> on_closed;
+    std::function<void(int)> on_pty_error;
+    std::function<void()> on_hangup;
     std::function<void(bool)> on_write_pending;
     std::function<void(int)> on_input_error;
 
@@ -206,7 +211,7 @@ private:
     uint32_t utf8_cp_{0};
     int utf8_rem_{0};
 
-    std::string title_{"SzponTerm"};
+    std::string title_{"SzpontTerminal"};
 };
 
-} // namespace SzponTerm
+} // namespace SzpontTerminal
