@@ -110,7 +110,7 @@ $(LIBSTDCXX_A): $(LIBSTDCXX_SO)
 # ==============================================================================
 # GNU Ncurses (Cross-compiled via original Autotools)
 # ==============================================================================
-$(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure $(PORT_ABI) $(SYSROOT_STAMP) | $(NCURSES_BUILD_DIR)
+$(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure mk/third_party.mk $(PORT_ABI) $(SYSROOT_STAMP) | $(NCURSES_BUILD_DIR)
 	@echo "  [CONF-NCURSES] Konfiguracja GNU Ncurses (Autotools cross-compile)..."
 	@cd $(NCURSES_BUILD_DIR) && \
 	../../../third_party/ncurses/configure \
@@ -128,7 +128,7 @@ $(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure $(PORT_ABI) $(SYSRO
 	    --enable-overwrite \
 	    --enable-termcap \
 	    --without-fallbacks \
-	    --disable-database \
+	    --enable-database --with-default-terminfo-dir=/usr/share/terminfo \
 	    --disable-home-terminfo \
 	    --enable-widec --enable-ext-colors --with-abi-version=6 \
 	    --with-shared --without-normal --with-shlib-version=abi \
@@ -146,9 +146,16 @@ $(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure $(PORT_ABI) $(SYSRO
 $(NCURSES_BUILD_DIR):
 	@mkdir -p $@
 
-$(LIBNCURSESW_SO): $(NCURSES_BUILD_DIR)/Makefile scripts/generate_ncurses_fallbacks.py | $(LIBC_SO)
+# infocmp -E omits extended capabilities (notably XM for SGR mouse mode).
+XTERM_INFO := $(ROOTFS_DIR)/usr/share/terminfo/x/xterm-256color
+$(XTERM_INFO): third_party/ncurses/misc/terminfo.src | $(ROOTFS_DIR) $(NCURSES_BUILD_DIR)
+	@mkdir -p $(@D)
+	@tic -x -e xterm-256color -o $(NCURSES_BUILD_DIR)/terminfo $<
+	@cp $(NCURSES_BUILD_DIR)/terminfo/*/xterm-256color $@
+
+$(LIBNCURSESW_SO): $(NCURSES_BUILD_DIR)/Makefile scripts/generate_ncurses_fallbacks.py $(XTERM_INFO) | $(LIBC_SO)
 	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/include install.includes DESTDIR=$(SYSROOT_DIR)
-	@python3 scripts/generate_ncurses_fallbacks.py $(NCURSES_BUILD_DIR)/ncurses/fallback.c
+	@TERMINFO=$(ROOTFS_DIR)/usr/share/terminfo python3 scripts/generate_ncurses_fallbacks.py $(NCURSES_BUILD_DIR)/ncurses/fallback.c
 	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/ncurses \
 	    MK_SHARED_LIB='$(PORT_CC) -Wl,-shared -Wl,-soname,$(NCURSESW_SONAME),-z,defs -o $$@'
 	@cp $(NCURSES_BUILD_DIR)/lib/$(NCURSESW_SONAME) $(SYSROOT_DIR)/usr/lib/

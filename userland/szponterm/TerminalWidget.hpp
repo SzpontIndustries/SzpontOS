@@ -56,6 +56,9 @@ private:
         TermCoord sel_end;
         std::vector<SearchMatch> matches;
         int active_match{-1};
+        int mouse_buttons{};
+        TermCoord last_mouse{-1, -1};
+        bool alternate{};
     };
 
     struct Palette {
@@ -78,6 +81,7 @@ private:
     bool draw_special_glyph(SzpontUI::Painter &painter, uint32_t cp, SzpontUI::Rect cell,
                             SzpontUI::Color color);
     TermCoord hit_cell(SzpontUI::Point pos) const;
+    void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false);
     void reset_blink();
     void show_toast(std::string text);
     void paint_tab_bar(SzpontUI::Painter &painter, const Palette &pal);

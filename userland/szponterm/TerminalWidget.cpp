@@ -26,6 +26,63 @@ Color brighten_bold(Color c) {
         c.a);
 }
 
+int mouse_button(MouseButton button) {
+    return button == MouseButton::Middle ? 1 : button == MouseButton::Right ? 2 : 0;
+}
+
+std::string special_key(uint32_t sym, int modifier, const TerminalSession &session) {
+    auto final = [modifier](char letter, bool application) {
+        if (modifier != 1) return "\033[1;" + std::to_string(modifier) + letter;
+        return std::string(application ? "\033O" : "\033[") + letter;
+    };
+    auto tilde = [modifier](int number) {
+        auto seq = "\033[" + std::to_string(number);
+        if (modifier != 1) seq += ";" + std::to_string(modifier);
+        return seq + '~';
+    };
+    if (sym >= XK_F1 && sym <= XK_F4) return final('P' + sym - XK_F1, true);
+    if (sym >= XK_F5 && sym <= XK_F12) {
+        static constexpr int codes[] = {15, 17, 18, 19, 20, 21, 23, 24};
+        return tilde(codes[sym - XK_F5]);
+    }
+    if (session.app_keypad()) {
+        if (sym >= XK_KP_0 && sym <= XK_KP_9) return final('p' + sym - XK_KP_0, true);
+        if (sym >= XK_KP_Multiply && sym <= XK_KP_Divide) return final('j' + sym - XK_KP_Multiply, true);
+        switch (sym) {
+        case XK_KP_Enter: return final('M', true);
+        case XK_KP_Equal: return final('X', true);
+        case XK_KP_Insert: return final('p', true);
+        case XK_KP_End: return final('q', true);
+        case XK_KP_Down: return final('r', true);
+        case XK_KP_Page_Down: return final('s', true);
+        case XK_KP_Left: return final('t', true);
+        case XK_KP_Begin: return final('u', true);
+        case XK_KP_Right: return final('v', true);
+        case XK_KP_Home: return final('w', true);
+        case XK_KP_Up: return final('x', true);
+        case XK_KP_Page_Up: return final('y', true);
+        case XK_KP_Delete: return final('n', true);
+        }
+    }
+    bool app = session.app_cursor();
+    switch (sym) {
+    case XK_Up: case XK_KP_Up: return final('A', app);
+    case XK_Down: case XK_KP_Down: return final('B', app);
+    case XK_Right: case XK_KP_Right: return final('C', app);
+    case XK_Left: case XK_KP_Left: return final('D', app);
+    case XK_Begin: case XK_KP_Begin: return final('E', app);
+    case XK_End: case XK_KP_End: return final('F', app);
+    case XK_Home: case XK_KP_Home: return final('H', app);
+    case XK_Insert: case XK_KP_Insert: return tilde(2);
+    case XK_Delete: case XK_KP_Delete: return tilde(3);
+    case XK_Page_Up: case XK_KP_Page_Up: return tilde(5);
+    case XK_Page_Down: case XK_KP_Page_Down: return tilde(6);
+    case XK_ISO_Left_Tab: return "\033[Z";
+    case XK_Tab: if (modifier == 2) return "\033[Z"; break;
+    }
+    return {};
+}
+
 } // namespace
 
 TerminalWidget::TerminalWidget(Window &window, std::vector<std::string> initial_exec,
@@ -245,7 +302,24 @@ void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const st
 
     int fd = session->master_fd();
     std::weak_ptr<TerminalSession> weak_sess = session;
-    session->on_dirty = [this]() { update(); };
+    session->on_dirty = [this, weak_sess]() {
+        auto session = weak_sess.lock();
+        for (auto &tab : tabs_) {
+            if (!session || tab.session != session) continue;
+            if (!session->mouse_tracking() || tab.alternate != session->alt_screen()) {
+                tab.mouse_buttons = 0;
+                tab.last_mouse = {-1, -1};
+            }
+            if (tab.alternate != session->alt_screen()) {
+                tab.alternate = session->alt_screen();
+                tab.has_selection = false;
+                tab.matches.clear();
+                tab.active_match = -1;
+            }
+            break;
+        }
+        update();
+    };
     session->on_write_pending = [fd](bool pending) {
         if (auto *app = Application::instance()) app->watch_writable(fd, pending);
     };
@@ -596,14 +670,10 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             const int px = grid_rect_.x + c * cell_w_;
             Rect cr{px, py, cell_w_, cell_h_};
 
-            uint32_t fg_val = cell.fg;
-            uint32_t bg_val = cell.bg;
-            if (cell.attrs & AttrReverse) std::swap(fg_val, bg_val);
-
-            Color bg = resolve_rgb(bg_val, pal.bg);
-            if (bg_val != DEFAULT_BG_COLOR) {
-                painter.fill_rect(cr, bg);
-            }
+            Color fg = resolve_rgb(cell.fg, pal.fg);
+            Color bg = resolve_rgb(cell.bg, pal.bg);
+            if (cell.attrs & AttrReverse) std::swap(fg, bg);
+            if (cell.bg != DEFAULT_BG_COLOR || (cell.attrs & AttrReverse)) painter.fill_rect(cr, bg);
 
             if (tab.has_selection) {
                 TermCoord here{abs_line, c};
@@ -624,7 +694,6 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                 }
             }
 
-            Color fg = resolve_rgb(fg_val, pal.fg);
             if (cell.attrs & AttrBold) fg = brighten_bold(fg);
             if (cell.attrs & AttrDim) fg = fg.with_opacity(0.55f);
 
@@ -774,6 +843,19 @@ TermCoord TerminalWidget::hit_cell(Point pos) const {
     return {sess.visible_first_line() + r, c};
 }
 
+void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release) {
+    auto &tab = tabs_[active_tab_];
+    auto &sess = *tab.session;
+    int col = std::clamp((event.x() - grid_rect_.x) / cell_w_, 0, sess.cols() - 1);
+    int row = std::clamp((event.y() - grid_rect_.y) / cell_h_, 0, sess.rows() - 1);
+    if ((code & 32) && tab.last_mouse == TermCoord{row, col}) return;
+    tab.last_mouse = {row, col};
+    if (event.modifiers().alt) code |= 8;
+    if (event.modifiers().ctrl) code |= 16;
+    sess.send_mouse(code, col, row, !release);
+    event.accept();
+}
+
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
     set_focus();
     reset_blink();
@@ -823,6 +905,13 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     auto &tab = tabs_[active_tab_];
     auto &sess = *tab.session;
 
+    if (sess.mouse_tracking() && !event.modifiers().shift && grid_rect_.contains(event.pos())) {
+        int button = mouse_button(event.button());
+        tab.mouse_buttons |= 1 << button;
+        report_mouse(event, button);
+        return;
+    }
+
     if (event.button() == MouseButton::Right) {
         int mw = ui_px(124);
         int mh = static_cast<int>(menu_items_.size()) * ui_px(28) + ui_px(8);
@@ -852,14 +941,6 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
         sess.scroll_to(static_cast<int>((1.0f - ratio) * sess.scrollback_count()));
         sb_drag_offset_ = sess.scroll_offset();
         update();
-        return;
-    }
-
-    // Forward mouse to child TUI if mouse reporting is active and Shift is not held
-    if (sess.mouse_tracking() && !event.modifiers().shift && canvas_rect_.contains(event.pos())) {
-        int c = std::clamp((event.x() - grid_rect_.x) / std::max(1, cell_w_), 0, sess.cols() - 1);
-        int r = std::clamp((event.y() - grid_rect_.y) / std::max(1, cell_h_), 0, sess.rows() - 1);
-        sess.send_mouse_sgr(0, c, r, true);
         return;
     }
 
@@ -925,10 +1006,26 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
         tab.sel_end = hit_cell(event.pos());
         tab.has_selection = (tab.sel_anchor != tab.sel_end);
         update();
+        return;
+    }
+    if (event.modifiers().shift || (!tab.mouse_buttons && !grid_rect_.contains(event.pos()))) return;
+    if (sess.mouse_tracking() == 1003 || (sess.mouse_tracking() == 1002 && tab.mouse_buttons)) {
+        int button = 0;
+        while (button < 3 && !(tab.mouse_buttons & (1 << button))) ++button;
+        report_mouse(event, 32 | button);
     }
 }
 
 void TerminalWidget::on_mouse_up(MouseEvent &event) {
+    if (tabs_.empty()) return;
+    auto &active = tabs_[active_tab_];
+    int button = mouse_button(event.button());
+    if (active.mouse_buttons & (1 << button)) {
+        active.mouse_buttons &= ~(1 << button);
+        report_mouse(event, button, true);
+        return;
+    }
+    if (event.button() != MouseButton::Left) return;
     dragging_scrollbar_ = false;
     if (selecting_) {
         selecting_ = false;
@@ -941,23 +1038,13 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
         }
         return;
     }
-    if (!tabs_.empty() && tabs_[active_tab_].session) {
-        auto &sess = *tabs_[active_tab_].session;
-        if (sess.mouse_tracking() && !event.modifiers().shift && canvas_rect_.contains(event.pos())) {
-            int c = std::clamp((event.x() - grid_rect_.x) / std::max(1, cell_w_), 0, sess.cols() - 1);
-            int r = std::clamp((event.y() - grid_rect_.y) / std::max(1, cell_h_), 0, sess.rows() - 1);
-            sess.send_mouse_sgr(0, c, r, false);
-        }
-    }
 }
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
     if (tabs_.empty() || !tabs_[active_tab_].session) return;
     auto &sess = *tabs_[active_tab_].session;
-    if (sess.mouse_tracking() && !event.modifiers().shift) {
-        int c = std::clamp((event.x() - grid_rect_.x) / std::max(1, cell_w_), 0, sess.cols() - 1);
-        int r = std::clamp((event.y() - grid_rect_.y) / std::max(1, cell_h_), 0, sess.rows() - 1);
-        sess.send_mouse_sgr(event.wheel() < 0 ? 64 : 65, c, r, true);
+    if (sess.mouse_tracking() && !event.modifiers().shift && grid_rect_.contains(event.pos())) {
+        report_mouse(event, event.wheel() < 0 ? 64 : 65);
     } else {
         sess.scroll_by(event.wheel() < 0 ? 3 : -3);
     }
@@ -999,75 +1086,65 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         event.accept();
         return;
     }
-    if (ctrl && (sym == XK_plus || sym == XK_equal || sym == XK_KP_Add)) {
+    if (tabs_.empty() || !tabs_[active_tab_].session) return;
+    auto &tab = tabs_[active_tab_];
+    auto &sess = *tab.session;
+    bool application = sess.alt_screen() || sess.app_cursor() || sess.app_keypad();
+    if (ctrl && (sym == XK_plus || sym == XK_equal || (!application && sym == XK_KP_Add))) {
         zoom(1); event.accept(); return;
     }
-    if (ctrl && (sym == XK_minus || sym == XK_underscore || sym == XK_KP_Subtract)) {
+    if (ctrl && (sym == XK_minus || (!application && sym == XK_KP_Subtract))) {
         zoom(-1); event.accept(); return;
     }
     if (ctrl && sym == XK_0) {
         reset_zoom(); event.accept(); return;
     }
-    if (ctrl && sym == XK_Insert) {
-        copy_selection(); event.accept(); return;
-    }
-    if (shift && sym == XK_Insert) {
-        paste_clipboard(); event.accept(); return;
-    }
-    if (alt && sym >= XK_1 && sym <= XK_9) {
+    if (!application && alt && sym >= XK_1 && sym <= XK_9) {
         int idx = static_cast<int>(sym - XK_1);
         if (idx < static_cast<int>(tabs_.size())) switch_tab(idx);
         event.accept();
         return;
     }
 
-    if (tabs_.empty() || !tabs_[active_tab_].session) return;
-    auto &tab = tabs_[active_tab_];
-    auto &sess = *tab.session;
+    if (!application && !alt) {
+        if (sym == XK_Insert && ctrl && !shift) { copy_selection(); event.accept(); return; }
+        if (sym == XK_Insert && shift && !ctrl) { paste_clipboard(); event.accept(); return; }
+        if (shift && !ctrl && sess.scrollback_count()) {
+            if (sym == XK_Page_Up) { sess.scroll_by(sess.rows() / 2); event.accept(); return; }
+            if (sym == XK_Page_Down) { sess.scroll_by(-sess.rows() / 2); event.accept(); return; }
+            if (sym == XK_Home) { sess.scroll_to(sess.scrollback_count()); event.accept(); return; }
+            if (sym == XK_End) { sess.scroll_to(0); event.accept(); return; }
+        }
+    }
 
-    if (shift && sym == XK_Page_Up) { sess.scroll_by(std::max(1, sess.rows() / 2)); event.accept(); return; }
-    if (shift && sym == XK_Page_Down) { sess.scroll_by(-std::max(1, sess.rows() / 2)); event.accept(); return; }
-    if (shift && sym == XK_Home) { sess.scroll_to(sess.scrollback_count()); event.accept(); return; }
-    if (shift && sym == XK_End) { sess.scroll_to(0); event.accept(); return; }
-
-    tab.has_selection = false;
-
-    std::string seq;
+    int modifier = 1 + shift + 2 * alt + 4 * ctrl;
+    auto seq = special_key(sym, modifier, sess);
+    if (!seq.empty()) {
+        tab.has_selection = false;
+        sess.write_input(seq);
+        event.accept();
+        return;
+    }
     if (sym == XK_Return || sym == XK_KP_Enter) seq = "\r";
-    else if (sym == XK_BackSpace) seq = "\177";
+    else if (sym == XK_BackSpace) seq = ctrl ? "\b" : "\177";
     else if (sym == XK_Tab) seq = "\t";
-    else if (sym == XK_ISO_Left_Tab) seq = "\033[Z";
     else if (sym == XK_Escape) seq = "\033";
-    else if (sym == XK_Up) seq = sess.app_cursor() ? "\033OA" : "\033[A";
-    else if (sym == XK_Down) seq = sess.app_cursor() ? "\033OB" : "\033[B";
-    else if (sym == XK_Right) seq = sess.app_cursor() ? "\033OC" : "\033[C";
-    else if (sym == XK_Left) seq = sess.app_cursor() ? "\033OD" : "\033[D";
-    else if (sym == XK_Home) seq = sess.app_cursor() ? "\033OH" : "\033[H";
-    else if (sym == XK_End) seq = sess.app_cursor() ? "\033OF" : "\033[F";
-    else if (sym == XK_Insert) seq = "\033[2~";
-    else if (sym == XK_Delete) seq = "\033[3~";
-    else if (sym == XK_Page_Up) seq = "\033[5~";
-    else if (sym == XK_Page_Down) seq = "\033[6~";
-    else if (sym >= XK_F1 && sym <= XK_F12) {
-        static constexpr const char *fkeys[] = {
-            "\033OP", "\033OQ", "\033OR", "\033OS",
-            "\033[15~", "\033[17~", "\033[18~", "\033[19~",
-            "\033[20~", "\033[21~", "\033[23~", "\033[24~"
-        };
-        seq = fkeys[sym - XK_F1];
-    } else if (ctrl) {
+    else if (ctrl) {
         if (sym >= 'a' && sym <= 'z') seq = std::string(1, static_cast<char>(sym - 'a' + 1));
         else if (sym >= 'A' && sym <= 'Z') seq = std::string(1, static_cast<char>(sym - 'A' + 1));
         else if (sym == ' ' || sym == '@') seq = std::string(1, '\0');
         else if (sym == '[') seq = std::string(1, 0x1B);
         else if (sym == '\\') seq = std::string(1, 0x1C);
         else if (sym == ']') seq = std::string(1, 0x1D);
-    } else if (!event.text().empty()) {
-        if (alt) seq = "\033";
-        seq += event.text();
+        else if (sym == '^' || sym == '6') seq = "\036";
+        else if (sym == '_' || sym == '/') seq = "\037";
+    } else {
+        seq = event.text();
     }
 
     if (!seq.empty()) {
+        tab.has_selection = false;
+        if (alt) seq.insert(seq.begin(), '\033');
         sess.write_input(seq);
         event.accept();
     }

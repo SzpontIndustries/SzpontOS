@@ -79,36 +79,30 @@ TerminalSession::~TerminalSession() {
 }
 
 void TerminalSession::reset_attributes() {
-    cur_fg_ = DEFAULT_FG_COLOR;
-    cur_bg_ = DEFAULT_BG_COLOR;
-    cur_attrs_ = 0;
+    screen_.cursor.fg = DEFAULT_FG_COLOR;
+    screen_.cursor.bg = DEFAULT_BG_COLOR;
+    screen_.cursor.attrs = 0;
 }
 
 void TerminalSession::reset_terminal() {
     cols_ = std::clamp(cols_, 16, 256);
     rows_ = std::clamp(rows_, 4, 128);
-    grid_.assign(rows_, std::vector<Cell>(cols_));
-    main_grid_ = grid_;
+    screen_ = {};
+    screen_.grid.assign(rows_, std::vector<Cell>(cols_));
+    screen_.bottom = rows_ - 1;
+    inactive_ = screen_;
     alt_screen_ = false;
-    cursor_x_ = 0;
-    cursor_y_ = 0;
-    top_margin_ = 0;
-    bottom_margin_ = rows_ - 1;
-    saved_x_ = 0;
-    saved_y_ = 0;
-    saved_fg_ = DEFAULT_FG_COLOR;
-    saved_bg_ = DEFAULT_BG_COLOR;
-    saved_attrs_ = 0;
+    app_keypad_ = insert_mode_ = false;
+    for (int x = 0; x < 256; ++x) tabs_[x] = x % 8 == 0;
     cursor_visible_ = true;
     cursor_shape_ = CursorShape::Block;
     app_cursor_ = false;
-    auto_wrap_ = true;
     bracketed_paste_ = false;
-    mouse_tracking_ = false;
+    mouse_tracking_ = 0;
     sgr_mouse_ = false;
     state_ = ParserState::Normal;
     utf8_cp_ = 0;
-    last_graphic_ = 0;
+    screen_.last_graphic = 0;
     utf8_rem_ = 0;
     reset_attributes();
 }
@@ -265,7 +259,8 @@ bool TerminalSession::read_pty() {
     char buf[8192];
     bool read_any = false;
     bool eof_or_err = false;
-    for (;;) {
+    // Leave time for X11 input and resize events under continuous PTY output.
+    for (int budget = 16; budget; --budget) {
         ssize_t n = read(master_fd_, buf, sizeof(buf));
         if (n > 0) {
             read_any = true;
@@ -362,20 +357,21 @@ void TerminalSession::enqueue_input(std::string_view data, bool bracketed) {
     pending_input_.append(data);
     if (bracketed) pending_input_.append(end);
     flush_input();
-    if (scroll_offset_ != 0) {
-        scroll_offset_ = 0;
+    if (screen_.offset != 0) {
+        screen_.offset = 0;
         if (on_dirty) on_dirty();
     }
 }
 
-void TerminalSession::send_mouse_sgr(int button_code, int col, int row, bool pressed) {
+void TerminalSession::send_mouse(int button_code, int col, int row, bool pressed) {
     if (!mouse_tracking_ || master_fd_ < 0) return;
     char seq[64];
     int len = 0;
     if (sgr_mouse_) {
         len = snprintf(seq, sizeof(seq), "\033[<%d;%d;%d%c",
                        button_code, col + 1, row + 1, pressed ? 'M' : 'm');
-    } else if (pressed && col < 223 && row < 223) {
+    } else if (col < 223 && row < 223) {
+        if (!pressed) button_code = (button_code & ~3) | 3;
         len = snprintf(seq, sizeof(seq), "\033[M%c%c%c",
                        32 + button_code, 33 + col, 33 + row);
     }
@@ -387,32 +383,11 @@ void TerminalSession::resize(int cols, int rows) {
     rows = std::clamp(rows, 4, 128);
     if (cols == cols_ && rows == rows_) return;
 
-    std::vector<std::vector<Cell>> next_grid(rows, std::vector<Cell>(cols));
-    int copy_rows = std::min(rows, rows_);
-    int copy_cols = std::min(cols, cols_);
-    for (int r = 0; r < copy_rows; ++r) {
-        for (int c = 0; c < copy_cols; ++c) {
-            next_grid[r][c] = grid_[r][c];
-        }
-    }
-    grid_ = std::move(next_grid);
-
-    if (alt_screen_) {
-        std::vector<std::vector<Cell>> next_main(rows, std::vector<Cell>(cols));
-        int mr = std::min(rows, static_cast<int>(main_grid_.size()));
-        for (int r = 0; r < mr; ++r) {
-            int mc = std::min(cols, static_cast<int>(main_grid_[r].size()));
-            for (int c = 0; c < mc; ++c) next_main[r][c] = main_grid_[r][c];
-        }
-        main_grid_ = std::move(next_main);
-    }
-
+    // Defer resizing the hidden buffer until it is displayed. Intermediate
+    // editor resizes must not crop the shell's rows or its saved cursor.
+    fit_screen(cols, rows);
     cols_ = cols;
     rows_ = rows;
-    top_margin_ = 0;
-    bottom_margin_ = rows_ - 1;
-    cursor_x_ = std::clamp(cursor_x_, 0, cols_ - 1);
-    cursor_y_ = std::clamp(cursor_y_, 0, rows_ - 1);
 
     if (master_fd_ >= 0) {
         struct winsize ws {};
@@ -423,12 +398,37 @@ void TerminalSession::resize(int cols, int rows) {
     if (on_dirty) on_dirty();
 }
 
+void TerminalSession::fit_screen(int cols, int rows) {
+    auto &s = screen_;
+    int old_rows = static_cast<int>(s.grid.size());
+    int shift = std::max(0, s.cursor.y + 1 - rows);
+    if (shift) {
+        if (!alt_screen_)
+            for (int i = 0; i < shift; ++i) push_scrollback(s.grid[i]);
+        s.grid.erase(s.grid.begin(), s.grid.begin() + shift);
+    }
+    s.grid.resize(rows);
+    for (auto &line : s.grid) line.resize(cols);
+    s.bottom = s.bottom == old_rows - 1 ? rows - 1 : std::min(s.bottom, rows - 1);
+    if (s.top >= s.bottom) {
+        s.top = 0;
+        s.bottom = rows - 1;
+    }
+    for (Cursor *c : {&s.cursor, &s.saved}) {
+        if (c->wrap_pending && c->x < cols - 1) {
+            ++c->x;
+            c->wrap_pending = false;
+        }
+        c->x = std::min(c->x, cols - 1);
+        c->y = std::clamp(c->y - shift, c->origin ? s.top : 0, c->origin ? s.bottom : rows - 1);
+    }
+}
+
 void TerminalSession::clear_scrollback_and_screen() {
-    scrollback_.clear();
-    scroll_offset_ = 0;
+    if (!alt_screen_) scrollback_.clear();
+    screen_.offset = 0;
     clear_all(true);
-    cursor_x_ = 0;
-    cursor_y_ = 0;
+    home();
     if (on_dirty) on_dirty();
 }
 
@@ -437,50 +437,50 @@ void TerminalSession::set_scrollback_limit(int limit) {
     while (static_cast<int>(scrollback_.size()) > scrollback_limit_) {
         scrollback_.pop_front();
     }
-    scroll_offset_ = std::clamp(scroll_offset_, 0, scrollback_count());
+    auto &main = alt_screen_ ? inactive_ : screen_;
+    main.offset = std::min(main.offset, static_cast<int>(scrollback_.size()));
 }
 
 void TerminalSession::scroll_by(int delta) {
-    scroll_to(scroll_offset_ + delta);
+    scroll_to(screen_.offset + delta);
 }
 
 void TerminalSession::scroll_to(int offset) {
     if (alt_screen_) {
-        scroll_offset_ = 0;
+        screen_.offset = 0;
         return;
     }
     int clamped = std::clamp(offset, 0, scrollback_count());
-    if (clamped == scroll_offset_) return;
-    scroll_offset_ = clamped;
+    if (clamped == screen_.offset) return;
+    screen_.offset = clamped;
     if (on_dirty) on_dirty();
 }
 
 int TerminalSession::visible_first_line() const {
-    if (alt_screen_) return scrollback_count();
-    return std::max(0, scrollback_count() - scroll_offset_);
+    return std::max(0, scrollback_count() - screen_.offset);
 }
 
 const std::vector<Cell> *TerminalSession::row_at(int abs_line) const {
     if (abs_line < 0 || abs_line >= total_lines()) return nullptr;
     int sb = scrollback_count();
     if (abs_line < sb) return &scrollback_[abs_line];
-    return &grid_[abs_line - sb];
+    return &screen_.grid[abs_line - sb];
 }
 
 const std::vector<Cell> &TerminalSession::visible_row(int screen_row) const {
     int line_idx = visible_first_line() + std::clamp(screen_row, 0, rows_ - 1);
     if (const auto *row = row_at(line_idx)) return *row;
-    return grid_[std::clamp(screen_row, 0, rows_ - 1)];
+    return screen_.grid[std::clamp(screen_row, 0, rows_ - 1)];
 }
 
 void TerminalSession::clear_line(int row, int start_col, int end_col, bool default_attrs) {
     if (row < 0 || row >= rows_) return;
     start_col = std::max(0, start_col);
     end_col = std::min(cols_, end_col);
-    uint32_t fg = default_attrs ? DEFAULT_FG_COLOR : cur_fg_;
-    uint32_t bg = default_attrs ? DEFAULT_BG_COLOR : cur_bg_;
+    uint32_t fg = default_attrs ? DEFAULT_FG_COLOR : screen_.cursor.fg;
+    uint32_t bg = default_attrs ? DEFAULT_BG_COLOR : screen_.cursor.bg;
     for (int c = start_col; c < end_col; ++c) {
-        grid_[row][c] = {' ', fg, bg, 0};
+        screen_.grid[row][c] = {' ', fg, bg, 0};
     }
 }
 
@@ -494,112 +494,114 @@ void TerminalSession::push_scrollback(const std::vector<Cell> &row) {
         scrollback_.pop_front();
     }
     scrollback_.push_back(row);
-    if (scroll_offset_ > 0) {
-        scroll_offset_ = std::min(scrollback_count(), scroll_offset_ + 1);
+    if (screen_.offset > 0) {
+        screen_.offset = std::min(scrollback_count(), screen_.offset + 1);
     }
 }
 
 void TerminalSession::scroll_up(int count) {
-    if (count <= 0) count = 1;
-    int top = std::clamp(top_margin_, 0, rows_ - 1);
-    int bot = std::clamp(bottom_margin_, 0, rows_ - 1);
-    if (top >= bot) return;
-
-    for (int i = 0; i < count; ++i) {
-        if (top == 0 && bot == rows_ - 1 && !alt_screen_) {
-            push_scrollback(grid_[0]);
-        }
-        for (int r = top; r < bot; ++r) {
-            grid_[r] = std::move(grid_[r + 1]);
-        }
-        grid_[bot].assign(cols_, Cell{' ', DEFAULT_FG_COLOR, DEFAULT_BG_COLOR, 0});
-    }
+    int n = std::min(count, screen_.bottom - screen_.top + 1);
+    if (!alt_screen_ && screen_.top == 0 && screen_.bottom == rows_ - 1)
+        for (int i = 0; i < n; ++i) push_scrollback(screen_.grid[i]);
+    std::rotate(screen_.grid.begin() + screen_.top, screen_.grid.begin() + screen_.top + n,
+                screen_.grid.begin() + screen_.bottom + 1);
+    for (int i = 0; i < n; ++i) clear_line(screen_.bottom - i, 0, cols_, false);
 }
 
 void TerminalSession::scroll_down(int count) {
-    if (count <= 0) count = 1;
-    int top = std::clamp(top_margin_, 0, rows_ - 1);
-    int bot = std::clamp(bottom_margin_, 0, rows_ - 1);
-    if (top >= bot) return;
-
-    for (int i = 0; i < count; ++i) {
-        for (int r = bot; r > top; --r) {
-            grid_[r] = std::move(grid_[r - 1]);
-        }
-        grid_[top].assign(cols_, Cell{' ', DEFAULT_FG_COLOR, DEFAULT_BG_COLOR, 0});
-    }
+    int n = std::min(count, screen_.bottom - screen_.top + 1);
+    auto end = screen_.grid.begin() + screen_.bottom + 1;
+    std::rotate(screen_.grid.begin() + screen_.top, end - n, end);
+    for (int i = 0; i < n; ++i) clear_line(screen_.top + i, 0, cols_, false);
 }
 
 void TerminalSession::insert_lines(int count) {
-    if (count <= 0) count = 1;
-    int top = cursor_y_;
-    int bot = bottom_margin_;
-    if (top < top_margin_ || top > bot) return;
-    for (int i = 0; i < count; ++i) {
-        for (int r = bot; r > top; --r) grid_[r] = std::move(grid_[r - 1]);
-        grid_[top].assign(cols_, Cell{' ', DEFAULT_FG_COLOR, DEFAULT_BG_COLOR, 0});
-    }
+    if (screen_.cursor.y < screen_.top || screen_.cursor.y > screen_.bottom) return;
+    int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
+    auto end = screen_.grid.begin() + screen_.bottom + 1;
+    std::rotate(screen_.grid.begin() + screen_.cursor.y, end - n, end);
+    for (int i = 0; i < n; ++i) clear_line(screen_.cursor.y + i, 0, cols_, false);
+    screen_.cursor.x = 0;
 }
 
 void TerminalSession::delete_lines(int count) {
-    if (count <= 0) count = 1;
-    int top = cursor_y_;
-    int bot = bottom_margin_;
-    if (top < top_margin_ || top > bot) return;
-    for (int i = 0; i < count; ++i) {
-        for (int r = top; r < bot; ++r) grid_[r] = std::move(grid_[r + 1]);
-        grid_[bot].assign(cols_, Cell{' ', DEFAULT_FG_COLOR, DEFAULT_BG_COLOR, 0});
-    }
+    if (screen_.cursor.y < screen_.top || screen_.cursor.y > screen_.bottom) return;
+    int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
+    std::rotate(screen_.grid.begin() + screen_.cursor.y, screen_.grid.begin() + screen_.cursor.y + n,
+                screen_.grid.begin() + screen_.bottom + 1);
+    for (int i = 0; i < n; ++i) clear_line(screen_.bottom - i, 0, cols_, false);
+    screen_.cursor.x = 0;
 }
 
 void TerminalSession::insert_chars(int count) {
     if (count <= 0) count = 1;
-    if (cursor_y_ < 0 || cursor_y_ >= rows_ || cursor_x_ < 0 || cursor_x_ >= cols_) return;
-    count = std::min(count, cols_ - cursor_x_);
-    auto &row = grid_[cursor_y_];
-    for (int c = cols_ - 1; c >= cursor_x_ + count; --c) row[c] = row[c - count];
-    clear_line(cursor_y_, cursor_x_, cursor_x_ + count, false);
+    if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
+    count = std::min(count, cols_ - screen_.cursor.x);
+    auto &row = screen_.grid[screen_.cursor.y];
+    for (int c = cols_ - 1; c >= screen_.cursor.x + count; --c) row[c] = row[c - count];
+    clear_line(screen_.cursor.y, screen_.cursor.x, screen_.cursor.x + count, false);
 }
 
 void TerminalSession::delete_chars(int count) {
     if (count <= 0) count = 1;
-    if (cursor_y_ < 0 || cursor_y_ >= rows_ || cursor_x_ < 0 || cursor_x_ >= cols_) return;
-    count = std::min(count, cols_ - cursor_x_);
-    auto &row = grid_[cursor_y_];
-    for (int c = cursor_x_; c < cols_ - count; ++c) row[c] = row[c + count];
-    clear_line(cursor_y_, cols_ - count, cols_, false);
+    if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
+    count = std::min(count, cols_ - screen_.cursor.x);
+    auto &row = screen_.grid[screen_.cursor.y];
+    for (int c = screen_.cursor.x; c < cols_ - count; ++c) row[c] = row[c + count];
+    clear_line(screen_.cursor.y, cols_ - count, cols_, false);
 }
 
 void TerminalSession::erase_chars(int count) {
     if (count <= 0) count = 1;
-    if (cursor_y_ < 0 || cursor_y_ >= rows_ || cursor_x_ < 0 || cursor_x_ >= cols_) return;
-    clear_line(cursor_y_, cursor_x_, std::min(cols_, cursor_x_ + count), false);
+    if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
+    clear_line(screen_.cursor.y, screen_.cursor.x, std::min(cols_, screen_.cursor.x + count), false);
 }
 
-void TerminalSession::set_alt_screen(bool enable) {
+void TerminalSession::home() {
+    auto &c = screen_.cursor;
+    c.x = 0;
+    c.y = c.origin ? screen_.top : 0;
+    c.wrap_pending = false;
+}
+
+void TerminalSession::restore_cursor() {
+    auto &c = screen_.cursor;
+    c = screen_.saved;
+    if (c.origin) c.y = std::clamp(c.y, screen_.top, screen_.bottom);
+}
+
+void TerminalSession::set_alt_screen(int mode, bool enable) {
     if (alt_screen_ == enable) return;
+    if (enable && mode == 1049) screen_.saved = screen_.cursor;
+    if (!enable && mode == 1047) clear_all(true);
+    std::swap(screen_, inactive_);
     alt_screen_ = enable;
-    last_graphic_ = 0;
-    if (enable) {
-        // ESC 7/8 and CSI s/u inside the editor use their own save slot.
-        main_x_ = cursor_x_;
-        main_y_ = cursor_y_;
-        main_fg_ = cur_fg_;
-        main_bg_ = cur_bg_;
-        main_attrs_ = cur_attrs_;
-        main_grid_ = grid_;
-        clear_all(true);
-        cursor_x_ = 0;
-        cursor_y_ = 0;
+    if (enable && mode == 1049) {
+        screen_ = {};
+        screen_.bottom = rows_ - 1;
+        screen_.grid.assign(rows_, std::vector<Cell>(cols_));
     } else {
-        grid_ = main_grid_;
-        cursor_x_ = std::clamp(main_x_, 0, cols_ - 1);
-        cursor_y_ = std::clamp(main_y_, 0, rows_ - 1);
-        cur_fg_ = main_fg_;
-        cur_bg_ = main_bg_;
-        cur_attrs_ = main_attrs_;
+        fit_screen(cols_, rows_);
+        if (!enable && mode == 1049) restore_cursor();
     }
-    scroll_offset_ = 0;
+}
+
+void TerminalSession::index_line(bool reverse) {
+    auto &c = screen_.cursor;
+    c.wrap_pending = false;
+    if (reverse && c.y == screen_.top) scroll_down(1);
+    else if (!reverse && c.y == screen_.bottom) scroll_up(1);
+    else c.y = std::clamp(c.y + (reverse ? -1 : 1), 0, rows_ - 1);
+}
+
+void TerminalSession::tabulate(int count, bool reverse) {
+    auto &c = screen_.cursor;
+    c.wrap_pending = false;
+    int edge = reverse ? 0 : cols_ - 1;
+    while (count && c.x != edge) {
+        c.x += reverse ? -1 : 1;
+        if (tabs_[c.x]) --count;
+    }
 }
 
 void TerminalSession::handle_sgr() {
@@ -610,49 +612,49 @@ void TerminalSession::handle_sgr() {
     for (int i = 0; i < csi_argc_; ++i) {
         int code = csi_args_[i];
         if (code == 0) reset_attributes();
-        else if (code == 1) cur_attrs_ |= AttrBold;
-        else if (code == 2) cur_attrs_ |= AttrDim;
-        else if (code == 3) cur_attrs_ |= AttrItalic;
-        else if (code == 4) cur_attrs_ |= AttrUnderline;
-        else if (code == 5) cur_attrs_ |= AttrBlink;
-        else if (code == 7) cur_attrs_ |= AttrReverse;
-        else if (code == 9) cur_attrs_ |= AttrStrike;
-        else if (code == 22) cur_attrs_ &= ~(AttrBold | AttrDim);
-        else if (code == 23) cur_attrs_ &= ~AttrItalic;
-        else if (code == 24) cur_attrs_ &= ~AttrUnderline;
-        else if (code == 25) cur_attrs_ &= ~AttrBlink;
-        else if (code == 27) cur_attrs_ &= ~AttrReverse;
-        else if (code == 29) cur_attrs_ &= ~AttrStrike;
-        else if (code >= 30 && code <= 37) cur_fg_ = g_ansi_16[code - 30];
+        else if (code == 1) screen_.cursor.attrs |= AttrBold;
+        else if (code == 2) screen_.cursor.attrs |= AttrDim;
+        else if (code == 3) screen_.cursor.attrs |= AttrItalic;
+        else if (code == 4) screen_.cursor.attrs |= AttrUnderline;
+        else if (code == 5) screen_.cursor.attrs |= AttrBlink;
+        else if (code == 7) screen_.cursor.attrs |= AttrReverse;
+        else if (code == 9) screen_.cursor.attrs |= AttrStrike;
+        else if (code == 22) screen_.cursor.attrs &= ~(AttrBold | AttrDim);
+        else if (code == 23) screen_.cursor.attrs &= ~AttrItalic;
+        else if (code == 24) screen_.cursor.attrs &= ~AttrUnderline;
+        else if (code == 25) screen_.cursor.attrs &= ~AttrBlink;
+        else if (code == 27) screen_.cursor.attrs &= ~AttrReverse;
+        else if (code == 29) screen_.cursor.attrs &= ~AttrStrike;
+        else if (code >= 30 && code <= 37) screen_.cursor.fg = g_ansi_16[code - 30];
         else if (code == 38) {
             if (i + 2 < csi_argc_ && csi_args_[i + 1] == 5) {
-                cur_fg_ = color_256(csi_args_[i + 2]);
+                screen_.cursor.fg = color_256(csi_args_[i + 2]);
                 i += 2;
             } else if (i + 4 < csi_argc_ && csi_args_[i + 1] == 2) {
                 uint8_t r = static_cast<uint8_t>(std::clamp(csi_args_[i + 2], 0, 255));
                 uint8_t g = static_cast<uint8_t>(std::clamp(csi_args_[i + 3], 0, 255));
                 uint8_t b = static_cast<uint8_t>(std::clamp(csi_args_[i + 4], 0, 255));
-                cur_fg_ = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
+                screen_.cursor.fg = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
                           (static_cast<uint32_t>(g) << 8) | b;
                 i += 4;
             }
-        } else if (code == 39) cur_fg_ = DEFAULT_FG_COLOR;
-        else if (code >= 40 && code <= 47) cur_bg_ = g_ansi_16[code - 40];
+        } else if (code == 39) screen_.cursor.fg = DEFAULT_FG_COLOR;
+        else if (code >= 40 && code <= 47) screen_.cursor.bg = g_ansi_16[code - 40];
         else if (code == 48) {
             if (i + 2 < csi_argc_ && csi_args_[i + 1] == 5) {
-                cur_bg_ = color_256(csi_args_[i + 2]);
+                screen_.cursor.bg = color_256(csi_args_[i + 2]);
                 i += 2;
             } else if (i + 4 < csi_argc_ && csi_args_[i + 1] == 2) {
                 uint8_t r = static_cast<uint8_t>(std::clamp(csi_args_[i + 2], 0, 255));
                 uint8_t g = static_cast<uint8_t>(std::clamp(csi_args_[i + 3], 0, 255));
                 uint8_t b = static_cast<uint8_t>(std::clamp(csi_args_[i + 4], 0, 255));
-                cur_bg_ = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
+                screen_.cursor.bg = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
                           (static_cast<uint32_t>(g) << 8) | b;
                 i += 4;
             }
-        } else if (code == 49) cur_bg_ = DEFAULT_BG_COLOR;
-        else if (code >= 90 && code <= 97) cur_fg_ = g_ansi_16[code - 90 + 8];
-        else if (code >= 100 && code <= 107) cur_bg_ = g_ansi_16[code - 100 + 8];
+        } else if (code == 49) screen_.cursor.bg = DEFAULT_BG_COLOR;
+        else if (code >= 90 && code <= 97) screen_.cursor.fg = g_ansi_16[code - 90 + 8];
+        else if (code >= 100 && code <= 107) screen_.cursor.bg = g_ansi_16[code - 100 + 8];
     }
 }
 
@@ -660,71 +662,95 @@ void TerminalSession::handle_csi(char final_char) {
     int arg1 = (csi_argc_ > 0 && csi_args_[0] > 0) ? csi_args_[0] : 1;
     int arg2 = (csi_argc_ > 1 && csi_args_[1] > 0) ? csi_args_[1] : 1;
 
+    auto &c = screen_.cursor;
     if (csi_private_) {
-        int count = std::max(1, csi_argc_);
-        for (int i = 0; i < count; ++i) {
+        if (final_char != 'h' && final_char != 'l') return;
+        bool enable = final_char == 'h';
+        for (int i = 0; i < csi_argc_; ++i) {
             int mode = csi_args_[i];
-            bool enable = (final_char == 'h');
-            if (final_char != 'h' && final_char != 'l') continue;
-            if (mode == 1) app_cursor_ = enable;
-            else if (mode == 7) auto_wrap_ = enable;
-            else if (mode == 25) cursor_visible_ = enable;
-            else if (mode == 47 || mode == 1047 || mode == 1049) set_alt_screen(enable);
-            else if (mode == 1000 || mode == 1002 || mode == 1003) mouse_tracking_ = enable;
-            else if (mode == 1006) sgr_mouse_ = enable;
-            else if (mode == 2004) bracketed_paste_ = enable;
+            switch (mode) {
+            case 1: app_cursor_ = enable; break;
+            case 6: c.origin = enable; home(); break;
+            case 7: c.auto_wrap = enable; c.wrap_pending = false; break;
+            case 25: cursor_visible_ = enable; break;
+            case 66: app_keypad_ = enable; break;
+            case 47: case 1047: case 1049: set_alt_screen(mode, enable); break;
+            case 1048:
+                if (enable) screen_.saved = c;
+                else restore_cursor();
+                break;
+            case 1000: case 1002: case 1003:
+                if (enable || mouse_tracking_ == mode) mouse_tracking_ = enable ? mode : 0;
+                break;
+            case 1006: sgr_mouse_ = enable; break;
+            case 2004: bracketed_paste_ = enable; break;
+            }
         }
         return;
     }
-
-    if (csi_space_ && final_char == 'q') {
-        int shape = csi_argc_ > 0 ? csi_args_[0] : 0;
+    if (csi_space_) {
+        if (final_char != 'q') return;
+        int shape = csi_args_[0];
         if (shape == 3 || shape == 4) cursor_shape_ = CursorShape::Underline;
         else if (shape == 5 || shape == 6) cursor_shape_ = CursorShape::Beam;
         else cursor_shape_ = CursorShape::Block;
         return;
     }
 
+    int origin = c.origin ? screen_.top : 0;
+    int limit = c.origin ? screen_.bottom : rows_ - 1;
+    if (std::string_view("ABCDEFGH`adefIJKLMPSTXZ@").find(final_char) != std::string_view::npos)
+        c.wrap_pending = false;
     switch (final_char) {
-    case 'b': // xterm REP repeats a decoded graphic, not its last byte.
-        if (last_graphic_)
-            for (int i = 0; i < std::min(arg1, cols_ * rows_); ++i) put_codepoint(last_graphic_);
+    case 'b': // REP repeats the decoded graphic, including ACS and UTF-8.
+        if (screen_.last_graphic)
+            for (int i = 0; i < std::min(arg1, cols_ * rows_); ++i) put_codepoint(screen_.last_graphic);
         break;
-    case 'A': cursor_y_ = std::max(top_margin_, cursor_y_ - arg1); break;
-    case 'B': cursor_y_ = std::min(bottom_margin_, cursor_y_ + arg1); break;
-    case 'C': cursor_x_ = std::min(cols_ - 1, cursor_x_ + arg1); break;
-    case 'D': cursor_x_ = std::max(0, cursor_x_ - arg1); break;
-    case 'E': cursor_x_ = 0; cursor_y_ = std::min(bottom_margin_, cursor_y_ + arg1); break;
-    case 'F': cursor_x_ = 0; cursor_y_ = std::max(top_margin_, cursor_y_ - arg1); break;
-    case 'G':
-    case '`': cursor_x_ = std::clamp(arg1 - 1, 0, cols_ - 1); break;
-    case 'd': cursor_y_ = std::clamp(arg1 - 1, 0, rows_ - 1); break;
-    case 'H':
-    case 'f':
-        cursor_y_ = std::clamp(arg1 - 1, 0, rows_ - 1);
-        cursor_x_ = std::clamp(arg2 - 1, 0, cols_ - 1);
+    case 'A': case 'F':
+        if (final_char == 'F') c.x = 0;
+        c.y = std::max(c.y >= screen_.top ? screen_.top : 0, c.y - arg1);
+        break;
+    case 'B': case 'e': case 'E':
+        if (final_char == 'E') c.x = 0;
+        c.y = std::min(c.y <= screen_.bottom ? screen_.bottom : rows_ - 1, c.y + arg1);
+        break;
+    case 'C': case 'a': c.x = std::min(cols_ - 1, c.x + arg1); break;
+    case 'D': c.x = std::max(0, c.x - arg1); break;
+    case 'G': case '`': c.x = std::min(arg1 - 1, cols_ - 1); break;
+    case 'd': case 'H': case 'f':
+        c.y = std::min(origin + arg1 - 1, limit);
+        if (final_char != 'd') c.x = std::min(arg2 - 1, cols_ - 1);
+        break;
+    case 'I': case 'Z': tabulate(arg1, final_char == 'Z'); break;
+    case 'g':
+        if (!csi_args_[0]) tabs_[c.x] = false;
+        else if (csi_args_[0] == 3) std::fill(std::begin(tabs_), std::end(tabs_), false);
+        break;
+    case 'h': case 'l':
+        for (int i = 0; i < csi_argc_; ++i)
+            if (csi_args_[i] == 4) insert_mode_ = final_char == 'h';
         break;
     case 'J': {
         int mode = csi_argc_ == 0 ? 0 : csi_args_[0];
         if (mode == 0) {
-            clear_line(cursor_y_, cursor_x_, cols_, false);
-            for (int r = cursor_y_ + 1; r < rows_; ++r) clear_line(r, 0, cols_, false);
+            clear_line(screen_.cursor.y, screen_.cursor.x, cols_, false);
+            for (int r = screen_.cursor.y + 1; r < rows_; ++r) clear_line(r, 0, cols_, false);
         } else if (mode == 1) {
-            for (int r = 0; r < cursor_y_; ++r) clear_line(r, 0, cols_, false);
-            clear_line(cursor_y_, 0, cursor_x_ + 1, false);
-        } else if (mode == 2 || mode == 3) {
-            if (mode == 3) scrollback_.clear();
-            clear_all(true);
-            cursor_x_ = 0;
-            cursor_y_ = 0;
+            for (int r = 0; r < screen_.cursor.y; ++r) clear_line(r, 0, cols_, false);
+            clear_line(screen_.cursor.y, 0, screen_.cursor.x + 1, false);
+        } else if (mode == 2) {
+            clear_all(false);
+        } else if (mode == 3 && !alt_screen_) {
+            scrollback_.clear();
+            screen_.offset = 0;
         }
         break;
     }
     case 'K': {
         int mode = csi_argc_ == 0 ? 0 : csi_args_[0];
-        if (mode == 0) clear_line(cursor_y_, cursor_x_, cols_, false);
-        else if (mode == 1) clear_line(cursor_y_, 0, cursor_x_ + 1, false);
-        else if (mode == 2) clear_line(cursor_y_, 0, cols_, false);
+        if (mode == 0) clear_line(screen_.cursor.y, screen_.cursor.x, cols_, false);
+        else if (mode == 1) clear_line(screen_.cursor.y, 0, screen_.cursor.x + 1, false);
+        else if (mode == 2) clear_line(screen_.cursor.y, 0, cols_, false);
         break;
     }
     case 'L': insert_lines(arg1); break;
@@ -734,35 +760,22 @@ void TerminalSession::handle_csi(char final_char) {
     case 'X': erase_chars(arg1); break;
     case 'S': scroll_up(arg1); break;
     case 'T': scroll_down(arg1); break;
-    case 'r':
-        top_margin_ = std::clamp(arg1 - 1, 0, rows_ - 1);
-        bottom_margin_ = (csi_argc_ > 1 && csi_args_[1] > 0) ? std::clamp(csi_args_[1] - 1, 0, rows_ - 1) : (rows_ - 1);
-        if (top_margin_ >= bottom_margin_) {
-            top_margin_ = 0;
-            bottom_margin_ = rows_ - 1;
+    case 'r': {
+        int bottom = csi_args_[1] ? std::min(rows_, arg2) : rows_;
+        if (arg1 < bottom) {
+            screen_.top = arg1 - 1;
+            screen_.bottom = bottom - 1;
+            home();
         }
-        cursor_x_ = 0;
-        cursor_y_ = 0;
         break;
+    }
     case 'm': handle_sgr(); break;
-    case 's':
-        saved_x_ = cursor_x_;
-        saved_y_ = cursor_y_;
-        saved_fg_ = cur_fg_;
-        saved_bg_ = cur_bg_;
-        saved_attrs_ = cur_attrs_;
-        break;
-    case 'u':
-        cursor_x_ = std::clamp(saved_x_, 0, cols_ - 1);
-        cursor_y_ = std::clamp(saved_y_, 0, rows_ - 1);
-        cur_fg_ = saved_fg_;
-        cur_bg_ = saved_bg_;
-        cur_attrs_ = saved_attrs_;
-        break;
+    case 's': if (!csi_argc_) screen_.saved = c; break;
+    case 'u': if (!csi_argc_) restore_cursor(); break;
     case 'n':
         if (arg1 == 6) {
             char cpr[32];
-            int len = snprintf(cpr, sizeof(cpr), "\033[%d;%dR", cursor_y_ + 1, cursor_x_ + 1);
+            int len = snprintf(cpr, sizeof(cpr), "\033[%d;%dR", c.y - origin + 1, c.x + 1);
             if (len > 0) write_input(std::string_view(cpr, static_cast<size_t>(len)));
         } else if (arg1 == 5) {
             write_input("\033[0n");
@@ -777,184 +790,156 @@ void TerminalSession::handle_csi(char final_char) {
 }
 
 void TerminalSession::put_codepoint(uint32_t cp) {
-    if (cursor_x_ >= cols_) {
-        if (auto_wrap_) {
-            cursor_x_ = 0;
-            cursor_y_++;
-            if (cursor_y_ > bottom_margin_) {
-                cursor_y_ = bottom_margin_;
-                scroll_up(1);
-            }
-        } else {
-            cursor_x_ = cols_ - 1;
-        }
+    auto &c = screen_.cursor;
+    if (c.wrap_pending) {
+        c.x = 0;
+        index_line();
     }
-    if (cursor_y_ >= 0 && cursor_y_ < rows_ && cursor_x_ >= 0 && cursor_x_ < cols_) {
-        grid_[cursor_y_][cursor_x_] = {cp, cur_fg_, cur_bg_, cur_attrs_};
-        last_graphic_ = cp;
-        cursor_x_++;
-    }
+    if (insert_mode_) insert_chars(1);
+    screen_.grid[c.y][c.x] = {cp, c.fg, c.bg, c.attrs};
+    screen_.last_graphic = cp;
+    if (c.x < cols_ - 1) ++c.x;
+    else c.wrap_pending = c.auto_wrap;
 }
 
 void TerminalSession::put_byte(uint8_t byte) {
-    if (state_ == ParserState::Normal) {
-        if (utf8_rem_ > 0) {
-            if ((byte & 0xC0) == 0x80) {
-                utf8_cp_ = (utf8_cp_ << 6) | (byte & 0x3F);
-                if (--utf8_rem_ == 0) {
-                    bool invalid = utf8_cp_ < utf8_min_ || utf8_cp_ > 0x10ffff ||
-                                   (utf8_cp_ >= 0xd800 && utf8_cp_ <= 0xdfff);
-                    put_codepoint(invalid ? 0xfffd : utf8_cp_);
-                }
-                return;
+    using State = ParserState;
+    auto &c = screen_.cursor;
+    if (utf8_rem_) {
+        if ((byte & 0xc0) == 0x80) {
+            utf8_cp_ = (utf8_cp_ << 6) | (byte & 63);
+            if (--utf8_rem_ == 0) {
+                bool invalid = utf8_cp_ < utf8_min_ || utf8_cp_ > 0x10ffff ||
+                               (utf8_cp_ >= 0xd800 && utf8_cp_ <= 0xdfff);
+                put_codepoint(invalid ? 0xfffd : utf8_cp_);
             }
-            utf8_rem_ = 0;
-            put_codepoint(0xFFFD);
+            return;
         }
-
-        if (byte == 0x1B) {
-            state_ = ParserState::Esc;
-        } else if (byte == '\r') {
-            cursor_x_ = 0;
-        } else if (byte == '\n' || byte == '\v' || byte == '\f') {
-            cursor_x_ = 0;
-            cursor_y_++;
-            if (cursor_y_ > bottom_margin_) {
-                cursor_y_ = bottom_margin_;
-                scroll_up(1);
+        utf8_rem_ = 0;
+        put_codepoint(0xfffd);
+    }
+    if (byte == 0x18 || byte == 0x1a) { // CAN, SUB
+        state_ = State::Normal;
+        return;
+    }
+    if (state_ == State::String || state_ == State::StringEsc) {
+        if ((osc_ && byte == '\a') || (state_ == State::StringEsc && byte == '\\')) {
+            state_ = State::Normal;
+            if (osc_ && !oversized_ && osc_buf_.size() > 2 &&
+                (osc_buf_.rfind("0;", 0) == 0 || osc_buf_.rfind("2;", 0) == 0) &&
+                SzpontUI::Utf8::valid(osc_buf_)) {
+                title_ = osc_buf_.substr(2);
+                if (on_title_changed) on_title_changed(title_);
             }
-        } else if (byte == '\b') {
-            if (cursor_x_ > 0) cursor_x_--;
-        } else if (byte == '\t') {
-            cursor_x_ = std::min(cols_ - 1, (cursor_x_ + 8) & ~7);
-        } else if (byte == '\a') {
-            if (on_bell) on_bell();
-        } else if (byte == 127) {
-            // Ignored
-        } else if (byte >= 32 && byte < 127) {
-            put_codepoint(byte);
-        } else if (byte >= 0xc2 && byte <= 0xdf) {
-            utf8_min_ = 0x80;
-            utf8_cp_ = byte & 0x1F;
-            utf8_rem_ = 1;
-        } else if ((byte & 0xF0) == 0xE0) {
-            utf8_min_ = 0x800;
-            utf8_cp_ = byte & 0x0F;
-            utf8_rem_ = 2;
-        } else if (byte >= 0xf0 && byte <= 0xf4) {
-            utf8_min_ = 0x10000;
-            utf8_cp_ = byte & 0x07;
-            utf8_rem_ = 3;
-        } else if (byte >= 128) {
-            put_codepoint(0xfffd);
+            return;
+        }
+        if (state_ == State::StringEsc) {
+            // A new escape sequence cancels an unterminated string.
+            state_ = State::Esc;
+        } else {
+            if (byte == 0x1b) state_ = State::StringEsc;
+            else if (osc_ && byte >= 32 && byte != 127) {
+                if (osc_buf_.size() < 255) osc_buf_ += static_cast<char>(byte);
+                else oversized_ = true;
+            }
+            return;
+        }
+    }
+    if (byte < 32 || byte == 127) {
+        switch (byte) {
+        case 0x1b: state_ = State::Esc; break;
+        case '\r': c.x = 0; c.wrap_pending = false; break;
+        case '\n': case '\v': case '\f': index_line(); break;
+        case '\b': c.x = std::max(0, c.x - 1); c.wrap_pending = false; break;
+        case '\t': tabulate(1); break;
+        case '\a': if (on_bell) on_bell(); break;
+        case 0x0e: case 0x0f: c.shift_out = byte == 0x0e; break;
         }
         return;
     }
-
-    if (state_ == ParserState::Esc) {
-        utf8_rem_ = 0;
-        if (byte == '[') {
-            state_ = ParserState::Csi;
+    if (state_ == State::Esc) {
+        state_ = State::Normal;
+        if (byte < 0x30) {
+            intermediate_ = byte;
+            state_ = State::Intermediate;
+            return;
+        }
+        switch (byte) {
+        case '[':
+            state_ = State::Csi;
             csi_argc_ = 0;
             std::fill(std::begin(csi_args_), std::end(csi_args_), 0);
-            csi_private_ = false;
-            csi_space_ = false;
-        } else if (byte == ']') {
-            state_ = ParserState::Osc;
+            csi_private_ = csi_space_ = false;
+            break;
+        case ']': case 'P': case 'X': case '^': case '_':
+            state_ = State::String;
+            osc_ = byte == ']';
+            oversized_ = false;
             osc_buf_.clear();
-        } else if (byte == '(' || byte == ')') {
-            state_ = ParserState::Charset;
-        } else if (byte == '7') {
-            saved_x_ = cursor_x_;
-            saved_y_ = cursor_y_;
-            saved_fg_ = cur_fg_;
-            saved_bg_ = cur_bg_;
-            saved_attrs_ = cur_attrs_;
-            state_ = ParserState::Normal;
-        } else if (byte == '8') {
-            cursor_x_ = std::clamp(saved_x_, 0, cols_ - 1);
-            cursor_y_ = std::clamp(saved_y_, 0, rows_ - 1);
-            cur_fg_ = saved_fg_;
-            cur_bg_ = saved_bg_;
-            cur_attrs_ = saved_attrs_;
-            state_ = ParserState::Normal;
-        } else if (byte == 'M') {
-            if (cursor_y_ <= top_margin_) scroll_down(1);
-            else cursor_y_--;
-            state_ = ParserState::Normal;
-        } else if (byte == 'D') {
-            if (cursor_y_ >= bottom_margin_) scroll_up(1);
-            else cursor_y_++;
-            state_ = ParserState::Normal;
-        } else if (byte == 'E') {
-            cursor_x_ = 0;
-            if (cursor_y_ >= bottom_margin_) scroll_up(1);
-            else cursor_y_++;
-            state_ = ParserState::Normal;
-        } else if (byte == 'c') {
-            reset_terminal();
-        } else {
-            state_ = ParserState::Normal;
+            break;
+        case '7': screen_.saved = c; break;
+        case '8': restore_cursor(); break;
+        case 'M': index_line(true); break;
+        case 'D': index_line(); break;
+        case 'E': c.x = 0; index_line(); break;
+        case 'H': tabs_[c.x] = true; break;
+        case '=': case '>': app_keypad_ = byte == '='; break;
+        case 'c': reset_terminal(); break;
         }
         return;
     }
-
-    if (state_ == ParserState::Charset) {
-        state_ = ParserState::Normal;
+    if (state_ == State::Intermediate) {
+        if (byte < 0x30) { intermediate_ = 0; return; }
+        if ((intermediate_ == '(' || intermediate_ == ')') && (byte == '0' || byte == 'B'))
+            c.graphics[intermediate_ == ')'] = byte == '0';
+        state_ = State::Normal;
         return;
     }
-
-    if (state_ == ParserState::Csi) {
-        if (byte == '?') {
+    if (state_ == State::Csi || state_ == State::IgnoreCsi) {
+        if (byte >= 0x40 && byte <= 0x7e) {
+            if (state_ == State::Csi) handle_csi(byte);
+            state_ = State::Normal;
+        } else if (state_ == State::IgnoreCsi) {
+            return;
+        } else if (csi_space_) {
+            state_ = State::IgnoreCsi;
+        } else if (byte == '?' && !csi_private_ && !csi_argc_) {
             csi_private_ = true;
-        } else if (byte == ' ') {
+        } else if (byte == ' ' && !csi_private_) {
             csi_space_ = true;
         } else if (byte >= '0' && byte <= '9') {
-            if (csi_argc_ == 0) {
-                csi_argc_ = 1;
-                csi_args_[0] = 0;
-            }
-            csi_args_[csi_argc_ - 1] = csi_args_[csi_argc_ - 1] * 10 + (byte - '0');
+            if (!csi_argc_) csi_argc_ = 1;
+            auto &arg = csi_args_[csi_argc_ - 1];
+            int next = arg * 10 + (byte - '0');
+            if (next > 65535) state_ = State::IgnoreCsi;
+            else arg = next;
         } else if (byte == ';') {
-            if (csi_argc_ == 0) {
-                csi_argc_ = 1;
-                csi_args_[0] = 0;
-            }
-            if (csi_argc_ < 16) {
-                csi_args_[csi_argc_++] = 0;
-            }
-        } else if (byte >= 0x40 && byte <= 0x7E) {
-            handle_csi(static_cast<char>(byte));
-            state_ = ParserState::Normal;
-        } else if (byte == 0x1B) {
-            state_ = ParserState::Esc;
+            if (!csi_argc_) csi_argc_ = 1;
+            if (csi_argc_ < static_cast<int>(std::size(csi_args_))) ++csi_argc_;
+            else state_ = State::IgnoreCsi;
+        } else {
+            state_ = State::IgnoreCsi;
         }
         return;
     }
-
-    if (state_ == ParserState::Osc) {
-        if (byte == '\a') {
-            if ((osc_buf_.rfind("0;", 0) == 0 || osc_buf_.rfind("2;", 0) == 0) && osc_buf_.size() > 2) {
-                title_ = osc_buf_.substr(2);
-                if (on_title_changed) on_title_changed(title_);
-            }
-            state_ = ParserState::Normal;
-        } else if (byte == 0x1B) {
-            state_ = ParserState::OscEsc;
-        } else if (osc_buf_.size() < 255) {
-            osc_buf_ += static_cast<char>(byte);
-        }
-        return;
-    }
-
-    if (state_ == ParserState::OscEsc) {
-        if (byte == '\\') {
-            if ((osc_buf_.rfind("0;", 0) == 0 || osc_buf_.rfind("2;", 0) == 0) && osc_buf_.size() > 2) {
-                title_ = osc_buf_.substr(2);
-                if (on_title_changed) on_title_changed(title_);
-            }
-        }
-        state_ = ParserState::Normal;
+    if (byte < 127) {
+        static constexpr char32_t dec[] = U" ◆▒␉␌␍␊°±␤␋┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·";
+        static_assert(std::size(dec) == '~' - '_' + 2);
+        put_codepoint(c.graphics[c.shift_out] && byte >= '_' ? dec[byte - '_'] : byte);
+    } else if (byte >= 0xc2 && byte <= 0xdf) {
+        utf8_min_ = 0x80;
+        utf8_cp_ = byte & 31;
+        utf8_rem_ = 1;
+    } else if (byte >= 0xe0 && byte <= 0xef) {
+        utf8_min_ = 0x800;
+        utf8_cp_ = byte & 15;
+        utf8_rem_ = 2;
+    } else if (byte >= 0xf0 && byte <= 0xf4) {
+        utf8_min_ = 0x10000;
+        utf8_cp_ = byte & 7;
+        utf8_rem_ = 3;
+    } else {
+        put_codepoint(0xfffd);
     }
 }
 
