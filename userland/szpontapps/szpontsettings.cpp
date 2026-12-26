@@ -1890,44 +1890,90 @@ private:
         return true;
     }
 
-    bool save_session() {
-        auto &backend = X11Backend::instance();
+    // A batch may still be rejected by the WM after rename. Keep the lock
+    // until the last undo has run, but never while asking for a decision.
+    struct ProfileLock {
+        int fd{-1};
+        void release() {
+            if (fd >= 0) close(fd);
+            fd = -1;
+        }
+        ~ProfileLock() { release(); }
+    } session_lock_;
+
+    bool prepare_session() {
+        session_conflicts_ = 0;
+        if (!region_dirty_ && !input_changed()) return true;
         const char *home = getenv("HOME");
-        struct DirectoryLock {
-            int fd;
-            ~DirectoryLock() { if (fd >= 0) close(fd); }
-        } lock{session_lock_profile(home, LOCK_EX)};
-        if (lock.fd < 0) {
+        session_lock_.fd = session_lock_profile(home, LOCK_EX);
+        if (session_lock_.fd < 0) {
             save_error_ = std::string("Profile lock: ") + strerror(errno);
             return false;
         }
 
-        // Merge only fields edited here; another window may have saved since opening.
         auto profile = session_settings(0);
         if (session_read_profile(home, &profile) && errno != ENOENT) {
             save_error_ = std::string("Cannot read profile: ") + strerror(errno);
+            session_lock_.release();
             return false;
         }
-        const auto &pending = pending_region_, &saved = saved_region_;
-        if (strcmp(pending.lang, saved.lang)) strcpy(profile.lang, pending.lang);
-        if (strcmp(pending.zone, saved.zone)) strcpy(profile.zone, pending.zone);
-        if (strcmp(pending.layout, saved.layout)) strcpy(profile.layout, pending.layout);
-        auto &input = profile.input;
-        if (pending.input.repeat != saved.input.repeat) input.repeat = pending.input.repeat;
-        if (pending.input.acceleration != saved.input.acceleration) input.acceleration = pending.input.acceleration;
-        if (pending.input.threshold != saved.input.threshold) input.threshold = pending.input.threshold;
+        session_conflicts_ = session_merge_profile(&saved_region_, &pending_region_, &profile,
+                                                   &session_choices_, &merged_region_);
+        if (session_conflicts_) {
+            session_lock_.release();
+            save_error_ = "Session profile changed elsewhere. Draft not applied.";
+            return false;
+        }
+        return true;
+    }
 
+    void resolve_session(bool close_after) {
+        unsigned field = session_conflicts_ & -session_conflicts_;
+        const auto &local = pending_region_, &external = session_choices_.reviewed;
+        auto ask = [this, field, close_after](std::string name, std::string mine, std::string theirs) {
+            mode_dialog_->present("Conflict: " + name,
+                "Local: " + mine + "\nExternal: " + theirs,
+                "Keep mine", [this, field, close_after] {
+                    session_choices_.local |= field;
+                    continue_apply(close_after);
+                }, "Use external", [this, field, close_after] {
+                    session_choices_.external |= field;
+                    continue_apply(close_after);
+                });
+        };
+        switch (field) {
+            case SESSION_LANG: return ask("Language", local.lang + sizeof("LANG=") - 1,
+                                          external.lang + sizeof("LANG=") - 1);
+            case SESSION_ZONE: return ask("Time zone", local.zone + sizeof("TZ=") - 1,
+                                          external.zone + sizeof("TZ=") - 1);
+            case SESSION_LAYOUT: return ask("Keyboard layout", session_layout(&local), session_layout(&external));
+            case SESSION_REPEAT: return ask("Key repeat", local.input.repeat ? "On" : "Off",
+                                            external.input.repeat ? "On" : "Off");
+            case SESSION_ACCEL: return ask("Pointer speed", std::to_string(local.input.acceleration) + "x",
+                                           std::to_string(external.input.acceleration) + "x");
+            case SESSION_THRESHOLD: return ask("Pointer threshold", std::to_string(local.input.threshold) + " px",
+                                               std::to_string(external.input.threshold) + " px");
+        }
+    }
+
+    bool save_session() {
+        auto &backend = X11Backend::instance();
+        const auto &profile = merged_region_;
+        const auto &input = profile.input;
         session_update_t update;
-        if (session_stage_profile(home, &profile, &update)) {
+        if (session_stage_profile(getenv("HOME"), &profile, &update)) {
             save_error_ = std::string("Profile: ") + strerror(errno);
             return false;
         }
         X11Backend::InputControls before{};
         auto layout = backend.keyboard_layout();
         const char *next = session_layout(&profile);
-        bool change_layout = region_dirty_ && layout != next;
+        bool change_layout = layout != next;
         FileSnapshot previous;
-        if (!previous.capture(update.path) || (change_layout && layout.empty()) || !backend.input_controls(before)) {
+        // Rename preserves the staged inode. Obtain its identity before any
+        // X11 change so even a failure immediately after publication is undoable.
+        if (!previous.capture(update.path) || lstat(update.temporary, &previous.published) ||
+            layout.empty() || !backend.input_controls(before)) {
             unlink(update.temporary);
             save_error_ = "Cannot read current input settings.";
             return false;
@@ -1947,15 +1993,14 @@ private:
             save_error_ = std::string("Profile: ") + strerror(errno);
             return false;
         }
-        if (!remember_write(std::move(previous))) return false;
+        undo_.push_back([file = std::move(previous)] { return file.restore(); });
         undo_.push_back([old = session_settings(1)] {
             return !export_session_settings(&old) && !load_session_settings();
         });
-        if (fsync(lock.fd) || export_session_settings(&profile) || load_session_settings()) {
+        if (fsync(session_lock_.fd) || export_session_settings(&profile) || load_session_settings()) {
             save_error_ = "Cannot sync or activate session settings.";
             return false;
         }
-        merged_region_ = profile;
         return true;
     }
 
@@ -1977,25 +2022,28 @@ private:
     bool save_domains() {
         saving_ = true;
         save_error_.clear();
-        if (!save_system_configs(save_error_) || !save_apps()) return false;
+        if (!prepare_session() || !save_system_configs(save_error_) || !save_apps()) return false;
         if (terminal_dirty() && !save_profile("terminal", [this] {
             return TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_);
         })) return false;
         if (dirty_ && !save_profile("appearance", [this] {
             return ThemeManager::instance().save_appearance(pending_app_, saved_app_, save_error_);
         })) return false;
-        return !(region_dirty_ || input_changed()) || save_session();
+        return session_lock_.fd < 0 || save_session();
     }
 
     void rollback_save() {
         bool restored = true;
         for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) restored = (*it)() && restored;
         undo_.clear();
+        session_lock_.release();
         ThemeManager::instance().refresh_profile(true);
         TerminalProfiles::instance().refresh();
+        bool close_after = close_after_save_;
         saving_ = close_after_save_ = false;
         set_status(restored ? save_error_ : save_error_ + " Rollback incomplete.", true);
-        if (!app_conflict_.empty()) {
+        if (session_conflicts_) resolve_session(close_after);
+        else if (!app_conflict_.empty()) {
             auto mime = app_conflict_;
             app_conflict_.clear();
             mode_dialog_->present("Default changed: " + mime,
@@ -2015,6 +2063,7 @@ private:
 
     void finish_save() {
         undo_.clear();
+        session_lock_.release();
         bool regional = region_dirty_;
         if (regional || input_changed()) {
             saved_region_ = pending_region_ = merged_region_;
@@ -2041,6 +2090,21 @@ private:
 
     void apply_all(bool close_after = false) {
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
+        session_choices_ = {};
+        continue_apply(close_after);
+    }
+
+    void continue_apply(bool close_after) {
+        // Resolve before starting a timed display trial. save_domains checks
+        // again after Keep, since another instance may save during the trial.
+        if (!mode_key_.empty()) {
+            if (!prepare_session()) {
+                set_status(save_error_, true);
+                if (session_conflicts_) resolve_session(close_after);
+                return;
+            }
+            session_lock_.release();
+        }
         close_after_save_ = close_after;
         if (!mode_key_.empty()) start_preview(true);
         else if (save_domains()) finish_save();
@@ -2163,6 +2227,8 @@ private:
     std::string status_;
     bool status_error_{false};
     session_settings_t saved_region_{}, pending_region_{}, merged_region_{};
+    session_choices_t session_choices_{};
+    unsigned session_conflicts_{};
     std::shared_ptr<SegmentedControl> language_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> timezone_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> keyboard_{std::make_shared<SegmentedControl>()};

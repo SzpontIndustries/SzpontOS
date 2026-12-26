@@ -28,6 +28,50 @@ typedef struct {
     session_input_t input;
 } session_settings_t;
 
+enum {
+    SESSION_LANG = 1u << 0, SESSION_ZONE = 1u << 1, SESSION_LAYOUT = 1u << 2,
+    SESSION_REPEAT = 1u << 3, SESSION_ACCEL = 1u << 4, SESSION_THRESHOLD = 1u << 5
+};
+
+/* Compare values, not padding or bytes left after a shorter environment entry. */
+static inline unsigned session_difference(const session_settings_t *a, const session_settings_t *b) {
+    unsigned fields = 0;
+    if (strcmp(a->lang, b->lang)) fields |= SESSION_LANG;
+    if (strcmp(a->zone, b->zone)) fields |= SESSION_ZONE;
+    if (strcmp(a->layout, b->layout)) fields |= SESSION_LAYOUT;
+    if (a->input.repeat != b->input.repeat) fields |= SESSION_REPEAT;
+    if (a->input.acceleration != b->input.acceleration) fields |= SESSION_ACCEL;
+    if (a->input.threshold != b->input.threshold) fields |= SESSION_THRESHOLD;
+    return fields;
+}
+
+/* Caller holds the profile lock. Choices apply only to the external values
+ * actually shown; a later edit to one of them needs a fresh decision. */
+typedef struct {
+    session_settings_t reviewed;
+    unsigned local, external;
+} session_choices_t;
+
+static inline unsigned session_merge_profile(const session_settings_t *base, const session_settings_t *draft,
+                                             const session_settings_t *current, session_choices_t *choices,
+                                             session_settings_t *merged) {
+    unsigned edited = session_difference(base, draft);
+    unsigned conflicts = edited & session_difference(base, current) & session_difference(draft, current);
+    unsigned valid = conflicts & ~session_difference(&choices->reviewed, current);
+    choices->local &= valid;
+    choices->external &= valid;
+    choices->reviewed = *current;
+    unsigned take = (edited & ~conflicts) | choices->local;
+    *merged = *current;
+    if (take & SESSION_LANG) strcpy(merged->lang, draft->lang);
+    if (take & SESSION_ZONE) strcpy(merged->zone, draft->zone);
+    if (take & SESSION_LAYOUT) strcpy(merged->layout, draft->layout);
+    if (take & SESSION_REPEAT) merged->input.repeat = draft->input.repeat;
+    if (take & SESSION_ACCEL) merged->input.acceleration = draft->input.acceleration;
+    if (take & SESSION_THRESHOLD) merged->input.threshold = draft->input.threshold;
+    return conflicts & ~(choices->local | choices->external);
+}
+
 static inline const char *session_layout(const session_settings_t *s) {
     return s->layout + sizeof("XKB_DEFAULT_LAYOUT=") - 1;
 }
