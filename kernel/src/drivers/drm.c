@@ -1112,14 +1112,21 @@ static void retire_flip(void) {
     spinlock_release(&g_drm_lock);
 }
 
+/* KMS protects both the pending list and the worker's use of each client.
+ * Unlink before notifying readers or dropping the final file reference. */
+static void unlink_pending(drm_client_t **link) {
+    drm_client_t *c = *link;
+    *link = c->next;
+    c->next = NULL;
+    c->reserved = 0;
+}
+
 static void reset_timeline(void) {
     ++g_epoch;
     retire_flip();
     while (g_pending) {
         drm_client_t *c = g_pending;
-        g_pending = c->next;
-        c->next = NULL;
-        c->reserved = 0;
+        unlink_pending(&g_pending);
         spinlock_acquire(&g_drm_lock);
         c->cancelled = true;
         ++c->cancel_generation;
@@ -1135,16 +1142,28 @@ static void reset_timeline(void) {
     wait_queue_wake_all(&g_modeset);
 }
 
-static void complete_event(drm_client_t *c, drm_pending_t event, uint64_t ns) {
+/* Publish the whole due prefix atomically. A reader awakened by this sample
+ * can drain all its completions, including across a FIFO wrap. Immediate
+ * submissions supply their own timestamp and already have a final target. */
+static void complete_events(drm_client_t *c, const drm_pending_t *events, size_t count,
+                            uint64_t timestamp, bool sampled) {
     spinlock_acquire(&g_drm_lock);
     drm_event_queue_t *q = &c->queue;
-    q->events[q->tail] = (struct drm_event_vblank){
-        .base = { event.type, sizeof(struct drm_event_vblank) }, .user_data = event.data,
-        .tv_sec = ns / 1000000000, .tv_usec = ns % 1000000000 / 1000,
-        .sequence = (uint32_t)event.target, .crtc_id = g_crtc.crtc_id
-    };
-    q->tail = (q->tail + 1) % DRM_MAX_EVENTS;
-    ++q->count;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t target = events[i].target, ns = timestamp;
+        if (sampled) {
+            /* Hardware has no timestamp for skipped frame edges. */
+            if (g_clock.hardware) target = g_clock.sequence;
+            else ns -= (g_clock.sequence - target) * g_clock.period_ns;
+        }
+        q->events[q->tail] = (struct drm_event_vblank){
+            .base = { events[i].type, sizeof(struct drm_event_vblank) }, .user_data = events[i].data,
+            .tv_sec = ns / 1000000000, .tv_usec = ns % 1000000000 / 1000,
+            .sequence = (uint32_t)target, .crtc_id = g_crtc.crtc_id
+        };
+        q->tail = (q->tail + 1) % DRM_MAX_EVENTS;
+    }
+    q->count += count;
     bool readable = !c->reading;
     if (!readable) c->notify_after_read = true;
     spinlock_release(&g_drm_lock);
@@ -1162,20 +1181,14 @@ static uint64_t service_timeline(void) {
     for (drm_client_t **link = &g_pending; *link;) {
         drm_client_t *c = *link;
         size_t n = 0;
-        while (n < c->reserved && c->pending[n].target <= g_clock.sequence) {
-            drm_pending_t event = c->pending[n++];
-            /* A hardware sample has no timestamp for skipped edges. */
-            if (g_clock.hardware) event.target = g_clock.sequence;
-            uint64_t late = (g_clock.sequence - event.target) * g_clock.period_ns;
-            complete_event(c, event, g_clock.timestamp_ns - late);
-        }
+        while (n < c->reserved && c->pending[n].target <= g_clock.sequence) ++n;
+        if (n) complete_events(c, c->pending, n, g_clock.timestamp_ns, true);
         c->reserved -= n;
         if (c->reserved) {
             if (n) memmove(c->pending, c->pending + n, c->reserved * sizeof(*c->pending));
             link = &c->next;
         } else {
-            *link = c->next;
-            c->next = NULL;
+            unlink_pending(link);
         }
     }
     return (delay + 999999) / 1000000;
@@ -1213,7 +1226,8 @@ static int prepare_submission(drm_client_t *c, bool event, bool deferred) {
 static void schedule_event(file_descriptor_t *file, drm_pending_t event) {
     drm_client_t *c = client(file);
     if (event.target <= g_clock.sequence) {
-        complete_event(c, event, g_clock.timestamp_ns);
+        uint64_t ns = event.type == DRM_EVENT_FLIP_COMPLETE ? rtc_get_monotonic_ns() : g_clock.timestamp_ns;
+        complete_events(c, &event, 1, ns, false);
         return;
     }
     if (!c->reserved) {
@@ -1259,10 +1273,7 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_pag
     }
     if (event) {
         drm_pending_t ev = { g_clock.sequence + sync, flip.user_data, DRM_EVENT_FLIP_COMPLETE };
-        if (sync) schedule_event(file, ev);
-        else {
-            complete_event(client(file), ev, rtc_get_monotonic_ns());
-        }
+        schedule_event(file, ev);
     }
     return 0;
 }
@@ -1304,6 +1315,11 @@ static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank 
         while (target > g_clock.sequence) {
             wait_node_t waiter;
             wait_queue_prepare(&g_modeset, &waiter, NULL);
+            /* Register before checking for a concurrent descriptor detach. */
+            if (!client_open(proc, file)) {
+                wait_queue_cancel(&g_modeset, &waiter);
+                return -9;
+            }
             kms_unlock();
             wait_queue_commit_timeout(&g_modeset, &waiter, delay, true);
             /* sys_ioctl pins the file until return, so last close cannot
@@ -1599,7 +1615,10 @@ void drm_detach(file_descriptor_t *file) {
     spinlock_acquire(&g_drm_lock);
     drm_client_t *c = client(file);
     spinlock_release(&g_drm_lock);
-    if (c) wait_queue_wake_all(&c->readers);
+    if (c) {
+        wait_queue_wake_all(&c->readers);
+        wait_queue_wake_all(&g_modeset);
+    }
     vfs_poll_notify(file->node, 0); /* Recheck fd numbers, not a data edge. */
 }
 
@@ -1615,13 +1634,15 @@ ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size) {
     uint64_t generation = c->cancel_generation;
     for (;;) {
         int error = 0;
+        bool ready = !c->reading && queue->count;
         if (!client_open(proc, file)) error = -9;
-        else if (!c->reading && queue->count) break;
-        else if (c->cancelled || generation != c->cancel_generation) {
-            /* Every waiter sees the reset even after POLLERR is consumed. */
+        /* A reset ends every outstanding wait, even if a new completion
+         * raced the wakeup. Fresh reads can still drain the completed FIFO. */
+        else if (generation != c->cancel_generation || (c->cancelled && !ready)) {
             c->cancelled = false;
             error = -5;
-        } else if (file->flags & 0x0800 /* O_NONBLOCK */) error = -11;
+        } else if (ready) break;
+        else if (file->flags & 0x0800 /* O_NONBLOCK */) error = -11;
         else if ((proc->pending_signals | thread->thread_pending) & ~thread->blocked_signals) error = -4;
         if (error) {
             spinlock_release(&g_drm_lock);
@@ -2793,12 +2814,13 @@ int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void 
 
 void drm_release(file_descriptor_t *file) {
     kms_lock();
-    drm_client_t *c = client(file);
+    /* All syscall pins (including sleeping readers) are gone. The only
+     * remaining external client pointer can be on the KMS pending list. */
+    drm_client_t *c = __atomic_exchange_n(&file->private_data, NULL, __ATOMIC_ACQ_REL);
     if (c && c->reserved) {
         drm_client_t **link = &g_pending;
         while (*link && *link != c) link = &(*link)->next;
-        if (*link) *link = c->next;
-        c->reserved = 0;
+        if (*link) unlink_pending(link);
     }
     release_display(file);
     spinlock_acquire(&g_drm_lock);
