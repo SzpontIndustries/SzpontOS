@@ -68,6 +68,8 @@ extern "C" {
 #define PT_GNU_STACK 0x6474e551
 #define PT_GNU_RELRO 0x6474e552
 
+#define NT_GNU_BUILD_ID 3
+
 #define PF_X 1
 #define PF_W 2
 #define PF_R 4
@@ -214,6 +216,19 @@ typedef struct {
     uint64_t p_memsz;
     uint64_t p_align;
 } Elf64_Phdr;
+
+/* Note headers use 32-bit words in both ELF classes. */
+typedef struct {
+    uint32_t n_namesz;
+    uint32_t n_descsz;
+    uint32_t n_type;
+} Elf32_Nhdr;
+
+typedef struct {
+    uint32_t n_namesz;
+    uint32_t n_descsz;
+    uint32_t n_type;
+} Elf64_Nhdr;
 
 typedef struct {
     uint32_t sh_name;

@@ -1934,8 +1934,13 @@ $(ROOTFS_DIR)/usr/lib/xorg/modules/input/kbd_drv.so: $(KBD_OBJS) | $(ROOTFS_DIR)
 # Mesa 3D Graphics Library (Gallium softpipe / swrast / EGL / GLES2)
 # ==============================================================================
 MESA_BUILD_DIR := $(BUILD_DIR)/third_party/mesa
-MESA_CROSS_FILE := $(BUILD_DIR)/szpontos_cross.ini
+MESA_CROSS_FILE := $(BUILD_DIR)/mesa-cross.ini
 MESA_NATIVE_FILE := $(BUILD_DIR)/mesa-native.ini
+
+$(MESA_CROSS_FILE): $(BUILD_DIR)/szpontos_cross.ini $(PORT_TOOLCHAIN)
+	@sed -e "s|^ar = .*|ar = '$(AR)'|" -e "s|^ranlib = .*|ranlib = '$(RANLIB)'|" \
+	    -e "s|^c_args = \\[|c_args = ['--sysroot=$(abspath $(SYSROOT_DIR))', |" \
+	    -e "s|^cpp_args = \\[|cpp_args = ['--sysroot=$(abspath $(SYSROOT_DIR))', |" $< > $@
 
 $(MESA_NATIVE_FILE): | $(BUILD_DIR)
 	@python=""; for candidate in python3 python3.15 python3.14 python3.13 python3.12 python3.11 python3.10 python3.9 python3.8; do \
@@ -1976,49 +1981,38 @@ MESA_MESON_OPTS := \
 # libXext / libXfixes install, so they must be normal (ordering + rebuild)
 # deps here - not just the previous subset. Missing dep showed up as
 # `Dependency "xfixes" not found` only after libdrm+fastfetch got fixed.
-$(MESA_BUILD_DIR)/build.ninja: $(MESA_CROSS_FILE) $(MESA_NATIVE_FILE) $(ROOTFS_DIR)/usr/lib/libX11.so $(ROOTFS_DIR)/usr/lib/libXext.so $(ROOTFS_DIR)/usr/lib/libXfixes.so $(ROOTFS_DIR)/usr/lib/libXrandr.so | $(ROOTFS_DIR)/usr/lib/libdrm.so $(ROOTFS_DIR)/usr/lib/libxshmfence.so $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libXxf86vm.so $(LIBSTDCXX_SO) $(SYSROOT_STAMP)
+# Reprobe libc features (including dl_iterate_phdr) after a sysroot refresh.
+$(MESA_BUILD_DIR)/build.ninja: $(MESA_CROSS_FILE) $(MESA_NATIVE_FILE) $(SYSROOT_STAMP) \
+    $(ROOTFS_DIR)/usr/lib/libX11.so $(ROOTFS_DIR)/usr/lib/libXext.so $(ROOTFS_DIR)/usr/lib/libXfixes.so $(ROOTFS_DIR)/usr/lib/libXrandr.so \
+    | $(ROOTFS_DIR)/usr/lib/libdrm.so $(ROOTFS_DIR)/usr/lib/libxshmfence.so $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libXxf86vm.so $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libz.so
 	@mkdir -p $(MESA_BUILD_DIR)
 	@echo "  [CONF-MESA] Konfiguracja Mesa 3D (meson cross-compile)..."
 	@PKG_PATH="$(abspath $(SYSROOT_DIR))/usr/lib/pkgconfig:$(abspath $(SYSROOT_DIR))/usr/share/pkgconfig"; \
 	if [ -f $(MESA_BUILD_DIR)/build.ninja ]; then \
-		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(MESA_BUILD_DIR) third_party/mesa $(MESA_MESON_OPTS) --reconfigure || \
+		{ test ! $(MESA_CROSS_FILE) -nt $@ && PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(MESA_BUILD_DIR) third_party/mesa $(MESA_MESON_OPTS) --reconfigure --clearcache; } || \
 		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(MESA_BUILD_DIR) third_party/mesa $(MESA_MESON_OPTS) --wipe; \
 	else \
 		PKG_CONFIG_PATH="$$PKG_PATH" meson setup $(MESA_BUILD_DIR) third_party/mesa $(MESA_MESON_OPTS); \
 	fi
 
-$(MESA_BUILD_DIR)/src/egl/libEGL.so.1.0.0: $(MESA_BUILD_DIR)/build.ninja
+# EGL may not relink when only Gallium changes. Track the whole install.
+$(MESA_BUILD_DIR)/.installed: $(MESA_BUILD_DIR)/build.ninja $(SYSROOT_STAMP)
 	@echo "  [NINJA-MESA] Kompilacja Mesa 3D (ninja -j$(JOBS))..."
 	@ninja -j$(JOBS) -C $(MESA_BUILD_DIR)
 	@rm -f $(SYSROOT_DIR)/usr/lib/libgbm.so $(SYSROOT_DIR)/usr/lib/libgbm.so.1
 	@DESTDIR=$(abspath $(SYSROOT_DIR)) ninja -j$(JOBS) -C $(MESA_BUILD_DIR) install
 	@test -f $(MESA_BUILD_DIR)/src/egl/libEGL.so.1.0.0 || { echo "  [ERR] Mesa build nie utworzyl libEGL"; exit 1; }
+	@touch $@
 
-$(ROOTFS_DIR)/usr/lib/libEGL.so: $(MESA_BUILD_DIR)/src/egl/libEGL.so.1.0.0 | $(ROOTFS_DIR)
+$(MESA_BUILD_DIR)/src/egl/libEGL.so.1.0.0: $(MESA_BUILD_DIR)/.installed
+
+$(MESA_BUILD_DIR)/.rootfs-installed: $(MESA_BUILD_DIR)/.installed | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/lib $(ROOTFS_DIR)/usr/lib/dri $(ROOTFS_DIR)/usr/lib/gbm
-	@ln -sf libEGL.so.1.0.0 $(SYSROOT_DIR)/usr/lib/libEGL.so 2>/dev/null || true
-	@ln -sf libEGL.so.1.0.0 $(SYSROOT_DIR)/usr/lib/libEGL.so.1 2>/dev/null || true
-	@ln -sf libGLESv2.so.2.0.0 $(SYSROOT_DIR)/usr/lib/libGLESv2.so 2>/dev/null || true
-	@ln -sf libGLESv2.so.2.0.0 $(SYSROOT_DIR)/usr/lib/libGLESv2.so.2 2>/dev/null || true
-	@ln -sf libGL.so.1.2.0 $(SYSROOT_DIR)/usr/lib/libGL.so 2>/dev/null || true
-	@ln -sf libGL.so.1.2.0 $(SYSROOT_DIR)/usr/lib/libGL.so.1 2>/dev/null || true
-	@cp -a $(SYSROOT_DIR)/usr/lib/libgallium*.so* $(ROOTFS_DIR)/usr/lib/
-	@cp -a $(SYSROOT_DIR)/usr/lib/libEGL* $(ROOTFS_DIR)/usr/lib/
-	@cp -a $(SYSROOT_DIR)/usr/lib/libGLESv2* $(ROOTFS_DIR)/usr/lib/
-	@cp -a $(SYSROOT_DIR)/usr/lib/libGL.so* $(ROOTFS_DIR)/usr/lib/ 2>/dev/null || true
-	@cp -a $(MESA_BUILD_DIR)/src/gbm/libgbm.so* $(SYSROOT_DIR)/usr/lib/ 2>/dev/null || true
-	@cp -a $(MESA_BUILD_DIR)/src/gbm/libgbm.so* $(ROOTFS_DIR)/usr/lib/ 2>/dev/null || cp -a $(SYSROOT_DIR)/usr/lib/libgbm.so* $(ROOTFS_DIR)/usr/lib/ 2>/dev/null || true
-	@rm -rf $(ROOTFS_DIR)/usr/lib/*.p $(SYSROOT_DIR)/usr/lib/*.p
-	@ln -sf libgbm.so.1 $(ROOTFS_DIR)/usr/lib/libgbm.so 2>/dev/null || true
-	@ln -sf libgbm.so.1 $(SYSROOT_DIR)/usr/lib/libgbm.so 2>/dev/null || true
-	@mkdir -p $(ROOTFS_DIR)/usr/lib/gbm $(SYSROOT_DIR)/usr/lib/gbm
-	@if [ -f $(MESA_BUILD_DIR)/src/gbm/backends/dri/dri_gbm.so ]; then \
-		cp -a $(MESA_BUILD_DIR)/src/gbm/backends/dri/dri_gbm.so $(SYSROOT_DIR)/usr/lib/gbm/ && \
-		cp -a $(MESA_BUILD_DIR)/src/gbm/backends/dri/dri_gbm.so $(ROOTFS_DIR)/usr/lib/gbm/; \
-	elif [ -d $(SYSROOT_DIR)/usr/lib/gbm ] && [ "$$(ls -A $(SYSROOT_DIR)/usr/lib/gbm 2>/dev/null)" ]; then \
-		cp -a $(SYSROOT_DIR)/usr/lib/gbm/* $(ROOTFS_DIR)/usr/lib/gbm/; \
-	fi
-	@cp -a $(SYSROOT_DIR)/usr/lib/libexpat* $(ROOTFS_DIR)/usr/lib/
+	@set -e; for lib in libgallium-25.0.5 libEGL libGLESv2 libGL libgbm libexpat; do \
+		test -s $(SYSROOT_DIR)/usr/lib/$$lib.so; \
+		cp -a $(SYSROOT_DIR)/usr/lib/$$lib.so* $(ROOTFS_DIR)/usr/lib/; \
+	done
+	@cp -a $(SYSROOT_DIR)/usr/lib/gbm/dri_gbm.so $(ROOTFS_DIR)/usr/lib/gbm/
 	@cp -a $(SYSROOT_DIR)/usr/lib/dri/* $(ROOTFS_DIR)/usr/lib/dri/
 	@ln -sf kms_swrast_dri.so $(ROOTFS_DIR)/usr/lib/dri/szpont-drm_dri.so
 	@ln -sf kms_swrast_dri.so $(SYSROOT_DIR)/usr/lib/dri/szpont-drm_dri.so
@@ -2028,7 +2022,9 @@ $(ROOTFS_DIR)/usr/lib/libEGL.so: $(MESA_BUILD_DIR)/src/egl/libEGL.so.1.0.0 | $(R
 	@ln -sf libdril_dri.so $(SYSROOT_DIR)/usr/lib/dri/crocus_dri.so 2>/dev/null || true
 	@ln -sf libdril_dri.so $(SYSROOT_DIR)/usr/lib/dri/i915_dri.so 2>/dev/null || true
 	@ln -sf libdril_dri.so $(SYSROOT_DIR)/usr/lib/dri/virtio_gpu_dri.so 2>/dev/null || true
+	@touch $@
 
+$(ROOTFS_DIR)/usr/lib/libEGL.so: $(MESA_BUILD_DIR)/.rootfs-installed
 $(ROOTFS_DIR)/usr/lib/libGL.so: $(ROOTFS_DIR)/usr/lib/libEGL.so
 $(ROOTFS_DIR)/usr/lib/libGLESv2.so: $(ROOTFS_DIR)/usr/lib/libEGL.so
 $(ROOTFS_DIR)/usr/lib/libgallium-25.0.5.so: $(ROOTFS_DIR)/usr/lib/libEGL.so
