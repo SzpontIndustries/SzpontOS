@@ -101,19 +101,22 @@ bool install_accounts_validate(install_accounts_t *a, const char *home) {
     return account_plan_validate(a, home, NULL);
 }
 
-bool account_plan_validate(install_accounts_t *a, const char *home, const char *creating) {
+bool account_records_validate(install_accounts_t *a, const char *creating) {
     char buf[4096], path[256], names[KEEP_GROUPS][33];
     unsigned gids[KEEP_GROUPS], groups = 0, shadow = 0, admins = 0;
     unsigned enabled = 0, extra[KEEP_USERS] = {0};
+    bool users_group = false;
     a->count = 0;
     memset(a->users, 0, sizeof(a->users));
-    if (!metadata(home, S_IFDIR | 0755, 0)) return false;
     for (unsigned file = 0; file < 3; ++file) {
         const char *format = files[file].format;
         size_t prefix = (file == 2 ? strstr(format, "wheel:") : strchr(format, '%')) - format;
         size_t n = strnlen(a->records[file], sizeof(buf));
         if (n == sizeof(buf) || n <= prefix || a->records[file][n-1] != '\n' ||
             memcmp(a->records[file], format, prefix)) return false;
+        /* Older redo images can contain the tail of a removed row. Only
+         * text which will actually be published belongs in the snapshot. */
+        memset(a->records[file] + n, 0, sizeof(buf) - n);
         strcpy(buf, a->records[file] + prefix);
         char *next = buf;
         while (next && *next) {
@@ -140,11 +143,6 @@ bool account_plan_validate(install_accounts_t *a, const char *home, const char *
                 snprintf(path, sizeof(path), "/home/%s:/bin/sh", name);
                 if (!row || !account_identity_valid(name, full) || strcmp(row, path)) return false;
                 for (unsigned i = 0; i < a->count; ++i) if (id == a->users[i].uid) return false;
-                struct stat st;
-                snprintf(path, sizeof(path), "%s/%s", home, name);
-                if ((!creating || strcmp(creating, name)) &&
-                    (lstat(path, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 0722) != 0700 ||
-                     st.st_uid != id || st.st_gid != gid)) return false;
                 strcpy(a->users[a->count].name, name);
                 a->users[a->count].uid = id;
                 a->users[a->count++].gid = gid;
@@ -158,6 +156,7 @@ bool account_plan_validate(install_accounts_t *a, const char *home, const char *
                 row += 5;
             } else if (id == 100) {
                 if (strcmp(name, "users")) return false;
+                users_group = true;
             } else if (id < 101 || !account_identity_valid(name, name)) return false;
             strcpy(names[groups], name);
             gids[groups++] = id;
@@ -177,22 +176,49 @@ bool account_plan_validate(install_accounts_t *a, const char *home, const char *
         while (j < groups && gids[j] != a->users[i].gid) ++j;
         if (j == groups) return false;
     }
-    return (!creating || member(a, creating)) && (admins & enabled) && shadow == (1u << a->count) - 1;
+    return users_group && (!creating || member(a, creating)) && (admins & enabled) && shadow == (1u << a->count) - 1;
+}
+
+bool account_homes_valid(const install_accounts_t *a, const char *home, const char *creating) {
+    if (!metadata(home, S_IFDIR | 0755, 0)) return false;
+    for (unsigned i = 0; i < a->count; ++i) {
+        char path[256];
+        struct stat st;
+        if (creating && !strcmp(creating, a->users[i].name)) continue;
+        int n = snprintf(path, sizeof(path), "%s/%s", home, a->users[i].name);
+        if (n < 0 || n >= (int)sizeof(path) || lstat(path, &st) || !S_ISDIR(st.st_mode) ||
+            (st.st_mode & 07722) != 0700 || st.st_uid != a->users[i].uid || st.st_gid != a->users[i].gid)
+            return false;
+    }
+    return true;
+}
+
+bool account_plan_validate(install_accounts_t *a, const char *home, const char *creating) {
+    return account_records_validate(a, creating) && account_homes_valid(a, home, creating);
+}
+
+bool account_policy_valid(const char *root) {
+    char path[256], policy[128], expected[128];
+    if (!root || strlen(root) > 160) return false;
+    snprintf(path, sizeof(path), "%s/etc", root);
+    if (!metadata(path, S_IFDIR | 0755, 0)) return false;
+    snprintf(path, sizeof(path), "%s/%s", root, files[3].path);
+    snprintf(expected, sizeof(expected), files[3].format, "");
+    return metadata(path, S_IFREG | files[3].mode, 0) && read_record(path, policy, sizeof(policy)) &&
+           !strcmp(policy, expected);
 }
 
 static bool read_records(const char *root, install_accounts_t *a) {
-    char path[256], policy[128], expected[128];
+    char path[256];
     memset(a, 0, sizeof(*a));
-    snprintf(path, sizeof(path), "%s/etc", root);
-    if (!metadata(path, S_IFDIR | 0755, 0)) return false;
-    for (unsigned i = 0; i < 4; ++i) {
+    if (!account_policy_valid(root)) return false;
+    for (unsigned i = 0; i < 3; ++i) {
         snprintf(path, sizeof(path), "%s/%s", root, files[i].path);
         if (!metadata(path, S_IFREG | files[i].mode, 0) ||
-            !read_record(path, i == 3 ? policy : a->records[i], i == 3 ? sizeof(policy) : sizeof(a->records[i]))) return false;
+            !read_record(path, a->records[i], sizeof(a->records[i]))) return false;
     }
-    snprintf(expected, sizeof(expected), files[3].format, "");
     snprintf(path, sizeof(path), "%s/home", root);
-    return !strcmp(policy, expected) && install_accounts_validate(a, path);
+    return install_accounts_validate(a, path);
 }
 
 bool install_accounts_read(const char *root, install_accounts_t *a) {

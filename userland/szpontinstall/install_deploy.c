@@ -4,6 +4,7 @@
 #include "install_engine.h"
 #include "install_reinstall.h"
 #include "install_fresh.h"
+#include "../account_store.h"
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "install_crc32.h"
@@ -897,9 +898,13 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
                              memcmp(&fs.f_fsid, snapshot->previous_uuid, sizeof(fs.f_fsid)) ||
                              partition_uuid(r->home_path, snapshot->home_uuid) ||
                              memcmp(&home.f_fsid, snapshot->home_uuid, sizeof(home.f_fsid)) ||
-                             !install_accounts_read(target_dir, &snapshot->accounts) ||
                              verify_installed_settings(&snapshot->config)))
-                        r->detail = "Invalid accounts, home ownership or regional settings";
+                        r->detail = "Invalid volume identity or regional settings";
+                    else if (snapshot) {
+                        account_state_t state = account_inspect(target_dir, &snapshot->accounts,
+                                                                snapshot->account_journal);
+                        if (state != ACCOUNT_READY && state != ACCOUNT_REDO) r->detail = account_diagnostic(state);
+                    }
                     if (umount(HOME_TARGET)) {
                         *target = TARGET_HOME_MOUNTED;
                         return;

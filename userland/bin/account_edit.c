@@ -6,13 +6,15 @@
 #include <string.h>
 
 int account_failure(const char *tool, const char *reason) {
-    struct stat st;
-    int lock = geteuid() ? -1 : account_lock(LOCK_EX);
-    bool pending = lock >= 0 && !lstat(ACCOUNT_JOURNAL, &st);
-    if (lock >= 0) close(lock);
-    if (pending) {
-        fprintf(stderr, "%s: account transaction pending; verify its result after recovery before retrying\n", tool);
-        return 3;
+    if (!geteuid()) {
+        install_accounts_t db;
+        account_state_t state = account_inspect("", &db, NULL);
+        if (state != ACCOUNT_READY) {
+            fprintf(stderr, "%s: %s\n", tool, account_diagnostic(state));
+            if (state == ACCOUNT_REDO || state == ACCOUNT_HOME_PENDING)
+                fputs("Run passwd --recover as root and verify the result before retrying.\n", stderr);
+            return 3;
+        }
     }
     fprintf(stderr, "%s: %s\n", tool, reason);
     return 1;

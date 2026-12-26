@@ -11,6 +11,7 @@ typedef struct reinstall_snapshot {
     char esp_id[37], root_id[37], home_id[37];
     install_config_t config;
     install_accounts_t accounts;
+    uint8_t account_journal[32];
 } reinstall_snapshot_t;
 
 bool install_manifest_identity(const install_manifest_t *, uint8_t digest[32]);

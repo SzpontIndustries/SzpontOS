@@ -614,6 +614,7 @@ static int existing_system(const char *disk, bool reinstall) {
             printf("Reinstallation committed. Clear only the recovery record on %s.\n"
                    "Keep GPT, ESP, root and /home unchanged. ", disk);
         } else if (reinstall) {
+            if (r.prepared.pending_accounts) puts("Preserving the verified pending account transaction.");
             printf("%s on %s: erase root %s and rebuild ESP. Keep GPT and /home read-only.\n"
                    "Preserve accounts (UID:GID), passwords and groups: %s\n",
                    r.prepared.action == REINSTALL_RESUME ? "Resume interrupted reinstall" : "Reinstall", disk, r.root_path,

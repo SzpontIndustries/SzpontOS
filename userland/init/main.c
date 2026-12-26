@@ -151,6 +151,45 @@ static bool read_boot_cmdline(char line[BOOT_CMDLINE_LIMIT + 2]) {
     return true;
 }
 
+/* No shell, rc scripts or login processes while account state is uncertain.
+ * A valid mounted intent can wait for the installed writer after pivot. */
+static void require_accounts(const char *root) {
+    install_accounts_t db;
+    account_state_t state = ACCOUNT_IO;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        if (attempt) sleep(attempt);
+        state = *root ? account_inspect(root, &db, NULL) : account_replay(root);
+        if (state != ACCOUNT_IO) break;
+    }
+    for (;;) {
+        if (*root && (state == ACCOUNT_REDO || state == ACCOUNT_HOME_PENDING)) {
+            fprintf(stderr, "[BOOT] %s; replay after root switch\n", account_diagnostic(state));
+            return;
+        }
+        if (state == ACCOUNT_READY) {
+            state = account_inspect(root, &db, NULL);
+            if (state == ACCOUNT_READY) return;
+        }
+        fprintf(stderr, "[BOOT] Account repair: %s. Login disabled.\n"
+                "For offline repair boot live media, mount root and home, then use passwd --check /mnt.\n"
+                "account repair [check/retry/reboot/poweroff]> ", account_diagnostic(state));
+        fflush(stderr);
+        char command[32];
+        if (!fgets(command, sizeof(command), stdin)) {
+            clearerr(stdin);
+            sleep(2);
+            continue;
+        }
+        command[strcspn(command, "\r\n")] = 0;
+        if (!strcmp(command, "check")) state = account_inspect(root, &db, NULL);
+        else if (!strcmp(command, "retry")) state = *root ? account_inspect(root, &db, NULL) : account_replay(root);
+        else if (!strcmp(command, "reboot") || !strcmp(command, "poweroff")) {
+            sync();
+            reboot(!strcmp(command, "reboot") ? RB_AUTOBOOT : RB_POWER_OFF);
+        }
+    }
+}
+
 /* The same PID 1 runs from initramfs and then execs the installed init. All
  * probing happens before services or sessions can retain the old namespace. */
 static void boot_system_root(char *argv[]) {
@@ -272,10 +311,7 @@ static void boot_system_root(char *argv[]) {
         }
         home_mounted = true;
     }
-    if (options.require_commit && !account_boot_ready("/newroot")) {
-        fputs("[BOOT] Invalid installed accounts or homes; using rescue\n", stderr);
-        goto reject;
-    }
+    if (options.require_commit) require_accounts("/newroot");
     struct root_device checked = recheck_boot_devices(snapshot, options.partuuid, home_uuid);
     if (checked.status != ROOT_FOUND) {
         fprintf(stderr, "[BOOT] Cannot revalidate boot devices: %s; using rescue\n",
@@ -1220,10 +1256,7 @@ int main(int argc, char *argv[]) {
     }
 
     boot_system_root(argv);
-    while (policy == POLICY_INSTALLED && !account_recover()) {
-        fputs("[BOOT] Cannot recover account database; login disabled. Retrying.\n", stderr);
-        sleep(10);
-    }
+    if (policy == POLICY_INSTALLED) require_accounts("");
     load_session_settings();
     snprintf(session_lang, sizeof(session_lang), "LANG=%s", getenv("LANG") ?: "C.UTF-8");
     snprintf(session_layout, sizeof(session_layout), "XKB_DEFAULT_LAYOUT=%s", getenv("XKB_DEFAULT_LAYOUT") ?: "us");

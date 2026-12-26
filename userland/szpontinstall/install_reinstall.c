@@ -29,6 +29,13 @@ static off_t slot(layout_t p) { return p.esp_start * p.sector - JOURNAL_BYTES; }
 static bool encode(journal_t *j, const reinstall_snapshot_t *s) {
     memset(j, 0, sizeof(*j));
     j->record.data = *s;
+    /* DONE may lose every sector except the first. The verified destination
+     * supplies its binding again, so use its redundant checksum to retain
+     * the source journal identity across a partial scrub. Zero preserves
+     * the exact pre-journal wire image. */
+    if (!memcmp(s->version, "SZDONE02", 8))
+        for (unsigned i = 0; i < 32; ++i)
+            j->record.data.destination.checksum[i] ^= s->account_journal[i];
     return !blake2b256(j->record.digest, j->bytes + 32, sizeof(*j) - 32);
 }
 
@@ -101,6 +108,8 @@ static bool recover(const install_repair_t *op, install_target_t *target, reinst
         memcpy(rebuilt.previous_uuid, saved->previous_uuid, 16);
         memcpy(rebuilt.root_uuid, s->previous_uuid, 16);
         rebuilt.destination = r->binding;
+        for (unsigned i = 0; i < 32; ++i)
+            rebuilt.account_journal[i] = saved->destination.checksum[i] ^ r->binding.checksum[i];
         memcpy(rebuilt.manifest, saved->manifest, 32);
         memcpy(rebuilt.version, "SZDONE02", 8);
         if (!matches(j, &rebuilt, p.sector)) return false;
@@ -116,6 +125,7 @@ static bool recover(const install_repair_t *op, install_target_t *target, reinst
         const install_binding_t *binding = old ? &saved->original : &saved->destination;
         if ((!old && memcmp(s->previous_uuid, saved->root_uuid, 16)) ||
             memcmp(binding, &r->binding, sizeof(*binding)) || memcmp(s->home_uuid, saved->home_uuid, 16) ||
+            memcmp(s->account_journal, old ? saved->account_journal : empty.bytes, 32) ||
             memcmp(&s->accounts, &saved->accounts, sizeof(s->accounts)) ||
             memcmp(&s->config, &saved->config, sizeof(s->config))) return false;
         if (!old) r->prepared.action = REINSTALL_FINALIZE;
@@ -166,6 +176,7 @@ install_error_t install_reinstall_prepare(const install_repair_t *op, install_ta
     strcpy(t->home_partuuid, r->home_partuuid);
     t->generation = op->disk->generation;
     t->write_generation = op->disk->write_generation;
+    t->pending_accounts = memcmp(s->account_journal, empty.bytes, 32) != 0;
     size_t used = 0;
     for (unsigned i = 0; i < s->accounts.count; ++i) {
         int n = snprintf(t->accounts + used, sizeof(t->accounts) - used, "%s%s %u:%u", i ? ", " : "",
@@ -317,6 +328,27 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
     return error;
 }
 
+/* Repeat the read-only pass before granting format access. After a previous
+ * format the immutable KEEP record is authoritative and only home remains. */
+static bool source_matches(const install_repair_t *op, install_target_t *target, const reinstall_snapshot_t *s) {
+    install_result_t check = *op->result;
+    reinstall_snapshot_t current = {0};
+    if (check.inspection != INSPECT_COMMITTED) {
+        current = *s;
+        return install_retry_home(&check, target, &current, op->reservation) &&
+               !memcmp(&current.accounts, &s->accounts, sizeof(s->accounts));
+    }
+    check.inspection = INSPECT_UNKNOWN;
+    check.detail = NULL;
+    install_inspect_root(&check, target, &current, op->reservation, NULL, NULL, NULL);
+    return *target == TARGET_PRIVATE && check.inspection == INSPECT_COMMITTED && !check.detail &&
+           check.fstab == FSTAB_VALID && !memcmp(&check.binding, &s->original, sizeof(check.binding)) &&
+           !memcmp(current.previous_uuid, s->previous_uuid, 16) && !memcmp(current.home_uuid, s->home_uuid, 16) &&
+           !memcmp(current.account_journal, s->account_journal, 32) &&
+           !memcmp(&current.accounts, &s->accounts, sizeof(s->accounts)) &&
+           !memcmp(&current.config, &s->config, sizeof(s->config));
+}
+
 install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_snapshot_t *s,
     const install_reinstall_target_t *expected, const install_manifest_t *manifest,
     install_target_t *target, deploy_progress_t progress) {
@@ -361,6 +393,7 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
         op->stage(op->context, STAGE_REVALIDATE);
         error = op->revalidate(op->context);
         if (!error && (!same_gpt(op) || !install_recovery_authorized(op))) error = INSTALL_CHANGED;
+        if (!error && write && !source_matches(op, target, s)) error = INSTALL_CHANGED;
         if (!error && write) {
             int fd = op->reservation;
             if (ioctl(fd, SZPONT_BLK_REINSTALL_FORMAT, NULL)) error = INSTALL_RESERVATION;

@@ -27,6 +27,7 @@ typedef struct {
     uint8_t snapshot[32];
     char accounts[KEEP_USERS * 60];
     reinstall_action_t action;
+    bool pending_accounts;
 } install_reinstall_target_t;
 
 typedef struct {

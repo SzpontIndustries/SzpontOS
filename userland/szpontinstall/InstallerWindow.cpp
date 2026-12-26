@@ -271,6 +271,8 @@ class InstallerWindow final : public Window {
         if (reinstalling()) {
             std::vector<ListEntry> rows;
             std::string accounts = progress.prepared.accounts;
+            if (progress.prepared.pending_accounts && !finalizing)
+                rows.push_back({"Verified pending account changes included", {}, {}});
             size_t start = 0;
             for (;;) {
                 size_t end = accounts.find(", ", start);

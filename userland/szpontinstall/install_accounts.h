@@ -19,6 +19,9 @@ typedef struct {
     char records[3][4096];
 } install_accounts_t;
 bool install_accounts_read(const char *root, install_accounts_t *accounts);
+bool account_policy_valid(const char *root);
+bool account_records_validate(install_accounts_t *accounts, const char *creating);
+bool account_homes_valid(const install_accounts_t *accounts, const char *home, const char *creating);
 bool account_records_match(const char *root, const install_accounts_t *expected);
 bool install_accounts_validate(install_accounts_t *accounts, const char *home);
 bool account_plan_validate(install_accounts_t *accounts, const char *home, const char *creating);

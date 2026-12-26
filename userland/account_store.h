@@ -2,8 +2,16 @@
 #define SZPONT_ACCOUNT_STORE_H
 #include "account_lock.h"
 
-bool account_recover(void);
-bool account_boot_ready(const char *root);
+typedef enum {
+    ACCOUNT_READY, ACCOUNT_REDO, ACCOUNT_HOME_PENDING, ACCOUNT_BAD_JOURNAL,
+    ACCOUNT_INVALID, ACCOUNT_IO
+} account_state_t;
+
+/* Empty prefix denotes the active root. Only READY and REDO are safe to
+ * preserve without writing /home. A clean store has an all-zero journal ID. */
+account_state_t account_inspect(const char *root, install_accounts_t *db, unsigned char journal[32]);
+account_state_t account_replay(const char *root);
+const char *account_diagnostic(account_state_t state);
 /* Returns a held writer descriptor; close it after commit or abort. */
 int account_begin(install_accounts_t *db);
 bool account_commit(install_accounts_t *db, const char *creating, const char *invalidate);
