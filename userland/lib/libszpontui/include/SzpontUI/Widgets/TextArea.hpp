@@ -14,6 +14,14 @@ public:
     const std::string &text() const { return text_; }
     void set_text(std::string text);
     bool find_next(std::string_view query);
+    void set_search(std::string_view query, bool match_case);
+    bool limit_to_selection(bool enabled);
+    bool selection_limited() const { return limited_; }
+    size_t match_count() const { return matches_.size(); }
+    size_t current_match() const; // One-based, zero when no match is selected.
+    bool navigate_match(bool backwards);
+    // Returns the number processed, or npos if the edit would be invalid.
+    size_t replace_matches(std::string_view replacement, bool all);
     void undo();
     void redo();
     bool copy();
@@ -41,10 +49,11 @@ private:
     };
     void replace(size_t from, size_t to, std::string_view contents);
     void replace_selection(std::string_view contents);
+    void index_matches();
     void publish_primary();
     void request_paste(bool primary);
     void move(size_t position, bool extend);
-    void index_lines();
+    void index_document();
     void reveal_cursor();
     size_t line_end(size_t row) const;
     size_t at_column(size_t row, size_t column) const;
@@ -60,6 +69,10 @@ private:
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
     bool dragging_{false};
     uint64_t edit_revision_{0};
+    std::string query_;
+    std::vector<uint32_t> matches_;
+    size_t scope_start_{0}, scope_end_{0};
+    bool match_case_{true}, limited_{false};
 };
 
 } // namespace SzpontUI

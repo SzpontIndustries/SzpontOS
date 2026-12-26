@@ -37,12 +37,14 @@ class Editor final : public Widget {
 public:
     explicit Editor(EditorWindow &window) : Widget("Editor"), window_(window) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 open_, reload_, save_, save_as_, undo_, redo_, find_, keep_, copy_, query_, next_, text_, dialog_}) add_child(item);
+                 open_, reload_, save_, save_as_, undo_, redo_, find_, keep_, copy_, query_, previous_, next_,
+                 case_, selection_, replacement_, replace_, replace_all_, text_, dialog_}) add_child(item);
         save_->set_style(ButtonStyle::Primary);
         keep_->set_visible(false);
         copy_->set_visible(false);
-        query_->set_visible(false);
-        next_->set_visible(false);
+        query_->set_placeholder("Find");
+        replacement_->set_placeholder("Replace with");
+        search_visible(false);
         open_->on_click.connect([this]() { action_open(); });
         reload_->on_click.connect([this]() { action_reload(); });
         keep_->on_click.connect([this]() {
@@ -55,9 +57,25 @@ public:
         save_as_->on_click.connect([this]() { save_document(true); });
         undo_->on_click.connect([this]() { text_->undo(); });
         redo_->on_click.connect([this]() { text_->redo(); });
-        find_->on_click.connect([this]() { toggle_search(); });
-        next_->on_click.connect([this]() { find_next(); });
-        query_->on_return_pressed.connect([this](const std::string &) { find_next(); });
+        find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
+        previous_->on_click.connect([this]() { navigate(true); });
+        next_->on_click.connect([this]() { navigate(false); });
+        query_->on_return_pressed.connect([this](const std::string &) { navigate(false); });
+        query_->on_text_changed.connect([this](const std::string &) { refresh_search(); });
+        case_->on_click.connect([this]() {
+            match_case_ = !match_case_;
+            case_->set_accent(match_case_);
+            refresh_search();
+        });
+        selection_->on_click.connect([this]() {
+            if (!text_->limit_to_selection(!text_->selection_limited()))
+                return status("Select text to restrict the search.", true);
+            selection_->set_accent(text_->selection_limited());
+            update(count_rect_);
+        });
+        replace_->on_click.connect([this]() { replace(false); });
+        replace_all_->on_click.connect([this]() { replace(true); });
+        replacement_->on_return_pressed.connect([this](const std::string &) { replace(false); });
         dialog_->on_dismissed.connect([this]() {
             if (awaiting_replace_) {
                 awaiting_replace_ = false;
@@ -67,11 +85,16 @@ public:
         });
         text_->on_changed.connect([this]() {
             ++revision_;
+            selection_->set_accent(text_->selection_limited());
             title();
             update();
-            schedule_recovery();
+            if (recovery_published_ && !saving_ && !closing_ && !dirty()) retire_session();
+            else schedule_recovery();
         });
-        text_->on_cursor.connect([this]() { update(status_rect_); });
+        text_->on_cursor.connect([this]() {
+            update(status_rect_);
+            if (query_->is_visible()) update(count_rect_);
+        });
         window_.set_close_guard([this]() {
             if (allow_close_) return true;
             if (modal() || closing_) return false;
@@ -180,16 +203,27 @@ public:
         const auto key = event.keysym();
         if (key == XK_Escape) {
             if (dialog_->is_visible()) dialog_->dismiss();
-            else if (query_->is_visible()) toggle_search();
+            else if (query_->is_visible()) show_search(false);
             return;
         }
-        if (!event.modifiers().ctrl || dialog_->is_visible()) return;
+        if (modal() || closing_) return;
+        if (key == XK_F3) {
+            if (!query_->is_visible()) show_search(true);
+            navigate(event.modifiers().shift);
+            return;
+        }
+        if (!event.modifiers().ctrl) return;
         if (key == XK_o || key == XK_O) action_open();
         else if (key == XK_r || key == XK_R) action_reload();
         else if (key == XK_s || key == XK_S) save_document(event.modifiers().shift);
-        else if (key == XK_f || key == XK_F) {
-            if (!query_->is_visible()) toggle_search();
-            else query_->set_focus();
+        else if (key == XK_f || key == XK_F) show_search(true);
+        else if (key == XK_h || key == XK_H) {
+            show_search(true);
+            if (!query_->text().empty()) replacement_->set_focus();
+        } else if (key == XK_z || key == XK_Z) {
+            if (event.modifiers().shift) text_->redo(); else text_->undo();
+        } else if (key == XK_y || key == XK_Y) {
+            text_->redo();
         }
     }
 
@@ -217,19 +251,43 @@ public:
             y += row + gap;
         }
         if (query_->is_visible()) {
-            int w = ui_px(84);
-            query_->set_bounds({pad, y, width() - 2 * pad - gap - w, row});
-            next_->set_bounds({width() - pad - w, y, w, row});
+            const int right = width() - pad, available = right - pad;
+            const int nav = ui_px(78), count = ui_px(134), options = ui_px(110);
+            const bool narrow = available < ui_px(460) + 3 * gap;
+            const bool wide = available >= ui_px(580) + 4 * gap;
+            const int field = wide ? pad + options + gap : pad;
+            const int end = narrow ? right : right - 2 * (nav + gap);
+            if (wide) case_->set_bounds({pad, y, options, row});
+            query_->set_bounds({field, y, std::max(1, end - field - count - gap), row});
+            count_rect_ = {end - count, y, count, row};
+            if (narrow) y += row + gap;
+            previous_->set_bounds({right - 2 * nav - gap, y, nav, row});
+            next_->set_bounds({right - nav, y, nav, row});
             y += row + gap;
+            if (wide) selection_->set_bounds({pad, y, options, row});
+            replacement_->set_bounds({field, y, narrow ? available : right - field - 2 * (options + gap), row});
+            if (narrow) y += row + gap;
+            replace_->set_bounds({right - 2 * options - gap, y, options, row});
+            replace_all_->set_bounds({right - options, y, options, row});
+            y += row + gap;
+            if (!wide) {
+                case_->set_bounds({pad, y, options, row});
+                selection_->set_bounds({pad + options + gap, y, options, row});
+                y += row + gap;
+            }
         }
         status_rect_ = {pad, height() - ui_px(33), width() - 2 * pad, ui_px(24)};
-        text_->set_bounds({pad, y, width() - 2 * pad, status_rect_.y - y - gap});
+        text_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
         dialog_->arrange({0, 0, width(), height()});
     }
 
 protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
+        if (query_->is_visible() && !query_->text().empty()) {
+            auto count = std::to_string(text_->current_match()) + " / " + std::to_string(text_->match_count());
+            painter.draw_text(count_rect_, count, theme.caption_font(), theme.text_secondary(), TextAlignment::Right);
+        }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
         painter.draw_text({status_rect_.x, status_rect_.y, status_rect_.width - ui_px(110), status_rect_.height},
                           status_, theme.caption_font(), error_ ? theme.danger() : theme.text_secondary());
@@ -304,6 +362,7 @@ private:
     }
 
     void publish() {
+        recovery_published_ = true;
         auto job = request(Operation::Publish);
         job->store = recovery_;
         job->text = text_->text();
@@ -325,6 +384,7 @@ private:
     }
 
     void retire_session(bool close_after = false) {
+        recovery_published_ = false;
         cancel_recovery();
         auto job = request(Operation::Remove);
         job->store = recovery_;
@@ -604,20 +664,48 @@ private:
         focus_editor();
     }
 
-    void toggle_search() {
-        const bool showing = !query_->is_visible();
+    void search_visible(bool showing) {
         query_->set_visible(showing);
-        next_->set_visible(showing);
+        replacement_->set_visible(showing);
+        for (auto &button : {previous_, next_, case_, selection_, replace_, replace_all_})
+            button->set_visible(showing);
+    }
+
+    void show_search(bool showing) {
+        search_visible(showing);
+        if (!showing) {
+            text_->set_search({}, match_case_);
+            text_->limit_to_selection(false);
+            selection_->set_accent(false);
+        } else refresh_search();
         arrange(bounds());
         if (showing) query_->set_focus();
         else focus_editor();
         update();
     }
 
-    void find_next() {
-        if (query_->text().empty()) return;
-        if (text_->find_next(query_->text())) { status("Match found"); focus_editor(); }
+    void refresh_search() {
+        text_->set_search(query_->text(), match_case_);
+        update(count_rect_);
+    }
+
+    void navigate(bool backwards) {
+        if (query_->text().empty()) return query_->set_focus();
+        if (text_->navigate_match(backwards)) status("Match found");
         else status("No match found.", true);
+    }
+
+    void replace(bool all) {
+        if (modal() || closing_) return;
+        if (query_->text().empty()) return query_->set_focus();
+        if (!all && !text_->current_match()) {
+            navigate(false);
+            return;
+        }
+        const auto count = text_->replace_matches(replacement_->text(), all);
+        if (count == std::string::npos) status("Replacement exceeds the UTF-8 document limit.", true);
+        else if (!count) status("No match found.", true);
+        else status("Replaced: " + std::to_string(count));
     }
 
     EditorWindow &window_;
@@ -631,11 +719,18 @@ private:
     std::shared_ptr<Button> redo_{std::make_shared<Button>("Redo")};
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
     std::shared_ptr<TextBox> query_{std::make_shared<TextBox>()};
+    std::shared_ptr<TextBox> replacement_{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> previous_{std::make_shared<Button>("Previous")};
     std::shared_ptr<Button> next_{std::make_shared<Button>("Next")};
+    std::shared_ptr<Button> case_{std::make_shared<Button>("Match case")};
+    std::shared_ptr<Button> selection_{std::make_shared<Button>("In selection")};
+    std::shared_ptr<Button> replace_{std::make_shared<Button>("Replace")};
+    std::shared_ptr<Button> replace_all_{std::make_shared<Button>("Replace all")};
     std::shared_ptr<TextArea> text_{std::make_shared<TextArea>()};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
-    Rect status_rect_, notice_rect_;
+    Rect status_rect_, notice_rect_, count_rect_;
+    bool match_case_{false}, recovery_published_{false};
     DocumentIO io_;
     std::shared_ptr<const Document> document_{std::make_shared<Document>()};
     unsigned long generation_{0}, revision_{0}, initial_generation_{0}, closing_revision_{0};

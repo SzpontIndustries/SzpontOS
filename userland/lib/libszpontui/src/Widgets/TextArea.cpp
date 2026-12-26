@@ -4,6 +4,7 @@
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
+#include <algorithm>
 
 namespace SzpontUI {
 
@@ -14,16 +15,20 @@ TextArea::TextArea() : Widget("TextArea") {
 void TextArea::set_text(std::string contents) {
     if (contents.size() > max_bytes || !Utf8::valid(contents)) return;
     text_ = std::move(contents);
+    ++edit_revision_;
+    limited_ = false;
     undo_.clear();
     redo_.clear();
     cursor_ = anchor_ = first_row_ = first_column_ = 0;
-    index_lines();
+    index_document();
     update();
     on_changed();
     on_cursor();
 }
 
-void TextArea::index_lines() {
+void TextArea::index_document() {
+    // Rebuild both indexes for this revision before notifying observers.
+    index_matches();
     lines_.assign(1, 0);
     for (size_t i = 0; i < text_.size(); ++i)
         if (text_[i] == '\n') lines_.push_back(i + 1);
@@ -91,9 +96,17 @@ void TextArea::move(size_t position, bool extend) {
 }
 
 void TextArea::replace(size_t from, size_t to, std::string_view contents) {
+    if (limited_) {
+        // Keep the original search range independent of the highlighted hit.
+        // Insertions at either boundary belong to the range, including redo.
+        if (from < scope_start_)
+            scope_start_ = to <= scope_start_ ? scope_start_ - (to - from) + contents.size() : from;
+        if (from <= scope_end_)
+            scope_end_ = std::max(scope_end_, to) - (to - from) + contents.size();
+    }
     text_.replace(from, to - from, contents);
     ++edit_revision_;
-    index_lines();
+    index_document();
     move(from + contents.size(), false);
     on_changed();
 }
@@ -166,19 +179,133 @@ void TextArea::request_paste(bool primary) {
 }
 
 bool TextArea::find_next(std::string_view query) {
-    if (query.empty() || !Utf8::valid(query)) return false;
-    auto pos = text_.find(query, cursor_);
-    if (pos == std::string::npos) pos = text_.find(query);
-    if (pos == std::string::npos) return false;
-    anchor_ = pos;
-    move(pos + query.size(), true);
+    set_search(query, true);
+    return navigate_match(false);
+}
+
+// These case pairs preserve UTF-8 byte lengths, so offsets in a folded
+// snapshot are also exact boundaries in the original document.
+static void fold_search_text(std::string &text) {
+    constexpr std::string_view upper = "ĄĆĘŁŃÓŚŹŻ", lower = "ąćęłńóśźż";
+    for (size_t i = 0; i < text.size(); i = Utf8::next(text, i)) {
+        if (text[i] >= 'A' && text[i] <= 'Z') text[i] += 'a' - 'A';
+        else if (static_cast<unsigned char>(text[i]) >= 0xc0 &&
+                 static_cast<unsigned char>(text[i]) < 0xe0) {
+            auto pos = upper.find(std::string_view(text).substr(i, 2));
+            if (pos != std::string_view::npos) {
+                text[i] = lower[pos];
+                text[i + 1] = lower[pos + 1];
+            }
+        }
+    }
+}
+
+void TextArea::set_search(std::string_view query, bool match_case) {
+    if (query == query_ && match_case == match_case_) return;
+    query_ = query.size() <= max_bytes && Utf8::valid(query) ? std::string(query) : std::string();
+    match_case_ = match_case;
+    index_matches();
+}
+
+bool TextArea::limit_to_selection(bool enabled) {
+    if (enabled && anchor_ == cursor_) return false;
+    limited_ = enabled;
+    scope_start_ = std::min(anchor_, cursor_);
+    scope_end_ = std::max(anchor_, cursor_);
+    index_matches();
     return true;
+}
+
+void TextArea::index_matches() {
+    matches_.clear();
+    const size_t start = limited_ ? scope_start_ : 0;
+    const size_t end = limited_ ? scope_end_ : text_.size();
+    if (query_.empty() || query_.size() > end - start) return;
+    auto source = std::string_view(text_).substr(start, end - start);
+    std::string folded, pattern = query_;
+    if (!match_case_) {
+        folded = source;
+        fold_search_text(folded);
+        fold_search_text(pattern);
+        source = folded;
+    }
+
+    // Linear even for large pasted queries with long repeating prefixes.
+    std::vector<uint32_t> prefix(pattern.size());
+    for (size_t i = 1, n = 0; i < pattern.size(); ++i) {
+        while (n && pattern[i] != pattern[n]) n = prefix[n - 1];
+        if (pattern[i] == pattern[n]) ++n;
+        prefix[i] = n;
+    }
+    for (size_t i = 0, n = 0; i < source.size(); ++i) {
+        while (n && source[i] != pattern[n]) n = prefix[n - 1];
+        if (source[i] == pattern[n]) ++n;
+        if (n == pattern.size()) {
+            matches_.push_back(start + i + 1 - n);
+            n = 0; // Non-overlapping, identical for navigation and replacement.
+        }
+    }
+}
+
+size_t TextArea::current_match() const {
+    const auto start = std::min(anchor_, cursor_);
+    if (std::max(anchor_, cursor_) - start != query_.size()) return 0;
+    auto it = std::lower_bound(matches_.begin(), matches_.end(), start);
+    return it != matches_.end() && *it == start ? it - matches_.begin() + 1 : 0;
+}
+
+bool TextArea::navigate_match(bool backwards) {
+    if (matches_.empty()) return false;
+    const auto position = backwards ? std::min(anchor_, cursor_) : std::max(anchor_, cursor_);
+    auto it = std::lower_bound(matches_.begin(), matches_.end(), position);
+    if (backwards) {
+        if (it == matches_.begin()) it = matches_.end();
+        --it;
+    } else if (it == matches_.end()) it = matches_.begin();
+    anchor_ = *it;
+    move(anchor_ + query_.size(), true);
+    return true;
+}
+
+size_t TextArea::replace_matches(std::string_view replacement, bool all) {
+    if (matches_.empty()) return 0;
+    const auto current = current_match();
+    if (!all && !current) return 0;
+    const size_t first = all ? 0 : current - 1;
+    const size_t count = all ? matches_.size() : 1;
+    const size_t retained = text_.size() - count * query_.size();
+    if (replacement.size() > (max_bytes - retained) / count || !Utf8::valid(replacement))
+        return std::string::npos;
+
+    // Assemble one contiguous history edit from the original offsets only.
+    const size_t start = matches_[first], end = matches_[first + count - 1] + query_.size();
+    std::string result;
+    result.reserve(end - start - count * query_.size() + count * replacement.size());
+    size_t copied = start;
+    for (size_t i = first; i < first + count; ++i) {
+        result.append(text_, copied, matches_[i] - copied);
+        result.append(replacement);
+        copied = matches_[i] + query_.size();
+    }
+    const bool changed = std::string_view(text_).substr(start, end - start) != result;
+    if (changed) {
+        anchor_ = start;
+        cursor_ = end;
+        replace_selection(result);
+    }
+    // Don't wrap onto a hit inside the just-inserted text when it is the
+    // only remaining source of matches. Explicit navigation can still find it.
+    if (!all && !matches_.empty() && (!changed || matches_.back() >= cursor_ ||
+                                     matches_.front() + query_.size() <= start))
+        navigate_match(false);
+    return count;
 }
 
 void TextArea::on_paint(Painter &painter) {
     auto &theme = current_theme();
     Rect area{0, 0, width(), height()};
     auto inner = area.shrunk_by({ui_px(7), ui_px(9)});
+    if (inner.width <= 0 || inner.height <= 0) return;
     const int row_height = line_height(), char_width = column_width();
     const auto terminal_font = theme.mono_font();
     const size_t last_col = first_column_ + std::max(1, inner.width / char_width + 1);
