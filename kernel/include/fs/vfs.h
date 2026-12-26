@@ -242,6 +242,7 @@ bool fd_try_flock(file_descriptor_t *file, int operation);
  * epoll_file_release before destroying the open file description. */
 file_descriptor_t *fd_get(struct process *proc, int fd);
 file_descriptor_t *fd_take(struct process *proc, int fd);
+bool fd_install_at(struct process *proc, int fd, file_descriptor_t *file, bool cloexec);
 bool fd_try_retain(file_descriptor_t *file);
 short vfs_poll_node(file_descriptor_t *fdesc, short events);
 

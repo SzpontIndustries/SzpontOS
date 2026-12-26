@@ -6,6 +6,20 @@
 
 static spinlock_t g_fd_lock = SPINLOCK_INIT;
 
+/* Transfer a reference only if the candidate slot is still free. */
+bool fd_install_at(process_t *proc, int fd, file_descriptor_t *file, bool cloexec) {
+    if (!proc || !file || fd < 0 || fd >= MAX_FD) return false;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_fd_lock, &flags);
+    bool available = !proc->closing && !proc->fds[fd];
+    if (available) {
+        proc->fd_cloexec[fd] = cloexec;
+        __atomic_store_n(&proc->fds[fd], file, __ATOMIC_RELEASE);
+    }
+    spinlock_release_irqrestore(&g_fd_lock, flags);
+    return available;
+}
+
 bool fd_try_retain(file_descriptor_t *file) {
     if (!file) return false;
     uint32_t refs = __atomic_load_n(&file->refcount, __ATOMIC_RELAXED);

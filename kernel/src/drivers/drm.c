@@ -44,6 +44,10 @@ typedef struct drm_client {
     uint64_t cancel_generation;
     bool cancelled, reading, notify_after_read;
     bool handles[DRM_MAX_DUMB_BUFFERS];
+    struct {
+        uint32_t id;
+        drm_syncobj_t *obj;
+    } sync[DRM_MAX_SYNCOBJS];
 } drm_client_t;
 
 static drm_client_t *client(file_descriptor_t *file) {
@@ -72,7 +76,7 @@ static spinlock_t g_drm_lock = SPINLOCK_INIT;
 static drm_dumb_bo_t g_dumb_buffers[DRM_MAX_DUMB_BUFFERS];
 static drm_fb_t g_framebuffers[DRM_MAX_FBS];
 
-static drm_syncobj_t g_syncobjs[DRM_MAX_SYNCOBJS];
+static wait_queue_t g_sync_wait;
 static uint32_t g_next_syncobj_handle = 1;
 
 /* Serializes KMS writers across sleepable device transactions. Lock order:
@@ -99,7 +103,6 @@ static bool g_intel;
 static void reset_timeline(void);
 
 static vfs_ops_t g_dmabuf_ops;
-static vfs_ops_t g_syncfile_ops;
 
 static drm_crtc_state_t g_crtc;
 static drm_connector_state_t g_connector;
@@ -234,10 +237,10 @@ static void refresh_backend(void) {
 void drm_init(void) {
     wait_queue_init(&g_work);
     wait_queue_init(&g_modeset);
+    wait_queue_init(&g_sync_wait);
     spinlock_acquire(&g_drm_lock);
     memset(g_dumb_buffers, 0, sizeof(g_dumb_buffers));
     memset(g_framebuffers, 0, sizeof(g_framebuffers));
-    memset(g_syncobjs, 0, sizeof(g_syncobjs));
 
 
     drm_setup_default_mode();
@@ -1736,6 +1739,7 @@ void drm_detach(file_descriptor_t *file) {
     if (c) {
         wait_queue_wake_all(&c->readers);
         wait_queue_wake_all(&g_modeset);
+        wait_queue_wake_all(&g_sync_wait);
     }
     vfs_poll_notify(file->node, 0); /* Recheck fd numbers, not a data edge. */
 }
@@ -2023,250 +2027,263 @@ static int drm_ioctl_prime_fd_to_handle(file_descriptor_t *file, struct drm_prim
  * Syncobj Subsystem
  * ============================================================================== */
 
-static drm_syncobj_t *drm_find_syncobj(uint32_t handle) {
-    if (handle == 0)
-        return NULL;
-    for (size_t i = 0; i < DRM_MAX_SYNCOBJS; i++) {
-        if (g_syncobjs[i].allocated && g_syncobjs[i].handle == handle)
-            return &g_syncobjs[i];
-    }
+/* g_drm_lock protects slots, references, state and the exact poll sources.
+ * A shared fd owns one reference regardless of dup/fork. A sync_file holds
+ * only the completed fence: this backend has no pending GPU fences. */
+typedef struct drm_sync_export {
+    vfs_node_t node;
+    drm_syncobj_t *obj;
+    struct drm_sync_export *next;
+} drm_sync_export_t;
+
+static void sync_put(drm_syncobj_t *obj) {
+    if (!--obj->refs) kfree(obj);
+}
+
+static drm_syncobj_t *sync_lookup(drm_client_t *c, uint32_t id) {
+    for (size_t i = 0; i < DRM_MAX_SYNCOBJS; ++i)
+        if (c->sync[i].id == id) return c->sync[i].obj;
     return NULL;
 }
 
-static int drm_ioctl_syncobj_create(struct drm_syncobj_create *user_req) {
-    if (!user_req)
-        return -22;
+/* Publish only after successful copyout. IDs are never used as global keys. */
+static int sync_install(drm_client_t *c, drm_syncobj_t *obj, uint32_t *id,
+                        uintptr_t user, const void *req, size_t size) {
+    size_t i = 0;
+    while (i < DRM_MAX_SYNCOBJS && c->sync[i].obj) ++i;
+    if (i == DRM_MAX_SYNCOBJS) return -28;
+    do *id = g_next_syncobj_handle++; while (!*id || sync_lookup(c, *id));
+    if (!copy_to_user(user, req, size)) return -14;
+    c->sync[i].id = *id;
+    c->sync[i].obj = obj;
+    ++obj->refs;
+    return 0;
+}
 
+static int drm_ioctl_syncobj_create(drm_client_t *c, uintptr_t user) {
     struct drm_syncobj_create req;
-    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
-        return -14;
-
+    if (!copy_from_user(&req, user, sizeof(req))) return -14;
+    if (req.flags & ~DRM_SYNCOBJ_CREATE_SIGNALED) return -22;
+    drm_syncobj_t *obj = kzalloc(sizeof(*obj));
+    if (!obj) return -12;
+    obj->signaled = req.flags & DRM_SYNCOBJ_CREATE_SIGNALED;
+    obj->generation = obj->signaled ? 1 : 0;
     spinlock_acquire(&g_drm_lock);
-    drm_syncobj_t *so = NULL;
-    for (size_t i = 0; i < DRM_MAX_SYNCOBJS; i++) {
-        if (!g_syncobjs[i].allocated) {
-            so = &g_syncobjs[i];
-            break;
-        }
-    }
-    if (!so) {
-        spinlock_release(&g_drm_lock);
-        return -12; /* ENOMEM */
-    }
-
-    so->handle = g_next_syncobj_handle++;
-    so->allocated = true;
-    so->signaled = (req.flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? true : false;
-
-    req.handle = so->handle;
+    int ret = sync_install(c, obj, &req.handle, user, &req, sizeof(req));
     spinlock_release(&g_drm_lock);
-
-    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
-        return -14;
-
-    return 0;
+    if (ret) kfree(obj);
+    return ret;
 }
 
-static int drm_ioctl_syncobj_destroy(struct drm_syncobj_destroy *user_req) {
-    if (!user_req)
-        return -22;
-
+static int drm_ioctl_syncobj_destroy(drm_client_t *c, uintptr_t user) {
     struct drm_syncobj_destroy req;
-    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
-        return -14;
-
-    if (req.handle == 0)
-        return -22;
-
+    if (!copy_from_user(&req, user, sizeof(req))) return -14;
+    if (req.pad || !req.handle) return -22;
     spinlock_acquire(&g_drm_lock);
-    drm_syncobj_t *so = drm_find_syncobj(req.handle);
-    if (!so) {
+    for (size_t i = 0; i < DRM_MAX_SYNCOBJS; ++i) {
+        if (c->sync[i].id != req.handle) continue;
+        sync_put(c->sync[i].obj);
+        c->sync[i].obj = NULL;
+        c->sync[i].id = 0;
         spinlock_release(&g_drm_lock);
-        return -22;
+        wait_queue_wake_all(&g_sync_wait);
+        return 0;
     }
-
-    memset(so, 0, sizeof(drm_syncobj_t));
     spinlock_release(&g_drm_lock);
-    return 0;
+    return -2;
 }
 
-static int drm_ioctl_syncobj_wait(struct drm_syncobj_wait *user_req) {
-    if (!user_req)
-        return -22;
+static void sync_signal(drm_syncobj_t *obj) {
+    if (obj->signaled) return;
+    obj->signaled = true;
+    ++obj->generation;
+    for (drm_sync_export_t *e = obj->exports; e; e = e->next)
+        vfs_poll_notify(&e->node, POLLIN | POLLRDNORM);
+}
 
-    struct drm_syncobj_wait req;
-    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
-        return -14;
+static int sync_copy_ids(uint32_t *ids, uintptr_t user, uint32_t count) {
+    if (!count || count > DRM_MAX_SYNCOBJS) return -22;
+    return copy_from_user(ids, user, count * sizeof(*ids)) ? 0 : -14;
+}
 
-    if (req.handles == 0 || req.count_handles == 0 || req.count_handles > 64)
-        return -22;
-
-    uint32_t handles[64];
-    if (!copy_from_user(handles, (uintptr_t)req.handles, sizeof(uint32_t) * req.count_handles))
-        return -14; /* EFAULT */
-
-    bool wait_all = (req.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
-    uint64_t start_ns = rtc_get_monotonic_ns();
-    uint64_t timeout_ns = (req.timeout_nsec > 0) ? (uint64_t)req.timeout_nsec : 0;
-
-    while (1) {
-        if (process_exit_pending()) return -4;
-        spinlock_acquire(&g_drm_lock);
-        uint32_t ready_count = 0;
-        uint32_t first_ready = 0;
-
-        for (uint32_t i = 0; i < req.count_handles; i++) {
-            drm_syncobj_t *so = drm_find_syncobj(handles[i]);
-            if (!so) {
-                spinlock_release(&g_drm_lock);
-                return -22;
-            }
-            if (so->signaled) {
-                if (ready_count == 0)
-                    first_ready = i;
-                ready_count++;
-            }
-        }
-
-        bool satisfied = wait_all ? (ready_count == req.count_handles) : (ready_count > 0);
-        if (satisfied) {
-            req.first_signaled = first_ready;
+static int drm_ioctl_syncobj_array(drm_client_t *c, uintptr_t user, bool signal) {
+    struct drm_syncobj_array req;
+    uint32_t ids[DRM_MAX_SYNCOBJS];
+    drm_syncobj_t *objects[DRM_MAX_SYNCOBJS];
+    if (!copy_from_user(&req, user, sizeof(req))) return -14;
+    if (req.pad) return -22;
+    int ret = sync_copy_ids(ids, req.handles, req.count_handles);
+    if (ret) return ret;
+    spinlock_acquire(&g_drm_lock);
+    /* Validate the entire batch before modifying even the first fence. */
+    for (uint32_t i = 0; i < req.count_handles; ++i) {
+        objects[i] = sync_lookup(c, ids[i]);
+        if (!objects[i]) {
             spinlock_release(&g_drm_lock);
-            copy_to_user((uintptr_t)user_req, &req, sizeof(req));
-            return 0;
-        }
-
-        spinlock_release(&g_drm_lock);
-
-        uint64_t now_ns = rtc_get_monotonic_ns();
-        if (timeout_ns == 0 || now_ns - start_ns >= timeout_ns) {
-            return -62; /* ETIME */
-        }
-
-        thread_sleep(1);
-    }
-}
-
-static int syncfile_close(vfs_node_t *node) {
-    if (node) {
-        kfree(node);
-    }
-    return 0;
-}
-
-static vfs_ops_t g_syncfile_ops = {
-    .read = NULL,
-    .write = NULL,
-    .open = NULL,
-    .close = syncfile_close,
-    .readdir = NULL,
-    .finddir = NULL,
-    .create = NULL,
-    .mkdir = NULL,
-    .chmod = NULL,
-    .chown = NULL,
-    .unlink = NULL,
-    .ioctl = NULL,
-    .rename = NULL,
-    .rmdir = NULL,
-    .truncate = NULL,
-    .symlink = NULL,
-    .readlink = NULL,
-    .link = NULL,
-    .access = NULL,
-    .mmap = NULL,
-};
-
-static int drm_ioctl_syncobj_handle_to_fd(struct drm_syncobj_handle *user_req) {
-    if (!user_req)
-        return -22;
-
-    struct drm_syncobj_handle req;
-    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
-        return -14;
-
-    if (req.handle == 0)
-        return -22;
-
-    process_t *proc = sched_get_current_process();
-    if (!proc)
-        return -1;
-
-    spinlock_acquire(&g_drm_lock);
-    drm_syncobj_t *so = drm_find_syncobj(req.handle);
-    if (!so) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-
-    int fd = -1;
-    for (int i = 0; i < MAX_FD; i++) {
-        if (!proc->fds[i]) {
-            fd = i;
-            break;
+            return -2;
         }
     }
-    if (fd == -1) {
-        spinlock_release(&g_drm_lock);
-        return -24;
+    for (uint32_t i = 0; i < req.count_handles; ++i) {
+        if (signal) sync_signal(objects[i]);
+        else objects[i]->signaled = false;
     }
-
-    vfs_node_t *node = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
-    strcpy(node->name, "sync_file");
-    node->flags = VFS_TYPE_CHARDEVICE;
-    node->permissions = 0666;
-    node->ops = &g_syncfile_ops;
-    node->device_data = so;
-
-    file_descriptor_t *fdesc = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
-    fdesc->node = node;
-    fdesc->flags = O_RDWR | (req.flags & 0x80000);
-    fdesc->refcount = 1;
-
-    proc->fds[fd] = fdesc;
-    req.fd = fd;
-
     spinlock_release(&g_drm_lock);
-
-    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
-        return -14;
-
+    if (signal) wait_queue_wake_all(&g_sync_wait);
     return 0;
 }
 
-static int drm_ioctl_syncobj_fd_to_handle(struct drm_syncobj_handle *user_req) {
-    if (!user_req)
-        return -22;
-
-    struct drm_syncobj_handle req;
-    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
-        return -14;
-
-    if (req.fd < 0)
-        return -22;
-
+static int drm_ioctl_syncobj_wait(file_descriptor_t *file, uintptr_t user, size_t size) {
+    struct drm_syncobj_wait req = {0};
+    uint32_t ids[DRM_MAX_SYNCOBJS];
+    uint64_t generations[DRM_MAX_SYNCOBJS];
+    if (!copy_from_user(&req, user, size)) return -14;
+    if (req.pad || (req.flags & ~(DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
+                                  DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))) return -22;
+    int ret = sync_copy_ids(ids, req.handles, req.count_handles);
+    if (ret) return ret;
+    drm_client_t *c = client(file);
     process_t *proc = sched_get_current_process();
-    if (!proc || req.fd >= MAX_FD || !proc->fds[req.fd])
-        return -9;
-
-    file_descriptor_t *fdesc = proc->fds[req.fd];
-    if (!fdesc->node || fdesc->node->ops != &g_syncfile_ops || !fdesc->node->device_data)
-        return -22;
-
+    thread_t *thread = sched_get_current_thread();
+    bool all = req.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
+    bool finite = req.timeout_nsec >= 0 && req.timeout_nsec != 0x7fffffffffffffffLL;
+    bool initial = true;
+    /* The ioctl pins the client. Never carry an object pointer across sleep;
+     * destroy wakes us and a new handle cannot inherit the old wait. */
     spinlock_acquire(&g_drm_lock);
-    drm_syncobj_t *so = (drm_syncobj_t *)fdesc->node->device_data;
-    if (!so || !so->allocated) {
+    for (;;) {
+        if (!client_open(proc, file)) { ret = -9; break; }
+        uint32_t ready = 0;
+        for (uint32_t i = 0; i < req.count_handles; ++i) {
+            drm_syncobj_t *obj = sync_lookup(c, ids[i]);
+            if (!obj) { ret = -2; break; }
+            /* Latch completion even if RESET runs before we get scheduled. */
+            if (initial) generations[i] = obj->generation - (uint64_t)obj->signaled;
+            if (obj->generation != generations[i]) {
+                if (!ready) req.first_signaled = i;
+                ++ready;
+            }
+        }
+        if (ret || (all ? ready == req.count_handles : ready != 0)) break;
+        initial = false;
+        uint64_t now = rtc_get_monotonic_ns();
+        if (finite && now >= (uint64_t)req.timeout_nsec) { ret = -62; break; }
+        if (process_exit_pending() || ((proc->pending_signals | thread->thread_pending) &
+                                      ~thread->blocked_signals)) { ret = -4; break; }
+        uint64_t ms = finite ? ((uint64_t)req.timeout_nsec - now + 999999) / 1000000 : 0;
+        wait_node_t waiter;
+        wait_queue_prepare(&g_sync_wait, &waiter, NULL);
         spinlock_release(&g_drm_lock);
-        return -22;
+        wait_queue_commit_timeout(&g_sync_wait, &waiter, ms, finite);
+        spinlock_acquire(&g_drm_lock);
     }
-
-    req.handle = so->handle;
     spinlock_release(&g_drm_lock);
+    if (!ret && !copy_to_user(user, &req, size)) return -14;
+    return ret;
+}
 
-    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
-        return -14;
+static short sync_poll(file_descriptor_t *file, short events) {
+    drm_sync_export_t *e = file->node->device_data;
+    spinlock_acquire(&g_drm_lock);
+    bool ready = !e->obj || e->obj->signaled;
+    spinlock_release(&g_drm_lock);
+    return ready ? events & (POLLIN | POLLRDNORM) : 0;
+}
 
+static int sync_close(vfs_node_t *node) {
+    drm_sync_export_t *e = node->device_data;
+    if (e->obj) {
+        spinlock_acquire(&g_drm_lock);
+        drm_sync_export_t **link = &e->obj->exports;
+        while (*link != e) link = &(*link)->next;
+        *link = e->next;
+        sync_put(e->obj);
+        spinlock_release(&g_drm_lock);
+    }
+    kfree(e);
     return 0;
+}
+
+static vfs_ops_t g_syncfile_ops = { .close = sync_close, .poll = sync_poll };
+static vfs_ops_t g_syncobj_ops = { .close = sync_close, .poll = sync_poll };
+
+static int drm_ioctl_syncobj_handle_to_fd(drm_client_t *c, uintptr_t user, size_t size) {
+    struct drm_syncobj_handle req = {0};
+    if (!copy_from_user(&req, user, size)) return -14;
+    if (req.pad || req.point || (req.flags & ~DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
+        return -22;
+    bool snapshot = req.flags != 0;
+    drm_sync_export_t *e = kzalloc(sizeof(*e));
+    file_descriptor_t *fd = kzalloc(sizeof(*fd));
+    if (!e || !fd) {
+        kfree(e);
+        kfree(fd);
+        return -12;
+    }
+    strcpy(e->node.name, snapshot ? "sync_file" : "syncobj");
+    e->node.flags = VFS_TYPE_CHARDEVICE;
+    e->node.permissions = 0400;
+    e->node.ops = snapshot ? &g_syncfile_ops : &g_syncobj_ops;
+    e->node.device_data = e;
+    fd->node = &e->node;
+    fd->flags = O_RDONLY;
+    fd->refcount = 1;
+    spinlock_acquire(&g_drm_lock);
+    drm_syncobj_t *obj = sync_lookup(c, req.handle);
+    if (!obj || (snapshot && !obj->signaled)) {
+        spinlock_release(&g_drm_lock);
+        kfree(fd);
+        kfree(e);
+        return obj ? -22 : -2;
+    }
+    if (!snapshot) {
+        ++obj->refs;
+        e->obj = obj;
+        e->next = obj->exports;
+        obj->exports = e;
+    }
+    spinlock_release(&g_drm_lock);
+    process_t *proc = sched_get_current_process();
+    /* Never expose a descriptor that may have to be revoked after EFAULT. */
+    for (req.fd = 0; req.fd < MAX_FD; ++req.fd) {
+        if (__atomic_load_n(&proc->fds[req.fd], __ATOMIC_ACQUIRE)) continue;
+        if (!copy_to_user(user, &req, size)) {
+            fd_release(fd);
+            return -14;
+        }
+        if (fd_install_at(proc, req.fd, fd, true)) return 0;
+    }
+    fd_release(fd);
+    return -24;
+}
+
+static int drm_ioctl_syncobj_fd_to_handle(drm_client_t *c, uintptr_t user, size_t size) {
+    struct drm_syncobj_handle req = {0};
+    if (!copy_from_user(&req, user, size)) return -14;
+    if (req.pad || req.point || (req.flags & ~DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE))
+        return -22;
+    bool snapshot = req.flags != 0;
+    file_descriptor_t *fd = fd_get(sched_get_current_process(), req.fd);
+    if (!fd) return -9;
+    int ret = -22;
+    if (fd->node && fd->node->ops == (snapshot ? &g_syncfile_ops : &g_syncobj_ops)) {
+        drm_sync_export_t *e = fd->node->device_data;
+        spinlock_acquire(&g_drm_lock);
+        if (snapshot) {
+            drm_syncobj_t *obj = sync_lookup(c, req.handle);
+            if (!obj) ret = -2;
+            else if (!copy_to_user(user, &req, size)) ret = -14;
+            else {
+                sync_signal(obj);
+                ret = 0;
+            }
+        } else {
+            ret = sync_install(c, e->obj, &req.handle, user, &req, size);
+        }
+        spinlock_release(&g_drm_lock);
+        if (!ret && snapshot) wait_queue_wake_all(&g_sync_wait);
+    }
+    fd_release(fd);
+    return ret;
 }
 
 /* ==============================================================================
@@ -2745,19 +2762,26 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_crtc_queue_sequence(file, argp);
 
     case DRM_IOCTL_SYNCOBJ_CREATE:
-        return drm_ioctl_syncobj_create((struct drm_syncobj_create *)argp);
+        return drm_ioctl_syncobj_create(client(file), (uintptr_t)argp);
 
     case DRM_IOCTL_SYNCOBJ_DESTROY:
-        return drm_ioctl_syncobj_destroy((struct drm_syncobj_destroy *)argp);
+        return drm_ioctl_syncobj_destroy(client(file), (uintptr_t)argp);
 
+    case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD_V1:
     case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD:
-        return drm_ioctl_syncobj_handle_to_fd((struct drm_syncobj_handle *)argp);
+        return drm_ioctl_syncobj_handle_to_fd(client(file), (uintptr_t)argp, (request >> 16) & 0x3fff);
 
+    case DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE_V1:
     case DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE:
-        return drm_ioctl_syncobj_fd_to_handle((struct drm_syncobj_handle *)argp);
+        return drm_ioctl_syncobj_fd_to_handle(client(file), (uintptr_t)argp, (request >> 16) & 0x3fff);
 
+    case DRM_IOCTL_SYNCOBJ_WAIT_V1:
     case DRM_IOCTL_SYNCOBJ_WAIT:
-        return drm_ioctl_syncobj_wait((struct drm_syncobj_wait *)argp);
+        return drm_ioctl_syncobj_wait(file, (uintptr_t)argp, (request >> 16) & 0x3fff);
+
+    case DRM_IOCTL_SYNCOBJ_SIGNAL:
+    case DRM_IOCTL_SYNCOBJ_RESET:
+        return drm_ioctl_syncobj_array(client(file), (uintptr_t)argp, request == DRM_IOCTL_SYNCOBJ_SIGNAL);
 
     case DRM_IOCTL_MODE_GETPLANERESOURCES:
         return drm_ioctl_get_plane_res((struct drm_mode_get_plane_res *)argp);
@@ -2962,6 +2986,8 @@ void drm_release(file_descriptor_t *file) {
         spinlock_acquire(&g_drm_lock);
         for (size_t i = 0; i < DRM_MAX_DUMB_BUFFERS; ++i)
             if (c->handles[i]) drm_bo_unref_locked(&g_dumb_buffers[i]);
+        for (size_t i = 0; i < DRM_MAX_SYNCOBJS; ++i)
+            if (c->sync[i].obj) sync_put(c->sync[i].obj);
         spinlock_release(&g_drm_lock);
         pmm_free_page(VIRT_TO_PHYS(c));
     }

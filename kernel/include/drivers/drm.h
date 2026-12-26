@@ -93,8 +93,9 @@ typedef struct drm_event_queue {
 
 #define DRM_MAX_SYNCOBJS 64
 typedef struct drm_syncobj {
-    uint32_t handle;
-    bool allocated;
+    struct drm_sync_export *exports;
+    uint64_t generation;
+    size_t refs;
     bool signaled;
 } drm_syncobj_t;
 

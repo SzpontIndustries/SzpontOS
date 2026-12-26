@@ -81,8 +81,6 @@ struct drm_prime_handle {
 #define DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE (1 << 0)
 #define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL                (1 << 0)
 #define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT         (1 << 1)
-#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE          (1 << 2)
-#define DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE           (1 << 3)
 
 struct drm_syncobj_create {
     uint32_t handle;
@@ -98,6 +96,13 @@ struct drm_syncobj_handle {
     uint32_t handle;
     uint32_t flags;
     int32_t fd;
+    uint32_t pad;
+    uint64_t point;
+};
+
+struct drm_syncobj_array {
+    uint64_t handles;
+    uint32_t count_handles;
     uint32_t pad;
 };
 
@@ -201,5 +206,11 @@ struct drm_event_crtc_sequence {
 #define DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD  DRM_IOWR(0xc1, struct drm_syncobj_handle)
 #define DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE  DRM_IOWR(0xc2, struct drm_syncobj_handle)
 #define DRM_IOCTL_SYNCOBJ_WAIT          DRM_IOWR(0xc3, struct drm_syncobj_wait)
+#define DRM_IOCTL_SYNCOBJ_RESET         DRM_IOWR(0xc4, struct drm_syncobj_array)
+#define DRM_IOCTL_SYNCOBJ_SIGNAL        DRM_IOWR(0xc5, struct drm_syncobj_array)
+/* Before the optional point and deadline fields were appended. */
+#define DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD_V1 DRM_IOWR(0xc1, uint32_t[4])
+#define DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE_V1 DRM_IOWR(0xc2, uint32_t[4])
+#define DRM_IOCTL_SYNCOBJ_WAIT_V1         DRM_IOWR(0xc3, uint32_t[8])
 
 #endif /* _KERNEL_DRM_DRM_H */
