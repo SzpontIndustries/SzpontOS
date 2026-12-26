@@ -4,6 +4,7 @@
  */
 
 #include <drivers/framebuffer.h>
+#include <drivers/i915/i915_drv.h>
 #include <drivers/font8x16.h>
 #include <kernel/string.h>
 #include <kernel/kprint.h>
@@ -299,15 +300,11 @@ static uint8_t unicode_to_cp437(uint32_t cp) {
     }
 }
 
-void framebuffer_init(struct limine_framebuffer *fb) {
-    if (!fb || !fb->address)
-        return;
-
-    g_fb = fb;
-    g_fb_ptr = (uint32_t *)fb->address;
-    g_fb_width = fb->width;
-    g_fb_height = fb->height;
-    g_fb_pitch_pixels = fb->pitch / (fb->bpp / 8);
+static void configure_console(uint32_t *pixels, size_t width, size_t height, size_t stride) {
+    g_fb_ptr = pixels;
+    g_fb_width = width;
+    g_fb_height = height;
+    g_fb_pitch_pixels = stride;
 
     /* For high-resolution displays (>= 1280px), use 2x scaling to provide standard 80-column layout */
     g_scale = (g_fb_width >= 1280) ? 2 : 1;
@@ -346,6 +343,29 @@ void framebuffer_init(struct limine_framebuffer *fb) {
     g_utf8_codepoint = 0;
 
     fb_clear(g_bg_color);
+}
+
+void framebuffer_init(struct limine_framebuffer *fb) {
+    if (!fb || !fb->address || fb->bpp < 8) return;
+    g_fb = fb;
+    configure_console(fb->address, fb->width, fb->height, fb->pitch / (fb->bpp / 8));
+}
+
+/* Boot-only handoff, before secondary CPUs and console clients start. */
+void framebuffer_takeover(uint32_t *pixels, size_t width, size_t height, size_t pitch) {
+    if (g_backbuffer) {
+        size_t bytes = g_fb_pitch_pixels * g_fb_height * 4;
+        pmm_free_pages(VIRT_TO_PHYS(g_backbuffer), ALIGN_UP(bytes, PAGE_SIZE) / PAGE_SIZE);
+        g_backbuffer = NULL;
+    }
+    if (g_alt_screen_buf) kfree(g_alt_screen_buf);
+    g_alt_screen_buf = NULL;
+    g_in_alt_screen = false;
+    g_fb = NULL;
+    /* Track dirty regions in place on the driver-owned scanout. */
+    g_backbuffer = pixels;
+    configure_console(pixels, width, height, pitch / 4);
+    i915_flush_range(pixels, pitch * height);
 }
 
 bool framebuffer_is_available(void) {
@@ -462,7 +482,8 @@ static inline void fb_flush_rect(size_t x, size_t y, size_t w, size_t h) {
     size_t bytes = w * sizeof(uint32_t);
     for (size_t row = 0; row < h; row++) {
         size_t offset = (y + row) * g_fb_pitch_pixels + x;
-        memcpy(&g_fb_ptr[offset], &g_backbuffer[offset], bytes);
+        if (g_fb_ptr == g_backbuffer) i915_flush_range(&g_fb_ptr[offset], bytes);
+        else memcpy(&g_fb_ptr[offset], &g_backbuffer[offset], bytes);
     }
     __asm__ volatile("sfence" ::: "memory");
 
@@ -541,7 +562,7 @@ void fb_clear(uint32_t color) {
         return;
     size_t total_pixels = g_fb_height * g_fb_pitch_pixels;
     if (g_backbuffer) {
-        fb_fill_pixels_32(g_backbuffer, color, total_pixels);
+        if (g_backbuffer != g_fb_ptr) fb_fill_pixels_32(g_backbuffer, color, total_pixels);
         fb_fill_pixels_32(g_fb_ptr, color, total_pixels);
     } else {
         fb_fill_pixels_32(g_fb_ptr, color, total_pixels);
@@ -1587,7 +1608,8 @@ void fb_draw_panic_image(void) {
     /* Flush backbuffer to VRAM */
     if (g_backbuffer && g_fb_ptr) {
         size_t total_bytes = g_fb_height * g_fb_pitch_pixels * sizeof(uint32_t);
-        memcpy(g_fb_ptr, g_backbuffer, total_bytes);
+        if (g_fb_ptr == g_backbuffer) i915_flush_range(g_fb_ptr, total_bytes);
+        else memcpy(g_fb_ptr, g_backbuffer, total_bytes);
     }
 
     /* Position console cursor nicely below the artwork */

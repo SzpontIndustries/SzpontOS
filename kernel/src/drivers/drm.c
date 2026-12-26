@@ -22,9 +22,7 @@
 #include <kernel/spinlock.h>
 
 static inline void drm_blit_to_screen(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
-    if (i915_is_active()) {
-        i915_display_blit(src, pitch_pixels, dst_x, dst_y, w, h);
-    } else if (virtio_gpu_is_active()) {
+    if (virtio_gpu_is_active()) {
         virtio_gpu_blit(src, pitch_pixels, dst_x, dst_y, w, h);
     } else {
         fb_blit_from_buffer(src, pitch_pixels, dst_x, dst_y, w, h);
@@ -144,10 +142,8 @@ static void drm_setup_default_mode(void) {
     size_t height = 0;
 
     if (i915_is_active()) {
-        uint32_t iw = 0, ih = 0;
-        i915_get_resolution(&iw, &ih);
-        width = iw;
-        height = ih;
+        width = i915_get_device()->mode.hdisplay;
+        height = i915_get_device()->mode.vdisplay;
     } else if (virtio_gpu_is_active()) {
         uint32_t vw = 0, vh = 0;
         virtio_gpu_get_resolution(&vw, &vh);
@@ -165,7 +161,8 @@ static void drm_setup_default_mode(void) {
 
     g_mode_count = 0;
     g_virtual = !i915_is_active() && virtio_gpu_is_active();
-    add_mode(width, height);
+    if (i915_is_active()) g_modes[g_mode_count++] = i915_get_device()->mode;
+    else add_mode(width, height);
     if (g_virtual) {
         for (size_t i = 0; i < sizeof(virtual_sizes) / sizeof(virtual_sizes[0]); ++i)
             add_mode(virtual_sizes[i][0], virtual_sizes[i][1]);
@@ -247,41 +244,71 @@ static drm_dumb_bo_t *drm_find_bo(uint32_t handle) {
         }
     }
 
-    /* Check if this handle belongs to an i915 hardware GEM buffer */
-    if (i915_is_active()) {
-        i915_device_t *idev = i915_get_device();
-        if (idev) {
-            i915_gem_bo_t *gbo = i915_gem_find(idev, handle);
-            if (gbo) {
-                for (size_t i = 0; i < DRM_MAX_DUMB_BUFFERS; i++) {
-                    if (g_dumb_buffers[i].allocated && g_dumb_buffers[i].handle == handle) {
-                        return &g_dumb_buffers[i];
-                    }
-                }
-                for (size_t i = 0; i < DRM_MAX_DUMB_BUFFERS; i++) {
-                    if (!g_dumb_buffers[i].allocated) {
-                        drm_dumb_bo_t *bo = &g_dumb_buffers[i];
-                        memset(bo, 0, sizeof(drm_dumb_bo_t));
-                        bo->handle = gbo->handle;
-                        bo->size = gbo->size;
-                        bo->num_pages = gbo->num_pages;
-                        bo->phys_pages = gbo->pages;
-                        bo->kernel_virt = gbo->vaddr;
-                        bo->pitch = gbo->stride ? gbo->stride : 0;
-                        bo->mmap_offset = gbo->mmap_offset;
-                        bo->i915_gtt_offset = gbo->gtt_offset;
-                        bo->refcount = 1;
-                        bo->allocated = true;
-                        bo->is_direct_vram = false;
-                        bo->is_gem_wrapper = true;
-                        return bo;
-                    }
-                }
-            }
-        }
-    }
-
     return NULL;
+}
+
+/* Register the GEM handle with the creating file immediately. A client
+ * exiting without GEM_CLOSE is then identical to explicit destruction. */
+static int create_intel_bo(file_descriptor_t *file, void *user) {
+    if (!i915_is_active()) return -19;
+    struct drm_i915_gem_create req;
+    if (!copy_from_user(&req, (uintptr_t)user, sizeof(req))) return -14;
+    if (!req.size) return -22;
+    i915_device_t *dev = i915_get_device();
+    i915_gem_bo_t *gem = i915_gem_create(dev, req.size);
+    if (!gem) return -12;
+    spinlock_acquire(&g_drm_lock);
+    for (unsigned i = 0; i < DRM_MAX_DUMB_BUFFERS; ++i) {
+        drm_dumb_bo_t *bo = &g_dumb_buffers[i];
+        if (bo->allocated) continue;
+        *bo = (drm_dumb_bo_t){
+            .allocated = true, .is_gem_wrapper = true, .refcount = 1,
+            .handle = gem->handle, .size = gem->size, .num_pages = gem->num_pages,
+            .phys_pages = gem->pages, .kernel_virt = gem->vaddr,
+            .mmap_offset = gem->mmap_offset, .i915_gtt_offset = gem->gtt_offset
+        };
+        req.handle = gem->handle;
+        req.size = gem->size;
+        int ret = 0;
+        if (!copy_to_user((uintptr_t)user, &req, sizeof(req))) {
+            drm_bo_unref_locked(bo);
+            ret = -14;
+        } else client(file)->handles[i] = true;
+        spinlock_release(&g_drm_lock);
+        return ret;
+    }
+    spinlock_release(&g_drm_lock);
+    i915_gem_destroy(dev, gem->handle);
+    return -12;
+}
+
+static int intel_ioctl(file_descriptor_t *file, uint32_t cmd, void *user) {
+    if (!i915_is_active()) return -19;
+    uint64_t data[16] = {0};
+    size_t size = (cmd >> 16) & 0x3fff;
+    if (size > sizeof(data)) return -22;
+    if (((cmd >> 30) & _IOC_WRITE) && !copy_from_user(data, (uintptr_t)user, size)) return -14;
+    /* The supported object ioctls all start with a 32-bit GEM handle.
+     * Hold a DRM reference while copying data outside the spinlock. */
+    drm_dumb_bo_t *bo = NULL;
+    if (cmd != DRM_IOCTL_I915_GETPARAM && cmd != DRM_IOCTL_I915_GEM_GET_APERTURE) {
+        spinlock_acquire(&g_drm_lock);
+        bo = drm_find_bo((uint32_t)data[0]);
+        if (!bo || !client(file)->handles[bo - g_dumb_buffers] || !bo->i915_gtt_offset) {
+            spinlock_release(&g_drm_lock);
+            return -2;
+        }
+        ++bo->refcount;
+        spinlock_release(&g_drm_lock);
+    }
+    int ret = i915_ioctl_dispatch(cmd, data);
+    if (!ret && ((cmd >> 30) & _IOC_READ) && !copy_to_user((uintptr_t)user, data, size)) ret = -14;
+    if (bo) {
+        spinlock_acquire(&g_drm_lock);
+        drm_bo_unref_locked(bo);
+        spinlock_release(&g_drm_lock);
+    }
+    return ret;
 }
 
 static drm_fb_t *drm_find_fb(uint32_t fb_id) {
@@ -398,7 +425,7 @@ static int drm_ioctl_get_cap(struct drm_get_cap *user_cap) {
         cap.value = 1;
         break;
     case DRM_CAP_ASYNC_PAGE_FLIP:
-        cap.value = 1;
+        cap.value = !g_intel;
         break;
     case DRM_CAP_CURSOR_WIDTH:
         cap.value = 64;
@@ -545,7 +572,23 @@ static void clear_crtc(void) {
     g_generation = 0;
 }
 
+/* Keep a separate hardware reference, even across last close if the
+ * display stops responding. A confirmed console latch retires both pins. */
+static drm_dumb_bo_t *intel_front, *intel_pending;
+
+static int intel_restore(void) {
+    if (!g_intel) return 0;
+    if (i915_console_restore()) return -5;
+    spinlock_acquire(&g_drm_lock);
+    if (intel_front) drm_bo_unref_locked(intel_front);
+    if (intel_pending) drm_bo_unref_locked(intel_pending);
+    intel_front = intel_pending = NULL;
+    spinlock_release(&g_drm_lock);
+    return 0;
+}
+
 static int disable_crtc(void) {
+    if (intel_restore()) return -5;
     if (g_virtual && virtio_gpu_is_active() && virtio_gpu_disable()) return -5;
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
@@ -581,14 +624,17 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
         virtio_gpu_rect_t view = {state->x, state->y, w, h};
         ret = virtio_gpu_present(bo->kernel_virt, stride, view, bo->is_3d ? bo->hw_res_handle : 0,
                                  flip ? g_generation : 0, &generation);
-    } else {
-        if (!framebuffer_is_available() || w > fb_get_width() || h > fb_get_height()) {
-            ret = -5;
-        } else if (i915_is_active() && bo->i915_gtt_offset) {
-            ret = flip ? i915_display_page_flip(i915_get_device(), bo->i915_gtt_offset) :
-                         i915_display_set_mode(i915_get_device(), w, h, bo->i915_gtt_offset, fb->pitch);
+    } else if (g_intel) {
+        if (intel_pending || !bo->i915_gtt_offset || fb->pitch > 16384 || (fb->pitch & 63)) {
+            ret = -22;
+        } else {
+            i915_flush_range(bo->kernel_virt, (size_t)fb->pitch * h);
+            ret = i915_present(bo->i915_gtt_offset, fb->pitch);
         }
-        if (!ret && !bo->is_direct_vram) drm_blit_to_screen(src, stride, 0, 0, w, h);
+    } else if (!framebuffer_is_available() || w > fb_get_width() || h > fb_get_height()) {
+        ret = -5;
+    } else if (!bo->is_direct_vram) {
+        drm_blit_to_screen(src, stride, 0, 0, w, h);
     }
     spinlock_acquire(&g_drm_lock);
     if (!ret) {
@@ -596,7 +642,14 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
         g_generation = generation;
         g_master = file;
     }
-    drm_bo_unref_locked(bo);
+    if (g_intel && !ret) {
+        if (intel_front) drm_bo_unref_locked(intel_front);
+        intel_front = bo;
+    } else if (g_intel && !intel_pending && i915_get_device()->uncertain) {
+        intel_pending = bo;
+    } else {
+        drm_bo_unref_locked(bo);
+    }
     spinlock_release(&g_drm_lock);
     if (!ret && !flip) reset_timeline();
     if (!ret) fb_set_graphics_mode(true);
@@ -713,15 +766,19 @@ static int drm_ioctl_create_dumb(file_descriptor_t *file, struct drm_mode_create
 
     if (i915_is_active()) {
         i915_device_t *idev = i915_get_device();
-        if (idev) {
-            int64_t gtt_off = i915_gtt_alloc(idev, size, 4096);
-            if (gtt_off >= 0) {
-                bo->i915_gtt_offset = (uint64_t)gtt_off;
-                uint32_t cache_mode = bo->is_direct_vram ? I915_CACHE_NONE : I915_CACHE_LLC;
-                i915_gtt_bind_pages(idev, bo->i915_gtt_offset, bo->phys_pages, num_pages, cache_mode);
-                i915_gem_register_dumb_bo(idev, bo->handle, size, bo->phys_pages, num_pages, bo->kernel_virt, bo->i915_gtt_offset, bo->mmap_offset, cache_mode);
+        int64_t off = i915_gtt_alloc(idev, size, 256 * 1024);
+        if (off < 0 || i915_gtt_bind_pages(idev, off, bo->phys_pages, num_pages, I915_CACHE_NONE) ||
+            i915_gem_register_dumb_bo(idev, bo->handle, size, bo->phys_pages, num_pages,
+                                      virt, off, bo->mmap_offset, I915_CACHE_NONE)) {
+            if (off >= 0) {
+                i915_gtt_unbind(idev, off, num_pages);
+                i915_gtt_free(idev, off, size);
             }
+            drm_bo_unref_locked(bo);
+            spinlock_release(&g_drm_lock);
+            return -12;
         }
+        bo->i915_gtt_offset = off;
     }
 
     req.handle = bo->handle;
@@ -814,13 +871,10 @@ static int drm_bo_unref_locked(drm_dumb_bo_t *bo) {
 static int close_handle(file_descriptor_t *file, uint32_t handle) {
     spinlock_acquire(&g_drm_lock);
     drm_dumb_bo_t *bo = drm_find_bo(handle);
-    if (!bo || (!client(file)->handles[bo - g_dumb_buffers] &&
-                (!bo->is_gem_wrapper || bo->gem_handle_closed))) {
+    if (!bo || !client(file)->handles[bo - g_dumb_buffers]) {
         spinlock_release(&g_drm_lock);
         return -22;
     }
-    if (bo->is_gem_wrapper && !client(file)->handles[bo - g_dumb_buffers])
-        bo->gem_handle_closed = true;
     client(file)->handles[bo - g_dumb_buffers] = false;
     int ret = drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
@@ -1037,12 +1091,28 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     spinlock_release(&g_drm_lock);
     size_t stride = fb->pitch / 4;
     const uint32_t *src = (const uint32_t *)bo->kernel_virt + g_crtc.y * stride + g_crtc.x;
-    if (!bo->is_direct_vram)
+    int ret = 0;
+    if (g_intel) {
+        i915_device_t *dev = i915_get_device();
+        if (dev->bcs.wedged || bo != intel_front) ret = -5;
+        else {
+            if (dev->live != dev->shadow.offset) {
+                i915_flush_range(bo->kernel_virt, (size_t)fb->pitch * g_crtc.mode.vdisplay);
+            } else {
+                for (unsigned row = top; row < bottom; ++row)
+                    i915_flush_range((uint32_t *)bo->kernel_virt + row * stride + left, (right - left) * 4);
+            }
+            ret = i915_damage(bo->i915_gtt_offset, fb->pitch, left, top, right - left, bottom - top);
+            /* A timed-out DMA read may still own the source. Keep its pin. */
+            if (dev->bcs.wedged) return ret;
+        }
+    } else if (!bo->is_direct_vram) {
         drm_blit_to_screen(src, stride, left - g_crtc.x, top - g_crtc.y, right - left, bottom - top);
+    }
     spinlock_acquire(&g_drm_lock);
     drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
-    return 0;
+    return ret;
 }
 
 static void retire_flip(void) {
@@ -1171,7 +1241,8 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_pag
     if (!g_crtc.mode_valid || !g_crtc.fb_id || flip.crtc_id != g_crtc.crtc_id || flip.reserved ||
         (flip.flags & ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC))) return -22;
     bool event = flip.flags & DRM_MODE_PAGE_FLIP_EVENT;
-    bool sync = !(flip.flags & DRM_MODE_PAGE_FLIP_ASYNC);
+    /* IVB commits already waited for the actual surface and frame edge. */
+    bool sync = !g_intel && !(flip.flags & DRM_MODE_PAGE_FLIP_ASYNC);
     service_timeline();
     if (g_flip_target) return -16;
     int ret = prepare_submission(client(file), event, sync);
@@ -2405,6 +2476,7 @@ static int drm_ioctl_virtgpu_context_init(struct drm_virtgpu_context_init *args)
 
 static void release_display(file_descriptor_t *file) {
     if (g_master != file) return;
+    if (intel_restore()) klog_warn("i915: console restore timed out; keeping scanout pinned");
     g_master = NULL;
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
@@ -2591,9 +2663,12 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_virtgpu_context_init((struct drm_virtgpu_context_init *)argp);
 
     /* Intel i915 Graphics Driver IOCTLs */
-    case DRM_IOCTL_I915_GETPARAM:
-    case DRM_IOCTL_I915_SETPARAM:
+    case DRM_IOCTL_I915_GEM_EXECBUFFER:
+    case DRM_IOCTL_I915_GEM_EXECBUFFER2:
+        return -25; /* Kernel-only BCS, no isolated user contexts. */
     case DRM_IOCTL_I915_GEM_CREATE:
+        return create_intel_bo(file, argp);
+    case DRM_IOCTL_I915_GETPARAM:
     case DRM_IOCTL_I915_GEM_PREAD:
     case DRM_IOCTL_I915_GEM_PWRITE:
     case DRM_IOCTL_I915_GEM_MMAP:
@@ -2605,17 +2680,10 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
     case DRM_IOCTL_I915_GEM_SET_DOMAIN:
     case DRM_IOCTL_I915_GEM_BUSY:
     case DRM_IOCTL_I915_GEM_MADVISE:
-    case DRM_IOCTL_I915_GEM_EXECBUFFER:
-    case DRM_IOCTL_I915_GEM_EXECBUFFER2:
-    case DRM_IOCTL_I915_GEM_CONTEXT_CREATE:
-    case DRM_IOCTL_I915_GEM_CONTEXT_DESTROY:
     case DRM_IOCTL_I915_GEM_WAIT:
-    case DRM_IOCTL_I915_GEM_CONTEXT_GETPARAM:
-    case DRM_IOCTL_I915_GEM_CONTEXT_SETPARAM:
     case DRM_IOCTL_I915_GEM_SET_CACHING:
     case DRM_IOCTL_I915_GEM_GET_CACHING:
-    case DRM_IOCTL_I915_QUERY:
-        return i915_ioctl_dispatch((uint32_t)request, argp);
+        return intel_ioctl(file, (uint32_t)request, argp);
 
     default:
         klog_warn("DRM: Unsupported ioctl 0x%lx", request);
@@ -2683,21 +2751,12 @@ int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void 
     if (!out_vaddr || length == 0)
         return -22;
 
-    if (i915_is_active() && (uint64_t)offset >= 0x200000000ULL) {
-        i915_device_t *idev = i915_get_device();
-        if (idev) {
-            uint32_t gem_handle = (uint32_t)(((uint64_t)offset - 0x200000000ULL) >> 16);
-            i915_gem_bo_t *gbo = i915_gem_find(idev, gem_handle);
-            if (gbo) {
-                return i915_gem_mmap_user(gbo, addr, length, out_vaddr);
-            }
-        }
-    }
-
     uint32_t handle = (uint32_t)(offset >> 12);
+    if (i915_is_active() && (uint64_t)offset >= 0x200000000ULL)
+        handle = (uint32_t)(((uint64_t)offset - 0x200000000ULL) >> 16);
     spinlock_acquire(&g_drm_lock);
     drm_dumb_bo_t *bo = drm_find_bo(handle);
-    if (!bo || !bo->allocated) {
+    if (!bo || !bo->allocated || (g_intel && bo->mmap_offset != (uint64_t)offset)) {
         spinlock_release(&g_drm_lock);
         return -22;
     }

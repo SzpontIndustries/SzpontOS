@@ -12,17 +12,22 @@
 
 typedef enum intel_gen {
     INTEL_GEN_UNKNOWN = 0,
-    INTEL_GEN3        = 3,   /* GMA 900, 950, 3100 */
-    INTEL_GEN4        = 4,   /* GMA X3000, X3100, 4500HD */
-    INTEL_GEN5        = 5,   /* Ironlake (Arrandale / Clarkdale) */
-    INTEL_GEN6        = 6,   /* Sandy Bridge */
-    INTEL_GEN7        = 7,   /* Ivy Bridge, Baytrail */
+    INTEL_GEN3        = 30,   /* GMA 900, 950, 3100 */
+    INTEL_GEN4        = 40,   /* GMA X3000, X3100, 4500HD */
+    INTEL_GEN5        = 50,   /* Ironlake (Arrandale / Clarkdale) */
+    INTEL_GEN6        = 60,   /* Sandy Bridge */
+    INTEL_GEN7        = 70,   /* Ivy Bridge, Baytrail */
     INTEL_GEN7_5      = 75,  /* Haswell */
-    INTEL_GEN8        = 8,   /* Broadwell, Braswell */
-    INTEL_GEN9        = 9,   /* Skylake, Kaby Lake, Coffee Lake */
-    INTEL_GEN11       = 11,  /* Ice Lake, Elkhart Lake */
-    INTEL_GEN12       = 12,  /* Tiger Lake, Alder Lake, DG1, Arc */
+    INTEL_GEN8        = 80,   /* Broadwell, Braswell */
+    INTEL_GEN9        = 90,   /* Skylake, Kaby Lake, Coffee Lake */
+    INTEL_GEN11       = 110,  /* Ice Lake, Elkhart Lake */
+    INTEL_GEN12       = 120,  /* Tiger Lake, Alder Lake, DG1, Arc */
 } intel_gen_t;
+
+static inline bool i915_is_ivybridge(uint16_t id) {
+    return id == 0x0152 || id == 0x0156 || id == 0x015a ||
+           id == 0x0162 || id == 0x0166 || id == 0x016a;
+}
 
 /* Helper to classify PCI device ID into Intel GPU Generation */
 static inline intel_gen_t i915_get_device_gen(uint16_t dev_id) {
@@ -51,7 +56,7 @@ static inline intel_gen_t i915_get_device_gen(uint16_t dev_id) {
     }
 
     /* Gen 7 (Ivy Bridge & Baytrail) */
-    if ((dev_id >= 0x0152 && dev_id <= 0x016A) ||
+    if (i915_is_ivybridge(dev_id) ||
         (dev_id >= 0x0F30 && dev_id <= 0x0F33)) {
         return INTEL_GEN7;
     }
@@ -93,8 +98,7 @@ static inline intel_gen_t i915_get_device_gen(uint16_t dev_id) {
         return INTEL_GEN12;
     }
 
-    /* Default fallback for recognized Intel graphics class: assume Gen7+ Sandy/Ivy/Haswell compatible */
-    return INTEL_GEN7;
+    return INTEL_GEN_UNKNOWN;
 }
 
 static inline const char *i915_get_device_name(uint16_t dev_id) {

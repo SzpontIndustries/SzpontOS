@@ -37,7 +37,7 @@
  * Hardware Status Page (HWS) & Seqno Tracking
  * =========================================================================
  */
-#define I915_GEM_HWS_INDEX      0x20
+#define I915_GEM_HWS_INDEX      0x40
 #define I915_HWS_PGA_SIZE       4096
 
 /*
@@ -54,9 +54,9 @@
 #define MI_ARB_ON_OFF           (0x08 << 23)
 #define MI_BATCH_BUFFER_END     (0x0A << 23)
 #define MI_STORE_DWORD_IMM      (0x20 << 23)
-#define MI_STORE_DWORD_INDEX    (0x21 << 23)
+#define MI_STORE_DWORD_INDEX    ((0x21 << 23) | 1)
 #define MI_LOAD_REGISTER_IMM    (0x22 << 23)
-#define MI_FLUSH_DW             (0x26 << 23)
+#define MI_FLUSH_DW             ((0x26 << 23) | 1)
 #define MI_BATCH_BUFFER_START   (0x31 << 23)
 #define MI_BATCH_BUFFER_START_GEN8 ((0x31 << 23) | (1 << 8) | 1)
 
@@ -76,8 +76,8 @@
 /* Gen6 / Gen7 (32-bit PTEs located at MMIO + 2 MiB) */
 #define GEN6_GTT_PTE_OFFSET     0x200000
 #define GEN6_PTE_VALID          (1 << 0)
-#define GEN6_PTE_CACHE_LLC      (1 << 1)
-#define GEN6_PTE_UNCACHED       (1 << 2)
+#define GEN6_PTE_CACHE_LLC      (2 << 1)
+#define GEN6_PTE_UNCACHED       (1 << 1)
 
 /* Gen8+ (64-bit PTEs located at MMIO + 8 MiB) */
 #define GEN8_GTT_PTE_OFFSET     0x800000
@@ -90,8 +90,8 @@
  * Power & Forcewake Registers
  * =========================================================================
  */
-#define FORCEWAKE_GEN6          0xA188
-#define FORCEWAKE_ACK_GEN6      0x130044
+#define FORCEWAKE_GEN6          0xA18C
+#define FORCEWAKE_ACK_GEN6      0x130090
 #define FORCEWAKE_MT            0xA188
 #define FORCEWAKE_ACK_HSW       0x130044
 
@@ -116,7 +116,7 @@
 #define PLANE_SURF_1_A          0x7019C
 
 /* Display Control Bits */
-#define DISPPLANE_ENABLE        (1 << 31)
+#define DISPPLANE_ENABLE        (1u << 31)
 #define DISPPLANE_PIXFORMAT_BGRX8888 (0x06 << 26)
 #define DISPPLANE_PIXFORMAT_RGBX8888 (0x02 << 26)
 

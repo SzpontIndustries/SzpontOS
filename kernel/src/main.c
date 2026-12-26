@@ -215,10 +215,11 @@ void _start(void) {
     /* Step 7: PCI Bus Enumeration & GPU Hardware Acceleration Detection */
     pci_init();
 
-    /* Probe for Intel Integrated Graphics (i915 / Gen3-Gen12) */
+    /* Probe for an Ivy Bridge display engine */
     pci_device_t *intel_pci = NULL;
     for (pci_device_t *dev = pci_get_device_list(); dev != NULL; dev = dev->next) {
-        if (dev->vendor_id == INTEL_VENDOR_ID && dev->class_code == 0x03) {
+        if (dev->vendor_id == INTEL_VENDOR_ID && dev->class_code == 0x03 &&
+            i915_is_ivybridge(dev->device_id)) {
             intel_pci = dev;
             break;
         }

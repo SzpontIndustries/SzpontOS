@@ -1,189 +1,125 @@
-/*
- * SzpontOS - Intel i915 Command Streamer Ring Buffer Subsystem
- * (C) Copyright by Szpont Industries. All rights reserved.
- */
-
+/* Ivy Bridge legacy BCS submission. (C) Copyright by Szpont Industries. */
 #include <drivers/i915/i915_drv.h>
-#include <drivers/i915/i915_reg.h>
 #include <drivers/rtc.h>
-#include <mm/pmm.h>
-#include <mm/vmm.h>
-#include <kernel/kprint.h>
+#include <sched/thread.h>
 #include <kernel/string.h>
 
-#define RING_PAGES (I915_RING_BUFFER_SIZE / 4096)
+#define BCS_CTL RING_CTL(BCS_RING_BASE)
+#define BCS_START RING_START(BCS_RING_BASE)
+#define BCS_HEAD RING_HEAD(BCS_RING_BASE)
+#define BCS_TAIL RING_TAIL(BCS_RING_BASE)
+#define BCS_MODE (BCS_RING_BASE + 0x29c)
+#define PPGTT_ENABLE (1u << 9)
+#define BCS_MI_MODE (BCS_RING_BASE + 0x9c)
+#define BCS_INSTPM (BCS_RING_BASE + 0xc0)
+#define BCS_HWSTAM (BCS_RING_BASE + 0x98)
+#define BLT_HWS_PGA_GEN7 0x4280
+#define STOP_RING (1u << 8)
+#define MODE_IDLE (1u << 9)
+#define SYNC_FLUSH (1u << 5)
+#define TLB_INVALIDATE (1u << 9)
+#define HEAD_ADDR 0x1ffffc
+#define SLOT_BYTES 512
+#define HWS_ADDR (I915_GEM_HWS_INDEX * 4)
+#define FLUSH_INDEX (MI_FLUSH_DW | (1u << 21) | (1u << 18) | (1u << 14))
 
-int i915_ring_init(i915_device_t *dev, int ring_id) {
-    if (!dev || ring_id < 0 || ring_id >= I915_NUM_RINGS)
-        return -1;
+static const uint32_t registers[] = {
+    BLT_HWS_PGA_GEN7, BCS_HWSTAM, BCS_START, BCS_HEAD, BCS_TAIL, BCS_MI_MODE, BCS_CTL
+};
 
-    i915_ring_t *ring = &dev->rings[ring_id];
-    memset(ring, 0, sizeof(i915_ring_t));
-
-    switch (ring_id) {
-        case I915_RING_RCS: ring->mmio_base = RCS_RING_BASE; break;
-        case I915_RING_BCS: ring->mmio_base = BCS_RING_BASE; break;
-        case I915_RING_VCS: ring->mmio_base = VCS_RING_BASE; break;
-        default: return -1;
-    }
-
-    /* Allocate ring buffer pages */
-    uintptr_t phys = pmm_alloc_pages(RING_PAGES);
-    if (!phys) {
-        klog_err("i915: Failed to allocate ring buffer pages for ring %d", ring_id);
-        return -1;
-    }
-    ring->paddr = phys;
-    ring->vaddr = (void *)PHYS_TO_VIRT(phys);
-    ring->size = I915_RING_BUFFER_SIZE;
-    ring->head = 0;
-    ring->tail = 0;
-    ring->space = ring->size - 8;
-    ring->last_seqno = 1;
-    memset(ring->vaddr, 0, ring->size);
-
-    /* Allocate address space in Global GTT for ring buffer */
-    int64_t gtt_off = i915_gtt_alloc(dev, ring->size, 4096);
-    if (gtt_off < 0) {
-        pmm_free_pages(phys, RING_PAGES);
-        return -1;
-    }
-    ring->gtt_offset = (uint64_t)gtt_off;
-
-    uintptr_t ring_pages[RING_PAGES];
-    for (size_t i = 0; i < RING_PAGES; i++) {
-        ring_pages[i] = ring->paddr + i * 4096;
-    }
-    i915_gtt_bind_pages(dev, ring->gtt_offset, ring_pages, RING_PAGES, I915_CACHE_LLC);
-
-    /* Allocate Hardware Status Page (HWS) */
-    uintptr_t hws_phys = pmm_alloc_page();
-    if (!hws_phys) {
-        i915_gtt_free(dev, ring->gtt_offset, ring->size);
-        pmm_free_pages(phys, RING_PAGES);
-        return -1;
-    }
-    ring->hws_paddr = hws_phys;
-    ring->hws_vaddr = (uint32_t *)PHYS_TO_VIRT(hws_phys);
-    memset(ring->hws_vaddr, 0, 4096);
-
-    /* Reset ring head & tail registers */
-    i915_write32(RING_CTL(ring->mmio_base), 0);
-    i915_write32(RING_HEAD(ring->mmio_base), 0);
-    i915_write32(RING_TAIL(ring->mmio_base), 0);
-
-    /* Program HWS Address */
-    if (dev->gen >= INTEL_GEN6) {
-        i915_write32(RING_HWS_PGA_GEN6(ring->mmio_base), (uint32_t)(ring->hws_paddr & 0xFFFFF000ULL));
-    } else {
-        i915_write32(RING_HWS_PGA(ring->mmio_base), (uint32_t)(ring->hws_paddr & 0xFFFFF000ULL));
-    }
-
-    /* Program Ring Start Address with GGTT offset */
-    i915_write32(RING_START(ring->mmio_base), (uint32_t)ring->gtt_offset);
-
-    /* Enable Ring: set page count, report 64K and valid bit */
-    uint32_t ctl = RING_NR_PAGES(RING_PAGES) | RING_REPORT_64K | RING_VALID;
-    i915_write32(RING_CTL(ring->mmio_base), ctl);
-    i915_posting_read(RING_CTL(ring->mmio_base));
-
-    ring->active = true;
-    klog_info("i915: Command Streamer ring %d initialized (MMIO 0x%x, size %u KB, GGTT 0x%lx)",
-              ring_id, ring->mmio_base, ring->size / 1024, ring->gtt_offset);
-
-    return 0;
+static bool flush_tlb(void) {
+    uint32_t bits = SYNC_FLUSH | TLB_INVALIDATE;
+    i915_write32(BCS_INSTPM, (bits << 16) | bits);
+    return i915_wait_bits(BCS_INSTPM, SYNC_FLUSH, 0);
 }
 
-int i915_ring_begin(i915_device_t *dev, int ring_id, uint32_t num_dwords) {
-    if (!dev || ring_id < 0 || ring_id >= I915_NUM_RINGS)
-        return -1;
+bool i915_ring_init(i915_device_t *dev) {
+    i915_ring_t *r = &dev->bcs;
+    /* This backend owns only GGTT. Never submit through an inherited
+     * per-process translation context. */
+    if (i915_read32(BCS_MODE) & PPGTT_ENABLE) return false;
+    if (!i915_wait_bits(BCS_MI_MODE, MODE_IDLE, MODE_IDLE)) return false;
+    for (unsigned i = 0; i < sizeof(registers) / sizeof(*registers); ++i)
+        r->saved[i] = i915_read32(registers[i]);
+    if ((r->saved[6] & RING_VALID) && (r->saved[3] & HEAD_ADDR) != r->saved[4]) return false;
+    if (!i915_buffer_alloc(dev, &r->storage, I915_RING_BUFFER_SIZE + 4096, I915_CACHE_LLC)) return false;
+    r->programmed = true;
+    i915_write32(BCS_CTL, 0);
+    if (!i915_wait_bits(BCS_CTL, RING_VALID, 0)) return false;
+    /* The status page is immediately after the ring, in GGTT, not physical space. */
+    i915_write32(BLT_HWS_PGA_GEN7, r->storage.offset + I915_RING_BUFFER_SIZE);
+    i915_write32(BCS_HWSTAM, UINT32_MAX);
+    if (!flush_tlb()) return false;
+    i915_write32(BCS_START, r->storage.offset);
+    i915_write32(BCS_HEAD, 0);
+    i915_write32(BCS_TAIL, 0);
+    if (!i915_wait_bits(BCS_HEAD, HEAD_ADDR, 0)) return false;
+    i915_write32(BCS_CTL, RING_NR_PAGES(I915_RING_BUFFER_SIZE / 4096) | RING_VALID);
+    if (!i915_wait_bits(BCS_CTL, RING_VALID, RING_VALID)) return false;
+    i915_write32(BCS_MI_MODE, STOP_RING << 16);
+    return i915_wait_bits(BCS_MI_MODE, STOP_RING, 0);
+}
 
-    i915_ring_t *ring = &dev->rings[ring_id];
-    if (!ring->active)
-        return -1;
+bool i915_ring_stop(i915_device_t *dev) {
+    i915_ring_t *r = &dev->bcs;
+    if (!r->programmed) return true;
+    i915_write32(BCS_MI_MODE, (STOP_RING << 16) | STOP_RING);
+    if (!i915_wait_bits(BCS_MI_MODE, MODE_IDLE, MODE_IDLE)) return false;
+    i915_write32(BCS_HEAD, i915_read32(BCS_TAIL));
+    i915_posting_read(BCS_HEAD);
+    i915_write32(BCS_CTL, 0);
+    if (!i915_wait_bits(BCS_CTL, RING_VALID, 0)) return false;
+    for (unsigned i = 0; i < 5; ++i) i915_write32(registers[i], r->saved[i]);
+    if (!flush_tlb()) return false;
+    i915_write32(BCS_CTL, r->saved[6]);
+    i915_write32(BCS_MI_MODE, (STOP_RING << 16) | (r->saved[5] & STOP_RING));
+    i915_posting_read(BCS_MI_MODE);
+    r->programmed = false;
+    i915_buffer_free(dev, &r->storage);
+    return true;
+}
 
-    /* Ensure GT stays awake across C6/RC6 idle transitions on Skylake/laptop hardware */
-    i915_forcewake_get(dev);
-
-    uint32_t bytes_needed = num_dwords * 4;
-    ring->head = i915_read32(RING_HEAD(ring->mmio_base)) & 0x001FFFFC;
-
-    int wait_iters = 100000;
-    while (wait_iters-- > 0) {
-        uint32_t head = ring->head;
-        uint32_t tail = ring->tail;
-        uint32_t free_space = (head > tail) ? (head - tail - 8) : (ring->size - tail + head - 8);
-
-        if (free_space >= bytes_needed)
-            return 0;
-
-        ring->head = i915_read32(RING_HEAD(ring->mmio_base)) & 0x001FFFFC;
+/* Boot or DRM's sleepable KMS lock serializes submissions. One synchronous
+ * request per cacheline-aligned slot keeps packets from straddling wrap. */
+int i915_submit(i915_device_t *dev, const uint32_t *commands, unsigned count) {
+    i915_ring_t *r = &dev->bcs;
+    if (!r->programmed || r->wedged || count > 8) return -5;
+    uint32_t *slot = r->storage.cpu + r->tail / 4;
+    volatile uint32_t *hws = r->storage.cpu + I915_RING_BUFFER_SIZE / 4;
+    uint32_t seq = ++r->seqno;
+    memset(slot, 0, SLOT_BYTES);
+    uint32_t *cs = slot;
+    /* Invalidate cached translations before reading a recycled BO. */
+    *cs++ = FLUSH_INDEX;
+    *cs++ = 0x200 | 4; /* HWS scratch, GGTT */
+    *cs++ = seq;
+    *cs++ = MI_NOOP;
+    for (unsigned i = 0; i < count; ++i) *cs++ = commands[i];
+    /* Gen7 XCS breadcrumb workaround (gen7_emit_breadcrumb_xcs). */
+    *cs++ = FLUSH_INDEX;
+    *cs++ = HWS_ADDR | 4;
+    *cs++ = seq;
+    for (unsigned i = 0; i < 32; ++i) {
+        *cs++ = MI_STORE_DWORD_INDEX;
+        *cs++ = HWS_ADDR;
+        *cs++ = seq;
     }
-
-    klog_warn("i915: Ring %d wait timeout (tail=%u, head=%u)", ring_id, ring->tail, ring->head);
-    return -1;
-}
-
-void i915_ring_emit(i915_device_t *dev, int ring_id, uint32_t dword) {
-    if (!dev || ring_id < 0 || ring_id >= I915_NUM_RINGS)
-        return;
-
-    i915_ring_t *ring = &dev->rings[ring_id];
-    uint32_t *ring_buf = (uint32_t *)ring->vaddr;
-
-    ring_buf[ring->tail / 4] = dword;
-    ring->tail = (ring->tail + 4) % ring->size;
-}
-
-void i915_ring_advance(i915_device_t *dev, int ring_id) {
-    if (!dev || ring_id < 0 || ring_id >= I915_NUM_RINGS)
-        return;
-
-    i915_ring_t *ring = &dev->rings[ring_id];
-
-    /* Ensure memory write is committed to RAM/coherent cache */
+    *cs++ = MI_FLUSH_DW;
+    *cs++ = 0;
+    *cs++ = 0;
+    r->tail = (r->tail + SLOT_BYTES) % I915_RING_BUFFER_SIZE;
     __asm__ volatile("mfence" ::: "memory");
-
-    /* Update hardware tail pointer */
-    i915_write32(RING_TAIL(ring->mmio_base), ring->tail);
-    i915_posting_read(RING_TAIL(ring->mmio_base));
-}
-
-uint32_t i915_ring_emit_seqno(i915_device_t *dev, int ring_id) {
-    if (!dev || ring_id < 0 || ring_id >= I915_NUM_RINGS)
-        return 0;
-
-    i915_ring_t *ring = &dev->rings[ring_id];
-    uint32_t seqno = ++ring->last_seqno;
-
-    if (i915_ring_begin(dev, ring_id, 4) != 0)
-        return seqno;
-
-    i915_ring_emit(dev, ring_id, MI_STORE_DWORD_INDEX | MI_STORE_DWORD_INDEX_USE_GGTT);
-    i915_ring_emit(dev, ring_id, I915_GEM_HWS_INDEX << 2);
-    i915_ring_emit(dev, ring_id, seqno);
-    i915_ring_emit(dev, ring_id, MI_USER_INTERRUPT);
-
-    i915_ring_advance(dev, ring_id);
-    return seqno;
-}
-
-int i915_ring_sync(i915_device_t *dev, int ring_id, uint32_t seqno, uint64_t timeout_ns) {
-    if (!dev || ring_id < 0 || ring_id >= I915_NUM_RINGS)
-        return -1;
-
-    i915_ring_t *ring = &dev->rings[ring_id];
-    (void)timeout_ns;
-
-    for (int i = 0; i < 50000; i++) {
-        if (ring->hws_vaddr && ring->hws_vaddr[I915_GEM_HWS_INDEX] >= seqno)
+    i915_write32(BCS_TAIL, r->tail);
+    i915_posting_read(BCS_TAIL);
+    uint64_t start = rtc_get_monotonic_ns();
+    do {
+        if (hws[I915_GEM_HWS_INDEX] == seq && (i915_read32(BCS_HEAD) & HEAD_ADDR) == r->tail) {
+            __asm__ volatile("mfence" ::: "memory");
             return 0;
-
-        uint32_t head = i915_read32(RING_HEAD(ring->mmio_base)) & 0x001FFFFC;
-        uint32_t tail = i915_read32(RING_TAIL(ring->mmio_base)) & 0x001FFFFC;
-        if (head == tail)
-            return 0;
-    }
-
-    return 0;
+        }
+        if (dev->active && rtc_get_monotonic_ns() - start > 50000) thread_sleep(1);
+        else __asm__ volatile("pause");
+    } while (rtc_get_monotonic_ns() - start < 100000000);
+    r->wedged = true;
+    return -110;
 }

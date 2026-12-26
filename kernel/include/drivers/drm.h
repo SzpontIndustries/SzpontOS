@@ -36,7 +36,6 @@ typedef struct drm_dumb_bo {
     bool is_direct_vram;
     bool is_3d;
     bool is_gem_wrapper;
-    bool gem_handle_closed;
     uint32_t hw_res_handle;
     uint64_t i915_gtt_offset;
 } drm_dumb_bo_t;

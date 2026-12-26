@@ -1,118 +1,149 @@
-/*
- * SzpontOS - Intel i915 Global Graphics Translation Table (GGTT) Subsystem
- * (C) Copyright by Szpont Industries. All rights reserved.
- */
-
+/* Ivy Bridge GGTT. (C) Copyright by Szpont Industries. All rights reserved. */
 #include <drivers/i915/i915_drv.h>
-#include <drivers/i915/i915_reg.h>
+#include <mm/pmm.h>
 #include <mm/vmm.h>
-#include <kernel/kprint.h>
+#include <mm/heap.h>
+#include <kernel/string.h>
 
-#define GTT_PAGE_SIZE           4096
-#define GTT_RESERVED_START      (16 * 1024 * 1024) /* Reserve first 16 MiB for stolen/HWS */
+#define GFX_FLSH_CNTL_GEN6 0x101008
+
+static volatile uint32_t *table(i915_device_t *dev) {
+    return (volatile uint32_t *)(dev->mmio_base + GEN6_GTT_PTE_OFFSET);
+}
+
+static void invalidate(void) {
+    __asm__ volatile("mfence" ::: "memory");
+    i915_write32(GFX_FLSH_CNTL_GEN6, 1);
+    i915_posting_read(GFX_FLSH_CNTL_GEN6);
+}
+
+void i915_flush_range(void *ptr, size_t bytes) {
+    uintptr_t end = (uintptr_t)ptr + bytes;
+    for (uintptr_t p = (uintptr_t)ptr & ~63UL; p < end; p += 64)
+        __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
 
 int i915_gtt_init(i915_device_t *dev) {
-    if (!dev || !dev->mmio_base)
-        return -1;
-
-    dev->next_gtt_alloc = GTT_RESERVED_START;
-    klog_info("i915: GGTT initialized (PTE offset 0x%x, mode: %s)",
-              dev->gtt_pte_offset, dev->is_64bit_gtt ? "64-bit Gen8+" : "32-bit Gen6/7");
+    pci_device_t *p = dev->pci_dev;
+    unsigned ggms = (pci_read16(p->bus, p->slot, p->func, 0x50) >> 8) & 3;
+    if (!ggms || ggms > 2) return -22;
+    size_t bytes = (size_t)ggms << 20, count = bytes / 4;
+    dev->gtt_total_size = count * PAGE_SIZE;
+    uintptr_t phys = pmm_alloc_pages(bytes / PAGE_SIZE);
+    if (!phys) return -12;
+    dev->original_ptes = PHYS_TO_VIRT(phys);
+    /* Leave the entire firmware aperture alone. Some BIOSes populate
+     * every unused entry with the same scratch page instead of zero. */
+    volatile uint32_t *pt = table(dev);
+    uint32_t scratch = pt[count - 1];
+    size_t first = dev->aperture_size / PAGE_SIZE;
+    size_t repeated = 0;
+    for (size_t i = first; i < count; ++i) {
+        dev->original_ptes[i] = pt[i];
+        if (dev->original_ptes[i] == scratch) ++repeated;
+    }
+    memset(dev->occupied, 0xff, sizeof(dev->occupied));
+    for (size_t i = first; i + 1 < count; ++i) {
+        uint32_t old = dev->original_ptes[i];
+        if ((old & GEN6_PTE_VALID) && (old != scratch || scratch == UINT32_MAX ||
+                                       repeated <= (count - first) / 2)) continue;
+        dev->occupied[i / 64] &= ~(1ULL << (i % 64));
+        dev->gtt_free_bytes += PAGE_SIZE;
+    }
     return 0;
+}
+
+void i915_gtt_fini(i915_device_t *dev) {
+    if (dev->original_ptes)
+        pmm_free_pages(VIRT_TO_PHYS(dev->original_ptes), dev->gtt_total_size / PAGE_SIZE * 4 / PAGE_SIZE);
+    dev->original_ptes = NULL;
 }
 
 int64_t i915_gtt_alloc(i915_device_t *dev, size_t size, size_t alignment) {
-    if (!dev || size == 0)
-        return -1;
-
-    if (alignment < GTT_PAGE_SIZE)
-        alignment = GTT_PAGE_SIZE;
-
+    if (!size || size > dev->gtt_total_size || alignment > dev->gtt_total_size ||
+        (alignment & (alignment - 1))) return -1;
+    size_t n = ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE;
+    size_t step = MAX(alignment, PAGE_SIZE) / PAGE_SIZE;
+    size_t limit = dev->gtt_total_size / PAGE_SIZE;
     spinlock_acquire(&dev->lock);
-
-    /* Align next allocation */
-    uint64_t offset = (dev->next_gtt_alloc + alignment - 1) & ~(alignment - 1);
-    size_t aligned_size = (size + GTT_PAGE_SIZE - 1) & ~(GTT_PAGE_SIZE - 1);
-
-    if (offset + aligned_size > dev->gtt_total_size) {
-        spinlock_release(&dev->lock);
-        klog_err("i915: Out of GGTT address space (requested %lu bytes)", size);
-        return -1;
+    size_t i = ALIGN_UP(dev->aperture_size / PAGE_SIZE, step);
+    while (i + n <= limit) {
+        size_t j = i;
+        while (j < i + n && !(dev->occupied[j / 64] & (1ULL << (j % 64)))) ++j;
+        if (j == i + n) {
+            for (j = i; j < i + n; ++j) dev->occupied[j / 64] |= 1ULL << (j % 64);
+            dev->gtt_free_bytes -= n * PAGE_SIZE;
+            spinlock_release(&dev->lock);
+            return i * PAGE_SIZE;
+        }
+        i = ALIGN_UP(j + 1, step);
     }
-
-    dev->next_gtt_alloc = offset + aligned_size;
     spinlock_release(&dev->lock);
-
-    return (int64_t)offset;
+    return -1;
 }
 
-void i915_gtt_free(i915_device_t *dev, uint64_t offset, size_t size) {
-    (void)dev;
-    (void)offset;
-    (void)size;
-    /* Basic allocator: in future can maintain bitmap/free-list */
+static bool valid_range(i915_device_t *dev, uint64_t off, size_t n) {
+    return off >= dev->aperture_size && !(off % PAGE_SIZE) && off < dev->gtt_total_size &&
+           n && n <= (dev->gtt_total_size - off) / PAGE_SIZE;
 }
 
-int i915_gtt_bind_pages(i915_device_t *dev, uint64_t offset, uintptr_t *pages, size_t num_pages, uint32_t cache_level) {
-    if (!dev || !dev->mmio_base || !pages || num_pages == 0)
-        return -1;
+void i915_gtt_free(i915_device_t *dev, uint64_t off, size_t size) {
+    size_t n = ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE;
+    if (!valid_range(dev, off, n)) return;
+    spinlock_acquire(&dev->lock);
+    for (size_t i = off / PAGE_SIZE; i < off / PAGE_SIZE + n; ++i)
+        dev->occupied[i / 64] &= ~(1ULL << (i % 64));
+    dev->gtt_free_bytes += n * PAGE_SIZE;
+    spinlock_release(&dev->lock);
+}
 
-    uint64_t page_idx = offset / GTT_PAGE_SIZE;
-    volatile uint8_t *pte_base = dev->mmio_base + dev->gtt_pte_offset;
-
-    if (dev->is_64bit_gtt) {
-        volatile uint64_t *ptes = (volatile uint64_t *)pte_base;
-        for (size_t i = 0; i < num_pages; i++) {
-            uint64_t pte = (pages[i] & PHYS_ADDR_MASK) | GEN8_PAGE_PRESENT | GEN8_PAGE_RW;
-            if (cache_level != I915_CACHE_NONE) {
-                pte |= GEN8_PAGE_LLC;
-            }
-            ptes[page_idx + i] = pte;
-        }
-    } else {
-        volatile uint32_t *ptes = (volatile uint32_t *)pte_base;
-        for (size_t i = 0; i < num_pages; i++) {
-            uint32_t pte = (uint32_t)(pages[i] & 0xFFFFF000ULL) | GEN6_PTE_VALID;
-            if (cache_level != I915_CACHE_NONE) {
-                pte |= GEN6_PTE_CACHE_LLC;
-            }
-            ptes[page_idx + i] = pte;
-        }
-    }
-
-    /* Post GTT writes and flush CPU write buffers */
-    __asm__ volatile("mfence" ::: "memory");
-    i915_posting_read(dev->gtt_pte_offset);
-
+int i915_gtt_bind_pages(i915_device_t *dev, uint64_t off, uintptr_t *pages, size_t n, uint32_t cache) {
+    if (!pages || !valid_range(dev, off, n)) return -22;
+    for (size_t i = 0; i < n; ++i)
+        if (!pages[i] || pages[i] % PAGE_SIZE || pages[i] >> 40) return -22;
+    volatile uint32_t *pt = table(dev) + off / PAGE_SIZE;
+    uint32_t bits = GEN6_PTE_VALID | (cache == I915_CACHE_LLC ? GEN6_PTE_CACHE_LLC : GEN6_PTE_UNCACHED);
+    for (size_t i = 0; i < n; ++i)
+        pt[i] = (uint32_t)pages[i] | ((pages[i] >> 28) & 0xff0) | bits;
+    invalidate();
     return 0;
 }
 
-void i915_gtt_unbind(i915_device_t *dev, uint64_t offset, size_t num_pages) {
-    if (!dev || !dev->mmio_base || num_pages == 0)
-        return;
-
-    uint64_t page_idx = offset / GTT_PAGE_SIZE;
-    volatile uint8_t *pte_base = dev->mmio_base + dev->gtt_pte_offset;
-
-    if (dev->is_64bit_gtt) {
-        volatile uint64_t *ptes = (volatile uint64_t *)pte_base;
-        for (size_t i = 0; i < num_pages; i++) {
-            ptes[page_idx + i] = 0;
-        }
-    } else {
-        volatile uint32_t *ptes = (volatile uint32_t *)pte_base;
-        for (size_t i = 0; i < num_pages; i++) {
-            ptes[page_idx + i] = 0;
-        }
-    }
-
-    __asm__ volatile("mfence" ::: "memory");
-    i915_posting_read(dev->gtt_pte_offset);
+void i915_gtt_unbind(i915_device_t *dev, uint64_t off, size_t n) {
+    if (!valid_range(dev, off, n)) return;
+    volatile uint32_t *pt = table(dev);
+    for (size_t i = off / PAGE_SIZE; i < off / PAGE_SIZE + n; ++i)
+        pt[i] = dev->original_ptes[i];
+    invalidate();
 }
 
-void i915_gtt_chipset_flush(i915_device_t *dev) {
-    if (!dev || !dev->mmio_base)
-        return;
-    __asm__ volatile("mfence" ::: "memory");
-    i915_posting_read(RING_HEAD(RCS_RING_BASE));
+bool i915_buffer_alloc(i915_device_t *dev, i915_buffer_t *buf, size_t size, uint32_t cache) {
+    size = ALIGN_UP(size, PAGE_SIZE);
+    size_t n = size / PAGE_SIZE;
+    uintptr_t *pages = kmalloc(n * sizeof(*pages));
+    if (!pages) return false;
+    uintptr_t phys = pmm_alloc_pages(n);
+    if (phys) {
+        for (size_t i = 0; i < n; ++i) pages[i] = phys + i * PAGE_SIZE;
+        int64_t off = i915_gtt_alloc(dev, size, 256 * 1024);
+        if (off >= 0 && !i915_gtt_bind_pages(dev, off, pages, n, cache)) {
+            *buf = (i915_buffer_t){phys, off, size, PHYS_TO_VIRT(phys)};
+            memset(buf->cpu, 0, size);
+            i915_flush_range(buf->cpu, size);
+        } else {
+            if (off >= 0) i915_gtt_free(dev, off, size);
+            pmm_free_pages(phys, n);
+        }
+    }
+    kfree(pages);
+    return buf->phys != 0;
+}
+
+void i915_buffer_free(i915_device_t *dev, i915_buffer_t *buf) {
+    if (!buf->phys) return;
+    i915_gtt_unbind(dev, buf->offset, buf->size / PAGE_SIZE);
+    i915_gtt_free(dev, buf->offset, buf->size);
+    pmm_free_pages(buf->phys, buf->size / PAGE_SIZE);
+    *buf = (i915_buffer_t){0};
 }

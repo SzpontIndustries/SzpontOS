@@ -5,6 +5,7 @@
 
 #include <drivers/i915/i915_drv.h>
 #include <mm/heap.h>
+#include <drivers/rtc.h>
 #include <mm/pmm.h>
 #include <mm/vmm.h>
 #include <sched/sched.h>
@@ -20,7 +21,7 @@ int i915_gem_init(i915_device_t *dev) {
     spinlock_acquire(&dev->lock);
     memset(dev->bos, 0, sizeof(dev->bos));
     dev->num_bos = 0;
-    dev->next_bo_handle = 1000;
+    dev->next_bo_handle = 0x100000;
     spinlock_release(&dev->lock);
 
     klog_info("i915: GEM subsystem initialized");
@@ -28,7 +29,7 @@ int i915_gem_init(i915_device_t *dev) {
 }
 
 i915_gem_bo_t *i915_gem_create(i915_device_t *dev, size_t size) {
-    if (!dev || size == 0)
+    if (!dev || size == 0 || size > dev->gtt_total_size)
         return NULL;
 
     size_t aligned_size = (size + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
@@ -47,27 +48,17 @@ i915_gem_bo_t *i915_gem_create(i915_device_t *dev, size_t size) {
 
     /* Allocate physical pages */
     uintptr_t contig_phys = pmm_alloc_pages(num_pages);
-    if (contig_phys) {
-        for (size_t i = 0; i < num_pages; i++) {
-            bo->pages[i] = contig_phys + i * PAGE_SIZE;
-        }
-        bo->vaddr = (void *)PHYS_TO_VIRT(contig_phys);
-    } else {
-        for (size_t i = 0; i < num_pages; i++) {
-            bo->pages[i] = pmm_alloc_page();
-            if (!bo->pages[i]) {
-                for (size_t j = 0; j < i; j++)
-                    pmm_free_page(bo->pages[j]);
-                kfree(bo->pages);
-                kfree(bo);
-                return NULL;
-            }
-        }
-        bo->vaddr = (void *)PHYS_TO_VIRT(bo->pages[0]);
+    if (!contig_phys) {
+        kfree(bo->pages);
+        kfree(bo);
+        return NULL;
     }
+    for (size_t i = 0; i < num_pages; i++) bo->pages[i] = contig_phys + i * PAGE_SIZE;
+    bo->vaddr = PHYS_TO_VIRT(contig_phys);
+    memset(bo->vaddr, 0, aligned_size);
 
     /* Allocate address space in Global GTT */
-    int64_t gtt_off = i915_gtt_alloc(dev, aligned_size, PAGE_SIZE);
+    int64_t gtt_off = i915_gtt_alloc(dev, aligned_size, 256 * 1024);
     if (gtt_off < 0) {
         for (size_t i = 0; i < num_pages; i++)
             pmm_free_page(bo->pages[i]);
@@ -80,18 +71,17 @@ i915_gem_bo_t *i915_gem_create(i915_device_t *dev, size_t size) {
     bo->size = aligned_size;
     bo->num_pages = num_pages;
     bo->tiling_mode = I915_TILING_NONE;
-    bo->cache_level = I915_CACHE_LLC;
+    bo->cache_level = I915_CACHE_NONE;
     bo->refcount = 1;
 
-    /* Bind to GGTT */
-    i915_gtt_bind_pages(dev, bo->gtt_offset, bo->pages, bo->num_pages, bo->cache_level);
-
-    /* If Aperture is present, point vaddr directly into the hardware aperture */
-    if (dev->aperture_base && (bo->gtt_offset + bo->size <= dev->aperture_size)) {
-        bo->vaddr = (void *)(dev->aperture_base + bo->gtt_offset);
-    }
-
+    if (i915_gtt_bind_pages(dev, bo->gtt_offset, bo->pages, num_pages, bo->cache_level))
+        goto fail;
     spinlock_acquire(&dev->lock);
+    if (dev->num_bos == I915_MAX_BOS) {
+        spinlock_release(&dev->lock);
+        i915_gtt_unbind(dev, bo->gtt_offset, num_pages);
+        goto fail;
+    }
     bo->handle = dev->next_bo_handle++;
     bo->mmap_offset = 0x200000000ULL + ((uint64_t)bo->handle << 16);
 
@@ -105,6 +95,12 @@ i915_gem_bo_t *i915_gem_create(i915_device_t *dev, size_t size) {
     spinlock_release(&dev->lock);
 
     return bo;
+fail:
+    i915_gtt_free(dev, bo->gtt_offset, aligned_size);
+    pmm_free_pages(contig_phys, num_pages);
+    kfree(bo->pages);
+    kfree(bo);
+    return NULL;
 }
 
 i915_gem_bo_t *i915_gem_find(i915_device_t *dev, uint32_t handle) {
@@ -169,6 +165,7 @@ int i915_gem_set_tiling(i915_device_t *dev, struct drm_i915_gem_set_tiling *args
     if (!bo)
         return -1;
 
+    if (args->tiling_mode != I915_TILING_NONE) return -22;
     bo->tiling_mode = args->tiling_mode;
     bo->stride = args->stride;
     args->swizzle_mode = I915_BIT_6_SWIZZLE_NONE;
@@ -200,38 +197,36 @@ int i915_gem_set_domain(i915_device_t *dev, struct drm_i915_gem_set_domain *args
 
     /* Flush cache if transitioning domains across all buffer cachelines */
     if (args->read_domains & I915_GEM_DOMAIN_CPU || args->write_domain & I915_GEM_DOMAIN_CPU) {
-        if (bo->vaddr && bo->size > 0) {
-            uint8_t *ptr = (uint8_t *)bo->vaddr;
-            for (size_t off = 0; off < bo->size; off += 64) {
-                __asm__ volatile("clflushopt (%0)" : : "r"(ptr + off) : "memory");
-            }
-            __asm__ volatile("mfence" ::: "memory");
-        }
+        i915_flush_range(bo->vaddr, bo->size);
     }
 
     return 0;
 }
 
 int i915_gem_wait(i915_device_t *dev, struct drm_i915_gem_wait *args) {
-    (void)dev;
-    (void)args;
-    /* In immediate submission architecture with fast completion, wait returns 0 */
+    if (!args || args->flags) return -22;
+    i915_gem_bo_t *bo = i915_gem_find(dev, args->handle);
+    if (!bo) return -2;
+    uint64_t start = rtc_get_monotonic_ns();
+    while (__atomic_load_n(&dev->bcs.reading, __ATOMIC_ACQUIRE) == bo->gtt_offset) {
+        uint64_t ns = rtc_get_monotonic_ns() - start;
+        if (args->timeout_ns >= 0 && ns >= (uint64_t)args->timeout_ns) return -62;
+        if (ns > 150000000) return -5;
+        thread_sleep(1);
+    }
     return 0;
 }
 
 int i915_gem_busy(i915_device_t *dev, struct drm_i915_gem_busy *args) {
-    (void)dev;
-    if (!args)
-        return -1;
-    /* Returns 0 when buffer is idle */
-    args->busy = 0;
+    i915_gem_bo_t *bo = i915_gem_find(dev, args->handle);
+    if (!bo) return -2;
+    args->busy = __atomic_load_n(&dev->bcs.reading, __ATOMIC_ACQUIRE) == bo->gtt_offset;
     return 0;
 }
 
 int i915_gem_madvise(i915_device_t *dev, struct drm_i915_gem_madvise *args) {
-    (void)dev;
-    if (!args)
-        return -1;
+    if (!i915_gem_find(dev, args->handle)) return -2;
+    if (args->madv != I915_MADV_WILLNEED && args->madv != I915_MADV_DONTNEED) return -22;
     args->retained = 1;
     return 0;
 }
@@ -256,7 +251,13 @@ int i915_gem_register_dumb_bo(i915_device_t *dev, uint32_t handle, size_t size, 
     bo->cache_level = cache_level;
     bo->refcount = 1;
 
+    bo->is_dumb = true;
     spinlock_acquire(&dev->lock);
+    if (dev->num_bos == I915_MAX_BOS) {
+        spinlock_release(&dev->lock);
+        kfree(bo);
+        return -12;
+    }
     for (size_t i = 0; i < I915_MAX_BOS; i++) {
         if (!dev->bos[i]) {
             dev->bos[i] = bo;
@@ -286,7 +287,7 @@ void i915_gem_unregister_dumb_bo(i915_device_t *dev, uint32_t handle) {
 }
 
 int i915_gem_mmap_user_full(i915_gem_bo_t *bo, void *addr, size_t length, uint64_t offset, uint64_t flags, void **out_vaddr) {
-    if (!bo || !out_vaddr || length == 0)
+    if (!bo || !out_vaddr || !length || offset % PAGE_SIZE || offset > bo->size || length > bo->size - offset)
         return -22;
 
     process_t *proc = sched_get_current_process();
@@ -314,9 +315,8 @@ int i915_gem_mmap_user_full(i915_gem_bo_t *bo, void *addr, size_t length, uint64
     }
 
     uint64_t map_flags = VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | VMM_FLAG_USER | VMM_FLAG_BORROWED;
-    if (bo->cache_level == I915_CACHE_NONE || (flags & 1) /* I915_MMAP_WC */) {
-        map_flags |= VMM_FLAG_WRITE_COMBINING;
-    }
+    /* Match the WB HHDM alias; KMS flushes dirty lines before device reads. */
+    (void)flags;
 
     for (size_t i = 0; i < pages; i++) {
         uintptr_t phys = bo->pages[start_page + i];

@@ -18,6 +18,7 @@
 
 void framebuffer_init(struct limine_framebuffer *fb);
 void framebuffer_init_backbuffer(void);
+void framebuffer_takeover(uint32_t *pixels, size_t width, size_t height, size_t pitch);
 bool framebuffer_is_available(void);
 
 void fb_clear(uint32_t color);

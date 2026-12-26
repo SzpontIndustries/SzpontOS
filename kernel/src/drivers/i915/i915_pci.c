@@ -6,12 +6,12 @@
 #include <drivers/i915/i915_drv.h>
 #include <drivers/i915/i915_pciids.h>
 #include <drivers/i915/i915_reg.h>
-#include <mm/heap.h>
+#include <drivers/rtc.h>
 #include <mm/vmm.h>
 #include <kernel/kprint.h>
 #include <kernel/string.h>
 
-#define PAGE_SIZE 4096UL
+
 
 static i915_device_t g_i915_dev;
 
@@ -41,104 +41,58 @@ void i915_posting_read(uint32_t reg) {
     (void)i915_read32(reg);
 }
 
-void i915_forcewake_get(i915_device_t *dev) {
-    if (dev->gen < INTEL_GEN6)
-        return;
-
-    if (dev->gen >= INTEL_GEN9) {
-        /* Gen9+ (Skylake, Kaby Lake, Coffee Lake, etc.) */
-        i915_write32(0xa278, 0x00010001); /* FORCEWAKE_RENDER_GEN9 */
-        i915_write32(0xa270, 0x00010001); /* FORCEWAKE_MEDIA_GEN9 */
-        for (int i = 0; i < 5000; i++) {
-            if ((i915_read32(0x0d84) & 1) != 0) /* FORCEWAKE_ACK_RENDER_GEN9 */
-                break;
-            __asm__ volatile("pause" ::: "memory");
-        }
-    } else if (dev->gen >= INTEL_GEN7_5) {
-        /* Haswell */
-        i915_write32(FORCEWAKE_MT, 0x00010001);
-        for (int i = 0; i < 5000; i++) {
-            if ((i915_read32(FORCEWAKE_ACK_HSW) & 1) != 0)
-                break;
-            __asm__ volatile("pause" ::: "memory");
-        }
-    } else {
-        /* Sandy Bridge / Ivy Bridge */
-        i915_write32(FORCEWAKE_GEN6, 1);
-        for (int i = 0; i < 5000; i++) {
-            if ((i915_read32(FORCEWAKE_ACK_GEN6) & 1) != 0)
-                break;
-            __asm__ volatile("pause" ::: "memory");
-        }
-    }
+bool i915_wait_bits(uint32_t reg, uint32_t mask, uint32_t value) {
+    uint64_t start = rtc_get_monotonic_ns();
+    do {
+        uint32_t v = i915_read32(reg);
+        if (v != UINT32_MAX && (v & mask) == value) return true;
+        __asm__ volatile("pause");
+    } while (rtc_get_monotonic_ns() - start < 50000000);
+    return false;
 }
 
-bool i915_pci_probe(pci_device_t *pci_dev) {
-    if (!pci_dev || pci_dev->vendor_id != INTEL_VENDOR_ID)
-        return false;
-
-    memset(&g_i915_dev, 0, sizeof(i915_device_t));
-    spinlock_init(&g_i915_dev.lock);
-
-    g_i915_dev.pci_dev = pci_dev;
-    g_i915_dev.device_id = pci_dev->device_id;
-    g_i915_dev.gen = i915_get_device_gen(pci_dev->device_id);
-    g_i915_dev.name = i915_get_device_name(pci_dev->device_id);
-
-    /* Enable Bus Mastering and MMIO access */
-    pci_enable_bus_mastering(pci_dev);
-    uint16_t cmd = pci_read16(pci_dev->bus, pci_dev->slot, pci_dev->func, PCI_COMMAND);
-    cmd |= (PCI_COMMAND_MMIO | PCI_COMMAND_MASTER);
-    pci_write16(pci_dev->bus, pci_dev->slot, pci_dev->func, PCI_COMMAND, cmd);
-
-    /* BAR 0: MMIO Registers & GTT PTEs */
-    g_i915_dev.mmio_paddr = pci_dev->bar[0] & ~0xFULL;
-    size_t default_mmio_size = (g_i915_dev.gen >= INTEL_GEN8) ? (16 * 1024 * 1024) : (4 * 1024 * 1024);
-    g_i915_dev.mmio_size = pci_dev->bar_size[0] ? pci_dev->bar_size[0] : default_mmio_size;
-    if (!g_i915_dev.mmio_paddr) {
-        klog_err("i915: BAR 0 MMIO address is invalid");
-        return false;
+void i915_pci_release(i915_device_t *dev) {
+    pci_device_t *p = dev->pci_dev;
+    if (dev->wake_reg) {
+        i915_write32(dev->wake_reg, dev->wake_reg == FORCEWAKE_MT ? 0x10000 : 0);
+        i915_posting_read(dev->wake_reg);
     }
+    pci_write16(p->bus, p->slot, p->func, PCI_COMMAND, dev->saved_command);
+    dev->mmio_base = NULL;
+}
 
-    /* Map BAR 0 MMIO pages into kernel page tables with cache disabled */
-    size_t mmio_pages = g_i915_dev.mmio_size / PAGE_SIZE;
-    if (mmio_pages > 4096) mmio_pages = 4096; /* Up to 16 MiB */
-    for (size_t p = 0; p < mmio_pages; p++) {
-        uintptr_t phys = g_i915_dev.mmio_paddr + p * PAGE_SIZE;
-        uintptr_t virt = (uintptr_t)PHYS_TO_VIRT(phys);
-        vmm_map_page(&g_kernel_pagemap, virt, phys,
-                     VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | VMM_FLAG_CACHE_DISABLE);
+bool i915_pci_probe(pci_device_t *p) {
+    if (!p || p->vendor_id != INTEL_VENDOR_ID || p->class_code != 3 ||
+        !i915_is_ivybridge(p->device_id) || i915_is_active()) return false;
+    i915_device_t *dev = &g_i915_dev;
+    memset(dev, 0, sizeof(*dev));
+    spinlock_init(&dev->lock);
+    dev->pci_dev = p;
+    dev->device_id = p->device_id;
+    dev->gen = INTEL_GEN7;
+    dev->name = i915_get_device_name(p->device_id);
+    dev->aperture_size = pci_memory_bar_size(p, 2);
+    if (dev->aperture_size < (64UL << 20) || dev->aperture_size > (512UL << 20)) return false;
+    dev->mmio_base = (volatile uint8_t *)pci_map_bar_range_uc(p, 0, 0, 4UL << 20);
+    if (!dev->mmio_base) return false;
+    dev->saved_command = pci_read16(p->bus, p->slot, p->func, PCI_COMMAND);
+    pci_write16(p->bus, p->slot, p->func, PCI_COMMAND,
+                dev->saved_command | PCI_COMMAND_MMIO | PCI_COMMAND_MASTER);
+
+    /* ECOBUS may read as zero in RC6. Try the MT handshake first, as
+     * in intel_uncore, then use legacy forcewake on single-thread BIOSes. */
+    if (!i915_wait_bits(0x130040, 1, 0)) goto fail;
+    dev->wake_reg = FORCEWAKE_MT;
+    i915_write32(FORCEWAKE_MT, 0x10001);
+    if (!i915_wait_bits(0x130040, 1, 1) || !(i915_read32(0xa180) & (1u << 5))) {
+        i915_write32(FORCEWAKE_MT, 0x10000);
+        if (!i915_wait_bits(FORCEWAKE_ACK_GEN6, 1, 0)) goto fail;
+        dev->wake_reg = FORCEWAKE_GEN6;
+        i915_write32(FORCEWAKE_GEN6, 1);
+        if (!i915_wait_bits(FORCEWAKE_ACK_GEN6, 1, 1)) goto fail;
     }
-    g_i915_dev.mmio_base = (volatile uint8_t *)PHYS_TO_VIRT(g_i915_dev.mmio_paddr);
-
-    /* BAR 2: Aperture */
-    g_i915_dev.aperture_paddr = pci_dev->bar[2] & ~0xFULL;
-    g_i915_dev.aperture_size = pci_dev->bar_size[2] ? pci_dev->bar_size[2] : (256 * 1024 * 1024);
-    if (g_i915_dev.aperture_paddr) {
-        /* Map initial aperture chunk (64 MiB) as Write-Combining */
-        size_t aper_pages = (64 * 1024 * 1024) / PAGE_SIZE;
-        if (aper_pages > (g_i915_dev.aperture_size / PAGE_SIZE))
-            aper_pages = g_i915_dev.aperture_size / PAGE_SIZE;
-        for (size_t p = 0; p < aper_pages; p++) {
-            uintptr_t phys = g_i915_dev.aperture_paddr + p * PAGE_SIZE;
-            uintptr_t virt = (uintptr_t)PHYS_TO_VIRT(phys);
-            vmm_map_page(&g_kernel_pagemap, virt, phys,
-                         VMM_FLAG_PRESENT | VMM_FLAG_WRITABLE | VMM_FLAG_WRITE_COMBINING);
-        }
-        g_i915_dev.aperture_base = (uint8_t *)PHYS_TO_VIRT(g_i915_dev.aperture_paddr);
-    }
-
-    g_i915_dev.is_64bit_gtt = (g_i915_dev.gen >= INTEL_GEN8);
-    g_i915_dev.gtt_pte_offset = g_i915_dev.is_64bit_gtt ? GEN8_GTT_PTE_OFFSET : GEN6_GTT_PTE_OFFSET;
-    g_i915_dev.gtt_total_size = (uint64_t)512 * 1024 * 1024; /* 512 MiB default GGTT */
-
-    klog_info("i915: Found %s (dev=0x%04x, gen=%d, BAR0=0x%lx, Aperture=0x%lx [%lu MB])",
-              g_i915_dev.name, g_i915_dev.device_id, (int)g_i915_dev.gen,
-              g_i915_dev.mmio_paddr, g_i915_dev.aperture_paddr,
-              g_i915_dev.aperture_size / (1024 * 1024));
-
-    /* Initialize Forcewake on Gen6+ */
-    i915_forcewake_get(&g_i915_dev);
-
-    return true;
+    if (i915_wait_bits(0x13805c, 7, 0)) return true;
+fail:
+    i915_pci_release(dev);
+    return false;
 }
