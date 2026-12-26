@@ -7,10 +7,12 @@
 #include <X11/keysym.h>
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include "szpontedit_document.hpp"
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -36,11 +38,20 @@ class Editor final : public Widget {
 public:
     explicit Editor(EditorWindow &window) : Widget("Editor"), window_(window) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 open_, save_, save_as_, undo_, redo_, find_, query_, next_, text_, dialog_}) add_child(item);
+                 open_, reload_, save_, save_as_, undo_, redo_, find_, keep_, copy_, query_, next_, text_, dialog_}) add_child(item);
         save_->set_style(ButtonStyle::Primary);
+        keep_->set_visible(false);
+        copy_->set_visible(false);
         query_->set_visible(false);
         next_->set_visible(false);
         open_->on_click.connect([this]() { action_open(); });
+        reload_->on_click.connect([this]() { action_reload(); });
+        keep_->on_click.connect([this]() {
+            notice({});
+            status("Buffer kept. Use Save as to save a copy.");
+            focus_editor();
+        });
+        copy_->on_click.connect([this]() { choose_file(true, false, true); });
         save_->on_click.connect([this]() { save_document(false); });
         save_as_->on_click.connect([this]() { save_document(true); });
         undo_->on_click.connect([this]() { text_->undo(); });
@@ -61,6 +72,24 @@ public:
                 "Discard", [this]() { allow_close_ = true; window_.close(); });
             return false;
         });
+    }
+
+    ~Editor() override { stop_monitor(); }
+
+    void check_disk() {
+        if (document_.path.empty()) return;
+        auto current = document_.inspect();
+        if (current == observed_) return;
+        observed_ = current;
+        title();
+        switch (current.change) {
+        case DiskChange::Unchanged: notice({}); break;
+        case DiskChange::Contents: notice("File contents changed on disk."); break;
+        case DiskChange::Replaced: notice("File replaced on disk."); break;
+        case DiskChange::Deleted: notice("File deleted on disk."); break;
+        case DiskChange::Unavailable: notice("File unavailable or access denied."); break;
+        case DiskChange::Metadata: notice("File metadata changed on disk."); break;
+        }
     }
 
     void open_initial(const std::string &argument) {
@@ -84,6 +113,7 @@ public:
         }
         if (!event.modifiers().ctrl || dialog_->is_visible()) return;
         if (key == XK_o || key == XK_O) action_open();
+        else if (key == XK_r || key == XK_R) action_reload();
         else if (key == XK_s || key == XK_S) save_document(event.modifiers().shift);
         else if (key == XK_f || key == XK_F) {
             if (!query_->is_visible()) toggle_search();
@@ -96,13 +126,24 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {open_, save_, save_as_, undo_, redo_, find_}) {
+        for (auto &button : {open_, reload_, save_, save_as_, undo_, redo_, find_}) {
             int w = button == save_as_ ? ui_px(96) : ui_px(72);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
             left += w + gap;
         }
         int y = top + row + gap;
+        if (!notice_.empty()) {
+            const int w = ui_px(116);
+            int available = width() - 2 * pad - 2 * (w + gap);
+            if (available < ui_px(280)) {
+                notice_rect_ = {pad, y, width() - 2 * pad, row};
+                y += row;
+            } else notice_rect_ = {pad, y, available, row};
+            keep_->set_bounds({width() - pad - 2 * w - gap, y, w, row});
+            copy_->set_bounds({width() - pad - w, y, w, row});
+            y += row + gap;
+        }
         if (query_->is_visible()) {
             int w = ui_px(84);
             query_->set_bounds({pad, y, width() - 2 * pad - gap - w, row});
@@ -117,6 +158,7 @@ public:
 protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
+        if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
         painter.draw_text({status_rect_.x, status_rect_.y, status_rect_.width - ui_px(110), status_rect_.height},
                           status_, theme.caption_font(), error_ ? theme.danger() : theme.text_secondary());
         std::string position = "Ln " + std::to_string(text_->line() + 1) + ", Col " + std::to_string(text_->column() + 1);
@@ -126,9 +168,102 @@ protected:
 private:
     bool dirty() const { return document_.dirty(text_->text()); }
 
+    void notice(std::string message) {
+        notice_ = std::move(message);
+        keep_->set_visible(!notice_.empty());
+        copy_->set_visible(!notice_.empty());
+        arrange(bounds());
+        update();
+    }
+
+    void detach_watch() {
+        if (watch_fd_ < 0) return;
+        Application::instance()->unwatch_fd(watch_fd_);
+        close(watch_fd_);
+        watch_fd_ = -1;
+    }
+
+    void stop_monitor() {
+        detach_watch();
+        auto *app = Application::instance();
+        if (poll_timer_) app->cancel_timer(poll_timer_);
+        if (batch_timer_) app->cancel_timer(batch_timer_);
+        poll_timer_ = batch_timer_ = 0;
+    }
+
+    void drain_events() {
+        alignas(inotify_event) char bytes[4096];
+        bool relevant = false;
+        // Bound work per dispatch even under continuous directory activity.
+        for (int batch = 0; batch < 8; ++batch) {
+            ssize_t n = read(watch_fd_, bytes, sizeof(bytes));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN) break;
+            if (n <= 0) { detach_watch(); relevant = true; break; }
+            size_t remaining = static_cast<size_t>(n);
+            while (remaining >= sizeof(inotify_event)) {
+                inotify_event event;
+                const char *start = bytes + n - remaining;
+                std::memcpy(&event, start, sizeof(event));
+                if (event.len > remaining - sizeof(event)) { relevant = true; break; }
+                const char *name = start + sizeof(event);
+                if (!event.len || (event.mask & IN_Q_OVERFLOW) ||
+                    (event.len > filename_.size() && std::memcmp(name, filename_.c_str(), filename_.size() + 1) == 0))
+                    relevant = true;
+                if (event.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) {
+                    detach_watch();
+                    relevant = true;
+                    break;
+                }
+                remaining -= sizeof(event) + event.len;
+            }
+            if (watch_fd_ < 0) break;
+        }
+        if (relevant && !batch_timer_) {
+            batch_timer_ = Application::instance()->set_timeout(120, [this]() {
+                batch_timer_ = 0;
+                check_disk();
+            });
+        }
+    }
+
+    void watch_parent() {
+        watch_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (watch_fd_ < 0) return;
+        const uint32_t mask = IN_ONLYDIR | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE |
+                              IN_DELETE | IN_MOVE | IN_DELETE_SELF | IN_MOVE_SELF;
+        if (inotify_add_watch(watch_fd_, parent_.c_str(), mask) < 0) {
+            detach_watch();
+            return;
+        }
+        Application::instance()->watch_fd(watch_fd_, [this]() { drain_events(); });
+    }
+
+    void monitor_document() {
+        observed_ = {};
+        if (!notice_.empty()) notice({});
+        const auto &path = document_.path;
+        auto slash = path.find_last_of('/');
+        auto parent = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
+        auto filename = path.substr(slash + 1);
+        if (parent != parent_ || filename != filename_) {
+            stop_monitor();
+            parent_ = std::move(parent);
+            filename_ = std::move(filename);
+            watch_parent();
+            poll_timer_ = Application::instance()->set_interval(1500, [this]() {
+                if (watch_fd_ < 0) watch_parent();
+                check_disk();
+            });
+        }
+        // Cover changes between reading/publishing the snapshot and attaching.
+        check_disk();
+    }
+
     void title() {
         const auto &path = document_.path;
         std::string name = path.empty() ? "Untitled" : path.substr(path.find_last_of('/') + 1);
+        if (observed_.change != DiskChange::Unchanged) name += " [Disk change]";
         window_.set_title(name + (dirty() ? " • Text Editor" : " — Text Editor"));
     }
 
@@ -153,31 +288,57 @@ private:
         else choose_file(false);
     }
 
-    void choose_file(bool save, bool close_after = false) {
+    void action_reload() {
+        if (dialog_->is_visible() || (picker_ && picker_->is_visible())) return;
+        if (document_.path.empty()) {
+            status("Open or save a document before reloading.", true);
+            return;
+        }
+        auto reload = [this]() { open_file(document_.path, true); };
+        if (!dirty()) return reload();
+        dialog_->present("Discard changes and reload?",
+                         document_.sync_pending ? "Folder sync is unconfirmed. Reloading may\nlose changes. Save again to retry sync."
+                                                : "Reloading will discard unsaved edits.",
+                         "Reload", reload, "Save copy", [this]() { choose_file(true, false, true); });
+    }
+
+    void choose_file(bool save, bool close_after = false, bool copy = false) {
         if (picker_ && picker_->is_visible()) picker_->close();
-        picker_ = std::make_shared<FilePicker>(save ? "Save Document" : "Open Document", save, document_.path, &window_);
-        picker_->on_path.connect([this, save, close_after](const std::string &selected) {
-            if (save) save_to(selected, close_after);
+        const char *caption = copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
+        picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_.path + ".copy" : document_.path, &window_);
+        picker_->on_path.connect([this, save, close_after, copy](const std::string &selected) {
+            if (save) save_to(selected, close_after, copy);
             else open_file(selected);
         });
         picker_->show();
     }
 
-    void open_file(const std::string &path) {
-        std::string contents;
-        struct stat opened {};
-        file_version_t version {};
-        auto result = load_file(path, contents, opened, version);
-        if (result != FileResult::Ok || !Utf8::valid(contents)) {
-            if (result == FileResult::TooLarge) status("The file exceeds the 2 MiB editor limit.", true);
-            else if (result == FileResult::Ok) status("This file is not a UTF-8 text document.", true);
-            else status("The document could not be opened.", true);
+    void open_file(const std::string &path, bool reload = false) {
+        Document candidate;
+        candidate.path = path;
+        auto result = load_file(path, candidate.saved, candidate.identity, candidate.version);
+        bool valid = result == FileResult::Ok && Utf8::valid(candidate.saved);
+        // Validation can take time on large buffers. Commit only if the name
+        // still refers to the snapshot that passed validation.
+        if (valid && candidate.inspect().change != DiskChange::Unchanged) result = FileResult::Changed;
+        if (result != FileResult::Ok || !valid) {
+            const char *reason = "File unavailable or access denied.";
+            if (result == FileResult::TooLarge) reason = "The file exceeds the 2 MiB editor limit.";
+            else if (result == FileResult::Ok) reason = "This file is not a UTF-8 text document.";
+            else if (result == FileResult::Missing) reason = "The file no longer exists.";
+            else if (result == FileResult::Changed) reason = "File changed while reading. Try again.";
+            if (reload) {
+                check_disk();
+                notice(reason);
+                status("Reload failed. Buffer kept.", true);
+            } else status(reason, true);
             return;
         }
-        document_ = {path, contents, opened, version};
-        text_->set_text(std::move(contents));
+        document_ = std::move(candidate);
+        monitor_document();
+        text_->set_text(document_.saved);
         title();
-        status("UTF-8");
+        status(reload ? "Reloaded — UTF-8" : "UTF-8");
         focus_editor();
         std::printf("[SzpontEdit] Document opened\n");
     }
@@ -187,12 +348,17 @@ private:
         else save_to(document_.path, close_after);
     }
 
-    void save_to(const std::string &destination, bool close_after) {
+    void save_to(const std::string &destination, bool close_after, bool copy = false) {
         Destination target(destination);
+        if (copy && (destination == document_.path || target.state != FileResult::Missing)) {
+            status("Choose a new filename for the copy.", true);
+            return;
+        }
         bool confirm = destination != document_.path && target.state == FileResult::Ok;
         auto write = [this, close_after, target = std::move(target)]() {
             std::string error;
             auto result = document_.save(target, text_->text(), error);
+            if (result == StoreResult::Saved || result == StoreResult::SyncPending) monitor_document();
             title();
             if (result == StoreResult::Saved) {
                 if (close_after) return window_.close();
@@ -227,6 +393,9 @@ private:
 
     EditorWindow &window_;
     std::shared_ptr<Button> open_{std::make_shared<Button>("Open")};
+    std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
+    std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
+    std::shared_ptr<Button> copy_{std::make_shared<Button>("Save copy")};
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
     std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};
     std::shared_ptr<Button> undo_{std::make_shared<Button>("Undo")};
@@ -237,13 +406,18 @@ private:
     std::shared_ptr<TextArea> text_{std::make_shared<TextArea>()};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
-    Rect status_rect_;
+    Rect status_rect_, notice_rect_;
     Document document_;
+    Inspection observed_;
+    std::string notice_, parent_, filename_;
+    int watch_fd_{-1};
+    TimerId poll_timer_{0}, batch_timer_{0};
     std::string status_;
     bool error_{false}, allow_close_{false};
 };
 
 void EditorWindow::on_focus_in(Event &) {
+    if (editor) editor->check_disk();
     if (ready_reported_ || !editor || !editor->focus_editor()) return;
     ready_reported_ = true;
     std::printf("[SzpontEdit] Editor ready\n");

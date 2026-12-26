@@ -22,27 +22,61 @@ bool same_ownership(const struct stat &a, const struct stat &b) {
     return a.st_uid == b.st_uid && a.st_gid == b.st_gid;
 }
 
-static bool same_version(const file_version_t &a, const file_version_t &b) {
-    return a.filesystem == b.filesystem && a.inode == b.inode &&
-           a.generation == b.generation && a.changes == b.changes;
+static bool same_generation(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
 }
 
-FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version) {
+static bool same_version(const file_version_t &a, const file_version_t &b) {
+    return same_generation(a, b) && a.changes == b.changes;
+}
+
+static bool same_metadata(const struct stat &a, const struct stat &b) {
+    return same_ownership(a, b) && a.st_mode == b.st_mode && a.st_nlink == b.st_nlink;
+}
+
+bool Inspection::operator==(const Inspection &other) const {
+    return change == other.change && same_version(version, other.version);
+}
+
+static FileResult open_snapshot(const std::string &path, int &fd, struct stat &status, file_version_t &version) {
     if (lstat(path.c_str(), &status) != 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
     if (!S_ISREG(status.st_mode)) return FileResult::Unavailable;
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
+    fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? FileResult::Changed : FileResult::Unavailable;
     if (fversion(fd, &version) != 0 || fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
         close(fd);
         return FileResult::Unavailable;
     }
+    return FileResult::Ok;
+}
+
+Inspection Document::inspect() const {
+    if (path.empty()) return {};
+    int fd;
+    struct stat current {};
+    file_version_t observed {};
+    auto state = open_snapshot(path, fd, current, observed);
+    if (state == FileResult::Missing) return {DiskChange::Deleted};
+    if (state != FileResult::Ok) return {DiskChange::Unavailable};
+    close(fd);
+    if (!same_file(identity, current) || !same_generation(version, observed))
+        return {DiskChange::Replaced, observed};
+    if (current.st_size != identity.st_size) return {DiskChange::Contents, observed};
+    if (!same_metadata(identity, current)) return {DiskChange::Metadata, observed};
+    if (version.changes != observed.changes) return {DiskChange::Contents, observed};
+    return {};
+}
+
+FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version) {
+    int fd;
+    auto result = open_snapshot(path, fd, status, version);
+    if (result != FileResult::Ok) return result;
     if (status.st_size > static_cast<off_t>(SzpontUI::max_text_bytes)) {
         close(fd);
         return FileResult::TooLarge;
     }
     data.clear();
     char buffer[8192];
-    FileResult result = FileResult::Ok;
     for (;;) {
         ssize_t size = read(fd, buffer, sizeof(buffer));
         if (size == 0) break;
@@ -58,13 +92,22 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
     // concurrent writer must not leave the editor believing it loaded a
     // stable version when the file changed during the read.
     file_version_t after {};
-    if (result == FileResult::Ok &&
-        (fversion(fd, &after) != 0 || !same_version(version, after) ||
-         static_cast<off_t>(data.size()) != status.st_size)) {
-        result = FileResult::Unavailable;
+    if (result == FileResult::Ok) {
+        if (fversion(fd, &after) != 0) result = FileResult::Unavailable;
+        else if (!same_version(version, after) || static_cast<off_t>(data.size()) != status.st_size)
+            result = FileResult::Changed;
     }
     close(fd);
-    return result;
+    if (result != FileResult::Ok) return result;
+
+    // A rename can leave the original descriptor stable but detach it from path.
+    // Never interpret a disappearance here as an absent Save as destination.
+    struct stat current {};
+    if (open_snapshot(path, fd, current, after) != FileResult::Ok) return FileResult::Changed;
+    close(fd);
+    if (!same_version(version, after) || !same_file(status, current) ||
+        !same_metadata(status, current) || status.st_size != current.st_size) return FileResult::Changed;
+    return FileResult::Ok;
 }
 
 namespace {

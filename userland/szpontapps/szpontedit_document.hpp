@@ -6,8 +6,16 @@
 
 namespace SzpontEdit {
 
-enum class FileResult { Ok, Missing, Unavailable, TooLarge };
+enum class FileResult { Ok, Missing, Unavailable, TooLarge, Changed };
 enum class StoreResult { Rejected, Conflict, SyncPending, Saved };
+enum class DiskChange { Unchanged, Contents, Replaced, Deleted, Unavailable, Metadata };
+
+struct Inspection {
+    DiskChange change{DiskChange::Unchanged};
+    file_version_t version {};
+
+    bool operator==(const Inspection &other) const;
+};
 
 bool same_file(const struct stat &a, const struct stat &b);
 bool same_ownership(const struct stat &a, const struct stat &b);
@@ -30,6 +38,7 @@ struct Document {
     bool sync_pending{false};
 
     bool dirty(const std::string &text) const;
+    Inspection inspect() const;
     StoreResult save(const Destination &target, const std::string &text, std::string &error);
 };
 
