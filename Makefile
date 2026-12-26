@@ -62,7 +62,7 @@ libc: $(SYSROOT_STAMP) ldso
 $(SYSROOT_STAMP): $(LIBC_SRCS) $(SYSROOT_TP_SRCS) $(ROOT_DIR)/libc/Makefile $(ROOT_DIR)/config.mk | submodules-check
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/libc sysroot
 
-sysroot: $(SYSROOT_STAMP) ldso
+sysroot: $(SYSROOT_STAMP) ldso $(SDK_HEADERS) $(SDK_LIBS)
 
 libdrm: $(ROOTFS_DIR)/usr/lib/libdrm.so
 
@@ -78,16 +78,22 @@ $(MODULES_STAMP): $(MODULES_SRCS) $(SYSROOT_STAMP) $(ROOT_DIR)/modules/Makefile 
 
 modules: $(MODULES_STAMP)
 
-USERLAND_SRCS := $(shell find $(ROOT_DIR)/userland -type f 2>/dev/null)
+USERLAND_SRCS := $(shell find $(ROOT_DIR)/userland -path $(ROOT_DIR)/userland/test -prune -o -type f -print)
+USERLAND_TOOLS_STAMP := $(BUILD_DIR)/userland/.tools-built
+USER_TEST_SRCS := $(wildcard $(ROOT_DIR)/userland/test/*)
 .PHONY: missing-user-tests
-ifneq ($(filter-out $(wildcard $(USER_TEST_PROGS)),$(USER_TEST_PROGS)),)
+ifneq ($(filter-out $(wildcard $(TEST_PROGS)),$(TEST_PROGS)),)
 $(USERLAND_STAMP): missing-user-tests
 endif
 # Single owner of USERLAND_STAMP is top-level (userland/Makefile must NOT touch
 # it). Chained AFTER third-party so X11/mesa/openssl headers + .so files exist
 # before any userland compile starts. This was the main "repeat make" cause.
-$(USERLAND_STAMP): $(USERLAND_SRCS) $(THIRDPARTY_STAMP) $(ROOT_DIR)/userland/Makefile $(ROOT_DIR)/config.mk $(SYSROOT_DIR)$(LDSO_PATH)
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland
+$(USERLAND_TOOLS_STAMP): $(USERLAND_SRCS) $(THIRDPARTY_STAMP) $(SDK_HEADERS) $(SDK_LIBS) $(ROOT_DIR)/config.mk $(SYSROOT_DIR)$(LDSO_PATH)
+	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland tools
+	@mkdir -p $(dir $@) && touch $@
+
+$(USERLAND_STAMP): $(USERLAND_TOOLS_STAMP) $(USER_TEST_SRCS)
+	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/test
 	@mkdir -p $(dir $@) && touch $@
 
 $(ROOTFS_DIR)/etc/ld.so.cache: $(USERLAND_STAMP) $(LDSO_OBJ)/host-ldconfig

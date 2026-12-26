@@ -1,6 +1,6 @@
 #ifndef SZPONT_ACCOUNT_LOCK_H
 #define SZPONT_ACCOUNT_LOCK_H
-#include "../../szpontinstall/install_accounts.h"
+#include "install_accounts.h"
 #include <errno.h>
 #include <sys/file.h>
 #include <sys/stat.h>

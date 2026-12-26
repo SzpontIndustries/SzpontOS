@@ -11,7 +11,6 @@ SRCS := main.cpp TerminalSession.cpp TerminalWidget.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_TERM := $(USER_CXXFLAGS) \
-	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \

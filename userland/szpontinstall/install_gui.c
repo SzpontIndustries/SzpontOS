@@ -1,4 +1,4 @@
-#include "szpontinstall.h"
+#include "install_gui_controller.h"
 #include <X11/Xlib.h>
 #include <stdbool.h>
 #include <stdio.h>

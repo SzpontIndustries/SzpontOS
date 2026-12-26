@@ -7,7 +7,6 @@ SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontlogin
 BUILD_OBJ := $(BUILD_DIR)/userland/szpontlogin/main.o
 
 CXXFLAGS_LOGIN := $(USER_CXXFLAGS) \
-	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \

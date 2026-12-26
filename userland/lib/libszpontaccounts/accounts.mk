@@ -7,6 +7,7 @@ $(ACCOUNTS_DIR)/%.o: $(ROOT_DIR)/userland/lib/libszpontaccounts/%.c | $(SYSROOT_
 	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(@:.o=.d) -isystem $(SYSROOT_DIR)/usr/include -c $< -o $@
 
 $(ACCOUNTS_SO): $(ACCOUNTS_OBJS) | $(LIBC_SO)
+	@mkdir -p $(@D)
 	@echo "  [LD]  $@"
 	@$(LD) -shared --hash-style=sysv -soname $(@F) -z defs $^ -L$(ROOTFS_DIR)/lib -lc -o $@
 	@chmod go-w $@

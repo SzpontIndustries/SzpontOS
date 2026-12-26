@@ -10,7 +10,8 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path('userland/szpontinstall')
-OBJECTS = Path('build') / SOURCE
+CORE = Path('userland/lib/libszpontinstall')
+TEST = Path('userland/test')
 ENGINE = Path('build/rootfs/lib/libszpontinstall.so')
 CLI = Path('build/rootfs/usr/bin/szpontinstall')
 BLOCK = Path('build/rootfs/usr/tbin/blockcheck')
@@ -30,7 +31,8 @@ esac
 
 
 def prepare(root, desktop):
-    files = [Path('config.mk'), SOURCE / 'Makefile', Path('userland/test/blockcheck.c')]
+    files = [Path('config.mk'), SOURCE / 'Makefile', TEST / 'blockcheck.c', TEST / 'Makefile',
+             TEST / 'profile.mk', CORE.parent / 'frameworks.mk']
     for directory in (SOURCE, Path('userland')):
         files.extend(p.relative_to(ROOT) for p in (ROOT / directory).glob('*.h'))
     for pattern in ('*.c', '*.cpp'):
@@ -39,7 +41,8 @@ def prepare(root, desktop):
     for path in files:
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / path, root / path)
-    for directory in ('libc/include', 'kernel/include/uapi'):
+    for directory in ('libc/include', 'kernel/include/uapi', CORE, 'userland/lib/libszpontaccounts',
+                      'userland/lib/libszpontsession'):
         shutil.copytree(ROOT / directory, root / directory)
 
     prerequisites = ['sysroot/.sysroot_installed', 'libc/crt0.o',
@@ -64,26 +67,29 @@ def check(root, profile):
     desktop = profile == 'desktop'
     prepare(root, desktop)
     driver = f'sh {root}/driver'
-    command = ['make', '-j8', 'all', f'PROFILE={profile}', f'ROOT_DIR={root}',
+    command = ['make', '-j8', f'PROFILE={profile}', f'ROOT_DIR={root}',
                f'CC={driver}', f'CXX={driver}', f'LD={driver}', 'TOOLCHAIN_TYPE=gcc',
-               f'USER_CXXFLAGS=-nostdinc++ -I{root}/libc/include -I{root}/build/sysroot/usr/include']
+               f'USER_CXXFLAGS=-ffreestanding -nostdinc++ -I{root}/libc/include -I{root}/build/sysroot/usr/include']
     # Do not inherit command-line overrides (especially output paths) from make.
     env = {'PATH': os.environ['PATH'], 'TMPDIR': str(root)}
     programs = {ENGINE, CLI, BLOCK} | ({GUI} if desktop else set())
-    objects = {p.stem for p in (root / SOURCE).glob('*.c')} | {'blockcheck'}
+    sources = {p.name: p.relative_to(root) for d in (SOURCE, CORE, TEST)
+               for p in (root / d).iterdir()}
+    objects = {p.stem for p in sources.values() if p.suffix == '.c'}
     if desktop:
         objects.add('InstallerWindow')
 
     def build(change, rebuilt, linked):
         label = f'{profile}: {change or "no changes"}'
-        result = subprocess.run(command, cwd=root / SOURCE, env=env, text=True,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        if result.returncode:
-            raise SystemExit(f'FAIL {label}\n{result.stdout}')
-        expected = linked | {(Path('build/userland/test') if name == 'blockcheck' else OBJECTS)
-                             / (name + '.o') for name in rebuilt}
-        actual = {p.relative_to(root) for p in (root / OBJECTS).glob('*.o')}
-        actual.update(p.relative_to(root) for p in (root / 'build/userland/test').glob('*.o'))
+        for directory, target in ((SOURCE, 'all'), (TEST, str(root / BLOCK))):
+            result = subprocess.run(command + [target], cwd=root / directory, env=env, text=True,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if result.returncode:
+                raise SystemExit(f'FAIL {label}\n{result.stdout}')
+        expected = linked | {Path('build') / p.with_suffix('.o') for p in sources.values()
+                             if p.stem in rebuilt and p.suffix in ('.c', '.cpp')}
+        actual = {p.relative_to(root) for d in (SOURCE, CORE, TEST)
+                  for p in (root / 'build' / d).glob('*.o')}
         actual |= {p for p in programs | {GUI} if (root / p).is_file()}
         changed = {p for p in actual if (root / p).stat().st_mtime > 200}
         if changed != expected:
@@ -92,21 +98,24 @@ def check(root, profile):
         print(f'PASS {label}')
         # Place products between old inputs and the next edit, without sleeps
         # or future timestamps. Equal times are intentional for link inputs.
-        for path in actual:
-            os.utime(root / path, (200, 200))
+        for path in (root / 'build').rglob('*'):
+            if path.is_file():
+                os.utime(path, (200, 200))
 
     def edit(name, rebuilt, linked):
-        path = root / ('userland/test' if name == 'blockcheck.c' else SOURCE) / name
+        path = root / sources[name]
         os.utime(path, (300, 300))
         build(name, rebuilt, linked)
         os.utime(path, (100, 100))
 
     build('clean build', objects, programs)
     build(None, set(), set())
-    edit('install_gpt.h', objects - {'install_gui'}, programs)
+    (root / BLOCK).unlink()
+    build('missing blockcheck', set(), {BLOCK})
+    edit('install_gpt.h', objects - {'install_config'}, programs)
     edit('install_preview.h', {'install_preview', 'install_progress', 'szpontinstall',
                                'install_interactive', 'InstallerWindow',
-                               'install_gui_controller'} & objects, programs)
+                               'install_gui', 'install_gui_controller'} & objects, programs)
     edit('install_preview.c', {'install_preview'}, programs)
     edit('szpontinstall.c', {'szpontinstall'}, {CLI})
     edit('blockcheck.c', {'blockcheck'}, {BLOCK})

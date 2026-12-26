@@ -32,7 +32,6 @@ static void move_to(int row, int col) {
 }
 
 static void draw_box(int top, int left, int width, int height, const char *title, const char *color) {
-    char hline[256];
     int inner_w = width - 2;
     if (inner_w < 0)
         inner_w = 0;

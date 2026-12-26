@@ -1,7 +1,7 @@
 #ifndef INSTALL_INTERACTIVE_H
 #define INSTALL_INTERACTIVE_H
 
-#include "szpontinstall.h"
+#include <libszpontinstall/szpontinstall.h>
 bool install_prompt_account(install_account_t *account);
 
 void install_existing_nodes_hint(const char *path, const install_result_t *result);

@@ -4,10 +4,10 @@
  */
 
 #include <SzpontUI/SzpontUI.hpp>
-#include "../lib/libszpontinstall/install_session.h"
-#include "../lib/libszpontsession/login_session.h"
-#include "../lib/libszpontsession/session_clock.hpp"
-#include "../lib/libszpontaccounts/account_lock.h"
+#include <libszpontinstall/install_session.h>
+#include <libszpontsession/login_session.h>
+#include <libszpontsession/session_clock.hpp>
+#include <libszpontaccounts/account_lock.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>

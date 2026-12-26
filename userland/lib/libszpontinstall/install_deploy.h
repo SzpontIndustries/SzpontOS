@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
-#include "install_accounts.h"
+#include <libszpontaccounts/install_accounts.h>
 #include "install_config.h"
 #include "install_boot.h"
 

@@ -15,7 +15,7 @@
 #include <fcntl.h>
 #include <stdbool.h>
 
-#include "../lib/libszpontaccounts/terminal_auth.h"
+#include <libszpontaccounts/terminal_auth.h>
 
 int main(int argc, char *argv[]) {
     uid_t real_uid = getuid();

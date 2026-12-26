@@ -12,7 +12,6 @@ OBJS := $(patsubst src/%.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_DESKTOP := $(USER_CXXFLAGS) \
 	-Iinclude \
-	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-I$(ROOT_DIR)/third_party/stb \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \

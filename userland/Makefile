@@ -2,14 +2,16 @@
 ROOT_DIR ?= $(abspath ..)
 include $(ROOT_DIR)/config.mk
 
-.PHONY: all userland skeleton lib init sh bin szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps xserver
+.PHONY: all userland skeleton lib init sh bin test szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps xserver
 
 all: userland
 
 # NOTE (single-shot fix): USERLAND_STAMP owner is ONLY top-level Makefile.
 # This sub-makefile builds components but never touches the stamp, avoiding
 # double-touch races where top and sub-make both update the same file.
-userland: skeleton lib init sh bin szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps xserver
+.PHONY: tools
+userland: tools test
+tools: skeleton lib init sh bin szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps xserver
 
 skeleton:
 	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/sbin $(ROOTFS_DIR)/lib \
@@ -32,9 +34,7 @@ skeleton:
 lib: | skeleton
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/lib
 
-include $(ROOT_DIR)/userland/lib/libszpontaccounts/accounts.mk
-init bin szpontinstall: | $(ACCOUNTS_SO)
-init: | skeleton
+init: | lib
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/init
 
 sh: | skeleton
@@ -43,10 +43,10 @@ sh: | skeleton
 bin: | skeleton lib
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/bin
 
-ifneq ($(PROFILE),cli)
+test: | lib
+	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/test
+
 szpontinstall: | lib
-endif
-szpontinstall: | skeleton
 	@$(MAKE) -C $(ROOT_DIR)/userland/szpontinstall
 
 szpontlogin: | skeleton lib

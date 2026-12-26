@@ -10,7 +10,6 @@ SRCS := main.cpp SystemMonitorWindow.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_MON := $(USER_CXXFLAGS) \
-	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \

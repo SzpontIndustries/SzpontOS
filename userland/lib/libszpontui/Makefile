@@ -26,9 +26,11 @@ CXXFLAGS_SZPONTUI := $(USER_CXXFLAGS) \
 
 all: $(SO_TARGET) $(A_TARGET) headers
 
-headers:
-	@mkdir -p $(SYSROOT_DIR)/usr/include/SzpontUI
-	@cp -rf include/SzpontUI/* $(SYSROOT_DIR)/usr/include/SzpontUI/
+UI_HEADERS := $(patsubst include/%,$(SYSROOT_DIR)/usr/include/%,$(shell find include/SzpontUI -type f))
+headers: $(UI_HEADERS)
+$(UI_HEADERS): $(SYSROOT_DIR)/usr/include/%: include/%
+	@mkdir -p $(@D)
+	@cp $< $@
 
 $(BUILD_DIR)/userland/libszpontui/%.o: src/%.cpp | $(SYSROOT_STAMP)
 	@mkdir -p $(dir $@)

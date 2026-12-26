@@ -12,7 +12,6 @@ OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_SZPONTER := $(USER_CXXFLAGS) \
 	-I$(ROOT_DIR)/userland/szpontdesktop/include \
-	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \

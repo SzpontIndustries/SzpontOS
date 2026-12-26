@@ -4,8 +4,8 @@
 #include <dirent.h>
 #include <stdlib.h>
 #include <sys/stat.h>
-#include "../lib/libszpontinstall/block_identity.h"
-#include "../lib/libszpontinstall/install_identity_status.h"
+#include <libszpontinstall/block_identity.h>
+#include <libszpontinstall/install_identity_status.h>
 
 static inline identity_status_t boot_volume_uuid(const char *device, uint8_t uuid[16]) {
     uint8_t sb[120];

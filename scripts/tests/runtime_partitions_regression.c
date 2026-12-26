@@ -9,7 +9,7 @@
 #include "kernel/src/drivers/partition.c"
 #include "kernel/src/fs/bcache.c"
 #define crc32 installer_crc32
-#include "userland/szpontinstall/install_gpt.c"
+#include "userland/lib/libszpontinstall/install_gpt.c"
 #undef crc32
 #define spinlock_acquire_irqsave(lock, flags) do { *(flags) = 0; spinlock_acquire(lock); } while (0)
 #define spinlock_release_irqrestore(lock, flags) do { (void)(flags); spinlock_release(lock); } while (0)

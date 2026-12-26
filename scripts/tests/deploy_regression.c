@@ -220,10 +220,10 @@ static int mock_sync(int fd) {
 #define umount(path) mock_umount()
 #define fsync mock_sync
 #define mkdir mock_mkdir
-#include "userland/szpontinstall/install_boot.h"
+#include "userland/lib/libszpontinstall/install_boot.h"
 #define read test_read
 #define write test_write
-#include "userland/szpontinstall/install_deploy.c"
+#include "userland/lib/libszpontinstall/install_deploy.c"
 #undef write
 #undef read
 #undef fstat
@@ -233,7 +233,7 @@ static int mock_sync(int fd) {
 #undef umount
 #undef fsync
 #undef mkdir
-#include "userland/szpontinstall/install_preview.h"
+#include "userland/lib/libszpontinstall/install_preview.h"
 #include "userland/szpontinstall/install_gui_controller.h"
 
 int installer_main(int argc, char **argv);

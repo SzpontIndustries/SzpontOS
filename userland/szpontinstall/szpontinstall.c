@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include "szpontinstall.h"
+#include <libszpontinstall/szpontinstall.h>
 #include "install_interactive.h"
 
 /* Both size and start count 512-byte units, even on 4Kn disks. */

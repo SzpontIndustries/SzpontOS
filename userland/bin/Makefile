@@ -71,9 +71,6 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/wc \
     $(ROOTFS_DIR)/usr/bin/whoami
 
-# szpontinstall links blockcheck against the installer library.
-TEST_PROGS := $(filter-out $(ROOTFS_DIR)/usr/tbin/blockcheck,$(USER_TEST_PROGS))
-
 .PHONY: all progs symlinks
 
 # NOTE (single-shot fix #2): keep compiled objects. Without this, make treats
@@ -88,10 +85,10 @@ all: progs symlinks
 # an order-only prerequisite, but no rule created it - clean builds died with
 # "No rule to make target `build/userland/bin'". Every other userland
 # sub-makefile already has its equivalent mkdir rule.
-$(BUILD_DIR)/userland/bin $(BUILD_DIR)/userland/test:
+$(BUILD_DIR)/userland/bin:
 	@mkdir -p $@
 
-progs: $(BIN_PROGS) $(USR_BIN_PROGS) $(TEST_PROGS) $(ROOTFS_DIR)/sbin/ldconfig
+progs: $(BIN_PROGS) $(USR_BIN_PROGS) $(ROOTFS_DIR)/sbin/ldconfig
 
 $(ROOTFS_DIR)/sbin/ldconfig: $(BUILD_DIR)/userland/bin/ldconfig.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(LIBC_SO) $(SYSROOT_DIR)$(LDSO_PATH)
 	@mkdir -p $(@D)
@@ -120,11 +117,7 @@ $(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/userland/bin/%.c | $(SYSROOT_STAMP) $
 	@echo "  [CC]  $<"
 	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/$*.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
 
-$(BUILD_DIR)/userland/test/%.o: $(ROOT_DIR)/userland/test/%.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@echo "  [CC]  $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/test/$*.d -isystem $(SYSROOT_DIR)/usr/include -c $< -o $@
-
-$(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/usr/tbin:
+$(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/bin:
 	@mkdir -p $@
 
 # Link standard dynamic binaries in /bin
@@ -142,14 +135,6 @@ $(ROOTFS_DIR)/usr/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) $(USER_LINK_DEP
 	@echo "  [LD]  $@"
 	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(filter-out $(CRT0_O) $(USER_LINK_DEPS),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
 	@chmod $(if $(filter passwd sudo,$(@F)),4755,755) $@
-
-# Link standard test binaries
-$(ROOTFS_DIR)/usr/tbin/%: $(BUILD_DIR)/userland/test/%.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO)
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@rm -f $@
-	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(filter-out $(CRT0_O) $(USER_LINK_DEPS),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
-	@chmod +x $@
 
 # Build donut
 $(BUILD_DIR)/userland/bin/donut.o: $(ROOT_DIR)/userland/bin/donut.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
@@ -205,92 +190,4 @@ $(ROOTFS_DIR)/usr/bin/startx: $(BUILD_DIR)/userland/bin/startx.o $(CRT0_O) $(USE
 	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lxcb -lXau -lXdmcp -lc -o $@
 	@chmod +x $@
 
-# cURL Diagnostic Test Tool
-$(BUILD_DIR)/userland/test/curltest.o: $(ROOT_DIR)/userland/test/curltest.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@mkdir -p $(BUILD_DIR)/userland/test
-	@echo "  [CC-CURLTEST] $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/test/curltest.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
-
-$(ROOTFS_DIR)/usr/tbin/curltest: $(BUILD_DIR)/userland/test/curltest.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(ROOTFS_DIR)/usr/lib/libcurl.so $(ROOTFS_DIR)/usr/lib/libz.so
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@echo "  [LD-CURLTEST] $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib -lcurl -lssl -lcrypto -lz -lm -lc -o $@
-	@chmod +x $@
-
-# Native DRM test utilities linked against libdrm.so
-$(BUILD_DIR)/userland/test/drmtest.o: $(ROOT_DIR)/userland/test/drmtest.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@mkdir -p $(BUILD_DIR)/userland/test
-	@echo "  [CC]  $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/test/drmtest.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include/libdrm -c $< -o $@
-
-$(ROOTFS_DIR)/usr/tbin/drmtest: $(BUILD_DIR)/userland/test/drmtest.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO) $(ROOTFS_DIR)/usr/lib/libdrm.so
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -ldrm -lm -lc -o $@
-	@chmod +x $@
-
-$(BUILD_DIR)/userland/test/mesadrmtest.o: $(ROOT_DIR)/userland/test/mesadrmtest.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@mkdir -p $(BUILD_DIR)/userland/test
-	@echo "  [CC]  $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/test/mesadrmtest.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include/libdrm -c $< -o $@
-
-$(ROOTFS_DIR)/usr/tbin/mesadrmtest: $(BUILD_DIR)/userland/test/mesadrmtest.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO) $(ROOTFS_DIR)/usr/lib/libdrm.so
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -ldrm -lm -lc -o $@
-	@chmod +x $@
-
-# Native C++ Validation Suite linked against libstdc++.so, libm.so, libc.so
-$(BUILD_DIR)/userland/test/cpptest.o: $(ROOT_DIR)/userland/test/cpptest.cpp | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@mkdir -p $(BUILD_DIR)/userland/test
-	@echo "  [CXX] $<"
-	@$(CXX) $(USER_CXXFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/test/cpptest.d -c $< -o $@
-
-$(ROOTFS_DIR)/usr/tbin/cpptest: $(BUILD_DIR)/userland/test/cpptest.o $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(SYSROOT_DIR)$(LDSO_PATH)
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@echo "  [LD]  $@"
-	@$(CC) $(USER_CXX_LDFLAGS) $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $< $$($(CC) -print-file-name=crtend.o) $(CRTN_O) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lstdc++ -lm -lc -o $@
-	@chmod +x $@
-
-# Native SzpontUI C++ Showcase Application
-$(BUILD_DIR)/userland/test/szpontui_demo.o: $(ROOT_DIR)/userland/test/szpontui_demo.cpp | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@mkdir -p $(BUILD_DIR)/userland/test
-	@echo "  [CXX-SZPONTUI-DEMO] $<"
-	@$(CXX) $(USER_CXXFLAGS) -isystem $(SYSROOT_DIR)/usr/include/SzpontUI -I$(SYSROOT_DIR)/usr/include/SzpontUI -isystem $(SYSROOT_DIR)/usr/include/freetype2 -isystem $(SYSROOT_DIR)/usr/include/harfbuzz -isystem $(SYSROOT_DIR)/usr/include/pixman-1 -MMD -MP -MF $(BUILD_DIR)/userland/test/szpontui_demo.d -c $< -o $@
-
-$(ROOTFS_DIR)/usr/tbin/szpontui_demo: $(BUILD_DIR)/userland/test/szpontui_demo.o $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@rm -f $@
-	@echo "  [LD-SZPONTUI-DEMO] $@"
-	@$(CC) $(USER_CXX_LDFLAGS) $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $< $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
-		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib \
-		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \
-		-lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lXext -lxcb -lXau -lXdmcp -lstdc++ -lm -lc -o $@
-	@chmod +x $@
-
-
-# Native OpenGL / EGL smoke test linked against libEGL.so, libGLESv2.so, libm.so, libc.so
-$(BUILD_DIR)/userland/test/gltriangle.o: $(ROOT_DIR)/userland/test/gltriangle.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@mkdir -p $(BUILD_DIR)/userland/test
-	@echo "  [CC]  $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/test/gltriangle.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
-
-$(ROOTFS_DIR)/usr/tbin/gltriangle: $(BUILD_DIR)/userland/test/gltriangle.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO)
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lEGL -lGLESv2 -lm -lc -Wl,--allow-shlib-undefined -o $@
-	@chmod +x $@
-
-# Native GLX Gears demo linked against libGL.so, libX11.so, libm.so, libc.so
-$(BUILD_DIR)/userland/test/glxgears.o: $(ROOT_DIR)/userland/test/glxgears.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/test
-	@mkdir -p $(BUILD_DIR)/userland/test
-	@echo "  [CC]  $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/test/glxgears.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
-
-$(ROOTFS_DIR)/usr/tbin/glxgears: $(BUILD_DIR)/userland/test/glxgears.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/tbin $(LIBC_SO) $(LIBM_SO) $(ROOTFS_DIR)/usr/lib/libGL.so $(ROOTFS_DIR)/usr/lib/libX11.so
-	@mkdir -p $(ROOTFS_DIR)/usr/tbin
-	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lGL -lX11 -lxcb -lm -lc -Wl,--allow-shlib-undefined -o $@
-	@chmod +x $@
-
--include $(wildcard $(BUILD_DIR)/userland/bin/*.d $(BUILD_DIR)/userland/test/*.d)
+-include $(wildcard $(BUILD_DIR)/userland/bin/*.d)

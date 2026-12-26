@@ -8,7 +8,6 @@ BINARIES := $(addprefix $(ROOTFS_DIR)/usr/bin/,$(APPS))
 
 CXXFLAGS_APPS := $(USER_CXXFLAGS) \
 	-I$(ROOT_DIR)/userland/szpontdesktop/include \
-	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-isystem $(SYSROOT_DIR)/usr/include
 
 .PHONY: all

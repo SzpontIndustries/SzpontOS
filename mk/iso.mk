@@ -39,16 +39,17 @@ $(BUILD_DIR)/initramfs.tar: $(KERNEL_ELF) limine-bin/BOOTX64.EFI mk/iso.mk \
                            scripts/verify_rootfs.py scripts/make_initramfs.py scripts/rescue_archive.py
 PACK_INITRAMFS = python3 scripts/make_initramfs.py "$(ROOTFS_DIR)" "$@" \
                  --kernel "$(KERNEL_ELF)" --efi limine-bin/BOOTX64.EFI
+include $(ROOT_DIR)/userland/test/profile.mk
+LEGACY_TEST_PATHS := $(foreach dir,bin usr/bin,$(addprefix $(ROOTFS_DIR)/$(dir)/,$(notdir $(USER_TEST_PROGS))))
 ifeq ($(PROFILE),cli)
 CLI_BINS := cat chmod chown date df dmesg hostname ifconfig kill login ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname
-CLI_TESTS := blockcheck compattest corecheck epolltest eventfdtest eventpollcheck ext2writecheck homecheck inotifytest kqueuetest processcheck ptytest sharedcheck shmtest signalfdtest sysfstest threadtest timerfdtest tmpfstest unixtest
-CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep free killall rename sudo passwd useradd userdel groupadd id) \
-               $(addprefix $(ROOTFS_DIR)/usr/tbin/,$(filter-out blockcheck,$(CLI_TESTS)))
+CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep free killall rename sudo passwd useradd userdel groupadd id)
 .PHONY: cli-rootfs
 cli-rootfs: $(SYSROOT_STAMP) ldso $(LDSO_OBJ)/host-ldconfig
 	@$(MAKE) -j$(JOBS) xkeyboard-config
-	@$(MAKE) -j$(JOBS) -C userland sh init szpontinstall
+	@$(MAKE) -j$(JOBS) -C userland sh init szpontinstall test
 	@$(MAKE) -j$(JOBS) -C userland/bin $(CLI_TARGETS) $(ROOTFS_DIR)/sbin/ldconfig
+	@rm -f $(LEGACY_TEST_PATHS)
 	@$(GENERATE_LD_CACHE)
 	@awk '$$1 == "serial" && $$4 == "onifdesktop" { $$4 = "on" } { print }' \
 		$(ROOTFS_SKELETON_DIR)/etc/ttys > $(ROOTFS_DIR)/etc/ttys
@@ -78,7 +79,7 @@ $(BUILD_DIR)/initramfs.tar: $(USERLAND_STAMP) $(ROOTFS_DIR)/etc/ld.so.cache $(MO
 	@chmod 755 $(ROOTFS_DIR)/var/empty 2>/dev/null || true
 	@if [ -d $(ROOTFS_SKELETON_DIR) ]; then cp -a $(ROOTFS_SKELETON_DIR)/. $(ROOTFS_DIR)/ 2>/dev/null || true; fi
 	@rm -f $(ROOTFS_DIR)/etc/rc.d/06_compatsmoke
-	@for name in $(notdir $(USER_TEST_PROGS)); do rm -f "$(ROOTFS_DIR)/bin/$$name" "$(ROOTFS_DIR)/usr/bin/$$name"; done
+	@rm -f $(LEGACY_TEST_PATHS)
 	@if [ -f $(ROOTFS_SKELETON_DIR)/etc/X11/app-defaults/XTerm ]; then \
 		cp -f $(ROOTFS_SKELETON_DIR)/etc/X11/app-defaults/XTerm $(ROOTFS_DIR)/usr/share/X11/app-defaults/XTerm; \
 		cp -f $(ROOTFS_SKELETON_DIR)/etc/X11/app-defaults/XTerm $(ROOTFS_DIR)/usr/share/X11/app-defaults/XTerm-color; \

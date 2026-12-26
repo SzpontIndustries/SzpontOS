@@ -1,11 +1,19 @@
 #ifndef INSTALL_GUI_CONTROLLER_H
 #define INSTALL_GUI_CONTROLLER_H
 
-#include "szpontinstall.h"
+#include <libszpontinstall/szpontinstall.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* Presentation only. The controller retains the original checked snapshot. */
+typedef struct {
+    const char *state, *action, *effects;
+    char checks[144], transaction[112];
+} install_gui_recovery_view_t;
+install_gui_recovery_view_t install_gui_describe(const install_recovery_t *snapshot);
+bool install_gui_filter(const void *native_event, unsigned long window, const char *path);
 
 #ifndef INSTALL_GUI_LOG
 #define INSTALL_GUI_LOG "/var/log/szpontinstall-gui.log"

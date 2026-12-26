@@ -10,7 +10,6 @@ SRCS := main.cpp ImageViewerWindow.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_VIEW := $(USER_CXXFLAGS) \
-	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-I$(ROOT_DIR)/third_party/stb \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \

@@ -5,10 +5,10 @@
 #include "install_record.h"
 #include "install_reinstall.h"
 #include "install_fresh.h"
-#include "../lib/libszpontaccounts/account_store.h"
-#include "../lib/libszpontinstall/install_identity.h"
-#include "../lib/libszpontinstall/install_library.h"
-#include "../lib/libszpontinstall/install_runtime.h"
+#include <libszpontaccounts/account_store.h>
+#include "install_identity.h"
+#include "install_library.h"
+#include "install_runtime.h"
 #include "install_crc32.h"
 #include <crypt.h>
 #include <dirent.h>

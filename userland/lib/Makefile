@@ -2,9 +2,14 @@
 ROOT_DIR ?= $(abspath ../..)
 include $(ROOT_DIR)/config.mk
 
-.PHONY: all libs
+include $(ROOT_DIR)/userland/lib/frameworks.mk
+.PHONY: all libs frameworks
 
 all: libs
 
-libs:
+frameworks: $(SDK_HEADERS) $(SDK_LIBS)
+
+libs: frameworks
+ifneq ($(PROFILE),cli)
 	@$(MAKE) -C libszpontui
+endif

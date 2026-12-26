@@ -161,7 +161,6 @@ X11_SYSROOT_ISYSTEM = [
     "-isystem", os.path.join(SYSROOT_INC, "libdrm"),
 ]
 X11_SYSROOT_I = [
-    "-I" + os.path.join(ROOT_DIR, "userland/lib/libszpontui/include"),
     "-I" + os.path.join(ROOT_DIR, "third_party/stb"),
     "-I" + SYSROOT_INC,
     "-I" + os.path.join(SYSROOT_INC, "freetype2"),
@@ -197,11 +196,13 @@ def args_for(rel_file, cc, cxx):
     if rel_file.startswith("userland/szpontdesktop/"):
         extra = ["-I" + os.path.join(ROOT_DIR, "userland/szpontdesktop/include")]
         return base + extra + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp
+    if rel_file.startswith("userland/test/"):
+        if rel_file.endswith(("/drmtest.c", "/mesadrmtest.c")):
+            extra = ["-I" + os.path.join(SYSROOT_INC, "libdrm")]
+        elif rel_file.endswith("/szpontui_demo.cpp"):
+            extra = X11_SYSROOT_ISYSTEM
+        return base + extra, comp
     if rel_file.startswith("userland/"):
-        # bin/, test/ (cpptest, szpontui_demo), init/, szpontlogin/,
-        # szponter/, szpontview/, szpontmon/ use the same UI
-        # include superset; harmless where unused, vital where needed
-        # (stb for makaljer, libdrm for drmtest, SzpontUI for desktops).
         return base + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp
     if rel_file.startswith("scripts/"):
         # *_regression.c unit-test kernel internals directly

@@ -1,6 +1,6 @@
 #ifndef SZPONT_ACCOUNT_EDIT_H
 #define SZPONT_ACCOUNT_EDIT_H
-#include "../lib/libszpontaccounts/account_store.h"
+#include <libszpontaccounts/account_store.h>
 
 typedef struct {
     const char *name, *full, *uid, *primary, *extra, *home, *shell;

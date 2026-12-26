@@ -1,7 +1,7 @@
 #ifndef SZPONT_INSTALL_RECORD_H
 #define SZPONT_INSTALL_RECORD_H
 #include "install_deploy.h"
-#include "../lib/libszpontinstall/install_identity.h"
+#include "install_identity.h"
 #include <crypt.h>
 #include <stddef.h>
 #include <string.h>
