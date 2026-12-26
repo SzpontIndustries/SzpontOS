@@ -108,6 +108,7 @@ WindowManager::~WindowManager() {
     while (!clients_.empty()) remove(*clients_.back(), false);
     if (check_window_) {
         for (const char *name : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
+                                 "_NET_CLIENT_LIST_STACKING",
                                  "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
                                  "_NET_CURRENT_DESKTOP"}) {
             XDeleteProperty(display_, root_, atom(name));
@@ -155,6 +156,7 @@ bool WindowManager::initialize() {
                     PropModeReplace, reinterpret_cast<const unsigned char *>(name), sizeof(name) - 1);
     std::vector<Atom> supported;
     for (const char *item : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
+                             "_NET_CLIENT_LIST_STACKING", "_NET_RESTACK_WINDOW",
                              "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
                               "_NET_CURRENT_DESKTOP", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
                               "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN",
@@ -348,16 +350,16 @@ ClientWindow *WindowManager::family_root(ClientWindow *window) const {
 
 ClientWindow *WindowManager::active_target(ClientWindow *window) const {
     if (!window) return nullptr;
-    // Prefer the newest modal branch, then descend even if children mapped first.
+    // Prefer the topmost modal branch, even when siblings have been restacked.
     for (;;) {
-        auto child = std::find_if(clients_.rbegin(), clients_.rend(), [&](const auto &entry) {
+        auto child = std::find_if(stacking_.rbegin(), stacking_.rend(), [&](auto *entry) {
             if (!entry->modal) return false;
             for (auto *p = entry->owner; p; p = p->owner)
                 if (p == window) return true;
             return false;
         });
-        if (child == clients_.rend()) break;
-        window = child->get();
+        if (child == stacking_.rend()) break;
+        window = *child;
     }
     return window;
 }
@@ -404,8 +406,21 @@ ClientWindow *WindowManager::manage(Window id) {
     XAddToSaveSet(display_, id);
     XSetWindowBorderWidth(display_, id, 0);
     XReparentWindow(display_, id, entry->frame, border, border + bar);
+    // A client lost before reparenting won't send DestroyNotify to the frame.
+    Window root, parent, *children = nullptr;
+    unsigned count = 0;
+    const bool attached = XQueryTree(display_, id, &root, &parent, &children, &count) && parent == entry->frame;
+    if (children) XFree(children);
+    if (!attached) {
+        XUngrabButton(display_, AnyButton, AnyModifier, id);
+        XSelectInput(display_, id, NoEventMask);
+        XRemoveFromSaveSet(display_, id);
+        XDestroyWindow(display_, entry->frame);
+        return nullptr;
+    }
     auto *client = entry.get();
     clients_.push_back(std::move(entry));
+    stacking_.push_back(client);
     refresh_relationships();
     configure(*client, geometry);
     XMapWindow(display_, id);
@@ -587,11 +602,33 @@ void WindowManager::publish_state(const ClientWindow &window) {
                     reinterpret_cast<const unsigned char *>(data), 2);
 }
 
+bool WindowManager::read_stack() {
+    Window root, parent, *children = nullptr;
+    unsigned count = 0;
+    if (!XQueryTree(display_, root_, &root, &parent, &children, &count)) return false;
+    std::unordered_map<Window, ClientWindow *> frames;
+    for (const auto &entry : clients_) frames.emplace(entry->frame, entry.get());
+    stacking_.clear();
+    for (unsigned i = 0; i < count; ++i) {
+        auto it = frames.find(children[i]);
+        if (it != frames.end()) stacking_.push_back(it->second);
+    }
+    if (children) XFree(children);
+    return true;
+}
+
 void WindowManager::refresh_properties() {
+    const bool have_stack = read_stack();
     std::vector<Window> ids;
     for (const auto &client : clients_) ids.push_back(client->client);
     XChangeProperty(display_, root_, atom("_NET_CLIENT_LIST"), XA_WINDOW, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(ids.data()), ids.size());
+    if (have_stack) {
+        ids.clear();
+        for (auto *entry : stacking_) ids.push_back(entry->client);
+        XChangeProperty(display_, root_, atom("_NET_CLIENT_LIST_STACKING"), XA_WINDOW, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(ids.data()), ids.size());
+    }
     Window active = focused_ ? focused_->client : None;
     XChangeProperty(display_, root_, atom("_NET_ACTIVE_WINDOW"), XA_WINDOW, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(&active), 1);
@@ -626,23 +663,77 @@ void WindowManager::place(ClientWindow &window, Placement placement) {
     if (previous != placement) publish_state(window);
 }
 
-void WindowManager::raise_family(ClientWindow *window) {
+std::vector<ClientWindow *> WindowManager::family_order(ClientWindow *window) const {
     // Parent before children, with the selected branch raised last at each level.
+    std::vector<ClientWindow *> order;
     std::vector<ClientWindow *> path;
     for (auto *p = window; p; p = p->owner) path.push_back(p);
     std::vector<ClientWindow *> pending{path.back()};
     while (!pending.empty()) {
         auto *parent = pending.back();
         pending.pop_back();
-        XRaiseWindow(display_, parent->frame);
+        order.push_back(parent);
         ClientWindow *preferred = nullptr;
         if (!path.empty() && parent == path.back()) {
             path.pop_back();
             if (!path.empty()) preferred = path.back();
         }
         if (preferred) pending.push_back(preferred);
-        for (auto it = clients_.rbegin(); it != clients_.rend(); ++it)
-            if ((*it)->owner == parent && it->get() != preferred) pending.push_back(it->get());
+        for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it)
+            if ((*it)->owner == parent && *it != preferred) pending.push_back(*it);
+    }
+    return order;
+}
+
+void WindowManager::raise_family(ClientWindow *window) {
+    for (auto *entry : family_order(window)) XRaiseWindow(display_, entry->frame);
+}
+
+void WindowManager::restack(ClientWindow &window, Window sibling, long mode) {
+    if (mode != Above && mode != Below && mode != TopIf && mode != BottomIf && mode != Opposite)
+        return;
+    auto *other = sibling ? find(sibling) : nullptr;
+    if ((sibling && !other) || other == &window) return;
+
+    auto *root = family_root(&window);
+    auto *other_root = family_root(other);
+    // When placing next to another family, don't split its transient chain.
+    // Conditional modes must instead test the exact requested sibling: let X
+    // evaluate visibility, shapes and overlap after any geometry changes.
+    if (other && other_root != root && (mode == Above || mode == Below)) {
+        for (auto *entry : stacking_) {
+            if (family_root(entry) != other_root) continue;
+            other = entry;
+            if (mode == Below) break;
+        }
+    }
+    XWindowChanges changes{};
+    changes.stack_mode = static_cast<int>(mode);
+    changes.sibling = other ? other->frame : None;
+    XConfigureWindow(display_, window.frame, CWStackMode | (other ? CWSibling : 0), &changes);
+
+    // Keep the requested frame at its server-selected position. Rebuild only
+    // its family around it, preserving sibling order and enforcing ownership.
+    if (other_root == root && !read_stack()) return;
+    align_family(window);
+    refresh_properties();
+}
+
+void WindowManager::align_family(ClientWindow &window) {
+    auto order = family_order(family_root(&window));
+    auto anchor = std::find(order.begin(), order.end(), &window);
+    if (anchor != order.end()) {
+        XWindowChanges changes{};
+        changes.stack_mode = Below;
+        for (auto it = anchor; it != order.begin(); --it) {
+            changes.sibling = (*it)->frame;
+            XConfigureWindow(display_, (*(it - 1))->frame, CWStackMode | CWSibling, &changes);
+        }
+        changes.stack_mode = Above;
+        for (auto it = anchor + 1; it != order.end(); ++it) {
+            changes.sibling = (*(it - 1))->frame;
+            XConfigureWindow(display_, (*it)->frame, CWStackMode | CWSibling, &changes);
+        }
     }
 }
 
@@ -702,8 +793,8 @@ void WindowManager::focus_previous() {
     auto item = std::find_if(recent_.begin(), recent_.end(), [](auto *window) { return !window->minimized; });
     if (item != recent_.end()) activate_window(*item);
     else {
-        for (auto &entry : clients_) {
-            if (!entry->minimized) { activate_window(entry.get()); return; }
+        for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it) {
+            if (!(*it)->minimized) { activate_window(*it); return; }
         }
         XSetInputFocus(display_, root_, RevertToPointerRoot, CurrentTime);
         refresh_properties();
@@ -885,6 +976,7 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
     const bool active = focused_ == &window;
     if (active) focused_ = nullptr;
     recent_.erase(std::remove(recent_.begin(), recent_.end(), &window), recent_.end());
+    stacking_.erase(std::remove(stacking_.begin(), stacking_.end(), &window), stacking_.end());
     if (!destroyed) {
         XSelectInput(display_, window.client, NoEventMask);
         XUngrabButton(display_, AnyButton, AnyModifier, window.client);
@@ -949,7 +1041,10 @@ bool WindowManager::handle_event(const XEvent &event) {
                 XWindowChanges changes{request.x, request.y, request.width, request.height,
                                        request.border_width, request.above, request.detail};
                 XConfigureWindow(display_, request.window, request.value_mask, &changes);
-            } else if (window->placement == Placement::Floating) {
+                return true;
+            }
+            if (window->placement == Placement::Floating &&
+                (request.value_mask & (CWX | CWY | CWWidth | CWHeight))) {
                 auto bounds = window->geometry;
                 if (request.value_mask & CWWidth) bounds.width = request.width;
                 if (request.value_mask & CWHeight) bounds.height = request.height;
@@ -957,11 +1052,14 @@ bool WindowManager::handle_event(const XEvent &event) {
                 if (request.value_mask & CWY) bounds.y = request.y - title_height(*window) - border_thickness(*window);
                 configure(*window, constrain(*window, bounds));
             } else notify_geometry(*window);
+            if (request.value_mask & CWStackMode)
+                restack(*window, (request.value_mask & CWSibling) ? request.above : None, request.detail);
             return true;
         }
         case DestroyNotify: {
+            if (event.xdestroywindow.send_event) break;
             if (auto *window = find(event.xdestroywindow.window)) {
-                if (event.xdestroywindow.window == window->client) remove(*window, true);
+                remove(*window, true);
                 return true;
             }
             break;
@@ -1045,10 +1143,9 @@ bool WindowManager::handle_event(const XEvent &event) {
                     if (family_root(focused_) == root) activate_window(focused_);
                     else {
                         set_minimized(root, root->minimized);
-                        if (!root->minimized) {
-                            raise_family(active_target(window));
-                            if (focused_) raise_family(focused_);
-                        }
+                        // A late WM_TRANSIENT_FOR can join an iconic family.
+                        // Repair it in place without raising it over other apps.
+                        align_family(*root);
                         refresh_properties();
                     }
                     return true;
@@ -1070,6 +1167,8 @@ bool WindowManager::handle_event(const XEvent &event) {
             auto *window = find(message.window);
             if (!window || message.format != 32) break;
             if (message.message_type == atom("_NET_ACTIVE_WINDOW")) activate_window(window);
+            else if (message.message_type == atom("_NET_RESTACK_WINDOW"))
+                restack(*window, static_cast<uint32_t>(message.data.l[1]), message.data.l[2]);
             else if (message.message_type == atom("_NET_CLOSE_WINDOW")) close_window(window, message.data.l[0]);
             else if (message.message_type == atom("WM_CHANGE_STATE") && message.data.l[0] == IconicState)
                 minimize_window(window);

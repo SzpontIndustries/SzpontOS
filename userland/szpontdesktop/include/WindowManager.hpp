@@ -94,6 +94,10 @@ private:
     void read_identity(ClientWindow &window);
     void read_normal_hints(ClientWindow &window);
     void refresh_properties();
+    bool read_stack();
+    void restack(ClientWindow &window, Window sibling, long mode);
+    void align_family(ClientWindow &window);
+    std::vector<ClientWindow *> family_order(ClientWindow *window) const;
     void refresh_relationships();
     ClientWindow *active_target(ClientWindow *window) const;
     void raise_family(ClientWindow *window);
@@ -120,6 +124,7 @@ private:
     SzpontUI::Rect workarea_;
     DesktopConfig config_;
     std::vector<std::unique_ptr<ClientWindow>> clients_;
+    std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
     std::vector<ClientWindow *> recent_;
     ClientWindow *focused_{nullptr};
     ClientWindow *dragging_{nullptr};
