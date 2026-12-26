@@ -84,6 +84,7 @@ void TextArea::reveal_cursor() {
 void TextArea::move(size_t position, bool extend) {
     cursor_ = std::min(text_.size(), position);
     if (!extend) anchor_ = cursor_;
+    else if (!dragging_) publish_primary();
     reveal_cursor();
     update();
     on_cursor();
@@ -131,6 +132,13 @@ void TextArea::redo() {
     undo_.push_back(std::move(edit));
 }
 
+void TextArea::publish_primary() {
+    if (anchor_ == cursor_ || !window()) return;
+    auto start = std::min(anchor_, cursor_), end = std::max(anchor_, cursor_);
+    X11Backend::instance().copy_text(window()->backend_handle(), text_.substr(start, end - start),
+                                     X11Backend::Channel::Primary);
+}
+
 bool TextArea::copy() {
     if (anchor_ == cursor_ || !window()) return false;
     auto start = std::min(anchor_, cursor_), end = std::max(anchor_, cursor_);
@@ -142,14 +150,19 @@ void TextArea::cut() {
 }
 
 void TextArea::paste() {
-    if (!window()) return;
+    request_paste(false);
+}
+
+void TextArea::request_paste(bool primary) {
+    if (!window() || !is_enabled()) return;
+    set_focus();
     auto weak = weak_from_this();
     X11Backend::instance().paste_text(window()->backend_handle(), [weak, anchor = anchor_, cursor = cursor_, revision = edit_revision_](X11Backend::PasteResult contents) {
         auto area = std::dynamic_pointer_cast<TextArea>(weak.lock());
-        if (contents && !contents->empty() && area && area->is_enabled() &&
+        if (contents && !contents->empty() && area && area->is_enabled() && area->is_focused() &&
             area->edit_revision_ == revision && area->anchor_ == anchor && area->cursor_ == cursor)
             area->replace_selection(*contents);
-    });
+    }, this, primary ? X11Backend::Channel::Primary : X11Backend::Channel::Clipboard);
 }
 
 bool TextArea::find_next(std::string_view query) {
@@ -220,17 +233,33 @@ size_t TextArea::hit(Point point) const {
 }
 
 void TextArea::on_mouse_down(MouseEvent &event) {
+    if (event.button() == MouseButton::Middle) {
+        dragging_ = false;
+        move(hit(event.pos()), false);
+        request_paste(true);
+        event.accept();
+        return;
+    }
     if (event.button() != MouseButton::Left) return;
     set_focus();
-    move(hit(event.pos()), event.modifiers().shift);
     dragging_ = true;
+    move(hit(event.pos()), event.modifiers().shift);
 }
 
 void TextArea::on_mouse_move(MouseEvent &event) {
     if (dragging_) move(hit(event.pos()), true);
 }
 
-void TextArea::on_mouse_up(MouseEvent &) { dragging_ = false; }
+void TextArea::on_mouse_up(MouseEvent &event) {
+    if (!dragging_ || event.button() != MouseButton::Left) return;
+    dragging_ = false;
+    publish_primary();
+}
+
+void TextArea::on_focus_out(Event &) {
+    dragging_ = false;
+    X11Backend::instance().cancel_pastes(this);
+}
 
 void TextArea::on_mouse_wheel(MouseEvent &event) {
     long first = static_cast<long>(first_row_) + event.wheel() * 3;

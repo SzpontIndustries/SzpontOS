@@ -67,6 +67,8 @@ protected:
     void on_focus_out(SzpontUI::Event &event) override;
 
 private:
+    void publish_selection(SzpontUI::X11Backend::Channel channel);
+    void request_paste(SzpontUI::X11Backend::Channel channel);
     struct ViewState {
         std::shared_ptr<TerminalSession> session{std::make_shared<TerminalSession>()};
         std::vector<SearchMatch> matches;

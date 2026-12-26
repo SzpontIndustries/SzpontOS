@@ -31,6 +31,7 @@ protected:
     void on_mouse_up(MouseEvent &event) override;
     void on_mouse_wheel(MouseEvent &event) override;
     void on_key_down(KeyEvent &event) override;
+    void on_focus_out(Event &) override;
 
 private:
     struct Edit {
@@ -40,6 +41,8 @@ private:
     };
     void replace(size_t from, size_t to, std::string_view contents);
     void replace_selection(std::string_view contents);
+    void publish_primary();
+    void request_paste(bool primary);
     void move(size_t position, bool extend);
     void index_lines();
     void reveal_cursor();

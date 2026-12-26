@@ -442,28 +442,40 @@ void TerminalWidget::reset_zoom() {
 }
 
 void TerminalWidget::copy_selection() {
+    publish_selection(X11Backend::Channel::Clipboard);
+}
+
+void TerminalWidget::publish_selection(X11Backend::Channel channel) {
     if (mode_ == Mode::Preview || !window()) return;
     const auto &sel = state_.session->selection();
     if (!sel.active) return;
     auto text = state_.session->extract_text(sel.anchor, sel.end);
     if (!text.empty()) {
-        show_toast(X11Backend::instance().copy_text(window()->backend_handle(), text) ? "Copied" : "Copy failed");
+        bool copied = X11Backend::instance().copy_text(window()->backend_handle(), text, channel);
+        if (channel == X11Backend::Channel::Clipboard) show_toast(copied ? "Copied" : "Copy failed");
     }
 }
 
 void TerminalWidget::paste_clipboard() {
+    request_paste(X11Backend::Channel::Clipboard);
+}
+
+void TerminalWidget::request_paste(X11Backend::Channel channel) {
     if (mode_ == Mode::Preview || !window() || closing()) return;
     auto session = state_.session;
     std::weak_ptr<TerminalSession> weak = session;
     X11Backend::instance().paste_text(window()->backend_handle(),
-        [weak, widget = weak_from_this(), framed = session->bracketed_paste()](X11Backend::PasteResult text) {
+        [weak, widget = weak_from_this(), framed = session->bracketed_paste(), channel,
+         tracking = session->mouse_tracking(), alternate = session->alt_screen()](X11Backend::PasteResult text) {
             auto self = std::dynamic_pointer_cast<TerminalWidget>(widget.lock());
             auto s = weak.lock();
-            if (!self || !s || !s->alive() || s->closing() || self->state_.session != s) return;
+            if (!self || !self->is_focused() || !s || !s->alive() || s->closing() || self->state_.session != s) return;
+            if (channel == X11Backend::Channel::Primary &&
+                (!text || tracking != s->mouse_tracking() || alternate != s->alt_screen())) return;
             if (!text) self->show_toast("Paste failed (clipboard limit: 8 MiB)");
             else if (framed != s->bracketed_paste()) self->show_toast("Paste cancelled: terminal mode changed");
             else s->paste(*text);
-        }, session.get());
+        }, session.get(), channel);
 }
 
 void TerminalWidget::clear_active() {
@@ -806,7 +818,8 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     }
 
     if (event.button() == MouseButton::Middle) {
-        paste_clipboard();
+        if (grid_rect_.contains(event.pos())) request_paste(X11Backend::Channel::Primary);
+        event.accept();
         return;
     }
 
@@ -849,6 +862,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
         sess.selection() = {coord, coord, false};
         selecting_ = true;
     }
+    if (!selecting_) publish_selection(X11Backend::Channel::Primary);
     update();
 }
 
@@ -903,14 +917,7 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
     dragging_scrollbar_ = false;
     if (selecting_) {
         selecting_ = false;
-        const auto &sel = state_.session->selection();
-        if (sel.active) {
-            auto text = state_.session->extract_text(sel.anchor, sel.end);
-            if (!text.empty()) {
-                X11Backend::instance().copy_text(window()->backend_handle(), text);
-            }
-        }
-        return;
+        publish_selection(X11Backend::Channel::Primary);
     }
 }
 
@@ -1013,6 +1020,8 @@ void TerminalWidget::on_focus_in(Event &) {
 }
 
 void TerminalWidget::on_focus_out(Event &) {
+    selecting_ = false;
+    X11Backend::instance().cancel_pastes(state_.session.get());
     update();
 }
 

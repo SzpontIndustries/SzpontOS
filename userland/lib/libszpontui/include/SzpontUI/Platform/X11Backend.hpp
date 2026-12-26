@@ -70,8 +70,11 @@ public:
     void set_app_id(void *handle, const std::string &id);
     using PasteResult = std::optional<std::string>;
     using PasteCallback = std::function<void(PasteResult)>;
+    enum class Channel { Clipboard, Primary };
     bool copy_text(void *handle, const std::string &text);
+    bool copy_text(void *handle, const std::string &text, Channel channel);
     void paste_text(void *handle, PasteCallback callback, const void *recipient = nullptr);
+    void paste_text(void *handle, PasteCallback callback, const void *recipient, Channel channel);
     struct SelectionData {
         Window_X11 owner{};
         std::string format, bytes;
@@ -148,24 +151,28 @@ private:
     int randr_event_{-1};
     XID display_atom_{};
     unsigned long clipboard_{0}, utf8_{0}, targets_{0}, clipboard_data_{0}, incr_{0};
-    Window_X11 clipboard_owner_{0};
     unsigned long mime_utf8_{0}, plain_{0}, text_atom_{0};
     using Clock = std::chrono::steady_clock;
     using Snapshot = std::shared_ptr<const std::string>;
-    Window_X11 publisher_{};
+    struct Offer {
+        Window_X11 owner{}, publisher{};
+        std::map<XID, Snapshot> formats;
+    } clipboard_offer_, primary_offer_;
+    Offer &offer(XID selection);
+    void release_selection(XID selection);
     std::function<void()> selection_cleared_;
     XID cut_lock_{};
     XID manager_atom_{}, save_atom_{}, save_manager_{}, save_property_{};
     bool text_offer_{};
     Clock::time_point save_deadline_{};
     std::vector<XID> file_targets_;
-    bool publish_text(XID publisher, std::string text, XID source = 0, XID requestor = 0, XID time = 0);
-    std::map<XID, Snapshot> formats_;
+    bool publish_text(XID selection, XID publisher, std::string text, XID source = 0, XID requestor = 0, XID time = 0);
     using Preferences = std::vector<std::pair<XID, std::string>>;
     Preferences text_preferences() const;
-    void request_data(XID window, Preferences preferences, SelectionCallback callback,
+    void request_data(XID selection, XID window, Preferences preferences, SelectionCallback callback,
                       const void *recipient, bool text, XID source = 0);
     struct Incoming {
+        XID selection;
         Window_X11 window, owner;
         const void *recipient;
         SelectionCallback callback;
@@ -178,6 +185,7 @@ private:
         Clock::time_point deadline;
     };
     struct Outgoing {
+        XID selection;
         Snapshot bytes;
         unsigned long type;
         size_t offset;
@@ -189,9 +197,9 @@ private:
     std::map<Window_X11, Incoming> incoming_;
     Clock::time_point owner_check_{};
     void finish_paste(Window_X11 id, PasteResult result = std::nullopt);
+    void cancel_window_pastes(XID window, bool text_only = false);
     void receive_property(Window_X11 id);
     void stop_send(TransferKey key);
-    void release_clipboard();
     bool clipboard_event(const union _XEvent &event);
     std::map<Window_X11, X11WindowData*> windows_;
     RawEventFilter raw_event_filter_;

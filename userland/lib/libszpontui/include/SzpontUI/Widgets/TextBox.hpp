@@ -29,6 +29,8 @@ public:
 protected:
     void on_paint(Painter &painter) override;
     void on_mouse_down(MouseEvent &event) override;
+    void on_mouse_move(MouseEvent &event) override;
+    void on_mouse_up(MouseEvent &event) override;
     void on_key_down(KeyEvent &event) override;
     void on_focus_in(Event &event) override;
     void on_focus_out(Event &event) override;
@@ -39,6 +41,11 @@ private:
     bool is_password_{false};
     size_t cursor_pos_{0};
     void insert(std::string_view text);
+    size_t hit(int x) const;
+    void publish_primary();
+    void request_paste(bool primary);
+    bool dragging_{false};
+    int scroll_x_{0};
     size_t anchor_{0};
     bool cursor_visible_{true};
     uint64_t edit_revision_{0};
