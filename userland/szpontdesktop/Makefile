@@ -10,7 +10,7 @@ SRCS := src/main.cpp src/ClipboardManager.cpp src/Config.cpp src/Shell.cpp \
 	src/Wallpaper.cpp src/WindowManager.cpp src/XdgApp.cpp
 OBJS := $(patsubst src/%.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
-CXXFLAGS_DESKTOP := $(USER_CXXFLAGS) \
+CXXFLAGS_DESKTOP := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 	-Iinclude \
 	-I$(ROOT_DIR)/third_party/stb \
 	-I$(SYSROOT_DIR)/usr/include \
@@ -22,18 +22,17 @@ CXXFLAGS_DESKTOP := $(USER_CXXFLAGS) \
 
 all: $(TARGET_BIN) $(SYMLINK_BIN)
 
-$(BUILD_OBJ_DIR)/main.o: $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
 $(TARGET_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libX11.so
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
 
-$(BUILD_OBJ_DIR)/%.o: src/%.cpp | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
+$(BUILD_OBJ_DIR)/%.o: src/%.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@mkdir -p $(BUILD_OBJ_DIR)
 	@echo "  [CXX-SZPONTDESKTOP] $<"
-	@$(CXX) $(CXXFLAGS_DESKTOP) -MMD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
+	@$(CXX) $(CXXFLAGS_DESKTOP) -MD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
 
-$(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
+$(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTDESKTOP] $@"

@@ -111,7 +111,7 @@ def invalid_manifests():
                   'bin/sh/child', 'lib/libpthread.so/child', 'etc/fstab', 'etc/szpontinstall.commit',
                   'etc/szpontinstall.manifest', 'var/lib/xkb/server-0.xkm', 'var/log/Xorg.0.log'):
         yield None, [(name, 'd')]
-    for name in ('bin/init', 'bin/login', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so', 'etc/rc', 'etc/ttys'):
+    for name in ('bin/init', 'bin/login', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontaccounts.so', 'lib/libszpontinstall.so', 'etc/rc', 'etc/ttys'):
         yield name, []
         yield name, [(name, 'd')]
     yield 'bin/init', [('bin/init', 'l')]
@@ -137,38 +137,47 @@ class InstallerPayload(unittest.TestCase):
         for name in layout.REQUIRED_DIRS:
             (root / name).mkdir(parents=True, exist_ok=True)
         for name in layout.REQUIRED_CONFIGS + layout.DESKTOP_ASSETS + [
-                'etc/ttys', 'etc/rc.shutdown', 'etc/fstab', 'etc/rc.d/01_mountcritlocal']:
+                'etc/ld.so.cache', 'etc/ttys', 'etc/rc.shutdown', 'etc/fstab', 'etc/rc.d/01_mountcritlocal']:
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text('live settings\n')
         for name in layout.REQUIRED_LIBRARIES + layout.REQUIRED_BINARIES:
             (root / name).parent.mkdir(parents=True, exist_ok=True)
 
-        # Real DT_NEEDED, resolved through two guest links into /usr/lib.
+        # Real DT_NEEDED, resolved through two guest links within the CLI runtime.
         cc = ['cc', '-nostdlib', '-shared', '-x', 'c', '/dev/null']
-        subprocess.run([*cc, '-Wl,-soname,extra.so', '-o', root / 'usr/lib/extra.so.1'], check=True)
+        subprocess.run([*cc, '-Wl,-soname,extra.so', '-o', root / 'lib/extra.so.1'], check=True)
         (root / 'lib/extra.so').symlink_to('alias')
-        (root / 'lib/alias').symlink_to('/usr/lib/extra.so.1')
+        (root / 'lib/alias').symlink_to('/lib/extra.so.1')
         subprocess.run([*cc, '-o', self.kernel], check=True)
-        for name in layout.REQUIRED_BINARIES + layout.REQUIRED_LIBRARIES + [
-                'bin/df', 'bin/umount', 'bin/poweroff', 'bin/reboot']:
+        subprocess.run([*cc, '-Wl,-e,0x1000', '-o', root / layout.INTERPRETER], check=True)
+        for name in layout.REQUIRED_LIBRARIES + [n for n in layout.DESKTOP_ASSETS if n.endswith('.so')]:
             shutil.copy(self.kernel, root / name)
-        subprocess.run([*cc, '-Wl,--no-as-needed', '-x', 'none', root / 'usr/lib/extra.so.1',
+        program = base / 'program'
+        subprocess.run(['cc', '-static', '-nostdlib', '-x', 'c', '-', '-o', program],
+                       input='int _start(void) { return 0; }', text=True, check=True)
+        for name in layout.REQUIRED_BINARIES + ['usr/bin/env', 'usr/bin/head', 'usr/bin/grep', 'sbin/ldconfig',
+                'bin/df', 'bin/umount', 'bin/poweroff', 'bin/reboot']:
+            shutil.copy(program, root / name)
+        subprocess.run([*cc, '-Wl,--no-as-needed', '-x', 'none', root / 'lib/extra.so.1',
                         '-o', root / 'lib/libc.so'], check=True)
         self.engine = root / 'lib/libszpontinstall.so'
         api = ('install_run', 'install_run_checked', 'install_preview', 'install_enumerate',
-               'install_stage_name', 'install_progress_due')
+               'install_stage_name', 'install_progress_due', 'install_gpt_validate')
         subprocess.run(['cc', '-shared', '-nostdlib', '-fPIC', '-Wl,-soname,libszpontinstall.so',
                         '-x', 'c', '-', '-o', self.engine], check=True, text=True,
                        input=''.join(f'void {name}(void) {{}}\n' for name in api))
         for suffix, symbol in zip(('', '-gui'), api):
             self.link_client(suffix, symbol)
-        for name in ('lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so', 'usr/lib/extra.so.1'):
+        self.link_client('', 'install_gpt_validate', destination='bin/init')
+        for name in (layout.INTERPRETER, 'lib/libc.so', 'lib/libm.so', 'lib/libszpontaccounts.so',
+                     'lib/libszpontinstall.so', 'lib/extra.so.1'):
             (root / name).chmod(0o755)
 
-    def link_client(self, suffix, symbol, *extra):
-        subprocess.run(['cc', '-nostdlib', '-x', 'c', '-', '-x', 'none', self.engine,
-                        '-Wl,--no-as-needed', *extra, '-o', self.root / f'usr/bin/szpontinstall{suffix}'],
+    def link_client(self, suffix, symbol, *extra, destination=None):
+        subprocess.run(['cc', '-nostdlib', f'-Wl,--dynamic-linker=/{layout.INTERPRETER}',
+                        '-x', 'c', '-', '-x', 'none', self.engine,
+                        '-Wl,--no-as-needed', *extra, '-o', self.root / (destination or f'usr/bin/szpontinstall{suffix}')],
                        input=f'extern void {symbol}(void); void _start(void) {{ {symbol}(); }}',
                        text=True, check=True)
 
@@ -247,9 +256,9 @@ class InstallerPayload(unittest.TestCase):
                 self.assertEqual(host.read_bytes()[257:265], b'ustar\x0000')
                 with tarfile.open(host) as rescue:
                     for name in ('bin/init', 'bin/sh', 'bin/mount', 'bin/umount', 'etc/rc',
-                                 'lib/libc.so', 'lib/libm.so', 'usr/lib/extra.so.1'):
+                                 'lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so', 'lib/extra.so.1'):
                         self.assertGreater(rescue.getmember(name).size, 0)
-                    self.assertEqual(rescue.getmember('lib/extra.so').linkname, '/usr/lib/extra.so.1')
+                    self.assertEqual(rescue.getmember('lib/extra.so').linkname, '/lib/extra.so.1')
                     self.assertIn(b'/bin/sh', rescue.extractfile('etc/ttys').read())
                     self.assertIn(b'x11_enable="NO"', rescue.extractfile('etc/rc.conf').read())
                     self.assertNotIn('usr/bin/szpontinstall', rescue.getnames())
@@ -283,7 +292,7 @@ class InstallerPayload(unittest.TestCase):
 
         # The full tree resolves this link, but CLI excludes its target.
         (self.root / 'lib/libm.so').unlink()
-        (self.root / 'lib/libm.so').symlink_to('/usr/lib/extra.so.1')
+        (self.root / 'lib/libm.so').symlink_to('/usr/lib/libX11.so')
         members = self.archive_members()
         deployment_manifest(self.root, members)
         with self.assertRaisesRegex(ValueError, 'lib/libm.so.*missing target'):
@@ -360,7 +369,7 @@ class InstallerPayload(unittest.TestCase):
         (self.root / 'szpontinstall').mkdir()
         with self.assertRaisesRegex(RuntimeError, 'Reserved installer path'):
             self.package(True)
-        (self.root / 'usr/lib/extra.so.1').unlink()
+        (self.root / 'lib/extra.so.1').unlink()
         with self.assertRaisesRegex(RuntimeError, 'missing DT_NEEDED library extra.so'):
             installer_payload(self.root, self.kernel, self.efi)
         self.efi.unlink()

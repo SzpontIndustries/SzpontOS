@@ -6,7 +6,7 @@ TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szpontlogin
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontlogin
 BUILD_OBJ := $(BUILD_DIR)/userland/szpontlogin/main.o
 
-CXXFLAGS_LOGIN := $(USER_CXXFLAGS) \
+CXXFLAGS_LOGIN := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
@@ -21,12 +21,12 @@ $(BUILD_DIR)/userland/szpontlogin:
 
 $(TARGET_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libX11.so
 
-$(BUILD_OBJ): main.cpp $(ROOT_DIR)/userland/lib/libszpontsession/login_session.h $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
+$(BUILD_OBJ): main.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
 	@mkdir -p $(BUILD_DIR)/userland/szpontlogin
 	@echo "  [CXX-SZPONTLOGIN] $<"
-	@$(CXX) $(CXXFLAGS_LOGIN) -MMD -MP -MF $(BUILD_DIR)/userland/szpontlogin/main.d -c $< -o $@
+	@$(CXX) $(CXXFLAGS_LOGIN) -MD -MP -MF $(BUILD_DIR)/userland/szpontlogin/main.d -c $< -o $@
 
-$(TARGET_BIN): $(BUILD_OBJ) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
+$(TARGET_BIN): $(BUILD_OBJ) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTLOGIN] $@"

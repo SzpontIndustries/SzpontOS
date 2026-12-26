@@ -11,8 +11,8 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
-#include <libszpontinstall/install_gpt_io.h>
-#include <libszpontinstall/install_ext2.h>
+#include <SzpontInstall/install_gpt_io.h>
+#include <SzpontInstall/install_ext2.h>
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "FAIL line %d: %s (errno=%d)\n", __LINE__, #expr, errno); return 1; } } while (0)
 

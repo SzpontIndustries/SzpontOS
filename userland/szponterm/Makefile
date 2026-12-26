@@ -10,7 +10,7 @@ BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szponterm
 SRCS := main.cpp TerminalSession.cpp TerminalWidget.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
-CXXFLAGS_TERM := $(USER_CXXFLAGS) \
+CXXFLAGS_TERM := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
@@ -20,15 +20,14 @@ CXXFLAGS_TERM := $(USER_CXXFLAGS) \
 
 all: $(TARGET_BIN) $(SYMLINK_BIN)
 
-$(BUILD_OBJ_DIR)/TerminalSession.o: $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
 
-$(BUILD_OBJ_DIR)/%.o: %.cpp | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
+$(BUILD_OBJ_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@mkdir -p $(BUILD_OBJ_DIR)
 	@echo "  [CXX-SZPONTERM] $<"
-	@$(CXX) $(CXXFLAGS_TERM) -MMD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
+	@$(CXX) $(CXXFLAGS_TERM) -MD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
 
 $(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(SYSROOT_DIR)$(LDSO_PATH)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin

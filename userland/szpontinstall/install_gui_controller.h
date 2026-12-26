@@ -1,7 +1,7 @@
 #ifndef INSTALL_GUI_CONTROLLER_H
 #define INSTALL_GUI_CONTROLLER_H
 
-#include <libszpontinstall/szpontinstall.h>
+#include <SzpontInstall/szpontinstall.h>
 
 #ifdef __cplusplus
 extern "C" {

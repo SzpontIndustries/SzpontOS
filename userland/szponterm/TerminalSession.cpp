@@ -1,5 +1,5 @@
 #include "TerminalSession.hpp"
-#include <libszpontsession/session_settings.h>
+#include <SzpontSession/session_settings.h>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <wctype.h>
 #include <algorithm>

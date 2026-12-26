@@ -206,6 +206,10 @@ static install_gui_controller_t *begin(install_profile_t selected) {
         assert(!strcmp(u.outcome, "Disk unchanged. Cleanup: not needed."));
         if (preflight == PASS) {
             assert(!strcmp(u.preview.status, "Preflight passed. Disk unchanged."));
+            static install_account_t account;
+            if (!account.name[0])
+                assert(!install_account_prepare(&account, "tester", "Test User", "test account", "test account"));
+            assert(install_gui_account(c, &account));
         } else {
             const char *reason = u.preview.status;
             if (u.preview.stale) assert(!strcmp(reason, "Inventory changed. Refresh and select again."));

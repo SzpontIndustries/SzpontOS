@@ -131,12 +131,12 @@ def verify_elf_tree(root, members=None):
 
 def verify_installer(root, cli):
     library = f'lib/{INSTALL_LIBRARY}'
-    clients = {'usr/bin/szpontinstall': 'install_run'}
+    clients = {'usr/bin/szpontinstall': 'install_run', 'bin/init': 'install_gpt_validate'}
     if not cli:
         clients.update({'usr/bin/szpontinstall-gui': 'install_run_checked'})
     for name in (library, *clients):
         needed, info = read_dynamic(name, target_path(root, name), symbols=True)
-        if name in (library, 'usr/bin/szpontinstall'):
+        if name in (library, 'usr/bin/szpontinstall', 'bin/init'):
             allowed = {'libc.so', 'libm.so', 'libszpontaccounts.so'}
             if name != library:
                 allowed.add(INSTALL_LIBRARY)
@@ -148,7 +148,7 @@ def verify_installer(root, cli):
                 raise RuntimeError(f'/{name}: expected SONAME {INSTALL_LIBRARY}')
             exports = set(re.findall(r'FUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+(\w+)', info))
             required = {'install_run', 'install_run_checked', 'install_preview', 'install_enumerate',
-                        'install_progress_due', 'install_stage_name'}
+                        'install_progress_due', 'install_stage_name', 'install_gpt_validate'}
             invalid = (required - exports) | (exports & {'main', 'install_interactive'})
             if invalid:
                 raise RuntimeError(f'/{name}: invalid installer exports: {sorted(invalid)}')

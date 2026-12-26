@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_gui_controller.h"
 #include "install_gui_log.h"
-#include <libszpontinstall/install_recovery.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>

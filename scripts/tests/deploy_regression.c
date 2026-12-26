@@ -220,10 +220,10 @@ static int mock_sync(int fd) {
 #define umount(path) mock_umount()
 #define fsync mock_sync
 #define mkdir mock_mkdir
-#include "userland/lib/libszpontinstall/install_boot.h"
+#include <SzpontInstall/install_boot.h>
 #define read test_read
 #define write test_write
-#include "userland/lib/libszpontinstall/install_deploy.c"
+#include "userland/lib/libszpontinstall/src/install_deploy.c"
 #undef write
 #undef read
 #undef fstat
@@ -233,7 +233,7 @@ static int mock_sync(int fd) {
 #undef umount
 #undef fsync
 #undef mkdir
-#include "userland/lib/libszpontinstall/install_preview.h"
+#include <SzpontInstall/install_preview.h>
 #include "userland/szpontinstall/install_gui_controller.h"
 
 int installer_main(int argc, char **argv);
@@ -1186,17 +1186,17 @@ int main(int argc, char **argv) {
     assert(!valid_entry(m, 1));
     m->entries[0] = first;
     assert(!mkdir("target", 0700));
-    assert(!populate(m, "live", "target", false, NULL, NULL));
-    assert(!populate(m, "live", "target", true, NULL, NULL));
+    assert(!populate(m, "live", "target", false, false, NULL, NULL));
+    assert(!populate(m, "live", "target", true, false, NULL, NULL));
     metadata_tests(m);
     commit_tests(m);
     int fd = open("target/bin/sh", O_WRONLY);
     assert(fd >= 0 && write(fd, "!", 1) == 1 && !close(fd));
-    assert(populate(m, "live", "target", true, NULL, NULL) < 0);
+    assert(populate(m, "live", "target", true, false, NULL, NULL) < 0);
     short_write = 1;
     assert(stream(lookup(m, m->count, "bin/sh"), "live/bin/sh", "partial") < 0);
     assert(!mkdir("unsafe", 0700) && !symlink("../live/bin", "unsafe/bin"));
-    assert(populate(m, "live", "unsafe", false, NULL, NULL) < 0);
+    assert(populate(m, "live", "unsafe", false, false, NULL, NULL) < 0);
     free(m);
     puts("PASS deployment: metadata, streaming, corruption, capacity, short write and path isolation");
     return 0;

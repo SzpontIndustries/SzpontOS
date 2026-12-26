@@ -2,9 +2,9 @@ ACCOUNTS_SO := $(ROOTFS_DIR)/lib/libszpontaccounts.so
 ACCOUNTS_DIR := $(BUILD_DIR)/userland/lib/libszpontaccounts
 ACCOUNTS_OBJS := $(addprefix $(ACCOUNTS_DIR)/,account_store.o install_accounts.o)
 
-$(ACCOUNTS_DIR)/%.o: $(ROOT_DIR)/userland/lib/libszpontaccounts/%.c | $(SYSROOT_STAMP)
+$(ACCOUNTS_DIR)/%.o: $(ROOT_DIR)/userland/lib/libszpontaccounts/%.c $(FRAMEWORK_DIR)/libszpontaccounts/accounts.mk | $(ACCOUNT_HEADERS)
 	@mkdir -p $(@D)
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(@:.o=.d) -isystem $(SYSROOT_DIR)/usr/include -c $< -o $@
+	@$(CC) $(filter-out -MMD,$(USER_CFLAGS)) -MD -MP -MF $(@:.o=.d) -isystem $(SYSROOT_DIR)/usr/include -c $< -o $@
 
 $(ACCOUNTS_SO): $(ACCOUNTS_OBJS) | $(LIBC_SO)
 	@mkdir -p $(@D)

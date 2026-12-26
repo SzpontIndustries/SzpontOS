@@ -1,5 +1,5 @@
 #include "Shell.hpp"
-#include <libszpontsession/session_clock.hpp>
+#include <SzpontSession/session_clock.hpp>
 #include "RoundedShape.hpp"
 #include "WindowManager.hpp"
 #include <X11/keysym.h>

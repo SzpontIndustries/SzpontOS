@@ -3,7 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
-#include <libszpontsession/session_settings.h>
+#include <SzpontSession/session_settings.h>
 #include "XdgApp.hpp"
 #include <cerrno>
 #include <X11/keysym.h>

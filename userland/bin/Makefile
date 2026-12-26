@@ -108,14 +108,14 @@ symlinks: $(BIN_PROGS) $(USR_BIN_PROGS)
 	@chmod 4755 $(ROOTFS_DIR)/usr/bin/sudo $(ROOTFS_DIR)/usr/bin/passwd $(ROOTFS_DIR)/bin/su
 
 ACCOUNT_TOOLS := $(addprefix $(ROOTFS_DIR)/usr/bin/,passwd useradd userdel groupadd)
-include $(ROOT_DIR)/userland/lib/libszpontaccounts/accounts.mk
+include $(ROOT_DIR)/userland/lib/frameworks.mk
 $(ACCOUNT_TOOLS): $(BUILD_DIR)/userland/bin/account_edit.o $(ACCOUNTS_SO)
 
 # Compile standard utility objects
-$(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/userland/bin/%.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
+$(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/userland/bin/%.c | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
 	@mkdir -p $(BUILD_DIR)/userland/bin
 	@echo "  [CC]  $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/$*.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
+	@$(CC) $(filter-out -MMD,$(USER_CFLAGS)) -MD -MP -MF $(BUILD_DIR)/userland/bin/$*.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
 
 $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/bin:
 	@mkdir -p $@
@@ -174,14 +174,11 @@ $(ROOTFS_DIR)/usr/bin/szpontdetected: $(BUILD_DIR)/userland/bin/szpontdetected.o
 	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lXext -lX11 -lxcb -lXau -lXdmcp -lm -lc -o $@
 	@chmod +x $@
 
-$(BUILD_DIR)/userland/bin/login.o $(BUILD_DIR)/userland/bin/startx.o: \
-    $(ROOT_DIR)/userland/lib/libszpontsession/login_session.h $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
-
 # X11 Session Launcher (startx)
-$(BUILD_DIR)/userland/bin/startx.o: $(ROOT_DIR)/userland/bin/startx.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libdrm.so
+$(BUILD_DIR)/userland/bin/startx.o: $(ROOT_DIR)/userland/bin/startx.c | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libdrm.so
 	@mkdir -p $(BUILD_DIR)/userland/bin
 	@echo "  [CC-STARTX] $<"
-	@$(CC) $(USER_CFLAGS) -isystem $(SYSROOT_DIR)/usr/include -MMD -MP -MF $(BUILD_DIR)/userland/bin/startx.d -c $< -o $@
+	@$(CC) $(filter-out -MMD,$(USER_CFLAGS)) -isystem $(SYSROOT_DIR)/usr/include -MD -MP -MF $(BUILD_DIR)/userland/bin/startx.d -c $< -o $@
 
 $(ROOTFS_DIR)/usr/bin/startx: $(BUILD_DIR)/userland/bin/startx.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libXau.so $(ROOTFS_DIR)/usr/lib/libXdmcp.so
 	@mkdir -p $(ROOTFS_DIR)/usr/bin

@@ -3,7 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "install_interactive.h"
-#include <libszpontaccounts/terminal_auth.h>
+#include <SzpontAccounts/terminal_auth.h>
 
 bool install_prompt_account(install_account_t *account) {
     char name[33], full[65], password[128], repeat[128];

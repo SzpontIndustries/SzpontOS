@@ -6,7 +6,7 @@ APPS := szpontsettings szpontedit szpontcalc
 OBJECT_DIR := $(BUILD_DIR)/userland/szpontapps
 BINARIES := $(addprefix $(ROOTFS_DIR)/usr/bin/,$(APPS))
 
-CXXFLAGS_APPS := $(USER_CXXFLAGS) \
+CXXFLAGS_APPS := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 	-I$(ROOT_DIR)/userland/szpontdesktop/include \
 	-isystem $(SYSROOT_DIR)/usr/include
 
@@ -15,14 +15,13 @@ CXXFLAGS_APPS := $(USER_CXXFLAGS) \
 
 all: $(BINARIES)
 
-$(OBJECT_DIR)/szpontsettings.o: $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 $(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o
 
-$(OBJECT_DIR)/%.o: %.cpp | $(SYSROOT_STAMP)
+$(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP)
 	@mkdir -p $(dir $@)
 	@echo "  [CXX-APP] $<"
-	@$(CXX) $(CXXFLAGS_APPS) -MMD -MP -c $< -o $@
+	@$(CXX) $(CXXFLAGS_APPS) -MD -MP -c $< -o $@
 
 $(ROOTFS_DIR)/usr/bin/szpontedit: $(OBJECT_DIR)/szpontedit_document.o
 

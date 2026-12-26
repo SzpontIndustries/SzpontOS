@@ -21,7 +21,7 @@
 #include <time.h>
 #include <fcntl.h>
 #include <stdbool.h>
-#include <libszpontaccounts/terminal_auth.h>
+#include <SzpontAccounts/terminal_auth.h>
 
 #define SUDO_TIMEOUT_SECS 300 /* 5 minutes credential cache */
 #define SUDO_RUN_DIR "/var/run"

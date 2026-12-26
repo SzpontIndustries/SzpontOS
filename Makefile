@@ -62,7 +62,7 @@ libc: $(SYSROOT_STAMP) ldso
 $(SYSROOT_STAMP): $(LIBC_SRCS) $(SYSROOT_TP_SRCS) $(ROOT_DIR)/libc/Makefile $(ROOT_DIR)/config.mk | submodules-check
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/libc sysroot
 
-sysroot: $(SYSROOT_STAMP) ldso $(SDK_HEADERS) $(SDK_LIBS)
+sysroot: $(SYSROOT_STAMP) ldso $(SDK_HEADERS) $(SDK_LIBS) $(UI_LIBS)
 
 libdrm: $(ROOTFS_DIR)/usr/lib/libdrm.so
 

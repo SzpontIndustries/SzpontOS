@@ -32,7 +32,7 @@ esac
 
 def prepare(root, desktop):
     files = [Path('config.mk'), SOURCE / 'Makefile', TEST / 'blockcheck.c', TEST / 'Makefile',
-             TEST / 'profile.mk', CORE.parent / 'frameworks.mk']
+             TEST / 'profile.mk', CORE.parent / 'frameworks.mk', CORE.parent / 'headers.mk']
     for directory in (SOURCE, Path('userland')):
         files.extend(p.relative_to(ROOT) for p in (ROOT / directory).glob('*.h'))
     for pattern in ('*.c', '*.cpp'):
@@ -73,7 +73,7 @@ def check(root, profile):
     # Do not inherit command-line overrides (especially output paths) from make.
     env = {'PATH': os.environ['PATH'], 'TMPDIR': str(root)}
     programs = {ENGINE, CLI, BLOCK} | ({GUI} if desktop else set())
-    sources = {p.name: p.relative_to(root) for d in (SOURCE, CORE, TEST)
+    sources = {p.name: p.relative_to(root) for d in (SOURCE, CORE / 'src', CORE / 'include/SzpontInstall', TEST)
                for p in (root / d).iterdir()}
     objects = {p.stem for p in sources.values() if p.suffix == '.c'}
     if desktop:
@@ -88,7 +88,7 @@ def check(root, profile):
                 raise SystemExit(f'FAIL {label}\n{result.stdout}')
         expected = linked | {Path('build') / p.with_suffix('.o') for p in sources.values()
                              if p.stem in rebuilt and p.suffix in ('.c', '.cpp')}
-        actual = {p.relative_to(root) for d in (SOURCE, CORE, TEST)
+        actual = {p.relative_to(root) for d in (SOURCE, CORE / 'src', CORE / 'include/SzpontInstall', TEST)
                   for p in (root / 'build' / d).glob('*.o')}
         actual |= {p for p in programs | {GUI} if (root / p).is_file()}
         changed = {p for p in actual if (root / p).stat().st_mtime > 200}

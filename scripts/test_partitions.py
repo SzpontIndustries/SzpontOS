@@ -409,7 +409,7 @@ def deployment_host(folder, binary):
     live = work / 'live'
     for name in (*MOUNT_DIRS, 'bin', 'etc', 'lib', MAX_PATH):
         (live / name).mkdir(parents=True, exist_ok=True)
-    for name in ('bin/init', 'bin/sh', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontinstall.so',
+    for name in ('bin/init', 'bin/login', 'bin/sh', 'lib/ld-szpontos-x86-64.so.1', 'lib/libc.so', 'lib/libm.so', 'lib/libszpontaccounts.so', 'lib/libszpontinstall.so',
                  'etc/rc', 'etc/ttys', 'tmp/session'):
         (live / name).write_bytes(bytes(range(256)) * 131)
         (live / name).chmod(0o751)
@@ -1074,9 +1074,25 @@ def install_host(work, parser, sector):
     print(f'PASS --install ({sector} B): UEFI files, root PARTUUID, rescue, failure ordering', flush=True)
 
 
+def framework_includes(root):
+    return [arg for name in ('install', 'accounts', 'session')
+            for arg in ('-I', root / f'userland/lib/libszpont{name}/include')]
+
+
+def installer_support(root):
+    core = root / 'userland/lib/libszpontinstall/src'
+    accounts = root / 'userland/lib/libszpontaccounts'
+    argon = root / 'third_party/argon2'
+    return [*(core / f'install_{name}.c' for name in ('config', 'repair', 'reinstall', 'fresh', 'recovery')),
+            accounts / 'account_store.c', accounts / 'install_accounts.c', root / 'libc/src/stdlib/crypt.c',
+            '-DARGON2_NO_THREADS', '-I', argon / 'include', '-I', argon / 'src',
+            *(argon / 'src' / f'{name}.c' for name in ('argon2', 'core', 'encoding', 'ref', 'blake2/blake2b'))]
+
+
 def installer_compilers(root):
     cc = shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g', '-D_DEFAULT_SOURCE',
-                                                   '-I', root / 'userland/lib', '-idirafter', root / 'kernel/include/uapi']
+                                                   *framework_includes(root), '-include', root / 'libc/include/crypt.h',
+                                                   '-idirafter', root / 'kernel/include/uapi']
     cli_cc = cc + ['-Dmain=installer_main', '-Dopen=test_open', '-Dgeteuid=test_geteuid',
                    '-Dioctl=test_ioctl', '-DBLOCK_ROOT="block"']
     return cc, cli_cc
@@ -1088,15 +1104,15 @@ def compile_installer_host(folder):
     cli = [folder / 'szpontinstall.o', folder / 'deploy_engine.o']
     subprocess.run(cli_cc + ['-c', root / 'userland/szpontinstall/szpontinstall.c', '-o', cli[0]], check=True)
     subprocess.run(cli_cc + ['-Dinstall_ext2_uuid=test_ext2_uuid', '-Dgetentropy=test_entropy',
-                             '-Dscandir=test_scandir', '-c', root / 'userland/lib/libszpontinstall/install_engine.c',
+                             '-Dscandir=test_scandir', '-c', root / 'userland/lib/libszpontinstall/src/install_engine.c',
                              '-o', cli[1]], check=True)
     binary = folder / 'deploy-host/deploy-regression'
     binary.parent.mkdir(exist_ok=True)
-    sources = [root / 'userland/lib/libszpontinstall' / f'install_{name}.c'
+    sources = [root / 'userland/lib/libszpontinstall/src' / f'install_{name}.c'
                for name in ('gpt', 'gpt_io', 'io', 'fat32', 'ext2', 'boot', 'progress', 'preview')]
     sources += [root / 'userland/szpontinstall' / f'install_{name}.c' for name in ('interactive', 'gui_controller')]
     subprocess.run(cc + ['-I', root, '-DLIVE_ROOT="live"', '-DINSTALL_GUI_LOG="gui.log"',
-                         root / 'scripts/tests/deploy_regression.c', *cli, *sources, '-o', binary], check=True)
+                         root / 'scripts/tests/deploy_regression.c', *cli, *sources, *installer_support(root), '-o', binary], check=True)
     return binary
 
 
@@ -1108,44 +1124,47 @@ def compile_host(folder):
     fat = folder / 'install_fat32.o'
     cc, cli_cc = installer_compilers(root)
     installer = compile_installer_host(folder)
-    subprocess.run(cli_cc + ['-c', root / 'userland/lib/libszpontinstall/install_engine.c', '-o', cli[1]], check=True)
+    subprocess.run(cli_cc + ['-c', root / 'userland/lib/libszpontinstall/src/install_engine.c', '-o', cli[1]], check=True)
     deployment_host(folder, installer)
     deploy = folder / 'install_deploy.o'
     subprocess.run(cc + ['-DLIVE_ROOT="live"', '-DTARGET="mountdir"', '-Dinstall_deploy=unused_deploy', '-c',
-                         root / 'userland/lib/libszpontinstall/install_deploy.c', '-o', deploy], check=True)
+                         root / 'userland/lib/libszpontinstall/src/install_deploy.c', '-o', deploy], check=True)
     subprocess.run(cc + ['-Dinstall_ext2_geometry=real_ext2_geometry',
                          '-Dgetentropy=test_ext_entropy', '-Dmalloc=test_ext_malloc',
-                         '-Dfree=test_ext_free', '-c', root / 'userland/lib/libszpontinstall/install_ext2.c',
+                         '-Dfree=test_ext_free', '-c', root / 'userland/lib/libszpontinstall/src/install_ext2.c',
                          '-o', ext], check=True)
     subprocess.run(cc + ['-Dcalloc=test_fat_calloc', '-Dfree=test_fat_free', '-Dpread=test_pread', '-c',
-                         root / 'userland/lib/libszpontinstall/install_fat32.c', '-o', fat], check=True)
+                         root / 'userland/lib/libszpontinstall/src/install_fat32.c', '-o', fat], check=True)
     io = folder / 'install_io.o'
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-O1', '-g',
                    '-Dpread=test_pread', '-Dpwrite=test_pwrite', '-Dfsync=test_fsync',
-                   '-Dfstat=test_fstat', '-Dioctl=test_ioctl', '-I', root / 'userland/lib', '-idirafter', root / 'kernel/include/uapi',
-                    '-c', root / 'userland/lib/libszpontinstall/install_io.c', '-o', io], check=True)
+                   '-Dfstat=test_fstat', '-Dioctl=test_ioctl', *framework_includes(root), '-idirafter', root / 'kernel/include/uapi',
+                    '-c', root / 'userland/lib/libszpontinstall/src/install_io.c', '-o', io], check=True)
     interactive = folder / 'install_interactive.o'
     subprocess.run(cc + ['-D_DEFAULT_SOURCE', '-c', root / 'userland/szpontinstall/install_interactive.c',
                          '-o', interactive], check=True)
     gc = "-Wl,-dead_strip" if platform.system() == "Darwin" else "-Wl,--gc-sections"
     host_cc = shlex.split(os.environ.get('CC', 'cc')) + [
         '-std=c17', '-O1', '-g', '-ffunction-sections', '-fdata-sections', '-fno-builtin', gc,
-        '-idirafter', root / 'kernel/include', '-I', root, '-I', root / 'userland/lib']
+        '-idirafter', root / 'kernel/include', '-I', root, *framework_includes(root)]
     gui = folder / 'install-gui-regression'
-    subprocess.run(host_cc + [root / 'scripts/tests/install_gui_regression.c',
-                   root / 'userland/lib/libszpontinstall/install_progress.c',
-                   root / 'userland/lib/libszpontinstall/install_preview.c', '-o', gui], check=True)
+    subprocess.run(cc + ['-ffunction-sections', '-fdata-sections', '-fno-builtin', gc, '-I', root,
+                   root / 'scripts/tests/install_gui_regression.c', *installer_support(root),
+                   root / 'userland/lib/libszpontinstall/src/install_deploy.c',
+                   root / 'userland/lib/libszpontinstall/src/install_progress.c',
+                   root / 'userland/lib/libszpontinstall/src/install_preview.c', '-o', gui], check=True)
     subprocess.run([gui.resolve()], cwd=folder, check=True, timeout=15)
     for fs in ('devfs', 'sysfs', 'runtime_partitions', 'boot_options', 'root_device'):
         regression = folder / f'{fs}-regression'
         subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', '-pthread', '-o', regression], check=True)
         subprocess.run([regression.resolve()], cwd=folder if fs == 'root_device' else None, check=True, timeout=15)
-    subprocess.run(host_cc + [root / 'scripts/tests/partition_regression.c',
-                   root / 'userland/lib/libszpontinstall/install_gpt.c', root / 'userland/lib/libszpontinstall/install_gpt_io.c',
-                   fat, ext, *cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/lib/libszpontinstall/install_boot.c',
-                   interactive, root / 'userland/lib/libszpontinstall/install_progress.c',
-                   root / 'userland/lib/libszpontinstall/install_preview.c',
-                   io, "-pthread", "-o", str(binary)], check=True)
+    subprocess.run(host_cc + ['-D_DEFAULT_SOURCE', '-idirafter', root / 'kernel/include/uapi',
+                   root / 'scripts/tests/partition_regression.c',
+                   root / 'userland/lib/libszpontinstall/src/install_gpt.c', root / 'userland/lib/libszpontinstall/src/install_gpt_io.c',
+                   fat, ext, *cli, deploy, '-DLIVE_ROOT="live"', root / 'userland/lib/libszpontinstall/src/install_boot.c',
+                   interactive, root / 'userland/lib/libszpontinstall/src/install_progress.c',
+                   root / 'userland/lib/libszpontinstall/src/install_preview.c',
+                   io, '-include', root / 'libc/include/crypt.h', *installer_support(root), '-pthread', '-o', str(binary)], check=True)
     for sector in (512, 4096):
         install_host(folder / 'deploy-host', binary, sector)
     return binary
@@ -1758,16 +1777,16 @@ def installer_host(folder, parser, iso):
     # QEMU's ide-hd rejects 4Kn. Exercise the same CLI against a sysfs fixture
     # with a partition whose name and directory order do not imply its parent.
     source = Path(__file__).resolve().parents[1] / 'userland/szpontinstall/szpontinstall.c'
-    core = source.parents[1] / 'lib/libszpontinstall'
+    core = source.parents[1] / 'lib/libszpontinstall/src'
     binary = folder / 'szpontinstall'
     subprocess.run(shlex.split(os.environ.get('CC', 'cc')) + ['-std=c17', '-D_DEFAULT_SOURCE',
-                   '-I', core.parent, '-idirafter', source.parents[2] / 'kernel/include/uapi',
+                   *framework_includes(source.parents[2]), '-include', source.parents[2] / 'libc/include/crypt.h', '-idirafter', source.parents[2] / 'kernel/include/uapi',
                    '-DBLOCK_ROOT="block"', source, core / 'install_engine.c', core / 'install_gpt.c',
                    core / 'install_gpt_io.c', core / 'install_io.c',
                    core / 'install_fat32.c', core / 'install_ext2.c',
                    core / 'install_deploy.c', core / 'install_boot.c',
                    source.with_name('install_interactive.c'), core / 'install_progress.c',
-                   core / 'install_preview.c', '-o', binary], check=True)
+                   core / 'install_preview.c', *installer_support(source.parents[2]), '-o', binary], check=True)
     root = folder / 'block'
 
     def run(*args, status=0):

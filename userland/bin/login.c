@@ -1,6 +1,6 @@
 /* SzpontOS console login. PID 1 supervises this session through shell exit. */
-#include <libszpontsession/login_session.h>
-#include <libszpontaccounts/terminal_auth.h>
+#include <SzpontSession/login_session.h>
+#include <SzpontAccounts/terminal_auth.h>
 
 int main(void) {
     struct termios sane;

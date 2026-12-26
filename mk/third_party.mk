@@ -58,7 +58,10 @@ third_party/ncurses/configure:
 # Shared Libraries Required in Rootfs
 # ==============================================================================
 include $(ROOT_DIR)/userland/lib/frameworks.mk
-ALL_ROOTFS_SOS := \
+ifneq ($(PROFILE),cli)
+include $(FRAMEWORK_DIR)/libszpontui/ui.mk
+endif
+ALL_ROOTFS_SOS := $(UI_LIBS) \
 	$(LIBC_SO) $(LIBM_SO) $(ACCOUNTS_SO) $(ENGINE) $(NCURSESW_RUNTIME) \
 	$(LIBSTDCXX_SO) \
 	$(ROOTFS_DIR)/usr/lib/libz.so \

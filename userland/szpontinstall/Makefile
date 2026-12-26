@@ -19,7 +19,7 @@ $(OBJ_DIR)/InstallerWindow.o: InstallerWindow.cpp Makefile | $(SDK_HEADERS) $(OB
 		-isystem $(SYSROOT_DIR)/usr/include/freetype2 -isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
 		-isystem $(SYSROOT_DIR)/usr/include/pixman-1 -MD -MP -MF $(@:.o=.d) -c $< -o $@
 
-$(GUI): $(GUI_OBJ) $(SDK_LIBS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(LIBSTDCXX_SO) $(ROOTFS_DIR)/usr/lib/libszpontui.so
+$(GUI): $(GUI_OBJ) $(SDK_LIBS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so | $(LIBSTDCXX_SO)
 	@mkdir -p $(@D)
 	@echo "  [LD]  $@"
 	@$(CC) $(USER_CXX_LDFLAGS) $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) \

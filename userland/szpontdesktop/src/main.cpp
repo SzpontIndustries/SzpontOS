@@ -10,8 +10,8 @@
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
-#include <libszpontinstall/install_session.h>
-#include <libszpontsession/session_settings.h>
+#include <SzpontSession/install_session.h>
+#include <SzpontSession/session_settings.h>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>

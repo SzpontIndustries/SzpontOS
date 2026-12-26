@@ -33,17 +33,17 @@
 #include <sys/kd.h>
 #include <elf.h>
 #include <crypt.h>
-#include <libszpontinstall/install_boot.h>
-#include <libszpontinstall/install_gpt_disk.h>
-#include <libszpontinstall/install_crc32.h>
+#include <SzpontInstall/install_boot.h>
+#include <SzpontInstall/install_gpt_disk.h>
+#include <SzpontInstall/install_crc32.h>
 #include <linux/szpont_block.h>
-#include <libszpontsession/login_session.h>
-#include <libszpontinstall/install_session.h>
-#include <libszpontaccounts/account_store.h>
-#include <libszpontinstall/install_identity.h>
-#include <libszpontinstall/install_library.h>
-#include <libszpontinstall/install_runtime.h>
-#include <libszpontinstall/install_record.h>
+#include <SzpontSession/login_session.h>
+#include <SzpontSession/install_session.h>
+#include <SzpontAccounts/account_store.h>
+#include <SzpontInstall/install_identity.h>
+#include <SzpontInstall/install_library.h>
+#include <SzpontInstall/install_runtime.h>
+#include <SzpontInstall/install_record.h>
 #include "boot_options.h"
 #include "root_device.h"
 
