@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontUI/SzpontUI.hpp>
+#include "PngExport.hpp"
 #include <string>
 #include <set>
 #include <vector>
@@ -52,7 +53,7 @@ private:
     struct Document {
         std::string path;
         Snapshot expected;
-        SzpontUI::BitmapSurface original;
+        ImagePixels original;
     };
     struct View {
         bool fit{true};
@@ -60,6 +61,8 @@ private:
         int rotation{}, pan_x{}, pan_y{};
     } view_, painted_;
     struct Worker;
+    struct Export;
+    std::shared_ptr<Export> exporting_;
     std::unique_ptr<Worker> worker_;
     std::shared_ptr<Document> current_, loading_;
     bool deferred_sync_{false};
@@ -83,7 +86,12 @@ private:
 
     std::vector<std::shared_ptr<SzpontUI::Button>> controls_;
     std::shared_ptr<SzpontUI::FilePicker> picker_;
+    std::shared_ptr<SzpontUI::DialogPanel> confirm_;
+    std::string notice_;
     std::string status_;
+    void choose_export();
+    void prepare_export(std::string path, uint64_t generation, int rotation);
+    void cancel_export();
     void choose_file();
     void navigate(bool forward);
     void request_index();

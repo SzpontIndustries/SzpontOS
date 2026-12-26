@@ -6,7 +6,7 @@ TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szpontview
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontview
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szpontview
 
-SRCS := main.cpp ImageViewerWindow.cpp
+SRCS := main.cpp ImageViewerWindow.cpp PngExport.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_VIEW := $(filter-out -MMD,$(USER_CXXFLAGS)) \
@@ -28,7 +28,7 @@ $(BUILD_OBJ_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@echo "  [CXX-SZPONTVIEW] $<"
 	@$(CXX) $(CXXFLAGS_VIEW) -MD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
 
-$(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
+$(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libz.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTVIEW] $@"

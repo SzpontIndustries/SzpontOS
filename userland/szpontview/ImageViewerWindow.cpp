@@ -99,6 +99,16 @@ bool ImageViewerWindow::Snapshot::matches(const Snapshot &other) const {
            info.st_ctime == other.info.st_ctime && info.st_ctim.tv_nsec == other.info.st_ctim.tv_nsec;
 }
 
+struct ImageViewerWindow::Export {
+    std::shared_ptr<const Document> document;
+    std::string path, folder;
+    Snapshot target, parent;
+    uint64_t generation{};
+    int rotation{}, error{};
+    std::atomic<bool> cancelled{false};
+    bool published{};
+};
+
 // Independent, replaceable render and directory requests. The worker
 // owns no Window references. Only it populates a new document's original;
 // after the first handoff that surface is immutable.
@@ -127,6 +137,7 @@ struct ImageViewerWindow::Worker {
     pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
     std::atomic<uint64_t> generation{0}, revision{0};
     std::unique_ptr<Job> pending, ready;
+    std::shared_ptr<Export> pending_export, ready_export;
     std::unique_ptr<Index> pending_index, ready_index;
     std::set<std::string> retired;
     std::atomic<uint64_t> index_generation{0};
@@ -137,6 +148,7 @@ struct ImageViewerWindow::Worker {
     bool stale(const Job &job) const { return obsolete(job) || revision.load() != job.revision; }
     bool decode(Job &job);
     void render(Job &job);
+    int save(Export &job);
     bool read_batch(Index &index);
 
     void retire(std::set<std::string> &entries) {
@@ -154,17 +166,27 @@ struct ImageViewerWindow::Worker {
         for (;;) {
             std::set<std::string> discarded;
             pthread_mutex_lock(&mutex);
-            while (!pending && !pending_index && !index && retired.empty() && !stopping)
+            while (!pending && !pending_export && !pending_index && !index && retired.empty() && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             if (stopping) {
                 pthread_mutex_unlock(&mutex);
                 return;
             }
-            auto job = std::move(pending);
+            auto output = std::move(pending_export);
+            auto job = output ? nullptr : std::move(pending);
             auto replacement = std::move(pending_index);
             discarded.swap(retired);
             pthread_mutex_unlock(&mutex);
             if (replacement) index.swap(replacement);
+            if (output) {
+                try { output->error = save(*output); }
+                catch (const std::bad_alloc &) { output->error = ENOMEM; }
+                pthread_mutex_lock(&mutex);
+                ready_export = std::move(output);
+                pthread_mutex_unlock(&mutex);
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+                continue;
+            }
             if (!job) {
                 if (!index) continue;
                 try {
@@ -243,6 +265,9 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Fit", [this]() { zoom_fit(); });
     button("100%", [this]() { zoom_actual(); });
     button("Rotate", [this]() { rotate_90(); });
+    button("Save PNG copy", [this]() { choose_export(); });
+    confirm_ = std::make_shared<DialogPanel>();
+    add_child(confirm_);
     refresh_style();
     on_close.connect([this] {
         stop_worker();
@@ -261,6 +286,7 @@ ImageViewerWindow::~ImageViewerWindow() {
 
 void ImageViewerWindow::stop_worker() {
     if (!worker_ || worker_->stopping) return;
+    cancel_export();
     if (worker_->started) Application::instance()->unwatch_fd(worker_->fd);
     // Let close return immediately; destruction joins after the UI loop exits.
     worker_->stop();
@@ -273,6 +299,147 @@ void ImageViewerWindow::choose_file() {
         open_image(path);
     });
     picker_->show();
+}
+
+void ImageViewerWindow::cancel_export() {
+    if (!exporting_) return;
+    // Serialize cancellation with just the atomic publication, never encoding or sync.
+    pthread_mutex_lock(&worker_->mutex);
+    if (!exporting_->published) exporting_->cancelled = true;
+    pthread_mutex_unlock(&worker_->mutex);
+    update();
+}
+
+void ImageViewerWindow::choose_export() try {
+    if (exporting_) { cancel_export(); return; }
+    if (!current_ || loading_ || worker_->stopping || confirm_->is_visible()) return;
+    if (picker_ && picker_->is_visible()) picker_->close();
+    std::string name = current_file_;
+    auto dot = name.rfind('.');
+    if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
+    picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this);
+    picker_->on_path.connect([this, ticket = worker_->generation.load(), rotation = view_.rotation](const std::string &path) {
+        prepare_export(path, ticket, rotation);
+    });
+    picker_->show();
+} catch (const std::bad_alloc &) {
+    fail(current_file_, "Not enough memory for PNG export");
+}
+
+void ImageViewerWindow::prepare_export(std::string path, uint64_t generation, int rotation) try {
+    if (worker_->stopping || exporting_) return;
+    if (generation != worker_->generation || loading_ || view_.rotation != rotation) {
+        fail(path, "Image changed; choose the destination again");
+        return;
+    }
+    std::string suffix = path.size() >= 4 ? path.substr(path.size() - 4) : "";
+    for (char &c : suffix) c = std::tolower(static_cast<unsigned char>(c));
+    if (suffix != ".png") path += ".png";
+    auto job = std::make_shared<Export>();
+    job->path = path;
+    auto slash = path.rfind('/');
+    job->folder = slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
+    job->generation = generation;
+    job->rotation = rotation;
+    job->document = current_;
+    if (!job->parent.lookup(job->folder, true) || !job->parent.version.filesystem) {
+        fail(path, "Cannot verify destination folder");
+        return;
+    }
+    auto submit = [this, job] {
+        if (worker_->stopping || exporting_) return;
+        if (job->generation != worker_->generation || job->document != current_ || job->rotation != view_.rotation) {
+            fail(job->path, "Image changed; export cancelled");
+            return;
+        }
+        status_.clear();
+        notice_.clear();
+        controls_.back()->set_text("Cancel export");
+        exporting_ = job;
+        pthread_mutex_lock(&worker_->mutex);
+        worker_->pending_export = job;
+        pthread_cond_signal(&worker_->wake);
+        pthread_mutex_unlock(&worker_->mutex);
+        update();
+    };
+    struct stat st{};
+    if (lstat(path.c_str(), &st)) {
+        if (errno == ENOENT) submit();
+        else fail(path, strerror(errno));
+        return;
+    }
+    File target(path, O_NOFOLLOW);
+    if (!S_ISREG(st.st_mode) || !job->target.capture(target.fd) || !job->target.version.filesystem ||
+        !S_ISREG(job->target.info.st_mode) || job->target.info.st_nlink != 1 ||
+        job->target.same_object(displayed_) || access(path.c_str(), W_OK)) {
+        fail(path, "Choose a separate writable PNG file");
+        return;
+    }
+    confirm_->present("Replace existing PNG?", filename_only(path) + "\nThe previous contents will be replaced.",
+                      "Replace", std::move(submit));
+} catch (const std::bad_alloc &) {
+    fail(path, "Not enough memory for PNG export");
+}
+
+int ImageViewerWindow::Worker::save(Export &job) {
+    auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
+    if (cancelled()) return ECANCELED;
+    File directory(job.folder, O_DIRECTORY | O_NOFOLLOW);
+    Snapshot parent;
+    if (!parent.capture(directory.fd) || !parent.same_object(job.parent)) return EAGAIN;
+    std::string temporary;
+    int out = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        unsigned char random[12];
+        if (getentropy(random, sizeof(random))) return errno;
+        std::string leaf = ".szpontview-";
+        for (auto byte : random) leaf += "0123456789abcdef"[byte & 15];
+        temporary = job.folder + (job.folder == "/" ? "" : "/") + leaf;
+        // Both paths must fit the tree operation's buffers, including cleanup.
+        if (temporary.size() >= 256 || job.path.size() >= 256) return ENAMETOOLONG;
+        out = openat(directory.fd, leaf.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
+        if (out >= 0 || errno != EEXIST) break;
+    }
+    if (out < 0) return errno;
+    file_version_t staged{};
+    int error = encode_png(out, job.document->original, job.rotation, job.cancelled, staged);
+    if (error) fversion(out, &staged);
+    if (::close(out) && !error) error = errno;
+
+    // Only refresh the parent change counter. The target version stays bound
+    // to the confirmation; a null version requires the name to remain free.
+    auto publish = [&](bool remove) -> int {
+        const auto *target = !remove && job.target.version.filesystem ? &job.target.version : nullptr;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            if (!parent.capture(directory.fd) || !parent.same_object(job.parent)) return EAGAIN;
+            if (!remove) {
+                Snapshot source;
+                if (cancelled()) return ECANCELED;
+                if (!source.lookup(job.document->path) || !source.matches(job.document->expected)) return EAGAIN;
+                pthread_mutex_lock(&mutex);
+                if (cancelled() || stopping) {
+                    pthread_mutex_unlock(&mutex);
+                    return ECANCELED;
+                }
+            }
+            int rc = szpont_publish_sibling(temporary.c_str(), remove ? nullptr : job.path.c_str(),
+                                            &staged, target, &parent.version, epoch);
+            int cause = rc ? errno : 0;
+            if (!remove) {
+                job.published = !rc;
+                pthread_mutex_unlock(&mutex);
+            }
+            if (cause != EAGAIN || epoch == szpont_tree_epoch()) return cause;
+        }
+        return EAGAIN;
+    };
+    if (!error) error = publish(false);
+    if (error) {
+        if (staged.filesystem) publish(true);
+        return error;
+    }
+    return fsync(directory.fd) ? errno : 0;
 }
 
 std::string ImageViewerWindow::filename_only(const std::string &path) const {
@@ -416,14 +583,10 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     bytes.reset();
     if (!data || decoded_w != w || decoded_h != h) return fail("Corrupt image or decoder memory limit");
     if (obsolete(job)) return false;
-    BitmapSurface original(w, h);
-    if (!original.pixman_image()) return fail("Cannot allocate image surface");
-    auto *pixels = original.pixels();
-    for (int i = 0; i < w * h; ++i) {
-        if (!(i & 16383) && obsolete(job)) return false;
-        const auto *p = data.get() + i * 4;
-        int a = p[3];
-        pixels[i] = Color(p[0] * a / 255, p[1] * a / 255, p[2] * a / 255, a).to_argb();
+    ImagePixels original{w, h, std::unique_ptr<unsigned char[]>(new unsigned char[w * h * 4])};
+    for (int y = 0; y < h; ++y) {
+        if (obsolete(job)) return false;
+        memcpy(original.rgba.get() + y * w * 4, data.get() + y * w * 4, w * 4);
     }
     data.reset();
     if (!stable()) return fail("File changed during decoding");
@@ -432,14 +595,14 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
 }
 
 void ImageViewerWindow::Worker::render(Job &job) {
-    if (!job.document->original.pixman_image() && !decode(job)) return;
+    if (!job.document->original.rgba && !decode(job)) return;
     if (stale(job)) return;
     const auto &source = job.document->original;
     auto canvas = job.canvas;
     auto &zoom = job.view.zoom;
     const int rotation = job.view.rotation;
     const bool fit = job.view.fit;
-    const int w = source.width(), h = source.height();
+    const int w = source.width, h = source.height;
 
     int eff_orig_w = (rotation == 90 || rotation == 270) ? h : w;
     int eff_orig_h = (rotation == 90 || rotation == 270) ? w : h;
@@ -490,27 +653,18 @@ void ImageViewerWindow::Worker::render(Job &job) {
         int sy = int64_t(dy + job.offset.y - y) * eff_orig_h / target_h;
         for (int dx = 0; dx < width; ++dx) {
             int sx = int64_t(dx + job.offset.x - x) * eff_orig_w / target_w;
-            // Map (sx, sy) through rotation
-            int src_x = sx;
-            int src_y = sy;
-            if (rotation == 90) {
-                src_x = sy;
-                src_y = h - 1 - sx;
-            } else if (rotation == 180) {
-                src_x = w - 1 - sx;
-                src_y = h - 1 - sy;
-            } else if (rotation == 270) {
-                src_x = w - 1 - sy;
-                src_y = sx;
-            }
-
-            job.surface.scanline(dy)[dx] = source.scanline(src_y)[src_x];
+            const auto *p = source.pixel(sx, sy, rotation);
+            int a = p[3];
+            job.surface.scanline(dy)[dx] = Color(p[0] * a / 255, p[1] * a / 255, p[2] * a / 255, a).to_argb();
         }
     }
 }
 
 bool ImageViewerWindow::open_image(const std::string &input) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
+    confirm_->dismiss();
+    cancel_export();
+    notice_.clear();
     ++worker_->generation;
     navigation_pending_ = false;
     loading_.reset();
@@ -564,7 +718,23 @@ void ImageViewerWindow::receive_render() try {
     pthread_mutex_lock(&worker.mutex);
     auto job = std::move(worker.ready);
     auto index = std::move(worker.ready_index);
+    auto output = std::move(worker.ready_export);
     pthread_mutex_unlock(&worker.mutex);
+    if (output) {
+        exporting_.reset();
+        controls_.back()->set_text("Save PNG copy");
+        if (output->published) request_index();
+        if (output->generation == worker.generation && current_ == output->document) {
+            if (output->published) {
+                if (output->error) fail(output->path, "PNG saved but folder sync failed");
+                else notice_ = "Saved PNG copy: " + filename_only(output->path);
+            } else if (output->cancelled) notice_ = "PNG export cancelled";
+            else if (output->error == EAGAIN || output->error == EEXIST || output->error == ENOENT)
+                fail(output->path, "File or folder changed; copy not saved");
+            else fail(output->path, strerror(output->error));
+        }
+        update();
+    }
     if (index && index->generation == worker.index_generation.load() && index->directory == directory_) {
         index_pending_ = false;
         if (index->failed) {
@@ -813,6 +983,7 @@ void ImageViewerWindow::zoom_actual() {
 }
 
 void ImageViewerWindow::rotate_90() {
+    cancel_export();
     view_.rotation = (view_.rotation + 90) % 360;
     request_render();
 }
@@ -822,7 +993,7 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     int pad = ui_px(8), x = pad, y = pad;
     int row = ThemeManager::instance().control_height();
     for (size_t i = 0; i < controls_.size(); ++i) {
-        int w = ui_px(i == 3 || i == 4 ? 34 : 62);
+        int w = ui_px(i == 3 || i == 4 ? 34 : i == 8 ? 138 : 62);
         if (x + w > width() - pad && x > pad) { x = pad; y += row + pad; }
         controls_[i]->set_bounds({x, y, w, row});
         x += w + pad;
@@ -830,6 +1001,7 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     int toolbar_height = y + row + ui_px(30);
     toolbar_rect_ = {0, 0, width(), toolbar_height};
     canvas_rect_ = {0, toolbar_height, width(), height() - toolbar_height};
+    if (confirm_) confirm_->arrange({0, 0, width(), height()});
     request_render();
 }
 
@@ -840,9 +1012,11 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     painter.fill_rect(canvas_rect_, theme.background());
 
     std::string caption = loading_ ? "Loading " + filename_only(loading_->path) : status_;
+    if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" : "Saving PNG copy… (Esc to cancel)";
+    if (caption.empty()) caption = notice_;
     if (caption.empty() && current_) {
-        caption = filename_only(current_file_) + "   ·   " + std::to_string(current_->original.width()) + " × " +
-                  std::to_string(current_->original.height()) + "   ·   " + std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
+        caption = filename_only(current_file_) + "   ·   " + std::to_string(current_->original.width) + " × " +
+                  std::to_string(current_->original.height) + "   ·   " + std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
     }
     painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
                       caption, theme.caption_font(), status_.empty() ? theme.text_secondary() : theme.danger());
@@ -890,6 +1064,9 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
+    if (confirm_->is_visible()) return;
+    if (sym == XK_Escape && exporting_) { cancel_export(); return; }
+    if (event.modifiers().ctrl && (sym == XK_s || sym == XK_S)) { if (!exporting_) choose_export(); return; }
     if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
     if (sym == XK_Left || sym == XK_BackSpace) {
         prev_image();
