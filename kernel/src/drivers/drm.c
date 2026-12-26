@@ -1156,11 +1156,19 @@ static void complete_events(drm_client_t *c, const drm_pending_t *events, size_t
             if (g_clock.hardware) target = g_clock.sequence;
             else ns -= (g_clock.sequence - target) * g_clock.period_ns;
         }
-        q->events[q->tail] = (struct drm_event_vblank){
-            .base = { events[i].type, sizeof(struct drm_event_vblank) }, .user_data = events[i].data,
-            .tv_sec = ns / 1000000000, .tv_usec = ns % 1000000000 / 1000,
-            .sequence = (uint32_t)target, .crtc_id = g_crtc.crtc_id
-        };
+        drm_event_record_t *record = &q->events[q->tail];
+        if (events[i].type == DRM_EVENT_CRTC_SEQUENCE) {
+            record->sequence = (struct drm_event_crtc_sequence){
+                .base = { DRM_EVENT_CRTC_SEQUENCE, sizeof(record->sequence) },
+                .user_data = events[i].data, .time_ns = ns, .sequence = target
+            };
+        } else {
+            record->vblank = (struct drm_event_vblank){
+                .base = { events[i].type, sizeof(record->vblank) }, .user_data = events[i].data,
+                .tv_sec = ns / 1000000000, .tv_usec = ns % 1000000000 / 1000,
+                .sequence = (uint32_t)target, .crtc_id = g_crtc.crtc_id
+            };
+        }
         q->tail = (q->tail + 1) % DRM_MAX_EVENTS;
     }
     q->count += count;
@@ -1283,6 +1291,47 @@ static bool client_open(process_t *proc, file_descriptor_t *file) {
     for (int i = 0; i < MAX_FD; ++i)
         if (__atomic_load_n(&proc->fds[i], __ATOMIC_ACQUIRE) == file) return true;
     return false;
+}
+
+static int drm_ioctl_crtc_get_sequence(struct drm_crtc_get_sequence *user) {
+    struct drm_crtc_get_sequence req;
+    if (!copy_from_user(&req, (uintptr_t)user, sizeof(req))) return -14;
+    if (req.crtc_id != g_crtc.crtc_id) return -2;
+
+    service_timeline();
+    req.active = g_crtc.mode_valid && g_clock.period_ns;
+    req.sequence = g_clock.sequence;
+    req.sequence_ns = g_clock.timestamp_ns;
+    return copy_to_user((uintptr_t)user, &req, sizeof(req)) ? 0 : -14;
+}
+
+static int drm_ioctl_crtc_queue_sequence(file_descriptor_t *file, struct drm_crtc_queue_sequence *user) {
+    struct drm_crtc_queue_sequence req;
+    if (!copy_from_user(&req, (uintptr_t)user, sizeof(req))) return -14;
+    if (req.flags & ~(DRM_CRTC_SEQUENCE_RELATIVE | DRM_CRTC_SEQUENCE_NEXT_ON_MISS)) return -22;
+    if (req.crtc_id != g_crtc.crtc_id) return -2;
+    if (!g_crtc.mode_valid || !g_clock.period_ns) return -22;
+
+    service_timeline();
+    uint64_t current = g_clock.sequence;
+    if (req.flags & DRM_CRTC_SEQUENCE_RELATIVE) {
+        if (req.sequence > UINT64_MAX - current) return -22;
+        req.sequence += current;
+    }
+    if (req.sequence <= current) {
+        req.sequence = current;
+        if (req.flags & DRM_CRTC_SEQUENCE_NEXT_ON_MISS) {
+            if (current == UINT64_MAX) return -22;
+            ++req.sequence;
+        }
+    }
+
+    /* KMS excludes other producers until copyout and publication both finish. */
+    int ret = prepare_submission(client(file), true, req.sequence > current);
+    if (ret) return ret;
+    if (!copy_to_user((uintptr_t)user, &req, sizeof(req))) return -14;
+    schedule_event(file, (drm_pending_t){ req.sequence, req.user_data, DRM_EVENT_CRTC_SEQUENCE });
+    return 0;
 }
 
 static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank *user_vbl) {
@@ -1623,7 +1672,9 @@ void drm_detach(file_descriptor_t *file) {
 }
 
 ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size) {
-    const size_t length = sizeof(struct drm_event_vblank);
+    _Static_assert(sizeof(struct drm_event_vblank) == 32 && sizeof(struct drm_event_crtc_sequence) == 32 &&
+                   sizeof(drm_event_record_t) == 32, "DRM reads require equal, unpadded ABI records");
+    const size_t length = sizeof(drm_event_record_t);
     if (size < length) return -22;
     drm_client_t *c = get_client(file);
     if (!c) return -12;
@@ -2619,6 +2670,10 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
 
     case DRM_IOCTL_WAIT_VBLANK:
         return drm_ioctl_wait_vblank(file, (union drm_wait_vblank *)argp);
+    case DRM_IOCTL_CRTC_GET_SEQUENCE:
+        return drm_ioctl_crtc_get_sequence(argp);
+    case DRM_IOCTL_CRTC_QUEUE_SEQUENCE:
+        return drm_ioctl_crtc_queue_sequence(file, argp);
 
     case DRM_IOCTL_SYNCOBJ_CREATE:
         return drm_ioctl_syncobj_create((struct drm_syncobj_create *)argp);
@@ -2762,6 +2817,8 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     case DRM_IOCTL_MODE_RMFB:
     case DRM_IOCTL_MODE_DIRTYFB:
     case DRM_IOCTL_WAIT_VBLANK:
+    case DRM_IOCTL_CRTC_GET_SEQUENCE:
+    case DRM_IOCTL_CRTC_QUEUE_SEQUENCE:
     case DRM_IOCTL_MODE_GETPLANE:
         break;
     default:
@@ -2780,6 +2837,8 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
 int drm_render_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     switch (request) {
     /* Render nodes explicitly forbid mode setting and master ioctls */
+    case DRM_IOCTL_CRTC_GET_SEQUENCE:
+    case DRM_IOCTL_CRTC_QUEUE_SEQUENCE:
     case DRM_IOCTL_SET_MASTER:
     case DRM_IOCTL_DROP_MASTER:
     case DRM_IOCTL_MODE_SETPLANE:

@@ -113,6 +113,24 @@ struct drm_syncobj_wait {
 
 #define DRM_EVENT_VBLANK        0x01
 #define DRM_EVENT_FLIP_COMPLETE 0x02
+#define DRM_EVENT_CRTC_SEQUENCE 0x03
+
+struct drm_crtc_get_sequence {
+    uint32_t crtc_id;
+    uint32_t active;
+    uint64_t sequence;
+    int64_t sequence_ns;
+};
+
+#define DRM_CRTC_SEQUENCE_RELATIVE     0x00000001
+#define DRM_CRTC_SEQUENCE_NEXT_ON_MISS 0x00000002
+
+struct drm_crtc_queue_sequence {
+    uint32_t crtc_id;
+    uint32_t flags;
+    uint64_t sequence;
+    uint64_t user_data;
+};
 
 enum drm_vblank_seq_type {
     _DRM_VBLANK_ABSOLUTE = 0x0,
@@ -157,6 +175,13 @@ struct drm_event_vblank {
     uint32_t crtc_id;
 };
 
+struct drm_event_crtc_sequence {
+    struct drm_event base;
+    uint64_t user_data;
+    int64_t time_ns;
+    uint64_t sequence;
+};
+
 #define DRM_IOCTL_VERSION               DRM_IOWR(0x00, struct drm_version)
 #define DRM_IOCTL_GET_UNIQUE            DRM_IOWR(0x01, struct drm_unique)
 #define DRM_IOCTL_GET_MAGIC             DRM_IOWR(0x02, struct drm_auth)
@@ -169,6 +194,8 @@ struct drm_event_vblank {
 #define DRM_IOCTL_PRIME_HANDLE_TO_FD    DRM_IOWR(0x2d, struct drm_prime_handle)
 #define DRM_IOCTL_PRIME_FD_TO_HANDLE    DRM_IOWR(0x2e, struct drm_prime_handle)
 #define DRM_IOCTL_WAIT_VBLANK           DRM_IOWR(0x3a, union drm_wait_vblank)
+#define DRM_IOCTL_CRTC_GET_SEQUENCE     DRM_IOWR(0x3b, struct drm_crtc_get_sequence)
+#define DRM_IOCTL_CRTC_QUEUE_SEQUENCE   DRM_IOWR(0x3c, struct drm_crtc_queue_sequence)
 #define DRM_IOCTL_SYNCOBJ_CREATE        DRM_IOWR(0xbf, struct drm_syncobj_create)
 #define DRM_IOCTL_SYNCOBJ_DESTROY       DRM_IOWR(0xc0, struct drm_syncobj_destroy)
 #define DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD  DRM_IOWR(0xc1, struct drm_syncobj_handle)

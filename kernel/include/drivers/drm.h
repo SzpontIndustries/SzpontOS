@@ -79,8 +79,13 @@ typedef struct drm_encoder_state {
 } drm_encoder_state_t;
 
 #define DRM_MAX_EVENTS 32
+typedef union drm_event_record {
+    struct drm_event_vblank vblank;
+    struct drm_event_crtc_sequence sequence;
+} drm_event_record_t;
+
 typedef struct drm_event_queue {
-    struct drm_event_vblank events[DRM_MAX_EVENTS];
+    drm_event_record_t events[DRM_MAX_EVENTS];
     size_t head;
     size_t tail;
     size_t count;
