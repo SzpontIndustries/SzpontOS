@@ -1189,9 +1189,17 @@ void TerminalWidget::open_preferences() {
             cancel_btn_->on_click.connect(close);
             save_btn_->set_style(ButtonStyle::Primary);
             save_btn_->on_click.connect([this, close] {
-                if (ThemeManager::instance().save_terminal_profile(controls_.draft(), saved_, error_))
+                auto &manager = ThemeManager::instance();
+                auto result = manager.save_terminal_profile(controls_.draft(), saved_, error_);
+                if (result == ProfileSave::Saved) {
                     close();
-                else update();
+                    return;
+                }
+                if (result == ProfileSave::PublishedUnsynced) {
+                    saved_ = manager.terminal_profile();
+                    controls_.load(saved_);
+                }
+                update();
             });
             for (const auto &row : controls_.rows()) add_child(row.control);
             add_child(reload_btn_);

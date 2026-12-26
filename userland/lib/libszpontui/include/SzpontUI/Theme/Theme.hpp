@@ -70,7 +70,10 @@ struct TerminalProfile {
     std::string shell{"/bin/sh"};
 };
 
+bool operator==(const Appearance &a, const Appearance &b);
 bool operator==(const TerminalProfile &a, const TerminalProfile &b);
+
+enum class ProfileSave { Failed, Conflict, PublishedUnsynced, Saved };
 
 struct ThemeInfo {
     std::string id;
@@ -104,9 +107,11 @@ public:
     void refresh_profile(bool check_file = false);
     Appearance read_appearance() const;
     bool save_appearance(const Appearance &appearance, std::string &error);
+    ProfileSave save_appearance(const Appearance &appearance, const Appearance &expected,
+                                std::string &error);
     TerminalProfile read_terminal_profile() const;
-    bool save_terminal_profile(const TerminalProfile &profile, const TerminalProfile &expected,
-                               std::string &error);
+    ProfileSave save_terminal_profile(const TerminalProfile &profile, const TerminalProfile &expected,
+                                      std::string &error);
 
 private:
     ThemeManager();

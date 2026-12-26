@@ -678,15 +678,7 @@ class SettingsCenter final : public Widget {
 public:
     explicit SettingsCenter(Window &win) : Widget("SettingsCenter"), window_(win) {
         // Load profiles & desktop defaults
-        pending_app_ = ThemeManager::instance().read_appearance();
-        load_desktop_defaults(pending_app_);
-        if (pending_app_.taskbar_align.empty()) pending_app_.taskbar_align = "center";
-        if (pending_app_.wallpaper.empty()) pending_app_.wallpaper = "auto";
-        if (pending_app_.accent.empty()) pending_app_.accent = "auto";
-        if (pending_app_.panel_height < 34) pending_app_.panel_height = 48;
-        if (pending_app_.window_radius < 0) pending_app_.window_radius = 8;
-        if (pending_app_.border_width < 0) pending_app_.border_width = 1;
-        saved_app_ = pending_app_;
+        load_appearance(ThemeManager::instance().read_appearance());
         saved_region_ = session_settings(0);
         if (session_read_profile(getenv("HOME"), &saved_region_) && errno != ENOENT)
             set_status("Cannot read profile. Showing system defaults.", true);
@@ -759,10 +751,21 @@ public:
         });
 
         sync_controls_from_state();
+        appearance_connection_ = ThemeManager::instance().appearance_changed.connect([this] {
+            const auto &latest = ThemeManager::instance().appearance();
+            if (saving_ || latest == saved_app_) return;
+            if (dirty_) {
+                set_status("Appearance changed elsewhere. Revert first.", true);
+                return;
+            }
+            load_appearance(latest);
+            sync_appearance();
+        });
         select_tab(0);
     }
 
     ~SettingsCenter() override {
+        ThemeManager::instance().appearance_changed.disconnect(appearance_connection_);
         ThemeManager::instance().terminal_changed.disconnect(terminal_connection_);
     }
 
@@ -866,7 +869,7 @@ protected:
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
                               tab_subtitles_[active_tab_], theme.caption_font(), theme.text_secondary());
         }
-        if (dirty_ || terminal_dirty() || region_dirty_ || input_changed()) {
+        if (dirty_ || sys_dirty_ || terminal_dirty() || region_dirty_ || input_changed()) {
             int pw = ui_px(116), ph = ui_px(24);
             Rect pill{header_rect_.right() - pw - ui_px(16), (header_rect_.height - ph) / 2, pw, ph};
             painter.fill_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.18f));
@@ -907,6 +910,7 @@ private:
         reload_terminal();
         terminal_.changed.connect([this] { mark_dirty(false); });
         terminal_connection_ = ThemeManager::instance().terminal_changed.connect([this] {
+            if (saving_) return;
             if (!terminal_dirty()) reload_terminal();
             else if (!(terminal_.draft() == ThemeManager::instance().terminal_profile()))
                 set_status("Terminal changed elsewhere. Reload first.", true);
@@ -1038,6 +1042,7 @@ private:
 
         panel_height_slider_->set_range(34.0f, 64.0f);
         panel_height_slider_->on_value_changed.connect([this](float v) {
+            if (syncing_appearance_) return;
             pending_app_.panel_height = static_cast<int>(v + 0.5f);
             mark_dirty();
         });
@@ -1058,6 +1063,7 @@ private:
             auto cb = std::make_shared<CheckBox>(app.label);
             std::string id = app.id;
             cb->on_toggled.connect([this, id](bool checked) {
+                if (syncing_appearance_) return;
                 auto list = split_csv(pending_app_.pinned_apps);
                 list.erase(std::remove(list.begin(), list.end(), id), list.end());
                 if (checked) list.push_back(id);
@@ -1201,17 +1207,17 @@ private:
                                                                        : "Read-only preview (root required to edit /etc)");
         login_title_box_->set_text(snapshot_.login_title);
         login_title_box_->set_enabled(geteuid() == 0);
-        login_title_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        login_title_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Greeter Heading", "Title shown on the graphical login card", login_title_box_);
 
         login_user_box_->set_text(snapshot_.login_default_user);
         login_user_box_->set_enabled(geteuid() == 0);
-        login_user_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        login_user_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Default Username", "Pre-selected user account on sign-in", login_user_box_);
 
         login_root_switch_->set_checked(snapshot_.login_allow_root, false);
         login_root_switch_->set_enabled(geteuid() == 0);
-        login_root_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        login_root_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Allow Root Sign-In", "Show root account in graphical greeter", login_root_switch_);
         page->add_card(login_card);
 
@@ -1240,36 +1246,36 @@ private:
                                                                : "Read-only preview (root required to edit /etc)");
         hostname_box_->set_text(snapshot_.hostname);
         hostname_box_->set_enabled(is_root);
-        hostname_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        hostname_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         host_card->add_row("System Hostname", "/etc/hostname", hostname_box_);
 
         dns1_box_->set_text(snapshot_.dns1);
         dns1_box_->set_enabled(is_root);
-        dns1_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        dns1_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         host_card->add_row("Primary DNS", "Preferred nameserver in /etc/resolv.conf", dns1_box_);
 
         dns2_box_->set_text(snapshot_.dns2);
         dns2_box_->set_enabled(is_root);
-        dns2_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(); });
+        dns2_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         host_card->add_row("Secondary DNS", "Fallback nameserver in /etc/resolv.conf", dns2_box_);
         page->add_card(host_card);
 
         auto svc_card = std::make_shared<SectionCard>("Boot Services (/etc/rc.conf)", "Manage daemons started at boot and inspect running state");
         svc_net_switch_->set_checked(snapshot_.network_enable, false);
         svc_net_switch_->set_enabled(is_root);
-        svc_net_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        svc_net_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("Network Initialization (network_enable)", "Bring up lo and eth0 during boot", svc_net_switch_);
 
         svc_sshd_switch_->set_checked(snapshot_.sshd_enable, false);
         svc_sshd_switch_->set_enabled(is_root);
-        svc_sshd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        svc_sshd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("OpenSSH Server (sshd_enable)",
                           std::string("Current state: ") + (snapshot_.sshd_running ? "Running" : "Stopped"),
                           svc_sshd_switch_);
 
         svc_httpd_switch_->set_checked(snapshot_.httpd_enable, false);
         svc_httpd_switch_->set_enabled(is_root);
-        svc_httpd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(); });
+        svc_httpd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("HTTP Daemon (httpd_enable)",
                           std::string("Current state: ") + (snapshot_.httpd_running ? "Running" : "Stopped"),
                           svc_httpd_switch_);
@@ -1433,6 +1439,12 @@ private:
     void sync_controls_from_state() {
         sync_region();
         sync_input();
+        sync_appearance();
+        sys_dirty_ = false;
+    }
+
+    void sync_appearance() {
+        syncing_appearance_ = true;
         int theme_idx = 0;
         for (size_t i = 0; i < themes_list_.size(); ++i) {
             if (themes_list_[i].id == pending_app_.theme) { theme_idx = static_cast<int>(i); break; }
@@ -1479,7 +1491,7 @@ private:
         border_seg_->set_selected(std::clamp(pending_app_.border_width, 0, 3), false);
 
         dirty_ = false;
-        sys_dirty_ = false;
+        syncing_appearance_ = false;
         update();
     }
 
@@ -1518,9 +1530,7 @@ private:
         pending_app_.panel_height = 48;
         pending_app_.window_radius = 8;
         pending_app_.border_width = 1;
-        bool keep_region = region_dirty_;
-        sync_controls_from_state();
-        region_dirty_ = keep_region;
+        sync_appearance();
         mark_dirty();
         set_status("Defaults loaded. Click Apply to save.");
     }
@@ -1533,7 +1543,7 @@ private:
             return;
         }
         pending_region_ = saved_region_;
-        pending_app_ = saved_app_;
+        load_appearance(ThemeManager::instance().read_appearance());
         sync_controls_from_state();
         set_status("Changes reverted.");
     }
@@ -1692,32 +1702,51 @@ private:
         auto &manager = ThemeManager::instance();
         std::string error;
         if (terminal_dirty()) {
-            if (!manager.save_terminal_profile(terminal_.draft(), saved_terminal_, error)) {
+            saving_ = true;
+            auto result = manager.save_terminal_profile(terminal_.draft(), saved_terminal_, error);
+            saving_ = false;
+            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+                saved_terminal_ = manager.terminal_profile();
+                terminal_.load(saved_terminal_);
+                update(header_rect_);
+            }
+            if (result != ProfileSave::Saved) {
                 set_status(error, true);
                 return;
             }
-            saved_terminal_ = terminal_.draft();
-            update(header_rect_);
         }
-        auto latest = manager.read_appearance();
-        if (!pending_app_.has_pinned_apps && latest.has_pinned_apps) {
-            pending_app_.has_pinned_apps = true;
-            pending_app_.pinned_apps = latest.pinned_apps;
-        }
-        if (dirty_ && !manager.save_appearance(pending_app_, error)) {
-            set_status(error, true);
-            return;
+        if (dirty_) {
+            saving_ = true;
+            auto result = manager.save_appearance(pending_app_, saved_app_, error);
+            saving_ = false;
+            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+                load_appearance(manager.appearance());
+                sync_appearance();
+            }
+            if (result != ProfileSave::Saved) {
+                set_status(error, true);
+                return;
+            }
         }
         if (!save_system_configs(error)) {
             set_status(error, true);
             return;
         }
-        saved_app_ = pending_app_;
-        dirty_ = false;
         bool regional = region_dirty_;
         if ((regional || input_changed()) && !save_session()) return;
         set_status(regional ? "Saved. Sign in again for open apps." : "Settings applied.");
         update();
+    }
+
+    void load_appearance(const Appearance &profile) {
+        // Compare the raw profile on Apply, not the effective desktop defaults.
+        saved_app_ = profile;
+        pending_app_ = profile;
+        load_desktop_defaults(pending_app_);
+        if (pending_app_.wallpaper.empty()) pending_app_.wallpaper = "auto";
+        if (pending_app_.panel_height < 34) pending_app_.panel_height = 48;
+        if (pending_app_.window_radius < 0) pending_app_.window_radius = 8;
+        if (pending_app_.border_width < 0) pending_app_.border_width = 1;
     }
 
     void load_desktop_defaults(Appearance &out) {
@@ -1730,7 +1759,7 @@ private:
             if (equals == std::string::npos) continue;
             auto setting = trim(text.substr(0, equals));
             auto value = trim(text.substr(equals + 1));
-            if (setting == "taskbar_align" &&
+            if (setting == "taskbar_align" && out.taskbar_align.empty() &&
                 (value == "center" || value == "left")) out.taskbar_align = value;
             else if ((setting == "pinned_apps" || setting == "dock_pinned") &&
                      !out.has_pinned_apps && out.pinned_apps.empty())
@@ -1754,6 +1783,8 @@ private:
     TimerId mode_response_timer_{};
     bool pending_mode_{false}, preview_{false};
     Appearance pending_app_, saved_app_;
+    ConnectionId appearance_connection_{};
+    bool syncing_appearance_{false}, saving_{false};
     TerminalControls terminal_;
     TerminalProfile saved_terminal_;
     ConnectionId terminal_connection_{};

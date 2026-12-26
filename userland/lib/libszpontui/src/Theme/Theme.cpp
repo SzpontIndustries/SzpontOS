@@ -218,15 +218,15 @@ bool make_directory(const std::string &path) {
            (errno == EEXIST && stat(path.c_str(), &status) == 0 && S_ISDIR(status.st_mode));
 }
 
-bool same_appearance(const Appearance &a, const Appearance &b) {
+} // namespace
+
+bool operator==(const Appearance &a, const Appearance &b) {
     return a.theme == b.theme && a.scale == b.scale && a.wallpaper == b.wallpaper &&
            a.taskbar_align == b.taskbar_align && a.pinned_apps == b.pinned_apps &&
            a.has_pinned_apps == b.has_pinned_apps && a.accent == b.accent &&
            a.panel_height == b.panel_height && a.window_radius == b.window_radius &&
            a.border_width == b.border_width;
 }
-
-} // namespace
 
 bool operator==(const TerminalProfile &a, const TerminalProfile &b) {
     return a.font_size == b.font_size && a.cursor_style == b.cursor_style &&
@@ -298,17 +298,12 @@ std::vector<ThemeInfo> ThemeManager::themes(bool system_only) const {
     return result;
 }
 
-Appearance ThemeManager::read_appearance() const {
-    Appearance appearance;
-    auto dir = profile_directory();
-    if (dir.empty()) return appearance;
-
+namespace {
+bool load_appearance(const std::string &path, Appearance &appearance) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return errno == ENOENT;
     Entries values;
-    int lock = open((dir + "/.appearance.lock").c_str(), O_RDONLY | O_CLOEXEC);
-    if (lock >= 0 && flock(lock, LOCK_SH) != 0) { close(lock); return appearance; }
-    bool ok = read_ini(dir + "/appearance.conf", values);
-    if (lock >= 0) close(lock);
-    if (!ok) return appearance;
+    if (!read_ini(path, values)) return false;
 
     if (valid_id(values["theme"])) appearance.theme = values["theme"];
     int scale;
@@ -328,10 +323,9 @@ Appearance ThemeManager::read_appearance() const {
     if (integer(values["panel_height"], 28, 64, ph)) appearance.panel_height = ph;
     if (integer(values["window_radius"], 0, 24, wr)) appearance.window_radius = wr;
     if (integer(values["border_width"], 0, 4, bw)) appearance.border_width = bw;
-    return appearance;
+    return true;
 }
 
-namespace {
 const char *terminal_error(const TerminalProfile &p) {
     if (p.font_size < 10 || p.font_size > 28) return "Font size must be 10–28 px.";
     if (p.scrollback < 500 || p.scrollback > 20000) return "History must be 500–20000 lines.";
@@ -374,6 +368,17 @@ bool load_terminal(const std::string &path, TerminalProfile &profile) {
     return !terminal_error(profile);
 }
 } // namespace
+
+Appearance ThemeManager::read_appearance() const {
+    auto dir = profile_directory();
+    if (dir.empty()) return {};
+    int lock = open((dir + "/.appearance.lock").c_str(), O_RDONLY | O_CLOEXEC);
+    if (lock < 0 && errno != ENOENT) return appearance_;
+    Appearance profile;
+    bool ok = (lock < 0 || flock(lock, LOCK_SH) == 0) && load_appearance(dir + "/appearance.conf", profile);
+    if (lock >= 0) close(lock);
+    return ok ? profile : appearance_;
+}
 
 TerminalProfile ThemeManager::read_terminal_profile() const {
     auto dir = profile_directory();
@@ -426,7 +431,7 @@ void ThemeManager::refresh_profile(bool check_file) {
     }
     if (update_app) {
         auto next = read_appearance();
-        if (!same_appearance(next, appearance_)) {
+        if (!(next == appearance_)) {
             const bool update_theme = !active_id_.empty() &&
                                       (next.theme != appearance_.theme || next.scale != appearance_.scale ||
                                        next.accent != appearance_.accent);
@@ -444,43 +449,98 @@ void ThemeManager::refresh_profile(bool check_file) {
     }
 }
 
+namespace {
+// Compare and publish under one lock. Signal subscribers may take a shared
+// lock themselves, so return the published snapshot before notifying them.
+template<typename Profile, typename Load, typename Write>
+ProfileSave publish_profile(const std::string &name, const Profile &expected, Profile &published,
+                            Load load, Write write, std::string &error) {
+    auto dir = profile_directory();
+    if (!make_directory(dir)) {
+        error = "The profile folder is unavailable or read-only.";
+        return ProfileSave::Failed;
+    }
+    auto base = dir + "/." + name;
+    int lock = open((base + ".lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX) != 0) {
+        if (lock >= 0) close(lock);
+        error = "The profile could not be locked for writing.";
+        return ProfileSave::Failed;
+    }
+    const auto target = dir + "/" + name + ".conf";
+    Profile current;
+    if (!load(target, current)) {
+        close(lock);
+        error = "Cannot read a valid " + name + ".conf.";
+        return ProfileSave::Failed;
+    }
+    if (!(current == expected)) {
+        close(lock);
+        error = name == "terminal" ? "Terminal changed elsewhere. Reload first."
+                                   : "Appearance changed elsewhere. Revert first.";
+        return ProfileSave::Conflict;
+    }
+
+    auto temp = base + "-XXXXXX";
+    int fd = mkstemp(temp.data());
+    bool ok = false;
+    if (fd >= 0) {
+        if (FILE *file = fdopen(fd, "w")) {
+            ok = write(file) && fflush(file) == 0 && !ferror(file) && fsync(fd) == 0;
+            ok = fclose(file) == 0 && ok;
+        } else {
+            close(fd);
+        }
+        if (ok) ok = rename(temp.c_str(), target.c_str()) == 0;
+        if (!ok) unlink(temp.c_str());
+    }
+    if (!ok) {
+        close(lock);
+        error = "Could not save " + name + ".conf.";
+        return ProfileSave::Failed;
+    }
+    if (!sync_parent_directory(target)) {
+        // The rename is visible even if sync fails. Keep the validated draft
+        // as a fallback if the filesystem also fails the readback.
+        Profile actual;
+        if (load(target, actual)) published = std::move(actual);
+        close(lock);
+        error = "Applied. Disk durability unconfirmed.";
+        return ProfileSave::PublishedUnsynced;
+    }
+    close(lock);
+    error.clear();
+    return ProfileSave::Saved;
+}
+} // namespace
+
 bool ThemeManager::save_appearance(const Appearance &appearance, std::string &error) {
+    return save_appearance(appearance, appearance_, error) == ProfileSave::Saved;
+}
+
+ProfileSave ThemeManager::save_appearance(const Appearance &appearance, const Appearance &expected,
+                                          std::string &error) {
     ThemeDefinition definition;
     const bool built_in = appearance.theme == "dark" || appearance.theme == "light";
     if (!valid_id(appearance.theme) || !valid_scale(appearance.scale) ||
         (!load_theme(system_themes, appearance.theme, appearance.scale, definition) &&
          (built_in || !load_theme(user_themes(), appearance.theme, appearance.scale, definition)))) {
         error = "This theme could not be loaded.";
-        return false;
+        return ProfileSave::Failed;
     }
     for (const auto *value : {&appearance.wallpaper, &appearance.taskbar_align,
                               &appearance.pinned_apps, &appearance.accent}) {
-        if (value->find_first_of("\r\n") != std::string::npos || value->size() > 1024) {
+        if (value->find_first_of("\r\n\0", 0, 3) != std::string::npos || value->size() > 1024) {
             error = "An appearance setting is invalid.";
-            return false;
+            return ProfileSave::Failed;
         }
     }
-    auto dir = profile_directory();
-    if (!make_directory(dir)) {
-        error = "The profile folder is unavailable or read-only.";
-        return false;
-    }
-
-    int lock = open((dir + "/.appearance.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX) != 0) {
-        if (lock >= 0) close(lock);
-        error = "The profile could not be locked for writing.";
-        return false;
-    }
-    const auto target = dir + "/appearance.conf";
-    auto temp = dir + "/.appearance-XXXXXX";
-    int fd = mkstemp(temp.data());
-    bool ok = fd >= 0;
-    if (ok) {
-        FILE *file = fdopen(fd, "w");
-        if (file) {
+    Appearance published = appearance;
+    if (!published.has_pinned_apps) published.pinned_apps.clear();
+    auto result = publish_profile("appearance", expected, published, load_appearance,
+        [&](FILE *file) {
             const char *align = appearance.taskbar_align == "left" ? "left" : "center";
-            ok = fprintf(file, "theme=%s\nscale=%d\nwallpaper=%s\ntaskbar_align=%s\n",
+            bool ok = fprintf(file, "theme=%s\nscale=%d\nwallpaper=%s\ntaskbar_align=%s\n",
                          appearance.theme.c_str(), appearance.scale,
                          appearance.wallpaper.c_str(), align) >= 0;
             if (ok && appearance.has_pinned_apps)
@@ -493,67 +553,28 @@ bool ThemeManager::save_appearance(const Appearance &appearance, std::string &er
                 ok = fprintf(file, "window_radius=%d\n", appearance.window_radius) >= 0;
             if (ok && appearance.border_width >= 0 && appearance.border_width <= 4)
                 ok = fprintf(file, "border_width=%d\n", appearance.border_width) >= 0;
-            ok = fflush(file) == 0 && ok;
-            ok = fsync(fd) == 0 && ok;
-            ok = fclose(file) == 0 && ok;
-        } else {
-            close(fd);
-            ok = false;
-        }
-        if (ok) ok = rename(temp.c_str(), target.c_str()) == 0;
-        if (!ok) unlink(temp.c_str());
-        else ok = sync_parent_directory(target);
-    }
-    close(lock);
-    if (!ok) {
-        error = "Appearance settings could not be saved.";
-        return false;
-    }
+            return ok;
+        }, error);
+    if (result == ProfileSave::Failed || result == ProfileSave::Conflict) return result;
 
-    const bool accent_changed = appearance_.accent != appearance.accent;
-    appearance_ = appearance;
+    const bool accent_changed = appearance_.accent != published.accent;
+    appearance_ = std::move(published);
     if (active_id_ != appearance_.theme || scale_ != appearance_.scale || accent_changed)
         select(appearance_.theme, appearance_.scale);
     appearance_changed();
-    return true;
+    return result;
 }
 
-bool ThemeManager::save_terminal_profile(const TerminalProfile &profile, const TerminalProfile &expected,
-                                         std::string &error) {
+ProfileSave ThemeManager::save_terminal_profile(const TerminalProfile &profile, const TerminalProfile &expected,
+                                                std::string &error) {
     if (auto reason = terminal_error(profile)) {
         error = reason;
-        return false;
+        return ProfileSave::Failed;
     }
-    auto dir = profile_directory();
-    if (!make_directory(dir)) {
-        error = "The profile folder is unavailable or read-only.";
-        return false;
-    }
-    int lock = open((dir + "/.terminal.lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-    if (lock < 0 || flock(lock, LOCK_EX) != 0) {
-        if (lock >= 0) close(lock);
-        error = "The terminal profile could not be locked for writing.";
-        return false;
-    }
-    const auto target = dir + "/terminal.conf";
-    TerminalProfile current;
-    if (!load_terminal(target, current)) {
-        close(lock);
-        error = "Cannot read a valid terminal.conf.";
-        return false;
-    }
-    if (!(current == expected)) {
-        close(lock);
-        error = "Terminal changed elsewhere. Reload first.";
-        return false;
-    }
-    auto temp = dir + "/.terminal-XXXXXX";
-    int fd = mkstemp(temp.data());
-    bool ok = fd >= 0;
-    if (ok) {
-        FILE *file = fdopen(fd, "w");
-        if (file) {
-            ok = fprintf(file,
+    TerminalProfile published = profile;
+    auto result = publish_profile("terminal", expected, published, load_terminal,
+        [&](FILE *file) {
+            return fprintf(file,
                          "font_size=%d\ncursor_style=%s\ncursor_blink=%s\npalette=%s\n"
                          "scrollback=%d\ntab_mode=%s\nstatus_bar=%s\npadding=%s\nshell=%s\n",
                          profile.font_size, profile.cursor_style.c_str(),
@@ -561,25 +582,11 @@ bool ThemeManager::save_terminal_profile(const TerminalProfile &profile, const T
                          profile.scrollback, profile.tab_mode.c_str(),
                          profile.status_bar ? "true" : "false", profile.padding.c_str(),
                          profile.shell.c_str()) >= 0;
-            ok = fflush(file) == 0 && ok;
-            ok = fsync(fd) == 0 && ok;
-            ok = fclose(file) == 0 && ok;
-        } else {
-            close(fd);
-            ok = false;
-        }
-        if (ok) ok = rename(temp.c_str(), target.c_str()) == 0;
-        if (!ok) unlink(temp.c_str());
-        else ok = sync_parent_directory(target);
-    }
-    close(lock);
-    if (!ok) {
-        error = "Terminal settings could not be saved.";
-        return false;
-    }
-    terminal_profile_ = profile;
+        }, error);
+    if (result == ProfileSave::Failed || result == ProfileSave::Conflict) return result;
+    terminal_profile_ = std::move(published);
     terminal_changed();
-    return true;
+    return result;
 }
 
 } // namespace SzpontUI
