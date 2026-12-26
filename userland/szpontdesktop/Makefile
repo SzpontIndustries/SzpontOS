@@ -6,7 +6,8 @@ TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szpontdesktop
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontdesktop
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szpontdesktop
 
-SRCS := $(wildcard src/*.cpp)
+SRCS := src/main.cpp src/ClipboardManager.cpp src/Config.cpp src/Shell.cpp \
+	src/Wallpaper.cpp src/WindowManager.cpp src/XdgApp.cpp
 OBJS := $(patsubst src/%.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_DESKTOP := $(USER_CXXFLAGS) \

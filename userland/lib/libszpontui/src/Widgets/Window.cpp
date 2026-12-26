@@ -98,6 +98,7 @@ void Window::hide() {
 void Window::close() {
     if (close_guard_ && !close_guard_()) return;
     on_close();
+    if (backend_handle_) X11Backend::instance().save_clipboard(backend_handle_);
     hide();
     if (auto app = Application::instance()) {
         app->unregister_window(this);

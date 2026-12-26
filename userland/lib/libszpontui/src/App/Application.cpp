@@ -120,7 +120,6 @@ int Application::exec() {
 
         // 2. Check timers and calculate next timeout
         auto now = std::chrono::steady_clock::now();
-        int timeout_ms = X11Backend::instance().clipboard_timeout();
 
         std::vector<TimerId> due;
         for (const auto &timer : timers_) {
@@ -136,6 +135,8 @@ int Application::exec() {
             if (callback) callback();
             if (!running_) break;
         }
+        // A timer may have closed a publisher or initiated a paste.
+        int timeout_ms = X11Backend::instance().clipboard_timeout();
         if (!running_) break;
         for (const auto &timer : timers_) {
             auto remaining = timer.next_fire - std::chrono::steady_clock::now();
@@ -199,6 +200,18 @@ int Application::exec() {
     }
 
     theme.changed.disconnect(connection);
+    // The last Window can still be alive on the caller's stack. Keep serving
+    // selection requests, but never run timers or callbacks for closed UI.
+    auto &x11 = X11Backend::instance();
+    x11.save_clipboard();
+    while (x11.saving_clipboard()) {
+        int timeout = x11.clipboard_timeout();
+        if (!x11.saving_clipboard()) break;
+        pollfd connection_fd{fd, POLLIN, 0};
+        poll(&connection_fd, 1, timeout);
+        if (connection_fd.revents & (POLLERR | POLLHUP | POLLNVAL)) break;
+        x11.pump_clipboard();
+    }
     return exit_code_;
 }
 

@@ -5,6 +5,7 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include <SzpontUI/Core/FileSync.hpp>
 #include "Config.hpp"
+#include "ClipboardManager.hpp"
 #include "Shell.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
@@ -47,7 +48,7 @@ bool save_display(const std::string &key) {
 class DesktopSession {
 public:
     DesktopSession(Application &app, X11Backend &backend)
-        : app_(app), backend_(backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
+        : app_(app), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
           apps_(XdgRegistry::scan_applications()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
@@ -64,6 +65,7 @@ public:
 
     bool initialize() {
         if (!wm_.initialize()) return false;
+        clipboard_.initialize();
         display_atom_ = XInternAtom(backend_.display(), X11Backend::display_atom, False);
         load_display();
         size_ = backend_.screen_size();
@@ -111,6 +113,7 @@ public:
         };
         backend_.set_raw_event_filter([this](const void *native) {
             const auto &event = *static_cast<const XEvent *>(native);
+            if (clipboard_.handle_event(event)) return true;
             if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
                 event.xclient.message_type == display_atom_ && event.xclient.format == 32) {
                 display_request(event.xclient);
@@ -173,6 +176,7 @@ public:
     }
 
     void finish() {
+        clipboard_.shutdown();
         end_trial(false);
         reap();
         // Give clients that withdrew their last window time to exit normally.
@@ -509,6 +513,7 @@ private:
     std::chrono::steady_clock::time_point trial_until_{};
     DisplayMode previous_, trial_mode_;
     X11Backend &backend_;
+    ClipboardManager clipboard_;
     Size size_;
     DesktopConfig defaults_, config_;
     std::vector<XdgApp> apps_;

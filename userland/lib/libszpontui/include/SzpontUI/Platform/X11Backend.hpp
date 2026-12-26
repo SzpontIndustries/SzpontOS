@@ -86,6 +86,14 @@ public:
     void end_cut(void *handle, Window_X11 owner, bool published);
     void cancel_pastes(const void *recipient);
     int clipboard_timeout();
+    void save_clipboard(void *closing_window = nullptr);
+    static constexpr const char *save_property = "_SZPONT_SAVE_TARGETS";
+    void pump_clipboard();
+    bool saving_clipboard() const { return save_manager_ != 0; }
+    void request_snapshot(XID manager, XID source, const std::vector<XID> &requested,
+                          PasteCallback callback, const void *recipient);
+    bool adopt_snapshot(XID manager, XID source, XID requestor, XID time, std::string text);
+    void discard_snapshot(XID manager);
     void set_position(void *handle, Point pos) override;
     void set_override_redirect(void *handle, bool val) override;
     Size screen_size() const override;
@@ -147,16 +155,22 @@ private:
     Window_X11 publisher_{};
     std::function<void()> selection_cleared_;
     XID cut_lock_{};
+    XID manager_atom_{}, save_atom_{}, save_manager_{}, save_property_{};
+    bool text_offer_{};
+    Clock::time_point save_deadline_{};
+    std::vector<XID> file_targets_;
+    bool publish_text(XID publisher, std::string text, XID source = 0, XID requestor = 0, XID time = 0);
     std::map<XID, Snapshot> formats_;
     using Preferences = std::vector<std::pair<XID, std::string>>;
-    void request_data(void *handle, Preferences preferences, SelectionCallback callback,
-                      const void *recipient, bool text);
+    Preferences text_preferences() const;
+    void request_data(XID window, Preferences preferences, SelectionCallback callback,
+                      const void *recipient, bool text, XID source = 0);
     struct Incoming {
         Window_X11 window, owner;
         const void *recipient;
         SelectionCallback callback;
         Preferences preferences;
-        bool text;
+        bool text, saving;
         unsigned long target, type{0};
         bool incremental{false};
         size_t minimum{0};
