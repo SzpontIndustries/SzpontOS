@@ -167,10 +167,11 @@ enum profile { VIRGL, CROCUS, SHADOW };
 
 /* Only the child loads Mesa. Publish progress before entering driver code so
  * even a crash or a stuck ioctl leaves a useful diagnostic in the parent. */
-enum stage { AUTH, LOAD, INIT, CONFIG, WINDOW, CONTEXT, RENDERER, DRAW, READBACK, SWAP, CLEANUP, COMPLETE };
+enum stage { AUTH, LOAD, INIT, CONFIG, WINDOW, CONTEXT, RENDERER, DRAW, READBACK, SWAP, PRESENT, CLEANUP, COMPLETE };
 static const char *const stages[] = {
     "Xauthority", "dlopen/dlsym", "eglInitialize", "EGL config", "X11 window",
-    "EGL surface/context", "GL_RENDERER", "clear", "glReadPixels", "eglSwapBuffers", "cleanup", "exit"
+    "EGL surface/context", "GL_RENDERER", "clear", "glReadPixels", "eglSwapBuffers",
+    "Xorg drawable readback", "cleanup", "exit"
 };
 
 static void progress(int fd, unsigned char stage) {
@@ -185,6 +186,86 @@ static bool x_success(xcb_connection_t *conn, xcb_void_cookie_t request) {
     fprintf(stderr, "[startx] X11 request %u failed: %u\n", error->major_code, error->error_code);
     free(error);
     return false;
+}
+
+enum { PROBE_SIZE = 16 };
+typedef GLubyte pattern_t[2][3];
+static const pattern_t patterns[] = {
+    {{255, 0, 0}, {0, 255, 0}},
+    {{0, 0, 255}, {255, 255, 0}}
+};
+
+/* Each channel is either off or saturated, even on non-888 TrueColor visuals. */
+static bool matches_pattern(const uint8_t *data, unsigned bytes, bool lsb,
+                            const xcb_visualtype_t *visual, const pattern_t colors) {
+    uint32_t rgb = visual->red_mask | visual->green_mask | visual->blue_mask;
+    uint32_t expected[2];
+    for (int i = 0; i < 2; ++i)
+        expected[i] = (colors[i][0] ? visual->red_mask : 0) |
+                      (colors[i][1] ? visual->green_mask : 0) |
+                      (colors[i][2] ? visual->blue_mask : 0);
+
+    /* 16 pixels per row is already aligned to every X11 scanline pad. */
+    for (int y = 0; y < PROBE_SIZE; ++y) {
+        for (int x = 0; x < PROBE_SIZE; ++x, data += bytes) {
+            uint32_t pixel = 0;
+            for (unsigned b = 0; b < bytes; ++b)
+                pixel = (pixel << 8) | data[lsb ? bytes - 1 - b : b];
+            if ((pixel & rgb) != expected[x >= PROBE_SIZE / 2]) return false;
+        }
+    }
+    return true;
+}
+
+/* Present may finish after SwapBuffers. GetImage checks Xorg's drawable only,
+ * not physical KMS scanout. await_display also bounds a blocked XCB reply. */
+static bool await_pattern(xcb_connection_t *conn, xcb_window_t window, uint8_t depth,
+                          const xcb_visualtype_t *visual, size_t frame) {
+    const xcb_setup_t *setup = xcb_get_setup(conn);
+    xcb_format_iterator_t fmt = xcb_setup_pixmap_formats_iterator(setup);
+    while (fmt.rem && fmt.data->depth != depth) xcb_format_next(&fmt);
+    if (!fmt.rem || fmt.data->bits_per_pixel < depth || fmt.data->bits_per_pixel > 32 ||
+        fmt.data->bits_per_pixel % 8 || setup->image_byte_order > XCB_IMAGE_ORDER_MSB_FIRST) return false;
+    unsigned bytes = fmt.data->bits_per_pixel / 8;
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) return false;
+    for (;;) {
+        xcb_generic_error_t *error = NULL;
+        xcb_get_image_cookie_t cookie = xcb_get_image(conn, XCB_IMAGE_FORMAT_Z_PIXMAP, window,
+                                                      0, 0, PROBE_SIZE, PROBE_SIZE, UINT32_MAX);
+        xcb_get_image_reply_t *image = xcb_get_image_reply(conn, cookie, &error);
+        if (error || !image || xcb_connection_has_error(conn) || image->depth != depth ||
+            image->visual != visual->visual_id || image->length != PROBE_SIZE * PROBE_SIZE * bytes / 4) {
+            fprintf(stderr, "[startx] Invalid GetImage reply for frame %zu (X error %u).\n",
+                    frame + 1, error ? error->error_code : 0);
+            free(error);
+            free(image);
+            return false;
+        }
+        bool match = matches_pattern(xcb_get_image_data(image), bytes,
+                                     setup->image_byte_order == XCB_IMAGE_ORDER_LSB_FIRST,
+                                     visual, patterns[frame]);
+        free(image);
+        /* Unchecked requests issued by Mesa can report errors separately
+         * from the GetImage reply on this private connection. */
+        xcb_generic_event_t *event;
+        while ((event = xcb_poll_for_queued_event(conn))) {
+            if (!event->response_type) {
+                const xcb_generic_error_t *err = (const xcb_generic_error_t *)event;
+                fprintf(stderr, "[startx] X11 request %u failed: %u\n", err->major_code, err->error_code);
+                free(event);
+                return false;
+            }
+            free(event);
+        }
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) return false;
+        if (now.tv_sec - start.tv_sec >= 1 + (now.tv_nsec < start.tv_nsec)) {
+            fprintf(stderr, "[startx] Xorg drawable timed out on frame %zu.\n", frame + 1);
+            return false;
+        }
+        if (match) return true;
+        usleep(16000);
+    }
 }
 
 static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) {
@@ -238,19 +319,27 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
 
     progress(report, WINDOW);
     xcb_screen_t *screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
+    if (screen->width_in_pixels < PROBE_SIZE || screen->height_in_pixels < PROBE_SIZE) goto out;
+    const xcb_visualtype_t *type = NULL;
     uint8_t depth = 0;
     for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(screen); d.rem && !depth; xcb_depth_next(&d)) {
         for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
-            if (v.data->visual_id == (xcb_visualid_t)visual) { depth = d.data->depth; break; }
+            if (v.data->visual_id == (xcb_visualid_t)visual) {
+                type = v.data;
+                depth = d.data->depth;
+                break;
+            }
         }
     }
-    if (!depth) goto out;
+    if (!depth || !type || type->_class != XCB_VISUAL_CLASS_TRUE_COLOR ||
+        !type->red_mask || !type->green_mask || !type->blue_mask) goto out;
     map = xcb_generate_id(conn);
     if (!x_success(conn, xcb_create_colormap_checked(conn, XCB_COLORMAP_ALLOC_NONE, map, screen->root, visual))) goto out;
     window = xcb_generate_id(conn);
-    const uint32_t values[] = {0, 1, map};
-    if (!x_success(conn, xcb_create_window_checked(conn, depth, window, screen->root, -16, -16, 16, 16, 0,
-            XCB_WINDOW_CLASS_INPUT_OUTPUT, visual, XCB_CW_BORDER_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_COLORMAP, values)) ||
+    const uint32_t values[] = {0, 0, 1, map};
+    if (!x_success(conn, xcb_create_window_checked(conn, depth, window, screen->root, 0, 0, PROBE_SIZE, PROBE_SIZE, 0,
+            XCB_WINDOW_CLASS_INPUT_OUTPUT, visual, XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL |
+            XCB_CW_OVERRIDE_REDIRECT | XCB_CW_COLORMAP, values)) ||
         !x_success(conn, xcb_map_window_checked(conn, window))) goto out;
 
     progress(report, CONTEXT);
@@ -268,21 +357,26 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     if (profile != SHADOW && (strcasestr(renderer, "softpipe") || strcasestr(renderer, "llvmpipe") ||
                               strcasestr(renderer, "swrast") || strcasestr(renderer, "software"))) goto out;
 
-    progress(report, DRAW);
-    p_glClearColor(1, 0, 0, 1);
-    p_glClear(GL_COLOR_BUFFER_BIT);
-    p_glEnable(GL_SCISSOR_TEST);
-    p_glScissor(8, 0, 8, 16);
-    p_glClearColor(0, 1, 0, 1);
-    p_glClear(GL_COLOR_BUFFER_BIT);
-    if (p_glGetError() != GL_NO_ERROR) goto out;
-    progress(report, READBACK);
-    GLubyte pixels[8] = {0};
-    p_glReadPixels(7, 8, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-    if (p_glGetError() != GL_NO_ERROR || pixels[0] != 255 || pixels[1] || pixels[2] ||
-        pixels[4] || pixels[5] != 255 || pixels[6]) goto out;
-    progress(report, SWAP);
-    if (!p_eglSwapBuffers(display, surface) || !x_success(conn, xcb_no_operation_checked(conn))) goto out;
+    for (size_t frame = 0; frame < sizeof(patterns) / sizeof(patterns[0]); ++frame) {
+        progress(report, DRAW);
+        p_glEnable(GL_SCISSOR_TEST);
+        for (int side = 0; side < 2; ++side) {
+            const GLubyte *rgb = patterns[frame][side];
+            p_glScissor(side * (PROBE_SIZE / 2), 0, PROBE_SIZE / 2, PROBE_SIZE);
+            p_glClearColor(rgb[0] / 255.f, rgb[1] / 255.f, rgb[2] / 255.f, 1);
+            p_glClear(GL_COLOR_BUFFER_BIT);
+        }
+        if (p_glGetError() != GL_NO_ERROR) goto out;
+        progress(report, READBACK);
+        GLubyte pixels[8] = {0};
+        p_glReadPixels(PROBE_SIZE / 2 - 1, PROBE_SIZE / 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (p_glGetError() != GL_NO_ERROR || memcmp(pixels, patterns[frame][0], 3) ||
+            memcmp(pixels + 4, patterns[frame][1], 3)) goto out;
+        progress(report, SWAP);
+        if (!p_eglSwapBuffers(display, surface)) goto out;
+        progress(report, PRESENT);
+        if (!await_pattern(conn, window, depth, type, frame)) goto out;
+    }
     passed = true;
     progress(report, CLEANUP);
 out:
@@ -293,7 +387,7 @@ out:
     p_eglReleaseThread();
     if (window) xcb_destroy_window(conn, window);
     if (map) xcb_free_colormap(conn, map);
-    xcb_flush(conn);
+    if (xcb_flush(conn) <= 0 || xcb_connection_has_error(conn)) passed = false;
     dlclose(gles);
     dlclose(egl);
     return passed ? READY : RETRY;
@@ -315,11 +409,11 @@ static int probe_display(enum profile profile, int report, bool render) {
     }
     const unsigned char setup[12] = {'l', 0, 11};
     unsigned char reply[8];
-    if (!server_peer(fd)) return UNSAFE;
-    if (write(fd, setup, sizeof(setup)) != sizeof(setup)) return FAILED;
+    if (!server_peer(fd)) { close(fd); return UNSAFE; }
+    if (write(fd, setup, sizeof(setup)) != sizeof(setup)) { close(fd); return FAILED; }
     for (size_t used = 0; used < sizeof(reply);) {
         ssize_t n = read(fd, reply + used, sizeof(reply) - used);
-        if (n <= 0) return FAILED;
+        if (n <= 0) { close(fd); return FAILED; }
         used += n;
     }
     close(fd);
@@ -328,7 +422,7 @@ static int probe_display(enum profile profile, int report, bool render) {
     if (read_authority(authority, geteuid(), getegid(), &record)) return UNSAFE;
     fd = connect_display();
     if (fd < 0) return FAILED;
-    if (!server_peer(fd)) return UNSAFE;
+    if (!server_peer(fd)) { close(fd); return UNSAFE; }
     xcb_auth_info_t auth = {18, "MIT-MAGIC-COOKIE-1", 16, (char *)record.bytes + record.length - 16};
     xcb_connection_t *conn = xcb_connect_to_fd(fd, &auth);
     bool ok = conn && !xcb_connection_has_error(conn) && xcb_get_setup(conn)->roots_len;
@@ -373,7 +467,8 @@ static enum startup await_display(enum profile profile, bool render) {
         if (done == probe) probe = -1;
         if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = FAILED; break; }
         unsigned char next;
-        while (read(report[0], &next, 1) == 1 && next > stage && next <= COMPLETE) {
+        /* DRAW through PRESENT repeat without resetting the Mesa deadline. */
+        while (read(report[0], &next, 1) == 1 && next > AUTH && next <= COMPLETE) {
             if (stage == AUTH) start = now;
             stage = next;
         }
