@@ -3,6 +3,8 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
+#include <SzpontUI/Core/FileSync.hpp>
+#include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include <SzpontSession/session_settings.h>
@@ -81,18 +83,62 @@ bool read_file_lines(const std::string &path, std::vector<std::string> &lines) {
     lines.clear();
     char buf[512];
     while (fgets(buf, sizeof(buf), f)) lines.emplace_back(buf);
-    fclose(f);
-    return true;
+    bool ok = !ferror(f);
+    return fclose(f) == 0 && ok;
 }
 
-bool write_file_text(const std::string &path, const std::string &content) {
-    FILE *f = fopen(path.c_str(), "w");
-    if (!f) return false;
-    bool ok = fwrite(content.data(), 1, content.size(), f) == content.size();
-    ok = fflush(f) == 0 && ok;
-    ok = fclose(f) == 0 && ok;
+bool replace_text(const std::string &path, const std::string &content, mode_t mode) {
+    std::string temp = path + ".XXXXXX";
+    int fd = mkstemp(temp.data());
+    if (fd < 0) return false;
+    size_t done = 0;
+    while (done < content.size()) {
+        ssize_t n = write(fd, content.data() + done, content.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += n;
+    }
+    bool ok = done == content.size() && !fchmod(fd, mode) && !fsync(fd);
+    ok = !close(fd) && ok && !rename(temp.c_str(), path.c_str());
+    if (!ok) unlink(temp.c_str());
     return ok;
 }
+
+// All participating writers publish by rename. Never undo a newer replacement
+// from another settings window while waiting for the display confirmation.
+struct FileSnapshot {
+    std::string path, data;
+    struct stat original{}, published{};
+    bool existed{};
+
+    bool capture(const std::string &name) {
+        path = name;
+        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return errno == ENOENT;
+        bool ok = !fstat(fd, &original) && S_ISREG(original.st_mode) && original.st_size >= 0 &&
+                  original.st_size <= 4 * 1024 * 1024;
+        if (ok) {
+            data.resize(original.st_size);
+            size_t done = 0;
+            while (done < data.size()) {
+                ssize_t n = read(fd, data.data() + done, data.size() - done);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) { ok = false; break; }
+                done += n;
+            }
+        }
+        existed = true;
+        return !close(fd) && ok;
+    }
+
+    bool restore() const {
+        struct stat now{};
+        if (lstat(path.c_str(), &now) || now.st_dev != published.st_dev || now.st_ino != published.st_ino ||
+            now.st_size != published.st_size || now.st_mtime != published.st_mtime) return false;
+        return (existed ? replace_text(path, data, original.st_mode & 0777) : !unlink(path.c_str())) &&
+               sync_parent_directory(path);
+    }
+};
 
 std::string unquote(std::string s) {
     s = trim(s);
@@ -743,10 +789,13 @@ public:
         build_region_tab();
         build_apps_tab();
         build_terminal_tab();
+        mode_wait_->set_visible(false);
+        add_child(mode_wait_);
         add_child(mode_dialog_);
         mode_dialog_->on_dismissed.connect([this] {
             // DialogPanel dismisses before invoking the Keep callback.
             if (!preview_) return;
+            window_.set_focus_scope(mode_wait_.get());
             Application::instance()->set_timeout(0, [this, serial = serial_] {
                 if (preview_ && serial == serial_) decide_display(false);
             });
@@ -764,6 +813,18 @@ public:
             sync_appearance();
         });
         select_tab(0);
+        // The desktop requests logout via the same WM_DELETE_WINDOW as close.
+        window_.set_close_guard([this] {
+            if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
+            if (discard_ || !has_changes()) {
+                if (picker_ && picker_->is_visible()) picker_->close();
+                return true;
+            }
+            mode_dialog_->present("Save changes before closing?",
+                "This choice applies to all settings panels.", "Save all", [this] { apply_all(true); },
+                "Discard all", [this] { discard_ = true; window_.close(); });
+            return false;
+        });
     }
 
     ~SettingsCenter() override {
@@ -772,6 +833,7 @@ public:
     }
 
     void refresh_live_stats() {
+        if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
         if (active_tab_ == apps_tab_) refresh_apps(true);
         snapshot_ = collect_snapshot();
         if (mem_bar_ && snapshot_.mem_total_kb > 0) {
@@ -797,6 +859,7 @@ public:
 
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
+        mode_wait_->arrange({0, 0, width(), height()});
         mode_dialog_->arrange({0, 0, width(), height()});
         const int sb_w = std::clamp(width() * 26 / 100, ui_px(172), ui_px(228));
         const int pad = ui_px(14);
@@ -871,7 +934,7 @@ protected:
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
                               tab_subtitles_[active_tab_], theme.caption_font(), theme.text_secondary());
         }
-        if (dirty_ || sys_dirty_ || terminal_dirty() || region_dirty_ || input_changed()) {
+        if (has_changes()) {
             int pw = ui_px(116), ph = ui_px(24);
             Rect pill{header_rect_.right() - pw - ui_px(16), (header_rect_.height - ph) / 2, pw, ph};
             painter.fill_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.18f));
@@ -895,6 +958,11 @@ private:
     }
 
     bool terminal_dirty() const { return !(terminal_.draft() == saved_terminal_); }
+
+    bool has_changes() const {
+        return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || input_changed() ||
+               !app_drafts_.empty() || !mode_key_.empty();
+    }
 
     void preview_terminal() {
         terminal_preview_->set_preview(terminal_.draft(),
@@ -1111,7 +1179,7 @@ private:
         std::vector<ListEntry> entries;
         int selected = -1;
         for (auto &m : modes_) {
-            if (m.current && selected < 0) selected = entries.size();
+            if (mode_key_.empty() ? (m.current && selected < 0) : m.key == mode_key_) selected = entries.size();
             std::string label = m.name + "   " + std::to_string(m.width) + " x " + std::to_string(m.height);
             if (m.millihertz) {
                 auto hundredths = (m.millihertz + 5) / 10;
@@ -1124,27 +1192,47 @@ private:
         if (entries.empty()) entries.push_back({"No active RandR modes available", {}, {}});
         mode_list_->set_entries(std::move(entries));
         mode_list_->set_selected(selected);
-        mode_apply_->set_enabled(!pending_mode_ && selected >= 0);
+        mode_apply_->set_enabled(!pending_mode_ && selected >= 0 && !mode_key_.empty());
     }
 
     void decide_display(bool keep) {
         if (!preview_) return;
         preview_ = false;
+        // Do not commit the mode if another domain failed. The desktop owns
+        // the trial and restores the previous hardware state on rejection.
+        if (keep && batch_mode_) {
+            keep = save_domains();
+            if (!keep && save_error_.empty()) save_error_ = "Could not save settings.";
+        }
         X11Backend::instance().decide_mode(window_.backend_handle(), serial_, keep);
     }
 
     void display_reply(unsigned serial, DisplayReply result) {
         if (!pending_mode_ || serial != serial_) return;
-        Application::instance()->cancel_timer(mode_response_timer_);
         if (result == DisplayReply::Preview) {
+            Application::instance()->cancel_timer(mode_response_timer_);
+            watch_mode(18000);
             preview_ = true;
             mode_dialog_->present("Keep this display mode?", "Cancel to restore the previous mode.\nReverts automatically after 15 seconds.",
                                   "Keep changes", [this] { decide_display(true); });
             return;
         }
+        Application::instance()->cancel_timer(mode_response_timer_);
         pending_mode_ = preview_ = false;
         mode_dialog_->dismiss();
+        mode_wait_->set_visible(false);
+        window_.set_focus_scope(nullptr);
+        if (result == DisplayReply::Kept && save_error_.empty()) mode_key_.clear();
+        else close_after_save_ = false;
         refresh_modes();
+        update(header_rect_);
+        if (batch_mode_ && saving_) {
+            if (result == DisplayReply::Kept && save_error_.empty()) { finish_save(); return; }
+            if (result == DisplayReply::RestoreFailed) save_error_ = "Cannot restore mode.";
+            else if (save_error_.empty()) save_error_ = "Display not saved. Changes reverted.";
+            rollback_save();
+            return;
+        }
         switch (result) {
             case DisplayReply::Kept: set_status("Display saved."); break;
             case DisplayReply::Reverted: set_status("Display restored."); break;
@@ -1152,6 +1240,35 @@ private:
             case DisplayReply::RestoreFailed: set_status("Cannot restore mode.", true); break;
             default: set_status("Mode unavailable.", true); break;
         }
+    }
+
+    void watch_mode(int milliseconds) {
+        mode_response_timer_ = Application::instance()->set_timeout(milliseconds, [this, serial = serial_] {
+            if (!pending_mode_ || serial_ != serial) return;
+            X11Backend::instance().decide_mode(window_.backend_handle(), serial, false);
+            display_reply(serial, DisplayReply::Rejected);
+        });
+    }
+
+    void start_preview(bool batch) {
+        if (pending_mode_ || saving_ || mode_dialog_->is_visible()) return;
+        int i = mode_list_->selected();
+        if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
+            set_status("Selected display mode unavailable. Select another or revert.", true);
+            return;
+        }
+        batch_mode_ = batch;
+        pending_mode_ = true;
+        save_error_.clear();
+        if (picker_ && picker_->is_visible()) picker_->close();
+        // Keep the form frozen even between dismissal and the final WM reply.
+        mode_wait_->set_visible(true);
+        window_.set_focused_widget(nullptr);
+        window_.set_focus_scope(mode_wait_.get());
+        set_status("Waiting for display confirmation…");
+        mode_apply_->set_enabled(false);
+        X11Backend::instance().request_mode(window_.backend_handle(), ++serial_, modes_[i]);
+        watch_mode(5000);
     }
 
     void build_display_tab() {
@@ -1164,19 +1281,13 @@ private:
         disp_card->add_row("Resolution", "15-second preview", mode_apply_);
         backend.on_display_change = [this] { refresh_modes(); };
         backend.on_display_reply = [this](unsigned serial, DisplayReply result) { display_reply(serial, result); };
-        mode_apply_->on_click.connect([this] {
-            int i = mode_list_->selected();
+        mode_list_->on_selected.connect([this](int i) {
             if (pending_mode_ || i < 0 || size_t(i) >= modes_.size()) return;
-            pending_mode_ = true;
-            mode_apply_->set_enabled(false);
-            X11Backend::instance().request_mode(window_.backend_handle(), ++serial_, modes_[i]);
-            mode_response_timer_ = Application::instance()->set_timeout(5000, [this, serial = serial_] {
-                if (pending_mode_ && !preview_ && serial_ == serial) {
-                    X11Backend::instance().decide_mode(window_.backend_handle(), serial, false);
-                    display_reply(serial, DisplayReply::Rejected);
-                }
-            });
+            mode_key_ = modes_[i].current ? std::string{} : modes_[i].key;
+            mode_apply_->set_enabled(!mode_key_.empty());
+            mark_dirty(false);
         });
+        mode_apply_->on_click.connect([this] { start_preview(false); });
         refresh_modes();
         disp_card->add_row("Graphics Driver", snapshot_.gpu_driver, nullptr);
         disp_card->add_row("MIT-SHM Presentation", backend.has_shm() ? "Active (Zero-Copy)" : "Standard XPutImage", nullptr);
@@ -1217,17 +1328,17 @@ private:
                                                                        : "Read-only preview (root required to edit /etc)");
         login_title_box_->set_text(snapshot_.login_title);
         login_title_box_->set_enabled(geteuid() == 0);
-        login_title_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
+        login_title_box_->on_text_changed.connect([this](const std::string &) { login_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Greeter Heading", "Title shown on the graphical login card", login_title_box_);
 
         login_user_box_->set_text(snapshot_.login_default_user);
         login_user_box_->set_enabled(geteuid() == 0);
-        login_user_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
+        login_user_box_->on_text_changed.connect([this](const std::string &) { login_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Default Username", "Pre-selected user account on sign-in", login_user_box_);
 
         login_root_switch_->set_checked(snapshot_.login_allow_root, false);
         login_root_switch_->set_enabled(geteuid() == 0);
-        login_root_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
+        login_root_switch_->on_toggled.connect([this](bool) { login_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Allow Root Sign-In", "Show root account in graphical greeter", login_root_switch_);
         page->add_card(login_card);
 
@@ -1235,6 +1346,7 @@ private:
     }
 
     void build_network_tab() {
+        network_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("NetworkPage");
 
         auto if_card = std::make_shared<SectionCard>("Network Interfaces", "Active kernel network interfaces via getifaddrs()");
@@ -1339,9 +1451,18 @@ private:
         apps_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
         auto card = std::make_shared<SectionCard>("Document type",
-            "Apply saves the selected app. Reset restores the system choice for this type.");
+            "Apply saves all choices. Reset selects the system default for this type.");
         mime_types_->set_options(XdgRegistry::document_types());
         mime_types_->on_selected.connect([this](int) { set_status({}); refresh_apps(); });
+        app_list_->on_selected.connect([this](int i) {
+            if (i < 0 || size_t(i) >= app_ids_.size()) return;
+            auto prior = app_drafts_.find(selected_mime());
+            bool was_reset = prior != app_drafts_.end() && prior->second.empty();
+            if (app_ids_[i] == current_id_) app_drafts_.erase(selected_mime());
+            else app_drafts_[selected_mime()] = app_ids_[i];
+            if (was_reset) refresh_apps();
+            mark_dirty(false);
+        });
         card->add_full_widget(mime_types_, 36);
         card->add_full_widget(current_app_, 28);
         card->add_full_widget(app_list_, 174);
@@ -1364,6 +1485,8 @@ private:
             std::equal(apps.begin(), apps.end(), app_ids_.begin(),
                        [](const auto &app, const auto &id) { return app.id == id; })) return;
         current_id_ = current.id;
+        auto draft = app_drafts_.find(mime);
+        const auto &choice = draft == app_drafts_.end() ? current.id : draft->second;
         current_app_->set_color(current_theme().text_primary());
         current_app_->set_font(current_theme().default_font());
         current_app_->set_text(current.id.empty() ? "No compatible application installed" :
@@ -1372,25 +1495,33 @@ private:
         app_ids_.clear();
         int selected = -1;
         for (const auto &app : apps) {
-            if (app.id == current.id) selected = static_cast<int>(entries.size());
+            if (app.id == choice) selected = static_cast<int>(entries.size());
             entries.push_back({app.name, app.id, app.icon});
             app_ids_.push_back(app.id);
         }
         app_list_->set_entries(std::move(entries));
         app_list_->set_selected(selected);
+        if (draft != app_drafts_.end() && choice.empty()) current_app_->set_text("Pending: system default");
     }
 
-    void save_app(bool reset) {
-        int index = app_list_->selected();
-        if (!reset && (index < 0 || static_cast<size_t>(index) >= app_ids_.size())) {
-            set_status("Select an application first.", true);
-            return;
+    bool save_apps() {
+        if (app_drafts_.empty()) return true;
+        const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+        std::string dir = config && *config == '/' ? config : home && *home == '/' ? std::string(home) + "/.config" : "";
+        FileSnapshot before;
+        if (dir.empty() || !before.capture(dir + "/mimeapps.list")) {
+            save_error_ = "Cannot read default applications.";
+            return false;
         }
-        bool ok = reset ? XdgRegistry::reset_default(selected_mime())
-                        : XdgRegistry::set_default(selected_mime(), app_ids_[index]);
-        if (!ok) set_status(std::string("Save failed: ") + strerror(errno), true);
-        else set_status(reset ? "System default restored." : "Default application saved.");
-        refresh_apps();
+        bool ok = true;
+        for (const auto &[mime, id] : app_drafts_) {
+            ok = id.empty() ? XdgRegistry::reset_default(mime) : XdgRegistry::set_default(mime, id);
+            if (!ok) {
+                save_error_ = mime + ": " + strerror(errno);
+                break;
+            }
+        }
+        return remember_write(std::move(before), true) && ok;
     }
 
     void build_region_tab() {
@@ -1506,6 +1637,7 @@ private:
     }
 
     void reset_defaults() {
+        if (pending_mode_ || saving_) return;
         if (active_tab_ == terminal_tab_) {
             terminal_.load(TerminalProfile{});
             preview_terminal();
@@ -1513,7 +1645,12 @@ private:
             set_status("Terminal defaults loaded. Click Apply to save.");
             return;
         }
-        if (active_tab_ == apps_tab_) { save_app(true); return; }
+        if (active_tab_ == apps_tab_) {
+            app_drafts_[selected_mime()] = {};
+            refresh_apps();
+            mark_dirty(false);
+            return;
+        }
         if (active_tab_ == display_tab_) {
             pending_region_.input = session_input_defaults();
             sync_input();
@@ -1547,27 +1684,94 @@ private:
     }
 
     void revert_changes() {
-        if (active_tab_ == apps_tab_) { set_status({}); refresh_apps(); return; }
-        reload_terminal();
+        if (pending_mode_ || saving_) return;
+        if (active_tab_ == apps_tab_) {
+            app_drafts_.erase(selected_mime());
+            set_status({});
+            refresh_apps();
+            mark_dirty(false);
+            return;
+        }
         if (active_tab_ == terminal_tab_) {
+            reload_terminal();
             set_status("Terminal settings reloaded.");
             return;
         }
-        pending_region_ = saved_region_;
-        load_appearance(ThemeManager::instance().read_appearance());
-        sync_controls_from_state();
+        if (active_tab_ == region_tab_) {
+            auto input = pending_region_.input;
+            pending_region_ = saved_region_;
+            pending_region_.input = input;
+            sync_region();
+        } else if (active_tab_ == display_tab_) {
+            mode_key_.clear();
+            refresh_modes();
+            pending_region_.input = saved_region_.input;
+            sync_input();
+            snapshot_ = collect_snapshot();
+            login_title_box_->set_text(snapshot_.login_title);
+            login_user_box_->set_text(snapshot_.login_default_user);
+            login_root_switch_->set_checked(snapshot_.login_allow_root, false);
+            login_dirty_ = false;
+        } else if (active_tab_ == network_tab_) {
+            snapshot_ = collect_snapshot();
+            hostname_box_->set_text(snapshot_.hostname);
+            dns1_box_->set_text(snapshot_.dns1);
+            dns2_box_->set_text(snapshot_.dns2);
+            svc_net_switch_->set_checked(snapshot_.network_enable, false);
+            svc_sshd_switch_->set_checked(snapshot_.sshd_enable, false);
+            svc_httpd_switch_->set_checked(snapshot_.httpd_enable, false);
+            sys_dirty_ = false;
+        } else {
+            load_appearance(ThemeManager::instance().read_appearance());
+            sync_appearance();
+        }
+        update(header_rect_);
         set_status("Changes reverted.");
     }
 
+    bool remember_write(FileSnapshot before, bool may_be_unchanged = false) {
+        if (lstat(before.path.c_str(), &before.published)) {
+            if (may_be_unchanged && !before.existed && errno == ENOENT) return true;
+            save_error_ = "Cannot verify " + before.path;
+            return false;
+        }
+        // XDG resets can be no-ops, and a batch can reuse the first inode.
+        if (may_be_unchanged && before.existed && before.original.st_dev == before.published.st_dev &&
+            before.original.st_ino == before.published.st_ino) {
+            FileSnapshot current;
+            if (current.capture(before.path) && current.data == before.data) return true;
+        }
+        undo_.push_back([file = std::move(before)] { return file.restore(); });
+        return true;
+    }
+
+    bool write_file_text(const std::string &path, const std::string &content) {
+        FileSnapshot before;
+        if (!before.capture(path) || !replace_text(path, content, before.existed ? before.original.st_mode & 0777 : 0644))
+            return false;
+        return remember_write(std::move(before)) && sync_parent_directory(path);
+    }
+
     bool save_system_configs(std::string &error) {
-        if (!sys_dirty_) return true;
+        if (!sys_dirty_ && !login_dirty_) return true;
         if (geteuid() != 0) {
             error = "Root privileges required to update /etc system files.";
             return false;
         }
+        if (sys_dirty_ && !save_network(error)) return false;
+        return !login_dirty_ || save_login(error);
+    }
+
+    bool save_network(std::string &error) {
         auto host = trim(hostname_box_->text());
-        if (!host.empty()) {
-            if (!write_file_text("/etc/hostname", host + "\n") || sethostname(host.c_str(), host.size()) != 0) {
+        char name[256]{};
+        if (host.empty() || gethostname(name, sizeof(name))) {
+            error = "Cannot determine hostname.";
+            return false;
+        }
+        if (host != name) {
+            // SzpontOS gethostname reads this file directly; sethostname would truncate it again.
+            if (!write_file_text("/etc/hostname", host + "\n")) {
                 error = "Failed to update /etc/hostname.";
                 return false;
             }
@@ -1609,31 +1813,37 @@ private:
                 error = "Failed to update /etc/rc.conf.";
                 return false;
             }
+        } else {
+            error = "Failed to read /etc/rc.conf.";
+            return false;
         }
+        return true;
+    }
 
-        // Update /etc/szpontlogin.conf
+    bool save_login(std::string &error) {
         std::vector<std::string> login_lines;
         if (read_file_lines("/etc/szpontlogin.conf", login_lines)) {
             std::string out;
+            std::map<std::string, std::string> fields{
+                {"title", trim(login_title_box_->text())},
+                {"default_user", trim(login_user_box_->text())},
+                {"allow_root", login_root_switch_->is_checked() ? "true" : "false"}
+            };
             for (const auto &line : login_lines) {
-                auto t = trim(line);
-                if (t.rfind("title", 0) == 0 && t.find('=') != std::string::npos) {
-                    out += "title = " + trim(login_title_box_->text()) + "\n";
-                } else if (t.rfind("default_user", 0) == 0 && t.find('=') != std::string::npos) {
-                    out += "default_user = " + trim(login_user_box_->text()) + "\n";
-                } else if (t.rfind("allow_root", 0) == 0 && t.find('=') != std::string::npos) {
-                    out += std::string("allow_root = ") + (login_root_switch_->is_checked() ? "true" : "false") + "\n";
-                } else {
-                    out += line;
-                    if (line.empty() || line.back() != '\n') out += '\n';
-                }
+                auto equals = line.find('=');
+                if (equals != std::string::npos && fields.count(trim(line.substr(0, equals)))) continue;
+                out += line;
+                if (line.empty() || line.back() != '\n') out += '\n';
             }
+            for (const auto &[key, value] : fields) out += key + " = " + value + "\n";
             if (!write_file_text("/etc/szpontlogin.conf", out)) {
                 error = "Failed to update /etc/szpontlogin.conf.";
                 return false;
             }
+        } else {
+            error = "Failed to read /etc/szpontlogin.conf.";
+            return false;
         }
-        sys_dirty_ = false;
         return true;
     }
 
@@ -1645,14 +1855,14 @@ private:
             ~DirectoryLock() { if (fd >= 0) close(fd); }
         } lock{session_lock_profile(home, LOCK_EX)};
         if (lock.fd < 0) {
-            set_status(std::string("Profile lock: ") + strerror(errno), true);
+            save_error_ = std::string("Profile lock: ") + strerror(errno);
             return false;
         }
 
         // Merge only fields edited here; another window may have saved since opening.
         auto profile = session_settings(0);
         if (session_read_profile(home, &profile) && errno != ENOENT) {
-            set_status(std::string("Cannot read profile: ") + strerror(errno), true);
+            save_error_ = std::string("Cannot read profile: ") + strerror(errno);
             return false;
         }
         const auto &pending = pending_region_, &saved = saved_region_;
@@ -1666,88 +1876,117 @@ private:
 
         session_update_t update;
         if (session_stage_profile(home, &profile, &update)) {
-            set_status(std::string("Profile: ") + strerror(errno), true);
+            save_error_ = std::string("Profile: ") + strerror(errno);
             return false;
         }
         X11Backend::InputControls before{};
         auto layout = backend.keyboard_layout();
         const char *next = session_layout(&profile);
         bool change_layout = region_dirty_ && layout != next;
-        if ((change_layout && layout.empty()) || !backend.input_controls(before)) {
+        FileSnapshot previous;
+        if (!previous.capture(update.path) || (change_layout && layout.empty()) || !backend.input_controls(before)) {
             unlink(update.temporary);
-            set_status("Cannot read X11 controls. Profile unchanged.", true);
+            save_error_ = "Cannot read current input settings.";
             return false;
         }
-        auto rollback = [&](std::string error) {
+        undo_.push_back([change_layout, layout, before] {
+            auto &backend = X11Backend::instance();
             bool restored = !change_layout || backend.keyboard_layout() == layout || backend.set_keyboard_layout(layout);
-            if (!backend.set_input_controls(before) || !restored) error = "X11 restore failed. Sign in again.";
-            set_status(error, true);
-            return false;
-        };
+            return backend.set_input_controls(before) && restored;
+        });
         if ((change_layout && !backend.set_keyboard_layout(next)) ||
             !backend.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold})) {
             unlink(update.temporary);
-            return rollback("X11 rejected settings. Profile unchanged.");
-        }
-        if (session_commit_profile(&update)) return rollback(std::string("Profile: ") + strerror(errno));
-        saved_region_ = pending_region_ = profile;
-        sync_input();
-        sync_region();
-        bool synced = fsync(lock.fd) == 0;
-        close(lock.fd);
-        lock.fd = -1;
-        backend.notify_session_settings();
-        if (export_session_settings(&saved_region_) || load_session_settings()) {
-            set_status("Saved. Sign in again to refresh.", true);
+            save_error_ = "X11 rejected settings.";
             return false;
         }
-        if (!synced) {
-            set_status("Applied, but disk sync failed.", true);
+        if (session_commit_profile(&update)) {
+            save_error_ = std::string("Profile: ") + strerror(errno);
             return false;
         }
+        if (!remember_write(std::move(previous))) return false;
+        undo_.push_back([old = session_settings(1)] {
+            return !export_session_settings(&old) && !load_session_settings();
+        });
+        if (fsync(lock.fd) || export_session_settings(&profile) || load_session_settings()) {
+            save_error_ = "Cannot sync or activate session settings.";
+            return false;
+        }
+        merged_region_ = profile;
         return true;
     }
 
-    void apply_all() {
-        if (active_tab_ == apps_tab_) { save_app(false); return; }
-        auto &manager = ThemeManager::instance();
-        std::string error;
-        if (terminal_dirty()) {
-            saving_ = true;
-            auto result = TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, error);
-            saving_ = false;
-            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-                saved_terminal_ = TerminalProfiles::instance().current();
-                terminal_.load(saved_terminal_);
-                preview_terminal();
-                update(header_rect_);
-            }
-            if (result != ProfileSave::Saved) {
-                set_status(error, true);
-                return;
-            }
+    template<class Save>
+    bool save_profile(const std::string &name, Save save) {
+        FileSnapshot before;
+        auto dir = ProfileIO::profile_directory();
+        if (dir.empty() || !before.capture(dir + "/" + name + ".conf")) {
+            save_error_ = "Cannot read " + name + " profile.";
+            return false;
+        }
+        auto result = save();
+        if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return false;
+        return remember_write(std::move(before)) && result == ProfileSave::Saved;
+    }
+
+    // Keep drafts and baselines intact until every writer (including the WM)
+    // has acknowledged success. Undo publications in reverse order on failure.
+    bool save_domains() {
+        saving_ = true;
+        save_error_.clear();
+        if (!save_system_configs(save_error_) || !save_apps()) return false;
+        if (terminal_dirty() && !save_profile("terminal", [this] {
+            return TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_);
+        })) return false;
+        if (dirty_ && !save_profile("appearance", [this] {
+            return ThemeManager::instance().save_appearance(pending_app_, saved_app_, save_error_);
+        })) return false;
+        return !(region_dirty_ || input_changed()) || save_session();
+    }
+
+    void rollback_save() {
+        bool restored = true;
+        for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) restored = (*it)() && restored;
+        undo_.clear();
+        ThemeManager::instance().refresh_profile(true);
+        TerminalProfiles::instance().refresh();
+        saving_ = close_after_save_ = false;
+        set_status(restored ? save_error_ : "Rollback incomplete. Check settings before retrying.", true);
+        update();
+    }
+
+    void finish_save() {
+        undo_.clear();
+        bool regional = region_dirty_;
+        if (regional || input_changed()) {
+            saved_region_ = pending_region_ = merged_region_;
+            sync_input();
+            sync_region();
+            X11Backend::instance().notify_session_settings();
         }
         if (dirty_) {
-            saving_ = true;
-            auto result = manager.save_appearance(pending_app_, saved_app_, error);
-            saving_ = false;
-            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-                load_appearance(manager.appearance());
-                sync_appearance();
-            }
-            if (result != ProfileSave::Saved) {
-                set_status(error, true);
-                return;
-            }
+            load_appearance(ThemeManager::instance().appearance());
+            sync_appearance();
         }
-        if (!save_system_configs(error)) {
-            set_status(error, true);
-            return;
-        }
-        bool regional = region_dirty_;
-        if ((regional || input_changed()) && !save_session()) return;
+        if (terminal_dirty()) reload_terminal();
+        sys_dirty_ = login_dirty_ = false;
+        app_drafts_.clear();
+        if (active_tab_ == apps_tab_) refresh_apps();
+        saving_ = false;
         set_status(regional ? "Saved. Sign in again for open apps." : "Settings applied.");
         update();
+        if (close_after_save_) {
+            close_after_save_ = false;
+            window_.close();
+        }
+    }
+
+    void apply_all(bool close_after = false) {
+        if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
+        close_after_save_ = close_after;
+        if (!mode_key_.empty()) start_preview(true);
+        else if (save_domains()) finish_save();
+        else rollback_save();
     }
 
     void load_appearance(const Appearance &profile) {
@@ -1791,9 +2030,13 @@ private:
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> mode_apply_{std::make_shared<Button>("Apply mode")};
     std::shared_ptr<DialogPanel> mode_dialog_{std::make_shared<DialogPanel>()};
+    std::shared_ptr<Widget> mode_wait_{std::make_shared<Widget>("DisplayWait")};
     unsigned serial_{};
     TimerId mode_response_timer_{};
     bool pending_mode_{false}, preview_{false};
+    bool batch_mode_{false}, close_after_save_{false}, discard_{false};
+    std::string mode_key_, save_error_;
+    std::vector<std::function<bool()>> undo_;
     Appearance pending_app_, saved_app_;
     ConnectionId appearance_connection_{};
     bool syncing_appearance_{false}, saving_{false};
@@ -1859,20 +2102,23 @@ private:
     int active_tab_{0};
     std::string status_;
     bool status_error_{false};
-    session_settings_t saved_region_{}, pending_region_{};
+    session_settings_t saved_region_{}, pending_region_{}, merged_region_{};
     std::shared_ptr<SegmentedControl> language_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> timezone_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> keyboard_{std::make_shared<SegmentedControl>()};
     bool region_dirty_{false};
     int region_tab_{-1};
     int apps_tab_{-1};
+    int network_tab_{-1};
     std::shared_ptr<SegmentedControl> mime_types_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<ListBox> app_list_{std::make_shared<ListBox>()};
     std::shared_ptr<Label> current_app_{std::make_shared<Label>()};
     std::vector<std::string> app_ids_;
     std::string current_id_;
+    std::map<std::string, std::string> app_drafts_;
     bool dirty_{false};
     bool sys_dirty_{false};
+    bool login_dirty_{false};
 };
 
 } // namespace
