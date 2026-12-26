@@ -42,6 +42,11 @@ static inline bool pty_get_user(void *dst, const void *src, size_t len) {
 #define PTY_READ_EVENTS (POLLIN | POLLRDNORM)
 #define PTY_WRITE_EVENTS (POLLOUT | POLLWRNORM)
 
+enum { TCGETS = 0x5401, TCSETS, TCSETSW, TCSETSF, TCSBRK = 0x5409, TCXONC, TCFLSH };
+enum { TCIFLUSH, TCOFLUSH, TCIOFLUSH };
+enum { TCOOFF, TCOON, TCIOFF, TCION };
+enum { TTY_VSTART = 8, TTY_VSTOP = 9, TTY_IFLAG_IXANY = 0004000 };
+
 /* sys_open clones the devfs node. Poll watches use the clone's address. */
 typedef struct pty_open {
     vfs_node_t *node;
@@ -69,6 +74,11 @@ typedef struct pty_pair {
     size_t s2m_head;
     size_t s2m_tail;
     size_t s2m_count;
+    bool stopped;
+    bool manual_stop;
+    /* TCIOFF/TCION must reach the peer even when normal output is stopped. */
+    uint8_t flow[16];
+    size_t flow_count;
 
     spinlock_t lock;
     wait_queue_t m2s_wq;
@@ -95,12 +105,72 @@ static void pty_notify_slaves_locked(pty_pair_t *pty, unsigned events) {
         vfs_poll_notify(s->node, events);
 }
 
+/* Each open has its own node. The VFS write callback lacks a file argument. */
+static bool pty_nonblock(vfs_node_t *node) {
+    process_t *p = sched_get_current_process();
+    for (int i = 0; p && i < MAX_FD; ++i) {
+        if (!p->fds[i]) continue;
+        file_descriptor_t *file = fd_get(p, i);
+        if (!file) continue;
+        bool match = file->node == node;
+        bool nonblock = file->flags & PTY_NONBLOCK;
+        fd_release(file);
+        if (match) return nonblock;
+    }
+    return false;
+}
+
+static bool pty_interrupted(void) {
+    thread_t *t = sched_get_current_thread();
+    process_t *p = sched_get_current_process();
+    return !t || !p || process_exit_pending() ||
+           ((p->pending_signals | t->thread_pending) & ~t->blocked_signals);
+}
+
+/* Always return with the pair locked. Register before releasing the lock so
+ * even a single read, resume or close between prepare and commit wakes us. */
+static int pty_wait_locked(pty_pair_t *pty, wait_queue_t *queue, bool nonblock) {
+    if (nonblock) return -11;
+    if (pty_interrupted()) return -4;
+    wait_node_t wn;
+    wait_queue_prepare(queue, &wn, NULL);
+    spinlock_release(&pty->lock);
+    wait_queue_commit_timeout(queue, &wn, 0, false);
+    spinlock_acquire(&pty->lock);
+    if (!pty->allocated || pty->slave_hung_up) return -5;
+    return pty_interrupted() ? -4 : 0;
+}
+
+static bool pty_output_ready(pty_pair_t *pty) {
+    return pty->flow_count || (!pty->stopped && pty->s2m_count);
+}
+
+static void pty_output_changed(pty_pair_t *pty) {
+    if (pty_output_ready(pty)) vfs_poll_notify(pty->master_node, PTY_READ_EVENTS);
+    if (!pty->stopped && pty->s2m_count < PTY_BUFFER_SIZE)
+        pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
+    wait_queue_wake_all(&pty->s2m_wq);
+}
+
+static void pty_flush_locked(pty_pair_t *pty, unsigned selector) {
+    if (selector != TCOFLUSH) {
+        ++pty->read_epoch;
+        pty->m2s_head = pty->m2s_tail = pty->m2s_count = pty->m2s_ready = 0;
+    }
+    if (selector != TCIFLUSH) {
+        pty->s2m_head = pty->s2m_tail = pty->s2m_count = 0;
+        pty->flow_count = 0;
+        pty_output_changed(pty);
+    }
+    vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
+    wait_queue_wake_all(&pty->m2s_wq);
+}
+
 /* =========================================================================
  * Master Node Operations
  * ========================================================================= */
 
-static ssize_t pty_master_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
-    (void)offset;
+static ssize_t pty_read_output(vfs_node_t *node, size_t size, void *buffer, bool nonblock) {
     pty_pair_t *pty = (pty_pair_t *)node->device_data;
     if (!pty || !buffer || size == 0)
         return 0;
@@ -109,7 +179,23 @@ static ssize_t pty_master_read(vfs_node_t *node, off_t offset, size_t size, void
     size_t read_bytes = 0;
 
     spinlock_acquire(&pty->lock);
-    while (read_bytes < size && pty->s2m_count > 0) {
+    while (!pty_output_ready(pty)) {
+        int rc = pty->slave_hung_up ? -5 : pty_wait_locked(pty, &pty->s2m_wq, nonblock);
+        if (rc && !pty_output_ready(pty)) {
+            spinlock_release(&pty->lock);
+            return rc;
+        }
+    }
+    if (pty->flow_count) {
+        read_bytes = size < pty->flow_count ? size : pty->flow_count;
+        if (!pty_put_user(dst, pty->flow, read_bytes)) {
+            spinlock_release(&pty->lock);
+            return -14;
+        }
+        pty->flow_count -= read_bytes;
+        memmove(pty->flow, pty->flow + read_bytes, pty->flow_count);
+    }
+    while (!pty->stopped && read_bytes < size && pty->s2m_count > 0) {
         size_t n = PTY_BUFFER_SIZE - pty->s2m_tail;
         if (n > pty->s2m_count) n = pty->s2m_count;
         if (n > size - read_bytes) n = size - read_bytes;
@@ -122,45 +208,40 @@ static ssize_t pty_master_read(vfs_node_t *node, off_t offset, size_t size, void
         pty->s2m_tail = (pty->s2m_tail + n) % PTY_BUFFER_SIZE;
         pty->s2m_count -= n;
     }
-    bool hung_up = pty->slave_hung_up;
-    if (read_bytes) pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
+    if (!pty->stopped) pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
     spinlock_release(&pty->lock);
-
-    if (read_bytes > 0) {
-        wait_queue_wake_all(&pty->s2m_wq);
-        vfs_poll_notify(node, PTY_WRITE_EVENTS); /* echo space */
-    }
-
-    if (read_bytes == 0) {
-        if (hung_up) {
-            return -5; /* -EIO when slave closed (Linux standard for pty master EOF) */
-        }
-        return -11; /* -EAGAIN */
-    }
-
+    wait_queue_wake_all(&pty->s2m_wq);
+    wait_queue_wake_all(&pty->m2s_wq); /* echo space */
+    vfs_poll_notify(node, PTY_WRITE_EVENTS);
     return (ssize_t)read_bytes;
 }
 
+static ssize_t pty_master_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
+    (void)offset;
+    return pty_read_output(node, size, buffer, pty_nonblock(node));
+}
+
 static int pty_get_termios(pty_pair_t *pty, uintptr_t arg) {
-    if (!arg) return -22;
+    if (!arg) return -14;
     spinlock_acquire(&pty->lock);
     termios_t settings = pty->term;
     spinlock_release(&pty->lock);
-    return pty_put_user((void *)arg, &settings, sizeof(settings)) ? 0 : -14;
+    return copy_to_user(arg, &settings, sizeof(settings)) ? 0 : -14;
 }
 
-static int pty_set_termios(pty_pair_t *pty, uintptr_t arg, bool flush) {
-    termios_t settings;
-    if (!pty_get_user(&settings, (const void *)arg, sizeof(settings))) return -14;
-    spinlock_acquire(&pty->lock);
+static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
     bool was_canon = pty->term.c_lflag & TTY_LFLAG_ICANON;
     bool canon = settings.c_lflag & TTY_LFLAG_ICANON;
-    if (flush || was_canon != canon || settings.c_cc[TTY_VMIN] != pty->term.c_cc[TTY_VMIN] ||
+    if (was_canon != canon || settings.c_cc[TTY_VMIN] != pty->term.c_cc[TTY_VMIN] ||
         settings.c_cc[TTY_VTIME] != pty->term.c_cc[TTY_VTIME])
         ++pty->read_epoch;
     pty->term = settings;
+    if (!(settings.c_iflag & TTY_IFLAG_IXON) && !pty->manual_stop && pty->stopped) {
+        pty->stopped = false;
+        pty_output_changed(pty);
+    }
     if (flush) {
-        pty->m2s_head = pty->m2s_tail = pty->m2s_count = pty->m2s_ready = 0;
+        pty_flush_locked(pty, TCIFLUSH);
     } else if (was_canon && !canon) {
         /* EOF markers occupy ring slots but are not input bytes. */
         size_t kept = 0;
@@ -179,9 +260,8 @@ static int pty_set_termios(pty_pair_t *pty, uintptr_t arg, bool flush) {
     }
     pty_notify_slaves_locked(pty, PTY_READ_EVENTS);
     vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
-    spinlock_release(&pty->lock);
     wait_queue_wake_all(&pty->m2s_wq);
-    return 0;
+    wait_queue_wake_all(&pty->s2m_wq);
 }
 
 /* Called with the pair locked. Reserve echo space before accepting input so
@@ -243,6 +323,8 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
 
     char input[128];
     size_t written = 0;
+    bool nonblock = pty_nonblock(node);
+    int error = 0;
 
     while (written < size) {
         if (!(written % sizeof(input))) {
@@ -255,6 +337,27 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
         }
         char c = input[written++ % sizeof(input)];
         spinlock_acquire(&pty->lock);
+        if (pty->slave_hung_up) {
+            --written;
+            error = -5;
+            spinlock_release(&pty->lock);
+            break;
+        }
+
+        if (pty->term.c_iflag & TTY_IFLAG_IXON) {
+            bool stop = c && c == (char)pty->term.c_cc[TTY_VSTOP];
+            bool start = c && c == (char)pty->term.c_cc[TTY_VSTART];
+            if (!pty->manual_stop && (stop || start || (pty->term.c_iflag & TTY_IFLAG_IXANY))) {
+                if (pty->stopped != stop) {
+                    pty->stopped = stop;
+                    pty_output_changed(pty);
+                }
+            }
+            if (stop || start) {
+                spinlock_release(&pty->lock);
+                continue;
+            }
+        }
 
         /* Signal handling if ISIG is enabled: route strictly to foreground process group */
         if (c && (pty->term.c_lflag & TTY_LFLAG_ISIG)) {
@@ -269,10 +372,7 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
 
             if (sig != 0) {
                 pid_t foreground = pty->fg_pgrp;
-                if (!(pty->term.c_lflag & TTY_LFLAG_NOFLSH)) {
-                    pty->m2s_head = pty->m2s_tail;
-                    pty->m2s_count = pty->m2s_ready = 0;
-                }
+                if (!(pty->term.c_lflag & TTY_LFLAG_NOFLSH)) pty_flush_locked(pty, TCIOFLUSH);
                 spinlock_release(&pty->lock);
                 if (foreground > 1) process_signal_pgrp(foreground, sig);
                 continue;
@@ -294,27 +394,91 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             }
         }
 
-        bool accepted = pty_input(pty, c);
-        spinlock_release(&pty->lock);
-        if (!accepted) {
+        if (!pty_input(pty, c)) {
             written--;
-            break;
+            if (!written) error = pty_wait_locked(pty, &pty->m2s_wq, nonblock);
+            spinlock_release(&pty->lock);
+            if (written || error) break;
+            continue;
         }
+        spinlock_release(&pty->lock);
     }
 
     if (written > 0) {
         wait_queue_wake_all(&pty->m2s_wq);
         spinlock_acquire(&pty->lock);
         pty_notify_slaves_locked(pty, PTY_READ_EVENTS);
+        if (pty_output_ready(pty)) {
+            wait_queue_wake_all(&pty->s2m_wq);
+            vfs_poll_notify(node, PTY_READ_EVENTS);
+        }
         spinlock_release(&pty->lock);
-        vfs_poll_notify(node, PTY_READ_EVENTS | PTY_WRITE_EVENTS);
+        vfs_poll_notify(node, PTY_WRITE_EVENTS);
     }
 
-    return written ? (ssize_t)written : -11;
+    return written ? (ssize_t)written : error;
+}
+
+static int pty_background_io(pty_pair_t *pty, int sig);
+
+/* Unlike ordinary writes, changing the controlling terminal is subject to
+ * SIGTTOU regardless of TOSTOP. Recheck ownership after every sleep. */
+static int pty_control_locked(pty_pair_t *pty) {
+    while (pty->allocated && !pty->slave_hung_up) {
+        int rc = pty_background_io(pty, SIGTTOU);
+        if (rc <= 0) return rc;
+    }
+    return -5;
+}
+
+static int pty_termios_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
+    termios_t settings;
+    bool setting = request == TCSETS || request == TCSETSW || request == TCSETSF;
+    if (setting && !copy_from_user(&settings, arg, sizeof(settings))) return -14;
+    if ((request == TCFLSH && arg > TCIOFLUSH) || (request == TCXONC && arg > TCION) ||
+        (request == TCSBRK && arg > 0x7fffffff)) return -22;
+
+    spinlock_acquire(&pty->lock);
+    int rc;
+    for (;;) {
+        rc = pty_control_locked(pty);
+        if (rc) break;
+        if (request == TCFLSH) {
+            pty_flush_locked(pty, arg);
+            break;
+        }
+        if (request == TCXONC) {
+            if (arg == TCOOFF || arg == TCOON) {
+                pty->manual_stop = pty->stopped = arg == TCOOFF;
+            } else {
+                uint8_t c = pty->term.c_cc[arg == TCIOFF ? TTY_VSTOP : TTY_VSTART];
+                if (!c) break;
+                if (pty->flow_count == sizeof(pty->flow)) {
+                    rc = pty_wait_locked(pty, &pty->s2m_wq, false);
+                    if (rc) break;
+                    continue;
+                }
+                pty->flow[pty->flow_count++] = c;
+            }
+            pty_output_changed(pty);
+            break;
+        }
+        /* A PTY has no physical break line. Both forms of TCSBRK wait
+         * for delivery to the master, just like TCSETSW and TCSETSF. */
+        if (request != TCSETS && (pty->s2m_count || pty->flow_count)) {
+            rc = pty_wait_locked(pty, &pty->s2m_wq, false);
+            if (rc) break;
+            continue;
+        }
+        if (setting) pty_apply_locked(pty, settings, request == TCSETSF);
+        break;
+    }
+    spinlock_release(&pty->lock);
+    return rc;
 }
 
 static int pty_terminal_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
-    if (!arg) return -22;
+    if (!arg) return -14;
     struct winsize ws;
     pid_t group;
     if (request == TIOCSWINSZ && !copy_from_user(&ws, arg, sizeof(ws))) return -14;
@@ -337,57 +501,51 @@ static int pty_terminal_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) 
         group = pty->fg_pgrp;
         break;
     case 0x5410: /* TIOCSPGRP */
-        result = process_ctty_set_pgrp(pty->slave_node, group);
+        result = pty_control_locked(pty);
+        if (!result) result = process_ctty_set_pgrp(pty->slave_node, group);
         if (!result) pty->fg_pgrp = group;
         break;
     }
     spinlock_release(&pty->lock);
     if (notify > 1) process_signal_pgrp(notify, SIGWINCH);
-    if (request == 0x5410 && !result) wait_queue_wake_all(&pty->m2s_wq);
+    if (request == 0x5410 && !result) {
+        wait_queue_wake_all(&pty->m2s_wq);
+        wait_queue_wake_all(&pty->s2m_wq);
+    }
     if (request == TIOCGWINSZ && !copy_to_user(arg, &ws, sizeof(ws))) return -14;
     if (request == 0x540F && !copy_to_user(arg, &group, sizeof(group))) return -14;
     return result;
 }
 
-static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
-    pty_pair_t *pty = (pty_pair_t *)node->device_data;
-    if (!pty)
-        return -22; /* -EINVAL */
-
+static int pty_common_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
     switch (request) {
     case TIOCGPTN:
-        if (!arg)
-            return -22;
-        if (!pty_put_user((void *)arg, &pty->index, sizeof(int)))
-            return -14; /* -EFAULT */
-        return 0;
-    case TIOCSPTLCK: {
-        if (!arg)
-            return -22;
-        int lck = 0;
-        if (!pty_get_user(&lck, (const void *)arg, sizeof(int)))
-            return -14; /* -EFAULT */
-        pty->locked = (lck != 0);
-        return 0;
-    }
+        return copy_to_user(arg, &pty->index, sizeof(int)) ? 0 : -14;
     case TIOCGWINSZ:
     case TIOCSWINSZ:
     case 0x540F:
     case 0x5410:
         return pty_terminal_ioctl(pty, request, arg);
-    case 0x5401: /* TCGETS */
+    case TCGETS:
         return pty_get_termios(pty, arg);
-    case 0x5402: /* TCSETS */
-    case 0x5403: /* TCSETSW */
-    case 0x5404: /* TCSETSF */
-        if (!arg)
-            return -22;
-        return pty_set_termios(pty, arg, request == 0x5404);
-    case 0x5421: /* FIONBIO */
-        return 0;
+    case TCSETS: case TCSETSW: case TCSETSF:
+    case TCSBRK: case TCXONC: case TCFLSH:
+        return pty_termios_ioctl(pty, request, arg);
     default:
-        return 0;
+        return -25; /* ENOTTY */
     }
+}
+
+static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
+    pty_pair_t *pty = node->device_data;
+    if (!pty) return -5;
+    if (request != TIOCSPTLCK) return pty_common_ioctl(pty, request, arg);
+    int lck;
+    if (!copy_from_user(&lck, arg, sizeof(lck))) return -14;
+    spinlock_acquire(&pty->lock);
+    pty->locked = lck != 0;
+    spinlock_release(&pty->lock);
+    return 0;
 }
 
 /* =========================================================================
@@ -403,7 +561,6 @@ static int pty_background_io(pty_pair_t *pty, int sig) {
     pty_open_t *s = pty->slaves;
     while (s && s->node != p->ctty) s = s->next;
     if (!s && p->ctty != pty->slave_node) return 0;
-    if (sig == SIGTTOU && !(pty->term.c_lflag & TTY_LFLAG_TOSTOP)) return 0;
     uintptr_t handler = p->signal_handlers[sig];
     if (handler == SIG_IGN || (sched_get_current_thread()->blocked_signals & (1U << sig)))
         return sig == SIGTTIN ? -5 : 0;
@@ -451,8 +608,6 @@ static ssize_t pty_read_input(vfs_node_t *node, void *buffer, size_t size, bool 
     if (!buffer) return -14;
     size_t done = 0;
     uint64_t deadline = 0, epoch = 0;
-    thread_t *self = sched_get_current_thread();
-    process_t *proc = sched_get_current_process();
     for (;;) {
         spinlock_acquire(&pty->lock);
         if (epoch != pty->read_epoch) {
@@ -474,7 +629,10 @@ static ssize_t pty_read_input(vfs_node_t *node, void *buffer, size_t size, bool 
         if (pty->m2s_ready) {
             size_t before = pty->m2s_ready;
             int error = pty_drain_locked(pty, buffer, size, &done);
-            if (before != pty->m2s_ready) vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
+            if (before != pty->m2s_ready) {
+                vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
+                wait_queue_wake_all(&pty->m2s_wq);
+            }
             if (error) {
                 spinlock_release(&pty->lock);
                 return done ? (ssize_t)done : error;
@@ -487,8 +645,7 @@ static ssize_t pty_read_input(vfs_node_t *node, void *buffer, size_t size, bool 
             spinlock_release(&pty->lock);
             return -11; /* EAGAIN */
         }
-        if (!self || !proc || process_exit_pending() ||
-            ((proc->pending_signals | self->thread_pending) & ~self->blocked_signals)) {
+        if (pty_interrupted()) {
             spinlock_release(&pty->lock);
             return done ? (ssize_t)done : -4; /* EINTR */
         }
@@ -516,6 +673,8 @@ static ssize_t pty_slave_read(vfs_node_t *node, off_t offset, size_t size, void 
 }
 
 static ssize_t pty_file_read(file_descriptor_t *file, void *buffer, size_t size) {
+    if (file->node->ops == &g_pty_master_ops)
+        return pty_read_output(file->node, size, buffer, file->flags & PTY_NONBLOCK);
     return pty_read_input(file->node, buffer, size, file->flags & PTY_NONBLOCK);
 }
 
@@ -525,29 +684,27 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
         return 0;
 
     pty_pair_t *pty = (pty_pair_t *)node->device_data;
-    if (!pty || !pty->allocated) {
-        process_t *curr = sched_get_current_process();
-        if (curr) {
-            process_send_signal(curr, SIGHUP);
-        }
-        return -5; /* -EIO: disconnected terminal */
-    }
-
-    const char *src = (const char *)buffer;
+    if (!pty) return -5;
+    bool nonblock = pty_nonblock(node);
+    char data[256];
     size_t written = 0;
+    size_t end = 0;
 
     while (written < size) {
+        if (written == end) {
+            size_t n = size - written;
+            if (n > sizeof(data)) n = sizeof(data);
+            if (!pty_get_user(data, (const char *)buffer + written, n))
+                return written ? (ssize_t)written : -14;
+            end += n;
+        }
         spinlock_acquire(&pty->lock);
         if (!pty->allocated) {
             spinlock_release(&pty->lock);
-            process_t *curr = sched_get_current_process();
-            if (curr) {
-                process_send_signal(curr, SIGHUP);
-            }
             return written > 0 ? (ssize_t)written : -5; /* -EIO */
         }
 
-        int bg = pty_background_io(pty, SIGTTOU);
+        int bg = (pty->term.c_lflag & TTY_LFLAG_TOSTOP) ? pty_background_io(pty, SIGTTOU) : 0;
         if (bg) {
             spinlock_release(&pty->lock);
             if (bg < 0) return written ? (ssize_t)written : bg;
@@ -557,8 +714,9 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
         bool onlcr = post && ((pty->term.c_oflag & TTY_OFLAG_ONLCR) != 0);
         bool ocrnl = post && ((pty->term.c_oflag & TTY_OFLAG_OCRNL) != 0);
 
-        while (written < size && pty->s2m_count < PTY_BUFFER_SIZE) {
-            char c = src[written];
+        size_t before = written;
+        while (!pty->stopped && written < end && pty->s2m_count < PTY_BUFFER_SIZE) {
+            char c = data[written % sizeof(data)];
             if (c == '\n' && onlcr) {
                 if (pty->s2m_count + 2 > PTY_BUFFER_SIZE) {
                     break;
@@ -583,26 +741,13 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
                 written++;
             }
         }
+        if (written != before) {
+            vfs_poll_notify(pty->master_node, PTY_READ_EVENTS);
+            wait_queue_wake_all(&pty->s2m_wq);
+        }
+        int rc = written < end ? pty_wait_locked(pty, &pty->s2m_wq, nonblock) : 0;
         spinlock_release(&pty->lock);
-
-        if (written > 0) vfs_poll_notify(pty->master_node, PTY_READ_EVENTS);
-
-        if (written == size)
-            break;
-
-        process_t *curr = sched_get_current_process();
-        thread_t *pty_self = sched_get_current_thread();
-        uint32_t pty_pend = curr ? curr->pending_signals : 0;
-        uint32_t pty_mask = 0;
-        if (pty_self) {
-            pty_pend |= pty_self->thread_pending;
-            pty_mask = pty_self->blocked_signals;
-        }
-        if (pty_pend & ~pty_mask) {
-            return written > 0 ? (ssize_t)written : -4; /* -EINTR */
-        }
-
-        wait_queue_wait_timeout(&pty->s2m_wq, 10);
+        if (rc) return written ? (ssize_t)written : rc;
     }
 
     return (ssize_t)written;
@@ -616,25 +761,6 @@ static int pty_slave_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
         return -5; /* -EIO */
 
     switch (request) {
-    case TIOCGPTN:
-        if (!arg)
-            return -22;
-        if (!pty_put_user((void *)arg, &pty->index, sizeof(int)))
-            return -14;
-        return 0;
-    case TIOCGWINSZ:
-    case TIOCSWINSZ:
-    case 0x540F:
-    case 0x5410:
-        return pty_terminal_ioctl(pty, request, arg);
-    case 0x5401: /* TCGETS */
-        return pty_get_termios(pty, arg);
-    case 0x5402: /* TCSETS */
-    case 0x5403: /* TCSETSW */
-    case 0x5404: /* TCSETSF */
-        if (!arg)
-            return -22;
-        return pty_set_termios(pty, arg, request == 0x5404);
     case 0x540E: /* TIOCSCTTY */ {
         spinlock_acquire(&pty->lock);
         int result = process_ctty_acquire(node);
@@ -650,10 +776,8 @@ static int pty_slave_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
         }
         return 0;
     }
-    case 0x5421: /* FIONBIO */
-        return 0;
     default:
-        return 0;
+        return pty_common_ioctl(pty, request, arg);
     }
 }
 
@@ -675,6 +799,7 @@ static int pty_slave_open(vfs_node_t *node, uint32_t flags) {
     entry->next = pty->slaves;
     pty->slaves = entry;
     pty->slave_hung_up = false;
+    vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
     spinlock_release(&pty->lock);
     spinlock_release(&g_pty_global_lock);
     return 0;
@@ -691,6 +816,9 @@ static int pty_slave_close(vfs_node_t *node) {
     if (entry) *link = entry->next;
     if (!pty->slaves) {
         pty->slave_hung_up = true;
+        pty->manual_stop = pty->stopped = false;
+        wait_queue_wake_all(&pty->m2s_wq);
+        wait_queue_wake_all(&pty->s2m_wq);
         if (pty->master_node) vfs_poll_notify(pty->master_node, POLLHUP | PTY_READ_EVENTS);
         if (!pty->slave_node) g_reserved[pty->index] = false;
     }
@@ -739,7 +867,7 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
     wait_queue_init(&pty->s2m_wq);
 
     /* Setup standard default POSIX termios flags */
-    pty->term.c_iflag = TTY_IFLAG_ICRNL;
+    pty->term.c_iflag = TTY_IFLAG_ICRNL | TTY_IFLAG_IXON;
     pty->term.c_oflag = TTY_OFLAG_OPOST | TTY_OFLAG_ONLCR;
     pty->term.c_lflag = TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_ECHO | TTY_LFLAG_ECHOE | TTY_LFLAG_ECHOK;
     pty->term.c_cc[TTY_VINTR] = 0x03;
@@ -750,6 +878,8 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
     pty->term.c_cc[TTY_VSUSP] = 0x1A;
     pty->term.c_cc[TTY_VTIME] = 0;
     pty->term.c_cc[TTY_VMIN] = 1;
+    pty->term.c_cc[TTY_VSTART] = 0x11;
+    pty->term.c_cc[TTY_VSTOP] = 0x13;
 
     /* Setup dedicated master node for this open handle */
     ksnprintf(node->name, sizeof(node->name), "ptmx_%d", idx);
@@ -836,7 +966,23 @@ static int pty_master_close(vfs_node_t *node) {
 static short pty_poll(file_descriptor_t *file, short events);
 
 static int pty_file_ioctl(file_descriptor_t *file, uint64_t request, void *arg) {
-    if ((uintptr_t)arg > USER_ADDR_MAX) return -14;
+    if (request == 0x541B) { /* FIONREAD: exclude canonical EOF markers and unfinished lines. */
+        pty_pair_t *pty = file->node->device_data;
+        if (!pty) return -5;
+        spinlock_acquire(&pty->lock);
+        int count;
+        if (file->node == pty->master_node) {
+            count = pty->flow_count + (pty->stopped ? 0 : pty->s2m_count);
+        } else {
+            count = pty->m2s_ready;
+            if (pty->term.c_lflag & TTY_LFLAG_ICANON) {
+                for (size_t i = 0; i < pty->m2s_ready; ++i)
+                    if (pty->m2s_kind[(pty->m2s_tail + i) % PTY_BUFFER_SIZE] == PTY_EOF) --count;
+            }
+        }
+        spinlock_release(&pty->lock);
+        return copy_to_user((uintptr_t)arg, &count, sizeof(count)) ? 0 : -14;
+    }
     if (request != 0x5421) return file->node->ops->ioctl(file->node, request, (uintptr_t)arg);
     int enabled;
     if (!copy_from_user(&enabled, (uintptr_t)arg, sizeof(enabled))) return -14;
@@ -849,6 +995,7 @@ static vfs_ops_t g_ptmx_ops = {.open = ptmx_open};
 
 static vfs_ops_t g_pty_master_ops = {
     .read = pty_master_read,
+    .file_read = pty_file_read,
     .write = pty_master_write,
     .ioctl = pty_master_ioctl,
     .file_ioctl = pty_file_ioctl,
@@ -884,8 +1031,8 @@ static short pty_ready(vfs_node_t *node) {
     spinlock_acquire(&pty->lock);
     if (node == pty->master_node) {
         if (pty->slave_hung_up) ready |= POLLHUP | PTY_READ_EVENTS;
-        if (pty->s2m_count) ready |= PTY_READ_EVENTS;
-        if (pty->m2s_count < PTY_BUFFER_SIZE &&
+        if (pty_output_ready(pty)) ready |= PTY_READ_EVENTS;
+        if (!pty->slave_hung_up && pty->m2s_count < PTY_BUFFER_SIZE &&
             (!(pty->term.c_lflag & TTY_LFLAG_ECHO) || pty->s2m_count < PTY_BUFFER_SIZE))
             ready |= PTY_WRITE_EVENTS;
     } else {
@@ -896,7 +1043,7 @@ static short pty_ready(vfs_node_t *node) {
             pty->term.c_cc[TTY_VMIN]) threshold = pty->term.c_cc[TTY_VMIN];
         if (!pty->allocated) ready |= POLLHUP | PTY_READ_EVENTS;
         if (pty->m2s_ready >= threshold) ready |= PTY_READ_EVENTS;
-        if (pty->allocated && pty->s2m_count < PTY_BUFFER_SIZE) ready |= PTY_WRITE_EVENTS;
+        if (pty->allocated && !pty->stopped && pty->s2m_count < PTY_BUFFER_SIZE) ready |= PTY_WRITE_EVENTS;
     }
     spinlock_release(&pty->lock);
     return ready;
