@@ -7,6 +7,7 @@
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include "szpontedit_document.hpp"
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,24 @@ namespace {
 
 using namespace SzpontUI;
 using namespace SzpontEdit;
+
+struct Position {
+    size_t line{0}, column{1}; // One-based; zero line means no startup request.
+};
+
+bool parse_position(std::string_view input, Position &position) {
+    auto positive = [](std::string_view field, size_t &value) {
+        const auto end = field.data() + field.size();
+        const auto result = std::from_chars(field.data(), end, value);
+        return result.ec == std::errc{} && result.ptr == end && value != 0;
+    };
+    const auto colon = input.find(':');
+    Position parsed;
+    if (!positive(input.substr(0, colon), parsed.line) ||
+        (colon != input.npos && !positive(input.substr(colon + 1), parsed.column))) return false;
+    position = parsed;
+    return true;
+}
 
 class Editor;
 
@@ -38,13 +57,23 @@ public:
     explicit Editor(EditorWindow &window) : Widget("Editor"), window_(window) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  open_, reload_, save_, save_as_, undo_, redo_, find_, keep_, copy_, query_, previous_, next_,
-                 case_, selection_, replacement_, replace_, replace_all_, text_, dialog_}) add_child(item);
+                 case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
+                 text_, dialog_}) add_child(item);
         save_->set_style(ButtonStyle::Primary);
         keep_->set_visible(false);
         copy_->set_visible(false);
         query_->set_placeholder("Find");
         replacement_->set_placeholder("Replace with");
         search_visible(false);
+        destination_->set_placeholder("Line or line:column (e.g. 12:4)");
+        go_visible(false);
+        destination_->on_text_changed.connect([this](const std::string &) {
+            go_error_.clear();
+            update(status_rect_);
+        });
+        destination_->on_return_pressed.connect([this](const std::string &) { submit_go(); });
+        go_->on_click.connect([this]() { submit_go(); });
+        cancel_go_->on_click.connect([this]() { show_go(false); });
         open_->on_click.connect([this]() { action_open(); });
         reload_->on_click.connect([this]() { action_reload(); });
         keep_->on_click.connect([this]() {
@@ -152,6 +181,7 @@ public:
                 ++generation_;
                 recovery_ = item->store;
                 document_ = std::make_shared<Document>(std::move(item->document));
+                if (destination_->is_visible()) show_go(false);
                 monitor_document();
                 text_->set_text(std::move(item->text));
                 status("Recovered unsaved document — UTF-8");
@@ -185,13 +215,14 @@ public:
         }
     }
 
-    void open_initial(const std::string &argument) {
+    void open_initial(const std::string &argument, Position position) {
         if (argument.empty()) return offer_recovery();
         char cwd[256]{};
         if (argument.front() != '/' && getcwd(cwd, sizeof(cwd)))
             open_file(std::string(cwd) + "/" + argument);
         else open_file(argument);
         initial_generation_ = generation_;
+        initial_position_ = position;
     }
 
     bool focus_editor() {
@@ -203,6 +234,7 @@ public:
         const auto key = event.keysym();
         if (key == XK_Escape) {
             if (dialog_->is_visible()) dialog_->dismiss();
+            else if (destination_->is_visible()) show_go(false);
             else if (query_->is_visible()) show_search(false);
             return;
         }
@@ -217,6 +249,7 @@ public:
         else if (key == XK_r || key == XK_R) action_reload();
         else if (key == XK_s || key == XK_S) save_document(event.modifiers().shift);
         else if (key == XK_f || key == XK_F) show_search(true);
+        else if (key == XK_g || key == XK_G) show_go(true);
         else if (key == XK_h || key == XK_H) {
             show_search(true);
             if (!query_->text().empty()) replacement_->set_focus();
@@ -276,6 +309,15 @@ public:
                 y += row + gap;
             }
         }
+        if (destination_->is_visible()) {
+            const int right = width() - pad, w = ui_px(78);
+            const bool narrow = right - pad < ui_px(400) + 2 * gap;
+            destination_->set_bounds({pad, y, std::max(1, right - pad - (narrow ? 0 : 2 * (w + gap))), row});
+            if (narrow) y += row + gap;
+            go_->set_bounds({right - 2 * w - gap, y, w, row});
+            cancel_go_->set_bounds({right - w, y, w, row});
+            y += row + gap;
+        }
         status_rect_ = {pad, height() - ui_px(33), width() - 2 * pad, ui_px(24)};
         text_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
         dialog_->arrange({0, 0, width(), height()});
@@ -290,7 +332,8 @@ protected:
         }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
         painter.draw_text({status_rect_.x, status_rect_.y, status_rect_.width - ui_px(110), status_rect_.height},
-                          status_, theme.caption_font(), error_ ? theme.danger() : theme.text_secondary());
+                          go_error_.empty() ? status_ : go_error_, theme.caption_font(),
+                          error_ || !go_error_.empty() ? theme.danger() : theme.text_secondary());
         std::string position = "Ln " + std::to_string(text_->line() + 1) + ", Col " + std::to_string(text_->column() + 1);
         painter.draw_text(status_rect_, position, theme.caption_font(), theme.text_secondary(), TextAlignment::Right);
     }
@@ -577,9 +620,12 @@ private:
         }
         retire_session();
         document_ = std::make_shared<Document>(std::move(job.document));
+        if (destination_->is_visible()) show_go(false);
         monitor_document();
         text_->set_text(document_->saved);
         status(reload ? "Reloaded — UTF-8" : "UTF-8");
+        if (!reload && job.generation == initial_generation_ && initial_position_.line && !jump(initial_position_))
+            status(position_error, true);
         focus_editor();
         std::printf("[SzpontEdit] Document opened\n");
     }
@@ -664,6 +710,39 @@ private:
         focus_editor();
     }
 
+    static constexpr auto position_error = "Line or column outside the document.";
+
+    bool jump(Position target) { return text_->set_cursor(target.line - 1, target.column - 1); }
+
+    void go_visible(bool showing) {
+        destination_->set_visible(showing);
+        go_->set_visible(showing);
+        cancel_go_->set_visible(showing);
+    }
+
+    void show_go(bool showing) {
+        if (showing && !destination_->is_visible()) destination_->clear();
+        go_visible(showing);
+        arrange(bounds());
+        if (showing) destination_->set_focus();
+        else {
+            go_error_.clear();
+            focus_editor();
+        }
+        update();
+    }
+
+    void submit_go() {
+        if (modal() || closing_) return;
+        Position target;
+        if (!parse_position(destination_->text(), target))
+            go_error_ = "Enter a positive line or line:column, e.g. 12:4.";
+        else if (jump(target)) return show_go(false);
+        else go_error_ = position_error;
+        update(status_rect_);
+        destination_->set_focus();
+    }
+
     void search_visible(bool showing) {
         query_->set_visible(showing);
         replacement_->set_visible(showing);
@@ -718,6 +797,9 @@ private:
     std::shared_ptr<Button> undo_{std::make_shared<Button>("Undo")};
     std::shared_ptr<Button> redo_{std::make_shared<Button>("Redo")};
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
+    std::shared_ptr<TextBox> destination_{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> go_{std::make_shared<Button>("Go to")};
+    std::shared_ptr<Button> cancel_go_{std::make_shared<Button>("Cancel")};
     std::shared_ptr<TextBox> query_{std::make_shared<TextBox>()};
     std::shared_ptr<TextBox> replacement_{std::make_shared<TextBox>()};
     std::shared_ptr<Button> previous_{std::make_shared<Button>("Previous")};
@@ -734,6 +816,7 @@ private:
     DocumentIO io_;
     std::shared_ptr<const Document> document_{std::make_shared<Document>()};
     unsigned long generation_{0}, revision_{0}, initial_generation_{0}, closing_revision_{0};
+    Position initial_position_;
     std::unique_ptr<FileJob> repeat_save_;
     bool saving_{false}, awaiting_replace_{false}, close_requested_{false}, closing_{false};
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
@@ -741,7 +824,7 @@ private:
     std::string notice_, parent_, filename_;
     int watch_fd_{-1};
     TimerId poll_timer_{0}, batch_timer_{0};
-    std::string status_;
+    std::string status_, go_error_;
     bool error_{false}, allow_close_{false};
     TimerId recovery_timer_{0};
 };
@@ -761,6 +844,15 @@ void EditorWindow::on_key_down(KeyEvent &event) {
 } // namespace
 
 int main(int argc, char **argv) {
+    Position position;
+    int file = 1;
+    if (argc > 1 && argv[1][0] == '+') {
+        if (argc != 3 || !*argv[2] || !parse_position(argv[1] + 1, position)) {
+            std::fprintf(stderr, "Usage: szpontedit +line[:column] file (numbers start at 1)\n");
+            return 2;
+        }
+        file = 2;
+    }
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
     auto window = std::make_shared<EditorWindow>();
@@ -772,7 +864,7 @@ int main(int argc, char **argv) {
     }
     window->editor = editor.get();
     window->set_root_widget(editor);
-    if (argc > 1) editor->open_initial(argv[1]);
+    if (argc > file) editor->open_initial(argv[file], position);
     window->show();
     editor->focus_editor();
     if (argc <= 1) editor->offer_recovery();

@@ -53,6 +53,14 @@ size_t TextArea::col_from(size_t row, size_t pos) const {
 
 size_t TextArea::column() const { return col_from(line(), cursor_); }
 
+bool TextArea::set_cursor(size_t row, size_t column) {
+    if (row >= lines_.size()) return false;
+    const size_t position = at_column(row, column);
+    if (position == line_end(row) && col_from(row, position) < column) return false;
+    move(position, false);
+    return true;
+}
+
 size_t TextArea::at_column(size_t row, size_t target) const {
     size_t column = 0, index = lines_[row], end = line_end(row);
     while (index < end && column < target) {

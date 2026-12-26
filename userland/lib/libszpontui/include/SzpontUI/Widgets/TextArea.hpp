@@ -29,6 +29,9 @@ public:
     void paste();
     size_t line() const;
     size_t column() const;
+    // Zero-based, like line()/column(). Inside a tab, stop before it.
+    // Positions beyond the line or document leave the selection intact.
+    bool set_cursor(size_t row, size_t column = 0);
     Signal<> on_changed;
     Signal<> on_cursor;
 
