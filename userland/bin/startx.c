@@ -95,7 +95,7 @@ static int finish(int status) {
             }
         }
     }
-    printf("\033[2J\033[H\033[?25h[startx] %sReturning to TTY.\n", status ? "" : "X11 session ended cleanly. ");
+    printf("\033[2J\033[H\033[?25h[startx] %s\n", status ? "X11 session ended." : "X11 session ended cleanly. Returning to TTY.");
     return status;
 }
 
@@ -344,6 +344,12 @@ static enum startup server_state(void) {
     if (!done) return READY;
     if (done > 0 || errno == ECHILD) g_server_pid = -1;
     return done > 0 ? RETRY : FAILED;
+}
+
+static int server_lost(enum profile profile) {
+    if (stopping) return finish(0);
+    fputs("[startx] X server exited unexpectedly after display verification.\n", stderr);
+    return finish(profile == SHADOW ? SESSION_SHADOW_LOST : SESSION_ACCEL_LOST);
 }
 
 static enum startup await_display(enum profile profile, bool render) {
@@ -608,15 +614,26 @@ int main(int argc, char *argv[]) {
         if (done < 0) break;
         if (done == g_server_pid) {
             g_server_pid = -1;
-            fputs("[startx] X server exited unexpectedly.\n", stderr);
-            return finish(1);
+            return argc == 1 ? server_lost(profile) : finish(1);
         }
         if (done == g_client_pid) {
             g_client_pid = -1;
             if (argc == 1) {
                 int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+                if (stopping) return finish(0);
                 if (code == SESSION_TEXT_CONSOLE) return finish(0);
-                if (code != SESSION_ROTATE && code != INSTALL_SESSION_START) return finish(1);
+                if (code == SESSION_DISPLAY_UNSAFE) return finish(code);
+                if (code != SESSION_ROTATE && code != INSTALL_SESSION_START) {
+                    /* Xorg closes sockets before becoming waitable. Give it a
+                     * short grace period before attributing a disconnect to the client. */
+                    for (int i = 0; i < 10 && !stopping; ++i) {
+                        if (i) usleep(25000);
+                        if (server_state() == RETRY) return server_lost(profile);
+                    }
+                    if (stopping) return finish(0);
+                    fprintf(stderr, "[startx] Login client failed (status %d).\n", status);
+                    return finish(1);
+                }
                 finish(code);
                 if (!standalone.inode) return code;
                 unsetenv(SESSION_PARENT);

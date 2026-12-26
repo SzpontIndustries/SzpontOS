@@ -993,7 +993,7 @@ typedef struct session {
     time_t started;
     int respawn_count;
     unsigned desktop_failures;
-    bool is_desktop, running_desktop;
+    bool is_desktop, running_desktop, shadow_recovery;
     int resume;
     session_parent_t runtime;
     time_t retry_at;
@@ -1180,20 +1180,21 @@ static pid_t start_session(session_t *sp) {
             "COLORTERM=truecolor",
             term_env,
             region.lang, region.layout, region.zone,
-            NULL, NULL, NULL, NULL, NULL
+            NULL, NULL, NULL, NULL, NULL, NULL
         };
-        size_t next = sizeof(envp) / sizeof(envp[0]) - 5;
+        size_t next = sizeof(envp) / sizeof(envp[0]) - 6;
         if (sp->runtime.inode) {
             envp[next++] = runtime_env;
             envp[next++] = inode_env;
         }
         if (policy == POLICY_LIVE) envp[next++] = "SZPONT_LIVE=1";
+        if (sp->is_desktop && sp->shadow_recovery) envp[next++] = "XORG_SW=1";
         if (sp->is_desktop && sp->resume)
             envp[next++] = sp->resume == INSTALL_SESSION_START && policy == POLICY_LIVE ?
                            SESSION_RESUME "=install" : SESSION_RESUME "=login";
 
         const char *cmd_to_run = session_command(sp);
-        if (policy == POLICY_INSTALLED) {
+        if (policy == POLICY_INSTALLED || sp->is_desktop) {
             char *args[] = {(char *)cmd_to_run, NULL};
             execve(cmd_to_run, args, envp);
             perror(cmd_to_run);
@@ -1607,6 +1608,7 @@ static init_state_t state_multi_user(void) {
                 if (con && !con->is_desktop && retry_desktop_ready()) {
                     printf(COLOR_CYAN "[INIT] Switching session on console to graphical desktop (Runlevel 5)..." COLOR_RESET "\n");
                     con->is_desktop = true;
+                    con->shadow_recovery = false;
                     con->desktop_failures = con->respawn_count = con->resume = 0;
                     con->retry_at = 0;
                     if (con->pid > 0) {
@@ -1627,6 +1629,7 @@ static init_state_t state_multi_user(void) {
                 if (con && con->is_desktop) {
                     printf(COLOR_CYAN "[INIT] Switching session on console to TTY shell (Runlevel 3)..." COLOR_RESET "\n");
                     con->is_desktop = false;
+                    con->shadow_recovery = false;
                     con->resume = con->respawn_count = 0;
                     con->retry_at = 0;
                     if (con->pid > 0) {
@@ -1676,6 +1679,7 @@ static init_state_t state_multi_user(void) {
         if (sp->running_desktop) {
             int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
             if (code == SESSION_ROTATE || code == INSTALL_SESSION_START || !code) {
+                sp->shadow_recovery = false;
                 sp->desktop_failures = sp->respawn_count = 0;
                 sp->resume = code;
                 if (!code) {
@@ -1685,9 +1689,19 @@ static init_state_t state_multi_user(void) {
                 continue;
             }
             if (policy == POLICY_INSTALLED || policy == POLICY_LIVE) {
+                if (code == SESSION_ACCEL_LOST && !sp->shadow_recovery) {
+                    /* Queue only: finish_session must revoke the old scope and
+                     * remove its runtime before start_session can run again. */
+                    sp->shadow_recovery = true;
+                    sp->resume = SESSION_ROTATE;
+                    fprintf(stderr, "[INIT] Accelerated Xorg lost; restarting sign-in once with ShadowFB after cleanup.\n");
+                    continue;
+                }
                 fprintf(stderr, "[INIT] startx failed (status %d, attempt %u/3)\n", status, ++sp->desktop_failures);
-                if (code == SESSION_DISPLAY_UNSAFE || sp->desktop_failures >= 3) {
+                if (code == SESSION_DISPLAY_UNSAFE || code == SESSION_SHADOW_LOST ||
+                    sp->shadow_recovery || sp->desktop_failures >= 3) {
                     sp->is_desktop = false;
+                    sp->shadow_recovery = false;
                     sp->resume = 0;
                     fprintf(stderr, "[INIT] Draining graphical session before %s on console; retry with init 5\n",
                             session_command(sp));

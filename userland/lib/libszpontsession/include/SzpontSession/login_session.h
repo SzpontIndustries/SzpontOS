@@ -24,6 +24,9 @@ extern "C" {
 #define SESSION_TEXT_CONSOLE 42
 #define SESSION_ROTATE 43
 #define SESSION_DISPLAY_UNSAFE 44
+/* Only startx may report loss of a verified, running display. */
+#define SESSION_ACCEL_LOST 45
+#define SESSION_SHADOW_LOST 46
 #define SESSION_RESUME "SZPONT_GREETER_RESUME"
 #define XAUTH_FILE "/Xauthority"
 
