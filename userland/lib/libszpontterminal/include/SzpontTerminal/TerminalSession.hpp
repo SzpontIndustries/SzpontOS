@@ -32,6 +32,10 @@ struct Cell {
     uint32_t bg{DEFAULT_BG_COLOR};
     uint16_t attrs{0};
     bool printed{}; // A typed space occupies a position; grid padding does not.
+    uint8_t width{1}; // 0 is the trailing column of a width-2 graphic.
+    static constexpr size_t max_marks = 16;
+    std::shared_ptr<const std::u32string> marks{};
+    std::string utf8() const;
 };
 
 struct TermCoord {
@@ -148,6 +152,7 @@ private:
         explicit Row(int cols = 0) : cells(cols) {}
         std::vector<Cell> cells;
         bool wrapped{}; // The following physical row continues this one.
+        bool padded{}; // Soft wrap before a wide graphic with one column left.
         int extent() const;
     };
     const Row &line_at(int line) const;
@@ -172,6 +177,7 @@ private:
     void handle_csi(char final_char);
     void put_byte(uint8_t byte);
     void put_codepoint(uint32_t cp);
+    void put_graphic(Cell graphic);
 
     int master_fd_{-1};
     pid_t child_pid_{-1};
@@ -200,7 +206,7 @@ private:
         int top{}, bottom{};
         int offset{};
         TermCoord view_anchor{-1, 0};
-        uint32_t last_graphic{};
+        Cell last_graphic{};
     } screen_, inactive_;
 
     bool cursor_visible_{true};

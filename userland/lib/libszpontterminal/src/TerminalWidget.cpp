@@ -1,6 +1,7 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Font/GlyphCache.hpp>
+#include <SzpontUI/Font/TextShaper.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
 #include <cctype>
@@ -557,6 +558,33 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     if (sel_b < sel_a) std::swap(sel_a, sel_b);
     const int first_abs = sess.visible_first_line();
 
+    auto draw_cell = [&](const Cell &cell, Rect cr, Color fg) {
+        if (cell.marks || cell.width == 2) {
+            // Shape only this graphic: shaping across cells would let font
+            // advances and ligatures move text away from the PTY columns.
+            auto run = TextShaper::shape_text(cell.utf8(), mono_font_);
+            Point origin{cr.x + (cr.width - run.total_width) / 2,
+                         cr.y + baseline_ - run.metrics.ascent};
+            painter.push_clip(cr);
+            painter.draw_shaped_run(origin, run, mono_font_, fg);
+            if (cell.attrs & AttrBold) {
+                ++origin.x;
+                painter.draw_shaped_run(origin, run, mono_font_, fg.with_opacity(0.75f));
+            }
+            painter.pop_clip();
+        } else if (cell.codepoint > ' ' && !draw_special_glyph(painter, cell.codepoint, cr, fg)) {
+            if (auto bmp = resolve_glyph(cell.codepoint)) {
+                painter.draw_glyph({cr.x, cr.y + baseline_}, *bmp, fg);
+                if (cell.attrs & AttrBold)
+                    painter.draw_glyph({cr.x + 1, cr.y + baseline_}, *bmp, fg.with_opacity(0.75f));
+            }
+        }
+        if (cell.attrs & AttrUnderline)
+            painter.fill_rect({cr.x, cr.y + baseline_ + ui_px(2), cr.width, std::max(1, ui_px(1))}, fg);
+        if (cell.attrs & AttrStrike)
+            painter.fill_rect({cr.x, cr.y + cell_h_ / 2, cr.width, std::max(1, ui_px(1))}, fg);
+    };
+
     for (int r = 0; r < sess.rows(); ++r) {
         const auto &row = sess.visible_row(r);
         const int abs_line = first_abs + r;
@@ -564,8 +592,9 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
 
         for (int c = 0; c < sess.cols() && c < static_cast<int>(row.size()); ++c) {
             const Cell &cell = row[c];
+            if (!cell.width) continue;
             const int px = grid_rect_.x + c * cell_w_;
-            Rect cr{px, py, cell_w_, cell_h_};
+            Rect cr{px, py, cell_w_ * cell.width, cell_h_};
 
             Color fg = resolve_rgb(cell.fg, pal.fg);
             Color bg = resolve_rgb(cell.bg, pal.bg);
@@ -574,7 +603,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
 
             if (sel.active) {
                 TermCoord here{abs_line, c};
-                if (!(here < sel_a) && !(sel_b < here)) {
+                if (!(TermCoord{abs_line, c + cell.width - 1} < sel_a) && !(sel_b < here)) {
                     painter.fill_rect(cr, pal.accent.with_opacity(0.32f));
                 }
             }
@@ -594,23 +623,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             if (cell.attrs & AttrBold) fg = brighten_bold(fg);
             if (cell.attrs & AttrDim) fg = fg.with_opacity(0.55f);
 
-            if (cell.codepoint > ' ') {
-                if (!draw_special_glyph(painter, cell.codepoint, cr, fg)) {
-                    if (auto bmp = resolve_glyph(cell.codepoint)) {
-                        painter.draw_glyph({px, py + baseline_}, *bmp, fg);
-                        if (cell.attrs & AttrBold) {
-                            painter.draw_glyph({px + 1, py + baseline_}, *bmp, fg.with_opacity(0.75f));
-                        }
-                    }
-                }
-            }
-
-            if (cell.attrs & AttrUnderline) {
-                painter.fill_rect({px, py + baseline_ + ui_px(2), cell_w_, std::max(1, ui_px(1))}, fg);
-            }
-            if (cell.attrs & AttrStrike) {
-                painter.fill_rect({px, py + cell_h_ / 2, cell_w_, std::max(1, ui_px(1))}, fg);
-            }
+            draw_cell(cell, cr, fg);
         }
     }
 
@@ -637,14 +650,12 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             painter.fill_rect(cr, pal.cursor);
             const auto &row = sess.visible_row(sess.cursor_y());
             if (sess.cursor_x() >= 0 && sess.cursor_x() < static_cast<int>(row.size())) {
-                uint32_t cp = row[sess.cursor_x()].codepoint;
-                if (cp > ' ') {
-                    if (!draw_special_glyph(painter, cp, cr, pal.cursor_text)) {
-                        if (auto bmp = resolve_glyph(cp)) {
-                            painter.draw_glyph({cx, cy + baseline_}, *bmp, pal.cursor_text);
-                        }
-                    }
-                }
+                int lead = sess.cursor_x() - !row[sess.cursor_x()].width;
+                const auto &cell = row[lead];
+                painter.push_clip(cr);
+                draw_cell(cell, {grid_rect_.x + lead * cell_w_, cy, cell.width * cell_w_, cell_h_},
+                          pal.cursor_text);
+                painter.pop_clip();
             }
         }
     }

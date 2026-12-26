@@ -3,6 +3,8 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/App/Application.hpp>
 #include <wctype.h>
+#include <wchar.h>
+#include <locale.h>
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -72,9 +74,25 @@ bool is_word_char(uint32_t cp) {
     return cp == '_' || cp == '-' || cp == '.' || cp == '/' || cp == ':' || cp == '~' || cp >= 0x80;
 }
 
+// A column edit can cut a graphic at either endpoint. Clear both halves
+// before moving columns so unrelated halves can never be joined together.
+void split_at(std::vector<Cell> &cells, int col, const Cell &blank) {
+    if (col > 0 && col < static_cast<int>(cells.size()) && !cells[col].width)
+        cells[col - 1] = cells[col] = blank;
+}
+
 } // namespace
 
+std::string Cell::utf8() const {
+    if (!width) return {};
+    auto text = SzpontUI::Utf8::encode(codepoint);
+    if (marks) for (auto mark : *marks) text += SzpontUI::Utf8::encode(mark);
+    return text;
+}
+
 TerminalSession::TerminalSession() {
+    // Embedded sessions can start before X11 initializes LC_CTYPE.
+    if (MB_CUR_MAX == 1) setlocale(LC_CTYPE, "C.UTF-8");
     reset_terminal();
 }
 
@@ -107,7 +125,6 @@ void TerminalSession::reset_terminal() {
     sgr_mouse_ = false;
     state_ = ParserState::Normal;
     utf8_cp_ = 0;
-    screen_.last_graphic = 0;
     utf8_rem_ = 0;
     reset_attributes();
 }
@@ -543,6 +560,7 @@ void TerminalSession::fit_screen(int cols, int rows) {
     s.grid.erase(s.grid.begin(), s.grid.begin() + shift);
     s.grid.resize(rows);
     for (auto &line : s.grid) {
+        split_at(line.cells, cols, Cell{});
         line.cells.resize(cols);
         if (cols != old_cols) line.wrapped = false;
     }
@@ -553,8 +571,8 @@ void TerminalSession::fit_screen(int cols, int rows) {
         if (p->line < 0 || p->line >= rows || p->col >= cols) sel = {};
     }
     for (Cursor *c : {&s.cursor, &s.saved}) {
-        if (c->wrap_pending && c->x < cols - 1) {
-            ++c->x;
+        if (c->wrap_pending && cols != old_cols) {
+            if (cols > old_cols) ++c->x;
             c->wrap_pending = false;
         }
         c->x = std::min(c->x, cols - 1);
@@ -564,7 +582,7 @@ void TerminalSession::fit_screen(int cols, int rows) {
 
 int TerminalSession::Row::extent() const {
     int n = static_cast<int>(cells.size());
-    if (wrapped) return n;
+    if (wrapped) return n - int(padded);
     while (n) {
         const auto &cell = cells[n - 1];
         if (cell.printed || cell.codepoint != ' ' || cell.attrs ||
@@ -578,7 +596,6 @@ void TerminalSession::reflow(int cols, int rows) {
     auto &s = screen_;
     const int history = scrollback_count();
     // On return from the alternate screen cols_/rows_ describe the editor.
-    const int width = static_cast<int>(s.grid.front().cells.size());
     int stop = history + static_cast<int>(s.grid.size());
     const auto selection = s.selection;
     const TermCoord view = s.view_anchor;
@@ -593,59 +610,62 @@ void TerminalSession::reflow(int cols, int rows) {
 
     std::deque<Row> output;
     int produced = 0;
-    for (int first = 0; first < stop;) {
-        int last = first;
-        while (last + 1 < stop && line_at(last).wrapped) ++last;
-        const int extent = (last - first) * width + line_at(last).extent();
+    int x = 0;
+    auto next_row = [&](bool soft) {
+        if (soft) {
+            output.back().wrapped = true;
+            output.back().padded = x < cols;
+        }
+        output.emplace_back(cols);
+        if (static_cast<int>(output.size()) > scrollback_limit_ + rows) output.pop_front();
+        ++produced;
+        x = 0;
+    };
+    // Map one source row at a time: a wide graphic may introduce or remove
+    // a right-margin gap, so logical offsets cannot use a fixed row stride.
+    TermCoord positions[257];
+    for (int line = 0; line < stop; ++line) {
+        if (!line || !line_at(line - 1).wrapped) next_row(false);
+        const auto &src = line_at(line);
+        const int extent = src.extent();
+        for (int i = 0; i < extent; ++i) {
+            const auto &cell = src.cells[i];
+            if (x + cell.width > cols) next_row(true);
+            positions[i] = {produced - 1, x};
+            output.back().cells[x++] = cell;
+        }
+        positions[extent] = {produced - 1, x};
         int length = extent;
-        auto position = [&](int offset) -> TermCoord {
-            return {produced + offset / cols, offset % cols};
-        };
-        auto map = [&](TermCoord from, bool start = false) {
-            int offset = (from.line - first) * width + from.col;
-            if (start && offset >= length && length)
-                return TermCoord{produced + (length - 1) / cols, (length - 1) % cols + 1};
-            return position(std::min(offset, std::max(0, length - 1)));
-        };
-        // A pending wrap is an insertion point one past the last cell.
         auto place = [&](const Cursor &old, Cursor &c) {
-            int line = history + old.y + old.reflow_delta;
-            if (line < first || line > last) return;
-            int offset = (line - first) * width + old.x + int(old.wrap_pending);
-            c.wrap_pending = old.auto_wrap && offset && offset % cols == 0 &&
+            if (history + old.y + old.reflow_delta != line) return;
+            int offset = old.x + int(old.wrap_pending);
+            while (length < offset) {
+                if (x == cols) next_row(true);
+                positions[length++] = {produced - 1, x++};
+                positions[length] = {produced - 1, x};
+            }
+            auto p = positions[offset];
+            c.wrap_pending = old.auto_wrap && offset && positions[offset - 1].col == cols - 1 &&
                              (old.wrap_pending || (offset == extent && old.x != 0));
-            int cell = offset - int(c.wrap_pending);
-            length = std::max(length, cell + 1);
-            auto p = position(cell);
+            if (c.wrap_pending) p = positions[offset - 1];
+            else if (p.col == cols) {
+                next_row(true);
+                positions[offset] = p = {produced - 1, 0};
+            }
             c.x = p.col;
             c.y = p.line;
         };
         place(cursor, s.cursor);
         place(saved, s.saved);
-        if (view.line >= first && view.line <= last) s.view_anchor = map(view);
-        if (selection.anchor.line >= first && selection.anchor.line <= last)
+        auto map = [&](TermCoord from, bool start = false) {
+            if (from.col >= length && start) return positions[length];
+            return positions[std::clamp(from.col, 0, std::max(0, length - 1))];
+        };
+        if (view.line == line) s.view_anchor = map(view);
+        if (selection.anchor.line == line)
             s.selection.anchor = map(selection.anchor, selection.anchor < selection.end);
-        if (selection.end.line >= first && selection.end.line <= last)
+        if (selection.end.line == line)
             s.selection.end = map(selection.end, selection.end < selection.anchor);
-
-        int count = std::max(1, (length + cols - 1) / cols);
-        for (int i = 0; i < count; ++i) {
-            output.emplace_back(cols);
-            auto &dst = output.back();
-            dst.wrapped = i + 1 < count;
-            // A widened pending cursor can sit beyond the old last cell.
-            // Only the original text has backing cells to copy.
-            int end = std::min(extent, (i + 1) * cols);
-            for (int pos = i * cols; pos < end;) {
-                const auto &src = line_at(first + pos / width).cells;
-                int chunk = std::min(end - pos, width - pos % width);
-                std::copy_n(src.begin() + pos % width, chunk, dst.cells.begin() + pos % cols);
-                pos += chunk;
-            }
-            if (static_cast<int>(output.size()) > scrollback_limit_ + rows) output.pop_front();
-        }
-        produced += count;
-        first = last + 1;
     }
     int split = std::max(0, produced - rows);
     int dropped = produced - static_cast<int>(output.size());
@@ -752,6 +772,10 @@ void TerminalSession::clear_line(int row, int start_col, int end_col, bool defau
     if (row < 0 || row >= rows_) return;
     start_col = std::max(0, start_col);
     end_col = std::min(cols_, end_col);
+    if (start_col >= end_col) return;
+    auto &cells = screen_.grid[row].cells;
+    if (!cells[start_col].width) --start_col;
+    if (end_col < cols_ && !cells[end_col].width) ++end_col;
     if (end_col == cols_) {
         screen_.grid[row].wrapped = false;
         if (!start_col) break_before(row);
@@ -818,6 +842,9 @@ void TerminalSession::insert_chars(int count) {
     count = std::min(count, cols_ - screen_.cursor.x);
     auto &row = screen_.grid[screen_.cursor.y].cells;
     screen_.grid[screen_.cursor.y].wrapped = false;
+    Cell blank{' ', screen_.cursor.fg, screen_.cursor.bg};
+    split_at(row, screen_.cursor.x, blank);
+    split_at(row, cols_ - count, blank);
     for (int c = cols_ - 1; c >= screen_.cursor.x + count; --c) row[c] = row[c - count];
     clear_line(screen_.cursor.y, screen_.cursor.x, screen_.cursor.x + count, false);
 }
@@ -827,8 +854,12 @@ void TerminalSession::delete_chars(int count) {
     if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
     count = std::min(count, cols_ - screen_.cursor.x);
     auto &row = screen_.grid[screen_.cursor.y].cells;
+    Cell blank{' ', screen_.cursor.fg, screen_.cursor.bg};
+    split_at(row, screen_.cursor.x, blank);
+    split_at(row, screen_.cursor.x + count, blank);
     for (int c = screen_.cursor.x; c < cols_ - count; ++c) row[c] = row[c + count];
-    clear_line(screen_.cursor.y, cols_ - count, cols_, false);
+    std::fill(row.end() - count, row.end(), blank);
+    screen_.grid[screen_.cursor.y].wrapped = false;
 }
 
 void TerminalSession::erase_chars(int count) {
@@ -989,8 +1020,8 @@ void TerminalSession::handle_csi(char final_char) {
     }
     switch (final_char) {
     case 'b': // REP repeats the decoded graphic, including ACS and UTF-8.
-        if (screen_.last_graphic)
-            for (int i = 0; i < std::min(arg1, cols_ * rows_); ++i) put_codepoint(screen_.last_graphic);
+        if (screen_.last_graphic.printed)
+            for (int i = 0; i < std::min(arg1, cols_ * rows_); ++i) put_graphic(screen_.last_graphic);
         break;
     case 'A': case 'F':
         if (final_char == 'F') c.x = 0;
@@ -1075,19 +1106,64 @@ void TerminalSession::handle_csi(char final_char) {
 }
 
 void TerminalSession::put_codepoint(uint32_t cp) {
+    int width = wcwidth(static_cast<wchar_t>(cp));
+    if (!width) {
+        auto &c = screen_.cursor;
+        int x = c.x - !c.wrap_pending;
+        auto &cells = screen_.grid[c.y].cells;
+        if (!c.auto_wrap && c.x == cols_ - 1 && cells[c.x].printed) x = c.x;
+        if (x < 0) return;
+        if (!cells[x].width) --x;
+        auto &base = cells[x];
+        if (!base.printed || (base.marks && base.marks->size() >= Cell::max_marks)) return;
+        auto marks = std::make_shared<std::u32string>();
+        if (base.marks) *marks = *base.marks;
+        marks->push_back(cp);
+        base.marks = std::move(marks);
+        screen_.last_graphic = base;
+        return;
+    }
+    if (width < 0) { cp = 0xfffd; width = 1; }
+    Cell graphic;
+    graphic.codepoint = cp;
+    graphic.width = static_cast<uint8_t>(width);
+    graphic.printed = true;
+    put_graphic(graphic);
+}
+
+void TerminalSession::put_graphic(Cell graphic) {
     auto &c = screen_.cursor;
     c.reflow_delta = 0;
-    if (c.wrap_pending) {
+    bool pad = !c.wrap_pending && c.x + graphic.width > cols_;
+    if (pad && !c.auto_wrap) return;
+    if (c.wrap_pending || pad) {
+        if (pad) clear_line(c.y, c.x, cols_, false);
         c.x = 0;
         bool advances = c.y == screen_.bottom || c.y < rows_ - 1;
         index_line();
-        if (advances && c.y > 0) screen_.grid[c.y - 1].wrapped = true;
+        if (advances && c.y > 0) {
+            auto &prev = screen_.grid[c.y - 1];
+            prev.wrapped = true;
+            prev.padded = pad;
+        }
     }
-    if (insert_mode_) insert_chars(1);
-    screen_.grid[c.y].cells[c.x] = {cp, c.fg, c.bg, c.attrs, true};
-    screen_.last_graphic = cp;
-    if (c.x < cols_ - 1) ++c.x;
-    else c.wrap_pending = c.auto_wrap;
+    if (insert_mode_) insert_chars(graphic.width);
+    auto &line = screen_.grid[c.y];
+    auto &cells = line.cells;
+    Cell blank{' ', c.fg, c.bg};
+    split_at(cells, c.x, blank);
+    split_at(cells, c.x + graphic.width, blank);
+    graphic.fg = c.fg;
+    graphic.bg = c.bg;
+    graphic.attrs = c.attrs;
+    cells[c.x] = screen_.last_graphic = graphic;
+    if (graphic.width == 2) cells[c.x + 1] = {0, c.fg, c.bg, c.attrs, true, 0};
+    c.x += graphic.width;
+    if (c.x == cols_) {
+        line.padded = false;
+        --c.x;
+        c.wrap_pending = c.auto_wrap;
+    }
 }
 
 void TerminalSession::put_byte(uint8_t byte) {
@@ -1241,12 +1317,13 @@ std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
         int c0 = (line == a.line) ? std::clamp(a.col, 0, static_cast<int>(row->size())) : 0;
         int c1 = (line == b.line) ? std::clamp(b.col, 0, static_cast<int>(row->size()) - 1)
                                   : static_cast<int>(row->size()) - 1;
-        for (int c = c0; c <= c1; ++c) {
-            uint32_t cp = (*row)[c].codepoint;
-            out += SzpontUI::Utf8::encode(cp >= 32 ? cp : ' ');
-        }
-        if (line < b.line && line_at(line).wrapped) continue;
-        while (!out.empty() && out.back() == ' ') out.pop_back();
+        const auto &source = line_at(line);
+        if (c0 <= c1 && !(*row)[c0].width) --c0;
+        if (source.wrapped && source.padded) c1 = std::min(c1, cols_ - 2);
+        if (!source.wrapped || line == b.line)
+            while (c1 >= c0 && !(*row)[c1].printed) --c1;
+        for (int c = c0; c <= c1; ++c) out += (*row)[c].utf8();
+        if (source.wrapped) continue;
         if (line < b.line) out += '\n';
     }
     return out;
@@ -1256,12 +1333,13 @@ std::pair<TermCoord, TermCoord> TerminalSession::word_bounds_at(int abs_line, in
     const auto *row = row_at(abs_line);
     if (!row || row->empty()) return {{abs_line, col}, {abs_line, col}};
     col = std::clamp(col, 0, static_cast<int>(row->size()) - 1);
-    bool target = is_word_char((*row)[col].codepoint);
+    auto word = [&](int x) { return is_word_char((*row)[x - !(*row)[x].width].codepoint); };
+    bool target = word(col);
     int left = col;
     int right = col;
-    while (left > 0 && is_word_char((*row)[left - 1].codepoint) == target) --left;
+    while (left > 0 && word(left - 1) == target) --left;
     while (right + 1 < static_cast<int>(row->size()) &&
-           is_word_char((*row)[right + 1].codepoint) == target) ++right;
+           word(right + 1) == target) ++right;
     return {{abs_line, left}, {abs_line, right}};
 }
 
@@ -1283,13 +1361,23 @@ std::vector<SearchMatch> TerminalSession::search(std::string_view query) const {
         if (!row) continue;
         std::u32string line_lower;
         line_lower.reserve(row->size());
-        for (const auto &cell : *row) {
-            uint32_t cp = cell.codepoint;
-            line_lower += static_cast<char32_t>(towlower(cp));
+        std::vector<int> columns;
+        columns.reserve(row->size());
+        const auto &source = line_at(line);
+        for (int x = 0; x < cols_ - int(source.wrapped && source.padded); ++x) {
+            const auto &cell = (*row)[x];
+            if (!cell.width) continue;
+            auto append = [&](uint32_t cp) {
+                line_lower += static_cast<char32_t>(towlower(cp));
+                columns.push_back(x);
+            };
+            append(cell.codepoint);
+            if (cell.marks) for (auto mark : *cell.marks) append(mark);
         }
         size_t pos = 0;
         while ((pos = line_lower.find(q_lower, pos)) != std::string::npos) {
-            matches.push_back({line, static_cast<int>(pos), static_cast<int>(q_lower.size())});
+            int first = columns[pos], last = columns[pos + q_lower.size() - 1];
+            matches.push_back({line, first, last + (*row)[last].width - first});
             pos += std::max<size_t>(1, q_lower.size());
         }
     }
