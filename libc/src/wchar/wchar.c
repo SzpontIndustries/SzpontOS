@@ -9,6 +9,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <limits.h>
 
 static int scalar(unsigned int c) {
     return c <= 0x10ffff && !(c >= 0xd800 && c <= 0xdfff);
@@ -198,19 +199,36 @@ size_t wcstombs(char *dest, const wchar_t *src, size_t n) {
     return wcsrtombs(dest, &src, n, &state);
 }
 
-int wcwidth(wchar_t c) {
-    if (c == 0)
-        return 0;
-    if (!iswprint(c))
-        return -1;
-    if (c >= 0x300 && c <= 0x36f) return 0;
-    if (c >= 0x1f300 && c <= 0x1faff) return 2;
-    if (c >= 0x1100 && (c <= 0x115f || c == 0x2329 || c == 0x232a || (c >= 0x2e80 && c <= 0xa4cf && c != 0x303f) ||
-                        (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) || (c >= 0xfe10 && c <= 0xfe19) ||
-                        (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6))) {
-        return 2;
+/* The low two bits encode columns + 1, with zero reserved for nonprintables.
+   Ranges partition Unicode: each starts immediately after the previous end. */
+enum { U_WIDTH = 3, U_CONTROL = 4, U_ALPHA = 8, U_LOWER = 16, U_UPPER = 32 };
+struct unicode_range {
+    unsigned int last;
+    unsigned short flags, mapping;
+};
+struct case_delta {
+    int upper, lower;
+};
+#include "unicode.inc"
+
+static struct unicode_range unicode_lookup(wint_t wc) {
+    if (!scalar(wc) || (wc >= 128 && MB_CUR_MAX == 1))
+        return (struct unicode_range){0};
+    size_t lo = 0, hi = sizeof(unicode_ranges) / sizeof(unicode_ranges[0]) - 1;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (unicode_ranges[mid].last < wc)
+            lo = mid + 1;
+        else
+            hi = mid;
     }
-    return 1;
+    return unicode_ranges[lo];
+}
+
+int wcwidth(wchar_t c) {
+    if (!c) return 0;
+    if (c < 128) return c >= 32 && c < 127 ? 1 : -1;
+    return (unicode_lookup(c).flags & U_WIDTH) - 1;
 }
 
 int wcswidth(const wchar_t *pwcs, size_t n) {
@@ -219,6 +237,10 @@ int wcswidth(const wchar_t *pwcs, size_t n) {
         int w = wcwidth(pwcs[i]);
         if (w < 0)
             return -1;
+        if (width > INT_MAX - w) {
+            errno = EOVERFLOW;
+            return -1;
+        }
         width += w;
     }
     return width;
@@ -340,7 +362,8 @@ int iswalnum(wint_t wc) {
     return iswalpha(wc) || iswdigit(wc);
 }
 int iswalpha(wint_t wc) {
-    return iswupper(wc) || iswlower(wc);
+    if (wc < 128) return isalpha((int)wc);
+    return (unicode_lookup(wc).flags & U_ALPHA) != 0;
 }
 int iswblank(wint_t wc) {
     if (wc < 128) return wc == ' ' || wc == '\t';
@@ -348,7 +371,8 @@ int iswblank(wint_t wc) {
                               wc == 0x205f || wc == 0x3000);
 }
 int iswcntrl(wint_t wc) {
-    return wc < 32 || wc == 127 || (wc >= 0x80 && wc < 0xa0 && MB_CUR_MAX > 1);
+    if (wc < 128) return wc < 32 || wc == 127;
+    return (unicode_lookup(wc).flags & U_CONTROL) != 0;
 }
 int iswdigit(wint_t wc) {
     return (wc >= '0' && wc <= '9');
@@ -357,45 +381,35 @@ int iswgraph(wint_t wc) {
     return iswprint(wc) && !iswspace(wc);
 }
 int iswlower(wint_t wc) {
-    return towupper(wc) != wc;
+    if (wc < 128) return wc >= 'a' && wc <= 'z';
+    return (unicode_lookup(wc).flags & U_LOWER) != 0;
 }
 int iswprint(wint_t wc) {
-    if (wc < 0xa0) return wc >= 32 && wc < 127;
-    return scalar(wc) && MB_CUR_MAX > 1;
+    if (wc < 128) return wc >= 32 && wc < 127;
+    return (unicode_lookup(wc).flags & U_WIDTH) != 0;
 }
 int iswpunct(wint_t wc) {
-    if (wc < 128) return ispunct((int)wc);
-    return MB_CUR_MAX > 1 && (wc == 0xab || wc == 0xbb || (wc >= 0x2010 && wc <= 0x2027) ||
-                              (wc >= 0x2030 && wc <= 0x2043));
+    return iswgraph(wc) && !iswalnum(wc);
 }
 int iswspace(wint_t wc) {
     if (wc < 128) return isspace((int)wc);
     return iswblank(wc) || (MB_CUR_MAX > 1 && (wc == 0x2028 || wc == 0x2029));
 }
 int iswupper(wint_t wc) {
-    return towlower(wc) != wc;
+    if (wc < 128) return wc >= 'A' && wc <= 'Z';
+    return (unicode_lookup(wc).flags & U_UPPER) != 0;
 }
 int iswxdigit(wint_t wc) {
     return (wc < 128) ? isxdigit((int)wc) : 0;
 }
 
-static const wchar_t polish_case[][2] = {
-    {L'Ą', L'ą'}, {L'Ć', L'ć'}, {L'Ę', L'ę'}, {L'Ł', L'ł'}, {L'Ń', L'ń'},
-    {L'Ó', L'ó'}, {L'Ś', L'ś'}, {L'Ź', L'ź'}, {L'Ż', L'ż'}
-};
-
-static wint_t polish_map(wint_t wc, int upper) {
-    if (wc < 128 || wc > 0x17c || MB_CUR_MAX == 1) return wc;
-    for (size_t i = 0; i < sizeof(polish_case) / sizeof(polish_case[0]); ++i)
-        if (polish_case[i][upper] == wc) return polish_case[i][!upper];
-    return wc;
-}
-
 wint_t towlower(wint_t wc) {
-    return (wc >= 'A' && wc <= 'Z') ? wc + ('a' - 'A') : polish_map(wc, 0);
+    if (wc < 128) return (wc >= 'A' && wc <= 'Z') ? wc + ('a' - 'A') : wc;
+    return wc + case_deltas[unicode_lookup(wc).mapping].lower;
 }
 wint_t towupper(wint_t wc) {
-    return (wc >= 'a' && wc <= 'z') ? wc - ('a' - 'A') : polish_map(wc, 1);
+    if (wc < 128) return (wc >= 'a' && wc <= 'z') ? wc - ('a' - 'A') : wc;
+    return wc + case_deltas[unicode_lookup(wc).mapping].upper;
 }
 
 wctype_t wctype(const char *property) {
