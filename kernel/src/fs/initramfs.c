@@ -441,7 +441,7 @@ static int initramfs_rmdir(vfs_node_t *parent, const char *name) {
 }
 
 static int initramfs_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent,
-                            const char *new_name) {
+                            const char *new_name, unsigned flags) {
     initramfs_entry_t *old_p = (initramfs_entry_t *)old_parent;
     initramfs_entry_t *new_p = (initramfs_entry_t *)new_parent;
 
@@ -465,6 +465,13 @@ static int initramfs_rename(vfs_node_t *old_parent, const char *old_name, vfs_no
 
     if (!target)
         return -2; /* ENOENT */
+
+    for (size_t i = 0; i < new_p->child_count; i++) {
+        if (strcmp(new_p->children[i]->node.name, new_name) == 0) {
+            if (flags & RENAME_NOREPLACE) return -17;
+            break;
+        }
+    }
 
     /* Remove from old_parent */
     for (size_t j = target_idx; j + 1 < old_p->child_count; j++) {

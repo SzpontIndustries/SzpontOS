@@ -4,6 +4,7 @@
 #include <string>
 #include <sys/types.h>
 #include <vector>
+#include <sys/stat.h>
 
 namespace Szponter {
 
@@ -47,6 +48,11 @@ private:
     void toggle_new_folder(bool show);
     void create_folder();
     void prompt_delete_selected();
+    void copy_selected(bool cut);
+    void paste_clipboard(const std::string &name = {});
+    void begin_name_edit(const FileItem *item = nullptr, bool paste = false);
+    void finish_name_edit();
+    bool selected_item(FileItem &item) const;
     void layout_controls();
     void go_up();
     void visit(int direction);
@@ -77,6 +83,10 @@ private:
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal")};
     std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden")};
     std::shared_ptr<SzpontUI::Button> mode_{std::make_shared<SzpontUI::Button>("List view")};
+    std::shared_ptr<SzpontUI::Button> rename_btn_{std::make_shared<SzpontUI::Button>("Rename")};
+    std::shared_ptr<SzpontUI::Button> copy_btn_{std::make_shared<SzpontUI::Button>("Copy")};
+    std::shared_ptr<SzpontUI::Button> cut_btn_{std::make_shared<SzpontUI::Button>("Cut")};
+    std::shared_ptr<SzpontUI::Button> paste_btn_{std::make_shared<SzpontUI::Button>("Paste")};
     std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
     std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
@@ -84,6 +94,14 @@ private:
     bool grid_{true};
     bool show_hidden_{false};
     bool creating_folder_{false};
+    bool name_edit_is_rename_{false};
+    bool name_edit_is_paste_{false};
+    FileItem rename_target_{};
+    std::string clipboard_source_;
+    dev_t clipboard_device_{0};
+    ino_t clipboard_inode_{0};
+    bool clipboard_cut_{false};
+    bool clipboard_valid_{false};
 };
 
 } // namespace Szponter

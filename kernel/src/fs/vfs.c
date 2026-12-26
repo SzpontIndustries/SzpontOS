@@ -1062,7 +1062,7 @@ int vfs_rmdir(const char *path) {
     return -1;
 }
 
-int vfs_rename(const char *oldpath, const char *newpath) {
+int vfs_rename(const char *oldpath, const char *newpath, unsigned flags) {
     if (!oldpath || !newpath)
         return -22;
 
@@ -1093,8 +1093,9 @@ int vfs_rename(const char *oldpath, const char *newpath) {
         return -13; /* EACCES */
     }
 
+    if (flags & ~RENAME_NOREPLACE) return -22;
     if (old_parent->ops && old_parent->ops->rename) {
-        int r = old_parent->ops->rename(old_parent, old_name, new_parent, new_name);
+        int r = old_parent->ops->rename(old_parent, old_name, new_parent, new_name, flags);
         if (r == 0) {
             static uint32_t s_cookie = 1;
             uint32_t cookie = s_cookie++;

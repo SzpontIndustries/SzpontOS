@@ -7,7 +7,7 @@ SYMLINK_BIN := $(ROOTFS_DIR)/bin/szponter
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szponter
 
 vpath %.cpp $(ROOT_DIR)/userland/szpontdesktop/src
-SRCS := main.cpp SzponterWindow.cpp XdgApp.cpp Config.cpp
+SRCS := main.cpp SzponterWindow.cpp FileOperations.cpp XdgApp.cpp Config.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_SZPONTER := $(USER_CXXFLAGS) \

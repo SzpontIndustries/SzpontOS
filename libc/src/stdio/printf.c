@@ -1215,6 +1215,19 @@ int rename(const char *oldpath, const char *newpath) {
     return 0;
 }
 
+int renameat2(const char *oldpath, const char *newpath, unsigned flags) {
+    if (!oldpath || !newpath) {
+        errno = EINVAL;
+        return -1;
+    }
+    int64_t ret = __syscall3(SYS_renameat2, (int64_t)oldpath, (int64_t)newpath, (int64_t)flags);
+    if (ret < 0) {
+        errno = (int)-ret;
+        return -1;
+    }
+    return 0;
+}
+
 int remove(const char *pathname) {
     if (!pathname) {
         errno = EINVAL;

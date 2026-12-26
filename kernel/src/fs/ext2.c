@@ -1145,7 +1145,7 @@ static int ext2_publish(ext2_node_info_t *parent, const char *from, const char *
 }
 
 static int ext2_dir_rename(vfs_node_t *old_parent, const char *old_name,
-                           vfs_node_t *new_parent, const char *new_name) {
+                           vfs_node_t *new_parent, const char *new_name, unsigned flags) {
     ext2_node_info_t *oldp = old_parent ? old_parent->device_data : NULL;
     ext2_node_info_t *newp = new_parent ? new_parent->device_data : NULL;
     if (!oldp || !newp || oldp->fs != newp->fs) return EINVAL_ERR;
@@ -1164,6 +1164,7 @@ static int ext2_dir_rename(vfs_node_t *old_parent, const char *old_name,
     rc = ext2_find_entry(fs, &newp->inode, new_name, &target, &target_type, NULL, NULL, NULL);
     if (!rc) {
         if (target == ino) return 0;
+        if (flags & RENAME_NOREPLACE) return EEXIST_ERR;
         if ((rc = ext2_read_inode(fs, target, &target_inode))) return rc;
         bool target_dir = (target_inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
         if (directory != target_dir) return directory ? ENOTDIR_ERR : EISDIR_ERR;

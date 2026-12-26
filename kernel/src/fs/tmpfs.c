@@ -414,7 +414,7 @@ static int tmpfs_dir_rmdir(vfs_node_t *parent, const char *name) {
 }
 
 static int tmpfs_dir_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent,
-                            const char *new_name) {
+                            const char *new_name, unsigned flags) {
     tmpfs_node_t *old_p = (tmpfs_node_t *)old_parent;
     tmpfs_node_t *new_p = (tmpfs_node_t *)new_parent;
     if (!old_p || !new_p || !old_name || !new_name)
@@ -448,6 +448,10 @@ static int tmpfs_dir_rename(vfs_node_t *old_parent, const char *old_name, vfs_no
     if (dst < new_p->child_count) {
         tmpfs_node_t *existing = new_p->children[dst];
         if (existing == target) goto out;
+        if (flags & RENAME_NOREPLACE) {
+            result = -17;
+            goto out;
+        }
         if (existing->node.flags == VFS_TYPE_DIRECTORY && existing->child_count) {
             result = -39;
             goto out;

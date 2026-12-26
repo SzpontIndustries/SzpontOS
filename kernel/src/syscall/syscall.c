@@ -1401,7 +1401,15 @@ static int64_t sys_rename(const char *oldpath, const char *newpath) {
     char knew[256];
     if (!get_user_string(kold, oldpath, sizeof(kold)) || !get_user_string(knew, newpath, sizeof(knew)))
         return -14; /* -EFAULT */
-    return vfs_rename(kold, knew);
+    return vfs_rename(kold, knew, 0);
+}
+
+static int64_t sys_renameat2(const char *oldpath, const char *newpath, unsigned flags) {
+    if (!oldpath || !newpath || (flags & ~RENAME_NOREPLACE)) return -22;
+    char kold[256], knew[256];
+    if (!get_user_string(kold, oldpath, sizeof(kold)) || !get_user_string(knew, newpath, sizeof(knew)))
+        return -14;
+    return vfs_rename(kold, knew, flags);
 }
 
 static int64_t sys_rmdir(const char *path) {
@@ -3759,6 +3767,8 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         return sys_ftruncate((int)a1, (off_t)a2);
     case SYS_rename:
         return sys_rename((const char *)a1, (const char *)a2);
+    case SYS_renameat2:
+        return sys_renameat2((const char *)a1, (const char *)a2, (unsigned)a3);
     case SYS_mkdir:
         return sys_mkdir((const char *)a1, (mode_t)a2);
     case SYS_rmdir:

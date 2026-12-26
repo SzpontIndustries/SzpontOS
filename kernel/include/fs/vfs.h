@@ -20,6 +20,8 @@
 #define O_TRUNC 0x0200
 #define O_APPEND 0x0400
 
+#define RENAME_NOREPLACE 0x00000001U
+
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
@@ -82,7 +84,7 @@ typedef struct vfs_ops {
     int (*chown)(struct vfs_node *node, uid_t uid, gid_t gid);
     int (*unlink)(struct vfs_node *parent, const char *name);
     int (*ioctl)(struct vfs_node *node, uint64_t request, uintptr_t arg);
-    int (*rename)(struct vfs_node *old_parent, const char *old_name, struct vfs_node *new_parent, const char *new_name);
+    int (*rename)(struct vfs_node *old_parent, const char *old_name, struct vfs_node *new_parent, const char *new_name, unsigned flags);
     int (*rmdir)(struct vfs_node *parent, const char *name);
     int (*truncate)(struct vfs_node *node, off_t length);
     int (*symlink)(struct vfs_node *parent, const char *name, const char *target);
@@ -171,7 +173,7 @@ int vfs_unlink(const char *path);
 int vfs_mkdir(const char *path, mode_t mode);
 int vfs_mknod(const char *path, mode_t mode, dev_t dev);
 int vfs_rmdir(const char *path);
-int vfs_rename(const char *oldpath, const char *newpath);
+int vfs_rename(const char *oldpath, const char *newpath, unsigned flags);
 int vfs_truncate(const char *path, off_t length);
 int vfs_symlink(const char *target, const char *linkpath);
 int vfs_link(const char *oldpath, const char *newpath);

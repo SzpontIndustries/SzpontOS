@@ -12,6 +12,7 @@ extern "C" {
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
+#define RENAME_NOREPLACE 0x00000001U
 
 #define BUFSIZ 4096
 #define P_tmpdir "/tmp"
@@ -124,6 +125,7 @@ int getchar(void);
 void perror(const char *s);
 
 int rename(const char *oldpath, const char *newpath);
+int renameat2(const char *oldpath, const char *newpath, unsigned flags);
 int remove(const char *pathname);
 
 #define setlinebuf(stream) setvbuf((stream), NULL, _IOLBF, 0)
