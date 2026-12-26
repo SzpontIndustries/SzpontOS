@@ -18,7 +18,10 @@ struct DesktopConfig {
     int border_width{1};
 
     void apply(const SzpontUI::Appearance &appearance);
-    static DesktopConfig load(const std::string &path = "/etc/szpontdesktop.conf");
+    // Session defaults, before the desktop applies the live Appearance profile.
+    static DesktopConfig load();
+    // Read only the named file over the built-in defaults.
+    static DesktopConfig load(const std::string &path);
 };
 
 } // namespace SzpontDesktop
