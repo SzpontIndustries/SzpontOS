@@ -171,6 +171,8 @@ struct CatalogScan {
     int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     std::atomic<bool> cancelled{false}, done{false};
     AppCatalog result;
+    bool include_autostart{};
+    std::vector<XdgApp> autostart;
 
     ~CatalogScan() { if (fd >= 0) close(fd); }
 
@@ -180,6 +182,8 @@ struct CatalogScan {
         try {
             if (!job.cancelled) {
                 auto apps = XdgRegistry::scan_applications();
+                if (job.include_autostart && !job.cancelled)
+                    job.autostart = XdgRegistry::scan_autostart();
                 if (!job.cancelled) job.result = std::make_shared<const std::vector<XdgApp>>(std::move(apps));
             }
         } catch (const std::bad_alloc &) {
@@ -190,8 +194,9 @@ struct CatalogScan {
         return nullptr;
     }
 
-    static std::shared_ptr<CatalogScan> start() {
+    static std::shared_ptr<CatalogScan> start(bool include_autostart) {
         auto job = std::make_shared<CatalogScan>();
+        job->include_autostart = include_autostart;
         if (job->fd < 0) return {};
         pthread_attr_t attr;
         if (pthread_attr_init(&attr)) return {};
@@ -449,7 +454,7 @@ private:
     }
 
     void start_scan() {
-        scan_ = CatalogScan::start();
+        scan_ = CatalogScan::start(!autostarted_);
         retry_scan_ = !scan_;
         if (scan_) app_.watch_fd(scan_->fd, [this] { complete_scan(); });
     }
@@ -470,8 +475,14 @@ private:
         launcher_.set_apps(apps_);
         refresh_panel();
         if (!autostarted_) {
+            // A locked profile or a cancelled logout can defer the first launch.
+            if (refresh_pending_ || logout_ != Logout::Idle) {
+                retry_scan_ = true;
+                return;
+            }
             autostarted_ = true;
             for (const auto &command : config_.autostart) launch(command, false);
+            for (const auto &app : job->autostart) launch(app, false);
         }
     }
 

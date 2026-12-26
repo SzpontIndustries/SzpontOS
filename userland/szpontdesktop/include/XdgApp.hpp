@@ -58,6 +58,7 @@ public:
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
     static XdgApp load_entry(const std::string &path);
     static std::vector<XdgApp> scan_applications(const std::string &mime_type = {});
+    static std::vector<XdgApp> scan_autostart();
     static XdgApp default_application(const std::string &mime_type);
     static XdgApp default_application(const std::string &mime_type, const std::vector<XdgApp> &candidates,
                                       int *read_error = nullptr, Version *version = nullptr);

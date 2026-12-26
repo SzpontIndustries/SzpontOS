@@ -189,7 +189,11 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
     for (size_t i = 0; i < app.exec.size(); ++i) {
         char c = app.exec[i];
         if (c == '"') { quoted = !quoted; started = true; }
-        else if (c == '\\' && i + 1 < app.exec.size()) { token += app.exec[++i]; started = true; }
+        else if (c == '\\') {
+            if (++i == app.exec.size()) return {};
+            token += app.exec[i];
+            started = true;
+        }
         else if (!quoted && isspace(static_cast<unsigned char>(c))) {
             finish();
             if (started) return {};
@@ -222,7 +226,9 @@ static bool executable(const std::string &name) {
     return false;
 }
 
-XdgApp XdgRegistry::load_entry(const std::string &filepath) {
+enum class EntryMode { Menu, Mime, Autostart };
+
+static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
     XdgApp app;
     FILE *file = fopen(filepath.c_str(), "r");
     if (!file) return app;
@@ -231,7 +237,7 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
     app.desktop_file = filepath;
 
     char line[2048];
-    bool in_entry = false, application = true;
+    bool in_entry = false, application = mode != EntryMode::Autostart;
     bool desktop_visible = true;
     const auto locales = locale_order();
     struct Translation {
@@ -240,6 +246,11 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
         size_t rank = std::string::npos;
     } translations[] = {{"Name", app.name}, {"GenericName", app.generic_name}, {"Comment", app.comment}};
     while (fgets(line, sizeof(line), file)) {
+        // Never run a truncated command or interpret its tail as another key.
+        if (mode == EntryMode::Autostart && !strchr(line, '\n') && !feof(file)) {
+            fclose(file);
+            return {};
+        }
         auto text = trim(line);
         if (text.empty() || text.front() == '#' || text.front() == ';') continue;
         if (text.front() == '[') {
@@ -282,11 +293,17 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
             }
         }
     }
+    bool failed = ferror(file);
     fclose(file);
+    if (failed || (mode == EntryMode::Autostart && !desktop_visible)) return {};
     // Menu restrictions do not invalidate an otherwise usable MIME handler.
     app.no_display = app.no_display || !desktop_visible;
     if (!application || app.hidden) { app.no_display = true; app.exec.clear(); }
     return app;
+}
+
+XdgApp XdgRegistry::load_entry(const std::string &filepath) {
+    return parse_entry(filepath, EntryMode::Menu);
 }
 
 static std::vector<std::string> system_dirs(const char *key, const char *fallback) {
@@ -309,7 +326,8 @@ static std::vector<std::string> application_dirs() {
     return directories;
 }
 
-static std::vector<XdgApp> installed_apps(const std::vector<std::string> &directories, bool menu) {
+static std::vector<XdgApp> installed_apps(const std::vector<std::string> &directories, EntryMode mode) {
+    const bool menu = mode == EntryMode::Menu;
     std::vector<XdgApp> apps;
     std::set<std::string> seen;
     for (const auto &directory : directories) {
@@ -318,11 +336,12 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
         while (auto *entry = readdir(dir)) {
             std::string name(entry->d_name);
             if (name.size() <= 8 || name.substr(name.size() - 8) != ".desktop") continue;
-            auto app = XdgRegistry::load_entry(directory + "/" + name);
-            if (app.id.empty() || !seen.insert(app.id).second) continue;
+            // Even a hidden or invalid user entry masks lower-priority files.
+            if (!seen.insert(name).second) continue;
+            auto app = parse_entry(directory + "/" + name, mode);
             if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
             if (menu && (app.no_display || app.terminal)) continue;
-            auto args = arguments(app, {}, !menu);
+            auto args = arguments(app, {}, mode == EntryMode::Mime);
             if (args.empty() || !executable(args.front())) continue;
             const auto &bin = args.front();
             if (bin.substr(bin.find_last_of('/') + 1) == "szponterm" && args.size() > 1 && args[1] == "-e" &&
@@ -342,6 +361,15 @@ static std::string config_directory() {
     if (config && *config == '/') return config;
     if (home && *home == '/') return std::string(home) + "/.config";
     return {};
+}
+
+std::vector<XdgApp> XdgRegistry::scan_autostart() {
+    std::vector<std::string> directories;
+    auto config = config_directory();
+    if (!config.empty()) directories.push_back(config + "/autostart");
+    for (const auto &dir : system_dirs("XDG_CONFIG_DIRS", "/etc/xdg"))
+        directories.push_back(dir + "/autostart");
+    return installed_apps(directories, EntryMode::Autostart);
 }
 
 static int read_list(const std::string &path, std::string &data) {
@@ -407,7 +435,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     if (mime.empty()) return {};
     auto config = config_directory();
     auto dirs = application_dirs();
-    auto apps = installed_apps(dirs, false);
+    auto apps = installed_apps(dirs, EntryMode::Mime);
     std::vector<std::string> defaults, added;
     std::set<std::string> decided, eligible;
     auto apply = [&](const std::string &directory, bool user = false) {
@@ -467,7 +495,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
 }
 
 std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime) {
-    if (mime.empty()) return installed_apps(application_dirs(), true);
+    if (mime.empty()) return installed_apps(application_dirs(), EntryMode::Menu);
     return resolve(mime, nullptr, nullptr);
 }
 
