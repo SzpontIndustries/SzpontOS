@@ -382,36 +382,6 @@ void X11Backend::notify_session_settings() {
     XFlush(dpy_);
 }
 
-bool X11Backend::keyboard_repeat() const {
-    if (!dpy_) return true;
-    XKeyboardState state{};
-    XGetKeyboardControl(dpy_, &state);
-    return state.global_auto_repeat == AutoRepeatModeOn;
-}
-
-void X11Backend::set_keyboard_repeat(bool enabled) {
-    if (!dpy_) return;
-    XKeyboardControl ctrl{};
-    ctrl.auto_repeat_mode = enabled ? AutoRepeatModeOn : AutoRepeatModeOff;
-    XChangeKeyboardControl(dpy_, KBAutoRepeatMode, &ctrl);
-    XFlush(dpy_);
-}
-
-void X11Backend::pointer_control(int &accel_num, int &threshold) const {
-    accel_num = 2;
-    threshold = 4;
-    if (!dpy_) return;
-    int denom = 1;
-    XGetPointerControl(dpy_, &accel_num, &denom, &threshold);
-    if (denom > 1) accel_num = std::max(1, accel_num / denom);
-}
-
-void X11Backend::set_pointer_control(int accel_num, int threshold) {
-    if (!dpy_) return;
-    XChangePointerControl(dpy_, True, True, std::clamp(accel_num, 1, 8), 1, std::clamp(threshold, 0, 20));
-    XFlush(dpy_);
-}
-
 void X11Backend::set_window_size_hints(void *handle, Size base, Size inc, Size min_sz) {
     auto *data = static_cast<X11WindowData *>(handle);
     if (!dpy_ || !data) return;
@@ -604,6 +574,14 @@ public:
     ~PeerRequests() { XSync(display, False); XSetErrorHandler(previous); }
 };
 
+bool read_controls(Display *display, X11Backend::InputControls &input) {
+    XKeyboardState state{};
+    if (!XGetKeyboardControl(display, &state) ||
+        !XGetPointerControl(display, &input.numerator, &input.denominator, &input.threshold)) return false;
+    input.repeat = state.global_auto_repeat == AutoRepeatModeOn;
+    return input.denominator > 0 && input.numerator >= 0 && input.threshold >= 0;
+}
+
 struct Property {
     Atom type{};
     int format{};
@@ -612,6 +590,32 @@ struct Property {
     ~Property() { if (data) XFree(data); }
 };
 } // namespace
+
+bool X11Backend::input_controls(InputControls &out) const {
+    if (!dpy_) return false;
+    PeerRequests trap(dpy_);
+    InputControls current{};
+    if (!read_controls(dpy_, current) || !trap.ok()) return false;
+    out = current;
+    return true;
+}
+
+bool X11Backend::set_input_controls(const InputControls &controls) {
+    // Keep the original rational multiplier intact for rollback, even when
+    // another X client selected a value outside the settings slider range.
+    if (!dpy_ || controls.numerator < 0 || controls.numerator > 32767 ||
+        controls.denominator < 1 || controls.denominator > 32767 ||
+        controls.threshold < 0 || controls.threshold > 32767) return false;
+    PeerRequests trap(dpy_);
+    XKeyboardControl keyboard{};
+    keyboard.auto_repeat_mode = controls.repeat ? AutoRepeatModeOn : AutoRepeatModeOff;
+    XChangeKeyboardControl(dpy_, KBAutoRepeatMode, &keyboard);
+    XChangePointerControl(dpy_, True, True, controls.numerator, controls.denominator, controls.threshold);
+    InputControls actual{};
+    return read_controls(dpy_, actual) && trap.ok() && actual.repeat == controls.repeat &&
+           actual.numerator == controls.numerator && actual.denominator == controls.denominator &&
+           actual.threshold == controls.threshold;
+}
 
 namespace {
 using Resources = std::unique_ptr<XRRScreenResources, decltype(&XRRFreeScreenResources)>;

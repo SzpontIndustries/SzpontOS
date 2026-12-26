@@ -11,9 +11,17 @@
 #include <string.h>
 #include <time.h>
 
+typedef struct { int repeat, acceleration, threshold; } session_input_t;
+
+static inline session_input_t session_input_defaults(void) {
+    session_input_t input = {1, 2, 4};
+    return input;
+}
+
 /* Owned execve entries survive clearenv() and never alias a parent's environment. */
 typedef struct {
     char lang[32], zone[32], layout[32];
+    session_input_t input;
 } session_settings_t;
 
 static inline const char *session_layout(const session_settings_t *s) {
@@ -35,14 +43,14 @@ static inline int session_setting(session_settings_t *s, const char *key, const 
 }
 
 static inline session_settings_t session_settings(int inherit) {
-    session_settings_t s = {"", "", ""};
+    session_settings_t s = {"", "", "", session_input_defaults()};
     if (inherit) {
         session_setting(&s, "LANG", getenv("LANG"));
         session_setting(&s, "TZ", getenv("TZ"));
         session_setting(&s, "XKB_DEFAULT_LAYOUT", getenv("XKB_DEFAULT_LAYOUT"));
         if (*s.lang && *s.zone && *s.layout) return s;
     }
-    session_settings_t defaults = {"LANG=C.UTF-8", "TZ=:/etc/localtime", "XKB_DEFAULT_LAYOUT=us"};
+    session_settings_t defaults = {"LANG=C.UTF-8", "TZ=:/etc/localtime", "XKB_DEFAULT_LAYOUT=us", s.input};
     FILE *file = fopen("/etc/environment", "r");
     if (file) {
         char line[128];
@@ -90,7 +98,13 @@ static inline int session_profile_path(const char *home, char path[256], int cre
 }
 
 static inline int session_parse_profile(char *data, session_settings_t *out) {
-    session_settings_t s = {"", "", ""};
+    session_settings_t s = {"", "", "", session_input_defaults()};
+    unsigned seen = 0;
+    const struct { const char *key; int *field; int min, max; } controls[] = {
+        {"KEYBOARD_REPEAT", &s.input.repeat, 0, 1},
+        {"POINTER_ACCEL", &s.input.acceleration, 1, 8},
+        {"POINTER_THRESHOLD", &s.input.threshold, 0, 20}
+    };
     for (char *line = data; *line;) {
         char *next = strchr(line, '\n');
         if (next) *next++ = 0;
@@ -99,18 +113,31 @@ static inline int session_parse_profile(char *data, session_settings_t *out) {
         char *value = strchr(line, '=');
         if (!value) return -1;
         *value++ = 0;
-        if ((!strcmp(line, "LANG") && *s.lang) || (!strcmp(line, "TZ") && *s.zone) ||
-            (!strcmp(line, "XKB_DEFAULT_LAYOUT") && *s.layout) || !session_setting(&s, line, value)) return -1;
+        unsigned i = 0;
+        while (i < 3 && strcmp(line, controls[i].key)) ++i;
+        if (i < 3) {
+            if ((seen & (1u << i)) || !*value) return -1;
+            int number = 0;
+            for (; *value; ++value) {
+                if (*value < '0' || *value > '9') return -1;
+                number = number * 10 + (*value - '0');
+                if (number > controls[i].max) return -1;
+            }
+            if (number < controls[i].min) return -1;
+            *controls[i].field = number;
+            seen |= 1u << i;
+        } else if ((!strcmp(line, "LANG") && *s.lang) || (!strcmp(line, "TZ") && *s.zone) ||
+                   (!strcmp(line, "XKB_DEFAULT_LAYOUT") && *s.layout) || !session_setting(&s, line, value)) return -1;
         if (!next) break;
         line = next;
     }
-    if (!*s.lang || !*s.zone || !*s.layout) return -1;
+    if (!*s.lang || !*s.zone || !*s.layout || (seen && seen != 7)) return -1;
     *out = s;
     return 0;
 }
 
 static inline int session_read_profile(const char *home, session_settings_t *out) {
-    char path[256], data[128];
+    char path[256], data[256];
     if (session_profile_path(home, path, 0)) return -1;
     strcat(path, "/session.conf");
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -127,13 +154,27 @@ static inline int session_read_profile(const char *home, session_settings_t *out
     return -1;
 }
 
-typedef struct { char path[256], temporary[256]; int directory; } session_update_t;
+typedef struct { char path[256], temporary[256]; } session_update_t;
+
+/* The directory inode remains stable across atomic replacements. Hold the
+ * descriptor from the initial read through X11 verification and rename. */
+static inline int session_lock_profile(const char *home, int operation) {
+    char path[256];
+    if (session_profile_path(home, path, operation == LOCK_EX)) return -1;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0 || !flock(fd, operation | LOCK_NB)) return fd;
+    int error = errno;
+    close(fd);
+    errno = error;
+    return -1;
+}
 
 /* Finish all fallible data writes before changing the running X server. */
 static inline int session_stage_profile(const char *home, const session_settings_t *s, session_update_t *update) {
-    char data[128], check[128];
+    char data[256], check[256];
     session_settings_t parsed;
-    int n = snprintf(data, sizeof(data), "%s\n%s\n%s\n", s->lang, s->zone, s->layout);
+    int n = snprintf(data, sizeof(data), "%s\n%s\n%s\nKEYBOARD_REPEAT=%d\nPOINTER_ACCEL=%d\nPOINTER_THRESHOLD=%d\n",
+                     s->lang, s->zone, s->layout, s->input.repeat, s->input.acceleration, s->input.threshold);
     if (n <= 0 || n >= (int)sizeof(data) || session_parse_profile(strcpy(check, data), &parsed)) {
         errno = EINVAL;
         return -1;
@@ -147,17 +188,7 @@ static inline int session_stage_profile(const char *home, const session_settings
     ssize_t written = write(fd, data, n);
     int error = written < 0 ? errno : written != n ? ENOSPC : fsync(fd) ? errno : 0;
     if (close(fd) && !error) error = errno;
-    if (!error) {
-        /* Serialize the server switch and rename across Settings windows.
-         * The directory inode stays stable when session.conf is replaced. */
-        char directory[256];
-        strcpy(directory, update->path);
-        *strrchr(directory, '/') = 0;
-        update->directory = open(directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (update->directory >= 0 && !flock(update->directory, LOCK_EX | LOCK_NB)) return 0;
-        error = errno;
-        if (update->directory >= 0) close(update->directory);
-    }
+    if (!error) return 0;
     unlink(update->temporary);
     errno = error;
     return -1;

@@ -1,5 +1,5 @@
 #include "account_edit.h"
-#include "../terminal_auth.h"
+#include "../lib/libszpontaccounts/terminal_auth.h"
 #include <dirent.h>
 #include <grp.h>
 #include <stdarg.h>

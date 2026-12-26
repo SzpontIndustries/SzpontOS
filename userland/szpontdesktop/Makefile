@@ -22,7 +22,7 @@ CXXFLAGS_DESKTOP := $(USER_CXXFLAGS) \
 
 all: $(TARGET_BIN) $(SYMLINK_BIN)
 
-$(BUILD_OBJ_DIR)/main.o: $(ROOT_DIR)/userland/session_settings.h
+$(BUILD_OBJ_DIR)/main.o: $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
 $(TARGET_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libX11.so
 
 $(BUILD_OBJ_DIR):

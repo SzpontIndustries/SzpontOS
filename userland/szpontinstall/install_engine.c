@@ -11,14 +11,14 @@
 #include <unistd.h>
 #include "install_engine.h"
 #include "install_inventory.h"
-#include "../install_commit.h"
+#include "../lib/libszpontinstall/install_commit.h"
 #include "install_boot.h"
 #include "install_gpt_disk.h"
 #include "install_repair.h"
 #include "install_reinstall.h"
 #include "install_recovery.h"
 #include "install_fresh.h"
-#include "../block_identity.h"
+#include "../lib/libszpontinstall/block_identity.h"
 
 typedef struct {
     uint8_t metadata[INSTALL_GPT_MAX];

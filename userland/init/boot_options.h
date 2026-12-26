@@ -1,7 +1,7 @@
 #ifndef SZPONT_BOOT_OPTIONS_H
 #define SZPONT_BOOT_OPTIONS_H
 
-#include "../install_commit.h"
+#include "../lib/libszpontinstall/install_commit.h"
 
 #define BOOT_CMDLINE_LIMIT 4095
 

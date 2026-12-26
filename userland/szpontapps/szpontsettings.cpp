@@ -3,7 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
-#include "../session_settings.h"
+#include "../lib/libszpontsession/session_settings.h"
 #include "XdgApp.hpp"
 #include <cerrno>
 #include <X11/keysym.h>
@@ -858,7 +858,7 @@ protected:
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
                               tab_subtitles_[active_tab_], theme.caption_font(), theme.text_secondary());
         }
-        if (dirty_ || region_dirty_) {
+        if (dirty_ || region_dirty_ || input_changed()) {
             int pw = ui_px(116), ph = ui_px(24);
             Rect pill{header_rect_.right() - pw - ui_px(16), (header_rect_.height - ph) / 2, pw, ph};
             painter.fill_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.18f));
@@ -1107,6 +1107,7 @@ private:
     }
 
     void build_display_tab() {
+        display_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DisplayPage");
         auto &backend = X11Backend::instance();
 
@@ -1137,32 +1138,28 @@ private:
         }
         page->add_card(disp_card);
 
-        auto input_card = std::make_shared<SectionCard>("Keyboard & Pointer", "Live X11 input sensitivity settings");
-        kbd_repeat_ = backend.keyboard_repeat();
-        kbd_repeat_switch_->set_checked(kbd_repeat_, false);
+        auto input_card = std::make_shared<SectionCard>("Keyboard & Pointer", "Apply to update X11 and save for this account");
         kbd_repeat_switch_->on_toggled.connect([this](bool on) {
-            kbd_repeat_ = on;
-            X11Backend::instance().set_keyboard_repeat(on);
-            set_status(on ? "Keyboard auto-repeat enabled." : "Keyboard auto-repeat disabled.");
+            pending_region_.input.repeat = on;
+            update(header_rect_);
         });
         input_card->add_row("Keyboard Auto-Repeat", "Repeat held keys automatically in X11", kbd_repeat_switch_);
 
-        backend.pointer_control(ptr_accel_, ptr_thresh_);
-        ptr_accel_slider_->set_range(1.0f, 8.0f);
-        ptr_accel_slider_->set_value(static_cast<float>(std::clamp(ptr_accel_, 1, 8)));
         ptr_accel_slider_->on_value_changed.connect([this](float v) {
-            ptr_accel_ = static_cast<int>(v + 0.5f);
-            X11Backend::instance().set_pointer_control(ptr_accel_, ptr_thresh_);
-            set_status("Pointer acceleration set to " + std::to_string(ptr_accel_) + "x.");
+            int value = static_cast<int>(v + 0.5f);
+            if (value == pending_region_.input.acceleration) return;
+            pending_region_.input.acceleration = value;
+            set_status("Pointer acceleration: " + std::to_string(value) + "x. Click Apply to save.");
+            update(header_rect_);
         });
         input_card->add_row("Pointer Speed", "Mouse acceleration multiplier (1x – 8x)", ptr_accel_slider_);
 
-        ptr_thresh_slider_->set_range(1.0f, 16.0f);
-        ptr_thresh_slider_->set_value(static_cast<float>(std::clamp(ptr_thresh_, 1, 16)));
         ptr_thresh_slider_->on_value_changed.connect([this](float v) {
-            ptr_thresh_ = static_cast<int>(v + 0.5f);
-            X11Backend::instance().set_pointer_control(ptr_accel_, ptr_thresh_);
-            set_status("Pointer threshold set to " + std::to_string(ptr_thresh_) + " px.");
+            int value = static_cast<int>(v + 0.5f);
+            if (value == pending_region_.input.threshold) return;
+            pending_region_.input.threshold = value;
+            set_status("Pointer threshold: " + std::to_string(value) + " px. Click Apply to save.");
+            update(header_rect_);
         });
         input_card->add_row("Acceleration Threshold", "Movement distance before acceleration kicks in", ptr_thresh_slider_);
         page->add_card(input_card);
@@ -1380,6 +1377,18 @@ private:
         update();
     }
 
+    bool input_changed() const {
+        const auto &a = pending_region_.input, &b = saved_region_.input;
+        return a.repeat != b.repeat || a.acceleration != b.acceleration || a.threshold != b.threshold;
+    }
+
+    void sync_input() {
+        const auto &input = pending_region_.input;
+        kbd_repeat_switch_->set_checked(input.repeat, false);
+        ptr_accel_slider_->set_value(input.acceleration);
+        ptr_thresh_slider_->set_value(input.threshold);
+    }
+
     void sync_region() {
         language_->set_selected(!strcmp(pending_region_.lang, "LANG=pl_PL.UTF-8") ? 2 :
                                 !strcmp(pending_region_.lang, "LANG=en_US.UTF-8") ? 1 : 0, false);
@@ -1391,6 +1400,7 @@ private:
 
     void sync_controls_from_state() {
         sync_region();
+        sync_input();
         int theme_idx = 0;
         for (size_t i = 0; i < themes_list_.size(); ++i) {
             if (themes_list_[i].id == pending_app_.theme) { theme_idx = static_cast<int>(i); break; }
@@ -1443,8 +1453,17 @@ private:
 
     void reset_defaults() {
         if (active_tab_ == apps_tab_) { save_app(true); return; }
+        if (active_tab_ == display_tab_) {
+            pending_region_.input = session_input_defaults();
+            sync_input();
+            set_status("Input defaults loaded. Click Apply to save.");
+            update();
+            return;
+        }
         if (active_tab_ == region_tab_) {
+            auto input = pending_region_.input;
             pending_region_ = session_settings(0);
+            pending_region_.input = input;
             sync_region();
             region_changed();
             set_status("System defaults loaded. Click Apply to save.");
@@ -1554,36 +1573,65 @@ private:
         return true;
     }
 
-    bool save_region() {
+    bool save_session() {
         auto &backend = X11Backend::instance();
+        const char *home = getenv("HOME");
+        struct DirectoryLock {
+            int fd;
+            ~DirectoryLock() { if (fd >= 0) close(fd); }
+        } lock{session_lock_profile(home, LOCK_EX)};
+        if (lock.fd < 0) {
+            set_status(std::string("Profile lock: ") + strerror(errno), true);
+            return false;
+        }
+
+        // Merge only fields edited here; another window may have saved since opening.
+        auto profile = session_settings(0);
+        if (session_read_profile(home, &profile) && errno != ENOENT) {
+            set_status(std::string("Cannot read profile: ") + strerror(errno), true);
+            return false;
+        }
+        const auto &pending = pending_region_, &saved = saved_region_;
+        if (strcmp(pending.lang, saved.lang)) strcpy(profile.lang, pending.lang);
+        if (strcmp(pending.zone, saved.zone)) strcpy(profile.zone, pending.zone);
+        if (strcmp(pending.layout, saved.layout)) strcpy(profile.layout, pending.layout);
+        auto &input = profile.input;
+        if (pending.input.repeat != saved.input.repeat) input.repeat = pending.input.repeat;
+        if (pending.input.acceleration != saved.input.acceleration) input.acceleration = pending.input.acceleration;
+        if (pending.input.threshold != saved.input.threshold) input.threshold = pending.input.threshold;
+
         session_update_t update;
-        if (session_stage_profile(getenv("HOME"), &pending_region_, &update)) {
+        if (session_stage_profile(home, &profile, &update)) {
             set_status(std::string("Profile: ") + strerror(errno), true);
             return false;
         }
-        struct DirectoryLock {
-            int fd;
-            ~DirectoryLock() { close(fd); }
-        } lock{update.directory};
-        auto previous = backend.keyboard_layout();
-        const char *next = session_layout(&pending_region_);
-        bool change = previous != next;
-        if (change && (previous.empty() || !backend.set_keyboard_layout(next))) {
+        X11Backend::InputControls before{};
+        auto layout = backend.keyboard_layout();
+        const char *next = session_layout(&profile);
+        bool change_layout = region_dirty_ && layout != next;
+        if ((change_layout && layout.empty()) || !backend.input_controls(before)) {
             unlink(update.temporary);
-            if (!previous.empty() && backend.keyboard_layout() != previous && !backend.set_keyboard_layout(previous))
-                set_status("XKB restore failed. Sign in again.", true);
-            else set_status("XKB failed. Profile unchanged.", true);
+            set_status("Cannot read X11 controls. Profile unchanged.", true);
             return false;
         }
-        if (session_commit_profile(&update)) {
-            std::string error = strerror(errno);
-            if (change && !backend.set_keyboard_layout(previous)) error = "XKB restore failed. Sign in again.";
-            set_status("Profile: " + error, true);
+        auto rollback = [&](std::string error) {
+            bool restored = !change_layout || backend.keyboard_layout() == layout || backend.set_keyboard_layout(layout);
+            if (!backend.set_input_controls(before) || !restored) error = "X11 restore failed. Sign in again.";
+            set_status(error, true);
             return false;
+        };
+        if ((change_layout && !backend.set_keyboard_layout(next)) ||
+            !backend.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold})) {
+            unlink(update.temporary);
+            return rollback("X11 rejected settings. Profile unchanged.");
         }
-        saved_region_ = pending_region_;
-        region_dirty_ = false;
-        bool synced = fsync(update.directory) == 0;
+        if (session_commit_profile(&update)) return rollback(std::string("Profile: ") + strerror(errno));
+        saved_region_ = pending_region_ = profile;
+        sync_input();
+        sync_region();
+        bool synced = fsync(lock.fd) == 0;
+        close(lock.fd);
+        lock.fd = -1;
         backend.notify_session_settings();
         if (export_session_settings(&saved_region_) || load_session_settings()) {
             set_status("Saved. Sign in again to refresh.", true);
@@ -1616,7 +1664,7 @@ private:
         saved_app_ = pending_app_;
         dirty_ = false;
         bool regional = region_dirty_;
-        if (regional && !save_region()) return;
+        if ((regional || input_changed()) && !save_session()) return;
         set_status(regional ? "Saved. Sign in again for open apps." : "Settings applied.");
         update();
     }
@@ -1689,12 +1737,11 @@ private:
     // Display & Input controls
     std::shared_ptr<Switch> kbd_repeat_switch_{std::make_shared<Switch>("", true)};
     std::shared_ptr<Slider> ptr_accel_slider_{std::make_shared<Slider>(1.0f, 8.0f, 2.0f)};
-    std::shared_ptr<Slider> ptr_thresh_slider_{std::make_shared<Slider>(1.0f, 16.0f, 4.0f)};
+    std::shared_ptr<Slider> ptr_thresh_slider_{std::make_shared<Slider>(0.0f, 20.0f, 4.0f)};
     std::shared_ptr<TextBox> login_title_box_{std::make_shared<TextBox>()};
     std::shared_ptr<TextBox> login_user_box_{std::make_shared<TextBox>()};
     std::shared_ptr<Switch> login_root_switch_{std::make_shared<Switch>("", true)};
-    bool kbd_repeat_{true};
-    int ptr_accel_{2}, ptr_thresh_{4};
+    int display_tab_{-1};
 
     // Network & Services controls
     std::shared_ptr<TextBox> hostname_box_{std::make_shared<TextBox>()};

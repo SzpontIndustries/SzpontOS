@@ -2,7 +2,7 @@
 #define INSTALL_BOOT_H
 
 #include "install_fat32.h"
-#include "../install_runtime.h"
+#include "../lib/libszpontinstall/install_runtime.h"
 
 enum { INSTALL_BOOT_FILES = 3 };
 typedef struct {

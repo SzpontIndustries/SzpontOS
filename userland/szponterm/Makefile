@@ -21,7 +21,7 @@ CXXFLAGS_TERM := $(USER_CXXFLAGS) \
 
 all: $(TARGET_BIN) $(SYMLINK_BIN)
 
-$(BUILD_OBJ_DIR)/TerminalSession.o: $(ROOT_DIR)/userland/session_settings.h
+$(BUILD_OBJ_DIR)/TerminalSession.o: $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@

@@ -109,14 +109,16 @@ public:
     unsigned long atom_net_wm_window_type_dialog() const { return net_wm_window_type_dialog_; }
     int screen_depth() const;
     std::string server_vendor() const;
-    bool keyboard_repeat() const;
+    struct InputControls {
+        bool repeat;
+        int numerator, denominator, threshold;
+    };
+    bool input_controls(InputControls &out) const;
+    bool set_input_controls(const InputControls &controls);
     std::string keyboard_layout() const;
     bool set_keyboard_layout(const std::string &layout);
     void notify_session_settings();
     static constexpr const char *session_settings_atom = "_SZPONT_SESSION_SETTINGS";
-    void set_keyboard_repeat(bool enabled);
-    void pointer_control(int &accel_num, int &threshold) const;
-    void set_pointer_control(int accel_num, int threshold);
     void set_window_size_hints(void *handle, Size base, Size inc, Size min_sz);
 
     void set_raw_event_filter(RawEventFilter filter) { raw_event_filter_ = std::move(filter); }

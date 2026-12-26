@@ -190,7 +190,7 @@ $(ROOTFS_DIR)/usr/bin/szpontdetected: $(BUILD_DIR)/userland/bin/szpontdetected.o
 	@chmod +x $@
 
 $(BUILD_DIR)/userland/bin/login.o $(BUILD_DIR)/userland/bin/startx.o: \
-    $(ROOT_DIR)/userland/login_session.h $(ROOT_DIR)/userland/session_settings.h
+    $(ROOT_DIR)/userland/lib/libszpontsession/login_session.h $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
 
 # X11 Session Launcher (startx)
 $(BUILD_DIR)/userland/bin/startx.o: $(ROOT_DIR)/userland/bin/startx.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libdrm.so

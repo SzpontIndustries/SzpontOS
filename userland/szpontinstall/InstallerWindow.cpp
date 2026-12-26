@@ -1,5 +1,5 @@
 #include "install_gui_widgets.h"
-#include "../install_session.h"
+#include "../lib/libszpontinstall/install_session.h"
 #include <cstdio>
 #include <cstdlib>
 #include <poll.h>

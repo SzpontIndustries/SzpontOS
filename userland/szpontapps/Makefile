@@ -16,7 +16,7 @@ CXXFLAGS_APPS := $(USER_CXXFLAGS) \
 
 all: $(BINARIES)
 
-$(OBJECT_DIR)/szpontsettings.o: $(ROOT_DIR)/userland/session_settings.h
+$(OBJECT_DIR)/szpontsettings.o: $(ROOT_DIR)/userland/lib/libszpontsession/session_settings.h
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 $(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o
 

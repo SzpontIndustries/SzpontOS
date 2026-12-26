@@ -9,8 +9,8 @@
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
-#include "../../install_session.h"
-#include "../../session_settings.h"
+#include "../../lib/libszpontinstall/install_session.h"
+#include "../../lib/libszpontsession/session_settings.h"
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
@@ -120,12 +120,9 @@ public:
                                 (event.type == UnmapNotify && event.xunmap.window == trial_owner_)))
                 end_trial(false);
             if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
-                event.xclient.message_type == region_atom_) {
+                event.xclient.message_type == region_atom_ && event.xclient.format == 32) {
                 // The event is only an invalidation: never trust settings from another X client.
-                session_settings_t region;
-                if (session_read_profile(getenv("HOME"), &region) || export_session_settings(&region) ||
-                    load_session_settings()) panel_.report("Cannot refresh region. Sign in again.");
-                else panel_.update_time();
+                refresh_session();
                 return true;
             }
             if (event.type == ConfigureNotify && event.xconfigure.window == backend_.root_window()) {
@@ -163,13 +160,9 @@ public:
         apply_appearance();
         panel_.show();
         refresh_panel();
-        auto requested = session_settings(1);
-        auto current = backend_.keyboard_layout();
-        if (current != session_layout(&requested) && !backend_.set_keyboard_layout(session_layout(&requested))) {
-            if (!current.empty()) setenv("XKB_DEFAULT_LAYOUT", current.c_str(), 1);
-            panel_.report("Could not apply keyboard layout. Check Region & Language.");
-        }
+        refresh_session();
         app_.set_interval(1000, [this]() {
+            if (refresh_pending_) refresh_session();
             panel_.update_time();
             reap();
         });
@@ -200,9 +193,44 @@ public:
             }
             drain(30);
         }
+        if (!apply_input(session_input_defaults()))
+            fputs("[szpontdesktop] Cannot reset X11 input on logout.\n", stderr);
     }
 
 private:
+    bool apply_input(session_input_t input) {
+        return backend_.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold});
+    }
+
+    void refresh_session() {
+        auto profile = session_settings(1);
+        const char *home = getenv("HOME");
+        // Do not replay a stale notification between another window's
+        // verified server change and its profile rename.
+        int directory = session_lock_profile(home, LOCK_SH);
+        refresh_pending_ = directory < 0 && errno == EAGAIN;
+        if (refresh_pending_) return;
+        // X11 controls are server-wide. Always install this account's values,
+        // including defaults for an absent, invalid or region-only profile.
+        if (directory < 0 || session_read_profile(home, &profile)) {
+            if (errno != ENOENT) panel_.report("Cannot read profile. Using input defaults.");
+        } else if (export_session_settings(&profile) || load_session_settings()) {
+            panel_.report("Cannot refresh region. Sign in again.");
+        } else panel_.update_time();
+
+        auto current = backend_.keyboard_layout();
+        if (current != session_layout(&profile) && !backend_.set_keyboard_layout(session_layout(&profile))) {
+            if (!current.empty()) setenv("XKB_DEFAULT_LAYOUT", current.c_str(), 1);
+            panel_.report("Could not apply keyboard layout. Check Region & Language.");
+        }
+        // Installing a new XKB map can itself reset auto-repeat.
+        if (!apply_input(profile.input)) {
+            panel_.report(apply_input(session_input_defaults()) ? "X11 rejected input profile. Using defaults."
+                                                                : "Cannot configure X11 input. Sign in again.");
+        }
+        if (directory >= 0) close(directory);
+    }
+
     void load_display() {
         auto path = display_profile();
         if (path.empty()) return;
@@ -473,6 +501,7 @@ private:
 
     Application &app_;
     Atom region_atom_{};
+    bool refresh_pending_{};
     Atom display_atom_{};
     Window_X11 trial_owner_{};
     unsigned trial_serial_{};

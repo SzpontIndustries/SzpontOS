@@ -22,9 +22,9 @@
 #include <libdrm/virtgpu_drm.h>
 #include <time.h>
 #include <xcb/xcb.h>
-#include "../install_session.h"
-#include "../login_session.h"
-#include "../account_lock.h"
+#include "../lib/libszpontinstall/install_session.h"
+#include "../lib/libszpontsession/login_session.h"
+#include "../lib/libszpontaccounts/account_lock.h"
 
 #define COLOR_RESET   "\033[0m"
 #define COLOR_BOLD    "\033[1m"
