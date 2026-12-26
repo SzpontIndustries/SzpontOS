@@ -16,7 +16,8 @@ namespace {
 
 Result fail(int error, const char *where) {
     return {false, error, std::string(where) + ": " + strerror(error),
-            error == EAGAIN || error == EEXIST || error == ENOTEMPTY || error == ELOOP};
+            error == EAGAIN || error == EEXIST || error == ENOTEMPTY || error == ELOOP ||
+            error == ENOENT || error == ENOTDIR};
 }
 
 Result ok() { return {true, 0, {}}; }
@@ -185,8 +186,28 @@ Result validate(const Tree &tree, const std::string &root, bool staged) {
     return ok();
 }
 
-Result erase(Tree &tree, const std::string &root, bool staged, const std::string &published = {}) {
+Result check_removal(const Tree &tree, size_t index, const std::string &root,
+                     const std::string &folder, const file_version_t &directory) {
+    int fd = retry([&] { return open(folder.c_str(), O_RDONLY | O_DIRECTORY); });
+    if (fd < 0) return fail(errno, "open parent");
+    auto r = check(folder, directory, fd);
+    finish(fd, r);
+    if (!r.ok) return r;
+    // Before the first unlink, verify every accepted entry. Afterwards only
+    // the ancestors remain relevant to resolving each guarded path.
+    if (index + 1 == tree.size()) return validate(tree, root, false);
+    while (index) {
+        index = tree[index].parent;
+        r = check(root + tree[index].suffix, tree[index].source);
+        if (!r.ok) return r;
+    }
+    return ok();
+}
+
+Result erase(Tree &tree, const std::string &root, bool staged, const std::string &published = {},
+             const file_version_t *directory = nullptr) {
     Result result = ok();
+    const auto folder = root.substr(0, root.find_last_of('/') + 1);
     for (size_t i = tree.size(); i-- > 0;) {
         auto &e = tree[i];
         auto &v = staged ? e.staged : e.source;
@@ -195,25 +216,42 @@ Result erase(Tree &tree, const std::string &root, bool staged, const std::string
         std::string path = root + e.suffix;
         Result removed = ok();
         for (int pass = 0; pass < 8; ++pass) {
-            // Fence the destination check against the source unlink, even
-            // when the two objects are on different volumes.
+            // Fence path validation against the conditional unlink.
             unsigned long epoch = 0;
-            if (!published.empty()) {
+            if (directory) {
+                epoch = szpont_tree_epoch();
+                removed = check_removal(tree, i, root, folder, *directory);
+                if (!removed.ok) break;
+            } else if (!published.empty()) {
                 epoch = szpont_tree_epoch();
                 removed = check(published + e.suffix, e.staged);
                 if (!removed.ok) break;
             }
-            if (!retry([&] { return szpont_publish_tree(path.c_str(), nullptr, &v, i ? &parent : nullptr, epoch); })) {
+            if (!retry([&] { return szpont_publish_tree(path.c_str(), nullptr, &v, i ? &parent : directory, epoch); })) {
                 removed = ok();
                 break;
             }
             removed = fail(errno, "conditional removal");
+            if (directory && (removed.error == EIO || removed.error == ENOSPC)) {
+                file_version_t actual{};
+                if (retry([&] { return szpont_lversion(path.c_str(), &actual); }) && errno == ENOENT) {
+                    removed.published = !i;
+                    removed.partial = i != 0;
+                }
+            }
             if (!epoch || removed.error != EAGAIN || epoch == szpont_tree_epoch()) break;
         }
         if (!removed.ok) {
+            if (directory && !removed.published && i + 1 < tree.size()) removed.partial = true;
             if (result.ok) result = removed;
             if (!staged) break;
-        } else if (i) ++parent.changes;
+        } else if (i) {
+            ++parent.changes;
+            // Both backends bump the inode version when a hard link goes away.
+            if (!staged && S_ISREG(e.st.st_mode) && e.st.st_nlink > 1)
+                for (size_t j = 0; j < i; ++j)
+                    if (same(tree[j].source, v)) ++tree[j].source.changes;
+        }
     }
     return result;
 }
@@ -326,7 +364,8 @@ Result transfer(const std::string &src, const std::string &dst, const Transfer &
             auto r = fail(error, "move source");
             // A final inode flush can fail after the directory entry moved.
             file_version_t actual{};
-            r.published = !szpont_lversion(dst.c_str(), &actual) && same(actual, expected.source);
+            r.published = !r.conflict && !szpont_lversion(dst.c_str(), &actual) && same(actual, expected.source)
+                          && szpont_lversion(src.c_str(), &actual) && errno == ENOENT;
             return r;
         }
         return fail(EAGAIN, "move interrupted by filesystem changes");
@@ -334,11 +373,33 @@ Result transfer(const std::string &src, const std::string &dst, const Transfer &
     return publish_copy(src, dst, expected);
 }
 
-Result remove(const std::string &path) {
+struct Removal {
+    std::string path;
+    file_version_t directory;
     Tree tree;
-    auto r = snapshot(tree, path);
-    if (r.ok) r = validate(tree, path, false);
-    return r.ok ? erase(tree, path, false) : r;
+};
+
+Result prepare_remove(const std::string &path, const file_version_t &source,
+                      const file_version_t &directory, RemovePlan &plan) {
+    plan.reset();
+    auto pending = std::make_shared<Removal>();
+    pending->path = path;
+    pending->directory = directory;
+    auto r = check(path, source);
+    if (r.ok) r = snapshot(pending->tree, path);
+    if (!r.ok) return r;
+    if (!same(pending->tree.front().source, source)) return fail(EAGAIN, "source replaced");
+    r = check_removal(pending->tree, pending->tree.size() - 1, path,
+                      path.substr(0, path.find_last_of('/') + 1), directory);
+    if (r.ok) plan = std::move(pending);
+    return r;
+}
+
+Result commit_remove(RemovePlan plan) {
+    if (!plan || plan->tree.empty()) return fail(EINVAL, "invalid removal plan");
+    Tree tree;
+    tree.swap(plan->tree);
+    return erase(tree, plan->path, false, {}, &plan->directory);
 }
 
 } // namespace Szponter::FileOperations

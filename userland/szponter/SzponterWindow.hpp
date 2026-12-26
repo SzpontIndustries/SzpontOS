@@ -104,7 +104,13 @@ private:
     bool creating_folder_{false};
     bool name_edit_is_rename_{false};
     bool name_edit_is_paste_{false};
-    FileItem rename_target_{};
+    struct Selection {
+        std::string path;
+        unsigned long navigation{};
+        file_version_t source{}, directory{};
+    } rename_target_;
+    bool capture_selection(const FileItem &item, Selection &target);
+    void refresh_operation(std::string message, const std::string &select = {});
     struct Paste {
         unsigned long navigation{}, owner{}, transaction{};
         file_version_t directory{}, source{};

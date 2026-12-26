@@ -17,11 +17,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#ifndef RENAME_NOREPLACE
-#define RENAME_NOREPLACE 0x00000001U
-#endif
-extern "C" int renameat2(const char *, const char *, unsigned);
-
 namespace Szponter {
 using namespace SzpontUI;
 
@@ -760,6 +755,7 @@ void SzponterWindow::toggle_new_folder(bool show) {
 }
 
 void SzponterWindow::create_folder() {
+    if (!creating_folder_) return;
     std::string name = trim(new_folder_name_->text());
     if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) {
         error_ = "Invalid folder name.";
@@ -767,16 +763,15 @@ void SzponterWindow::create_folder() {
         return;
     }
     if (name_edit_is_rename_) {
-        std::string full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
-        if (renameat2(rename_target_.full_path.c_str(), full.c_str(), RENAME_NOREPLACE) != 0) {
-            error_ = "Could not rename \"" + rename_target_.name + "\": " + strerror(errno);
-            update(status_);
-            return;
-        }
         toggle_new_folder(false);
-        load_directory(current_path_, true);
-        update_filter(name);
-        return;
+        if (rename_target_.navigation != navigation_)
+            return refresh_operation("Rename cancelled: active folder changed.");
+        std::string full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
+        auto result = FileOperations::transfer(rename_target_.path, full,
+            {rename_target_.source, rename_target_.directory, true});
+        if (result.ok) return refresh_operation({}, name);
+        if (result.published) return refresh_operation("Renamed; durability uncertain: " + result.detail, name);
+        return refresh_operation((result.conflict ? "Rename conflict: " : "Rename failed: ") + result.detail);
     }
     if (name_edit_is_paste_) {
         toggle_new_folder(false);
@@ -805,12 +800,40 @@ bool SzponterWindow::selected_item(FileItem &item) const {
     return item.full_path != "/";
 }
 
+void SzponterWindow::refresh_operation(std::string message, const std::string &select) {
+    if (load_directory(current_path_, true)) {
+        if (!select.empty()) {
+            if (select.front() == '.' && !show_hidden_) toggle_hidden();
+            if (lower(select).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
+            update_filter(select);
+        } else list_->set_selected(-1, false);
+    } else if (message.empty()) return;
+    else message += "; refresh failed";
+    error_ = std::move(message);
+    update(status_);
+}
+
+bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) {
+    if (creating_folder_) toggle_new_folder(false);
+    target = {item.full_path, navigation_};
+    if (!directory_version(current_path_, target.directory) ||
+        szpont_lversion(item.full_path.c_str(), &target.source)) {
+        refresh_operation(std::string("Cannot inspect selection: ") + strerror(errno));
+        return false;
+    }
+    if (!target.source.filesystem || target.source.filesystem != target.directory.filesystem) {
+        refresh_operation("Cannot modify a mount point or unsupported filesystem.");
+        return false;
+    }
+    return true;
+}
+
 void SzponterWindow::begin_name_edit(const FileItem *item, bool paste) {
     if (dialog_->is_visible()) return;
+    if (item && !capture_selection(*item, rename_target_)) return;
     name_edit_is_rename_ = item != nullptr;
     name_edit_is_paste_ = paste;
     if (item) {
-        rename_target_ = *item;
         new_folder_name_->set_text(item->name);
         create_folder_btn_->set_text("Rename");
     } else {
@@ -956,10 +979,13 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
 
 void SzponterWindow::prompt_delete_selected() {
     if (dialog_->is_visible()) return;
-    int sel = list_->selected();
-    if (sel < 0 || static_cast<size_t>(sel) >= visible_.size()) return;
-    auto item = files_[visible_[sel]];
-    if (item.full_path.empty() || item.full_path == "/") return;
+    FileItem item;
+    Selection target;
+    if (!selected_item(item) || !capture_selection(item, target)) return;
+    FileOperations::RemovePlan plan;
+    auto prepared = FileOperations::prepare_remove(target.path, target.source, target.directory, plan);
+    if (!prepared.ok)
+        return refresh_operation((prepared.conflict ? "Delete conflict: " : "Cannot prepare deletion: ") + prepared.detail);
 
     std::string title = item.is_symlink                  ? "Delete symbolic link?"
                       : item.type == FileType::Directory ? "Delete folder?"
@@ -967,13 +993,13 @@ void SzponterWindow::prompt_delete_selected() {
     std::string msg = (item.type == FileType::Directory && !item.is_symlink)
         ? "Permanently delete \"" + item.name + "\" and all its contents?"
         : "Permanently delete \"" + item.name + "\"?";
-    dialog_->present(title, msg, "Delete", [this, item]() {
-        auto result = FileOperations::remove(item.full_path);
-        load_directory(current_path_, true);
-        if (!result.ok) {
-            error_ = (result.conflict ? "Delete conflict: " : "Delete failed: ") + result.detail;
-            update(status_);
-        }
+    dialog_->present(title, msg, "Delete", [this, plan, navigation = target.navigation]() {
+        if (navigation != navigation_) return refresh_operation("Delete cancelled: active folder changed.");
+        auto result = FileOperations::commit_remove(plan);
+        if (result.ok) return refresh_operation({});
+        if (result.published) return refresh_operation("Deleted; durability uncertain: " + result.detail);
+        if (result.partial) return refresh_operation("Partially deleted: " + result.detail);
+        return refresh_operation((result.conflict ? "Delete conflict: " : "Delete failed: ") + result.detail);
     });
 }
 
