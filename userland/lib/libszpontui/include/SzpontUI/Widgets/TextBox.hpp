@@ -1,5 +1,6 @@
 #pragma once
 
+#include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Widgets/Widget.hpp>
 #include <SzpontUI/Font/Font.hpp>
 #include <string>
@@ -57,6 +58,7 @@ private:
     void publish_primary();
     void request_paste(bool primary);
     bool dragging_{false};
+    Utf8::WordSelection words_;
     int scroll_x_{0};
     size_t anchor_{0};
     bool cursor_visible_{true};

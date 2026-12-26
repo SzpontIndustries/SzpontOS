@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontUI/Core/TextLimits.hpp>
+#include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Widgets/Widget.hpp>
 #include <string_view>
 
@@ -82,6 +83,7 @@ private:
     std::vector<Edit> undo_, redo_;
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
     bool dragging_{false};
+    Utf8::WordSelection words_;
     uint64_t edit_revision_{0};
     std::string query_;
     std::vector<uint32_t> matches_;

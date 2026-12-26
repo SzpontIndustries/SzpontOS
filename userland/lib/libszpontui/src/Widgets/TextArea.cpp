@@ -15,6 +15,8 @@ TextArea::TextArea() : Widget("TextArea") {
 void TextArea::set_text(std::string contents) {
     if (contents.size() > max_bytes || !Utf8::valid(contents)) return;
     text_ = std::move(contents);
+    dragging_ = false;
+    words_ = {};
     ++edit_revision_;
     limited_ = false;
     undo_.clear();
@@ -62,7 +64,7 @@ size_t TextArea::next_row(size_t start) const {
         // Even a tab wider than the viewport must consume one character.
         if (column > wrap_columns_ && i != start)
             return boundary > start ? boundary : i;
-        i = Utf8::next(text_, i);
+        i = Utf8::character_step(text_, i, false);
         if (c == ' ' || c == '\t' || c == '-') boundary = i;
     }
     return text_.size() + 1;
@@ -113,7 +115,7 @@ void TextArea::reflow_edit(size_t from, size_t to, size_t inserted) {
     // when that character ended up two short rows beyond the break.
     size_t lookback = from;
     for (size_t n = 0; n < wrap_columns_ && lookback && text_[lookback - 1] != '\n'; ++n)
-        lookback = Utf8::previous(text_, lookback);
+        lookback = Utf8::character_step(text_, lookback, true);
     size_t first = row_at(wrapped_, lookback);
     size_t last = row_at(wrapped_, to) + 1;
     added.clear();
@@ -146,7 +148,7 @@ size_t TextArea::line_end(size_t row) const {
 
 size_t TextArea::col_from(size_t start, size_t pos) const {
     size_t column = 0;
-    for (size_t i = start; i < pos; i = Utf8::next(text_, i))
+    for (size_t i = start; i < pos; i = Utf8::character_step(text_, i, false))
         column = advance_column(text_[i], column);
     return column;
 }
@@ -167,7 +169,7 @@ size_t TextArea::at_column(size_t index, size_t end, size_t target) const {
         size_t next = advance_column(text_[index], column);
         if (next > target) break;
         column = next;
-        index = Utf8::next(text_, index);
+        index = Utf8::character_step(text_, index, false);
     }
     return index;
 }
@@ -215,6 +217,8 @@ void TextArea::move(size_t position, bool extend, bool upstream) {
 }
 
 void TextArea::replace(size_t from, size_t to, std::string_view contents) {
+    dragging_ = false;
+    words_ = {};
     if (limited_) {
         // Keep the original search range independent of the highlighted hit.
         // Insertions at either boundary belong to the range, including redo.
@@ -443,7 +447,7 @@ void TextArea::on_paint(Painter &painter) {
         size_t visual_start = col_from(base, start), column = visual_start;
         std::string visible;
         for (auto i = start; i < end;) {
-            auto next = Utf8::next(text_, i);
+            auto next = Utf8::character_step(text_, i, false);
             if (text_[i] == '\t') {
                 size_t spaces = advance_column('\t', column) - column;
                 visible.append(spaces, ' ');
@@ -488,12 +492,24 @@ void TextArea::move_to_point(Point point, bool extend) {
     ensure_layout();
     size_t row = std::min(rows().size() - 1, first_row_ + std::max(0, point.y - ui_px(7)) / line_height());
     int pitch = column_width();
-    size_t col = first_column_ + std::max(0, point.x - ui_px(9) + pitch / 2) / pitch;
-    move_to_row(row, col, extend);
+    size_t col = first_column_ + std::max(0, point.x - ui_px(9) + (words_.active ? 0 : pitch / 2)) / pitch;
+    if (!words_.active) {
+        move_to_row(row, col, extend);
+        return;
+    }
+    size_t end = row_end(row);
+    size_t hit = at_column(rows()[row], end, col);
+    // The right margin belongs to this row, not the first glyph of the next.
+    if (hit == end && hit > rows()[row]) hit = Utf8::character_step(text_, hit, true);
+    size_t target;
+    words_.select(text_, hit, anchor_, target);
+    move(target, true, target > anchor_);
 }
 
 void TextArea::on_mouse_down(MouseEvent &event) {
+    if (!is_enabled()) return;
     if (event.button() == MouseButton::Middle) {
+        words_ = {};
         dragging_ = false;
         move_to_point(event.pos(), false);
         request_paste(true);
@@ -503,7 +519,10 @@ void TextArea::on_mouse_down(MouseEvent &event) {
     if (event.button() != MouseButton::Left) return;
     set_focus();
     dragging_ = true;
+    if (event.modifiers().shift) words_ = {};
+    else words_.press(event.x(), event.y(), ui_px(5));
     move_to_point(event.pos(), event.modifiers().shift);
+    event.accept();
 }
 
 void TextArea::on_mouse_move(MouseEvent &event) {
@@ -513,10 +532,12 @@ void TextArea::on_mouse_move(MouseEvent &event) {
 void TextArea::on_mouse_up(MouseEvent &event) {
     if (!dragging_ || event.button() != MouseButton::Left) return;
     dragging_ = false;
+    if (anchor_ != cursor_) words_ = {};
     publish_primary();
 }
 
 void TextArea::on_focus_out(Event &) {
+    words_ = {};
     dragging_ = false;
     X11Backend::instance().cancel_pastes(this);
 }
@@ -531,9 +552,24 @@ void TextArea::on_mouse_wheel(MouseEvent &event) {
 }
 
 void TextArea::on_key_down(KeyEvent &event) {
+    if (!is_enabled()) return;
     const auto key = event.keysym();
     const bool ctrl = event.modifiers().ctrl, shift = event.modifiers().shift;
-    if (ctrl) {
+    if (key == XK_Left || key == XK_Right || key == XK_BackSpace || key == XK_Delete) {
+        const bool backward = key == XK_Left || key == XK_BackSpace;
+        auto step = [&] {
+            return ctrl ? Utf8::word_boundary(text_, cursor_, backward)
+                        : Utf8::character_step(text_, cursor_, backward);
+        };
+        if (key == XK_BackSpace || key == XK_Delete) {
+            if (anchor_ == cursor_) anchor_ = step();
+            replace_selection({});
+        } else if (!ctrl && !shift && cursor_ != anchor_) {
+            move(backward ? std::min(cursor_, anchor_) : std::max(cursor_, anchor_), false);
+        } else {
+            move(step(), shift, ctrl && !backward);
+        }
+    } else if (ctrl) {
         switch (key) {
             case XK_a: case XK_A: anchor_ = 0; move(text_.size(), true); break;
             case XK_c: case XK_C: copy(); break;
@@ -549,10 +585,6 @@ void TextArea::on_key_down(KeyEvent &event) {
         ensure_layout();
         const size_t row = cursor_row();
         switch (key) {
-            case XK_Left: move(!shift && cursor_ != anchor_ ? std::min(cursor_, anchor_) :
-                               Utf8::previous(text_, cursor_), shift); break;
-            case XK_Right: move(!shift && cursor_ != anchor_ ? std::max(cursor_, anchor_) :
-                                Utf8::next(text_, cursor_), shift); break;
             case XK_Up: case XK_Down: case XK_Page_Up: case XK_Page_Down: {
                 const size_t step = key == XK_Up || key == XK_Down ? 1 : page_rows_;
                 const size_t target = key == XK_Up || key == XK_Page_Up ? row - std::min(row, step)
@@ -565,14 +597,6 @@ void TextArea::on_key_down(KeyEvent &event) {
             }
             case XK_Home: move(rows()[row], shift); break;
             case XK_End: move(row_end(row), shift, true); break;
-            case XK_BackSpace:
-                if (anchor_ == cursor_) anchor_ = Utf8::previous(text_, cursor_);
-                replace_selection({});
-                break;
-            case XK_Delete:
-                if (anchor_ == cursor_) anchor_ = Utf8::next(text_, cursor_);
-                replace_selection({});
-                break;
             case XK_Return: case XK_KP_Enter: replace_selection("\n"); break;
             default:
                 if (event.text().empty() || static_cast<unsigned char>(event.text().front()) < 32 ||

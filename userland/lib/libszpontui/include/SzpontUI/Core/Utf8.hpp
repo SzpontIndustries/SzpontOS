@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 
@@ -40,6 +42,100 @@ inline size_t previous(std::string_view text, size_t position) {
     }
     return position;
 }
+
+enum class WordClass { Word, Mark, Space, Break, Punctuation };
+
+// Keep the HarfBuzz dependency inside the library, out of SDK consumers.
+WordClass unicode_class(std::string_view text, size_t pos);
+
+inline WordClass word_class(std::string_view text, size_t pos) {
+    unsigned char c = text[pos];
+    if (c >= 128) return unicode_class(text, pos);
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')
+        return WordClass::Word;
+    if (c == '\n' || c == '\r') return WordClass::Break;
+    if (c == ' ' || c == '\t' || c == '\v' || c == '\f') return WordClass::Space;
+    return WordClass::Punctuation;
+}
+
+// Keep combining marks with the base letter, including at visual row breaks.
+inline size_t character_step(std::string_view text, size_t pos, bool backward) {
+    if (backward) {
+        pos = previous(text, pos);
+        while (pos && word_class(text, pos) == WordClass::Mark) {
+            size_t base = previous(text, pos);
+            if (text[base] == '\n' || text[base] == '\t' || text[base] == '\r') break;
+            pos = base;
+        }
+    } else if (pos < text.size()) {
+        char c = text[pos];
+        pos = next(text, pos);
+        if (c != '\n' && c != '\t' && c != '\r')
+            while (pos < text.size() && word_class(text, pos) == WordClass::Mark) pos = next(text, pos);
+    }
+    return pos;
+}
+
+// Skip separators, then consume one word. Offsets always refer to the document,
+// never to a wrapped row or a shaped glyph index.
+inline size_t word_boundary(std::string_view text, size_t pos, bool backward) {
+    bool in_word = false;
+    while (backward ? pos > 0 : pos < text.size()) {
+        size_t at = backward ? character_step(text, pos, true) : pos;
+        auto kind = word_class(text, at);
+        if (kind == WordClass::Word || kind == WordClass::Mark) in_word = true;
+        else if (in_word) break;
+        pos = backward ? at : character_step(text, at, false);
+    }
+    return pos;
+}
+
+struct WordSelection {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last{};
+    int x{}, y{};
+    bool active{};
+    size_t start{std::string_view::npos}, end{};
+
+    void press(int px, int py, int tolerance) {
+        auto now = Clock::now();
+        active = last != Clock::time_point{} && now - last < std::chrono::milliseconds(380) &&
+                 std::abs(px - x) <= tolerance && std::abs(py - y) <= tolerance;
+        last = active ? Clock::time_point{} : now;
+        x = px;
+        y = py;
+        start = std::string_view::npos;
+        end = 0;
+    }
+
+    // Select the clicked run itself (including whitespace or punctuation),
+    // keeping both original edges available when dragging reverses direction.
+    void select(std::string_view text, size_t pos, size_t &anchor, size_t &cursor) {
+        if (pos == text.size() && pos && text.back() != '\n') pos = character_step(text, pos, true);
+        if (pos >= start && pos < end) {
+            anchor = start;
+            cursor = end;
+            return;
+        }
+        const bool initial = start == std::string_view::npos;
+        size_t left = pos, right = character_step(text, pos, false);
+        if (pos < text.size()) {
+            auto kind = word_class(text, pos);
+            if (kind != WordClass::Break) {
+                while (left && pos < start) {
+                    size_t prev = character_step(text, left, true);
+                    if (word_class(text, prev) != kind) break;
+                    left = prev;
+                }
+                while (pos >= end && right < text.size() && word_class(text, right) == kind)
+                    right = character_step(text, right, false);
+            }
+        }
+        if (initial) { start = left; end = right; }
+        anchor = left < start ? end : start;
+        cursor = left < start ? left : right;
+    }
+};
 
 inline bool valid(std::string_view text) {
     for (size_t i = 0; i < text.size();) {

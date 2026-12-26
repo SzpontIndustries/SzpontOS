@@ -13,23 +13,18 @@ namespace SzpontUI {
 static constexpr size_t max_text_bytes = 4096;
 static constexpr size_t max_edits = 64;
 
-static bool word_character(std::string_view text, size_t pos) {
-    auto category = hb_unicode_general_category(hb_unicode_funcs_get_default(),
-                                                 StringUtils::decode_utf8(text, pos));
-    // HarfBuzz groups letters, combining marks, numbers and connectors consecutively.
-    return category >= HB_UNICODE_GENERAL_CATEGORY_LOWERCASE_LETTER &&
-           category <= HB_UNICODE_GENERAL_CATEGORY_CONNECT_PUNCTUATION;
-}
-
-static size_t word_boundary(std::string_view text, size_t pos, bool backward) {
-    bool in_word = false;
-    while (backward ? pos > 0 : pos < text.size()) {
-        size_t at = backward ? Utf8::previous(text, pos) : pos;
-        if (word_character(text, at)) in_word = true;
-        else if (in_word) break;
-        pos = backward ? at : Utf8::next(text, at);
-    }
-    return pos;
+Utf8::WordClass Utf8::unicode_class(std::string_view text, size_t pos) {
+    auto cp = StringUtils::decode_utf8(text, pos);
+    auto category = hb_unicode_general_category(hb_unicode_funcs_get_default(), cp);
+    if (category == HB_UNICODE_GENERAL_CATEGORY_LINE_SEPARATOR ||
+        category == HB_UNICODE_GENERAL_CATEGORY_PARAGRAPH_SEPARATOR || cp == 0x85) return WordClass::Break;
+    if (category == HB_UNICODE_GENERAL_CATEGORY_SPACE_SEPARATOR) return WordClass::Space;
+    if (category >= HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK &&
+        category <= HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK) return WordClass::Mark;
+    // HarfBuzz groups letters, marks, numbers and connectors consecutively.
+    if (category >= HB_UNICODE_GENERAL_CATEGORY_LOWERCASE_LETTER &&
+        category <= HB_UNICODE_GENERAL_CATEGORY_CONNECT_PUNCTUATION) return WordClass::Word;
+    return WordClass::Punctuation;
 }
 
 TextBox::TextBox(std::string text) : Widget("TextBox"), text_(std::move(text)) {
@@ -117,7 +112,8 @@ size_t TextBox::hit(int x) const {
     const auto run = TextShaper::shape_text(text_, font);
     int advance = 0;
     for (const auto &glyph : run.glyphs) {
-        if (x < advance + (glyph.x_advance + 1) / 2) return glyph.cluster;
+        int extent = words_.active ? glyph.x_advance : (glyph.x_advance + 1) / 2;
+        if (x < advance + extent) return glyph.cluster;
         advance += glyph.x_advance;
     }
     return text_.size();
@@ -129,8 +125,17 @@ void TextBox::on_mouse_down(MouseEvent &event) {
     set_focus();
     typing_ = false;
     dragging_ = !middle;
-    cursor_pos_ = hit(event.x());
-    if (middle || !event.modifiers().shift) anchor_ = cursor_pos_;
+    if (middle || event.modifiers().shift) words_ = {};
+    else words_.press(event.x(), event.y(), ui_px(5));
+    if (words_.active && is_password_) {
+        anchor_ = 0;
+        cursor_pos_ = text_.size();
+    } else if (words_.active) {
+        words_.select(text_, hit(event.x()), anchor_, cursor_pos_);
+    } else {
+        cursor_pos_ = hit(event.x());
+        if (middle || !event.modifiers().shift) anchor_ = cursor_pos_;
+    }
     if (middle) request_paste(true);
     event.accept();
     update();
@@ -139,13 +144,16 @@ void TextBox::on_mouse_down(MouseEvent &event) {
 void TextBox::on_mouse_move(MouseEvent &event) {
     if (!dragging_) return;
     typing_ = false;
-    cursor_pos_ = hit(event.x());
+    if (words_.active) {
+        if (!is_password_) words_.select(text_, hit(event.x()), anchor_, cursor_pos_);
+    } else cursor_pos_ = hit(event.x());
     update();
 }
 
 void TextBox::on_mouse_up(MouseEvent &event) {
     if (!dragging_ || event.button() != MouseButton::Left) return;
     dragging_ = false;
+    if (anchor_ != cursor_pos_) words_ = {};
     publish_primary();
 }
 
@@ -170,6 +178,8 @@ void TextBox::request_paste(bool primary) {
 }
 
 void TextBox::reset_history() {
+    words_ = {};
+    dragging_ = false;
     history_.clear();
     applied_ = 0;
     typing_ = false;
@@ -224,6 +234,8 @@ void TextBox::replace(size_t start, size_t end, std::string_view text, bool typi
 }
 
 void TextBox::text_changed() {
+    words_ = {};
+    dragging_ = false;
     ++edit_revision_;
     on_text_changed(text_);
     update();
@@ -264,8 +276,8 @@ void TextBox::on_key_down(KeyEvent &event) {
         else publish_primary();
     };
     auto step = [&](bool backward) {
-        if (ctrl) return word_boundary(text_, cursor_pos_, backward);
-        return backward ? Utf8::previous(text_, cursor_pos_) : Utf8::next(text_, cursor_pos_);
+        if (ctrl) return Utf8::word_boundary(text_, cursor_pos_, backward);
+        return Utf8::character_step(text_, cursor_pos_, backward);
     };
     switch (key) {
         case XK_BackSpace:
@@ -297,6 +309,7 @@ void TextBox::on_focus_in(Event &) {
 }
 
 void TextBox::on_focus_out(Event &) {
+    words_ = {};
     typing_ = false;
     ++edit_revision_;
     dragging_ = false;
