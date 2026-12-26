@@ -255,7 +255,8 @@ bool block_claim_mount_mode(block_device_t *dev, file_descriptor_t *reservation,
                      !mounted_range(dev, 0, dev->sector_count * dev->sector_size);
     if (reservation) {
         bool mountable = (disk->fresh && disk->reinstall_phase != SZPONT_BLK_FRESH_SEAL &&
-                          disk->reinstall_phase != SZPONT_BLK_FRESH_CLEANUP) ||
+                          disk->reinstall_phase != SZPONT_BLK_FRESH_CLEANUP &&
+                          disk->reinstall_phase != SZPONT_BLK_REINSTALL_ESP) ||
                          disk->reinstall_phase == SZPONT_BLK_RESERVE_REINSTALL ||
                          disk->reinstall_phase == SZPONT_BLK_REINSTALL_DEPLOY ||
                          disk->reinstall_phase == SZPONT_BLK_REINSTALL_FINAL;
@@ -632,7 +633,7 @@ int block_fresh_transition(file_descriptor_t *file, unsigned long phase, const s
     block_device_t *disk = file_device(file);
     int rc = reservation_access(file, disk);
     if (rc) return rc;
-    bool runtime = phase == SZPONT_BLK_RESERVE_RUNTIME;
+    bool runtime = phase == SZPONT_BLK_RESERVE_RUNTIME || phase == SZPONT_BLK_RESERVE_RUNTIME_ESP;
     bool reclaim = phase == SZPONT_BLK_FRESH_RECLAIM || runtime;
     bool start = phase == SZPONT_BLK_FRESH_START;
     uint8_t operation[16] = {0};
@@ -714,9 +715,10 @@ int block_reinstall_transition(file_descriptor_t *file, unsigned long phase) {
     begin_io(disk);
     spinlock_acquire(&registry_lock);
     unsigned long old = disk->reinstall_phase;
-    if (disk->owner != file || !old || disk->partition_table != PARTITION_GPT) rc = -13;
+    if (disk->owner != file || !layout_owner(disk) || !old || disk->partition_table != PARTITION_GPT) rc = -13;
     else if (mounted_range(disk, 0, disk->sector_count * disk->sector_size)) rc = -16;
-    else if ((old == SZPONT_BLK_RESERVE_REINSTALL &&
+    else if ((old == SZPONT_BLK_RESERVE_RUNTIME_ESP && phase == SZPONT_BLK_REINSTALL_ESP) ||
+             (old == SZPONT_BLK_RESERVE_REINSTALL &&
               (phase == SZPONT_BLK_REINSTALL_FORMAT || phase == SZPONT_BLK_REINSTALL_FINAL)) ||
              (old == SZPONT_BLK_REINSTALL_FORMAT && phase == SZPONT_BLK_REINSTALL_DEPLOY) ||
              (old == SZPONT_BLK_REINSTALL_DEPLOY && phase == SZPONT_BLK_REINSTALL_FINAL) ||
@@ -846,7 +848,11 @@ static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t o
     int rc = 0;
     if ((disk->owner && disk->owner != file) || mounted_range(dev, offset, size)) rc = -16;
     else if (disk->layout_pid && !layout_owner(disk)) rc = -13;
-    else if (disk->layout_pid && disk->reinstall_phase) {
+    else if (disk->reinstall_phase == SZPONT_BLK_REINSTALL_ESP) {
+        uint64_t first = disk->reinstall_esp->start_lba * disk->sector_size;
+        uint64_t end = first + disk->reinstall_esp->sector_count * disk->sector_size;
+        if (!file || dev != disk || !inside(offset, size, first, end)) rc = -13;
+    } else if (disk->layout_pid && disk->reinstall_phase) {
         bool seal = disk->reinstall_phase == SZPONT_BLK_FRESH_SEAL;
         bool clear = disk->reinstall_phase == SZPONT_BLK_FRESH_CLEANUP;
         if (!disk->fresh || dev != disk || (!seal && !clear) ||
@@ -860,9 +866,7 @@ static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t o
         bool format = disk->reinstall_phase == SZPONT_BLK_REINSTALL_FORMAT;
         bool journal = !(offset % disk->sector_size) && !(size % disk->sector_size) &&
                        inside(offset, size, first - SZPONT_REINSTALL_JOURNAL_BYTES, first);
-        uint64_t esp_end = first + disk->reinstall_esp->sector_count * disk->sector_size;
-        bool allowed = (disk->reinstall_phase == SZPONT_BLK_REINSTALL_ESP && inside(offset, size, first, esp_end)) ||
-                       (journal && (format || disk->reinstall_phase == SZPONT_BLK_REINSTALL_CLEANUP)) ||
+        bool allowed = (journal && (format || disk->reinstall_phase == SZPONT_BLK_REINSTALL_CLEANUP)) ||
                        (format && (inside(offset, size, first, root) || inside(offset, size, root, home)));
         if (dev != disk || !file || !allowed) rc = -13;
     } else if (esp) {

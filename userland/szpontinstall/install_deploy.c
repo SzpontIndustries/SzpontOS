@@ -1280,7 +1280,8 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
                 if (rc && !r->detail) r->detail = rc == DEPLOY_IO ? "Runtime I/O error" : "Unsafe or unrelated manifest mismatch";
             } else if (!rc) rc = verify_files(m, progress, context);
             if (!rc && !(recovery && m->profile == PROFILE_DESKTOP) &&
-                (rc = verify_installed_settings(m, NULL, false, NULL))) r->detail = "Invalid installed configuration";
+                (rc = verify_installed_settings(m, recovery ? &r->recovery.runtime.regional : NULL, false, NULL)))
+                r->detail = "Invalid installed configuration";
             if (!rc && recovery) {
                 install_accounts_t accounts;
                 account_state_t state = account_inspect(target_dir, &accounts, NULL);

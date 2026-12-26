@@ -133,5 +133,8 @@ struct szpont_fresh_header {
 /* Alternative terminal transition from REINSTALL_FINAL (NULL argument).
  * Only the pinned ESP is writable. Cleanup requires a new reservation. */
 #define SZPONT_BLK_REINSTALL_ESP 0x1304UL
+/* Same pin and empty journal as RESERVE_RUNTIME, but read-only mounts.
+ * After unmount, REINSTALL_ESP is the only permitted transition. */
+#define SZPONT_BLK_RESERVE_RUNTIME_ESP 0x1305UL
 
 #endif

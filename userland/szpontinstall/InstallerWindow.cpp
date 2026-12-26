@@ -79,14 +79,15 @@ class InstallerWindow final : public Window {
         repair->set_visible(page == Welcome);
         reinstall->set_visible(page == Welcome);
         recover->set_visible(page == Welcome);
-        bool runtime = page == Recovery && progress.recovery.allowed == RECOVER_RUNTIME;
+        bool staged = progress.recovery.state == RECOVERY_ESP_THEN_RUNTIME && progress.recovery.allowed == RECOVER_ESP;
+        bool runtime = page == Recovery && (progress.recovery.allowed == RECOVER_RUNTIME || staged);
         kept_accounts->set_visible((page == Confirm && reinstalling()) || runtime);
         if (runtime) {
             std::vector<ListEntry> rows;
             const auto &plan = progress.recovery.runtime;
             if (!plan.count) rows.push_back({"Verification and cleanup only", {}, {}});
             for (unsigned i = 0; i < plan.count; ++i)
-                rows.push_back({std::string("Replace ") + install_gui_runtime_path(controller, i), {}, {}});
+                rows.push_back({std::string(staged ? "Later: replace " : "Replace ") + install_gui_runtime_path(controller, i), {}, {}});
             kept_accounts->set_entries(std::move(rows));
         }
         replace->set_visible(!existing() && page == Select && children_count > 0);
@@ -229,7 +230,8 @@ class InstallerWindow final : public Window {
     void reinspect() {
         std::string target = path;
         bool automatic = progress.reinspect;
-        bool repaired = automatic && progress.success && progress.recovery.state == RECOVERY_REINSTALL_ESP;
+        bool repaired = automatic && progress.success && (progress.recovery.state == RECOVERY_REINSTALL_ESP ||
+                                                          progress.recovery.state == RECOVERY_ESP_THEN_RUNTIME);
         install_gui_finish(controller);
         controller = nullptr;
         scanning = -1;
@@ -491,10 +493,12 @@ class InstallerWindow final : public Window {
             y += row;
         };
         line(description.checks, t.text_primary());
-        if (r.allowed == RECOVER_RUNTIME) {
+        if (r.allowed == RECOVER_RUNTIME || (r.allowed == RECOVER_ESP && r.state == RECOVERY_ESP_THEN_RUNTIME)) {
             y = kept_accounts->pos().y + kept_accounts->height();
             line(std::string("Root PARTUUID=") + r.root_id, t.text_secondary());
-            if (automatic_inspection) line("New inspection after an unconfirmed operation.", t.warning());
+            if (repaired_esp && r.state == RECOVERY_RUNTIME)
+                line("ESP verified. Confirm runtime repair separately to finish recovery.", t.success());
+            else if (automatic_inspection) line("These results are from a new disk inspection.", t.warning());
             line(description.effects, t.danger());
             paint_prompt(p);
             return;

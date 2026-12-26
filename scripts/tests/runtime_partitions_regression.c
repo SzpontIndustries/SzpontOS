@@ -225,6 +225,27 @@ static void reinstall(void) {
     assert(block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FORMAT) == -EINVAL);
     assert(block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_CLEANUP) == -EINVAL);
     block_release_reservation(&owner);
+    struct szpont_blk_fresh staged = {.map = pin, .root_uuid = {1}, .home_uuid = {2}};
+    staged.map.write_generation = disk.write_generation;
+    for (unsigned i = 2; i <= 3; ++i) {
+        uint8_t *sb = media + edges[i] + 1024;
+        sb[56] = 0x53; sb[57] = 0xef; sb[104] = i - 1;
+    }
+    media[journal] = 1;
+    assert(block_fresh_transition(&owner, SZPONT_BLK_RESERVE_RUNTIME_ESP, &staged) == -EAGAIN);
+    media[journal] = 0;
+    assert(!block_fresh_transition(&owner, SZPONT_BLK_RESERVE_RUNTIME_ESP, &staged));
+    assert(block_file_write_begin(&owner, edges[1], 1) == -EACCES);
+    assert(!block_claim_mount_mode(root, &owner, false) && !block_claim_mount_mode(home, &owner, false));
+    assert(block_claim_mount_mode(root, &owner, true) && block_claim_mount_mode(home, &owner, true));
+    assert(block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_ESP) == -EBUSY);
+    block_release_mount(home);
+    block_release_mount(root);
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_ESP));
+    assert(!block_claim_mount_mode(root, &owner, true));
+    for (unsigned i = 0; i < 4; ++i) assert(block_file_write_begin(&owner, edges[i] - 1, 2) == -EACCES);
+    assert(block_file_write(&owner, edges[1], 1, metadata) == 1);
+    block_release_reservation(&owner);
     pin.write_generation = disk.write_generation;
     assert(!block_reserve_reinstall(&owner, &pin));
     assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FORMAT));

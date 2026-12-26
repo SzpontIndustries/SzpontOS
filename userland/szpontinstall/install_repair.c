@@ -34,7 +34,8 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
     install_result_t *r = op->result;
     layout_t p = r->plan;
     bool pending = r->recovery.state == RECOVERY_REINSTALL_ESP;
-    if (!pending) {
+    bool staged = r->recovery.state == RECOVERY_ESP_THEN_RUNTIME;
+    if (!pending && !staged) {
         install_error_t admission = reserve_esp(op, fd);
         if (admission) return admission;
     }
@@ -46,8 +47,8 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
     install_error_t error = op->revalidate(op->context);
     if (error) return error;
     if (!install_recovery_authorized(op)) return INSTALL_CHANGED;
-    if (pending) {
-        if (!op->expected_recovery || r->recovery.manifest != FILES_MATCH ||
+    if (pending || staged) {
+        if (!op->expected_recovery || (pending && r->recovery.manifest != FILES_MATCH) ||
             r->recovery.esp != CHECK_MISMATCH) return INSTALL_UNSAFE;
         if (ioctl(fd, SZPONT_BLK_REINSTALL_ESP, NULL)) return INSTALL_RESERVATION;
     }
@@ -67,7 +68,8 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
     return r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
 }
 
-install_error_t install_repair_runtime(install_repair_t *op, const install_manifest_t *m, install_target_t *target) {
+static install_error_t reserve_runtime(install_repair_t *op, const install_manifest_t *m,
+                                       install_target_t *target, install_operation_t operation) {
     install_result_t *r = op->result;
     install_recovery_t *c = &r->recovery;
     layout_t p = r->plan;
@@ -88,16 +90,34 @@ install_error_t install_repair_runtime(install_repair_t *op, const install_manif
         strcpy(pin.map.home.partuuid, c->home_id);
         memcpy(pin.home_uuid, c->home_uuid, 16);
     }
-    if (ioctl(op->reservation, SZPONT_BLK_RESERVE_RUNTIME, &pin))
+    unsigned long command = operation == RECOVER_ESP ? SZPONT_BLK_RESERVE_RUNTIME_ESP : SZPONT_BLK_RESERVE_RUNTIME;
+    if (ioctl(op->reservation, command, &pin))
         return errno == EAGAIN ? INSTALL_CHANGED : INSTALL_RESERVATION;
     op->stage(op->context, STAGE_REVALIDATE);
     uint8_t current[INSTALL_GPT_MAX];
     if (!op->expected_recovery || !install_recovery_authorized(op) ||
         install_repair_read_gpt(op->reservation, p, current) ||
         memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector)) return INSTALL_CHANGED;
-    install_error_t error = install_recovery_check(op, m, NULL, target, NULL, RECOVER_RUNTIME);
+    install_error_t error = install_recovery_check(op, m, NULL, target, NULL, operation);
     if (error) return error;
-    if (op->revalidate(op->context) || !install_recovery_authorized(op)) return INSTALL_CHANGED;
+    if (!install_manifest_current(m, c->profile) || op->revalidate(op->context) || !install_recovery_authorized(op))
+        return INSTALL_CHANGED;
+    return INSTALL_OK;
+}
+
+install_error_t install_repair_runtime_esp(install_repair_t *op, const install_manifest_t *m, install_target_t *target) {
+    install_error_t error = reserve_runtime(op, m, target, RECOVER_ESP);
+    if (error) return error;
+    return install_repair_execute(op, true);
+}
+
+install_error_t install_repair_runtime(install_repair_t *op, const install_manifest_t *m, install_target_t *target) {
+    install_error_t error = reserve_runtime(op, m, target, RECOVER_RUNTIME);
+    if (error) return error;
+    install_result_t *r = op->result;
+    install_recovery_t *c = &r->recovery;
+    layout_t p = r->plan;
+    uint8_t current[INSTALL_GPT_MAX];
 
     /* Keep the boot barrier through an independent read-only mount. Only
      * remove it when the complete installation verifies, then remount again. */
@@ -137,7 +157,7 @@ install_error_t install_repair_execute(const install_repair_t *op, bool write) {
     if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
     install_error_t error;
     if (!write) error = op->revalidate(op->context);
-    else if (r->recovery.state == RECOVERY_REINSTALL_ESP)
+    else if (r->recovery.state == RECOVERY_REINSTALL_ESP || r->recovery.state == RECOVERY_ESP_THEN_RUNTIME)
         error = repair_reserved(op, op->reservation, image);
     else {
         op->stage(op->context, STAGE_RESERVE);

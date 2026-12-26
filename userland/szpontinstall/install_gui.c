@@ -10,6 +10,11 @@ install_gui_recovery_view_t install_gui_describe(const install_recovery_t *c) {
     static const char *const records[] = {"unchecked", "empty", "invalid", "SZKEEP02", "SZDONE02", "SZFRES01"};
     install_gui_recovery_view_t v = {.state = "Unknown or conflicting installation"};
     switch (c->state) {
+    case RECOVERY_ESP_THEN_RUNTIME:
+        v.state = "ESP and runtime need repair";
+        v.action = "Repair ESP first";
+        v.effects = "Replace only ESP. Keep root and /home. Inspect again and confirm runtime repair separately.";
+        break;
     case RECOVERY_RUNTIME:
         v.state = c->runtime.pending || c->runtime.interrupted_mount ? "Runtime repair interrupted" : "Startup files need repair";
         v.action = c->runtime.pending || c->runtime.interrupted_mount ? "Resume repair" : "Repair runtime";

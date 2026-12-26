@@ -543,7 +543,8 @@ static int recover_disk(const char *disk, install_operation_t operation) {
         "incomplete installation", "committed and verified", "committed, cleanup pending",
         "ESP repair available", "reinstallation resumable", "fresh installation resumable",
         "fresh installation verified, commit pending", "runtime repair available",
-        "reinstallation committed, ESP repair required before cleanup"};
+        "reinstallation committed, ESP repair required before cleanup",
+        "ESP and runtime damaged, repair ESP first"};
     static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02", "SZFRES01"};
     static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
     device_t *devices = NULL;
@@ -562,7 +563,9 @@ static int recover_disk(const char *disk, install_operation_t operation) {
            !c.profile_known ? "unknown" : c.profile == PROFILE_DESKTOP ? "desktop" : "cli",
            commits[c.commit], check_status(c.esp), records[c.record]);
     print_files(c.manifest);
-    if (c.allowed == RECOVER_RUNTIME) {
+    bool staged = c.state == RECOVERY_ESP_THEN_RUNTIME;
+    if (c.allowed == RECOVER_RUNTIME || staged) {
+        if (staged) puts("Stage 1 changes only ESP. Runtime repair requires a new inspection and separate confirmation.");
         if (c.runtime.pending || c.runtime.interrupted_mount) puts("Interrupted runtime repair. Resume verification and publication.");
         install_runtime_path_t *paths = install_runtime_paths(&c);
         if (c.runtime.count && !paths) {
@@ -570,7 +573,7 @@ static int recover_disk(const char *disk, install_operation_t operation) {
             free(devices);
             return 1;
         }
-        printf("Replace on root (%u):", c.runtime.count);
+        printf("%sReplace on root (%u):", staged ? "Later: " : "", c.runtime.count);
         if (!c.runtime.count) printf(" verification and cleanup only");
         for (unsigned i = 0; i < c.runtime.count; ++i) printf(" %s", paths[i]);
         putchar('\n');
@@ -605,6 +608,11 @@ static int recover_disk(const char *disk, install_operation_t operation) {
         request.confirm_recovery = disk;
         request.operation = operation;
         result = install_run_checked(&request, progress, &request, devices, count);
+        if (!result.error && result.state == DISK_RUNTIME_PENDING) {
+            puts("ESP repaired and verified. Runtime repair still required. Keep the same ISO attached. Inspecting again.");
+            free(devices);
+            return recover_disk(disk, RECOVER_NONE);
+        }
         if (!result.error && result.state == DISK_COMMITTED_PENDING)
             printf("ESP repaired and verified. Recovery record retained. Keep the ISO attached.\n"
                    "Inspect again: szpontinstall --recover-check --disk %s\n", disk);

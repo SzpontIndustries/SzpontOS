@@ -812,11 +812,9 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
     }
     if (r->detail) return INSTALL_ROOT;
     if (r->binding.profile > PROFILE_DESKTOP) return INSTALL_METADATA;
-    if (run->recovering || r->reinstalling) {
-        begin(run, STAGE_SOURCE);
-        *manifest = install_manifest_load(r->binding.profile);
-        if (!*manifest) return INSTALL_SOURCE;
-    }
+    begin(run, STAGE_SOURCE);
+    *manifest = install_manifest_load(r->binding.profile);
+    if (!*manifest) return INSTALL_SOURCE;
     if (run->expected_binding && memcmp(run->expected_binding, &r->binding, sizeof(r->binding))) return INSTALL_CHANGED;
     begin(run, STAGE_BOOT_SOURCE);
     *boot = install_boot_load();
@@ -845,16 +843,28 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
         memcpy(s->manifest, digest, sizeof(digest));
         r->prepared.binding = expected;
     }
-    if (run->recovering) {
+    if (!run->recovering && r->repairing) {
+        /* The binding-only boot repair confirmation cannot authorize a
+         * staged recovery or certify a system with a damaged runtime. */
+        install_recovery_disk(&r->recovery, d, r->checked_disk);
+        error = install_recovery_check(&op, *manifest, NULL, target, deployment_progress, RECOVER_NONE);
+        if (error) return error;
+        if (r->recovery.state != RECOVERY_REPAIRABLE && r->recovery.state != RECOVERY_VERIFIED) {
+            r->detail = "Runtime needs repair; use --recover-check";
+            return INSTALL_UNSAFE;
+        }
+    } else if (run->recovering) {
         error = install_recovery_check(&op, *manifest, run->snapshot, target, deployment_progress, run->operation);
         if (error) return error;
         if (r->recovery.state == RECOVERY_VERIFIED) return repair_revalidate(run);
-        if (r->recovery.state == RECOVERY_RUNTIME) {
+        if (r->recovery.state == RECOVERY_RUNTIME || r->recovery.state == RECOVERY_ESP_THEN_RUNTIME) {
             if (!run->expected_recovery) return repair_revalidate(run);
             begin(run, STAGE_RESERVE);
             run->reservation = open(r->checked_disk, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
             if (run->reservation < 0) return INSTALL_OPEN;
             op.reservation = run->reservation;
+            if (r->recovery.state == RECOVERY_ESP_THEN_RUNTIME)
+                return install_repair_runtime_esp(&op, *manifest, target);
             return install_repair_runtime(&op, *manifest, target);
         }
     }
@@ -1169,6 +1179,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         if (mode == INSTALL_REPAIR_BOOT) r->state = DISK_REPAIRED;
         if (mode == INSTALL_RECOVER_APPLY) {
             if (r->recovery.state == RECOVERY_REINSTALL_ESP) r->state = DISK_COMMITTED_PENDING;
+            else if (r->recovery.state == RECOVERY_ESP_THEN_RUNTIME) r->state = DISK_RUNTIME_PENDING;
             else r->state = run.operation == RECOVER_ESP ? DISK_REPAIRED : DISK_INSTALL_VERIFIED;
         }
     }

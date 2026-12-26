@@ -1439,7 +1439,8 @@ int ext2_mount(block_device_t *dev, bool readonly, bool staged, vfs_node_t **out
      * allocation bitmap and free-counter checks before granting replay. */
     char tag[sizeof(sb->s_last_mounted)] = SZPONT_FRESH_MAGIC;
     unsigned long phase = block_fresh_mount(dev, (uint8_t *)tag + 8);
-    if (phase == SZPONT_BLK_RESERVE_RUNTIME) memcpy(tag, SZPONT_RUNTIME_MAGIC, 8);
+    if (phase == SZPONT_BLK_RESERVE_RUNTIME || phase == SZPONT_BLK_RESERVE_RUNTIME_ESP)
+        memcpy(tag, SZPONT_RUNTIME_MAGIC, 8);
     bool strict = !readonly || phase || staged;
     bool replay = phase && phase != SZPONT_BLK_FRESH_FINAL && !sb->s_state &&
                   !memcmp(sb->s_last_mounted, tag, sizeof(tag));

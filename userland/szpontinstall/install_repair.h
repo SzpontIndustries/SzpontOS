@@ -22,6 +22,7 @@ typedef struct {
 
 install_error_t install_repair_execute(const install_repair_t *repair, bool write);
 install_error_t install_repair_runtime(install_repair_t *, const install_manifest_t *, install_target_t *);
+install_error_t install_repair_runtime_esp(install_repair_t *, const install_manifest_t *, install_target_t *);
 bool install_runtime_legacy(const install_manifest_t *, const install_runtime_plan_t *, const esp_file_t *);
 bool install_runtime_publish(install_result_t *, const install_manifest_t *, install_target_t *, int, bool);
 #endif

@@ -73,6 +73,7 @@ install_operation_t install_recovery_operation(install_recovery_state_t state) {
     case RECOVERY_FRESH:
     case RECOVERY_FRESH_COMMIT:
     case RECOVERY_RESUMABLE: return RECOVER_RESUME;
+    case RECOVERY_ESP_THEN_RUNTIME:
     case RECOVERY_REINSTALL_ESP:
     case RECOVERY_REPAIRABLE: return RECOVER_ESP;
     case RECOVERY_RUNTIME: return RECOVER_RUNTIME;
@@ -141,7 +142,8 @@ install_error_t install_recovery_check(const install_repair_t *op, const install
         install_inspect_root(r, target, NULL, op->reservation, manifest, progress, op->context);
         c->manifest = r->files;
         if (*target != TARGET_PRIVATE) return INSTALL_CLEANUP;
-        if (r->inspection != INSPECT_COMMITTED || r->detail || c->manifest != FILES_MATCH ||
+        if (c->record != RECORD_EMPTY || c->commit != IDENTITY_VALID || r->root.commit != IDENTITY_VALID ||
+            r->inspection != INSPECT_COMMITTED || r->fstab != FSTAB_VALID || r->detail || c->manifest != FILES_MATCH ||
             memcmp(&binding, &r->binding, sizeof(binding))) return INSTALL_VERIFICATION;
         /* Power loss can also occur between writable mount and mkdir, or
          * between removing the barrier and the clean unmount. Recognize
@@ -157,14 +159,13 @@ install_error_t install_recovery_check(const install_repair_t *op, const install
         }
         c->state = c->esp == CHECK_MATCH ? RECOVERY_VERIFIED : RECOVERY_REPAIRABLE;
         if (c->runtime.count || c->runtime.pending || c->runtime.interrupted_mount) {
-            if (c->esp != CHECK_MATCH || c->record != RECORD_EMPTY ||
-                (c->profile == PROFILE_DESKTOP && install_config_error(&c->runtime.regional)) ||
+            if (install_config_error(&c->runtime.regional) ||
                 (c->runtime.legacy && !install_runtime_legacy(manifest, &c->runtime, &op->files[2]))) {
                 r->detail = "Cannot independently confirm runtime repair source";
                 return INSTALL_UNSAFE;
             }
             if (c->runtime.count) c->manifest = r->files = FILES_FAILED;
-            c->state = RECOVERY_RUNTIME;
+            c->state = c->esp == CHECK_MISMATCH ? RECOVERY_ESP_THEN_RUNTIME : RECOVERY_RUNTIME;
         }
     }
     if (op->expected_recovery && install_recovery_operation(c->state) != operation) return INSTALL_CHANGED;
