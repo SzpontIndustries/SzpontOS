@@ -6,6 +6,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -212,27 +213,36 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
 }
 
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
-    if (!ptr || !stream || size == 0 || nmemb == 0)
+    if (!size || !nmemb)
         return 0;
+    if (!stream || !ptr || nmemb > SIZE_MAX / size) {
+        if (stream) stream->error = 1;
+        errno = (!stream || !ptr) ? EINVAL : EOVERFLOW;
+        return 0;
+    }
     size_t total_bytes = size * nmemb;
 
     if (stream->is_memstream) {
+        if (stream->mem_pos > LONG_MAX || total_bytes > LONG_MAX - stream->mem_pos) {
+            stream->error = 1;
+            errno = EOVERFLOW;
+            return 0;
+        }
         size_t needed = stream->mem_pos + total_bytes + 1;
         if (needed > stream->mem_capacity) {
-            size_t new_cap = stream->mem_capacity * 2;
-            if (new_cap < needed) new_cap = needed + 64;
+            size_t new_cap = needed;
+            if (stream->mem_capacity <= LONG_MAX / 2 && stream->mem_capacity * 2 > needed)
+                new_cap = stream->mem_capacity * 2;
             char *new_buf = (char *)realloc(stream->mem_buf, new_cap);
             if (!new_buf) {
                 stream->error = 1;
                 errno = ENOMEM;
                 return 0;
             }
-            if (stream->mem_pos > stream->mem_size) {
-                memset(new_buf + stream->mem_size, 0, stream->mem_pos - stream->mem_size);
-            }
             stream->mem_buf = new_buf;
             stream->mem_capacity = new_cap;
-        } else if (stream->mem_pos > stream->mem_size) {
+        }
+        if (stream->mem_pos > stream->mem_size) {
             memset(stream->mem_buf + stream->mem_size, 0, stream->mem_pos - stream->mem_size);
         }
 
@@ -247,12 +257,22 @@ size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
         return nmemb;
     }
 
+    if (stream->fd < 0) {
+        stream->error = 1;
+        errno = EBADF;
+        return 0;
+    }
     size_t bytes_written = 0;
     const uint8_t *src = (const uint8_t *)ptr;
 
     while (bytes_written < total_bytes) {
-        ssize_t ret = write(stream->fd, src + bytes_written, total_bytes - bytes_written);
-        if (ret <= 0) {
+        size_t remaining = total_bytes - bytes_written;
+        size_t request = remaining > SSIZE_MAX ? SSIZE_MAX : remaining;
+        ssize_t ret = write(stream->fd, src + bytes_written, request);
+        if (ret < 0 && errno == EINTR)
+            continue;
+        if (ret <= 0 || (size_t)ret > request) {
+            if (ret >= 0) errno = EIO;
             stream->error = 1;
             break;
         }
@@ -266,26 +286,28 @@ int fseek(FILE *stream, long offset, int whence) {
         return -1;
 
     if (stream->is_memstream) {
+        long base = 0;
+        if (whence == SEEK_CUR) {
+            base = (long)stream->mem_pos;
+        } else if (whence == SEEK_END) {
+            base = (long)stream->mem_size;
+        } else if (whence != SEEK_SET) {
+            errno = EINVAL;
+            return -1;
+        }
+        if (offset > LONG_MAX - base) {
+            errno = EOVERFLOW;
+            return -1;
+        }
+        if (offset < -base) {
+            errno = EINVAL;
+            return -1;
+        }
         stream->has_unget = 0;
         stream->eof = 0;
         stream->buf_pos = 0;
         stream->buf_end = 0;
-        long new_pos = 0;
-        if (whence == SEEK_SET) {
-            new_pos = offset;
-        } else if (whence == SEEK_CUR) {
-            new_pos = (long)stream->mem_pos + offset;
-        } else if (whence == SEEK_END) {
-            new_pos = (long)stream->mem_size + offset;
-        } else {
-            errno = EINVAL;
-            return -1;
-        }
-        if (new_pos < 0) {
-            errno = EINVAL;
-            return -1;
-        }
-        stream->mem_pos = (size_t)new_pos;
+        stream->mem_pos = (size_t)(base + offset);
         return 0;
     }
 
@@ -434,7 +456,8 @@ int fputs(const char *s, FILE *stream) {
     if (!s || !stream)
         return EOF;
     size_t len = strlen(s);
-    return (fwrite(s, 1, len, stream) == len) ? (int)len : EOF;
+    if (fwrite(s, 1, len, stream) != len) return EOF;
+    return len > INT_MAX ? INT_MAX : (int)len;
 }
 
 int ungetc(int c, FILE *stream) {
@@ -489,8 +512,7 @@ ssize_t getline(char **lineptr, size_t *n, FILE *stream) {
 static const char *hex_digits_lower = "0123456789abcdef";
 static const char *hex_digits_upper = "0123456789ABCDEF";
 
-static int format_uint(char *buf, size_t size, uint64_t val, int base, int width, char pad, bool left_align,
-                       bool uppercase) {
+static int format_uint(char *buf, uint64_t val, int base, bool uppercase) {
     const char *digits = uppercase ? hex_digits_upper : hex_digits_lower;
     char tmp[65];
     int pos = 0;
@@ -504,90 +526,22 @@ static int format_uint(char *buf, size_t size, uint64_t val, int base, int width
         }
     }
 
-    int written = 0;
-    int pad_len = width - pos;
-    if (pad_len < 0)
-        pad_len = 0;
-
-    if (!left_align) {
-        for (int i = 0; i < pad_len && written + 1 < (int)size; i++) {
-            buf[written++] = pad;
-        }
-    }
-
-    for (int i = pos - 1; i >= 0 && written + 1 < (int)size; i--) {
-        buf[written++] = tmp[i];
-    }
-
-    if (left_align) {
-        for (int i = 0; i < pad_len && written + 1 < (int)size; i++) {
-            buf[written++] = ' ';
-        }
-    }
-
-    buf[written] = '\0';
-    return written;
+    for (int i = 0; i < pos; i++)
+        buf[i] = tmp[pos - i - 1];
+    return pos;
 }
 
-static int format_int(char *buf, size_t size, int64_t val, int width, char pad, bool left_align) {
-    int written = 0;
-    if (val < 0) {
-        if (written + 1 < (int)size)
-            buf[written++] = '-';
-        val = -val;
-        if (width > 0)
-            width--;
-    }
-    written += format_uint(buf + written, size - written, (uint64_t)val, 10, width, pad, left_align, false);
-    return written;
-}
-
-static int format_str(char *buf, size_t size, const char *s, int width, int precision, bool left_align) {
-    if (!s)
-        s = "(null)";
-    int len = (int)strlen(s);
-    if (precision >= 0 && len > precision)
-        len = precision;
-
-    int written = 0;
-    int pad_len = width - len;
-    if (pad_len < 0)
-        pad_len = 0;
-
-    if (!left_align) {
-        for (int i = 0; i < pad_len && written + 1 < (int)size; i++) {
-            buf[written++] = ' ';
-        }
-    }
-
-    for (int i = 0; i < len && written + 1 < (int)size; i++) {
-        buf[written++] = s[i];
-    }
-
-    if (left_align) {
-        for (int i = 0; i < pad_len && written + 1 < (int)size; i++) {
-            buf[written++] = ' ';
-        }
-    }
-
-    buf[written] = '\0';
-    return written;
-}
-
-static int format_float(char *buf, size_t size, double val, int width, int precision, bool left_align) {
+static int format_float(char *tmp, double val, int precision) {
     if (precision < 0)
         precision = 6;
     if (precision > 20)
         precision = 20;
 
-    if (isnan(val)) {
-        return format_str(buf, size, "nan", width, -1, left_align);
-    }
-    if (isinf(val)) {
-        return format_str(buf, size, (val < 0) ? "-inf" : "inf", width, -1, left_align);
+    if (isnan(val) || isinf(val)) {
+        strcpy(tmp, isnan(val) ? "nan" : (val < 0 ? "-inf" : "inf"));
+        return (int)strlen(tmp);
     }
 
-    char tmp[128];
     int pos = 0;
 
     bool negative = (val < 0.0);
@@ -638,30 +592,58 @@ static int format_float(char *buf, size_t size, double val, int width, int preci
     }
     tmp[pos] = '\0';
 
-    return format_str(buf, size, tmp, width, -1, left_align);
+    return pos;
+}
+
+static int parse_field(const char **p) {
+    int value = 0;
+    while (**p >= '0' && **p <= '9') {
+        int digit = *(*p)++ - '0';
+        if (value > (INT_MAX - digit) / 10)
+            return -1;
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+/* Count the entire span, but only touch bytes that fit before the terminator. */
+struct format_output {
+    char *buf;
+    size_t limit, count;
+};
+
+static bool emit(struct format_output *out, const char *src, char fill, size_t len) {
+    if (len > INT_MAX - out->count)
+        return false;
+    if (len && out->count < out->limit) {
+        size_t n = out->limit - out->count;
+        if (n > len) n = len;
+        if (src) memcpy(out->buf + out->count, src, n);
+        else memset(out->buf + out->count, fill, n);
+    }
+    out->count += len;
+    return true;
 }
 
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
-    size_t out = 0;
-    size_t total_needed = 0;
+    struct format_output out = {buf, buf && size ? size - 1 : 0, 0};
+    if (!fmt || (!buf && size)) {
+        errno = EINVAL;
+        return -1;
+    }
     const char *p = fmt;
 
     while (*p) {
         if (*p != '%') {
-            if (buf && size > 0 && out + 1 < size) {
-                buf[out++] = *p;
-            }
-            total_needed++;
-            p++;
+            const char *start = p;
+            while (*p && *p != '%') p++;
+            if (!emit(&out, start, 0, p - start)) goto overflow;
             continue;
         }
 
         p++; /* Skip '%' */
         if (*p == '%') {
-            if (buf && size > 0 && out + 1 < size) {
-                buf[out++] = '%';
-            }
-            total_needed++;
+            if (!emit(&out, p, 0, 1)) goto overflow;
             p++;
             continue;
         }
@@ -687,6 +669,7 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
         /* Parse width */
         if (*p == '*') {
             int w = va_arg(args, int);
+            if (w == INT_MIN) goto overflow;
             if (w < 0) {
                 left_align = true;
                 width = -w;
@@ -695,10 +678,8 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
             }
             p++;
         } else {
-            while (*p >= '0' && *p <= '9') {
-                width = width * 10 + (*p - '0');
-                p++;
-            }
+            width = parse_field(&p);
+            if (width < 0) goto overflow;
         }
 
         /* Parse precision */
@@ -708,11 +689,8 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
                 precision = va_arg(args, int);
                 p++;
             } else {
-                precision = 0;
-                while (*p >= '0' && *p <= '9') {
-                    precision = precision * 10 + (*p - '0');
-                    p++;
-                }
+                precision = parse_field(&p);
+                if (precision < 0) goto overflow;
             }
         }
 
@@ -731,8 +709,10 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
                 p++;
         }
 
-        char item_buf[512];
-        int item_len = 0;
+        char item_buf[128]; /* Numeric digits only; strings and padding bypass it. */
+        const char *item = item_buf, *prefix = "";
+        size_t item_len = 0, zeros = 0, trailing = 0;
+        bool integer = false;
 
         /* Specifier */
         switch (*p) {
@@ -744,40 +724,31 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
             break;
         }
         case 's': {
-            const char *s = va_arg(args, const char *);
-            item_len = format_str(item_buf, sizeof(item_buf), s, width, precision, left_align);
+            item = va_arg(args, const char *);
+            if (!item) item = "(null)";
+            item_len = precision < 0 ? strlen(item) : strnlen(item, (size_t)precision);
             break;
         }
         case 'd':
         case 'i': {
             int64_t val = is_long ? va_arg(args, int64_t) : (int64_t)va_arg(args, int);
-            item_len = format_int(item_buf, sizeof(item_buf), val, width, pad, left_align);
+            integer = true;
+            if (val < 0) prefix = "-";
+            item_len = format_uint(item_buf, val < 0 ? 0 - (uint64_t)val : (uint64_t)val, 10, false);
             break;
         }
-        case 'o': {
-            uint64_t val = is_long ? va_arg(args, uint64_t) : (uint64_t)va_arg(args, unsigned int);
-            item_len = format_uint(item_buf, sizeof(item_buf), val, 8, width, pad, left_align, false);
-            break;
-        }
-        case 'u': {
-            uint64_t val = is_long ? va_arg(args, uint64_t) : (uint64_t)va_arg(args, unsigned int);
-            item_len = format_uint(item_buf, sizeof(item_buf), val, 10, width, pad, left_align, false);
-            break;
-        }
+        case 'o':
+        case 'u':
         case 'x':
         case 'X':
         case 'p': {
             bool upper = (*p == 'X');
             uint64_t val = (*p == 'p') ? (uintptr_t)va_arg(args, void *)
                                        : (is_long ? va_arg(args, uint64_t) : (uint64_t)va_arg(args, unsigned int));
-            int prefix_len = 0;
-            if (*p == 'p') {
-                item_buf[0] = '0';
-                item_buf[1] = 'x';
-                prefix_len = 2;
-            }
-            item_len = prefix_len + format_uint(item_buf + prefix_len, sizeof(item_buf) - prefix_len, val, 16, width,
-                                                pad, left_align, upper);
+            integer = true;
+            if (*p == 'p') prefix = "0x";
+            int base = *p == 'o' ? 8 : (*p == 'u' ? 10 : 16);
+            item_len = format_uint(item_buf, val, base, upper);
             break;
         }
         case 'f':
@@ -787,7 +758,8 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
         case 'e':
         case 'E': {
             double val = va_arg(args, double);
-            item_len = format_float(item_buf, sizeof(item_buf), val, width, precision, left_align);
+            item_len = format_float(item_buf, val, precision);
+            if (precision > 20 && !isnan(val) && !isinf(val)) trailing = precision - 20;
             break;
         }
         default: {
@@ -800,21 +772,34 @@ int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
         }
         }
 
-        for (int i = 0; i < item_len; i++) {
-            if (buf && size > 0 && out + 1 < size) {
-                buf[out++] = item_buf[i];
-            }
-            total_needed++;
+        if (integer && precision >= 0) {
+            if (!precision && *p != 'p' && item_len == 1 && item[0] == '0') item_len = 0;
+            if ((size_t)precision > item_len) zeros = precision - item_len;
         }
+        size_t prefix_len = strlen(prefix);
+        size_t field = prefix_len + zeros + item_len + trailing;
+        size_t spaces = (size_t)width > field ? width - field : 0;
+        if (integer && !left_align && pad == '0' && precision < 0) {
+            zeros = spaces;
+            spaces = 0;
+        }
+        if ((!left_align && !emit(&out, NULL, ' ', spaces)) ||
+            !emit(&out, prefix, 0, prefix_len) || !emit(&out, NULL, '0', zeros) ||
+            !emit(&out, item, 0, item_len) || !emit(&out, NULL, '0', trailing) ||
+            (left_align && !emit(&out, NULL, ' ', spaces)))
+            goto overflow;
 
         if (*p)
             p++;
     }
 
-    if (buf && size > 0) {
-        buf[out] = '\0';
-    }
-    return (int)total_needed;
+    if (size) buf[out.count < out.limit ? out.count : out.limit] = '\0';
+    return (int)out.count;
+
+overflow:
+    if (size) buf[out.count < out.limit ? out.count : out.limit] = '\0';
+    errno = EOVERFLOW;
+    return -1;
 }
 
 int snprintf(char *str, size_t size, const char *format, ...) {
@@ -828,13 +813,13 @@ int snprintf(char *str, size_t size, const char *format, ...) {
 int sprintf(char *str, const char *format, ...) {
     va_list args;
     va_start(args, format);
-    int len = vsnprintf(str, 1048576, format, args);
+    int len = vsprintf(str, format, args);
     va_end(args);
     return len;
 }
 
 int vsprintf(char *str, const char *format, va_list ap) {
-    return vsnprintf(str, 1048576, format, ap);
+    return vsnprintf(str, SIZE_MAX, format, ap);
 }
 
 int vprintf(const char *format, va_list ap) {
@@ -849,13 +834,55 @@ int printf(const char *format, ...) {
     return len;
 }
 
-int vfprintf(FILE *stream, const char *format, va_list ap) {
-    char buf[4096];
-    int len = vsnprintf(buf, sizeof(buf), format, ap);
-    if (len > 0) {
-        fwrite(buf, 1, len, stream);
+/* With no scratch space the caller always receives an owned string. */
+static int format_result(char **result, char *scratch, size_t capacity, const char *format, va_list ap) {
+    va_list args;
+    va_copy(args, ap);
+    int len = vsnprintf(scratch, capacity, format, args);
+    va_end(args);
+    if (len < 0) return -1;
+    if ((size_t)len < capacity) {
+        *result = scratch;
+        return len;
     }
+
+    capacity = (size_t)len + 1;
+    char *buf = malloc(capacity);
+    if (!buf) {
+        errno = ENOMEM;
+        return -1;
+    }
+    va_copy(args, ap);
+    len = vsnprintf(buf, capacity, format, args);
+    va_end(args);
+    if (len < 0 || (size_t)len >= capacity) {
+        int err = len < 0 ? errno : EOVERFLOW;
+        free(buf);
+        errno = err;
+        return -1;
+    }
+    *result = buf;
     return len;
+}
+
+int vfprintf(FILE *stream, const char *format, va_list ap) {
+    if (!stream) {
+        errno = EINVAL;
+        return -1;
+    }
+    char scratch[BUFSIZ], *buf;
+    int len = format_result(&buf, scratch, sizeof(scratch), format, ap);
+    if (len < 0) {
+        stream->error = 1;
+        return -1;
+    }
+    size_t written = fwrite(buf, 1, (size_t)len, stream);
+    if (buf != scratch) {
+        int err = errno;
+        free(buf);
+        errno = err;
+    }
+    return written == (size_t)len ? len : -1;
 }
 
 int fprintf(FILE *stream, const char *format, ...) {
@@ -867,12 +894,8 @@ int fprintf(FILE *stream, const char *format, ...) {
 }
 
 int vdprintf(int fd, const char *format, va_list ap) {
-    char buf[4096];
-    int len = vsnprintf(buf, sizeof(buf), format, ap);
-    if (len > 0) {
-        write(fd, buf, len);
-    }
-    return len;
+    FILE stream = {.fd = fd, .flags = O_WRONLY, .buf_mode = _IONBF};
+    return vfprintf(&stream, format, ap);
 }
 
 int dprintf(int fd, const char *format, ...) {
@@ -884,21 +907,12 @@ int dprintf(int fd, const char *format, ...) {
 }
 
 int vasprintf(char **strp, const char *format, va_list ap) {
-    char tmp[1];
-    va_list ap_copy;
-    va_copy(ap_copy, ap);
-    int len = vsnprintf(tmp, 1, format, ap_copy);
-    va_end(ap_copy);
-
-    if (len < 0)
+    if (!strp) {
+        errno = EINVAL;
         return -1;
-    char *buf = (char *)malloc(len + 1);
-    if (!buf)
-        return -1;
-
-    vsnprintf(buf, len + 1, format, ap);
-    *strp = buf;
-    return len;
+    }
+    *strp = NULL;
+    return format_result(strp, NULL, 0, format, ap);
 }
 
 int asprintf(char **strp, const char *format, ...) {
@@ -910,16 +924,13 @@ int asprintf(char **strp, const char *format, ...) {
 }
 
 int puts(const char *s) {
-    int len = strlen(s);
-    write(STDOUT_FILENO, s, len);
-    write(STDOUT_FILENO, "\n", 1);
-    return len + 1;
+    int len = fputs(s, stdout);
+    if (len < 0 || fputc('\n', stdout) == EOF) return EOF;
+    return len < INT_MAX ? len + 1 : INT_MAX;
 }
 
 int putchar(int c) {
-    char ch = (char)c;
-    write(STDOUT_FILENO, &ch, 1);
-    return (unsigned char)c;
+    return fputc(c, stdout);
 }
 
 int getchar(void) {
