@@ -938,8 +938,8 @@ $(ROOTFS_DIR)/usr/lib/libfreetype.so: $(FREETYPE_OBJS) | $(ROOTFS_DIR)/usr/lib/l
 # ==============================================================================
 # HarfBuzz Target
 # ==============================================================================
-# The libstdc++ build installs the target C++ headers needed at compile time.
-$(BUILD_DIR)/third_party/harfbuzz/harfbuzz.o: third_party/harfbuzz/src/harfbuzz.cc $(ROOTFS_DIR)/usr/lib/libfreetype.so | $(SYSROOT_STAMP) $(LIBSTDCXX_SO)
+# With -nostdinc++, HarfBuzz needs the target headers installed by the libstdc++ build.
+$(BUILD_DIR)/third_party/harfbuzz/harfbuzz.o: third_party/harfbuzz/src/harfbuzz.cc $(ROOTFS_DIR)/usr/lib/libfreetype.so $(LIBSTDCXX_SO) | $(SYSROOT_STAMP)
 	@mkdir -p $(dir $@)
 	@echo "  [CXX-HARFBUZZ] $<"
 	@$(CXX) $(USER_CXXFLAGS) -Ithird_party/harfbuzz/src -Ithird_party/freetype/include -I$(SYSROOT_DIR)/usr/include/freetype2 -DHAVE_FREETYPE=1 -DHAVE_OT=1 -DHB_NO_MT=1 -c $< -o $@

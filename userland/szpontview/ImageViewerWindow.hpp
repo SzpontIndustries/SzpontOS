@@ -4,12 +4,15 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <cstdio>
+#include <sys/stat.h>
 
 namespace SzpontView {
 
 class ImageViewerWindow : public SzpontUI::Window {
 public:
-    ImageViewerWindow(int width = 920, int height = 620, const std::string &initial_path = "");
+    ImageViewerWindow(int width = 920, int height = 620);
+    ~ImageViewerWindow() override;
 
     bool open_image(const std::string &path);
     void next_image();
@@ -32,7 +35,18 @@ protected:
 private:
     std::string current_file_;
     std::vector<std::string> folder_images_;
-    int current_index_{-1};
+    std::string directory_, navigation_cursor_;
+    struct Snapshot {
+        struct stat info{};
+        file_version_t version{};
+        bool capture(int fd);
+        bool lookup(const std::string &path, bool directory = false);
+        bool same_object(const Snapshot &other) const;
+        bool matches(const Snapshot &other) const;
+    } displayed_, observed_, folder_;
+    int watch_fd_{-1};
+    SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
+    bool missing_{false};
 
     // Original loaded image
     int orig_w_{0};
@@ -54,9 +68,7 @@ private:
 
     // Cached scaled surface for current view
     SzpontUI::BitmapSurface rendered_surface_;
-    int cached_w_{0};
-    int cached_h_{0};
-    int cached_rot_{0};
+    bool render_dirty_{false};
 
     // UI Regions
     SzpontUI::Rect toolbar_rect_;
@@ -66,8 +78,13 @@ private:
     std::shared_ptr<SzpontUI::FilePicker> picker_;
     std::string status_;
     void choose_file();
-    void scan_directory(const std::string &filepath);
-    bool load_image_file(const std::string &path);
+    void navigate(bool forward);
+    void scan_directory();
+    void stop_monitor();
+    void drop_watch();
+    void drain_events();
+    void synchronize(bool notified);
+    bool fail(const std::string &path, const std::string &reason);
     void recompute_scaled_image();
     std::string filename_only(const std::string &path) const;
 };

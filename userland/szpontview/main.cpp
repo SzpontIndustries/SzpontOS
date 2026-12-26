@@ -1,6 +1,5 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include "ImageViewerWindow.hpp"
-#include <cstdio>
 
 using namespace SzpontUI;
 using namespace SzpontView;
@@ -8,13 +7,9 @@ using namespace SzpontView;
 int main(int argc, char *argv[]) {
     Application app(argc, argv);
 
-    std::string start_path;
-    if (argc > 1 && argv[1] && argv[1][0]) {
-        start_path = argv[1];
-    }
-
-    auto window = std::make_shared<ImageViewerWindow>(920, 620, start_path);
+    auto window = std::make_shared<ImageViewerWindow>();
     window->show();
+    window->open_image(argc > 1 && argv[1] ? argv[1] : default_wallpaper());
 
     return app.exec();
 }
