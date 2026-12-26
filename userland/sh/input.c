@@ -58,6 +58,7 @@
 #include "memalloc.h"
 #include "error.h"
 #include "alias.h"
+#include "builtins.h"
 #include "parser.h"
 #ifndef NO_HISTORY
 #include "myhistedit.h"
@@ -716,127 +717,316 @@ input_full(struct display *d)
 	notice(d, "sh: input rejected (1 MiB limit or insufficient memory)");
 }
 
-static void
-sh_tab_complete(struct editbuf *b, struct display *d)
+enum completion_kind { ARGUMENT, DIRECTORY, PROGRAM, PATH_PROGRAM };
+
+struct completion {
+	char *word;
+	char quote;
+	enum completion_kind kind;
+	char **names;
+	size_t count, capacity;
+};
+
+/* Decode literal bytes up to the cursor only. Never feed unfinished input
+ * to the parser or expander (both may process command substitutions). */
+static int
+completion_context(struct completion *c, const struct editbuf *b)
 {
-	char *line = b->data;
-	int cur = b->pos;
-	int start = cur - 1;
-	while (start >= 0 && line[start] != ' ' && line[start] != '\t' &&
-	       line[start] != '\n' && line[start] != '|' && line[start] != ';' && line[start] != '&') {
-		start--;
-	}
-	start++;
-
-	int word_len = cur - start;
-	char word[256];
-	if (word_len <= 0 || word_len >= (int)sizeof(word))
-		return;
-	memcpy(word, &line[start], word_len);
-	word[word_len] = '\0';
-
-	/* Determine if this is a command (first token of line or pipeline) */
-	int is_cmd = 1;
-	for (int i = start - 1; i >= 0; i--) {
-		if (line[i] == ' ' || line[i] == '\t')
+	const char *s = b->data;
+	int start = 0, n = 0, redirect = 0, assignment = 0;
+	enum completion_kind kind = PROGRAM;
+	char q = 0;
+	for (int i = 0; i < b->pos; i++) {
+		char ch = s[i];
+		if (ch == q) {
+			q = 0;
 			continue;
-		if (line[i] == '\n' || line[i] == '|' || line[i] == ';' || line[i] == '&')
-			break;
-		is_cmd = 0;
-		break;
-	}
-
-	char dir_path[256] = ".";
-	const char *file_prefix = word;
-	char *slash = strrchr(word, '/');
-	if (slash != NULL) {
-		int dir_len = slash - word;
-		if (dir_len == 0) {
-			strcpy(dir_path, "/");
-		} else {
-			memcpy(dir_path, word, dir_len);
-			dir_path[dir_len] = '\0';
 		}
-		file_prefix = slash + 1;
-	} else if (is_cmd) {
-		strcpy(dir_path, "/bin");
+		if (ch == '\\' && q != '\'') {
+			if (++i == b->pos)
+				return 0;
+			if (s[i] == '\n')
+				continue;
+			if (q && !strchr("\\\"$`", s[i]))
+				c->word[n++] = '\\';
+			ch = s[i];
+		} else if (!q && (ch == '\'' || ch == '"')) {
+			q = ch;
+			continue;
+		} else if (!q && ch == '#' && i == start) {
+			while (i < b->pos && s[i] != '\n') i++;
+			if (i == b->pos)
+				return 0;
+			kind = PROGRAM;
+			redirect = 0;
+			start = i + 1;
+			continue;
+		} else if (!q && strchr(" \t\n;|&()<>", ch)) {
+			int redir = ch == '<' || ch == '>';
+			if (i > start) {
+				c->word[n] = '\0';
+				if (!redirect && kind == PROGRAM && !assignment &&
+				    !(redir && i == start + 1 && is_digit(s[start]))) {
+					kind = !strcmp(c->word, "cd") || !strcmp(c->word, "chdir") ?
+					    DIRECTORY : ARGUMENT;
+				}
+				redirect = 0;
+			}
+			if (redir) {
+				redirect = 1;
+				if (i + 1 < b->pos && (s[i+1] == ch || s[i+1] == '&' ||
+				    (ch == '>' && s[i+1] == '|') || (ch == '<' && s[i+1] == '>'))) {
+					if (s[i+1] == '&' || (ch == '<' && s[i+1] == '<'))
+						redirect = 2; /* descriptor or here-document delimiter */
+					i++;
+				}
+			} else if (ch != ' ' && ch != '\t') {
+				kind = PROGRAM;
+				redirect = 0;
+			}
+			start = i + 1;
+			n = assignment = 0;
+			continue;
+		} else if (!q && ch == '=' && !assignment && !redirect &&
+		    kind == PROGRAM && i > start && is_name(s[start])) {
+			int j = start + 1;
+			while (j < i && is_in_name(s[j])) j++;
+			if (j == i) {
+				assignment = 1;
+				n = 0;
+				continue;
+			}
+		}
+		c->word[n++] = ch;
 	}
+	c->word[n] = '\0';
+	c->quote = q;
+	c->kind = redirect || assignment ? ARGUMENT : kind;
+	if (c->kind == PROGRAM && !strchr(c->word, '/'))
+		c->kind = PATH_PROGRAM;
+	if (start + 1 < b->pos && s[start] == '~' && s[start+1] == '/') {
+		const char *home = lookupvar("HOME");
+		if (!home || !*home)
+			return 0;
+		size_t len = strlen(home);
+		char *expanded = realloc(c->word, len + n);
+		if (!expanded)
+			return 0;
+		c->word = expanded;
+		memmove(expanded + len, expanded + 1, n);
+		memcpy(expanded, home, len);
+	}
+	return redirect != 2;
+}
 
-	DIR *dp = opendir(dir_path);
-	if (!dp && is_cmd && slash == NULL) {
-		strcpy(dir_path, ".");
-		dp = opendir(dir_path);
+static int
+add_candidate(struct completion *c, const char *name, size_t len, int dir)
+{
+	if (c->count == c->capacity) {
+		size_t cap = c->capacity ? c->capacity * 2 : 32;
+		char **names = realloc(c->names, cap * sizeof(*names));
+		if (!names)
+			return 0;
+		c->names = names;
+		c->capacity = cap;
 	}
+	char *copy = malloc(len + 2);
+	if (!copy)
+		return 0;
+	memcpy(copy, name, len);
+	if (dir)
+		copy[len++] = '/';
+	copy[len] = '\0';
+	c->names[c->count++] = copy;
+	return 1;
+}
+
+static int
+scan_candidates(struct completion *c, const char *dir, const char *prefix)
+{
+	DIR *dp = opendir(dir);
 	if (!dp)
-		return;
-
-	char matches[32][256];
-	int is_dir[32];
-	int match_count = 0;
-	size_t prefix_len = strlen(file_prefix);
-
+		return 1;
+	size_t len = strlen(prefix), base = strlen(dir);
 	struct dirent *de;
-	while ((de = readdir(dp)) != NULL && match_count < 32) {
-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+	int ok = 1;
+	while (ok && !int_pending() && (de = readdir(dp)) != NULL) {
+		const char *name = de->d_name;
+		if (!*name || (*name == '.' && *prefix != '.') || !strcmp(name, ".") ||
+		    !strcmp(name, "..") || strncmp(name, prefix, len))
 			continue;
-		if (strlen(de->d_name) < sizeof(matches[0]) &&
-		    strncmp(de->d_name, file_prefix, prefix_len) == 0) {
-			strncpy(matches[match_count], de->d_name, sizeof(matches[0]) - 1);
-			matches[match_count][sizeof(matches[0]) - 1] = '\0';
-
-			char full[512];
-			if (strcmp(dir_path, "/") == 0)
-				snprintf(full, sizeof(full), "/%s", de->d_name);
-			else
-				snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
-			struct stat st;
-			is_dir[match_count] = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
-			match_count++;
+		size_t n = strlen(name);
+		if (!valid_text(name, n) || strpbrk(name, "\r\n"))
+			continue;
+		char *path = malloc(base + n + 2);
+		if (!path) {
+			ok = 0;
+			break;
 		}
+		memcpy(path, dir, base);
+		size_t off = base;
+		if (dir[base - 1] != '/')
+			path[off++] = '/';
+		memcpy(path + off, name, n + 1);
+		struct stat st;
+		int found = stat(path, &st) == 0;
+		int directory = found && S_ISDIR(st.st_mode);
+		if (c->kind == ARGUMENT || (directory && c->kind != PATH_PROGRAM) ||
+		    (c->kind >= PROGRAM && found && S_ISREG(st.st_mode) &&
+		    (st.st_mode & 0111) && eaccess(path, X_OK) == 0))
+			ok = add_candidate(c, name, n, directory);
+		free(path);
 	}
 	closedir(dp);
+	return ok && !int_pending();
+}
 
-	if (match_count == 1) {
-		char suffix[257];
-		int n = snprintf(suffix, sizeof(suffix), "%s%c", matches[0] + prefix_len,
-		    is_dir[0] ? '/' : ' ');
-		if (!insert_text(b, suffix, n))
-			input_full(d);
-	} else if (match_count > 1) {
-		int common_len = prefix_len;
-		int first_len = strlen(matches[0]);
-		while (common_len < first_len) {
-			char ch = matches[0][common_len];
-			int all_match = 1;
-			for (int m = 1; m < match_count; m++) {
-				if (matches[m][common_len] != ch) {
-					all_match = 0;
-					break;
-				}
-			}
-			if (!all_match)
-				break;
-			common_len++;
+static int
+command_candidates(struct completion *c, const char *prefix)
+{
+	size_t len = strlen(prefix);
+	for (const unsigned char *p = builtincmd; *p; p += 2 + *p)
+		if (len <= *p && !memcmp(p + 2, prefix, len) &&
+		    !add_candidate(c, (const char *)p + 2, *p, 0))
+			return 0;
+	const char *path = lookupvar("PATH");
+	if (!path)
+		return 1;
+	char *copy = strdup(path), *rest = copy, *dir;
+	if (!copy)
+		return 0;
+	int ok = 1;
+	while (ok && (dir = strsep(&rest, ":")) != NULL) {
+		/* As in padvance(), % introduces a shell search option. */
+		if (!strchr(dir, '%'))
+			ok = scan_candidates(c, *dir ? dir : ".", prefix);
+	}
+	free(copy);
+	return ok;
+}
+
+static int
+compare_names(const void *a, const void *b)
+{
+	return strcmp(*(char *const *)a, *(char *const *)b);
+}
+
+static void
+list_candidates(struct display *d, struct completion *c)
+{
+	struct layout l = { .width = d->cols, .bottom = INT_MAX };
+	int stride = 0;
+	qsort(c->names, c->count, sizeof(*c->names), compare_names);
+	size_t distinct = 0;
+	for (size_t i = 0; i < c->count; i++) {
+		if (distinct && !strcmp(c->names[distinct - 1], c->names[i])) {
+			free(c->names[i]);
+			continue;
 		}
-
-		while ((size_t)common_len > prefix_len && (matches[0][common_len] & 0xc0) == 0x80)
-			common_len--;
-		if ((size_t)common_len > prefix_len) {
-			int add_len = common_len - prefix_len;
-			if (!insert_text(b, matches[0] + prefix_len, add_len))
-				input_full(d);
+		c->names[distinct++] = c->names[i];
+		struct layout measure = { .width = INT_MAX };
+		layout_text(&measure, c->names[i], strlen(c->names[i]), 0);
+		if (measure.col + 2 > stride)
+			stride = measure.col + 2;
+	}
+	c->count = distinct;
+	/* Replace the whole input viewport, including rows below the cursor.
+	 * The regular redraw saves a fresh origin below the list. */
+	move_cursor(d->cursor_row, 'A');
+	term_literal("\r\033[J");
+	d->cursor_row = 0;
+	for (size_t i = 0; i < c->count; i++) {
+		int next = l.col + stride;
+		layout_text(&l, c->names[i], strlen(c->names[i]), 0);
+		if (i + 1 == c->count || next + stride > l.width) {
+			if (l.col)
+				new_row(&l);
 		} else {
-			term_literal("\r\n");
-			for (int m = 0; m < match_count; m++) {
-				term_write(matches[m], strlen(matches[m]));
-				if (is_dir[m])
-					term_write("/", 1);
-				term_write("  ", 2);
+			while (l.col < next) {
+				emit(&l, " ", 1);
+				l.col++;
 			}
-			term_literal("\r\n");
-			d->cursor_row = 0;
 		}
 	}
+	term_write(l.bytes, l.used);
+}
+
+static int
+insert_completion(struct editbuf *b, const char *name, size_t len, char q, int unique)
+{
+	char *text = malloc(4 * len + 3);
+	if (!text)
+		return 0;
+	int n = 0;
+	for (size_t i = 0; i < len; i++) {
+		char ch = name[i];
+		if (q == '\'' && ch == '\'') {
+			memcpy(text + n, "'\\''", 4);
+			n += 4;
+		} else {
+			if ((!q && strchr(" \t\\'\"`$&;|<>()*?[]{}!#~=", ch)) ||
+			    (q == '"' && strchr("\\\"`$", ch)))
+				text[n++] = '\\';
+			text[n++] = ch;
+		}
+	}
+	/* A suffix of the completion may already be present to the right of
+	 * the cursor (e.g. "rap|.txt" or "dir|/file"). Leave it in place. */
+	const char *tail = b->data + b->pos;
+	int overlap = n < b->len - b->pos ? n : b->len - b->pos;
+	if ((!q && strchr(" \t\n;|&()<>\"'", *tail)) || (q && *tail == q))
+		overlap = 0;
+	while (overlap && memcmp(text + n - overlap, tail, overlap))
+		overlap--;
+	if (unique && b->pos == b->len) {
+		if (q)
+			text[n++] = q;
+		text[n++] = ' ';
+	}
+	int ok = insert_text(b, text, n - overlap);
+	if (ok)
+		b->pos += overlap;
+	free(text);
+	return ok;
+}
+
+static int
+sh_tab_complete(struct editbuf *b, struct display *d, int repeat)
+{
+	struct completion c = { .word = malloc(b->pos + 1) };
+	int ambiguous = 0;
+	if (!c.word || !completion_context(&c, b))
+		goto done;
+	char *slash = strrchr(c.word, '/');
+	const char *prefix = slash ? slash + 1 : c.word;
+	if (slash)
+		*slash = '\0';
+	const char *dir = !slash ? "." : *c.word ? c.word : "/";
+	if (!(c.kind == PATH_PROGRAM ? command_candidates(&c, prefix) :
+	    scan_candidates(&c, dir, prefix)) || !c.count)
+		goto done;
+	/* Keep the first Tab linear even for a large PATH. Duplicate names
+	 * (including builtins also installed on disk) are a single match. */
+	const char *first = c.names[0];
+	size_t len = strlen(prefix), end = strlen(first);
+	for (size_t i = 1; i < c.count; i++) {
+		size_t j = len;
+		while (j < end && first[j] == c.names[i][j]) j++;
+		if (j != end || c.names[i][j])
+			ambiguous = 1;
+		end = j;
+	}
+	while (end > len && (first[end] & 0xc0) == 0x80) end--;
+	if (!insert_completion(b, first + len, end - len, c.quote,
+	    !ambiguous && first[end - 1] != '/'))
+		input_full(d);
+	else if (ambiguous && repeat)
+		list_candidates(d, &c);
+done:
+	while (c.count) free(c.names[--c.count]);
+	free(c.names);
+	free(c.word);
+	return ambiguous;
 }
 
 static int
@@ -1061,7 +1251,7 @@ interactive_readline(int fd)
 	struct history_search *search = &d.search;
 	int bracketed = paste_terminal();
 	int hist, failed = decoder.pasting ? 2 : 0;
-	int result = -1, used = 0, saved_errno;
+	int result = -1, used = 0, saved_errno, repeat_tab = 0;
 	char pending[4];
 
 	if (tcgetattr(fd, &orig) < 0)
@@ -1128,6 +1318,8 @@ interactive_readline(int fd)
 			continue;
 		}
 		unsigned char c = bytes[0];
+		if (c != '\t')
+			repeat_tab = 0;
 		if (c == 3) {
 			decoder.used = 0;
 			SET_PENDING_INT;
@@ -1196,7 +1388,7 @@ interactive_readline(int fd)
 				delete_char(b);
 			}
 			break;
-		case '\t': sh_tab_complete(&line, &d); break;
+		case '\t': repeat_tab = sh_tab_complete(&line, &d, repeat_tab); break;
 		default:
 			if (key < 32 || (!used && !utf8_size(c)))
 				continue;
