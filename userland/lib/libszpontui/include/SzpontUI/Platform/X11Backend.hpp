@@ -72,6 +72,18 @@ public:
     using PasteCallback = std::function<void(PasteResult)>;
     bool copy_text(void *handle, const std::string &text);
     void paste_text(void *handle, PasteCallback callback, const void *recipient = nullptr);
+    struct SelectionData {
+        Window_X11 owner{};
+        std::string format, bytes;
+    };
+    using SelectionCallback = std::function<void(std::optional<SelectionData>)>;
+    bool copy_data(void *handle, const std::map<std::string, std::string> &formats,
+                   std::function<void()> on_clear = {});
+    void paste_data(void *handle, const std::vector<std::string> &preferences,
+                    SelectionCallback callback, const void *recipient);
+    bool selection_current(Window_X11 owner) const;
+    bool begin_cut(void *handle, Window_X11 owner);
+    void end_cut(void *handle, Window_X11 owner, bool published);
     void cancel_pastes(const void *recipient);
     int clipboard_timeout();
     void set_position(void *handle, Point pos) override;
@@ -130,11 +142,19 @@ private:
     unsigned long mime_utf8_{0}, plain_{0}, text_atom_{0};
     using Clock = std::chrono::steady_clock;
     using Snapshot = std::shared_ptr<const std::string>;
-    Snapshot clipboard_text_, latin1_;
+    Window_X11 publisher_{};
+    std::function<void()> selection_cleared_;
+    XID cut_lock_{};
+    std::map<XID, Snapshot> formats_;
+    using Preferences = std::vector<std::pair<XID, std::string>>;
+    void request_data(void *handle, Preferences preferences, SelectionCallback callback,
+                      const void *recipient, bool text);
     struct Incoming {
         Window_X11 window, owner;
         const void *recipient;
-        PasteCallback callback;
+        SelectionCallback callback;
+        Preferences preferences;
+        bool text;
         unsigned long target, type{0};
         bool incremental{false};
         size_t minimum{0};

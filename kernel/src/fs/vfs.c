@@ -1134,7 +1134,8 @@ int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const 
         return -2;
     if (old_parent->mount != new_parent->mount) return -18;
     if (vfs_readonly(old_parent)) return -30;
-    if (guard && guard->tree && newpath && old_parent != new_parent) return -11;
+    /* Cross-directory tree moves must bind the destination directory. */
+    if (guard && guard->tree && newpath && old_parent != new_parent && !guard->parent.filesystem) return -11;
 
     if (vfs_check_permission(old_parent, VFS_WRITE | VFS_EXEC) != 0 ||
         vfs_check_permission(new_parent, VFS_WRITE | VFS_EXEC) != 0) {

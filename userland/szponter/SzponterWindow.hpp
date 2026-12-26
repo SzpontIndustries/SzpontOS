@@ -1,6 +1,8 @@
 #pragma once
 
 #include <SzpontUI/SzpontUI.hpp>
+#include <SzpontUI/Platform/X11Backend.hpp>
+#include <stdio.h>
 #include <string>
 #include <sys/types.h>
 #include <vector>
@@ -26,6 +28,7 @@ struct FileItem {
 class SzponterWindow : public SzpontUI::Window {
 public:
     SzponterWindow(int width = 880, int height = 560, const std::string &initial_path = "");
+    ~SzponterWindow() override;
     void navigate_to(const std::string &path);
     void focus_files() { list_->set_focus(); }
 
@@ -102,11 +105,16 @@ private:
     bool name_edit_is_rename_{false};
     bool name_edit_is_paste_{false};
     FileItem rename_target_{};
-    std::string clipboard_source_;
-    dev_t clipboard_device_{0};
-    ino_t clipboard_inode_{0};
-    bool clipboard_cut_{false};
-    bool clipboard_valid_{false};
+    struct Paste {
+        unsigned long navigation{}, owner{}, transaction{};
+        file_version_t directory{}, source{};
+        std::string path;
+        bool cut{};
+    } conflict_;
+    void receive_paste(Paste request, const std::string &name, const SzpontUI::X11Backend::SelectionData &data);
+    void paste_status(const std::string &message);
+    unsigned long navigation_{};
+    bool waiting_{};
 };
 
 } // namespace Szponter

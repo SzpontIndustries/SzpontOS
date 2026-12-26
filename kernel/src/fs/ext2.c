@@ -1258,7 +1258,7 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     ext2_inode_t source, target_inode;
     if ((rc = ext2_read_inode(fs, ino, &source))) return rc;
     if (guard && guard->tree) {
-        if (guard->parent.filesystem && !ext2_matches(fs, oldp->ino, &guard->parent)) return -11;
+        if (guard->parent.filesystem && !ext2_matches(fs, newp->ino, &guard->parent)) return -11;
         if (guard->epoch && guard->epoch != vfs_epoch()) return -11;
         if (!new_name && (source.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR)
             return ext2_rmdir_locked(oldp, old_name, ino, source);
@@ -1299,11 +1299,11 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
         rc = ext2_add_dir_entry(fs, &newp->inode, ino, type, new_name);
     }
     if (rc) return rc;
-    /* A guarded sibling rename can grow the directory. Persist that growth
+    /* A guarded rename can grow the destination directory. Persist that growth
      * before detaching the staging name, while rollback is still possible. */
     bool sibling = guard && guard->tree && oldp == newp;
-    if (sibling) rc = ext2_write_inode(fs, oldp->ino, &oldp->inode);
-    if (moving) rc = ext2_replace_entry(fs, &source, "..", newp->ino, EXT2_FT_DIR);
+    if (guard && guard->tree) rc = ext2_write_inode(fs, newp->ino, &newp->inode);
+    if (!rc && moving) rc = ext2_replace_entry(fs, &source, "..", newp->ino, EXT2_FT_DIR);
     if (!rc) rc = ext2_remove_dir_entry(fs, &oldp->inode, old_name, NULL, NULL);
     if (rc) {
         if (moving) ext2_replace_entry(fs, &source, "..", oldp->ino, EXT2_FT_DIR);

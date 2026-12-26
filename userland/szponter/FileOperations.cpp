@@ -11,11 +11,6 @@
 #include <vector>
 #include <algorithm>
 
-#ifndef RENAME_NOREPLACE
-#define RENAME_NOREPLACE 0x00000001U
-#endif
-extern "C" int renameat2(const char *, const char *, unsigned);
-
 namespace Szponter::FileOperations {
 namespace {
 
@@ -258,16 +253,19 @@ Result stage(Tree &tree, const std::string &src, const std::string &tmp) {
     return ok();
 }
 
-Result publish_copy(const std::string &src, const std::string &dst, bool moving) {
+Result publish_copy(const std::string &src, const std::string &dst, const Transfer &expected) {
     Tree tree;
     auto r = snapshot(tree, src);
     if (!r.ok) return r;
+    if (!same(tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
     for (const auto &entry : tree)
         if (!fits(dst + entry.suffix)) return fail(ENAMETOOLONG, "destination path");
     auto prefix = dst.substr(0, dst.find_last_of('/') + 1);
     std::string parent = prefix.empty() ? "." : prefix;
     int fd = retry([&] { return open(parent.c_str(), O_RDONLY | O_DIRECTORY); });
     if (fd < 0) return fail(errno, "open destination directory");
+    r = check(parent, expected.directory, fd);
+    if (!r.ok) { finish(fd, r); return r; }
     std::string tmp;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
         tmp = prefix + ".szp-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
@@ -302,7 +300,7 @@ Result publish_copy(const std::string &src, const std::string &dst, bool moving)
         if (!cleanup.ok) r.detail += "; temporary data retained: " + tmp;
         return r;
     }
-    if (moving && r.ok) {
+    if (expected.moving && r.ok) {
         r = validate(tree, dst, true);
         if (r.ok) r = validate(tree, src, false);
         if (r.ok) r = erase(tree, src, false, dst);
@@ -311,21 +309,30 @@ Result publish_copy(const std::string &src, const std::string &dst, bool moving)
     return r;
 }
 
-Result transfer(const std::string &src, const std::string &dst, bool moving) {
+} // namespace
+
+Result transfer(const std::string &src, const std::string &dst, const Transfer &expected) {
     if (!fits(src) || !fits(dst)) return fail(ENAMETOOLONG, "invalid path");
     struct stat st{};
     if (retry([&] { return lstat(src.c_str(), &st); })) return fail(errno, "inspect source");
     if (S_ISDIR(st.st_mode) && descendant(src, dst)) return fail(EINVAL, "destination is inside source");
-    if (moving) {
-        if (!retry([&] { return renameat2(src.c_str(), dst.c_str(), RENAME_NOREPLACE); })) return ok();
-        if (errno != EXDEV) return fail(errno, "move source");
+    if (expected.moving && expected.source.filesystem == expected.directory.filesystem) {
+        for (int pass = 0; pass < 8; ++pass) {
+            auto epoch = szpont_tree_epoch();
+            if (!szpont_publish_tree(src.c_str(), dst.c_str(), &expected.source, &expected.directory, epoch))
+                return {true, 0, {}, false, true};
+            int error = errno;
+            if (error == EINTR || (error == EAGAIN && epoch != szpont_tree_epoch())) continue;
+            auto r = fail(error, "move source");
+            // A final inode flush can fail after the directory entry moved.
+            file_version_t actual{};
+            r.published = !szpont_lversion(dst.c_str(), &actual) && same(actual, expected.source);
+            return r;
+        }
+        return fail(EAGAIN, "move interrupted by filesystem changes");
     }
-    return publish_copy(src, dst, moving);
+    return publish_copy(src, dst, expected);
 }
-} // namespace
-
-Result copy(const std::string &src, const std::string &dst) { return transfer(src, dst, false); }
-Result move(const std::string &src, const std::string &dst) { return transfer(src, dst, true); }
 
 Result remove(const std::string &path) {
     Tree tree;

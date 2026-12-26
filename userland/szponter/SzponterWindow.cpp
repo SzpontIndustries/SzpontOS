@@ -2,6 +2,7 @@
 #include "Config.hpp"
 #include "XdgApp.hpp"
 #include "FileOperations.hpp"
+#include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
 #include <cctype>
@@ -25,6 +26,118 @@ namespace Szponter {
 using namespace SzpontUI;
 
 namespace {
+
+constexpr char private_files[] = "application/x-szponter-file-v1";
+constexpr char gnome_files[] = "x-special/gnome-copied-files";
+constexpr char uri_list[] = "text/uri-list";
+
+std::string file_uri(const std::string &path) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string uri = "file://";
+    for (unsigned char c : path) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            strchr("/-._~", c)) uri += c;
+        else {
+            uri += '%';
+            uri += hex[c >> 4];
+            uri += hex[c & 15];
+        }
+    }
+    return uri;
+}
+
+int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool local_path(const std::string &uri, std::string &path) {
+    size_t i;
+    if (uri.compare(0, 8, "file:///") == 0) i = 7;
+    else if (uri.compare(0, 17, "file://localhost/") == 0) i = 16;
+    else if (uri.compare(0, 6, "file:/") == 0 && uri[6] != '/') i = 5;
+    else return false;
+    for (; i < uri.size(); ++i) {
+        unsigned char c = uri[i];
+        if (c == '%') {
+            if (i + 2 >= uri.size()) return false;
+            int hi = hex_digit(uri[i+1]), lo = hex_digit(uri[i+2]);
+            if (hi < 0 || lo < 0) return false;
+            c = hi * 16 + lo;
+            if (!c || c == '/') return false;
+            i += 2;
+        } else if (c <= ' ' || c == 127 || c == '?' || c == '#') return false;
+        path += c;
+        if (path.size() >= 256) return false;
+    }
+    if (path.size() > 1 && path.back() == '/') path.pop_back();
+    for (size_t start = 1; start <= path.size();) {
+        auto end = path.find('/', start);
+        auto part = path.substr(start, end - start);
+        if (part.empty() || part == "." || part == ".." || part.size() >= 128) return false;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return Utf8::valid(path);
+}
+
+bool parse_offer(const X11Backend::SelectionData &data, unsigned long &transaction,
+                 file_version_t &version, bool &cut, std::string &path) {
+    const auto &bytes = data.bytes;
+    if (bytes.find('\0') != std::string::npos) return false;
+    size_t pos = 0;
+    auto line = [&]() {
+        size_t end = bytes.find('\n', pos);
+        auto value = bytes.substr(pos, end - pos);
+        pos = end == std::string::npos ? bytes.size() : end + 1;
+        if (!value.empty() && value.back() == '\r') value.pop_back();
+        return value;
+    };
+    // v1: transaction, filesystem, inode, generation, changes (decimal
+    // lines), followed by the GNOME action and URI. Never downgrade on error.
+    if (data.format == private_files) {
+        for (auto *field : {&transaction, &version.filesystem, &version.inode, &version.generation, &version.changes}) {
+            auto number = line();
+            if (number.empty() || number.size() > 20) return false;
+            *field = 0;
+            for (char c : number) {
+                unsigned digit = c - '0';
+                if (digit > 9 || *field > (~0UL - digit) / 10) return false;
+                *field = *field * 10 + digit;
+            }
+        }
+        if (!transaction || !version.filesystem) return false;
+    }
+    if (data.format != uri_list) {
+        auto action = line();
+        if (action != "copy" && action != "cut") return false;
+        cut = action == "cut";
+    }
+    // The file view is single-select. Don't silently truncate a multi-file cut.
+    while (pos < bytes.size()) {
+        auto uri = line();
+        if (uri.empty() || (data.format == uri_list && uri.front() == '#')) continue;
+        if (!path.empty() || !local_path(uri, path)) return false;
+    }
+    return !path.empty();
+}
+
+bool same_version(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem == b.filesystem && a.inode == b.inode &&
+           a.generation == b.generation && a.changes == b.changes;
+}
+
+bool directory_version(const std::string &path, file_version_t &version) {
+    int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return false;
+    int rc = fversion(fd, &version);
+    int error = errno;
+    if (close(fd) && !rc) return false;
+    if (rc) errno = error;
+    return !rc;
+}
 
 std::string lower(std::string text) {
     for (auto &character : text) character = static_cast<char>(tolower(static_cast<unsigned char>(character)));
@@ -467,6 +580,7 @@ bool SzponterWindow::load_directory(const std::string &path, bool preserve_searc
         update();
         return false;
     }
+    if (!same_dir) ++navigation_;
     current_path_ = target;
     files_.swap(entries);
     error_.clear();
@@ -665,8 +779,8 @@ void SzponterWindow::create_folder() {
         return;
     }
     if (name_edit_is_paste_) {
-        paste_clipboard(name);
         toggle_new_folder(false);
+        paste_clipboard(name);
         return;
     }
     std::string full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
@@ -700,7 +814,7 @@ void SzponterWindow::begin_name_edit(const FileItem *item, bool paste) {
         new_folder_name_->set_text(item->name);
         create_folder_btn_->set_text("Rename");
     } else {
-        new_folder_name_->set_text(clipboard_source_.substr(clipboard_source_.find_last_of('/') + 1));
+        new_folder_name_->set_text(conflict_.path.substr(conflict_.path.find_last_of('/') + 1));
         create_folder_btn_->set_text("Paste");
     }
     creating_folder_ = true;
@@ -716,66 +830,126 @@ void SzponterWindow::finish_name_edit() {
     if (creating_folder_) create_folder();
 }
 
-void SzponterWindow::copy_selected(bool cut) {
-    FileItem item;
-    if (!selected_item(item)) return;
-    struct stat st{};
-    if (lstat(item.full_path.c_str(), &st) != 0) {
-        error_ = "Could not inspect \"" + item.name + "\": " + strerror(errno);
-        update(status_);
-        return;
-    }
-    clipboard_source_ = item.full_path;
-    clipboard_device_ = st.st_dev;
-    clipboard_inode_ = st.st_ino;
-    clipboard_cut_ = cut;
-    clipboard_valid_ = true;
-    error_ = cut ? "Cut: " + item.name : "Copied: " + item.name;
+SzponterWindow::~SzponterWindow() {
+    waiting_ = false;
+    X11Backend::instance().cancel_pastes(this);
+}
+
+void SzponterWindow::paste_status(const std::string &message) {
+    error_ = message;
     update(status_);
 }
 
+void SzponterWindow::copy_selected(bool cut) {
+    FileItem item;
+    if (!selected_item(item)) return paste_status("Select a file or folder first.");
+    file_version_t v{};
+    if (szpont_lversion(item.full_path.c_str(), &v))
+        return paste_status("Could not inspect " + item.name + ": " + strerror(errno));
+    static unsigned long serial = static_cast<unsigned long>(getpid()) << 32;
+    auto uri = file_uri(item.full_path);
+    auto action = (cut ? "cut\n" : "copy\n") + uri;
+    auto offer = std::to_string(++serial) + "\n" + std::to_string(v.filesystem) + "\n" +
+                 std::to_string(v.inode) + "\n" + std::to_string(v.generation) + "\n" +
+                 std::to_string(v.changes) + "\n" + action;
+    auto status = (cut ? "Cut: " : "Copied: ") + item.name;
+    auto cleared = [this, cut, status, folder = current_path_, source = item.full_path, v] {
+        if (folder != current_path_) return;
+        file_version_t current{};
+        if (cut && (szpont_lversion(source.c_str(), &current) || !same_version(current, v))) {
+            auto previous = error_;
+            if (!load_directory(current_path_, true)) return;
+            error_ = previous;
+        }
+        if (error_ == status) error_.clear();
+        update(status_);
+    };
+    if (!X11Backend::instance().copy_data(backend_handle(),
+            {{private_files, offer}, {gnome_files, action}, {uri_list, uri + "\r\n"}}, cleared))
+        return paste_status("Could not acquire the X11 clipboard.");
+    paste_status(status);
+}
+
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
-    if (!clipboard_valid_) return;
-    struct stat source_stat{};
-    if (lstat(clipboard_source_.c_str(), &source_stat) != 0 || source_stat.st_dev != clipboard_device_ || source_stat.st_ino != clipboard_inode_) {
-        load_directory(current_path_, true);
-        error_ = "Conflict: the source changed or disappeared.";
-        clipboard_valid_ = false;
-        update(status_);
-        return;
+    if (waiting_ || creating_folder_ || dialog_->is_visible() || chooser_->is_visible()) return;
+    Paste request;
+    if (!requested_name.empty()) request = conflict_;
+    else {
+        request.navigation = navigation_;
+        if (!directory_version(current_path_, request.directory))
+            return paste_status(std::string("Cannot inspect destination: ") + strerror(errno));
     }
-    std::string name = requested_name.empty() ? clipboard_source_.substr(clipboard_source_.find_last_of('/') + 1) : trim(requested_name);
-    if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) {
-        error_ = "Invalid destination name.";
-        update(status_);
-        return;
-    }
+    waiting_ = true;
+    paste_btn_->set_enabled(false);
+    paste_status("Reading file clipboard…");
+    X11Backend::instance().paste_data(backend_handle(), {private_files, gnome_files, uri_list},
+        [this, request, requested_name](std::optional<X11Backend::SelectionData> data) {
+            if (!waiting_) return;
+            waiting_ = false;
+            paste_btn_->set_enabled(true);
+            if (!data) return paste_status("No file selection, owner changed or clipboard timed out.");
+            receive_paste(request, requested_name, *data);
+        }, this);
+}
+
+void SzponterWindow::receive_paste(Paste request, const std::string &requested_name,
+                                   const X11Backend::SelectionData &data) {
+    if (request.navigation != navigation_ || creating_folder_ || dialog_->is_visible() || chooser_->is_visible())
+        return paste_status("Paste cancelled: the active folder or dialog changed.");
+    Paste offer;
+    offer.navigation = request.navigation;
+    offer.owner = data.owner;
+    if (!parse_offer(data, offer.transaction, offer.source, offer.cut, offer.path))
+        return paste_status("Invalid file clipboard. Select one local file or folder.");
+    file_version_t actual{};
+    if (szpont_lversion(offer.path.c_str(), &actual))
+        return paste_status(std::string("Source unavailable: ") + strerror(errno));
+    if (offer.transaction && !same_version(offer.source, actual))
+        return paste_status("Conflict: the selected source changed or was replaced.");
+    offer.source = actual;
+    if (request.owner && (request.owner != offer.owner || request.transaction != offer.transaction ||
+        request.path != offer.path || request.cut != offer.cut || !same_version(request.source, actual)))
+        return paste_status("Paste cancelled: clipboard or source changed while choosing a name.");
+    if (!directory_version(current_path_, offer.directory))
+        return paste_status(std::string("Destination unavailable: ") + strerror(errno));
+    // Other entries may change during a name conflict; bind the directory
+    // identity here and its current change counter at publication.
+    request.directory.changes = offer.directory.changes;
+    if (!same_version(request.directory, offer.directory))
+        return paste_status("Paste cancelled: destination folder was replaced.");
+    auto name = requested_name.empty() ? offer.path.substr(offer.path.find_last_of('/') + 1) : requested_name;
     std::string destination = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
-    struct stat existing{};
-    if (lstat(destination.c_str(), &existing) == 0) {
+    if (name.size() >= 128 || destination.size() >= 256)
+        return paste_status("Destination name or path is too long.");
+    auto conflict = [&] {
+        conflict_ = offer;
         load_directory(current_path_, true);
         dialog_->present("Name conflict", "Choose a new name for " + name, "Choose name", [this]() { begin_name_edit(nullptr, true); });
-        return;
+    };
+    struct stat existing{};
+    if (lstat(destination.c_str(), &existing) == 0) return conflict();
+    if (errno != ENOENT) return paste_status(std::string("Cannot check destination: ") + strerror(errno));
+    auto &backend = X11Backend::instance();
+    if (offer.cut ? !backend.begin_cut(backend_handle(), offer.owner) : !backend.selection_current(offer.owner)) {
+        return paste_status("Clipboard changed or another move is in progress.");
     }
-    error_ = clipboard_cut_ ? "Moving…" : "Copying…";
-    update(status_);
-    auto result = clipboard_cut_ ? FileOperations::move(clipboard_source_, destination)
-                                 : FileOperations::copy(clipboard_source_, destination);
+    paste_status(offer.cut ? "Moving…" : "Copying…");
+    auto result = FileOperations::transfer(offer.path, destination, {offer.source, offer.directory, offer.cut});
+    if (offer.cut) backend.end_cut(backend_handle(), offer.owner, result.published);
+    if (!result.published && result.error == EEXIST && !lstat(destination.c_str(), &existing)) return conflict();
     if (!result.ok) {
         bool refreshed = load_directory(current_path_, true);
         if (result.published) {
-            clipboard_valid_ = false;
             if (refreshed) update_filter(name);
-            error_ = clipboard_cut_ ? "Copy published; source removal incomplete: "
+            error_ = offer.cut ? "Destination published; check source and destination: "
                                     : "Copy published; durability uncertain: ";
-        } else if (result.conflict) error_ = "Conflict; copy not published: ";
-        else error_ = clipboard_cut_ ? "Move failed: " : "Copy failed: ";
+        } else if (result.conflict) error_ = "Conflict; destination not published: ";
+        else error_ = offer.cut ? "Move failed: " : "Copy failed: ";
         error_ += result.detail;
         if (!refreshed) error_ += "; refresh failed";
         update(status_);
         return;
     }
-    if (clipboard_cut_) clipboard_valid_ = false;
     error_.clear();
     if (load_directory(current_path_, true)) update_filter(name);
 }

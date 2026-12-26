@@ -558,7 +558,7 @@ static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_n
     if (file2) spinlock_acquire(&file2->lock);
     if (guard) {
         if (!vfs_version_matches(&src->version, &guard->source) || (!guard->tree && src->node.nlink != 1) ||
-            (guard->parent.filesystem && !vfs_version_matches(&old_p->version, &guard->parent)) ||
+            (guard->parent.filesystem && !vfs_version_matches(&new_p->version, &guard->parent)) ||
             (guard->epoch && guard->epoch != vfs_epoch()) ||
             (new_name && !(flags & RENAME_NOREPLACE) &&
              (!dest || !vfs_version_matches(&dest->version, &guard->destination)))) {
