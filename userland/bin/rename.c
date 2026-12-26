@@ -1,10 +1,13 @@
 /* (C) Copyright by Szpont Industries. All rights reserved. */
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#define RETRY(call) ({ int rc_; do { rc_ = (call); } while (rc_ < 0 && errno == EINTR); rc_; })
 
 static int durable_rename(const char *old, const char *new) {
     const char *src = strrchr(old, '/');
@@ -21,38 +24,75 @@ static int durable_rename(const char *old, const char *new) {
         perror("rename: directory path");
         return 1;
     }
-    int dir = open(parent, O_RDONLY | O_DIRECTORY);
+    /* Keep one snapshot across lookup, source writeback and publication. */
+    unsigned long epoch = szpont_tree_epoch();
+    int dir = RETRY(open(parent, O_RDONLY | O_DIRECTORY));
     if (dir < 0) perror("rename: open directory");
     free(parent);
     if (dir < 0) return 1;
 
-    int failed = 1;
-    int file = open(old, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    int failed = 1, published = 0, file = -1;
+    file_version_t directory, source, target;
+    const file_version_t *expected = &target;
+    struct stat st;
+    if (RETRY(fversion(dir, &directory)) < 0) {
+        perror("rename: directory version");
+        goto out;
+    }
+    file = RETRY(openat(dir, old + prefix, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
     if (file < 0) {
         perror("rename: open source");
-    } else {
-        struct stat st;
-        if (fstat(file, &st) < 0) perror("rename: stat source");
-        else if (!S_ISREG(st.st_mode)) fprintf(stderr, "rename: source is not a regular file\n");
-        else if (fsync(file) < 0) perror("rename: fsync source");
-        else failed = 0;
-        if (close(file) < 0) {
-            perror("rename: close source");
-            failed = 1;
+        goto out;
+    }
+    if (RETRY(fstat(file, &st)) < 0) {
+        perror("rename: stat source");
+        goto out;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        fprintf(stderr, "rename: source is not a regular file\n");
+        goto out;
+    }
+    if (RETRY(fversion(file, &source)) < 0) {
+        perror("rename: source version");
+        goto out;
+    }
+    if (RETRY(szpont_lversion(new, &target)) < 0) {
+        if (errno != ENOENT) {
+            perror("rename: target version");
+            goto out;
         }
+        expected = NULL; /* Require absence atomically, even after EINTR. */
     }
-    if (!failed && rename(old, new) < 0) {
-        perror("rename: replace");
-        failed = 1;
+    if (RETRY(fsync(file)) < 0) {
+        perror("rename: fsync source");
+        goto out;
     }
-    if (!failed && fsync(dir) < 0) {
+    if (RETRY(szpont_publish_sibling(old, new, &source, expected, &directory, epoch)) < 0) {
+        if (errno == EAGAIN || errno == EEXIST || errno == ENOENT || errno == ENOTDIR || errno == ELOOP)
+            perror("rename: conflict before publication");
+        else
+            perror("rename: publish");
+        goto out;
+    }
+    published = 1;
+    if (RETRY(fsync(dir)) < 0) {
         perror("rename: fsync directory");
+        goto out;
+    }
+    failed = 0;
+
+out:
+    /* close consumes the descriptor even when it reports an error. */
+    if (file >= 0 && close(file) < 0) {
+        perror("rename: close source");
         failed = 1;
     }
     if (close(dir) < 0) {
         perror("rename: close directory");
         failed = 1;
     }
+    if (published && failed)
+        fprintf(stderr, "rename: published, but durability unconfirmed; do not retry rename\n");
     return failed;
 }
 
