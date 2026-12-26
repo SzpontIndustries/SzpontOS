@@ -34,6 +34,7 @@
 #include <elf.h>
 #include <crypt.h>
 #include "../szpontinstall/install_boot.h"
+#include "../szpontinstall/install_gpt_disk.h"
 #include "../szpontinstall/install_crc32.h"
 #include <linux/szpont_block.h>
 #include "../login_session.h"
@@ -213,6 +214,8 @@ struct boot_plan {
     install_volumes_t volumes;
     struct stat init;
     char runtime_pin[65];
+    uint8_t gpt[32];
+    bool gpt_pinned;
     account_state_t accounts;
     unsigned char journal[32];
     unsigned char backup[32];
@@ -237,26 +240,66 @@ static bool valid_devices(struct root_device d) {
 
 /* The installer owns the alignment slot immediately before its 1 MiB ESP.
  * A published marker alone cannot supersede an unfinished disk operation. */
-static bool check_transaction(const struct boot_plan *p) {
+static bool check_transaction(struct boot_plan *p) {
     const struct root_entry *root = p->snapshot;
     while (root && strcmp(root->name, p->devices.path + 5)) root = root->next;
     if (!root) return reject_boot("GPT", "lost root partition");
+    const struct root_entry *disk = NULL, *parts[3] = {0};
     for (const struct root_entry *e = p->snapshot; e; e = e->next) {
-        if (strcmp(e->parent, root->parent) || e->number != 1 || e->start != 2048 || e == root) continue;
-        char path[sizeof(p->devices.path)];
-        snprintf(path, sizeof(path), "/dev/%s", root->parent);
-        int fd = open(path, O_RDONLY | O_NOFOLLOW);
-        if (fd < 0) return reject_boot(path, strerror(errno));
-        unsigned char record[SZPONT_REINSTALL_JOURNAL_BYTES];
-        ssize_t n = pread(fd, record, sizeof(record), e->start * 512 - sizeof(record));
-        if (close(fd) || n != sizeof(record)) return reject_boot(path, "installer journal I/O error");
-        if (!memcmp(record + 32, SZPONT_FRESH_MAGIC, 8) || !memcmp(record + 32, "SZKEEP02", 8) ||
-            !memcmp(record + 32, "SZDONE02", 8)) return reject_boot(path, "interrupted installation transaction");
-        for (size_t i = 0; i < sizeof(record); ++i)
-            if (record[i]) return reject_boot(path, "invalid installation journal");
-        return true;
+        if (e->table && !strcmp(e->name, root->parent)) disk = e;
+        if (strcmp(e->parent, root->parent)) continue;
+        if (!e->number || e->number > 3 || parts[e->number - 1])
+            return reject_boot("installer journal", "ambiguous partition layout");
+        parts[e->number - 1] = e;
     }
-    return !p->options.rescue || reject_boot("GPT", "cannot locate installer transaction slot");
+    if (!disk || !parts[0] || parts[0] == root || parts[0]->start != 2048)
+        return reject_boot("installer journal", "cannot locate installer transaction slot");
+    if (parts[1] != root || (p->root_mounted &&
+        strcasecmp(parts[2] ? parts[2]->uuid : "", p->identity.home)))
+        return reject_boot("GPT", "root or home partition mismatch");
+
+    /* sysfs sizes are in 512-byte units, GPT uses logical sectors. */
+    inventory_read_t scan = {0};
+    uint64_t sector = decimal(attribute(disk->name, "queue/logical_block_size", &scan).text, 4096);
+    if (scan.failed || !sector) return reject_boot("GPT", "cannot read logical sector size");
+    layout_options_t options = {.root_mib = root->size / 2048, .separate_home = parts[2] != NULL};
+    layout_t plan;
+    if (install_plan_layout(sector, disk->size * 512 / sector, options, &plan) ||
+        plan.total * sector != disk->size * 512)
+        return reject_boot("GPT", "disk geometry mismatch");
+    const uint64_t bounds[] = {plan.esp_start, plan.root_start, plan.root_end, plan.home_end};
+    unsigned count = plan.home_end ? 3 : 2;
+    for (unsigned i = 0; i < count; ++i) {
+        if (parts[i]->start * 512 != bounds[i] * sector ||
+            parts[i]->size * 512 != (bounds[i+1] - bounds[i]) * sector)
+            return reject_boot("GPT", "partition geometry mismatch");
+    }
+
+    char path[sizeof(p->devices.path)];
+    snprintf(path, sizeof(path), "/dev/%s", disk->name);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return reject_boot("GPT and installer journal I/O", strerror(errno));
+    uint8_t metadata[INSTALL_GPT_MAX], record[SZPONT_REINSTALL_JOURNAL_BYTES], digest[32];
+    const char *error = install_read_gpt(fd, plan, metadata);
+    bool read_slot = !error && install_read_region(fd, plan.esp_start * sector - sizeof(record), record, sizeof(record));
+    int closed = close(fd);
+    if (error) return reject_boot("GPT", error);
+    if (!read_slot || closed) return reject_boot(path, "installer journal I/O error");
+    for (unsigned i = 0; i < count; ++i) {
+        char uuid[37];
+        if (!partition_guid(uuid, plan, metadata, i) || strcasecmp(uuid, parts[i]->uuid))
+            return reject_boot("GPT", "published PARTUUID mismatch");
+    }
+    if (!install_gpt_digest(plan, metadata, digest)) return reject_boot("GPT", "cannot compute identity");
+    if (p->gpt_pinned && memcmp(digest, p->gpt, sizeof(digest)))
+        return reject_boot("GPT", "disk identity changed during inspection");
+    if (!memcmp(record + 32, SZPONT_FRESH_MAGIC, 8) || !memcmp(record + 32, "SZKEEP02", 8) ||
+        !memcmp(record + 32, "SZDONE02", 8)) return reject_boot(path, "interrupted installation transaction");
+    for (size_t i = 0; i < sizeof(record); ++i)
+        if (record[i]) return reject_boot(path, "invalid installation journal");
+    memcpy(p->gpt, digest, sizeof(digest));
+    p->gpt_pinned = true;
+    return true;
 }
 
 static bool check_identity(struct boot_plan *p, bool initial) {
@@ -423,22 +466,29 @@ static bool core_ready(const char *root, const struct runtime_view *view, bool s
     return true;
 }
 
-static bool inspect_runtime(struct boot_plan *p, bool initial) {
+/* Even offline repair requires the binding. Only the executable and session
+ * checks below may fail without invalidating a diagnostic inspection. */
+static bool check_binding(struct boot_plan *p, bool initial, struct runtime_view *view) {
+    char pin[65];
+    if (!load_runtime("/newroot/" INSTALL_BINDING_PATH, &p->identity.volumes, view, pin) ||
+        (!initial && strcmp(pin, p->runtime_pin))) return reject_boot(INSTALL_BINDING_PATH, "invalid or changed runtime identity");
+    if (view->length && (!p->gpt_pinned || memcmp(view->record.runtime.source.boot.gpt, p->gpt, sizeof(p->gpt))))
+        return reject_boot("GPT", "disk identity mismatch with installed boot binding");
+    strcpy(p->runtime_pin, pin);
+    return true;
+}
+
+static bool inspect_runtime(struct boot_plan *p, bool initial, const struct runtime_view *view) {
     bool probe_desktop = initial || p->login == LOGIN_DESKTOP;
     p->login = LOGIN_UNAVAILABLE;
     struct stat st;
-    struct runtime_view view = {0};
-    char pin[65];
-    if (!load_runtime("/newroot/" INSTALL_BINDING_PATH, &p->identity.volumes, &view, pin) ||
-        (!initial && strcmp(pin, p->runtime_pin))) return reject_boot(INSTALL_BINDING_PATH, "invalid or changed runtime identity");
-    strcpy(p->runtime_pin, pin);
     if (lstat("/newroot/bin", &st)) return reject_boot("/bin", strerror(errno));
     if (!valid_boot_directory_metadata(&st)) return reject_boot("/bin", "invalid metadata");
     if (lstat("/newroot/bin/init", &st)) return reject_boot("/bin/init", strerror(errno));
     if (!S_ISREG(st.st_mode) || !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size))
         return reject_boot("/bin/init", "invalid metadata");
     if (access("/newroot/bin/init", X_OK)) return reject_boot("/bin/init", strerror(errno));
-    if (!core_ready("/newroot", &view, true)) return false;
+    if (!core_ready("/newroot", view, true)) return false;
     if (!initial && (p->init.st_ino != st.st_ino || p->init.st_size != st.st_size || p->init.st_mode != st.st_mode))
         return reject_boot("/bin/init", "changed during inspection");
     p->init = st;
@@ -453,9 +503,9 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
     if (check_run() || access("/run", W_OK | X_OK)) return reject_boot("/run", "unsafe or unwritable session directory");
     if (initial && !inspect_terminals()) return false;
     p->login = LOGIN_TEXT;
-    bool desktop = view.length ? view.record.runtime.source.boot.profile == PROFILE_DESKTOP :
+    bool desktop = view->length ? view->record.runtime.source.boot.profile == PROFILE_DESKTOP :
                    !lstat("/newroot/usr/bin/startx", &st);
-    if (probe_desktop && !p->options.text && desktop && desktop_ready("/newroot", &view)) p->login = LOGIN_DESKTOP;
+    if (probe_desktop && !p->options.text && desktop && desktop_ready("/newroot", view)) p->login = LOGIN_DESKTOP;
     return true;
 }
 
@@ -556,10 +606,11 @@ static bool inspect_boot(struct boot_plan *p, bool diagnostic) {
     unsigned flags = MS_RDONLY | (p->options.readonly ? 0 : SZPONT_MS_BOOT_STAGE);
     if (mount(p->devices.path, "/newroot", "ext2", flags, NULL)) return reject_boot("mount root", strerror(errno));
     p->root_mounted = true;
-    if (!check_identity(p, true) || !check_volumes(p, true)) return false;
+    struct runtime_view view = {0};
+    if (!check_identity(p, true) || !check_volumes(p, true) || !check_binding(p, true, &view)) return false;
     /* Offline account repair runs entirely from initramfs. Runtime damage
      * blocks handoff, but must not prevent diagnosis or recovery. */
-    if (!inspect_runtime(p, true) && !diagnostic) return false;
+    if (!inspect_runtime(p, true, &view) && !diagnostic) return false;
     if (*p->identity.home) {
         struct stat st;
         if (lstat("/newroot/home", &st)) return reject_boot("/home", strerror(errno));
@@ -581,13 +632,16 @@ static bool inspect_boot(struct boot_plan *p, bool diagnostic) {
 }
 
 static bool current_plan(struct boot_plan *p) {
-    return check_identity(p, false) && inspect_runtime(p, false) && inspect_accounts(p, false, false) && check_volumes(p, false);
+    struct runtime_view view = {0};
+    return check_identity(p, false) && check_binding(p, false, &view) && inspect_runtime(p, false, &view) &&
+           inspect_accounts(p, false, false) && check_volumes(p, false);
 }
 
 static bool enable_writes(struct boot_plan *p, bool home) {
     if (mount(NULL, "/newroot", NULL, MS_REMOUNT, NULL)) return reject_boot("enable root writes", strerror(errno));
     if (home && p->home_mounted) {
-        if (!check_identity(p, false) || !check_volumes(p, false)) return false;
+        struct runtime_view view = {0};
+        if (!check_identity(p, false) || !check_binding(p, false, &view) || !check_volumes(p, false)) return false;
         if (mount(NULL, "/newroot/home", NULL, MS_REMOUNT, NULL)) return reject_boot("enable home writes", strerror(errno));
     }
     return true;
@@ -609,7 +663,9 @@ static bool prepare_boot(struct boot_plan *p) {
 }
 
 static bool current_repair(struct boot_plan *p) {
-    return check_identity(p, false) && inspect_accounts(p, false, true) && check_volumes(p, false);
+    struct runtime_view view = {0};
+    return check_identity(p, false) && check_binding(p, false, &view) &&
+           inspect_accounts(p, false, true) && check_volumes(p, false);
 }
 
 static bool repair_accounts(struct boot_plan *p, bool restore) {
@@ -819,6 +875,7 @@ static void boot_system_root(char *argv[]) {
             phase = ROLLBACK;
             if (!inspect_boot(&plan, repair || action == CHECK)) break;
             if (pinned && (strcmp(previous.options.partuuid, plan.options.partuuid) ||
+                           memcmp(previous.gpt, plan.gpt, sizeof(plan.gpt)) ||
                            strcmp(previous.identity.home, plan.identity.home) ||
                            memcmp(&previous.volumes, &plan.volumes, sizeof(plan.volumes)) ||
                            strcmp(previous.runtime_pin, plan.runtime_pin) || previous.accounts != plan.accounts || memcmp(previous.journal, plan.journal, 32) ||

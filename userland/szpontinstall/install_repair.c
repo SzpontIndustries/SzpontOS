@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_repair.h"
+#include "install_gpt_disk.h"
 #include "install_recovery.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -9,28 +10,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static bool read_region(int fd, off_t at, uint8_t *out, size_t size) {
-    while (size) {
-        ssize_t n = pread(fd, out, size, at);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0 || (size_t)n > size) return false;
-        out += n;
-        at += n;
-        size -= n;
-    }
-    return true;
-}
-
 const char *install_repair_read_gpt(int fd, layout_t p, uint8_t metadata[INSTALL_GPT_MAX]) {
-    struct stat st;
-    if (!install_layout_valid(p) || p.total > INT64_MAX / p.sector || fstat(fd, &st) ||
-        !S_ISBLK(st.st_mode) || st.st_size != (off_t)(p.total * p.sector)) return "Invalid disk geometry";
-    size_t primary = p.usable_start * p.sector;
-    size_t backup = (p.total - p.usable_end) * p.sector;
-    if (!read_region(fd, 0, metadata, primary) ||
-        !read_region(fd, p.usable_end * p.sector, metadata + primary, backup))
-        return "Cannot read both GPT copies";
-    return install_gpt_validate(p, metadata, primary + backup);
+    return install_read_gpt(fd, p, metadata);
 }
 
 static install_error_t repair_reserved(const install_repair_t *op, int fd, const esp_image_t *image) {

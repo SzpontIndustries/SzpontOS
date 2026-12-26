@@ -13,6 +13,7 @@
 #include "install_inventory.h"
 #include "../install_commit.h"
 #include "install_boot.h"
+#include "install_gpt_disk.h"
 #include "install_repair.h"
 #include "install_reinstall.h"
 #include "install_recovery.h"
@@ -177,14 +178,6 @@ static const char *check_disk(const device_t *d, bool inspect, install_refusal_t
 static const char *plan_layout(const device_t *d, layout_options_t options, layout_t *plan, install_refusal_t *refusal) {
     const char *error = check_disk(d, false, refusal);
     return error ? error : install_plan_layout(d->sector, d->size / (d->sector / 512), options, plan);
-}
-
-static bool partition_guid(char uuid[37], layout_t plan, const uint8_t *metadata, unsigned index) {
-    /* Unique GUID at byte 16 of each primary GPT entry, in EFI byte order. */
-    const uint8_t *g = metadata + 2 * plan.sector + 128 * index + 16;
-    int n = snprintf(uuid, 37, "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-                     g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
-    return n == 36 && valid_uuid(uuid, index + 1, "gpt");
 }
 
 typedef struct {

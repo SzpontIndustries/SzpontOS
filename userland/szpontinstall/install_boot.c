@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_boot.h"
+#include "install_gpt_disk.h"
 #include "install_crc32.h"
 #include <crypt.h>
 #include <errno.h>
@@ -150,8 +151,7 @@ bool install_boot_bind(const install_boot_t *boot, layout_t plan, const uint8_t 
     if (!boot || !install_layout_valid(plan) || profile > 1) return false;
     *binding = (install_binding_t){.version = "SZBIND01", .profile = profile};
     memcpy(binding->assets, boot->identity, sizeof(binding->assets));
-    size_t bytes = (plan.usable_start + plan.total - plan.usable_end) * plan.sector;
-    return !blake2b256(binding->gpt, metadata, bytes) &&
+    return install_gpt_digest(plan, metadata, binding->gpt) &&
            !blake2b256(binding->checksum, binding, offsetof(install_binding_t, checksum));
 }
 
