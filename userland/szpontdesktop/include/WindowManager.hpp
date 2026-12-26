@@ -14,10 +14,22 @@ namespace SzpontDesktop {
 enum class Placement { Floating, Left, Right, Maximized, Fullscreen };
 enum class CloseRequest { Pending, Requested, Unsupported, Forced };
 
+struct NormalHints {
+    SzpontUI::Size minimum{1, 1};
+    SzpontUI::Size maximum{65535, 65535};
+    SzpontUI::Size base;
+    SzpontUI::Size increment{1, 1};
+    SzpontUI::Size aspect_base;
+    SzpontUI::Size min_aspect, max_aspect;
+
+    bool fixed() const { return minimum == maximum; }
+};
+
 struct ClientWindow {
     Window client{None};
     Window frame{None};
-    SzpontUI::Rect geometry;
+    SzpontUI::Rect geometry; // Frame origin, client dimensions.
+    NormalHints hints;
     SzpontUI::Rect saved;
     Placement placement{Placement::Floating};
     bool minimized{false};
@@ -61,6 +73,7 @@ private:
     void remove(ClientWindow &window, bool destroyed);
     void paint_frame(ClientWindow &window);
     void read_identity(ClientWindow &window);
+    void read_normal_hints(ClientWindow &window);
     void refresh_properties();
     void refresh_relationships();
     ClientWindow *active_target(ClientWindow *window) const;
@@ -69,7 +82,11 @@ private:
     bool read_window_relationship(ClientWindow &window, Atom property = None);
     void publish_state(const ClientWindow &window);
     void place(ClientWindow &window, Placement placement);
+    SzpontUI::Rect constrain(const ClientWindow &window, SzpontUI::Rect geometry,
+                             SzpontUI::Point edges = {}) const;
     void configure(ClientWindow &window, SzpontUI::Rect geometry);
+    void notify_geometry(const ClientWindow &window);
+    void move(ClientWindow &window, SzpontUI::Point origin);
     void focus_previous();
     void start_drag(ClientWindow &window, const XButtonEvent &event, bool resize);
     int title_height(const ClientWindow &window) const;
@@ -89,7 +106,7 @@ private:
     ClientWindow *dragging_{nullptr};
     SzpontUI::Point drag_start_;
     SzpontUI::Rect drag_origin_;
-    bool resizing_{false};
+    SzpontUI::Point resize_edges_; // -1: left/top, +1: right/bottom, 0: stationary.
     bool negotiating_{false};
     bool shape_{false};
     bool super_pressed_{false};

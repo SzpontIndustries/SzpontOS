@@ -39,6 +39,59 @@ int window_error(Display *display, XErrorEvent *event) {
 }
 
 unsigned long pixel(SzpontUI::Color color) { return color.to_argb() & 0xFFFFFF; }
+
+// A bounded lattice of client pixels. Prefer visible decorations over an
+// impossible minimum, and explicit bounds over a contradictory increment.
+struct SizeGrid {
+    int first, last, step;
+
+    SizeGrid(int minimum, int maximum, int base, int increment, int available)
+        : first(std::min(minimum, available)), last(std::min(maximum, available)), step(1) {
+        if (base > last) return;
+        int end = last - (last - base) % increment;
+        if (end < first && minimum > available && end > 0) first = end;
+        if (end < first) return;
+        first = std::max(first, base);
+        first = end - (end - first) / increment * increment;
+        last = end;
+        step = increment;
+    }
+
+    int floor(int value) const {
+        return first + (std::clamp(value, first, last) - first) / step * step;
+    }
+};
+
+Size fit_size(const NormalHints &h, Size wanted, Size available) {
+    SizeGrid widths(h.minimum.width, h.maximum.width, h.base.width, h.increment.width, available.width);
+    SizeGrid heights(h.minimum.height, h.maximum.height, h.base.height, h.increment.height, available.height);
+    Size snapped{widths.floor(wanted.width), heights.floor(wanted.height)};
+    if (h.min_aspect.is_empty()) return snapped;
+
+    // ICCCM subtracts only an explicit base for aspect ratios. Search one
+    // axis so even exact ratios on sparse, different grids can be satisfied.
+    Size best = snapped;
+    long long distance = -1;
+    for (int y = heights.first; y <= heights.last; y += heights.step) {
+        long long dy = y - h.aspect_base.height;
+        if (dy <= 0) continue;
+        long long low = h.aspect_base.width +
+            (dy * h.min_aspect.width + h.min_aspect.height - 1) / h.min_aspect.height;
+        long long high = h.aspect_base.width + dy * h.max_aspect.width / h.max_aspect.height;
+        if (low > widths.last || high < widths.first) continue;
+        int x = widths.floor(std::min<long long>(snapped.width, high));
+        if (x < low) x = widths.floor(static_cast<int>(low) - 1) + widths.step;
+        if (x > widths.last || x > high) continue;
+        long long dw = x - snapped.width, dh = y - snapped.height;
+        long long cost = dw * dw + dh * dh;
+        if (distance < 0 || cost < distance) {
+            best = {x, y};
+            distance = cost;
+            if (!cost) break;
+        }
+    }
+    return best; // No feasible aspect: keep bounds and grid.
+}
 }
 
 WindowManager::WindowManager(Display *display, int screen, Window root)
@@ -169,20 +222,7 @@ void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig 
                                   static_cast<unsigned long>(workarea.height)};
     XChangeProperty(display_, root_, atom("_NET_WORKAREA"), XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(area), 4);
-    for (auto &entry : clients_) {
-        if (entry->placement == Placement::Floating) {
-            auto geometry = entry->geometry;
-            int edges = 2 * border_thickness(*entry);
-            int top = edges + title_height(*entry);
-            geometry.width = std::min(geometry.width, workarea_.width - edges);
-            geometry.height = std::min(geometry.height, workarea_.height - top);
-            geometry.x = std::clamp(geometry.x, workarea_.x, workarea_.right() - geometry.width - edges);
-            geometry.y = std::clamp(geometry.y, workarea_.y, workarea_.bottom() - geometry.height - top);
-            configure(*entry, geometry);
-        } else {
-            place(*entry, entry->placement);
-        }
-    }
+    for (auto &entry : clients_) place(*entry, entry->placement);
     XFlush(display_);
 }
 
@@ -190,6 +230,36 @@ ClientWindow *WindowManager::find(Window id) const {
     for (auto &entry : clients_)
         if (entry->client == id || entry->frame == id) return entry.get();
     return nullptr;
+}
+
+void WindowManager::read_normal_hints(ClientWindow &window) {
+    auto &h = window.hints;
+    h = {};
+    XSizeHints raw{};
+    long supplied = 0;
+    if (!XGetWMNormalHints(display_, window.client, &raw, &supplied)) return;
+    const long flags = raw.flags & supplied;
+    if (flags & PMinSize) h.minimum = {std::max(1, raw.min_width), std::max(1, raw.min_height)};
+    if ((flags & PBaseSize) && raw.base_width >= 0 && raw.base_height >= 0) {
+        h.base = h.aspect_base = {raw.base_width, raw.base_height};
+        if (!(flags & PMinSize))
+            h.minimum = {std::max(1, raw.base_width), std::max(1, raw.base_height)};
+    } else if (flags & PMinSize) {
+        h.base = {raw.min_width, raw.min_height};
+    }
+    if (flags & PMaxSize) {
+        if (raw.max_width > 0) h.maximum.width = std::max(h.minimum.width, raw.max_width);
+        if (raw.max_height > 0) h.maximum.height = std::max(h.minimum.height, raw.max_height);
+    }
+    if (flags & PResizeInc) {
+        h.increment = {std::clamp(raw.width_inc, 1, 65536), std::clamp(raw.height_inc, 1, 65536)};
+    }
+    if ((flags & PAspect) && raw.min_aspect.x > 0 && raw.min_aspect.y > 0 &&
+        raw.max_aspect.x > 0 && raw.max_aspect.y > 0 &&
+        1LL * raw.min_aspect.x * raw.max_aspect.y <= 1LL * raw.max_aspect.x * raw.min_aspect.y) {
+        h.min_aspect = {raw.min_aspect.x, raw.min_aspect.y};
+        h.max_aspect = {raw.max_aspect.x, raw.max_aspect.y};
+    }
 }
 
 void WindowManager::read_identity(ClientWindow &window) {
@@ -293,23 +363,28 @@ ClientWindow *WindowManager::manage(Window id) {
     XSelectInput(display_, id, PropertyChangeMask | FocusChangeMask);
     read_identity(*entry);
     read_window_relationship(*entry);
+    read_normal_hints(*entry);
     const auto &theme = SzpontUI::current_theme();
     const int border = border_thickness(*entry);
     const int bar = title_height(*entry);
-    int width = std::min(attributes.width, std::max(80, workarea_.width - 2 * border));
-    int height = std::min(attributes.height, std::max(55, workarea_.height - bar - 2 * border));
     int offset = ui_px(16) * (static_cast<int>(clients_.size()) % 6);
-    int max_x = std::max(workarea_.x, workarea_.right() - width - 2 * border);
-    int max_y = std::max(workarea_.y, workarea_.bottom() - height - bar - 2 * border);
-    int x = std::min(max_x, std::max(workarea_.x, attributes.x) + offset);
-    int y = std::min(max_y, std::max(workarea_.y, attributes.y - bar) + offset);
-    if (entry->dialog) {
+    auto geometry = constrain(*entry, {std::max(workarea_.x, attributes.x - border) + offset,
+                                       std::max(workarea_.y, attributes.y - bar - border) + offset,
+                                       attributes.width, attributes.height});
+    const int frame_w = geometry.width + 2 * border;
+    const int frame_h = geometry.height + bar + 2 * border;
+    if (entry->dialog || entry->transient_for_id) {
         auto *owner = find(entry->transient_for_id);
-        const auto &area = owner ? owner->geometry : workarea_;
-        x = std::clamp(area.x + (area.width - width) / 2, workarea_.x, max_x);
-        y = std::clamp(area.y + (area.height - height - bar) / 2, workarea_.y, max_y);
+        auto area = owner ? owner->geometry : workarea_;
+        if (owner) {
+            area.width += 2 * border_thickness(*owner);
+            area.height += 2 * border_thickness(*owner) + title_height(*owner);
+        }
+        geometry.x = area.x + (area.width - frame_w) / 2;
+        geometry.y = area.y + (area.height - frame_h) / 2;
+        geometry = constrain(*entry, geometry);
     }
-    entry->frame = XCreateSimpleWindow(display_, root_, x, y, width + 2 * border, height + bar + 2 * border,
+    entry->frame = XCreateSimpleWindow(display_, root_, geometry.x, geometry.y, frame_w, frame_h,
                                        0, 0, pixel(theme.surface()));
     XSelectInput(display_, entry->frame, ExposureMask | ButtonPressMask | ButtonReleaseMask |
                  PointerMotionMask | SubstructureRedirectMask | SubstructureNotifyMask);
@@ -321,7 +396,7 @@ ClientWindow *WindowManager::manage(Window id) {
     auto *client = entry.get();
     clients_.push_back(std::move(entry));
     refresh_relationships();
-    configure(*client, {x, y, width, height});
+    configure(*client, geometry);
     XMapWindow(display_, id);
     XMapWindow(display_, client->frame);
     publish_state(*client);
@@ -336,11 +411,36 @@ int WindowManager::border_thickness(const ClientWindow &window) const {
     return window.placement == Placement::Fullscreen ? 0 : std::max(0, config_.border_width);
 }
 
+Rect WindowManager::constrain(const ClientWindow &window, Rect geometry, Point edges) const {
+    if (window.placement == Placement::Fullscreen) return {0, 0, size_.width, size_.height};
+    const int extra_w = 2 * border_thickness(window);
+    const int extra_h = extra_w + title_height(window);
+    Size available{std::max(1, workarea_.width - extra_w), std::max(1, workarea_.height - extra_h)};
+    if (window.placement == Placement::Left || window.placement == Placement::Right) {
+        int half = workarea_.width / 2;
+        int limit = (window.placement == Placement::Left ? half : workarea_.width - half) - extra_w;
+        if (limit >= window.hints.minimum.width) available.width = limit;
+    }
+    // Keep the opposite edge stationary even when the pointer leaves the work area.
+    if (edges.x < 0) available.width = std::max(1, geometry.right() - workarea_.x);
+    if (edges.x > 0) available.width = std::max(1, workarea_.right() - geometry.x - extra_w);
+    if (edges.y < 0) available.height = std::max(1, geometry.bottom() - workarea_.y);
+    if (edges.y > 0) available.height = std::max(1, workarea_.bottom() - geometry.y - extra_h);
+    auto size = fit_size(window.hints, geometry.size(), available);
+    if (edges.x < 0) geometry.x += geometry.width - size.width;
+    if (edges.y < 0) geometry.y += geometry.height - size.height;
+    geometry.width = size.width;
+    geometry.height = size.height;
+    const int max_x = std::max(workarea_.x, workarea_.right() - size.width - extra_w);
+    const int max_y = std::max(workarea_.y, workarea_.bottom() - size.height - extra_h);
+    geometry.x = window.placement == Placement::Right ? max_x : std::clamp(geometry.x, workarea_.x, max_x);
+    geometry.y = std::clamp(geometry.y, workarea_.y, max_y);
+    return geometry;
+}
+
 void WindowManager::configure(ClientWindow &window, Rect geometry) {
     const int bar = title_height(window);
     const int border = border_thickness(window);
-    geometry.width = std::max(1, geometry.width);
-    geometry.height = std::max(1, geometry.height);
     window.geometry = geometry;
     const int frame_w = geometry.width + 2 * border;
     const int frame_h = geometry.height + bar + 2 * border;
@@ -358,6 +458,20 @@ void WindowManager::configure(ClientWindow &window, Rect geometry) {
             XShapeCombineMask(display_, window.client, ShapeBounding, 0, 0, None, ShapeSet);
         }
     }
+    notify_geometry(window);
+    paint_frame(window);
+}
+
+void WindowManager::move(ClientWindow &window, Point origin) {
+    window.geometry = constrain(window, {origin, window.geometry.size()});
+    XMoveWindow(display_, window.frame, window.geometry.x, window.geometry.y);
+    notify_geometry(window);
+}
+
+void WindowManager::notify_geometry(const ClientWindow &window) {
+    const auto &geometry = window.geometry;
+    const int border = border_thickness(window);
+    const int bar = title_height(window);
     XEvent event{};
     event.xconfigure.type = ConfigureNotify;
     event.xconfigure.display = display_;
@@ -367,7 +481,6 @@ void WindowManager::configure(ClientWindow &window, Rect geometry) {
     event.xconfigure.width = geometry.width;
     event.xconfigure.height = geometry.height;
     XSendEvent(display_, window.client, False, StructureNotifyMask, &event);
-    paint_frame(window);
 }
 
 void WindowManager::paint_frame(ClientWindow &window) {
@@ -418,6 +531,7 @@ void WindowManager::paint_frame(ClientWindow &window) {
             Symbol::Minimize
         };
         for (int i = 0; i < 3; ++i) {
+            if (i == 1 && window.hints.fixed()) continue;
             int left = border + width - (i + 1) * cell;
             SzpontUI::draw_symbol(painter, controls[i], {left + offset, border + (bar - icon) / 2, icon, icon},
                                  i == 0 && active ? theme.danger() : theme.text_secondary());
@@ -474,6 +588,11 @@ void WindowManager::refresh_properties() {
 }
 
 void WindowManager::place(ClientWindow &window, Placement placement) {
+    if (dragging_ == &window) {
+        XUngrabPointer(display_, CurrentTime);
+        dragging_ = nullptr;
+    }
+    if (window.hints.fixed() && placement != Placement::Fullscreen) placement = Placement::Floating;
     if (window.placement == Placement::Floating && placement != Placement::Floating)
         window.saved = window.geometry;
     auto previous = window.placement;
@@ -492,9 +611,8 @@ void WindowManager::place(ClientWindow &window, Placement placement) {
         geometry.width -= border_thickness(window) * 2;
         geometry.height -= border_thickness(window) * 2 + title_height(window);
     }
-    configure(window, geometry);
-    publish_state(window);
-    XFlush(display_);
+    configure(window, constrain(window, geometry));
+    if (previous != placement) publish_state(window);
 }
 
 void WindowManager::raise_family(ClientWindow *window) {
@@ -686,20 +804,30 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
 }
 
 void WindowManager::start_drag(ClientWindow &window, const XButtonEvent &event, bool resize) {
-    if (window.placement == Placement::Fullscreen) return;
+    if (window.placement == Placement::Fullscreen || (resize && window.hints.fixed())) return;
+    Point edges;
+    if (resize) {
+        if (event.window == root_) edges = {1, 1}; // Alt + right button
+        else {
+            int border = border_thickness(window);
+            int x = event.x - border, y = event.y - border;
+            edges.x = x < 0 ? -1 : x >= window.geometry.width ? 1 : 0;
+            edges.y = y < 0 ? -1 : y >= window.geometry.height + title_height(window) ? 1 : 0;
+            if (edges == Point{}) return;
+        }
+    }
     int delta = event.x_root - window.geometry.x;
     if (window.placement != Placement::Floating) {
         place(window, Placement::Floating);
         if (!resize) {
-            window.geometry.x = event.x_root - std::clamp(delta, 8, std::max(8, window.geometry.width - 30));
-            window.geometry.y = std::max(workarea_.y, event.y_root - ui_px(15));
-            XMoveWindow(display_, window.frame, window.geometry.x, window.geometry.y);
+            move(window, {event.x_root - std::clamp(delta, 8, std::max(8, window.geometry.width - 30)),
+                          event.y_root - ui_px(15)});
         }
     }
     if (XGrabPointer(display_, root_, False, ButtonReleaseMask | PointerMotionMask, GrabModeAsync,
                      GrabModeAsync, None, None, CurrentTime) != GrabSuccess) return;
     dragging_ = &window;
-    resizing_ = resize;
+    resize_edges_ = edges;
     drag_start_ = {event.x_root, event.y_root};
     drag_origin_ = window.geometry;
 }
@@ -723,10 +851,10 @@ bool WindowManager::handle_event(const XEvent &event) {
                 auto bounds = window->geometry;
                 if (request.value_mask & CWWidth) bounds.width = request.width;
                 if (request.value_mask & CWHeight) bounds.height = request.height;
-                if (request.value_mask & CWX) bounds.x = request.x;
-                if (request.value_mask & CWY) bounds.y = std::max(workarea_.y, request.y - title_height(*window) - border_thickness(*window));
-                configure(*window, bounds);
-            } else configure(*window, window->geometry);
+                if (request.value_mask & CWX) bounds.x = request.x - border_thickness(*window);
+                if (request.value_mask & CWY) bounds.y = request.y - title_height(*window) - border_thickness(*window);
+                configure(*window, constrain(*window, bounds));
+            } else notify_geometry(*window);
             return true;
         }
         case DestroyNotify: {
@@ -757,6 +885,17 @@ bool WindowManager::handle_event(const XEvent &event) {
         }
         case PropertyNotify: {
             if (auto *window = find(event.xproperty.window)) {
+                if (event.xproperty.atom == XA_WM_NORMAL_HINTS) {
+                    const auto old = window->hints;
+                    read_normal_hints(*window);
+                    const auto &h = window->hints;
+                    // Some clients rewrite position/size hints on every ConfigureNotify.
+                    if (old.minimum == h.minimum && old.maximum == h.maximum && old.base == h.base &&
+                        old.increment == h.increment && old.aspect_base == h.aspect_base &&
+                        old.min_aspect == h.min_aspect && old.max_aspect == h.max_aspect) return true;
+                    place(*window, window->placement);
+                    return true;
+                }
                 if (event.xproperty.atom == XA_WM_NAME || event.xproperty.atom == XA_WM_CLASS ||
                     event.xproperty.atom == atom("_NET_WM_NAME")) {
                     read_identity(*window);
@@ -850,12 +989,12 @@ bool WindowManager::handle_event(const XEvent &event) {
             const int rel_x = event.xbutton.x - border;
             const int rel_y = event.xbutton.y - border;
             const int from_right = window->geometry.width - rel_x;
-            if (rel_y >= 0 && rel_y < bar && from_right >= 0 && from_right <= ui_px(102)) {
+            if (rel_y >= 0 && rel_y < bar && from_right > 0 && from_right <= ui_px(102)) {
                 if (from_right <= ui_px(34)) close_window(window);
                 else if (from_right <= ui_px(68))
                     place(*window, window->placement == Placement::Maximized ? Placement::Floating : Placement::Maximized);
                 else minimize_window(window);
-            } else if (rel_y >= bar || event.xbutton.x < border ||
+            } else if (rel_y < 0 || rel_y >= bar || event.xbutton.x < border ||
                        event.xbutton.x >= border + window->geometry.width ||
                        event.xbutton.y >= border + bar + window->geometry.height) {
                 start_drag(*window, event.xbutton, true);
@@ -867,15 +1006,15 @@ bool WindowManager::handle_event(const XEvent &event) {
         case MotionNotify: {
             if (!dragging_) break;
             Point delta{event.xmotion.x_root - drag_start_.x, event.xmotion.y_root - drag_start_.y};
-            if (resizing_) {
-                configure(*dragging_, {drag_origin_.x, drag_origin_.y,
-                                       std::max(ui_px(180), drag_origin_.width + delta.x),
-                                       std::max(ui_px(90), drag_origin_.height + delta.y)});
+            if (resize_edges_ != Point{}) {
+                auto bounds = drag_origin_;
+                bounds.width += resize_edges_.x * delta.x;
+                bounds.height += resize_edges_.y * delta.y;
+                if (resize_edges_.x < 0) bounds.x += delta.x;
+                if (resize_edges_.y < 0) bounds.y += delta.y;
+                configure(*dragging_, constrain(*dragging_, bounds, resize_edges_));
             } else {
-                dragging_->geometry.x = drag_origin_.x + delta.x;
-                dragging_->geometry.y = std::clamp(drag_origin_.y + delta.y, workarea_.y,
-                                                    std::max(workarea_.y, workarea_.bottom() - title_height(*dragging_)));
-                XMoveWindow(display_, dragging_->frame, dragging_->geometry.x, dragging_->geometry.y);
+                move(*dragging_, drag_origin_.pos() + delta);
             }
             return true;
         }
@@ -884,11 +1023,10 @@ bool WindowManager::handle_event(const XEvent &event) {
             XUngrabPointer(display_, CurrentTime);
             auto &window = *dragging_;
             dragging_ = nullptr;
-            if (!resizing_) {
+            if (resize_edges_ == Point{}) {
                 if (event.xbutton.y_root <= workarea_.top() + ui_px(5)) place(window, Placement::Maximized);
                 else if (event.xbutton.x_root <= workarea_.left() + ui_px(8)) place(window, Placement::Left);
                 else if (event.xbutton.x_root >= workarea_.right() - ui_px(9)) place(window, Placement::Right);
-                else configure(window, window.geometry);
             }
             return true;
         }
