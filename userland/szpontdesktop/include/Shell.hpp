@@ -1,12 +1,33 @@
 #pragma once
 
 #include <SzpontUI/SzpontUI.hpp>
+#include <cstdint>
 #include "XdgApp.hpp"
 
 namespace SzpontDesktop {
 
 class WindowManager;
+enum class RecoveryAction;
 struct DesktopConfig;
+
+class RecoveryWindow final : public SzpontUI::Window {
+public:
+    explicit RecoveryWindow(WindowManager &wm);
+    void review();
+
+protected:
+    void on_resize(SzpontUI::ResizeEvent &event) override;
+    void on_paint(SzpontUI::Painter &painter) override;
+    void on_key_down(SzpontUI::KeyEvent &event) override;
+
+private:
+    void resolve(RecoveryAction action);
+    WindowManager &wm_;
+    uint64_t serial_{};
+    bool confirming_{};
+    std::string title_, detail_;
+    std::shared_ptr<SzpontUI::Button> wait_, cancel_, force_;
+};
 
 class PanelWindow final : public SzpontUI::Window {
 public:
@@ -44,6 +65,7 @@ private:
 
     const std::vector<XdgApp> &apps_;
     WindowManager &wm_;
+    RecoveryWindow recovery_;
     std::vector<Item> items_;
     std::vector<SzpontUI::Rect> item_rects_;
     SzpontUI::Rect start_rect_;

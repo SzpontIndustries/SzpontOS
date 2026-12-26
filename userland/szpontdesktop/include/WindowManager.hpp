@@ -1,6 +1,8 @@
 #pragma once
 
 #include <SzpontUI/Core/Geometry.hpp>
+#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -13,6 +15,15 @@ namespace SzpontDesktop {
 
 enum class Placement { Floating, Left, Right, Maximized, Fullscreen };
 enum class CloseRequest { Pending, Requested, Unsupported, Forced };
+enum class RecoveryAction { Wait, Cancel, Force };
+
+struct CloseWatch {
+    uint64_t serial{};
+    std::chrono::steady_clock::time_point deadline{};
+    uint32_t ping_time{};
+    unsigned long clock_request{};
+    bool delete_sent{};
+};
 
 struct NormalHints {
     SzpontUI::Size minimum{1, 1};
@@ -40,6 +51,7 @@ struct ClientWindow {
     bool dialog{false};
     bool modal{false};
     CloseRequest logout_request{CloseRequest::Pending};
+    CloseWatch close_watch;
 };
 
 class WindowManager {
@@ -52,7 +64,10 @@ public:
 
     void minimize_window(ClientWindow *window);
     void activate_window(ClientWindow *window);
-    void close_window(ClientWindow *window);
+    void close_window(ClientWindow *window, Time timestamp = CurrentTime);
+    ClientWindow *expired_close(uint64_t serial = 0);
+    void resolve_close(uint64_t serial, RecoveryAction action);
+    SzpontUI::Rect workarea() const { return workarea_; }
     void request_logout();
     void cancel_logout();
     void force_logout();
@@ -67,7 +82,9 @@ public:
     std::function<void(int index)> on_quick_launch;
 
 private:
-    bool send_delete(ClientWindow &window);
+    bool send_delete(ClientWindow &window, Time timestamp = CurrentTime, bool *ping = nullptr);
+    void watch_close(ClientWindow &window, bool sent, bool ping);
+    void cancel_blocked_closes();
     ClientWindow *find(Window id) const;
     ClientWindow *manage(Window id);
     void remove(ClientWindow &window, bool destroyed);
@@ -108,6 +125,8 @@ private:
     SzpontUI::Rect drag_origin_;
     SzpontUI::Point resize_edges_; // -1: left/top, +1: right/bottom, 0: stationary.
     bool negotiating_{false};
+    uint64_t close_serial_{};
+    uint32_t last_ping_time_{};
     bool shape_{false};
     bool super_pressed_{false};
     bool super_alone_{false};

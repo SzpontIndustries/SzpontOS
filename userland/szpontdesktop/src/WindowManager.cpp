@@ -100,6 +100,7 @@ WindowManager::WindowManager(Display *display, int screen, Window root)
       workarea_(0, 0, size_.width, size_.height) {}
 
 WindowManager::~WindowManager() {
+    on_windows_changed = nullptr;
     XUngrabKeyboard(display_, CurrentTime);
     XUngrabPointer(display_, CurrentTime);
     XUngrabKey(display_, AnyKey, AnyModifier, root_);
@@ -159,7 +160,7 @@ bool WindowManager::initialize() {
                               "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN",
                               "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MODAL",
                               "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG",
-                              "_NET_CLOSE_WINDOW", "_NET_WM_NAME"}) {
+                              "_NET_CLOSE_WINDOW", "_NET_WM_NAME", "_NET_WM_PING"}) {
         supported.push_back(atom(item));
     }
     XChangeProperty(display_, root_, atom("_NET_SUPPORTED"), XA_ATOM, 32, PropModeReplace,
@@ -328,6 +329,14 @@ void WindowManager::refresh_relationships() {
         if (owner && owner->client == entry->transient_for_id && family_root(owner) != entry.get())
             entry->owner = owner;
     }
+    cancel_blocked_closes();
+}
+
+void WindowManager::cancel_blocked_closes() {
+    // A newly opened modal owns the decision, even if it closes before the timeout.
+    for (auto &entry : clients_)
+        if (entry->close_watch.serial && active_target(entry.get()) != entry.get())
+            entry->close_watch = {};
 }
 
 ClientWindow *WindowManager::family_root(ClientWindow *window) const {
@@ -724,14 +733,63 @@ void WindowManager::minimize_window(ClientWindow *window) {
     } else refresh_properties();
 }
 
-void WindowManager::close_window(ClientWindow *window) {
-    if (!window) return;
-    if (!send_delete(*window) && !negotiating_) XKillClient(display_, window->client);
+void WindowManager::close_window(ClientWindow *window, Time timestamp) {
+    window = active_target(window);
+    if (!window || window->close_watch.serial) return;
+    bool ping = false;
+    bool sent = send_delete(*window, timestamp, &ping);
+    if (!negotiating_) watch_close(*window, sent, ping);
     XFlush(display_);
+}
+
+void WindowManager::watch_close(ClientWindow &window, bool sent, bool ping) {
+    auto &watch = window.close_watch;
+    watch = {};
+    watch.serial = ++close_serial_;
+    watch.delete_sent = sent;
+    watch.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    if (!sent || !ping) return;
+
+    // PropertyNotify supplies real X server time even for timer-driven retries.
+    const Atom clock = atom("_SZPONT_PING_CLOCK");
+    watch.clock_request = NextRequest(display_);
+    XChangeProperty(display_, check_window_, clock, XA_INTEGER, 8, PropModeReplace, nullptr, 0);
+    XFlush(display_);
+}
+
+ClientWindow *WindowManager::expired_close(uint64_t serial) {
+    auto now = std::chrono::steady_clock::now();
+    ClientWindow *oldest = nullptr;
+    for (auto &entry : clients_) {
+        const auto &watch = entry->close_watch;
+        if (!watch.serial || (serial && serial != watch.serial) || now < watch.deadline) continue;
+        if (!oldest || watch.serial < oldest->close_watch.serial) oldest = entry.get();
+    }
+    return oldest;
+}
+
+void WindowManager::resolve_close(uint64_t serial, RecoveryAction action) {
+    // Never act on an XID retained by the popup: a late pong, withdrawal or
+    // remap may have invalidated that exact close attempt.
+    auto *window = serial ? expired_close(serial) : nullptr;
+    if (!window) return;
+    const auto watch = window->close_watch;
+    window->close_watch = {};
+    if (action == RecoveryAction::Wait) {
+        watch_close(*window, watch.delete_sent, watch.ping_time != 0);
+    } else if (action == RecoveryAction::Force) {
+        XKillClient(display_, window->client);
+        XFlush(display_);
+    }
 }
 
 void WindowManager::request_logout() {
     negotiating_ = true;
+    for (auto &entry : clients_) {
+        if (entry->close_watch.serial && !entry->owner && !entry->modal)
+            entry->logout_request = entry->close_watch.delete_sent ? CloseRequest::Requested : CloseRequest::Unsupported;
+        entry->close_watch = {};
+    }
     // Keep the request on the managed window, not the reusable XID. A modal
     // already open must finish before we ask its owner to close.
     for (auto &entry : clients_) {
@@ -756,20 +814,21 @@ void WindowManager::force_logout() {
     XFlush(display_);
 }
 
-bool WindowManager::send_delete(ClientWindow &window) {
+bool WindowManager::send_delete(ClientWindow &window, Time timestamp, bool *ping) {
     Atom *protocols = nullptr;
     int count = 0;
     Atom close = atom("WM_DELETE_WINDOW");
     bool supported = false;
     if (XGetWMProtocols(display_, window.client, &protocols, &count)) {
         supported = std::find(protocols, protocols + count, close) != protocols + count;
+        if (ping) *ping = std::find(protocols, protocols + count, atom("_NET_WM_PING")) != protocols + count;
         if (protocols) XFree(protocols);
     }
     if (supported) {
         XEvent event{};
         event.xclient = {ClientMessage, 0, True, display_, window.client, atom("WM_PROTOCOLS"), 32, {}};
         event.xclient.data.l[0] = close;
-        event.xclient.data.l[1] = CurrentTime;
+        event.xclient.data.l[1] = timestamp;
         return XSendEvent(display_, window.client, False, NoEventMask, &event) != 0;
     }
     return false;
@@ -798,7 +857,10 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
         return item.get() == &window;
     }));
     refresh_relationships();
-    if (active && owner && !owner->minimized) activate_window(owner);
+    if (active && owner && !owner->minimized) {
+        auto *root = family_root(owner);
+        activate_window(active_target(root) == root ? owner : root);
+    }
     else if (active) focus_previous();
     else refresh_properties();
 }
@@ -884,6 +946,29 @@ bool WindowManager::handle_event(const XEvent &event) {
             break;
         }
         case PropertyNotify: {
+            if (event.xproperty.window == check_window_ && !event.xproperty.send_event &&
+                event.xproperty.atom == atom("_SZPONT_PING_CLOCK")) {
+                for (auto &entry : clients_) {
+                    auto &watch = entry->close_watch;
+                    if (!watch.clock_request || watch.clock_request != event.xproperty.serial) continue;
+                    watch.clock_request = 0;
+                    uint32_t stamp = event.xproperty.time;
+                    // Several requests may share a server millisecond. Compare
+                    // modulo 32 bits so the X clock can wrap normally.
+                    if (last_ping_time_ && static_cast<int32_t>(stamp - last_ping_time_) <= 0)
+                        stamp = last_ping_time_ + 1;
+                    watch.ping_time = last_ping_time_ = stamp ? stamp : 1;
+                    XEvent ping{};
+                    ping.xclient = {ClientMessage, 0, True, display_, entry->client, atom("WM_PROTOCOLS"), 32, {}};
+                    ping.xclient.data.l[0] = atom("_NET_WM_PING");
+                    ping.xclient.data.l[1] = watch.ping_time;
+                    ping.xclient.data.l[2] = entry->client;
+                    XSendEvent(display_, entry->client, False, NoEventMask, &ping);
+                    XFlush(display_);
+                    break;
+                }
+                return true;
+            }
             if (auto *window = find(event.xproperty.window)) {
                 if (event.xproperty.atom == XA_WM_NORMAL_HINTS) {
                     const auto old = window->hints;
@@ -925,10 +1010,19 @@ bool WindowManager::handle_event(const XEvent &event) {
         }
         case ClientMessage: {
             const auto &message = event.xclient;
+            if (message.window == root_ && message.format == 32 && message.message_type == atom("WM_PROTOCOLS") &&
+                static_cast<Atom>(message.data.l[0]) == atom("_NET_WM_PING")) {
+                const Window id = static_cast<uint32_t>(message.data.l[2]);
+                auto *client = find(id);
+                if (client && client->client == id && client->close_watch.ping_time &&
+                    client->close_watch.ping_time == static_cast<uint32_t>(message.data.l[1]))
+                    client->close_watch = {};
+                return true;
+            }
             auto *window = find(message.window);
             if (!window || message.format != 32) break;
             if (message.message_type == atom("_NET_ACTIVE_WINDOW")) activate_window(window);
-            else if (message.message_type == atom("_NET_CLOSE_WINDOW")) close_window(active_target(window));
+            else if (message.message_type == atom("_NET_CLOSE_WINDOW")) close_window(window, message.data.l[0]);
             else if (message.message_type == atom("WM_CHANGE_STATE") && message.data.l[0] == IconicState)
                 minimize_window(window);
             else if (message.message_type == atom("_NET_WM_STATE")) {
@@ -939,6 +1033,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 };
                 if (state("_NET_WM_STATE_MODAL")) {
                     window->modal = message.data.l[0] == 1 || (message.data.l[0] == 2 && !window->modal);
+                    cancel_blocked_closes();
                     publish_state(*window);
                     if (active_target(focused_) != focused_) activate_window(focused_);
                 }
@@ -990,7 +1085,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             const int rel_y = event.xbutton.y - border;
             const int from_right = window->geometry.width - rel_x;
             if (rel_y >= 0 && rel_y < bar && from_right > 0 && from_right <= ui_px(102)) {
-                if (from_right <= ui_px(34)) close_window(window);
+                if (from_right <= ui_px(34)) close_window(window, event.xbutton.time);
                 else if (from_right <= ui_px(68))
                     place(*window, window->placement == Placement::Maximized ? Placement::Floating : Placement::Maximized);
                 else minimize_window(window);
@@ -1057,7 +1152,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (!(event.xkey.state & Mod1Mask)) break;
             if (key >= XK_1 && key <= XK_4 && on_quick_launch) on_quick_launch(key - XK_1);
             else if (key == XK_F1 || key == XK_space) { if (on_toggle_app_menu) on_toggle_app_menu(); }
-            else if (key == XK_F4 || key == XK_w) close_window(focused_);
+            else if (key == XK_F4 || key == XK_w) close_window(focused_, event.xkey.time);
             else if (key == XK_m) minimize_window(focused_);
             else if (key == XK_q) { if (on_session_exit_requested) on_session_exit_requested(); }
             else if (key == XK_Tab) {

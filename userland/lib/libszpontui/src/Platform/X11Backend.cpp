@@ -64,10 +64,12 @@ bool X11Backend::initialize() {
         "_NET_WORKAREA",
         "_NET_WM_WINDOW_TYPE",
         "_NET_WM_WINDOW_TYPE_DIALOG",
-        "text/plain;charset=utf-8", "text/plain", "TEXT"
+        "text/plain;charset=utf-8", "text/plain", "TEXT",
+        "WM_PROTOCOLS", "_NET_WM_PING"
     };
-    Atom atoms[13] = {};
-    XInternAtoms(dpy_, const_cast<char **>(atom_names), 13, False, atoms);
+    constexpr int atom_count = sizeof(atom_names) / sizeof(atom_names[0]);
+    Atom atoms[atom_count] = {};
+    XInternAtoms(dpy_, const_cast<char **>(atom_names), atom_count, False, atoms);
     wm_delete_window_ = atoms[0];
     clipboard_ = atoms[1];
     manager_atom_ = XInternAtom(dpy_, "CLIPBOARD_MANAGER", False);
@@ -85,6 +87,8 @@ bool X11Backend::initialize() {
     mime_utf8_ = atoms[10];
     plain_ = atoms[11];
     text_atom_ = atoms[12];
+    wm_protocols_ = atoms[13];
+    net_wm_ping_ = atoms[14];
 
     static const unsigned char cursor_bits[] = {
         0x01, 0x00, 0x03, 0x00, 0x07, 0x00, 0x0f, 0x00,
@@ -178,8 +182,8 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
     XChangeProperty(dpy_, x_win, static_cast<Atom>(net_wm_name_), static_cast<Atom>(utf8_), 8,
                     PropModeReplace, reinterpret_cast<const unsigned char*>(title.data()), title.size());
 
-    Atom protocols[] = { static_cast<Atom>(wm_delete_window_) };
-    XSetWMProtocols(dpy_, x_win, protocols, 1);
+    Atom protocols[] = { wm_delete_window_, net_wm_ping_ };
+    XSetWMProtocols(dpy_, x_win, protocols, 2);
 
     GC gc = XCreateGC(dpy_, x_win, 0, nullptr);
 
@@ -1488,7 +1492,16 @@ void X11Backend::pump_events() {
                 break;
             }
             case ClientMessage: {
-                if (static_cast<Atom>(xev.xclient.data.l[0]) == static_cast<Atom>(wm_delete_window_)) {
+                const auto &message = xev.xclient;
+                if (message.message_type != wm_protocols_ || message.format != 32) break;
+                const Atom protocol = message.data.l[0];
+                if (protocol == net_wm_ping_ && message.data.l[1] != CurrentTime &&
+                    static_cast<unsigned int>(message.data.l[2]) == message.window) {
+                    // EWMH: echo all five words, changing only the destination.
+                    xev.xclient.window = root_;
+                    XSendEvent(dpy_, root_, False, SubstructureRedirectMask | SubstructureNotifyMask, &xev);
+                    XFlush(dpy_);
+                } else if (protocol == wm_delete_window_) {
                     Event ce(EventType::Close);
                     ui_win->handle_backend_event(ce);
                 }

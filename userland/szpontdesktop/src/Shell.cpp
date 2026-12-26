@@ -28,8 +28,98 @@ void focus_popup(SzpontUI::Window &window) {
     XFlush(backend.display());
 }
 
+RecoveryWindow::RecoveryWindow(WindowManager &wm)
+    : Window({1, 1}, "Application recovery"), wm_(wm),
+      wait_(std::make_shared<Button>("Keep waiting")), cancel_(std::make_shared<Button>("Cancel")),
+      force_(std::make_shared<Button>("Force quit…")) {
+    set_override_redirect(true);
+    set_visible(false);
+    add_child(wait_);
+    add_child(cancel_);
+    add_child(force_);
+    force_->set_style(ButtonStyle::Danger);
+    set_close_guard([this] { resolve(RecoveryAction::Cancel); return false; });
+    cancel_->on_click.connect([this] { resolve(RecoveryAction::Cancel); });
+    wait_->on_click.connect([this] { resolve(RecoveryAction::Wait); });
+    force_->on_click.connect([this] {
+        if (!confirming_) {
+            confirming_ = true;
+            force_->set_text("Quit now");
+            cancel_->set_focus();
+            update();
+            return;
+        }
+        resolve(RecoveryAction::Force);
+    });
+}
+
+void RecoveryWindow::resolve(RecoveryAction action) {
+    wm_.resolve_close(serial_, action);
+    serial_ = 0;
+    hide();
+}
+
+void RecoveryWindow::review() {
+    auto *client = wm_.expired_close(serial_);
+    if (!client) {
+        if (serial_) resolve(RecoveryAction::Cancel);
+        return;
+    }
+    const Rect area = wm_.workarea();
+    const int pad = ui_px(12);
+    const Size desired{std::min(ui_px(468), area.width), std::min(ui_px(150), area.height)};
+    if (size() != desired) resize(desired);
+    const Point origin{std::max(area.x, area.right() - width() - pad),
+                       std::max(area.y, area.bottom() - height() - pad)};
+    if (pos() != origin) set_position(origin);
+    if (!serial_) {
+        const auto &watch = client->close_watch;
+        serial_ = watch.serial;
+        title_ = client->title;
+        detail_ = !watch.delete_sent ? "This app does not support normal closing." :
+                  watch.ping_time ? "The application is not responding." :
+                                    "Still open. Check for a save prompt.";
+        confirming_ = false;
+        force_->set_text("Force quit…");
+        show();
+        wait_->set_focus();
+    } else if (client != wm_.focused_client()) return;
+    // Raise without taking X input focus or grabbing input from other apps.
+    if (auto *handle = static_cast<X11WindowData *>(backend_handle()))
+        XRaiseWindow(X11Backend::instance().display(), handle->x_win);
+}
+
+void RecoveryWindow::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    int pad = ui_px(12), row = ThemeManager::instance().control_height();
+    int w = (width() - 4 * pad) / 3, x = pad;
+    for (auto &button : {wait_, cancel_, force_}) {
+        button->set_bounds({x, height() - pad - row, w, row});
+        x += w + pad;
+    }
+}
+
+void RecoveryWindow::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    painter.fill_rect({0, 0, width(), height()}, theme.surface());
+    int pad = ui_px(12), w = width() - 2 * pad;
+    Rect heading{pad, ui_px(8), w, ui_px(26)};
+    painter.push_clip(heading);
+    painter.draw_text(heading, title_, theme.title_font(), theme.text_primary());
+    painter.pop_clip();
+    painter.draw_text({pad, ui_px(38), w, ui_px(24)},
+                      confirming_ ? "Force quit all windows of this app?" : detail_,
+                      theme.default_font(), theme.text_primary());
+    painter.draw_text({pad, ui_px(64), w, ui_px(22)}, "Forcing quit may lose unsaved changes.",
+                      theme.caption_font(), theme.danger());
+}
+
+void RecoveryWindow::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) resolve(RecoveryAction::Cancel);
+}
+
 PanelWindow::PanelWindow(const std::vector<XdgApp> &apps, WindowManager &wm)
-    : Window({960, 48}, "Szpont Taskbar"), apps_(apps), wm_(wm) {
+    : Window({960, 48}, "Szpont Taskbar"), apps_(apps), wm_(wm), recovery_(wm) {
     set_override_redirect(true);
     set_visible(false);
     update_time();
@@ -62,6 +152,7 @@ int PanelWindow::panel_right_x() const {
 }
 
 void PanelWindow::update_time() {
+    recovery_.review();
     auto now = time(nullptr);
     SessionClock clock(now);
     if (!message_.empty() && now >= message_until_) {

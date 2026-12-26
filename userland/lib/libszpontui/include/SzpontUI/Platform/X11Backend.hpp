@@ -138,7 +138,7 @@ private:
     Display *dpy_{nullptr};
     int screen_{0};
     Window_X11 root_{0};
-    unsigned long wm_delete_window_{0};
+    unsigned long wm_delete_window_{0}, wm_protocols_{0}, net_wm_ping_{0};
     unsigned long net_wm_name_{0}, net_workarea_{0};
     unsigned long net_wm_window_type_{0}, net_wm_window_type_dialog_{0};
     unsigned long default_cursor_{0};
