@@ -9,6 +9,7 @@ namespace SzpontDesktop {
 class WindowManager;
 enum class RecoveryAction;
 struct DesktopConfig;
+using AppCatalog = std::shared_ptr<const std::vector<XdgApp>>;
 
 class RecoveryWindow final : public SzpontUI::Window {
 public:
@@ -31,8 +32,8 @@ private:
 
 class PanelWindow final : public SzpontUI::Window {
 public:
-    PanelWindow(const std::vector<XdgApp> &apps, WindowManager &wm);
-    void refresh(SzpontUI::Size screen, const DesktopConfig &config);
+    explicit PanelWindow(WindowManager &wm);
+    void refresh(SzpontUI::Size screen, const DesktopConfig &config, AppCatalog apps);
     void update_time();
     void report(std::string message);
     int launcher_anchor_x() const;
@@ -63,7 +64,7 @@ private:
     void update_layout();
     void shape();
 
-    const std::vector<XdgApp> &apps_;
+    AppCatalog apps_;
     WindowManager &wm_;
     RecoveryWindow recovery_;
     std::vector<Item> items_;
@@ -86,7 +87,8 @@ private:
 
 class LauncherWindow final : public SzpontUI::Window {
 public:
-    explicit LauncherWindow(const std::vector<XdgApp> &apps);
+    explicit LauncherWindow(AppCatalog apps);
+    void set_apps(AppCatalog apps);
     void open(SzpontUI::Rect area, int anchor_center_x = -1);
     void dismiss();
     std::function<void(const XdgApp &)> on_launch;
@@ -97,9 +99,9 @@ protected:
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
 private:
-    void filter();
+    void filter(const std::string *restore_id = nullptr);
     void launch(int index);
-    const std::vector<XdgApp> &apps_;
+    AppCatalog apps_;
     std::vector<size_t> visible_apps_;
     std::shared_ptr<SzpontUI::TextBox> search_;
     std::shared_ptr<SzpontUI::ListBox> list_;

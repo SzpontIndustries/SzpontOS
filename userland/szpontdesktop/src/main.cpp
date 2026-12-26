@@ -12,10 +12,15 @@
 #include "XdgApp.hpp"
 #include <SzpontSession/install_session.h>
 #include <SzpontSession/session_settings.h>
+#include <atomic>
+#include <cstring>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
+#include <pthread.h>
 #include <signal.h>
+#include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -45,16 +50,62 @@ bool save_display(const std::string &key) {
     return true;
 }
 
+// Detached scans own only their result and wakeup fd, never the session or X11.
+struct CatalogScan {
+    int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    std::atomic<bool> cancelled{false}, done{false};
+    AppCatalog result;
+
+    ~CatalogScan() { if (fd >= 0) close(fd); }
+
+    static void *run(void *arg) {
+        std::unique_ptr<std::shared_ptr<CatalogScan>> owner(static_cast<std::shared_ptr<CatalogScan> *>(arg));
+        auto &job = **owner;
+        try {
+            if (!job.cancelled) {
+                auto apps = XdgRegistry::scan_applications();
+                if (!job.cancelled) job.result = std::make_shared<const std::vector<XdgApp>>(std::move(apps));
+            }
+        } catch (const std::bad_alloc &) {
+            // Keep the previous snapshot and retry on the next maintenance tick.
+        }
+        job.done = true;
+        while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
+        return nullptr;
+    }
+
+    static std::shared_ptr<CatalogScan> start() {
+        auto job = std::make_shared<CatalogScan>();
+        if (job->fd < 0) return {};
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr)) return {};
+        pthread_t thread;
+        auto *owner = new std::shared_ptr<CatalogScan>(job);
+        int error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (!error) error = pthread_create(&thread, &attr, run, owner);
+        pthread_attr_destroy(&attr);
+        if (!error) return job;
+        delete owner;
+        return {};
+    }
+};
+
 class DesktopSession {
 public:
     DesktopSession(Application &app, X11Backend &backend)
         : app_(app), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
-          apps_(XdgRegistry::scan_applications()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
-          panel_(apps_, wm_), launcher_(apps_), remaining_(wm_) {}
+          panel_(wm_), launcher_(apps_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        app_.cancel_timer(maintenance_);
+        app_.cancel_timer(scan_timer_);
+        close_catalog_watch();
+        if (scan_) {
+            scan_->cancelled = true;
+            app_.unwatch_fd(scan_->fd);
+        }
         backend_.on_display_change = {};
         backend_.set_raw_event_filter({});
         wm_.on_windows_changed = {};
@@ -165,12 +216,20 @@ public:
         panel_.show();
         refresh_panel();
         refresh_session();
-        app_.set_interval(1000, [this]() {
+        const char *data = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
+        if (data && *data == '/') directories_.push_back({std::string(data) + "/applications"});
+        else if (home && *home == '/') directories_.push_back({std::string(home) + "/.local/share/applications"});
+        arm_catalog_watch();
+        start_scan();
+        maintenance_ = app_.set_interval(1000, [this]() {
+            // Retry absent directories, including a not-yet-created XDG_DATA_HOME.
+            if (arm_catalog_watch()) invalidate_catalog();
+            if (scan_ && scan_->done) complete_scan();
+            if (!scan_ && !scan_timer_ && (retry_scan_ || poll_catalog_)) start_scan();
             if (refresh_pending_) refresh_session();
             panel_.update_time();
             reap();
         });
-        for (const auto &command : config_.autostart) launch(command);
         puts("[szpontdesktop] Szpont Experience Desktop Environment ready.");
         fflush(stdout);
         return true;
@@ -203,6 +262,98 @@ public:
     }
 
 private:
+    void close_catalog_watch() {
+        if (notify_fd_ < 0) return;
+        app_.unwatch_fd(notify_fd_);
+        close(notify_fd_);
+        notify_fd_ = -1;
+        for (auto &dir : directories_) dir.wd = -1;
+    }
+
+    bool arm_catalog_watch() {
+        poll_catalog_ = false;
+        if (notify_fd_ < 0) {
+            notify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+            if (notify_fd_ < 0) {
+                poll_catalog_ = true;
+                return false;
+            }
+            app_.watch_fd(notify_fd_, [this] { catalog_events(); });
+        }
+        bool added = false;
+        for (auto &dir : directories_) {
+            if (dir.wd >= 0) continue;
+            dir.wd = inotify_add_watch(notify_fd_, dir.path.c_str(), IN_ONLYDIR | IN_CREATE | IN_DELETE |
+                IN_MOVE | IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
+            if (dir.wd >= 0) added = true;
+            else if (errno != ENOENT && errno != ENOTDIR) poll_catalog_ = true;
+        }
+        return added;
+    }
+
+    void catalog_events() {
+        // Bound each turn of the GUI loop. poll will wake us again for any backlog.
+        char buffer[8192];
+        ssize_t n = read(notify_fd_, buffer, sizeof(buffer));
+        if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+        bool lost = n <= 0, changed = false;
+        for (ssize_t pos = 0; pos < n;) {
+            // SzpontOS packs variable-length names without alignment padding.
+            inotify_event event;
+            if (size_t(n - pos) < sizeof(event)) { lost = true; break; }
+            std::memcpy(&event, buffer + pos, sizeof(event));
+            pos += sizeof(event);
+            if (event.len > size_t(n - pos) || (event.mask & (IN_Q_OVERFLOW | IN_IGNORED |
+                IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF))) { lost = true; break; }
+            const char *name = buffer + pos;
+            size_t len = strnlen(name, event.len);
+            if (!len || (len > 8 && !std::memcmp(name + len - 8, ".desktop", 8))) changed = true;
+            pos += event.len;
+        }
+        if (lost) {
+            // Overflow may have swallowed IN_IGNORED. Replace the whole watch set
+            // before rescanning so the next edit cannot fall into a blind spot.
+            close_catalog_watch();
+            arm_catalog_watch();
+        }
+        if (lost || changed) invalidate_catalog();
+    }
+
+    void invalidate_catalog() {
+        // At most one scan plus one coalesced follow-up, even during bulk installs.
+        if (scan_) scan_->cancelled = true;
+        else if (!scan_timer_) scan_timer_ = app_.set_timeout(150, [this] {
+            scan_timer_ = 0;
+            start_scan();
+        });
+    }
+
+    void start_scan() {
+        scan_ = CatalogScan::start();
+        retry_scan_ = !scan_;
+        if (scan_) app_.watch_fd(scan_->fd, [this] { complete_scan(); });
+    }
+
+    void complete_scan() {
+        if (!scan_ || !scan_->done) return;
+        // A rearmed inotify fd may follow the completion fd in the poll batch.
+        if (notify_fd_ >= 0 && !scan_->cancelled) catalog_events();
+        auto job = std::move(scan_);
+        app_.unwatch_fd(job->fd);
+        if (job->cancelled) return invalidate_catalog();
+        if (!job->result) {
+            retry_scan_ = true;
+            return;
+        }
+        apps_ = std::move(job->result);
+        launcher_.set_apps(apps_);
+        refresh_panel();
+        if (!autostarted_) {
+            autostarted_ = true;
+            for (const auto &command : config_.autostart) launch(command);
+        }
+    }
+
     bool apply_input(session_input_t input) {
         return backend_.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold});
     }
@@ -345,7 +496,7 @@ private:
     }
 
     void refresh_panel() {
-        panel_.refresh(size_, config_);
+        panel_.refresh(size_, config_, apps_);
     }
 
     void toggle_launcher() {
@@ -402,7 +553,7 @@ private:
     }
 
     void launch(const std::string &id) {
-        if (const auto *app = XdgRegistry::find_by_id(apps_, id)) {
+        if (const auto *app = XdgRegistry::find_by_id(*apps_, id)) {
             if (id != "szponterm" || config_.terminal == "/usr/bin/szponterm") {
                 launch(*app);
                 return;
@@ -515,7 +666,13 @@ private:
     ClipboardManager clipboard_;
     Size size_;
     DesktopConfig defaults_, config_;
-    std::vector<XdgApp> apps_;
+    struct DirectoryWatch { std::string path; int wd{-1}; };
+    std::vector<DirectoryWatch> directories_{{"/usr/local/share/applications"}, {"/usr/share/applications"}};
+    int notify_fd_{-1};
+    TimerId maintenance_{}, scan_timer_{};
+    bool retry_scan_{}, poll_catalog_{}, autostarted_{};
+    std::shared_ptr<CatalogScan> scan_;
+    AppCatalog apps_{std::make_shared<const std::vector<XdgApp>>()};
     WindowManager wm_;
     WallpaperManager wallpaper_;
     PanelWindow panel_;

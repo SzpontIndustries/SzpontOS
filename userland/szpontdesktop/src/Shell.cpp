@@ -118,8 +118,8 @@ void RecoveryWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_Escape) resolve(RecoveryAction::Cancel);
 }
 
-PanelWindow::PanelWindow(const std::vector<XdgApp> &apps, WindowManager &wm)
-    : Window({960, 48}, "Szpont Taskbar"), apps_(apps), wm_(wm), recovery_(wm) {
+PanelWindow::PanelWindow(WindowManager &wm)
+    : Window({960, 48}, "Szpont Taskbar"), wm_(wm), recovery_(wm) {
     set_override_redirect(true);
     set_visible(false);
     update_time();
@@ -170,18 +170,26 @@ void PanelWindow::shape() {
     shape_popup_window(*this, radius);
 }
 
-void PanelWindow::refresh(Size screen, const DesktopConfig &config) {
+// StartupWMClass is an alias for matching windows, not a persistent pin ID.
+static const XdgApp *catalog_entry(const AppCatalog &apps, const std::string &id) {
+    auto it = std::find_if(apps->begin(), apps->end(), [&](const auto &app) { return app.id == id; });
+    return it == apps->end() ? nullptr : &*it;
+}
+
+void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog apps) {
+    if (apps_ != apps) hovered_item_ = -1;
+    apps_ = std::move(apps);
     align_ = config.taskbar_align == "left" ? "left" : "center";
 
     items_.clear();
     for (const auto &id : config.pinned_apps) {
-        const auto *app = XdgRegistry::find_by_id(apps_, id);
+        const auto *app = catalog_entry(apps_, id);
         if (app) items_.push_back({app->id, app->name, app->icon, true, {}});
     }
     for (const auto &entry : wm_.clients()) {
         if (entry->owner) continue;
         auto *root = entry.get();
-        const auto *app = XdgRegistry::find_by_id(apps_, root->app_id);
+        const auto *app = XdgRegistry::find_by_id(*apps_, root->app_id);
         auto id = app ? app->id : root->app_id;
         if (id.empty()) id = std::to_string(root->client);
         auto item = std::find_if(items_.begin(), items_.end(), [&](const Item &i) { return i.id == id; });
@@ -430,7 +438,7 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
     if (index < 0 || static_cast<size_t>(index) >= items_.size()) return;
 
     const auto &item = items_[index];
-    const auto *app = XdgRegistry::find_by_id(apps_, item.id);
+    const auto *app = catalog_entry(apps_, item.id);
     if (event.button() == MouseButton::Right && app && on_pin) {
         on_pin(app->id, !item.pinned);
         return;
@@ -454,8 +462,8 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
     }
 }
 
-LauncherWindow::LauncherWindow(const std::vector<XdgApp> &apps)
-    : Window({480, 520}, "Applications"), apps_(apps),
+LauncherWindow::LauncherWindow(AppCatalog apps)
+    : Window({480, 520}, "Applications"), apps_(std::move(apps)),
       search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
     set_override_redirect(true);
     set_visible(false);
@@ -473,24 +481,38 @@ static std::string lower(std::string text) {
     return text;
 }
 
-void LauncherWindow::filter() {
+void LauncherWindow::set_apps(AppCatalog apps) {
+    int selected = list_->selected();
+    std::string id;
+    if (selected >= 0 && static_cast<size_t>(selected) < visible_apps_.size())
+        id = (*apps_)[visible_apps_[selected]].id;
+    apps_ = std::move(apps);
+    if (is_visible()) filter(&id);
+    else visible_apps_.clear(); // open() rebuilds the list on demand.
+}
+
+void LauncherWindow::filter(const std::string *restore_id) {
     auto query = lower(search_->text());
     std::vector<ListEntry> entries;
     visible_apps_.clear();
-    for (size_t i = 0; i < apps_.size(); ++i) {
-        const auto &app = apps_[i];
+    int restored = -1;
+    for (size_t i = 0; i < apps_->size(); ++i) {
+        const auto &app = (*apps_)[i];
         auto text = lower(app.name + " " + app.generic_name + " " + app.categories + " " + app.id);
         if (!query.empty() && text.find(query) == std::string::npos) continue;
+        if (restore_id && app.id == *restore_id) restored = static_cast<int>(entries.size());
         entries.push_back({app.name, app.generic_name, app.icon.empty() ? app.id : app.icon});
         visible_apps_.push_back(i);
     }
-    list_->set_entries(std::move(entries));
+    list_->set_entries(std::move(entries), restore_id != nullptr);
+    // Never let Return activate the successor of a removed or filtered entry.
+    if (restore_id) list_->set_selected(restored);
     update();
 }
 
 void LauncherWindow::launch(int index) {
     if (index < 0 || static_cast<size_t>(index) >= visible_apps_.size()) return;
-    const auto &app = apps_[visible_apps_[index]];
+    const auto &app = (*apps_)[visible_apps_[index]];
     dismiss();
     if (on_launch) on_launch(app);
 }
