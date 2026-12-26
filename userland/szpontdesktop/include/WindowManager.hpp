@@ -13,7 +13,7 @@
 
 namespace SzpontDesktop {
 
-enum class Placement { Floating, Left, Right, Maximized, Fullscreen };
+enum class Placement { Floating, Left, Right, Horizontal, Vertical, Maximized };
 enum class CloseRequest { Pending, Requested, Unsupported, Forced };
 enum class RecoveryAction { Wait, Cancel, Force };
 
@@ -42,9 +42,11 @@ struct ClientWindow {
     Window frame{None};
     SzpontUI::Rect geometry; // Frame origin, client dimensions.
     NormalHints hints;
-    SzpontUI::Rect saved;
+    SzpontUI::Rect saved; // Last floating geometry, independent of fullscreen and visibility.
     Placement placement{Placement::Floating};
+    bool fullscreen{false};
     bool minimized{false};
+    std::vector<unsigned long> pending_unmaps;
     std::string title;
     std::string app_id;
     Window transient_for_id{None};
@@ -113,12 +115,18 @@ private:
     ClientWindow *active_target(ClientWindow *window) const;
     void raise_family(ClientWindow *window);
     void set_minimized(ClientWindow *root, bool minimized);
+    void map_frame(ClientWindow &window, bool client_mapped);
+    void sync_family(ClientWindow &window);
+    std::vector<Atom> read_atoms(Window client, Atom property) const;
+    void apply_state(ClientWindow &window, long action, const std::vector<Atom> &states, bool initial);
     bool read_window_relationship(ClientWindow &window, Atom property = None);
     void publish_state(const ClientWindow &window);
-    void place(ClientWindow &window, Placement placement);
+    void place(ClientWindow &window, Placement placement, bool fullscreen = false);
+    SzpontUI::Rect placement_geometry(const ClientWindow &window, SzpontUI::Rect geometry) const;
     SzpontUI::Rect constrain(const ClientWindow &window, SzpontUI::Rect geometry,
                              SzpontUI::Point edges = {}) const;
     void configure(ClientWindow &window, SzpontUI::Rect geometry);
+    void configure_requested(ClientWindow &window, SzpontUI::Rect geometry);
     void notify_geometry(const ClientWindow &window);
     void move(ClientWindow &window, SzpontUI::Point origin);
     void focus_previous();
