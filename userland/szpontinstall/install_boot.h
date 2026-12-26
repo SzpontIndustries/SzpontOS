@@ -28,6 +28,7 @@ typedef struct {
     install_desktop_source_t runtime;
     uint8_t root[16], home[16];
     runtime_settings_t generated;
+    uint8_t loader_digest[32];
     uint8_t checksum[32];
 } install_runtime_source_t;
 typedef struct install_boot install_boot_t;

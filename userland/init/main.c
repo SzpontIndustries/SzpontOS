@@ -61,12 +61,23 @@ static identity_status_t inspect_elf(int fd, uint64_t size, enum component_kind 
         (h.e_type != ET_DYN && (!program || h.e_type != ET_EXEC)) || h.e_version != EV_CURRENT ||
         h.e_ehsize != sizeof(h) || h.e_phentsize != sizeof(Elf64_Phdr) ||
         h.e_phoff > size || h.e_phnum > (size - h.e_phoff) / sizeof(Elf64_Phdr)) return IDENTITY_INVALID;
-    bool executable = false, dynamic = false, interpreted = false;
+    bool executable = false, dynamic = false, interpreted = false, needed = false;
     for (unsigned i = 0; i < h.e_phnum; ++i) {
         Elf64_Phdr ph;
         if (pread(fd, &ph, sizeof(ph), h.e_phoff + i * sizeof(ph)) != sizeof(ph)) return IDENTITY_IO;
         if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset) return IDENTITY_INVALID;
         if (ph.p_type == PT_DYNAMIC && ph.p_filesz) dynamic = true;
+        if (kind == INTERPRETER && ph.p_type == PT_DYNAMIC) {
+            if (ph.p_filesz % sizeof(Elf64_Dyn)) return IDENTITY_INVALID;
+            bool terminated = false;
+            for (uint64_t at = 0; at < ph.p_filesz; at += sizeof(Elf64_Dyn)) {
+                Elf64_Dyn item;
+                if (pread(fd, &item, sizeof(item), ph.p_offset + at) != sizeof(item)) return IDENTITY_IO;
+                if (item.d_tag == DT_NEEDED) needed = true;
+                if (item.d_tag == DT_NULL) { terminated = true; break; }
+            }
+            if (!terminated) return IDENTITY_INVALID;
+        }
         if (ph.p_type == PT_INTERP) {
             char path[sizeof("/" NATIVE_LOADER)];
             if (!program || interpreted || ph.p_filesz != sizeof(path)) return IDENTITY_INVALID;
@@ -79,7 +90,8 @@ static identity_status_t inspect_elf(int fd, uint64_t size, enum component_kind 
         if ((ph.p_flags & PF_X) && h.e_entry >= ph.p_vaddr && h.e_entry - ph.p_vaddr < ph.p_filesz)
             executable = true;
     }
-    if (!dynamic || (program && !interpreted) || (kind != LIBRARY && !executable)) return IDENTITY_INVALID;
+    if (!dynamic || (program && !interpreted) || (kind == INTERPRETER && (interpreted || needed)) ||
+        (kind != LIBRARY && !executable)) return IDENTITY_INVALID;
     return IDENTITY_VALID;
 }
 
@@ -155,6 +167,27 @@ static bool valid_component(const char *root, const char *library, enum componen
             (size_t)(name - path) + strlen(expanded) >= sizeof(path)) { *failure = IDENTITY_INVALID; return false; }
         strcpy(name, expanded);
     }
+}
+
+static bool loader_content_matches(const char *path, const uint8_t expected[32]) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (fd < 0) return false;
+    bool matched = false;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0 && (uint64_t)st.st_size <= SIZE_MAX) {
+        size_t size = (size_t)st.st_size;
+        uint8_t *bytes = malloc(size);
+        size_t offset = 0;
+        while (bytes && offset < size) {
+            ssize_t n = read(fd, bytes + offset, size - offset);
+            if (n <= 0) break;
+            offset += (size_t)n;
+        }
+        uint8_t digest[32];
+        if (bytes && offset == size && !blake2b256(digest, bytes, size)) matched = !memcmp(digest, expected, 32);
+        free(bytes);
+    }
+    return close(fd) ? false : matched;
 }
 
 static const char *identity_status_name(identity_status_t status) {
@@ -391,7 +424,7 @@ static bool desktop_settings(const char *root, const struct runtime_view *view) 
     struct stat st;
     snprintf(path, sizeof(path), "%s/etc/X11", root);
     if (lstat(path, &st) || !valid_boot_directory_metadata(&st)) return desktop_missing("etc/X11");
-    bool bound = view->length == sizeof(view->record);
+    bool bound = view->length == sizeof(view->record) && !memcmp(view->record.version, "SZDEP005", 8);
     const char *layout = "us";
     for (unsigned i = 0; i < SETTING_COUNT; ++i) {
         size_t n;
@@ -464,6 +497,12 @@ static bool core_ready(const char *root, const struct runtime_view *view, bool s
     identity_status_t status;
     if (!valid_component(root, NATIVE_LOADER, INTERPRETER, &status, NULL))
         return staged ? reject_boot(NATIVE_LOADER, identity_status_name(status)) : desktop_missing(NATIVE_LOADER);
+    if (view->length == sizeof(view->record) && !memcmp(view->record.version, "SZDEP005", 8)) {
+        char path[256];
+        snprintf(path, sizeof(path), "%s/%s", root, NATIVE_LOADER);
+        if (!loader_content_matches(path, view->record.loader_digest))
+            return staged ? reject_boot(NATIVE_LOADER, "content digest mismatch") : desktop_missing(NATIVE_LOADER);
+    }
     for (size_t i = 0; i < RUNTIME_COUNT(boot_programs); ++i) {
         if (!valid_component(root, boot_programs[i], i == 2 ? USER_PROGRAM : PROGRAM, &status, crc ? &crc[i] : NULL))
             return staged ? reject_boot(boot_programs[i], identity_status_name(status)) : desktop_missing(boot_programs[i]);

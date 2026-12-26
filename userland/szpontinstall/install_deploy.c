@@ -726,10 +726,26 @@ static bool source_identity(const install_manifest_t *m, const install_binding_t
     desktop->desktop = m->desktop;
     if (blake2b256(desktop->checksum, desktop, offsetof(install_desktop_source_t, checksum))) return false;
     if (length == sizeof(*desktop)) return true;
-    memcpy(record->version, "SZDEP004", 8);
+    memcpy(record->version, length == 692 ? "SZDEP004" : "SZDEP005", 8);
     memcpy(record->root, volumes->root, 16);
     memcpy(record->home, volumes->home, 16);
-    record->generated = *generated;
+    if (generated && length != 692) record->generated = *generated;
+    if (length == 692) {
+        return !blake2b256(record->checksum, record, offsetof(install_runtime_source_v004_t, checksum));
+    }
+    char path[256];
+    snprintf(path, sizeof(path), LIVE_ROOT "/%s", NATIVE_LOADER);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 || (uint64_t)st.st_size > SIZE_MAX) {
+        if (fd >= 0) close(fd);
+        return false;
+    }
+    size_t size = (size_t)st.st_size;
+    uint8_t *bytes = malloc(size);
+    bool loaded = bytes && read_exact(fd, bytes, size) && !blake2b256(record->loader_digest, bytes, size);
+    free(bytes);
+    if (close(fd) || !loaded) return false;
     return !blake2b256(record->checksum, record, offsetof(install_runtime_source_t, checksum));
 }
 
@@ -744,12 +760,13 @@ static bool read_binding(install_binding_t *binding, const install_manifest_t *m
     if (plan) plan->legacy = used == sizeof(*binding);
     if (used == sizeof(*binding)) return plan != NULL;
     runtime_settings_t derived;
-    if (used == sizeof(actual)) {
+    if (used == sizeof(actual) || used == 692) {
         if (!prepared) {
-            if (verify_installed_settings(m, NULL, true, &derived)) return false;
+            if (m && m->profile == PROFILE_DESKTOP && verify_installed_settings(m, NULL, true, &derived)) return false;
+            if (m && m->profile != PROFILE_DESKTOP) memset(&derived, 0, sizeof(derived));
             prepared = &derived;
         }
-        if (memcmp(prepared, &actual.generated, sizeof(*prepared))) return false;
+        if (m && m->profile == PROFILE_DESKTOP && memcmp(prepared, &actual.generated, sizeof(*prepared))) return false;
     }
     return !m || (source_identity(m, binding, &expected, used, volumes, prepared) &&
                   !memcmp(&expected, &actual, sizeof(actual)));
@@ -1114,9 +1131,8 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
         if (*root->home_path) memcpy(volumes.home, root->home_uuid, 16);
         if (phase == COPY_SYSTEM || (root->preserved && phase == WRITE_COMMIT)) {
             install_runtime_source_t source;
-            bool extended = m->profile == PROFILE_DESKTOP;
-            entry_t entry = {.kind = 'f', .mode = 0444, .size = extended ? sizeof(source) : sizeof(source.runtime.source)};
-            const char *wire = extended ? (const char *)&source : (const char *)&source.runtime.source;
+            entry_t entry = {.kind = 'f', .mode = 0444, .size = sizeof(source)};
+            const char *wire = (const char *)&source;
             if (!source_identity(m, &root->binding, &source, entry.size, &volumes, &generated) ||
                 write_generated(&entry, TARGET_FILE("/" BOOT_BINDING), wire)) return -1;
         }

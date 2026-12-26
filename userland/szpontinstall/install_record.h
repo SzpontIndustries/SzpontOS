@@ -7,7 +7,7 @@
 #include <string.h>
 
 _Static_assert(sizeof(install_binding_t) == 169 && sizeof(install_source_t) == 272 &&
-               sizeof(install_desktop_source_t) == 428 && sizeof(install_runtime_source_t) == 692,
+               sizeof(install_desktop_source_t) == 428 && sizeof(install_runtime_source_t) == 724,
                "installation records require a new version for layout changes");
 
 static const char layout_pattern[] = "Option \"XkbLayout\" \"us\"";
@@ -29,6 +29,12 @@ static inline bool record_checksum(const void *data, size_t length, const uint8_
     return !blake2b256(digest, data, length) && !memcmp(digest, checksum, sizeof(digest));
 }
 
+typedef struct {
+    uint8_t version[8]; install_desktop_source_t runtime; uint8_t root[16], home[16];
+    runtime_settings_t generated; uint8_t checksum[32];
+} install_runtime_source_v004_t;
+_Static_assert(sizeof(install_runtime_source_v004_t) == 692, "SZDEP004 wire layout changed");
+
 /* Normalize only after exact framing. Older records occupy the nested
  * runtime prefix and retain their original checksum boundaries. */
 static inline bool read_runtime_record(const char *path, const install_volumes_t *volumes,
@@ -42,18 +48,34 @@ static inline bool read_runtime_record(const char *path, const install_volumes_t
     install_binding_t *boot = &source->boot;
     if (n == sizeof(*record)) {
         memcpy(record, data, n);
-        if (memcmp(record->version, "SZDEP004", 8) || memcmp(record->root, volumes->root, 16) ||
+        if (memcmp(record->version, "SZDEP005", 8) || memcmp(record->root, volumes->root, 16) ||
             memcmp(record->home, volumes->home, 16) ||
             !record_checksum(record, offsetof(install_runtime_source_t, checksum), record->checksum)) return false;
+    } else if (n == 692) {
+        install_runtime_source_v004_t old;
+        memcpy(&old, data, sizeof(old));
+        if (memcmp(old.version, "SZDEP004", 8) || memcmp(old.root, volumes->root, 16) ||
+            memcmp(old.home, volumes->home, 16) ||
+            !record_checksum(&old, offsetof(install_runtime_source_v004_t, checksum), old.checksum)) return false;
+        memcpy(&record->runtime, &old.runtime, sizeof(old.runtime));
+        memcpy(record->root, old.root, sizeof(old.root));
+        memcpy(record->home, old.home, sizeof(old.home));
+        record->generated = old.generated;
+        memcpy(record->version, old.version, sizeof(old.version));
+        memcpy(record->checksum, old.checksum, sizeof(old.checksum));
+        if (record_checksum(&record->runtime, offsetof(install_desktop_source_t, checksum),
+                            record->runtime.checksum) == false) return false;
     } else {
-        if (n != sizeof(*desktop) && n != sizeof(*source) && n != sizeof(*boot)) return false;
+        if (n != sizeof(*desktop) && n != sizeof(*source) && n != sizeof(*boot) &&
+            n != 428) return false;
         memcpy(desktop, data, n);
     }
     if (memcmp(boot->version, "SZBIND01", 8) || boot->profile > PROFILE_DESKTOP ||
         !record_checksum(boot, offsetof(install_binding_t, checksum), boot->checksum)) return false;
     if (n >= sizeof(*source) && (memcmp(source->version, n == sizeof(*source) ? "SZDEP002" : "SZDEP003", 8) ||
         !record_checksum(source, offsetof(install_source_t, checksum), source->checksum))) return false;
-    if (n >= sizeof(*desktop) && (boot->profile != PROFILE_DESKTOP ||
+    if ((n == sizeof(*desktop) || n == 428) &&
+        (boot->profile != PROFILE_DESKTOP ||
         !record_checksum(desktop, offsetof(install_desktop_source_t, checksum), desktop->checksum))) return false;
     *length = n;
     return !digest || !blake2b256(digest, data, n);
