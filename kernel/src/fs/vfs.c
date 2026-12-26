@@ -30,6 +30,12 @@ static vfs_mount_t g_mounts[MAX_MOUNTS];
 static size_t g_mount_count = 0;
 static spinlock_t g_vfs_lock = SPINLOCK_INIT;
 
+/* A mounted filesystem retains its slot while open descriptions reference it. */
+uint32_t vfs_device_id(const vfs_node_t *node) {
+    const vfs_mount_t *m = __atomic_load_n(&node->mount, __ATOMIC_ACQUIRE);
+    return m ? (uint32_t)(m - g_mounts) + 1 : 0;
+}
+
 /* The covered directory's permissions are not consulted by prefix lookup.
  * Publish ownership with the slot, before any path can acquire a reference. */
 static bool mount_access(const vfs_mount_t *m, process_t *proc) {

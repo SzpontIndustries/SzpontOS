@@ -637,6 +637,21 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
                 phdr_vaddr = exe_base + p->p_vaddr + (ehdr.e_phoff - p->p_offset);
         }
     }
+    /* The native linker also runs directly for --list. In this case the
+     * entry point owns relocation, just as when mapped via PT_INTERP. */
+    bool self_relocating = false;
+    if (ehdr.e_type == ET_DYN && !info->interp_path[0]) {
+        static const struct { uint32_t namesz, descsz, type; char name[12]; } marker =
+            {9, 0, 0x535a4c44, "SzpontOS"};
+        for (unsigned i = 0; i < ehdr.e_phnum; ++i) {
+            const Elf64_Phdr *p = &raw_phdrs[i];
+            char note[sizeof(marker)];
+            if (p->p_type == PT_NOTE && p->p_filesz == sizeof(note) &&
+                p->p_offset <= file->length && sizeof(note) <= file->length - p->p_offset &&
+                file->ops->read(file, p->p_offset, sizeof(note), note) == sizeof(note) &&
+                !memcmp(note, &marker, sizeof(note))) self_relocating = true;
+        }
+    }
     kfree(raw_phdrs);
 
     if (!executable_entry || (info->interp_path[0] && (!phdr_vaddr ||
@@ -659,6 +674,10 @@ int elf_load_binary_info(vfs_node_t *file, pagemap_t *map, elf_exec_info_t *info
 
     uintptr_t calculated_brk = exe_base + exe_memsz;
     info->brk_start = (calculated_brk > 0x0000000000800000ULL) ? calculated_brk : 0x0000000000800000ULL;
+    if (self_relocating) {
+        kfree(exe_phdrs);
+        return 0;
+    }
 
     /* If an interpreter (e.g. Alpine /lib/ld-musl-x86_64.so.1) is specified and exists, load it */
     vfs_node_t *interp_file = NULL;

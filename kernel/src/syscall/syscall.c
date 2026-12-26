@@ -848,6 +848,7 @@ static int64_t sys_stat(const char *path, struct stat *buf) {
 
     struct stat kbuf;
     memset(&kbuf, 0, sizeof(struct stat));
+    kbuf.st_dev = vfs_device_id(node);
     kbuf.st_ino = node->inode;
     kbuf.st_nlink = node->nlink;
 
@@ -895,6 +896,7 @@ static int64_t sys_lstat(const char *path, struct stat *buf) {
 
     struct stat kbuf;
     memset(&kbuf, 0, sizeof(struct stat));
+    kbuf.st_dev = vfs_device_id(node);
     kbuf.st_ino = node->inode;
     kbuf.st_nlink = node->nlink;
 
@@ -934,6 +936,7 @@ static int64_t sys_fstat(int fd, struct stat *buf) {
 
     struct stat kbuf;
     memset(&kbuf, 0, sizeof(struct stat));
+    kbuf.st_dev = vfs_device_id(f->node);
     kbuf.st_ino = f->node->inode;
     kbuf.st_nlink = f->node->nlink;
 

@@ -6,7 +6,7 @@ $(LDSO_OBJ)/entry.o: $(LDSO_DIR)/entry.asm
 	@mkdir -p $(@D)
 	$(NASM) -f elf64 $< -o $@
 
-$(LDSO_OBJ)/loader.o: $(LDSO_DIR)/loader.c $(LDSO_DIR)/ldso.mk $(ROOT_DIR)/config.mk
+$(LDSO_OBJ)/loader.o: $(LDSO_DIR)/loader.c $(LDSO_DIR)/cache.h $(LDSO_DIR)/ldso.mk $(ROOT_DIR)/config.mk
 	@mkdir -p $(@D)
 	$(CC) $(USER_CFLAGS) -fno-builtin -fvisibility=hidden -c $< -o $@
 
@@ -23,3 +23,9 @@ $(SYSROOT_DIR)$(LDSO_PATH): $(ROOTFS_DIR)$(LDSO_PATH)
 
 .PHONY: ldso
 ldso: $(SYSROOT_DIR)$(LDSO_PATH)
+
+$(LDSO_OBJ)/host-ldconfig: $(ROOT_DIR)/userland/bin/ldconfig.c $(LDSO_DIR)/cache.h
+	@mkdir -p $(@D)
+	cc -O2 -DBUILD_ROOTFS_CACHE $< -o $@
+
+GENERATE_LD_CACHE = cd "$(ROOTFS_DIR)" && "$(LDSO_OBJ)/host-ldconfig"

@@ -160,6 +160,8 @@ static initramfs_entry_t *create_entry(const char *name, uint32_t flags, size_t 
         return NULL;
 
     strncpy(entry->node.name, name, sizeof(entry->node.name) - 1);
+    static uint32_t next_inode;
+    entry->node.inode = __atomic_add_fetch(&next_inode, 1, __ATOMIC_RELAXED);
     entry->node.flags = flags;
     entry->node.length = size;
     entry->node.permissions = mode ? mode : ((flags == VFS_TYPE_DIRECTORY) ? 0755 : 0644);

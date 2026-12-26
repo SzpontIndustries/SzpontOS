@@ -37,7 +37,7 @@ toolchain-info:
 #   kernel builds independently in parallel (no sysroot dependency) but
 #   `build` still waits for it. Order is enforced via inter-stamp deps below,
 #   not via flat prerequisite list.
-build: toolchain-info $(SYSROOT_STAMP) $(THIRDPARTY_STAMP) $(USERLAND_STAMP) $(MODULES_STAMP) $(KERNEL_ELF)
+build: toolchain-info $(SYSROOT_STAMP) $(THIRDPARTY_STAMP) $(USERLAND_STAMP) $(ROOTFS_DIR)/etc/ld.so.cache $(MODULES_STAMP) $(KERNEL_ELF)
 
 KERNEL_SRCS := $(shell find $(ROOT_DIR)/kernel/src $(ROOT_DIR)/kernel/include $(ROOT_DIR)/kernel/arch -type f 2>/dev/null)
 LIBC_SRCS   := $(shell find $(ROOT_DIR)/libc/src $(ROOT_DIR)/libc/include $(ROOT_DIR)/kernel/include/uapi -type f 2>/dev/null)
@@ -90,7 +90,11 @@ $(USERLAND_STAMP): $(USERLAND_SRCS) $(THIRDPARTY_STAMP) $(ROOT_DIR)/userland/Mak
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland
 	@mkdir -p $(dir $@) && touch $@
 
-userland: $(USERLAND_STAMP)
+$(ROOTFS_DIR)/etc/ld.so.cache: $(USERLAND_STAMP) $(LDSO_OBJ)/host-ldconfig
+	@mkdir -p $(@D)
+	@$(GENERATE_LD_CACHE)
+
+userland: $(USERLAND_STAMP) $(ROOTFS_DIR)/etc/ld.so.cache
 
 third-party: $(THIRDPARTY_STAMP)
 

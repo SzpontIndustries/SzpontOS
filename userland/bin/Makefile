@@ -95,7 +95,11 @@ all: progs symlinks
 $(BUILD_DIR)/userland/bin:
 	@mkdir -p $@
 
-progs: $(BIN_PROGS) $(USR_BIN_PROGS) $(TEST_PROGS)
+progs: $(BIN_PROGS) $(USR_BIN_PROGS) $(TEST_PROGS) $(ROOTFS_DIR)/sbin/ldconfig
+
+$(ROOTFS_DIR)/sbin/ldconfig: $(BUILD_DIR)/userland/bin/ldconfig.o $(CRT0_O) | $(SYSROOT_STAMP) $(LIBC_SO) $(SYSROOT_DIR)$(LDSO_PATH)
+	@mkdir -p $(@D)
+	$(CC) -nostdlib -Wl,--dynamic-linker=$(LDSO_PATH),-z,now,-z,relro $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -lc -o $@
 
 symlinks: $(BIN_PROGS) $(USR_BIN_PROGS)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin

@@ -3,10 +3,14 @@
 #include <stdbool.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/stat.h>
+#include "cache.h"
 
 typedef uintptr_t Word;
 enum { PAGE = 4096, MAX_PH = 128, MAX_OBJECTS = 64, MAX_IMAGE = 256 << 20,
-       DT_GNU_HASH = 0x6ffffef5, SHN_ABS = 0xfff1 };
+       DT_GNU_HASH = 0x6ffffef5, SHN_ABS = 0xfff1, PATH_CAP = 4096,
+       DT_VERSYM = 0x6ffffff0, DT_VERDEF = 0x6ffffffc, DT_VERDEFNUM,
+       DT_VERNEED, DT_VERNEEDNUM };
 
 static long call(long nr, Word a, Word b, Word c, Word d, Word e, Word f) {
     register Word r10 __asm__("r10") = d;
@@ -17,11 +21,19 @@ static long call(long nr, Word a, Word b, Word c, Word d, Word e, Word f) {
     return nr;
 }
 
-static void print(const char *s) {
+static void output(int fd, const char *s) {
     Word n = 0;
     while (s[n]) ++n;
-    call(SYS_write, 2, (Word)s, n, 0, 0, 0);
+    while (n) {
+        long done = call(SYS_write, fd, (Word)s, n, 0, 0, 0);
+        if (done == -4) continue;
+        if (done <= 0) break;
+        n -= done;
+        s += done;
+    }
 }
+
+static void print(const char *s) { output(2, s); }
 
 static _Noreturn void fail(const char *reason, const char *detail) {
     print("ld-szpontos: ");
@@ -44,12 +56,25 @@ static bool equal(const char *a, const char *b) {
 static Word down(Word x) { return x & ~(Word)(PAGE - 1); }
 static Word up(Word x) { return down(x + PAGE - 1); }
 
-typedef struct {
+typedef struct Version {
+    const char *name, *provider;
+    unsigned index;
+    bool weak;
+    struct Version *next;
+} Version;
+
+typedef struct Object {
     Word base, nph, ndyn, nsym, strsz;
     const Elf64_Phdr *ph;
     const Elf64_Dyn *dyn;
     const Elf64_Sym *sym;
     const char *str, *name, *soname;
+    const char *rpath, *runpath;
+    char path[PATH_CAP];
+    Word dev, ino;
+    struct Object *parent;
+    const uint16_t *versym;
+    Version *versions;
     const uint32_t *buckets, *chains;
     Word nbucket, first;
     bool gnu;
@@ -59,6 +84,11 @@ typedef struct {
 
 static Object graph[MAX_OBJECTS];
 static Word used;
+static struct { Object *from, *to; const char *alias; } edges[2048];
+static Word nedges;
+static bool secure, listing;
+static const char *library_path;
+static Cache cache;
 
 /* All dynamic addresses are object-relative. Never accept an address in a
  * hole, a neighbouring object, or a write into a read-only load segment. */
@@ -114,8 +144,99 @@ static void hashes(Object *o, Word sysv, Word gnu) {
     }
 }
 
+typedef struct { uint16_t rev, flags, index, count; uint32_t hash, aux, next; } VerDef;
+typedef struct { uint16_t rev, count; uint32_t file, aux, next; } VerNeed;
+typedef struct { uint32_t name, next; } DefAux;
+typedef struct { uint32_t hash; uint16_t flags, index; uint32_t name, next; } NeedAux;
+
+static uint32_t symbol_hash(const char *name, bool gnu) {
+    uint32_t hash = gnu ? 5381 : 0;
+    for (const unsigned char *s = (const unsigned char *)name; *s; ++s) {
+        if (gnu) hash = hash * 33 + *s;
+        else {
+            hash = (hash << 4) + *s;
+            uint32_t high = hash & 0xf0000000U;
+            hash = (hash ^ (high >> 24)) & ~high;
+        }
+    }
+    return hash;
+}
+
+static const Version *version(const Object *o, unsigned index) {
+    if (index < 2) return 0;
+    for (const Version *v = o->versions; v; v = v->next)
+        if (v->index == index) return v;
+    return 0;
+}
+
+static Word advance(Word addr, Word offset, Word minimum) {
+    check(offset >= minimum && !(offset & 3) && addr + offset > addr);
+    return addr + offset;
+}
+
+static void versions(Object *o, Word addr, Word count, bool need) {
+    static Version pool[4096];
+    static Word allocated;
+    check(!!addr == !!count && count <= 4096 && !(addr & 3));
+    while (count--) {
+        Word aux, n, next, size = need ? sizeof(VerNeed) : sizeof(VerDef);
+        const char *provider = 0;
+        unsigned index = 0;
+        uint32_t hash = 0;
+        if (need) {
+            const VerNeed *v = range(o, addr, size, PF_R);
+            check(v->rev == 1 && v->count);
+            provider = string(o, v->file);
+            check(*provider);
+            aux = advance(addr, v->aux, size);
+            n = v->count;
+            next = v->next;
+        } else {
+            const VerDef *v = range(o, addr, size, PF_R);
+            check(v->rev == 1 && v->count && v->index && v->index < 0x8000);
+            check((v->index == 1) == !!(v->flags & 1));
+            hash = v->hash;
+            index = v->index;
+            aux = advance(addr, v->aux, size);
+            n = v->count;
+            next = v->next;
+        }
+        for (Word j = 0; j < n; ++j) {
+            Word step, bytes = need ? sizeof(NeedAux) : sizeof(DefAux);
+            const char *name;
+            bool weak = false;
+            if (need) {
+                const NeedAux *a = range(o, aux, bytes, PF_R);
+                name = string(o, a->name);
+                index = a->index & 0x7fff;
+                hash = a->hash;
+                check(index >= 2);
+                weak = a->flags & 2;
+                step = a->next;
+            } else {
+                const DefAux *a = range(o, aux, bytes, PF_R);
+                name = string(o, a->name);
+                step = a->next;
+            }
+            check(*name && !!step == (j + 1 < n));
+            if (need || !j) {
+                check(hash == symbol_hash(name, false));
+                check(!version(o, index) && allocated < sizeof(pool)/sizeof(*pool));
+                Version *v = pool + allocated++;
+                *v = (Version){name, provider, index, weak, o->versions};
+                o->versions = v;
+            }
+            if (step) aux = advance(aux, step, bytes);
+        }
+        check(!!next == !!count);
+        if (next) addr = advance(addr, next, size);
+    }
+}
+
 static void parse(Object *o) {
     Word tags[DT_FLAGS + 1] = {0}, gnu = 0;
+    Word ver[4] = {0}, vs = 0;
+    bool rpath = false, runpath = false;
     for (Word i = 0; i < o->nph; ++i) {
         const Elf64_Phdr *p = o->ph + i;
         if (p->p_type != PT_DYNAMIC) continue;
@@ -126,6 +247,17 @@ static void parse(Object *o) {
             const Elf64_Dyn *d = o->dyn + o->ndyn;
             if (!d->d_tag) break;
             if (d->d_tag == DT_GNU_HASH) gnu = d->d_un.d_ptr;
+            if (d->d_tag == DT_RPATH) rpath = true;
+            if (d->d_tag == DT_RUNPATH) runpath = true;
+            if (d->d_tag == DT_VERSYM) {
+                check(!vs && d->d_un.d_ptr && !(d->d_un.d_ptr & 1));
+                vs = d->d_un.d_ptr;
+            }
+            if (d->d_tag >= DT_VERDEF && d->d_tag <= DT_VERNEEDNUM) {
+                Word k = d->d_tag - DT_VERDEF;
+                check(!ver[k] && d->d_un.d_val);
+                ver[k] = d->d_un.d_val;
+            }
             if ((Word)d->d_tag <= DT_FLAGS) tags[d->d_tag] = d->d_un.d_val;
             check(d->d_tag != DT_TEXTREL && d->d_tag != 36 /* DT_RELR */);
         }
@@ -137,8 +269,27 @@ static void parse(Object *o) {
     o->str = range(o, tags[DT_STRTAB], o->strsz, PF_R);
     check(!o->str[0] && !o->str[o->strsz - 1]);
     if (tags[DT_SONAME]) o->soname = string(o, tags[DT_SONAME]);
+    if (runpath) o->runpath = string(o, tags[DT_RUNPATH]);
+    else if (rpath) o->rpath = string(o, tags[DT_RPATH]);
     hashes(o, tags[DT_HASH], gnu);
+    /* An empty GNU hash omits all imports, including their symbol count. */
+    if (o->gnu && o->nsym == o->first && tags[DT_STRTAB] > tags[DT_SYMTAB]) {
+        Word bytes = tags[DT_STRTAB] - tags[DT_SYMTAB];
+        if (!(bytes % sizeof(Elf64_Sym)) && bytes / sizeof(Elf64_Sym) > o->nsym)
+            o->nsym = bytes / sizeof(Elf64_Sym);
+    }
     o->sym = range(o, tags[DT_SYMTAB], o->nsym * sizeof(*o->sym), PF_R);
+    versions(o, ver[0], ver[1], false);
+    versions(o, ver[2], ver[3], true);
+    check(vs || !o->versions);
+    if (vs) {
+        o->versym = range(o, vs, o->nsym * sizeof(uint16_t), PF_R);
+        for (Word i = 0; i < o->nsym; ++i) {
+            unsigned k = o->versym[i] & 0x7fff;
+            const Version *v = version(o, k);
+            check(k < 2 || (v && (o->sym[i].st_shndx || v->provider)));
+        }
+    }
     for (unsigned i = 0; i < 2; ++i) {
         Word bytes = tags[i ? DT_PLTRELSZ : DT_RELASZ];
         if (!bytes) continue;
@@ -171,76 +322,194 @@ static void finish(const Object *o) {
     }
 }
 
-static void read_at(long fd, Word offset, void *dst, Word size) {
+static bool read_exact(int fd, Word offset, void *dst, Word size) {
     while (size) {
         long n = call(SYS_pread64, fd, (Word)dst, size, offset, 0, 0);
         if (n == -4) continue;
-        check(n > 0 && (Word)n <= size);
+        if (n <= 0 || (Word)n > size) return false;
         dst = (char *)dst + n;
         offset += n;
         size -= n;
     }
+    return true;
 }
 
-/* The directory pointers themselves are RELATIVE relocations. They are first
- * read after the interpreter has relocated and sealed its own data. */
-static const char *const dirs[] = {"/lib/", "/usr/lib/"};
+static void read_at(int fd, Word offset, void *dst, Word size) {
+    check(read_exact(fd, offset, dst, size));
+}
 
-static long open_library(const char *name) {
-    char path[272];
-    check(*name && !equal(name, ".") && !equal(name, ".."));
-    for (Word i = 0; i < sizeof(dirs)/sizeof(*dirs); ++i) {
-        Word n = 0;
-        for (const char *s = dirs[i]; *s; ++s) path[n++] = *s;
-        for (const char *s = name; *s; ++s) {
-            check(*s != '/' && n < sizeof(path) - 1);
-            path[n++] = *s;
+static void close_fd(long fd) { call(SYS_close, fd, 0, 0, 0, 0, 0); }
+static long open_path(const char *path) { return call(SYS_open, (Word)path, 0, 0, 0, 0, 0); }
+
+static void read_cache(void) {
+    if (secure) return;
+    long fd = open_path(CACHE_PATH);
+    if (fd < 0) return;
+    long n = call(SYS_lseek, fd, 0, 2, 0, 0, 0);
+    if (n <= 0 || (Word)n > sizeof(cache) || !read_exact(fd, 0, &cache, n) || !valid_cache(&cache, n))
+        cache.count = 0;
+    close_fd(fd);
+}
+
+static bool prefix(const char *s, const char *key) {
+    while (*key) if (*s++ != *key++) return false;
+    return true;
+}
+
+static Word append(char *path, Word n, const char *s, Word len) {
+    while (len && *s) {
+        check(n < PATH_CAP - 1);
+        path[n++] = *s++;
+        --len;
+    }
+    path[n] = 0;
+    return n;
+}
+
+static Word expand(char *path, const Object *owner, const char *s, const char *end) {
+    Word origin = 0, n = 0;
+    for (Word i = 0; owner->path[i]; ++i)
+        if (owner->path[i] == '/') origin = i ? i : 1;
+    path[0] = 0;
+    while (*s && s != end) {
+        unsigned token = prefix(s, "${ORIGIN}") ? 9 : prefix(s, "$ORIGIN") ? 7 : 0;
+        if (token) {
+            check(!secure);
+            n = append(path, n, origin ? owner->path : ".", origin ? origin : 1);
+            s += token;
+        } else n = append(path, n, s++, 1);
+    }
+    return n;
+}
+
+static long search(char *path, const Object *owner, const char *list, const char *name) {
+    if (!list) return -1;
+    do {
+        const char *end = list;
+        while (*end && *end != ':') ++end;
+        Word n = expand(path, owner, list, end);
+        if (n && path[n-1] != '/') n = append(path, n, "/", 1);
+        append(path, n, name, PATH_CAP);
+        long fd = open_path(path);
+        if (fd >= 0) return fd;
+        if (!*end) break;
+        list = end + 1;
+    } while (true);
+    return -1;
+}
+
+static long find_library(char *path, const Object *owner, const char *raw) {
+    char expanded[PATH_CAP];
+    check(expand(expanded, owner, raw, 0));
+    const char *name = expanded;
+    for (const char *s = name; *s; ++s) {
+        if (*s != '/') continue;
+        if (secure && !((prefix(name, dirs[0]) && component(name + 5)) ||
+                        (prefix(name, dirs[1]) && component(name + 9))))
+            fail("untrusted dependency", name);
+        append(path, 0, name, PATH_CAP);
+        return open_path(path);
+    }
+    long fd;
+    if (!secure) {
+        if (!owner->runpath) {
+            for (const Object *p = owner; p; p = p->parent) {
+                fd = search(path, p, p->rpath, name);
+                if (fd >= 0) return fd;
+            }
         }
-        path[n] = 0;
-        long fd = call(SYS_open, (Word)path, 0, 0, 0, 0, 0);
+        fd = search(path, graph, library_path, name);
+        if (fd >= 0) return fd;
+        fd = search(path, owner, owner->runpath, name);
         if (fd >= 0) return fd;
     }
-    fail("cannot open library", name);
+    for (unsigned i = 0; i < cache.count; ++i) {
+        const CacheEntry *e = cache.entries + i;
+        if (!equal(name, e->name)) continue;
+        fd = search(path, owner, dirs[e->dir], e->file);
+        if (fd < 0) continue;
+        char soname[256];
+        long size = call(SYS_lseek, fd, 0, 2, 0, 0, 0);
+        if (size > 0 && (Word)size == e->size && scan_so(fd, size, soname) &&
+            equal(name, *soname ? soname : e->file)) return fd;
+        close_fd(fd);
+    }
+    for (unsigned i = 0; i < sizeof(dirs)/sizeof(*dirs); ++i) {
+        fd = search(path, owner, dirs[i], name);
+        if (fd >= 0) return fd;
+    }
+    return -1;
 }
 
-static void header(const Elf64_Ehdr *h) {
+static void header(const Elf64_Ehdr *h, bool program) {
     const unsigned char *id = h->e_ident;
     check(id[0] == 127 && id[1] == 'E' && id[2] == 'L' && id[3] == 'F' &&
           id[EI_CLASS] == ELFCLASS64 && id[EI_DATA] == ELFDATA2LSB && id[EI_VERSION] == EV_CURRENT &&
-          h->e_version == EV_CURRENT && h->e_type == ET_DYN && h->e_machine == EM_X86_64 &&
+          h->e_version == EV_CURRENT && (h->e_type == ET_DYN || (program && h->e_type == ET_EXEC)) && h->e_machine == EM_X86_64 &&
           h->e_ehsize == sizeof(*h) && h->e_phentsize == sizeof(Elf64_Phdr) &&
           h->e_phnum && h->e_phnum <= MAX_PH);
 }
 
-static void load(const char *name) {
+/* Linux and SzpontOS share syscall numbers but differ in stat field widths. */
+static bool linux_stat;
+static void identity(int fd, Word *dev, Word *ino) {
+    union { struct stat native; Word linux_fields[18]; } st;
+    check(call(SYS_fstat, fd, (Word)&st, 0, 0, 0, 0) == 0);
+    *dev = linux_stat ? st.linux_fields[0] : st.native.st_dev;
+    *ino = linux_stat ? st.linux_fields[1] : st.native.st_ino;
+}
+
+static Object *load(Object *owner, const char *name) {
     /* Keep immutable copies outside the relocated images. Share the header
      * budget across libraries instead of preallocating MAX_PH per object. */
     static Elf64_Phdr headers[1024];
     static Word consumed;
-    for (Word i = 0; i < used; ++i)
-        if ((graph[i].name && equal(name, graph[i].name)) ||
-            (graph[i].soname && equal(name, graph[i].soname))) return;
+    bool plain = true;
+    for (const char *s = name; *s; ++s) if (*s == '/' || *s == '$') plain = false;
+    if (plain) {
+        for (Word i = 0; i < used; ++i)
+            if (graph[i].soname && equal(name, graph[i].soname)) return graph + i;
+        for (Word i = 0; i < nedges; ++i)
+            if (equal(name, edges[i].alias)) return edges[i].to;
+    }
+    char path[PATH_CAP];
+    if (!owner) append(path, 0, name, PATH_CAP);
+    long fd = owner ? find_library(path, owner, name) : open_path(path);
+    if (fd < 0) fail("cannot open", name);
+    Word dev, ino;
+    identity(fd, &dev, &ino);
+    for (Word i = 0; i < used; ++i) {
+        if ((ino && graph[i].ino == ino && graph[i].dev == dev) || equal(path, graph[i].path)) {
+            close_fd(fd);
+            return graph + i;
+        }
+    }
     check(used < MAX_OBJECTS);
-    long fd = open_library(name);
     long len = call(SYS_lseek, fd, 0, 2, 0, 0, 0);
     Elf64_Ehdr h;
     check(len >= (long)sizeof(h));
     read_at(fd, 0, &h, sizeof(h));
-    header(&h);
+    header(&h, !owner);
     Word bytes = h.e_phnum * sizeof(Elf64_Phdr);
     check(h.e_phoff <= (Word)len && bytes <= len - h.e_phoff);
     check(consumed + h.e_phnum <= sizeof(headers)/sizeof(*headers));
     read_at(fd, h.e_phoff, headers + consumed, bytes);
     Object *o = &graph[used];
     o->name = name;
+    append(o->path, 0, path, PATH_CAP);
+    o->dev = dev;
+    o->ino = ino;
+    o->parent = owner;
     o->ph = headers + consumed;
     consumed += h.e_phnum;
     ++used;
     o->nph = h.e_phnum;
     Word end = 0, align = PAGE;
+    bool dynamic = false;
     for (Word i = 0; i < o->nph; ++i) {
         const Elf64_Phdr *p = o->ph + i;
-        check(p->p_type != PT_INTERP);
+        check(!owner || p->p_type != PT_INTERP);
+        if (p->p_type == PT_DYNAMIC) dynamic = true;
         if (p->p_type != PT_LOAD) continue;
         Word a = p->p_align;
         check(p->p_filesz <= p->p_memsz && p->p_offset <= (Word)len && p->p_filesz <= len - p->p_offset &&
@@ -253,6 +522,11 @@ static void load(const char *name) {
         end = up(p->p_vaddr + p->p_memsz);
     }
     check(end);
+    if (!dynamic && !owner && listing) {
+        close_fd(fd);
+        output(1, "statically linked\n");
+        return o;
+    }
     /* Reserve once without MAP_FIXED. Anonymous pages supply zeroed BSS,
      * including both partial pages; only file-backed bytes are read in. */
     Word span = end + align - PAGE;
@@ -269,21 +543,23 @@ static void load(const char *name) {
         cursor = up(dst + p->p_memsz);
     }
     protect(cursor, map + span, PROT_NONE);
-    call(SYS_close, fd, 0, 0, 0, 0, 0);
+    close_fd(fd);
     parse(o);
+    return o;
 }
 
-static const Elf64_Sym *lookup(const Object *o, const char *name) {
-    uint32_t hash = o->gnu ? 5381 : 0;
-    for (const unsigned char *s = (const unsigned char *)name; *s; ++s) {
-        if (o->gnu) hash = hash * 33 + *s;
-        else {
-            hash = (hash << 4) + *s;
-            uint32_t high = hash & 0xf0000000U;
-            hash = (hash ^ (high >> 24)) & ~high;
-        }
-    }
+static bool matches(const Object *o, Word index, const Version *wanted) {
+    unsigned tag = o->versym ? o->versym[index] : 1;
+    if (!(tag & 0x7fff)) return false;
+    if (!wanted) return !(tag & 0x8000);
+    const Version *v = version(o, tag & 0x7fff);
+    return v && equal(wanted->name, v->name);
+}
+
+static const Elf64_Sym *lookup(const Object *o, const char *name, const Version *wanted) {
+    uint32_t hash = symbol_hash(name, o->gnu);
     Word index = o->buckets[hash % o->nbucket];
+    const Elf64_Sym *weak = 0;
     for (Word steps = 0; index; ++steps) {
         check(steps < o->nsym && index >= o->first && index < o->nsym);
         uint32_t chain = o->chains[index - o->first];
@@ -291,11 +567,14 @@ static const Elf64_Sym *lookup(const Object *o, const char *name) {
         unsigned bind = ELF64_ST_BIND(s->st_info), visibility = s->st_other & 3;
         if ((!o->gnu || (chain | 1) == (hash | 1)) && s->st_shndx &&
             (bind == STB_GLOBAL || bind == STB_WEAK) && (visibility == 0 || visibility == 3) &&
-            equal(name, string(o, s->st_name))) return s;
+            equal(name, string(o, s->st_name)) && matches(o, index, wanted)) {
+            if (bind != STB_WEAK) return s;
+            if (!weak) weak = s;
+        }
         if (o->gnu && (chain & 1)) break;
         index = o->gnu ? index + 1 : chain;
     }
-    return 0;
+    return weak;
 }
 
 static Word address(const Object *o, const Elf64_Sym *s, bool copy) {
@@ -303,20 +582,67 @@ static Word address(const Object *o, const Elf64_Sym *s, bool copy) {
     return (Word)range(o, s->st_value, s->st_size, copy ? PF_R : 0);
 }
 
+static _Noreturn void missing(const Object *o, const char *name, const Version *wanted) {
+    print("ld-szpontos: "); print(o->path); print(": undefined symbol: "); print(name);
+    if (wanted) { print("@"); print(wanted->name); }
+    print("\n");
+    call(SYS_exit, 127, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
 static Word resolve(const Object *o, const Elf64_Sym *ref, bool copy) {
-    if (!copy && ref->st_shndx && (ELF64_ST_BIND(ref->st_info) == STB_LOCAL || (ref->st_other & 3)))
+    unsigned tag = o->versym ? o->versym[ref - o->sym] & 0x7fff : 1;
+    const Version *wanted = version(o, tag);
+    if (!copy && ref->st_shndx && (!tag || ELF64_ST_BIND(ref->st_info) == STB_LOCAL || (ref->st_other & 3)))
         return address(o, ref, false);
     const char *name = string(o, ref->st_name);
+    const Elf64_Sym *best = 0;
+    const Object *provider = 0;
     /* Normal references see the executable's interposing COPY definition.
      * Only the COPY source lookup must skip the executable. */
     for (Word i = copy ? 1 : 0; i < used; ++i) {
-        const Elf64_Sym *s = lookup(&graph[i], name);
+        const Elf64_Sym *s = lookup(&graph[i], name, wanted);
         if (!s) continue;
-        check(!copy || s->st_size >= ref->st_size);
-        return address(&graph[i], s, copy);
+        if (!best || ELF64_ST_BIND(s->st_info) != STB_WEAK) {
+            best = s;
+            provider = graph + i;
+        }
+        if (ELF64_ST_BIND(s->st_info) != STB_WEAK) break;
+    }
+    if (best) {
+        check(!copy || (best->st_size >= ref->st_size && (best->st_other & 3) != 3));
+        return address(provider, best, copy);
     }
     if (ELF64_ST_BIND(ref->st_info) == STB_WEAK) return 0;
-    fail("undefined symbol", name);
+    missing(o, name, wanted);
+}
+
+static void verify_versions(const Object *o) {
+    for (const Version *v = o->versions; v; v = v->next) {
+        if (!v->provider || v->weak) continue;
+        bool found = false;
+        for (Word j = 0; j < nedges; ++j) {
+            const Object *p = edges[j].to;
+            if (edges[j].from != o || !(equal(edges[j].alias, v->provider) ||
+                (p->soname && equal(p->soname, v->provider)))) continue;
+            for (const Version *def = p->versions; def; def = def->next)
+                if (!def->provider && def->index > 1 && equal(v->name, def->name)) found = true;
+        }
+        if (found) continue;
+        bool optional = false;
+        for (Word i = 1; i < o->nsym; ++i) {
+            if ((o->versym[i] & 0x7fff) != v->index) continue;
+            if (ELF64_ST_BIND(o->sym[i].st_info) != STB_WEAK)
+                missing(o, string(o, o->sym[i].st_name), v);
+            optional = true;
+        }
+        if (!optional) missing(o, v->provider, v);
+    }
+    if (!listing || !o->versym) return;
+    for (Word i = 1; i < o->nsym; ++i) {
+        const Elf64_Sym *s = o->sym + i;
+        if (!s->st_shndx && (o->versym[i] & 0x7fff) >= 2) resolve(o, s, false);
+    }
 }
 
 enum Phase { BOOTSTRAP, RELATIVE, SYMBOLS, COPIES };
@@ -355,27 +681,17 @@ static void relocate(const Object *o, enum Phase phase) {
     }
 }
 
-Word ld_start(const Word *stack) {
-    Word argc = stack[0];
-    const Word *argv = stack + 1;
-    check(!argv[argc]);
-    const Word *envp = argv + argc + 1;
-    while (*envp) ++envp;
-    Word aux[AT_ENTRY + 1] = {0};
-    for (const Word *a = envp + 1; a[0] != AT_NULL; a += 2)
-        if (a[0] <= AT_ENTRY) aux[a[0]] = a[1];
-    check(aux[AT_BASE] && aux[AT_PAGESZ] == PAGE && aux[AT_ENTRY] && aux[AT_PHDR] &&
-          aux[AT_PHENT] == sizeof(Elf64_Phdr) && aux[AT_PHNUM] && aux[AT_PHNUM] <= MAX_PH);
-
-    const Elf64_Ehdr *h = (void *)aux[AT_BASE];
-    header(h);
-    Object self = {.base = aux[AT_BASE], .ph = (void *)(aux[AT_BASE] + h->e_phoff), .nph = h->e_phnum};
-    parse(&self);
-    relocate(&self, BOOTSTRAP);
-    finish(&self);
-
+static void main_object(const Word *aux) {
     Object *main = graph;
     used = 1;
+    main->name = (const char *)aux[AT_EXECFN];
+    check(main->name && *main->name);
+    append(main->path, 0, main->name, PATH_CAP);
+    int fd = open_path(main->path);
+    if (fd >= 0) {
+        identity(fd, &main->dev, &main->ino);
+        close_fd(fd);
+    }
     main->ph = (void *)aux[AT_PHDR];
     main->nph = aux[AT_PHNUM];
     bool found = false;
@@ -390,11 +706,60 @@ Word ld_start(const Word *stack) {
     range(main, aux[AT_PHDR] - main->base, main->nph * sizeof(Elf64_Phdr), PF_R);
     range(main, aux[AT_ENTRY] - main->base, 1, PF_X);
     parse(main);
+}
+
+Word ld_start(const Word *stack, Word base) {
+    Word argc = stack[0];
+    const Word *argv = stack + 1;
+    check(!argv[argc]);
+    const Word *envp = argv + argc + 1;
+    while (*envp) ++envp;
+    Word aux[AT_EXECFN + 1] = {0};
+    for (const Word *a = envp + 1; a[0] != AT_NULL; a += 2)
+        if (a[0] <= AT_EXECFN) aux[a[0]] = a[1];
+    check((!aux[AT_BASE] || aux[AT_BASE] == base) && aux[AT_PAGESZ] == PAGE && aux[AT_ENTRY] && aux[AT_PHDR] &&
+          aux[AT_PHENT] == sizeof(Elf64_Phdr) && aux[AT_PHNUM] && aux[AT_PHNUM] <= MAX_PH);
+
+    const Elf64_Ehdr *h = (void *)base;
+    header(h, false);
+    Object self = {.base = base, .ph = (void *)(base + h->e_phoff), .nph = h->e_phnum};
+    parse(&self);
+    relocate(&self, BOOTSTRAP);
+    finish(&self);
+
+    char uts[512];
+    linux_stat = !call(SYS_uname, (Word)uts, 0, 0, 0, 0, 0) && equal(uts, "Linux");
+    secure = aux[AT_SECURE] != 0;
+    listing = !aux[AT_BASE];
+    if (!secure) {
+        for (const Word *p = argv + argc + 1; p < envp; ++p)
+            if (prefix((const char *)*p, "LD_LIBRARY_PATH=")) library_path = (const char *)*p + 16;
+    }
+    if (listing) {
+        if (argc != 3 || !equal((const char *)argv[1], "--list")) fail("usage: ld.so --list PROGRAM", 0);
+        load(0, (const char *)argv[2]);
+    } else main_object(aux);
+    read_cache();
     /* Appending while scanning produces the process-wide BFS lookup scope. */
     for (Word i = 0; i < used; ++i) {
-        const Object *o = graph + i;
-        for (Word j = 0; j < o->ndyn; ++j)
-            if (o->dyn[j].d_tag == DT_NEEDED) load(string(o, o->dyn[j].d_un.d_val));
+        Object *o = graph + i;
+        for (Word j = 0; j < o->ndyn; ++j) {
+            if (o->dyn[j].d_tag != DT_NEEDED) continue;
+            check(nedges < sizeof(edges)/sizeof(*edges));
+            const char *name = string(o, o->dyn[j].d_un.d_val);
+            edges[nedges].from = o;
+            edges[nedges].alias = name;
+            edges[nedges].to = load(o, name);
+            ++nedges;
+        }
+    }
+    for (Word i = 0; i < used; ++i) verify_versions(graph + i);
+    if (listing) {
+        for (Word i = 1; i < used; ++i) {
+            output(1, graph[i].name); output(1, " => "); output(1, graph[i].path); output(1, "\n");
+        }
+        call(SYS_exit, 0, 0, 0, 0, 0, 0);
+        __builtin_unreachable();
     }
     for (enum Phase phase = RELATIVE; phase <= COPIES; ++phase)
         for (Word i = 0; i < used; ++i) relocate(graph + i, phase);
