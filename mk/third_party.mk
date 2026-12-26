@@ -379,7 +379,8 @@ $(FASTFETCH_BUILD_DIR)/Makefile: third_party/fastfetch/CMakeLists.txt $(PORT_ABI
 	    -DCMAKE_SYSTEM_NAME=Linux \
 	    -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
 	    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-	    -DCMAKE_C_COMPILER="$(shell which -a $(CC) 2>/dev/null | grep -v '\.bear' | head -n 1 || which $(CC) 2>/dev/null || echo $(CC))" \
+	    -DCMAKE_C_COMPILER="$(or $(firstword $(shell which -a $(CC_RAW) 2>/dev/null | grep -v '\.bear')),$(CC_RAW))" \
+	    -DCMAKE_C_COMPILER_LAUNCHER="$(CCACHE)" \
 	    -DCMAKE_C_FLAGS="--sysroot=$(abspath $(SYSROOT_DIR)) -isystem $(abspath $(SYSROOT_DIR))/usr/include -D__linux__=1 -D__unix__=1 -ffreestanding -fno-builtin -O2" \
 	    -DCMAKE_EXE_LINKER_FLAGS="$(USER_LDFLAGS) -L$(SYSROOT_DIR)/usr/lib $(CRT0_O)" \
 	    -DCMAKE_C_STANDARD_LIBRARIES="-lm -lc -lgcc" \
