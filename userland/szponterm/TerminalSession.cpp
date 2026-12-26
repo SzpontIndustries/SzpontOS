@@ -202,6 +202,7 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         } else {
             const char *sh = !shell_path.empty() ? shell_path.c_str() : getenv("SHELL");
             if (!sh || !*sh || access(sh, X_OK) != 0) sh = "/bin/sh";
+            if (!shell_path.empty()) setenv("SHELL", sh, 1);
             char *argv[] = {const_cast<char *>(sh), nullptr};
             execvp(sh, argv);
             perror("szponterm shell");

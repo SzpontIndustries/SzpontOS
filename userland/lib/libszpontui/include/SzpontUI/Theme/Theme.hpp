@@ -70,6 +70,8 @@ struct TerminalProfile {
     std::string shell{"/bin/sh"};
 };
 
+bool operator==(const TerminalProfile &a, const TerminalProfile &b);
+
 struct ThemeInfo {
     std::string id;
     std::string name;
@@ -103,7 +105,8 @@ public:
     Appearance read_appearance() const;
     bool save_appearance(const Appearance &appearance, std::string &error);
     TerminalProfile read_terminal_profile() const;
-    bool save_terminal_profile(const TerminalProfile &profile, std::string &error);
+    bool save_terminal_profile(const TerminalProfile &profile, const TerminalProfile &expected,
+                               std::string &error);
 
 private:
     ThemeManager();

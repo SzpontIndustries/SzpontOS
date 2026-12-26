@@ -226,15 +226,15 @@ bool same_appearance(const Appearance &a, const Appearance &b) {
            a.border_width == b.border_width;
 }
 
-bool same_terminal(const TerminalProfile &a, const TerminalProfile &b) {
+} // namespace
+
+bool operator==(const TerminalProfile &a, const TerminalProfile &b) {
     return a.font_size == b.font_size && a.cursor_style == b.cursor_style &&
            a.cursor_blink == b.cursor_blink && a.palette == b.palette &&
            a.scrollback == b.scrollback && a.tab_mode == b.tab_mode &&
            a.status_bar == b.status_bar && a.padding == b.padding &&
            a.shell == b.shell;
 }
-
-} // namespace
 
 ThemeManager &ThemeManager::instance() {
     static ThemeManager instance;
@@ -331,37 +331,59 @@ Appearance ThemeManager::read_appearance() const {
     return appearance;
 }
 
-TerminalProfile ThemeManager::read_terminal_profile() const {
-    TerminalProfile profile;
-    auto dir = profile_directory();
-    if (dir.empty()) return profile;
+namespace {
+const char *terminal_error(const TerminalProfile &p) {
+    if (p.font_size < 10 || p.font_size > 28) return "Font size must be 10–28 px.";
+    if (p.scrollback < 500 || p.scrollback > 20000) return "History must be 500–20000 lines.";
+    if ((p.cursor_style != "block" && p.cursor_style != "underline" && p.cursor_style != "beam") ||
+        (p.palette != "theme" && p.palette != "emerald" && p.palette != "cyber" && p.palette != "contrast") ||
+        (p.tab_mode != "always" && p.tab_mode != "multiple" && p.tab_mode != "never") ||
+        (p.padding != "compact" && p.padding != "normal" && p.padding != "relaxed"))
+        return "Invalid terminal appearance.";
+    struct stat st {};
+    if (p.shell.empty() || p.shell.size() >= 128 || p.shell.front() != '/' ||
+        p.shell.find_first_of("\r\n\0", 0, 3) != std::string::npos || trim(p.shell) != p.shell ||
+        stat(p.shell.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || !(st.st_mode & 0111) ||
+        access(p.shell.c_str(), X_OK) != 0)
+        return "Choose an executable shell by absolute path.";
+    return nullptr;
+}
 
+// Caller holds the profile lock. A missing file represents first-use defaults.
+bool load_terminal(const std::string &path, TerminalProfile &profile) {
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return errno == ENOENT;
     Entries values;
-    int lock = open((dir + "/.terminal.lock").c_str(), O_RDONLY | O_CLOEXEC);
-    if (lock >= 0 && flock(lock, LOCK_SH) != 0) { close(lock); return profile; }
-    bool ok = read_ini(dir + "/terminal.conf", values);
-    if (lock >= 0) close(lock);
-    if (!ok) return profile;
+    if (!read_ini(path, values) || values.empty()) return false;
+    auto flag = [&](const char *key, bool &value) {
+        if (!values.count(key)) return true;
+        const auto &text = values[key];
+        if (text == "true" || text == "1") value = true;
+        else if (text == "false" || text == "0") value = false;
+        else return false;
+        return true;
+    };
+    if ((values.count("font_size") && !integer(values["font_size"], 10, 28, profile.font_size)) ||
+        (values.count("scrollback") && !integer(values["scrollback"], 500, 20000, profile.scrollback)) ||
+        !flag("cursor_blink", profile.cursor_blink) || !flag("status_bar", profile.status_bar)) return false;
+    if (values.count("cursor_style")) profile.cursor_style = values["cursor_style"];
+    if (values.count("palette")) profile.palette = values["palette"];
+    if (values.count("tab_mode")) profile.tab_mode = values["tab_mode"];
+    if (values.count("padding")) profile.padding = values["padding"];
+    if (values.count("shell")) profile.shell = values["shell"];
+    return !terminal_error(profile);
+}
+} // namespace
 
-    int font_size = 14, scrollback = 5000;
-    if (integer(values["font_size"], 10, 28, font_size)) profile.font_size = font_size;
-    if (values["cursor_style"] == "block" || values["cursor_style"] == "underline" ||
-        values["cursor_style"] == "beam") profile.cursor_style = values["cursor_style"];
-    if (values.count("cursor_blink"))
-        profile.cursor_blink = values["cursor_blink"] != "false" && values["cursor_blink"] != "0";
-    if (values["palette"] == "theme" || values["palette"] == "emerald" ||
-        values["palette"] == "cyber" || values["palette"] == "contrast")
-        profile.palette = values["palette"];
-    if (integer(values["scrollback"], 500, 20000, scrollback)) profile.scrollback = scrollback;
-    if (values["tab_mode"] == "always" || values["tab_mode"] == "multiple" ||
-        values["tab_mode"] == "never") profile.tab_mode = values["tab_mode"];
-    if (values.count("status_bar"))
-        profile.status_bar = values["status_bar"] != "false" && values["status_bar"] != "0";
-    if (values["padding"] == "compact" || values["padding"] == "normal" ||
-        values["padding"] == "relaxed") profile.padding = values["padding"];
-    if (!values["shell"].empty() && values["shell"].size() < 128 && values["shell"].front() == '/')
-        profile.shell = values["shell"];
-    return profile;
+TerminalProfile ThemeManager::read_terminal_profile() const {
+    auto dir = profile_directory();
+    if (dir.empty()) return {};
+    int lock = open((dir + "/.terminal.lock").c_str(), O_RDONLY | O_CLOEXEC);
+    if (lock < 0 && errno != ENOENT) return terminal_profile_;
+    TerminalProfile profile;
+    bool ok = (lock < 0 || flock(lock, LOCK_SH) == 0) && load_terminal(dir + "/terminal.conf", profile);
+    if (lock >= 0) close(lock);
+    return ok ? profile : terminal_profile_;
 }
 
 void ThemeManager::enable_profile() {
@@ -415,7 +437,7 @@ void ThemeManager::refresh_profile(bool check_file) {
     }
     if (update_term) {
         auto next_term = read_terminal_profile();
-        if (!same_terminal(next_term, terminal_profile_)) {
+        if (!(next_term == terminal_profile_)) {
             terminal_profile_ = std::move(next_term);
             terminal_changed();
         }
@@ -496,12 +518,10 @@ bool ThemeManager::save_appearance(const Appearance &appearance, std::string &er
     return true;
 }
 
-bool ThemeManager::save_terminal_profile(const TerminalProfile &profile, std::string &error) {
-    if (profile.font_size < 10 || profile.font_size > 28 ||
-        profile.scrollback < 500 || profile.scrollback > 20000 ||
-        profile.shell.empty() || profile.shell.front() != '/' ||
-        profile.shell.find_first_of("\r\n") != std::string::npos) {
-        error = "A terminal setting is invalid.";
+bool ThemeManager::save_terminal_profile(const TerminalProfile &profile, const TerminalProfile &expected,
+                                         std::string &error) {
+    if (auto reason = terminal_error(profile)) {
+        error = reason;
         return false;
     }
     auto dir = profile_directory();
@@ -516,6 +536,17 @@ bool ThemeManager::save_terminal_profile(const TerminalProfile &profile, std::st
         return false;
     }
     const auto target = dir + "/terminal.conf";
+    TerminalProfile current;
+    if (!load_terminal(target, current)) {
+        close(lock);
+        error = "Cannot read a valid terminal.conf.";
+        return false;
+    }
+    if (!(current == expected)) {
+        close(lock);
+        error = "Terminal changed elsewhere. Reload first.";
+        return false;
+    }
     auto temp = dir + "/.terminal-XXXXXX";
     int fd = mkstemp(temp.data());
     bool ok = fd >= 0;

@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
+#include <SzpontUI/Theme/TerminalControls.hpp>
 #include <SzpontSession/session_settings.h>
 #include "XdgApp.hpp"
 #include <cerrno>
@@ -716,7 +717,9 @@ public:
             {Symbol::Desktop, "Region & Language", "Regional settings for this account",
              "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"},
             {Symbol::File, "Default Apps", "Choose how this account opens documents",
-             "default applications open with mime text editor nano images png jpeg bmp"}
+             "default applications open with mime text editor nano images png jpeg bmp"},
+            {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
+             "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -745,6 +748,7 @@ public:
         build_system_tab();
         build_region_tab();
         build_apps_tab();
+        build_terminal_tab();
         add_child(mode_dialog_);
         mode_dialog_->on_dismissed.connect([this] {
             // DialogPanel dismisses before invoking the Keep callback.
@@ -756,6 +760,10 @@ public:
 
         sync_controls_from_state();
         select_tab(0);
+    }
+
+    ~SettingsCenter() override {
+        ThemeManager::instance().terminal_changed.disconnect(terminal_connection_);
     }
 
     void refresh_live_stats() {
@@ -858,7 +866,7 @@ protected:
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
                               tab_subtitles_[active_tab_], theme.caption_font(), theme.text_secondary());
         }
-        if (dirty_ || region_dirty_ || input_changed()) {
+        if (dirty_ || terminal_dirty() || region_dirty_ || input_changed()) {
             int pw = ui_px(116), ph = ui_px(24);
             Rect pill{header_rect_.right() - pw - ui_px(16), (header_rect_.height - ph) / 2, pw, ph};
             painter.fill_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.18f));
@@ -876,9 +884,33 @@ protected:
     }
 
 private:
-    void mark_dirty() {
-        dirty_ = true;
+    void mark_dirty(bool appearance = true) {
+        if (appearance) dirty_ = true;
         update(header_rect_);
+    }
+
+    bool terminal_dirty() const { return !(terminal_.draft() == saved_terminal_); }
+
+    void reload_terminal() {
+        saved_terminal_ = ThemeManager::instance().read_terminal_profile();
+        terminal_.load(saved_terminal_);
+        update(header_rect_);
+    }
+
+    void build_terminal_tab() {
+        terminal_tab_ = static_cast<int>(pages_.size());
+        auto page = std::make_shared<TabPage>("TerminalPage");
+        auto card = std::make_shared<SectionCard>("Szponterm", "Appearance and history apply to all open tabs.");
+        for (const auto &row : terminal_.rows()) card->add_row(row.label, {}, row.control);
+        page->add_card(card);
+        pages_.push_back(page);
+        reload_terminal();
+        terminal_.changed.connect([this] { mark_dirty(false); });
+        terminal_connection_ = ThemeManager::instance().terminal_changed.connect([this] {
+            if (!terminal_dirty()) reload_terminal();
+            else if (!(terminal_.draft() == ThemeManager::instance().terminal_profile()))
+                set_status("Terminal changed elsewhere. Reload first.", true);
+        });
     }
 
     void set_status(std::string msg, bool error = false) {
@@ -906,7 +938,7 @@ private:
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
         defaults_btn_->set_text(idx == apps_tab_ ? "Reset" : "Defaults");
-        revert_btn_->set_text(idx == apps_tab_ ? "Reload" : "Revert");
+        revert_btn_->set_text(idx == apps_tab_ || idx == terminal_tab_ ? "Reload" : "Revert");
         if (idx == apps_tab_) refresh_apps();
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
@@ -1452,6 +1484,12 @@ private:
     }
 
     void reset_defaults() {
+        if (active_tab_ == terminal_tab_) {
+            terminal_.load(TerminalProfile{});
+            mark_dirty(false);
+            set_status("Terminal defaults loaded. Click Apply to save.");
+            return;
+        }
         if (active_tab_ == apps_tab_) { save_app(true); return; }
         if (active_tab_ == display_tab_) {
             pending_region_.input = session_input_defaults();
@@ -1489,6 +1527,11 @@ private:
 
     void revert_changes() {
         if (active_tab_ == apps_tab_) { set_status({}); refresh_apps(); return; }
+        reload_terminal();
+        if (active_tab_ == terminal_tab_) {
+            set_status("Terminal settings reloaded.");
+            return;
+        }
         pending_region_ = saved_region_;
         pending_app_ = saved_app_;
         sync_controls_from_state();
@@ -1647,12 +1690,20 @@ private:
     void apply_all() {
         if (active_tab_ == apps_tab_) { save_app(false); return; }
         auto &manager = ThemeManager::instance();
+        std::string error;
+        if (terminal_dirty()) {
+            if (!manager.save_terminal_profile(terminal_.draft(), saved_terminal_, error)) {
+                set_status(error, true);
+                return;
+            }
+            saved_terminal_ = terminal_.draft();
+            update(header_rect_);
+        }
         auto latest = manager.read_appearance();
         if (!pending_app_.has_pinned_apps && latest.has_pinned_apps) {
             pending_app_.has_pinned_apps = true;
             pending_app_.pinned_apps = latest.pinned_apps;
         }
-        std::string error;
         if (dirty_ && !manager.save_appearance(pending_app_, error)) {
             set_status(error, true);
             return;
@@ -1703,6 +1754,10 @@ private:
     TimerId mode_response_timer_{};
     bool pending_mode_{false}, preview_{false};
     Appearance pending_app_, saved_app_;
+    TerminalControls terminal_;
+    TerminalProfile saved_terminal_;
+    ConnectionId terminal_connection_{};
+    int terminal_tab_{-1};
     SystemSnapshot snapshot_;
 
     std::shared_ptr<TextBox> search_{std::make_shared<TextBox>()};

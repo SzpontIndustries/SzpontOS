@@ -1,4 +1,5 @@
 #include "TerminalWidget.hpp"
+#include <SzpontUI/Theme/TerminalControls.hpp>
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Font/GlyphCache.hpp>
 #include <X11/keysym.h>
@@ -112,7 +113,7 @@ TerminalWidget::TerminalWidget(Window &window, std::vector<std::string> initial_
     add_child(search_close_);
 
     auto &tm = ThemeManager::instance();
-    profile_ = tm.read_terminal_profile();
+    profile_ = tm.terminal_profile();
     update_font_metrics();
 
     theme_conn_ = tm.changed.connect([this]() { apply_profile(); });
@@ -226,7 +227,9 @@ std::shared_ptr<GlyphBitmap> TerminalWidget::resolve_glyph(uint32_t codepoint) {
 }
 
 void TerminalWidget::apply_profile() {
-    profile_ = ThemeManager::instance().read_terminal_profile();
+    const auto &next = ThemeManager::instance().terminal_profile();
+    if (next.font_size != profile_.font_size) font_size_override_ = 0;
+    profile_ = next;
     update_font_metrics();
     for (auto &t : tabs_) {
         if (t.session) t.session->set_scrollback_limit(profile_.scrollback);
@@ -289,6 +292,8 @@ void TerminalWidget::sync_window_title() {
 }
 
 void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const std::string &custom_title) {
+    // A new tab can precede delivery of the config directory notification.
+    ThemeManager::instance().refresh_profile(true);
     int cols = std::clamp(grid_rect_.width / std::max(1, cell_w_), 16, 256);
     int rows = std::clamp(grid_rect_.height / std::max(1, cell_h_), 4, 128);
     if (width() <= 0 || height() <= 0) {
@@ -1168,8 +1173,7 @@ void TerminalWidget::open_preferences() {
         return;
     }
 
-    auto draft = std::make_shared<TerminalProfile>(ThemeManager::instance().read_terminal_profile());
-    prefs_win_ = std::make_shared<Window>(Size{ui_px(500), ui_px(480)}, "SzponTerm Preferences");
+    prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, "SzponTerm Preferences");
     prefs_win_->set_app_id("szponterm");
     prefs_win_->set_close_guard([this]() {
         if (prefs_win_) prefs_win_->hide();
@@ -1179,74 +1183,27 @@ void TerminalWidget::open_preferences() {
 
     class PrefsRoot final : public Widget {
     public:
-        explicit PrefsRoot(std::shared_ptr<TerminalProfile> d, std::function<void()> on_close,
-                           std::function<void()> on_save)
-            : Widget("TermPrefs"), draft_(std::move(d)), on_close_(std::move(on_close)),
-              on_save_(std::move(on_save)) {
-            font_seg_->set_options({"11", "13", "14", "16", "18", "22"});
-            static constexpr int sizes[] = {11, 13, 14, 16, 18, 22};
-            int fi = 2;
-            for (int i = 0; i < 6; ++i) if (draft_->font_size == sizes[i]) fi = i;
-            font_seg_->set_selected(fi, false);
-            font_seg_->on_selected.connect([this](int idx) { draft_->font_size = sizes[std::clamp(idx, 0, 5)]; });
-
-            pal_seg_->set_options({"Theme", "Emerald", "Cyber", "Contrast"});
-            int pi = 0;
-            if (draft_->palette == "emerald") pi = 1;
-            else if (draft_->palette == "cyber") pi = 2;
-            else if (draft_->palette == "contrast") pi = 3;
-            pal_seg_->set_selected(pi, false);
-            pal_seg_->on_selected.connect([this](int idx) {
-                static constexpr const char *p[] = {"theme", "emerald", "cyber", "contrast"};
-                draft_->palette = p[std::clamp(idx, 0, 3)];
-            });
-
-            cur_seg_->set_options({"Block", "Underline", "Beam"});
-            int ci = draft_->cursor_style == "underline" ? 1 : (draft_->cursor_style == "beam" ? 2 : 0);
-            cur_seg_->set_selected(ci, false);
-            cur_seg_->on_selected.connect([this](int idx) {
-                static constexpr const char *c[] = {"block", "underline", "beam"};
-                draft_->cursor_style = c[std::clamp(idx, 0, 2)];
-            });
-
-            blink_sw_->set_checked(draft_->cursor_blink, false);
-            blink_sw_->on_toggled.connect([this](bool on) { draft_->cursor_blink = on; });
-
-            tab_seg_->set_options({"Always", "Multiple", "Never"});
-            int ti = draft_->tab_mode == "multiple" ? 1 : (draft_->tab_mode == "never" ? 2 : 0);
-            tab_seg_->set_selected(ti, false);
-            tab_seg_->on_selected.connect([this](int idx) {
-                static constexpr const char *t[] = {"always", "multiple", "never"};
-                draft_->tab_mode = t[std::clamp(idx, 0, 2)];
-            });
-
-            pad_seg_->set_options({"Compact", "Normal", "Relaxed"});
-            int pdi = draft_->padding == "compact" ? 0 : (draft_->padding == "relaxed" ? 2 : 1);
-            pad_seg_->set_selected(pdi, false);
-            pad_seg_->on_selected.connect([this](int idx) {
-                static constexpr const char *p[] = {"compact", "normal", "relaxed"};
-                draft_->padding = p[std::clamp(idx, 0, 2)];
-            });
-
-            status_sw_->set_checked(draft_->status_bar, false);
-            status_sw_->on_toggled.connect([this](bool on) { draft_->status_bar = on; });
-
-            sb_seg_->set_options({"1000", "2000", "5000", "10000"});
-            static constexpr int sbs[] = {1000, 2000, 5000, 10000};
-            int sbi = 2;
-            for (int i = 0; i < 4; ++i) if (draft_->scrollback == sbs[i]) sbi = i;
-            sb_seg_->set_selected(sbi, false);
-            sb_seg_->on_selected.connect([this](int idx) { draft_->scrollback = sbs[std::clamp(idx, 0, 3)]; });
-
-            cancel_btn_->on_click.connect([this]() { on_close_(); });
+        explicit PrefsRoot(std::function<void()> close) : Widget("TermPrefs") {
+            reload();
+            reload_btn_->on_click.connect([this] { reload(); });
+            cancel_btn_->on_click.connect(close);
             save_btn_->set_style(ButtonStyle::Primary);
-            save_btn_->on_click.connect([this]() { on_save_(); });
+            save_btn_->on_click.connect([this, close] {
+                if (ThemeManager::instance().save_terminal_profile(controls_.draft(), saved_, error_))
+                    close();
+                else update();
+            });
+            for (const auto &row : controls_.rows()) add_child(row.control);
+            add_child(reload_btn_);
+            add_child(cancel_btn_);
+            add_child(save_btn_);
+        }
 
-            for (const auto &w : std::vector<std::shared_ptr<Widget>>{
-                     font_seg_, pal_seg_, cur_seg_, blink_sw_, tab_seg_, pad_seg_, status_sw_,
-                     sb_seg_, cancel_btn_, save_btn_}) {
-                add_child(w);
-            }
+        void reload() {
+            saved_ = ThemeManager::instance().read_terminal_profile();
+            controls_.load(saved_);
+            error_.clear();
+            update();
         }
 
         void arrange(Rect b) override {
@@ -1256,20 +1213,14 @@ void TerminalWidget::open_preferences() {
             int row_h = ui_px(42);
             int ctrl_w = std::clamp(width() * 52 / 100, ui_px(160), ui_px(280));
             int ch = ThemeManager::instance().control_height();
-            struct Entry { std::shared_ptr<Widget> w; bool is_sw; };
-            std::vector<Entry> rows = {
-                {font_seg_, false}, {pal_seg_, false}, {cur_seg_, false}, {blink_sw_, true},
-                {tab_seg_, false}, {pad_seg_, false}, {status_sw_, true}, {sb_seg_, false}
-            };
-            rows_y_.clear();
-            for (auto &r : rows) {
-                rows_y_.push_back({y, row_h});
-                int cw = r.is_sw ? ui_px(56) : ctrl_w;
-                r.w->arrange({width() - pad - cw, y + (row_h - ch) / 2, cw, ch});
+            for (const auto &row : controls_.rows()) {
+                int cw = dynamic_cast<Switch *>(row.control.get()) ? ui_px(56) : ctrl_w;
+                row.control->arrange({width() - pad - cw, y + (row_h - ch) / 2, cw, ch});
                 y += row_h;
             }
             int bw = ui_px(88);
             int by = height() - pad - ch;
+            reload_btn_->arrange({pad, by, bw, ch});
             save_btn_->arrange({width() - pad - bw, by, bw, ch});
             cancel_btn_->arrange({save_btn_->pos().x - ui_px(8) - bw, by, bw, ch});
         }
@@ -1283,45 +1234,25 @@ void TerminalWidget::open_preferences() {
                               "SzponTerm Preferences", theme.title_font(), theme.text_primary());
             painter.fill_rect({pad, ui_px(46), width() - 2 * pad, 1}, theme.surface_border());
 
-            static constexpr const char *labels[] = {
-                "Font Size (px)", "Color Palette", "Cursor Style", "Blinking Cursor",
-                "Tab Bar", "Inner Padding", "Status Bar", "Scrollback Lines"
-            };
-            for (size_t i = 0; i < rows_y_.size(); ++i) {
-                painter.draw_text({pad, rows_y_[i].first, width() / 2, rows_y_[i].second},
-                                  labels[i], theme.default_font(), theme.text_primary(),
+            for (const auto &row : controls_.rows()) {
+                painter.draw_text({pad, row.control->pos().y, width() / 2, row.control->height()},
+                                  row.label, theme.default_font(), theme.text_primary(),
                                   TextAlignment::Left, VerticalAlignment::Center);
             }
+            painter.draw_text({pad, save_btn_->pos().y - ui_px(28), width() - 2 * pad, ui_px(24)},
+                              error_, theme.caption_font(), theme.danger());
         }
 
     private:
-        std::shared_ptr<TerminalProfile> draft_;
-        std::function<void()> on_close_, on_save_;
-        std::vector<std::pair<int, int>> rows_y_;
-        std::shared_ptr<SegmentedControl> font_seg_{std::make_shared<SegmentedControl>()};
-        std::shared_ptr<SegmentedControl> pal_seg_{std::make_shared<SegmentedControl>()};
-        std::shared_ptr<SegmentedControl> cur_seg_{std::make_shared<SegmentedControl>()};
-        std::shared_ptr<Switch> blink_sw_{std::make_shared<Switch>("", true)};
-        std::shared_ptr<SegmentedControl> tab_seg_{std::make_shared<SegmentedControl>()};
-        std::shared_ptr<SegmentedControl> pad_seg_{std::make_shared<SegmentedControl>()};
-        std::shared_ptr<Switch> status_sw_{std::make_shared<Switch>("", true)};
-        std::shared_ptr<SegmentedControl> sb_seg_{std::make_shared<SegmentedControl>()};
+        TerminalControls controls_;
+        TerminalProfile saved_;
+        std::string error_;
+        std::shared_ptr<Button> reload_btn_{std::make_shared<Button>("Reload")};
         std::shared_ptr<Button> cancel_btn_{std::make_shared<Button>("Cancel")};
         std::shared_ptr<Button> save_btn_{std::make_shared<Button>("Save")};
     };
 
-    auto root = std::make_shared<PrefsRoot>(
-        draft,
-        [this]() { prefs_win_->hide(); },
-        [this, draft]() {
-            std::string err;
-            font_size_override_ = 0;
-            if (ThemeManager::instance().save_terminal_profile(*draft, err)) {
-                prefs_win_->hide();
-                show_toast("Preferences saved");
-            }
-        });
-    prefs_win_->set_root_widget(root);
+    prefs_win_->set_root_widget(std::make_shared<PrefsRoot>([this] { prefs_win_->hide(); }));
     prefs_win_->show();
 }
 
