@@ -9,6 +9,22 @@
 
 namespace Szponter::FileOperations {
 
+struct Source {
+    std::string path;
+    file_version_t version{};
+};
+
+struct RestoreTarget {
+    std::string original;
+    file_version_t metadata{};
+    Source ancestor{};
+};
+
+struct TrashItem {
+    Source source;
+    RestoreTarget target{};
+};
+
 struct Result {
     bool ok{false};
     int error{0};
@@ -19,6 +35,8 @@ struct Result {
     bool source_retained{false};
     bool cleanup_failed{false};
     std::vector<std::string> published_paths{};
+    std::vector<TrashItem> retry_items{};
+    std::vector<std::string> report{};
 };
 
 struct Transfer {
@@ -28,14 +46,14 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-enum class Operation { Copy, Move, Rename, OpenTrash, Trash, PrepareRestore, Restore, PrepareEmpty, Empty };
+enum class Operation { Copy, Move, Rename, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
 std::vector<std::string> volume_trashes();
 bool reserved_trash_path(const std::string &path);
 Result validate_trash(const std::string &root, const file_version_t &files);
-std::string original_path(const std::string &root, const std::string &name, unsigned long filesystem);
+RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem);
 enum class Phase { Scanning, Copying, Verifying, Publishing, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
 enum class Decision { Waiting, Skip, KeepBoth };
@@ -56,17 +74,13 @@ struct Progress {
     }
 };
 
-struct Source {
-    std::string path;
-    file_version_t version{};
-};
-
 struct Request {
     Operation operation;
     std::string source, destination;
     file_version_t version{}, directory{};
     RemovePlan plan{};
     std::vector<Source> sources{};
+    std::vector<TrashItem> items{};
 };
 
 // One joinable job per window. Only the atomic counters and gate are shared

@@ -200,11 +200,62 @@ public:
     std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
 };
 
+class TrashReport final : public Widget {
+public:
+    TrashReport() : Widget("TrashReport") {
+        add_child(rows);
+        add_child(done);
+        add_child(retry);
+        retry->set_style(ButtonStyle::Primary);
+        set_visible(false);
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int w = std::min(width() - ui_px(24), ui_px(760));
+        int h = std::min(height() - ui_px(24), ui_px(460));
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        int pad = ui_px(16), row = ThemeManager::instance().control_height();
+        int y = card.bottom() - pad - row;
+        rows->set_bounds({card.x + pad, card.y + ui_px(52), w - 2 * pad, h - row - ui_px(84)});
+        done->set_bounds({card.x + pad, y, ui_px(120), row});
+        retry->set_bounds({card.right() - pad - ui_px(180), y, ui_px(180), row});
+        std::vector<ListEntry> entries;
+        int columns = std::max(8, (w - 4 * pad) / ui_px(12));
+        for (const auto &line : lines) {
+            size_t at = 0;
+            auto chunk = [&] {
+                size_t start = at;
+                for (int i = 0; i < columns && at < line.size(); ++i) at = Utf8::next(line, at);
+                return line.substr(start, at - start);
+            };
+            while (at < line.size()) entries.push_back({chunk(), chunk(), {}});
+        }
+        rows->set_entries(std::move(entries));
+    }
+
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
+        painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
+        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(32), ui_px(36)},
+                          summary, theme.title_font(), theme.text_primary());
+    }
+
+    Rect card;
+    std::string summary;
+    std::vector<std::string> lines;
+    FileOperations::Request pending{};
+    std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> done{std::make_shared<Button>("Close")};
+    std::shared_ptr<Button> retry{std::make_shared<Button>("Retry failed")};
+};
+
 struct SzponterWindow::Navigation {
     std::string target, search, input, select;
     std::unique_ptr<FileItem> reveal;
     file_version_t identity{};
-    bool opened{};
+    bool opened{}, rescan{};
     Route route{Route::Open};
     int index{-1}, candidate{-1};
     ~Navigation() { if (candidate >= 0) ::close(candidate); }
@@ -275,13 +326,28 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
         X11Backend::instance().cancel_pastes(this);
     });
     chooser_ = std::make_shared<AppChooser>();
+    report_ = std::make_shared<TrashReport>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, terminal_btn_,
              hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, places_, list_, cancel_operation_, dialog_, chooser_}) {
+             cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, places_, list_, cancel_operation_, dialog_, chooser_, report_}) {
         add_child(widget);
     }
 
+    report_->done->on_click.connect([this] {
+        report_->set_visible(false);
+        report_->pending = {};
+        report_->lines.clear();
+        report_->rows->set_entries({});
+        set_focus_scope(nullptr);
+        list_->set_focus();
+        update();
+    });
+    report_->retry->on_click.connect([this] {
+        auto request = std::move(report_->pending);
+        report_->done->on_click();
+        if (!request.items.empty()) run_trash_action(std::move(request));
+    });
     cancel_operation_->set_visible(false);
     cancel_operation_->on_click.connect([this] { executor_.cancel(); });
     create_folder_btn_->set_style(ButtonStyle::Primary);
@@ -530,7 +596,10 @@ std::string SzponterWindow::expand_user_path(const std::string &raw) const {
 
 void SzponterWindow::navigate_to(const std::string &path) {
     if (path == trash_root_ + "/files" && !in_trash()) {
-        if (executor_.active() || waiting_ || request_) return restore_location();
+        if (waiting_ || request_) return restore_location();
+        // A running batch already owns the executor. Scan an existing Trash
+        // through the normal validated navigation path instead of creating it.
+        if (executor_.active()) return load_directory(path);
         return start_operation({Operation::OpenTrash, {}, trash_root_}, [this, path](auto result, auto, bool current) {
             if (!result.ok) {
                 restore_location();
@@ -667,7 +736,7 @@ struct SzponterWindow::Scan {
         entries.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
                           !name.empty() && name.front() == '.', is_sym, broken, id});
         if (!trash.empty() && id.filesystem == version.filesystem)
-            entries.back().original = FileOperations::original_path(trash, name, version.filesystem);
+            entries.back().restore = FileOperations::restore_target(trash, name, version.filesystem);
         return true;
     }
 };
@@ -904,7 +973,7 @@ void SzponterWindow::unavailable() {
         for (auto &button : {paste_btn_, new_folder_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
             button->set_enabled(false);
         if (creating_folder_) toggle_new_folder(false);
-        if (dialog_->is_visible()) dialog_->dismiss();
+        if (!conflict_dialog_ && dialog_->is_visible()) dialog_->dismiss();
         if (chooser_->is_visible()) chooser_->cancel->on_click();
         files_.clear();
         update_filter();
@@ -1150,7 +1219,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         history_.push_back(target);
         history_index_ = static_cast<int>(history_.size()) - 1;
     }
-    bool replay = same_dir && dirty_ && next->candidate < 0;
+    bool replay = next->rescan || (same_dir && dirty_ && next->candidate < 0);
     stop_monitor();
     bool preserve = same_dir && !unavailable_ && same_object(directory_, scan.version);
     if (!preserve) {
@@ -1158,7 +1227,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         waiting_ = false;
         X11Backend::instance().cancel_pastes(this);
         if (creating_folder_) toggle_new_folder(false);
-        if (dialog_->is_visible()) dialog_->dismiss();
+        if (!conflict_dialog_ && dialog_->is_visible()) dialog_->dismiss();
         if (chooser_->is_visible()) chooser_->cancel->on_click();
     }
     current_path_ = target;
@@ -1219,7 +1288,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
             continue;
         }
         if (!query.empty() && lower(entry.name).find(query) == std::string::npos &&
-            lower(entry.original).find(query) == std::string::npos) continue;
+            lower(entry.restore.original).find(query) == std::string::npos) continue;
 
         std::string icon = ":file";
         std::string detail = entry.broken_symlink ? "Broken link" : file_size(entry.size);
@@ -1241,7 +1310,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         if ((!select_name.empty() && entry.name == select_name) || (select_name.empty() && entry.full_path == cursor_)) {
             target_sel = static_cast<int>(rows.size());
         }
-        if (trash) detail = entry.original.empty() ? "Original location unavailable" : entry.original;
+        if (trash) detail = entry.restore.original.empty() ? "Original location unavailable" : entry.restore.original;
         if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
         rows.push_back({entry.name, detail, icon});
         visible_.push_back(i);
@@ -1535,7 +1604,7 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
                        operation == Operation::Rename ? "Rename" :
-                       operation == Operation::PrepareRestore || operation == Operation::Restore ? "Restore" :
+                       operation == Operation::Restore ? "Restore" :
                        operation == Operation::PrepareEmpty || operation == Operation::Empty ? "Empty Trash" : "Trash";
     progress_text_ = operation_label_ + "…";
     error_.clear();
@@ -1557,9 +1626,10 @@ void SzponterWindow::poll_operation() {
             conflict_dialog_ = false;
             if (p.decision == FileOperations::Decision::Waiting) executor_.cancel();
         }
-        if (conflict && !p.stop && p.decision == FileOperations::Decision::Waiting && !dialog_->is_visible()) {
+        if (conflict && !p.stop && p.decision == FileOperations::Decision::Waiting &&
+            !dialog_->is_visible() && !chooser_->is_visible()) {
             conflict_dialog_ = true;
-            dialog_->present("Name conflict", executor_.conflict_name(conflict) + " already exists.", "Keep both",
+            dialog_->present("Name conflict", "Already exists:\n" + executor_.conflict_name(conflict), "Keep both",
                 [this] { conflict_dialog_ = false; executor_.resolve(FileOperations::Decision::KeepBoth); },
                 "Skip", [this] { conflict_dialog_ = false; executor_.resolve(FileOperations::Decision::Skip); });
         }
@@ -1574,7 +1644,8 @@ void SzponterWindow::poll_operation() {
             bytes = file_size(p.bytes.load()) + " / " + bytes;
         }
         auto group = p.count ? " " + std::to_string(p.item.load()) + "/" + std::to_string(p.count) : "";
-        progress_text_ = operation_label_ + group + ": " + action + " · " + entries + " items · " + bytes;
+        progress_text_ = operation_label_ + group + ": " + (p.stop ? "cancelling" : action);
+        if (!p.count || p.total_entries) progress_text_ += " · " + entries + " items · " + bytes;
         update(status_);
         return;
     }
@@ -1596,9 +1667,9 @@ void SzponterWindow::poll_operation() {
     closing_ = false;
     bool current = !request_ && operation_request_ == request_serial_ &&
                    operation_navigation_ == navigation_ && current_directory();
-    // Cleanup and cut ownership are settled above. Report failures, but never
-    // replace a newer view's status or open a stale confirmation on success.
-    if (!current && result.ok) return;
+    // Batch reports belong to their snapshot, independent of the active view.
+    // Suppress stale confirmations for single operations after navigation.
+    if (!current && result.ok && result.report.empty()) return;
     completion(std::move(result), std::move(plan), current);
 }
 
@@ -1737,54 +1808,84 @@ void SzponterWindow::show_conflict(const Paste &offer, const std::string &name) 
 }
 
 void SzponterWindow::prompt_delete_selected() {
-    if (recursive_) return;
+    if (recursive_ || unavailable_) return;
     if (dialog_->is_visible() || executor_.active() || waiting_ || request_) return;
     if (protected_path(current_path_)) return paste_status("Use Restore or Empty Trash.");
-    FileItem item;
-    Selection target;
-    if (!selected_item(item) || !capture_selection(item, target)) return;
-    if (protected_path(target.path) || trash_root_.rfind(target.path + "/", 0) == 0)
-        return paste_status("Cannot move Trash or a containing folder into itself.");
-    dialog_->present("Move to Trash?", "Move \"" + item.name + "\" to Trash?", "Move", [this, target] {
-        if (target.navigation != navigation_ || request_) return paste_status("Folder changed. Move cancelled.");
-        run_trash_action({Operation::Trash, target.path, trash_root_, target.source, target.directory});
-    });
+    confirm_trash_selection(false);
+}
+
+void SzponterWindow::confirm_trash_selection(bool restore) {
+    if (selected_.empty()) return paste_status("Select files or folders first.");
+    if (creating_folder_) toggle_new_folder(false);
+    FileOperations::Request batch{restore ? Operation::Restore : Operation::Trash, {},
+                                  restore ? trash_for(current_path_) : trash_root_, {}, directory_};
+    for (auto index : visible_) {
+        const auto &item = files_[index];
+        auto selected = selected_.find(item.full_path);
+        if (selected != selected_.end()) batch.items.push_back({{item.full_path, selected->second}, item.restore});
+    }
+    if (batch.items.size() != selected_.size()) return refresh_operation("Selection changed. Please select again.");
+    auto count = std::to_string(batch.items.size());
+    auto message = restore ? "Restore " + count + " selected to original locations?\nMissing folders will be created."
+                           : "Move " + count + " selected items to Trash?";
+    if (batch.items.size() == 1) {
+        auto &item = batch.items.front();
+        message = restore ? "Restore to the original location?\n" + item.target.original
+                          : "Move to Trash?\n" + item.source.path;
+    }
+    dialog_->present(restore ? "Restore selection?" : "Move to Trash?", message, restore ? "Restore" : "Move",
+        [this, navigation = navigation_, batch = std::move(batch)]() mutable {
+            if (navigation != navigation_ || request_) return paste_status("Folder changed. Operation cancelled.");
+            run_trash_action(std::move(batch));
+        });
 }
 
 void SzponterWindow::prompt_trash_action(bool empty) {
     if (!in_trash() || unavailable_ || dialog_->is_visible() || executor_.active() || waiting_ || request_) return;
+    if (!empty) return confirm_trash_selection(true);
+    if (files_.empty()) return paste_status("Trash is empty.");
     Selection target{{}, navigation_, {}, directory_};
-    if (empty) {
-        if (files_.empty()) return paste_status("Trash is empty.");
-    } else {
-        FileItem item;
-        if (!selected_item(item)) return paste_status("Select an item to restore.");
-        if (!capture_selection(item, target)) return;
-    }
     auto root = trash_for(current_path_);
-    start_operation({empty ? Operation::PrepareEmpty : Operation::PrepareRestore, target.path, root, target.source, target.directory},
-        [this, target, empty, root](auto result, auto plan, bool current) {
+    start_operation({Operation::PrepareEmpty, {}, root, {}, target.directory},
+        [this, target, root](auto result, auto plan, bool current) {
             if (!result.ok) {
                 if (current && result.conflict) schedule_scan();
-                return paste_status((empty ? "Cannot empty Trash: " : "Cannot restore: ") + result.detail);
+                return paste_status("Cannot empty Trash: " + result.detail);
             }
             if (!current || chooser_->is_visible() || dialog_->is_visible()) return;
-            auto message = empty ? "Permanently delete all " + result.detail + " items from " + root + ", including hidden files?"
-                                 : "Restore to \"" + result.detail + "\"? Missing folders will be created.";
-            dialog_->present(empty ? "Empty Trash?" : "Restore item?", message, empty ? "Empty" : "Restore",
-                [this, target, plan, empty, root] {
-                    if (target.navigation != navigation_ || request_) return paste_status("Trash view changed. Operation cancelled.");
-                    run_trash_action({empty ? Operation::Empty : Operation::Restore, target.path, root,
-                                      target.source, target.directory, plan});
-                });
+            auto message = "Permanently delete all " + result.detail + " items from " + root + ", including hidden files?";
+            dialog_->present("Empty Trash?", message, "Empty", [this, target, plan, root] {
+                if (target.navigation != navigation_ || request_) return paste_status("Trash view changed. Operation cancelled.");
+                run_trash_action({Operation::Empty, {}, root, {}, target.directory, plan});
+            });
         });
 }
 
 void SzponterWindow::run_trash_action(FileOperations::Request request) {
     auto operation = request.operation;
-    start_operation(std::move(request), [this, operation](auto result, auto, bool current) {
+    auto root = request.destination;
+    auto directory = request.directory;
+    start_operation(std::move(request), [this, operation, root, directory](auto result, auto, bool current) {
         std::string message;
         if (operation == Operation::Trash) refresh_trashes();
+        if (!result.report.empty()) {
+            if (request_) request_->rescan = true;
+            schedule_scan();
+            if (recursive_) restart_search();
+            paste_status(result.detail);
+            if (result.ok && result.report.size() == 1) return paste_status(result.report.front());
+            if (chooser_->is_visible()) chooser_->cancel->on_click();
+            report_->summary = std::move(result.detail);
+            report_->lines = std::move(result.report);
+            report_->pending = {operation, {}, root, {}, directory};
+            report_->pending.items = std::move(result.retry_items);
+            report_->retry->set_visible(!report_->pending.items.empty());
+            report_->arrange({0, 0, width(), height()});
+            report_->set_visible(true);
+            set_focus_scope(report_.get());
+            report_->rows->set_focus();
+            return update();
+        }
         if (result.ok) message = operation == Operation::Empty ? "Trash emptied." : result.detail;
         else if (result.partial) message = "Trash partially emptied: " + result.detail;
         else if (result.published) message = "Item moved with errors: " + result.detail;
@@ -1874,6 +1975,7 @@ void SzponterWindow::layout_controls() {
     if (executor_.active()) status_.width -= ui_px(90);
     dialog_->arrange({0, 0, width(), height()});
     chooser_->arrange({0, 0, width(), height()});
+    report_->arrange({0, 0, width(), height()});
 }
 
 void SzponterWindow::on_resize(ResizeEvent &event) {
@@ -1921,6 +2023,12 @@ void SzponterWindow::on_paint(Painter &painter) {
 void SzponterWindow::on_key_down(KeyEvent &event) {
     auto key = event.keysym();
     auto mods = event.modifiers();
+
+    if (report_->is_visible()) {
+        if (key == XK_Escape) report_->done->on_click();
+        event.accept();
+        return;
+    }
 
     if (chooser_->is_visible()) {
         if (key == XK_Escape) chooser_->cancel->on_click();

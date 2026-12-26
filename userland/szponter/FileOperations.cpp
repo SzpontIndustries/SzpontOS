@@ -525,10 +525,12 @@ bool inside(const std::string &path, const std::string &root) {
     return path == root || path.rfind(root + "/", 0) == 0;
 }
 
-struct GuardedPath {
-    std::string path;
-    file_version_t version{};
-};
+using GuardedPath = Source;
+
+bool same_directory(file_version_t expected, const file_version_t &current) {
+    expected.changes = current.changes;
+    return same(expected, current);
+}
 
 // Walk components without following links. For restore, remember the deepest
 // existing directory at confirmation time, including its mutation counter.
@@ -802,8 +804,7 @@ Result move_to_trash(Progress &progress, const Request &req, const Trash &trash)
 } // namespace
 
 struct Removal {
-    GuardedPath info, parent;
-    std::string original;
+    GuardedPath parent;
     Tree tree;
     std::vector<GuardedPath> records;
     size_t bytes{};
@@ -865,38 +866,51 @@ Result read_info(GuardedPath &info, std::string &original, const std::string &vo
     return ok();
 }
 
-Result prepare_restore(Request &req, const Trash &trash) {
-    auto plan = std::make_shared<Removal>();
-    plan->info.path = trash.metadata(req.source);
-    auto r = read_info(plan->info, plan->original, trash.volume, req.version.filesystem);
-    if (!r.ok) return r;
-    if (reserved_trash_path(plan->original) || inside(plan->original, trash.root) || inside(trash.root, plan->original))
-        return fail(EINVAL, "invalid restore location");
-    r = directories(parent_of(plan->original), plan->parent, {}, false, true);
-    if (!r.ok) return r;
-    if (plan->parent.version.filesystem != req.version.filesystem) return fail(EXDEV, "restore location");
-    struct stat st{};
-    if (!lstat(plan->original.c_str(), &st)) return fail(EEXIST, plan->original.c_str());
-    if (errno != ENOENT) return fail(errno, "inspect restore location");
-    r.detail = plan->original;
-    req.plan = std::move(plan);
-    return r;
+Decision ask_conflict(Progress &p) {
+    p.decision = Decision::Waiting;
+    p.conflict_item = p.item.load();
+    while (!p.stop && p.decision == Decision::Waiting) usleep(20000);
+    p.conflict_item = 0;
+    return p.decision.load();
 }
 
-Result restore(Progress &progress, const Request &req) {
-    const auto &plan = *req.plan;
+struct TrashBatch {
+    std::map<std::string, file_version_t> directories;
+    std::map<std::string, file_version_t> created;
+    const RestoreTarget *target{};
+    bool skipped{};
+};
+
+Result restore(Progress &progress, const Request &req, const Trash &trash, TrashBatch &batch) {
+    const auto &target = *batch.target;
+    GuardedPath info{trash.metadata(req.source)};
+    std::string original;
+    auto r = read_info(info, original, trash.volume, req.version.filesystem);
+    if (!r.ok) return r;
+    if (!same(info.version, target.metadata) || original != target.original)
+        return fail(EAGAIN, "Trash metadata changed");
+    if (reserved_trash_path(original) || inside(original, trash.root) || inside(trash.root, original))
+        return fail(EINVAL, "invalid restore location");
+    auto folder = parent_of(original);
     GuardedPath parent;
-    auto r = directories(plan.parent.path, parent);
-    if (r.ok && !same(parent.version, plan.parent.version)) r = fail(EAGAIN, "restore location changed");
-    if (r.ok) r = check(plan.info.path, plan.info.version);
+    r = directories(target.ancestor.path.empty() ? folder : target.ancestor.path, parent);
+    if (!r.ok) return r;
+    if (!same_directory(target.ancestor.version, parent.version)) return fail(EAGAIN, "restore location changed");
+    if (parent.version.filesystem != req.version.filesystem) return fail(EXDEV, "restore location");
     std::vector<GuardedPath> created;
-    auto folder = parent_of(plan.original);
     while (r.ok && parent.path != folder) {
         if (progress.cancelled()) { r = cancelled(); break; }
         auto end = folder.find('/', parent.path.size() + 1);
         GuardedPath child{folder.substr(0, end)};
         r = check(parent.path, parent.version);
         if (!r.ok) break;
+        // Missing components may now exist only if an earlier restore made them.
+        auto known = batch.created.find(child.path);
+        if (known != batch.created.end()) {
+            r = directories(child.path, parent);
+            if (r.ok && !same_directory(known->second, parent.version)) r = fail(EAGAIN, "recreated folder replaced");
+            continue;
+        }
         if (szpont_stage(child.path.c_str(), nullptr, &child.version)) {
             r = fail(errno, "recreate original folder");
             break;
@@ -907,12 +921,40 @@ Result restore(Progress &progress, const Request &req) {
         r = check(parent.path, parent.version);
         parent = child;
     }
-    if (r.ok) r = relocate(progress, req, plan.info, parent, plan.original);
+    auto destination = original;
+    for (unsigned suffix = 0; r.ok; ++suffix) {
+        if (progress.stop) { r = cancelled(); break; }
+        struct stat st{};
+        if (lstat(destination.c_str(), &st)) {
+            if (errno != ENOENT) { r = fail(errno, "inspect restore location"); break; }
+            r = relocate(progress, req, info, parent, destination);
+            if (r.error != EEXIST || r.published || r.cleanup_failed) break;
+            progress.gate = Gate::Open;
+            r = ok();
+        }
+        if (!suffix) {
+            auto choice = ask_conflict(progress);
+            if (progress.stop) { r = cancelled(); break; }
+            if (choice == Decision::Skip) { batch.skipped = true; r = fail(EEXIST, "name conflict"); break; }
+        }
+        auto slash = original.find_last_of('/') + 1;
+        auto prefix = "(" + std::to_string(suffix + 1) + ") ";
+        auto limit = std::min<size_t>(127, 255 - slash);
+        if (prefix.size() >= limit) { r = fail(ENAMETOOLONG, "alternate name"); break; }
+        auto end = std::min(original.size(), slash + limit - prefix.size());
+        while (end > slash && end < original.size() && (original[end] & 0xc0) == 0x80) --end;
+        destination = original.substr(0, slash) + prefix + original.substr(slash, end - slash);
+        if (suffix >= 9999) r = fail(EEXIST, "no free restore name");
+    }
+    if (r.published) {
+        for (const auto &dir : created) batch.created.emplace(dir.path, dir.version);
+        batch.created.emplace(destination, req.version);
+    }
     if (r.ok) {
-        cleanup(plan.info, r, req.source);
-        if (r.ok) r = sync_folder(parent_of(plan.info.path));
+        cleanup(info, r, req.source);
+        if (r.ok) r = sync_folder(parent_of(info.path));
         r.published = true;
-        if (r.ok) r.detail = "Restored to " + plan.original;
+        if (r.ok) r.detail = "Restored to " + destination;
     } else if (!r.published) {
         progress.phase = Phase::Cleanup;
         while (!created.empty()) {
@@ -982,7 +1024,7 @@ Result empty_trash(Progress &progress, Removal &plan, const Trash &trash) {
     return r;
 }
 
-Result trash_operation(Progress &progress, Request &req) {
+Result trash_operation(Progress &progress, Request &req, TrashBatch *batch = nullptr) {
     Trash trash{req.destination};
     bool moving = req.operation == Operation::Trash;
     if (progress.cancelled()) return cancelled();
@@ -1001,6 +1043,12 @@ Result trash_operation(Progress &progress, Request &req) {
     }
     auto r = moving ? select_trash(req, trash) : trash.open(req.operation == Operation::OpenTrash && trash.volume.empty(), req.directory.filesystem);
     if (!r.ok || req.operation == Operation::OpenTrash) return r;
+    if (batch) {
+        for (const auto *dir : {&trash.files, &trash.info}) {
+            auto [it, inserted] = batch->directories.emplace(dir->path, dir->version);
+            if (!inserted && !same_directory(it->second, dir->version)) return fail(EAGAIN, "Trash folder replaced");
+        }
+    }
     if (moving) return move_to_trash(progress, req, trash);
     if (!same(req.directory, trash.files.version)) return fail(EAGAIN, "Trash changed");
     if (req.operation == Operation::PrepareEmpty) return prepare_empty(progress, req, trash);
@@ -1009,8 +1057,7 @@ Result trash_operation(Progress &progress, Request &req) {
     if (req.version.filesystem != req.directory.filesystem) return fail(EXDEV, "nested mount");
     r = check(req.source, req.version);
     if (!r.ok) return r;
-    if (req.operation == Operation::PrepareRestore) return prepare_restore(req, trash);
-    if (req.operation == Operation::Restore && req.plan && !req.plan->original.empty()) return restore(progress, req);
+    if (req.operation == Operation::Restore && batch) return restore(progress, req, trash, *batch);
     return fail(EINVAL, "invalid Trash operation");
 }
 
@@ -1071,14 +1118,78 @@ Result validate_trash(const std::string &root, const file_version_t &files) {
     return r;
 }
 
-std::string original_path(const std::string &root, const std::string &name, unsigned long filesystem) {
+RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem) {
     GuardedPath record{root + "/info/" + name + ".trashinfo"};
-    std::string path;
-    if (!read_info(record, path, trash_volume(root), filesystem).ok) return {};
-    return path;
+    RestoreTarget target;
+    if (!read_info(record, target.original, trash_volume(root), filesystem).ok) return {};
+    target.metadata = record.version;
+    if (!directories(parent_of(target.original), target.ancestor, {}, false, true).ok) target.ancestor = {};
+    return target;
 }
 
 namespace {
+Result trash_group(Progress &p, const Request &request) {
+    Result summary;
+    TrashBatch batch;
+    size_t done = 0, failed = 0, skipped = 0;
+    for (const auto &item : request.items) {
+        const auto &src = item.source;
+        const auto label = encode_path(src.path);
+        if (p.stop) {
+            ++skipped;
+            summary.report.push_back("Skipped (cancelled): " + label);
+            continue;
+        }
+        p.gate = Gate::Open;
+        ++p.item;
+        p.phase = Phase::Verifying;
+        batch.target = &item.target;
+        batch.skipped = false;
+        // Each rename advances the parent counter. Never adopt a different
+        // inode, generation or mount, even when retrying from another view.
+        GuardedPath parent;
+        auto r = directories(parent_of(src.path), parent);
+        if (r.ok && !same_directory(request.directory, parent.version)) r = fail(EAGAIN, "source folder replaced");
+        if (r.ok && p.stop) r = cancelled();
+        if (r.ok) {
+            Request one{request.operation, src.path, request.destination, src.version, parent.version};
+            r = trash_operation(p, one, &batch);
+        }
+        summary.published |= r.published;
+        summary.cleanup_failed |= r.cleanup_failed;
+        if (r.ok) {
+            ++done;
+            summary.report.push_back(label + " — " + r.detail);
+        } else if ((batch.skipped || r.error == ECANCELED) && !r.cleanup_failed && !r.published) {
+            ++skipped;
+            summary.report.push_back((batch.skipped ? "Skipped (name conflict): " : "Skipped (cancelled): ") + label);
+        } else {
+            ++failed;
+            if (!summary.error) summary.error = r.error;
+            if (!r.published && !r.cleanup_failed) summary.retry_items.push_back(item);
+            summary.report.push_back((r.published ? "Moved with errors: " : r.cleanup_failed ? "Check manually: " : "Failed: ") +
+                                     label + " — " + r.detail);
+        }
+    }
+    // Retain the identity of any missing ancestor recreated by this batch.
+    for (auto &item : summary.retry_items) {
+        if (item.target.original.empty()) continue;
+        auto path = parent_of(item.target.original);
+        while (path != "/" && path != item.target.ancestor.path) {
+            auto known = batch.created.find(path);
+            if (known != batch.created.end()) { item.target.ancestor = {path, known->second}; break; }
+            path = parent_of(path);
+        }
+    }
+    summary.ok = done == request.items.size();
+    summary.partial = summary.published && !summary.ok;
+    if (p.stop && !summary.ok && !summary.error) summary.error = ECANCELED;
+    summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") +
+        (request.operation == Operation::Trash ? "Trashed " : "Restored ") + std::to_string(done) +
+        ", skipped " + std::to_string(skipped) + ", failed " + std::to_string(failed);
+    return summary;
+}
+
 // Reject aliases in parent components. A selected symlink itself is an entry,
 // not its referent. SzpontOS realpath alone does not resolve symlinks.
 Result validate_group(Progress &progress, const Request &request) {
@@ -1130,12 +1241,9 @@ Result transfer_group(Progress &p, const Request &request) {
             struct stat existing{};
             if (!lstat(destination.c_str(), &existing)) {
                 if (!suffix) {
-                    p.decision = Decision::Waiting;
-                    p.conflict_item = p.item.load();
-                    while (!p.stop && p.decision == Decision::Waiting) usleep(20000);
-                    p.conflict_item = 0;
+                    auto choice = ask_conflict(p);
                     if (p.stop) break;
-                    if (p.decision == Decision::Skip) { skip = true; break; }
+                    if (choice == Decision::Skip) { skip = true; break; }
                 }
                 destination = prefix + "(" + std::to_string(++suffix) + ") " + name;
                 if (!fits(destination)) r = fail(ENAMETOOLONG, "alternate name");
@@ -1144,13 +1252,11 @@ Result transfer_group(Progress &p, const Request &request) {
             if (errno != ENOENT) { r = fail(errno, "check destination"); break; }
             // Each previous publication changes the directory counter. Bind a
             // fresh counter only after checking the original directory identity.
-            auto expected = request.directory;
             GuardedPath parent;
             r = directories(request.destination, parent);
             if (!r.ok) break;
             const auto &directory = parent.version;
-            expected.changes = directory.changes;
-            if (!same(directory, expected)) { r = fail(EAGAIN, "destination replaced"); break; }
+            if (!same_directory(request.directory, directory)) { r = fail(EAGAIN, "destination replaced"); break; }
             r = transfer(p, source.path, destination, {source.version, directory, moving});
             if (r.error != EEXIST || r.published || r.cleanup_failed || lstat(destination.c_str(), &existing)) break;
             p.gate = Gate::Open;
@@ -1181,6 +1287,7 @@ Result transfer_group(Progress &p, const Request &request) {
 } // namespace
 
 std::string Executor::conflict_name(size_t item) const {
+    if (!request_.items.empty()) return request_.items.at(item - 1).target.original;
     const auto &path = request_.sources.at(item - 1).path;
     return path.substr(path.find_last_of('/') + 1);
 }
@@ -1197,7 +1304,7 @@ int Executor::start(Request request) {
     request_ = std::move(request);
     progress_.phase = Phase::Scanning;
     progress_.stop = false;
-    progress_.count = request_.sources.size();
+    progress_.count = request_.items.empty() ? request_.sources.size() : request_.items.size();
     progress_.item = progress_.conflict_item = 0;
     progress_.gate = Gate::Open;
     progress_.entries = 0;
@@ -1225,7 +1332,8 @@ void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     auto &request = job.request_;
     auto &progress = job.progress_;
-    if (!request.sources.empty()) job.result_ = transfer_group(progress, request);
+    if (!request.items.empty()) job.result_ = trash_group(progress, request);
+    else if (!request.sources.empty()) job.result_ = transfer_group(progress, request);
     else if (request.operation == Operation::Copy || request.operation == Operation::Move || request.operation == Operation::Rename)
         job.result_ = transfer(progress, request.source, request.destination,
                                {request.version, request.directory, request.operation != Operation::Copy});

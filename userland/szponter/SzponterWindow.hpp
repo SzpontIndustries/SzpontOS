@@ -14,6 +14,7 @@
 namespace Szponter {
 
 class AppChooser;
+class TrashReport;
 
 class FileList : public SzpontUI::ListBox {
 public:
@@ -36,7 +37,7 @@ struct FileItem {
     bool is_symlink{false};
     bool broken_symlink{false};
     file_version_t version{};
-    std::string original{};
+    FileOperations::RestoreTarget restore{};
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -108,6 +109,7 @@ private:
     void toggle_new_folder(bool show);
     void create_folder();
     void prompt_delete_selected();
+    void confirm_trash_selection(bool restore);
     void prompt_trash_action(bool empty);
     void run_trash_action(FileOperations::Request request);
     void refresh_trashes(bool initial = false);
@@ -165,6 +167,7 @@ private:
     std::shared_ptr<SzpontUI::Button> empty_btn_{std::make_shared<SzpontUI::Button>("Empty Trash")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
     std::shared_ptr<AppChooser> chooser_;
+    std::shared_ptr<TrashReport> report_;
     std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
     std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
