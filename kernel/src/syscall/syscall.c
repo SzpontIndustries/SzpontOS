@@ -3470,8 +3470,10 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
         if (timeout != 0) {
             for (unsigned int i = 0; i < nfds; i++) {
                 int fd = fds[i].fd;
-                if (fd >= 0 && fd < MAX_FD && proc->fds[fd] && proc->fds[fd]->node) {
-                    vfs_node_t *node = proc->fds[fd]->node;
+                file_descriptor_t *file = fd_get(proc, fd);
+                if (!file) continue;
+                if (file->node) {
+                    vfs_node_t *node = file->node;
                     if (wait_count < MAX_FD) {
                         wait_nodes[wait_count++] = node;
                     } else {
@@ -3487,6 +3489,8 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
                             has_external = true;
                     }
                 }
+                /* Wait buckets only hash the address. Never pin across sleep. */
+                fd_release(file);
             }
         }
 
@@ -3499,13 +3503,16 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
         for (unsigned int i = 0; i < nfds; i++) {
             fds[i].revents = 0;
             int fd = fds[i].fd;
-            if (fd < 0 || fd >= MAX_FD || !proc->fds[fd]) {
+            if (fd < 0) continue;
+            file_descriptor_t *file = fd_get(proc, fd);
+            if (!file) {
                 fds[i].revents = POLLNVAL;
                 ready++;
                 continue;
             }
 
-            fds[i].revents = vfs_poll_node(proc->fds[fd], fds[i].events);
+            fds[i].revents = vfs_poll_node(file, fds[i].events);
+            fd_release(file);
             if (fds[i].revents)
                 ready++;
         }
@@ -3557,6 +3564,17 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
 typedef struct {
     uint64_t fds_bits[16]; /* 1024 descriptors */
 } kernel_fd_set_t;
+
+static int sys_poll(uintptr_t user_fds, unsigned int nfds, int timeout) {
+    if (!nfds) return 0;
+    if (nfds > MAX_FD) return -22;
+    struct pollfd fds[MAX_FD];
+    size_t bytes = nfds * sizeof(*fds);
+    if (!copy_from_user(fds, user_fds, bytes)) return -14;
+    int result = kernel_sys_poll(fds, nfds, timeout);
+    if (result >= 0 && !copy_to_user(user_fds, fds, bytes)) return -14;
+    return result;
+}
 
 static int64_t sys_select(int nfds, void *readfds, void *writefds, void *exceptfds, void *timeout) {
     if (nfds < 0 || nfds > 1024)
@@ -3866,7 +3884,7 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
     case SYS_lstat:
         return sys_lstat((const char *)a1, (struct stat *)a2);
     case SYS_poll:
-        return kernel_sys_poll((struct pollfd *)a1, (unsigned int)a2, (int)a3);
+        return sys_poll(a1, (unsigned int)a2, (int)a3);
     case SYS_lseek:
         return sys_lseek((int)a1, (off_t)a2, (int)a3);
     case SYS_mmap:

@@ -662,12 +662,14 @@ void devfs_init(void) {
     g_drm_ops.mmap = devfs_drm_mmap;
     g_drm_ops.file_read = drm_read;
     g_drm_ops.file_release = drm_release;
+    g_drm_ops.file_detach = drm_detach;
     g_drm_ops.poll = drm_poll;
 
     g_drm_render_ops.file_ioctl = drm_render_ioctl;
     g_drm_render_ops.mmap = devfs_drm_mmap;
     g_drm_render_ops.file_read = drm_read;
     g_drm_render_ops.file_release = drm_release;
+    g_drm_render_ops.file_detach = drm_detach;
     g_drm_render_ops.poll = drm_poll;
 
     g_devfs_root = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));

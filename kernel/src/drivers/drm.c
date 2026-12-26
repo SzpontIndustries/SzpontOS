@@ -40,12 +40,32 @@ typedef struct drm_client {
     size_t reserved;
     struct drm_client *next;
     vfs_node_t *node;
-    bool cancelled, reading;
+    wait_queue_t readers;
+    uint64_t cancel_generation;
+    bool cancelled, reading, notify_after_read;
     bool handles[DRM_MAX_DUMB_BUFFERS];
 } drm_client_t;
 
 static drm_client_t *client(file_descriptor_t *file) {
     return __atomic_load_n(&file->private_data, __ATOMIC_ACQUIRE);
+}
+
+/* read may precede the first ioctl, including on a duplicated descriptor. */
+static drm_client_t *get_client(file_descriptor_t *file) {
+    drm_client_t *c = client(file);
+    if (c) return c;
+    _Static_assert(sizeof(drm_client_t) <= PAGE_SIZE, "DRM client must fit in one page");
+    uintptr_t page = pmm_alloc_page();
+    if (!page) return client(file);
+    c = PHYS_TO_VIRT(page);
+    memset(c, 0, sizeof(*c));
+    c->node = file->node;
+    wait_queue_init(&c->readers);
+    void *empty = NULL;
+    if (__atomic_compare_exchange_n(&file->private_data, &empty, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return c;
+    pmm_free_page(page);
+    return empty;
 }
 
 static spinlock_t g_drm_lock = SPINLOCK_INIT;
@@ -1102,7 +1122,9 @@ static void reset_timeline(void) {
         c->reserved = 0;
         spinlock_acquire(&g_drm_lock);
         c->cancelled = true;
+        ++c->cancel_generation;
         spinlock_release(&g_drm_lock);
+        wait_queue_wake_all(&c->readers);
         vfs_poll_notify(c->node, POLLERR);
     }
     uint32_t frame;
@@ -1123,8 +1145,13 @@ static void complete_event(drm_client_t *c, drm_pending_t event, uint64_t ns) {
     };
     q->tail = (q->tail + 1) % DRM_MAX_EVENTS;
     ++q->count;
+    bool readable = !c->reading;
+    if (!readable) c->notify_after_read = true;
     spinlock_release(&g_drm_lock);
-    vfs_poll_notify(c->node, POLLIN | POLLRDNORM);
+    if (readable) {
+        wait_queue_wake_all(&c->readers);
+        vfs_poll_notify(c->node, POLLIN | POLLRDNORM);
+    }
 }
 
 static uint64_t service_timeline(void) {
@@ -1185,7 +1212,6 @@ static int prepare_submission(drm_client_t *c, bool event, bool deferred) {
 
 static void schedule_event(file_descriptor_t *file, drm_pending_t event) {
     drm_client_t *c = client(file);
-    c->node = file->node;
     if (event.target <= g_clock.sequence) {
         complete_event(c, event, g_clock.timestamp_ns);
         return;
@@ -1235,11 +1261,17 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_pag
         drm_pending_t ev = { g_clock.sequence + sync, flip.user_data, DRM_EVENT_FLIP_COMPLETE };
         if (sync) schedule_event(file, ev);
         else {
-            client(file)->node = file->node;
             complete_event(client(file), ev, rtc_get_monotonic_ns());
         }
     }
     return 0;
+}
+
+static bool client_open(process_t *proc, file_descriptor_t *file) {
+    if (!proc || proc->closing) return false;
+    for (int i = 0; i < MAX_FD; ++i)
+        if (__atomic_load_n(&proc->fds[i], __ATOMIC_ACQUIRE) == file) return true;
+    return false;
 }
 
 static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank *user_vbl) {
@@ -1276,13 +1308,7 @@ static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank 
             wait_queue_commit_timeout(&g_modeset, &waiter, delay, true);
             /* sys_ioctl pins the file until return, so last close cannot
              * reach drm_release while this syscall is sleeping. */
-            bool open = false;
-            for (int i = 0; i < MAX_FD; ++i) {
-                if (__atomic_load_n(&proc->fds[i], __ATOMIC_ACQUIRE) == file) {
-                    open = true;
-                    break;
-                }
-            }
+            bool open = client_open(proc, file);
             kms_lock();
             if (!open || proc->closing) return -9;
             thread_t *thread = sched_get_current_thread();
@@ -1567,40 +1593,79 @@ static int drm_ioctl_revoke_lease(struct drm_mode_revoke_lease *lease) {
     return -38; /* ENOSYS */
 }
 
-ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size) {
-    if (size < sizeof(struct drm_event_vblank)) return -22;
+/* sys_read pins the description, so final release cannot wake a sleeping
+ * reader. Serialize detach with the fd check and waiter registration. */
+void drm_detach(file_descriptor_t *file) {
     spinlock_acquire(&g_drm_lock);
     drm_client_t *c = client(file);
-    drm_event_queue_t *queue = c ? &c->queue : NULL;
-    if (!queue || !queue->count) {
-        bool cancelled = c && c->cancelled;
-        if (c) c->cancelled = false;
-        spinlock_release(&g_drm_lock);
-        return cancelled ? -5 : -11;
-    }
-    if (c->reading) {
-        spinlock_release(&g_drm_lock);
-        return -11;
-    }
-    c->reading = true;
-    struct drm_event_vblank ev = queue->events[queue->head];
     spinlock_release(&g_drm_lock);
-    bool copied = copy_to_user((uintptr_t)buffer, &ev, sizeof(ev));
+    if (c) wait_queue_wake_all(&c->readers);
+    vfs_poll_notify(file->node, 0); /* Recheck fd numbers, not a data edge. */
+}
+
+ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size) {
+    const size_t length = sizeof(struct drm_event_vblank);
+    if (size < length) return -22;
+    drm_client_t *c = get_client(file);
+    if (!c) return -12;
+    process_t *proc = sched_get_current_process();
+    thread_t *thread = sched_get_current_thread();
+    drm_event_queue_t *queue = &c->queue;
     spinlock_acquire(&g_drm_lock);
-    c->reading = false;
-    if (copied) {
-        queue->head = (queue->head + 1) % DRM_MAX_EVENTS;
-        queue->count--;
+    uint64_t generation = c->cancel_generation;
+    for (;;) {
+        int error = 0;
+        if (!client_open(proc, file)) error = -9;
+        else if (!c->reading && queue->count) break;
+        else if (c->cancelled || generation != c->cancel_generation) {
+            /* Every waiter sees the reset even after POLLERR is consumed. */
+            c->cancelled = false;
+            error = -5;
+        } else if (file->flags & 0x0800 /* O_NONBLOCK */) error = -11;
+        else if ((proc->pending_signals | thread->thread_pending) & ~thread->blocked_signals) error = -4;
+        if (error) {
+            spinlock_release(&g_drm_lock);
+            return error;
+        }
+        wait_node_t waiter;
+        wait_queue_prepare(&c->readers, &waiter, NULL);
+        spinlock_release(&g_drm_lock);
+        wait_queue_commit_timeout(&c->readers, &waiter, 0, false);
+        spinlock_acquire(&g_drm_lock);
     }
+
+    /* Reserve the current prefix in place. Producers append only, and the
+     * occupied slots still count against capacity during usercopy. */
+    c->reading = true;
+    size_t head = queue->head, count = queue->count;
+    if (count > size / length) count = size / length;
     spinlock_release(&g_drm_lock);
-    return copied ? (ssize_t)sizeof(ev) : -14;
+    size_t copied = 0;
+    while (copied < count) {
+        if (!copy_to_user((uintptr_t)buffer + copied * length, &queue->events[head], length)) break;
+        head = (head + 1) % DRM_MAX_EVENTS;
+        ++copied;
+    }
+    spinlock_acquire(&g_drm_lock);
+    queue->head = head;
+    queue->count -= copied;
+    c->reading = false;
+    bool readable = queue->count != 0;
+    bool notify = c->notify_after_read || copied < count;
+    c->notify_after_read = false;
+    spinlock_release(&g_drm_lock);
+    if (readable) {
+        wait_queue_wake_all(&c->readers);
+        if (notify) vfs_poll_notify(c->node, POLLIN | POLLRDNORM);
+    }
+    return copied ? (ssize_t)(copied * length) : -14;
 }
 
 short drm_poll(file_descriptor_t *file, short events) {
     spinlock_acquire(&g_drm_lock);
     drm_client_t *c = client(file);
-    drm_event_queue_t *queue = c ? &c->queue : NULL;
-    bool ready = queue && queue->count;
+    bool ready = c && !c->reading && c->queue.count;
+    if (c && c->reading && (events & (POLLIN | POLLRDNORM))) c->notify_after_read = true;
     bool cancelled = c && c->cancelled;
     spinlock_release(&g_drm_lock);
     return (cancelled ? POLLERR : 0) |
@@ -2660,15 +2725,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
 }
 
 int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
-    if (!client(file)) {
-        _Static_assert(sizeof(drm_client_t) <= PAGE_SIZE, "DRM client must fit in one page");
-        uintptr_t page = pmm_alloc_page();
-        if (!page) return -12;
-        void *data = PHYS_TO_VIRT(page), *empty = NULL;
-        memset(data, 0, sizeof(drm_client_t));
-        if (!__atomic_compare_exchange_n(&file->private_data, &empty, data, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
-            pmm_free_page(page);
-    }
+    if (!get_client(file)) return -12;
     switch (request) {
     case DRM_IOCTL_MODE_GETRESOURCES:
     case DRM_IOCTL_MODE_GETCONNECTOR:

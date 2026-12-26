@@ -9,6 +9,8 @@ $(LDSO_OBJ)/loader.o: $(LDSO_DIR)/loader.c $(LDSO_DIR)/cache.h $(LDSO_DIR)/ldso.
 	@mkdir -p $(@D)
 	$(CC) $(USER_CFLAGS) -fno-builtin -fvisibility=hidden -c $< -o $@
 
+# Recursive clients also consume loader.d generated at the repository root.
+vpath libc/% $(ROOT_DIR)
 -include $(LDSO_OBJ)/loader.d
 
 $(ROOTFS_DIR)$(LDSO_PATH): $(LDSO_OBJ)/entry.o $(LDSO_OBJ)/memory.o $(LDSO_OBJ)/loader.o

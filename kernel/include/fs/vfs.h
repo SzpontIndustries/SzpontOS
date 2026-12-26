@@ -142,6 +142,8 @@ typedef struct vfs_ops {
     void (*file_release)(struct file_descriptor *);
     void (*get_times)(struct vfs_node *, vfs_times_t *);
     int (*set_times)(struct vfs_node *, const struct timespec_kernel *, const struct timespec_kernel *);
+    /* Called after removing an fd, while its description is still pinned. */
+    void (*file_detach)(struct file_descriptor *);
 } vfs_ops_t;
 
 typedef struct vfs_node {

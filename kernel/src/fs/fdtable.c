@@ -34,5 +34,7 @@ file_descriptor_t *fd_take(process_t *proc, int fd) {
     proc->fds[fd] = NULL;
     proc->fd_cloexec[fd] = false;
     spinlock_release_irqrestore(&g_fd_lock, flags);
+    if (file && file->node && file->node->ops && file->node->ops->file_detach)
+        file->node->ops->file_detach(file);
     return file;
 }

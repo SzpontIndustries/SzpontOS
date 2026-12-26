@@ -101,5 +101,6 @@ ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size);
 short drm_poll(file_descriptor_t *file, short events);
 bool drm_is_dmabuf_node(vfs_node_t *node);
 void drm_release(file_descriptor_t *file);
+void drm_detach(file_descriptor_t *file);
 
 #endif /* SZPONTOS_DRIVERS_DRM_H */
