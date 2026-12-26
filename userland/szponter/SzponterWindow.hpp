@@ -48,13 +48,23 @@ private:
     };
 
     void setup_xdg_places();
-    bool load_directory(const std::string &path, bool preserve_search = false);
+    enum class Route { Open, History, Refresh, Parent, Initial, HomeFallback };
+    struct Navigation;
+    std::unique_ptr<Navigation> request_;
+    std::string resolve_path(const std::string &path) const;
+    void load_directory(const std::string &path, Route route = Route::Open, int index = -1,
+                        const std::string &select = {});
+    void begin_navigation(int delay);
+    void cancel_scan();
+    void restore_location();
     void update_filter(const std::string &select_name = {}, bool preserve_view = false);
     struct Scan;
+    void finish_navigation(Scan &scan);
     std::unique_ptr<Scan> scan_;
     std::string pending_select_;
     void apply_scan(Scan &scan, bool preserve_view);
     void stop_monitor();
+    void stop_watch();
     void start_monitor(int fd);
     void drain_events();
     void schedule_scan();
@@ -148,7 +158,7 @@ private:
     FileOperations::Executor executor_;
     Completion completion_;
     SzpontUI::TimerId operation_timer_{};
-    unsigned long operation_navigation_{}, cut_owner_{};
+    unsigned long operation_navigation_{}, operation_request_{}, request_serial_{}, cut_owner_{};
     std::string operation_label_, progress_text_;
     bool closing_{};
     std::shared_ptr<SzpontUI::Button> cancel_operation_{std::make_shared<SzpontUI::Button>("Cancel")};
