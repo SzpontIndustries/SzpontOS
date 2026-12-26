@@ -22,6 +22,10 @@ struct ClientWindow {
     bool minimized{false};
     std::string title;
     std::string app_id;
+    Window transient_for_id{None};
+    ClientWindow *owner{nullptr};
+    bool dialog{false};
+    bool modal{false};
 };
 
 class WindowManager {
@@ -36,6 +40,8 @@ public:
     void activate_window(ClientWindow *window);
     void close_window(ClientWindow *window);
     ClientWindow *focused_client() const { return focused_; }
+    ClientWindow *family_root(ClientWindow *window) const;
+    void activate_family(ClientWindow *root);
     const std::vector<std::unique_ptr<ClientWindow>> &clients() const { return clients_; }
 
     std::function<void()> on_windows_changed;
@@ -50,6 +56,11 @@ private:
     void paint_frame(ClientWindow &window);
     void read_identity(ClientWindow &window);
     void refresh_properties();
+    void refresh_relationships();
+    ClientWindow *active_target(ClientWindow *window) const;
+    void raise_family(ClientWindow *window);
+    void set_minimized(ClientWindow *root, bool minimized);
+    bool read_window_relationship(ClientWindow &window, Atom property = None);
     void publish_state(const ClientWindow &window);
     void place(ClientWindow &window, Placement placement);
     void configure(ClientWindow &window, SzpontUI::Rect geometry);

@@ -88,15 +88,17 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config) {
         if (app) items_.push_back({app->id, app->name, app->icon, true, {}});
     }
     for (const auto &entry : wm_.clients()) {
-        const auto *app = XdgRegistry::find_by_id(apps_, entry->app_id);
-        auto id = app ? app->id : entry->app_id;
-        if (id.empty()) id = std::to_string(entry->client);
+        if (entry->owner) continue;
+        auto *root = entry.get();
+        const auto *app = XdgRegistry::find_by_id(apps_, root->app_id);
+        auto id = app ? app->id : root->app_id;
+        if (id.empty()) id = std::to_string(root->client);
         auto item = std::find_if(items_.begin(), items_.end(), [&](const Item &i) { return i.id == id; });
         if (item == items_.end()) {
-            items_.push_back({id, app ? app->name : entry->title, app ? app->icon : "", false, {}});
+            items_.push_back({id, app ? app->name : root->title, app ? app->icon : "", false, {}});
             item = std::prev(items_.end());
         }
-        item->windows.push_back(entry->client);
+        item->windows.push_back(root->client);
     }
 
     int margin_x = ui_px(12);
@@ -207,7 +209,7 @@ void PanelWindow::on_paint(Painter &painter) {
     }
 
     // Pinned & running taskbar app icons
-    auto *focused = wm_.focused_client();
+    auto *family = wm_.family_root(wm_.focused_client());
     int side = std::clamp(height() - ui_px(16), ui_px(20), ui_px(34));
     for (size_t k = 0; k < item_rects_.size(); ++k) {
         size_t idx = static_cast<size_t>(first_) + k;
@@ -215,8 +217,8 @@ void PanelWindow::on_paint(Painter &painter) {
         const auto &item = items_[idx];
         const Rect &cell = item_rects_[k];
 
-        bool active = focused && std::find(item.windows.begin(), item.windows.end(),
-                                           focused->client) != item.windows.end();
+        bool active = family && std::find(item.windows.begin(), item.windows.end(),
+                                          family->client) != item.windows.end();
         bool running = !item.windows.empty();
         bool hovered = static_cast<int>(idx) == hovered_item_;
 
@@ -347,16 +349,16 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
     if (item.windows.empty()) {
         if (app && on_launch) on_launch(*app);
     } else {
-        const auto *focused = wm_.focused_client();
+        auto *focused = wm_.family_root(wm_.focused_client());
         auto active = std::find(item.windows.begin(), item.windows.end(), focused ? focused->client : 0);
         if (item.windows.size() == 1 && active != item.windows.end()) {
-            wm_.minimize_window(const_cast<ClientWindow *>(focused));
+            wm_.minimize_window(focused);
             return;
         }
         auto next = active == item.windows.end() || std::next(active) == item.windows.end()
                     ? item.windows.front() : *std::next(active);
         for (const auto &client : wm_.clients()) {
-            if (client->client == next) { wm_.activate_window(client.get()); break; }
+            if (client->client == next) { wm_.activate_family(client.get()); break; }
         }
     }
 }

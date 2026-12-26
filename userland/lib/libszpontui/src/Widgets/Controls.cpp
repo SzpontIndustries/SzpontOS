@@ -349,14 +349,19 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
     auto *handle = static_cast<X11WindowData *>(backend_handle());
     auto *owner = parent ? static_cast<X11WindowData *>(parent->backend_handle()) : nullptr;
     auto *display = X11Backend::instance().display();
-    if (handle && owner && display) {
-        XSetTransientForHint(display, handle->x_win, owner->x_win);
+    if (handle && display) {
+        if (owner) XSetTransientForHint(display, handle->x_win, owner->x_win);
         Atom kind = static_cast<Atom>(X11Backend::instance().atom_net_wm_window_type_dialog());
         Atom property = static_cast<Atom>(X11Backend::instance().atom_net_wm_window_type());
         XChangeProperty(display, handle->x_win, property, XA_ATOM, 32, PropModeReplace,
                         reinterpret_cast<const unsigned char *>(&kind), 1);
+        // Publish modality before the first MapRequest.
+        Atom state_property = XInternAtom(display, "_NET_WM_STATE", False);
+        Atom modal_state = XInternAtom(display, "_NET_WM_STATE_MODAL", False);
+        XChangeProperty(display, handle->x_win, state_property, XA_ATOM, 32, PropModeReplace,
+                        reinterpret_cast<const unsigned char *>(&modal_state), 1);
         XClassHint hint{};
-        if (XGetClassHint(display, owner->x_win, &hint)) {
+        if (owner && XGetClassHint(display, owner->x_win, &hint)) {
             XSetClassHint(display, handle->x_win, &hint);
             if (hint.res_name) XFree(hint.res_name);
             if (hint.res_class) XFree(hint.res_class);
