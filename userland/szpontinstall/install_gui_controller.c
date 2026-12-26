@@ -155,7 +155,8 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         snprintf(u.message, sizeof(u.message), "Preflight %s: %.108s", u.success ? "passed" : "failed",
                  u.success ? u.preview.layout : u.preview.status);
     } else if (u.success) {
-        strcpy(u.message, request.operation == RECOVER_CLEANUP || (reinstall && r.prepared.action == REINSTALL_FINALIZE) ?
+        strcpy(u.message, request.operation == RECOVER_RUNTIME ? "Runtime repair verified" :
+               request.operation == RECOVER_CLEANUP || (reinstall && r.prepared.action == REINSTALL_FINALIZE) ?
                "Recovery record cleared and verified" : esp_only ? "UEFI repair verified" : "Installation verified");
     } else {
         u.safe_to_reselect = !recover && r.error != INSTALL_OK &&
@@ -172,6 +173,7 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
              inspecting ? "Read-only inspection." : u.committed_pending ? "Do not erase or reinstall." :
              r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (esp_only ? "ESP repaired." :
+             request.operation == RECOVER_RUNTIME ? "Runtime repaired." :
              request.operation == RECOVER_CLEANUP || r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared." : "Disk installed.") :
              esp_only ? "ESP may be incomplete." : "Disk may be partially modified.",
              r.cleanup == CLEANUP_FAILED ? "FAILED" : r.cleanup == CLEANUP_OK ? "OK" : "not needed");

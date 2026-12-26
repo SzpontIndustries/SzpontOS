@@ -9,6 +9,7 @@
 #include "../install_library.h"
 #include "install_crc32.h"
 #include <crypt.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/szpont_block.h>
@@ -29,7 +30,9 @@
 #define LIVE_ROOT ""
 #endif
 #define MANIFEST "etc/szpontinstall.manifest"
-#define BOOT_BINDING "etc/szpontinstall.boot"
+#define BOOT_BINDING INSTALL_BINDING_PATH
+#define REPAIR_DIR TARGET_FILE("/" INSTALL_RUNTIME_PENDING)
+#define REPAIR_TEMP TARGET_FILE("/" INSTALL_RUNTIME_PENDING "/replacement")
 #define PENDING_COMMIT INSTALL_COMMIT_PATH ".pending"
 #define CLI_MANIFEST LIVE_ROOT "/szpontinstall/cli.manifest"
 #define FSTAB INSTALL_FSTAB_PATH
@@ -61,6 +64,9 @@ _Static_assert(sizeof(entry_t) == 376, "deployment record layout");
 struct install_manifest {
     unsigned count;
     uint64_t bytes;
+    uint32_t boot_crc[7];
+    unsigned runtime_count;
+    uint16_t runtime[3 + 11 * 17];
     entry_t entries[];
 };
 
@@ -130,7 +136,8 @@ static bool valid_entry(const install_manifest_t *m, unsigned i) {
     if (e->kind != 'd' && e->kind != 'f' && e->kind != 'l') return false;
     for (unsigned j = 0; j < SETTING_COUNT; ++j) if (!strcmp(e->path, settings[j])) return false;
     if (install_account_path(e->path) || !strcmp(e->path, FSTAB) || !strcmp(e->path, INSTALL_COMMIT_PATH) ||
-        !strcmp(e->path, BOOT_BINDING) || !strcmp(e->path, PENDING_COMMIT) || !strcmp(e->path, MANIFEST)) return false;
+        !strcmp(e->path, BOOT_BINDING) || !strcmp(e->path, INSTALL_RUNTIME_PENDING) ||
+        !strcmp(e->path, PENDING_COMMIT) || !strcmp(e->path, MANIFEST)) return false;
     if ((e->kind == 'l') != !!e->link[0] || (e->kind != 'f' && (e->size || e->crc))) return false;
     for (unsigned j = 0; j < sizeof(runtime) / sizeof(*runtime); j++) {
         size_t n = strlen(runtime[j]);
@@ -183,7 +190,12 @@ static int stream(const entry_t *e, const char *path, const char *output);
 static int read_setting(const char *path, char *data);
 static const char layout_pattern[] = "Option \"XkbLayout\" \"us\"";
 
-static int validate_library(const install_manifest_t *m, const char *library) {
+static bool runtime_entry(const install_manifest_t *m, unsigned index) {
+    for (unsigned i = 0; i < m->runtime_count; ++i) if (m->runtime[i] == index) return true;
+    return false;
+}
+
+static int validate_library(install_manifest_t *m, const char *library, uint32_t *crc) {
     char path[256], seen[16][256];
     unsigned hops = 0;
     const char *target = library, *reason;
@@ -206,6 +218,10 @@ static int validate_library(const install_manifest_t *m, const char *library) {
         }
         if (!e) { reason = *path ? "missing target" : "directory target"; break; }
         if (e->kind == 'd') { reason = "directory target"; break; }
+        if (!runtime_entry(m, e - m->entries)) {
+            if (m->runtime_count == sizeof(m->runtime) / sizeof(*m->runtime)) return -1;
+            m->runtime[m->runtime_count++] = e - m->entries;
+        }
         if (e->kind == 'f') {
             if (slash) { reason = "not a directory"; break; }
             if (!e->size) { reason = "empty file"; break; }
@@ -213,6 +229,7 @@ static int validate_library(const install_manifest_t *m, const char *library) {
                 reason = "unsafe library metadata";
                 break;
             }
+            if (crc) *crc = e->crc;
             return 0;
         }
         target = e->link;
@@ -288,14 +305,17 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
         if (!tool || tool->kind != 'f' || !tool->size || tool->uid || tool->gid || tool->mode != (i < 2 ? 04755 : 0755))
             return fail("missing or invalid administrative executable", tools[i]);
     }
-    static const char *const supervisors[] = {"bin/init", "bin/login"};
+    static const char *const supervisors[] = {"bin/init", "bin/login", "bin/sh"};
     for (unsigned i = 0; i < sizeof(supervisors) / sizeof(*supervisors); ++i) {
         const entry_t *e = lookup(m, m->count, supervisors[i]);
         if (!e || e->kind != 'f' || !valid_init_metadata(e->uid, e->gid, e->mode, e->size))
             return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", supervisors[i]);
+        m->runtime[m->runtime_count++] = e - m->entries;
+        m->boot_crc[i] = e->crc;
     }
-    if (validate_library(m, "lib/libc.so") || validate_library(m, "lib/libm.so") ||
-        validate_library(m, "lib/libszpontaccounts.so") || validate_library(m, "lib/libszpontinstall.so")) return -1;
+    if (validate_library(m, "lib/libc.so", &m->boot_crc[3]) || validate_library(m, "lib/libm.so", &m->boot_crc[4]) ||
+        validate_library(m, "lib/libszpontaccounts.so", &m->boot_crc[5]) ||
+        validate_library(m, "lib/libszpontinstall.so", &m->boot_crc[6])) return -1;
     static const struct { const char *path; bool executable; } required[] = {
         {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };
@@ -313,7 +333,7 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
                 return fail("missing or invalid desktop executable", programs[i]);
         }
         for (unsigned i = 0; i < sizeof(libraries) / sizeof(*libraries); i++)
-            if (validate_library(m, libraries[i])) return -1;
+            if (validate_library(m, libraries[i], NULL)) return -1;
     } else if (lookup(m, m->count, "usr/bin/startx") || lookup(m, m->count, "usr/bin/Xorg")) {
         return fail("expected CLI manifest", CLI_MANIFEST);
     }
@@ -333,7 +353,7 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
     return 0;
 }
 
-static install_manifest_t *load(const char *path, const char *source, install_profile_t profile) {
+static install_manifest_t *load_snapshot(const char *path) {
     struct { char magic[8]; uint32_t count, crc; } header;
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
@@ -348,11 +368,9 @@ static install_manifest_t *load(const char *path, const char *source, install_pr
     size_t size = header.count * sizeof(entry_t);
     m = calloc(1, sizeof(*m) + size);
     if (!m || !read_exact(fd, m->entries, size) || install_crc32(0, m->entries, size) != header.crc) goto invalid;
-    close(fd);
+    if (close(fd)) { free(m); return NULL; }
     m->count = header.count;
-    if (!validate(m, path, source, profile)) return m;
-    free(m);
-    return NULL;
+    return m;
 invalid:
     close(fd);
     free(m);
@@ -365,13 +383,28 @@ bool install_desktop_available(void) {
     return !lstat(LIVE_ROOT "/usr/bin/Xorg", &st) && S_ISREG(st.st_mode);
 }
 
-install_manifest_t *install_manifest_load(install_profile_t profile) {
+static const char *manifest_path(install_profile_t profile) {
     /* CLI-only media use the original manifest. Never substitute the full
      * desktop payload if the additional CLI manifest is damaged or absent. */
     struct stat st;
     if (profile == PROFILE_CLI && (!lstat(CLI_MANIFEST, &st) || errno != ENOENT))
-        return load(CLI_MANIFEST, LIVE_ROOT, profile);
-    return load(LIVE_ROOT "/" MANIFEST, LIVE_ROOT, profile);
+        return CLI_MANIFEST;
+    return LIVE_ROOT "/" MANIFEST;
+}
+
+install_manifest_t *install_manifest_load(install_profile_t profile) {
+    const char *path = manifest_path(profile);
+    install_manifest_t *m = load_snapshot(path);
+    if (m && !validate(m, path, LIVE_ROOT, profile)) return m;
+    free(m);
+    return NULL;
+}
+
+bool install_manifest_current(const install_manifest_t *m, install_profile_t profile) {
+    install_manifest_t *now = load_snapshot(manifest_path(profile));
+    bool same = now && now->count == m->count && !memcmp(now->entries, m->entries, m->count * sizeof(entry_t));
+    free(now);
+    return same;
 }
 
 bool install_requirements(const install_manifest_t *m, bool commit, install_requirements_t *out) {
@@ -612,18 +645,32 @@ static int identity_failure(identity_status_t status, const char *path) {
                 "missing or invalid installation metadata", path);
 }
 
-static bool binding_metadata(const struct stat *st) {
-    return valid_fstab_metadata(st) && (st->st_mode & 07777) == 0444 &&
-           st->st_size == sizeof(install_binding_t);
+static bool source_identity(const install_manifest_t *m, const install_binding_t *boot, install_source_t *s) {
+    memset(s, 0, sizeof(*s));
+    s->boot = *boot;
+    memcpy(s->version, "SZDEP002", 8);
+    memcpy(s->crc, m->boot_crc, sizeof(s->crc));
+    return install_manifest_identity(m, s->manifest) && !blake2b256(s->checksum, s, offsetof(install_source_t, checksum));
 }
 
-static bool read_binding(install_binding_t *binding) {
-    char data[sizeof(*binding) + 1];
+static bool binding_metadata(const struct stat *st) {
+    return valid_fstab_metadata(st) && (st->st_mode & 07777) == 0444 &&
+           (st->st_size == sizeof(install_binding_t) || st->st_size == sizeof(install_source_t));
+}
+
+static bool read_binding(install_binding_t *binding, const install_manifest_t *m, bool *legacy) {
+    char data[sizeof(install_source_t) + 1];
     size_t used;
-    if (read_identity(TARGET_FILE("/" BOOT_BINDING), data, sizeof(data), binding_metadata, &used) != IDENTITY_VALID ||
-        used != sizeof(*binding)) return false;
-    memcpy(binding, data, used);
-    return true;
+    if (read_identity(TARGET_FILE("/" BOOT_BINDING), data, sizeof(data), binding_metadata, &used) != IDENTITY_VALID) return false;
+    memcpy(binding, data, sizeof(*binding));
+    if (legacy) *legacy = used == sizeof(*binding);
+    if (used == sizeof(*binding)) return !m || legacy;
+    install_source_t actual, expected;
+    memcpy(&actual, data, sizeof(actual));
+    uint8_t digest[32];
+    return !memcmp(actual.version, "SZDEP002", 8) && !blake2b256(digest, &actual, offsetof(install_source_t, checksum)) &&
+           !memcmp(actual.checksum, digest, 32) && (!m || (source_identity(m, binding, &expected) &&
+           !memcmp(&expected, &actual, sizeof(expected))));
 }
 
 static int sync_volume(const char *path);
@@ -679,6 +726,125 @@ static int verify_files(const install_manifest_t *m, deploy_progress_t progress,
     return populate(m, LIVE_ROOT, target_dir, true, false, progress, context);
 }
 
+static int runtime_scratch(install_runtime_plan_t *plan, struct stat *temp) {
+    struct stat st;
+    if (lstat(REPAIR_DIR, &st)) return errno == ENOENT ? 0 : DEPLOY_IO;
+    if (!S_ISDIR(st.st_mode) || st.st_uid || st.st_gid || (st.st_mode & 07777) != 0700) return -1;
+    plan->pending = true;
+    DIR *dir = opendir(REPAIR_DIR);
+    if (!dir) return DEPLOY_IO;
+    int rc = 0;
+    errno = 0;
+    struct dirent *item;
+    while ((item = readdir(dir))) {
+        if (!strcmp(item->d_name, ".") || !strcmp(item->d_name, "..")) continue;
+        if (strcmp(item->d_name, "replacement") || temp->st_ino) { rc = -1; break; }
+        if (lstat(REPAIR_TEMP, temp)) { rc = DEPLOY_IO; break; }
+        if (!temp->st_ino || temp->st_nlink != 1 || temp->st_uid || temp->st_gid ||
+            (!S_ISREG(temp->st_mode) && !S_ISLNK(temp->st_mode))) { rc = -1; break; }
+        errno = 0;
+    }
+    if (!rc && errno) rc = DEPLOY_IO;
+    return closedir(dir) ? DEPLOY_IO : rc;
+}
+
+/* Inspect in parent-first manifest order. Never resolve an installed link
+ * to decide what to write: only the ISO's validated closure supplies names. */
+static int runtime_scan(const install_manifest_t *m, install_runtime_plan_t *plan,
+                        deploy_progress_t progress, void *context) {
+    struct stat st, temp = {0};
+    if (!lstat(TARGET_FILE("/" PENDING_COMMIT), &st)) return -1;
+    if (errno != ENOENT) return DEPLOY_IO;
+    int scratch = runtime_scratch(plan, &temp);
+    if (scratch) return scratch;
+    for (unsigned i = 0; i < m->count; ++i) {
+        const entry_t *e = &m->entries[i];
+        char path[256];
+        if (snprintf(path, sizeof(path), "%s/%s", target_dir, e->path) >= 256) return -1;
+        bool candidate = runtime_entry(m, i);
+        int rc;
+        if (candidate) {
+            if (strncmp(e->path, "bin/", 4) && strncmp(e->path, "lib/", 4) &&
+                strncmp(e->path, "usr/lib/", 8)) return -1;
+            if (lstat(path, &st)) {
+                if (errno != ENOENT) return DEPLOY_IO;
+                rc = -1;
+            } else {
+                if (st.st_ino == temp.st_ino || st.st_nlink != 1 || st.st_uid || st.st_gid) return -1;
+                if (e->kind == 'l') {
+                    /* Only absent links can be reconstructed. */
+                    rc = check_entry(e, path, true);
+                    if (rc) return rc;
+                } else {
+                    if (!S_ISREG(st.st_mode) || (st.st_mode & 07777) != e->mode) return -1;
+                    rc = st.st_size == e->size ? stream(e, path, NULL) : -1;
+                }
+            }
+        } else {
+            rc = check_entry(e, path, true);
+            if (!rc && e->kind == 'f') rc = stream(e, path, NULL);
+        }
+        if (rc) {
+            if (!candidate || rc == DEPLOY_IO || plan->count >= sizeof(plan->entries)/sizeof(*plan->entries)) return rc;
+            size_t used = strlen(plan->paths), left = sizeof(plan->paths) - used;
+            int n = snprintf(plan->paths + used, left, "%s/%s", used ? " " : "", e->path);
+            if (n < 0 || (size_t)n >= left) return -1;
+            plan->entries[plan->count++] = i;
+        }
+        if (progress && ((i + 1) % 100 == 0 || i + 1 == m->count))
+            progress(context, VERIFY_SYSTEM, 0, i + 1, m->count);
+    }
+    if (temp.st_ino) {
+        if (!plan->count) return -1;
+        const entry_t *next = &m->entries[plan->entries[0]];
+        if (next->kind == 'l') return check_entry(next, REPAIR_TEMP, true);
+        if (!S_ISREG(temp.st_mode) || temp.st_size > next->size || (temp.st_mode & 0022)) return -1;
+    }
+    return 0;
+}
+
+/* Legacy bindings authenticate the rescue USTAR but not the deployment
+ * manifest. Require independent evidence for every replacement byte. */
+bool install_runtime_legacy(const install_manifest_t *m, const install_runtime_plan_t *plan,
+                            const esp_file_t *archive) {
+    if (strcmp(archive->path, "boot/initramfs.tar")) return false;
+    for (unsigned i = 0; i < plan->count; ++i) {
+        const entry_t *e = &m->entries[plan->entries[i]];
+        bool found = false;
+        for (uint64_t at = 0; at + 512 <= archive->size;) {
+            uint8_t h[512];
+            if (archive->read_at(archive->source, at, h, sizeof(h))) return false;
+            if (!h[0]) break;
+            at += 512;
+            uint64_t size = 0;
+            for (unsigned j = 124; j < 136 && h[j]; ++j) {
+                if (h[j] < '0' || h[j] > '7') return false;
+                size = size * 8 + h[j] - '0';
+            }
+            if (size > archive->size - at) return false;
+            if (!h[345] && !strncmp((char *)h, e->path, 100)) {
+                if (found || h[156] != '0' || e->kind != 'f' || size != e->size) return false;
+                char src[256];
+                if (snprintf(src, sizeof(src), LIVE_ROOT "/%s", e->path) >= 256) return false;
+                int fd = open(src, O_RDONLY | O_NOFOLLOW);
+                if (fd < 0) return false;
+                uint8_t bytes[sizeof(h)];
+                bool match = true;
+                for (size_t off = 0; off < size; off += sizeof(h)) {
+                    size_t n = size - off < sizeof(h) ? size - off : sizeof(h);
+                    if (archive->read_at(archive->source, at + off, h, n) || !read_exact(fd, bytes, n) ||
+                        memcmp(bytes, h, n)) { match = false; break; }
+                }
+                if (close(fd) || !match) return false;
+                found = true;
+            }
+            at += (size + 511) & ~511ULL;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 static bool discard_generated(const char *name) {
     char path[256];
     snprintf(path, sizeof(path), "%s/%s", target_dir, name);
@@ -725,6 +891,46 @@ static int sync_volume(const char *path) {
     if (fd < 0) return io_failure("open for sync", path);
     int rc = fsync(fd) ? io_failure("filesystem sync", path) : 0;
     return close(fd) ? io_failure("close after sync", path) : rc;
+}
+
+static bool runtime_replace(const install_manifest_t *m, const install_runtime_plan_t *plan) {
+    if (!plan->pending && (mkdir(REPAIR_DIR, 0700) || sync_volume(target_dir))) return false;
+    struct stat st;
+    if (!lstat(REPAIR_TEMP, &st)) {
+        if (!plan->pending || st.st_nlink != 1 || st.st_uid || st.st_gid ||
+            (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) || unlink(REPAIR_TEMP)) return false;
+    } else if (errno != ENOENT) return false;
+    for (unsigned i = 0; i < plan->count; ++i) {
+        const entry_t *e = &m->entries[plan->entries[i]];
+        char dst[256], src[256];
+        if (snprintf(dst, sizeof(dst), "%s/%s", target_dir, e->path) >= 256 ||
+            snprintf(src, sizeof(src), LIVE_ROOT "/%s", e->path) >= 256) return false;
+        if (e->kind == 'l') {
+            if (symlink(e->link, REPAIR_TEMP)) return false;
+        } else if (stream(e, src, REPAIR_TEMP) || chown(REPAIR_TEMP, e->uid, e->gid) ||
+                   chmod(REPAIR_TEMP, e->mode)) return false;
+        if (sync_volume(target_dir) || check_entry(e, REPAIR_TEMP, true) ||
+            (e->kind == 'f' && stream(e, REPAIR_TEMP, NULL)) ||
+            rename(REPAIR_TEMP, dst) || sync_volume(target_dir)) return false;
+#ifdef SZPONTINSTALL_TEST_INTERRUPTION
+        interruption_point("RUNTIME_REPLACED");
+#endif
+    }
+    return true;
+}
+
+bool install_runtime_publish(install_result_t *r, const install_manifest_t *m, install_target_t *target,
+                             int fd, bool finish) {
+    if (*target != TARGET_PRIVATE || fd < 0 || mount_volume(r->root_path, target_dir, false, fd)) return false;
+    *target = TARGET_MOUNTED;
+    struct statfs fs;
+    bool ok = !statfs(target_dir, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
+              (fs.f_flags & SZPONT_MS_OWNER_ONLY) && !(fs.f_flags & MS_RDONLY) &&
+              !memcmp(&fs.f_fsid, r->recovery.root_uuid, sizeof(fs.f_fsid));
+    if (ok) ok = finish ? !rmdir(REPAIR_DIR) && !sync_volume(target_dir) : runtime_replace(m, &r->recovery.runtime);
+    if (umount(target_dir)) return false;
+    *target = TARGET_PRIVATE;
+    return ok;
 }
 
 static int mounted_pass(const install_manifest_t *m, const install_root_t *root, const fstab_t *table,
@@ -780,10 +986,12 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     if (commit && (!root->preserved || phase >= WRITE_COMMIT)) {
         install_binding_t actual;
         if (phase == COPY_SYSTEM || (root->preserved && phase == WRITE_COMMIT)) {
-            entry_t entry = {.kind = 'f', .mode = 0444, .size = sizeof(root->binding)};
-            if (write_generated(&entry, TARGET_FILE("/" BOOT_BINDING), (const char *)&root->binding)) return -1;
+            install_source_t source;
+            entry_t entry = {.kind = 'f', .mode = 0444, .size = sizeof(source)};
+            if (!source_identity(m, &root->binding, &source) ||
+                write_generated(&entry, TARGET_FILE("/" BOOT_BINDING), (const char *)&source)) return -1;
         }
-        if (phase != COPY_SYSTEM && (!read_binding(&actual) || memcmp(&actual, &root->binding, sizeof(actual))))
+        if (phase != COPY_SYSTEM && (!read_binding(&actual, m, NULL) || memcmp(&actual, &root->binding, sizeof(actual))))
             return fail("boot binding verification failed", BOOT_BINDING);
     }
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
@@ -890,7 +1098,10 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
         }
         r->inspection = inspect_metadata(id);
         if ((r->repairing || snapshot) && r->inspection == INSPECT_COMMITTED) {
-            if (!read_binding(&r->binding)) r->detail = "Missing or invalid installation boot identity";
+            struct stat pending;
+            if (!*r->recovery.disk && (!lstat(REPAIR_DIR, &pending) || errno != ENOENT))
+                r->detail = "Unfinished runtime repair; use --recover-check";
+            else if (!read_binding(&r->binding, m, &r->recovery.runtime.legacy)) r->detail = "Missing or incompatible installation source identity";
             else if (*r->home_path) {
                 if (mount_home(r->home_path, true, reservation)) r->detail = "Cannot inspect separate /home";
                 else {
@@ -927,9 +1138,22 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
             bool separate = *r->home_path != 0;
             int rc = separate ? mount_home(r->home_path, true, reservation) : 0;
             bool mounted = separate && !rc;
-            if (!rc) rc = verify_files(m, progress, context);
-            if (!rc) rc = verify_installed_settings(NULL);
-            if (!rc && !install_accounts_verify(target_dir, NULL)) rc = fail("account verification failed", target_dir);
+            bool recovery = *r->recovery.disk && !snapshot && r->repairing;
+            if (!rc && recovery) {
+                install_runtime_plan_t *plan = &r->recovery.runtime;
+                *plan = (install_runtime_plan_t){.legacy = plan->legacy};
+                struct stat dir;
+                if (r->detail || r->inspection != INSPECT_COMMITTED || lstat(target_dir, &dir) ||
+                    !valid_boot_directory_metadata(&dir)) rc = -1;
+                if (!rc) rc = runtime_scan(m, plan, progress, context);
+                if (rc && !r->detail) r->detail = rc == DEPLOY_IO ? "Runtime I/O error" : "Unsafe or unrelated manifest mismatch";
+            } else if (!rc) rc = verify_files(m, progress, context);
+            if (!rc && (rc = verify_installed_settings(NULL))) r->detail = "Invalid installed configuration";
+            if (!rc && recovery) {
+                install_accounts_t accounts;
+                account_state_t state = account_inspect(target_dir, &accounts, NULL);
+                if (state != ACCOUNT_READY) { r->detail = account_diagnostic(state); rc = -1; }
+            } else if (!rc && !install_accounts_verify(target_dir, NULL)) rc = fail("account verification failed", target_dir);
             if (mounted && umount(HOME_TARGET)) {
                 *target = TARGET_HOME_MOUNTED;
                 io_failure("unmount failed", HOME_TARGET);

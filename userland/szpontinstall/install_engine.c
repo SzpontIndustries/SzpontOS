@@ -749,7 +749,7 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
     if (!esp) return INSTALL_CHANGED;
     install_repair_t op = {.result = r, .disk = d, .esp = esp, .metadata = metadata,
                            .expected_recovery = run->expected_recovery,
-                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate,
+                           .reader = reader, .reservation = -1, .context = run, .stage = begin, .revalidate = repair_revalidate,
                            .checkpoint = checkpoint};
     bool unformatted;
     install_error_t probe = install_recovery_probe(&op, &unformatted);
@@ -855,6 +855,14 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
         error = install_recovery_check(&op, *manifest, run->snapshot, target, deployment_progress, run->operation);
         if (error) return error;
         if (r->recovery.state == RECOVERY_VERIFIED) return repair_revalidate(run);
+        if (r->recovery.state == RECOVERY_RUNTIME) {
+            if (!run->expected_recovery) return repair_revalidate(run);
+            begin(run, STAGE_RESERVE);
+            run->reservation = open(r->checked_disk, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+            if (run->reservation < 0) return INSTALL_OPEN;
+            op.reservation = run->reservation;
+            return install_repair_runtime(&op, *manifest, target);
+        }
     }
     if (r->reinstalling) {
         return install_reinstall_execute(&op, run->snapshot, run->expected_reinstall, *manifest,
@@ -1068,7 +1076,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     run.recovering = mode == INSTALL_RECOVER_CHECK || mode == INSTALL_RECOVER_APPLY;
     if (mode == INSTALL_RECOVER_APPLY) {
         if (!inventory || inventory_count <= 0 || !request->expected_recovery || !request->confirm_recovery ||
-            strcmp(request->confirm_recovery, disk) || (request->operation != RECOVER_ESP &&
+            strcmp(request->confirm_recovery, disk) || (request->operation != RECOVER_ESP && request->operation != RECOVER_RUNTIME &&
             request->operation != RECOVER_RESUME && request->operation != RECOVER_CLEANUP) ||
             request->expected_recovery->allowed != (unsigned)request->operation) return *r;
         run.expected_recovery = request->expected_recovery;

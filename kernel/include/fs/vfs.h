@@ -103,6 +103,8 @@ typedef struct vfs_ops {
      * publish another read event merely because bytes remain readable.
      * Waiting callers register before rechecking; this callback never sleeps. */
     short (*poll)(struct file_descriptor *file, short events);
+    /* Preserve storage errors for callers that must prove absence. */
+    struct vfs_node *(*finddir_checked)(struct vfs_node *node, const char *name, int *error);
 } vfs_ops_t;
 
 typedef struct vfs_node {
@@ -164,6 +166,7 @@ int vfs_statfs(vfs_node_t *node, struct statfs *stats);
 bool vfs_readonly(vfs_node_t *node);
 vfs_node_t *vfs_lookup(const char *path);
 vfs_node_t *vfs_lookup_nofollow(const char *path);
+vfs_node_t *vfs_lookup_nofollow_checked(const char *path, int *error);
 int vfs_unlink(const char *path);
 int vfs_mkdir(const char *path, mode_t mode);
 int vfs_mknod(const char *path, mode_t mode, dev_t dev);

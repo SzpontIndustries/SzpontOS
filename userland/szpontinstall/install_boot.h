@@ -7,6 +7,15 @@ enum { INSTALL_BOOT_FILES = 3 };
 typedef struct {
     uint8_t version[8], assets[INSTALL_BOOT_FILES][32], gpt[32], profile, checksum[32];
 } install_binding_t;
+#define INSTALL_BINDING_PATH "etc/szpontinstall.boot"
+#define INSTALL_RUNTIME_PENDING "etc/.szpont-runtime"
+/* Keep the original boot binding intact in the alignment-slot protocols. */
+typedef struct {
+    install_binding_t boot;
+    uint8_t version[8], manifest[32];
+    uint32_t crc[7]; /* init, login, sh, libc, libm, accounts, installer */
+    uint8_t checksum[32];
+} install_source_t;
 typedef struct install_boot install_boot_t;
 
 /* The context owns the verified descriptors. Borrow or copy the three ESP

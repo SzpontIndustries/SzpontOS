@@ -606,7 +606,7 @@ int vfs_resolve_path(const char *src, char *dst, size_t dst_size) {
     return 0;
 }
 
-static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, int depth) {
+static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, int depth, int *error) {
     if (!path || !g_vfs_root || depth > 16)
         return NULL;
 
@@ -671,7 +671,8 @@ static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, i
             if (!current->ops || !current->ops->finddir || vfs_check_permission(current, VFS_EXEC)) {
                 return NULL;
             }
-            vfs_node_t *next = current->ops->finddir(current, token);
+            vfs_node_t *next = error && current->ops->finddir_checked ?
+                current->ops->finddir_checked(current, token, error) : current->ops->finddir(current, token);
             if (!next) {
                 return NULL;
             }
@@ -710,7 +711,7 @@ static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, i
                             ksnprintf(full_target + tlen, sizeof(full_target) - tlen, "/%s", next_slash + 1);
                         }
 
-                        return vfs_lookup_internal(full_target, follow_symlinks, depth + 1);
+                        return vfs_lookup_internal(full_target, follow_symlinks, depth + 1, error);
                     }
                 }
             }
@@ -735,11 +736,16 @@ static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, i
 }
 
 vfs_node_t *vfs_lookup(const char *path) {
-    return vfs_lookup_internal(path, true, 0);
+    return vfs_lookup_internal(path, true, 0, NULL);
 }
 
 vfs_node_t *vfs_lookup_nofollow(const char *path) {
-    return vfs_lookup_internal(path, false, 0);
+    return vfs_lookup_internal(path, false, 0, NULL);
+}
+
+vfs_node_t *vfs_lookup_nofollow_checked(const char *path, int *error) {
+    *error = -2;
+    return vfs_lookup_internal(path, false, 0, error);
 }
 
 int vfs_check_permission(vfs_node_t *node, int mask) {

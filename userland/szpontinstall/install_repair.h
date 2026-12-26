@@ -13,7 +13,7 @@ typedef struct {
     const esp_file_t *files;
     const install_recovery_t *expected_recovery;
     int reader;
-    int reservation; /* Reinstall only; independent of the read-only verifier. */
+    int reservation; /* Independent of the read-only verifier. */
     void *context;
     void (*stage)(void *, install_stage_t);
     install_error_t (*revalidate)(void *);
@@ -21,4 +21,7 @@ typedef struct {
 } install_repair_t;
 
 install_error_t install_repair_execute(const install_repair_t *repair, bool write);
+install_error_t install_repair_runtime(install_repair_t *, const install_manifest_t *, install_target_t *);
+bool install_runtime_legacy(const install_manifest_t *, const install_runtime_plan_t *, const esp_file_t *);
+bool install_runtime_publish(install_result_t *, const install_manifest_t *, install_target_t *, int, bool);
 #endif

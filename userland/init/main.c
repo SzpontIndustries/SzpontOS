@@ -32,6 +32,9 @@
 #include <termios.h>
 #include <sys/kd.h>
 #include <elf.h>
+#include <crypt.h>
+#include "../szpontinstall/install_boot.h"
+#include "../szpontinstall/install_crc32.h"
 #include <linux/szpont_block.h>
 #include "../login_session.h"
 #include "../install_session.h"
@@ -67,16 +70,27 @@ static identity_status_t inspect_elf(int fd, uint64_t size, bool init) {
     return (init ? executable : dynamic) ? IDENTITY_VALID : IDENTITY_INVALID;
 }
 
-static identity_status_t check_elf(const char *path, off_t size, bool init) {
+static identity_status_t check_elf(const char *path, off_t size, bool init, const uint32_t *expected) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return IDENTITY_IO;
     identity_status_t status = inspect_elf(fd, size, init);
+    if (status == IDENTITY_VALID && expected) {
+        uint8_t buffer[8192];
+        uint32_t crc = 0;
+        while (size > 0) {
+            ssize_t n = read(fd, buffer, (size_t)size < sizeof(buffer) ? (size_t)size : sizeof(buffer));
+            if (n <= 0) { status = IDENTITY_IO; break; }
+            crc = install_crc32(crc, buffer, n);
+            size -= n;
+        }
+        if (status == IDENTITY_VALID && crc != *expected) status = IDENTITY_INVALID;
+    }
     return close(fd) ? IDENTITY_IO : status;
 }
 
 /* Only pass verified directory prefixes to lstat/readlink: following even
  * an intermediate absolute link in the live namespace could reach ramfs. */
-static bool valid_boot_library(const char *library, identity_status_t *failure) {
+static bool valid_boot_library(const char *library, identity_status_t *failure, const uint32_t *crc) {
     char path[256] = "/newroot/";
     char *name = path + strlen(path);
     if (strlen(path) + strlen(library) >= sizeof(path)) return false;
@@ -96,7 +110,7 @@ static bool valid_boot_library(const char *library, identity_status_t *failure) 
             if (S_ISLNK(st.st_mode)) break;
             if (!slash) {
                 bool valid = valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode) && S_ISREG(st.st_mode) && st.st_size > 0;
-                *failure = valid ? check_elf(path, st.st_size, false) : IDENTITY_INVALID;
+                *failure = valid ? check_elf(path, st.st_size, false, crc) : IDENTITY_INVALID;
                 return *failure == IDENTITY_VALID;
             }
             if (!valid_boot_directory_metadata(&st)) { *failure = IDENTITY_INVALID; return false; }
@@ -186,7 +200,8 @@ struct boot_plan {
     install_identity_t identity;
     install_volumes_t volumes;
     struct stat init;
-    identity_status_t libraries[3];
+    identity_status_t libraries[4];
+    install_source_t source_identity;
     account_state_t accounts;
     unsigned char journal[32];
     unsigned char backup[32];
@@ -241,7 +256,7 @@ static bool check_identity(struct boot_plan *p, bool initial) {
         if (lstat("/newroot/etc", &st) || !valid_boot_directory_metadata(&st))
             return reject_boot("/etc", "unavailable or invalid directory");
         const char *managed[] = {"/newroot/" INSTALL_COMMIT_PATH, "/newroot/" INSTALL_COMMIT_PATH ".pending",
-                                 "/newroot/etc/szpontinstall.boot", "/newroot" ACCOUNT_JOURNAL};
+                                 "/newroot/" INSTALL_BINDING_PATH, "/newroot/" INSTALL_RUNTIME_PENDING, "/newroot" ACCOUNT_JOURNAL};
         for (size_t i = 0; i < sizeof(managed) / sizeof(managed[0]); ++i) {
             if (!lstat(managed[i], &st)) {
                 if (!initial || !p->devices.healthy_gpt) return reject_boot(managed[i], "unexpected managed root");
@@ -258,6 +273,9 @@ static bool check_identity(struct boot_plan *p, bool initial) {
     if (!lstat("/newroot/" INSTALL_COMMIT_PATH ".pending", &st))
         return reject_boot(INSTALL_COMMIT_PATH, "interrupted commit publication");
     if (errno != ENOENT) return reject_boot("pending commit I/O", strerror(errno));
+    if (!lstat("/newroot/" INSTALL_RUNTIME_PENDING, &st))
+        return reject_boot("runtime repair", "interrupted; boot matching ISO and use --recover-runtime");
+    if (errno != ENOENT) return reject_boot("runtime repair I/O", strerror(errno));
     if (id.commit != IDENTITY_VALID) return reject_boot(INSTALL_COMMIT_PATH, identity_status_name(id.commit));
     if (p->options.rescue && !memcmp(id.volumes.root, (uint8_t[16]){0}, 16))
         return reject_boot(INSTALL_COMMIT_PATH, "rescue requires a UUID-bound installation");
@@ -270,21 +288,45 @@ static bool check_identity(struct boot_plan *p, bool initial) {
 
 static bool inspect_runtime(struct boot_plan *p, bool initial) {
     struct stat st;
+    const uint32_t *crc = NULL;
+    if (p->options.require_commit && memcmp(p->identity.volumes.root, (uint8_t[16]){0}, 16)) {
+        char data[sizeof(install_source_t) + 1];
+        size_t used;
+        install_source_t source = {0};
+        if (read_identity("/newroot/" INSTALL_BINDING_PATH, data, sizeof(data), valid_fstab_metadata, &used) != IDENTITY_VALID ||
+            (used != sizeof(source) && used != sizeof(source.boot))) return reject_boot("runtime identity", "missing or invalid");
+        memcpy(&source, data, used);
+        if (used == sizeof(source)) {
+            uint8_t digest[32];
+            if (memcmp(source.version, "SZDEP002", 8) || blake2b256(digest, &source, offsetof(install_source_t, checksum)) ||
+                memcmp(digest, source.checksum, 32)) return reject_boot("runtime identity", "invalid checksum");
+            crc = p->source_identity.crc;
+        }
+        if (!initial && memcmp(&source, &p->source_identity, sizeof(source))) return reject_boot("runtime identity", "changed");
+        p->source_identity = source;
+    }
     if (lstat("/newroot/bin", &st)) return reject_boot("/bin", strerror(errno));
     if (!valid_boot_directory_metadata(&st)) return reject_boot("/bin", "invalid metadata");
     if (lstat("/newroot/bin/init", &st)) return reject_boot("/bin/init", strerror(errno));
     if (!S_ISREG(st.st_mode) || !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size))
         return reject_boot("/bin/init", "invalid metadata");
     if (access("/newroot/bin/init", X_OK)) return reject_boot("/bin/init", strerror(errno));
-    identity_status_t elf = check_elf("/newroot/bin/init", st.st_size, true);
+    identity_status_t elf = check_elf("/newroot/bin/init", st.st_size, true, crc);
     if (elf != IDENTITY_VALID) return reject_boot("/bin/init ELF", identity_status_name(elf));
     if (!initial && (p->init.st_ino != st.st_ino || p->init.st_size != st.st_size || p->init.st_mode != st.st_mode))
         return reject_boot("/bin/init", "changed during inspection");
     p->init = st;
-    const char *libraries[] = {"lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so"};
-    for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
+    const char *programs[] = {"/newroot/bin/login", "/newroot/bin/sh"};
+    for (unsigned i = 0; crc && i < 2; ++i) {
+        if (lstat(programs[i], &st) || !S_ISREG(st.st_mode) ||
+            !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size) ||
+            check_elf(programs[i], st.st_size, true, &crc[i + 1]) != IDENTITY_VALID)
+            return reject_boot(programs[i], "invalid runtime executable");
+    }
+    const char *libraries[] = {"lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so", "lib/libszpontinstall.so"};
+    for (size_t i = 0; i < (crc ? 4U : 3U); ++i) {
         p->libraries[i] = IDENTITY_INVALID;
-        if (!valid_boot_library(libraries[i], &p->libraries[i]))
+        if (!valid_boot_library(libraries[i], &p->libraries[i], crc ? &crc[i + 3] : NULL))
             return reject_boot(libraries[i], identity_status_name(p->libraries[i]));
     }
     size_t count = sizeof(boot_mounts) / sizeof(boot_mounts[0]);

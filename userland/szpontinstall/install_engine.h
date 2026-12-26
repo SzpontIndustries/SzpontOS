@@ -15,7 +15,7 @@ typedef enum {
     INSTALL_RECOVER_CHECK, INSTALL_RECOVER_APPLY
 } install_mode_t;
 
-typedef enum { RECOVER_NONE, RECOVER_ESP = 1, RECOVER_RESUME = 2, RECOVER_CLEANUP = 4 } install_operation_t;
+typedef enum { RECOVER_NONE, RECOVER_ESP = 1, RECOVER_RESUME = 2, RECOVER_CLEANUP = 4, RECOVER_RUNTIME = 8 } install_operation_t;
 typedef struct install_recovery install_recovery_t;
 
 typedef enum { REINSTALL_FRESH, REINSTALL_RESUME, REINSTALL_FINALIZE } reinstall_action_t;
@@ -99,9 +99,17 @@ typedef enum { CHECK_NOT_RUN, CHECK_MATCH, CHECK_MISMATCH, CHECK_ERROR } install
 
 typedef enum {
     RECOVERY_UNKNOWN, RECOVERY_UNCHANGED, RECOVERY_INCOMPLETE, RECOVERY_VERIFIED,
-    RECOVERY_PENDING, RECOVERY_REPAIRABLE, RECOVERY_RESUMABLE, RECOVERY_FRESH, RECOVERY_FRESH_COMMIT
+    RECOVERY_PENDING, RECOVERY_REPAIRABLE, RECOVERY_RESUMABLE, RECOVERY_FRESH, RECOVERY_FRESH_COMMIT,
+    RECOVERY_RUNTIME
 } install_recovery_state_t;
 typedef enum { RECORD_UNCHECKED, RECORD_EMPTY, RECORD_INVALID, RECORD_KEEP, RECORD_DONE, RECORD_FRESH } install_record_t;
+
+typedef struct {
+    bool pending, legacy, interrupted_mount;
+    unsigned count;
+    uint16_t entries[72];
+    char paths[1024];
+} install_runtime_plan_t;
 
 struct install_recovery {
     char disk[40], model[41], esp_id[37], root_id[37], home_id[37];
@@ -116,6 +124,7 @@ struct install_recovery {
     install_record_t record;
     install_recovery_state_t state;
     unsigned allowed;
+    install_runtime_plan_t runtime;
 };
 
 typedef struct {

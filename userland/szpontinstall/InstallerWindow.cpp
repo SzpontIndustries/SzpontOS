@@ -78,7 +78,20 @@ class InstallerWindow final : public Window {
         repair->set_visible(page == Welcome);
         reinstall->set_visible(page == Welcome);
         recover->set_visible(page == Welcome);
-        kept_accounts->set_visible(page == Confirm && reinstalling());
+        bool runtime = page == Recovery && progress.recovery.allowed == RECOVER_RUNTIME;
+        kept_accounts->set_visible((page == Confirm && reinstalling()) || runtime);
+        if (runtime) {
+            std::vector<ListEntry> rows;
+            std::string paths = progress.recovery.runtime.paths;
+            if (paths.empty()) rows.push_back({"Verification and cleanup only", {}, {}});
+            for (size_t start = 0; start < paths.size();) {
+                size_t end = paths.find(' ', start);
+                rows.push_back({"Replace " + paths.substr(start, end - start), {}, {}});
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+            kept_accounts->set_entries(std::move(rows));
+        }
         replace->set_visible(!existing() && page == Select && children_count > 0);
         refresh->set_text(page == Recovery ? "Inspect again" : "Refresh (F5)");
         refresh->set_visible(page == Select || page == Recovery);
@@ -478,6 +491,14 @@ class InstallerWindow final : public Window {
             y += row;
         };
         line(description.checks, t.text_primary());
+        if (r.allowed == RECOVER_RUNTIME) {
+            y = kept_accounts->pos().y + kept_accounts->height();
+            line(std::string("Root PARTUUID=") + r.root_id, t.text_secondary());
+            if (automatic_inspection) line("New inspection after an unconfirmed operation.", t.warning());
+            line(description.effects, t.danger());
+            paint_prompt(p);
+            return;
+        }
         line(description.transaction, t.text_primary());
         auto partition = [&](const char *name, const char *id) {
             std::string device;

@@ -538,10 +538,11 @@ static bool confirm_disk(const char *disk) {
 }
 
 static int recover_disk(const char *disk, install_operation_t operation) {
+    install_recovery_worker_target();
     static const char *const states[] = {"unknown or conflicting", "unchanged (no installation metadata)",
         "incomplete installation", "committed and verified", "committed, cleanup pending",
         "ESP repair available", "reinstallation resumable", "fresh installation resumable",
-        "fresh installation verified, commit pending"};
+        "fresh installation verified, commit pending", "runtime repair available"};
     static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02", "SZFRES01"};
     static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
     device_t *devices = NULL;
@@ -560,7 +561,12 @@ static int recover_disk(const char *disk, install_operation_t operation) {
            !c.profile_known ? "unknown" : c.profile == PROFILE_DESKTOP ? "desktop" : "cli",
            commits[c.commit], check_status(c.esp), records[c.record]);
     print_files(c.manifest);
+    if (c.allowed == RECOVER_RUNTIME) {
+        if (c.runtime.pending || c.runtime.interrupted_mount) puts("Interrupted runtime repair. Resume verification and publication.");
+        printf("Replace on root (%u): %s\n", c.runtime.count, c.runtime.count ? c.runtime.paths : "verification and cleanup only");
+    }
     if (c.allowed) printf("Allowed: szpontinstall %s --disk %s\n", c.allowed == RECOVER_ESP ? "--recover-esp" :
+                          c.allowed == RECOVER_RUNTIME ? "--recover-runtime" :
                           c.allowed == RECOVER_RESUME ? "--recover-resume" : "--recover-cleanup", disk);
     else puts("Allowed recovery writes: none.");
     if (c.state == RECOVERY_UNCHANGED) printf("Check installation readiness: szpontinstall --preflight --disk %s\n", disk);
@@ -575,6 +581,7 @@ static int recover_disk(const char *disk, install_operation_t operation) {
         puts(c.state == RECOVERY_FRESH ? "Resume copying the fresh installation without repartitioning or formatting." :
              c.state == RECOVERY_FRESH_COMMIT ? "Verify and publish the fresh installation commit without copying." :
              operation == RECOVER_ESP ? "Replace only the contents of the EFI system partition." :
+             operation == RECOVER_RUNTIME ? "Repair runtime only. Keep GPT, ESP, accounts, settings and /home." :
              operation == RECOVER_RESUME ? "Erase root and rebuild ESP. Keep GPT and /home." :
              "Verify the committed system and ESP and clear only the recovery record.");
         if (!confirm_disk(disk)) {
@@ -666,6 +673,7 @@ static void usage(FILE *stream) {
                     "       szpontinstall --inspect --disk /dev/sdX\n"
                     "       szpontinstall --recover-check --disk /dev/sdX\n"
                     "       szpontinstall --recover-esp --disk /dev/sdX\n"
+                    "       szpontinstall --recover-runtime --disk /dev/sdX\n"
                     "       szpontinstall --recover-resume --disk /dev/sdX\n"
                     "       szpontinstall --recover-cleanup --disk /dev/sdX\n"
                     "       szpontinstall --repair-boot /dev/sdX\n"
@@ -775,9 +783,10 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--inspect") && !mode && !list) {
             mode = INSTALL_INSPECT;
         } else if (!mode && !list && (!strcmp(argv[i], "--recover-check") || !strcmp(argv[i], "--recover-esp") ||
-                   !strcmp(argv[i], "--recover-resume") || !strcmp(argv[i], "--recover-cleanup"))) {
+                   !strcmp(argv[i], "--recover-runtime") || !strcmp(argv[i], "--recover-resume") || !strcmp(argv[i], "--recover-cleanup"))) {
             mode = INSTALL_RECOVER_CHECK;
             if (!strcmp(argv[i], "--recover-esp")) operation = RECOVER_ESP;
+            if (!strcmp(argv[i], "--recover-runtime")) operation = RECOVER_RUNTIME;
             if (!strcmp(argv[i], "--recover-resume")) operation = RECOVER_RESUME;
             if (!strcmp(argv[i], "--recover-cleanup")) operation = RECOVER_CLEANUP;
         } else if (!strcmp(argv[i], "--verify") && !mode && !list) {

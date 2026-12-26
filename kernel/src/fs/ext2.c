@@ -715,35 +715,6 @@ static vfs_node_t *ext2_get_node(ext2_fs_t *fs, uint32_t ino) {
     return node;
 }
 
-static vfs_node_t *ext2_finddir(vfs_node_t *node, const char *name) {
-    ext2_node_info_t *info = node ? node->device_data : NULL;
-    if (!info || !name) return NULL;
-    EXT2_GUARD(info->fs);
-    size_t want = strlen(name);
-    for (uint32_t index = 0; (uint64_t)index * info->fs->block_size < info->inode.i_size; ++index) {
-        uint32_t disk = 0;
-        if (ext2_lookup_block(info->fs, &info->inode, index, &disk) || !disk) continue;
-        buffer_t *buf = bread(info->fs->dev, disk, info->fs->block_size);
-        if (!buf) return NULL;
-        uint32_t off = 0;
-        while (off + 8 <= info->fs->block_size) {
-            ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
-            if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > info->fs->block_size - off ||
-                entry->name_len > entry->rec_len - 8) { brelse(buf); return NULL; }
-            if (entry->inode && entry->name_len == want && !strncmp(entry->name, name, want)) {
-                uint32_t child = entry->inode;
-                brelse(buf);
-                vfs_node_t *found = ext2_get_node(info->fs, child);
-                return found && !vfs_pin_lookup(found) ? found : NULL;
-            }
-            off += entry->rec_len;
-            if (off == info->fs->block_size) break;
-        }
-        brelse(buf);
-    }
-    return NULL;
-}
-
 static uint16_t ext2_dir_need(size_t len) {
     return (uint16_t)((8 + len + 3) & ~3U);
 }
@@ -820,7 +791,7 @@ static int ext2_find_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *n
     uint32_t blocks = DIV_ROUND_UP(dir->i_size, fs->block_size);
     for (uint32_t index = 0; index < blocks; ++index) {
         uint32_t disk = 0;
-        if (ext2_lookup_block(fs, dir, index, &disk) || !disk) continue;
+        if (ext2_lookup_block(fs, dir, index, &disk) || !disk) return EIO_ERR;
         buffer_t *buf = bread(fs->dev, disk, fs->block_size);
         if (!buf) return EIO_ERR;
         uint32_t off = 0, previous = UINT32_MAX;
@@ -842,8 +813,26 @@ static int ext2_find_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *n
             if (off == fs->block_size) break;
         }
         brelse(buf);
+        if (off != fs->block_size) return EIO_ERR;
     }
     return ENOENT_ERR;
+}
+
+static vfs_node_t *ext2_finddir_checked(vfs_node_t *node, const char *name, int *error) {
+    ext2_node_info_t *info = node ? node->device_data : NULL;
+    if (!info || !name) { *error = EINVAL_ERR; return NULL; }
+    EXT2_GUARD(info->fs);
+    uint32_t child;
+    int rc = ext2_find_entry(info->fs, &info->inode, name, &child, NULL, NULL, NULL, NULL);
+    if (rc) { *error = rc; return NULL; }
+    vfs_node_t *found = ext2_get_node(info->fs, child);
+    if (!found || vfs_pin_lookup(found)) { *error = EIO_ERR; return NULL; }
+    return found;
+}
+
+static vfs_node_t *ext2_finddir(vfs_node_t *node, const char *name) {
+    int error;
+    return ext2_finddir_checked(node, name, &error);
 }
 
 static int ext2_remove_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, const char *name,
@@ -1307,7 +1296,8 @@ static int ext2_unmount(vfs_node_t *root) {
     if (rc) return rc;
     if (!fs->readonly) {
         fs->sb.s_state = EXT2_VALID_FS;
-        if (!memcmp(fs->sb.s_last_mounted, SZPONT_FRESH_MAGIC, 8))
+        if (!memcmp(fs->sb.s_last_mounted, SZPONT_FRESH_MAGIC, 8) ||
+            !memcmp(fs->sb.s_last_mounted, SZPONT_RUNTIME_MAGIC, 8))
             memset(fs->sb.s_last_mounted, 0, sizeof(fs->sb.s_last_mounted));
         rc = ext2_sync_super(fs);
         if (!rc) rc = block_flush(dev);
@@ -1350,7 +1340,7 @@ static vfs_ops_t g_ext2_file_ops = {
     .fsync = ext2_fsync, .statfs = ext2_statfs,
 };
 static vfs_ops_t g_ext2_dir_ops = {
-    .readdir = ext2_readdir, .finddir = ext2_finddir, .create = ext2_dir_create,
+    .readdir = ext2_readdir, .finddir = ext2_finddir, .finddir_checked = ext2_finddir_checked, .create = ext2_dir_create,
     .mkdir = ext2_dir_mkdir, .unlink = ext2_dir_unlink, .rmdir = ext2_dir_rmdir,
     .rename = ext2_dir_rename, .link = ext2_dir_link, .symlink = ext2_dir_symlink,
     .chmod = ext2_chmod, .chown = ext2_chown, .close = ext2_close, .retain = ext2_retain,
@@ -1449,6 +1439,7 @@ int ext2_mount(block_device_t *dev, bool readonly, bool staged, vfs_node_t **out
      * allocation bitmap and free-counter checks before granting replay. */
     char tag[sizeof(sb->s_last_mounted)] = SZPONT_FRESH_MAGIC;
     unsigned long phase = block_fresh_mount(dev, (uint8_t *)tag + 8);
+    if (phase == SZPONT_BLK_RESERVE_RUNTIME) memcpy(tag, SZPONT_RUNTIME_MAGIC, 8);
     bool strict = !readonly || phase || staged;
     bool replay = phase && phase != SZPONT_BLK_FRESH_FINAL && !sb->s_state &&
                   !memcmp(sb->s_last_mounted, tag, sizeof(tag));

@@ -70,6 +70,57 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
     return r->cause.esp == ESP_OK ? INSTALL_OK : INSTALL_ESP_ERROR;
 }
 
+install_error_t install_repair_runtime(install_repair_t *op, const install_manifest_t *m, install_target_t *target) {
+    install_result_t *r = op->result;
+    install_recovery_t *c = &r->recovery;
+    layout_t p = r->plan;
+    struct szpont_blk_fresh pin = {.map = {
+        .generation = c->generation, .write_generation = c->write_generation,
+        .sector_size = p.sector, .sector_count = p.total,
+        .esp = {.start_lba = p.esp_start, .end_lba = p.root_start},
+        .root = {.start_lba = p.root_start, .end_lba = p.root_end}
+    }};
+    memcpy(pin.map.disk_guid, c->disk_guid, 16);
+    memcpy(&pin.map.entries_crc, op->metadata + p.sector + 88, 4);
+    strcpy(pin.map.esp.partuuid, c->esp_id);
+    strcpy(pin.map.root.partuuid, c->root_id);
+    memcpy(pin.root_uuid, c->root_uuid, 16);
+    if (p.home_end) {
+        pin.map.home.start_lba = p.root_end;
+        pin.map.home.end_lba = p.home_end;
+        strcpy(pin.map.home.partuuid, c->home_id);
+        memcpy(pin.home_uuid, c->home_uuid, 16);
+    }
+    if (ioctl(op->reservation, SZPONT_BLK_RESERVE_RUNTIME, &pin))
+        return errno == EAGAIN ? INSTALL_CHANGED : INSTALL_RESERVATION;
+    op->stage(op->context, STAGE_REVALIDATE);
+    uint8_t current[INSTALL_GPT_MAX];
+    if (!op->expected_recovery || !install_recovery_authorized(op) ||
+        install_repair_read_gpt(op->reservation, p, current) ||
+        memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector)) return INSTALL_CHANGED;
+    install_error_t error = install_recovery_check(op, m, NULL, target, NULL, RECOVER_RUNTIME);
+    if (error) return error;
+    if (op->revalidate(op->context) || !install_recovery_authorized(op) ||
+        !install_manifest_current(m, c->profile)) return INSTALL_CHANGED;
+
+    /* Keep the boot barrier through an independent read-only mount. Only
+     * remove it when the complete installation verifies, then remount again. */
+    op->expected_recovery = NULL;
+    r->state = DISK_INCOMPLETE;
+    for (unsigned finish = 0; finish < 2; ++finish) {
+        op->stage(op->context, finish ? STAGE_COMMIT : STAGE_COPY);
+        if (!install_runtime_publish(r, m, target, op->reservation, finish)) return INSTALL_DEPLOYMENT;
+        op->stage(op->context, finish ? STAGE_VERIFY_COMMIT : STAGE_VERIFY);
+        error = install_recovery_check(op, m, NULL, target, NULL, RECOVER_NONE);
+        if (error) return error;
+        if (c->runtime.count || c->runtime.interrupted_mount || c->runtime.pending != !finish || c->esp != CHECK_MATCH ||
+            c->manifest != FILES_MATCH || c->state != (finish ? RECOVERY_VERIFIED : RECOVERY_RUNTIME))
+            return INSTALL_VERIFICATION;
+    }
+    if (!op->checkpoint(op->context) || op->revalidate(op->context)) return INSTALL_CHANGED;
+    return INSTALL_OK;
+}
+
 install_error_t install_repair_execute(const install_repair_t *op, bool write) {
     install_result_t *r = op->result;
     op->stage(op->context, STAGE_PREPARE_ESP);

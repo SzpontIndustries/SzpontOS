@@ -226,7 +226,8 @@ static bool layout_owner(const block_device_t *disk) {
 
 static bool install_writable(const block_device_t *disk, const block_device_t *dev) {
     if (dev == disk->reinstall_root)
-        return disk->reinstall_phase == SZPONT_BLK_REINSTALL_DEPLOY ||
+        return disk->reinstall_phase == SZPONT_BLK_RESERVE_RUNTIME ||
+               disk->reinstall_phase == SZPONT_BLK_REINSTALL_DEPLOY ||
                disk->reinstall_phase == SZPONT_BLK_FRESH_DEPLOY || disk->reinstall_phase == SZPONT_BLK_FRESH_COMMIT;
     return dev == disk->reinstall_home && disk->reinstall_phase == SZPONT_BLK_FRESH_DEPLOY;
 }
@@ -631,7 +632,8 @@ int block_fresh_transition(file_descriptor_t *file, unsigned long phase, const s
     block_device_t *disk = file_device(file);
     int rc = reservation_access(file, disk);
     if (rc) return rc;
-    bool reclaim = phase == SZPONT_BLK_FRESH_RECLAIM;
+    bool runtime = phase == SZPONT_BLK_RESERVE_RUNTIME;
+    bool reclaim = phase == SZPONT_BLK_FRESH_RECLAIM || runtime;
     bool start = phase == SZPONT_BLK_FRESH_START;
     uint8_t operation[16] = {0};
     if ((file->flags & 3) != O_RDWR || !!pin != (phase == SZPONT_BLK_FRESH_DEPLOY || reclaim || start)) return -22;
@@ -666,7 +668,20 @@ int block_fresh_transition(file_descriptor_t *file, unsigned long phase, const s
     if (!rc) rc = binvalidate(disk);
     for (unsigned i = 0; !rc && i < 3 && views[i]; ++i) rc = binvalidate(views[i]);
     if (!rc) rc = partition_check_install_locked(disk, &pin->map, pin);
-    if (!rc && phase != SZPONT_BLK_FRESH_DEPLOY && phase != SZPONT_BLK_FRESH_FINAL)
+    if (!rc && runtime) {
+        /* The private Ext2 replay tag is scoped to this root. Never adopt
+         * a fresh/reinstall transaction, including a partially cleared one. */
+        uint8_t *record = kmalloc(SZPONT_REINSTALL_JOURNAL_BYTES);
+        if (!record) rc = -12;
+        else {
+            size_t sectors = SZPONT_REINSTALL_JOURNAL_BYTES / disk->sector_size;
+            rc = block_read_locked(disk, pin->map.esp.start_lba - sectors, sectors, record);
+            for (size_t i = 0; !rc && i < SZPONT_REINSTALL_JOURNAL_BYTES; ++i)
+                if (record[i]) rc = -11;
+            kfree(record);
+            memcpy(operation, pin->root_uuid, sizeof(operation));
+        }
+    } else if (!rc && phase != SZPONT_BLK_FRESH_DEPLOY && phase != SZPONT_BLK_FRESH_FINAL)
         rc = fresh_record_locked(disk, pin, phase, operation);
     if (!rc) {
         spinlock_acquire(&registry_lock);

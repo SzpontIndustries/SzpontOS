@@ -126,5 +126,9 @@ struct szpont_fresh_header {
 #define SZPONT_BLK_FRESH_CLEANUP 0x1301UL
 /* Like DEPLOY after rescan, but require a durable COPYING transaction. */
 #define SZPONT_BLK_FRESH_START   0x1302UL
+/* struct szpont_blk_fresh pin, existing GPT and Ext2 UUIDs. Only private
+ * root writeback; no raw writes, record access or phase transitions. */
+#define SZPONT_BLK_RESERVE_RUNTIME 0x1303UL
+#define SZPONT_RUNTIME_MAGIC "SZRUN001"
 
 #endif

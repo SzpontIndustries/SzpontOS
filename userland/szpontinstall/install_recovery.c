@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_recovery.h"
 #include <fcntl.h>
+#include <linux/szpont_block.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -73,6 +74,7 @@ install_operation_t install_recovery_operation(install_recovery_state_t state) {
     case RECOVERY_FRESH_COMMIT:
     case RECOVERY_RESUMABLE: return RECOVER_RESUME;
     case RECOVERY_REPAIRABLE: return RECOVER_ESP;
+    case RECOVERY_RUNTIME: return RECOVER_RUNTIME;
     default: return RECOVER_NONE;
     }
 }
@@ -88,6 +90,7 @@ static bool same(const install_recovery_t *a, const install_recovery_t *b) {
            !memcmp(a->root_id, b->root_id, 37) && !memcmp(a->home_id, b->home_id, 37) &&
            !memcmp(a->root_uuid, b->root_uuid, 16) && !memcmp(a->home_uuid, b->home_uuid, 16) &&
            !memcmp(a->record_digest, b->record_digest, 32) && !memcmp(a->manifest_digest, b->manifest_digest, 32) &&
+           !memcmp(&a->runtime, &b->runtime, sizeof(a->runtime)) &&
            !memcmp(&a->binding, &b->binding, sizeof(a->binding));
 }
 
@@ -124,12 +127,34 @@ install_error_t install_recovery_check(const install_repair_t *op, const install
     } else {
         install_binding_t binding = r->binding;
         r->inspection = INSPECT_UNKNOWN;
-        install_inspect_root(r, target, NULL, -1, manifest, progress, op->context);
+        r->files = FILES_UNCHECKED;
+        install_inspect_root(r, target, NULL, op->reservation, manifest, progress, op->context);
         c->manifest = r->files;
         if (*target != TARGET_PRIVATE) return INSTALL_CLEANUP;
         if (r->inspection != INSPECT_COMMITTED || r->detail || c->manifest != FILES_MATCH ||
             memcmp(&binding, &r->binding, sizeof(binding))) return INSTALL_VERIFICATION;
+        /* Power loss can also occur between writable mount and mkdir, or
+         * between removing the barrier and the clean unmount. Recognize
+         * only our Ext2 replay tag, never an unrelated dirty filesystem. */
+        uint8_t sb[200];
+        if (pread(op->reader, sb, sizeof(sb), r->plan.root_start * r->plan.sector + 1024) != sizeof(sb) ||
+            memcmp(sb + 104, c->root_uuid, 16)) return INSTALL_METADATA;
+        if (sb[58] != 1 || sb[59]) {
+            uint8_t tag[64] = SZPONT_RUNTIME_MAGIC;
+            memcpy(tag + 8, c->root_uuid, 16);
+            if (sb[58] || sb[59] || memcmp(sb + 136, tag, sizeof(tag))) return INSTALL_UNSAFE;
+            c->runtime.interrupted_mount = true;
+        }
         c->state = c->esp == CHECK_MATCH ? RECOVERY_VERIFIED : RECOVERY_REPAIRABLE;
+        if (c->runtime.count || c->runtime.pending || c->runtime.interrupted_mount) {
+            if (c->esp != CHECK_MATCH || c->record != RECORD_EMPTY ||
+                (c->runtime.legacy && !install_runtime_legacy(manifest, &c->runtime, &op->files[2]))) {
+                r->detail = "Cannot independently confirm runtime repair source";
+                return INSTALL_UNSAFE;
+            }
+            if (c->runtime.count) c->manifest = r->files = FILES_FAILED;
+            c->state = RECOVERY_RUNTIME;
+        }
     }
     if (op->expected_recovery && install_recovery_operation(c->state) != operation) return INSTALL_CHANGED;
     return INSTALL_OK;
