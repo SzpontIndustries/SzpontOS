@@ -108,7 +108,7 @@ struct FileJob {
     std::shared_ptr<RecoveryStore> store;
     std::string path, error;
     Buffer buffer;
-    bool copy{false}, confirm{false}, close_after{false}, scan_again{false};
+    bool copy{false}, confirm{false}, scan_again{false};
     std::unique_ptr<Destination> target;
     Document document;
     std::unique_ptr<Document> reviewed;
