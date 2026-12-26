@@ -67,6 +67,7 @@ KERNEL_C_SRCS := \
     $(ROOT_DIR)/kernel/src/drivers/partition.c \
     $(ROOT_DIR)/kernel/src/drivers/ata.c \
     $(ROOT_DIR)/kernel/src/drivers/ahci.c \
+    $(ROOT_DIR)/kernel/src/drivers/nvme.c \
     $(ROOT_DIR)/kernel/src/drivers/pci.c \
     $(ROOT_DIR)/kernel/src/drivers/dma.c \
     $(ROOT_DIR)/kernel/src/drivers/e1000.c \

@@ -7,6 +7,7 @@ $(SYSROOT_STAMP): $(ARGON_INPUTS)
 # drivers separately, including when reusing a configured port build tree.
 export SZPONT_CC := $(CC_RAW)
 export SZPONT_CXX := $(CXX_RAW)
+STRIP ?= $(shell command -v x86_64-elf-strip || command -v x86_64-linux-gnu-strip || echo strip)
 PORT_CC := $(ROOT_DIR)/scripts/szpontos-gcc
 PORT_TOOLS := CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)"
 PORT_CPP := $(CC) -E -isystem $(abspath $(SYSROOT_DIR))/usr/include
@@ -19,7 +20,7 @@ PORT_TOOLCHAIN := $(BUILD_DIR)/third_party/.port-toolchain
 .PHONY: check-port-toolchain
 $(PORT_TOOLCHAIN): check-port-toolchain | $(BUILD_DIR)/third_party
 	@set -e; tmp="$@.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
-	    for tool in $(CC) $(LD) $(AR) $(RANLIB); do command -v "$$tool"; done > "$$tmp"; \
+	    for tool in $(CC) $(CXX) $(LD) $(AR) $(RANLIB) $(STRIP); do command -v "$$tool"; done > "$$tmp"; \
 	    if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
 
 $(FILE_BUILD_DIR)/Makefile $(CURL_BUILD_DIR)/Makefile $(FASTFETCH_BUILD_DIR)/Makefile: $(PORT_TOOLCHAIN)
@@ -106,7 +107,7 @@ ALL_ROOTFS_SOS := $(UI_LIBS) \
 # ==============================================================================
 $(LIBSTDCXX_SO): scripts/build_libstdcxx.py | $(SYSROOT_STAMP) $(ROOTFS_DIR) $(LIBC_SO) $(LIBM_SO)
 	@echo "  [BUILD-LIBSTDCXX] Building GNU libstdc++-v3 runtime & shared library..."
-	@python3 scripts/build_libstdcxx.py third_party/libstdc++ $(BUILD_DIR)/third_party/libstdc++ $(SYSROOT_DIR) $(ROOTFS_DIR)
+	@SZPONT_AR="$(AR)" SZPONT_LD="$(LD)" python3 scripts/build_libstdcxx.py third_party/libstdc++ $(BUILD_DIR)/third_party/libstdc++ $(SYSROOT_DIR) $(ROOTFS_DIR)
 
 $(LIBSTDCXX_A): $(LIBSTDCXX_SO)
 
@@ -420,7 +421,7 @@ $(ROOTFS_DIR)/usr/bin/fastfetch: $(FASTFETCH_BUILD_DIR)/Makefile $(ROOTFS_DIR)/u
 	@echo "  [MAKE-FASTFETCH] Kompilacja narzędzia Fastfetch (-j$(JOBS))..."
 	@$(MAKE) -j$(JOBS) -C $(FASTFETCH_BUILD_DIR) fastfetch
 	@cp $(FASTFETCH_BUILD_DIR)/fastfetch $@
-	@x86_64-elf-strip $@ 2>/dev/null || true
+	@$(STRIP) $@ 2>/dev/null || true
 	@ln -sf /usr/bin/fastfetch $(ROOTFS_DIR)/bin/fastfetch
 
 $(ROOTFS_DIR)/bin/fastfetch: $(ROOTFS_DIR)/usr/bin/fastfetch
@@ -1712,9 +1713,10 @@ XKBCONFIG_BUILD_DIR := $(BUILD_DIR)/third_party/xkeyboard-config
 MOUSE_BUILD_DIR := $(BUILD_DIR)/third_party/xf86-input-mouse
 KBD_BUILD_DIR := $(BUILD_DIR)/third_party/xf86-input-keyboard
 
-$(BUILD_DIR)/szpontos_cross.ini: scripts/szpontos_cross.ini | $(BUILD_DIR)
+$(BUILD_DIR)/szpontos_cross.ini: scripts/szpontos_cross.ini $(PORT_TOOLCHAIN) | $(BUILD_DIR)
 	@mkdir -p $(BUILD_DIR)
 	@sed -e 's|@ROOT_DIR@|$(abspath $(ROOT_DIR))|g' \
+	     -e 's|@AR@|$(AR)|g' -e 's|@RANLIB@|$(RANLIB)|g' -e 's|@STRIP@|$(STRIP)|g' \
 	     -e 's|@SYSROOT_DIR@|$(abspath $(SYSROOT_DIR))|g' $< > $@
 
 cross-ini: $(BUILD_DIR)/szpontos_cross.ini

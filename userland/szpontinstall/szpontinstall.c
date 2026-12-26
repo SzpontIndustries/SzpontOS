@@ -719,6 +719,7 @@ static void usage(FILE *stream) {
                     "       szpontinstall --deploy --disk /dev/sdX --confirm-erase /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --install --disk /dev/sdX --confirm-erase /dev/sdX [--profile cli|desktop]\n"
                     "       szpontinstall --interactive [--profile cli|desktop]\n"
+                    "Use a whole disk from --list for /dev/sdX, e.g. /dev/nvme0n1. Repeat that exact path for --confirm-erase.\n"
                     "Default profile: cli. Desktop requires the full ISO.\n"
                     "Plan, preflight, deploy or install: --language C.UTF-8|en_US.UTF-8|pl_PL.UTF-8\n"
                     "  --keyboard us|pl --timezone UTC|Europe/Warsaw --hostname NAME\n"

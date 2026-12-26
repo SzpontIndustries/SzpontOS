@@ -306,6 +306,10 @@ def main():
     build_dir = os.path.abspath(sys.argv[2])
     sysroot_dir = os.path.abspath(sys.argv[3])
     rootfs_dir = os.path.abspath(sys.argv[4])
+    cc = os.environ.get('SZPONT_CC', 'x86_64-elf-gcc')
+    cxx = os.environ.get('SZPONT_CXX', 'x86_64-elf-g++')
+    ar = os.environ.get('SZPONT_AR', 'x86_64-elf-ar')
+    ld = os.environ.get('SZPONT_LD', 'x86_64-elf-ld')
 
     os.makedirs(build_dir, exist_ok=True)
     os.makedirs(os.path.join(sysroot_dir, "usr", "lib"), exist_ok=True)
@@ -532,7 +536,7 @@ def main():
     dso_obj = os.path.join(build_dir, "dso_handle.o")
     if not os.path.exists(dso_obj) or os.path.getmtime(dso_obj) < os.path.getmtime(dso_src):
         subprocess.check_call([
-            "x86_64-elf-gcc", "-c", "-fPIC", "-O2", "-ffreestanding",
+            cc, "-c", "-fPIC", "-O2", "-ffreestanding",
             f"-isystem{sysroot_dir}/usr/include", dso_src, "-o", dso_obj
         ])
 
@@ -543,7 +547,7 @@ def main():
     stubs_obj = os.path.join(build_dir, "cxx_stubs.o")
     all_objs.append(stubs_obj)
     if not os.path.exists(stubs_obj) or os.path.getmtime(stubs_obj) < os.path.getmtime(cxx_stubs):
-        tasks.append((["x86_64-elf-g++", "-std=gnu++17"] + base_cxx_flags + [cxx_stubs, "-o", stubs_obj], "cxx_stubs.cc"))
+        tasks.append(([cxx, "-std=gnu++17"] + base_cxx_flags + [cxx_stubs, "-o", stubs_obj], "cxx_stubs.cc"))
 
     def check_task(full, out_obj, cmd, rel):
         all_objs.append(out_obj)
@@ -554,40 +558,40 @@ def main():
         full = os.path.join(src_dir, rel)
         obj_name = rel.replace("/", "_").replace(".cc", ".o")
         out_obj = os.path.join(build_dir, obj_name)
-        cmd = ["x86_64-elf-g++", "-std=gnu++17"] + base_cxx_flags + [full, "-o", out_obj]
+        cmd = [cxx, "-std=gnu++17"] + base_cxx_flags + [full, "-o", out_obj]
         check_task(full, out_obj, cmd, rel)
 
     for rel in sources_gnu17_abi0:
         full = os.path.join(src_dir, rel)
         obj_name = rel.replace("/", "_").replace(".cc", "_abi0.o")
         out_obj = os.path.join(build_dir, obj_name)
-        cmd = ["x86_64-elf-g++", "-std=gnu++17", "-D_GLIBCXX_USE_CXX11_ABI=0"] + base_cxx_flags + [full, "-o", out_obj]
+        cmd = [cxx, "-std=gnu++17", "-D_GLIBCXX_USE_CXX11_ABI=0"] + base_cxx_flags + [full, "-o", out_obj]
         check_task(full, out_obj, cmd, rel)
 
     for rel in sources_gnu17_abi1:
         full = os.path.join(src_dir, rel)
         obj_name = rel.replace("/", "_").replace(".cc", "_abi1.o")
         out_obj = os.path.join(build_dir, obj_name)
-        cmd = ["x86_64-elf-g++", "-std=gnu++17", "-D_GLIBCXX_USE_CXX11_ABI=1"] + base_cxx_flags + [full, "-o", out_obj]
+        cmd = [cxx, "-std=gnu++17", "-D_GLIBCXX_USE_CXX11_ABI=1"] + base_cxx_flags + [full, "-o", out_obj]
         check_task(full, out_obj, cmd, rel)
 
     for rel in sources_gnu11:
         full = os.path.join(src_dir, rel)
         obj_name = rel.replace("/", "_").replace(".cc", ".o")
         out_obj = os.path.join(build_dir, obj_name)
-        cmd = ["x86_64-elf-g++", "-std=gnu++11"] + base_cxx_flags + [full, "-o", out_obj]
+        cmd = [cxx, "-std=gnu++11"] + base_cxx_flags + [full, "-o", out_obj]
         check_task(full, out_obj, cmd, rel)
 
     for rel in sources_gnu98:
         full = os.path.join(src_dir, rel)
         obj_name = rel.replace("/", "_").replace(".cc", ".o")
         out_obj = os.path.join(build_dir, obj_name)
-        cmd = ["x86_64-elf-g++", "-std=gnu++98"] + base_cxx_flags + [full, "-o", out_obj]
+        cmd = [cxx, "-std=gnu++98"] + base_cxx_flags + [full, "-o", out_obj]
         check_task(full, out_obj, cmd, rel)
 
     if tasks:
         print(f"  [MAKE-LIBSTDCXX] Compiling {len(tasks)} libstdc++ translation units...")
-        num_cpus = os.cpu_count() or 4
+        num_cpus = int(os.environ.get('JOBS', os.cpu_count() or 4))
         with multiprocessing.Pool(processes=num_cpus) as pool:
             results = pool.map(compile_worker, tasks)
 
@@ -601,16 +605,22 @@ def main():
         print("  [MAKE-LIBSTDCXX] All libstdc++ translation units are up to date.")
 
     # 4. Extract and unhide symbols from libgcc.a unwind routines
-    libgcc = subprocess.check_output(["x86_64-elf-gcc", "-print-file-name=libgcc.a"]).decode().strip()
+    libgcc = subprocess.check_output([cc, "-print-libgcc-file-name"], text=True).strip()
+    # GNU/Linux GCC ships exception handling in a separate archive.
+    archives = {}
+    for archive in (libgcc, subprocess.check_output([cc, '-print-file-name=libgcc_eh.a'], text=True).strip()):
+        if os.path.isfile(archive):
+            for name in subprocess.check_output([ar, 't', archive], text=True).splitlines():
+                archives.setdefault(name, archive)
+    fde = 'unwind-dw2-fde.o' if 'unwind-dw2-fde.o' in archives else 'unwind-dw2-fde-dip.o'
     unhide_dir = os.path.join(build_dir, "libgcc_unhide")
     os.makedirs(unhide_dir, exist_ok=True)
     unhide_objs = []
-    for member in ["unwind-dw2.o", "unwind-dw2-fde.o", "unwind-c.o", "emutls.o"]:
+    for member in ["unwind-dw2.o", fde, "unwind-c.o", "emutls.o"]:
+        archive = archives[member]
         out_obj = os.path.join(unhide_dir, member)
-        if not os.path.exists(out_obj) or os.path.getmtime(out_obj) < os.path.getmtime(libgcc):
-            subprocess.check_call(["x86_64-elf-ar", "p", libgcc, member], stdout=open(out_obj, "wb"))
-            with open(out_obj, "rb") as f:
-                data = bytearray(f.read())
+        if not os.path.exists(out_obj) or os.path.getmtime(out_obj) < os.path.getmtime(archive):
+            data = bytearray(subprocess.check_output([ar, "p", archive, member]))
             import struct
             shoff = struct.unpack("<Q", data[40:48])[0]
             shentsize = struct.unpack("<H", data[58:60])[0]
@@ -668,7 +678,7 @@ def main():
     if need_relink:
         print("  [LD-LIBSTDCXX] Linking libstdc++.so.6...")
         ld_cmd = [
-            "x86_64-elf-ld",
+            ld,
             "-shared",
             "-soname", "libstdc++.so.6",
             "-o", so_target,
@@ -687,7 +697,7 @@ def main():
         print("  [AR-LIBSTDCXX] Creating libstdc++.a...")
         if os.path.exists(a_target):
             os.remove(a_target)
-        subprocess.check_call(["x86_64-elf-ar", "rcs", a_target] + link_objs)
+        subprocess.check_call([ar, "rcs", a_target] + link_objs)
 
         # 7. Copy to rootfs
         shutil.copy2(so_target, rootfs_so_target)

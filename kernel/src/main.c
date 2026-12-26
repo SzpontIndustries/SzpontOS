@@ -19,6 +19,7 @@
 #include <drivers/block.h>
 #include <drivers/ata.h>
 #include <drivers/ahci.h>
+#include <drivers/nvme.h>
 #include <drivers/pci.h>
 #include <drivers/virtio_gpu.h>
 #include <drivers/i915/i915_drv.h>
@@ -265,11 +266,12 @@ void _start(void) {
     /* Mount TmpFS at /tmp and /run */
     tmpfs_init();
 
-    /* Step 8: Block Devices, Buffer Cache, ATA & AHCI SATA Storage */
+    /* Step 8: Register all physical disks before partition and SysFS discovery. */
     block_device_init();
     bcache_init();
     ata_init();
     ahci_init();
+    nvme_init();
     block_scan_partitions();
     usb_init();
     net_init();

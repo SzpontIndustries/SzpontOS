@@ -52,3 +52,43 @@ int dl_iterate_phdr(phdr_callback_t callback, void *data) {
     const ld_ops_t *ld = runtime();
     return ld ? ld->iterate(callback, data) : -1;
 }
+
+/* x86-64 GNU libgcc's unwind-dw2-fde-dip lookup ABI. The native loader
+ * exposes program headers rather than a GNU link_map. */
+struct dl_find_object {
+    uint64_t flags;
+    void *start, *end, *link_map, *eh_frame;
+    uint64_t reserved[7];
+};
+
+struct unwind_lookup {
+    uintptr_t pc;
+    struct dl_find_object *result;
+};
+
+static int find_unwind_image(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct unwind_lookup *lookup = data;
+    uintptr_t low = UINTPTR_MAX, high = 0;
+    void *header = NULL;
+    int found = 0;
+    for (unsigned i = 0; i < info->dlpi_phnum; ++i) {
+        const Elf64_Phdr *ph = &info->dlpi_phdr[i];
+        uintptr_t start = info->dlpi_addr + ph->p_vaddr;
+        if (ph->p_type == PT_GNU_EH_FRAME && ph->p_memsz >= 4) header = (void *)start;
+        if (ph->p_type != PT_LOAD || !ph->p_memsz) continue;
+        uintptr_t end = start + ph->p_memsz;
+        if (start < low) low = start;
+        if (end > high) high = end;
+        if (lookup->pc >= start && lookup->pc < end) found = 1;
+    }
+    if (found) *lookup->result = (struct dl_find_object){
+        .start = (void *)low, .end = (void *)high, .eh_frame = header,
+    };
+    return found;
+}
+
+int _dl_find_object(void *address, struct dl_find_object *result) {
+    struct unwind_lookup lookup = {(uintptr_t)address, result};
+    return result && dl_iterate_phdr(find_unwind_image, &lookup) == 1 ? 0 : -1;
+}

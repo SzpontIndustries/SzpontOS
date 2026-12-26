@@ -157,6 +157,10 @@ static void reap_detached(void) {
     }
 }
 
+/* GNU C++ atomicity fast path. Once a second thread can run, keep using
+ * atomic operations even after join or a failed attempt to clone. */
+char __libc_single_threaded = 1;
+
 int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_routine)(void *), void *arg) {
     if (!thread || !start_routine)
         return EINVAL;
@@ -203,6 +207,7 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start_
     int child_tid = 0;
     __atomic_store_n(&t->ready, 0, __ATOMIC_RELAXED);
     if (__szpont_ld_ops) t->start_module = __szpont_ld_ops->pin((void *)start_routine);
+    if (__libc_single_threaded) __libc_single_threaded = 0;
     int res = __clone(__pthread_trampoline, (void *)stack_top, flags, t, &child_tid, t->tp, (int *)&t->clear_child_tid);
     if (res < 0 || child_tid <= 0) {
         if (t->start_module) __szpont_ld_ops->unpin(t->start_module);
