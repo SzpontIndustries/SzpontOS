@@ -38,6 +38,9 @@ static inline bool pty_get_user(void *dst, const void *src, size_t len) {
 }
 
 #define PTY_BUFFER_SIZE 4096
+/* A single visual kill can backspace over eight columns per input tab.
+ * Ordinary output still has a 4 KiB high-water mark. */
+#define PTY_OUTPUT_SIZE (8 * PTY_BUFFER_SIZE)
 #define PTY_NONBLOCK 0x0800U
 #define PTY_READ_EVENTS (POLLIN | POLLRDNORM)
 #define PTY_WRITE_EVENTS (POLLOUT | POLLWRNORM)
@@ -45,7 +48,6 @@ static inline bool pty_get_user(void *dst, const void *src, size_t len) {
 enum { TCGETS = 0x5401, TCSETS, TCSETSW, TCSETSF, TCSBRK = 0x5409, TCXONC, TCFLSH };
 enum { TCIFLUSH, TCOFLUSH, TCIOFLUSH };
 enum { TCOOFF, TCOON, TCIOFF, TCION };
-enum { TTY_VSTART = 8, TTY_VSTOP = 9, TTY_IFLAG_IXANY = 0004000 };
 
 /* sys_open clones the devfs node. Poll watches use the clone's address. */
 typedef struct pty_open {
@@ -68,9 +70,12 @@ typedef struct pty_pair {
     size_t m2s_count;
     size_t m2s_ready; /* Bytes before the editable canonical suffix. */
     uint8_t m2s_kind[PTY_BUFFER_SIZE];
+    uint8_t echo_width[PTY_BUFFER_SIZE];
+    bool literal_next;
 
     /* Slave -> Master buffer */
-    char s2m_buf[PTY_BUFFER_SIZE];
+    char *s2m_buf;
+    size_t column;
     size_t s2m_head;
     size_t s2m_tail;
     size_t s2m_count;
@@ -154,6 +159,7 @@ static void pty_output_changed(pty_pair_t *pty) {
 
 static void pty_flush_locked(pty_pair_t *pty, unsigned selector) {
     if (selector != TCOFLUSH) {
+        pty->literal_next = false;
         ++pty->read_epoch;
         pty->m2s_head = pty->m2s_tail = pty->m2s_count = pty->m2s_ready = 0;
     }
@@ -196,7 +202,7 @@ static ssize_t pty_read_output(vfs_node_t *node, size_t size, void *buffer, bool
         memmove(pty->flow, pty->flow + read_bytes, pty->flow_count);
     }
     while (!pty->stopped && read_bytes < size && pty->s2m_count > 0) {
-        size_t n = PTY_BUFFER_SIZE - pty->s2m_tail;
+        size_t n = PTY_OUTPUT_SIZE - pty->s2m_tail;
         if (n > pty->s2m_count) n = pty->s2m_count;
         if (n > size - read_bytes) n = size - read_bytes;
         if (!pty_put_user(dst + read_bytes, pty->s2m_buf + pty->s2m_tail, n)) {
@@ -205,10 +211,11 @@ static ssize_t pty_read_output(vfs_node_t *node, size_t size, void *buffer, bool
             return -14;
         }
         read_bytes += n;
-        pty->s2m_tail = (pty->s2m_tail + n) % PTY_BUFFER_SIZE;
+        pty->s2m_tail = (pty->s2m_tail + n) % PTY_OUTPUT_SIZE;
         pty->s2m_count -= n;
     }
-    if (!pty->stopped) pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
+    if (!pty->stopped && pty->s2m_count < PTY_BUFFER_SIZE)
+        pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
     spinlock_release(&pty->lock);
     wait_queue_wake_all(&pty->s2m_wq);
     wait_queue_wake_all(&pty->m2s_wq); /* echo space */
@@ -235,6 +242,7 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
     if (was_canon != canon || settings.c_cc[TTY_VMIN] != pty->term.c_cc[TTY_VMIN] ||
         settings.c_cc[TTY_VTIME] != pty->term.c_cc[TTY_VTIME])
         ++pty->read_epoch;
+    if (memcmp(&pty->term, &settings, sizeof(settings))) pty->literal_next = false;
     pty->term = settings;
     if (!(settings.c_iflag & TTY_IFLAG_IXON) && !pty->manual_stop && pty->stopped) {
         pty->stopped = false;
@@ -264,54 +272,194 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
     wait_queue_wake_all(&pty->s2m_wq);
 }
 
-/* Called with the pair locked. Reserve echo space before accepting input so
- * backpressure cannot split an erase sequence or silently lose input. */
-static bool pty_input(pty_pair_t *pty, char c) {
+static bool pty_cc(const pty_pair_t *pty, unsigned index, uint8_t c) {
+    return c != 0 && c == pty->term.c_cc[index];
+}
+
+/* Only an operation larger than the normal queue may use the expansion
+ * area, and only on an empty queue. No reader can see a partial edit. */
+static bool pty_echo_fits(const pty_pair_t *pty, size_t n) {
+    return !n || pty->s2m_count + n <= PTY_BUFFER_SIZE ||
+           (!pty->s2m_count && n <= PTY_OUTPUT_SIZE);
+}
+
+static void pty_output_byte(pty_pair_t *pty, uint8_t c) {
+    pty->s2m_buf[pty->s2m_head] = c;
+    pty->s2m_head = (pty->s2m_head + 1) % PTY_OUTPUT_SIZE;
+    ++pty->s2m_count;
+    if (c == '\r') pty->column = 0;
+    else if (c == '\t') pty->column += 8 - pty->column % 8;
+    else if (c == '\b' && pty->column) --pty->column;
+    else if (c >= ' ' && c != 127 &&
+             (!(pty->term.c_iflag & TTY_IFLAG_IUTF8) || (c & 0xc0) != 0x80))
+        ++pty->column;
+}
+
+/* Use the same translation for sizing and emitting. A quoted newline is
+ * data (^J with ECHOCTL), unlike the newline terminating a record. */
+static size_t pty_echo(pty_pair_t *pty, uint8_t c, bool newline, bool emit) {
+    unsigned out = pty->term.c_oflag;
+    uint8_t prefix = 0;
+    if (!newline && (pty->term.c_lflag & TTY_LFLAG_ECHOCTL) &&
+        ((c < ' ' && c != '\t') || c == 127)) {
+        prefix = '^';
+        c ^= 0x40;
+    } else if (out & TTY_OFLAG_OPOST) {
+        if (c == '\n' && (out & TTY_OFLAG_ONLCR)) prefix = '\r';
+        else if (c == '\r' && (out & TTY_OFLAG_OCRNL)) c = '\n';
+    }
+    if (emit) {
+        if (prefix) pty_output_byte(pty, prefix);
+        pty_output_byte(pty, c);
+    }
+    return prefix ? 2 : 1;
+}
+
+static void pty_echo_data(pty_pair_t *pty, size_t slot) {
+    uint8_t c = pty->m2s_buf[slot];
+    unsigned tab = 8 - pty->column % 8;
+    size_t n = pty_echo(pty, c, false, true);
+    pty->echo_width[slot] = c == '\t' ? tab : n;
+}
+
+static size_t pty_back(size_t head, size_t n) {
+    return (head + PTY_BUFFER_SIZE - n) % PTY_BUFFER_SIZE;
+}
+
+/* Only join a complete UTF-8 scalar within the editable suffix. A stray
+ * continuation, overlong encoding or truncated sequence loses one byte. */
+static size_t pty_char_size(const pty_pair_t *pty, size_t head, size_t left) {
+    if (!(pty->term.c_iflag & TTY_IFLAG_IUTF8)) return 1;
+    size_t n = 1;
+    while (n < left && n < 4 && (pty->m2s_buf[pty_back(head, n)] & 0xc0) == 0x80) ++n;
+    if (n == 1) return 1;
+    uint8_t first = pty->m2s_buf[pty_back(head, n)];
+    uint8_t second = pty->m2s_buf[pty_back(head, n - 1)];
+    if (n == 2 && first >= 0xc2 && first <= 0xdf) return n;
+    if (n == 3 && first >= 0xe0 && first <= 0xef &&
+        !(first == 0xe0 && second < 0xa0) && !(first == 0xed && second >= 0xa0)) return n;
+    if (n == 4 && first >= 0xf0 && first <= 0xf4 &&
+        !(first == 0xf0 && second < 0x90) && !(first == 0xf4 && second >= 0x90)) return n;
+    return 1;
+}
+
+static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
+    unsigned flags = pty->term.c_lflag;
+    bool echo = flags & TTY_LFLAG_ECHO;
+    bool visual = echo && (flags & TTY_LFLAG_ECHOE) &&
+                  (!kill || ((flags & TTY_LFLAG_ECHOK) && (flags & TTY_LFLAG_ECHOKE)));
+    size_t left = pty->m2s_count - pty->m2s_ready;
+    if (!left) return true;
+    size_t head = pty->m2s_head, length = 0;
+    bool seen_word = false;
+    do {
+        size_t n = pty_char_size(pty, head, left);
+        size_t slot = pty_back(head, n);
+        uint8_t ch = pty->m2s_buf[slot];
+        if (word) {
+            bool in_word = ch >= 128 || ch == '_' || (ch >= '0' && ch <= '9') ||
+                           (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+            if (seen_word && !in_word) break;
+            seen_word |= in_word;
+        }
+        if (visual) length += pty->echo_width[slot] * (ch == '\t' ? 1 : 3);
+        head = slot;
+        left -= n;
+    } while (left && (word || kill));
+
+    if (visual) {
+        if (!pty_echo_fits(pty, length)) return false;
+        size_t remaining = pty->m2s_count - pty->m2s_ready;
+        while (remaining > left) {
+            size_t n = pty_char_size(pty, pty->m2s_head, remaining);
+            size_t slot = pty_back(pty->m2s_head, n);
+            for (unsigned i = 0; i < pty->echo_width[slot]; ++i) {
+                pty_output_byte(pty, '\b');
+                if (pty->m2s_buf[slot] != '\t') {
+                    pty_output_byte(pty, ' ');
+                    pty_output_byte(pty, '\b');
+                }
+            }
+            pty->m2s_head = slot;
+            remaining -= n;
+        }
+    } else if (echo) {
+        bool newline = kill && (flags & TTY_LFLAG_ECHOK);
+        length = pty_echo(pty, c, false, false);
+        if (newline) length += pty_echo(pty, '\n', true, false);
+        if (!pty_echo_fits(pty, length)) return false;
+        pty_echo(pty, c, false, true);
+        if (newline) pty_echo(pty, '\n', true, true);
+    }
+    pty->m2s_head = head;
+    pty->m2s_count = pty->m2s_ready + left;
+    return true;
+}
+
+static bool pty_reprint(pty_pair_t *pty, uint8_t c) {
+    if (!(pty->term.c_lflag & TTY_LFLAG_ECHO)) return true;
+    size_t n = pty->m2s_count - pty->m2s_ready;
+    size_t length = pty_echo(pty, c, false, false) + pty_echo(pty, '\n', true, false);
+    for (size_t i = n; i; --i)
+        length += pty_echo(pty, pty->m2s_buf[pty_back(pty->m2s_head, i)], false, false);
+    if (!pty_echo_fits(pty, length)) return false;
+    pty_echo(pty, c, false, true);
+    pty_echo(pty, '\n', true, true);
+    for (size_t i = n; i; --i) pty_echo_data(pty, pty_back(pty->m2s_head, i));
+    return true;
+}
+
+/* Pair locked. A failed reservation must also preserve a pending VLNEXT. */
+static bool pty_input(pty_pair_t *pty, uint8_t c) {
     unsigned flags = pty->term.c_lflag;
     bool canon = flags & TTY_LFLAG_ICANON;
-    bool erase = canon && c && c == (char)pty->term.c_cc[TTY_VERASE];
-    bool kill = canon && c && c == (char)pty->term.c_cc[TTY_VKILL];
-    bool eof = canon && c && c == (char)pty->term.c_cc[TTY_VEOF];
-    if ((erase || kill) && pty->m2s_ready == pty->m2s_count) return true;
-    if (!erase && !kill && pty->m2s_count == PTY_BUFFER_SIZE) return false;
-
-    const char *echo = &c;
-    size_t length = 0;
-    if (!eof && ((flags & TTY_LFLAG_ECHO) || (canon && c == '\n' && (flags & TTY_LFLAG_ECHONL)))) {
-        length = 1;
-        if (erase && (flags & TTY_LFLAG_ECHOE)) {
-            echo = "\b \b";
-            length = 3;
-        } else if ((kill && (flags & TTY_LFLAG_ECHOK)) ||
-                   (c == '\n' && (pty->term.c_oflag & TTY_OFLAG_OPOST) && (pty->term.c_oflag & TTY_OFLAG_ONLCR))) {
-            echo = "\r\n";
-            length = 2;
+    bool special = canon && !pty->literal_next;
+    bool ext = special && (flags & TTY_LFLAG_IEXTEN);
+    bool echo = flags & TTY_LFLAG_ECHO;
+    if (special && pty_cc(pty, TTY_VERASE, c)) return pty_erase(pty, c, false, false);
+    if (special && pty_cc(pty, TTY_VKILL, c)) return pty_erase(pty, c, false, true);
+    if (ext && pty_cc(pty, TTY_VWERASE, c)) return pty_erase(pty, c, true, false);
+    if (ext && pty_cc(pty, TTY_VREPRINT, c)) return pty_reprint(pty, c);
+    if (ext && pty_cc(pty, TTY_VLNEXT, c)) {
+        /* With XOFF active the next byte cannot resume output, even if it
+         * is VSTART. Leave room for its longest possible echo. */
+        size_t reserve = echo && pty->stopped ? 2 : 0;
+        if (echo && (flags & TTY_LFLAG_ECHOCTL)) reserve += 2;
+        if (!pty_echo_fits(pty, reserve)) return false;
+        if (echo && (flags & TTY_LFLAG_ECHOCTL)) {
+            pty_output_byte(pty, '^');
+            pty_output_byte(pty, '\b');
         }
-    }
-    if (pty->s2m_count + length > PTY_BUFFER_SIZE) return false;
-    for (size_t i = 0; i < length; ++i) {
-        pty->s2m_buf[pty->s2m_head] = echo[i];
-        pty->s2m_head = (pty->s2m_head + 1) % PTY_BUFFER_SIZE;
-        pty->s2m_count++;
-    }
-    if (erase || kill) {
-        do {
-            pty->m2s_head = (pty->m2s_head + PTY_BUFFER_SIZE - 1) % PTY_BUFFER_SIZE;
-            pty->m2s_count--;
-        } while (pty->m2s_count > pty->m2s_ready &&
-                 (kill || (pty->m2s_buf[pty->m2s_head] & 0xc0) == 0x80));
+        pty->literal_next = true;
         return true;
     }
+    bool eof = special && pty_cc(pty, TTY_VEOF, c);
+    bool newline = special && c == '\n';
+    bool eol = newline || (special && pty_cc(pty, TTY_VEOL, c)) ||
+               (ext && pty_cc(pty, TTY_VEOL2, c));
     if (eof && pty->m2s_count > pty->m2s_ready) {
-        pty->m2s_kind[(pty->m2s_head + PTY_BUFFER_SIZE - 1) % PTY_BUFFER_SIZE] = PTY_EOL;
+        pty->m2s_kind[pty_back(pty->m2s_head, 1)] = PTY_EOL;
     } else {
-        pty->m2s_kind[pty->m2s_head] = eof ? PTY_EOF : canon && c == '\n' ? PTY_EOL : PTY_DATA;
-        pty->m2s_buf[pty->m2s_head] = c;
-        pty->m2s_head = (pty->m2s_head + 1) % PTY_BUFFER_SIZE;
-        pty->m2s_count++;
+        if (pty->m2s_count == PTY_BUFFER_SIZE) return false;
+        size_t slot = pty->m2s_head;
+        bool show = !eof && (echo || (newline && (flags & TTY_LFLAG_ECHONL)));
+        if (show && !pty_echo_fits(pty, pty_echo(pty, c, newline, false))) return false;
+        pty->m2s_buf[slot] = c;
+        if (show) {
+            if (newline) pty_echo(pty, c, true, true);
+            else pty_echo_data(pty, slot);
+        } else pty->echo_width[slot] = 0;
+        pty->m2s_kind[slot] = eof ? PTY_EOF : eol ? PTY_EOL : PTY_DATA;
+        pty->m2s_head = (slot + 1) % PTY_BUFFER_SIZE;
+        ++pty->m2s_count;
     }
-    if (!canon || eof || c == '\n' || (!pty->m2s_ready && pty->m2s_count == PTY_BUFFER_SIZE))
-        pty->m2s_ready = pty->m2s_count;
+    pty->literal_next = false;
+    if (canon && !pty->m2s_ready && pty->m2s_count == PTY_BUFFER_SIZE && !eof) {
+        /* A full unterminated line must be drainable as a separate record. */
+        pty->m2s_kind[pty_back(pty->m2s_head, 1)] = PTY_EOL;
+        eol = true;
+    }
+    if (!canon || eof || eol) pty->m2s_ready = pty->m2s_count;
     return true;
 }
 
@@ -344,7 +492,8 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             break;
         }
 
-        if (pty->term.c_iflag & TTY_IFLAG_IXON) {
+        bool quoted = pty->literal_next;
+        if (!quoted && (pty->term.c_iflag & TTY_IFLAG_IXON)) {
             bool stop = c && c == (char)pty->term.c_cc[TTY_VSTOP];
             bool start = c && c == (char)pty->term.c_cc[TTY_VSTART];
             if (!pty->manual_stop && (stop || start || (pty->term.c_iflag & TTY_IFLAG_IXANY))) {
@@ -360,7 +509,7 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
         }
 
         /* Signal handling if ISIG is enabled: route strictly to foreground process group */
-        if (c && (pty->term.c_lflag & TTY_LFLAG_ISIG)) {
+        if (!quoted && c && (pty->term.c_lflag & TTY_LFLAG_ISIG)) {
             int sig = 0;
             if (c == (char)pty->term.c_cc[TTY_VINTR]) {
                 sig = SIGINT;
@@ -373,6 +522,10 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             if (sig != 0) {
                 pid_t foreground = pty->fg_pgrp;
                 if (!(pty->term.c_lflag & TTY_LFLAG_NOFLSH)) pty_flush_locked(pty, TCIOFLUSH);
+                if (pty->term.c_lflag & TTY_LFLAG_ECHO) {
+                    if (!pty_echo_fits(pty, pty_echo(pty, c, false, false))) goto blocked;
+                    pty_echo(pty, c, false, true);
+                }
                 spinlock_release(&pty->lock);
                 if (foreground > 1) process_signal_pgrp(foreground, sig);
                 continue;
@@ -380,7 +533,7 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
         }
 
         /* Input processing (c_iflag) */
-        if (c == '\r') {
+        if (!quoted && c == '\r') {
             if (pty->term.c_iflag & TTY_IFLAG_IGNCR) {
                 spinlock_release(&pty->lock);
                 continue;
@@ -388,13 +541,14 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             if (pty->term.c_iflag & TTY_IFLAG_ICRNL) {
                 c = '\n';
             }
-        } else if (c == '\n') {
+        } else if (!quoted && c == '\n') {
             if (pty->term.c_iflag & TTY_IFLAG_INLCR) {
                 c = '\r';
             }
         }
 
         if (!pty_input(pty, c)) {
+blocked:
             written--;
             if (!written) error = pty_wait_locked(pty, &pty->m2s_wq, nonblock);
             spinlock_release(&pty->lock);
@@ -407,7 +561,7 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
     if (written > 0) {
         wait_queue_wake_all(&pty->m2s_wq);
         spinlock_acquire(&pty->lock);
-        pty_notify_slaves_locked(pty, PTY_READ_EVENTS);
+        if (pty->m2s_ready) pty_notify_slaves_locked(pty, PTY_READ_EVENTS);
         if (pty_output_ready(pty)) {
             wait_queue_wake_all(&pty->s2m_wq);
             vfs_poll_notify(node, PTY_READ_EVENTS);
@@ -718,28 +872,11 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
         while (!pty->stopped && written < end && pty->s2m_count < PTY_BUFFER_SIZE) {
             char c = data[written % sizeof(data)];
             if (c == '\n' && onlcr) {
-                if (pty->s2m_count + 2 > PTY_BUFFER_SIZE) {
-                    break;
-                }
-                pty->s2m_buf[pty->s2m_head] = '\r';
-                pty->s2m_head = (pty->s2m_head + 1) % PTY_BUFFER_SIZE;
-                pty->s2m_count++;
-
-                pty->s2m_buf[pty->s2m_head] = '\n';
-                pty->s2m_head = (pty->s2m_head + 1) % PTY_BUFFER_SIZE;
-                pty->s2m_count++;
-                written++;
-            } else if (c == '\r' && ocrnl) {
-                pty->s2m_buf[pty->s2m_head] = '\n';
-                pty->s2m_head = (pty->s2m_head + 1) % PTY_BUFFER_SIZE;
-                pty->s2m_count++;
-                written++;
-            } else {
-                pty->s2m_buf[pty->s2m_head] = c;
-                pty->s2m_head = (pty->s2m_head + 1) % PTY_BUFFER_SIZE;
-                pty->s2m_count++;
-                written++;
-            }
+                if (pty->s2m_count + 2 > PTY_BUFFER_SIZE) break;
+                pty_output_byte(pty, '\r');
+            } else if (c == '\r' && ocrnl) c = '\n';
+            pty_output_byte(pty, c);
+            ++written;
         }
         if (written != before) {
             vfs_poll_notify(pty->master_node, PTY_READ_EVENTS);
@@ -815,6 +952,7 @@ static int pty_slave_close(vfs_node_t *node) {
     pty_open_t *entry = *link;
     if (entry) *link = entry->next;
     if (!pty->slaves) {
+        pty->literal_next = false;
         pty->slave_hung_up = true;
         pty->manual_stop = pty->stopped = false;
         wait_queue_wake_all(&pty->m2s_wq);
@@ -854,9 +992,16 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
         spinlock_release(&g_pty_global_lock);
         return -12;
     }
+    char *output = kmalloc(PTY_OUTPUT_SIZE);
+    if (!output) {
+        kfree(slave);
+        spinlock_release(&g_pty_global_lock);
+        return -12;
+    }
     g_reserved[idx] = true;
     pty_pair_t *pty = &g_ptys[idx];
     memset(pty, 0, sizeof(pty_pair_t));
+    pty->s2m_buf = output;
     pty->index = idx;
     pty->allocated = true;
     pty->locked = true;
@@ -867,9 +1012,12 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
     wait_queue_init(&pty->s2m_wq);
 
     /* Setup standard default POSIX termios flags */
-    pty->term.c_iflag = TTY_IFLAG_ICRNL | TTY_IFLAG_IXON;
+    pty->term.c_iflag = TTY_IFLAG_ICRNL | TTY_IFLAG_IXON | TTY_IFLAG_IUTF8;
     pty->term.c_oflag = TTY_OFLAG_OPOST | TTY_OFLAG_ONLCR;
-    pty->term.c_lflag = TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_ECHO | TTY_LFLAG_ECHOE | TTY_LFLAG_ECHOK;
+    pty->term.c_cflag = TTY_CFLAG_CS8 | TTY_CFLAG_CREAD;
+    pty->term.c_lflag = TTY_LFLAG_ISIG | TTY_LFLAG_ICANON | TTY_LFLAG_IEXTEN |
+                        TTY_LFLAG_ECHO | TTY_LFLAG_ECHOE | TTY_LFLAG_ECHOK |
+                        TTY_LFLAG_ECHOCTL | TTY_LFLAG_ECHOKE;
     pty->term.c_cc[TTY_VINTR] = 0x03;
     pty->term.c_cc[TTY_VQUIT] = 0x1C;
     pty->term.c_cc[TTY_VERASE] = 0x7F;
@@ -880,6 +1028,9 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
     pty->term.c_cc[TTY_VMIN] = 1;
     pty->term.c_cc[TTY_VSTART] = 0x11;
     pty->term.c_cc[TTY_VSTOP] = 0x13;
+    pty->term.c_cc[TTY_VWERASE] = 0x17;
+    pty->term.c_cc[TTY_VLNEXT] = 0x16;
+    pty->term.c_cc[TTY_VREPRINT] = 0x12;
 
     /* Setup dedicated master node for this open handle */
     ksnprintf(node->name, sizeof(node->name), "ptmx_%d", idx);
@@ -917,6 +1068,8 @@ static int pty_master_close(vfs_node_t *node) {
         int idx = pty->index;
         spinlock_acquire(&pty->lock);
         pty->allocated = false;
+        char *output = pty->s2m_buf;
+        pty->s2m_buf = NULL;
         vfs_node_t *slave = pty->slave_node;
         pid_t fg_pgrp = pty->fg_pgrp;
         if (slave) {
@@ -927,6 +1080,7 @@ static int pty_master_close(vfs_node_t *node) {
         pty->master_node = NULL;
         pty->fg_pgrp = 0;
         spinlock_release(&pty->lock);
+        kfree(output);
         wait_queue_wake_all(&pty->m2s_wq);
         wait_queue_wake_all(&pty->s2m_wq);
         vfs_poll_wake(slave);

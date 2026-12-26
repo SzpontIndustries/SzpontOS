@@ -137,28 +137,13 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     rows_ = std::clamp(rows, 4, 128);
     reset_terminal();
 
-    struct termios tio {};
-    tio.c_iflag = ICRNL | IXON;
-    tio.c_oflag = OPOST | ONLCR;
-    tio.c_cflag = CS8 | CREAD;
-    tio.c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN;
-    tio.c_cc[VINTR] = 0x03;
-    tio.c_cc[VQUIT] = 0x1C;
-    tio.c_cc[VERASE] = 0x7F;
-    tio.c_cc[VKILL] = 0x15;
-    tio.c_cc[VEOF] = 0x04;
-    tio.c_cc[VSTART] = 0x11;
-    tio.c_cc[VSTOP] = 0x13;
-    tio.c_cc[VSUSP] = 0x1A;
-    tio.c_cc[VMIN] = 1;
-    tio.c_cc[VTIME] = 0;
-
     struct winsize ws {};
     ws.ws_col = static_cast<unsigned short>(cols_);
     ws.ws_row = static_cast<unsigned short>(rows_);
 
     int master = -1, slave = -1;
-    if (openpty(&master, &slave, nullptr, &tio, &ws) < 0) {
+    // Inherit the line discipline and control characters of the fresh PTY.
+    if (openpty(&master, &slave, nullptr, nullptr, &ws) < 0) {
         return false;
     }
 

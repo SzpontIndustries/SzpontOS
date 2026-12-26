@@ -65,6 +65,7 @@ struct termios {
 #define IXON 0002000
 #define IXANY 0004000
 #define IXOFF 0010000
+#define IUTF8 0040000
 
 /* Output modes (c_oflag) */
 #define OPOST 0000001
@@ -119,6 +120,8 @@ struct termios {
 #define ECHONL 0000100
 #define NOFLSH 0000200
 #define TOSTOP 0000400
+#define ECHOCTL 0001000
+#define ECHOKE 0004000
 #define IEXTEN 0100000
 
 /* tcsetattr actions */
