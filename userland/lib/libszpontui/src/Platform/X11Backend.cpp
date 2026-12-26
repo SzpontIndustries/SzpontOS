@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
+#include <string_view>
 #include <vector>
 
 // Exported by the bundled libX11; shares XIM's legacy Latin-2 and UCS tables.
@@ -65,7 +66,9 @@ bool X11Backend::initialize() {
         "_NET_WM_WINDOW_TYPE",
         "_NET_WM_WINDOW_TYPE_DIALOG",
         "text/plain;charset=utf-8", "text/plain", "TEXT",
-        "WM_PROTOCOLS", "_NET_WM_PING"
+        "WM_PROTOCOLS", "_NET_WM_PING",
+        "x-special/gnome-copied-files", "text/uri-list", "application/x-szponter-file-v1",
+        "application/x-kde-cutselection"
     };
     constexpr int atom_count = sizeof(atom_names) / sizeof(atom_names[0]);
     Atom atoms[atom_count] = {};
@@ -89,6 +92,10 @@ bool X11Backend::initialize() {
     text_atom_ = atoms[12];
     wm_protocols_ = atoms[13];
     net_wm_ping_ = atoms[14];
+    gnome_files_ = atoms[15];
+    uri_list_ = atoms[16];
+    szponter_files_ = atoms[17];
+    kde_cut_ = atoms[18];
 
     static const unsigned char cursor_bits[] = {
         0x01, 0x00, 0x03, 0x00, 0x07, 0x00, 0x0f, 0x00,
@@ -215,7 +222,10 @@ void X11Backend::destroy_window(void *handle) {
     if (primary_offer_.publisher == data->x_win) release_selection(XA_PRIMARY);
     if (clipboard_offer_.publisher == data->x_win) {
         save_clipboard();
-        if (saving_clipboard()) clipboard_offer_.publisher = None;
+        if (saving_clipboard()) {
+            clipboard_offer_.publisher = None;
+            selection_cleared_ = {}; // The callback belongs to the closing UI window.
+        }
         else release_selection(clipboard_);
     }
     std::vector<TransferKey> sends;
@@ -568,6 +578,52 @@ constexpr size_t clipboard_limit = 8 * 1024 * 1024;
 constexpr size_t transfer_limit = 8;
 constexpr auto idle_limit = std::chrono::seconds(10);
 
+std::string_view take_line(std::string_view &input) {
+    auto end = input.find('\n');
+    auto line = input.substr(0, end);
+    input.remove_prefix(end == input.npos ? input.size() : end + 1);
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    return line;
+}
+
+// Decode only for validation and comparison. Recipients get the exact wire bytes.
+bool file_path(std::string_view uri, std::string &path) {
+    if (uri.substr(0, 8) == "file:///") uri.remove_prefix(7);
+    else if (uri.substr(0, 17) == "file://localhost/") uri.remove_prefix(16);
+    else if (uri.substr(0, 6) == "file:/" && uri.substr(0, 7) != "file://") uri.remove_prefix(5);
+    else return false;
+    auto hex = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    path.clear();
+    for (size_t i = 0; i < uri.size(); ++i) {
+        unsigned char c = uri[i];
+        if (c == '%') {
+            if (i + 2 >= uri.size()) return false;
+            int hi = hex(uri[i + 1]), lo = hex(uri[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            c = hi * 16 + lo;
+            if (!c || c == '/') return false;
+            i += 2;
+        } else if (c <= ' ' || c == 127 || c == '?' || c == '#') return false;
+        path += static_cast<char>(c);
+        if (path.size() > 256) return false;
+    }
+    if (path.back() == '/') path.pop_back();
+    if (path.empty() || path.size() >= 256 || !Utf8::valid(path)) return false;
+    std::string_view rest(path);
+    while (!rest.empty()) {
+        rest.remove_prefix(1);
+        auto part = rest.substr(0, rest.find('/'));
+        if (part.empty() || part == "." || part == ".." || part.size() >= 128) return false;
+        rest.remove_prefix(part.size());
+    }
+    return true;
+}
+
 size_t chunk_size(Display *display) {
     // Reserve the ChangeProperty header and padding even without BIG-REQUESTS.
     return static_cast<size_t>(XMaxRequestSize(display) - 16) * 4;
@@ -835,21 +891,22 @@ bool X11Backend::copy_text(void *handle, const std::string &text) {
 
 bool X11Backend::copy_text(void *handle, const std::string &text, Channel channel) {
     auto *data = static_cast<X11WindowData *>(handle);
-    return data && text.size() <= clipboard_limit && publish_text(
-        channel == Channel::Primary ? XA_PRIMARY : clipboard_, data->x_win, text);
+    if (!data || text.size() > clipboard_limit || !publish(
+            channel == Channel::Primary ? XA_PRIMARY : clipboard_, data->x_win, text_formats(text))) return false;
+    if (channel == Channel::Clipboard) save_targets_ = {utf8_};
+    return true;
 }
 
-bool X11Backend::adopt_snapshot(XID manager, XID source, XID requestor, XID time, std::string text) {
-    return manager && source && requestor && publish_text(clipboard_, manager, std::move(text), source, requestor, time);
+bool X11Backend::adopt_snapshot(XID manager, XID source, XID requestor, XID time, ClipboardSnapshot formats) {
+    return manager && source && requestor && publish(clipboard_, manager, std::move(formats), source, requestor, time);
 }
 
 void X11Backend::discard_snapshot(XID manager) {
-    if (manager && clipboard_offer_.owner == manager) release_selection(clipboard_);
+    if (manager && clipboard_offer_.publisher == manager) release_selection(clipboard_);
 }
 
-bool X11Backend::publish_text(XID selection, XID publisher, std::string text, XID source, XID requestor, XID time) {
-    if (!dpy_ || !publisher || text.size() > clipboard_limit || text.find('\0') != std::string::npos ||
-        !Utf8::valid(text)) return false;
+X11Backend::ClipboardSnapshot X11Backend::text_formats(std::string text) const {
+    if (text.size() > clipboard_limit || !Utf8::valid(text)) return {};
     auto snapshot = std::make_shared<const std::string>(std::move(text));
     const auto &contents = *snapshot;
     // STRING is ISO-8859-1. Advertise it only for lossless conversions.
@@ -863,45 +920,44 @@ bool X11Backend::publish_text(XID selection, XID publisher, std::string text, XI
         }
         latin = bytes.size() == contents.size() ? snapshot : std::make_shared<const std::string>(std::move(bytes));
     }
-    // Each ordinary copy has a distinct identity and outlives its UI window.
-    XID id = publisher;
+    ClipboardSnapshot formats{{utf8_, snapshot}, {mime_utf8_, snapshot}, {plain_, snapshot}, {text_atom_, snapshot}};
+    if (latin) formats[XA_STRING] = std::move(latin);
+    return formats;
+}
+
+bool X11Backend::publish(XID selection, XID publisher, ClipboardSnapshot formats, XID source, XID requestor, XID time) {
+    if (!dpy_ || !publisher || formats.empty()) return false;
+    // A distinct identity even for successive snapshots from the same manager.
+    XID id = XCreateSimpleWindow(dpy_, root_, 0, 0, 1, 1, 0, 0, 0);
+    if (!id) return false;
     if (source) {
         PeerRequests peer(dpy_);
         ServerLock lock(dpy_);
         XWindowAttributes attrs{};
-        if (!selection_current(source) || XGetSelectionOwner(dpy_, manager_atom_) != publisher ||
-            !XGetWindowAttributes(dpy_, requestor, &attrs)) return false;
-        XSetSelectionOwner(dpy_, clipboard_, id, time);
-        if (!selection_current(id)) return false;
+        if (selection_current(source) && XGetSelectionOwner(dpy_, manager_atom_) == publisher &&
+            XGetWindowAttributes(dpy_, requestor, &attrs))
+            XSetSelectionOwner(dpy_, clipboard_, id, time);
     } else {
-        id = XCreateSimpleWindow(dpy_, root_, 0, 0, 1, 1, 0, 0, 0);
-        if (!id) return false;
         XSetSelectionOwner(dpy_, selection, id, CurrentTime);
-        if (XGetSelectionOwner(dpy_, selection) != id) {
-            XDestroyWindow(dpy_, id);
-            return false;
-        }
+    }
+    if (XGetSelectionOwner(dpy_, selection) != id) {
+        XDestroyWindow(dpy_, id);
+        return false;
     }
     release_selection(selection);
-    auto &published = offer(selection);
-    published.publisher = publisher;
-    published.owner = id;
-    if (selection == clipboard_) text_offer_ = !source;
-    published.formats = {{utf8_, snapshot}, {mime_utf8_, snapshot}, {plain_, snapshot}, {text_atom_, snapshot}};
-    if (latin) published.formats[XA_STRING] = std::move(latin);
+    offer(selection) = {id, publisher, std::move(formats)};
     return true;
 }
 
 void X11Backend::save_clipboard(void *closing_window) {
     if (closing_window && static_cast<X11WindowData *>(closing_window)->x_win != clipboard_offer_.publisher) return;
-    if (!text_offer_ || saving_clipboard() || !selection_current(clipboard_offer_.owner)) return;
+    if (save_targets_.empty() || saving_clipboard() || !selection_current(clipboard_offer_.owner)) return;
     auto manager = XGetSelectionOwner(dpy_, manager_atom_);
     if (!manager) return;
     save_manager_ = manager;
     save_deadline_ = Clock::now() + std::chrono::seconds(3);
-    Atom target = utf8_;
     XChangeProperty(dpy_, clipboard_offer_.owner, save_property_, XA_ATOM, 32, PropModeReplace,
-                    reinterpret_cast<const unsigned char *>(&target), 1);
+                    reinterpret_cast<const unsigned char *>(save_targets_.data()), save_targets_.size());
     XConvertSelection(dpy_, manager_atom_, save_atom_, save_property_, clipboard_offer_.owner, CurrentTime);
     XFlush(dpy_);
 }
@@ -919,19 +975,13 @@ bool X11Backend::copy_data(void *handle, const std::map<std::string, std::string
         snapshots[type] = std::make_shared<const std::string>(bytes);
         remaining -= bytes.size();
     }
-    // A fresh owner XID distinguishes successive offers from the same window.
-    auto id = XCreateSimpleWindow(dpy_, root_, 0, 0, 1, 1, 0, 0, 0);
-    if (!id) return false;
-    XSetSelectionOwner(dpy_, clipboard_, id, CurrentTime);
-    if (!selection_current(id)) {
-        XDestroyWindow(dpy_, id);
-        return false;
-    }
-    release_selection(clipboard_);
-    clipboard_offer_.publisher = data->x_win;
-    clipboard_offer_.owner = id;
+    if (!publish(clipboard_, data->x_win, std::move(snapshots))) return false;
     selection_cleared_ = std::move(on_clear);
-    clipboard_offer_.formats = std::move(snapshots);
+    // Never ask even an external manager to persist a move as a URI list.
+    if (file_copy(clipboard_offer_.formats)) {
+        save_targets_ = {gnome_files_, uri_list_};
+        if (clipboard_offer_.formats.count(szponter_files_)) save_targets_.push_back(szponter_files_);
+    }
     return true;
 }
 
@@ -965,28 +1015,55 @@ X11Backend::Preferences X11Backend::text_preferences() const {
     return {{utf8_, {}}, {mime_utf8_, {}}, {plain_, {}}, {text_atom_, {}}, {XA_STRING, {}}};
 }
 
-void X11Backend::request_snapshot(XID manager, XID source, const std::vector<XID> &requested,
-                                  PasteCallback callback, const void *recipient) {
-    if (!callback) return;
-    if (!manager || !selection_current(source)) return callback(std::nullopt);
-    if (file_targets_.empty()) {
-        for (auto name : {"application/x-szponter-file-v1", "x-special/gnome-copied-files",
-                          "text/uri-list", "application/x-kde-cutselection"})
-            file_targets_.push_back(XInternAtom(dpy_, name, False));
+bool X11Backend::file_copy(const ClipboardSnapshot &formats) const {
+    if (!formats.count(gnome_files_) || !formats.count(uri_list_) || formats.count(kde_cut_)) return false;
+    std::string_view action = *formats.at(gnome_files_), list = *formats.at(uri_list_);
+    if (take_line(action) != "copy" || list.find('\0') != list.npos) return false;
+
+    // Szponter v1 binds one URI to transaction and source version. Never
+    // discard these guards by silently falling back to the public formats.
+    const bool versioned = formats.count(szponter_files_);
+    std::string_view native;
+    if (versioned) {
+        native = *formats.at(szponter_files_);
+        for (int i = 0; i < 5; ++i) {
+            auto number = take_line(native);
+            if (number.empty() || number.size() > 20) return false;
+            unsigned long value = 0;
+            for (char c : number) {
+                unsigned digit = c - '0';
+                if (digit > 9 || value > (~0UL - digit) / 10) return false;
+                value = value * 10 + digit;
+            }
+            if (i < 2 && !value) return false;
+        }
+        if (take_line(native) != "copy") return false;
     }
+    std::string path, other;
+    size_t count = 0;
+    while (!list.empty()) {
+        auto uri = take_line(list);
+        if (uri.empty() || uri.front() == '#') continue;
+        if (!file_path(uri, path) || !file_path(take_line(action), other) || path != other) return false;
+        if (versioned && (count || !file_path(take_line(native), other) || path != other)) return false;
+        ++count;
+    }
+    return count && action.empty() && native.empty();
+}
+
+void X11Backend::request_snapshot(XID manager, XID source, const std::vector<XID> &requested,
+                                  SnapshotCallback callback, const void *recipient) {
+    if (!callback) return;
+    if (!manager || !selection_current(source)) return callback({});
     auto choices = text_preferences();
+    for (auto file : {gnome_files_, uri_list_, szponter_files_}) choices.emplace_back(file, "");
     if (!requested.empty()) {
-        for (auto file : file_targets_)
-            if (std::find(requested.begin(), requested.end(), file) != requested.end()) return callback(std::nullopt);
         choices.erase(std::remove_if(choices.begin(), choices.end(), [&](const auto &choice) {
             return std::find(requested.begin(), requested.end(), choice.first) == requested.end();
         }), choices.end());
     }
-    if (choices.empty()) return callback(std::nullopt);
-    request_data(clipboard_, manager, std::move(choices), [cb = std::move(callback)](std::optional<SelectionData> data) {
-        if (data) cb(std::move(data->bytes));
-        else cb(std::nullopt);
-    }, recipient, true, source);
+    if (choices.empty()) return callback({});
+    request_data(clipboard_, manager, std::move(choices), {}, recipient, true, source, std::move(callback));
 }
 
 void X11Backend::paste_text(void *handle, PasteCallback callback, const void *recipient) {
@@ -1014,29 +1091,31 @@ void X11Backend::paste_data(void *handle, const std::vector<std::string> &prefer
 }
 
 void X11Backend::request_data(XID selection, XID window, Preferences choices, SelectionCallback callback,
-                              const void *recipient, bool text, XID source) {
-    if (!callback) return;
+                              const void *recipient, bool text, XID source, SnapshotCallback saving) {
+    if (!callback && !saving) return;
+    auto fail = [&] {
+        if (saving) saving({});
+        else callback(std::nullopt);
+    };
     auto owner = dpy_ && window ? XGetSelectionOwner(dpy_, selection) : None;
-    if (!owner || (source && owner != source)) return callback(std::nullopt);
+    if (!owner || (source && owner != source)) return fail();
     const auto &local = offer(selection);
-    if (owner == local.owner) {
-        if (source) {
-            if (!text_offer_ || !local.formats.count(choices.front().first)) return callback(std::nullopt);
-            return callback(SelectionData{owner, {}, *local.formats.at(utf8_)});
-        }
+    if (!saving && owner == local.owner) {
         for (const auto &[atom, name] : choices)
             if (local.formats.count(atom)) return callback(SelectionData{owner, name, *local.formats.at(atom)});
         return callback(std::nullopt);
     }
-    if (incoming_.size() >= transfer_limit) return callback(std::nullopt);
+    if (incoming_.size() >= transfer_limit) return fail();
 
     // Even a failed SelectionNotify (property=None) identifies its requestor.
     // A private window per operation also isolates late chunks after cancellation.
     auto id = XCreateSimpleWindow(dpy_, root_, 0, 0, 1, 1, 0, 0, 0);
-    if (!id) return callback(std::nullopt);
+    if (!id) return fail();
     XSelectInput(dpy_, id, PropertyChangeMask);
+    auto deadline = Clock::now() + (saving ? std::chrono::seconds(5) : idle_limit);
     incoming_.emplace(id, Incoming{selection, window, owner, recipient, std::move(callback),
-                                   std::move(choices), text, source != None, targets_, None, false, 0, {}, Clock::now() + idle_limit});
+                                   std::move(choices), text, std::move(saving), targets_, None, false, 0, {},
+                                   deadline, {}, clipboard_limit});
     XConvertSelection(dpy_, selection, targets_, clipboard_data_, id, CurrentTime);
     XFlush(dpy_);
 }
@@ -1044,6 +1123,34 @@ void X11Backend::request_data(XID selection, XID window, Preferences choices, Se
 void X11Backend::finish_paste(Window_X11 id, PasteResult result) {
     auto it = incoming_.find(id);
     if (it == incoming_.end()) return;
+    auto &in = it->second;
+    if (in.saving) {
+        ClipboardSnapshot formats;
+        if (result && in.text) formats = text_formats(std::move(*result));
+        else if (result) {
+            in.remaining -= result->size();
+            in.staged.emplace(in.target, std::make_shared<const std::string>(std::move(*result)));
+            in.preferences.erase(in.preferences.begin());
+            if (!in.preferences.empty() && in.remaining && Clock::now() < in.deadline) {
+                in.target = in.preferences.front().first;
+                in.type = None;
+                in.incremental = false;
+                in.minimum = 0;
+                in.bytes.clear();
+                XConvertSelection(dpy_, in.selection, in.target, clipboard_data_, id, CurrentTime);
+                XFlush(dpy_);
+                return;
+            }
+            if (in.preferences.empty() && file_copy(in.staged)) formats = std::move(in.staged);
+        }
+        auto saved = std::move(in.saving);
+        auto deadline = in.deadline;
+        incoming_.erase(it);
+        XDestroyWindow(dpy_, id);
+        XFlush(dpy_);
+        if (Clock::now() >= deadline) formats.clear();
+        return saved(std::move(formats));
+    }
     auto callback = std::move(it->second.callback);
     std::optional<SelectionData> data;
     if (result) for (const auto &[atom, name] : it->second.preferences) {
@@ -1085,7 +1192,7 @@ void X11Backend::release_selection(XID selection) {
     current = {};
     if (selection == clipboard_) {
         save_manager_ = None;
-        text_offer_ = false;
+        save_targets_.clear();
         selection_cleared_ = {};
     }
     // The same requestor can read both selections on different properties.
@@ -1110,8 +1217,9 @@ int X11Backend::clipboard_timeout() {
     };
     if (saving_clipboard()) {
         auto owner = check ? owner_for(clipboard_) : None;
-        bool replaced = check && ((owner != clipboard_offer_.owner && owner != save_manager_) ||
-                                  XGetSelectionOwner(dpy_, manager_atom_) != save_manager_);
+        // A manager may take CLIPBOARD with a fresh XID before replying.
+        // Retain the requestor until SAVE_TARGETS completes or times out.
+        bool replaced = check && (!owner || XGetSelectionOwner(dpy_, manager_atom_) != save_manager_);
         if (replaced || now >= save_deadline_) release_selection(clipboard_);
     }
     if (check) owner_check_ = now + std::chrono::milliseconds(250);
@@ -1130,19 +1238,33 @@ void X11Backend::receive_property(Window_X11 id) {
     auto &in = incoming_.at(id);
     Property p;
     const bool targets = in.target == targets_;
-    const size_t words = targets ? 256 : (clipboard_limit - in.bytes.size() + 3) / 4;
+    const size_t words = targets ? 256 : (in.remaining - in.bytes.size() + 3) / 4;
     if (XGetWindowProperty(dpy_, id, clipboard_data_, 0, words, True, AnyPropertyType,
                            &p.type, &p.format, &p.count, &p.more, &p.data) != Success ||
         p.more || (p.count && !p.data)) return finish_paste(id);
-    in.deadline = Clock::now() + idle_limit;
+    if (in.saving) {
+        if (Clock::now() >= in.deadline) return finish_paste(id);
+    } else in.deadline = Clock::now() + idle_limit;
     if (targets) {
         if (p.type != XA_ATOM || p.format != 32 || !p.count) return finish_paste(id);
         auto atoms = reinterpret_cast<const Atom *>(p.data);
-        if (in.saving) for (auto file : file_targets_)
-            if (std::find(atoms, atoms + p.count, file) != atoms + p.count) return finish_paste(id);
+        auto offered = [&](Atom type) { return std::find(atoms, atoms + p.count, type) != atoms + p.count; };
+        if (in.saving) {
+            if (offered(kde_cut_)) return finish_paste(id);
+            const bool files = offered(gnome_files_) || offered(uri_list_) || offered(szponter_files_);
+            // Inspect the complete TARGETS even for restricted SAVE_TARGETS.
+            // Never downgrade a partial file offer to plain text or URI alone.
+            in.preferences.erase(std::remove_if(in.preferences.begin(), in.preferences.end(), [&](const auto &choice) {
+                auto type = choice.first;
+                bool file = type == gnome_files_ || type == uri_list_ || type == szponter_files_;
+                return files != file || !offered(type);
+            }), in.preferences.end());
+            if (files && in.preferences.size() != (offered(szponter_files_) ? 3u : 2u)) return finish_paste(id);
+            in.text = !files;
+        }
         for (const auto &choice : in.preferences) {
             Atom target = choice.first;
-            if (std::find(atoms, atoms + p.count, target) == atoms + p.count) continue;
+            if (!offered(target)) continue;
             in.target = target;
             XConvertSelection(dpy_, in.selection, target, clipboard_data_, id, CurrentTime);
             XFlush(dpy_);
@@ -1153,7 +1275,7 @@ void X11Backend::receive_property(Window_X11 id) {
     if (p.type == incr_ && !in.incremental) {
         if (p.format != 32 || p.count != 1) return finish_paste(id);
         in.minimum = *reinterpret_cast<unsigned long *>(p.data);
-        if (in.minimum > clipboard_limit) return finish_paste(id);
+        if (in.minimum > in.remaining) return finish_paste(id);
         in.incremental = true;
         return;
     }
@@ -1161,7 +1283,7 @@ void X11Backend::receive_property(Window_X11 id) {
                             p.type == in.target;
     if (!compatible || (in.type && in.type != p.type) || p.format != 8 ||
         p.count > chunk_size(dpy_) ||
-        p.count > clipboard_limit - in.bytes.size()) return finish_paste(id);
+        p.count > in.remaining - in.bytes.size()) return finish_paste(id);
     in.type = p.type;
     if (p.count) {
         in.bytes.append(reinterpret_cast<const char *>(p.data), p.count);
@@ -1169,6 +1291,10 @@ void X11Backend::receive_property(Window_X11 id) {
     }
     if (in.bytes.size() < in.minimum || XGetSelectionOwner(dpy_, in.selection) != in.owner)
         return finish_paste(id);
+    if (in.saving && in.target == gnome_files_) {
+        std::string_view action(in.bytes);
+        if (take_line(action) != "copy") return finish_paste(id);
+    }
     if (in.text && p.type == XA_STRING) {
         std::string utf8;
         for (unsigned char c : in.bytes) {
@@ -1201,7 +1327,7 @@ bool X11Backend::clipboard_event(const XEvent &event) {
         if (event.xselectionclear.window == clipboard_offer_.owner && !selection_current(clipboard_offer_.owner)) {
             // Taking CLIPBOARD precedes the SAVE_TARGETS reply. Keep the
             // requestor alive for that last event, bounded by save_deadline_.
-            if (saving_clipboard() && selection_current(save_manager_)) return true;
+            if (saving_clipboard()) return true;
             auto cleared = std::move(selection_cleared_);
             release_selection(clipboard_);
             if (cleared) cleared();
@@ -1243,7 +1369,8 @@ bool X11Backend::clipboard_event(const XEvent &event) {
     if (event.type == PropertyNotify) {
         const auto &p = event.xproperty;
         auto in = incoming_.find(p.window);
-        if (in != incoming_.end()) {
+        // A local SAVE_TARGETS conversion can be both sender and receiver.
+        if (in != incoming_.end() && p.state != PropertyDelete) {
             if (!in->second.incremental && p.atom == clipboard_data_) return true;
             if (in->second.incremental && p.atom == clipboard_data_ && p.state == PropertyNewValue)
                 receive_property(p.window);

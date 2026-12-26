@@ -99,10 +99,10 @@ void ClipboardManager::request(const XSelectionRequestEvent &r) {
     source_ = owner;
     pending_ = r;
     timeout_ = app_.set_timeout(5000, [this] { cancel(); });
-    backend_.request_snapshot(window_, owner, requested, [this, property](SzpontUI::X11Backend::PasteResult text) {
+    backend_.request_snapshot(window_, owner, requested, [this, property](SzpontUI::X11Backend::ClipboardSnapshot formats) {
         app_.cancel_timer(timeout_);
-        bool saved = text && backend_.adopt_snapshot(window_, source_, pending_.requestor,
-                                                     pending_.time, std::move(*text));
+        bool saved = !formats.empty() && backend_.adopt_snapshot(window_, source_, pending_.requestor,
+                                                                pending_.time, std::move(formats));
         reply(pending_, saved ? property : None);
         source_ = None;
         pending_ = {};

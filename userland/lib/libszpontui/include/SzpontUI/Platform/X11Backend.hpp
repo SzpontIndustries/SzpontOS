@@ -93,9 +93,11 @@ public:
     static constexpr const char *save_property = "_SZPONT_SAVE_TARGETS";
     void pump_clipboard();
     bool saving_clipboard() const { return save_manager_ != 0; }
+    using ClipboardSnapshot = std::map<XID, std::shared_ptr<const std::string>>;
+    using SnapshotCallback = std::function<void(ClipboardSnapshot)>;
     void request_snapshot(XID manager, XID source, const std::vector<XID> &requested,
-                          PasteCallback callback, const void *recipient);
-    bool adopt_snapshot(XID manager, XID source, XID requestor, XID time, std::string text);
+                          SnapshotCallback callback, const void *recipient);
+    bool adopt_snapshot(XID manager, XID source, XID requestor, XID time, ClipboardSnapshot formats);
     void discard_snapshot(XID manager);
     void set_position(void *handle, Point pos) override;
     void set_override_redirect(void *handle, bool val) override;
@@ -156,33 +158,39 @@ private:
     using Snapshot = std::shared_ptr<const std::string>;
     struct Offer {
         Window_X11 owner{}, publisher{};
-        std::map<XID, Snapshot> formats;
+        ClipboardSnapshot formats;
     } clipboard_offer_, primary_offer_;
     Offer &offer(XID selection);
     void release_selection(XID selection);
     std::function<void()> selection_cleared_;
     XID cut_lock_{};
     XID manager_atom_{}, save_atom_{}, save_manager_{}, save_property_{};
-    bool text_offer_{};
+    std::vector<XID> save_targets_;
     Clock::time_point save_deadline_{};
-    std::vector<XID> file_targets_;
-    bool publish_text(XID selection, XID publisher, std::string text, XID source = 0, XID requestor = 0, XID time = 0);
+    XID gnome_files_{}, uri_list_{}, szponter_files_{}, kde_cut_{};
+    bool file_copy(const ClipboardSnapshot &formats) const;
+    ClipboardSnapshot text_formats(std::string text) const;
+    bool publish(XID selection, XID publisher, ClipboardSnapshot formats,
+                 XID source = 0, XID requestor = 0, XID time = 0);
     using Preferences = std::vector<std::pair<XID, std::string>>;
     Preferences text_preferences() const;
     void request_data(XID selection, XID window, Preferences preferences, SelectionCallback callback,
-                      const void *recipient, bool text, XID source = 0);
+                      const void *recipient, bool text, XID source = 0, SnapshotCallback saving = {});
     struct Incoming {
         XID selection;
         Window_X11 window, owner;
         const void *recipient;
         SelectionCallback callback;
         Preferences preferences;
-        bool text, saving;
+        bool text;
+        SnapshotCallback saving;
         unsigned long target, type{0};
         bool incremental{false};
         size_t minimum{0};
         std::string bytes;
         Clock::time_point deadline;
+        ClipboardSnapshot staged;
+        size_t remaining;
     };
     struct Outgoing {
         XID selection;
