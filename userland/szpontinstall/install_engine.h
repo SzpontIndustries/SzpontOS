@@ -11,8 +11,12 @@
 typedef enum {
     INSTALL_VERIFY_SOURCE = 1, INSTALL_PLAN, INSTALL_PREFLIGHT, INSTALL_INSPECT, INSTALL_VERIFY,
     INSTALL_VERIFY_ESP, INSTALL_VERIFY_ALL, INSTALL_WRITE_GPT, INSTALL_PREPARE, INSTALL_DEPLOY, INSTALL_UEFI,
-    INSTALL_REPAIR_CHECK, INSTALL_REPAIR_BOOT, INSTALL_REINSTALL_CHECK, INSTALL_REINSTALL_KEEP_HOME
+    INSTALL_REPAIR_CHECK, INSTALL_REPAIR_BOOT, INSTALL_REINSTALL_CHECK, INSTALL_REINSTALL_KEEP_HOME,
+    INSTALL_RECOVER_CHECK, INSTALL_RECOVER_APPLY
 } install_mode_t;
+
+typedef enum { RECOVER_NONE, RECOVER_ESP = 1, RECOVER_RESUME = 2, RECOVER_CLEANUP = 4 } install_operation_t;
+typedef struct install_recovery install_recovery_t;
 
 typedef enum { REINSTALL_FRESH, REINSTALL_RESUME, REINSTALL_FINALIZE } reinstall_action_t;
 
@@ -41,6 +45,9 @@ typedef struct {
     const install_binding_t *expected_binding;
     const char *confirm_reinstall;
     const install_reinstall_target_t *expected_reinstall;
+    const install_recovery_t *expected_recovery;
+    const char *confirm_recovery;
+    install_operation_t operation;
 } install_request_t;
 
 typedef enum {
@@ -88,6 +95,27 @@ typedef enum {
 /* Shared inventory/layout refusals leave both checks NOT_RUN. MATCH covers
  * only the requested scope (--inspect does not compare the manifest). */
 typedef enum { CHECK_NOT_RUN, CHECK_MATCH, CHECK_MISMATCH, CHECK_ERROR } install_check_t;
+
+typedef enum {
+    RECOVERY_UNKNOWN, RECOVERY_UNCHANGED, RECOVERY_INCOMPLETE, RECOVERY_VERIFIED,
+    RECOVERY_PENDING, RECOVERY_REPAIRABLE, RECOVERY_RESUMABLE
+} install_recovery_state_t;
+typedef enum { RECORD_UNCHECKED, RECORD_EMPTY, RECORD_INVALID, RECORD_KEEP, RECORD_DONE } install_record_t;
+
+struct install_recovery {
+    char disk[40], model[41], esp_id[37], root_id[37], home_id[37];
+    uint64_t generation, write_generation, sector, size;
+    uint8_t disk_guid[16], root_uuid[16], home_uuid[16], record_digest[32], manifest_digest[32];
+    install_binding_t binding;
+    install_profile_t profile;
+    bool profile_known;
+    install_check_t esp;
+    install_files_t manifest;
+    identity_status_t commit;
+    install_record_t record;
+    install_recovery_state_t state;
+    unsigned allowed;
+};
 
 typedef struct {
     install_check_t status;
@@ -146,6 +174,7 @@ typedef struct {
     bool reinstalling;
     install_reinstall_target_t prepared;
     install_binding_t binding;
+    install_recovery_t recovery;
 } install_result_t;
 
 /* Read-only mount of a resolved root. NULL manifest requests metadata only. */

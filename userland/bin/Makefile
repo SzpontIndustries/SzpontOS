@@ -106,12 +106,8 @@ symlinks: $(BIN_PROGS) $(USR_BIN_PROGS)
 	@chmod 4755 $(ROOTFS_DIR)/usr/bin/sudo $(ROOTFS_DIR)/usr/bin/passwd $(ROOTFS_DIR)/bin/su
 
 ACCOUNT_TOOLS := $(addprefix $(ROOTFS_DIR)/usr/bin/,passwd useradd userdel groupadd)
-ACCOUNT_SHARED := $(addprefix $(BUILD_DIR)/userland/bin/,account_store.o install_accounts.o)
-$(ACCOUNT_TOOLS): $(BUILD_DIR)/userland/bin/account_edit.o $(ACCOUNT_SHARED)
-$(BUILD_DIR)/userland/bin/account_store.o: $(ROOT_DIR)/userland/account_store.c
-$(BUILD_DIR)/userland/bin/install_accounts.o: $(ROOT_DIR)/userland/szpontinstall/install_accounts.c
-$(ACCOUNT_SHARED): | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(@:.o=.d) -isystem $(SYSROOT_DIR)/usr/include -c $< -o $@
+include $(ROOT_DIR)/userland/lib/libszpontaccounts/accounts.mk
+$(ACCOUNT_TOOLS): $(BUILD_DIR)/userland/bin/account_edit.o $(ACCOUNTS_SO)
 
 # Compile standard utility objects
 $(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/userland/bin/%.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin

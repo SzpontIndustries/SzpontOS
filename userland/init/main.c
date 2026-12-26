@@ -245,7 +245,7 @@ static void boot_system_root(char *argv[]) {
         fprintf(stderr, "[BOOT] %s %s; using rescue\n", failure, rejected);
         goto reject;
     }
-    const char *libraries[] = {"lib/libc.so", "lib/libm.so"};
+    const char *libraries[] = {"lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so"};
     for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
         identity_status_t library_status = IDENTITY_INVALID;
         if (valid_boot_library(libraries[i], &library_status)) continue;

@@ -32,6 +32,8 @@ skeleton:
 lib: | skeleton
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/lib
 
+include $(ROOT_DIR)/userland/lib/libszpontaccounts/accounts.mk
+init bin szpontinstall: | $(ACCOUNTS_SO)
 init: | skeleton
 	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/init
 

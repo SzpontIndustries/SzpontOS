@@ -77,7 +77,7 @@ def verify_installer(root, cli):
     for name in (library, *clients):
         needed, info = read_dynamic(name, target_path(root, name), symbols=True)
         if name in (library, 'usr/bin/szpontinstall'):
-            allowed = {'libc.so', 'libm.so'}
+            allowed = {'libc.so', 'libm.so', 'libszpontaccounts.so'}
             if name != library:
                 allowed.add(INSTALL_LIBRARY)
             unexpected = set(needed) - allowed
@@ -179,6 +179,7 @@ REQUIRED_BINARIES = [
 REQUIRED_LIBRARIES = [
     "lib/libc.so",
     "lib/libm.so",
+    "lib/libszpontaccounts.so",
     f"lib/{INSTALL_LIBRARY}",
     "usr/lib/libdrm.so",
     "usr/lib/libgbm.so",
@@ -264,7 +265,7 @@ def verify_rootfs(rootfs_dir, test_names=(), cli=False):
                                                "mkdir", "mount", "umount", "poweroff", "reboot", "sync", "uname")]
         binaries.extend(("usr/bin/rename", "usr/bin/szpontinstall"))
         binaries.extend('usr/bin/' + name for name in ('sudo', 'passwd', 'useradd', 'userdel', 'groupadd', 'id'))
-        libraries = ["lib/libc.so", "lib/libm.so", f"lib/{INSTALL_LIBRARY}"]
+        libraries = ["lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so", f"lib/{INSTALL_LIBRARY}"]
         configs = ["etc/ttys", "etc/rc", "etc/rc.conf", "etc/profile", "etc/shrc"]
 
     for asset in ([] if cli else DESKTOP_ASSETS):

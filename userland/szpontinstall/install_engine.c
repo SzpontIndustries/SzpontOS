@@ -15,6 +15,7 @@
 #include "install_boot.h"
 #include "install_repair.h"
 #include "install_reinstall.h"
+#include "install_recovery.h"
 #include "../block_identity.h"
 
 typedef struct {
@@ -423,6 +424,9 @@ typedef struct {
     bool replace_partitions;
     const install_binding_t *expected_binding;
     const install_reinstall_target_t *expected_reinstall;
+    bool recovering;
+    const install_recovery_t *expected_recovery;
+    install_operation_t operation;
     reinstall_snapshot_t *snapshot;
     int reservation;
     uint64_t verified_generation;
@@ -566,7 +570,8 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
 static bool inspecting(install_mode_t mode) {
     return mode == INSTALL_INSPECT || mode == INSTALL_VERIFY || mode == INSTALL_VERIFY_ESP ||
            mode == INSTALL_VERIFY_ALL || mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT ||
-           mode == INSTALL_REINSTALL_CHECK || mode == INSTALL_REINSTALL_KEEP_HOME;
+           mode == INSTALL_REINSTALL_CHECK || mode == INSTALL_REINSTALL_KEEP_HOME ||
+           mode == INSTALL_RECOVER_CHECK || mode == INSTALL_RECOVER_APPLY;
 }
 
 static install_error_t inspect_layout(run_t *run, const device_t *disk, const device_t *list,
@@ -743,14 +748,32 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
         }
     }
     if (!esp) return INSTALL_CHANGED;
+    install_repair_t op = {.result = r, .disk = d, .esp = esp, .metadata = metadata,
+                           .expected_recovery = run->expected_recovery,
+                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate,
+                           .checkpoint = checkpoint};
+    bool unformatted;
+    install_error_t probe = install_recovery_probe(&op, &unformatted);
+    if (probe) return probe;
+    if (r->recovery.record != RECORD_EMPTY) {
+        if (run->recovering) {
+            r->reinstalling = true;
+            r->repairing = false;
+        } else if (!r->reinstalling) {
+            r->detail = "Nonempty reinstall record; use --recover-check";
+            return INSTALL_UNSAFE;
+        }
+    } else if (run->recovering && unformatted) {
+        r->recovery.state = RECOVERY_INCOMPLETE;
+        return run->expected_recovery ? INSTALL_CHANGED : repair_revalidate(run);
+    }
     if (r->reinstalling && !*r->home_path) {
         r->detail = "Reinstallation requires a separate /home partition";
         return INSTALL_UNSAFE;
     }
-    install_repair_t op = {.result = r, .disk = d, .esp = esp, .metadata = metadata,
-                           .reader = reader, .context = run, .stage = begin, .revalidate = repair_revalidate,
-                           .checkpoint = checkpoint};
+    reinstall_snapshot_t snapshot = {0};
     if (r->reinstalling) {
+        run->snapshot = &snapshot;
         begin(run, STAGE_RESERVE);
         run->reservation = open(r->checked_disk, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
         if (run->reservation < 0) return INSTALL_OPEN;
@@ -759,18 +782,31 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
         if (admission) return admission;
     }
     install_error_t error = inspect_root(run, target, NULL);
+    r->recovery.commit = r->root.commit;
+    if (run->recovering && !r->reinstalling && !error && r->root.commit == IDENTITY_MISSING &&
+        r->fstab != FSTAB_INVALID) {
+        r->recovery.state = RECOVERY_INCOMPLETE;
+        return run->expected_recovery ? INSTALL_CHANGED : repair_revalidate(run);
+    }
     if (r->reinstalling && *target == TARGET_PRIVATE) {
         error = install_reinstall_prepare(&op, target, run->snapshot);
         if (error) return error;
-        begin(run, STAGE_SOURCE);
-        *manifest = install_manifest_load(r->binding.profile);
-        if (!*manifest) return INSTALL_SOURCE;
+        if (run->recovering) {
+            if (r->prepared.action == REINSTALL_FRESH) return INSTALL_CHANGED;
+            r->recovery.record = !memcmp(snapshot.version, "SZDONE02", 8) ? RECORD_DONE : RECORD_KEEP;
+        }
     } else if (error) return error;
     else if (r->inspection != INSPECT_COMMITTED || r->fstab != FSTAB_VALID) {
         r->detail = r->fstab != FSTAB_VALID ? "Missing or inconsistent fstab" : "Missing or invalid installation commit";
         return INSTALL_ROOT;
     }
     if (r->detail) return INSTALL_ROOT;
+    if (r->binding.profile > PROFILE_DESKTOP) return INSTALL_METADATA;
+    if (run->recovering || r->reinstalling) {
+        begin(run, STAGE_SOURCE);
+        *manifest = install_manifest_load(r->binding.profile);
+        if (!*manifest) return INSTALL_SOURCE;
+    }
     if (run->expected_binding && memcmp(run->expected_binding, &r->binding, sizeof(r->binding))) return INSTALL_CHANGED;
     begin(run, STAGE_BOOT_SOURCE);
     *boot = install_boot_load();
@@ -798,10 +834,17 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
         s->destination = expected;
         memcpy(s->manifest, digest, sizeof(digest));
         r->prepared.binding = expected;
+    }
+    if (run->recovering) {
+        error = install_recovery_check(&op, *manifest, run->snapshot, target, deployment_progress, run->operation);
+        if (error) return error;
+        if (r->recovery.state == RECOVERY_VERIFIED) return repair_revalidate(run);
+    }
+    if (r->reinstalling) {
         return install_reinstall_execute(&op, run->snapshot, run->expected_reinstall, *manifest,
                                          target, deployment_progress);
     }
-    return install_repair_execute(&op, run->expected_binding != NULL);
+    return install_repair_execute(&op, run->expected_binding || run->expected_recovery);
 }
 
 static install_error_t execute(run_t *run, install_mode_t mode, const char *disk,
@@ -818,6 +861,18 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
         if (inspecting(mode)) {
             install_error_t error = inspect_layout(run, d, list, count, mode != INSTALL_VERIFY_ESP);
             if (error) return error;
+            if (run->recovering) {
+                install_recovery_disk(&r->recovery, d, disk);
+                if (!run->inventory) {
+                    run->inventory = list;
+                    run->count = count;
+                }
+                if (r->inspection == INSPECT_UNRECOGNIZED) {
+                    if (run->expected_recovery) return INSTALL_CHANGED;
+                    error = install_recovery_blank(&r->recovery);
+                    return error ? error : repair_revalidate(run);
+                }
+            }
             if (r->inspection != INSPECT_UNKNOWN) {
                 if (mode == INSTALL_INSPECT) return INSTALL_OK;
                 if (mode == INSTALL_VERIFY) return INSTALL_VERIFICATION;
@@ -832,8 +887,6 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
                 }
                 int reader = open(disk, O_RDONLY | O_NOFOLLOW);
                 if (reader < 0) return INSTALL_OPEN;
-                reinstall_snapshot_t snapshot = {0};
-                if (r->reinstalling) run->snapshot = &snapshot;
                 error = existing_system(run, d, list, count, target, boot, reader, manifest);
                 run->snapshot = NULL;
                 if (close(reader) && !error) return INSTALL_CLOSE;
@@ -952,6 +1005,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     run_t run = {.progress = progress, .context = context, .inventory = inventory, .count = inventory_count,
                  .reservation = -1};
     install_result_t *r = &run.result;
+    r->recovery.commit = IDENTITY_UNCHECKED;
     r->esp = (install_esp_result_t){.check.status = CHECK_NOT_RUN, .cause = ESP_OK};
     r->root = (install_root_result_t){.check.status = CHECK_NOT_RUN, .inspection = INSPECT_UNKNOWN,
                                      .commit = IDENTITY_UNCHECKED, .fstab = FSTAB_UNCHECKED,
@@ -966,7 +1020,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     if (r->detail) return *r;
     run.layout = request->layout;
     install_mode_t mode = request->mode;
-    if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_REINSTALL_KEEP_HOME) return *r;
+    if (mode < INSTALL_VERIFY_SOURCE || mode > INSTALL_RECOVER_APPLY) return *r;
     if (request->replace_partitions) {
         if (!inventory || inventory_count <= 0 || (mode != INSTALL_PREFLIGHT && mode != INSTALL_UEFI)) return *r;
         run.replace_partitions = true;
@@ -979,10 +1033,19 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         if (!path || strncmp(path, "/dev/", 5) || !install_valid_name(path + 5)) return *r;
         strcpy(disk, path);
     }
-    r->repairing = mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT;
+    run.recovering = mode == INSTALL_RECOVER_CHECK || mode == INSTALL_RECOVER_APPLY;
+    if (mode == INSTALL_RECOVER_APPLY) {
+        if (!inventory || inventory_count <= 0 || !request->expected_recovery || !request->confirm_recovery ||
+            strcmp(request->confirm_recovery, disk) || (request->operation != RECOVER_ESP &&
+            request->operation != RECOVER_RESUME && request->operation != RECOVER_CLEANUP) ||
+            request->expected_recovery->allowed != (unsigned)request->operation) return *r;
+        run.expected_recovery = request->expected_recovery;
+        run.operation = request->operation;
+    } else if (request->expected_recovery || request->confirm_recovery || request->operation) return *r;
+    r->repairing = run.recovering || mode == INSTALL_REPAIR_CHECK || mode == INSTALL_REPAIR_BOOT;
     r->reinstalling = mode == INSTALL_REINSTALL_CHECK || mode == INSTALL_REINSTALL_KEEP_HOME;
     if (r->repairing || r->reinstalling) strcpy(r->checked_disk, disk);
-    if (r->reinstalling && (request->account || request->config || request->layout.separate_home ||
+    if ((r->reinstalling || run.recovering) && (request->account || request->config || request->layout.separate_home ||
         request->layout.use_all || request->layout.root_mib)) return *r;
     if (mode == INSTALL_REINSTALL_KEEP_HOME) {
         if (!inventory || inventory_count <= 0 || !request->expected_reinstall || !request->confirm_reinstall ||
@@ -1057,14 +1120,20 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     } else if (cleanup && !r->error) r->error = INSTALL_CLEANUP;
     else r->stage = last;
     if (mode == INSTALL_VERIFY_ALL && r->esp.check.status != CHECK_NOT_RUN) aggregate_checks(r);
+    if (run.recovering && r->error) {
+        r->recovery.allowed = RECOVER_NONE;
+        r->recovery.state = RECOVERY_UNKNOWN;
+    }
     if (r->error && r->reinstalling && r->prepared.action == REINSTALL_FINALIZE)
         r->state = DISK_COMMITTED_PENDING;
     if (!r->error) {
+        if (mode == INSTALL_RECOVER_CHECK) r->recovery.allowed = install_recovery_operation(r->recovery.state);
         if (mode == INSTALL_WRITE_GPT) r->state = DISK_GPT_VERIFIED;
         if (mode == INSTALL_PREPARE) r->state = DISK_PREPARED;
         if (mode == INSTALL_DEPLOY) r->state = DISK_DEPLOYED;
         if (mode == INSTALL_UEFI || mode == INSTALL_REINSTALL_KEEP_HOME) r->state = DISK_INSTALL_VERIFIED;
         if (mode == INSTALL_REPAIR_BOOT) r->state = DISK_REPAIRED;
+        if (mode == INSTALL_RECOVER_APPLY) r->state = r->reinstalling ? DISK_INSTALL_VERIFIED : DISK_REPAIRED;
     }
     return *r;
 }

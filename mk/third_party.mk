@@ -36,8 +36,9 @@ third_party/ncurses/configure:
 # ==============================================================================
 # Shared Libraries Required in Rootfs
 # ==============================================================================
+include $(ROOT_DIR)/userland/lib/libszpontaccounts/accounts.mk
 ALL_ROOTFS_SOS := \
-	$(LIBC_SO) $(LIBM_SO) \
+	$(LIBC_SO) $(LIBM_SO) $(ACCOUNTS_SO) \
 	$(LIBSTDCXX_SO) \
 	$(ROOTFS_DIR)/usr/lib/libz.so \
 	$(ROOTFS_DIR)/usr/lib/libdrm.so \

@@ -11,6 +11,7 @@ typedef struct {
     const device_t *esp;
     const uint8_t *metadata;
     const esp_file_t *files;
+    const install_recovery_t *expected_recovery;
     int reader;
     int reservation; /* Reinstall only; independent of the read-only verifier. */
     void *context;

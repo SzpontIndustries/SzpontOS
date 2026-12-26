@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_repair.h"
+#include "install_recovery.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/szpont_block.h>
@@ -52,6 +53,7 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
         return INSTALL_CHANGED;
     install_error_t error = op->revalidate(op->context);
     if (error) return error;
+    if (!install_recovery_authorized(op)) return INSTALL_CHANGED;
 
     op->stage(op->context, STAGE_ESP);
     r->cause.esp = install_esp_write_image(fd, image);

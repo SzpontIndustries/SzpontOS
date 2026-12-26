@@ -278,7 +278,7 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
             return fail("invalid manifest entry: expected nonempty root:root executable without group or other write access", supervisors[i]);
     }
     if (validate_library(m, "lib/libc.so") || validate_library(m, "lib/libm.so") ||
-        validate_library(m, "lib/libszpontinstall.so")) return -1;
+        validate_library(m, "lib/libszpontaccounts.so") || validate_library(m, "lib/libszpontinstall.so")) return -1;
     static const struct { const char *path; bool executable; } required[] = {
         {"bin/sh", true}, {"etc/rc", false}, {"etc/ttys", false},
     };
@@ -826,13 +826,15 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
     if (!statfs(TARGET, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
         (fs.f_flags & MS_RDONLY)) {
         install_identity_t id = check_install_identity(TARGET, r->partuuid, IDENTITY_INSPECT);
+        if (*r->recovery.disk && id.commit == IDENTITY_VALID && !memcmp(id.volumes.root, (uint8_t[16]){0}, 16))
+            id.commit = IDENTITY_INVALID;
         if (id.commit == IDENTITY_VALID && memcmp(id.volumes.root, (uint8_t[16]){0}, 16) &&
             (check_partition(r->root_path, id.volumes.root) || (*id.home &&
              (!*r->home_path || check_partition(r->home_path, id.volumes.home))))) id.commit = IDENTITY_INVALID;
         if (id.fstab == IDENTITY_VALID && strcmp(id.home, r->home_partuuid)) id.fstab = IDENTITY_INVALID;
         if ((r->repairing || snapshot) && id.fstab == IDENTITY_VALID && !managed_fstab(r)) id.fstab = IDENTITY_INVALID;
         r->root.commit = id.commit;
-        if (snapshot && id.etc == IDENTITY_MISSING) r->root.commit = IDENTITY_MISSING;
+        if ((snapshot || r->repairing) && id.etc == IDENTITY_MISSING) r->root.commit = IDENTITY_MISSING;
         if (snapshot && id.etc == IDENTITY_INVALID) {
             /* A failed metadata pass may leave an unsafe directory. Never
              * follow a replacement symlink or infer absence from bad mode. */

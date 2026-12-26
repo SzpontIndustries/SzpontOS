@@ -10,7 +10,7 @@ BLOCKCHECK := $(ROOTFS_DIR)/usr/tbin/blockcheck
 
 ENGINE := $(ROOTFS_DIR)/lib/libszpontinstall.so
 ENGINE_OBJS := $(addprefix $(OBJ_DIR)/install_,engine.o gpt.o gpt_io.o io.o ext2.o fat32.o \
-                deploy.o accounts.o config.o boot.o repair.o reinstall.o preview.o progress.o)
+                deploy.o recovery.o config.o boot.o repair.o reinstall.o preview.o progress.o)
 INSTALLER_OBJS := $(OBJ_DIR)/szpontinstall.o $(OBJ_DIR)/install_interactive.o
 BLOCKCHECK_OBJ := $(OBJ_DIR)/blockcheck.o
 
@@ -23,6 +23,7 @@ endif
 
 .PHONY: all clean
 all: $(INSTALLER) $(BLOCKCHECK)
+include $(ROOT_DIR)/userland/lib/libszpontaccounts/accounts.mk
 ifneq ($(PROFILE),cli)
 all: $(GUI)
 $(GUI_C_OBJS): $(OBJ_DIR)/%.o: %.c
@@ -38,7 +39,7 @@ $(GUI): $(GUI_OBJ) $(ENGINE) $(CRT0_O) $(CRTI_O) $(CRTN_O) | $(LIBSTDCXX_SO) $(R
 	@$(CC) $(USER_CXX_LDFLAGS) $(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) \
 		$(GUI_OBJ) $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(SYSROOT_DIR)/usr/lib -Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \
-		-lszpontinstall -lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lstdc++ -lm -lc -o $@
+		-lszpontinstall -lszpontaccounts -lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lstdc++ -lm -lc -o $@
 endif
 
 $(OBJ_DIR):
@@ -51,7 +52,7 @@ $(ENGINE_OBJS) $(INSTALLER_OBJS) $(BLOCKCHECK_OBJ) $(GUI_C_OBJS): | $(SYSROOT_ST
 	@echo "  [CC]  $<"
 	@$(CC) $(USER_CFLAGS) -isystem $(SYSROOT_DIR)/usr/include -MF $(@:.o=.d) -c $< -o $@
 
-$(ENGINE): $(ENGINE_OBJS) | $(LIBC_SO) $(LIBM_SO)
+$(ENGINE): $(ENGINE_OBJS) $(ACCOUNTS_SO) | $(LIBC_SO) $(LIBM_SO)
 	@echo "  [LD]  $@"
 	@$(LD) -shared --hash-style=sysv -soname $(@F) -z defs $^ -L$(ROOTFS_DIR)/lib -lm -lc -o $@
 	@chmod go-w $@
@@ -64,7 +65,7 @@ $(INSTALLER) $(BLOCKCHECK): $(CRT0_O) $(ENGINE)
 	@echo "  [LD]  $@"
 	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(SYSROOT_DIR)/usr/lib \
 		$(filter %.o,$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(SYSROOT_DIR)/usr/lib \
-		-lszpontinstall $(GUI_LIBS) -lm -lc -o $@
+		-lszpontinstall -lszpontaccounts $(GUI_LIBS) -lm -lc -o $@
 
 clean:
 	@rm -rf $(OBJ_DIR) $(ENGINE) $(INSTALLER) $(GUI) $(BLOCKCHECK)

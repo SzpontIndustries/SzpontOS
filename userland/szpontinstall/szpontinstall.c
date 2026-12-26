@@ -183,7 +183,7 @@ static void print_preflight_ready(const char *disk, layout_t plan,
 static void progress(void *context, const install_result_t *r, uint64_t bytes, unsigned done, unsigned total) {
     const install_request_t *request = context;
     if (r->repairing || r->reinstalling) {
-        puts(install_stage_name(r->stage));
+        if (!done) puts(install_stage_name(r->stage));
         return;
     }
     bool verify = r->stage == STAGE_VERIFY || r->stage == STAGE_VERIFY_COMMIT;
@@ -258,6 +258,9 @@ static const char *diagnostic(const install_result_t *r, install_mode_t mode) {
     case INSTALL_RESERVATION: return "cannot reserve whole disk for exclusive writing";
     case INSTALL_CHANGED: return r->stage == STAGE_PREFLIGHT ? "disk metadata changed during preparation"
                                                             : "disk metadata changed while acquiring reservation";
+    case INSTALL_METADATA: return "cannot establish installation metadata";
+    case INSTALL_VERIFICATION: return "installed system verification failed";
+    case INSTALL_UNSAFE: return "disk contents or identity are inconclusive";
     case INSTALL_CAPACITY: return "system does not fit on Ext2; disk was not modified";
     case INSTALL_GPT_IO: return io_error(r->cause.gpt);
     case INSTALL_FAT32_ERROR: return fat32_error(r->cause.fat32);
@@ -521,6 +524,74 @@ static int run(install_request_t request, const char *option) {
     return 0;
 }
 
+static bool confirm_disk(const char *disk) {
+    printf("Type %s to confirm: ", disk);
+    fflush(stdout);
+    char line[64];
+    char *end = fgets(line, sizeof(line), stdin) ? strchr(line, '\n') : NULL;
+    if (!end) return false;
+    if (end > line && end[-1] == '\r') --end;
+    *end = 0;
+    return !strcmp(line, disk);
+}
+
+static int recover_disk(const char *disk, install_operation_t operation) {
+    static const char *const states[] = {"unknown or conflicting", "unchanged (no installation metadata)",
+        "incomplete installation", "committed and verified", "committed, cleanup pending",
+        "ESP repair available", "reinstallation resumable"};
+    static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02"};
+    static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
+    device_t *devices = NULL;
+    int count = install_enumerate(&devices, inventory_warning);
+    if (count < 0) {
+        fputs("Cannot enumerate disks. No recovery action allowed.\n", stderr);
+        return 1;
+    }
+    install_request_t request = {.mode = INSTALL_RECOVER_CHECK, .disk = disk, .inventory_warning = inventory_warning};
+    install_result_t result = install_run_checked(&request, progress, &request, devices, count);
+    install_recovery_t c = result.recovery;
+    printf("%s: %s (generation %lu, write generation %lu)\n", disk, states[c.state], c.generation, c.write_generation);
+    if (*c.root_id) printf("ESP PARTUUID=%s\nRoot PARTUUID=%s\n", c.esp_id, c.root_id);
+    if (*c.home_id) printf("Home PARTUUID=%s\n", c.home_id);
+    printf("Profile: %s; commit: %s; ESP: %s; reinstall record: %s\n",
+           !c.profile_known ? "unknown" : c.profile == PROFILE_DESKTOP ? "desktop" : "cli",
+           commits[c.commit], check_status(c.esp), records[c.record]);
+    print_files(c.manifest);
+    if (c.allowed) printf("Allowed: szpontinstall %s --disk %s\n", c.allowed == RECOVER_ESP ? "--recover-esp" :
+                          c.allowed == RECOVER_RESUME ? "--recover-resume" : "--recover-cleanup", disk);
+    else puts("Allowed recovery writes: none.");
+    if (c.state == RECOVERY_UNCHANGED) printf("Check installation readiness: szpontinstall --preflight --disk %s\n", disk);
+    if (c.state == RECOVERY_INCOMPLETE) puts("Back up data before starting a new installation.");
+    if (c.state == RECOVERY_VERIFIED) puts("Remove the ISO and reboot.");
+    if (!result.error && operation) {
+        if (c.allowed != (unsigned)operation) {
+            fputs("Requested recovery action is not allowed.\n", stderr);
+            free(devices);
+            return 1;
+        }
+        puts(operation == RECOVER_ESP ? "Replace only the contents of the EFI system partition." :
+             operation == RECOVER_RESUME ? "Erase root and rebuild ESP. Keep GPT and /home." :
+             "Verify the committed system and clear only the reinstall record.");
+        if (!confirm_disk(disk)) {
+            puts("Operation cancelled. Disk unchanged.");
+            free(devices);
+            return 1;
+        }
+        request.mode = INSTALL_RECOVER_APPLY;
+        request.expected_recovery = &c;
+        request.confirm_recovery = disk;
+        request.operation = operation;
+        result = install_run_checked(&request, progress, &request, devices, count);
+        if (!result.error) puts("Recovery verified. Remove the ISO and reboot.");
+    }
+    free(devices);
+    if (!result.error) return 0;
+    fprintf(stderr, "Recovery failed at %s: %s\n", install_stage_name(result.stage),
+            result.detail ? result.detail : diagnostic(&result, request.mode));
+    if (result.state == DISK_COMMITTED_PENDING) fputs("System committed. Do not format root.\n", stderr);
+    return 1;
+}
+
 static int existing_system(const char *disk, bool reinstall) {
     device_t *devices = NULL;
     int count = install_enumerate(&devices, inventory_warning);
@@ -536,23 +607,16 @@ static int existing_system(const char *disk, bool reinstall) {
         if (*r.home_path) printf("Home: %s PARTUUID=%s\n", r.home_path, r.home_partuuid);
         if (reinstall && r.prepared.action == REINSTALL_FINALIZE) {
             printf("Reinstallation committed. Clear only the recovery record on %s.\n"
-                   "Keep GPT, ESP, root and /home unchanged. Type %s to confirm: ", disk, disk);
+                   "Keep GPT, ESP, root and /home unchanged. ", disk);
         } else if (reinstall) {
             printf("%s on %s: erase root %s and rebuild ESP. Keep GPT and /home read-only.\n"
-                   "Preserve accounts (UID:GID), passwords and groups: %s\nType %s to confirm: ",
+                   "Preserve accounts (UID:GID), passwords and groups: %s\n",
                    r.prepared.action == REINSTALL_RESUME ? "Resume interrupted reinstall" : "Reinstall", disk, r.root_path,
-                   r.prepared.accounts, disk);
+                   r.prepared.accounts);
         } else printf("Rebuild only the 512 MiB FAT32 ESP on %s (LBA [%lu,%lu)). All ESP contents will be lost.\n"
-               "Restore BOOTX64.EFI, kernel, initramfs and limine.conf. Preserve GPT, root and /home.\n"
-               "Type %s to confirm: ", disk, (unsigned long)r.plan.esp_start, (unsigned long)r.plan.root_start, disk);
-        fflush(stdout);
-        char line[64];
-        char *end = fgets(line, sizeof(line), stdin) ? strchr(line, '\n') : NULL;
-        if (end) {
-            if (end > line && end[-1] == '\r') --end;
-            *end = 0;
-        }
-        if (!end || strcmp(line, disk)) {
+               "Restore BOOTX64.EFI, kernel, initramfs and limine.conf. Preserve GPT, root and /home.\n",
+               disk, (unsigned long)r.plan.esp_start, (unsigned long)r.plan.root_start);
+        if (!confirm_disk(disk)) {
             puts("Operation cancelled. Disk unchanged.");
             free(devices);
             return 1;
@@ -561,11 +625,11 @@ static int existing_system(const char *disk, bool reinstall) {
         install_reinstall_target_t prepared = r.prepared;
         if (reinstall) {
             request.mode = INSTALL_REINSTALL_KEEP_HOME;
-            request.confirm_reinstall = line;
+            request.confirm_reinstall = disk;
             request.expected_reinstall = &prepared;
         } else {
             request.mode = INSTALL_REPAIR_BOOT;
-            request.confirm_repair = line;
+            request.confirm_repair = disk;
             request.expected_binding = &binding;
         }
         r = install_run_checked(&request, progress, &request, devices, count);
@@ -594,6 +658,10 @@ static void usage(FILE *stream) {
                     "       szpontinstall --verify-source [--profile cli|desktop]\n"
                     "       szpontinstall --dry-run --disk /dev/sdX\n"
                     "       szpontinstall --inspect --disk /dev/sdX\n"
+                    "       szpontinstall --recover-check --disk /dev/sdX\n"
+                    "       szpontinstall --recover-esp --disk /dev/sdX\n"
+                    "       szpontinstall --recover-resume --disk /dev/sdX\n"
+                    "       szpontinstall --recover-cleanup --disk /dev/sdX\n"
                     "       szpontinstall --repair-boot /dev/sdX\n"
                     "       szpontinstall --reinstall --disk /dev/sdX --keep-home\n"
                     "       szpontinstall --verify --disk /dev/sdX [--profile cli|desktop]\n"
@@ -611,6 +679,7 @@ static void usage(FILE *stream) {
                     "--interactive prompts for a profile unless you specify --profile.\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
+                    "--recover-check: inspect without writes. Recovery actions require typing the disk path.\n"
                     "--verify: check installation metadata and required files against this ISO read-only.\n"
                     "--verify-esp: check FAT32 and four boot files against this ISO and root PARTUUID read-only.\n"
                     "--verify-all: check ESP and Ext2 read-only against this ISO and report both results.\n"
@@ -642,6 +711,7 @@ int main(int argc, char **argv) {
         !strcmp(argv[4], "--keep-home")) return existing_system(argv[3], true);
     const char *disk = NULL, *confirm = NULL;
     install_mode_t mode = 0;
+    install_operation_t operation = RECOVER_NONE;
     layout_options_t layout = {0};
     bool list = false, interactive = false, profile_set = false, help = false;
     install_profile_t profile = PROFILE_CLI;
@@ -698,6 +768,12 @@ int main(int argc, char **argv) {
             mode = INSTALL_PLAN;
         } else if (!strcmp(argv[i], "--inspect") && !mode && !list) {
             mode = INSTALL_INSPECT;
+        } else if (!mode && !list && (!strcmp(argv[i], "--recover-check") || !strcmp(argv[i], "--recover-esp") ||
+                   !strcmp(argv[i], "--recover-resume") || !strcmp(argv[i], "--recover-cleanup"))) {
+            mode = INSTALL_RECOVER_CHECK;
+            if (!strcmp(argv[i], "--recover-esp")) operation = RECOVER_ESP;
+            if (!strcmp(argv[i], "--recover-resume")) operation = RECOVER_RESUME;
+            if (!strcmp(argv[i], "--recover-cleanup")) operation = RECOVER_CLEANUP;
         } else if (!strcmp(argv[i], "--verify") && !mode && !list) {
             mode = INSTALL_VERIFY;
         } else if (!strcmp(argv[i], "--verify-esp") && !mode && !list) {
@@ -734,7 +810,8 @@ int main(int argc, char **argv) {
         return 2;
     }
     if ((layout.root_mib || layout.use_all || layout.separate_home) &&
-        (interactive || help || (mode != INSTALL_PLAN && mode != INSTALL_PREFLIGHT && mode < INSTALL_WRITE_GPT))) {
+        (interactive || help || mode == INSTALL_RECOVER_CHECK ||
+         (mode != INSTALL_PLAN && mode != INSTALL_PREFLIGHT && mode < INSTALL_WRITE_GPT))) {
         fprintf(stderr, "szpontinstall: layout options require a planning or installation mode\n");
         return 2;
     }
@@ -772,9 +849,10 @@ int main(int argc, char **argv) {
         fprintf(stderr, "szpontinstall: %s requires --disk /dev/sdX\n",
                 mode == INSTALL_PREFLIGHT ? "--preflight" : mode == INSTALL_INSPECT ? "--inspect" :
                 mode == INSTALL_VERIFY ? "--verify" : mode == INSTALL_VERIFY_ESP ? "--verify-esp" :
-                mode == INSTALL_VERIFY_ALL ? "--verify-all" : "--dry-run");
+                mode == INSTALL_VERIFY_ALL ? "--verify-all" : mode == INSTALL_RECOVER_CHECK ? "recovery" : "--dry-run");
         return 2;
     }
+    if (mode == INSTALL_RECOVER_CHECK) return recover_disk(disk, operation);
     if (mode) return run((install_request_t){.mode = mode, .disk = disk, .confirm_erase = confirm,
                                              .inventory_warning = inventory_warning, .profile = profile, .layout = layout,
                                              .config = &config}, option);

@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #include "install_reinstall.h"
+#include "install_recovery.h"
 #include <crypt.h>
 #include <errno.h>
 #include <linux/szpont_block.h>
@@ -51,6 +52,16 @@ static bool binding_valid(const install_binding_t *b) {
 
 static bool read_slot(const install_repair_t *op, journal_t *j) {
     return pread(op->reader, j, sizeof(*j), slot(op->result->plan)) == sizeof(*j);
+}
+
+/* A nonempty slot stays untrusted until recover() checks the complete record
+ * against the mounted volumes, including partially scrubbed DONE sectors. */
+install_record_t install_reinstall_probe(const install_repair_t *op, uint8_t digest[32]) {
+    journal_t j;
+    layout_t p = op->result->plan;
+    if (slot(p) < (off_t)(p.usable_start * p.sector) || !read_slot(op, &j) ||
+        blake2b256(digest, &j, sizeof(j))) return RECORD_UNCHECKED;
+    return !memcmp(&j, &empty, sizeof(j)) ? RECORD_EMPTY : RECORD_INVALID;
 }
 
 static bool same_ids(const install_repair_t *op, const reinstall_snapshot_t *s) {
@@ -282,8 +293,10 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
     install_result_t *r = op->result;
     int fd = op->reservation;
     if (ioctl(fd, SZPONT_BLK_REINSTALL_FINAL, NULL)) return INSTALL_RESERVATION;
-    if (!install_verify_reinstall(manifest, r->root_path, dest, target, progress, op->context))
+    if (!install_verify_reinstall(manifest, r->root_path, dest, target, progress, op->context)) {
+        r->recovery.manifest = FILES_FAILED;
         return INSTALL_VERIFICATION;
+    }
     op->stage(op->context, STAGE_REVALIDATE);
     install_error_t error = op->revalidate(op->context);
     if (!error && (!same_gpt(op) || !owned(tx))) error = INSTALL_CHANGED;
@@ -291,6 +304,10 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
         op->stage(op->context, STAGE_VERIFY_ESP);
         r->cause.esp = install_esp_verify(op->reader, r->plan, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
         if (r->cause.esp != ESP_OK) error = INSTALL_ESP_ERROR;
+    }
+    if (!error && r->prepared.action == REINSTALL_FINALIZE) {
+        r->recovery.manifest = FILES_MATCH;
+        if (!install_recovery_authorized(op)) return INSTALL_CHANGED;
     }
     if (!error && write) {
         op->stage(op->context, STAGE_CLEAR_RECOVERY);
@@ -305,6 +322,7 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     install_result_t *r = op->result;
     if (blake2b256(r->prepared.snapshot, s, sizeof(*s))) return INSTALL_METADATA;
     if (expected && memcmp(expected, &r->prepared, sizeof(*expected))) return INSTALL_CHANGED;
+    bool write = expected || op->expected_recovery;
     transaction_t tx = {op, s};
     install_root_t dest = {.preserved = &s->accounts, .reservation = op->reservation,
                            .config = &s->config, .binding = s->destination,
@@ -314,9 +332,9 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     strcpy(dest.home_path, r->home_path);
     strcpy(dest.home_partuuid, r->home_partuuid);
     if (r->prepared.action == REINSTALL_FINALIZE) {
-        if (expected) published(&tx);
+        if (write) published(&tx);
         memcpy(dest.ext2_uuid, s->root_uuid, 16);
-        return finalize(&tx, s, expected != NULL, manifest, &dest, target, progress);
+        return finalize(&tx, s, write, manifest, &dest, target, progress);
     }
     op->stage(op->context, STAGE_PREFLIGHT);
     r->cause.ext2 = install_ext2_geometry(r->plan, &r->geometry);
@@ -341,8 +359,8 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     if (!error) {
         op->stage(op->context, STAGE_REVALIDATE);
         error = op->revalidate(op->context);
-        if (!error && !same_gpt(op)) error = INSTALL_CHANGED;
-        if (!error && expected) {
+        if (!error && (!same_gpt(op) || !install_recovery_authorized(op))) error = INSTALL_CHANGED;
+        if (!error && write) {
             int fd = op->reservation;
             if (ioctl(fd, SZPONT_BLK_REINSTALL_FORMAT, NULL)) error = INSTALL_RESERVATION;
             if (!error) error = format(op, fd, s, root, esp);
@@ -351,7 +369,7 @@ install_error_t install_reinstall_execute(const install_repair_t *op, reinstall_
     }
     install_esp_release_image(esp);
     install_ext2_release(root);
-    if (error || !expected) return error;
+    if (error || !write) return error;
 
     memcpy(dest.ext2_uuid, s->root_uuid, 16);
     if (install_deploy(manifest, r->root_path, &dest, true, target, progress, op->context))
