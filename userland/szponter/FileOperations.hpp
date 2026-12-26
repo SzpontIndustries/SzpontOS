@@ -26,7 +26,9 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-enum class Operation { Copy, Move, Rename, PrepareDelete, Delete };
+enum class Operation { Copy, Move, Rename, OpenTrash, Trash, PrepareRestore, Restore, PrepareEmpty, Empty };
+std::string encode_path(const std::string &path);
+bool decode_path(const std::string &encoded, std::string &path);
 enum class Phase { Scanning, Copying, Verifying, Publishing, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
 

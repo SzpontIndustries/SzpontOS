@@ -29,25 +29,7 @@ constexpr char gnome_files[] = "x-special/gnome-copied-files";
 constexpr char uri_list[] = "text/uri-list";
 
 std::string file_uri(const std::string &path) {
-    constexpr char hex[] = "0123456789ABCDEF";
-    std::string uri = "file://";
-    for (unsigned char c : path) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            strchr("/-._~", c)) uri += c;
-        else {
-            uri += '%';
-            uri += hex[c >> 4];
-            uri += hex[c & 15];
-        }
-    }
-    return uri;
-}
-
-int hex_digit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
+    return "file://" + FileOperations::encode_path(path);
 }
 
 bool local_path(const std::string &uri, std::string &path) {
@@ -56,28 +38,9 @@ bool local_path(const std::string &uri, std::string &path) {
     else if (uri.compare(0, 17, "file://localhost/") == 0) i = 16;
     else if (uri.compare(0, 6, "file:/") == 0 && uri[6] != '/') i = 5;
     else return false;
-    for (; i < uri.size(); ++i) {
-        unsigned char c = uri[i];
-        if (c == '%') {
-            if (i + 2 >= uri.size()) return false;
-            int hi = hex_digit(uri[i+1]), lo = hex_digit(uri[i+2]);
-            if (hi < 0 || lo < 0) return false;
-            c = hi * 16 + lo;
-            if (!c || c == '/') return false;
-            i += 2;
-        } else if (c <= ' ' || c == 127 || c == '?' || c == '#') return false;
-        path += c;
-        if (path.size() >= 256) return false;
-    }
-    if (path.size() > 1 && path.back() == '/') path.pop_back();
-    for (size_t start = 1; start <= path.size();) {
-        auto end = path.find('/', start);
-        auto part = path.substr(start, end - start);
-        if (part.empty() || part == "." || part == ".." || part.size() >= 128) return false;
-        if (end == std::string::npos) break;
-        start = end + 1;
-    }
-    return Utf8::valid(path);
+    auto encoded = uri.substr(i);
+    if (!encoded.empty() && encoded.back() == '/') encoded.pop_back();
+    return FileOperations::decode_path(encoded, path) && Utf8::valid(path);
 }
 
 bool parse_offer(const X11Backend::SelectionData &data, unsigned long &transaction,
@@ -318,7 +281,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, terminal_btn_,
              hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, open_with_btn_, places_, list_, cancel_operation_, dialog_, chooser_}) {
+             cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, places_, list_, cancel_operation_, dialog_, chooser_}) {
         add_child(widget);
     }
 
@@ -376,6 +339,9 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
+    trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
+    restore_btn_->on_click.connect([this] { prompt_trash_action(false); });
+    empty_btn_->on_click.connect([this] { prompt_trash_action(true); });
     open_with_btn_->on_click.connect([this]() { open_with(); });
     chooser_->cancel->on_click.connect([this]() {
         chooser_->set_visible(false);
@@ -506,6 +472,10 @@ void SzponterWindow::setup_xdg_places() {
 
     shortcuts_.clear();
     shortcuts_.push_back({"Home", home_dir_, ":folder"});
+    const char *data = getenv("XDG_DATA_HOME");
+    auto data_home = data && data[0] == '/' ? normalize_path(data) : (home_dir_ == "/" ? "" : home_dir_) + "/.local/share";
+    trash_root_ = (data_home == "/" ? "" : data_home) + "/Trash";
+    shortcuts_.push_back({"Trash", trash_root_ + "/files", ":folder"});
     for (size_t i = 0; i < specs.size(); ++i) {
         if (!resolved[i].empty()) shortcuts_.push_back({specs[i].label, resolved[i], ":folder"});
     }
@@ -533,7 +503,21 @@ std::string SzponterWindow::expand_user_path(const std::string &raw) const {
 }
 
 void SzponterWindow::navigate_to(const std::string &path) {
+    if (path == trash_root_ + "/files" && !in_trash()) {
+        if (executor_.active() || waiting_ || request_) return restore_location();
+        return start_operation({Operation::OpenTrash, {}, trash_root_}, [this, path](auto result, auto, bool current) {
+            if (!result.ok) {
+                restore_location();
+                return paste_status("Cannot open Trash: " + result.detail);
+            }
+            if (current) load_directory(path);
+        });
+    }
     load_directory(resolve_path(path));
+}
+
+bool SzponterWindow::protected_path(const std::string &path) const {
+    return path == trash_root_ || path.rfind(trash_root_ + "/", 0) == 0;
 }
 
 std::string SzponterWindow::resolve_path(const std::string &path) const {
@@ -944,6 +928,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         if (chooser_->is_visible()) chooser_->cancel->on_click();
     }
     current_path_ = target;
+    layout_controls();
     error_.clear();
     start_monitor(next->candidate);
     next->candidate = -1;
@@ -959,6 +944,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     restore_location();
     std::string label;
     if (current_path_ == "/") label = "Filesystem";
+    else if (in_trash()) label = "Trash";
     else if (current_path_ == home_dir_) label = "Home";
     else label = current_path_.substr(current_path_.find_last_of('/') + 1);
     set_title(label + " — Szponter");
@@ -988,7 +974,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
 
     for (size_t i = 0; i < files_.size(); ++i) {
         const auto &entry = files_[i];
-        if (!show_hidden_ && entry.is_hidden) {
+        if (!show_hidden_ && entry.is_hidden && !in_trash()) {
             ++hidden_count_;
             continue;
         }
@@ -1021,6 +1007,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
 }
 
 void SzponterWindow::open_item(const FileItem &item) {
+    if (in_trash()) return prompt_trash_action(false);
     if (!still_present(item)) return paste_status("The selected item was replaced.");
     error_.clear();
     if (item.broken_symlink) {
@@ -1053,6 +1040,7 @@ void SzponterWindow::open_item(const FileItem &item) {
 }
 
 void SzponterWindow::open_with() {
+    if (in_trash()) return prompt_trash_action(false);
     using SzpontDesktop::XdgRegistry;
     auto &choice = *chooser_;
     error_.clear();
@@ -1108,6 +1096,7 @@ void SzponterWindow::toggle_hidden() {
 }
 
 void SzponterWindow::toggle_new_folder(bool show) {
+    if (show && protected_path(current_path_)) return;
     if (show && (current_path_.empty() || unavailable_ || executor_.active())) return;
     creating_folder_ = show;
     new_folder_name_->set_visible(show);
@@ -1205,6 +1194,7 @@ bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) 
 }
 
 void SzponterWindow::begin_name_edit(const FileItem *item, bool paste) {
+    if (protected_path(current_path_) || (item && protected_path(item->full_path))) return;
     if (dialog_->is_visible() || executor_.active() || waiting_) return;
     if (item && !capture_selection(*item, rename_target_)) return;
     name_edit_is_rename_ = item != nullptr;
@@ -1262,7 +1252,9 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
-                       operation == Operation::Rename ? "Rename" : "Delete";
+                       operation == Operation::Rename ? "Rename" :
+                       operation == Operation::PrepareRestore || operation == Operation::Restore ? "Restore" :
+                       operation == Operation::PrepareEmpty || operation == Operation::Empty ? "Empty Trash" : "Trash";
     progress_text_ = operation_label_ + "…";
     error_.clear();
     paste_btn_->set_enabled(false);
@@ -1319,6 +1311,7 @@ void SzponterWindow::copy_selected(bool cut) {
     if (cut_owner_) return;
     FileItem item;
     if (!selected_item(item)) return paste_status("Select a file or folder first.");
+    if (cut && protected_path(item.full_path)) return paste_status("Use Restore to move items out of Trash.");
     file_version_t v{};
     if (szpont_lversion(item.full_path.c_str(), &v))
         return paste_status("Could not inspect " + item.name + ": " + strerror(errno));
@@ -1346,6 +1339,7 @@ void SzponterWindow::copy_selected(bool cut) {
 }
 
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
+    if (protected_path(current_path_)) return paste_status("Use Trash to move items here.");
     if (unavailable_ || waiting_ || executor_.active() || creating_folder_ || dialog_->is_visible() || chooser_->is_visible()) return;
     Paste request;
     if (!requested_name.empty()) request = conflict_;
@@ -1377,6 +1371,7 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     offer.owner = data.owner;
     if (!parse_offer(data, offer.transaction, offer.source, offer.cut, offer.path))
         return paste_status("Invalid file clipboard. Select one local file or folder.");
+    if (offer.cut && protected_path(offer.path)) return paste_status("Use Restore to move items out of Trash.");
     file_version_t actual{};
     if (szpont_lversion(offer.path.c_str(), &actual))
         return paste_status(std::string("Source unavailable: ") + strerror(errno));
@@ -1432,38 +1427,60 @@ void SzponterWindow::show_conflict(const Paste &offer, const std::string &name) 
 }
 
 void SzponterWindow::prompt_delete_selected() {
-    if (dialog_->is_visible() || executor_.active() || waiting_) return;
+    if (dialog_->is_visible() || executor_.active() || waiting_ || request_) return;
+    if (protected_path(current_path_)) return paste_status("Use Restore or Empty Trash.");
     FileItem item;
     Selection target;
     if (!selected_item(item) || !capture_selection(item, target)) return;
-    std::string title = item.is_symlink                  ? "Delete symbolic link?"
-                      : item.type == FileType::Directory ? "Delete folder?"
-                                                         : "Delete file?";
-    std::string msg = (item.type == FileType::Directory && !item.is_symlink)
-        ? "Permanently delete \"" + item.name + "\" and all its contents?"
-        : "Permanently delete \"" + item.name + "\"?";
-    start_operation({Operation::PrepareDelete, target.path, {}, target.source, target.directory},
-        [this, title, msg, target](auto prepared, auto plan, bool current) {
-            if (!prepared.ok) {
-                if (current && prepared.conflict) schedule_scan();
-                if (prepared.error == ECANCELED) return paste_status(prepared.detail);
-                return paste_status((prepared.conflict ? "Delete conflict: " : "Cannot prepare deletion: ") + prepared.detail);
+    if (protected_path(target.path) || trash_root_.rfind(target.path + "/", 0) == 0)
+        return paste_status("Cannot move Trash or a containing folder into itself.");
+    dialog_->present("Move to Trash?", "Move \"" + item.name + "\" to Trash?", "Move", [this, target] {
+        if (target.navigation != navigation_ || request_) return paste_status("Folder changed. Move cancelled.");
+        run_trash_action({Operation::Trash, target.path, trash_root_, target.source, target.directory});
+    });
+}
+
+void SzponterWindow::prompt_trash_action(bool empty) {
+    if (!in_trash() || unavailable_ || dialog_->is_visible() || executor_.active() || waiting_ || request_) return;
+    Selection target{{}, navigation_, {}, directory_};
+    if (empty) {
+        if (files_.empty()) return paste_status("Trash is empty.");
+    } else {
+        FileItem item;
+        if (!selected_item(item)) return paste_status("Select an item to restore.");
+        if (!capture_selection(item, target)) return;
+    }
+    start_operation({empty ? Operation::PrepareEmpty : Operation::PrepareRestore, target.path, trash_root_, target.source, target.directory},
+        [this, target, empty](auto result, auto plan, bool current) {
+            if (!result.ok) {
+                if (current && result.conflict) schedule_scan();
+                return paste_status((empty ? "Cannot empty Trash: " : "Cannot restore: ") + result.detail);
             }
-            if (!current || chooser_->is_visible()) return paste_status("Delete cancelled: active view changed.");
-            dialog_->present(title, msg, "Delete", [this, plan, target] {
-                if (target.navigation != navigation_) return paste_status("Delete cancelled: active folder changed.");
-                start_operation({Operation::Delete, target.path, {}, target.source, target.directory, plan},
-                    [this](auto result, auto, bool current) {
-                        std::string message = "Deleted.";
-                        if (result.partial) message = "Partially deleted: " + result.detail;
-                        else if (!result.ok && result.published) message = "Deleted; durability uncertain: " + result.detail;
-                        else if (result.error == ECANCELED) message = result.detail;
-                        else if (!result.ok) message = (result.conflict ? "Delete conflict: " : "Delete failed: ") + result.detail;
-                        if (current) refresh_operation(message);
-                        else paste_status(message);
-                    });
-            });
+            if (!current || chooser_->is_visible() || dialog_->is_visible()) return;
+            auto message = empty ? "Permanently delete all " + result.detail + " items, including hidden and filtered files?"
+                                 : "Restore to \"" + result.detail + "\"? Missing folders will be created.";
+            dialog_->present(empty ? "Empty Trash?" : "Restore item?", message, empty ? "Empty" : "Restore",
+                [this, target, plan, empty] {
+                    if (target.navigation != navigation_ || request_) return paste_status("Trash view changed. Operation cancelled.");
+                    run_trash_action({empty ? Operation::Empty : Operation::Restore, target.path, trash_root_,
+                                      target.source, target.directory, plan});
+                });
         });
+}
+
+void SzponterWindow::run_trash_action(FileOperations::Request request) {
+    auto operation = request.operation;
+    start_operation(std::move(request), [this, operation](auto result, auto, bool current) {
+        std::string message;
+        if (result.ok) message = operation == Operation::Trash ? "Moved to Trash." :
+                                 operation == Operation::Empty ? "Trash emptied." : result.detail;
+        else if (result.partial) message = "Trash partially emptied: " + result.detail;
+        else if (result.published) message = "Item moved with errors: " + result.detail;
+        else if (result.conflict) message = "Conflict: " + result.detail;
+        else message = result.detail;
+        if (current) refresh_operation(message);
+        else paste_status(message);
+    });
 }
 
 void SzponterWindow::layout_controls() {
@@ -1472,6 +1489,14 @@ void SzponterWindow::layout_controls() {
     int row = ThemeManager::instance().control_height();
     int x = pad;
     int y = pad;
+
+    bool trash = in_trash();
+    restore_btn_->set_visible(trash);
+    empty_btn_->set_visible(trash);
+    for (auto &button : {new_folder_btn_, rename_btn_, cut_btn_, paste_btn_, trash_btn_})
+        button->set_visible(!protected_path(current_path_));
+    hidden_btn_->set_visible(!trash);
+    open_with_btn_->set_visible(!trash);
 
     struct ToolbarBtn {
         std::shared_ptr<Button> btn;
@@ -1491,9 +1516,13 @@ void SzponterWindow::layout_controls() {
         {copy_btn_, ui_px(62)},
         {cut_btn_, ui_px(56)},
         {paste_btn_, ui_px(68)},
+        {trash_btn_, ui_px(64)},
+        {restore_btn_, ui_px(84)},
+        {empty_btn_, ui_px(112)},
         {open_with_btn_, ui_px(134)},
     };
     for (const auto &tb : buttons) {
+        if (!tb.btn->is_visible()) continue;
         if (x + tb.width > width() - pad && x > pad) {
             x = pad;
             y += row + gap;

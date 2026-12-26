@@ -7,11 +7,59 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <vector>
 #include <algorithm>
 
 namespace Szponter::FileOperations {
+
+std::string encode_path(const std::string &path) {
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string uri;
+    for (unsigned char c : path) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            strchr("/-._~", c)) uri += c;
+        else {
+            uri += '%';
+            uri += hex[c >> 4];
+            uri += hex[c & 15];
+        }
+    }
+    return uri;
+}
+
+bool decode_path(const std::string &encoded, std::string &path) {
+    auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    if (encoded.empty() || encoded.front() != '/' || !path.empty()) return false;
+    for (size_t i = 0; i < encoded.size(); ++i) {
+        unsigned char c = encoded[i];
+        if (c == '%') {
+            if (i + 2 >= encoded.size()) return false;
+            int hi = digit(encoded[i+1]), lo = digit(encoded[i+2]);
+            if (hi < 0 || lo < 0) return false;
+            c = hi * 16 + lo;
+            if (!c || c == '/') return false;
+            i += 2;
+        } else if (c <= ' ' || c == 127 || c == '?' || c == '#') return false;
+        path += c;
+        if (path.size() >= 256) return false;
+    }
+    for (size_t start = 1; start <= path.size();) {
+        auto end = path.find('/', start);
+        auto part = path.substr(start, end - start);
+        if (part.empty() || part == "." || part == ".." || part.size() >= 128) return false;
+        if (end == std::string::npos) break;
+        start = end + 1;
+    }
+    return true;
+}
+
 namespace {
 
 Result fail(int error, const char *where) {
@@ -220,11 +268,11 @@ Result check_removal(Progress &progress, const Tree &tree, size_t index, const s
 }
 
 Result erase(Progress &progress, Tree &tree, const std::string &root, bool staged, const std::string &published = {},
-             const file_version_t *directory = nullptr) {
+             const file_version_t *directory = nullptr, bool contents_only = false) {
     if (staged) progress.phase = Phase::Cleanup;
     Result result = ok();
     const auto folder = root.substr(0, root.find_last_of('/') + 1);
-    for (size_t i = tree.size(); i-- > 0;) {
+    for (size_t i = tree.size(); i-- > (contents_only ? 1u : 0u);) {
         auto &e = tree[i];
         auto &v = staged ? e.staged : e.source;
         if (!v.filesystem) continue;
@@ -428,42 +476,381 @@ Result transfer(Progress &progress, const std::string &src, const std::string &d
     return publish_copy(progress, src, dst, expected);
 }
 
-} // namespace
+std::string parent_of(const std::string &path) {
+    return path.substr(0, std::max<size_t>(1, path.find_last_of('/')));
+}
 
-struct Removal {
+bool inside(const std::string &path, const std::string &root) {
+    return path == root || path.rfind(root + "/", 0) == 0;
+}
+
+struct GuardedPath {
     std::string path;
-    file_version_t directory;
-    Tree tree;
-    size_t bytes{};
+    file_version_t version{};
 };
 
-static Result prepare_remove(Progress &progress, const std::string &path, const file_version_t &source,
-                      const file_version_t &directory, RemovePlan &plan) {
-    plan.reset();
-    auto pending = std::make_shared<Removal>();
-    pending->path = path;
-    pending->directory = directory;
-    auto r = check(path, source);
-    if (r.ok) r = snapshot(progress, pending->tree, path);
-    if (!r.ok) return r;
-    if (!same(pending->tree.front().source, source)) return fail(EAGAIN, "source replaced");
-    pending->bytes = progress.total_bytes;
-    progress.phase = Phase::Verifying;
-    r = check_removal(progress, pending->tree, pending->tree.size() - 1, path,
-                      path.substr(0, path.find_last_of('/') + 1), directory);
-    if (r.ok) plan = std::move(pending);
+// Walk components without following links. For restore, remember the deepest
+// existing directory at confirmation time, including its mutation counter.
+Result directories(const std::string &path, GuardedPath &last, const std::string &private_root = {},
+                   bool create = false, bool allow_missing = false, Request *moving = nullptr) {
+    if (path.empty() || path.front() != '/' || (path != "/" && !fits(path))) return fail(EINVAL, "directory path");
+    last.path = "/";
+    for (size_t pos = 1; pos < path.size();) {
+        auto end = path.find('/', pos);
+        auto part = path.substr(pos, end - pos);
+        if (part.empty() || part == "." || part == ".." || part.size() >= 128) return fail(EINVAL, "directory component");
+        auto prefix = path.substr(0, end);
+        struct stat st{};
+        if (lstat(prefix.c_str(), &st)) {
+            if (errno != ENOENT) return fail(errno, "inspect directory");
+            if (allow_missing) break;
+            if (!create) return fail(ENOENT, "missing directory");
+            if (!mkdir(prefix.c_str(), 0700)) {
+                // First use can create .local directly in the selected folder.
+                if (moving && last.path == parent_of(moving->source)) ++moving->directory.changes;
+            } else if (errno != EEXIST) return fail(errno, "create Trash directory");
+            if (lstat(prefix.c_str(), &st)) return fail(errno, "inspect Trash directory");
+        }
+        if (!S_ISDIR(st.st_mode)) return fail(S_ISLNK(st.st_mode) ? ELOOP : ENOTDIR, "directory component");
+        if (!private_root.empty() && inside(prefix, private_root) &&
+            (st.st_uid != geteuid() || (st.st_mode & 0077))) return fail(EACCES, "Trash must be private");
+        last.path = prefix;
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    if (szpont_lversion(last.path.c_str(), &last.version)) return fail(errno, "identify directory");
+    return ok();
+}
+
+struct Trash {
+    std::string root;
+    GuardedPath files, info;
+
+    Result open(bool create, Request *moving) {
+        auto r = directories(root + "/files", files, root, create, false, moving);
+        if (r.ok) r = directories(root + "/info", info, root, create);
+        if (r.ok && files.version.filesystem != info.version.filesystem) return fail(EXDEV, "Trash directories");
+        return r;
+    }
+    std::string metadata(const std::string &path) const {
+        return info.path + path.substr(path.find_last_of('/')) + ".trashinfo";
+    }
+};
+
+void cleanup(const GuardedPath &entry, Result &r, const std::string &payload_path = {}) {
+    int error = EAGAIN;
+    for (int pass = 0; entry.version.filesystem && pass < 8; ++pass) {
+        unsigned long epoch = 0;
+        if (!payload_path.empty()) {
+            // Do not detach a sidecar from a newly arrived Trash entry.
+            epoch = szpont_tree_epoch();
+            struct stat st{};
+            if (!lstat(payload_path.c_str(), &st)) break;
+            if (errno != ENOENT) { error = errno; break; }
+        }
+        if (!szpont_publish_tree(entry.path.c_str(), nullptr, &entry.version, nullptr, epoch)) return;
+        error = errno;
+        if (!epoch || error != EAGAIN || epoch == szpont_tree_epoch()) break;
+    }
+    if (r.ok) r = fail(error, "cleanup");
+    r.cleanup_failed = true;
+    r.detail += "; retained: " + entry.path;
+}
+
+Result sync_folder(const std::string &path) {
+    int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW); });
+    if (fd < 0) return fail(errno, "open folder for sync");
+    auto r = ok();
+    flush(fd, r);
+    finish(fd, r);
     return r;
 }
 
-static Result commit_remove(Progress &progress, RemovePlan plan) {
-    if (!plan || plan->tree.empty()) return fail(EINVAL, "invalid removal plan");
-    Tree tree;
-    tree.swap(plan->tree);
-    progress.total_entries = tree.size();
-    progress.total_bytes = plan->bytes;
-    progress.phase = Phase::Verifying;
-    return erase(progress, tree, plan->path, false, {}, &plan->directory);
+Result write_info(int fd, GuardedPath &info, const std::string &data) {
+    Result r = ok();
+    if (fversion(fd, &info.version)) r = fail(errno, "identify metadata");
+    else if (info.version.changes) { info.version = {}; r = fail(EAGAIN, "metadata changed"); }
+    for (size_t offset = 0; r.ok && offset < data.size();) {
+        auto n = retry([&] { return write(fd, data.data() + offset, data.size() - offset); });
+        if (n <= 0) { r = fail(n ? errno : EIO, "write metadata"); break; }
+        offset += n;
+        ++info.version.changes;
+    }
+    flush(fd, r);
+    if (r.ok) r = check(info.path, info.version, fd);
+    finish(fd, r);
+    return r.ok ? sync_folder(parent_of(info.path)) : r;
 }
+
+// The epoch binds the source directory and sidecar checks to the kernel's
+// no-replace rename. Never fall back to copy/unlink across filesystems.
+Result relocate(Progress &progress, const Request &req, const GuardedPath &info,
+                const GuardedPath &parent, const std::string &destination) {
+    if (req.version.filesystem != parent.version.filesystem) return fail(EXDEV, "atomic move");
+    progress.phase = Phase::Verifying;
+    for (int pass = 0; pass < 8; ++pass) {
+        auto epoch = szpont_tree_epoch();
+        GuardedPath from, to, records;
+        auto r = directories(parent_of(req.source), from, req.destination);
+        if (r.ok) r = directories(parent.path, to, req.destination);
+        if (r.ok) r = directories(parent_of(info.path), records, req.destination);
+        if (r.ok) r = check(info.path, info.version);
+        if (!r.ok) return r;
+        if (!same(from.version, req.directory) || !same(to.version, parent.version)) return fail(EAGAIN, "folder changed");
+        if (!progress.commit()) return cancelled();
+        progress.phase = Phase::Publishing;
+        if (!szpont_publish_tree(req.source.c_str(), destination.c_str(), &req.version, &parent.version, epoch)) {
+            r = sync_folder(to.path);
+            if (r.ok) r = sync_folder(from.path);
+            r.published = true;
+            return r;
+        }
+        int error = errno;
+        if (error == EAGAIN && epoch != szpont_tree_epoch()) continue;
+        r = fail(error, "move item");
+        if (!r.conflict && !check(req.source, req.version).ok) {
+            // I/O errors can follow the actual rename. Keep the recovery record.
+            r.published = check(destination, req.version).ok;
+            r.cleanup_failed = true;
+            r.detail += "; metadata retained";
+        }
+        return r;
+    }
+    return fail(EAGAIN, "filesystem busy");
+}
+
+Result move_to_trash(Progress &progress, const Request &req, const Trash &trash) {
+    if (!fits(req.source) || req.source.front() != '/' || inside(req.source, trash.root) || inside(trash.root, req.source))
+        return fail(EINVAL, "cannot trash this path");
+    if (req.version.filesystem != trash.files.version.filesystem) return fail(EXDEV, "Trash is on another filesystem");
+    time_t now = time(nullptr);
+    struct tm local{};
+    char date[32];
+    if (now == (time_t)-1 || !localtime_r(&now, &local) ||
+        !strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &local)) return fail(EIO, "deletion time");
+    auto data = "[Trash Info]\nPath=" + encode_path(req.source) + "\nDeletionDate=" + date + "\n";
+    auto name = req.source.substr(req.source.find_last_of('/') + 1);
+    const size_t overhead = trash.info.path.size() + 1 + strlen(".trashinfo");
+    if (overhead >= 255) return fail(ENAMETOOLONG, "Trash path");
+    const size_t limit = std::min<size_t>(127 - strlen(".trashinfo"), 255 - overhead);
+    for (unsigned n = 0; n < 10000; ++n) {
+        if (progress.cancelled()) return cancelled();
+        auto suffix = n ? "." + std::to_string(n) : std::string{};
+        if (suffix.size() >= limit) break;
+        size_t len = std::min(name.size(), limit - suffix.size());
+        while (len && len < name.size() && (name[len] & 0xc0) == 0x80) --len;
+        auto dst = trash.files.path + "/" + name.substr(0, len) + suffix;
+        GuardedPath info{trash.metadata(dst)};
+        if (!fits(dst) || !fits(info.path)) return fail(ENAMETOOLONG, "Trash entry");
+        struct stat st{};
+        if (!lstat(dst.c_str(), &st)) continue;
+        if (errno != ENOENT) return fail(errno, "check Trash entry");
+        int fd = open(info.path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST || errno == ELOOP) continue;
+            return fail(errno, "reserve Trash name");
+        }
+        auto r = write_info(fd, info, data);
+        if (r.ok) r = relocate(progress, req, info, trash.files, dst);
+        if (!r.published && !r.cleanup_failed) cleanup(info, r, dst);
+        return r;
+    }
+    return fail(EEXIST, "no free Trash name");
+}
+
+} // namespace
+
+struct Removal {
+    GuardedPath info, parent;
+    std::string original;
+    Tree tree;
+    std::vector<GuardedPath> records;
+    size_t bytes{};
+};
+
+namespace {
+
+Result read_info(GuardedPath &info, std::string &original) {
+    if (!fits(info.path)) return fail(ENAMETOOLONG, "metadata path");
+    struct stat st{};
+    if (lstat(info.path.c_str(), &st)) return fail(errno, "inspect metadata");
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0022))
+        return fail(EACCES, "unsafe Trash metadata");
+    int fd = open(info.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return fail(errno, "open metadata");
+    Result r = ok();
+    if (fversion(fd, &info.version) || fstat(fd, &st)) r = fail(errno, "identify metadata");
+    else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0022))
+        r = fail(EACCES, "unsafe Trash metadata");
+    char buf[4096];
+    size_t size = 0;
+    while (r.ok && size < sizeof(buf)) {
+        auto n = retry([&] { return read(fd, buf + size, sizeof(buf) - size); });
+        if (n < 0) r = fail(errno, "read metadata");
+        if (n <= 0) break;
+        size += n;
+    }
+    if (r.ok) r = check(info.path, info.version);
+    finish(fd, r);
+    if (!r.ok) return r;
+    if (size == sizeof(buf) || memchr(buf, 0, size)) return fail(EINVAL, "invalid metadata");
+    std::string text(buf, size), date;
+    for (size_t offset = 0; offset < size;) {
+        auto end = text.find('\n', offset);
+        auto line = text.substr(offset, end - offset);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!offset) {
+            if (line != "[Trash Info]") return fail(EINVAL, "missing Trash Info header");
+        } else if (line.rfind("Path=", 0) == 0) {
+            if (!decode_path(line.substr(5), original)) return fail(EINVAL, "invalid original path");
+        } else if (line.rfind("DeletionDate=", 0) == 0) {
+            if (!date.empty()) return fail(EINVAL, "duplicate deletion date");
+            date = line.substr(13);
+        } else if (!line.empty() && line.front() == '[') break;
+        if (end == std::string::npos) break;
+        offset = end + 1;
+    }
+    if (!fits(original) || date.size() != 19) return fail(EINVAL, "incomplete Trash metadata");
+    for (size_t i = 0; i < date.size(); ++i) {
+        char pattern = "0000-00-00T00:00:00"[i];
+        if (pattern == '0' ? date[i] < '0' || date[i] > '9' : date[i] != pattern)
+            return fail(EINVAL, "invalid deletion date");
+    }
+    return ok();
+}
+
+Result prepare_restore(Request &req, const Trash &trash) {
+    auto plan = std::make_shared<Removal>();
+    plan->info.path = trash.metadata(req.source);
+    auto r = read_info(plan->info, plan->original);
+    if (!r.ok) return r;
+    if (inside(plan->original, trash.root) || inside(trash.root, plan->original)) return fail(EINVAL, "invalid restore location");
+    r = directories(parent_of(plan->original), plan->parent, {}, false, true);
+    if (!r.ok) return r;
+    if (plan->parent.version.filesystem != req.version.filesystem) return fail(EXDEV, "restore location");
+    struct stat st{};
+    if (!lstat(plan->original.c_str(), &st)) return fail(EEXIST, plan->original.c_str());
+    if (errno != ENOENT) return fail(errno, "inspect restore location");
+    r.detail = plan->original;
+    req.plan = std::move(plan);
+    return r;
+}
+
+Result restore(Progress &progress, const Request &req) {
+    const auto &plan = *req.plan;
+    GuardedPath parent;
+    auto r = directories(plan.parent.path, parent);
+    if (r.ok && !same(parent.version, plan.parent.version)) r = fail(EAGAIN, "restore location changed");
+    if (r.ok) r = check(plan.info.path, plan.info.version);
+    std::vector<GuardedPath> created;
+    auto folder = parent_of(plan.original);
+    while (r.ok && parent.path != folder) {
+        if (progress.cancelled()) { r = cancelled(); break; }
+        auto end = folder.find('/', parent.path.size() + 1);
+        GuardedPath child{folder.substr(0, end)};
+        r = check(parent.path, parent.version);
+        if (!r.ok) break;
+        if (szpont_stage(child.path.c_str(), nullptr, &child.version)) {
+            r = fail(errno, "recreate original folder");
+            break;
+        }
+        if (!created.empty()) ++created.back().version.changes;
+        created.push_back(child);
+        ++parent.version.changes;
+        r = check(parent.path, parent.version);
+        parent = child;
+    }
+    if (r.ok) r = relocate(progress, req, plan.info, parent, plan.original);
+    if (r.ok) {
+        cleanup(plan.info, r, req.source);
+        if (r.ok) r = sync_folder(parent_of(plan.info.path));
+        r.published = true;
+        if (r.ok) r.detail = "Restored to " + plan.original;
+    } else if (!r.published) {
+        progress.phase = Phase::Cleanup;
+        while (!created.empty()) {
+            cleanup(created.back(), r);
+            if (r.cleanup_failed) break;
+            created.pop_back();
+            if (!created.empty()) ++created.back().version.changes;
+        }
+    }
+    return r;
+}
+
+Result prepare_empty(Progress &progress, Request &req, const Trash &trash) {
+    auto plan = std::make_shared<Removal>();
+    auto r = directories(trash.root, plan->parent, trash.root);
+    if (r.ok) r = snapshot(progress, plan->tree, trash.files.path);
+    if (!r.ok) return r;
+    if (!same(plan->tree.front().source, req.directory)) return fail(EAGAIN, "Trash changed");
+    for (const auto &entry : plan->tree) {
+        if (entry.suffix.empty() || entry.parent) continue;
+        if (progress.cancelled()) return cancelled();
+        GuardedPath record{trash.metadata(entry.suffix)};
+        if (!fits(record.path)) return fail(ENAMETOOLONG, "metadata path");
+        if (szpont_lversion(record.path.c_str(), &record.version)) {
+            if (errno == ENOENT) continue; // orphaned payload, still visible in Trash
+            return fail(errno, "inspect Trash metadata");
+        }
+        struct stat st{};
+        if (lstat(record.path.c_str(), &st)) return fail(errno, "inspect Trash metadata");
+        if (!S_ISREG(st.st_mode)) return fail(EINVAL, "unexpected Trash metadata");
+        plan->records.push_back(record);
+    }
+    plan->bytes = progress.total_bytes;
+    r.detail = std::to_string(plan->tree.size() - 1);
+    req.plan = std::move(plan);
+    return r;
+}
+
+Result empty_trash(Progress &progress, Removal &plan, const Trash &trash) {
+    if (plan.tree.empty()) return fail(EINVAL, "missing Trash snapshot");
+    progress.total_entries = plan.tree.size() - 1;
+    progress.total_bytes = plan.bytes;
+    progress.phase = Phase::Verifying;
+    for (const auto &record : plan.records) {
+        if (progress.cancelled()) return cancelled();
+        auto r = check(record.path, record.version);
+        if (!r.ok) return r;
+    }
+    auto r = erase(progress, plan.tree, trash.files.path, false, {}, &plan.parent.version, true);
+    if (!r.ok && !r.partial) return r;
+    progress.phase = Phase::Cleanup;
+    auto synced = sync_folder(trash.files.path);
+    if (!synced.ok) { synced.partial = true; return synced; }
+    for (const auto &record : plan.records) {
+        auto name = record.path.substr(trash.info.path.size());
+        name.resize(name.size() - strlen(".trashinfo"));
+        struct stat st{};
+        auto path = trash.files.path + name;
+        if (r.partial && !lstat(path.c_str(), &st)) continue;
+        cleanup(record, r, path);
+    }
+    if (r.ok) r = sync_folder(trash.info.path);
+    if (!r.ok) r.partial = true;
+    return r;
+}
+
+Result trash_operation(Progress &progress, Request &req) {
+    Trash trash{req.destination, {}, {}};
+    bool moving = req.operation == Operation::Trash;
+    if (progress.cancelled()) return cancelled();
+    auto r = trash.open(moving || req.operation == Operation::OpenTrash, moving ? &req : nullptr);
+    if (!r.ok || req.operation == Operation::OpenTrash) return r;
+    if (moving) return move_to_trash(progress, req, trash);
+    if (!same(req.directory, trash.files.version)) return fail(EAGAIN, "Trash changed");
+    if (req.operation == Operation::PrepareEmpty) return prepare_empty(progress, req, trash);
+    if (req.operation == Operation::Empty && req.plan) return empty_trash(progress, *req.plan, trash);
+    if (parent_of(req.source) != trash.files.path || !fits(req.source)) return fail(EINVAL, "invalid Trash entry");
+    r = check(req.source, req.version);
+    if (!r.ok) return r;
+    if (req.operation == Operation::PrepareRestore) return prepare_restore(req, trash);
+    if (req.operation == Operation::Restore && req.plan && !req.plan->original.empty()) return restore(progress, req);
+    return fail(EINVAL, "invalid Trash operation");
+}
+
+} // namespace
 
 Executor::~Executor() {
     if (active_) {
@@ -501,13 +888,10 @@ void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     auto &request = job.request_;
     auto &progress = job.progress_;
-    if (request.operation == Operation::PrepareDelete)
-        job.result_ = prepare_remove(progress, request.source, request.version, request.directory, request.plan);
-    else if (request.operation == Operation::Delete)
-        job.result_ = commit_remove(progress, std::move(request.plan));
-    else
+    if (request.operation == Operation::Copy || request.operation == Operation::Move || request.operation == Operation::Rename)
         job.result_ = transfer(progress, request.source, request.destination,
                                {request.version, request.directory, request.operation != Operation::Copy});
+    else job.result_ = trash_operation(progress, request);
     progress.phase = Phase::Finished;
     return nullptr;
 }
@@ -517,7 +901,7 @@ Result Executor::join(RemovePlan &plan) {
     pthread_join(worker_, nullptr);
     active_ = false;
     plan = std::move(request_.plan);
-    if (plan && progress_.cancelled()) return cancelled();
+    if (result_.ok && progress_.cancelled()) return cancelled();
     return std::move(result_);
 }
 

@@ -85,6 +85,10 @@ private:
     void toggle_new_folder(bool show);
     void create_folder();
     void prompt_delete_selected();
+    void prompt_trash_action(bool empty);
+    void run_trash_action(FileOperations::Request request);
+    bool in_trash() const { return current_path_ == trash_root_ + "/files"; }
+    bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
     void paste_clipboard(const std::string &name = {});
     void begin_name_edit(const FileItem *item = nullptr, bool paste = false);
@@ -97,6 +101,7 @@ private:
     std::string expand_user_path(const std::string &raw) const;
 
     std::string home_dir_;
+    std::string trash_root_;
     std::string current_path_;
     std::string error_;
     std::vector<std::string> history_;
@@ -124,6 +129,9 @@ private:
     std::shared_ptr<SzpontUI::Button> copy_btn_{std::make_shared<SzpontUI::Button>("Copy")};
     std::shared_ptr<SzpontUI::Button> cut_btn_{std::make_shared<SzpontUI::Button>("Cut")};
     std::shared_ptr<SzpontUI::Button> paste_btn_{std::make_shared<SzpontUI::Button>("Paste")};
+    std::shared_ptr<SzpontUI::Button> trash_btn_{std::make_shared<SzpontUI::Button>("Trash")};
+    std::shared_ptr<SzpontUI::Button> restore_btn_{std::make_shared<SzpontUI::Button>("Restore")};
+    std::shared_ptr<SzpontUI::Button> empty_btn_{std::make_shared<SzpontUI::Button>("Empty Trash")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
     std::shared_ptr<AppChooser> chooser_;
     std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
