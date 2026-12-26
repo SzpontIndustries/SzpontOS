@@ -482,13 +482,34 @@ void SzponterWindow::setup_xdg_places() {
     if (home_dir_ != "/") {
         shortcuts_.push_back({"Filesystem", "/", ":folder"});
     }
+    refresh_trashes(true);
+}
 
+void SzponterWindow::refresh_trashes(bool initial) {
+    auto roots = FileOperations::volume_trashes();
+    if (!initial && roots == volume_trashes_) return;
+    shortcuts_.resize(shortcuts_.size() - volume_trashes_.size());
+    volume_trashes_ = std::move(roots);
+    for (const auto &root : volume_trashes_) {
+        auto volume = FileOperations::trash_volume(root);
+        auto label = "Trash: " + volume;
+        if (root.find("/.Trash/") != std::string::npos) label += " (shared site)";
+        shortcuts_.push_back({label, root + "/files", ":folder"});
+    }
     std::vector<ListEntry> place_entries;
     place_entries.reserve(shortcuts_.size());
     for (const auto &item : shortcuts_) {
         place_entries.push_back({item.label, {}, item.icon});
     }
     places_->set_entries(std::move(place_entries));
+    if (!initial) restore_location();
+}
+
+std::string SzponterWindow::trash_for(const std::string &path) const {
+    if (path.size() <= 6 || path.compare(path.size() - 6, 6, "/files")) return {};
+    auto root = path.substr(0, path.size() - 6);
+    if (root == trash_root_ || !FileOperations::trash_volume(root).empty()) return root;
+    return {};
 }
 
 std::string SzponterWindow::expand_user_path(const std::string &raw) const {
@@ -513,11 +534,13 @@ void SzponterWindow::navigate_to(const std::string &path) {
             if (current) load_directory(path);
         });
     }
-    load_directory(resolve_path(path));
+    // A volume shortcut must be validated at its exact mount path, even if
+    // a component was replaced by a symlink since discovery.
+    load_directory(trash_for(path).empty() ? resolve_path(path) : path);
 }
 
 bool SzponterWindow::protected_path(const std::string &path) const {
-    return path == trash_root_ || path.rfind(trash_root_ + "/", 0) == 0;
+    return path == trash_root_ || path.rfind(trash_root_ + "/", 0) == 0 || FileOperations::reserved_trash_path(path);
 }
 
 std::string SzponterWindow::resolve_path(const std::string &path) const {
@@ -554,13 +577,14 @@ void SzponterWindow::navigation_state() {
 
 struct SzponterWindow::Scan {
     std::string target;
+    std::string trash;
     unsigned long generation{}, navigation{};
     DIR *dir{};
     std::vector<FileItem> entries;
     file_version_t version{};
     int error{};
 
-    explicit Scan(const std::string &path) : target(path) {
+    Scan(const std::string &path, std::string root) : target(path), trash(std::move(root)) {
         do { dir = opendir(target.c_str()); } while (!dir && errno == EINTR);
         if (!dir) error = errno;
         else if (fversion(dirfd(dir), &version)) {
@@ -571,6 +595,7 @@ struct SzponterWindow::Scan {
             version.inode = st.st_ino;
             version.generation = st.st_dev;
         }
+        if (!error && !trash.empty()) error = FileOperations::validate_trash(trash, version).error;
     }
     ~Scan() { if (dir) closedir(dir); }
 
@@ -588,6 +613,7 @@ struct SzponterWindow::Scan {
                 if (!directory_version(target, after)) error = errno;
                 else if (!same_object(version, after)) error = ENOENT;
                 else if (!same_version(version, after)) error = EAGAIN;
+                else if (!trash.empty()) error = FileOperations::validate_trash(trash, after).error;
             } else if (!error) {
                 struct stat st{};
                 if (stat(target.c_str(), &st)) error = errno;
@@ -624,6 +650,8 @@ struct SzponterWindow::Scan {
         FileType ftype = broken ? FileType::Other : file_type(name, eff.st_mode);
         entries.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
                           !name.empty() && name.front() == '.', is_sym, broken, id});
+        if (!trash.empty() && id.filesystem == version.filesystem)
+            entries.back().original = FileOperations::original_path(trash, name, version.filesystem);
         return true;
     }
 };
@@ -675,6 +703,7 @@ void SzponterWindow::start_monitor(int fd) {
     });
     poll_timer_ = app->set_interval(1500, [this, epoch] {
         if (epoch != monitor_epoch_) return;
+        refresh_trashes();
         file_version_t now{};
         if (!unavailable_ && directory_.filesystem &&
             (!directory_version(current_path_, now) || !same_object(directory_, now))) {
@@ -769,7 +798,7 @@ void SzponterWindow::schedule_scan() {
                 start_monitor(fd);
             }
         }
-        scan_ = std::make_unique<Scan>(target);
+        scan_ = std::make_unique<Scan>(target, trash_for(target));
         // Re-arming the watch above advances the generation in cancel_scan().
         scan_->generation = scan_generation_;
         scan_->navigation = navigation;
@@ -788,7 +817,8 @@ void SzponterWindow::scan_slice() {
             return;
         }
         if (completed->target != current_path_) return;
-        if (!unavailable_ && (completed->error ? !current_directory() : !same_object(directory_, completed->version))) {
+        if (!unavailable_ && ((completed->error && completed->error != EAGAIN && !completed->trash.empty()) ||
+            (completed->error ? !current_directory() : !same_object(directory_, completed->version)))) {
             unavailable();
             return;
         }
@@ -877,7 +907,7 @@ void SzponterWindow::begin_navigation(int delay) {
         batch_timer_ = 0;
         auto &next = *request_;
         next.candidate = watch_directory(next.target);
-        scan_ = std::make_unique<Scan>(next.target);
+        scan_ = std::make_unique<Scan>(next.target, trash_for(next.target));
         scan_->generation = generation;
         scan_->navigation = navigation;
         if (!scan_->error) {
@@ -944,7 +974,10 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     restore_location();
     std::string label;
     if (current_path_ == "/") label = "Filesystem";
-    else if (in_trash()) label = "Trash";
+    else if (in_trash()) {
+        auto volume = FileOperations::trash_volume(trash_for(current_path_));
+        label = volume.empty() ? "Trash" : "Trash: " + volume;
+    }
     else if (current_path_ == home_dir_) label = "Home";
     else label = current_path_.substr(current_path_.find_last_of('/') + 1);
     set_title(label + " — Szponter");
@@ -970,15 +1003,17 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
     visible_.clear();
     hidden_count_ = 0;
     auto query = lower(trim(search_->text()));
+    bool trash = in_trash();
     int target_sel = -1;
 
     for (size_t i = 0; i < files_.size(); ++i) {
         const auto &entry = files_[i];
-        if (!show_hidden_ && entry.is_hidden && !in_trash()) {
+        if (!show_hidden_ && entry.is_hidden && !trash) {
             ++hidden_count_;
             continue;
         }
-        if (!query.empty() && lower(entry.name).find(query) == std::string::npos) continue;
+        if (!query.empty() && lower(entry.name).find(query) == std::string::npos &&
+            lower(entry.original).find(query) == std::string::npos) continue;
 
         std::string icon = ":file";
         std::string detail = entry.broken_symlink ? "Broken link" : file_size(entry.size);
@@ -996,6 +1031,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         if (!select_name.empty() && entry.name == select_name) {
             target_sel = static_cast<int>(rows.size());
         }
+        if (trash) detail = entry.original.empty() ? "Original location unavailable" : entry.original;
         rows.push_back({entry.name, detail, icon});
         visible_.push_back(i);
     }
@@ -1450,19 +1486,20 @@ void SzponterWindow::prompt_trash_action(bool empty) {
         if (!selected_item(item)) return paste_status("Select an item to restore.");
         if (!capture_selection(item, target)) return;
     }
-    start_operation({empty ? Operation::PrepareEmpty : Operation::PrepareRestore, target.path, trash_root_, target.source, target.directory},
-        [this, target, empty](auto result, auto plan, bool current) {
+    auto root = trash_for(current_path_);
+    start_operation({empty ? Operation::PrepareEmpty : Operation::PrepareRestore, target.path, root, target.source, target.directory},
+        [this, target, empty, root](auto result, auto plan, bool current) {
             if (!result.ok) {
                 if (current && result.conflict) schedule_scan();
                 return paste_status((empty ? "Cannot empty Trash: " : "Cannot restore: ") + result.detail);
             }
             if (!current || chooser_->is_visible() || dialog_->is_visible()) return;
-            auto message = empty ? "Permanently delete all " + result.detail + " items, including hidden and filtered files?"
+            auto message = empty ? "Permanently delete all " + result.detail + " items from " + root + ", including hidden files?"
                                  : "Restore to \"" + result.detail + "\"? Missing folders will be created.";
             dialog_->present(empty ? "Empty Trash?" : "Restore item?", message, empty ? "Empty" : "Restore",
-                [this, target, plan, empty] {
+                [this, target, plan, empty, root] {
                     if (target.navigation != navigation_ || request_) return paste_status("Trash view changed. Operation cancelled.");
-                    run_trash_action({empty ? Operation::Empty : Operation::Restore, target.path, trash_root_,
+                    run_trash_action({empty ? Operation::Empty : Operation::Restore, target.path, root,
                                       target.source, target.directory, plan});
                 });
         });
@@ -1472,8 +1509,8 @@ void SzponterWindow::run_trash_action(FileOperations::Request request) {
     auto operation = request.operation;
     start_operation(std::move(request), [this, operation](auto result, auto, bool current) {
         std::string message;
-        if (result.ok) message = operation == Operation::Trash ? "Moved to Trash." :
-                                 operation == Operation::Empty ? "Trash emptied." : result.detail;
+        if (operation == Operation::Trash) refresh_trashes();
+        if (result.ok) message = operation == Operation::Empty ? "Trash emptied." : result.detail;
         else if (result.partial) message = "Trash partially emptied: " + result.detail;
         else if (result.published) message = "Item moved with errors: " + result.detail;
         else if (result.conflict) message = "Conflict: " + result.detail;

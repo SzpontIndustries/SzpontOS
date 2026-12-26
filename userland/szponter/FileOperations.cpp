@@ -513,7 +513,7 @@ Result directories(const std::string &path, GuardedPath &last, const std::string
         }
         if (!S_ISDIR(st.st_mode)) return fail(S_ISLNK(st.st_mode) ? ELOOP : ENOTDIR, "directory component");
         if (!private_root.empty() && inside(prefix, private_root) &&
-            (st.st_uid != geteuid() || (st.st_mode & 0077))) return fail(EACCES, "Trash must be private");
+            (st.st_uid != geteuid() || (st.st_mode & 0777) != 0700)) return fail(EACCES, "Trash must be private");
         last.path = prefix;
         if (end == std::string::npos) break;
         pos = end + 1;
@@ -522,20 +522,103 @@ Result directories(const std::string &path, GuardedPath &last, const std::string
     return ok();
 }
 
+// VFS instance IDs are valid for one mount only. Walk upwards from the
+// source parent, never through the selected item (which may be a symlink).
+Result mount_root(std::string path, unsigned long filesystem, std::string &volume) {
+    while (path != "/") {
+        auto parent = parent_of(path);
+        file_version_t id{};
+        if (szpont_lversion(parent.c_str(), &id)) {
+            if (errno == ENOTSUP) break;
+            return fail(errno, "identify volume");
+        }
+        if (id.filesystem != filesystem) break;
+        path = parent;
+    }
+    volume = path;
+    return ok();
+}
+
+std::string local_root(const std::string &volume, bool shared) {
+    return (volume == "/" ? "" : volume) + std::string(shared ? "/.Trash/" : "/.Trash-") + std::to_string(geteuid());
+}
+
+Result check_volume(const std::string &path, unsigned long filesystem, bool shared = false) {
+    GuardedPath dir;
+    auto r = directories(path, dir);
+    if (!r.ok) return r;
+    if (dir.version.filesystem != filesystem) return fail(EXDEV, "Trash volume changed");
+    if (shared) {
+        struct stat st{};
+        if (lstat(path.c_str(), &st)) return fail(errno, "inspect shared Trash");
+        if (!S_ISDIR(st.st_mode) || !(st.st_mode & S_ISVTX) || (st.st_uid && st.st_uid != geteuid()))
+            return fail(EACCES, "unsafe shared Trash");
+    }
+    return ok();
+}
+
 struct Trash {
     std::string root;
-    GuardedPath files, info;
+    std::string volume = trash_volume(root);
+    GuardedPath files{}, info{};
 
-    Result open(bool create, Request *moving) {
-        auto r = directories(root + "/files", files, root, create, false, moving);
+    Result open(bool create, unsigned long filesystem, Request *moving = nullptr) {
+        if (!volume.empty()) {
+            auto r = check_volume(volume, filesystem);
+            if (!r.ok) return r;
+            std::string actual;
+            r = mount_root(volume, filesystem, actual);
+            if (!r.ok) return r;
+            if (actual != volume) return fail(EXDEV, "volume no longer mounted");
+            if (root == local_root(volume, true)) {
+                r = check_volume(parent_of(root), filesystem, true);
+                if (!r.ok) return r;
+            }
+        }
+        GuardedPath base;
+        auto r = directories(root, base, root, create, false, moving);
+        if (!r.ok) return r;
+        if (filesystem && base.version.filesystem != filesystem) return fail(EXDEV, "Trash root changed");
+        r = directories(root + "/files", files, root, create);
         if (r.ok) r = directories(root + "/info", info, root, create);
-        if (r.ok && files.version.filesystem != info.version.filesystem) return fail(EXDEV, "Trash directories");
+        if (r.ok && (files.version.filesystem != base.version.filesystem || info.version.filesystem != base.version.filesystem))
+            return fail(EXDEV, "Trash directories");
         return r;
     }
     std::string metadata(const std::string &path) const {
         return info.path + path.substr(path.find_last_of('/')) + ".trashinfo";
     }
 };
+
+Result select_trash(Request &req, Trash &trash) {
+    GuardedPath source, home;
+    auto r = directories(parent_of(req.source), source);
+    if (!r.ok) return r;
+    if (!same(source.version, req.directory) || source.version.filesystem != req.version.filesystem)
+        return fail(EAGAIN, "source volume changed");
+    r = check(req.source, req.version);
+    if (!r.ok) return r;
+    if (reserved_trash_path(req.source) || inside(req.source, trash.root) || inside(trash.root, req.source))
+        return fail(EINVAL, "cannot move Trash");
+    auto fs = req.version.filesystem;
+    r = directories(parent_of(trash.root), home, {}, false, true);
+    if (r.ok && home.version.filesystem == fs) return trash.open(true, fs, &req);
+
+    std::string volume;
+    r = mount_root(source.path, fs, volume);
+    if (!r.ok) return r;
+    for (bool shared : {true, false}) {
+        trash = Trash{local_root(volume, shared)};
+        r = trash.open(true, fs, &req);
+        if (r.ok) {
+            req.destination = trash.root;
+            return r;
+        }
+        if (r.error == EROFS || r.error == EIO) break;
+    }
+    r.detail = "No safe Trash on " + volume + ": " + r.detail;
+    return r;
+}
 
 void cleanup(const GuardedPath &entry, Result &r, const std::string &payload_path = {}) {
     int error = EAGAIN;
@@ -566,10 +649,21 @@ Result sync_folder(const std::string &path) {
     return r;
 }
 
-Result write_info(int fd, GuardedPath &info, const std::string &data) {
+Result write_info(int fd, GuardedPath &info, const std::string &data, const Trash &trash) {
     Result r = ok();
-    if (fversion(fd, &info.version)) r = fail(errno, "identify metadata");
-    else if (info.version.changes) { info.version = {}; r = fail(EAGAIN, "metadata changed"); }
+    struct stat st{};
+    if (fversion(fd, &info.version) || fstat(fd, &st)) r = fail(errno, "identify metadata");
+    else if (info.version.changes || info.version.filesystem != trash.info.version.filesystem || !S_ISREG(st.st_mode) ||
+             st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077)) {
+        info.version = {};
+        r = fail(EAGAIN, "metadata changed");
+    }
+    // O_NOFOLLOW covers only the leaf. Before writing the original path,
+    // verify that the reservation landed in the inspected private directory.
+    auto parent = trash.info.version;
+    ++parent.changes;
+    if (r.ok) r = check(trash.info.path, parent);
+    if (r.ok) r = check(info.path, info.version);
     for (size_t offset = 0; r.ok && offset < data.size();) {
         auto n = retry([&] { return write(fd, data.data() + offset, data.size() - offset); });
         if (n <= 0) { r = fail(n ? errno : EIO, "write metadata"); break; }
@@ -594,6 +688,9 @@ Result relocate(Progress &progress, const Request &req, const GuardedPath &info,
         auto r = directories(parent_of(req.source), from, req.destination);
         if (r.ok) r = directories(parent.path, to, req.destination);
         if (r.ok) r = directories(parent_of(info.path), records, req.destination);
+        auto volume = trash_volume(req.destination);
+        if (r.ok && !volume.empty() && req.destination == local_root(volume, true))
+            r = check_volume(parent_of(req.destination), req.version.filesystem, true);
         if (r.ok) r = check(info.path, info.version);
         if (!r.ok) return r;
         if (!same(from.version, req.directory) || !same(to.version, parent.version)) return fail(EAGAIN, "folder changed");
@@ -608,11 +705,11 @@ Result relocate(Progress &progress, const Request &req, const GuardedPath &info,
         int error = errno;
         if (error == EAGAIN && epoch != szpont_tree_epoch()) continue;
         r = fail(error, "move item");
-        if (!r.conflict && !check(req.source, req.version).ok) {
+        if (!check(req.source, req.version).ok) {
             // I/O errors can follow the actual rename. Keep the recovery record.
             r.published = check(destination, req.version).ok;
             r.cleanup_failed = true;
-            r.detail += "; metadata retained";
+            r.detail += "; check " + destination + "; recovery record: " + info.path;
         }
         return r;
     }
@@ -628,7 +725,8 @@ Result move_to_trash(Progress &progress, const Request &req, const Trash &trash)
     char date[32];
     if (now == (time_t)-1 || !localtime_r(&now, &local) ||
         !strftime(date, sizeof(date), "%Y-%m-%dT%H:%M:%S", &local)) return fail(EIO, "deletion time");
-    auto data = "[Trash Info]\nPath=" + encode_path(req.source) + "\nDeletionDate=" + date + "\n";
+    auto original = trash.volume.empty() ? req.source : req.source.substr(trash.volume == "/" ? 1 : trash.volume.size() + 1);
+    auto data = "[Trash Info]\nPath=" + encode_path(original) + "\nDeletionDate=" + date + "\n";
     auto name = req.source.substr(req.source.find_last_of('/') + 1);
     const size_t overhead = trash.info.path.size() + 1 + strlen(".trashinfo");
     if (overhead >= 255) return fail(ENAMETOOLONG, "Trash path");
@@ -650,9 +748,11 @@ Result move_to_trash(Progress &progress, const Request &req, const Trash &trash)
             if (errno == EEXIST || errno == ELOOP) continue;
             return fail(errno, "reserve Trash name");
         }
-        auto r = write_info(fd, info, data);
+        auto r = write_info(fd, info, data, trash);
         if (r.ok) r = relocate(progress, req, info, trash.files, dst);
         if (!r.published && !r.cleanup_failed) cleanup(info, r, dst);
+        if (r.ok) r.detail = "Moved to Trash: " + trash.root;
+        else if (r.published && !r.cleanup_failed) r.detail += "; recovery record: " + info.path;
         return r;
     }
     return fail(EEXIST, "no free Trash name");
@@ -670,7 +770,7 @@ struct Removal {
 
 namespace {
 
-Result read_info(GuardedPath &info, std::string &original) {
+Result read_info(GuardedPath &info, std::string &original, const std::string &volume, unsigned long filesystem) {
     if (!fits(info.path)) return fail(ENAMETOOLONG, "metadata path");
     struct stat st{};
     if (lstat(info.path.c_str(), &st)) return fail(errno, "inspect metadata");
@@ -680,7 +780,8 @@ Result read_info(GuardedPath &info, std::string &original) {
     if (fd < 0) return fail(errno, "open metadata");
     Result r = ok();
     if (fversion(fd, &info.version) || fstat(fd, &st)) r = fail(errno, "identify metadata");
-    else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0022))
+    else if (info.version.filesystem != filesystem || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+             st.st_nlink != 1 || (st.st_mode & 0022))
         r = fail(EACCES, "unsafe Trash metadata");
     char buf[4096];
     size_t size = 0;
@@ -702,7 +803,11 @@ Result read_info(GuardedPath &info, std::string &original) {
         if (!offset) {
             if (line != "[Trash Info]") return fail(EINVAL, "missing Trash Info header");
         } else if (line.rfind("Path=", 0) == 0) {
-            if (!decode_path(line.substr(5), original)) return fail(EINVAL, "invalid original path");
+            auto encoded = line.substr(5);
+            if (!volume.empty() && !encoded.empty() && encoded.front() != '/')
+                encoded = (volume == "/" ? "" : encode_path(volume)) + "/" + encoded;
+            if (!decode_path(encoded, original) || (!volume.empty() && volume != "/" && !inside(original, volume)))
+                return fail(EINVAL, "invalid original path");
         } else if (line.rfind("DeletionDate=", 0) == 0) {
             if (!date.empty()) return fail(EINVAL, "duplicate deletion date");
             date = line.substr(13);
@@ -722,9 +827,10 @@ Result read_info(GuardedPath &info, std::string &original) {
 Result prepare_restore(Request &req, const Trash &trash) {
     auto plan = std::make_shared<Removal>();
     plan->info.path = trash.metadata(req.source);
-    auto r = read_info(plan->info, plan->original);
+    auto r = read_info(plan->info, plan->original, trash.volume, req.version.filesystem);
     if (!r.ok) return r;
-    if (inside(plan->original, trash.root) || inside(trash.root, plan->original)) return fail(EINVAL, "invalid restore location");
+    if (reserved_trash_path(plan->original) || inside(plan->original, trash.root) || inside(trash.root, plan->original))
+        return fail(EINVAL, "invalid restore location");
     r = directories(parent_of(plan->original), plan->parent, {}, false, true);
     if (!r.ok) return r;
     if (plan->parent.version.filesystem != req.version.filesystem) return fail(EXDEV, "restore location");
@@ -785,6 +891,7 @@ Result prepare_empty(Progress &progress, Request &req, const Trash &trash) {
     if (!r.ok) return r;
     if (!same(plan->tree.front().source, req.directory)) return fail(EAGAIN, "Trash changed");
     for (const auto &entry : plan->tree) {
+        if (entry.st.st_uid != geteuid()) return fail(EACCES, "Trash contains another user's files");
         if (entry.suffix.empty() || entry.parent) continue;
         if (progress.cancelled()) return cancelled();
         GuardedPath record{trash.metadata(entry.suffix)};
@@ -795,7 +902,9 @@ Result prepare_empty(Progress &progress, Request &req, const Trash &trash) {
         }
         struct stat st{};
         if (lstat(record.path.c_str(), &st)) return fail(errno, "inspect Trash metadata");
-        if (!S_ISREG(st.st_mode)) return fail(EINVAL, "unexpected Trash metadata");
+        if (record.version.filesystem != req.directory.filesystem || !S_ISREG(st.st_mode) ||
+            st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0022))
+            return fail(EACCES, "unsafe Trash metadata");
         plan->records.push_back(record);
     }
     plan->bytes = progress.total_bytes;
@@ -833,16 +942,30 @@ Result empty_trash(Progress &progress, Removal &plan, const Trash &trash) {
 }
 
 Result trash_operation(Progress &progress, Request &req) {
-    Trash trash{req.destination, {}, {}};
+    Trash trash{req.destination};
     bool moving = req.operation == Operation::Trash;
     if (progress.cancelled()) return cancelled();
-    auto r = trash.open(moving || req.operation == Operation::OpenTrash, moving ? &req : nullptr);
+    // An open directory keeps the selected mount alive through publication,
+    // sync and cleanup. Reject a replacement mounted before this open.
+    struct Pin {
+        int fd{-1};
+        ~Pin() { if (fd >= 0) close(fd); }
+    } pin;
+    if (req.operation != Operation::OpenTrash) {
+        auto path = moving ? parent_of(req.source) : trash.root + "/files";
+        pin.fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (pin.fd < 0) return fail(errno, "open source volume");
+        auto pinned = check(path, req.directory, pin.fd);
+        if (!pinned.ok) return pinned;
+    }
+    auto r = moving ? select_trash(req, trash) : trash.open(req.operation == Operation::OpenTrash && trash.volume.empty(), req.directory.filesystem);
     if (!r.ok || req.operation == Operation::OpenTrash) return r;
     if (moving) return move_to_trash(progress, req, trash);
     if (!same(req.directory, trash.files.version)) return fail(EAGAIN, "Trash changed");
     if (req.operation == Operation::PrepareEmpty) return prepare_empty(progress, req, trash);
     if (req.operation == Operation::Empty && req.plan) return empty_trash(progress, *req.plan, trash);
     if (parent_of(req.source) != trash.files.path || !fits(req.source)) return fail(EINVAL, "invalid Trash entry");
+    if (req.version.filesystem != req.directory.filesystem) return fail(EXDEV, "nested mount");
     r = check(req.source, req.version);
     if (!r.ok) return r;
     if (req.operation == Operation::PrepareRestore) return prepare_restore(req, trash);
@@ -851,6 +974,68 @@ Result trash_operation(Progress &progress, Request &req) {
 }
 
 } // namespace
+
+std::string trash_volume(const std::string &root) {
+    auto parent = parent_of(root);
+    if (root == local_root(parent, false)) return parent;
+    auto top = parent_of(parent);
+    return root == local_root(top, true) ? top : std::string{};
+}
+
+bool reserved_trash_path(const std::string &path) {
+    for (auto pos = path.find("/.Trash"); pos != std::string::npos; pos = path.find("/.Trash", pos + 1)) {
+        auto end = pos + 7;
+        if (end == path.size() || path[end] == '/') return true;
+        if (path[end] == '-' && end + 1 < path.size()) {
+            auto next = path.find_first_not_of("0123456789", end + 1);
+            if (next != end + 1 && (next == std::string::npos || path[next] == '/')) return true;
+        }
+    }
+    return false;
+}
+
+std::vector<std::string> volume_trashes() {
+    std::vector<std::string> roots;
+    FILE *table = fopen("/proc/mounts", "r");
+    if (!table) return roots;
+    // procfs emits unescaped mount paths. Strip the source and the four
+    // fixed trailing fields instead of splitting the path at whitespace.
+    char line[1024];
+    while (fgets(line, sizeof(line), table)) {
+        std::string row(line);
+        auto start = row.find(" /");
+        if (start == std::string::npos) continue;
+        auto end = row.size();
+        for (int i = 0; i < 4 && end != std::string::npos && end > start; ++i)
+            end = row.rfind(' ', end - 1);
+        if (end == std::string::npos || end <= start + 1) continue;
+        auto volume = row.substr(start + 1, end - start - 1);
+        file_version_t id{};
+        if (volume.empty() || volume.front() != '/' || szpont_lversion(volume.c_str(), &id) || !id.filesystem) continue;
+        // Both may contain entries if the administrator added .Trash later.
+        for (bool shared : {true, false}) {
+            Trash trash{local_root(volume, shared)};
+            struct stat st{};
+            if (!lstat(trash.root.c_str(), &st) && trash.open(false, id.filesystem).ok) roots.push_back(trash.root);
+        }
+    }
+    fclose(table);
+    return roots;
+}
+
+Result validate_trash(const std::string &root, const file_version_t &files) {
+    Trash trash{root};
+    auto r = trash.open(false, files.filesystem);
+    if (r.ok && !same(files, trash.files.version)) return fail(EAGAIN, "Trash changed");
+    return r;
+}
+
+std::string original_path(const std::string &root, const std::string &name, unsigned long filesystem) {
+    GuardedPath record{root + "/info/" + name + ".trashinfo"};
+    std::string path;
+    if (!read_info(record, path, trash_volume(root), filesystem).ok) return {};
+    return path;
+}
 
 Executor::~Executor() {
     if (active_) {

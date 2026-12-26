@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <stdio.h>
 #include <memory>
 #include <atomic>
@@ -29,6 +30,11 @@ using RemovePlan = std::shared_ptr<Removal>;
 enum class Operation { Copy, Move, Rename, OpenTrash, Trash, PrepareRestore, Restore, PrepareEmpty, Empty };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
+std::string trash_volume(const std::string &root);
+std::vector<std::string> volume_trashes();
+bool reserved_trash_path(const std::string &path);
+Result validate_trash(const std::string &root, const file_version_t &files);
+std::string original_path(const std::string &root, const std::string &name, unsigned long filesystem);
 enum class Phase { Scanning, Copying, Verifying, Publishing, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
 

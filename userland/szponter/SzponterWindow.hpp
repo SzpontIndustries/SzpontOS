@@ -26,6 +26,7 @@ struct FileItem {
     bool is_symlink{false};
     bool broken_symlink{false};
     file_version_t version{};
+    std::string original{};
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -87,7 +88,9 @@ private:
     void prompt_delete_selected();
     void prompt_trash_action(bool empty);
     void run_trash_action(FileOperations::Request request);
-    bool in_trash() const { return current_path_ == trash_root_ + "/files"; }
+    void refresh_trashes(bool initial = false);
+    std::string trash_for(const std::string &path) const;
+    bool in_trash() const { return !trash_for(current_path_).empty(); }
     bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
     void paste_clipboard(const std::string &name = {});
@@ -102,6 +105,7 @@ private:
 
     std::string home_dir_;
     std::string trash_root_;
+    std::vector<std::string> volume_trashes_;
     std::string current_path_;
     std::string error_;
     std::vector<std::string> history_;
