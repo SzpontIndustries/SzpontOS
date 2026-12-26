@@ -32,7 +32,7 @@ def run_test():
     commands = [
         ("ls -la /bin/nano\n", "Check nano binary in /bin"),
         ("file /bin/nano\n", "Verify ELF executable format"),
-        ("ls -la /lib/libncurses.a\n", "Check ncurses static library"),
+        ("ls -la /usr/lib/libncursesw.so.6\n", "Check ncursesw shared library"),
         ("/bin/nano --version\n", "Run nano version check"),
         ("echo NANO_NCURSES_TEST_COMPLETED\n", "Test completion marker")
     ]
@@ -70,7 +70,7 @@ if __name__ == "__main__":
     success_markers = [
         "/bin/nano",
         "ELF 64-bit",
-        "/lib/libncurses.a",
+        "/usr/lib/libncursesw.so.6",
         "GNU nano",
         "NANO_NCURSES_TEST_COMPLETED"
     ]

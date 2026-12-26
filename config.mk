@@ -181,8 +181,10 @@ LIBSTDCXX_SO := $(ROOTFS_DIR)/usr/lib/libstdc++.so
 LIBSTDCXX_A  := $(SYSROOT_DIR)/usr/lib/libstdc++.a
 
 # Third-party Ports Targets
-NCURSES_BUILD_DIR   := $(BUILD_DIR)/third_party/ncurses
-LIBNCURSES_A        := $(SYSROOT_DIR)/usr/lib/libncurses.a
+NCURSES_BUILD_DIR   := $(BUILD_DIR)/third_party/ncursesw
+NCURSESW_SONAME     := libncursesw.so.6
+LIBNCURSESW_SO      := $(SYSROOT_DIR)/usr/lib/libncursesw.so
+NCURSESW_RUNTIME    := $(ROOTFS_DIR)/usr/lib/$(NCURSESW_SONAME)
 NANO_BUILD_DIR      := $(BUILD_DIR)/third_party/nano
 FILE_BUILD_DIR      := $(BUILD_DIR)/third_party/file
 MAGIC_DB            := $(BUILD_DIR)/rootfs/etc/magic

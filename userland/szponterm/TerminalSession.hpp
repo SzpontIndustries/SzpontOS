@@ -141,6 +141,9 @@ private:
     uint32_t saved_fg_{DEFAULT_FG_COLOR};
     uint32_t saved_bg_{DEFAULT_BG_COLOR};
     uint16_t saved_attrs_{0};
+    int main_x_{0}, main_y_{0};
+    uint32_t main_fg_{DEFAULT_FG_COLOR}, main_bg_{DEFAULT_BG_COLOR};
+    uint16_t main_attrs_{0};
 
     uint32_t cur_fg_{DEFAULT_FG_COLOR};
     uint32_t cur_bg_{DEFAULT_BG_COLOR};
@@ -174,6 +177,7 @@ private:
     void flush_input();
     uint32_t utf8_min_{0};
     uint32_t utf8_cp_{0};
+    uint32_t last_graphic_{0};
     int utf8_rem_{0};
 
     std::string title_{"SzponTerm"};

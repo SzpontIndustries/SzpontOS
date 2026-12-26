@@ -163,9 +163,10 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *stream) {
     size_t bytes_read = 0;
     uint8_t *dst = (uint8_t *)ptr;
 
-    if (stream->has_unget) {
+    while (stream->has_unget && bytes_read < total_bytes) {
         dst[bytes_read++] = (uint8_t)stream->unget;
-        stream->has_unget = 0;
+        stream->unget >>= 8;
+        --stream->has_unget;
     }
 
     /* 1. Consume existing buffered bytes */
@@ -293,9 +294,7 @@ int fseek(FILE *stream, long offset, int whence) {
         if (stream->buf && stream->buf_end > stream->buf_pos) {
             offset -= (long)(stream->buf_end - stream->buf_pos);
         }
-        if (stream->has_unget) {
-            offset -= 1;
-        }
+        offset -= stream->has_unget;
     }
 
     stream->has_unget = 0;
@@ -317,7 +316,7 @@ long ftell(FILE *stream) {
         pos -= (long)(stream->buf_end - stream->buf_pos);
     }
     if (pos > 0 && stream->has_unget) {
-        pos -= 1;
+        pos -= stream->has_unget;
     }
     return pos;
 }
@@ -371,8 +370,10 @@ int fgetc(FILE *stream) {
     if (!stream)
         return EOF;
     if (stream->has_unget) {
-        stream->has_unget = 0;
-        return stream->unget;
+        int c = (unsigned char)stream->unget;
+        stream->unget >>= 8;
+        --stream->has_unget;
+        return c;
     }
     if (stream->buf_mode == _IONBF || !stream->buf) {
         uint8_t c;
@@ -437,12 +438,12 @@ int fputs(const char *s, FILE *stream) {
 }
 
 int ungetc(int c, FILE *stream) {
-    if (!stream || c == EOF)
+    if (!stream || c == EOF || stream->has_unget >= (int)sizeof(stream->unget))
         return EOF;
-    stream->unget = c;
-    stream->has_unget = 1;
+    stream->unget = (stream->unget << 8) | (unsigned char)c;
+    ++stream->has_unget;
     stream->eof = 0;
-    return c;
+    return (unsigned char)c;
 }
 
 ssize_t getdelim(char **lineptr, size_t *n, int delimiter, FILE *stream) {

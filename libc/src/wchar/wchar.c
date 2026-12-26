@@ -343,7 +343,9 @@ int iswalpha(wint_t wc) {
     return iswupper(wc) || iswlower(wc);
 }
 int iswblank(wint_t wc) {
-    return (wc == ' ' || wc == '\t');
+    if (wc < 128) return wc == ' ' || wc == '\t';
+    return MB_CUR_MAX > 1 && (wc == 0x1680 || (wc >= 0x2000 && wc <= 0x200a && wc != 0x2007) ||
+                              wc == 0x205f || wc == 0x3000);
 }
 int iswcntrl(wint_t wc) {
     return wc < 32 || wc == 127 || (wc >= 0x80 && wc < 0xa0 && MB_CUR_MAX > 1);
@@ -362,10 +364,13 @@ int iswprint(wint_t wc) {
     return scalar(wc) && MB_CUR_MAX > 1;
 }
 int iswpunct(wint_t wc) {
-    return (wc < 128) ? ispunct((int)wc) : 0;
+    if (wc < 128) return ispunct((int)wc);
+    return MB_CUR_MAX > 1 && (wc == 0xab || wc == 0xbb || (wc >= 0x2010 && wc <= 0x2027) ||
+                              (wc >= 0x2030 && wc <= 0x2043));
 }
 int iswspace(wint_t wc) {
-    return (wc < 128) ? isspace((int)wc) : 0;
+    if (wc < 128) return isspace((int)wc);
+    return iswblank(wc) || (MB_CUR_MAX > 1 && (wc == 0x2028 || wc == 0x2029));
 }
 int iswupper(wint_t wc) {
     return towlower(wc) != wc;
@@ -617,9 +622,25 @@ int wctob(wint_t c) {
 }
 
 wint_t fgetwc(FILE *stream) {
-    int c = fgetc(stream);
-    if (c == EOF) return WEOF;
-    return (wint_t)(unsigned char)c;
+    mbstate_t state = {0};
+    for (;;) {
+        int c = fgetc(stream);
+        if (c == EOF) {
+            if (mbsinit(&state) || ferror(stream)) return WEOF;
+            errno = EILSEQ;
+            stream->error = 1;
+            return WEOF;
+        }
+        char byte = (char)c;
+        wchar_t wc;
+        size_t used = mbrtowc(&wc, &byte, 1, &state);
+        if (used == (size_t)-2) continue;
+        if (used == (size_t)-1) {
+            stream->error = 1;
+            return WEOF;
+        }
+        return wc;
+    }
 }
 
 wchar_t *fgetws(wchar_t *ws, int n, FILE *stream) {
@@ -637,8 +658,15 @@ wchar_t *fgetws(wchar_t *ws, int n, FILE *stream) {
 }
 
 wint_t fputwc(wchar_t wc, FILE *stream) {
-    if (fputc((int)(wc & 0xFF), stream) == EOF) return WEOF;
-    return wc;
+    if (!stream) return WEOF;
+    char bytes[MB_LEN_MAX];
+    mbstate_t state = {0};
+    size_t len = wcrtomb(bytes, wc, &state);
+    if (len == (size_t)-1) {
+        stream->error = 1;
+        return WEOF;
+    }
+    return fwrite(bytes, 1, len, stream) == len ? wc : WEOF;
 }
 
 int fputws(const wchar_t *ws, FILE *stream) {
@@ -671,8 +699,13 @@ wint_t putwchar(wchar_t wc) {
 }
 
 wint_t ungetwc(wint_t wc, FILE *stream) {
-    if (wc == WEOF) return WEOF;
-    return (ungetc((int)(wc & 0xFF), stream) == EOF) ? WEOF : wc;
+    if (!stream || wc == WEOF) return WEOF;
+    char bytes[MB_LEN_MAX];
+    mbstate_t state = {0};
+    size_t len = wcrtomb(bytes, wc, &state);
+    if (len > sizeof(stream->unget) - stream->has_unget) return WEOF;
+    while (len) ungetc((unsigned char)bytes[--len], stream);
+    return wc;
 }
 
 int fwprintf(FILE *stream, const wchar_t *format, ...) {

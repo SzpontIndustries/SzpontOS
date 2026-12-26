@@ -22,8 +22,8 @@ typedef struct _FILE {
     int flags;
     int error;
     int eof;
-    int unget;
-    int has_unget;
+    unsigned int unget; /* Pushed-back bytes, next byte in the low bits. */
+    int has_unget;      /* Number of bytes (one UTF-8 scalar fits). */
     unsigned char *buf;
     size_t buf_size;
     size_t buf_pos;

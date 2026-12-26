@@ -9,6 +9,7 @@ bez potrzeby posiadania zewnętrznej bazy terminfo na dysku.
 import sys
 import subprocess
 import os
+import re
 
 TERMS = ["xterm", "xterm-256color", "vt100", "vt220", "linux", "ansi", "screen", "tmux", "rxvt", "unknown"]
 
@@ -24,24 +25,36 @@ def generate_fallback_c(output_path):
             res_E = subprocess.run(["infocmp", "-E", term], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
             res_e = subprocess.run(["infocmp", "-e", term], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
             
-            # Zamień short na NCURSES_INT2 zgodnie z wymaganiami ncurses
-            clean_E = res_E.stdout.replace("short", "NCURSES_INT2")
+            # Host infocmp can emit short even for xterm's 65536 pairs.
+            # Only change the array declaration, never capability strings.
+            clean_E, count = re.subn(
+                r"^static\s+(?:short|int|NCURSES_INT2)\s+(\w+_number_data\[)",
+                r"static NCURSES_INT2 \1", res_E.stdout, flags=re.MULTILINE)
+            if count != 1 or not res_e.stdout.strip():
+                raise ValueError("nieznany format infocmp")
+            for kind, size in (("bool", "BOOLCOUNT"), ("number", "NUMCOUNT"), ("string", "STRCOUNT")):
+                match = re.search(rf"\b(\w+_{kind}_data)\[\]", clean_E)
+                if not match:
+                    raise ValueError(f"brak tablicy {kind}")
+                array = match[1]
+                clean_E += (f'\n_Static_assert(sizeof({array}) / sizeof({array}[0]) == {size}, '
+                            f'"incompatible infocmp: {array}");\n')
             entries_E.append((term, clean_E))
             entries_e.append((term, res_e.stdout))
             valid_terms.append(term)
             print(f"  + Wygenerowano wpis dla: {term}")
-        except Exception as e:
+        except (subprocess.CalledProcessError, ValueError) as e:
+            if term == "xterm-256color":
+                sys.exit(f"[!] Wymagany wpis terminfo xterm-256color: {e}")
             print(f"  - Ostrzeżenie: Nie udało się pobrać definicji dla '{term}': {e}", file=sys.stderr)
-
-    if not valid_terms:
-        print("[!] Błąd: Brak prawidłowych terminali do fallback.c!", file=sys.stderr)
-        sys.exit(1)
 
     os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with open(output_path, "w") as f:
         f.write("/* Wygenerowano automatycznie dla SzpontOS ncurses */\n")
         f.write("#include <curses.priv.h>\n")
         f.write("#include <tic.h>\n\n")
+        f.write('_Static_assert(sizeof(NCURSES_INT2) == sizeof(*((TERMTYPE2 *)0)->Numbers) '
+                '&& sizeof(NCURSES_INT2) >= 4, "ncursesw requires extended numbers");\n')
 
         for term, code in entries_E:
             f.write(f"/* === Terminfo definition for: {term} === */\n")
@@ -60,7 +73,7 @@ _nc_fallback2 (const char *name GCC_UNUSED)
 {
     const TERMTYPE2 *tp;
 
-    if (!name || !*name) return &fallbacks[0];
+    if (!name || !*name) return NULL;
 
     for (tp = fallbacks;
          tp < fallbacks + sizeof(fallbacks)/sizeof(TERMTYPE2);
@@ -69,8 +82,7 @@ _nc_fallback2 (const char *name GCC_UNUSED)
             return tp;
         }
     }
-    /* Default fallback to first valid terminal (xterm) if unknown */
-    return &fallbacks[0];
+    return NULL;
 }
 
 #if NCURSES_EXT_NUMBERS

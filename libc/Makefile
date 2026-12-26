@@ -11,6 +11,7 @@ LIBC_C_SRCS := \
     $(ROOT_DIR)/libc/src/stdlib/atexit.c \
     $(ROOT_DIR)/libc/src/stdlib/init_array.c \
     $(ROOT_DIR)/libc/src/stdlib/locale.c \
+    $(ROOT_DIR)/libc/src/stdlib/search.c \
     $(ROOT_DIR)/libc/src/stdlib/system.c \
     $(ROOT_DIR)/libc/src/stdlib/crypt.c \
     $(ROOT_DIR)/libc/src/stdio/printf.c \

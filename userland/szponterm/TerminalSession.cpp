@@ -108,6 +108,7 @@ void TerminalSession::reset_terminal() {
     sgr_mouse_ = false;
     state_ = ParserState::Normal;
     utf8_cp_ = 0;
+    last_graphic_ = 0;
     utf8_rem_ = 0;
     reset_attributes();
 }
@@ -185,7 +186,11 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         // A tab can be opened long after the terminal itself was started.
         auto region = session_settings(1);
         session_read_profile(getenv("HOME"), &region);
-        if (export_session_settings(&region) || unsetenv("LC_ALL") || unsetenv("LC_TIME")) {
+        // setlocale(LC_ALL, "") validates every category. A stale override
+        // can either select ASCII or invalidate the whole tab's UTF-8 profile.
+        if (export_session_settings(&region) || unsetenv("LC_ALL") || unsetenv("LC_CTYPE") ||
+            unsetenv("LC_NUMERIC") || unsetenv("LC_TIME") || unsetenv("LC_COLLATE") ||
+            unsetenv("LC_MONETARY") || unsetenv("LC_MESSAGES")) {
             perror("szponterm: session environment");
             _exit(127);
         }
@@ -574,23 +579,25 @@ void TerminalSession::erase_chars(int count) {
 void TerminalSession::set_alt_screen(bool enable) {
     if (alt_screen_ == enable) return;
     alt_screen_ = enable;
+    last_graphic_ = 0;
     if (enable) {
-        saved_x_ = cursor_x_;
-        saved_y_ = cursor_y_;
-        saved_fg_ = cur_fg_;
-        saved_bg_ = cur_bg_;
-        saved_attrs_ = cur_attrs_;
+        // ESC 7/8 and CSI s/u inside the editor use their own save slot.
+        main_x_ = cursor_x_;
+        main_y_ = cursor_y_;
+        main_fg_ = cur_fg_;
+        main_bg_ = cur_bg_;
+        main_attrs_ = cur_attrs_;
         main_grid_ = grid_;
         clear_all(true);
         cursor_x_ = 0;
         cursor_y_ = 0;
     } else {
         grid_ = main_grid_;
-        cursor_x_ = std::clamp(saved_x_, 0, cols_ - 1);
-        cursor_y_ = std::clamp(saved_y_, 0, rows_ - 1);
-        cur_fg_ = saved_fg_;
-        cur_bg_ = saved_bg_;
-        cur_attrs_ = saved_attrs_;
+        cursor_x_ = std::clamp(main_x_, 0, cols_ - 1);
+        cursor_y_ = std::clamp(main_y_, 0, rows_ - 1);
+        cur_fg_ = main_fg_;
+        cur_bg_ = main_bg_;
+        cur_attrs_ = main_attrs_;
     }
     scroll_offset_ = 0;
 }
@@ -679,6 +686,10 @@ void TerminalSession::handle_csi(char final_char) {
     }
 
     switch (final_char) {
+    case 'b': // xterm REP repeats a decoded graphic, not its last byte.
+        if (last_graphic_)
+            for (int i = 0; i < std::min(arg1, cols_ * rows_); ++i) put_codepoint(last_graphic_);
+        break;
     case 'A': cursor_y_ = std::max(top_margin_, cursor_y_ - arg1); break;
     case 'B': cursor_y_ = std::min(bottom_margin_, cursor_y_ + arg1); break;
     case 'C': cursor_x_ = std::min(cols_ - 1, cursor_x_ + arg1); break;
@@ -780,6 +791,7 @@ void TerminalSession::put_codepoint(uint32_t cp) {
     }
     if (cursor_y_ >= 0 && cursor_y_ < rows_ && cursor_x_ >= 0 && cursor_x_ < cols_) {
         grid_[cursor_y_][cursor_x_] = {cp, cur_fg_, cur_bg_, cur_attrs_};
+        last_graphic_ = cp;
         cursor_x_++;
     }
 }

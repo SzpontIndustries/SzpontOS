@@ -59,7 +59,7 @@ third_party/ncurses/configure:
 # ==============================================================================
 include $(ROOT_DIR)/userland/lib/libszpontaccounts/accounts.mk
 ALL_ROOTFS_SOS := \
-	$(LIBC_SO) $(LIBM_SO) $(ACCOUNTS_SO) \
+	$(LIBC_SO) $(LIBM_SO) $(ACCOUNTS_SO) $(NCURSESW_RUNTIME) \
 	$(LIBSTDCXX_SO) \
 	$(ROOTFS_DIR)/usr/lib/libz.so \
 	$(ROOTFS_DIR)/usr/lib/libdrm.so \
@@ -110,7 +110,7 @@ $(LIBSTDCXX_A): $(LIBSTDCXX_SO)
 # ==============================================================================
 # GNU Ncurses (Cross-compiled via original Autotools)
 # ==============================================================================
-$(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure | $(SYSROOT_STAMP) $(NCURSES_BUILD_DIR)
+$(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure $(PORT_ABI) $(SYSROOT_STAMP) | $(NCURSES_BUILD_DIR)
 	@echo "  [CONF-NCURSES] Konfiguracja GNU Ncurses (Autotools cross-compile)..."
 	@cd $(NCURSES_BUILD_DIR) && \
 	../../../third_party/ncurses/configure \
@@ -130,45 +130,34 @@ $(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure | $(SYSROOT_STAMP) 
 	    --without-fallbacks \
 	    --disable-database \
 	    --disable-home-terminfo \
-	    --enable-static \
-	    --without-shared \
-	    CC="$(CC)" \
+	    --enable-widec --enable-ext-colors --with-abi-version=6 \
+	    --with-shared --without-normal --with-shlib-version=abi \
+	    --with-system-type=linux-gnu \
+	    CC="$(PORT_CC)" \
 	    CPP="$(CC) -E" \
 	    AR="$(AR)" \
 	    RANLIB="$(RANLIB)" \
 	    CFLAGS="-O2 -ffreestanding -fno-builtin -isystem $(abspath $(SYSROOT_DIR))/usr/include -B$(abspath $(SYSROOT_DIR))/usr/lib" \
-	    CPPFLAGS="-isystem $(abspath $(SYSROOT_DIR))/usr/include" \
+	    CPPFLAGS="-nostdinc -isystem $(abspath $(SYSROOT_DIR))/usr/include" \
 	    LDFLAGS="-nostdlib -L$(abspath $(SYSROOT_DIR))/usr/lib -B$(abspath $(SYSROOT_DIR))/usr/lib" \
 	    LIBS="-lc"
-	@echo "#define SIG_ATOMIC_T int" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#define TYPE_SIG_ATOMIC_T int" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#define HAVE_SETENV 1" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#define HAVE_PUTENV 1" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#define HAVE_GETCWD 1" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#define HAVE_FCNTL_H 1" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#define HAVE_UNISTD_H 1" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#define HAVE_SYS_IOCTL_H 1" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#include <fcntl.h>" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#include <unistd.h>" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#include <signal.h>" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
-	@echo "#include <stdlib.h>" >> $(NCURSES_BUILD_DIR)/include/ncurses_cfg.h
 	@sed -i.bak 's/mkdir $$@/mkdir -p $$@/g' $(NCURSES_BUILD_DIR)/ncurses/Makefile && rm -f $(NCURSES_BUILD_DIR)/ncurses/Makefile.bak
 
 $(NCURSES_BUILD_DIR):
 	@mkdir -p $@
 
-$(LIBNCURSES_A): $(NCURSES_BUILD_DIR)/Makefile | $(LIBC_A) $(CRT0_O)
-	@echo "  [GEN-NCURSES-FALLBACKS] Generowanie wbudowanych terminali (xterm-256color, vt100)..."
+$(LIBNCURSESW_SO): $(NCURSES_BUILD_DIR)/Makefile scripts/generate_ncurses_fallbacks.py | $(LIBC_SO)
+	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/include install.includes DESTDIR=$(SYSROOT_DIR)
 	@python3 scripts/generate_ncurses_fallbacks.py $(NCURSES_BUILD_DIR)/ncurses/fallback.c
-	@sed -i.bak 's/mkdir $$@/mkdir -p $$@/g' $(NCURSES_BUILD_DIR)/ncurses/Makefile && rm -f $(NCURSES_BUILD_DIR)/ncurses/Makefile.bak
-	@echo "  [MAKE-NCURSES] Kompilacja GNU Ncurses (-j$(JOBS))..."
-	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/include
-	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/ncurses
-	@mkdir -p $(SYSROOT_DIR)/usr/lib $(SYSROOT_DIR)/usr/include $(ROOTFS_DIR)/lib
-	@cp $(NCURSES_BUILD_DIR)/lib/libncurses.a $(SYSROOT_DIR)/usr/lib/
-	@cp $(NCURSES_BUILD_DIR)/include/*.h $(SYSROOT_DIR)/usr/include/ 2>/dev/null || true
-	@cp third_party/ncurses/include/curses.h $(SYSROOT_DIR)/usr/include/ 2>/dev/null || true
-	@cp $(SYSROOT_DIR)/usr/include/curses.h $(SYSROOT_DIR)/usr/include/ncurses.h 2>/dev/null || true
+	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/ncurses \
+	    MK_SHARED_LIB='$(PORT_CC) -Wl,-shared -Wl,-soname,$(NCURSESW_SONAME),-z,defs -o $$@'
+	@cp $(NCURSES_BUILD_DIR)/lib/$(NCURSESW_SONAME) $(SYSROOT_DIR)/usr/lib/
+	@ln -sfn $(NCURSESW_SONAME) $@
+
+$(NCURSESW_RUNTIME): $(LIBNCURSESW_SO) | $(ROOTFS_DIR)
+	@mkdir -p $(@D)
+	@cp -L $< $@
+	@ln -sfn $(NCURSESW_SONAME) $(@D)/libncursesw.so
 
 # ==============================================================================
 # GNU nano (Direct Parallel Compilation against libc & libncurses)
@@ -183,20 +172,21 @@ $(NANO_BUILD_DIR):
 NANO_SRCS := $(wildcard third_party/nano/src/*.c)
 NANO_OBJS := $(patsubst third_party/nano/src/%.c,$(NANO_BUILD_DIR)/%.o,$(NANO_SRCS))
 
-$(NANO_BUILD_DIR)/%.o: third_party/nano/src/%.c $(NANO_BUILD_DIR)/revision.h | $(SYSROOT_STAMP) $(NANO_BUILD_DIR) $(LIBNCURSES_A)
+$(NANO_BUILD_DIR)/%.o: third_party/nano/src/%.c $(NANO_BUILD_DIR)/revision.h $(LIBNCURSESW_SO) | $(SYSROOT_STAMP) $(NANO_BUILD_DIR)
 	@echo "  [CC-NANO] $<"
 	@$(CC) $(USER_CFLAGS) -nostdlib -I$(NANO_BUILD_DIR) -Ithird_party/nano/src -isystem $(abspath $(SYSROOT_DIR))/usr/include \
 	    -DPACKAGE=\"nano\" -DVERSION=\"7.2\" -DENABLE_UTF8=1 -DENABLE_COLOR=1 -DENABLE_NANORC=1 \
+	    -DNCURSES_WIDECHAR=1 -DHAVE_TERM_H=1 -DHAVE_DEFINE_KEY=1 -DHAVE_KEY_DEFINED=1 -DHAVE_SET_ESCDELAY=1 \
 	    -DENABLE_MULTIBUFFER=1 -DHAVE_NCURSES_H=1 -DHAVE_CURSES_H=1 -DHAVE_LIMITS_H=1 -DHAVE_SYS_PARAM_H=1 \
 	    -DHAVE_TERMIOS_H=1 -DHAVE_UNISTD_H=1 -DHAVE_FCNTL_H=1 -DHAVE_DIRENT_H=1 -DHAVE_PWD_H=1 -DHAVE_GRP_H=1 \
-	    -DHAVE_GETOPT_H=1 -DHAVE_GETOPT_LONG=1 -DHAVE_SIGACTION=1 -DHAVE_SIGNAL_H=1 \
+	    -DHAVE_GETOPT_H=1 -DHAVE_GETOPT_LONG=1 -DHAVE_SIGACTION=1 -DHAVE_SIGNAL_H=1 -DHAVE_FSYNC=1 \
 	    -DNANO_REG_EXTENDED=REG_EXTENDED -DSYSCONFDIR=\"/etc\" \
 	    -c $< -o $@
 
-$(ROOTFS_DIR)/usr/bin/nano: $(NANO_OBJS) $(LIBNCURSES_A) | $(ROOTFS_DIR) $(LIBC_SO) $(LIBM_SO) $(CRT0_O)
+$(ROOTFS_DIR)/usr/bin/nano: $(NANO_OBJS) $(NCURSESW_RUNTIME) | $(ROOTFS_DIR) $(LIBC_SO) $(LIBM_SO) $(CRT0_O)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin
 	@echo "  [LD-NANO] $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(NANO_OBJS) -L$(ROOTFS_DIR)/usr/lib -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lncurses -lm -lc -o $@
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(NANO_OBJS) -L$(ROOTFS_DIR)/usr/lib -L$(ROOTFS_DIR)/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lncursesw -lm -lc -o $@
 	@chmod +x $@
 	@ln -sf /usr/bin/nano $(ROOTFS_DIR)/bin/nano
 
@@ -264,7 +254,7 @@ third_party/zsh/configure:
 	@mkdir -p third_party/zsh/Doc && touch third_party/zsh/Doc/help.txt
 	@cd third_party/zsh && (./Util/preconfig || (autoconf && autoheader && echo > stamp-h.in))
 
-$(ZSH_BUILD_DIR)/Makefile: third_party/zsh/configure | $(LIBNCURSES_A) $(SYSROOT_STAMP) $(ZSH_BUILD_DIR)
+$(ZSH_BUILD_DIR)/Makefile: third_party/zsh/configure $(NCURSESW_RUNTIME) | $(SYSROOT_STAMP) $(ZSH_BUILD_DIR)
 	@echo "  [CONF-ZSH] Konfiguracja Zsh (Autotools cross-compile)..."
 	@cd $(ZSH_BUILD_DIR) && \
 	../../../third_party/zsh/configure \
@@ -275,7 +265,7 @@ $(ZSH_BUILD_DIR)/Makefile: third_party/zsh/configure | $(LIBNCURSES_A) $(SYSROOT
 	    --disable-gdbm \
 	    --disable-pcre \
 	    --disable-cap \
-	    --with-term-lib="ncurses" \
+	    --with-term-lib="ncursesw" \
 	    CC="$(CC)" \
 	    CPP="$(CC) -E -isystem $(abspath $(SYSROOT_DIR))/usr/include" \
 	    AR="$(AR)" \
@@ -283,12 +273,12 @@ $(ZSH_BUILD_DIR)/Makefile: third_party/zsh/configure | $(LIBNCURSES_A) $(SYSROOT
 	    CFLAGS="-O2 -ffreestanding -fno-builtin -isystem $(abspath $(SYSROOT_DIR))/usr/include -B$(abspath $(SYSROOT_DIR))/usr/lib" \
 	    CPPFLAGS="-isystem $(abspath $(SYSROOT_DIR))/usr/include" \
 	    LDFLAGS="-nostdlib -L$(abspath $(SYSROOT_DIR))/usr/lib -B$(abspath $(SYSROOT_DIR))/usr/lib" \
-	    LIBS="$(abspath $(SYSROOT_DIR))/usr/lib/crt0.o -lncurses -lc -lm"
+	    LIBS="$(abspath $(SYSROOT_DIR))/usr/lib/crt0.o -lncursesw -lc -lm"
 
 $(ZSH_BUILD_DIR):
 	@mkdir -p $@
 
-$(ROOTFS_DIR)/usr/bin/zsh: $(ZSH_BUILD_DIR)/Makefile | $(LIBNCURSES_A) $(LIBC_A) $(CRT0_O) $(LIBM_A) $(ROOTFS_DIR)
+$(ROOTFS_DIR)/usr/bin/zsh: $(ZSH_BUILD_DIR)/Makefile | $(LIBNCURSESW_SO) $(LIBC_A) $(CRT0_O) $(LIBM_A) $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin
 	@echo "  [MAKE-ZSH] Kompilacja powłoki Zsh (-j$(JOBS))..."
 	@rm -f $(ZSH_BUILD_DIR)/Src/zsh
@@ -1295,9 +1285,9 @@ $(XTERM_BUILD_DIR):
 # Keep libraries after the objects even with cached configure output and
 # toolchains that enable --as-needed by default.
 XTERM_LDFLAGS := -L$(ROOTFS_DIR)/usr/lib -L$(ROOTFS_DIR)/lib -L$(SYSROOT_DIR)/usr/lib -Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib
-XTERM_LIBS := -lXaw7 -lXmu -lXt -lSM -lICE -lXpm -lXext -lX11 -lxcb -lXau -lXdmcp -lncurses -lm -lc
+XTERM_LIBS := -lXaw7 -lXmu -lXt -lSM -lICE -lXpm -lXext -lX11 -lxcb -lXau -lXdmcp -lncursesw -lm -lc
 
-$(XTERM_BUILD_DIR)/Makefile: | $(XTERM_BUILD_DIR) $(ROOTFS_DIR)/usr/lib/libXaw.so $(ROOTFS_DIR)/usr/lib/libXmu.so $(ROOTFS_DIR)/usr/lib/libXt.so $(ROOTFS_DIR)/usr/lib/libXpm.so $(ROOTFS_DIR)/usr/lib/libXext.so $(ROOTFS_DIR)/usr/lib/libSM.so $(ROOTFS_DIR)/usr/lib/libICE.so $(ROOTFS_DIR)/usr/lib/libX11.so $(LIBNCURSES_A) $(ROOTFS_DIR)
+$(XTERM_BUILD_DIR)/Makefile: $(NCURSESW_RUNTIME) | $(XTERM_BUILD_DIR) $(ROOTFS_DIR)/usr/lib/libXaw.so $(ROOTFS_DIR)/usr/lib/libXmu.so $(ROOTFS_DIR)/usr/lib/libXt.so $(ROOTFS_DIR)/usr/lib/libXpm.so $(ROOTFS_DIR)/usr/lib/libXext.so $(ROOTFS_DIR)/usr/lib/libSM.so $(ROOTFS_DIR)/usr/lib/libICE.so $(ROOTFS_DIR)/usr/lib/libX11.so $(LIBNCURSESW_SO) $(ROOTFS_DIR)
 	@echo "  [CONF-XTERM] Konfiguracja xterm (Autotools out-of-tree)..."
 	@cd $(XTERM_BUILD_DIR) && \
 	CC="$(PORT_CC)" \
@@ -1985,7 +1975,7 @@ $(ROOTFS_DIR)/lib/libexpat.so: $(ROOTFS_DIR)/usr/lib/libexpat.so
 	@ln -sf /usr/lib/libexpat.so $@ 2>/dev/null || true
 
 ALL_THIRDPARTY_OUTPUTS := \
-	$(LIBNCURSES_A) $(LIBZ_A) $(ROOTFS_DIR)/usr/bin/nano $(ROOTFS_DIR)/usr/bin/file $(MAGIC_DB) \
+	$(LIBNCURSESW_SO) $(LIBZ_A) $(ROOTFS_DIR)/usr/bin/nano $(ROOTFS_DIR)/usr/bin/file $(MAGIC_DB) \
 	$(ROOTFS_DIR)/usr/bin/zsh $(ROOTFS_DIR)/usr/bin/fastfetch $(ROOTFS_DIR)/usr/bin/git $(ALL_ROOTFS_SOS) \
 	$(ROOTFS_DIR)/usr/bin/xterm $(ROOTFS_DIR)/usr/bin/openssl $(ROOTFS_DIR)/usr/bin/curl $(ROOTFS_DIR)/etc/ssl/cert.pem \
 	$(ROOTFS_DIR)/usr/sbin/sshd $(ROOTFS_DIR)/usr/bin/xkbcomp $(ROOTFS_DIR)/usr/share/X11/xkb $(ROOTFS_DIR)/usr/bin/Xorg \
@@ -2016,7 +2006,7 @@ third-party: $(THIRDPARTY_STAMP)
         libpciaccess pixman libICE libSM libXpm libXext libXt libXmu libXaw libXxf86vm \
         xterm openssl curl openssh xkbcomp xkeyboard-config xserver mouse-drv kbd-drv mesa
 
-ncurses: $(LIBNCURSES_A)
+ncurses: $(NCURSESW_RUNTIME)
 nano: $(ROOTFS_DIR)/usr/bin/nano
 file: $(ROOTFS_DIR)/usr/bin/file $(MAGIC_DB)
 zsh: $(ROOTFS_DIR)/usr/bin/zsh
