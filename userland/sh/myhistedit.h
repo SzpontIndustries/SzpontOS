@@ -29,6 +29,7 @@
  * SUCH DAMAGE.
  */
 
+#ifndef NO_HISTORY
 #include <histedit.h>
 
 extern History *hist;
@@ -40,5 +41,12 @@ extern int displayhist;
 void histedit(void);
 void sethistsize(const char *);
 void setterm(const char *);
+#endif
+
+#define SH_INPUT_LIMIT (1024 * 1024)
+int sh_history_count(void);
+const char *sh_history_entry(int);
+void sh_history_add(const char *);
+void sh_history_sync(int);
 void histload(void);
 void histsave(void);

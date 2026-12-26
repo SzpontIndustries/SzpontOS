@@ -60,9 +60,8 @@
 #include "alias.h"
 #include "builtins.h"
 #include "parser.h"
-#ifndef NO_HISTORY
 #include "myhistedit.h"
-#endif
+#include "main.h"
 #include "trap.h"
 #include "var.h"
 
@@ -135,7 +134,6 @@ pgetc(void)
 
 #define SH_HIST_MAX 1024
 #define SH_HIST_BYTES (4 * 1024 * 1024)
-#define SH_INPUT_LIMIT (1024 * 1024)
 
 struct editbuf {
 	char *data;
@@ -146,15 +144,26 @@ struct history_list {
 	char *items[SH_HIST_MAX];
 	int count;
 	size_t bytes;
+	int libedit;
 };
 
 static struct history_list history_list;
 #define s_history history_list.items
 #define s_history_count history_list.count
-static int history_limit, unsaved;
+static int history_limit;
+/* Failed writes stay bound to their original absolute HISTFILE, even
+ * across a temporary change of HOME, cwd or history settings. */
+struct history_delta {
+	struct history_delta *next;
+	uid_t owner;
+	char path[256];
+	struct history_list entries;
+};
+static struct history_delta *pending;
 static char history_path[256];
+static uid_t history_owner;
 static struct editbuf command;
-static int command_overflow;
+static int command_overflow, command_from_parser;
 static int valid_text(const char *, int);
 
 static void
@@ -198,13 +207,82 @@ private_file(int fd, struct stat *st)
 
 /* Include the terminating NUL in the signature and in each UTF-8 record.
  * Newlines (including trailing ones) are ordinary command bytes. */
-static char history_magic[] = "SzpontSH-1";
+static const char history_magic[] = "SzpontSH-1";
+static const char edit_magic[] = "_HiStOrY_V2_\n";
+
+/* libedit uses vis(3) escapes, one physical line per event. Decode
+ * in place so an escaped newline never splits a multiline submission. */
+static int
+edit_decode(struct history_list *h, char *p, char *end)
+{
+	while (p < end) {
+		char *start = p, *out = p;
+		while (p < end && *p != '\n') {
+			if (*p != '\\') {
+				*out++ = *p++;
+				continue;
+			}
+			/* In the C locale vis emits UTF-8 bytes as meta characters. */
+			if (end - p >= 4 && p[1] == 'M' && (p[2] == '-' || p[2] == '^')) {
+				if (p[3] < ' ' || p[3] > '~')
+					return 0;
+				int low = p[2] == '-' ? p[3] : (p[3] == '?' ? 127 : p[3] & 31);
+				*out++ = 128 | low;
+				p += 4;
+				continue;
+			}
+			if (end - p >= 3 && p[1] == '^' && p[2] >= '?' && p[2] <= '_') {
+				*out++ = p[2] == '?' ? 127 : p[2] & 31;
+				p += 3;
+				continue;
+			}
+			if (end - p < 4 || p[1] < '0' || p[1] > '3' ||
+			    p[2] < '0' || p[2] > '7' || p[3] < '0' || p[3] > '7')
+				return 0;
+			*out++ = (p[1] - '0') * 64 + (p[2] - '0') * 8 + p[3] - '0';
+			p += 4;
+		}
+		if (p == end)
+			return 0;
+		p++;
+		/* The native editor supplies the final Enter separately. */
+		if (out > start && out[-1] == '\n')
+			out--;
+		*out = 0;
+		if (out - start > SH_INPUT_LIMIT || !valid_text(start, out - start) ||
+		    (out != start && history_append(h, start) < 0))
+			return 0;
+	}
+	return 1;
+}
 
 static int
-history_io(int fd, char *p, size_t n, int writing)
+edit_encode(FILE *fp, const char *cmd)
+{
+	char buf[4096];
+	size_t used = 0;
+	for (const unsigned char *p = (const unsigned char *)cmd; *p; p++) {
+		if (used + 4 > sizeof(buf)) {
+			if (fwrite(buf, 1, used, fp) != used)
+				return 0;
+			used = 0;
+		}
+		if (*p <= ' ' || *p == '\\' || *p >= 127) {
+			buf[used++] = '\\';
+			buf[used++] = '0' + (*p >> 6);
+			buf[used++] = '0' + ((*p >> 3) & 7);
+			buf[used++] = '0' + (*p & 7);
+		} else
+			buf[used++] = *p;
+	}
+	return fwrite(buf, 1, used, fp) == used && fwrite("\\012\n", 1, 5, fp) == 5;
+}
+
+static int
+history_read(int fd, char *p, size_t n)
 {
 	while (n) {
-		ssize_t done = writing ? write(fd, p, n) : read(fd, p, n);
+		ssize_t done = read(fd, p, n);
 		if (done < 0 && errno == EINTR && !int_pending())
 			continue;
 		if (done <= 0)
@@ -219,11 +297,14 @@ static int
 history_load(struct history_list *h, file_version_t *version)
 {
 	struct stat st;
+#ifndef NO_HISTORY
+	h->libedit = 1;
+#endif
 	int fd = open(history_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 	if (fd < 0)
 		return errno == ENOENT;
 	int ok = private_file(fd, &st) && st.st_size >= 0 &&
-	    (size_t)st.st_size <= SH_HIST_BYTES + sizeof(history_magic) &&
+	    (size_t)st.st_size <= 4 * SH_HIST_BYTES + SH_HIST_MAX + sizeof(edit_magic) &&
 	    !fversion(fd, version);
 	if (!ok || !st.st_size) {
 		close(fd);
@@ -231,9 +312,18 @@ history_load(struct history_list *h, file_version_t *version)
 	}
 	size_t size = st.st_size;
 	char *data = malloc(size);
-	ok = data && history_io(fd, data, size, 0) && size >= sizeof(history_magic) &&
+	ok = data && history_read(fd, data, size);
+	if (close(fd))
+		ok = 0;
+	h->libedit = ok && size >= sizeof(edit_magic) - 1 &&
+	    !memcmp(data, edit_magic, sizeof(edit_magic) - 1);
+	if (h->libedit) {
+		ok = edit_decode(h, data + sizeof(edit_magic) - 1, data + size);
+		free(data);
+		return ok;
+	}
+	ok = ok && size >= sizeof(history_magic) && size <= SH_HIST_BYTES + sizeof(history_magic) &&
 	    !memcmp(data, history_magic, sizeof(history_magic));
-	close(fd);
 	int records = 0;
 	for (size_t i = sizeof(history_magic); ok && i < size;) {
 		char *end = memchr(data + i, 0, size - i);
@@ -259,13 +349,17 @@ history_replace(const struct history_list *h, const file_version_t *old)
 	int fd = mkstemp(tmp);
 	if (fd < 0)
 		return 0;
-	int ok = private_file(fd, &st) && history_io(fd, history_magic, sizeof(history_magic), 1);
+	FILE *fp = fdopen(fd, "w");
+	const char *magic = h->libedit ? edit_magic : history_magic;
+	size_t header = h->libedit ? sizeof(edit_magic) - 1 : sizeof(history_magic);
+	int ok = fp && private_file(fd, &st) && fwrite(magic, 1, header, fp) == header;
 	for (int i = 0; ok && i < h->count; i++)
-		ok = history_io(fd, h->items[i], strlen(h->items[i]) + 1, 1);
+		ok = h->libedit ? edit_encode(fp, h->items[i]) :
+		    fwrite(h->items[i], strlen(h->items[i]) + 1, 1, fp) == 1;
 	if (ok)
-		ok = fsync(fd) == 0;
+		ok = !fflush(fp) && !ferror(fp) && !fsync(fd);
 	int versioned = !fversion(fd, &staged);
-	if (close(fd) || !ok || !versioned ||
+	if ((fp ? fclose(fp) : close(fd)) || !ok || !versioned ||
 	    szpont_publish_file(tmp, history_path, old->filesystem ? 0 : RENAME_NOREPLACE,
 	    &staged, old->filesystem ? old : NULL)) {
 		if (versioned)
@@ -282,17 +376,29 @@ history_replace(const struct history_list *h, const file_version_t *old)
 	return 1;
 }
 
+static struct history_delta **
+history_pending(void)
+{
+	struct history_delta **p = &pending;
+	while (*p && ((*p)->owner != history_owner || strcmp((*p)->path, history_path)))
+		p = &(*p)->next;
+	return p;
+}
+
 /* Never lock the replaced inode. Readers can take an atomic snapshot without
  * locking; writers merge only the uncommitted tail under a stable side lock. */
 static void
-history_sync(void)
+history_sync(int refresh)
 {
 	struct history_list latest = {0};
 	file_version_t version = {0};
 	int lock = -1;
 	if (!history_path[0])
 		return;
-	if (unsaved) {
+	struct history_delta **slot = history_pending(), *delta = *slot;
+	if (!delta && !refresh)
+		return;
+	if (delta) {
 		char path[256];
 		struct stat st;
 		snprintf(path, sizeof(path), "%s.lock", history_path);
@@ -310,23 +416,30 @@ history_sync(void)
 	}
 	if (!history_load(&latest, &version))
 		goto out;
-	for (int i = s_history_count - unsaved; i < s_history_count; i++)
-		if (history_append(&latest, s_history[i]) < 0)
+	if (delta) {
+		for (int i = 0; i < delta->entries.count; i++)
+			if (history_append(&latest, delta->entries.items[i]) < 0)
+				goto out;
+		if (!history_replace(&latest, &version))
 			goto out;
-	if (unsaved && !history_replace(&latest, &version))
-		goto out;
-	unsaved = 0;
-	history_clear(&history_list);
-	history_list = latest;
-	latest.count = 0;
+		*slot = delta->next;
+		history_clear(&delta->entries);
+		free(delta);
+	}
+	/* Keep fc's view stable until the next top-level prompt. */
+	if (refresh) {
+		history_clear(&history_list);
+		history_list = latest;
+		latest.count = 0;
+	}
 out:
 	if (lock >= 0)
 		close(lock);
 	history_clear(&latest);
 }
 
-static void
-history_prepare(void)
+void
+sh_history_sync(int refresh)
 {
 	const char *size = lookupvar("HISTSIZE"), *file = lookupvar("HISTFILE");
 	const char *home = lookupvar("HOME");
@@ -350,28 +463,58 @@ history_prepare(void)
 		    !base || !base[1] || strlen(base + 1) > 128 - sizeof(".XXXXXX"))
 			path[0] = '\0';
 	}
-	if (strcmp(path, history_path)) {
+	uid_t owner = geteuid();
+	if (owner != history_owner || strcmp(path, history_path)) {
 		history_clear(&history_list);
-		unsaved = 0;
+		history_owner = owner;
 		strcpy(history_path, path);
 	}
 	while (s_history_count > history_limit)
 		history_drop(&history_list);
-	if (unsaved > s_history_count)
-		unsaved = s_history_count;
-	history_sync();
+	history_sync(refresh);
 }
 
-static void
+int
+sh_history_count(void)
+{
+	return s_history_count;
+}
+
+const char *
+sh_history_entry(int index)
+{
+	return s_history[index];
+}
+
+void
 sh_history_add(const char *cmd)
 {
-	if (!history_limit || !*cmd || history_append(&history_list, cmd) <= 0)
+	size_t len = strlen(cmd);
+	if (!history_limit || !len || len > SH_INPUT_LIMIT || !valid_text(cmd, len))
 		return;
-	if (history_path[0]) {
-		if (unsaved < s_history_count)
-			unsaved++;
-		history_sync();
+	INTOFF;
+	/* A local duplicate need not be adjacent on disk after another tab wrote. */
+	history_append(&history_list, cmd);
+	if (history_path[0] && rootshell) {
+		struct history_delta **slot = history_pending();
+		if (!*slot) {
+			*slot = calloc(1, sizeof(**slot));
+			if (*slot) {
+				(*slot)->owner = history_owner;
+				strcpy((*slot)->path, history_path);
+			}
+		}
+		if (*slot && history_append(&(*slot)->entries, cmd) >= 0)
+			history_sync(0);
+		else {
+			if (*slot && !(*slot)->entries.count) {
+				free(*slot);
+				*slot = NULL;
+			}
+			out2fmt_flush("sh: cannot queue history entry\n");
+		}
 	}
+	INTON;
 }
 
 /* Leave room for the parser's final newline and NUL, even at the limit. */
@@ -425,7 +568,11 @@ sh_history_finish(int accepted)
 {
 	int saved_errno = errno;
 	INTOFF;
-	if (accepted && command.len && !command_overflow)
+	if (command_from_parser && command.len && command.data[command.len - 1] == '\n')
+		command.data[--command.len] = 0;
+	command_from_parser = 0;
+	if (accepted && command.len && !command_overflow &&
+	    command.data[strspn(command.data, " \t\n")])
 		sh_history_add(command.data);
 	free(command.data);
 	command = (struct editbuf){0};
@@ -1264,8 +1411,6 @@ interactive_readline(int fd)
 
 	/* Defer the shell's nonlocal interrupt until after terminal cleanup. */
 	INTOFF;
-	if (!command.len && !command_overflow)
-		history_prepare();
 	hist = s_history_count;
 	if (!reserve(&line, 0) || tcsetattr(fd, TCSANOW, &raw) < 0)
 		goto done;
@@ -1574,16 +1719,20 @@ again:
 	savec = *q;
 	*q = '\0';
 
+	/* The native editor already collected the entire submission, including
+	 * pasted lines. Other readers supply one parser fragment at a time. */
+	if (parsefile->fd == 0 && iflag && history_limit && !command_overflow &&
 #ifndef NO_HISTORY
-	if (parsefile->fd == 0 && hist &&
-	    parsenextc[strspn(parsenextc, " \t\n")] != '\0') {
-		HistEvent he;
+	    (el || !editing_input())) {
+#else
+	    !editing_input()) {
+#endif
 		INTOFF;
-		history(hist, &he, whichprompt == 1 ? H_ENTER : H_ADD,
-		    parsenextc);
+		command_from_parser = 1;
+		if (!insert_text(&command, parsenextc, parsenleft + 1))
+			command_overflow = 1;
 		INTON;
 	}
-#endif
 
 	if (vflag) {
 		out2str(parsenextc);

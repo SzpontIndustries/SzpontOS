@@ -56,7 +56,6 @@
 #include "output.h"
 #include "mystring.h"
 #include "builtins.h"
-#ifndef NO_HISTORY
 #include "myhistedit.h"
 #include "error.h"
 #include "eval.h"
@@ -65,81 +64,59 @@
 #define MAXHISTLOOPS	4	/* max recursions through fc */
 #define DEFEDITOR	"ed"	/* default editor *should* be $EDITOR */
 
-History *hist;	/* history cookie */
-EditLine *el;	/* editline cookie */
-int displayhist;
-static int savehist;
-static FILE *el_in, *el_out;
-static bool in_command_completion;
-
 static char *fc_replace(const char *, char *, char *);
 static int not_fcnumber(const char *);
 static int str_to_event(const char *, int);
+static int fc_run(char *volatile *);
+
+#ifndef NO_HISTORY
+History *hist;	/* history cookie */
+EditLine *el;	/* editline cookie */
+int displayhist;
+static FILE *el_in, *el_out;
+static bool in_command_completion;
+
 static int comparator(const void *, const void *, void *);
 static char **sh_matches(const char *, int, int);
 static const char *append_char_function(const char *);
 static unsigned char sh_complete(EditLine *, int);
 
-static const char *
-get_histfile(void)
-{
-	const char *histfile;
-
-	/* don't try to save if the history size is 0 */
-	if (hist == NULL || !strcmp(histsizeval(), "0"))
-		return (NULL);
-	histfile = expandstr("${HISTFILE-${HOME-}/.sh_history}");
-
-	if (histfile[0] == '\0')
-		return (NULL);
-	return (histfile);
-}
+#endif
 
 void
 histsave(void)
 {
-	HistEvent he;
-	char *histtmpname = NULL;
-	const char *histfile;
-	int fd;
-	FILE *f;
-
-	if (!savehist || (histfile = get_histfile()) == NULL)
+	int saved = errno;
+	if (!rootshell || !iflag)
 		return;
 	INTOFF;
-	asprintf(&histtmpname, "%s.XXXXXXXXXX", histfile);
-	if (histtmpname == NULL) {
-		INTON;
-		return;
-	}
-	fd = mkstemp(histtmpname);
-	if (fd == -1 || (f = fdopen(fd, "w")) == NULL) {
-		free(histtmpname);
-		INTON;
-		return;
-	}
-	if (history(hist, &he, H_SAVE_FP, f) < 1 ||
-	    rename(histtmpname, histfile) == -1)
-		unlink(histtmpname);
-	fclose(f);
-	free(histtmpname);
+	sh_history_sync(0);
 	INTON;
-
+	errno = saved;
 }
 
 void
 histload(void)
 {
-	const char *histfile;
-	HistEvent he;
-
-	if ((histfile = get_histfile()) == NULL)
+	int saved = errno;
+	if (!rootshell || !iflag)
 		return;
-	errno = 0;
-	if (history(hist, &he, H_LOAD, histfile) != -1 || errno == ENOENT)
-		savehist = 1;
+	INTOFF;
+	sh_history_sync(1);
+#ifndef NO_HISTORY
+	/* Mirror the committed snapshot for line editing, never as a delta. */
+	if (hist) {
+		HistEvent he;
+		history(hist, &he, H_CLEAR);
+		for (int i = 0; i < sh_history_count(); i++)
+			history(hist, &he, H_ENTER, sh_history_entry(i));
+	}
+#endif
+	INTON;
+	errno = saved;
 }
 
+#ifndef NO_HISTORY
 /*
  * Set history and editing status.  Called whenever the status may
  * have changed (figures out what to do).
@@ -247,30 +224,45 @@ setterm(const char *term)
 	if (rootshell && el != NULL && term != NULL)
 		el_set(el, EL_TERMINAL, term);
 }
+#endif
 
 int
-histcmd(int argc, char **argv __unused)
+histcmd(int argc __unused, char **argv __unused)
+{
+	static int active;
+	struct jmploc loc, *previous = handler;
+	char *volatile editfile = NULL;
+
+	if (sh_history_count() < 2)
+		error("no previous history entry");
+	if (active >= MAXHISTLOOPS)
+		error("called recursively too many times");
+	if (setjmp(loc.loc)) {
+		if (editfile)
+			unlink(editfile);
+		active--;
+		handler = previous;
+		longjmp(handler->loc, 1);
+	}
+	active++;
+	handler = &loc;
+	int result = fc_run(&editfile);
+	handler = previous;
+	active--;
+	return result;
+}
+
+static int
+fc_run(char *volatile *cleanup)
 {
 	const char *editor = NULL;
-	HistEvent he;
 	int lflg = 0, nflg = 0, rflg = 0, sflg = 0;
-	int i, retval;
+	int i, retval = 0;
 	const char *firststr, *laststr;
 	int first, last, direction;
 	char *pat = NULL, *repl = NULL;
-	static int active = 0;
-	struct jmploc jmploc;
-	struct jmploc *savehandler;
-	char editfilestr[PATH_MAX];
-	char *volatile editfile;
+	char *editfile = NULL;
 	FILE *efp = NULL;
-	int oldhistnum;
-
-	if (hist == NULL)
-		error("history not active");
-
-	if (argc == 1)
-		error("missing history argument");
 
 	while (not_fcnumber(*argptr))
 		do {
@@ -295,30 +287,13 @@ histcmd(int argc, char **argv __unused)
 			}
 		} while (nextopt_optptr != NULL);
 operands:
-	savehandler = handler;
 	/*
 	 * If executing...
 	 */
 	if (lflg == 0 || editor || sflg) {
 		lflg = 0;	/* ignore */
-		editfile = NULL;
-		/*
-		 * Catch interrupts to reset active counter and
-		 * cleanup temp files.
-		 */
-		if (setjmp(jmploc.loc)) {
-			active = 0;
-			if (editfile)
-				unlink(editfile);
-			handler = savehandler;
-			longjmp(handler->loc, 1);
-		}
-		handler = &jmploc;
-		if (++active > MAXHISTLOOPS) {
-			active = 0;
-			displayhist = 0;
-			error("called recursively too many times");
-		}
+		if (sflg)
+			editor = NULL;
 		/*
 		 * Set editor.
 		 */
@@ -368,12 +343,14 @@ operands:
 		last = first;
 		first = i;
 	}
-	/*
-	 * XXX - this should not depend on the event numbers
-	 * always increasing.  Add sequence numbers or offset
-	 * to the history element in next (diskbased) release.
-	 */
-	direction = first < last ? H_PREV : H_NEXT;
+	direction = first < last ? 1 : -1;
+	/* Snapshot before replay: even a single command can evict entries. */
+	int count = abs(last - first) + 1;
+	char **selected = stalloc(count * sizeof(*selected));
+	for (i = 0; i < count; i++) {
+		const char *s = sh_history_entry(first + i * direction);
+		selected[i] = pat ? fc_replace(s, pat, repl) : stsavestr(s);
+	}
 
 	/*
 	 * If editing, grab a temp file.
@@ -381,84 +358,67 @@ operands:
 	if (editor) {
 		int fd;
 		INTOFF;		/* easier */
-		sprintf(editfilestr, "%s/_shXXXXXX", _PATH_TMP);
-		if ((fd = mkstemp(editfilestr)) < 0)
+		editfile = stsavestr(_PATH_TMP "_shXXXXXX");
+		if ((fd = mkstemp(editfile)) < 0)
 			error("can't create temporary file %s", editfile);
-		editfile = editfilestr;
+		*cleanup = editfile;
 		if ((efp = fdopen(fd, "w")) == NULL) {
 			close(fd);
 			error("Out of space");
 		}
 	}
 
-	/*
-	 * Loop through selected history events.  If listing or executing,
-	 * do it now.  Otherwise, put into temp file and call the editor
-	 * after.
-	 *
-	 * The history interface needs rethinking, as the following
-	 * convolutions will demonstrate.
-	 */
-	history(hist, &he, H_FIRST);
-	retval = history(hist, &he, H_NEXT_EVENT, first);
-	for (;retval != -1; retval = history(hist, &he, direction)) {
+	for (i = 0; i < count; i++) {
+		const char *s = selected[i];
 		if (lflg) {
 			if (!nflg)
-				out1fmt("%5d ", he.num);
-			out1str(he.str);
+				out1fmt("%5d ", first + i * direction + 1);
+			out1str(s);
+			out1c('\n');
 		} else {
-			const char *s = pat ?
-			   fc_replace(he.str, pat, repl) : he.str;
-
 			if (sflg) {
-				if (displayhist) {
-					out2str(s);
-					flushout(out2);
-				}
+				out2fmt_flush("%s\n", s);
+				histsave();
+				sh_history_add(s);
 				evalstring(s, 0);
-				if (displayhist && hist) {
-					/*
-					 *  XXX what about recursive and
-					 *  relative histnums.
-					 */
-					oldhistnum = he.num;
-					history(hist, &he, H_ENTER, s);
-					/*
-					 * XXX H_ENTER moves the internal
-					 * cursor, set it back to the current
-					 * entry.
-					 */
-					history(hist, &he,
-					    H_NEXT_EVENT, oldhistnum);
-				}
-			} else
-				fputs(s, efp);
+				retval = exitstatus;
+			} else if (fputs(s, efp) == EOF || fputc('\n', efp) == EOF)
+				retval = 1;
 		}
-		/*
-		 * At end?  (if we were to lose last, we'd sure be
-		 * messed up).
-		 */
-		if (he.num == last)
-			break;
 	}
 	if (editor) {
 		char *editcmd;
 
-		fclose(efp);
+		if (fclose(efp) || retval)
+			error("cannot write editor file");
 		INTON;
 		editcmd = stalloc(strlen(editor) + strlen(editfile) + 2);
 		sprintf(editcmd, "%s %s", editor, editfile);
 		evalstring(editcmd, 0);	/* XXX - should use no JC command */
-		readcmdfile(editfile, 0 /* verify */);	/* XXX - should read back - quick tst */
+		if (exitstatus)
+			error("editor failed");
+		char *text = stalloc(SH_INPUT_LIMIT + 2);
+		INTOFF;
+		efp = fopen(editfile, "r");
+		if (!efp)
+			error("cannot open editor file");
+		size_t len = fread(text, 1, SH_INPUT_LIMIT + 1, efp);
+		int failed = ferror(efp);
+		if (fclose(efp) || failed || len > SH_INPUT_LIMIT || memchr(text, 0, len))
+			error("invalid editor file");
+		if (len && text[len - 1] == '\n')
+			len--;
+		text[len] = 0;
 		unlink(editfile);
+		*cleanup = NULL;
+		INTON;
+		histsave();
+		sh_history_add(text);
+		evalstring(text, 0);
+		retval = exitstatus;
 	}
 
-	if (lflg == 0 && active > 0)
-		--active;
-	if (displayhist)
-		displayhist = 0;
-	handler = savehandler;
-	return 0;
+	return retval;
 }
 
 static char *
@@ -495,51 +455,25 @@ not_fcnumber(const char *s)
 static int
 str_to_event(const char *str, int last)
 {
-	HistEvent he;
-	const char *s = str;
-	int relative = 0;
-	int i, retval;
-
-	retval = history(hist, &he, H_FIRST);
-	switch (*s) {
-	case '-':
-		relative = 1;
-		/*FALLTHROUGH*/
-	case '+':
-		s++;
-	}
+	int newest = sh_history_count() - 2; /* exclude fc itself */
+	const char *s = str + (*str == '-' || *str == '+');
 	if (is_number(s)) {
-		i = atoi(s);
-		if (relative) {
-			while (retval != -1 && i--) {
-				retval = history(hist, &he, H_NEXT);
-			}
-			if (retval == -1)
-				retval = history(hist, &he, H_LAST);
-		} else {
-			retval = history(hist, &he, H_NEXT_EVENT, i);
-			if (retval == -1) {
-				/*
-				 * the notion of first and last is
-				 * backwards to that of the history package
-				 */
-				retval = history(hist, &he, last ? H_FIRST : H_LAST);
-			}
-		}
-		if (retval == -1)
-			error("history number %s not found (internal error)",
-			       str);
-	} else {
-		/*
-		 * pattern
-		 */
-		retval = history(hist, &he, H_PREV_STR, str);
-		if (retval == -1)
-			error("history pattern not found: %s", str);
+		long number = strtol(s, NULL, 10);
+		if (number == 0)
+			error("invalid history number: %s", str);
+		if (*str == '-')
+			return number > newest + 1 ? 0 : newest + 1 - number;
+		if (number < 1 || number > newest + 1)
+			return last ? newest : 0;
+		return number - 1;
 	}
-	return (he.num);
+	for (int i = newest; i >= 0; i--)
+		if (!strncmp(sh_history_entry(i), str, strlen(str)))
+			return i;
+	error("history pattern not found: %s", str);
 }
 
+#ifndef NO_HISTORY
 int
 bindcmd(int argc, char **argv)
 {
@@ -777,17 +711,6 @@ sh_complete(EditLine *sel, int ch __unused)
 }
 
 #else
-#include "error.h"
-
-int
-histcmd(int argc __unused, char **argv __unused)
-{
-
-	error("not compiled with history support");
-	/*NOTREACHED*/
-	return (0);
-}
-
 int
 bindcmd(int argc __unused, char **argv __unused)
 {

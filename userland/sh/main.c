@@ -64,9 +64,7 @@
 #include "cd.h"
 #include "redir.h"
 #include "builtins.h"
-#ifndef NO_HISTORY
 #include "myhistedit.h"
-#endif
 
 int rootpid;
 int rootshell;
@@ -177,10 +175,6 @@ state2:
 			}
 		}
 	}
-#ifndef NO_HISTORY
-	if (iflag)
-		histload();
-#endif
 state3:
 	state = 4;
 	popstackmark(&smark2);
@@ -231,6 +225,7 @@ cmdloop(int top)
 		inter = 0;
 		if (iflag && top) {
 			inter++;
+			histload();
 			showjobs(1, SHOWJOBS_DEFAULT);
 			chkmail(0);
 			flushout(&output);
