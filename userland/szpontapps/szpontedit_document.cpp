@@ -14,6 +14,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/eventfd.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -696,6 +697,130 @@ bool RecoveryStore::remove(std::string &error) {
     fd_ = -1;
     sequence_ = 0;
     return true;
+}
+
+void FileJob::run() {
+    switch (op) {
+    case Operation::Open:
+    case Operation::Reload: {
+        document.path = path;
+        auto state = load_file(path, document.saved, document.identity, document.version, document.parent);
+        if (state == FileResult::TooLarge) error = "The file exceeds the 2 MiB editor limit.";
+        else if (state == FileResult::Missing) error = "The file no longer exists.";
+        else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
+        else if (state == FileResult::Ok && !SzpontUI::Utf8::valid(document.saved))
+            error = "This file is not a UTF-8 text document.";
+        else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
+            error = "File changed while reading. Try again.";
+        break;
+    }
+    case Operation::Inspect:
+        inspection = base->inspect();
+        break;
+    case Operation::Save:
+        // Keep the exact pre-prompt destination across the round trip.
+        if (!target) {
+            target = std::make_unique<Destination>(path);
+            if (copy && (path == base->path || target->state != FileResult::Missing)) {
+                error = "Choose a new filename for the copy.";
+                break;
+            }
+            if (path != base->path && target->state == FileResult::Ok) {
+                confirm = true;
+                break;
+            }
+        }
+        document = *base;
+        result = document.save(*target, text, error);
+        break;
+    case Operation::Publish:
+        store->publish(*base, text, error);
+        break;
+    case Operation::Claim: {
+        Recovery item;
+        found = store->claim(item, error);
+        document = std::move(item.document);
+        text = std::move(item.text);
+        break;
+    }
+    case Operation::Remove:
+        store->remove(error);
+        break;
+    }
+}
+
+DocumentIO::DocumentIO() {
+    fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd_ >= 0 && pthread_create(&thread_, nullptr, [](void *arg) -> void * {
+            static_cast<DocumentIO *>(arg)->work();
+            return nullptr;
+        }, this) != 0) {
+        close(fd_);
+        fd_ = -1;
+    }
+}
+
+DocumentIO::~DocumentIO() {
+    stop();
+    pthread_cond_destroy(&wake_);
+    pthread_mutex_destroy(&mutex_);
+}
+
+void DocumentIO::submit(std::unique_ptr<FileJob> job) {
+    pthread_mutex_lock(&mutex_);
+    for (auto it = pending_.begin(); it != pending_.end();) {
+        auto op = (*it)->op;
+        bool obsolete = (op == Operation::Inspect && job->op == Operation::Inspect) ||
+            ((op == Operation::Open || op == Operation::Reload) &&
+             (job->op == Operation::Open || job->op == Operation::Reload)) ||
+            (op == Operation::Publish && (*it)->store == job->store &&
+             (job->op == Operation::Publish || job->op == Operation::Remove));
+        if (obsolete) it = pending_.erase(it);
+        else ++it;
+    }
+    pending_.push_back(std::move(job));
+    pthread_cond_signal(&wake_);
+    pthread_mutex_unlock(&mutex_);
+}
+
+void DocumentIO::work() {
+    for (;;) {
+        pthread_mutex_lock(&mutex_);
+        while (pending_.empty() && !stopping_) pthread_cond_wait(&wake_, &mutex_);
+        if (pending_.empty()) {
+            pthread_mutex_unlock(&mutex_);
+            return;
+        }
+        auto job = std::move(pending_.front());
+        pending_.pop_front();
+        pthread_mutex_unlock(&mutex_);
+        job->run();
+        pthread_mutex_lock(&mutex_);
+        done_.push_back(std::move(job));
+        pthread_mutex_unlock(&mutex_);
+        while (eventfd_write(fd_, 1) < 0 && errno == EINTR) {}
+    }
+}
+
+std::deque<std::unique_ptr<FileJob>> DocumentIO::take() {
+    eventfd_t count;
+    while (eventfd_read(fd_, &count) < 0 && errno == EINTR) {}
+    std::deque<std::unique_ptr<FileJob>> jobs;
+    pthread_mutex_lock(&mutex_);
+    jobs.swap(done_);
+    pthread_mutex_unlock(&mutex_);
+    return jobs;
+}
+
+void DocumentIO::stop() {
+    if (fd_ < 0) return;
+    pthread_mutex_lock(&mutex_);
+    stopping_ = true;
+    pthread_cond_signal(&wake_);
+    pthread_mutex_unlock(&mutex_);
+    pthread_join(thread_, nullptr);
+    close(fd_);
+    fd_ = -1;
 }
 
 } // namespace SzpontEdit

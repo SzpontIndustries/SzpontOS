@@ -2,6 +2,8 @@
 
 #include <string>
 #include <memory>
+#include <deque>
+#include <pthread.h>
 #include <stdio.h>
 #include <sys/stat.h>
 
@@ -69,6 +71,48 @@ private:
     file_version_t lease_{}, slots_[2]{};
     int fd_{-1};
     unsigned long sequence_{0};
+};
+
+enum class Operation { Open, Reload, Inspect, Save, Publish, Claim, Remove };
+
+// Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
+// cross the thread boundary. Only the worker operates on a session lease.
+struct FileJob {
+    FileJob(Operation op, unsigned long generation, unsigned long revision)
+        : op(op), generation(generation), revision(revision) {}
+    Operation op;
+    unsigned long generation, revision;
+    std::shared_ptr<const Document> base;
+    std::shared_ptr<RecoveryStore> store;
+    std::string path, text, error;
+    bool copy{false}, confirm{false}, close_after{false}, scan_again{false};
+    std::unique_ptr<Destination> target;
+    Document document;
+    Inspection inspection;
+    StoreResult result{StoreResult::Rejected};
+    bool found{false};
+
+    void run();
+};
+
+class DocumentIO {
+public:
+    DocumentIO();
+    ~DocumentIO();
+    DocumentIO(const DocumentIO &) = delete;
+    DocumentIO &operator=(const DocumentIO &) = delete;
+    int fd() const { return fd_; }
+    void submit(std::unique_ptr<FileJob> job);
+    std::deque<std::unique_ptr<FileJob>> take();
+    void stop();
+private:
+    void work();
+    int fd_{-1};
+    pthread_t thread_{};
+    pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t wake_ = PTHREAD_COND_INITIALIZER;
+    bool stopping_{false};
+    std::deque<std::unique_ptr<FileJob>> pending_, done_;
 };
 
 } // namespace SzpontEdit

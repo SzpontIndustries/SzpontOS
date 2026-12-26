@@ -3,7 +3,6 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
-#include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include "szpontedit_document.hpp"
@@ -59,59 +58,96 @@ public:
         find_->on_click.connect([this]() { toggle_search(); });
         next_->on_click.connect([this]() { find_next(); });
         query_->on_return_pressed.connect([this](const std::string &) { find_next(); });
-        dialog_->on_dismissed.connect([this]() { text_->set_focus(); });
-        text_->on_changed.connect([this]() { title(); update(); schedule_recovery(); });
+        dialog_->on_dismissed.connect([this]() {
+            if (awaiting_replace_) {
+                awaiting_replace_ = false;
+                status("Save cancelled. Buffer kept.");
+            }
+            text_->set_focus();
+        });
+        text_->on_changed.connect([this]() {
+            ++revision_;
+            title();
+            update();
+            schedule_recovery();
+        });
         text_->on_cursor.connect([this]() { update(status_rect_); });
         window_.set_close_guard([this]() {
-            if (dialog_->is_visible() || (picker_ && picker_->is_visible())) return false;
-            if (!dirty()) return discard_recovery();
             if (allow_close_) return true;
+            if (modal() || closing_) return false;
+            if (saving_) {
+                close_requested_ = true;
+                status("Waiting for save…");
+                return false;
+            }
+            ++generation_;
+            if (!dirty()) {
+                finish_close();
+                return false;
+            }
             dialog_->present("Save changes before closing?",
-                document_.sync_pending ? "Folder sync failed. Save again to confirm your changes."
+                document_->sync_pending ? "Folder sync failed. Save again to confirm your changes."
                                        : "Discarding will lose your unsaved changes.",
                 "Save", [this]() { save_document(false, true); },
-                "Discard", [this]() {
-                    if (!discard_recovery()) return;
-                    allow_close_ = true;
-                    window_.close();
-                });
+                "Discard", [this]() { finish_close(); });
             return false;
+        });
+        if (io_.fd() >= 0) Application::instance()->watch_fd(io_.fd(), [this]() {
+            for (auto &job : io_.take()) {
+                if (allow_close_) break;
+                complete(std::move(job));
+            }
         });
     }
 
-    ~Editor() override {
+    bool ready() const { return io_.fd() >= 0; }
+
+    void shutdown() {
+        window_.editor = nullptr;
+        window_.set_close_guard({});
         stop_monitor();
-        if (recovery_timer_) Application::instance()->cancel_timer(recovery_timer_);
+        cancel_recovery();
+        Application::instance()->unwatch_fd(io_.fd());
+        // The display may disconnect without going through the close guard.
+        if (!allow_close_ && (!closing_ || revision_ != closing_revision_) && (dirty() || saving_)) publish();
+        io_.stop();
     }
 
     void offer_recovery() {
-        std::string error;
-        auto store = std::make_shared<RecoveryStore>();
-        auto item = std::make_shared<Recovery>();
-        bool found = store->claim(*item, error);
-        if (!error.empty()) status(error, true);
-        if (!found) { recovery_ = store; return; }
+        auto job = request(Operation::Claim);
+        job->store = std::make_shared<RecoveryStore>();
+        io_.submit(std::move(job));
+    }
+
+    void recovered(std::shared_ptr<FileJob> item) {
+        if (!item->error.empty()) status(item->error, true);
+        if (!item->found) return;
         auto label = item->document.path.empty() ? "Untitled" : item->document.path;
         dialog_->present("Recover unsaved document?", label + "\n" + std::to_string(item->text.size()) + " bytes — UTF-8",
-            "Restore", [this, item, store]() {
-                recovery_ = store;
-                document_ = std::move(item->document);
+            "Restore", [this, item]() {
+                if (!current(*item)) return;
+                ++generation_;
+                recovery_ = item->store;
+                document_ = std::make_shared<Document>(std::move(item->document));
                 monitor_document();
                 text_->set_text(std::move(item->text));
                 status("Recovered unsaved document — UTF-8");
                 focus_editor();
             },
-            "Discard", [this, store]() {
-                std::string error;
-                if (!store->remove(error)) return status(error, true);
-                status("Recovery discarded");
-                offer_recovery();
+            "Discard", [this, item]() {
+                auto job = request(Operation::Remove);
+                job->store = item->store;
+                job->scan_again = true;
+                io_.submit(std::move(job));
             });
     }
 
     void check_disk() {
-        if (document_.path.empty()) return;
-        auto current = document_.inspect();
+        if (document_->path.empty() || closing_ || saving_) return;
+        io_.submit(request(Operation::Inspect));
+    }
+
+    void inspected(const Inspection &current) {
         if (current == observed_) return;
         observed_ = current;
         title();
@@ -127,10 +163,12 @@ public:
     }
 
     void open_initial(const std::string &argument) {
+        if (argument.empty()) return offer_recovery();
         char cwd[256]{};
-        if (!argument.empty() && argument.front() != '/' && getcwd(cwd, sizeof(cwd)))
+        if (argument.front() != '/' && getcwd(cwd, sizeof(cwd)))
             open_file(std::string(cwd) + "/" + argument);
-        else if (!argument.empty()) open_file(argument);
+        else open_file(argument);
+        initial_generation_ = generation_;
     }
 
     bool focus_editor() {
@@ -200,36 +238,108 @@ protected:
     }
 
 private:
-    void schedule_recovery() {
-        // Bound the delay even if the user types continuously.
-        if (recovery_timer_) return;
-        recovery_timer_ = Application::instance()->set_timeout(900, [this]() {
-            recovery_timer_ = 0;
-            if (!dirty()) return;
-            std::string error;
-            if (!recovery_->publish(document_, text_->text(), error)) {
-                status(error, true);
+    bool modal() const { return dialog_->is_visible() || (picker_ && picker_->is_visible()); }
+
+    std::unique_ptr<FileJob> request(Operation op) const {
+        auto job = std::make_unique<FileJob>(op, generation_, revision_);
+        job->base = document_;
+        return job;
+    }
+
+    bool current(const FileJob &job) const {
+        return job.generation == generation_ && job.revision == revision_ && job.base == document_;
+    }
+
+    void complete(std::unique_ptr<FileJob> job) {
+        switch (job->op) {
+        case Operation::Open:
+        case Operation::Reload:
+            if (current(*job)) {
+                opened(*job);
+                if (job->generation == initial_generation_) offer_recovery();
+            } else if (job->generation == generation_) status("Open cancelled. New edits kept.");
+            break;
+        case Operation::Inspect:
+            if (job->base == document_ && !saving_ && !closing_) inspected(job->inspection);
+            break;
+        case Operation::Save:
+            saved(std::move(job));
+            break;
+        case Operation::Claim:
+            if (current(*job) && !modal()) recovered(std::move(job));
+            break;
+        case Operation::Publish:
+            if (job->store != recovery_ || job->base != document_ || job->revision != revision_ || closing_) break;
+            if (!job->error.empty()) {
+                if (!error_ || status_.find("Recovery ") == 0) status(job->error, true);
                 notice("Recovery unavailable. Save a copy to keep your edits.");
-                recovery_timer_ = Application::instance()->set_timeout(5000, [this]() {
-                    recovery_timer_ = 0;
-                    schedule_recovery();
-                });
-            } else if (status_.find("Recovery ") == 0) status("Recovery copy saved");
+                schedule_recovery(5000);
+            } else {
+                if (notice_.find("Recovery unavailable") == 0) notice({});
+                if (status_.find("Recovery ") == 0) status("Recovery copy saved");
+            }
+            break;
+        case Operation::Remove:
+            if (job->close_after) {
+                closing_ = false;
+                if (current(*job) && job->error.empty()) {
+                    allow_close_ = true;
+                    window_.close();
+                    return;
+                }
+                if (dirty()) publish();
+                else if (!job->error.empty()) {
+                    // A stale lease must not trap a durably saved document.
+                    recovery_ = std::make_shared<RecoveryStore>();
+                }
+                if (job->error.empty()) status("New edits kept. Window remains open.");
+            }
+            if (!job->error.empty()) status(job->error, true);
+            else if (job->scan_again && current(*job)) {
+                status("Recovery discarded");
+                offer_recovery();
+            }
+            break;
+        }
+    }
+
+    void publish() {
+        auto job = request(Operation::Publish);
+        job->store = recovery_;
+        job->text = text_->text();
+        io_.submit(std::move(job));
+    }
+
+    void schedule_recovery(int delay = 900) {
+        // Bound the delay even if the user types continuously.
+        if (recovery_timer_ || closing_) return;
+        recovery_timer_ = Application::instance()->set_timeout(delay, [this]() {
+            recovery_timer_ = 0;
+            if (dirty()) publish();
         });
     }
 
-    bool discard_recovery() {
-        std::string error;
-        if (!recovery_->remove(error)) {
-            status(error, true);
-            return false;
-        }
+    void cancel_recovery() {
         if (recovery_timer_) Application::instance()->cancel_timer(recovery_timer_);
         recovery_timer_ = 0;
-        return true;
     }
 
-    bool dirty() const { return document_.dirty(text_->text()); }
+    void retire_session(bool close_after = false) {
+        cancel_recovery();
+        auto job = request(Operation::Remove);
+        job->store = recovery_;
+        job->close_after = close_after;
+        if (!close_after) recovery_ = std::make_shared<RecoveryStore>();
+        io_.submit(std::move(job));
+    }
+
+    void finish_close() {
+        closing_ = true;
+        closing_revision_ = revision_;
+        retire_session(true);
+    }
+
+    bool dirty() const { return document_->dirty(text_->text()); }
 
     void notice(std::string message) {
         notice_ = std::move(message);
@@ -305,7 +415,7 @@ private:
     void monitor_document() {
         observed_ = {};
         if (!notice_.empty()) notice({});
-        const auto &path = document_.path;
+        const auto &path = document_->path;
         if (path.empty()) {
             stop_monitor();
             parent_.clear();
@@ -330,7 +440,7 @@ private:
     }
 
     void title() {
-        const auto &path = document_.path;
+        const auto &path = document_->path;
         std::string name = path.empty() ? "Untitled" : path.substr(path.find_last_of('/') + 1);
         if (observed_.change != DiskChange::Unchanged) name += " [Disk change]";
         window_.set_title(name + (dirty() ? " • Text Editor" : " — Text Editor"));
@@ -343,7 +453,7 @@ private:
     }
 
     void confirm_discard(std::function<void()> action) {
-        if (document_.sync_pending) {
+        if (document_->sync_pending) {
             dialog_->present("Save not confirmed", "Folder sync failed. Changes may be lost. Save again to retry.",
                              "Discard changes", std::move(action));
             return;
@@ -353,29 +463,34 @@ private:
     }
 
     void action_open() {
+        if (saving_ || closing_ || modal()) return;
+        ++generation_;
         if (dirty()) confirm_discard([this]() { choose_file(false); });
         else choose_file(false);
     }
 
     void action_reload() {
-        if (dialog_->is_visible() || (picker_ && picker_->is_visible())) return;
-        if (document_.path.empty()) {
+        if (saving_ || closing_ || modal()) return;
+        if (document_->path.empty()) {
             status("Open or save a document before reloading.", true);
             return;
         }
-        auto reload = [this]() { open_file(document_.path, true); };
+        ++generation_;
+        auto reload = [this]() { open_file(document_->path, true); };
         if (!dirty()) return reload();
         dialog_->present("Discard changes and reload?",
-                         document_.sync_pending ? "Folder sync is unconfirmed. Reloading may\nlose changes. Save again to retry sync."
+                         document_->sync_pending ? "Folder sync is unconfirmed. Reloading may\nlose changes. Save again to retry sync."
                                                 : "Reloading will discard unsaved edits.",
                          "Reload", reload, "Save copy", [this]() { choose_file(true, false, true); });
     }
 
     void choose_file(bool save, bool close_after = false, bool copy = false) {
-        if (picker_ && picker_->is_visible()) picker_->close();
+        if (saving_ || closing_ || modal()) return;
+        ++generation_;
         const char *caption = copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
-        picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_.path + ".copy" : document_.path, &window_);
-        picker_->on_path.connect([this, save, close_after, copy](const std::string &selected) {
+        picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
+        picker_->on_path.connect([this, save, close_after, copy, revision = revision_](const std::string &selected) {
+            if (revision != revision_) return status("Document changed. Choose the file again.", true);
             if (save) save_to(selected, close_after, copy);
             else open_file(selected);
         });
@@ -383,75 +498,110 @@ private:
     }
 
     void open_file(const std::string &path, bool reload = false) {
-        Document candidate;
-        candidate.path = path;
-        auto result = load_file(path, candidate.saved, candidate.identity, candidate.version, candidate.parent);
-        bool valid = result == FileResult::Ok && Utf8::valid(candidate.saved);
-        // Validation can take time on large buffers. Commit only if the name
-        // still refers to the snapshot that passed validation.
-        if (valid && candidate.inspect().change != DiskChange::Unchanged) result = FileResult::Changed;
-        if (result != FileResult::Ok || !valid) {
-            const char *reason = "File unavailable or access denied.";
-            if (result == FileResult::TooLarge) reason = "The file exceeds the 2 MiB editor limit.";
-            else if (result == FileResult::Ok) reason = "This file is not a UTF-8 text document.";
-            else if (result == FileResult::Missing) reason = "The file no longer exists.";
-            else if (result == FileResult::Changed) reason = "File changed while reading. Try again.";
+        ++generation_;
+        auto job = request(reload ? Operation::Reload : Operation::Open);
+        job->path = path;
+        status(reload ? "Reloading…" : "Opening…");
+        io_.submit(std::move(job));
+    }
+
+    void opened(FileJob &job) {
+        bool reload = job.op == Operation::Reload;
+        if (!job.error.empty()) {
             if (reload) {
                 check_disk();
-                notice(reason);
+                notice(job.error);
                 status("Reload failed. Buffer kept.", true);
-            } else status(reason, true);
+            } else status(job.error, true);
             return;
         }
-        if (!discard_recovery()) return;
-        document_ = std::move(candidate);
+        retire_session();
+        document_ = std::make_shared<Document>(std::move(job.document));
         monitor_document();
-        text_->set_text(document_.saved);
-        title();
+        text_->set_text(document_->saved);
         status(reload ? "Reloaded — UTF-8" : "UTF-8");
         focus_editor();
         std::printf("[SzpontEdit] Document opened\n");
     }
 
     void save_document(bool choose, bool close_after = false) {
-        if (choose || document_.path.empty()) choose_file(true, close_after);
-        else save_to(document_.path, close_after);
+        if (closing_ || modal()) return;
+        if (saving_) {
+            if (!choose) {
+                repeat_save_ = request(Operation::Save);
+                repeat_save_->text = text_->text();
+            }
+            status("Save in progress…");
+            return;
+        }
+        if (choose || document_->path.empty()) choose_file(true, close_after);
+        else save_to(document_->path, close_after);
     }
 
     void save_to(const std::string &destination, bool close_after, bool copy = false) {
-        Destination target(destination);
-        if (copy && (destination == document_.path || target.state != FileResult::Missing)) {
-            status("Choose a new filename for the copy.", true);
+        ++generation_;
+        auto job = request(Operation::Save);
+        job->path = destination;
+        job->text = text_->text();
+        job->copy = copy;
+        job->close_after = close_after;
+        saving_ = true;
+        status("Saving…");
+        io_.submit(std::move(job));
+    }
+
+    void saved(std::shared_ptr<FileJob> job) {
+        saving_ = false;
+        job->close_after |= close_requested_;
+        close_requested_ = false;
+        auto again = std::move(repeat_save_);
+        if (job->generation != generation_ || job->base != document_) return;
+        if (job->confirm) {
+            if (!current(*job)) return status("Document changed. Save again.", true);
+            awaiting_replace_ = true;
+            status("Waiting for replacement confirmation");
+            dialog_->present("Replace the existing file?", "Saving here will replace the previous contents.",
+                             "Replace file", [this, job]() {
+                if (!current(*job)) return status("Document changed. Save again.", true);
+                saving_ = true;
+                job->confirm = false;
+                status("Saving…");
+                io_.submit(std::make_unique<FileJob>(std::move(*job)));
+            });
+            std::printf("[SzpontEdit] Awaiting replacement confirmation\n");
             return;
         }
-        bool confirm = destination != document_.path && target.state == FileResult::Ok;
-        auto write = [this, close_after, target = std::move(target)]() {
-            std::string error;
-            auto result = document_.save(target, text_->text(), error);
-            if (result == StoreResult::Saved || result == StoreResult::SyncPending) monitor_document();
+        // Advance only the disk baseline. Never install the submitted text
+        // into the widget: undo history and intervening edits belong to it.
+        if (job->result == StoreResult::Saved || job->result == StoreResult::SyncPending) {
+            document_ = std::make_shared<Document>(std::move(job->document));
+            monitor_document();
             title();
-            if (result == StoreResult::Saved) {
-                // A durable Save As must not trap the window in a stale lease.
-                bool cleaned = discard_recovery();
-                recovery_ = std::make_shared<RecoveryStore>();
-                if (close_after) return window_.close();
-                status(cleaned ? "Saved" : "Saved. Previous recovery session kept.", !cleaned);
-            }
-            else if (result == StoreResult::Conflict) {
+            cancel_recovery();
+            if (dirty()) publish();
+            if (job->result == StoreResult::Saved) {
+                if (job->revision == revision_ && job->close_after) return finish_close();
+                if (!dirty()) retire_session();
+                if (again && again->revision != job->revision && document_->dirty(again->text)) {
+                    again->base = document_;
+                    again->path = document_->path;
+                    again->close_after = job->close_after;
+                    saving_ = true;
+                    status("Saving…");
+                    io_.submit(std::move(again));
+                    return;
+                }
+                status(dirty() ? "Earlier revision saved. New edits are unsaved." : "Saved");
+            } else status(job->error, true);
+        } else {
+            if (job->result == StoreResult::Conflict) {
                 notice("Save conflict. Keep editing or save a copy elsewhere.");
-                status("Save conflict: " + error, true);
-            }
-            else {
-                if (result == StoreResult::SyncPending) schedule_recovery();
-                status(error, true);
-            }
-            focus_editor();
-        };
-        if (confirm) {
-            dialog_->present("Replace the existing file?", "Saving here will replace the previous contents.",
-                             "Replace file", std::move(write));
-            std::printf("[SzpontEdit] Awaiting replacement confirmation\n");
-        } else write();
+                status("Save conflict: " + job->error, true);
+            } else status(job->error, true);
+            if (dirty()) schedule_recovery();
+            check_disk();
+        }
+        focus_editor();
     }
 
     void toggle_search() {
@@ -486,7 +636,11 @@ private:
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
     Rect status_rect_, notice_rect_;
-    Document document_;
+    DocumentIO io_;
+    std::shared_ptr<const Document> document_{std::make_shared<Document>()};
+    unsigned long generation_{0}, revision_{0}, initial_generation_{0}, closing_revision_{0};
+    std::unique_ptr<FileJob> repeat_save_;
+    bool saving_{false}, awaiting_replace_{false}, close_requested_{false}, closing_{false};
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
     std::string notice_, parent_, filename_;
@@ -517,11 +671,17 @@ int main(int argc, char **argv) {
     auto window = std::make_shared<EditorWindow>();
     window->set_app_id("szpontedit");
     auto editor = std::make_shared<Editor>(*window);
+    if (!editor->ready()) {
+        std::fprintf(stderr, "SzpontEdit: cannot start document I/O worker\n");
+        return 1;
+    }
     window->editor = editor.get();
     window->set_root_widget(editor);
     if (argc > 1) editor->open_initial(argv[1]);
     window->show();
     editor->focus_editor();
-    editor->offer_recovery();
-    return app.exec();
+    if (argc <= 1) editor->offer_recovery();
+    int result = app.exec();
+    editor->shutdown();
+    return result;
 }
