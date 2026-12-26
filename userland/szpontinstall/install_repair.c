@@ -105,6 +105,8 @@ install_error_t install_repair_runtime(install_repair_t *op, const install_manif
     /* Keep the boot barrier through an independent read-only mount. Only
      * remove it when the complete installation verifies, then remount again. */
     install_config_t regional = c->runtime.regional;
+    uint8_t source_digest[32];
+    memcpy(source_digest, c->runtime.source_digest, sizeof(source_digest));
     op->expected_recovery = NULL;
     r->state = DISK_INCOMPLETE;
     for (unsigned finish = 0; finish < 2; ++finish) {
@@ -115,7 +117,8 @@ install_error_t install_repair_runtime(install_repair_t *op, const install_manif
         op->stage(op->context, finish ? STAGE_VERIFY_COMMIT : STAGE_VERIFY);
         error = install_recovery_check(op, m, NULL, target, NULL, RECOVER_NONE);
         if (error) return error;
-        if (memcmp(&regional, &c->runtime.regional, sizeof(regional)) || c->runtime.count ||
+        if (memcmp(source_digest, c->runtime.source_digest, sizeof(source_digest)) ||
+            memcmp(&regional, &c->runtime.regional, sizeof(regional)) || c->runtime.count ||
             c->runtime.interrupted_mount || c->runtime.pending != !finish || c->esp != CHECK_MATCH ||
             c->manifest != FILES_MATCH || c->state != (finish ? RECOVERY_VERIFIED : RECOVERY_RUNTIME))
             return INSTALL_VERIFICATION;

@@ -81,6 +81,7 @@ install_operation_t install_recovery_operation(install_recovery_state_t state) {
 
 static bool same_runtime(const install_runtime_plan_t *a, const install_runtime_plan_t *b) {
     return a->pending == b->pending && a->legacy == b->legacy && a->interrupted_mount == b->interrupted_mount &&
+           !memcmp(a->source_digest, b->source_digest, sizeof(a->source_digest)) &&
            a->count == b->count && a->count <= RUNTIME_COUNT(a->entries) &&
            !memcmp(a->entries, b->entries, a->count * sizeof(*a->entries)) &&
            !memcmp(&a->regional, &b->regional, sizeof(a->regional));

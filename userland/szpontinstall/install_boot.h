@@ -22,6 +22,14 @@ typedef struct {
     desktop_crc_t desktop;
     uint8_t checksum[32];
 } install_desktop_source_t;
+/* Prefix the envelope so a truncated record cannot become a legacy binding. */
+typedef struct {
+    uint8_t version[8];
+    install_desktop_source_t runtime;
+    uint8_t root[16], home[16];
+    runtime_settings_t generated;
+    uint8_t checksum[32];
+} install_runtime_source_t;
 typedef struct install_boot install_boot_t;
 
 /* The context owns the verified descriptors. Borrow or copy the three ESP

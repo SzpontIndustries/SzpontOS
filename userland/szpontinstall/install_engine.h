@@ -106,6 +106,7 @@ typedef enum { RECORD_UNCHECKED, RECORD_EMPTY, RECORD_INVALID, RECORD_KEEP, RECO
 
 typedef struct {
     bool pending, legacy, interrupted_mount;
+    uint8_t source_digest[32];
     unsigned count;
     /* Manifest indices below 32768, generated Xorg outputs above them. */
     uint16_t entries[RUNTIME_MANIFEST_MAX + RUNTIME_XORG_COUNT];

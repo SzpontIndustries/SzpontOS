@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE 1
 #endif
 #include "install_engine.h"
+#include "install_record.h"
 #include "install_reinstall.h"
 #include "install_fresh.h"
 #include "../account_store.h"
@@ -115,10 +116,7 @@ static const entry_t *lookup(const install_manifest_t *m, unsigned end, const ch
 
 static const char *const runtime[] = {"dev", "proc", "sys", "tmp", "run", "rescue", "mnt", "var/run"};
 static const char *const volatile_prefix[] = {"var/lib/xkb/", "var/log/"};
-static const char *const settings[] = {"etc/hostname", "etc/environment", "etc/timezone", "etc/localtime",
-                                       XORG_HARDWARE, XORG_SOFTWARE};
-enum { SETTING_COUNT = RUNTIME_COUNT(settings), FIRST_XORG = SETTING_COUNT - RUNTIME_XORG_COUNT,
-       GENERATED_ID = 32768 };
+enum { GENERATED_ID = 32768 };
 
 static bool canonical_field(const char *field, size_t size) {
     bool terminated = false;
@@ -192,7 +190,6 @@ static int check_entry(const entry_t *e, const char *path, bool installed) {
 
 static int stream(const entry_t *e, const char *path, const char *output);
 static int read_setting(const char *path, char *data);
-static const char layout_pattern[] = "Option \"XkbLayout\" \"us\"";
 
 static bool runtime_entry(const install_manifest_t *m, unsigned index) {
     for (unsigned i = 0; i < m->runtime_count; ++i) if (m->runtime[i] == index) return true;
@@ -624,20 +621,17 @@ static int render_xorg(const install_manifest_t *m, const install_config_t *c, u
     int n = read_setting(path, data);
     if (n <= 0 || memchr(data, 0, n) || (m && (!source || source->kind != 'f' || source->size != (unsigned)n ||
         install_crc32(0, data, n) != source->crc))) return fail("invalid Xorg source", path);
-    char *layout = strstr(data, layout_pattern);
-    if (!layout || strstr(data, "XkbLayout") != layout + sizeof("Option \"") - 1 ||
-        strstr(layout + sizeof(layout_pattern) - 1, "XkbLayout") || !strstr(data, "Section \"Screen\""))
-        return fail("invalid XKB template", path);
-    memcpy(layout + sizeof(layout_pattern) - sizeof("us\""), c->keyboard, 2);
+    if (!apply_xorg_layout(data, c->keyboard)) return fail("invalid XKB template", path);
     *entry = (entry_t){.kind = 'f', .mode = 0644, .size = n, .crc = install_crc32(0, data, n)};
     strcpy(entry->path, settings[i]);
     return 0;
 }
 
-static int deploy_settings(const install_manifest_t *m, const install_config_t *c, bool verify, unsigned end) {
+static int deploy_settings(const install_manifest_t *m, const install_config_t *c, bool verify, unsigned end,
+                           runtime_settings_t *generated) {
     if (install_config_error(c)) return fail("invalid regional settings", target_dir);
     char data[INSTALL_EXT2_BLOCK + 1], actual[INSTALL_EXT2_BLOCK + 1], path[256];
-    for (unsigned i = 0; i < end; ++i) {
+    for (unsigned i = 0; i < (generated ? SETTING_COUNT : end); ++i) {
         int n;
         if (i == 0 || i == 2) n = snprintf(data, sizeof(data), "%s\n", i ? c->timezone : c->hostname);
         else if (i == 1) n = snprintf(data, sizeof(data), "LANG=%s\nTZ=%s\nXKB_DEFAULT_LAYOUT=%s\n",
@@ -655,6 +649,9 @@ static int deploy_settings(const install_manifest_t *m, const install_config_t *
         }
         snprintf(path, sizeof(path), "%s/%s", target_dir, settings[i]);
         if (n <= 0 || n > INSTALL_EXT2_BLOCK) return fail("invalid generated size", path);
+        if (generated && blake2b256(generated->digest[i], data, n)) return fail("cannot hash configuration", path);
+        /* Recovery derives expected outputs without trusting damaged files. */
+        if (i >= end) continue;
         entry_t e = {.kind = 'f', .mode = 0644, .size = n};
         if (verify) {
             struct stat st;
@@ -666,7 +663,8 @@ static int deploy_settings(const install_manifest_t *m, const install_config_t *
     return 0;
 }
 
-static int verify_installed_settings(const install_manifest_t *m, install_config_t *out, bool inputs_only) {
+static int verify_installed_settings(const install_manifest_t *m, install_config_t *out, bool inputs_only,
+                                     runtime_settings_t *generated) {
     install_config_t c = {0};
     char data[INSTALL_EXT2_BLOCK + 1];
     int n = read_setting(TARGET_FILE("/etc/hostname"), data);
@@ -685,7 +683,7 @@ static int verify_installed_settings(const install_manifest_t *m, install_config
         line = end + 1;
     }
     /* Exact regeneration rejects extra fields, ambiguous keys and embedded NULs. */
-    if (deploy_settings(m, &c, true, inputs_only ? FIRST_XORG : SETTING_COUNT)) return -1;
+    if (deploy_settings(m, &c, true, inputs_only ? FIRST_XORG : SETTING_COUNT, generated)) return -1;
     if (out) *out = c;
     return 0;
 }
@@ -707,42 +705,47 @@ static int identity_failure(identity_status_t status, const char *path) {
 }
 
 static bool source_identity(const install_manifest_t *m, const install_binding_t *boot,
-                            install_desktop_source_t *record, bool extended) {
+                            install_runtime_source_t *record, size_t length, const install_volumes_t *volumes,
+                            const runtime_settings_t *generated) {
     memset(record, 0, sizeof(*record));
-    install_source_t *s = &record->source;
+    install_desktop_source_t *desktop = &record->runtime;
+    install_source_t *s = &desktop->source;
     s->boot = *boot;
-    memcpy(s->version, extended ? "SZDEP003" : "SZDEP002", 8);
+    memcpy(s->version, length == sizeof(*s) ? "SZDEP002" : "SZDEP003", 8);
     memcpy(s->crc, m->boot_crc, sizeof(s->crc));
     if (m->profile != boot->profile || !install_manifest_identity(m, s->manifest) ||
         blake2b256(s->checksum, s, offsetof(install_source_t, checksum))) return false;
-    if (!extended) return true;
-    record->desktop = m->desktop;
-    return !blake2b256(record->checksum, record, offsetof(install_desktop_source_t, checksum));
+    if (length == sizeof(*s)) return true;
+    desktop->desktop = m->desktop;
+    if (blake2b256(desktop->checksum, desktop, offsetof(install_desktop_source_t, checksum))) return false;
+    if (length == sizeof(*desktop)) return true;
+    memcpy(record->version, "SZDEP004", 8);
+    memcpy(record->root, volumes->root, 16);
+    memcpy(record->home, volumes->home, 16);
+    record->generated = *generated;
+    return !blake2b256(record->checksum, record, offsetof(install_runtime_source_t, checksum));
 }
 
-static bool binding_metadata(const struct stat *st) {
-    return valid_fstab_metadata(st) && (st->st_mode & 07777) == 0444 &&
-           (st->st_size == sizeof(install_binding_t) || st->st_size == sizeof(install_source_t) ||
-            st->st_size == sizeof(install_desktop_source_t));
-}
-
-static bool read_binding(install_binding_t *binding, const install_manifest_t *m, bool *legacy) {
-    char data[sizeof(install_desktop_source_t) + 1];
+static bool read_binding(install_binding_t *binding, const install_manifest_t *m, install_runtime_plan_t *plan,
+                         const install_volumes_t *volumes, const runtime_settings_t *prepared) {
+    install_runtime_source_t actual, expected;
     size_t used;
-    if (read_identity(TARGET_FILE("/" BOOT_BINDING), data, sizeof(data), binding_metadata, &used) != IDENTITY_VALID) return false;
-    memcpy(binding, data, sizeof(*binding));
-    if (legacy) *legacy = used == sizeof(*binding);
-    if (used == sizeof(*binding)) return !m || legacy;
-    install_desktop_source_t actual = {0}, expected;
-    memcpy(&actual, data, used);
-    bool extended = used == sizeof(actual);
-    uint8_t digest[32];
-    if (extended && (binding->profile != PROFILE_DESKTOP ||
-        blake2b256(digest, &actual, offsetof(install_desktop_source_t, checksum)) || memcmp(actual.checksum, digest, 32))) return false;
-    return !memcmp(actual.source.version, extended ? "SZDEP003" : "SZDEP002", 8) &&
-           !blake2b256(digest, &actual.source, offsetof(install_source_t, checksum)) &&
-           !memcmp(actual.source.checksum, digest, 32) && (!m || (source_identity(m, binding, &expected, extended) &&
-           !memcmp(&expected, &actual, used)));
+    if (!read_runtime_record(TARGET_FILE("/" BOOT_BINDING), volumes, &actual, &used,
+                             plan ? plan->source_digest : NULL)) return false;
+    *binding = actual.runtime.source.boot;
+    if (m && m->profile != binding->profile) return false;
+    if (plan) plan->legacy = used == sizeof(*binding);
+    if (used == sizeof(*binding)) return plan != NULL;
+    runtime_settings_t derived;
+    if (used == sizeof(actual)) {
+        if (!prepared) {
+            if (verify_installed_settings(m, NULL, true, &derived)) return false;
+            prepared = &derived;
+        }
+        if (memcmp(prepared, &actual.generated, sizeof(*prepared))) return false;
+    }
+    return !m || (source_identity(m, binding, &expected, used, volumes, prepared) &&
+                  !memcmp(&expected, &actual, sizeof(actual)));
 }
 
 static int sync_volume(const char *path);
@@ -852,7 +855,7 @@ static int runtime_scan(const install_manifest_t *m, install_runtime_plan_t *pla
     for (unsigned i = 0; i < m->count + outputs; ++i) {
         unsigned id = i < m->count ? i : GENERATED_ID + i - m->count;
         /* The manifest pass has checked every parent, including etc/X11. */
-        if (i == m->count && verify_installed_settings(m, &plan->regional, true)) return -1;
+        if (i == m->count && verify_installed_settings(m, &plan->regional, true, NULL)) return -1;
         bool candidate = i >= m->count || runtime_entry(m, i);
         const entry_t *e = i < m->count ? &m->entries[i] : runtime_output(m, plan, id, &generated, data);
         if (!e) return -1;
@@ -990,7 +993,7 @@ static bool runtime_replace(const install_manifest_t *m, const install_runtime_p
     if (plan->count > RUNTIME_COUNT(plan->entries)) return false;
     if (m->profile == PROFILE_DESKTOP) {
         install_config_t actual;
-        if (verify_installed_settings(m, &actual, true) || memcmp(&actual, &plan->regional, sizeof(actual))) return false;
+        if (verify_installed_settings(m, &actual, true, NULL) || memcmp(&actual, &plan->regional, sizeof(actual))) return false;
     }
     if (!plan->pending && (mkdir(REPAIR_DIR, 0700) || sync_volume(target_dir))) return false;
     struct stat st;
@@ -1032,6 +1035,14 @@ bool install_runtime_publish(install_result_t *r, const install_manifest_t *m, i
     bool ok = !statfs(target_dir, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
               (fs.f_flags & SZPONT_MS_OWNER_ONLY) && !(fs.f_flags & MS_RDONLY) &&
               !memcmp(&fs.f_fsid, r->recovery.root_uuid, sizeof(fs.f_fsid));
+    install_binding_t binding;
+    install_volumes_t volumes;
+    memcpy(volumes.root, r->recovery.root_uuid, 16);
+    memcpy(volumes.home, r->recovery.home_uuid, 16);
+    install_runtime_plan_t current;
+    if (ok) ok = read_binding(&binding, m, &current, &volumes, NULL) &&
+                 !memcmp(current.source_digest, r->recovery.runtime.source_digest, 32) &&
+                 !memcmp(&binding, &r->binding, sizeof(binding));
     if (ok) ok = finish ? !rmdir(REPAIR_DIR) && !sync_volume(target_dir) : runtime_replace(m, &r->recovery.runtime);
     if (umount(target_dir)) return false;
     *target = TARGET_PRIVATE;
@@ -1078,7 +1089,8 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
             !!(home.f_flags & MS_RDONLY) != readonly || memcmp(&home.f_fsid, root->home_uuid, sizeof(home.f_fsid)))
             return fail("unexpected home filesystem or mount mode", HOME_TARGET);
     }
-    if (deploy_settings(m, root->config, phase != COPY_SYSTEM, SETTING_COUNT)) return -1;
+    runtime_settings_t generated;
+    if (deploy_settings(m, root->config, phase != COPY_SYSTEM, SETTING_COUNT, &generated)) return -1;
     if (root->preserved) {
         if (!install_accounts_restore(target_dir, root->preserved, phase != COPY_SYSTEM))
             return fail("preserved account validation failed", target_dir);
@@ -1090,14 +1102,18 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
         return fail("account backup creation or verification failed", target_dir);
     if (commit && (!root->preserved || phase >= WRITE_COMMIT)) {
         install_binding_t actual;
+        install_volumes_t volumes = {0};
+        memcpy(volumes.root, root->ext2_uuid, 16);
+        if (*root->home_path) memcpy(volumes.home, root->home_uuid, 16);
         if (phase == COPY_SYSTEM || (root->preserved && phase == WRITE_COMMIT)) {
-            install_desktop_source_t source;
+            install_runtime_source_t source;
             bool extended = m->profile == PROFILE_DESKTOP;
-            entry_t entry = {.kind = 'f', .mode = 0444, .size = extended ? sizeof(source) : sizeof(source.source)};
-            if (!source_identity(m, &root->binding, &source, extended) ||
-                write_generated(&entry, TARGET_FILE("/" BOOT_BINDING), (const char *)&source)) return -1;
+            entry_t entry = {.kind = 'f', .mode = 0444, .size = extended ? sizeof(source) : sizeof(source.runtime.source)};
+            const char *wire = extended ? (const char *)&source : (const char *)&source.runtime.source;
+            if (!source_identity(m, &root->binding, &source, entry.size, &volumes, &generated) ||
+                write_generated(&entry, TARGET_FILE("/" BOOT_BINDING), wire)) return -1;
         }
-        if (phase != COPY_SYSTEM && (!read_binding(&actual, m, NULL) || memcmp(&actual, &root->binding, sizeof(actual))))
+        if (phase != COPY_SYSTEM && (!read_binding(&actual, m, NULL, &volumes, &generated) || memcmp(&actual, &root->binding, sizeof(actual))))
             return fail("boot binding verification failed", BOOT_BINDING);
     }
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
@@ -1207,7 +1223,8 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
             struct stat pending;
             if (!*r->recovery.disk && (!lstat(REPAIR_DIR, &pending) || errno != ENOENT))
                 r->detail = "Unfinished runtime repair; use --recover-check";
-            else if (!read_binding(&r->binding, m, &r->recovery.runtime.legacy)) r->detail = "Missing or incompatible installation source identity";
+            else if (!read_binding(&r->binding, m, &r->recovery.runtime, &id.volumes, NULL))
+                r->detail = "Missing or incompatible installation source identity";
             else if (*r->home_path) {
                 if (mount_home(r->home_path, true, reservation)) r->detail = "Cannot inspect separate /home";
                 else {
@@ -1219,7 +1236,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
                              memcmp(&fs.f_fsid, snapshot->previous_uuid, sizeof(fs.f_fsid)) ||
                              partition_uuid(r->home_path, snapshot->home_uuid) ||
                              memcmp(&home.f_fsid, snapshot->home_uuid, sizeof(home.f_fsid)) ||
-                             verify_installed_settings(m, &snapshot->config, false)))
+                             verify_installed_settings(m, &snapshot->config, false, NULL)))
                         r->detail = "Invalid volume identity or regional settings";
                     else if (snapshot) {
                         account_state_t state = account_inspect(target_dir, &snapshot->accounts,
@@ -1245,9 +1262,17 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
             int rc = separate ? mount_home(r->home_path, true, reservation) : 0;
             bool mounted = separate && !rc;
             bool recovery = *r->recovery.disk && !snapshot && r->repairing;
+            if (!rc && !r->repairing && !snapshot && id.commit == IDENTITY_VALID &&
+                memcmp(id.volumes.root, (uint8_t[16]){0}, 16) &&
+                !read_binding(&r->binding, m, &r->recovery.runtime, &id.volumes, NULL)) {
+                r->detail = "Invalid installation source identity";
+                rc = -1;
+            }
             if (!rc && recovery) {
                 install_runtime_plan_t *plan = &r->recovery.runtime;
-                *plan = (install_runtime_plan_t){.legacy = plan->legacy};
+                plan->pending = plan->interrupted_mount = false;
+                plan->count = 0;
+                plan->regional = (install_config_t){0};
                 struct stat dir;
                 if (r->detail || r->inspection != INSPECT_COMMITTED || lstat(target_dir, &dir) ||
                     !valid_boot_directory_metadata(&dir)) rc = -1;
@@ -1255,7 +1280,7 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
                 if (rc && !r->detail) r->detail = rc == DEPLOY_IO ? "Runtime I/O error" : "Unsafe or unrelated manifest mismatch";
             } else if (!rc) rc = verify_files(m, progress, context);
             if (!rc && !(recovery && m->profile == PROFILE_DESKTOP) &&
-                (rc = verify_installed_settings(m, NULL, false))) r->detail = "Invalid installed configuration";
+                (rc = verify_installed_settings(m, NULL, false, NULL))) r->detail = "Invalid installed configuration";
             if (!rc && recovery) {
                 install_accounts_t accounts;
                 account_state_t state = account_inspect(target_dir, &accounts, NULL);

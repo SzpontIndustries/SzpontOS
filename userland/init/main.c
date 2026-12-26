@@ -42,7 +42,7 @@
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "../install_runtime.h"
-#include "../szpontinstall/install_deploy.h"
+#include "../szpontinstall/install_record.h"
 #include "boot_options.h"
 #include "root_device.h"
 
@@ -212,8 +212,7 @@ struct boot_plan {
     install_identity_t identity;
     install_volumes_t volumes;
     struct stat init;
-    install_source_t source_identity;
-    desktop_crc_t desktop_crc;
+    char runtime_pin[65];
     account_state_t accounts;
     unsigned char journal[32];
     unsigned char backup[32];
@@ -305,7 +304,84 @@ static bool desktop_missing(const char *path) {
     return false;
 }
 
-static bool desktop_ready(const char *root, const desktop_crc_t *crc) {
+struct runtime_view {
+    install_runtime_source_t record;
+    size_t length;
+};
+
+/* The pin crosses execve, unlike the staged mount and the boot plan. Never
+ * accept a different well-formed record (including a legacy downgrade). */
+static bool load_runtime(const char *path, const install_volumes_t *volumes, struct runtime_view *view,
+                         char pin[65]) {
+    static const char hex[] = "0123456789abcdef";
+    uint8_t digest[32];
+    if (!memcmp(volumes->root, (uint8_t[16]){0}, 16)) {
+        struct stat st;
+        if (!lstat(path, &st) || errno != ENOENT) return false;
+        strcpy(pin, "legacy");
+        return true;
+    }
+    if (!read_runtime_record(path, volumes, &view->record, &view->length, digest)) return false;
+    for (unsigned i = 0; i < sizeof(digest); ++i) {
+        pin[2*i] = hex[digest[i] >> 4];
+        pin[2*i+1] = hex[digest[i] & 15];
+    }
+    pin[64] = 0;
+    return true;
+}
+
+static bool generated_metadata(const struct stat *st) {
+    return valid_fstab_metadata(st) && st->st_nlink == 1 && (st->st_mode & 07777) == 0644;
+}
+
+static bool desktop_settings(const char *root, const struct runtime_view *view) {
+    char path[256], data[4097], expected[4097];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/etc/X11", root);
+    if (lstat(path, &st) || !valid_boot_directory_metadata(&st)) return desktop_missing("etc/X11");
+    bool bound = view->length == sizeof(view->record);
+    const char *layout = "us";
+    for (unsigned i = 0; i < SETTING_COUNT; ++i) {
+        size_t n;
+        if (!bound && i < FIRST_XORG && i != 1) continue;
+        snprintf(path, sizeof(path), "%s/%s", root, settings[i]);
+        identity_status_t status = read_identity(path, data, sizeof(data), generated_metadata, &n);
+        if (!view->length && i == 1 && status == IDENTITY_MISSING) continue;
+        if (status != IDENTITY_VALID) return desktop_missing(settings[i]);
+        if (bound) {
+            if (!record_checksum(data, n, view->record.generated.digest[i])) return desktop_missing(settings[i]);
+            continue;
+        }
+        /* Older records lack output hashes. Reproduce both complete files
+         * from the installed templates and the session's keyboard setting. */
+        if (memchr(data, 0, n)) return desktop_missing(settings[i]);
+        data[n] = 0;
+        if (i == 1) {
+            char *state = NULL;
+            bool found = false;
+            for (char *line = strtok_r(data, "\n", &state); line; line = strtok_r(NULL, "\n", &state)) {
+                if (strncmp(line, "XKB_DEFAULT_LAYOUT=", 19)) continue;
+                if (found || (strcmp(line + 19, "pl") && strcmp(line + 19, "us"))) return desktop_missing(settings[i]);
+                layout = !strcmp(line + 19, "pl") ? "pl" : "us";
+                found = true;
+            }
+            if (view->length && !found) return desktop_missing(settings[i]);
+            continue;
+        }
+        size_t size;
+        snprintf(path, sizeof(path), "%s/usr/share/szpontinstall/%s", root, strrchr(settings[i], '/') + 1);
+        if (read_identity(path, expected, sizeof(expected), valid_fstab_metadata, &size) != IDENTITY_VALID ||
+            size != n || memchr(expected, 0, size)) return desktop_missing(settings[i]);
+        expected[size] = 0;
+        if (!apply_xorg_layout(expected, layout) || memcmp(data, expected, n)) return desktop_missing(settings[i]);
+    }
+    return true;
+}
+
+static bool desktop_ready(const char *root, const struct runtime_view *view) {
+    if (view->length && view->record.runtime.source.boot.profile != PROFILE_DESKTOP) return false;
+    const desktop_crc_t *crc = view->length >= sizeof(install_desktop_source_t) ? &view->record.runtime.desktop : NULL;
+    if (!desktop_settings(root, view)) return false;
     identity_status_t status;
     for (size_t i = 0; i < RUNTIME_COUNT(desktop_programs); ++i) {
         enum component_kind kind = !strcmp(desktop_programs[i], "usr/bin/szpontdesktop") ? USER_PROGRAM : PROGRAM;
@@ -326,85 +402,46 @@ static bool desktop_ready(const char *root, const desktop_crc_t *crc) {
     const char target[] = XKB_TARGET;
     if (readlink(path, link, sizeof(link)) != sizeof(target) - 1 || memcmp(link, target, sizeof(target) - 1))
         return desktop_missing(XKB_LINK);
-    const char *configs[] = {XORG_HARDWARE, XORG_SOFTWARE};
-    snprintf(path, sizeof(path), "%s/etc/X11", root);
-    if (lstat(path, &st) || !valid_boot_directory_metadata(&st)) return desktop_missing("etc/X11");
-    for (size_t i = 0; i < RUNTIME_COUNT(configs); ++i) {
-        char data[4097];
-        size_t n;
-        snprintf(path, sizeof(path), "%s/%s", root, configs[i]);
-        if (read_identity(path, data, sizeof(data), valid_fstab_metadata, &n) != IDENTITY_VALID || memchr(data, 0, n))
-            return desktop_missing(configs[i]);
-        data[n] = 0;
-        if (!strstr(data, "XkbLayout") || !strstr(data, "Section \"Screen\"")) return desktop_missing(configs[i]);
-    }
     if (!valid_component(root, GREETER_CONFIG, RESOURCE, &status, crc ? &crc->greeter : NULL)) return desktop_missing(GREETER_CONFIG);
     if (access("/tmp", W_OK | X_OK)) return desktop_missing("tmp");
     return true;
 }
 
-static bool valid_desktop_source(const install_desktop_source_t *record) {
-    uint8_t digest[32];
-    return record->source.boot.profile == PROFILE_DESKTOP && !memcmp(record->source.version, "SZDEP003", 8) &&
-           !blake2b256(digest, record, offsetof(install_desktop_source_t, checksum)) && !memcmp(digest, record->checksum, 32);
+static bool core_ready(const char *root, const struct runtime_view *view, bool staged) {
+    const uint32_t *crc = view->length >= sizeof(install_source_t) ? view->record.runtime.source.crc : NULL;
+    identity_status_t status;
+    for (size_t i = 0; i < RUNTIME_COUNT(boot_programs); ++i) {
+        if (!valid_component(root, boot_programs[i], i == 2 ? USER_PROGRAM : PROGRAM, &status, crc ? &crc[i] : NULL))
+            return staged ? reject_boot(boot_programs[i], identity_status_name(status)) : desktop_missing(boot_programs[i]);
+    }
+    /* The installer library was not part of the legacy login runtime. */
+    for (size_t i = 0; i < RUNTIME_COUNT(boot_libraries) - !crc; ++i) {
+        if (!valid_component(root, boot_libraries[i], LIBRARY, &status,
+                             crc ? &crc[RUNTIME_COUNT(boot_programs) + i] : NULL))
+            return staged ? reject_boot(boot_libraries[i], identity_status_name(status)) : desktop_missing(boot_libraries[i]);
+    }
+    return true;
 }
 
 static bool inspect_runtime(struct boot_plan *p, bool initial) {
     bool probe_desktop = initial || p->login == LOGIN_DESKTOP;
     p->login = LOGIN_UNAVAILABLE;
     struct stat st;
-    const uint32_t *crc = NULL;
-    const desktop_crc_t *desktop_crc = NULL;
-    if (p->options.require_commit && memcmp(p->identity.volumes.root, (uint8_t[16]){0}, 16)) {
-        char data[sizeof(install_desktop_source_t) + 1];
-        size_t used;
-        install_desktop_source_t record = {0};
-        if (read_identity("/newroot/" INSTALL_BINDING_PATH, data, sizeof(data), valid_fstab_metadata, &used) != IDENTITY_VALID ||
-            (used != sizeof(record) && used != sizeof(record.source) && used != sizeof(record.source.boot)))
-            return reject_boot("runtime identity", "missing or invalid");
-        memcpy(&record, data, used);
-        install_source_t source = record.source;
-        if (used == sizeof(record)) {
-            if (!valid_desktop_source(&record) || (!initial && memcmp(&p->desktop_crc, &record.desktop, sizeof(record.desktop))))
-                return reject_boot("desktop identity", "invalid or changed");
-            p->desktop_crc = record.desktop;
-            desktop_crc = &p->desktop_crc;
-        }
-        uint8_t binding_digest[32];
-        if (memcmp(source.boot.version, "SZBIND01", 8) || source.boot.profile > PROFILE_DESKTOP ||
-            blake2b256(binding_digest, &source.boot, offsetof(install_binding_t, checksum)) ||
-            memcmp(binding_digest, source.boot.checksum, 32)) return reject_boot("boot binding", "invalid profile or checksum");
-        if (used >= sizeof(source)) {
-            uint8_t digest[32];
-            if ((!desktop_crc && memcmp(source.version, "SZDEP002", 8)) || blake2b256(digest, &source, offsetof(install_source_t, checksum)) ||
-                memcmp(digest, source.checksum, 32)) return reject_boot("runtime identity", "invalid checksum");
-            crc = p->source_identity.crc;
-        }
-        if (!initial && memcmp(&source, &p->source_identity, sizeof(source))) return reject_boot("runtime identity", "changed");
-        p->source_identity = source;
-    }
+    struct runtime_view view = {0};
+    char pin[65];
+    if (!load_runtime("/newroot/" INSTALL_BINDING_PATH, &p->identity.volumes, &view, pin) ||
+        (!initial && strcmp(pin, p->runtime_pin))) return reject_boot(INSTALL_BINDING_PATH, "invalid or changed runtime identity");
+    strcpy(p->runtime_pin, pin);
     if (lstat("/newroot/bin", &st)) return reject_boot("/bin", strerror(errno));
     if (!valid_boot_directory_metadata(&st)) return reject_boot("/bin", "invalid metadata");
     if (lstat("/newroot/bin/init", &st)) return reject_boot("/bin/init", strerror(errno));
     if (!S_ISREG(st.st_mode) || !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size))
         return reject_boot("/bin/init", "invalid metadata");
     if (access("/newroot/bin/init", X_OK)) return reject_boot("/bin/init", strerror(errno));
-    identity_status_t elf = check_content("/newroot/bin/init", st.st_size, PROGRAM, crc);
-    if (elf != IDENTITY_VALID) return reject_boot("/bin/init ELF", identity_status_name(elf));
+    if (!core_ready("/newroot", &view, true)) return false;
     if (!initial && (p->init.st_ino != st.st_ino || p->init.st_size != st.st_size || p->init.st_mode != st.st_mode))
         return reject_boot("/bin/init", "changed during inspection");
     p->init = st;
-    identity_status_t status;
-    for (size_t i = 1; i < RUNTIME_COUNT(boot_programs); ++i) {
-        if (!valid_component("/newroot", boot_programs[i], i == 2 ? USER_PROGRAM : PROGRAM, &status, crc ? &crc[i] : NULL))
-            return reject_boot(boot_programs[i], identity_status_name(status));
-    }
-    /* The installer library was not part of the legacy login runtime. */
-    for (size_t i = 0; i < RUNTIME_COUNT(boot_libraries) - !crc; ++i) {
-        if (!valid_component("/newroot", boot_libraries[i], LIBRARY, &status,
-                             crc ? &crc[RUNTIME_COUNT(boot_programs) + i] : NULL))
-            return reject_boot(boot_libraries[i], identity_status_name(status));
-    }
     size_t count = sizeof(boot_mounts) / sizeof(boot_mounts[0]);
     for (size_t i = 0; i <= count; ++i) {
         char path[128];
@@ -416,9 +453,9 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
     if (check_run() || access("/run", W_OK | X_OK)) return reject_boot("/run", "unsafe or unwritable session directory");
     if (initial && !inspect_terminals()) return false;
     p->login = LOGIN_TEXT;
-    bool desktop = p->source_identity.boot.version[0] ? p->source_identity.boot.profile == PROFILE_DESKTOP :
+    bool desktop = view.length ? view.record.runtime.source.boot.profile == PROFILE_DESKTOP :
                    !lstat("/newroot/usr/bin/startx", &st);
-    if (probe_desktop && !p->options.text && desktop && desktop_ready("/newroot", desktop_crc)) p->login = LOGIN_DESKTOP;
+    if (probe_desktop && !p->options.text && desktop && desktop_ready("/newroot", &view)) p->login = LOGIN_DESKTOP;
     return true;
 }
 
@@ -599,7 +636,11 @@ static enum transition commit_boot(struct boot_plan *p, char *argv[]) {
     enum transition result = switch_boot_root("/newroot", "/newroot/rescue");
     if (result != SWITCHED) return result;
     printf("[BOOT] Starting /bin/init from %s as PID 1\n", p->devices.path);
+    char runtime[96], partition[64];
+    snprintf(runtime, sizeof(runtime), "SZPONT_RUNTIME=%s", p->runtime_pin);
+    snprintf(partition, sizeof(partition), "SZPONT_PARTUUID=%s", p->options.partuuid);
     char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color",
+                   runtime, partition, p->options.text ? "SZPONT_FORCE_TEXT=1" : "SZPONT_FORCE_TEXT=0",
                    p->options.require_commit ? "SZPONT_DISK_ROOT=1" : "SZPONT_DISK_ROOT=legacy",
                    p->login == LOGIN_DESKTOP ? "SZPONT_BOOT_LOGIN=desktop" : "SZPONT_BOOT_LOGIN=text", NULL};
     /* Older installed init understands the text argument but not the environment key. */
@@ -780,7 +821,7 @@ static void boot_system_root(char *argv[]) {
             if (pinned && (strcmp(previous.options.partuuid, plan.options.partuuid) ||
                            strcmp(previous.identity.home, plan.identity.home) ||
                            memcmp(&previous.volumes, &plan.volumes, sizeof(plan.volumes)) ||
-                           previous.accounts != plan.accounts || memcmp(previous.journal, plan.journal, 32) ||
+                           strcmp(previous.runtime_pin, plan.runtime_pin) || previous.accounts != plan.accounts || memcmp(previous.journal, plan.journal, 32) ||
                            (repair && previous.backup_valid && (!plan.backup_valid || memcmp(previous.backup, plan.backup, 32))))) {
                 reject_boot("rescue", "target or accounts changed; run check again");
                 plan.inspected = false;
@@ -949,8 +990,14 @@ static void finish_session(session_t *sp, time_t now) {
     }
 }
 
+static bool retry_desktop_ready(void);
+
 static pid_t start_session(session_t *sp) {
     if (sp->phase != SESSION_READY || !(sp->flags & SE_ON) || sp->retry_at > session_time()) return 0;
+    if (sp->is_desktop && policy == POLICY_INSTALLED && !retry_desktop_ready()) {
+        sp->is_desktop = false;
+        sp->resume = 0;
+    }
     sp->retry_at = 0;
     char devpath[128];
     if (sp->device[0] == '/') {
@@ -1385,28 +1432,27 @@ static init_state_t state_read_ttys(void) {
 
 static bool retry_desktop_ready(void) {
     if (policy != POLICY_INSTALLED) return policy == POLICY_LIVE && access(PATH_STARTX, X_OK) == 0;
-    identity_status_t status;
-    if (!valid_component("", "bin/login", PROGRAM, &status, NULL)) return desktop_missing("bin/login");
-    for (size_t i = 0; i < RUNTIME_COUNT(boot_libraries) - 1; ++i)
-        if (!valid_component("", boot_libraries[i], LIBRARY, &status, NULL)) return desktop_missing(boot_libraries[i]);
-    const char *handoff = getenv("SZPONT_DISK_ROOT");
-    if (!handoff || strcmp(handoff, "legacy")) {
+    const char *forced = getenv("SZPONT_FORCE_TEXT"), *approved = getenv("SZPONT_RUNTIME");
+    const char *handoff = getenv("SZPONT_DISK_ROOT"), *uuid = getenv("SZPONT_PARTUUID");
+    if (!forced || strcmp(forced, "0") || !approved || !handoff || !uuid) return false;
+    install_identity_t id = {0};
+    if (strcmp(handoff, "legacy")) {
+        id = check_install_identity("", uuid, IDENTITY_BOOT);
+        if (id.etc != IDENTITY_VALID || id.commit != IDENTITY_VALID || id.fstab != IDENTITY_VALID)
+            return desktop_missing(INSTALL_COMMIT_PATH);
         install_accounts_t db;
         if (account_inspect("", &db, NULL) != ACCOUNT_READY || !inspect_shells("", db.records[0]))
             return desktop_missing("etc/passwd");
     }
+    struct stat st;
+    if (!lstat("/" INSTALL_RUNTIME_PENDING, &st) || errno != ENOENT ||
+        !lstat("/" INSTALL_COMMIT_PATH ".pending", &st) || errno != ENOENT) return desktop_missing(INSTALL_BINDING_PATH);
+    struct runtime_view view = {0};
+    char pin[65];
+    if (!load_runtime("/" INSTALL_BINDING_PATH, &id.volumes, &view, pin) || strcmp(pin, approved))
+        return desktop_missing(INSTALL_BINDING_PATH);
     if (check_run() || access("/run", W_OK | X_OK)) return desktop_missing("run");
-    install_desktop_source_t record;
-    char data[sizeof(record) + 1];
-    size_t used;
-    status = read_identity("/" INSTALL_BINDING_PATH, data, sizeof(data), valid_fstab_metadata, &used);
-    if (status == IDENTITY_MISSING && handoff && !strcmp(handoff, "legacy")) return desktop_ready("", NULL);
-    if (status != IDENTITY_VALID || (used != sizeof(record) && used != sizeof(record.source) && used != sizeof(record.source.boot)))
-        return desktop_missing(INSTALL_BINDING_PATH);
-    memcpy(&record, data, used);
-    if (record.source.boot.profile != PROFILE_DESKTOP || (used == sizeof(record) && !valid_desktop_source(&record)))
-        return desktop_missing(INSTALL_BINDING_PATH);
-    return desktop_ready("", used == sizeof(record) ? &record.desktop : NULL);
+    return core_ready("", &view, false) && desktop_ready("", &view);
 }
 
 static init_state_t state_multi_user(void) {
