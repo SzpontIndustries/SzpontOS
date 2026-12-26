@@ -1,5 +1,6 @@
 #include "Shell.hpp"
 #include <SzpontSession/session_clock.hpp>
+#include <SzpontUI/Font/TextShaper.hpp>
 #include "RoundedShape.hpp"
 #include "WindowManager.hpp"
 #include <X11/keysym.h>
@@ -9,6 +10,31 @@
 
 namespace SzpontDesktop {
 using namespace SzpontUI;
+
+static bool polish_shell{};
+
+bool set_shell_language(const char *locale) {
+    std::string_view name = locale ? locale : "";
+    auto base = name.substr(0, name.find_first_of(".@"));
+    bool polish = base == "pl_PL" || base == "pl";
+    if (polish == polish_shell) return false;
+    polish_shell = polish;
+    return true;
+}
+
+const char *shell_text(const char *english, const char *polish) {
+    return polish_shell ? polish : english;
+}
+
+static int text_width(const char *text, const SzpontUI::Font &font) {
+    return TextShaper::shape_text(text, font).total_width;
+}
+
+static int button_row_width(int pad, std::initializer_list<std::shared_ptr<Button>> buttons) {
+    int widest = 0;
+    for (auto &button : buttons) widest = std::max(widest, button->measure({}).width);
+    return pad + static_cast<int>(buttons.size()) * (widest + pad);
+}
 
 static void shape_popup_window(SzpontUI::Window &window, int radius) {
     auto &backend = X11Backend::instance();
@@ -29,9 +55,10 @@ void focus_popup(SzpontUI::Window &window) {
 }
 
 RecoveryWindow::RecoveryWindow(WindowManager &wm)
-    : Window({1, 1}, "Application recovery"), wm_(wm),
-      wait_(std::make_shared<Button>("Keep waiting")), cancel_(std::make_shared<Button>("Cancel")),
-      force_(std::make_shared<Button>("Force quit…")) {
+    : Window({1, 1}, shell_text("Application recovery", "Odzyskiwanie aplikacji")), wm_(wm),
+      wait_(std::make_shared<Button>()), cancel_(std::make_shared<Button>()),
+      force_(std::make_shared<Button>()) {
+    translate();
     set_override_redirect(true);
     set_visible(false);
     add_child(wait_);
@@ -44,13 +71,22 @@ RecoveryWindow::RecoveryWindow(WindowManager &wm)
     force_->on_click.connect([this] {
         if (!confirming_) {
             confirming_ = true;
-            force_->set_text("Quit now");
+            force_->set_text(shell_text("Quit now", "Zakończ teraz"));
             cancel_->set_focus();
             update();
             return;
         }
         resolve(RecoveryAction::Force);
     });
+}
+
+void RecoveryWindow::translate() {
+    set_title(shell_text("Application recovery", "Odzyskiwanie aplikacji"));
+    wait_->set_text(shell_text("Keep waiting", "Czekaj dalej"));
+    cancel_->set_text(shell_text("Cancel", "Anuluj"));
+    force_->set_text(confirming_ ? shell_text("Quit now", "Zakończ teraz") :
+                                 shell_text("Force quit…", "Wymuś zamknięcie…"));
+    update();
 }
 
 void RecoveryWindow::resolve(RecoveryAction action) {
@@ -65,9 +101,14 @@ void RecoveryWindow::review() {
         if (serial_) resolve(RecoveryAction::Cancel);
         return;
     }
+    if (!serial_) {
+        confirming_ = false;
+        force_->set_text(shell_text("Force quit…", "Wymuś zamknięcie…"));
+    }
     const Rect area = wm_.workarea();
     const int pad = ui_px(12);
-    const Size desired{std::min(ui_px(468), area.width), std::min(ui_px(150), area.height)};
+    const int w = std::max(ui_px(468), button_row_width(pad, {wait_, cancel_, force_}));
+    const Size desired{std::min(w, area.width), std::min(ui_px(150), area.height)};
     if (size() != desired) resize(desired);
     const Point origin{std::max(area.x, area.right() - width() - pad),
                        std::max(area.y, area.bottom() - height() - pad)};
@@ -76,11 +117,8 @@ void RecoveryWindow::review() {
         const auto &watch = client->close_watch;
         serial_ = watch.serial;
         title_ = client->title;
-        detail_ = !watch.delete_sent ? "This app does not support normal closing." :
-                  watch.ping_time ? "The application is not responding." :
-                                    "Still open. Check for a save prompt.";
-        confirming_ = false;
-        force_->set_text("Force quit…");
+        supports_close_ = watch.delete_sent;
+        pinged_ = watch.ping_time != 0;
         show();
         wait_->set_focus();
     } else if (client != wm_.focused_client()) return;
@@ -107,10 +145,13 @@ void RecoveryWindow::on_paint(Painter &painter) {
     painter.push_clip(heading);
     painter.draw_text(heading, title_, theme.title_font(), theme.text_primary());
     painter.pop_clip();
+    const char *detail = !supports_close_ ? shell_text("This app does not support normal closing.", "Aplikacja nie obsługuje zwykłego zamykania.") :
+                         pinged_ ? shell_text("The application is not responding.", "Aplikacja nie odpowiada.") :
+                                   shell_text("Still open. Check for a save prompt.", "Sprawdź, czy aplikacja pyta o zapis zmian.");
     painter.draw_text({pad, ui_px(38), w, ui_px(24)},
-                      confirming_ ? "Force quit all windows of this app?" : detail_,
+                      confirming_ ? shell_text("Force quit all windows of this app?", "Wymusić zamknięcie wszystkich okien aplikacji?") : detail,
                       theme.default_font(), theme.text_primary());
-    painter.draw_text({pad, ui_px(64), w, ui_px(22)}, "Forcing quit may lose unsaved changes.",
+    painter.draw_text({pad, ui_px(64), w, ui_px(22)}, shell_text("Forcing quit may lose unsaved changes.", "Niezapisane zmiany mogą zostać utracone."),
                       theme.caption_font(), theme.danger());
 }
 
@@ -119,14 +160,21 @@ void RecoveryWindow::on_key_down(KeyEvent &event) {
 }
 
 PanelWindow::PanelWindow(WindowManager &wm)
-    : Window({960, 48}, "Szpont Taskbar"), wm_(wm), recovery_(wm), group_(*this) {
+    : Window({960, 48}, shell_text("Szpont Taskbar", "Pasek zadań Szpont")), wm_(wm), recovery_(wm), group_(*this) {
     set_override_redirect(true);
     set_visible(false);
     update_time();
 }
 
-void PanelWindow::report(std::string message) {
-    message_ = std::move(message);
+void PanelWindow::translate() {
+    set_title(shell_text("Szpont Taskbar", "Pasek zadań Szpont"));
+    recovery_.translate();
+    group_.translate();
+}
+
+void PanelWindow::report(std::string english, std::string polish) {
+    message_ = std::move(english);
+    polish_message_ = std::move(polish);
     message_until_ = time(nullptr) + 4;
     update();
 }
@@ -220,7 +268,8 @@ void PanelWindow::update_layout() {
     const int inner_h = std::max(ui_px(24), height() - 2 * pad_y);
 
     // Right system tray: clock + session pill
-    int sess_w = ui_px(86);
+    int sess_w = std::max(ui_px(68), ui_px(30) + text_width(shell_text("Session", "Sesja"),
+                          current_theme().caption_font().with_weight(FontWeight::Bold)));
     int clk_w = ui_px(height() >= ui_px(44) ? 100 : 144);
     session_rect_ = {width() - pad_x - sess_w, pad_y, sess_w, inner_h};
     clock_rect_ = {session_rect_.x - ui_px(8) - clk_w, pad_y, clk_w, inner_h};
@@ -279,8 +328,10 @@ void PanelWindow::on_paint(Painter &painter) {
     if (!message_.empty() && message_rect_.width > ui_px(48)) {
         painter.fill_rounded_rect(message_rect_, ui_px(8), theme.warning().with_opacity(0.14f));
         painter.draw_rounded_rect(message_rect_, ui_px(8), theme.warning().with_opacity(0.6f), 1);
-        painter.draw_text(message_rect_.shrunk_by({ui_px(8), 0}), message_, theme.caption_font(),
+        painter.push_clip(message_rect_);
+        painter.draw_text(message_rect_.shrunk_by({ui_px(8), 0}), polish_shell ? polish_message_ : message_, theme.caption_font(),
                           theme.warning(), TextAlignment::Left, VerticalAlignment::Center);
+        painter.pop_clip();
     }
 
     // Start / Applications button
@@ -379,7 +430,7 @@ void PanelWindow::on_paint(Painter &painter) {
         painter.fill_rounded_rect(session_rect_, theme.corner_radius_button(), bg);
         painter.draw_rounded_rect(session_rect_, theme.corner_radius_button(),
                                   session_active_ ? theme.accent() : theme.control_border(), 1);
-        painter.draw_text(session_rect_, "Session", theme.caption_font().with_weight(FontWeight::Bold),
+        painter.draw_text(session_rect_, shell_text("Session", "Sesja"), theme.caption_font().with_weight(FontWeight::Bold),
                           theme.text_primary(), TextAlignment::Center, VerticalAlignment::Center);
     }
 }
@@ -479,9 +530,10 @@ ClientWindow *PanelWindow::action_target(WindowId id) const {
 }
 
 PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
-    : Window({1, 1}, "Application windows"), panel_(panel), list_(std::make_shared<ListBox>()),
-      activate_(std::make_shared<Button>("Show")), minimize_(std::make_shared<Button>("Minimize")),
-      close_(std::make_shared<Button>("Close")), launch_(std::make_shared<Button>("New window")) {
+    : Window({1, 1}, shell_text("Application windows", "Okna aplikacji")), panel_(panel), list_(std::make_shared<ListBox>()),
+      activate_(std::make_shared<Button>()), minimize_(std::make_shared<Button>()),
+      close_(std::make_shared<Button>()), launch_(std::make_shared<Button>()) {
+    translate();
     set_override_redirect(true);
     set_visible(false);
     set_close_guard([this] { dismiss(); return false; });
@@ -493,6 +545,14 @@ PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
     minimize_->on_click.connect([this] { perform(Action::Minimize); });
     close_->on_click.connect([this] { perform(Action::Close); });
     launch_->on_click.connect([this] { launch(); });
+}
+
+void PanelWindow::GroupMenu::translate() {
+    set_title(shell_text("Application windows", "Okna aplikacji"));
+    activate_->set_text(shell_text("Show", "Pokaż"));
+    minimize_->set_text(shell_text("Minimize", "Minimalizuj"));
+    close_->set_text(shell_text("Close", "Zamknij"));
+    launch_->set_text(shell_text("New window", "Nowe okno"));
 }
 
 void PanelWindow::GroupMenu::open(const Item &item, int anchor) {
@@ -537,12 +597,14 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
         if (opening ? root == active : id == previous) selected = static_cast<int>(rows_.size());
         rows_.push_back(id);
         entries.push_back({root->title.empty() ? heading_ : root->title,
-                           root->minimized ? "Minimized" : root == active ? "Active" : "", item.icon});
+                           root->minimized ? shell_text("Minimized", "Zminimalizowane") :
+                           root == active ? shell_text("Active", "Aktywne") : "", item.icon});
     }
     auto area = wm.workarea();
     int row = ThemeManager::instance().control_height();
     int count = std::min(8, static_cast<int>(rows_.size()));
-    Size desired{std::min(area.width, ui_px(500)),
+    int actions = button_row_width(ui_px(10), {activate_, minimize_, close_, launch_});
+    Size desired{std::min(area.width, std::max(ui_px(500), actions)),
                  std::min(area.height, ui_px(62) + row + count * (row + ui_px(4)))};
     if (opening || size() != desired) {
         resize(desired);
@@ -649,13 +711,12 @@ void PanelWindow::GroupMenu::on_paint(Painter &painter) {
 }
 
 LauncherWindow::LauncherWindow(AppCatalog apps)
-    : Window({480, 520}, "Applications"), apps_(std::move(apps)),
+    : Window({480, 520}, shell_text("Applications", "Aplikacje")), apps_(std::move(apps)),
       search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
     add_child(list_);
-    search_->set_placeholder("Search applications");
     search_->on_text_changed.connect([this](const std::string &) { filter(); });
     search_->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
     list_->on_selected.connect([this](int) { update(); });
@@ -704,7 +765,11 @@ void LauncherWindow::launch(int index) {
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
-    int w = std::min(area.width - ui_px(16), ui_px(466));
+    const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
+    set_title(shell_text("Applications", "Aplikacje"));
+    search_->set_placeholder(placeholder);
+    int w = std::min(area.width - ui_px(24), std::max(ui_px(466),
+                     text_width(placeholder, current_theme().default_font()) + ui_px(64)));
     int h = std::min(area.height - ui_px(16), ui_px(475));
     if (w <= 0 || h <= 0) return;
     resize({w, h});
@@ -714,6 +779,10 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
     int y = std::max(area.y + ui_px(8), area.bottom() - h - ui_px(2));
     set_position({x, y});
     shape_popup_window(*this, current_theme().corner_radius_card());
+    if (is_visible()) {
+        update();
+        return;
+    }
     search_->set_text({});
     filter();
     show();
@@ -738,11 +807,11 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.fill_rect(area, theme.control_border());
     painter.fill_rounded_rect(area, r, theme.surface());
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
-    painter.draw_text({ui_px(14), ui_px(10), width() - ui_px(28), ui_px(25)}, "Applications",
+    painter.draw_text({ui_px(14), ui_px(10), width() - ui_px(28), ui_px(25)}, shell_text("Applications", "Aplikacje"),
                       theme.title_font(), theme.text_primary());
     list_->set_visible(!visible_apps_.empty());
     if (visible_apps_.empty()) {
-        painter.draw_text(list_->bounds(), "No applications match your search", theme.default_font(),
+        painter.draw_text(list_->bounds(), shell_text("No applications match your search", "Nie znaleziono pasujących aplikacji"), theme.default_font(),
                           theme.text_secondary(), TextAlignment::Center);
     }
 }
@@ -753,9 +822,9 @@ void LauncherWindow::on_key_down(KeyEvent &event) {
     else if (event.keysym() == XK_Up) list_->move_selection(-1);
 }
 
-LogoutWindow::LogoutWindow(WindowManager &wm) : Window({1, 1}, "Log out"), wm_(wm),
-    list_(std::make_shared<ListBox>()), wait_(std::make_shared<Button>("Wait")),
-    cancel_(std::make_shared<Button>("Cancel logout")), force_(std::make_shared<Button>("Force quit all")) {
+LogoutWindow::LogoutWindow(WindowManager &wm) : Window({1, 1}, shell_text("Log out", "Wyloguj się")), wm_(wm),
+    list_(std::make_shared<ListBox>()), wait_(std::make_shared<Button>()),
+    cancel_(std::make_shared<Button>()), force_(std::make_shared<Button>()) {
     set_override_redirect(true);
     set_visible(false);
     add_child(list_);
@@ -777,20 +846,35 @@ LogoutWindow::LogoutWindow(WindowManager &wm) : Window({1, 1}, "Log out"), wm_(w
     });
 }
 
+static const char *logout_warning() {
+    return shell_text("Forcing quit loses unsaved work.",
+                      "Wymuszenie zamknięcia spowoduje utratę niezapisanych zmian.");
+}
+
 void LogoutWindow::present(Rect area, bool focus) {
+    set_title(shell_text("Log out", "Wyloguj się"));
+    wait_->set_text(shell_text("Wait", "Czekaj"));
+    cancel_->set_text(shell_text("Cancel logout", "Anuluj wylogowanie"));
+    force_->set_text(shell_text("Force quit all", "Wymuś zamknięcie"));
     std::vector<ListEntry> entries;
     list_revision_ = wm_.client_revision();
     roots_.clear();
     for (auto &entry : wm_.clients()) {
         if (entry->owner) continue;
         roots_.push_back(entry->client);
-        std::string detail = entry->logout_request == CloseRequest::Unsupported ? "No close protocol" :
-                             entry->logout_request == CloseRequest::Pending ? "Finish the dialog" : "Waiting for close";
+        std::string detail = entry->logout_request == CloseRequest::Unsupported
+            ? shell_text("No close protocol", "Brak obsługi zamykania")
+            : entry->logout_request == CloseRequest::Pending
+                ? shell_text("Finish the dialog", "Dokończ w oknie dialogowym")
+                : shell_text("Waiting for close", "Oczekiwanie na zamknięcie");
         entries.push_back({entry->title.empty() ? entry->app_id : entry->title, detail, {}});
     }
     list_->set_entries(std::move(entries), is_visible());
     int pad = ui_px(12);
-    resize({std::min(ui_px(450), area.width - 2 * pad), std::min(ui_px(255), area.height - 2 * pad)});
+    int desired = std::max({ui_px(450), button_row_width(pad, {wait_, cancel_, force_}),
+                            text_width(logout_warning(), current_theme().caption_font()) + 2 * pad});
+    resize({std::min(desired, area.width - 2 * pad), std::min(ui_px(277), area.height - 2 * pad)});
+    update();
     set_position({area.right() - width() - pad, area.bottom() - height() - pad});
     if (!is_visible()) {
         show();
@@ -805,7 +889,7 @@ void LogoutWindow::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(12), row = ThemeManager::instance().control_height();
     int y = height() - pad - row, w = (width() - 4 * pad) / 3;
-    list_->set_bounds({pad, ui_px(60), width() - 2 * pad, y - pad - ui_px(60)});
+    list_->set_bounds({pad, ui_px(82), width() - 2 * pad, y - pad - ui_px(82)});
     int x = pad;
     for (auto &button : {wait_, cancel_, force_}) {
         button->set_bounds({x, y, w, row});
@@ -816,22 +900,24 @@ void LogoutWindow::on_resize(ResizeEvent &event) {
 void LogoutWindow::on_paint(Painter &painter) {
     auto &theme = current_theme();
     painter.fill_rect({0, 0, width(), height()}, theme.surface());
-    painter.draw_text({ui_px(12), ui_px(6), width() - ui_px(24), ui_px(26)}, "Apps still open",
+    painter.draw_text({ui_px(12), ui_px(6), width() - ui_px(24), ui_px(26)}, shell_text("Apps still open", "Nadal otwarte aplikacje"),
                       theme.title_font(), theme.text_primary());
     painter.draw_text({ui_px(12), ui_px(32), width() - ui_px(24), ui_px(22)},
-                      "Select an app to return. Forcing quit loses unsaved work.", theme.caption_font(), theme.danger());
+                      shell_text("Select an app to return.", "Wybierz aplikację, aby do niej wrócić."),
+                      theme.caption_font(), theme.text_secondary());
+    painter.draw_text({ui_px(12), ui_px(54), width() - ui_px(24), ui_px(22)},
+                      logout_warning(), theme.caption_font(), theme.danger());
 }
 
 void LogoutWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_Escape) on_cancel();
 }
 
-SessionMenu::SessionMenu() : Window({200, 125}, "Session"),
+SessionMenu::SessionMenu() : Window({200, 125}, shell_text("Session", "Sesja")),
     choices_(std::make_shared<ListBox>()) {
     set_override_redirect(true);
     set_visible(false);
     add_child(choices_);
-    choices_->set_entries({{"Settings", {}, "szpontsettings"}, {"Log out", {}, {}}});
     choices_->on_activated.connect([this](int index) {
         dismiss();
         if (index == 0 && on_settings) on_settings();
@@ -840,14 +926,25 @@ SessionMenu::SessionMenu() : Window({200, 125}, "Session"),
 }
 
 void SessionMenu::open(Rect area, int right_x) {
-    int w = std::min(ui_px(213), area.width);
-    int h = ui_px(110);
+    set_title(shell_text("Session", "Sesja"));
+    const char *settings = shell_text("Settings", "Ustawienia");
+    const char *logout = shell_text("Log out", "Wyloguj się");
+    choices_->set_entries({{settings, {}, "szpontsettings"}, {logout, {}, {}}}, is_visible());
+    auto font = current_theme().default_font();
+    int labels = std::max(text_width(settings, font), text_width(logout, font));
+    int w = std::min(std::max(ui_px(213), labels + ui_px(88)), area.width - ui_px(24));
+    int h = std::min(area.height, std::max(ui_px(110), 2 * ThemeManager::instance().control_height() + ui_px(24)));
+    if (w <= 0 || h <= 0) return;
     resize({w, h});
     int rx = right_x >= 0 ? right_x : (area.right() - ui_px(12));
     int x = std::clamp(rx - w, area.x + ui_px(12), area.right() - w - ui_px(12));
     int y = std::max(area.y + ui_px(8), area.bottom() - h - ui_px(2));
     set_position({x, y});
     shape_popup_window(*this, current_theme().corner_radius_card());
+    if (is_visible()) {
+        update();
+        return;
+    }
     choices_->set_selected(0);
     show();
     choices_->set_focus();

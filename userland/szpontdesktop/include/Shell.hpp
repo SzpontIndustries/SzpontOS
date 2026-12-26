@@ -12,10 +12,15 @@ enum class RecoveryAction;
 struct DesktopConfig;
 using AppCatalog = std::shared_ptr<const std::vector<XdgApp>>;
 
+// UI thread only. Catalog workers resolve localized desktop entries separately.
+bool set_shell_language(const char *locale);
+const char *shell_text(const char *english, const char *polish);
+
 class RecoveryWindow final : public SzpontUI::Window {
 public:
     explicit RecoveryWindow(WindowManager &wm);
     void review();
+    void translate();
 
 protected:
     void on_resize(SzpontUI::ResizeEvent &event) override;
@@ -27,7 +32,8 @@ private:
     WindowManager &wm_;
     uint64_t serial_{};
     bool confirming_{};
-    std::string title_, detail_;
+    std::string title_;
+    bool supports_close_{}, pinged_{};
     std::shared_ptr<SzpontUI::Button> wait_, cancel_, force_;
 };
 
@@ -36,7 +42,8 @@ public:
     explicit PanelWindow(WindowManager &wm);
     void refresh(SzpontUI::Size screen, const DesktopConfig &config, AppCatalog apps);
     void update_time();
-    void report(std::string message);
+    void report(std::string english, std::string polish);
+    void translate();
     int launcher_anchor_x() const;
     int panel_right_x() const;
     void set_launcher_active(bool active);
@@ -74,6 +81,7 @@ private:
         explicit GroupMenu(PanelWindow &panel);
         void open(const Item &item, int anchor);
         void refresh();
+        void translate();
 
     protected:
         void on_resize(SzpontUI::ResizeEvent &event) override;
@@ -114,7 +122,7 @@ private:
     SzpontUI::Rect clock_rect_;
     SzpontUI::Rect session_rect_;
     std::string align_{"center"};
-    std::string clock_time_, clock_date_, message_;
+    std::string clock_time_, clock_date_, message_, polish_message_;
     time_t message_until_{0};
     int cell_w_{44};
     int first_{0};

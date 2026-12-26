@@ -133,7 +133,8 @@ public:
             if (review_timer_ || !wm_.force_logout(decision_revision_)) {
                 decision_revision_ = wm_.client_revision();
                 schedule_review();
-                panel_.report("Window list changed. Review before forcing quit.");
+                panel_.report("Window list changed. Review before forcing quit.",
+                              "Lista okien uległa zmianie. Sprawdź ją przed zamknięciem.");
                 return;
             }
             wait_for_clients();
@@ -220,7 +221,7 @@ public:
         if (data && *data == '/') directories_.push_back({std::string(data) + "/applications"});
         else if (home && *home == '/') directories_.push_back({std::string(home) + "/.local/share/applications"});
         arm_catalog_watch();
-        start_scan();
+        if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
             // Retry absent directories, including a not-yet-created XDG_DATA_HOME.
             if (arm_catalog_watch()) invalidate_catalog();
@@ -336,6 +337,7 @@ private:
 
     void complete_scan() {
         if (!scan_ || !scan_->done) return;
+        if (refresh_pending_) refresh_session();
         // A rearmed inotify fd may follow the completion fd in the poll batch.
         if (notify_fd_ >= 0 && !scan_->cancelled) catalog_events();
         auto job = std::move(scan_);
@@ -359,6 +361,12 @@ private:
     }
 
     void refresh_session() {
+        // The catalog reader uses getenv() for localized names. Finish its
+        // snapshot before changing LANG, then discard it if the language changed.
+        if (scan_ && !scan_->done) {
+            refresh_pending_ = true;
+            return;
+        }
         auto profile = session_settings(1);
         const char *home = getenv("HOME");
         // Do not replay a stale notification between another window's
@@ -369,20 +377,33 @@ private:
         // X11 controls are server-wide. Always install this account's values,
         // including defaults for an absent, invalid or region-only profile.
         if (directory < 0 || session_read_profile(home, &profile)) {
-            if (errno != ENOENT) panel_.report("Cannot read profile. Using input defaults.");
+            if (errno != ENOENT)
+                panel_.report("Cannot read profile. Using input defaults.",
+                              "Błąd odczytu profilu. Domyślne ustawienia wejścia.");
         } else if (export_session_settings(&profile) || load_session_settings()) {
-            panel_.report("Cannot refresh region. Sign in again.");
-        } else panel_.update_time();
+            panel_.report("Cannot refresh region. Sign in again.",
+                          "Błąd zmiany regionu. Zaloguj się ponownie.");
+        } else {
+            if (set_shell_language(getenv("LANG"))) {
+                panel_.translate();
+                refresh_shell();
+                if (install_prompt_ && install_prompt_->is_visible()) request_installer();
+                invalidate_catalog();
+            }
+            panel_.update_time();
+        }
 
         auto current = backend_.keyboard_layout();
         if (current != session_layout(&profile) && !backend_.set_keyboard_layout(session_layout(&profile))) {
             if (!current.empty()) setenv("XKB_DEFAULT_LAYOUT", current.c_str(), 1);
-            panel_.report("Could not apply keyboard layout. Check Region & Language.");
+            panel_.report("Could not apply keyboard layout. Check Region & Language.",
+                          "Błąd układu klawiatury. Sprawdź ustawienia regionu.");
         }
         // Installing a new XKB map can itself reset auto-repeat.
         if (!apply_input(profile.input)) {
-            panel_.report(apply_input(session_input_defaults()) ? "X11 rejected input profile. Using defaults."
-                                                                : "Cannot configure X11 input. Sign in again.");
+            if (apply_input(session_input_defaults()))
+                panel_.report("X11 rejected input profile. Using defaults.", "X11 odrzucił profil. Przywrócono ustawienia domyślne.");
+            else panel_.report("Cannot configure X11 input. Sign in again.", "Błąd ustawień wejścia X11. Zaloguj się ponownie.");
         }
         if (directory >= 0) close(directory);
     }
@@ -472,7 +493,8 @@ private:
         }
         if (result != DisplayReply::Kept && !backend_.restore_mode(previous_)) {
             result = DisplayReply::RestoreFailed;
-            panel_.report("Previous display mode unavailable");
+            panel_.report("Previous display mode unavailable",
+                          "Poprzedni tryb ekranu jest niedostępny");
         }
         refresh_geometry();
         reply(trial_owner_, trial_serial_, result);
@@ -489,6 +511,10 @@ private:
         panel_height_ = panel_height;
         wallpaper_.apply(size_, config_.wallpaper);
         wm_.update_layout(size_, workarea_, config_);
+        refresh_shell();
+    }
+
+    void refresh_shell() {
         refresh_panel();
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
@@ -522,6 +548,7 @@ private:
         // without closing documents or passing it any user-controlled arguments.
         if (!install_prompt_) {
             install_prompt_ = std::make_unique<SzpontUI::Window>(Size{ui_px(484), ui_px(204)}, "Install SzpontOS");
+            install_prompt_->set_visible(false);
             install_prompt_->set_override_redirect(true);
             install_dialog_ = std::make_shared<DialogPanel>();
             install_prompt_->set_root_widget(install_dialog_);
@@ -531,14 +558,18 @@ private:
                 restore_focus();
             });
         }
+        install_prompt_->set_title(shell_text("Install SzpontOS", "Zainstaluj SzpontOS"));
         install_prompt_->set_position({(size_.width - install_prompt_->width()) / 2,
                                        (size_.height - install_prompt_->height()) / 2});
-        install_dialog_->present("Open the SzpontOS installer?",
-            "Sign out of the live desktop to continue.\nSave your work and close any open windows first.",
-            "Sign out and continue", [this] {
+        install_dialog_->present(shell_text("Open the SzpontOS installer?", "Otworzyć instalator SzpontOS?"),
+            shell_text("Sign out of the live desktop to continue.\nSave your work and close any open windows first.",
+                       "Wyloguj się z sesji live, aby kontynuować.\nNajpierw zapisz pracę i zamknij otwarte okna."),
+            shell_text("Sign out and continue", "Wyloguj i kontynuuj"), [this] {
                 if (wm_.clients().empty()) app_.quit(INSTALL_SESSION_START);
-                else panel_.report("Close open windows before starting the installer");
+                else panel_.report("Close open windows before starting the installer",
+                                   "Zamknij okna przed uruchomieniem instalatora");
             });
+        if (install_prompt_->is_visible()) return;
         install_prompt_->show();
         focus_popup(*install_prompt_);
     }
@@ -549,7 +580,7 @@ private:
             getenv("SZPONT_LIVE_INSTALLER")) return request_installer();
         auto pid = app.launch(config_.terminal);
         if (pid > 0) children_.push_back(pid);
-        else panel_.report("Could not start " + app.name);
+        else panel_.report("Could not start " + app.name, "Nie udało się uruchomić: " + app.name);
     }
 
     void launch(const std::string &id) {
@@ -580,8 +611,9 @@ private:
             settings.pinned_apps += entry;
         }
         std::string error;
-        if (!theme.save_appearance(settings, error)) panel_.report(error);
-        else panel_.report(pin ? "Pinned to taskbar" : "Unpinned from taskbar");
+        if (!theme.save_appearance(settings, error)) panel_.report(error, "Nie udało się zapisać ustawień paska zadań");
+        else panel_.report(pin ? "Pinned to taskbar" : "Unpinned from taskbar",
+                           pin ? "Przypięto do paska zadań" : "Odpięto od paska zadań");
     }
 
     enum class Logout { Idle, Waiting, Decision };
@@ -594,7 +626,7 @@ private:
         panel_.set_launcher_active(false);
         panel_.set_session_active(false);
         if (install_prompt_ && install_prompt_->is_visible()) install_dialog_->dismiss();
-        panel_.report("Signing out… Alt+Q for options");
+        panel_.report("Signing out… Alt+Q for options", "Wylogowywanie… Alt+Q: opcje");
         wait_for_clients();
         schedule_review();
     }
@@ -637,7 +669,7 @@ private:
         wm_.cancel_logout();
         remaining_.hide();
         restore_focus();
-        panel_.report("Logout cancelled");
+        panel_.report("Logout cancelled", "Anulowano wylogowanie");
     }
 
     void reap() {
@@ -649,7 +681,8 @@ private:
             if (pid <= 0) break;
             children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
             if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
-                panel_.report("The application could not be started");
+                panel_.report("The application could not be started",
+                              "Nie udało się uruchomić aplikacji");
         }
     }
 
@@ -696,6 +729,7 @@ int main(int argc, char **argv) {
     session_settings_t profile;
     if (!session_read_profile(getenv("HOME"), &profile) && export_session_settings(&profile)) return 1;
     if (load_session_settings()) return 1;
+    SzpontDesktop::set_shell_language(getenv("LANG"));
     if (argc >= 2 && std::string(argv[1]) == "--launch-file") {
         if (argc != 3 && argc != 4) {
             fprintf(stderr, "Usage: szpontdesktop --launch-file ENTRY.desktop [DOCUMENT]\n");
