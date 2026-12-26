@@ -15,6 +15,7 @@
 #include <pwd.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/inotify.h>
 #include <unistd.h>
 
 namespace Szponter {
@@ -119,9 +120,29 @@ bool parse_offer(const X11Backend::SelectionData &data, unsigned long &transacti
     return !path.empty();
 }
 
+bool same_object(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+}
+
 bool same_version(const file_version_t &a, const file_version_t &b) {
-    return a.filesystem == b.filesystem && a.inode == b.inode &&
-           a.generation == b.generation && a.changes == b.changes;
+    return same_object(a, b) && a.changes == b.changes;
+}
+
+bool still_present(const FileItem &item) {
+    file_version_t now{};
+    if (item.version.filesystem)
+        return !szpont_lversion(item.full_path.c_str(), &now) && same_object(item.version, now);
+    struct stat st{};
+    return !lstat(item.full_path.c_str(), &st) && st.st_ino == item.version.inode && st.st_dev == item.version.generation;
+}
+
+int watch_directory(const std::string &target) {
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    if (inotify_add_watch(fd, target.c_str(), IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE |
+                          IN_ATTRIB | IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF) >= 0) return fd;
+    close(fd);
+    return -1;
 }
 
 bool directory_version(const std::string &path, file_version_t &version) {
@@ -272,6 +293,11 @@ public:
 SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     : Window({ui_px(w), ui_px(h)}, "Szponter") {
     set_app_id("szponter");
+    on_close.connect([this] {
+        stop_monitor();
+        waiting_ = false;
+        X11Backend::instance().cancel_pastes(this);
+    });
     chooser_ = std::make_shared<AppChooser>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, terminal_btn_,
@@ -346,6 +372,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
         if (index < 0 || static_cast<size_t>(index) >= choice.apps.size()) return;
         const auto &app = choice.apps[index];
         choice.cancel->on_click();
+        if (!still_present(choice.item)) return paste_status("The selected file was replaced.");
         if (app.launch(SzpontDesktop::DesktopConfig::load().terminal, choice.item.full_path, current_path_) < 0)
             error_ = "Could not start " + app.name + ": " + strerror(errno);
         else if (choice.remember->is_checked() && !SzpontDesktop::XdgRegistry::set_default(choice.mime, app.id))
@@ -517,9 +544,13 @@ void SzponterWindow::visit(int direction) {
 }
 
 void SzponterWindow::go_up() {
-    if (current_path_ == "/") return;
-    auto slash = current_path_.find_last_of('/');
-    if (slash != std::string::npos) navigate_to(slash == 0 ? "/" : current_path_.substr(0, slash));
+    auto parent = current_path_;
+    while (parent != "/" && !parent.empty()) {
+        auto slash = parent.find_last_of('/');
+        parent = slash ? parent.substr(0, slash) : "/";
+        navigate_to(parent);
+        if (current_path_ == parent || !unavailable_) break;
+    }
 }
 
 void SzponterWindow::navigation_state() {
@@ -528,34 +559,64 @@ void SzponterWindow::navigation_state() {
     up_->set_enabled(current_path_ != "/");
 }
 
-bool SzponterWindow::load_directory(const std::string &path, bool preserve_search) {
-    std::string target = normalize_path(path);
-    DIR *dir;
-    do { dir = opendir(target.c_str()); } while (!dir && errno == EINTR);
-    if (!dir) {
-        error_ = "Could not open \"" + target + "\": " + strerror(errno);
-        update();
-        return false;
-    }
-    bool same_dir = (current_path_ == target);
+struct SzponterWindow::Scan {
+    std::string target;
+    DIR *dir{};
     std::vector<FileItem> entries;
-    int read_error = 0;
-    for (;;) {
+    file_version_t version{};
+    int error{};
+
+    explicit Scan(const std::string &path) : target(path) {
+        do { dir = opendir(target.c_str()); } while (!dir && errno == EINTR);
+        if (!dir) error = errno;
+        else if (fversion(dirfd(dir), &version)) {
+            if (errno != ENOTSUP && errno != ENOSYS) { error = errno; return; }
+            struct stat st{};
+            if (fstat(dirfd(dir), &st)) { error = errno; return; }
+            if (!S_ISDIR(st.st_mode)) { error = ENOTDIR; return; }
+            version.inode = st.st_ino;
+            version.generation = st.st_dev;
+        }
+    }
+    ~Scan() { if (dir) closedir(dir); }
+
+    bool next() {
+        if (error) return false;
         errno = 0;
         auto *entry = readdir(dir);
         if (!entry) {
-            if (errno == EINTR) continue;
-            read_error = errno;
-            break;
+            if (errno == EINTR) return true;
+            error = errno;
+            if (closedir(dir) && !error) error = errno;
+            dir = nullptr;
+            file_version_t after{};
+            if (!error && version.filesystem) {
+                if (!directory_version(target, after)) error = errno;
+                else if (!same_version(version, after)) error = EAGAIN;
+            } else if (!error) {
+                struct stat st{};
+                if (stat(target.c_str(), &st)) error = errno;
+                else if (!S_ISDIR(st.st_mode) || st.st_ino != version.inode || st.st_dev != version.generation)
+                    error = EAGAIN;
+            }
+            return false;
         }
         std::string name(entry->d_name);
-        if (name == "." || name == "..") continue;
+        if (name == "." || name == "..") return true;
         std::string full = target == "/" ? target + name : target + "/" + name;
         struct stat lst {};
         int rc;
         do { rc = lstat(full.c_str(), &lst); } while (rc && errno == EINTR);
-        if (rc && errno == ENOENT) continue;
-        if (rc) { read_error = errno; break; }
+        if (rc && errno == ENOENT) return true;
+        if (rc) { error = errno; return false; }
+
+        file_version_t id{};
+        if (szpont_lversion(full.c_str(), &id)) {
+            if (errno == ENOENT) return true;
+            if (errno != ENOTSUP && errno != ENOSYS) { error = errno; return false; }
+            id.inode = lst.st_ino;
+            id.generation = lst.st_dev;
+        }
 
         bool is_sym = S_ISLNK(lst.st_mode);
         bool broken = false;
@@ -567,26 +628,208 @@ bool SzponterWindow::load_directory(const std::string &path, bool preserve_searc
         }
         FileType ftype = broken ? FileType::Other : file_type(name, eff.st_mode);
         entries.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
-                          !name.empty() && name.front() == '.', is_sym, broken});
+                          !name.empty() && name.front() == '.', is_sym, broken, id});
+        return true;
     }
-    if (closedir(dir) && !read_error) read_error = errno;
-    if (read_error) {
-        error_ = "Could not refresh \"" + target + "\": " + strerror(read_error);
+};
+
+void SzponterWindow::stop_monitor() {
+    ++monitor_epoch_;
+    auto *app = Application::instance();
+    if (watch_fd_ >= 0) {
+        app->unwatch_fd(watch_fd_);
+        ::close(watch_fd_);
+        watch_fd_ = -1;
+    }
+    if (poll_timer_) app->cancel_timer(poll_timer_);
+    if (batch_timer_) app->cancel_timer(batch_timer_);
+    if (slice_timer_) app->cancel_timer(slice_timer_);
+    poll_timer_ = batch_timer_ = slice_timer_ = 0;
+    scan_.reset();
+    dirty_ = false;
+}
+
+bool SzponterWindow::current_directory() const {
+    if (unavailable_) return false;
+    file_version_t now{};
+    if (directory_.filesystem) return directory_version(current_path_, now) && same_object(directory_, now);
+    struct stat st{};
+    return !stat(current_path_.c_str(), &st) && S_ISDIR(st.st_mode) &&
+           st.st_ino == directory_.inode && st.st_dev == directory_.generation;
+}
+
+void SzponterWindow::start_monitor(int fd) {
+    auto *app = Application::instance();
+    watch_fd_ = fd;
+    auto epoch = monitor_epoch_;
+    if (fd >= 0) app->watch_fd(fd, [this, epoch] {
+        if (epoch == monitor_epoch_) drain_events();
+    });
+    poll_timer_ = app->set_interval(1500, [this, epoch] {
+        if (epoch != monitor_epoch_) return;
+        file_version_t now{};
+        if (!unavailable_ && directory_.filesystem &&
+            (!directory_version(current_path_, now) || !same_object(directory_, now))) {
+            unavailable();
+            return;
+        }
+        if (scan_ || batch_timer_) return;
+        // Child writes need not advance the parent directory counter.
+        if (watch_fd_ < 0 || unavailable_ || !directory_.filesystem ||
+            !same_version(directory_, now) || ++checks_ >= 8) schedule_scan();
+    });
+}
+
+void SzponterWindow::unavailable() {
+    stop_monitor();
+    if (!unavailable_) {
+        ++navigation_;
+        unavailable_ = true;
+        waiting_ = false;
+        X11Backend::instance().cancel_pastes(this);
+        for (auto &button : {paste_btn_, new_folder_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
+            button->set_enabled(false);
+        if (creating_folder_) toggle_new_folder(false);
+        if (dialog_->is_visible()) dialog_->dismiss();
+        if (chooser_->is_visible()) chooser_->cancel->on_click();
+        files_.clear();
+        update_filter();
+    }
+    start_monitor(-1);
+}
+
+void SzponterWindow::drain_events() {
+    char buffer[4096];
+    bool changed = false, lost = false;
+    for (int batch = 0; batch < 8 && !lost; ++batch) {
+        ssize_t n = read(watch_fd_, buffer, sizeof(buffer));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) break;
+        if (n <= 0) { lost = true; break; }
+        size_t left = static_cast<size_t>(n);
+        while (left >= sizeof(inotify_event)) {
+            inotify_event event;
+            memcpy(&event, buffer + n - left, sizeof(event));
+            left -= sizeof(event);
+            if (event.len > left) { lost = true; break; }
+            left -= event.len;
+            if (event.mask & (IN_MOVE_SELF | IN_DELETE_SELF | IN_UNMOUNT | IN_IGNORED)) {
+                unavailable();
+                schedule_scan();
+                return;
+            }
+            if (event.mask & IN_Q_OVERFLOW) lost = true;
+            changed = true;
+        }
+        if (left) lost = true;
+    }
+    if (lost) {
+        // Overflow may also have hidden IN_IGNORED. Re-arm before reading.
+        stop_monitor();
+        start_monitor(-1);
+    }
+    if (changed || lost) schedule_scan();
+}
+
+void SzponterWindow::schedule_scan() {
+    if (scan_) { dirty_ = true; return; }
+    if (batch_timer_) return;
+    batch_timer_ = Application::instance()->set_timeout(140, [this, epoch = monitor_epoch_] {
+        if (epoch != monitor_epoch_) return;
+        batch_timer_ = 0;
+        if (watch_fd_ < 0) {
+            int fd = watch_directory(current_path_);
+            if (fd >= 0) {
+                stop_monitor();
+                start_monitor(fd);
+            }
+        }
+        scan_ = std::make_unique<Scan>(current_path_);
+        scan_slice();
+    });
+}
+
+void SzponterWindow::scan_slice() {
+    // Yield between batches even on a directory with thousands of entries.
+    for (int i = 0; i < 48; ++i) {
+        if (scan_->next()) continue;
+        auto completed = std::move(scan_);
+        if (!unavailable_ && (completed->error ? !current_directory() : !same_object(directory_, completed->version))) {
+            unavailable();
+            return;
+        }
+        if (!completed->error) apply_scan(*completed, true);
+        else if (unavailable_) { unavailable(); return; }
+        else if (completed->error == EAGAIN) dirty_ = true;
+        else checks_ = 8;
+        if (dirty_) {
+            dirty_ = false;
+            schedule_scan();
+        }
+        return;
+    }
+    slice_timer_ = Application::instance()->set_timeout(1, [this, epoch = monitor_epoch_] {
+        if (epoch != monitor_epoch_) return;
+        slice_timer_ = 0;
+        scan_slice();
+    });
+}
+
+void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
+    FileItem selected;
+    std::string restore;
+    if (preserve_view && same_object(directory_, scan.version) && selected_item(selected)) {
+        // Prefer the original directory entry among hard links. Follow a
+        // rename only when the identity has a single unambiguous match.
+        unsigned matches = 0;
+        for (const auto &item : scan.entries) {
+            if (!same_object(selected.version, item.version)) continue;
+            if (item.name == selected.name) { restore = item.name; break; }
+            if (selected.version.filesystem) restore = ++matches == 1 ? item.name : "";
+        }
+    }
+    std::sort(scan.entries.begin(), scan.entries.end(), [](const auto &a, const auto &b) {
+        if ((a.type == FileType::Directory) != (b.type == FileType::Directory))
+            return a.type == FileType::Directory;
+        int cmp = strcasecmp(a.name.c_str(), b.name.c_str());
+        return cmp ? cmp < 0 : a.name < b.name;
+    });
+    files_.swap(scan.entries);
+    directory_ = scan.version;
+    checks_ = 0;
+    if (unavailable_) {
+        for (auto &button : {paste_btn_, new_folder_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
+            button->set_enabled(true);
+    }
+    unavailable_ = false;
+    update_filter(restore, preserve_view);
+}
+
+bool SzponterWindow::load_directory(const std::string &path, bool preserve_search) {
+    std::string target = normalize_path(path);
+    bool same_dir = current_path_ == target;
+    // Keep the previous monitor live until navigation succeeds. Events
+    // arriving during enumeration queue on the candidate descriptor.
+    int candidate = watch_directory(target);
+    Scan scan(target);
+    while (scan.next()) {}
+    if (scan.error) {
+        if (candidate >= 0) ::close(candidate);
+        if (same_dir && !current_directory()) unavailable();
+        else if (same_dir) schedule_scan();
+        error_ = "Could not refresh \"" + target + "\": " + strerror(scan.error);
         update();
         return false;
     }
-    if (!same_dir) ++navigation_;
+    stop_monitor();
+    bool preserve = same_dir && !unavailable_ && same_object(directory_, scan.version);
+    if (!preserve) {
+        ++navigation_;
+        if (creating_folder_) toggle_new_folder(false);
+    }
     current_path_ = target;
-    files_.swap(entries);
     error_.clear();
-
-    std::sort(files_.begin(), files_.end(), [](const auto &a, const auto &b) {
-        if ((a.type == FileType::Directory) != (b.type == FileType::Directory))
-            return a.type == FileType::Directory;
-        std::string la = lower(a.name), lb = lower(b.name);
-        if (la != lb) return la < lb;
-        return a.name < b.name;
-    });
+    start_monitor(candidate);
 
     path_->set_text(current_path_);
     if (!same_dir && !preserve_search) search_->set_text({});
@@ -606,11 +849,11 @@ bool SzponterWindow::load_directory(const std::string &path, bool preserve_searc
     else label = current_path_.substr(current_path_.find_last_of('/') + 1);
     set_title(label + " — Szponter");
 
-    update_filter();
+    apply_scan(scan, same_dir);
     return true;
 }
 
-void SzponterWindow::update_filter(const std::string &select_name) {
+void SzponterWindow::update_filter(const std::string &select_name, bool preserve_view) {
     std::vector<ListEntry> rows;
     visible_.clear();
     hidden_count_ = 0;
@@ -645,12 +888,14 @@ void SzponterWindow::update_filter(const std::string &select_name) {
         visible_.push_back(i);
     }
 
-    list_->set_entries(std::move(rows));
-    if (target_sel >= 0) list_->set_selected(target_sel, false);
+    list_->set_entries(std::move(rows), preserve_view);
+    if (preserve_view) list_->restore_selection(target_sel);
+    else if (target_sel >= 0) list_->set_selected(target_sel, false);
     update();
 }
 
 void SzponterWindow::open_item(const FileItem &item) {
+    if (!still_present(item)) return paste_status("The selected item was replaced.");
     error_.clear();
     if (item.broken_symlink) {
         error_ = "Broken symbolic link: " + item.name;
@@ -714,6 +959,7 @@ void SzponterWindow::open_with() {
 }
 
 void SzponterWindow::open_terminal() {
+    if (!current_directory()) return unavailable();
     error_.clear();
     const char *program = access("/usr/bin/szponterm", X_OK) == 0 ? "/usr/bin/szponterm"
                         : access("/bin/szponterm", X_OK) == 0     ? "/bin/szponterm"
@@ -736,6 +982,7 @@ void SzponterWindow::toggle_hidden() {
 }
 
 void SzponterWindow::toggle_new_folder(bool show) {
+    if (show && unavailable_) return;
     creating_folder_ = show;
     new_folder_name_->set_visible(show);
     create_folder_btn_->set_visible(show);
@@ -756,6 +1003,7 @@ void SzponterWindow::toggle_new_folder(bool show) {
 
 void SzponterWindow::create_folder() {
     if (!creating_folder_) return;
+    if (!current_directory()) return unavailable();
     std::string name = trim(new_folder_name_->text());
     if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) {
         error_ = "Invalid folder name.";
@@ -821,6 +1069,10 @@ bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) 
         refresh_operation(std::string("Cannot inspect selection: ") + strerror(errno));
         return false;
     }
+    if (!same_object(directory_, target.directory) || !same_object(item.version, target.source)) {
+        refresh_operation("Selection cancelled: the folder or item was replaced.");
+        return false;
+    }
     if (!target.source.filesystem || target.source.filesystem != target.directory.filesystem) {
         refresh_operation("Cannot modify a mount point or unsupported filesystem.");
         return false;
@@ -854,6 +1106,7 @@ void SzponterWindow::finish_name_edit() {
 }
 
 SzponterWindow::~SzponterWindow() {
+    stop_monitor();
     waiting_ = false;
     X11Backend::instance().cancel_pastes(this);
 }
@@ -869,6 +1122,7 @@ void SzponterWindow::copy_selected(bool cut) {
     file_version_t v{};
     if (szpont_lversion(item.full_path.c_str(), &v))
         return paste_status("Could not inspect " + item.name + ": " + strerror(errno));
+    if (!same_object(item.version, v)) return paste_status("The selected item was replaced.");
     static unsigned long serial = static_cast<unsigned long>(getpid()) << 32;
     auto uri = file_uri(item.full_path);
     auto action = (cut ? "cut\n" : "copy\n") + uri;
@@ -894,13 +1148,14 @@ void SzponterWindow::copy_selected(bool cut) {
 }
 
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
-    if (waiting_ || creating_folder_ || dialog_->is_visible() || chooser_->is_visible()) return;
+    if (unavailable_ || waiting_ || creating_folder_ || dialog_->is_visible() || chooser_->is_visible()) return;
     Paste request;
     if (!requested_name.empty()) request = conflict_;
     else {
         request.navigation = navigation_;
         if (!directory_version(current_path_, request.directory))
             return paste_status(std::string("Cannot inspect destination: ") + strerror(errno));
+        if (!same_object(directory_, request.directory)) return unavailable();
     }
     waiting_ = true;
     paste_btn_->set_enabled(false);
@@ -1073,7 +1328,9 @@ void SzponterWindow::on_paint(Painter &painter) {
     Window::on_paint(painter);
     auto &theme = current_theme();
     std::string text;
-    if (!error_.empty()) {
+    if (unavailable_) {
+        text = "Folder unavailable — use Up to return to an accessible parent. Retrying…";
+    } else if (!error_.empty()) {
         text = error_;
     } else {
         text = std::to_string(visible_.size()) + (visible_.size() == 1 ? " item" : " items");

@@ -23,6 +23,7 @@ struct FileItem {
     bool is_hidden{false};
     bool is_symlink{false};
     bool broken_symlink{false};
+    file_version_t version{};
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -46,7 +47,23 @@ private:
 
     void setup_xdg_places();
     bool load_directory(const std::string &path, bool preserve_search = false);
-    void update_filter(const std::string &select_name = {});
+    void update_filter(const std::string &select_name = {}, bool preserve_view = false);
+    struct Scan;
+    std::unique_ptr<Scan> scan_;
+    void apply_scan(Scan &scan, bool preserve_view);
+    void stop_monitor();
+    void start_monitor(int fd);
+    void drain_events();
+    void schedule_scan();
+    void scan_slice();
+    void unavailable();
+    bool current_directory() const;
+    int watch_fd_{-1};
+    unsigned long monitor_epoch_{};
+    SzpontUI::TimerId poll_timer_{}, batch_timer_{}, slice_timer_{};
+    file_version_t directory_{};
+    unsigned checks_{};
+    bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
     void open_with();
     void open_terminal();

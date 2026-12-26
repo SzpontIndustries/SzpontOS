@@ -354,6 +354,7 @@ static int64_t sys_write(int fd, const void *buf, size_t count) {
     if (bytes > 0 && !append) {
         f->offset += bytes;
     }
+    if (bytes > 0 && f->node->flags == VFS_TYPE_FILE) vfs_notify_change(f->open_path, IN_MODIFY);
     fd_release(f);
     return bytes;
 }
@@ -473,12 +474,8 @@ static int64_t sys_open(const char *path, int flags, mode_t mode) {
 
     /* Truncate if O_TRUNC requested with write permission */
     if ((flags & O_TRUNC) && (access_mask & VFS_WRITE) && node->flags == VFS_TYPE_FILE) {
-        if (node->ops && node->ops->truncate) {
-            int rc = node->ops->truncate(node, 0);
-            if (rc < 0) return rc;
-        } else {
-            node->length = 0;
-        }
+        int rc = vfs_truncate_node(node, newly_created ? NULL : full_path, 0);
+        if (rc < 0) return rc;
     }
 
     /* Call open operation if defined */
@@ -515,18 +512,18 @@ static int64_t sys_open(const char *path, int flags, mode_t mode) {
         if (open_node != node) kfree(open_node);
         return -12;
     }
-    if (open_node->flags == VFS_TYPE_DIRECTORY) {
-        f->dir_path = kmalloc(strlen(full_path) + 1);
-        if (!f->dir_path) {
+    if (open_node->flags == VFS_TYPE_DIRECTORY || open_node->flags == VFS_TYPE_FILE) {
+        f->open_path = kmalloc(strlen(full_path) + 1);
+        if (!f->open_path) {
             kfree(f);
             if (open_node != node) kfree(open_node);
             return -12;
         }
-        strcpy(f->dir_path, full_path);
+        strcpy(f->open_path, full_path);
     }
     int retained = vfs_retain_file(open_node);
     if (retained) {
-        kfree(f->dir_path);
+        kfree(f->open_path);
         kfree(f);
         return retained;
     }
@@ -1083,8 +1080,8 @@ static int64_t sys_fchdir(int fd) {
         return -13; /* -EACCES */
 
     char full_path[256];
-    if (proc->fds[fd]->dir_path) {
-        strcpy(full_path, proc->fds[fd]->dir_path);
+    if (proc->fds[fd]->open_path) {
+        strcpy(full_path, proc->fds[fd]->open_path);
     } else if (node->name[0] == '/') {
         strncpy(full_path, node->name, sizeof(full_path) - 1);
     } else {
@@ -1346,20 +1343,13 @@ static int64_t sys_chmod(const char *path, mode_t mode) {
 
 static int64_t sys_fchmod(int fd, mode_t mode) {
     process_t *proc = sched_get_current_process();
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd])
-        return -1;
-    file_descriptor_t *f = proc->fds[fd];
-    if (!f->node)
-        return -1;
-
-    if (proc->euid != 0 && proc->euid != f->node->uid) {
-        return -1; /* EPERM */
-    }
-
-    if (vfs_readonly(f->node)) return -30;
-    if (f->node->ops && f->node->ops->chmod) return f->node->ops->chmod(f->node, mode);
-    f->node->permissions = (mode & 07777);
-    return 0;
+    file_descriptor_t *f = fd_get(proc, fd);
+    if (!f) return -9;
+    int rc = -1;
+    if (f->node && (!proc->euid || proc->euid == f->node->uid))
+        rc = vfs_chmod_node(f->node, f->open_path, mode);
+    fd_release(f);
+    return rc;
 }
 
 static int64_t sys_chown(const char *path, uid_t uid, gid_t gid) {
@@ -1373,23 +1363,11 @@ static int64_t sys_chown(const char *path, uid_t uid, gid_t gid) {
 
 static int64_t sys_fchown(int fd, uid_t uid, gid_t gid) {
     process_t *proc = sched_get_current_process();
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd])
-        return -1;
-    file_descriptor_t *f = proc->fds[fd];
-    if (!f->node)
-        return -1;
-
-    if (proc->euid != 0) {
-        return -1; /* EPERM */
-    }
-
-    if (vfs_readonly(f->node)) return -30;
-    if (f->node->ops && f->node->ops->chown) return f->node->ops->chown(f->node, uid, gid);
-    if (uid != (uid_t)-1)
-        f->node->uid = uid;
-    if (gid != (gid_t)-1)
-        f->node->gid = gid;
-    return 0;
+    file_descriptor_t *f = fd_get(proc, fd);
+    if (!f) return -9;
+    int rc = f->node && !proc->euid ? vfs_chown_node(f->node, f->open_path, uid, gid) : -1;
+    fd_release(f);
+    return rc;
 }
 
 static int64_t sys_mkdir(const char *path, mode_t mode) {
@@ -1503,18 +1481,16 @@ static int64_t sys_truncate(const char *path, off_t length) {
 }
 
 static int64_t sys_ftruncate(int fd, off_t length) {
-    process_t *proc = sched_get_current_process();
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd] || !proc->fds[fd]->node || length < 0)
-        return -1;
-    file_descriptor_t *f = proc->fds[fd];
-    if ((f->flags & 3) == O_RDONLY)
-        return -1;
-    if (vfs_readonly(f->node)) return -30;
-    if (f->node->flags == VFS_TYPE_BLOCKDEVICE) return -22;
-    if (f->node->ops && f->node->ops->truncate)
-        return f->node->ops->truncate(f->node, length);
-    f->node->length = (size_t)length;
-    return 0;
+    file_descriptor_t *f = fd_get(sched_get_current_process(), fd);
+    if (!f) return -9;
+    int rc = -1;
+    if (f->node && length >= 0 && (f->flags & 3) != O_RDONLY) {
+        if (vfs_readonly(f->node)) rc = -30;
+        else if (f->node->flags == VFS_TYPE_BLOCKDEVICE) rc = -22;
+        else rc = vfs_truncate_node(f->node, f->open_path, length);
+    }
+    fd_release(f);
+    return rc;
 }
 
 static int64_t sys_umask(mode_t mask) {
@@ -2590,6 +2566,7 @@ static int64_t positioned_io(int fd, void *buf, size_t count, off_t offset, bool
             rc = block_user_io(file, (uintptr_t)buf, count, offset, write, false);
         else if (write) rc = node->ops->write(node, offset, count, buf);
         else rc = node->ops->read(node, offset, count, buf);
+        if (write && rc > 0 && node->flags == VFS_TYPE_FILE) vfs_notify_change(file->open_path, IN_MODIFY);
     }
     fd_release(file);
     return rc;
@@ -2906,7 +2883,7 @@ static void build_at_path(int dirfd, const char *pathname, char *out, size_t out
     }
     vfs_node_t *dir_node = proc->fds[dirfd]->node;
     if (dir_node && dir_node->flags == VFS_TYPE_DIRECTORY) {
-        const char *base = proc->fds[dirfd]->dir_path;
+        const char *base = proc->fds[dirfd]->open_path;
         ksnprintf(out, out_len, "/%s/%s", base ? base : dir_node->name, kname);
         char norm[256];
         vfs_normalize_path(out, norm, sizeof(norm));
@@ -3360,9 +3337,6 @@ short vfs_poll_node(file_descriptor_t *fdesc, short events) {
                 revents |= 0x0010 /* POLLHUP */;
             }
         }
-    } else if (strncmp(node->name, "inotify:", 8) == 0) {
-        if ((events & POLLIN) && inotify_has_pollin(node))
-            revents |= POLLIN;
     } else if (node->flags == VFS_TYPE_FILE) {
         if ((events & POLLIN) && (fdesc->offset < (off_t)node->length))
             revents |= POLLIN;

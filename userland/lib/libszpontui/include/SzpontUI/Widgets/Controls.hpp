@@ -18,6 +18,11 @@ public:
     void set_grid(bool grid);
     void set_entries(std::vector<ListEntry> entries, bool preserve_view = false);
     void set_selected(int index, bool notify = false);
+    void restore_selection(int index) {
+        int first = first_;
+        set_selected(index, false);
+        first_ = first;
+    }
     int selected() const { return selected_; }
     void move_selection(int offset);
     void activate_selection();

@@ -40,6 +40,7 @@
 
 #define IN_CLOEXEC       0x00080000
 #define IN_NONBLOCK      0x00000800
+#define INOTIFY_MAX_EVENTS 256
 
 struct inotify_event {
     int      wd;
@@ -53,7 +54,6 @@ typedef struct inotify_watch {
     int wd;
     char path[256];
     uint32_t mask;
-    vfs_node_t *node;
     struct inotify_watch *next;
 } inotify_watch_t;
 
@@ -62,7 +62,7 @@ typedef struct inotify_event_node {
     uint32_t mask;
     uint32_t cookie;
     uint32_t len;
-    char *name;
+    char name[256];
     struct inotify_event_node *next;
 } inotify_event_node_t;
 
@@ -73,6 +73,7 @@ typedef struct inotify_instance {
     inotify_event_node_t *events_head;
     inotify_event_node_t *events_tail;
     size_t event_count;
+    inotify_event_node_t overflow; /* Reserved even under memory pressure. */
     wait_queue_t wq;
     vfs_node_t *node;
     uint32_t flags;
@@ -85,6 +86,5 @@ int64_t sys_inotify_add_watch(int fd, const char *pathname, uint32_t mask);
 int64_t sys_inotify_rm_watch(int fd, int wd);
 
 void inotify_emit(const char *path, const char *name, uint32_t mask, uint32_t cookie);
-bool inotify_has_pollin(vfs_node_t *node);
 
 #endif /* SZPONTOS_FS_INOTIFY_H */

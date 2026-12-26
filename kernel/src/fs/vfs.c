@@ -311,6 +311,7 @@ int vfs_unmount(const char *target) {
     }
     spinlock_release(&g_vfs_lock);
     if (!rc && reservation) fd_release(reservation);
+    if (!rc) inotify_emit(path, NULL, IN_UNMOUNT | IN_ISDIR, 0);
     if (!rc) klog_info("VFS: Unmounted '%s'", path);
     return rc;
 }
@@ -845,6 +846,14 @@ static int vfs_split_parent(const char *path, char *parent_out, size_t parent_sz
     return 0;
 }
 
+void vfs_notify_change(const char *path, uint32_t mask) {
+    if (!path) return;
+    inotify_emit(path, NULL, mask, 0);
+    char parent[256], name[128];
+    if (strcmp(path, "/") && !vfs_split_parent(path, parent, sizeof(parent), name, sizeof(name)))
+        inotify_emit(parent, name, mask, 0);
+}
+
 int vfs_chmod(const char *path, mode_t mode) {
     if (!path)
         return -22;
@@ -862,11 +871,16 @@ int vfs_chmod(const char *path, mode_t mode) {
         return -1; /* EPERM */
     }
 
+    return vfs_chmod_node(node, full_path, mode);
+}
+
+int vfs_chmod_node(vfs_node_t *node, const char *path, mode_t mode) {
     if (vfs_readonly(node)) return -30;
     if (node->ops && node->ops->chmod) {
-        return node->ops->chmod(node, mode);
-    }
-    node->permissions = (mode & 07777);
+        int rc = node->ops->chmod(node, mode);
+        if (rc) return rc;
+    } else node->permissions = (mode & 07777);
+    vfs_notify_change(path, IN_ATTRIB | (node->flags == VFS_TYPE_DIRECTORY ? IN_ISDIR : 0));
     return 0;
 }
 
@@ -887,15 +901,19 @@ int vfs_chown(const char *path, uid_t uid, gid_t gid) {
         return -1; /* EPERM: Only root can change owner */
     }
 
-    if (vfs_readonly(node)) return -30;
-    if (node->ops && node->ops->chown) return node->ops->chown(node, uid, gid);
-    if (uid != (uid_t)-1) {
-        node->uid = uid;
-    }
-    if (gid != (gid_t)-1) {
-        node->gid = gid;
-    }
+    return vfs_chown_node(node, full_path, uid, gid);
+}
 
+int vfs_chown_node(vfs_node_t *node, const char *path, uid_t uid, gid_t gid) {
+    if (vfs_readonly(node)) return -30;
+    if (node->ops && node->ops->chown) {
+        int rc = node->ops->chown(node, uid, gid);
+        if (rc) return rc;
+    } else {
+        if (uid != (uid_t)-1) node->uid = uid;
+        if (gid != (gid_t)-1) node->gid = gid;
+    }
+    vfs_notify_change(path, IN_ATTRIB | (node->flags == VFS_TYPE_DIRECTORY ? IN_ISDIR : 0));
     return 0;
 }
 
@@ -1014,6 +1032,7 @@ int vfs_unlink(const char *path) {
         int r = parent->ops->unlink(parent, entry_name);
         if (r == 0) {
             inotify_emit(parent_path, entry_name, IN_DELETE, 0);
+            inotify_emit(full_path, NULL, IN_DELETE_SELF, 0);
         }
         return r;
     }
@@ -1045,16 +1064,11 @@ int vfs_rmdir(const char *path) {
     }
 
     if (vfs_readonly(parent)) return -30;
-    if (parent->ops && parent->ops->rmdir) {
-        int r = parent->ops->rmdir(parent, dir_name);
+    if (parent->ops && (parent->ops->rmdir || parent->ops->unlink)) {
+        int r = parent->ops->rmdir ? parent->ops->rmdir(parent, dir_name) : parent->ops->unlink(parent, dir_name);
         if (r == 0) {
             inotify_emit(parent_path, dir_name, IN_DELETE | IN_ISDIR, 0);
-        }
-        return r;
-    } else if (parent->ops && parent->ops->unlink) {
-        int r = parent->ops->unlink(parent, dir_name);
-        if (r == 0) {
-            inotify_emit(parent_path, dir_name, IN_DELETE | IN_ISDIR, 0);
+            inotify_emit(full_path, NULL, IN_DELETE_SELF | IN_ISDIR, 0);
         }
         return r;
     }
@@ -1146,18 +1160,26 @@ int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const 
     if (guard && (!old_parent->ops || !old_parent->ops->publish || old_parent->ops != new_parent->ops))
         return -95;
     if (old_parent->ops && old_parent->ops->rename) {
+        vfs_node_t *source = vfs_lookup_nofollow(full_old);
+        vfs_node_t *dest = cleanup ? NULL : vfs_lookup_nofollow(full_new);
+        uint32_t type = source && source->flags == VFS_TYPE_DIRECTORY ? IN_ISDIR : 0;
+        bool unchanged = !cleanup && (!strcmp(full_old, full_new) || (source && source == dest));
+        bool replacing = dest != NULL;
         int r = guard ? old_parent->ops->publish(old_parent, old_name, new_parent,
                                                 cleanup ? NULL : new_name, flags, guard)
                       : old_parent->ops->rename(old_parent, old_name, new_parent, new_name, flags);
         if (!r && cleanup) {
-            inotify_emit(old_parent_path, old_name, IN_DELETE, 0);
+            inotify_emit(old_parent_path, old_name, IN_DELETE | type, 0);
+            inotify_emit(full_old, NULL, IN_DELETE_SELF | type, 0);
             return 0;
         }
-        if (r == 0) {
+        if (r == 0 && !unchanged) {
             static uint32_t s_cookie = 1;
-            uint32_t cookie = s_cookie++;
-            inotify_emit(old_parent_path, old_name, IN_MOVED_FROM, cookie);
-            inotify_emit(new_parent_path, new_name, IN_MOVED_TO, cookie);
+            uint32_t cookie = __atomic_fetch_add(&s_cookie, 1, __ATOMIC_RELAXED);
+            if (replacing) inotify_emit(full_new, NULL, IN_DELETE_SELF | type, 0);
+            inotify_emit(old_parent_path, old_name, IN_MOVED_FROM | type, cookie);
+            inotify_emit(new_parent_path, new_name, IN_MOVED_TO | type, cookie);
+            inotify_emit(full_old, NULL, IN_MOVE_SELF | type, 0);
         }
         return r;
     }
@@ -1184,11 +1206,15 @@ int vfs_truncate(const char *path, off_t length) {
     if (vfs_check_permission(node, VFS_WRITE) != 0)
         return -13;
 
-    if (node->ops && node->ops->truncate) {
-        return node->ops->truncate(node, length);
-    }
+    return vfs_truncate_node(node, full_path, length);
+}
 
-    node->length = (size_t)length;
+int vfs_truncate_node(vfs_node_t *node, const char *path, off_t length) {
+    if (node->ops && node->ops->truncate) {
+        int rc = node->ops->truncate(node, length);
+        if (rc) return rc;
+    } else node->length = (size_t)length;
+    vfs_notify_change(path, IN_MODIFY);
     return 0;
 }
 
@@ -1394,7 +1420,7 @@ void fd_release(file_descriptor_t *f) {
                 f->node->ops->close(f->node);
             }
         }
-        kfree(f->dir_path);
+        kfree(f->open_path);
         kfree(f);
     }
 }
