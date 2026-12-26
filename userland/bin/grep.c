@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <unistd.h>
 #include <regex.h>
+#include <locale.h>
 
 static void usage(void) {
     fprintf(stderr, "Usage: grep [-ivnclE] pattern [file ...]\n");
@@ -23,18 +24,26 @@ static void usage(void) {
 
 static int grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, bool opt_n, bool opt_c, bool opt_l,
                      bool multiple_files) {
-    char line[4096];
+    char *line = NULL;
+    size_t capacity = 0;
+    ssize_t len;
+    bool color = isatty(STDOUT_FILENO);
     size_t line_num = 0;
     size_t match_count = 0;
 
-    while (fgets(line, sizeof(line), f)) {
+    while ((len = getline(&line, &capacity, f)) >= 0) {
         line_num++;
-        size_t len = strlen(line);
-        if (len > 0 && line[len - 1] == '\n') {
-            line[len - 1] = '\0';
-        }
+        if (len && line[len - 1] == '\n') --len;
 
-        int r = regexec(preg, line, 0, NULL, 0);
+        regmatch_t bounds = {0, len};
+        int r = regexec(preg, line, 1, &bounds, REG_STARTEND);
+        if (r != 0 && r != REG_NOMATCH) {
+            char msg[128];
+            regerror(r, preg, msg, sizeof(msg));
+            fprintf(stderr, "grep: %s:%zu: %s\n", filename, line_num, msg);
+            free(line);
+            return 2;
+        }
         bool match = (r == 0);
         if (opt_v)
             match = !match;
@@ -43,25 +52,33 @@ static int grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, b
             match_count++;
             if (opt_l) {
                 printf("%s\n", filename);
+                free(line);
                 return 0;
             }
             if (!opt_c) {
                 if (multiple_files) {
-                    printf("\033[35m%s\033[0m:", filename);
+                    printf(color ? "\033[35m%s\033[0m:" : "%s:", filename);
                 }
                 if (opt_n) {
-                    printf("\033[32m%zu\033[0m:", line_num);
+                    printf(color ? "\033[32m%zu\033[0m:" : "%zu:", line_num);
                 }
-                printf("%s\n", line);
+                line[len] = '\n';
+                size_t bytes = (size_t)len + 1;
+                if (fwrite(line, 1, bytes, stdout) != bytes) {
+                    perror("grep: stdout");
+                    free(line);
+                    return 2;
+                }
             }
         }
     }
 
-    if (ferror(f)) {
+    free(line);
+    if (ferror(f) || !feof(f)) {
         perror(filename);
         return 2;
     }
-    if (opt_c) {
+    if (opt_c && !opt_l) {
         if (multiple_files) {
             printf("%s:%zu\n", filename, match_count);
         } else {
@@ -72,6 +89,7 @@ static int grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, b
 }
 
 int main(int argc, char *argv[]) {
+    setlocale(LC_CTYPE, "");
     bool opt_i = false;
     bool opt_v = false;
     bool opt_n = false;
@@ -81,6 +99,10 @@ int main(int argc, char *argv[]) {
 
     int opt_idx = 1;
     while (opt_idx < argc && argv[opt_idx][0] == '-' && argv[opt_idx][1] != '\0') {
+        if (strcmp(argv[opt_idx], "--") == 0) {
+            ++opt_idx;
+            break;
+        }
         if (strcmp(argv[opt_idx], "--help") == 0) {
             usage();
             return 0;
@@ -120,7 +142,7 @@ int main(int argc, char *argv[]) {
     }
 
     const char *pattern = argv[opt_idx++];
-    int cflags = 0;
+    int cflags = REG_NOSUB;
     if (opt_i)
         cflags |= REG_ICASE;
     if (opt_E)
@@ -144,18 +166,21 @@ int main(int argc, char *argv[]) {
     } else {
         bool multiple = (file_count > 1);
         for (int i = files_start; i < argc; i++) {
-            FILE *f = fopen(argv[i], "r");
+            bool use_stdin = strcmp(argv[i], "-") == 0;
+            FILE *f = use_stdin ? stdin : fopen(argv[i], "r");
             if (!f) {
                 perror(argv[i]);
                 status = 2;
                 continue;
             }
-            int result = grep_file(f, argv[i], &preg, opt_v, opt_n, opt_c, opt_l, multiple);
+            int result = grep_file(f, use_stdin ? "(standard input)" : argv[i], &preg,
+                                   opt_v, opt_n, opt_c, opt_l, multiple);
             if (result == 2 || status == 1) status = result;
-            fclose(f);
+            if (!use_stdin) fclose(f);
         }
     }
 
     regfree(&preg);
+    if (fflush(stdout) == EOF || ferror(stdout)) return 2;
     return status;
 }
