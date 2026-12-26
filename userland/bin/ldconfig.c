@@ -23,7 +23,7 @@ static bool read_exact(int fd, uint64_t offset, void *dst, uint64_t size) {
 }
 
 static int display(void) {
-    int fd = open(CACHE_PATH, O_RDONLY);
+    int fd = open(&CACHE_PATH[1], O_RDONLY);
     if (fd < 0) { perror(CACHE_PATH); return 1; }
     off_t len = lseek(fd, 0, SEEK_END);
     bool ok = len > 0 && (size_t)len <= sizeof(cache) && read_exact(fd, 0, &cache, len) && valid_cache(&cache, len);
@@ -98,7 +98,7 @@ static int publish(void) {
         left -= n;
     }
     bool ok = !left && !fchmod(fd, 0644) && !fsync(fd);
-    if (close(fd) == 0 && ok && !rename(tmp, CACHE_PATH + 1)) return 0;
+    if (close(fd) == 0 && ok && !rename(tmp, &CACHE_PATH[1])) return 0;
     int error = errno;
     unlink(tmp);
     errno = error;
@@ -106,11 +106,11 @@ static int publish(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 2 && !strcmp(argv[1], "-p")) return display();
-    if (argc != 1) { fprintf(stderr, "usage: ldconfig [-p]\n"); return 2; }
 #ifndef BUILD_ROOTFS_CACHE
     if (chdir("/")) { perror("/"); return 1; }
 #endif
+    if (argc == 2 && !strcmp(argv[1], "-p")) return display();
+    if (argc != 1) { fprintf(stderr, "usage: ldconfig [-p]\n"); return 2; }
     for (unsigned i = 0; i < sizeof(dirs)/sizeof(*dirs); ++i)
         if (scan(i)) { perror(dirs[i]); return 1; }
     if (publish()) { perror(CACHE_PATH); return 1; }

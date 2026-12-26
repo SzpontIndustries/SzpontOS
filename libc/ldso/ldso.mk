@@ -23,8 +23,9 @@ $(SYSROOT_DIR)$(LDSO_PATH): $(ROOTFS_DIR)$(LDSO_PATH)
 .PHONY: ldso
 ldso: $(SYSROOT_DIR)$(LDSO_PATH)
 
-$(LDSO_OBJ)/host-ldconfig: $(ROOT_DIR)/userland/bin/ldconfig.c $(LDSO_DIR)/cache.h
+$(LDSO_OBJ)/host-ldconfig: $(ROOT_DIR)/userland/bin/ldconfig.c $(LDSO_DIR)/cache.h \
+                           $(ROOT_DIR)/libc/include/elf.h $(LDSO_DIR)/ldso.mk $(ROOT_DIR)/config.mk
 	@mkdir -p $(@D)
-	cc -O2 -DBUILD_ROOTFS_CACHE $< -o $@
+	$(HOSTCC) -O2 -DBUILD_ROOTFS_CACHE $< -o $@
 
 GENERATE_LD_CACHE = cd "$(ROOTFS_DIR)" && "$(LDSO_OBJ)/host-ldconfig"

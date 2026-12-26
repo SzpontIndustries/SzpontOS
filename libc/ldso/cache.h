@@ -1,5 +1,10 @@
 #pragma once
+#ifdef BUILD_ROOTFS_CACHE
+/* Import only the target ELF format; keep the host's native libc headers. */
+#include "../include/elf.h"
+#else
 #include <elf.h>
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -19,6 +24,15 @@ typedef struct {
     uint32_t magic, version, count, checksum;
     CacheEntry entries[CACHE_LIMIT];
 } Cache;
+
+/* The scanner and cache use direct struct I/O on both host and target. */
+#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "SzpontOS ELF64 cache requires a little-endian build"
+#endif
+_Static_assert(sizeof(Elf64_Ehdr) == 64 && sizeof(Elf64_Phdr) == 56 &&
+               sizeof(Elf64_Dyn) == 16, "unexpected ELF64 layout");
+_Static_assert(__builtin_offsetof(Cache, entries) == 16 && sizeof(CacheEntry) == 528,
+               "unexpected ld.so.cache v1 layout");
 
 static uint32_t checksum(const Cache *c) {
     uint32_t hash = 2166136261u;
