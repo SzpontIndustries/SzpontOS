@@ -26,6 +26,24 @@ namespace SzpontTerminal {
 
 namespace {
 
+winsize geometry(int cols, int rows, int width, int height) {
+    winsize ws{};
+    ws.ws_col = std::clamp(cols, 16, 256);
+    ws.ws_row = std::clamp(rows, 4, 128);
+    ws.ws_xpixel = std::clamp<long>(long(ws.ws_col) * width, 0, 65535);
+    ws.ws_ypixel = std::clamp<long>(long(ws.ws_row) * height, 0, 65535);
+    return ws;
+}
+
+bool same_size(const winsize &a, const winsize &b) {
+    return a.ws_col == b.ws_col && a.ws_row == b.ws_row &&
+           a.ws_xpixel == b.ws_xpixel && a.ws_ypixel == b.ws_ypixel;
+}
+
+bool temporary_error(int code) {
+    return code == EINTR || code == EAGAIN || code == EBUSY;
+}
+
 const uint32_t g_ansi_16[16] = {
     0xFF0E171B, // 0: Black
     0xFFF87171, // 1: Red
@@ -131,21 +149,33 @@ void TerminalSession::reset_terminal() {
 
 bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
                             const std::vector<std::string> &exec_args,
-                            const std::string &custom_title) {
+                            const std::string &custom_title, int cell_width, int cell_height) {
     detach();
-    cols_ = std::clamp(cols, 16, 256);
-    rows_ = std::clamp(rows, 4, 128);
+    requested_ = geometry(cols, rows, cell_width, cell_height);
+    cols_ = requested_.ws_col;
+    rows_ = requested_.ws_row;
     reset_terminal();
-
-    struct winsize ws {};
-    ws.ws_col = static_cast<unsigned short>(cols_);
-    ws.ws_row = static_cast<unsigned short>(rows_);
 
     int master = -1, slave = -1;
     // Inherit the line discipline and control characters of the fresh PTY.
-    if (openpty(&master, &slave, nullptr, nullptr, &ws) < 0) {
+    if (openpty(&master, &slave, nullptr, nullptr, &requested_) < 0) {
         return false;
     }
+
+    // openpty treats its winsize as best effort. Establish it before exec
+    // so curses never observes the driver's default grid during startup.
+    winsize actual{};
+    if (ioctl(master, TIOCGWINSZ, &actual) < 0 || !same_size(actual, requested_)) {
+        for (int attempt = 0; ioctl(master, TIOCSWINSZ, &requested_) < 0; ++attempt) {
+            int code = errno;
+            if (attempt < 3 && temporary_error(code)) continue;
+            close(master);
+            close(slave);
+            errno = code;
+            return false;
+        }
+    }
+    confirmed_ = requested_;
 
     if (fcntl(master, F_SETFL, O_NONBLOCK) < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) < 0) {
         close(master);
@@ -326,6 +356,7 @@ void TerminalSession::close_session() {
 }
 
 void TerminalSession::begin_close(Activity targets) {
+    cancel_resize();
     pending_input_.clear();
     input_offset_ = 0;
     shutdown_ = std::make_shared<Shutdown>();
@@ -336,6 +367,7 @@ void TerminalSession::begin_close(Activity targets) {
 }
 
 void TerminalSession::detach() {
+    cancel_resize();
     close_session();
     if (master_fd_ >= 0) close(master_fd_);
     master_fd_ = child_pid_ = -1;
@@ -379,6 +411,7 @@ bool TerminalSession::read_pty() {
     flush_input(); // POLLOUT can arrive without any terminal output.
     if (read_any && on_dirty) on_dirty();
     if (eof_or_err && alive_ && !hung_up_) {
+        cancel_resize();
         hung_up_ = true;
         if (on_hangup) on_hangup();
     }
@@ -398,6 +431,7 @@ bool TerminalSession::check_exited() {
     } else res = waitpid(child_pid_, &status, WNOHANG);
     // An embedding application may already have reaped this child.
     if (res == child_pid_ || (res < 0 && errno == ECHILD)) {
+        cancel_resize();
         child_pid_ = -1;
         // Keep start() busy through final title, output and error callbacks.
         if (res < 0) status = -1;
@@ -412,6 +446,7 @@ bool TerminalSession::check_exited() {
         if (auto callback = on_closed) callback(status);
         return true;
     }
+    if (resize_retries_ && !resize_timer_) apply_resize();
     return false;
 }
 
@@ -505,23 +540,65 @@ void TerminalSession::send_mouse(int button_code, int col, int row, bool pressed
     if (len > 0) write_input(std::string_view(seq, static_cast<size_t>(len)));
 }
 
-void TerminalSession::resize(int cols, int rows) {
-    cols = std::clamp(cols, 16, 256);
-    rows = std::clamp(rows, 4, 128);
-    if (cols == cols_ && rows == rows_) return;
-
-    // Defer resizing the hidden buffer until it is displayed. Intermediate
-    // editor resizes must not crop the shell's rows or its saved cursor.
-    fit_screen(cols, rows);
-    cols_ = cols;
-    rows_ = rows;
-
-    if (master_fd_ >= 0) {
-        struct winsize ws {};
-        ws.ws_col = static_cast<unsigned short>(cols_);
-        ws.ws_row = static_cast<unsigned short>(rows_);
-        if (ioctl(master_fd_, TIOCSWINSZ, &ws) < 0 && on_pty_error) on_pty_error(errno);
+void TerminalSession::cancel_resize() {
+    if (resize_timer_) {
+        if (auto *app = SzpontUI::Application::instance()) app->cancel_timer(resize_timer_);
+        resize_timer_ = 0;
     }
+    resize_retries_ = 0;
+}
+
+bool TerminalSession::schedule_resize(int delay) {
+    auto *app = SzpontUI::Application::instance();
+    auto weak = weak_from_this();
+    if (!app || weak.expired()) return false;
+    resize_timer_ = app->set_timeout(delay, [weak] {
+        if (auto session = weak.lock()) {
+            session->resize_timer_ = 0;
+            session->apply_resize();
+        }
+    });
+    return resize_timer_ != 0;
+}
+
+void TerminalSession::resize(int cols, int rows, int cell_width, int cell_height) {
+    auto next = geometry(cols, rows, cell_width, cell_height);
+    if (!same_size(next, requested_)) resize_retries_ = 0;
+    requested_ = next;
+    if (master_fd_ >= 0) {
+        if (closing() || hung_up_ || child_pid_ <= 1 || same_size(requested_, confirmed_)) {
+            cancel_resize();
+            return;
+        }
+        // Keep the first deadline during a drag; only the target changes.
+        if (resize_timer_ || schedule_resize(16)) return;
+    }
+    apply_resize();
+}
+
+void TerminalSession::apply_resize() {
+    if (master_fd_ >= 0) {
+        if (closing() || hung_up_ || child_pid_ <= 1) return;
+        if (ioctl(master_fd_, TIOCSWINSZ, &requested_) < 0) {
+            int code = errno;
+            if (temporary_error(code) && resize_retries_ < 5) {
+                // Standalone sessions without an application retry in check_exited.
+                schedule_resize(16 << resize_retries_++);
+                return;
+            }
+            resize_retries_ = 0;
+            if (on_pty_error) on_pty_error(code);
+            return;
+        }
+        confirmed_ = requested_;
+        resize_retries_ = 0;
+    }
+    // Parse output against the old grid until the PTY accepts the change.
+    // The inactive shell is reflowed only when set_alt_screen restores it.
+    if (cols_ == requested_.ws_col && rows_ == requested_.ws_row) return;
+    fit_screen(requested_.ws_col, requested_.ws_row);
+    cols_ = requested_.ws_col;
+    rows_ = requested_.ws_row;
     if (on_dirty) on_dirty();
 }
 

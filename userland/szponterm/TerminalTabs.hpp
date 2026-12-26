@@ -22,7 +22,7 @@ private:
     void shortcut(SzpontUI::KeyEvent &event, bool application);
     void sync_window_title();
     void update_hints();
-    bool tab_bar_visible() const;
+    bool tab_bar_visible(bool adding = false) const;
     void on_paint(SzpontUI::Painter &painter) override;
     void on_mouse_down(SzpontUI::MouseEvent &event) override;
 

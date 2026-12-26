@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <sys/types.h>
+#include <sys/ioctl.h>
 #include <vector>
 
 namespace SzpontTerminal {
@@ -59,14 +60,14 @@ struct Selection {
     void drop_front(int count);
 };
 
-class TerminalSession {
+class TerminalSession : public std::enable_shared_from_this<TerminalSession> {
 public:
     TerminalSession();
     ~TerminalSession();
 
     bool spawn(int cols, int rows, const std::string &shell_path,
                const std::vector<std::string> &exec_args = {},
-               const std::string &custom_title = {});
+               const std::string &custom_title = {}, int cell_width = 0, int cell_height = 0);
     struct Activity {
         pid_t leader{-1}, foreground{-1};
         bool command{}, uncertain{}, alternate{};
@@ -93,7 +94,8 @@ public:
     void write_input(std::string_view data);
     void paste(std::string_view text);
     void send_mouse(int button_code, int col, int row, bool pressed);
-    void resize(int cols, int rows);
+    void resize(int cols, int rows, int cell_width = 0, int cell_height = 0);
+    void cancel_resize();
     void clear_scrollback_and_screen();
 
     void set_scrollback_limit(int limit);
@@ -188,6 +190,11 @@ private:
     std::shared_ptr<Shutdown> shutdown_;
     void detach();
 
+    void apply_resize();
+    bool schedule_resize(int delay);
+    winsize requested_{}, confirmed_{};
+    uint64_t resize_timer_{};
+    unsigned resize_retries_{};
     int cols_{96};
     int rows_{28};
     struct Cursor {

@@ -25,9 +25,9 @@ TerminalTabs::~TerminalTabs() {
     TerminalProfiles::instance().changed.disconnect(profile_connection_);
 }
 
-bool TerminalTabs::tab_bar_visible() const {
+bool TerminalTabs::tab_bar_visible(bool adding) const {
     const auto &mode = TerminalProfiles::instance().current().tab_mode;
-    return mode == "always" || (mode == "multiple" && tabs_.size() > 1);
+    return mode == "always" || (mode == "multiple" && tabs_.size() + adding > 1);
 }
 
 void TerminalTabs::arrange(Rect bounds) {
@@ -59,7 +59,9 @@ void TerminalTabs::sync_window_title() {
 bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
     if (closing_window_ || dialog_->is_visible()) return false;
     auto tab = std::make_shared<TerminalWidget>();
-    tab->arrange({0, 0, width(), std::max(0, height() - tab_bar_rect_.height)});
+    TerminalProfiles::instance().refresh();
+    int top = tab_bar_visible(true) ? ui_px(36) : 0;
+    tab->arrange({0, top, width(), std::max(0, height() - top)});
     tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: PTY error %d\n", code); });
     if (!tab->start(command, title)) return false;
     tab->title_changed.connect([this](const std::string &) { sync_window_title(); });
@@ -75,7 +77,6 @@ bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::s
     add_child(dialog_); // Keep the modal panel above every terminal.
     tabs_.push_back(tab);
     switch_tab(static_cast<int>(tabs_.size()) - 1);
-    arrange(bounds());
     return true;
 }
 
@@ -127,15 +128,14 @@ void TerminalTabs::remove_tab(int index) {
     }
     switch_tab(active_tab_ - (index < active_tab_));
     if (dismiss) dialog_->dismiss();
-    arrange(bounds());
 }
 
 void TerminalTabs::switch_tab(int index) {
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) tabs_[i]->set_visible(static_cast<int>(i) == active_tab_);
+    arrange(bounds());
     if (!dialog_->is_visible()) tabs_[active_tab_]->set_focus();
     sync_window_title();
-    update_hints();
     update();
 }
 

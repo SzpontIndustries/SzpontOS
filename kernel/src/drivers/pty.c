@@ -640,15 +640,17 @@ static int pty_terminal_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) 
 
     spinlock_acquire(&pty->lock);
     int result = 0;
-    pid_t notify = 0;
     switch (request) {
     case TIOCGWINSZ:
         ws = pty->ws;
         break;
     case TIOCSWINSZ:
-        if (memcmp(&pty->ws, &ws, sizeof(ws))) {
+        if (pty->ws.ws_row != ws.ws_row || pty->ws.ws_col != ws.ws_col ||
+            pty->ws.ws_xpixel != ws.ws_xpixel || pty->ws.ws_ypixel != ws.ws_ypixel) {
             pty->ws = ws;
-            notify = pty->fg_pgrp;
+            /* Serialize publication and SIGWINCH with TIOCSPGRP. Like
+             * process_ctty_set_pgrp below, take the process lock second. */
+            if (pty->fg_pgrp > 1) process_signal_pgrp(pty->fg_pgrp, SIGWINCH);
         }
         break;
     case 0x540F: /* TIOCGPGRP */
@@ -661,7 +663,6 @@ static int pty_terminal_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) 
         break;
     }
     spinlock_release(&pty->lock);
-    if (notify > 1) process_signal_pgrp(notify, SIGWINCH);
     if (request == 0x5410 && !result) {
         wait_queue_wake_all(&pty->m2s_wq);
         wait_queue_wake_all(&pty->s2m_wq);

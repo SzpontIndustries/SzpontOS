@@ -133,6 +133,7 @@ void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
 
 void TerminalWidget::stop_events() {
     auto &session = *state_.session;
+    session.cancel_resize();
     if (auto *app = Application::instance()) {
         if (session.master_fd() >= 0) app->unwatch_fd(session.master_fd());
         if (blink_timer_) app->cancel_timer(blink_timer_);
@@ -261,9 +262,12 @@ void TerminalWidget::update_layout_metrics() {
                   std::max(cell_w_, canvas_rect_.width - 2 * pad - sb_w),
                   std::max(cell_h_, canvas_rect_.height - 2 * pad)};
 
-    int cols = std::clamp(grid_rect_.width / std::max(1, cell_w_), 16, 256);
-    int rows = std::clamp(grid_rect_.height / std::max(1, cell_h_), 4, 128);
-    state_.session->resize(cols, rows);
+    if (width() > 0 && height() > 0 && is_visible()) {
+        state_.session->resize(grid_rect_.width / cell_w_, grid_rect_.height / cell_h_,
+                               cell_w_, cell_h_);
+    } else {
+        state_.session->cancel_resize();
+    }
     if (mode_ == Mode::Preview) {
         state_.session->feed("\033c");
         state_.session->feed(preview_sample_);
@@ -300,17 +304,13 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     }
     TerminalProfiles::instance().refresh();
     update_layout_metrics();
-    int cols = std::clamp(grid_rect_.width / std::max(1, cell_w_), 16, 256);
-    int rows = std::clamp(grid_rect_.height / std::max(1, cell_h_), 4, 128);
-    if (width() <= 0 || height() <= 0) {
-        cols = 96;
-        rows = 28;
-    }
+    int cols = state_.session->cols();
+    int rows = state_.session->rows();
 
     state_ = ViewState{};
     auto session = state_.session;
     session->set_scrollback_limit(profile_.scrollback);
-    if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title)) {
+    if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_)) {
         error(errno);
         return false;
     }
