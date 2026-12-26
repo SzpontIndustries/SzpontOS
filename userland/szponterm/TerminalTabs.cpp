@@ -16,9 +16,18 @@ static std::string tab_title(const TerminalWidget &tab) {
 TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(window) {
     dialog_->on_dismissed.connect([this] {
         reviewed_tab_.reset();
-        auto focus = std::dynamic_pointer_cast<Widget>(previous_focus_.lock());
-        if (focus && focus->window() == &window_) focus->set_focus();
-        else if (!tabs_.empty()) tabs_[active_tab_]->set_focus();
+        // DialogPanel dismisses before invoking its confirmation callback.
+        // Let the close commit first so a dying PTY never gets a focus-in.
+        Application::instance()->set_timeout(0, [weak = weak_from_this(), previous = previous_focus_] {
+            auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+            if (!self || self->closing_window_ || self->tabs_.empty() || self->dialog_->is_visible() ||
+                self->window_.focused_widget()) return;
+            auto tab = self->tabs_[self->active_tab_];
+            if (tab->closing()) return;
+            auto focus = std::dynamic_pointer_cast<Widget>(previous.lock());
+            if (focus && (focus == tab || focus->parent() == tab.get())) focus->set_focus();
+            else tab->restore_input_focus();
+        });
     });
     profile_connection_ = TerminalProfiles::instance().changed.connect([this] {
         arrange(bounds());
@@ -149,7 +158,10 @@ void TerminalTabs::switch_tab(int index) {
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) tabs_[i]->set_visible(static_cast<int>(i) == active_tab_);
     arrange(bounds());
-    if (!dialog_->is_visible()) tabs_[active_tab_]->set_focus();
+    if (!dialog_->is_visible()) {
+        if (closing_window_ || tabs_[active_tab_]->closing()) window_.set_focused_widget(nullptr);
+        else tabs_[active_tab_]->restore_input_focus();
+    }
     sync_window_title();
     update();
 }

@@ -191,6 +191,7 @@ void TerminalSession::reset_terminal() {
     cursor_shape_ = CursorShape::Block;
     app_cursor_ = false;
     bracketed_paste_ = false;
+    focus_reporting_ = false;
     mouse_tracking_ = 0;
     sgr_mouse_ = false;
     state_ = ParserState::Normal;
@@ -301,6 +302,7 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     rows_ = initial.ws_row;
     reset_terminal();
     exit_status_.reset();
+    input_focused_ = false;
     write_failed_ = false;
     master_fd_ = master;
     child_pid_ = pid;
@@ -499,6 +501,7 @@ bool TerminalSession::check_exited() {
         pending_input_.clear();
         input_offset_ = 0;
         mouse_tracking_ = 0;
+        focus_reporting_ = false;
         cursor_visible_ = false;
         exit_status_ = status;
         alive_ = false;
@@ -539,6 +542,15 @@ void TerminalSession::flush_input() {
 
 void TerminalSession::write_input(std::string_view data) {
     enqueue_input(data, false);
+}
+
+void TerminalSession::set_input_focus(bool focused) {
+    // Track actual focus even with reporting off. DECSET and RIS change the
+    // subscription, not keyboard ownership, and must not synthesize events.
+    if (input_focused_ == focused) return;
+    input_focused_ = focused;
+    if (focus_reporting_ && !hung_up_)
+        enqueue_input(focused ? "\033[I" : "\033[O", false, true);
 }
 
 void TerminalSession::paste(std::string_view text) {
@@ -1119,6 +1131,7 @@ void TerminalSession::handle_csi(char final_char) {
             case 1000: case 1002: case 1003:
                 if (enable || mouse_tracking_ == mode) mouse_tracking_ = enable ? mode : 0;
                 break;
+            case 1004: focus_reporting_ = enable; break;
             case 1006: sgr_mouse_ = enable; break;
             case 2004: bracketed_paste_ = enable; break;
             }

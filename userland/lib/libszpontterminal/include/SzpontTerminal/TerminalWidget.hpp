@@ -36,6 +36,8 @@ public:
     void add_menu_action(std::string label, std::function<void()> action);
 
     void toggle_search();
+    void restore_input_focus();
+    void sync_input_focus();
     void zoom(int delta);
     void reset_zoom();
     void copy_selection();

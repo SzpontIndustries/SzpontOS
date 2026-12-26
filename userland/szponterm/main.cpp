@@ -13,6 +13,20 @@
 
 using namespace SzpontUI;
 
+// Backend focus events update the Window without changing its focused child.
+class TerminalWindow final : public Window {
+public:
+    using Window::Window;
+
+private:
+    void sync_focus() {
+        if (auto *terminal = dynamic_cast<SzpontTerminal::TerminalWidget *>(focused_widget()))
+            terminal->sync_input_focus();
+    }
+    void on_focus_in(Event &) override { sync_focus(); }
+    void on_focus_out(Event &) override { sync_focus(); }
+};
+
 int main(int argc, char *argv[]) {
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
@@ -48,7 +62,7 @@ int main(int argc, char *argv[]) {
     int init_w = std::min(ui_px(860), std::max(ui_px(420), screen.width - ui_px(80)));
     int init_h = std::min(ui_px(560), std::max(ui_px(280), screen.height - ui_px(120)));
 
-    auto window = std::make_shared<Window>(Size{init_w, init_h},
+    auto window = std::make_shared<TerminalWindow>(Size{init_w, init_h},
                                            custom_title.empty() ? "SzponTerm" : custom_title);
     window->set_app_id("szponterm");
     auto terminal = std::make_shared<SzponTerm::TerminalTabs>(*window);

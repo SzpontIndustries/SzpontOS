@@ -340,6 +340,7 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     toast_text_.clear();
     cursor_blink_on_ = true;
     if (search_open_) toggle_search();
+    sync_input_focus();
     sync_profile_colors();
     int fd = session->master_fd();
     session->on_pty_error = [this](int code) { error(code); };
@@ -1057,12 +1058,24 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 }
 
+void TerminalWidget::restore_input_focus() {
+    if (search_open_ && !is_focused()) search_box_->set_focus();
+    else set_focus();
+}
+
+void TerminalWidget::sync_input_focus() {
+    auto *win = window();
+    state_.session->set_input_focus(is_visible() && is_focused() && win && win->is_focused());
+}
+
 void TerminalWidget::on_focus_in(Event &) {
+    sync_input_focus();
     cursor_blink_on_ = true;
     update();
 }
 
 void TerminalWidget::on_focus_out(Event &) {
+    sync_input_focus();
     selecting_ = false;
     X11Backend::instance().cancel_pastes(state_.session.get());
     update();

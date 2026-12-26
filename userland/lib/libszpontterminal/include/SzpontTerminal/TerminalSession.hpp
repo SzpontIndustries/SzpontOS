@@ -96,6 +96,7 @@ public:
     bool read_pty();
     bool check_exited();
     void write_input(std::string_view data);
+    void set_input_focus(bool focused);
     void paste(std::string_view text);
     void send_mouse(int button_code, int col, int row, bool pressed);
     void resize(int cols, int rows, int cell_width = 0, int cell_height = 0);
@@ -245,6 +246,8 @@ private:
     bool tabs_[256]{};
     bool alt_screen_{false};
     bool bracketed_paste_{false};
+    bool focus_reporting_{};
+    bool input_focused_{};
     int mouse_tracking_{0};
     bool sgr_mouse_{false};
 
