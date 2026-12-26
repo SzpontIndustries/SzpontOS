@@ -55,6 +55,11 @@ typedef struct pty_open {
     struct pty_open *next;
 } pty_open_t;
 
+typedef struct {
+    uint32_t value, minimum;
+    uint8_t remaining;
+} pty_utf8_t;
+
 typedef struct pty_pair {
     int index;
     bool allocated;
@@ -76,6 +81,8 @@ typedef struct pty_pair {
     /* Slave -> Master buffer */
     char *s2m_buf;
     size_t column;
+    pty_utf8_t output_utf8;
+    uint8_t *pending_width; /* Lead byte of an editable echo, or NULL for slave output. */
     size_t s2m_head;
     size_t s2m_tail;
     size_t s2m_count;
@@ -158,12 +165,14 @@ static void pty_output_changed(pty_pair_t *pty) {
 }
 
 static void pty_flush_locked(pty_pair_t *pty, unsigned selector) {
+    pty->pending_width = NULL;
     if (selector != TCOFLUSH) {
         pty->literal_next = false;
         ++pty->read_epoch;
         pty->m2s_head = pty->m2s_tail = pty->m2s_count = pty->m2s_ready = 0;
     }
     if (selector != TCIFLUSH) {
+        pty->output_utf8.remaining = 0;
         pty->s2m_head = pty->s2m_tail = pty->s2m_count = 0;
         pty->flow_count = 0;
         pty_output_changed(pty);
@@ -243,6 +252,10 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
         settings.c_cc[TTY_VTIME] != pty->term.c_cc[TTY_VTIME])
         ++pty->read_epoch;
     if (memcmp(&pty->term, &settings, sizeof(settings))) pty->literal_next = false;
+    if (was_canon != canon || ((pty->term.c_iflag ^ settings.c_iflag) & TTY_IFLAG_IUTF8)) {
+        pty->output_utf8.remaining = 0;
+        pty->pending_width = NULL;
+    }
     pty->term = settings;
     if (!(settings.c_iflag & TTY_IFLAG_IXON) && !pty->manual_stop && pty->stopped) {
         pty->stopped = false;
@@ -283,16 +296,57 @@ static bool pty_echo_fits(const pty_pair_t *pty, size_t n) {
            (!pty->s2m_count && n <= PTY_OUTPUT_SIZE);
 }
 
+/* Match the cell widths used by TerminalSession via libc wcwidth(). */
+static unsigned pty_cell_width(uint32_t cp) {
+    if (cp >= 0x300 && cp <= 0x36f) return 0;
+    if ((cp >= 0x1100 && cp <= 0x115f) || cp == 0x2329 || cp == 0x232a ||
+        (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f) ||
+        (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
+        (cp >= 0xfe10 && cp <= 0xfe19) || (cp >= 0xfe30 && cp <= 0xfe6f) ||
+        (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) ||
+        (cp >= 0x1f300 && cp <= 0x1faff)) return 2;
+    return 1;
+}
+
+static pty_utf8_t pty_utf8_start(uint8_t c) {
+    if (c >= 0xc2 && c <= 0xdf) return (pty_utf8_t){c & 31, 0x80, 1};
+    if (c >= 0xe0 && c <= 0xef) return (pty_utf8_t){c & 15, 0x800, 2};
+    if (c >= 0xf0 && c <= 0xf4) return (pty_utf8_t){c & 7, 0x10000, 3};
+    return (pty_utf8_t){0};
+}
+
+/* Caller has checked the continuation tag and remaining byte count. */
+static bool pty_utf8_append(pty_utf8_t *u, uint8_t c) {
+    u->value = (u->value << 6) | (c & 63);
+    --u->remaining;
+    return !u->remaining && u->value >= u->minimum && u->value <= 0x10ffff &&
+           (u->value < 0xd800 || u->value > 0xdfff);
+}
+
 static void pty_output_byte(pty_pair_t *pty, uint8_t c) {
     pty->s2m_buf[pty->s2m_head] = c;
     pty->s2m_head = (pty->s2m_head + 1) % PTY_OUTPUT_SIZE;
     ++pty->s2m_count;
+    /* Provisionally count a lead as one replacement cell. An interrupted
+     * sequence keeps that cell; only a valid completion corrects it. */
+    pty_utf8_t *u = &pty->output_utf8;
+    if (u->remaining && (c & 0xc0) == 0x80) {
+        if (pty_utf8_append(u, c)) {
+            unsigned width = pty_cell_width(u->value);
+            pty->column = pty->column - 1 + width;
+            if (pty->pending_width) *pty->pending_width = width;
+        }
+        if (!u->remaining) pty->pending_width = NULL;
+        return;
+    }
+    pty->pending_width = NULL;
+    u->remaining = 0;
+    if (c >= 128 && (pty->term.c_iflag & TTY_IFLAG_IUTF8))
+        *u = pty_utf8_start(c);
     if (c == '\r') pty->column = 0;
     else if (c == '\t') pty->column += 8 - pty->column % 8;
     else if (c == '\b' && pty->column) --pty->column;
-    else if (c >= ' ' && c != 127 &&
-             (!(pty->term.c_iflag & TTY_IFLAG_IUTF8) || (c & 0xc0) != 0x80))
-        ++pty->column;
+    else if (c >= ' ' && c != 127) ++pty->column;
 }
 
 /* Use the same translation for sizing and emitting. A quoted newline is
@@ -317,9 +371,13 @@ static size_t pty_echo(pty_pair_t *pty, uint8_t c, bool newline, bool emit) {
 
 static void pty_echo_data(pty_pair_t *pty, size_t slot) {
     uint8_t c = pty->m2s_buf[slot];
-    unsigned tab = 8 - pty->column % 8;
-    size_t n = pty_echo(pty, c, false, true);
-    pty->echo_width[slot] = c == '\t' ? tab : n;
+    size_t before = pty->column;
+    bool continuation = pty->output_utf8.remaining && (c & 0xc0) == 0x80;
+    pty_echo(pty, c, false, true);
+    /* Continuations are charged to the lead, never to both slots. */
+    pty->echo_width[slot] = !continuation && pty->column > before ? pty->column - before : 0;
+    if (!continuation && pty->output_utf8.remaining)
+        pty->pending_width = &pty->echo_width[slot];
 }
 
 static size_t pty_back(size_t head, size_t n) {
@@ -328,19 +386,36 @@ static size_t pty_back(size_t head, size_t n) {
 
 /* Only join a complete UTF-8 scalar within the editable suffix. A stray
  * continuation, overlong encoding or truncated sequence loses one byte. */
-static size_t pty_char_size(const pty_pair_t *pty, size_t head, size_t left) {
-    if (!(pty->term.c_iflag & TTY_IFLAG_IUTF8)) return 1;
+static size_t pty_scalar_size(const pty_pair_t *pty, size_t head, size_t left, uint32_t *cp) {
+    *cp = (uint8_t)pty->m2s_buf[pty_back(head, 1)];
+    if (*cp < 128) return 1;
     size_t n = 1;
     while (n < left && n < 4 && (pty->m2s_buf[pty_back(head, n)] & 0xc0) == 0x80) ++n;
-    if (n == 1) return 1;
-    uint8_t first = pty->m2s_buf[pty_back(head, n)];
-    uint8_t second = pty->m2s_buf[pty_back(head, n - 1)];
-    if (n == 2 && first >= 0xc2 && first <= 0xdf) return n;
-    if (n == 3 && first >= 0xe0 && first <= 0xef &&
-        !(first == 0xe0 && second < 0xa0) && !(first == 0xed && second >= 0xa0)) return n;
-    if (n == 4 && first >= 0xf0 && first <= 0xf4 &&
-        !(first == 0xf0 && second < 0x90) && !(first == 0xf4 && second >= 0x90)) return n;
+    pty_utf8_t u = pty_utf8_start(pty->m2s_buf[pty_back(head, n)]);
+    if (n > 1 && u.remaining == n - 1) {
+        for (size_t i = n - 1; i; --i) {
+            if (pty_utf8_append(&u, pty->m2s_buf[pty_back(head, i)])) {
+                *cp = u.value;
+                return n;
+            }
+        }
+    }
     return 1;
+}
+
+/* Marks belong to the preceding graphic, never to a tab, control, broken
+ * byte or the last character of an already committed record. */
+static size_t pty_char_size(const pty_pair_t *pty, size_t head, size_t left) {
+    if (!(pty->term.c_iflag & TTY_IFLAG_IUTF8)) return 1;
+    size_t size = 0;
+    while (size < left) {
+        uint32_t cp;
+        size_t n = pty_scalar_size(pty, pty_back(head, size), left - size, &cp);
+        if (size && n == 1 && (cp < ' ' || cp >= 127)) break;
+        size += n;
+        if (pty_cell_width(cp)) break;
+    }
+    return size;
 }
 
 static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
@@ -362,17 +437,20 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
             if (seen_word && !in_word) break;
             seen_word |= in_word;
         }
-        if (visual) length += pty->echo_width[slot] * (ch == '\t' ? 1 : 3);
         head = slot;
         left -= n;
     } while (left && (word || kill));
 
+    size_t removed = pty->m2s_count - pty->m2s_ready - left;
     if (visual) {
+        /* Sum the original echoes even if IUTF8 or ECHO changed mid-line. */
+        for (size_t i = 1; i <= removed; ++i) {
+            size_t slot = pty_back(pty->m2s_head, i);
+            length += pty->echo_width[slot] * (pty->m2s_buf[slot] == '\t' ? 1 : 3);
+        }
         if (!pty_echo_fits(pty, length)) return false;
-        size_t remaining = pty->m2s_count - pty->m2s_ready;
-        while (remaining > left) {
-            size_t n = pty_char_size(pty, pty->m2s_head, remaining);
-            size_t slot = pty_back(pty->m2s_head, n);
+        for (size_t i = 1; i <= removed; ++i) {
+            size_t slot = pty_back(pty->m2s_head, i);
             for (unsigned i = 0; i < pty->echo_width[slot]; ++i) {
                 pty_output_byte(pty, '\b');
                 if (pty->m2s_buf[slot] != '\t') {
@@ -380,8 +458,6 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
                     pty_output_byte(pty, '\b');
                 }
             }
-            pty->m2s_head = slot;
-            remaining -= n;
         }
     } else if (echo) {
         bool newline = kill && (flags & TTY_LFLAG_ECHOK);
@@ -390,6 +466,10 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
         if (!pty_echo_fits(pty, length)) return false;
         pty_echo(pty, c, false, true);
         if (newline) pty_echo(pty, '\n', true, true);
+    }
+    if (pty->pending_width) {
+        size_t lead = pty->pending_width - pty->echo_width;
+        if ((lead + PTY_BUFFER_SIZE - head) % PTY_BUFFER_SIZE < removed) pty->pending_width = NULL;
     }
     pty->m2s_head = head;
     pty->m2s_count = pty->m2s_ready + left;
@@ -459,7 +539,10 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
         pty->m2s_kind[pty_back(pty->m2s_head, 1)] = PTY_EOL;
         eol = true;
     }
-    if (!canon || eof || eol) pty->m2s_ready = pty->m2s_count;
+    if (!canon || eof || eol) {
+        pty->pending_width = NULL;
+        pty->m2s_ready = pty->m2s_count;
+    }
     return true;
 }
 
