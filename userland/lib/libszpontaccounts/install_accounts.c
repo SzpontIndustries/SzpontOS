@@ -53,7 +53,7 @@ const char *const account_dirs[] = {"", "/Documents", "/Desktop", "/Downloads", 
 bool install_account_path(const char *path) {
     for (unsigned i = 0; i < sizeof(files)/sizeof(*files); ++i)
         if (!strcmp(path, files[i].path)) return true;
-    return !strncmp(path, "home/", 5);
+    return !strncmp(path, "home/", 5) || !strncmp(path, "etc/.accounts.", 14);
 }
 
 static bool metadata(const char *path, mode_t mode, unsigned id) {
@@ -198,14 +198,13 @@ bool account_plan_validate(install_accounts_t *a, const char *home, const char *
 }
 
 bool account_policy_valid(const char *root) {
-    char path[256], policy[128], expected[128];
+    char path[256], policy[128];
     if (!root || strlen(root) > 160) return false;
     snprintf(path, sizeof(path), "%s/etc", root);
     if (!metadata(path, S_IFDIR | 0755, 0)) return false;
     snprintf(path, sizeof(path), "%s/%s", root, files[3].path);
-    snprintf(expected, sizeof(expected), files[3].format, "");
     return metadata(path, S_IFREG | files[3].mode, 0) && read_record(path, policy, sizeof(policy)) &&
-           !strcmp(policy, expected);
+           !strcmp(policy, ACCOUNT_POLICY);
 }
 
 static bool read_records(const char *root, install_accounts_t *a) {

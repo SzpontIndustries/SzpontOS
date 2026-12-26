@@ -11,6 +11,7 @@ struct boot_options {
     char partuuid[37];
     bool readonly;
     bool require_commit;
+    bool rescue;
 };
 
 static inline bool valid_boot_partuuid(const struct boot_options *options) {
@@ -36,7 +37,7 @@ static inline enum boot_mode parse_boot_options(char *line, struct boot_options 
     bool root = false, type = false, rw = false, invalid = false;
     char *state = NULL;
     for (char *p = strtok_r(line, " \t\r\n", &state); p; p = strtok_r(NULL, " \t\r\n", &state)) {
-        if (!strcmp(p, "rescue")) return BOOT_RESCUE;
+        if (!strcmp(p, "rescue")) { options->rescue = true; continue; }
         if (!strncmp(p, "root=", 5)) {
             static const char prefix[] = "root=PARTUUID=";
             if (root || strncmp(p, prefix, sizeof(prefix) - 1)) {
@@ -54,6 +55,12 @@ static inline enum boot_mode parse_boot_options(char *line, struct boot_options 
         } else if (!strcmp(p, "ro")) options->readonly = true;
         else if (!strcmp(p, "rw")) rw = true;
         else if (!strcmp(p, INSTALL_COMMIT_OPTION)) options->require_commit = true;
+    }
+    /* Never infer a target from a legacy or ambiguous rescue entry. */
+    if (options->rescue && (invalid || (rw && options->readonly) || !root ||
+                            !options->require_commit || !valid_boot_partuuid(options))) {
+        *options = (struct boot_options){.rescue = true};
+        return BOOT_RESCUE;
     }
     if (invalid || (rw && options->readonly)) return BOOT_INVALID;
     if (!root) return options->require_commit ? BOOT_INVALID : BOOT_LIVE;

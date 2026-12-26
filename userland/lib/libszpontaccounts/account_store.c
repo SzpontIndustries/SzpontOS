@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/statfs.h>
 
 #define STAGE "/etc/.accounts.tmp"
 
@@ -43,6 +44,79 @@ static bool publish(const char *root, const char *file, const void *data, size_t
     return !close(fd) && ok && !rename(stage, path) && flush_dir(etc);
 }
 
+/* A checkpoint is never an outstanding intent. Bind the complete canonical
+ * records (including the immutable lock policy) to both mounted filesystems. */
+typedef struct {
+    unsigned char digest[32];
+    struct {
+        uint32_t version;
+        unsigned char fsid[2][8];
+        char policy[sizeof(ACCOUNT_POLICY)];
+        char records[3][4096];
+    } data;
+} checkpoint_t;
+
+_Static_assert(sizeof(checkpoint_t) <= 4 * 4096, "installer checkpoint budget");
+
+static bool volume_ids(const char *root, unsigned char ids[2][8]) {
+    char path[256];
+    struct statfs fs;
+    for (unsigned i = 0; i < 2; ++i) {
+        snprintf(path, sizeof(path), "%s/%s", root, i ? "home" : "etc");
+        if (statfs(path, &fs)) return false;
+        memcpy(ids[i], &fs.f_fsid, sizeof(ids[i]));
+    }
+    return true;
+}
+
+static bool read_backup(const char *root, install_accounts_t *db, unsigned char digest[32]) {
+    checkpoint_t image;
+    char path[256];
+    struct stat st;
+    unsigned char ids[2][8];
+    if (!root || strlen(root) > 160 || geteuid()) return false;
+    snprintf(path, sizeof(path), "%s/etc", root);
+    if (lstat(path, &st) || !S_ISDIR(st.st_mode) || (st.st_mode & 07777) != 0755 || st.st_uid || st.st_gid) return false;
+    snprintf(path, sizeof(path), "%s" ACCOUNT_BACKUP, root);
+    if (lstat(path, &st) || !S_ISREG(st.st_mode) || (st.st_mode & 07777) != 0600 ||
+        st.st_uid || st.st_gid || st.st_nlink != 1 || st.st_size != sizeof(image)) return false;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, &image, sizeof(image));
+    if (close(fd) || n != sizeof(image) || image.data.version != 1 ||
+        blake2b256(digest, &image.data, sizeof(image.data)) || memcmp(digest, image.digest, 32) ||
+        memcmp(image.data.policy, ACCOUNT_POLICY, sizeof(ACCOUNT_POLICY)) ||
+        !volume_ids(root, ids) || memcmp(ids, image.data.fsid, sizeof(ids))) return false;
+    memcpy(db->records, image.data.records, sizeof(db->records));
+    snprintf(path, sizeof(path), "%s/home", root);
+    return install_accounts_validate(db, path) && !memcmp(db->records, image.data.records, sizeof(db->records));
+}
+
+bool account_backup_inspect(const char *root, unsigned char digest[32]) {
+    install_accounts_t db;
+    return read_backup(root, &db, digest);
+}
+
+static bool checkpoint_locked(const char *root, const install_accounts_t *db, bool verify_only) {
+    install_accounts_t saved;
+    unsigned char digest[32];
+    if (read_backup(root, &saved, digest) && !memcmp(saved.records, db->records, sizeof(saved.records))) return true;
+    if (verify_only) return false;
+    checkpoint_t image = {.data = {.version = 1, .policy = ACCOUNT_POLICY}};
+    memcpy(image.data.records, db->records, sizeof(image.data.records));
+    return volume_ids(root, image.data.fsid) && !blake2b256(image.digest, &image.data, sizeof(image.data)) &&
+           publish(root, ACCOUNT_BACKUP, &image, sizeof(image), 0600) &&
+           read_backup(root, &saved, digest) && !memcmp(digest, image.digest, sizeof(digest));
+}
+
+/* The installer has an owner-only mount. On the active root callers instead
+ * hold the exclusive sudoers lock throughout publication and verification. */
+bool account_checkpoint(const char *root, bool verify_only) {
+    install_accounts_t db;
+    return root && *root && strlen(root) <= 160 && !geteuid() && install_accounts_read(root, &db) &&
+           checkpoint_locked(root, &db, verify_only);
+}
+
 static bool create_home(const char *parent, const char *name, unsigned uid, unsigned gid) {
     char home[208], path[256];
     struct stat st;
@@ -75,7 +149,7 @@ const char *account_diagnostic(account_state_t state) {
     switch (state) {
     case ACCOUNT_READY: return "account database verified";
     case ACCOUNT_REDO: return "verified account journal pending replay";
-    case ACCOUNT_HOME_PENDING: return "incomplete home creation; run passwd --recover before reinstalling";
+    case ACCOUNT_HOME_PENDING: return "verified journal with incomplete home creation; replay required";
     case ACCOUNT_BAD_JOURNAL: return "invalid account journal or inconsistent intent; restore from trusted backup";
     case ACCOUNT_INVALID: return "invalid accounts, sudoers or home ownership";
     default: return "account storage or locking I/O failure";
@@ -178,7 +252,8 @@ static account_state_t replay_locked(const char *root, install_accounts_t *db) {
     for (unsigned i = 0; i < 3; ++i)
         if (!publish(root, paths[i], db->records[i], strlen(db->records[i]), i == 1 ? 0600 : 0644)) return ACCOUNT_IO;
     snprintf(path, sizeof(path), "%s" ACCOUNT_JOURNAL, root);
-    if (!account_records_match(root, db) || !unlink(path) || !flush_dir(etc)) return ACCOUNT_IO;
+    if (!account_records_match(root, db) || !checkpoint_locked(root, db, false) ||
+        !unlink(path) || !flush_dir(etc)) return ACCOUNT_IO;
     return inspect_locked(root, db, &tx, NULL);
 }
 
@@ -224,11 +299,63 @@ account_state_t account_replay(const char *root) {
     return access_store(root, &db, NULL, true, NULL);
 }
 
+static account_state_t restore_locked(const char *root, const unsigned char expected[32]) {
+    install_accounts_t saved, current;
+    unsigned char digest[32];
+    if (!read_backup(root, &saved, digest) || memcmp(expected, digest, 32)) return ACCOUNT_INVALID;
+    transaction_t tx = {0};
+    account_state_t state = inspect_locked(root, &current, &tx, NULL);
+    if (state == ACCOUNT_READY || state == ACCOUNT_IO) return state;
+    /* A structurally valid intent with conflicting home ownership is not
+     * corruption of the journal. Never discard it to hide that conflict. */
+    if (state == ACCOUNT_INVALID && tx.version) return ACCOUNT_INVALID;
+    errno = 0;
+    bool policy = account_policy_valid(root);
+    if (!policy && failure(ACCOUNT_INVALID) == ACCOUNT_IO) return ACCOUNT_IO;
+    if (state == ACCOUNT_REDO || state == ACCOUNT_HOME_PENDING) {
+        /* A newer valid intent takes precedence even if its lock file was lost. */
+        if (policy) return state;
+    } else {
+        for (unsigned i = 0; i < saved.count; ++i)
+            if (!invalidate_ticket(root, saved.users[i].name)) return ACCOUNT_IO;
+        tx = (transaction_t){.version = 1};
+        memcpy(tx.records, saved.records, sizeof(tx.records));
+        if (!checksum(&tx, tx.digest) || !publish(root, ACCOUNT_JOURNAL, &tx, sizeof(tx), 0600)) return ACCOUNT_IO;
+    }
+    /* The durable redo gates readers before any member of the set changes. */
+    if (!policy && !publish(root, "/etc/sudoers", ACCOUNT_POLICY, sizeof(ACCOUNT_POLICY) - 1, 0440)) return ACCOUNT_IO;
+    if (!account_policy_valid(root)) return ACCOUNT_INVALID;
+    return replay_locked(root, &current);
+}
+
+/* Only initramfs PID 1 after draining rescue children can replace a damaged
+ * lock inode. If it is missing, serialize on the private /etc directory. */
+account_state_t account_restore_offline(const char *root, const unsigned char digest[32]) {
+    if (getpid() != 1 || geteuid() || !root || strcmp(root, "/newroot")) return ACCOUNT_INVALID;
+    struct stat st;
+    int fd;
+    if (!lstat("/newroot/etc/sudoers", &st)) {
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1) return ACCOUNT_INVALID;
+        fd = open("/newroot/etc/sudoers", O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    } else if (errno == ENOENT) {
+        fd = open("/newroot/etc", O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC);
+    } else return ACCOUNT_IO;
+    if (fd < 0) return ACCOUNT_IO;
+    account_state_t state = ACCOUNT_IO;
+    if (!flock(fd, LOCK_EX | LOCK_NB)) {
+        mode_t saved = umask(0077);
+        state = restore_locked(root, digest);
+        umask(saved);
+    }
+    return close(fd) ? ACCOUNT_IO : state;
+}
+
 int account_begin(install_accounts_t *db) {
     int fd = -1;
     if (!geteuid() && !setgid(0)) {
         umask(0077);
         access_store("", db, NULL, true, &fd);
+        if (fd >= 0 && !checkpoint_locked("", db, false)) { close(fd); return -1; }
     }
     return fd;
 }

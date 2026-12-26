@@ -1054,8 +1054,9 @@ def install_host(work, parser, sector):
             guid = uuid.UUID(bytes_le=disk.read(16))
     entry = ('    protocol: limine\n    resolution: 1280x800x32\n    kernel_path: boot():/boot/szpontos-kernel\n'
              '    module_path: boot():/boot/initramfs.tar\n')
-    config = (f'timeout: 0\nserial: yes\n\n/SzpontOS\n{entry}    cmdline: root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit\n'
-              f'\n/SzpontOS rescue\n{entry}    cmdline: rescue\n')
+    options = f'root=PARTUUID={guid} rootfstype=ext2 rw szpontinstall.require_commit'
+    config = (f'timeout: 3\nserial: yes\n\n/SzpontOS\n{entry}    cmdline: {options}\n'
+              f'\n/SzpontOS rescue\n{entry}    cmdline: rescue {options}\n')
     offsets = []
     with image.open('rb') as disk:
         disk.seek(MIB)

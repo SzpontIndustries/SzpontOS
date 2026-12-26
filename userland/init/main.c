@@ -189,6 +189,8 @@ struct boot_plan {
     identity_status_t libraries[3];
     account_state_t accounts;
     unsigned char journal[32];
+    unsigned char backup[32];
+    bool backup_valid, inspected;
     bool root_mounted, home_mounted;
 };
 
@@ -226,9 +228,9 @@ static bool check_transaction(const struct boot_plan *p) {
             !memcmp(record + 32, "SZDONE02", 8)) return reject_boot(path, "interrupted installation transaction");
         for (size_t i = 0; i < sizeof(record); ++i)
             if (record[i]) return reject_boot(path, "invalid installation journal");
-        break;
+        return true;
     }
-    return true;
+    return !p->options.rescue || reject_boot("GPT", "cannot locate installer transaction slot");
 }
 
 static bool check_identity(struct boot_plan *p, bool initial) {
@@ -257,6 +259,8 @@ static bool check_identity(struct boot_plan *p, bool initial) {
         return reject_boot(INSTALL_COMMIT_PATH, "interrupted commit publication");
     if (errno != ENOENT) return reject_boot("pending commit I/O", strerror(errno));
     if (id.commit != IDENTITY_VALID) return reject_boot(INSTALL_COMMIT_PATH, identity_status_name(id.commit));
+    if (p->options.rescue && !memcmp(id.volumes.root, (uint8_t[16]){0}, 16))
+        return reject_boot(INSTALL_COMMIT_PATH, "rescue requires a UUID-bound installation");
     if (id.fstab != IDENTITY_VALID) return reject_boot(INSTALL_FSTAB_PATH, identity_status_name(id.fstab));
     if (!initial && (strcmp(id.home, p->identity.home) || memcmp(&id.volumes, &p->identity.volumes, sizeof(id.volumes))))
         return reject_boot("installation identity", "commit or fstab changed");
@@ -313,13 +317,21 @@ static bool check_volumes(struct boot_plan *p, bool initial) {
     return !p->options.require_commit || check_transaction(p);
 }
 
-static bool inspect_accounts(struct boot_plan *p, bool initial) {
+static bool inspect_accounts(struct boot_plan *p, bool initial, bool diagnostic) {
     if (!p->options.require_commit) return true;
     install_accounts_t db;
     unsigned char journal[32];
     account_state_t state = account_inspect("/newroot", &db, journal);
-    if (state != ACCOUNT_READY && state != ACCOUNT_REDO && state != ACCOUNT_HOME_PENDING)
+    if (state == ACCOUNT_IO || (!diagnostic && state != ACCOUNT_READY && state != ACCOUNT_REDO && state != ACCOUNT_HOME_PENDING))
         return reject_boot("accounts", account_diagnostic(state));
+    if (diagnostic) {
+        unsigned char digest[32];
+        bool valid = account_backup_inspect("/newroot", digest);
+        if (!initial && (valid != p->backup_valid || (valid && memcmp(digest, p->backup, sizeof(digest)))))
+            return reject_boot("accounts", "backup changed since inspection");
+        p->backup_valid = valid;
+        if (valid) memcpy(p->backup, digest, sizeof(digest));
+    }
     if (!initial && (p->accounts != state || memcmp(journal, p->journal, sizeof(journal))))
         return reject_boot("accounts", "journal changed");
     p->accounts = state;
@@ -327,7 +339,7 @@ static bool inspect_accounts(struct boot_plan *p, bool initial) {
     return true;
 }
 
-static bool inspect_boot(struct boot_plan *p) {
+static bool inspect_boot(struct boot_plan *p, bool diagnostic) {
     fprintf(stderr, "[BOOT] Inspecting root PARTUUID=%s\n", p->options.partuuid);
     p->devices = find_root_device(p->options.partuuid, &p->snapshot);
     if (!valid_devices(p->devices)) return false;
@@ -338,7 +350,10 @@ static bool inspect_boot(struct boot_plan *p) {
     unsigned flags = MS_RDONLY | (p->options.readonly ? 0 : SZPONT_MS_BOOT_STAGE);
     if (mount(p->devices.path, "/newroot", "ext2", flags, NULL)) return reject_boot("mount root", strerror(errno));
     p->root_mounted = true;
-    if (!check_identity(p, true) || !check_volumes(p, true) || !inspect_runtime(p, true)) return false;
+    if (!check_identity(p, true) || !check_volumes(p, true)) return false;
+    /* Offline account repair runs entirely from initramfs. Runtime damage
+     * blocks handoff, but must not prevent diagnosis or recovery. */
+    if (!inspect_runtime(p, true) && !diagnostic) return false;
     if (*p->identity.home) {
         struct stat st;
         if (lstat("/newroot/home", &st)) return reject_boot("/home", strerror(errno));
@@ -346,26 +361,34 @@ static bool inspect_boot(struct boot_plan *p) {
         if (mount(p->devices.home_path, "/newroot/home", "ext2", flags, NULL)) return reject_boot("mount home", strerror(errno));
         p->home_mounted = true;
     }
-    if (!inspect_accounts(p, true)) return false;
+    if (!inspect_accounts(p, true, diagnostic)) return false;
     fprintf(stderr, "[BOOT] %s root=%s home=%s; %s\n", p->options.require_commit ? "committed" : "unmanaged",
             p->devices.path, p->home_mounted ? p->devices.home_path : "on root",
             p->options.require_commit ? account_diagnostic(p->accounts) : "legacy account policy");
+    if (diagnostic && p->options.require_commit)
+        fprintf(stderr, "[BOOT] Account backup: %s\n", p->backup_valid ? "verified" : "missing, invalid or incompatible with /home");
+    p->inspected = true;
     return true;
 }
 
 static bool current_plan(struct boot_plan *p) {
-    return check_identity(p, false) && inspect_runtime(p, false) && inspect_accounts(p, false) && check_volumes(p, false);
+    return check_identity(p, false) && inspect_runtime(p, false) && inspect_accounts(p, false, false) && check_volumes(p, false);
+}
+
+static bool enable_writes(struct boot_plan *p, bool home) {
+    if (mount(NULL, "/newroot", NULL, MS_REMOUNT, NULL)) return reject_boot("enable root writes", strerror(errno));
+    if (home && p->home_mounted) {
+        if (!check_identity(p, false) || !check_volumes(p, false)) return false;
+        if (mount(NULL, "/newroot/home", NULL, MS_REMOUNT, NULL)) return reject_boot("enable home writes", strerror(errno));
+    }
+    return true;
 }
 
 static bool prepare_boot(struct boot_plan *p) {
     if (!current_plan(p)) return false;
     if (p->options.readonly)
         return p->accounts == ACCOUNT_READY || reject_boot("accounts", "replay requires writable root");
-    if (mount(NULL, "/newroot", NULL, MS_REMOUNT, NULL)) return reject_boot("enable root writes", strerror(errno));
-    if (p->home_mounted) {
-        if (!check_identity(p, false) || !check_volumes(p, false)) return false;
-        if (mount(NULL, "/newroot/home", NULL, MS_REMOUNT, NULL)) return reject_boot("enable home writes", strerror(errno));
-    }
+    if (!enable_writes(p, true)) return false;
     if (p->accounts != ACCOUNT_READY) {
         if (!current_plan(p)) return false;
         account_state_t state = account_replay("/newroot");
@@ -374,6 +397,29 @@ static bool prepare_boot(struct boot_plan *p) {
         memset(p->journal, 0, sizeof(p->journal));
     }
     return current_plan(p);
+}
+
+static bool current_repair(struct boot_plan *p) {
+    return check_identity(p, false) && inspect_accounts(p, false, true) && check_volumes(p, false);
+}
+
+static bool repair_accounts(struct boot_plan *p, bool restore) {
+    if (!p->options.require_commit || p->options.readonly || !p->devices.healthy_gpt ||
+        !memcmp(p->identity.volumes.root, (uint8_t[16]){0}, 16))
+        return reject_boot("repair", "requires a writable, UUID-bound committed installation");
+    if (p->accounts == ACCOUNT_READY) return true;
+    if (restore) {
+        if (p->accounts != ACCOUNT_BAD_JOURNAL && p->accounts != ACCOUNT_INVALID)
+            return reject_boot("restore", "use replay for a pending transaction");
+        if (!p->backup_valid) return reject_boot("restore", "no trusted account backup");
+    } else if (p->accounts != ACCOUNT_REDO && p->accounts != ACCOUNT_HOME_PENDING)
+        return reject_boot("replay", "no verified journal; check backup before restore");
+    bool home = p->accounts == ACCOUNT_HOME_PENDING || (restore && !account_policy_valid("/newroot"));
+    if (!current_repair(p) || !enable_writes(p, home) || !current_repair(p)) return false;
+    account_state_t state = restore ? account_restore_offline("/newroot", p->backup) : account_replay("/newroot");
+    if (state != ACCOUNT_READY) return reject_boot("account recovery", account_diagnostic(state));
+    fputs("[BOOT] Accounts recovered; rechecking installation before retry.\n", stderr);
+    return true;
 }
 
 static enum transition commit_boot(struct boot_plan *p, char *argv[]) {
@@ -467,6 +513,7 @@ static void rescue_shell(void) {
 }
 
 enum boot_phase { INSPECT, PREPARE, COMMIT, ROLLBACK, RESCUE, EMERGENCY };
+enum boot_action { AUTO_BOOT, CHECK, REPLAY, RESTORE, RETRY };
 
 static void attach_boot_console(void) {
     /* Keep the console descriptors across moves, including failed rollback. */
@@ -477,11 +524,11 @@ static void attach_boot_console(void) {
     }
 }
 
-static enum boot_phase rescue_prompt(bool emergency, bool *check_only) {
-    if (!emergency) fputs("[BOOT] Rescue: use shell for repairs, exit to return here.\n"
-                          "[BOOT] check and retry release all repair mounts first.\n", stderr);
+static enum boot_phase rescue_prompt(bool emergency, enum boot_action *action) {
+    if (!emergency) fputs("[BOOT] check: inspect disk and accounts (read only); replay: finish verified journal;\n"
+                          "[BOOT] restore: recover damaged accounts from backup; retry: boot installed system.\n", stderr);
     for (;;) {
-        fputs(emergency ? "emergency [reboot/poweroff]> " : "rescue [check/retry/shell/reboot/poweroff]> ", stderr);
+        fputs(emergency ? "emergency [reboot/poweroff]> " : "rescue [check/replay/restore/retry/shell/reboot/poweroff]> ", stderr);
         fflush(stderr);
         char command[32];
         if (!fgets(command, sizeof(command), stdin)) { clearerr(stdin); sleep(1); continue; }
@@ -496,12 +543,16 @@ static enum boot_phase rescue_prompt(bool emergency, bool *check_only) {
             perror("[BOOT] reboot");
         } else if (!emergency && !strcmp(command, "shell")) {
             rescue_shell();
-        } else if (!emergency && (!strcmp(command, "retry") || !strcmp(command, "check"))) {
+        } else if (!emergency) {
+            if (!strcmp(command, "check") || !strcmp(command, "accounts") || !strcmp(command, "inspect")) *action = CHECK;
+            else if (!strcmp(command, "replay")) *action = REPLAY;
+            else if (!strcmp(command, "restore")) *action = RESTORE;
+            else if (!strcmp(command, "retry")) *action = RETRY;
+            else continue;
             if (!drain_rescue() || !unmount_secondary_filesystems()) {
                 fputs("[BOOT] Cannot release rescue processes or mounts\n", stderr);
-                continue;
+                return EMERGENCY;
             }
-            *check_only = !strcmp(command, "check");
             return INSPECT;
         }
     }
@@ -511,7 +562,8 @@ static void boot_system_root(char *argv[]) {
     struct statfs fs;
     struct boot_plan plan = {0};
     enum boot_phase phase = INSPECT;
-    bool check_only = false;
+    enum boot_action action = AUTO_BOOT;
+    bool recheck = false;
     /* The exec'd PID 1 must never reinterpret a failed installed account
      * check as permission to start an initramfs shell from the disk. */
     const char *handoff = getenv("SZPONT_DISK_ROOT");
@@ -528,17 +580,38 @@ static void boot_system_root(char *argv[]) {
         switch (phase) {
         case INSPECT: {
             char line[BOOT_CMDLINE_LIMIT + 2];
+            struct boot_plan previous = plan;
             plan = (struct boot_plan){0};
             phase = RESCUE;
+            /* Keep the inventory across the prompt, never the mounts. Reject
+             * a replacement disk even if it presents the same PARTUUID. */
+            bool pinned = previous.inspected && action != CHECK;
+            bool unchanged = !pinned || check_volumes(&previous, false);
+            free_inventory(previous.snapshot);
+            if (!unchanged) break;
             if (!read_boot_cmdline(line)) { reject_boot("/proc/cmdline", "incomplete read"); break; }
             plan.source = parse_boot_options(line, &plan.options);
             if (plan.source == BOOT_LIVE) { policy = POLICY_LIVE; return; }
             if (plan.source == BOOT_RESCUE) {
-                fputs("[BOOT] Explicit rescue; no automatic disk selection\n", stderr);
+                fputs("[BOOT] Rescue without a unique committed root target; disk operations disabled\n", stderr);
                 break;
             }
             if (plan.source == BOOT_INVALID) { reject_boot("cmdline", "invalid root boot options"); break; }
-            phase = inspect_boot(&plan) && !check_only ? PREPARE : ROLLBACK;
+            if (plan.options.rescue && action == AUTO_BOOT) action = CHECK;
+            bool repair = action == REPLAY || action == RESTORE;
+            phase = ROLLBACK;
+            if (!inspect_boot(&plan, repair || action == CHECK)) break;
+            if (pinned && (strcmp(previous.options.partuuid, plan.options.partuuid) ||
+                           strcmp(previous.identity.home, plan.identity.home) ||
+                           memcmp(&previous.volumes, &plan.volumes, sizeof(plan.volumes)) ||
+                           previous.accounts != plan.accounts || memcmp(previous.journal, plan.journal, 32) ||
+                           (repair && previous.backup_valid && (!plan.backup_valid || memcmp(previous.backup, plan.backup, 32))))) {
+                reject_boot("rescue", "target or accounts changed; run check again");
+                plan.inspected = false;
+                break;
+            }
+            if (repair) recheck = repair_accounts(&plan, action == RESTORE);
+            else if (action != CHECK) phase = PREPARE;
             break;
         }
         case PREPARE:
@@ -551,14 +624,16 @@ static void boot_system_root(char *argv[]) {
             if ((plan.home_mounted && umount("/newroot/home")) || (plan.root_mounted && umount("/newroot"))) {
                 perror("[BOOT] Cannot unwind boot mounts");
                 phase = EMERGENCY;
+            } else if (recheck) {
+                recheck = false;
+                action = CHECK;
+                phase = INSPECT;
             } else phase = RESCUE;
             break;
         case RESCUE:
         case EMERGENCY:
-            free_inventory(plan.snapshot);
-            plan.snapshot = NULL;
             if (phase == EMERGENCY) fputs("[BOOT] Unsafe namespace; services and shell disabled\n", stderr);
-            phase = rescue_prompt(phase == EMERGENCY, &check_only);
+            phase = rescue_prompt(phase == EMERGENCY, &action);
             break;
         }
     }

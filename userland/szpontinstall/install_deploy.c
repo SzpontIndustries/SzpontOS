@@ -378,7 +378,8 @@ bool install_requirements(const install_manifest_t *m, bool commit, install_requ
     if (!m || !out) return false;
     /* Four account files, eight home directories, fstab, optional binding and marker. */
     uint64_t generated = SETTING_COUNT + (commit ? 15 : 13);
-    install_requirements_t need = {2 * generated, generated + m->count};
+    /* The private account checkpoint needs four data blocks and a name. */
+    install_requirements_t need = {2 * generated + 5, generated + 1 + m->count};
     for (unsigned i = 0; i < m->count; i++) {
         const entry_t *e = &m->entries[i];
         /* One block per name in its parent is a conservative upper bound.
@@ -774,6 +775,8 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
         if (!(root->resume_copy ? install_accounts_resume(target_dir, root->account) : install_accounts_write(target_dir, root->account)))
             return fail("account creation failed", target_dir);
     } else if (!install_accounts_verify(target_dir, root->account)) return fail("account verification failed", target_dir);
+    if (!account_checkpoint(target_dir, phase != COPY_SYSTEM))
+        return fail("account backup creation or verification failed", target_dir);
     if (commit && (!root->preserved || phase >= WRITE_COMMIT)) {
         install_binding_t actual;
         if (phase == COPY_SYSTEM || (root->preserved && phase == WRITE_COMMIT)) {

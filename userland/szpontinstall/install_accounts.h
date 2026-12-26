@@ -9,6 +9,8 @@ typedef struct {
 
 enum { KEEP_USERS = 16, KEEP_GROUPS = 48 };
 #define ACCOUNT_JOURNAL "/etc/.accounts.redo"
+#define ACCOUNT_BACKUP "/etc/.accounts.backup"
+#define ACCOUNT_POLICY "root ALL=(ALL:ALL) ALL\n%wheel ALL=(ALL:ALL) ALL\n"
 bool account_identity_valid(const char *name, const char *full);
 bool account_number(const char *text, unsigned *id);
 extern const char *const account_dirs[];

@@ -188,7 +188,7 @@ static bool partition_guid(char uuid[37], layout_t plan, const uint8_t *metadata
 }
 
 typedef struct {
-    char text[512];
+    char text[1024];
     size_t len;
 } limine_config_t;
 
@@ -212,9 +212,10 @@ static bool make_config(limine_config_t *config, const char *partuuid) {
                                 "    kernel_path: boot():/boot/szpontos-kernel\n"
                                 "    module_path: boot():/boot/initramfs.tar\n";
     int n = snprintf(config->text, sizeof(config->text),
-                     "timeout: 0\nserial: yes\n\n/SzpontOS\n%s"
+                     "timeout: 3\nserial: yes\n\n/SzpontOS\n%s"
                      "    cmdline: root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION "\n"
-                     "\n/SzpontOS rescue\n%s    cmdline: rescue\n", entry, partuuid, entry);
+                     "\n/SzpontOS rescue\n%s    cmdline: rescue root=PARTUUID=%s rootfstype=ext2 rw " INSTALL_COMMIT_OPTION "\n",
+                     entry, partuuid, entry, partuuid);
     if (n <= 0 || (size_t)n >= sizeof(config->text)) return false;
     config->len = n;
     return true;

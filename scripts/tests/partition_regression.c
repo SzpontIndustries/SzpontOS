@@ -1269,7 +1269,7 @@ ssize_t test_pread(int fd, void *buf, size_t n, off_t pos) {
     if (installing && esp_synced) {
         CHECK(fd == device_fd && reserved && !rescanned);
         ssize_t got = pread(fd, buf, n, pos);
-        if (got >= 10 && !memcmp(buf, "timeout: 0", 10)) {
+        if (got >= 10 && !memcmp(buf, "timeout: 3", 10)) {
             esp_verified = true;
             if (!strcmp(cli_case, "install-esp")) {
                 errno = EIO;

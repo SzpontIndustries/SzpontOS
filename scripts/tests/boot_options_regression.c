@@ -16,6 +16,9 @@ static const struct {
     /* Limine entries from install_engine.c and make_system_disk.py. */
     {ROOT " rootfstype=ext2 rw " COMMIT, BOOT_ROOT, GUID, false, true},
     {"rescue", BOOT_RESCUE, NULL, false, false},
+    {"rescue " ROOT " rootfstype=ext2 rw " COMMIT, BOOT_ROOT, GUID, false, true},
+    {ROOT " " COMMIT " rescue", BOOT_ROOT, GUID, false, true},
+    {ROOT " rescue", BOOT_RESCUE, NULL, false, false},
     {ROOT " rootfstype=ext2 rw", BOOT_ROOT, GUID, false, false},
     {"", BOOT_LIVE, NULL, false, false},
     {"quiet console=ttyS0 rootdelay=1", BOOT_LIVE, NULL, false, false},
@@ -57,6 +60,11 @@ int main(void) {
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
         strcpy(line, cases[i].line);
         enum boot_mode mode = parse_boot_options(line, &options);
+        if (mode == BOOT_RESCUE) assert(options.rescue && !options.partuuid[0]);
+        if (mode == BOOT_ROOT) {
+            const char *request = strstr(cases[i].line, "rescue");
+            assert(options.rescue == (request && request[6] != '='));
+        }
         if (mode != cases[i].mode || (mode == BOOT_ROOT &&
             (strcmp(options.partuuid, cases[i].id) || options.readonly != cases[i].readonly ||
              options.require_commit != cases[i].commit))) {
