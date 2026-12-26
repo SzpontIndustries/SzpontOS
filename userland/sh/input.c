@@ -281,11 +281,38 @@ delete_char(struct editbuf *b)
 	b->len -= end - b->pos;
 }
 
+/* A preview borrows history text. Neither the current line nor its history
+ * draft changes until the user explicitly accepts a match. */
+struct history_search {
+	struct editbuf query;
+	int step, match; /* step == 0 outside search; match == -1 on failure */
+};
+
+static void
+search_history(struct history_search *s, int repeat)
+{
+	int i = s->step < 0 ? s_history_count - 1 : 0;
+	if (repeat && s->match >= 0)
+		i = s->match + s->step;
+	for (; i >= 0 && i < s_history_count; i += s->step) {
+		if (!s->query.len || strstr(s_history[i], s->query.data)) {
+			s->match = i;
+			return;
+		}
+	}
+	/* At an endpoint keep the last match available for reversing. */
+	if (repeat && s->match >= 0)
+		term_literal("\a");
+	else
+		s->match = -1;
+}
+
 /* Explicit breaks cancel delayed wrap after the entire graphic. */
 struct display {
 	int cols, rows, cursor_row, cursor_col;
 	int save_origin, resized;
 	const char *prompt;
+	struct history_search search;
 };
 
 struct layout {
@@ -386,8 +413,14 @@ static void
 redraw(struct display *d, const struct editbuf *b)
 {
 	struct layout l = { .width = d->cols };
-	int plen = strlen(d->prompt);
-	layout_text(&l, d->prompt, plen, 1);
+	const struct history_search *s = &d->search;
+	const char *prompt = d->prompt;
+	if (s->step) {
+		prompt = s->step < 0 ? "(reverse-i-search) `" : "(forward-i-search) `";
+		b = &s->query;
+	}
+	int plen = strlen(prompt);
+	layout_text(&l, prompt, plen, 1);
 	layout_text(&l, b->data, b->pos, 0);
 	if (b->pos < b->len && l.col + cell_width(b->data + b->pos, b->len - b->pos) > l.width)
 		new_row(&l);
@@ -402,8 +435,13 @@ redraw(struct display *d, const struct editbuf *b)
 	d->resized = 0;
 	term_literal("\r");
 	term_literal("\033[J");
-	layout_text(&l, d->prompt, plen, 1);
+	layout_text(&l, prompt, plen, 1);
 	layout_text(&l, b->data, b->len, 0);
+	if (s->step) {
+		const char *preview = s->match < 0 ? "[no match]" : s_history[s->match];
+		layout_text(&l, "': ", 3, 0);
+		layout_text(&l, preview, strlen(preview), 0);
+	}
 	term_write(l.bytes, l.used);
 	term_literal("\r");
 	int last = l.row < l.bottom ? l.row : l.bottom - 1;
@@ -614,6 +652,43 @@ recall(struct editbuf *b, struct editbuf *draft, int *index, int step,
 	*index = target;
 }
 
+/* Consume search controls before the normal editor can submit a line.
+ * Text input, cursor movement and deletion use the same editor in both modes. */
+static int
+search_key(int key, struct display *d, struct editbuf *line,
+    struct editbuf *draft, int *hist)
+{
+	struct history_search *s = &d->search;
+	int active = s->step != 0;
+	if (!active && key != 18)
+		return 0;
+	switch (key) {
+	case 18: case 19: /* Ctrl-R / Ctrl-S */
+	case 16: case 14: /* Up / Down */
+		if (!active) {
+			if (!reserve(&s->query, 0)) {
+				input_full(d);
+				break;
+			}
+			s->query.len = s->query.pos = 0;
+			s->query.data[0] = '\0';
+		}
+		s->step = key == 18 || key == 16 ? -1 : 1;
+		search_history(s, active);
+		break;
+	case '\r': case '\n': case '\t':
+		if (s->match >= 0)
+			recall(line, draft, hist, s->match - *hist, d);
+		/* FALLTHROUGH */
+	case 7: case 4: /* Ctrl-G / Ctrl-D */
+		s->step = 0;
+		break;
+	default:
+		return 0;
+	}
+	return 1;
+}
+
 static int
 update_size(int fd, struct display *d)
 {
@@ -623,6 +698,7 @@ update_size(int fd, struct display *d)
 		return 0;
 	d->cols = ws.ws_col;
 	d->rows = ws.ws_row;
+	d->resized = 1;
 	return 1;
 }
 
@@ -740,6 +816,7 @@ interactive_readline(int fd)
 	struct termios orig, raw;
 	struct editbuf line = {0}, draft = {0}, paste = {0};
 	struct display d = { .cols = 80, .rows = 24, .prompt = getprompt(NULL) };
+	struct history_search *search = &d.search;
 	int bracketed = paste_terminal();
 	int hist = s_history_count, failed = decoder.pasting ? 2 : 0;
 	int result = -1, used = 0, saved_errno;
@@ -760,16 +837,23 @@ interactive_readline(int fd)
 	if (bracketed)
 		term_literal("\033[?2004h");
 	update_size(fd, &d);
+	d.resized = 0; /* No saved origin before the first draw. */
 	redraw(&d, &line);
 	while (!int_pending()) {
 		/* No SIGWINCH handler override: respect traps and detect resizes
 		 * even on consoles that do not deliver window-change signals. */
 		if (!decoder.pasting) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
-			int ready = poll(&pfd, 1, 200);
+			/* Give CSI/SS3 and paste framing priority over a lone Esc. */
+			int escape = search->step && decoder.used == 1;
+			int ready = poll(&pfd, 1, escape ? 100 : 200);
 			if (ready < 0 && errno != EINTR)
 				break;
-			if (update_size(fd, &d))
+			if (!ready && escape) {
+				decoder.used = 0;
+				search->step = 0;
+			}
+			if (update_size(fd, &d) || (!ready && escape))
 				redraw(&d, &line);
 			if (ready <= 0 || int_pending())
 				continue;
@@ -784,9 +868,14 @@ interactive_readline(int fd)
 			result = n;
 			break;
 		}
+		struct editbuf *b = search->step ? &search->query : &line;
+		int oldlen = b->len;
 		if (decoder.pasting) {
 			for (int i = 0; i < n; i++) {
-				if (receive_paste(&line, &paste, &d, &failed, bytes[i])) {
+				if (receive_paste(b, &paste, &d, &failed, bytes[i])) {
+					align_cursor(b);
+					if (search->step && oldlen != b->len)
+						search_history(search, 0);
 					update_size(fd, &d);
 					redraw(&d, &line);
 				}
@@ -796,13 +885,24 @@ interactive_readline(int fd)
 		unsigned char c = bytes[0];
 		if (c == 3) {
 			decoder.used = 0;
-			term_literal("^C");
 			SET_PENDING_INT;
 			break;
 		}
 		if ((c & 0xc0) != 0x80)
 			used = 0;
+		if (search->step && decoder.used == 1 && c != '[' && c != 'O') {
+			decoder.used = 0;
+			search->step = 0;
+			redraw(&d, &line);
+			b = &line;
+			if (c == '\033')
+				continue;
+		}
 		int key = edit_key(c);
+		if (search_key(key, &d, &line, &draft, &hist)) {
+			redraw(&d, &line);
+			continue;
+		}
 		switch (key) {
 		case 0: continue;
 		case '\r': case '\n':
@@ -827,14 +927,14 @@ interactive_readline(int fd)
 				goto restore;
 			}
 			/* FALLTHROUGH */
-		case 256: delete_char(&line); break;
-		case 1: line.pos = 0; break;
-		case 5: line.pos = line.len; break;
+		case 256: delete_char(b); break;
+		case 1: b->pos = 0; break;
+		case 5: b->pos = b->len; break;
 		case 2:
-			if (line.pos) line.pos = prev_char(line.data, line.pos);
+			if (b->pos) b->pos = prev_char(b->data, b->pos);
 			break;
 		case 6:
-			if (line.pos < line.len) line.pos = next_char(line.data, line.pos);
+			if (b->pos < b->len) b->pos = next_char(b->data, b->pos);
 			break;
 		case 16: case 14:
 			recall(&line, &draft, &hist, key == 16 ? -1 : 1, &d);
@@ -843,12 +943,12 @@ interactive_readline(int fd)
 			term_literal("\033[2J\033[H");
 			d.cursor_row = 0;
 			break;
-		case 21: line.pos = 0; /* FALLTHROUGH */
-		case 11: line.data[line.len = line.pos] = '\0'; break;
+		case 21: b->pos = 0; /* FALLTHROUGH */
+		case 11: b->data[b->len = b->pos] = '\0'; break;
 		case '\b': case 127:
-			if (line.pos) {
-				line.pos = prev_char(line.data, line.pos);
-				delete_char(&line);
+			if (b->pos) {
+				b->pos = prev_char(b->data, b->pos);
+				delete_char(b);
 			}
 			break;
 		case '\t': sh_tab_complete(&line, &d); break;
@@ -862,19 +962,33 @@ interactive_readline(int fd)
 			used = 0;
 			if (!valid_text(pending, len))
 				continue;
-			if (!insert_text(&line, pending, len)) {
+			if (!insert_text(b, pending, len)) {
 				input_full(&d);
-			} else if (line.pos == line.len && d.cursor_col + 1 < d.cols - 1) {
+			} else if (!search->step && line.pos == line.len &&
+			    cell_width(pending, len) == 1 && d.cursor_col + 1 < d.cols - 1) {
 				/* Ordinary typing should not repaint a large paste. */
 				term_write(pending, len);
 				d.cursor_col++;
 				continue;
 			}
 		}
+		align_cursor(b);
+		if (search->step && oldlen != b->len)
+			search_history(search, 0);
 		redraw(&d, &line);
 	}
 restore:
 	saved_errno = errno;
+	if (search->step) {
+		search->step = 0;
+		line.pos = line.len;
+		update_size(fd, &d);
+		redraw(&d, &line);
+	}
+	if (result == 0)
+		memset(&decoder, 0, sizeof(decoder));
+	if (int_pending())
+		term_literal("^C");
 	if (bracketed)
 		term_literal("\033[?2004l");
 	while (tcsetattr(fd, TCSANOW, &orig) < 0) {
@@ -890,6 +1004,7 @@ done:
 	free(line.data);
 	free(draft.data);
 	free(paste.data);
+	free(search->query.data);
 	INTON;
 	errno = saved_errno;
 	return result;
