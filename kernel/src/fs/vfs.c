@@ -1362,6 +1362,8 @@ void fd_release(file_descriptor_t *f) {
                 spinlock_acquire(&g_vfs_lock);
                 mount->refs--;
                 spinlock_release(&g_vfs_lock);
+            } else if (f->node->ops && f->node->ops->file_release) {
+                f->node->ops->file_release(f);
             } else if (f->node->ops && f->node->ops->close) {
                 f->node->ops->close(f->node);
             }

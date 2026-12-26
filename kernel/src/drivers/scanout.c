@@ -22,6 +22,22 @@ int scanout_init(scanout_t *s, uint32_t *staging, uint32_t *dma, uint32_t width,
     return 0;
 }
 
+uint64_t scanout_replace(scanout_t *s, const scanout_t *prepared) {
+    uint64_t flags;
+    spinlock_acquire_irqsave(&s->lock, &flags);
+    s->staging = prepared->staging;
+    s->dma = prepared->dma;
+    s->width = prepared->width;
+    s->height = prepared->height;
+    s->dirty = s->in_flight = false;
+    s->in_flight_present = 0;
+    s->next_present = 1;
+    if (!++s->generation) ++s->generation;
+    uint64_t generation = s->generation;
+    spinlock_release_irqrestore(&s->lock, flags);
+    return generation;
+}
+
 static bool clip(scanout_t *s, size_t x, size_t y, size_t *w, size_t *h) {
     if (!s || !s->staging || x >= s->width || y >= s->height || !*w || !*h) return false;
     *w = MIN(*w, s->width - x);
@@ -43,23 +59,33 @@ static void damage_locked(scanout_t *s, uint32_t x, uint32_t y, uint32_t w, uint
 }
 
 bool scanout_damage(scanout_t *s, size_t x, size_t y, size_t w, size_t h) {
-    if (!clip(s, x, y, &w, &h)) return false;
+    if (!s) return false;
     uint64_t flags;
     spinlock_acquire_irqsave(&s->lock, &flags);
-    damage_locked(s, x, y, w, h);
+    bool valid = clip(s, x, y, &w, &h);
+    if (valid) damage_locked(s, x, y, w, h);
     spinlock_release_irqrestore(&s->lock, flags);
-    return true;
+    return valid;
 }
 
 bool scanout_blit(scanout_t *s, const uint32_t *src, size_t pitch,
                   size_t x, size_t y, size_t w, size_t h) {
-    if (!src || !clip(s, x, y, &w, &h) || pitch < x + w ||
+    if (!src || !s) return false;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&s->lock, &flags);
+    uint64_t generation = s->generation;
+    bool valid = clip(s, x, y, &w, &h);
+    spinlock_release_irqrestore(&s->lock, flags);
+    if (!valid || pitch < x + w ||
         y + h - 1 > (UINT64_MAX / sizeof(uint32_t) - x - w) / pitch) return false;
     size_t extent = ((y + h - 1) * pitch + x + w) * sizeof(uint32_t);
     if ((uintptr_t)src > UINT64_MAX - extent) return false;
     for (size_t row = y; row < y + h; ++row) {
-        uint64_t flags;
         spinlock_acquire_irqsave(&s->lock, &flags);
+        if (generation != s->generation) {
+            spinlock_release_irqrestore(&s->lock, flags);
+            return false;
+        }
         memmove(s->staging + row * s->width + x, src + row * pitch + x, w * sizeof(uint32_t));
         /* Publish each copied row: a consumer taking damage between rows must
          * not lose the remaining writes. No device buffer is touched here. */

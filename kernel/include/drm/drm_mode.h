@@ -181,6 +181,7 @@ struct drm_mode_get_blob {
 #define DRM_MODE_PROP_LEGACY_TYPE   (DRM_MODE_PROP_RANGE | DRM_MODE_PROP_ENUM | DRM_MODE_PROP_BLOB | DRM_MODE_PROP_BITMASK)
 #define DRM_MODE_PROP_EXTENDED_TYPE 0x0000ffc0
 #define DRM_MODE_TYPE_PREFERRED    (1<<3)
+#define DRM_MODE_TYPE_DRIVER       (1<<6)
 struct drm_mode_crtc_page_flip {
     uint32_t crtc_id;
     uint32_t fb_id;

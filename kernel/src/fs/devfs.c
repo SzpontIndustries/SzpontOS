@@ -144,30 +144,9 @@ static ssize_t devfs_speaker_write(vfs_node_t *node, off_t offset, size_t size, 
 }
 
 /* /dev/dri/card0 & DRM operations */
-static int devfs_drm_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
-    UNUSED(node);
-    return drm_ioctl(request, (void *)arg);
-}
-
-static int devfs_drm_render_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
-    UNUSED(node);
-    return drm_render_ioctl(request, (void *)arg);
-}
-
-static ssize_t devfs_drm_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
-    UNUSED(node);
-    UNUSED(offset);
-    return drm_read(buffer, size);
-}
-
 static int devfs_drm_mmap(vfs_node_t *node, void *addr, size_t length, int prot, int flags, off_t offset, void **out_vaddr) {
     UNUSED(node);
     return drm_mmap(addr, length, prot, flags, offset, out_vaddr);
-}
-
-static int devfs_drm_close(vfs_node_t *node) {
-    UNUSED(node);
-    return drm_release();
 }
 
 /* The syscall layer supplies kernel buffers for block-device I/O. */
@@ -679,14 +658,17 @@ void devfs_init(void) {
 
     g_speaker_ops.write = devfs_speaker_write;
 
-    g_drm_ops.ioctl = devfs_drm_ioctl;
+    g_drm_ops.file_ioctl = drm_ioctl;
     g_drm_ops.mmap = devfs_drm_mmap;
-    g_drm_ops.read = devfs_drm_read;
-    g_drm_ops.close = devfs_drm_close;
+    g_drm_ops.file_read = drm_read;
+    g_drm_ops.file_release = drm_release;
+    g_drm_ops.poll = drm_poll;
 
-    g_drm_render_ops.ioctl = devfs_drm_render_ioctl;
+    g_drm_render_ops.file_ioctl = drm_render_ioctl;
     g_drm_render_ops.mmap = devfs_drm_mmap;
-    g_drm_render_ops.read = devfs_drm_read;
+    g_drm_render_ops.file_read = drm_read;
+    g_drm_render_ops.file_release = drm_release;
+    g_drm_render_ops.poll = drm_poll;
 
     g_devfs_root = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     strcpy(g_devfs_root->name, "dev");
@@ -801,7 +783,6 @@ void devfs_init(void) {
     card0_alias->rdev = (226 << 8) | 0;
     card0_alias->ops = &g_drm_ops;
     devfs_register_device("card0", card0_alias);
-    drm_set_device_nodes(card0_dev, card0_alias);
 
     vfs_node_t *render_alias = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     render_alias->flags = VFS_TYPE_CHARDEVICE;

@@ -247,18 +247,19 @@ typedef struct __attribute__((packed)) {
 bool virtio_gpu_init(pci_device_t *pci_dev);
 bool virtio_gpu_is_active(void);
 bool virtio_gpu_has_virgl(void);
-/* Invalidate an in-flight CPU scanout after a successful modeset. */
-void virtio_gpu_scanout_modeset(void);
+int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
+                       uint32_t host_resource, uint64_t expected_generation, uint64_t *generation);
+bool virtio_gpu_unref_resource(uint32_t id);
+int virtio_gpu_disable(void);
+void virtio_gpu_resume_console(void);
 pci_device_t *virtio_gpu_get_pci_dev(void);
 void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h);
-void *virtio_gpu_get_framebuffer(void);
 uint32_t virtio_gpu_get_pitch(void);
 int virtio_gpu_get_irq_vector(void);
 uint64_t virtio_gpu_get_irq_count(void);
 uint64_t virtio_gpu_get_wait_sleeps(void);
 uint64_t virtio_gpu_get_present_count(void);
-/* Boot-only, after PID 1 and sched_init, before sched_start. For 2D devices,
- * hand the queue to a kernel presentation worker; Virgl stays synchronous. */
+/* Boot-only, after PID 1 and sched_init, before sched_start. */
 bool virtio_gpu_start_worker(void);
 void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h);

@@ -30,22 +30,13 @@ static inline void drm_blit_to_screen(const uint32_t *src, size_t pitch_pixels, 
     }
 }
 
-static inline bool drm_copy_to_user(uintptr_t uaddr, const void *kbuf, size_t size) {
-    if (uaddr == 0 || size == 0) return true;
-    if (uaddr > USER_ADDR_MAX) {
-        memcpy((void *)uaddr, kbuf, size);
-        return true;
-    }
-    return copy_to_user(uaddr, kbuf, size);
-}
+typedef struct {
+    drm_event_queue_t queue;
+    bool handles[DRM_MAX_DUMB_BUFFERS];
+} drm_client_t;
 
-static inline bool drm_copy_from_user(void *kbuf, uintptr_t uaddr, size_t size) {
-    if (uaddr == 0 || size == 0) return true;
-    if (uaddr > USER_ADDR_MAX) {
-        memcpy(kbuf, (const void *)uaddr, size);
-        return true;
-    }
-    return copy_from_user(kbuf, uaddr, size);
+static drm_client_t *client(file_descriptor_t *file) {
+    return __atomic_load_n(&file->private_data, __ATOMIC_ACQUIRE);
 }
 
 static spinlock_t g_drm_lock = SPINLOCK_INIT;
@@ -55,7 +46,15 @@ static drm_fb_t g_framebuffers[DRM_MAX_FBS];
 static drm_syncobj_t g_syncobjs[DRM_MAX_SYNCOBJS];
 static uint32_t g_next_syncobj_handle = 1;
 
-static drm_event_queue_t g_drm_events;
+/* Serializes KMS writers across sleepable device transactions. Lock order:
+ * KMS -> DRM table (short) OR GPU queue, never both at once. */
+static bool g_kms_busy;
+static void kms_lock(void) {
+    while (__atomic_test_and_set(&g_kms_busy, __ATOMIC_ACQUIRE)) thread_sleep(1);
+}
+static void kms_unlock(void) {
+    __atomic_clear(&g_kms_busy, __ATOMIC_RELEASE);
+}
 static uint32_t g_vblank_sequence = 1;
 
 static vfs_ops_t g_dmabuf_ops;
@@ -64,44 +63,59 @@ static vfs_ops_t g_syncfile_ops;
 static drm_crtc_state_t g_crtc;
 static drm_connector_state_t g_connector;
 static drm_encoder_state_t g_encoder;
-static struct drm_mode_modeinfo g_active_mode;
-
-static pid_t g_drm_master_pid = 0;
+static const uint16_t virtual_sizes[][2] = {
+    {640,480}, {800,600}, {1024,768}, {1280,720}, {1280,800}, {1280,1024},
+    {1366,768}, {1440,900}, {1600,900}, {1680,1050}, {1920,1080}, {1920,1200},
+    {2560,1440}, {3840,2160}
+};
+static struct drm_mode_modeinfo g_modes[1 + sizeof(virtual_sizes) / sizeof(virtual_sizes[0])];
+static uint32_t g_mode_count;
+static uint64_t g_generation;
+static bool g_virtual;
+static file_descriptor_t *g_master;
 static bool g_drm_initialized = false;
-static vfs_node_t *g_drm_card_node = NULL;
-static vfs_node_t *g_drm_card_alias_node = NULL;
-
-void drm_set_device_nodes(vfs_node_t *card_node, vfs_node_t *card_alias_node) {
-    g_drm_card_node = card_node;
-    g_drm_card_alias_node = card_alias_node;
-}
-
-static void drm_wake_pollers(void) {
-    vfs_node_t *n0 = g_drm_card_node;
-    vfs_node_t *n1 = g_drm_card_alias_node;
-    if (n0)
-        vfs_poll_wake(n0);
-    if (n1)
-        vfs_poll_wake(n1);
-}
-
 static uint32_t g_next_bo_handle = 1;
 static uint32_t g_next_fb_id = 100;
 static int drm_bo_unref_locked(drm_dumb_bo_t *bo);
 
-static bool drm_mode_supported(const struct drm_mode_modeinfo *mode, uint32_t width, uint32_t height) {
-    return mode && mode->hdisplay == width && mode->vdisplay == height &&
-           width != 0 && height != 0 && width <= 8192 && height <= 8192;
+static void add_mode(uint32_t width, uint32_t height) {
+    for (uint32_t i = 0; i < g_mode_count; ++i)
+        if (g_modes[i].hdisplay == width && g_modes[i].vdisplay == height) return;
+    /* Progressive virtual timings, 160 pixels horizontal blanking and at
+     * least 460 us vertical blanking. DRM clock is in kHz. */
+    uint32_t ht = width + 160, vt = height + MAX(20U, (height * 29 + 999) / 1000);
+    struct drm_mode_modeinfo *m = &g_modes[g_mode_count];
+    *m = (struct drm_mode_modeinfo){
+        .clock = ((uint64_t)ht * vt * 60 + 500) / 1000,
+        .hdisplay = width, .hsync_start = width + 48, .hsync_end = width + 80, .htotal = ht,
+        .vdisplay = height, .vsync_start = height + 3, .vsync_end = height + 9, .vtotal = vt,
+        .vrefresh = 60, .type = DRM_MODE_TYPE_DRIVER | (g_mode_count ? 0 : DRM_MODE_TYPE_PREFERRED)
+    };
+    ksnprintf(m->name, sizeof(m->name), "%ux%u", width, height);
+    ++g_mode_count;
+}
+
+static const struct drm_mode_modeinfo *lookup_mode(const struct drm_mode_modeinfo *m) {
+    for (uint32_t i = 0; i < g_mode_count; ++i) {
+        const struct drm_mode_modeinfo *k = &g_modes[i];
+        /* Xorg rebuilds modeinfo without name/type/refresh metadata. */
+        if (m->clock == k->clock && m->flags == k->flags && (!m->vrefresh || m->vrefresh == k->vrefresh) &&
+            m->hdisplay == k->hdisplay && m->hsync_start == k->hsync_start && m->hsync_end == k->hsync_end &&
+            m->htotal == k->htotal && m->hskew == k->hskew && m->vdisplay == k->vdisplay &&
+            m->vsync_start == k->vsync_start && m->vsync_end == k->vsync_end && m->vtotal == k->vtotal &&
+            m->vscan == k->vscan) return k;
+    }
+    return NULL;
 }
 
 static bool drm_bo_matches_fb(const drm_fb_t *fb, const drm_dumb_bo_t *bo) {
     if (!fb || !bo || !bo->allocated || !bo->kernel_virt || !fb->width || !fb->height)
         return false;
-    if (fb->bpp != 32 || (fb->pixel_format && fb->pixel_format != DRM_FORMAT_XRGB8888 &&
-                          fb->pixel_format != DRM_FORMAT_ARGB8888 && fb->pixel_format != DRM_FORMAT_XBGR8888 &&
-                          fb->pixel_format != DRM_FORMAT_ABGR8888)) return false;
-    if (fb->width > bo->width || fb->height > bo->height || fb->pitch < fb->width * 4 ||
-        bo->pitch < fb->pitch || (uint64_t)fb->pitch * fb->height > bo->size) return false;
+    if (fb->bpp != 32 || (bo->bpp && bo->bpp != 32) || (fb->depth != 24 && fb->depth != 32) ||
+        (fb->pixel_format && fb->pixel_format != DRM_FORMAT_XRGB8888 && fb->pixel_format != DRM_FORMAT_ARGB8888))
+        return false;
+    if (fb->width > bo->width || fb->height > bo->height || fb->pitch < (uint64_t)fb->width * 4 ||
+        (fb->pitch & 3) || bo->pitch < fb->pitch || (uint64_t)fb->pitch * fb->height > bo->size) return false;
     return true;
 }
 
@@ -129,19 +143,13 @@ static void drm_setup_default_mode(void) {
         height = 960;
     }
 
-    memset(&g_active_mode, 0, sizeof(struct drm_mode_modeinfo));
-    g_active_mode.clock = 60000;
-    g_active_mode.hdisplay = (uint16_t)width;
-    g_active_mode.hsync_start = (uint16_t)(width + 16);
-    g_active_mode.hsync_end = (uint16_t)(width + 32);
-    g_active_mode.htotal = (uint16_t)(width + 48);
-    g_active_mode.vdisplay = (uint16_t)height;
-    g_active_mode.vsync_start = (uint16_t)(height + 1);
-    g_active_mode.vsync_end = (uint16_t)(height + 3);
-    g_active_mode.vtotal = (uint16_t)(height + 5);
-    g_active_mode.vrefresh = 60;
-    g_active_mode.type = DRM_MODE_TYPE_PREFERRED;
-    ksnprintf(g_active_mode.name, sizeof(g_active_mode.name), "%lux%lu", width, height);
+    g_mode_count = 0;
+    g_virtual = !i915_is_active() && virtio_gpu_is_active();
+    add_mode(width, height);
+    if (g_virtual) {
+        for (size_t i = 0; i < sizeof(virtual_sizes) / sizeof(virtual_sizes[0]); ++i)
+            add_mode(virtual_sizes[i][0], virtual_sizes[i][1]);
+    }
 
     g_connector.connector_id = 1;
     g_connector.connector_type = DRM_MODE_CONNECTOR_VIRTUAL;
@@ -160,7 +168,23 @@ static void drm_setup_default_mode(void) {
     g_crtc.x = 0;
     g_crtc.y = 0;
     g_crtc.mode_valid = true;
-    memcpy(&g_crtc.mode, &g_active_mode, sizeof(struct drm_mode_modeinfo));
+    memcpy(&g_crtc.mode, &g_modes[0], sizeof(struct drm_mode_modeinfo));
+}
+
+/* A failed ring is permanently retired. Keep the last committed FB for
+ * ShadowFB damage, but future probes and commits must use the fixed panel. */
+static void refresh_backend(void) {
+    if (!g_virtual || virtio_gpu_is_active()) return;
+    g_virtual = false;
+    g_generation = 0;
+    g_mode_count = 0;
+    if (framebuffer_is_available()) {
+        add_mode(fb_get_width(), fb_get_height());
+        g_connector.mm_width = fb_get_width() * 254 / 960;
+        g_connector.mm_height = fb_get_height() * 254 / 960;
+    } else {
+        g_connector.connection = DRM_MODE_DISCONNECTED;
+    }
 }
 
 void drm_init(void) {
@@ -168,7 +192,7 @@ void drm_init(void) {
     memset(g_dumb_buffers, 0, sizeof(g_dumb_buffers));
     memset(g_framebuffers, 0, sizeof(g_framebuffers));
     memset(g_syncobjs, 0, sizeof(g_syncobjs));
-    memset(&g_drm_events, 0, sizeof(g_drm_events));
+
 
     drm_setup_default_mode();
     g_drm_initialized = true;
@@ -176,13 +200,13 @@ void drm_init(void) {
 
     if (i915_is_active()) {
         klog_info("DRM/KMS: Initialized with Intel i915 hardware backend (Mode: %s, Connector ID: %u, CRTC ID: %u)",
-                  g_active_mode.name, g_connector.connector_id, g_crtc.crtc_id);
+                  g_modes[0].name, g_connector.connector_id, g_crtc.crtc_id);
     } else if (virtio_gpu_is_active()) {
         klog_info("DRM/KMS: Initialized with VirtIO-GPU hardware backend (Mode: %s, Connector ID: %u, CRTC ID: %u)",
-                  g_active_mode.name, g_connector.connector_id, g_crtc.crtc_id);
+                  g_modes[0].name, g_connector.connector_id, g_crtc.crtc_id);
     } else {
         klog_info("DRM/KMS: Initialized with Limine Framebuffer fallback (Mode: %s, Connector ID: %u, CRTC ID: %u)",
-                  g_active_mode.name, g_connector.connector_id, g_crtc.crtc_id);
+                  g_modes[0].name, g_connector.connector_id, g_crtc.crtc_id);
     }
 }
 
@@ -248,7 +272,7 @@ static int drm_ioctl_version(struct drm_version *user_ver) {
         return -22; /* EINVAL */
 
     struct drm_version ver;
-    if (!drm_copy_from_user(&ver, (uintptr_t)user_ver, sizeof(ver)))
+    if (!copy_from_user(&ver, (uintptr_t)user_ver, sizeof(ver)))
         return -14;
 
     const char *name;
@@ -280,10 +304,10 @@ static int drm_ioctl_version(struct drm_version *user_ver) {
         size_t n = strlen(name);
         if (n > ver.name_len)
             n = ver.name_len;
-        drm_copy_to_user((uintptr_t)ver.name, name, n);
+        copy_to_user((uintptr_t)ver.name, name, n);
         if (n < ver.name_len) {
             char zero = '\0';
-            drm_copy_to_user((uintptr_t)ver.name + n, &zero, 1);
+            copy_to_user((uintptr_t)ver.name + n, &zero, 1);
         }
     }
     ver.name_len = strlen(name);
@@ -292,10 +316,10 @@ static int drm_ioctl_version(struct drm_version *user_ver) {
         size_t n = strlen(date);
         if (n > ver.date_len)
             n = ver.date_len;
-        drm_copy_to_user((uintptr_t)ver.date, date, n);
+        copy_to_user((uintptr_t)ver.date, date, n);
         if (n < ver.date_len) {
             char zero = '\0';
-            drm_copy_to_user((uintptr_t)ver.date + n, &zero, 1);
+            copy_to_user((uintptr_t)ver.date + n, &zero, 1);
         }
     }
     ver.date_len = strlen(date);
@@ -304,15 +328,15 @@ static int drm_ioctl_version(struct drm_version *user_ver) {
         size_t n = strlen(desc);
         if (n > ver.desc_len)
             n = ver.desc_len;
-        drm_copy_to_user((uintptr_t)ver.desc, desc, n);
+        copy_to_user((uintptr_t)ver.desc, desc, n);
         if (n < ver.desc_len) {
             char zero = '\0';
-            drm_copy_to_user((uintptr_t)ver.desc + n, &zero, 1);
+            copy_to_user((uintptr_t)ver.desc + n, &zero, 1);
         }
     }
     ver.desc_len = strlen(desc);
 
-    if (!drm_copy_to_user((uintptr_t)user_ver, &ver, sizeof(ver)))
+    if (!copy_to_user((uintptr_t)user_ver, &ver, sizeof(ver)))
         return -14;
 
     return 0;
@@ -323,7 +347,7 @@ static int drm_ioctl_get_cap(struct drm_get_cap *user_cap) {
         return -22;
 
     struct drm_get_cap cap;
-    if (!drm_copy_from_user(&cap, (uintptr_t)user_cap, sizeof(cap)))
+    if (!copy_from_user(&cap, (uintptr_t)user_cap, sizeof(cap)))
         return -14;
 
     switch (cap.capability) {
@@ -355,10 +379,10 @@ static int drm_ioctl_get_cap(struct drm_get_cap *user_cap) {
         cap.value = 64;
         break;
     case DRM_CAP_ADDFB2_MODIFIERS:
-        cap.value = 1;
+        cap.value = 0;
         break;
     case DRM_CAP_PAGE_FLIP_TARGET:
-        cap.value = 1;
+        cap.value = 0;
         break;
     case DRM_CAP_CRTC_IN_VBLANK_EVENT:
         cap.value = 1;
@@ -371,11 +395,11 @@ static int drm_ioctl_get_cap(struct drm_get_cap *user_cap) {
         break;
     default:
         cap.value = 0;
-        drm_copy_to_user((uintptr_t)user_cap, &cap, sizeof(cap));
+        copy_to_user((uintptr_t)user_cap, &cap, sizeof(cap));
         return -22;
     }
 
-    if (!drm_copy_to_user((uintptr_t)user_cap, &cap, sizeof(cap)))
+    if (!copy_to_user((uintptr_t)user_cap, &cap, sizeof(cap)))
         return -14;
 
     return 0;
@@ -386,50 +410,27 @@ static int drm_ioctl_get_resources(struct drm_mode_card_res *user_res) {
         return -22;
 
     struct drm_mode_card_res res;
-    if (!drm_copy_from_user(&res, (uintptr_t)user_res, sizeof(res)))
+    if (!copy_from_user(&res, (uintptr_t)user_res, sizeof(res)))
         return -14;
 
     res.min_width = 320;
-    res.max_width = 3840;
+    res.max_width = g_virtual ? 3840 : g_modes[0].hdisplay;
     res.min_height = 200;
-    res.max_height = 2160;
+    res.max_height = g_virtual ? 2160 : g_modes[0].vdisplay;
 
-    res.count_connectors = 1;
-    res.count_encoders = 1;
-    res.count_crtcs = 1;
+    uint32_t ids[DRM_MAX_FBS], count = 0;
+    spinlock_acquire(&g_drm_lock);
+    for (size_t i = 0; i < DRM_MAX_FBS; i++)
+        if (g_framebuffers[i].allocated) ids[count++] = g_framebuffers[i].fb_id;
+    spinlock_release(&g_drm_lock);
+    if ((res.count_connectors && !copy_to_user(res.connector_id_ptr, &g_connector.connector_id, 4)) ||
+        (res.count_encoders && !copy_to_user(res.encoder_id_ptr, &g_encoder.encoder_id, 4)) ||
+        (res.count_crtcs && !copy_to_user(res.crtc_id_ptr, &g_crtc.crtc_id, 4)) ||
+        (count && res.count_fbs >= count && !copy_to_user(res.fb_id_ptr, ids, count * sizeof(*ids)))) return -14;
+    res.count_fbs = count;
+    res.count_connectors = res.count_encoders = res.count_crtcs = 1;
 
-    /* Count allocated framebuffers */
-    uint32_t count_fbs = 0;
-    for (size_t i = 0; i < DRM_MAX_FBS; i++) {
-        if (g_framebuffers[i].allocated)
-            count_fbs++;
-    }
-    res.count_fbs = count_fbs;
-
-    if (res.connector_id_ptr) {
-        uint32_t cid = g_connector.connector_id;
-        drm_copy_to_user((uintptr_t)res.connector_id_ptr, &cid, sizeof(uint32_t));
-    }
-    if (res.encoder_id_ptr) {
-        uint32_t eid = g_encoder.encoder_id;
-        drm_copy_to_user((uintptr_t)res.encoder_id_ptr, &eid, sizeof(uint32_t));
-    }
-    if (res.crtc_id_ptr) {
-        uint32_t crtid = g_crtc.crtc_id;
-        drm_copy_to_user((uintptr_t)res.crtc_id_ptr, &crtid, sizeof(uint32_t));
-    }
-    if (res.fb_id_ptr && count_fbs > 0) {
-        uint32_t fb_list[DRM_MAX_FBS];
-        size_t idx = 0;
-        for (size_t i = 0; i < DRM_MAX_FBS; i++) {
-            if (g_framebuffers[i].allocated) {
-                fb_list[idx++] = g_framebuffers[i].fb_id;
-            }
-        }
-        drm_copy_to_user((uintptr_t)res.fb_id_ptr, fb_list, sizeof(uint32_t) * idx);
-    }
-
-    if (!drm_copy_to_user((uintptr_t)user_res, &res, sizeof(res)))
+    if (!copy_to_user((uintptr_t)user_res, &res, sizeof(res)))
         return -14;
 
     return 0;
@@ -440,10 +441,13 @@ static int drm_ioctl_get_connector(struct drm_mode_get_connector *user_conn) {
         return -22;
 
     struct drm_mode_get_connector conn;
-    if (!drm_copy_from_user(&conn, (uintptr_t)user_conn, sizeof(conn)))
+    if (!copy_from_user(&conn, (uintptr_t)user_conn, sizeof(conn)))
         return -14;
 
-    conn.connector_id = g_connector.connector_id;
+    if (conn.connector_id != g_connector.connector_id) return -22;
+    if (conn.count_encoders && !copy_to_user(conn.encoders_ptr, &g_encoder.encoder_id, sizeof(uint32_t))) return -14;
+    if (g_mode_count && conn.count_modes >= g_mode_count && !copy_to_user(conn.modes_ptr, g_modes,
+                                                          g_mode_count * sizeof(g_modes[0]))) return -14;
     conn.connector_type = g_connector.connector_type;
     conn.connector_type_id = 1;
     conn.connection = g_connector.connection;
@@ -452,20 +456,11 @@ static int drm_ioctl_get_connector(struct drm_mode_get_connector *user_conn) {
     conn.subpixel = 0;
 
     conn.count_encoders = 1;
-    conn.count_modes = 1;
+    conn.count_modes = g_mode_count;
     conn.count_props = 0;
-    conn.encoder_id = g_connector.encoder_id;
+    conn.encoder_id = g_crtc.mode_valid ? g_connector.encoder_id : 0;
 
-    if (conn.encoders_ptr) {
-        uint32_t eid = g_encoder.encoder_id;
-        drm_copy_to_user((uintptr_t)conn.encoders_ptr, &eid, sizeof(uint32_t));
-    }
-
-    if (conn.modes_ptr && conn.count_modes > 0) {
-        drm_copy_to_user((uintptr_t)conn.modes_ptr, &g_active_mode, sizeof(struct drm_mode_modeinfo));
-    }
-
-    if (!drm_copy_to_user((uintptr_t)user_conn, &conn, sizeof(conn)))
+    if (!copy_to_user((uintptr_t)user_conn, &conn, sizeof(conn)))
         return -14;
 
     return 0;
@@ -476,16 +471,16 @@ static int drm_ioctl_get_encoder(struct drm_mode_get_encoder *user_enc) {
         return -22;
 
     struct drm_mode_get_encoder enc;
-    if (!drm_copy_from_user(&enc, (uintptr_t)user_enc, sizeof(enc)))
+    if (!copy_from_user(&enc, (uintptr_t)user_enc, sizeof(enc)))
         return -14;
 
-    enc.encoder_id = g_encoder.encoder_id;
+    if (enc.encoder_id != g_encoder.encoder_id) return -22;
     enc.encoder_type = g_encoder.encoder_type;
-    enc.crtc_id = g_encoder.crtc_id;
+    enc.crtc_id = g_crtc.mode_valid ? g_encoder.crtc_id : 0;
     enc.possible_crtcs = g_encoder.possible_crtcs;
     enc.possible_clones = 0;
 
-    if (!drm_copy_to_user((uintptr_t)user_enc, &enc, sizeof(enc)))
+    if (!copy_to_user((uintptr_t)user_enc, &enc, sizeof(enc)))
         return -14;
 
     return 0;
@@ -496,81 +491,114 @@ static int drm_ioctl_get_crtc(struct drm_mode_crtc *user_crtc) {
         return -22;
 
     struct drm_mode_crtc crtc;
-    if (!drm_copy_from_user(&crtc, (uintptr_t)user_crtc, sizeof(crtc)))
+    if (!copy_from_user(&crtc, (uintptr_t)user_crtc, sizeof(crtc)))
         return -14;
 
-    crtc.crtc_id = g_crtc.crtc_id;
+    if (crtc.crtc_id != g_crtc.crtc_id) return -22;
+    spinlock_acquire(&g_drm_lock);
     crtc.fb_id = g_crtc.fb_id;
     crtc.x = g_crtc.x;
     crtc.y = g_crtc.y;
     crtc.gamma_size = 0;
     crtc.mode_valid = g_crtc.mode_valid ? 1 : 0;
-    memcpy(&crtc.mode, &g_crtc.mode, sizeof(struct drm_mode_modeinfo));
+    crtc.mode = g_crtc.mode;
+    spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_crtc, &crtc, sizeof(crtc)))
+    if (!copy_to_user((uintptr_t)user_crtc, &crtc, sizeof(crtc)))
         return -14;
 
     return 0;
 }
 
-static int drm_ioctl_set_crtc(struct drm_mode_crtc *user_crtc) {
-    if (!user_crtc)
-        return -22;
+static void clear_crtc(void) {
+    g_crtc.fb_id = g_crtc.x = g_crtc.y = 0;
+    g_crtc.mode_valid = false;
+    g_crtc.mode = (struct drm_mode_modeinfo){0};
+    g_generation = 0;
+}
 
-    struct drm_mode_crtc kcrtc;
-    if (!drm_copy_from_user(&kcrtc, (uintptr_t)user_crtc, sizeof(kcrtc)))
-        return -14;
-    struct drm_mode_crtc *crtc = &kcrtc;
-
-    if (crtc->crtc_id != g_crtc.crtc_id || crtc->x || crtc->y || !crtc->mode_valid)
-        return -22;
+static int disable_crtc(void) {
+    if (g_virtual && virtio_gpu_is_active() && virtio_gpu_disable()) return -5;
     spinlock_acquire(&g_drm_lock);
-    drm_fb_t *fb = drm_find_fb(crtc->fb_id);
+    clear_crtc();
+    spinlock_release(&g_drm_lock);
+    return 0;
+}
+
+static bool viewport_valid(const drm_fb_t *fb, const drm_dumb_bo_t *bo, const drm_crtc_state_t *state) {
+    return state->mode_valid && drm_bo_matches_fb(fb, bo) && state->x <= fb->width && state->y <= fb->height &&
+           state->mode.hdisplay <= fb->width - state->x && state->mode.vdisplay <= fb->height - state->y &&
+           (g_virtual || (!state->x && !state->y));
+}
+
+/* KMS ownership spans validation, device completion and publication. RMFB
+ * and last close cannot invalidate the source while the queue sleeps. */
+static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, bool flip) {
+    spinlock_acquire(&g_drm_lock);
+    drm_fb_t *fb = drm_find_fb(state->fb_id);
     drm_dumb_bo_t *bo = fb ? drm_find_bo(fb->bo_handle) : NULL;
-    if (!fb || !bo || !drm_bo_matches_fb(fb, bo) ||
-        !drm_mode_supported(&crtc->mode, fb->width, fb->height)) {
+    if (!fb || fb->owner != file || !viewport_valid(fb, bo, state)) {
         spinlock_release(&g_drm_lock);
         return -22;
     }
-    drm_crtc_state_t old = g_crtc;
     bo->refcount++;
     spinlock_release(&g_drm_lock);
-
+    size_t stride = fb->pitch / 4;
+    const uint32_t *src = (const uint32_t *)bo->kernel_virt + state->y * stride + state->x;
+    uint32_t w = state->mode.hdisplay, h = state->mode.vdisplay;
+    uint64_t generation = 0;
     int ret = 0;
-    if (i915_is_active() && bo->i915_gtt_offset)
-        ret = i915_display_set_mode(i915_get_device(), fb->width, fb->height,
-                                    (uint32_t)bo->i915_gtt_offset, fb->pitch);
-    if (!ret) {
-        drm_blit_to_screen((const uint32_t *)bo->kernel_virt, fb->pitch / 4,
-                           0, 0, fb->width, fb->height);
+    if (g_virtual) {
+        virtio_gpu_rect_t view = {state->x, state->y, w, h};
+        ret = virtio_gpu_present(bo->kernel_virt, stride, view, bo->is_3d ? bo->hw_res_handle : 0,
+                                 flip ? g_generation : 0, &generation);
+    } else {
+        if (i915_is_active() && bo->i915_gtt_offset) {
+            ret = flip ? i915_display_page_flip(i915_get_device(), bo->i915_gtt_offset) :
+                         i915_display_set_mode(i915_get_device(), w, h, bo->i915_gtt_offset, fb->pitch);
+        } else if (!i915_is_active() && (!framebuffer_is_available() || w > fb_get_width() || h > fb_get_height())) {
+            ret = -5;
+        }
+        if (!ret && !bo->is_direct_vram) drm_blit_to_screen(src, stride, 0, 0, w, h);
     }
     spinlock_acquire(&g_drm_lock);
     if (!ret) {
-        g_crtc.fb_id = crtc->fb_id;
-        g_crtc.x = crtc->x; g_crtc.y = crtc->y;
-        g_crtc.mode = crtc->mode; g_crtc.mode_valid = true;
-        g_active_mode = crtc->mode;
-    } else {
-        g_crtc = old;
+        g_crtc = *state;
+        g_generation = generation;
+        g_master = file;
     }
     drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
-    if (!ret) {
-        fb_set_graphics_mode(true);
-        virtio_gpu_scanout_modeset();
-    }
+    if (!ret) fb_set_graphics_mode(true);
     return ret;
 }
 
-static int drm_ioctl_create_dumb(struct drm_mode_create_dumb *user_req) {
+static int drm_ioctl_set_crtc(file_descriptor_t *file, struct drm_mode_crtc *user) {
+    struct drm_mode_crtc c;
+    if (!copy_from_user(&c, (uintptr_t)user, sizeof(c))) return -14;
+    if (c.crtc_id != g_crtc.crtc_id) return -22;
+    if (!c.mode_valid) {
+        if (c.fb_id || c.count_connectors || c.x || c.y) return -22;
+        return disable_crtc();
+    }
+    if (c.mode_valid != 1 || c.count_connectors != 1 || !c.fb_id) return -22;
+    uint32_t connector;
+    if (!copy_from_user(&connector, c.set_connectors_ptr, sizeof(connector))) return -14;
+    const struct drm_mode_modeinfo *mode = lookup_mode(&c.mode);
+    if (!mode || connector != g_connector.connector_id) return -22;
+    drm_crtc_state_t state = { c.crtc_id, c.fb_id, c.x, c.y, true, *mode };
+    return commit_crtc(file, &state, false);
+}
+
+static int drm_ioctl_create_dumb(file_descriptor_t *file, struct drm_mode_create_dumb *user_req) {
     if (!user_req)
         return -22;
 
     struct drm_mode_create_dumb req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
-    if (req.width == 0 || req.height == 0)
+    if (!req.width || !req.height || req.width > 16384 || req.height > 16384 || req.bpp > 64)
         return -22;
 
     if (req.bpp == 0)
@@ -638,6 +666,12 @@ static int drm_ioctl_create_dumb(struct drm_mode_create_dumb *user_req) {
     bo->size = size;
     bo->num_pages = num_pages;
     bo->phys_pages = (uintptr_t *)kmalloc(sizeof(uintptr_t) * num_pages);
+    if (!bo->phys_pages) {
+        if (!is_direct) pmm_free_pages(phys, num_pages);
+        memset(bo, 0, sizeof(*bo));
+        spinlock_release(&g_drm_lock);
+        return -12;
+    }
     for (size_t i = 0; i < num_pages; i++) {
         bo->phys_pages[i] = phys + i * PAGE_SIZE;
     }
@@ -663,11 +697,13 @@ static int drm_ioctl_create_dumb(struct drm_mode_create_dumb *user_req) {
     req.handle = bo->handle;
     req.pitch = pitch;
     req.size = size;
-
-    spinlock_release(&g_drm_lock);
-
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
+    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req))) {
+        drm_bo_unref_locked(bo);
+        spinlock_release(&g_drm_lock);
         return -14;
+    }
+    client(file)->handles[bo - g_dumb_buffers] = true;
+    spinlock_release(&g_drm_lock);
 
     return 0;
 }
@@ -677,7 +713,7 @@ static int drm_ioctl_map_dumb(struct drm_mode_map_dumb *user_req) {
         return -22;
 
     struct drm_mode_map_dumb req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.handle == 0)
@@ -693,18 +729,27 @@ static int drm_ioctl_map_dumb(struct drm_mode_map_dumb *user_req) {
     req.offset = bo->mmap_offset;
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
+    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
         return -14;
 
     return 0;
 }
 
 static int drm_bo_unref_locked(drm_dumb_bo_t *bo) {
-    if (!bo || !bo->allocated)
+    if (!bo || !bo->allocated || bo->refcount <= 0)
         return -22;
 
     bo->refcount--;
     if (bo->refcount <= 0) {
+        if (bo->is_3d) {
+            /* Hide the last handle but keep the slot and DMA reserved until
+             * the device has acknowledged UNREF or a reset. */
+            bo->handle = 0;
+            spinlock_release(&g_drm_lock);
+            bool released = virtio_gpu_unref_resource(bo->hw_res_handle);
+            spinlock_acquire(&g_drm_lock);
+            if (!released) return -5;
+        }
         if (bo->is_gem_wrapper) {
             if (i915_is_active()) {
                 i915_device_t *idev = i915_get_device();
@@ -736,58 +781,27 @@ static int drm_bo_unref_locked(drm_dumb_bo_t *bo) {
     return 0;
 }
 
-static int drm_ioctl_destroy_dumb(struct drm_mode_destroy_dumb *user_req) {
-    if (!user_req)
-        return -22;
-
-    struct drm_mode_destroy_dumb req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
-        return -14;
-
-    if (req.handle == 0)
-        return -22;
-
+static int close_handle(file_descriptor_t *file, uint32_t handle) {
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(req.handle);
-    if (!bo) {
+    drm_dumb_bo_t *bo = drm_find_bo(handle);
+    if (!bo || (!bo->is_gem_wrapper && !client(file)->handles[bo - g_dumb_buffers])) {
         spinlock_release(&g_drm_lock);
         return -22;
     }
-
+    client(file)->handles[bo - g_dumb_buffers] = false;
     int ret = drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
     return ret;
 }
 
-static int drm_ioctl_gem_close(struct drm_gem_close *user_req) {
-    if (!user_req)
-        return -22;
+static void remove_fb_locked(drm_fb_t *fb);
 
-    struct drm_gem_close req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
-        return -14;
-
-    if (req.handle == 0)
-        return -22;
-
-    spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(req.handle);
-    if (!bo) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-
-    int ret = drm_bo_unref_locked(bo);
-    spinlock_release(&g_drm_lock);
-    return ret;
-}
-
-static int drm_ioctl_add_fb(struct drm_mode_fb_cmd *user_cmd) {
+static int drm_ioctl_add_fb(file_descriptor_t *file, struct drm_mode_fb_cmd *user_cmd) {
     if (!user_cmd)
         return -22;
 
     struct drm_mode_fb_cmd cmd;
-    if (!drm_copy_from_user(&cmd, (uintptr_t)user_cmd, sizeof(cmd)))
+    if (!copy_from_user(&cmd, (uintptr_t)user_cmd, sizeof(cmd)))
         return -14;
 
     if (cmd.handle == 0)
@@ -821,6 +835,8 @@ static int drm_ioctl_add_fb(struct drm_mode_fb_cmd *user_cmd) {
     fb->depth = cmd.depth;
     fb->pixel_format = 0;
     fb->bo_handle = cmd.handle;
+    fb->owner = file;
+    bo->refcount++;
     fb->allocated = true;
 
     if (bo->width == 0) bo->width = cmd.width;
@@ -836,23 +852,27 @@ static int drm_ioctl_add_fb(struct drm_mode_fb_cmd *user_cmd) {
     }
 
     cmd.fb_id = fb->fb_id;
-    spinlock_release(&g_drm_lock);
-
-    if (!drm_copy_to_user((uintptr_t)user_cmd, &cmd, sizeof(cmd)))
+    if (!copy_to_user((uintptr_t)user_cmd, &cmd, sizeof(cmd))) {
+        remove_fb_locked(fb);
+        spinlock_release(&g_drm_lock);
         return -14;
+    }
+    spinlock_release(&g_drm_lock);
 
     return 0;
 }
 
-static int drm_ioctl_add_fb2(struct drm_mode_fb_cmd2 *user_cmd) {
+static int drm_ioctl_add_fb2(file_descriptor_t *file, struct drm_mode_fb_cmd2 *user_cmd) {
     if (!user_cmd)
         return -22;
 
     struct drm_mode_fb_cmd2 cmd;
-    if (!drm_copy_from_user(&cmd, (uintptr_t)user_cmd, sizeof(cmd)))
+    if (!copy_from_user(&cmd, (uintptr_t)user_cmd, sizeof(cmd)))
         return -14;
 
-    if (cmd.handles[0] == 0 || cmd.width == 0 || cmd.height == 0)
+    if (!cmd.handles[0] || !cmd.width || !cmd.height || !cmd.pitches[0] || cmd.offsets[0] ||
+        cmd.modifier[0] || cmd.handles[1] || cmd.handles[2] || cmd.handles[3] || (cmd.flags & ~2U) ||
+        (cmd.pixel_format != DRM_FORMAT_XRGB8888 && cmd.pixel_format != DRM_FORMAT_ARGB8888))
         return -22;
 
     uint32_t handle = cmd.handles[0];
@@ -860,21 +880,7 @@ static int drm_ioctl_add_fb2(struct drm_mode_fb_cmd2 *user_cmd) {
     uint32_t pixel_format = cmd.pixel_format;
 
     uint32_t bpp = 32;
-    uint32_t depth = 24;
-    if (pixel_format == DRM_FORMAT_RGB565 || pixel_format == DRM_FORMAT_BGR565) {
-        bpp = 16;
-        depth = 16;
-    } else if (pixel_format == DRM_FORMAT_ARGB8888 || pixel_format == DRM_FORMAT_ABGR8888) {
-        bpp = 32;
-        depth = 32;
-    } else if (pixel_format == DRM_FORMAT_XRGB8888 || pixel_format == DRM_FORMAT_XBGR8888 || pixel_format == 0) {
-        bpp = 32;
-        depth = 24;
-    }
-
-    if (pitch == 0) {
-        pitch = ALIGN_UP(cmd.width * ((bpp + 7) / 8), 64);
-    }
+    uint32_t depth = pixel_format == DRM_FORMAT_ARGB8888 ? 32 : 24;
 
     spinlock_acquire(&g_drm_lock);
     drm_dumb_bo_t *bo = drm_find_bo(handle);
@@ -904,6 +910,8 @@ static int drm_ioctl_add_fb2(struct drm_mode_fb_cmd2 *user_cmd) {
     fb->depth = depth;
     fb->pixel_format = pixel_format;
     fb->bo_handle = handle;
+    fb->owner = file;
+    bo->refcount++;
     fb->allocated = true;
 
     if (bo->width == 0) bo->width = cmd.width;
@@ -919,144 +927,107 @@ static int drm_ioctl_add_fb2(struct drm_mode_fb_cmd2 *user_cmd) {
     }
 
     cmd.fb_id = fb->fb_id;
-    spinlock_release(&g_drm_lock);
-
-    if (!drm_copy_to_user((uintptr_t)user_cmd, &cmd, sizeof(cmd)))
+    if (!copy_to_user((uintptr_t)user_cmd, &cmd, sizeof(cmd))) {
+        remove_fb_locked(fb);
+        spinlock_release(&g_drm_lock);
         return -14;
+    }
+    spinlock_release(&g_drm_lock);
 
     return 0;
 }
 
-static int drm_ioctl_rm_fb(uint32_t *user_fb_id_ptr) {
-    if (!user_fb_id_ptr)
-        return -22;
+static void remove_fb_locked(drm_fb_t *fb) {
+    if (g_crtc.fb_id == fb->fb_id) clear_crtc();
+    drm_bo_unref_locked(drm_find_bo(fb->bo_handle));
+    memset(fb, 0, sizeof(*fb));
+}
 
-    uint32_t fb_id = 0;
-    if (!drm_copy_from_user(&fb_id, (uintptr_t)user_fb_id_ptr, sizeof(uint32_t)))
-        return -14;
-
-    if (fb_id == 0)
-        return -22;
-
+static int drm_ioctl_rm_fb(file_descriptor_t *file, uint32_t *user) {
+    uint32_t id;
+    if (!copy_from_user(&id, (uintptr_t)user, sizeof(id))) return -14;
+    drm_fb_t *fb = drm_find_fb(id);
+    if (!fb || fb->owner != file) return -22;
+    if (id == g_crtc.fb_id && disable_crtc()) return -5;
     spinlock_acquire(&g_drm_lock);
-    drm_fb_t *fb = drm_find_fb(fb_id);
-    if (!fb) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-
-    if (g_crtc.fb_id == fb->fb_id) {
-        g_crtc.fb_id = 0;
-    }
-    memset(fb, 0, sizeof(drm_fb_t));
-
+    remove_fb_locked(fb);
     spinlock_release(&g_drm_lock);
     return 0;
 }
 
-static int drm_ioctl_dirty_fb(struct drm_mode_fb_dirty_cmd *user_dirty) {
-    if (!user_dirty)
-        return -22;
-
-    struct drm_mode_fb_dirty_cmd kdirty;
-    if (!drm_copy_from_user(&kdirty, (uintptr_t)user_dirty, sizeof(kdirty)))
-        return -14;
-    struct drm_mode_fb_dirty_cmd *dirty = &kdirty;
-    static int s_dirty_log = 0;
-    if (s_dirty_log++ < 10) {
-        klog_info("DRM: dirty_fb called: fb_id=%u, clips=%u", dirty->fb_id, dirty->num_clips);
-    }
-    if (dirty->fb_id == 0) {
-        /* Probe call from Xorg modesetting driver (modesetCreateScreenResources).
-         * Must return 0 (success) so modesetting initializes damage tracking!
-         * Returning -EINVAL (-22) causes modesetting to permanently disable dirty updates.
-         */
-        return 0;
-    }
-
-    spinlock_acquire(&g_drm_lock);
-    drm_fb_t *fb = drm_find_fb(dirty->fb_id);
-    if (!fb) {
-        if (s_dirty_log <= 10) klog_warn("DRM: dirty_fb fb not found for %u", dirty->fb_id);
-        spinlock_release(&g_drm_lock);
-        return -2; /* -ENOENT (never return -EINVAL or modesetting disables dirty) */
-    }
-
-    drm_dumb_bo_t *bo = drm_find_bo(fb->bo_handle);
-    if (!bo || !bo->kernel_virt) {
-        if (s_dirty_log <= 10) klog_warn("DRM: dirty_fb bo not found for handle %u", fb->bo_handle);
-        spinlock_release(&g_drm_lock);
-        return -2; /* -ENOENT */
-    }
-
-    if (!drm_bo_matches_fb(fb, bo)) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-    /* Device submission and user clip copying are deliberately outside the
-     * DRM lock. The reference pins the BO until the backend is done. */
-    bo->refcount++;
-    spinlock_release(&g_drm_lock);
-
-    if (!bo->is_direct_vram) {
-        uint32_t bo_w = bo->width ? bo->width : fb_get_width();
-        uint32_t bo_h = bo->height ? bo->height : fb_get_height();
-        uint32_t bo_stride = bo->pitch ? (bo->pitch / 4) : fb_get_width();
-
-        if (dirty->num_clips == 0 || dirty->clips_ptr == 0) {
-            /* Blit full buffer to screen */
-            drm_blit_to_screen((const uint32_t *)bo->kernel_virt, bo_stride, 0, 0, bo_w, bo_h);
-        } else {
-            /* Blit clipped damage rectangles safely copied from user memory */
-            uint32_t num_clips = dirty->num_clips;
-            if (num_clips > 256) num_clips = 256;
-            struct drm_clip_rect clips_buf[16];
-            struct drm_clip_rect *clips = clips_buf;
-            bool allocated = false;
-            if (num_clips > 16) {
-                clips = (struct drm_clip_rect *)kmalloc(num_clips * sizeof(struct drm_clip_rect));
-                allocated = true;
+static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_cmd *user) {
+    struct drm_mode_fb_dirty_cmd d;
+    if (!copy_from_user(&d, (uintptr_t)user, sizeof(d))) return -14;
+    if (d.num_clips > 4096 || d.flags) return -22;
+    drm_fb_t *fb = drm_find_fb(d.fb_id);
+    if (!fb || fb->owner != file) return -22;
+    uint32_t left = 0, top = 0, right = fb->width, bottom = fb->height;
+    if (d.num_clips) {
+        left = fb->width;
+        top = fb->height;
+        right = bottom = 0;
+        for (uint32_t i = 0; i < d.num_clips;) {
+            struct drm_clip_rect clips[32];
+            uint32_t n = MIN(32U, d.num_clips - i);
+            if (d.clips_ptr > USER_ADDR_MAX || !copy_from_user(clips, d.clips_ptr + i * sizeof(*clips),
+                                                               n * sizeof(*clips))) return -14;
+            for (uint32_t j = 0; j < n; ++j) {
+                if (clips[j].x1 >= clips[j].x2 || clips[j].y1 >= clips[j].y2) continue;
+                left = MIN(left, clips[j].x1);
+                top = MIN(top, clips[j].y1);
+                right = MAX(right, clips[j].x2);
+                bottom = MAX(bottom, clips[j].y2);
             }
-            bool copy_ok = (clips != NULL) && drm_copy_from_user(clips, (uintptr_t)dirty->clips_ptr, num_clips * sizeof(struct drm_clip_rect));
-            if (copy_ok) {
-                for (uint32_t i = 0; i < num_clips; i++) {
-                    size_t x = clips[i].x1;
-                    size_t y = clips[i].y1;
-                    size_t w = (clips[i].x2 > clips[i].x1) ? (clips[i].x2 - clips[i].x1) : 0;
-                    size_t h = (clips[i].y2 > clips[i].y1) ? (clips[i].y2 - clips[i].y1) : 0;
-                    if (x < bo_w && y < bo_h && w > 0 && h > 0) {
-                        if (x + w > bo_w) w = bo_w - x;
-                        if (y + h > bo_h) h = bo_h - y;
-                        drm_blit_to_screen((const uint32_t *)bo->kernel_virt, bo_stride, x, y, w, h);
-                    }
-                }
-            } else {
-                /* If copy_from_user or allocation failed, fall back to full screen blit */
-                drm_blit_to_screen((const uint32_t *)bo->kernel_virt, bo_stride, 0, 0, bo_w, bo_h);
-            }
-            if (allocated) {
-                kfree(clips);
-            }
+            i += n;
         }
     }
-
+    /* Xorg probes DIRTYFB before its first modeset. Non-visible buffers
+     * already contain the updated pixels and need no scanout damage. */
+    if (!g_crtc.mode_valid || d.fb_id != g_crtc.fb_id) return 0;
+    left = MAX(left, g_crtc.x);
+    top = MAX(top, g_crtc.y);
+    right = MIN(right, g_crtc.x + g_crtc.mode.hdisplay);
+    bottom = MIN(bottom, g_crtc.y + g_crtc.mode.vdisplay);
+    if (left >= right || top >= bottom) return 0;
+    spinlock_acquire(&g_drm_lock);
+    drm_dumb_bo_t *bo = drm_find_bo(fb->bo_handle);
+    if (!viewport_valid(fb, bo, &g_crtc)) {
+        spinlock_release(&g_drm_lock);
+        return -22;
+    }
+    if (bo->is_3d && virtio_gpu_is_active()) {
+        spinlock_release(&g_drm_lock);
+        drm_crtc_state_t state = g_crtc;
+        return commit_crtc(file, &state, true);
+    }
+    bo->refcount++;
+    spinlock_release(&g_drm_lock);
+    size_t stride = fb->pitch / 4;
+    const uint32_t *src = (const uint32_t *)bo->kernel_virt + g_crtc.y * stride + g_crtc.x;
+    if (!bo->is_direct_vram)
+        drm_blit_to_screen(src, stride, left - g_crtc.x, top - g_crtc.y, right - left, bottom - top);
     spinlock_acquire(&g_drm_lock);
     drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
     return 0;
 }
 
-static void drm_queue_event_locked(uint32_t event_type, uint32_t crtc_id, uint64_t user_data) {
-    if (g_drm_events.count >= DRM_MAX_EVENTS) {
-        g_drm_events.head = (g_drm_events.head + 1) % DRM_MAX_EVENTS;
-        g_drm_events.count--;
-    }
+/* Event producers are serialized by kms_lock. Reserve before touching the
+ * device: a full queue must never evict an earlier successful completion. */
+static int reserve_event(file_descriptor_t *file) {
+    drm_event_queue_t *queue = &client(file)->queue;
+    spinlock_acquire(&g_drm_lock);
+    bool full = queue->count == DRM_MAX_EVENTS;
+    spinlock_release(&g_drm_lock);
+    return full ? -16 : 0;
+}
 
+static void drm_queue_event_locked(drm_event_queue_t *queue, uint32_t event_type, uint32_t crtc_id, uint64_t user_data) {
     uint64_t now_ns = rtc_get_monotonic_ns();
     uint32_t sec = (uint32_t)(now_ns / 1000000000ULL);
     uint32_t usec = (uint32_t)((now_ns % 1000000000ULL) / 1000);
 
-    struct drm_event_vblank *ev = &g_drm_events.events[g_drm_events.tail];
+    struct drm_event_vblank *ev = &queue->events[queue->tail];
     ev->base.type = event_type;
     ev->base.length = sizeof(struct drm_event_vblank);
     ev->user_data = user_data;
@@ -1065,80 +1036,43 @@ static void drm_queue_event_locked(uint32_t event_type, uint32_t crtc_id, uint64
     ev->sequence = g_vblank_sequence++;
     ev->crtc_id = crtc_id;
 
-    g_drm_events.tail = (g_drm_events.tail + 1) % DRM_MAX_EVENTS;
-    g_drm_events.count++;
+    queue->tail = (queue->tail + 1) % DRM_MAX_EVENTS;
+    queue->count++;
 }
 
-static int drm_ioctl_page_flip(struct drm_mode_crtc_page_flip *user_flip) {
-    if (!user_flip)
-        return -22;
-
-    struct drm_mode_crtc_page_flip kflip;
-    if (!drm_copy_from_user(&kflip, (uintptr_t)user_flip, sizeof(kflip)))
-        return -14;
-    struct drm_mode_crtc_page_flip *flip = &kflip;
-    if (flip->crtc_id == 0 || flip->fb_id == 0)
-        return -22;
-
-    spinlock_acquire(&g_drm_lock);
-    if (flip->crtc_id != g_crtc.crtc_id) {
+static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_page_flip *user) {
+    struct drm_mode_crtc_page_flip flip;
+    if (!copy_from_user(&flip, (uintptr_t)user, sizeof(flip))) return -14;
+    if (!g_crtc.mode_valid || !g_crtc.fb_id || flip.crtc_id != g_crtc.crtc_id || flip.reserved ||
+        (flip.flags & ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC))) return -22;
+    bool event = flip.flags & DRM_MODE_PAGE_FLIP_EVENT;
+    int ret = event ? reserve_event(file) : 0;
+    if (ret) return ret;
+    drm_crtc_state_t state = g_crtc;
+    state.fb_id = flip.fb_id;
+    ret = commit_crtc(file, &state, true);
+    if (!ret && event) {
+        spinlock_acquire(&g_drm_lock);
+        drm_queue_event_locked(&client(file)->queue, DRM_EVENT_FLIP_COMPLETE, flip.crtc_id, flip.user_data);
         spinlock_release(&g_drm_lock);
-        return -22;
+        vfs_poll_notify(file->node, POLLIN | POLLRDNORM);
     }
-    drm_fb_t *fb = drm_find_fb(flip->fb_id);
-    if (!fb) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-
-    drm_dumb_bo_t *bo = drm_find_bo(fb->bo_handle);
-    if (!bo || !bo->kernel_virt) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-    if (!drm_bo_matches_fb(fb, bo) || !drm_mode_supported(&g_crtc.mode, fb->width, fb->height)) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-    bo->refcount++;
-    spinlock_release(&g_drm_lock);
-
-    /* If i915 hardware GTT scanout is active, update device state */
-    int ret = 0;
-    if (i915_is_active() && bo->i915_gtt_offset) {
-        ret = i915_display_page_flip(i915_get_device(), (uint32_t)bo->i915_gtt_offset);
-    }
-    if (!bo->is_direct_vram) {
-        drm_blit_to_screen((const uint32_t *)bo->kernel_virt, fb->pitch / 4, 0, 0, fb->width, fb->height);
-    }
-
-    bool wake = false;
-    spinlock_acquire(&g_drm_lock);
-    if (!ret) {
-        g_crtc.fb_id = flip->fb_id;
-        if (flip->flags & DRM_MODE_PAGE_FLIP_EVENT) {
-            drm_queue_event_locked(DRM_EVENT_FLIP_COMPLETE, flip->crtc_id, flip->user_data);
-            wake = true;
-        }
-    }
-    drm_bo_unref_locked(bo);
-    spinlock_release(&g_drm_lock);
-    if (wake)
-        drm_wake_pollers();
     return ret;
 }
 
-static int drm_ioctl_wait_vblank(union drm_wait_vblank *user_vbl) {
+static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank *user_vbl) {
     if (!user_vbl)
         return -22;
 
     union drm_wait_vblank vbl;
-    if (!drm_copy_from_user(&vbl, (uintptr_t)user_vbl, sizeof(vbl)))
+    if (!copy_from_user(&vbl, (uintptr_t)user_vbl, sizeof(vbl)))
         return -14;
 
     uint64_t now_ns = rtc_get_monotonic_ns();
     uint32_t seq_base = (uint32_t)(now_ns / 16666667ULL); /* ~60 Hz synthetic monotonic vblank */
     bool send_event = (vbl.request.type & _DRM_VBLANK_EVENT) != 0;
+    int ret = send_event ? reserve_event(file) : 0;
+    if (ret) return ret;
     unsigned int req_seq = vbl.request.sequence;
     uint64_t user_data = (uint64_t)vbl.request.signal;
 
@@ -1152,17 +1086,17 @@ static int drm_ioctl_wait_vblank(union drm_wait_vblank *user_vbl) {
 
     uint32_t out_seq = g_vblank_sequence;
     if (send_event)
-        drm_queue_event_locked(DRM_EVENT_VBLANK, g_crtc.crtc_id, user_data);
+        drm_queue_event_locked(&client(file)->queue, DRM_EVENT_VBLANK, g_crtc.crtc_id, user_data);
     spinlock_release(&g_drm_lock);
 
     if (send_event)
-        drm_wake_pollers();
+        vfs_poll_notify(file->node, POLLIN | POLLRDNORM);
 
     vbl.reply.type = vbl.request.type;
     vbl.reply.sequence = out_seq;
     vbl.reply.tval_sec = (long)(now_ns / 1000000000ULL);
     vbl.reply.tval_usec = (long)((now_ns % 1000000000ULL) / 1000ULL);
-    if (!drm_copy_to_user((uintptr_t)user_vbl, &vbl, sizeof(vbl)))
+    if (!copy_to_user((uintptr_t)user_vbl, &vbl, sizeof(vbl)))
         return -14;
     return 0;
 }
@@ -1172,21 +1106,21 @@ static int drm_ioctl_get_plane_res(struct drm_mode_get_plane_res *user_res) {
         return -22;
 
     struct drm_mode_get_plane_res res;
-    if (!drm_copy_from_user(&res, (uintptr_t)user_res, sizeof(res)))
+    if (!copy_from_user(&res, (uintptr_t)user_res, sizeof(res)))
         return -14;
 
     if (res.count_planes == 0 || res.plane_id_ptr == 0) {
         res.count_planes = 1;
-        if (!drm_copy_to_user((uintptr_t)user_res, &res, sizeof(res)))
+        if (!copy_to_user((uintptr_t)user_res, &res, sizeof(res)))
             return -14;
         return 0;
     }
 
     uint32_t plane_id = 1;
     res.count_planes = 1;
-    if (!drm_copy_to_user((uintptr_t)res.plane_id_ptr, &plane_id, sizeof(uint32_t)))
+    if (!copy_to_user((uintptr_t)res.plane_id_ptr, &plane_id, sizeof(uint32_t)))
         return -14;
-    if (!drm_copy_to_user((uintptr_t)user_res, &res, sizeof(res)))
+    if (!copy_to_user((uintptr_t)user_res, &res, sizeof(res)))
         return -14;
     return 0;
 }
@@ -1196,7 +1130,7 @@ static int drm_ioctl_get_plane(struct drm_mode_get_plane *user_p) {
         return -22;
 
     struct drm_mode_get_plane p;
-    if (!drm_copy_from_user(&p, (uintptr_t)user_p, sizeof(p)))
+    if (!copy_from_user(&p, (uintptr_t)user_p, sizeof(p)))
         return -14;
 
     p.plane_id = 1;
@@ -1205,79 +1139,46 @@ static int drm_ioctl_get_plane(struct drm_mode_get_plane *user_p) {
     p.possible_crtcs = 1;
     p.gamma_size = 0;
 
-    if (p.count_format_types == 0 || p.format_type_ptr == 0) {
+    if (p.count_format_types < 2) {
         p.count_format_types = 2;
-        if (!drm_copy_to_user((uintptr_t)user_p, &p, sizeof(p)))
+        if (!copy_to_user((uintptr_t)user_p, &p, sizeof(p)))
             return -14;
         return 0;
     }
 
     uint32_t formats[2] = {DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888};
     p.count_format_types = 2;
-    if (!drm_copy_to_user((uintptr_t)p.format_type_ptr, formats, sizeof(formats)))
+    if (!copy_to_user((uintptr_t)p.format_type_ptr, formats, sizeof(formats)))
         return -14;
-    if (!drm_copy_to_user((uintptr_t)user_p, &p, sizeof(p)))
+    if (!copy_to_user((uintptr_t)user_p, &p, sizeof(p)))
         return -14;
     return 0;
 }
 
-static int drm_ioctl_set_plane(struct drm_mode_set_plane *user_plane) {
-    if (!user_plane)
-        return -22;
-
-    struct drm_mode_set_plane kplane;
-    if (!drm_copy_from_user(&kplane, (uintptr_t)user_plane, sizeof(kplane)))
-        return -14;
-    struct drm_mode_set_plane *plane = &kplane;
-
-    spinlock_acquire(&g_drm_lock);
-
-    if (plane->fb_id != 0) {
-        drm_fb_t *fb = drm_find_fb(plane->fb_id);
-        if (!fb) {
-            spinlock_release(&g_drm_lock);
-            return -22;
-        }
-
-        g_crtc.fb_id = plane->fb_id;
-        g_crtc.x = plane->crtc_x;
-        g_crtc.y = plane->crtc_y;
-
-        fb_set_graphics_mode(true);
-
-        drm_dumb_bo_t *bo = drm_find_bo(fb->bo_handle);
-        if (bo && bo->kernel_virt) {
-            if (!bo->is_direct_vram) {
-                uint32_t src_w = plane->src_w >> 16;
-                uint32_t src_h = plane->src_h >> 16;
-                if (src_w == 0) src_w = bo->width;
-                if (src_h == 0) src_h = bo->height;
-
-                uint32_t crtc_w = plane->crtc_w ? plane->crtc_w : src_w;
-                uint32_t crtc_h = plane->crtc_h ? plane->crtc_h : src_h;
-
-                uint32_t plane_stride = bo->pitch ? (bo->pitch / 4) : fb_get_width();
-                drm_blit_to_screen((const uint32_t *)bo->kernel_virt, plane_stride,
-                                   plane->crtc_x, plane->crtc_y,
-                                   crtc_w, crtc_h);
-            }
-        }
-    } else {
-        g_crtc.fb_id = 0;
-    }
-
-    spinlock_release(&g_drm_lock);
-    return 0;
+static int drm_ioctl_set_plane(file_descriptor_t *file, struct drm_mode_set_plane *user) {
+    struct drm_mode_set_plane plane;
+    if (!copy_from_user(&plane, (uintptr_t)user, sizeof(plane))) return -14;
+    if (plane.plane_id != 1) return -22;
+    if (!plane.fb_id) return disable_crtc();
+    if (!g_crtc.mode_valid || plane.crtc_id != g_crtc.crtc_id || plane.crtc_x || plane.crtc_y ||
+        plane.crtc_w != g_crtc.mode.hdisplay || plane.crtc_h != g_crtc.mode.vdisplay ||
+        plane.src_w != plane.crtc_w << 16 || plane.src_h != plane.crtc_h << 16 ||
+        ((plane.src_x | plane.src_y) & 0xffff)) return -22;
+    drm_crtc_state_t state = g_crtc;
+    state.fb_id = plane.fb_id;
+    state.x = plane.src_x >> 16;
+    state.y = plane.src_y >> 16;
+    return commit_crtc(file, &state, false);
 }
 
 static int drm_ioctl_obj_get_properties(struct drm_mode_obj_get_properties *user_p) {
     if (!user_p)
         return -22;
     struct drm_mode_obj_get_properties p;
-    if (!drm_copy_from_user(&p, (uintptr_t)user_p, sizeof(p)))
+    if (!copy_from_user(&p, (uintptr_t)user_p, sizeof(p)))
         return -14;
     p.count_props = 0;
-    if (!drm_copy_to_user((uintptr_t)user_p, &p, sizeof(p)))
+    if (!copy_to_user((uintptr_t)user_p, &p, sizeof(p)))
         return -14;
     return 0;
 }
@@ -1301,12 +1202,6 @@ static int drm_ioctl_cursor2(struct drm_mode_cursor2 *c) {
     return -6;
 }
 
-static int drm_ioctl_atomic(struct drm_mode_atomic *atom) {
-    if (!atom)
-        return -22;
-    return 0;
-}
-
 #define DRM_MAX_BLOBS 64
 
 typedef struct {
@@ -1324,7 +1219,7 @@ static int drm_ioctl_create_blob(struct drm_mode_create_blob *user_blob) {
         return -22;
 
     struct drm_mode_create_blob blob;
-    if (!drm_copy_from_user(&blob, (uintptr_t)user_blob, sizeof(blob)))
+    if (!copy_from_user(&blob, (uintptr_t)user_blob, sizeof(blob)))
         return -14;
 
     if (blob.length == 0 || blob.data == 0)
@@ -1349,7 +1244,7 @@ static int drm_ioctl_create_blob(struct drm_mode_create_blob *user_blob) {
         return -12;
     }
 
-    if (!drm_copy_from_user(kdata, (uintptr_t)blob.data, blob.length)) {
+    if (!copy_from_user(kdata, (uintptr_t)blob.data, blob.length)) {
         kfree(kdata);
         spinlock_release(&g_drm_lock);
         return -14;
@@ -1363,7 +1258,7 @@ static int drm_ioctl_create_blob(struct drm_mode_create_blob *user_blob) {
 
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_blob, &blob, sizeof(blob)))
+    if (!copy_to_user((uintptr_t)user_blob, &blob, sizeof(blob)))
         return -14;
     return 0;
 }
@@ -1373,7 +1268,7 @@ static int drm_ioctl_get_prop_blob(struct drm_mode_get_blob *user_blob) {
         return -22;
 
     struct drm_mode_get_blob blob;
-    if (!drm_copy_from_user(&blob, (uintptr_t)user_blob, sizeof(blob)))
+    if (!copy_from_user(&blob, (uintptr_t)user_blob, sizeof(blob)))
         return -14;
 
     if (blob.blob_id == 0)
@@ -1393,7 +1288,7 @@ static int drm_ioctl_get_prop_blob(struct drm_mode_get_blob *user_blob) {
     }
 
     if (blob.data != 0 && blob.length >= found->length) {
-        if (!drm_copy_to_user((uintptr_t)blob.data, found->data, found->length)) {
+        if (!copy_to_user((uintptr_t)blob.data, found->data, found->length)) {
             spinlock_release(&g_drm_lock);
             return -14;
         }
@@ -1401,7 +1296,7 @@ static int drm_ioctl_get_prop_blob(struct drm_mode_get_blob *user_blob) {
     blob.length = found->length;
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_blob, &blob, sizeof(blob)))
+    if (!copy_to_user((uintptr_t)user_blob, &blob, sizeof(blob)))
         return -14;
     return 0;
 }
@@ -1411,7 +1306,7 @@ static int drm_ioctl_destroy_blob(struct drm_mode_destroy_blob *user_blob) {
         return -22;
 
     struct drm_mode_destroy_blob blob;
-    if (!drm_copy_from_user(&blob, (uintptr_t)user_blob, sizeof(blob)))
+    if (!copy_from_user(&blob, (uintptr_t)user_blob, sizeof(blob)))
         return -14;
 
     if (blob.blob_id == 0)
@@ -1469,29 +1364,33 @@ static int drm_ioctl_revoke_lease(struct drm_mode_revoke_lease *lease) {
     return -38; /* ENOSYS */
 }
 
-ssize_t drm_read(void *buffer, size_t size) {
-    if (!buffer || size < sizeof(struct drm_event_vblank))
-        return -22;
-
+ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size) {
+    if (size < sizeof(struct drm_event_vblank)) return -22;
     spinlock_acquire(&g_drm_lock);
-    if (g_drm_events.count == 0) {
+    drm_client_t *c = client(file);
+    drm_event_queue_t *queue = c ? &c->queue : NULL;
+    if (!queue || !queue->count) {
         spinlock_release(&g_drm_lock);
-        return -11; /* EAGAIN */
+        return -11;
     }
-
-    struct drm_event_vblank ev = g_drm_events.events[g_drm_events.head];
-    g_drm_events.head = (g_drm_events.head + 1) % DRM_MAX_EVENTS;
-    g_drm_events.count--;
-    spinlock_release(&g_drm_lock);
-
-    if (!drm_copy_to_user((uintptr_t)buffer, &ev, sizeof(struct drm_event_vblank)))
+    struct drm_event_vblank *ev = &queue->events[queue->head];
+    if (!copy_to_user((uintptr_t)buffer, ev, sizeof(*ev))) {
+        spinlock_release(&g_drm_lock);
         return -14;
-
-    return (ssize_t)sizeof(struct drm_event_vblank);
+    }
+    queue->head = (queue->head + 1) % DRM_MAX_EVENTS;
+    queue->count--;
+    spinlock_release(&g_drm_lock);
+    return sizeof(*ev);
 }
 
-bool drm_has_events(void) {
-    return g_drm_events.count > 0;
+short drm_poll(file_descriptor_t *file, short events) {
+    spinlock_acquire(&g_drm_lock);
+    drm_client_t *c = client(file);
+    drm_event_queue_t *queue = c ? &c->queue : NULL;
+    bool ready = queue && queue->count;
+    spinlock_release(&g_drm_lock);
+    return events & (POLLOUT | POLLWRNORM | (ready ? POLLIN | POLLRDNORM : 0));
 }
 
 /* ==============================================================================
@@ -1611,7 +1510,7 @@ static int drm_ioctl_prime_handle_to_fd(struct drm_prime_handle *user_req) {
         return -22;
 
     struct drm_prime_handle req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.handle == 0)
@@ -1661,46 +1560,43 @@ static int drm_ioctl_prime_handle_to_fd(struct drm_prime_handle *user_req) {
 
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
+    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
         return -14;
 
     return 0;
 }
 
-static int drm_ioctl_prime_fd_to_handle(struct drm_prime_handle *user_req) {
+static int drm_ioctl_prime_fd_to_handle(file_descriptor_t *file, struct drm_prime_handle *user_req) {
     if (!user_req)
         return -22;
 
     struct drm_prime_handle req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.fd < 0)
         return -22;
 
     process_t *proc = sched_get_current_process();
-    if (!proc || req.fd >= MAX_FD || !proc->fds[req.fd])
-        return -9; /* EBADF */
-
-    file_descriptor_t *fdesc = proc->fds[req.fd];
-    if (!fdesc->node || fdesc->node->ops != &g_dmabuf_ops || !fdesc->node->device_data)
-        return -22; /* EINVAL */
-
-    spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = (drm_dumb_bo_t *)fdesc->node->device_data;
-    if (!bo || !bo->allocated) {
+    if (!proc || req.fd >= MAX_FD) return -9;
+    file_descriptor_t *fd = fd_get(proc, req.fd);
+    if (!fd) return -9;
+    int ret = -22;
+    if (drm_is_dmabuf_node(fd->node)) {
+        spinlock_acquire(&g_drm_lock);
+        drm_dumb_bo_t *bo = fd->node->device_data;
+        if (bo && bo->allocated && bo->handle) {
+            req.handle = bo->handle;
+            ret = copy_to_user((uintptr_t)user_req, &req, sizeof(req)) ? 0 : -14;
+            if (!ret && !client(file)->handles[bo - g_dumb_buffers]) {
+                client(file)->handles[bo - g_dumb_buffers] = true;
+                bo->refcount++;
+            }
+        }
         spinlock_release(&g_drm_lock);
-        return -22;
     }
-
-    bo->refcount++;
-    req.handle = bo->handle;
-    spinlock_release(&g_drm_lock);
-
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
-        return -14;
-
-    return 0;
+    fd_release(fd);
+    return ret;
 }
 
 /* ==============================================================================
@@ -1722,7 +1618,7 @@ static int drm_ioctl_syncobj_create(struct drm_syncobj_create *user_req) {
         return -22;
 
     struct drm_syncobj_create req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     spinlock_acquire(&g_drm_lock);
@@ -1745,7 +1641,7 @@ static int drm_ioctl_syncobj_create(struct drm_syncobj_create *user_req) {
     req.handle = so->handle;
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
+    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
         return -14;
 
     return 0;
@@ -1756,7 +1652,7 @@ static int drm_ioctl_syncobj_destroy(struct drm_syncobj_destroy *user_req) {
         return -22;
 
     struct drm_syncobj_destroy req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.handle == 0)
@@ -1779,14 +1675,14 @@ static int drm_ioctl_syncobj_wait(struct drm_syncobj_wait *user_req) {
         return -22;
 
     struct drm_syncobj_wait req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.handles == 0 || req.count_handles == 0 || req.count_handles > 64)
         return -22;
 
     uint32_t handles[64];
-    if (!drm_copy_from_user(handles, (uintptr_t)req.handles, sizeof(uint32_t) * req.count_handles))
+    if (!copy_from_user(handles, (uintptr_t)req.handles, sizeof(uint32_t) * req.count_handles))
         return -14; /* EFAULT */
 
     bool wait_all = (req.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL) != 0;
@@ -1816,7 +1712,7 @@ static int drm_ioctl_syncobj_wait(struct drm_syncobj_wait *user_req) {
         if (satisfied) {
             req.first_signaled = first_ready;
             spinlock_release(&g_drm_lock);
-            drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req));
+            copy_to_user((uintptr_t)user_req, &req, sizeof(req));
             return 0;
         }
 
@@ -1866,7 +1762,7 @@ static int drm_ioctl_syncobj_handle_to_fd(struct drm_syncobj_handle *user_req) {
         return -22;
 
     struct drm_syncobj_handle req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.handle == 0)
@@ -1912,7 +1808,7 @@ static int drm_ioctl_syncobj_handle_to_fd(struct drm_syncobj_handle *user_req) {
 
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
+    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
         return -14;
 
     return 0;
@@ -1923,7 +1819,7 @@ static int drm_ioctl_syncobj_fd_to_handle(struct drm_syncobj_handle *user_req) {
         return -22;
 
     struct drm_syncobj_handle req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.fd < 0)
@@ -1947,7 +1843,7 @@ static int drm_ioctl_syncobj_fd_to_handle(struct drm_syncobj_handle *user_req) {
     req.handle = so->handle;
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
+    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
         return -14;
 
     return 0;
@@ -1962,7 +1858,7 @@ static int drm_ioctl_virtgpu_map(struct drm_virtgpu_map *user_req) {
         return -22;
 
     struct drm_virtgpu_map req;
-    if (!drm_copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
+    if (!copy_from_user(&req, (uintptr_t)user_req, sizeof(req)))
         return -14;
 
     if (req.handle == 0)
@@ -1978,7 +1874,7 @@ static int drm_ioctl_virtgpu_map(struct drm_virtgpu_map *user_req) {
     req.offset = bo->mmap_offset;
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
+    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
         return -14;
 
     return 0;
@@ -1989,7 +1885,7 @@ static int drm_ioctl_virtgpu_getparam(struct drm_virtgpu_getparam *param) {
         return -22;
 
     struct drm_virtgpu_getparam kparam;
-    if (!drm_copy_from_user(&kparam, (uintptr_t)param, sizeof(kparam)))
+    if (!copy_from_user(&kparam, (uintptr_t)param, sizeof(kparam)))
         return -14;
 
     int value = 0;
@@ -2015,18 +1911,18 @@ static int drm_ioctl_virtgpu_getparam(struct drm_virtgpu_getparam *param) {
     }
 
     uint64_t val64 = (uint64_t)value;
-    if (!drm_copy_to_user((uintptr_t)kparam.value, &val64, sizeof(uint64_t)))
+    if (!copy_to_user((uintptr_t)kparam.value, &val64, sizeof(uint64_t)))
         return -14; /* EFAULT */
 
     return 0;
 }
 
-static int drm_ioctl_virtgpu_resource_create(struct drm_virtgpu_resource_create *user_rc) {
+static int drm_ioctl_virtgpu_resource_create(file_descriptor_t *file, struct drm_virtgpu_resource_create *user_rc) {
     if (!user_rc)
         return -22;
 
     struct drm_virtgpu_resource_create rc;
-    if (!drm_copy_from_user(&rc, (uintptr_t)user_rc, sizeof(rc)))
+    if (!copy_from_user(&rc, (uintptr_t)user_rc, sizeof(rc)))
         return -14;
 
     if (rc.width == 0) rc.width = 1;
@@ -2079,6 +1975,12 @@ static int drm_ioctl_virtgpu_resource_create(struct drm_virtgpu_resource_create 
     bo->size = size;
     bo->num_pages = num_pages;
     bo->phys_pages = (uintptr_t *)kmalloc(sizeof(uintptr_t) * num_pages);
+    if (!bo->phys_pages) {
+        if (!bo->is_direct_vram) pmm_free_pages(phys, num_pages);
+        memset(bo, 0, sizeof(*bo));
+        spinlock_release(&g_drm_lock);
+        return -12;
+    }
     for (size_t i = 0; i < num_pages; i++) {
         bo->phys_pages[i] = phys + (i * PAGE_SIZE);
     }
@@ -2090,23 +1992,27 @@ static int drm_ioctl_virtgpu_resource_create(struct drm_virtgpu_resource_create 
     bo->hw_res_handle = res_id;
     bo->is_3d = virtio_gpu_has_virgl();
 
-    if (virtio_gpu_has_virgl()) {
-        virtio_gpu_create_3d_resource(res_id, rc.target, rc.format, rc.bind,
-                                      rc.width, rc.height, rc.depth, rc.array_size,
-                                      rc.last_level, rc.nr_samples, rc.flags,
-                                      phys, size);
-    }
-
     rc.res_handle = res_id;
     rc.bo_handle = bo->handle;
     rc.size = (uint32_t)size;
-
+    bo->handle = 0;
     spinlock_release(&g_drm_lock);
-
-    if (!drm_copy_to_user((uintptr_t)user_rc, &rc, sizeof(rc)))
-        return -14;
-
-    return 0;
+    int ret = bo->is_3d ? virtio_gpu_create_3d_resource(res_id, rc.target, rc.format, rc.bind,
+                            rc.width, rc.height, rc.depth, rc.array_size, rc.last_level,
+                            rc.nr_samples, rc.flags, phys, size) : 0;
+    spinlock_acquire(&g_drm_lock);
+    if (ret) {
+        bo->is_3d = ret == -16; /* retry unconfirmed retirement before freeing */
+        drm_bo_unref_locked(bo);
+    } else {
+        bo->handle = rc.bo_handle;
+        if (!copy_to_user((uintptr_t)user_rc, &rc, sizeof(rc))) {
+            drm_bo_unref_locked(bo);
+            ret = -14;
+        } else client(file)->handles[bo - g_dumb_buffers] = true;
+    }
+    spinlock_release(&g_drm_lock);
+    return ret;
 }
 
 static int drm_ioctl_virtgpu_resource_info(struct drm_virtgpu_resource_info *user_ri) {
@@ -2114,7 +2020,7 @@ static int drm_ioctl_virtgpu_resource_info(struct drm_virtgpu_resource_info *use
         return -22;
 
     struct drm_virtgpu_resource_info ri;
-    if (!drm_copy_from_user(&ri, (uintptr_t)user_ri, sizeof(ri)))
+    if (!copy_from_user(&ri, (uintptr_t)user_ri, sizeof(ri)))
         return -14;
 
     if (ri.bo_handle == 0)
@@ -2132,7 +2038,7 @@ static int drm_ioctl_virtgpu_resource_info(struct drm_virtgpu_resource_info *use
     ri.blob_mem = 0;
     spinlock_release(&g_drm_lock);
 
-    if (!drm_copy_to_user((uintptr_t)user_ri, &ri, sizeof(ri)))
+    if (!copy_to_user((uintptr_t)user_ri, &ri, sizeof(ri)))
         return -14;
 
     return 0;
@@ -2143,7 +2049,7 @@ static int drm_ioctl_virtgpu_transfer_to_host(struct drm_virtgpu_3d_transfer_to_
         return -22;
 
     struct drm_virtgpu_3d_transfer_to_host args;
-    if (!drm_copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
+    if (!copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
         return -14;
 
     if (args.bo_handle == 0)
@@ -2185,7 +2091,7 @@ static int drm_ioctl_virtgpu_transfer_from_host(struct drm_virtgpu_3d_transfer_f
         return -22;
 
     struct drm_virtgpu_3d_transfer_from_host args;
-    if (!drm_copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
+    if (!copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
         return -14;
 
     if (args.bo_handle == 0)
@@ -2223,7 +2129,7 @@ static int drm_ioctl_virtgpu_execbuffer(struct drm_virtgpu_execbuffer *user_exbu
         return -22;
 
     struct drm_virtgpu_execbuffer exbuf;
-    if (!drm_copy_from_user(&exbuf, (uintptr_t)user_exbuf, sizeof(exbuf)))
+    if (!copy_from_user(&exbuf, (uintptr_t)user_exbuf, sizeof(exbuf)))
         return -14;
 
     if (exbuf.size == 0 || exbuf.command == 0)
@@ -2239,7 +2145,7 @@ static int drm_ioctl_virtgpu_execbuffer(struct drm_virtgpu_execbuffer *user_exbu
     if (!kcmd)
         return -12; /* ENOMEM */
 
-    if (!drm_copy_from_user(kcmd, (uintptr_t)exbuf.command, exbuf.size)) {
+    if (!copy_from_user(kcmd, (uintptr_t)exbuf.command, exbuf.size)) {
         kfree(kcmd);
         return -14; /* EFAULT */
     }
@@ -2253,7 +2159,7 @@ static int drm_ioctl_virtgpu_execbuffer(struct drm_virtgpu_execbuffer *user_exbu
 
     if (exbuf.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
         exbuf.fence_fd = -1;
-        drm_copy_to_user((uintptr_t)user_exbuf, &exbuf, sizeof(exbuf));
+        copy_to_user((uintptr_t)user_exbuf, &exbuf, sizeof(exbuf));
     }
 
     return 0;
@@ -2264,7 +2170,7 @@ static int drm_ioctl_virtgpu_wait(struct drm_virtgpu_3d_wait *user_args) {
         return -22;
 
     struct drm_virtgpu_3d_wait args;
-    if (!drm_copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
+    if (!copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
         return -14;
 
     if (args.handle == 0)
@@ -2285,7 +2191,7 @@ static int drm_ioctl_virtgpu_get_caps(struct drm_virtgpu_get_caps *user_args) {
         return -22;
 
     struct drm_virtgpu_get_caps args;
-    if (!drm_copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
+    if (!copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
         return -14;
 
     if (args.size == 0 || args.addr == 0)
@@ -2304,7 +2210,7 @@ static int drm_ioctl_virtgpu_get_caps(struct drm_virtgpu_get_caps *user_args) {
         return -22;
     }
 
-    if (!drm_copy_to_user((uintptr_t)args.addr, kbuf, (size_t)ret_size)) {
+    if (!copy_to_user((uintptr_t)args.addr, kbuf, (size_t)ret_size)) {
         kfree(kbuf);
         return -14; /* EFAULT */
     }
@@ -2322,7 +2228,17 @@ static int drm_ioctl_virtgpu_context_init(struct drm_virtgpu_context_init *args)
  * DRM Ioctl Dispatchers
  * ============================================================================== */
 
-int drm_ioctl(uint64_t request, void *argp) {
+static void release_display(file_descriptor_t *file) {
+    if (g_master != file) return;
+    g_master = NULL;
+    spinlock_acquire(&g_drm_lock);
+    clear_crtc();
+    spinlock_release(&g_drm_lock);
+    if (g_virtual && virtio_gpu_is_active()) virtio_gpu_resume_console();
+    fb_set_graphics_mode(false);
+}
+
+static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
     if (!g_drm_initialized) {
         drm_init();
     }
@@ -2334,17 +2250,20 @@ int drm_ioctl(uint64_t request, void *argp) {
     case DRM_IOCTL_GET_CAP:
         return drm_ioctl_get_cap((struct drm_get_cap *)argp);
 
-    case DRM_IOCTL_SET_CLIENT_CAP:
-        return 0;
-
+    case DRM_IOCTL_SET_CLIENT_CAP: {
+        struct drm_set_client_cap cap;
+        if (!copy_from_user(&cap, (uintptr_t)argp, sizeof(cap))) return -14;
+        /* Legacy KMS only: do not let modesetting select atomic commits. */
+        return (cap.capability == 1 || cap.capability == 2) && cap.value <= 1 ? 0 : -22;
+    }
     case DRM_IOCTL_SET_MASTER:
-        g_drm_master_pid = sched_get_current_process() ? sched_get_current_process()->pid : 0;
+        if (g_master && g_master != file) return -16;
+        g_master = file;
         fb_set_graphics_mode(true);
         return 0;
 
     case DRM_IOCTL_DROP_MASTER:
-        g_drm_master_pid = 0;
-        fb_set_graphics_mode(false);
+        release_display(file);
         return 0;
 
     case DRM_IOCTL_MODE_GETRESOURCES:
@@ -2360,43 +2279,44 @@ int drm_ioctl(uint64_t request, void *argp) {
         return drm_ioctl_get_crtc((struct drm_mode_crtc *)argp);
 
     case DRM_IOCTL_MODE_SETCRTC:
-        return drm_ioctl_set_crtc((struct drm_mode_crtc *)argp);
+        return drm_ioctl_set_crtc(file, (struct drm_mode_crtc *)argp);
 
     case DRM_IOCTL_MODE_CREATE_DUMB:
-        return drm_ioctl_create_dumb((struct drm_mode_create_dumb *)argp);
+        return drm_ioctl_create_dumb(file, (struct drm_mode_create_dumb *)argp);
 
     case DRM_IOCTL_MODE_MAP_DUMB:
         return drm_ioctl_map_dumb((struct drm_mode_map_dumb *)argp);
 
     case DRM_IOCTL_MODE_DESTROY_DUMB:
-        return drm_ioctl_destroy_dumb((struct drm_mode_destroy_dumb *)argp);
-
-    case DRM_IOCTL_GEM_CLOSE:
-        return drm_ioctl_gem_close((struct drm_gem_close *)argp);
+    case DRM_IOCTL_GEM_CLOSE: {
+        uint32_t handle;
+        if (!copy_from_user(&handle, (uintptr_t)argp, sizeof(handle))) return -14;
+        return close_handle(file, handle);
+    }
 
     case DRM_IOCTL_MODE_ADDFB:
-        return drm_ioctl_add_fb((struct drm_mode_fb_cmd *)argp);
+        return drm_ioctl_add_fb(file, (struct drm_mode_fb_cmd *)argp);
 
     case DRM_IOCTL_MODE_ADDFB2:
-        return drm_ioctl_add_fb2((struct drm_mode_fb_cmd2 *)argp);
+        return drm_ioctl_add_fb2(file, (struct drm_mode_fb_cmd2 *)argp);
 
     case DRM_IOCTL_MODE_RMFB:
-        return drm_ioctl_rm_fb((uint32_t *)argp);
+        return drm_ioctl_rm_fb(file, (uint32_t *)argp);
 
     case DRM_IOCTL_MODE_PAGE_FLIP:
-        return drm_ioctl_page_flip((struct drm_mode_crtc_page_flip *)argp);
+        return drm_ioctl_page_flip(file, (struct drm_mode_crtc_page_flip *)argp);
 
     case DRM_IOCTL_MODE_DIRTYFB:
-        return drm_ioctl_dirty_fb((struct drm_mode_fb_dirty_cmd *)argp);
+        return drm_ioctl_dirty_fb(file, (struct drm_mode_fb_dirty_cmd *)argp);
 
     case DRM_IOCTL_PRIME_HANDLE_TO_FD:
         return drm_ioctl_prime_handle_to_fd((struct drm_prime_handle *)argp);
 
     case DRM_IOCTL_PRIME_FD_TO_HANDLE:
-        return drm_ioctl_prime_fd_to_handle((struct drm_prime_handle *)argp);
+        return drm_ioctl_prime_fd_to_handle(file, (struct drm_prime_handle *)argp);
 
     case DRM_IOCTL_WAIT_VBLANK:
-        return drm_ioctl_wait_vblank((union drm_wait_vblank *)argp);
+        return drm_ioctl_wait_vblank(file, (union drm_wait_vblank *)argp);
 
     case DRM_IOCTL_SYNCOBJ_CREATE:
         return drm_ioctl_syncobj_create((struct drm_syncobj_create *)argp);
@@ -2420,7 +2340,7 @@ int drm_ioctl(uint64_t request, void *argp) {
         return drm_ioctl_get_plane((struct drm_mode_get_plane *)argp);
 
     case DRM_IOCTL_MODE_SETPLANE:
-        return drm_ioctl_set_plane((struct drm_mode_set_plane *)argp);
+        return drm_ioctl_set_plane(file, (struct drm_mode_set_plane *)argp);
 
     case DRM_IOCTL_MODE_OBJ_GETPROPERTIES:
         return drm_ioctl_obj_get_properties((struct drm_mode_obj_get_properties *)argp);
@@ -2435,7 +2355,7 @@ int drm_ioctl(uint64_t request, void *argp) {
         return drm_ioctl_cursor2((struct drm_mode_cursor2 *)argp);
 
     case DRM_IOCTL_MODE_ATOMIC:
-        return drm_ioctl_atomic((struct drm_mode_atomic *)argp);
+        return -95; /* Only legacy KMS commits are supported. */
 
     case DRM_IOCTL_MODE_CREATEPROPBLOB:
         return drm_ioctl_create_blob((struct drm_mode_create_blob *)argp);
@@ -2471,7 +2391,7 @@ int drm_ioctl(uint64_t request, void *argp) {
         return drm_ioctl_virtgpu_getparam((struct drm_virtgpu_getparam *)argp);
 
     case DRM_IOCTL_VIRTGPU_RESOURCE_CREATE:
-        return drm_ioctl_virtgpu_resource_create((struct drm_virtgpu_resource_create *)argp);
+        return drm_ioctl_virtgpu_resource_create(file, (struct drm_virtgpu_resource_create *)argp);
 
     case DRM_IOCTL_VIRTGPU_RESOURCE_INFO:
         return drm_ioctl_virtgpu_resource_info((struct drm_virtgpu_resource_info *)argp);
@@ -2527,66 +2447,59 @@ int drm_ioctl(uint64_t request, void *argp) {
     }
 }
 
-int drm_render_ioctl(uint64_t request, void *argp) {
-    if (!g_drm_initialized) {
-        drm_init();
+int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
+    if (!client(file)) {
+        _Static_assert(sizeof(drm_client_t) <= PAGE_SIZE, "DRM client must fit in one page");
+        uintptr_t page = pmm_alloc_page();
+        if (!page) return -12;
+        void *data = PHYS_TO_VIRT(page), *empty = NULL;
+        memset(data, 0, sizeof(drm_client_t));
+        if (!__atomic_compare_exchange_n(&file->private_data, &empty, data, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            pmm_free_page(page);
     }
-
     switch (request) {
-    case DRM_IOCTL_VERSION:
-        return drm_ioctl_version((struct drm_version *)argp);
-
-    case DRM_IOCTL_GET_CAP:
-        return drm_ioctl_get_cap((struct drm_get_cap *)argp);
-
-    case DRM_IOCTL_SET_CLIENT_CAP:
-        return 0;
-
-    case DRM_IOCTL_MODE_CREATE_DUMB:
-        return drm_ioctl_create_dumb((struct drm_mode_create_dumb *)argp);
-
-    case DRM_IOCTL_MODE_MAP_DUMB:
-        return drm_ioctl_map_dumb((struct drm_mode_map_dumb *)argp);
-
-    case DRM_IOCTL_MODE_DESTROY_DUMB:
-        return drm_ioctl_destroy_dumb((struct drm_mode_destroy_dumb *)argp);
-
-    case DRM_IOCTL_GEM_CLOSE:
-        return drm_ioctl_gem_close((struct drm_gem_close *)argp);
-
-    case DRM_IOCTL_PRIME_HANDLE_TO_FD:
-        return drm_ioctl_prime_handle_to_fd((struct drm_prime_handle *)argp);
-
-    case DRM_IOCTL_PRIME_FD_TO_HANDLE:
-        return drm_ioctl_prime_fd_to_handle((struct drm_prime_handle *)argp);
-
+    case DRM_IOCTL_MODE_GETRESOURCES:
+    case DRM_IOCTL_MODE_GETCONNECTOR:
+    case DRM_IOCTL_MODE_GETENCODER:
+    case DRM_IOCTL_MODE_GETCRTC:
+    case DRM_IOCTL_MODE_SETCRTC:
+    case DRM_IOCTL_MODE_SETPLANE:
+    case DRM_IOCTL_MODE_PAGE_FLIP:
+    case DRM_IOCTL_SET_MASTER:
+    case DRM_IOCTL_DROP_MASTER:
+    case DRM_IOCTL_MODE_ADDFB:
+    case DRM_IOCTL_MODE_ADDFB2:
+    case DRM_IOCTL_MODE_RMFB:
+    case DRM_IOCTL_MODE_DIRTYFB:
     case DRM_IOCTL_WAIT_VBLANK:
-        return drm_ioctl_wait_vblank((union drm_wait_vblank *)argp);
+    case DRM_IOCTL_MODE_GETPLANE:
+        break;
+    default:
+        return drm_dispatch(file, request, argp);
+    }
+    kms_lock();
+    refresh_backend();
+    bool display = request == DRM_IOCTL_MODE_SETCRTC || request == DRM_IOCTL_MODE_SETPLANE ||
+                   request == DRM_IOCTL_MODE_PAGE_FLIP;
+    int ret = display && g_master && g_master != file ? -13 : drm_dispatch(file, request, argp);
+    if (display && !ret && !g_master) g_master = file;
+    kms_unlock();
+    return ret;
+}
 
-    case DRM_IOCTL_SYNCOBJ_CREATE:
-        return drm_ioctl_syncobj_create((struct drm_syncobj_create *)argp);
-
-    case DRM_IOCTL_SYNCOBJ_DESTROY:
-        return drm_ioctl_syncobj_destroy((struct drm_syncobj_destroy *)argp);
-
-    case DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD:
-        return drm_ioctl_syncobj_handle_to_fd((struct drm_syncobj_handle *)argp);
-
-    case DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE:
-        return drm_ioctl_syncobj_fd_to_handle((struct drm_syncobj_handle *)argp);
-
-    case DRM_IOCTL_SYNCOBJ_WAIT:
-        return drm_ioctl_syncobj_wait((struct drm_syncobj_wait *)argp);
-
+int drm_render_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
+    switch (request) {
     /* Render nodes explicitly forbid mode setting and master ioctls */
     case DRM_IOCTL_SET_MASTER:
     case DRM_IOCTL_DROP_MASTER:
+    case DRM_IOCTL_MODE_SETPLANE:
+    case DRM_IOCTL_MODE_ATOMIC:
     case DRM_IOCTL_MODE_SETCRTC:
     case DRM_IOCTL_MODE_PAGE_FLIP:
         return -13; /* EACCES */
 
     default:
-        return drm_ioctl(request, argp);
+        return drm_ioctl(file, request, argp);
     }
 }
 
@@ -2618,13 +2531,21 @@ int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void 
     return ret;
 }
 
-int drm_release(void) {
+void drm_release(file_descriptor_t *file) {
+    kms_lock();
+    release_display(file);
     spinlock_acquire(&g_drm_lock);
-    pid_t cur_pid = sched_get_current_process() ? sched_get_current_process()->pid : 0;
-    if (g_drm_master_pid == cur_pid || g_drm_master_pid == 0) {
-        g_drm_master_pid = 0;
-        fb_set_graphics_mode(false);
-    }
+    for (size_t i = 0; i < DRM_MAX_FBS; ++i)
+        if (g_framebuffers[i].allocated && g_framebuffers[i].owner == file)
+            remove_fb_locked(&g_framebuffers[i]);
     spinlock_release(&g_drm_lock);
-    return 0;
+    kms_unlock();
+    drm_client_t *c = client(file);
+    if (c) {
+        spinlock_acquire(&g_drm_lock);
+        for (size_t i = 0; i < DRM_MAX_DUMB_BUFFERS; ++i)
+            if (c->handles[i]) drm_bo_unref_locked(&g_dumb_buffers[i]);
+        spinlock_release(&g_drm_lock);
+        pmm_free_page(VIRT_TO_PHYS(c));
+    }
 }

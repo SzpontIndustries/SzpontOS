@@ -124,6 +124,10 @@ typedef struct vfs_ops {
     int (*create_pinned)(struct vfs_node *, const char *, mode_t, struct vfs_node **);
     int (*publish)(struct vfs_node *, const char *, struct vfs_node *, const char *, unsigned,
                    const publish_guard_t *);
+    /* Stateful devices share a client across dup/fork, not across opens. */
+    ssize_t (*file_read)(struct file_descriptor *, void *, size_t);
+    int (*file_ioctl)(struct file_descriptor *, uint64_t, void *);
+    void (*file_release)(struct file_descriptor *);
 } vfs_ops_t;
 
 typedef struct vfs_node {
@@ -151,6 +155,7 @@ typedef struct file_descriptor {
     uint32_t refcount;
     char *dir_path;
     int flock_mode;
+    void *private_data;
 } file_descriptor_t;
 
 typedef struct vfs_mount_info {

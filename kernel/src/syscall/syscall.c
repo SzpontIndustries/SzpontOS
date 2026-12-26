@@ -295,6 +295,11 @@ static int64_t sys_read(int fd, void *buf, size_t count) {
         return -1;
     }
 
+    if (f->node->ops && f->node->ops->file_read) {
+        ssize_t result = f->node->ops->file_read(f, buf, count);
+        fd_release(f);
+        return result;
+    }
     if (!f->node->ops || !f->node->ops->read) {
         fd_release(f);
         return -1;
@@ -3083,7 +3088,9 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
             struct szpont_blk_reserved_info info;
             rc = block_get_reserved_info(file, &info);
             if (!rc && !copy_to_user((uintptr_t)argp, &info, sizeof(info))) rc = -14;
-        } else if (node && node->ops && node->ops->ioctl)
+        } else if (node && node->ops && node->ops->file_ioctl)
+            rc = node->ops->file_ioctl(file, request, argp);
+        else if (node && node->ops && node->ops->ioctl)
             rc = node->ops->ioctl(node, request, (uintptr_t)argp);
         fd_release(file);
         return rc;
@@ -3325,11 +3332,6 @@ short vfs_poll_node(file_descriptor_t *fdesc, short events) {
     } else if (strncmp(node->name, "inotify:", 8) == 0) {
         if ((events & POLLIN) && inotify_has_pollin(node))
             revents |= POLLIN;
-    } else if (strcmp(node->name, "card0") == 0 || strcmp(node->name, "renderD128") == 0 || strncmp(node->name, "dri/", 4) == 0) {
-        if ((events & POLLIN) && drm_has_events())
-            revents |= POLLIN;
-        if (events & POLLOUT)
-            revents |= POLLOUT;
     } else if (node->flags == VFS_TYPE_FILE) {
         if ((events & POLLIN) && (fdesc->offset < (off_t)node->length))
             revents |= POLLIN;

@@ -28,6 +28,8 @@ typedef struct {
 /* Storage is caller-owned, tightly packed XRGB8888, disjoint, and must outlive
  * all producers and device access. Initialize only while both are stopped. */
 int scanout_init(scanout_t *s, uint32_t *staging, uint32_t *dma, uint32_t width, uint32_t height);
+/* Consumer owns the device queue and has fenced the first frame. */
+uint64_t scanout_replace(scanout_t *s, const scanout_t *prepared);
 /* Nonblocking producers: copy at most one row per irq-safe critical section.
  * src describes the whole source image with pitch pixels per row. */
 bool scanout_blit(scanout_t *s, const uint32_t *src, size_t pitch,

@@ -19,20 +19,17 @@
 #include <kernel/string.h>
 
 static bool g_virtio_gpu_active = false;
-static spinlock_t g_virtio_gpu_lock = SPINLOCK_INIT;
-
-/* The polling transaction must not be preempted by a console writer on the
- * same CPU. The scheduler can switch kernel threads from its timer interrupt;
- * a plain spinlock would then strand its owner while the next thread spins.
- * This is still the synchronous path, not the future sleepable GPU submit. */
-static uint64_t virtio_gpu_lock(void) {
-    uint64_t flags;
-    spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
-    return flags;
+static spinlock_t g_virtio_gpu_lock = SPINLOCK_INIT; /* published geometry only */
+static void (*g_fallback)(const uint32_t *, size_t, size_t, size_t, size_t, size_t);
+/* A single sleepable owner covers the control ring, scratch buffers and
+ * DMA consumer. Console producers only acquire the short staging row lock. */
+static bool g_queue_owned;
+static void virtio_gpu_lock(void) {
+    while (__atomic_test_and_set(&g_queue_owned, __ATOMIC_ACQUIRE)) thread_sleep(1);
 }
 
-static void virtio_gpu_unlock(uint64_t flags) {
-    spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+static void virtio_gpu_unlock(void) {
+    __atomic_clear(&g_queue_owned, __ATOMIC_RELEASE);
 }
 
 static pci_device_t *g_vgpu_pci = NULL;
@@ -103,6 +100,8 @@ static vring_desc_t *g_indirect_desc;
 static uintptr_t g_indirect_phys;
 
 /* Primary Framebuffer Scanout Buffer */
+static uint32_t g_scanout_id = 1;
+static bool g_disabled;
 static uint32_t g_screen_width = 1280;
 static uint32_t g_screen_height = 800;
 static uint32_t g_screen_pitch = 1280 * 4;
@@ -113,6 +112,13 @@ static size_t g_fb_num_pages = 0;
 
 static void *alloc_dma_zero(size_t size, uintptr_t *phys_out) {
     return dma_alloc_zero(size, phys_out, true);
+}
+
+/* Unlike the kernel heap the page allocator can fail without panicking.
+ * scanout_init fills the entire CPU image before publishing it. */
+static uint32_t *alloc_staging(size_t bytes) {
+    uintptr_t phys = pmm_alloc_pages(DIV_ROUND_UP(bytes, PAGE_SIZE));
+    return phys ? PHYS_TO_VIRT(phys) : NULL;
 }
 
 /* The GPU is probed before the scheduler starts. Reset must finish before
@@ -145,15 +151,15 @@ static void virtio_gpu_fail_queue(void) {
         klog_warn("VirtIO-GPU: presentation queue fault, attempting bounded recovery (%u/2)", g_recovery_attempts);
     }
     g_ctrl_failed = true;
+    __atomic_store_n(&g_virtio_gpu_active, false, __ATOMIC_RELEASE);
     g_has_virgl_3d = false;
     virtqueue_break(&g_ctrl_queue);
-    virtio_gpu_reset();
+    g_dma_quarantined = !virtio_gpu_reset();
     /* The queue's descriptors and backing remain quarantined. Keep the last
      * valid image available to the software path, but never submit to a queue
      * whose ownership was not re-established. */
-    if (g_fb_virt && g_fb_size)
-        fb_blit_from_buffer(g_fb_virt, g_screen_width, 0, 0, g_screen_width, g_screen_height);
-    __atomic_store_n(&g_virtio_gpu_active, false, __ATOMIC_RELEASE);
+    if (g_fallback && g_fb_virt && g_fb_size)
+        g_fallback(g_fb_virt, g_screen_width, 0, 0, g_screen_width, g_screen_height);
 }
 
 static bool virtio_gpu_send_command(const void *cmd, size_t cmd_size,
@@ -194,8 +200,9 @@ static bool virtio_gpu_send_command(const void *cmd, size_t cmd_size,
     /* Ring doorbell */
     virtio_pci_notify(g_ctrl_notify_addr, 0);
 
-    /* This path remains early/synchronous (including Virgl). */
-    if (virtqueue_wait_used(&g_ctrl_queue, 1, NULL, 1000000000ULL, false, NULL)) {
+    bool sleepable = sched_is_started() && interrupts_enabled() && sched_get_current_thread();
+    wait_queue_t *wq = virtio_gpu_get_irq_vector() >= 0 ? &g_completion_wq : NULL;
+    if (virtqueue_wait_used(&g_ctrl_queue, 1, wq, 1000000000ULL, sleepable, &g_wait_sleeps)) {
         virtio_gpu_fail_queue();
         klog_warn("VirtIO-GPU: Command timeout! (type: 0x%x)", ((virtio_gpu_ctrl_hdr_t *)cmd)->type);
         return false;
@@ -250,8 +257,7 @@ static bool virtio_gpu_send_batch_xfer_and_flush(const virtio_gpu_transfer_to_ho
     /* Single doorbell ring to trigger host batch processing */
     virtio_pci_notify(g_ctrl_notify_addr, 0);
 
-    /* Only the 2D presentation worker owns the queue without a transaction
-     * spinlock. Virgl's existing synchronous paths must NOT sleep here. */
+    /* The queue owner can sleep without blocking console producers. */
     bool sleepable = __atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE) &&
                      sched_is_started() && sched_get_current_thread() == g_present_thread;
     wait_queue_t *irq_wq = virtio_gpu_get_irq_vector() >= 0 ? &g_completion_wq : NULL;
@@ -292,7 +298,7 @@ static bool virtio_gpu_flush_sync(uint32_t x, uint32_t y, uint32_t w, uint32_t h
     xfer.hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D;
     xfer.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
     xfer.hdr.fence_id = virtio_gpu_alloc_fence_id();
-    xfer.resource_id = 1;
+    xfer.resource_id = g_scanout_id;
     xfer.offset = ((uint64_t)y * g_screen_pitch) + ((uint64_t)x * 4);
     xfer.r.x = x;
     xfer.r.y = y;
@@ -305,7 +311,7 @@ static bool virtio_gpu_flush_sync(uint32_t x, uint32_t y, uint32_t w, uint32_t h
     flush.hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH;
     flush.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
     flush.hdr.fence_id = virtio_gpu_alloc_fence_id();
-    flush.resource_id = 1;
+    flush.resource_id = g_scanout_id;
     flush.r.x = x;
     flush.r.y = y;
     flush.r.width = w;
@@ -316,28 +322,25 @@ static bool virtio_gpu_flush_sync(uint32_t x, uint32_t y, uint32_t w, uint32_t h
 }
 
 void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-    if (!virtio_gpu_is_active() || x >= g_screen_width || y >= g_screen_height || !w || !h) return;
-    w = MIN(w, g_screen_width - x);
-    h = MIN(h, g_screen_height - y);
+    if (!virtio_gpu_is_active()) return;
     if (__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) {
         if (scanout_damage(&g_scanout, x, y, w, h)) wait_queue_wake_one(&g_present_wq);
         return;
     }
-    uint64_t irq_flags = virtio_gpu_lock();
-    if (!virtio_gpu_flush_sync(x, y, w, h) && !g_ctrl_failed) virtio_gpu_fail_queue();
-    virtio_gpu_unlock(irq_flags);
+    if (__atomic_test_and_set(&g_queue_owned, __ATOMIC_ACQUIRE)) return;
+    if (!g_disabled && x < g_screen_width && y < g_screen_height && w && h &&
+        !virtio_gpu_flush_sync(x, y, MIN(w, g_screen_width - x), MIN(h, g_screen_height - y)) &&
+        !g_ctrl_failed) virtio_gpu_fail_queue();
+    virtio_gpu_unlock();
 }
 
 static bool virtio_gpu_present_pending(void) {
     scanout_rect_t rect;
     uint64_t token = 0;
     if (!virtio_gpu_is_active() || !scanout_begin_present(&g_scanout, &rect, &token)) return false;
-    /* No GPU, DRM, console or damage lock held while submitting/waiting.
-     * All runtime producers only write staging; this thread alone touches
-     * command scratch, consumes used entries and updates scanout DMA. */
     if (!virtio_gpu_flush_sync(rect.x, rect.y, rect.width, rect.height)) {
         if (!g_ctrl_failed) virtio_gpu_fail_queue();
-        scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_ERROR);
+        scanout_damage(&g_scanout, 0, 0, g_screen_width, g_screen_height);
         return false; /* Keep snapshot pinned, including after a failed reset. */
     }
     scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_OK);
@@ -349,17 +352,19 @@ static void virtio_gpu_present_worker(void) {
     for (;;) {
         wait_node_t waiter;
         wait_queue_prepare(&g_present_wq, &waiter, NULL);
-        if (!virtio_gpu_is_active() || !scanout_pending(&g_scanout)) {
+        if (!virtio_gpu_is_active() || __atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE) || !scanout_pending(&g_scanout)) {
             wait_queue_commit_timeout(&g_present_wq, &waiter, 0, false);
             continue;
         }
         wait_queue_cancel(&g_present_wq, &waiter);
-        virtio_gpu_present_pending();
+        virtio_gpu_lock();
+        if (!g_disabled) virtio_gpu_present_pending();
+        virtio_gpu_unlock();
     }
 }
 
 bool virtio_gpu_start_worker(void) {
-    if (!virtio_gpu_is_active() || g_has_virgl_3d || !g_staging || sched_is_started()) return false;
+    if (!virtio_gpu_is_active() || !g_staging || sched_is_started()) return false;
     if (g_present_thread) return true;
     process_t *kernel = process_get_by_pid(0);
     if (!kernel || scanout_init(&g_scanout, g_staging, g_fb_virt, g_screen_width, g_screen_height)) return false;
@@ -373,7 +378,7 @@ bool virtio_gpu_start_worker(void) {
 }
 
 void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
-    if (!virtio_gpu_is_active() || !g_fb_virt || !src)
+    if (!virtio_gpu_is_active() || !src)
         return;
 
     if (__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) {
@@ -382,48 +387,209 @@ void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, siz
         return;
     }
 
-    if (dst_x >= g_screen_width || dst_y >= g_screen_height)
-        return;
-
-    if (w > g_screen_width - dst_x)
-        w = g_screen_width - dst_x;
-    if (h > g_screen_height - dst_y)
-        h = g_screen_height - dst_y;
-
-    if (w == 0 || h == 0)
-        return;
-
-    size_t dst_stride = g_screen_width;
-    for (size_t row = 0; row < h; row++) {
-        const uint32_t *s = src + ((dst_y + row) * pitch_pixels) + dst_x;
-        uint32_t *d = g_fb_virt + ((dst_y + row) * dst_stride) + dst_x;
-        memcpy(d, s, w * sizeof(uint32_t));
+    /* Early boot or no scheduler worker: console callbacks cannot sleep. */
+    if (__atomic_test_and_set(&g_queue_owned, __ATOMIC_ACQUIRE)) return;
+    if (!g_disabled && dst_x < g_screen_width && dst_y < g_screen_height) {
+        w = MIN(w, g_screen_width - dst_x);
+        h = MIN(h, g_screen_height - dst_y);
+        for (size_t row = dst_y; row < dst_y + h; ++row)
+            memcpy(g_fb_virt + row * g_screen_width + dst_x, src + row * pitch_pixels + dst_x, w * 4);
+        if (w && h && !virtio_gpu_flush_sync(dst_x, dst_y, w, h) && !g_ctrl_failed) virtio_gpu_fail_queue();
     }
-
-    virtio_gpu_flush(dst_x, dst_y, w, h);
+    virtio_gpu_unlock();
 }
 
 bool virtio_gpu_is_active(void) {
     return __atomic_load_n(&g_virtio_gpu_active, __ATOMIC_ACQUIRE);
 }
 
-void virtio_gpu_scanout_modeset(void) {
-    if (!__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) return;
-    scanout_invalidate(&g_scanout);
-    wait_queue_wake_one(&g_present_wq);
+typedef struct {
+    uint32_t id, width, height;
+    uintptr_t phys;
+    uint32_t *dma, *staging;
+    bool ready;
+} gpu_surface_t;
+
+/* At most one inactive surface, reused for alternating page flips. Failed
+ * retirement blocks further allocation until the device releases ownership. */
+static gpu_surface_t g_spare;
+
+static bool surface_command(void *cmd, size_t size, const virtio_gpu_mem_entry_t *entry) {
+    virtio_gpu_ctrl_hdr_t *hdr = cmd, response;
+    hdr->flags = VIRTIO_GPU_FLAG_FENCE;
+    hdr->fence_id = virtio_gpu_alloc_fence_id();
+    return virtio_gpu_send_command(cmd, size, entry, entry ? sizeof(*entry) : 0,
+                                   &response, sizeof(response)) && virtio_gpu_fenced_response(&response, hdr);
+}
+
+static bool unref_locked(uint32_t id) {
+    virtio_gpu_ctx_resource_t drop = { .hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNREF, .resource_id = id };
+    /* UNREF also detaches backing. Never recycle DMA on a lost fence. */
+    return surface_command(&drop, sizeof(drop), NULL) || (g_ctrl_failed && !g_dma_quarantined);
+}
+
+bool virtio_gpu_unref_resource(uint32_t id) {
+    virtio_gpu_lock();
+    bool ok = unref_locked(id);
+    virtio_gpu_unlock();
+    return ok;
+}
+
+static bool retire_spare(void) {
+    gpu_surface_t *s = &g_spare;
+    s->ready = false;
+    if (s->id && !unref_locked(s->id)) return false;
+    size_t pages = DIV_ROUND_UP((size_t)s->width * s->height * 4, PAGE_SIZE);
+    if (s->dma) pmm_free_pages(s->phys, pages);
+    if (s->staging) pmm_free_pages(VIRT_TO_PHYS(s->staging), pages);
+    *s = (gpu_surface_t){0};
+    return true;
+}
+
+static int prepare_spare(uint32_t w, uint32_t h) {
+    gpu_surface_t *s = &g_spare;
+    if (s->ready && s->width == w && s->height == h) return 0;
+    if (!retire_spare()) return -5;
+    s->width = w;
+    s->height = h;
+    size_t bytes = (size_t)w * h * 4;
+    s->dma = alloc_dma_zero(bytes, &s->phys);
+    if (s->dma) s->staging = alloc_staging(bytes);
+    if (!s->dma || !s->staging) {
+        retire_spare();
+        return -12;
+    }
+    virtio_gpu_resource_create_2d_t create = {
+        .hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, .resource_id = virtio_gpu_alloc_resource_id(),
+        .format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, .width = w, .height = h
+    };
+    if (!surface_command(&create, sizeof(create), NULL)) {
+        retire_spare();
+        return -5;
+    }
+    s->id = create.resource_id;
+    virtio_gpu_resource_attach_backing_t attach = {
+        .hdr.type = VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING, .resource_id = s->id, .nr_entries = 1
+    };
+    virtio_gpu_mem_entry_t entry = { .addr = s->phys, .length = bytes };
+    if (!surface_command(&attach, sizeof(attach), &entry)) {
+        retire_spare();
+        return -5;
+    }
+    s->ready = true;
+    return 0;
+}
+
+static bool bind_surface(uint32_t id, uint32_t w, uint32_t h) {
+    virtio_gpu_set_scanout_t set = {
+        .hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT, .resource_id = id, .r = {0, 0, w, h}
+    };
+    if (!surface_command(&set, sizeof(set), NULL)) return false;
+    if (!id) return true;
+    virtio_gpu_resource_flush_t flush = {
+        .hdr.type = VIRTIO_GPU_CMD_RESOURCE_FLUSH, .resource_id = id, .r = set.r
+    };
+    return surface_command(&flush, sizeof(flush), NULL);
+}
+
+static void restore_surface(void) {
+    if (!g_ctrl_failed && !bind_surface(g_scanout_id, g_screen_width, g_screen_height))
+        virtio_gpu_fail_queue();
+}
+
+int virtio_gpu_disable(void) {
+    virtio_gpu_lock();
+    bool ok = virtio_gpu_is_active() && (g_disabled || bind_surface(0, 0, 0));
+    if (ok) __atomic_store_n(&g_disabled, true, __ATOMIC_RELEASE);
+    else restore_surface();
+    virtio_gpu_unlock();
+    return ok ? 0 : -5;
+}
+
+void virtio_gpu_resume_console(void) {
+    virtio_gpu_lock();
+    if (g_disabled && virtio_gpu_is_active()) {
+        restore_surface();
+        __atomic_store_n(&g_disabled, false, __ATOMIC_RELEASE);
+    }
+    retire_spare();
+    virtio_gpu_unlock();
+}
+
+int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
+                       uint32_t host_resource, uint64_t expected_generation, uint64_t *generation) {
+    uint32_t w = view.width, h = view.height;
+    if (!src || !generation || !w || !h || w > 3840 || h > 2160 || pitch < (size_t)view.x + w) return -22;
+    size_t offset = view.y * pitch + view.x;
+    virtio_gpu_lock();
+    int ret = -5;
+    if (!virtio_gpu_is_active() || (expected_generation &&
+        (g_disabled || expected_generation != scanout_generation(&g_scanout)))) goto out;
+    /* A Virgl-rendered front buffer lives on the host. Read it back under
+     * the same queue ownership as the snapshot and scanout commands. */
+    if (host_resource) {
+        virtio_gpu_transfer_host_3d_t read = {
+            .hdr = { .type = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, .ctx_id = 1 },
+            .resource_id = host_resource, .stride = pitch * 4, .offset = offset * 4,
+            .box = {view.x, view.y, 0, w, h, 1}
+        };
+        if (!surface_command(&read, sizeof(read), NULL)) goto out;
+    }
+    ret = prepare_spare(w, h);
+    if (ret) goto out;
+    gpu_surface_t next = g_spare;
+    for (size_t y = 0; y < h; y++) memcpy(next.dma + y * w, src + offset + y * pitch, w * 4);
+    scanout_t prepared;
+    ret = -5;
+    if (scanout_init(&prepared, next.staging, next.dma, w, h)) goto out;
+    virtio_gpu_transfer_to_host_2d_t transfer = {
+        .hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, .resource_id = next.id, .r = {0, 0, w, h}
+    };
+    if (!surface_command(&transfer, sizeof(transfer), NULL)) {
+        /* A malformed fence does not authorize another write to this DMA. */
+        g_spare.ready = false;
+        goto out;
+    }
+    if (!bind_surface(next.id, w, h)) {
+        if (!g_disabled) restore_surface();
+        else if (!g_ctrl_failed && !bind_surface(0, 0, 0)) virtio_gpu_fail_queue();
+        goto out;
+    }
+    g_spare = (gpu_surface_t){ g_scanout_id, g_screen_width, g_screen_height,
+                               g_fb_phys, g_fb_virt, g_staging, true };
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
+    g_scanout_id = next.id;
+    g_screen_width = w;
+    g_screen_height = h;
+    g_screen_pitch = w * 4;
+    g_fb_size = (size_t)g_screen_pitch * h;
+    g_fb_num_pages = DIV_ROUND_UP(g_fb_size, PAGE_SIZE);
+    g_fb_phys = next.phys;
+    g_fb_virt = next.dma;
+    g_staging = next.staging;
+    *generation = scanout_replace(&g_scanout, &prepared);
+    spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+    __atomic_store_n(&g_disabled, false, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&g_present_count, 1, __ATOMIC_RELAXED);
+    ret = 0;
+out:
+    virtio_gpu_unlock();
+    return ret;
 }
 
 void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h) {
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
     if (w) *w = g_screen_width;
     if (h) *h = g_screen_height;
-}
-
-void *virtio_gpu_get_framebuffer(void) {
-    return __atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE) ? g_staging : g_fb_virt;
+    spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
 }
 
 uint32_t virtio_gpu_get_pitch(void) {
-    return g_screen_pitch;
+    uint32_t w;
+    virtio_gpu_get_resolution(&w, NULL);
+    return w * 4;
 }
 
 bool virtio_gpu_has_virgl(void) {
@@ -481,9 +647,9 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
         virtio_gpu_resp_capset_info_t info_resp;
         memset(&info_resp, 0, sizeof(info_resp));
 
-        uint64_t irq_flags = virtio_gpu_lock();
+        virtio_gpu_lock();
         bool ok = virtio_gpu_send_command(&info_cmd, sizeof(info_cmd), NULL, 0, &info_resp, sizeof(info_resp));
-        virtio_gpu_unlock(irq_flags);
+        virtio_gpu_unlock();
 
         if (!ok || info_resp.hdr.type != VIRTIO_GPU_RESP_OK_CAPSET_INFO)
             continue;
@@ -510,9 +676,9 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
                 continue;
 
             memset(resp_buf, 0, req_resp_size);
-            irq_flags = virtio_gpu_lock();
+            virtio_gpu_lock();
             bool get_ok = virtio_gpu_send_command(&get_cmd, sizeof(get_cmd), NULL, 0, resp_buf, req_resp_size);
-            virtio_gpu_unlock(irq_flags);
+            virtio_gpu_unlock();
 
             if (get_ok) {
                 virtio_gpu_ctrl_hdr_t *rh = (virtio_gpu_ctrl_hdr_t *)resp_buf;
@@ -532,9 +698,7 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
 }
 
 int virtio_gpu_create_context(uint32_t ctx_id, const char *debug_name) {
-    /* In deferred 2D mode the presentation worker is the sole queue owner.
-     * There is no negotiated 3D context API in that mode. */
-    if (__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) return -1;
+    if (g_deferred_present && !g_has_virgl_3d) return -1;
     if (!g_virtio_gpu_active && !g_transport.common)
         return -1;
 
@@ -550,9 +714,9 @@ int virtio_gpu_create_context(uint32_t ctx_id, const char *debug_name) {
     }
 
     virtio_gpu_ctrl_hdr_t resp;
-    uint64_t irq_flags = virtio_gpu_lock();
+    virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    virtio_gpu_unlock(irq_flags);
+    virtio_gpu_unlock();
     return ok ? 0 : -1;
 }
 
@@ -566,9 +730,9 @@ int virtio_gpu_destroy_context(uint32_t ctx_id) {
     cmd.hdr.ctx_id = ctx_id;
 
     virtio_gpu_ctrl_hdr_t resp;
-    uint64_t irq_flags = virtio_gpu_lock();
+    virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    virtio_gpu_unlock(irq_flags);
+    virtio_gpu_unlock();
     return ok ? 0 : -1;
 }
 
@@ -583,9 +747,9 @@ int virtio_gpu_attach_resource_to_ctx(uint32_t ctx_id, uint32_t res_id) {
     cmd.resource_id = res_id;
 
     virtio_gpu_ctrl_hdr_t resp;
-    uint64_t irq_flags = virtio_gpu_lock();
+    virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    virtio_gpu_unlock(irq_flags);
+    virtio_gpu_unlock();
     return ok ? 0 : -1;
 }
 
@@ -613,9 +777,9 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
     cmd.flags = flags;
 
     virtio_gpu_ctrl_hdr_t resp;
-    uint64_t irq_flags = virtio_gpu_lock();
+    virtio_gpu_lock();
     if (!virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp))) {
-        virtio_gpu_unlock(irq_flags);
+        virtio_gpu_unlock();
         klog_warn("VirtIO-GPU: Failed to create 3D resource %u", res_id);
         return -1;
     }
@@ -633,9 +797,10 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
         mem.length = (uint32_t)size;
 
         if (!virtio_gpu_send_command(&attach, sizeof(attach), &mem, sizeof(mem), &resp, sizeof(resp))) {
-            virtio_gpu_unlock(irq_flags);
+            bool released = unref_locked(res_id);
+            virtio_gpu_unlock();
             klog_warn("VirtIO-GPU: Failed to attach backing memory to 3D resource %u", res_id);
-            return -1;
+            return released ? -5 : -16;
         }
 
         virtio_gpu_ctx_resource_t ctx_res;
@@ -643,10 +808,14 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
         ctx_res.hdr.type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE;
         ctx_res.hdr.ctx_id = 1;
         ctx_res.resource_id = res_id;
-        virtio_gpu_send_command(&ctx_res, sizeof(ctx_res), NULL, 0, &resp, sizeof(resp));
+        if (!surface_command(&ctx_res, sizeof(ctx_res), NULL)) {
+            bool released = unref_locked(res_id);
+            virtio_gpu_unlock();
+            return released ? -5 : -16;
+        }
     }
 
-    virtio_gpu_unlock(irq_flags);
+    virtio_gpu_unlock();
     return 0;
 }
 
@@ -665,9 +834,9 @@ int virtio_gpu_submit_3d(uint32_t ctx_id, const void *cmd_buf, size_t size, uint
     cmd.size = (uint32_t)size;
 
     virtio_gpu_ctrl_hdr_t resp;
-    uint64_t irq_flags = virtio_gpu_lock();
+    virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), cmd_buf, size, &resp, sizeof(resp));
-    virtio_gpu_unlock(irq_flags);
+    virtio_gpu_unlock();
 
     return ok ? 0 : -1;
 }
@@ -690,9 +859,9 @@ int virtio_gpu_transfer_to_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t of
     memcpy(&cmd.box, box, sizeof(virtio_gpu_box_t));
 
     virtio_gpu_ctrl_hdr_t resp;
-    uint64_t irq_flags = virtio_gpu_lock();
+    virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    virtio_gpu_unlock(irq_flags);
+    virtio_gpu_unlock();
     return ok ? 0 : -1;
 }
 
@@ -714,9 +883,9 @@ int virtio_gpu_transfer_from_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t 
     memcpy(&cmd.box, box, sizeof(virtio_gpu_box_t));
 
     virtio_gpu_ctrl_hdr_t resp;
-    uint64_t irq_flags = virtio_gpu_lock();
+    virtio_gpu_lock();
     bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    virtio_gpu_unlock(irq_flags);
+    virtio_gpu_unlock();
     return ok ? 0 : -1;
 }
 
@@ -816,25 +985,17 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
               disp_info.pmodes[0].r.width, disp_info.pmodes[0].r.height, disp_info.pmodes[0].enabled,
               fb_get_width(), fb_get_height());
 
-    /* Determine target display resolution:
-     * 1. If host VirtIO-GPU display info provides a resolution, use it (e.g. 2560x1440 configured in QEMU).
-     * 2. Otherwise, check Limine Framebuffer mode.
-     * 3. Ensure a modern high-resolution widescreen layout of at least 1920x1080 (Full HD).
-     */
-    if (disp_info.pmodes[0].enabled && disp_info.pmodes[0].r.width > 0 && disp_info.pmodes[0].r.height > 0) {
+    /* GET_DISPLAY_INFO describes the preferred size, not a fixed panel. */
+    if (disp_info.pmodes[0].enabled && disp_info.pmodes[0].r.width >= 320 &&
+        disp_info.pmodes[0].r.height >= 200 && disp_info.pmodes[0].r.width <= 3840 &&
+        disp_info.pmodes[0].r.height <= 2160) {
         g_screen_width = disp_info.pmodes[0].r.width;
         g_screen_height = disp_info.pmodes[0].r.height;
-    } else if (framebuffer_is_available() && fb_get_width() > 0 && fb_get_height() > 0) {
-        g_screen_width = (uint32_t)fb_get_width();
-        g_screen_height = (uint32_t)fb_get_height();
+    } else if (framebuffer_is_available() && fb_get_width() >= 320 && fb_get_height() >= 200 &&
+               fb_get_width() <= 3840 && fb_get_height() <= 2160) {
+        g_screen_width = fb_get_width();
+        g_screen_height = fb_get_height();
     }
-
-    if (g_screen_width < 1920 || g_screen_height < 1080) {
-        g_screen_width = 1920;
-        g_screen_height = 1080;
-    }
-
-    if (g_screen_width > UINT32_MAX / 4 / g_screen_height) goto fail;
     g_screen_pitch = g_screen_width * 4;
     g_fb_size = (size_t)g_screen_pitch * g_screen_height;
     g_fb_num_pages = (g_fb_size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -935,10 +1096,9 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
         }
     }
 
-    if (!g_has_virgl_3d) {
-        g_staging = kmalloc(g_fb_size);
-        if (!g_staging) goto fail;
-    }
+    g_staging = alloc_staging(g_fb_size);
+    if (!g_staging) goto fail;
+    if (framebuffer_is_available()) g_fallback = fb_blit_from_buffer;
     g_vgpu_pci = pci_dev;
     __atomic_store_n(&g_virtio_gpu_active, true, __ATOMIC_RELEASE);
     virtio_gpu_flush(0, 0, g_screen_width, g_screen_height);
@@ -963,7 +1123,7 @@ fail:
     } else g_dma_quarantined = true;
     /* CPU-only metadata is never a DMA target. */
     kfree(g_ctrl_slots);
-    kfree(g_staging);
+    if (g_staging) pmm_free_pages(VIRT_TO_PHYS(g_staging), g_fb_num_pages);
     g_staging = NULL;
     g_ctrl_slots = NULL;
     g_fb_virt = NULL;

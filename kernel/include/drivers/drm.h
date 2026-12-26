@@ -49,6 +49,7 @@ typedef struct drm_fb {
     uint32_t depth;
     uint32_t pixel_format;
     uint32_t bo_handle;
+    file_descriptor_t *owner;
     bool allocated;
 } drm_fb_t;
 
@@ -93,13 +94,12 @@ typedef struct drm_syncobj {
 } drm_syncobj_t;
 
 void drm_init(void);
-void drm_set_device_nodes(vfs_node_t *card_node, vfs_node_t *card_alias_node);
-int drm_ioctl(uint64_t request, void *argp);
-int drm_render_ioctl(uint64_t request, void *argp);
+int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp);
+int drm_render_ioctl(file_descriptor_t *file, uint64_t request, void *argp);
 int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void **out_vaddr);
-ssize_t drm_read(void *buffer, size_t size);
-bool drm_has_events(void);
+ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size);
+short drm_poll(file_descriptor_t *file, short events);
 bool drm_is_dmabuf_node(vfs_node_t *node);
-int drm_release(void);
+void drm_release(file_descriptor_t *file);
 
 #endif /* SZPONTOS_DRIVERS_DRM_H */
