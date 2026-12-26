@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -264,11 +265,15 @@ std::string join_path(const std::string &dir, const std::string &name) {
 // One worker per dialog. Only the mailbox and cancellation counter cross
 // threads; in particular the worker never owns a Window or an Application.
 struct PickerIO {
-    enum class Action { Initial, Browse, Open, Save };
+    enum class Action { Initial, Browse, Open, Save, Refresh, Create };
     struct Job {
         Action action;
         uint64_t generation;
-        std::string target, initial_name;
+        std::string target, initial_name, folder_name;
+        file_version_t folder{};
+        bool hidden{}, created{};
+        int watch{-1};
+        ~Job() { if (watch >= 0) ::close(watch); }
         std::vector<ListEntry> rows;
         int error{};
         bool accepted{};
@@ -317,10 +322,13 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
-    void request(Action action, std::string target) {
+    void request(Action action, std::string target, file_version_t folder, bool hidden, std::string name) {
         auto job = std::make_unique<Job>();
         job->action = action;
         job->target = std::move(target);
+        job->folder = folder;
+        job->hidden = hidden;
+        job->folder_name = std::move(name);
         job->generation = ++generation;
         pthread_mutex_lock(&mutex);
         pending = std::move(job);
@@ -383,6 +391,45 @@ struct PickerIO {
         return fd;
     }
 
+    static bool same_folder(const file_version_t &a, const file_version_t &b) {
+        return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+    }
+
+    int create(Job &job) {
+        const auto &name = job.folder_name;
+        if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
+            std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+            return EINVAL;
+        auto child = join_path(job.target, name);
+        if (name.size() >= 128 || child.size() >= 256) return ENAMETOOLONG;
+        int parent = open_folder(job.target);
+        if (parent < 0) return errno;
+        file_version_t id{};
+        int error = identify(parent, id);
+        if (!error && !same_folder(id, job.folder)) error = EAGAIN;
+        if (!error && generation != job.generation) error = ECANCELED;
+        if (!error && mkdirat(parent, name.c_str(), 0777)) error = errno;
+        ::close(parent);
+        if (error) return error;
+        job.created = true;
+        if (generation != job.generation) return ECANCELED;
+        auto parent_path = std::move(job.target);
+        job.target = std::move(child);
+        if (int scan_error = scan(job)) return scan_error;
+        // Don't enter a similarly named child if the parent moved after mkdirat.
+        int current = open_folder(parent_path);
+        if (current < 0) return errno;
+        file_version_t after{};
+        error = identify(current, after);
+        ::close(current);
+        if (error) return error;
+        return same_folder(id, after) ? 0 : EAGAIN;
+    }
+
+    static bool row_less(const ListEntry &a, const ListEntry &b) {
+        return a.icon != b.icon ? a.icon == ":folder" : a.title < b.title;
+    }
+
     int scan(Job &job) {
         auto &target = job.target;
         while (target.size() > 1 && target.back() == '/') target.pop_back();
@@ -393,6 +440,15 @@ struct PickerIO {
         if (!dir) { ::close(fd); return ENOMEM; }
         file_version_t before{}, after{};
         if (int error = identify(fd, before)) return error;
+        if (job.action == Action::Refresh && !same_folder(before, job.folder)) return EAGAIN;
+        // Arm before enumeration. Any event (including overflow or watch loss)
+        // makes this whole snapshot stale, so the UI only needs readiness.
+        job.watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (job.watch >= 0 && inotify_add_watch(job.watch, target.c_str(),
+                IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+            ::close(job.watch);
+            job.watch = -1;
+        }
         for (;;) {
             if (generation != job.generation) return ECANCELED;
             errno = 0;
@@ -403,7 +459,7 @@ struct PickerIO {
                 break;
             }
             std::string name(entry->d_name);
-            if (name == "." || name == "..") continue;
+            if (name.empty() || name == "." || name == ".." || (!job.hidden && name.front() == '.')) continue;
             struct stat info{};
             auto full = join_path(target, name);
             int rc;
@@ -419,7 +475,7 @@ struct PickerIO {
         try {
             std::sort(job.rows.begin(), job.rows.end(), [&](const ListEntry &a, const ListEntry &b) {
                 if (generation != job.generation) throw Cancelled{};
-                return a.icon != b.icon ? a.icon == ":folder" : a.title < b.title;
+                return row_less(a, b);
             });
         } catch (const Cancelled &) { return ECANCELED; }
 
@@ -429,8 +485,8 @@ struct PickerIO {
         int error = identify(current, after);
         if (::close(current) && !error) error = errno;
         if (error) return error;
-        if (before.filesystem != after.filesystem || before.inode != after.inode ||
-            before.generation != after.generation || before.changes != after.changes) return EAGAIN;
+        if (!same_folder(before, after) || before.changes != after.changes) return EAGAIN;
+        job.folder = after;
         if (closedir(dir.release())) return errno;
         return 0;
     }
@@ -442,7 +498,8 @@ struct PickerIO {
             if (!getcwd(cwd, sizeof(cwd))) return errno;
             target = join_path(cwd, target);
         }
-        if (job.action == Action::Browse) return scan(job);
+        if (job.action == Action::Create) return create(job);
+        if (job.action == Action::Browse || job.action == Action::Refresh) return scan(job);
         struct stat info{};
         int rc;
         do { rc = stat(target.c_str(), &info); } while (rc && errno == EINTR);
@@ -484,18 +541,33 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<TextBox> path{std::make_shared<TextBox>()};
     std::shared_ptr<ListBox> files{std::make_shared<ListBox>()};
     std::shared_ptr<Button> up{std::make_shared<Button>("Up")};
+    std::shared_ptr<TextBox> folder_name{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> create{std::make_shared<Button>("Create folder")};
+    std::shared_ptr<Switch> hidden{std::make_shared<Switch>("Show hidden")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
     std::shared_ptr<Button> apply;
     using Action = PickerIO::Action;
     std::shared_ptr<PickerIO> io;
     std::string draft, pending_parent;
-    bool initial_pending{}, edited{};
+    file_version_t folder{};
+    TimerId timer{};
+    int watch{-1}, ticks{};
+    Action active{Action::Initial};
+    bool busy{}, edited{}, dirty{}, refresh_error{};
 
     Content(FilePicker &parent, bool save_mode)
         : Widget("FilePicker"), picker(parent), save(save_mode),
           apply(std::make_shared<Button>(save ? "Save" : "Open")) {
         add_child(path);
         add_child(up);
+        add_child(folder_name);
+        add_child(create);
+        add_child(hidden);
+        folder_name->set_placeholder("New folder name");
+        create->set_enabled(false);
+        create->on_click.connect([this] { make_folder(); });
+        folder_name->on_return_pressed.connect([this](const std::string &) { make_folder(); });
+        hidden->on_toggled.connect([this](bool) { dirty = true; });
         add_child(files);
         add_child(cancel);
         add_child(apply);
@@ -507,7 +579,7 @@ struct FilePicker::Content : Widget {
             edited = true;
             if (save) draft = text.substr(text.find_last_of('/') + 1);
             files->set_selected(-1);
-            if (!initial_pending) invalidate_request();
+            if (!busy || active != Action::Initial) invalidate_request();
         });
         up->on_click.connect([this]() {
             auto base = pending_parent.empty() ? directory : pending_parent;
@@ -520,6 +592,7 @@ struct FilePicker::Content : Widget {
             invalidate_request();
             const auto &row = files->entries_[index];
             if (save && row.icon == ":folder") return;
+            if (save) draft = row.title;
             path->set_text(join_path(directory, row.title));
         });
         files->on_activated.connect([this](int index) {
@@ -550,12 +623,35 @@ struct FilePicker::Content : Widget {
         Application::instance()->watch_fd(io->fd, [weak = weak_from_this()] {
             if (auto self = weak.lock()) static_cast<Content *>(self.get())->receive();
         });
+        timer = Application::instance()->set_interval(250, [weak = weak_from_this()] {
+            if (auto self = weak.lock()) static_cast<Content *>(self.get())->refresh();
+        });
         request(Action::Initial, std::move(start));
+    }
+
+    void drop_watch() {
+        if (watch < 0) return;
+        if (auto *app = Application::instance()) app->unwatch_fd(watch);
+        ::close(watch);
+        watch = -1;
+    }
+
+    void refresh() {
+        if (!io || busy || directory.empty()) return;
+        // Coalesce event bursts and periodically reconcile missed notifications.
+        if (!dirty && ++ticks < (watch < 0 ? 8 : 60)) return;
+        dirty = false;
+        ticks = 0;
+        request(Action::Refresh, directory);
     }
 
     void stop() {
         if (!io) return;
-        if (auto *app = Application::instance()) app->unwatch_fd(io->fd);
+        drop_watch();
+        if (auto *app = Application::instance()) {
+            app->cancel_timer(timer);
+            app->unwatch_fd(io->fd);
+        }
         io->discarded.swap(files->entries_);
         files->set_selected(-1);
         io->stop();
@@ -564,7 +660,10 @@ struct FilePicker::Content : Widget {
 
     void invalidate_request() {
         if (!io) return;
-        ++io->generation;
+        if (busy && active != Action::Refresh) {
+            ++io->generation;
+            busy = false;
+        }
         pending_parent.clear();
         status.clear();
         update();
@@ -572,11 +671,23 @@ struct FilePicker::Content : Widget {
 
     void request(Action action, std::string target) {
         if (!io) return;
-        initial_pending = action == Action::Initial;
+        if (busy && active == Action::Refresh && action != Action::Refresh) dirty = true;
+        active = action;
+        busy = true;
         if (target != pending_parent) pending_parent.clear();
-        status = initial_pending || action == Action::Browse ? "Reading folder…" : "Checking path…";
-        io->request(action, std::move(target));
+        if (action != Action::Refresh) {
+            refresh_error = false;
+            status = action == Action::Create ? "Creating folder…" :
+                     action == Action::Initial || action == Action::Browse ? "Reading folder…" : "Checking path…";
+        }
+        io->request(action, std::move(target), folder, hidden->is_checked(),
+                    action == Action::Create ? folder_name->text() : std::string{});
         update();
+    }
+
+    void make_folder() {
+        if (directory.empty() || (busy && active != Action::Refresh)) return;
+        request(Action::Create, directory);
     }
 
     void submit() {
@@ -599,34 +710,72 @@ struct FilePicker::Content : Widget {
             io->retire(std::move(job));
             return;
         }
-        initial_pending = false;
+        busy = false;
         pending_parent.clear();
+        bool refreshing = job->action == Action::Refresh;
         if (job->error) {
+            if (refreshing && !status.empty() && !refresh_error) {
+                io->retire(std::move(job));
+                return;
+            }
+            refresh_error = refreshing;
             switch (job->error) {
-                case EAGAIN: status = "Folder changed. Try again."; break;
-                case EINVAL: status = "Choose a regular file."; break;
+                case EAGAIN: status = "Folder changed. Reopen it."; break;
+                case EINVAL: status = job->action == Action::Create ? "Enter a single folder name." : "Choose a regular file."; break;
+                case EEXIST: status = "Name already in use."; break;
+                case ENAMETOOLONG: status = "Name or path too long."; break;
+                case ENOSPC: status = "No space left on device."; break;
                 case EACCES: case EPERM: status = "Permission denied."; break;
                 case ENOENT: status = "File or folder not found."; break;
                 case ENOTDIR: status = "Not a folder."; break;
                 case EROFS: status = "Read-only file system."; break;
                 default: status = std::strerror(job->error); break;
             }
+            if (job->created) status = "Created, but cannot open folder.";
         } else if (job->accepted) {
             auto keep_alive = picker.weak_from_this().lock();
             picker.close();
             if (!io) picker.on_path(job->target);
             return;
         } else {
-            bool initial = job->action == Action::Initial;
-            if (initial && !edited && save) draft = job->initial_name;
-            // A directory typed directly into the Save field isn't a filename.
-            if (job->action == Action::Save) draft.clear();
-            directory = std::move(job->target);
+            drop_watch();
+            watch = job->watch;
+            job->watch = -1;
+            if (watch >= 0) Application::instance()->watch_fd(watch, [weak = weak_from_this()] {
+                if (auto self = weak.lock()) {
+                    auto *content = static_cast<Content *>(self.get());
+                    content->drop_watch();
+                    content->dirty = true;
+                }
+            });
+            ticks = 0;
+            dirty = job->hidden != hidden->is_checked();
+            folder = job->folder;
+            int selected = -1;
+            if (refreshing && files->selected() >= 0) {
+                const auto &row = files->entries_[files->selected()];
+                auto found = std::lower_bound(job->rows.begin(), job->rows.end(), row, PickerIO::row_less);
+                if (found != job->rows.end() && found->title == row.title && found->icon == row.icon)
+                    selected = static_cast<int>(found - job->rows.begin());
+            }
             files->entries_.swap(job->rows);
-            files->first_ = 0;
-            files->set_selected(-1);
-            if (!initial || !edited) path->set_text(join_path(directory, initial ? job->initial_name : draft));
-            status.clear();
+            files->first_ = refreshing ? std::min(files->first_, std::max(0,
+                static_cast<int>(files->entries_.size()) - files->visible_rows())) : 0;
+            if (refreshing) files->restore_selection(selected);
+            else files->set_selected(-1);
+            if (!refreshing) {
+                bool initial = job->action == Action::Initial;
+                if (initial && !edited && save) draft = job->initial_name;
+                // A directory typed directly into the Save field isn't a filename.
+                if (job->action == Action::Save) draft.clear();
+                directory = std::move(job->target);
+                create->set_enabled(true);
+                folder_name->set_text({});
+                if (job->created) path->set_focus();
+                if (!initial || !edited) path->set_text(join_path(directory, initial ? job->initial_name : draft));
+            }
+            if (!refreshing || refresh_error) status.clear();
+            refresh_error = false;
         }
         io->retire(std::move(job));
         update();
@@ -639,7 +788,12 @@ struct FilePicker::Content : Widget {
         int row = ThemeManager::instance().control_height();
         path->set_bounds({gap, gap, width() - gap * 3 - button, row});
         up->set_bounds({width() - button - gap, gap, button, row});
-        files->set_bounds({gap, row + gap * 2, width() - gap * 2, height() - row * 2 - gap * 4});
+        int toolbar = row + gap * 2;
+        int toggle = ui_px(154), action = ui_px(124);
+        folder_name->set_bounds({gap, toolbar, width() - gap * 4 - toggle - action, row});
+        create->set_bounds({width() - gap * 2 - toggle - action, toolbar, action, row});
+        hidden->set_bounds({width() - gap - toggle, toolbar, toggle, row});
+        files->set_bounds({gap, row * 2 + gap * 3, width() - gap * 2, height() - row * 3 - gap * 5});
         cancel->set_bounds({width() - button * 2 - gap * 2, height() - row - gap, button, row});
         apply->set_bounds({width() - button - gap, height() - row - gap, button, row});
     }

@@ -2936,6 +2936,35 @@ static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mod
 
 static int64_t sys_mkdirat(int dirfd, const char *pathname, mode_t mode) {
     char full[256];
+    if (dirfd != AT_FDCWD) {
+        char leaf[256];
+        ssize_t len = copy_string_from_user(leaf, (uintptr_t)pathname, sizeof(leaf));
+        if (len < 0) return -14;
+        if (!len) return -2;
+        if (!strchr(leaf, '/') && strcmp(leaf, ".") && strcmp(leaf, "..")) {
+            /* As for exclusive openat, never redirect creation to a recycled
+             * open_path. Keep the original node pinned through the mutation. */
+            process_t *proc = sched_get_current_process();
+            file_descriptor_t *dir = fd_get(proc, dirfd);
+            if (!dir) return -9;
+            vfs_node_t *parent = dir->node;
+            int rc;
+            if (!parent || parent->flags != VFS_TYPE_DIRECTORY) rc = -20;
+            else if (!dir->open_path || vfs_lookup(dir->open_path) != parent) rc = -11;
+            else if ((size_t)len >= sizeof(parent->name) ||
+                     strlen(dir->open_path) + len + (strcmp(dir->open_path, "/") != 0) >= sizeof(full)) rc = -36;
+            else if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC)) rc = -13;
+            else if (vfs_readonly(parent)) rc = -30;
+            else if (!parent->ops || !parent->ops->mkdir) rc = -1;
+            else if (parent->ops->finddir && parent->ops->finddir(parent, leaf)) rc = -17;
+            else {
+                rc = parent->ops->mkdir(parent, leaf, mode & ~proc->umask);
+                if (!rc) inotify_emit(dir->open_path, leaf, IN_CREATE | IN_ISDIR, 0);
+            }
+            fd_release(dir);
+            return rc;
+        }
+    }
     build_at_path(dirfd, pathname, full, sizeof(full));
     if (full[0] == '\0')
         return -14; /* -EFAULT */
