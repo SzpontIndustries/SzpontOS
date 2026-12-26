@@ -48,6 +48,7 @@ struct parsefile;
 
 void resetinput(void);
 int editing_input(void);
+void sh_history_finish(int);
 int pgetc(void);
 int preadbuffer(void);
 int preadateof(void);

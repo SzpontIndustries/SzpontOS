@@ -40,6 +40,7 @@
 #include <termios.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <poll.h>
 #include <limits.h>
 #include <wchar.h>
@@ -131,7 +132,8 @@ pgetc(void)
 }
 
 
-#define SH_HIST_MAX 64
+#define SH_HIST_MAX 1024
+#define SH_HIST_BYTES (4 * 1024 * 1024)
 #define SH_INPUT_LIMIT (1024 * 1024)
 
 struct editbuf {
@@ -139,22 +141,236 @@ struct editbuf {
 	int len, pos, capacity;
 };
 
-static char *s_history[SH_HIST_MAX];
-static int s_history_count;
+struct history_list {
+	char *items[SH_HIST_MAX];
+	int count;
+	size_t bytes;
+};
+
+static struct history_list history_list;
+#define s_history history_list.items
+#define s_history_count history_list.count
+static int history_limit, unsaved;
+static char history_path[256];
+static struct editbuf command;
+static int command_overflow;
+static int valid_text(const char *, int);
+
+static void
+history_clear(struct history_list *h)
+{
+	while (h->count)
+		free(h->items[--h->count]);
+	h->bytes = 0;
+}
+
+static void
+history_drop(struct history_list *h)
+{
+	h->bytes -= strlen(h->items[0]) + 1;
+	free(h->items[0]);
+	memmove(h->items, h->items + 1, --h->count * sizeof(*h->items));
+}
+
+static int
+history_append(struct history_list *h, const char *cmd)
+{
+	if (h->count && !strcmp(h->items[h->count - 1], cmd))
+		return 0;
+	char *copy = strdup(cmd);
+	if (!copy)
+		return -1;
+	size_t n = strlen(cmd) + 1;
+	while (h->count >= history_limit || h->bytes + n > SH_HIST_BYTES)
+		history_drop(h);
+	h->items[h->count++] = copy;
+	h->bytes += n;
+	return 1;
+}
+
+static int
+private_file(int fd, struct stat *st)
+{
+	return !fstat(fd, st) && S_ISREG(st->st_mode) && st->st_nlink == 1 &&
+	    st->st_uid == geteuid() && !(st->st_mode & 077);
+}
+
+/* Include the terminating NUL in the signature and in each UTF-8 record.
+ * Newlines (including trailing ones) are ordinary command bytes. */
+static char history_magic[] = "SzpontSH-1";
+
+static int
+history_io(int fd, char *p, size_t n, int writing)
+{
+	while (n) {
+		ssize_t done = writing ? write(fd, p, n) : read(fd, p, n);
+		if (done < 0 && errno == EINTR && !int_pending())
+			continue;
+		if (done <= 0)
+			return 0;
+		p += done;
+		n -= done;
+	}
+	return 1;
+}
+
+static int
+history_load(struct history_list *h, file_version_t *version)
+{
+	struct stat st;
+	int fd = open(history_path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return errno == ENOENT;
+	int ok = private_file(fd, &st) && st.st_size >= 0 &&
+	    (size_t)st.st_size <= SH_HIST_BYTES + sizeof(history_magic) &&
+	    !fversion(fd, version);
+	if (!ok || !st.st_size) {
+		close(fd);
+		return ok;
+	}
+	size_t size = st.st_size;
+	char *data = malloc(size);
+	ok = data && history_io(fd, data, size, 0) && size >= sizeof(history_magic) &&
+	    !memcmp(data, history_magic, sizeof(history_magic));
+	close(fd);
+	int records = 0;
+	for (size_t i = sizeof(history_magic); ok && i < size;) {
+		char *end = memchr(data + i, 0, size - i);
+		if (!end || end == data + i || end - (data + i) > SH_INPUT_LIMIT ||
+		    ++records > SH_HIST_MAX || !valid_text(data + i, end - (data + i)) ||
+		    history_append(h, data + i) < 0) {
+			ok = 0;
+			break;
+		}
+		i = end - data + 1;
+	}
+	free(data);
+	return ok;
+}
+
+static int
+history_replace(const struct history_list *h, const file_version_t *old)
+{
+	char tmp[256];
+	struct stat st;
+	file_version_t staged;
+	snprintf(tmp, sizeof(tmp), "%s.XXXXXX", history_path);
+	int fd = mkstemp(tmp);
+	if (fd < 0)
+		return 0;
+	int ok = private_file(fd, &st) && history_io(fd, history_magic, sizeof(history_magic), 1);
+	for (int i = 0; ok && i < h->count; i++)
+		ok = history_io(fd, h->items[i], strlen(h->items[i]) + 1, 1);
+	if (ok)
+		ok = fsync(fd) == 0;
+	int versioned = !fversion(fd, &staged);
+	if (close(fd) || !ok || !versioned ||
+	    szpont_publish_file(tmp, history_path, old->filesystem ? 0 : RENAME_NOREPLACE,
+	    &staged, old->filesystem ? old : NULL)) {
+		if (versioned)
+			szpont_publish_file(tmp, NULL, 0, &staged, NULL);
+		return 0;
+	}
+	/* Publication is final even if directory sync fails. */
+	strrchr(tmp, '/')[1] = '\0';
+	fd = open(tmp, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+	if (fd >= 0) {
+		fsync(fd);
+		close(fd);
+	}
+	return 1;
+}
+
+/* Never lock the replaced inode. Readers can take an atomic snapshot without
+ * locking; writers merge only the uncommitted tail under a stable side lock. */
+static void
+history_sync(void)
+{
+	struct history_list latest = {0};
+	file_version_t version = {0};
+	int lock = -1;
+	if (!history_path[0])
+		return;
+	if (unsaved) {
+		char path[256];
+		struct stat st;
+		snprintf(path, sizeof(path), "%s.lock", history_path);
+		lock = open(path, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+		if (lock < 0 && errno == EEXIST)
+			lock = open(path, O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		if (lock < 0 || !private_file(lock, &st))
+			goto out;
+		for (int tries = 0; flock(lock, LOCK_EX | LOCK_NB); tries++) {
+			if (tries >= 100 || int_pending() ||
+			    (errno != EAGAIN && errno != EINTR && errno != EWOULDBLOCK))
+				goto out;
+			usleep(2000);
+		}
+	}
+	if (!history_load(&latest, &version))
+		goto out;
+	for (int i = s_history_count - unsaved; i < s_history_count; i++)
+		if (history_append(&latest, s_history[i]) < 0)
+			goto out;
+	if (unsaved && !history_replace(&latest, &version))
+		goto out;
+	unsaved = 0;
+	history_clear(&history_list);
+	history_list = latest;
+	latest.count = 0;
+out:
+	if (lock >= 0)
+		close(lock);
+	history_clear(&latest);
+}
+
+static void
+history_prepare(void)
+{
+	const char *size = lookupvar("HISTSIZE"), *file = lookupvar("HISTFILE");
+	const char *home = lookupvar("HOME");
+	char path[256] = "", *end;
+	long limit = size ? strtol(size, &end, 10) : 0;
+	if (!size || end == size || *end || limit < 0)
+		limit = 64;
+	history_limit = limit > SH_HIST_MAX ? SH_HIST_MAX : (int)limit;
+	if (history_limit && !privileged && getuid() == geteuid()) {
+		int n = 0;
+		if (file && *file && strcmp(file, "/dev/null")) {
+			char cwd[256];
+			if (*file == '/')
+				n = snprintf(path, sizeof(path), "%s", file);
+			else if (getcwd(cwd, sizeof(cwd)))
+				n = snprintf(path, sizeof(path), "%s/%s", cwd, file);
+		} else if (!file && home && *home == '/')
+			n = snprintf(path, sizeof(path), "%s/.sh_history", home);
+		const char *base = strrchr(path, '/');
+		if (n < 0 || (size_t)n > sizeof(path) - sizeof(".XXXXXX") ||
+		    !base || !base[1] || strlen(base + 1) > 128 - sizeof(".XXXXXX"))
+			path[0] = '\0';
+	}
+	if (strcmp(path, history_path)) {
+		history_clear(&history_list);
+		unsaved = 0;
+		strcpy(history_path, path);
+	}
+	while (s_history_count > history_limit)
+		history_drop(&history_list);
+	if (unsaved > s_history_count)
+		unsaved = s_history_count;
+	history_sync();
+}
 
 static void
 sh_history_add(const char *cmd)
 {
-	if (!*cmd || (s_history_count && !strcmp(s_history[s_history_count - 1], cmd)))
+	if (!history_limit || !*cmd || history_append(&history_list, cmd) <= 0)
 		return;
-	char *copy = strdup(cmd);
-	if (!copy)
-		return;
-	if (s_history_count == SH_HIST_MAX) {
-		free(s_history[0]);
-		memmove(s_history, s_history + 1, --s_history_count * sizeof(*s_history));
+	if (history_path[0]) {
+		if (unsaved < s_history_count)
+			unsaved++;
+		history_sync();
 	}
-	s_history[s_history_count++] = copy;
 }
 
 /* Leave room for the parser's final newline and NUL, even at the limit. */
@@ -189,6 +405,32 @@ insert_text(struct editbuf *b, const char *text, int n)
 	b->len += n;
 	b->pos += n;
 	return 1;
+}
+
+/* One accepted paste can supply several parser commands, and one command
+ * can require several edits at PS2. Preserve the original submission. */
+static void
+history_collect(const struct editbuf *line)
+{
+	if (!history_limit || command_overflow)
+		return;
+	if ((command.len && !insert_text(&command, "\n", 1)) ||
+	    !insert_text(&command, line->data, line->len))
+		command_overflow = 1;
+}
+
+void
+sh_history_finish(int accepted)
+{
+	int saved_errno = errno;
+	INTOFF;
+	if (accepted && command.len && !command_overflow)
+		sh_history_add(command.data);
+	free(command.data);
+	command = (struct editbuf){0};
+	command_overflow = 0;
+	INTON;
+	errno = saved_errno;
 }
 
 static void
@@ -818,7 +1060,7 @@ interactive_readline(int fd)
 	struct display d = { .cols = 80, .rows = 24, .prompt = getprompt(NULL) };
 	struct history_search *search = &d.search;
 	int bracketed = paste_terminal();
-	int hist = s_history_count, failed = decoder.pasting ? 2 : 0;
+	int hist, failed = decoder.pasting ? 2 : 0;
 	int result = -1, used = 0, saved_errno;
 	char pending[4];
 
@@ -832,6 +1074,9 @@ interactive_readline(int fd)
 
 	/* Defer the shell's nonlocal interrupt until after terminal cleanup. */
 	INTOFF;
+	if (!command.len && !command_overflow)
+		history_prepare();
+	hist = s_history_count;
 	if (!reserve(&line, 0) || tcsetattr(fd, TCSANOW, &raw) < 0)
 		goto done;
 	if (bracketed)
@@ -911,7 +1156,7 @@ interactive_readline(int fd)
 				redraw(&d, &line);
 			}
 			term_literal("\r\n");
-			sh_history_add(line.data);
+			history_collect(&line);
 			line.data[line.len++] = '\n';
 			line.data[line.len] = '\0';
 			if (parsefile->buf != basebuf)

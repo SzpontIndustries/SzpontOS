@@ -205,6 +205,7 @@ static void
 reset(void)
 {
 	reseteval();
+	sh_history_finish(0);
 	resetinput();
 }
 
@@ -234,6 +235,8 @@ cmdloop(int top)
 			flushout(&output);
 		}
 		n = parsecmd(inter);
+		if (inter)
+			sh_history_finish(n != NEOF);
 		/* showtree(n); DEBUG */
 		if (n == NEOF) {
 			if (!top || numeof >= 50)
