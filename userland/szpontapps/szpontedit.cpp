@@ -164,14 +164,15 @@ private:
     void open_file(const std::string &path) {
         std::string contents;
         struct stat opened {};
-        auto result = load_file(path, contents, opened);
+        file_version_t version {};
+        auto result = load_file(path, contents, opened, version);
         if (result != FileResult::Ok || !Utf8::valid(contents)) {
             if (result == FileResult::TooLarge) status("The file exceeds the 2 MiB editor limit.", true);
             else if (result == FileResult::Ok) status("This file is not a UTF-8 text document.", true);
             else status("The document could not be opened.", true);
             return;
         }
-        document_ = {path, contents, opened};
+        document_ = {path, contents, opened, version};
         text_->set_text(std::move(contents));
         title();
         status("UTF-8");
@@ -192,6 +193,7 @@ private:
             auto result = document_.save(target, text_->text(), error);
             title();
             if (result == StoreResult::Saved) status("Saved");
+            else if (result == StoreResult::Conflict) status("Save conflict: " + error, true);
             else status(error, true);
             focus_editor();
         };

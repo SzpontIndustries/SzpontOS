@@ -22,6 +22,18 @@
 
 #define RENAME_NOREPLACE 0x00000001U
 
+typedef struct file_version {
+    uint64_t filesystem, inode, generation, changes;
+} file_version_t;
+
+typedef struct publish_guard {
+    file_version_t source, destination;
+} publish_guard_t;
+
+uint64_t vfs_unique_id(void);
+bool vfs_version_matches(const file_version_t *actual, const file_version_t *expected);
+int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const publish_guard_t *guard);
+
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
@@ -107,6 +119,11 @@ typedef struct vfs_ops {
     short (*poll)(struct file_descriptor *file, short events);
     /* Preserve storage errors for callers that must prove absence. */
     struct vfs_node *(*finddir_checked)(struct vfs_node *node, const char *name, int *error);
+    int (*version)(struct vfs_node *, file_version_t *);
+    /* Pin the newly created inode before releasing the namespace lock. */
+    int (*create_pinned)(struct vfs_node *, const char *, mode_t, struct vfs_node **);
+    int (*publish)(struct vfs_node *, const char *, struct vfs_node *, const char *, unsigned,
+                   const publish_guard_t *);
 } vfs_ops_t;
 
 typedef struct vfs_node {

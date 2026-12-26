@@ -426,11 +426,16 @@ static int64_t sys_open(const char *path, int flags, mode_t mode) {
                 return -38; /* ENOSYS */
 
             mode_t actual_mode = (mode ? mode : 0666) & ~proc->umask;
-            int r = parent->ops->create(parent, file_name, actual_mode);
+            int r;
+            if (parent->ops->create_pinned)
+                r = parent->ops->create_pinned(parent, file_name, actual_mode, &node);
+            else
+                r = parent->ops->create(parent, file_name, actual_mode);
             if (r != 0)
                 return (r < 0) ? r : -5;
 
-            node = vfs_lookup(full_path);
+            if (node) __atomic_store_n(&node->mount, parent->mount, __ATOMIC_RELEASE);
+            else node = vfs_lookup(full_path);
             if (!node)
                 return -2;
             newly_created = true;
@@ -1406,6 +1411,33 @@ static int64_t sys_rename(const char *oldpath, const char *newpath) {
     if (!get_user_string(kold, oldpath, sizeof(kold)) || !get_user_string(knew, newpath, sizeof(knew)))
         return -14; /* -EFAULT */
     return vfs_rename(kold, knew, 0);
+}
+
+static int64_t sys_fversion(int fd, uintptr_t out) {
+    file_descriptor_t *file = fd_get(sched_get_current_process(), fd);
+    if (!file) return -9;
+    vfs_node_t *node = file->node;
+    file_version_t version;
+    int rc = -95;
+    if (node && node->flags == VFS_TYPE_FILE && node->ops && node->ops->version)
+        rc = node->ops->version(node, &version);
+    fd_release(file);
+    if (rc) return rc;
+    return copy_to_user(out, &version, sizeof(version)) ? 0 : -14;
+}
+
+static int64_t sys_publish_file(uintptr_t from, uintptr_t to, unsigned flags,
+                                uintptr_t source, uintptr_t destination) {
+    if ((flags & ~RENAME_NOREPLACE) || (!to && flags) || (!!destination != (to && !flags)))
+        return -22;
+    char oldpath[256], newpath[256];
+    publish_guard_t guard = {0};
+    if (copy_string_from_user(oldpath, from, sizeof(oldpath)) < 0 ||
+        (to && copy_string_from_user(newpath, to, sizeof(newpath)) < 0) ||
+        !copy_from_user(&guard.source, source, sizeof(guard.source)) ||
+        (destination && !copy_from_user(&guard.destination, destination, sizeof(guard.destination))))
+        return -14;
+    return vfs_publish(oldpath, to ? newpath : NULL, flags, &guard);
 }
 
 static int64_t sys_renameat2(const char *oldpath, const char *newpath, unsigned flags) {
@@ -3102,6 +3134,10 @@ static void *sys_mmap(void *addr, size_t length, int prot, int flags, int fd, of
         node = proc->fds[fd]->node;
         if (!node->ops || (!node->ops->read && !node->ops->mmap))
             return (void *)-19;
+        /* The generic mapper copies pages and has no writeback. Never claim
+         * that stores to such a copy modify a versioned regular file. */
+        if (node->ops->version && !node->ops->mmap && (flags & 1) && (prot & 2))
+            return (void *)-95;
     }
     if (!proc->mmap_current)
         proc->mmap_current = 0x0000600000000000ULL;
@@ -3782,6 +3818,10 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         return sys_ftruncate((int)a1, (off_t)a2);
     case SYS_rename:
         return sys_rename((const char *)a1, (const char *)a2);
+    case SYS_fversion:
+        return sys_fversion((int)a1, a2);
+    case SYS_publish_file:
+        return sys_publish_file(a1, a2, (unsigned)a3, a4, a5);
     case SYS_renameat2:
         return sys_renameat2((const char *)a1, (const char *)a2, (unsigned)a3);
     case SYS_mkdir:

@@ -126,6 +126,14 @@ void perror(const char *s);
 
 int rename(const char *oldpath, const char *newpath);
 int renameat2(const char *oldpath, const char *newpath, unsigned flags);
+typedef struct file_version {
+    unsigned long filesystem, inode, generation, changes;
+} file_version_t;
+int fversion(int fd, file_version_t *version);
+/* Use RENAME_NOREPLACE with a null destination version for creation.
+ * A null newpath removes only the matching staging file. */
+int szpont_publish_file(const char *oldpath, const char *newpath, unsigned flags,
+                        const file_version_t *source, const file_version_t *destination);
 int remove(const char *pathname);
 
 #define setlinebuf(stream) setvbuf((stream), NULL, _IOLBF, 0)

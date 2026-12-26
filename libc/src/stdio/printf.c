@@ -1215,6 +1215,20 @@ int rename(const char *oldpath, const char *newpath) {
     return 0;
 }
 
+int fversion(int fd, file_version_t *version) {
+    int64_t rc = __syscall2(SYS_fversion, fd, (int64_t)version);
+    if (rc < 0) { errno = -rc; return -1; }
+    return 0;
+}
+
+int szpont_publish_file(const char *oldpath, const char *newpath, unsigned flags,
+                        const file_version_t *source, const file_version_t *destination) {
+    int64_t rc = __syscall5(SYS_publish_file, (int64_t)oldpath, (int64_t)newpath, flags,
+                            (int64_t)source, (int64_t)destination);
+    if (rc < 0) { errno = -rc; return -1; }
+    return 0;
+}
+
 int renameat2(const char *oldpath, const char *newpath, unsigned flags) {
     if (!oldpath || !newpath) {
         errno = EINVAL;

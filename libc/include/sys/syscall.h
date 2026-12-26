@@ -76,6 +76,8 @@ extern "C" {
 #define SYS_chdir 80
 #define SYS_rename 82
 #define SYS_renameat2 316
+#define SYS_fversion 500
+#define SYS_publish_file 501
 #define SYS_mkdir 83
 #define SYS_rmdir 84
 #define SYS_creat 85

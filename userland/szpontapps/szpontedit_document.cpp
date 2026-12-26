@@ -22,12 +22,17 @@ bool same_ownership(const struct stat &a, const struct stat &b) {
     return a.st_uid == b.st_uid && a.st_gid == b.st_gid;
 }
 
-FileResult load_file(const std::string &path, std::string &data, struct stat &status) {
+static bool same_version(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem == b.filesystem && a.inode == b.inode &&
+           a.generation == b.generation && a.changes == b.changes;
+}
+
+FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version) {
     if (lstat(path.c_str(), &status) != 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
     if (!S_ISREG(status.st_mode)) return FileResult::Unavailable;
     int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT ? FileResult::Missing : FileResult::Unavailable;
-    if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
+    if (fversion(fd, &version) != 0 || fstat(fd, &status) != 0 || !S_ISREG(status.st_mode)) {
         close(fd);
         return FileResult::Unavailable;
     }
@@ -52,11 +57,10 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
     // Bind the saved snapshot to the bytes read through this descriptor. A
     // concurrent writer must not leave the editor believing it loaded a
     // stable version when the file changed during the read.
-    struct stat after {};
+    file_version_t after {};
     if (result == FileResult::Ok &&
-        (fstat(fd, &after) != 0 || !same_file(status, after) || status.st_size != after.st_size ||
-         status.st_mtim.tv_sec != after.st_mtim.tv_sec || status.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
-         status.st_ctim.tv_sec != after.st_ctim.tv_sec || status.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) {
+        (fversion(fd, &after) != 0 || !same_version(version, after) ||
+         static_cast<off_t>(data.size()) != status.st_size)) {
         result = FileResult::Unavailable;
     }
     close(fd);
@@ -168,7 +172,8 @@ bool report_save_error(int cause, const char *operation, std::string &error) {
     return false;
 }
 
-StoreResult store_file(const Destination &target, const std::string &contents, struct stat &saved, std::string &error) {
+StoreResult store_file(const Destination &target, const std::string &contents, struct stat &saved,
+                       file_version_t &published, std::string &error) {
     const auto &path = target.path;
     const auto &expected = target.expected;
     const bool exists = target.state == FileResult::Ok;
@@ -185,8 +190,11 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
         }
         return StoreResult::Rejected;
     }
-    bool ok = true;
-    for (size_t offset = 0; offset < contents.size();) {
+    file_version_t staged {};
+    bool conflict = false;
+    bool ok = fversion(fd, &staged) == 0;
+    if (!ok) report_save_error(errno, "File version unavailable", error);
+    for (size_t offset = 0; ok && offset < contents.size();) {
         auto size = write(fd, contents.data() + offset, contents.size() - offset);
         if (size <= 0) {
             const int cause = size < 0 ? errno : EIO;
@@ -196,11 +204,6 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
         }
         offset += static_cast<size_t>(size);
     }
-    auto destination_unchanged = [&]() {
-        auto conflict = classify(Destination(path), target.before, exists ? &expected : nullptr);
-        return !report_conflict(conflict, Phase::Destination, error);
-    };
-    if (ok) ok = destination_unchanged();
     struct stat written {};
     auto inspect_temporary = [&]() {
         if (fstat(fd, &written) != 0) return report_save_error(errno, "File check failed", error);
@@ -216,31 +219,59 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
         if (ok && fchmod(fd, permissions) != 0)
             ok = report_save_error(errno, "Setting permissions failed", error);
     }
+    // Bind the version to the bytes and metadata we actually intend to publish.
+    // Even a write through another descriptor during staging must not slip in.
+    if (ok && fversion(fd, &staged) != 0) ok = report_save_error(errno, "File version failed", error);
     if (ok && fsync(fd) != 0) ok = report_save_error(errno, "File sync failed", error);
     if (ok) ok = inspect_temporary();
+    if (ok && (written.st_size != static_cast<off_t>(contents.size()) || written.st_nlink != 1)) {
+        conflict = true;
+        ok = false;
+    }
+    char bytes[8192];
+    for (size_t offset = 0; ok && offset < contents.size();) {
+        auto n = pread(fd, bytes, sizeof(bytes), offset);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ok = report_save_error(errno, "File verification failed", error);
+        } else if (!n || contents.compare(offset, n, bytes, n) != 0) {
+            conflict = true;
+            ok = false;
+        } else offset += static_cast<size_t>(n);
+    }
     if (ok && exists && (written.st_mode & 07777) != permissions) {
         error = "Temporary file permissions did not match. The original was kept. Save again to retry.";
         std::printf("[SzpontEdit] Save rejected: temporary file permissions mismatch\n");
         ok = false;
     }
-    // Always close, but keep the first failure if cleanup also fails.
+    if (!ok && !conflict) fversion(fd, &staged);
     if (close(fd) != 0 && ok) ok = report_save_error(errno, "File close failed", error);
-    if (ok) ok = destination_unchanged();
-    // The absent case must never replace a file created while Save As was
-    // being confirmed. Existing destinations are rechecked immediately above.
-    if (ok && renameat2(temporary.c_str(), path.c_str(), exists ? 0U : RENAME_NOREPLACE) != 0)
-        ok = report_save_error(errno, "File replacement failed", error);
+    if (ok && szpont_publish_file(temporary.c_str(), path.c_str(), exists ? 0U : RENAME_NOREPLACE,
+                                  &staged, exists ? &target.version : nullptr) != 0) {
+        const int cause = errno;
+        conflict = cause == EAGAIN || cause == EEXIST || cause == ENOENT;
+        if (!conflict) report_save_error(cause, "File replacement failed", error);
+        ok = false;
+    }
     if (!ok) {
-        unlink(temporary.c_str());
+        if (staged.filesystem) szpont_publish_file(temporary.c_str(), nullptr, 0, &staged, nullptr);
+        if (conflict) {
+            // Diagnose only after rejection; this lookup never authorizes a rename.
+            auto reason = classify(Destination(path), target.before, exists ? &expected : nullptr);
+            if (!report_conflict(reason, Phase::Destination, error))
+                error = "File changed. Use Save as (Ctrl+Shift+S) to keep your edits.";
+            return StoreResult::Conflict;
+        }
         return StoreResult::Rejected;
     }
     saved = written;
+    published = staged;
     return sync_document(path, error);
 }
 
 } // namespace
 
-Destination::Destination(const std::string &name) : path(name), state(load_file(path, before, expected)) {}
+Destination::Destination(const std::string &name) : path(name), state(load_file(path, before, expected, version)) {}
 
 bool Document::dirty(const std::string &text) const { return sync_pending || text != saved; }
 
@@ -249,17 +280,21 @@ StoreResult Document::save(const Destination &target, const std::string &text, s
     if (target.path == path) {
         const bool sync_only = sync_pending && text == saved;
         auto conflict = classify(target, saved, &identity, sync_only);
-        if (report_conflict(conflict, Phase::OpenDocument, error)) return StoreResult::Rejected;
+        if (report_conflict(conflict, Phase::OpenDocument, error)) return StoreResult::Conflict;
+        if (!same_version(target.version, version)) {
+            error = "The file changed since you opened it. Save as a new file to keep your edits.";
+            return StoreResult::Conflict;
+        }
         if (sync_only) {
             auto result = sync_document(path, error);
             sync_pending = result == StoreResult::SyncPending;
             return result;
         }
     } else if (report_conflict(replacement_conflict(target), Phase::Destination, error)) {
-        return StoreResult::Rejected;
+        return StoreResult::Conflict;
     }
-    auto result = store_file(target, text, identity, error);
-    if (result != StoreResult::Rejected) {
+    auto result = store_file(target, text, identity, version, error);
+    if (result == StoreResult::Saved || result == StoreResult::SyncPending) {
         path = target.path;
         saved = text;
         sync_pending = result == StoreResult::SyncPending;

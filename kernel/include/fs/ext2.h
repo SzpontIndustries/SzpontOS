@@ -135,6 +135,8 @@ typedef struct ext2_fs {
     bool busy;
     wait_queue_t available;
     struct ext2_node_info *nodes[EXT2_INODE_BUCKETS];
+    uint64_t instance;
+    struct ext2_version *versions[EXT2_INODE_BUCKETS];
     struct ext2_node_info *orphans;
 } ext2_fs_t;
 

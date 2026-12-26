@@ -1062,18 +1062,41 @@ int vfs_rmdir(const char *path) {
     return -1;
 }
 
+uint64_t vfs_unique_id(void) {
+    static uint64_t serial;
+    return __atomic_add_fetch(&serial, 1, __ATOMIC_RELAXED);
+}
+
+bool vfs_version_matches(const file_version_t *actual, const file_version_t *expected) {
+    return actual && actual->filesystem && actual->filesystem == expected->filesystem &&
+           actual->inode == expected->inode && actual->generation == expected->generation &&
+           actual->changes == expected->changes;
+}
+
 int vfs_rename(const char *oldpath, const char *newpath, unsigned flags) {
-    if (!oldpath || !newpath)
+    return vfs_publish(oldpath, newpath, flags, NULL);
+}
+
+int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const publish_guard_t *guard) {
+    /* A guarded removal cleans up a failed staging file without unlinking a substitute. */
+    bool cleanup = guard && !newpath;
+    if (!oldpath || (!newpath && !cleanup))
         return -22;
 
     char full_old[256], full_new[256];
     if (vfs_resolve_path(oldpath, full_old, sizeof(full_old)) != 0)
         return -2;
-    if (vfs_resolve_path(newpath, full_new, sizeof(full_new)) != 0)
+    if (vfs_resolve_path(cleanup ? oldpath : newpath, full_new, sizeof(full_new)) != 0)
         return -2;
 
     char old_parent_path[256], old_name[128];
     char new_parent_path[256], new_name[128];
+
+    if (guard) {
+        const char *from = strrchr(full_old, '/'), *to = strrchr(full_new, '/');
+        if (!from || !to || !from[1] || !to[1]) return -22;
+        if (strlen(from + 1) >= sizeof(old_name) || strlen(to + 1) >= sizeof(new_name)) return -36;
+    }
 
     if (vfs_split_parent(full_old, old_parent_path, sizeof(old_parent_path), old_name, sizeof(old_name)) != 0)
         return -2;
@@ -1094,8 +1117,16 @@ int vfs_rename(const char *oldpath, const char *newpath, unsigned flags) {
     }
 
     if (flags & ~RENAME_NOREPLACE) return -22;
+    if (guard && (!old_parent->ops || !old_parent->ops->publish || old_parent->ops != new_parent->ops))
+        return -95;
     if (old_parent->ops && old_parent->ops->rename) {
-        int r = old_parent->ops->rename(old_parent, old_name, new_parent, new_name, flags);
+        int r = guard ? old_parent->ops->publish(old_parent, old_name, new_parent,
+                                                cleanup ? NULL : new_name, flags, guard)
+                      : old_parent->ops->rename(old_parent, old_name, new_parent, new_name, flags);
+        if (!r && cleanup) {
+            inotify_emit(old_parent_path, old_name, IN_DELETE, 0);
+            return 0;
+        }
         if (r == 0) {
             static uint32_t s_cookie = 1;
             uint32_t cookie = s_cookie++;
