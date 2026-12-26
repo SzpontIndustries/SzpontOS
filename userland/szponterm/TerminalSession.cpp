@@ -159,14 +159,21 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
 
     if (pid == 0) {
         close(master);
-        setsid();
-        ioctl(slave, TIOCSCTTY, 0);
-        tcsetpgrp(slave, getpid());
+        if (setsid() < 0 || ioctl(slave, TIOCSCTTY, nullptr) < 0 || tcsetpgrp(slave, getpid()) < 0)
+            _exit(126);
 
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
+        signal(SIGTTIN, SIG_DFL);
+        signal(SIGTTOU, SIG_DFL);
+        signal(SIGCONT, SIG_DFL);
+        signal(SIGWINCH, SIG_DFL);
+        signal(SIGHUP, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
+        sigset_t empty;
+        sigemptyset(&empty);
+        if (sigprocmask(SIG_SETMASK, &empty, nullptr) < 0) _exit(126);
 
         dup2(slave, 0);
         dup2(slave, 1);
@@ -182,11 +189,9 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
             perror("szponterm: session environment");
             _exit(127);
         }
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d", rows_);
-        setenv("LINES", buf, 1);
-        snprintf(buf, sizeof(buf), "%d", cols_);
-        setenv("COLUMNS", buf, 1);
+        // Let curses query the live PTY rather than pinning its initial size.
+        unsetenv("LINES");
+        unsetenv("COLUMNS");
 
         if (!exec_args.empty()) {
             std::vector<char *> argv;
@@ -409,9 +414,6 @@ void TerminalSession::resize(int cols, int rows) {
         ws.ws_col = static_cast<unsigned short>(cols_);
         ws.ws_row = static_cast<unsigned short>(rows_);
         ioctl(master_fd_, TIOCSWINSZ, &ws);
-    }
-    if (child_pid_ > 1) {
-        kill(child_pid_, SIGWINCH);
     }
     if (on_dirty) on_dirty();
 }

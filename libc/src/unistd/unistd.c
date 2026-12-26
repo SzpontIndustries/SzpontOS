@@ -554,6 +554,14 @@ int raise(int sig) {
 }
 
 int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) {
+    extern void __szpont_sigrestore(void);
+    struct sigaction installed;
+    if (act && act->sa_handler != SIG_DFL && act->sa_handler != SIG_IGN) {
+        installed = *act;
+        installed.sa_restorer = __szpont_sigrestore;
+        installed.sa_flags |= 0x04000000; /* SA_RESTORER */
+        act = &installed;
+    }
     return (int)__syscall4(SYS_rt_sigaction, signum, (int64_t)act, (int64_t)oldact, sizeof(sigset_t));
 }
 

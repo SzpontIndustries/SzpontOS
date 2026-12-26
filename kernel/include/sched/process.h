@@ -97,6 +97,7 @@ typedef struct process {
     uint64_t cpu_time_ns;
     bool stop_event;
     bool continue_event;
+    uint8_t stop_signal;
     wait_queue_t wait_child;
 
     /* Resource Limits */
@@ -154,6 +155,8 @@ void process_signal_pgrp(pid_t pgid, int sig);
 int process_ctty_set_pgrp(vfs_node_t *ctty, pid_t pgid);
 int process_ctty_acquire(vfs_node_t *ctty);
 void process_check_signals(void);
+void process_exec_signals(void);
+void process_deliver_terminal_signal(uint64_t result);
 size_t process_get_list(proc_info_t *buf, size_t max_count);
 
 int process_setpgid(pid_t pid, pid_t pgid);

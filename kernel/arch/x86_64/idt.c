@@ -198,6 +198,7 @@ void isr_handler(interrupt_frame_t *frame) {
 
     /* Check for fatal signals or zombie state when returning to Ring 3 */
     if ((frame->cs & 3) == 3) {
+        process_check_signals();
         process_t *curr_proc = sched_get_current_process();
         if (curr_proc) {
             if (curr_proc->status == PROCESS_ZOMBIE) {

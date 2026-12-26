@@ -253,6 +253,41 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
     return written ? (ssize_t)written : -11;
 }
 
+static int pty_terminal_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
+    if (!arg) return -22;
+    struct winsize ws;
+    pid_t group;
+    if (request == TIOCSWINSZ && !copy_from_user(&ws, arg, sizeof(ws))) return -14;
+    if (request == 0x5410 && !copy_from_user(&group, arg, sizeof(group))) return -14;
+
+    spinlock_acquire(&pty->lock);
+    int result = 0;
+    pid_t notify = 0;
+    switch (request) {
+    case TIOCGWINSZ:
+        ws = pty->ws;
+        break;
+    case TIOCSWINSZ:
+        if (memcmp(&pty->ws, &ws, sizeof(ws))) {
+            pty->ws = ws;
+            notify = pty->fg_pgrp;
+        }
+        break;
+    case 0x540F: /* TIOCGPGRP */
+        group = pty->fg_pgrp;
+        break;
+    case 0x5410: /* TIOCSPGRP */
+        result = process_ctty_set_pgrp(pty->slave_node, group);
+        if (!result) pty->fg_pgrp = group;
+        break;
+    }
+    spinlock_release(&pty->lock);
+    if (notify > 1) process_signal_pgrp(notify, SIGWINCH);
+    if (request == TIOCGWINSZ && !copy_to_user(arg, &ws, sizeof(ws))) return -14;
+    if (request == 0x540F && !copy_to_user(arg, &group, sizeof(group))) return -14;
+    return result;
+}
+
 static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
     pty_pair_t *pty = (pty_pair_t *)node->device_data;
     if (!pty)
@@ -275,22 +310,10 @@ static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
         return 0;
     }
     case TIOCGWINSZ:
-        if (!arg)
-            return -22;
-        if (!pty_put_user((void *)arg, &pty->ws, sizeof(struct winsize)))
-            return -14; /* -EFAULT */
-        return 0;
     case TIOCSWINSZ:
-        if (!arg)
-            return -22;
-        if (!pty_get_user(&pty->ws, (const void *)arg, sizeof(struct winsize)))
-            return -14; /* -EFAULT */
-        if (pty->fg_pgrp > 1) {
-            process_signal_pgrp(pty->fg_pgrp, SIGWINCH);
-        } else {
-            process_signal_ctty(pty->slave_node, SIGWINCH);
-        }
-        return 0;
+    case 0x540F:
+    case 0x5410:
+        return pty_terminal_ioctl(pty, request, arg);
     case 0x5401: /* TCGETS */
         if (!arg)
             return -22;
@@ -303,29 +326,6 @@ static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
         if (!arg)
             return -22;
         return pty_set_termios(pty, arg, request == 0x5404);
-    case 0x540F: /* TIOCGPGRP */ {
-        if (!arg)
-            return -22;
-        pid_t pgrp = pty->fg_pgrp;
-        if (pgrp <= 1) {
-            process_t *curr = sched_get_current_process();
-            pgrp = (curr && curr->pgid > 1) ? curr->pgid : 0;
-        }
-        if (!pty_put_user((void *)arg, &pgrp, sizeof(pid_t)))
-            return -14; /* -EFAULT */
-        return 0;
-    }
-    case 0x5410: /* TIOCSPGRP */ {
-        if (!arg)
-            return -22;
-        pid_t pgrp = 0;
-        if (!pty_get_user(&pgrp, (const void *)arg, sizeof(pid_t)))
-            return -14; /* -EFAULT */
-        if (pgrp > 1) {
-            pty->fg_pgrp = pgrp;
-        }
-        return 0;
-    }
     case 0x5421: /* FIONBIO */
         return 0;
     default:
@@ -336,6 +336,23 @@ static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
 /* =========================================================================
  * Slave Node Operations
  * ========================================================================= */
+
+/* Called with the pair locked. Drop it before signalling or parking so
+ * the shell can reclaim the terminal and change the foreground group. */
+static int pty_background_io(pty_pair_t *pty, int sig) {
+    process_t *p = sched_get_current_process();
+    if (!p || !p->has_ctty || p->ctty != pty->slave_node || p->pgid <= 1 ||
+        pty->fg_pgrp <= 1 || pty->fg_pgrp == p->pgid) return 0;
+    if (sig == SIGTTOU && !(pty->term.c_lflag & TTY_LFLAG_TOSTOP)) return 0;
+    uintptr_t handler = p->signal_handlers[sig];
+    if (handler == SIG_IGN || (sched_get_current_thread()->blocked_signals & (1U << sig)))
+        return sig == SIGTTIN ? -5 : 0;
+    spinlock_release(&pty->lock);
+    process_signal_pgrp(p->pgid, sig);
+    if (p->status == PROCESS_STOPPED) sched_yield();
+    spinlock_acquire(&pty->lock);
+    return handler == SIG_DFL && !p->closing ? 1 : -4;
+}
 
 static ssize_t pty_slave_read(vfs_node_t *node, off_t offset, size_t size, void *buffer) {
     (void)offset;
@@ -354,6 +371,12 @@ static ssize_t pty_slave_read(vfs_node_t *node, off_t offset, size_t size, void 
         if (!pty->allocated) {
             spinlock_release(&pty->lock);
             return 0; /* EOF */
+        }
+        int bg = pty_background_io(pty, SIGTTIN);
+        if (bg) {
+            spinlock_release(&pty->lock);
+            if (bg < 0) return bg;
+            continue;
         }
         bool eof = false;
         while (read_bytes < size && pty->m2s_ready > 0) {
@@ -426,6 +449,12 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
             return written > 0 ? (ssize_t)written : -5; /* -EIO */
         }
 
+        int bg = pty_background_io(pty, SIGTTOU);
+        if (bg) {
+            spinlock_release(&pty->lock);
+            if (bg < 0) return written ? (ssize_t)written : bg;
+            continue;
+        }
         bool post = (pty->term.c_oflag & TTY_OFLAG_OPOST) != 0;
         bool onlcr = post && ((pty->term.c_oflag & TTY_OFLAG_ONLCR) != 0);
         bool ocrnl = post && ((pty->term.c_oflag & TTY_OFLAG_OCRNL) != 0);
@@ -498,22 +527,10 @@ static int pty_slave_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
             return -14;
         return 0;
     case TIOCGWINSZ:
-        if (!arg)
-            return -22;
-        if (!pty_put_user((void *)arg, &pty->ws, sizeof(struct winsize)))
-            return -14;
-        return 0;
     case TIOCSWINSZ:
-        if (!arg)
-            return -22;
-        if (!pty_get_user(&pty->ws, (const void *)arg, sizeof(struct winsize)))
-            return -14;
-        if (pty->fg_pgrp > 1) {
-            process_signal_pgrp(pty->fg_pgrp, SIGWINCH);
-        } else {
-            process_signal_ctty(pty->slave_node, SIGWINCH);
-        }
-        return 0;
+    case 0x540F:
+    case 0x5410:
+        return pty_terminal_ioctl(pty, request, arg);
     case 0x5401: /* TCGETS */
         if (!arg)
             return -22;
@@ -527,44 +544,17 @@ static int pty_slave_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
             return -22;
         return pty_set_termios(pty, arg, request == 0x5404);
     case 0x540E: /* TIOCSCTTY */ {
-        process_t *curr = sched_get_current_process();
-        if (curr) {
-            curr->has_ctty = true;
-            curr->ctty = node;
-            if (pty->fg_pgrp <= 1 && curr->pgid > 1) {
-                pty->fg_pgrp = curr->pgid;
-            }
-        }
-        return 0;
+        spinlock_acquire(&pty->lock);
+        int result = process_ctty_acquire(node);
+        if (!result && pty->fg_pgrp <= 1) pty->fg_pgrp = sched_get_current_process()->pgid;
+        spinlock_release(&pty->lock);
+        return result;
     }
     case 0x5422: /* TIOCNOTTY */ {
         process_t *curr = sched_get_current_process();
         if (curr) {
             curr->has_ctty = false;
             curr->ctty = NULL;
-        }
-        return 0;
-    }
-    case 0x540F: /* TIOCGPGRP */ {
-        if (!arg)
-            return -22;
-        pid_t pgrp = pty->fg_pgrp;
-        if (pgrp <= 1) {
-            process_t *curr = sched_get_current_process();
-            pgrp = (curr && curr->pgid > 1) ? curr->pgid : 0;
-        }
-        if (!pty_put_user((void *)arg, &pgrp, sizeof(pid_t)))
-            return -14;
-        return 0;
-    }
-    case 0x5410: /* TIOCSPGRP */ {
-        if (!arg)
-            return -22;
-        pid_t pgrp = 0;
-        if (!pty_get_user(&pgrp, (const void *)arg, sizeof(pid_t)))
-            return -14;
-        if (pgrp > 1) {
-            pty->fg_pgrp = pgrp;
         }
         return 0;
     }

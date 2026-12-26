@@ -14,6 +14,28 @@ global __clone
 
 section .text
 
+; Return from a caught terminal signal at a syscall boundary. Restore the
+; mask before recovering the interrupted syscall's volatile registers.
+global __szpont_sigrestore
+__szpont_sigrestore:
+    mov eax, 14             ; rt_sigprocmask(SIG_SETMASK, rsp, NULL, 8)
+    mov edi, 2
+    mov rsi, rsp
+    xor edx, edx
+    mov r10d, 8
+    syscall
+    add rsp, 8
+    pop rax
+    pop rdi
+    pop rsi
+    pop rdx
+    pop r8
+    pop r9
+    pop r10
+    pop rcx
+    pop rsp
+    jmp rcx
+
 ; int64_t syscall(int64_t num, int64_t a1, int64_t a2, int64_t a3, int64_t a4, int64_t a5, int64_t a6)
 syscall:
 __syscall:

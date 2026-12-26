@@ -209,6 +209,7 @@ setjobctl(int on)
 			}
 			if (initialpgrp <= 1) {
 				initialpgrp = rootpid;
+				break;
 			}
 			if (initialpgrp != getpgrp()) {
 				if (!iflag) {
@@ -219,7 +220,7 @@ setjobctl(int on)
 				kill(0, SIGTTIN);
 				continue;
 			}
-		} while (0);
+		} while (initialpgrp != getpgrp());
 		setsignal(SIGTSTP);
 		setsignal(SIGTTOU);
 		setsignal(SIGTTIN);
@@ -260,8 +261,8 @@ fgcmd(int argc __unused, char **argv __unused)
 	printjobcmd(jp);
 	flushout(&output);
 	pgrp = jp->ps[0].pid;
-	if (ttyfd >= 0)
-		tcsetpgrp(ttyfd, pgrp);
+	if (ttyfd >= 0 && tcsetpgrp(ttyfd, pgrp) < 0)
+		error("fg: tcsetpgrp: %s", strerror(errno));
 	restartjob(jp);
 	jp->foreground = 1;
 	INTOFF;
@@ -302,7 +303,13 @@ restartjob(struct job *jp)
 		return;
 	setcurjob(jp);
 	INTOFF;
-	kill(-jp->ps[0].pid, SIGCONT);
+	if (kill(-jp->ps[0].pid, SIGCONT) < 0) {
+		int err = errno;
+		if (ttyfd >= 0)
+			tcsetpgrp(ttyfd, rootpid);
+		INTON;
+		error("SIGCONT: %s", strerror(err));
+	}
 	for (ps = jp->ps, i = jp->nprocs ; --i >= 0 ; ps++) {
 		if (WIFSTOPPED(ps->status)) {
 			ps->status = -1;
@@ -942,6 +949,7 @@ forkshell(struct job *jp, union node *n, int mode)
 					error("tcsetpgrp failed, errno=%d", errno);
 			}
 			setsignal(SIGTSTP);
+			setsignal(SIGTTIN);
 			setsignal(SIGTTOU);
 		} else if (mode == FORK_BG) {
 			ignoresig(SIGINT);
@@ -984,7 +992,8 @@ forkshell(struct job *jp, union node *n, int mode)
 			pgrp = pid;
 		else
 			pgrp = jp->ps[0].pid;
-		setpgid(pid, pgrp);
+		if (setpgid(pid, pgrp) == 0 && mode == FORK_FG && ttyfd >= 0)
+			tcsetpgrp(ttyfd, pgrp);
 	}
 	if (mode == FORK_BG) {
 		if (bgjob != NULL && bgjob->state == JOBDONE &&

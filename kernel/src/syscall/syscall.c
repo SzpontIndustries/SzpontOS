@@ -537,8 +537,12 @@ static int64_t sys_open(const char *path, int flags, mode_t mode) {
                  strncmp(open_node->name, "pts", 3) == 0 ||
                  strncmp(full_path, "/dev/pts", 8) == 0 ||
                  pty_is_slave_node(open_node))) {
-                proc->has_ctty = true;
-                proc->ctty = node;
+                if (pty_is_slave_node(open_node)) {
+                    process_ctty_acquire(open_node);
+                } else {
+                    proc->has_ctty = true;
+                    proc->ctty = node;
+                }
             }
         }
     }
@@ -2429,6 +2433,8 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
 
     /* Jump directly into new executable in Ring 3 */
     vfs_release_lookups(exec_thread);
+    process_exec_signals();
+    process_check_signals();
     arch_enter_user_mode(elf_info.entry, elf_info.user_stack);
     return 0;
 }
@@ -3369,6 +3375,14 @@ static int kernel_sys_poll(struct pollfd *fds, unsigned int nfds, int timeout) {
             break;
         }
 
+        /* Return to the handler rather than immediately retrying a wait
+         * rejected by the scheduler because a signal is pending. */
+        thread_t *self = sched_get_current_thread();
+        if ((proc->pending_signals | self->thread_pending) & ~self->blocked_signals) {
+            vfs_poll_finish(&wait_set, 0, false, false);
+            return -4; /* EINTR */
+        }
+
         uint64_t now_tick = pit_get_ticks();
         if (timeout > 0 && (now_tick - start_tick) >= timeout_ticks) {
             vfs_poll_finish(&wait_set, 0, false, false);
@@ -3665,6 +3679,7 @@ static int64_t sys_memfd_create_handler(uintptr_t uname, unsigned int flags) {
 static inline void check_fatal_signals(uint64_t sys_no) {
     if (sys_no == SYS_exit || sys_no == SYS_exit_group)
         return;
+    process_check_signals();
     process_t *curr_proc = sched_get_current_process();
     if (!curr_proc)
         return;
@@ -4124,6 +4139,7 @@ uint64_t syscall_dispatcher(uint64_t sys_no, uint64_t a1, uint64_t a2, uint64_t 
     uint64_t ret = syscall_dispatch_inner(sys_no, a1, a2, a3, a4, a5, a6);
     vfs_release_lookups(sched_get_current_thread());
     check_fatal_signals(sys_no);
+    process_deliver_terminal_signal(ret);
     return ret;
 }
 

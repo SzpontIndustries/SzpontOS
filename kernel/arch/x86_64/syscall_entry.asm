@@ -4,6 +4,7 @@ default rel
 global syscall_entry
 global arch_syscall_return
 extern syscall_dispatcher
+extern process_check_signals
 
 section .text
 
@@ -82,6 +83,9 @@ syscall_entry:
 
 arch_syscall_return:
     ; Child thread return from fork()/clone()/clone3():
+    sub rsp, 8
+    call process_check_signals
+    add rsp, 8
     pop rdi
     pop rsi
     pop rdx

@@ -279,6 +279,7 @@ setsignal(int signo)
 			break;
 #if JOBS
 		case SIGTSTP:
+		case SIGTTIN:
 		case SIGTTOU:
 			if (rootshell && mflag)
 				action = S_IGN;

@@ -296,17 +296,25 @@ void sched_unblock_thread(thread_t *thread) {
 }
 
 void sched_stop_thread(thread_t *thread) {
-    if (!thread || thread->state == THREAD_ZOMBIE) return;
-    if (thread->state == THREAD_READY || thread->state == THREAD_SLEEPING ||
-        thread->state == THREAD_BLOCKED)
+    /* Preserve wait registrations and deadlines. Running threads park on
+     * their own CPU; a wakeup during a stop parks at dispatch below. */
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_sched_lock, &flags);
+    if (thread->state == THREAD_READY) {
         list_remove(&thread->sched_node);
-    thread->state = THREAD_STOPPED;
+        thread->state = THREAD_STOPPED;
+    }
+    spinlock_release_irqrestore(&g_sched_lock, flags);
 }
 
 void sched_resume_thread(thread_t *thread) {
-    if (!thread || thread->state != THREAD_STOPPED) return;
-    thread->state = THREAD_READY;
-    list_add_tail(&g_ready_queue, &thread->sched_node);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_sched_lock, &flags);
+    if (thread->state == THREAD_STOPPED) {
+        thread->state = THREAD_READY;
+        list_add_tail(&g_ready_queue, &thread->sched_node);
+    }
+    spinlock_release_irqrestore(&g_sched_lock, flags);
 }
 
 static void sched_yield_locked(uint64_t flags) {
@@ -348,6 +356,11 @@ static void sched_yield_locked(uint64_t flags) {
     list_for_each_safe(pos, n, &g_ready_queue) {
         thread_t *cand = container_of(pos, thread_t, sched_node);
         if (cand->state == THREAD_READY) {
+            if (cand->process && cand->process->status == PROCESS_STOPPED) {
+                list_remove(pos);
+                cand->state = THREAD_STOPPED;
+                continue;
+            }
             if (cand->process && cand->process->status == PROCESS_ZOMBIE) {
                 list_remove(pos);
                 cand->state = THREAD_ZOMBIE;
