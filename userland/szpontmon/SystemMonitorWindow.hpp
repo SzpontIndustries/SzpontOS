@@ -5,16 +5,21 @@
 #include <vector>
 #include <deque>
 #include <sys/types.h>
+#include <atomic>
+#include <pthread.h>
 
 namespace SzpontMon {
 
 struct ProcessInfo {
     pid_t pid{0};
-    pid_t ppid{0};
+    pid_t ppid{-1};
+    std::string uid;
     std::string name;
-    std::string state;
-    size_t mem_kb{0};
-    int threads{1};
+    std::string state{"?"};
+    size_t mem_kb{SIZE_MAX};
+    int threads{-1};
+    std::string command, executable, cwd;
+    bool details_loaded{false};
 };
 
 struct SystemStats {
@@ -31,6 +36,7 @@ struct SystemStats {
 class SystemMonitorWindow : public SzpontUI::Window {
 public:
     SystemMonitorWindow(int width = 860, int height = 580);
+    ~SystemMonitorWindow() override;
 
     void refresh_data();
     void kill_selected_process();
@@ -41,24 +47,42 @@ protected:
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
 private:
-    SystemStats stats_;
-    std::vector<ProcessInfo> all_processes_;
-    std::vector<ProcessInfo> filtered_processes_;
+    struct Snapshot {
+        SystemStats stats;
+        std::vector<ProcessInfo> processes;
+        pid_t inspected{};
+        bool complete{};
+    } snapshot_;
+    std::vector<const ProcessInfo *> filtered_processes_;
     std::deque<float> cpu_history_; // last 30 values for sparkline
 
     uint64_t prev_cpu_work_{0};
     uint64_t prev_cpu_total_{0};
 
-    pid_t selected_pid_{0};
+    pthread_t worker_{};
+    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t wake_ = PTHREAD_COND_INITIALIZER;
+    std::atomic<bool> stopping_{false};
+    bool requested_{false};
+    int ready_fd_{-1};
+    std::unique_ptr<Snapshot> pending_;
+    std::atomic<pid_t> selected_pid_{0};
+    std::shared_ptr<SzpontUI::SegmentedControl> sort_{std::make_shared<SzpontUI::SegmentedControl>()};
     std::shared_ptr<SzpontUI::ListBox> processes_{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
     std::shared_ptr<SzpontUI::Button> terminate_{std::make_shared<SzpontUI::Button>("End task")};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
     std::string status_;
-    SzpontUI::Rect dashboard_, status_rect_;
-    void read_system_stats();
-    void scan_processes();
+    bool scan_failed_{false};
+    SzpontUI::Rect dashboard_, details_, status_rect_;
+    void worker_loop();
+    void stop_worker();
+    void publish_snapshot();
+    void read_system_stats(SystemStats &stats);
+    void scan_processes(Snapshot &result);
+    const ProcessInfo *selection() const;
+    void update_selection();
     void update_filter();
     std::string format_uptime(uint32_t sec) const;
     std::string format_kb(size_t kb) const;
