@@ -1,13 +1,20 @@
 #include <SzpontUI/Widgets/Controls.hpp>
+#include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <SzpontUI/Platform/X11Backend.hpp>
+#include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -243,6 +250,232 @@ void DialogPanel::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_Escape) { dismiss(); event.accept(); }
 }
 
+namespace {
+
+std::string parent_dir(const std::string &value) {
+    auto slash = value.find_last_of('/');
+    return slash == 0 || slash == std::string::npos ? "/" : value.substr(0, slash);
+}
+
+std::string join_path(const std::string &dir, const std::string &name) {
+    return dir == "/" ? dir + name : dir + "/" + name;
+}
+
+// One worker per dialog. Only the mailbox and cancellation counter cross
+// threads; in particular the worker never owns a Window or an Application.
+struct PickerIO {
+    enum class Action { Initial, Browse, Open, Save };
+    struct Job {
+        Action action;
+        uint64_t generation;
+        std::string target, initial_name;
+        std::vector<ListEntry> rows;
+        int error{};
+        bool accepted{};
+    };
+
+    int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+    std::atomic<uint64_t> generation{0};
+    std::unique_ptr<Job> pending, ready, retired;
+    std::vector<ListEntry> discarded;
+    bool stopping{};
+
+    ~PickerIO() {
+        if (fd >= 0) ::close(fd);
+        pthread_cond_destroy(&wake);
+        pthread_mutex_destroy(&mutex);
+    }
+
+    static int start(const std::shared_ptr<PickerIO> &io) {
+        if (io->fd < 0) return errno;
+        pthread_attr_t attr;
+        int error = pthread_attr_init(&attr);
+        if (error) return error;
+        error = pthread_attr_setstacksize(&attr, 512 * 1024);
+        if (!error) error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (!error) {
+            pthread_t thread;
+            auto *owner = new std::shared_ptr<PickerIO>(io);
+            error = pthread_create(&thread, &attr, [](void *arg) -> void * {
+                std::unique_ptr<std::shared_ptr<PickerIO>> owner(static_cast<std::shared_ptr<PickerIO> *>(arg));
+                (*owner)->run();
+                return nullptr;
+            }, owner);
+            if (error) delete owner;
+        }
+        pthread_attr_destroy(&attr);
+        return error;
+    }
+
+    void stop() {
+        ++generation;
+        pthread_mutex_lock(&mutex);
+        stopping = true;
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    void request(Action action, std::string target) {
+        auto job = std::make_unique<Job>();
+        job->action = action;
+        job->target = std::move(target);
+        job->generation = ++generation;
+        pthread_mutex_lock(&mutex);
+        pending = std::move(job);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    std::unique_ptr<Job> take() {
+        eventfd_t count;
+        while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
+        pthread_mutex_lock(&mutex);
+        auto job = std::move(ready);
+        pthread_mutex_unlock(&mutex);
+        return job;
+    }
+
+    // Free the old list (or a partial scan) outside the event loop.
+    void retire(std::unique_ptr<Job> job) {
+        pthread_mutex_lock(&mutex);
+        retired = std::move(job);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    void run() {
+        for (;;) {
+            pthread_mutex_lock(&mutex);
+            while (!pending && !retired && !stopping) pthread_cond_wait(&wake, &mutex);
+            bool done = stopping;
+            auto old = std::move(retired);
+            auto job = std::move(pending);
+            pthread_mutex_unlock(&mutex);
+            if (done) return;
+            old.reset();
+            if (!job || job->generation != generation) continue;
+            try { job->error = execute(*job); }
+            catch (const std::bad_alloc &) { job->error = ENOMEM; }
+            pthread_mutex_lock(&mutex);
+            bool publish = job->generation == generation;
+            if (publish) ready.swap(job);
+            pthread_mutex_unlock(&mutex);
+            if (publish) while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+        }
+    }
+
+    static int identify(int fd, file_version_t &id) {
+        if (!fversion(fd, &id)) return 0;
+        if (errno != ENOTSUP && errno != ENOSYS) return errno;
+        struct stat st{};
+        if (fstat(fd, &st)) return errno;
+        if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+        id = {0, st.st_ino, st.st_dev, 0};
+        return 0;
+    }
+
+    static int open_folder(const std::string &target) {
+        int fd;
+        do { fd = open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); }
+        while (fd < 0 && errno == EINTR);
+        return fd;
+    }
+
+    int scan(Job &job) {
+        auto &target = job.target;
+        while (target.size() > 1 && target.back() == '/') target.pop_back();
+        if (access(target.c_str(), R_OK | X_OK)) return errno;
+        int fd = open_folder(target);
+        if (fd < 0) return errno;
+        std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(fd), closedir);
+        if (!dir) { ::close(fd); return ENOMEM; }
+        file_version_t before{}, after{};
+        if (int error = identify(fd, before)) return error;
+        for (;;) {
+            if (generation != job.generation) return ECANCELED;
+            errno = 0;
+            auto *entry = readdir(dir.get());
+            if (!entry) {
+                if (errno == EINTR) continue;
+                if (errno) return errno;
+                break;
+            }
+            std::string name(entry->d_name);
+            if (name == "." || name == "..") continue;
+            struct stat info{};
+            auto full = join_path(target, name);
+            int rc;
+            do { rc = stat(full.c_str(), &info); } while (rc && errno == EINTR);
+            if (rc) {
+                if (errno == ENOENT || errno == ELOOP) continue;
+                return errno;
+            }
+            if (S_ISDIR(info.st_mode) || S_ISREG(info.st_mode))
+                job.rows.push_back({std::move(name), {}, S_ISDIR(info.st_mode) ? ":folder" : ":file"});
+        }
+        struct Cancelled {};
+        try {
+            std::sort(job.rows.begin(), job.rows.end(), [&](const ListEntry &a, const ListEntry &b) {
+                if (generation != job.generation) throw Cancelled{};
+                return a.icon != b.icon ? a.icon == ":folder" : a.title < b.title;
+            });
+        } catch (const Cancelled &) { return ECANCELED; }
+
+        // Resolve the name again while the original directory is still pinned.
+        int current = open_folder(target);
+        if (current < 0) return errno;
+        int error = identify(current, after);
+        if (::close(current) && !error) error = errno;
+        if (error) return error;
+        if (before.filesystem != after.filesystem || before.inode != after.inode ||
+            before.generation != after.generation || before.changes != after.changes) return EAGAIN;
+        if (closedir(dir.release())) return errno;
+        return 0;
+    }
+
+    int execute(Job &job) {
+        auto &target = job.target;
+        if (target.front() != '/') {
+            char cwd[256];
+            if (!getcwd(cwd, sizeof(cwd))) return errno;
+            target = join_path(cwd, target);
+        }
+        if (job.action == Action::Browse) return scan(job);
+        struct stat info{};
+        int rc;
+        do { rc = stat(target.c_str(), &info); } while (rc && errno == EINTR);
+        if (!rc && S_ISDIR(info.st_mode)) return scan(job);
+        if (rc && (errno != ENOENT || job.action == Action::Open)) return errno;
+        if (target.back() == '/') return ENOTDIR;
+        if (job.action == Action::Initial) {
+            job.initial_name = target.substr(target.find_last_of('/') + 1);
+            target = parent_dir(target);
+            return scan(job);
+        }
+        if (!rc && !S_ISREG(info.st_mode)) return EINVAL;
+        bool save = job.action == Action::Save;
+        if (save) {
+            auto parent = parent_dir(target);
+            struct stat folder{};
+            if (stat(parent.c_str(), &folder)) return errno;
+            if (!S_ISDIR(folder.st_mode)) return ENOTDIR;
+            if (access(parent.c_str(), W_OK | X_OK)) return errno;
+            if (rc) {
+                // A dangling link is not an available filename.
+                if (!lstat(target.c_str(), &info)) return EEXIST;
+                if (errno != ENOENT) return errno;
+            }
+        }
+        if (!rc && access(target.c_str(), save ? W_OK : R_OK)) return errno;
+        job.accepted = true;
+        return 0;
+    }
+};
+
+} // namespace
+
 struct FilePicker::Content : Widget {
     FilePicker &picker;
     bool save;
@@ -253,9 +486,12 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> up{std::make_shared<Button>("Up")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
     std::shared_ptr<Button> apply;
-    std::vector<std::pair<std::string, bool>> entries;
+    using Action = PickerIO::Action;
+    std::shared_ptr<PickerIO> io;
+    std::string draft, pending_parent;
+    bool initial_pending{}, edited{};
 
-    Content(FilePicker &parent, bool save_mode, const std::string &initial)
+    Content(FilePicker &parent, bool save_mode)
         : Widget("FilePicker"), picker(parent), save(save_mode),
           apply(std::make_shared<Button>(save ? "Save" : "Open")) {
         add_child(path);
@@ -267,78 +503,133 @@ struct FilePicker::Content : Widget {
         apply->on_click.connect([this]() { submit(); });
         cancel->on_click.connect([this]() { picker.close(); });
         path->on_return_pressed.connect([this](const std::string &) { submit(); });
-        up->on_click.connect([this]() { browse(parent_dir(directory)); });
-        files->on_selected.connect([this](int index) { path->set_text(join(entries[index].first)); });
+        path->on_text_changed.connect([this](const std::string &text) {
+            edited = true;
+            if (save) draft = text.substr(text.find_last_of('/') + 1);
+            files->set_selected(-1);
+            if (!initial_pending) invalidate_request();
+        });
+        up->on_click.connect([this]() {
+            auto base = pending_parent.empty() ? directory : pending_parent;
+            if (base.empty()) base = path->text();
+            while (base.size() > 1 && base.back() == '/') base.pop_back();
+            pending_parent = parent_dir(base);
+            request(Action::Browse, pending_parent);
+        });
+        files->on_selected.connect([this](int index) {
+            invalidate_request();
+            const auto &row = files->entries_[index];
+            if (save && row.icon == ":folder") return;
+            path->set_text(join_path(directory, row.title));
+        });
         files->on_activated.connect([this](int index) {
-            path->set_text(join(entries[index].first));
-            submit();
+            const auto &row = files->entries_[index];
+            auto target = join_path(directory, row.title);
+            if (row.icon == ":folder") request(Action::Browse, std::move(target));
+            else {
+                path->set_text(std::move(target));
+                submit();
+            }
         });
-        char cwd[256]{};
+    }
+
+    void start(std::string start) {
         const char *home = getenv("HOME");
-        auto start = initial;
-        if (start.empty()) start = home && *home == '/' ? home : "/";
-        if (start.front() != '/') {
-            if (getcwd(cwd, sizeof(cwd))) start = std::string(cwd) + "/" + start;
-            else start = "/" + start;
+        if (start.empty()) {
+            start = home && *home == '/' ? home : "/";
+            if (start.back() != '/') start += '/';
         }
-        struct stat info {};
-        const bool folder = stat(start.c_str(), &info) == 0 && S_ISDIR(info.st_mode);
-        browse(folder ? start : parent_dir(start));
-        if (!folder) path->set_text(start);
-    }
-
-    std::string join(const std::string &name) const {
-        return directory == "/" ? directory + name : directory + "/" + name;
-    }
-
-    static std::string parent_dir(const std::string &value) {
-        auto slash = value.find_last_of('/');
-        return slash == 0 || slash == std::string::npos ? "/" : value.substr(0, slash);
-    }
-
-    void browse(std::string next) {
-        DIR *dir = opendir(next.c_str());
-        if (!dir) { status = "This folder could not be opened."; update(); return; }
-        while (next.size() > 1 && next.back() == '/') next.pop_back();
-        directory = std::move(next);
-        entries.clear();
-        while (auto *entry = readdir(dir)) {
-            std::string name(entry->d_name);
-            if (name == "." || name == "..") continue;
-            struct stat info {};
-            if (stat(join(name).c_str(), &info) != 0) continue;
-            if (S_ISDIR(info.st_mode) || S_ISREG(info.st_mode))
-                entries.emplace_back(std::move(name), S_ISDIR(info.st_mode));
+        path->set_text(start);
+        io = std::make_shared<PickerIO>();
+        if (int error = PickerIO::start(io)) {
+            io.reset();
+            status = std::strerror(error);
+            update();
+            return;
         }
-        closedir(dir);
-        std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
-            return a.second != b.second ? a.second : a.first < b.first;
+        Application::instance()->watch_fd(io->fd, [weak = weak_from_this()] {
+            if (auto self = weak.lock()) static_cast<Content *>(self.get())->receive();
         });
-        std::vector<ListEntry> rows;
-        for (const auto &entry : entries)
-            rows.push_back({entry.first, {}, entry.second ? ":folder" : ":file"});
-        files->set_entries(std::move(rows));
+        request(Action::Initial, std::move(start));
+    }
+
+    void stop() {
+        if (!io) return;
+        if (auto *app = Application::instance()) app->unwatch_fd(io->fd);
+        io->discarded.swap(files->entries_);
         files->set_selected(-1);
-        path->set_text(directory == "/" ? directory : directory + "/");
+        io->stop();
+        io.reset();
+    }
+
+    void invalidate_request() {
+        if (!io) return;
+        ++io->generation;
+        pending_parent.clear();
         status.clear();
         update();
     }
 
+    void request(Action action, std::string target) {
+        if (!io) return;
+        initial_pending = action == Action::Initial;
+        if (target != pending_parent) pending_parent.clear();
+        status = initial_pending || action == Action::Browse ? "Reading folder…" : "Checking path…";
+        io->request(action, std::move(target));
+        update();
+    }
+
     void submit() {
-        auto value = path->text();
-        if (value.empty()) return;
-        if (value.front() != '/') value = join(value);
-        struct stat info {};
-        if (stat(value.c_str(), &info) == 0) {
-            if (S_ISDIR(info.st_mode)) { browse(value); return; }
-            if (!S_ISREG(info.st_mode)) { status = "Choose a regular file."; update(); return; }
-        } else if (!save) {
-            status = "The selected file could not be opened.";
-            update();
+        int index = files->selected();
+        if (index >= 0 && files->entries_[index].icon == ":folder") {
+            request(Action::Browse, join_path(directory, files->entries_[index].title));
             return;
         }
-        picker.close();
-        picker.on_path(value);
+        auto value = path->text();
+        if (value.empty()) return;
+        if (value.front() != '/' && !directory.empty()) value = join_path(directory, value);
+        request(save ? Action::Save : Action::Open, std::move(value));
+    }
+
+    void receive() {
+        if (!io) return;
+        auto job = io->take();
+        if (!job) return;
+        if (job->generation != io->generation) {
+            io->retire(std::move(job));
+            return;
+        }
+        initial_pending = false;
+        pending_parent.clear();
+        if (job->error) {
+            switch (job->error) {
+                case EAGAIN: status = "Folder changed. Try again."; break;
+                case EINVAL: status = "Choose a regular file."; break;
+                case EACCES: case EPERM: status = "Permission denied."; break;
+                case ENOENT: status = "File or folder not found."; break;
+                case ENOTDIR: status = "Not a folder."; break;
+                case EROFS: status = "Read-only file system."; break;
+                default: status = std::strerror(job->error); break;
+            }
+        } else if (job->accepted) {
+            auto keep_alive = picker.weak_from_this().lock();
+            picker.close();
+            if (!io) picker.on_path(job->target);
+            return;
+        } else {
+            bool initial = job->action == Action::Initial;
+            if (initial && !edited && save) draft = job->initial_name;
+            // A directory typed directly into the Save field isn't a filename.
+            if (job->action == Action::Save) draft.clear();
+            directory = std::move(job->target);
+            files->entries_.swap(job->rows);
+            files->first_ = 0;
+            files->set_selected(-1);
+            if (!initial || !edited) path->set_text(join_path(directory, initial ? job->initial_name : draft));
+            status.clear();
+        }
+        io->retire(std::move(job));
+        update();
     }
 
     void arrange(Rect bounds) override {
@@ -362,8 +653,10 @@ struct FilePicker::Content : Widget {
 
 FilePicker::FilePicker(std::string title, bool save, const std::string &initial, Window *parent)
     : Window({ui_px(520), ui_px(380)}, std::move(title)),
-      content_(std::make_shared<Content>(*this, save, initial)) {
+      content_(std::make_shared<Content>(*this, save)) {
     set_root_widget(content_);
+    on_close.connect([this] { content_->stop(); });
+    content_->start(initial);
     content_->path->set_focus();
     auto *handle = static_cast<X11WindowData *>(backend_handle());
     auto *owner = parent ? static_cast<X11WindowData *>(parent->backend_handle()) : nullptr;
@@ -386,6 +679,13 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
             if (hint.res_class) XFree(hint.res_class);
         }
     }
+}
+
+FilePicker::~FilePicker() { content_->stop(); }
+
+void FilePicker::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) { event.accept(); close(); }
+    else Window::on_key_down(event);
 }
 
 Switch::Switch(std::string text, bool checked)

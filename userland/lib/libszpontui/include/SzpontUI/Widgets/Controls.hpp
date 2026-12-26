@@ -37,6 +37,7 @@ protected:
     void on_mouse_wheel(MouseEvent &event) override;
 
 private:
+    friend class FilePicker;
     int row_height() const;
     int visible_rows() const;
     int columns() const;
@@ -74,7 +75,11 @@ private:
 class FilePicker : public Window {
 public:
     FilePicker(std::string title, bool save, const std::string &initial, Window *parent = nullptr);
+    ~FilePicker() override;
     Signal<const std::string &> on_path;
+
+protected:
+    void on_key_down(KeyEvent &event) override;
 
 private:
     struct Content;
