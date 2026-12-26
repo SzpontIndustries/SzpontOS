@@ -22,6 +22,10 @@
 #include <libdrm/virtgpu_drm.h>
 #include <time.h>
 #include <xcb/xcb.h>
+#include <dlfcn.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
 #include <SzpontSession/install_session.h>
 #include <SzpontSession/login_session.h>
 #include <SzpontAccounts/account_lock.h>
@@ -158,12 +162,152 @@ static bool server_peer(int fd) {
            peer.pid == g_server_pid && peer.uid == geteuid();
 }
 
-enum startup { READY, RETRY, FAILED, UNSAFE = SESSION_DISPLAY_UNSAFE };
+enum startup { READY, RETRY, FAILED, RENDER_FAILED, UNSAFE = SESSION_DISPLAY_UNSAFE };
+enum profile { VIRGL, CROCUS, SHADOW };
+
+/* Only the child loads Mesa. Publish progress before entering driver code so
+ * even a crash or a stuck ioctl leaves a useful diagnostic in the parent. */
+enum stage { AUTH, LOAD, INIT, CONFIG, WINDOW, CONTEXT, RENDERER, DRAW, READBACK, SWAP, CLEANUP, COMPLETE };
+static const char *const stages[] = {
+    "Xauthority", "dlopen/dlsym", "eglInitialize", "EGL config", "X11 window",
+    "EGL surface/context", "GL_RENDERER", "clear", "glReadPixels", "eglSwapBuffers", "cleanup", "exit"
+};
+
+static void progress(int fd, unsigned char stage) {
+    ssize_t n;
+    do n = write(fd, &stage, 1); while (n < 0 && errno == EINTR);
+    if (n != 1) _exit(FAILED);
+}
+
+static bool x_success(xcb_connection_t *conn, xcb_void_cookie_t request) {
+    xcb_generic_error_t *error = xcb_request_check(conn, request);
+    if (!error) return !xcb_connection_has_error(conn);
+    fprintf(stderr, "[startx] X11 request %u failed: %u\n", error->major_code, error->error_code);
+    free(error);
+    return false;
+}
+
+static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) {
+    progress(report, LOAD);
+    void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+    void *gles = egl ? dlopen("libGLESv2.so.2", RTLD_NOW | RTLD_LOCAL) : NULL;
+    EGLDisplay display = EGL_NO_DISPLAY;
+    EGLContext context = EGL_NO_CONTEXT;
+    EGLSurface surface = EGL_NO_SURFACE;
+    xcb_window_t window = XCB_NONE;
+    xcb_colormap_t map = XCB_NONE;
+    bool initialized = false, current = false, passed = false;
+    if (!egl || !gles) goto load_error;
+
+#define LOAD_FN(lib, name) __typeof__(&name) p_##name = dlsym(lib, #name); \
+    if (!p_##name) goto load_error
+    LOAD_FN(egl, eglGetPlatformDisplay);
+    LOAD_FN(egl, eglInitialize);
+    LOAD_FN(egl, eglBindAPI);
+    LOAD_FN(egl, eglChooseConfig);
+    LOAD_FN(egl, eglGetConfigAttrib);
+    LOAD_FN(egl, eglCreatePlatformWindowSurface);
+    LOAD_FN(egl, eglCreateContext);
+    LOAD_FN(egl, eglMakeCurrent);
+    LOAD_FN(egl, eglSwapBuffers);
+    LOAD_FN(egl, eglDestroyContext);
+    LOAD_FN(egl, eglDestroySurface);
+    LOAD_FN(egl, eglTerminate);
+    LOAD_FN(egl, eglReleaseThread);
+    LOAD_FN(gles, glGetString);
+    LOAD_FN(gles, glClearColor);
+    LOAD_FN(gles, glClear);
+    LOAD_FN(gles, glEnable);
+    LOAD_FN(gles, glScissor);
+    LOAD_FN(gles, glReadPixels);
+    LOAD_FN(gles, glGetError);
+#undef LOAD_FN
+
+    /* Mesa's XCB platform accepts the exact peer-checked, authenticated socket. */
+    progress(report, INIT);
+    display = p_eglGetPlatformDisplay(EGL_PLATFORM_XCB_EXT, conn, NULL);
+    if (display == EGL_NO_DISPLAY || !p_eglInitialize(display, NULL, NULL)) goto out;
+    initialized = true;
+    progress(report, CONFIG);
+    const EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                             EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_NONE };
+    EGLConfig config;
+    EGLint count, visual;
+    if (!p_eglBindAPI(EGL_OPENGL_ES_API) || !p_eglChooseConfig(display, attrs, &config, 1, &count) ||
+        count != 1 || !p_eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &visual) || !visual) goto out;
+
+    progress(report, WINDOW);
+    xcb_screen_t *screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
+    uint8_t depth = 0;
+    for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(screen); d.rem && !depth; xcb_depth_next(&d)) {
+        for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
+            if (v.data->visual_id == (xcb_visualid_t)visual) { depth = d.data->depth; break; }
+        }
+    }
+    if (!depth) goto out;
+    map = xcb_generate_id(conn);
+    if (!x_success(conn, xcb_create_colormap_checked(conn, XCB_COLORMAP_ALLOC_NONE, map, screen->root, visual))) goto out;
+    window = xcb_generate_id(conn);
+    const uint32_t values[] = {0, 1, map};
+    if (!x_success(conn, xcb_create_window_checked(conn, depth, window, screen->root, -16, -16, 16, 16, 0,
+            XCB_WINDOW_CLASS_INPUT_OUTPUT, visual, XCB_CW_BORDER_PIXEL | XCB_CW_OVERRIDE_REDIRECT | XCB_CW_COLORMAP, values)) ||
+        !x_success(conn, xcb_map_window_checked(conn, window))) goto out;
+
+    progress(report, CONTEXT);
+    const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    surface = p_eglCreatePlatformWindowSurface(display, config, &window, NULL);
+    if (surface == EGL_NO_SURFACE) goto out;
+    context = p_eglCreateContext(display, config, EGL_NO_CONTEXT, version);
+    if (context == EGL_NO_CONTEXT || !p_eglMakeCurrent(display, surface, surface, context)) goto out;
+    current = true;
+    progress(report, RENDERER);
+    const char *renderer = (const char *)p_glGetString(GL_RENDERER);
+    if (!renderer || !*renderer) goto out;
+    fprintf(stderr, "[startx] Mesa GL_RENDERER: %s\n", renderer);
+    /* Mesa can silently substitute swrast for a failed hardware driver. */
+    if (profile != SHADOW && (strcasestr(renderer, "softpipe") || strcasestr(renderer, "llvmpipe") ||
+                              strcasestr(renderer, "swrast") || strcasestr(renderer, "software"))) goto out;
+
+    progress(report, DRAW);
+    p_glClearColor(1, 0, 0, 1);
+    p_glClear(GL_COLOR_BUFFER_BIT);
+    p_glEnable(GL_SCISSOR_TEST);
+    p_glScissor(8, 0, 8, 16);
+    p_glClearColor(0, 1, 0, 1);
+    p_glClear(GL_COLOR_BUFFER_BIT);
+    if (p_glGetError() != GL_NO_ERROR) goto out;
+    progress(report, READBACK);
+    GLubyte pixels[8] = {0};
+    p_glReadPixels(7, 8, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    if (p_glGetError() != GL_NO_ERROR || pixels[0] != 255 || pixels[1] || pixels[2] ||
+        pixels[4] || pixels[5] != 255 || pixels[6]) goto out;
+    progress(report, SWAP);
+    if (!p_eglSwapBuffers(display, surface) || !x_success(conn, xcb_no_operation_checked(conn))) goto out;
+    passed = true;
+    progress(report, CLEANUP);
+out:
+    if (current) p_eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    if (context != EGL_NO_CONTEXT) p_eglDestroyContext(display, context);
+    if (surface != EGL_NO_SURFACE) p_eglDestroySurface(display, surface);
+    if (initialized) p_eglTerminate(display);
+    p_eglReleaseThread();
+    if (window) xcb_destroy_window(conn, window);
+    if (map) xcb_free_colormap(conn, map);
+    xcb_flush(conn);
+    dlclose(gles);
+    dlclose(egl);
+    return passed ? READY : RETRY;
+load_error:
+    fprintf(stderr, "[startx] Mesa loader: %s\n", dlerror());
+    if (gles) dlclose(gles);
+    if (egl) dlclose(egl);
+    return RETRY;
+}
 
 /* Xorg can enable local access if it cannot load -auth. Require an explicit
  * SetupFailed without credentials. Pin the second socket to the same child
  * before allowing libxcb to transmit the private cookie. */
-static int probe_display(void) {
+static int probe_display(enum profile profile, int report, bool render) {
     int fd;
     while ((fd = connect_display()) < 0) {
         if (errno != ECONNREFUSED && errno != ENOENT) return UNSAFE;
@@ -188,8 +332,11 @@ static int probe_display(void) {
     xcb_auth_info_t auth = {18, "MIT-MAGIC-COOKIE-1", 16, (char *)record.bytes + record.length - 16};
     xcb_connection_t *conn = xcb_connect_to_fd(fd, &auth);
     bool ok = conn && !xcb_connection_has_error(conn) && xcb_get_setup(conn)->roots_len;
+    int result = ok ? READY : UNSAFE;
+    if (ok && render) result = probe_mesa(conn, profile, report);
     if (conn) xcb_disconnect(conn);
-    return ok ? READY : UNSAFE;
+    if (render && result == READY) progress(report, COMPLETE);
+    return result;
 }
 
 static enum startup server_state(void) {
@@ -199,43 +346,61 @@ static enum startup server_state(void) {
     return done > 0 ? RETRY : FAILED;
 }
 
-static enum startup await_display(void) {
+static enum startup await_display(enum profile profile, bool render) {
     struct timespec start, now;
-    if (clock_gettime(CLOCK_MONOTONIC, &start)) return FAILED;
+    int report[2];
+    if (clock_gettime(CLOCK_MONOTONIC, &start) || pipe2(report, O_NONBLOCK | O_CLOEXEC)) return FAILED;
     pid_t probe = fork();
-    if (probe < 0) return FAILED;
     if (!probe) {
+        close(report[0]);
         signal(SIGTERM, SIG_DFL);
         signal(SIGPIPE, SIG_IGN);
-        _exit(probe_display());
+        _exit(probe_display(profile, report[1], render));
     }
+    close(report[1]);
+    unsigned char stage = AUTH;
     enum startup result = FAILED;
-    while (!stopping) {
+    while (probe > 0 && !stopping) {
         int status;
         pid_t done = waitpid(probe, &status, WNOHANG);
-        if (done == probe) {
-            if (!WIFEXITED(status) || WEXITSTATUS(status) == UNSAFE) return UNSAFE;
-            result = server_state();
-            if (result == READY && WEXITSTATUS(status) != READY) return UNSAFE;
-            return result;
+        if (done < 0 && errno == ECHILD) { probe = -1; result = FAILED; break; }
+        if (done == probe) probe = -1;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = FAILED; break; }
+        unsigned char next;
+        while (read(report[0], &next, 1) == 1 && next > stage && next <= COMPLETE) {
+            if (stage == AUTH) start = now;
+            stage = next;
         }
-        if (done < 0 && errno == ECHILD) return FAILED;
+        if (done > 0) {
+            if ((WIFEXITED(status) && WEXITSTATUS(status) == UNSAFE) ||
+                (!WIFEXITED(status) && stage == AUTH)) { result = UNSAFE; break; }
+            result = server_state();
+            if (result == READY && (!WIFEXITED(status) || WEXITSTATUS(status) != READY ||
+                                    (render && stage != COMPLETE)))
+                result = stage == AUTH ? UNSAFE : RENDER_FAILED;
+            break;
+        }
         result = server_state();
         if (result != READY) break;
-        if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = FAILED; break; }
-        if (now.tv_sec - start.tv_sec >= 15 + (now.tv_nsec < start.tv_nsec)) {
-            result = RETRY;
+        int limit = stage == AUTH ? 15 : 8;
+        if (now.tv_sec - start.tv_sec >= limit + (now.tv_nsec < start.tv_nsec)) {
+            fprintf(stderr, "[startx] Timeout at %s.\n", stages[stage]);
+            result = stage == AUTH ? RETRY : RENDER_FAILED;
             break;
         }
         usleep(50000);
     }
-    int status = stop_child(probe);
-    if (status < 0 || (WIFEXITED(status) && WEXITSTATUS(status) == UNSAFE)) return UNSAFE;
+    if (probe > 0) {
+        int status = stop_child(probe);
+        if (status < 0 || (WIFEXITED(status) && WEXITSTATUS(status) == UNSAFE)) result = UNSAFE;
+    }
+    close(report[0]);
+    if (stage != AUTH && result != READY && !stopping)
+        fprintf(stderr, "[startx] Mesa probe failed at %s.\n", stages[stage]);
     return stopping ? FAILED : result;
 }
 
 enum gpu { GPU_OTHER, GPU_I915, GPU_VIRGL };
-enum profile { VIRGL, CROCUS, SHADOW };
 
 static enum gpu detect_gpu(void) {
     int fd = open("/dev/dri/card0", O_RDWR);
@@ -309,7 +474,11 @@ static enum startup launch_server(const char *bin, const char *display, enum pro
         perror("[startx] Failed to execute X server");
         _exit(1);
     }
-    return await_display();
+    enum startup result = await_display(profile, true);
+    if (result != RENDER_FAILED || stopping) return result;
+    if (profile != SHADOW) return RETRY;
+    fputs("[startx] Optional EGL unavailable; rechecking X11 for a 2D desktop.\n", stderr);
+    return await_display(profile, false);
 }
 
 static void print_banner(void) {

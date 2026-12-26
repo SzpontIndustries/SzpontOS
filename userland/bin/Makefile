@@ -175,7 +175,8 @@ $(ROOTFS_DIR)/usr/bin/szpontdetected: $(BUILD_DIR)/userland/bin/szpontdetected.o
 	@chmod +x $@
 
 # X11 Session Launcher (startx)
-$(BUILD_DIR)/userland/bin/startx.o: $(ROOT_DIR)/userland/bin/startx.c | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libdrm.so
+# Mesa installs the EGL/GLES headers. Keep both DSOs optional at runtime.
+$(BUILD_DIR)/userland/bin/startx.o: $(ROOT_DIR)/userland/bin/startx.c | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libdrm.so $(ROOTFS_DIR)/usr/lib/libEGL.so $(ROOTFS_DIR)/usr/lib/libGLESv2.so
 	@mkdir -p $(BUILD_DIR)/userland/bin
 	@echo "  [CC-STARTX] $<"
 	@$(CC) $(filter-out -MMD,$(USER_CFLAGS)) -isystem $(SYSROOT_DIR)/usr/include -MD -MP -MF $(BUILD_DIR)/userland/bin/startx.d -c $< -o $@
