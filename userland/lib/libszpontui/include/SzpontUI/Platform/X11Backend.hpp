@@ -35,7 +35,9 @@ struct DisplayMode {
     std::vector<XID> outputs;
 };
 
-enum class DisplayReply { Rejected, Preview, Kept, Reverted, SaveFailed, RestoreFailed };
+// ClientMessage wire values: append new outcomes without renumbering existing ones.
+enum class DisplayReply { Rejected, Preview, Kept, Reverted, SaveFailed, RestoreFailed,
+                          ProfileConflict, SyncUncertain, RollbackFailed };
 
 struct X11WindowData {
     Window *ui_window{nullptr};

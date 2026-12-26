@@ -815,6 +815,12 @@ public:
         select_tab(0);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
+            if (pending_mode_ && decision_ == Decision::Pending) {
+                preview_ = false;
+                decision_ = Decision::Cancel;
+                mode_dialog_->dismiss();
+                X11Backend::instance().decide_mode(window_.backend_handle(), serial_, false);
+            }
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (discard_ || !has_changes()) {
                 if (picker_ && picker_->is_visible()) picker_->close();
@@ -1204,12 +1210,14 @@ private:
             keep = save_domains();
             if (!keep && save_error_.empty()) save_error_ = "Could not save settings.";
         }
+        decision_ = keep ? Decision::Keep : Decision::Cancel;
         X11Backend::instance().decide_mode(window_.backend_handle(), serial_, keep);
     }
 
     void display_reply(unsigned serial, DisplayReply result) {
         if (!pending_mode_ || serial != serial_) return;
         if (result == DisplayReply::Preview) {
+            if (preview_ || decision_ != Decision::Pending) return;
             Application::instance()->cancel_timer(mode_response_timer_);
             watch_mode(18000);
             preview_ = true;
@@ -1222,24 +1230,30 @@ private:
         mode_dialog_->dismiss();
         mode_wait_->set_visible(false);
         window_.set_focus_scope(nullptr);
-        if (result == DisplayReply::Kept && save_error_.empty()) mode_key_.clear();
+        bool kept = result == DisplayReply::Kept && decision_ == Decision::Keep && save_error_.empty();
+        if (kept) mode_key_.clear();
         else close_after_save_ = false;
         refresh_modes();
         update(header_rect_);
-        if (batch_mode_ && saving_) {
-            if (result == DisplayReply::Kept && save_error_.empty()) { finish_save(); return; }
-            if (result == DisplayReply::RestoreFailed) save_error_ = "Cannot restore mode.";
-            else if (save_error_.empty()) save_error_ = "Display not saved. Changes reverted.";
-            rollback_save();
+        if (kept) {
+            if (batch_mode_ && saving_) finish_save();
+            else set_status("Display saved.");
             return;
         }
+        const char *message = "Mode unavailable or preview expired.";
         switch (result) {
-            case DisplayReply::Kept: set_status("Display saved."); break;
-            case DisplayReply::Reverted: set_status("Display restored."); break;
-            case DisplayReply::SaveFailed: set_status("Save failed. Restored.", true); break;
-            case DisplayReply::RestoreFailed: set_status("Cannot restore mode.", true); break;
-            default: set_status("Mode unavailable.", true); break;
+            case DisplayReply::Reverted: message = "Display restored."; break;
+            case DisplayReply::SaveFailed: message = "Cannot save display profile."; break;
+            case DisplayReply::RestoreFailed: message = "Cannot restore mode."; break;
+            case DisplayReply::ProfileConflict: message = "Conflict: display profile changed elsewhere."; break;
+            case DisplayReply::SyncUncertain: message = "Display sync failed. Persistence uncertain."; break;
+            case DisplayReply::RollbackFailed: message = "Cannot undo display profile. Check settings."; break;
+            default: break;
         }
+        if (batch_mode_ && saving_) {
+            if (save_error_.empty() || result != DisplayReply::Reverted) save_error_ = message;
+            rollback_save();
+        } else set_status(message, result != DisplayReply::Reverted);
     }
 
     void watch_mode(int milliseconds) {
@@ -1259,6 +1273,7 @@ private:
         }
         batch_mode_ = batch;
         pending_mode_ = true;
+        decision_ = Decision::Pending;
         save_error_.clear();
         if (picker_ && picker_->is_visible()) picker_->close();
         // Keep the form frozen even between dismissal and the final WM reply.
@@ -1957,7 +1972,7 @@ private:
         ThemeManager::instance().refresh_profile(true);
         TerminalProfiles::instance().refresh();
         saving_ = close_after_save_ = false;
-        set_status(restored ? save_error_ : "Rollback incomplete. Check settings before retrying.", true);
+        set_status(restored ? save_error_ : save_error_ + " Rollback incomplete.", true);
         if (!app_conflict_.empty()) {
             auto mime = app_conflict_;
             app_conflict_.clear();
@@ -2054,6 +2069,7 @@ private:
     std::shared_ptr<Widget> mode_wait_{std::make_shared<Widget>("DisplayWait")};
     unsigned serial_{};
     TimerId mode_response_timer_{};
+    enum class Decision { Pending, Keep, Cancel } decision_{Decision::Pending};
     bool pending_mode_{false}, preview_{false};
     bool batch_mode_{false}, close_after_save_{false}, discard_{false};
     std::string mode_key_, save_error_;

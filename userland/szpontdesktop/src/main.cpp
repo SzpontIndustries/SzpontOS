@@ -3,7 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
-#include <SzpontUI/Core/FileSync.hpp>
+#include <fcntl.h>
 #include "Config.hpp"
 #include "ClipboardManager.hpp"
 #include "Shell.hpp"
@@ -21,6 +21,7 @@
 #include <signal.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -29,26 +30,140 @@ namespace {
 using namespace SzpontUI;
 using namespace SzpontDesktop;
 
-std::string display_profile() {
-    auto home = getenv("HOME");
-    return home && *home == '/' ? std::string(home) + "/.szpontos-display" : std::string{};
-}
+class DisplayProfile {
+    static constexpr const char *leaf = ".szpontos-display";
+    std::string home_, path_, original_;
+    int dir_{-1};
+    file_version_t parent_{}, before_{};
 
-bool save_display(const std::string &key) {
-    auto path = display_profile();
-    if (path.empty() || key.empty() || key.size() >= 1024) return false;
-    auto temp = path + ".XXXXXX";
-    int fd = mkstemp(temp.data());
-    if (fd < 0) return false;
-    bool ok = write(fd, key.data(), key.size()) == static_cast<ssize_t>(key.size()) && fsync(fd) == 0;
-    if (close(fd) || !ok || rename(temp.c_str(), path.c_str())) {
-        unlink(temp.c_str());
-        return false;
+    static bool same_object(const file_version_t &a, const file_version_t &b) {
+        return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
     }
-    // Rename is the commit point: a directory sync failure cannot undo it.
-    if (!sync_parent_directory(path)) perror("[szpontdesktop] display profile directory sync");
-    return true;
-}
+
+    bool attached() const {
+        file_version_t now{};
+        struct stat st{};
+        return !szpont_lversion(home_.c_str(), &now) && same_object(parent_, now) &&
+               !fstat(dir_, &st) && S_ISDIR(st.st_mode) && st.st_uid == geteuid();
+    }
+
+    bool matches(const file_version_t &expected) const {
+        file_version_t now{};
+        if (!attached()) return false;
+        if (szpont_lversion(path_.c_str(), &now)) return !expected.filesystem && errno == ENOENT;
+        return same_object(now, expected) && now.changes == expected.changes;
+    }
+
+    static bool sync_fd(int fd) {
+        int rc;
+        do { rc = fsync(fd); } while (rc && errno == EINTR);
+        return !rc;
+    }
+
+    // Only refresh the directory counter: other settings may have been saved
+    // in HOME during the preview. Never refresh the expected file version.
+    int publish(const std::string &from, const file_version_t &source, const file_version_t *target) const {
+        for (int i = 0; i < 4; ++i) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t current{};
+            if (!attached() || fversion(dir_, &current) || !same_object(parent_, current)) return EAGAIN;
+            if (!szpont_publish_sibling(from.c_str(), target ? path_.c_str() : nullptr, &source,
+                    target && target->filesystem ? target : nullptr, &current, epoch)) return 0;
+            int error = errno;
+            if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
+        }
+        return EAGAIN;
+    }
+
+    int replace(const std::string &data, const file_version_t &expected, file_version_t &staged,
+                const std::function<bool()> &valid) const {
+        std::string name;
+        int fd = -1;
+        for (int i = 0; i < 16; ++i) {
+            unsigned char random[12];
+            if (getentropy(random, sizeof(random))) return errno;
+            name = ".display-";
+            for (auto b : random) name += "0123456789abcdef"[b & 15];
+            fd = openat(dir_, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd >= 0 || errno != EEXIST) break;
+        }
+        if (fd < 0) return errno;
+        auto temp = home_ + "/" + name;
+        int error = 0;
+        for (size_t pos = 0; pos < data.size();) {
+            auto n = write(fd, data.data() + pos, data.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { error = EIO; break; }
+            pos += n;
+        }
+        if (!error && !sync_fd(fd)) error = EIO;
+        if (fversion(fd, &staged) || !staged.filesystem) error = EIO;
+        if (close(fd)) error = EIO;
+        if (!error && valid && !valid()) error = ECANCELED;
+        if (!error) error = publish(temp, staged, &expected);
+        if (error && staged.filesystem) publish(temp, staged, nullptr);
+        return error;
+    }
+
+public:
+    DisplayProfile() = default;
+    DisplayProfile(const DisplayProfile &) = delete;
+    ~DisplayProfile() { if (dir_ >= 0) close(dir_); }
+    const std::string &key() const { return original_; }
+
+    bool capture() {
+        auto home = getenv("HOME");
+        if (!home || *home != '/' || strlen(home) + sizeof("/.display-000000000000") > 256) return false;
+        home_ = home;
+        path_ = home_ + "/" + leaf;
+        dir_ = open(home, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir_ < 0 || fversion(dir_, &parent_) || !attached()) return false;
+        struct stat st{};
+        if (lstat(path_.c_str(), &st)) return errno == ENOENT && matches(before_);
+        if (!S_ISREG(st.st_mode)) return false;
+        int fd = openat(dir_, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) return false;
+        char bytes[1024];
+        bool ok = !fversion(fd, &before_) && before_.filesystem && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
+                  st.st_uid == geteuid() && st.st_nlink == 1 && !(st.st_mode & 0022) &&
+                  st.st_size >= 0 && st.st_size < off_t(sizeof(bytes));
+        size_t used = 0;
+        while (ok && used < sizeof(bytes)) {
+            auto n = read(fd, bytes + used, sizeof(bytes) - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = n == 0; break; }
+            used += n;
+        }
+        if (close(fd) || !ok || used != size_t(st.st_size) || !matches(before_)) return false;
+        original_.assign(bytes, used);
+        return true;
+    }
+
+    DisplayReply commit(const std::string &key, const std::function<bool()> &valid) const {
+        if (key.empty() || key.size() >= 1024) return DisplayReply::SaveFailed;
+        if (!matches(before_)) return DisplayReply::ProfileConflict;
+        file_version_t ours{};
+        int error = replace(key, before_, ours, valid);
+        if (error == ECANCELED) return DisplayReply::Rejected;
+        if (error) return error == EEXIST || error == EAGAIN || !matches(before_)
+            ? DisplayReply::ProfileConflict : DisplayReply::SaveFailed;
+
+        bool synced = sync_fd(dir_);
+        bool active = synced && valid();
+        if (!matches(ours)) return DisplayReply::ProfileConflict;
+        if (active) return DisplayReply::Kept;
+
+        // Rename succeeded. Compensate only against the exact staged version,
+        // including when the original entry was absent.
+        file_version_t restored{};
+        error = before_.filesystem ? replace(original_, ours, restored, {}) : publish(path_, ours, nullptr);
+        if (error && !matches(ours)) return DisplayReply::ProfileConflict;
+        if (error) return synced ? DisplayReply::RollbackFailed : DisplayReply::SyncUncertain;
+        bool undo_synced = sync_fd(dir_);
+        if (!matches(restored)) return DisplayReply::ProfileConflict;
+        return synced && undo_synced ? DisplayReply::Rejected : DisplayReply::SyncUncertain;
+    }
+};
 
 // Detached scans own only their result and wakeup fd, never the session or X11.
 struct CatalogScan {
@@ -409,16 +524,9 @@ private:
     }
 
     void load_display() {
-        auto path = display_profile();
-        if (path.empty()) return;
-        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-        if (fd < 0) return;
-        char data[1024];
-        auto n = read(fd, data, sizeof(data));
-        close(fd);
-        if (n <= 0 || n >= static_cast<ssize_t>(sizeof(data))) return;
-        std::string key(data, n);
-        for (auto &mode : backend_.display_modes()) if (mode.key == key) {
+        DisplayProfile profile;
+        if (!profile.capture() || profile.key().empty()) return;
+        for (auto &mode : backend_.display_modes()) if (mode.key == profile.key()) {
             DisplayMode previous;
             if (!mode.current && !backend_.change_mode(mode, previous))
                 fputs("[szpontdesktop] Saved display mode rejected\n", stderr);
@@ -465,12 +573,22 @@ private:
         for (auto &m : backend_.display_modes()) {
             if (m.output != uint32_t(data[2]) || m.mode != uint32_t(data[3]) ||
                 m.config_time != uint32_t(data[4])) continue;
+            auto profile = std::make_unique<DisplayProfile>();
+            if (!profile->capture()) return reply(owner, serial, DisplayReply::SaveFailed);
             if (!backend_.change_mode(m, previous_)) break;
+            trial_profile_ = std::move(profile);
             trial_owner_ = owner;
             trial_serial_ = serial;
-            trial_mode_ = m;
             trial_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             trial_timer_ = app_.set_timeout(15000, [this] { end_trial(false); });
+            // RandR may reassign mode IDs and timestamps during the resize.
+            trial_outputs_ = active_outputs();
+            if (std::none_of(trial_outputs_.begin(), trial_outputs_.end(), [&](const auto &out) {
+                    return out.output == m.output && out.key == m.key && out.crtc == m.crtc &&
+                           out.outputs == m.outputs && out.framebuffer == m.framebuffer &&
+                           out.origin == m.origin && out.rotation == m.rotation;
+                })) return end_trial(false);
+            trial_key_ = m.key;
             refresh_geometry();
             wm_.activate_window(client->get());
             return reply(owner, serial, DisplayReply::Preview);
@@ -478,27 +596,42 @@ private:
         reply(owner, serial, DisplayReply::Rejected);
     }
 
+    std::vector<DisplayMode> active_outputs() const {
+        auto modes = backend_.display_modes();
+        modes.erase(std::remove_if(modes.begin(), modes.end(), [](auto &m) { return !m.current; }), modes.end());
+        return modes;
+    }
+
+    bool trial_valid() const {
+        XWindowAttributes attr{};
+        if (!trial_owner_ || logout_ != Logout::Idle ||
+            !XGetWindowAttributes(backend_.display(), trial_owner_, &attr) || attr.map_state != IsViewable) return false;
+        auto now = active_outputs();
+        return std::chrono::steady_clock::now() < trial_until_ &&
+            std::equal(now.begin(), now.end(), trial_outputs_.begin(), trial_outputs_.end(), [](auto &a, auto &b) {
+                return a.output == b.output && a.mode == b.mode && a.config_time == b.config_time &&
+                       a.key == b.key && a.crtc == b.crtc && a.outputs == b.outputs && a.origin == b.origin &&
+                       a.rotation == b.rotation && a.framebuffer == b.framebuffer && a.millimeters == b.millimeters;
+            });
+    }
+
     void end_trial(bool keep) {
         if (!trial_owner_) return;
         app_.cancel_timer(trial_timer_);
         DisplayReply result = DisplayReply::Reverted;
-        if (keep && std::chrono::steady_clock::now() < trial_until_) {
-            auto modes = backend_.display_modes();
-            XWindowAttributes attr{};
-            if (std::any_of(modes.begin(), modes.end(), [this](auto &m) {
-                    return m.current && m.key == trial_mode_.key && m.crtc == trial_mode_.crtc &&
-                           m.framebuffer == trial_mode_.framebuffer && m.outputs == trial_mode_.outputs;
-                }) && XGetWindowAttributes(backend_.display(), trial_owner_, &attr) && attr.map_state == IsViewable)
-                result = save_display(trial_mode_.key) ? DisplayReply::Kept : DisplayReply::SaveFailed;
-        }
+        if (keep) result = trial_valid() ? trial_profile_->commit(trial_key_, [this] { return trial_valid(); })
+                                         : DisplayReply::Rejected;
         if (result != DisplayReply::Kept && !backend_.restore_mode(previous_)) {
-            result = DisplayReply::RestoreFailed;
+            if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
+                result = DisplayReply::RestoreFailed;
             panel_.report("Previous display mode unavailable",
                           "Poprzedni tryb ekranu jest niedostępny");
         }
         refresh_geometry();
         reply(trial_owner_, trial_serial_, result);
         trial_owner_ = None;
+        trial_profile_.reset();
+        trial_outputs_.clear();
     }
 
     void apply_appearance() {
@@ -698,7 +831,10 @@ private:
     unsigned trial_serial_{};
     TimerId trial_timer_{};
     std::chrono::steady_clock::time_point trial_until_{};
-    DisplayMode previous_, trial_mode_;
+    DisplayMode previous_;
+    std::unique_ptr<DisplayProfile> trial_profile_;
+    std::vector<DisplayMode> trial_outputs_;
+    std::string trial_key_;
     X11Backend &backend_;
     ClipboardManager clipboard_;
     Size size_;
