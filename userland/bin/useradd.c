@@ -30,8 +30,7 @@ int main(int argc, char **argv) {
         printf("Account created. Run passwd %s to enable login.\n", opts.name);
         return 0;
     }
-    fputs("useradd: cannot create account; check privileges, IDs, groups and home\n", stderr);
-    return 1;
+    return account_failure("useradd", "cannot create account; check privileges, IDs, groups and home");
 usage:
     fputs("usage: useradd [-m] [-c name] [-u uid] [-g group] [-G group,...] [-d /home/user] [-s /bin/sh] user\n", stderr);
     return 2;

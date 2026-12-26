@@ -10,6 +10,7 @@
 #include <drivers/evdev.h>
 #include <drivers/keyboard.h>
 #include <drivers/mouse.h>
+#include <drivers/framebuffer.h>
 #include <drivers/rtc.h>
 #include <drivers/usb.h>
 #include <kernel/kprint.h>
@@ -87,6 +88,8 @@ typedef struct {
     uint64_t repeat_next_ms;
 
     uint8_t prev_mouse_buttons;
+    int32_t tablet_x, tablet_y;
+    bool tablet_positioned;
     bool led_pending;
 } usb_hid_instance_t;
 
@@ -351,6 +354,7 @@ static bool hid_parse_report_desc(usb_hid_instance_t *inst, const uint8_t *desc,
     uint16_t local_count = 0;
     uint16_t usage_min = 0;
     bool has_usage_min = false;
+    unsigned depth = 0, pointer_depth = 0;
 
     uint16_t rid_bit_off[256];
     memset(rid_bit_off, 0, sizeof(rid_bit_off));
@@ -386,7 +390,8 @@ static bool hid_parse_report_desc(usb_hid_instance_t *inst, const uint8_t *desc,
             switch (bTag) {
             case 0: global.usage_page = (uint16_t)hid_item_udata(pdata, bSize); break;
             case 1: global.logical_min = hid_item_sdata(pdata, bSize); break;
-            case 2: global.logical_max = hid_item_sdata(pdata, bSize); break;
+            case 2: global.logical_max = global.logical_min < 0 ? hid_item_sdata(pdata, bSize) :
+                                         (int32_t)hid_item_udata(pdata, bSize); break;
             case 7: global.report_size = (uint16_t)hid_item_udata(pdata, bSize); break;
             case 8:
                 global.report_id = (uint8_t)hid_item_udata(pdata, bSize);
@@ -419,7 +424,14 @@ static bool hid_parse_report_desc(usb_hid_instance_t *inst, const uint8_t *desc,
             }
         } else if (bType == 0) { /* Main */
             uint32_t mflags = hid_item_udata(pdata, bSize);
-            if (bTag == 8 /* INPUT */) {
+            if (bTag == 10 /* COLLECTION */) {
+                ++depth;
+                if (!pointer_depth && global.usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP && local_count &&
+                    (local_usages[0] == 1 || local_usages[0] == 2)) pointer_depth = depth;
+            } else if (bTag == 12 && depth) {
+                if (pointer_depth == depth) pointer_depth = 0;
+                --depth;
+            } else if (bTag == 8 /* INPUT */) {
                 uint32_t total_bits = (uint32_t)global.report_size * (uint32_t)global.report_count;
                 uint16_t cur_bit = rid_bit_off[global.report_id];
                 bool is_const = (mflags & 0x01U) != 0;
@@ -485,7 +497,9 @@ static bool hid_parse_report_desc(usb_hid_instance_t *inst, const uint8_t *desc,
                         f->bit_offset = cur_bit;
                         f->bit_size = 1;
                         f->count = global.report_count;
-                    } else if (global.usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP && is_var && is_rel) {
+                    } else if (global.usage_page == HID_USAGE_PAGE_GENERIC_DESKTOP && is_var &&
+                               (is_rel || (pointer_depth && global.report_size <= 32 &&
+                                           global.logical_min < global.logical_max))) {
                         for (uint16_t c = 0; c < global.report_count && inst->field_count < HID_MAX_FIELDS; c++) {
                             uint16_t u = (c < local_count) ? local_usages[c] : (has_usage_min ? (uint16_t)(usage_min + c) : 0);
                             hid_field_kind_t k = HID_FIELD_NONE;
@@ -493,7 +507,7 @@ static bool hid_parse_report_desc(usb_hid_instance_t *inst, const uint8_t *desc,
                                 k = HID_FIELD_MOUSE_X;
                             else if (u == 0x31)
                                 k = HID_FIELD_MOUSE_Y;
-                            else if (u == 0x38)
+                            else if (u == 0x38 && is_rel)
                                 k = HID_FIELD_MOUSE_WHEEL;
                             if (k != HID_FIELD_NONE) {
                                 inst->is_mouse = true;
@@ -504,7 +518,7 @@ static bool hid_parse_report_desc(usb_hid_instance_t *inst, const uint8_t *desc,
                                 f->bit_offset = (uint16_t)(cur_bit + c * global.report_size);
                                 f->bit_size = global.report_size;
                                 f->count = 1;
-                                f->is_relative = true;
+                                f->is_relative = is_rel;
                                 f->logical_min = global.logical_min;
                                 f->logical_max = global.logical_max;
                             }
@@ -596,6 +610,8 @@ static void hid_process_report(usb_hid_instance_t *inst, const uint8_t *data, si
 
     bool has_mouse = false;
     int32_t mdx = 0, mdy = 0, mdz = 0;
+    int32_t tablet[2] = {0};
+    unsigned axes = 0;
     uint8_t mbtn = inst->prev_mouse_buttons;
 
     /* Scan rollover errors on Keyboard Arrays FIRST before clearing any bits */
@@ -667,6 +683,17 @@ static void hid_process_report(usb_hid_instance_t *inst, const uint8_t *data, si
                 if (hid_extract_bits_u(payload, plen, (uint16_t)(f->bit_offset + b), 1))
                     mbtn |= (uint8_t)(1U << b);
             }
+        } else if (!f->is_relative && (f->kind == HID_FIELD_MOUSE_X || f->kind == HID_FIELD_MOUSE_Y)) {
+            if ((size_t)f->bit_offset + f->bit_size > plen * 8U) return;
+            unsigned axis = f->kind == HID_FIELD_MOUSE_Y;
+            int64_t value = f->logical_min < 0 ? (int64_t)hid_extract_bits_s(payload, plen, f->bit_offset, f->bit_size)
+                                               : (int64_t)hid_extract_bits_u(payload, plen, f->bit_offset, f->bit_size);
+            if (value < f->logical_min) value = f->logical_min;
+            if (value > f->logical_max) value = f->logical_max;
+            size_t extent = axis ? fb_get_height() : fb_get_width();
+            if (!extent) extent = axis ? 768 : 1024;
+            tablet[axis] = (value - f->logical_min) * (extent - 1) / ((int64_t)f->logical_max - f->logical_min);
+            axes |= 1U << axis;
         } else if (f->kind == HID_FIELD_MOUSE_X) {
             has_mouse = true;
             mdx += hid_extract_bits_s(payload, plen, f->bit_offset, f->bit_size);
@@ -784,6 +811,16 @@ static void hid_process_report(usb_hid_instance_t *inst, const uint8_t *data, si
         inst->held_cons_count = new_cons_cnt;
     }
 
+    /* UTM/QEMU usb-tablet reports positions. The evdev and PS/2 bridges
+     * consume deltas, while /dev/mouse can also expose the original point. */
+    if (axes == 3) {
+        has_mouse = true;
+        mdx += tablet[0] - (inst->tablet_positioned ? inst->tablet_x : (int32_t)fb_get_width() / 2);
+        mdy += tablet[1] - (inst->tablet_positioned ? inst->tablet_y : (int32_t)fb_get_height() / 2);
+        inst->tablet_x = tablet[0];
+        inst->tablet_y = tablet[1];
+        inst->tablet_positioned = true;
+    }
     if (has_mouse) {
         if (mdx != 0 || mdy != 0 || mdz != 0 || mbtn != inst->prev_mouse_buttons) {
             inst->prev_mouse_buttons = mbtn;
@@ -792,9 +829,9 @@ static void hid_process_report(usb_hid_instance_t *inst, const uint8_t *data, si
             ev.dx = mdx;
             ev.dy = mdy;
             ev.dz = (int8_t)((mdz > 127) ? 127 : ((mdz < -128) ? -128 : mdz));
-            ev.abs_x = 0;
-            ev.abs_y = 0;
-            ev.is_absolute = false;
+            ev.abs_x = tablet[0];
+            ev.abs_y = tablet[1];
+            ev.is_absolute = axes == 3;
             mouse_push_event(&ev);
         }
     }

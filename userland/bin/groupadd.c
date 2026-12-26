@@ -8,6 +8,5 @@ int main(int argc, char **argv) {
         return 2;
     }
     if (account_add_group(argv[argc - 1], argc == 4 ? argv[2] : NULL)) return 0;
-    fputs("groupadd: cannot create group; check privileges, name and GID\n", stderr);
-    return 1;
+    return account_failure("groupadd", "cannot create group; check privileges, name and GID");
 }

@@ -10,4 +10,5 @@ bool account_add_user(const user_options_t *opts);
 bool account_delete_user(const char *name);
 bool account_add_group(const char *name, const char *gid);
 bool account_password(const char *name);
+int account_failure(const char *tool, const char *reason);
 #endif

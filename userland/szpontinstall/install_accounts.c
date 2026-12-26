@@ -131,7 +131,7 @@ bool account_plan_validate(install_accounts_t *a, const char *home, const char *
                 continue;
             }
             unsigned id;
-            if (strcmp(password, "x") || !account_number(strsep(&row, ":"), &id) || !row) return false;
+            if (strcmp(password, "x") || !account_number(strsep(&row, ":"), &id) || id >= 65535 || !row) return false;
             if (!file) {
                 unsigned gid;
                 if (bit || a->count == KEEP_USERS || id < 1000 || !account_number(strsep(&row, ":"), &gid) ||
@@ -180,12 +180,9 @@ bool account_plan_validate(install_accounts_t *a, const char *home, const char *
     return (!creating || member(a, creating)) && (admins & enabled) && shadow == (1u << a->count) - 1;
 }
 
-bool install_accounts_read(const char *root, install_accounts_t *a) {
+static bool read_records(const char *root, install_accounts_t *a) {
     char path[256], policy[128], expected[128];
     memset(a, 0, sizeof(*a));
-    struct stat journal;
-    snprintf(path, sizeof(path), "%s" ACCOUNT_JOURNAL, root);
-    if (!lstat(path, &journal) || errno != ENOENT) return false;
     snprintf(path, sizeof(path), "%s/etc", root);
     if (!metadata(path, S_IFDIR | 0755, 0)) return false;
     for (unsigned i = 0; i < 4; ++i) {
@@ -196,6 +193,22 @@ bool install_accounts_read(const char *root, install_accounts_t *a) {
     snprintf(expected, sizeof(expected), files[3].format, "");
     snprintf(path, sizeof(path), "%s/home", root);
     return !strcmp(policy, expected) && install_accounts_validate(a, path);
+}
+
+bool install_accounts_read(const char *root, install_accounts_t *a) {
+    char path[256];
+    struct stat journal;
+    snprintf(path, sizeof(path), "%s" ACCOUNT_JOURNAL, root);
+    return lstat(path, &journal) && errno == ENOENT && read_records(root, a);
+}
+
+/* Only the writer may inspect the new records before retiring its redo. */
+bool account_records_match(const char *root, const install_accounts_t *expected) {
+    install_accounts_t actual;
+    if (!read_records(root, &actual)) return false;
+    for (unsigned i = 0; i < 3; ++i)
+        if (strcmp(actual.records[i], expected->records[i])) return false;
+    return true;
 }
 
 bool install_accounts_restore(const char *root, const install_accounts_t *a, bool verify) {
@@ -257,5 +270,7 @@ bool install_accounts_verify(const char *root, const install_account_t *expected
         install_accounts_t accounts;
         return install_accounts_read(root, &accounts);
     }
-    return account_pass(root, expected, false);
+    /* The exact factory image must also be accepted by PID 1 and keep-home. */
+    install_accounts_t accounts;
+    return account_pass(root, expected, false) && install_accounts_read(root, &accounts);
 }

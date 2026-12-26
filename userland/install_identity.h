@@ -74,6 +74,7 @@ static inline bool valid_install_fstab(const char *path, const char *uuid) {
 typedef struct {
     identity_status_t etc, commit, fstab;
     char home[37];
+    install_volumes_t volumes;
 } install_identity_t;
 
 typedef enum { IDENTITY_BOOT, IDENTITY_INSPECT } identity_mode_t;
@@ -90,7 +91,7 @@ static inline install_identity_t check_identity_paths(const char *etc, const cha
     if (result.etc != IDENTITY_VALID) return result;
 
     char required[37];
-    result.commit = read_install_commit(commit, uuid, required);
+    result.commit = read_volume_commit(commit, uuid, required, &result.volumes);
     /* Inspection needs fstab even for an absent or malformed marker. */
     if (result.commit == IDENTITY_VALID || (mode == IDENTITY_INSPECT && result.commit != IDENTITY_IO))
         result.fstab = read_install_fstab(fstab, uuid, result.home);

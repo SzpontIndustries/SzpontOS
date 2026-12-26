@@ -3,12 +3,25 @@
 
 #include <dirent.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include "../block_identity.h"
+
+static inline bool boot_volume_matches(const char *device, const uint8_t uuid[16]) {
+    uint8_t sb[120];
+    struct stat st;
+    int fd = open(device, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return false;
+    bool ok = !fstat(fd, &st) && S_ISBLK(st.st_mode) &&
+              pread(fd, sb, sizeof(sb), 1024) == (ssize_t)sizeof(sb) &&
+              sb[56] == 0x53 && sb[57] == 0xef && !memcmp(sb + 104, uuid, 16);
+    return !close(fd) && ok;
+}
 
 struct root_device {
     enum { ROOT_MISSING, ROOT_FOUND, ROOT_AMBIGUOUS, ROOT_SCAN_ERROR, ROOT_INCOMPLETE } status;
     char path[sizeof("/dev/") + BLOCK_NAME_SIZE];
     char home_path[sizeof("/dev/") + BLOCK_NAME_SIZE];
+    bool healthy_gpt;
     const char *reason;
     int error;
 };
@@ -135,6 +148,8 @@ static struct root_device scan_root(DIR *devices, const char *partuuid, const ch
                 return reject_entry(d->name, "root and home require a healthy GPT");
     }
     struct root_device result = {.status = ROOT_FOUND};
+    for (const struct root_entry *d = *list; d; d = d->next)
+        if (!strcmp(d->name, root->parent)) result.healthy_gpt = !strcmp(d->table, "gpt");
     snprintf(result.path, sizeof(result.path), "/dev/%s", root->name);
     if (home) snprintf(result.home_path, sizeof(result.home_path), "/dev/%s", home->name);
     return result;

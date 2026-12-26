@@ -603,18 +603,22 @@ static int sync_volume(const char *path);
 
 static int commit_pass(const install_root_t *root, bool verify) {
     const char *path = TARGET "/" INSTALL_COMMIT_PATH;
+    install_volumes_t volumes = {0}, staged;
+    memcpy(volumes.root, root->ext2_uuid, 16);
+    if (*root->home_partuuid) memcpy(volumes.home, root->home_uuid, 16);
     if (verify) {
         install_identity_t id = check_install_identity(TARGET, root->partuuid, IDENTITY_BOOT);
         if (id.etc != IDENTITY_VALID) return identity_failure(id.etc, TARGET "/etc");
         if (id.commit != IDENTITY_VALID) return identity_failure(id.commit, path);
         if (id.fstab != IDENTITY_VALID) return identity_failure(id.fstab, TARGET "/" FSTAB);
-        if (strcmp(id.home, root->home_partuuid)) return fail("unexpected home identity", path);
+        if (strcmp(id.home, root->home_partuuid) || memcmp(&id.volumes, &volumes, sizeof(volumes)))
+            return fail("unexpected installation volumes", path);
         return 0;
     }
     entry_t marker = {.kind = 'f', .uid = INSTALL_COMMIT_UID, .gid = INSTALL_COMMIT_GID,
                             .mode = INSTALL_COMMIT_MODE, .size = INSTALL_COMMIT_SIZE};
-    char text[INSTALL_HOME_COMMIT_SIZE + 1];
-    if (snprintf(text, sizeof(text), INSTALL_COMMIT_PREFIX "%s\n", root->partuuid) != INSTALL_COMMIT_SIZE)
+    char text[INSTALL_HOME_COMMIT_SIZE + VOLUME_SIZE + 1];
+    if (snprintf(text, sizeof(text), INSTALL_V2_PREFIX "%s\n", root->partuuid) != INSTALL_COMMIT_SIZE)
         return fail("invalid commit length", path);
     if (*root->home_partuuid) {
         int n = snprintf(text + INSTALL_COMMIT_SIZE, sizeof(text) - INSTALL_COMMIT_SIZE,
@@ -622,12 +626,15 @@ static int commit_pass(const install_root_t *root, bool verify) {
         if (n != INSTALL_HOME_COMMIT_SIZE - INSTALL_COMMIT_SIZE) return fail("invalid home commit", path);
         marker.size = INSTALL_HOME_COMMIT_SIZE;
     }
+    encode_volumes(text + marker.size, &volumes);
+    marker.size += VOLUME_SIZE;
     struct stat existing;
     if (!lstat(path, &existing) || errno != ENOENT) return fail("cannot establish absence of commit", path);
     const char *pending = TARGET "/" PENDING_COMMIT;
     char home[37];
     if (write_generated(&marker, pending, text) || sync_volume(TARGET) ||
-        read_install_commit(pending, root->partuuid, home) != IDENTITY_VALID ||
+        read_volume_commit(pending, root->partuuid, home, &staged) != IDENTITY_VALID ||
+        memcmp(&staged, &volumes, sizeof(volumes)) ||
         strcmp(home, root->home_partuuid)) return fail("invalid staged installation commit", pending);
     if (rename(pending, path)) {
         /* Ext2 can report a late I/O error after inserting the new name. */
@@ -819,6 +826,9 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
     if (!statfs(TARGET, &fs) && fs.f_type == 0xef53 && fs.f_bsize == INSTALL_EXT2_BLOCK &&
         (fs.f_flags & MS_RDONLY)) {
         install_identity_t id = check_install_identity(TARGET, r->partuuid, IDENTITY_INSPECT);
+        if (id.commit == IDENTITY_VALID && memcmp(id.volumes.root, (uint8_t[16]){0}, 16) &&
+            (check_partition(r->root_path, id.volumes.root) || (*id.home &&
+             (!*r->home_path || check_partition(r->home_path, id.volumes.home))))) id.commit = IDENTITY_INVALID;
         if (id.fstab == IDENTITY_VALID && strcmp(id.home, r->home_partuuid)) id.fstab = IDENTITY_INVALID;
         if ((r->repairing || snapshot) && id.fstab == IDENTITY_VALID && !managed_fstab(r)) id.fstab = IDENTITY_INVALID;
         r->root.commit = id.commit;

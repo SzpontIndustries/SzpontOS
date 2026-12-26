@@ -1005,9 +1005,13 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         r->error = INSTALL_PERMISSION;
         return *r;
     }
-    if ((mode == INSTALL_DEPLOY || mode == INSTALL_UEFI) && !install_account_valid(request->account)) {
-        r->detail = "A valid administrator account is required";
-        return *r;
+    install_account_t administrator = {0};
+    if (mode == INSTALL_DEPLOY || mode == INSTALL_UEFI) {
+        if (request->account) administrator = *request->account;
+        if (!request->account || !install_account_valid(&administrator)) {
+            r->detail = "A valid administrator account is required";
+            return *r;
+        }
     }
 
     r->error = INSTALL_OK;
@@ -1030,7 +1034,8 @@ install_result_t install_run_checked(const install_request_t *request, install_p
     install_boot_t *boot = NULL;
     install_target_t target = TARGET_UNOWNED;
     r->error = inventory_matches(&run, list, count)
-        ? execute(&run, mode, disk, list, count, &target, &manifest, &boot, request->account) : INSTALL_CHANGED;
+        ? execute(&run, mode, disk, list, count, &target, &manifest, &boot,
+                  administrator.name[0] ? &administrator : NULL) : INSTALL_CHANGED;
     install_stage_t last = r->stage;
     begin(&run, STAGE_CLEANUP);
     int cleanup = install_target_release(&target);

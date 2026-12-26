@@ -105,8 +105,7 @@ static const char *identity_status_name(identity_status_t status) {
     }
 }
 
-static const char *invalid_install_path(const char *partuuid, identity_status_t *status, char home[37]) {
-    install_identity_t id = check_install_identity("/newroot", partuuid, IDENTITY_INSPECT);
+static const char *invalid_install_path(install_identity_t id, identity_status_t *status, char home[37]) {
     if (id.etc != IDENTITY_VALID) { *status = id.etc; return "/etc"; }
     if (id.commit != IDENTITY_VALID) { *status = id.commit; return "/" INSTALL_COMMIT_PATH; }
     if (id.fstab != IDENTITY_VALID) { *status = id.fstab; return "/" INSTALL_FSTAB_PATH; }
@@ -201,6 +200,11 @@ static void boot_system_root(char *argv[]) {
         break;
     }
     const char *device = root.path;
+    if (options.require_commit && !root.healthy_gpt) {
+        fputs("[BOOT] Installed root requires a healthy GPT; using rescue\n", stderr);
+        free_inventory(snapshot);
+        return;
+    }
     if (mount(device, "/newroot", "ext2", options.readonly ? MS_RDONLY : 0, NULL)) {
         int error = errno;
         fprintf(stderr, "[BOOT] Cannot mount %s on /newroot for PARTUUID=%s (%s); using rescue\n",
@@ -211,7 +215,9 @@ static void boot_system_root(char *argv[]) {
     bool home_mounted = false;
     identity_status_t identity_status = IDENTITY_UNCHECKED;
     char home_uuid[37] = {0};
-    const char *rejected = options.require_commit ? invalid_install_path(options.partuuid, &identity_status, home_uuid) : NULL;
+    install_identity_t initial = {0};
+    if (options.require_commit) initial = check_install_identity("/newroot", options.partuuid, IDENTITY_BOOT);
+    const char *rejected = options.require_commit ? invalid_install_path(initial, &identity_status, home_uuid) : NULL;
     if (rejected) {
         fprintf(stderr, "[BOOT] %s %s for PARTUUID=%s; using rescue\n",
                 identity_status_name(identity_status), rejected, options.partuuid);
@@ -266,11 +272,31 @@ static void boot_system_root(char *argv[]) {
         }
         home_mounted = true;
     }
+    if (options.require_commit && !account_boot_ready("/newroot")) {
+        fputs("[BOOT] Invalid installed accounts or homes; using rescue\n", stderr);
+        goto reject;
+    }
     struct root_device checked = recheck_boot_devices(snapshot, options.partuuid, home_uuid);
     if (checked.status != ROOT_FOUND) {
         fprintf(stderr, "[BOOT] Cannot revalidate boot devices: %s; using rescue\n",
                 checked.reason ? checked.reason : "incomplete or ambiguous inventory");
         goto reject;
+    }
+    if (options.require_commit) {
+        install_identity_t final = check_install_identity("/newroot", options.partuuid, IDENTITY_BOOT);
+        char final_home[37];
+        if (invalid_install_path(final, &identity_status, final_home) || strcmp(home_uuid, final_home) ||
+            memcmp(&initial.volumes, &final.volumes, sizeof(final.volumes))) {
+            fputs("[BOOT] Installation identity changed; using rescue\n", stderr);
+            goto reject;
+        }
+        /* Older v1 markers only recorded PARTUUIDs. */
+        if (memcmp(final.volumes.root, (uint8_t[16]){0}, 16) &&
+            (!boot_volume_matches(checked.path, final.volumes.root) ||
+             (home_mounted && !boot_volume_matches(checked.home_path, final.volumes.home)))) {
+            fputs("[BOOT] Ext2 identity mismatch; using rescue\n", stderr);
+            goto reject;
+        }
     }
     if (!switch_boot_root("/newroot", "/newroot/rescue")) {
         fprintf(stderr, "[BOOT] Cannot switch root; using rescue\n");

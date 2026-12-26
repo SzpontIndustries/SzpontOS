@@ -94,6 +94,7 @@ struct UserInfo {
     std::string display_name;
     std::string monogram;
     uid_t uid{0};
+    gid_t gid{0};
 };
 
 static std::string make_monogram(const std::string &name) {
@@ -139,6 +140,7 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
             continue;
         }
 
+        if (!getenv("SZPONT_LIVE") && !login_home_valid(pw)) continue;
         struct spwd *record = getspnam(uname.c_str());
         if (!record || !crypt_validhash(record->sp_pwdp)) continue;
         UserInfo u;
@@ -149,6 +151,7 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
         if (u.display_name.empty()) u.display_name = uname;
         u.monogram = make_monogram(uname);
         u.uid = pw->pw_uid;
+        u.gid = pw->pw_gid;
 
         users.push_back(u);
     }
@@ -282,6 +285,14 @@ public:
             return;
         }
         auto now = time(nullptr);
+        if (now != last_scan_) {
+            last_scan_ = now;
+            struct stat st;
+            if (!lstat("/etc/shadow", &st) && (st.st_ino != shadow_inode_ || users_.empty())) {
+                load_accounts();
+                update(card_);
+            }
+        }
         char time_text[16]{}, date_text[96]{};
         if (auto *local = localtime(&now)) {
             static constexpr const char *days[] = {
@@ -401,6 +412,9 @@ private:
 
     void load_accounts() {
         std::string previous = users_.empty() ? config_.default_user : users_[selected_].username;
+        struct stat st;
+        shadow_inode_ = !lstat("/etc/shadow", &st) ? st.st_ino : 0;
+        password_->clear();
         users_ = discover_users(config_);
         std::vector<ListEntry> list;
         selected_ = 0;
@@ -442,7 +456,7 @@ private:
         int lock = account_lock(LOCK_SH);
         bool valid = lock >= 0 && authenticate_user(users_[selected_].username, password_->text(), &account);
         password_->clear();
-        if (!valid || !account ||
+        if (!valid || !account || account->pw_uid != users_[selected_].uid || account->pw_gid != users_[selected_].gid ||
             (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid)) {
             if (lock >= 0) close(lock);
             set_status("Sign-in failed. Check your password.", true);
@@ -578,6 +592,8 @@ private:
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::vector<UserInfo> users_;
     size_t selected_{0};
+    time_t last_scan_{0};
+    ino_t shadow_inode_{0};
     Rect card_, clock_rect_;
     std::unique_ptr<BitmapSurface> wallpaper_;
     std::string wallpaper_path_, time_, date_, status_;

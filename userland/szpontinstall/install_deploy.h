@@ -42,8 +42,7 @@ int install_target_release(install_target_t *target);
  * Deployment leaves it mounted only on unmount failure.
  * Caller resolves GPT identity and retains the reservation through cleanup.
  * With commit, write and verify /etc/szpontinstall.commit: regular file (no symlink),
- * UID/GID 0:0, exactly 0644 without special bits, exactly INSTALL_COMMIT_SIZE bytes
- * containing "SZPONTINSTALL 1\nPARTUUID=<canonical lowercase root PARTUUID>\n".
+ * UID/GID 0:0, exactly 0644, binding GPT partition IDs and full Ext2 UUIDs.
  * With szpontinstall.require_commit, PID 1 rejects a missing, unreadable or invalid
  * marker and stays in rescue. Explicit rescue and unflagged boots skip this check. */
 enum deploy_phase { COPY_SYSTEM, VERIFY_SYSTEM, WRITE_COMMIT, VERIFY_COMMIT, SYNC_SYSTEM, SYNC_COMMIT };

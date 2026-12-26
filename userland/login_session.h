@@ -181,12 +181,21 @@ static inline int check_runtime(const char *path, uid_t uid, gid_t gid, ino_t *i
     return 0;
 }
 
+static inline bool login_home_valid(const struct passwd *pw) {
+    struct stat st;
+    char path[64];
+    return pw && pw->pw_uid >= 1000 && pw->pw_name && pw->pw_dir &&
+           snprintf(path, sizeof(path), "/home/%s", pw->pw_name) < (int)sizeof(path) &&
+           !strcmp(path, pw->pw_dir) && !lstat(path, &st) && S_ISDIR(st.st_mode) &&
+           (st.st_mode & 0722) == 0700 && st.st_uid == pw->pw_uid && st.st_gid == pw->pw_gid;
+}
+
 /* Called only in the process about to exec. The CLI already owns its tty;
  * the desktop must detach from the display manager's controlling terminal. */
 static inline int prepare_login_session(const struct passwd *pw, const session_parent_t *parent,
                                         bool desktop, bool live) {
     if (!pw || !pw->pw_name || !*pw->pw_name || !pw->pw_dir || *pw->pw_dir != '/' ||
-        !pw->pw_shell || *pw->pw_shell != '/' || (!live && pw->pw_uid < 1000)) {
+        !pw->pw_shell || *pw->pw_shell != '/' || (!live && !login_home_valid(pw))) {
         errno = EACCES;
         return -1;
     }

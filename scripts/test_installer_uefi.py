@@ -65,7 +65,7 @@ MARKER = "/etc/szpontinstall.commit"
 FSTAB = "/etc/fstab"
 COPY_STOP = "COPY_HALF_DONE"
 COMMIT_STOP = "VERIFIED_UNMOUNTED_BEFORE_COMMIT"
-PREFIX = b"SZPONTINSTALL 1\nPARTUUID="
+PREFIX = b"SZPONTINSTALL 2\nPARTUUID="
 SIZE = 8706 * MIB
 MBR_CASES = (("primary", 0x83, "mbr"), ("extended", 0x0f, "incomplete"))
 CLUSTER = 4096
@@ -144,7 +144,11 @@ def contents(root, path):
 
 
 def check_commit(root, guid, mode=0o644, uid=0, gid=0, *, path=MARKER):
-    require(contents(root, path) == PREFIX + guid.encode() + b"\n", "incorrect installation commit")
+    with open(root, "rb") as volume:
+        volume.seek(1024 + 104)
+        volumes = volume.read(16) + bytes(16)
+    expected = PREFIX + guid.encode() + b"\nEXT2=" + volumes.hex().encode() + b"\n"
+    require(contents(root, path) == expected, "incorrect installation commit")
     require(inode(root, path)[1:5] == ("regular", mode, uid, gid), "commit metadata")
 
 
@@ -1418,7 +1422,7 @@ def mutate_metadata(root, case, guid):
     expected[spec.path] = (number, kind, fields["mode"], fields["uid"], fields["gid"])
     snapshot = MetadataSnapshot(expected,
                                 f"PARTUUID={guid} / ext2 rw 0 1\n".encode(),
-                                PREFIX + guid.encode() + b"\n", contents(root, INIT))
+                                contents(root, MARKER), contents(root, INIT))
     value = spec.value
     if spec.field == "mode":
         file_type = stat.S_IFDIR if kind == "directory" else stat.S_IFREG

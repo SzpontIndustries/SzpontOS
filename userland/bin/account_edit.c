@@ -5,6 +5,19 @@
 #include <stdarg.h>
 #include <string.h>
 
+int account_failure(const char *tool, const char *reason) {
+    struct stat st;
+    int lock = geteuid() ? -1 : account_lock(LOCK_EX);
+    bool pending = lock >= 0 && !lstat(ACCOUNT_JOURNAL, &st);
+    if (lock >= 0) close(lock);
+    if (pending) {
+        fprintf(stderr, "%s: account transaction pending; verify its result after recovery before retrying\n", tool);
+        return 3;
+    }
+    fprintf(stderr, "%s: %s\n", tool, reason);
+    return 1;
+}
+
 static bool append(char *text, const char *format, ...) {
     size_t used = strlen(text), left = sizeof(((install_accounts_t *)0)->records[0]) - used;
     va_list args;

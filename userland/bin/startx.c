@@ -21,6 +21,7 @@
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include "../login_session.h"
+#include "../account_lock.h"
 
 #define COLOR_RESET   "\033[0m"
 #define COLOR_BOLD    "\033[1m"
@@ -96,6 +97,16 @@ static void print_banner(void) {
 }
 
 int main(int argc, char *argv[]) {
+    if (argc == 1) {
+        session_parent_t parent;
+        int lock = account_lock(LOCK_SH);
+        if (geteuid() || lock < 0 || ((getenv(SESSION_PARENT) || getenv(SESSION_INODE)) && session_parent(&parent))) {
+            if (lock >= 0) close(lock);
+            fputs("[startx] Login database or session parent unavailable\n", stderr);
+            return 1;
+        }
+        close(lock);
+    }
     load_session_settings();
     print_banner();
 
@@ -306,6 +317,8 @@ int main(int argc, char *argv[]) {
             if (setenv(SESSION_PARENT, standalone.path, 1) || setenv(SESSION_INODE, identity, 1))
                 return finish(1);
         }
+        session_parent_t parent;
+        if (session_parent(&parent)) return finish(1);
     }
     setenv("USER", "root", 0);
     setenv("HOME", "/root", 0);

@@ -58,14 +58,19 @@ static bool create_home(const char *name, unsigned uid, unsigned gid) {
     return flush_dir(home) && !chown(home, uid, gid) && flush_dir("/home");
 }
 
-static bool replay(const transaction_t *tx) {
+static bool validate_intent(const transaction_t *tx, install_accounts_t *db, const char *home) {
     unsigned char digest[32];
     if (tx->version != 1 || !checksum(tx, digest) || memcmp(tx->digest, digest, sizeof(digest)) ||
         tx->creating[32] || tx->invalidate[32]) return false;
+    if (tx->invalidate[0] && !account_identity_valid(tx->invalidate, tx->invalidate)) return false;
+    memcpy(db->records, tx->records, sizeof(db->records));
+    return account_plan_validate(db, home, tx->creating[0] ? tx->creating : NULL);
+}
+
+static bool replay(const transaction_t *tx) {
     install_accounts_t db;
-    memcpy(db.records, tx->records, sizeof(db.records));
+    if (!validate_intent(tx, &db, "/home")) return false;
     const char *name = tx->creating[0] ? tx->creating : NULL;
-    if (!account_plan_validate(&db, "/home", name)) return false;
     if (name) {
         for (unsigned i = 0; i < db.count; ++i)
             if (!strcmp(name, db.users[i].name) && !create_home(name, db.users[i].uid, db.users[i].gid)) return false;
@@ -73,29 +78,41 @@ static bool replay(const transaction_t *tx) {
     if (!install_accounts_validate(&db, "/home")) return false;
     if (tx->invalidate[0]) {
         char path[80];
-        if (!account_identity_valid(tx->invalidate, tx->invalidate)) return false;
         snprintf(path, sizeof(path), "/var/run/.sudo_%s", tx->invalidate);
         if (!discard(path)) return false;
     }
     static const char *const paths[] = {"/etc/passwd", "/etc/shadow", "/etc/group"};
     for (unsigned i = 0; i < 3; ++i)
         if (!publish(paths[i], db.records[i], strlen(db.records[i]), i == 1 ? 0600 : 0644)) return false;
-    return !unlink(ACCOUNT_JOURNAL) && flush_dir("/etc");
+    return account_records_match("", &db) && !unlink(ACCOUNT_JOURNAL) && flush_dir("/etc");
 }
 
-static bool recover_locked(void) {
+/* PID 1 checks the candidate namespace without writing to it. Only the
+ * exclusive writer on the active root may replay or remove staging files. */
+static bool inspect_journal(const char *root, bool recover) {
     transaction_t tx;
     struct stat st;
-    if (lstat(ACCOUNT_JOURNAL, &st)) {
+    char path[256];
+    if (snprintf(path, sizeof(path), "%s" ACCOUNT_JOURNAL, root) >= (int)sizeof(path)) return false;
+    if (lstat(path, &st)) {
         if (errno != ENOENT) return false;
+        if (!recover) return install_accounts_verify(root, NULL);
         return lstat(STAGE, &st) ? errno == ENOENT : discard(STAGE);
     }
     if (!S_ISREG(st.st_mode) || (st.st_mode & 07777) != 0600 || st.st_uid || st.st_gid ||
         st.st_nlink != 1 || st.st_size != sizeof(tx)) return false;
-    int fd = open(ACCOUNT_JOURNAL, O_RDONLY | O_NOFOLLOW);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return false;
     ssize_t n = read(fd, &tx, sizeof(tx));
-    return !close(fd) && n == sizeof(tx) && replay(&tx);
+    if (close(fd) || n != sizeof(tx)) return false;
+    if (recover) return replay(&tx);
+    install_accounts_t db;
+    snprintf(path, sizeof(path), "%s/home", root);
+    return validate_intent(&tx, &db, path);
+}
+
+bool account_boot_ready(const char *root) {
+    return inspect_journal(root, false);
 }
 
 int account_begin(install_accounts_t *db) {
@@ -105,7 +122,7 @@ int account_begin(install_accounts_t *db) {
     umask(0077);
     int fd = account_lock(LOCK_EX);
     if (fd < 0) return -1;
-    if (recover_locked() && install_accounts_read("", db)) return fd;
+    if (inspect_journal("", true) && install_accounts_read("", db)) return fd;
     close(fd);
     return -1;
 }
