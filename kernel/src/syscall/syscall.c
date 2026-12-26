@@ -356,7 +356,7 @@ static int64_t sys_write(int fd, const void *buf, size_t count) {
     if (bytes > 0 && !append) {
         f->offset += bytes;
     }
-    if (bytes > 0 && f->node->flags == VFS_TYPE_FILE) vfs_notify_change(f->open_path, IN_MODIFY);
+    if (bytes > 0 && f->node->flags == VFS_TYPE_FILE) inotify_file_event(f, IN_MODIFY);
     fd_release(f);
     return bytes;
 }
@@ -386,6 +386,7 @@ static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *
         return -2; /* ENOENT */
 
     /* Special handling for /dev/tty (process controlling terminal) */
+    vfs_entry_t entry = {0};
     vfs_node_t *node = NULL;
     if (strcmp(full_path, "/dev/tty") == 0) {
         if (!proc->has_ctty || !proc->ctty) {
@@ -393,7 +394,7 @@ static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *
         }
         node = proc->ctty;
     } else {
-        node = (flags & 0x20000) ? vfs_lookup_nofollow(full_path) : vfs_lookup(full_path);
+        node = vfs_lookup_entry(full_path, !(flags & 0x20000), &entry);
         if (node && node->flags == VFS_TYPE_SYMLINK) return -40;
     }
     bool newly_created = false;
@@ -439,12 +440,15 @@ static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *
             if (r != 0)
                 return (r < 0) ? r : -5;
 
-            if (node) __atomic_store_n(&node->mount, parent->mount, __ATOMIC_RELEASE);
-            else node = vfs_lookup(full_path);
+            if (node) {
+                __atomic_store_n(&node->mount, parent->mount, __ATOMIC_RELEASE);
+                entry.parent = parent;
+                strcpy(entry.name, file_name);
+            } else node = vfs_lookup_entry(full_path, true, &entry);
             if (!node)
                 return -2;
             newly_created = true;
-            inotify_emit(parent_path, file_name, IN_CREATE, 0);
+            inotify_emit(parent, file_name, IN_CREATE);
         } else {
             return -2; /* ENOENT: File not found */
         }
@@ -473,8 +477,9 @@ static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *
 
     /* Truncate if O_TRUNC requested with write permission */
     if ((flags & O_TRUNC) && (access_mask & VFS_WRITE) && node->flags == VFS_TYPE_FILE) {
-        int rc = vfs_truncate_node(node, newly_created ? NULL : full_path, 0);
+        int rc = vfs_truncate_node(node, 0);
         if (rc < 0) return rc;
+        if (!newly_created) inotify_change(node, &entry, IN_MODIFY);
     }
 
     /* Call open operation if defined */
@@ -531,8 +536,18 @@ static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *
     f->offset = (flags & O_APPEND) ? (off_t)open_node->length : 0;
     f->refcount = 1;
 
-    proc->fds[fd] = f;
-    proc->fd_cloexec[fd] = (flags & 0x80000) ? true : false; /* O_CLOEXEC */
+    if (f->open_path) {
+        int rc = inotify_bind(f, &entry);
+        if (rc) {
+            fd_release(f);
+            return rc;
+        }
+    }
+    if (!fd_install_at(proc, fd, f, flags & 0x80000)) {
+        inotify_unbind(f, 0);
+        fd_release(f);
+        return -24;
+    }
 
     /* POSIX controlling terminal acquisition for session leaders */
     if (!(flags & O_NOCTTY)) {
@@ -668,37 +683,32 @@ static int64_t sys_close(int fd) {
     return 0;
 }
 
-static int64_t sys_dup(int oldfd) {
+static int64_t dup_from(int oldfd, int first, bool cloexec) {
     process_t *proc = sched_get_current_process();
-    if (!proc || oldfd < 0 || oldfd >= MAX_FD || !proc->fds[oldfd])
-        return -1;
-
-    for (int i = 0; i < MAX_FD; i++) {
-        if (!proc->fds[i]) {
-            proc->fds[i] = proc->fds[oldfd];
-            __atomic_add_fetch(&proc->fds[i]->refcount, 1, __ATOMIC_RELAXED);
-            proc->fd_cloexec[i] = false; /* dup clears cloexec per POSIX */
-            return i;
-        }
-    }
-    return -1;
+    file_descriptor_t *file = fd_get(proc, oldfd);
+    if (!file) return -9;
+    for (int i = first; i < MAX_FD; i++)
+        if (fd_install_at(proc, i, file, cloexec)) return i;
+    fd_release(file);
+    return -24;
 }
 
-static int64_t sys_dup2(int oldfd, int newfd) {
+static int64_t dup_to(int oldfd, int newfd, bool cloexec) {
     process_t *proc = sched_get_current_process();
-    if (!proc || oldfd < 0 || oldfd >= MAX_FD || newfd < 0 || newfd >= MAX_FD || !proc->fds[oldfd])
-        return -1;
-
-    if (oldfd == newfd)
+    if (newfd < 0 || newfd >= MAX_FD) return -9;
+    file_descriptor_t *file = fd_get(proc, oldfd);
+    if (!file) return -9;
+    if (oldfd == newfd) {
+        fd_release(file);
         return newfd;
-
-    if (proc->fds[newfd]) {
-        sys_close(newfd);
     }
-
-    proc->fds[newfd] = proc->fds[oldfd];
-    __atomic_add_fetch(&proc->fds[newfd]->refcount, 1, __ATOMIC_RELAXED);
-    proc->fd_cloexec[newfd] = false; /* dup2 clears cloexec per POSIX */
+    file_descriptor_t *old = fd_take(proc, newfd);
+    bool installed = fd_install_at(proc, newfd, file, cloexec);
+    if (old) fd_release(old);
+    if (!installed) {
+        fd_release(file);
+        return -16;
+    }
     return newfd;
 }
 
@@ -708,18 +718,7 @@ static int64_t sys_dup3(int oldfd, int newfd, int flags) {
     if (flags & ~0x00080000 /* O_CLOEXEC */)
         return -22; /* -EINVAL */
 
-    process_t *proc = sched_get_current_process();
-    if (!proc || oldfd < 0 || oldfd >= MAX_FD || newfd < 0 || newfd >= MAX_FD || !proc->fds[oldfd])
-        return -9; /* -EBADF */
-
-    if (proc->fds[newfd]) {
-        sys_close(newfd);
-    }
-
-    proc->fds[newfd] = proc->fds[oldfd];
-    __atomic_add_fetch(&proc->fds[newfd]->refcount, 1, __ATOMIC_RELAXED);
-    proc->fd_cloexec[newfd] = (flags & 0x00080000 /* O_CLOEXEC */) ? true : false;
-    return newfd;
+    return dup_to(oldfd, newfd, flags & 0x80000);
 }
 
 static int64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
@@ -735,15 +734,7 @@ static int64_t sys_fcntl(int fd, int cmd, uint64_t arg) {
         int min_fd = (int)arg;
         if (min_fd < 0 || min_fd >= MAX_FD)
             return -1;
-        for (int i = min_fd; i < MAX_FD; i++) {
-            if (!proc->fds[i]) {
-                proc->fds[i] = proc->fds[fd];
-                __atomic_add_fetch(&proc->fds[i]->refcount, 1, __ATOMIC_RELAXED);
-                proc->fd_cloexec[i] = (cmd == 1030);
-                return i;
-            }
-        }
-        return -1;
+        return dup_from(fd, min_fd, cmd == 1030);
     }
     case 1: /* F_GETFD */
         return proc->fd_cloexec[fd] ? 1 : 0;
@@ -1375,7 +1366,7 @@ static int64_t sys_futimens(int fd, uintptr_t user_times) {
     else {
         rc = node->ops->set_times(node, times[0].tv_nsec == OMIT ? NULL : &times[0],
                                   times[1].tv_nsec == OMIT ? NULL : &times[1]);
-        if (!rc) vfs_notify_change(file->open_path, IN_ATTRIB | (node->flags == VFS_TYPE_DIRECTORY ? IN_ISDIR : 0));
+        if (!rc) inotify_file_event(file, IN_ATTRIB);
     }
     fd_release(file);
     return rc;
@@ -1387,7 +1378,8 @@ static int64_t sys_fchmod(int fd, mode_t mode) {
     if (!f) return -9;
     int rc = -1;
     if (f->node && (!proc->euid || proc->euid == f->node->uid))
-        rc = vfs_chmod_node(f->node, f->open_path, mode);
+        rc = vfs_chmod_node(f->node, mode);
+    if (!rc) inotify_file_event(f, IN_ATTRIB);
     fd_release(f);
     return rc;
 }
@@ -1405,7 +1397,8 @@ static int64_t sys_fchown(int fd, uid_t uid, gid_t gid) {
     process_t *proc = sched_get_current_process();
     file_descriptor_t *f = fd_get(proc, fd);
     if (!f) return -9;
-    int rc = f->node && !proc->euid ? vfs_chown_node(f->node, f->open_path, uid, gid) : -1;
+    int rc = f->node && !proc->euid ? vfs_chown_node(f->node, uid, gid) : -1;
+    if (!rc) inotify_file_event(f, IN_ATTRIB);
     fd_release(f);
     return rc;
 }
@@ -1536,7 +1529,8 @@ static int64_t sys_ftruncate(int fd, off_t length) {
     if (f->node && length >= 0 && (f->flags & 3) != O_RDONLY) {
         if (vfs_readonly(f->node)) rc = -30;
         else if (f->node->flags == VFS_TYPE_BLOCKDEVICE) rc = -22;
-        else rc = vfs_truncate_node(f->node, f->open_path, length);
+        else rc = vfs_truncate_node(f->node, length);
+        if (!rc) inotify_file_event(f, IN_MODIFY);
     }
     fd_release(f);
     return rc;
@@ -2615,7 +2609,7 @@ static int64_t positioned_io(int fd, void *buf, size_t count, off_t offset, bool
             rc = block_user_io(file, (uintptr_t)buf, count, offset, write, false);
         else if (write) rc = node->ops->write(node, offset, count, buf);
         else rc = node->ops->read(node, offset, count, buf);
-        if (write && rc > 0 && node->flags == VFS_TYPE_FILE) vfs_notify_change(file->open_path, IN_MODIFY);
+        if (write && rc > 0 && node->flags == VFS_TYPE_FILE) inotify_file_event(file, IN_MODIFY);
     }
     fd_release(file);
     return rc;
@@ -2996,7 +2990,7 @@ static int64_t sys_mkdirat(int dirfd, const char *pathname, mode_t mode) {
             else if (parent->ops->finddir && parent->ops->finddir(parent, leaf)) rc = -17;
             else {
                 rc = parent->ops->mkdir(parent, leaf, mode & ~proc->umask);
-                if (!rc) inotify_emit(dir->open_path, leaf, IN_CREATE | IN_ISDIR, 0);
+                if (!rc) inotify_emit(parent, leaf, IN_CREATE | IN_ISDIR);
             }
             fd_release(dir);
             return rc;
@@ -3922,9 +3916,9 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
     case SYS_memfd_create:
         return sys_memfd_create_handler((uintptr_t)a1, (unsigned int)a2);
     case SYS_dup:
-        return sys_dup((int)a1);
+        return dup_from((int)a1, 0, false);
     case SYS_dup2:
-        return sys_dup2((int)a1, (int)a2);
+        return dup_to((int)a1, (int)a2, false);
     case SYS_alarm:
         return sys_alarm((unsigned int)a1);
     case SYS_fcntl:

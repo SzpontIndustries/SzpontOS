@@ -171,7 +171,10 @@ typedef struct file_descriptor {
     uint32_t refcount;
     char *open_path;
     int flock_mode;
-    void *private_data;
+    union {
+        void *private_data;              /* Device-specific client state. */
+        struct inotify_binding *notify;  /* Named regular files and directories. */
+    };
 } file_descriptor_t;
 
 typedef struct vfs_mount_info {
@@ -204,6 +207,11 @@ bool vfs_clone_mappings(struct process *parent, struct process *child);
 void vfs_release_mappings(struct process *proc);
 int vfs_statfs(vfs_node_t *node, struct statfs *stats);
 bool vfs_readonly(vfs_node_t *node);
+typedef struct vfs_entry {
+    vfs_node_t *parent;
+    char name[128];
+} vfs_entry_t;
+vfs_node_t *vfs_lookup_entry(const char *path, bool follow, vfs_entry_t *entry);
 vfs_node_t *vfs_lookup(const char *path);
 vfs_node_t *vfs_lookup_nofollow(const char *path);
 vfs_node_t *vfs_lookup_nofollow_checked(const char *path, int *error);
@@ -213,10 +221,9 @@ int vfs_mknod(const char *path, mode_t mode, dev_t dev);
 int vfs_rmdir(const char *path);
 int vfs_rename(const char *oldpath, const char *newpath, unsigned flags);
 int vfs_truncate(const char *path, off_t length);
-int vfs_truncate_node(vfs_node_t *node, const char *path, off_t length);
-int vfs_chmod_node(vfs_node_t *node, const char *path, mode_t mode);
-int vfs_chown_node(vfs_node_t *node, const char *path, uid_t uid, gid_t gid);
-void vfs_notify_change(const char *path, uint32_t mask);
+int vfs_truncate_node(vfs_node_t *node, off_t length);
+int vfs_chmod_node(vfs_node_t *node, mode_t mode);
+int vfs_chown_node(vfs_node_t *node, uid_t uid, gid_t gid);
 int vfs_symlink(const char *target, const char *linkpath);
 int vfs_link(const char *oldpath, const char *newpath);
 ssize_t vfs_readlink(const char *path, char *buf, size_t bufsiz);

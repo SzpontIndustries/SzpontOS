@@ -15,6 +15,32 @@
 static inotify_instance_t *g_inotify_head = NULL;
 static spinlock_t g_inotify_global_lock = SPINLOCK_INIT;
 
+/* One binding per open description, including opens preceding add_watch.
+ * Only the directory entry changes on rename. No filesystem callbacks under
+ * the notification lock (in particular, none from final fd_release). */
+typedef struct inotify_binding {
+    inotify_key_t object, parent;
+    char name[128];
+    struct inotify_binding *next, **prev;
+} inotify_binding_t;
+
+static inotify_binding_t *bindings;
+
+static inotify_key_t key_of(vfs_node_t *node) {
+    if (!node) return (inotify_key_t){0};
+    file_version_t version = {0};
+    if (node->ops && node->ops->version) {
+        if (node->ops->version(node, &version)) return (inotify_key_t){0};
+    } else if (!node->inode) {
+        version.generation = (uintptr_t)node;
+    }
+    return (inotify_key_t){node->mount, version.generation, node->inode};
+}
+
+static bool same(inotify_key_t a, inotify_key_t b) {
+    return a.mount && a.mount == b.mount && a.inode == b.inode && a.generation == b.generation;
+}
+
 static ssize_t inotify_vfs_read(file_descriptor_t *file, void *buffer, size_t size) {
     vfs_node_t *node = file->node;
     if (!node || !node->device_data || !buffer)
@@ -37,6 +63,20 @@ static ssize_t inotify_vfs_read(file_descriptor_t *file, void *buffer, size_t si
             return -11; /* -EAGAIN */
         }
 
+        /* A detach wakes every reader, including readers in other processes.
+         * Only stop if this process has lost its last descriptor. */
+        process_t *proc = sched_get_current_process();
+        int fd = 0;
+        while (fd < MAX_FD && __atomic_load_n(&proc->fds[fd], __ATOMIC_ACQUIRE) != file) ++fd;
+        if (fd == MAX_FD) {
+            spinlock_release(&inst->lock);
+            return -9;
+        }
+        thread_t *self = sched_get_current_thread();
+        if ((proc->pending_signals | self->thread_pending) & ~self->blocked_signals) {
+            spinlock_release(&inst->lock);
+            return -4;
+        }
         wait_node_t waiter;
         wait_queue_prepare(&inst->wq, &waiter, NULL);
         spinlock_release(&inst->lock);
@@ -139,8 +179,19 @@ static short inotify_poll(file_descriptor_t *file, short events) {
     return ready;
 }
 
+static void inotify_detach(file_descriptor_t *file) {
+    /* A sleeping read holds its own reference, so close alone is too late.
+     * Serialize with the slot check and wait_queue_prepare above. */
+    inotify_instance_t *inst = file->node->device_data;
+    spinlock_acquire(&inst->lock);
+    wait_queue_wake_all(&inst->wq);
+    spinlock_release(&inst->lock);
+    vfs_poll_wake(file->node);
+}
+
 static vfs_ops_t g_inotify_ops = {
     .file_read = inotify_vfs_read, .close = inotify_vfs_close, .poll = inotify_poll,
+    .file_detach = inotify_detach,
 };
 
 int64_t sys_inotify_init1(int flags) {
@@ -200,16 +251,15 @@ int64_t sys_inotify_init1(int flags) {
         fdesc->flags |= 0x0800; /* O_NONBLOCK */
     fdesc->refcount = 1;
 
-    proc->fds[fd] = fdesc;
-    if (flags & IN_CLOEXEC)
-        proc->fd_cloexec[fd] = true;
-
     /* Register globally */
     spinlock_acquire(&g_inotify_global_lock);
     inst->global_next = g_inotify_head;
     g_inotify_head = inst;
     spinlock_release(&g_inotify_global_lock);
-
+    if (!fd_install_at(proc, fd, fdesc, flags & IN_CLOEXEC)) {
+        fd_release(fdesc);
+        return -24;
+    }
     return fd;
 }
 
@@ -236,19 +286,30 @@ static int add_watch(file_descriptor_t *fdesc, const char *pathname, uint32_t ma
     if (vfs_resolve_path(kpath, resolved, sizeof(resolved))) return -2;
 
     /* Verify that path exists */
-    vfs_node_t *target = vfs_lookup(resolved);
+    if ((mask & IN_MASK_CREATE) && (mask & IN_MASK_ADD)) return -22;
+    vfs_node_t *target = (mask & IN_DONT_FOLLOW) ? vfs_lookup_nofollow(resolved) : vfs_lookup(resolved);
     if (!target)
         return -2; /* -ENOENT */
 
     if ((mask & IN_ONLYDIR) && target->flags != VFS_TYPE_DIRECTORY)
         return -20; /* -ENOTDIR */
+    if (vfs_check_permission(target, VFS_READ)) return -13;
+    inotify_key_t key = key_of(target);
+    if (!key.mount) return -12;
 
     spinlock_acquire(&inst->lock);
 
-    /* Check if watch already exists for this path */
+    if (vfs_managed_node(target) && !target->nlink) {
+        spinlock_release(&inst->lock);
+        return -2;
+    }
     inotify_watch_t *w = inst->watches;
     while (w) {
-        if (strcmp(w->path, resolved) == 0) {
+        if (same(w->key, key)) {
+            if (mask & IN_MASK_CREATE) {
+                spinlock_release(&inst->lock);
+                return -17;
+            }
             if (mask & IN_MASK_ADD)
                 w->mask |= mask;
             else
@@ -267,7 +328,7 @@ static int add_watch(file_descriptor_t *fdesc, const char *pathname, uint32_t ma
     }
 
     new_watch->wd = inst->next_wd++;
-    strncpy(new_watch->path, resolved, sizeof(new_watch->path) - 1);
+    new_watch->key = key;
     new_watch->mask = mask;
     new_watch->next = inst->watches;
     inst->watches = new_watch;
@@ -356,38 +417,157 @@ int64_t sys_inotify_rm_watch(int fd, int wd) {
     return rc;
 }
 
-void inotify_emit(const char *path, const char *name, uint32_t mask, uint32_t cookie) {
-    if (!path)
-        return;
+typedef struct notification {
+    inotify_key_t key;
+    const char *name;
+    uint32_t mask, cookie;
+} notification_t;
 
-    spinlock_acquire(&g_inotify_global_lock);
-    inotify_instance_t *inst = g_inotify_head;
-    while (inst) {
+/* Caller holds the global lock. Keep a rename pair together even when a
+ * reader drains the queue concurrently or a one-shot watch expires. */
+static void dispatch(const notification_t *events, size_t count) {
+    for (inotify_instance_t *inst = g_inotify_head; inst; inst = inst->global_next) {
         spinlock_acquire(&inst->lock);
         size_t before = inst->event_count;
-        bool lost = mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT);
-        size_t len = strlen(path);
-        inotify_watch_t **link = &inst->watches;
-        while (*link) {
-            inotify_watch_t *w = *link;
-            bool exact = !strcmp(w->path, path);
-            bool descendant = lost && (mask & IN_ISDIR) && !strncmp(w->path, path, len) && w->path[len] == '/';
-            bool deliver = (exact && (w->mask & mask & ~IN_ISDIR)) ||
-                           ((exact || descendant) && (mask & IN_UNMOUNT));
-            if (deliver) enqueue(inst, w->wd, mask, cookie, name);
-            /* Path-based watches cannot follow a renamed ancestor. */
-            if ((lost && (exact || descendant)) || (deliver && (w->mask & IN_ONESHOT))) {
-                *link = w->next;
-                enqueue(inst, w->wd, IN_IGNORED, 0, NULL);
-                kfree(w);
-            } else {
-                link = &w->next;
+        for (size_t i = 0; i < count; ++i) {
+            const notification_t *e = &events[i];
+            if (!e->key.mount) continue;
+            bool unmount = e->mask & IN_UNMOUNT;
+            inotify_watch_t **link = &inst->watches;
+            while (*link) {
+                inotify_watch_t *w = *link;
+                if (unmount ? w->key.mount != e->key.mount : !same(w->key, e->key)) {
+                    link = &w->next;
+                    continue;
+                }
+                bool deliver = unmount || (w->mask & e->mask & ~IN_ISDIR);
+                if (deliver) enqueue(inst, w->wd, e->mask, e->cookie, e->name);
+                if (unmount || (e->mask & IN_DELETE_SELF) || (deliver && (w->mask & IN_ONESHOT))) {
+                    *link = w->next;
+                    enqueue(inst, w->wd, IN_IGNORED, 0, NULL);
+                    kfree(w);
+                } else link = &w->next;
+                if (!unmount) break;
             }
         }
         bool queued = inst->event_count != before;
         spinlock_release(&inst->lock);
         if (queued) wake_readers(inst);
-        inst = inst->global_next;
     }
+}
+
+void inotify_emit(vfs_node_t *node, const char *name, uint32_t mask) {
+    notification_t event = {key_of(node), name, mask, 0};
+    spinlock_acquire(&g_inotify_global_lock);
+    dispatch(&event, 1);
+    spinlock_release(&g_inotify_global_lock);
+}
+
+void inotify_unmount(struct vfs_mount *mount) {
+    notification_t event = {.key.mount = mount, .mask = IN_UNMOUNT};
+    spinlock_acquire(&g_inotify_global_lock);
+    dispatch(&event, 1);
+    spinlock_release(&g_inotify_global_lock);
+}
+
+static void change(inotify_key_t object, inotify_key_t parent, const char *name, uint32_t mask) {
+    notification_t events[] = {{object, NULL, mask, 0}, {parent, name, mask, 0}};
+    dispatch(events, 2);
+}
+
+void inotify_change(vfs_node_t *node, const vfs_entry_t *entry, uint32_t mask) {
+    inotify_key_t object = key_of(node), parent = key_of(entry->parent);
+    if (node->flags == VFS_TYPE_DIRECTORY) mask |= IN_ISDIR;
+    spinlock_acquire(&g_inotify_global_lock);
+    change(object, parent, entry->name, mask);
+    spinlock_release(&g_inotify_global_lock);
+}
+
+int inotify_bind(file_descriptor_t *file, const vfs_entry_t *entry) {
+    inotify_binding_t *b = kzalloc(sizeof(*b));
+    if (!b) return -12;
+    b->object = key_of(file->node);
+    b->parent = key_of(entry->parent);
+    if (!b->object.mount || (entry->parent && !b->parent.mount)) {
+        kfree(b);
+        return -12;
+    }
+    strcpy(b->name, entry->name);
+    spinlock_acquire(&g_inotify_global_lock);
+    if (vfs_managed_node(file->node) && !file->node->nlink) b->parent.mount = NULL;
+    b->next = bindings;
+    b->prev = &bindings;
+    if (bindings) bindings->prev = &b->next;
+    bindings = file->notify = b;
+    spinlock_release(&g_inotify_global_lock);
+    return 0;
+}
+
+void inotify_file_event(file_descriptor_t *file, uint32_t mask) {
+    if (!file->open_path) return;
+    inotify_binding_t *b = file->notify;
+    if (!b) return;
+    if (file->node->flags == VFS_TYPE_DIRECTORY) mask |= IN_ISDIR;
+    spinlock_acquire(&g_inotify_global_lock);
+    change(b->object, b->parent, b->name, mask);
+    spinlock_release(&g_inotify_global_lock);
+}
+
+void inotify_unbind(file_descriptor_t *file, uint32_t mask) {
+    if (!file->open_path) return;
+    inotify_binding_t *b = file->notify;
+    if (!b) return;
+    spinlock_acquire(&g_inotify_global_lock);
+    if (mask) change(b->object, b->parent, b->name, mask);
+    *b->prev = b->next;
+    if (b->next) b->next->prev = b->prev;
+    file->notify = NULL;
+    spinlock_release(&g_inotify_global_lock);
+    kfree(b);
+}
+
+/* Match the actual link, not just the inode: other hard links stay put. */
+static void retarget(inotify_key_t object, inotify_key_t parent, const char *name,
+                     inotify_key_t new_parent, const char *new_name) {
+    for (inotify_binding_t *b = bindings; b; b = b->next) {
+        if (!same(b->object, object) || !same(b->parent, parent) || strcmp(b->name, name)) continue;
+        b->parent = new_parent;
+        if (new_name) strcpy(b->name, new_name);
+    }
+}
+
+/* Some filesystems release the victim inside rename/unlink. Capture the
+ * identity and link count before calling into the filesystem. */
+inotify_victim_t inotify_snapshot(vfs_node_t *node) {
+    if (!node) return (inotify_victim_t){0};
+    uint32_t mask = node->flags == VFS_TYPE_DIRECTORY ? IN_DELETE_SELF | IN_ISDIR :
+                    node->nlink > 1 ? IN_ATTRIB : IN_DELETE_SELF;
+    return (inotify_victim_t){key_of(node), mask};
+}
+
+void inotify_remove(vfs_node_t *parent, const char *name, inotify_victim_t victim, uint32_t type) {
+    notification_t events[] = {{key_of(parent), name, IN_DELETE | type, 0}, {victim.key, NULL, victim.mask, 0}};
+    spinlock_acquire(&g_inotify_global_lock);
+    retarget(events[1].key, events[0].key, name, (inotify_key_t){0}, NULL);
+    dispatch(events, 2);
+    spinlock_release(&g_inotify_global_lock);
+}
+
+void inotify_move(vfs_node_t *from, const char *old_name, vfs_node_t *source,
+                  vfs_node_t *to, const char *new_name, inotify_victim_t dest) {
+    static uint32_t cookie;
+    uint32_t type = source && source->flags == VFS_TYPE_DIRECTORY ? IN_ISDIR : 0;
+    notification_t events[] = {
+        {key_of(from), old_name, IN_MOVED_FROM | type, 0},
+        {key_of(to), new_name, IN_MOVED_TO | type, 0},
+        {dest.key, NULL, dest.mask, 0},
+        {key_of(source), NULL, IN_MOVE_SELF | type, 0},
+    };
+    spinlock_acquire(&g_inotify_global_lock);
+    if (!++cookie) ++cookie;
+    events[0].cookie = events[1].cookie = cookie;
+    if (dest.key.mount) retarget(dest.key, events[1].key, new_name, (inotify_key_t){0}, NULL);
+    retarget(events[3].key, events[0].key, old_name, events[1].key, new_name);
+    dispatch(events, 4);
     spinlock_release(&g_inotify_global_lock);
 }

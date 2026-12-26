@@ -15,11 +15,32 @@ typedef struct initramfs_entry {
     struct initramfs_entry **children;
     size_t child_count;
     size_t child_capacity;
+    uint32_t refs;
 } initramfs_entry_t;
 
 static vfs_ops_t g_initramfs_file_ops;
 static vfs_ops_t g_initramfs_dir_ops;
 static vfs_ops_t g_initramfs_symlink_ops;
+
+/* Hold the namespace lock until lookup has pinned the entry. An unlink or
+ * replacement drops only the tree's reference, not an open description's. */
+static spinlock_t tree_lock = SPINLOCK_INIT;
+
+static int initramfs_retain(vfs_node_t *node) {
+    initramfs_entry_t *entry = (initramfs_entry_t *)node;
+    __atomic_add_fetch(&entry->refs, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static int initramfs_release(vfs_node_t *node) {
+    initramfs_entry_t *entry = (initramfs_entry_t *)node;
+    if (!__atomic_sub_fetch(&entry->refs, 1, __ATOMIC_ACQ_REL)) {
+        if (entry->is_dynamic_data) kfree(entry->data);
+        kfree(entry->children);
+        kfree(entry);
+    }
+    return 0;
+}
 
 static size_t parse_octal(const char *str, size_t max_len) {
     size_t result = 0;
@@ -119,18 +140,21 @@ static struct vfs_dirent *initramfs_readdir(vfs_node_t *node, uint32_t index) {
 
 static vfs_node_t *initramfs_finddir(vfs_node_t *node, const char *name) {
     initramfs_entry_t *entry = (initramfs_entry_t *)node;
-    if (!entry || !name || !entry->children)
-        return NULL;
-
+    if (!entry || !name) return NULL;
+    vfs_node_t *found = NULL;
+    spinlock_acquire(&tree_lock);
     for (size_t i = 0; i < entry->child_count; i++) {
         if (strcmp(entry->children[i]->node.name, name) == 0) {
-            return &entry->children[i]->node;
+            found = &entry->children[i]->node;
+            if (vfs_managed_node(found) && sched_get_current_thread() && vfs_pin_lookup(found)) found = NULL;
+            break;
         }
     }
-    return NULL;
+    spinlock_release(&tree_lock);
+    return found;
 }
 
-static int initramfs_add_child(initramfs_entry_t *parent, initramfs_entry_t *child) {
+static int add_child_locked(initramfs_entry_t *parent, initramfs_entry_t *child) {
     if (!parent || !child)
         return -1;
 
@@ -153,6 +177,17 @@ static int initramfs_add_child(initramfs_entry_t *parent, initramfs_entry_t *chi
     return 0;
 }
 
+static int initramfs_add_child(initramfs_entry_t *parent, initramfs_entry_t *child) {
+    spinlock_acquire(&tree_lock);
+    int rc = parent->node.nlink ? 0 : -2;
+    for (size_t i = 0; !rc && i < parent->child_count; ++i)
+        if (!strcmp(parent->children[i]->node.name, child->node.name)) rc = -17;
+    if (!rc) rc = add_child_locked(parent, child);
+    spinlock_release(&tree_lock);
+    if (rc) initramfs_release(&child->node);
+    return rc;
+}
+
 static initramfs_entry_t *create_entry(const char *name, uint32_t flags, size_t size, void *data, mode_t mode,
                                        uid_t uid, gid_t gid) {
     initramfs_entry_t *entry = (initramfs_entry_t *)kzalloc(sizeof(initramfs_entry_t));
@@ -162,6 +197,7 @@ static initramfs_entry_t *create_entry(const char *name, uint32_t flags, size_t 
     strncpy(entry->node.name, name, sizeof(entry->node.name) - 1);
     static uint32_t next_inode;
     entry->node.inode = __atomic_add_fetch(&next_inode, 1, __ATOMIC_RELAXED);
+    entry->refs = entry->node.nlink = 1;
     entry->node.flags = flags;
     entry->node.length = size;
     entry->node.permissions = mode ? mode : ((flags == VFS_TYPE_DIRECTORY) ? 0755 : 0644);
@@ -190,13 +226,6 @@ static int initramfs_create(vfs_node_t *parent, const char *name, mode_t mode) {
     if (!p || p->node.flags != VFS_TYPE_DIRECTORY)
         return -1;
 
-    /* Check if already exists */
-    for (size_t i = 0; i < p->child_count; i++) {
-        if (strcmp(p->children[i]->node.name, name) == 0) {
-            return 0; /* Already exists */
-        }
-    }
-
     process_t *curr = sched_get_current_process();
     uid_t uid = curr ? curr->euid : 0;
     gid_t gid = curr ? curr->egid : 0;
@@ -213,12 +242,6 @@ static int initramfs_mknod(vfs_node_t *parent, const char *name, mode_t mode, de
     initramfs_entry_t *p = (initramfs_entry_t *)parent;
     if (!p || p->node.flags != VFS_TYPE_DIRECTORY)
         return -1;
-
-    for (size_t i = 0; i < p->child_count; i++) {
-        if (strcmp(p->children[i]->node.name, name) == 0) {
-            return -17; /* -EEXIST */
-        }
-    }
 
     process_t *curr = sched_get_current_process();
     if (S_ISCHR(mode) || S_ISBLK(mode)) {
@@ -262,13 +285,6 @@ static int initramfs_mkdir(vfs_node_t *parent, const char *name, mode_t mode) {
     if (!p || p->node.flags != VFS_TYPE_DIRECTORY)
         return -1;
 
-    /* Check if already exists */
-    for (size_t i = 0; i < p->child_count; i++) {
-        if (strcmp(p->children[i]->node.name, name) == 0) {
-            return 0; /* Already exists */
-        }
-    }
-
     process_t *curr = sched_get_current_process();
     uid_t uid = curr ? curr->euid : 0;
     gid_t gid = curr ? curr->egid : 0;
@@ -311,13 +327,6 @@ static int initramfs_link(vfs_node_t *parent, vfs_node_t *source, const char *ne
     initramfs_entry_t *src = (initramfs_entry_t *)source;
     if (!p || p->node.flags != VFS_TYPE_DIRECTORY || !src || !new_name)
         return -1;
-
-    /* Check if already exists */
-    for (size_t i = 0; i < p->child_count; i++) {
-        if (strcmp(p->children[i]->node.name, new_name) == 0) {
-            return -17; /* EEXIST */
-        }
-    }
 
     void *data_copy = NULL;
     size_t cap = src->capacity;
@@ -375,7 +384,7 @@ static int initramfs_chown(vfs_node_t *node, uid_t uid, gid_t gid) {
     return 0;
 }
 
-static int initramfs_unlink(vfs_node_t *parent, const char *name) {
+static int unlink_locked(vfs_node_t *parent, const char *name, bool directory) {
     initramfs_entry_t *p = (initramfs_entry_t *)parent;
     if (!p || p->node.flags != VFS_TYPE_DIRECTORY || !name || !p->children)
         return -1;
@@ -384,63 +393,37 @@ static int initramfs_unlink(vfs_node_t *parent, const char *name) {
         if (strcmp(p->children[i]->node.name, name) == 0) {
             initramfs_entry_t *target = p->children[i];
 
-            if (target->node.flags == VFS_TYPE_DIRECTORY && target->child_count > 0) {
-                return -1; /* Directory not empty */
-            }
-
-            if (target->is_dynamic_data && target->data) {
-                kfree(target->data);
-            }
-            if (target->children) {
-                kfree(target->children);
-            }
+            if ((target->node.flags == VFS_TYPE_DIRECTORY) != directory) return directory ? -20 : -21;
+            if (target->child_count) return -39;
 
             for (size_t j = i; j + 1 < p->child_count; j++) {
                 p->children[j] = p->children[j + 1];
             }
             p->child_count--;
-            kfree(target);
+            target->node.nlink = 0;
+            initramfs_release(&target->node);
             return 0;
         }
     }
 
     return -2; /* ENOENT */
+}
+
+static int initramfs_unlink(vfs_node_t *parent, const char *name) {
+    spinlock_acquire(&tree_lock);
+    int rc = unlink_locked(parent, name, false);
+    spinlock_release(&tree_lock);
+    return rc;
 }
 
 static int initramfs_rmdir(vfs_node_t *parent, const char *name) {
-    initramfs_entry_t *p = (initramfs_entry_t *)parent;
-    if (!p || p->node.flags != VFS_TYPE_DIRECTORY || !name || !p->children)
-        return -1;
-
-    for (size_t i = 0; i < p->child_count; i++) {
-        if (strcmp(p->children[i]->node.name, name) == 0) {
-            initramfs_entry_t *target = p->children[i];
-
-            if (target->node.flags != VFS_TYPE_DIRECTORY) {
-                return -20; /* ENOTDIR */
-            }
-
-            if (target->child_count > 0) {
-                return -39; /* ENOTEMPTY */
-            }
-
-            if (target->children) {
-                kfree(target->children);
-            }
-
-            for (size_t j = i; j + 1 < p->child_count; j++) {
-                p->children[j] = p->children[j + 1];
-            }
-            p->child_count--;
-            kfree(target);
-            return 0;
-        }
-    }
-
-    return -2; /* ENOENT */
+    spinlock_acquire(&tree_lock);
+    int rc = unlink_locked(parent, name, true);
+    spinlock_release(&tree_lock);
+    return rc;
 }
 
-static int initramfs_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent,
+static int rename_locked(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent,
                             const char *new_name, unsigned flags) {
     initramfs_entry_t *old_p = (initramfs_entry_t *)old_parent;
     initramfs_entry_t *new_p = (initramfs_entry_t *)new_parent;
@@ -466,25 +449,24 @@ static int initramfs_rename(vfs_node_t *old_parent, const char *old_name, vfs_no
     if (!target)
         return -2; /* ENOENT */
 
+    if (!new_p->node.nlink) return -2;
     for (size_t i = 0; i < new_p->child_count; i++) {
         if (strcmp(new_p->children[i]->node.name, new_name) == 0) {
             if (flags & RENAME_NOREPLACE) return -17;
+            int rc = unlink_locked(new_parent, new_name, target->node.flags == VFS_TYPE_DIRECTORY);
+            if (rc) return rc;
+            if (new_p == old_p && i < target_idx) --target_idx;
             break;
         }
     }
 
-    /* Remove from old_parent */
-    for (size_t j = target_idx; j + 1 < old_p->child_count; j++) {
-        old_p->children[j] = old_p->children[j + 1];
-    }
-    old_p->child_count--;
-
-    /* If destination already exists in new_parent, remove it */
-    initramfs_unlink(&new_p->node, new_name);
-
-    /* Add to new_parent */
-    if (initramfs_add_child(new_p, target) != 0) {
-        return -1;
+    /* Grow the destination before detaching the source. A replacement has
+     * already freed a slot, so it cannot fail here. */
+    if (new_p != old_p) {
+        if (add_child_locked(new_p, target)) return -12;
+        for (size_t j = target_idx; j + 1 < old_p->child_count; j++)
+            old_p->children[j] = old_p->children[j + 1];
+        old_p->child_count--;
     }
 
     /* Update entry name */
@@ -492,6 +474,14 @@ static int initramfs_rename(vfs_node_t *old_parent, const char *old_name, vfs_no
     target->node.name[sizeof(target->node.name) - 1] = '\0';
 
     return 0;
+}
+
+static int initramfs_rename(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent,
+                            const char *new_name, unsigned flags) {
+    spinlock_acquire(&tree_lock);
+    int rc = rename_locked(old_parent, old_name, new_parent, new_name, flags);
+    spinlock_release(&tree_lock);
+    return rc;
 }
 
 static initramfs_entry_t *add_path_to_tree(initramfs_entry_t *root, const char *path, uint32_t flags, size_t size,
@@ -540,9 +530,7 @@ static initramfs_entry_t *add_path_to_tree(initramfs_entry_t *root, const char *
             mode_t entry_mode = (slash != NULL) ? 0755 : mode;
 
             next = create_entry(token, entry_flags, entry_size, entry_data, entry_mode, uid, gid);
-            if (next) {
-                initramfs_add_child(curr, next);
-            }
+            if (!next || initramfs_add_child(curr, next)) return NULL;
         }
 
         curr = next;
@@ -563,7 +551,8 @@ vfs_node_t *initramfs_init(void *archive_ptr, size_t archive_size) {
     g_initramfs_file_ops.read = initramfs_read;
     g_initramfs_file_ops.write = initramfs_write;
     g_initramfs_file_ops.open = NULL;
-    g_initramfs_file_ops.close = NULL;
+    g_initramfs_file_ops.retain = initramfs_retain;
+    g_initramfs_file_ops.close = initramfs_release;
     g_initramfs_file_ops.readdir = NULL;
     g_initramfs_file_ops.finddir = NULL;
     g_initramfs_file_ops.create = NULL;
@@ -575,7 +564,8 @@ vfs_node_t *initramfs_init(void *archive_ptr, size_t archive_size) {
     g_initramfs_dir_ops.read = NULL;
     g_initramfs_dir_ops.write = NULL;
     g_initramfs_dir_ops.open = NULL;
-    g_initramfs_dir_ops.close = NULL;
+    g_initramfs_dir_ops.retain = initramfs_retain;
+    g_initramfs_dir_ops.close = initramfs_release;
     g_initramfs_dir_ops.readdir = initramfs_readdir;
     g_initramfs_dir_ops.finddir = initramfs_finddir;
     g_initramfs_dir_ops.create = initramfs_create;
@@ -590,6 +580,8 @@ vfs_node_t *initramfs_init(void *archive_ptr, size_t archive_size) {
     g_initramfs_dir_ops.mknod = initramfs_mknod;
 
     g_initramfs_symlink_ops.read = NULL;
+    g_initramfs_symlink_ops.retain = initramfs_retain;
+    g_initramfs_symlink_ops.close = initramfs_release;
     g_initramfs_symlink_ops.write = NULL;
     g_initramfs_symlink_ops.readlink = initramfs_readlink;
     g_initramfs_symlink_ops.chmod = initramfs_chmod;

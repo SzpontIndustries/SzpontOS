@@ -50,9 +50,16 @@ struct inotify_event {
     char     name[];
 };
 
+/* Value keys survive inode cache eviction without keeping a mount busy. */
+typedef struct inotify_key {
+    struct vfs_mount *mount;
+    uint64_t generation;
+    uint32_t inode;
+} inotify_key_t;
+
 typedef struct inotify_watch {
     int wd;
-    char path[256];
+    inotify_key_t key;
     uint32_t mask;
     struct inotify_watch *next;
 } inotify_watch_t;
@@ -85,6 +92,19 @@ int64_t sys_inotify_init(void);
 int64_t sys_inotify_add_watch(int fd, const char *pathname, uint32_t mask);
 int64_t sys_inotify_rm_watch(int fd, int wd);
 
-void inotify_emit(const char *path, const char *name, uint32_t mask, uint32_t cookie);
+void inotify_emit(vfs_node_t *node, const char *name, uint32_t mask);
+void inotify_unmount(struct vfs_mount *mount);
+void inotify_change(vfs_node_t *node, const vfs_entry_t *entry, uint32_t mask);
+int inotify_bind(file_descriptor_t *file, const vfs_entry_t *entry);
+void inotify_file_event(file_descriptor_t *file, uint32_t mask);
+void inotify_unbind(file_descriptor_t *file, uint32_t mask);
+typedef struct inotify_victim {
+    inotify_key_t key;
+    uint32_t mask;
+} inotify_victim_t;
+inotify_victim_t inotify_snapshot(vfs_node_t *node);
+void inotify_remove(vfs_node_t *parent, const char *name, inotify_victim_t victim, uint32_t type);
+void inotify_move(vfs_node_t *from, const char *old_name, vfs_node_t *source,
+                  vfs_node_t *to, const char *new_name, inotify_victim_t dest);
 
 #endif /* SZPONTOS_FS_INOTIFY_H */
