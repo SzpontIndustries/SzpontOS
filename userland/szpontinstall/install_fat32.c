@@ -261,6 +261,7 @@ static void populate_metadata(uint8_t *buf, layout_t p, fat32_geometry_t g, cons
 static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, int verify,
                                  const char **mismatch) {
     uint8_t block[CLUSTER_BYTES];
+    esp_result_t result = ESP_OK;
     for (size_t i = 0; i < FILE_COUNT; ++i) {
         const esp_file_t *f = &extents[i].file;
         off_t start = root + (extents[i].first - ROOT_DIR) * (uint64_t)CLUSTER_BYTES;
@@ -271,12 +272,15 @@ static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, in
             if (n < sizeof(block)) memset(block + n, 0, sizeof(block) - n);
             if (verify) {
                 int rc = install_verify(fd, start + offset, block, sizeof(block));
-                if (rc > 0 && mismatch) *mismatch = required[i].path;
-                if (rc) return rc < 0 ? ESP_READ : ESP_MISMATCH;
+                if (rc < 0) return ESP_READ;
+                if (rc && result == ESP_OK) {
+                    if (mismatch) *mismatch = required[i].path;
+                    result = ESP_MISMATCH;
+                }
             } else if (install_write_exact(fd, start + offset, block, sizeof(block))) return ESP_WRITE;
         }
     }
-    return ESP_OK;
+    return result;
 }
 
 typedef struct {
@@ -312,9 +316,17 @@ static esp_result_t prepare_metadata(esp_plan_t *out, layout_t p, const uint8_t 
 /* Compare all directory slots and both FATs before replaying the sources.
  * No offset or transfer length comes from the volume being inspected. */
 static esp_result_t compare_esp(int fd, const esp_plan_t *plan, const char **mismatch) {
-    int rc = install_verify(fd, plan->base, plan->metadata, plan->len);
-    if (rc) return rc < 0 ? ESP_READ : ESP_MISMATCH;
-    return stream_files(fd, plan->root, plan->extents, 1, mismatch);
+    /* A damaged BPB must not hide an I/O error later in the write set. */
+    bool damaged = false;
+    for (size_t at = 0; at < plan->len; at += CLUSTER_BYTES) {
+        size_t n = plan->len - at;
+        if (n > CLUSTER_BYTES) n = CLUSTER_BYTES;
+        int rc = install_verify(fd, plan->base + at, plan->metadata + at, n);
+        if (rc < 0) return ESP_READ;
+        if (rc) damaged = true;
+    }
+    esp_result_t files = stream_files(fd, plan->root, plan->extents, 1, damaged ? NULL : mismatch);
+    return damaged && files == ESP_OK ? ESP_MISMATCH : files;
 }
 
 struct esp_image {

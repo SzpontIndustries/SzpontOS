@@ -14,7 +14,7 @@ const char *install_repair_read_gpt(int fd, layout_t p, uint8_t metadata[INSTALL
     return install_read_gpt(fd, p, metadata);
 }
 
-static install_error_t repair_reserved(const install_repair_t *op, int fd, const esp_image_t *image) {
+static install_error_t reserve_esp(const install_repair_t *op, int fd) {
     install_result_t *r = op->result;
     layout_t p = r->plan;
     struct szpont_blk_esp_repair pin = {
@@ -27,6 +27,17 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
         r->detail = "Cannot reserve existing ESP; disk busy or unavailable";
         return INSTALL_RESERVATION;
     }
+    return INSTALL_OK;
+}
+
+static install_error_t repair_reserved(const install_repair_t *op, int fd, const esp_image_t *image) {
+    install_result_t *r = op->result;
+    layout_t p = r->plan;
+    bool pending = r->recovery.state == RECOVERY_REINSTALL_ESP;
+    if (!pending) {
+        install_error_t admission = reserve_esp(op, fd);
+        if (admission) return admission;
+    }
     op->stage(op->context, STAGE_REVALIDATE);
     uint8_t current[INSTALL_GPT_MAX];
     r->detail = install_repair_read_gpt(fd, p, current);
@@ -35,11 +46,16 @@ static install_error_t repair_reserved(const install_repair_t *op, int fd, const
     install_error_t error = op->revalidate(op->context);
     if (error) return error;
     if (!install_recovery_authorized(op)) return INSTALL_CHANGED;
+    if (pending) {
+        if (!op->expected_recovery || r->recovery.manifest != FILES_MATCH ||
+            r->recovery.esp != CHECK_MISMATCH) return INSTALL_UNSAFE;
+        if (ioctl(fd, SZPONT_BLK_REINSTALL_ESP, NULL)) return INSTALL_RESERVATION;
+    }
 
     op->stage(op->context, STAGE_ESP);
     r->cause.esp = install_esp_write_image(fd, image);
     if (r->cause.esp == ESP_RESERVATION_FAILED) return INSTALL_RESERVATION;
-    r->state = DISK_INCOMPLETE;
+    if (!pending) r->state = DISK_INCOMPLETE;
     if (r->cause.esp == ESP_SYNC) r->stage = STAGE_SYNC_ESP;
     if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
     op->stage(op->context, STAGE_SYNC_ESP);
@@ -121,6 +137,8 @@ install_error_t install_repair_execute(const install_repair_t *op, bool write) {
     if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
     install_error_t error;
     if (!write) error = op->revalidate(op->context);
+    else if (r->recovery.state == RECOVERY_REINSTALL_ESP)
+        error = repair_reserved(op, op->reservation, image);
     else {
         op->stage(op->context, STAGE_RESERVE);
         int fd = open(r->checked_disk, O_RDWR | O_NOFOLLOW);

@@ -3021,7 +3021,8 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
                    (request >= SZPONT_BLK_FRESH_RESUME && request <= SZPONT_BLK_FRESH_CLEANUP))
             rc = proc->euid ? -1 : block_fresh_transition(file, request, NULL);
         else if (request == SZPONT_BLK_REINSTALL_FORMAT || request == SZPONT_BLK_REINSTALL_DEPLOY ||
-                   request == SZPONT_BLK_REINSTALL_FINAL || request == SZPONT_BLK_REINSTALL_CLEANUP)
+                   request == SZPONT_BLK_REINSTALL_FINAL || request == SZPONT_BLK_REINSTALL_CLEANUP ||
+                   request == SZPONT_BLK_REINSTALL_ESP)
             rc = proc->euid ? -1 : block_reinstall_transition(file, request);
         else if (request == SZPONT_BLK_RESCAN_RESERVED)
             rc = block_rescan_reserved(file);
@@ -3038,7 +3039,7 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
     if (request == SZPONT_BLK_GET_RESERVED_INFO || request == SZPONT_BLK_RESCAN_RESERVED ||
         request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT ||
         request == SZPONT_BLK_RESERVE_ESP_REPAIR ||
-        (request >= SZPONT_BLK_RESERVE_REINSTALL && request <= SZPONT_BLK_RESERVE_RUNTIME)) return -9;
+        (request >= SZPONT_BLK_RESERVE_REINSTALL && request <= SZPONT_BLK_REINSTALL_ESP)) return -9;
     if (fd == 0 || fd == 1 || fd == 2) {
         return tty_ioctl(request, argp, false);
     }

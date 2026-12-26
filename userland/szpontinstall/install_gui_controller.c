@@ -127,8 +127,10 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
     bool esp_only = repair || request.operation == RECOVER_ESP;
     bool inspecting = request.mode == INSTALL_RECOVER_CHECK;
     bool pending = inspecting && u.committed_pending && r.recovery.state == RECOVERY_PENDING;
+    bool repaired_pending = request.operation == RECOVER_ESP && u.committed_pending &&
+                            r.recovery.state == RECOVERY_REINSTALL_ESP;
     u.success = r.error == INSTALL_OK && r.cleanup != CLEANUP_FAILED &&
-        (confirmation ? r.state == (esp_only ? DISK_REPAIRED : DISK_INSTALL_VERIFIED) :
+        (confirmation ? repaired_pending || r.state == (esp_only ? DISK_REPAIRED : DISK_INSTALL_VERIFIED) :
          (r.state == DISK_UNCHANGED || pending) && !r.refusal && matched);
     if (recover) {
         u.recovery = r.recovery;
@@ -145,6 +147,8 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         if (u.success) strcpy(u.message, "Recovery inspection complete");
         else snprintf(u.message, sizeof(u.message), "Inspection failed at %s (%d): %.72s", install_stage_name(r.stage),
                       r.error, r.detail ? r.detail : "Check disk and installation media");
+    } else if (u.success && repaired_pending) {
+        strcpy(u.message, "ESP repair verified. Inspect again before clearing the record.");
     } else if (u.committed_pending) {
         snprintf(u.message, sizeof(u.message), "System committed. Finalization failed at %s.", install_stage_name(r.stage));
         strcpy(u.root_path, r.root_path);
@@ -172,7 +176,8 @@ static void worker(const install_gui_controller_t *c, int fd, const char *confir
         snprintf(u.message, sizeof(u.message), "Failed at %s (%d): %.56s", install_stage_name(r.stage), r.error, reason);
     }
     snprintf(u.outcome, sizeof(u.outcome), "%s Cleanup: %s.",
-             inspecting ? "Read-only inspection." : u.committed_pending ? "Do not erase or reinstall." :
+             inspecting ? "Read-only inspection." : u.success && repaired_pending ? "Recovery record retained." :
+             u.committed_pending ? "Do not erase or reinstall." :
              r.state == DISK_UNCHANGED ? "Disk unchanged." : u.success ? (esp_only ? "ESP repaired." :
              request.operation == RECOVER_RUNTIME ? "Runtime repaired." :
              request.operation == RECOVER_CLEANUP || r.prepared.action == REINSTALL_FINALIZE ? "Recovery record cleared." : "Disk installed.") :

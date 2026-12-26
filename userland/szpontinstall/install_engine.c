@@ -1167,7 +1167,10 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         if (mode == INSTALL_DEPLOY) r->state = DISK_DEPLOYED;
         if (mode == INSTALL_UEFI || mode == INSTALL_REINSTALL_KEEP_HOME) r->state = DISK_INSTALL_VERIFIED;
         if (mode == INSTALL_REPAIR_BOOT) r->state = DISK_REPAIRED;
-        if (mode == INSTALL_RECOVER_APPLY) r->state = run.operation == RECOVER_ESP ? DISK_REPAIRED : DISK_INSTALL_VERIFIED;
+        if (mode == INSTALL_RECOVER_APPLY) {
+            if (r->recovery.state == RECOVERY_REINSTALL_ESP) r->state = DISK_COMMITTED_PENDING;
+            else r->state = run.operation == RECOVER_ESP ? DISK_REPAIRED : DISK_INSTALL_VERIFIED;
+        }
     }
     return *r;
 }

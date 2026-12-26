@@ -542,7 +542,8 @@ static int recover_disk(const char *disk, install_operation_t operation) {
     static const char *const states[] = {"unknown or conflicting", "unchanged (no installation metadata)",
         "incomplete installation", "committed and verified", "committed, cleanup pending",
         "ESP repair available", "reinstallation resumable", "fresh installation resumable",
-        "fresh installation verified, commit pending", "runtime repair available"};
+        "fresh installation verified, commit pending", "runtime repair available",
+        "reinstallation committed, ESP repair required before cleanup"};
     static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02", "SZFRES01"};
     static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
     device_t *devices = NULL;
@@ -604,7 +605,10 @@ static int recover_disk(const char *disk, install_operation_t operation) {
         request.confirm_recovery = disk;
         request.operation = operation;
         result = install_run_checked(&request, progress, &request, devices, count);
-        if (!result.error) puts("Recovery verified. Remove the ISO and reboot.");
+        if (!result.error && result.state == DISK_COMMITTED_PENDING)
+            printf("ESP repaired and verified. Recovery record retained. Keep the ISO attached.\n"
+                   "Inspect again: szpontinstall --recover-check --disk %s\n", disk);
+        else if (!result.error) puts("Recovery verified. Remove the ISO and reboot.");
     }
     free(devices);
     if (!result.error) return 0;
@@ -660,7 +664,7 @@ static int existing_system(const char *disk, bool reinstall) {
     free(devices);
     if (r.state == DISK_COMMITTED_PENDING) {
         fprintf(stderr, "System committed. Finalization failed at %s. Do not format root.\n"
-                "Recheck with --reinstall --disk %s --keep-home. Confirm only recovery record cleanup.\n",
+                "Inspect again: szpontinstall --recover-check --disk %s\n",
                 install_stage_name(r.stage), disk);
         return 1;
     }

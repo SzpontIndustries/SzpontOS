@@ -720,7 +720,8 @@ int block_reinstall_transition(file_descriptor_t *file, unsigned long phase) {
               (phase == SZPONT_BLK_REINSTALL_FORMAT || phase == SZPONT_BLK_REINSTALL_FINAL)) ||
              (old == SZPONT_BLK_REINSTALL_FORMAT && phase == SZPONT_BLK_REINSTALL_DEPLOY) ||
              (old == SZPONT_BLK_REINSTALL_DEPLOY && phase == SZPONT_BLK_REINSTALL_FINAL) ||
-             (old == SZPONT_BLK_REINSTALL_FINAL && phase == SZPONT_BLK_REINSTALL_CLEANUP))
+             (old == SZPONT_BLK_REINSTALL_FINAL &&
+              (phase == SZPONT_BLK_REINSTALL_CLEANUP || phase == SZPONT_BLK_REINSTALL_ESP)))
         disk->reinstall_phase = phase;
     else rc = -22;
     spinlock_release(&registry_lock);
@@ -859,7 +860,9 @@ static int check_raw_write(block_device_t *dev, file_descriptor_t *file, off_t o
         bool format = disk->reinstall_phase == SZPONT_BLK_REINSTALL_FORMAT;
         bool journal = !(offset % disk->sector_size) && !(size % disk->sector_size) &&
                        inside(offset, size, first - SZPONT_REINSTALL_JOURNAL_BYTES, first);
-        bool allowed = (journal && (format || disk->reinstall_phase == SZPONT_BLK_REINSTALL_CLEANUP)) ||
+        uint64_t esp_end = first + disk->reinstall_esp->sector_count * disk->sector_size;
+        bool allowed = (disk->reinstall_phase == SZPONT_BLK_REINSTALL_ESP && inside(offset, size, first, esp_end)) ||
+                       (journal && (format || disk->reinstall_phase == SZPONT_BLK_REINSTALL_CLEANUP)) ||
                        (format && (inside(offset, size, first, root) || inside(offset, size, root, home)));
         if (dev != disk || !file || !allowed) rc = -13;
     } else if (esp) {

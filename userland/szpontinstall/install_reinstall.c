@@ -233,8 +233,7 @@ static bool owned(const transaction_t *tx) {
            matches(&j, tx->snapshot, tx->op->result->plan.sector);
 }
 
-/* The same reservation spans both passes. Raw root and ESP writes have
- * already been disabled permanently for this open description. */
+/* The same reservation spans both passes. DEPLOY excludes raw writes. */
 static bool before_commit(const void *context) {
     const transaction_t *tx = context;
     const install_repair_t *op = tx->op;
@@ -304,6 +303,7 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
     const install_repair_t *op = tx->op;
     install_result_t *r = op->result;
     int fd = op->reservation;
+    bool repair = r->recovery.state == RECOVERY_REINSTALL_ESP;
     if (ioctl(fd, SZPONT_BLK_REINSTALL_FINAL, NULL)) return INSTALL_RESERVATION;
     if (!install_verify_reinstall(manifest, r->root_path, dest, target, progress, op->context)) {
         r->recovery.manifest = FILES_FAILED;
@@ -311,15 +311,30 @@ static install_error_t finalize(const transaction_t *tx, reinstall_snapshot_t *s
     }
     op->stage(op->context, STAGE_REVALIDATE);
     install_error_t error = op->revalidate(op->context);
-    if (!error && (!same_gpt(op) || !owned(tx))) error = INSTALL_CHANGED;
+    if (!error && (!same_gpt(op) || !owned(tx) || !install_manifest_current(manifest, s->destination.profile)))
+        error = INSTALL_CHANGED;
     if (!error) {
         op->stage(op->context, STAGE_VERIFY_ESP);
         r->cause.esp = install_esp_verify(op->reader, r->plan, op->files, INSTALL_BOOT_FILES + 1, &r->esp_mismatch);
-        if (r->cause.esp != ESP_OK) error = INSTALL_ESP_ERROR;
+        if (repair && r->cause.esp == ESP_OK) return INSTALL_CHANGED;
+        if (r->cause.esp != (repair ? ESP_MISMATCH : ESP_OK)) error = INSTALL_ESP_ERROR;
     }
     if (!error && r->prepared.action == REINSTALL_FINALIZE) {
         r->recovery.manifest = FILES_MATCH;
         if (!install_recovery_authorized(op)) return INSTALL_CHANGED;
+    }
+    /* Never fall through to scrub, even after successful readback. */
+    if (repair) {
+        if (error) return error;
+        if (r->prepared.action != REINSTALL_FINALIZE || (write && !op->expected_recovery)) return INSTALL_UNSAFE;
+        error = install_repair_execute(op, write);
+        if (error || !write) return error;
+        op->stage(op->context, STAGE_REVALIDATE);
+        /* Only our ESP writes may have advanced the generation. Recheck
+         * the exact journal bytes too, including any already erased sectors. */
+        if (!op->checkpoint(op->context)) return INSTALL_ENUMERATION;
+        if (!same_gpt(op) || !install_recovery_authorized(op)) return INSTALL_CHANGED;
+        return op->revalidate(op->context);
     }
     if (!error && write) {
         op->stage(op->context, STAGE_CLEAR_RECOVERY);

@@ -24,6 +24,7 @@ class InstallerWindow final : public Window {
     bool recovering() const { return view.mode == GUI_RECOVER; }
     bool finalizing = false;
     bool automatic_inspection = false;
+    bool repaired_esp = false;
     int scanning = -1;
     bool refused = false;
     std::vector<ListEntry> candidates;
@@ -129,6 +130,7 @@ class InstallerWindow final : public Window {
 
     void select_disk(int index) {
         automatic_inspection = false;
+        repaired_esp = false;
         view.selected = install_disk_at(&view, index);
         view.replace_partitions = false;
         replace->set_checked(false);
@@ -227,6 +229,7 @@ class InstallerWindow final : public Window {
     void reinspect() {
         std::string target = path;
         bool automatic = progress.reinspect;
+        bool repaired = automatic && progress.success && progress.recovery.state == RECOVERY_REINSTALL_ESP;
         install_gui_finish(controller);
         controller = nullptr;
         scanning = -1;
@@ -239,6 +242,7 @@ class InstallerWindow final : public Window {
             disks->set_selected(i);
             select_disk(i);
             automatic_inspection = automatic;
+            repaired_esp = repaired;
             return start_check();
         }
         notice("Cannot inspect " + target + ". Refresh and select the disk again.", "No recovery writes allowed.");
@@ -511,7 +515,9 @@ class InstallerWindow final : public Window {
             line("/home    On the root partition", t.text_secondary());
         else partition("/home", r.home_id);
         if (!progress.success) line(progress.message, t.warning());
-        else if (automatic_inspection) line("Previous operation not confirmed. These results are from a new disk inspection.", t.warning());
+        else if (repaired_esp && r.state == RECOVERY_PENDING)
+            line("ESP repair verified. Confirm cleanup separately to finish the reinstallation.", t.success());
+        else if (automatic_inspection) line("These results are from a new disk inspection.", t.warning());
         line(description.effects, confirming() ? t.danger() : verified_disk() ? t.success() : t.warning());
         if (confirming()) paint_prompt(p);
     }

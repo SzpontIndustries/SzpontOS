@@ -130,5 +130,8 @@ struct szpont_fresh_header {
  * root writeback; no raw writes, record access or phase transitions. */
 #define SZPONT_BLK_RESERVE_RUNTIME 0x1303UL
 #define SZPONT_RUNTIME_MAGIC "SZRUN001"
+/* Alternative terminal transition from REINSTALL_FINAL (NULL argument).
+ * Only the pinned ESP is writable. Cleanup requires a new reservation. */
+#define SZPONT_BLK_REINSTALL_ESP 0x1304UL
 
 #endif

@@ -35,6 +35,11 @@ install_gui_recovery_view_t install_gui_describe(const install_recovery_t *c) {
         v.action = "Clear record";
         v.effects = "Verify the system and ESP. Clear only the transaction record. Keep GPT, ESP, root and /home.";
         break;
+    case RECOVERY_REINSTALL_ESP:
+        v.state = "System committed, ESP repair required";
+        v.action = "Repair ESP";
+        v.effects = "Replace only ESP. Keep GPT, root, /home and the record. Inspect again before cleanup.";
+        break;
     case RECOVERY_REPAIRABLE:
         v.state = "UEFI boot files need repair";
         v.action = "Repair ESP";

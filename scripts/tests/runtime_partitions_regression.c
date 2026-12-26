@@ -1,6 +1,7 @@
 /* Exercise one live registry and both production namespaces across retries. */
 #include <pthread.h>
 #include <stdatomic.h>
+#include <unistd.h>
 #define sched_yield kernel_sched_yield
 #include "sysfs_host.h"
 #include "kernel/src/fs/devfs.c"
@@ -19,6 +20,12 @@ static bool lose_reservation;
 static uint8_t *media;
 static uint64_t fail_lba = UINT64_MAX;
 static unsigned reads, releases;
+
+process_t *sched_get_current_process(void) {
+    static _Thread_local process_t process;
+    process.pid = getpid();
+    return &process;
+}
 
 void *kmalloc(size_t size) {
     if (lose_reservation) block_release_reservation(&owner);
@@ -206,8 +213,21 @@ static void reinstall(void) {
     media[journal] = 0;
     assert(!block_reserve_reinstall(&owner, &pin));
     assert(block_reserve(&owner) == -EBUSY && block_rescan_reserved(&owner) == -EACCES);
-    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FORMAT));
     off_t edges[] = {journal, p.esp_start * p.sector, p.root_start * p.sector, p.root_end * p.sector};
+    assert(block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_ESP) == -EINVAL);
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FINAL));
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_ESP));
+    for (unsigned i = 0; i < 4; ++i) assert(block_file_write_begin(&owner, edges[i] - 1, 2) == -EACCES);
+    assert(block_file_write_begin(&owner, journal, p.sector) == -EACCES);
+    assert(block_file_write_begin(&owner, edges[2], p.sector) == -EACCES);
+    assert(block_file_write(&owner, edges[1], 1, metadata) == 1);
+    assert(block_file_write(&owner, edges[2] - 1, 1, metadata) == 1);
+    assert(block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FORMAT) == -EINVAL);
+    assert(block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_CLEANUP) == -EINVAL);
+    block_release_reservation(&owner);
+    pin.write_generation = disk.write_generation;
+    assert(!block_reserve_reinstall(&owner, &pin));
+    assert(!block_reinstall_transition(&owner, SZPONT_BLK_REINSTALL_FORMAT));
     for (unsigned i = 0; i < 4; ++i) assert(block_file_write_begin(&owner, edges[i] - 1, 2) == -EACCES);
     assert(block_file_write_begin(&owner, 0, 1) == -EACCES);
     assert(block_file_write_begin(&owner, owner.node->length - 1, 1) == -EACCES);

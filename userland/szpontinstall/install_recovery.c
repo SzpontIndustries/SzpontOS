@@ -73,6 +73,7 @@ install_operation_t install_recovery_operation(install_recovery_state_t state) {
     case RECOVERY_FRESH:
     case RECOVERY_FRESH_COMMIT:
     case RECOVERY_RESUMABLE: return RECOVER_RESUME;
+    case RECOVERY_REINSTALL_ESP:
     case RECOVERY_REPAIRABLE: return RECOVER_ESP;
     case RECOVERY_RUNTIME: return RECOVER_RUNTIME;
     default: return RECOVER_NONE;
@@ -125,10 +126,11 @@ install_error_t install_recovery_check(const install_repair_t *op, const install
     if (snapshot) {
         if (r->prepared.action == REINSTALL_FRESH) return INSTALL_UNSAFE;
         if (r->prepared.action == REINSTALL_FINALIZE) {
-            if (c->esp != CHECK_MATCH) return INSTALL_ESP_ERROR;
-            /* finalize() performs VERIFY_COMMIT under the same reservation
-             * before either granting cleanup or clearing a single sector. */
-            c->state = RECOVERY_PENDING;
+            if ((c->record != RECORD_KEEP && c->record != RECORD_DONE) || c->commit != IDENTITY_VALID)
+                return INSTALL_UNSAFE;
+            /* Provisional until finalize() verifies the mounted destination
+             * and repeats the ESP comparison under the same reservation. */
+            c->state = c->esp == CHECK_MISMATCH ? RECOVERY_REINSTALL_ESP : RECOVERY_PENDING;
         } else {
             c->state = RECOVERY_RESUMABLE;
         }
