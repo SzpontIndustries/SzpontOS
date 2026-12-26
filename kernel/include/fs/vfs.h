@@ -2,6 +2,11 @@
 #define SZPONTOS_FS_VFS_H
 
 #include <kernel/types.h>
+#include <drivers/rtc.h>
+
+typedef struct vfs_times {
+    struct timespec_kernel atime, mtime, ctime;
+} vfs_times_t;
 
 #define VFS_TYPE_FILE 1
 #define VFS_TYPE_DIRECTORY 2
@@ -135,6 +140,8 @@ typedef struct vfs_ops {
     ssize_t (*file_read)(struct file_descriptor *, void *, size_t);
     int (*file_ioctl)(struct file_descriptor *, uint64_t, void *);
     void (*file_release)(struct file_descriptor *);
+    void (*get_times)(struct vfs_node *, vfs_times_t *);
+    int (*set_times)(struct vfs_node *, const struct timespec_kernel *, const struct timespec_kernel *);
 } vfs_ops_t;
 
 typedef struct vfs_node {

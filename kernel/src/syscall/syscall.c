@@ -110,6 +110,8 @@ struct stat {
     uint32_t st_gid;
     uint32_t st_rdev;
     off_t st_size;
+    uint64_t st_blksize, st_blocks;
+    vfs_times_t times;
 };
 
 struct sysinfo {
@@ -869,6 +871,7 @@ static int64_t sys_stat(const char *path, struct stat *buf) {
     kbuf.st_dev = vfs_device_id(node);
     kbuf.st_ino = node->inode;
     kbuf.st_nlink = node->nlink;
+    if (node->ops && node->ops->get_times) node->ops->get_times(node, &kbuf.times);
 
     uint32_t type_flag = S_IFREG;
     if (node->flags == VFS_TYPE_DIRECTORY)
@@ -917,6 +920,7 @@ static int64_t sys_lstat(const char *path, struct stat *buf) {
     kbuf.st_dev = vfs_device_id(node);
     kbuf.st_ino = node->inode;
     kbuf.st_nlink = node->nlink;
+    if (node->ops && node->ops->get_times) node->ops->get_times(node, &kbuf.times);
 
     uint32_t type_flag = S_IFREG;
     if (node->flags == VFS_TYPE_DIRECTORY)
@@ -957,6 +961,7 @@ static int64_t sys_fstat(int fd, struct stat *buf) {
     kbuf.st_dev = vfs_device_id(f->node);
     kbuf.st_ino = f->node->inode;
     kbuf.st_nlink = f->node->nlink;
+    if (f->node->ops && f->node->ops->get_times) f->node->ops->get_times(f->node, &kbuf.times);
 
     uint32_t type_flag = S_IFREG;
     if (f->node->flags == VFS_TYPE_DIRECTORY)
@@ -1342,6 +1347,38 @@ static int64_t sys_chmod(const char *path, mode_t mode) {
     if (!get_user_string(kpath, path, sizeof(kpath)))
         return -14; /* -EFAULT */
     return vfs_chmod(kpath, mode);
+}
+
+/* The null-path form of utimensat pins the open inode throughout the update. */
+static int64_t sys_futimens(int fd, uintptr_t user_times) {
+    enum { NOW = 1073741823, OMIT = 1073741822 };
+    struct timespec_kernel times[2] = {{0, NOW}, {0, NOW}}, now;
+    if (user_times && !copy_from_user(times, user_times, sizeof(times))) return -14;
+    bool current = times[0].tv_nsec == NOW && times[1].tv_nsec == NOW;
+    rtc_get_timespec(&now);
+    for (int i = 0; i < 2; ++i) {
+        int64_t ns = times[i].tv_nsec;
+        if (ns == NOW) times[i] = now;
+        else if (ns != OMIT && (ns < 0 || ns >= 1000000000)) return -22;
+    }
+    process_t *proc = sched_get_current_process();
+    file_descriptor_t *file = fd_get(proc, fd);
+    if (!file) return -9;
+    vfs_node_t *node = file->node;
+    int rc;
+    if (!node) rc = -9;
+    else if (times[0].tv_nsec == OMIT && times[1].tv_nsec == OMIT) rc = 0;
+    else if (vfs_readonly(node)) rc = -30;
+    else if (proc->euid && proc->euid != node->uid && (!current || vfs_check_permission(node, VFS_WRITE)))
+        rc = current ? -13 : -1;
+    else if (!node->ops || !node->ops->set_times) rc = -95;
+    else {
+        rc = node->ops->set_times(node, times[0].tv_nsec == OMIT ? NULL : &times[0],
+                                  times[1].tv_nsec == OMIT ? NULL : &times[1]);
+        if (!rc) vfs_notify_change(file->open_path, IN_ATTRIB | (node->flags == VFS_TYPE_DIRECTORY ? IN_ISDIR : 0));
+    }
+    fd_release(file);
+    return rc;
 }
 
 static int64_t sys_fchmod(int fd, mode_t mode) {
@@ -3910,6 +3947,9 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         return sys_readlink((const char *)a1, (char *)a2, (size_t)a3);
     case SYS_chmod:
         return sys_chmod((const char *)a1, (mode_t)a2);
+    case SYS_utimensat:
+        if (a2) return -95; /* Only descriptor-based timestamp updates. */
+        return a4 ? -22 : sys_futimens((int)a1, a3);
     case SYS_fchmod:
         return sys_fchmod((int)a1, (mode_t)a2);
     case SYS_chown:

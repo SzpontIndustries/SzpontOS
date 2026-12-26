@@ -710,9 +710,7 @@ mode_t umask(mode_t mask) {
 }
 
 int futimens(int fd, const struct timespec times[2]) {
-    (void)fd;
-    (void)times;
-    return 0;
+    return (int)__check_syscall(__syscall4(SYS_utimensat, fd, 0, (int64_t)times, 0));
 }
 
 int select(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, struct timeval *timeout) {

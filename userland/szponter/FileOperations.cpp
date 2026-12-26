@@ -11,6 +11,7 @@
 #include <unistd.h>
 #include <vector>
 #include <algorithm>
+#include <map>
 #include <set>
 #include <tuple>
 
@@ -126,7 +127,7 @@ bool fits(const std::string &path) {
 // both directory finalization and removal, without enumerating a live tree.
 struct Entry {
     std::string suffix, link;
-    size_t parent;
+    size_t parent, first, staged_owner;
     struct stat st{};
     file_version_t source{}, staged{};
 };
@@ -141,7 +142,7 @@ Result snapshot(Progress &progress, Tree &tree, const std::string &root, const s
     std::string path = root + suffix;
     if (!fits(path)) return fail(ENAMETOOLONG, "source path");
     size_t index = tree.size();
-    Entry e{suffix, {}, parent};
+    Entry e{suffix, {}, parent, index, index};
     auto epoch = szpont_tree_epoch();
     if (retry([&] { return szpont_lversion(path.c_str(), &e.source); }) ||
         retry([&] { return lstat(path.c_str(), &e.st); }))
@@ -193,6 +194,21 @@ Result snapshot(Progress &progress, Tree &tree, const std::string &root, const s
     return ok();
 }
 
+Result finalize(Entry &e, const std::string &path, int fd, mode_t initial) {
+    auto r = check(path, e.staged, fd);
+    if (!r.ok) return r;
+    const mode_t mode = e.st.st_mode & 0777;
+    if (mode != (initial & 0777)) {
+        if (retry([&] { return fchmod(fd, mode); })) return fail(errno, "set permissions");
+        ++e.staged.changes;
+    }
+    const timespec times[] = {e.st.st_atim, e.st.st_mtim};
+    if (retry([&] { return futimens(fd, times); })) return fail(errno, "set timestamps");
+    ++e.staged.changes;
+    flush(fd, r);
+    return r.ok ? check(path, e.staged, fd) : r;
+}
+
 Result copy_file(Progress &progress, Entry &e, const std::string &src, const std::string &dst) {
     int in = retry([&] { return open(src.c_str(), O_RDONLY | O_NOFOLLOW); });
     if (in < 0) return fail(errno, "open source");
@@ -230,13 +246,7 @@ Result copy_file(Progress &progress, Entry &e, const std::string &src, const std
     if (r.ok) r = check(src, e.source, in);
     finish(in, r);
     if (out >= 0) {
-        mode_t mode = e.st.st_mode & 0777;
-        if (r.ok && mode != (initial.st_mode & 0777)) {
-            if (retry([&] { return fchmod(out, mode); })) r = fail(errno, "set file permissions");
-            else ++e.staged.changes;
-        }
-        flush(out, r);
-        if (r.ok) r = check(dst, e.staged, out);
+        if (r.ok) r = finalize(e, dst, out, initial.st_mode);
         finish(out, r);
     }
     return r;
@@ -245,7 +255,7 @@ Result copy_file(Progress &progress, Entry &e, const std::string &src, const std
 Result validate(Progress &progress, const Tree &tree, const std::string &root, bool staged) {
     for (const auto &e : tree) {
         if (progress.cancelled()) return cancelled();
-        auto r = check(root + e.suffix, staged ? e.staged : e.source);
+        auto r = check(root + e.suffix, staged ? tree[e.staged_owner].staged : e.source);
         if (!r.ok) return r;
     }
     return ok();
@@ -276,7 +286,7 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
     const auto folder = root.substr(0, root.find_last_of('/') + 1);
     for (size_t i = tree.size(); i-- > (contents_only ? 1u : 0u);) {
         auto &e = tree[i];
-        auto &v = staged ? e.staged : e.source;
+        auto &v = staged ? tree[e.staged_owner].staged : e.source;
         if (!v.filesystem) continue;
         auto &parent = staged ? tree[e.parent].staged : tree[e.parent].source;
         std::string path = root + e.suffix;
@@ -290,7 +300,7 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
                 if (!removed.ok) break;
             } else if (!published.empty()) {
                 epoch = szpont_tree_epoch();
-                removed = check(published + e.suffix, e.staged);
+                removed = check(published + e.suffix, tree[e.staged_owner].staged);
                 if (!removed.ok) break;
             }
             // Once the first unlink starts, cancellation must not split a tree.
@@ -324,12 +334,38 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
         if (i) {
             ++parent.changes;
             // Both backends bump the inode version when a hard link goes away.
+            if (staged && e.staged_owner != i) ++v.changes;
             if (!staged && S_ISREG(e.st.st_mode) && e.st.st_nlink > 1)
                 for (size_t j = 0; j < i; ++j)
                     if (same(tree[j].source, v)) ++tree[j].source.changes;
         }
     }
     return result;
+}
+
+Result stage_file(Progress &progress, Tree &tree, size_t i, const std::string &src,
+                  const std::string &tmp, const std::string &dst) {
+    auto &e = tree[i];
+    if (e.first == i) return copy_file(progress, e, src, dst);
+    auto &first = tree[e.first];
+    const auto from = tmp + first.suffix;
+    auto r = check(src, e.source);
+    if (r.ok) r = check(from, first.staged);
+    if (!r.ok) return r;
+    if (progress.cancelled()) return cancelled();
+    if (retry([&] { return link(from.c_str(), dst.c_str()); })) {
+        const int error = errno;
+        // VFS returns EPERM when the volume has no link operation.
+        if (error == EOPNOTSUPP || error == ENOSYS || error == EPERM || error == EXDEV || error == EMLINK)
+            return copy_file(progress, e, src, dst);
+        return fail(error, "create hard link");
+    }
+    // Only bind a successfully created name. Reverse cleanup visits the
+    // shared version owner last, even when staging stops between aliases.
+    e.staged_owner = e.first;
+    ++first.staged.changes;
+    progress.bytes += payload(e);
+    return check(dst, first.staged);
 }
 
 Result stage(Progress &progress, Tree &tree, const std::string &src, const std::string &tmp) {
@@ -345,10 +381,10 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
             if (!r.ok) return r;
         }
         Result r = ok();
-        if (S_ISREG(e.st.st_mode)) r = copy_file(progress, e, src + e.suffix, path);
+        if (S_ISREG(e.st.st_mode)) r = stage_file(progress, tree, i, src + e.suffix, tmp, path);
         else if (retry([&] { return szpont_stage(path.c_str(), e.link.empty() ? nullptr : e.link.c_str(), &e.staged); }))
             r = fail(errno, "create directory or link");
-        if (i && e.staged.filesystem) ++tree[e.parent].staged.changes;
+        if (i && tree[e.staged_owner].staged.filesystem) ++tree[e.parent].staged.changes;
         if (!r.ok) return r;
         ++progress.entries;
         progress.bytes += e.link.size();
@@ -359,13 +395,7 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
         std::string path = tmp + it->suffix;
         int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW); });
         if (fd < 0) return fail(errno, "open staged directory");
-        auto r = check(path, it->staged, fd);
-        mode_t mode = it->st.st_mode & 0777;
-        if (r.ok && mode != 0700) {
-            if (retry([&] { return fchmod(fd, mode); })) r = fail(errno, "set directory permissions");
-            else ++it->staged.changes;
-        }
-        flush(fd, r);
+        auto r = finalize(*it, path, fd, 0700);
         finish(fd, r);
         if (!r.ok) return r;
     }
@@ -377,9 +407,16 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
     auto r = snapshot(progress, tree, src);
     if (!r.ok) return r;
     if (!same(tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
-    for (const auto &entry : tree) {
+    std::map<std::pair<unsigned long, unsigned long>, size_t> files;
+    for (auto &entry : tree) {
         if (progress.cancelled()) return cancelled();
         if (!fits(dst + entry.suffix)) return fail(ENAMETOOLONG, "destination path");
+        if (S_ISREG(entry.st.st_mode) && entry.st.st_nlink > 1) {
+            const auto &v = entry.source;
+            auto first = files.emplace(std::make_pair(v.filesystem, v.inode), entry.first).first->second;
+            if (!same(tree[first].source, v)) return fail(EAGAIN, "hard link changed");
+            entry.first = first;
+        }
     }
     auto prefix = dst.substr(0, dst.find_last_of('/') + 1);
     std::string parent = prefix.empty() ? "." : prefix;
@@ -424,6 +461,8 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
                 break;
             }
             progress.gate = Gate::Open;
+            // A stop requested during the failed commit could not close the gate.
+            if (progress.stop) { r = cancelled(); break; }
             progress.phase = Phase::Verifying;
         }
     }

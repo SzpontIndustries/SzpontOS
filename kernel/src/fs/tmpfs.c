@@ -25,6 +25,7 @@ typedef struct tmpfs_node {
     struct tmpfs_node *parent;
     struct tmpfs_node *alias; /* Additional directory entries pin the original inode. */
     file_version_t version;
+    vfs_times_t times;
     spinlock_t lock;
     uint32_t refs; /* Directory entry, lookup pins and open file descriptions. */
 } tmpfs_node_t;
@@ -41,6 +42,30 @@ static tmpfs_node_t *tmpfs_inode(tmpfs_node_t *entry) {
 static void tmpfs_changed(tmpfs_node_t *node) {
     vfs_mutated();
     node->version.changes++;
+    rtc_get_timespec(&node->times.ctime);
+}
+
+static void tmpfs_modified(tmpfs_node_t *node) {
+    tmpfs_changed(node);
+    node->times.mtime = node->times.ctime;
+}
+
+static void tmpfs_get_times(vfs_node_t *node, vfs_times_t *times) {
+    tmpfs_node_t *file = (tmpfs_node_t *)node;
+    spinlock_acquire(&file->lock);
+    *times = file->times;
+    spinlock_release(&file->lock);
+}
+
+static int tmpfs_set_times(vfs_node_t *node, const struct timespec_kernel *atime,
+                           const struct timespec_kernel *mtime) {
+    tmpfs_node_t *file = (tmpfs_node_t *)node;
+    spinlock_acquire(&file->lock);
+    tmpfs_changed(file);
+    if (atime) file->times.atime = *atime;
+    if (mtime) file->times.mtime = *mtime;
+    spinlock_release(&file->lock);
+    return 0;
 }
 
 static int tmpfs_version(vfs_node_t *node, file_version_t *out) {
@@ -78,6 +103,8 @@ static tmpfs_node_t *tmpfs_alloc_node(const char *name, uint32_t flags, mode_t m
     tnode->node.inode = __atomic_fetch_add(&g_tmpfs_next_inode, 1, __ATOMIC_RELAXED);
     tnode->version = (file_version_t){0, tnode->node.inode, vfs_unique_id(), 0};
     tnode->node.nlink = 1;
+    rtc_get_timespec(&tnode->times.ctime);
+    tnode->times.atime = tnode->times.mtime = tnode->times.ctime;
     tnode->node.length = 0;
     tnode->node.uid = uid;
     tnode->node.gid = gid;
@@ -153,7 +180,7 @@ static ssize_t tmpfs_file_write(vfs_node_t *node, off_t offset, size_t size, con
     if ((size_t)offset > node->length)
         memset((char *)tnode->data + node->length, 0, (size_t)offset - node->length);
     memcpy((char *)tnode->data + offset, buffer, size);
-    tmpfs_changed(tnode);
+    tmpfs_modified(tnode);
     if ((size_t)offset + size > tnode->node.length) {
         tnode->node.length = (size_t)offset + size;
     }
@@ -184,7 +211,7 @@ static int tmpfs_truncate(vfs_node_t *node, off_t length) {
     }
     if ((size_t)length > node->length)
         memset((char *)tnode->data + node->length, 0, (size_t)length - node->length);
-    if (node->length != (size_t)length) tmpfs_changed(tnode);
+    if (node->length != (size_t)length) tmpfs_modified(tnode);
     tnode->node.length = (size_t)length;
     spinlock_release(&tnode->lock);
     return 0;
@@ -270,7 +297,7 @@ static int tmpfs_add_child(tmpfs_node_t *parent, tmpfs_node_t *child) {
         return error;
     }
     child->version.filesystem = parent->version.filesystem;
-    tmpfs_changed(parent);
+    tmpfs_modified(parent);
     parent->children[parent->child_count++] = child;
     child->parent = parent;
     spinlock_release(&parent->lock);
@@ -442,7 +469,7 @@ static int tmpfs_dir_unlink(vfs_node_t *parent, const char *name) {
             for (size_t j = i; j < pnode->child_count - 1; j++) {
                 pnode->children[j] = pnode->children[j + 1];
             }
-            tmpfs_changed(pnode);
+            tmpfs_modified(pnode);
             pnode->child_count--;
             victim->parent = NULL;
             tmpfs_node_t *inode = tmpfs_inode(victim);
@@ -482,7 +509,7 @@ static int tmpfs_dir_rmdir(vfs_node_t *parent, const char *name) {
             for (size_t j = i; j < pnode->child_count - 1; j++) {
                 pnode->children[j] = pnode->children[j + 1];
             }
-            tmpfs_changed(pnode);
+            tmpfs_modified(pnode);
             pnode->child_count--;
             victim->parent = NULL;
             victim->node.nlink = 0;
@@ -595,8 +622,8 @@ static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_n
         new_p->children[new_p->child_count++] = target;
     }
 detach:
-    tmpfs_changed(old_p);
-    if (old_p != new_p) tmpfs_changed(new_p);
+    tmpfs_modified(old_p);
+    if (old_p != new_p) tmpfs_modified(new_p);
     if (old_p != new_p || victim) {
         for (size_t j = target_idx; j + 1 < old_p->child_count; j++)
             old_p->children[j] = old_p->children[j + 1];
@@ -671,6 +698,7 @@ static int tmpfs_dir_link(vfs_node_t *parent, vfs_node_t *source, const char *ne
 }
 
 static vfs_ops_t g_tmpfs_file_ops = {.read = tmpfs_file_read,
+                                     .get_times = tmpfs_get_times, .set_times = tmpfs_set_times,
                                      .version = tmpfs_version,
                                      .write = tmpfs_file_write,
                                      .open = NULL,
@@ -681,6 +709,7 @@ static vfs_ops_t g_tmpfs_file_ops = {.read = tmpfs_file_read,
                                      .truncate = tmpfs_truncate};
 
 static vfs_ops_t g_tmpfs_dir_ops = {.version = tmpfs_version, .stage = tmpfs_stage,
+                                    .get_times = tmpfs_get_times, .set_times = tmpfs_set_times,
                                     .readdir = tmpfs_dir_readdir,
                                     .retain = tmpfs_retain,
                                     .close = tmpfs_release,
@@ -699,6 +728,7 @@ static vfs_ops_t g_tmpfs_dir_ops = {.version = tmpfs_version, .stage = tmpfs_sta
                                     .mknod = tmpfs_dir_mknod};
 
 static vfs_ops_t g_tmpfs_symlink_ops = {.version = tmpfs_version,
+                                        .get_times = tmpfs_get_times,
                                         .retain = tmpfs_retain,
                                         .close = tmpfs_release,
                                         .write = NULL,

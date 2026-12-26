@@ -161,6 +161,7 @@ extern "C" {
 #define SYS_unlinkat 263
 #define SYS_readlinkat 267
 #define SYS_fchmodat 268
+#define SYS_utimensat 280
 #define SYS_faccessat 269
 #define SYS_epoll_wait 232
 #define SYS_epoll_ctl 233

@@ -345,6 +345,7 @@ static int ext2_alloc_inode(ext2_fs_t *fs, uint16_t mode, uid_t uid, gid_t gid, 
         inode.i_uid = (uint16_t)uid;
         inode.i_gid = (uint16_t)gid;
         inode.i_links_count = 1;
+        inode.i_atime = inode.i_mtime = inode.i_ctime = rtc_get_current_epoch();
         if (mode & EXT2_S_IFDIR) inode.i_links_count = 2;
         rc = ext2_write_inode(fs, ino, &inode);
         if (rc) return rc;
@@ -630,6 +631,7 @@ static ssize_t ext2_write_locked(ext2_node_info_t *info, off_t offset, size_t si
     /* A short write must still publish its allocated blocks and exact size. */
     if (!done) return rc;
     ext2_changed(info->fs, info->ino);
+    info->inode.i_mtime = info->inode.i_ctime = rtc_get_current_epoch();
     if ((uint64_t)offset + done > info->inode.i_size) info->inode.i_size = (uint32_t)((uint64_t)offset + done);
     int inode_rc = ext2_write_inode(info->fs, info->ino, &info->inode);
     if (inode_rc) return inode_rc;
@@ -664,6 +666,7 @@ static int ext2_truncate(vfs_node_t *node, off_t length) {
     if (old_size == new_size) return 0;
     /* Trimming can already have released blocks when a later I/O fails. */
     ext2_changed(info->fs, info->ino);
+    info->inode.i_mtime = info->inode.i_ctime = rtc_get_current_epoch();
     uint32_t old_blocks = DIV_ROUND_UP(old_size, info->fs->block_size);
     uint32_t new_blocks = DIV_ROUND_UP(new_size, info->fs->block_size);
     if (new_blocks < old_blocks) {
@@ -812,6 +815,7 @@ static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, uint32_t ino,
                 buf->dirty = true;
                 int rc = bwrite(buf);
                 brelse(buf);
+                if (!rc) dir->i_mtime = dir->i_ctime = rtc_get_current_epoch();
                 return rc;
             }
             off += entry->rec_len;
@@ -837,6 +841,7 @@ static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, uint32_t ino,
     brelse(buf);
     if (rc) return rc;
     if (dir->i_size < (index + 1) * fs->block_size) dir->i_size = (index + 1) * fs->block_size;
+    dir->i_mtime = dir->i_ctime = rtc_get_current_epoch();
     return 0;
 }
 
@@ -1329,6 +1334,28 @@ static int ext2_dir_rename(vfs_node_t *old_parent, const char *old_name,
     return ext2_dir_publish(old_parent, old_name, new_parent, new_name, flags, NULL);
 }
 
+static void ext2_get_times(vfs_node_t *node, vfs_times_t *times) {
+    ext2_node_info_t *info = node->device_data;
+    EXT2_GUARD(info->fs);
+    *times = (vfs_times_t){{info->inode.i_atime, 0}, {info->inode.i_mtime, 0}, {info->inode.i_ctime, 0}};
+}
+
+static int ext2_set_times(vfs_node_t *node, const struct timespec_kernel *atime,
+                          const struct timespec_kernel *mtime) {
+    ext2_node_info_t *info = node->device_data;
+    /* Classic ext2 timestamps have whole-second precision. */
+    if ((atime && (uint64_t)atime->tv_sec > UINT32_MAX) ||
+        (mtime && (uint64_t)mtime->tv_sec > UINT32_MAX)) return -75;
+    EXT2_GUARD(info->fs);
+    if (info->fs->readonly) return EROFS_ERR;
+    ext2_inode_t inode = info->inode;
+    if (atime) inode.i_atime = atime->tv_sec;
+    if (mtime) inode.i_mtime = mtime->tv_sec;
+    inode.i_ctime = rtc_get_current_epoch();
+    ext2_changed(info->fs, info->ino);
+    return ext2_write_inode(info->fs, info->ino, &inode);
+}
+
 static int ext2_chmod(vfs_node_t *node, mode_t mode) {
     ext2_node_info_t *info = node ? node->device_data : NULL;
     if (!info || info->fs->readonly) return EROFS_ERR;
@@ -1474,12 +1501,14 @@ static int ext2_remount_readonly(vfs_node_t *root) {
 }
 
 static vfs_ops_t g_ext2_file_ops = {
+    .get_times = ext2_get_times, .set_times = ext2_set_times,
     .version = ext2_version,
     .read = ext2_read, .write = ext2_write, .append = ext2_append, .truncate = ext2_truncate,
     .chmod = ext2_chmod, .chown = ext2_chown, .close = ext2_close, .retain = ext2_retain,
     .fsync = ext2_fsync, .statfs = ext2_statfs,
 };
 static vfs_ops_t g_ext2_dir_ops = {
+    .get_times = ext2_get_times, .set_times = ext2_set_times,
     .version = ext2_version, .stage = ext2_stage, .readdir_checked = ext2_readdir_checked,
     .readdir = ext2_readdir, .finddir = ext2_finddir, .finddir_checked = ext2_finddir_checked, .create = ext2_dir_create,
     .mkdir = ext2_dir_mkdir, .unlink = ext2_dir_unlink, .rmdir = ext2_dir_rmdir,
@@ -1490,6 +1519,7 @@ static vfs_ops_t g_ext2_dir_ops = {
     .remount_readonly = ext2_remount_readonly,
 };
 static vfs_ops_t g_ext2_symlink_ops = {
+    .get_times = ext2_get_times,
     .version = ext2_version,
     .readlink = ext2_readlink, .close = ext2_close, .retain = ext2_retain, .fsync = ext2_fsync,
 };
