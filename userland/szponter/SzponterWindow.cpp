@@ -570,6 +570,7 @@ void SzponterWindow::navigation_state() {
 
 struct SzponterWindow::Scan {
     std::string target;
+    unsigned long generation{}, navigation{};
     DIR *dir{};
     std::vector<FileItem> entries;
     file_version_t version{};
@@ -644,6 +645,7 @@ struct SzponterWindow::Scan {
 
 void SzponterWindow::stop_monitor() {
     ++monitor_epoch_;
+    ++scan_generation_;
     auto *app = Application::instance();
     if (watch_fd_ >= 0) {
         app->unwatch_fd(watch_fd_);
@@ -742,19 +744,34 @@ void SzponterWindow::drain_events() {
 }
 
 void SzponterWindow::schedule_scan() {
-    if (scan_) { dirty_ = true; return; }
-    if (batch_timer_) return;
-    batch_timer_ = Application::instance()->set_timeout(140, [this, epoch = monitor_epoch_] {
-        if (epoch != monitor_epoch_) return;
+    auto *app = Application::instance();
+    // A new monitor event or explicit refresh supersedes every pending scan.
+    // Keep files_ intact until a complete, current replacement is committed.
+    ++scan_generation_;
+    if (batch_timer_) app->cancel_timer(batch_timer_);
+    if (slice_timer_) app->cancel_timer(slice_timer_);
+    batch_timer_ = slice_timer_ = 0;
+    scan_.reset();
+    dirty_ = false;
+    auto generation = scan_generation_;
+    auto navigation = navigation_;
+    auto target = current_path_;
+    auto epoch = monitor_epoch_;
+    batch_timer_ = app->set_timeout(140, [this, epoch, generation, navigation, target] {
+        if (epoch != monitor_epoch_ || generation != scan_generation_ ||
+            navigation != navigation_ || target != current_path_) return;
         batch_timer_ = 0;
         if (watch_fd_ < 0) {
-            int fd = watch_directory(current_path_);
+            int fd = watch_directory(target);
             if (fd >= 0) {
                 stop_monitor();
                 start_monitor(fd);
             }
         }
-        scan_ = std::make_unique<Scan>(current_path_);
+        scan_ = std::make_unique<Scan>(target);
+        // Re-arming the watch above advances the generation in stop_monitor().
+        scan_->generation = scan_generation_;
+        scan_->navigation = navigation;
         scan_slice();
     });
 }
@@ -764,6 +781,8 @@ void SzponterWindow::scan_slice() {
     for (int i = 0; i < 48; ++i) {
         if (scan_->next()) continue;
         auto completed = std::move(scan_);
+        if (completed->generation != scan_generation_ || completed->navigation != navigation_ ||
+            completed->target != current_path_) return;
         if (!unavailable_ && (completed->error ? !current_directory() : !same_object(directory_, completed->version))) {
             unavailable();
             return;
@@ -781,8 +800,8 @@ void SzponterWindow::scan_slice() {
         }
         return;
     }
-    slice_timer_ = Application::instance()->set_timeout(1, [this, epoch = monitor_epoch_] {
-        if (epoch != monitor_epoch_) return;
+    slice_timer_ = Application::instance()->set_timeout(1, [this, generation = scan_->generation] {
+        if (generation != scan_generation_) return;
         slice_timer_ = 0;
         scan_slice();
     });
@@ -1069,12 +1088,6 @@ bool SzponterWindow::selected_item(FileItem &item) const {
 }
 
 void SzponterWindow::refresh_operation(std::string message, const std::string &select) {
-    // Discard a monitor snapshot started before publication. The replacement
-    // is sliced and tied to the same monitor epoch as its selection request.
-    if (slice_timer_) Application::instance()->cancel_timer(slice_timer_);
-    slice_timer_ = 0;
-    scan_.reset();
-    dirty_ = false;
     pending_select_ = select;
     if (!select.empty()) {
         if (select.front() == '.' && !show_hidden_) toggle_hidden();

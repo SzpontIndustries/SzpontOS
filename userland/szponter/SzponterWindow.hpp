@@ -63,6 +63,7 @@ private:
     bool current_directory() const;
     int watch_fd_{-1};
     unsigned long monitor_epoch_{};
+    unsigned long scan_generation_{};
     SzpontUI::TimerId poll_timer_{}, batch_timer_{}, slice_timer_{};
     file_version_t directory_{};
     unsigned checks_{};
