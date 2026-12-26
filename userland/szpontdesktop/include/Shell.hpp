@@ -7,6 +7,7 @@
 namespace SzpontDesktop {
 
 class WindowManager;
+struct ClientWindow;
 enum class RecoveryAction;
 struct DesktopConfig;
 using AppCatalog = std::shared_ptr<const std::vector<XdgApp>>;
@@ -55,18 +56,57 @@ protected:
     void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
 
 private:
+    struct WindowId {
+        unsigned long client{}, frame{};
+        bool operator==(const WindowId &other) const {
+            return client == other.client && frame == other.frame;
+        }
+    };
+
     struct Item {
         std::string id, name, icon;
         bool pinned{false};
-        std::vector<unsigned long> windows;
+        std::vector<WindowId> windows;
     };
 
+    class GroupMenu final : public SzpontUI::Window {
+    public:
+        explicit GroupMenu(PanelWindow &panel);
+        void open(const Item &item, int anchor);
+        void refresh();
+
+    protected:
+        void on_resize(SzpontUI::ResizeEvent &event) override;
+        void on_paint(SzpontUI::Painter &painter) override;
+        void on_mouse_down(SzpontUI::MouseEvent &event) override;
+        void on_key_down(SzpontUI::KeyEvent &event) override;
+        void on_focus_out(SzpontUI::Event &event) override;
+
+    private:
+        enum class Action { Show, Minimize, Close };
+        void populate(const Item &item, bool opening);
+        void dismiss();
+        void perform(Action action);
+        void launch();
+        WindowId selection() const;
+        void update_actions();
+        PanelWindow &panel_;
+        std::string id_, heading_;
+        int anchor_{};
+        std::vector<WindowId> rows_;
+        std::shared_ptr<SzpontUI::ListBox> list_;
+        std::shared_ptr<SzpontUI::Button> activate_, minimize_, close_, launch_;
+    };
+
+    ClientWindow *resolve(WindowId id) const;
+    ClientWindow *action_target(WindowId id) const;
     void update_layout();
     void shape();
 
     AppCatalog apps_;
     WindowManager &wm_;
     RecoveryWindow recovery_;
+    GroupMenu group_;
     std::vector<Item> items_;
     std::vector<SzpontUI::Rect> item_rects_;
     SzpontUI::Rect start_rect_;

@@ -119,7 +119,7 @@ void RecoveryWindow::on_key_down(KeyEvent &event) {
 }
 
 PanelWindow::PanelWindow(WindowManager &wm)
-    : Window({960, 48}, "Szpont Taskbar"), wm_(wm), recovery_(wm) {
+    : Window({960, 48}, "Szpont Taskbar"), wm_(wm), recovery_(wm), group_(*this) {
     set_override_redirect(true);
     set_visible(false);
     update_time();
@@ -197,7 +197,7 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog a
             items_.push_back({id, app ? app->name : root->title, app ? app->icon : "", false, {}});
             item = std::prev(items_.end());
         }
-        item->windows.push_back(root->client);
+        item->windows.push_back({root->client, root->frame});
     }
 
     int margin_x = ui_px(12);
@@ -210,6 +210,7 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog a
     update_layout();
     shape();
     if (!is_visible()) show();
+    group_.refresh();
     update();
 }
 
@@ -317,7 +318,7 @@ void PanelWindow::on_paint(Painter &painter) {
         const Rect &cell = item_rects_[k];
 
         bool active = family && std::find(item.windows.begin(), item.windows.end(),
-                                          family->client) != item.windows.end();
+                                          WindowId{family->client, family->frame}) != item.windows.end();
         bool running = !item.windows.empty();
         bool hovered = static_cast<int>(idx) == hovered_item_;
 
@@ -447,19 +448,204 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
 
     if (item.windows.empty()) {
         if (app && on_launch) on_launch(*app);
-    } else {
-        auto *focused = wm_.family_root(wm_.focused_client());
-        auto active = std::find(item.windows.begin(), item.windows.end(), focused ? focused->client : 0);
-        if (item.windows.size() == 1 && active != item.windows.end()) {
-            wm_.minimize_window(focused);
-            return;
-        }
-        auto next = active == item.windows.end() || std::next(active) == item.windows.end()
-                    ? item.windows.front() : *std::next(active);
-        for (const auto &client : wm_.clients()) {
-            if (client->client == next) { wm_.activate_family(client.get()); break; }
-        }
+    } else if (item.windows.size() > 1) {
+        const auto &cell = item_rects_[index - first_];
+        group_.open(item, pos().x + cell.x + cell.width / 2);
+    } else if (auto *root = action_target(item.windows.front())) {
+        if (root == wm_.family_root(wm_.focused_client())) wm_.minimize_window(root);
+        else wm_.activate_family(root);
     }
+}
+
+ClientWindow *PanelWindow::resolve(WindowId id) const {
+    // A client XID can be reused after withdrawal; its WM frame identifies this mapping.
+    for (const auto &entry : wm_.clients()) {
+        if (!entry->owner && entry->client == id.client && entry->frame == id.frame) return entry.get();
+    }
+    return nullptr;
+}
+
+ClientWindow *PanelWindow::action_target(WindowId id) const {
+    auto *client = resolve(id);
+    if (!client) return nullptr;
+    // A withdrawal or XID reuse may already have happened on the server while
+    // its notification is still queued behind the input event.
+    ::Window root, parent, *children = nullptr;
+    unsigned count;
+    if (!XQueryTree(X11Backend::instance().display(), id.client, &root, &parent, &children, &count))
+        return nullptr;
+    if (children) XFree(children);
+    return parent == id.frame ? client : nullptr;
+}
+
+PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
+    : Window({1, 1}, "Application windows"), panel_(panel), list_(std::make_shared<ListBox>()),
+      activate_(std::make_shared<Button>("Show")), minimize_(std::make_shared<Button>("Minimize")),
+      close_(std::make_shared<Button>("Close")), launch_(std::make_shared<Button>("New window")) {
+    set_override_redirect(true);
+    set_visible(false);
+    set_close_guard([this] { dismiss(); return false; });
+    add_child(list_);
+    for (auto &button : {activate_, minimize_, close_, launch_}) add_child(button);
+    list_->on_selected.connect([this](int) { update_actions(); });
+    list_->on_activated.connect([this](int) { perform(Action::Show); });
+    activate_->on_click.connect([this] { perform(Action::Show); });
+    minimize_->on_click.connect([this] { perform(Action::Minimize); });
+    close_->on_click.connect([this] { perform(Action::Close); });
+    launch_->on_click.connect([this] { launch(); });
+}
+
+void PanelWindow::GroupMenu::open(const Item &item, int anchor) {
+    id_ = item.id;
+    anchor_ = anchor;
+    populate(item, true);
+    if (rows_.empty()) return;
+    show();
+    list_->set_focus();
+    focus_popup(*this);
+    // Receive outside clicks even over the already-focused client. Unmapping releases the grab.
+    if (auto *handle = static_cast<X11WindowData *>(backend_handle()))
+        XGrabPointer(X11Backend::instance().display(), handle->x_win, False,
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
+                     GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+}
+
+void PanelWindow::GroupMenu::refresh() {
+    if (!is_visible()) return;
+    auto item = std::find_if(panel_.items_.begin(), panel_.items_.end(),
+                             [this](const Item &entry) { return entry.id == id_; });
+    if (item == panel_.items_.end() || item->windows.empty()) hide();
+    else populate(*item, false);
+}
+
+PanelWindow::WindowId PanelWindow::GroupMenu::selection() const {
+    int index = list_->selected();
+    return index >= 0 && static_cast<size_t>(index) < rows_.size() ? rows_[index] : WindowId{};
+}
+
+void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
+    auto previous = selection();
+    auto &wm = panel_.wm_;
+    auto *active = wm.family_root(wm.focused_client());
+    int selected = opening ? 0 : -1;
+    std::vector<ListEntry> entries;
+    rows_.clear();
+    heading_ = item.name.empty() ? item.id : item.name;
+    for (auto id : item.windows) {
+        auto *root = panel_.resolve(id);
+        if (!root) continue;
+        if (opening ? root == active : id == previous) selected = static_cast<int>(rows_.size());
+        rows_.push_back(id);
+        entries.push_back({root->title.empty() ? heading_ : root->title,
+                           root->minimized ? "Minimized" : root == active ? "Active" : "", item.icon});
+    }
+    auto area = wm.workarea();
+    int row = ThemeManager::instance().control_height();
+    int count = std::min(8, static_cast<int>(rows_.size()));
+    Size desired{std::min(area.width, ui_px(500)),
+                 std::min(area.height, ui_px(62) + row + count * (row + ui_px(4)))};
+    if (opening || size() != desired) {
+        resize(desired);
+        shape_popup_window(*this, current_theme().corner_radius_card());
+    }
+    Point origin{std::clamp(anchor_ - width() / 2, area.x, std::max(area.x, area.right() - width())),
+                 std::max(area.y, area.bottom() - height() - ui_px(2))};
+    if (pos() != origin) set_position(origin);
+    list_->set_entries(std::move(entries), !opening);
+    // Keep no selection if the reviewed document disappeared, even if its index still exists.
+    if (opening || selected != list_->selected()) list_->set_selected(selected);
+    update_actions();
+    update();
+}
+
+void PanelWindow::GroupMenu::update_actions() {
+    auto *root = panel_.resolve(selection());
+    activate_->set_enabled(root != nullptr);
+    minimize_->set_enabled(root && !root->minimized);
+    close_->set_enabled(root != nullptr);
+    launch_->set_enabled(panel_.on_launch && catalog_entry(panel_.apps_, id_));
+}
+
+void PanelWindow::GroupMenu::perform(Action action) {
+    auto &wm = panel_.wm_;
+    auto id = selection();
+    if (!is_visible() || !id.client || wm.client_changes_pending()) return;
+    auto *root = panel_.action_target(id);
+    if (!root) return;
+    hide();
+    if (action == Action::Minimize) {
+        bool background = wm.family_root(wm.focused_client()) != root;
+        wm.minimize_window(root);
+        if (background) wm.activate_window(wm.focused_client());
+        return;
+    }
+    wm.activate_family(root);
+    if (action != Action::Close) return;
+    // Activation can refresh the panel synchronously. Do not dismiss an existing save prompt.
+    root = panel_.action_target(id);
+    auto *focused = wm.focused_client();
+    if (root && wm.family_root(focused) == root && (focused == root || !focused->modal))
+        wm.close_window(root);
+}
+
+void PanelWindow::GroupMenu::launch() {
+    if (!is_visible()) return;
+    dismiss();
+    auto apps = panel_.apps_;
+    if (auto *app = catalog_entry(apps, id_); app && panel_.on_launch) panel_.on_launch(*app);
+}
+
+void PanelWindow::GroupMenu::dismiss() {
+    if (!is_visible()) return;
+    hide();
+    panel_.wm_.activate_window(panel_.wm_.focused_client());
+}
+
+void PanelWindow::GroupMenu::on_focus_out(Event &) {
+    if (!is_visible()) return;
+    // Ignore implicit pointer focus transitions and stale notifications after reopening.
+    ::Window focus;
+    int revert;
+    XGetInputFocus(X11Backend::instance().display(), &focus, &revert);
+    auto *handle = static_cast<X11WindowData *>(backend_handle());
+    if (!handle || focus != handle->x_win) hide();
+}
+
+void PanelWindow::GroupMenu::on_mouse_down(MouseEvent &event) {
+    if (!Rect{0, 0, width(), height()}.contains(event.pos())) dismiss();
+}
+
+void PanelWindow::GroupMenu::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) dismiss();
+    else if (event.modifiers().ctrl && event.keysym() == XK_n) launch();
+    else if (event.modifiers().ctrl && event.keysym() == XK_w) perform(Action::Close);
+    else if (event.keysym() == XK_Up || event.keysym() == XK_Down) {
+        list_->set_focus();
+        list_->move_selection(event.keysym() == XK_Up ? -1 : 1);
+    }
+}
+
+void PanelWindow::GroupMenu::on_resize(ResizeEvent &event) {
+    Window::on_resize(event);
+    int pad = ui_px(10), row = ThemeManager::instance().control_height();
+    int y = height() - pad - row;
+    list_->set_bounds({pad, ui_px(42), width() - 2 * pad, y - pad - ui_px(42)});
+    int x = pad, w = (width() - 5 * pad) / 4;
+    for (auto &button : {activate_, minimize_, close_, launch_}) {
+        button->set_bounds({x, y, w, row});
+        x += w + pad;
+    }
+}
+
+void PanelWindow::GroupMenu::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    Rect area{0, 0, width(), height()};
+    painter.fill_rect(area, theme.surface());
+    painter.draw_rounded_rect(area, theme.corner_radius_card(), theme.control_border(), 1);
+    Rect heading{ui_px(12), ui_px(8), width() - ui_px(24), ui_px(26)};
+    painter.push_clip(heading);
+    painter.draw_text(heading, heading_, theme.title_font(), theme.text_primary());
+    painter.pop_clip();
 }
 
 LauncherWindow::LauncherWindow(AppCatalog apps)
