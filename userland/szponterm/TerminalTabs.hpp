@@ -9,10 +9,14 @@ public:
     explicit TerminalTabs(SzpontUI::Window &window);
     ~TerminalTabs() override;
     bool add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void close_window();
     void arrange(SzpontUI::Rect bounds) override;
 
 private:
-    void close_tab(int index);
+    using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
+    using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
+    void request_close(Tab target, const Review &approved = {});
+    void remove_tab(int index);
     void switch_tab(int index);
     void open_preferences();
     void shortcut(SzpontUI::KeyEvent &event, bool application);
@@ -24,7 +28,11 @@ private:
 
     SzpontUI::Window &window_;
     SzpontUI::ConnectionId profile_connection_{};
-    std::vector<std::shared_ptr<SzpontTerminal::TerminalWidget>> tabs_;
+    std::vector<Tab> tabs_;
+    std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
+    std::weak_ptr<SzpontTerminal::TerminalWidget> reviewed_tab_;
+    std::weak_ptr<SzpontUI::Object> previous_focus_;
+    bool closing_window_{};
     int active_tab_{};
     SzpontUI::Rect tab_bar_rect_;
     struct TabHit {

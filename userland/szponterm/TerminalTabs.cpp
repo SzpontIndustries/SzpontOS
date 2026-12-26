@@ -9,6 +9,12 @@ using namespace SzpontUI;
 using namespace SzpontTerminal;
 
 TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(window) {
+    dialog_->on_dismissed.connect([this] {
+        reviewed_tab_.reset();
+        auto focus = std::dynamic_pointer_cast<Widget>(previous_focus_.lock());
+        if (focus && focus->window() == &window_) focus->set_focus();
+        else if (!tabs_.empty()) tabs_[active_tab_]->set_focus();
+    });
     profile_connection_ = TerminalProfiles::instance().changed.connect([this] {
         arrange(bounds());
         update();
@@ -29,6 +35,7 @@ void TerminalTabs::arrange(Rect bounds) {
     int top = tab_bar_visible() ? ui_px(36) : 0;
     tab_bar_rect_ = {0, 0, width(), top};
     for (auto &tab : tabs_) tab->arrange({0, top, width(), std::max(0, height() - top)});
+    dialog_->arrange({0, 0, width(), height()});
     update_hints();
 }
 
@@ -50,6 +57,7 @@ void TerminalTabs::sync_window_title() {
 }
 
 bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
+    if (closing_window_ || dialog_->is_visible()) return false;
     auto tab = std::make_shared<TerminalWidget>();
     tab->arrange({0, 0, width(), std::max(0, height() - tab_bar_rect_.height)});
     tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: PTY error %d\n", code); });
@@ -58,45 +66,86 @@ bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::s
     tab->metrics_changed.connect([this] { update_hints(); });
     tab->process_exited.connect([this, view = tab.get()](int) {
         auto it = std::find_if(tabs_.begin(), tabs_.end(), [view](const auto &t) { return t.get() == view; });
-        if (it != tabs_.end()) close_tab(static_cast<int>(it - tabs_.begin()));
+        if (it != tabs_.end()) remove_tab(static_cast<int>(it - tabs_.begin()));
     });
     tab->shortcut.connect([this](KeyEvent &event, bool application) { shortcut(event, application); });
     tab->add_menu_action("New Tab", [this] { add_tab(); });
     tab->add_menu_action("Preferences", [this] { open_preferences(); });
     add_child(tab);
+    add_child(dialog_); // Keep the modal panel above every terminal.
     tabs_.push_back(tab);
     switch_tab(static_cast<int>(tabs_.size()) - 1);
     arrange(bounds());
     return true;
 }
 
-void TerminalTabs::close_tab(int index) {
+void TerminalTabs::close_window() {
+    request_close(nullptr);
+}
+
+void TerminalTabs::request_close(Tab target, const Review &approved) {
+    if (closing_window_ || dialog_->is_visible()) return;
+    Review current;
+    std::vector<Tab> sessions;
+    bool confirm = false;
+    for (auto &tab : tabs_) {
+        if ((target && tab != target) || tab->closing()) continue;
+        auto state = tab->activity();
+        if (state.at_risk() && std::find(approved.begin(), approved.end(), state) == approved.end()) confirm = true;
+        sessions.push_back(tab);
+        current.push_back(std::move(state));
+    }
+    if (confirm) {
+        reviewed_tab_ = target;
+        if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
+        else previous_focus_.reset();
+        auto title = target ? "Close this tab?" : "Close all terminal tabs?";
+        dialog_->present(title, "Commands may still be running.\nClosing can lose unsaved work.",
+            target ? "Close Tab" : "Close All",
+            [this, single = bool(target), weak = reviewed_tab_, review = std::move(current)] {
+                auto tab = weak.lock();
+                if (single && (!tab || tab->parent() != this)) return;
+                request_close(tab, review);
+            });
+        return;
+    }
+    // Commit only after every live session has passed the same review.
+    if (!target) closing_window_ = true;
+    for (size_t i = 0; i < sessions.size(); ++i) sessions[i]->request_close(std::move(current[i]));
+}
+
+void TerminalTabs::remove_tab(int index) {
     if (index < 0 || static_cast<size_t>(index) >= tabs_.size()) return;
+    bool dismiss = reviewed_tab_.lock() == tabs_[index];
     remove_child(tabs_[index]);
     tabs_.erase(tabs_.begin() + index);
+    tab_hits_.clear();
     if (tabs_.empty()) {
+        dialog_->dismiss();
         Application::instance()->quit(0);
         return;
     }
     switch_tab(active_tab_ - (index < active_tab_));
+    if (dismiss) dialog_->dismiss();
     arrange(bounds());
 }
 
 void TerminalTabs::switch_tab(int index) {
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) tabs_[i]->set_visible(static_cast<int>(i) == active_tab_);
-    tabs_[active_tab_]->set_focus();
+    if (!dialog_->is_visible()) tabs_[active_tab_]->set_focus();
     sync_window_title();
     update_hints();
     update();
 }
 
 void TerminalTabs::shortcut(KeyEvent &event, bool application) {
+    if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
     const auto sym = event.keysym();
     const auto mods = event.modifiers();
     if (mods.ctrl && mods.shift) {
         if (sym == XK_T || sym == XK_t) add_tab();
-        else if (sym == XK_W || sym == XK_w) close_tab(active_tab_);
+        else if (sym == XK_W || sym == XK_w) request_close(tabs_[active_tab_]);
         else if (sym == XK_P || sym == XK_p) open_preferences();
         else if (sym == XK_Tab || sym == XK_ISO_Left_Tab)
             switch_tab((active_tab_ + tabs_.size() - 1) % tabs_.size());
@@ -183,9 +232,8 @@ void TerminalTabs::on_paint(Painter &painter) {
 }
 
 void TerminalTabs::on_mouse_down(MouseEvent &event) {
-    if (tabs_.empty()) return;
+    if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
     auto tab = tabs_[active_tab_];
-    tab->set_focus();
     if (tab_bar_visible() && tab_bar_rect_.contains(event.pos()) && event.button() == MouseButton::Left) {
         if (new_tab_btn_.contains(event.pos())) { add_tab(); return; }
         if (find_btn_.contains(event.pos())) { tab->toggle_search(); return; }
@@ -195,7 +243,7 @@ void TerminalTabs::on_mouse_down(MouseEvent &event) {
         if (prefs_btn_.contains(event.pos())) { open_preferences(); return; }
         for (size_t i = 0; i < tab_hits_.size(); ++i) {
             if (tab_hits_[i].close_box.contains(event.pos())) {
-                close_tab(static_cast<int>(i));
+                request_close(tabs_[i]);
                 return;
             }
             if (tab_hits_[i].box.contains(event.pos())) {

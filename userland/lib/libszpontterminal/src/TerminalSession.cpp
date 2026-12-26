@@ -1,17 +1,21 @@
 #include <SzpontTerminal/TerminalSession.hpp>
 #include <SzpontSession/session_settings.h>
 #include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/App/Application.hpp>
 #include <wctype.h>
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
 #include <pty.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -75,7 +79,7 @@ TerminalSession::TerminalSession() {
 }
 
 TerminalSession::~TerminalSession() {
-    close_session();
+    detach();
 }
 
 void TerminalSession::reset_attributes() {
@@ -111,7 +115,7 @@ void TerminalSession::reset_terminal() {
 bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
                             const std::vector<std::string> &exec_args,
                             const std::string &custom_title) {
-    close_session();
+    detach();
     cols_ = std::clamp(cols, 16, 256);
     rows_ = std::clamp(rows, 4, 128);
     reset_terminal();
@@ -214,6 +218,8 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     write_failed_ = false;
     master_fd_ = master;
     child_pid_ = pid;
+    direct_command_ = !exec_args.empty();
+    hung_up_ = false;
     alive_ = true;
 
     if (!custom_title.empty()) {
@@ -229,31 +235,110 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     return true;
 }
 
+TerminalSession::Activity TerminalSession::activity() const {
+    Activity state;
+    if (!alive_ || child_pid_ <= 1) return state;
+    state.leader = child_pid_;
+    state.command = direct_command_;
+    state.alternate = alt_screen_;
+    if (ioctl(master_fd_, TIOCGPGRP, &state.foreground) < 0 || state.foreground <= 1)
+        state.uncertain = true;
+
+    // getprocs is capped at 128 entries. Include stopped jobs and jobs
+    // sharing the shell's process group, but exclude other PTYs and daemons.
+    proc_info_t entries[128];
+    int count = getprocs(entries, std::size(entries));
+    if (count <= 0 || count == static_cast<int>(std::size(entries))) state.uncertain = true;
+    for (int i = 0; i < count; ++i) {
+        auto &p = entries[i];
+        if (p.pid <= 1 || p.pid == child_pid_ || (p.state != 0 && p.state != 4)) continue;
+        if (getsid(p.pid) == child_pid_) state.jobs.push_back(p.pid);
+    }
+    if (state.foreground > 1 && state.foreground != child_pid_ &&
+        getsid(state.foreground) == child_pid_ && getpgid(state.foreground) == state.foreground &&
+        std::find(state.jobs.begin(), state.jobs.end(), state.foreground) == state.jobs.end())
+        state.jobs.push_back(state.foreground);
+    std::sort(state.jobs.begin(), state.jobs.end());
+    return state;
+}
+
+struct TerminalSession::Shutdown {
+    using Clock = std::chrono::steady_clock;
+    Activity targets;
+    Clock::time_point next{};
+    int stage{}, status{-1};
+    bool reaped{};
+
+    bool advance() {
+        if (!reaped) {
+            int result = 0;
+            pid_t pid = waitpid(targets.leader, &result, WNOHANG);
+            if (pid == targets.leader) {
+                reaped = true;
+                status = result;
+            } else if (pid < 0) {
+                if (errno != ECHILD) return false;
+                reaped = true;
+                return true; // An embedding host took ownership.
+            }
+        }
+        if (stage == 3) return reaped; // Keep polling waitpid after SIGKILL.
+        if (reaped && (targets.jobs.empty() || stage == 0)) return true;
+        auto now = Clock::now();
+        if (now < next) return false;
+        int sig = stage == 0 ? SIGHUP : stage == 1 ? SIGTERM : SIGKILL;
+        // Never use an ioctl result as a negative kill target. Revalidate
+        // each member even when the shell exited before its jobs did.
+        auto &jobs = targets.jobs;
+        jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](pid_t pid) {
+            return pid <= 1 || pid == targets.leader || getsid(pid) != targets.leader || kill(pid, sig) < 0;
+        }), jobs.end());
+        if (!reaped) kill(targets.leader, sig); // waitpid just verified our child
+        next = now + std::chrono::milliseconds(stage == 0 ? 250 : 500);
+        ++stage;
+        return reaped && (jobs.empty() || stage == 3);
+    }
+
+    static void resume(std::shared_ptr<Shutdown> task) {
+        if (task->advance()) return;
+        if (auto *app = SzpontUI::Application::instance()) {
+            app->set_timeout(50, [task] { resume(task); });
+            return;
+        }
+        // A headless owner may destroy a session without a UI dispatcher.
+        auto *pending = new Shutdown(std::move(*task));
+        pthread_t worker;
+        auto finish = [](void *arg) -> void * {
+            std::unique_ptr<Shutdown> job(static_cast<Shutdown *>(arg));
+            while (!job->advance()) usleep(50000);
+            return nullptr;
+        };
+        if (pthread_create(&worker, nullptr, finish, pending) == 0) pthread_detach(worker);
+        else finish(pending);
+    }
+};
+
 void TerminalSession::close_session() {
+    if (!alive_ || child_pid_ <= 1 || closing()) return;
+    begin_close(activity());
+}
+
+void TerminalSession::begin_close(Activity targets) {
     pending_input_.clear();
     input_offset_ = 0;
-    if (master_fd_ >= 0) {
-        close(master_fd_);
-        master_fd_ = -1;
-    }
-    if (child_pid_ > 1) {
-        kill(-child_pid_, SIGHUP);
-        kill(-child_pid_, SIGTERM);
-        for (int i = 0; i < 4; ++i) {
-            int st = 0;
-            if (waitpid(child_pid_, &st, WNOHANG) == child_pid_) {
-                child_pid_ = -1;
-                break;
-            }
-            usleep(5000);
-        }
-        if (child_pid_ > 1) {
-            kill(-child_pid_, SIGKILL);
-            waitpid(child_pid_, nullptr, WNOHANG);
-            child_pid_ = -1;
-        }
-    }
+    shutdown_ = std::make_shared<Shutdown>();
+    shutdown_->targets = std::move(targets);
+    // Start immediately, but deliver completion only from check_exited so
+    // committing a multi-tab review cannot invalidate its own iterator.
+    shutdown_->advance();
+}
+
+void TerminalSession::detach() {
+    close_session();
+    if (master_fd_ >= 0) close(master_fd_);
+    master_fd_ = child_pid_ = -1;
     alive_ = false;
+    if (shutdown_) Shutdown::resume(std::move(shutdown_));
 }
 
 void TerminalSession::feed(std::string_view bytes) {
@@ -276,7 +361,8 @@ bool TerminalSession::read_pty() {
             eof_or_err = true;
             break;
         } else {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
             // A closed slave may report EIO rather than EOF.
             if (errno != EIO && on_pty_error) on_pty_error(errno);
             eof_or_err = true;
@@ -290,7 +376,10 @@ bool TerminalSession::read_pty() {
     }
     flush_input(); // POLLOUT can arrive without any terminal output.
     if (read_any && on_dirty) on_dirty();
-    if (eof_or_err && alive_ && on_hangup) on_hangup();
+    if (eof_or_err && alive_ && !hung_up_) {
+        hung_up_ = true;
+        if (on_hangup) on_hangup();
+    }
     return read_any;
 }
 
@@ -298,14 +387,26 @@ bool TerminalSession::check_exited() {
     if (!alive_ || child_pid_ <= 1) return !alive_;
     flush_input(); // Also retry a blocked paste when the child produces no output.
     int status = 0;
-    pid_t res = waitpid(child_pid_, &status, WNOHANG);
+    pid_t res;
+    if (shutdown_) {
+        if (!shutdown_->advance()) return false;
+        status = shutdown_->status;
+        res = child_pid_;
+        shutdown_.reset();
+    } else res = waitpid(child_pid_, &status, WNOHANG);
     // An embedding application may already have reaped this child.
     if (res == child_pid_ || (res < 0 && errno == ECHILD)) {
         child_pid_ = -1;
-        alive_ = false;
+        // Keep start() busy through final title, output and error callbacks.
         if (res < 0) status = -1;
-        else read_pty(); // Drain final output if the timer ran before the fd callback.
+        read_pty(); // Drain final output even if the embedding host reaped first.
+        if (master_fd_ >= 0) {
+            if (!hung_up_ && on_hangup) on_hangup();
+            close(master_fd_);
+            master_fd_ = -1;
+        }
         if (!pending_input_.empty() && on_input_error) on_input_error(EIO);
+        alive_ = false;
         if (auto callback = on_closed) callback(status);
         return true;
     }
@@ -362,7 +463,7 @@ void TerminalSession::paste(std::string_view text) {
 }
 
 void TerminalSession::enqueue_input(std::string_view data, bool bracketed) {
-    if (!alive_ || master_fd_ < 0 || data.empty()) return;
+    if (!alive_ || child_pid_ <= 1 || closing() || master_fd_ < 0 || data.empty()) return;
     constexpr size_t limit = 16 * 1024 * 1024;
     constexpr std::string_view begin = "\033[200~", end = "\033[201~";
     size_t framing = bracketed ? begin.size() + end.size() : 0;

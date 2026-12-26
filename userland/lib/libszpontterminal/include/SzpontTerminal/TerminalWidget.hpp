@@ -19,6 +19,9 @@ public:
     ~TerminalWidget() override;
 
     bool start(const std::vector<std::string> &command = {}, const std::string &title = {});
+    TerminalSession::Activity activity() const { return state_.session->activity(); }
+    bool closing() const { return state_.session->closing(); }
+    void request_close(TerminalSession::Activity reviewed);
     void set_preview(const TerminalProfile &draft, std::string_view sample);
     const std::string &title() const { return state_.session->title(); }
     bool search_open() const { return search_open_; }

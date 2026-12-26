@@ -122,6 +122,14 @@ TerminalWidget::~TerminalWidget() {
     stop_events();
 }
 
+void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
+    auto session = state_.session;
+    if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
+    session->begin_close(std::move(reviewed));
+    X11Backend::instance().cancel_pastes(session.get());
+    if (auto *app = Application::instance()) app->watch_writable(session->master_fd(), false);
+}
+
 void TerminalWidget::stop_events() {
     auto &session = *state_.session;
     if (auto *app = Application::instance()) {
@@ -133,7 +141,6 @@ void TerminalWidget::stop_events() {
     }
     blink_timer_ = child_timer_ = bell_timer_ = 0;
     bell_flash_ = false;
-    session.close_session();
 }
 
 void TerminalWidget::start_blink() {
@@ -444,14 +451,14 @@ void TerminalWidget::copy_selection() {
 }
 
 void TerminalWidget::paste_clipboard() {
-    if (mode_ == Mode::Preview || !window()) return;
+    if (mode_ == Mode::Preview || !window() || closing()) return;
     auto session = state_.session;
     std::weak_ptr<TerminalSession> weak = session;
     X11Backend::instance().paste_text(window()->backend_handle(),
         [weak, widget = weak_from_this(), framed = session->bracketed_paste()](X11Backend::PasteResult text) {
             auto self = std::dynamic_pointer_cast<TerminalWidget>(widget.lock());
             auto s = weak.lock();
-            if (!self || !s || !s->alive()) return;
+            if (!self || !s || !s->alive() || s->closing() || self->state_.session != s) return;
             if (!text) self->show_toast("Paste failed (clipboard limit: 8 MiB)");
             else if (framed != s->bracketed_paste()) self->show_toast("Paste cancelled: terminal mode changed");
             else s->paste(*text);

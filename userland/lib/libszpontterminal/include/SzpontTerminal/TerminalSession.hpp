@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <sys/types.h>
@@ -62,7 +63,23 @@ public:
     bool spawn(int cols, int rows, const std::string &shell_path,
                const std::vector<std::string> &exec_args = {},
                const std::string &custom_title = {});
+    struct Activity {
+        pid_t leader{-1}, foreground{-1};
+        bool command{}, uncertain{}, alternate{};
+        std::vector<pid_t> jobs;
+        bool at_risk() const {
+            return command || uncertain || alternate || foreground != leader || !jobs.empty();
+        }
+        bool operator==(const Activity &other) const {
+            return leader == other.leader && foreground == other.foreground &&
+                   command == other.command && uncertain == other.uncertain &&
+                   alternate == other.alternate && jobs == other.jobs;
+        }
+    };
+    Activity activity() const;
+    // Continue dispatching read_pty/check_exited until on_closed.
     void close_session();
+    bool closing() const { return bool(shutdown_); }
 
     TerminalSession(const TerminalSession &) = delete;
     TerminalSession &operator=(const TerminalSession &) = delete;
@@ -119,6 +136,8 @@ public:
     std::function<void(int)> on_input_error;
 
 private:
+    friend class TerminalWidget;
+    void begin_close(Activity targets);
     enum class ParserState { Normal, Esc, Intermediate, Csi, IgnoreCsi, String, StringEsc };
 
     void reset_terminal();
@@ -157,6 +176,11 @@ private:
     int master_fd_{-1};
     pid_t child_pid_{-1};
     bool alive_{false};
+    bool direct_command_{};
+    bool hung_up_{};
+    struct Shutdown;
+    std::shared_ptr<Shutdown> shutdown_;
+    void detach();
 
     int cols_{96};
     int rows_{28};

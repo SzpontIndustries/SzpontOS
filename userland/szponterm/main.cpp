@@ -17,6 +17,7 @@ int main(int argc, char *argv[]) {
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
     signal(SIGTSTP, SIG_IGN);
+    signal(SIGCHLD, SIG_DFL);
 
     std::string disp_name;
     std::string custom_title;
@@ -50,9 +51,13 @@ int main(int argc, char *argv[]) {
     auto window = std::make_shared<Window>(Size{init_w, init_h},
                                            custom_title.empty() ? "SzponTerm" : custom_title);
     window->set_app_id("szponterm");
-    window->on_close.connect([&app] { app.quit(0); });
-
     auto terminal = std::make_shared<SzponTerm::TerminalTabs>(*window);
+    // Desktop logout also negotiates through WM_DELETE_WINDOW. Keep the
+    // window registered until the last PTY has drained and been reaped.
+    window->set_close_guard([terminal] {
+        terminal->close_window();
+        return false;
+    });
     window->set_root_widget(terminal);
     if (!terminal->add_tab(exec_cmd, custom_title)) return 1;
     window->show();
