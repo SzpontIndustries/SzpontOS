@@ -13,6 +13,8 @@ public:
     TextArea();
     const std::string &text() const { return text_; }
     void set_text(std::string text);
+    bool word_wrap() const { return wrap_; }
+    void set_word_wrap(bool enabled);
     bool find_next(std::string_view query);
     void set_search(std::string_view query, bool match_case);
     bool limit_to_selection(bool enabled);
@@ -55,19 +57,28 @@ private:
     void index_matches();
     void publish_primary();
     void request_paste(bool primary);
-    void move(size_t position, bool extend);
-    void index_document();
+    void move(size_t position, bool extend, bool upstream = false);
+    void move_to_row(size_t row, size_t column, bool extend);
+    void move_to_point(Point point, bool extend);
+    void ensure_layout();
+    size_t next_row(size_t start) const;
+    void reflow_edit(size_t from, size_t to, size_t inserted);
+    const std::vector<size_t> &rows() const { return wrap_ ? wrapped_ : lines_; }
+    size_t cursor_row() const;
+    size_t row_end(size_t row) const;
     void reveal_cursor();
     size_t line_end(size_t row) const;
-    size_t at_column(size_t row, size_t column) const;
-    size_t col_from(size_t row, size_t pos) const;
-    size_t hit(Point point) const;
+    size_t at_column(size_t start, size_t end, size_t column) const;
+    size_t col_from(size_t start, size_t pos) const;
     int line_height() const;
     int column_width() const;
     size_t visible_rows() const;
 
     std::string text_;
     std::vector<size_t> lines_{0};
+    std::vector<size_t> wrapped_;
+    size_t wrap_columns_{0}, page_rows_{0}, preferred_column_{std::string::npos};
+    bool wrap_{false}, upstream_{false}; // Prefer the preceding row at a soft break.
     std::vector<Edit> undo_, redo_;
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
     bool dragging_{false};

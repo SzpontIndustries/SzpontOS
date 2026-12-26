@@ -56,7 +56,7 @@ class Editor final : public Widget {
 public:
     explicit Editor(EditorWindow &window) : Widget("Editor"), window_(window) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 open_, reload_, save_, save_as_, undo_, redo_, find_, keep_, copy_, query_, previous_, next_,
+                 open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  text_, dialog_}) add_child(item);
         save_->set_style(ButtonStyle::Primary);
@@ -87,6 +87,7 @@ public:
         undo_->on_click.connect([this]() { text_->undo(); });
         redo_->on_click.connect([this]() { text_->redo(); });
         find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
+        wrap_->on_click.connect([this]() { toggle_wrap(); focus_editor(); });
         previous_->on_click.connect([this]() { navigate(true); });
         next_->on_click.connect([this]() { navigate(false); });
         query_->on_return_pressed.connect([this](const std::string &) { navigate(false); });
@@ -230,6 +231,11 @@ public:
         return window_.focused_widget() == text_.get();
     }
 
+    void toggle_wrap() {
+        text_->set_word_wrap(!text_->word_wrap());
+        wrap_->set_accent(text_->word_wrap());
+    }
+
     void shortcut(KeyEvent &event) {
         const auto key = event.keysym();
         if (key == XK_Escape) {
@@ -239,6 +245,11 @@ public:
             return;
         }
         if (modal() || closing_) return;
+        if (key == XK_F6) {
+            toggle_wrap();
+            event.accept();
+            return;
+        }
         if (key == XK_F3) {
             if (!query_->is_visible()) show_search(true);
             navigate(event.modifiers().shift);
@@ -265,8 +276,8 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {open_, reload_, save_, save_as_, undo_, redo_, find_}) {
-            int w = button == save_as_ ? ui_px(96) : ui_px(72);
+        for (auto &button : {open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_}) {
+            int w = button == save_as_ || button == wrap_ ? ui_px(96) : ui_px(72);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
             left += w + gap;
@@ -797,6 +808,7 @@ private:
     std::shared_ptr<Button> undo_{std::make_shared<Button>("Undo")};
     std::shared_ptr<Button> redo_{std::make_shared<Button>("Redo")};
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
+    std::shared_ptr<Button> wrap_{std::make_shared<Button>("Wrap (F6)")};
     std::shared_ptr<TextBox> destination_{std::make_shared<TextBox>()};
     std::shared_ptr<Button> go_{std::make_shared<Button>("Go to")};
     std::shared_ptr<Button> cancel_go_{std::make_shared<Button>("Cancel")};

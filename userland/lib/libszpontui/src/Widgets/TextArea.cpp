@@ -20,51 +20,151 @@ void TextArea::set_text(std::string contents) {
     undo_.clear();
     redo_.clear();
     cursor_ = anchor_ = first_row_ = first_column_ = 0;
-    index_document();
+    upstream_ = false;
+    preferred_column_ = std::string::npos;
+    index_matches();
+    lines_.assign(1, 0);
+    for (size_t i = 0; i < text_.size(); ++i)
+        if (text_[i] == '\n') lines_.push_back(i + 1);
+    wrapped_.clear();
+    ensure_layout();
     update();
     on_changed();
     on_cursor();
 }
 
-void TextArea::index_document() {
-    // Rebuild both indexes for this revision before notifying observers.
-    index_matches();
-    lines_.assign(1, 0);
-    for (size_t i = 0; i < text_.size(); ++i)
-        if (text_[i] == '\n') lines_.push_back(i + 1);
+static size_t row_at(const std::vector<size_t> &starts, size_t position) {
+    return std::upper_bound(starts.begin(), starts.end(), position) - starts.begin() - 1;
+}
+
+static size_t advance_column(char c, size_t column) {
+    return column + (c == '\t' ? 4 - column % 4 : 1);
+}
+
+void TextArea::set_word_wrap(bool enabled) {
+    if (enabled == wrap_) return;
+    first_row_ = row_at(lines_, rows()[first_row_]);
+    wrap_ = enabled;
+    wrapped_.clear();
+    upstream_ = false;
+    preferred_column_ = std::string::npos;
+    ensure_layout();
+    reveal_cursor();
+    update();
+}
+
+size_t TextArea::next_row(size_t start) const {
+    size_t column = 0, boundary = start;
+    for (size_t i = start; i < text_.size();) {
+        const char c = text_[i];
+        if (c == '\n') return i + 1;
+        column = advance_column(c, column);
+        // Even a tab wider than the viewport must consume one character.
+        if (column > wrap_columns_ && i != start)
+            return boundary > start ? boundary : i;
+        i = Utf8::next(text_, i);
+        if (c == ' ' || c == '\t' || c == '-') boundary = i;
+    }
+    return text_.size() + 1;
+}
+
+void TextArea::ensure_layout() {
+    const size_t columns = std::max(1, (width() - 2 * ui_px(9) - ui_px(2)) / column_width());
+    const size_t page = visible_rows();
+    if (columns == wrap_columns_ && page == page_rows_ && (!wrap_ || !wrapped_.empty())) return;
+    const auto &old = wrapped_.empty() ? lines_ : wrapped_;
+    const size_t top = old[first_row_], caret = wrapped_.empty() ? line() : cursor_row();
+    const bool tracking = caret >= first_row_ && caret < first_row_ + page_rows_;
+    if (wrap_ && (wrapped_.empty() || columns != wrap_columns_)) {
+        wrap_columns_ = columns;
+        wrapped_.clear();
+        for (size_t i = 0; i <= text_.size(); i = next_row(i)) wrapped_.push_back(i);
+        first_row_ = row_at(wrapped_, top);
+        first_column_ = 0;
+        preferred_column_ = std::string::npos;
+    }
+    wrap_columns_ = columns;
+    page_rows_ = page;
+    first_row_ = std::min(first_row_, rows().size() > page ? rows().size() - page : 0);
+    if (tracking) reveal_cursor();
+}
+
+// Replace only changed starts, translating the untouched suffix by the byte delta.
+static void splice_starts(std::vector<size_t> &starts, size_t first, size_t last,
+                          const std::vector<size_t> &added, size_t removed, size_t inserted) {
+    if (removed != inserted)
+        for (size_t i = last; i < starts.size(); ++i) starts[i] = starts[i] - removed + inserted;
+    if (last - first == added.size()) {
+        std::copy(added.begin(), added.end(), starts.begin() + first);
+    } else {
+        starts.erase(starts.begin() + first, starts.begin() + last);
+        starts.insert(starts.begin() + first, added.begin(), added.end());
+    }
+}
+
+void TextArea::reflow_edit(size_t from, size_t to, size_t inserted) {
+    std::vector<size_t> added;
+    for (size_t i = from; i < from + inserted; ++i)
+        if (text_[i] == '\n') added.push_back(i + 1);
+    splice_starts(lines_, row_at(lines_, from) + 1, row_at(lines_, to) + 1, added, to - from, inserted);
+    if (!wrap_) return;
+
+    // A word break can depend on the first overflowing character, even
+    // when that character ended up two short rows beyond the break.
+    size_t lookback = from;
+    for (size_t n = 0; n < wrap_columns_ && lookback && text_[lookback - 1] != '\n'; ++n)
+        lookback = Utf8::previous(text_, lookback);
+    size_t first = row_at(wrapped_, lookback);
+    size_t last = row_at(wrapped_, to) + 1;
+    added.clear();
+    for (size_t i = next_row(wrapped_[first]); ; i = next_row(i)) {
+        while (last < wrapped_.size() && wrapped_[last] - (to - from) + inserted < i) ++last;
+        if (i > text_.size() || (last < wrapped_.size() && wrapped_[last] - (to - from) + inserted == i)) break;
+        added.push_back(i);
+    }
+    splice_starts(wrapped_, first + 1, last, added, to - from, inserted);
 }
 
 size_t TextArea::line() const {
-    return static_cast<size_t>(std::upper_bound(lines_.begin(), lines_.end(), cursor_) - lines_.begin() - 1);
+    return row_at(lines_, cursor_);
+}
+
+size_t TextArea::cursor_row() const {
+    size_t row = row_at(rows(), cursor_);
+    return upstream_ && row && row_end(row - 1) == cursor_ ? row - 1 : row;
+}
+
+size_t TextArea::row_end(size_t row) const {
+    if (row + 1 == rows().size()) return text_.size();
+    size_t next = rows()[row + 1];
+    return next - (text_[next - 1] == '\n');
 }
 
 size_t TextArea::line_end(size_t row) const {
     return row + 1 < lines_.size() ? lines_[row + 1] - 1 : text_.size();
 }
 
-size_t TextArea::col_from(size_t row, size_t pos) const {
+size_t TextArea::col_from(size_t start, size_t pos) const {
     size_t column = 0;
-    auto stop = std::min(pos, line_end(row));
-    for (size_t i = lines_[row]; i < stop; i = Utf8::next(text_, i)) {
-        column += text_[i] == '\t' ? 4 - column % 4 : 1;
-    }
+    for (size_t i = start; i < pos; i = Utf8::next(text_, i))
+        column = advance_column(text_[i], column);
     return column;
 }
 
-size_t TextArea::column() const { return col_from(line(), cursor_); }
+size_t TextArea::column() const { return col_from(lines_[line()], cursor_); }
 
 bool TextArea::set_cursor(size_t row, size_t column) {
     if (row >= lines_.size()) return false;
-    const size_t position = at_column(row, column);
-    if (position == line_end(row) && col_from(row, position) < column) return false;
+    const size_t position = at_column(lines_[row], line_end(row), column);
+    if (position == line_end(row) && col_from(lines_[row], position) < column) return false;
     move(position, false);
     return true;
 }
 
-size_t TextArea::at_column(size_t row, size_t target) const {
-    size_t column = 0, index = lines_[row], end = line_end(row);
+size_t TextArea::at_column(size_t index, size_t end, size_t target) const {
+    size_t column = 0;
     while (index < end && column < target) {
-        size_t next = column + (text_[index] == '\t' ? 4 - column % 4 : 1);
+        size_t next = advance_column(text_[index], column);
         if (next > target) break;
         column = next;
         index = Utf8::next(text_, index);
@@ -81,23 +181,34 @@ int TextArea::column_width() const {
 }
 
 size_t TextArea::visible_rows() const {
-    return static_cast<size_t>(std::max(1, (height() - ui_px(14)) / line_height()));
+    return static_cast<size_t>(std::max(1, (height() - 2 * ui_px(7)) / line_height()));
 }
 
 void TextArea::reveal_cursor() {
-    size_t row = line(), col = column();
-    auto count = visible_rows();
-    auto columns = static_cast<size_t>(std::max(1, (width() - ui_px(24)) / column_width()));
+    size_t row = cursor_row();
+    auto count = page_rows_;
     if (row < first_row_) first_row_ = row;
     if (row >= first_row_ + count) first_row_ = row - count + 1;
+    if (wrap_) {
+        first_column_ = 0;
+        if (anchor_ < cursor_ && current_match()) {
+            size_t start = row_at(rows(), anchor_);
+            if (row - start < count) first_row_ = std::min(first_row_, start);
+        }
+        return;
+    }
+    auto col = column();
     if (col < first_column_) first_column_ = col;
-    if (col >= first_column_ + columns) first_column_ = col - columns + 1;
+    if (col > first_column_ + wrap_columns_) first_column_ = col - wrap_columns_;
 }
 
-void TextArea::move(size_t position, bool extend) {
+void TextArea::move(size_t position, bool extend, bool upstream) {
     cursor_ = std::min(text_.size(), position);
+    upstream_ = upstream;
+    preferred_column_ = std::string::npos;
     if (!extend) anchor_ = cursor_;
     else if (!dragging_) publish_primary();
+    ensure_layout();
     reveal_cursor();
     update();
     on_cursor();
@@ -112,9 +223,12 @@ void TextArea::replace(size_t from, size_t to, std::string_view contents) {
         if (from <= scope_end_)
             scope_end_ = std::max(scope_end_, to) - (to - from) + contents.size();
     }
+    ensure_layout();
     text_.replace(from, to - from, contents);
     ++edit_revision_;
-    index_document();
+    reflow_edit(from, to, contents.size());
+    first_row_ = std::min(first_row_, rows().size() - 1);
+    index_matches();
     move(from + contents.size(), false);
     on_changed();
 }
@@ -271,7 +385,7 @@ bool TextArea::navigate_match(bool backwards) {
         --it;
     } else if (it == matches_.end()) it = matches_.begin();
     anchor_ = *it;
-    move(anchor_ + query_.size(), true);
+    move(anchor_ + query_.size(), true, true);
     return true;
 }
 
@@ -310,6 +424,7 @@ size_t TextArea::replace_matches(std::string_view replacement, bool all) {
 }
 
 void TextArea::on_paint(Painter &painter) {
+    ensure_layout();
     auto &theme = current_theme();
     Rect area{0, 0, width(), height()};
     auto inner = area.shrunk_by({ui_px(7), ui_px(9)});
@@ -320,15 +435,17 @@ void TextArea::on_paint(Painter &painter) {
     auto sel_start = std::min(cursor_, anchor_), sel_end = std::max(cursor_, anchor_);
     painter.fill_rounded_rect(area, theme.corner_radius_input(), theme.control_bg());
     painter.push_clip(inner);
-    for (size_t row = first_row_, y = 0; row < lines_.size() && y < static_cast<size_t>(inner.height);
+    const size_t caret_row = cursor_row();
+    for (size_t row = first_row_, y = 0; row < rows().size() && y < static_cast<size_t>(inner.height);
          ++row, y += row_height) {
-        auto start = at_column(row, first_column_), end = at_column(row, last_col);
-        size_t visual_start = col_from(row, start), column = visual_start;
+        const size_t base = rows()[row], limit = row_end(row);
+        auto start = at_column(base, limit, first_column_), end = wrap_ ? limit : at_column(base, limit, last_col);
+        size_t visual_start = col_from(base, start), column = visual_start;
         std::string visible;
         for (auto i = start; i < end;) {
             auto next = Utf8::next(text_, i);
             if (text_[i] == '\t') {
-                size_t spaces = 4 - column % 4;
+                size_t spaces = advance_column('\t', column) - column;
                 visible.append(spaces, ' ');
                 column += spaces;
             } else if (text_[i] == '\r') {
@@ -343,14 +460,15 @@ void TextArea::on_paint(Painter &painter) {
         int text_x = inner.x + (static_cast<int>(visual_start) - static_cast<int>(first_column_)) * char_width;
         Rect row_rect{text_x, inner.y + static_cast<int>(y), inner.width + ui_px(24), row_height};
         if (sel_start < sel_end && sel_end > start && sel_start <= end) {
-            size_t a = sel_start <= start ? visual_start : col_from(row, sel_start);
-            size_t b = sel_end > end ? column + 1 : col_from(row, sel_end);
+            size_t a = sel_start <= start ? visual_start : col_from(base, sel_start);
+            size_t b = sel_end > end ? column + (text_[end] == '\n') : col_from(base, sel_end);
             painter.fill_rect({text_x + static_cast<int>(a - visual_start) * char_width, row_rect.y,
                                static_cast<int>(b - a) * char_width, row_height}, theme.surface_active());
         }
         painter.draw_text(row_rect, visible, terminal_font, theme.text_primary());
-        if (is_focused() && cursor_ >= lines_[row] && cursor_ <= line_end(row) && cursor_ >= start && cursor_ <= end) {
-            auto caret = col_from(row, cursor_);
+        if (is_focused() && row == caret_row && cursor_ >= start && cursor_ <= end) {
+            auto caret = col_from(base, cursor_);
+            if (wrap_) caret = std::min(caret, wrap_columns_);
             painter.fill_rect({text_x + static_cast<int>(caret - visual_start) * char_width,
                                row_rect.y + ui_px(2), ui_px(2), row_height - ui_px(4)}, theme.accent());
         }
@@ -360,17 +478,24 @@ void TextArea::on_paint(Painter &painter) {
                               is_focused() ? ui_px(2) : 1);
 }
 
-size_t TextArea::hit(Point point) const {
-    size_t row = std::min(lines_.size() - 1, first_row_ + std::max(0, point.y - ui_px(7)) / line_height());
+void TextArea::move_to_row(size_t row, size_t column, bool extend) {
+    size_t end = row_end(row);
+    size_t position = at_column(rows()[row], end, column);
+    move(position, extend, position == end);
+}
+
+void TextArea::move_to_point(Point point, bool extend) {
+    ensure_layout();
+    size_t row = std::min(rows().size() - 1, first_row_ + std::max(0, point.y - ui_px(7)) / line_height());
     int pitch = column_width();
     size_t col = first_column_ + std::max(0, point.x - ui_px(9) + pitch / 2) / pitch;
-    return at_column(row, col);
+    move_to_row(row, col, extend);
 }
 
 void TextArea::on_mouse_down(MouseEvent &event) {
     if (event.button() == MouseButton::Middle) {
         dragging_ = false;
-        move(hit(event.pos()), false);
+        move_to_point(event.pos(), false);
         request_paste(true);
         event.accept();
         return;
@@ -378,11 +503,11 @@ void TextArea::on_mouse_down(MouseEvent &event) {
     if (event.button() != MouseButton::Left) return;
     set_focus();
     dragging_ = true;
-    move(hit(event.pos()), event.modifiers().shift);
+    move_to_point(event.pos(), event.modifiers().shift);
 }
 
 void TextArea::on_mouse_move(MouseEvent &event) {
-    if (dragging_) move(hit(event.pos()), true);
+    if (dragging_) move_to_point(event.pos(), true);
 }
 
 void TextArea::on_mouse_up(MouseEvent &event) {
@@ -397,8 +522,9 @@ void TextArea::on_focus_out(Event &) {
 }
 
 void TextArea::on_mouse_wheel(MouseEvent &event) {
+    ensure_layout();
     long first = static_cast<long>(first_row_) + event.wheel() * 3;
-    long limit = static_cast<long>(lines_.size()) - static_cast<long>(visible_rows());
+    long limit = static_cast<long>(rows().size()) - static_cast<long>(page_rows_);
     first_row_ = static_cast<size_t>(std::clamp(first, 0L, std::max(0L, limit)));
     event.accept();
     update();
@@ -420,18 +546,25 @@ void TextArea::on_key_down(KeyEvent &event) {
             default: return;
         }
     } else {
-        const size_t row = line();
+        ensure_layout();
+        const size_t row = cursor_row();
         switch (key) {
             case XK_Left: move(!shift && cursor_ != anchor_ ? std::min(cursor_, anchor_) :
                                Utf8::previous(text_, cursor_), shift); break;
             case XK_Right: move(!shift && cursor_ != anchor_ ? std::max(cursor_, anchor_) :
                                 Utf8::next(text_, cursor_), shift); break;
-            case XK_Up: move(at_column(row ? row - 1 : 0, column()), shift); break;
-            case XK_Down: move(at_column(std::min(row + 1, lines_.size() - 1), column()), shift); break;
-            case XK_Page_Up: move(at_column(row > visible_rows() ? row - visible_rows() : 0, column()), shift); break;
-            case XK_Page_Down: move(at_column(std::min(row + visible_rows(), lines_.size() - 1), column()), shift); break;
-            case XK_Home: move(lines_[row], shift); break;
-            case XK_End: move(line_end(row), shift); break;
+            case XK_Up: case XK_Down: case XK_Page_Up: case XK_Page_Down: {
+                const size_t step = key == XK_Up || key == XK_Down ? 1 : page_rows_;
+                const size_t target = key == XK_Up || key == XK_Page_Up ? row - std::min(row, step)
+                                                                       : std::min(row + step, rows().size() - 1);
+                const size_t goal = preferred_column_ == std::string::npos ? col_from(rows()[row], cursor_)
+                                                                          : preferred_column_;
+                move_to_row(target, goal, shift);
+                preferred_column_ = goal;
+                break;
+            }
+            case XK_Home: move(rows()[row], shift); break;
+            case XK_End: move(row_end(row), shift, true); break;
             case XK_BackSpace:
                 if (anchor_ == cursor_) anchor_ = Utf8::previous(text_, cursor_);
                 replace_selection({});
