@@ -572,23 +572,8 @@ static void clear_crtc(void) {
     g_generation = 0;
 }
 
-/* Keep a separate hardware reference, even across last close if the
- * display stops responding. A confirmed console latch retires both pins. */
-static drm_dumb_bo_t *intel_front, *intel_pending;
-
-static int intel_restore(void) {
-    if (!g_intel) return 0;
-    if (i915_console_restore()) return -5;
-    spinlock_acquire(&g_drm_lock);
-    if (intel_front) drm_bo_unref_locked(intel_front);
-    if (intel_pending) drm_bo_unref_locked(intel_pending);
-    intel_front = intel_pending = NULL;
-    spinlock_release(&g_drm_lock);
-    return 0;
-}
-
 static int disable_crtc(void) {
-    if (intel_restore()) return -5;
+    if (g_intel && i915_console_restore()) return -5;
     if (g_virtual && virtio_gpu_is_active() && virtio_gpu_disable()) return -5;
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
@@ -620,17 +605,19 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
     uint32_t w = state->mode.hdisplay, h = state->mode.vdisplay;
     uint64_t generation = 0;
     int ret = 0;
+    bool dma_pending = false;
     if (g_virtual) {
         virtio_gpu_rect_t view = {state->x, state->y, w, h};
         ret = virtio_gpu_present(bo->kernel_virt, stride, view, bo->is_3d ? bo->hw_res_handle : 0,
                                  flip ? g_generation : 0, &generation);
     } else if (g_intel) {
-        if (intel_pending || !bo->i915_gtt_offset || fb->pitch > 16384 || (fb->pitch & 63)) {
-            ret = -22;
-        } else {
-            i915_flush_range(bo->kernel_virt, (size_t)fb->pitch * h);
-            ret = i915_present(bo->i915_gtt_offset, fb->pitch);
-        }
+        i915_device_t *dev = i915_get_device();
+        bool was_wedged = dev->bcs.wedged;
+        ret = i915_present(bo->i915_gtt_offset, fb->pitch);
+        /* Only a newly timed-out read can outlive this operation. The
+         * plane itself always scans driver-owned memory, even on rollback. */
+        dma_pending = !was_wedged && dev->bcs.wedged &&
+                      __atomic_load_n(&dev->bcs.reading, __ATOMIC_ACQUIRE) == bo->i915_gtt_offset;
     } else if (!framebuffer_is_available() || w > fb_get_width() || h > fb_get_height()) {
         ret = -5;
     } else if (!bo->is_direct_vram) {
@@ -642,14 +629,7 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
         g_generation = generation;
         g_master = file;
     }
-    if (g_intel && !ret) {
-        if (intel_front) drm_bo_unref_locked(intel_front);
-        intel_front = bo;
-    } else if (g_intel && !intel_pending && i915_get_device()->uncertain) {
-        intel_pending = bo;
-    } else {
-        drm_bo_unref_locked(bo);
-    }
+    if (!dma_pending) drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
     if (!ret && !flip) reset_timeline();
     if (!ret) fb_set_graphics_mode(true);
@@ -838,7 +818,7 @@ static int drm_bo_unref_locked(drm_dumb_bo_t *bo) {
             if (!released) return -5;
         }
         if (bo->is_gem_wrapper) {
-            if (i915_is_active()) {
+            if (bo->i915_gtt_offset) {
                 i915_device_t *idev = i915_get_device();
                 if (idev) {
                     i915_gem_destroy(idev, bo->handle);
@@ -848,7 +828,7 @@ static int drm_bo_unref_locked(drm_dumb_bo_t *bo) {
             return 0;
         }
 
-        if (bo->i915_gtt_offset && i915_is_active()) {
+        if (bo->i915_gtt_offset) {
             i915_device_t *idev = i915_get_device();
             if (idev) {
                 i915_gtt_unbind(idev, bo->i915_gtt_offset, bo->num_pages);
@@ -1093,19 +1073,7 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     const uint32_t *src = (const uint32_t *)bo->kernel_virt + g_crtc.y * stride + g_crtc.x;
     int ret = 0;
     if (g_intel) {
-        i915_device_t *dev = i915_get_device();
-        if (dev->bcs.wedged || bo != intel_front) ret = -5;
-        else {
-            if (dev->live != dev->shadow.offset) {
-                i915_flush_range(bo->kernel_virt, (size_t)fb->pitch * g_crtc.mode.vdisplay);
-            } else {
-                for (unsigned row = top; row < bottom; ++row)
-                    i915_flush_range((uint32_t *)bo->kernel_virt + row * stride + left, (right - left) * 4);
-            }
-            ret = i915_damage(bo->i915_gtt_offset, fb->pitch, left, top, right - left, bottom - top);
-            /* A timed-out DMA read may still own the source. Keep its pin. */
-            if (dev->bcs.wedged) return ret;
-        }
+        ret = i915_damage(bo->i915_gtt_offset, fb->pitch, left, top, right - left, bottom - top);
     } else if (!bo->is_direct_vram) {
         drm_blit_to_screen(src, stride, left - g_crtc.x, top - g_crtc.y, right - left, bottom - top);
     }
@@ -2476,7 +2444,7 @@ static int drm_ioctl_virtgpu_context_init(struct drm_virtgpu_context_init *args)
 
 static void release_display(file_descriptor_t *file) {
     if (g_master != file) return;
-    if (intel_restore()) klog_warn("i915: console restore timed out; keeping scanout pinned");
+    if (g_intel && i915_console_restore()) refresh_backend();
     g_master = NULL;
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
@@ -2752,11 +2720,11 @@ int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void 
         return -22;
 
     uint32_t handle = (uint32_t)(offset >> 12);
-    if (i915_is_active() && (uint64_t)offset >= 0x200000000ULL)
+    if (i915_get_device() && (uint64_t)offset >= 0x200000000ULL)
         handle = (uint32_t)(((uint64_t)offset - 0x200000000ULL) >> 16);
     spinlock_acquire(&g_drm_lock);
     drm_dumb_bo_t *bo = drm_find_bo(handle);
-    if (!bo || !bo->allocated || (g_intel && bo->mmap_offset != (uint64_t)offset)) {
+    if (!bo || !bo->allocated || ((g_intel || bo->i915_gtt_offset) && bo->mmap_offset != (uint64_t)offset)) {
         spinlock_release(&g_drm_lock);
         return -22;
     }

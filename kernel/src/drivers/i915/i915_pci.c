@@ -16,7 +16,7 @@
 static i915_device_t g_i915_dev;
 
 bool i915_is_active(void) {
-    return g_i915_dev.active;
+    return __atomic_load_n(&g_i915_dev.active, __ATOMIC_ACQUIRE);
 }
 
 i915_device_t *i915_get_device(void) {
@@ -63,7 +63,7 @@ void i915_pci_release(i915_device_t *dev) {
 
 bool i915_pci_probe(pci_device_t *p) {
     if (!p || p->vendor_id != INTEL_VENDOR_ID || p->class_code != 3 ||
-        !i915_is_ivybridge(p->device_id) || i915_is_active()) return false;
+        !i915_is_ivybridge(p->device_id) || i915_get_device()) return false;
     i915_device_t *dev = &g_i915_dev;
     memset(dev, 0, sizeof(*dev));
     spinlock_init(&dev->lock);

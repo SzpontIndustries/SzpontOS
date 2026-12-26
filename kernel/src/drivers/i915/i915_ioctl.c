@@ -68,7 +68,7 @@ static int i915_ioctl_getparam(i915_device_t *dev, struct drm_i915_getparam *par
 
 int i915_ioctl_dispatch(uint32_t cmd, void *arg) {
     i915_device_t *dev = i915_get_device();
-    if (!dev || !dev->active) return -19;
+    if (!dev || !i915_is_active()) return -19;
 
     switch (cmd) {
         case DRM_IOCTL_I915_GETPARAM: {

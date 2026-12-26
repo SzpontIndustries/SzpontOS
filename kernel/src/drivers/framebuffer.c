@@ -425,6 +425,19 @@ bool fb_is_graphics_mode(void) {
     return g_graphics_mode;
 }
 
+/* The Intel handoff uses cacheable RAM. A timed-out plane restore can
+ * leave either permanent surface visible until the next frame boundary. */
+static void flush_scanout_row(size_t offset, size_t bytes) {
+    uint32_t *line = g_fb_ptr + offset;
+    i915_device_t *dev = i915_get_device();
+    if (dev && !i915_is_active() && dev->uncertain && dev->console.cpu == g_fb_ptr &&
+        dev->shadow.cpu && !dev->bcs.wedged && offset * 4 + bytes <= dev->shadow.size) {
+        memcpy(dev->shadow.cpu + offset, line, bytes);
+        i915_flush_range(dev->shadow.cpu + offset, bytes);
+    }
+    i915_flush_range(line, bytes);
+}
+
 void fb_blit_from_buffer(const uint32_t *src, size_t src_pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
     if (!src || !g_fb_ptr)
         return;
@@ -440,6 +453,7 @@ void fb_blit_from_buffer(const uint32_t *src, size_t src_pitch_pixels, size_t ds
         const uint32_t *src_row = src + (dst_y + row) * src_pitch_pixels + dst_x;
         uint32_t *dst_row = g_fb_ptr + (dst_y + row) * g_fb_pitch_pixels + dst_x;
         memcpy(dst_row, src_row, copy_bytes);
+        if (g_fb_ptr == g_backbuffer) flush_scanout_row(dst_row - g_fb_ptr, copy_bytes);
     }
     __asm__ volatile("sfence" ::: "memory");
 }
@@ -482,7 +496,7 @@ static inline void fb_flush_rect(size_t x, size_t y, size_t w, size_t h) {
     size_t bytes = w * sizeof(uint32_t);
     for (size_t row = 0; row < h; row++) {
         size_t offset = (y + row) * g_fb_pitch_pixels + x;
-        if (g_fb_ptr == g_backbuffer) i915_flush_range(&g_fb_ptr[offset], bytes);
+        if (g_fb_ptr == g_backbuffer) flush_scanout_row(offset, bytes);
         else memcpy(&g_fb_ptr[offset], &g_backbuffer[offset], bytes);
     }
     __asm__ volatile("sfence" ::: "memory");

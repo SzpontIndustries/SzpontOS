@@ -3,6 +3,7 @@
 #include <drivers/framebuffer.h>
 #include <drivers/rtc.h>
 #include <kernel/kprint.h>
+#include <kernel/string.h>
 #include <sched/thread.h>
 
 #define PIPECONF 0x70008
@@ -26,7 +27,7 @@ static bool running(i915_device_t *dev) {
 
 bool i915_display_frame(uint32_t *frame) {
     i915_device_t *dev = i915_get_device();
-    if (!dev || !dev->active || !running(dev)) return false;
+    if (!dev || !i915_is_active() || !running(dev)) return false;
     *frame = i915_read32(PIPE_REG(FRAMECOUNT));
     return true;
 }
@@ -104,6 +105,61 @@ static bool latch(i915_device_t *dev, plane_t state) {
     return true;
 }
 
+static bool valid_surface(i915_device_t *dev, uint32_t offset, uint32_t pitch, size_t size) {
+    unsigned w = dev->mode.hdisplay, h = dev->mode.vdisplay;
+    uint64_t bytes = (uint64_t)pitch * h;
+    return w && h && w <= 4096 && h <= 4096 && pitch >= 4 * w && pitch <= 16384 &&
+           !(pitch & 63) && offset && !(offset & 4095) && offset >= dev->aperture_size &&
+           bytes <= size && (uint64_t)offset + bytes <= dev->gtt_total_size;
+}
+
+/* DRM holds the source reference across the entire KMS operation. Resolve
+ * only the base of an actual linear BO, never an arbitrary GGTT address. */
+static const uint32_t *source(i915_device_t *dev, uint32_t offset, uint32_t pitch) {
+    const uint32_t *pixels = NULL;
+    spinlock_acquire(&dev->lock);
+    for (unsigned i = 0; i < I915_MAX_BOS; ++i) {
+        i915_gem_bo_t *bo = dev->bos[i];
+        if (!bo || bo->gtt_offset != offset) continue;
+        if (bo->tiling_mode == I915_TILING_NONE && valid_surface(dev, offset, pitch, bo->size) &&
+            bo->num_pages >= ((size_t)pitch * dev->mode.vdisplay + 4095) / 4096)
+            pixels = bo->vaddr;
+        break;
+    }
+    spinlock_release(&dev->lock);
+    return pixels;
+}
+
+static bool valid_buffer(i915_device_t *dev, const i915_buffer_t *buf) {
+    return buf->cpu && valid_surface(dev, buf->offset, dev->pitch, buf->size);
+}
+
+static void copy_rect(i915_device_t *dev, i915_buffer_t *dst, const uint32_t *src,
+                      unsigned pitch, unsigned x, unsigned y, unsigned w, unsigned h) {
+    for (unsigned row = y; row < y + h; ++row) {
+        uint32_t *line = dst->cpu + row * (dev->pitch / 4) + x;
+        memcpy(line, src + row * (pitch / 4) + x, w * 4);
+        i915_flush_range(line, w * 4);
+    }
+}
+
+static void init_blitter(i915_device_t *dev, size_t bytes) {
+    if (!i915_buffer_alloc(dev, &dev->shadow, bytes, I915_CACHE_NONE) ||
+        !valid_buffer(dev, &dev->shadow)) return;
+    /* Check the actual copy command against a distinct background. Neither
+     * a false breadcrumb nor a late write can clobber the CPU console. */
+    if (i915_ring_init(dev) && !i915_fill(dev, dev->shadow.offset, FB_COLOR_WHITE) &&
+        !i915_copy(dev, dev->shadow.offset, dev->console.offset, dev->pitch,
+                   0, 0, dev->mode.hdisplay, dev->mode.vdisplay)) {
+        i915_flush_range(dev->shadow.cpu, bytes);
+        size_t last = (dev->mode.vdisplay - 1) * dev->pitch / 4 + dev->mode.hdisplay - 1;
+        if (dev->shadow.cpu[0] == FB_COLOR_BG && dev->shadow.cpu[last] == FB_COLOR_BG) return;
+    }
+    /* Never reuse the destination of a potentially outstanding command. */
+    dev->bcs.wedged = !i915_ring_stop(dev);
+    if (!dev->bcs.wedged) __atomic_store_n(&dev->bcs.reading, 0, __ATOMIC_RELEASE);
+}
+
 bool i915_display_init(i915_device_t *dev) {
     /* Firmware compression/fences require a separate modeset. Do not
      * repoint a compressed primary at a linear buffer. */
@@ -115,13 +171,12 @@ bool i915_display_init(i915_device_t *dev) {
     unsigned w = dev->mode.hdisplay, h = dev->mode.vdisplay;
     size_t bytes = dev->pitch * h;
     if (!i915_buffer_alloc(dev, &dev->console, bytes, I915_CACHE_NONE) ||
-        !i915_buffer_alloc(dev, &dev->shadow, bytes, I915_CACHE_NONE) || !i915_ring_init(dev)) return false;
-    /* Require real memory results in addition to the HW status breadcrumb. */
-    if (i915_fill(dev, dev->shadow.offset, FB_COLOR_BG) ||
-        i915_copy(dev, dev->console.offset, dev->shadow.offset, dev->pitch, 0, 0, w, h)) return false;
+        !valid_buffer(dev, &dev->console)) return false;
+    for (size_t i = 0; i < bytes / 4; ++i) dev->console.cpu[i] = FB_COLOR_BG;
     i915_flush_range(dev->console.cpu, bytes);
     if (dev->console.cpu[0] != FB_COLOR_BG || dev->console.cpu[(h - 1) * dev->pitch / 4 + w - 1] != FB_COLOR_BG)
         return false;
+    init_blitter(dev, bytes);
     if (!latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset})) {
         dev->uncertain = !latch(dev, old);
         return false;
@@ -130,34 +185,83 @@ bool i915_display_init(i915_device_t *dev) {
     return true;
 }
 
+static i915_buffer_t *front(i915_device_t *dev) {
+    if (dev->live == dev->console.offset) return &dev->console;
+    if (dev->live == dev->shadow.offset) return &dev->shadow;
+    return NULL;
+}
+
+/* Only the two permanent kernel buffers can be latched. Restore the last
+ * committed pixels to both possible surfaces before retiring hardware KMS.
+ * If the console latch can't be confirmed, software flushes mirror both. */
+static int retire_display(i915_device_t *dev) {
+    i915_buffer_t *old = front(dev);
+    if (old && valid_buffer(dev, old) && valid_buffer(dev, &dev->console) &&
+        valid_buffer(dev, &dev->shadow) && !dev->bcs.wedged) {
+        i915_buffer_t *other = old == &dev->console ? &dev->shadow : &dev->console;
+        copy_rect(dev, other, old->cpu, dev->pitch, 0, 0, dev->mode.hdisplay, dev->mode.vdisplay);
+    }
+    dev->uncertain = !valid_buffer(dev, &dev->console) ||
+                     !latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset});
+    __atomic_store_n(&dev->active, false, __ATOMIC_RELEASE);
+    klog_err("i915: scanout lost; switching to software framebuffer");
+    return -5;
+}
+
+static bool scanout_ready(i915_device_t *dev) {
+    i915_buffer_t *buf = front(dev);
+    return buf && valid_buffer(dev, buf) && dev->live_pitch == dev->pitch && !dev->uncertain &&
+           running(dev) && (i915_read32(PIPE_REG(SURFLIVE)) & ADDRESS) == dev->live;
+}
+
 int i915_present(uint32_t offset, uint32_t pitch) {
     i915_device_t *dev = i915_get_device();
-    if (!dev || !dev->active || !offset || (offset & 4095) || (pitch & 63) ||
-        pitch < dev->pitch || pitch > 16384 ||
-        (uint64_t)offset + pitch * dev->mode.vdisplay > dev->gtt_total_size) return -22;
-    plane_t previous = {dev->control, dev->live_pitch, 0, 0, dev->live};
-    if (latch(dev, (plane_t){dev->control, pitch, 0, 0, offset})) return 0;
-    dev->uncertain = !latch(dev, previous);
-    return -110;
+    if (!dev || !i915_is_active()) return -19;
+    const uint32_t *src = source(dev, offset, pitch);
+    if (!src) return -22;
+    if (!scanout_ready(dev)) return retire_display(dev);
+    unsigned w = dev->mode.hdisplay, h = dev->mode.vdisplay;
+    i915_buffer_t *dst = &dev->console;
+    bool copied = false;
+    if (front(dev) == &dev->console && valid_buffer(dev, &dev->shadow) && !dev->bcs.wedged) {
+        dst = &dev->shadow;
+        if (dev->bcs.programmed) {
+            i915_flush_range((void *)src, (size_t)pitch * h);
+            i915_flush_range(dst->cpu, (size_t)dev->pitch * h);
+            if (!i915_copy(dev, dst->offset, offset, pitch, 0, 0, w, h)) {
+                i915_flush_range(dst->cpu, (size_t)dev->pitch * h);
+                copied = true;
+            } else if (dev->bcs.wedged) {
+                dst = &dev->console;
+                klog_err("i915: BLT timeout; quarantining shadow and using CPU scanout");
+            }
+        }
+    }
+    if (!valid_buffer(dev, dst)) return retire_display(dev);
+    /* With a single safe buffer, finish every fallible step before writing. */
+    if (dst == front(dev) && !next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), dst->offset))
+        return retire_display(dev);
+    if (!copied) copy_rect(dev, dst, src, pitch, 0, 0, w, h);
+    if (dst == front(dev) || latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dst->offset})) return 0;
+    return retire_display(dev);
 }
 
 int i915_console_restore(void) {
     i915_device_t *dev = i915_get_device();
-    return i915_present(dev->console.offset, dev->pitch);
+    if (!dev || !i915_is_active()) return -19;
+    if (scanout_ready(dev) && valid_buffer(dev, &dev->console) && (front(dev) == &dev->console ||
+        latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}))) return 0;
+    return retire_display(dev);
 }
 
 int i915_damage(uint32_t offset, uint32_t pitch, unsigned x, unsigned y, unsigned w, unsigned h) {
     i915_device_t *dev = i915_get_device();
-    if (!offset || dev->uncertain) return -5;
-    /* First damage after a direct flip seeds the entire private frontbuffer.
-     * Subsequent DIRTYFB updates only touch the damaged rectangle. */
-    bool seed = dev->live != dev->shadow.offset;
-    if (seed) {
-        x = y = 0;
-        w = dev->mode.hdisplay;
-        h = dev->mode.vdisplay;
-    }
-    int ret = i915_copy(dev, dev->shadow.offset, offset, pitch, x, y, w, h);
-    if (ret || !seed) return ret;
-    return i915_present(dev->shadow.offset, dev->pitch);
+    if (!dev || !i915_is_active()) return -19;
+    if (!w || !h || x >= dev->mode.hdisplay || y >= dev->mode.vdisplay ||
+        w > dev->mode.hdisplay - x || h > dev->mode.vdisplay - y) return -22;
+    const uint32_t *src = source(dev, offset, pitch);
+    if (!src) return -22;
+    if (!scanout_ready(dev)) return retire_display(dev);
+    copy_rect(dev, front(dev), src, pitch, x, y, w, h);
+    return 0;
 }

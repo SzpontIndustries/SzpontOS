@@ -18,9 +18,10 @@ bool i915_init(pci_device_t *pci_dev) {
         i915_pci_release(dev);
         return false;
     }
-    dev->active = true;
-    klog_info("i915: %s, pipe %c, %s @ %u Hz, GGTT %lu MiB, BCS verified",
+    __atomic_store_n(&dev->active, true, __ATOMIC_RELEASE);
+    klog_info("i915: %s, pipe %c, %s @ %u Hz, GGTT %lu MiB, %s",
               dev->name, 'A' + dev->pipe, dev->mode.name, dev->mode.vrefresh,
-              dev->gtt_total_size >> 20);
+              dev->gtt_total_size >> 20,
+              dev->bcs.programmed && !dev->bcs.wedged ? "CPU + BLT" : "CPU scanout");
     return true;
 }
