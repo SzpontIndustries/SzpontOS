@@ -31,6 +31,8 @@
 #include <dirent.h>
 #include <termios.h>
 #include <sys/kd.h>
+#include <elf.h>
+#include <linux/szpont_block.h>
 #include "../login_session.h"
 #include "../install_session.h"
 #include "../account_store.h"
@@ -42,9 +44,34 @@
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
 static enum { POLICY_RESCUE, POLICY_LIVE, POLICY_INSTALLED } policy = POLICY_RESCUE;
 
-static bool is_boot_directory(const char *path) {
-    struct stat st;
-    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
+/* Refuse truncation and non-executable entry points before dirtying Ext2. */
+static identity_status_t inspect_elf(int fd, uint64_t size, bool init) {
+    Elf64_Ehdr h;
+    if (size < sizeof(h)) return IDENTITY_INVALID;
+    if (pread(fd, &h, sizeof(h), 0) != sizeof(h)) return IDENTITY_IO;
+    if (memcmp(h.e_ident, ELFMAG "\2\1\1", 7) || h.e_machine != EM_X86_64 ||
+        (h.e_type != ET_DYN && (!init || h.e_type != ET_EXEC)) || h.e_version != EV_CURRENT ||
+        h.e_ehsize != sizeof(h) || h.e_phentsize != sizeof(Elf64_Phdr) ||
+        h.e_phoff > size || h.e_phnum > (size - h.e_phoff) / sizeof(Elf64_Phdr)) return IDENTITY_INVALID;
+    bool executable = false, dynamic = false;
+    for (unsigned i = 0; i < h.e_phnum; ++i) {
+        Elf64_Phdr ph;
+        if (pread(fd, &ph, sizeof(ph), h.e_phoff + i * sizeof(ph)) != sizeof(ph)) return IDENTITY_IO;
+        if (ph.p_offset > size || ph.p_filesz > size - ph.p_offset) return IDENTITY_INVALID;
+        if (ph.p_type == PT_DYNAMIC && ph.p_filesz) dynamic = true;
+        if (ph.p_type != PT_LOAD) continue;
+        if (ph.p_filesz > ph.p_memsz || ph.p_vaddr > UINT64_MAX - ph.p_memsz) return IDENTITY_INVALID;
+        if ((ph.p_flags & PF_X) && h.e_entry >= ph.p_vaddr && h.e_entry - ph.p_vaddr < ph.p_filesz)
+            executable = true;
+    }
+    return (init ? executable : dynamic) ? IDENTITY_VALID : IDENTITY_INVALID;
+}
+
+static identity_status_t check_elf(const char *path, off_t size, bool init) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return IDENTITY_IO;
+    identity_status_t status = inspect_elf(fd, size, init);
+    return close(fd) ? IDENTITY_IO : status;
 }
 
 /* Only pass verified directory prefixes to lstat/readlink: following even
@@ -69,8 +96,8 @@ static bool valid_boot_library(const char *library, identity_status_t *failure) 
             if (S_ISLNK(st.st_mode)) break;
             if (!slash) {
                 bool valid = valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode) && S_ISREG(st.st_mode) && st.st_size > 0;
-                if (!valid) *failure = IDENTITY_INVALID;
-                return valid;
+                *failure = valid ? check_elf(path, st.st_size, false) : IDENTITY_INVALID;
+                return *failure == IDENTITY_VALID;
             }
             if (!valid_boot_directory_metadata(&st)) { *failure = IDENTITY_INVALID; return false; }
             *slash = '/';
@@ -105,14 +132,6 @@ static const char *identity_status_name(identity_status_t status) {
     }
 }
 
-static const char *invalid_install_path(install_identity_t id, identity_status_t *status, char home[37]) {
-    if (id.etc != IDENTITY_VALID) { *status = id.etc; return "/etc"; }
-    if (id.commit != IDENTITY_VALID) { *status = id.commit; return "/" INSTALL_COMMIT_PATH; }
-    if (id.fstab != IDENTITY_VALID) { *status = id.fstab; return "/" INSTALL_FSTAB_PATH; }
-    strcpy(home, id.home);
-    return NULL;
-}
-
 static int move_boot_mount(const char *prefix, size_t i, bool reverse) {
     char original[64], nested[128];
     snprintf(original, sizeof(original), "/%s", boot_mounts[i]);
@@ -120,15 +139,23 @@ static int move_boot_mount(const char *prefix, size_t i, bool reverse) {
     return mount(reverse ? nested : original, reverse ? original : nested, NULL, MS_MOVE, NULL);
 }
 
-static bool switch_boot_root(const char *prefix, const char *old_root) {
+enum transition { SWITCHED, RESTORED, BROKEN };
+
+static enum transition switch_boot_root(const char *prefix, const char *old_root) {
     size_t moved = 0;
     const size_t count = sizeof(boot_mounts) / sizeof(boot_mounts[0]);
     while (moved < count && !move_boot_mount(prefix, moved, false)) ++moved;
-    if (moved == count && !pivot_root(prefix, old_root)) return true;
+    if (moved == count && !pivot_root(prefix, old_root)) return SWITCHED;
+    fprintf(stderr, "[BOOT] %s %s: %s\n", moved == count ? "pivot_root" : "MS_MOVE",
+            moved == count ? prefix : boot_mounts[moved], strerror(errno));
+    enum transition result = RESTORED;
     while (moved) {
-        if (move_boot_mount(prefix, --moved, true)) perror("[BOOT] Cannot restore system mount");
+        if (move_boot_mount(prefix, --moved, true)) {
+            perror("[BOOT] Cannot restore system mount");
+            result = BROKEN;
+        }
     }
-    return false;
+    return result;
 }
 
 /* Procfs appends LF only if it fits. Read through EOF even at the kernel
@@ -151,217 +178,218 @@ static bool read_boot_cmdline(char line[BOOT_CMDLINE_LIMIT + 2]) {
     return true;
 }
 
-/* No shell, rc scripts or login processes while account state is uncertain.
- * A valid mounted intent can wait for the installed writer after pivot. */
-static void require_accounts(const char *root) {
-    install_accounts_t db;
-    account_state_t state = ACCOUNT_IO;
-    for (unsigned attempt = 0; attempt < 3; ++attempt) {
-        if (attempt) sleep(attempt);
-        state = *root ? account_inspect(root, &db, NULL) : account_replay(root);
-        if (state != ACCOUNT_IO) break;
-    }
-    for (;;) {
-        if (*root && (state == ACCOUNT_REDO || state == ACCOUNT_HOME_PENDING)) {
-            fprintf(stderr, "[BOOT] %s; replay after root switch\n", account_diagnostic(state));
-            return;
-        }
-        if (state == ACCOUNT_READY) {
-            state = account_inspect(root, &db, NULL);
-            if (state == ACCOUNT_READY) return;
-        }
-        fprintf(stderr, "[BOOT] Account repair: %s. Login disabled.\n"
-                "For offline repair boot live media, mount root and home, then use passwd --check /mnt.\n"
-                "account repair [check/retry/reboot/poweroff]> ", account_diagnostic(state));
-        fflush(stderr);
-        char command[32];
-        if (!fgets(command, sizeof(command), stdin)) {
-            clearerr(stdin);
-            sleep(2);
-            continue;
-        }
-        command[strcspn(command, "\r\n")] = 0;
-        if (!strcmp(command, "check")) state = account_inspect(root, &db, NULL);
-        else if (!strcmp(command, "retry")) state = *root ? account_inspect(root, &db, NULL) : account_replay(root);
-        else if (!strcmp(command, "reboot") || !strcmp(command, "poweroff")) {
-            sync();
-            reboot(!strcmp(command, "reboot") ? RB_AUTOBOOT : RB_POWER_OFF);
-        }
+struct boot_plan {
+    enum boot_mode source;
+    struct boot_options options;
+    struct root_entry *snapshot;
+    struct root_device devices;
+    install_identity_t identity;
+    install_volumes_t volumes;
+    struct stat init;
+    identity_status_t libraries[3];
+    account_state_t accounts;
+    unsigned char journal[32];
+    bool root_mounted, home_mounted;
+};
+
+static bool reject_boot(const char *what, const char *reason) {
+    fprintf(stderr, "[BOOT] %s: %s; using rescue\n", what, reason);
+    return false;
+}
+
+static bool valid_devices(struct root_device d) {
+    switch (d.status) {
+    case ROOT_FOUND: return true;
+    case ROOT_MISSING: return reject_boot("PARTUUID", "device not found");
+    case ROOT_AMBIGUOUS: return reject_boot("PARTUUID", "ambiguous device");
+    case ROOT_INCOMPLETE: return reject_boot(d.path, d.reason);
+    default: return reject_boot("block inventory I/O", strerror(d.error));
     }
 }
 
-/* The same PID 1 runs from initramfs and then execs the installed init. All
- * probing happens before services or sessions can retain the old namespace. */
-static void boot_system_root(char *argv[]) {
-    char line[BOOT_CMDLINE_LIMIT + 2];
-    /* The active disk root is authoritative even without a commit option or
-     * when procfs is temporarily unavailable after pivot_root. */
-    struct statfs fs;
-    if (getenv("SZPONT_DISK_ROOT") || (statfs("/", &fs) == 0 && fs.f_type == 0xef53)) {
-        policy = POLICY_INSTALLED;
-        return;
-    }
-    struct boot_options options;
-    if (!read_boot_cmdline(line)) {
-        fprintf(stderr, "[BOOT] Cannot read complete /proc/cmdline; using rescue\n");
-        return;
-    }
-    switch (parse_boot_options(line, &options)) {
-    case BOOT_LIVE:
-        policy = POLICY_LIVE;
-        return;
-    case BOOT_RESCUE:
-        return;
-    case BOOT_INVALID:
-        fprintf(stderr, "[BOOT] Invalid root boot options; using rescue\n");
-        return;
-    case BOOT_ROOT:
+/* The installer owns the alignment slot immediately before its 1 MiB ESP.
+ * A published marker alone cannot supersede an unfinished disk operation. */
+static bool check_transaction(const struct boot_plan *p) {
+    const struct root_entry *root = p->snapshot;
+    while (root && strcmp(root->name, p->devices.path + 5)) root = root->next;
+    if (!root) return reject_boot("GPT", "lost root partition");
+    for (const struct root_entry *e = p->snapshot; e; e = e->next) {
+        if (strcmp(e->parent, root->parent) || e->number != 1 || e->start != 2048 || e == root) continue;
+        char path[sizeof(p->devices.path)];
+        snprintf(path, sizeof(path), "/dev/%s", root->parent);
+        int fd = open(path, O_RDONLY | O_NOFOLLOW);
+        if (fd < 0) return reject_boot(path, strerror(errno));
+        unsigned char record[SZPONT_REINSTALL_JOURNAL_BYTES];
+        ssize_t n = pread(fd, record, sizeof(record), e->start * 512 - sizeof(record));
+        if (close(fd) || n != sizeof(record)) return reject_boot(path, "installer journal I/O error");
+        if (!memcmp(record + 32, SZPONT_FRESH_MAGIC, 8) || !memcmp(record + 32, "SZKEEP02", 8) ||
+            !memcmp(record + 32, "SZDONE02", 8)) return reject_boot(path, "interrupted installation transaction");
+        for (size_t i = 0; i < sizeof(record); ++i)
+            if (record[i]) return reject_boot(path, "invalid installation journal");
         break;
     }
-    struct root_entry *snapshot = NULL;
-    struct root_device root = find_root_device(options.partuuid, &snapshot);
-    switch (root.status) {
-    case ROOT_MISSING:
-        fprintf(stderr, "[BOOT] Root device for PARTUUID=%s not found; using rescue\n", options.partuuid);
-        return;
-    case ROOT_AMBIGUOUS:
-        fprintf(stderr, "[BOOT] Ambiguous root PARTUUID; using rescue\n");
-        return;
-    case ROOT_INCOMPLETE:
-        fprintf(stderr, "[BOOT] Incomplete block inventory at %s: %s; using rescue\n",
-                root.path, root.reason);
-        return;
-    case ROOT_SCAN_ERROR:
-        fprintf(stderr, "[BOOT] Cannot enumerate /sys/class/block for PARTUUID=%s (%s); using rescue\n",
-                options.partuuid, strerror(root.error));
-        return;
-    case ROOT_FOUND:
-        break;
+    return true;
+}
+
+static bool check_identity(struct boot_plan *p, bool initial) {
+    if (!p->options.require_commit) {
+        /* Older system images use the skeleton account format. Never fall
+         * back to it for a damaged or partially published installation. */
+        struct stat st;
+        if (lstat("/newroot/etc", &st) || !valid_boot_directory_metadata(&st))
+            return reject_boot("/etc", "unavailable or invalid directory");
+        const char *managed[] = {"/newroot/" INSTALL_COMMIT_PATH, "/newroot/" INSTALL_COMMIT_PATH ".pending",
+                                 "/newroot/etc/szpontinstall.boot", "/newroot" ACCOUNT_JOURNAL};
+        for (size_t i = 0; i < sizeof(managed) / sizeof(managed[0]); ++i) {
+            if (!lstat(managed[i], &st)) {
+                if (!initial || !p->devices.healthy_gpt) return reject_boot(managed[i], "unexpected managed root");
+                p->options.require_commit = true;
+                break;
+            }
+            if (errno != ENOENT) return reject_boot(managed[i], strerror(errno));
+        }
+        if (!p->options.require_commit) return true;
     }
-    const char *device = root.path;
-    if (options.require_commit && !root.healthy_gpt) {
-        fputs("[BOOT] Installed root requires a healthy GPT; using rescue\n", stderr);
-        free_inventory(snapshot);
-        return;
-    }
-    if (mount(device, "/newroot", "ext2", options.readonly ? MS_RDONLY : 0, NULL)) {
-        int error = errno;
-        fprintf(stderr, "[BOOT] Cannot mount %s on /newroot for PARTUUID=%s (%s); using rescue\n",
-                device, options.partuuid, strerror(error));
-        free_inventory(snapshot);
-        return;
-    }
-    bool home_mounted = false;
-    identity_status_t identity_status = IDENTITY_UNCHECKED;
-    char home_uuid[37] = {0};
-    install_identity_t initial = {0};
-    if (options.require_commit) initial = check_install_identity("/newroot", options.partuuid, IDENTITY_BOOT);
-    const char *rejected = options.require_commit ? invalid_install_path(initial, &identity_status, home_uuid) : NULL;
-    if (rejected) {
-        fprintf(stderr, "[BOOT] %s %s for PARTUUID=%s; using rescue\n",
-                identity_status_name(identity_status), rejected, options.partuuid);
-        goto reject;
-    }
+    install_identity_t id = check_install_identity("/newroot", p->options.partuuid, IDENTITY_INSPECT);
+    if (id.etc != IDENTITY_VALID) return reject_boot("/etc", identity_status_name(id.etc));
     struct stat st;
-    const char *failure = NULL;
-    if (lstat("/newroot/bin", &st)) {
-        failure = errno == ENOENT ? "missing" : "I/O error reading";
-        rejected = "/bin";
-    } else if (!valid_boot_directory_metadata(&st)) {
-        failure = "invalid metadata";
-        rejected = "/bin";
-    } else if (lstat("/newroot/bin/init", &st)) {
-        failure = errno == ENOENT ? "missing" : "I/O error reading";
-        rejected = "/bin/init";
-    } else if (!S_ISREG(st.st_mode) || !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size)) {
-        failure = "invalid metadata or content";
-        rejected = "/bin/init";
-    } else if (access("/newroot/bin/init", X_OK)) {
-        failure = errno == ENOENT ? "missing" : "I/O error reading";
-        rejected = "/bin/init";
-    } else rejected = NULL;
-    if (rejected) {
-        fprintf(stderr, "[BOOT] %s %s; using rescue\n", failure, rejected);
-        goto reject;
-    }
+    if (!lstat("/newroot/" INSTALL_COMMIT_PATH ".pending", &st))
+        return reject_boot(INSTALL_COMMIT_PATH, "interrupted commit publication");
+    if (errno != ENOENT) return reject_boot("pending commit I/O", strerror(errno));
+    if (id.commit != IDENTITY_VALID) return reject_boot(INSTALL_COMMIT_PATH, identity_status_name(id.commit));
+    if (id.fstab != IDENTITY_VALID) return reject_boot(INSTALL_FSTAB_PATH, identity_status_name(id.fstab));
+    if (!initial && (strcmp(id.home, p->identity.home) || memcmp(&id.volumes, &p->identity.volumes, sizeof(id.volumes))))
+        return reject_boot("installation identity", "commit or fstab changed");
+    p->identity = id;
+    return true;
+}
+
+static bool inspect_runtime(struct boot_plan *p, bool initial) {
+    struct stat st;
+    if (lstat("/newroot/bin", &st)) return reject_boot("/bin", strerror(errno));
+    if (!valid_boot_directory_metadata(&st)) return reject_boot("/bin", "invalid metadata");
+    if (lstat("/newroot/bin/init", &st)) return reject_boot("/bin/init", strerror(errno));
+    if (!S_ISREG(st.st_mode) || !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size))
+        return reject_boot("/bin/init", "invalid metadata");
+    if (access("/newroot/bin/init", X_OK)) return reject_boot("/bin/init", strerror(errno));
+    identity_status_t elf = check_elf("/newroot/bin/init", st.st_size, true);
+    if (elf != IDENTITY_VALID) return reject_boot("/bin/init ELF", identity_status_name(elf));
+    if (!initial && (p->init.st_ino != st.st_ino || p->init.st_size != st.st_size || p->init.st_mode != st.st_mode))
+        return reject_boot("/bin/init", "changed during inspection");
+    p->init = st;
     const char *libraries[] = {"lib/libc.so", "lib/libm.so", "lib/libszpontaccounts.so"};
     for (size_t i = 0; i < sizeof(libraries) / sizeof(libraries[0]); ++i) {
-        identity_status_t library_status = IDENTITY_INVALID;
-        if (valid_boot_library(libraries[i], &library_status)) continue;
-        fprintf(stderr, "[BOOT] %s library /%s; using rescue\n", identity_status_name(library_status), libraries[i]);
-        goto reject;
+        p->libraries[i] = IDENTITY_INVALID;
+        if (!valid_boot_library(libraries[i], &p->libraries[i]))
+            return reject_boot(libraries[i], identity_status_name(p->libraries[i]));
     }
-    bool valid = true;
-    for (size_t i = 0; i < sizeof(boot_mounts) / sizeof(boot_mounts[0]); ++i) {
+    size_t count = sizeof(boot_mounts) / sizeof(boot_mounts[0]);
+    for (size_t i = 0; i <= count; ++i) {
         char path[128];
-        snprintf(path, sizeof(path), "/newroot/%s", boot_mounts[i]);
-        if (!is_boot_directory(path)) valid = false;
+        snprintf(path, sizeof(path), "/newroot/%s", i == count ? "rescue" : boot_mounts[i]);
+        if (lstat(path, &st)) return reject_boot(path, strerror(errno));
+        if (!S_ISDIR(st.st_mode)) return reject_boot(path, "invalid mount directory");
     }
-    if (!valid || !is_boot_directory("/newroot/rescue")) {
-        fprintf(stderr, "[BOOT] Missing or invalid mount directories; using rescue\n");
-        goto reject;
-    }
-    if (*home_uuid) {
-        struct root_device pair = recheck_boot_devices(snapshot, options.partuuid, home_uuid);
-        if (pair.status != ROOT_FOUND || !is_boot_directory("/newroot/home") ||
-            mount(pair.home_path, "/newroot/home", "ext2", options.readonly ? MS_RDONLY : 0, NULL)) {
-            fprintf(stderr, "[BOOT] Cannot verify or mount required /home PARTUUID=%s: %s; using rescue\n",
-                    home_uuid, pair.reason ? pair.reason : "unavailable or ambiguous device");
-            goto reject;
-        }
-        home_mounted = true;
-    }
-    if (options.require_commit) require_accounts("/newroot");
-    struct root_device checked = recheck_boot_devices(snapshot, options.partuuid, home_uuid);
-    if (checked.status != ROOT_FOUND) {
-        fprintf(stderr, "[BOOT] Cannot revalidate boot devices: %s; using rescue\n",
-                checked.reason ? checked.reason : "incomplete or ambiguous inventory");
-        goto reject;
-    }
-    if (options.require_commit) {
-        install_identity_t final = check_install_identity("/newroot", options.partuuid, IDENTITY_BOOT);
-        char final_home[37];
-        if (invalid_install_path(final, &identity_status, final_home) || strcmp(home_uuid, final_home) ||
-            memcmp(&initial.volumes, &final.volumes, sizeof(final.volumes))) {
-            fputs("[BOOT] Installation identity changed; using rescue\n", stderr);
-            goto reject;
-        }
-        /* Older v1 markers only recorded PARTUUIDs. */
-        if (memcmp(final.volumes.root, (uint8_t[16]){0}, 16) &&
-            (!boot_volume_matches(checked.path, final.volumes.root) ||
-             (home_mounted && !boot_volume_matches(checked.home_path, final.volumes.home)))) {
-            fputs("[BOOT] Ext2 identity mismatch; using rescue\n", stderr);
-            goto reject;
-        }
-    }
-    if (!switch_boot_root("/newroot", "/newroot/rescue")) {
-        fprintf(stderr, "[BOOT] Cannot switch root; using rescue\n");
-        goto reject;
-    }
-    free_inventory(snapshot);
-    printf("[BOOT] Starting /bin/init from %s as PID 1\n", device);
-    char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color",
-                   "SZPONT_DISK_ROOT=1", NULL};
-    execve("/bin/init", argv, env);
-    int exec_error = errno;
-    const char *exec_category = exec_error == ENOENT ? "missing" :
-                                exec_error == ENOEXEC ? "invalid content" :
-                                exec_error == EACCES ? "invalid metadata" : "I/O error reading";
-    fprintf(stderr, "[BOOT] Cannot start /bin/init (%s: %s); restoring rescue\n",
-            exec_category, strerror(exec_error));
-    /* /rescue/newroot is the original mount directory in the initramfs. */
-    if (*home_uuid && umount("/home")) perror("[BOOT] Cannot unmount /home");
-    if (switch_boot_root("/rescue", "/rescue/newroot")) {
-        umount("/newroot");
-        return;
-    }
-    fprintf(stderr, "[BOOT] Cannot restore rescue namespace\n");
-    for (;;) pause();
+    return true;
+}
 
-reject:
-    if (home_mounted && umount("/newroot/home")) perror("[BOOT] Cannot unmount rejected home");
-    if (umount("/newroot")) perror("[BOOT] Cannot unmount rejected root");
-    free_inventory(snapshot);
+static bool check_volumes(struct boot_plan *p, bool initial) {
+    struct root_device d = recheck_boot_devices(p->snapshot, p->options.partuuid, p->identity.home);
+    if (!valid_devices(d)) return false;
+    install_volumes_t actual = {0};
+    identity_status_t status = boot_volume_uuid(d.path, actual.root);
+    if (status != IDENTITY_VALID) return reject_boot("root Ext2 UUID", identity_status_name(status));
+    if (*d.home_path) {
+        status = boot_volume_uuid(d.home_path, actual.home);
+        if (status != IDENTITY_VALID) return reject_boot("home Ext2 UUID", identity_status_name(status));
+    }
+    /* V1 and unmanaged roots still pin the UUID observed in this attempt. */
+    if ((!initial && memcmp(&actual, &p->volumes, sizeof(actual))) ||
+        (memcmp(p->identity.volumes.root, (uint8_t[16]){0}, 16) &&
+         memcmp(&actual, &p->identity.volumes, sizeof(actual))))
+        return reject_boot("Ext2 UUID", "root or home identity mismatch");
+    p->devices = d;
+    p->volumes = actual;
+    return !p->options.require_commit || check_transaction(p);
+}
+
+static bool inspect_accounts(struct boot_plan *p, bool initial) {
+    if (!p->options.require_commit) return true;
+    install_accounts_t db;
+    unsigned char journal[32];
+    account_state_t state = account_inspect("/newroot", &db, journal);
+    if (state != ACCOUNT_READY && state != ACCOUNT_REDO && state != ACCOUNT_HOME_PENDING)
+        return reject_boot("accounts", account_diagnostic(state));
+    if (!initial && (p->accounts != state || memcmp(journal, p->journal, sizeof(journal))))
+        return reject_boot("accounts", "journal changed");
+    p->accounts = state;
+    memcpy(p->journal, journal, sizeof(journal));
+    return true;
+}
+
+static bool inspect_boot(struct boot_plan *p) {
+    fprintf(stderr, "[BOOT] Inspecting root PARTUUID=%s\n", p->options.partuuid);
+    p->devices = find_root_device(p->options.partuuid, &p->snapshot);
+    if (!valid_devices(p->devices)) return false;
+    if (p->options.require_commit) {
+        if (!p->devices.healthy_gpt) return reject_boot("GPT", "installed root requires a healthy GPT");
+        if (!check_transaction(p)) return false;
+    }
+    unsigned flags = MS_RDONLY | (p->options.readonly ? 0 : SZPONT_MS_BOOT_STAGE);
+    if (mount(p->devices.path, "/newroot", "ext2", flags, NULL)) return reject_boot("mount root", strerror(errno));
+    p->root_mounted = true;
+    if (!check_identity(p, true) || !check_volumes(p, true) || !inspect_runtime(p, true)) return false;
+    if (*p->identity.home) {
+        struct stat st;
+        if (lstat("/newroot/home", &st)) return reject_boot("/home", strerror(errno));
+        if (!valid_boot_directory_metadata(&st)) return reject_boot("/home", "invalid mount directory");
+        if (mount(p->devices.home_path, "/newroot/home", "ext2", flags, NULL)) return reject_boot("mount home", strerror(errno));
+        p->home_mounted = true;
+    }
+    if (!inspect_accounts(p, true)) return false;
+    fprintf(stderr, "[BOOT] %s root=%s home=%s; %s\n", p->options.require_commit ? "committed" : "unmanaged",
+            p->devices.path, p->home_mounted ? p->devices.home_path : "on root",
+            p->options.require_commit ? account_diagnostic(p->accounts) : "legacy account policy");
+    return true;
+}
+
+static bool current_plan(struct boot_plan *p) {
+    return check_identity(p, false) && inspect_runtime(p, false) && inspect_accounts(p, false) && check_volumes(p, false);
+}
+
+static bool prepare_boot(struct boot_plan *p) {
+    if (!current_plan(p)) return false;
+    if (p->options.readonly)
+        return p->accounts == ACCOUNT_READY || reject_boot("accounts", "replay requires writable root");
+    if (mount(NULL, "/newroot", NULL, MS_REMOUNT, NULL)) return reject_boot("enable root writes", strerror(errno));
+    if (p->home_mounted) {
+        if (!check_identity(p, false) || !check_volumes(p, false)) return false;
+        if (mount(NULL, "/newroot/home", NULL, MS_REMOUNT, NULL)) return reject_boot("enable home writes", strerror(errno));
+    }
+    if (p->accounts != ACCOUNT_READY) {
+        if (!current_plan(p)) return false;
+        account_state_t state = account_replay("/newroot");
+        if (state != ACCOUNT_READY) return reject_boot("account replay", account_diagnostic(state));
+        p->accounts = ACCOUNT_READY;
+        memset(p->journal, 0, sizeof(p->journal));
+    }
+    return current_plan(p);
+}
+
+static enum transition commit_boot(struct boot_plan *p, char *argv[]) {
+    enum transition result = switch_boot_root("/newroot", "/newroot/rescue");
+    if (result != SWITCHED) return result;
+    printf("[BOOT] Starting /bin/init from %s as PID 1\n", p->devices.path);
+    char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/usr/sbin", "HOME=/root", "USER=root", "TERM=xterm-256color",
+                   p->options.require_commit ? "SZPONT_DISK_ROOT=1" : "SZPONT_DISK_ROOT=legacy", NULL};
+    execve("/bin/init", argv, env);
+    perror("[BOOT] execve /bin/init; restoring rescue");
+    /* /rescue/newroot is the original mount directory in the initramfs. */
+    if (p->home_mounted) {
+        if (umount("/home")) { perror("[BOOT] Cannot unmount /home"); return BROKEN; }
+        p->home_mounted = false;
+    }
+    return switch_boot_root("/rescue", "/rescue/newroot") == SWITCHED ? RESTORED : BROKEN;
 }
 
 #define COLOR_RESET   "\033[0m"
@@ -379,6 +407,163 @@ reject:
 #define PATH_RCCONF   "/etc/rc.conf"
 #define PATH_SHUTDOWN "/etc/rc.shutdown"
 #define PATH_BSHELL   "/bin/sh"
+
+/* Before runcom the shell and its descendants are the only user processes.
+ * Reap adopted daemons too, including children which changed session. */
+static bool drain_rescue(void) {
+    for (unsigned attempt = 0; attempt < 60; ++attempt) {
+        int status;
+        pid_t pid;
+        do pid = waitpid(-1, &status, WNOHANG); while (pid > 0 || (pid < 0 && errno == EINTR));
+        if (pid < 0) return errno == ECHILD;
+        kill(-1, attempt < 10 ? SIGTERM : SIGKILL);
+        usleep(50000);
+    }
+    return false;
+}
+
+/* Rescue may have mounted a repair target outside /newroot. Nothing may
+ * survive into the next inspection, even under a moving mount like /tmp. */
+static bool unmount_secondary_filesystems(void) {
+    for (;;) {
+        FILE *table = setmntent("/proc/mounts", "r");
+        if (!table) return false;
+        char target[128] = "";
+        struct mntent *entry;
+        while ((entry = getmntent(table))) {
+            if (strcmp(entry->mnt_type, "ext2") || !strcmp(entry->mnt_dir, "/")) continue;
+            if (strlen(entry->mnt_dir) >= sizeof(target)) { endmntent(table); return false; }
+            if (strlen(entry->mnt_dir) > strlen(target)) strcpy(target, entry->mnt_dir);
+        }
+        bool error = ferror(table);
+        endmntent(table);
+        if (error) return false;
+        if (!*target) return true;
+        if (umount(target)) { perror(target); return false; }
+    }
+}
+
+static void rescue_shell(void) {
+    struct termios saved;
+    bool restore = !tcgetattr(0, &saved);
+    pid_t pid = fork();
+    if (!pid) {
+        if (setsid() < 0 || ioctl(0, TIOCSCTTY, NULL) || tcsetpgrp(0, getpgrp())) _exit(126);
+        char *args[] = {PATH_BSHELL, NULL};
+        char *env[] = {"PATH=/bin:/usr/bin:/usr/tbin:/sbin:/usr/sbin", "HOME=/root", "USER=root",
+                       "SHELL=/bin/sh", "TERM=xterm-256color", NULL};
+        execve(args[0], args, env);
+        perror("[BOOT] rescue shell");
+        _exit(127);
+    }
+    if (pid < 0) { perror("[BOOT] fork rescue shell"); return; }
+    int status;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (!drain_rescue()) fputs("[BOOT] Rescue children still active\n", stderr);
+    tcsetpgrp(0, getpgrp());
+    if (restore) tcsetattr(0, TCSAFLUSH, &saved);
+    ioctl(0, KDSETMODE, (void *)KD_TEXT);
+    ioctl(0, KDSKBMODE, (void *)K_XLATE);
+}
+
+enum boot_phase { INSPECT, PREPARE, COMMIT, ROLLBACK, RESCUE, EMERGENCY };
+
+static void attach_boot_console(void) {
+    /* Keep the console descriptors across moves, including failed rollback. */
+    int fd = open(PATH_CONSOLE, O_RDWR | O_NOCTTY);
+    if (fd >= 0) {
+        for (int i = 0; i < 3; ++i) if (i != fd) dup2(fd, i);
+        if (fd > 2) close(fd);
+    }
+}
+
+static enum boot_phase rescue_prompt(bool emergency, bool *check_only) {
+    if (!emergency) fputs("[BOOT] Rescue: use shell for repairs, exit to return here.\n"
+                          "[BOOT] check and retry release all repair mounts first.\n", stderr);
+    for (;;) {
+        fputs(emergency ? "emergency [reboot/poweroff]> " : "rescue [check/retry/shell/reboot/poweroff]> ", stderr);
+        fflush(stderr);
+        char command[32];
+        if (!fgets(command, sizeof(command), stdin)) { clearerr(stdin); sleep(1); continue; }
+        command[strcspn(command, "\r\n")] = 0;
+        if (!strcmp(command, "reboot") || !strcmp(command, "poweroff")) {
+            if (drain_rescue()) unmount_secondary_filesystems();
+            struct statfs fs;
+            if (!statfs("/", &fs) && fs.f_type == 0xef53 && mount(NULL, "/", NULL, MS_REMOUNT | MS_RDONLY, NULL))
+                perror("[BOOT] Cannot freeze root");
+            sync();
+            reboot(!strcmp(command, "reboot") ? RB_AUTOBOOT : RB_POWER_OFF);
+            perror("[BOOT] reboot");
+        } else if (!emergency && !strcmp(command, "shell")) {
+            rescue_shell();
+        } else if (!emergency && (!strcmp(command, "retry") || !strcmp(command, "check"))) {
+            if (!drain_rescue() || !unmount_secondary_filesystems()) {
+                fputs("[BOOT] Cannot release rescue processes or mounts\n", stderr);
+                continue;
+            }
+            *check_only = !strcmp(command, "check");
+            return INSPECT;
+        }
+    }
+}
+
+static void boot_system_root(char *argv[]) {
+    struct statfs fs;
+    struct boot_plan plan = {0};
+    enum boot_phase phase = INSPECT;
+    bool check_only = false;
+    /* The exec'd PID 1 must never reinterpret a failed installed account
+     * check as permission to start an initramfs shell from the disk. */
+    const char *handoff = getenv("SZPONT_DISK_ROOT");
+    if (handoff || (!statfs("/", &fs) && fs.f_type == 0xef53)) {
+        if (handoff && !strcmp(handoff, "legacy")) { policy = POLICY_INSTALLED; return; }
+        install_accounts_t db;
+        account_state_t state = account_inspect("", &db, NULL);
+        if (state == ACCOUNT_READY) { policy = POLICY_INSTALLED; return; }
+        reject_boot("active root accounts", account_diagnostic(state));
+        phase = EMERGENCY;
+    }
+    attach_boot_console();
+    for (;;) {
+        switch (phase) {
+        case INSPECT: {
+            char line[BOOT_CMDLINE_LIMIT + 2];
+            plan = (struct boot_plan){0};
+            phase = RESCUE;
+            if (!read_boot_cmdline(line)) { reject_boot("/proc/cmdline", "incomplete read"); break; }
+            plan.source = parse_boot_options(line, &plan.options);
+            if (plan.source == BOOT_LIVE) { policy = POLICY_LIVE; return; }
+            if (plan.source == BOOT_RESCUE) {
+                fputs("[BOOT] Explicit rescue; no automatic disk selection\n", stderr);
+                break;
+            }
+            if (plan.source == BOOT_INVALID) { reject_boot("cmdline", "invalid root boot options"); break; }
+            phase = inspect_boot(&plan) && !check_only ? PREPARE : ROLLBACK;
+            break;
+        }
+        case PREPARE:
+            phase = prepare_boot(&plan) ? COMMIT : ROLLBACK;
+            break;
+        case COMMIT:
+            phase = commit_boot(&plan, argv) == BROKEN ? EMERGENCY : ROLLBACK;
+            break;
+        case ROLLBACK:
+            if ((plan.home_mounted && umount("/newroot/home")) || (plan.root_mounted && umount("/newroot"))) {
+                perror("[BOOT] Cannot unwind boot mounts");
+                phase = EMERGENCY;
+            } else phase = RESCUE;
+            break;
+        case RESCUE:
+        case EMERGENCY:
+            free_inventory(plan.snapshot);
+            plan.snapshot = NULL;
+            if (phase == EMERGENCY) fputs("[BOOT] Unsafe namespace; services and shell disabled\n", stderr);
+            phase = rescue_prompt(phase == EMERGENCY, &check_only);
+            break;
+        }
+    }
+}
+
 static inline const char *get_startx_path(void) {
     if (access("/usr/bin/startx", X_OK) == 0) return "/usr/bin/startx";
     return "/bin/startx";
@@ -1155,28 +1340,9 @@ static init_state_t state_death(void) {
     sync();
     /* Unmount removable filesystems from the deepest path upwards. Keep the
      * running root attached, but freeze it and flush before the hardware exit. */
-    for (;;) {
-        FILE *table = setmntent("/proc/mounts", "r");
-        char target[128] = "";
-        struct mntent *entry;
-        if (!table) {
-            perror("[INIT] Cannot read mounts; shutdown cancelled");
-            return shutdown_cancelled();
-        }
-        while ((entry = getmntent(table)))
-            if (!strcmp(entry->mnt_type, "ext2") && strcmp(entry->mnt_dir, "/") &&
-                strlen(entry->mnt_dir) > strlen(target)) snprintf(target, sizeof(target), "%s", entry->mnt_dir);
-        if (ferror(table)) {
-            perror("[INIT] Mount table read failed; shutdown cancelled");
-            endmntent(table);
-            return shutdown_cancelled();
-        }
-        endmntent(table);
-        if (!target[0]) break;
-        if (umount(target)) {
-            perror("[INIT] Could not cleanly unmount filesystem; shutdown cancelled");
-            return shutdown_cancelled();
-        }
+    if (!unmount_secondary_filesystems()) {
+        fputs("[INIT] Could not cleanly unmount filesystem; shutdown cancelled\n", stderr);
+        return shutdown_cancelled();
     }
 
     /* If SIGTERM requested transition to single user */
@@ -1268,7 +1434,6 @@ int main(int argc, char *argv[]) {
     }
 
     boot_system_root(argv);
-    if (policy == POLICY_INSTALLED) require_accounts("");
 
     printf("\n" COLOR_CYAN "========================================================" COLOR_RESET "\n");
     printf("  " COLOR_GREEN "[INIT]" COLOR_RESET " " COLOR_WHITE "SzpontOS System Init Process (PID 1) Started" COLOR_RESET "\n");

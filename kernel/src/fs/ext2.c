@@ -1415,7 +1415,25 @@ static bool ext2_valid_groups(ext2_fs_t *fs, bool check_bitmaps) {
     return !check_bitmaps || (free_blocks == fs->sb.s_free_blocks_count && free_inodes == fs->sb.s_free_inodes_count);
 }
 
-int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
+static int ext2_begin_write(ext2_fs_t *fs) {
+    fs->sb.s_state = 0;
+    fs->sb.s_mnt_count++;
+    int rc = ext2_sync_super(fs);
+    return rc ? rc : block_flush(fs->dev);
+}
+
+int ext2_promote_boot(vfs_node_t *root) {
+    ext2_node_info_t *info = root->device_data;
+    ext2_fs_t *fs = info->fs;
+    EXT2_GUARD(fs);
+    if (!fs->readonly || !block_promote_mount(fs->dev)) return EROFS_ERR;
+    /* Even a failed flush now needs writable unmount cleanup. VFS keeps
+     * the mount read-only to callers until the superblock is durable. */
+    fs->readonly = false;
+    return ext2_begin_write(fs);
+}
+
+int ext2_mount(block_device_t *dev, bool readonly, bool staged, vfs_node_t **out_root) {
     if (out_root) *out_root = NULL;
     if (!dev || !out_root) return EINVAL_ERR;
     uint8_t raw[1024];
@@ -1431,7 +1449,7 @@ int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
      * allocation bitmap and free-counter checks before granting replay. */
     char tag[sizeof(sb->s_last_mounted)] = SZPONT_FRESH_MAGIC;
     unsigned long phase = block_fresh_mount(dev, (uint8_t *)tag + 8);
-    bool strict = !readonly || phase;
+    bool strict = !readonly || phase || staged;
     bool replay = phase && phase != SZPONT_BLK_FRESH_FINAL && !sb->s_state &&
                   !memcmp(sb->s_last_mounted, tag, sizeof(tag));
     if (strict && ((sb->s_state != EXT2_VALID_FS && !replay) || sb->s_last_orphan || sb->s_feature_compat ||
@@ -1480,11 +1498,8 @@ int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
     vfs_node_t *root = ext2_get_node(fs, EXT2_ROOT_INO);
     if (!root || root->flags != VFS_TYPE_DIRECTORY) { ext2_destroy(fs); return EIO_ERR; }
     if (!readonly) {
-        fs->sb.s_state = 0;
         if (phase) memcpy(fs->sb.s_last_mounted, tag, sizeof(tag));
-        fs->sb.s_mnt_count++;
-        int rc = ext2_sync_super(fs);
-        if (!rc) rc = block_flush(dev);
+        int rc = ext2_begin_write(fs);
         if (rc) { ext2_destroy(fs); return rc; }
     }
     *out_root = root;

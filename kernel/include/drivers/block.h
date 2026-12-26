@@ -98,6 +98,7 @@ static inline bool block_claim_mount(block_device_t *dev) {
     return block_claim_mount_mode(dev, NULL, false);
 }
 void block_release_mount(block_device_t *dev);
+bool block_promote_mount(block_device_t *dev);
 int block_reserve(struct file_descriptor *file);
 int block_reserve_replace(struct file_descriptor *file);
 int block_reserve_layout(struct file_descriptor *file, const struct szpont_blk_layout *layout);

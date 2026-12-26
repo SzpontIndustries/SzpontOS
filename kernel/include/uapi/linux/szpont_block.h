@@ -7,6 +7,10 @@
  * Nested mounts inherit isolation. After owner exit root may unmount it. */
 #define SZPONT_MS_OWNER_ONLY 0x10000000U
 
+/* Isolated PID 1: check writable Ext2 invariants on a read-only mount.
+ * MS_REMOUNT alone promotes this exact claim without reopening the disk. */
+#define SZPONT_MS_BOOT_STAGE 0x20000000U
+
 /* ioctl(fd, SZPONT_BLK_RESERVE, NULL): root, writable whole disk.
  * Excludes mounts and other writers until the last open-description reference. */
 #define SZPONT_BLK_RESERVE 0x12f0UL

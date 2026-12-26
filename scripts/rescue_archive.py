@@ -78,7 +78,7 @@ def rescue_archive(root, output):
     files = {f"bin/{name}" for name in bins}
     configs = {f"etc/{name}" for name in ("profile", "shrc", "passwd", "group", "rc.shutdown")}
     files.update(configs)
-    files.update(('lib/libc.so', 'lib/libm.so'))
+    files.update(('lib/libc.so', 'lib/libm.so', 'bin/rm', 'usr/bin/passwd'))
     links = {}
     pending = list(files)
     while pending:

@@ -5,16 +5,19 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include "../block_identity.h"
+#include "../install_identity_status.h"
 
-static inline bool boot_volume_matches(const char *device, const uint8_t uuid[16]) {
+static inline identity_status_t boot_volume_uuid(const char *device, uint8_t uuid[16]) {
     uint8_t sb[120];
     struct stat st;
     int fd = open(device, O_RDONLY | O_NOFOLLOW);
-    if (fd < 0) return false;
+    if (fd < 0) return IDENTITY_IO;
     bool ok = !fstat(fd, &st) && S_ISBLK(st.st_mode) &&
-              pread(fd, sb, sizeof(sb), 1024) == (ssize_t)sizeof(sb) &&
-              sb[56] == 0x53 && sb[57] == 0xef && !memcmp(sb + 104, uuid, 16);
-    return !close(fd) && ok;
+              pread(fd, sb, sizeof(sb), 1024) == (ssize_t)sizeof(sb);
+    if (close(fd) || !ok) return IDENTITY_IO;
+    if (sb[56] != 0x53 || sb[57] != 0xef) return IDENTITY_INVALID;
+    memcpy(uuid, sb + 104, 16);
+    return IDENTITY_VALID;
 }
 
 struct root_device {

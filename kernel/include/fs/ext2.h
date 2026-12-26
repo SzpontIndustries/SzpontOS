@@ -138,6 +138,7 @@ typedef struct ext2_fs {
     struct ext2_node_info *orphans;
 } ext2_fs_t;
 
-int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **root);
+int ext2_mount(block_device_t *dev, bool readonly, bool staged, vfs_node_t **root);
+int ext2_promote_boot(vfs_node_t *root);
 
 #endif /* SZPONTOS_FS_EXT2_H */

@@ -203,7 +203,9 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
     if (strcmp(type, "ext2")) return -19;
     if (reservation && !(flags & SZPONT_MS_OWNER_ONLY)) return -13;
     process_t *proc = sched_get_current_process();
-    if (flags & ~(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY) || !*target ||
+    bool staged = flags & SZPONT_MS_BOOT_STAGE;
+    if (staged && (flags != (VFS_MOUNT_RO | SZPONT_MS_BOOT_STAGE) || !process_boot_isolated(proc))) return -16;
+    if (flags & ~(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY | SZPONT_MS_BOOT_STAGE) || !*target ||
         ((flags & SZPONT_MS_OWNER_ONLY) && !proc)) return -22;
     char path[256];
     vfs_resolve_path(target, path, sizeof(path));
@@ -216,7 +218,7 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
     if (device->flags != VFS_TYPE_BLOCKDEVICE) return -15;
     block_device_t *dev = block_device_get(device->name);
     if (!dev || dev != device->device_data) return -15;
-    if (dev->read_only && !(flags & VFS_MOUNT_RO)) return -30;
+    if (dev->read_only && (staged || !(flags & VFS_MOUNT_RO))) return -30;
     vfs_mount_t *slot = NULL;
     spinlock_acquire(&g_vfs_lock);
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
@@ -252,7 +254,7 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
      * mount slot protects the path without holding the VFS spinlock. */
     bool claimed = block_claim_mount_mode(dev, reservation, flags & VFS_MOUNT_RO);
     int rc = claimed ? binvalidate(dev) : -16;
-    if (!rc) rc = ext2_mount(dev, flags & VFS_MOUNT_RO, &root);
+    if (!rc) rc = ext2_mount(dev, flags & VFS_MOUNT_RO, staged, &root);
     spinlock_acquire(&g_vfs_lock);
     if (rc) {
         memset(slot, 0, sizeof(*slot));
@@ -402,7 +404,8 @@ int vfs_pivot_root(const char *new_root, const char *put_old) {
     return 0;
 }
 
-int vfs_remount_readonly(const char *target) {
+int vfs_remount(const char *target, bool readonly) {
+    if (!readonly && !process_boot_isolated(sched_get_current_process())) return -16;
     char path[256];
     vfs_resolve_path(target, path, sizeof(path));
     spinlock_acquire(&g_vfs_lock);
@@ -410,18 +413,19 @@ int vfs_remount_readonly(const char *target) {
     for (size_t i = 0; i < MAX_MOUNTS; ++i)
         if (g_mounts[i].node && !strcmp(g_mounts[i].info.path, path)) mount = &g_mounts[i];
     if (!mount || mount->changing || !mount_access(mount, sched_get_current_process()) ||
+        (!readonly && (mount->info.flags != (VFS_MOUNT_RO | SZPONT_MS_BOOT_STAGE) || mount->reservation)) ||
         !mount->node->ops || !mount->node->ops->remount_readonly) {
         spinlock_release(&g_vfs_lock);
         return -22;
     }
     mount->refs++;
     spinlock_release(&g_vfs_lock);
-    int rc = mount->node->ops->remount_readonly(mount->node);
+    int rc = readonly ? mount->node->ops->remount_readonly(mount->node) : ext2_promote_boot(mount->node);
     spinlock_acquire(&g_vfs_lock);
     mount->refs--;
-    if (!rc) mount->info.flags |= VFS_MOUNT_RO;
+    if (!rc) mount->info.flags = readonly ? mount->info.flags | VFS_MOUNT_RO : 0;
     spinlock_release(&g_vfs_lock);
-    if (!rc) klog_info("VFS: Remounted '%s' read-only", path);
+    if (!rc) klog_info("VFS: Remounted '%s' %s", path, readonly ? "ro" : "rw");
     return rc;
 }
 

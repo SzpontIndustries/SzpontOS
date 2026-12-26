@@ -148,7 +148,7 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
 int vfs_unmount(const char *path);
 int vfs_move_mount(const char *source, const char *target);
 int vfs_pivot_root(const char *new_root, const char *put_old);
-int vfs_remount_readonly(const char *path);
+int vfs_remount(const char *path, bool readonly);
 int vfs_pin_lookup(vfs_node_t *node);
 void vfs_release_lookups(struct thread *thread);
 void vfs_set_cwd_mount(struct process *proc, struct vfs_mount *mount);

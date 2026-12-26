@@ -231,6 +231,18 @@ static bool install_writable(const block_device_t *disk, const block_device_t *d
     return dev == disk->reinstall_home && disk->reinstall_phase == SZPONT_BLK_FRESH_DEPLOY;
 }
 
+bool block_promote_mount(block_device_t *dev) {
+    begin_io(dev);
+    spinlock_acquire(&registry_lock);
+    block_device_t *disk = disk_of(dev);
+    bool ok = dev->mounted && !dev->mount_writable && !stale_partition(dev) &&
+              !dev->read_only && !disk->read_only && !disk->owner;
+    if (ok) dev->mount_writable = true;
+    spinlock_release(&registry_lock);
+    end_io(dev);
+    return ok;
+}
+
 bool block_claim_mount_mode(block_device_t *dev, file_descriptor_t *reservation, bool readonly) {
     if (!dev) return false;
     /* Drain any raw writer before reserving its physical range. A mount must
