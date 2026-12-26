@@ -85,6 +85,56 @@ uint32_t color_256(int idx) {
     return DEFAULT_FG_COLOR;
 }
 
+std::string_view take_field(std::string_view &text, char delimiter) {
+    auto end = text.find(delimiter);
+    auto field = text.substr(0, end);
+    text.remove_prefix(end == text.npos ? text.size() : end + 1);
+    return field;
+}
+
+int osc_number(std::string_view field) {
+    if (field.empty() || field.size() > 3) return -1;
+    int value = 0;
+    for (char c : field) {
+        if (c < '0' || c > '9') return -1;
+        value = 10 * value + c - '0';
+    }
+    return value;
+}
+
+// #RGB through #RRRRGGGGBBBB, or rgb:r/g/b with independent component widths.
+bool parse_color(std::string_view spec, uint32_t &color) {
+    size_t width = 0;
+    if (spec.substr(0, 1) == "#") {
+        spec.remove_prefix(1);
+        if (spec.empty() || spec.size() % 3) return false;
+        width = spec.size() / 3;
+    } else if (spec.substr(0, 4) == "rgb:" || spec.substr(0, 4) == "RGB:") {
+        spec.remove_prefix(4);
+        if (spec.empty() || spec.back() == '/') return false;
+    } else return false;
+
+    uint32_t packed = 0xff;
+    for (int channel = 0; channel < 3; ++channel) {
+        auto part = width ? spec.substr(0, width) : take_field(spec, '/');
+        if (width) spec.remove_prefix(width);
+        if (part.empty() || part.size() > 4) return false;
+        unsigned value = 0;
+        for (char c : part) {
+            value <<= 4;
+            if (c >= '0' && c <= '9') value += c - '0';
+            else if (c >= 'a' && c <= 'f') value += c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') value += c - 'A' + 10;
+            else return false;
+        }
+        unsigned max = (1u << (4 * part.size())) - 1;
+        packed = (packed << 8) | ((value * 255 + max / 2) / max);
+    }
+    if (!spec.empty()) return false;
+    color = packed;
+    return true;
+}
+
 bool is_word_char(uint32_t cp) {
     if (cp >= '0' && cp <= '9') return true;
     if (cp >= 'A' && cp <= 'Z') return true;
@@ -125,6 +175,8 @@ void TerminalSession::reset_attributes() {
 }
 
 void TerminalSession::reset_terminal() {
+    for (int i = 0; i < 256; ++i) palette_[i] = color_256(i);
+    overrides_.fill(0);
     cols_ = std::clamp(cols_, 16, 256);
     rows_ = std::clamp(rows_, 4, 128);
     screen_ = {};
@@ -499,7 +551,7 @@ void TerminalSession::paste(std::string_view text) {
     enqueue_input(text, bracketed_paste_);
 }
 
-void TerminalSession::enqueue_input(std::string_view data, bool bracketed) {
+void TerminalSession::enqueue_input(std::string_view data, bool bracketed, bool reply) {
     if (!alive_ || child_pid_ <= 1 || closing() || master_fd_ < 0 || data.empty()) return;
     constexpr size_t limit = 16 * 1024 * 1024;
     constexpr std::string_view begin = "\033[200~", end = "\033[201~";
@@ -518,6 +570,7 @@ void TerminalSession::enqueue_input(std::string_view data, bool bracketed) {
     pending_input_.append(data);
     if (bracketed) pending_input_.append(end);
     flush_input();
+    if (reply) return; // Device reports must not scroll the user's viewport.
     screen_.view_anchor = {-1, 0};
     if (screen_.offset != 0) {
         screen_.offset = 0;
@@ -1002,10 +1055,10 @@ void TerminalSession::handle_sgr() {
         else if (code == 25) screen_.cursor.attrs &= ~AttrBlink;
         else if (code == 27) screen_.cursor.attrs &= ~AttrReverse;
         else if (code == 29) screen_.cursor.attrs &= ~AttrStrike;
-        else if (code >= 30 && code <= 37) screen_.cursor.fg = g_ansi_16[code - 30];
+        else if (code >= 30 && code <= 37) screen_.cursor.fg = INDEXED_COLOR_BASE + (code - 30);
         else if (code == 38) {
             if (i + 2 < csi_argc_ && csi_args_[i + 1] == 5) {
-                screen_.cursor.fg = color_256(csi_args_[i + 2]);
+                if (csi_args_[i + 2] < 256) screen_.cursor.fg = INDEXED_COLOR_BASE + csi_args_[i + 2];
                 i += 2;
             } else if (i + 4 < csi_argc_ && csi_args_[i + 1] == 2) {
                 uint8_t r = static_cast<uint8_t>(std::clamp(csi_args_[i + 2], 0, 255));
@@ -1016,10 +1069,10 @@ void TerminalSession::handle_sgr() {
                 i += 4;
             }
         } else if (code == 39) screen_.cursor.fg = DEFAULT_FG_COLOR;
-        else if (code >= 40 && code <= 47) screen_.cursor.bg = g_ansi_16[code - 40];
+        else if (code >= 40 && code <= 47) screen_.cursor.bg = INDEXED_COLOR_BASE + (code - 40);
         else if (code == 48) {
             if (i + 2 < csi_argc_ && csi_args_[i + 1] == 5) {
-                screen_.cursor.bg = color_256(csi_args_[i + 2]);
+                if (csi_args_[i + 2] < 256) screen_.cursor.bg = INDEXED_COLOR_BASE + csi_args_[i + 2];
                 i += 2;
             } else if (i + 4 < csi_argc_ && csi_args_[i + 1] == 2) {
                 uint8_t r = static_cast<uint8_t>(std::clamp(csi_args_[i + 2], 0, 255));
@@ -1030,8 +1083,8 @@ void TerminalSession::handle_sgr() {
                 i += 4;
             }
         } else if (code == 49) screen_.cursor.bg = DEFAULT_BG_COLOR;
-        else if (code >= 90 && code <= 97) screen_.cursor.fg = g_ansi_16[code - 90 + 8];
-        else if (code >= 100 && code <= 107) screen_.cursor.bg = g_ansi_16[code - 100 + 8];
+        else if (code >= 90 && code <= 97) screen_.cursor.fg = INDEXED_COLOR_BASE + (code - 90 + 8);
+        else if (code >= 100 && code <= 107) screen_.cursor.bg = INDEXED_COLOR_BASE + (code - 100 + 8);
     }
 }
 
@@ -1228,6 +1281,64 @@ void TerminalSession::put_graphic(Cell graphic) {
     }
 }
 
+void TerminalSession::handle_osc(bool bell) {
+    std::string_view fields = osc_buf_;
+    int command = osc_number(take_field(fields, ';'));
+    if (command == 0 || command == 2) {
+        if (!fields.empty() && osc_buf_.size() <= 255 && SzpontUI::Utf8::valid(fields)) {
+            title_.assign(fields);
+            if (on_title_changed) on_title_changed(title_);
+        }
+        return;
+    }
+    if (command >= 110 && command <= 112) {
+        if (fields.empty()) overrides_[command - 110] = 0;
+        return;
+    }
+    if (command == 104 && fields.empty()) {
+        for (int i = 0; i < 256; ++i) palette_[i] = color_256(i);
+        return;
+    }
+    if (fields.empty() || fields.back() == ';') return;
+
+    // Stage changes and reports together: a malformed suffix cancels the whole OSC.
+    std::string reports;
+    auto report = [&](int code, int index, uint32_t rgb) {
+        reports += "\033]" + std::to_string(code) + ";";
+        if (index >= 0) reports += std::to_string(index) + ";";
+        char spec[24];
+        std::snprintf(spec, sizeof(spec), "rgb:%04x/%04x/%04x",
+                      ((rgb >> 16) & 255u) * 257, ((rgb >> 8) & 255u) * 257, (rgb & 255u) * 257);
+        reports += spec;
+        reports += bell ? "\a" : "\033\\";
+    };
+    if (command == 4 || command == 104) {
+        auto colors = palette_;
+        while (!fields.empty()) {
+            int index = osc_number(take_field(fields, ';'));
+            if (index < 0 || index > 255) return;
+            if (command == 104) {
+                colors[index] = color_256(index);
+                continue;
+            }
+            auto spec = take_field(fields, ';');
+            if (spec == "?") report(4, index, colors[index]);
+            else if (!parse_color(spec, colors[index])) return;
+        }
+        palette_ = colors;
+    } else if (command >= 10 && command <= 12) {
+        auto colors = overrides_;
+        for (int code = command; !fields.empty(); ++code) {
+            if (code > 12) return;
+            auto spec = take_field(fields, ';');
+            if (spec == "?") report(code, -1, dynamic_color(code - 10));
+            else if (!parse_color(spec, colors[code - 10])) return;
+        }
+        overrides_ = colors;
+    }
+    if (!reports.empty()) enqueue_input(reports, false, true);
+}
+
 void TerminalSession::put_byte(uint8_t byte) {
     using State = ParserState;
     auto &c = screen_.cursor;
@@ -1250,24 +1361,21 @@ void TerminalSession::put_byte(uint8_t byte) {
         return;
     }
     if (state_ == State::String || state_ == State::StringEsc) {
-        if ((osc_ && byte == '\a') || (state_ == State::StringEsc && byte == '\\')) {
+        if ((osc_ && state_ == State::String && byte == '\a') || (state_ == State::StringEsc && byte == '\\')) {
             state_ = State::Normal;
-            if (osc_ && !oversized_ && osc_buf_.size() > 2 &&
-                (osc_buf_.rfind("0;", 0) == 0 || osc_buf_.rfind("2;", 0) == 0) &&
-                SzpontUI::Utf8::valid(osc_buf_)) {
-                title_ = osc_buf_.substr(2);
-                if (on_title_changed) on_title_changed(title_);
-            }
+            if (osc_ && !oversized_) handle_osc(byte == '\a');
             return;
         }
-        if (state_ == State::StringEsc) {
+        if (osc_ && (byte == '\r' || byte == '\n')) {
+            state_ = State::Normal; // Recover an unterminated OSC at the next line.
+        } else if (state_ == State::StringEsc) {
             // A new escape sequence cancels an unterminated string.
             state_ = State::Esc;
         } else {
             if (byte == 0x1b) state_ = State::StringEsc;
-            else if (osc_ && byte >= 32 && byte != 127) {
-                if (osc_buf_.size() < 255) osc_buf_ += static_cast<char>(byte);
-                else oversized_ = true;
+            else if (osc_ && !oversized_) {
+                if (byte < 32 || byte == 127 || osc_buf_.size() >= 4096) oversized_ = true;
+                else osc_buf_ += static_cast<char>(byte);
             }
             return;
         }

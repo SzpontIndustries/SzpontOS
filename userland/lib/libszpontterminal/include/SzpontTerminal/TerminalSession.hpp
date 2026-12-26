@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -14,6 +15,8 @@ namespace SzpontTerminal {
 
 constexpr uint32_t DEFAULT_BG_COLOR = 0x00000000u;
 constexpr uint32_t DEFAULT_FG_COLOR = 0x00000001u;
+// Cell colors are default tokens, palette references, or opaque ARGB.
+constexpr uint32_t INDEXED_COLOR_BASE = 0x100u;
 
 enum CellAttr : uint16_t {
     AttrBold      = 1 << 0,
@@ -176,6 +179,20 @@ private:
     void index_line(bool reverse = false);
     void tabulate(int count, bool reverse = false);
     void handle_sgr();
+    void handle_osc(bool bell);
+    std::array<uint32_t, 256> palette_{};
+    // OSC 10, 11, 12: foreground, background, cursor. Zero means inherit.
+    std::array<uint32_t, 3> profile_colors_{0xFFDCFCE7, 0xFF06120E, 0xFF22E568};
+    std::array<uint32_t, 3> overrides_{};
+    uint32_t dynamic_color(int slot) const {
+        return overrides_[slot] ? overrides_[slot] : profile_colors_[slot];
+    }
+    uint32_t resolve_color(uint32_t value) const {
+        if (value == DEFAULT_FG_COLOR) return dynamic_color(0);
+        if (value == DEFAULT_BG_COLOR) return dynamic_color(1);
+        if (value - INDEXED_COLOR_BASE < palette_.size()) return palette_[value - INDEXED_COLOR_BASE];
+        return value;
+    }
     void handle_csi(char final_char);
     void put_byte(uint8_t byte);
     void put_codepoint(uint32_t cp);
@@ -242,7 +259,7 @@ private:
     std::string pending_input_;
     size_t input_offset_{0};
     bool write_failed_{false};
-    void enqueue_input(std::string_view data, bool bracketed);
+    void enqueue_input(std::string_view data, bool bracketed, bool reply = false);
     void flush_input();
     uint32_t utf8_min_{0};
     uint32_t utf8_cp_{0};

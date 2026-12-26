@@ -67,6 +67,8 @@ protected:
     void on_focus_out(SzpontUI::Event &event) override;
 
 private:
+    Palette profile_palette() const;
+    void sync_profile_colors();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
     void request_paste(SzpontUI::X11Backend::Channel channel);
     struct ViewState {

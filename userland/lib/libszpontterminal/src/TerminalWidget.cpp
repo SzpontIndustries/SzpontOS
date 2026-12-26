@@ -14,11 +14,6 @@ using namespace SzpontUI;
 
 namespace {
 
-Color resolve_rgb(uint32_t val, Color default_col) {
-    if (val == DEFAULT_BG_COLOR || val == DEFAULT_FG_COLOR) return default_col;
-    return Color::from_argb(val);
-}
-
 Color brighten_bold(Color c) {
     return Color(
         static_cast<uint8_t>(std::min(255, c.r + 36)),
@@ -113,6 +108,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         profile_ = profiles.current();
         term_conn_ = profiles.changed.connect([this] { apply_profile(TerminalProfiles::instance().current()); });
     }
+    sync_profile_colors();
     update_font_metrics();
     theme_conn_ = tm.changed.connect([this] { apply_profile(profile_); });
 }
@@ -163,7 +159,12 @@ void TerminalWidget::add_menu_action(std::string label, std::function<void()> ac
     menu_actions_.push_back(std::move(action));
 }
 
-TerminalWidget::Palette TerminalWidget::current_palette() const {
+void TerminalWidget::sync_profile_colors() {
+    auto pal = profile_palette();
+    state_.session->profile_colors_ = {pal.fg.to_argb(), pal.bg.to_argb(), pal.cursor.to_argb()};
+}
+
+TerminalWidget::Palette TerminalWidget::profile_palette() const {
     auto &theme = current_theme();
     Palette pal{
         theme.background(),
@@ -244,6 +245,7 @@ std::shared_ptr<GlyphBitmap> TerminalWidget::resolve_glyph(uint32_t codepoint) {
 void TerminalWidget::apply_profile(const TerminalProfile &next) {
     if (next.font_size != profile_.font_size) font_size_override_ = 0;
     profile_ = next;
+    sync_profile_colors();
     update_font_metrics();
     state_.session->set_scrollback_limit(profile_.scrollback);
     update_layout_metrics();
@@ -308,6 +310,7 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     int rows = state_.session->rows();
 
     state_ = ViewState{};
+    sync_profile_colors();
     auto session = state_.session;
     session->set_scrollback_limit(profile_.scrollback);
     if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_)) {
@@ -547,6 +550,14 @@ bool TerminalWidget::draw_special_glyph(Painter &painter, uint32_t cp, Rect cell
     }
 }
 
+TerminalWidget::Palette TerminalWidget::current_palette() const {
+    auto pal = profile_palette();
+    pal.fg = Color::from_argb(state_.session->dynamic_color(0));
+    pal.bg = Color::from_argb(state_.session->dynamic_color(1));
+    pal.cursor = Color::from_argb(state_.session->dynamic_color(2));
+    return pal;
+}
+
 void TerminalWidget::on_paint(Painter &painter) {
     auto pal = current_palette();
     painter.fill_rect({0, 0, width(), height()}, pal.bg);
@@ -608,8 +619,8 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             const int px = grid_rect_.x + c * cell_w_;
             Rect cr{px, py, cell_w_ * cell.width, cell_h_};
 
-            Color fg = resolve_rgb(cell.fg, pal.fg);
-            Color bg = resolve_rgb(cell.bg, pal.bg);
+            Color fg = Color::from_argb(sess.resolve_color(cell.fg));
+            Color bg = Color::from_argb(sess.resolve_color(cell.bg));
             if (cell.attrs & AttrReverse) std::swap(fg, bg);
             if (cell.bg != DEFAULT_BG_COLOR || (cell.attrs & AttrReverse)) painter.fill_rect(cr, bg);
 
