@@ -289,15 +289,28 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
     return app;
 }
 
-std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime_type) {
-    std::vector<XdgApp> apps;
+static std::vector<std::string> system_dirs(const char *key, const char *fallback) {
+    const char *value = getenv(key);
+    std::vector<std::string> dirs;
+    for (const auto &dir : split_list(value && *value ? value : fallback, ':')) {
+        if (dir.front() == '/' && std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) dirs.push_back(dir);
+    }
+    return dirs;
+}
+
+static std::vector<std::string> application_dirs() {
     std::vector<std::string> directories;
     const char *data = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");
     if (data && *data == '/') directories.emplace_back(std::string(data) + "/applications");
     else if (home && *home == '/') directories.emplace_back(std::string(home) + "/.local/share/applications");
-    directories.emplace_back("/usr/local/share/applications");
-    directories.emplace_back("/usr/share/applications");
+    for (const auto &dir : system_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"))
+        directories.push_back(dir + "/applications");
+    return directories;
+}
+
+static std::vector<XdgApp> installed_apps(const std::vector<std::string> &directories, bool menu) {
+    std::vector<XdgApp> apps;
     std::set<std::string> seen;
     for (const auto &directory : directories) {
         DIR *dir = opendir(directory.c_str());
@@ -305,22 +318,22 @@ std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime_type)
         while (auto *entry = readdir(dir)) {
             std::string name(entry->d_name);
             if (name.size() <= 8 || name.substr(name.size() - 8) != ".desktop") continue;
-            auto app = load_entry(directory + "/" + name);
+            auto app = XdgRegistry::load_entry(directory + "/" + name);
             if (app.id.empty() || !seen.insert(app.id).second) continue;
             if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
-            if (mime_type.empty()) {
-                if (app.no_display || arguments(app).empty()) continue;
-            } else {
-                const auto &types = app.mime_types;
-                if (std::find(types.begin(), types.end(), mime_type) == types.end()) continue;
-                auto args = arguments(app, {}, true);
-                if (args.empty() || !executable(args.front())) continue;
-            }
+            if (menu && (app.no_display || app.terminal)) continue;
+            auto args = arguments(app, {}, !menu);
+            if (args.empty() || !executable(args.front())) continue;
+            const auto &bin = args.front();
+            if (bin.substr(bin.find_last_of('/') + 1) == "szponterm" && args.size() > 1 && args[1] == "-e" &&
+                (menu || args.size() < 3 || !executable(args[2]))) continue;
             apps.push_back(std::move(app));
         }
         closedir(dir);
     }
-    std::sort(apps.begin(), apps.end(), [](const auto &a, const auto &b) { return a.name < b.name; });
+    std::sort(apps.begin(), apps.end(), [](const auto &a, const auto &b) {
+        return a.name == b.name ? a.id < b.id : a.name < b.name;
+    });
     return apps;
 }
 
@@ -359,86 +372,130 @@ struct Association {
     std::vector<std::string> ids;
 };
 
-static Association lookup(const std::string &data, const std::string &mime) {
-    Association match;
-    bool defaults = false;
+struct MimeLayer {
+    Association defaults, added, removed;
+};
+
+static MimeLayer lookup(const std::string &data, const std::string &mime) {
+    MimeLayer layer;
+    Association *match = nullptr;
     for (size_t pos = 0, next; pos < data.size(); pos = next) {
         next = data.find('\n', pos);
         next = next == std::string::npos ? data.size() : next + 1;
         auto line = trim(data.substr(pos, next - pos));
         if (line.empty()) continue;
         if (line.front() == '[') {
-            defaults = line == "[Default Applications]";
-            if (defaults && match.section == std::string::npos) match.section = next;
-        } else if (defaults) {
+            if (line == "[Default Applications]") match = &layer.defaults;
+            else if (line == "[Added Associations]") match = &layer.added;
+            else if (line == "[Removed Associations]") match = &layer.removed;
+            else match = nullptr;
+            if (match && match->section == std::string::npos) match->section = next;
+        } else if (match) {
             auto eq = line.find('=');
             if (eq == std::string::npos || trim(line.substr(0, eq)) != mime) continue;
-            if (match.lines.empty()) match.ids = split_list(line.substr(eq + 1));
-            match.lines.emplace_back(pos, next - pos);
+            for (auto &id : split_list(line.substr(eq + 1))) match->ids.push_back(std::move(id));
+            match->lines.emplace_back(pos, next - pos);
         }
     }
-    return match;
+    return layer;
 }
 
-XdgRegistry::Version XdgRegistry::version_of(const std::string &directory, const std::string &mime,
-                                             const std::string &data) {
-    Version version;
-    version.directory = directory;
-    version.mime = mime;
-    // Include duplicate entries and fallback IDs, even for uninstalled apps.
-    auto match = lookup(data, mime);
-    version.ids = std::move(match.ids);
-    for (auto [pos, length] : match.lines) {
-        version.lines.append(data, pos, length);
-        if (version.lines.back() != '\n') version.lines += '\n';
+std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *version, int *error,
+                                         const std::string *user_data) {
+    if (error) *error = 0;
+    if (version) *version = {};
+    if (mime.empty()) return {};
+    auto config = config_directory();
+    auto dirs = application_dirs();
+    auto apps = installed_apps(dirs, false);
+    std::vector<std::string> defaults, added;
+    std::set<std::string> decided, eligible;
+    auto apply = [&](const std::string &directory, bool user = false) {
+        std::string contents;
+        if (!user || !user_data) {
+            if (int err = read_list(directory + "/mimeapps.list", contents)) {
+                if (error && !*error) *error = err;
+                return;
+            }
+        }
+        const auto &data = user && user_data ? *user_data : contents;
+        auto layer = lookup(data, mime);
+        if (user && version) {
+            version->directory = config;
+            version->mime = mime;
+            for (auto [pos, length] : layer.defaults.lines) {
+                version->lines.append(data, pos, length);
+                if (version->lines.back() != '\n') version->lines += '\n';
+            }
+        }
+        // Defaults rank compatible handlers; they cannot revive a removed ID.
+        defaults.insert(defaults.end(), layer.defaults.ids.begin(), layer.defaults.ids.end());
+        decided.insert(layer.removed.ids.begin(), layer.removed.ids.end());
+        for (const auto &id : layer.added.ids) {
+            if (!decided.insert(id).second) continue;
+            eligible.insert(id);
+            added.push_back(id);
+        }
+    };
+    if (!config.empty()) apply(config, true);
+    else if (error) *error = EINVAL;
+    for (const auto &dir : system_dirs("XDG_CONFIG_DIRS", "/etc/xdg")) apply(dir);
+    for (const auto &dir : dirs) {
+        apply(dir);
+        // Lower data directories cannot change a higher-priority desktop entry.
+        for (const auto &app : apps) {
+            auto id = app.id + ".desktop";
+            if (app.desktop_file != dir + "/" + id || !decided.insert(id).second) continue;
+            const auto &types = app.mime_types;
+            if (std::find(types.begin(), types.end(), mime) != types.end()) eligible.insert(id);
+        }
     }
-    return version;
+    std::map<std::string, XdgApp *> available;
+    for (auto &app : apps) available.emplace(app.id + ".desktop", &app);
+    std::vector<XdgApp> ordered;
+    auto append = [&](const std::string &id) {
+        if (!eligible.erase(id)) return;
+        auto entry = available.find(id);
+        if (entry == available.end()) return;
+        if (version) version->handlers.push_back(entry->second->desktop_file);
+        ordered.push_back(std::move(*entry->second));
+    };
+    for (const auto &id : defaults) append(id);
+    for (const auto &id : added) append(id);
+    for (const auto &app : apps) if (!app.id.empty()) append(app.id + ".desktop");
+    return ordered;
+}
+
+std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime) {
+    if (mime.empty()) return installed_apps(application_dirs(), true);
+    return resolve(mime, nullptr, nullptr);
 }
 
 int XdgRegistry::read_version(const std::string &mime, Version &version) {
-    version = {};
-    auto config = config_directory();
-    if (config.empty() || mime.empty()) return EINVAL;
-    std::string data;
-    if (int error = read_list(config + "/mimeapps.list", data)) return error;
-    version = version_of(config, mime, data);
+    int error = 0;
+    resolve(mime, &version, &error);
+    if (error || mime.empty()) {
+        version = {};
+        return error ? error : EINVAL;
+    }
     return 0;
 }
 
 XdgApp XdgRegistry::default_application(const std::string &mime_type) {
-    if (mime_type.empty()) return {};
-    return default_application(mime_type, scan_applications(mime_type));
+    auto apps = resolve(mime_type, nullptr, nullptr);
+    return apps.empty() ? XdgApp{} : std::move(apps.front());
 }
 
 XdgApp XdgRegistry::default_application(const std::string &mime_type, const std::vector<XdgApp> &apps,
                                         int *read_error, Version *version) {
-    if (read_error) *read_error = 0;
-    if (version) *version = {};
-    if (mime_type.empty()) return {};
-    if (apps.empty() && !version) return {};
-    Version local;
-    auto &user = version ? *version : local;
-    int error = read_version(mime_type, user);
-    if (read_error) *read_error = error;
-    if (apps.empty()) return {};
-    auto resolve = [&](const std::vector<std::string> &ids) -> const XdgApp * {
-        for (const auto &id : ids) {
-            for (const auto &app : apps) {
-                if (app.id + ".desktop" == id) return &app;
-            }
-        }
-        return nullptr;
-    };
-    if (const auto *app = resolve(user.ids)) return *app;
-    std::string system;
-    if (int err = read_list("/etc/xdg/mimeapps.list", system)) {
-        if (read_error && !error) *read_error = err;
-    } else if (const auto *app = resolve(lookup(system, mime_type).ids)) return *app;
-    return apps.front();
+    for (const auto &handler : resolve(mime_type, version, read_error)) {
+        for (const auto &app : apps) if (app.id == handler.id) return handler;
+    }
+    return {};
 }
 
 static void replace_association(std::string &data, const std::string &mime, const std::string &lines) {
-    auto match = lookup(data, mime);
+    auto match = lookup(data, mime).defaults;
     for (auto i = match.lines.rbegin(); i != match.lines.rend(); ++i)
         data.erase(i->first, i->second);
     if (!lines.empty()) {
@@ -508,9 +565,6 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
             expected->second.directory != config || expected->second.mime != mime) return fail(EINVAL);
         if (id.empty()) continue;
         if (trim(id) != id || id.find_first_of(";\r\n/") != std::string::npos) return fail(EINVAL);
-        auto apps = scan_applications(mime);
-        if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) { return app.id == id; }))
-            return fail(ENOENT);
     }
     result.mime.clear();
     // The directory inode survives rename. Hold it through the durability barrier.
@@ -523,19 +577,28 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
     if (int error = read_list(path, original)) return fail(error);
     std::string data = original;
     for (const auto &[mime, id] : choices) {
-        auto current = version_of(config, mime, original);
-        if (current.lines != base.at(mime).lines) {
+        Version current;
+        int error = 0;
+        auto apps = resolve(mime, &current, &error, &original);
+        if (error) return fail(error);
+        const auto &expected = base.at(mime);
+        if (current.lines != expected.lines || current.handlers != expected.handlers) {
             result.mime = mime;
             result.current = std::move(current);
             if (restore) continue; // Undo only keys still owned by this publication.
             result.status = UpdateStatus::Conflict;
             return fail(EAGAIN);
         }
+        if (!id.empty() && std::none_of(apps.begin(), apps.end(), [&](const auto &app) { return app.id == id; })) {
+            result.mime = mime;
+            return fail(ENOENT);
+        }
         std::string lines = restore ? restore->at(mime).lines : id.empty() ? "" : mime + "=" + id + ".desktop;\n";
         if (current.lines == lines) continue;
         replace_association(data, mime, lines);
         result.before.emplace(mime, std::move(current));
-        result.after.emplace(mime, version_of(config, mime, data));
+        resolve(mime, &result.after[mime], &error, &data);
+        if (error) return fail(error);
     }
     if (data == original) result.status = UpdateStatus::Unchanged;
     else {

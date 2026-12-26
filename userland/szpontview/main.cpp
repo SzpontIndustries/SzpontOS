@@ -9,7 +9,7 @@ int main(int argc, char *argv[]) {
 
     auto window = std::make_shared<ImageViewerWindow>();
     window->show();
-    window->open_image(argc > 1 && argv[1] ? argv[1] : default_wallpaper());
+    if (argc > 1 && argv[1] && *argv[1]) window->open_image(argv[1]);
 
     return app.exec();
 }

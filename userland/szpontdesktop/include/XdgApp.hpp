@@ -35,7 +35,7 @@ public:
     class Version {
         friend class XdgRegistry;
         std::string directory, mime, lines;
-        std::vector<std::string> ids;
+        std::vector<std::string> handlers; // ordered desktop paths, including inherited choices
     public:
         bool valid() const { return !directory.empty(); }
     };
@@ -66,7 +66,8 @@ public:
     static const XdgApp *find_by_id(const std::vector<XdgApp> &apps, const std::string &id);
 private:
     static Result transact(const Choices &choices, const Versions &base, const Versions *restore);
-    static Version version_of(const std::string &directory, const std::string &mime, const std::string &data);
+    static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
+                                       const std::string *user_data = nullptr);
 };
 
 } // namespace SzpontDesktop
