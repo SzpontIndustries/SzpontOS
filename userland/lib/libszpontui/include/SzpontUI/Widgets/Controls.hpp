@@ -82,6 +82,7 @@ protected:
     void on_key_down(KeyEvent &event) override;
 
 private:
+    template<class Control> struct NavigationInput;
     struct Content;
     std::shared_ptr<Content> content_;
 };

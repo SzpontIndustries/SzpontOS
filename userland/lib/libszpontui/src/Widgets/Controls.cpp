@@ -2,6 +2,7 @@
 #include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
+#include <SzpontUI/Theme/ProfileIO.hpp>
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -262,6 +263,90 @@ std::string join_path(const std::string &dir, const std::string &name) {
     return dir == "/" ? dir + name : dir + "/" + name;
 }
 
+using Bookmarks = std::vector<std::string>;
+constexpr size_t bookmark_limit = 128;
+
+bool valid_bookmark(const std::string &path) {
+    return !path.empty() && path.front() == '/' && path.size() < 256 &&
+           path.find_first_of("\r\n\0", 0, 3) == std::string::npos;
+}
+
+bool load_bookmarks(const std::string &path, Bookmarks &out) {
+    // Read a single atomic snapshot. Never rewrite a truncated or malformed list.
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT;
+    struct stat st{};
+    char data[bookmark_limit * 256];
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+              st.st_size >= 0 && static_cast<size_t>(st.st_size) <= sizeof(data);
+    size_t used = 0;
+    while (ok && used < static_cast<size_t>(st.st_size)) {
+        auto n = read(fd, data + used, st.st_size - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ok = false;
+        else used += n;
+    }
+    if (::close(fd) || !ok) return false;
+    size_t start = 0;
+    for (size_t i = 0; i < used; ++i) {
+        if (data[i] != '\n') continue;
+        std::string entry(data + start, i - start);
+        if (!valid_bookmark(entry) || out.size() == bookmark_limit ||
+            std::find(out.begin(), out.end(), entry) != out.end()) return false;
+        out.push_back(std::move(entry));
+        start = i + 1;
+    }
+    return start == used;
+}
+
+struct BookmarkJob {
+    enum class Operation { Load, Add, Remove } operation;
+    std::string path, error;
+    Bookmarks entries;
+    bool loaded{};
+
+    void execute() {
+        auto dir = ProfileIO::profile_directory();
+        auto name = "bookmarks-" + std::to_string(geteuid());
+        auto file = dir + "/" + name + ".conf";
+        if (dir.empty() || file.size() + 3 >= 256) {
+            error = "Bookmark folder unavailable.";
+            return;
+        }
+        // Replay only the requested edit if another picker published first.
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            Bookmarks current;
+            if (!load_bookmarks(file, current)) {
+                error = "Cannot read bookmarks.";
+                return;
+            }
+            entries = current;
+            loaded = true;
+            if (operation == Operation::Load) return;
+            auto found = std::find(entries.begin(), entries.end(), path);
+            if (operation == Operation::Add) {
+                if (found != entries.end()) return;
+                if (!valid_bookmark(path)) { error = "Invalid bookmark path."; return; }
+                if (entries.size() == bookmark_limit) { error = "Bookmark list full."; return; }
+                entries.push_back(path);
+            } else {
+                if (found == entries.end()) return;
+                entries.erase(found);
+            }
+            auto result = ProfileIO::publish_profile(name, current, entries, load_bookmarks,
+                [&](FILE *stream) {
+                    for (const auto &entry : entries)
+                        if (fprintf(stream, "%s\n", entry.c_str()) < 0) return false;
+                    return true;
+                }, error, "Bookmarks changed. Try again.");
+            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) return;
+            entries = std::move(current);
+            if (result != ProfileSave::Conflict || attempt == 3) return;
+            error.clear();
+        }
+    }
+};
+
 // One worker per dialog. Only the mailbox and cancellation counter cross
 // threads; in particular the worker never owns a Window or an Application.
 struct PickerIO {
@@ -284,6 +369,7 @@ struct PickerIO {
     pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
     std::atomic<uint64_t> generation{0};
     std::unique_ptr<Job> pending, ready, retired;
+    std::unique_ptr<BookmarkJob> bookmark_pending, bookmark_ready;
     std::vector<ListEntry> discarded;
     bool stopping{};
 
@@ -336,11 +422,24 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
-    std::unique_ptr<Job> take() {
+    // Bookmark edits survive navigation cancellation. The UI submits at most
+    // one at a time, independently of the replaceable scan mailbox.
+    void bookmarks(BookmarkJob::Operation operation, std::string path) {
+        auto job = std::make_unique<BookmarkJob>();
+        job->operation = operation;
+        job->path = std::move(path);
+        pthread_mutex_lock(&mutex);
+        bookmark_pending = std::move(job);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks) {
         eventfd_t count;
         while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
         pthread_mutex_lock(&mutex);
         auto job = std::move(ready);
+        bookmarks = std::move(bookmark_ready);
         pthread_mutex_unlock(&mutex);
         return job;
     }
@@ -356,11 +455,20 @@ struct PickerIO {
     void run() {
         for (;;) {
             pthread_mutex_lock(&mutex);
-            while (!pending && !retired && !stopping) pthread_cond_wait(&wake, &mutex);
+            while (!pending && !bookmark_pending && !retired && !stopping) pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
             auto old = std::move(retired);
+            auto bookmarks = std::move(bookmark_pending);
             auto job = std::move(pending);
             pthread_mutex_unlock(&mutex);
+            if (bookmarks && (!done || bookmarks->operation != BookmarkJob::Operation::Load)) {
+                try { bookmarks->execute(); }
+                catch (const std::bad_alloc &) { bookmarks->loaded = false; bookmarks->error = "Out of memory"; }
+                pthread_mutex_lock(&mutex);
+                bookmark_ready = std::move(bookmarks);
+                pthread_mutex_unlock(&mutex);
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+            }
             if (done) return;
             old.reset();
             if (!job || job->generation != generation) continue;
@@ -533,21 +641,44 @@ struct PickerIO {
 
 } // namespace
 
+// Let Alt navigation bubble to the dialog before text or list cursor handling.
+template<class Control>
+struct FilePicker::NavigationInput : Control {
+    void on_key_down(KeyEvent &event) override {
+        if (event.modifiers().alt && (event.keysym() == XK_Left || event.keysym() == XK_Right ||
+            event.keysym() == XK_Up || event.keysym() == XK_Home)) return;
+        Control::on_key_down(event);
+    }
+};
+
 struct FilePicker::Content : Widget {
     FilePicker &picker;
     bool save;
     std::string directory;
     std::string status;
-    std::shared_ptr<TextBox> path{std::make_shared<TextBox>()};
-    std::shared_ptr<ListBox> files{std::make_shared<ListBox>()};
+    std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
+    std::shared_ptr<ListBox> files{std::make_shared<NavigationInput<ListBox>>()};
+    std::shared_ptr<Button> back{std::make_shared<Button>("Back")};
+    std::shared_ptr<Button> forward{std::make_shared<Button>("Forward")};
+    std::shared_ptr<Button> home{std::make_shared<Button>("Home")};
     std::shared_ptr<Button> up{std::make_shared<Button>("Up")};
-    std::shared_ptr<TextBox> folder_name{std::make_shared<TextBox>()};
+    std::shared_ptr<ListBox> places{std::make_shared<NavigationInput<ListBox>>()};
+    std::shared_ptr<Button> add{std::make_shared<Button>("Add bookmark")};
+    std::shared_ptr<Button> remove{std::make_shared<Button>("Remove bookmark")};
+    std::shared_ptr<TextBox> folder_name{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<Button> create{std::make_shared<Button>("Create folder")};
     std::shared_ptr<Switch> hidden{std::make_shared<Switch>("Show hidden")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
     std::shared_ptr<Button> apply;
     using Action = PickerIO::Action;
+    using Operation = BookmarkJob::Operation;
     std::shared_ptr<PickerIO> io;
+    std::vector<std::string> history;
+    int cursor{-1}, pending_cursor{-1};
+    std::string home_path, bookmark_error;
+    Bookmarks bookmarks;
+    bool bookmark_busy{};
+    int bookmark_ticks{};
     std::string draft, pending_parent;
     file_version_t folder{};
     TimerId timer{};
@@ -559,7 +690,25 @@ struct FilePicker::Content : Widget {
         : Widget("FilePicker"), picker(parent), save(save_mode),
           apply(std::make_shared<Button>(save ? "Save" : "Open")) {
         add_child(path);
+        add_child(back);
+        add_child(forward);
         add_child(up);
+        add_child(home);
+        add_child(add);
+        add_child(remove);
+        add_child(places);
+        back->on_click.connect([this] { travel(-1); });
+        forward->on_click.connect([this] { travel(1); });
+        home->on_click.connect([this] { request(Action::Browse, home_path); });
+        add->on_click.connect([this] { change_bookmarks(Operation::Add, directory); });
+        remove->on_click.connect([this] {
+            if (places->selected() >= 0) change_bookmarks(Operation::Remove, bookmarks[places->selected()]);
+        });
+        places->on_selected.connect([this](int index) {
+            request(Action::Browse, bookmarks[index]);
+        });
+        places->on_activated.connect([this](int index) { request(Action::Browse, bookmarks[index]); });
+        update_buttons();
         add_child(folder_name);
         add_child(create);
         add_child(hidden);
@@ -581,13 +730,7 @@ struct FilePicker::Content : Widget {
             files->set_selected(-1);
             if (!busy || active != Action::Initial) invalidate_request();
         });
-        up->on_click.connect([this]() {
-            auto base = pending_parent.empty() ? directory : pending_parent;
-            if (base.empty()) base = path->text();
-            while (base.size() > 1 && base.back() == '/') base.pop_back();
-            pending_parent = parent_dir(base);
-            request(Action::Browse, pending_parent);
-        });
+        up->on_click.connect([this] { go_up(); });
         files->on_selected.connect([this](int index) {
             invalidate_request();
             const auto &row = files->entries_[index];
@@ -607,11 +750,13 @@ struct FilePicker::Content : Widget {
     }
 
     void start(std::string start) {
-        const char *home = getenv("HOME");
+        const char *value = getenv("HOME");
+        home_path = value && *value == '/' ? value : "/";
         if (start.empty()) {
-            start = home && *home == '/' ? home : "/";
+            start = home_path;
             if (start.back() != '/') start += '/';
         }
+        if (save) draft = start.substr(start.find_last_of('/') + 1);
         path->set_text(start);
         io = std::make_shared<PickerIO>();
         if (int error = PickerIO::start(io)) {
@@ -626,7 +771,61 @@ struct FilePicker::Content : Widget {
         timer = Application::instance()->set_interval(250, [weak = weak_from_this()] {
             if (auto self = weak.lock()) static_cast<Content *>(self.get())->refresh();
         });
+        change_bookmarks(Operation::Load);
         request(Action::Initial, std::move(start));
+    }
+
+    int position() const { return pending_cursor >= 0 ? pending_cursor : cursor; }
+
+    void go_up() {
+        auto base = pending_parent.empty() ? directory : pending_parent;
+        if (base.empty()) base = path->text();
+        while (base.size() > 1 && base.back() == '/') base.pop_back();
+        pending_parent = parent_dir(base);
+        request(Action::Browse, pending_parent);
+    }
+
+    void update_buttons() {
+        back->set_enabled(position() > 0);
+        forward->set_enabled(position() + 1 < static_cast<int>(history.size()));
+        add->set_enabled(!bookmark_busy && !directory.empty() &&
+                         std::find(bookmarks.begin(), bookmarks.end(), directory) == bookmarks.end());
+        remove->set_enabled(!bookmark_busy && places->selected() >= 0);
+    }
+
+    void travel(int delta) {
+        int next = position() + delta;
+        if (next >= 0 && next < static_cast<int>(history.size()))
+            request(Action::Browse, history[next], next);
+    }
+
+    void change_bookmarks(Operation operation, std::string target = {}) {
+        if (!io || bookmark_busy) return;
+        bookmark_busy = true;
+        bookmark_ticks = 0;
+        io->bookmarks(operation, std::move(target));
+        update_buttons();
+    }
+
+    void receive_bookmarks(BookmarkJob &job) {
+        bookmark_busy = false;
+        bookmark_error = job.error;
+        if (job.loaded && bookmarks != job.entries) {
+            std::string selected = places->selected() < 0 ? directory : bookmarks[places->selected()];
+            if (job.operation == Operation::Add && job.path == directory) selected = job.path;
+            bookmarks = std::move(job.entries);
+            std::vector<ListEntry> rows;
+            int index = -1;
+            for (const auto &entry : bookmarks) {
+                if (entry == selected) index = static_cast<int>(rows.size());
+                auto title = entry == "/" ? entry : entry.substr(entry.find_last_of('/') + 1);
+                rows.push_back({std::move(title), entry, ":folder"});
+            }
+            places->set_entries(std::move(rows));
+            places->set_selected(index);
+        }
+        update_buttons();
+        update();
     }
 
     void drop_watch() {
@@ -637,6 +836,7 @@ struct FilePicker::Content : Widget {
     }
 
     void refresh() {
+        if (!bookmark_busy && ++bookmark_ticks >= 12) change_bookmarks(Operation::Load);
         if (!io || busy || directory.empty()) return;
         // Coalesce event bursts and periodically reconcile missed notifications.
         if (!dirty && ++ticks < (watch < 0 ? 8 : 60)) return;
@@ -663,17 +863,21 @@ struct FilePicker::Content : Widget {
         if (busy && active != Action::Refresh) {
             ++io->generation;
             busy = false;
+            pending_cursor = -1;
+            update_buttons();
         }
         pending_parent.clear();
         status.clear();
         update();
     }
 
-    void request(Action action, std::string target) {
+    void request(Action action, std::string target, int destination = -1) {
         if (!io) return;
         if (busy && active == Action::Refresh && action != Action::Refresh) dirty = true;
         active = action;
         busy = true;
+        pending_cursor = destination;
+        update_buttons();
         if (target != pending_parent) pending_parent.clear();
         if (action != Action::Refresh) {
             refresh_error = false;
@@ -704,13 +908,18 @@ struct FilePicker::Content : Widget {
 
     void receive() {
         if (!io) return;
-        auto job = io->take();
+        std::unique_ptr<BookmarkJob> marks;
+        auto job = io->take(marks);
+        if (marks) receive_bookmarks(*marks);
         if (!job) return;
         if (job->generation != io->generation) {
             io->retire(std::move(job));
             return;
         }
         busy = false;
+        int destination = pending_cursor;
+        pending_cursor = -1;
+        update_buttons();
         pending_parent.clear();
         bool refreshing = job->action == Action::Refresh;
         if (job->error) {
@@ -768,7 +977,19 @@ struct FilePicker::Content : Widget {
                 if (initial && !edited && save) draft = job->initial_name;
                 // A directory typed directly into the Save field isn't a filename.
                 if (job->action == Action::Save) draft.clear();
+                // Only the winning, successful scan may move the cursor or
+                // discard a forward branch. Refreshes never enter history.
+                if (destination >= 0) cursor = destination;
+                else if (directory != job->target) {
+                    history.resize(cursor + 1);
+                    if (history.size() == 128) history.erase(history.begin());
+                    history.push_back(job->target);
+                    cursor = static_cast<int>(history.size()) - 1;
+                }
                 directory = std::move(job->target);
+                auto place = std::find(bookmarks.begin(), bookmarks.end(), directory);
+                places->set_selected(place == bookmarks.end() ? -1 : static_cast<int>(place - bookmarks.begin()));
+                update_buttons();
                 create->set_enabled(true);
                 folder_name->set_text({});
                 if (job->created) path->set_focus();
@@ -786,27 +1007,43 @@ struct FilePicker::Content : Widget {
         int gap = ui_px(12);
         int button = ui_px(92);
         int row = ThemeManager::instance().control_height();
-        path->set_bounds({gap, gap, width() - gap * 3 - button, row});
-        up->set_bounds({width() - button - gap, gap, button, row});
-        int toolbar = row + gap * 2;
+        int nav = (width() - gap * 7 - ui_px(300)) / 4;
+        int x = gap;
+        for (const auto &control : {back, forward, up, home}) {
+            control->set_bounds({x, gap, nav, row});
+            x += nav + gap;
+        }
+        add->set_bounds({x, gap, ui_px(134), row});
+        x += ui_px(134) + gap;
+        remove->set_bounds({x, gap, width() - x - gap, row});
+        path->set_bounds({gap, row + gap * 2, width() - gap * 2, row});
+        int toolbar = row * 2 + gap * 3;
         int toggle = ui_px(154), action = ui_px(124);
         folder_name->set_bounds({gap, toolbar, width() - gap * 4 - toggle - action, row});
         create->set_bounds({width() - gap * 2 - toggle - action, toolbar, action, row});
         hidden->set_bounds({width() - gap - toggle, toolbar, toggle, row});
-        files->set_bounds({gap, row * 2 + gap * 3, width() - gap * 2, height() - row * 3 - gap * 5});
+        int top = toolbar + row + ui_px(28), list_height = height() - top - row - gap * 2;
+        int sidebar = width() / 3;
+        places->set_bounds({gap, top, sidebar, list_height});
+        files->set_bounds({sidebar + gap * 2, top, width() - sidebar - gap * 3, list_height});
         cancel->set_bounds({width() - button * 2 - gap * 2, height() - row - gap, button, row});
         apply->set_bounds({width() - button - gap, height() - row - gap, button, row});
     }
 
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
+        int y = places->bounds().y - ui_px(28);
+        painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)}, "Bookmarks",
+                          theme.caption_font(), theme.text_secondary());
+        painter.draw_text({files->bounds().x, y, files->width(), ui_px(28)}, directory,
+                          theme.caption_font(), theme.text_secondary());
         painter.draw_text({ui_px(12), height() - ui_px(44), width() - ui_px(220), ui_px(36)},
-                          status, theme.caption_font(), theme.danger());
+                          status.empty() ? bookmark_error : status, theme.caption_font(), theme.danger());
     }
 };
 
 FilePicker::FilePicker(std::string title, bool save, const std::string &initial, Window *parent)
-    : Window({ui_px(520), ui_px(380)}, std::move(title)),
+    : Window({ui_px(720), ui_px(460)}, std::move(title)),
       content_(std::make_shared<Content>(*this, save)) {
     set_root_widget(content_);
     on_close.connect([this] { content_->stop(); });
@@ -838,6 +1075,14 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
 FilePicker::~FilePicker() { content_->stop(); }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (event.modifiers().alt) {
+        switch (event.keysym()) {
+            case XK_Left: content_->travel(-1); event.accept(); return;
+            case XK_Right: content_->travel(1); event.accept(); return;
+            case XK_Home: content_->request(Content::Action::Browse, content_->home_path); event.accept(); return;
+            case XK_Up: content_->go_up(); event.accept(); return;
+        }
+    }
     if (event.keysym() == XK_Escape) { event.accept(); close(); }
     else Window::on_key_down(event);
 }
