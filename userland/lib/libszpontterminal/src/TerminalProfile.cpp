@@ -1,6 +1,7 @@
 #include <SzpontTerminal/TerminalProfile.hpp>
 #include <SzpontTerminal/TerminalAppearance.h>
 #include <SzpontUI/Theme/ProfileIO.hpp>
+#include <SzpontUI/Widgets/Controls.hpp>
 #include <sys/stat.h>
 
 namespace SzpontTerminal {
@@ -16,6 +17,10 @@ bool operator==(const TerminalProfile &a, const TerminalProfile &b) {
 }
 
 namespace {
+std::string display(int value) { return std::to_string(value); }
+std::string display(bool value) { return value ? "On" : "Off"; }
+const std::string &display(const std::string &value) { return value; }
+
 const char *terminal_error(const TerminalProfile &p) {
     if (p.font_size < 10 || p.font_size > 28) return "Font size must be 10–28 px.";
     if (p.scrollback < 500 || p.scrollback > 20000) return "History must be 500–20000 lines.";
@@ -85,28 +90,99 @@ void TerminalProfiles::refresh() {
     }
 }
 
-ProfileSave TerminalProfiles::save(const TerminalProfile &profile, const TerminalProfile &expected,
-                                                std::string &error) {
+void TerminalMerge::resolve(DialogPanel &dialog, std::function<void()> resume) {
+    dialog.present("Terminal: " + field_, message_, "Keep mine", [this, resume] {
+        mine_ |= pending_;
+        resume();
+    }, "Use disk", [this, resume] {
+        theirs_ |= pending_;
+        resume();
+    });
+}
+
+bool TerminalProfiles::prepare(const TerminalProfile &profile, const TerminalProfile &base,
+                               TerminalMerge &m, std::string &error) const {
+    m.pending_ = 0;
     if (auto reason = terminal_error(profile)) {
         error = reason;
-        return ProfileSave::Failed;
+        return false;
     }
-    TerminalProfile published = profile;
-    auto result = publish_profile("terminal", expected, published, load_terminal,
-        [&](FILE *file) {
-            return fprintf(file,
-                         "font_size=%d\ncursor_style=%s\ncursor_blink=%s\npalette=%s\n"
-                         "scrollback=%d\ntab_mode=%s\nstatus_bar=%s\npadding=%s\nshell=%s\n",
-                         profile.font_size, profile.cursor_style.c_str(),
-                         profile.cursor_blink ? "true" : "false", profile.palette.c_str(),
-                         profile.scrollback, profile.tab_mode.c_str(),
-                         profile.status_bar ? "true" : "false", profile.padding.c_str(),
-                         profile.shell.c_str()) >= 0;
-        }, error, "Terminal changed elsewhere. Reload first.");
-    if (result == ProfileSave::Failed || result == ProfileSave::Conflict) return result;
-    profile_ = std::move(published);
-    changed();
-    return result;
+    auto disk = read();
+    if (!(m.base_ == base && m.local_ == profile && m.disk_ == disk)) {
+        m.mine_ = m.theirs_ = 0;
+        m.base_ = base;
+        m.local_ = profile;
+        m.disk_ = disk;
+    }
+    m.merged_ = disk;
+    unsigned bit = 1;
+    auto merge = [&](const char *name, auto member) {
+        unsigned field = bit;
+        bit <<= 1;
+        const auto &local = profile.*member, &external = disk.*member;
+        if (local == base.*member || local == external || (m.theirs_ & field)) return;
+        if (external == base.*member || (m.mine_ & field)) {
+            m.merged_.*member = local;
+        } else if (!m.pending_) {
+            m.pending_ = field;
+            m.field_ = name;
+            m.message_ = "Local: " + display(local) + "\nDisk: " + display(external);
+        }
+    };
+    merge("Font size", &TerminalProfile::font_size);
+    merge("Cursor style", &TerminalProfile::cursor_style);
+    merge("Blinking cursor", &TerminalProfile::cursor_blink);
+    merge("Color palette", &TerminalProfile::palette);
+    merge("Scrollback lines", &TerminalProfile::scrollback);
+    merge("Tab bar", &TerminalProfile::tab_mode);
+    merge("Status bar", &TerminalProfile::status_bar);
+    merge("Inner padding", &TerminalProfile::padding);
+    merge("Shell (new tabs)", &TerminalProfile::shell);
+    if (m.conflicted()) {
+        error = "Terminal conflict: " + m.field_;
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+ProfileSave TerminalProfiles::save(const TerminalProfile &profile, const TerminalProfile &base,
+                                   std::string &error) {
+    TerminalMerge merge;
+    return save(profile, base, error, merge);
+}
+
+ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalProfile &base,
+                                   std::string &error, TerminalMerge &merge, Stage stage) {
+    auto write = [&](FILE *file) {
+        const auto &profile = merge.merged_;
+        if (fprintf(file,
+                    "font_size=%d\ncursor_style=%s\ncursor_blink=%s\npalette=%s\n"
+                    "scrollback=%d\ntab_mode=%s\nstatus_bar=%s\npadding=%s\nshell=%s\n",
+                    profile.font_size, profile.cursor_style.c_str(),
+                    profile.cursor_blink ? "true" : "false", profile.palette.c_str(),
+                    profile.scrollback, profile.tab_mode.c_str(),
+                    profile.status_bar ? "true" : "false", profile.padding.c_str(),
+                    profile.shell.c_str()) < 0) return false;
+        // Capture both sides of a settings transaction under the same
+        // exclusive lock, before rename can expose the staged inode.
+        return !stage || (!fflush(file) && stage(profile_directory() + "/terminal.conf", fileno(file)));
+    };
+    // A writer may win between read() and the exclusive lock. Re-merge
+    // against its publication, but bound contention on the UI thread.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!prepare(draft, base, merge, error))
+            return merge.conflicted() ? ProfileSave::Conflict : ProfileSave::Failed;
+        TerminalProfile published = merge.merged_;
+        auto result = publish_profile("terminal", merge.disk_, published, load_terminal, write,
+                                      error, "Terminal changed again. Retry saving.");
+        if (result == ProfileSave::Conflict) continue;
+        if (result == ProfileSave::Failed) return result;
+        profile_ = std::move(published);
+        changed();
+        return result;
+    }
+    return ProfileSave::Conflict;
 }
 
 } // namespace SzpontTerminal

@@ -303,28 +303,43 @@ void TerminalTabs::open_preferences() {
 
     class PrefsRoot final : public Widget {
     public:
-        explicit PrefsRoot(std::function<void()> close) : Widget("TermPrefs") {
+        explicit PrefsRoot(std::function<void()> close) : Widget("TermPrefs"), close_(close) {
             reload();
+            connection_ = TerminalProfiles::instance().changed.connect([this] {
+                if (!saving_ && !dialog_->is_visible() && controls_.draft() == saved_) reload();
+            });
             reload_btn_->on_click.connect([this] { reload(); });
             cancel_btn_->on_click.connect(close);
             save_btn_->set_style(ButtonStyle::Primary);
-            save_btn_->on_click.connect([this, close] {
-                auto &manager = TerminalProfiles::instance();
-                auto result = manager.save(controls_.draft(), saved_, error_);
-                if (result == ProfileSave::Saved) {
-                    close();
-                    return;
-                }
-                if (result == ProfileSave::PublishedUnsynced) {
-                    saved_ = manager.current();
-                    controls_.load(saved_);
-                }
-                update();
+            save_btn_->on_click.connect([this] {
+                merge_ = {};
+                save();
             });
             for (const auto &row : controls_.rows()) add_child(row.control);
             add_child(reload_btn_);
             add_child(cancel_btn_);
             add_child(save_btn_);
+            add_child(dialog_);
+        }
+
+        ~PrefsRoot() override {
+            TerminalProfiles::instance().changed.disconnect(connection_);
+        }
+
+        void save() {
+            auto &manager = TerminalProfiles::instance();
+            saving_ = true;
+            auto result = manager.save(controls_.draft(), saved_, error_, merge_);
+            saving_ = false;
+            if (merge_.conflicted()) {
+                error_.clear();
+                merge_.resolve(*dialog_, [this] { save(); });
+            } else if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+                saved_ = manager.current();
+                controls_.load(saved_);
+                if (result == ProfileSave::Saved) close_();
+            }
+            update();
         }
 
         void reload() {
@@ -351,6 +366,7 @@ void TerminalTabs::open_preferences() {
             reload_btn_->arrange({pad, by, bw, ch});
             save_btn_->arrange({width() - pad - bw, by, bw, ch});
             cancel_btn_->arrange({save_btn_->pos().x - ui_px(8) - bw, by, bw, ch});
+            dialog_->arrange({0, 0, width(), height()});
         }
 
     protected:
@@ -374,6 +390,11 @@ void TerminalTabs::open_preferences() {
     private:
         TerminalControls controls_;
         TerminalProfile saved_;
+        TerminalMerge merge_;
+        ConnectionId connection_{};
+        bool saving_{};
+        std::function<void()> close_;
+        std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
         std::string error_;
         std::shared_ptr<Button> reload_btn_{std::make_shared<Button>("Reload")};
         std::shared_ptr<Button> cancel_btn_{std::make_shared<Button>("Cancel")};

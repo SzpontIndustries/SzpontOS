@@ -1,6 +1,9 @@
 #pragma once
 
 #include <SzpontUI/Theme/Theme.hpp>
+#include <functional>
+
+namespace SzpontUI { class DialogPanel; }
 
 namespace SzpontTerminal {
 
@@ -18,12 +21,30 @@ struct TerminalProfile {
 
 bool operator==(const TerminalProfile &a, const TerminalProfile &b);
 
+// One Apply operation. Choices are valid only for the snapshots reviewed.
+class TerminalMerge {
+public:
+    bool conflicted() const { return pending_ != 0; }
+    void resolve(SzpontUI::DialogPanel &dialog, std::function<void()> resume);
+
+private:
+    friend class TerminalProfiles;
+    TerminalProfile base_, local_, disk_, merged_;
+    unsigned mine_{}, theirs_{}, pending_{};
+    std::string field_, message_;
+};
+
 class TerminalProfiles {
 public:
     static TerminalProfiles &instance();
     const TerminalProfile &current() const { return profile_; }
     TerminalProfile read() const;
     void refresh();
+    bool prepare(const TerminalProfile &profile, const TerminalProfile &base,
+                 TerminalMerge &merge, std::string &error) const;
+    using Stage = std::function<bool(const std::string &target, int staged_fd)>;
+    SzpontUI::ProfileSave save(const TerminalProfile &profile, const TerminalProfile &base,
+                              std::string &error, TerminalMerge &merge, Stage stage = {});
     SzpontUI::ProfileSave save(const TerminalProfile &profile, const TerminalProfile &expected,
                                std::string &error);
     SzpontUI::Signal<> changed;

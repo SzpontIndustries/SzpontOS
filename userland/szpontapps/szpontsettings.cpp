@@ -997,7 +997,7 @@ private:
             if (saving_) return;
             if (!terminal_dirty()) reload_terminal();
             else if (!(terminal_.draft() == TerminalProfiles::instance().current()))
-                set_status("Terminal changed elsewhere. Reload first.", true);
+                set_status("Terminal changed elsewhere. Apply to merge changes.");
         });
     }
 
@@ -2004,6 +2004,30 @@ private:
         return true;
     }
 
+    bool save_terminal() {
+        FileSnapshot before;
+        auto result = TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_,
+            terminal_merge_, [&](const std::string &path, int staged) {
+                return before.capture(path) && !fstat(staged, &before.published);
+            });
+        if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return false;
+        undo_.push_back([file = std::move(before)] {
+            // Serialize the identity check and restore with other terminal writers.
+            auto lock = ProfileIO::profile_directory() + "/.terminal.lock";
+            int fd = open(lock.c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0) return false;
+            bool restored = !flock(fd, LOCK_EX) && file.restore();
+            close(fd);
+            return restored;
+        });
+        if (result == ProfileSave::PublishedUnsynced) save_error_ = "Cannot sync terminal settings.";
+        return result == ProfileSave::Saved;
+    }
+
+    void resolve_terminal(bool close_after) {
+        terminal_merge_.resolve(*mode_dialog_, [this, close_after] { continue_apply(close_after); });
+    }
+
     template<class Save>
     bool save_profile(const std::string &name, Save save) {
         FileSnapshot before;
@@ -2023,9 +2047,7 @@ private:
         saving_ = true;
         save_error_.clear();
         if (!prepare_session() || !save_system_configs(save_error_) || !save_apps()) return false;
-        if (terminal_dirty() && !save_profile("terminal", [this] {
-            return TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_);
-        })) return false;
+        if (terminal_dirty() && !save_terminal()) return false;
         if (dirty_ && !save_profile("appearance", [this] {
             return ThemeManager::instance().save_appearance(pending_app_, saved_app_, save_error_);
         })) return false;
@@ -2043,6 +2065,7 @@ private:
         saving_ = close_after_save_ = false;
         set_status(restored ? save_error_ : save_error_ + " Rollback incomplete.", true);
         if (session_conflicts_) resolve_session(close_after);
+        else if (restored && terminal_merge_.conflicted()) resolve_terminal(close_after);
         else if (!app_conflict_.empty()) {
             auto mime = app_conflict_;
             app_conflict_.clear();
@@ -2091,10 +2114,17 @@ private:
     void apply_all(bool close_after = false) {
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
         session_choices_ = {};
+        terminal_merge_ = {};
         continue_apply(close_after);
     }
 
     void continue_apply(bool close_after) {
+        if (terminal_dirty() && !TerminalProfiles::instance().prepare(
+                terminal_.draft(), saved_terminal_, terminal_merge_, save_error_)) {
+            set_status(save_error_, true);
+            if (terminal_merge_.conflicted()) resolve_terminal(close_after);
+            return;
+        }
         // Resolve before starting a timed display trial. save_domains checks
         // again after Keep, since another instance may save during the trial.
         if (!mode_key_.empty()) {
@@ -2167,6 +2197,7 @@ private:
     TerminalControls terminal_;
     std::shared_ptr<TerminalWidget> terminal_preview_{std::make_shared<TerminalWidget>(TerminalWidget::Mode::Preview)};
     TerminalProfile saved_terminal_;
+    TerminalMerge terminal_merge_;
     ConnectionId terminal_connection_{};
     int terminal_tab_{-1};
     SystemSnapshot snapshot_;
