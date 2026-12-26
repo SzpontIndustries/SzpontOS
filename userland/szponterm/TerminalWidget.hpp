@@ -51,9 +51,6 @@ protected:
 private:
     struct TabState {
         std::shared_ptr<TerminalSession> session;
-        bool has_selection{false};
-        TermCoord sel_anchor;
-        TermCoord sel_end;
         std::vector<SearchMatch> matches;
         int active_match{-1};
         int mouse_buttons{};

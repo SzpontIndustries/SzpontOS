@@ -944,7 +944,7 @@ $(BUILD_DIR)/third_party/harfbuzz/harfbuzz.o: third_party/harfbuzz/src/harfbuzz.
 	@echo "  [CXX-HARFBUZZ] $<"
 	@$(CXX) $(USER_CXXFLAGS) -Ithird_party/harfbuzz/src -Ithird_party/freetype/include -I$(SYSROOT_DIR)/usr/include/freetype2 -DHAVE_FREETYPE=1 -DHAVE_OT=1 -DHB_NO_MT=1 -c $< -o $@
 
-$(ROOTFS_DIR)/usr/lib/libharfbuzz.so: $(BUILD_DIR)/third_party/harfbuzz/harfbuzz.o | $(ROOTFS_DIR)/usr/lib/libfreetype.so $(LIBSTDCXX_SO) $(SYSROOT_STAMP)
+$(ROOTFS_DIR)/usr/lib/libharfbuzz.so: $(BUILD_DIR)/third_party/harfbuzz/harfbuzz.o | $(ROOTFS_DIR)/usr/lib/libfreetype.so $(SYSROOT_STAMP)
 	@mkdir -p $(SYSROOT_DIR)/usr/lib $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/include/harfbuzz
 	@echo "  [LD-HARFBUZZ] $@"
 	@$(LD) -shared -soname libharfbuzz.so.0 -o $(SYSROOT_DIR)/usr/lib/libharfbuzz.so.0.60830.0 $< -L$(abspath $(SYSROOT_DIR))/usr/lib -lfreetype -lstdc++ -lm -lc

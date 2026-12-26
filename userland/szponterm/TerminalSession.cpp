@@ -88,7 +88,8 @@ void TerminalSession::reset_terminal() {
     cols_ = std::clamp(cols_, 16, 256);
     rows_ = std::clamp(rows_, 4, 128);
     screen_ = {};
-    screen_.grid.assign(rows_, std::vector<Cell>(cols_));
+    scrollback_.clear();
+    screen_.grid.assign(rows_, Row(cols_));
     screen_.bottom = rows_ - 1;
     inactive_ = screen_;
     alt_screen_ = false;
@@ -370,6 +371,7 @@ void TerminalSession::enqueue_input(std::string_view data, bool bracketed) {
     pending_input_.append(data);
     if (bracketed) pending_input_.append(end);
     flush_input();
+    screen_.view_anchor = {-1, 0};
     if (screen_.offset != 0) {
         screen_.offset = 0;
         if (on_dirty) on_dirty();
@@ -414,18 +416,31 @@ void TerminalSession::resize(int cols, int rows) {
 void TerminalSession::fit_screen(int cols, int rows) {
     auto &s = screen_;
     int old_rows = static_cast<int>(s.grid.size());
-    int shift = std::max(0, s.cursor.y + 1 - rows);
-    if (shift) {
-        if (!alt_screen_)
-            for (int i = 0; i < shift; ++i) push_scrollback(s.grid[i]);
-        s.grid.erase(s.grid.begin(), s.grid.begin() + shift);
-    }
-    s.grid.resize(rows);
-    for (auto &line : s.grid) line.resize(cols);
+    int old_cols = static_cast<int>(s.grid.front().cells.size());
+    if (old_rows == rows && old_cols == cols) return;
     s.bottom = s.bottom == old_rows - 1 ? rows - 1 : std::min(s.bottom, rows - 1);
     if (s.top >= s.bottom) {
         s.top = 0;
         s.bottom = rows - 1;
+    }
+    if (!alt_screen_) {
+        reflow(cols, rows);
+        return;
+    }
+
+    // Full-screen applications address a rectangular grid and redraw on SIGWINCH.
+    int shift = std::max(0, s.cursor.y + 1 - rows);
+    s.grid.erase(s.grid.begin(), s.grid.begin() + shift);
+    s.grid.resize(rows);
+    for (auto &line : s.grid) {
+        line.cells.resize(cols);
+        if (cols != old_cols) line.wrapped = false;
+    }
+    s.grid.back().wrapped = false;
+    auto &sel = s.selection;
+    for (auto *p : {&sel.anchor, &sel.end}) {
+        p->line -= shift;
+        if (p->line < 0 || p->line >= rows || p->col >= cols) sel = {};
     }
     for (Cursor *c : {&s.cursor, &s.saved}) {
         if (c->wrap_pending && c->x < cols - 1) {
@@ -437,9 +452,118 @@ void TerminalSession::fit_screen(int cols, int rows) {
     }
 }
 
+int TerminalSession::Row::extent() const {
+    int n = static_cast<int>(cells.size());
+    if (wrapped) return n;
+    while (n) {
+        const auto &cell = cells[n - 1];
+        if (cell.printed || cell.codepoint != ' ' || cell.attrs ||
+            cell.fg != DEFAULT_FG_COLOR || cell.bg != DEFAULT_BG_COLOR) break;
+        --n;
+    }
+    return n;
+}
+
+void TerminalSession::reflow(int cols, int rows) {
+    auto &s = screen_;
+    const int history = scrollback_count();
+    // On return from the alternate screen cols_/rows_ describe the editor.
+    const int width = static_cast<int>(s.grid.front().cells.size());
+    int stop = history + static_cast<int>(s.grid.size());
+    const auto selection = s.selection;
+    const TermCoord view = s.view_anchor;
+    const Cursor cursor = s.cursor, saved = s.saved;
+    int required = std::max(history + 1, history + std::max(cursor.y + cursor.reflow_delta,
+                                                          saved.y + saved.reflow_delta) + 1);
+    required = std::max(required, view.line + 1);
+    if (selection.active) required = std::max(required, std::max(selection.anchor.line, selection.end.line) + 1);
+    // Consume spare blank rows before pushing useful content into history.
+    while (stop > required && stop > history && !line_at(stop - 1).extent() &&
+           (stop == 1 || !line_at(stop - 2).wrapped)) --stop;
+
+    std::deque<Row> output;
+    int produced = 0;
+    for (int first = 0; first < stop;) {
+        int last = first;
+        while (last + 1 < stop && line_at(last).wrapped) ++last;
+        const int extent = (last - first) * width + line_at(last).extent();
+        int length = extent;
+        auto position = [&](int offset) -> TermCoord {
+            return {produced + offset / cols, offset % cols};
+        };
+        auto map = [&](TermCoord from, bool start = false) {
+            int offset = (from.line - first) * width + from.col;
+            if (start && offset >= length && length)
+                return TermCoord{produced + (length - 1) / cols, (length - 1) % cols + 1};
+            return position(std::min(offset, std::max(0, length - 1)));
+        };
+        // A pending wrap is an insertion point one past the last cell.
+        auto place = [&](const Cursor &old, Cursor &c) {
+            int line = history + old.y + old.reflow_delta;
+            if (line < first || line > last) return;
+            int offset = (line - first) * width + old.x + int(old.wrap_pending);
+            c.wrap_pending = old.auto_wrap && offset && offset % cols == 0 &&
+                             (old.wrap_pending || (offset == extent && old.x != 0));
+            int cell = offset - int(c.wrap_pending);
+            length = std::max(length, cell + 1);
+            auto p = position(cell);
+            c.x = p.col;
+            c.y = p.line;
+        };
+        place(cursor, s.cursor);
+        place(saved, s.saved);
+        if (view.line >= first && view.line <= last) s.view_anchor = map(view);
+        if (selection.anchor.line >= first && selection.anchor.line <= last)
+            s.selection.anchor = map(selection.anchor, selection.anchor < selection.end);
+        if (selection.end.line >= first && selection.end.line <= last)
+            s.selection.end = map(selection.end, selection.end < selection.anchor);
+
+        int count = std::max(1, (length + cols - 1) / cols);
+        for (int i = 0; i < count; ++i) {
+            output.emplace_back(cols);
+            auto &dst = output.back();
+            dst.wrapped = i + 1 < count;
+            // A widened pending cursor can sit beyond the old last cell.
+            // Only the original text has backing cells to copy.
+            int end = std::min(extent, (i + 1) * cols);
+            for (int pos = i * cols; pos < end;) {
+                const auto &src = line_at(first + pos / width).cells;
+                int chunk = std::min(end - pos, width - pos % width);
+                std::copy_n(src.begin() + pos % width, chunk, dst.cells.begin() + pos % cols);
+                pos += chunk;
+            }
+            if (static_cast<int>(output.size()) > scrollback_limit_ + rows) output.pop_front();
+        }
+        produced += count;
+        first = last + 1;
+    }
+    int split = std::max(0, produced - rows);
+    int dropped = produced - static_cast<int>(output.size());
+    s.grid.clear();
+    auto begin = output.end() - std::min(rows, produced);
+    for (auto it = begin; it != output.end(); ++it) s.grid.push_back(std::move(*it));
+    output.erase(begin, output.end());
+    scrollback_.swap(output);
+    s.grid.resize(rows, Row(cols));
+    for (auto *c : {&s.cursor, &s.saved}) {
+        int logical = std::max(dropped, c->y) - split;
+        c->y = std::clamp(logical, c->origin ? s.top : 0, c->origin ? s.bottom : rows - 1);
+        c->reflow_delta = logical - c->y;
+    }
+    if (view.line >= 0) {
+        s.view_anchor.line -= dropped;
+        if (s.view_anchor.line < 0) s.view_anchor = {};
+        s.offset = std::max(0, scrollback_count() - s.view_anchor.line);
+    }
+    s.selection.drop_front(dropped);
+}
+
 void TerminalSession::clear_scrollback_and_screen() {
     if (!alt_screen_) scrollback_.clear();
     screen_.offset = 0;
+    screen_.view_anchor = {-1, 0};
+    screen_.saved.reflow_delta = 0;
+    screen_.selection = {};
     clear_all(true);
     home();
     if (on_dirty) on_dirty();
@@ -447,11 +571,30 @@ void TerminalSession::clear_scrollback_and_screen() {
 
 void TerminalSession::set_scrollback_limit(int limit) {
     scrollback_limit_ = std::clamp(limit, 500, 20000);
-    while (static_cast<int>(scrollback_.size()) > scrollback_limit_) {
-        scrollback_.pop_front();
+    trim_history(scrollback_limit_);
+}
+
+void Selection::drop_front(int count) {
+    if (anchor.line < count && end.line < count) active = false;
+    for (auto *p : {&anchor, &end}) {
+        p->line -= count;
+        if (p->line < 0) *p = {};
     }
+}
+
+void TerminalSession::trim_history(int limit) {
+    int excess = static_cast<int>(scrollback_.size()) - limit;
+    if (excess <= 0) return;
+    scrollback_.erase(scrollback_.begin(), scrollback_.begin() + excess);
     auto &main = alt_screen_ ? inactive_ : screen_;
-    main.offset = std::min(main.offset, static_cast<int>(scrollback_.size()));
+    main.selection.drop_front(excess);
+    if (main.view_anchor.line >= 0) {
+        main.view_anchor.line -= excess;
+        if (main.view_anchor.line < 0) main.view_anchor = {};
+        main.offset = std::max(0, limit - main.view_anchor.line);
+    }
+    for (auto *c : {&main.cursor, &main.saved})
+        c->reflow_delta = std::max(c->reflow_delta, -limit - c->y);
 }
 
 void TerminalSession::scroll_by(int delta) {
@@ -464,6 +607,7 @@ void TerminalSession::scroll_to(int offset) {
         return;
     }
     int clamped = std::clamp(offset, 0, scrollback_count());
+    screen_.view_anchor = {clamped ? scrollback_count() - clamped : -1, 0};
     if (clamped == screen_.offset) return;
     screen_.offset = clamped;
     if (on_dirty) on_dirty();
@@ -473,27 +617,39 @@ int TerminalSession::visible_first_line() const {
     return std::max(0, scrollback_count() - screen_.offset);
 }
 
+const TerminalSession::Row &TerminalSession::line_at(int abs_line) const {
+    int sb = scrollback_count();
+    return abs_line < sb ? scrollback_[abs_line] : screen_.grid[abs_line - sb];
+}
+
 const std::vector<Cell> *TerminalSession::row_at(int abs_line) const {
     if (abs_line < 0 || abs_line >= total_lines()) return nullptr;
-    int sb = scrollback_count();
-    if (abs_line < sb) return &scrollback_[abs_line];
-    return &screen_.grid[abs_line - sb];
+    return &line_at(abs_line).cells;
 }
 
 const std::vector<Cell> &TerminalSession::visible_row(int screen_row) const {
     int line_idx = visible_first_line() + std::clamp(screen_row, 0, rows_ - 1);
     if (const auto *row = row_at(line_idx)) return *row;
-    return screen_.grid[std::clamp(screen_row, 0, rows_ - 1)];
+    return screen_.grid[std::clamp(screen_row, 0, rows_ - 1)].cells;
+}
+
+void TerminalSession::break_before(int row) {
+    if (row > 0) screen_.grid[row - 1].wrapped = false;
+    else if (!alt_screen_ && !scrollback_.empty()) scrollback_.back().wrapped = false;
 }
 
 void TerminalSession::clear_line(int row, int start_col, int end_col, bool default_attrs) {
     if (row < 0 || row >= rows_) return;
     start_col = std::max(0, start_col);
     end_col = std::min(cols_, end_col);
+    if (end_col == cols_) {
+        screen_.grid[row].wrapped = false;
+        if (!start_col) break_before(row);
+    }
     uint32_t fg = default_attrs ? DEFAULT_FG_COLOR : screen_.cursor.fg;
     uint32_t bg = default_attrs ? DEFAULT_BG_COLOR : screen_.cursor.bg;
     for (int c = start_col; c < end_col; ++c) {
-        screen_.grid[row][c] = {' ', fg, bg, 0};
+        screen_.grid[row].cells[c] = {' ', fg, bg, 0};
     }
 }
 
@@ -501,21 +657,18 @@ void TerminalSession::clear_all(bool default_attrs) {
     for (int r = 0; r < rows_; ++r) clear_line(r, 0, cols_, default_attrs);
 }
 
-void TerminalSession::push_scrollback(const std::vector<Cell> &row) {
-    if (scrollback_limit_ <= 0) return;
-    if (static_cast<int>(scrollback_.size()) >= scrollback_limit_) {
-        scrollback_.pop_front();
-    }
+void TerminalSession::push_scrollback(const Row &row) {
     scrollback_.push_back(row);
-    if (screen_.offset > 0) {
-        screen_.offset = std::min(scrollback_count(), screen_.offset + 1);
-    }
+    if (screen_.view_anchor.line >= 0)
+        screen_.offset = std::max(0, scrollback_count() - screen_.view_anchor.line);
+    trim_history(scrollback_limit_);
 }
 
 void TerminalSession::scroll_up(int count) {
     int n = std::min(count, screen_.bottom - screen_.top + 1);
     if (!alt_screen_ && screen_.top == 0 && screen_.bottom == rows_ - 1)
         for (int i = 0; i < n; ++i) push_scrollback(screen_.grid[i]);
+    else break_before(screen_.top);
     std::rotate(screen_.grid.begin() + screen_.top, screen_.grid.begin() + screen_.top + n,
                 screen_.grid.begin() + screen_.bottom + 1);
     for (int i = 0; i < n; ++i) clear_line(screen_.bottom - i, 0, cols_, false);
@@ -525,6 +678,7 @@ void TerminalSession::scroll_down(int count) {
     int n = std::min(count, screen_.bottom - screen_.top + 1);
     auto end = screen_.grid.begin() + screen_.bottom + 1;
     std::rotate(screen_.grid.begin() + screen_.top, end - n, end);
+    screen_.grid[screen_.bottom].wrapped = false;
     for (int i = 0; i < n; ++i) clear_line(screen_.top + i, 0, cols_, false);
 }
 
@@ -533,6 +687,7 @@ void TerminalSession::insert_lines(int count) {
     int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
     auto end = screen_.grid.begin() + screen_.bottom + 1;
     std::rotate(screen_.grid.begin() + screen_.cursor.y, end - n, end);
+    screen_.grid[screen_.bottom].wrapped = false;
     for (int i = 0; i < n; ++i) clear_line(screen_.cursor.y + i, 0, cols_, false);
     screen_.cursor.x = 0;
 }
@@ -540,6 +695,7 @@ void TerminalSession::insert_lines(int count) {
 void TerminalSession::delete_lines(int count) {
     if (screen_.cursor.y < screen_.top || screen_.cursor.y > screen_.bottom) return;
     int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
+    break_before(screen_.cursor.y);
     std::rotate(screen_.grid.begin() + screen_.cursor.y, screen_.grid.begin() + screen_.cursor.y + n,
                 screen_.grid.begin() + screen_.bottom + 1);
     for (int i = 0; i < n; ++i) clear_line(screen_.bottom - i, 0, cols_, false);
@@ -550,7 +706,8 @@ void TerminalSession::insert_chars(int count) {
     if (count <= 0) count = 1;
     if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
     count = std::min(count, cols_ - screen_.cursor.x);
-    auto &row = screen_.grid[screen_.cursor.y];
+    auto &row = screen_.grid[screen_.cursor.y].cells;
+    screen_.grid[screen_.cursor.y].wrapped = false;
     for (int c = cols_ - 1; c >= screen_.cursor.x + count; --c) row[c] = row[c - count];
     clear_line(screen_.cursor.y, screen_.cursor.x, screen_.cursor.x + count, false);
 }
@@ -559,7 +716,7 @@ void TerminalSession::delete_chars(int count) {
     if (count <= 0) count = 1;
     if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
     count = std::min(count, cols_ - screen_.cursor.x);
-    auto &row = screen_.grid[screen_.cursor.y];
+    auto &row = screen_.grid[screen_.cursor.y].cells;
     for (int c = screen_.cursor.x; c < cols_ - count; ++c) row[c] = row[c + count];
     clear_line(screen_.cursor.y, cols_ - count, cols_, false);
 }
@@ -572,6 +729,7 @@ void TerminalSession::erase_chars(int count) {
 
 void TerminalSession::home() {
     auto &c = screen_.cursor;
+    c.reflow_delta = 0;
     c.x = 0;
     c.y = c.origin ? screen_.top : 0;
     c.wrap_pending = false;
@@ -585,22 +743,24 @@ void TerminalSession::restore_cursor() {
 
 void TerminalSession::set_alt_screen(int mode, bool enable) {
     if (alt_screen_ == enable) return;
-    if (enable && mode == 1049) screen_.saved = screen_.cursor;
+    // Swapping the entire screen already saves the live cursor for 1049;
+    // keep the shell's independent DECSC slot intact as well.
     if (!enable && mode == 1047) clear_all(true);
     std::swap(screen_, inactive_);
     alt_screen_ = enable;
     if (enable && mode == 1049) {
         screen_ = {};
         screen_.bottom = rows_ - 1;
-        screen_.grid.assign(rows_, std::vector<Cell>(cols_));
+        screen_.grid.assign(rows_, Row(cols_));
     } else {
         fit_screen(cols_, rows_);
-        if (!enable && mode == 1049) restore_cursor();
     }
 }
 
 void TerminalSession::index_line(bool reverse) {
     auto &c = screen_.cursor;
+    c.reflow_delta = 0;
+    if (!reverse) screen_.grid[c.y].wrapped = false;
     c.wrap_pending = false;
     if (reverse && c.y == screen_.top) scroll_down(1);
     else if (!reverse && c.y == screen_.bottom) scroll_up(1);
@@ -609,6 +769,7 @@ void TerminalSession::index_line(bool reverse) {
 
 void TerminalSession::tabulate(int count, bool reverse) {
     auto &c = screen_.cursor;
+    c.reflow_delta = 0;
     c.wrap_pending = false;
     int edge = reverse ? 0 : cols_ - 1;
     while (count && c.x != edge) {
@@ -712,8 +873,10 @@ void TerminalSession::handle_csi(char final_char) {
 
     int origin = c.origin ? screen_.top : 0;
     int limit = c.origin ? screen_.bottom : rows_ - 1;
-    if (std::string_view("ABCDEFGH`adefIJKLMPSTXZ@").find(final_char) != std::string_view::npos)
+    if (std::string_view("ABCDEFGH`adefIJKLMPSTXZ@").find(final_char) != std::string_view::npos) {
         c.wrap_pending = false;
+        c.reflow_delta = 0;
+    }
     switch (final_char) {
     case 'b': // REP repeats the decoded graphic, including ACS and UTF-8.
         if (screen_.last_graphic)
@@ -754,8 +917,7 @@ void TerminalSession::handle_csi(char final_char) {
         } else if (mode == 2) {
             clear_all(false);
         } else if (mode == 3 && !alt_screen_) {
-            scrollback_.clear();
-            screen_.offset = 0;
+            trim_history(0);
         }
         break;
     }
@@ -804,12 +966,15 @@ void TerminalSession::handle_csi(char final_char) {
 
 void TerminalSession::put_codepoint(uint32_t cp) {
     auto &c = screen_.cursor;
+    c.reflow_delta = 0;
     if (c.wrap_pending) {
         c.x = 0;
+        bool advances = c.y == screen_.bottom || c.y < rows_ - 1;
         index_line();
+        if (advances && c.y > 0) screen_.grid[c.y - 1].wrapped = true;
     }
     if (insert_mode_) insert_chars(1);
-    screen_.grid[c.y][c.x] = {cp, c.fg, c.bg, c.attrs};
+    screen_.grid[c.y].cells[c.x] = {cp, c.fg, c.bg, c.attrs, true};
     screen_.last_graphic = cp;
     if (c.x < cols_ - 1) ++c.x;
     else c.wrap_pending = c.auto_wrap;
@@ -818,6 +983,7 @@ void TerminalSession::put_codepoint(uint32_t cp) {
 void TerminalSession::put_byte(uint8_t byte) {
     using State = ParserState;
     auto &c = screen_.cursor;
+    if (state_ == State::Normal && byte != 0x1b) c.reflow_delta = 0;
     if (utf8_rem_) {
         if ((byte & 0xc0) == 0x80) {
             utf8_cp_ = (utf8_cp_ << 6) | (byte & 63);
@@ -965,13 +1131,12 @@ std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
         int c0 = (line == a.line) ? std::clamp(a.col, 0, static_cast<int>(row->size())) : 0;
         int c1 = (line == b.line) ? std::clamp(b.col, 0, static_cast<int>(row->size()) - 1)
                                   : static_cast<int>(row->size()) - 1;
-        std::string line_str;
         for (int c = c0; c <= c1; ++c) {
             uint32_t cp = (*row)[c].codepoint;
-            line_str += SzpontUI::Utf8::encode(cp >= 32 ? cp : ' ');
+            out += SzpontUI::Utf8::encode(cp >= 32 ? cp : ' ');
         }
-        while (!line_str.empty() && line_str.back() == ' ') line_str.pop_back();
-        out += line_str;
+        if (line < b.line && line_at(line).wrapped) continue;
+        while (!out.empty() && out.back() == ' ') out.pop_back();
         if (line < b.line) out += '\n';
     }
     return out;

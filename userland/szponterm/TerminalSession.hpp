@@ -30,6 +30,7 @@ struct Cell {
     uint32_t fg{DEFAULT_FG_COLOR};
     uint32_t bg{DEFAULT_BG_COLOR};
     uint16_t attrs{0};
+    bool printed{}; // A typed space occupies a position; grid padding does not.
 };
 
 struct TermCoord {
@@ -45,6 +46,12 @@ struct SearchMatch {
     int line{0};
     int start_col{0};
     int length{0};
+};
+
+struct Selection {
+    TermCoord anchor, end;
+    bool active{};
+    void drop_front(int count);
 };
 
 class TerminalSession {
@@ -90,6 +97,7 @@ public:
     int scroll_offset() const { return screen_.offset; }
     int total_lines() const { return scrollback_count() + rows_; }
     int visible_first_line() const;
+    Selection &selection() { return screen_.selection; }
 
     const std::vector<Cell> *row_at(int abs_line) const;
     const std::vector<Cell> &visible_row(int screen_row) const;
@@ -112,7 +120,16 @@ private:
     void reset_attributes();
     void clear_line(int row, int start_col, int end_col, bool default_attrs);
     void clear_all(bool default_attrs);
-    void push_scrollback(const std::vector<Cell> &row);
+    struct Row {
+        explicit Row(int cols = 0) : cells(cols) {}
+        std::vector<Cell> cells;
+        bool wrapped{}; // The following physical row continues this one.
+        int extent() const;
+    };
+    const Row &line_at(int line) const;
+    void break_before(int row);
+    void trim_history(int limit);
+    void push_scrollback(const Row &row);
     void scroll_up(int count);
     void scroll_down(int count);
     void insert_lines(int count);
@@ -122,6 +139,7 @@ private:
     void erase_chars(int count);
     void set_alt_screen(int mode, bool enable);
     void fit_screen(int cols, int rows);
+    void reflow(int cols, int rows);
     void restore_cursor();
     void home();
     void index_line(bool reverse = false);
@@ -139,6 +157,7 @@ private:
     int rows_{28};
     struct Cursor {
         int x{}, y{};
+        int reflow_delta{}; // Logical row relative to the clamped grid position.
         uint32_t fg{DEFAULT_FG_COLOR}, bg{DEFAULT_BG_COLOR};
         uint16_t attrs{};
         bool graphics[2]{};
@@ -146,10 +165,12 @@ private:
         bool auto_wrap{true};
     };
     struct Screen {
-        std::vector<std::vector<Cell>> grid;
+        std::vector<Row> grid;
         Cursor cursor, saved;
+        Selection selection;
         int top{}, bottom{};
         int offset{};
+        TermCoord view_anchor{-1, 0};
         uint32_t last_graphic{};
     } screen_, inactive_;
 
@@ -164,7 +185,7 @@ private:
     int mouse_tracking_{0};
     bool sgr_mouse_{false};
 
-    std::deque<std::vector<Cell>> scrollback_;
+    std::deque<Row> scrollback_;
     int scrollback_limit_{5000};
 
     ParserState state_{ParserState::Normal};

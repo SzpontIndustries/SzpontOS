@@ -312,7 +312,7 @@ void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const st
             }
             if (tab.alternate != session->alt_screen()) {
                 tab.alternate = session->alt_screen();
-                tab.has_selection = false;
+                if (&tab == &tabs_[active_tab_]) selecting_ = false;
                 tab.matches.clear();
                 tab.active_match = -1;
             }
@@ -392,6 +392,7 @@ void TerminalWidget::close_tab(int index) {
 
 void TerminalWidget::switch_tab(int index) {
     if (tabs_.empty()) return;
+    selecting_ = dragging_scrollbar_ = false;
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     menu_open_ = false;
     sync_window_title();
@@ -470,8 +471,10 @@ void TerminalWidget::reset_zoom() {
 void TerminalWidget::copy_selection() {
     if (tabs_.empty()) return;
     auto &tab = tabs_[active_tab_];
-    if (!tab.session || !tab.has_selection) return;
-    auto text = tab.session->extract_text(tab.sel_anchor, tab.sel_end);
+    if (!tab.session) return;
+    const auto &sel = tab.session->selection();
+    if (!sel.active) return;
+    auto text = tab.session->extract_text(sel.anchor, sel.end);
     if (!text.empty()) {
         show_toast(X11Backend::instance().copy_text(window_.backend_handle(), text) ? "Copied" : "Copy failed");
     }
@@ -495,7 +498,6 @@ void TerminalWidget::paste_clipboard() {
 void TerminalWidget::clear_active() {
     if (tabs_.empty()) return;
     auto &tab = tabs_[active_tab_];
-    tab.has_selection = false;
     if (tab.session) tab.session->clear_scrollback_and_screen();
     show_toast("Cleared");
 }
@@ -659,7 +661,8 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
         painter.fill_rect(canvas_rect_, pal.accent.with_opacity(0.14f));
     }
 
-    TermCoord sel_a = tab.sel_anchor, sel_b = tab.sel_end;
+    const auto &sel = tab.session->selection();
+    TermCoord sel_a = sel.anchor, sel_b = sel.end;
     if (sel_b < sel_a) std::swap(sel_a, sel_b);
     const int first_abs = sess.visible_first_line();
 
@@ -678,7 +681,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             if (cell.attrs & AttrReverse) std::swap(fg, bg);
             if (cell.bg != DEFAULT_BG_COLOR || (cell.attrs & AttrReverse)) painter.fill_rect(cr, bg);
 
-            if (tab.has_selection) {
+            if (sel.active) {
                 TermCoord here{abs_line, c};
                 if (!(here < sel_a) && !(sel_b < here)) {
                     painter.fill_rect(cr, pal.accent.with_opacity(0.32f));
@@ -962,19 +965,13 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     TermCoord coord = hit_cell(event.pos());
     if (click_streak_ == 2) {
         auto bounds = sess.word_bounds_at(coord.line, coord.col);
-        tab.sel_anchor = bounds.first;
-        tab.sel_end = bounds.second;
-        tab.has_selection = true;
+        sess.selection() = {bounds.first, bounds.second, true};
         selecting_ = false;
     } else if (click_streak_ == 3) {
-        tab.sel_anchor = {coord.line, 0};
-        tab.sel_end = {coord.line, sess.cols() - 1};
-        tab.has_selection = true;
+        sess.selection() = {{coord.line, 0}, {coord.line, sess.cols() - 1}, true};
         selecting_ = false;
     } else {
-        tab.sel_anchor = coord;
-        tab.sel_end = coord;
-        tab.has_selection = false;
+        sess.selection() = {coord, coord, false};
         selecting_ = true;
     }
     update();
@@ -1006,8 +1003,9 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
     if (selecting_) {
         if (event.y() < grid_rect_.y) sess.scroll_by(1);
         else if (event.y() > grid_rect_.bottom()) sess.scroll_by(-1);
-        tab.sel_end = hit_cell(event.pos());
-        tab.has_selection = (tab.sel_anchor != tab.sel_end);
+        auto &sel = sess.selection();
+        sel.end = hit_cell(event.pos());
+        sel.active = sel.anchor != sel.end;
         update();
         return;
     }
@@ -1032,9 +1030,9 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
     dragging_scrollbar_ = false;
     if (selecting_) {
         selecting_ = false;
-        if (!tabs_.empty() && tabs_[active_tab_].has_selection) {
-            auto &tab = tabs_[active_tab_];
-            auto text = tab.session->extract_text(tab.sel_anchor, tab.sel_end);
+        const auto &sel = active.session->selection();
+        if (sel.active) {
+            auto text = active.session->extract_text(sel.anchor, sel.end);
             if (!text.empty()) {
                 X11Backend::instance().copy_text(window_.backend_handle(), text);
             }
@@ -1123,7 +1121,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     int modifier = 1 + shift + 2 * alt + 4 * ctrl;
     auto seq = special_key(sym, modifier, sess);
     if (!seq.empty()) {
-        tab.has_selection = false;
+        sess.selection() = {};
         sess.write_input(seq);
         event.accept();
         return;
@@ -1146,7 +1144,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     if (!seq.empty()) {
-        tab.has_selection = false;
+        sess.selection() = {};
         if (seq == "\003" || seq == "\r" || seq == "\004")
             X11Backend::instance().cancel_pastes(&sess);
         if (alt) seq.insert(seq.begin(), '\033');
