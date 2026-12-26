@@ -8,6 +8,7 @@ BIN_PROGS := \
     $(ROOTFS_DIR)/bin/cat \
     $(ROOTFS_DIR)/bin/chmod \
     $(ROOTFS_DIR)/bin/chown \
+    $(ROOTFS_DIR)/bin/cp \
     $(ROOTFS_DIR)/bin/date \
     $(ROOTFS_DIR)/bin/df \
     $(ROOTFS_DIR)/bin/dmesg \
@@ -21,6 +22,7 @@ BIN_PROGS := \
     $(ROOTFS_DIR)/bin/mkdir \
     $(ROOTFS_DIR)/bin/modinfo \
     $(ROOTFS_DIR)/bin/mount \
+    $(ROOTFS_DIR)/bin/mv \
     $(ROOTFS_DIR)/bin/ping \
     $(ROOTFS_DIR)/bin/poweroff \
     $(ROOTFS_DIR)/bin/ps \
@@ -121,11 +123,13 @@ $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/bin:
 	@mkdir -p $@
 
 # Link standard dynamic binaries in /bin
+$(ROOTFS_DIR)/bin/cp $(ROOTFS_DIR)/bin/mv: $(BUILD_DIR)/userland/bin/file_transfer.o
+
 $(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/bin $(LIBC_SO) $(LIBM_SO)
 	@mkdir -p $(ROOTFS_DIR)/bin
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(BUILD_DIR)/userland/bin/$*.o -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(filter $(BUILD_DIR)/userland/bin/%.o,$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
 	@chmod +x $@
 
 # Link standard dynamic binaries in /usr/bin
