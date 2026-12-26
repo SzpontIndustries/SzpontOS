@@ -129,6 +129,11 @@ struct drm_virtgpu_get_caps {
     uint32_t pad;
 };
 
+#define VIRTGPU_CONTEXT_PARAM_CAPSET_ID       1
+#define VIRTGPU_CONTEXT_PARAM_NUM_RINGS       2
+#define VIRTGPU_CONTEXT_PARAM_POLL_RINGS_MASK 3
+#define VIRTGPU_CONTEXT_PARAM_DEBUG_NAME      4
+
 struct drm_virtgpu_context_set_param {
     uint64_t param;
     uint64_t value;

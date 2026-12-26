@@ -43,6 +43,8 @@ typedef struct drm_client {
     wait_queue_t readers;
     uint64_t cancel_generation;
     bool cancelled, reading, notify_after_read;
+    bool virgl_busy;
+    uint32_t ctx_id;
     bool handles[DRM_MAX_DUMB_BUFFERS];
     struct {
         uint32_t id;
@@ -121,6 +123,29 @@ static bool g_drm_initialized = false;
 static uint32_t g_next_bo_handle = 1;
 static uint32_t g_next_fb_id = 100;
 static int drm_bo_unref_locked(drm_dumb_bo_t *bo);
+
+/* One open description owns the context and its attachments. Serialize
+ * handle removal with submissions across sleeping GPU commands. Lock order:
+ * optional KMS ownership -> client -> table OR queue. */
+static void virgl_lock(drm_client_t *c) {
+    while (__atomic_test_and_set(&c->virgl_busy, __ATOMIC_ACQUIRE)) thread_sleep(1);
+}
+
+static void virgl_unlock(drm_client_t *c) {
+    __atomic_clear(&c->virgl_busy, __ATOMIC_RELEASE);
+}
+
+static int ensure_context(drm_client_t *c, uint32_t capset) {
+    static uint64_t next_id = 1;
+    /* A transport reset permanently retires Virgl, even if 2D recovers. */
+    if (!virtio_gpu_has_virgl()) return c->ctx_id ? -5 : -95;
+    if (c->ctx_id) return 0;
+    uint64_t id = __atomic_fetch_add(&next_id, 1, __ATOMIC_RELAXED);
+    if (id > UINT32_MAX) return -28;
+    int ret = virtio_gpu_create_context((uint32_t)id, capset);
+    if (!ret) c->ctx_id = (uint32_t)id;
+    return ret;
+}
 
 static void add_mode(uint32_t width, uint32_t height) {
     for (uint32_t i = 0; i < g_mode_count; ++i)
@@ -271,6 +296,11 @@ static drm_dumb_bo_t *drm_find_bo(uint32_t handle) {
     }
 
     return NULL;
+}
+
+static drm_dumb_bo_t *client_bo(drm_client_t *c, uint32_t handle) {
+    drm_dumb_bo_t *bo = drm_find_bo(handle);
+    return bo && c->handles[bo - g_dumb_buffers] ? bo : NULL;
 }
 
 /* Register the GEM handle with the creating file immediately. A client
@@ -638,10 +668,25 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
     uint64_t generation = 0;
     int ret = 0;
     bool dma_pending = false;
-    if (g_virtual) {
+    if (bo->is_3d && !virtio_gpu_has_virgl()) {
+        ret = -5;
+    } else if (g_virtual) {
         virtio_gpu_rect_t view = {state->x, state->y, w, h};
-        ret = virtio_gpu_present(bo->kernel_virt, stride, view, bo->is_3d ? bo->hw_res_handle : 0,
-                                 flip ? g_generation : 0, &generation);
+        drm_client_t *c = client(file);
+        bool temporary = false;
+        if (bo->is_3d) {
+            virgl_lock(c);
+            /* A framebuffer can outlive GEM_CLOSE. Only borrow an attachment
+             * for readback in that case; the FB itself pins the resource. */
+            temporary = !c->handles[bo - g_dumb_buffers];
+            if (temporary) ret = virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, true);
+        }
+        if (!ret) {
+            ret = virtio_gpu_present(bo->kernel_virt, stride, view, bo->is_3d ? c->ctx_id : 0,
+                                     bo->is_3d ? bo->hw_res_handle : 0, flip ? g_generation : 0, &generation);
+            if (temporary) virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, false);
+        }
+        if (bo->is_3d) virgl_unlock(c);
     } else if (g_intel) {
         i915_device_t *dev = i915_get_device();
         bool was_wedged = dev->bcs.wedged;
@@ -807,7 +852,7 @@ static int drm_ioctl_create_dumb(file_descriptor_t *file, struct drm_mode_create
     return 0;
 }
 
-static int drm_ioctl_map_dumb(struct drm_mode_map_dumb *user_req) {
+static int drm_ioctl_map_dumb(drm_client_t *c, struct drm_mode_map_dumb *user_req) {
     if (!user_req)
         return -22;
 
@@ -819,7 +864,7 @@ static int drm_ioctl_map_dumb(struct drm_mode_map_dumb *user_req) {
         return -22;
 
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(req.handle);
+    drm_dumb_bo_t *bo = client_bo(c, req.handle);
     if (!bo) {
         spinlock_release(&g_drm_lock);
         return -22;
@@ -887,6 +932,12 @@ static int close_handle(file_descriptor_t *file, uint32_t handle) {
         spinlock_release(&g_drm_lock);
         return -22;
     }
+    if (bo->is_3d && virtio_gpu_has_virgl()) {
+        spinlock_release(&g_drm_lock);
+        int error = virtio_gpu_context_resource(client(file)->ctx_id, bo->hw_res_handle, false);
+        if (error) return error;
+        spinlock_acquire(&g_drm_lock);
+    }
     client(file)->handles[bo - g_dumb_buffers] = false;
     int ret = drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
@@ -907,7 +958,7 @@ static int drm_ioctl_add_fb(file_descriptor_t *file, struct drm_mode_fb_cmd *use
         return -22;
 
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(cmd.handle);
+    drm_dumb_bo_t *bo = client_bo(client(file), cmd.handle);
     if (!bo) {
         spinlock_release(&g_drm_lock);
         return -22;
@@ -982,7 +1033,7 @@ static int drm_ioctl_add_fb2(file_descriptor_t *file, struct drm_mode_fb_cmd2 *u
     uint32_t depth = pixel_format == DRM_FORMAT_ARGB8888 ? 32 : 24;
 
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(handle);
+    drm_dumb_bo_t *bo = client_bo(client(file), handle);
     if (!bo) {
         spinlock_release(&g_drm_lock);
         return -22;
@@ -1095,7 +1146,7 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
         spinlock_release(&g_drm_lock);
         return -22;
     }
-    if (bo->is_3d && virtio_gpu_is_active()) {
+    if (bo->is_3d) {
         spinlock_release(&g_drm_lock);
         drm_crtc_state_t state = g_crtc;
         return commit_crtc(file, &state, true);
@@ -1929,7 +1980,7 @@ bool drm_is_dmabuf_node(vfs_node_t *node) {
     return node && node->ops == &g_dmabuf_ops;
 }
 
-static int drm_ioctl_prime_handle_to_fd(struct drm_prime_handle *user_req) {
+static int drm_ioctl_prime_handle_to_fd(file_descriptor_t *file, struct drm_prime_handle *user_req) {
     if (!user_req)
         return -22;
 
@@ -1944,26 +1995,24 @@ static int drm_ioctl_prime_handle_to_fd(struct drm_prime_handle *user_req) {
     if (!proc)
         return -1;
 
+    vfs_node_t *node = kzalloc(sizeof(*node));
+    file_descriptor_t *fdesc = kzalloc(sizeof(*fdesc));
+    if (!node || !fdesc) {
+        kfree(node);
+        kfree(fdesc);
+        return -12;
+    }
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(req.handle);
-    if (!bo || !bo->allocated) {
+    drm_dumb_bo_t *bo = client_bo(client(file), req.handle);
+    if (!bo || (bo->is_3d && !virtio_gpu_has_virgl())) {
         spinlock_release(&g_drm_lock);
-        return -22;
+        kfree(node);
+        kfree(fdesc);
+        return bo ? -5 : -22;
     }
+    bo->refcount++;
+    spinlock_release(&g_drm_lock);
 
-    int fd = -1;
-    for (int i = 0; i < MAX_FD; i++) {
-        if (!proc->fds[i]) {
-            fd = i;
-            break;
-        }
-    }
-    if (fd == -1) {
-        spinlock_release(&g_drm_lock);
-        return -24; /* EMFILE */
-    }
-
-    vfs_node_t *node = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
     strcpy(node->name, "dmabuf");
     node->flags = VFS_TYPE_CHARDEVICE;
     node->permissions = 0666;
@@ -1971,23 +2020,20 @@ static int drm_ioctl_prime_handle_to_fd(struct drm_prime_handle *user_req) {
     node->device_data = bo;
     node->length = bo->size;
 
-    file_descriptor_t *fdesc = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
     fdesc->node = node;
     fdesc->flags = O_RDWR | (req.flags & 0x80000);
     fdesc->refcount = 1;
 
-    proc->fds[fd] = fdesc;
-    proc->fd_cloexec[fd] = (req.flags & 0x80000) ? true : false;
-
-    bo->refcount++;
-    req.fd = fd;
-
-    spinlock_release(&g_drm_lock);
-
-    if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req)))
-        return -14;
-
-    return 0;
+    for (req.fd = 0; req.fd < MAX_FD; ++req.fd) {
+        if (__atomic_load_n(&proc->fds[req.fd], __ATOMIC_ACQUIRE)) continue;
+        if (!copy_to_user((uintptr_t)user_req, &req, sizeof(req))) {
+            fd_release(fdesc);
+            return -14;
+        }
+        if (fd_install_at(proc, req.fd, fdesc, (req.flags & 0x80000) != 0)) return 0;
+    }
+    fd_release(fdesc);
+    return -24;
 }
 
 static int drm_ioctl_prime_fd_to_handle(file_descriptor_t *file, struct drm_prime_handle *user_req) {
@@ -2007,17 +2053,30 @@ static int drm_ioctl_prime_fd_to_handle(file_descriptor_t *file, struct drm_prim
     if (!fd) return -9;
     int ret = -22;
     if (drm_is_dmabuf_node(fd->node)) {
+        drm_client_t *c = client(file);
+        virgl_lock(c);
         spinlock_acquire(&g_drm_lock);
         drm_dumb_bo_t *bo = fd->node->device_data;
         if (bo && bo->allocated && bo->handle) {
             req.handle = bo->handle;
-            ret = copy_to_user((uintptr_t)user_req, &req, sizeof(req)) ? 0 : -14;
-            if (!ret && !client(file)->handles[bo - g_dumb_buffers]) {
-                client(file)->handles[bo - g_dumb_buffers] = true;
+            bool owned = c->handles[bo - g_dumb_buffers];
+            /* fd_get pins the dma-buf while the device queue sleeps. */
+            spinlock_release(&g_drm_lock);
+            ret = bo->is_3d ? ensure_context(c, 0) : 0;
+            if (!ret && bo->is_3d && !owned)
+                ret = virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, true);
+            if (!ret && !copy_to_user((uintptr_t)user_req, &req, sizeof(req))) {
+                if (bo->is_3d && !owned) virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, false);
+                ret = -14;
+            }
+            spinlock_acquire(&g_drm_lock);
+            if (!ret && !owned) {
+                c->handles[bo - g_dumb_buffers] = true;
                 bo->refcount++;
             }
         }
         spinlock_release(&g_drm_lock);
+        virgl_unlock(c);
     }
     fd_release(fd);
     return ret;
@@ -2290,7 +2349,7 @@ static int drm_ioctl_syncobj_fd_to_handle(drm_client_t *c, uintptr_t user, size_
  * VirtIO-GPU / Virgl 3D Acceleration IOCTLs
  * ============================================================================== */
 
-static int drm_ioctl_virtgpu_map(struct drm_virtgpu_map *user_req) {
+static int drm_ioctl_virtgpu_map(drm_client_t *c, struct drm_virtgpu_map *user_req) {
     if (!user_req)
         return -22;
 
@@ -2302,7 +2361,7 @@ static int drm_ioctl_virtgpu_map(struct drm_virtgpu_map *user_req) {
         return -22;
 
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(req.handle);
+    drm_dumb_bo_t *bo = client_bo(c, req.handle);
     if (!bo) {
         spinlock_release(&g_drm_lock);
         return -22;
@@ -2331,7 +2390,10 @@ static int drm_ioctl_virtgpu_getparam(struct drm_virtgpu_getparam *param) {
         value = virtio_gpu_has_virgl() ? 1 : 0;
         break;
     case VIRTGPU_PARAM_CAPSET_QUERY_FIX:
-        value = 1;
+        value = virtio_gpu_has_virgl();
+        break;
+    case VIRTGPU_PARAM_CONTEXT_INIT:
+        value = virtio_gpu_has_context_init();
         break;
     case VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs:
         value = (int)virtio_gpu_get_supported_capsets();
@@ -2339,7 +2401,6 @@ static int drm_ioctl_virtgpu_getparam(struct drm_virtgpu_getparam *param) {
     case VIRTGPU_PARAM_RESOURCE_BLOB:
     case VIRTGPU_PARAM_HOST_VISIBLE:
     case VIRTGPU_PARAM_CROSS_DEVICE:
-    case VIRTGPU_PARAM_CONTEXT_INIT:
     case VIRTGPU_PARAM_EXPLICIT_DEBUG_NAME:
         value = 0;
         break;
@@ -2375,7 +2436,14 @@ static int drm_ioctl_virtgpu_resource_create(file_descriptor_t *file, struct drm
         rc.size = PAGE_SIZE;
     }
 
-    size_t size = ALIGN_UP(rc.size, PAGE_SIZE);
+    size_t size = ALIGN_UP((size_t)rc.size, PAGE_SIZE);
+    if (size > UINT32_MAX) return -22;
+    drm_client_t *c = client(file);
+    bool virgl = virtio_gpu_has_virgl();
+    if (virgl || c->ctx_id) {
+        int error = ensure_context(c, 0);
+        if (error) return error;
+    }
     size_t num_pages = size / PAGE_SIZE;
 
     spinlock_acquire(&g_drm_lock);
@@ -2427,14 +2495,14 @@ static int drm_ioctl_virtgpu_resource_create(file_descriptor_t *file, struct drm
     bo->allocated = true;
     bo->is_direct_vram = false;
     bo->hw_res_handle = res_id;
-    bo->is_3d = virtio_gpu_has_virgl();
+    bo->is_3d = virgl;
 
     rc.res_handle = res_id;
     rc.bo_handle = bo->handle;
     rc.size = (uint32_t)size;
     bo->handle = 0;
     spinlock_release(&g_drm_lock);
-    int ret = bo->is_3d ? virtio_gpu_create_3d_resource(res_id, rc.target, rc.format, rc.bind,
+    int ret = bo->is_3d ? virtio_gpu_create_3d_resource(c->ctx_id, res_id, rc.target, rc.format, rc.bind,
                             rc.width, rc.height, rc.depth, rc.array_size, rc.last_level,
                             rc.nr_samples, rc.flags, phys, size) : 0;
     spinlock_acquire(&g_drm_lock);
@@ -2452,7 +2520,7 @@ static int drm_ioctl_virtgpu_resource_create(file_descriptor_t *file, struct drm
     return ret;
 }
 
-static int drm_ioctl_virtgpu_resource_info(struct drm_virtgpu_resource_info *user_ri) {
+static int drm_ioctl_virtgpu_resource_info(drm_client_t *c, struct drm_virtgpu_resource_info *user_ri) {
     if (!user_ri)
         return -22;
 
@@ -2464,12 +2532,16 @@ static int drm_ioctl_virtgpu_resource_info(struct drm_virtgpu_resource_info *use
         return -22;
 
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(ri.bo_handle);
+    drm_dumb_bo_t *bo = client_bo(c, ri.bo_handle);
     if (!bo) {
         spinlock_release(&g_drm_lock);
         return -2; /* ENOENT */
     }
 
+    if (bo->is_3d && !virtio_gpu_has_virgl()) {
+        spinlock_release(&g_drm_lock);
+        return -5;
+    }
     ri.res_handle = bo->hw_res_handle ? bo->hw_res_handle : bo->handle;
     ri.size = (uint32_t)bo->size;
     ri.blob_mem = 0;
@@ -2481,87 +2553,30 @@ static int drm_ioctl_virtgpu_resource_info(struct drm_virtgpu_resource_info *use
     return 0;
 }
 
-static int drm_ioctl_virtgpu_transfer_to_host(struct drm_virtgpu_3d_transfer_to_host *user_args) {
-    if (!user_args)
-        return -22;
-
+static int drm_ioctl_virtgpu_transfer(drm_client_t *c, uintptr_t user, bool upload) {
+    /* Both ioctls use the same wire layout. */
+    _Static_assert(sizeof(struct drm_virtgpu_3d_transfer_to_host) ==
+                   sizeof(struct drm_virtgpu_3d_transfer_from_host), "transfer ABI");
     struct drm_virtgpu_3d_transfer_to_host args;
-    if (!copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
-        return -14;
-
-    if (args.bo_handle == 0)
-        return -22;
-
+    if (!copy_from_user(&args, user, sizeof(args))) return -14;
+    if (!args.bo_handle || !args.box.w || !args.box.h) return -22;
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(args.bo_handle);
-    if (!bo) {
-        spinlock_release(&g_drm_lock);
-        return -2; /* ENOENT */
-    }
-
-    if (virtio_gpu_has_virgl() && bo->hw_res_handle) {
-        virtio_gpu_box_t box;
-        box.x = args.box.x;
-        box.y = args.box.y;
-        box.z = args.box.z;
-        box.w = args.box.w;
-        box.h = args.box.h;
-        box.d = args.box.d ? args.box.d : 1;
-        uint32_t res = bo->hw_res_handle;
-        spinlock_release(&g_drm_lock);
-
-        virtio_gpu_transfer_to_host_3d(1, res, args.offset, args.level,
-                                       args.stride, args.layer_stride, &box);
+    drm_dumb_bo_t *bo = client_bo(c, args.bo_handle);
+    spinlock_release(&g_drm_lock);
+    if (!bo) return -2;
+    if (args.offset >= bo->size) return -22;
+    if (!bo->is_3d) {
+        if (virtio_gpu_has_virgl()) return -22;
+        if (upload) virtio_gpu_flush(args.box.x, args.box.y, args.box.w, args.box.h);
         return 0;
     }
-
-    /* Fallback for 2D mode */
-    if (args.box.w > 0 && args.box.h > 0) {
-        virtio_gpu_flush(args.box.x, args.box.y, args.box.w, args.box.h);
-    }
-    spinlock_release(&g_drm_lock);
-    return 0;
+    virtio_gpu_box_t box = {args.box.x, args.box.y, args.box.z, args.box.w, args.box.h,
+                            args.box.d ? args.box.d : 1};
+    return (upload ? virtio_gpu_transfer_to_host_3d : virtio_gpu_transfer_from_host_3d)(
+        c->ctx_id, bo->hw_res_handle, args.offset, args.level, args.stride, args.layer_stride, &box);
 }
 
-static int drm_ioctl_virtgpu_transfer_from_host(struct drm_virtgpu_3d_transfer_from_host *user_args) {
-    if (!user_args)
-        return -22;
-
-    struct drm_virtgpu_3d_transfer_from_host args;
-    if (!copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
-        return -14;
-
-    if (args.bo_handle == 0)
-        return -22;
-
-    spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(args.bo_handle);
-    if (!bo) {
-        spinlock_release(&g_drm_lock);
-        return -2; /* ENOENT */
-    }
-
-    if (virtio_gpu_has_virgl() && bo->hw_res_handle) {
-        virtio_gpu_box_t box;
-        box.x = args.box.x;
-        box.y = args.box.y;
-        box.z = args.box.z;
-        box.w = args.box.w;
-        box.h = args.box.h;
-        box.d = args.box.d ? args.box.d : 1;
-        uint32_t res = bo->hw_res_handle;
-        spinlock_release(&g_drm_lock);
-
-        virtio_gpu_transfer_from_host_3d(1, res, args.offset, args.level,
-                                         args.stride, args.layer_stride, &box);
-        return 0;
-    }
-
-    spinlock_release(&g_drm_lock);
-    return 0;
-}
-
-static int drm_ioctl_virtgpu_execbuffer(struct drm_virtgpu_execbuffer *user_exbuf) {
+static int drm_ioctl_virtgpu_execbuffer(drm_client_t *c, struct drm_virtgpu_execbuffer *user_exbuf) {
     if (!user_exbuf)
         return -22;
 
@@ -2572,11 +2587,27 @@ static int drm_ioctl_virtgpu_execbuffer(struct drm_virtgpu_execbuffer *user_exbu
     if (exbuf.size == 0 || exbuf.command == 0)
         return -22;
 
-    if (!virtio_gpu_has_virgl())
-        return -38; /* ENOSYS */
-
-    if (exbuf.size > (512 * 1024))
+    if (exbuf.size > (512 * 1024) || (exbuf.size & 3) || exbuf.flags || exbuf.ring_idx ||
+        exbuf.num_in_syncobjs || exbuf.num_out_syncobjs || exbuf.num_bo_handles > DRM_MAX_DUMB_BUFFERS)
         return -22;
+
+    uint32_t handles[DRM_MAX_DUMB_BUFFERS];
+    if (exbuf.num_bo_handles && !copy_from_user(handles, exbuf.bo_handles,
+                                                exbuf.num_bo_handles * sizeof(*handles))) return -14;
+    /* Only creation and successful PRIME attachment publish 3D handles.
+     * virgl_lock keeps all those handle references live through the fence. */
+    spinlock_acquire(&g_drm_lock);
+    uint64_t seen = 0;
+    _Static_assert(DRM_MAX_DUMB_BUFFERS <= 64, "BO slot bitmap");
+    for (uint32_t i = 0; i < exbuf.num_bo_handles; ++i) {
+        drm_dumb_bo_t *bo = client_bo(c, handles[i]);
+        if (!bo || !bo->is_3d || !bo->hw_res_handle || (seen & (1ULL << (bo - g_dumb_buffers)))) {
+            spinlock_release(&g_drm_lock);
+            return bo ? -22 : -2;
+        }
+        seen |= 1ULL << (bo - g_dumb_buffers);
+    }
+    spinlock_release(&g_drm_lock);
 
     void *kcmd = kmalloc(exbuf.size);
     if (!kcmd)
@@ -2587,22 +2618,13 @@ static int drm_ioctl_virtgpu_execbuffer(struct drm_virtgpu_execbuffer *user_exbu
         return -14; /* EFAULT */
     }
 
-    uint64_t fence_id = virtio_gpu_alloc_fence_id();
-    int ret = virtio_gpu_submit_3d(1, kcmd, exbuf.size, fence_id);
+    int ret = ensure_context(c, 0);
+    if (!ret) ret = virtio_gpu_submit_3d(c->ctx_id, kcmd, exbuf.size, virtio_gpu_alloc_fence_id());
     kfree(kcmd);
-
-    if (ret != 0)
-        return -22;
-
-    if (exbuf.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT) {
-        exbuf.fence_fd = -1;
-        copy_to_user((uintptr_t)user_exbuf, &exbuf, sizeof(exbuf));
-    }
-
-    return 0;
+    return ret;
 }
 
-static int drm_ioctl_virtgpu_wait(struct drm_virtgpu_3d_wait *user_args) {
+static int drm_ioctl_virtgpu_wait(drm_client_t *c, struct drm_virtgpu_3d_wait *user_args) {
     if (!user_args)
         return -22;
 
@@ -2610,17 +2632,14 @@ static int drm_ioctl_virtgpu_wait(struct drm_virtgpu_3d_wait *user_args) {
     if (!copy_from_user(&args, (uintptr_t)user_args, sizeof(args)))
         return -14;
 
-    if (args.handle == 0)
+    if (!args.handle || (args.flags & ~VIRTGPU_WAIT_NOWAIT))
         return -22;
 
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(args.handle);
-    if (!bo) {
-        spinlock_release(&g_drm_lock);
-        return -2; /* ENOENT */
-    }
+    drm_dumb_bo_t *bo = client_bo(c, args.handle);
+    int ret = !bo ? -2 : (bo->is_3d && !virtio_gpu_has_virgl() ? -5 : 0);
     spinlock_release(&g_drm_lock);
-    return 0;
+    return ret;
 }
 
 static int drm_ioctl_virtgpu_get_caps(struct drm_virtgpu_get_caps *user_args) {
@@ -2656,9 +2675,20 @@ static int drm_ioctl_virtgpu_get_caps(struct drm_virtgpu_get_caps *user_args) {
     return 0;
 }
 
-static int drm_ioctl_virtgpu_context_init(struct drm_virtgpu_context_init *args) {
-    (void)args;
-    return 0;
+static int drm_ioctl_virtgpu_context_init(drm_client_t *c, uintptr_t user) {
+    struct drm_virtgpu_context_init init;
+    if (!copy_from_user(&init, user, sizeof(init))) return -14;
+    if (c->ctx_id) return virtio_gpu_has_virgl() ? -17 : -5;
+    if (!virtio_gpu_has_context_init()) return -95;
+    /* Only capset selection is negotiated. A second parameter would be
+     * a duplicate or require rings, polling or explicit naming support. */
+    if (init.pad || init.num_params > 1) return -22;
+    if (!init.num_params) return ensure_context(c, 0);
+    struct drm_virtgpu_context_set_param p;
+    if (!copy_from_user(&p, init.ctx_set_params, sizeof(p))) return -14;
+    if (p.param != VIRTGPU_CONTEXT_PARAM_CAPSET_ID || p.value >= 32 ||
+        !(virtio_gpu_get_supported_capsets() & (1U << p.value))) return -22;
+    return ensure_context(c, (uint32_t)p.value);
 }
 
 /* ==============================================================================
@@ -2724,7 +2754,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_create_dumb(file, (struct drm_mode_create_dumb *)argp);
 
     case DRM_IOCTL_MODE_MAP_DUMB:
-        return drm_ioctl_map_dumb((struct drm_mode_map_dumb *)argp);
+        return drm_ioctl_map_dumb(client(file), argp);
 
     case DRM_IOCTL_MODE_DESTROY_DUMB:
     case DRM_IOCTL_GEM_CLOSE: {
@@ -2749,7 +2779,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_dirty_fb(file, (struct drm_mode_fb_dirty_cmd *)argp);
 
     case DRM_IOCTL_PRIME_HANDLE_TO_FD:
-        return drm_ioctl_prime_handle_to_fd((struct drm_prime_handle *)argp);
+        return drm_ioctl_prime_handle_to_fd(file, (struct drm_prime_handle *)argp);
 
     case DRM_IOCTL_PRIME_FD_TO_HANDLE:
         return drm_ioctl_prime_fd_to_handle(file, (struct drm_prime_handle *)argp);
@@ -2835,7 +2865,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_revoke_lease((struct drm_mode_revoke_lease *)argp);
 
     case DRM_IOCTL_VIRTGPU_MAP:
-        return drm_ioctl_virtgpu_map((struct drm_virtgpu_map *)argp);
+        return drm_ioctl_virtgpu_map(client(file), argp);
 
     case DRM_IOCTL_VIRTGPU_GETPARAM:
         return drm_ioctl_virtgpu_getparam((struct drm_virtgpu_getparam *)argp);
@@ -2844,25 +2874,23 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_virtgpu_resource_create(file, (struct drm_virtgpu_resource_create *)argp);
 
     case DRM_IOCTL_VIRTGPU_RESOURCE_INFO:
-        return drm_ioctl_virtgpu_resource_info((struct drm_virtgpu_resource_info *)argp);
+        return drm_ioctl_virtgpu_resource_info(client(file), argp);
 
     case DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST:
-        return drm_ioctl_virtgpu_transfer_to_host((struct drm_virtgpu_3d_transfer_to_host *)argp);
-
     case DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST:
-        return drm_ioctl_virtgpu_transfer_from_host((struct drm_virtgpu_3d_transfer_from_host *)argp);
+        return drm_ioctl_virtgpu_transfer(client(file), (uintptr_t)argp, request == DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST);
 
     case DRM_IOCTL_VIRTGPU_EXECBUFFER:
-        return drm_ioctl_virtgpu_execbuffer((struct drm_virtgpu_execbuffer *)argp);
+        return drm_ioctl_virtgpu_execbuffer(client(file), argp);
 
     case DRM_IOCTL_VIRTGPU_WAIT:
-        return drm_ioctl_virtgpu_wait((struct drm_virtgpu_3d_wait *)argp);
+        return drm_ioctl_virtgpu_wait(client(file), argp);
 
     case DRM_IOCTL_VIRTGPU_GET_CAPS:
         return drm_ioctl_virtgpu_get_caps((struct drm_virtgpu_get_caps *)argp);
 
     case DRM_IOCTL_VIRTGPU_CONTEXT_INIT:
-        return drm_ioctl_virtgpu_context_init((struct drm_virtgpu_context_init *)argp);
+        return drm_ioctl_virtgpu_context_init(client(file), (uintptr_t)argp);
 
     /* Intel i915 Graphics Driver IOCTLs */
     case DRM_IOCTL_I915_GEM_EXECBUFFER:
@@ -2894,8 +2922,21 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
 }
 
 int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
-    if (!get_client(file)) return -12;
+    drm_client_t *c = get_client(file);
+    if (!c) return -12;
     switch (request) {
+    case DRM_IOCTL_MODE_DESTROY_DUMB:
+    case DRM_IOCTL_GEM_CLOSE:
+    case DRM_IOCTL_VIRTGPU_CONTEXT_INIT:
+    case DRM_IOCTL_VIRTGPU_RESOURCE_CREATE:
+    case DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST:
+    case DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST:
+    case DRM_IOCTL_VIRTGPU_EXECBUFFER: {
+        virgl_lock(c);
+        int result = drm_dispatch(file, request, argp);
+        virgl_unlock(c);
+        return result;
+    }
     case DRM_IOCTL_GET_CAP:
     case DRM_IOCTL_MODE_GETRESOURCES:
     case DRM_IOCTL_MODE_GETCONNECTOR:
@@ -2983,6 +3024,10 @@ void drm_release(file_descriptor_t *file) {
     spinlock_release(&g_drm_lock);
     kms_unlock();
     if (c) {
+        /* CTX_DESTROY releases this file's attachments, not the resources
+         * still referenced by dma-bufs or other clients. */
+        if (c->ctx_id && virtio_gpu_has_virgl() && virtio_gpu_destroy_context(c->ctx_id))
+            klog_warn("DRM: failed to destroy Virgl context %u", c->ctx_id);
         spinlock_acquire(&g_drm_lock);
         for (size_t i = 0; i < DRM_MAX_DUMB_BUFFERS; ++i)
             if (c->handles[i]) drm_bo_unref_locked(&g_dumb_buffers[i]);

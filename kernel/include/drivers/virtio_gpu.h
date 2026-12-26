@@ -16,6 +16,7 @@
 #define VIRTIO_GPU_DEVICE_ID_LEGACY  0x1010
 
 #define VIRTIO_GPU_F_VIRGL           (1 << 0)
+#define VIRTIO_GPU_F_CONTEXT_INIT    (1 << 4)
 #define VIRTIO_GPU_F_EDID            (1 << 1)
 
 /* VirtIO GPU Control Types */
@@ -248,7 +249,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev);
 bool virtio_gpu_is_active(void);
 bool virtio_gpu_has_virgl(void);
 int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
-                       uint32_t host_resource, uint64_t expected_generation, uint64_t *generation);
+                       uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation);
 bool virtio_gpu_unref_resource(uint32_t id);
 int virtio_gpu_disable(void);
 void virtio_gpu_resume_console(void);
@@ -265,13 +266,14 @@ void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h);
 
 /* 3D / Virgl API */
-int virtio_gpu_create_context(uint32_t ctx_id, const char *debug_name);
+bool virtio_gpu_has_context_init(void);
+int virtio_gpu_create_context(uint32_t ctx_id, uint32_t capset);
 int virtio_gpu_destroy_context(uint32_t ctx_id);
-int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t format,
+int virtio_gpu_create_3d_resource(uint32_t ctx_id, uint32_t res_id, uint32_t target, uint32_t format,
                                   uint32_t bind, uint32_t width, uint32_t height,
                                   uint32_t depth, uint32_t array_size, uint32_t last_level,
                                   uint32_t nr_samples, uint32_t flags, uintptr_t phys_addr, size_t size);
-int virtio_gpu_attach_resource_to_ctx(uint32_t ctx_id, uint32_t res_id);
+int virtio_gpu_context_resource(uint32_t ctx_id, uint32_t res_id, bool attach);
 int virtio_gpu_submit_3d(uint32_t ctx_id, const void *cmd_buf, size_t size, uint64_t fence_id);
 int virtio_gpu_transfer_to_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t offset,
                                    uint32_t level, uint32_t stride, uint32_t layer_stride,

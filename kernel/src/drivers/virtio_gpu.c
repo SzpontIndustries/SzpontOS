@@ -72,6 +72,7 @@ uint64_t virtio_gpu_get_present_count(void) { return __atomic_load_n(&g_present_
 
 /* Virgl 3D State */
 static bool g_has_virgl_3d = false;
+static bool g_context_init;
 static uint32_t g_next_resource_id = 2;
 static uint64_t g_next_fence_id = 1;
 
@@ -135,7 +136,7 @@ static bool virtio_gpu_reset(void) {
 
 static bool virtio_gpu_negotiate(uint64_t *accepted) {
     uint64_t supported = VIRTIO_F_INDIRECT_DESC;
-    if (g_transport.device_length >= 16) supported |= VIRTIO_GPU_F_VIRGL;
+    if (g_transport.device_length >= 16) supported |= VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_CONTEXT_INIT;
     if (virtio_pci_negotiate(&g_transport, supported, 0)) {
         klog_warn("VirtIO-GPU: Device rejected features or lacks VERSION_1");
         return false;
@@ -151,6 +152,8 @@ static bool virtio_gpu_negotiate(uint64_t *accepted) {
 static void virtio_gpu_fail_queue(void) {
     if (g_ctrl_failed) return;
     g_ctrl_failed = true;
+    /* Recovery only negotiates 2D. All previous context IDs are now lost. */
+    __atomic_store_n(&g_has_virgl_3d, false, __ATOMIC_RELEASE);
     virtqueue_break(&g_ctrl_queue);
     g_dma_quarantined = !virtio_gpu_reset();
 }
@@ -444,7 +447,8 @@ static bool unref_locked(uint32_t id) {
 
 bool virtio_gpu_unref_resource(uint32_t id) {
     virtio_gpu_lock();
-    bool ok = unref_locked(id);
+    /* Old Virgl resources were already retired by an acknowledged reset. */
+    bool ok = virtio_gpu_has_virgl() ? unref_locked(id) : !g_dma_quarantined;
     virtio_gpu_unlock();
     return ok;
 }
@@ -590,7 +594,7 @@ static void virtio_gpu_unlock(void) {
     if (g_ctrl_failed && virtio_gpu_is_active()) {
         /* A reset destroys Virgl contexts, so never silently replay their IDs. */
         bool recovered = false;
-        if (!g_has_virgl_3d && !g_dma_quarantined && g_recovery_attempts < 2 &&
+        if (!g_dma_quarantined && g_recovery_attempts < 2 &&
             g_deferred_present && interrupts_enabled()) {
             ++g_recovery_attempts;
             recovered = restart_2d_locked();
@@ -634,7 +638,7 @@ void virtio_gpu_resume_console(void) {
 }
 
 int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
-                       uint32_t host_resource, uint64_t expected_generation, uint64_t *generation) {
+                       uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation) {
     uint32_t w = view.width, h = view.height;
     if (!src || !generation || !w || !h || w > 3840 || h > 2160 || pitch < (size_t)view.x + w ||
         pitch > UINT32_MAX / 4 || (size_t)view.y + h - 1 >
@@ -650,8 +654,9 @@ int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view
     /* A Virgl-rendered front buffer lives on the host. Read it back under
      * the same queue ownership as the snapshot and scanout commands. */
     if (host_resource) {
+        if (!ctx_id || !virtio_gpu_has_virgl()) goto out;
         virtio_gpu_transfer_host_3d_t read = {
-            .hdr = { .type = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, .ctx_id = 1 },
+            .hdr = { .type = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, .ctx_id = ctx_id },
             .resource_id = host_resource, .stride = pitch * 4, .offset = offset * 4,
             .box = {view.x, view.y, 0, w, h, 1}
         };
@@ -826,73 +831,51 @@ static void virtio_gpu_init_capsets(uint32_t num_capsets) {
     }
 }
 
-int virtio_gpu_create_context(uint32_t ctx_id, const char *debug_name) {
-    if (g_deferred_present && !virtio_gpu_has_virgl()) return -1;
-    if (!virtio_gpu_is_active() && !g_transport.common)
-        return -1;
+bool virtio_gpu_has_context_init(void) {
+    return virtio_gpu_has_virgl() && g_context_init;
+}
 
-    virtio_gpu_ctx_create_t cmd;
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.hdr.type = VIRTIO_GPU_CMD_CTX_CREATE;
-    cmd.hdr.ctx_id = ctx_id;
-    if (debug_name) {
-        size_t len = strlen(debug_name);
-        if (len >= sizeof(cmd.debug_name)) len = sizeof(cmd.debug_name) - 1;
-        memcpy(cmd.debug_name, debug_name, len);
-        cmd.nlen = (uint32_t)len;
-    }
-
-    virtio_gpu_ctrl_hdr_t resp;
+static int virgl_command(void *cmd, size_t size) {
+    if (!((virtio_gpu_ctrl_hdr_t *)cmd)->ctx_id) return -22;
     virtio_gpu_lock();
-    bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
+    bool ok = virtio_gpu_has_virgl() && surface_command(cmd, size, NULL);
     virtio_gpu_unlock();
-    return ok ? 0 : -1;
+    return ok ? 0 : -5;
+}
+
+int virtio_gpu_create_context(uint32_t ctx_id, uint32_t capset) {
+    if (capset && (!virtio_gpu_has_context_init() || capset >= 32 ||
+                   !(virtio_gpu_get_supported_capsets() & (1U << capset)))) return -22;
+    virtio_gpu_ctx_create_t cmd = {
+        .hdr = { .type = VIRTIO_GPU_CMD_CTX_CREATE, .ctx_id = ctx_id },
+        .context_init = capset, .debug_name = "SzpontOS", .nlen = sizeof("SzpontOS") - 1
+    };
+    return virgl_command(&cmd, sizeof(cmd));
 }
 
 int virtio_gpu_destroy_context(uint32_t ctx_id) {
-    if (!virtio_gpu_has_virgl())
-        return -1;
-
-    virtio_gpu_ctx_destroy_t cmd;
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.hdr.type = VIRTIO_GPU_CMD_CTX_DESTROY;
-    cmd.hdr.ctx_id = ctx_id;
-
-    virtio_gpu_ctrl_hdr_t resp;
-    virtio_gpu_lock();
-    bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    virtio_gpu_unlock();
-    return ok ? 0 : -1;
+    virtio_gpu_ctx_destroy_t cmd = { .hdr = { .type = VIRTIO_GPU_CMD_CTX_DESTROY, .ctx_id = ctx_id } };
+    return virgl_command(&cmd, sizeof(cmd));
 }
 
-int virtio_gpu_attach_resource_to_ctx(uint32_t ctx_id, uint32_t res_id) {
-    if (!virtio_gpu_has_virgl())
-        return -1;
-
-    virtio_gpu_ctx_resource_t cmd;
-    memset(&cmd, 0, sizeof(cmd));
-    cmd.hdr.type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE;
-    cmd.hdr.ctx_id = (ctx_id > 0) ? ctx_id : 1;
-    cmd.resource_id = res_id;
-
-    virtio_gpu_ctrl_hdr_t resp;
-    virtio_gpu_lock();
-    bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &resp, sizeof(resp));
-    virtio_gpu_unlock();
-    return ok ? 0 : -1;
+int virtio_gpu_context_resource(uint32_t ctx_id, uint32_t res_id, bool attach) {
+    virtio_gpu_ctx_resource_t cmd = {
+        .hdr = { .type = attach ? VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE : VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE,
+                 .ctx_id = ctx_id }, .resource_id = res_id
+    };
+    return virgl_command(&cmd, sizeof(cmd));
 }
 
-int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t format,
+int virtio_gpu_create_3d_resource(uint32_t ctx_id, uint32_t res_id, uint32_t target, uint32_t format,
                                   uint32_t bind, uint32_t width, uint32_t height,
                                   uint32_t depth, uint32_t array_size, uint32_t last_level,
                                   uint32_t nr_samples, uint32_t flags, uintptr_t phys_addr, size_t size) {
-    if (!virtio_gpu_has_virgl() || size > UINT32_MAX)
-        return -1;
+    if (!ctx_id || !phys_addr || !size || size > UINT32_MAX) return -22;
 
     virtio_gpu_resource_create_3d_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_3D;
-    cmd.hdr.ctx_id = 1;
+    cmd.hdr.ctx_id = ctx_id;
     cmd.resource_id = res_id;
     cmd.target = target;
     cmd.format = format;
@@ -906,10 +889,10 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
     cmd.flags = flags;
 
     virtio_gpu_lock();
-    if (!surface_command(&cmd, sizeof(cmd), NULL)) {
+    if (!virtio_gpu_has_virgl() || !surface_command(&cmd, sizeof(cmd), NULL)) {
         virtio_gpu_unlock();
         klog_warn("VirtIO-GPU: Failed to create 3D resource %u", res_id);
-        return -1;
+        return -5;
     }
 
     if (phys_addr && size > 0) {
@@ -934,7 +917,7 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
         virtio_gpu_ctx_resource_t ctx_res;
         memset(&ctx_res, 0, sizeof(ctx_res));
         ctx_res.hdr.type = VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE;
-        ctx_res.hdr.ctx_id = 1;
+        ctx_res.hdr.ctx_id = ctx_id;
         ctx_res.resource_id = res_id;
         if (!surface_command(&ctx_res, sizeof(ctx_res), NULL)) {
             bool released = unref_locked(res_id);
@@ -948,13 +931,12 @@ int virtio_gpu_create_3d_resource(uint32_t res_id, uint32_t target, uint32_t for
 }
 
 int virtio_gpu_submit_3d(uint32_t ctx_id, const void *cmd_buf, size_t size, uint64_t fence_id) {
-    if (!virtio_gpu_has_virgl() || !cmd_buf || size == 0)
-        return -1;
+    if (!ctx_id || !cmd_buf || !size || size > VGPU_PAYLOAD_SIZE || !fence_id) return -22;
 
     virtio_gpu_cmd_submit_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
-    cmd.hdr.ctx_id = (ctx_id > 0) ? ctx_id : 1;
+    cmd.hdr.ctx_id = ctx_id;
     if (fence_id > 0) {
         cmd.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
         cmd.hdr.fence_id = fence_id;
@@ -963,22 +945,21 @@ int virtio_gpu_submit_3d(uint32_t ctx_id, const void *cmd_buf, size_t size, uint
 
     virtio_gpu_ctrl_hdr_t resp;
     virtio_gpu_lock();
-    bool ok = virtio_gpu_send_command(&cmd, sizeof(cmd), cmd_buf, size, &resp, sizeof(resp));
+    bool ok = virtio_gpu_has_virgl() && virtio_gpu_send_command(&cmd, sizeof(cmd), cmd_buf, size, &resp, sizeof(resp));
     virtio_gpu_unlock();
 
-    return ok ? 0 : -1;
+    return ok ? 0 : -5;
 }
 
 int virtio_gpu_transfer_to_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t offset,
                                    uint32_t level, uint32_t stride, uint32_t layer_stride,
                                    const virtio_gpu_box_t *box) {
-    if (!virtio_gpu_has_virgl() || !box)
-        return -1;
+    if (!box) return -22;
 
     virtio_gpu_transfer_host_3d_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_3D;
-    cmd.hdr.ctx_id = (ctx_id > 0) ? ctx_id : 1;
+    cmd.hdr.ctx_id = ctx_id;
     cmd.resource_id = res_id;
     cmd.offset = offset;
     cmd.level = level;
@@ -986,22 +967,18 @@ int virtio_gpu_transfer_to_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t of
     cmd.layer_stride = layer_stride;
     memcpy(&cmd.box, box, sizeof(virtio_gpu_box_t));
 
-    virtio_gpu_lock();
-    bool ok = surface_command(&cmd, sizeof(cmd), NULL);
-    virtio_gpu_unlock();
-    return ok ? 0 : -1;
+    return virgl_command(&cmd, sizeof(cmd));
 }
 
 int virtio_gpu_transfer_from_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t offset,
                                      uint32_t level, uint32_t stride, uint32_t layer_stride,
                                      const virtio_gpu_box_t *box) {
-    if (!virtio_gpu_has_virgl() || !box)
-        return -1;
+    if (!box) return -22;
 
     virtio_gpu_transfer_host_3d_t cmd;
     memset(&cmd, 0, sizeof(cmd));
     cmd.hdr.type = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D;
-    cmd.hdr.ctx_id = (ctx_id > 0) ? ctx_id : 1;
+    cmd.hdr.ctx_id = ctx_id;
     cmd.resource_id = res_id;
     cmd.offset = offset;
     cmd.level = level;
@@ -1009,10 +986,7 @@ int virtio_gpu_transfer_from_host_3d(uint32_t ctx_id, uint32_t res_id, uint64_t 
     cmd.layer_stride = layer_stride;
     memcpy(&cmd.box, box, sizeof(virtio_gpu_box_t));
 
-    virtio_gpu_lock();
-    bool ok = surface_command(&cmd, sizeof(cmd), NULL);
-    virtio_gpu_unlock();
-    return ok ? 0 : -1;
+    return virgl_command(&cmd, sizeof(cmd));
 }
 
 bool virtio_gpu_init(pci_device_t *pci_dev) {
@@ -1192,7 +1166,8 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
         if (virtio_pci_read_device(&g_transport, 12, &num_capsets, sizeof(num_capsets))) goto fail;
         klog_info("VirtIO-GPU: Probing %u capsets...", num_capsets);
         virtio_gpu_init_capsets(MIN(num_capsets, 64U));
-        if ((g_capset_virgl.valid || g_capset_virgl2.valid) && !virtio_gpu_create_context(1, "SzpontOS-Virgl")) {
+        if (!g_ctrl_failed && (g_capset_virgl.valid || g_capset_virgl2.valid)) {
+            g_context_init = (features & VIRTIO_GPU_F_CONTEXT_INIT) != 0;
             g_has_virgl_3d = true;
         } else {
             klog_warn("VirtIO-GPU: Virgl probe failed, using 2D scanout");
