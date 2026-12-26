@@ -19,8 +19,10 @@ struct XdgApp {
     std::vector<std::string> mime_types;
     std::string startup_class;
     std::string try_exec;
+    std::string path;          // Desktop Entry working directory
     bool terminal{false};
     bool no_display{false};
+    bool hidden{false};
 
     pid_t launch(const std::string &terminal_bin = "/usr/bin/szponterm",
                  const std::string &document = {}, const std::string &directory = {}) const;

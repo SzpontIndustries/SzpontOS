@@ -98,17 +98,54 @@ static std::string decode_value(const std::string &value) {
     return result;
 }
 
-static std::vector<std::string> split_list(const std::string &value) {
+static std::vector<std::string> split_list(const std::string &value, char separator = ';') {
     std::vector<std::string> items;
     size_t start = 0;
     while (start < value.size()) {
-        auto end = value.find(';', start);
+        auto end = value.find(separator, start);
         auto item = trim(value.substr(start, end - start));
         if (!item.empty()) items.push_back(std::move(item));
         if (end == std::string::npos) break;
         start = end + 1;
     }
     return items;
+}
+
+static std::vector<std::string> locale_order() {
+    const char *locale = getenv("LC_ALL");
+    if (!locale || !*locale) locale = getenv("LC_MESSAGES");
+    if (!locale || !*locale) locale = getenv("LANG");
+    std::string session = locale ? locale : "";
+    auto base = session.substr(0, session.find_first_of(".@"));
+    if (base == "C" || base == "POSIX") return {};
+
+    std::vector<std::string> result;
+    const char *language = getenv("LANGUAGE");
+    auto preferences = split_list(language ? language : "", ':');
+    preferences.push_back(session);
+    for (const auto &item : preferences) {
+        auto region = item.substr(0, item.find_first_of(".@"));
+        if (region == "C" || region == "POSIX") break;
+        if (region.empty()) continue;
+        auto at = item.find('@');
+        auto modifier = at == std::string::npos ? std::string{} : item.substr(at);
+        auto lang = region.substr(0, region.find('_'));
+        // XDG: lang_COUNTRY@MOD, lang_COUNTRY, lang@MOD, lang.
+        if (!modifier.empty()) result.push_back(region + modifier);
+        result.push_back(region);
+        if (lang == region) continue;
+        if (!modifier.empty()) result.push_back(lang + modifier);
+        result.push_back(lang);
+    }
+    return result;
+}
+
+static bool desktop_matches(const std::string &list) {
+    const char *current = getenv("XDG_CURRENT_DESKTOP");
+    auto names = split_list(list);
+    for (const auto &desktop : split_list(current && *current ? current : "SzpontOS", ':'))
+        if (std::find(names.begin(), names.end(), desktop) != names.end()) return true;
+    return false;
 }
 
 static std::vector<std::string> arguments(const XdgApp &app, const std::string &document = {},
@@ -164,16 +201,21 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
     return result;
 }
 
+static bool executable_file(const std::string &path) {
+    struct stat st{};
+    return access(path.c_str(), X_OK) == 0 && stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
 static bool executable(const std::string &name) {
     if (name.empty()) return false;
-    if (name.find('/') != std::string::npos) return access(name.c_str(), X_OK) == 0;
+    if (name.find('/') != std::string::npos) return executable_file(name);
     const char *path = getenv("PATH");
     std::string directories = path ? path : "/bin:/usr/bin";
     size_t start = 0;
     while (start <= directories.size()) {
         auto end = directories.find(':', start);
         auto dir = directories.substr(start, end - start);
-        if (!dir.empty() && access((dir + "/" + name).c_str(), X_OK) == 0) return true;
+        if (!dir.empty() && executable_file(dir + "/" + name)) return true;
         if (end == std::string::npos) break;
         start = end + 1;
     }
@@ -189,7 +231,14 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
     app.desktop_file = filepath;
 
     char line[2048];
-    bool in_entry = false, application = true, hidden = false;
+    bool in_entry = false, application = true;
+    bool desktop_visible = true;
+    const auto locales = locale_order();
+    struct Translation {
+        const char *key;
+        std::string &text;
+        size_t rank = std::string::npos;
+    } translations[] = {{"Name", app.name}, {"GenericName", app.generic_name}, {"Comment", app.comment}};
     while (fgets(line, sizeof(line), file)) {
         auto text = trim(line);
         if (text.empty() || text.front() == '#' || text.front() == ';') continue;
@@ -202,22 +251,41 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
         if (eq == std::string::npos) continue;
         auto key = trim(text.substr(0, eq));
         auto value = decode_value(trim(text.substr(eq + 1)));
-        if (key == "Name") app.name = value;
-        else if (key == "GenericName") app.generic_name = value;
-        else if (key == "Comment") app.comment = value;
-        else if (key == "Exec") app.exec = value;
+        if (key == "Exec") app.exec = value;
         else if (key == "Icon") app.icon = value;
         else if (key == "Categories") app.categories = value;
         else if (key == "MimeType") app.mime_types = split_list(value);
         else if (key == "StartupWMClass") app.startup_class = value;
         else if (key == "TryExec") app.try_exec = value;
+        else if (key == "Path") app.path = value;
         else if (key == "Type") application = value == "Application";
         else if (key == "Terminal") app.terminal = enabled(value);
         else if (key == "NoDisplay") app.no_display = enabled(value);
-        else if (key == "Hidden") hidden = enabled(value);
+        else if (key == "Hidden") app.hidden = enabled(value);
+        else if (key == "OnlyShowIn" && !desktop_matches(value)) desktop_visible = false;
+        else if (key == "NotShowIn" && desktop_matches(value)) desktop_visible = false;
+        else if (!value.empty()) {
+            auto bracket = key.find('[');
+            size_t rank = locales.size(); // unlocalized fallback
+            if (bracket != std::string::npos) {
+                if (key.back() != ']') continue;
+                auto tag = key.substr(bracket + 1, key.size() - bracket - 2);
+                auto match = std::find(locales.begin(), locales.end(), tag);
+                if (match == locales.end()) continue;
+                rank = match - locales.begin();
+                key.resize(bracket);
+            }
+            for (auto &field : translations) {
+                if (key != field.key || rank > field.rank) continue;
+                field.rank = rank;
+                field.text = value;
+            }
+        }
     }
     fclose(file);
-    if (!application || hidden) { app.no_display = true; app.exec.clear(); }
+    // Menu restrictions do not invalidate an otherwise usable MIME handler.
+    app.no_display = app.no_display || !desktop_visible;
+    if (!application || app.hidden) { app.no_display = true; app.exec.clear(); }
     return app;
 }
 
@@ -239,7 +307,7 @@ std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime_type)
             if (name.size() <= 8 || name.substr(name.size() - 8) != ".desktop") continue;
             auto app = load_entry(directory + "/" + name);
             if (app.id.empty() || !seen.insert(app.id).second) continue;
-            if (app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
+            if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
             if (mime_type.empty()) {
                 if (app.no_display || arguments(app).empty()) continue;
             } else {
@@ -540,7 +608,8 @@ pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &documen
         args.insert(args.begin(), "-e");
         args.insert(args.begin(), terminal_bin);
     }
-    return launch_command(std::move(args), directory);
+    // A desktop entry's Path is authoritative; callers only provide a fallback.
+    return launch_command(std::move(args), path.empty() ? directory : path);
 }
 
 pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory) {
