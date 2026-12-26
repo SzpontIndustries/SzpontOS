@@ -41,6 +41,8 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <poll.h>
+#include <limits.h>
+#include <wchar.h>
 
 /*
  * This file implements the input routines used by the parser.
@@ -206,18 +208,67 @@ term_write(const void *buf, size_t n)
 
 #define term_literal(s) term_write(s, sizeof(s) - 1)
 
+/* Input is validated UTF-8. A terminal graphic owns all following
+ * zero-width marks, but never crosses a control or line break. */
 static int
-prev_char(const char *line, int pos)
+cell_width(const char *s, int n)
+{
+	if ((unsigned char)*s < 128)
+		return *s >= ' ' && *s != 127 ? 1 : -1;
+	wchar_t wc;
+	return mbtowc(&wc, s, n) > 0 ? wcwidth(wc) : -1;
+}
+
+static int
+prev_scalar(const char *line, int pos)
 {
 	do { pos--; } while (pos > 0 && (line[pos] & 0xc0) == 0x80);
 	return pos;
 }
 
 static int
-next_char(const char *line, int pos)
+next_scalar(const char *line, int pos)
 {
 	do { pos++; } while ((line[pos] & 0xc0) == 0x80);
 	return pos;
+}
+
+static int
+prev_char(const char *s, int pos)
+{
+	int start = prev_scalar(s, pos);
+	while (start && cell_width(s + start, pos - start) == 0) {
+		int base = prev_scalar(s, start);
+		if (cell_width(s + base, start - base) < 0)
+			break;
+		pos = start;
+		start = base;
+	}
+	return start;
+}
+
+static int
+next_char(const char *s, int pos)
+{
+	int end = next_scalar(s, pos);
+	if (cell_width(s + pos, end - pos) >= 0) {
+		while ((unsigned char)s[end] >= 128) {
+			int next = next_scalar(s, end);
+			if (cell_width(s + end, next - end) != 0)
+				break;
+			end = next;
+		}
+	}
+	return end;
+}
+
+/* Inserting a base or deleting a newline may join two old units. */
+static void
+align_cursor(struct editbuf *b)
+{
+	if (b->pos && b->pos < b->len &&
+	    cell_width(b->data + b->pos, b->len - b->pos) == 0)
+		b->pos = next_char(b->data, prev_char(b->data, b->pos));
 }
 
 static void
@@ -230,10 +281,10 @@ delete_char(struct editbuf *b)
 	b->len -= end - b->pos;
 }
 
-/* Szponterm advances one cell per decoded code point. Use explicit line
- * breaks so delayed wrap at the right margin never obscures the cursor. */
+/* Explicit breaks cancel delayed wrap after the entire graphic. */
 struct display {
 	int cols, rows, cursor_row, cursor_col;
+	int save_origin, resized;
 	const char *prompt;
 };
 
@@ -302,8 +353,17 @@ layout_text(struct layout *l, const char *s, int len, int prompt)
 				i++;
 			} else {
 				int end = next_char(s, i);
-				emit(l, s + i, end - i);
+				int width = cell_width(s + i, end - i);
+				if (width < 0) {
+					emit(l, "?", 1);
+					width = 1;
+				} else {
+					if (l->col + width > l->width)
+						new_row(l);
+					emit(l, s + i, end - i);
+				}
 				i = end;
+				l->col += width - 1;
 			}
 			if (++l->col < l->width)
 				continue;
@@ -325,22 +385,37 @@ move_cursor(int count, char direction)
 static void
 redraw(struct display *d, const struct editbuf *b)
 {
-	struct layout l = { .width = d->cols - 1 };
+	struct layout l = { .width = d->cols };
 	int plen = strlen(d->prompt);
 	layout_text(&l, d->prompt, plen, 1);
 	layout_text(&l, b->data, b->pos, 0);
+	if (b->pos < b->len && l.col + cell_width(b->data + b->pos, b->len - b->pos) > l.width)
+		new_row(&l);
 	int row = l.row, col = l.col;
 	l.top = row >= d->rows ? row - d->rows + 1 : 0;
 	l.bottom = l.top + d->rows;
 	l.row = l.col = 0;
+	if (d->resized && d->save_origin)
+		term_literal("\0338");
+	else
+		move_cursor(d->cursor_row, 'A');
+	d->resized = 0;
 	term_literal("\r");
-	move_cursor(d->cursor_row, 'A');
 	term_literal("\033[J");
 	layout_text(&l, d->prompt, plen, 1);
 	layout_text(&l, b->data, b->len, 0);
 	term_write(l.bytes, l.used);
 	term_literal("\r");
-	move_cursor((l.row < l.bottom ? l.row : l.bottom - 1) - row, 'A');
+	int last = l.row < l.bottom ? l.row : l.bottom - 1;
+	if (d->save_origin) {
+		/* Save after any scrolling. Szponterm reflows DECSC along with
+		 * the text, unlike the old physical cursor_row offset. */
+		move_cursor(last - l.top, 'A');
+		term_literal("\0337");
+		move_cursor(row - l.top, 'B');
+	} else {
+		move_cursor(last - row, 'A');
+	}
 	move_cursor(col, 'C');
 	d->cursor_row = row - l.top;
 	d->cursor_col = col;
