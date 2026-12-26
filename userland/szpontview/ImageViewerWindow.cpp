@@ -17,6 +17,8 @@
 #include <zlib.h>
 
 namespace {
+constexpr const char *image_extensions[] = {".jpg", ".jpeg", ".png", ".bmp"};
+
 // stbi can grow temporary buffers independently of the advertised pixel count
 // (notably while inflating PNG). Account for all live decoder allocations.
 constexpr size_t decoder_limit = 128u << 20;
@@ -294,7 +296,10 @@ void ImageViewerWindow::stop_worker() {
 
 void ImageViewerWindow::choose_file() {
     if (picker_ && picker_->is_visible()) picker_->close();
-    picker_ = std::make_shared<FilePicker>("Open Image", false, current_file_, this);
+    std::vector<FilePicker::Filter> filters{
+        {"Images", {std::begin(image_extensions), std::end(image_extensions)}}
+    };
+    picker_ = std::make_shared<FilePicker>("Open Image", false, current_file_, this, std::move(filters));
     picker_->on_path.connect([this](const std::string &path) {
         open_image(path);
     });
@@ -317,7 +322,8 @@ void ImageViewerWindow::choose_export() try {
     std::string name = current_file_;
     auto dot = name.rfind('.');
     if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
-    picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this);
+    picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this,
+                                           std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->on_path.connect([this, ticket = worker_->generation.load(), rotation = view_.rotation](const std::string &path) {
         prepare_export(path, ticket, rotation);
     });
@@ -470,7 +476,7 @@ bool ImageViewerWindow::Worker::read_batch(Index &index) {
 
         std::string ext = name.substr(dot);
         std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-        if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp") {
+        if (std::find(std::begin(image_extensions), std::end(image_extensions), ext) != std::end(image_extensions)) {
             std::string full = index.directory;
             if (full.back() != '/') full += '/';
             full += name;

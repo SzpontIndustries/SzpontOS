@@ -38,6 +38,9 @@ protected:
 
 private:
     friend class FilePicker;
+    // A picker can project a snapshot without copying filenames on every edit.
+    virtual int item_count() const { return static_cast<int>(entries_.size()); }
+    virtual const ListEntry &item_at(int index) const { return entries_[index]; }
     int row_height() const;
     int visible_rows() const;
     int columns() const;
@@ -74,7 +77,14 @@ private:
 
 class FilePicker : public Window {
 public:
+    struct Filter {
+        std::string label;
+        std::vector<std::string> extensions; // Case insensitive, optional leading dot.
+    };
     FilePicker(std::string title, bool save, const std::string &initial, Window *parent = nullptr);
+    // First filter is active initially. All files is always available.
+    FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
+               std::vector<Filter> filters);
     ~FilePicker() override;
     Signal<const std::string &> on_path;
 

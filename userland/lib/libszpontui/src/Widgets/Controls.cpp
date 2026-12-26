@@ -1,5 +1,8 @@
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <SzpontUI/App/Application.hpp>
+#include <SzpontUI/Core/String.hpp>
+#include <SzpontUI/Core/Utf8.hpp>
+#include <wctype.h>
 #include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
@@ -29,11 +32,11 @@ ListBox::ListBox() : Widget("ListBox") {
 void ListBox::set_entries(std::vector<ListEntry> entries, bool preserve_view) {
     entries_ = std::move(entries);
     if (preserve_view) {
-        if (selected_ >= static_cast<int>(entries_.size())) selected_ = -1;
+        if (selected_ >= item_count()) selected_ = -1;
         update();
     } else {
         first_ = 0;
-        set_selected(entries_.empty() ? -1 : 0);
+        set_selected(item_count() ? 0 : -1);
     }
 }
 
@@ -51,8 +54,7 @@ int ListBox::row_height() const {
 int ListBox::visible_rows() const { return std::max(1, height() / row_height()); }
 
 void ListBox::set_selected(int index, bool notify) {
-    if (entries_.empty()) selected_ = -1;
-    else selected_ = std::clamp(index, -1, static_cast<int>(entries_.size()) - 1);
+    selected_ = std::clamp(index, -1, item_count() - 1);
     if (selected_ >= 0) {
         int row = selected_ / columns();
         if (row < first_) first_ = row;
@@ -63,7 +65,7 @@ void ListBox::set_selected(int index, bool notify) {
 }
 
 void ListBox::move_selection(int offset) {
-    if (!entries_.empty()) set_selected(std::max(0, selected_ + offset), true);
+    if (item_count()) set_selected(std::max(0, selected_ + offset), true);
 }
 
 void ListBox::activate_selection() {
@@ -77,12 +79,12 @@ void ListBox::on_paint(Painter &painter) {
     int line = row_height();
     int padding = ThemeManager::instance().spacing();
     int cols = columns(), cell_width = width() / cols;
-    int rows = (static_cast<int>(entries_.size()) + cols - 1) / cols;
+    int rows = (item_count() + cols - 1) / cols;
     first_ = std::clamp(first_, 0, std::max(0, rows - visible_rows()));
-    for (int i = first_ * cols; i < static_cast<int>(entries_.size()); ++i) {
+    for (int i = first_ * cols; i < item_count(); ++i) {
         int y = (i / cols - first_) * line, cell_x = (i % cols) * cell_width;
         if (y + line > height() && y > 0) break;
-        const auto &entry = entries_[i];
+        const auto &entry = item_at(i);
         Rect row{cell_x + 2, y + 2, cell_width - 4, line - 4};
         if (i == selected_) painter.fill_rounded_rect(row, theme.corner_radius_input(), theme.surface_active());
         if (grid_) {
@@ -136,7 +138,7 @@ void ListBox::on_key_down(KeyEvent &event) {
         case XK_Page_Up: move_selection(-visible_rows() * columns()); break;
         case XK_Page_Down: move_selection(visible_rows() * columns()); break;
         case XK_Home: set_selected(0, true); break;
-        case XK_End: set_selected(static_cast<int>(entries_.size()) - 1, true); break;
+        case XK_End: set_selected(item_count() - 1, true); break;
         case XK_Return:
         case XK_KP_Enter:
         case XK_space: activate_selection(); break;
@@ -149,14 +151,14 @@ void ListBox::on_mouse_down(MouseEvent &event) {
     if (event.button() != MouseButton::Left) return;
     int cols = columns(), cell = std::max(1, width() / cols);
     int index = (first_ + event.y() / row_height()) * cols + std::clamp(event.x() / cell, 0, cols - 1);
-    if (index >= static_cast<int>(entries_.size())) return;
+    if (index >= item_count()) return;
     if (index == selected_) activate_selection();
     else set_selected(index, true);
 }
 
 void ListBox::on_mouse_wheel(MouseEvent &event) {
     int cols = columns();
-    int rows = (static_cast<int>(entries_.size()) + cols - 1) / cols;
+    int rows = (item_count() + cols - 1) / cols;
     first_ = std::clamp(first_ + event.wheel() * 2, 0, std::max(0, rows - visible_rows()));
     event.accept();
     update();
@@ -349,6 +351,26 @@ struct BookmarkJob {
 
 // One worker per dialog. Only the mailbox and cancellation counter cross
 // threads; in particular the worker never owns a Window or an Application.
+std::string picker_key(std::string_view name) {
+    std::string key;
+    key.reserve(name.size());
+    for (size_t i = 0; i < name.size();) {
+        auto cp = towlower(StringUtils::decode_utf8(name, i));
+        if (cp < 128) key += static_cast<char>(cp);
+        else key += Utf8::encode(cp);
+    }
+    return key;
+}
+
+struct PickerSnapshot {
+    struct Row {
+        ListEntry entry;
+        std::string key;
+    };
+    std::vector<Row> rows;
+    std::vector<size_t> visible;
+};
+
 struct PickerIO {
     enum class Action { Initial, Browse, Open, Save, Refresh, Create };
     struct Job {
@@ -359,7 +381,7 @@ struct PickerIO {
         bool hidden{}, created{};
         int watch{-1};
         ~Job() { if (watch >= 0) ::close(watch); }
-        std::vector<ListEntry> rows;
+        PickerSnapshot snapshot;
         int error{};
         bool accepted{};
     };
@@ -370,7 +392,7 @@ struct PickerIO {
     std::atomic<uint64_t> generation{0};
     std::unique_ptr<Job> pending, ready, retired;
     std::unique_ptr<BookmarkJob> bookmark_pending, bookmark_ready;
-    std::vector<ListEntry> discarded;
+    PickerSnapshot discarded;
     bool stopping{};
 
     ~PickerIO() {
@@ -534,10 +556,6 @@ struct PickerIO {
         return same_folder(id, after) ? 0 : EAGAIN;
     }
 
-    static bool row_less(const ListEntry &a, const ListEntry &b) {
-        return a.icon != b.icon ? a.icon == ":folder" : a.title < b.title;
-    }
-
     int scan(Job &job) {
         auto &target = job.target;
         while (target.size() > 1 && target.back() == '/') target.pop_back();
@@ -576,14 +594,20 @@ struct PickerIO {
                 if (errno == ENOENT || errno == ELOOP) continue;
                 return errno;
             }
-            if (S_ISDIR(info.st_mode) || S_ISREG(info.st_mode))
-                job.rows.push_back({std::move(name), {}, S_ISDIR(info.st_mode) ? ":folder" : ":file"});
+            bool folder = S_ISDIR(info.st_mode);
+            if (folder || S_ISREG(info.st_mode)) {
+                auto key = folder ? std::string{} : picker_key(name);
+                job.snapshot.rows.push_back({{std::move(name), {}, folder ? ":folder" : ":file"}, std::move(key)});
+            }
         }
+        auto &rows = job.snapshot.rows;
+        job.snapshot.visible.reserve(rows.size());
         struct Cancelled {};
         try {
-            std::sort(job.rows.begin(), job.rows.end(), [&](const ListEntry &a, const ListEntry &b) {
+            std::sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) {
                 if (generation != job.generation) throw Cancelled{};
-                return row_less(a, b);
+                if (a.entry.icon != b.entry.icon) return a.entry.icon == ":folder";
+                return a.entry.title < b.entry.title;
             });
         } catch (const Cancelled &) { return ECANCELED; }
 
@@ -652,12 +676,23 @@ struct FilePicker::NavigationInput : Control {
 };
 
 struct FilePicker::Content : Widget {
+    struct FileList : NavigationInput<ListBox> {
+        PickerSnapshot snapshot;
+        int item_count() const override { return static_cast<int>(snapshot.visible.size()); }
+        const ListEntry &item_at(int index) const override {
+            return snapshot.rows[snapshot.visible[index]].entry;
+        }
+    };
     FilePicker &picker;
     bool save;
+    std::vector<Filter> filters;
+    std::string query;
+    std::shared_ptr<TextBox> search{std::make_shared<NavigationInput<TextBox>>()};
+    std::shared_ptr<SegmentedControl> types{std::make_shared<NavigationInput<SegmentedControl>>()};
     std::string directory;
     std::string status;
     std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
-    std::shared_ptr<ListBox> files{std::make_shared<NavigationInput<ListBox>>()};
+    std::shared_ptr<FileList> files{std::make_shared<FileList>()};
     std::shared_ptr<Button> back{std::make_shared<Button>("Back")};
     std::shared_ptr<Button> forward{std::make_shared<Button>("Forward")};
     std::shared_ptr<Button> home{std::make_shared<Button>("Home")};
@@ -686,10 +721,31 @@ struct FilePicker::Content : Widget {
     Action active{Action::Initial};
     bool busy{}, edited{}, dirty{}, refresh_error{};
 
-    Content(FilePicker &parent, bool save_mode)
-        : Widget("FilePicker"), picker(parent), save(save_mode),
+    Content(FilePicker &parent, bool save_mode, std::vector<Filter> choices)
+        : Widget("FilePicker"), picker(parent), save(save_mode), filters(std::move(choices)),
           apply(std::make_shared<Button>(save ? "Save" : "Open")) {
         add_child(path);
+        add_child(search);
+        search->set_placeholder("Search files (Ctrl+F)");
+        search->on_text_changed.connect([this](const std::string &text) {
+            query = picker_key(text);
+            filter_files();
+        });
+        search->on_return_pressed.connect([this](const std::string &) { files->set_focus(); });
+        if (!filters.empty()) {
+            std::vector<std::string> labels;
+            for (auto &filter : filters) {
+                labels.push_back(filter.label);
+                for (auto &ext : filter.extensions) {
+                    ext = picker_key(ext);
+                    if (!ext.empty() && ext.front() != '.') ext.insert(ext.begin(), '.');
+                }
+            }
+            labels.push_back("All files");
+            types->set_options(std::move(labels));
+            types->on_selected.connect([this](int) { filter_files(); });
+            add_child(types);
+        }
         add_child(back);
         add_child(forward);
         add_child(up);
@@ -733,13 +789,13 @@ struct FilePicker::Content : Widget {
         up->on_click.connect([this] { go_up(); });
         files->on_selected.connect([this](int index) {
             invalidate_request();
-            const auto &row = files->entries_[index];
+            const auto &row = files->item_at(index);
             if (save && row.icon == ":folder") return;
             if (save) draft = row.title;
             path->set_text(join_path(directory, row.title));
         });
         files->on_activated.connect([this](int index) {
-            const auto &row = files->entries_[index];
+            const auto &row = files->item_at(index);
             auto target = join_path(directory, row.title);
             if (row.icon == ":folder") request(Action::Browse, std::move(target));
             else {
@@ -747,6 +803,44 @@ struct FilePicker::Content : Widget {
                 submit();
             }
         });
+    }
+
+    bool matches(const std::string &key) const {
+        if (!query.empty() && key.find(query) == std::string::npos) return false;
+        auto type = static_cast<size_t>(types->selected());
+        if (type >= filters.size()) return true;
+        const auto &extensions = filters[type].extensions;
+        return std::any_of(extensions.begin(), extensions.end(), [&](const std::string &ext) {
+            return !ext.empty() && key.size() >= ext.size() &&
+                   key.compare(key.size() - ext.size(), ext.size(), ext) == 0;
+        });
+    }
+
+    void filter_files(PickerSnapshot *incoming = nullptr, bool refreshing = false) {
+        auto &snapshot = files->snapshot;
+        // The previous row remains alive in the retired snapshot after swap.
+        const ListEntry *previous = (!incoming || refreshing) && files->selected() >= 0
+            ? &files->item_at(files->selected()) : nullptr;
+        if (incoming) std::swap(snapshot, *incoming);
+        snapshot.visible.clear();
+        int selected = -1, folders = 0;
+        for (size_t i = 0; i < snapshot.rows.size(); ++i) {
+            const auto &row = snapshot.rows[i];
+            if (row.entry.icon == ":folder") ++folders;
+            else if (!matches(row.key)) continue;
+            if (previous && previous->title == row.entry.title && previous->icon == row.entry.icon)
+                selected = files->item_count();
+            snapshot.visible.push_back(i);
+        }
+        if (previous && selected < 0 && !save) path->set_text(join_path(directory, {}));
+        int max_first = std::max(0, files->item_count() - files->visible_rows());
+        if (refreshing) {
+            files->first_ = std::min(files->first_, max_first);
+            files->restore_selection(selected);
+        } else {
+            files->first_ = query.empty() ? 0 : std::min(folders, max_first);
+            files->set_selected(selected);
+        }
     }
 
     void start(std::string start) {
@@ -852,7 +946,7 @@ struct FilePicker::Content : Widget {
             app->cancel_timer(timer);
             app->unwatch_fd(io->fd);
         }
-        io->discarded.swap(files->entries_);
+        std::swap(io->discarded, files->snapshot);
         files->set_selected(-1);
         io->stop();
         io.reset();
@@ -896,8 +990,8 @@ struct FilePicker::Content : Widget {
 
     void submit() {
         int index = files->selected();
-        if (index >= 0 && files->entries_[index].icon == ":folder") {
-            request(Action::Browse, join_path(directory, files->entries_[index].title));
+        if (index >= 0 && files->item_at(index).icon == ":folder") {
+            request(Action::Browse, join_path(directory, files->item_at(index).title));
             return;
         }
         auto value = path->text();
@@ -960,18 +1054,7 @@ struct FilePicker::Content : Widget {
             ticks = 0;
             dirty = job->hidden != hidden->is_checked();
             folder = job->folder;
-            int selected = -1;
-            if (refreshing && files->selected() >= 0) {
-                const auto &row = files->entries_[files->selected()];
-                auto found = std::lower_bound(job->rows.begin(), job->rows.end(), row, PickerIO::row_less);
-                if (found != job->rows.end() && found->title == row.title && found->icon == row.icon)
-                    selected = static_cast<int>(found - job->rows.begin());
-            }
-            files->entries_.swap(job->rows);
-            files->first_ = refreshing ? std::min(files->first_, std::max(0,
-                static_cast<int>(files->entries_.size()) - files->visible_rows())) : 0;
-            if (refreshing) files->restore_selection(selected);
-            else files->set_selected(-1);
+            filter_files(&job->snapshot, refreshing);
             if (!refreshing) {
                 bool initial = job->action == Action::Initial;
                 if (initial && !edited && save) draft = job->initial_name;
@@ -1022,7 +1105,11 @@ struct FilePicker::Content : Widget {
         folder_name->set_bounds({gap, toolbar, width() - gap * 4 - toggle - action, row});
         create->set_bounds({width() - gap * 2 - toggle - action, toolbar, action, row});
         hidden->set_bounds({width() - gap - toggle, toolbar, toggle, row});
-        int top = toolbar + row + ui_px(28), list_height = height() - top - row - gap * 2;
+        int filter_y = toolbar + row + gap;
+        int split = filters.empty() ? width() : width() / 2;
+        search->set_bounds({gap, filter_y, split - gap * 2, row});
+        if (!filters.empty()) types->set_bounds({split, filter_y, width() - split - gap, row});
+        int top = filter_y + row + ui_px(28), list_height = height() - top - row - gap * 2;
         int sidebar = width() / 3;
         places->set_bounds({gap, top, sidebar, list_height});
         files->set_bounds({sidebar + gap * 2, top, width() - sidebar - gap * 3, list_height});
@@ -1043,8 +1130,12 @@ struct FilePicker::Content : Widget {
 };
 
 FilePicker::FilePicker(std::string title, bool save, const std::string &initial, Window *parent)
-    : Window({ui_px(720), ui_px(460)}, std::move(title)),
-      content_(std::make_shared<Content>(*this, save)) {
+    : FilePicker(std::move(title), save, initial, parent, {}) {}
+
+FilePicker::FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
+                       std::vector<Filter> filters)
+    : Window({ui_px(720), ui_px(506)}, std::move(title)),
+      content_(std::make_shared<Content>(*this, save, std::move(filters))) {
     set_root_widget(content_);
     on_close.connect([this] { content_->stop(); });
     content_->start(initial);
@@ -1075,6 +1166,11 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
 FilePicker::~FilePicker() { content_->stop(); }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (event.modifiers().ctrl && (event.keysym() == XK_f || event.keysym() == XK_F)) {
+        content_->search->set_focus();
+        event.accept();
+        return;
+    }
     if (event.modifiers().alt) {
         switch (event.keysym()) {
             case XK_Left: content_->travel(-1); event.accept(); return;
