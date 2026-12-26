@@ -110,6 +110,7 @@ public:
     DisplayProfile(const DisplayProfile &) = delete;
     ~DisplayProfile() { if (dir_ >= 0) close(dir_); }
     const std::string &key() const { return original_; }
+    bool unchanged() const { return matches(before_); }
 
     bool capture() {
         auto home = getenv("HOME");
@@ -234,8 +235,9 @@ public:
         clipboard_.initialize();
         display_atom_ = XInternAtom(backend_.display(), X11Backend::display_atom, False);
         load_display();
-        size_ = backend_.screen_size();
-        backend_.on_display_change = [this] { refresh_geometry(); };
+        size_ = root_size();
+        if (size_.width <= 0 || size_.height <= 0) size_ = backend_.screen_size();
+        backend_.on_display_change = [this] { display_changed(); };
         region_atom_ = XInternAtom(backend_.display(), X11Backend::session_settings_atom, False);
         wm_.on_windows_changed = [this]() {
             refresh_panel();
@@ -297,7 +299,7 @@ public:
                 return true;
             }
             if (event.type == ConfigureNotify && event.xconfigure.window == backend_.root_window()) {
-                refresh_geometry();
+                display_changed();
                 return true;
             }
             // Mapping a popup under the pointer then giving it keyboard focus
@@ -338,6 +340,8 @@ public:
         arm_catalog_watch();
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
+            // A withdrawn frame or a missed RandR notification must also abort the trial.
+            if (trial_owner_ && !trial_valid()) end_trial(false);
             // Retry absent directories, including a not-yet-created XDG_DATA_HOME.
             if (arm_catalog_watch()) invalidate_catalog();
             if (scan_ && scan_->done) complete_scan();
@@ -523,23 +527,86 @@ private:
         if (directory >= 0) close(directory);
     }
 
+    Size root_size() const {
+        XWindowAttributes attr{};
+        if (!XGetWindowAttributes(backend_.display(), backend_.root_window(), &attr)) return {0, 0};
+        return {attr.width, attr.height};
+    }
+
+    static bool same_route(const DisplayMode &a, const DisplayMode &b) {
+        return a.output == b.output && a.name == b.name && a.crtc == b.crtc &&
+               a.outputs == b.outputs && a.origin == b.origin && a.rotation == b.rotation;
+    }
+
+    // A resize may regenerate XIDs. Match timings and routing instead, including
+    // every clone and every CRTC that was supposed to stay untouched.
+    bool applied(const std::vector<DisplayMode> &before, const DisplayMode &target,
+                 const std::vector<DisplayMode> &after) const {
+        if (after.empty() || root_size() != target.framebuffer) return false;
+        size_t count = 0;
+        bool selected = false;
+        for (const auto &old : before) {
+            if (!old.current) continue;
+            ++count;
+            auto now = std::find_if(after.begin(), after.end(), [&](const auto &m) {
+                return m.current && same_route(old, m);
+            });
+            if (now == after.end() || now->framebuffer != target.framebuffer) return false;
+            if (old.crtc != target.crtc) {
+                if (now->key != old.key) return false;
+            } else if (old.output == target.output) {
+                if (now->key != target.key) return false;
+                selected = true;
+            }
+        }
+        return selected && count == size_t(std::count_if(after.begin(), after.end(), [](const auto &m) { return m.current; }));
+    }
+
+    bool restore_display(const DisplayMode &previous) {
+        auto modes = backend_.display_modes();
+        if (modes.empty() || std::any_of(modes.begin(), modes.end(), [&](const auto &m) {
+                return m.key == previous.key && same_route(m, previous);
+            })) {
+            if (backend_.restore_mode(previous)) return true;
+            // Even a failed resize can invalidate the old RandR timestamp.
+            modes = backend_.display_modes();
+        }
+        // After hotplug the old CRTC or root extent may no longer be usable.
+        // Resolve the same output timings against the surviving layout.
+        for (const auto &m : modes) {
+            if (m.key != previous.key) continue;
+            if (m.current) return !same_route(m, previous) || root_size() == previous.framebuffer;
+            DisplayMode ignored;
+            return backend_.change_mode(m, ignored);
+        }
+        return false;
+    }
+
     void load_display() {
         DisplayProfile profile;
         if (!profile.capture() || profile.key().empty()) return;
-        for (auto &mode : backend_.display_modes()) if (mode.key == profile.key()) {
+        auto modes = backend_.display_modes();
+        for (auto &mode : modes) if (mode.key == profile.key()) {
+            if (mode.current || !profile.unchanged()) return;
             DisplayMode previous;
-            if (!mode.current && !backend_.change_mode(mode, previous))
+            if (!backend_.change_mode(mode, previous)) {
                 fputs("[szpontdesktop] Saved display mode rejected\n", stderr);
+            } else if (!applied(modes, mode, backend_.display_modes()) || !profile.unchanged()) {
+                if (!restore_display(previous)) fputs("[szpontdesktop] Failed to restore startup mode\n", stderr);
+            }
             break;
         }
     }
 
+    void display_changed() {
+        if (trial_owner_ && !trial_valid()) return end_trial(false);
+        refresh_geometry();
+    }
+
     void refresh_geometry() {
         // A single transaction can queue multiple intermediate root sizes.
-        XWindowAttributes attr{};
-        if (!XGetWindowAttributes(backend_.display(), backend_.root_window(), &attr)) return;
-        Size actual{attr.width, attr.height};
-        if (actual == size_) return;
+        Size actual = root_size();
+        if (actual.width <= 0 || actual.height <= 0 || actual == size_) return;
         size_ = actual;
         apply_appearance();
     }
@@ -556,21 +623,30 @@ private:
         XFlush(backend_.display());
     }
 
+    ClientWindow *display_owner(Window_X11 owner) const {
+        for (const auto &client : wm_.clients()) {
+            if (client->client != owner || client->app_id != "szpontsettings" || client->minimized) continue;
+            XWindowAttributes attr{};
+            if (XGetWindowAttributes(backend_.display(), owner, &attr) && attr.map_state == IsViewable)
+                return client.get();
+        }
+        return nullptr;
+    }
+
     void display_request(const XClientMessageEvent &msg) {
         const auto *data = msg.data.l;
         Window_X11 owner = uint32_t(data[0]);
         unsigned serial = data[1];
         if (!data[2]) {
-            if (owner && owner == trial_owner_ && serial == trial_serial_) end_trial(data[3] == 1);
+            if (owner && owner == trial_owner_ && serial == trial_serial_) end_trial(data[3] == 1 && !data[4]);
             return;
         }
-        const auto &clients = wm_.clients();
-        auto client = std::find_if(clients.begin(), clients.end(), [&](auto &c) {
-            return c->client == owner && c->app_id == "szpontsettings" && !c->minimized;
-        });
-        if (client == clients.end()) return;
+        auto *client = display_owner(owner);
+        if (!client) return;
+        if (owner == trial_owner_ && serial == trial_serial_) return;
         if (trial_owner_ || logout_ != Logout::Idle || !serial) return reply(owner, serial, DisplayReply::Rejected);
-        for (auto &m : backend_.display_modes()) {
+        auto modes = backend_.display_modes();
+        for (auto &m : modes) {
             if (m.output != uint32_t(data[2]) || m.mode != uint32_t(data[3]) ||
                 m.config_time != uint32_t(data[4])) continue;
             auto profile = std::make_unique<DisplayProfile>();
@@ -580,39 +656,34 @@ private:
             trial_owner_ = owner;
             trial_serial_ = serial;
             trial_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-            trial_timer_ = app_.set_timeout(15000, [this] { end_trial(false); });
-            // RandR may reassign mode IDs and timestamps during the resize.
-            trial_outputs_ = active_outputs();
-            if (std::none_of(trial_outputs_.begin(), trial_outputs_.end(), [&](const auto &out) {
-                    return out.output == m.output && out.key == m.key && out.crtc == m.crtc &&
-                           out.outputs == m.outputs && out.framebuffer == m.framebuffer &&
-                           out.origin == m.origin && out.rotation == m.rotation;
+            trial_timer_ = app_.set_timeout(15000, [this, owner, serial] {
+                if (trial_owner_ == owner && trial_serial_ == serial) end_trial(false);
+            });
+            trial_modes_ = backend_.display_modes();
+            if (!applied(modes, m, trial_modes_) || !display_owner(owner) ||
+                std::none_of(trial_modes_.begin(), trial_modes_.end(), [this](const auto &mode) {
+                    return mode.key == previous_.key && same_route(mode, previous_);
                 })) return end_trial(false);
             trial_key_ = m.key;
+            trial_size_ = m.framebuffer;
             refresh_geometry();
-            wm_.activate_window(client->get());
+            wm_.activate_window(client);
             return reply(owner, serial, DisplayReply::Preview);
         }
         reply(owner, serial, DisplayReply::Rejected);
     }
 
-    std::vector<DisplayMode> active_outputs() const {
-        auto modes = backend_.display_modes();
-        modes.erase(std::remove_if(modes.begin(), modes.end(), [](auto &m) { return !m.current; }), modes.end());
-        return modes;
-    }
-
     bool trial_valid() const {
-        XWindowAttributes attr{};
-        if (!trial_owner_ || logout_ != Logout::Idle ||
-            !XGetWindowAttributes(backend_.display(), trial_owner_, &attr) || attr.map_state != IsViewable) return false;
-        auto now = active_outputs();
-        return std::chrono::steady_clock::now() < trial_until_ &&
-            std::equal(now.begin(), now.end(), trial_outputs_.begin(), trial_outputs_.end(), [](auto &a, auto &b) {
-                return a.output == b.output && a.mode == b.mode && a.config_time == b.config_time &&
-                       a.key == b.key && a.crtc == b.crtc && a.outputs == b.outputs && a.origin == b.origin &&
-                       a.rotation == b.rotation && a.framebuffer == b.framebuffer && a.millimeters == b.millimeters;
-            });
+        if (!trial_owner_ || logout_ != Logout::Idle || std::chrono::steady_clock::now() >= trial_until_) return false;
+        auto now = backend_.display_modes();
+        // Compare available modes too: losing the rollback mode matters even
+        // when the active CRTC has not changed. Xlib's cached mm can lag events.
+        return !now.empty() && std::equal(now.begin(), now.end(), trial_modes_.begin(), trial_modes_.end(),
+            [](const auto &a, const auto &b) {
+                return same_route(a, b) && a.mode == b.mode && a.config_time == b.config_time &&
+                       a.key == b.key && a.current == b.current && a.framebuffer == b.framebuffer;
+            }) && root_size() == trial_size_ && display_owner(trial_owner_) &&
+            std::chrono::steady_clock::now() < trial_until_;
     }
 
     void end_trial(bool keep) {
@@ -621,7 +692,7 @@ private:
         DisplayReply result = DisplayReply::Reverted;
         if (keep) result = trial_valid() ? trial_profile_->commit(trial_key_, [this] { return trial_valid(); })
                                          : DisplayReply::Rejected;
-        if (result != DisplayReply::Kept && !backend_.restore_mode(previous_)) {
+        if (result != DisplayReply::Kept && !restore_display(previous_)) {
             if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
                 result = DisplayReply::RestoreFailed;
             panel_.report("Previous display mode unavailable",
@@ -631,7 +702,7 @@ private:
         reply(trial_owner_, trial_serial_, result);
         trial_owner_ = None;
         trial_profile_.reset();
-        trial_outputs_.clear();
+        trial_modes_.clear();
     }
 
     void apply_appearance() {
@@ -833,7 +904,8 @@ private:
     std::chrono::steady_clock::time_point trial_until_{};
     DisplayMode previous_;
     std::unique_ptr<DisplayProfile> trial_profile_;
-    std::vector<DisplayMode> trial_outputs_;
+    std::vector<DisplayMode> trial_modes_;
+    Size trial_size_{};
     std::string trial_key_;
     X11Backend &backend_;
     ClipboardManager clipboard_;

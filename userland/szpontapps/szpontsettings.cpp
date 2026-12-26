@@ -1180,18 +1180,33 @@ private:
         pages_.push_back(page);
     }
 
+    static std::string mode_label(const DisplayMode &m) {
+        std::string label = m.name + "   " + std::to_string(m.width) + " x " + std::to_string(m.height);
+        if (m.millihertz) {
+            auto hundredths = (m.millihertz + 5) / 10;
+            label += "   " + std::to_string(hundredths / 100) + "." +
+                     std::to_string(100 + hundredths % 100).substr(1) + " Hz";
+        }
+        return label;
+    }
+
+    bool preview_matches() const {
+        auto modes = X11Backend::instance().display_modes();
+        return std::any_of(modes.begin(), modes.end(), [this](const auto &m) {
+            return m.current && m.key == requested_.key && m.output == requested_.output &&
+                   m.crtc == requested_.crtc && m.outputs == requested_.outputs &&
+                   m.origin == requested_.origin && m.rotation == requested_.rotation &&
+                   m.framebuffer == requested_.framebuffer;
+        });
+    }
+
     void refresh_modes() {
         modes_ = X11Backend::instance().display_modes();
         std::vector<ListEntry> entries;
         int selected = -1;
         for (auto &m : modes_) {
             if (mode_key_.empty() ? (m.current && selected < 0) : m.key == mode_key_) selected = entries.size();
-            std::string label = m.name + "   " + std::to_string(m.width) + " x " + std::to_string(m.height);
-            if (m.millihertz) {
-                auto hundredths = (m.millihertz + 5) / 10;
-                label += "   " + std::to_string(hundredths / 100) + "." +
-                         std::to_string(100 + hundredths % 100).substr(1) + " Hz";
-            }
+            auto label = mode_label(m);
             if (m.current) label += "   (current)";
             entries.push_back({label, {}, {}});
         }
@@ -1204,6 +1219,7 @@ private:
     void decide_display(bool keep) {
         if (!preview_) return;
         preview_ = false;
+        if (keep && !preview_matches()) keep = false;
         // Do not commit the mode if another domain failed. The desktop owns
         // the trial and restores the previous hardware state on rejection.
         if (keep && batch_mode_) {
@@ -1221,7 +1237,8 @@ private:
             Application::instance()->cancel_timer(mode_response_timer_);
             watch_mode(18000);
             preview_ = true;
-            mode_dialog_->present("Keep this display mode?", "Cancel to restore the previous mode.\nReverts automatically after 15 seconds.",
+            if (!preview_matches()) return decide_display(false);
+            mode_dialog_->present("Keep this display mode?", mode_label(requested_) + "\nReverts automatically after 15 seconds.",
                                   "Keep changes", [this] { decide_display(true); });
             return;
         }
@@ -1282,7 +1299,12 @@ private:
         window_.set_focus_scope(mode_wait_.get());
         set_status("Waiting for display confirmation…");
         mode_apply_->set_enabled(false);
-        X11Backend::instance().request_mode(window_.backend_handle(), ++serial_, modes_[i]);
+        // The mode list is replaced on RandR events. Bind the decision to the
+        // original selection, even if the server reassigns mode IDs on resize.
+        requested_ = modes_[i];
+        if (!serial_ && getentropy(&serial_, sizeof(serial_))) serial_ = 0;
+        if (!++serial_) ++serial_;
+        X11Backend::instance().request_mode(window_.backend_handle(), serial_, requested_);
         watch_mode(5000);
     }
 
@@ -2063,6 +2085,7 @@ private:
 
     Window &window_;
     std::vector<DisplayMode> modes_;
+    DisplayMode requested_;
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> mode_apply_{std::make_shared<Button>("Apply mode")};
     std::shared_ptr<DialogPanel> mode_dialog_{std::make_shared<DialogPanel>()};
