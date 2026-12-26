@@ -3,6 +3,7 @@
 #include <SzpontUI/Widgets/Widget.hpp>
 #include <SzpontUI/Font/Font.hpp>
 #include <string>
+#include <vector>
 
 namespace SzpontUI {
 
@@ -40,7 +41,18 @@ private:
     std::string placeholder_;
     bool is_password_{false};
     size_t cursor_pos_{0};
-    void insert(std::string_view text);
+    struct Edit {
+        size_t start, anchor, cursor;
+        std::string removed, inserted;
+    };
+    std::vector<Edit> history_;
+    size_t applied_{0};
+    bool typing_{false};
+    void reset_history();
+    void replay(bool redo);
+    void replace(size_t start, size_t end, std::string_view text, bool typing = false);
+    void insert(std::string_view text, bool typing = false);
+    void text_changed();
     size_t hit(int x) const;
     void publish_primary();
     void request_paste(bool primary);

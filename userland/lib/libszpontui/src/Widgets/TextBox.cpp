@@ -2,11 +2,35 @@
 #include <SzpontUI/Widgets/Window.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <X11/keysym.h>
+#include <hb.h>
 
 namespace SzpontUI {
+
+static constexpr size_t max_text_bytes = 4096;
+static constexpr size_t max_edits = 64;
+
+static bool word_character(std::string_view text, size_t pos) {
+    auto category = hb_unicode_general_category(hb_unicode_funcs_get_default(),
+                                                 StringUtils::decode_utf8(text, pos));
+    // HarfBuzz groups letters, combining marks, numbers and connectors consecutively.
+    return category >= HB_UNICODE_GENERAL_CATEGORY_LOWERCASE_LETTER &&
+           category <= HB_UNICODE_GENERAL_CATEGORY_CONNECT_PUNCTUATION;
+}
+
+static size_t word_boundary(std::string_view text, size_t pos, bool backward) {
+    bool in_word = false;
+    while (backward ? pos > 0 : pos < text.size()) {
+        size_t at = backward ? Utf8::previous(text, pos) : pos;
+        if (word_character(text, at)) in_word = true;
+        else if (in_word) break;
+        pos = backward ? at : Utf8::next(text, at);
+    }
+    return pos;
+}
 
 TextBox::TextBox(std::string text) : Widget("TextBox"), text_(std::move(text)) {
     set_focusable(true);
@@ -14,9 +38,9 @@ TextBox::TextBox(std::string text) : Widget("TextBox"), text_(std::move(text)) {
 }
 
 void TextBox::set_text(std::string text) {
+    reset_history();
     if (is_password_) std::fill(text_.begin(), text_.end(), '\0');
     text_ = std::move(text);
-    ++edit_revision_;
     anchor_ = cursor_pos_ = text_.size();
     update();
 }
@@ -27,6 +51,8 @@ void TextBox::set_placeholder(std::string ph) {
 }
 
 void TextBox::set_password(bool password) {
+    if (password == is_password_) return;
+    reset_history();
     is_password_ = password;
     update();
 }
@@ -101,6 +127,7 @@ void TextBox::on_mouse_down(MouseEvent &event) {
     bool middle = event.button() == MouseButton::Middle;
     if (!is_enabled() || (middle && is_password_) || (!middle && event.button() != MouseButton::Left)) return;
     set_focus();
+    typing_ = false;
     dragging_ = !middle;
     cursor_pos_ = hit(event.x());
     if (middle || !event.modifiers().shift) anchor_ = cursor_pos_;
@@ -111,6 +138,7 @@ void TextBox::on_mouse_down(MouseEvent &event) {
 
 void TextBox::on_mouse_move(MouseEvent &event) {
     if (!dragging_) return;
+    typing_ = false;
     cursor_pos_ = hit(event.x());
     update();
 }
@@ -130,6 +158,8 @@ void TextBox::publish_primary() {
 
 void TextBox::request_paste(bool primary) {
     if (is_password_ || !window()) return;
+    typing_ = false;
+    ++edit_revision_;
     X11Backend::instance().paste_text(window()->backend_handle(),
         [weak = weak_from_this(), anchor = anchor_, cursor = cursor_pos_, revision = edit_revision_](X11Backend::PasteResult text) {
             auto self = std::dynamic_pointer_cast<TextBox>(weak.lock());
@@ -139,14 +169,62 @@ void TextBox::request_paste(bool primary) {
         }, this, primary ? X11Backend::Channel::Primary : X11Backend::Channel::Clipboard);
 }
 
-void TextBox::insert(std::string_view text) {
-    size_t start = std::min(anchor_, cursor_pos_), end = std::max(anchor_, cursor_pos_);
-    if (!Utf8::valid(text) || text.find_first_of("\r\n\t") != std::string_view::npos ||
-        (!text.empty() && text.size() + text_.size() - (end - start) > 4096)) return;
-    if (is_password_) std::fill(text_.begin() + start, text_.begin() + end, '\0');
-    text_.replace(start, end - start, text);
+void TextBox::reset_history() {
+    history_.clear();
+    applied_ = 0;
+    typing_ = false;
     ++edit_revision_;
+}
+
+void TextBox::replay(bool redo) {
+    typing_ = false;
+    if (is_password_ || (redo ? applied_ == history_.size() : applied_ == 0)) return;
+    const Edit &edit = history_[redo ? applied_++ : --applied_];
+    if (redo) {
+        text_.replace(edit.start, edit.removed.size(), edit.inserted);
+        anchor_ = cursor_pos_ = edit.start + edit.inserted.size();
+    } else {
+        text_.replace(edit.start, edit.inserted.size(), edit.removed);
+        anchor_ = edit.anchor;
+        cursor_pos_ = edit.cursor;
+        publish_primary();
+    }
+    text_changed();
+}
+
+void TextBox::insert(std::string_view text, bool typing) {
+    replace(std::min(anchor_, cursor_pos_), std::max(anchor_, cursor_pos_), text, typing);
+}
+
+void TextBox::replace(size_t start, size_t end, std::string_view text, bool typing) {
+    size_t removed = end - start;
+    if (!Utf8::valid(text) || text.find_first_of("\r\n\t") != std::string_view::npos ||
+        (!text.empty() && text_.size() - removed + text.size() > max_text_bytes)) return;
+    if (is_password_) {
+        std::fill(text_.begin() + start, text_.begin() + end, '\0');
+    } else if (removed > max_text_bytes) {
+        // set_text can supply a value larger than the interactive input limit.
+        reset_history();
+    } else {
+        history_.resize(applied_);
+        typing = typing && !removed;
+        if (typing && typing_ && applied_ &&
+            history_.back().start + history_.back().inserted.size() == start) {
+            history_.back().inserted.append(text);
+        } else {
+            if (history_.size() == max_edits) history_.erase(history_.begin());
+            history_.push_back({start, anchor_, cursor_pos_, text_.substr(start, removed), std::string(text)});
+        }
+        applied_ = history_.size();
+        typing_ = typing;
+    }
+    text_.replace(start, removed, text);
     anchor_ = cursor_pos_ = start + text.size();
+    text_changed();
+}
+
+void TextBox::text_changed() {
+    ++edit_revision_;
     on_text_changed(text_);
     update();
 }
@@ -154,8 +232,13 @@ void TextBox::insert(std::string_view text) {
 void TextBox::on_key_down(KeyEvent &event) {
     if (!is_enabled()) return;
     auto key = event.keysym();
-    if (event.modifiers().ctrl) {
-        if (key == XK_a || key == XK_A) {
+    const bool ctrl = event.modifiers().ctrl;
+    const bool shift = event.modifiers().shift;
+    if (ctrl && key != XK_Left && key != XK_Right && key != XK_BackSpace && key != XK_Delete) {
+        typing_ = false;
+        if (key == XK_z || key == XK_Z || key == XK_y || key == XK_Y) {
+            replay(shift || key == XK_y || key == XK_Y);
+        } else if (key == XK_a || key == XK_A) {
             anchor_ = 0;
             cursor_pos_ = text_.size();
             publish_primary();
@@ -174,32 +257,34 @@ void TextBox::on_key_down(KeyEvent &event) {
         return;
     }
 
-    const bool shift = event.modifiers().shift;
     auto move = [&](size_t position) {
+        typing_ = false;
         cursor_pos_ = position;
         if (!shift) anchor_ = position;
         else publish_primary();
     };
+    auto step = [&](bool backward) {
+        if (ctrl) return word_boundary(text_, cursor_pos_, backward);
+        return backward ? Utf8::previous(text_, cursor_pos_) : Utf8::next(text_, cursor_pos_);
+    };
     switch (key) {
         case XK_BackSpace:
         case XK_Delete: {
-            if (anchor_ == cursor_pos_)
-                anchor_ = key == XK_BackSpace ? Utf8::previous(text_, cursor_pos_) : Utf8::next(text_, cursor_pos_);
-            if (anchor_ != cursor_pos_) insert({});
+            typing_ = false;
+            size_t other = anchor_ != cursor_pos_ ? anchor_ : step(key == XK_BackSpace);
+            if (other != cursor_pos_) replace(std::min(other, cursor_pos_), std::max(other, cursor_pos_), {});
             break;
         }
-        case XK_Left: move(!shift && anchor_ != cursor_pos_ ? std::min(anchor_, cursor_pos_) :
-                           Utf8::previous(text_, cursor_pos_)); break;
-        case XK_Right: move(!shift && anchor_ != cursor_pos_ ? std::max(anchor_, cursor_pos_) :
-                            Utf8::next(text_, cursor_pos_)); break;
+        case XK_Left: move(!ctrl && !shift && anchor_ != cursor_pos_ ? std::min(anchor_, cursor_pos_) : step(true)); break;
+        case XK_Right: move(!ctrl && !shift && anchor_ != cursor_pos_ ? std::max(anchor_, cursor_pos_) : step(false)); break;
         case XK_Home: move(0); break;
         case XK_End: move(text_.size()); break;
         case XK_Return:
-        case XK_KP_Enter: on_return_pressed(text_); break;
+        case XK_KP_Enter: typing_ = false; on_return_pressed(text_); break;
         default:
             if (event.text().empty() || static_cast<unsigned char>(event.text().front()) < 32 ||
                 event.text().front() == 127 || event.modifiers().meta) return;
-            insert(event.text());
+            insert(event.text(), true);
             break;
     }
     event.accept();
@@ -212,6 +297,8 @@ void TextBox::on_focus_in(Event &) {
 }
 
 void TextBox::on_focus_out(Event &) {
+    typing_ = false;
+    ++edit_revision_;
     dragging_ = false;
     X11Backend::instance().cancel_pastes(this);
     cursor_visible_ = false;
