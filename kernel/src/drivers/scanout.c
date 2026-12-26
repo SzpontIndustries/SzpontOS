@@ -5,6 +5,39 @@
 #include <drivers/scanout.h>
 #include <kernel/string.h>
 
+/* Keep the extended MSC across modesets. Only the wire ABI wraps at 32 bits. */
+void scanout_clock_start(scanout_clock_t *clock, uint64_t now, uint32_t khz,
+                         uint32_t htotal, uint32_t vtotal, const uint32_t *counter) {
+    clock->timestamp_ns = now;
+    clock->period_ns = khz ? ((uint64_t)htotal * vtotal * 1000000 + khz / 2) / khz : 0;
+    clock->hardware = counter != NULL;
+    clock->counter = counter ? *counter : 0;
+}
+
+/* Return time to the next observation. A stopped firmware pipe must not
+ * strand waiters. Reject discontinuities rather than importing a reset as
+ * billions of frames. Software ticks advance from the last edge, not wakeup. */
+uint64_t scanout_clock_sample(scanout_clock_t *clock, uint64_t now, const uint32_t *counter) {
+    uint64_t period = clock->period_ns;
+    if (!period || now < clock->timestamp_ns) return period;
+    uint64_t elapsed = now - clock->timestamp_ns;
+    if (clock->hardware && counter) {
+        uint32_t delta = *counter - clock->counter;
+        if (delta && delta <= 2 + elapsed / 1000000) {
+            clock->sequence += delta;
+            clock->counter = *counter;
+            clock->timestamp_ns = now;
+            return 1000000;
+        }
+        if (!delta && elapsed < 3 * period) return 1000000;
+    }
+    clock->hardware = false;
+    uint64_t frames = elapsed / period;
+    clock->sequence += frames;
+    clock->timestamp_ns += frames * period;
+    return period - elapsed % period;
+}
+
 int scanout_init(scanout_t *s, uint32_t *staging, uint32_t *dma, uint32_t width, uint32_t height) {
     if (!s || !staging || !dma || !width || !height || (uintptr_t)staging % 4 || (uintptr_t)dma % 4 ||
         width > UINT64_MAX / sizeof(uint32_t) / height) return -22;

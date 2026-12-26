@@ -418,8 +418,13 @@ static bool surface_command(void *cmd, size_t size, const virtio_gpu_mem_entry_t
     virtio_gpu_ctrl_hdr_t *hdr = cmd, response;
     hdr->flags = VIRTIO_GPU_FLAG_FENCE;
     hdr->fence_id = virtio_gpu_alloc_fence_id();
-    return virtio_gpu_send_command(cmd, size, entry, entry ? sizeof(*entry) : 0,
-                                   &response, sizeof(response)) && virtio_gpu_fenced_response(&response, hdr);
+    if (!virtio_gpu_send_command(cmd, size, entry, entry ? sizeof(*entry) : 0,
+                                 &response, sizeof(response))) return false;
+    if (virtio_gpu_fenced_response(&response, hdr)) return true;
+    /* A successful status with no matching fence cannot establish ownership
+     * of either surface. Stop the queue before any rollback or reuse. */
+    virtio_gpu_fail_queue();
+    return false;
 }
 
 static bool unref_locked(uint32_t id) {
@@ -500,8 +505,10 @@ static void restore_surface(void) {
 int virtio_gpu_disable(void) {
     virtio_gpu_lock();
     bool ok = virtio_gpu_is_active() && (g_disabled || bind_surface(0, 0, 0));
-    if (ok) __atomic_store_n(&g_disabled, true, __ATOMIC_RELEASE);
-    else restore_surface();
+    if (ok) {
+        __atomic_store_n(&g_disabled, true, __ATOMIC_RELEASE);
+        scanout_invalidate(&g_scanout);
+    } else restore_surface();
     virtio_gpu_unlock();
     return ok ? 0 : -5;
 }

@@ -4,6 +4,7 @@
  */
 
 #include <drivers/drm.h>
+#include <drivers/scanout.h>
 #include <drivers/framebuffer.h>
 #include <drivers/virtio_gpu.h>
 #include <drivers/i915/i915_drv.h>
@@ -31,7 +32,17 @@ static inline void drm_blit_to_screen(const uint32_t *src, size_t pitch_pixels, 
 }
 
 typedef struct {
+    uint64_t target, data;
+    uint32_t type;
+} drm_pending_t;
+
+typedef struct drm_client {
     drm_event_queue_t queue;
+    drm_pending_t pending[DRM_MAX_EVENTS];
+    size_t reserved;
+    struct drm_client *next;
+    vfs_node_t *node;
+    bool cancelled, reading;
     bool handles[DRM_MAX_DUMB_BUFFERS];
 } drm_client_t;
 
@@ -55,7 +66,16 @@ static void kms_lock(void) {
 static void kms_unlock(void) {
     __atomic_clear(&g_kms_busy, __ATOMIC_RELEASE);
 }
-static uint32_t g_vblank_sequence = 1;
+/* KMS owns the timeline and reservations; read/poll only see the completed
+ * FIFO under g_drm_lock. A queued request never holds a file reference. */
+static scanout_clock_t g_clock;
+static uint64_t g_epoch, g_flip_target;
+static drm_dumb_bo_t *g_retiring;
+static drm_client_t *g_pending;
+static wait_queue_t g_work, g_modeset;
+static thread_t *g_worker;
+static bool g_intel;
+static void reset_timeline(void);
 
 static vfs_ops_t g_dmabuf_ops;
 static vfs_ops_t g_syncfile_ops;
@@ -174,8 +194,9 @@ static void drm_setup_default_mode(void) {
 /* A failed ring is permanently retired. Keep the last committed FB for
  * ShadowFB damage, but future probes and commits must use the fixed panel. */
 static void refresh_backend(void) {
-    if (!g_virtual || virtio_gpu_is_active()) return;
+    if (!(g_virtual && !virtio_gpu_is_active()) && !(g_intel && !i915_is_active())) return;
     g_virtual = false;
+    g_intel = false;
     g_generation = 0;
     g_mode_count = 0;
     if (framebuffer_is_available()) {
@@ -185,9 +206,14 @@ static void refresh_backend(void) {
     } else {
         g_connector.connection = DRM_MODE_DISCONNECTED;
     }
+    if (g_crtc.mode_valid && g_mode_count) g_crtc.mode = g_modes[0];
+    else g_crtc.mode_valid = false;
+    reset_timeline();
 }
 
 void drm_init(void) {
+    wait_queue_init(&g_work);
+    wait_queue_init(&g_modeset);
     spinlock_acquire(&g_drm_lock);
     memset(g_dumb_buffers, 0, sizeof(g_dumb_buffers));
     memset(g_framebuffers, 0, sizeof(g_framebuffers));
@@ -195,8 +221,10 @@ void drm_init(void) {
 
 
     drm_setup_default_mode();
+    g_intel = i915_is_active();
     g_drm_initialized = true;
     spinlock_release(&g_drm_lock);
+    reset_timeline();
 
     if (i915_is_active()) {
         klog_info("DRM/KMS: Initialized with Intel i915 hardware backend (Mode: %s, Connector ID: %u, CRTC ID: %u)",
@@ -522,6 +550,7 @@ static int disable_crtc(void) {
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
     spinlock_release(&g_drm_lock);
+    reset_timeline();
     return 0;
 }
 
@@ -553,11 +582,11 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
         ret = virtio_gpu_present(bo->kernel_virt, stride, view, bo->is_3d ? bo->hw_res_handle : 0,
                                  flip ? g_generation : 0, &generation);
     } else {
-        if (i915_is_active() && bo->i915_gtt_offset) {
+        if (!framebuffer_is_available() || w > fb_get_width() || h > fb_get_height()) {
+            ret = -5;
+        } else if (i915_is_active() && bo->i915_gtt_offset) {
             ret = flip ? i915_display_page_flip(i915_get_device(), bo->i915_gtt_offset) :
                          i915_display_set_mode(i915_get_device(), w, h, bo->i915_gtt_offset, fb->pitch);
-        } else if (!i915_is_active() && (!framebuffer_is_available() || w > fb_get_width() || h > fb_get_height())) {
-            ret = -5;
         }
         if (!ret && !bo->is_direct_vram) drm_blit_to_screen(src, stride, 0, 0, w, h);
     }
@@ -569,6 +598,7 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
     }
     drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
+    if (!ret && !flip) reset_timeline();
     if (!ret) fb_set_graphics_mode(true);
     return ret;
 }
@@ -784,10 +814,13 @@ static int drm_bo_unref_locked(drm_dumb_bo_t *bo) {
 static int close_handle(file_descriptor_t *file, uint32_t handle) {
     spinlock_acquire(&g_drm_lock);
     drm_dumb_bo_t *bo = drm_find_bo(handle);
-    if (!bo || (!bo->is_gem_wrapper && !client(file)->handles[bo - g_dumb_buffers])) {
+    if (!bo || (!client(file)->handles[bo - g_dumb_buffers] &&
+                (!bo->is_gem_wrapper || bo->gem_handle_closed))) {
         spinlock_release(&g_drm_lock);
         return -22;
     }
+    if (bo->is_gem_wrapper && !client(file)->handles[bo - g_dumb_buffers])
+        bo->gem_handle_closed = true;
     client(file)->handles[bo - g_dumb_buffers] = false;
     int ret = drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
@@ -1012,32 +1045,124 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     return 0;
 }
 
-/* Event producers are serialized by kms_lock. Reserve before touching the
- * device: a full queue must never evict an earlier successful completion. */
-static int reserve_event(file_descriptor_t *file) {
-    drm_event_queue_t *queue = &client(file)->queue;
+static void retire_flip(void) {
+    g_flip_target = 0;
+    if (!g_retiring) return;
     spinlock_acquire(&g_drm_lock);
-    bool full = queue->count == DRM_MAX_EVENTS;
+    drm_bo_unref_locked(g_retiring);
+    g_retiring = NULL;
     spinlock_release(&g_drm_lock);
-    return full ? -16 : 0;
 }
 
-static void drm_queue_event_locked(drm_event_queue_t *queue, uint32_t event_type, uint32_t crtc_id, uint64_t user_data) {
-    uint64_t now_ns = rtc_get_monotonic_ns();
-    uint32_t sec = (uint32_t)(now_ns / 1000000000ULL);
-    uint32_t usec = (uint32_t)((now_ns % 1000000000ULL) / 1000);
+static void reset_timeline(void) {
+    ++g_epoch;
+    retire_flip();
+    while (g_pending) {
+        drm_client_t *c = g_pending;
+        g_pending = c->next;
+        c->next = NULL;
+        c->reserved = 0;
+        spinlock_acquire(&g_drm_lock);
+        c->cancelled = true;
+        spinlock_release(&g_drm_lock);
+        vfs_poll_notify(c->node, POLLERR);
+    }
+    uint32_t frame;
+    bool hw = g_crtc.mode_valid && g_intel && i915_display_frame(&frame);
+    const struct drm_mode_modeinfo *m = &g_crtc.mode;
+    scanout_clock_start(&g_clock, rtc_get_monotonic_ns(), g_crtc.mode_valid ? m->clock : 0,
+                        m->htotal, m->vtotal, hw ? &frame : NULL);
+    wait_queue_wake_all(&g_modeset);
+}
 
-    struct drm_event_vblank *ev = &queue->events[queue->tail];
-    ev->base.type = event_type;
-    ev->base.length = sizeof(struct drm_event_vblank);
-    ev->user_data = user_data;
-    ev->tv_sec = sec;
-    ev->tv_usec = usec;
-    ev->sequence = g_vblank_sequence++;
-    ev->crtc_id = crtc_id;
+static void complete_event(drm_client_t *c, drm_pending_t event, uint64_t ns) {
+    spinlock_acquire(&g_drm_lock);
+    drm_event_queue_t *q = &c->queue;
+    q->events[q->tail] = (struct drm_event_vblank){
+        .base = { event.type, sizeof(struct drm_event_vblank) }, .user_data = event.data,
+        .tv_sec = ns / 1000000000, .tv_usec = ns % 1000000000 / 1000,
+        .sequence = (uint32_t)event.target, .crtc_id = g_crtc.crtc_id
+    };
+    q->tail = (q->tail + 1) % DRM_MAX_EVENTS;
+    ++q->count;
+    spinlock_release(&g_drm_lock);
+    vfs_poll_notify(c->node, POLLIN | POLLRDNORM);
+}
 
-    queue->tail = (queue->tail + 1) % DRM_MAX_EVENTS;
-    queue->count++;
+static uint64_t service_timeline(void) {
+    uint32_t frame;
+    bool hw = g_clock.hardware && i915_display_frame(&frame);
+    uint64_t delay = scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), hw ? &frame : NULL);
+    if (g_flip_target && g_clock.sequence >= g_flip_target) retire_flip();
+    for (drm_client_t **link = &g_pending; *link;) {
+        drm_client_t *c = *link;
+        size_t n = 0;
+        while (n < c->reserved && c->pending[n].target <= g_clock.sequence) {
+            drm_pending_t event = c->pending[n++];
+            /* A hardware sample has no timestamp for skipped edges. */
+            if (g_clock.hardware) event.target = g_clock.sequence;
+            uint64_t late = (g_clock.sequence - event.target) * g_clock.period_ns;
+            complete_event(c, event, g_clock.timestamp_ns - late);
+        }
+        c->reserved -= n;
+        if (c->reserved) {
+            if (n) memmove(c->pending, c->pending + n, c->reserved * sizeof(*c->pending));
+            link = &c->next;
+        } else {
+            *link = c->next;
+            c->next = NULL;
+        }
+    }
+    return (delay + 999999) / 1000000;
+}
+
+static void presentation_worker(void) {
+    for (;;) {
+        wait_node_t waiter;
+        kms_lock();
+        refresh_backend();
+        uint64_t delay = service_timeline();
+        bool active = g_pending || g_flip_target;
+        wait_queue_prepare(&g_work, &waiter, NULL);
+        kms_unlock();
+        wait_queue_commit_timeout(&g_work, &waiter, delay, active);
+    }
+}
+
+/* KMS serializes all producers through submission, including the device
+ * fence. A failed transaction therefore consumes no slot or buffer pin. */
+static int prepare_submission(drm_client_t *c, bool event, bool deferred) {
+    if (event) {
+        spinlock_acquire(&g_drm_lock);
+        bool full = c->queue.count + c->reserved >= DRM_MAX_EVENTS;
+        spinlock_release(&g_drm_lock);
+        if (full) return -16;
+    }
+    if (deferred && !g_worker) {
+        g_worker = thread_create(process_get_by_pid(0), presentation_worker, false);
+        if (!g_worker) return -12;
+    }
+    return 0;
+}
+
+static void schedule_event(file_descriptor_t *file, drm_pending_t event) {
+    drm_client_t *c = client(file);
+    c->node = file->node;
+    if (event.target <= g_clock.sequence) {
+        complete_event(c, event, g_clock.timestamp_ns);
+        return;
+    }
+    if (!c->reserved) {
+        c->next = g_pending;
+        g_pending = c;
+    }
+    size_t i = c->reserved++;
+    while (i && c->pending[i - 1].target > event.target) {
+        c->pending[i] = c->pending[i - 1];
+        --i;
+    }
+    c->pending[i] = event;
+    wait_queue_wake_one(&g_work);
 }
 
 static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_page_flip *user) {
@@ -1046,18 +1171,36 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, struct drm_mode_crtc_pag
     if (!g_crtc.mode_valid || !g_crtc.fb_id || flip.crtc_id != g_crtc.crtc_id || flip.reserved ||
         (flip.flags & ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_PAGE_FLIP_ASYNC))) return -22;
     bool event = flip.flags & DRM_MODE_PAGE_FLIP_EVENT;
-    int ret = event ? reserve_event(file) : 0;
+    bool sync = !(flip.flags & DRM_MODE_PAGE_FLIP_ASYNC);
+    service_timeline();
+    if (g_flip_target) return -16;
+    int ret = prepare_submission(client(file), event, sync);
     if (ret) return ret;
+    drm_fb_t *old = drm_find_fb(g_crtc.fb_id);
     drm_crtc_state_t state = g_crtc;
     state.fb_id = flip.fb_id;
     ret = commit_crtc(file, &state, true);
-    if (!ret && event) {
+    if (ret) return ret;
+    /* SET_SCANOUT + FLUSH fences (or the GOP copy) have completed. Keep the
+     * previous FB pinned across RMFB until the first subsequent frame. */
+    service_timeline();
+    if (sync) {
         spinlock_acquire(&g_drm_lock);
-        drm_queue_event_locked(&client(file)->queue, DRM_EVENT_FLIP_COMPLETE, flip.crtc_id, flip.user_data);
+        g_retiring = old ? drm_find_bo(old->bo_handle) : NULL;
+        if (g_retiring) ++g_retiring->refcount;
         spinlock_release(&g_drm_lock);
-        vfs_poll_notify(file->node, POLLIN | POLLRDNORM);
+        g_flip_target = g_clock.sequence + 1;
+        wait_queue_wake_one(&g_work);
     }
-    return ret;
+    if (event) {
+        drm_pending_t ev = { g_clock.sequence + sync, flip.user_data, DRM_EVENT_FLIP_COMPLETE };
+        if (sync) schedule_event(file, ev);
+        else {
+            client(file)->node = file->node;
+            complete_event(client(file), ev, rtc_get_monotonic_ns());
+        }
+    }
+    return 0;
 }
 
 static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank *user_vbl) {
@@ -1068,36 +1211,55 @@ static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank 
     if (!copy_from_user(&vbl, (uintptr_t)user_vbl, sizeof(vbl)))
         return -14;
 
-    uint64_t now_ns = rtc_get_monotonic_ns();
-    uint32_t seq_base = (uint32_t)(now_ns / 16666667ULL); /* ~60 Hz synthetic monotonic vblank */
+    if (vbl.request.type & ~(_DRM_VBLANK_RELATIVE | _DRM_VBLANK_EVENT | _DRM_VBLANK_NEXTONMISS))
+        return -22; /* only CRTC index zero exists */
+    if (!g_clock.period_ns) return -22;
+    uint64_t delay = service_timeline();
+    uint64_t target = g_clock.sequence;
+    if (vbl.request.type & _DRM_VBLANK_RELATIVE) target += vbl.request.sequence;
+    else {
+        int32_t delta = (int32_t)(vbl.request.sequence - (uint32_t)target);
+        if (delta > 0) target += (uint32_t)delta;
+    }
+    if (target == g_clock.sequence && (vbl.request.type & _DRM_VBLANK_NEXTONMISS)) ++target;
     bool send_event = (vbl.request.type & _DRM_VBLANK_EVENT) != 0;
-    int ret = send_event ? reserve_event(file) : 0;
-    if (ret) return ret;
-    unsigned int req_seq = vbl.request.sequence;
-    uint64_t user_data = (uint64_t)vbl.request.signal;
-
-    spinlock_acquire(&g_drm_lock);
-    if (seq_base > g_vblank_sequence)
-        g_vblank_sequence = seq_base;
-    if (vbl.request.type & _DRM_VBLANK_RELATIVE)
-        g_vblank_sequence += (req_seq ? req_seq : 0);
-    else if (req_seq > g_vblank_sequence)
-        g_vblank_sequence = req_seq;
-
-    uint32_t out_seq = g_vblank_sequence;
-    if (send_event)
-        drm_queue_event_locked(&client(file)->queue, DRM_EVENT_VBLANK, g_crtc.crtc_id, user_data);
-    spinlock_release(&g_drm_lock);
-
-    if (send_event)
-        vfs_poll_notify(file->node, POLLIN | POLLRDNORM);
-
-    vbl.reply.type = vbl.request.type;
-    vbl.reply.sequence = out_seq;
+    uint64_t data = vbl.request.signal;
+    if (send_event) {
+        int ret = prepare_submission(client(file), true, target > g_clock.sequence);
+        if (ret) return ret;
+    } else {
+        uint64_t epoch = g_epoch;
+        process_t *proc = sched_get_current_process();
+        while (target > g_clock.sequence) {
+            wait_node_t waiter;
+            wait_queue_prepare(&g_modeset, &waiter, NULL);
+            kms_unlock();
+            wait_queue_commit_timeout(&g_modeset, &waiter, delay, true);
+            /* sys_ioctl pins the file until return, so last close cannot
+             * reach drm_release while this syscall is sleeping. */
+            bool open = false;
+            for (int i = 0; i < MAX_FD; ++i) {
+                if (__atomic_load_n(&proc->fds[i], __ATOMIC_ACQUIRE) == file) {
+                    open = true;
+                    break;
+                }
+            }
+            kms_lock();
+            if (!open || proc->closing) return -9;
+            thread_t *thread = sched_get_current_thread();
+            if ((proc->pending_signals | thread->thread_pending) & ~thread->blocked_signals) return -4;
+            refresh_backend();
+            if (epoch != g_epoch) return -5;
+            delay = service_timeline();
+        }
+    }
+    uint64_t now_ns = g_clock.timestamp_ns;
+    vbl.reply.sequence = (uint32_t)(send_event ? target : g_clock.sequence);
     vbl.reply.tval_sec = (long)(now_ns / 1000000000ULL);
     vbl.reply.tval_usec = (long)((now_ns % 1000000000ULL) / 1000ULL);
     if (!copy_to_user((uintptr_t)user_vbl, &vbl, sizeof(vbl)))
         return -14;
+    if (send_event) schedule_event(file, (drm_pending_t){ target, data, DRM_EVENT_VBLANK });
     return 0;
 }
 
@@ -1168,7 +1330,9 @@ static int drm_ioctl_set_plane(file_descriptor_t *file, struct drm_mode_set_plan
     state.fb_id = plane.fb_id;
     state.x = plane.src_x >> 16;
     state.y = plane.src_y >> 16;
-    return commit_crtc(file, &state, false);
+    service_timeline();
+    if (g_flip_target) return -16;
+    return commit_crtc(file, &state, true);
 }
 
 static int drm_ioctl_obj_get_properties(struct drm_mode_obj_get_properties *user_p) {
@@ -1370,18 +1534,27 @@ ssize_t drm_read(file_descriptor_t *file, void *buffer, size_t size) {
     drm_client_t *c = client(file);
     drm_event_queue_t *queue = c ? &c->queue : NULL;
     if (!queue || !queue->count) {
+        bool cancelled = c && c->cancelled;
+        if (c) c->cancelled = false;
+        spinlock_release(&g_drm_lock);
+        return cancelled ? -5 : -11;
+    }
+    if (c->reading) {
         spinlock_release(&g_drm_lock);
         return -11;
     }
-    struct drm_event_vblank *ev = &queue->events[queue->head];
-    if (!copy_to_user((uintptr_t)buffer, ev, sizeof(*ev))) {
-        spinlock_release(&g_drm_lock);
-        return -14;
-    }
-    queue->head = (queue->head + 1) % DRM_MAX_EVENTS;
-    queue->count--;
+    c->reading = true;
+    struct drm_event_vblank ev = queue->events[queue->head];
     spinlock_release(&g_drm_lock);
-    return sizeof(*ev);
+    bool copied = copy_to_user((uintptr_t)buffer, &ev, sizeof(ev));
+    spinlock_acquire(&g_drm_lock);
+    c->reading = false;
+    if (copied) {
+        queue->head = (queue->head + 1) % DRM_MAX_EVENTS;
+        queue->count--;
+    }
+    spinlock_release(&g_drm_lock);
+    return copied ? (ssize_t)sizeof(ev) : -14;
 }
 
 short drm_poll(file_descriptor_t *file, short events) {
@@ -1389,8 +1562,10 @@ short drm_poll(file_descriptor_t *file, short events) {
     drm_client_t *c = client(file);
     drm_event_queue_t *queue = c ? &c->queue : NULL;
     bool ready = queue && queue->count;
+    bool cancelled = c && c->cancelled;
     spinlock_release(&g_drm_lock);
-    return events & (POLLOUT | POLLWRNORM | (ready ? POLLIN | POLLRDNORM : 0));
+    return (cancelled ? POLLERR : 0) |
+           (events & (POLLOUT | POLLWRNORM | (ready ? POLLIN | POLLRDNORM : 0)));
 }
 
 /* ==============================================================================
@@ -2234,6 +2409,7 @@ static void release_display(file_descriptor_t *file) {
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
     spinlock_release(&g_drm_lock);
+    reset_timeline();
     if (g_virtual && virtio_gpu_is_active()) virtio_gpu_resume_console();
     fb_set_graphics_mode(false);
 }
@@ -2533,6 +2709,13 @@ int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void 
 
 void drm_release(file_descriptor_t *file) {
     kms_lock();
+    drm_client_t *c = client(file);
+    if (c && c->reserved) {
+        drm_client_t **link = &g_pending;
+        while (*link && *link != c) link = &(*link)->next;
+        if (*link) *link = c->next;
+        c->reserved = 0;
+    }
     release_display(file);
     spinlock_acquire(&g_drm_lock);
     for (size_t i = 0; i < DRM_MAX_FBS; ++i)
@@ -2540,7 +2723,6 @@ void drm_release(file_descriptor_t *file) {
             remove_fb_locked(&g_framebuffers[i]);
     spinlock_release(&g_drm_lock);
     kms_unlock();
-    drm_client_t *c = client(file);
     if (c) {
         spinlock_acquire(&g_drm_lock);
         for (size_t i = 0; i < DRM_MAX_DUMB_BUFFERS; ++i)

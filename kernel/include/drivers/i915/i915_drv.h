@@ -168,6 +168,7 @@ int i915_execbuf(i915_device_t *dev, struct drm_i915_gem_execbuffer2 *eb, struct
  * Display & Modesetting Prototypes
  * ========================================================================= */
 int i915_display_init(i915_device_t *dev);
+bool i915_display_frame(uint32_t *frame);
 void i915_display_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h);
 void i915_get_resolution(uint32_t *w, uint32_t *h);
 int i915_display_set_mode(i915_device_t *dev, uint32_t width, uint32_t height, uint32_t gtt_offset, uint32_t pitch);

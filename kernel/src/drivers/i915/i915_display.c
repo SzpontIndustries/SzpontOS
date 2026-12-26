@@ -9,6 +9,23 @@
 #include <kernel/kprint.h>
 #include <kernel/string.h>
 
+/* GOP owns pipe configuration and interrupt acknowledgement. Observe the
+ * Gen5+ 32-bit frame counter only for a running pipe matching the GOP image.
+ * Valleyview/Cherryview have a different display MMIO base. */
+bool i915_display_frame(uint32_t *frame) {
+    i915_device_t *dev = i915_get_device();
+    if (!dev || !dev->active || !dev->mmio_base || dev->gen < INTEL_GEN5 ||
+        dev->mmio_size < 0x70044 || (dev->device_id & 0xfff0) == 0x0f30 ||
+        (dev->device_id & 0xfff0) == 0x22b0) return false;
+    uint32_t conf = i915_read32(0x70008); /* PIPEACONF */
+    if (conf == UINT32_MAX || !(conf & (1U << 31))) return false;
+    uint32_t src = i915_read32(PIPEASRC);
+    if ((src >> 16) + 1 != dev->display_width || (src & 0xffff) + 1 != dev->display_height)
+        return false;
+    *frame = i915_read32(0x70040); /* PIPEAFRAMECOUNT */
+    return true;
+}
+
 int i915_display_init(i915_device_t *dev) {
     if (!dev)
         return -1;
@@ -86,5 +103,6 @@ int i915_display_page_flip(i915_device_t *dev, uint32_t gtt_offset) {
 void i915_display_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
     /* Flush damaged rectangle directly to physical UEFI GOP scanout buffer */
     fb_blit_from_buffer(src, pitch_pixels, dst_x, dst_y, w, h);
+    __asm__ volatile("sfence" ::: "memory"); /* drain write-combined GOP stores */
 }
 

@@ -9,6 +9,15 @@
 #include <kernel/spinlock.h>
 
 typedef struct { uint32_t x, y, width, height; } scanout_rect_t;
+typedef struct {
+    uint64_t sequence, timestamp_ns, period_ns;
+    uint32_t counter;
+    bool hardware;
+} scanout_clock_t;
+
+void scanout_clock_start(scanout_clock_t *clock, uint64_t now, uint32_t khz,
+                         uint32_t htotal, uint32_t vtotal, const uint32_t *counter);
+uint64_t scanout_clock_sample(scanout_clock_t *clock, uint64_t now, const uint32_t *counter);
 typedef enum {
     SCANOUT_PRESENT_OK = 0,
     SCANOUT_PRESENT_ERROR = 1,
