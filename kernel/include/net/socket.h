@@ -217,6 +217,8 @@ typedef struct socket {
 
     /* Unix Domain socket path */
     char unix_path[108];
+    char unix_remote[108];
+    struct ucred_k listener_cred, peer_cred;
     struct socket *peer;
 
     /* TCP sequence and acknowledgment */

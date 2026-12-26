@@ -1544,6 +1544,12 @@ static int64_t sys_prctl(int option, uint64_t arg2, uint64_t arg3, uint64_t arg4
         return -3; /* -ESRCH */
 
     switch (option) {
+    case PR_SZPONT_SUPERVISE:
+    case PR_SZPONT_DRAIN:
+        if (arg2 || arg3 || arg4 || arg5) return -22;
+        if (option == PR_SZPONT_SUPERVISE) return process_supervise_children();
+        if (!proc->supervises_children) return -1;
+        return process_revoke_scope(proc->pid);
     case PR_SZPONT_TERMINAL:
     case PR_SZPONT_LOGIN:
     case PR_SZPONT_REVOKE:
@@ -3969,8 +3975,18 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
     }
     case SYS_futex:
         return sys_futex((uintptr_t)a1, (int)a2, (int)a3, (uintptr_t)a4, (uintptr_t)a5, 0);
-    case SYS_getrandom:
-        return random_get_bytes((void *)a1, (size_t)a2);
+    case SYS_getrandom: {
+        uint8_t bytes[256];
+        size_t done = 0;
+        while (done < a2) {
+            size_t len = a2 - done < sizeof(bytes) ? a2 - done : sizeof(bytes);
+            if (random_get_bytes(bytes, len) != len) return -5;
+            if (!copy_to_user(a1 + done, bytes, len)) return -14;
+            done += len;
+            if (process_exit_pending()) break;
+        }
+        return done;
+    }
     case SYS_openat:
         return sys_openat((int)a1, (const char *)a2, (int)a3, (mode_t)a4);
     case SYS_mkdirat:

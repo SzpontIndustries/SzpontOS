@@ -185,16 +185,16 @@ $(ROOTFS_DIR)/usr/bin/szpontdetected: $(BUILD_DIR)/userland/bin/szpontdetected.o
 	@chmod +x $@
 
 # X11 Session Launcher (startx)
-$(BUILD_DIR)/userland/bin/startx.o: $(ROOT_DIR)/userland/bin/startx.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
+$(BUILD_DIR)/userland/bin/startx.o: $(ROOT_DIR)/userland/bin/startx.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin $(ROOTFS_DIR)/usr/lib/libxcb.so
 	@mkdir -p $(BUILD_DIR)/userland/bin
 	@echo "  [CC-STARTX] $<"
-	@$(CC) $(USER_CFLAGS) -MMD -MP -MF $(BUILD_DIR)/userland/bin/startx.d -c $< -o $@
+	@$(CC) $(USER_CFLAGS) -isystem $(SYSROOT_DIR)/usr/include -MMD -MP -MF $(BUILD_DIR)/userland/bin/startx.d -c $< -o $@
 
-$(ROOTFS_DIR)/usr/bin/startx: $(BUILD_DIR)/userland/bin/startx.o $(CRT0_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO)
+$(ROOTFS_DIR)/usr/bin/startx: $(BUILD_DIR)/userland/bin/startx.o $(CRT0_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(ROOTFS_DIR)/usr/lib/libxcb.so $(ROOTFS_DIR)/usr/lib/libXau.so $(ROOTFS_DIR)/usr/lib/libXdmcp.so
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-STARTX] $@"
-	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lc -o $@
+	@$(CC) -O2 -ffreestanding -fno-builtin -nostdlib -B$(abspath $(SYSROOT_DIR))/usr/lib $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lxcb -lXau -lXdmcp -lc -o $@
 	@chmod +x $@
 
 # cURL Diagnostic Test Tool

@@ -328,7 +328,8 @@ public:
         session_ = fork();
         if (!session_) {
             close(ConnectionNumber(X11Backend::instance().display()));
-            if (setsid() >= 0) execl("/usr/bin/szpontinstall-gui", "szpontinstall-gui", "--fullscreen",
+            if (setsid() >= 0 && !prctl(PR_SZPONT_LOGIN, 0UL, 0UL, 0UL, 0UL))
+                execl("/usr/bin/szpontinstall-gui", "szpontinstall-gui", "--fullscreen",
                                      ThemeManager::instance().is_dark() ? "dark" : "light", (char *)nullptr);
             _exit(125);
         }
@@ -538,36 +539,26 @@ private:
         int status = 0;
         auto result = waitpid(session_, &status, WNOHANG);
         if (result == 0 || (result < 0 && errno == EINTR)) return;
-        if (installing_) kill(-session_, SIGTERM);
-        else if (revoke_session(session_) || clean_session_parent(&runtime_, false)) {
-            perror("[szpontlogin] Session cleanup failed");
-            _exit(1); // Let PID 1 revoke the entire terminal and restart X.
+        if (result < 0 || revoke_session(session_)) _exit(1);
+        if (!installing_) {
+            // Never present another login or a privileged installer on a
+            // display whose cookie was handed to a desktop.
+            if (!launch_failed_ && WIFEXITED(status) && WEXITSTATUS(status) == INSTALL_SESSION_START &&
+                installer_->is_visible()) _exit(INSTALL_SESSION_START);
+            _exit(SESSION_ROTATE);
         }
         session_ = -1;
         if (reply_ >= 0) close(reply_);
         reply_ = -1;
 
         load_accounts();
-        if (!installing_ && !launch_failed_ && result > 0 && WIFEXITED(status) &&
-            WEXITSTATUS(status) == INSTALL_SESSION_START && installer_->is_visible()) {
-            install();
-            if (session_ > 0) return;
-            window_.show();
-            focus_login();
-            return;
-        }
-        const bool power_off = installing_ && result > 0 && WIFEXITED(status) &&
-                               WEXITSTATUS(status) == INSTALL_SESSION_POWER_OFF;
-        const bool failed = !power_off && (launch_failed_ || result < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0);
-        if (installing_) {
-            const bool closed = result > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 1;
-            set_status(power_off ? "Installation verified. Shutting down..." :
-                       !failed ? "Installation verified. Power off and remove the ISO." :
-                       closed ? "Installer closed without a verified installation." : "Installer failed.", failed);
-            installing_ = false;
-        } else {
-            set_status(failed ? "The desktop session ended unexpectedly. Try signing in again." : "", failed);
-        }
+        const bool power_off = WIFEXITED(status) && WEXITSTATUS(status) == INSTALL_SESSION_POWER_OFF;
+        const bool failed = !power_off && (!WIFEXITED(status) || WEXITSTATUS(status) != 0);
+        const bool closed = WIFEXITED(status) && WEXITSTATUS(status) == 1;
+        set_status(power_off ? "Installation verified. Shutting down..." :
+                   !failed ? "Installation verified. Power off and remove the ISO." :
+                   closed ? "Installer closed without a verified installation." : "Installer failed.", failed);
+        installing_ = false;
         window_.show();
         focus_login();
         tick();
@@ -618,7 +609,12 @@ protected:
 };
 
 int main(int argc, char **argv) {
-    if (load_session_settings()) return 1;
+    session_parent_t parent;
+    if (geteuid() || !getenv("XAUTHORITY") || session_parent(&parent) || load_session_settings()) return 1;
+    const char *resume = getenv(SESSION_RESUME);
+    bool install = resume && !strcmp(resume, "install");
+    bool returning = resume && !strcmp(resume, "login");
+    unsetenv(SESSION_RESUME);
     Application app(argc, argv, false);
     auto &backend = X11Backend::instance();
     if (!backend.display()) return 1;
@@ -654,7 +650,9 @@ int main(int argc, char **argv) {
     view->focus_login();
     app.set_interval(250, [&]() { view->tick(); });
     puts("[szpontlogin] Display Manager ready.");
+    if (returning) puts("[szpontlogin] Returned to sign-in.");
     fflush(stdout);
+    if (install) view->install();
     int status = app.exec();
     backend.set_raw_event_filter({});
     return view->console_requested() ? SESSION_TEXT_CONSOLE : (status ? status : 1);

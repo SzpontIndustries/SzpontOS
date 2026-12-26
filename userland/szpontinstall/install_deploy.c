@@ -303,6 +303,7 @@ static int validate(install_manifest_t *m, const char *manifest_path, const char
         static const char *const programs[] = {"usr/bin/startx", "usr/bin/Xorg", "usr/bin/xkbcomp", "usr/bin/szpontlogin",
                                                "usr/bin/szpontdesktop"};
         static const char *const libraries[] = {"usr/lib/libX11.so.6", "usr/lib/libXfont2.so.2",
+                                                "usr/lib/libxcb.so.1", "usr/lib/libXau.so.6", "usr/lib/libXdmcp.so.6",
                                                 "usr/lib/libszpontui.so.1", "usr/lib/libstdc++.so.6"};
         if (!lookup(m, m->count, "usr/bin/startx") && !lookup(m, m->count, "usr/bin/Xorg"))
             fprintf(stderr, "szpontinstall: desktop profile unavailable; use the full ISO\n");

@@ -44,6 +44,8 @@ typedef struct process {
     pid_t pgid;
     pid_t sid;
     pid_t terminal_scope, login_scope;
+    pid_t supervisor;
+    bool supervises_children;
     /* Sticky publication barrier for scope revocation and group exit. */
     bool closing;
     bool has_ctty;
@@ -155,6 +157,7 @@ pid_t process_getpgid(pid_t pid);
 pid_t process_setsid(void);
 pid_t process_getsid(pid_t pid);
 int process_register_scope(bool terminal);
+int process_supervise_children(void);
 int process_revoke_scope(pid_t leader);
 
 int process_setgroups(size_t size, const gid_t *list);

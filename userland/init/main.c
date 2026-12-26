@@ -32,6 +32,7 @@
 #include <termios.h>
 #include <sys/kd.h>
 #include "../login_session.h"
+#include "../install_session.h"
 #include "../account_store.h"
 #include "../install_identity.h"
 #include "../install_library.h"
@@ -408,6 +409,7 @@ typedef struct session {
     time_t started;
     int respawn_count;
     bool is_desktop, running_desktop;
+    int resume;
     session_parent_t runtime;
     time_t retry_at;
     struct termios initial;
@@ -587,14 +589,17 @@ static pid_t start_session(session_t *sp) {
             "COLORTERM=truecolor",
             term_env,
             region.lang, region.layout, region.zone,
-            NULL, NULL, NULL, NULL
+            NULL, NULL, NULL, NULL, NULL
         };
-        size_t next = sizeof(envp) / sizeof(envp[0]) - 4;
+        size_t next = sizeof(envp) / sizeof(envp[0]) - 5;
         if (sp->runtime.inode) {
             envp[next++] = runtime_env;
             envp[next++] = inode_env;
         }
         if (policy == POLICY_LIVE) envp[next++] = "SZPONT_LIVE=1";
+        if (sp->is_desktop && sp->resume)
+            envp[next++] = sp->resume == INSTALL_SESSION_START && policy == POLICY_LIVE ?
+                           SESSION_RESUME "=install" : SESSION_RESUME "=login";
 
         const char *cmd_to_run = session_command(sp);
         if (policy == POLICY_INSTALLED) {
@@ -642,6 +647,7 @@ static pid_t start_session(session_t *sp) {
     }
 
     sp->pid = pid;
+    sp->resume = 0;
     sp->phase = SESSION_RUNNING;
     sp->running_desktop = sp->is_desktop;
     sp->started = session_time();
@@ -1016,7 +1022,11 @@ static init_state_t state_multi_user(void) {
         if (!(sp->flags & SE_ON)) continue;
         if (now - sp->started < GETTY_SPACING) ++sp->respawn_count;
         else sp->respawn_count = 0;
-        if (sp->running_desktop && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        if (sp->running_desktop && sp->is_desktop && WIFEXITED(status) &&
+            (WEXITSTATUS(status) == SESSION_ROTATE || WEXITSTATUS(status) == INSTALL_SESSION_START)) {
+            /* Only pass the intent through the revocation/cleanup barrier. */
+            sp->resume = WEXITSTATUS(status);
+        } else if (sp->running_desktop && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
             sp->is_desktop = false;
             printf("[INIT] Graphical session ended. Returning to %s on %s.\n", session_command(sp), sp->device);
         }

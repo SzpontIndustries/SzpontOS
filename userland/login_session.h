@@ -4,6 +4,7 @@
 #include "session_settings.h"
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <grp.h>
 #include <linux/szpont_session.h>
 #include <pwd.h>
@@ -17,6 +18,9 @@
 #define SESSION_INODE "SZPONT_SESSION_INODE"
 #define SESSION_PREFIX "/run/szpont-"
 #define SESSION_TEXT_CONSOLE 42
+#define SESSION_ROTATE 43
+#define SESSION_RESUME "SZPONT_GREETER_RESUME"
+#define XAUTH_FILE "/Xauthority"
 
 typedef struct {
     char path[64];
@@ -135,7 +139,10 @@ static inline int cleanup_batch(session_parent_t *parent, bool final, bool stand
         if (!found) return final ? rmdir(parent->path) : chmod(parent->path, 0711);
         if (!S_ISDIR(st.st_mode)) { errno = EACCES; return -1; }
         const char *name = path + strlen(parent->path) + 1;
-        if (*name == '.') {
+        if (!strcmp(name, "x11")) {
+            /* The server's private directory is not a login scope. */
+            if (st.st_uid || st.st_gid) { errno = EACCES; return -1; }
+        } else if (*name == '.') {
             snprintf(work, sizeof(work), ".%lu", (unsigned long)st.st_ino);
             if (strcmp(work, name)) { errno = EACCES; return -1; }
         } else {
@@ -190,6 +197,62 @@ static inline bool login_home_valid(const struct passwd *pw) {
            (st.st_mode & 0722) == 0700 && st.st_uid == pw->pw_uid && st.st_gid == pw->pw_gid;
 }
 
+/* Xau wire format: big-endian FamilyLocal (256), hostname, display 0,
+ * protocol and 128-bit cookie. Never match a remote display numbered 0. */
+typedef struct { unsigned char bytes[320]; size_t length; } xauth_record_t;
+
+static inline int authority_header(xauth_record_t *record) {
+    static const unsigned char fields[] = {0, 1, '0', 0, 18,
+        'M','I','T','-','M','A','G','I','C','-','C','O','O','K','I','E','-','1', 0, 16};
+    char host[256];
+    if (gethostname(host, sizeof(host)) || !*host) return -1;
+    size_t n = strlen(host);
+    record->bytes[0] = 1;
+    record->bytes[1] = record->bytes[2] = 0;
+    record->bytes[3] = (unsigned char)n;
+    memcpy(record->bytes + 4, host, n);
+    memcpy(record->bytes + 4 + n, fields, sizeof(fields));
+    record->length = 4 + n + sizeof(fields) + 16;
+    return 0;
+}
+
+static inline bool valid_authority(const struct stat *st, uid_t uid, gid_t gid, size_t length) {
+    return S_ISREG(st->st_mode) && (st->st_mode & 07777) == 0600 &&
+           st->st_uid == uid && st->st_gid == gid && st->st_size == (off_t)length;
+}
+
+/* Publish only inside a fresh, still supervisor-owned private directory. */
+static inline int publish_authority(const char *path, const xauth_record_t *record, uid_t uid, gid_t gid) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    struct stat st;
+    bool failed = write(fd, record->bytes, record->length) != (ssize_t)record->length ||
+                  ((uid != geteuid() || gid != getegid()) && fchown(fd, uid, gid)) ||
+                  fstat(fd, &st) || !valid_authority(&st, uid, gid, record->length);
+    if (close(fd) || failed) { unlink(path); errno = EIO; return -1; }
+    return 0;
+}
+
+static inline int handoff_authority(const session_parent_t *parent, const char *dst, uid_t uid, gid_t gid) {
+    char src[96];
+    ino_t inode = 0;
+    snprintf(src, sizeof(src), "%s/x11", parent->path);
+    if (check_runtime(src, 0, 0, &inode)) return -1;
+    strcat(src, XAUTH_FILE);
+    if (!getenv("XAUTHORITY") || strcmp(getenv("XAUTHORITY"), src)) { errno = EACCES; return -1; }
+    int fd = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    xauth_record_t record;
+    unsigned char header[sizeof(record.bytes)];
+    bool failed = authority_header(&record) || fstat(fd, &st) || !valid_authority(&st, 0, 0, record.length) ||
+                  read(fd, header, record.length - 16) != (ssize_t)record.length - 16 ||
+                  memcmp(record.bytes, header, record.length - 16) ||
+                  read(fd, record.bytes + record.length - 16, 16) != 16;
+    if (close(fd) || failed) { errno = EACCES; return -1; }
+    return publish_authority(dst, &record, uid, gid);
+}
+
 /* Called only in the process about to exec. The CLI already owns its tty;
  * the desktop must detach from the display manager's controlling terminal. */
 static inline int prepare_login_session(const struct passwd *pw, const session_parent_t *parent,
@@ -211,7 +274,10 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
     snprintf(pending, sizeof(pending), "%s/%d", parent->path, getpid());
     if (mkdir(pending, 0700) || check_runtime(pending, 0, 0, &inode)) return -1;
     snprintf(runtime, sizeof(runtime), "%s-%lu", pending, (unsigned long)inode);
+    char authority[160];
+    snprintf(authority, sizeof(authority), "%s" XAUTH_FILE, runtime);
     if (rename(pending, runtime) || check_runtime(runtime, 0, 0, &inode) ||
+        (desktop && handoff_authority(parent, authority, pw->pw_uid, pw->pw_gid)) ||
         chown(runtime, pw->pw_uid, pw->pw_gid) || check_runtime(runtime, pw->pw_uid, pw->pw_gid, &inode))
         return -1;
     signal(SIGTTIN, SIG_DFL);
@@ -245,7 +311,8 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
         setenv("ENV", "/etc/shrc", 1) || setenv("TERM", "xterm-256color", 0) ||
         setenv("COLORTERM", "truecolor", 1) || setenv("XDG_SESSION_TYPE", desktop ? "x11" : "tty", 1)) return -1;
     if (setenv("XDG_RUNTIME_DIR", runtime, 1)) return -1;
-    if (desktop && (setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
+    if (desktop && (access(authority, R_OK) || setenv("XAUTHORITY", authority, 1) ||
+                    setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
                     (live && setenv("SZPONT_LIVE_INSTALLER", "1", 1)))) return -1;
     return 0;
 }

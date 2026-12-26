@@ -27,10 +27,5 @@ $(TARGET): $(OBJS) $(CRT0_O) $(LIBC_SO) $(LIBM_SO) | $(ROOTFS_DIR)
 	    -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -ldrm -lpixman-1 -lm -lc -o $@
 	@chmod +x $@
 	@ln -sf /usr/bin/SzpontX11 $(ROOTFS_DIR)/bin/SzpontX11
-	@if [ ! -f $(ROOTFS_DIR)/usr/bin/Xorg ]; then ln -sf SzpontX11 $(ROOTFS_DIR)/usr/bin/Xorg; ln -sf /usr/bin/Xorg $(ROOTFS_DIR)/bin/Xorg; fi
-	@if [ ! -f $(ROOTFS_DIR)/usr/bin/X ]; then ln -sf SzpontX11 $(ROOTFS_DIR)/usr/bin/X; ln -sf /usr/bin/X $(ROOTFS_DIR)/bin/X; fi
 
 $(ROOTFS_DIR)/bin/SzpontX11: $(TARGET)
-$(ROOTFS_DIR)/usr/bin/Xorg: $(TARGET)
-$(ROOTFS_DIR)/bin/Xorg: $(TARGET)
-$(ROOTFS_DIR)/bin/X: $(TARGET)

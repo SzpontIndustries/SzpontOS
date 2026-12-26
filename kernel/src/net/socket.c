@@ -550,6 +550,20 @@ int sys_socket(int domain, int type, int protocol) {
     return fd;
 }
 
+static struct ucred_k current_cred(void) {
+    process_t *p = sched_get_current_process();
+    return (struct ucred_k){p->pid, p->euid, p->egid};
+}
+
+static int unix_address(struct sockaddr_un *un, const struct sockaddr *addr, uint32_t len) {
+    if (len > sizeof(*un) || len <= sizeof(un->sun_family)) return -22;
+    memset(un, 0, sizeof(*un));
+    if (!copy_from_user(un, (uintptr_t)addr, len)) return -14;
+    if (un->sun_family != AF_UNIX || !un->sun_path[0] ||
+        strnlen(un->sun_path, sizeof(un->sun_path)) == sizeof(un->sun_path)) return -22;
+    return 0;
+}
+
 int sys_bind(int fd, const struct sockaddr *addr, uint32_t addrlen) {
     socket_t *sock = get_socket_from_fd(fd);
     if (!sock || !addr || addrlen < sizeof(struct sockaddr))
@@ -562,9 +576,20 @@ int sys_bind(int fd, const struct sockaddr *addr, uint32_t addrlen) {
         sock->state = SS_BIND;
         return 0;
     } else if (sock->domain == AF_UNIX) {
-        const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
-        strncpy(sock->unix_path, un->sun_path, sizeof(sock->unix_path) - 1);
+        struct sockaddr_un un;
+        int err = unix_address(&un, addr, addrlen);
+        if (err) return err;
+        spinlock_acquire(&g_socket_list_lock);
+        for (socket_t *it = g_socket_list; it; it = it->next) {
+            if (it->domain == AF_UNIX && (it->state == SS_BIND || it->state == SS_LISTENING) &&
+                !strcmp(it->unix_path, un.sun_path)) {
+                spinlock_release(&g_socket_list_lock);
+                return -98;
+            }
+        }
+        strcpy(sock->unix_path, un.sun_path);
         sock->state = SS_BIND;
+        spinlock_release(&g_socket_list_lock);
         return 0;
     }
 
@@ -576,11 +601,17 @@ int sys_listen(int fd, int backlog) {
     if (!sock || sock->type != SOCK_STREAM)
         return -1;
 
+    if (sock->domain == AF_UNIX) {
+        if (sock->state != SS_BIND && sock->state != SS_LISTENING) return -22;
+        sock->listener_cred = current_cred();
+    }
     sock->backlog = backlog > 0 ? backlog : 5;
     sock->state = SS_LISTENING;
     sock->tcp_state = TCP_STATE_LISTEN;
     return 0;
 }
+
+static void socket_close_fd(int fd);
 
 int sys_accept(int fd, struct sockaddr *addr, uint32_t *addrlen) {
     socket_t *sock = get_socket_from_fd(fd);
@@ -679,19 +710,9 @@ int sys_accept(int fd, struct sockaddr *addr, uint32_t *addrlen) {
 
     proc->fds[new_fd] = fdesc;
 
-    if (addr && addrlen) {
-        if (child->domain == AF_UNIX && *addrlen >= sizeof(struct sockaddr_un)) {
-            struct sockaddr_un *un = (struct sockaddr_un *)addr;
-            un->sun_family = AF_UNIX;
-            strncpy(un->sun_path, child->unix_path, sizeof(un->sun_path) - 1);
-            *addrlen = sizeof(struct sockaddr_un);
-        } else if (child->domain == AF_INET && *addrlen >= sizeof(struct sockaddr_in)) {
-            struct sockaddr_in *in = (struct sockaddr_in *)addr;
-            in->sin_family = AF_INET;
-            in->sin_addr.s_addr = child->remote_ip;
-            in->sin_port = htons(child->remote_port);
-            *addrlen = sizeof(struct sockaddr_in);
-        }
+    if (addr) {
+        int err = sys_getpeername(new_fd, addr, addrlen);
+        if (err) { socket_close_fd(new_fd); return err; }
     }
 
     return new_fd;
@@ -761,12 +782,13 @@ int sys_connect(int fd, const struct sockaddr *addr, uint32_t addrlen) {
         sock->state = SS_CONNECTED;
         return 0;
     } else if (sock->domain == AF_UNIX) {
-        const struct sockaddr_un *un = (const struct sockaddr_un *)addr;
-        klog_info("NET: sys_connect AF_UNIX target path '%s'", un->sun_path);
+        struct sockaddr_un un;
+        int err = unix_address(&un, addr, addrlen);
+        if (err) return err;
         socket_t *listener = NULL;
         spinlock_acquire(&g_socket_list_lock);
         for (socket_t *cur = g_socket_list; cur != NULL; cur = cur->next) {
-            if (cur->domain == AF_UNIX && cur->state == SS_LISTENING && strcmp(cur->unix_path, un->sun_path) == 0) {
+            if (cur->domain == AF_UNIX && cur->state == SS_LISTENING && strcmp(cur->unix_path, un.sun_path) == 0) {
                 listener = cur;
                 break;
             }
@@ -779,7 +801,11 @@ int sys_connect(int fd, const struct sockaddr *addr, uint32_t addrlen) {
                 sock->peer = child;
                 child->state = SS_CONNECTED;
                 sock->state = SS_CONNECTED;
-                child->unix_path[0] = '\0'; /* Connected client socket does not listen */
+                strcpy(child->unix_path, listener->unix_path);
+                strcpy(child->unix_remote, sock->unix_path);
+                strcpy(sock->unix_remote, listener->unix_path);
+                child->peer_cred = current_cred();
+                sock->peer_cred = listener->listener_cred;
 
                 spinlock_acquire(&listener->lock);
                 if (listener->accept_count < 16) {
@@ -796,8 +822,7 @@ int sys_connect(int fd, const struct sockaddr *addr, uint32_t addrlen) {
             }
         }
         spinlock_release(&g_socket_list_lock);
-        klog_info("NET: AF_UNIX connect target '%s' not found or not listening in g_socket_list!", un->sun_path);
-        return -1;
+        return -111;
     }
 
     return -1;
@@ -1142,36 +1167,34 @@ int sys_shutdown(int fd, int how) {
     return 0;
 }
 
-int sys_getsockname(int fd, struct sockaddr *addr, uint32_t *addrlen) {
+static int socket_address(int fd, struct sockaddr *addr, uint32_t *addrlen, bool peer) {
     socket_t *sock = get_socket_from_fd(fd);
-    if (!sock || !addr || !addrlen)
-        return -1;
+    if (!sock) return -9;
+    uint32_t cap, len;
+    if (!copy_from_user(&cap, (uintptr_t)addrlen, sizeof(cap))) return -14;
+    union { struct sockaddr_in in; struct sockaddr_un un; } name = {0};
+    if (sock->domain == AF_UNIX) {
+        if (peer && !sock->peer_cred.pid) return -107;
+        name.un.sun_family = AF_UNIX;
+        strcpy(name.un.sun_path, peer ? sock->unix_remote : sock->unix_path);
+        len = sizeof(name.un.sun_family);
+        if (*name.un.sun_path) len += strlen(name.un.sun_path) + 1;
+    } else if (sock->domain == AF_INET) {
+        name.in.sin_family = AF_INET;
+        name.in.sin_addr.s_addr = peer ? sock->remote_ip : sock->local_ip;
+        name.in.sin_port = htons(peer ? sock->remote_port : sock->local_port);
+        len = sizeof(name.in);
+    } else return -97;
+    if (cap && !copy_to_user((uintptr_t)addr, &name, cap < len ? cap : len)) return -14;
+    return copy_to_user((uintptr_t)addrlen, &len, sizeof(len)) ? 0 : -14;
+}
 
-    if (sock->domain == AF_INET && *addrlen >= sizeof(struct sockaddr_in)) {
-        struct sockaddr_in *in = (struct sockaddr_in *)addr;
-        in->sin_family = AF_INET;
-        in->sin_addr.s_addr = sock->local_ip;
-        in->sin_port = htons(sock->local_port);
-        *addrlen = sizeof(struct sockaddr_in);
-        return 0;
-    }
-    return 0;
+int sys_getsockname(int fd, struct sockaddr *addr, uint32_t *addrlen) {
+    return socket_address(fd, addr, addrlen, false);
 }
 
 int sys_getpeername(int fd, struct sockaddr *addr, uint32_t *addrlen) {
-    socket_t *sock = get_socket_from_fd(fd);
-    if (!sock || !addr || !addrlen)
-        return -1;
-
-    if (sock->domain == AF_INET && *addrlen >= sizeof(struct sockaddr_in)) {
-        struct sockaddr_in *in = (struct sockaddr_in *)addr;
-        in->sin_family = AF_INET;
-        in->sin_addr.s_addr = sock->remote_ip;
-        in->sin_port = htons(sock->remote_port);
-        *addrlen = sizeof(struct sockaddr_in);
-        return 0;
-    }
-    return -1;
+    return socket_address(fd, addr, addrlen, true);
 }
 
 int sys_setsockopt(int fd, int level, int optname, const void *optval, uint32_t optlen) {
@@ -1447,11 +1470,8 @@ int sys_getsockopt(int fd, int level, int optname, void *optval, uint32_t *optle
             out_len = sizeof(struct linger_k);
             break;
         case SO_PEERCRED: {
-            struct ucred_k ucred;
-            process_t *curr = sched_get_current_process();
-            ucred.pid = curr ? curr->pid : 1;
-            ucred.uid = curr ? curr->uid : 0;
-            ucred.gid = curr ? curr->gid : 0;
+            if (sock->domain != AF_UNIX || !sock->peer_cred.pid) return -107;
+            struct ucred_k ucred = sock->peer_cred;
             memcpy(kout, &ucred, sizeof(ucred));
             out_len = sizeof(ucred);
             break;
@@ -1618,6 +1638,7 @@ int sys_socketpair(int domain, int type, int protocol, int sv[2]) {
 
     s1->peer = s2;
     s2->peer = s1;
+    s1->peer_cred = s2->peer_cred = current_cred();
     s1->state = SS_CONNECTED;
     s2->state = SS_CONNECTED;
 

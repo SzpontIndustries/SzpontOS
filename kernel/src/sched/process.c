@@ -33,7 +33,7 @@ typedef struct scope_wait {
 static LIST_HEAD(g_scope_waits);
 
 static bool in_scope(process_t *p, pid_t leader) {
-    return p->terminal_scope == leader || p->login_scope == leader;
+    return p->terminal_scope == leader || p->login_scope == leader || p->supervisor == leader;
 }
 
 static process_t *find_locked(pid_t pid) {
@@ -246,6 +246,7 @@ bool process_publish_child(process_t *parent, process_t *child, thread_t *first)
         child->ppid = parent->pid;
         child->terminal_scope = parent->terminal_scope;
         child->login_scope = parent->login_scope;
+        child->supervisor = parent->supervises_children ? parent->pid : parent->supervisor;
         list_add_tail(&child->threads, &first->proc_node);
         list_add_tail(&g_process_list, &child->proc_list_node);
         sched_add_thread(first);
@@ -632,6 +633,13 @@ void process_exit(int exit_code) {
 
 static void finish_exit(process_t *proc, thread_t *curr) {
     spinlock_acquire(&g_process_lock);
+    if (proc->supervises_children) {
+        list_node_t *pos;
+        list_for_each(pos, &g_process_list) {
+            process_t *child = list_entry(pos, process_t, proc_list_node);
+            if (child->supervisor == proc->pid) request_exit_locked(child, 128 + SIGKILL, SIGKILL);
+        }
+    }
     if (g_foreground_proc == proc) {
         g_foreground_proc = NULL;
     }
@@ -1190,6 +1198,16 @@ int process_tgkill(pid_t tgid, tid_t tid, int sig) {
     else wait_queue_wake_all(&target_proc->wait_child);
     spinlock_release(&g_process_lock);
     return 0;
+}
+
+int process_supervise_children(void) {
+    process_t *p = sched_get_current_process();
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_process_lock, &flags);
+    bool allowed = p->pid > 1 && !p->closing && !p->supervisor && !in_scope(p, p->pid);
+    if (allowed) p->supervises_children = true;
+    spinlock_release_irqrestore(&g_process_lock, flags);
+    return allowed ? 0 : -1;
 }
 
 int process_register_scope(bool terminal) {

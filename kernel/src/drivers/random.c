@@ -14,12 +14,12 @@
 #include <kernel/kprint.h>
 #include <kernel/string.h>
 
-static uint64_t s[4];
+static uint32_t key[8];
 static spinlock_t g_random_lock = SPINLOCK_INIT;
 static bool g_random_initialized = false;
 
-static inline uint64_t rotl(const uint64_t x, int k) {
-    return (x << k) | (x >> (64 - k));
+static inline uint32_t rotl(uint32_t x, unsigned k) {
+    return (x << k) | (x >> (32 - k));
 }
 
 static inline uint64_t rdtsc_pure(void) {
@@ -28,37 +28,44 @@ static inline uint64_t rdtsc_pure(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
-static uint64_t splitmix64(uint64_t *state) {
-    uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
-    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-    return z ^ (z >> 31);
+static inline void quarter(uint32_t *x, unsigned a, unsigned b, unsigned c, unsigned d) {
+    x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 16);
+    x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 12);
+    x[a] += x[b]; x[d] = rotl(x[d] ^ x[a], 8);
+    x[c] += x[d]; x[b] = rotl(x[b] ^ x[c], 7);
+}
+
+/* ChaCha20 fast key erasure: keep the first half as the next key, never
+ * expose it as output. Caller holds the lock or is bootstrapping the RNG. */
+static void generate(uint64_t input, void *out, size_t len) {
+    uint64_t stamp = rdtsc_pure();
+    uint32_t state[16] = {0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+                          [12] = input, input >> 32, stamp, stamp >> 32};
+    memcpy(state + 4, key, sizeof(key));
+    uint32_t x[16];
+    memcpy(x, state, sizeof(x));
+    for (int round = 0; round < 10; ++round) {
+        quarter(x, 0, 4, 8, 12); quarter(x, 1, 5, 9, 13);
+        quarter(x, 2, 6, 10, 14); quarter(x, 3, 7, 11, 15);
+        quarter(x, 0, 5, 10, 15); quarter(x, 1, 6, 11, 12);
+        quarter(x, 2, 7, 8, 13); quarter(x, 3, 4, 9, 14);
+    }
+    for (int i = 0; i < 16; ++i) x[i] += state[i];
+    memcpy(key, x, sizeof(key));
+    if (len) memcpy(out, x + 8, len);
+    memset(state, 0, sizeof(state));
+    memset(x, 0, sizeof(x));
 }
 
 void random_add_entropy(uint64_t data) {
     spinlock_acquire(&g_random_lock);
-    s[0] ^= data ^ rdtsc_pure();
-    s[1] ^= rotl(data, 19);
-    s[2] ^= (uint64_t)pit_get_ticks();
-    s[3] ^= rotl(data, 37);
+    generate(data, NULL, 0);
     spinlock_release(&g_random_lock);
 }
 
 uint64_t random_get_u64(void) {
-    spinlock_acquire(&g_random_lock);
-    const uint64_t result = rotl(s[1] * 5, 7) * 9;
-    const uint64_t t = s[1] << 17;
-
-    s[2] ^= s[0];
-    s[3] ^= s[1];
-    s[1] ^= s[2];
-    s[0] ^= s[3];
-    s[2] ^= t;
-    s[3] = rotl(s[3], 45);
-
-    /* Mix in continuous TSC entropy */
-    s[0] ^= rdtsc_pure();
-    spinlock_release(&g_random_lock);
+    uint64_t result = 0;
+    random_get_bytes(&result, sizeof(result));
     return result;
 }
 
@@ -67,21 +74,17 @@ uint32_t random_get_u32(void) {
 }
 
 size_t random_get_bytes(void *buf, size_t len) {
-    if (!buf || len == 0)
+    if (!g_random_initialized || !buf || len == 0)
         return 0;
     uint8_t *p = (uint8_t *)buf;
     size_t i = 0;
 
-    while (i + 8 <= len) {
-        uint64_t val = random_get_u64();
-        memcpy(p + i, &val, 8);
-        i += 8;
-    }
-
-    if (i < len) {
-        uint64_t val = random_get_u64();
-        memcpy(p + i, &val, len - i);
-        i = len;
+    while (i < len) {
+        size_t n = len - i < 32 ? len - i : 32;
+        spinlock_acquire(&g_random_lock);
+        generate(0, p + i, n);
+        spinlock_release(&g_random_lock);
+        i += n;
     }
 
     return len;
@@ -114,11 +117,24 @@ void random_init(void) {
     if (g_random_initialized)
         return;
 
-    uint64_t seed = rdtsc_pure() ^ ((uint64_t)rtc_get_current_epoch() << 32) ^ (uint64_t)&g_random_ops;
-    s[0] = splitmix64(&seed);
-    s[1] = splitmix64(&seed);
-    s[2] = splitmix64(&seed);
-    s[3] = splitmix64(&seed);
+    generate(rtc_get_current_epoch(), NULL, 0);
+    uint32_t a, b, c, d;
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1), "c"(0));
+    if (c & (1u << 30)) {
+        for (int i = 0; i < 8; ++i) {
+            uint64_t word;
+            unsigned char ok;
+            __asm__ volatile("rdrand %0; setc %1" : "=r"(word), "=qm"(ok) :: "cc");
+            if (ok) generate(word, NULL, 0);
+        }
+    }
+    /* Include timing jitter from serializing CPU operations on virtual CPUs
+     * without hardware RNG support. Mix each sample before taking the next. */
+    for (int i = 0; i < 512; ++i) {
+        uint64_t start = rdtsc_pure();
+        __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0), "c"(0));
+        generate(rdtsc_pure() - start, NULL, 0);
+    }
 
     g_random_initialized = true;
 
