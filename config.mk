@@ -181,7 +181,12 @@ LIBSTDCXX_SO := $(ROOTFS_DIR)/usr/lib/libstdc++.so
 LIBSTDCXX_A  := $(SYSROOT_DIR)/usr/lib/libstdc++.a
 
 # Third-party Ports Targets
+HOSTCC              ?= cc
+NCURSES_HOST_DIR    := $(BUILD_DIR)/third_party/ncurses-host
+NCURSES_TIC         := $(NCURSES_HOST_DIR)/progs/tic
+NCURSES_INFOCMP     := $(NCURSES_HOST_DIR)/progs/infocmp
 NCURSES_BUILD_DIR   := $(BUILD_DIR)/third_party/ncursesw
+NCURSES_TERMINFO    := $(NCURSES_BUILD_DIR)/terminfo
 NCURSESW_SONAME     := libncursesw.so.6
 LIBNCURSESW_SO      := $(SYSROOT_DIR)/usr/lib/libncursesw.so
 NCURSESW_RUNTIME    := $(ROOTFS_DIR)/usr/lib/$(NCURSESW_SONAME)

@@ -1,36 +1,40 @@
 #!/usr/bin/env python3
-"""
-Generator pliku fallback.c dla GNU Ncurses w SzpontOS.
-Używa systemowego narzędzia infocmp do wygenerowania wbudowanych definicji terminali
-(xterm, xterm-256color, vt100, vt220, linux, ansi, screen, tmux, rxvt, unknown)
-bez potrzeby posiadania zewnętrznej bazy terminfo na dysku.
-"""
+"""Validate the freshly compiled SzpontOS terminfo database and emit fallback.c."""
 
 import sys
 import subprocess
 import os
 import re
 
-TERMS = ["xterm", "xterm-256color", "vt100", "vt220", "linux", "ansi", "screen", "tmux", "rxvt", "unknown"]
+def generate_fallback_c(infocmp, database, terms):
+    output_path = os.path.join(database, "fallback.c")
 
-def generate_fallback_c(output_path):
-    print(f"[*] Generowanie fallback.c do: {output_path} dla terminali: {', '.join(TERMS)}")
-    
+    def dump(term, *options):
+        # -A reads the exact file, without falling through to host search paths.
+        return subprocess.check_output([infocmp, "-A", database, *options, term], text=True)
+
+    entry = dump("xterm-256color", "-1", "-x")
+    for name, expected in (("colors", 256), ("pairs", 65536)):
+        match = re.search(rf"^\s*{name}#(0x[0-9a-fA-F]+|[0-9]+),", entry, re.MULTILINE)
+        if not match or int(match[1], 0) != expected:
+            sys.exit(f"{database}: xterm-256color requires {name}#{expected}")
+    if not re.search(r"^\s*XM=.+,", entry, re.MULTILINE):
+        sys.exit(f"{database}: xterm-256color missing extended XM capability")
+
     entries_E = []
     entries_e = []
-    valid_terms = []
 
-    for term in TERMS:
+    for term in terms:
         try:
-            res_E = subprocess.run(["infocmp", "-E", term], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
-            res_e = subprocess.run(["infocmp", "-e", term], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, text=True)
+            res_E = dump(term, "-E")
+            res_e = dump(term, "-e")
             
             # Host infocmp can emit short even for xterm's 65536 pairs.
             # Only change the array declaration, never capability strings.
             clean_E, count = re.subn(
                 r"^static\s+(?:short|int|NCURSES_INT2)\s+(\w+_number_data\[)",
-                r"static NCURSES_INT2 \1", res_E.stdout, flags=re.MULTILINE)
-            if count != 1 or not res_e.stdout.strip():
+                r"static NCURSES_INT2 \1", res_E, flags=re.MULTILINE)
+            if count != 1 or not res_e.strip():
                 raise ValueError("nieznany format infocmp")
             for kind, size in (("bool", "BOOLCOUNT"), ("number", "NUMCOUNT"), ("string", "STRCOUNT")):
                 match = re.search(rf"\b(\w+_{kind}_data)\[\]", clean_E)
@@ -40,15 +44,11 @@ def generate_fallback_c(output_path):
                 clean_E += (f'\n_Static_assert(sizeof({array}) / sizeof({array}[0]) == {size}, '
                             f'"incompatible infocmp: {array}");\n')
             entries_E.append((term, clean_E))
-            entries_e.append((term, res_e.stdout))
-            valid_terms.append(term)
+            entries_e.append((term, res_e))
             print(f"  + Wygenerowano wpis dla: {term}")
-        except (subprocess.CalledProcessError, ValueError) as e:
-            if term == "xterm-256color":
-                sys.exit(f"[!] Wymagany wpis terminfo xterm-256color: {e}")
-            print(f"  - Ostrzeżenie: Nie udało się pobrać definicji dla '{term}': {e}", file=sys.stderr)
+        except ValueError as e:
+            sys.exit(f"{database}: {term}: {e}")
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
     with open(output_path, "w") as f:
         f.write("/* Wygenerowano automatycznie dla SzpontOS ncurses */\n")
         f.write("#include <curses.priv.h>\n")
@@ -61,7 +61,7 @@ def generate_fallback_c(output_path):
             f.write(code)
             f.write("\n\n")
 
-        f.write(f"static const TERMTYPE2 fallbacks[{len(valid_terms)}] =\n{{\n")
+        f.write(f"static const TERMTYPE2 fallbacks[{len(terms)}] =\n{{\n")
         for i, (term, code) in enumerate(entries_e):
             comma = "," if i > 0 else " "
             f.write(f"\t{comma} /* {term} */\n")
@@ -105,5 +105,9 @@ _nc_fallback (const char *name)
     print(f"[OK] Wygenerowano pomyślnie {output_path} ({os.path.getsize(output_path)} bajtów).")
 
 if __name__ == "__main__":
-    out = sys.argv[1] if len(sys.argv) > 1 else "build/third_party/ncurses/ncurses/fallback.c"
-    generate_fallback_c(out)
+    if len(sys.argv) != 4:
+        sys.exit(f"usage: {sys.argv[0]} INFOCMP TERMINFO_DIR TERM[,TERM...]")
+    try:
+        generate_fallback_c(sys.argv[1], sys.argv[2], sys.argv[3].split(","))
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"[ERR] {error}")

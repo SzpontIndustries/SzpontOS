@@ -110,6 +110,37 @@ $(LIBSTDCXX_A): $(LIBSTDCXX_SO)
 # ==============================================================================
 # GNU Ncurses (Cross-compiled via original Autotools)
 # ==============================================================================
+# ABI 6 wide + extended colors selects 32-bit capability numbers (pairs#65536).
+NCURSES_ABI_FLAGS := --enable-widec --enable-ext-colors --enable-tcap-names --with-abi-version=6
+NCURSES_HOST_STAMP := $(NCURSES_HOST_DIR)/.tools
+NCURSES_HOST_INPUTS := $(shell find third_party/ncurses/include third_party/ncurses/ncurses third_party/ncurses/progs -type f 2>/dev/null)
+
+# Reconfigure in isolation after compiler changes or an interrupted native build.
+.PHONY: ncurses-host-check
+$(NCURSES_HOST_DIR)/.compiler: ncurses-host-check
+	@mkdir -p "$(@D)"
+	@set -e; tmp="$@.$$$$"; trap 'rm -f "$$tmp"' EXIT; \
+	{ command -v $(firstword $(HOSTCC)); printf '%s\n' "$(HOSTCC)" "$(NCURSES_ABI_FLAGS)"; } > "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@" || ! test -x "$(NCURSES_TIC)" || ! test -x "$(NCURSES_INFOCMP)"; then \
+	    mv "$$tmp" "$@"; \
+	fi
+
+$(NCURSES_HOST_STAMP): third_party/ncurses/configure third_party/ncurses/config.guess \
+        $(NCURSES_HOST_INPUTS) config.mk mk/third_party.mk $(NCURSES_HOST_DIR)/.compiler
+	@echo "  [HOST-NCURSES] Building native tic and infocmp with $(HOSTCC)"
+	@rm -f "$@"
+	@cd "$(NCURSES_HOST_DIR)" && rm -rf objects lib include ncurses progs && \
+	CC="$(HOSTCC)" CPP="$(HOSTCC) -E" CFLAGS=-O2 CPPFLAGS= LDFLAGS= LIBS= \
+	    "$(ROOT_DIR)/third_party/ncurses/configure" $(NCURSES_ABI_FLAGS) \
+	    --without-shared --with-normal --without-debug --without-ada --without-cxx \
+	    --without-tests --without-manpages --without-gpm --without-sysmouse \
+	    --without-fallbacks --disable-home-terminfo --disable-db-install
+	@$(MAKE) -j$(JOBS) -C $(NCURSES_HOST_DIR)/include all
+	@$(MAKE) -j$(JOBS) -C $(NCURSES_HOST_DIR)/ncurses all
+	@$(MAKE) -j$(JOBS) -C $(NCURSES_HOST_DIR)/progs sources
+	@$(MAKE) -j$(JOBS) -C $(NCURSES_HOST_DIR)/progs tic infocmp
+	@$(NCURSES_TIC) -V && $(NCURSES_INFOCMP) -V && touch "$@"
+
 $(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure third_party/ncurses/config.guess $(PORT_ABI) $(PORT_TOOLCHAIN) $(SYSROOT_STAMP) | $(NCURSES_BUILD_DIR)
 	@echo "  [CONF-NCURSES] Konfiguracja GNU Ncurses (Autotools cross-compile)..."
 	@set -e; \
@@ -138,7 +169,7 @@ $(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure third_party/ncurses
 	    --without-fallbacks \
 	    --enable-database --with-default-terminfo-dir=/usr/share/terminfo \
 	    --disable-home-terminfo \
-	    --enable-widec --enable-ext-colors --with-abi-version=6 \
+	    $(NCURSES_ABI_FLAGS) --enable-mixed-case \
 	    --with-shared --without-normal --with-shlib-version=abi \
 	    --with-system-type=linux-gnu \
 	    CC="$(PORT_CC)" \
@@ -163,14 +194,35 @@ $(NCURSES_BUILD_DIR):
 
 # infocmp -E omits extended capabilities (notably XM for SGR mouse mode).
 XTERM_INFO := $(ROOTFS_DIR)/usr/share/terminfo/x/xterm-256color
-$(XTERM_INFO): third_party/ncurses/misc/terminfo.src | $(ROOTFS_DIR) $(NCURSES_BUILD_DIR)
+NCURSES_TERMS := xterm,xterm-256color,vt100,vt220,linux,ansi,screen,tmux,rxvt,unknown
+NCURSES_DB := $(NCURSES_TERMINFO)/.ready
+$(NCURSES_DB): third_party/ncurses/misc/terminfo.src scripts/generate_ncurses_fallbacks.py \
+        $(NCURSES_HOST_STAMP) $(wildcard $(NCURSES_TIC) $(NCURSES_INFOCMP)) | $(NCURSES_BUILD_DIR)
+	@set -eu; export LC_ALL=C; \
+	db=$$(mktemp -d "$(NCURSES_TERMINFO).XXXXXX"); \
+	trap 'rm -rf "$$db"' EXIT; trap 'exit 1' HUP INT TERM; \
+	if ! "$(NCURSES_TIC)" -x -e "$(NCURSES_TERMS)" -o "$$db" "$<"; then \
+	    echo "[ERR] $(NCURSES_TIC): cannot compile $< into $$db" >&2; \
+	    ls -ld "$$db"; df -h "$$db"; exit 1; \
+	fi; \
+	python3 scripts/generate_ncurses_fallbacks.py "$(NCURSES_INFOCMP)" "$$db" "$(NCURSES_TERMS)"; \
+	touch "$$db/.ready"; \
+	rm -rf "$(NCURSES_TERMINFO)"; mv "$$db" "$(NCURSES_TERMINFO)"
+
+$(XTERM_INFO): $(NCURSES_DB) | $(ROOTFS_DIR)
 	@mkdir -p $(@D)
-	@tic -x -e xterm-256color -o $(NCURSES_BUILD_DIR)/terminfo $<
-	@cp $(NCURSES_BUILD_DIR)/terminfo/*/xterm-256color $@
+	@set -eu; tmp=$$(mktemp "$@.XXXXXX"); \
+	trap 'rm -f "$$tmp"' EXIT; trap 'exit 1' HUP INT TERM; \
+	for dir in x 78; do \
+	    entry="$(NCURSES_TERMINFO)/$$dir/$(@F)"; \
+	    if test -s "$$entry"; then \
+	        cp "$$entry" "$$tmp"; chmod 644 "$$tmp"; mv -f "$$tmp" "$@"; exit 0; \
+	    fi; \
+	done; echo "[ERR] Missing $(@F) in $(NCURSES_TERMINFO)/{x,78}" >&2; exit 1
 
 $(LIBNCURSESW_SO): $(NCURSES_BUILD_DIR)/Makefile scripts/generate_ncurses_fallbacks.py $(XTERM_INFO) | $(LIBC_SO)
 	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/include install.includes DESTDIR=$(SYSROOT_DIR)
-	@TERMINFO=$(ROOTFS_DIR)/usr/share/terminfo python3 scripts/generate_ncurses_fallbacks.py $(NCURSES_BUILD_DIR)/ncurses/fallback.c
+	@cp $(NCURSES_TERMINFO)/fallback.c $(NCURSES_BUILD_DIR)/ncurses/fallback.c
 	@$(MAKE) -j$(JOBS) -C $(NCURSES_BUILD_DIR)/ncurses \
 	    MK_SHARED_LIB='$(PORT_CC) -Wl,-shared -Wl,-soname,$(NCURSESW_SONAME),-z,defs -o $$@'
 	@cp $(NCURSES_BUILD_DIR)/lib/$(NCURSESW_SONAME) $(SYSROOT_DIR)/usr/lib/
@@ -1193,7 +1245,6 @@ libXxf86vm: $(ROOTFS_DIR)/usr/lib/libXxf86vm.so
 $(BUILD_DIR)/third_party/libXt:
 	@mkdir -p $@
 
-HOSTCC ?= cc
 $(BUILD_DIR)/third_party/libXt/makestrs: third_party/libXt/util/makestrs.c | $(BUILD_DIR)/third_party/libXt
 	@$(HOSTCC) $< -o $@
 
