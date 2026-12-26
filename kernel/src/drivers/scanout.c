@@ -153,14 +153,21 @@ bool scanout_begin_present(scanout_t *s, scanout_rect_t *rect, uint64_t *token) 
     s->in_flight = true;
     s->in_flight_present = (s->generation << 32) ^ s->next_present++;
     if (s->in_flight_present == 0) s->in_flight_present = (s->generation << 32) | 1;
-    if (token) *token = s->in_flight_present;
+    uint64_t present = s->in_flight_present;
+    uint64_t generation = s->generation;
     spinlock_release_irqrestore(&s->lock, flags);
     for (size_t row = rect->y; row < (size_t)rect->y + rect->height; ++row) {
-        size_t offset = row * s->width + rect->x;
         spinlock_acquire_irqsave(&s->lock, &flags);
+        /* A replacement can have a smaller stride and a different allocation. */
+        if (generation != s->generation || !s->in_flight || present != s->in_flight_present) {
+            spinlock_release_irqrestore(&s->lock, flags);
+            return false;
+        }
+        size_t offset = row * s->width + rect->x;
         memcpy(s->dma + offset, s->staging + offset, (size_t)rect->width * sizeof(uint32_t));
         spinlock_release_irqrestore(&s->lock, flags);
     }
+    if (token) *token = present;
     return true;
 }
 
@@ -205,5 +212,6 @@ void scanout_complete(scanout_t *s) {
     uint64_t flags;
     spinlock_acquire_irqsave(&s->lock, &flags);
     s->in_flight = false;
+    s->in_flight_present = 0;
     spinlock_release_irqrestore(&s->lock, flags);
 }
