@@ -70,6 +70,18 @@ private:
     void restore_location();
     void update_filter(const std::string &select_name = {}, bool preserve_view = false);
     struct Scan;
+    struct Search;
+    std::unique_ptr<Search> job_;
+    std::vector<FileItem> local_files_;
+    SzpontUI::TimerId search_timer_{};
+    unsigned long query_generation_{};
+    bool recursive_{}, search_pending_{};
+    std::string search_status_;
+    void toggle_search();
+    void restart_search();
+    void poll_search();
+    void stop_search();
+    void reveal_result();
     void finish_navigation(Scan &scan);
     std::unique_ptr<Scan> scan_;
     std::string pending_select_;
@@ -132,6 +144,8 @@ private:
     std::shared_ptr<FileList> list_{std::make_shared<FileList>()};
     std::shared_ptr<SzpontUI::TextBox> path_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
+    std::shared_ptr<SzpontUI::Button> recursive_btn_{std::make_shared<SzpontUI::Button>("Subfolders")};
+    std::shared_ptr<SzpontUI::Button> reveal_btn_{std::make_shared<SzpontUI::Button>("Show in folder")};
     std::shared_ptr<SzpontUI::TextBox> new_folder_name_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::Button> back_{std::make_shared<SzpontUI::Button>("Back")};
     std::shared_ptr<SzpontUI::Button> forward_{std::make_shared<SzpontUI::Button>("Next")};
