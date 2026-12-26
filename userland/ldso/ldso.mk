@@ -1,7 +1,7 @@
 LDSO_OBJ := $(BUILD_DIR)/userland/ldso
 LDSO_DIR := $(ROOT_DIR)/userland/ldso
 
-$(LDSO_OBJ)/entry.o: $(LDSO_DIR)/entry.asm
+$(LDSO_OBJ)/%.o: $(LDSO_DIR)/%.asm
 	@mkdir -p $(@D)
 	$(NASM) -f elf64 $< -o $@
 
@@ -11,7 +11,7 @@ $(LDSO_OBJ)/loader.o: $(LDSO_DIR)/loader.c $(LDSO_DIR)/cache.h $(LDSO_DIR)/ldso.
 
 -include $(LDSO_OBJ)/loader.d
 
-$(ROOTFS_DIR)$(LDSO_PATH): $(LDSO_OBJ)/entry.o $(LDSO_OBJ)/loader.o
+$(ROOTFS_DIR)$(LDSO_PATH): $(LDSO_OBJ)/entry.o $(LDSO_OBJ)/memory.o $(LDSO_OBJ)/loader.o
 	@mkdir -p $(@D)
 	$(LD) -shared -Bsymbolic -z defs -z now -z relro -z noexecstack -e _start -o $@ $^
 	@chmod 755 $@
