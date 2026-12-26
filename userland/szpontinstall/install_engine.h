@@ -107,8 +107,9 @@ typedef enum { RECORD_UNCHECKED, RECORD_EMPTY, RECORD_INVALID, RECORD_KEEP, RECO
 typedef struct {
     bool pending, legacy, interrupted_mount;
     unsigned count;
-    uint16_t entries[72];
-    char paths[1024];
+    /* Manifest indices below 32768, generated Xorg outputs above them. */
+    uint16_t entries[RUNTIME_MANIFEST_MAX + RUNTIME_XORG_COUNT];
+    install_config_t regional;
 } install_runtime_plan_t;
 
 struct install_recovery {
@@ -126,6 +127,10 @@ struct install_recovery {
     unsigned allowed;
     install_runtime_plan_t runtime;
 };
+
+/* Resolve compact IPC indices against the inspected ISO. Release with free(). */
+typedef char install_runtime_path_t[258];
+install_runtime_path_t *install_runtime_paths(const install_recovery_t *recovery);
 
 typedef struct {
     install_check_t status;

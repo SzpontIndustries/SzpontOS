@@ -44,6 +44,8 @@ bool install_gui_account(install_gui_controller_t *controller, const install_acc
  * rejection or cancellation, finish and retry with a new controller. */
 bool install_gui_install(install_gui_controller_t *controller, const char *confirmation, const char **error);
 int install_gui_fd(const install_gui_controller_t *controller);
+/* Borrowed until controller teardown; one path per approved replacement. */
+const char *install_gui_runtime_path(const install_gui_controller_t *controller, unsigned index);
 /* Read once on readiness. False means no complete update. A full pipe drops
  * whole intermediate updates without delaying installation or logging. After
  * closing the log the worker waits briefly for space for the final frame.

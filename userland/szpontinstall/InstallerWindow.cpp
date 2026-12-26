@@ -82,14 +82,10 @@ class InstallerWindow final : public Window {
         kept_accounts->set_visible((page == Confirm && reinstalling()) || runtime);
         if (runtime) {
             std::vector<ListEntry> rows;
-            std::string paths = progress.recovery.runtime.paths;
-            if (paths.empty()) rows.push_back({"Verification and cleanup only", {}, {}});
-            for (size_t start = 0; start < paths.size();) {
-                size_t end = paths.find(' ', start);
-                rows.push_back({"Replace " + paths.substr(start, end - start), {}, {}});
-                if (end == std::string::npos) break;
-                start = end + 1;
-            }
+            const auto &plan = progress.recovery.runtime;
+            if (!plan.count) rows.push_back({"Verification and cleanup only", {}, {}});
+            for (unsigned i = 0; i < plan.count; ++i)
+                rows.push_back({std::string("Replace ") + install_gui_runtime_path(controller, i), {}, {}});
             kept_accounts->set_entries(std::move(rows));
         }
         replace->set_visible(!existing() && page == Select && children_count > 0);

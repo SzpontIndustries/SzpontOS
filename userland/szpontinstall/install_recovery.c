@@ -79,6 +79,13 @@ install_operation_t install_recovery_operation(install_recovery_state_t state) {
     }
 }
 
+static bool same_runtime(const install_runtime_plan_t *a, const install_runtime_plan_t *b) {
+    return a->pending == b->pending && a->legacy == b->legacy && a->interrupted_mount == b->interrupted_mount &&
+           a->count == b->count && a->count <= RUNTIME_COUNT(a->entries) &&
+           !memcmp(a->entries, b->entries, a->count * sizeof(*a->entries)) &&
+           !memcmp(&a->regional, &b->regional, sizeof(a->regional));
+}
+
 static bool same(const install_recovery_t *a, const install_recovery_t *b) {
     return a->generation == b->generation && a->write_generation == b->write_generation &&
            a->sector == b->sector && a->size == b->size && a->profile == b->profile &&
@@ -90,7 +97,7 @@ static bool same(const install_recovery_t *a, const install_recovery_t *b) {
            !memcmp(a->root_id, b->root_id, 37) && !memcmp(a->home_id, b->home_id, 37) &&
            !memcmp(a->root_uuid, b->root_uuid, 16) && !memcmp(a->home_uuid, b->home_uuid, 16) &&
            !memcmp(a->record_digest, b->record_digest, 32) && !memcmp(a->manifest_digest, b->manifest_digest, 32) &&
-           !memcmp(&a->runtime, &b->runtime, sizeof(a->runtime)) &&
+           same_runtime(&a->runtime, &b->runtime) &&
            !memcmp(&a->binding, &b->binding, sizeof(a->binding));
 }
 
@@ -148,6 +155,7 @@ install_error_t install_recovery_check(const install_repair_t *op, const install
         c->state = c->esp == CHECK_MATCH ? RECOVERY_VERIFIED : RECOVERY_REPAIRABLE;
         if (c->runtime.count || c->runtime.pending || c->runtime.interrupted_mount) {
             if (c->esp != CHECK_MATCH || c->record != RECORD_EMPTY ||
+                (c->profile == PROFILE_DESKTOP && install_config_error(&c->runtime.regional)) ||
                 (c->runtime.legacy && !install_runtime_legacy(manifest, &c->runtime, &op->files[2]))) {
                 r->detail = "Cannot independently confirm runtime repair source";
                 return INSTALL_UNSAFE;

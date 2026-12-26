@@ -72,10 +72,11 @@ static identity_status_t inspect_elf(int fd, uint64_t size, bool init) {
     return (init ? executable : dynamic) ? IDENTITY_VALID : IDENTITY_INVALID;
 }
 
-static identity_status_t check_elf(const char *path, off_t size, bool init, const uint32_t *expected) {
+enum component_kind { LIBRARY, PROGRAM, USER_PROGRAM, RESOURCE };
+static identity_status_t check_content(const char *path, off_t size, enum component_kind kind, const uint32_t *expected) {
     int fd = open(path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) return IDENTITY_IO;
-    identity_status_t status = inspect_elf(fd, size, init);
+    identity_status_t status = kind == RESOURCE ? IDENTITY_VALID : inspect_elf(fd, size, kind != LIBRARY);
     if (status == IDENTITY_VALID && expected) {
         uint8_t buffer[8192];
         uint32_t crc = 0;
@@ -92,7 +93,6 @@ static identity_status_t check_elf(const char *path, off_t size, bool init, cons
 
 /* Only pass verified directory prefixes to lstat/readlink: following even
  * an intermediate absolute link in the live namespace could reach ramfs. */
-enum component_kind { LIBRARY, PROGRAM, USER_PROGRAM, RESOURCE };
 static bool valid_component(const char *root, const char *library, enum component_kind kind,
                             identity_status_t *failure, const uint32_t *crc) {
     char path[256];
@@ -116,11 +116,11 @@ static bool valid_component(const char *root, const char *library, enum componen
             if (S_ISLNK(st.st_mode)) break;
             if (!slash) {
                 if (!S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_uid || st.st_gid) return false;
-                if (kind == RESOURCE) return !access(path, R_OK);
+                if (kind == RESOURCE && !crc) return !access(path, R_OK);
                 if (!valid_boot_permissions(st.st_uid, st.st_gid, st.st_mode)) return false;
-                if (kind != LIBRARY && (!(st.st_mode & 0111) || access(path, X_OK))) return false;
+                if (kind != LIBRARY && kind != RESOURCE && (!(st.st_mode & 0111) || access(path, X_OK))) return false;
                 if (kind == USER_PROGRAM && !(st.st_mode & 0001)) return false;
-                *failure = check_elf(path, st.st_size, kind != LIBRARY, crc);
+                *failure = check_content(path, st.st_size, kind, crc);
                 return *failure == IDENTITY_VALID;
             }
             if (!valid_boot_directory_metadata(&st)) { *failure = IDENTITY_INVALID; return false; }
@@ -129,7 +129,7 @@ static bool valid_component(const char *root, const char *library, enum componen
         }
 
         /* The hop budget also bounds cycles, including growing suffixes. */
-        if (++hops > 16) { *failure = IDENTITY_INVALID; return false; }
+        if ((crc && kind != LIBRARY) || ++hops > RUNTIME_LINK_LIMIT) { *failure = IDENTITY_INVALID; return false; }
         char target[256], expanded[256];
         ssize_t len = readlink(path, target, sizeof(target));
         if (len < 0) { *failure = IDENTITY_IO; return false; }
@@ -213,6 +213,7 @@ struct boot_plan {
     install_volumes_t volumes;
     struct stat init;
     install_source_t source_identity;
+    desktop_crc_t desktop_crc;
     account_state_t accounts;
     unsigned char journal[32];
     unsigned char backup[32];
@@ -304,23 +305,28 @@ static bool desktop_missing(const char *path) {
     return false;
 }
 
-static bool desktop_ready(const char *root) {
+static bool desktop_ready(const char *root, const desktop_crc_t *crc) {
     identity_status_t status;
     for (size_t i = 0; i < RUNTIME_COUNT(desktop_programs); ++i) {
         enum component_kind kind = !strcmp(desktop_programs[i], "usr/bin/szpontdesktop") ? USER_PROGRAM : PROGRAM;
-        if (!valid_component(root, desktop_programs[i], kind, &status, NULL)) return desktop_missing(desktop_programs[i]);
+        if (!valid_component(root, desktop_programs[i], kind, &status, crc ? &crc->programs[i] : NULL))
+            return desktop_missing(desktop_programs[i]);
     }
     for (size_t i = 0; i < RUNTIME_COUNT(desktop_libraries); ++i)
-        if (!valid_component(root, desktop_libraries[i], LIBRARY, &status, NULL)) return desktop_missing(desktop_libraries[i]);
+        if (!valid_component(root, desktop_libraries[i], LIBRARY, &status, crc ? &crc->libraries[i] : NULL))
+            return desktop_missing(desktop_libraries[i]);
     for (size_t i = 0; i < RUNTIME_COUNT(xkb_assets); ++i)
-        if (!valid_component(root, xkb_assets[i], RESOURCE, &status, NULL)) return desktop_missing(xkb_assets[i]);
+        if (!valid_component(root, xkb_assets[i], RESOURCE, &status, crc ? &crc->assets[i] : NULL))
+            return desktop_missing(xkb_assets[i]);
     char path[128], link[64];
+    struct stat st;
+    snprintf(path, sizeof(path), "%s/usr/share/X11", root);
+    if (lstat(path, &st) || !valid_boot_directory_metadata(&st)) return desktop_missing(XKB_LINK);
     snprintf(path, sizeof(path), "%s/" XKB_LINK, root);
     const char target[] = XKB_TARGET;
     if (readlink(path, link, sizeof(link)) != sizeof(target) - 1 || memcmp(link, target, sizeof(target) - 1))
         return desktop_missing(XKB_LINK);
-    const char *configs[] = {"etc/X11/xorg.conf", "etc/X11/xorg-sw.conf"};
-    struct stat st;
+    const char *configs[] = {XORG_HARDWARE, XORG_SOFTWARE};
     snprintf(path, sizeof(path), "%s/etc/X11", root);
     if (lstat(path, &st) || !valid_boot_directory_metadata(&st)) return desktop_missing("etc/X11");
     for (size_t i = 0; i < RUNTIME_COUNT(configs); ++i) {
@@ -332,9 +338,15 @@ static bool desktop_ready(const char *root) {
         data[n] = 0;
         if (!strstr(data, "XkbLayout") || !strstr(data, "Section \"Screen\"")) return desktop_missing(configs[i]);
     }
-    if (!valid_component(root, GREETER_CONFIG, RESOURCE, &status, NULL)) return desktop_missing(GREETER_CONFIG);
+    if (!valid_component(root, GREETER_CONFIG, RESOURCE, &status, crc ? &crc->greeter : NULL)) return desktop_missing(GREETER_CONFIG);
     if (access("/tmp", W_OK | X_OK)) return desktop_missing("tmp");
     return true;
+}
+
+static bool valid_desktop_source(const install_desktop_source_t *record) {
+    uint8_t digest[32];
+    return record->source.boot.profile == PROFILE_DESKTOP && !memcmp(record->source.version, "SZDEP003", 8) &&
+           !blake2b256(digest, record, offsetof(install_desktop_source_t, checksum)) && !memcmp(digest, record->checksum, 32);
 }
 
 static bool inspect_runtime(struct boot_plan *p, bool initial) {
@@ -342,20 +354,29 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
     p->login = LOGIN_UNAVAILABLE;
     struct stat st;
     const uint32_t *crc = NULL;
+    const desktop_crc_t *desktop_crc = NULL;
     if (p->options.require_commit && memcmp(p->identity.volumes.root, (uint8_t[16]){0}, 16)) {
-        char data[sizeof(install_source_t) + 1];
+        char data[sizeof(install_desktop_source_t) + 1];
         size_t used;
-        install_source_t source = {0};
+        install_desktop_source_t record = {0};
         if (read_identity("/newroot/" INSTALL_BINDING_PATH, data, sizeof(data), valid_fstab_metadata, &used) != IDENTITY_VALID ||
-            (used != sizeof(source) && used != sizeof(source.boot))) return reject_boot("runtime identity", "missing or invalid");
-        memcpy(&source, data, used);
+            (used != sizeof(record) && used != sizeof(record.source) && used != sizeof(record.source.boot)))
+            return reject_boot("runtime identity", "missing or invalid");
+        memcpy(&record, data, used);
+        install_source_t source = record.source;
+        if (used == sizeof(record)) {
+            if (!valid_desktop_source(&record) || (!initial && memcmp(&p->desktop_crc, &record.desktop, sizeof(record.desktop))))
+                return reject_boot("desktop identity", "invalid or changed");
+            p->desktop_crc = record.desktop;
+            desktop_crc = &p->desktop_crc;
+        }
         uint8_t binding_digest[32];
         if (memcmp(source.boot.version, "SZBIND01", 8) || source.boot.profile > PROFILE_DESKTOP ||
             blake2b256(binding_digest, &source.boot, offsetof(install_binding_t, checksum)) ||
             memcmp(binding_digest, source.boot.checksum, 32)) return reject_boot("boot binding", "invalid profile or checksum");
-        if (used == sizeof(source)) {
+        if (used >= sizeof(source)) {
             uint8_t digest[32];
-            if (memcmp(source.version, "SZDEP002", 8) || blake2b256(digest, &source, offsetof(install_source_t, checksum)) ||
+            if ((!desktop_crc && memcmp(source.version, "SZDEP002", 8)) || blake2b256(digest, &source, offsetof(install_source_t, checksum)) ||
                 memcmp(digest, source.checksum, 32)) return reject_boot("runtime identity", "invalid checksum");
             crc = p->source_identity.crc;
         }
@@ -368,7 +389,7 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
     if (!S_ISREG(st.st_mode) || !valid_init_metadata(st.st_uid, st.st_gid, st.st_mode, st.st_size))
         return reject_boot("/bin/init", "invalid metadata");
     if (access("/newroot/bin/init", X_OK)) return reject_boot("/bin/init", strerror(errno));
-    identity_status_t elf = check_elf("/newroot/bin/init", st.st_size, true, crc);
+    identity_status_t elf = check_content("/newroot/bin/init", st.st_size, PROGRAM, crc);
     if (elf != IDENTITY_VALID) return reject_boot("/bin/init ELF", identity_status_name(elf));
     if (!initial && (p->init.st_ino != st.st_ino || p->init.st_size != st.st_size || p->init.st_mode != st.st_mode))
         return reject_boot("/bin/init", "changed during inspection");
@@ -397,7 +418,7 @@ static bool inspect_runtime(struct boot_plan *p, bool initial) {
     p->login = LOGIN_TEXT;
     bool desktop = p->source_identity.boot.version[0] ? p->source_identity.boot.profile == PROFILE_DESKTOP :
                    !lstat("/newroot/usr/bin/startx", &st);
-    if (probe_desktop && !p->options.text && desktop && desktop_ready("/newroot")) p->login = LOGIN_DESKTOP;
+    if (probe_desktop && !p->options.text && desktop && desktop_ready("/newroot", desktop_crc)) p->login = LOGIN_DESKTOP;
     return true;
 }
 
@@ -1375,7 +1396,17 @@ static bool retry_desktop_ready(void) {
             return desktop_missing("etc/passwd");
     }
     if (check_run() || access("/run", W_OK | X_OK)) return desktop_missing("run");
-    return desktop_ready("");
+    install_desktop_source_t record;
+    char data[sizeof(record) + 1];
+    size_t used;
+    status = read_identity("/" INSTALL_BINDING_PATH, data, sizeof(data), valid_fstab_metadata, &used);
+    if (status == IDENTITY_MISSING && handoff && !strcmp(handoff, "legacy")) return desktop_ready("", NULL);
+    if (status != IDENTITY_VALID || (used != sizeof(record) && used != sizeof(record.source) && used != sizeof(record.source.boot)))
+        return desktop_missing(INSTALL_BINDING_PATH);
+    memcpy(&record, data, used);
+    if (record.source.boot.profile != PROFILE_DESKTOP || (used == sizeof(record) && !valid_desktop_source(&record)))
+        return desktop_missing(INSTALL_BINDING_PATH);
+    return desktop_ready("", used == sizeof(record) ? &record.desktop : NULL);
 }
 
 static init_state_t state_multi_user(void) {

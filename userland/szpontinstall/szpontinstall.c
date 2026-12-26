@@ -563,7 +563,17 @@ static int recover_disk(const char *disk, install_operation_t operation) {
     print_files(c.manifest);
     if (c.allowed == RECOVER_RUNTIME) {
         if (c.runtime.pending || c.runtime.interrupted_mount) puts("Interrupted runtime repair. Resume verification and publication.");
-        printf("Replace on root (%u): %s\n", c.runtime.count, c.runtime.count ? c.runtime.paths : "verification and cleanup only");
+        install_runtime_path_t *paths = install_runtime_paths(&c);
+        if (c.runtime.count && !paths) {
+            fputs("Cannot resolve the complete repair plan. Disk unchanged.\n", stderr);
+            free(devices);
+            return 1;
+        }
+        printf("Replace on root (%u):", c.runtime.count);
+        if (!c.runtime.count) printf(" verification and cleanup only");
+        for (unsigned i = 0; i < c.runtime.count; ++i) printf(" %s", paths[i]);
+        putchar('\n');
+        free(paths);
     }
     if (c.allowed) printf("Allowed: szpontinstall %s --disk %s\n", c.allowed == RECOVER_ESP ? "--recover-esp" :
                           c.allowed == RECOVER_RUNTIME ? "--recover-runtime" :

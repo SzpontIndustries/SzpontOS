@@ -100,20 +100,23 @@ install_error_t install_repair_runtime(install_repair_t *op, const install_manif
         memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector)) return INSTALL_CHANGED;
     install_error_t error = install_recovery_check(op, m, NULL, target, NULL, RECOVER_RUNTIME);
     if (error) return error;
-    if (op->revalidate(op->context) || !install_recovery_authorized(op) ||
-        !install_manifest_current(m, c->profile)) return INSTALL_CHANGED;
+    if (op->revalidate(op->context) || !install_recovery_authorized(op)) return INSTALL_CHANGED;
 
     /* Keep the boot barrier through an independent read-only mount. Only
      * remove it when the complete installation verifies, then remount again. */
+    install_config_t regional = c->runtime.regional;
     op->expected_recovery = NULL;
     r->state = DISK_INCOMPLETE;
     for (unsigned finish = 0; finish < 2; ++finish) {
+        if (!install_manifest_current(m, c->profile) || install_repair_read_gpt(op->reservation, p, current) ||
+            memcmp(current, op->metadata, (p.usable_start + p.total - p.usable_end) * p.sector)) return INSTALL_CHANGED;
         op->stage(op->context, finish ? STAGE_COMMIT : STAGE_COPY);
         if (!install_runtime_publish(r, m, target, op->reservation, finish)) return INSTALL_DEPLOYMENT;
         op->stage(op->context, finish ? STAGE_VERIFY_COMMIT : STAGE_VERIFY);
         error = install_recovery_check(op, m, NULL, target, NULL, RECOVER_NONE);
         if (error) return error;
-        if (c->runtime.count || c->runtime.interrupted_mount || c->runtime.pending != !finish || c->esp != CHECK_MATCH ||
+        if (memcmp(&regional, &c->runtime.regional, sizeof(regional)) || c->runtime.count ||
+            c->runtime.interrupted_mount || c->runtime.pending != !finish || c->esp != CHECK_MATCH ||
             c->manifest != FILES_MATCH || c->state != (finish ? RECOVERY_VERIFIED : RECOVERY_RUNTIME))
             return INSTALL_VERIFICATION;
     }

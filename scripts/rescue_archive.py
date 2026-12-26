@@ -43,6 +43,8 @@ def fix_ownership(tarinfo):
             tarinfo.mode = 0o700 if tarinfo.isdir() else 0o600
         elif arcname == "etc/sudoers":
             tarinfo.mode = 0o440
+        elif arcname == "etc/szpontlogin.conf":
+            tarinfo.mode = 0o644
         elif (arcname.startswith("etc/ssh/") and arcname.endswith("_key")) or arcname in ("etc/shadow", "etc/master.passwd"):
             tarinfo.mode = 0o600
     return tarinfo

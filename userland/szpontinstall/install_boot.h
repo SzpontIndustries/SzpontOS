@@ -2,6 +2,7 @@
 #define INSTALL_BOOT_H
 
 #include "install_fat32.h"
+#include "../install_runtime.h"
 
 enum { INSTALL_BOOT_FILES = 3 };
 typedef struct {
@@ -16,6 +17,11 @@ typedef struct {
     uint32_t crc[7]; /* init, login, sh, libc, libm, accounts, installer */
     uint8_t checksum[32];
 } install_source_t;
+typedef struct {
+    install_source_t source;
+    desktop_crc_t desktop;
+    uint8_t checksum[32];
+} install_desktop_source_t;
 typedef struct install_boot install_boot_t;
 
 /* The context owns the verified descriptors. Borrow or copy the three ESP

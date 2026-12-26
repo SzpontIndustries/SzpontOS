@@ -1,5 +1,6 @@
 #ifndef SZPONT_INSTALL_RUNTIME_H
 #define SZPONT_INSTALL_RUNTIME_H
+#include <stdint.h>
 
 /* The order of these two lists is the SZDEP002 crc[] wire format. */
 static const char *const boot_programs[] = {"bin/init", "bin/login", "bin/sh"};
@@ -28,4 +29,20 @@ static const char *const xkb_assets[] = {
     "usr/share/xkeyboard-config-2/compat/complete"
 };
 #define RUNTIME_COUNT(list) (sizeof(list) / sizeof((list)[0]))
+#define XORG_HARDWARE "etc/X11/xorg.conf"
+#define XORG_SOFTWARE "etc/X11/xorg-sw.conf"
+enum {
+    RUNTIME_LINK_LIMIT = 16,
+    RUNTIME_MANIFEST_MAX = RUNTIME_COUNT(boot_programs) + RUNTIME_COUNT(desktop_programs) +
+        (RUNTIME_COUNT(boot_libraries) + RUNTIME_COUNT(desktop_libraries)) * (RUNTIME_LINK_LIMIT + 1) +
+        RUNTIME_COUNT(xkb_assets) + 2, /* XKB link and greeter */
+    RUNTIME_XORG_COUNT = 2
+};
+
+/* Desktop extension of the original source binding. CRCs follow the
+ * catalog order, with library checksums taken at the final regular file. */
+typedef struct {
+    uint32_t programs[RUNTIME_COUNT(desktop_programs)], libraries[RUNTIME_COUNT(desktop_libraries)];
+    uint32_t assets[RUNTIME_COUNT(xkb_assets)], greeter;
+} desktop_crc_t;
 #endif

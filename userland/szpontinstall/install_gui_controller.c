@@ -16,6 +16,7 @@
 
 struct install_gui_controller {
     device_t *inventory;
+    install_runtime_path_t *paths;
     int count, client_fd, fd;
     install_profile_t profile;
     layout_options_t layout;
@@ -274,6 +275,10 @@ int install_gui_fd(const install_gui_controller_t *c) {
     return c ? c->fd : -1;
 }
 
+const char *install_gui_runtime_path(const install_gui_controller_t *c, unsigned index) {
+    return c && c->paths && index < c->recovery.runtime.count ? c->paths[index] : NULL;
+}
+
 static bool receive_update(install_gui_controller_t *c, install_gui_update_t *update, int options) {
     if (!c) return false;
     if (!c->awaiting_exit) {
@@ -314,6 +319,11 @@ static bool receive_update(install_gui_controller_t *c, install_gui_update_t *up
         const install_recovery_t *r = &update->recovery;
         c->passed = update->success && r->allowed && r->allowed == install_recovery_operation(r->state) &&
                     !strcmp(r->disk, c->path);
+        if (c->passed && r->allowed == RECOVER_RUNTIME && r->runtime.count &&
+            !(c->paths = install_runtime_paths(r))) {
+            c->passed = update->success = false;
+            strcpy(update->message, "Cannot resolve the complete repair plan. Inspect the ISO again.");
+        }
         if (c->passed) c->recovery = update->recovery;
         else update->recovery.allowed = RECOVER_NONE;
     }
@@ -335,6 +345,7 @@ bool install_gui_finish(install_gui_controller_t *c) {
     install_gui_update_t update;
     while (c->fd >= 0 || c->awaiting_exit) install_gui_receive(c, &update);
     bool verified = c->writing && c->passed;
+    free(c->paths);
     free(c->inventory);
     free(c);
     return verified;
