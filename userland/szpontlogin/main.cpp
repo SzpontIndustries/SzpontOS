@@ -6,6 +6,7 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include "../install_session.h"
 #include "../login_session.h"
+#include "../session_clock.hpp"
 #include "../account_lock.h"
 #include <cstdio>
 #include <cstdlib>
@@ -266,7 +267,7 @@ public:
         restart_->set_bounds({power_->bounds().x, height() - 178, 112, 35});
         power_off_->set_bounds({power_->bounds().x, height() - 137, 112, 35});
         leave_->set_bounds({power_->bounds().x, height() - 96, 112, 35});
-        int clock_left = std::max(gutter, width() / 6);
+        int clock_left = std::max(gutter, std::min(width() / 6, card_.x - gutter - 360));
         clock_rect_ = wide ? Rect{clock_left, height() / 2 - 82, card_.x - clock_left - gutter, 145}
                            : Rect{0, card_.y - 75, width(), 68};
         dialog_->arrange({0, 0, width(), height()});
@@ -293,22 +294,11 @@ public:
                 update(card_);
             }
         }
-        char time_text[16]{}, date_text[96]{};
-        if (auto *local = localtime(&now)) {
-            static constexpr const char *days[] = {
-                "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"
-            };
-            static constexpr const char *months[] = {
-                "January", "February", "March", "April", "May", "June", "July", "August",
-                "September", "October", "November", "December"
-            };
-            snprintf(time_text, sizeof(time_text), "%02d:%02d", local->tm_hour, local->tm_min);
-            snprintf(date_text, sizeof(date_text), "%s, %d %s", days[local->tm_wday],
-                     local->tm_mday, months[local->tm_mon]);
-        }
-        if (time_text != time_ || date_text != date_) {
-            time_ = time_text;
-            date_ = date_text;
+        SessionClock clock(now);
+        if (clock.time != time_ || clock.date != date_) {
+            time_ = clock.time;
+            date_ = clock.date;
+            short_date_ = clock.short_date;
             update(clock_rect_.expanded_by(Insets{8}));
         }
         XkbStateRec state{};
@@ -361,18 +351,29 @@ protected:
         if (wallpaper_) painter.draw_bitmap({0, 0}, *wallpaper_);
 
         int gutter = theme_->pos().x;
-        painter.draw_bitmap({gutter, 20}, app_icon("szpont", "szpont", 28));
-        painter.fill_rounded_rect({gutter + 34, 20, 98, 28}, 8, theme.surface());
-        painter.draw_text({gutter + 44, 20, 86, 28}, "SzpontOS", theme.default_font(), theme.text_primary());
-
         const bool wide = width() >= 980 && height() >= 500;
         const auto alignment = wide ? TextAlignment::Left : TextAlignment::Center;
         auto foreground = ThemeManager::instance().is_dark() ? Color(248, 248, 255) : Color(26, 28, 48);
         int time_height = wide ? 98 : 43;
+        int size = wide ? 78 : 36;
+        auto font = theme.title_font().with_size(size);
+        int measured = painter.measure_text(time_, font).width;
+        if (measured > clock_rect_.width)
+            font = font.with_size(std::max(12, size * (clock_rect_.width - 4) / measured));
+        auto date_font = theme.default_font().with_size(wide ? 18 : 13);
+        int date_width = painter.measure_text(date_, date_font).width;
+        const auto &label = date_width <= clock_rect_.width ? date_ : short_date_;
+        if (clock_rect_.y >= 52 || (width() - std::max(measured, date_width)) / 2 > gutter + 140) {
+            painter.draw_bitmap({gutter, 20}, app_icon("szpont", "szpont", 28));
+            painter.fill_rounded_rect({gutter + 34, 20, 98, 28}, 8, theme.surface());
+            painter.draw_text({gutter + 44, 20, 86, 28}, "SzpontOS", theme.default_font(), theme.text_primary());
+        }
+        painter.push_clip(clock_rect_);
         painter.draw_text({clock_rect_.x, clock_rect_.y, clock_rect_.width, time_height}, time_,
-                          theme.title_font().with_size(wide ? 78 : 36), foreground, alignment);
+                          font, foreground, alignment);
         painter.draw_text({clock_rect_.x, clock_rect_.y + time_height, clock_rect_.width, 25},
-                          date_, theme.default_font().with_size(wide ? 18 : 13), foreground, alignment);
+                          label, date_font, foreground, alignment);
+        painter.pop_clip();
 
         painter.draw_shadow(card_, 16, Color(0, 0, 0, 60));
         painter.fill_rounded_rect(card_, theme.corner_radius_card(), theme.surface());
@@ -596,7 +597,7 @@ private:
     ino_t shadow_inode_{0};
     Rect card_, clock_rect_;
     std::unique_ptr<BitmapSurface> wallpaper_;
-    std::string wallpaper_path_, time_, date_, status_;
+    std::string wallpaper_path_, time_, date_, short_date_, status_;
     pid_t session_{-1};
     session_parent_t runtime_{};
     int reply_{-1};
@@ -617,7 +618,7 @@ protected:
 };
 
 int main(int argc, char **argv) {
-    load_session_settings();
+    if (load_session_settings()) return 1;
     Application app(argc, argv, false);
     auto &backend = X11Backend::instance();
     if (!backend.display()) return 1;

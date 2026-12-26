@@ -1,4 +1,5 @@
 #include "Shell.hpp"
+#include "../../session_clock.hpp"
 #include "RoundedShape.hpp"
 #include "WindowManager.hpp"
 #include <X11/keysym.h>
@@ -62,23 +63,14 @@ int PanelWindow::panel_right_x() const {
 
 void PanelWindow::update_time() {
     auto now = time(nullptr);
-    char tbuf[16]{};
-    char dbuf[24]{};
-    if (auto *local = localtime(&now)) {
-        static constexpr const char *days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-        static constexpr const char *months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                                 "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-        snprintf(tbuf, sizeof(tbuf), "%02d:%02d", local->tm_hour, local->tm_min);
-        snprintf(dbuf, sizeof(dbuf), "%s, %d %s", days[local->tm_wday], local->tm_mday,
-                 months[local->tm_mon]);
-    }
+    SessionClock clock(now);
     if (!message_.empty() && now >= message_until_) {
         message_.clear();
         update();
     }
-    if (clock_time_ == tbuf && clock_date_ == dbuf) return;
-    clock_time_ = tbuf;
-    clock_date_ = dbuf;
+    if (clock_time_ == clock.time && clock_date_ == clock.short_date) return;
+    clock_time_ = clock.time;
+    clock_date_ = clock.short_date;
     invalidate_window(clock_rect_);
 }
 
@@ -127,7 +119,7 @@ void PanelWindow::update_layout() {
 
     // Right system tray: clock + session pill
     int sess_w = ui_px(86);
-    int clk_w = ui_px(94);
+    int clk_w = ui_px(height() >= ui_px(44) ? 100 : 144);
     session_rect_ = {width() - pad_x - sess_w, pad_y, sess_w, inner_h};
     clock_rect_ = {session_rect_.x - ui_px(8) - clk_w, pad_y, clk_w, inner_h};
 
@@ -261,6 +253,7 @@ void PanelWindow::on_paint(Painter &painter) {
     painter.fill_rect({clock_rect_.x - ui_px(6), ui_px(10), 1, std::max(4, height() - ui_px(20))},
                       theme.surface_border());
 
+    painter.push_clip(clock_rect_);
     if (height() >= ui_px(44)) {
         int half = clock_rect_.height / 2;
         painter.draw_text({clock_rect_.x, clock_rect_.y, clock_rect_.width, half + ui_px(1)},
@@ -270,9 +263,13 @@ void PanelWindow::on_paint(Painter &painter) {
                           clock_date_, theme.caption_font(), theme.text_secondary(),
                           TextAlignment::Center, VerticalAlignment::Center);
     } else {
-        painter.draw_text(clock_rect_, clock_date_ + " " + clock_time_, theme.caption_font(),
+        auto label = clock_date_ + " " + clock_time_;
+        if (painter.measure_text(label, theme.caption_font()).width > clock_rect_.width)
+            label = clock_time_;
+        painter.draw_text(clock_rect_, label, theme.caption_font(),
                           theme.text_primary(), TextAlignment::Center, VerticalAlignment::Center);
     }
+    painter.pop_clip();
 
     {
         Color bg = session_active_ ? theme.accent().with_opacity(0.18f)

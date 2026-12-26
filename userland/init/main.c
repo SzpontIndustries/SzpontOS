@@ -39,7 +39,6 @@
 #include "root_device.h"
 
 static const char *boot_mounts[] = {"dev", "proc", "sys", "tmp", "run"};
-static char session_lang[144], session_zone[144], session_layout[160];
 static enum { POLICY_RESCUE, POLICY_LIVE, POLICY_INSTALLED } policy = POLICY_RESCUE;
 
 static bool is_boot_directory(const char *path) {
@@ -576,6 +575,7 @@ static pid_t start_session(session_t *sp) {
 
         char term_env[64];
         snprintf(term_env, sizeof(term_env), "TERM=%s", sp->type[0] ? sp->type : "xterm-256color");
+        session_settings_t region = session_settings(0);
 
         char *envp[] = {
             "PATH=/bin:/usr/bin:/usr/tbin:/usr/local/bin:/usr/sbin:/sbin",
@@ -586,7 +586,7 @@ static pid_t start_session(session_t *sp) {
             "ENV=/etc/shrc",
             "COLORTERM=truecolor",
             term_env,
-            session_lang, session_layout, session_zone,
+            region.lang, region.layout, region.zone,
             NULL, NULL, NULL, NULL
         };
         size_t next = sizeof(envp) / sizeof(envp[0]) - 4;
@@ -797,6 +797,7 @@ static init_state_t state_single_user(void) {
             if (fd > 2) close(fd);
         }
         char *argv[] = {PATH_BSHELL, NULL};
+        session_settings_t region = session_settings(0);
         char *envp[] = {
             "PATH=/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin",
             "USER=root",
@@ -805,7 +806,7 @@ static init_state_t state_single_user(void) {
             "SHELL=/bin/sh",
             "TERM=xterm-256color",
             "COLORTERM=truecolor",
-            session_lang, session_layout, session_zone,
+            region.lang, region.layout, region.zone,
             NULL
         };
         execve(argv[0], argv, envp);
@@ -852,6 +853,7 @@ static init_state_t state_runcom(void) {
             if (fd > 2) close(fd);
         }
         char *argv[] = {PATH_BSHELL, PATH_RC, g_fastboot ? "fastboot" : "autoboot", NULL};
+        session_settings_t region = session_settings(0);
         char *envp[] = {
             "PATH=/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin",
             "USER=root",
@@ -860,7 +862,7 @@ static init_state_t state_runcom(void) {
             "SHELL=/bin/sh",
             "TERM=xterm-256color",
             "COLORTERM=truecolor",
-            session_lang, session_layout, session_zone,
+            region.lang, region.layout, region.zone,
             NULL
         };
         execve(argv[0], argv, envp);
@@ -1257,10 +1259,6 @@ int main(int argc, char *argv[]) {
 
     boot_system_root(argv);
     if (policy == POLICY_INSTALLED) require_accounts("");
-    load_session_settings();
-    snprintf(session_lang, sizeof(session_lang), "LANG=%s", getenv("LANG") ?: "C.UTF-8");
-    snprintf(session_layout, sizeof(session_layout), "XKB_DEFAULT_LAYOUT=%s", getenv("XKB_DEFAULT_LAYOUT") ?: "us");
-    snprintf(session_zone, sizeof(session_zone), "TZ=%s", getenv("TZ") ?: ":/etc/localtime");
 
     printf("\n" COLOR_CYAN "========================================================" COLOR_RESET "\n");
     printf("  " COLOR_GREEN "[INIT]" COLOR_RESET " " COLOR_WHITE "SzpontOS System Init Process (PID 1) Started" COLOR_RESET "\n");

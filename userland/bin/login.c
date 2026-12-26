@@ -7,6 +7,7 @@ int main(void) {
     session_parent_t parent;
     if (geteuid() || session_parent(&parent) || getsid(0) != getpid() || tcsetpgrp(STDIN_FILENO, getpgrp()) ||
         tcgetattr(STDIN_FILENO, &sane)) return 1;
+    if (load_session_settings()) return 1;
     sane.c_iflag = ICRNL;
     sane.c_oflag = OPOST | ONLCR;
     sane.c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK;

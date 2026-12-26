@@ -235,7 +235,8 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
         if (value && strlen(value) >= sizeof(values[i])) { errno = E2BIG; return -1; }
         strcpy(values[i], value ? value : "");
     }
-    if (clearenv()) return -1;
+    session_settings_t region = session_settings(1);
+    if (clearenv() || export_session_settings(&region)) return -1;
     for (size_t i = 0; i < count; ++i)
         if (*values[i] && setenv(keys[i], values[i], 1)) return -1;
     if (setenv("USER", pw->pw_name, 1) || setenv("LOGNAME", pw->pw_name, 1) ||
@@ -246,7 +247,6 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
     if (setenv("XDG_RUNTIME_DIR", runtime, 1)) return -1;
     if (desktop && (setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
                     (live && setenv("SZPONT_LIVE_INSTALLER", "1", 1)))) return -1;
-    load_session_settings();
-    return getenv("LANG") && getenv("TZ") && getenv("XKB_DEFAULT_LAYOUT") ? 0 : -1;
+    return 0;
 }
 #endif

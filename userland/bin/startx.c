@@ -107,7 +107,7 @@ int main(int argc, char *argv[]) {
         }
         close(lock);
     }
-    load_session_settings();
+    if (load_session_settings()) return 1;
     print_banner();
 
     const char *display = ":0";

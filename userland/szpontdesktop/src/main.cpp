@@ -9,6 +9,7 @@
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
 #include "../../install_session.h"
+#include "../../session_settings.h"
 #include <cstdio>
 #include <cstdlib>
 #include <signal.h>
@@ -268,6 +269,7 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    if (load_session_settings()) return 1;
     if (argc == 3 && std::string(argv[1]) == "--launch-file") {
         auto app = SzpontDesktop::XdgRegistry::load_entry(argv[2]);
         auto config = SzpontDesktop::DesktopConfig::load();
