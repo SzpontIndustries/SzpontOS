@@ -457,7 +457,9 @@ static int run(install_request_t request, const char *option) {
                             "unneeded copy, then boot and retry.\n");
         }
         if (r.state == DISK_COMMITTED_PENDING)
-            fprintf(stderr, "Commit published or pending verification. Do not erase. Run szpontinstall --inspect --disk %s\n", disk);
+            fprintf(stderr, "Commit published or pending verification. Do not erase. Run szpontinstall --recover-check --disk %s\n", disk);
+        else if (mode == INSTALL_UEFI && r.state == DISK_INCOMPLETE)
+            fprintf(stderr, "Installation incomplete. Reboot live media and run szpontinstall --recover-check --disk %s\n", disk);
         else if (mode == INSTALL_UEFI || (mode == INSTALL_DEPLOY && r.state == DISK_UNCHANGED))
             fprintf(stderr, "szpontinstall: %s\n", r.state != DISK_UNCHANGED
                     ? "installation incomplete; disk may have been modified"
@@ -538,8 +540,9 @@ static bool confirm_disk(const char *disk) {
 static int recover_disk(const char *disk, install_operation_t operation) {
     static const char *const states[] = {"unknown or conflicting", "unchanged (no installation metadata)",
         "incomplete installation", "committed and verified", "committed, cleanup pending",
-        "ESP repair available", "reinstallation resumable"};
-    static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02"};
+        "ESP repair available", "reinstallation resumable", "fresh installation resumable",
+        "fresh installation verified, commit pending"};
+    static const char *const records[] = {"unchecked", "empty", "invalid or inconsistent", "SZKEEP02", "SZDONE02", "SZFRES01"};
     static const char *const commits[] = {"valid", "missing", "invalid", "I/O error", "unchecked"};
     device_t *devices = NULL;
     int count = install_enumerate(&devices, inventory_warning);
@@ -553,7 +556,7 @@ static int recover_disk(const char *disk, install_operation_t operation) {
     printf("%s: %s (generation %lu, write generation %lu)\n", disk, states[c.state], c.generation, c.write_generation);
     if (*c.root_id) printf("ESP PARTUUID=%s\nRoot PARTUUID=%s\n", c.esp_id, c.root_id);
     if (*c.home_id) printf("Home PARTUUID=%s\n", c.home_id);
-    printf("Profile: %s; commit: %s; ESP: %s; reinstall record: %s\n",
+    printf("Profile: %s; commit: %s; ESP: %s; recovery record: %s\n",
            !c.profile_known ? "unknown" : c.profile == PROFILE_DESKTOP ? "desktop" : "cli",
            commits[c.commit], check_status(c.esp), records[c.record]);
     print_files(c.manifest);
@@ -569,9 +572,11 @@ static int recover_disk(const char *disk, install_operation_t operation) {
             free(devices);
             return 1;
         }
-        puts(operation == RECOVER_ESP ? "Replace only the contents of the EFI system partition." :
+        puts(c.state == RECOVERY_FRESH ? "Resume copying the fresh installation without repartitioning or formatting." :
+             c.state == RECOVERY_FRESH_COMMIT ? "Verify and publish the fresh installation commit without copying." :
+             operation == RECOVER_ESP ? "Replace only the contents of the EFI system partition." :
              operation == RECOVER_RESUME ? "Erase root and rebuild ESP. Keep GPT and /home." :
-             "Verify the committed system and clear only the reinstall record.");
+             "Verify the committed system and ESP and clear only the recovery record.");
         if (!confirm_disk(disk)) {
             puts("Operation cancelled. Disk unchanged.");
             free(devices);

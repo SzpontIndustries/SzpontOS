@@ -3,6 +3,7 @@
 #endif
 #include "install_engine.h"
 #include "install_reinstall.h"
+#include "install_fresh.h"
 #include "../install_identity.h"
 #include "../install_library.h"
 #include "install_crc32.h"
@@ -103,7 +104,7 @@ static bool canonical_field(const char *field, size_t size) {
 }
 
 /* Strict ordering and an earlier directory record for every parent ensure
- * no destination ever traverses a manifest link. Never reuse existing nodes. */
+ * no destination ever traverses a manifest link. Replay checks parents first. */
 static bool valid_entry(const install_manifest_t *m, unsigned i) {
     const entry_t *e = &m->entries[i];
     if (!canonical_field(e->path, sizeof(e->path)) || !canonical_field(e->link, sizeof(e->link)) ||
@@ -434,23 +435,31 @@ static void interruption_point(const char *point) {
 }
 #endif
 
-static int populate(const install_manifest_t *m, const char *source, const char *root, bool verify,
+static int populate(const install_manifest_t *m, const char *source, const char *root, bool verify, bool resume,
                     deploy_progress_t progress, void *context) {
     char path[256], src[256];
     for (unsigned i = 0; i < m->count; i++) {
         const entry_t *e = &m->entries[i];
         if (snprintf(path, sizeof(path), "%s/%s", root, e->path) >= 256) return fail("path too long", e->path);
-        if (verify) {
+        struct stat st;
+        bool exists = resume && !lstat(path, &st);
+        if (resume && !exists && errno != ENOENT) return io_failure("inspect partial entry", path);
+        if (verify || (exists && e->kind == 'l')) {
             int rc = check_entry(e, path, true);
             if (!rc && e->kind == 'f') rc = stream(e, path, NULL);
             if (rc) return rc;
         } else if (e->kind == 'd') {
-            if (mkdir(path, 0700)) return io_failure("create directory", path);
+            if (exists ? !S_ISDIR(st.st_mode) : mkdir(path, 0700)) return fail("invalid deployment directory", path);
         } else if (e->kind == 'l') {
             if (symlink(e->link, path)) return io_failure("create symlink", path);
         } else {
             if (snprintf(src, sizeof(src), "%s/%s", source, e->path) >= 256) return fail("path too long", e->path);
-            if (stream(e, src, path)) return -1;
+            if (exists && (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size > e->size))
+                return fail("unexpected partial file", path);
+            if (!exists || st.st_size != e->size || stream(e, path, NULL)) {
+                if (exists && unlink(path)) return io_failure("replace partial file", path);
+                if (stream(e, src, path)) return -1;
+            }
         }
         if (progress && ((i + 1) % 100 == 0 || i + 1 == m->count))
             progress(context, verify ? VERIFY_SYSTEM : COPY_SYSTEM, 0, i + 1, m->count);
@@ -648,7 +657,15 @@ static int commit_pass(const install_root_t *root, bool verify) {
 }
 
 static int verify_files(const install_manifest_t *m, deploy_progress_t progress, void *context) {
-    return populate(m, LIVE_ROOT, TARGET, true, progress, context);
+    return populate(m, LIVE_ROOT, TARGET, true, false, progress, context);
+}
+
+static bool discard_generated(const char *name) {
+    char path[256];
+    snprintf(path, sizeof(path), TARGET "/%s", name);
+    struct stat st;
+    if (lstat(path, &st)) return errno == ENOENT;
+    return S_ISREG(st.st_mode) && !st.st_uid && st.st_nlink == 1 && !unlink(path);
 }
 
 static int partition_uuid(const char *device, uint8_t uuid[16]) {
@@ -707,8 +724,12 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
     if (phase == COPY_SYSTEM) {
         install_requirements_t need;
         if (!install_requirements(m, commit, &need)) return fail("invalid Ext2 requirements", TARGET);
-        if (!install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
-        if (populate(m, LIVE_ROOT, TARGET, false, progress, context)) return -1;
+        if (!root->resume_copy && !install_capacity_ok(need, fs.f_bavail, fs.f_ffree)) return -1;
+        if (populate(m, LIVE_ROOT, TARGET, false, root->resume_copy, progress, context)) return -1;
+        if (root->resume_copy) {
+            for (unsigned i = 0; i < SETTING_COUNT; ++i) if (!discard_generated(settings[i])) return -1;
+            if (!discard_generated(FSTAB) || !discard_generated(BOOT_BINDING)) return -1;
+        }
     } else {
         /* Check the actual /home mountpoint before covering it. On the
          * publication mount run without callbacks through the rename. */
@@ -732,7 +753,8 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
         if (!install_accounts_restore(TARGET, root->preserved, phase != COPY_SYSTEM))
             return fail("preserved account validation failed", TARGET);
     } else if (phase == COPY_SYSTEM) {
-        if (!install_accounts_write(TARGET, root->account)) return fail("account creation failed", TARGET);
+        if (!(root->resume_copy ? install_accounts_resume(TARGET, root->account) : install_accounts_write(TARGET, root->account)))
+            return fail("account creation failed", TARGET);
     } else if (!install_accounts_verify(TARGET, root->account)) return fail("account verification failed", TARGET);
     if (commit && (!root->preserved || phase >= WRITE_COMMIT)) {
         install_binding_t actual;
@@ -744,6 +766,7 @@ static int mounted_pass(const install_manifest_t *m, const install_root_t *root,
             return fail("boot binding verification failed", BOOT_BINDING);
     }
     if (phase == WRITE_COMMIT || phase == VERIFY_COMMIT) {
+        if (phase == WRITE_COMMIT && !root->preserved && !discard_generated(PENDING_COMMIT)) return -1;
         if (commit_pass(root, verify)) return -1;
     } else if (phase == COPY_SYSTEM && deploy_fstab(table, TARGET "/" FSTAB, false)) return -1;
     if (verify) return 0;
@@ -896,9 +919,52 @@ void install_inspect_root(install_result_t *r, install_target_t *target, reinsta
     *target = TARGET_PRIVATE;
 }
 
+/* Check existing parents in manifest order before offering a writable pass.
+ * The last file can be short or have unwritten cache pages after power loss. */
+static bool partial_tree(const install_manifest_t *m) {
+    for (unsigned i = 0; i < m->count; ++i) {
+        const entry_t *e = &m->entries[i];
+        char path[256];
+        struct stat st;
+        if (snprintf(path, sizeof(path), TARGET "/%s", e->path) >= 256) return false;
+        if (lstat(path, &st)) {
+            if (errno != ENOENT) return false;
+            continue;
+        }
+        if (e->kind == 'l') {
+            if (check_entry(e, path, true)) return false;
+        } else if (e->kind == 'd' ? !S_ISDIR(st.st_mode) :
+                   !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size > e->size) return false;
+    }
+    return true;
+}
+
+identity_status_t install_fresh_marker(const char *device, const install_root_t *root, install_target_t *target,
+                                       const install_manifest_t *manifest) {
+    if (*root->home_path) {
+        if (*target != TARGET_PRIVATE || mount_volume(root->home_path, TARGET, true, root->reservation)) return IDENTITY_IO;
+        *target = TARGET_MOUNTED;
+        if (umount(TARGET)) return IDENTITY_IO;
+        *target = TARGET_PRIVATE;
+    }
+    if (*target != TARGET_PRIVATE || mount_volume(device, TARGET, true, root->reservation)) return IDENTITY_IO;
+    *target = TARGET_MOUNTED;
+    struct stat st;
+    identity_status_t status = IDENTITY_INVALID;
+    if (lstat(TARGET "/etc", &st)) status = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
+    else if (S_ISDIR(st.st_mode) && !st.st_uid && !st.st_gid) {
+        if (lstat(TARGET "/" INSTALL_COMMIT_PATH, &st)) status = errno == ENOENT ? IDENTITY_MISSING : IDENTITY_IO;
+        else if (!commit_pass(root, true)) status = IDENTITY_VALID;
+    }
+    if (root->resume_copy && status == IDENTITY_MISSING && !partial_tree(manifest)) status = IDENTITY_INVALID;
+    if (umount(TARGET)) return IDENTITY_IO;
+    *target = TARGET_PRIVATE;
+    return status;
+}
+
 static int deploy_passes(const install_manifest_t *m, const char *device, const install_root_t *root,
                          bool commit, install_target_t *target, deploy_progress_t progress, void *context,
-                         enum deploy_phase first) {
+                         enum deploy_phase first, enum deploy_phase last) {
     if (*target != TARGET_PRIVATE) return fail("private mountpoint not prepared", TARGET);
     if (!root || root->reservation < 0 || (commit && !root->published) ||
         (root->preserved ? (!commit || root->account || !*root->home_path || !root->before_commit)
@@ -908,7 +974,6 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
     fstab_t table;
     if (!make_fstab(&table, root)) return fail("invalid root identity", FSTAB);
     int rc = -1;
-    enum deploy_phase last = commit ? VERIFY_COMMIT : VERIFY_SYSTEM;
     /* Reinstall takes a disk write-generation checkpoint after unmount,
      * then runs the complete VERIFY_COMMIT pass from finalize(). */
     if (root->preserved && first == COPY_SYSTEM) last = WRITE_COMMIT;
@@ -916,7 +981,7 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
         if (phase == WRITE_COMMIT && root->before_commit && !root->before_commit(root->commit_context))
             return fail("target changed before commit", device);
         if (progress) progress(context, phase, m->bytes + table.entry.size, 0, m->count);
-        if (!root->preserved && (phase == WRITE_COMMIT || phase == last)) {
+        if (!root->preserved && (phase == WRITE_COMMIT || phase == VERIFY_COMMIT || (!commit && phase == last))) {
             unsigned long next = phase == WRITE_COMMIT ? SZPONT_BLK_FRESH_COMMIT : SZPONT_BLK_FRESH_FINAL;
             if (ioctl(root->reservation, next, NULL)) return io_failure("validate reserved deployment", device);
         }
@@ -944,6 +1009,7 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
         if (rc) break;
 #ifdef SZPONTINSTALL_TEST_INTERRUPTION
         if (commit && first == COPY_SYSTEM && phase == VERIFY_SYSTEM) interruption_point("VERIFIED_UNMOUNTED_BEFORE_COMMIT");
+        if (commit && !root->preserved && phase == WRITE_COMMIT) interruption_point("COMMITTED_UNMOUNTED");
 #endif
     }
     return rc;
@@ -951,10 +1017,16 @@ static int deploy_passes(const install_manifest_t *m, const char *device, const 
 
 bool install_verify_reinstall(const install_manifest_t *m, const char *device, const install_root_t *root,
                               install_target_t *target, deploy_progress_t progress, void *context) {
-    return root && root->preserved && !deploy_passes(m, device, root, true, target, progress, context, VERIFY_COMMIT);
+    return root && root->preserved && !deploy_passes(m, device, root, true, target, progress, context, VERIFY_COMMIT, VERIFY_COMMIT);
+}
+
+int install_fresh_passes(const install_manifest_t *m, const char *device, const install_root_t *root,
+                         install_target_t *target, deploy_progress_t progress, void *context,
+                         enum deploy_phase first, enum deploy_phase last) {
+    return deploy_passes(m, device, root, true, target, progress, context, first, last);
 }
 
 int install_deploy(const install_manifest_t *m, const char *device, const install_root_t *root,
                    bool commit, install_target_t *target, deploy_progress_t progress, void *context) {
-    return deploy_passes(m, device, root, commit, target, progress, context, COPY_SYSTEM);
+    return deploy_passes(m, device, root, commit, target, progress, context, COPY_SYSTEM, commit ? VERIFY_COMMIT : VERIFY_SYSTEM);
 }

@@ -69,6 +69,8 @@ static bool same_volumes(const install_repair_t *op) {
 install_operation_t install_recovery_operation(install_recovery_state_t state) {
     switch (state) {
     case RECOVERY_PENDING: return RECOVER_CLEANUP;
+    case RECOVERY_FRESH:
+    case RECOVERY_FRESH_COMMIT:
     case RECOVERY_RESUMABLE: return RECOVER_RESUME;
     case RECOVERY_REPAIRABLE: return RECOVER_ESP;
     default: return RECOVER_NONE;

@@ -5,6 +5,7 @@
 #include <kernel/kprint.h>
 #include <sched/process.h>
 #include <sched/sched.h>
+#include <uapi/linux/szpont_block.h>
 
 #define EIO_ERR       (-5)
 #define ENOENT_ERR    (-2)
@@ -1088,6 +1089,9 @@ static int ext2_dir_symlink(vfs_node_t *parent, const char *name, const char *ta
             else {
                 memcpy(buf->data, target, len);
                 buf->dirty = true;
+                /* Publish a long link only after its target has reached the
+                 * device; a replay must never traverse a partial link. */
+                rc = bwrite(buf);
                 brelse(buf);
             }
         }
@@ -1127,6 +1131,30 @@ static int ext2_check_move(ext2_fs_t *fs, uint32_t ino, uint32_t dest) {
     return EIO_ERR;
 }
 
+/* The final private installation rename shortens a staged name in place.
+ * Drain all allocation updates and mark the volume clean BEFORE publishing
+ * the name. No allocation or second directory entry is needed, and the
+ * view is frozen so a reset after publication needs only read-only checks. */
+static int ext2_publish(ext2_node_info_t *parent, const char *from, const char *to) {
+    ext2_fs_t *fs = parent->fs;
+    uint32_t block, offset;
+    int rc = ext2_find_entry(fs, &parent->inode, from, NULL, NULL, &block, &offset, NULL);
+    if (rc) return rc;
+    if ((rc = ext2_reap(fs)) || fs->orphans) return rc ? rc : -16;
+    if ((rc = bflush(fs->dev))) return rc;
+    fs->sb.s_state = EXT2_VALID_FS;
+    memset(fs->sb.s_last_mounted, 0, sizeof(fs->sb.s_last_mounted));
+    fs->readonly = true;
+    if ((rc = ext2_sync_super(fs)) || (rc = block_flush(fs->dev))) return rc;
+    buffer_t *buf = bread(fs->dev, block, fs->block_size);
+    if (!buf) return EIO_ERR;
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + offset);
+    entry->name_len = strlen(to);
+    rc = bwrite(buf);
+    brelse(buf);
+    return rc ? rc : block_flush(fs->dev);
+}
+
 static int ext2_dir_rename(vfs_node_t *old_parent, const char *old_name,
                            vfs_node_t *new_parent, const char *new_name) {
     ext2_node_info_t *oldp = old_parent ? old_parent->device_data : NULL;
@@ -1153,6 +1181,11 @@ static int ext2_dir_rename(vfs_node_t *old_parent, const char *old_name,
         if (directory && !ext2_dir_empty(fs, &target_inode)) return ENOTEMPTY_ERR;
         rc = ext2_replace_entry(fs, &newp->inode, new_name, ino, type);
     } else if (rc == ENOENT_ERR) {
+        uint8_t operation[16];
+        if (newp == oldp && type == EXT2_FT_REG_FILE && strlen(new_name) < strlen(old_name) &&
+            !strncmp(old_name, new_name, strlen(new_name)) &&
+            block_fresh_mount(fs->dev, operation) == SZPONT_BLK_FRESH_COMMIT)
+            return ext2_publish(oldp, old_name, new_name);
         rc = ext2_add_dir_entry(fs, &newp->inode, ino, type, new_name);
     }
     if (rc) return rc;
@@ -1274,6 +1307,8 @@ static int ext2_unmount(vfs_node_t *root) {
     if (rc) return rc;
     if (!fs->readonly) {
         fs->sb.s_state = EXT2_VALID_FS;
+        if (!memcmp(fs->sb.s_last_mounted, SZPONT_FRESH_MAGIC, 8))
+            memset(fs->sb.s_last_mounted, 0, sizeof(fs->sb.s_last_mounted));
         rc = ext2_sync_super(fs);
         if (!rc) rc = block_flush(dev);
         if (rc) {
@@ -1336,7 +1371,7 @@ static bool ext2_has_super(uint32_t group, bool sparse) {
     return false;
 }
 
-static bool ext2_valid_groups(ext2_fs_t *fs) {
+static bool ext2_valid_groups(ext2_fs_t *fs, bool check_bitmaps) {
     size_t table_len = DIV_ROUND_UP(fs->sb.s_inodes_per_group * fs->inode_size, fs->block_size);
     uint32_t reserved = 1 + DIV_ROUND_UP(fs->group_count * sizeof(ext2_group_desc_t), fs->block_size);
     uint64_t free_blocks = 0, free_inodes = 0;
@@ -1349,7 +1384,7 @@ static bool ext2_valid_groups(ext2_fs_t *fs) {
             table < data || table + table_len > end ||
             (blocks >= table && blocks < table + table_len) ||
             (inodes >= table && inodes < table + table_len)) return false;
-        if (fs->readonly) continue;
+        if (!check_bitmaps) continue;
         buffer_t *buf = bread(fs->dev, blocks, fs->block_size);
         if (!buf) return false;
         uint32_t count = 0;
@@ -1377,7 +1412,7 @@ static bool ext2_valid_groups(ext2_fs_t *fs) {
         if (count != gd->bg_free_inodes_count) return false;
         free_inodes += count;
     }
-    return fs->readonly || (free_blocks == fs->sb.s_free_blocks_count && free_inodes == fs->sb.s_free_inodes_count);
+    return !check_bitmaps || (free_blocks == fs->sb.s_free_blocks_count && free_inodes == fs->sb.s_free_inodes_count);
 }
 
 int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
@@ -1391,7 +1426,15 @@ int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
         sb->s_blocks_count <= sb->s_first_data_block || sb->s_inodes_count < EXT2_ROOT_INO ||
         sb->s_first_data_block != (sb->s_log_block_size == 0) ||
         (sb->s_feature_incompat & ~2U)) return EINVAL_ERR;
-    if (!readonly && (sb->s_state != EXT2_VALID_FS || sb->s_last_orphan || sb->s_feature_compat ||
+    /* Only an interrupted private mount from this exact operation can be
+     * replayed. Even read-only recovery probes must pass writable geometry,
+     * allocation bitmap and free-counter checks before granting replay. */
+    char tag[sizeof(sb->s_last_mounted)] = SZPONT_FRESH_MAGIC;
+    unsigned long phase = block_fresh_mount(dev, (uint8_t *)tag + 8);
+    bool strict = !readonly || phase;
+    bool replay = phase && phase != SZPONT_BLK_FRESH_FINAL && !sb->s_state &&
+                  !memcmp(sb->s_last_mounted, tag, sizeof(tag));
+    if (strict && ((sb->s_state != EXT2_VALID_FS && !replay) || sb->s_last_orphan || sb->s_feature_compat ||
                       sb->s_feature_incompat != 2 || (sb->s_feature_ro_compat & ~3U) ||
                       sb->s_rev_level != 1 || sb->s_first_ino < 11 || sb->s_first_ino > sb->s_inodes_per_group)) {
         klog_warn("ext2: %s is unclean or uses unsupported features, refusing writable mount", dev->name);
@@ -1433,11 +1476,12 @@ int ext2_mount(block_device_t *dev, bool readonly, vfs_node_t **out_root) {
         memcpy((uint8_t *)fs->group_descs + i * fs->block_size, buf->data, n);
         brelse(buf);
     }
-    if (!ext2_valid_groups(fs)) { kfree(fs->group_descs); kfree(fs); return EINVAL_ERR; }
+    if (!ext2_valid_groups(fs, strict)) { kfree(fs->group_descs); kfree(fs); return EINVAL_ERR; }
     vfs_node_t *root = ext2_get_node(fs, EXT2_ROOT_INO);
     if (!root || root->flags != VFS_TYPE_DIRECTORY) { ext2_destroy(fs); return EIO_ERR; }
     if (!readonly) {
         fs->sb.s_state = 0;
+        if (phase) memcpy(fs->sb.s_last_mounted, tag, sizeof(tag));
         fs->sb.s_mnt_count++;
         int rc = ext2_sync_super(fs);
         if (!rc) rc = block_flush(dev);

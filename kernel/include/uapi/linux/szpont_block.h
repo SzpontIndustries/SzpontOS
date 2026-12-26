@@ -102,4 +102,25 @@ struct szpont_blk_fresh {
 #define SZPONT_BLK_FRESH_COMMIT 0x12fcUL
 #define SZPONT_BLK_FRESH_FINAL  0x12fdUL
 
+/* Persistent prefix in the alignment slot. Generations are boot-local and
+ * stored as zero; RECLAIM takes a fresh pin with current generations. */
+#define SZPONT_FRESH_MAGIC "SZFRES01"
+#define SZPONT_FRESH_PREPARING 1U
+#define SZPONT_FRESH_COPYING 2U
+#define SZPONT_FRESH_COMMITTING 3U
+struct szpont_fresh_header {
+    uint8_t checksum[32], magic[8], operation[16];
+    uint32_t phase, reserved;
+    struct szpont_blk_fresh identity;
+};
+/* RECLAIM starts read-only. RESUME enables private deployment only for
+ * COPYING. SEAL allows updating the first journal sector before COMMIT.
+ * CLEANUP follows FINAL and permits only journal erasure. */
+#define SZPONT_BLK_FRESH_RECLAIM 0x12feUL
+#define SZPONT_BLK_FRESH_RESUME  0x12ffUL
+#define SZPONT_BLK_FRESH_SEAL    0x1300UL
+#define SZPONT_BLK_FRESH_CLEANUP 0x1301UL
+/* Like DEPLOY after rescan, but require a durable COPYING transaction. */
+#define SZPONT_BLK_FRESH_START   0x1302UL
+
 #endif

@@ -61,6 +61,7 @@ install_record_t install_reinstall_probe(const install_repair_t *op, uint8_t dig
     layout_t p = op->result->plan;
     if (slot(p) < (off_t)(p.usable_start * p.sector) || !read_slot(op, &j) ||
         blake2b256(digest, &j, sizeof(j))) return RECORD_UNCHECKED;
+    if (!memcmp(j.bytes + 32, SZPONT_FRESH_MAGIC, 8)) return RECORD_FRESH;
     return !memcmp(&j, &empty, sizeof(j)) ? RECORD_EMPTY : RECORD_INVALID;
 }
 

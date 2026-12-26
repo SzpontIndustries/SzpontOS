@@ -19,6 +19,7 @@ typedef struct {
     char partuuid[37];
     const install_account_t *account;
     const install_accounts_t *preserved;
+    bool resume_copy;
     int reservation; /* Borrowed whole-disk description for all deployment passes. */
     bool (*before_commit)(const void *context);
     void (*published)(const void *context);

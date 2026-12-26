@@ -16,6 +16,7 @@
 #include "install_repair.h"
 #include "install_reinstall.h"
 #include "install_recovery.h"
+#include "install_fresh.h"
 #include "../block_identity.h"
 
 typedef struct {
@@ -193,6 +194,7 @@ typedef struct {
 
 typedef struct {
     fat32_context_t *esp;
+    uint32_t esp_serial;
     ext2_context_t *root, *home;
     limine_config_t config;
     esp_file_t files[INSTALL_BOOT_FILES + 1];
@@ -260,6 +262,7 @@ static install_error_t prepare_in_memory(install_result_t *r, prepared_t *prepar
         return INSTALL_METADATA;
     }
     r->cause.fat32 = install_fat32_prepare(plan, serial, &full->esp);
+    full->esp_serial = serial;
     if (r->cause.fat32 != FAT32_OK) return INSTALL_FAT32_ERROR;
     if (!partition_guid(prepared->root.partuuid, plan, prepared->metadata, 1)) {
         r->detail = "invalid root PARTUUID";
@@ -386,9 +389,8 @@ done:
     return error;
 }
 
-static bool admit_fresh(int fd, layout_t p, const prepared_t *prepared) {
+static bool fresh_identity(struct szpont_blk_fresh *out, layout_t p, const prepared_t *prepared) {
     struct szpont_blk_fresh pin = {.map = {
-        .generation = prepared->published_generation, .write_generation = prepared->published_write,
         .sector_size = p.sector, .sector_count = p.total,
         .esp = {.start_lba = p.esp_start, .end_lba = p.root_start},
         .root = {.start_lba = p.root_start, .end_lba = p.root_end}
@@ -404,14 +406,8 @@ static bool admit_fresh(int fd, layout_t p, const prepared_t *prepared) {
         strcpy(pin.map.home.partuuid, prepared->root.home_partuuid);
         memcpy(pin.home_uuid, prepared->root.home_uuid, 16);
     }
-    return !ioctl(fd, SZPONT_BLK_FRESH_DEPLOY, &pin);
-}
-
-typedef struct { install_result_t *result; } fresh_commit_t;
-
-static void fresh_published(const void *context) {
-    const fresh_commit_t *commit = context;
-    commit->result->state = DISK_COMMITTED_PENDING;
+    *out = pin;
+    return true;
 }
 
 typedef struct {
@@ -536,7 +532,7 @@ static install_error_t reserve(run_t *run, int fd, const device_t *before, bool 
 }
 
 static install_error_t write_reserved(run_t *run, int fd, const char *name, prepared_t *prepared,
-                                      full_prepared_t *full, bool deploy, bool boot) {
+                                      full_prepared_t *full, bool deploy, fresh_record_t *fresh) {
     install_result_t *r = &run->result;
     begin(run, STAGE_GPT);
     /* Validation failures before the first backup-table command are safe.
@@ -546,6 +542,7 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
         r->state = DISK_INCOMPLETE;
     if (r->cause.gpt != GPT_IO_OK) return INSTALL_GPT_IO;
     if (!full->esp) return INSTALL_OK;
+    if (fresh && !install_fresh_publish(fd, fresh, SZPONT_FRESH_PREPARING)) return INSTALL_METADATA;
 
     begin(run, STAGE_FAT32);
     r->cause.fat32 = install_fat32_write_prepared_disk(fd, full->esp);
@@ -557,10 +554,11 @@ static install_error_t write_reserved(run_t *run, int fd, const char *name, prep
         r->cause.ext2 = install_ext2_write_prepared_disk(fd, full->home);
         if (r->cause.ext2 != EXT2_OK) return INSTALL_EXT2_ERROR;
     }
-    if (boot) {
+    if (fresh) {
         begin(run, STAGE_ESP);
         r->cause.esp = install_esp_populate_disk(fd, full->esp, full->files, INSTALL_BOOT_FILES + 1);
         if (r->cause.esp != ESP_OK) return INSTALL_ESP_ERROR;
+        if (!install_fresh_publish(fd, fresh, SZPONT_FRESH_COPYING)) return INSTALL_METADATA;
     }
     begin(run, STAGE_PUBLISH);
     r->publication = rescan_reserved(fd, name, r->plan, prepared, deploy);
@@ -755,6 +753,23 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
     bool unformatted;
     install_error_t probe = install_recovery_probe(&op, &unformatted);
     if (probe) return probe;
+    if (r->recovery.record == RECORD_FRESH) {
+        if (!run->recovering) {
+            r->detail = "Fresh installation transaction present; use --recover-check";
+            return INSTALL_UNSAFE;
+        }
+        fresh_record_t fresh;
+        install_error_t error = install_fresh_load(&op, &fresh, manifest, boot);
+        if (error || r->recovery.state == RECOVERY_INCOMPLETE) return error;
+        limine_config_t config;
+        esp_file_t files[INSTALL_BOOT_FILES + 1];
+        if (!boot_files(*boot, r->partuuid, &config, files)) return INSTALL_METADATA;
+        op.files = files;
+        run->reservation = open(r->checked_disk, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+        if (run->reservation < 0) return INSTALL_OPEN;
+        op.reservation = run->reservation;
+        return install_fresh_execute(&op, &fresh, *manifest, target, deployment_progress, true);
+    }
     if (r->recovery.record != RECORD_EMPTY) {
         if (run->recovering) {
             r->reinstalling = true;
@@ -969,8 +984,17 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     }
     if (!error && *boot && !install_boot_bind(*boot, r->plan, prepared.metadata, run->profile, &prepared.root.binding))
         error = INSTALL_METADATA;
+    struct szpont_blk_fresh pin = {0};
+    fresh_record_t fresh;
+    prepared.root.account = account;
+    prepared.root.config = &run->config;
+    if (!error && deploy && !fresh_identity(&pin, r->plan, &prepared)) error = INSTALL_METADATA;
+    if (!error && mode == INSTALL_UEFI && !install_fresh_begin(&fresh, &pin, d->model, full.esp_serial,
+                                                              &prepared.root, *manifest))
+        error = INSTALL_METADATA;
     if (!error && (deploy || preflight)) error = revalidate_inventory(run, d, &prepared);
-    if (!error && fd >= 0) error = write_reserved(run, fd, d->name, &prepared, &full, deploy, *boot != NULL);
+    if (!error && fd >= 0) error = write_reserved(run, fd, d->name, &prepared, &full, deploy,
+                                                 mode == INSTALL_UEFI ? &fresh : NULL);
     release_full(&full);
     if (deploy && fd >= 0) run->reservation = fd;
     else if (fd >= 0) {
@@ -982,17 +1006,24 @@ static install_error_t execute(run_t *run, install_mode_t mode, const char *disk
     begin(run, STAGE_RESOLVE);
     r->detail = resolve_root(r, d->name, &prepared);
     if (r->detail) return INSTALL_ROOT;
-    if (!admit_fresh(run->reservation, r->plan, &prepared)) {
+    pin.map.generation = prepared.published_generation;
+    pin.map.write_generation = prepared.published_write;
+    if (ioctl(fd, mode == INSTALL_UEFI ? SZPONT_BLK_FRESH_START : SZPONT_BLK_FRESH_DEPLOY, &pin)) {
         r->detail = "Cannot validate reserved GPT and prepared Ext2 volumes";
         return INSTALL_CHANGED;
     }
-    prepared.root.reservation = run->reservation;
-    prepared.root.published = fresh_published;
-    prepared.root.commit_context = &(fresh_commit_t){r};
+    if (mode == INSTALL_UEFI) {
+        int reader = open(disk, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (reader < 0) return INSTALL_OPEN;
+        install_repair_t op = {.result = r, .reader = reader, .reservation = fd, .files = full.files,
+                               .context = run, .stage = begin};
+        error = install_fresh_execute(&op, &fresh, *manifest, target, deployment_progress, false);
+        if (close(reader) && !error) return INSTALL_CLOSE;
+        return error;
+    }
+    prepared.root.reservation = fd;
     strcpy(prepared.root.home_path, r->home_path);
-    prepared.root.account = account;
-    prepared.root.config = &run->config;
-    return install_deploy(*manifest, r->root_path, &prepared.root, mode == INSTALL_UEFI,
+    return install_deploy(*manifest, r->root_path, &prepared.root, false,
                           target, deployment_progress, run) ? INSTALL_DEPLOYMENT : INSTALL_OK;
 }
 
@@ -1133,7 +1164,7 @@ install_result_t install_run_checked(const install_request_t *request, install_p
         if (mode == INSTALL_DEPLOY) r->state = DISK_DEPLOYED;
         if (mode == INSTALL_UEFI || mode == INSTALL_REINSTALL_KEEP_HOME) r->state = DISK_INSTALL_VERIFIED;
         if (mode == INSTALL_REPAIR_BOOT) r->state = DISK_REPAIRED;
-        if (mode == INSTALL_RECOVER_APPLY) r->state = r->reinstalling ? DISK_INSTALL_VERIFIED : DISK_REPAIRED;
+        if (mode == INSTALL_RECOVER_APPLY) r->state = run.operation == RECOVER_ESP ? DISK_REPAIRED : DISK_INSTALL_VERIFIED;
     }
     return *r;
 }

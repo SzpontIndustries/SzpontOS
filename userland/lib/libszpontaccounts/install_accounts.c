@@ -229,7 +229,7 @@ bool install_accounts_restore(const char *root, const install_accounts_t *a, boo
     return true;
 }
 
-static bool account_pass(const char *root, const install_account_t *expected, bool create) {
+static bool account_pass(const char *root, const install_account_t *expected, bool create, bool resume) {
     const install_account_t *a = expected;
     if (!install_account_valid(expected)) return false;
     char path[256], text[512], actual[512];
@@ -247,6 +247,12 @@ static bool account_pass(const char *root, const install_account_t *expected, bo
         int n = snprintf(text, sizeof(text), files[i].format, a->name, second, a->name, a->name);
         if (n <= 0 || (size_t)n >= sizeof(text)) return false;
         if (create) {
+            if (resume) {
+                struct stat st;
+                if (!lstat(path, &st)) {
+                    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid || unlink(path)) return false;
+                } else if (errno != ENOENT) return false;
+            }
             int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
             if (fd < 0) return false;
             ssize_t written = write(fd, text, n);
@@ -255,14 +261,22 @@ static bool account_pass(const char *root, const install_account_t *expected, bo
     }
     for (unsigned i = 0; account_dirs[i]; ++i) {
         snprintf(path, sizeof(path), "%s/home/%s%s", root, a->name, account_dirs[i]);
-        if (create && (mkdir(path, 0700) || chown(path, 1000, 1000) || chmod(path, 0700))) return false;
+        if (create) {
+            if (mkdir(path, 0700) && !(resume && errno == EEXIST &&
+                (metadata(path, S_IFDIR | 0700, 0) || metadata(path, S_IFDIR | 0700, 1000)))) return false;
+            if (chown(path, 1000, 1000) || chmod(path, 0700)) return false;
+        }
         if (!metadata(path, S_IFDIR | 0700, 1000)) return false;
     }
     return true;
 }
 
 bool install_accounts_write(const char *root, const install_account_t *a) {
-    return account_pass(root, a, true);
+    return account_pass(root, a, true, false);
+}
+
+bool install_accounts_resume(const char *root, const install_account_t *a) {
+    return account_pass(root, a, true, true);
 }
 
 bool install_accounts_verify(const char *root, const install_account_t *expected) {
@@ -272,5 +286,5 @@ bool install_accounts_verify(const char *root, const install_account_t *expected
     }
     /* The exact factory image must also be accepted by PID 1 and keep-home. */
     install_accounts_t accounts;
-    return account_pass(root, expected, false) && install_accounts_read(root, &accounts);
+    return account_pass(root, expected, false, false) && install_accounts_read(root, &accounts);
 }

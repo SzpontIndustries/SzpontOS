@@ -31,7 +31,7 @@ const char *install_stage_name(install_stage_t stage) {
     case STAGE_SYNC_COMMIT: return "Ext2: synchronizing installation commit";
     case STAGE_VERIFY_COMMIT: return "Verifying installation commit";
     case STAGE_CLEANUP: return "Cleaning up mountpoint";
-    case STAGE_CLEAR_RECOVERY: return "Clearing verified reinstall record";
+    case STAGE_CLEAR_RECOVERY: return "Clearing verified installation record";
     default: return "Unknown stage";
     }
 }

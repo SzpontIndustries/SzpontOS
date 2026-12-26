@@ -29,6 +29,7 @@ const char *install_account_prepare(install_account_t *out, const char *name, co
 bool install_account_valid(const install_account_t *account);
 bool install_account_path(const char *path);
 bool install_accounts_write(const char *root, const install_account_t *account);
+bool install_accounts_resume(const char *root, const install_account_t *account);
 /* Without an expected account, reconstruct the policy from the installed identity. */
 bool install_accounts_verify(const char *root, const install_account_t *expected);
 #endif

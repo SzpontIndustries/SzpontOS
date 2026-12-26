@@ -48,6 +48,7 @@ typedef struct block_device {
     pid_t layout_pid;
     uint64_t published_write;
     struct szpont_blk_fresh *fresh;
+    uint8_t fresh_operation[16];
     bool replace_map; /* One-shot permission belonging to owner. */
     size_t retired_at; /* Old partition alias; registry length that supersedes it. */
     size_t partition_generation; /* Monotonic publication ID for whole disks. */
@@ -92,6 +93,7 @@ partition_status_t block_partition_status(const block_device_t *disk);
 const char *partition_status_name(partition_status_t status);
 bool block_is_mounted(block_device_t *dev);
 bool block_claim_mount_mode(block_device_t *dev, struct file_descriptor *reservation, bool readonly);
+unsigned long block_fresh_mount(block_device_t *dev, uint8_t operation[16]);
 static inline bool block_claim_mount(block_device_t *dev) {
     return block_claim_mount_mode(dev, NULL, false);
 }

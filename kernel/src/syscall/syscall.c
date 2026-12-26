@@ -3004,12 +3004,14 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
             if (proc->euid) rc = -1;
             else if (!copy_from_user(&pin, (uintptr_t)argp, sizeof(pin))) rc = -14;
             else rc = block_reserve_reinstall(file, &pin);
-        } else if (request == SZPONT_BLK_FRESH_DEPLOY) {
+        } else if (request == SZPONT_BLK_FRESH_DEPLOY || request == SZPONT_BLK_FRESH_START ||
+                   request == SZPONT_BLK_FRESH_RECLAIM) {
             struct szpont_blk_fresh pin;
             if (proc->euid) rc = -1;
             else if (!copy_from_user(&pin, (uintptr_t)argp, sizeof(pin))) rc = -14;
             else rc = block_fresh_transition(file, request, &pin);
-        } else if (request == SZPONT_BLK_FRESH_COMMIT || request == SZPONT_BLK_FRESH_FINAL)
+        } else if (request == SZPONT_BLK_FRESH_COMMIT || request == SZPONT_BLK_FRESH_FINAL ||
+                   (request >= SZPONT_BLK_FRESH_RESUME && request <= SZPONT_BLK_FRESH_CLEANUP))
             rc = proc->euid ? -1 : block_fresh_transition(file, request, NULL);
         else if (request == SZPONT_BLK_REINSTALL_FORMAT || request == SZPONT_BLK_REINSTALL_DEPLOY ||
                    request == SZPONT_BLK_REINSTALL_FINAL || request == SZPONT_BLK_REINSTALL_CLEANUP)
@@ -3029,7 +3031,7 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
     if (request == SZPONT_BLK_GET_RESERVED_INFO || request == SZPONT_BLK_RESCAN_RESERVED ||
         request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT ||
         request == SZPONT_BLK_RESERVE_ESP_REPAIR ||
-        (request >= SZPONT_BLK_RESERVE_REINSTALL && request <= SZPONT_BLK_FRESH_FINAL)) return -9;
+        (request >= SZPONT_BLK_RESERVE_REINSTALL && request <= SZPONT_BLK_FRESH_START)) return -9;
     if (fd == 0 || fd == 1 || fd == 2) {
         return tty_ioctl(request, argp, false);
     }
