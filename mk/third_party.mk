@@ -1800,7 +1800,7 @@ $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg: $(XSERVER_BUILD_DIR)/build.ninja
 	fi
 	@ninja -j$(JOBS) -C $(XSERVER_BUILD_DIR)
 
-$(ROOTFS_DIR)/usr/bin/Xorg: $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg userland/skeleton/etc/X11/xorg.conf | $(ROOTFS_DIR)
+$(ROOTFS_DIR)/usr/bin/Xorg: $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg userland/skeleton/etc/X11/xorg.conf userland/skeleton/etc/X11/xorg-sw.conf | $(ROOTFS_DIR)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/lib/xorg/modules/drivers $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/drivers $(ROOTFS_DIR)/etc/X11 $(ROOTFS_DIR)/var/log $(ROOTFS_DIR)/var/lib/xkb
 	@DESTDIR=$(SYSROOT_DIR) ninja -j$(JOBS) -C $(XSERVER_BUILD_DIR) install
 	@test -f $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg || { echo "  [ERR] Xorg build nie utworzyl binarki Xorg"; exit 1; }
@@ -1818,8 +1818,7 @@ $(ROOTFS_DIR)/usr/bin/Xorg: $(XSERVER_BUILD_DIR)/hw/xfree86/Xorg userland/skelet
 	@cp -f $(XSERVER_BUILD_DIR)/hw/xfree86/glamor_egl/*.so $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/ 2>/dev/null || true
 	@ln -sf libglamoregl.so $(ROOTFS_DIR)/usr/lib/xorg/modules/glamoregl.so 2>/dev/null || true
 	@ln -sf libglamoregl.so $(ROOTFS_DIR)/usr/lib/xorg/modules/xlibre-25/glamoregl.so 2>/dev/null || true
-	@cp -f userland/skeleton/etc/X11/xorg.conf $(ROOTFS_DIR)/etc/X11/xorg.conf 2>/dev/null || true
-	@cp -f userland/skeleton/etc/X11/xorg-sw.conf $(ROOTFS_DIR)/etc/X11/xorg-sw.conf 2>/dev/null || true
+	@cp -f userland/skeleton/etc/X11/xorg.conf userland/skeleton/etc/X11/xorg-sw.conf $(ROOTFS_DIR)/etc/X11/
 
 MOUSE_SRCS := third_party/xf86-input-mouse/src/mouse.c third_party/xf86-input-mouse/src/pnp.c third_party/xf86-input-mouse/src/lnx_mouse.c
 MOUSE_OBJS := $(patsubst third_party/xf86-input-mouse/src/%.c, $(MOUSE_BUILD_DIR)/%.o, $(MOUSE_SRCS))

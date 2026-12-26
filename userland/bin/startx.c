@@ -19,6 +19,8 @@
 #include <sys/un.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+#include <libdrm/virtgpu_drm.h>
+#include <time.h>
 #include <xcb/xcb.h>
 #include "../install_session.h"
 #include "../login_session.h"
@@ -47,16 +49,22 @@ static void request_stop(int sig) {
     stopping = sig;
 }
 
-static void stop_child(pid_t pid) {
-    if (pid <= 1) return;
+static int stop_child(pid_t pid) {
+    int status;
+    if (pid <= 1) return -1;
     kill(pid, SIGTERM);
     for (int i = 0; i < 20; ++i) {
-        pid_t done = waitpid(pid, NULL, WNOHANG);
-        if (done == pid || (done < 0 && errno == ECHILD)) return;
+        pid_t done = waitpid(pid, &status, WNOHANG);
+        if (done == pid) return status;
+        if (done < 0 && errno == ECHILD) return -1;
         usleep(25000);
     }
     kill(pid, SIGKILL);
-    while (waitpid(pid, NULL, 0) < 0 && errno != ECHILD) usleep(25000);
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno == ECHILD) return -1;
+        usleep(25000);
+    }
+    return status;
 }
 
 static int finish(int status) {
@@ -83,7 +91,7 @@ static int finish(int status) {
             }
         }
     }
-    printf("\033[2J\033[H\033[?25h[startx] Returning to TTY.\n");
+    printf("\033[2J\033[H\033[?25h[startx] %sReturning to TTY.\n", status ? "" : "X11 session ended cleanly. ");
     return status;
 }
 
@@ -130,52 +138,178 @@ static int connect_display(void) {
 
     int res = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
     if (!res) return fd;
+    int error = errno;
     close(fd);
+    errno = error;
     return -1;
 }
 
-/* Xorg can enable local access if it cannot load -auth. Require an explicit
- * SetupFailed without credentials, then a full setup via libxcb/libXau. */
-static int probe_display(void) {
-    int fd;
-    while ((fd = connect_display()) < 0) usleep(50000);
+static bool display_free(void) {
+    int fd = connect_display();
+    if (fd < 0) return errno == ECONNREFUSED || errno == ENOENT;
+    close(fd);
+    return false;
+}
+
+static bool server_peer(int fd) {
     struct ucred peer;
     socklen_t size = sizeof(peer);
+    return !getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) && size == sizeof(peer) &&
+           peer.pid == g_server_pid && peer.uid == geteuid();
+}
+
+enum startup { READY, RETRY, FAILED, UNSAFE = SESSION_DISPLAY_UNSAFE };
+
+/* Xorg can enable local access if it cannot load -auth. Require an explicit
+ * SetupFailed without credentials. Pin the second socket to the same child
+ * before allowing libxcb to transmit the private cookie. */
+static int probe_display(void) {
+    int fd;
+    while ((fd = connect_display()) < 0) {
+        if (errno != ECONNREFUSED && errno != ENOENT) return UNSAFE;
+        usleep(50000);
+    }
     const unsigned char setup[12] = {'l', 0, 11};
     unsigned char reply[8];
-    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) || size != sizeof(peer) ||
-        peer.pid != g_server_pid || peer.uid != geteuid() || write(fd, setup, sizeof(setup)) != sizeof(setup)) return 1;
+    if (!server_peer(fd)) return UNSAFE;
+    if (write(fd, setup, sizeof(setup)) != sizeof(setup)) return FAILED;
     for (size_t used = 0; used < sizeof(reply);) {
         ssize_t n = read(fd, reply + used, sizeof(reply) - used);
-        if (n <= 0) return 1;
+        if (n <= 0) return FAILED;
         used += n;
     }
     close(fd);
-    if (reply[0] != 0 || reply[2] != 11) return 1;
-    xcb_connection_t *conn = xcb_connect(":0", NULL);
+    if (reply[0] != 0 || reply[2] != 11 || reply[3]) return UNSAFE;
+    xauth_record_t record;
+    if (read_authority(authority, geteuid(), getegid(), &record)) return UNSAFE;
+    fd = connect_display();
+    if (fd < 0) return FAILED;
+    if (!server_peer(fd)) return UNSAFE;
+    xcb_auth_info_t auth = {18, "MIT-MAGIC-COOKIE-1", 16, (char *)record.bytes + record.length - 16};
+    xcb_connection_t *conn = xcb_connect_to_fd(fd, &auth);
     bool ok = conn && !xcb_connection_has_error(conn) && xcb_get_setup(conn)->roots_len;
     if (conn) xcb_disconnect(conn);
-    return ok ? 0 : 1;
+    return ok ? READY : UNSAFE;
 }
 
-static bool await_display(void) {
+static enum startup server_state(void) {
+    pid_t done = waitpid(g_server_pid, NULL, WNOHANG);
+    if (!done) return READY;
+    if (done > 0 || errno == ECHILD) g_server_pid = -1;
+    return done > 0 ? RETRY : FAILED;
+}
+
+static enum startup await_display(void) {
+    struct timespec start, now;
+    if (clock_gettime(CLOCK_MONOTONIC, &start)) return FAILED;
     pid_t probe = fork();
-    if (probe < 0) return false;
+    if (probe < 0) return FAILED;
     if (!probe) {
         signal(SIGTERM, SIG_DFL);
+        signal(SIGPIPE, SIG_IGN);
         _exit(probe_display());
     }
-    for (int i = 0; i < 300 && !stopping; ++i) {
+    enum startup result = FAILED;
+    while (!stopping) {
         int status;
-        if (waitpid(g_server_pid, NULL, WNOHANG) == g_server_pid) {
-            g_server_pid = -1;
+        pid_t done = waitpid(probe, &status, WNOHANG);
+        if (done == probe) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status) == UNSAFE) return UNSAFE;
+            result = server_state();
+            if (result == READY && WEXITSTATUS(status) != READY) return UNSAFE;
+            return result;
+        }
+        if (done < 0 && errno == ECHILD) return FAILED;
+        result = server_state();
+        if (result != READY) break;
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = FAILED; break; }
+        if (now.tv_sec - start.tv_sec >= 15 + (now.tv_nsec < start.tv_nsec)) {
+            result = RETRY;
             break;
         }
-        if (waitpid(probe, &status, WNOHANG) == probe) return WIFEXITED(status) && !WEXITSTATUS(status);
         usleep(50000);
     }
-    stop_child(probe);
-    return false;
+    int status = stop_child(probe);
+    if (status < 0 || (WIFEXITED(status) && WEXITSTATUS(status) == UNSAFE)) return UNSAFE;
+    return stopping ? FAILED : result;
+}
+
+enum gpu { GPU_OTHER, GPU_I915, GPU_VIRGL };
+enum profile { VIRGL, CROCUS, SHADOW };
+
+static enum gpu detect_gpu(void) {
+    int fd = open("/dev/dri/card0", O_RDWR);
+    if (fd < 0) return GPU_OTHER;
+    char name[64] = {0};
+    struct drm_version version = {.name_len = sizeof(name) - 1, .name = name};
+    enum gpu gpu = GPU_OTHER;
+    if (!ioctl(fd, DRM_IOCTL_VERSION, &version)) {
+        if (!strcmp(name, "i915")) gpu = GPU_I915;
+        if (!strcmp(name, "virtio_gpu")) {
+            uint64_t features = 0;
+            struct drm_virtgpu_getparam param = {
+                .param = VIRTGPU_PARAM_3D_FEATURES, .value = (uintptr_t)&features
+            };
+            if (!ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &param) && features == 1) gpu = GPU_VIRGL;
+        }
+    }
+    close(fd);
+    return gpu;
+}
+
+static enum profile initial_profile(void) {
+    const char *sw = getenv("XORG_SW"), *glamor = getenv("XORG_GLAMOR");
+    if (sw && !strcmp(sw, "1")) {
+        puts("[startx] Forced software fallback via XORG_SW=1 (xorg-sw.conf)");
+        return SHADOW;
+    }
+    enum gpu gpu = detect_gpu();
+    if (gpu == GPU_VIRGL) return VIRGL;
+    if (gpu == GPU_I915 && glamor && !strcmp(glamor, "1")) return CROCUS;
+    return SHADOW;
+}
+
+static int configure_mesa(enum profile profile) {
+    if (unsetenv("CROCUS_GEN8") || unsetenv("GALLIUM_DRIVER") ||
+        unsetenv("LIBGL_ALWAYS_SOFTWARE") || unsetenv("MESA_LOADER_DRIVER_OVERRIDE")) return -1;
+    if (profile == SHADOW)
+        return setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) || setenv("GALLIUM_DRIVER", "softpipe", 1);
+    if (profile == CROCUS && setenv("CROCUS_GEN8", "1", 1)) return -1;
+    return setenv("MESA_LOADER_DRIVER_OVERRIDE", profile == VIRGL ? "virtio_gpu" : "crocus", 1);
+}
+
+static enum startup launch_server(const char *bin, const char *display, enum profile profile) {
+    const char *config = profile == SHADOW ? "/etc/X11/xorg-sw.conf" : "/etc/X11/xorg.conf";
+    if (!display_free()) {
+        fprintf(stderr, "[startx] Display %s occupied or inaccessible.\n", display);
+        return UNSAFE;
+    }
+    if (access(config, R_OK)) {
+        perror(config);
+        return RETRY;
+    }
+    if (configure_mesa(profile)) {
+        perror("[startx] Mesa environment");
+        return FAILED;
+    }
+    printf("[startx] Starting X11 Server: %s %s: %s (%s)\n", bin, display,
+           profile == SHADOW ? "ShadowFB/softpipe" : profile == VIRGL ? "Virgl" : "Crocus", config);
+    if (stopping) return FAILED;
+    g_server_pid = fork();
+    if (g_server_pid < 0) {
+        perror("[startx] Failed to fork X server");
+        return FAILED;
+    }
+    if (!g_server_pid) {
+        extern char **environ;
+        char *args[] = {(char *)bin, (char *)display, "-config", (char *)config,
+                        "-auth", authority, "-nolisten", "tcp", "-noreset", NULL};
+        if (stopping) _exit(1);
+        execve(bin, args, environ);
+        perror("[startx] Failed to execute X server");
+        _exit(1);
+    }
+    return await_display();
 }
 
 static void print_banner(void) {
@@ -236,141 +370,15 @@ int main(int argc, char *argv[]) {
     mkdir("/var", 0755);
     mkdir("/var/log", 0755);
 
-    /* Do not attach a second login manager to an existing display. */
-    int existing = connect_display();
-    if (existing >= 0) {
-        close(existing);
-        fprintf(stderr, "[startx] An X11 server is already running on %s.\n", display);
-        return 1;
-    }
-
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
     signal(SIGTERM, request_stop);
     signal(SIGHUP, request_stop);
     if (prepare_authority(argc == 1)) {
         perror("[startx] Cannot create private Xauthority");
-        return finish(1);
+        return finish(SESSION_DISPLAY_UNSAFE);
     }
 
-    /* Detect DRM driver to pick hardware accelerated or software fallback config */
-    const char *config_path = "/etc/X11/xorg-sw.conf";
-    int drm_fd = open("/dev/dri/card0", O_RDWR);
-    if (drm_fd >= 0) {
-        struct {
-            int version_major;
-            int version_minor;
-            int version_patchlevel;
-            size_t name_len;
-            char *name;
-            size_t date_len;
-            char *date;
-            size_t desc_len;
-            char *desc;
-        } ver;
-        char name_buf[64] = {0};
-        memset(&ver, 0, sizeof(ver));
-        ver.name = name_buf;
-        ver.name_len = sizeof(name_buf) - 1;
-        int hardware_accel = 0;
-        if (ioctl(drm_fd, 0xc0406400, &ver) == 0) {
-            if (strcmp(name_buf, "i915") == 0) {
-                if (getenv("XORG_GLAMOR") != NULL && strcmp(getenv("XORG_GLAMOR"), "1") == 0) {
-                    hardware_accel = 1;
-                    setenv("CROCUS_GEN8", "1", 1);
-                    setenv("MESA_LOADER_DRIVER_OVERRIDE", "crocus", 1);
-                    printf(COLOR_GREEN "[startx] Detected Intel GPU ('%s') -> glamor enabled via XORG_GLAMOR=1" COLOR_RESET "\n",
-                           name_buf);
-                } else {
-                    /* Safe linear GOP/KMS ShadowFB scanout avoids Gen9/glamor freezes on laptops */
-                    hardware_accel = 0;
-                    unsetenv("CROCUS_GEN8");
-                    unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
-                    printf(COLOR_GREEN "[startx] Detected Intel GPU ('%s') -> KMS ShadowFB scanout enabled" COLOR_RESET "\n",
-                           name_buf);
-                }
-            } else if (strcmp(name_buf, "virtio_gpu") == 0) {
-                /* Check if host actually supports Virgl 3D hardware acceleration */
-                struct {
-                    uint64_t param;
-                    uint64_t value;
-                } gp;
-                uint64_t val = 0;
-                memset(&gp, 0, sizeof(gp));
-                gp.param = 1; /* VIRTGPU_PARAM_3D_FEATURES */
-                gp.value = (uint64_t)(uintptr_t)&val;
-                if (ioctl(drm_fd, 0xc0106443, &gp) == 0 && val == 1) {
-                    hardware_accel = 1;
-                    unsetenv("CROCUS_GEN8");
-                    setenv("MESA_LOADER_DRIVER_OVERRIDE", "virtio_gpu", 1);
-                    printf(COLOR_GREEN "[startx] Detected VirtIO 3D GPU ('%s') -> 3D hardware acceleration enabled (virgl)" COLOR_RESET "\n",
-                           name_buf);
-                } else {
-                    hardware_accel = 1;
-                    unsetenv("CROCUS_GEN8");
-                    setenv("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast", 1);
-                    printf(COLOR_CYAN "[startx] Detected 2D VirtIO GPU -> using software 3D fallback" COLOR_RESET "\n");
-                }
-            } else if (strcmp(name_buf, "szpont-drm") == 0) {
-                hardware_accel = 1;
-                setenv("MESA_LOADER_DRIVER_OVERRIDE", "kms_swrast", 1);
-            } else {
-                hardware_accel = 0;
-                unsetenv("CROCUS_GEN8");
-                unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
-            }
-
-            if (getenv("XORG_SW") != NULL && strcmp(getenv("XORG_SW"), "1") == 0) {
-                hardware_accel = 0;
-                unsetenv("MESA_LOADER_DRIVER_OVERRIDE");
-                printf(COLOR_YELLOW "[startx] Forced software fallback via XORG_SW=1 (xorg-sw.conf)" COLOR_RESET "\n");
-            }
-
-            if (hardware_accel) {
-                if (access("/etc/X11/xorg.conf", R_OK) == 0) {
-                    config_path = "/etc/X11/xorg.conf";
-                } else if (access("/etc/X11/xorg-sw.conf", R_OK) == 0) {
-                    config_path = "/etc/X11/xorg-sw.conf";
-                }
-                printf(COLOR_GREEN "[startx] Using DRM/KMS Xorg config: %s" COLOR_RESET "\n", config_path);
-            } else {
-                if (access("/etc/X11/xorg-sw.conf", R_OK) == 0) {
-                    config_path = "/etc/X11/xorg-sw.conf";
-                } else if (access("/etc/X11/xorg.conf", R_OK) == 0) {
-                    config_path = "/etc/X11/xorg.conf";
-                }
-                printf(COLOR_CYAN "[startx] Using software fallback Xorg config: %s (ShadowFB)" COLOR_RESET "\n", config_path);
-            }
-        }
-        close(drm_fd);
-    }
-
-    /* 1. Launch X Server */
-    printf(COLOR_YELLOW "[startx] Starting X11 Server: %s %s..." COLOR_RESET "\n", server_bin, display);
-    g_server_pid = fork();
-    if (g_server_pid < 0) {
-        perror("[startx] Failed to fork X server");
-        return finish(1);
-    }
-
-    if (g_server_pid == 0) {
-        /* Child: Exec X Server */
-        extern char **environ;
-        char *server_argv[] = {(char *)server_bin, (char *)display, "-config", (char *)config_path,
-                               "-auth", authority, "-nolisten", "tcp", "-noreset", NULL};
-        execve(server_bin, server_argv, environ);
-        perror("[startx] Failed to execute X server");
-        _exit(1);
-    }
-
-    /* Bound both setup exchanges, even if a server stalls mid-handshake. */
-    printf("[startx] Waiting for X server on display %s...\n", display);
-    if (!await_display() || stopping) {
-        fputs("[startx] X server authorization check failed.\n", stderr);
-        return finish(1);
-    }
-
-    printf(COLOR_GREEN "[startx] X server ready! Setting DISPLAY=%s" COLOR_RESET "\n", display);
     setenv("TERM", "xterm-256color", 0);
     setenv("COLORTERM", "truecolor", 0);
     setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 0);
@@ -382,8 +390,28 @@ int main(int argc, char *argv[]) {
     setenv("SHELL", "/bin/sh", 0);
     setenv("WINDOWPATH", "1", 0);
 
-    /* 3. Launch Graphical Client */
+    enum profile profile = initial_profile();
+    for (;;) {
+        if (stopping) return finish(argc == 1 ? 0 : 1);
+        enum startup result = launch_server(server_bin, display, profile);
+        if (stopping) return finish(argc == 1 ? 0 : 1);
+        if (result == READY) break;
+        if (result == UNSAFE) {
+            fputs("[startx] Cannot verify X server identity or authorization.\n", stderr);
+            return finish(SESSION_DISPLAY_UNSAFE);
+        }
+        if (result != RETRY || profile == SHADOW) {
+            fputs("[startx] X server initialization failed.\n", stderr);
+            return finish(1);
+        }
+        stop_child(g_server_pid);
+        g_server_pid = -1;
+        fputs("[startx] Acceleration failed or timed out; trying ShadowFB once.\n", stderr);
+        profile = SHADOW;
+    }
+
     printf(COLOR_YELLOW "[startx] Starting graphical session: Szpont Experience (%s)" COLOR_RESET "\n", client_bin);
+    if (stopping) return finish(argc == 1 ? 0 : 1);
     g_client_pid = fork();
     if (g_client_pid < 0) {
         perror("[startx] Failed to fork client");
@@ -396,6 +424,7 @@ int main(int argc, char *argv[]) {
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         extern char **environ;
+        if (stopping) _exit(1);
         execve(client_bin, client_args, environ);
         perror("[startx] Failed to execute client");
         _exit(1);
@@ -430,5 +459,5 @@ int main(int argc, char *argv[]) {
             return finish(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
         }
     }
-    return finish(1);
+    return finish(stopping && argc == 1 ? 0 : 1);
 }

@@ -13,8 +13,6 @@ export MAGIC=/etc/magic:/usr/share/misc/magic
 export LANG=${LANG:-C.UTF-8}
 export XFILESEARCHPATH=/etc/X11/app-defaults/%N:/usr/share/X11/app-defaults/%N:/usr/lib/X11/app-defaults/%N
 export XAPPLRESDIR=/etc/X11/app-defaults
-export CROCUS_GEN8=1
-export MESA_LOADER_DRIVER_OVERRIDE=crocus
 
 # Source interactive shell configuration
 if [ -f /etc/shrc ]; then

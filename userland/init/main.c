@@ -1684,11 +1684,13 @@ static init_state_t state_multi_user(void) {
                 }
                 continue;
             }
-            if (policy == POLICY_INSTALLED) {
+            if (policy == POLICY_INSTALLED || policy == POLICY_LIVE) {
                 fprintf(stderr, "[INIT] startx failed (status %d, attempt %u/3)\n", status, ++sp->desktop_failures);
-                if (sp->desktop_failures >= 3) {
+                if (code == SESSION_DISPLAY_UNSAFE || sp->desktop_failures >= 3) {
                     sp->is_desktop = false;
-                    fputs("[INIT] Draining graphical session before /bin/login on console; retry with init 5\n", stderr);
+                    sp->resume = 0;
+                    fprintf(stderr, "[INIT] Draining graphical session before %s on console; retry with init 5\n",
+                            session_command(sp));
                 } else sp->retry_at = now + 1;
                 continue;
             }

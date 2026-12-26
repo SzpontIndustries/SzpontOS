@@ -19,6 +19,7 @@
 #define SESSION_PREFIX "/run/szpont-"
 #define SESSION_TEXT_CONSOLE 42
 #define SESSION_ROTATE 43
+#define SESSION_DISPLAY_UNSAFE 44
 #define SESSION_RESUME "SZPONT_GREETER_RESUME"
 #define XAUTH_FILE "/Xauthority"
 
@@ -233,23 +234,28 @@ static inline int publish_authority(const char *path, const xauth_record_t *reco
     return 0;
 }
 
+static inline int read_authority(const char *src, uid_t uid, gid_t gid, xauth_record_t *record) {
+    if (!getenv("XAUTHORITY") || strcmp(getenv("XAUTHORITY"), src)) { errno = EACCES; return -1; }
+    int fd = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat st;
+    unsigned char header[sizeof(record->bytes)];
+    bool failed = authority_header(record) || fstat(fd, &st) || !valid_authority(&st, uid, gid, record->length) ||
+                  read(fd, header, record->length - 16) != (ssize_t)record->length - 16 ||
+                  memcmp(record->bytes, header, record->length - 16) ||
+                  read(fd, record->bytes + record->length - 16, 16) != 16;
+    if (close(fd) || failed) { errno = EACCES; return -1; }
+    return 0;
+}
+
 static inline int handoff_authority(const session_parent_t *parent, const char *dst, uid_t uid, gid_t gid) {
     char src[96];
     ino_t inode = 0;
     snprintf(src, sizeof(src), "%s/x11", parent->path);
     if (check_runtime(src, 0, 0, &inode)) return -1;
     strcat(src, XAUTH_FILE);
-    if (!getenv("XAUTHORITY") || strcmp(getenv("XAUTHORITY"), src)) { errno = EACCES; return -1; }
-    int fd = open(src, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    struct stat st;
     xauth_record_t record;
-    unsigned char header[sizeof(record.bytes)];
-    bool failed = authority_header(&record) || fstat(fd, &st) || !valid_authority(&st, 0, 0, record.length) ||
-                  read(fd, header, record.length - 16) != (ssize_t)record.length - 16 ||
-                  memcmp(record.bytes, header, record.length - 16) ||
-                  read(fd, record.bytes + record.length - 16, 16) != 16;
-    if (close(fd) || failed) { errno = EACCES; return -1; }
+    if (read_authority(src, 0, 0, &record)) return -1;
     return publish_authority(dst, &record, uid, gid);
 }
 
@@ -293,7 +299,8 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
     if (chdir(pw->pw_dir) || access(pw->pw_dir, X_OK) ||
         check_runtime(runtime, pw->pw_uid, pw->pw_gid, &inode) || access(runtime, R_OK | W_OK | X_OK)) return -1;
 
-    const char *keys[] = {"TERM", "DISPLAY", "MESA_LOADER_DRIVER_OVERRIDE", "CROCUS_GEN8", "WINDOWPATH"};
+    const char *keys[] = {"TERM", "DISPLAY", "MESA_LOADER_DRIVER_OVERRIDE", "CROCUS_GEN8",
+                          "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER", "WINDOWPATH"};
     char values[sizeof(keys) / sizeof(keys[0])][128];
     size_t count = desktop ? sizeof(keys) / sizeof(keys[0]) : 1;
     for (size_t i = 0; i < count; ++i) {

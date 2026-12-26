@@ -234,10 +234,15 @@ def install_regional_assets(root):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         dest.chmod(0o644)
-    for name in ('xorg.conf', 'xorg-sw.conf'):
+    for name, accel, shadow in (('xorg.conf', b'glamor', b'false'), ('xorg-sw.conf', b'none', b'true')):
         data = (root / 'etc/X11' / name).read_bytes()
         if len(data) >= 4096 or data.count(b'Option "XkbLayout" "us"') != 1:
             raise RuntimeError(f'Invalid XKB template: {name}')
+        lines = [line.split() for line in data.splitlines()]
+        for key, value in ((b'AccelMethod', accel), (b'ShadowFB', shadow), (b'kmsdev', b'/dev/dri/card0')):
+            options = [line[2:] for line in lines if line[:2] == [b'Option', b'"' + key + b'"']]
+            if options != [[b'"' + value + b'"']]:
+                raise RuntimeError(f'{name}: expected a single {key.decode()}={value.decode()} option')
         dest = root / 'usr/share/szpontinstall' / name
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
