@@ -49,6 +49,16 @@ FileResult load_file(const std::string &path, std::string &data, struct stat &st
         if (data.size() + size > SzpontUI::max_text_bytes) { result = FileResult::TooLarge; break; }
         data.append(buffer, static_cast<size_t>(size));
     }
+    // Bind the saved snapshot to the bytes read through this descriptor. A
+    // concurrent writer must not leave the editor believing it loaded a
+    // stable version when the file changed during the read.
+    struct stat after {};
+    if (result == FileResult::Ok &&
+        (fstat(fd, &after) != 0 || !same_file(status, after) || status.st_size != after.st_size ||
+         status.st_mtim.tv_sec != after.st_mtim.tv_sec || status.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+         status.st_ctim.tv_sec != after.st_ctim.tv_sec || status.st_ctim.tv_nsec != after.st_ctim.tv_nsec)) {
+        result = FileResult::Unavailable;
+    }
     close(fd);
     return result;
 }
@@ -216,7 +226,9 @@ StoreResult store_file(const Destination &target, const std::string &contents, s
     // Always close, but keep the first failure if cleanup also fails.
     if (close(fd) != 0 && ok) ok = report_save_error(errno, "File close failed", error);
     if (ok) ok = destination_unchanged();
-    if (ok && rename(temporary.c_str(), path.c_str()) != 0)
+    // The absent case must never replace a file created while Save As was
+    // being confirmed. Existing destinations are rechecked immediately above.
+    if (ok && renameat2(temporary.c_str(), path.c_str(), exists ? 0U : RENAME_NOREPLACE) != 0)
         ok = report_save_error(errno, "File replacement failed", error);
     if (!ok) {
         unlink(temporary.c_str());
