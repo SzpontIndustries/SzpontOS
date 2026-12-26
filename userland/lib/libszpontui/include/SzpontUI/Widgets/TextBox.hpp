@@ -41,6 +41,7 @@ private:
     void insert(std::string_view text);
     size_t anchor_{0};
     bool cursor_visible_{true};
+    uint64_t edit_revision_{0};
 };
 
 } // namespace SzpontUI

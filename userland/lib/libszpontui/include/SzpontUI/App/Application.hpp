@@ -29,6 +29,7 @@ public:
     void cancel_timer(TimerId id);
 
     void watch_fd(int fd, std::function<void()> callback);
+    void watch_writable(int fd, bool enabled);
     void unwatch_fd(int fd);
 
     IPlatformBackend &backend() { return *backend_; }
@@ -45,6 +46,7 @@ private:
     struct WatchedFd {
         int fd;
         std::function<void()> callback;
+        bool writable{false};
     };
 
     static Application *instance_;

@@ -16,7 +16,7 @@ public:
     bool find_next(std::string_view query);
     void undo();
     void redo();
-    void copy();
+    bool copy();
     void cut();
     void paste();
     size_t line() const;
@@ -56,6 +56,7 @@ private:
     std::vector<Edit> undo_, redo_;
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
     bool dragging_{false};
+    uint64_t edit_revision_{0};
 };
 
 } // namespace SzpontUI

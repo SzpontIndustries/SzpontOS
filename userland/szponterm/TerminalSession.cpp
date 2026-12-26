@@ -145,6 +145,11 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         return false;
     }
 
+    if (fcntl(master, F_SETFL, O_NONBLOCK) < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) < 0) {
+        close(master);
+        close(slave);
+        return false;
+    }
     pid_t pid = fork();
     if (pid < 0) {
         close(master);
@@ -200,7 +205,7 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     }
 
     close(slave);
-    fcntl(master, F_SETFL, O_NONBLOCK | O_CLOEXEC);
+    write_failed_ = false;
     master_fd_ = master;
     child_pid_ = pid;
     alive_ = true;
@@ -269,7 +274,7 @@ bool TerminalSession::read_pty() {
         put_codepoint(0xfffd);
         read_any = true;
     }
-    if (read_any) flush_input();
+    flush_input(); // POLLOUT can arrive without any terminal output.
     if (read_any && on_dirty) on_dirty();
     if (eof_or_err) {
         check_exited();
@@ -285,33 +290,67 @@ bool TerminalSession::check_exited() {
     if (res == child_pid_) {
         child_pid_ = -1;
         alive_ = false;
-        if (on_closed) on_closed();
+        if (!pending_input_.empty() && on_input_error) on_input_error(EIO);
+        if (auto callback = on_closed) callback();
         return true;
     }
     return false;
 }
 
 void TerminalSession::flush_input() {
-    while (input_offset_ < pending_input_.size()) {
+    if (pending_input_.empty()) return;
+    int error = 0;
+    // Bound work per dispatch even when a fast reader never fills the PTY.
+    for (int budget = 16; budget && input_offset_ < pending_input_.size(); --budget) {
         ssize_t n = write(master_fd_, pending_input_.data() + input_offset_,
                           std::min<size_t>(4096, pending_input_.size() - input_offset_));
         if (n > 0) {
             input_offset_ += static_cast<size_t>(n);
         } else if (n < 0 && errno == EINTR) {
             continue;
-        } else if (!n || errno == EAGAIN || errno == EWOULDBLOCK) {
-            return;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
         } else {
+            error = n < 0 ? errno : EIO;
+            write_failed_ = true;
             break;
         }
     }
-    pending_input_.clear();
-    input_offset_ = 0;
+    if (error || input_offset_ == pending_input_.size()) {
+        pending_input_.clear();
+        input_offset_ = 0;
+    }
+    if (error) write_failed_ = true;
+    if (on_write_pending) on_write_pending(!pending_input_.empty());
+    if (error && on_input_error) on_input_error(error);
 }
 
 void TerminalSession::write_input(std::string_view data) {
-    if (master_fd_ < 0 || data.empty()) return;
+    enqueue_input(data, false);
+}
+
+void TerminalSession::paste(std::string_view text) {
+    enqueue_input(text, bracketed_paste_);
+}
+
+void TerminalSession::enqueue_input(std::string_view data, bool bracketed) {
+    if (!alive_ || master_fd_ < 0 || data.empty()) return;
+    constexpr size_t limit = 16 * 1024 * 1024;
+    constexpr std::string_view begin = "\033[200~", end = "\033[201~";
+    size_t framing = bracketed ? begin.size() + end.size() : 0;
+    size_t available = limit - (pending_input_.size() - input_offset_);
+    if (write_failed_ || available < framing || data.size() > available - framing) {
+        if (on_input_error) on_input_error(write_failed_ ? EIO : ENOBUFS);
+        return;
+    }
+    if (input_offset_ && (input_offset_ >= pending_input_.size() / 2 ||
+                          pending_input_.size() + data.size() + framing > limit)) {
+        pending_input_.erase(0, input_offset_);
+        input_offset_ = 0;
+    }
+    if (bracketed) pending_input_.append(begin);
     pending_input_.append(data);
+    if (bracketed) pending_input_.append(end);
     flush_input();
     if (scroll_offset_ != 0) {
         scroll_offset_ = 0;

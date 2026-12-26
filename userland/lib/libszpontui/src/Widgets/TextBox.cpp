@@ -15,6 +15,7 @@ TextBox::TextBox(std::string text) : Widget("TextBox"), text_(std::move(text)) {
 void TextBox::set_text(std::string text) {
     if (is_password_) std::fill(text_.begin(), text_.end(), '\0');
     text_ = std::move(text);
+    ++edit_revision_;
     anchor_ = cursor_pos_ = text_.size();
     update();
 }
@@ -89,6 +90,7 @@ void TextBox::insert(std::string_view text) {
         (!text.empty() && text.size() + text_.size() - (end - start) > 4096)) return;
     if (is_password_) std::fill(text_.begin() + start, text_.begin() + end, '\0');
     text_.replace(start, end - start, text);
+    ++edit_revision_;
     anchor_ = cursor_pos_ = start + text.size();
     on_text_changed(text_);
     update();
@@ -104,14 +106,17 @@ void TextBox::on_key_down(KeyEvent &event) {
         } else if (!is_password_ && (key == XK_c || key == XK_C || key == XK_x || key == XK_X)) {
             if (anchor_ != cursor_pos_ && window()) {
                 auto start = std::min(anchor_, cursor_pos_);
-                X11Backend::instance().copy_text(window()->backend_handle(),
+                bool copied = X11Backend::instance().copy_text(window()->backend_handle(),
                     text_.substr(start, std::max(anchor_, cursor_pos_) - start));
-                if (key == XK_x || key == XK_X) insert({});
+                if (copied && (key == XK_x || key == XK_X)) insert({});
             }
         } else if (!is_password_ && (key == XK_v || key == XK_V) && window()) {
             auto weak = weak_from_this();
-            X11Backend::instance().paste_text(window()->backend_handle(), [weak](const std::string &text) {
-                if (auto self = std::dynamic_pointer_cast<TextBox>(weak.lock())) self->insert(text);
+            X11Backend::instance().paste_text(window()->backend_handle(), [weak, anchor = anchor_, cursor = cursor_pos_, revision = edit_revision_](X11Backend::PasteResult text) {
+                auto self = std::dynamic_pointer_cast<TextBox>(weak.lock());
+                if (text && !text->empty() && self && self->is_enabled() && !self->is_password_ &&
+                    self->edit_revision_ == revision && self->anchor_ == anchor && self->cursor_pos_ == cursor)
+                    self->insert(*text);
             });
         } else return;
         event.accept();

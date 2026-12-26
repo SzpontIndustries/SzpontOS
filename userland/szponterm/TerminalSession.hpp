@@ -60,6 +60,7 @@ public:
     bool read_pty();
     bool check_exited();
     void write_input(std::string_view data);
+    void paste(std::string_view text);
     void send_mouse_sgr(int button_code, int col, int row, bool pressed);
     void resize(int cols, int rows);
     void clear_scrollback_and_screen();
@@ -100,6 +101,8 @@ public:
     std::function<void(const std::string &)> on_title_changed;
     std::function<void()> on_bell;
     std::function<void()> on_closed;
+    std::function<void(bool)> on_write_pending;
+    std::function<void(int)> on_input_error;
 
 private:
     enum class ParserState { Normal, Esc, Csi, Osc, OscEsc, Charset };
@@ -166,6 +169,8 @@ private:
 
     std::string pending_input_;
     size_t input_offset_{0};
+    bool write_failed_{false};
+    void enqueue_input(std::string_view data, bool bracketed);
     void flush_input();
     uint32_t utf8_min_{0};
     uint32_t utf8_cp_{0};

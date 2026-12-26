@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cerrno>
 
 namespace SzponTerm {
 
@@ -76,6 +77,7 @@ TerminalWidget::~TerminalWidget() {
         for (const auto &t : tabs_) {
             if (t.session && t.session->master_fd() >= 0) {
                 app->unwatch_fd(t.session->master_fd());
+                X11Backend::instance().cancel_pastes(t.session.get());
             }
         }
     }
@@ -244,6 +246,12 @@ void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const st
     int fd = session->master_fd();
     std::weak_ptr<TerminalSession> weak_sess = session;
     session->on_dirty = [this]() { update(); };
+    session->on_write_pending = [fd](bool pending) {
+        if (auto *app = Application::instance()) app->watch_writable(fd, pending);
+    };
+    session->on_input_error = [this](int error) {
+        show_toast(error == ENOBUFS ? "Terminal input queue full" : "PTY write failed");
+    };
     session->on_title_changed = [this](const std::string &) {
         sync_window_title();
         update();
@@ -287,10 +295,13 @@ void TerminalWidget::close_tab(int index) {
         sess->on_title_changed = {};
         sess->on_bell = {};
         sess->on_closed = {};
+        sess->on_input_error = {};
+        sess->on_write_pending = {};
         if (auto *app = Application::instance(); app && sess->master_fd() >= 0) {
             app->unwatch_fd(sess->master_fd());
         }
         sess->close_session();
+        X11Backend::instance().cancel_pastes(sess.get());
     }
     tabs_.erase(tabs_.begin() + index);
     if (tabs_.empty()) {
@@ -386,22 +397,22 @@ void TerminalWidget::copy_selection() {
     if (!tab.session || !tab.has_selection) return;
     auto text = tab.session->extract_text(tab.sel_anchor, tab.sel_end);
     if (!text.empty()) {
-        X11Backend::instance().copy_text(window_.backend_handle(), text);
-        show_toast("Copied");
+        show_toast(X11Backend::instance().copy_text(window_.backend_handle(), text) ? "Copied" : "Copy failed");
     }
 }
 
 void TerminalWidget::paste_clipboard() {
     if (tabs_.empty()) return;
-    auto weak = std::weak_ptr<TerminalSession>(tabs_[active_tab_].session);
-    X11Backend::instance().paste_text(window_.backend_handle(), [weak](const std::string &text) {
-        if (text.empty()) return;
-        if (auto s = weak.lock()) {
-            if (s->bracketed_paste()) s->write_input("\033[200~");
-            s->write_input(text);
-            if (s->bracketed_paste()) s->write_input("\033[201~");
-        }
-    });
+    auto session = tabs_[active_tab_].session;
+    std::weak_ptr<TerminalSession> weak = session;
+    X11Backend::instance().paste_text(window_.backend_handle(),
+        [weak, widget = weak_from_this()](X11Backend::PasteResult text) {
+            auto self = std::dynamic_pointer_cast<TerminalWidget>(widget.lock());
+            auto s = weak.lock();
+            if (!self || !s || !s->alive()) return;
+            if (!text) self->show_toast("Paste failed");
+            else s->paste(*text);
+        }, session.get());
 }
 
 void TerminalWidget::clear_active() {
@@ -426,7 +437,7 @@ void TerminalWidget::tick_cursor_blink() {
 
 void TerminalWidget::check_children() {
     for (int i = static_cast<int>(tabs_.size()) - 1; i >= 0; --i) {
-        if (tabs_[i].session) tabs_[i].session->check_exited();
+        if (auto session = tabs_[i].session) session->check_exited();
     }
 }
 

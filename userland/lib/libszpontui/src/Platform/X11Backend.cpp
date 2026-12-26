@@ -13,6 +13,8 @@
 #include <X11/extensions/XShm.h>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <vector>
 
 // Exported by the bundled libX11; shares XIM's legacy Latin-2 and UCS tables.
 extern "C" unsigned int KeySymToUcs4(KeySym);
@@ -54,10 +56,11 @@ bool X11Backend::initialize() {
         "_NET_WM_NAME",
         "_NET_WORKAREA",
         "_NET_WM_WINDOW_TYPE",
-        "_NET_WM_WINDOW_TYPE_DIALOG"
+        "_NET_WM_WINDOW_TYPE_DIALOG",
+        "text/plain;charset=utf-8", "text/plain", "TEXT"
     };
-    Atom atoms[10] = {};
-    XInternAtoms(dpy_, const_cast<char **>(atom_names), 10, False, atoms);
+    Atom atoms[13] = {};
+    XInternAtoms(dpy_, const_cast<char **>(atom_names), 13, False, atoms);
     wm_delete_window_ = atoms[0];
     clipboard_ = atoms[1];
     utf8_ = atoms[2];
@@ -68,6 +71,9 @@ bool X11Backend::initialize() {
     net_workarea_ = atoms[7];
     net_wm_window_type_ = atoms[8];
     net_wm_window_type_dialog_ = atoms[9];
+    mime_utf8_ = atoms[10];
+    plain_ = atoms[11];
+    text_atom_ = atoms[12];
 
     static const unsigned char cursor_bits[] = {
         0x01, 0x00, 0x03, 0x00, 0x07, 0x00, 0x0f, 0x00,
@@ -188,13 +194,17 @@ void X11Backend::destroy_window(void *handle) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
     if (data->input_context) XDestroyIC(static_cast<XIC>(data->input_context));
-    if (clipboard_requestor_ == data->x_win) {
-        clipboard_requestor_ = 0;
-        paste_callback_ = {};
-        clipboard_chunks_.clear();
-        clipboard_incremental_ = false;
+    std::vector<Window_X11> pending;
+    for (const auto &[id, paste] : incoming_)
+        if (paste.window == data->x_win) pending.push_back(id);
+    for (auto id : pending) finish_paste(id);
+    if (clipboard_owner_ == data->x_win) release_clipboard();
+    std::vector<TransferKey> sends;
+    for (const auto &[key, transfer] : outgoing_) {
+        (void)transfer;
+        if (key.first == data->x_win) sends.push_back(key);
     }
-    if (clipboard_owner_ == data->x_win) clipboard_owner_ = 0;
+    for (const auto &key : sends) stop_send(key);
 
 
     if (data->use_shm) {
@@ -400,6 +410,10 @@ void X11Backend::hide_window(void *handle) {
     if (!data || !dpy_) return;
     XUnmapWindow(dpy_, data->x_win);
     XFlush(dpy_);
+    std::vector<Window_X11> pending;
+    for (const auto &[id, paste] : incoming_)
+        if (paste.window == data->x_win) pending.push_back(id);
+    for (auto id : pending) finish_paste(id);
 }
 
 void X11Backend::present(void *handle, const BitmapSurface &surface, const Rect &dirty_rect) {
@@ -532,30 +546,318 @@ void X11Backend::set_app_id(void *handle, const std::string &id) {
     XSetClassHint(dpy_, data->x_win, &hint);
 }
 
-void X11Backend::copy_text(void *handle, const std::string &text) {
+namespace {
+constexpr size_t clipboard_limit = 8 * 1024 * 1024;
+constexpr size_t transfer_limit = 8;
+constexpr auto idle_limit = std::chrono::seconds(10);
+
+size_t chunk_size(Display *display) {
+    // Reserve the ChangeProperty header and padding even without BIG-REQUESTS.
+    return static_cast<size_t>(XMaxRequestSize(display) - 16) * 4;
+}
+
+// The peer can disappear between any two requests. Drain async errors while
+// the temporary handler is installed, leaving the application's handler intact.
+class PeerRequests {
+    Display *display;
+    XErrorHandler previous;
+    inline static bool failed = false;
+public:
+    explicit PeerRequests(Display *dpy) : display(dpy) {
+        XSync(display, False);
+        failed = false;
+        previous = XSetErrorHandler([](Display *, XErrorEvent *) { failed = true; return 0; });
+    }
+    bool ok() { XSync(display, False); return !failed; }
+    ~PeerRequests() { XSync(display, False); XSetErrorHandler(previous); }
+};
+
+struct Property {
+    Atom type{};
+    int format{};
+    unsigned long count{}, more{};
+    unsigned char *data{};
+    ~Property() { if (data) XFree(data); }
+};
+} // namespace
+
+bool X11Backend::copy_text(void *handle, const std::string &text) {
     auto *data = static_cast<X11WindowData *>(handle);
-    if (!dpy_ || !data) return;
-    clipboard_text_ = text;
-    clipboard_owner_ = data->x_win;
+    if (!dpy_ || !data || text.size() > clipboard_limit || text.find('\0') != std::string::npos ||
+        !Utf8::valid(text)) return false;
+    auto snapshot = std::make_shared<const std::string>(text);
+    // STRING is ISO-8859-1. Advertise it only for lossless conversions.
+    Snapshot latin;
+    if (std::none_of(text.begin(), text.end(), [](unsigned char c) { return c >= 0xc4; })) {
+        std::string bytes;
+        for (size_t i = 0; i < text.size();) {
+            unsigned char c = text[i++];
+            if (c >= 0xc2) c = ((c & 3) << 6) | (text[i++] & 63);
+            bytes += static_cast<char>(c);
+        }
+        latin = bytes.size() == text.size() ? snapshot : std::make_shared<const std::string>(std::move(bytes));
+    }
     XSetSelectionOwner(dpy_, clipboard_, data->x_win, CurrentTime);
+    if (XGetSelectionOwner(dpy_, clipboard_) != data->x_win) return false;
+    if (clipboard_owner_ != data->x_win) release_clipboard();
+    clipboard_owner_ = data->x_win;
+    clipboard_text_ = std::move(snapshot);
+    latin1_ = std::move(latin);
+    return true;
+}
+
+void X11Backend::paste_text(void *handle, PasteCallback callback, const void *recipient) {
+    auto *data = static_cast<X11WindowData *>(handle);
+    if (!callback) return;
+    auto owner = dpy_ && data ? XGetSelectionOwner(dpy_, clipboard_) : None;
+    if (!owner) return callback(std::nullopt);
+    if (owner == clipboard_owner_) return callback(*clipboard_text_);
+    if (incoming_.size() >= transfer_limit) return callback(std::nullopt);
+
+    // Even a failed SelectionNotify (property=None) identifies its requestor.
+    // A private window per operation also isolates late chunks after cancellation.
+    auto id = XCreateSimpleWindow(dpy_, root_, 0, 0, 1, 1, 0, 0, 0);
+    if (!id) return callback(std::nullopt);
+    XSelectInput(dpy_, id, PropertyChangeMask);
+    incoming_.emplace(id, Incoming{data->x_win, owner, recipient, std::move(callback),
+                                   targets_, None, false, 0, {}, Clock::now() + idle_limit});
+    XConvertSelection(dpy_, clipboard_, targets_, clipboard_data_, id, CurrentTime);
     XFlush(dpy_);
 }
 
-void X11Backend::paste_text(void *handle, std::function<void(const std::string &)> callback) {
-    auto *data = static_cast<X11WindowData *>(handle);
-    if (!dpy_ || !data) return;
-    auto owner = XGetSelectionOwner(dpy_, clipboard_);
-    if (!owner) return;
-    if (owner == clipboard_owner_) {
-        callback(clipboard_text_);
+void X11Backend::finish_paste(Window_X11 id, PasteResult result) {
+    auto it = incoming_.find(id);
+    if (it == incoming_.end()) return;
+    auto callback = std::move(it->second.callback);
+    incoming_.erase(it);
+    XDestroyWindow(dpy_, id);
+    XFlush(dpy_);
+    callback(std::move(result));
+}
+
+void X11Backend::cancel_pastes(const void *recipient) {
+    std::vector<Window_X11> pending;
+    for (const auto &[id, paste] : incoming_)
+        if (paste.recipient == recipient) pending.push_back(id);
+    for (auto id : pending) finish_paste(id);
+}
+
+void X11Backend::stop_send(TransferKey key) {
+    outgoing_.erase(key);
+    auto next = outgoing_.lower_bound({key.first, None});
+    if (next != outgoing_.end() && next->first.first == key.first) return;
+    auto mask = added_masks_.find(key.first);
+    if (mask == added_masks_.end()) return;
+    if (mask->second) {
+        PeerRequests peer(dpy_);
+        XWindowAttributes attrs{};
+        if (XGetWindowAttributes(dpy_, key.first, &attrs))
+            XSelectInput(dpy_, key.first, attrs.your_event_mask & ~mask->second);
+    }
+    added_masks_.erase(mask);
+}
+
+void X11Backend::release_clipboard() {
+    clipboard_owner_ = None;
+    clipboard_text_.reset();
+    latin1_.reset();
+    while (!outgoing_.empty()) stop_send(outgoing_.begin()->first);
+}
+
+int X11Backend::clipboard_timeout() {
+    auto now = Clock::now();
+    for (auto it = outgoing_.begin(); it != outgoing_.end();) {
+        auto current = it++;
+        if (current->second.deadline <= now) stop_send(current->first);
+    }
+    bool check = !incoming_.empty() && now >= owner_check_;
+    auto owner = check ? XGetSelectionOwner(dpy_, clipboard_) : None;
+    if (check) owner_check_ = now + std::chrono::milliseconds(250);
+    std::vector<Window_X11> expired;
+    for (const auto &[id, paste] : incoming_)
+        if (paste.deadline <= now || (check && paste.owner != owner)) expired.push_back(id);
+    for (auto id : expired) finish_paste(id);
+    // Synchronous Xlib calls may already have consumed the fd's readable bytes.
+    if (XPending(dpy_)) return 0;
+    return incoming_.empty() && outgoing_.empty() ? -1 : 25;
+}
+
+void X11Backend::receive_property(Window_X11 id) {
+    auto &in = incoming_.at(id);
+    Property p;
+    const bool targets = in.target == targets_;
+    const size_t words = targets ? 256 : (clipboard_limit - in.bytes.size() + 3) / 4;
+    if (XGetWindowProperty(dpy_, id, clipboard_data_, 0, words, True, AnyPropertyType,
+                           &p.type, &p.format, &p.count, &p.more, &p.data) != Success ||
+        p.more || (p.count && !p.data)) return finish_paste(id);
+    in.deadline = Clock::now() + idle_limit;
+    if (targets) {
+        if (p.type != XA_ATOM || p.format != 32 || !p.count) return finish_paste(id);
+        auto atoms = reinterpret_cast<const Atom *>(p.data);
+        const Atom choices[] = {utf8_, mime_utf8_, plain_, text_atom_, XA_STRING};
+        for (Atom target : choices) {
+            if (std::find(atoms, atoms + p.count, target) == atoms + p.count) continue;
+            in.target = target;
+            XConvertSelection(dpy_, clipboard_, target, clipboard_data_, id, CurrentTime);
+            XFlush(dpy_);
+            return;
+        }
+        return finish_paste(id);
+    }
+    if (p.type == incr_ && !in.incremental) {
+        if (p.format != 32 || p.count != 1) return finish_paste(id);
+        in.minimum = *reinterpret_cast<unsigned long *>(p.data);
+        if (in.minimum > clipboard_limit) return finish_paste(id);
+        in.incremental = true;
         return;
     }
-    clipboard_requestor_ = data->x_win;
-    paste_callback_ = std::move(callback);
-    clipboard_chunks_.clear();
-    clipboard_incremental_ = false;
-    XConvertSelection(dpy_, clipboard_, utf8_, clipboard_data_, clipboard_requestor_, CurrentTime);
-    XFlush(dpy_);
+    const bool compatible = in.target == text_atom_ ? (p.type == utf8_ || p.type == XA_STRING) :
+                            p.type == in.target;
+    if (!compatible || (in.type && in.type != p.type) || p.format != 8 ||
+        p.count > chunk_size(dpy_) ||
+        p.count > clipboard_limit - in.bytes.size()) return finish_paste(id);
+    in.type = p.type;
+    if (p.count) {
+        in.bytes.append(reinterpret_cast<const char *>(p.data), p.count);
+        if (in.incremental) return;
+    }
+    if (in.bytes.size() < in.minimum || XGetSelectionOwner(dpy_, clipboard_) != in.owner)
+        return finish_paste(id);
+    if (p.type == XA_STRING) {
+        std::string utf8;
+        for (unsigned char c : in.bytes) {
+            if (c < 128) utf8 += static_cast<char>(c);
+            else utf8 += Utf8::encode(c);
+            if (utf8.size() > clipboard_limit) return finish_paste(id);
+        }
+        in.bytes = std::move(utf8);
+    }
+    // INCR chunk boundaries need not be Unicode character boundaries.
+    if (!Utf8::valid(in.bytes)) return finish_paste(id);
+    finish_paste(id, std::move(in.bytes));
+}
+
+bool X11Backend::clipboard_event(const XEvent &event) {
+    if (event.type == SelectionClear && event.xselectionclear.selection == clipboard_) {
+        if (event.xselectionclear.window == clipboard_owner_ &&
+            XGetSelectionOwner(dpy_, clipboard_) != clipboard_owner_) release_clipboard();
+        return true;
+    }
+    if (event.type == DestroyNotify) {
+        auto id = event.xdestroywindow.window;
+        std::vector<TransferKey> sends;
+        for (const auto &[key, transfer] : outgoing_) {
+            (void)transfer;
+            if (key.first == id) sends.push_back(key);
+        }
+        added_masks_.erase(id);
+        for (const auto &key : sends) stop_send(key);
+        return false;
+    }
+    if (event.type == SelectionNotify) {
+        const auto &s = event.xselection;
+        auto it = incoming_.find(s.requestor);
+        if (it == incoming_.end()) return false;
+        auto &in = it->second;
+        if (in.incremental || s.selection != clipboard_ || s.target != in.target ||
+            XGetSelectionOwner(dpy_, clipboard_) != in.owner) finish_paste(s.requestor);
+        else if (!s.property && in.target == targets_) {
+            // Older owners may implement UTF8_STRING without TARGETS.
+            in.target = utf8_;
+            XConvertSelection(dpy_, clipboard_, utf8_, clipboard_data_, s.requestor, CurrentTime);
+            XFlush(dpy_);
+        } else if (s.property == clipboard_data_) receive_property(s.requestor);
+        else finish_paste(s.requestor);
+        return true;
+    }
+    if (event.type == PropertyNotify) {
+        const auto &p = event.xproperty;
+        auto in = incoming_.find(p.window);
+        if (in != incoming_.end()) {
+            if (!in->second.incremental && p.atom == clipboard_data_) return true;
+            if (in->second.incremental && p.atom == clipboard_data_ && p.state == PropertyNewValue)
+                receive_property(p.window);
+            return true;
+        }
+        TransferKey key{p.window, p.atom};
+        auto it = outgoing_.find(key);
+        if (it == outgoing_.end() || p.state != PropertyDelete) return false;
+        auto &out = it->second;
+        if (out.offset == out.bytes->size()) {
+            bool ok;
+            {
+                PeerRequests peer(dpy_);
+                XChangeProperty(dpy_, p.window, p.atom, out.type, 8, PropModeReplace, nullptr, 0);
+                ok = peer.ok();
+            }
+            if (ok) stop_send(key);
+            else stop_send(key);
+            return true;
+        }
+        size_t n = std::min(chunk_size(dpy_), out.bytes->size() - out.offset);
+        bool ok;
+        {
+            PeerRequests peer(dpy_);
+            XChangeProperty(dpy_, p.window, p.atom, out.type, 8, PropModeReplace,
+                            reinterpret_cast<const unsigned char *>(out.bytes->data() + out.offset), n);
+            ok = peer.ok();
+        }
+        if (!ok) stop_send(key);
+        else {
+            out.offset += n;
+            out.deadline = Clock::now() + idle_limit;
+        }
+        return true;
+    }
+    if (event.type != SelectionRequest || event.xselectionrequest.selection != clipboard_) return false;
+    const auto &r = event.xselectionrequest;
+    Atom property = r.property ? r.property : r.target;
+    TransferKey key{r.requestor, property};
+    XEvent reply{};
+    reply.xselection = {SelectionNotify, 0, True, dpy_, r.requestor, clipboard_, r.target, None, r.time};
+    bool started = false, ok;
+    {
+        PeerRequests peer(dpy_);
+        if (clipboard_text_ && r.owner == clipboard_owner_ && !outgoing_.count(key)) {
+            const Atom types[] = {targets_, utf8_, mime_utf8_, plain_, text_atom_, XA_STRING};
+            if (r.target == targets_) {
+                XChangeProperty(dpy_, r.requestor, property, XA_ATOM, 32, PropModeReplace,
+                                reinterpret_cast<const unsigned char *>(types), latin1_ ? 6 : 5);
+                reply.xselection.property = property;
+            } else if (r.target == utf8_ || r.target == mime_utf8_ || r.target == plain_ ||
+                       r.target == text_atom_ || (r.target == XA_STRING && latin1_)) {
+                auto bytes = r.target == XA_STRING ? latin1_ : clipboard_text_;
+                Atom type = r.target == text_atom_ ? utf8_ : r.target;
+                unsigned long length = bytes->size();
+                if (length <= chunk_size(dpy_)) {
+                    XChangeProperty(dpy_, r.requestor, property, type, 8, PropModeReplace,
+                                    reinterpret_cast<const unsigned char *>(bytes->data()), length);
+                    reply.xselection.property = property;
+                } else if (outgoing_.size() < transfer_limit) {
+                    if (!added_masks_.count(r.requestor)) {
+                        XWindowAttributes attrs{};
+                        if (XGetWindowAttributes(dpy_, r.requestor, &attrs)) {
+                            long extra = (PropertyChangeMask | StructureNotifyMask) & ~attrs.your_event_mask;
+                            added_masks_[r.requestor] = extra;
+                            if (extra) XSelectInput(dpy_, r.requestor, attrs.your_event_mask | extra);
+                        }
+                    }
+                    if (added_masks_.count(r.requestor)) {
+                        outgoing_.emplace(key, Outgoing{bytes, type, 0, Clock::now() + idle_limit});
+                        started = true;
+                        XChangeProperty(dpy_, r.requestor, property, incr_, 32, PropModeReplace,
+                                        reinterpret_cast<const unsigned char *>(&length), 1);
+                        reply.xselection.property = property;
+                    }
+                }
+            }
+        }
+        if (!peer.ok()) reply.xselection.property = None;
+        XSendEvent(dpy_, r.requestor, False, NoEventMask, &reply);
+        ok = peer.ok();
+    }
+    if (started && !ok) stop_send(key);
+    return true;
 }
 
 static KeyModifiers modifiers(unsigned int state) {
@@ -636,7 +938,7 @@ static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbo
 void X11Backend::pump_events() {
     if (!dpy_) return;
 
-    while (XPending(dpy_) > 0) {
+    for (int budget = 256; budget && XPending(dpy_) > 0; --budget) {
         XEvent xev;
         XNextEvent(dpy_, &xev);
 
@@ -653,82 +955,7 @@ void X11Backend::pump_events() {
             continue;
         }
 
-        if (xev.type == SelectionRequest && xev.xselectionrequest.selection == clipboard_) {
-            const auto &request = xev.xselectionrequest;
-            XEvent reply{};
-            reply.xselection = {SelectionNotify, 0, True, dpy_, request.requestor,
-                                request.selection, request.target, None, request.time};
-            Atom property = request.property ? request.property : request.target;
-            if (request.target == targets_) {
-                const Atom types[] = {targets_, utf8_};
-                XChangeProperty(dpy_, request.requestor, property, XA_ATOM, 32, PropModeReplace,
-                                reinterpret_cast<const unsigned char *>(types), 2);
-                reply.xselection.property = property;
-            } else if (request.target == utf8_) {
-                size_t limit = static_cast<size_t>(XMaxRequestSize(dpy_) - 16) * 4;
-                size_t offset = 0;
-                do {
-                    size_t length = std::min(limit, clipboard_text_.size() - offset);
-                    XChangeProperty(dpy_, request.requestor, property, utf8_, 8,
-                                    offset ? PropModeAppend : PropModeReplace,
-                                    reinterpret_cast<const unsigned char *>(clipboard_text_.data() + offset),
-                                    static_cast<int>(length));
-                    offset += length;
-                } while (offset < clipboard_text_.size());
-                reply.xselection.property = property;
-            }
-            XSendEvent(dpy_, request.requestor, False, NoEventMask, &reply);
-            XFlush(dpy_);
-            continue;
-        }
-        if (xev.type == SelectionClear && xev.xselectionclear.selection == clipboard_ &&
-            xev.xselectionclear.window == clipboard_owner_) {
-            clipboard_owner_ = 0;
-            clipboard_text_.clear();
-            continue;
-        }
-        const bool selection = xev.type == SelectionNotify &&
-                               xev.xselection.requestor == clipboard_requestor_;
-        const bool incremental = clipboard_incremental_ && xev.type == PropertyNotify &&
-                                 xev.xproperty.window == clipboard_requestor_ &&
-                                 xev.xproperty.atom == clipboard_data_ &&
-                                 xev.xproperty.state == PropertyNewValue;
-        if (paste_callback_ && (selection || incremental)) {
-            Atom type = None;
-            int format = 0;
-            unsigned long count = 0, more = 0;
-            unsigned char *data = nullptr;
-            constexpr long max_words = 2 * 1024 * 1024;
-            if ((!selection || xev.xselection.property == clipboard_data_) &&
-                XGetWindowProperty(dpy_, clipboard_requestor_, clipboard_data_, 0, max_words, True,
-                                   AnyPropertyType, &type, &format, &count, &more, &data) == Success) {
-                if (type == incr_) {
-                    clipboard_incremental_ = true;
-                    if (data) XFree(data);
-                    XFlush(dpy_);
-                    continue;
-                }
-                if (type == utf8_ && format == 8 && !more && count <=
-                    static_cast<unsigned long>(max_words * 4) - clipboard_chunks_.size()) {
-                    if (count) clipboard_chunks_.append(reinterpret_cast<const char *>(data), count);
-                    if (data) XFree(data);
-                    if (incremental && count) continue;
-                    auto callback = std::move(paste_callback_);
-                    clipboard_incremental_ = false;
-                    clipboard_requestor_ = 0;
-                    auto contents = std::move(clipboard_chunks_);
-                    callback(contents);
-                    continue;
-                }
-            }
-            if (data) XFree(data);
-            XDeleteProperty(dpy_, clipboard_requestor_, clipboard_data_);
-            clipboard_requestor_ = 0;
-            clipboard_incremental_ = false;
-            paste_callback_ = {};
-            clipboard_chunks_.clear();
-            continue;
-        }
+        if (clipboard_event(xev)) continue;
         if (XFilterEvent(&xev, None)) continue;
 
         if (raw_event_filter_ && raw_event_filter_(&xev)) {

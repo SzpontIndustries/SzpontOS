@@ -91,6 +91,7 @@ void TextArea::move(size_t position, bool extend) {
 
 void TextArea::replace(size_t from, size_t to, std::string_view contents) {
     text_.replace(from, to - from, contents);
+    ++edit_revision_;
     index_lines();
     move(from + contents.size(), false);
     on_changed();
@@ -130,22 +131,24 @@ void TextArea::redo() {
     undo_.push_back(std::move(edit));
 }
 
-void TextArea::copy() {
-    if (anchor_ == cursor_ || !window()) return;
+bool TextArea::copy() {
+    if (anchor_ == cursor_ || !window()) return false;
     auto start = std::min(anchor_, cursor_), end = std::max(anchor_, cursor_);
-    X11Backend::instance().copy_text(window()->backend_handle(), text_.substr(start, end - start));
+    return X11Backend::instance().copy_text(window()->backend_handle(), text_.substr(start, end - start));
 }
 
 void TextArea::cut() {
-    copy();
-    if (anchor_ != cursor_) replace_selection({});
+    if (copy()) replace_selection({});
 }
 
 void TextArea::paste() {
     if (!window()) return;
     auto weak = weak_from_this();
-    X11Backend::instance().paste_text(window()->backend_handle(), [weak](const std::string &contents) {
-        if (auto area = std::dynamic_pointer_cast<TextArea>(weak.lock())) area->replace_selection(contents);
+    X11Backend::instance().paste_text(window()->backend_handle(), [weak, anchor = anchor_, cursor = cursor_, revision = edit_revision_](X11Backend::PasteResult contents) {
+        auto area = std::dynamic_pointer_cast<TextArea>(weak.lock());
+        if (contents && !contents->empty() && area && area->is_enabled() &&
+            area->edit_revision_ == revision && area->anchor_ == anchor && area->cursor_ == cursor)
+            area->replace_selection(*contents);
     });
 }
 

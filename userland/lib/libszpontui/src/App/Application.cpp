@@ -86,6 +86,11 @@ void Application::unwatch_fd(int fd) {
         watched_fds_.end());
 }
 
+void Application::watch_writable(int fd, bool enabled) {
+    for (auto &entry : watched_fds_)
+        if (entry.fd == fd) entry.writable = enabled;
+}
+
 void Application::quit(int return_code) {
     running_ = false;
     exit_code_ = return_code;
@@ -107,6 +112,7 @@ int Application::exec() {
     while (running_) {
         // 1. Process pending backend events first
         backend_->pump_events();
+        X11Backend::instance().clipboard_timeout();
 
         if (!running_ || windows_.empty()) {
             break;
@@ -114,7 +120,7 @@ int Application::exec() {
 
         // 2. Check timers and calculate next timeout
         auto now = std::chrono::steady_clock::now();
-        int timeout_ms = -1;
+        int timeout_ms = X11Backend::instance().clipboard_timeout();
 
         std::vector<TimerId> due;
         for (const auto &timer : timers_) {
@@ -164,7 +170,9 @@ int Application::exec() {
         std::vector<int> user_fds;
         user_fds.reserve(watched_fds_.size());
         for (const auto &entry : watched_fds_) {
-            fds.push_back({entry.fd, POLLIN | POLLHUP | POLLERR, 0});
+            short events = POLLIN | POLLHUP | POLLERR;
+            if (entry.writable) events |= POLLOUT;
+            fds.push_back({entry.fd, events, 0});
             user_fds.push_back(entry.fd);
         }
         poll(fds.data(), static_cast<nfds_t>(fds.size()), timeout_ms);
@@ -176,7 +184,7 @@ int Application::exec() {
             theme.refresh_profile();
         }
         for (size_t i = 0; i < user_fds.size(); ++i) {
-            if (fds[user_start + i].revents & (POLLIN | POLLHUP | POLLERR)) {
+            if (fds[user_start + i].revents & (POLLIN | POLLOUT | POLLHUP | POLLERR)) {
                 int target_fd = user_fds[i];
                 auto it = std::find_if(watched_fds_.begin(), watched_fds_.end(),
                                        [target_fd](const WatchedFd &entry) { return entry.fd == target_fd; });

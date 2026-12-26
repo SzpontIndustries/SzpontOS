@@ -2,6 +2,9 @@
 
 #include <SzpontUI/Platform/PlatformBackend.hpp>
 #include <map>
+#include <chrono>
+#include <memory>
+#include <optional>
 #include <cstdint>
 
 // Forward declarations for X11 types to keep header lean
@@ -10,6 +13,7 @@ typedef unsigned long XID;
 typedef XID Window_X11;
 typedef struct _XGC *GC;
 typedef struct _XImage XImage;
+union _XEvent;
 
 #include <functional>
 
@@ -50,8 +54,12 @@ public:
     void pump_events() override;
 
     void set_app_id(void *handle, const std::string &id);
-    void copy_text(void *handle, const std::string &text);
-    void paste_text(void *handle, std::function<void(const std::string &)> callback);
+    using PasteResult = std::optional<std::string>;
+    using PasteCallback = std::function<void(PasteResult)>;
+    bool copy_text(void *handle, const std::string &text);
+    void paste_text(void *handle, PasteCallback callback, const void *recipient = nullptr);
+    void cancel_pastes(const void *recipient);
+    int clipboard_timeout();
     void set_position(void *handle, Point pos) override;
     void set_override_redirect(void *handle, bool val) override;
     Size screen_size() const override;
@@ -95,11 +103,36 @@ private:
     int xkb_event_{-1};
     unsigned long clipboard_{0}, utf8_{0}, targets_{0}, clipboard_data_{0}, incr_{0};
     Window_X11 clipboard_owner_{0};
-    Window_X11 clipboard_requestor_{0};
-    std::string clipboard_text_;
-    std::string clipboard_chunks_;
-    bool clipboard_incremental_{false};
-    std::function<void(const std::string &)> paste_callback_;
+    unsigned long mime_utf8_{0}, plain_{0}, text_atom_{0};
+    using Clock = std::chrono::steady_clock;
+    using Snapshot = std::shared_ptr<const std::string>;
+    Snapshot clipboard_text_, latin1_;
+    struct Incoming {
+        Window_X11 window, owner;
+        const void *recipient;
+        PasteCallback callback;
+        unsigned long target, type{0};
+        bool incremental{false};
+        size_t minimum{0};
+        std::string bytes;
+        Clock::time_point deadline;
+    };
+    struct Outgoing {
+        Snapshot bytes;
+        unsigned long type;
+        size_t offset;
+        Clock::time_point deadline;
+    };
+    using TransferKey = std::pair<Window_X11, unsigned long>;
+    std::map<TransferKey, Outgoing> outgoing_;
+    std::map<Window_X11, long> added_masks_;
+    std::map<Window_X11, Incoming> incoming_;
+    Clock::time_point owner_check_{};
+    void finish_paste(Window_X11 id, PasteResult result = std::nullopt);
+    void receive_property(Window_X11 id);
+    void stop_send(TransferKey key);
+    void release_clipboard();
+    bool clipboard_event(const union _XEvent &event);
     std::map<Window_X11, X11WindowData*> windows_;
     RawEventFilter raw_event_filter_;
 };
