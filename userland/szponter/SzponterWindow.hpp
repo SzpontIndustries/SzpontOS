@@ -8,6 +8,8 @@
 
 namespace Szponter {
 
+class AppChooser;
+
 enum class FileType { Directory, Image, DesktopApp, Text, Executable, Other };
 
 struct FileItem {
@@ -43,6 +45,7 @@ private:
     bool load_directory(const std::string &path, bool preserve_search = false);
     void update_filter(const std::string &select_name = {});
     void open_item(const FileItem &item);
+    void open_with();
     void open_terminal();
     void toggle_hidden();
     void toggle_new_folder(bool show);
@@ -87,6 +90,8 @@ private:
     std::shared_ptr<SzpontUI::Button> copy_btn_{std::make_shared<SzpontUI::Button>("Copy")};
     std::shared_ptr<SzpontUI::Button> cut_btn_{std::make_shared<SzpontUI::Button>("Cut")};
     std::shared_ptr<SzpontUI::Button> paste_btn_{std::make_shared<SzpontUI::Button>("Paste")};
+    std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
+    std::shared_ptr<AppChooser> chooser_;
     std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
     std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};

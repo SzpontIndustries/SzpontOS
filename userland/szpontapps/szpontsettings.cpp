@@ -4,6 +4,8 @@
  */
 #include <SzpontUI/SzpontUI.hpp>
 #include "../session_settings.h"
+#include "XdgApp.hpp"
+#include <cerrno>
 #include <X11/keysym.h>
 #include <arpa/inet.h>
 #include <cctype>
@@ -29,6 +31,7 @@
 #include <vector>
 
 using namespace SzpontUI;
+using SzpontDesktop::XdgRegistry;
 
 namespace {
 
@@ -711,7 +714,9 @@ public:
             {Symbol::Info,     "System & About",   "Hardware summary, memory usage, storage mounts, and OS version",
              "system about cpu ram memory uptime storage disk kernel version"},
             {Symbol::Desktop, "Region & Language", "Regional settings for this account",
-             "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"}
+             "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"},
+            {Symbol::File, "Default Apps", "Choose how this account opens documents",
+             "default applications open with mime text editor nano images png jpeg bmp"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -739,12 +744,14 @@ public:
         build_network_tab();
         build_system_tab();
         build_region_tab();
+        build_apps_tab();
 
         sync_controls_from_state();
         select_tab(0);
     }
 
     void refresh_live_stats() {
+        if (active_tab_ == apps_tab_) refresh_apps(true);
         snapshot_ = collect_snapshot();
         if (mem_bar_ && snapshot_.mem_total_kb > 0) {
             mem_bar_->set_value(static_cast<float>(snapshot_.mem_used_kb) /
@@ -887,7 +894,11 @@ private:
 
     void select_tab(int idx) {
         if (idx < 0 || static_cast<size_t>(idx) >= pages_.size()) return;
+        if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
+        defaults_btn_->set_text(idx == apps_tab_ ? "Reset" : "Defaults");
+        revert_btn_->set_text(idx == apps_tab_ ? "Reload" : "Revert");
+        if (idx == apps_tab_) refresh_apps();
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
         }
@@ -1207,6 +1218,64 @@ private:
         pages_.push_back(page);
     }
 
+    void build_apps_tab() {
+        apps_tab_ = static_cast<int>(pages_.size());
+        auto page = std::make_shared<TabPage>("DefaultAppsPage");
+        auto card = std::make_shared<SectionCard>("Document type",
+            "Apply saves the selected app. Reset restores the system choice for this type.");
+        mime_types_->set_options(XdgRegistry::document_types());
+        mime_types_->on_selected.connect([this](int) { set_status({}); refresh_apps(); });
+        card->add_full_widget(mime_types_, 36);
+        card->add_full_widget(current_app_, 28);
+        card->add_full_widget(app_list_, 174);
+        page->add_card(card);
+        pages_.push_back(page);
+    }
+
+    const std::string &selected_mime() const {
+        return XdgRegistry::document_types()[mime_types_->selected()];
+    }
+
+    void refresh_apps(bool live = false) {
+        const auto &mime = selected_mime();
+        auto apps = XdgRegistry::scan_applications(mime);
+        int error = 0;
+        auto current = XdgRegistry::default_application(mime, apps, &error);
+        if (error) set_status(std::string("Read failed: ") + strerror(error), true);
+        // Preserve a pending selection while the effective association is unchanged.
+        if (live && current.id == current_id_ && apps.size() == app_ids_.size() &&
+            std::equal(apps.begin(), apps.end(), app_ids_.begin(),
+                       [](const auto &app, const auto &id) { return app.id == id; })) return;
+        current_id_ = current.id;
+        current_app_->set_color(current_theme().text_primary());
+        current_app_->set_font(current_theme().default_font());
+        current_app_->set_text(current.id.empty() ? "No compatible application installed" :
+                               "Current: " + current.name + " (" + current.id + ")");
+        std::vector<ListEntry> entries;
+        app_ids_.clear();
+        int selected = -1;
+        for (const auto &app : apps) {
+            if (app.id == current.id) selected = static_cast<int>(entries.size());
+            entries.push_back({app.name, app.id, app.icon});
+            app_ids_.push_back(app.id);
+        }
+        app_list_->set_entries(std::move(entries));
+        app_list_->set_selected(selected);
+    }
+
+    void save_app(bool reset) {
+        int index = app_list_->selected();
+        if (!reset && (index < 0 || static_cast<size_t>(index) >= app_ids_.size())) {
+            set_status("Select an application first.", true);
+            return;
+        }
+        bool ok = reset ? XdgRegistry::reset_default(selected_mime())
+                        : XdgRegistry::set_default(selected_mime(), app_ids_[index]);
+        if (!ok) set_status(std::string("Save failed: ") + strerror(errno), true);
+        else set_status(reset ? "System default restored." : "Default application saved.");
+        refresh_apps();
+    }
+
     void build_region_tab() {
         region_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("RegionPage");
@@ -1301,6 +1370,7 @@ private:
     }
 
     void reset_defaults() {
+        if (active_tab_ == apps_tab_) { save_app(true); return; }
         if (active_tab_ == region_tab_) {
             pending_region_ = session_settings(0);
             sync_region();
@@ -1327,6 +1397,7 @@ private:
     }
 
     void revert_changes() {
+        if (active_tab_ == apps_tab_) { set_status({}); refresh_apps(); return; }
         pending_region_ = saved_region_;
         pending_app_ = saved_app_;
         sync_controls_from_state();
@@ -1454,6 +1525,7 @@ private:
     }
 
     void apply_all() {
+        if (active_tab_ == apps_tab_) { save_app(false); return; }
         auto &manager = ThemeManager::instance();
         auto latest = manager.read_appearance();
         if (!pending_app_.has_pinned_apps && latest.has_pinned_apps) {
@@ -1568,6 +1640,12 @@ private:
     std::shared_ptr<SegmentedControl> keyboard_{std::make_shared<SegmentedControl>()};
     bool region_dirty_{false};
     int region_tab_{-1};
+    int apps_tab_{-1};
+    std::shared_ptr<SegmentedControl> mime_types_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<ListBox> app_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Label> current_app_{std::make_shared<Label>()};
+    std::vector<std::string> app_ids_;
+    std::string current_id_;
     bool dirty_{false};
     bool sys_dirty_{false};
 };

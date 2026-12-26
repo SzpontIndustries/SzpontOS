@@ -7,6 +7,7 @@ OBJECT_DIR := $(BUILD_DIR)/userland/szpontapps
 BINARIES := $(addprefix $(ROOTFS_DIR)/usr/bin/,$(APPS))
 
 CXXFLAGS_APPS := $(USER_CXXFLAGS) \
+	-I$(ROOT_DIR)/userland/szpontdesktop/include \
 	-I$(ROOT_DIR)/userland/lib/libszpontui/include \
 	-isystem $(SYSROOT_DIR)/usr/include
 
@@ -16,6 +17,8 @@ CXXFLAGS_APPS := $(USER_CXXFLAGS) \
 all: $(BINARIES)
 
 $(OBJECT_DIR)/szpontsettings.o: $(ROOT_DIR)/userland/session_settings.h
+vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
+$(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o
 
 $(OBJECT_DIR)/%.o: %.cpp | $(SYSROOT_STAMP)
 	@mkdir -p $(dir $@)

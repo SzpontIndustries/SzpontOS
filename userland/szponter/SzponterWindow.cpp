@@ -79,61 +79,21 @@ bool mkdir_p(const std::string &path, mode_t mode = 0755) {
     return true;
 }
 
-bool is_known_text_name(const std::string &name) {
-    static const char *const names[] = {
-        "README", "Makefile", "LICENSE", "passwd", "group", "hosts",
-        "hostname", "os-release", "shrc", "profile", "environment",
-        "sudoers", "issue", "fstab", "shells", "nsswitch.conf", "resolv.conf"
-    };
-    for (const char *n : names) {
-        if (name == n) return true;
-    }
-    return false;
-}
-
-std::string extension(const std::string &name) {
-    auto dot = name.find_last_of('.');
-    return dot == std::string::npos ? std::string{} : lower(name.substr(dot));
-}
-
-std::string image_mime(const std::string &ext) {
-    if (ext == ".png") return "image/png";
-    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
-    if (ext == ".bmp") return "image/bmp";
-    return {};
-}
-
 FileType file_type(const std::string &name, mode_t mode) {
     if (S_ISDIR(mode)) return FileType::Directory;
-    auto ext = extension(name);
-    if (!image_mime(ext).empty()) return FileType::Image;
-    if (ext == ".desktop") return FileType::DesktopApp;
-    if (ext == ".txt" || ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
-        ext == ".hpp" || ext == ".hh" || ext == ".py" || ext == ".sh" || ext == ".zsh" || ext == ".bash" ||
-        ext == ".md" || ext == ".log" || ext == ".ini" || ext == ".conf" || ext == ".cfg" || ext == ".rc" ||
-        ext == ".json" || ext == ".yaml" || ext == ".yml" || ext == ".toml" || ext == ".xml" ||
-        ext == ".csv" || ext == ".dirs" || ext == ".defaults" || ext == ".list" || ext == ".mk" ||
-        ext == ".asm" || ext == ".s" || ext == ".ld" || ext == ".diff" || ext == ".patch" ||
-        ext == ".profile" || ext == ".shrc" || ext == ".bashrc" || ext == ".zshrc" ||
-        is_known_text_name(name)) {
-        return FileType::Text;
-    }
-    if (S_ISREG(mode) && (mode & (S_IXUSR | S_IXGRP | S_IXOTH))) return FileType::Executable;
+    if (!S_ISREG(mode)) return FileType::Other;
+    if (name.size() >= 8 && lower(name.substr(name.size() - 8)) == ".desktop") return FileType::DesktopApp;
+    auto mime = SzpontDesktop::XdgRegistry::document_type(name);
+    if (mime == "text/plain") return FileType::Text;
+    if (!mime.empty()) return FileType::Image;
+    if (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) return FileType::Executable;
     return FileType::Other;
 }
 
-bool looks_like_text(const std::string &path) {
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    unsigned char buf[512];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    close(fd);
-    if (n < 0) return false;
-    if (n == 0) return true;
-    for (ssize_t i = 0; i < n; ++i) {
-        if (buf[i] == 0) return false;
-    }
-    return true;
+std::string document_mime(const FileItem &item) {
+    if (item.broken_symlink || !S_ISREG(item.mode) || item.type == FileType::Executable ||
+        item.type == FileType::DesktopApp) return {};
+    return SzpontDesktop::XdgRegistry::document_type(item.name, item.full_path);
 }
 
 std::string file_size(size_t bytes) {
@@ -211,13 +171,57 @@ std::string resolve_xdg_value(const std::string &raw, const std::string &home) {
 
 } // namespace
 
+class AppChooser final : public Widget {
+public:
+    AppChooser() : Widget("AppChooser") {
+        add_child(programs);
+        add_child(remember);
+        add_child(cancel);
+        add_child(open);
+        open->set_style(ButtonStyle::Primary);
+        set_visible(false);
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int w = std::min(width() - ui_px(24), ui_px(460));
+        int h = std::min(height(), ui_px(320));
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        int pad = ui_px(16), x = card.x + pad, row = ThemeManager::instance().control_height();
+        int y = card.bottom() - pad - row, half = (w - 3 * pad) / 2;
+        cancel->set_bounds({x, y, half, row});
+        open->set_bounds({x + half + pad, y, half, row});
+        y -= row + ui_px(8);
+        remember->set_bounds({x, y, w - 2 * pad, row});
+        programs->set_bounds({x, card.y + ui_px(52), w - 2 * pad, std::max(row, y - card.y - ui_px(60))});
+    }
+
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
+        painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
+        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(32), ui_px(36)},
+                          "Open with: " + item.name, theme.title_font(), theme.text_primary());
+    }
+
+    Rect card;
+    FileItem item;
+    std::string mime;
+    std::vector<SzpontDesktop::XdgApp> apps;
+    std::shared_ptr<ListBox> programs{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> remember{std::make_shared<Switch>()};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
+    std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
+};
+
 SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     : Window({ui_px(w), ui_px(h)}, "Szponter") {
     set_app_id("szponter");
+    chooser_ = std::make_shared<AppChooser>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, terminal_btn_,
              hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, places_, list_, dialog_}) {
+             cancel_folder_btn_, open_with_btn_, places_, list_, dialog_, chooser_}) {
         add_child(widget);
     }
 
@@ -273,6 +277,26 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
+    open_with_btn_->on_click.connect([this]() { open_with(); });
+    chooser_->cancel->on_click.connect([this]() {
+        chooser_->set_visible(false);
+        set_focus_scope(nullptr);
+        list_->set_focus();
+        update();
+    });
+    chooser_->programs->on_activated.connect([this](int) { chooser_->open->on_click(); });
+    chooser_->open->on_click.connect([this]() {
+        auto &choice = *chooser_;
+        int index = choice.programs->selected();
+        if (index < 0 || static_cast<size_t>(index) >= choice.apps.size()) return;
+        const auto &app = choice.apps[index];
+        choice.cancel->on_click();
+        if (app.launch(SzpontDesktop::DesktopConfig::load().terminal, choice.item.full_path, current_path_) < 0)
+            error_ = "Could not start " + app.name + ": " + strerror(errno);
+        else if (choice.remember->is_checked() && !SzpontDesktop::XdgRegistry::set_default(choice.mime, app.id))
+            error_ = std::string("Could not save default: ") + strerror(errno);
+        update(status_);
+    });
 
     new_folder_name_->on_return_pressed.connect([this](const std::string &) { finish_name_edit(); });
     create_folder_btn_->on_click.connect([this]() { create_folder(); });
@@ -564,21 +588,16 @@ void SzponterWindow::open_item(const FileItem &item) {
         navigate_to(item.full_path);
         return;
     }
-    FileType eff_type = item.type;
-    if (eff_type == FileType::Other && S_ISREG(item.mode) && looks_like_text(item.full_path)) {
-        eff_type = FileType::Text;
-    }
-
     using namespace SzpontDesktop;
-    if (eff_type == FileType::Executable) {
+    if (item.type == FileType::Executable) {
         if (XdgApp::launch_command({item.full_path}, current_path_) < 0)
             error_ = "Could not start \"" + item.name + "\": " + strerror(errno);
-    } else if (eff_type == FileType::DesktopApp) {
+    } else if (item.type == FileType::DesktopApp) {
         auto app = XdgRegistry::load_entry(item.full_path);
         if (app.launch(DesktopConfig::load().terminal, {}, current_path_) < 0)
             error_ = "Could not start \"" + item.name + "\": " + strerror(errno);
     } else {
-        auto mime = eff_type == FileType::Text ? "text/plain" : image_mime(extension(item.name));
+        auto mime = document_mime(item);
         auto app = XdgRegistry::default_application(mime);
         if (app.exec.empty()) {
             error_ = "No application is available for \"" + item.name + "\".";
@@ -587,6 +606,38 @@ void SzponterWindow::open_item(const FileItem &item) {
         }
     }
     update(status_);
+}
+
+void SzponterWindow::open_with() {
+    using SzpontDesktop::XdgRegistry;
+    auto &choice = *chooser_;
+    error_.clear();
+    if (!selected_item(choice.item) || (choice.mime = document_mime(choice.item)).empty()) {
+        error_ = "Select a text document or a supported image.";
+        update(status_);
+        return;
+    }
+    choice.apps = XdgRegistry::scan_applications(choice.mime);
+    if (choice.apps.empty()) {
+        error_ = "No applications available for " + choice.mime;
+        update(status_);
+        return;
+    }
+    auto current = XdgRegistry::default_application(choice.mime, choice.apps);
+    std::vector<ListEntry> entries;
+    int selected = 0;
+    for (const auto &app : choice.apps) {
+        if (app.id == current.id) selected = static_cast<int>(entries.size());
+        entries.push_back({app.name, app.id == current.id ? "Default" : app.id, app.icon});
+    }
+    choice.programs->set_entries(std::move(entries));
+    choice.programs->set_selected(selected);
+    choice.remember->set_checked(false);
+    choice.remember->set_text("Remember for " + choice.mime);
+    choice.set_visible(true);
+    set_focus_scope(&choice);
+    choice.programs->set_focus();
+    update();
 }
 
 void SzponterWindow::open_terminal() {
@@ -803,6 +854,7 @@ void SzponterWindow::layout_controls() {
         {copy_btn_, ui_px(62)},
         {cut_btn_, ui_px(56)},
         {paste_btn_, ui_px(68)},
+        {open_with_btn_, ui_px(134)},
     };
     for (const auto &tb : buttons) {
         if (x + tb.width > width() - pad && x > pad) {
@@ -835,6 +887,7 @@ void SzponterWindow::layout_controls() {
     list_->set_bounds({pad + side + gap, y, w - side - gap, list_h});
     status_ = {pad, height() - ui_px(28), w, ui_px(22)};
     dialog_->arrange({0, 0, width(), height()});
+    chooser_->arrange({0, 0, width(), height()});
 }
 
 void SzponterWindow::on_resize(ResizeEvent &event) {
@@ -872,6 +925,12 @@ void SzponterWindow::on_paint(Painter &painter) {
 void SzponterWindow::on_key_down(KeyEvent &event) {
     auto key = event.keysym();
     auto mods = event.modifiers();
+
+    if (chooser_->is_visible()) {
+        if (key == XK_Escape) chooser_->cancel->on_click();
+        event.accept();
+        return;
+    }
 
     if (dialog_->is_visible()) {
         if (key == XK_Escape) {
@@ -934,6 +993,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             event.accept();
             return;
         }
+        if (key == XK_F3) { open_with(); event.accept(); return; }
         if (key == XK_F4) { open_terminal(); event.accept(); return; }
         if (key == XK_F5) { load_directory(current_path_, true); event.accept(); return; }
     }

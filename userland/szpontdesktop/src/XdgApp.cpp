@@ -9,6 +9,8 @@
 #include <fcntl.h>
 #include <set>
 #include <signal.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -18,6 +20,59 @@ static std::string trim(std::string text) {
     size_t start = text.find_first_not_of(" \t\r\n");
     if (start == std::string::npos) return {};
     return text.substr(start, text.find_last_not_of(" \t\r\n") - start + 1);
+}
+
+static bool is_known_text_name(const std::string &name) {
+    static const char *const names[] = {
+        "README", "Makefile", "LICENSE", "passwd", "group", "hosts",
+        "hostname", "os-release", "shrc", "profile", "environment",
+        "sudoers", "issue", "fstab", "shells", "nsswitch.conf", "resolv.conf"
+    };
+    for (const char *n : names) {
+        if (name == n) return true;
+    }
+    return false;
+}
+
+static bool looks_like_text(const std::string &path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    unsigned char buf[512];
+    ssize_t n = read(fd, buf, sizeof(buf));
+    close(fd);
+    if (n < 0) return false;
+    if (n == 0) return true;
+    for (ssize_t i = 0; i < n; ++i) {
+        if (buf[i] == 0) return false;
+    }
+    return true;
+}
+
+const std::vector<std::string> &XdgRegistry::document_types() {
+    static const std::vector<std::string> types{"text/plain", "image/png", "image/jpeg", "image/bmp"};
+    return types;
+}
+
+std::string XdgRegistry::document_type(const std::string &name, const std::string &probe_path) {
+    auto dot = name.find_last_of('.');
+    auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
+    for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (ext == ".desktop") return {};
+    if (ext == ".png") return "image/png";
+    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+    if (ext == ".bmp") return "image/bmp";
+    if (ext == ".txt" || ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
+        ext == ".hpp" || ext == ".hh" || ext == ".py" || ext == ".sh" || ext == ".zsh" || ext == ".bash" ||
+        ext == ".md" || ext == ".log" || ext == ".ini" || ext == ".conf" || ext == ".cfg" || ext == ".rc" ||
+        ext == ".json" || ext == ".yaml" || ext == ".yml" || ext == ".toml" || ext == ".xml" ||
+        ext == ".csv" || ext == ".dirs" || ext == ".defaults" || ext == ".list" || ext == ".mk" ||
+        ext == ".asm" || ext == ".s" || ext == ".ld" || ext == ".diff" || ext == ".patch" ||
+        ext == ".profile" || ext == ".shrc" || ext == ".bashrc" || ext == ".zshrc" ||
+        is_known_text_name(name)) {
+        return "text/plain";
+    }
+    if (!probe_path.empty() && looks_like_text(probe_path)) return "text/plain";
+    return {};
 }
 
 static bool enabled(const std::string &value) {
@@ -201,47 +256,169 @@ std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime_type)
     return apps;
 }
 
-static std::vector<std::string> defaults_for(const std::string &path, const std::string &mime_type) {
-    FILE *file = fopen(path.c_str(), "r");
-    if (!file) return {};
+static std::string config_directory() {
+    const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    if (config && *config == '/') return config;
+    if (home && *home == '/') return std::string(home) + "/.config";
+    return {};
+}
+
+static int read_list(const std::string &path, std::string &data) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return errno == ENOENT ? 0 : errno;
+    struct stat st{};
+    int error = fstat(fd, &st) ? errno : 0;
+    if (!error && !S_ISREG(st.st_mode)) error = EINVAL;
+    char buf[4096];
+    while (!error) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) error = errno;
+        if (n <= 0) break;
+        if (data.size() + n > 4 * 1024 * 1024) error = EFBIG;
+        else if (memchr(buf, 0, n)) error = EINVAL;
+        else data.append(buf, n);
+    }
+    if (!error && data.size() != static_cast<size_t>(st.st_size)) error = EIO;
+    if (close(fd) && !error) error = errno;
+    return error;
+}
+
+// Keep byte offsets so comments, unknown sections and line endings survive edits.
+struct Association {
+    size_t section{std::string::npos};
+    std::vector<std::pair<size_t, size_t>> lines;
     std::vector<std::string> ids;
-    char line[2048];
+};
+
+static Association lookup(const std::string &data, const std::string &mime) {
+    Association match;
     bool defaults = false;
-    while (fgets(line, sizeof(line), file)) {
-        auto text = trim(line);
-        if (text.empty() || text.front() == '#' || text.front() == ';') continue;
-        if (text.front() == '[') {
-            defaults = text == "[Default Applications]";
-            continue;
-        }
-        auto eq = text.find('=');
-        if (defaults && eq != std::string::npos && trim(text.substr(0, eq)) == mime_type) {
-            ids = split_list(text.substr(eq + 1));
-            break;
+    for (size_t pos = 0, next; pos < data.size(); pos = next) {
+        next = data.find('\n', pos);
+        next = next == std::string::npos ? data.size() : next + 1;
+        auto line = trim(data.substr(pos, next - pos));
+        if (line.empty()) continue;
+        if (line.front() == '[') {
+            defaults = line == "[Default Applications]";
+            if (defaults && match.section == std::string::npos) match.section = next;
+        } else if (defaults) {
+            auto eq = line.find('=');
+            if (eq == std::string::npos || trim(line.substr(0, eq)) != mime) continue;
+            if (match.lines.empty()) match.ids = split_list(line.substr(eq + 1));
+            match.lines.emplace_back(pos, next - pos);
         }
     }
-    fclose(file);
-    return ids;
+    return match;
 }
 
 XdgApp XdgRegistry::default_application(const std::string &mime_type) {
     if (mime_type.empty()) return {};
-    auto apps = scan_applications(mime_type);
+    return default_application(mime_type, scan_applications(mime_type));
+}
+
+XdgApp XdgRegistry::default_application(const std::string &mime_type, const std::vector<XdgApp> &apps,
+                                        int *read_error) {
+    if (read_error) *read_error = 0;
+    if (mime_type.empty()) return {};
     if (apps.empty()) return {};
     std::vector<std::string> paths;
-    const char *config = getenv("XDG_CONFIG_HOME");
-    const char *home = getenv("HOME");
-    if (config && *config == '/') paths.emplace_back(std::string(config) + "/mimeapps.list");
-    else if (home && *home == '/') paths.emplace_back(std::string(home) + "/.config/mimeapps.list");
+    auto config = config_directory();
+    if (!config.empty()) paths.emplace_back(config + "/mimeapps.list");
     paths.emplace_back("/etc/xdg/mimeapps.list");
     for (const auto &path : paths) {
-        for (const auto &id : defaults_for(path, mime_type)) {
+        std::string data;
+        if (int error = read_list(path, data)) {
+            if (read_error) *read_error = error;
+            continue;
+        }
+        for (const auto &id : lookup(data, mime_type).ids) {
             for (const auto &app : apps) {
                 if (app.id + ".desktop" == id) return app;
             }
         }
     }
     return apps.front();
+}
+
+static int replace_association(int dir, const std::string &path, const std::string &mime,
+                               const std::string &id) {
+    std::string original;
+    if (int error = read_list(path, original)) return error;
+    auto match = lookup(original, mime);
+    std::string data = original;
+    for (auto i = match.lines.rbegin(); i != match.lines.rend(); ++i)
+        data.erase(i->first, i->second);
+    if (!id.empty()) {
+        size_t pos = match.section;
+        if (pos == std::string::npos) {
+            if (!data.empty() && data.back() != '\n') data += '\n';
+            data += "[Default Applications]\n";
+            pos = data.size();
+        }
+        if (pos && data[pos - 1] != '\n') data.insert(pos++, "\n");
+        data.insert(pos, mime + "=" + id + ".desktop;\n");
+    }
+    if (data == original) return 0;
+    if (data.size() > 4 * 1024 * 1024) return EFBIG;
+    std::string temp = path + ".XXXXXX";
+    int fd = mkstemp(temp.data());
+    if (fd < 0) return errno;
+    int error = 0;
+    for (size_t done = 0; done < data.size();) {
+        ssize_t n = write(fd, data.data() + done, data.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { error = n ? errno : ENOSPC; break; }
+        done += n;
+    }
+    if (!error && fsync(fd)) error = errno;
+    if (close(fd) && !error) error = errno;
+    // Also detect edits by programs that don't take our directory lock.
+    std::string latest;
+    if (!error) error = read_list(path, latest);
+    if (!error && latest != original) error = EAGAIN;
+    if (!error && rename(temp.c_str(), path.c_str())) error = errno;
+    if (error) unlink(temp.c_str());
+    else if (fsync(dir)) error = errno;
+    return error;
+}
+
+static bool update_default(const std::string &mime, const std::string &id) {
+    const auto &types = XdgRegistry::document_types();
+    auto config = config_directory();
+    if (config.empty() || std::find(types.begin(), types.end(), mime) == types.end()) {
+        errno = EINVAL;
+        return false;
+    }
+    for (size_t end = 1; end <= config.size(); ++end) {
+        if (end != config.size() && config[end] != '/') continue;
+        auto part = config.substr(0, end);
+        struct stat st{};
+        if (stat(part.c_str(), &st) && (errno != ENOENT || (mkdir(part.c_str(), 0700) && errno != EEXIST)))
+            return false;
+    }
+    // Lock a stable inode across the entire read/modify/rename transaction.
+    int dir = open(config.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0) return false;
+    int error = flock(dir, LOCK_EX) ? errno : replace_association(dir, config + "/mimeapps.list", mime, id);
+    if (close(dir) && !error) error = errno;
+    errno = error;
+    return !error;
+}
+
+bool XdgRegistry::set_default(const std::string &mime, const std::string &id) {
+    if (id.empty() || trim(id) != id || id.find_first_of(";\r\n/") != std::string::npos) {
+        errno = EINVAL;
+        return false;
+    }
+    for (const auto &app : scan_applications(mime))
+        if (app.id == id) return update_default(mime, id);
+    errno = ENOENT;
+    return false;
+}
+
+bool XdgRegistry::reset_default(const std::string &mime) {
+    return update_default(mime, {});
 }
 
 const XdgApp *XdgRegistry::find_by_id(const std::vector<XdgApp> &apps, const std::string &id) {

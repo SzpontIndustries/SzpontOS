@@ -28,9 +28,15 @@ struct XdgApp {
 
 class XdgRegistry {
 public:
+    static const std::vector<std::string> &document_types();
+    static std::string document_type(const std::string &name, const std::string &probe_path = {});
     static XdgApp load_entry(const std::string &path);
     static std::vector<XdgApp> scan_applications(const std::string &mime_type = {});
     static XdgApp default_application(const std::string &mime_type);
+    static XdgApp default_application(const std::string &mime_type, const std::vector<XdgApp> &candidates,
+                                      int *read_error = nullptr);
+    static bool set_default(const std::string &mime_type, const std::string &id);
+    static bool reset_default(const std::string &mime_type);
     static const XdgApp *find_by_id(const std::vector<XdgApp> &apps, const std::string &id);
 };
 
