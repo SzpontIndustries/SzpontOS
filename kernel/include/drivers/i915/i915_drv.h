@@ -153,7 +153,14 @@ int i915_copy(i915_device_t *dev, uint32_t dst, uint32_t src, uint32_t stride,
 
 bool i915_display_init(i915_device_t *dev);
 bool i915_display_frame(uint32_t *frame);
-int i915_present(uint32_t offset, uint32_t pitch);
+typedef struct {
+    uint32_t frame;
+    uint64_t timestamp_ns;
+} i915_latch_t;
+
+bool i915_target_supported(void);
+bool i915_present_valid(uint32_t offset, uint32_t pitch);
+int i915_present(uint32_t offset, uint32_t pitch, i915_latch_t *completion);
 int i915_damage(uint32_t offset, uint32_t pitch, unsigned x, unsigned y, unsigned w, unsigned h);
 int i915_console_restore(void);
 

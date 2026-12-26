@@ -32,12 +32,20 @@ bool i915_display_frame(uint32_t *frame) {
     return true;
 }
 
-static bool next_frame(i915_device_t *dev, uint32_t frame, uint32_t surface) {
+static bool next_frame(i915_device_t *dev, uint32_t frame, uint32_t surface, i915_latch_t *completion) {
     uint64_t start = rtc_get_monotonic_ns();
     do {
         if (!running(dev)) return false;
-        if (i915_read32(PIPE_REG(FRAMECOUNT)) != frame &&
-            (i915_read32(PIPE_REG(SURFLIVE)) & ADDRESS) == (surface & ADDRESS)) return true;
+        uint32_t current = i915_read32(PIPE_REG(FRAMECOUNT));
+        if (current != frame && (i915_read32(PIPE_REG(SURFLIVE)) & ADDRESS) == (surface & ADDRESS)) {
+            if (!completion) return true;
+            /* Bracket the live address and its observation time with the same MSC. */
+            uint64_t now = rtc_get_monotonic_ns();
+            if (current == i915_read32(PIPE_REG(FRAMECOUNT)) && running(dev)) {
+                *completion = (i915_latch_t){current, now};
+                return true;
+            }
+        }
         /* During boot the scheduler has not started yet. */
         if (dev->active) thread_sleep(1);
         else __asm__ volatile("pause");
@@ -74,10 +82,10 @@ static bool read_pipe(i915_device_t *dev, plane_t *old) {
         (old->surface & ADDRESS) + (uint64_t)old->linear + (uint64_t)old->stride * m->vdisplay > dev->aperture_size)
         return false;
     /* Measure the inherited dot clock without changing PLL, FDI or ports. */
-    if (!next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), old->surface)) return false;
+    if (!next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), old->surface, NULL)) return false;
     uint64_t start = rtc_get_monotonic_ns();
     for (unsigned i = 0; i < 3; ++i)
-        if (!next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), old->surface)) return false;
+        if (!next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), old->surface, NULL)) return false;
     uint64_t elapsed = rtc_get_monotonic_ns() - start;
     if (elapsed < 10000000 || elapsed > 150000000) return false;
     m->clock = ((uint64_t)m->htotal * m->vtotal * 3000000 + elapsed / 2) / elapsed;
@@ -89,16 +97,18 @@ static bool read_pipe(i915_device_t *dev, plane_t *old) {
     return true;
 }
 
-static bool latch(i915_device_t *dev, plane_t state) {
+static bool latch(i915_device_t *dev, plane_t state, i915_latch_t *completion) {
     __asm__ volatile("mfence" ::: "memory");
     i915_write32(PIPE_REG(DSPSTRIDE), state.stride);
     i915_write32(PIPE_REG(DSPALINOFF), state.linear);
     i915_write32(PIPE_REG(TILEOFF), state.tile);
     i915_write32(PIPE_REG(DSPACNTR), state.control);
-    /* The surface write arms all double-buffered plane registers. */
+    /* A distinct back buffer can go live during the posting read. */
+    uint32_t frame = completion ? i915_read32(PIPE_REG(FRAMECOUNT)) : 0;
     i915_write32(PIPE_REG(DSPASURF), state.surface);
     i915_posting_read(PIPE_REG(DSPASURF));
-    if (!next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), state.surface)) return false;
+    if (!completion) frame = i915_read32(PIPE_REG(FRAMECOUNT));
+    if (!next_frame(dev, frame, state.surface, completion)) return false;
     dev->live = state.surface;
     dev->live_pitch = state.stride;
     dev->uncertain = false;
@@ -176,8 +186,8 @@ bool i915_display_init(i915_device_t *dev) {
     if (dev->console.cpu[0] != FB_COLOR_BG || dev->console.cpu[(h - 1) * dev->pitch / 4 + w - 1] != FB_COLOR_BG)
         return false;
     init_blitter(dev, bytes);
-    if (!latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset})) {
-        dev->uncertain = !latch(dev, old);
+    if (!latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}, NULL)) {
+        dev->uncertain = !latch(dev, old, NULL);
         return false;
     }
     framebuffer_takeover(dev->console.cpu, w, h, dev->pitch);
@@ -201,7 +211,7 @@ static int retire_display(i915_device_t *dev) {
         copy_rect(dev, other, old->cpu, dev->pitch, 0, 0, dev->mode.hdisplay, dev->mode.vdisplay);
     }
     dev->uncertain = !valid_buffer(dev, &dev->console) ||
-                     !latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset});
+                     !latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}, NULL);
     __atomic_store_n(&dev->active, false, __ATOMIC_RELEASE);
     klog_err("i915: scanout lost; switching to software framebuffer");
     return -5;
@@ -213,12 +223,24 @@ static bool scanout_ready(i915_device_t *dev) {
            running(dev) && (i915_read32(PIPE_REG(SURFLIVE)) & ADDRESS) == dev->live;
 }
 
-int i915_present(uint32_t offset, uint32_t pitch) {
+bool i915_target_supported(void) {
+    i915_device_t *dev = i915_get_device();
+    return dev && i915_is_active() && !dev->bcs.wedged && valid_buffer(dev, &dev->console) &&
+           valid_buffer(dev, &dev->shadow) && dev->console.offset != dev->shadow.offset && scanout_ready(dev);
+}
+
+bool i915_present_valid(uint32_t offset, uint32_t pitch) {
+    i915_device_t *dev = i915_get_device();
+    return dev && i915_is_active() && source(dev, offset, pitch);
+}
+
+int i915_present(uint32_t offset, uint32_t pitch, i915_latch_t *completion) {
     i915_device_t *dev = i915_get_device();
     if (!dev || !i915_is_active()) return -19;
     const uint32_t *src = source(dev, offset, pitch);
     if (!src) return -22;
     if (!scanout_ready(dev)) return retire_display(dev);
+    if (completion && !i915_target_supported()) return -5;
     unsigned w = dev->mode.hdisplay, h = dev->mode.vdisplay;
     i915_buffer_t *dst = &dev->console;
     bool copied = false;
@@ -240,10 +262,11 @@ int i915_present(uint32_t offset, uint32_t pitch) {
     }
     if (!valid_buffer(dev, dst)) return retire_display(dev);
     /* With a single safe buffer, finish every fallible step before writing. */
-    if (dst == front(dev) && !next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), dst->offset))
+    if (completion && (dst == front(dev) || dev->bcs.wedged)) return -5;
+    if (dst == front(dev) && !next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), dst->offset, NULL))
         return retire_display(dev);
     if (!copied) copy_rect(dev, dst, src, pitch, 0, 0, w, h);
-    if (dst == front(dev) || latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dst->offset})) return 0;
+    if (dst == front(dev) || latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dst->offset}, completion)) return 0;
     return retire_display(dev);
 }
 
@@ -251,7 +274,7 @@ int i915_console_restore(void) {
     i915_device_t *dev = i915_get_device();
     if (!dev || !i915_is_active()) return -19;
     if (scanout_ready(dev) && valid_buffer(dev, &dev->console) && (front(dev) == &dev->console ||
-        latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}))) return 0;
+        latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}, NULL))) return 0;
     return retire_display(dev);
 }
 

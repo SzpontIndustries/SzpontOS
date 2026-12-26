@@ -493,9 +493,9 @@ static int drm_ioctl_get_cap(struct drm_get_cap *user_cap) {
         cap.value = 0;
         break;
     case DRM_CAP_PAGE_FLIP_TARGET:
-        /* Only VirtIO has a fenced, independently staged surface swap on
-         * our software timeline. GOP can alias VRAM; IVB waits its own edge. */
-        cap.value = g_virtual && virtio_gpu_is_active();
+        /* A single-buffer CPU copy cannot confirm a plane switch. */
+        cap.value = (g_virtual && virtio_gpu_is_active()) ||
+                    (g_intel && (!g_crtc.mode_valid || g_clock.hardware) && i915_target_supported());
         break;
     case DRM_CAP_CRTC_IN_VBLANK_EVENT:
         cap.value = 1;
@@ -658,7 +658,8 @@ static drm_dumb_bo_t *pin_crtc_fb(file_descriptor_t *file, const drm_fb_t *fb, c
     return bo;
 }
 
-static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, bool flip) {
+static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, bool flip,
+                       i915_latch_t *completion) {
     drm_fb_t *fb = drm_find_fb(state->fb_id);
     drm_dumb_bo_t *bo = pin_crtc_fb(file, fb, state);
     if (!bo) return -22;
@@ -690,7 +691,7 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
     } else if (g_intel) {
         i915_device_t *dev = i915_get_device();
         bool was_wedged = dev->bcs.wedged;
-        ret = i915_present(bo->i915_gtt_offset, fb->pitch);
+        ret = i915_present(bo->i915_gtt_offset, fb->pitch, completion);
         /* Only a newly timed-out read can outlive this operation. The
          * plane itself always scans driver-owned memory, even on rollback. */
         dma_pending = !was_wedged && dev->bcs.wedged &&
@@ -727,7 +728,7 @@ static int drm_ioctl_set_crtc(file_descriptor_t *file, struct drm_mode_crtc *use
     const struct drm_mode_modeinfo *mode = lookup_mode(&c.mode);
     if (!mode || connector != g_connector.connector_id) return -22;
     drm_crtc_state_t state = { c.crtc_id, c.fb_id, c.x, c.y, true, *mode };
-    return commit_crtc(file, &state, false);
+    return commit_crtc(file, &state, false, NULL);
 }
 
 static int drm_ioctl_create_dumb(file_descriptor_t *file, struct drm_mode_create_dumb *user_req) {
@@ -1149,7 +1150,7 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     if (bo->is_3d) {
         spinlock_release(&g_drm_lock);
         drm_crtc_state_t state = g_crtc;
-        return commit_crtc(file, &state, true);
+        return commit_crtc(file, &state, true, NULL);
     }
     bo->refcount++;
     spinlock_release(&g_drm_lock);
@@ -1250,6 +1251,12 @@ static void complete_events(drm_client_t *c, const drm_pending_t *events, size_t
     }
 }
 
+static uint64_t sample_timeline(void) {
+    uint32_t frame;
+    bool hw = g_clock.hardware && i915_display_frame(&frame);
+    return scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), hw ? &frame : NULL);
+}
+
 /* Only one flip may be outstanding. Resolve its reservation after the fence,
  * preserving unrelated vblank/sequence requests even on a failed swap. */
 static uint64_t present_queued_fb(void) {
@@ -1257,8 +1264,18 @@ static uint64_t present_queued_fb(void) {
     drm_client_t *c = client(file);
     drm_crtc_state_t state = g_crtc;
     state.fb_id = g_queued_fb->fb_id;
-    int ret = commit_crtc(file, &state, true);
-    uint64_t delay = scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), NULL);
+    i915_latch_t latch;
+    int ret = g_intel && !g_clock.hardware ? -5 :
+              commit_crtc(file, &state, true, g_intel ? &latch : NULL);
+    uint64_t delay;
+    if (g_intel && !ret) {
+        /* Use the sample taken at SURFLIVE confirmation, not a later poll
+         * or the requested MSC. A discontinuity cannot prove completion. */
+        delay = scanout_clock_sample(&g_clock, latch.timestamp_ns, &latch.frame);
+        if (!g_clock.hardware || g_clock.sequence < g_flip_target) ret = -5;
+    } else {
+        delay = sample_timeline();
+    }
     for (size_t i = 0; i < c->reserved; ++i) {
         drm_pending_t ev = c->pending[i];
         if (ev.type != DRM_EVENT_FLIP_COMPLETE) continue;
@@ -1281,12 +1298,15 @@ static uint64_t present_queued_fb(void) {
 }
 
 static uint64_t service_timeline(void) {
-    uint32_t frame;
-    bool hw = g_clock.hardware && i915_display_frame(&frame);
-    uint64_t delay = scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), hw ? &frame : NULL);
-    if (g_flip_target && g_clock.sequence >= g_flip_target) {
+    uint64_t delay = sample_timeline();
+    /* IVB must prepare and arm the back buffer BEFORE the requested edge.
+     * The driver waits for the latch; VirtIO still submits at the deadline. */
+    if (g_flip_target && ((g_intel && g_queued_fb) || g_clock.sequence >= g_flip_target)) {
         if (g_queued_fb) delay = present_queued_fb();
         retire_flip();
+        /* A latch timeout can retire the pipe while the worker sleeps.
+         * Cancel the old epoch before servicing any more of its events. */
+        if (g_intel && !i915_is_active()) refresh_backend();
     }
     for (drm_client_t **link = &g_pending; *link;) {
         drm_client_t *c = *link;
@@ -1361,18 +1381,22 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, void *user) {
     if (!g_crtc.mode_valid || !g_crtc.fb_id || flip.crtc_id != g_crtc.crtc_id ||
         (flip.flags & ~DRM_MODE_PAGE_FLIP_FLAGS) || (!target && flip.sequence) ||
         target == DRM_MODE_PAGE_FLIP_TARGET ||
-        (target && (!g_virtual || !g_clock.period_ns || (flip.flags & DRM_MODE_PAGE_FLIP_ASYNC)))) return -22;
+        (target && (!g_clock.period_ns || (flip.flags & DRM_MODE_PAGE_FLIP_ASYNC)))) return -22;
+    if (g_intel && g_flip_target) return -16;
     bool event = flip.flags & DRM_MODE_PAGE_FLIP_EVENT;
     /* IVB commits already waited for the actual surface and frame edge. */
     bool sync = !g_intel && !(flip.flags & DRM_MODE_PAGE_FLIP_ASYNC);
     service_timeline();
     if (g_flip_target) return -16;
     if (target) {
+        if (!g_virtual && !(g_intel && g_clock.hardware && i915_target_supported())) return -22;
         /* Subtract on the wire before extending: ffffffff -> 0 is +1. */
         uint32_t delta = flip.sequence;
         if (target == DRM_MODE_PAGE_FLIP_TARGET_ABSOLUTE) delta -= (uint32_t)g_clock.sequence;
-        if (delta > 1 || delta > UINT64_MAX - g_clock.sequence) return -22;
-        sync = delta != 0;
+        /* Current and next are the only legal KMS targets. Even an ASAP
+         * Intel request needs a new, confirmed edge before publication. */
+        if (delta > 1 || ((delta || g_intel) && g_clock.sequence == UINT64_MAX)) return -22;
+        sync = g_intel || delta != 0;
     }
     int ret = prepare_submission(client(file), event, sync);
     if (ret) return ret;
@@ -1383,13 +1407,17 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, void *user) {
         drm_fb_t *fb = drm_find_fb(state.fb_id);
         g_flip_pin = pin_crtc_fb(file, fb, &state);
         if (!g_flip_pin) return -22;
+        if (g_intel && !i915_present_valid(g_flip_pin->i915_gtt_offset, fb->pitch)) {
+            retire_flip();
+            return -22;
+        }
         g_queued_fb = fb;
         g_flip_target = g_clock.sequence + 1;
         if (event) schedule_event(file, (drm_pending_t){g_flip_target, flip.user_data, DRM_EVENT_FLIP_COMPLETE});
         else wait_queue_wake_one(&g_work);
         return 0;
     }
-    ret = commit_crtc(file, &state, true);
+    ret = commit_crtc(file, &state, true, NULL);
     if (ret) return ret;
     /* SET_SCANOUT + FLUSH fences (or the GOP copy) have completed. Keep the
      * previous FB pinned across RMFB until the first subsequent frame. */
@@ -1585,7 +1613,7 @@ static int drm_ioctl_set_plane(file_descriptor_t *file, struct drm_mode_set_plan
     state.y = plane.src_y >> 16;
     service_timeline();
     if (g_flip_target) return -16;
-    return commit_crtc(file, &state, true);
+    return commit_crtc(file, &state, true, NULL);
 }
 
 static int drm_ioctl_obj_get_properties(struct drm_mode_obj_get_properties *user_p) {
