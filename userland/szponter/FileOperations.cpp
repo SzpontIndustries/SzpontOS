@@ -11,6 +11,8 @@
 #include <unistd.h>
 #include <vector>
 #include <algorithm>
+#include <set>
+#include <tuple>
 
 namespace Szponter::FileOperations {
 
@@ -1037,6 +1039,113 @@ std::string original_path(const std::string &root, const std::string &name, unsi
     return path;
 }
 
+namespace {
+// Reject aliases in parent components. A selected symlink itself is an entry,
+// not its referent. SzpontOS realpath alone does not resolve symlinks.
+Result validate_group(Progress &progress, const Request &request) {
+    std::set<std::string> paths, parents;
+    GuardedPath guard;
+    auto result = directories(request.destination, guard);
+    if (!result.ok) return result;
+    std::set<std::tuple<unsigned long, unsigned long, unsigned long>> identities;
+    for (const auto &[path, v] : request.sources) {
+        if (progress.stop) return cancelled();
+        if (!fits(path) || path.front() != '/' || !v.filesystem ||
+            !identities.emplace(v.filesystem, v.inode, v.generation).second)
+            return fail(EINVAL, "invalid or repeated source");
+        if (!paths.insert(path).second) return fail(EINVAL, "duplicate source");
+        if (inside(request.destination, path)) return fail(EINVAL, "destination is inside source");
+        auto parent = parent_of(path);
+        if (parents.insert(parent).second) {
+            result = directories(parent, guard);
+            if (!result.ok) return result;
+        }
+    }
+    for (const auto &path : paths) {
+        auto next = paths.lower_bound(path + "/");
+        if (next != paths.end() && inside(*next, path)) return fail(EINVAL, "nested sources");
+    }
+    return ok();
+}
+
+Result transfer_group(Progress &p, const Request &request) {
+    auto summary = validate_group(p, request);
+    if (!summary.ok) return summary;
+    const bool moving = request.operation == Operation::Move;
+    const auto prefix = request.destination == "/" ? "/" : request.destination + "/";
+    size_t done = 0, skipped = 0, failed = 0;
+    for (const auto &source : request.sources) {
+        // Commit protects only this item. A stop during publication must still
+        // prevent the next item from starting, including after cleanup.
+        p.gate = Gate::Open;
+        if (p.stop) break;
+        ++p.item;
+        p.phase = Phase::Scanning;
+        p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
+        auto name = source.path.substr(source.path.find_last_of('/') + 1);
+        auto destination = prefix + name;
+        Result r = check(source.path, source.version);
+        bool skip = false;
+        unsigned suffix = 0;
+        while (r.ok && !p.stop) {
+            struct stat existing{};
+            if (!lstat(destination.c_str(), &existing)) {
+                if (!suffix) {
+                    p.decision = Decision::Waiting;
+                    p.conflict_item = p.item.load();
+                    while (!p.stop && p.decision == Decision::Waiting) usleep(20000);
+                    p.conflict_item = 0;
+                    if (p.stop) break;
+                    if (p.decision == Decision::Skip) { skip = true; break; }
+                }
+                destination = prefix + "(" + std::to_string(++suffix) + ") " + name;
+                if (!fits(destination)) r = fail(ENAMETOOLONG, "alternate name");
+                continue;
+            }
+            if (errno != ENOENT) { r = fail(errno, "check destination"); break; }
+            // Each previous publication changes the directory counter. Bind a
+            // fresh counter only after checking the original directory identity.
+            auto expected = request.directory;
+            GuardedPath parent;
+            r = directories(request.destination, parent);
+            if (!r.ok) break;
+            const auto &directory = parent.version;
+            expected.changes = directory.changes;
+            if (!same(directory, expected)) { r = fail(EAGAIN, "destination replaced"); break; }
+            r = transfer(p, source.path, destination, {source.version, directory, moving});
+            if (r.error != EEXIST || r.published || r.cleanup_failed || lstat(destination.c_str(), &existing)) break;
+            p.gate = Gate::Open;
+            r = check(source.path, source.version);
+        }
+        if (skip) { ++skipped; continue; }
+        if (r.published) summary.published_paths.push_back(source.path);
+        if (r.ok && r.published) { ++done; continue; }
+        if (p.stop && !r.published && !r.cleanup_failed) break;
+        ++failed;
+        if (!summary.error || r.published || r.cleanup_failed) {
+            summary.error = r.error;
+            summary.detail = name + ": " + (r.partial ? "published, source partly removed; " :
+                r.source_retained ? "published, source retained; " : r.published ? "durability uncertain; " : "") + r.detail;
+        }
+        summary.cleanup_failed |= r.cleanup_failed;
+        if (r.cleanup_failed || r.error == ENOSPC) break;
+    }
+    summary.published = !summary.published_paths.empty();
+    summary.ok = done == request.sources.size();
+    summary.partial = summary.published && !summary.ok;
+    if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
+    summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") + (moving ? "Moved " : "Copied ") +
+        std::to_string(done) + "/" + std::to_string(request.sources.size()) + ", skipped " + std::to_string(skipped) +
+        ", failed " + std::to_string(failed) + (summary.detail.empty() ? "" : " · " + summary.detail);
+    return summary;
+}
+} // namespace
+
+std::string Executor::conflict_name(size_t item) const {
+    const auto &path = request_.sources.at(item - 1).path;
+    return path.substr(path.find_last_of('/') + 1);
+}
+
 Executor::~Executor() {
     if (active_) {
         cancel();
@@ -1048,6 +1157,9 @@ int Executor::start(Request request) {
     if (active_) return EBUSY;
     request_ = std::move(request);
     progress_.phase = Phase::Scanning;
+    progress_.stop = false;
+    progress_.count = request_.sources.size();
+    progress_.item = progress_.conflict_item = 0;
     progress_.gate = Gate::Open;
     progress_.entries = 0;
     progress_.bytes = 0;
@@ -1065,6 +1177,7 @@ int Executor::start(Request request) {
 }
 
 void Executor::cancel() {
+    progress_.stop = true;
     Gate expected = Gate::Open;
     progress_.gate.compare_exchange_strong(expected, Gate::Cancelled);
 }
@@ -1073,7 +1186,8 @@ void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     auto &request = job.request_;
     auto &progress = job.progress_;
-    if (request.operation == Operation::Copy || request.operation == Operation::Move || request.operation == Operation::Rename)
+    if (!request.sources.empty()) job.result_ = transfer_group(progress, request);
+    else if (request.operation == Operation::Copy || request.operation == Operation::Move || request.operation == Operation::Rename)
         job.result_ = transfer(progress, request.source, request.destination,
                                {request.version, request.directory, request.operation != Operation::Copy});
     else job.result_ = trash_operation(progress, request);
@@ -1086,7 +1200,7 @@ Result Executor::join(RemovePlan &plan) {
     pthread_join(worker_, nullptr);
     active_ = false;
     plan = std::move(request_.plan);
-    if (result_.ok && progress_.cancelled()) return cancelled();
+    if (!progress_.count && result_.ok && progress_.cancelled()) return cancelled();
     return std::move(result_);
 }
 

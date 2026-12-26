@@ -1,5 +1,6 @@
 #include "ClipboardManager.hpp"
 #include <X11/Xatom.h>
+#include <set>
 
 namespace SzpontDesktop {
 
@@ -90,6 +91,9 @@ void ClipboardManager::request(const XSelectionRequestEvent &r) {
         if (ok && type) {
             auto *atoms = reinterpret_cast<Atom *>(data);
             requested.assign(atoms, atoms + count);
+            // A saved group must negotiate each representation exactly once.
+            std::set<Atom> unique(requested.begin(), requested.end());
+            ok = !unique.count(None) && unique.size() == requested.size();
         }
         if (data) XFree(data);
         if (!ok) return reply(r, None);
@@ -101,7 +105,8 @@ void ClipboardManager::request(const XSelectionRequestEvent &r) {
     timeout_ = app_.set_timeout(5000, [this] { cancel(); });
     backend_.request_snapshot(window_, owner, requested, [this, property](SzpontUI::X11Backend::ClipboardSnapshot formats) {
         app_.cancel_timer(timeout_);
-        bool saved = !formats.empty() && backend_.adopt_snapshot(window_, source_, pending_.requestor,
+        bool saved = !formats.empty() && backend_.selection_current(source_) &&
+                     backend_.adopt_snapshot(window_, source_, pending_.requestor,
                                                                 pending_.time, std::move(formats));
         reply(pending_, saved ? property : None);
         source_ = None;

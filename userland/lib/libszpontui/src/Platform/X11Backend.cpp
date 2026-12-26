@@ -3,6 +3,8 @@
 #include <SzpontUI/Widgets/Window.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <clocale>
+#include <set>
+#include <tuple>
 #include <X11/keysym.h>
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
@@ -1000,12 +1002,12 @@ bool X11Backend::begin_cut(void *handle, Window_X11 owner) {
     return XGetSelectionOwner(dpy_, cut_lock_) == id;
 }
 
-void X11Backend::end_cut(void *handle, Window_X11 owner, bool published) {
+void X11Backend::end_cut(void *handle, Window_X11 owner, bool published, const FileFormats &remaining) {
     if (!handle || !dpy_) return;
     auto id = static_cast<X11WindowData *>(handle)->x_win;
     ServerLock lock(dpy_);
     if (XGetSelectionOwner(dpy_, cut_lock_) == id) {
-        if (published && selection_current(owner))
+        if (published && selection_current(owner) && (remaining.empty() || !copy_data(handle, remaining)))
             XSetSelectionOwner(dpy_, clipboard_, None, CurrentTime);
         XSetSelectionOwner(dpy_, cut_lock_, None, CurrentTime);
     }
@@ -1015,40 +1017,115 @@ X11Backend::Preferences X11Backend::text_preferences() const {
     return {{utf8_, {}}, {mime_utf8_, {}}, {plain_, {}}, {text_atom_, {}}, {XA_STRING, {}}};
 }
 
-bool X11Backend::file_copy(const ClipboardSnapshot &formats) const {
-    if (!formats.count(gnome_files_) || !formats.count(uri_list_) || formats.count(kde_cut_)) return false;
-    std::string_view action = *formats.at(gnome_files_), list = *formats.at(uri_list_);
-    if (take_line(action) != "copy" || list.find('\0') != list.npos) return false;
+namespace {
+constexpr char native_files[] = "application/x-szponter-file-v1";
+constexpr char gnome_files[] = "x-special/gnome-copied-files";
+constexpr char uri_files[] = "text/uri-list";
+constexpr size_t max_files = 16384;
 
-    // Szponter v1 binds one URI to transaction and source version. Never
-    // discard these guards by silently falling back to the public formats.
-    const bool versioned = formats.count(szponter_files_);
-    std::string_view native;
-    if (versioned) {
-        native = *formats.at(szponter_files_);
-        for (int i = 0; i < 5; ++i) {
-            auto number = take_line(native);
-            if (number.empty() || number.size() > 20) return false;
-            unsigned long value = 0;
-            for (char c : number) {
+bool distinct_sources(const std::vector<X11Backend::FileSource> &files) {
+    std::set<std::string> paths;
+    std::set<std::tuple<unsigned long, unsigned long, unsigned long>> objects;
+    for (const auto &[path, v] : files) {
+        if (!paths.insert(path).second) return false;
+        if (v.filesystem && !objects.emplace(v.filesystem, v.inode, v.generation).second) return false;
+    }
+    for (const auto &path : paths) {
+        auto prefix = path + "/";
+        auto child = paths.lower_bound(prefix);
+        if (child != paths.end() && child->compare(0, prefix.size(), prefix) == 0) return false;
+    }
+    return true;
+}
+}
+
+X11Backend::FileFormats X11Backend::encode_files(const FileOffer &offer) {
+    if (offer.files.empty() || offer.files.size() > max_files || !distinct_sources(offer.files)) return {};
+    std::string action = offer.cut ? "cut" : "copy", list, native;
+    // Keep the original single-file wire format. A nonnumeric prefix makes
+    // old readers reject groups rather than applying one version to many URIs.
+    if (offer.files.size() > 1) native = "group\n" + std::to_string(offer.files.size()) + "\n";
+    native += std::to_string(offer.transaction) + "\n";
+    for (const auto &[path, v] : offer.files) {
+        std::string uri = "file://";
+        constexpr char hex[] = "0123456789ABCDEF";
+        for (unsigned char c : path) {
+            if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                (c && strchr("/-._~", c))) uri += c;
+            else { uri += '%'; uri += hex[c >> 4]; uri += hex[c & 15]; }
+        }
+        std::string decoded;
+        if (!file_path(uri, decoded) || decoded != path || (offer.transaction && !v.filesystem)) return {};
+        action += "\n" + uri;
+        list += uri + "\r\n";
+        for (auto n : {v.filesystem, v.inode, v.generation, v.changes}) native += std::to_string(n) + "\n";
+        if (action.size() + list.size() + (offer.transaction ? native.size() + action.size() : 0) > clipboard_limit) return {};
+    }
+    FileFormats formats;
+    if (offer.transaction) formats[native_files] = native + action;
+    formats[gnome_files] = std::move(action);
+    formats[uri_files] = std::move(list);
+    return formats;
+}
+
+bool X11Backend::decode_files(const std::string &format, std::string_view bytes, FileOffer &offer) {
+    if (bytes.size() > clipboard_limit || bytes.find('\0') != bytes.npos) return false;
+    FileOffer parsed;
+    if (format == native_files) {
+        auto number = [&](unsigned long &value) {
+            auto digits = take_line(bytes);
+            if (digits.empty() || digits.size() > 20) return false;
+            value = 0;
+            for (char c : digits) {
                 unsigned digit = c - '0';
                 if (digit > 9 || value > (~0UL - digit) / 10) return false;
                 value = value * 10 + digit;
             }
-            if (i < 2 && !value) return false;
+            return true;
+        };
+        unsigned long count = 1;
+        if (bytes.substr(0, 6) == "group\n") {
+            bytes.remove_prefix(6);
+            if (!number(count) || count < 2 || count > max_files) return false;
         }
-        if (take_line(native) != "copy") return false;
+        if (!number(parsed.transaction) || !parsed.transaction) return false;
+        parsed.files.resize(count);
+        for (auto &file : parsed.files) {
+            auto &v = file.version;
+            if (!number(v.filesystem) || !v.filesystem || !number(v.inode) || !number(v.generation) || !number(v.changes)) return false;
+        }
+    } else if (format != gnome_files && format != uri_files) return false;
+    if (format != uri_files) {
+        auto action = take_line(bytes);
+        if (action != "copy" && action != "cut") return false;
+        parsed.cut = action == "cut";
     }
-    std::string path, other;
-    size_t count = 0;
-    while (!list.empty()) {
-        auto uri = take_line(list);
-        if (uri.empty() || uri.front() == '#') continue;
-        if (!file_path(uri, path) || !file_path(take_line(action), other) || path != other) return false;
-        if (versioned && (count || !file_path(take_line(native), other) || path != other)) return false;
-        ++count;
+    size_t index = 0;
+    while (!bytes.empty()) {
+        auto uri = take_line(bytes);
+        if (format == uri_files && (uri.empty() || uri.front() == '#')) continue;
+        if (index >= max_files) return false;
+        if (!parsed.transaction) parsed.files.emplace_back();
+        if (index >= parsed.files.size() || !file_path(uri, parsed.files[index].path)) return false;
+        ++index;
     }
-    return count && action.empty() && native.empty();
+    if (!index || index != parsed.files.size() || !distinct_sources(parsed.files)) return false;
+    offer = std::move(parsed);
+    return true;
+}
+
+bool X11Backend::file_copy(const ClipboardSnapshot &formats) const {
+    if (!formats.count(gnome_files_) || !formats.count(uri_list_) || formats.count(kde_cut_)) return false;
+    FileOffer reference;
+    if (!decode_files(gnome_files, *formats.at(gnome_files_), reference) || reference.cut) return false;
+    auto matches = [&](const char *name, Atom atom) {
+        FileOffer other;
+        if (!decode_files(name, *formats.at(atom), other) || other.cut || other.files.size() != reference.files.size()) return false;
+        for (size_t i = 0; i < other.files.size(); ++i)
+            if (other.files[i].path != reference.files[i].path) return false;
+        return true;
+    };
+    return matches(uri_files, uri_list_) && (!formats.count(szponter_files_) || matches(native_files, szponter_files_));
 }
 
 void X11Backend::request_snapshot(XID manager, XID source, const std::vector<XID> &requested,

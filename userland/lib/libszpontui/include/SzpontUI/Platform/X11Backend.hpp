@@ -7,6 +7,8 @@
 #include <memory>
 #include <optional>
 #include <cstdint>
+#include <stdio.h>
+#include <string_view>
 
 // Forward declarations for X11 types to keep header lean
 typedef struct _XDisplay Display;
@@ -79,6 +81,18 @@ public:
         Window_X11 owner{};
         std::string format, bytes;
     };
+    struct FileSource {
+        std::string path;
+        file_version_t version{};
+    };
+    struct FileOffer {
+        unsigned long transaction{};
+        bool cut{};
+        std::vector<FileSource> files;
+    };
+    using FileFormats = std::map<std::string, std::string>;
+    static FileFormats encode_files(const FileOffer &offer);
+    static bool decode_files(const std::string &format, std::string_view bytes, FileOffer &offer);
     using SelectionCallback = std::function<void(std::optional<SelectionData>)>;
     bool copy_data(void *handle, const std::map<std::string, std::string> &formats,
                    std::function<void()> on_clear = {});
@@ -86,7 +100,7 @@ public:
                     SelectionCallback callback, const void *recipient);
     bool selection_current(Window_X11 owner) const;
     bool begin_cut(void *handle, Window_X11 owner);
-    void end_cut(void *handle, Window_X11 owner, bool published);
+    void end_cut(void *handle, Window_X11 owner, bool published, const FileFormats &remaining = {});
     void cancel_pastes(const void *recipient);
     int clipboard_timeout();
     void save_clipboard(void *closing_window = nullptr);

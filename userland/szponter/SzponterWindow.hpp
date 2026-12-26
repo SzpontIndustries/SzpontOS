@@ -2,6 +2,7 @@
 
 #include "FileOperations.hpp"
 #include <functional>
+#include <map>
 #include <SzpontUI/SzpontUI.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <stdio.h>
@@ -13,6 +14,15 @@
 namespace Szponter {
 
 class AppChooser;
+
+class FileList : public SzpontUI::ListBox {
+public:
+    SzpontUI::KeyModifiers modifiers{};
+    bool pointer{};
+protected:
+    void on_mouse_down(SzpontUI::MouseEvent &event) override;
+    void on_key_down(SzpontUI::KeyEvent &event) override;
+};
 
 enum class FileType { Directory, Image, DesktopApp, Text, Executable, Other };
 
@@ -113,10 +123,13 @@ private:
     std::vector<PlaceItem> shortcuts_;
     std::vector<FileItem> files_;
     std::vector<size_t> visible_;
+    std::map<std::string, file_version_t> selected_;
+    std::string anchor_, cursor_;
+    void select_row(int row, bool all = false, bool toggle = false);
     size_t hidden_count_{0};
 
     std::shared_ptr<SzpontUI::ListBox> places_{std::make_shared<SzpontUI::ListBox>()};
-    std::shared_ptr<SzpontUI::ListBox> list_{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<FileList> list_{std::make_shared<FileList>()};
     std::shared_ptr<SzpontUI::TextBox> path_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::TextBox> new_folder_name_{std::make_shared<SzpontUI::TextBox>()};
@@ -165,7 +178,9 @@ private:
     using Completion = std::function<void(FileOperations::Result, FileOperations::RemovePlan, bool)>;
     void start_operation(FileOperations::Request request, Completion completion);
     void poll_operation();
-    void release_cut(bool published);
+    void release_cut(const FileOperations::Result &result);
+    SzpontUI::X11Backend::FileOffer cut_offer_;
+    bool conflict_dialog_{};
     void show_conflict(const Paste &offer, const std::string &name);
     FileOperations::Executor executor_;
     Completion completion_;

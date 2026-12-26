@@ -4,6 +4,8 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
+#include <tuple>
+#include <set>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -27,62 +29,6 @@ namespace {
 constexpr char private_files[] = "application/x-szponter-file-v1";
 constexpr char gnome_files[] = "x-special/gnome-copied-files";
 constexpr char uri_list[] = "text/uri-list";
-
-std::string file_uri(const std::string &path) {
-    return "file://" + FileOperations::encode_path(path);
-}
-
-bool local_path(const std::string &uri, std::string &path) {
-    size_t i;
-    if (uri.compare(0, 8, "file:///") == 0) i = 7;
-    else if (uri.compare(0, 17, "file://localhost/") == 0) i = 16;
-    else if (uri.compare(0, 6, "file:/") == 0 && uri[6] != '/') i = 5;
-    else return false;
-    auto encoded = uri.substr(i);
-    if (!encoded.empty() && encoded.back() == '/') encoded.pop_back();
-    return FileOperations::decode_path(encoded, path) && Utf8::valid(path);
-}
-
-bool parse_offer(const X11Backend::SelectionData &data, unsigned long &transaction,
-                 file_version_t &version, bool &cut, std::string &path) {
-    const auto &bytes = data.bytes;
-    if (bytes.find('\0') != std::string::npos) return false;
-    size_t pos = 0;
-    auto line = [&]() {
-        size_t end = bytes.find('\n', pos);
-        auto value = bytes.substr(pos, end - pos);
-        pos = end == std::string::npos ? bytes.size() : end + 1;
-        if (!value.empty() && value.back() == '\r') value.pop_back();
-        return value;
-    };
-    // v1: transaction, filesystem, inode, generation, changes (decimal
-    // lines), followed by the GNOME action and URI. Never downgrade on error.
-    if (data.format == private_files) {
-        for (auto *field : {&transaction, &version.filesystem, &version.inode, &version.generation, &version.changes}) {
-            auto number = line();
-            if (number.empty() || number.size() > 20) return false;
-            *field = 0;
-            for (char c : number) {
-                unsigned digit = c - '0';
-                if (digit > 9 || *field > (~0UL - digit) / 10) return false;
-                *field = *field * 10 + digit;
-            }
-        }
-        if (!transaction || !version.filesystem) return false;
-    }
-    if (data.format != uri_list) {
-        auto action = line();
-        if (action != "copy" && action != "cut") return false;
-        cut = action == "cut";
-    }
-    // The file view is single-select. Don't silently truncate a multi-file cut.
-    while (pos < bytes.size()) {
-        auto uri = line();
-        if (uri.empty() || (data.format == uri_list && uri.front() == '#')) continue;
-        if (!path.empty() || !local_path(uri, path)) return false;
-    }
-    return !path.empty();
-}
 
 bool same_object(const file_version_t &a, const file_version_t &b) {
     return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
@@ -263,6 +209,55 @@ struct SzponterWindow::Navigation {
     ~Navigation() { if (candidate >= 0) ::close(candidate); }
 };
 
+void FileList::on_mouse_down(MouseEvent &event) {
+    modifiers = event.modifiers();
+    pointer = true;
+    ListBox::on_mouse_down(event);
+    pointer = false;
+    modifiers = {};
+}
+
+void FileList::on_key_down(KeyEvent &event) {
+    modifiers = event.modifiers();
+    if (!modifiers.alt) ListBox::on_key_down(event);
+    modifiers = {};
+}
+
+void SzponterWindow::select_row(int row, bool all, bool toggle) {
+    if (visible_.empty()) return;
+    if (all && row < 0) row = 0;
+    if (row < 0 || static_cast<size_t>(row) >= visible_.size()) return;
+    auto &item = files_[visible_[row]];
+    auto mods = list_->modifiers;
+    cursor_ = item.full_path;
+    if (all || mods.shift) {
+        int first = 0, last = static_cast<int>(visible_.size()) - 1;
+        if (!all) {
+            auto anchor = std::find_if(visible_.begin(), visible_.end(), [&](size_t i) { return files_[i].full_path == anchor_; });
+            first = anchor == visible_.end() ? row : static_cast<int>(anchor - visible_.begin());
+            if (anchor == visible_.end()) anchor_ = cursor_;
+            last = row;
+            if (first > last) std::swap(first, last);
+        } else anchor_ = cursor_;
+        if (!mods.ctrl) selected_.clear();
+        for (int i = first; i <= last; ++i) {
+            auto &entry = files_[visible_[i]];
+            selected_[entry.full_path] = entry.version;
+        }
+    } else if (mods.ctrl) {
+        if (list_->pointer || toggle) {
+            anchor_ = cursor_;
+            if (!selected_.erase(cursor_)) selected_[cursor_] = item.version;
+        }
+    } else {
+        anchor_ = cursor_;
+        selected_.clear();
+        selected_[cursor_] = item.version;
+    }
+    error_.clear();
+    update_filter({}, true);
+}
+
 SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     : Window({ui_px(w), ui_px(h)}, "Szponter") {
     set_app_id("szponter");
@@ -306,15 +301,18 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     });
 
     list_->set_grid(true);
-    list_->on_selected.connect([this](int) {
-        if (!error_.empty()) error_.clear();
-        update(status_);
-    });
+    list_->on_selected.connect([this](int row) { select_row(row); });
     list_->on_activated.connect([this](int index) {
-        if (index >= 0 && static_cast<size_t>(index) < visible_.size()) {
-            auto item = files_[visible_[index]];
-            open_item(item);
+        if (index < 0 || static_cast<size_t>(index) >= visible_.size()) return;
+        if (list_->modifiers.ctrl || list_->modifiers.shift ||
+            (list_->pointer && (selected_.size() != 1 || !selected_.count(cursor_)))) {
+            // ListBox activates a second click on the cursor. Modified clicks
+            // and Ctrl+Space must toggle it instead, even when already focused.
+            select_row(index, false, true);
+            return;
         }
+        auto item = files_[visible_[index]];
+        open_item(item);
     });
 
     path_->set_placeholder("Folder path (supports ~)");
@@ -843,17 +841,38 @@ void SzponterWindow::scan_slice() {
 }
 
 void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
-    FileItem selected;
     std::string restore;
-    if (preserve_view && same_object(directory_, scan.version) && selected_item(selected)) {
-        // Prefer the original directory entry among hard links. Follow a
-        // rename only when the identity has a single unambiguous match.
-        unsigned matches = 0;
-        for (const auto &item : scan.entries) {
-            if (!same_object(selected.version, item.version)) continue;
-            if (item.name == selected.name) { restore = item.name; break; }
-            if (selected.version.filesystem) restore = ++matches == 1 ? item.name : "";
+    if (preserve_view && same_object(directory_, scan.version)) {
+        using Identity = std::tuple<unsigned long, unsigned long, unsigned long>;
+        auto identity = [](const file_version_t &v) { return Identity{v.filesystem, v.inode, v.generation}; };
+        std::map<Identity, const FileItem *> unique;
+        std::map<Identity, size_t> old_counts;
+        for (const auto &old : files_) ++old_counts[identity(old.version)];
+        std::map<std::string, const FileItem *> by_path;
+        for (const auto &entry : scan.entries) {
+            by_path[entry.full_path] = &entry;
+            auto [it, inserted] = unique.emplace(identity(entry.version), &entry);
+            if (!inserted) it->second = nullptr;
         }
+        std::map<std::string, file_version_t> kept;
+        std::string cursor, anchor;
+        for (const auto &old : files_) {
+            if (!selected_.count(old.full_path) && old.full_path != cursor_ && old.full_path != anchor_) continue;
+            auto match = by_path[old.full_path];
+            if (!match || !same_object(old.version, match->version))
+                match = old.version.filesystem && old_counts[identity(old.version)] == 1 ? unique[identity(old.version)] : nullptr;
+            if (!match) continue;
+            if (selected_.count(old.full_path)) kept[match->full_path] = match->version;
+            if (old.full_path == cursor_) cursor = match->full_path;
+            if (old.full_path == anchor_) anchor = match->full_path;
+        }
+        selected_.swap(kept);
+        cursor_ = std::move(cursor);
+        anchor_ = std::move(anchor);
+    } else {
+        selected_.clear();
+        anchor_.clear();
+        cursor_.clear();
     }
     std::sort(scan.entries.begin(), scan.entries.end(), [](const auto &a, const auto &b) {
         if ((a.type == FileType::Directory) != (b.type == FileType::Directory))
@@ -1005,6 +1024,8 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
     auto query = lower(trim(search_->text()));
     bool trash = in_trash();
     int target_sel = -1;
+    std::map<std::string, file_version_t> kept;
+    bool anchor_visible = false;
 
     for (size_t i = 0; i < files_.size(); ++i) {
         const auto &entry = files_[i];
@@ -1028,7 +1049,11 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
             case FileType::Executable: icon = "szponterm"; break;
             default: break;
         }
-        if (!select_name.empty() && entry.name == select_name) {
+        if (entry.full_path == anchor_) anchor_visible = true;
+        auto found = selected_.find(entry.full_path);
+        if (select_name.empty() && found != selected_.end() && same_object(found->second, entry.version))
+            kept[entry.full_path] = entry.version;
+        if ((!select_name.empty() && entry.name == select_name) || (select_name.empty() && entry.full_path == cursor_)) {
             target_sel = static_cast<int>(rows.size());
         }
         if (trash) detail = entry.original.empty() ? "Original location unavailable" : entry.original;
@@ -1036,6 +1061,20 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         visible_.push_back(i);
     }
 
+    if (!anchor_visible) anchor_.clear();
+    if (target_sel < 0 && !kept.empty()) {
+        for (size_t i = 0; i < visible_.size(); ++i)
+            if (kept.count(files_[visible_[i]].full_path)) { target_sel = static_cast<int>(i); break; }
+    }
+    if (target_sel < 0 && !preserve_view && !rows.empty()) target_sel = 0;
+    cursor_ = target_sel < 0 ? "" : files_[visible_[target_sel]].full_path;
+    if (target_sel >= 0 && !preserve_view && kept.empty()) {
+        anchor_ = cursor_;
+        kept[cursor_] = files_[visible_[target_sel]].version;
+    }
+    selected_.swap(kept);
+    for (size_t i = 0; i < rows.size(); ++i)
+        if (selected_.count(files_[visible_[i]].full_path)) rows[i].title = "[+] " + rows[i].title;
     list_->set_entries(std::move(rows), preserve_view);
     if (preserve_view) list_->restore_selection(target_sel);
     else if (target_sel >= 0) list_->set_selected(target_sel, false);
@@ -1192,10 +1231,16 @@ void SzponterWindow::create_folder() {
 }
 
 bool SzponterWindow::selected_item(FileItem &item) const {
-    int sel = list_->selected();
-    if (sel < 0 || static_cast<size_t>(sel) >= visible_.size()) return false;
-    item = files_[visible_[sel]];
-    return item.full_path != "/";
+    if (selected_.size() != 1) return false;
+    const auto &[path, version] = *selected_.begin();
+    for (auto index : visible_) {
+        const auto &entry = files_[index];
+        if (entry.full_path == path && same_object(entry.version, version)) {
+            item = entry;
+            return path != "/";
+        }
+    }
+    return false;
 }
 
 void SzponterWindow::refresh_operation(std::string message, const std::string &select) {
@@ -1260,7 +1305,7 @@ SzponterWindow::~SzponterWindow() {
     if (executor_.active()) {
         executor_.cancel();
         FileOperations::RemovePlan plan;
-        release_cut(executor_.join(plan).published);
+        release_cut(executor_.join(plan));
     }
     stop_monitor();
     waiting_ = false;
@@ -1272,16 +1317,26 @@ void SzponterWindow::paste_status(const std::string &message) {
     update(status_);
 }
 
-void SzponterWindow::release_cut(bool published) {
+void SzponterWindow::release_cut(const FileOperations::Result &result) {
     if (!cut_owner_) return;
-    X11Backend::instance().end_cut(backend_handle(), cut_owner_, published);
+    X11Backend::FileFormats remaining;
+    if (!result.published_paths.empty()) {
+        std::set<std::string> consumed(result.published_paths.begin(), result.published_paths.end());
+        auto &files = cut_offer_.files;
+        files.erase(std::remove_if(files.begin(), files.end(), [&](const auto &file) {
+            return consumed.count(file.path);
+        }), files.end());
+        if (!files.empty()) remaining = X11Backend::encode_files(cut_offer_);
+    }
+    X11Backend::instance().end_cut(backend_handle(), cut_owner_, result.published, remaining);
+    cut_offer_ = {};
     cut_owner_ = 0;
 }
 
 void SzponterWindow::start_operation(FileOperations::Request request, Completion completion) {
     auto operation = request.operation;
     if (int error = executor_.start(std::move(request))) {
-        release_cut(false);
+        release_cut({});
         return paste_status(std::string("Cannot start file operation: ") + strerror(error));
     }
     operation_navigation_ = navigation_;
@@ -1306,7 +1361,18 @@ void SzponterWindow::poll_operation() {
     auto phase = p.phase.load();
     if (phase != Phase::Finished) {
         if (closing_) executor_.cancel();
-        cancel_operation_->set_enabled(p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup);
+        auto conflict = p.conflict_item.load();
+        if (conflict_dialog_ && !dialog_->is_visible()) {
+            conflict_dialog_ = false;
+            if (p.decision == FileOperations::Decision::Waiting) executor_.cancel();
+        }
+        if (conflict && !p.stop && p.decision == FileOperations::Decision::Waiting && !dialog_->is_visible()) {
+            conflict_dialog_ = true;
+            dialog_->present("Name conflict", executor_.conflict_name(conflict) + " already exists.", "Keep both",
+                [this] { conflict_dialog_ = false; executor_.resolve(FileOperations::Decision::KeepBoth); },
+                "Skip", [this] { conflict_dialog_ = false; executor_.resolve(FileOperations::Decision::Skip); });
+        }
+        cancel_operation_->set_enabled(!p.stop && (p.count || (p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup)));
         const char *action = phase == Phase::Cleanup ? "cleaning up" : p.cancelled() ? "cancelling" :
             phase == Phase::Scanning ? "scanning" : phase == Phase::Copying ? "copying" :
             phase == Phase::Verifying ? "verifying" : phase == Phase::Publishing ? "publishing" : "removing";
@@ -1316,7 +1382,8 @@ void SzponterWindow::poll_operation() {
             entries = std::to_string(p.entries.load()) + "/" + entries;
             bytes = file_size(p.bytes.load()) + " / " + bytes;
         }
-        progress_text_ = operation_label_ + ": " + action + " · " + entries + " items · " + bytes;
+        auto group = p.count ? " " + std::to_string(p.item.load()) + "/" + std::to_string(p.count) : "";
+        progress_text_ = operation_label_ + group + ": " + action + " · " + entries + " items · " + bytes;
         update(status_);
         return;
     }
@@ -1324,8 +1391,9 @@ void SzponterWindow::poll_operation() {
     Application::instance()->cancel_timer(operation_timer_);
     operation_timer_ = 0;
     FileOperations::RemovePlan plan;
+    if (conflict_dialog_) { dialog_->dismiss(); conflict_dialog_ = false; }
     auto result = executor_.join(plan);
-    release_cut(result.published);
+    release_cut(result);
     auto completion = std::move(completion_);
     progress_text_.clear();
     cancel_operation_->set_visible(false);
@@ -1345,31 +1413,29 @@ void SzponterWindow::poll_operation() {
 
 void SzponterWindow::copy_selected(bool cut) {
     if (cut_owner_) return;
-    FileItem item;
-    if (!selected_item(item)) return paste_status("Select a file or folder first.");
-    if (cut && protected_path(item.full_path)) return paste_status("Use Restore to move items out of Trash.");
-    file_version_t v{};
-    if (szpont_lversion(item.full_path.c_str(), &v))
-        return paste_status("Could not inspect " + item.name + ": " + strerror(errno));
-    if (!same_object(item.version, v)) return paste_status("The selected item was replaced.");
+    if (selected_.empty()) return paste_status("Select a file or folder first.");
     static unsigned long serial = static_cast<unsigned long>(getpid()) << 32;
-    auto uri = file_uri(item.full_path);
-    auto action = (cut ? "cut\n" : "copy\n") + uri;
-    auto offer = std::to_string(++serial) + "\n" + std::to_string(v.filesystem) + "\n" +
-                 std::to_string(v.inode) + "\n" + std::to_string(v.generation) + "\n" +
-                 std::to_string(v.changes) + "\n" + action;
-    auto status = (cut ? "Cut: " : "Copied: ") + item.name;
-    auto cleared = [this, cut, status, navigation = navigation_, source = item.full_path, v] {
+    X11Backend::FileOffer offer{++serial, cut, {}};
+    for (auto index : visible_) {
+        const auto &item = files_[index];
+        auto selected = selected_.find(item.full_path);
+        if (selected == selected_.end()) continue;
+        if (cut && protected_path(item.full_path)) return paste_status("Use Restore to move items out of Trash.");
+        file_version_t v{};
+        if (szpont_lversion(item.full_path.c_str(), &v) || !same_object(selected->second, v))
+            return paste_status("Selection unavailable or replaced: " + item.name);
+        offer.files.push_back({item.full_path, v});
+    }
+    auto formats = X11Backend::encode_files(offer);
+    if (formats.empty()) return paste_status("Invalid, duplicate, nested or oversized file selection.");
+    auto status = (cut ? "Cut: " : "Copied: ") + std::to_string(offer.files.size()) + " items";
+    auto cleared = [this, cut, status, navigation = navigation_] {
         if (navigation != navigation_) return;
-        file_version_t current{};
-        if (cut && (szpont_lversion(source.c_str(), &current) || !same_version(current, v))) {
-            schedule_scan();
-        }
+        if (cut) schedule_scan();
         if (error_ == status) error_.clear();
         update(status_);
     };
-    if (!X11Backend::instance().copy_data(backend_handle(),
-            {{private_files, offer}, {gnome_files, action}, {uri_list, uri + "\r\n"}}, cleared))
+    if (!X11Backend::instance().copy_data(backend_handle(), formats, cleared))
         return paste_status("Could not acquire the X11 clipboard.");
     paste_status(status);
 }
@@ -1402,28 +1468,43 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
                                    const X11Backend::SelectionData &data) {
     if (request.navigation != navigation_ || creating_folder_ || dialog_->is_visible() || chooser_->is_visible())
         return paste_status("Paste cancelled: the active folder or dialog changed.");
-    Paste offer;
-    offer.navigation = request.navigation;
-    offer.owner = data.owner;
-    if (!parse_offer(data, offer.transaction, offer.source, offer.cut, offer.path))
-        return paste_status("Invalid file clipboard. Select one local file or folder.");
-    if (offer.cut && protected_path(offer.path)) return paste_status("Use Restore to move items out of Trash.");
-    file_version_t actual{};
-    if (szpont_lversion(offer.path.c_str(), &actual))
-        return paste_status(std::string("Source unavailable: ") + strerror(errno));
-    if (offer.transaction && !same_version(offer.source, actual))
-        return paste_status("Conflict: the selected source changed or was replaced.");
-    offer.source = actual;
-    if (request.owner && (request.owner != offer.owner || request.transaction != offer.transaction ||
-        request.path != offer.path || request.cut != offer.cut || !same_version(request.source, actual)))
-        return paste_status("Paste cancelled: clipboard or source changed while choosing a name.");
-    if (!directory_version(current_path_, offer.directory))
-        return paste_status(std::string("Destination unavailable: ") + strerror(errno));
-    // Other entries may change during a name conflict; bind the directory
-    // identity here and its current change counter at publication.
-    request.directory.changes = offer.directory.changes;
-    if (!same_version(request.directory, offer.directory))
+    X11Backend::FileOffer group;
+    if (!X11Backend::decode_files(data.format, data.bytes, group))
+        return paste_status("Invalid, repeated or nested file clipboard sources.");
+    if (request.owner && (group.files.size() != 1 || request.owner != data.owner ||
+        request.transaction != group.transaction || request.path != group.files.front().path || request.cut != group.cut))
+        return paste_status("Paste cancelled: clipboard changed while choosing a name.");
+    file_version_t directory{};
+    if (!directory_version(current_path_, directory) || !same_object(request.directory, directory))
         return paste_status("Paste cancelled: destination folder was replaced.");
+    for (auto &file : group.files) {
+        if (group.cut && protected_path(file.path)) return paste_status("Use Restore to move items out of Trash.");
+        if (!group.transaction && szpont_lversion(file.path.c_str(), &file.version))
+            return paste_status("Cannot identify source: " + file.path);
+    }
+    if (group.files.size() > 1) {
+        FileOperations::Request batch{group.cut ? Operation::Move : Operation::Copy, {}, current_path_, {}, directory};
+        for (const auto &file : group.files) batch.sources.push_back({file.path, file.version});
+        auto &backend = X11Backend::instance();
+        if (group.cut ? !backend.begin_cut(backend_handle(), data.owner) : !backend.selection_current(data.owner))
+            return paste_status("Clipboard changed or another move is in progress.");
+        if (group.cut) {
+            cut_owner_ = data.owner;
+            // Pin external GNOME cuts to their observed versions on retry.
+            if (!group.transaction) group.transaction = data.owner;
+            cut_offer_ = std::move(group);
+        }
+        return start_operation(std::move(batch), [this](auto result, auto, bool current) {
+            if (current) refresh_operation(result.detail);
+            else paste_status(result.detail);
+        });
+    }
+    const auto &source = group.files.front();
+    Paste offer{request.navigation, data.owner, group.transaction, directory, source.version, source.path, group.cut};
+    file_version_t actual{};
+    if (szpont_lversion(offer.path.c_str(), &actual) || !same_version(offer.source, actual) ||
+        (request.owner && !same_version(request.source, actual)))
+        return paste_status("Conflict: the selected source changed or was replaced.");
     auto name = requested_name.empty() ? offer.path.substr(offer.path.find_last_of('/') + 1) : requested_name;
     std::string destination = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
     if (name.size() >= 128 || destination.size() >= 256)
@@ -1619,6 +1700,8 @@ void SzponterWindow::on_paint(Painter &painter) {
         }
         if (visible_.empty() && search_->text().empty()) {
             text += " — Empty folder";
+        } else if (selected_.size() != 1 || !selected_.count(cursor_)) {
+            text += "  |  " + std::to_string(selected_.size()) + " selected";
         } else {
             int sel = list_->selected();
             if (sel >= 0 && static_cast<size_t>(sel) < visible_.size()) {
@@ -1690,6 +1773,12 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     }
 
     if (mods.ctrl) {
+        if ((key == XK_a || key == XK_A) && !creating_folder_ && focused_widget() != path_.get() && focused_widget() != search_.get()) {
+            list_->set_focus();
+            select_row(list_->selected(), true);
+            event.accept();
+            return;
+        }
         if (key == XK_l || key == XK_L) { path_->set_focus(); event.accept(); return; }
         if (key == XK_f || key == XK_F) { search_->set_focus(); event.accept(); return; }
         if (key == XK_h || key == XK_H) { toggle_hidden(); event.accept(); return; }

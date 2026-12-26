@@ -18,6 +18,7 @@ struct Result {
     bool partial{false};
     bool source_retained{false};
     bool cleanup_failed{false};
+    std::vector<std::string> published_paths{};
 };
 
 struct Transfer {
@@ -37,11 +38,16 @@ Result validate_trash(const std::string &root, const file_version_t &files);
 std::string original_path(const std::string &root, const std::string &name, unsigned long filesystem);
 enum class Phase { Scanning, Copying, Verifying, Publishing, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
+enum class Decision { Waiting, Skip, KeepBoth };
 
 struct Progress {
     std::atomic<Phase> phase{Phase::Scanning};
     std::atomic<Gate> gate{Gate::Open};
     std::atomic<size_t> entries{}, bytes{}, total_entries{}, total_bytes{};
+    std::atomic<size_t> item{}, conflict_item{};
+    size_t count{};
+    std::atomic<bool> stop{};
+    std::atomic<Decision> decision{Decision::Waiting};
 
     bool cancelled() const { return gate == Gate::Cancelled; }
     bool commit() {
@@ -50,11 +56,17 @@ struct Progress {
     }
 };
 
+struct Source {
+    std::string path;
+    file_version_t version{};
+};
+
 struct Request {
     Operation operation;
     std::string source, destination;
     file_version_t version{}, directory{};
     RemovePlan plan{};
+    std::vector<Source> sources{};
 };
 
 // One joinable job per window. Only the atomic counters and gate are shared
@@ -69,6 +81,8 @@ public:
     bool active() const { return active_; }
     const Progress &progress() const { return progress_; }
     void cancel();
+    void resolve(Decision decision) { progress_.decision = decision; }
+    std::string conflict_name(size_t item) const;
     Result join(RemovePlan &plan);
 
 private:
