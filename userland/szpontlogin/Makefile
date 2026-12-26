@@ -20,7 +20,9 @@ all: $(TARGET_BIN) $(SYMLINK_BIN)
 $(BUILD_DIR)/userland/szpontlogin:
 	@mkdir -p $@
 
-$(BUILD_OBJ): main.cpp | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
+$(TARGET_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libX11.so
+
+$(BUILD_OBJ): main.cpp $(ROOT_DIR)/userland/login_session.h $(ROOT_DIR)/userland/session_settings.h | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
 	@mkdir -p $(BUILD_DIR)/userland/szpontlogin
 	@echo "  [CXX-SZPONTLOGIN] $<"
 	@$(CXX) $(CXXFLAGS_LOGIN) -MMD -MP -MF $(BUILD_DIR)/userland/szpontlogin/main.d -c $< -o $@

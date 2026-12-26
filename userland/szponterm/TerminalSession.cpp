@@ -1,4 +1,5 @@
 #include "TerminalSession.hpp"
+#include "../session_settings.h"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <wctype.h>
 #include <algorithm>
@@ -169,7 +170,13 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
 
         setenv("TERM", "xterm-256color", 1);
         setenv("COLORTERM", "truecolor", 1);
-        setenv("LANG", "C.UTF-8", 0);
+        // A tab can be opened long after the terminal itself was started.
+        auto region = session_settings(1);
+        session_read_profile(getenv("HOME"), &region);
+        if (export_session_settings(&region) || unsetenv("LC_ALL") || unsetenv("LC_TIME")) {
+            perror("szponterm: session environment");
+            _exit(127);
+        }
         char buf[32];
         snprintf(buf, sizeof(buf), "%d", rows_);
         setenv("LINES", buf, 1);

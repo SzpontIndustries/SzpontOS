@@ -68,6 +68,10 @@ public:
     int screen_depth() const;
     std::string server_vendor() const;
     bool keyboard_repeat() const;
+    std::string keyboard_layout() const;
+    bool set_keyboard_layout(const std::string &layout);
+    void notify_session_settings();
+    static constexpr const char *session_settings_atom = "_SZPONT_SESSION_SETTINGS";
     void set_keyboard_repeat(bool enabled);
     void pointer_control(int &accel_num, int &threshold) const;
     void set_pointer_control(int accel_num, int threshold);

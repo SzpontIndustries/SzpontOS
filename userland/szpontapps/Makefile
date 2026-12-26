@@ -15,6 +15,8 @@ CXXFLAGS_APPS := $(USER_CXXFLAGS) \
 
 all: $(BINARIES)
 
+$(OBJECT_DIR)/szpontsettings.o: $(ROOT_DIR)/userland/session_settings.h
+
 $(OBJECT_DIR)/%.o: %.cpp | $(SYSROOT_STAMP)
 	@mkdir -p $(dir $@)
 	@echo "  [CXX-APP] $<"

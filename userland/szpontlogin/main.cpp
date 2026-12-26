@@ -610,7 +610,9 @@ protected:
 
 int main(int argc, char **argv) {
     session_parent_t parent;
-    if (geteuid() || !getenv("XAUTHORITY") || session_parent(&parent) || load_session_settings()) return 1;
+    auto system_region = session_settings(0);
+    if (geteuid() || !getenv("XAUTHORITY") || session_parent(&parent) ||
+        export_session_settings(&system_region) || load_session_settings()) return 1;
     const char *resume = getenv(SESSION_RESUME);
     bool install = resume && !strcmp(resume, "install");
     bool returning = resume && !strcmp(resume, "login");
@@ -618,6 +620,9 @@ int main(int argc, char **argv) {
     Application app(argc, argv, false);
     auto &backend = X11Backend::instance();
     if (!backend.display()) return 1;
+    if (backend.keyboard_layout() != session_layout(&system_region) &&
+        !backend.set_keyboard_layout(session_layout(&system_region)))
+        fputs("[szpontlogin] Cannot restore system XKB layout; using Xorg startup map.\n", stderr);
     auto window = std::make_shared<LoginWindow>(backend.screen_size());
     window->set_app_id("szpontlogin");
     window->set_override_redirect(true);

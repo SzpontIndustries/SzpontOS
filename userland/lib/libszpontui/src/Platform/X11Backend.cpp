@@ -294,6 +294,53 @@ std::string X11Backend::server_vendor() const {
     return vendor ? std::string(vendor) : std::string{};
 }
 
+std::string X11Backend::keyboard_layout() const {
+    if (!dpy_ || xkb_event_ < 0) return {};
+    auto map = XkbGetMap(dpy_, XkbAllClientInfoMask, XkbUseCoreKbd);
+    if (!map) return {};
+    // Check the server's actual third level on AC01 (base/pc105), not a
+    // potentially stale _XKB_RULES_NAMES property or Xlib translation cache.
+    unsigned consumed = 0;
+    KeySym symbol = NoSymbol;
+    XkbTranslateKeyCode(map, 38, Mod5Mask, &consumed, &symbol);
+    XkbFreeKeyboard(map, XkbAllComponentsMask, True);
+    return symbol == XK_aogonek ? "pl" : symbol == XK_a ? "us" : "";
+}
+
+bool X11Backend::set_keyboard_layout(const std::string &layout) {
+    if (!dpy_ || xkb_event_ < 0 || (layout != "us" && layout != "pl")) return false;
+    // Xorg compiles these xkeyboard-config components with its own xkbcomp
+    // and replaces the core and attached keyboards together on success.
+    char codes[] = "xfree86+aliases(qwerty)", complete[] = "complete", geometry[] = "pc(pc105)";
+    char polish[] = "pc+pl", american[] = "pc+us";
+    XkbComponentNamesRec names{};
+    names.keycodes = codes;
+    names.types = names.compat = complete;
+    names.symbols = layout == "pl" ? polish : american;
+    names.geometry = geometry;
+    constexpr unsigned required = XkbGBN_AllComponentsMask & ~XkbGBN_GeometryMask;
+    XSync(dpy_, False);
+    static bool failed;
+    failed = false;
+    auto previous = XSetErrorHandler([](Display *, XErrorEvent *) { failed = true; return 0; });
+    auto map = XkbGetKeyboardByName(dpy_, XkbUseCoreKbd, &names, XkbGBN_AllComponentsMask, required, True);
+    bool applied = map && keyboard_layout() == layout;
+    if (map) XkbFreeKeyboard(map, XkbAllComponentsMask, True);
+    XSync(dpy_, False);
+    XSetErrorHandler(previous);
+    return applied && !failed;
+}
+
+void X11Backend::notify_session_settings() {
+    XEvent event{};
+    event.xclient.type = ClientMessage;
+    event.xclient.window = root_;
+    event.xclient.message_type = XInternAtom(dpy_, session_settings_atom, False);
+    event.xclient.format = 32;
+    XSendEvent(dpy_, root_, False, SubstructureRedirectMask, &event);
+    XFlush(dpy_);
+}
+
 bool X11Backend::keyboard_repeat() const {
     if (!dpy_) return true;
     XKeyboardState state{};
@@ -552,6 +599,10 @@ static std::string symbol_text(KeySym symbol, KeySym &dead) {
 }
 
 static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbol) {
+    // A legacy XIM can discard Latin-2 keysyms under the C locale even
+    // though XKB resolved the AltGr level. These are direct Unicode input.
+    if ((event.state & Mod5Mask) && KeySymToUcs4(symbol) >= 0x80)
+        return symbol_text(symbol, data.dead_key);
     if (auto ic = static_cast<XIC>(data.input_context)) {
         std::string buffer(64, '\0');
         for (;;) {
@@ -592,7 +643,13 @@ void X11Backend::pump_events() {
         if (xev.type == MappingNotify || xev.type == xkb_event_) {
             if (xev.type == MappingNotify) XRefreshKeyboardMapping(&xev.xmapping);
             else XkbRefreshKeyboardMapping(&reinterpret_cast<XkbEvent *>(&xev)->map);
-            for (auto &entry : windows_) entry.second->dead_key = NoSymbol;
+            if (xev.type == MappingNotify && xev.xmapping.request == MappingPointer) continue;
+            for (auto &entry : windows_) {
+                entry.second->dead_key = NoSymbol;
+                if (auto ic = static_cast<XIC>(entry.second->input_context)) {
+                    if (auto pending = Xutf8ResetIC(ic)) XFree(pending);
+                }
+            }
             continue;
         }
 

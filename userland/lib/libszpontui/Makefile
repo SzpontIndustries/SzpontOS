@@ -35,7 +35,7 @@ $(BUILD_DIR)/userland/libszpontui/%.o: src/%.cpp | $(SYSROOT_STAMP)
 	@echo "  [CXX-SZPONTUI] $<"
 	@$(CXX) $(CXXFLAGS_SZPONTUI) -MMD -MP -MF $(BUILD_DIR)/userland/libszpontui/$*.d -c $< -o $@
 
-$(SO_TARGET): $(OBJS) | $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib
+$(SO_TARGET): $(OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so | $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib
 	@mkdir -p $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib
 	@echo "  [LD-SZPONTUI] $@"
 	@$(LD) -shared -soname $(LIB_NAME).so.1 -o $(SYSROOT_DIR)/usr/lib/$(LIB_NAME).so.1.0.0 $(OBJS) \

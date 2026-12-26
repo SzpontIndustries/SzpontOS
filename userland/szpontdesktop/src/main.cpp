@@ -40,6 +40,7 @@ public:
 
     bool initialize() {
         if (!wm_.initialize()) return false;
+        region_atom_ = XInternAtom(backend_.display(), X11Backend::session_settings_atom, False);
         wm_.on_windows_changed = [this]() { refresh_panel(); };
         panel_.on_launcher = [this]() { toggle_launcher(); };
         panel_.on_session = [this]() {
@@ -67,6 +68,15 @@ public:
         };
         backend_.set_raw_event_filter([this](const void *native) {
             const auto &event = *static_cast<const XEvent *>(native);
+            if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
+                event.xclient.message_type == region_atom_) {
+                // The event is only an invalidation: never trust settings from another X client.
+                session_settings_t region;
+                if (session_read_profile(getenv("HOME"), &region) || export_session_settings(&region) ||
+                    load_session_settings()) panel_.report("Cannot refresh region. Sign in again.");
+                else panel_.update_time();
+                return true;
+            }
             if (event.type == ConfigureNotify && event.xconfigure.window == backend_.root_window()) {
                 size_ = {event.xconfigure.width, event.xconfigure.height};
                 apply_appearance();
@@ -103,6 +113,12 @@ public:
         apply_appearance();
         panel_.show();
         refresh_panel();
+        auto requested = session_settings(1);
+        auto current = backend_.keyboard_layout();
+        if (current != session_layout(&requested) && !backend_.set_keyboard_layout(session_layout(&requested))) {
+            if (!current.empty()) setenv("XKB_DEFAULT_LAYOUT", current.c_str(), 1);
+            panel_.report("Could not apply keyboard layout. Check Region & Language.");
+        }
         app_.set_interval(1000, [this]() {
             panel_.update_time();
             reap();
@@ -248,6 +264,7 @@ private:
     }
 
     Application &app_;
+    Atom region_atom_{};
     X11Backend &backend_;
     Size size_;
     DesktopConfig defaults_, config_;
@@ -269,6 +286,8 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    session_settings_t profile;
+    if (!session_read_profile(getenv("HOME"), &profile) && export_session_settings(&profile)) return 1;
     if (load_session_settings()) return 1;
     if (argc >= 2 && std::string(argv[1]) == "--launch-file") {
         if (argc != 3 && argc != 4) {

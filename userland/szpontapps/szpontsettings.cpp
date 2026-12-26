@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
+#include "../session_settings.h"
 #include <X11/keysym.h>
 #include <arpa/inet.h>
 #include <cctype>
@@ -682,6 +683,10 @@ public:
         if (pending_app_.window_radius < 0) pending_app_.window_radius = 8;
         if (pending_app_.border_width < 0) pending_app_.border_width = 1;
         saved_app_ = pending_app_;
+        saved_region_ = session_settings(0);
+        if (session_read_profile(getenv("HOME"), &saved_region_) && errno != ENOENT)
+            set_status("Cannot read profile. Showing system defaults.", true);
+        pending_region_ = saved_region_;
 
         snapshot_ = collect_snapshot();
 
@@ -704,10 +709,12 @@ public:
             {Symbol::Network,  "Network",          "Active interfaces, hostname, DNS resolvers, and system daemons",
              "network ip interface eth0 hostname dns resolv sshd httpd services"},
             {Symbol::Info,     "System & About",   "Hardware summary, memory usage, storage mounts, and OS version",
-             "system about cpu ram memory uptime storage disk kernel version"}
+             "system about cpu ram memory uptime storage disk kernel version"},
+            {Symbol::Desktop, "Region & Language", "Regional settings for this account",
+             "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"}
         };
 
-        for (int i = 0; i < 5; ++i) {
+        for (size_t i = 0; i < std::size(tab_defs); ++i) {
             auto btn = std::make_shared<SidebarNavButton>(tab_defs[i].icon, tab_defs[i].title, tab_defs[i].keywords);
             btn->on_click.connect([this, i]() { select_tab(i); });
             tab_buttons_.push_back(btn);
@@ -731,6 +738,7 @@ public:
         build_display_tab();
         build_network_tab();
         build_system_tab();
+        build_region_tab();
 
         sync_controls_from_state();
         select_tab(0);
@@ -834,7 +842,7 @@ protected:
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
                               tab_subtitles_[active_tab_], theme.caption_font(), theme.text_secondary());
         }
-        if (dirty_) {
+        if (dirty_ || region_dirty_) {
             int pw = ui_px(116), ph = ui_px(24);
             Rect pill{header_rect_.right() - pw - ui_px(16), (header_rect_.height - ph) / 2, pw, ph};
             painter.fill_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.18f));
@@ -1199,7 +1207,49 @@ private:
         pages_.push_back(page);
     }
 
+    void build_region_tab() {
+        region_tab_ = static_cast<int>(pages_.size());
+        auto page = std::make_shared<TabPage>("RegionPage");
+        auto card = std::make_shared<SectionCard>("Language, time and keyboard",
+            "Keyboard and clock change now. Sign in again for existing shells and apps.");
+        language_->set_options({"C", "English", "Polski"});
+        language_->on_selected.connect([this](int i) {
+            session_setting(&pending_region_, "LANG", i == 2 ? "pl_PL.UTF-8" : i == 1 ? "en_US.UTF-8" : "C.UTF-8");
+            region_changed();
+        });
+        card->add_row("Language (UTF-8)", "C, en_US or pl_PL", language_);
+        timezone_->set_options({"System", "UTC", "Warsaw"});
+        timezone_->on_selected.connect([this](int i) {
+            session_setting(&pending_region_, "TZ", i == 2 ? "Europe/Warsaw" : i == 1 ? "UTC" : ":/etc/localtime");
+            region_changed();
+        });
+        card->add_row("Time zone", "System uses /etc/localtime", timezone_);
+        keyboard_->set_options({"US", "PL"});
+        keyboard_->on_selected.connect([this](int i) {
+            session_setting(&pending_region_, "XKB_DEFAULT_LAYOUT", i ? "pl" : "us");
+            region_changed();
+        });
+        card->add_row("XKB layout", "Polish: use AltGr for letters such as ą", keyboard_);
+        page->add_card(card);
+        pages_.push_back(page);
+    }
+
+    void region_changed() {
+        region_dirty_ = true;
+        update();
+    }
+
+    void sync_region() {
+        language_->set_selected(!strcmp(pending_region_.lang, "LANG=pl_PL.UTF-8") ? 2 :
+                                !strcmp(pending_region_.lang, "LANG=en_US.UTF-8") ? 1 : 0, false);
+        timezone_->set_selected(!strcmp(pending_region_.zone, "TZ=Europe/Warsaw") ? 2 :
+                                !strcmp(pending_region_.zone, "TZ=UTC") ? 1 : 0, false);
+        keyboard_->set_selected(!strcmp(session_layout(&pending_region_), "pl"), false);
+        region_dirty_ = false;
+    }
+
     void sync_controls_from_state() {
+        sync_region();
         int theme_idx = 0;
         for (size_t i = 0; i < themes_list_.size(); ++i) {
             if (themes_list_[i].id == pending_app_.theme) { theme_idx = static_cast<int>(i); break; }
@@ -1251,6 +1301,13 @@ private:
     }
 
     void reset_defaults() {
+        if (active_tab_ == region_tab_) {
+            pending_region_ = session_settings(0);
+            sync_region();
+            region_changed();
+            set_status("System defaults loaded. Click Apply to save.");
+            return;
+        }
         pending_app_ = Appearance{};
         pending_app_.theme = "dark";
         pending_app_.scale = 100;
@@ -1262,12 +1319,15 @@ private:
         pending_app_.panel_height = 48;
         pending_app_.window_radius = 8;
         pending_app_.border_width = 1;
+        bool keep_region = region_dirty_;
         sync_controls_from_state();
+        region_dirty_ = keep_region;
         mark_dirty();
         set_status("Defaults loaded. Click Apply to save.");
     }
 
     void revert_changes() {
+        pending_region_ = saved_region_;
         pending_app_ = saved_app_;
         sync_controls_from_state();
         set_status("Changes reverted.");
@@ -1351,6 +1411,48 @@ private:
         return true;
     }
 
+    bool save_region() {
+        auto &backend = X11Backend::instance();
+        session_update_t update;
+        if (session_stage_profile(getenv("HOME"), &pending_region_, &update)) {
+            set_status(std::string("Profile: ") + strerror(errno), true);
+            return false;
+        }
+        struct DirectoryLock {
+            int fd;
+            ~DirectoryLock() { close(fd); }
+        } lock{update.directory};
+        auto previous = backend.keyboard_layout();
+        const char *next = session_layout(&pending_region_);
+        bool change = previous != next;
+        if (change && (previous.empty() || !backend.set_keyboard_layout(next))) {
+            unlink(update.temporary);
+            if (!previous.empty() && backend.keyboard_layout() != previous && !backend.set_keyboard_layout(previous))
+                set_status("XKB restore failed. Sign in again.", true);
+            else set_status("XKB failed. Profile unchanged.", true);
+            return false;
+        }
+        if (session_commit_profile(&update)) {
+            std::string error = strerror(errno);
+            if (change && !backend.set_keyboard_layout(previous)) error = "XKB restore failed. Sign in again.";
+            set_status("Profile: " + error, true);
+            return false;
+        }
+        saved_region_ = pending_region_;
+        region_dirty_ = false;
+        bool synced = fsync(update.directory) == 0;
+        backend.notify_session_settings();
+        if (export_session_settings(&saved_region_) || load_session_settings()) {
+            set_status("Saved. Sign in again to refresh.", true);
+            return false;
+        }
+        if (!synced) {
+            set_status("Applied, but disk sync failed.", true);
+            return false;
+        }
+        return true;
+    }
+
     void apply_all() {
         auto &manager = ThemeManager::instance();
         auto latest = manager.read_appearance();
@@ -1359,7 +1461,7 @@ private:
             pending_app_.pinned_apps = latest.pinned_apps;
         }
         std::string error;
-        if (!manager.save_appearance(pending_app_, error)) {
+        if (dirty_ && !manager.save_appearance(pending_app_, error)) {
             set_status(error, true);
             return;
         }
@@ -1369,7 +1471,9 @@ private:
         }
         saved_app_ = pending_app_;
         dirty_ = false;
-        set_status("Settings applied.");
+        bool regional = region_dirty_;
+        if (regional && !save_region()) return;
+        set_status(regional ? "Saved. Sign in again for open apps." : "Settings applied.");
         update();
     }
 
@@ -1458,6 +1562,12 @@ private:
     int active_tab_{0};
     std::string status_;
     bool status_error_{false};
+    session_settings_t saved_region_{}, pending_region_{};
+    std::shared_ptr<SegmentedControl> language_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<SegmentedControl> timezone_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<SegmentedControl> keyboard_{std::make_shared<SegmentedControl>()};
+    bool region_dirty_{false};
+    int region_tab_{-1};
     bool dirty_{false};
     bool sys_dirty_{false};
 };
