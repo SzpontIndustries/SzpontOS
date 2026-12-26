@@ -374,14 +374,10 @@ __attribute__((unused)) static void ensure_std_fd(process_t *proc, int fd) {
     }
 }
 
-static int64_t sys_open(const char *path, int flags, mode_t mode) {
+static int64_t open_path(const char *kpath, int flags, mode_t mode, vfs_node_t *required_parent) {
     process_t *proc = sched_get_current_process();
-    if (!proc || !path)
+    if (!proc || !kpath)
         return -22; /* EINVAL */
-
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
 
     char full_path[256];
     if (vfs_resolve_path(kpath, full_path, sizeof(full_path)) != 0)
@@ -418,6 +414,7 @@ static int64_t sys_open(const char *path, int flags, mode_t mode) {
             }
 
             vfs_node_t *parent = vfs_lookup(parent_path);
+            if (required_parent && parent != required_parent) return -11;
             if (!parent)
                 return -2; /* ENOENT */
             if (parent->flags != VFS_TYPE_DIRECTORY)
@@ -555,6 +552,12 @@ static int64_t sys_open(const char *path, int flags, mode_t mode) {
     }
 
     return fd;
+}
+
+static int64_t sys_open(const char *path, int flags, mode_t mode) {
+    char name[256];
+    if (copy_string_from_user(name, (uintptr_t)path, sizeof(name)) < 0) return -14;
+    return open_path(name, flags, mode, NULL);
 }
 
 static int64_t sys_pipe2(int *pipefd, int flags) {
@@ -1418,6 +1421,15 @@ static int64_t sys_tree_op(unsigned op, uintptr_t path, uintptr_t to, uintptr_t 
     char name[256], target[256];
     if (copy_string_from_user(name, path, sizeof(name)) < 0 ||
         (to && copy_string_from_user(target, to, sizeof(target)) < 0)) return -14;
+    if (op == 4) {
+        file_version_t versions[3];
+        if (!copy_from_user(versions, data, sizeof(versions))) return -14;
+        if (!epoch || !versions[2].filesystem || (!to && versions[1].filesystem)) return -22;
+        publish_guard_t guard = {.source = versions[0], .destination = versions[1],
+                                 .parent = versions[2], .epoch = epoch};
+        return vfs_publish(name, to ? target : NULL,
+                           to && !guard.destination.filesystem ? RENAME_NOREPLACE : 0, &guard);
+    }
     if (op == 3) {
         file_version_t pair[2];
         if (!copy_from_user(pair, data, sizeof(pair))) return -14;
@@ -2896,10 +2908,30 @@ static void build_at_path(int dirfd, const char *pathname, char *out, size_t out
 
 static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
     char full[256];
+    /* Exclusive sibling creation must not follow a recycled open_path. Keep
+     * the directory alive until create_pinned has returned the new inode. */
+    if (dirfd != AT_FDCWD && (flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+        char leaf[256];
+        if (copy_string_from_user(leaf, (uintptr_t)pathname, sizeof(leaf)) < 0) return -14;
+        if (*leaf && !strchr(leaf, '/') && strcmp(leaf, ".") && strcmp(leaf, "..")) {
+            file_descriptor_t *dir = fd_get(sched_get_current_process(), dirfd);
+            if (!dir) return -9;
+            int64_t rc = -20;
+            if (dir->node && dir->node->flags == VFS_TYPE_DIRECTORY && dir->open_path) {
+                rc = -36;
+                if (strlen(dir->open_path) + strlen(leaf) + 2 <= sizeof(full)) {
+                    ksnprintf(full, sizeof(full), "%s/%s", dir->open_path, leaf);
+                    rc = open_path(full, flags, mode, dir->node);
+                }
+            }
+            fd_release(dir);
+            return rc;
+        }
+    }
     build_at_path(dirfd, pathname, full, sizeof(full));
     if (full[0] == '\0')
         return -14; /* -EFAULT */
-    return sys_open(full, flags, mode);
+    return open_path(full, flags, mode, NULL);
 }
 
 static int64_t sys_mkdirat(int dirfd, const char *pathname, mode_t mode) {

@@ -90,7 +90,7 @@ public:
         auto item = std::make_shared<Recovery>();
         bool found = store->claim(*item, error);
         if (!error.empty()) status(error, true);
-        if (!found) return;
+        if (!found) { recovery_ = store; return; }
         auto label = item->document.path.empty() ? "Untitled" : item->document.path;
         dialog_->present("Recover unsaved document?", label + "\n" + std::to_string(item->text.size()) + " bytes — UTF-8",
             "Restore", [this, item, store]() {
@@ -122,6 +122,7 @@ public:
         case DiskChange::Deleted: notice("File deleted on disk."); break;
         case DiskChange::Unavailable: notice("File unavailable or access denied."); break;
         case DiskChange::Metadata: notice("File metadata changed on disk."); break;
+        case DiskChange::Folder: notice("Original folder unavailable. Save a copy elsewhere."); break;
         }
     }
 
@@ -208,6 +209,7 @@ private:
             std::string error;
             if (!recovery_->publish(document_, text_->text(), error)) {
                 status(error, true);
+                notice("Recovery unavailable. Save a copy to keep your edits.");
                 recovery_timer_ = Application::instance()->set_timeout(5000, [this]() {
                     recovery_timer_ = 0;
                     schedule_recovery();
@@ -383,7 +385,7 @@ private:
     void open_file(const std::string &path, bool reload = false) {
         Document candidate;
         candidate.path = path;
-        auto result = load_file(path, candidate.saved, candidate.identity, candidate.version);
+        auto result = load_file(path, candidate.saved, candidate.identity, candidate.version, candidate.parent);
         bool valid = result == FileResult::Ok && Utf8::valid(candidate.saved);
         // Validation can take time on large buffers. Commit only if the name
         // still refers to the snapshot that passed validation.
@@ -429,11 +431,16 @@ private:
             if (result == StoreResult::Saved || result == StoreResult::SyncPending) monitor_document();
             title();
             if (result == StoreResult::Saved) {
-                if (!discard_recovery()) return;
+                // A durable Save As must not trap the window in a stale lease.
+                bool cleaned = discard_recovery();
+                recovery_ = std::make_shared<RecoveryStore>();
                 if (close_after) return window_.close();
-                status("Saved");
+                status(cleaned ? "Saved" : "Saved. Previous recovery session kept.", !cleaned);
             }
-            else if (result == StoreResult::Conflict) status("Save conflict: " + error, true);
+            else if (result == StoreResult::Conflict) {
+                notice("Save conflict. Keep editing or save a copy elsewhere.");
+                status("Save conflict: " + error, true);
+            }
             else {
                 if (result == StoreResult::SyncPending) schedule_recovery();
                 status(error, true);

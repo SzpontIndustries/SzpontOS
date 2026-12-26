@@ -1257,10 +1257,10 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     if (rc) return rc;
     ext2_inode_t source, target_inode;
     if ((rc = ext2_read_inode(fs, ino, &source))) return rc;
-    if (guard && guard->tree) {
+    if (guard) {
         if (guard->parent.filesystem && !ext2_matches(fs, newp->ino, &guard->parent)) return -11;
         if (guard->epoch && guard->epoch != vfs_epoch()) return -11;
-        if (!new_name && (source.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR)
+        if (guard->tree && !new_name && (source.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR)
             return ext2_rmdir_locked(oldp, old_name, ino, source);
     }
     if (guard && !guard->tree && ((source.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG || source.i_links_count != 1)) return -11;

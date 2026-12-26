@@ -126,6 +126,7 @@ int vfs_mount_fs(const char *path, vfs_node_t *node, const char *source, const c
     node->mount = mount;
     if (!strcmp(path, "/")) g_vfs_root = node;
     g_mount_count++;
+    vfs_mutated();
     spinlock_release(&g_vfs_lock);
     klog_info("VFS: Mounted %s (%s) at '%s'", source, type, path);
     return 0;
@@ -308,6 +309,7 @@ int vfs_unmount(const char *target) {
     else {
         memset(slot, 0, sizeof(*slot));
         g_mount_count--;
+        vfs_mutated();
     }
     spinlock_release(&g_vfs_lock);
     if (!rc && reservation) fd_release(reservation);
@@ -355,6 +357,7 @@ int vfs_move_mount(const char *source, const char *target) {
         ksnprintf(path, sizeof(path), "%s%s", to, m->info.path + strlen(from));
         strcpy(m->info.path, path);
     }
+    vfs_mutated();
     spinlock_release(&g_vfs_lock);
     return 0;
 }
@@ -406,6 +409,7 @@ int vfs_pivot_root(const char *new_root, const char *put_old) {
     next->refs++;
     strcpy(proc->cwd, "/");
     g_vfs_root = new;
+    vfs_mutated();
     spinlock_release(&g_vfs_lock);
     klog_info("VFS: Switched root to %s; previous root at %s", next->info.name, current->info.path);
     return 0;
@@ -1146,6 +1150,9 @@ int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const 
 
     if (!old_parent || !new_parent)
         return -2;
+    /* The filesystem checks the destination parent under its mutation lock.
+     * For guarded siblings that check must also cover the staging name. */
+    if (guard && !guard->tree && guard->parent.filesystem && old_parent != new_parent) return -11;
     if (old_parent->mount != new_parent->mount) return -18;
     if (vfs_readonly(old_parent)) return -30;
     /* Cross-directory tree moves must bind the destination directory. */

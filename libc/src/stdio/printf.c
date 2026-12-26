@@ -1253,6 +1253,14 @@ int szpont_publish_file(const char *oldpath, const char *newpath, unsigned flags
     return 0;
 }
 
+int szpont_publish_sibling(const char *oldpath, const char *newpath, const file_version_t *source,
+                           const file_version_t *destination, const file_version_t *parent, unsigned long epoch) {
+    if (!source || !parent || (destination && !destination->filesystem)) { errno = EINVAL; return -1; }
+    file_version_t versions[3] = {*source, {0}, *parent};
+    if (destination) versions[1] = *destination;
+    return tree_op(4, oldpath, newpath, versions, epoch);
+}
+
 int renameat2(const char *oldpath, const char *newpath, unsigned flags) {
     if (!oldpath || !newpath) {
         errno = EINVAL;

@@ -140,6 +140,10 @@ int szpont_publish_tree(const char *from, const char *to, const file_version_t *
  * A null newpath removes only the matching staging file. */
 int szpont_publish_file(const char *oldpath, const char *newpath, unsigned flags,
                         const file_version_t *source, const file_version_t *destination);
+/* Same-directory publication at a validated tree epoch. NULL destination
+ * requires an absent target; NULL newpath removes the matching source. */
+int szpont_publish_sibling(const char *oldpath, const char *newpath, const file_version_t *source,
+                           const file_version_t *destination, const file_version_t *parent, unsigned long epoch);
 int remove(const char *pathname);
 
 #define setlinebuf(stream) setvbuf((stream), NULL, _IOLBF, 0)
