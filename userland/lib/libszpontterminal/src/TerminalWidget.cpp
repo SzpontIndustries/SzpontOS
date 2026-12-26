@@ -1,4 +1,5 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
+#include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Font/GlyphCache.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -125,11 +126,13 @@ void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
     if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
     close_requested_ = true;
     session->begin_close(std::move(reviewed));
-    X11Backend::instance().cancel_pastes(session.get());
+    cancel_paste();
     if (auto *app = Application::instance()) app->watch_writable(session->master_fd(), false);
 }
 
 void TerminalWidget::stop_events() {
+    state_.requesting_paste = false;
+    state_.review.reset();
     auto &session = *state_.session;
     session.cancel_resize();
     if (auto *app = Application::instance()) {
@@ -296,6 +299,10 @@ void TerminalWidget::update_layout_metrics() {
 }
 
 void TerminalWidget::arrange(Rect bounds) {
+    if (state_.review && (bounds.width != width() || bounds.height != height())) {
+        state_.review->pages.resize(1);
+        state_.review->next = 0;
+    }
     Widget::arrange(bounds);
     update_layout_metrics();
 }
@@ -331,6 +338,7 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
         error(errno);
         return false;
     }
+    cancel_paste();
     state_ = std::move(next);
     command_ = exec_args;
     custom_title_ = custom_title;
@@ -344,9 +352,13 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     sync_profile_colors();
     int fd = session->master_fd();
     session->on_pty_error = [this](int code) { error(code); };
-    session->on_hangup = [app, fd] { app->unwatch_fd(fd); };
+    session->on_hangup = [this, app, fd] { app->unwatch_fd(fd); cancel_paste(); };
     session->on_dirty = [this] {
         auto &session = state_.session;
+        if (state_.review && state_.review->epoch != session->paste_epoch_) {
+            cancel_paste();
+            show_toast("Paste cancelled: terminal mode changed");
+        }
         if (!session->mouse_tracking() || state_.alternate != session->alt_screen()) {
             state_.mouse_buttons = 0;
             state_.last_mouse = {-1, -1};
@@ -402,6 +414,8 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
         if (auto self = weak.lock()) {
             auto session = self->state_.session;
             session->check_exited();
+            if (self->state_.session == session && self->state_.review &&
+                self->state_.review->foreground != session->foreground_group()) self->cancel_paste();
         }
     });
     start_blink();
@@ -411,6 +425,7 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
 }
 
 void TerminalWidget::toggle_search() {
+    if (state_.review) cancel_paste();
     search_open_ = !search_open_;
     search_box_->set_visible(search_open_);
     search_prev_->set_visible(search_open_);
@@ -492,22 +507,157 @@ void TerminalWidget::paste_clipboard() {
     request_paste(X11Backend::Channel::Clipboard);
 }
 
+void TerminalWidget::cancel_paste() {
+    if (state_.review) {
+        state_.review.reset();
+        update();
+    }
+    if (state_.requesting_paste) {
+        state_.requesting_paste = false;
+        X11Backend::instance().cancel_pastes(state_.session.get());
+    }
+}
+
+static bool paste_control(uint32_t cp) {
+    return cp < 32 || (cp >= 0x7f && cp <= 0x9f) || (cp >= 0x2028 && cp <= 0x202e) ||
+           (cp >= 0x2066 && cp <= 0x2069) || cp == 0x200e || cp == 0x200f || cp == 0x061c;
+}
+
 void TerminalWidget::request_paste(X11Backend::Channel channel) {
-    if (mode_ == Mode::Preview || !window() || closing() || finished()) return;
+    if (mode_ == Mode::Preview || !window() || closing() || finished() || state_.review) return;
     auto session = state_.session;
+    cancel_paste();
+    auto group = session->foreground_group();
+    if (group <= 1) return show_toast("Paste cancelled: no foreground process");
+    state_.requesting_paste = true;
     std::weak_ptr<TerminalSession> weak = session;
     X11Backend::instance().paste_text(window()->backend_handle(),
-        [weak, widget = weak_from_this(), framed = session->bracketed_paste(), channel,
-         tracking = session->mouse_tracking(), alternate = session->alt_screen()](X11Backend::PasteResult text) {
+        [weak, widget = weak_from_this(), epoch = session->paste_epoch_, group, channel](X11Backend::PasteResult text) {
             auto self = std::dynamic_pointer_cast<TerminalWidget>(widget.lock());
             auto s = weak.lock();
-            if (!self || !self->is_focused() || !s || !s->alive() || s->closing() || self->state_.session != s) return;
-            if (channel == X11Backend::Channel::Primary &&
-                (!text || tracking != s->mouse_tracking() || alternate != s->alt_screen())) return;
-            if (!text) self->show_toast("Paste failed (clipboard limit: 8 MiB)");
-            else if (framed != s->bracketed_paste()) self->show_toast("Paste cancelled: terminal mode changed");
-            else s->paste(*text);
+            if (!self || !s || self->state_.session != s || !self->state_.requesting_paste) return;
+            self->state_.requesting_paste = false;
+            if (!self->is_visible() || !self->is_focused() ||
+                self->state_.review || !self->window() || !self->window()->is_focused()) return;
+            if (!text) {
+                if (channel == X11Backend::Channel::Clipboard) self->show_toast("Paste failed (clipboard limit: 8 MiB)");
+                return;
+            }
+            if (epoch != s->paste_epoch_ || group != s->foreground_group())
+                return self->show_toast("Paste cancelled: terminal changed");
+            if (text->empty() || !s->validate_paste(*text)) return;
+
+            // X11Backend validates UTF-8. Inspect scalars, never continuation bytes.
+            size_t breaks = 0;
+            bool controls = false;
+            for (size_t i = 0; i < text->size();) {
+                auto cp = StringUtils::decode_utf8(*text, i);
+                if (cp == '\r' || cp == '\n') {
+                    ++breaks;
+                    if (cp == '\r' && i < text->size() && (*text)[i] == '\n') ++i;
+                } else if (paste_control(cp)) controls = true;
+            }
+            if (!breaks && !controls) {
+                if (group == s->foreground_group()) s->paste(*text);
+                return;
+            }
+            if (self->search_open_) self->toggle_search();
+            self->menu_open_ = self->selecting_ = self->dragging_scrollbar_ = false;
+            auto &review = self->state_.review.emplace();
+            review.epoch = epoch;
+            review.foreground = group;
+            bool trailing = text->back() == '\r' || text->back() == '\n';
+            review.summary = "Lines: " + std::to_string(breaks + !trailing) +
+                "  ·  Final newline: " + (trailing ? "yes" : "no") + (controls ? "  ·  Control characters" : "");
+            review.text = std::move(*text);
+            self->update();
         }, session.get(), channel);
+}
+
+void TerminalWidget::confirm_paste() {
+    // Do not accept queued input before the preview has actually been painted.
+    if (state_.review->next <= state_.review->pages.back()) return;
+    auto session = state_.session;
+    // X11 may dispatch the click before an already readable DECSET or hangup.
+    auto keep_alive = shared_from_this();
+    session->read_pty();
+    if (session->check_exited() || state_.session != session || !state_.review) return;
+    auto review = std::move(*state_.review);
+    state_.review.reset();
+    update();
+    if (!is_visible() || !is_focused() || !window() || !window()->is_focused() ||
+        review.epoch != session->paste_epoch_ || review.foreground != session->foreground_group())
+        return show_toast("Paste cancelled: terminal changed");
+    session->paste(review.text);
+}
+
+void TerminalWidget::page_paste(bool forward) {
+    auto &r = *state_.review;
+    if (forward && r.next > r.pages.back() && r.next < r.text.size()) r.pages.push_back(r.next);
+    if (!forward && r.pages.size() > 1) r.pages.pop_back();
+    r.next = 0;
+    update();
+}
+
+void TerminalWidget::paint_paste(Painter &p) {
+    auto &r = *state_.review;
+    auto &theme = current_theme();
+    const int pad = ui_px(8), h = ui_px(20), w = std::max(1, width() - 2 * pad);
+    const Font font("DejaVu Sans Mono", ui_px(13), FontWeight::Regular);
+    const int cols = std::max(6, w / std::max(1, p.measure_text("M", font).width));
+    p.fill_rect({0, 0, width(), height()}, theme.surface());
+    if (height() < 5 * h + pad || w < ui_px(172)) {
+        r.next = 0;
+        r.cancel = {0, 0, width(), height()};
+        p.draw_text(r.cancel, "Enlarge or Esc to cancel", theme.caption_font(), theme.text_primary(),
+                    TextAlignment::Center, VerticalAlignment::Center);
+        return;
+    }
+    p.draw_text({pad, 0, w, h}, "Review paste — commands may run", theme.caption_font(), theme.text_primary(),
+                TextAlignment::Left, VerticalAlignment::Center);
+    p.draw_text({pad, h, w, h}, r.summary, theme.caption_font(), theme.text_primary(),
+                TextAlignment::Left, VerticalAlignment::Center);
+
+    // Render only the current page. Keep byte offsets into the original snapshot
+    // rather than expanding a clipboard full of control characters in memory.
+    size_t i = r.pages.back();
+    int bottom = height() - 2 * h - pad;
+    for (int y = 2 * h; y + h <= bottom && i < r.text.size(); y += h) {
+        std::string row;
+        int used = 0;
+        while (i < r.text.size()) {
+            size_t start = i;
+            auto cp = StringUtils::decode_utf8(r.text, i);
+            bool newline = cp == '\r' || cp == '\n';
+            std::string token;
+            if (cp == '\r' && i < r.text.size() && r.text[i] == '\n') { ++i; token = "\\r\\n"; }
+            else if (cp == '\r') token = "\\r";
+            else if (cp == '\n') token = "\\n";
+            else if (cp == '\\') token = "\\\\";
+            else if (paste_control(cp)) {
+                char escape[12];
+                std::snprintf(escape, sizeof escape, "\\u%04X", cp);
+                token = escape;
+            }
+            int cells = token.empty() ? (cp >= 0x1100 ? 2 : 1) : static_cast<int>(token.size());
+            if (used + cells > cols) { i = start; break; }
+            used += cells;
+            if (token.empty()) row.append(r.text, start, i - start);
+            else row += token;
+            if (newline) break;
+        }
+        p.draw_text({pad, y, w, h}, row, font, theme.text_primary(), TextAlignment::Left, VerticalAlignment::Center);
+    }
+    r.next = i;
+    bool more = i < r.text.size();
+    if (more || r.pages.size() > 1)
+        p.draw_text({pad, bottom, w, h}, "Page " + std::to_string(r.pages.size()) + (more ? "  ·  More below" : "  ·  End") +
+                    "  ·  PgUp/PgDn", theme.caption_font(), theme.text_secondary(), TextAlignment::Left, VerticalAlignment::Center);
+    r.cancel = {pad, bottom + h, w / 2, h};
+    r.confirm = {pad + w / 2, bottom + h, w / 2, h};
+    p.fill_rounded_rect(r.confirm, ui_px(4), theme.accent());
+    p.draw_text(r.cancel, "Cancel (Esc)", theme.caption_font(), theme.text_primary(), TextAlignment::Center, VerticalAlignment::Center);
+    p.draw_text(r.confirm, "Paste (Ctrl+Enter)", theme.caption_font(), theme.accent_text(), TextAlignment::Center, VerticalAlignment::Center);
 }
 
 void TerminalWidget::clear_active() {
@@ -588,6 +738,7 @@ TerminalWidget::Palette TerminalWidget::current_palette() const {
 }
 
 void TerminalWidget::on_paint(Painter &painter) {
+    if (state_.review) return paint_paste(painter);
     auto pal = current_palette();
     painter.fill_rect({0, 0, width(), height()}, pal.bg);
 
@@ -815,6 +966,13 @@ void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release) {
 
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (state_.review) {
+        event.accept();
+        if (event.button() != MouseButton::Left) return;
+        if (state_.review->cancel.contains(event.pos())) cancel_paste();
+        else if (state_.review->confirm.contains(event.pos())) confirm_paste();
+        return;
+    }
     set_focus();
     reset_blink();
 
@@ -909,6 +1067,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_move(MouseEvent &event) {
+    if (state_.review) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     if (menu_open_) {
         int next = -1;
@@ -948,6 +1107,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_up(MouseEvent &event) {
+    if (state_.review) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     int button = mouse_button(event.button());
     if (state_.mouse_buttons & (1 << button)) {
@@ -964,6 +1124,7 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
+    if (state_.review) { page_paste(event.wheel() > 0); event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     auto &sess = *state_.session;
     if (sess.mouse_tracking() && !event.modifiers().shift && grid_rect_.contains(event.pos())) {
@@ -993,6 +1154,18 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     auto keep_alive = shared_from_this();
     shortcut(event, application);
     if (event.is_accepted()) return;
+    if (state_.requesting_paste && sym == XK_Escape) {
+        cancel_paste();
+        event.accept();
+        return;
+    }
+    if (state_.review) {
+        event.accept();
+        if (sym == XK_Escape) cancel_paste();
+        else if (sym == XK_Page_Up || sym == XK_Page_Down) page_paste(sym == XK_Page_Down);
+        else if (ctrl && !alt && (sym == XK_Return || sym == XK_KP_Enter)) confirm_paste();
+        return;
+    }
     // Terminal UI shortcuts
     if (ctrl && shift) {
         if (finished() && (sym == XK_R || sym == XK_r)) { restart(); event.accept(); return; }
@@ -1051,7 +1224,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     if (!seq.empty()) {
         sess.selection() = {};
         if (seq == "\003" || seq == "\r" || seq == "\004")
-            X11Backend::instance().cancel_pastes(&sess);
+            cancel_paste();
         if (alt) seq.insert(seq.begin(), '\033');
         sess.write_input(seq);
         event.accept();
@@ -1065,7 +1238,9 @@ void TerminalWidget::restore_input_focus() {
 
 void TerminalWidget::sync_input_focus() {
     auto *win = window();
-    state_.session->set_input_focus(is_visible() && is_focused() && win && win->is_focused());
+    bool focused = is_visible() && is_focused() && win && win->is_focused();
+    if (!focused) cancel_paste();
+    state_.session->set_input_focus(focused);
 }
 
 void TerminalWidget::on_focus_in(Event &) {
@@ -1077,7 +1252,6 @@ void TerminalWidget::on_focus_in(Event &) {
 void TerminalWidget::on_focus_out(Event &) {
     sync_input_focus();
     selecting_ = false;
-    X11Backend::instance().cancel_pastes(state_.session.get());
     update();
 }
 

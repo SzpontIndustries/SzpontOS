@@ -151,6 +151,15 @@ public:
 
 private:
     friend class TerminalWidget;
+    bool validate_paste(std::string_view text);
+    pid_t foreground_group() const;
+    // A reset (including spawn) or a mode round trip invalidates a review
+    // even if the state looks identical at the next PTY dispatch.
+    uint64_t paste_epoch_{};
+    template<typename T> void set_input_mode(T &mode, T value) {
+        if (mode != value) ++paste_epoch_;
+        mode = value;
+    }
     void begin_close(Activity targets);
     int release_pty();
     enum class ParserState { Normal, Esc, Intermediate, Csi, IgnoreCsi, String, StringEsc };

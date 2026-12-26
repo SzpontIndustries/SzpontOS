@@ -42,6 +42,7 @@ public:
     void reset_zoom();
     void copy_selection();
     void paste_clipboard();
+    void cancel_paste();
     void clear_active();
     void arrange(SzpontUI::Rect bounds) override;
 
@@ -76,8 +77,21 @@ private:
     void sync_profile_colors();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
     void request_paste(SzpontUI::X11Backend::Channel channel);
+    void confirm_paste();
+    void paint_paste(SzpontUI::Painter &painter);
+    void page_paste(bool forward);
+    struct PasteReview {
+        uint64_t epoch{};
+        pid_t foreground{};
+        std::string text, summary;
+        std::vector<size_t> pages{0};
+        size_t next{};
+        SzpontUI::Rect cancel, confirm;
+    };
     struct ViewState {
         std::shared_ptr<TerminalSession> session{std::make_shared<TerminalSession>()};
+        std::optional<PasteReview> review;
+        bool requesting_paste{};
         std::vector<SearchMatch> matches;
         int active_match{-1};
         int mouse_buttons{};

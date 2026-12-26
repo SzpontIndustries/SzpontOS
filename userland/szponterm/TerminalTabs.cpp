@@ -109,6 +109,7 @@ void TerminalTabs::request_close(Tab target, const Review &approved) {
     bool confirm = false;
     for (auto &tab : tabs_) {
         if ((target && tab != target) || tab->closing()) continue;
+        tab->cancel_paste();
         auto state = tab->activity();
         if (state.at_risk() && std::find(approved.begin(), approved.end(), state) == approved.end()) confirm = true;
         sessions.push_back(tab);
@@ -156,7 +157,11 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
 
 void TerminalTabs::switch_tab(int index) {
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
-    for (size_t i = 0; i < tabs_.size(); ++i) tabs_[i]->set_visible(static_cast<int>(i) == active_tab_);
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        bool active = static_cast<int>(i) == active_tab_;
+        if (!active && tabs_[i]->is_visible()) tabs_[i]->cancel_paste();
+        tabs_[i]->set_visible(active);
+    }
     arrange(bounds());
     if (!dialog_->is_visible()) {
         if (closing_window_ || tabs_[active_tab_]->closing()) window_.set_focused_widget(nullptr);

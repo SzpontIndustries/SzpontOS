@@ -182,6 +182,7 @@ void TerminalSession::reset_attributes() {
 }
 
 void TerminalSession::reset_terminal() {
+    ++paste_epoch_;
     for (int i = 0; i < 256; ++i) palette_[i] = color_256(i);
     overrides_.fill(0);
     cols_ = std::clamp(cols_, 16, 256);
@@ -360,6 +361,13 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         title_ = slash ? (slash + 1) : sh;
     }
     return true;
+}
+
+pid_t TerminalSession::foreground_group() const {
+    pid_t group = -1;
+    if (!alive_ || hung_up_ || child_pid_ <= 1 || closing() ||
+        retry_interrupted([&] { return ioctl(master_fd_, TIOCGPGRP, &group); }) < 0) return -1;
+    return group;
 }
 
 TerminalSession::Activity TerminalSession::activity() const {
@@ -606,21 +614,25 @@ void TerminalSession::set_input_focus(bool focused) {
         enqueue_input(focused ? "\033[I" : "\033[O", false, true);
 }
 
-void TerminalSession::paste(std::string_view text) {
+bool TerminalSession::validate_paste(std::string_view text) {
     // Validate the entire frame before enqueuing even its opening delimiter.
     // A clipboard-supplied terminator would turn subsequent lines into keys.
     if (bracketed_paste_) {
         if (text.size() > 1024 * 1024) {
             if (on_input_error) on_input_error(EMSGSIZE);
-            return;
+            return false;
         }
         if (text.find("\033[201~") != std::string_view::npos ||
             text.find('\0') != std::string_view::npos) {
             if (on_input_error) on_input_error(EILSEQ);
-            return;
+            return false;
         }
     }
-    enqueue_input(text, bracketed_paste_);
+    return true;
+}
+
+void TerminalSession::paste(std::string_view text) {
+    if (validate_paste(text)) enqueue_input(text, bracketed_paste_);
 }
 
 void TerminalSession::enqueue_input(std::string_view data, bool bracketed, bool reply) {
@@ -1075,7 +1087,7 @@ void TerminalSession::set_alt_screen(int mode, bool enable) {
     // keep the shell's independent DECSC slot intact as well.
     if (!enable && mode == 1047) clear_all(true);
     std::swap(screen_, inactive_);
-    alt_screen_ = enable;
+    set_input_mode(alt_screen_, enable);
     if (enable && mode == 1049) {
         screen_ = {};
         screen_.bottom = rows_ - 1;
@@ -1171,22 +1183,22 @@ void TerminalSession::handle_csi(char final_char) {
         for (int i = 0; i < csi_argc_; ++i) {
             int mode = csi_args_[i];
             switch (mode) {
-            case 1: app_cursor_ = enable; break;
+            case 1: set_input_mode(app_cursor_, enable); break;
             case 6: c.origin = enable; home(); break;
             case 7: c.auto_wrap = enable; c.wrap_pending = false; break;
             case 25: cursor_visible_ = enable; break;
-            case 66: app_keypad_ = enable; break;
+            case 66: set_input_mode(app_keypad_, enable); break;
             case 47: case 1047: case 1049: set_alt_screen(mode, enable); break;
             case 1048:
                 if (enable) screen_.saved = c;
                 else restore_cursor();
                 break;
             case 1000: case 1002: case 1003:
-                if (enable || mouse_tracking_ == mode) mouse_tracking_ = enable ? mode : 0;
+                if (enable || mouse_tracking_ == mode) set_input_mode(mouse_tracking_, enable ? mode : 0);
                 break;
             case 1004: focus_reporting_ = enable; break;
-            case 1006: sgr_mouse_ = enable; break;
-            case 2004: bracketed_paste_ = enable; break;
+            case 1006: set_input_mode(sgr_mouse_, enable); break;
+            case 2004: set_input_mode(bracketed_paste_, enable); break;
             }
         }
         return;
@@ -1491,7 +1503,7 @@ void TerminalSession::put_byte(uint8_t byte) {
         case 'D': index_line(); break;
         case 'E': c.x = 0; index_line(); break;
         case 'H': tabs_[c.x] = true; break;
-        case '=': case '>': app_keypad_ = byte == '='; break;
+        case '=': case '>': set_input_mode(app_keypad_, byte == '='); break;
         case 'c': reset_terminal(); break;
         }
         return;
