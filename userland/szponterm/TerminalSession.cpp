@@ -335,6 +335,19 @@ void TerminalSession::write_input(std::string_view data) {
 }
 
 void TerminalSession::paste(std::string_view text) {
+    // Validate the entire frame before enqueuing even its opening delimiter.
+    // A clipboard-supplied terminator would turn subsequent lines into keys.
+    if (bracketed_paste_) {
+        if (text.size() > 1024 * 1024) {
+            if (on_input_error) on_input_error(EMSGSIZE);
+            return;
+        }
+        if (text.find("\033[201~") != std::string_view::npos ||
+            text.find('\0') != std::string_view::npos) {
+            if (on_input_error) on_input_error(EILSEQ);
+            return;
+        }
+    }
     enqueue_input(text, bracketed_paste_);
 }
 

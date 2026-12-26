@@ -324,7 +324,9 @@ void TerminalWidget::add_tab(const std::vector<std::string> &exec_args, const st
         if (auto *app = Application::instance()) app->watch_writable(fd, pending);
     };
     session->on_input_error = [this](int error) {
-        show_toast(error == ENOBUFS ? "Terminal input queue full" : "PTY write failed");
+        if (error == EMSGSIZE) show_toast("Paste rejected: 1 MiB limit");
+        else if (error == EILSEQ) show_toast("Paste rejected: embedded end marker or NUL");
+        else show_toast(error == ENOBUFS ? "Terminal input queue full" : "PTY write failed");
     };
     session->on_title_changed = [this](const std::string &) {
         sync_window_title();
@@ -480,11 +482,12 @@ void TerminalWidget::paste_clipboard() {
     auto session = tabs_[active_tab_].session;
     std::weak_ptr<TerminalSession> weak = session;
     X11Backend::instance().paste_text(window_.backend_handle(),
-        [weak, widget = weak_from_this()](X11Backend::PasteResult text) {
+        [weak, widget = weak_from_this(), framed = session->bracketed_paste()](X11Backend::PasteResult text) {
             auto self = std::dynamic_pointer_cast<TerminalWidget>(widget.lock());
             auto s = weak.lock();
             if (!self || !s || !s->alive()) return;
-            if (!text) self->show_toast("Paste failed");
+            if (!text) self->show_toast("Paste failed (clipboard limit: 8 MiB)");
+            else if (framed != s->bracketed_paste()) self->show_toast("Paste cancelled: terminal mode changed");
             else s->paste(*text);
         }, session.get());
 }
@@ -1144,6 +1147,8 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
 
     if (!seq.empty()) {
         tab.has_selection = false;
+        if (seq == "\003" || seq == "\r" || seq == "\004")
+            X11Backend::instance().cancel_pastes(&sess);
         if (alt) seq.insert(seq.begin(), '\033');
         sess.write_input(seq);
         event.accept();

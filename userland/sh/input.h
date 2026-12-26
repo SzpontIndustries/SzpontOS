@@ -47,6 +47,7 @@ struct alias;
 struct parsefile;
 
 void resetinput(void);
+int editing_input(void);
 int pgetc(void);
 int preadbuffer(void);
 int preadateof(void);

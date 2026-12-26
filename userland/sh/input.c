@@ -60,6 +60,7 @@
 #include "myhistedit.h"
 #endif
 #include "trap.h"
+#include "var.h"
 
 #define EOF_NLEFT -99		/* value of parsenleft when EOF pushed back */
 
@@ -129,43 +130,81 @@ pgetc(void)
 
 
 #define SH_HIST_MAX 64
-#define SH_LINE_MAX 1024
+#define SH_INPUT_LIMIT (1024 * 1024)
 
-static char s_history[SH_HIST_MAX][SH_LINE_MAX];
-static int s_history_count = 0;
+struct editbuf {
+	char *data;
+	int len, pos, capacity;
+};
+
+static char *s_history[SH_HIST_MAX];
+static int s_history_count;
 
 static void
 sh_history_add(const char *cmd)
 {
-	if (!cmd || !*cmd)
+	if (!*cmd || (s_history_count && !strcmp(s_history[s_history_count - 1], cmd)))
 		return;
-	if (s_history_count > 0 &&
-	    strcmp(s_history[(s_history_count - 1) % SH_HIST_MAX], cmd) == 0)
+	char *copy = strdup(cmd);
+	if (!copy)
 		return;
-	strncpy(s_history[s_history_count % SH_HIST_MAX], cmd, SH_LINE_MAX - 1);
-	s_history[s_history_count % SH_HIST_MAX][SH_LINE_MAX - 1] = '\0';
-	s_history_count++;
+	if (s_history_count == SH_HIST_MAX) {
+		free(s_history[0]);
+		memmove(s_history, s_history + 1, --s_history_count * sizeof(*s_history));
+	}
+	s_history[s_history_count++] = copy;
 }
 
-static inline void
-term_write(const void *buf, size_t n)
+/* Leave room for the parser's final newline and NUL, even at the limit. */
+static int
+reserve(struct editbuf *b, int len)
 {
-	(void)write(2, buf, n);
+	if (len > SH_INPUT_LIMIT)
+		return 0;
+	if (len + 2 <= b->capacity)
+		return 1;
+	int cap = b->capacity ? b->capacity : 256;
+	while (cap < len + 2)
+		cap *= 2;
+	if (cap > SH_INPUT_LIMIT + 2)
+		cap = SH_INPUT_LIMIT + 2;
+	char *data = realloc(b->data, cap);
+	if (!data)
+		return 0;
+	b->data = data;
+	b->capacity = cap;
+	data[b->len] = '\0';
+	return 1;
 }
 
-static inline void
-term_putc(char c)
+static int
+insert_text(struct editbuf *b, const char *text, int n)
 {
-	(void)write(2, &c, 1);
+	if (!reserve(b, b->len + n))
+		return 0;
+	memmove(b->data + b->pos + n, b->data + b->pos, b->len - b->pos + 1);
+	memcpy(b->data + b->pos, text, n);
+	b->len += n;
+	b->pos += n;
+	return 1;
 }
 
 static void
-term_rewind(const char *line, int from, int to)
+term_write(const void *buf, size_t n)
 {
-	for (int i = from; i < to; i++)
-		if ((line[i] & 0xc0) != 0x80)
-			term_putc('\b');
+	const char *p = buf;
+	while (n) {
+		ssize_t written = write(STDERR_FILENO, p, n);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+			break;
+		p += written;
+		n -= written;
+	}
 }
+
+#define term_literal(s) term_write(s, sizeof(s) - 1)
 
 static int
 prev_char(const char *line, int pos)
@@ -182,32 +221,154 @@ next_char(const char *line, int pos)
 }
 
 static void
-erase_tail(const char *line, int from, int len)
+delete_char(struct editbuf *b)
 {
-	for (int i = from; i < len; i++)
-		if ((line[i] & 0xc0) != 0x80)
-			term_putc(' ');
-	term_rewind(line, from, len);
+	if (b->pos == b->len)
+		return;
+	int end = next_char(b->data, b->pos);
+	memmove(b->data + b->pos, b->data + end, b->len - end + 1);
+	b->len -= end - b->pos;
+}
+
+/* Szponterm advances one cell per decoded code point. Use explicit line
+ * breaks so delayed wrap at the right margin never obscures the cursor. */
+struct display {
+	int cols, rows, cursor_row, cursor_col;
+	const char *prompt;
+};
+
+struct layout {
+	int row, col, top, bottom, width;
+	char bytes[4096];
+	int used;
+};
+
+static void
+emit(struct layout *l, const char *s, int n)
+{
+	if (l->row < l->top || l->row >= l->bottom)
+		return;
+	if (l->used + n > (int)sizeof(l->bytes)) {
+		term_write(l->bytes, l->used);
+		l->used = 0;
+	}
+	if (n > (int)sizeof(l->bytes)) {
+		term_write(s, n);
+		return;
+	}
+	memcpy(l->bytes + l->used, s, n);
+	l->used += n;
 }
 
 static void
-delete_char(char *line, int *len, int pos)
+new_row(struct layout *l)
 {
-	int end = next_char(line, pos);
-	memmove(line + pos, line + end, *len - end + 1);
-	*len -= end - pos;
-	term_write(line + pos, *len - pos);
-	term_write(" \b", 2);
-	term_rewind(line, pos, *len);
+	l->col = 0;
+	if (++l->row > l->top)
+		emit(l, "\r\n", 2);
 }
 
 static void
-sh_tab_complete(char *line, int *len, int *cursor)
+layout_text(struct layout *l, const char *s, int len, int prompt)
 {
-	int cur = *cursor;
+	for (int i = 0; i < len && (!l->bottom || l->row < l->bottom);) {
+		unsigned char c = s[i];
+		if (prompt && c == '\033' && s[i + 1] == '[') {
+			int start = i;
+			i += 2;
+			while (i < len && (unsigned char)s[i++] < 0x40) {}
+			emit(l, s + start, i - start);
+			continue;
+		}
+		if (prompt && c == '\r') {
+			emit(l, "\r", 1);
+			l->col = 0;
+			i++;
+			continue;
+		}
+		if (c == '\n') {
+			i++;
+		} else {
+			if (c < 32 || c == 127) {
+				/* Never replay pasted escape sequences to the terminal. */
+				char visible = ' ';
+				if (c != '\t') {
+					emit(l, "^", 1);
+					if (++l->col == l->width)
+						new_row(l);
+					visible = c ^ 0x40;
+				}
+				emit(l, &visible, 1);
+				i++;
+			} else {
+				int end = next_char(s, i);
+				emit(l, s + i, end - i);
+				i = end;
+			}
+			if (++l->col < l->width)
+				continue;
+		}
+		new_row(l);
+	}
+}
+
+static void
+move_cursor(int count, char direction)
+{
+	if (count > 0) {
+		char seq[32];
+		int n = snprintf(seq, sizeof(seq), "\033[%d%c", count, direction);
+		term_write(seq, n);
+	}
+}
+
+static void
+redraw(struct display *d, const struct editbuf *b)
+{
+	struct layout l = { .width = d->cols - 1 };
+	int plen = strlen(d->prompt);
+	layout_text(&l, d->prompt, plen, 1);
+	layout_text(&l, b->data, b->pos, 0);
+	int row = l.row, col = l.col;
+	l.top = row >= d->rows ? row - d->rows + 1 : 0;
+	l.bottom = l.top + d->rows;
+	l.row = l.col = 0;
+	term_literal("\r");
+	move_cursor(d->cursor_row, 'A');
+	term_literal("\033[J");
+	layout_text(&l, d->prompt, plen, 1);
+	layout_text(&l, b->data, b->len, 0);
+	term_write(l.bytes, l.used);
+	term_literal("\r");
+	move_cursor((l.row < l.bottom ? l.row : l.bottom - 1) - row, 'A');
+	move_cursor(col, 'C');
+	d->cursor_row = row - l.top;
+	d->cursor_col = col;
+}
+
+static void
+notice(struct display *d, const char *message)
+{
+	term_literal("\r\n");
+	term_write(message, strlen(message));
+	term_literal("\r\n");
+	d->cursor_row = 0;
+}
+
+static void
+input_full(struct display *d)
+{
+	notice(d, "sh: input rejected (1 MiB limit or insufficient memory)");
+}
+
+static void
+sh_tab_complete(struct editbuf *b, struct display *d)
+{
+	char *line = b->data;
+	int cur = b->pos;
 	int start = cur - 1;
 	while (start >= 0 && line[start] != ' ' && line[start] != '\t' &&
-	       line[start] != '|' && line[start] != ';' && line[start] != '&') {
+	       line[start] != '\n' && line[start] != '|' && line[start] != ';' && line[start] != '&') {
 		start--;
 	}
 	start++;
@@ -224,7 +385,7 @@ sh_tab_complete(char *line, int *len, int *cursor)
 	for (int i = start - 1; i >= 0; i--) {
 		if (line[i] == ' ' || line[i] == '\t')
 			continue;
-		if (line[i] == '|' || line[i] == ';' || line[i] == '&')
+		if (line[i] == '\n' || line[i] == '|' || line[i] == ';' || line[i] == '&')
 			break;
 		is_cmd = 0;
 		break;
@@ -254,7 +415,7 @@ sh_tab_complete(char *line, int *len, int *cursor)
 	if (!dp)
 		return;
 
-	char matches[32][64];
+	char matches[32][256];
 	int is_dir[32];
 	int match_count = 0;
 	size_t prefix_len = strlen(file_prefix);
@@ -263,7 +424,8 @@ sh_tab_complete(char *line, int *len, int *cursor)
 	while ((de = readdir(dp)) != NULL && match_count < 32) {
 		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
 			continue;
-		if (strncmp(de->d_name, file_prefix, prefix_len) == 0) {
+		if (strlen(de->d_name) < sizeof(matches[0]) &&
+		    strncmp(de->d_name, file_prefix, prefix_len) == 0) {
 			strncpy(matches[match_count], de->d_name, sizeof(matches[0]) - 1);
 			matches[match_count][sizeof(matches[0]) - 1] = '\0';
 
@@ -280,23 +442,11 @@ sh_tab_complete(char *line, int *len, int *cursor)
 	closedir(dp);
 
 	if (match_count == 1) {
-		const char *match = matches[0];
-		const char *suffix = match + prefix_len;
-		int s_len = strlen(suffix);
-		char append_char = is_dir[0] ? '/' : ' ';
-
-		if (*len + s_len + 1 < SH_LINE_MAX - 2) {
-			memmove(&line[cur + s_len + 1], &line[cur], *len - cur);
-			memcpy(&line[cur], suffix, s_len);
-			line[cur + s_len] = append_char;
-			*len += (s_len + 1);
-			cur += (s_len + 1);
-			line[*len] = '\0';
-			*cursor = cur;
-
-			term_write(&line[cur - s_len - 1], *len - (cur - s_len - 1));
-			term_rewind(line, cur, *len);
-		}
+		char suffix[257];
+		int n = snprintf(suffix, sizeof(suffix), "%s%c", matches[0] + prefix_len,
+		    is_dir[0] ? '/' : ' ');
+		if (!insert_text(b, suffix, n))
+			input_full(d);
 	} else if (match_count > 1) {
 		int common_len = prefix_len;
 		int first_len = strlen(matches[0]);
@@ -318,299 +468,356 @@ sh_tab_complete(char *line, int *len, int *cursor)
 			common_len--;
 		if ((size_t)common_len > prefix_len) {
 			int add_len = common_len - prefix_len;
-			if (*len + add_len < SH_LINE_MAX - 2) {
-				memmove(&line[cur + add_len], &line[cur], *len - cur);
-				memcpy(&line[cur], matches[0] + prefix_len, add_len);
-				*len += add_len;
-				cur += add_len;
-				line[*len] = '\0';
-				*cursor = cur;
-
-				term_write(&line[cur - add_len], *len - (cur - add_len));
-				term_rewind(line, cur, *len);
-			}
+			if (!insert_text(b, matches[0] + prefix_len, add_len))
+				input_full(d);
 		} else {
-			term_write("\n", 1);
+			term_literal("\r\n");
 			for (int m = 0; m < match_count; m++) {
 				term_write(matches[m], strlen(matches[m]));
 				if (is_dir[m])
 					term_write("/", 1);
 				term_write("  ", 2);
 			}
-			term_write("\n", 1);
-			out2str(getprompt(NULL));
-			flushout(out2);
-			term_write(line, *len);
-			term_rewind(line, cur, *len);
+			term_literal("\r\n");
+			d->cursor_row = 0;
 		}
 	}
 }
 
 static int
-interactive_readline(int fd, char *buf, size_t max_size)
+utf8_size(unsigned char c)
 {
-	struct termios orig_term, raw;
-	if (tcgetattr(fd, &orig_term) != 0)
-		return read(fd, buf, max_size);
+	if (c < 128) return 1;
+	if (c < 0xc2 || c > 0xf4) return 0;
+	return c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+}
 
-	raw = orig_term;
-	raw.c_lflag &= ~(ICANON | ECHO);
+static int
+valid_text(const char *data, int len)
+{
+	const unsigned char *s = (const unsigned char *)data;
+	while (len) {
+		int n = utf8_size(*s);
+		if (!*s || !n || n > len)
+			return 0;
+		for (int j = 1; j < n; j++)
+			if ((s[j] & 0xc0) != 0x80)
+				return 0;
+		if ((*s == 0xe0 && s[1] < 0xa0) || (*s == 0xed && s[1] >= 0xa0) ||
+		    (*s == 0xf0 && s[1] < 0x90) || (*s == 0xf4 && s[1] >= 0x90))
+			return 0;
+		s += n;
+		len -= n;
+	}
+	return 1;
+}
+
+static void
+recall(struct editbuf *b, struct editbuf *draft, int *index, int step,
+    struct display *d)
+{
+	int target = *index + step;
+	if (target < 0 || target > s_history_count)
+		return;
+	if (target == s_history_count) {
+		free(b->data);
+		*b = *draft;
+		*draft = (struct editbuf){0};
+	} else {
+		struct editbuf copy = {0};
+		const char *text = s_history[target];
+		if (!insert_text(&copy, text, strlen(text))) {
+			input_full(d);
+			return;
+		}
+		if (*index == s_history_count)
+			*draft = *b;
+		else
+			free(b->data);
+		*b = copy;
+	}
+	*index = target;
+}
+
+static int
+update_size(int fd, struct display *d)
+{
+	struct winsize ws;
+	if (ioctl(fd, TIOCGWINSZ, &ws) < 0 || ws.ws_col < 2 || !ws.ws_row ||
+	    (d->cols == ws.ws_col && d->rows == ws.ws_row))
+		return 0;
+	d->cols = ws.ws_col;
+	d->rows = ws.ws_row;
+	return 1;
+}
+
+/* The parser can consume several physical lines from one accepted edit.
+ * Print PS1/PS2 only when it actually needs more terminal input. */
+int
+editing_input(void)
+{
+	return parsefile->fd == 0 && iflag && isatty(0);
+}
+
+static int
+paste_terminal(void)
+{
+	const char *term = lookupvar("TERM");
+	return term && isatty(STDERR_FILENO) &&
+	    (!strncmp(term, "xterm", 5) || !strncmp(term, "screen", 6) ||
+	    !strncmp(term, "tmux", 4) || !strncmp(term, "rxvt", 4) ||
+	    !strcmp(term, "alacritty") || !strcmp(term, "foot"));
+}
+
+/* Keep framing across interrupted reads, including a shell SIGINT longjmp.
+ * An interrupted frame must be drained, never reinterpreted as keystrokes. */
+static struct {
+	char seq[24];
+	int used, pasting, matched;
+} decoder;
+
+static const char paste_end[] = "\033[201~";
+
+static void
+paste_byte(struct editbuf *paste, int *failed, int room, char c)
+{
+	if (!*failed && (paste->len >= room || !insert_text(paste, &c, 1)))
+		*failed = 1;
+}
+
+static int
+receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
+    int *failed, char c)
+{
+	if (c != paste_end[decoder.matched]) {
+		/* A false prefix is literal data. ESC may start a new prefix. */
+		for (int i = 0; i < decoder.matched; i++)
+			paste_byte(paste, failed, SH_INPUT_LIMIT - b->len, paste_end[i]);
+		decoder.matched = 0;
+		if (c != paste_end[0]) {
+			paste_byte(paste, failed, SH_INPUT_LIMIT - b->len, c);
+			return 0;
+		}
+	}
+	if (++decoder.matched != (int)sizeof(paste_end) - 1)
+		return 0;
+	decoder.pasting = decoder.matched = 0;
+	if (*failed == 1) {
+		input_full(d);
+	} else if (!*failed && paste->len) {
+		if (!valid_text(paste->data, paste->len)) {
+			notice(d, "sh: paste rejected (invalid UTF-8 or NUL)");
+		} else {
+			int n = 0;
+			for (int i = 0; i < paste->len; i++) {
+				char byte = paste->data[i];
+				if (byte == '\r') {
+					if (paste->data[i + 1] == '\n') i++;
+					byte = '\n';
+				}
+				paste->data[n++] = byte;
+			}
+			if (!insert_text(b, paste->data, n))
+				input_full(d);
+		}
+	}
+	paste->len = paste->pos = *failed = 0;
+	return 1;
+}
+
+/* Return an editor key only after a complete CSI or SS3 sequence. */
+static int
+edit_key(unsigned char c)
+{
+	if (c == '\033') {
+		decoder.used = 1;
+		return 0;
+	}
+	if (!decoder.used)
+		return c;
+	if (decoder.used == 1 && c != '[' && c != 'O') {
+		decoder.used = 0;
+		return c;
+	}
+	if (decoder.used < (int)sizeof(decoder.seq) - 1)
+		decoder.seq[decoder.used++] = c;
+	if (decoder.used == 2 || c < 0x40 || c > 0x7e)
+		return 0;
+	decoder.seq[decoder.used] = '\0';
+	decoder.used = 0;
+	const char *seq = decoder.seq + 1;
+	if (!strcmp(seq, "[200~")) decoder.pasting = 1;
+	if (!strcmp(seq, "[A") || !strcmp(seq, "OA")) return 16;
+	if (!strcmp(seq, "[B") || !strcmp(seq, "OB")) return 14;
+	if (!strcmp(seq, "[C") || !strcmp(seq, "OC")) return 6;
+	if (!strcmp(seq, "[D") || !strcmp(seq, "OD")) return 2;
+	if (!strcmp(seq, "[H") || !strcmp(seq, "OH") || !strcmp(seq, "[1~") ||
+	    !strcmp(seq, "[7~")) return 1;
+	if (!strcmp(seq, "[F") || !strcmp(seq, "OF") || !strcmp(seq, "[4~") ||
+	    !strcmp(seq, "[8~")) return 5;
+	if (!strcmp(seq, "[3~")) return 256;
+	return 0;
+}
+
+static int
+interactive_readline(int fd)
+{
+	struct termios orig, raw;
+	struct editbuf line = {0}, draft = {0}, paste = {0};
+	struct display d = { .cols = 80, .rows = 24, .prompt = getprompt(NULL) };
+	int bracketed = paste_terminal();
+	int hist = s_history_count, failed = decoder.pasting ? 2 : 0;
+	int result = -1, used = 0, saved_errno;
+	char pending[4];
+
+	if (tcgetattr(fd, &orig) < 0)
+		return -1;
+	raw = orig;
+	raw.c_lflag &= ~(ICANON | ECHO | ECHONL | ISIG | IEXTEN);
+	raw.c_iflag &= ~(ICRNL | INLCR | IGNCR | IXON | ISTRIP);
 	raw.c_cc[VMIN] = 1;
 	raw.c_cc[VTIME] = 0;
-	tcsetattr(fd, TCSANOW, &raw);
 
-	char line[SH_LINE_MAX];
-	char saved_line[SH_LINE_MAX];
-	int len = 0;
-	int cursor = 0;
-	int hist_idx = s_history_count;
-	line[0] = '\0';
-	saved_line[0] = '\0';
-	char pending[4];
-	int used = 0, needed = 0;
-
-	while (1) {
-		char c;
-		ssize_t n = read(fd, &c, 1);
-		if (n < 0) {
-			if (errno == EINTR)
+	/* Defer the shell's nonlocal interrupt until after terminal cleanup. */
+	INTOFF;
+	if (!reserve(&line, 0) || tcsetattr(fd, TCSANOW, &raw) < 0)
+		goto done;
+	if (bracketed)
+		term_literal("\033[?2004h");
+	update_size(fd, &d);
+	redraw(&d, &line);
+	while (!int_pending()) {
+		/* No SIGWINCH handler override: respect traps and detect resizes
+		 * even on consoles that do not deliver window-change signals. */
+		if (!decoder.pasting) {
+			struct pollfd pfd = { .fd = fd, .events = POLLIN };
+			int ready = poll(&pfd, 1, 200);
+			if (ready < 0 && errno != EINTR)
+				break;
+			if (update_size(fd, &d))
+				redraw(&d, &line);
+			if (ready <= 0 || int_pending())
 				continue;
-			tcsetattr(fd, TCSANOW, &orig_term);
-			if (len == 0)
-				return 0;
+		}
+		/* Never read past a possible terminator: subsequent input may
+		 * belong to the program about to take over the tty. */
+		unsigned char bytes[sizeof(paste_end) - 1];
+		ssize_t n = read(fd, bytes, decoder.pasting ? sizeof(bytes) - decoder.matched : 1);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n <= 0) {
+			result = n;
 			break;
 		}
-		if (n == 0) {
-			tcsetattr(fd, TCSANOW, &orig_term);
-			if (len == 0)
-				return 0;
-			break;
-		}
-
-		if ((c & 0xc0) != 0x80) used = needed = 0;
-		/* EOF (Ctrl+D) */
-		if (c == 0x04) {
-			if (len == 0) {
-				tcsetattr(fd, TCSANOW, &orig_term);
-				return 0;
-			}
-			if (cursor < len) delete_char(line, &len, cursor);
-			continue;
-		}
-
-		/* Ctrl+C */
-		if (c == 0x03) {
-			term_write("^C\n", 3);
-			tcsetattr(fd, TCSANOW, &orig_term);
-			buf[0] = '\n';
-			buf[1] = '\0';
-			return 1;
-		}
-
-		/* Enter (CR or LF) */
-		if (c == '\n' || c == '\r') {
-			term_putc('\n');
-			line[len] = '\0';
-			if (len > 0)
-				sh_history_add(line);
-			break;
-		}
-
-		/* Ctrl+L (Clear screen and redraw) */
-		if (c == 0x0C) {
-			term_write("\033[2J\033[H", 7);
-			out2str(getprompt(NULL));
-			flushout(out2);
-			if (len > 0) {
-				term_write(line, len);
-				term_rewind(line, cursor, len);
-			}
-			continue;
-		}
-
-		/* Ctrl+U (Clear whole line) */
-		if (c == 0x15) {
-			term_rewind(line, 0, cursor);
-			erase_tail(line, 0, len);
-			len = 0;
-			cursor = 0;
-			line[0] = '\0';
-			continue;
-		}
-
-		/* Ctrl+K (Kill to end of line) */
-		if (c == 0x0B) {
-			erase_tail(line, cursor, len);
-			len = cursor;
-			line[len] = '\0';
-			continue;
-		}
-
-		/* Ctrl+A (Beginning of line) */
-		if (c == 0x01) {
-			term_rewind(line, 0, cursor);
-			cursor = 0;
-			continue;
-		}
-
-		/* Ctrl+E (End of line) */
-		if (c == 0x05) {
-			while (cursor < len) {
-				term_putc(line[cursor]);
-				cursor++;
-			}
-			continue;
-		}
-
-		/* Backspace */
-		if (c == '\b' || c == 0x7F) {
-			if (cursor > 0) {
-				cursor = prev_char(line, cursor);
-				term_putc('\b');
-				delete_char(line, &len, cursor);
-			}
-			continue;
-		}
-
-		/* Tab completion */
-		if (c == '\t') {
-			sh_tab_complete(line, &len, &cursor);
-			continue;
-		}
-
-		/* Escape Sequences (Arrows, Home, End, Delete) */
-		if (c == '\033') {
-			struct pollfd pfd;
-			pfd.fd = fd;
-			pfd.events = POLLIN;
-			pfd.revents = 0;
-			if (poll(&pfd, 1, 50) <= 0 || !(pfd.revents & POLLIN)) {
-				/* Standalone Escape key */
-				continue;
-			}
-			char seq[4] = {0};
-			if (read(fd, &seq[0], 1) > 0) {
-				if (seq[0] == '[' || seq[0] == 'O') {
-					if (read(fd, &seq[1], 1) > 0) {
-						if (seq[1] >= '0' && seq[1] <= '9') {
-							(void)read(fd, &seq[2], 1);
-						}
-
-						/* Up Arrow */
-						if ((seq[0] == '[' || seq[0] == 'O') && seq[1] == 'A') {
-							if (s_history_count > 0 && hist_idx > 0) {
-								if (hist_idx == s_history_count) {
-									strncpy(saved_line, line, sizeof(saved_line) - 1);
-									saved_line[sizeof(saved_line) - 1] = '\0';
-								}
-								hist_idx--;
-								const char *hist = s_history[hist_idx % SH_HIST_MAX];
-								term_rewind(line, 0, cursor);
-								erase_tail(line, 0, len);
-								strncpy(line, hist, sizeof(line) - 1);
-								line[sizeof(line) - 1] = '\0';
-								len = strlen(line);
-								cursor = len;
-								term_write(line, len);
-							}
-							continue;
-						}
-
-						/* Down Arrow */
-						if ((seq[0] == '[' || seq[0] == 'O') && seq[1] == 'B') {
-							if (hist_idx < s_history_count) {
-								hist_idx++;
-								const char *src = (hist_idx == s_history_count) ?
-								    saved_line : s_history[hist_idx % SH_HIST_MAX];
-								term_rewind(line, 0, cursor);
-								erase_tail(line, 0, len);
-								strncpy(line, src, sizeof(line) - 1);
-								line[sizeof(line) - 1] = '\0';
-								len = strlen(line);
-								cursor = len;
-								term_write(line, len);
-							}
-							continue;
-						}
-
-						/* Left Arrow */
-						if ((seq[0] == '[' || seq[0] == 'O') && seq[1] == 'D') {
-							if (cursor > 0) {
-								term_putc('\b');
-								cursor = prev_char(line, cursor);
-							}
-							continue;
-						}
-
-						/* Right Arrow */
-						if ((seq[0] == '[' || seq[0] == 'O') && seq[1] == 'C') {
-							if (cursor < len) {
-								int end = next_char(line, cursor);
-								term_write(line + cursor, end - cursor);
-								cursor = end;
-							}
-							continue;
-						}
-
-						/* Home */
-						if ((seq[0] == '[' && (seq[1] == 'H' || (seq[1] == '1' && seq[2] == '~') || (seq[1] == '7' && seq[2] == '~'))) ||
-						    (seq[0] == 'O' && seq[1] == 'H')) {
-							term_rewind(line, 0, cursor);
-							cursor = 0;
-							continue;
-						}
-
-						/* End */
-						if ((seq[0] == '[' && (seq[1] == 'F' || (seq[1] == '4' && seq[2] == '~') || (seq[1] == '8' && seq[2] == '~'))) ||
-						    (seq[0] == 'O' && seq[1] == 'F')) {
-							while (cursor < len) {
-								term_putc(line[cursor]);
-								cursor++;
-							}
-							continue;
-						}
-
-						/* Delete (ESC [ 3 ~) */
-						if (seq[0] == '[' && seq[1] == '3' && seq[2] == '~') {
-							if (cursor < len) delete_char(line, &len, cursor);
-							continue;
-						}
-					}
+		if (decoder.pasting) {
+			for (int i = 0; i < n; i++) {
+				if (receive_paste(&line, &paste, &d, &failed, bytes[i])) {
+					update_size(fd, &d);
+					redraw(&d, &line);
 				}
 			}
 			continue;
 		}
-
-		/* Insert and redraw only once the entire UTF-8 character is available. */
-		unsigned char byte = c;
-		if (!used) {
-			if (byte < 32 || (byte >= 128 && byte < 0xc2) || byte > 0xf4) continue;
-			needed = byte < 128 ? 1 : byte < 0xe0 ? 2 : byte < 0xf0 ? 3 : 4;
+		unsigned char c = bytes[0];
+		if (c == 3) {
+			decoder.used = 0;
+			term_literal("^C");
+			SET_PENDING_INT;
+			break;
 		}
-		pending[used++] = c;
-		if (used < needed) continue;
-		used = 0;
-		if (len + needed <= (int)sizeof(line) - 2) {
-			memmove(line + cursor + needed, line + cursor, len - cursor + 1);
-			memcpy(line + cursor, pending, needed);
-			len += needed;
-			term_write(line + cursor, len - cursor);
-			cursor += needed;
-			term_rewind(line, cursor, len);
+		if ((c & 0xc0) != 0x80)
+			used = 0;
+		int key = edit_key(c);
+		switch (key) {
+		case 0: continue;
+		case '\r': case '\n':
+			if (line.pos != line.len) {
+				line.pos = line.len;
+				redraw(&d, &line);
+			}
+			term_literal("\r\n");
+			sh_history_add(line.data);
+			line.data[line.len++] = '\n';
+			line.data[line.len] = '\0';
+			if (parsefile->buf != basebuf)
+				ckfree(parsefile->buf);
+			parsefile->buf = line.data;
+			parsefile->bufsize = line.capacity;
+			line.data = NULL;
+			result = line.len;
+			goto restore;
+		case 4:
+			if (!line.len) {
+				result = 0;
+				goto restore;
+			}
+			/* FALLTHROUGH */
+		case 256: delete_char(&line); break;
+		case 1: line.pos = 0; break;
+		case 5: line.pos = line.len; break;
+		case 2:
+			if (line.pos) line.pos = prev_char(line.data, line.pos);
+			break;
+		case 6:
+			if (line.pos < line.len) line.pos = next_char(line.data, line.pos);
+			break;
+		case 16: case 14:
+			recall(&line, &draft, &hist, key == 16 ? -1 : 1, &d);
+			break;
+		case 12:
+			term_literal("\033[2J\033[H");
+			d.cursor_row = 0;
+			break;
+		case 21: line.pos = 0; /* FALLTHROUGH */
+		case 11: line.data[line.len = line.pos] = '\0'; break;
+		case '\b': case 127:
+			if (line.pos) {
+				line.pos = prev_char(line.data, line.pos);
+				delete_char(&line);
+			}
+			break;
+		case '\t': sh_tab_complete(&line, &d); break;
+		default:
+			if (key < 32 || (!used && !utf8_size(c)))
+				continue;
+			pending[used++] = c;
+			if (used < utf8_size(pending[0]))
+				continue;
+			int len = used;
+			used = 0;
+			if (!valid_text(pending, len))
+				continue;
+			if (!insert_text(&line, pending, len)) {
+				input_full(&d);
+			} else if (line.pos == line.len && d.cursor_col + 1 < d.cols - 1) {
+				/* Ordinary typing should not repaint a large paste. */
+				term_write(pending, len);
+				d.cursor_col++;
+				continue;
+			}
+		}
+		redraw(&d, &line);
+	}
+restore:
+	saved_errno = errno;
+	if (bracketed)
+		term_literal("\033[?2004l");
+	while (tcsetattr(fd, TCSANOW, &orig) < 0) {
+		if (errno != EINTR) {
+			saved_errno = errno;
+			result = -1;
+			break;
 		}
 	}
-
-	tcsetattr(fd, TCSANOW, &orig_term);
-
-	if ((size_t)len + 2 > max_size) {
-		len = (int)max_size - 2;
-		while (len > 0 && (line[len] & 0xc0) == 0x80) len--;
-	}
-
-	memcpy(buf, line, len);
-	buf[len] = '\n';
-	buf[len + 1] = '\0';
-	return len + 1;
+	errno = saved_errno;
+done:
+	saved_errno = errno;
+	free(line.data);
+	free(draft.data);
+	free(paste.data);
+	INTON;
+	errno = saved_errno;
+	return result;
 }
 
 static int
@@ -646,8 +853,8 @@ retry:
 			nr = nr ? -1 : 0;
 	} else
 #endif
-	if (parsefile->fd == 0 && iflag && isatty(0)) {
-		nr = interactive_readline(0, parsefile->buf, parsefile->bufsize - 1);
+	if (editing_input()) {
+		nr = interactive_readline(0);
 	} else {
 		nr = read(parsefile->fd, parsefile->buf, parsefile->bufsize - 1);
 	}

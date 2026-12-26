@@ -1934,7 +1934,7 @@ static void
 setprompt(int which)
 {
 	whichprompt = which;
-	if (which == 0)
+	if (which == 0 || editing_input())
 		return;
 
 #ifndef NO_HISTORY
