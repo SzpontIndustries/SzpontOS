@@ -745,6 +745,14 @@ public:
         build_system_tab();
         build_region_tab();
         build_apps_tab();
+        add_child(mode_dialog_);
+        mode_dialog_->on_dismissed.connect([this] {
+            // DialogPanel dismisses before invoking the Keep callback.
+            if (!preview_) return;
+            Application::instance()->set_timeout(0, [this, serial = serial_] {
+                if (preview_ && serial == serial_) decide_display(false);
+            });
+        });
 
         sync_controls_from_state();
         select_tab(0);
@@ -776,6 +784,7 @@ public:
 
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
+        mode_dialog_->arrange({0, 0, width(), height()});
         const int sb_w = std::clamp(width() * 26 / 100, ui_px(172), ui_px(228));
         const int pad = ui_px(14);
         const int row = ThemeManager::instance().control_height();
@@ -1049,17 +1058,80 @@ private:
         pages_.push_back(page);
     }
 
+    void refresh_modes() {
+        modes_ = X11Backend::instance().display_modes();
+        std::vector<ListEntry> entries;
+        int selected = -1;
+        for (auto &m : modes_) {
+            if (m.current && selected < 0) selected = entries.size();
+            std::string label = m.name + "   " + std::to_string(m.width) + " x " + std::to_string(m.height);
+            if (m.millihertz) {
+                auto hundredths = (m.millihertz + 5) / 10;
+                label += "   " + std::to_string(hundredths / 100) + "." +
+                         std::to_string(100 + hundredths % 100).substr(1) + " Hz";
+            }
+            if (m.current) label += "   (current)";
+            entries.push_back({label, {}, {}});
+        }
+        if (entries.empty()) entries.push_back({"No active RandR modes available", {}, {}});
+        mode_list_->set_entries(std::move(entries));
+        mode_list_->set_selected(selected);
+        mode_apply_->set_enabled(!pending_mode_ && selected >= 0);
+    }
+
+    void decide_display(bool keep) {
+        if (!preview_) return;
+        preview_ = false;
+        X11Backend::instance().decide_mode(window_.backend_handle(), serial_, keep);
+    }
+
+    void display_reply(unsigned serial, DisplayReply result) {
+        if (!pending_mode_ || serial != serial_) return;
+        Application::instance()->cancel_timer(mode_response_timer_);
+        if (result == DisplayReply::Preview) {
+            preview_ = true;
+            mode_dialog_->present("Keep this display mode?", "Cancel to restore the previous mode.\nReverts automatically after 15 seconds.",
+                                  "Keep changes", [this] { decide_display(true); });
+            return;
+        }
+        pending_mode_ = preview_ = false;
+        mode_dialog_->dismiss();
+        refresh_modes();
+        switch (result) {
+            case DisplayReply::Kept: set_status("Display saved."); break;
+            case DisplayReply::Reverted: set_status("Display restored."); break;
+            case DisplayReply::SaveFailed: set_status("Save failed. Restored.", true); break;
+            case DisplayReply::RestoreFailed: set_status("Cannot restore mode.", true); break;
+            default: set_status("Mode unavailable.", true); break;
+        }
+    }
+
     void build_display_tab() {
         auto page = std::make_shared<TabPage>("DisplayPage");
         auto &backend = X11Backend::instance();
 
         auto disp_card = std::make_shared<SectionCard>("Display & Graphics Pipeline", "Active X11 and DRM/KMS hardware status");
-        auto sz = backend.screen_size();
-        disp_card->add_row("Resolution", std::to_string(sz.width) + " x " + std::to_string(sz.height) +
-                                         "  ·  " + std::to_string(backend.screen_depth()) + "-bit TrueColor", nullptr);
+        disp_card->add_full_widget(mode_list_, 136);
+        disp_card->add_row("Resolution", "15-second preview", mode_apply_);
+        backend.on_display_change = [this] { refresh_modes(); };
+        backend.on_display_reply = [this](unsigned serial, DisplayReply result) { display_reply(serial, result); };
+        mode_apply_->on_click.connect([this] {
+            int i = mode_list_->selected();
+            if (pending_mode_ || i < 0 || size_t(i) >= modes_.size()) return;
+            pending_mode_ = true;
+            mode_apply_->set_enabled(false);
+            X11Backend::instance().request_mode(window_.backend_handle(), ++serial_, modes_[i]);
+            mode_response_timer_ = Application::instance()->set_timeout(5000, [this, serial = serial_] {
+                if (pending_mode_ && !preview_ && serial_ == serial) {
+                    X11Backend::instance().decide_mode(window_.backend_handle(), serial, false);
+                    display_reply(serial, DisplayReply::Rejected);
+                }
+            });
+        });
+        refresh_modes();
         disp_card->add_row("Graphics Driver", snapshot_.gpu_driver, nullptr);
         disp_card->add_row("MIT-SHM Presentation", backend.has_shm() ? "Active (Zero-Copy)" : "Standard XPutImage", nullptr);
-        disp_card->set_status_badge(2, backend.has_shm() ? "ACTIVE" : "FALLBACK", backend.has_shm());
+        disp_card->set_status_badge(3, backend.has_shm() ? "ACTIVE" : "FALLBACK", backend.has_shm());
         if (!backend.server_vendor().empty()) {
             disp_card->add_row("X11 Server", backend.server_vendor(), nullptr);
         }
@@ -1575,6 +1647,13 @@ private:
     }
 
     Window &window_;
+    std::vector<DisplayMode> modes_;
+    std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> mode_apply_{std::make_shared<Button>("Apply mode")};
+    std::shared_ptr<DialogPanel> mode_dialog_{std::make_shared<DialogPanel>()};
+    unsigned serial_{};
+    TimerId mode_response_timer_{};
+    bool pending_mode_{false}, preview_{false};
     Appearance pending_app_, saved_app_;
     SystemSnapshot snapshot_;
 
@@ -1662,5 +1741,8 @@ int main(int argc, char **argv) {
     app.set_interval(2000, [root]() { root->refresh_live_stats(); });
     window->show();
     window->focus_next();
-    return app.exec();
+    int result = app.exec();
+    X11Backend::instance().on_display_reply = {};
+    X11Backend::instance().on_display_change = {};
+    return result;
 }

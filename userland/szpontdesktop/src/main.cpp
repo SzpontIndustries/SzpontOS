@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
+#include <SzpontUI/Core/FileSync.hpp>
 #include "Config.hpp"
 #include "Shell.hpp"
 #include "Wallpaper.hpp"
@@ -22,6 +23,27 @@ namespace {
 using namespace SzpontUI;
 using namespace SzpontDesktop;
 
+std::string display_profile() {
+    auto home = getenv("HOME");
+    return home && *home == '/' ? std::string(home) + "/.szpontos-display" : std::string{};
+}
+
+bool save_display(const std::string &key) {
+    auto path = display_profile();
+    if (path.empty() || key.empty() || key.size() >= 1024) return false;
+    auto temp = path + ".XXXXXX";
+    int fd = mkstemp(temp.data());
+    if (fd < 0) return false;
+    bool ok = write(fd, key.data(), key.size()) == static_cast<ssize_t>(key.size()) && fsync(fd) == 0;
+    if (close(fd) || !ok || rename(temp.c_str(), path.c_str())) {
+        unlink(temp.c_str());
+        return false;
+    }
+    // Rename is the commit point: a directory sync failure cannot undo it.
+    if (!sync_parent_directory(path)) perror("[szpontdesktop] display profile directory sync");
+    return true;
+}
+
 class DesktopSession {
 public:
     DesktopSession(Application &app, X11Backend &backend)
@@ -32,6 +54,7 @@ public:
           panel_(apps_, wm_), launcher_(apps_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        backend_.on_display_change = {};
         backend_.set_raw_event_filter({});
         wm_.on_windows_changed = {};
         auto &theme = ThemeManager::instance();
@@ -41,6 +64,10 @@ public:
 
     bool initialize() {
         if (!wm_.initialize()) return false;
+        display_atom_ = XInternAtom(backend_.display(), X11Backend::display_atom, False);
+        load_display();
+        size_ = backend_.screen_size();
+        backend_.on_display_change = [this] { refresh_geometry(); };
         region_atom_ = XInternAtom(backend_.display(), X11Backend::session_settings_atom, False);
         wm_.on_windows_changed = [this]() {
             refresh_panel();
@@ -85,6 +112,14 @@ public:
         backend_.set_raw_event_filter([this](const void *native) {
             const auto &event = *static_cast<const XEvent *>(native);
             if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
+                event.xclient.message_type == display_atom_ && event.xclient.format == 32) {
+                display_request(event.xclient);
+                return true;
+            }
+            if (trial_owner_ && ((event.type == DestroyNotify && event.xdestroywindow.window == trial_owner_) ||
+                                (event.type == UnmapNotify && event.xunmap.window == trial_owner_)))
+                end_trial(false);
+            if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
                 event.xclient.message_type == region_atom_) {
                 // The event is only an invalidation: never trust settings from another X client.
                 session_settings_t region;
@@ -94,8 +129,7 @@ public:
                 return true;
             }
             if (event.type == ConfigureNotify && event.xconfigure.window == backend_.root_window()) {
-                size_ = {event.xconfigure.width, event.xconfigure.height};
-                apply_appearance();
+                refresh_geometry();
                 return true;
             }
             // Mapping a popup under the pointer then giving it keyboard focus
@@ -146,6 +180,7 @@ public:
     }
 
     void finish() {
+        end_trial(false);
         reap();
         // Give clients that withdrew their last window time to exit normally.
         auto drain = [this](int attempts) {
@@ -168,6 +203,98 @@ public:
     }
 
 private:
+    void load_display() {
+        auto path = display_profile();
+        if (path.empty()) return;
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        if (fd < 0) return;
+        char data[1024];
+        auto n = read(fd, data, sizeof(data));
+        close(fd);
+        if (n <= 0 || n >= static_cast<ssize_t>(sizeof(data))) return;
+        std::string key(data, n);
+        for (auto &mode : backend_.display_modes()) if (mode.key == key) {
+            DisplayMode previous;
+            if (!mode.current && !backend_.change_mode(mode, previous))
+                fputs("[szpontdesktop] Saved display mode rejected\n", stderr);
+            break;
+        }
+    }
+
+    void refresh_geometry() {
+        // A single transaction can queue multiple intermediate root sizes.
+        XWindowAttributes attr{};
+        if (!XGetWindowAttributes(backend_.display(), backend_.root_window(), &attr)) return;
+        Size actual{attr.width, attr.height};
+        if (actual == size_) return;
+        size_ = actual;
+        apply_appearance();
+    }
+
+    void reply(Window_X11 owner, unsigned serial, DisplayReply result) {
+        XEvent ev{};
+        ev.xclient.type = ClientMessage;
+        ev.xclient.window = owner;
+        ev.xclient.message_type = display_atom_;
+        ev.xclient.format = 32;
+        ev.xclient.data.l[0] = serial;
+        ev.xclient.data.l[1] = static_cast<long>(result);
+        XSendEvent(backend_.display(), owner, False, NoEventMask, &ev);
+        XFlush(backend_.display());
+    }
+
+    void display_request(const XClientMessageEvent &msg) {
+        const auto *data = msg.data.l;
+        Window_X11 owner = uint32_t(data[0]);
+        unsigned serial = data[1];
+        if (!data[2]) {
+            if (owner && owner == trial_owner_ && serial == trial_serial_) end_trial(data[3] == 1);
+            return;
+        }
+        const auto &clients = wm_.clients();
+        auto client = std::find_if(clients.begin(), clients.end(), [&](auto &c) {
+            return c->client == owner && c->app_id == "szpontsettings" && !c->minimized;
+        });
+        if (client == clients.end()) return;
+        if (trial_owner_ || logout_ != Logout::Idle || !serial) return reply(owner, serial, DisplayReply::Rejected);
+        for (auto &m : backend_.display_modes()) {
+            if (m.output != uint32_t(data[2]) || m.mode != uint32_t(data[3]) ||
+                m.config_time != uint32_t(data[4])) continue;
+            if (!backend_.change_mode(m, previous_)) break;
+            trial_owner_ = owner;
+            trial_serial_ = serial;
+            trial_mode_ = m;
+            trial_until_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            trial_timer_ = app_.set_timeout(15000, [this] { end_trial(false); });
+            refresh_geometry();
+            wm_.activate_window(client->get());
+            return reply(owner, serial, DisplayReply::Preview);
+        }
+        reply(owner, serial, DisplayReply::Rejected);
+    }
+
+    void end_trial(bool keep) {
+        if (!trial_owner_) return;
+        app_.cancel_timer(trial_timer_);
+        DisplayReply result = DisplayReply::Reverted;
+        if (keep && std::chrono::steady_clock::now() < trial_until_) {
+            auto modes = backend_.display_modes();
+            XWindowAttributes attr{};
+            if (std::any_of(modes.begin(), modes.end(), [this](auto &m) {
+                    return m.current && m.key == trial_mode_.key && m.crtc == trial_mode_.crtc &&
+                           m.framebuffer == trial_mode_.framebuffer && m.outputs == trial_mode_.outputs;
+                }) && XGetWindowAttributes(backend_.display(), trial_owner_, &attr) && attr.map_state == IsViewable)
+                result = save_display(trial_mode_.key) ? DisplayReply::Kept : DisplayReply::SaveFailed;
+        }
+        if (result != DisplayReply::Kept && !backend_.restore_mode(previous_)) {
+            result = DisplayReply::RestoreFailed;
+            panel_.report("Previous display mode unavailable");
+        }
+        refresh_geometry();
+        reply(trial_owner_, trial_serial_, result);
+        trial_owner_ = None;
+    }
+
     void apply_appearance() {
         config_ = defaults_;
         config_.apply(ThemeManager::instance().appearance());
@@ -276,6 +403,7 @@ private:
     enum class Logout { Idle, Waiting, Decision };
 
     void logout() {
+        end_trial(false);
         if (logout_ != Logout::Idle) return show_remaining(true);
         launcher_.dismiss();
         session_.dismiss();
@@ -345,6 +473,12 @@ private:
 
     Application &app_;
     Atom region_atom_{};
+    Atom display_atom_{};
+    Window_X11 trial_owner_{};
+    unsigned trial_serial_{};
+    TimerId trial_timer_{};
+    std::chrono::steady_clock::time_point trial_until_{};
+    DisplayMode previous_, trial_mode_;
     X11Backend &backend_;
     Size size_;
     DesktopConfig defaults_, config_;

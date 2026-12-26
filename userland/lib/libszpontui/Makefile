@@ -35,11 +35,11 @@ $(BUILD_DIR)/userland/libszpontui/%.o: src/%.cpp | $(SYSROOT_STAMP)
 	@echo "  [CXX-SZPONTUI] $<"
 	@$(CXX) $(CXXFLAGS_SZPONTUI) -MMD -MP -MF $(BUILD_DIR)/userland/libszpontui/$*.d -c $< -o $@
 
-$(SO_TARGET): $(OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so | $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib
+$(SO_TARGET): $(OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so $(ROOTFS_DIR)/usr/lib/libXrandr.so | $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib
 	@mkdir -p $(ROOTFS_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib
 	@echo "  [LD-SZPONTUI] $@"
 	@$(LD) -shared -soname $(LIB_NAME).so.1 -o $(SYSROOT_DIR)/usr/lib/$(LIB_NAME).so.1.0.0 $(OBJS) \
-		-L$(abspath $(SYSROOT_DIR))/usr/lib -lharfbuzz -lfreetype -lpixman-1 -lX11 -lXext -lstdc++ -lm -lc
+		-L$(abspath $(SYSROOT_DIR))/usr/lib -lharfbuzz -lfreetype -lpixman-1 -lXrandr -lX11 -lXext -lstdc++ -lm -lc
 	@ln -sf $(LIB_NAME).so.1.0.0 $(SYSROOT_DIR)/usr/lib/$(LIB_NAME).so.1
 	@ln -sf $(LIB_NAME).so.1.0.0 $(SYSROOT_DIR)/usr/lib/$(LIB_NAME).so
 	@cp -f $(SYSROOT_DIR)/usr/lib/$(LIB_NAME).so.1.0.0 $(ROOTFS_DIR)/usr/lib/$(LIB_NAME).so.1.0.0

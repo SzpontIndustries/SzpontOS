@@ -11,6 +11,7 @@
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <X11/extensions/XShm.h>
+#include <X11/extensions/Xrandr.h>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
@@ -45,6 +46,12 @@ bool X11Backend::initialize() {
 
     screen_ = DefaultScreen(dpy_);
     root_ = RootWindow(dpy_, screen_);
+    display_atom_ = XInternAtom(dpy_, display_atom, False);
+    int rr_error, rr_major, rr_minor;
+    if (XRRQueryExtension(dpy_, &randr_event_, &rr_error) &&
+        XRRQueryVersion(dpy_, &rr_major, &rr_minor) && (rr_major > 1 || (rr_major == 1 && rr_minor >= 2))) {
+        XRRSelectInput(dpy_, root_, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask);
+    } else randr_event_ = -1;
 
     static const char *atom_names[] = {
         "WM_DELETE_WINDOW",
@@ -286,6 +293,29 @@ void X11Backend::set_override_redirect(void *handle, bool val) {
     swa.override_redirect = val ? True : False;
     XChangeWindowAttributes(dpy_, data->x_win, CWOverrideRedirect, &swa);
     XFlush(dpy_);
+}
+
+void X11Backend::request_mode(void *handle, unsigned serial, const DisplayMode &mode) {
+    if (!handle || !dpy_) return;
+    XEvent event{};
+    auto &msg = event.xclient;
+    msg.type = ClientMessage;
+    msg.window = root_;
+    msg.message_type = display_atom_;
+    msg.format = 32;
+    msg.data.l[0] = static_cast<X11WindowData *>(handle)->x_win;
+    msg.data.l[1] = serial;
+    msg.data.l[2] = mode.output;
+    msg.data.l[3] = mode.mode;
+    msg.data.l[4] = mode.config_time;
+    XSendEvent(dpy_, root_, False, SubstructureRedirectMask, &event);
+    XFlush(dpy_);
+}
+
+void X11Backend::decide_mode(void *handle, unsigned serial, bool keep) {
+    DisplayMode decision{}; // A zero output denotes a decision about an existing trial.
+    decision.mode = keep;
+    request_mode(handle, serial, decision);
 }
 
 Size X11Backend::screen_size() const {
@@ -569,6 +599,7 @@ public:
         previous = XSetErrorHandler([](Display *, XErrorEvent *) { failed = true; return 0; });
     }
     bool ok() { XSync(display, False); return !failed; }
+    void reset() { XSync(display, False); failed = false; }
     ~PeerRequests() { XSync(display, False); XSetErrorHandler(previous); }
 };
 
@@ -580,6 +611,198 @@ struct Property {
     ~Property() { if (data) XFree(data); }
 };
 } // namespace
+
+namespace {
+using Resources = std::unique_ptr<XRRScreenResources, decltype(&XRRFreeScreenResources)>;
+using Crtc = std::unique_ptr<XRRCrtcInfo, decltype(&XRRFreeCrtcInfo)>;
+using Output = std::unique_ptr<XRROutputInfo, decltype(&XRRFreeOutputInfo)>;
+
+struct ServerLock {
+    Display *dpy;
+    explicit ServerLock(Display *d) : dpy(d) { XGrabServer(dpy); }
+    ~ServerLock() { XUngrabServer(dpy); XFlush(dpy); }
+};
+
+// Keep exact timings, including blanking and scan flags. Mode names and XIDs
+// alone are neither unique across refresh rates nor stable across logins.
+std::string mode_key(const std::string &output, const XRRModeInfo &m) {
+    std::string key = output;
+    for (unsigned long value : std::initializer_list<unsigned long>{m.width, m.height, m.dotClock,
+            m.hSyncStart, m.hSyncEnd, m.hTotal, m.hSkew, m.vSyncStart, m.vSyncEnd, m.vTotal, m.modeFlags})
+        key += " " + std::to_string(value);
+    return key;
+}
+
+struct RandRState {
+    Resources resources{nullptr, XRRFreeScreenResources};
+    std::vector<DisplayMode> modes;
+    Size pixels{}, mm{};
+    int min_w{}, min_h{}, max_w{}, max_h{};
+
+    bool read(Display *d, PeerRequests &trap) {
+        auto root = DefaultRootWindow(d);
+        XWindowAttributes attr{};
+        resources.reset(XRRGetScreenResources(d, root));
+        if (!resources || !XGetWindowAttributes(d, root, &attr) ||
+            !XRRGetScreenSizeRange(d, root, &min_w, &min_h, &max_w, &max_h)) return false;
+        pixels = {attr.width, attr.height};
+        mm = {WidthMMOfScreen(attr.screen), HeightMMOfScreen(attr.screen)};
+        auto &r = *resources;
+        modes.clear();
+        for (int i = 0; i < r.ncrtc; ++i) {
+            Crtc c(XRRGetCrtcInfo(d, &r, r.crtcs[i]), XRRFreeCrtcInfo);
+            if (!c) return false;
+            if (!c->mode || !c->noutput) continue;
+            std::vector<Output> peers;
+            for (int j = 0; j < c->noutput; ++j) {
+                Output o(XRRGetOutputInfo(d, &r, c->outputs[j]), XRRFreeOutputInfo);
+                if (!o || o->crtc != r.crtcs[i] || o->connection == RR_Disconnected || !o->nmode) return false;
+                peers.push_back(std::move(o));
+            }
+            bool found = false;
+            for (size_t index = 0; index < peers.size(); ++index) {
+                auto &o = peers[index];
+                for (int j = 0; j < o->nmode; ++j) {
+                    auto id = o->modes[j];
+                    if (!std::all_of(peers.begin(), peers.end(), [id](auto &p) {
+                        return std::find(p->modes, p->modes + p->nmode, id) != p->modes + p->nmode;
+                    })) continue;
+                    auto *m = std::find_if(r.modes, r.modes + r.nmode, [id](auto &v) { return v.id == id; });
+                    if (m == r.modes + r.nmode || !m->width || !m->height) return false;
+                    DisplayMode item;
+                    item.output = c->outputs[index];
+                    item.crtc = r.crtcs[i];
+                    item.mode = id;
+                    item.config_time = r.configTimestamp;
+                    item.name.assign(o->name, o->nameLen);
+                    item.key = mode_key(item.name, *m);
+                    item.width = m->width;
+                    item.height = m->height;
+                    if (m->hTotal && m->vTotal) {
+                        double hz = double(m->dotClock) / m->hTotal / m->vTotal;
+                        if (m->modeFlags & RR_Interlace) hz *= 2;
+                        if (m->modeFlags & RR_DoubleScan) hz /= 2;
+                        item.millihertz = int(hz * 1000 + 0.5);
+                    }
+                    item.current = id == c->mode;
+                    found |= item.current;
+                    item.origin = {c->x, c->y};
+                    item.rotation = c->rotation;
+                    item.outputs.assign(c->outputs, c->outputs + c->noutput);
+                    modes.push_back(std::move(item));
+                }
+            }
+            if (!found) return false;
+        }
+        for (auto &m : modes) {
+            Size extent{min_w, min_h};
+            for (auto &active : modes) if (active.current) {
+                auto &v = active.crtc == m.crtc ? m : active;
+                bool sideways = v.rotation & (RR_Rotate_90 | RR_Rotate_270);
+                extent.width = std::max(extent.width, v.origin.x + (sideways ? v.height : v.width));
+                extent.height = std::max(extent.height, v.origin.y + (sideways ? v.width : v.height));
+            }
+            m.framebuffer = m.current ? pixels : extent;
+            m.millimeters = mm;
+        }
+        modes.erase(std::remove_if(modes.begin(), modes.end(), [&](auto &m) {
+            return m.framebuffer.width > max_w || m.framebuffer.height > max_h;
+        }), modes.end());
+        return trap.ok();
+    }
+
+    bool apply(Display *d, PeerRequests &trap, DisplayMode target, bool restoring) {
+        auto match = [&](const DisplayMode &m) {
+            return m.key == target.key && m.crtc == target.crtc && m.outputs == target.outputs;
+        };
+        auto it = std::find_if(modes.begin(), modes.end(), match);
+        if (it == modes.end()) return false;
+        auto desired = target.framebuffer;
+        auto resize = [&](Size size, bool exact) {
+            if (pixels == size) return true;
+            auto scale = [](int n, int old, int physical) {
+                return std::max(1, int((long(n) * (physical > 0 ? physical : old * 254 / 960) + old / 2) / old));
+            };
+            Size physical = exact ? target.millimeters : Size{scale(size.width, pixels.width, mm.width),
+                                                             scale(size.height, pixels.height, mm.height)};
+            XRRSetScreenSize(d, DefaultRootWindow(d), size.width, size.height,
+                             std::max(1, physical.width), std::max(1, physical.height));
+            if (!trap.ok()) return false;
+            pixels = size;
+            mm = physical;
+            auto *screen = DefaultScreenOfDisplay(d);
+            screen->width = size.width;
+            screen->height = size.height;
+            screen->mwidth = physical.width;
+            screen->mheight = physical.height;
+            return true;
+        };
+        // A mixed-axis change needs an intermediate root containing both CRTCs.
+        Size envelope{std::max(pixels.width, desired.width), std::max(pixels.height, desired.height)};
+        if (!resize(envelope, restoring && envelope == desired)) return false;
+        if (!it->current || !(it->origin == target.origin) || it->rotation != target.rotation) {
+            // Resizing can invalidate the timestamp and mode IDs. Resolve the
+            // requested timings again against the new output/CRTC assignment.
+            RandRState fresh;
+            if (!fresh.read(d, trap) || fresh.pixels != envelope) return false;
+            auto next = std::find_if(fresh.modes.begin(), fresh.modes.end(), match);
+            if (next == fresh.modes.end() || XRRSetCrtcConfig(d, fresh.resources.get(), target.crtc, CurrentTime,
+                    target.origin.x, target.origin.y, next->mode, target.rotation, target.outputs.data(),
+                    target.outputs.size()) != RRSetConfigSuccess || !trap.ok()) return false;
+        }
+        if (!resize(desired, restoring)) return false;
+        RandRState check;
+        return check.read(d, trap) && check.pixels == desired &&
+            std::any_of(check.modes.begin(), check.modes.end(), [&](auto &m) {
+                return match(m) && m.current && m.origin == target.origin && m.rotation == target.rotation;
+            });
+    }
+};
+
+bool rollback(Display *d, PeerRequests &trap, const DisplayMode &previous) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        trap.reset();
+        RandRState state;
+        if (state.read(d, trap) && state.apply(d, trap, previous, true)) return true;
+    }
+    return false;
+}
+} // namespace
+
+std::vector<DisplayMode> X11Backend::display_modes() const {
+    if (!dpy_ || randr_event_ < 0) return {};
+    PeerRequests trap(dpy_);
+    RandRState state;
+    if (!state.read(dpy_, trap)) return {};
+    return std::move(state.modes);
+}
+
+bool X11Backend::change_mode(const DisplayMode &target, DisplayMode &previous) {
+    if (!dpy_ || randr_event_ < 0) return false;
+    PeerRequests trap(dpy_);
+    ServerLock lock(dpy_);
+    RandRState state;
+    if (!state.read(dpy_, trap)) return false;
+    auto next = std::find_if(state.modes.begin(), state.modes.end(), [&](auto &m) {
+        return target.output == m.output && target.mode == m.mode && target.key == m.key &&
+               target.config_time == m.config_time;
+    });
+    if (next == state.modes.end()) return false;
+    for (auto &m : state.modes) if (m.output == next->output && m.current) {
+        previous = m;
+        if (next->current || state.apply(dpy_, trap, *next, false)) return true;
+        if (!rollback(dpy_, trap, previous)) fprintf(stderr, "[RandR] Could not restore %s\n", previous.key.c_str());
+        return false;
+    }
+    return false;
+}
+
+bool X11Backend::restore_mode(const DisplayMode &previous) {
+    if (!dpy_ || randr_event_ < 0) return false;
+    PeerRequests trap(dpy_);
+    ServerLock lock(dpy_);
+    return rollback(dpy_, trap, previous);
+}
 
 bool X11Backend::copy_text(void *handle, const std::string &text) {
     auto *data = static_cast<X11WindowData *>(handle);
@@ -938,9 +1161,22 @@ static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbo
 void X11Backend::pump_events() {
     if (!dpy_) return;
 
+    bool display_changed = false;
     for (int budget = 256; budget && XPending(dpy_) > 0; --budget) {
         XEvent xev;
         XNextEvent(dpy_, &xev);
+
+        if (randr_event_ >= 0 && (xev.type == randr_event_ + RRScreenChangeNotify ||
+                                  xev.type == randr_event_ + RRNotify)) {
+            if (xev.type == randr_event_ + RRScreenChangeNotify) XRRUpdateConfiguration(&xev);
+            display_changed = true;
+            continue;
+        }
+        if (xev.type == ClientMessage && xev.xclient.message_type == display_atom_ &&
+            xev.xclient.format == 32 && windows_.count(xev.xclient.window)) {
+            if (on_display_reply) on_display_reply(xev.xclient.data.l[0], DisplayReply(xev.xclient.data.l[1]));
+            continue;
+        }
 
         if (xev.type == MappingNotify || xev.type == xkb_event_) {
             if (xev.type == MappingNotify) XRefreshKeyboardMapping(&xev.xmapping);
@@ -1058,6 +1294,7 @@ void X11Backend::pump_events() {
                 break;
         }
     }
+    if (display_changed && on_display_change) on_display_change();
 }
 
 } // namespace SzpontUI

@@ -172,8 +172,12 @@ void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig 
     for (auto &entry : clients_) {
         if (entry->placement == Placement::Floating) {
             auto geometry = entry->geometry;
-            geometry.x = std::clamp(geometry.x, workarea_.x, std::max(workarea_.x, workarea_.right() - ui_px(100)));
-            geometry.y = std::clamp(geometry.y, workarea_.y, std::max(workarea_.y, workarea_.bottom() - title_height(*entry)));
+            int edges = 2 * border_thickness(*entry);
+            int top = edges + title_height(*entry);
+            geometry.width = std::min(geometry.width, workarea_.width - edges);
+            geometry.height = std::min(geometry.height, workarea_.height - top);
+            geometry.x = std::clamp(geometry.x, workarea_.x, workarea_.right() - geometry.width - edges);
+            geometry.y = std::clamp(geometry.y, workarea_.y, workarea_.bottom() - geometry.height - top);
             configure(*entry, geometry);
         } else {
             place(*entry, entry->placement);

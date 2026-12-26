@@ -2,6 +2,7 @@
 
 #include <SzpontUI/Platform/PlatformBackend.hpp>
 #include <map>
+#include <vector>
 #include <chrono>
 #include <memory>
 #include <optional>
@@ -20,6 +21,19 @@ union _XEvent;
 namespace SzpontUI {
 
 using RawEventFilter = std::function<bool(const void *native_event)>;
+
+struct DisplayMode {
+    XID output{}, crtc{}, mode{}, config_time{};
+    std::string name, key;
+    int width{}, height{}, millihertz{};
+    bool current{};
+    Size framebuffer{}, millimeters{};
+    Point origin{};
+    unsigned short rotation{};
+    std::vector<XID> outputs;
+};
+
+enum class DisplayReply { Rejected, Preview, Kept, Reverted, SaveFailed, RestoreFailed };
 
 struct X11WindowData {
     Window *ui_window{nullptr};
@@ -63,6 +77,14 @@ public:
     void set_position(void *handle, Point pos) override;
     void set_override_redirect(void *handle, bool val) override;
     Size screen_size() const override;
+    std::vector<DisplayMode> display_modes() const;
+    bool change_mode(const DisplayMode &target, DisplayMode &previous);
+    bool restore_mode(const DisplayMode &previous);
+    static constexpr const char *display_atom = "_SZPONT_DISPLAY_TRIAL";
+    void request_mode(void *handle, unsigned serial, const DisplayMode &mode);
+    void decide_mode(void *handle, unsigned serial, bool keep);
+    std::function<void(unsigned, DisplayReply)> on_display_reply;
+    std::function<void()> on_display_change;
 
     Display *display() const { return dpy_; }
     Window_X11 root_window() const { return root_; }
@@ -101,6 +123,8 @@ private:
     bool has_shm_{false};
     void *input_method_{nullptr};
     int xkb_event_{-1};
+    int randr_event_{-1};
+    XID display_atom_{};
     unsigned long clipboard_{0}, utf8_{0}, targets_{0}, clipboard_data_{0}, incr_{0};
     Window_X11 clipboard_owner_{0};
     unsigned long mime_utf8_{0}, plain_{0}, text_atom_{0};
