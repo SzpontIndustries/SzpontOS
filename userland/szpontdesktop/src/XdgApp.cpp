@@ -149,21 +149,28 @@ static bool desktop_matches(const std::string &list) {
 }
 
 static std::vector<std::string> arguments(const XdgApp &app, const std::string &document = {},
-                                          bool require_file = false) {
+                                          bool require_file = false, const XdgAction *action = nullptr) {
+    const auto &command = action ? action->exec : app.exec;
+    const auto &icon = action && !action->icon.empty() ? action->icon : app.icon;
     std::vector<std::string> result;
     std::string token;
     bool quoted = false, started = false, file_field = false;
     auto finish = [&]() {
         if (!started) return;
+        // An omitted field must never promote a later argument to argv[0].
+        if (action && result.empty()) {
+            for (size_t i = 0; i < token.size(); ++i)
+                if (token[i] == '%' && (++i == token.size() || token[i] != '%')) return;
+        }
         if (token == "%f" || token == "%F" || token == "%u" || token == "%U") {
             // Expand local files only after tokenization, never as the executable.
             if (result.empty() || file_field) { result.clear(); return; }
             file_field = true;
             if (!document.empty()) result.push_back(document);
         } else if (token == "%i") {
-            if (!app.icon.empty()) {
+            if (!icon.empty()) {
                 result.push_back("--icon");
-                result.push_back(app.icon);
+                result.push_back(icon);
             }
         } else if (token != "%d" && token != "%D" && token != "%n" && token != "%N" &&
                    token != "%v" && token != "%m") {
@@ -186,12 +193,12 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
         token.clear();
         started = false;
     };
-    for (size_t i = 0; i < app.exec.size(); ++i) {
-        char c = app.exec[i];
+    for (size_t i = 0; i < command.size(); ++i) {
+        char c = command[i];
         if (c == '"') { quoted = !quoted; started = true; }
         else if (c == '\\') {
-            if (++i == app.exec.size()) return {};
-            token += app.exec[i];
+            if (++i == command.size()) return {};
+            token += command[i];
             started = true;
         }
         else if (!quoted && isspace(static_cast<unsigned char>(c))) {
@@ -228,6 +235,14 @@ static bool executable(const std::string &name) {
 
 enum class EntryMode { Menu, Mime, Autostart };
 
+static bool valid_command(const std::vector<std::string> &args, EntryMode mode) {
+    if (args.empty() || !executable(args.front())) return false;
+    const auto &bin = args.front();
+    if (bin.substr(bin.find_last_of('/') + 1) == "szponterm" && args.size() > 1 && args[1] == "-e")
+        return mode != EntryMode::Menu && args.size() >= 3 && executable(args[2]);
+    return true;
+}
+
 static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
     XdgApp app;
     FILE *file = fopen(filepath.c_str(), "r");
@@ -240,29 +255,78 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
     bool in_entry = false, application = mode != EntryMode::Autostart;
     bool desktop_visible = true;
     const auto locales = locale_order();
+    struct ActionSection {
+        XdgAction action;
+        size_t rank = std::string::npos;
+        std::set<std::string> keys;
+        bool invalid = false;
+    };
+    std::map<std::string, ActionSection> sections;
+    ActionSection *section = nullptr;
+    std::vector<std::string> order;
+    bool listed = false;
     struct Translation {
         const char *key;
         std::string &text;
         size_t rank = std::string::npos;
     } translations[] = {{"Name", app.name}, {"GenericName", app.generic_name}, {"Comment", app.comment}};
-    while (fgets(line, sizeof(line), file)) {
+    for (;;) {
+        if (mode == EntryMode::Menu) memset(line, 0xff, sizeof(line));
+        if (!fgets(line, sizeof(line), file)) break;
         // Never run a truncated command or interpret its tail as another key.
         if (mode == EntryMode::Autostart && !strchr(line, '\n') && !feof(file)) {
             fclose(file);
             return {};
         }
+        if (mode == EntryMode::Menu && !strchr(line, '\n')) {
+            // A second NUL is the terminator written by fgets after binary data.
+            size_t end = strlen(line) + 1;
+            if (!feof(file) || memchr(line + end, 0, sizeof(line) - end)) {
+                if (section) section->invalid = true;
+                if (trim(line).find('[') == 0) { section = nullptr; in_entry = false; }
+                if (!memchr(line, '\n', sizeof(line))) {
+                    int c;
+                    do { c = fgetc(file); } while (c != EOF && c != '\n');
+                }
+                continue;
+            }
+        }
         auto text = trim(line);
         if (text.empty() || text.front() == '#' || text.front() == ';') continue;
         if (text.front() == '[') {
             in_entry = text == "[Desktop Entry]";
+            section = nullptr;
+            constexpr char prefix[] = "[Desktop Action ";
+            if (mode == EntryMode::Menu && text.compare(0, sizeof(prefix) - 1, prefix) == 0 && text.back() == ']') {
+                auto id = text.substr(sizeof(prefix) - 1, text.size() - sizeof(prefix));
+                constexpr char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+                if (id.empty() || id.find_first_not_of(allowed) != std::string::npos) continue;
+                auto [it, inserted] = sections.try_emplace(id);
+                section = &it->second;
+                section->action.id = id;
+                if (!inserted) section->invalid = true;
+            }
             continue;
         }
-        if (!in_entry) continue;
+        if (!in_entry && !section) continue;
         auto eq = text.find('=');
-        if (eq == std::string::npos) continue;
+        if (eq == std::string::npos) {
+            if (section) section->invalid = true;
+            continue;
+        }
         auto key = trim(text.substr(0, eq));
         auto value = decode_value(trim(text.substr(eq + 1)));
-        if (key == "Exec") app.exec = value;
+        if (section) {
+            if (!section->keys.insert(key).second) section->invalid = true;
+            if (key == "Exec") section->action.exec = value;
+            else if (key == "Icon") section->action.icon = value;
+            if (key != "Name" && key.compare(0, 5, "Name[") != 0) continue;
+        }
+        if (mode == EntryMode::Menu && key == "Actions") {
+            if (listed) order.clear();
+            else order = split_list(value);
+            listed = true;
+        } else if (key == "Exec") app.exec = value;
         else if (key == "Icon") app.icon = value;
         else if (key == "Categories") app.categories = value;
         else if (key == "MimeType") app.mime_types = split_list(value);
@@ -286,6 +350,13 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
                 rank = match - locales.begin();
                 key.resize(bracket);
             }
+            if (section) {
+                if (key == "Name" && rank <= section->rank) {
+                    section->rank = rank;
+                    section->action.name = value;
+                }
+                continue;
+            }
             for (auto &field : translations) {
                 if (key != field.key || rank > field.rank) continue;
                 field.rank = rank;
@@ -299,6 +370,18 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
     // Menu restrictions do not invalidate an otherwise usable MIME handler.
     app.no_display = app.no_display || !desktop_visible;
     if (!application || app.hidden) { app.no_display = true; app.exec.clear(); }
+    if (!app.no_display && !app.exec.empty() && !app.terminal) {
+        for (const auto &id : order) {
+            auto it = sections.find(id);
+            if (it == sections.end() || it->second.invalid) continue;
+            auto &action = it->second.action;
+            if (trim(action.name).empty()) continue;
+            auto args = arguments(app, {}, false, &action);
+            if (!valid_command(args, mode)) continue;
+            app.actions.push_back(std::move(action));
+            sections.erase(it); // repeated IDs in Actions= appear only once
+        }
+    }
     return app;
 }
 
@@ -342,10 +425,7 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
             if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
             if (menu && (app.no_display || app.terminal)) continue;
             auto args = arguments(app, {}, mode == EntryMode::Mime);
-            if (args.empty() || !executable(args.front())) continue;
-            const auto &bin = args.front();
-            if (bin.substr(bin.find_last_of('/') + 1) == "szponterm" && args.size() > 1 && args[1] == "-e" &&
-                (menu || args.size() < 3 || !executable(args[2]))) continue;
+            if (!valid_command(args, mode)) continue;
             apps.push_back(std::move(app));
         }
         closedir(dir);
@@ -687,6 +767,17 @@ const XdgApp *XdgRegistry::find_by_id(const std::vector<XdgApp> &apps, const std
         return app.id == id || (!app.startup_class.empty() && app.startup_class == id);
     });
     return item == apps.end() ? nullptr : &*item;
+}
+
+const XdgAction *XdgApp::find_action(const std::string &action_id) const {
+    for (const auto &action : actions) if (action.id == action_id) return &action;
+    return nullptr;
+}
+
+pid_t XdgApp::launch_action(const std::string &action_id) const {
+    auto *action = find_action(action_id);
+    if (!action || (!try_exec.empty() && !executable(try_exec))) { errno = ENOENT; return -1; }
+    return launch_command(arguments(*this, {}, false, action), path);
 }
 
 pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &document,

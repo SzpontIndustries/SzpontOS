@@ -277,6 +277,9 @@ public:
         };
         launcher_.on_launch = [this](const XdgApp &app) { launch(app); };
         panel_.on_launch = [this](const XdgApp &app) { launch(app); };
+        launcher_.on_action = panel_.on_action = [this](std::string id, std::string action) {
+            launch_action(id, action);
+        };
         panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
         session_.on_settings = [this]() { launch("szpontsettings"); };
         session_.on_logout = [this]() { logout(); };
@@ -323,6 +326,7 @@ public:
             }
             if (event.type == KeyPress && XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0) == 0xff1b &&
                 (launcher_.is_visible() || session_.is_visible())) {
+                if (launcher_.is_visible() && launcher_.back()) return true;
                 launcher_.dismiss();
                 session_.dismiss();
                 panel_.set_launcher_active(false);
@@ -789,11 +793,29 @@ private:
         focus_popup(*install_prompt_);
     }
 
-    void launch(const XdgApp &app, bool interactive = true) {
+    void launch_action(const std::string &id, const std::string &action_id) {
+        // Only exact desktop IDs are valid here, never StartupWMClass aliases.
+        for (const auto &app : *apps_) {
+            if (app.id != id) continue;
+            const auto *shown = app.find_action(action_id);
+            if (!shown) break;
+            // The entry may have changed during the catalog debounce interval.
+            auto current = XdgRegistry::load_entry(app.desktop_file);
+            const auto *action = current.find_action(action_id);
+            if (!action || action->exec != shown->exec || action->name != shown->name ||
+                action->icon != shown->icon || current.name != app.name || current.icon != app.icon ||
+                current.path != app.path || current.try_exec != app.try_exec || current.exec != app.exec) break;
+            return launch(current, true, action_id);
+        }
+        invalidate_catalog();
+        panel_.report("Application action changed", "Akcja aplikacji uległa zmianie");
+    }
+
+    void launch(const XdgApp &app, bool interactive = true, const std::string &action = {}) {
         if (logout_ != Logout::Idle) return show_remaining(true);
         if (app.desktop_file == "/usr/share/applications/szpontinstall-gui.desktop" &&
             getenv("SZPONT_LIVE_INSTALLER")) return request_installer();
-        auto pid = app.launch(config_.terminal);
+        auto pid = action.empty() ? app.launch(config_.terminal) : app.launch_action(action);
         if (pid > 0) {
             children_.push_back(pid);
             if (interactive) wm_.expect_launch(app.id, app.startup_class);

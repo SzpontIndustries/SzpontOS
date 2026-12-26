@@ -11,6 +11,7 @@ struct ClientWindow;
 enum class RecoveryAction;
 struct DesktopConfig;
 using AppCatalog = std::shared_ptr<const std::vector<XdgApp>>;
+using LaunchAction = std::function<void(std::string, std::string)>; // desktop ID, action ID
 
 // UI thread only. Catalog workers resolve localized desktop entries separately.
 bool set_shell_language(const char *locale);
@@ -52,6 +53,7 @@ public:
     std::function<void()> on_launcher;
     std::function<void()> on_session;
     std::function<void(const XdgApp &)> on_launch;
+    LaunchAction on_action;
     std::function<void(const std::string &, bool)> on_pin;
 
 protected:
@@ -96,13 +98,18 @@ private:
         void populate(const Item &item, bool opening);
         void dismiss();
         void perform(Action action);
+        void activate();
         void launch();
         WindowId selection() const;
+        std::string selected_action() const;
         void update_actions();
         PanelWindow &panel_;
         std::string id_, heading_;
         int anchor_{};
         std::vector<WindowId> rows_;
+        std::vector<std::string> action_ids_;
+        int pin_row_{-1};
+        bool pinned_{};
         std::shared_ptr<SzpontUI::ListBox> list_;
         std::shared_ptr<SzpontUI::Button> activate_, minimize_, close_, launch_;
     };
@@ -140,7 +147,9 @@ public:
     void set_apps(AppCatalog apps);
     void open(SzpontUI::Rect area, int anchor_center_x = -1);
     void dismiss();
+    bool back();
     std::function<void(const XdgApp &)> on_launch;
+    LaunchAction on_action;
 
 protected:
     void on_resize(SzpontUI::ResizeEvent &event) override;
@@ -149,8 +158,14 @@ protected:
 
 private:
     void filter(const std::string *restore_id = nullptr);
+    void toggle_actions();
+    void show_actions(const XdgApp &app, const std::string *restore_id = nullptr);
+    void update_button();
     void launch(int index);
     AppCatalog apps_;
+    std::string action_app_;
+    std::vector<std::string> action_ids_;
+    std::shared_ptr<SzpontUI::Button> actions_;
     std::vector<size_t> visible_apps_;
     std::shared_ptr<SzpontUI::TextBox> search_;
     std::shared_ptr<SzpontUI::ListBox> list_;

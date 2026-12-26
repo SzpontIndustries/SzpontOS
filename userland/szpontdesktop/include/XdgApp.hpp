@@ -7,6 +7,10 @@
 
 namespace SzpontDesktop {
 
+struct XdgAction {
+    std::string id, name, icon, exec;
+};
+
 struct XdgApp {
     std::string id;            // e.g. "szponterm"
     std::string desktop_file;  // absolute path
@@ -23,7 +27,10 @@ struct XdgApp {
     bool terminal{false};
     bool no_display{false};
     bool hidden{false};
+    std::vector<XdgAction> actions;
 
+    const XdgAction *find_action(const std::string &action_id) const;
+    pid_t launch_action(const std::string &action_id) const;
     pid_t launch(const std::string &terminal_bin = "/usr/bin/szponterm",
                  const std::string &document = {}, const std::string &directory = {}) const;
     static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {});

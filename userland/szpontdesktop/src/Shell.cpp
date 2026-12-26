@@ -497,8 +497,9 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
 
     const auto &item = items_[index];
     const auto *app = catalog_entry(apps_, item.id);
-    if (event.button() == MouseButton::Right && app && on_pin) {
-        on_pin(app->id, !item.pinned);
+    if (event.button() == MouseButton::Right && app) {
+        const auto &cell = item_rects_[index - first_];
+        group_.open(item, pos().x + cell.x + cell.width / 2);
         return;
     }
     if (event.button() != MouseButton::Left) return;
@@ -546,8 +547,8 @@ PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
     add_child(list_);
     for (auto &button : {activate_, minimize_, close_, launch_}) add_child(button);
     list_->on_selected.connect([this](int) { update_actions(); });
-    list_->on_activated.connect([this](int) { perform(Action::Show); });
-    activate_->on_click.connect([this] { perform(Action::Show); });
+    list_->on_activated.connect([this](int) { activate(); });
+    activate_->on_click.connect([this] { activate(); });
     minimize_->on_click.connect([this] { perform(Action::Minimize); });
     close_->on_click.connect([this] { perform(Action::Close); });
     launch_->on_click.connect([this] { launch(); });
@@ -565,7 +566,7 @@ void PanelWindow::GroupMenu::open(const Item &item, int anchor) {
     id_ = item.id;
     anchor_ = anchor;
     populate(item, true);
-    if (rows_.empty()) return;
+    if (rows_.empty() && action_ids_.empty() && pin_row_ < 0) return;
     show();
     list_->set_focus();
     focus_popup(*this);
@@ -580,7 +581,7 @@ void PanelWindow::GroupMenu::refresh() {
     if (!is_visible()) return;
     auto item = std::find_if(panel_.items_.begin(), panel_.items_.end(),
                              [this](const Item &entry) { return entry.id == id_; });
-    if (item == panel_.items_.end() || item->windows.empty()) hide();
+    if (item == panel_.items_.end()) dismiss();
     else populate(*item, false);
 }
 
@@ -589,8 +590,29 @@ PanelWindow::WindowId PanelWindow::GroupMenu::selection() const {
     return index >= 0 && static_cast<size_t>(index) < rows_.size() ? rows_[index] : WindowId{};
 }
 
+std::string PanelWindow::GroupMenu::selected_action() const {
+    int index = list_->selected() - static_cast<int>(rows_.size());
+    return index >= 0 && size_t(index) < action_ids_.size() ? action_ids_[index] : std::string{};
+}
+
+static int append_actions(const XdgApp &app, std::vector<ListEntry> &entries,
+                          std::vector<std::string> &ids, const std::string &restore) {
+    int selected = -1;
+    for (const auto &action : app.actions) {
+        if (action.id == restore) selected = static_cast<int>(entries.size());
+        entries.push_back({action.name, app.name, action.icon.empty() ? app.icon : action.icon});
+        ids.push_back(action.id);
+    }
+    return selected;
+}
+
 void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
     auto previous = selection();
+    auto previous_action = selected_action();
+    bool keep_pin = pin_row_ >= 0 && list_->selected() == pin_row_ && pinned_ == item.pinned;
+    pinned_ = item.pinned;
+    pin_row_ = -1;
+    action_ids_.clear();
     auto &wm = panel_.wm_;
     auto *active = wm.family_root(wm.focused_client());
     int selected = opening ? 0 : -1;
@@ -607,9 +629,19 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
                            root->minimized ? shell_text("Minimized", "Zminimalizowane") :
                            root == active ? shell_text("Active", "Aktywne") : "", item.icon});
     }
+    if (auto *app = catalog_entry(panel_.apps_, id_)) {
+        int restored = append_actions(*app, entries, action_ids_, previous_action);
+        if (!opening && !previous_action.empty()) selected = restored;
+        if (panel_.on_pin) {
+            pin_row_ = static_cast<int>(entries.size());
+            if (!opening && keep_pin) selected = pin_row_;
+            entries.push_back({pinned_ ? shell_text("Unpin from taskbar", "Odepnij od paska zadań") :
+                                         shell_text("Pin to taskbar", "Przypnij do paska zadań"), {}, {}});
+        }
+    }
     auto area = wm.workarea();
     int row = ThemeManager::instance().control_height();
-    int count = std::min(8, static_cast<int>(rows_.size()));
+    int count = std::min(8, static_cast<int>(entries.size()));
     int actions = button_row_width(ui_px(10), {activate_, minimize_, close_, launch_});
     Size desired{std::min(area.width, std::max(ui_px(500), actions)),
                  std::min(area.height, ui_px(62) + row + count * (row + ui_px(4)))};
@@ -629,10 +661,28 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
 
 void PanelWindow::GroupMenu::update_actions() {
     auto *root = panel_.resolve(selection());
-    activate_->set_enabled(root != nullptr);
+    bool pin = pin_row_ >= 0 && list_->selected() == pin_row_;
+    bool run = !selected_action().empty();
+    activate_->set_text(pin ? (pinned_ ? shell_text("Unpin", "Odepnij") : shell_text("Pin", "Przypnij")) :
+                        run ? shell_text("Run", "Uruchom") : shell_text("Show", "Pokaż"));
+    activate_->set_enabled(root || pin || run);
     minimize_->set_enabled(root && !root->minimized);
     close_->set_enabled(root != nullptr);
     launch_->set_enabled(panel_.on_launch && catalog_entry(panel_.apps_, id_));
+}
+
+void PanelWindow::GroupMenu::activate() {
+    if (!is_visible()) return;
+    if (selection().client) return perform(Action::Show);
+    auto action = selected_action();
+    bool pin = pin_row_ >= 0 && list_->selected() == pin_row_;
+    if (!pin && action.empty()) return;
+    auto id = id_;
+    bool desired = !pinned_;
+    dismiss();
+    if (pin) {
+        if (panel_.on_pin && catalog_entry(panel_.apps_, id)) panel_.on_pin(id, desired);
+    } else if (panel_.on_action) panel_.on_action(id, action);
 }
 
 void PanelWindow::GroupMenu::perform(Action action) {
@@ -719,14 +769,17 @@ void PanelWindow::GroupMenu::on_paint(Painter &painter) {
 
 LauncherWindow::LauncherWindow(AppCatalog apps)
     : Window({480, 520}, shell_text("Applications", "Aplikacje")), apps_(std::move(apps)),
+      actions_(std::make_shared<Button>()),
       search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
+    add_child(actions_);
     add_child(list_);
-    search_->on_text_changed.connect([this](const std::string &) { filter(); });
+    actions_->on_click.connect([this] { toggle_actions(); });
+    search_->on_text_changed.connect([this](const std::string &) { if (action_app_.empty()) filter(); });
     search_->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
-    list_->on_selected.connect([this](int) { update(); });
+    list_->on_selected.connect([this](int) { update_button(); update(); });
     list_->on_activated.connect([this](int index) { launch(index); });
 }
 
@@ -738,6 +791,15 @@ static std::string lower(std::string text) {
 void LauncherWindow::set_apps(AppCatalog apps) {
     int selected = list_->selected();
     std::string id;
+    if (!action_app_.empty()) {
+        if (selected >= 0 && size_t(selected) < action_ids_.size()) id = action_ids_[selected];
+        apps_ = std::move(apps);
+        if (auto *app = catalog_entry(apps_, action_app_); app && !app->actions.empty())
+            return show_actions(*app, &id);
+        // Do not turn a pending Return into an ordinary launch.
+        dismiss();
+        return;
+    }
     if (selected >= 0 && static_cast<size_t>(selected) < visible_apps_.size())
         id = (*apps_)[visible_apps_[selected]].id;
     apps_ = std::move(apps);
@@ -761,10 +823,60 @@ void LauncherWindow::filter(const std::string *restore_id) {
     list_->set_entries(std::move(entries), restore_id != nullptr);
     // Never let Return activate the successor of a removed or filtered entry.
     if (restore_id) list_->set_selected(restored);
+    update_button();
     update();
 }
 
+void LauncherWindow::update_button() {
+    int index = list_->selected();
+    bool showing = !action_app_.empty();
+    actions_->set_text(showing ? shell_text("Back", "Wstecz") : shell_text("Actions (F10)", "Akcje (F10)"));
+    actions_->set_enabled(showing || (index >= 0 && size_t(index) < visible_apps_.size() &&
+                          !(*apps_)[visible_apps_[index]].actions.empty()));
+}
+
+void LauncherWindow::show_actions(const XdgApp &app, const std::string *restore_id) {
+    action_app_ = app.id;
+    visible_apps_.clear();
+    action_ids_.clear();
+    std::vector<ListEntry> entries;
+    int selected = append_actions(app, entries, action_ids_, restore_id ? *restore_id : std::string{});
+    list_->set_entries(std::move(entries), restore_id != nullptr);
+    if (restore_id) list_->set_selected(selected);
+    search_->set_enabled(false);
+    update_button();
+    if (!restore_id) list_->set_focus();
+    update();
+}
+
+bool LauncherWindow::back() {
+    if (action_app_.empty()) return false;
+    auto id = action_app_;
+    action_app_.clear();
+    action_ids_.clear();
+    search_->set_enabled(true);
+    filter(&id);
+    search_->set_focus();
+    return true;
+}
+
+void LauncherWindow::toggle_actions() {
+    if (back()) return;
+    int index = list_->selected();
+    if (index < 0 || size_t(index) >= visible_apps_.size()) return;
+    const auto &app = (*apps_)[visible_apps_[index]];
+    if (!app.actions.empty()) show_actions(app);
+}
+
 void LauncherWindow::launch(int index) {
+    if (!is_visible()) return;
+    if (!action_app_.empty()) {
+        if (index < 0 || size_t(index) >= action_ids_.size()) return;
+        auto app = action_app_, action = action_ids_[index];
+        dismiss();
+        if (on_action) on_action(app, action);
+        return;
+    }
     if (index < 0 || static_cast<size_t>(index) >= visible_apps_.size()) return;
     const auto &app = (*apps_)[visible_apps_[index]];
     dismiss();
@@ -774,6 +886,7 @@ void LauncherWindow::launch(int index) {
 void LauncherWindow::open(Rect area, int anchor_center_x) {
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
     set_title(shell_text("Applications", "Aplikacje"));
+    update_button();
     search_->set_placeholder(placeholder);
     int w = std::min(area.width - ui_px(24), std::max(ui_px(466),
                      text_width(placeholder, current_theme().default_font()) + ui_px(64)));
@@ -797,12 +910,19 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
     focus_popup(*this);
 }
 
-void LauncherWindow::dismiss() { if (is_visible()) hide(); }
+void LauncherWindow::dismiss() {
+    if (is_visible()) hide();
+    action_app_.clear();
+    action_ids_.clear();
+    search_->set_enabled(true);
+}
 
 void LauncherWindow::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(14), row = ThemeManager::instance().control_height();
-    search_->set_bounds({pad, pad + ui_px(29), width() - 2 * pad, row});
+    int button = std::min(width() / 2, std::max(ui_px(134), actions_->measure({}).width));
+    search_->set_bounds({pad, pad + ui_px(29), width() - 3 * pad - button, row});
+    actions_->set_bounds({width() - pad - button, pad + ui_px(29), button, row});
     list_->set_bounds({pad, pad * 2 + ui_px(29) + row,
                        width() - 2 * pad, height() - pad * 3 - ui_px(29) - row});
 }
@@ -816,15 +936,18 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
     painter.draw_text({ui_px(14), ui_px(10), width() - ui_px(28), ui_px(25)}, shell_text("Applications", "Aplikacje"),
                       theme.title_font(), theme.text_primary());
-    list_->set_visible(!visible_apps_.empty());
-    if (visible_apps_.empty()) {
+    bool empty = visible_apps_.empty() && action_ids_.empty();
+    list_->set_visible(!empty);
+    if (empty) {
         painter.draw_text(list_->bounds(), shell_text("No applications match your search", "Nie znaleziono pasujących aplikacji"), theme.default_font(),
                           theme.text_secondary(), TextAlignment::Center);
     }
 }
 
 void LauncherWindow::on_key_down(KeyEvent &event) {
-    if (event.keysym() == XK_Escape) dismiss();
+    if (event.keysym() == XK_F10 || event.keysym() == XK_Menu) toggle_actions();
+    else if (event.keysym() == XK_Escape) { if (!back()) dismiss(); }
+    else if (event.keysym() == XK_Left) back();
     else if (event.keysym() == XK_Down) list_->move_selection(1);
     else if (event.keysym() == XK_Up) list_->move_selection(-1);
 }
