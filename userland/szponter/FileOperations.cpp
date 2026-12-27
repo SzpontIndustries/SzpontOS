@@ -712,7 +712,7 @@ struct Publication {
 };
 
 Result publish_copy(Progress &progress, const std::string &src, Publication &target, const Transfer &expected,
-                    MergeCursor *merge = nullptr, const Receipt *undo = nullptr) {
+                    MergeCursor *merge = nullptr, const Receipt *undo = nullptr, const std::string &link_text = {}) {
     const auto &dst = target.path;
     Tree tree;
     auto r = ok();
@@ -721,7 +721,16 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         r = pin_parent(src, from, undo ? undo->parent : file_version_t{});
         if (!r.ok) return r;
     }
-    if (undo) {
+    if (!link_text.empty()) {
+        // Validate the selected inode up to publication, but stage and journal
+        // just one link, even when the selection is a large directory.
+        Entry entry{{}, link_text, 0, 0, 0};
+        entry.st.st_mode = S_IFLNK;
+        entry.source = expected.source;
+        tree.push_back(std::move(entry));
+        progress.total_entries = 1;
+        progress.total_bytes = link_text.size();
+    } else if (undo) {
         // Stage exactly the recorded tree, never a fresh selection of descendants.
         tree = undo->tree;
         for (size_t i = 0; i < tree.size(); ++i) {
@@ -1067,6 +1076,83 @@ Result directories(const std::string &path, GuardedPath &last, const std::string
 Result pin_parent(const std::string &path, Source &parent, const file_version_t &expected) {
     auto r = directories(parent_of(path), parent);
     if (r.ok && expected.filesystem && !same_object(expected, parent.version)) return fail(EAGAIN, "parent replaced");
+    return r;
+}
+
+Result create_link(Progress &p, const Request &req) {
+    const auto &src = req.source;
+    if (!fits(src) || src.front() != '/' || src.find('\0') != std::string::npos ||
+        parent_of(src) != req.destination || !req.directory.filesystem || !req.version.filesystem ||
+        (req.link_text != src && req.link_text != src.substr(src.find_last_of('/') + 1)) ||
+        req.name.empty() || req.name == "." || req.name == ".." || req.name.find('/') != std::string::npos ||
+        req.name.find('\0') != std::string::npos) return fail(EINVAL, "invalid link");
+    auto dst = src.substr(0, src.find_last_of('/') + 1) + req.name;
+    if (!fits(dst)) return fail(ENAMETOOLONG, "link name");
+    if (reserved_trash_path(src) || reserved_trash_path(dst)) return fail(EACCES, "reserved Trash location");
+    Source parent;
+    auto r = pin_parent(src, parent, req.directory);
+    if (!r.ok) return r;
+    struct stat st{};
+    if (lstat(src.c_str(), &st)) return fail(errno, "inspect link target");
+    if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) return fail(EINVAL, "select a document or folder");
+    r = check(src, req.version);
+    if (!r.ok) return r;
+    Publication target(dst, Naming::Ask);
+    // Avoid leaving a staged sibling in the folder while a known conflict
+    // awaits a decision. Publication still checks for late arrivals.
+    if (!lstat(dst.c_str(), &st)) {
+        Conflict conflict{};
+        conflict.existing.file.path = dst;
+        auto choice = ask_conflict(p, conflict);
+        if (p.stop) return cancelled();
+        if (choice != Decision::KeepBoth) { r.skipped = true; return r; }
+        target.naming = Naming::Alternate;
+    } else if (errno != ENOENT) return fail(errno, "inspect link name");
+    return publish_copy(p, src, target, {req.version, req.directory, false}, nullptr, nullptr, req.link_text);
+}
+
+// realpath is lexical on SzpontOS. Expand one component at a time so that
+// '..' after a directory link refers to the resolved directory's parent.
+Result locate_link(Progress &p, const Request &req) {
+    auto epoch = szpont_tree_epoch();
+    Source parent;
+    auto r = pin_parent(req.source, parent, req.directory);
+    if (!r.ok) return r;
+    r = check(req.source, req.version);
+    if (!r.ok) return r;
+    std::string path = parent.path, rest = req.source.substr(req.source.find_last_of('/') + 1);
+    unsigned hops = 0;
+    while (!rest.empty()) {
+        if (p.cancelled()) return cancelled();
+        auto slash = rest.find('/');
+        auto part = rest.substr(0, slash);
+        rest.erase(0, slash == std::string::npos ? rest.size() : slash + 1);
+        if (part.empty() || part == ".") continue;
+        if (part == "..") { path = parent_of(path); continue; }
+        auto next = (path == "/" ? "" : path) + "/" + part;
+        if (!fits(next)) return fail(ENAMETOOLONG, "link target");
+        struct stat st{};
+        if (lstat(next.c_str(), &st)) return fail(errno, "cannot locate link target");
+        if (!S_ISLNK(st.st_mode)) {
+            if (slash != std::string::npos && !S_ISDIR(st.st_mode)) return fail(ENOTDIR, "link target");
+            path = std::move(next);
+            continue;
+        }
+        if (++hops > 40) return fail(ELOOP, "cyclic or too deeply nested link");
+        char buf[path_limit + 1];
+        auto n = retry([&] { return readlink(next.c_str(), buf, sizeof(buf)); });
+        if (n <= 0 || size_t(n) >= sizeof(buf)) return fail(n < 0 ? errno : EINVAL, "read link");
+        if (buf[0] == '/') path = "/";
+        rest = std::string(buf, n) + (slash == std::string::npos ? "" : "/" + rest);
+    }
+    Source target{path};
+    if (!hops || reserved_trash_path(path)) return fail(EACCES, "invalid link target");
+    if (szpont_lversion(path.c_str(), &target.version)) return fail(errno, "identify link target");
+    struct stat via{}, direct{};
+    if (stat(req.source.c_str(), &via) || lstat(path.c_str(), &direct)) return fail(errno, "verify link target");
+    if (via.st_dev != direct.st_dev || via.st_ino != direct.st_ino || epoch != szpont_tree_epoch())
+        return fail(EAGAIN, "link target changed");
+    r.selection.push_back(std::move(target));
     return r;
 }
 
@@ -2700,6 +2786,8 @@ void *Executor::run(void *self) {
     else if (request.operation == Operation::Undo) job.result_ = undo_group(progress, request.receipts);
     else if (request.operation == Operation::PreviewRename || request.operation == Operation::BatchRename)
         job.result_ = batch_rename(progress, request);
+    else if (request.operation == Operation::CreateLink) job.result_ = create_link(progress, request);
+    else if (request.operation == Operation::LocateLink) job.result_ = locate_link(progress, request);
     else if (request.creating()) job.result_ = create_entry(progress, request);
     else if (request.operation == Operation::Duplicate && request.sources.empty()) job.result_ = fail(EINVAL, "empty selection");
     else if (!request.items.empty()) job.result_ = trash_group(progress, request);

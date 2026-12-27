@@ -84,7 +84,7 @@ struct Properties {
 Result inspect(Source source, Properties &out);
 Result change_permissions(Properties &item, mode_t rwx);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -130,8 +130,9 @@ struct Request {
     Receipts receipts{};
     std::vector<std::string> rename_targets{}; // Frozen, ordered paths from PreviewRename.
     std::string trash_root{};
+    std::string link_text{}; // Exact sibling name or absolute path shown in the preview.
     bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
-    bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument; }
+    bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
 
 // One joinable job per window. Request data and results change hands at start/join.

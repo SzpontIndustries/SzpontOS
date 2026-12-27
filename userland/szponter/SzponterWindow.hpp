@@ -163,7 +163,9 @@ private:
     void show_apps(std::shared_ptr<OpenJob> job);
     void open_terminal();
     void toggle_hidden();
-    enum class NameEdit { Inactive, Folder, Document, Rename, BatchRename, Paste };
+    enum class NameEdit { Inactive, Folder, Document, Link, Rename, BatchRename, Paste };
+    void locate_link(const FileItem &item, bool enter);
+    void update_link_preview();
     FileOperations::Request rename_batch_{};
     void run_rename_batch(FileOperations::Request batch);
     bool editing_name() const { return name_edit_ != NameEdit::Inactive; }
@@ -234,6 +236,11 @@ private:
     std::vector<SzpontUI::Rect> dividers_;
     SzpontUI::Rect places_title_;
     SzpontUI::Button open_action_{"Open  Enter"}, inspect_{"Properties  Alt+Enter"};
+    SzpontUI::Button create_link_{"Create symbolic link…"}, locate_target_{"Show link target in folder"};
+    std::shared_ptr<SzpontUI::Button> link_mode_{std::make_shared<SzpontUI::Button>("Relative")};
+    std::shared_ptr<SzpontUI::ListBox> link_preview_{std::make_shared<SzpontUI::ListBox>()};
+    bool absolute_link_{};
+    std::string link_text_;
     std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home  Alt+Home")};
     std::shared_ptr<SzpontUI::Button> new_window_{std::make_shared<SzpontUI::Button>("New window  Ctrl+T")};
     std::shared_ptr<SzpontUI::Button> open_folders_{std::make_shared<SzpontUI::Button>("Open folders in windows  Ctrl+Shift+T")};

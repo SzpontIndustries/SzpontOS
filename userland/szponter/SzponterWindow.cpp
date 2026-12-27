@@ -898,7 +898,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
              back_, forward_, up_, refresh_, path_, search_, recursive_btn_, new_folder_btn_, new_document_btn_,
              contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
              rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
-             create_folder_btn_, cancel_folder_btn_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
+             create_folder_btn_, cancel_folder_btn_, link_mode_, link_preview_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
              dialog_, chooser_, report_, documents_, properties_}) add_child(widget);
 
     more_->on_click.connect([this] {
@@ -1061,6 +1061,16 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     rename_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Rename); });
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
     duplicate_btn_->on_click.connect([this] { duplicate_selected(); });
+    create_link_.on_click.connect([this] { begin_name_edit(NameEdit::Link); });
+    link_mode_->on_click.connect([this] {
+        absolute_link_ = !absolute_link_;
+        update_link_preview();
+        new_folder_name_->set_focus();
+    });
+    locate_target_.on_click.connect([this] {
+        FileItem item;
+        if (selected_item(item) && item.is_symlink) locate_link(item, false);
+    });
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
     trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
@@ -2497,7 +2507,8 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
             lower(entry.restore.original).find(query) == std::string::npos) continue;
 
         std::string icon = ":file";
-        std::string detail = entry.broken_symlink ? "Broken link" : file_size(entry.size);
+        std::string detail = entry.broken_symlink ? "Broken or cyclic link" :
+                             (entry.is_symlink ? "Link · " : "") + file_size(entry.size);
         switch (entry.type) {
             case FileType::Directory:
                 icon = ":folder";
@@ -2555,6 +2566,32 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
     update();
 }
 
+void SzponterWindow::locate_link(const FileItem &item, bool enter) {
+    if (request_ || executor_.active() || editing_name() || in_trash()) return;
+    start_operation({Operation::LocateLink, item.full_path, {}, item.version, item.parent},
+        [this, item, enter](auto result, auto, bool current) {
+            if (!current || result.error == ECANCELED) return;
+            if (!result.ok) return paste_status(result.detail);
+            if (!OpenJob::present(item)) return paste_status("Link or target changed.");
+            const auto &target = result.selection.front();
+            if (protected_path(target.path)) return paste_status("Cannot follow a link into Trash.");
+            if (enter || target.path == "/") {
+                load_directory(target.path);
+                request_->identity = target.version;
+                request_->opened = true;
+            } else {
+                auto slash = target.path.find_last_of('/');
+                auto name = target.path.substr(slash + 1);
+                load_directory(slash ? target.path.substr(0, slash) : "/", Route::Open, -1, name);
+                auto reveal = std::make_unique<FileItem>();
+                reveal->full_path = target.path;
+                reveal->version = target.version;
+                request_->reveal = std::move(reveal);
+            }
+            list_->set_focus();
+        });
+}
+
 void SzponterWindow::open_item(const FileItem &item) {
     if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (in_trash()) return prompt_trash_action(false);
@@ -2566,8 +2603,9 @@ void SzponterWindow::open_item(const FileItem &item) {
         return;
     }
     if (item.type == FileType::Directory) {
+        if (item.is_symlink) return locate_link(item, true);
         navigate_to(item.full_path);
-        if (request_ && !item.is_symlink) {
+        if (request_) {
             request_->identity = item.version;
             request_->opened = true;
         }
@@ -2904,6 +2942,13 @@ bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) 
     return true;
 }
 
+void SzponterWindow::update_link_preview() {
+    link_mode_->set_text(absolute_link_ ? "Absolute" : "Relative");
+    link_text_ = absolute_link_ ? edit_target_.path : edit_target_.path.substr(edit_target_.path.find_last_of('/') + 1);
+    link_preview_->set_entries(wrapped_rows({"Target: " + link_text_}, link_preview_->bounds().width - ui_px(32)));
+    link_preview_->restore_selection(0);
+}
+
 void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) {
     if (recursive_ || request_ || unavailable_ || pending_created_.filesystem || current_path_.empty() || protected_path(current_path_) ||
         dialog_->is_visible() || chooser_->is_visible() || executor_.active() || waiting_) return;
@@ -2924,10 +2969,14 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
         rename_batch_ = std::move(batch);
         edit_target_ = {current_path_, navigation_, {}, directory_};
         if (text.empty()) text = "Dokument {001}{ext}";
-    } else if (mode == NameEdit::Rename) {
+    } else if (mode == NameEdit::Rename || mode == NameEdit::Link) {
         FileItem item;
         if (!selected_item(item) || protected_path(item.full_path) || !capture_selection(item, edit_target_)) return;
-        text = item.name;
+        if (mode == NameEdit::Link) {
+            if (item.is_symlink || (!S_ISDIR(item.mode) && !S_ISREG(item.mode))) return;
+            absolute_link_ = false;
+            text = "Link to " + item.name;
+        } else text = item.name;
     } else {
         if (!directory_.filesystem) return paste_status("Cannot verify this folder on this filesystem.");
         edit_target_ = {current_path_, navigation_, {}, directory_};
@@ -2998,15 +3047,25 @@ void SzponterWindow::finish_name_edit() {
         if (type == FileType::DesktopApp || type == FileType::Image)
             return paste_status("Choose a text document name, for example Notes.txt.");
     }
-    auto operation = mode == NameEdit::Folder ? Operation::CreateDirectory : Operation::CreateDocument;
+    auto operation = mode == NameEdit::Link ? Operation::CreateLink :
+                     mode == NameEdit::Folder ? Operation::CreateDirectory : Operation::CreateDocument;
     cancel_open();
-    FileOperations::Request request{operation, {}, edit_target_.path, {}, edit_target_.directory};
+    FileOperations::Request request{operation, {}, current_path_, {}, edit_target_.directory};
+    if (mode == NameEdit::Link) {
+        request.source = edit_target_.path;
+        request.version = edit_target_.source;
+        request.link_text = link_text_;
+    }
     request.name = name;
-    start_operation(std::move(request), [this, mode, name, target = edit_target_, id = open_id_](auto result, auto, bool current) {
-        const bool same_view = !request_ && target.navigation == navigation_ && target.path == current_path_ &&
+    start_operation(std::move(request), [this, mode, name, target = edit_target_, folder = current_path_, id = open_id_](auto result, auto, bool current) {
+        const bool same_view = !request_ && target.navigation == navigation_ && folder == current_path_ &&
                                same_object(target.directory, directory_);
         if (!result.published) {
             if (!same_view || operation_request_ != request_serial_) return;
+            if (mode == NameEdit::Link) {
+                if (result.skipped && !result.cleanup_failed) return paste_status("Link creation skipped.");
+                return paste_status(result.detail);
+            }
             if (current && result.error != ECANCELED) begin_name_edit(mode, name);
             return paste_status(result.error == EEXIST ? "Name already exists. Choose another name." : result.detail);
         }
@@ -3014,7 +3073,7 @@ void SzponterWindow::finish_name_edit() {
         if (result.sync_failed) message = "Created; durability uncertain: " + result.detail;
         else if (!result.ok) message = "Created; cannot verify new item: " + result.detail;
         if (!current || !same_view) {
-            if (!message.empty()) paste_status(message + " (" + target.path + ")");
+            if (!message.empty()) paste_status(message + " (" + folder + ")");
             return;
         }
         refresh_operation(message, result.created.filesystem ? result.published_name : "", result.created);
@@ -3083,6 +3142,8 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::CreateDocument ? "New document" :
+                       operation == Operation::CreateLink ? "Create link" :
+                       operation == Operation::LocateLink ? "Locate target" :
                        operation == Operation::PreviewRename ? "Podgląd nazw" :
                        operation == Operation::BatchRename ? "Zmiana nazw" :
                        operation == Operation::Rename ? "Rename" :
@@ -3595,6 +3656,13 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         if (!trash) {
             add(&open_action_);
             add(open_with_btn_.get());
+            FileItem entry;
+            if (selected_item(entry)) {
+                create_link_.set_enabled(!executor_.active());
+                locate_target_.set_enabled(!executor_.active());
+                if (entry.is_symlink) add(&locate_target_);
+                else if (writable_view && (S_ISDIR(entry.mode) || S_ISREG(entry.mode))) add(&create_link_);
+            }
         } else if (context) add(restore_btn_.get());
         if (context) {
             add(copy_btn_.get());
@@ -3686,11 +3754,21 @@ void SzponterWindow::layout_controls() {
     if (normal) group(true, {copy_btn_, cut_btn_, paste_btn_, rename_btn_, trash_btn_});
     else group(true, {copy_btn_});
     group(true, {undo_btn_});
+    bool linking = name_edit_ == NameEdit::Link;
+    link_mode_->set_visible(linking);
+    link_preview_->set_visible(linking);
     if (editing_name()) {
         int btn = std::min(ui_px(96), (w-2*gap)/3);
         new_folder_name_->set_bounds({pad, y, w-2*(btn+gap), row});
         create_folder_btn_->set_bounds({right-2*btn-gap, y, btn, row});
         cancel_folder_btn_->set_bounds({right-btn, y, btn, row});
+        if (linking) {
+            y += step;
+            link_mode_->set_bounds({pad, y, btn, row});
+            link_preview_->set_bounds({pad+btn+gap, y, w-btn-gap, row+ui_px(20)});
+            update_link_preview();
+            y += ui_px(20);
+        }
     }
     y += row + pad;
     dividers_.push_back({pad, y-gap, w, 1});
@@ -3735,6 +3813,9 @@ void SzponterWindow::on_paint(Painter &painter) {
                "Looking up applications…  Esc to cancel";
     } else if (!error_.empty()) {
         text = error_;
+    } else if (name_edit_ == NameEdit::Link) {
+        text = absolute_link_ ? "Absolute path · Click Absolute to switch to relative" :
+                                "Relative path · Click Relative to switch to absolute";
     } else if (name_edit_ == NameEdit::BatchRename) {
         text = "{name} nazwa bez rozszerzenia · {001} numer od 001, {5} od 5 · {ext} zachowaj rozszerzenie z kropką";
     } else if (recursive_) {
