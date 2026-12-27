@@ -650,6 +650,14 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     delay_button_ = controls_.back();
     button("Loop off", [this] { toggle_loop(); });
     loop_button_ = controls_.back();
+    button("Forward", [this] {
+        playback_forward_ = !playback_forward_;
+        direction_button_->set_text(playback_forward_ ? "Forward" : "Reverse");
+    });
+    direction_button_ = controls_.back();
+    button("Defaults…", [this] { show_defaults(); });
+    defaults_button_ = controls_.back();
+    read_defaults();
     button("Collections", [this] { browse_collections(); });
     button("Save list", [this] { stop_slides(); save_collection(false); });
     button("Resume", [this] {
@@ -2987,7 +2995,13 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     doc->position = position;
     doc->mode = mode;
     doc->remaining = remaining;
-    if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_) view_ = {};
+    if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_) {
+        view_ = {};
+        if (!owner && mode != OpenMode::Recover) {
+            view_.fit = defaults_.values.fit;
+            view_.zoom = defaults_.values.zoom;
+        }
+    }
     view_.history = {};
     view_.pan_x = view_.pan_y = 0;
     if (mode == OpenMode::Inspect) {
@@ -3507,8 +3521,102 @@ void ImageViewerWindow::toggle_slides() {
     update();
 }
 
+void ImageViewerWindow::apply_defaults() {
+    const auto &p = defaults_.values;
+    // With an empty canvas the zoom buttons configure the next saved view.
+    // Never replace an open document's presentation or pending render.
+    if (!current_ && !loading_) {
+        view_.fit = painted_.fit = p.fit;
+        view_.zoom = painted_.zoom = p.zoom;
+    }
+    slide_seconds_ = p.seconds;
+    loop_slides_ = p.loop;
+    playback_forward_ = p.forward;
+    delay_button_->set_text("Delay " + std::to_string(slide_seconds_) + "s");
+    loop_button_->set_text(loop_slides_ ? "Loop on" : "Loop off");
+    direction_button_->set_text(playback_forward_ ? "Forward" : "Reverse");
+    if (slide_timer_) {
+        cancel_slide_timer();
+        awaiting_paint_ = true;
+    }
+}
+
+void ImageViewerWindow::read_defaults() {
+    ProfileRead state;
+    auto loaded = ProfileIO::read_profile<ViewerProfile>(ViewerProfile::name(), defaults_, ViewerProfile::load, &state);
+    if (state == ProfileRead::Unreadable || state == ProfileRead::Conflict) {
+        defaults_error_ = "Cannot read viewer preferences · Defaults to retry";
+    } else if (loaded.damaged) {
+        defaults_.version = loaded.version;
+        defaults_.damaged = true;
+        defaults_error_ = "Invalid viewer preferences · Defaults to review";
+    } else {
+        defaults_ = loaded;
+        defaults_error_.clear();
+        apply_defaults();
+    }
+    defaults_button_->set_text(defaults_error_.empty() ? "Defaults…" : "Defaults !");
+}
+
+void ImageViewerWindow::show_defaults() {
+    if (defaults_busy_ || refresh_blocked() || !worker_available()) return;
+    stop_slides();
+    auto reload = [this] {
+        read_defaults();
+        if (defaults_error_.empty()) notice_ = "Reloaded defaults: " + defaults_.values.describe();
+        update();
+    };
+    auto reset = [this] { save_defaults({}, true); };
+    if (defaults_.damaged) {
+        confirm_->present("Invalid viewer preferences", "Reload or replace the damaged profile with system defaults?\n" +
+                          ViewerPreferences{}.describe(), "Reload", reload, "Reset", reset);
+        return;
+    }
+    if (!defaults_error_.empty()) {
+        confirm_->present("Viewer defaults", defaults_error_ + "\nReload the account settings before saving.",
+                          "Reload", reload);
+        return;
+    }
+    ViewerPreferences desired{view_.fit, view_.fit ? 1.f : view_.zoom, slide_seconds_, loop_slides_, playback_forward_};
+    confirm_->present("Defaults for new images", "Saved: " + defaults_.values.describe() +
+                      "\nCurrent: " + desired.describe() + "\nSystem: " + ViewerPreferences{}.describe(),
+                      "Save current", [this, desired] { save_defaults(desired, false); }, "Reset", reset);
+}
+
+void ImageViewerWindow::save_defaults(ViewerPreferences desired, bool reset) {
+    struct Save {
+        ViewerProfile published;
+        ProfileSave result{ProfileSave::Failed};
+        std::string error;
+    };
+    auto task = std::make_shared<Save>();
+    defaults_busy_ = true;
+    defaults_button_->set_text("Saving…");
+    dispatch([task, base = defaults_, desired, reset] {
+        task->result = base.save(desired, reset, task->published, task->error);
+        return 0;
+    }, [this, task, reset](int error) {
+        defaults_busy_ = false;
+        defaults_error_.clear();
+        if (!error && (task->result == ProfileSave::Saved || task->result == ProfileSave::PublishedUnsynced)) {
+            defaults_ = task->published;
+            if (reset) apply_defaults();
+            if (task->result == ProfileSave::Saved) notice_ = "Saved defaults: " + defaults_.values.describe();
+            else defaults_error_ = "Defaults published but storage sync failed";
+        } else if (error || task->result == ProfileSave::Indeterminate) {
+            defaults_error_ = "Viewer defaults publication unconfirmed";
+        } else defaults_error_ = task->error.empty() ? "Could not save viewer defaults" : task->error;
+        if (!defaults_error_.empty()) {
+            closing_ = false;
+            defaults_error_ += " · Defaults to reload";
+        }
+        defaults_button_->set_text(defaults_error_.empty() ? "Defaults…" : "Defaults !");
+        update();
+    });
+}
+
 void ImageViewerWindow::change_delay() {
-    constexpr int delays[] = {1, 2, 3, 5, 10, 15, 30, 60};
+    const auto &delays = ViewerPreferences::delays;
     auto next = std::upper_bound(std::begin(delays), std::end(delays), slide_seconds_);
     slide_seconds_ = next == std::end(delays) ? delays[0] : *next;
     delay_button_->set_text("Delay " + std::to_string(slide_seconds_) + "s");
@@ -4330,6 +4438,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     if (caption.empty() && checking_png_) caption = "Checking PNG recovery…";
     if (caption.empty() && png_count_ && notice_.empty()) caption = "Interrupted PNG export · open PNG log to recover";
     if (caption.empty() && profile_busy_) caption = "Processing saved collection…";
+    if (caption.empty()) caption = defaults_error_;
     if (caption.empty()) caption = notice_;
     if (caption.empty() && !problems_.empty()) {
         caption = problems_.count(current_->position) ? "Source changed or unavailable; F5 to review" :
@@ -4371,7 +4480,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
         awaiting_paint_ = false;
         slide_timer_ = Application::instance()->set_timeout(slide_seconds_ * 1000, [this] {
             slide_timer_ = 0;
-            step_slide(true, false);
+            step_slide(playback_forward_, false);
         });
     }
     painter.draw_rect({x - 1, y - 1, surface.width() + 2, surface.height() + 2}, theme.surface_border());

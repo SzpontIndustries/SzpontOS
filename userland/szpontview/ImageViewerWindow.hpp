@@ -2,6 +2,7 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include "PngExport.hpp"
+#include "ViewerPreferences.hpp"
 #include <array>
 #include <atomic>
 #include <string>
@@ -358,6 +359,14 @@ private:
     enum class Playback { Stopped, Playing, Paused } playback_{Playback::Stopped};
     SzpontUI::TimerId slide_timer_{};
     std::shared_ptr<SzpontUI::Button> play_button_, delay_button_, loop_button_;
+    std::shared_ptr<SzpontUI::Button> direction_button_, defaults_button_;
+    ViewerProfile defaults_;
+    std::string defaults_error_;
+    bool defaults_busy_{}, playback_forward_{true};
+    void read_defaults();
+    void show_defaults();
+    void save_defaults(ViewerPreferences desired, bool reset);
+    void apply_defaults();
     int slide_seconds_{5};
     size_t slide_errors_{};
     bool loop_slides_{}, slide_forward_{true}, awaiting_paint_{}, slide_manual_{};
