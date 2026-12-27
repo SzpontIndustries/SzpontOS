@@ -55,6 +55,56 @@ class SettingsJournal {
         return false;
     }
 
+    // Stream even oversized, malformed logs without trusting their length fields.
+    static bool archive(const char *source, const std::string &dest, const file_version_t &expected) {
+        int in = open(source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (in < 0) return false;
+        struct stat st{};
+        file_version_t v{};
+        bool ok = !fstat(in, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+                  !(st.st_mode & 0022) && !fversion(in, &v) && session_same_object(&v, &expected) &&
+                  v.changes == expected.changes && st.st_size >= 0;
+        int out = ok ? open(dest.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : -1;
+        if (out < 0) { close(in); return false; }
+        char buffer[8192];
+        for (off_t left = st.st_size; ok && left;) {
+            ssize_t n = read(in, buffer, std::min<off_t>(left, sizeof(buffer)));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { ok = false; break; }
+            for (ssize_t pos = 0; pos < n;) {
+                ssize_t written = write(out, buffer + pos, n - pos);
+                if (written < 0 && errno == EINTR) continue;
+                if (written <= 0) { ok = false; break; }
+                pos += written;
+            }
+            left -= n;
+        }
+        if (close(in) || fsync(out)) ok = false;
+        return !close(out) && ok;
+    }
+
+    settings_result quarantine(const char *dir, const settings_plan_t &plan, std::string &location) {
+        std::string folder = std::string(dir) + "/.recovery-XXXXXX";
+        if (!mkdtemp(folder.data())) return SETTINGS_IO;
+        location = folder;
+        for (int i = 0; i < 3; ++i) {
+            if (!plan.artifacts[i].filesystem) continue;
+            const char *name = settings_artifact(&journal_, i);
+            if (!archive(name, folder + strrchr(name, '/'), plan.artifacts[i])) return SETTINGS_IO;
+        }
+        // Persist the complete set and its directory entry before retiring any
+        // source. Remove active first so a crash cannot expose it for rollback.
+        if (!settings_sync_directory(folder.c_str()) || !settings_sync(folder.c_str()) ||
+            !settings_unchanged(&journal_, &plan)) return SETTINGS_IO;
+        for (int i = 0; i < 3; ++i) {
+            if (!plan.artifacts[i].filesystem) continue;
+            const char *name = settings_artifact(&journal_, i);
+            if (szpont_publish_file(name, nullptr, 0, &plan.artifacts[i], nullptr) || !settings_sync(name))
+                return SETTINGS_IO;
+        }
+        return SETTINGS_QUARANTINED;
+    }
+
     // Publishers expose the staged version before rename, sometimes after
     // closing the write-only fd. Locate that exact sibling under their lock.
     bool witness(const FileSnapshot &file, size_t index, size_t offset) {
@@ -83,6 +133,76 @@ class SettingsJournal {
     }
 
 public:
+    enum class Action { Status, Recover, Quarantine };
+    struct Report {
+        settings_result state = SETTINGS_IO;
+        std::array<settings_file_state, SETTINGS_COUNT> files{};
+        std::array<std::string, SETTINGS_COUNT> paths;
+        std::string location;
+    };
+
+    static const char *message(settings_result result) {
+        switch (result) {
+        case SETTINGS_OK: return "No pending settings journal.";
+        case SETTINGS_ACTIVE: return "Interrupted settings save. Run szpontsettings --recover.";
+        case SETTINGS_COMMITTED: return "Settings committed. Run szpontsettings --recover to finish cleanup.";
+        case SETTINGS_ROLLED_BACK: return "Interrupted settings save rolled back.";
+        case SETTINGS_CONFLICT: return "Recovery conflict. Newer settings were kept.";
+        case SETTINGS_BUSY: return "Settings busy. Retry after the other save finishes.";
+        case SETTINGS_INVALID: return "Invalid settings journal. Recovery data retained. Run szpontsettings --status.";
+        case SETTINGS_PENDING: return "Restart Settings to recover the previous save.";
+        case SETTINGS_OWNER: return "Unsafe settings owner or permissions. Access refused.";
+        case SETTINGS_QUARANTINED: return "Journal quarantined. Current settings were kept.";
+        default: return IoError;
+        }
+    }
+
+    settings_result inspect(Action action, Report &report) {
+        char dir[256];
+        const char *home = getenv("HOME");
+        if (getuid() != geteuid() || getgid() != getegid()) return report.state = SETTINGS_OWNER;
+        settings_plan_t plan{};
+        if (session_profile_path(home, dir, 0)) {
+            if (errno != ENOENT) return report.state = errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
+            report.state = SETTINGS_OK;
+            snprintf(dir, sizeof(dir), "%s/.config/szpontos", home);
+        } else {
+            report.state = settings_begin(&journal_, dir, home, &plan);
+        }
+        auto result = report.state;
+        if (result == SETTINGS_BUSY || ((result == SETTINGS_OWNER || result == SETTINGS_IO) && !plan.count)) {
+            free(plan.log.bytes);
+            return result;
+        }
+        // A console login may have suppressed the account's XDG selector.
+        char selector[221];
+        bool selected = !settings_read_config(home, dir, selector);
+        const char *xdg = *selector ? selector : getenv("XDG_CONFIG_HOME");
+        std::string root = xdg && *xdg ? xdg : std::string(home) + "/.config";
+        for (int i = 0; i < SETTINGS_COUNT; ++i) {
+            auto &path = report.paths[i];
+            auto &state = report.files[i];
+            state = plan.states[i];
+            if (plan.count && plan.paths[i][0]) path = plan.paths[i];
+            else if (i == 2 || i == SETTINGS_XDG) path = std::string(dir) + settings_suffix[i];
+            else path = root + settings_suffix[i];
+            if (state != SETTINGS_UNKNOWN) continue;
+            struct stat st{};
+            if (i == SETTINGS_XDG && !selected) state = SETTINGS_UNREADABLE;
+            else if (i != 2 && i != SETTINGS_XDG && (!selected || !settings_config_root(home,
+                    path.substr(0, path.rfind('/')).c_str(), SETTINGS_OPTIONAL))) state = SETTINGS_UNREADABLE;
+            else if (lstat(path.c_str(), &st)) state = errno == ENOENT ? SETTINGS_ABSENT : SETTINGS_UNREADABLE;
+            else if (st.st_uid != geteuid() || !S_ISREG(st.st_mode)) state = SETTINGS_FOREIGN;
+            else state = SETTINGS_PRESENT;
+        }
+        if (action == Action::Recover) result = settings_replay(&journal_, &plan, result);
+        if (action == Action::Quarantine && result == SETTINGS_INVALID)
+            result = quarantine(dir, plan, report.location);
+        if (result == SETTINGS_OK && !selected) result = SETTINGS_IO;
+        free(plan.log.bytes);
+        return result;
+    }
+
     const char *error{}, *notice{};
     SettingsJournal() { journal_.lock = -1; }
     SettingsJournal(const SettingsJournal &) = delete;
@@ -95,19 +215,15 @@ public:
 
     bool begin(bool startup, const std::string &ui, const std::string &defaults) {
         char dir[256];
-        if (session_profile_path(getenv("HOME"), dir, 1)) return fail();
+        if (getuid() != geteuid() || getgid() != getegid()) return fail(message(SETTINGS_OWNER));
+        if (session_profile_path(getenv("HOME"), dir, 1)) return fail(message(errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO));
         auto root = ui.substr(0, ui.rfind('/'));
         paths_ = {ui + "/appearance.conf", ui + "/terminal.conf", std::string(dir) + "/session.conf", defaults,
                   root + "/user-dirs.dirs", std::string(dir) + "/.settings.xdg"};
-        switch (settings_begin(&journal_, dir, getenv("HOME"), startup)) {
-        case SETTINGS_OK: return true;
-        case SETTINGS_ROLLED_BACK: notice = "Interrupted settings save rolled back."; return true;
-        case SETTINGS_CONFLICT: notice = "Recovery conflict. Newer settings were kept."; return true;
-        case SETTINGS_BUSY: return fail("Settings busy. Retry after the other save finishes.");
-        case SETTINGS_INVALID: return fail("Invalid settings journal. Recovery data retained.");
-        case SETTINGS_PENDING: return fail("Restart Settings to recover the previous save.");
-        default: return fail();
-        }
+        auto result = settings_open_profile(&journal_, dir, getenv("HOME"), startup);
+        if (result > SETTINGS_CONFLICT) return fail(message(result));
+        if (result != SETTINGS_OK) notice = message(result);
+        return true;
     }
 
     const std::string &path(size_t index) const { return paths_[index]; }

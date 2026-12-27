@@ -89,13 +89,16 @@ static inline int settings_parent(const char *path, char dir[256]) {
     return 1;
 }
 
-static inline int settings_sync(const char *path) {
-    char dir[256];
-    if (!settings_parent(path, dir)) return 0;
+static inline int settings_sync_directory(const char *dir) {
     int fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return 0;
     int ok = !fsync(fd);
     return !close(fd) && ok;
+}
+
+static inline int settings_sync(const char *path) {
+    char dir[256];
+    return settings_parent(path, dir) && settings_sync_directory(dir);
 }
 
 typedef int (*settings_before_publish_t)(void *, const file_version_t *);
@@ -166,8 +169,14 @@ typedef struct {
     file_version_t base, published;
 } settings_record_t;
 
-/* Decode the entire log before touching any destination. Integers are
- * little endian on x86_64 and records need not be naturally aligned. */
+static const char *const settings_suffix[SETTINGS_COUNT] = {
+    "/szpontos/appearance.conf", "/szpontos/terminal.conf", "/session.conf",
+    "/szpontos-mimeapps.list", "/user-dirs.dirs", "/.settings.xdg"
+};
+
+/* Decode the entire log before touching any destination. Return the record
+ * count, zero for corruption, -1 for inaccessible paths or -2 for a foreign UID.
+ * Integers are little endian and records need not be naturally aligned. */
 static inline int settings_decode(const settings_snapshot_t *log, const char *home, const char *dir,
                                   settings_record_t files[SETTINGS_COUNT], char paths[SETTINGS_COUNT][256]) {
     const char *p = log->bytes;
@@ -176,12 +185,11 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
     if (left < 24) return 0;
     int legacy = !memcmp(p, "SZPSET01", 8);
     if (!legacy && memcmp(p, "SZPSET02", 8)) return 0;
-    const char *suffix[] = {"/szpontos/appearance.conf", "/szpontos/terminal.conf", "/session.conf",
-                            "/szpontos-mimeapps.list", "/user-dirs.dirs", "/.settings.xdg"};
     char root[256] = {0};
     memcpy(&uid, p + 8, 8);
     memcpy(&checksum, p + left - 8, 8);
-    if (uid != geteuid() || checksum != settings_hash(p, left - 8)) return 0;
+    if (checksum != settings_hash(p, left - 8)) return 0;
+    if (uid != geteuid()) return -2;
     p += 16;
     left -= 24;
     unsigned count = 0, seen = 0;
@@ -193,9 +201,9 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
         if (i >= (legacy ? SETTINGS_LEGACY_COUNT : SETTINGS_COUNT) || (seen & (1u << i)) || h[3] > 0777 || size > SETTINGS_MAX ||
             len >= 256 || len + size > left - sizeof(h) || !h[8] ||
             (!h[4] && (size || h[3] || h[5] || h[6] || h[7]))) return 0;
-        size_t tail = strlen(suffix[i]);
+        size_t tail = strlen(settings_suffix[i]);
         const char *name = p + sizeof(h);
-        if (len <= tail || memchr(name, 0, len) || memcmp(name + len - tail, suffix[i], tail)) return 0;
+        if (len <= tail || memchr(name, 0, len) || memcmp(name + len - tail, settings_suffix[i], tail)) return 0;
         memcpy(paths[i], name, len);
         paths[i][len - tail] = 0;
         if (i == 2 || i == SETTINGS_XDG) {
@@ -203,13 +211,13 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
         } else {
             if (*root && strcmp(root, paths[i])) return 0;
             strcpy(root, paths[i]);
-            if (!settings_config_root(home, root, SETTINGS_EXISTING)) return 0;
+            if (!settings_config_root(home, root, SETTINGS_EXISTING)) return -1;
             if (i < 2) {
                 char ui[256];
-                if (!settings_config_root(home, strcat(strcpy(ui, root), "/szpontos"), SETTINGS_EXISTING)) return 0;
+                if (!settings_config_root(home, strcat(strcpy(ui, root), "/szpontos"), SETTINGS_EXISTING)) return -1;
             }
         }
-        strcpy(paths[i] + len - tail, suffix[i]);
+        strcpy(paths[i] + len - tail, settings_suffix[i]);
         seen |= 1u << i;
         settings_record_t *r = &files[count++];
         file_version_t base = {h[4], h[5], h[6], h[7]}, staged = {h[8], h[9], h[10], h[11]};
@@ -229,9 +237,34 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
     return count;
 }
 
-static inline int settings_undo(const settings_record_t *r, const settings_witness_t *w, int *conflict) {
+enum settings_result { SETTINGS_OK, SETTINGS_ROLLED_BACK, SETTINGS_CONFLICT, SETTINGS_BUSY,
+                       SETTINGS_INVALID, SETTINGS_PENDING, SETTINGS_IO, SETTINGS_OWNER,
+                       SETTINGS_ACTIVE, SETTINGS_COMMITTED, SETTINGS_QUARANTINED };
+enum settings_file_state { SETTINGS_UNKNOWN, SETTINGS_BASE, SETTINGS_PUBLISHED, SETTINGS_CHANGED,
+                           SETTINGS_PRESENT, SETTINGS_ABSENT, SETTINGS_UNREADABLE, SETTINGS_FOREIGN };
+
+/* Records borrow their payloads from log. Inspection never publishes or removes
+ * anything; keep the profile lock until the plan has been consumed. */
+typedef struct {
+    settings_snapshot_t log;
+    file_version_t artifacts[3]; /* active, committed, proof */
+    settings_record_t files[SETTINGS_COUNT];
+    file_version_t versions[SETTINGS_COUNT];
+    enum settings_file_state states[SETTINGS_COUNT];
+    char paths[SETTINGS_COUNT][256];
+    settings_proof_t proof;
+    int count, witnessed;
+} settings_plan_t;
+
+static inline enum settings_file_state settings_probe(const settings_record_t *r, const settings_witness_t *w,
+                                                      file_version_t *version) {
     settings_snapshot_t now;
-    if (!settings_capture(r->path, SETTINGS_MAX, &now)) return 0;
+    if (!settings_capture(r->path, SETTINGS_MAX, &now)) return SETTINGS_UNREADABLE;
+    *version = now.version;
+    if (now.bytes && now.st.st_uid != geteuid()) {
+        free(now.bytes);
+        return SETTINGS_FOREIGN;
+    }
     int exact = session_same_object(&now.version, &r->published) && now.version.changes == r->published.changes;
     int published = exact;
     if (w) {
@@ -242,48 +275,94 @@ static inline int settings_undo(const settings_record_t *r, const settings_witne
                     w->size == (uint64_t)now.st.st_size && w->mode == (now.st.st_mode & 0777) &&
                     w->content == settings_hash(now.bytes, w->size);
     }
-    if (!published && (!!now.bytes != !!r->base.filesystem ||
-        (now.bytes && ((uint64_t)now.st.st_size != r->size || (now.st.st_mode & 0777) != r->mode ||
-                       memcmp(now.bytes, r->data, r->size))))) *conflict = 1;
+    int base = !!now.bytes == !!r->base.filesystem &&
+        (!now.bytes || ((uint64_t)now.st.st_size == r->size && (now.st.st_mode & 0777) == r->mode &&
+                        !memcmp(now.bytes, r->data, r->size)));
     free(now.bytes);
-    return published ? settings_restore(r->path, r->data, r->size, r->mode, !!r->base.filesystem, &now.version)
-                     : settings_sync(r->path);
+    return published ? SETTINGS_PUBLISHED : base ? SETTINGS_BASE : SETTINGS_CHANGED;
 }
 
-enum settings_result { SETTINGS_OK, SETTINGS_ROLLED_BACK, SETTINGS_CONFLICT, SETTINGS_BUSY,
-                       SETTINGS_INVALID, SETTINGS_PENDING, SETTINGS_IO };
+static inline const char *settings_artifact(const settings_journal_t *j, int i) {
+    return i == 0 ? j->active : i == 1 ? j->committed : j->proof;
+}
 
-static inline enum settings_result settings_replay(settings_journal_t *j, const settings_snapshot_t *log,
-                                                   int committed, const char *home, const char *dir) {
-    settings_record_t files[SETTINGS_COUNT];
-    char paths[SETTINGS_COUNT][256];
-    int count = settings_decode(log, home, dir, files, paths);
+static inline int settings_unchanged(const settings_journal_t *j, const settings_plan_t *p) {
+    for (int i = 0; i < 3; ++i)
+        if (!settings_matches(settings_artifact(j, i), &p->artifacts[i])) return 0;
+    return 1;
+}
+
+static inline enum settings_result settings_inspect(settings_journal_t *j, const char *dir,
+                                                     const char *home, settings_plan_t *p) {
+    const off_t limit = SETTINGS_COUNT * SETTINGS_MAX + 4096;
+    int oversized = 0;
+    for (int i = 0; i < 3; ++i) {
+        const char *name = settings_artifact(j, i);
+        struct stat st;
+        if (szpont_lversion(name, &p->artifacts[i])) {
+            if (errno != ENOENT) return SETTINGS_IO;
+            continue;
+        }
+        if (lstat(name, &st)) return SETTINGS_IO;
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022)) return SETTINGS_OWNER;
+        if (i < 2 && st.st_size > limit) oversized = 1;
+        if (i == 2 && st.st_size > (off_t)sizeof(p->proof) && p->artifacts[0].filesystem) oversized = 1;
+    }
+    int active = !!p->artifacts[0].filesystem, committed = !!p->artifacts[1].filesystem;
+    if (!active && !committed) return SETTINGS_OK;
+    if (oversized || (active && committed)) return SETTINGS_INVALID;
+    settings_snapshot_t *log = &p->log;
+    if (!settings_capture(settings_artifact(j, committed), limit, log) || !log->bytes ||
+        !settings_unchanged(j, p)) return SETTINGS_IO;
+    int count = settings_decode(log, home, dir, p->files, p->paths);
+    if (count == -2) return SETTINGS_OWNER;
+    if (count < 0) return SETTINGS_IO;
     if (!count) return SETTINGS_INVALID;
-    j->version = log->version;
-    if (committed) return settings_sync(j->committed) && settings_remove(j, j->committed) ? SETTINGS_OK : SETTINGS_IO;
+    if (committed) { p->count = count; return SETTINGS_COMMITTED; }
     settings_snapshot_t side;
-    settings_proof_t proof;
-    if (!settings_capture(j->proof, sizeof(proof), &side)) return SETTINGS_INVALID;
-    int witnessed = side.bytes != NULL;
-    if (!witnessed && !memcmp(log->bytes, "SZPSET02", 8)) return SETTINGS_INVALID;
-    if (witnessed) {
+    if (!settings_capture(j->proof, sizeof(p->proof), &side)) return SETTINGS_IO;
+    p->witnessed = side.bytes != NULL;
+    if (!p->witnessed && !memcmp(log->bytes, "SZPSET02", 8)) return SETTINGS_INVALID;
+    if (p->witnessed) {
         size_t slots = !memcmp(log->bytes, "SZPSET01", 8) ? SETTINGS_LEGACY_COUNT : SETTINGS_COUNT;
         size_t bytes = slots * sizeof(settings_witness_t);
-        int valid = side.st.st_size == (off_t)(bytes + sizeof(proof.checksum)) && side.st.st_uid == geteuid();
+        int valid = side.st.st_size == (off_t)(bytes + sizeof(p->proof.checksum)) && side.st.st_uid == geteuid();
         if (valid) {
-            memcpy(proof.files, side.bytes, bytes);
-            memcpy(&proof.checksum, side.bytes + bytes, sizeof(proof.checksum));
-            valid = proof.checksum == settings_hash(side.bytes, bytes);
+            memcpy(p->proof.files, side.bytes, bytes);
+            memcpy(&p->proof.checksum, side.bytes + bytes, sizeof(p->proof.checksum));
+            valid = p->proof.checksum == settings_hash(side.bytes, bytes);
         }
         free(side.bytes);
         if (!valid) return SETTINGS_INVALID;
         for (int i = 0; i < count; ++i)
-            if (proof.files[files[i].index].record != files[i].record) return SETTINGS_INVALID;
+            if (p->proof.files[p->files[i].index].record != p->files[i].record) return SETTINGS_INVALID;
     }
+    p->count = count;
+    for (int i = 0; i < count; ++i) {
+        const settings_record_t *r = &p->files[i];
+        unsigned k = r->index;
+        p->states[k] = settings_probe(r, p->witnessed ? &p->proof.files[k] : NULL, &p->versions[k]);
+        if (p->states[k] == SETTINGS_FOREIGN) return SETTINGS_OWNER;
+        if (p->states[k] == SETTINGS_UNREADABLE) return SETTINGS_IO;
+    }
+    return SETTINGS_ACTIVE;
+}
+
+static inline enum settings_result settings_replay(settings_journal_t *j, const settings_plan_t *p,
+                                                   enum settings_result state) {
+    if (state != SETTINGS_ACTIVE && state != SETTINGS_COMMITTED) return state;
+    if (!settings_unchanged(j, p)) return SETTINGS_IO;
+    j->version = p->log.version;
+    if (state == SETTINGS_COMMITTED)
+        return settings_sync(j->committed) && settings_remove(j, j->committed) ? SETTINGS_OK : SETTINGS_IO;
     int conflict = 0;
-    while (count) {
-        const settings_record_t *r = &files[--count];
-        if (!settings_undo(r, witnessed ? &proof.files[r->index] : NULL, &conflict)) return SETTINGS_IO;
+    for (int i = p->count - 1; i >= 0; --i) {
+        const settings_record_t *r = &p->files[i];
+        unsigned k = r->index;
+        if (p->states[k] == SETTINGS_CHANGED) conflict = 1;
+        if (p->states[k] == SETTINGS_PUBLISHED) {
+            if (!settings_restore(r->path, r->data, r->size, r->mode, !!r->base.filesystem, &p->versions[k])) return SETTINGS_IO;
+        } else if (!settings_sync(r->path)) return SETTINGS_IO;
     }
     if (!settings_remove(j, j->active)) return SETTINGS_IO;
     return conflict ? SETTINGS_CONFLICT : SETTINGS_ROLLED_BACK;
@@ -292,46 +371,52 @@ static inline enum settings_result settings_replay(settings_journal_t *j, const 
 /* The lock inode is permanent. The caller releases it after the first read,
  * including on error. Only a writer may create the profile directories. */
 static inline enum settings_result settings_begin(settings_journal_t *j, const char *dir,
-                                                  const char *home, int startup) {
+                                                  const char *home, settings_plan_t *plan) {
     char lock[256];
     struct stat st;
+    memset(plan, 0, sizeof(*plan));
+    if (getuid() != geteuid() || getgid() != getegid()) return SETTINGS_OWNER;
     if (strlen(dir) + sizeof("/.settings.committed") > sizeof(lock)) return SETTINGS_IO;
     strcat(strcpy(j->active, dir), "/.settings.journal");
     strcat(strcpy(j->committed, dir), "/.settings.committed");
     strcat(strcpy(j->proof, dir), "/.settings.proof");
     strcat(strcpy(lock, dir), "/.settings.lock");
     j->lock = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-    if (j->lock < 0 || fstat(j->lock, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid()) return SETTINGS_IO;
-    if (flock(j->lock, LOCK_EX | LOCK_NB)) return SETTINGS_BUSY;
-    settings_snapshot_t pending, done;
-    const off_t limit = SETTINGS_COUNT * SETTINGS_MAX + 4096;
-    if (!settings_capture(j->active, limit, &pending)) return SETTINGS_INVALID;
-    enum settings_result result = SETTINGS_INVALID;
-    if (settings_capture(j->committed, limit, &done)) {
-        if (!pending.bytes && !done.bytes) result = SETTINGS_OK;
-        else if (!pending.bytes || !done.bytes) {
-            const settings_snapshot_t *log = pending.bytes ? &pending : &done;
-            if (log->st.st_uid == geteuid() && !(log->st.st_mode & 0022))
-                result = startup ? settings_replay(j, log, !!done.bytes, home, dir) : SETTINGS_PENDING;
-        }
-        free(done.bytes);
-    }
-    free(pending.bytes);
+    if (j->lock < 0 || fstat(j->lock, &st)) return SETTINGS_IO;
+    if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022)) return SETTINGS_OWNER;
+    if (flock(j->lock, LOCK_EX | LOCK_NB)) return errno == EAGAIN ? SETTINGS_BUSY : SETTINGS_IO;
+    return settings_inspect(j, dir, home, plan);
+}
+
+static inline enum settings_result settings_open_profile(settings_journal_t *j, const char *dir,
+                                                         const char *home, int startup) {
+    settings_plan_t plan;
+    enum settings_result result = settings_begin(j, dir, home, &plan);
+    if (startup) result = settings_replay(j, &plan, result);
+    else if (result == SETTINGS_ACTIVE || result == SETTINGS_COMMITTED) result = SETTINGS_PENDING;
+    free(plan.log.bytes);
     return result;
 }
 
-static inline int settings_export_config(const char *home, const char *dir) {
+static inline int settings_read_config(const char *home, const char *dir, char root[221]) {
     char path[256];
     settings_snapshot_t s;
+    root[0] = 0;
     strcat(strcpy(path, dir), "/.settings.xdg");
     if (!settings_capture(path, 220, &s)) return -1;
     if (!s.bytes) return 0;
     s.bytes[s.st.st_size] = 0;
     int valid = s.st.st_uid == geteuid() && !(s.st.st_mode & 0022) &&
                 strlen(s.bytes) == (size_t)s.st.st_size && settings_config_root(home, s.bytes, SETTINGS_EXISTING);
-    int rc = valid ? setenv("XDG_CONFIG_HOME", s.bytes, 1) : -1;
+    if (valid) strcpy(root, s.bytes);
     free(s.bytes);
-    return rc;
+    return valid ? 0 : -1;
+}
+
+static inline int settings_export_config(const char *home, const char *dir) {
+    char root[221];
+    if (settings_read_config(home, dir, root)) return -1;
+    return *root ? setenv("XDG_CONFIG_HOME", root, 1) : 0;
 }
 
 static inline int settings_login(const char *home, int graphical) {
@@ -345,7 +430,7 @@ static inline int settings_login(const char *home, int graphical) {
     settings_journal_t j;
     memset(&j, 0, sizeof(j));
     j.lock = -1;
-    enum settings_result result = settings_begin(&j, dir, home, 1);
+    enum settings_result result = settings_open_profile(&j, dir, home, 1);
     if (result <= SETTINGS_CONFLICT && settings_export_config(home, dir)) result = SETTINGS_INVALID;
     int rc;
     if (result <= SETTINGS_CONFLICT) rc = load_account_session_settings(home);

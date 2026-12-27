@@ -3763,9 +3763,62 @@ private:
     bool login_dirty_{false};
 };
 
+const char *file_status(settings_file_state state) {
+    switch (state) {
+    case SETTINGS_BASE: return "original state";
+    case SETTINGS_PUBLISHED: return "published by interrupted save";
+    case SETTINGS_CHANGED: return "conflict: independent changes will be kept";
+    case SETTINGS_PRESENT: return "present";
+    case SETTINGS_ABSENT: return "absent";
+    case SETTINGS_FOREIGN: return "unsafe owner or file type";
+    case SETTINGS_UNREADABLE: return "cannot inspect";
+    default: return "unknown";
+    }
+}
+
+std::string console_path(std::string path) {
+    for (char &c : path) if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
+    return path;
+}
+
+int settings_console(int argc, char **argv) {
+    using Action = SettingsJournal::Action;
+    polish_ui = uses_polish(session_settings(1));
+    Action action;
+    if (argc == 2 && !strcmp(argv[1], "--status")) action = Action::Status;
+    else if (argc == 2 && !strcmp(argv[1], "--recover")) action = Action::Recover;
+    else if (argc == 3 && !strcmp(argv[1], "--quarantine") && !strcmp(argv[2], "--confirm"))
+        action = Action::Quarantine;
+    else {
+        puts("szpontsettings [--status | --recover | --quarantine --confirm]");
+        puts(tr("Quarantine archives a corrupt journal without restoring settings.").c_str());
+        return argc == 2 && !strcmp(argv[1], "--help") ? 0 : 2;
+    }
+
+    SettingsJournal::Report report;
+    auto result = SettingsJournal().inspect(action, report);
+    puts(tr(SettingsJournal::message(report.state)).c_str());
+    bool conflict = false;
+    for (int i = 0; i < SETTINGS_COUNT; ++i) {
+        if (report.paths[i].empty()) continue;
+        printf("  %s: %s\n", console_path(report.paths[i]).c_str(), tr(file_status(report.files[i])).c_str());
+        conflict |= report.files[i] == SETTINGS_CHANGED;
+    }
+    if (!report.location.empty()) printf("%s: %s\n", tr("Archive directory").c_str(), console_path(report.location).c_str());
+    if (result != report.state) puts(tr(SettingsJournal::message(result)).c_str());
+    if (result == SETTINGS_INVALID) {
+        puts(tr("Quarantine archives a corrupt journal without restoring settings.").c_str());
+        puts("szpontsettings --quarantine --confirm");
+    }
+    if (action == Action::Quarantine) return result == SETTINGS_QUARANTINED ? 0 : 1;
+    if (result == SETTINGS_CONFLICT || (action == Action::Status && conflict)) return 3;
+    return result == SETTINGS_OK || result == SETTINGS_ROLLED_BACK ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
+    if (argc > 1) return settings_console(argc, argv);
     SettingsJournal startup;
     bool ready = startup.begin(true, ProfileIO::profile_directory(), XdgRegistry::defaults_path());
     Application app(argc, argv);
