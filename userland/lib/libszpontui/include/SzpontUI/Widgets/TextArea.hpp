@@ -18,6 +18,8 @@ public:
     void set_text(std::string text);
     bool word_wrap() const { return wrap_; }
     void set_word_wrap(bool enabled);
+    bool line_numbers() const { return line_numbers_; }
+    void set_line_numbers(bool enabled);
     // Ctrl+[Shift+]Tab traverses focus while the editor owns Tab.
     enum class IndentMode { Disabled, Tabs, Spaces };
     void set_indent_mode(IndentMode mode, size_t spaces = 4, bool auto_indent = true);
@@ -115,6 +117,7 @@ private:
     size_t col_from(size_t start, size_t pos) const;
     int line_height() const;
     int column_width() const;
+    int gutter_width(int pitch) const;
     size_t visible_rows() const;
 
     std::string text_;
@@ -127,7 +130,8 @@ private:
     bool auto_indent_{true};
     std::vector<Edit> undo_, redo_;
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
-    bool dragging_{false};
+    bool dragging_{false}, line_numbers_{false}, dragging_lines_{false};
+    size_t drag_line_{0};
     Point drag_point_{};
     Timer drag_timer_{40, [this] { scroll_drag(); }};
     Utf8::WordSelection words_;

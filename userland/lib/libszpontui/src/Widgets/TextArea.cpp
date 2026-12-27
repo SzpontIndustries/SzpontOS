@@ -21,6 +21,7 @@ TextArea::~TextArea() {
 void TextArea::cancel_drag() {
     drag_timer_.stop();
     dragging_ = false;
+    dragging_lines_ = false;
     words_ = {};
 }
 
@@ -74,6 +75,23 @@ void TextArea::set_word_wrap(bool enabled) {
     update();
 }
 
+void TextArea::set_line_numbers(bool enabled) {
+    if (enabled == line_numbers_) return;
+    cancel_drag();
+    line_numbers_ = enabled;
+    // Reflow around the old top byte without moving the logical selection.
+    ensure_layout();
+    update();
+}
+
+int TextArea::gutter_width(int pitch) const {
+    if (!line_numbers_) return 0;
+    int digits = 1;
+    for (size_t n = lines_.size(); n >= 10; n /= 10) ++digits;
+    const int gutter = std::max(2, digits) * pitch + ui_px(14);
+    return width() >= 2 * ui_px(9) + gutter + pitch + ui_px(2) ? gutter : 0;
+}
+
 size_t TextArea::next_row(size_t start) const {
     size_t column = 0, boundary = start;
     for (size_t i = start; i < text_.size();) {
@@ -90,7 +108,8 @@ size_t TextArea::next_row(size_t start) const {
 }
 
 void TextArea::ensure_layout() {
-    const size_t columns = std::max(1, (width() - 2 * ui_px(9) - ui_px(2)) / column_width());
+    const int pitch = column_width();
+    const size_t columns = std::max(1, (width() - 2 * ui_px(9) - gutter_width(pitch) - ui_px(2)) / pitch);
     const size_t page = visible_rows();
     if (columns == wrap_columns_ && page == page_rows_ && (!wrap_ || !wrapped_.empty())) return;
     const auto &old = wrapped_.empty() ? lines_ : wrapped_;
@@ -568,9 +587,29 @@ void TextArea::on_paint(Painter &painter) {
     if (inner.width <= 0 || inner.height <= 0) return;
     const int row_height = line_height(), char_width = column_width();
     const auto terminal_font = theme.mono_font();
-    const size_t last_col = first_column_ + std::max(1, inner.width / char_width + 1);
     auto sel_start = std::min(cursor_, anchor_), sel_end = std::max(cursor_, anchor_);
     painter.fill_rounded_rect(area, theme.corner_radius_input(), theme.control_bg());
+    if (const int gutter = gutter_width(char_width)) {
+        const int divider = inner.x + gutter - ui_px(7);
+        painter.push_clip(inner);
+        painter.fill_rect({divider, inner.y, 1, inner.height}, theme.control_border());
+        size_t logical = row_at(lines_, rows()[first_row_]);
+        const size_t active = line();
+        int y = inner.y;
+        for (size_t row = first_row_; row < rows().size() && y < inner.y + inner.height;
+             ++row, y += row_height) {
+            const size_t base = rows()[row];
+            if (logical + 1 < lines_.size() && base == lines_[logical + 1]) ++logical;
+            if (base != lines_[logical]) continue;
+            painter.draw_text({inner.x, y, gutter - ui_px(14), row_height}, std::to_string(logical + 1),
+                              terminal_font, logical == active ? theme.accent() : theme.text_secondary(),
+                              TextAlignment::Right);
+        }
+        painter.pop_clip();
+        inner.x += gutter;
+        inner.width -= gutter;
+    }
+    const size_t last_col = first_column_ + std::max(1, inner.width / char_width + 1);
     painter.push_clip(inner);
     const size_t caret_row = cursor_row();
     for (size_t row = first_row_, y = 0; row < rows().size() && y < static_cast<size_t>(inner.height);
@@ -663,14 +702,15 @@ void TextArea::scroll_drag() {
 void TextArea::move_to_point(Point point, bool extend, bool scroll_tick) {
     ensure_layout();
     const int pitch = column_width(), height_per_row = line_height();
-    const int left = ui_px(9), top = ui_px(7);
+    const int gutter = gutter_width(pitch);
+    const int left = ui_px(9) + gutter, top = ui_px(7);
     const int dy = drag_step(point.y, top, height(), height_per_row);
-    const int dx = wrap_ ? 0 : drag_step(point.x, left, width(), pitch);
+    const int dx = wrap_ || dragging_lines_ ? 0 : drag_step(point.x - gutter, ui_px(9), width() - gutter, pitch);
     const size_t last_top = rows().size() > page_rows_ ? rows().size() - page_rows_ : 0;
     if (scroll_tick)
         first_row_ = std::clamp<long>(static_cast<long>(first_row_) + dy, 0, last_top);
     size_t y = std::max(0, point.y - top) / height_per_row;
-    size_t row = std::min(rows().size() - 1, first_row_ + std::min(y, page_rows_ - 1));
+    size_t row = std::min(rows().size() - 1, first_row_ + (dy > 0 ? page_rows_ - 1 : y));
     if (dragging_) {
         drag_point_ = point;
         bool can_scroll = dy < 0 ? first_row_ > 0 : dy > 0 && first_row_ < last_top;
@@ -692,6 +732,16 @@ void TextArea::move_to_point(Point point, bool extend, bool scroll_tick) {
         }
         if (!can_scroll) drag_timer_.stop();
         else if (!drag_timer_.is_active()) drag_timer_.start();
+    }
+    if (dragging_lines_) {
+        const size_t hit = row_at(lines_, rows()[row]);
+        if (!extend) drag_line_ = hit;
+        // Include the terminating newline when present, even on reverse drags.
+        const size_t first = lines_[std::min(hit, drag_line_)];
+        const size_t next = std::max(hit, drag_line_) + 1;
+        const size_t last = next < lines_.size() ? lines_[next] : text_.size();
+        anchor_ = hit < drag_line_ ? last : first;
+        return move(hit < drag_line_ ? first : last, true, false, true);
     }
     size_t x = std::max(0, point.x - left + (words_.active ? 0 : pitch / 2)) / pitch;
     size_t col = first_column_ + std::min(x, wrap_columns_);
@@ -717,7 +767,13 @@ void TextArea::on_mouse_down(MouseEvent &event) {
     if (event.button() != MouseButton::Left) return;
     set_focus();
     dragging_ = true;
-    if (event.modifiers().shift) words_ = {};
+    const int gutter = gutter_width(column_width());
+    dragging_lines_ = gutter && event.x() < ui_px(9) + gutter;
+    if (dragging_lines_ && event.modifiers().shift) {
+        // A reverse selection anchors at the exclusive end of its origin line.
+        drag_line_ = row_at(lines_, anchor_ > cursor_ ? anchor_ - 1 : anchor_);
+    }
+    if (dragging_lines_ || event.modifiers().shift) words_ = {};
     else words_.press(event.x(), event.y(), ui_px(5));
     move_to_point(event.pos(), event.modifiers().shift);
     event.accept();
@@ -731,6 +787,7 @@ void TextArea::on_mouse_up(MouseEvent &event) {
     if (!dragging_ || event.button() != MouseButton::Left) return;
     drag_timer_.stop();
     dragging_ = false;
+    dragging_lines_ = false;
     if (anchor_ != cursor_) words_ = {};
     publish_primary();
 }

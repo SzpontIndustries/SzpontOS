@@ -306,7 +306,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, keep_, copy_, query_, previous_, next_,
+                 new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, bom_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
@@ -402,6 +402,7 @@ public:
         redo_->on_click.connect([this]() { history(true); });
         find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
         wrap_->on_click.connect([this]() { toggle_wrap(); focus_editor(); });
+        numbers_->on_click.connect([this]() { toggle_numbers(); focus_editor(); });
         previous_->on_click.connect([this]() { navigate(true); });
         next_->on_click.connect([this]() { navigate(false); });
         query_->on_return_pressed.connect([this](const std::string &) { navigate(false); });
@@ -520,6 +521,11 @@ public:
         wrap_->set_accent(text_->word_wrap());
     }
 
+    void toggle_numbers() {
+        text_->set_line_numbers(!text_->line_numbers());
+        numbers_->set_accent(text_->line_numbers());
+    }
+
     void shortcut(KeyEvent &event) {
         const auto key = event.keysym();
         if (recents_->is_visible()) {
@@ -538,6 +544,7 @@ public:
         }
         if (modal() || closing_) return;
         if (key == XK_F7) { compare(); event.accept(); return; }
+        if (key == XK_F8) { toggle_numbers(); event.accept(); return; }
         if (key == XK_F6) {
             toggle_wrap();
             event.accept();
@@ -574,8 +581,9 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, reload_, save_, save_as_, undo_, redo_, find_, wrap_}) {
-            int w = button == recent_ ? ui_px(142) : button == save_as_ || button == wrap_ ? ui_px(90) : ui_px(62);
+        for (auto &button : {new_, open_, recent_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_}) {
+            int w = button == recent_ ? ui_px(142) :
+                    button == save_as_ || button == wrap_ || button == numbers_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
             left += w + gap;
@@ -671,6 +679,7 @@ private:
         text_->set_visible(false);
         text_.swap(alternate_);
         text_->set_bounds(bounds);
+        text_->set_line_numbers(alternate_->line_numbers());
         text_->set_word_wrap(wrap);
         text_->set_visible(true);
         if (query_->is_visible()) refresh_search();
@@ -1446,6 +1455,7 @@ private:
     std::shared_ptr<Button> redo_{std::make_shared<Button>("Redo")};
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
     std::shared_ptr<Button> wrap_{std::make_shared<Button>("Wrap (F6)")};
+    std::shared_ptr<Button> numbers_{std::make_shared<Button>("Lines (F8)")};
     std::shared_ptr<TextBox> destination_{std::make_shared<TextBox>()};
     std::shared_ptr<Button> go_{std::make_shared<Button>("Go to")};
     std::shared_ptr<Button> cancel_go_{std::make_shared<Button>("Cancel")};
