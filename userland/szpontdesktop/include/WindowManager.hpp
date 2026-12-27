@@ -33,6 +33,7 @@ struct NormalHints {
     SzpontUI::Size aspect_base;
     SzpontUI::Size min_aspect, max_aspect;
     int gravity{NorthWestGravity};
+    bool positioned{};
 
     bool fixed() const { return minimum == maximum; }
 };
@@ -43,6 +44,9 @@ struct ClientWindow {
     SzpontUI::Rect geometry; // Frame origin, client dimensions.
     NormalHints hints;
     SzpontUI::Rect saved; // Last floating geometry, independent of fullscreen and visibility.
+    SzpontUI::Insets extents, saved_extents;
+    bool extents_published{};
+    int requested_border{}; // ICCCM border, suppressed while reparented.
     Placement placement{Placement::Floating};
     bool fullscreen{false};
     bool minimized{false};
@@ -131,8 +135,12 @@ private:
     SzpontUI::Rect placement_geometry(const ClientWindow &window, SzpontUI::Rect geometry) const;
     SzpontUI::Rect constrain(const ClientWindow &window, SzpontUI::Rect geometry,
                              SzpontUI::Point edges = {}) const;
-    void configure(ClientWindow &window, SzpontUI::Rect geometry);
-    void configure_requested(ClientWindow &window, SzpontUI::Rect geometry);
+    void configure(ClientWindow &window, SzpontUI::Rect geometry, bool follow = true);
+    SzpontUI::Insets frame_extents(const ClientWindow &window) const;
+    void publish_extents(Window client, SzpontUI::Insets extents);
+    void reposition_transients(ClientWindow &owner, SzpontUI::Point delta);
+    SzpontUI::Rect restored_geometry(const ClientWindow &window) const;
+    void configure_requested(ClientWindow &window, unsigned mask, SzpontUI::Rect request, int gravity);
     void notify_geometry(const ClientWindow &window);
     void move(ClientWindow &window, SzpontUI::Point origin);
     void focus_previous();
@@ -170,6 +178,7 @@ private:
     struct Drag {
         ClientWindow *window{};
         SzpontUI::Rect before, saved, origin;
+        SzpontUI::Insets saved_extents;
         Placement placement{};
         SzpontUI::Point start, edges, key_delta;
         unsigned button{};

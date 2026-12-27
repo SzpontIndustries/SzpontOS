@@ -21,10 +21,28 @@ namespace SzpontDesktop {
 using SzpontUI::Rect;
 using SzpontUI::Size;
 using SzpontUI::Point;
+using SzpontUI::Insets;
 using SzpontUI::Symbol;
 using SzpontUI::ui_px;
 
 namespace {
+// Use absolute reference points, not half of a signed size delta: odd
+// dimensions must round the same way on resize and on restore.
+Point anchor(Size size, Insets margins, int gravity) {
+    if (gravity == StaticGravity) return {margins.left, margins.top};
+    return {(size.width + margins.horizontal()) * ((gravity - 1) % 3) / 2,
+            (size.height + margins.vertical()) * ((gravity - 1) / 3) / 2};
+}
+
+Point reference(Rect geometry, Insets margins, int gravity) {
+    return geometry.pos() + anchor(geometry.size(), margins, gravity);
+}
+
+void save_floating(ClientWindow &window) {
+    window.saved = window.geometry;
+    window.saved_extents = window.extents;
+}
+
 bool horizontal(Placement placement) {
     return placement == Placement::Horizontal || placement == Placement::Maximized;
 }
@@ -41,6 +59,25 @@ unsigned geometry_mask(const ClientWindow &window, unsigned mask) {
         case Placement::Vertical: return mask & (CWX | CWWidth);
         default: return 0;
     }
+}
+
+Rect clamp_frame(Rect bounds, Insets margins, Rect area, Placement placement) {
+    const int max_x = std::max(area.x, area.right() - bounds.width - margins.horizontal());
+    const int max_y = std::max(area.y, area.bottom() - bounds.height - margins.vertical());
+    bounds.x = placement == Placement::Right ? max_x : std::clamp(bounds.x, area.x, max_x);
+    bounds.y = std::clamp(bounds.y, area.y, max_y);
+    return bounds;
+}
+
+// Align only after fitting size hints; a second fit can change the result
+// when an aspect constraint couples a free axis to a maximized one.
+Rect align_frame(const ClientWindow &window, Rect fitted, Point target, Insets margins, int gravity, Rect area) {
+    const auto origin = target - anchor(fitted.size(), margins, gravity);
+    const unsigned axes = geometry_mask(window, CWX | CWY);
+    if (!axes) return fitted;
+    if (axes & CWX) fitted.x = origin.x;
+    if (axes & CWY) fitted.y = origin.y;
+    return clamp_frame(fitted, margins, area, window.placement);
 }
 
 // X timestamps wrap every 2^32 milliseconds, even on LP64.
@@ -200,6 +237,7 @@ bool WindowManager::initialize() {
     for (const char *item : {"_NET_SUPPORTED", "_NET_SUPPORTING_WM_CHECK", "_NET_CLIENT_LIST",
                              "_NET_CLIENT_LIST_STACKING", "_NET_RESTACK_WINDOW",
                              "_NET_WM_MOVERESIZE", "_NET_MOVERESIZE_WINDOW",
+                             "_NET_REQUEST_FRAME_EXTENTS", "_NET_FRAME_EXTENTS",
                              "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
                              "_NET_WM_USER_TIME", "_NET_WM_USER_TIME_WINDOW", "_NET_WM_STATE_DEMANDS_ATTENTION",
                               "_NET_CURRENT_DESKTOP", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
@@ -271,7 +309,8 @@ void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig 
                                   static_cast<unsigned long>(workarea.height)};
     XChangeProperty(display_, root_, atom("_NET_WORKAREA"), XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(area), 4);
-    for (auto &entry : clients_) place(*entry, entry->placement, entry->fullscreen);
+    for (auto &entry : clients_)
+        if (!entry->owner) place(*entry, entry->placement, entry->fullscreen);
     XFlush(display_);
 }
 
@@ -288,6 +327,7 @@ void WindowManager::read_normal_hints(ClientWindow &window) {
     long supplied = 0;
     if (!XGetWMNormalHints(display_, window.client, &raw, &supplied)) return;
     const long flags = raw.flags & supplied;
+    h.positioned = flags & (USPosition | PPosition);
     if ((flags & PWinGravity) && raw.win_gravity >= NorthWestGravity && raw.win_gravity <= StaticGravity)
         h.gravity = raw.win_gravity;
     if (flags & PMinSize) h.minimum = {std::max(1, raw.min_width), std::max(1, raw.min_height)};
@@ -433,25 +473,24 @@ ClientWindow *WindowManager::manage(Window id) {
         XFree(hints);
     }
     const auto &theme = SzpontUI::current_theme();
-    const int border = border_thickness(*entry);
-    const int bar = title_height(*entry);
-    int offset = ui_px(16) * (static_cast<int>(clients_.size()) % 6);
-    auto geometry = constrain(*entry, {std::max(workarea_.x, attributes.x - border) + offset,
-                                       std::max(workarea_.y, attributes.y - bar - border) + offset,
-                                       attributes.width, attributes.height});
-    const int frame_w = geometry.width + 2 * border;
-    const int frame_h = geometry.height + bar + 2 * border;
-    if (entry->dialog || entry->transient_for_id) {
+    entry->requested_border = attributes.border_width;
+    const auto margins = frame_extents(*entry);
+    const int gravity = entry->hints.gravity;
+    Rect requested{attributes.x, attributes.y, attributes.width, attributes.height};
+    auto geometry = constrain(*entry, requested);
+    auto origin = reference(requested, attributes.border_width, gravity) - anchor(geometry.size(), margins, gravity);
+    const int frame_w = geometry.width + margins.horizontal();
+    const int frame_h = geometry.height + margins.vertical();
+    if (!entry->hints.positioned && (entry->dialog || entry->transient_for_id)) {
         auto *owner = find(entry->transient_for_id);
-        auto area = owner ? owner->geometry : workarea_;
-        if (owner) {
-            area.width += 2 * border_thickness(*owner);
-            area.height += 2 * border_thickness(*owner) + title_height(*owner);
-        }
-        geometry.x = area.x + (area.width - frame_w) / 2;
-        geometry.y = area.y + (area.height - frame_h) / 2;
-        geometry = constrain(*entry, geometry);
+        auto center = owner ? reference(owner->geometry, owner->extents, CenterGravity)
+                            : reference(workarea_, {}, CenterGravity);
+        origin = center - anchor(geometry.size(), margins, CenterGravity);
+    } else if (!entry->hints.positioned && !attributes.x && !attributes.y) {
+        int offset = ui_px(16) * (static_cast<int>(clients_.size()) % 6);
+        origin = workarea_.pos() + Point{offset, offset};
     }
+    geometry = clamp_frame({origin, geometry.size()}, margins, workarea_, entry->placement);
     entry->frame = XCreateSimpleWindow(display_, root_, geometry.x, geometry.y, frame_w, frame_h,
                                        0, 0, pixel(theme.surface()));
     XSelectInput(display_, entry->frame, ExposureMask | ButtonPressMask | ButtonReleaseMask |
@@ -460,7 +499,7 @@ ClientWindow *WindowManager::manage(Window id) {
                 GrabModeSync, GrabModeAsync, None, None);
     XAddToSaveSet(display_, id);
     XSetWindowBorderWidth(display_, id, 0);
-    XReparentWindow(display_, id, entry->frame, border, border + bar);
+    XReparentWindow(display_, id, entry->frame, margins.left, margins.top);
     // A client lost before reparenting won't send DestroyNotify to the frame.
     Window root, parent, *children = nullptr;
     unsigned count = 0;
@@ -476,7 +515,9 @@ ClientWindow *WindowManager::manage(Window id) {
     auto *client = entry.get();
     clients_.push_back(std::move(entry));
     stacking_.push_back(client);
-    client->saved = geometry;
+    client->geometry = geometry;
+    client->extents = margins;
+    save_floating(*client);
     refresh_relationships();
     client->minimized = client->minimized || family_root(client)->minimized;
     apply_state(*client, 1, read_atoms(id, atom("_NET_WM_STATE")), true);
@@ -493,10 +534,23 @@ int WindowManager::border_thickness(const ClientWindow &window) const {
     return window.fullscreen ? 0 : std::max(0, config_.border_width);
 }
 
+Insets WindowManager::frame_extents(const ClientWindow &window) const {
+    const int b = border_thickness(window);
+    return {b + title_height(window), b, b, b};
+}
+
+void WindowManager::publish_extents(Window client, Insets margins) {
+    const unsigned long values[] = {static_cast<unsigned long>(margins.left), static_cast<unsigned long>(margins.right),
+                                    static_cast<unsigned long>(margins.top), static_cast<unsigned long>(margins.bottom)};
+    XChangeProperty(display_, client, atom("_NET_FRAME_EXTENTS"), XA_CARDINAL, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(values), 4);
+}
+
 Rect WindowManager::constrain(const ClientWindow &window, Rect geometry, Point edges) const {
     if (window.fullscreen) return {0, 0, size_.width, size_.height};
-    const int extra_w = 2 * border_thickness(window);
-    const int extra_h = extra_w + title_height(window);
+    const auto margins = frame_extents(window);
+    const int extra_w = margins.horizontal();
+    const int extra_h = margins.vertical();
     Size available{std::max(1, workarea_.width - extra_w), std::max(1, workarea_.height - extra_h)};
     if (window.placement == Placement::Left || window.placement == Placement::Right) {
         int half = workarea_.width / 2;
@@ -513,23 +567,26 @@ Rect WindowManager::constrain(const ClientWindow &window, Rect geometry, Point e
     if (edges.y < 0) geometry.y += geometry.height - size.height;
     geometry.width = size.width;
     geometry.height = size.height;
-    const int max_x = std::max(workarea_.x, workarea_.right() - size.width - extra_w);
-    const int max_y = std::max(workarea_.y, workarea_.bottom() - size.height - extra_h);
-    geometry.x = window.placement == Placement::Right ? max_x : std::clamp(geometry.x, workarea_.x, max_x);
-    geometry.y = std::clamp(geometry.y, workarea_.y, max_y);
-    return geometry;
+    return clamp_frame(geometry, margins, workarea_, window.placement);
 }
 
-void WindowManager::configure(ClientWindow &window, Rect geometry) {
-    const int bar = title_height(window);
-    const int border = border_thickness(window);
+void WindowManager::configure(ClientWindow &window, Rect geometry, bool follow) {
+    const auto old_center = reference(window.geometry, window.extents, CenterGravity);
+    const auto margins = frame_extents(window);
+    const auto previous = window.extents;
+    const int border = margins.left;
     window.geometry = geometry;
-    if (!window.fullscreen && window.placement == Placement::Floating) window.saved = geometry;
-    const int frame_w = geometry.width + 2 * border;
-    const int frame_h = geometry.height + bar + 2 * border;
+    window.extents = margins;
+    const int frame_w = geometry.width + margins.horizontal();
+    const int frame_h = geometry.height + margins.vertical();
     XSetWindowBorderWidth(display_, window.frame, 0);
     XMoveResizeWindow(display_, window.frame, geometry.x, geometry.y, frame_w, frame_h);
-    XMoveResizeWindow(display_, window.client, border, border + bar, geometry.width, geometry.height);
+    XMoveResizeWindow(display_, window.client, margins.left, margins.top, geometry.width, geometry.height);
+    if (!window.extents_published || previous.left != margins.left || previous.top != margins.top ||
+        previous.right != margins.right || previous.bottom != margins.bottom) {
+        publish_extents(window.client, margins);
+        window.extents_published = true;
+    }
     if (shape_) {
         if (!window.fullscreen && window.placement == Placement::Floating && config_.window_radius > 0) {
             int r = std::min({ui_px(config_.window_radius), frame_w / 2, frame_h / 2});
@@ -543,25 +600,48 @@ void WindowManager::configure(ClientWindow &window, Rect geometry) {
     }
     notify_geometry(window);
     paint_frame(window);
+    if (follow) reposition_transients(window, reference(geometry, margins, CenterGravity) - old_center);
+}
+
+void WindowManager::reposition_transients(ClientWindow &owner, Point delta) {
+    // Move the unconstrained restore position. Clamping a dialog at a screen
+    // edge must not permanently change its offset from the owner's center.
+    std::vector<std::pair<ClientWindow *, Point>> pending{{&owner, delta}};
+    while (!pending.empty()) {
+        auto [parent, shift] = pending.back();
+        pending.pop_back();
+        for (auto &child : clients_) {
+            if (child->owner != parent) continue;
+            if (drag_.window == child.get()) finish_drag(true);
+            child->saved = child->saved.translated(shift);
+            const auto before = reference(child->geometry, child->extents, CenterGravity);
+            configure(*child, restored_geometry(*child), false);
+            pending.emplace_back(child.get(), reference(child->geometry, child->extents, CenterGravity) - before);
+        }
+    }
 }
 
 void WindowManager::move(ClientWindow &window, Point origin) {
+    const auto before = window.geometry.pos();
     window.geometry = constrain(window, {origin, window.geometry.size()});
-    window.saved = window.geometry;
+    save_floating(window);
     XMoveWindow(display_, window.frame, window.geometry.x, window.geometry.y);
     notify_geometry(window);
+    reposition_transients(window, window.geometry.pos() - before);
 }
 
 void WindowManager::notify_geometry(const ClientWindow &window) {
     const auto &geometry = window.geometry;
-    const int border = border_thickness(window);
-    const int bar = title_height(window);
+    const auto client = reference(geometry, window.extents, StaticGravity);
     XEvent event{};
     event.xconfigure.type = ConfigureNotify;
     event.xconfigure.display = display_;
     event.xconfigure.event = event.xconfigure.window = window.client;
-    event.xconfigure.x = geometry.x + border;
-    event.xconfigure.y = geometry.y + border + bar;
+    event.xconfigure.x = client.x - window.requested_border;
+    event.xconfigure.y = client.y - window.requested_border;
+    event.xconfigure.border_width = window.requested_border;
+    event.xconfigure.above = None;
+    event.xconfigure.override_redirect = False;
     event.xconfigure.width = geometry.width;
     event.xconfigure.height = geometry.height;
     XSendEvent(display_, window.client, False, StructureNotifyMask, &event);
@@ -730,8 +810,15 @@ void WindowManager::place(ClientWindow &window, Placement placement, bool fullsc
     if (window.hints.fixed()) placement = Placement::Floating;
     window.placement = placement;
     window.fullscreen = fullscreen;
-    configure(window, placement_geometry(window, window.saved));
+    configure(window, restored_geometry(window));
     publish_state(window);
+}
+
+Rect WindowManager::restored_geometry(const ClientWindow &window) const {
+    auto bounds = placement_geometry(window, window.saved);
+    const int gravity = window.hints.gravity;
+    const auto target = reference(window.saved, window.saved_extents, gravity);
+    return align_frame(window, bounds, target, frame_extents(window), gravity, workarea_);
 }
 
 Rect WindowManager::placement_geometry(const ClientWindow &window, Rect geometry) const {
@@ -1327,8 +1414,12 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
     if (!destroyed) {
         XSelectInput(display_, window.client, NoEventMask);
         XUngrabButton(display_, AnyButton, AnyModifier, window.client);
-        XReparentWindow(display_, window.client, root_, window.geometry.x + border_thickness(window),
-                        window.geometry.y + border_thickness(window) + title_height(window));
+        const int gravity = window.hints.gravity;
+        const auto origin = reference(window.geometry, window.extents, gravity) -
+                            anchor(window.geometry.size(), window.requested_border, gravity);
+        XReparentWindow(display_, window.client, root_, origin.x, origin.y);
+        XSetWindowBorderWidth(display_, window.client, window.requested_border);
+        XDeleteProperty(display_, window.client, atom("_NET_FRAME_EXTENTS"));
         XRemoveFromSaveSet(display_, window.client);
         XDeleteProperty(display_, window.client, atom("WM_STATE"));
         XDeleteProperty(display_, window.client, atom("_NET_WM_STATE"));
@@ -1372,7 +1463,7 @@ void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, u
         XUngrabPointer(display_, CurrentTime);
         return;
     }
-    drag_ = {&window, window.geometry, window.saved, window.geometry, window.placement,
+    drag_ = {&window, window.geometry, window.saved, window.geometry, window.saved_extents, window.placement,
              start, edges, {}, button, keyboard};
     super_pressed_ = super_alone_ = false;
     // The initiating release may have gone to the client before our grab.
@@ -1388,7 +1479,7 @@ void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, u
     }
     if (window.placement != Placement::Floating) {
         window.placement = Placement::Floating;
-        auto bounds = constrain(window, window.saved);
+        auto bounds = restored_geometry(window);
         if (!keyboard && edges == Point{}) {
             int offset = std::clamp(start.x - window.geometry.x, 8, std::max(8, bounds.width - 30));
             bounds.x = start.x - offset;
@@ -1396,6 +1487,7 @@ void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, u
         }
         drag_.origin = constrain(window, bounds);
         configure(window, drag_.origin);
+        save_floating(window);
         publish_state(window);
     }
 }
@@ -1409,6 +1501,7 @@ void WindowManager::finish_drag(bool cancel) {
         const bool changed = window.placement != drag_.placement;
         window.placement = drag_.placement;
         window.saved = drag_.saved;
+        window.saved_extents = drag_.saved_extents;
         configure(window, drag_.before);
         if (changed) publish_state(window);
     }
@@ -1428,6 +1521,7 @@ void WindowManager::update_drag(Point delta) {
     if (edges.x < 0) bounds.x += delta.x;
     if (edges.y < 0) bounds.y += delta.y;
     configure(window, constrain(window, bounds, edges));
+    save_floating(window);
 }
 
 void WindowManager::drag_key(KeySym key, unsigned state) {
@@ -1467,17 +1561,28 @@ void WindowManager::drag_key(KeySym key, unsigned state) {
     }
 }
 
-void WindowManager::configure_requested(ClientWindow &window, Rect geometry) {
-    // Only commit the free axis to the restore rectangle. Recompute the
-    // maximized extent too, since aspect hints can couple the two axes.
-    configure(window, placement_geometry(window, geometry));
+void WindowManager::configure_requested(ClientWindow &window, unsigned mask, Rect request, int gravity) {
+    auto geometry = window.geometry;
+    if (mask & CWWidth) geometry.width = request.width;
+    if (mask & CWHeight) geometry.height = request.height;
+    geometry = placement_geometry(window, geometry);
+    auto target = reference(window.geometry, window.extents, gravity);
+    const auto offset = anchor(geometry.size(), window.requested_border, gravity);
+    if (mask & CWX) target.x = request.x + offset.x;
+    if (mask & CWY) target.y = request.y + offset.y;
+    configure(window, align_frame(window, geometry, target, frame_extents(window), gravity, workarea_));
+    // Only commit the free axis to the restore rectangle.
     if (window.placement == Placement::Horizontal) {
         window.saved.y = window.geometry.y;
         window.saved.height = window.geometry.height;
+        window.saved_extents.top = window.extents.top;
+        window.saved_extents.bottom = window.extents.bottom;
     } else if (window.placement == Placement::Vertical) {
         window.saved.x = window.geometry.x;
         window.saved.width = window.geometry.width;
-    }
+        window.saved_extents.left = window.extents.left;
+        window.saved_extents.right = window.extents.right;
+    } else save_floating(window);
 }
 
 void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
@@ -1492,22 +1597,11 @@ void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
         notify_geometry(window);
         return;
     }
-    const auto old = window.geometry;
-    auto bounds = old;
-    if (mask & CWWidth) bounds.width = data[3];
-    if (mask & CWHeight) bounds.height = data[4];
-    bounds = placement_geometry(window, bounds);
-    // StaticGravity names the client origin. Other gravities align the
-    // corresponding reference points of the undecorated and framed window.
-    const int border = border_thickness(window), bar = title_height(window);
-    auto axis = [&](unsigned bit, long coordinate, int pos, int change, int leading, int extra, int factor) {
-        if (!(mask & bit)) return gravity == StaticGravity ? pos : pos + change * factor / 2;
-        int requested = std::clamp<int32_t>(static_cast<int32_t>(coordinate), -65535, 65535);
-        return requested - (gravity == StaticGravity ? leading : extra * factor / 2);
+    auto coordinate = [](long value) {
+        return std::clamp<int32_t>(static_cast<int32_t>(value), -65535, 65535);
     };
-    bounds.x = axis(CWX, data[1], old.x, old.width - bounds.width, border, 2 * border, (gravity - 1) % 3);
-    bounds.y = axis(CWY, data[2], old.y, old.height - bounds.height, border + bar, 2 * border + bar, (gravity - 1) / 3);
-    configure_requested(window, bounds);
+    configure_requested(window, mask, {coordinate(data[1]), coordinate(data[2]),
+                                       coordinate(data[3]), coordinate(data[4])}, gravity);
 }
 
 bool WindowManager::handle_event(const XEvent &event) {
@@ -1540,13 +1634,11 @@ bool WindowManager::handle_event(const XEvent &event) {
                 return true;
             }
             const unsigned mask = geometry_mask(*window, request.value_mask);
+            if (request.window == window->client && (request.value_mask & CWBorderWidth))
+                window->requested_border = std::clamp(request.border_width, 0, 65535);
             if (drag_.window != window && mask) {
-                auto bounds = window->geometry;
-                if (mask & CWWidth) bounds.width = request.width;
-                if (mask & CWHeight) bounds.height = request.height;
-                if (mask & CWX) bounds.x = request.x - border_thickness(*window);
-                if (mask & CWY) bounds.y = request.y - title_height(*window) - border_thickness(*window);
-                configure_requested(*window, bounds);
+                configure_requested(*window, mask, {request.x, request.y, request.width, request.height},
+                                    window->hints.gravity);
             } else notify_geometry(*window);
             if (request.value_mask & CWStackMode)
                 restack(*window, (request.value_mask & CWSibling) ? request.above : None, request.detail);
@@ -1648,8 +1740,11 @@ bool WindowManager::handle_event(const XEvent &event) {
                     // Some clients rewrite position/size hints on every ConfigureNotify.
                     if (old.minimum == h.minimum && old.maximum == h.maximum && old.base == h.base &&
                         old.increment == h.increment && old.aspect_base == h.aspect_base &&
-                        old.min_aspect == h.min_aspect && old.max_aspect == h.max_aspect) return true;
+                        old.min_aspect == h.min_aspect && old.max_aspect == h.max_aspect &&
+                        old.gravity == h.gravity) return true;
                     if (drag_.window == window) finish_drag(true);
+                    if (old.gravity != h.gravity && !window->fullscreen && window->placement == Placement::Floating)
+                        save_floating(*window);
                     place(*window, window->placement, window->fullscreen);
                     return true;
                 }
@@ -1691,6 +1786,23 @@ bool WindowManager::handle_event(const XEvent &event) {
                 return true;
             }
             auto *window = find(message.window);
+            if (message.format == 32 && message.message_type == atom("_NET_REQUEST_FRAME_EXTENTS")) {
+                if (window) {
+                    if (message.window == window->client) publish_extents(window->client, window->extents);
+                } else if (message.window && message.window != root_ && message.window != check_window_) {
+                    XWindowAttributes attributes{};
+                    if (!XGetWindowAttributes(display_, message.window, &attributes) ||
+                        attributes.c_class != InputOutput || attributes.override_redirect || attributes.root != root_)
+                        return true;
+                    ClientWindow pending;
+                    pending.client = message.window;
+                    read_window_relationship(pending);
+                    const auto states = read_atoms(pending.client, atom("_NET_WM_STATE"));
+                    pending.fullscreen = std::find(states.begin(), states.end(), atom("_NET_WM_STATE_FULLSCREEN")) != states.end();
+                    publish_extents(pending.client, frame_extents(pending));
+                }
+                return true;
+            }
             if (!window || message.format != 32) break;
             if (message.message_type == atom("_NET_MOVERESIZE_WINDOW")) {
                 if (message.window == window->client) moveresize_window(*window, message.data.l);
