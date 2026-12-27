@@ -18,9 +18,11 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <wctype.h>
 
 static struct {
-    bool ignore_case, invert, number, count, list, quiet, whole;
+    bool ignore_case, invert, number, count, list, quiet, whole, word;
+    enum { BINARY_REPORT, BINARY_TEXT, BINARY_SKIP } binary;
     bool recursive, follow, color, multiple, only, context;
     size_t before, after, limit;
     char syntax, prefix;
@@ -38,7 +40,7 @@ static Pattern *patterns;
 static size_t npatterns, capacity;
 
 static void usage(void) {
-    fprintf(stderr, "Usage: grep [-ivnclqxHho] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
+    fprintf(stderr, "Usage: grep [-ivnclqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
                     "            [-e pattern] [-f file] [pattern] [file ...]\n"
                     "  -A  Print N lines after each selected line\n"
                     "  -B  Print N lines before each selected line\n"
@@ -52,6 +54,10 @@ static void usage(void) {
                     "  -e  Add a pattern (repeatable)\n"
                     "  -f  Add patterns from a file, one per line (- for stdin; repeatable)\n"
                     "  -x  Match the entire line\n"
+                    "  -w  Match whole words only\n"
+                    "  -a  Treat binary input as text\n"
+                    "  -I  Skip binary input\n"
+                    "  --binary-files=TYPE  binary (default), text, or without-match\n"
                     "  -i  Ignore case distinctions\n"
                     "  -v  Select non-matching lines\n"
                     "  -n  Print line numbers\n"
@@ -72,33 +78,53 @@ static bool stopped(void) {
     return output_failed || (opt.quiet && found);
 }
 
-/* A signal can interrupt a refill halfway through a line. Keep the prefix
- * across retries, and reserve a byte for the output newline or pattern NUL. */
-static int read_line(FILE *file, char **line, size_t *size, size_t *len) {
+typedef struct {
+    int fd;
+    size_t pos, end;
+    bool binary;
+    char data[32768];
+} Input;
+
+/* Keep unread bytes across repeated '-' operands, including after -m. */
+static Input standard_input = {.fd = STDIN_FILENO};
+
+static int read_line(Input *in, bool detect, char **line, size_t *size, size_t *len) {
     *len = 0;
     for (;;) {
-        int c = fgetc(file);
-        if (c == EOF) {
-            if (ferror(file)) {
-                if (errno != EINTR) return -1;
-                clearerr(file);
-                continue;
-            }
-            if (!*len) return 0;
+        if (in->pos == in->end) {
+            ssize_t n;
+            do n = read(in->fd, in->data, sizeof(in->data)); while (n < 0 && errno == EINTR);
+            if (n < 0) return -1;
+            if (!n) return *len != 0;
+            in->pos = 0;
+            in->end = n;
+            /* Inspect the same block we consume, without seeking or waiting
+             * for a pipe to fill a fixed-size probe. */
+            if (detect && memchr(in->data, 0, n)) in->binary = true;
         }
-        if (*len == *size) {
-            if (*size > SSIZE_MAX / 2) {
-                errno = EOVERFLOW;
-                return -1;
+        if (in->binary && opt.binary == BINARY_SKIP) return 0;
+        const char *src = in->data + in->pos;
+        size_t n = in->end - in->pos;
+        const char *newline = memchr(src, '\n', n);
+        if (newline) n = newline - src;
+        if (*len + n >= *size) {
+            size_t next = *size ? *size : 256;
+            while (next <= *len + n) {
+                if (next > SSIZE_MAX / 2) {
+                    errno = EOVERFLOW;
+                    return -1;
+                }
+                next *= 2;
             }
-            size_t next = *size ? *size * 2 : 256;
             char *buf = realloc(*line, next);
             if (!buf) return -1;
             *line = buf;
             *size = next;
         }
-        if (c == EOF || c == '\n') return 1;
-        (*line)[(*len)++] = (char)c;
+        memcpy(*line + *len, src, n);
+        *len += n;
+        in->pos += n + (newline != NULL);
+        if (newline) return 1;
     }
 }
 
@@ -134,10 +160,11 @@ static void add_patterns(const char *text) {
 }
 
 static bool load_patterns(const char *name) {
-    FILE *file = stdin;
+    Input local = {0}, *file = &standard_input;
     if (strcmp(name, "-")) {
-        do file = fopen(name, "r"); while (!file && errno == EINTR);
-        if (!file) {
+        file = &local;
+        do file->fd = open(name, O_RDONLY); while (file->fd < 0 && errno == EINTR);
+        if (file->fd < 0) {
             report(name);
             return false;
         }
@@ -145,11 +172,11 @@ static bool load_patterns(const char *name) {
     char *line = NULL;
     size_t size = 0, len;
     int status;
-    while ((status = read_line(file, &line, &size, &len)) > 0)
+    while ((status = read_line(file, false, &line, &size, &len)) > 0)
         add_pattern(line, len);
     if (status < 0) report(name);
     free(line);
-    if (file != stdin && fclose(file) == EOF) report(name);
+    if (file != &standard_input && close(file->fd) < 0) report(name);
     return !failed;
 }
 
@@ -222,13 +249,66 @@ static int find_literal(const Pattern *p, const char *line, size_t len, size_t s
         const char *hit = p->len ? memmem(line + start, len - start, p->text, p->len) : line + start;
         if (!hit) break;
         size_t pos = hit - line;
-        if (!opt.only || (boundary(line, len, pos) && boundary(line, len, pos + p->len))) {
+        if ((!opt.only && !opt.word) || (boundary(line, len, pos) && boundary(line, len, pos + p->len))) {
             *out = (regmatch_t){pos, pos + p->len};
             return 0;
         }
         start = pos + 1;
     }
     return REG_NOMATCH;
+}
+
+static size_t previous_char(const char *line, size_t pos) {
+    for (size_t n = 1; n <= 4 && n <= pos; ++n) {
+        if ((line[pos - n] & 0xc0) != 0x80)
+            return char_width(line + pos - n, n) == n ? pos - n : pos - 1;
+    }
+    return pos - 1;
+}
+
+static bool word_char(const char *line, size_t len, size_t pos) {
+    if (pos == len) return false;
+    const unsigned char *s = (const unsigned char *)line + pos;
+    size_t width = char_width(line + pos, len - pos);
+    if (width == 1) return *s == '_' || (*s < 128 && iswalnum(*s));
+    unsigned c = *s & (0x7f >> width);
+    for (size_t i = 1; i < width; ++i) c = (c << 6) | (s[i] & 63);
+    return iswalnum(c) || (c >= 0x0300 && c <= 0x036f) ||
+           (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff) ||
+           (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe20 && c <= 0xfe2f);
+}
+
+static int find_candidate(const Pattern *p, const char *line, size_t len, size_t start, regmatch_t *out) {
+    for (;;) {
+        *out = (regmatch_t){start, len};
+        int err = literal_search() ? find_literal(p, line, len, start, out)
+                                   : regexec(&p->regex, line, 1, out, REG_STARTEND | (start ? REG_NOTBOL : 0));
+        if (err || !opt.word || opt.whole) return err;
+        start = out->rm_so;
+        if (!start || !word_char(line, len, previous_char(line, start))) {
+            for (;;) {
+                size_t end = out->rm_eo;
+                if (!word_char(line, len, end)) return 0;
+                /* A shorter alternative at this same start can still win.
+                 * Don't let the artificial right edge satisfy '$'. */
+                if (opt.syntax == 'F' || end == start) break;
+                do end = previous_char(line, end);
+                while (end > start && word_char(line, len, end));
+                if (word_char(line, len, end)) break;
+                *out = (regmatch_t){start, end};
+                int flags = REG_STARTEND | REG_NOTEOL | (start ? REG_NOTBOL : 0);
+                err = regexec(&p->regex, line, 1, out, flags);
+                if (err && err != REG_NOMATCH) return err;
+                if (err || (size_t)out->rm_so != start) break;
+            }
+        }
+        /* Resume after the first character, not the entire rejected hit:
+         * a valid occurrence can overlap it. Skip impossible left edges. */
+        while (start < len && word_char(line, len, start))
+            start += char_width(line + start, len - start);
+        if (start == len) return REG_NOMATCH;
+        start += char_width(line + start, len - start);
+    }
 }
 
 static int matches(const char *line, size_t len, const char *name, size_t number,
@@ -239,9 +319,7 @@ static int matches(const char *line, size_t len, const char *name, size_t number
         /* Offset zero starts a new line. Reuse later hits and exhausted
          * patterns so repeated -o searches don't rescan the entire suffix. */
         if (!start || (p->next.rm_so >= 0 && (size_t)p->next.rm_so < start)) {
-            p->next = (regmatch_t){start, len};
-            int err = literal_search() ? find_literal(p, line, len, start, &p->next)
-                : regexec(&p->regex, line, 1, &p->next, REG_STARTEND | (start ? REG_NOTBOL : 0));
+            int err = find_candidate(p, line, len, start, &p->next);
             if (err == REG_NOMATCH) p->next.rm_so = -1;
             else if (err) {
                 char msg[128];
@@ -301,7 +379,7 @@ static bool emit(const char *prefix, size_t number, char sep, const char *text, 
     return fwrite(text, 1, len, stdout) == len && fputc('\n', stdout) != EOF && !ferror(stdout);
 }
 
-static void grep_file(FILE *file, const char *name, bool nested) {
+static void grep_file(Input *file, const char *name, bool nested) {
     static bool printed_group;
     const char *prefix = (opt.prefix ? opt.prefix == 'H' : nested || opt.multiple) ? name : NULL;
     History history = {0};
@@ -309,12 +387,13 @@ static void grep_file(FILE *file, const char *name, bool nested) {
     char *line = NULL;
     size_t size = 0, number = 0, count = 0, len;
     while (count < opt.limit || trailing) {
-        int status = read_line(file, &line, &size, &len);
+        int status = read_line(file, opt.binary != BINARY_TEXT, &line, &size, &len);
         if (status < 0) {
             report(name);
             goto done;
         }
         if (!status) break;
+        if (file->binary) trailing = 0;
         ++number;
         line[len] = '\0';
         regmatch_t hit = {0};
@@ -325,7 +404,7 @@ static void grep_file(FILE *file, const char *name, bool nested) {
                 if (!emit(prefix, number, '-', line, len)) goto write_error;
                 --trailing;
                 last = number;
-            } else if (opt.before && !remember(&history, line, len)) {
+            } else if (!file->binary && opt.before && !remember(&history, line, len)) {
                 report(name);
                 goto done;
             }
@@ -339,6 +418,10 @@ static void grep_file(FILE *file, const char *name, bool nested) {
         }
         ++count;
         if (opt.count) continue;
+        if (file->binary) {
+            fprintf(stderr, "grep: %s: binary file matches\n", name);
+            break;
+        }
         if (opt.only) {
             while (match) {
                 size_t start = hit.rm_so, end = hit.rm_eo;
@@ -424,14 +507,12 @@ static void search(int parent, const char *name, size_t depth) {
         return;
     }
     if (!directory) {
-        FILE *file = fdopen(fd, "r");
-        if (!file) {
-            report(path);
-            close(fd);
-            return;
-        }
-        grep_file(file, path, depth != 0);
-        if (fclose(file) == EOF) report(path);
+        static Input file;
+        file.fd = fd;
+        file.pos = file.end = 0;
+        file.binary = false;
+        grep_file(&file, path, depth != 0);
+        if (close(fd) < 0) report(path);
         return;
     }
 
@@ -500,8 +581,22 @@ int main(int argc, char **argv) {
             usage();
             return 0;
         }
+        if (!strncmp(arg, "--binary-files=", 15) || !strcmp(arg, "--binary-files")) {
+            const char *mode = arg[14] ? arg + 15 : i < argc ? argv[i++] : "";
+            if (!strcmp(mode, "binary")) opt.binary = BINARY_REPORT;
+            else if (!strcmp(mode, "text")) opt.binary = BINARY_TEXT;
+            else if (!strcmp(mode, "without-match")) opt.binary = BINARY_SKIP;
+            else {
+                fprintf(stderr, "grep: invalid --binary-files mode: %s\n", mode);
+                return 2;
+            }
+            continue;
+        }
         while (*++arg) {
             switch (*arg) {
+            case 'w': opt.word = true; break;
+            case 'a': opt.binary = BINARY_TEXT; break;
+            case 'I': opt.binary = BINARY_SKIP; break;
             case 'i': opt.ignore_case = true; break;
             case 'v': opt.invert = true; break;
             case 'n': opt.number = true; break;
@@ -568,6 +663,7 @@ int main(int argc, char **argv) {
     }
     if (opt.count || opt.list || opt.quiet) opt.only = false;
     if (opt.only || opt.count || opt.list || opt.quiet) opt.before = opt.after = 0;
+    if ((opt.word || opt.ignore_case) && MB_CUR_MAX == 1) setlocale(LC_CTYPE, "C.UTF-8");
     if (!compile_patterns()) return 2;
     if (!opt.limit) return 1;
     signal(SIGPIPE, SIG_IGN);
@@ -575,7 +671,7 @@ int main(int argc, char **argv) {
     opt.multiple = argc - i > 1;
     do {
         const char *operand = i < argc ? argv[i] : (opt.recursive ? "." : "-");
-        if (!strcmp(operand, "-")) grep_file(stdin, "(standard input)", false);
+        if (!strcmp(operand, "-")) grep_file(&standard_input, "(standard input)", false);
         else if (strlen(operand) >= sizeof(path)) {
             errno = ENAMETOOLONG;
             report(operand);
