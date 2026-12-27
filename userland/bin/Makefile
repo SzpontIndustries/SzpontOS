@@ -129,8 +129,6 @@ $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/bin:
 	@mkdir -p $@
 
 # Link standard dynamic binaries in /bin
-$(ROOTFS_DIR)/bin/cp $(ROOTFS_DIR)/bin/mv: $(BUILD_DIR)/userland/bin/file_transfer.o
-
 $(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/bin $(LIBC_SO) $(LIBM_SO)
 	@mkdir -p $(ROOTFS_DIR)/bin
 	@rm -f $@
