@@ -62,8 +62,15 @@ typedef struct {
 } pty_utf8_t;
 
 typedef struct {
+    uint32_t base;
+    uint8_t width, suffix;
+    bool after_joiner;
+} pty_cluster_t;
+
+typedef struct {
     size_t column;
     pty_utf8_t utf8;
+    pty_cluster_t cluster;
 } pty_cursor_t;
 
 typedef struct pty_pair {
@@ -82,6 +89,10 @@ typedef struct pty_pair {
     size_t m2s_ready; /* Bytes before the editable canonical suffix. */
     uint8_t m2s_kind[PTY_BUFFER_SIZE];
     uint8_t echo_width[PTY_BUFFER_SIZE];
+    /* Input boundaries are independent of ECHO and interleaved slave writes. */
+    pty_cluster_t edit_cluster;
+    pty_utf8_t edit_utf8;
+    size_t edit_lead;
     bool literal_next;
 
     /* Slave -> Master buffer */
@@ -107,7 +118,9 @@ typedef struct pty_pair {
     bool slave_hung_up;
 } pty_pair_t;
 
-enum { PTY_DATA, PTY_EOL, PTY_EOF };
+enum { PTY_DATA, PTY_SUFFIX, PTY_EOL, PTY_EOF };
+
+static void pty_rebuild_edit(pty_pair_t *pty, size_t count);
 
 static pty_pair_t g_ptys[MAX_PTS];
 static bool g_reserved[MAX_PTS]; /* Until devfs teardown and last slave close. */
@@ -202,9 +215,11 @@ static void pty_flush_locked(pty_pair_t *pty, unsigned selector) {
         pty->literal_next = false;
         ++pty->read_epoch;
         pty->m2s_head = pty->m2s_tail = pty->m2s_count = pty->m2s_ready = 0;
+        pty_rebuild_edit(pty, 0);
     }
     if (selector != TCIFLUSH) {
         pty->cursor.utf8.remaining = 0;
+        pty->cursor.cluster = (pty_cluster_t){0};
         pty->s2m_head = pty->s2m_tail = pty->s2m_count = 0;
         pty->flow_count = 0;
         pty_output_changed(pty);
@@ -284,11 +299,16 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
         settings.c_cc[TTY_VTIME] != pty->term.c_cc[TTY_VTIME])
         ++pty->read_epoch;
     if (memcmp(&pty->term, &settings, sizeof(settings))) pty->literal_next = false;
-    if (was_canon != canon || ((pty->term.c_iflag ^ settings.c_iflag) & TTY_IFLAG_IUTF8)) {
+    bool utf8_changed = (pty->term.c_iflag ^ settings.c_iflag) & TTY_IFLAG_IUTF8;
+    if (was_canon != canon || utf8_changed) {
         pty->cursor.utf8.remaining = 0;
+        pty->cursor.cluster = (pty_cluster_t){0};
         pty->pending_width = NULL;
     }
     pty->term = settings;
+    if (was_canon != canon) pty_rebuild_edit(pty, 0);
+    else if (canon && utf8_changed && !flush)
+        pty_rebuild_edit(pty, pty->m2s_count - pty->m2s_ready);
     if (!(settings.c_iflag & TTY_IFLAG_IXON) && !pty->manual_stop && pty->stopped) {
         pty->stopped = false;
     }
@@ -346,16 +366,55 @@ static void pty_recheck_writers(pty_pair_t *pty) {
     if (pty_slave_writable(pty)) pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
 }
 
-/* Match the cell widths used by TerminalSession via libc wcwidth(). */
+/* Share wcwidth's generated, freestanding data. Low bits encode width + 1. */
+struct unicode_range { uint32_t last; uint16_t flags, mapping; };
+struct case_delta { int upper, lower; };
+#include "../../../libc/src/wchar/unicode.inc"
+
 static unsigned pty_cell_width(uint32_t cp) {
-    if (cp >= 0x300 && cp <= 0x36f) return 0;
-    if ((cp >= 0x1100 && cp <= 0x115f) || cp == 0x2329 || cp == 0x232a ||
-        (cp >= 0x2e80 && cp <= 0xa4cf && cp != 0x303f) ||
-        (cp >= 0xac00 && cp <= 0xd7a3) || (cp >= 0xf900 && cp <= 0xfaff) ||
-        (cp >= 0xfe10 && cp <= 0xfe19) || (cp >= 0xfe30 && cp <= 0xfe6f) ||
-        (cp >= 0xff00 && cp <= 0xff60) || (cp >= 0xffe0 && cp <= 0xffe6) ||
-        (cp >= 0x1f300 && cp <= 0x1faff)) return 2;
-    return 1;
+    if (cp < 128) return 1;
+    size_t lo = 0, hi = sizeof(unicode_ranges) / sizeof(unicode_ranges[0]) - 1;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (unicode_ranges[mid].last < cp) lo = mid + 1;
+        else hi = mid;
+    }
+    unsigned encoded = unicode_ranges[lo].flags & 3;
+    return encoded ? encoded - 1 : 1; /* U+FFFD for nonprintables */
+}
+
+static bool pty_regional(uint32_t cp) {
+    return cp >= 0x1f1e6 && cp <= 0x1f1ff;
+}
+
+static bool pty_pictograph(uint32_t cp) {
+    return (cp >= 0x1f000 && cp <= 0x1faff && !pty_regional(cp)) ||
+           (cp >= 0x2190 && cp <= 0x2bff) || cp == 0xa9 || cp == 0xae ||
+           cp == 0x203c || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 ||
+           cp == 0x3030 || cp == 0x303d || cp == 0x3297 || cp == 0x3299;
+}
+
+/* TerminalSession::put_codepoint: return only newly occupied columns.
+ * A nonzero suffix means this scalar belongs to the preceding graphic. */
+static unsigned pty_cluster_push(pty_cluster_t *g, uint32_t cp) {
+    unsigned width = pty_cell_width(cp);
+    bool pair = pty_regional(cp) && pty_regional(g->base) && !g->suffix;
+    bool joined = g->after_joiner && pty_pictograph(cp);
+    bool toned = cp >= 0x1f3fb && cp <= 0x1f3ff && pty_pictograph(g->base);
+    if (!g->width || (width && !pair && !joined && !toned)) {
+        *g = (pty_cluster_t){.base = cp, .width = width};
+        return width;
+    }
+    g->after_joiner = cp == 0x200d && pty_pictograph(g->base);
+    if (g->suffix == 16) return 0; /* Cell::max_suffix; keep consuming joins */
+    ++g->suffix;
+    bool key = g->base == '#' || g->base == '*' || (g->base >= '0' && g->base <= '9');
+    if (g->width == 1 && (pair || joined || toned || (key && cp == 0x20e3) ||
+                          (cp == 0xfe0f && (key || pty_pictograph(g->base))))) {
+        g->width = 2;
+        return 1;
+    }
+    return 0;
 }
 
 static pty_utf8_t pty_utf8_start(uint8_t c) {
@@ -406,22 +465,34 @@ static void pty_track_byte(pty_pair_t *pty, pty_cursor_t *cursor, uint8_t c) {
      * sequence keeps that cell; only a valid completion corrects it. */
     pty_utf8_t *u = &cursor->utf8;
     if (u->remaining && (c & 0xc0) == 0x80) {
-        if (pty_utf8_append(u, c)) {
-            unsigned width = pty_cell_width(u->value);
+        bool valid = pty_utf8_append(u, c);
+        if (!u->remaining) {
+            unsigned width = pty_cluster_push(&cursor->cluster, valid ? u->value : 0xfffd);
             cursor->column = cursor->column - 1 + width;
-            if (cursor == &pty->cursor && pty->pending_width) *pty->pending_width = width;
+            if (cursor == &pty->cursor && pty->pending_width) {
+                *pty->pending_width = width;
+                pty->pending_width = NULL;
+            }
         }
-        if (!u->remaining && cursor == &pty->cursor) pty->pending_width = NULL;
         return;
     }
     if (cursor == &pty->cursor) pty->pending_width = NULL;
+    if (u->remaining) cursor->cluster = (pty_cluster_t){0};
     u->remaining = 0;
-    if (c >= 128 && (pty->term.c_iflag & TTY_IFLAG_IUTF8))
+    if (c >= 128 && (pty->term.c_iflag & TTY_IFLAG_IUTF8)) {
         *u = pty_utf8_start(c);
+        if (!u->remaining) cursor->cluster = (pty_cluster_t){0};
+        ++cursor->column;
+        return;
+    }
+    cursor->cluster = (pty_cluster_t){0};
     if (c == '\r' || (c == '\n' && (pty_post_flags(pty) & TTY_OFLAG_ONLRET))) cursor->column = 0;
     else if (c == '\t') cursor->column += pty_tab_width(cursor->column);
     else if (c == '\b' && cursor->column) --cursor->column;
-    else if (c >= ' ' && c != 127) ++cursor->column;
+    else if (c >= ' ' && c != 127) {
+        cursor->cluster = (pty_cluster_t){.base = c, .width = 1};
+        ++cursor->column;
+    }
 }
 
 static void pty_output_byte(pty_pair_t *pty, uint8_t c) {
@@ -460,38 +531,42 @@ static size_t pty_back(size_t head, size_t n) {
     return (head + PTY_BUFFER_SIZE - n) % PTY_BUFFER_SIZE;
 }
 
-/* Only join a complete UTF-8 scalar within the editable suffix. A stray
- * continuation, overlong encoding or truncated sequence loses one byte. */
-static size_t pty_scalar_size(const pty_pair_t *pty, size_t head, size_t left, uint32_t *cp) {
-    *cp = (uint8_t)pty->m2s_buf[pty_back(head, 1)];
-    if (*cp < 128) return 1;
-    size_t n = 1;
-    while (n < left && n < 4 && (pty->m2s_buf[pty_back(head, n)] & 0xc0) == 0x80) ++n;
-    pty_utf8_t u = pty_utf8_start(pty->m2s_buf[pty_back(head, n)]);
-    if (n > 1 && u.remaining == n - 1) {
-        for (size_t i = n - 1; i; --i) {
-            if (pty_utf8_append(&u, pty->m2s_buf[pty_back(head, i)])) {
-                *cp = u.value;
-                return n;
-            }
-        }
+/* A pending scalar is one independently erasable replacement. Only after
+ * validation may its lead become part of the previous cluster. */
+static void pty_edit_byte(pty_pair_t *pty, size_t slot) {
+    uint8_t c = pty->m2s_buf[slot];
+    pty_utf8_t *u = &pty->edit_utf8;
+    pty_cluster_t *g = &pty->edit_cluster;
+    pty->m2s_kind[slot] = PTY_DATA;
+    if (!(pty->term.c_iflag & TTY_IFLAG_IUTF8)) return;
+    if (u->remaining && (c & 0xc0) == 0x80) {
+        pty->m2s_kind[slot] = PTY_SUFFIX;
+        if (pty_utf8_append(u, c)) {
+            pty_cluster_push(g, u->value);
+            if (g->suffix) pty->m2s_kind[pty->edit_lead] = PTY_SUFFIX;
+        } else if (!u->remaining) *g = (pty_cluster_t){0};
+        return;
     }
-    return 1;
+    if (u->remaining) *g = (pty_cluster_t){0};
+    *u = pty_utf8_start(c);
+    if (u->remaining) pty->edit_lead = slot;
+    else if (c >= ' ' && c < 127) pty_cluster_push(g, c);
+    else *g = (pty_cluster_t){0};
 }
 
-/* Marks belong to the preceding graphic, never to a tab, control, broken
- * byte or the last character of an already committed record. */
-static size_t pty_char_size(const pty_pair_t *pty, size_t head, size_t left) {
-    if (!(pty->term.c_iflag & TTY_IFLAG_IUTF8)) return 1;
-    size_t size = 0;
-    while (size < left) {
-        uint32_t cp;
-        size_t n = pty_scalar_size(pty, pty_back(head, size), left - size, &cp);
-        if (size && n == 1 && (cp < ' ' || cp >= 127)) break;
-        size += n;
-        if (pty_cell_width(cp)) break;
+static void pty_rebuild_edit(pty_pair_t *pty, size_t count) {
+    pty->edit_cluster = (pty_cluster_t){0};
+    pty->edit_utf8.remaining = 0;
+    for (; count; --count) pty_edit_byte(pty, pty_back(pty->m2s_head, count));
+}
+
+static size_t pty_cluster_size(const pty_pair_t *pty, size_t head, size_t left) {
+    size_t n = 0;
+    while (n < left) {
+        ++n;
+        if (pty->m2s_kind[pty_back(head, n)] != PTY_SUFFIX) break;
     }
-    return size;
+    return n;
 }
 
 static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
@@ -504,7 +579,7 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
     size_t head = pty->m2s_head, length = 0;
     bool seen_word = false;
     do {
-        size_t n = pty_char_size(pty, head, left);
+        size_t n = pty_cluster_size(pty, head, left);
         size_t slot = pty_back(head, n);
         uint8_t ch = pty->m2s_buf[slot];
         if (word) {
@@ -550,6 +625,7 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
     }
     pty->m2s_head = head;
     pty->m2s_count = pty->m2s_ready + left;
+    pty_rebuild_edit(pty, pty_cluster_size(pty, head, left));
     return true;
 }
 
@@ -611,6 +687,7 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
             else pty_echo_data(pty, slot);
         } else pty->echo_width[slot] = 0;
         pty->m2s_kind[slot] = eof ? PTY_EOF : eol ? PTY_EOL : PTY_DATA;
+        if (canon && !eof && !eol) pty_edit_byte(pty, slot);
         pty->m2s_head = (slot + 1) % PTY_BUFFER_SIZE;
         ++pty->m2s_count;
     }
@@ -622,6 +699,7 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
     }
     if (!canon || eof || eol) {
         pty->pending_width = NULL;
+        if (canon) pty_rebuild_edit(pty, 0);
         pty->m2s_ready = pty->m2s_count;
     }
     return true;
@@ -918,7 +996,7 @@ static int pty_drain_locked(pty_pair_t *pty, char *dst, size_t size, size_t *don
         pty->m2s_tail = (tail + n) % PTY_BUFFER_SIZE;
         pty->m2s_count -= n;
         pty->m2s_ready -= n;
-        if (pty->m2s_kind[tail + n - 1] != PTY_DATA) break;
+        if (pty->m2s_kind[tail + n - 1] == PTY_EOL || eof) break;
     }
     return 0;
 }
