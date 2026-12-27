@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -768,16 +769,26 @@ bool read_history(Profile &profile, ClosedTabHistory &history, file_version_t &v
 
 } // namespace
 
-enum class HistoryEdit { Capture, Inspect, Reopen, Check, Add, Remove, Clear, Disable, Enable };
+enum class HistoryEdit { Capture, Inspect, Reopen, Check, Add, Claim, Failed, Remove, Clear, Disable, Enable };
+
+static std::string closed_problem(const ClosedTab &entry) {
+    if (entry.owner) return "Unconfirmed restore";
+    SessionDirectory dir{entry.path, entry.identity};
+    return prepare_directory(dir);
+}
 
 struct HistoryOperation {
     HistoryEdit edit;
     uint64_t generation;
     ClosedTab entry;
     ClosedTabHistory snapshot;
+    std::map<uint64_t, ClosedTab> choices;
+    std::map<uint64_t, std::string> availability;
     file_version_t version{}, directory{}, base{}, staged{};
     uint64_t published_id{};
     std::function<void(HistoryOperation &)> complete;
+    std::function<void(bool)> settled;
+    bool claimed{};
     bool ready{true}, success{};
     std::atomic<bool> done{false};
 
@@ -812,7 +823,17 @@ struct ClosedTabQueue {
 bool HistoryOperation::execute() {
     Profile profile(ProfileKind::History);
     if (edit == HistoryEdit::Check) return !profile.path.empty() && version_at(profile.path, version);
-    if (complete) return read_history(profile, snapshot, version);
+    if (complete && edit != HistoryEdit::Claim) {
+        if (!read_history(profile, snapshot, version)) return false;
+        if (edit == HistoryEdit::Inspect) {
+            for (const auto &item : snapshot.entries) {
+                auto choice = choices.find(item.id);
+                availability[item.id] = closed_problem(choice != choices.end() && item.matches(choice->second)
+                                                        ? choice->second : item);
+            }
+        }
+        return true;
+    }
     profile.directory = directory;
     for (int attempt = 0; attempt < 8; ++attempt) {
         ClosedTabHistory history;
@@ -831,14 +852,27 @@ bool HistoryOperation::execute() {
         if (edit == HistoryEdit::Add) {
             if (!history.enabled || history.generation != generation) return true;
             if (history.last_id == UINT64_MAX) return false;
-            if (entries.size() == ClosedTabHistory::capacity) entries.erase(entries.begin());
+            if (entries.size() == ClosedTabHistory::capacity) {
+                auto oldest = std::find_if(entries.begin(), entries.end(), [](const auto &e) { return !e.owner; });
+                if (oldest == entries.end()) return false;
+                entries.erase(oldest);
+            }
             entries.push_back(entry);
             entries.back().id = ++history.last_id;
-        } else if (edit == HistoryEdit::Remove) {
+        } else if (edit == HistoryEdit::Remove || edit == HistoryEdit::Failed || edit == HistoryEdit::Claim) {
             if (history.generation != generation) return true;
-            auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &e) { return e.id == entry.id; });
+            auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &e) { return e.matches(entry); });
             if (it == entries.end()) return !staged.filesystem || sync_parent_directory(profile.path);
-            entries.erase(it);
+            if (edit == HistoryEdit::Claim) {
+                if (history.last_id == UINT64_MAX) return false;
+                *it = entry; // includes only a picker-approved replacement, if any
+                it->revision = ++history.last_id;
+                it->owner = getpid();
+                it->failure.clear();
+            } else if (edit == HistoryEdit::Failed) {
+                it->owner = 0;
+                it->failure = entry.failure;
+            } else entries.erase(it);
         } else {
             if (edit == HistoryEdit::Enable) {
                 if (history.enabled) return true;
@@ -861,9 +895,18 @@ bool HistoryOperation::execute() {
         file_version_t version{};
         if (!read_history(profile, latest, version) || !version.filesystem ||
             same_version(version, intent.base) || !sync_parent_directory(profile.path)) return false;
-        if (same_version(version, intent.staged)) return latest.encode() == intent.data;
+        if (same_version(version, intent.staged) && latest.encode() != intent.data) return false;
         // A later publication must descend from our guarded journal.
         if (latest.generation < history.generation || latest.last_id < history.last_id) return false;
+        if (edit == HistoryEdit::Claim) {
+            for (const auto &current : latest.entries) {
+                if (current.id != entry.id || current.revision != published_id ||
+                    current.generation != generation || current.owner != uint64_t(getpid())) continue;
+                entry = current;
+                claimed = true;
+                break;
+            }
+        }
         if (edit == HistoryEdit::Remove)
             return std::none_of(latest.entries.begin(), latest.entries.end(), [&](const auto &e) { return e.id == entry.id; });
         return true;
@@ -1343,7 +1386,10 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
     dialog_->on_dismissed.connect([this] {
         if (repairs_) repairs_->set_visible(false);
         repair_job_.reset();
-        if (waiting_history_) workspace_.history->notified = false;
+        // Cancelling the prompt cannot strand a batch waiting for its write.
+        if (auto queue = workspace_.history; queue && (waiting_history_ ||
+            (queue->failed && std::any_of(queue->pending.begin(), queue->pending.end(),
+                [](const auto &job) { return bool(job->settled); })))) queue->notified = false;
         if (write_) stay_open_ = true;
         name_input_->set_visible(false);
         submit_input_ = {};
@@ -1365,7 +1411,7 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
         Application::instance()->set_timeout(0, [weak = weak_from_this(), previous = previous_focus_] {
             auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
             if (self && !self->restore_dirs_.empty()) self->restore_next();
-            if (self && self->close_after_spawn_ && !self->pending_ && self->restore_dirs_.empty() &&
+            if (self && self->close_after_spawn_ && !self->pending_ && self->restore_dirs_.empty() && self->reopening_.empty() &&
                 !self->dialog_->is_visible()) {
                 self->close_after_spawn_ = false;
                 self->close_window();
@@ -1517,7 +1563,7 @@ void TerminalTabs::session_notice(const std::string &message) {
 bool TerminalTabs::session_busy() const {
     for (const auto &entry : workspace_.windows) {
         auto *owner = entry.first;
-        if (owner->write_ || owner->pending_ || !owner->restore_dirs_.empty() ||
+        if (owner->write_ || owner->pending_ || !owner->restore_dirs_.empty() || !owner->reopening_.empty() ||
             (owner != this && owner->dialog_->is_visible())) return true;
     }
     return false;
@@ -1741,7 +1787,7 @@ void TerminalTabs::restore_layout(WindowLayout layout, const std::string &title)
 
 void TerminalTabs::open_directories(const std::vector<std::string> &paths,
                                     const std::vector<std::string> &command, const std::string &title) {
-    if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty()) return;
+    if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
     if (paths.empty() || paths.size() > max_tabs || (!command.empty() && paths.size() != 1))
         return launch_error("Invalid number of working directories.");
     // Pin the entire batch before the first child can change a later path.
@@ -1785,7 +1831,7 @@ void TerminalTabs::restore_next() {
 }
 
 void TerminalTabs::retry_tab(Tab tab) {
-    if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty()) return;
+    if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
     auto it = shell_dirs_.find(tab.get());
     if (it == shell_dirs_.end() || !it->second.failed) return;
     dialog_->present("Could not start tab", retry_options_.at(tab.get()).error + "\n" + it->second.path,
@@ -1793,8 +1839,8 @@ void TerminalTabs::retry_tab(Tab tab) {
         "Change folder", [this, tab] { choose_directory(tab); });
 }
 
-void TerminalTabs::choose_directory(Tab retry, HistoryEntry reopening) {
-    if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty()) return;
+void TerminalTabs::choose_directory(Tab retry) {
+    if (closing_window_ || dialog_->is_visible() || write_ || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
     cancel_drag();
     hide_sessions();
     if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
@@ -1802,9 +1848,8 @@ void TerminalTabs::choose_directory(Tab retry, HistoryEntry reopening) {
     name_input_->set_placeholder("Working directory");
     name_input_->set_text(initial.empty() ? home_directory() : initial);
     name_input_->set_visible(true);
-    submit_input_ = [this, retry, reopening](std::string path) {
+    submit_input_ = [this, retry](std::string path) {
         if (path.empty()) return session_notice("Enter a working directory.");
-        if (reopening) return reopen_tab(reopening, std::move(path));
         if (!retry) return open_directories({path});
         auto it = shell_dirs_.find(retry.get());
         if (it == shell_dirs_.end() || !it->second.failed) return;
@@ -1813,7 +1858,7 @@ void TerminalTabs::choose_directory(Tab retry, HistoryEntry reopening) {
         it->second.identity = {};
         launch_saved(retry);
     };
-    dialog_->present(retry || reopening ? "Change working directory" : "New tab in folder", "", "Start",
+    dialog_->present(retry ? "Change working directory" : "New tab in folder", "", "Start",
         [this, submit = submit_input_] { submit(name_input_->text()); });
     name_input_->set_focus();
 }
@@ -2195,7 +2240,7 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
     for (const auto &entry : workspace_.windows) {
         auto *other = entry.first;
         if (other != this && !other->set_ && !other->closing_window_ &&
-            (other->pending_ || !other->restore_dirs_.empty() ||
+            (other->pending_ || !other->restore_dirs_.empty() || !other->reopening_.empty() ||
              std::any_of(other->tabs_.begin(), other->tabs_.end(), [](const Tab &tab) { return !tab->closing(); }))) {
             if (!dirs.empty()) workspace_.closed.push_back({std::move(dirs), active, window_id_, window_order_});
             return false;
@@ -2223,7 +2268,7 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
 }
 
 void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
-    if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
+    if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
     std::string directory;
     if (command.empty() && !tabs_.empty()) directory = tabs_[active_tab_]->working_directory();
     start_tab(command, title, {directory});
@@ -2266,6 +2311,7 @@ void TerminalTabs::pump_history(Workspace &workspace) {
         else {
             for (auto &[owner, window] : workspace.windows)
                 if (owner->closed_tabs_) owner->hide_sessions();
+            if (item->settled) item->settled(true);
         }
     }
     if (queue.pending.empty()) {
@@ -2279,8 +2325,14 @@ void TerminalTabs::pump_history(Workspace &workspace) {
     if (queue.failed) {
         // Keep the privacy controls accessible even with a failed add.
         next = std::find_if(next, queue.pending.end(), [](const auto &job) {
-            return job->edit == HistoryEdit::Inspect || job->edit == HistoryEdit::Check;
+            return job->edit == HistoryEdit::Inspect || job->edit == HistoryEdit::Check || job->edit == HistoryEdit::Claim;
         });
+        if (next != queue.pending.end() && (*next)->edit == HistoryEdit::Claim) {
+            auto cancelled = *next;
+            queue.pending.erase(next);
+            cancelled->complete(*cancelled);
+            return;
+        }
     }
     if (next == queue.pending.end()) {
         if (auto prompt = queue.prompt.lock(); prompt && prompt->is_visible()) return;
@@ -2296,10 +2348,12 @@ void TerminalTabs::pump_history(Workspace &workspace) {
                 if (!queue.failed || queue.pending.front() != failed) return;
                 if (skip) queue.pending.pop_front();
                 queue.failed = false;
+                if (skip && failed->settled) failed->settled(false);
             };
             owner->add_child(owner->dialog_);
             owner->dialog_->arrange({0, 0, owner->width(), owner->height()});
             owner->dialog_->present("Closed tab history not saved",
+                failed->settled ? "Retry saves only the result. No shell will restart.\nSkipping leaves unconfirmed tabs for review." :
                 "Could not confirm the change on disk.\nRetry or skip this change. Closed processes stay closed.",
                 "Retry", [resolve] { resolve(false); }, "Skip change", [resolve] { resolve(true); });
             return;
@@ -2324,6 +2378,7 @@ void TerminalTabs::pump_history(Workspace &workspace) {
 
 void TerminalTabs::read_closed(HistoryEdit edit, std::function<void(TerminalTabs &, HistoryOperation &)> callback) {
     auto job = std::make_shared<HistoryOperation>(edit);
+    if (edit == HistoryEdit::Inspect) job->choices = marked_;
     job->complete = [weak = weak_from_this(), callback = std::move(callback)](HistoryOperation &result) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (self && !self->closing_window_) callback(*self, result);
@@ -2339,15 +2394,33 @@ void TerminalTabs::show_history() {
         if (self.dialog_->is_visible() || self.session_busy() || self.tabs_.empty()) return;
         if (!job.success) return self.session_notice("Cannot read private tab history.");
         self.history_version_ = job.version;
+        self.availability_ = std::move(job.availability);
+        self.reviewing_history_ = false;
         self.display_history(std::move(job.snapshot));
     });
 }
 
-void TerminalTabs::display_history(ClosedTabHistory history) {
+void TerminalTabs::display_history(ClosedTabHistory history, int selected) {
     std::vector<ListEntry> rows;
+    for (auto it = marked_.begin(); it != marked_.end();) {
+        if (std::none_of(history.entries.begin(), history.entries.end(), [&](const auto &e) {
+                return e.matches(it->second);
+            })) it = marked_.erase(it);
+        else ++it;
+    }
+    if (!history.entries.empty()) {
+        rows.push_back({"Restore selected / retry", std::to_string(marked_.size()), {}});
+        rows.push_back({reviewing_history_ ? "Back to selection" : "Change folder or forget a tab…", {}, {}});
+    }
     for (auto it = history.entries.rbegin(); it != history.entries.rend(); ++it) {
-        auto path = valid_name(it->path) ? it->path : "[Non-text folder name]";
-        rows.push_back({std::move(path), "Tab " + std::to_string(it->position + 1), {}});
+        auto mark = marked_.find(it->id);
+        bool checked = mark != marked_.end();
+        const auto &item = checked ? mark->second : *it;
+        auto path = valid_name(item.path) ? item.path : "[Non-text folder name]";
+        auto status = availability_.at(item.id);
+        if (status.empty()) status = item.failure.empty() ? "Ready" :
+            valid_name(item.failure) ? "Retry: " + item.failure : "Launch failed";
+        rows.push_back({(checked ? "[x] " : "[ ] ") + std::to_string(item.position + 1) + "  " + path, status, {}});
     }
     if (history.enabled) {
         rows.push_back({"Clear closed tabs…", std::to_string(history.entries.size()), {}});
@@ -2356,24 +2429,95 @@ void TerminalTabs::display_history(ClosedTabHistory history) {
     menu_job_.reset();
     closed_tabs_ = std::move(history);
     layout_tabs(false);
-    sessions_->set_entries(std::move(rows));
-    sessions_->set_selected(0);
+    sessions_->set_entries(std::move(rows), sessions_->is_visible());
+    sessions_->set_selected(selected);
     sessions_->set_visible(true);
     sessions_->set_focus();
 }
 
-void TerminalTabs::select_history(int index) {
-    auto history = std::move(*closed_tabs_);
-    hide_sessions();
-    if (session_busy() || index < 0) return;
-    int count = int(history.entries.size());
-    if (index < count) {
-        auto entry = std::make_shared<ClosedTab>(std::move(history.entries[count - 1 - index]));
-        dialog_->present("Closed tab " + std::to_string(entry->position + 1),
-            valid_name(entry->path) ? entry->path : "[Non-text folder name]", "Reopen",
-            [this, entry] { reopen_tab(entry); }, "Forget tab", [this, entry] { forget_closed(entry); });
+void TerminalTabs::review_closed(HistoryEntry entry, const std::string &problem) {
+    auto path = valid_name(entry->path) ? entry->path : "[Non-text folder name]";
+    auto forget = [this, entry] { forget_closed(entry); };
+    if (entry->owner) {
+        // A crash can leave the outcome unknowable. Never replay a claim on
+        // startup or Ctrl+Shift+T, even if the claiming process disappeared.
+        if (entry->owner != uint64_t(getpid()) && !kill(pid_t(entry->owner), 0))
+            return session_notice("Another terminal is restoring this tab.");
+        dialog_->present("Unconfirmed restore", path + "\nA shell may already have started. Start another?",
+            "Start again", [this, entry] {
+                if (session_busy()) return;
+                reopening_ = {*entry};
+                reopen_failed_ = false;
+                reopen_next();
+            }, "Forget tab", forget);
         return;
     }
+    bool reviewing = reviewing_history_;
+    auto detail = problem.empty() && valid_name(entry->failure) ? entry->failure : problem;
+    dialog_->present("Closed tab " + std::to_string(entry->position + 1), path + "\n" + detail,
+        "Change folder", [this, entry] {
+            history_picker_ = std::make_shared<FilePicker>("Choose working directory", false, home_directory(), &window_);
+            history_picker_->choose_directory().connect([weak = weak_from_this(), entry](const std::string &path, file_version_t token) {
+                auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+                if (!self || self->closing_window_ || self->session_busy()) return;
+                SessionDirectory dir{path, token};
+                if (!token.filesystem || !token.generation || path.empty() || path.front() != '/' ||
+                    !valid_name(path) || !prepare_directory(dir).empty())
+                    return self->session_notice("The chosen directory changed or is unavailable.");
+                auto &choice = self->marked_[entry->id];
+                choice = *entry;
+                choice.path = path;
+                choice.identity = token;
+                choice.failure.clear();
+                self->show_history();
+            });
+            history_picker_->show();
+        }, reviewing_history_ ? "Forget tab" : "Skip", [this, forget, entry, reviewing] {
+            if (reviewing) return forget();
+            marked_.erase(entry->id);
+            show_history();
+        });
+    reviewing_history_ = false;
+}
+
+void TerminalTabs::select_history(int index) {
+    if (session_busy() || index < 0) return;
+    auto history = std::move(*closed_tabs_);
+    int count = int(history.entries.size());
+    if (count && index == 1) {
+        reviewing_history_ = !reviewing_history_;
+        return display_history(std::move(history), index);
+    }
+    if (count && index == 0) {
+        hide_sessions();
+        if (marked_.empty()) return session_notice("Select closed tabs first. Choose a missing folder to repair it.");
+        // Undo closes in reverse order. Equal strip positions then reproduce
+        // the original order, including consecutive closes at the same slot.
+        for (const auto &e : history.entries) {
+            auto mark = marked_.find(e.id);
+            if (mark != marked_.end() && e.matches(mark->second)) reopening_.push_back(mark->second);
+        }
+        reviewing_history_ = reopen_failed_ = false;
+        return reopen_next();
+    }
+    if (count && index < count + 2) {
+        auto entry = std::make_shared<ClosedTab>(history.entries[count + 1 - index]);
+        auto mark = marked_.find(entry->id);
+        if (mark != marked_.end()) *entry = mark->second;
+        auto problem = closed_problem(*entry);
+        if (reviewing_history_ || (mark == marked_.end() && !problem.empty())) {
+            hide_sessions();
+            return review_closed(entry, problem);
+        }
+        if (mark == marked_.end()) marked_[entry->id] = *entry;
+        else {
+            marked_.erase(mark);
+            availability_[entry->id] = closed_problem(history.entries[count + 1 - index]);
+        }
+        return display_history(std::move(history), index);
+    }
+    hide_sessions();
+    if (count) index -= 2;
     if (index > count + int(history.enabled)) return;
     bool enable = !history.enabled, disable = index > count;
     auto edit = enable ? HistoryEdit::Enable : disable ? HistoryEdit::Disable : HistoryEdit::Clear;
@@ -2390,49 +2534,89 @@ void TerminalTabs::forget_closed(const HistoryEntry &entry) {
     queue_history(std::move(job));
 }
 
-void TerminalTabs::reopen_tab(HistoryEntry entry, std::string replacement) {
+void TerminalTabs::reopen_tab() {
     if (closing_window_ || dialog_->is_visible() || session_busy()) return;
     cancel_drag();
     hide_sessions();
-    read_closed(HistoryEdit::Reopen, [entry, replacement = std::move(replacement)](TerminalTabs &self, HistoryOperation &job) mutable {
+    read_closed(HistoryEdit::Reopen, [](TerminalTabs &self, HistoryOperation &job) {
         if (self.dialog_->is_visible() || self.session_busy() || self.tabs_.empty()) return;
         if (!job.success) return self.session_notice("Cannot read private tab history.");
-        self.reopen_checked(job.snapshot, entry, std::move(replacement));
+        if (!job.snapshot.enabled) return self.session_notice("Closed tab history is disabled.");
+        if (job.snapshot.entries.empty()) return self.session_notice("No recently closed tabs.");
+        auto entry = std::make_shared<ClosedTab>(job.snapshot.entries.back());
+        auto problem = closed_problem(*entry);
+        if (!problem.empty()) return self.review_closed(entry, problem);
+        self.reopening_ = {*entry};
+        self.reopen_failed_ = false;
+        self.reopen_next();
     });
 }
 
-void TerminalTabs::reopen_checked(ClosedTabHistory &history, HistoryEntry entry, std::string replacement) {
-    if (!history.enabled) return session_notice("Closed tab history is disabled.");
-    if (history.entries.empty()) return session_notice("No recently closed tabs.");
-    if (!entry) entry = std::make_shared<ClosedTab>(history.entries.back());
-    else if (entry->generation != history.generation ||
-             std::none_of(history.entries.begin(), history.entries.end(), [&](const auto &e) { return e.id == entry->id; }))
-        return session_notice("This tab is no longer in the closed tab history.");
-
-    size_t total = 0;
-    for (const auto &[owner, window] : workspace_.windows)
-        if (!owner->closing_window_ && owner->set_ == set_) total += owner->tabs_.size();
-    if (!set_ && !workspace_.isolated)
-        for (const auto &layout : workspace_.closed) total += layout.dirs.size();
-    if (total >= max_tabs) return session_notice("Cannot reopen tab: the session limit is 128 tabs.");
-
-    SessionDirectory dir{entry->path, entry->identity};
-    std::string error;
-    if (!replacement.empty()) {
-        dir.path = std::move(replacement);
-        dir.identity = {};
-    } else if (!dir.identity.filesystem || !dir.identity.generation) {
-        // Never approve a path for the first time after its process has gone.
-        error = "Original directory could not be verified";
+void TerminalTabs::reopen_next() {
+    if (close_after_spawn_) {
+        reopening_.clear();
+        close_after_spawn_ = false;
+        return close_window();
     }
-    if (error.empty()) error = prepare_directory(dir);
-    if (!error.empty()) {
-        dialog_->present("Cannot reopen tab", error + "\n" + dir.path,
-            "Change folder", [this, entry] { choose_directory({}, entry); },
-            "Forget tab", [this, entry] { forget_closed(entry); });
+    if (reopening_.empty()) {
+        if (reopen_failed_) show_history();
         return;
     }
-    start_tab({}, {}, std::move(dir), entry);
+    auto job = std::make_shared<HistoryOperation>(HistoryEdit::Claim, reopening_.back().generation);
+    job->entry = reopening_.back();
+    job->complete = [weak = weak_from_this()](HistoryOperation &result) {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        if (!self || self->closing_window_) return;
+        if (!result.success) {
+            self->reopening_.clear();
+            if (self->close_after_spawn_) return self->reopen_next();
+            return self->session_notice("Could not reserve the tab. Review closed tab history before retrying.");
+        }
+        if (!result.claimed) {
+            self->reopening_.pop_back();
+            self->reopen_failed_ = true;
+            return self->reopen_next();
+        }
+        auto entry = std::make_shared<ClosedTab>(result.entry);
+        size_t total = 0;
+        for (const auto &[owner, window] : self->workspace_.windows)
+            if (!owner->closing_window_ && owner->set_ == self->set_)
+                total += owner->tabs_.size() + bool(owner->pending_);
+        if (!self->set_ && !self->workspace_.isolated)
+            for (const auto &layout : self->workspace_.closed) total += layout.dirs.size();
+        if (total >= max_tabs) return self->finish_reopen(entry, "Session limit: 128 tabs");
+        if (self->close_after_spawn_ || self->pending_ || self->write_ || self->dialog_->is_visible())
+            return self->finish_reopen(entry, "Window busy");
+        SessionDirectory dir{entry->path, entry->identity};
+        auto error = prepare_directory(dir);
+        if (!error.empty()) return self->finish_reopen(entry, error);
+        self->start_tab({}, {}, std::move(dir), entry);
+    };
+    queue_history(std::move(job));
+}
+
+void TerminalTabs::finish_reopen(HistoryEntry entry, std::string failure) {
+    auto job = std::make_shared<HistoryOperation>(failure.empty() ? HistoryEdit::Remove : HistoryEdit::Failed,
+                                                  entry->generation);
+    job->entry = *entry;
+    marked_.erase(entry->id);
+    if (!failure.empty()) {
+        job->entry.failure = valid_name(failure) ? failure : "Shell launch failed";
+        reopen_failed_ = true;
+    }
+    // Persistence retries retain only this result. Do not advance the batch
+    // until the result has been merged into the latest history generation.
+    job->settled = [weak = weak_from_this()](bool saved) {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        if (!self || self->closing_window_) return;
+        self->reopening_.pop_back();
+        if (!saved) {
+            self->reopening_.clear();
+            self->reopen_failed_ = true;
+        }
+        self->reopen_next();
+    };
+    queue_history(std::move(job));
 }
 
 void TerminalTabs::start_tab(const std::vector<std::string> &command, const std::string &title,
@@ -2449,15 +2633,19 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || !self->pending_) return;
         auto tab = std::move(self->pending_);
+        if (!ok && reopening)
+            return self->finish_reopen(reopening, tab->start_error().empty() ? "Shell launch failed" : tab->start_error());
         if (!ok) self->launch_error(tab->start_error());
         else {
             if (reopening) {
                 // Other PTYs may have completed their close while this one started.
-                self->forget_closed(reopening);
                 self->shell_dirs_[tab.get()] = std::move(directory);
             }
             self->attach_tab(std::move(tab), shell || self->workspace_.isolated);
-            if (reopening) self->move_active(reopening->position);
+            if (reopening) {
+                self->move_active(reopening->position);
+                return self->finish_reopen(reopening, {});
+            }
         }
         if (self->close_after_spawn_) {
             self->close_after_spawn_ = false;
@@ -2535,7 +2723,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell) {
 
 void TerminalTabs::new_window(bool detach) {
     if (closing_window_ || waiting_preferences_ || dialog_->is_visible() || write_ || pending_ ||
-        !restore_dirs_.empty() || tabs_.empty()) return;
+        !restore_dirs_.empty() || !reopening_.empty() || tabs_.empty()) return;
     auto tab = tabs_[active_tab_];
     if (tab->closing() || (detach && tab->export_pending())) return;
     cancel_drag();
@@ -2632,7 +2820,7 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
     bool whole_window = !target || std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) {
         return t == target || t->closing();
     });
-    if (whole_window && (pending_ || !restore_dirs_.empty())) {
+    if (whole_window && (pending_ || !restore_dirs_.empty() || !reopening_.empty())) {
         if (!target) close_after_spawn_ = true;
         // Do not remove the last live tab while its replacement is starting.
         return;
@@ -2874,11 +3062,11 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int count = static_cast<int>(tabs_.size());
     const int row = ThemeManager::instance().control_height() + ui_px(4);
     const int top = tab_bar_rect_.bottom();
-    const int items = closed_tabs_ ? int(closed_tabs_->entries.size()) + 1 + int(closed_tabs_->enabled) :
+    const int items = closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 3) + int(closed_tabs_->enabled) :
                       !menu_job_ ? count + 2 :
                       menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 3 : 4;
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});
-    const int menu_w = std::min(width(), ui_px(340));
+    const int menu_w = std::min(width(), ui_px(closed_tabs_ ? 620 : 340));
     sessions_->arrange({width() - menu_w, top, menu_w, std::min(height() - top, rows * row)});
     if (!count || tab_bar_rect_.is_empty()) return;
 
