@@ -1,4 +1,5 @@
 #include "ImageViewerWindow.hpp"
+#include "BatchExportJournal.hpp"
 #include <cstdio>
 #include <cerrno>
 #include <sys/inotify.h>
@@ -145,6 +146,8 @@ bool ImageViewerWindow::Document::matches_path() const {
 
 struct ImageViewerWindow::Export {
     std::function<int(Worker &, Export &)> batch_step;
+    std::function<int()> before_publish;
+    bool checkpoint_unchanged{};
     // Only the UI thread reads or changes the action awaiting publication.
     std::function<void()> proceed;
     std::shared_ptr<const Document> document;
@@ -169,7 +172,8 @@ struct ImageViewerWindow::Export {
     std::unique_ptr<File> directory;
     std::string folder, temporary;
     file_version_t staged{};
-    int reconcile(int cause = EIO);
+    PngProof proof;
+    int reconcile(int cause = EIO, bool inspect_only = false);
 };
 
 static constexpr uint32_t watch_mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB |
@@ -816,11 +820,18 @@ public:
 // window can navigate or edit without changing the frozen selection or pixels.
 struct ImageViewerWindow::BatchWindow final : Window {
     struct Row {
-        std::string path, result;
-        bool ready{}, published{};
-        // Retain only publication evidence, never decoded pixels, on ambiguity.
-        std::shared_ptr<Export> check;
+        enum State : uint8_t { Unpublished, Staged, Sync, Saved } state{};
+        std::string path, temporary, result;
+        file_version_t staged{};
+        PngProof proof;
+        bool ready{}, conflict{};
     };
+    BatchExportJournal journal;
+    enum class Operation { Load, Forget, Plan, Begin, ExportRow } operation = Operation::Load;
+    bool recorded{}, blocked{}, confirm_forget{};
+    int journal_error{};
+    int initial_selection;
+    int resolve = -1;
     Files choices;
     std::shared_ptr<Files> sources;
     std::vector<Row> rows;
@@ -840,10 +851,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<Button> back = std::make_shared<Button>("Preview all");
     std::shared_ptr<Button> action = std::make_shared<Button>("Preview selected");
     std::shared_ptr<Button> cancel = std::make_shared<Button>("Close");
+    std::shared_ptr<Button> forget = std::make_shared<Button>("Forget record");
+    std::shared_ptr<Button> replace = std::make_shared<Button>("Use current source / new copy");
     std::unique_ptr<Worker> worker = std::make_unique<Worker>();
 
     BatchWindow(Files files, const std::string &initial, int selected)
-        : Window({ui_px(704), ui_px(522)}, "Batch PNG — originals from disk"), choices(std::move(files)) {
+        : Window({ui_px(704), ui_px(566)}, "Batch PNG — originals from disk"), initial_selection(selected), choices(std::move(files)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
@@ -862,6 +875,29 @@ struct ImageViewerWindow::BatchWindow final : Window {
         place(back, 14, 472, 190);
         place(action, 316, 472, 242);
         place(cancel, 570, 472, 120);
+        place(forget, 14, 516, 190);
+        place(replace, 316, 516, 374);
+        forget->on_click.connect([this] {
+            if (active || !recorded) return;
+            if (!confirm_forget) {
+                confirm_forget = true;
+                forget->set_text("Confirm forget");
+                return message->set_text("Remove only the saved batch record? All images stay on disk.");
+            }
+            operation = Operation::Forget;
+            auto job = std::make_shared<Export>();
+            job->batch_step = [this](Worker &, Export &) { return journal.forget(); };
+            submit(job);
+        });
+        replace->on_click.connect([this] {
+            if (active || !started) return;
+            int index = list->selected();
+            if (index < 0 || size_t(index) >= rows.size() || !rows[index].conflict)
+                return message->set_text("Select a changed source or output first.");
+            resolve = index;
+            preview = false;
+            prepare(false);
+        });
         action->set_accent(true);
         back->on_click.connect([this] {
             if (active) return;
@@ -878,10 +914,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
         action->on_click.connect([this] {
             if (active) return;
             if (!preview) return prepare(false);
-            started = running = true;
             preview = false;
             cursor = 0;
-            advance();
+            operation = Operation::Begin;
+            auto job = std::make_shared<Export>();
+            job->batch_step = [this](Worker &, Export &) { return checkpoint(); };
+            submit(job);
         });
         cancel->on_click.connect([this] { close(); });
         set_close_guard([this] {
@@ -892,11 +930,24 @@ struct ImageViewerWindow::BatchWindow final : Window {
         });
         on_close.connect([this] { shutdown(); });
         select_sources(selected);
-        if (worker->started) Application::instance()->watch_fd(worker->fd, [this] { receive(); });
+        if (worker->started) {
+            Application::instance()->watch_fd(worker->fd, [this] { receive(); });
+            message->set_text("Looking for a saved PNG batch…");
+            auto job = std::make_shared<Export>();
+            job->batch_step = [this](Worker &, Export &) {
+                std::string bytes;
+                if (int error = journal.load(bytes)) return error;
+                if (bytes.empty()) return 0;
+                return transfer(bytes, true) ? 0 : EINVAL;
+            };
+            submit(job);
+        }
         else {
             message->set_text("Cannot start export worker");
             action->set_enabled(false);
             back->set_enabled(false);
+            forget->set_enabled(false);
+            replace->set_enabled(false);
         }
     }
 
@@ -906,6 +957,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (worker->started && Application::instance()) Application::instance()->unwatch_fd(worker->fd);
         if (active) interrupt();
         worker.reset();
+        journal.release();
     }
     void interrupt() {
         pthread_mutex_lock(&worker->mutex);
@@ -917,17 +969,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (event.keysym() == XK_Escape) close();
     }
     void controls() {
-        const bool editable = !active && !preview;
+        confirm_forget = false;
+        forget->set_text("Forget record");
+        forget->set_enabled(!active && recorded && !blocked);
+        replace->set_enabled(!active && started && !blocked);
+        const bool editable = !active && !preview && !blocked;
         destination->set_enabled(editable && !started);
         limit->set_enabled(editable && !started);
         pixels->set_enabled(editable && !started);
         copies->set_enabled(editable);
         cancel->set_text(active ? "Cancel" : "Close");
-        back->set_enabled(!active && (!started || preview));
+        back->set_enabled(!active && !blocked && (!started || preview));
         back->set_text(started ? "Change policy" : preview ? "Change selection" : "Preview all");
-        action->set_enabled(!active);
-        action->set_text(preview ? (started ? "Retry unfinished" : "Export PNG") :
-                         started ? "Preview unfinished" : "Preview selected");
+        action->set_enabled(!active && !blocked);
+        action->set_text(preview ? (started ? "Resume unfinished" : "Export PNG") :
+                         started ? "Verify batch" : "Preview selected");
         update();
     }
     void select_sources(int selected) {
@@ -949,6 +1005,57 @@ struct ImageViewerWindow::BatchWindow final : Window {
         pthread_cond_signal(&worker->wake);
         pthread_mutex_unlock(&worker->mutex);
         controls();
+    }
+    bool transfer(std::string &bytes, bool reading) {
+        BatchExportJournal::Codec io{bytes, reading};
+        uint32_t magic = 0x31425053, count = rows.size(); // SPB1
+        uint8_t flags = keep | (nearest << 1);
+        if (!io.scalar(magic) || magic != 0x31425053 || !io.scalar(count) || !count || count > 4096 ||
+            !io.scalar(flags) || flags > 3 || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
+            !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
+        if (reading) {
+            keep = flags & 1;
+            nearest = flags & 2;
+            sources = std::make_shared<Files>(count);
+            rows.resize(count);
+        }
+        std::set<std::string> names;
+        for (size_t i = 0; i < count; ++i) {
+            auto &entry = (*sources)[i];
+            auto &st = entry.pinned.info;
+            auto &row = rows[i];
+            if (!io.path(entry.path, 4095) || entry.path.empty() || !io.token(entry.version) || !io.token(entry.parent) ||
+                !io.scalar(st.st_mode) || !io.scalar(st.st_size) || !io.scalar(st.st_mtime) || !io.scalar(st.st_mtim.tv_nsec) ||
+                !io.scalar(st.st_ctime) || !io.scalar(st.st_ctim.tv_nsec) || !io.path(row.path) ||
+                !io.scalar(row.state) || row.state > Row::Saved || !io.path(row.temporary) || !io.token(row.staged) ||
+                !io.scalar(row.proof.length) || !io.scalar(row.proof.checksum)) return false;
+            if (!row.path.empty() && (parent_path(row.path) != folder || row.path.size() < 5 ||
+                row.path.compare(row.path.size() - 4, 4, ".png") || !names.insert(row.path).second ||
+                !S_ISREG(st.st_mode) || !has_choice(entry))) return false;
+            if (row.state != Row::Unpublished && (row.path.empty() || !row.staged.filesystem || row.proof.length <= 0 ||
+                parent_path(row.temporary) != folder || row.temporary.compare(row.temporary.rfind('/') + 1, 12, ".szpontview-"))) return false;
+            if (!reading) continue;
+            if (entry.version.filesystem) entry.pinned.version = entry.version;
+            else { st.st_dev = entry.version.generation; st.st_ino = entry.version.inode; }
+            row.result = row.state == Row::Saved ? "Saved" : row.state == Row::Sync ? "Sync pending" :
+                         row.state == Row::Staged ? "Check publication" : "Not published";
+        }
+        return io.finish();
+    }
+    int checkpoint(bool *unchanged = nullptr) {
+        std::string bytes;
+        journal_error = ENOMEM;
+        journal_error = transfer(bytes, false) ? journal.store(bytes, unchanged) : EINVAL;
+        return journal_error;
+    }
+    static bool absolute(std::string &path) {
+        if (path.empty()) return false;
+        if (path.front() != '/') {
+            char cwd[4096];
+            if (!getcwd(cwd, sizeof cwd)) return false;
+            path = std::string(cwd) + (strcmp(cwd, "/") ? "/" : "") + path;
+        }
+        return path.size() < 4096;
     }
     void prepare(bool all) {
         if (!started) {
@@ -973,6 +1080,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         keep = copies->is_checked();
         progress->set_value(0);
         message->set_text("Checking sources and output names…");
+        operation = Operation::Plan;
         auto job = std::make_shared<Export>();
         job->batch_step = [this](Worker &, Export &task) { return plan(task); };
         submit(std::move(job));
@@ -980,6 +1088,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
 
     // Worker only. The UI reads the plan after the ready_export handoff.
     int plan(Export &task) {
+        if (rows.size() > 4096) return E2BIG;
+        if (!absolute(folder) || folder.size() >= 256) return ENAMETOOLONG;
         File dir(folder, O_DIRECTORY | O_NOFOLLOW);
         Snapshot target;
         if (!target.capture(dir.fd)) return errno;
@@ -989,36 +1099,130 @@ struct ImageViewerWindow::BatchWindow final : Window {
         PngNames names;
         // Even a missing collection member must not be recreated as another
         // image's output. Compare directory identity as well as spelling.
-        for (const auto &entry : *sources) {
+        for (auto &entry : *sources) {
             if (task.cancelled) return ECANCELED;
+            if (!absolute(entry.path)) return ENAMETOOLONG;
             if (target.matches_token(entry.parent) || parent_path(entry.path) == folder)
                 names.reserved.insert(folder + (folder == "/" ? "" : "/") + entry.path.substr(entry.path.rfind('/') + 1));
         }
-        for (auto &row : rows) if (row.published || row.check) names.reserved.insert(row.path);
+        for (auto &row : rows) if (!row.path.empty()) names.reserved.insert(row.path);
         for (size_t i = 0; i < rows.size(); ++i) {
             if (task.cancelled) return ECANCELED;
             auto &row = rows[i];
-            if (row.published || row.check) continue;
-            row = {};
+            row.ready = row.conflict = false;
             auto &entry = (*sources)[i];
+            const bool resolve_this = int(i) == resolve;
+            if (!resolve_this && row.state != Row::Unpublished) {
+                Export evidence;
+                restore(row, evidence);
+                if (evidence.reconcile(0, true)) {
+                    row.conflict = true;
+                    row.result = "Output changed or unavailable";
+                    continue;
+                }
+                File png(evidence.outcome == Export::Published ? row.path : row.temporary, O_NOFOLLOW);
+                if (evidence.outcome == Export::NotPublished) evidence.outcome = Export::Unknown;
+                Snapshot checked;
+                if (row.proof.verify(png.fd, task.cancelled) || !checked.capture(png.fd) ||
+                    !checked.matches_token(row.staged) || checked.version.changes != row.staged.changes ||
+                    evidence.reconcile(0, true)) {
+                    row.conflict = true;
+                    row.result = "PNG changed or unreadable";
+                    continue;
+                }
+                if (evidence.outcome == Export::Published) {
+                    if (row.state != Row::Saved) row.state = Row::Sync;
+                    row.ready = row.state == Row::Sync;
+                    row.result = row.ready ? "Published; sync pending" : "Saved · verified";
+                    Snapshot source;
+                    if (!source.lookup(entry.path) || !entry.accepts(source)) {
+                        row.result += " · source changed";
+                        row.conflict = true;
+                        row.ready = false;
+                    }
+                    continue;
+                }
+            }
             Snapshot file, dir_before, dir_after;
             auto path = parent_path(entry.path);
             if (!dir_before.lookup(path, true) || !file.lookup(entry.path) || !dir_after.lookup(path, true)) {
                 row.result = strerror(errno);
                 continue;
             }
-            if (!S_ISREG(file.info.st_mode) || !dir_before.same_object(dir_after) || !entry.accepts(file)) {
+            if (!S_ISREG(file.info.st_mode) || !dir_before.same_object(dir_after) || (!resolve_this && !entry.accepts(file))) {
+                row.conflict = true;
                 row.result = "Source or folder changed";
                 continue;
+            }
+            if (resolve_this) {
+                std::string chosen;
+                int error = names.choose(folder, entry.path, true, task.cancelled, chosen);
+                if (error) {
+                    row.conflict = true;
+                    row.result = strerror(error);
+                    continue;
+                }
+                row = {};
+                row.path = std::move(chosen);
             }
             entry.pinned = file;
             entry.version = file.token();
             entry.parent = dir_before.token();
-            int error = names.choose(folder, entry.path, keep, task.cancelled, row.path);
+            if (!row.path.empty()) {
+                FilePicker::SaveTarget output{row.path, parent, std::nullopt};
+                row.conflict = output.conflict() != nullptr;
+                row.ready = !row.conflict;
+                row.result = row.conflict ? "Destination changed" : row.state == Row::Staged ? "Staged; publish" : "Not published · ready";
+                continue;
+            }
+            std::string chosen;
+            int error = names.choose(folder, entry.path, keep, task.cancelled, chosen);
+            if (!error) row.path = std::move(chosen);
             row.ready = !error;
             row.result = !error ? "Ready" : error == EEXIST ? "Skipped: name conflict" : strerror(error);
         }
         return 0;
+    }
+    void restore(const Row &row, Export &output) {
+        output.target = {row.path, parent, std::nullopt};
+        output.folder = folder;
+        output.directory = std::make_unique<File>(folder, O_DIRECTORY | O_NOFOLLOW);
+        output.temporary = row.temporary;
+        output.staged = row.staged;
+        output.outcome = row.state == Row::Staged ? Export::Unknown : Export::Published;
+    }
+    int resume_stage(Worker &engine, Export &output) {
+        restore(rows[cursor], output);
+        if (int error = output.reconcile(0, true)) return error;
+        if (output.outcome == Export::Published) return output.reconcile();
+        // Only an intact, synced stage and an absent destination qualify.
+        // Bind the source and directory checks to the actual rename epoch.
+        auto epoch = szpont_tree_epoch();
+        const auto &entry = (*sources)[cursor];
+        Snapshot source, directory;
+        if (!source.lookup(entry.path) || !entry.accepts(source) || !directory.capture(output.directory->fd) ||
+            !directory.matches_token(parent) || output.target.conflict()) return EAGAIN;
+        pthread_mutex_lock(&engine.mutex);
+        if (engine.stopping || output.cancelled) {
+            pthread_mutex_unlock(&engine.mutex);
+            return ECANCELED;
+        }
+        int rc = szpont_publish_sibling(output.temporary.c_str(), output.target.path.c_str(), &output.staged,
+                                        nullptr, &directory.version, epoch);
+        int cause = rc ? errno : 0;
+        output.outcome = rc ? Export::Unknown : Export::Published;
+        pthread_mutex_unlock(&engine.mutex);
+        return output.reconcile(cause);
+    }
+    int export_row(Worker &engine, Export &output) {
+        auto &row = rows[cursor];
+        int error = row.state == Row::Unpublished ? convert(engine, output) : resume_stage(engine, output);
+        if (journal_error) return journal_error;
+        if (output.outcome == Export::Published) {
+            row.state = error ? Row::Sync : Row::Saved;
+            if (int failure = checkpoint()) return failure;
+        }
+        return error;
     }
     int convert(Worker &engine, Export &output) {
         Worker::Job input;
@@ -1043,22 +1247,26 @@ struct ImageViewerWindow::BatchWindow final : Window {
         output.document = input.document;
         output.frame = Frame::original(size);
         output.target = {rows[cursor].path, parent, std::nullopt};
+        output.before_publish = [this, &output] {
+            auto &row = rows[cursor];
+            row.temporary = output.temporary;
+            row.staged = output.staged;
+            row.proof = output.proof;
+            row.state = Row::Staged;
+            return checkpoint(&output.checkpoint_unchanged);
+        };
         return engine.save(output);
     }
     void advance() {
-        while (cursor < rows.size() && !rows[cursor].ready && !rows[cursor].check) ++cursor;
+        while (cursor < rows.size() && !rows[cursor].ready) ++cursor;
         progress->set_value(float(cursor) / rows.size());
         if (cursor == rows.size()) return report(false);
         auto &row = rows[cursor];
         message->set_text(std::to_string(cursor + 1) + " / " + std::to_string(rows.size()) + "   " + row.path);
         list->set_selected(cursor);
-        auto job = row.check;
-        if (job) {
-            job->batch_step = [](Worker &, Export &task) { return task.reconcile(); };
-        } else {
-            job = std::make_shared<Export>();
-            job->batch_step = [this](Worker &engine, Export &task) { return convert(engine, task); };
-        }
+        operation = Operation::ExportRow;
+        auto job = std::make_shared<Export>();
+        job->batch_step = [this](Worker &engine, Export &task) { return export_row(engine, task); };
         submit(std::move(job));
     }
     void receive() {
@@ -1069,6 +1277,35 @@ struct ImageViewerWindow::BatchWindow final : Window {
         pthread_mutex_unlock(&worker->mutex);
         if (!job) return;
         active.reset();
+        resolve = -1;
+        if (journal_error || ((operation == Operation::Load || operation == Operation::Forget || operation == Operation::Begin) && job->error)) {
+            blocked = true;
+            controls();
+            return message->set_text(std::string("Batch journal: ") + strerror(job->error) + ". Close and reopen Batch PNG.");
+        }
+        if (operation == Operation::Forget || operation == Operation::Load) {
+            if (operation == Operation::Forget || rows.empty()) {
+                rows.clear();
+                sources.reset();
+                started = recorded = false;
+                progress->set_value(0);
+                select_sources(initial_selection);
+                if (choices.empty()) message->set_text("No saved batch. Open a collection to export images.");
+                return;
+            }
+            recorded = started = true;
+            destination->set_text(folder);
+            limit->set_text(longest ? std::to_string(longest) : "");
+            pixels->set_checked(nearest);
+            copies->set_checked(keep);
+            report(false);
+            return message->set_text("Saved batch · Verify sources and outputs before resuming.");
+        }
+        if (operation == Operation::Begin) {
+            recorded = started = running = true;
+            if (job->cancelled) return report(true);
+            return advance();
+        }
         if (!running) {
             if (job->error || job->cancelled) {
                 controls();
@@ -1082,15 +1319,18 @@ struct ImageViewerWindow::BatchWindow final : Window {
         job->batch_step = {};
         auto &row = rows[cursor];
         row.ready = false;
-        row.published = job->outcome == Export::Published;
-        row.check = job->pending() && job->error ? job : nullptr;
-        if (row.check) row.result = row.published ? "Published; sync unconfirmed" : "Publication uncertain; check only";
-        else if (row.published) row.result = "Saved";
+        if (row.state == Row::Sync) row.result = job->conflict ? job->conflict : "Published; sync unconfirmed";
+        else if (row.state == Row::Saved) row.result = "Saved";
+        else if (row.state == Row::Staged) row.result = job->conflict ? job->conflict : "Check staged PNG";
         else if (job->cancelled) row.result = "Cancelled";
         else if (job->error == ENOSPC || job->error == EACCES) row.result = strerror(job->error);
         else if (job->conflict) row.result = job->conflict;
         else row.result = job->error == EAGAIN ? "Source or destination changed" : strerror(job->error);
         ++cursor;
+        if (job->error == ENOSPC) {
+            report(true);
+            return message->set_text("No space left. Free space, then verify and resume the saved batch.");
+        }
         if (job->cancelled) return report(true);
         advance();
     }
@@ -1101,8 +1341,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         for (size_t i = 0; i < rows.size(); ++i) {
             auto &row = rows[i];
             if (stopped && row.ready) { row.ready = false; row.result = "Not attempted"; }
-            if (row.published && !row.check) ++saved;
-            if (row.ready || row.check) ++pending;
+            if (row.state == Row::Saved && !row.conflict) ++saved;
+            if (row.ready) ++pending;
             items.push_back({row.result + "   " + row.path.substr(row.path.rfind('/') + 1), (*sources)[i].path, {}});
         }
         list->set_multiple(false);
@@ -1115,7 +1355,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             progress->set_value(float(cursor) / rows.size());
             message->set_text(std::string(stopped ? "Cancelled · " : "") + std::to_string(saved) + " saved · " +
                               std::to_string(rows.size() - saved) + " unfinished");
-            action->set_enabled(saved != rows.size());
+            action->set_enabled(true);
         }
     }
 };
@@ -1123,17 +1363,16 @@ struct ImageViewerWindow::BatchWindow final : Window {
 void ImageViewerWindow::choose_batch() try {
     stop_slides();
     if (refresh_blocked() || worker_->stopping || (batch_window_ && batch_window_->is_visible())) return;
-    if (!image_count()) { fail(current_file_, "Open a collection of images first"); return; }
     Files files;
     int selected = 0;
-    if (current_->collection) {
+    if (current_ && current_->collection) {
         files = *current_->collection;
         selected = current_->position;
     } else {
         for (auto *path : folder_order_) {
             Entry entry{};
             entry.path = *path;
-            if (*path == current_file_) {
+            if (current_ && *path == current_file_) {
                 selected = files.size();
                 entry.pinned = displayed_;
                 entry.version = displayed_.token();
@@ -1377,7 +1616,7 @@ void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
                       });
 }
 
-int ImageViewerWindow::Export::reconcile(int cause) {
+int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
     auto same = [](const file_version_t &a, const file_version_t &b) {
         return a.filesystem == b.filesystem && a.inode == b.inode &&
                a.generation == b.generation && a.changes == b.changes;
@@ -1412,6 +1651,7 @@ int ImageViewerWindow::Export::reconcile(int cause) {
         if (outcome != Unknown || !same(stage.version, staged) ||
             (target.version ? !same(disk.version, *target.version) : disk.version.filesystem != 0))
             return Unknown;
+        if (inspect_only || batch_step) return NotPublished;
         if (szpont_publish_sibling(temporary.c_str(), nullptr, &staged, nullptr, &end.version, epoch))
             return Unknown;
         return NotPublished;
@@ -1420,6 +1660,10 @@ int ImageViewerWindow::Export::reconcile(int cause) {
     auto result = inspect();
     if (result == Unknown) return EAGAIN;
     outcome = result;
+    if (inspect_only) {
+        conflict = nullptr;
+        return 0;
+    }
     if (result == NotPublished) {
         conflict = "PNG not published; destination unchanged";
         return cause;
@@ -1480,7 +1724,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (out < 0) return errno;
     auto &staged = job.staged;
-    int error = encode_png(out, job.pixels(), job.frame.transform, region, job.cancelled, staged);
+    int error = encode_png(out, job.pixels(), job.frame.transform, region, job.cancelled, staged, &job.proof);
     if (error) fversion(out, &staged);
     if (::close(out) && !error) error = errno;
 
@@ -1496,19 +1740,26 @@ int ImageViewerWindow::Worker::save(Export &job) {
     };
     if (error) return abandon(error);
     if (cancelled()) return abandon(ECANCELED);
+    if (job.before_publish) {
+        // Persist the stage name before recording its version. The journal
+        // commit itself changes the tree epoch, so sample it only afterwards.
+        if (fsync(directory.fd)) return abandon(errno);
+        if (int failure = job.before_publish()) return job.checkpoint_unchanged ? abandon(failure) : failure;
+    }
+    auto stop = [&](int reason) { return job.before_publish ? reason : abandon(reason); };
     auto epoch = szpont_tree_epoch();
     try {
         if (!parent.capture(directory.fd) || !parent.same_object(selected_parent) ||
-            (!job.document->detached() && !job.detached && !job.document->matches_path())) return abandon(EAGAIN);
+            (!job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
         // A late collision is still a clean failure while we own the stage.
         // Never generate a different name behind the user's preview.
-        if (job.batch_step && (job.conflict = job.target.conflict())) return abandon(EAGAIN);
-    } catch (const std::bad_alloc &) { return abandon(ENOMEM); }
+        if (job.batch_step && (job.conflict = job.target.conflict())) return stop(EAGAIN);
+    } catch (const std::bad_alloc &) { return stop(ENOMEM); }
     const auto *target = job.target.version ? &*job.target.version : nullptr;
     pthread_mutex_lock(&mutex);
     if (cancelled() || stopping) {
         pthread_mutex_unlock(&mutex);
-        return abandon(ECANCELED);
+        return stop(ECANCELED);
     }
     int rc = szpont_publish_sibling(temporary.c_str(), path.c_str(), &staged, target, &parent.version, epoch);
     int cause = rc ? errno : 0;

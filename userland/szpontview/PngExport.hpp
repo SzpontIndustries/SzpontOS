@@ -105,9 +105,15 @@ struct SourceWindow {
 int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels &result,
              const std::atomic<uint64_t> &revision, uint64_t ticket, SourceWindow window);
 
+struct PngProof {
+    int64_t length{};
+    uint32_t checksum{};
+    int verify(int fd, const std::atomic<bool> &cancelled) const;
+};
+
 // Returns zero or an errno value. The caller owns the private staging fd.
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
-               file_version_t &staged);
+               file_version_t &staged, PngProof *proof = nullptr);
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
                PngRegion region, const std::atomic<bool> &cancelled);
 

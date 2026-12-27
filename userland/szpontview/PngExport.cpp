@@ -82,22 +82,6 @@ struct Writer {
         return append(footer, sizeof(footer));
     }
 
-    int verify(file_version_t &staged) {
-        struct stat st{};
-        if (fversion(fd, &staged) || fsync(fd) || fstat(fd, &st)) return errno;
-        if (st.st_nlink != 1 || st.st_size != length) return EAGAIN;
-        unsigned char bytes[16384];
-        uLong crc = 0;
-        for (off_t pos = 0; pos < length;) {
-            if (cancelled.load()) return ECANCELED;
-            ssize_t n = pread(fd, bytes, sizeof(bytes), pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return n ? errno : EIO;
-            crc = crc32(crc, bytes, n);
-            pos += n;
-        }
-        return crc == checksum ? 0 : EIO;
-    }
 };
 
 struct SamplingAxis {
@@ -236,11 +220,32 @@ int write_png(Writer &writer, const ImagePixels &image, Orientation transform, P
 
 } // namespace
 
+int PngProof::verify(int fd, const std::atomic<bool> &cancelled) const {
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st)) return errno;
+    if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size != length || length <= 0) return EAGAIN;
+    unsigned char bytes[16384];
+    uLong crc = 0;
+    for (off_t pos = 0; pos < length;) {
+        if (cancelled.load()) return ECANCELED;
+        ssize_t n = pread(fd, bytes, sizeof(bytes), pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : EIO;
+        crc = crc32(crc, bytes, n);
+        pos += n;
+    }
+    return crc == checksum ? 0 : EIO;
+}
+
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
-               file_version_t &staged) {
+               file_version_t &staged, PngProof *proof) {
     Writer writer{fd, cancelled};
     if (int error = write_png(writer, image, transform, region)) return error;
-    return writer.verify(staged);
+    if (fversion(fd, &staged) || fsync(fd)) return errno;
+    PngProof encoded{writer.length, uint32_t(writer.checksum)};
+    if (int error = encoded.verify(fd, cancelled)) return error;
+    if (proof) *proof = encoded;
+    return 0;
 }
 
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
