@@ -115,7 +115,28 @@ struct RecentEntry {
     bool matches(const Document &document) const;
 };
 
-enum class Operation { Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
+struct SessionTab {
+    std::string path;
+    size_t line{}, column{};
+    bool active{}, wrap{}, numbers{};
+};
+
+class SessionStore {
+public:
+    SessionStore() = default;
+    SessionStore(const SessionStore &) = delete;
+    ~SessionStore();
+    bool load(std::vector<SessionTab> &tabs);
+    bool save(const std::vector<SessionTab> &tabs);
+private:
+    bool acquire();
+    std::shared_ptr<Directory> directory_;
+    std::string name_;
+    int lock_{-1};
+    file_version_t lease_{}, expected_{};
+};
+
+enum class Operation { LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
@@ -144,6 +165,9 @@ struct FileJob {
     std::string recovery_error;
     RecentEntry entry;
     std::vector<RecentEntry> recent;
+    std::shared_ptr<SessionStore> session;
+    std::vector<SessionTab> layout;
+    std::optional<SessionTab> view;
     bool skip_position{false};
 
     void run();

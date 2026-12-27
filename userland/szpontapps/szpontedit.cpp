@@ -198,7 +198,7 @@ class RecentPanel final : public Widget {
 public:
     RecentPanel() : Widget("RecentPanel") {
         add_child(list);
-        for (auto &button : {open, forget, clear, back}) add_child(button);
+        for (auto &button : {open, forget, clear, back, restore, reset}) add_child(button);
         open->on_click.connect([this]() { list->activate_selection(); });
         set_visible(false);
     }
@@ -227,7 +227,10 @@ public:
             button->set_bounds({x, height() - gap - row, w, row});
             x += w + gap;
         }
-        list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, height() - 3 * gap - 2 * row)});
+        int session_y = height() - 2 * (gap + row);
+        restore->set_bounds({gap, session_y, 2 * w + gap, row});
+        reset->set_bounds({3 * gap + 2 * w, session_y, 2 * w + gap, row});
+        list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, session_y - 2 * gap - row)});
     }
 
     std::vector<RecentEntry> items;
@@ -236,6 +239,8 @@ public:
     std::shared_ptr<Button> forget{std::make_shared<Button>("Remove (Del)")};
     std::shared_ptr<Button> clear{std::make_shared<Button>("Clear all")};
     std::shared_ptr<Button> back{std::make_shared<Button>("Back (Esc)")};
+    std::shared_ptr<Button> restore{std::make_shared<Button>("Restore session")};
+    std::shared_ptr<Button> reset{std::make_shared<Button>("Clear saved session")};
 protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
@@ -268,6 +273,9 @@ public:
     void open(const std::string &path, Position position = {},
               std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
     void scan();
+    void restore(bool startup = false);
+    void clear_session();
+    void checkpoint(unsigned long selected = 0);
     Editor &destination();
     void approve(Editor &editor);
     void closed(Editor &editor);
@@ -277,6 +285,13 @@ public:
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
+    void loaded(FileJob &job);
+    void advance_restore();
+    std::shared_ptr<SessionStore> session_{std::make_shared<SessionStore>()};
+    unsigned long restored_active_{}, window_active_{};
+    std::vector<SessionTab> layout_;
+    size_t next_view_{};
+    bool tracking_{}, restoring_{}, advance_{}, startup_{}, clearing_{};
     struct SaveItem {
         unsigned long owner, generation, revision;
         std::weak_ptr<const Document> base;
@@ -391,6 +406,12 @@ public:
         open_->on_click.connect([this]() { choose_file(PickerMode::Open); });
         recent_->on_click.connect([this]() { show_recent(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
+        recents_->restore->on_click.connect([this]() { hide_recent(); tabs_.restore(); });
+        recents_->reset->on_click.connect([this]() {
+            hide_recent();
+            dialog_->present("Clear saved session?", "Stop remembering tabs in this window. Files and recovery copies are kept.",
+                             "Clear session", [this]() { tabs_.clear_session(); });
+        });
         recents_->list->on_activated.connect([this](int i) {
             auto item = recents_->items[i];
             hide_recent();
@@ -471,6 +492,7 @@ public:
                     position_timer_ = Application::instance()->set_timeout(2000, [this]() {
                         position_timer_ = 0;
                         remember_position();
+                        tabs_.checkpoint();
                     });
                 }
                 if (query_->is_visible()) update(count_rect_);
@@ -502,6 +524,8 @@ public:
                 auto &target = item->op == Operation::Claim ? tabs_.destination() : *this;
                 ++target.generation_;
                 target.install(std::move(item->snapshot->document), &item->snapshot->buffer, item->store);
+                if (item->view) target.text_->set_cursor(item->view->line, item->view->column);
+                tabs_.checkpoint();
                 target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — UTF-8");
                 if (item->op == Operation::Open && item->start_line && !jump({item->start_line, item->start_column}))
                     status(position_error, true);
@@ -544,11 +568,13 @@ public:
     void toggle_wrap() {
         text_->set_word_wrap(!text_->word_wrap());
         wrap_->set_accent(text_->word_wrap());
+        tabs_.checkpoint();
     }
 
     void toggle_numbers() {
         text_->set_line_numbers(!text_->line_numbers());
         numbers_->set_accent(text_->line_numbers());
+        tabs_.checkpoint();
     }
 
     void shortcut(KeyEvent &event) {
@@ -808,6 +834,10 @@ private:
             return;
         }
         switch (job->op) {
+        case Operation::LoadSession:
+        case Operation::SaveSession:
+        case Operation::ClearSession:
+            break; // Window-owned jobs are dispatched by EditorTabs.
         case Operation::Remember:
         case Operation::RenameRecent:
         case Operation::UpdateVersion:
@@ -819,8 +849,10 @@ private:
         case Operation::Forget:
         case Operation::ClearRecent:
             if (!current(*job) || modal() || closing_ || saving_) break;
-            if (!job->error.empty()) return status(job->error, true);
-            if (job->recent.empty()) return status("No recent documents.");
+            if (!job->error.empty()) {
+                status(job->error, true);
+                job->recent.clear();
+            }
             recents_->present(std::move(job->recent));
             break;
         case Operation::Merge:
@@ -898,6 +930,7 @@ private:
             // text areas, their undo stacks and the live buffer untouched.
             document_ = std::make_shared<Document>(std::move(job->document));
             monitor_document(true);
+            tabs_.checkpoint();
             title();
             cancel_recovery();
             if (dirty()) publish();
@@ -1274,13 +1307,19 @@ private:
             return;
         }
         install(std::move(job.document));
+        if (job.view) {
+            if (text_->word_wrap() != job.view->wrap) toggle_wrap();
+            if (text_->line_numbers() != job.view->numbers) toggle_numbers();
+        }
         status(reload ? "Reloaded — UTF-8" : "UTF-8");
         if (!reload && job.start_line) {
             if (!jump({job.start_line, job.start_column})) status(position_error, true);
         } else if (!reload && !job.entry.path.empty()) {
             text_->set_cursor(job.entry.line, job.entry.column);
         }
-        remember_position(reload ? Operation::UpdateVersion : Operation::Remember);
+        // Restoring a workspace isn't a new MRU visit; respect cleared history.
+        if (!job.view) remember_position(reload ? Operation::UpdateVersion : Operation::Remember);
+        tabs_.checkpoint();
         std::printf("[SzpontEdit] Document opened\n");
     }
 
@@ -1354,6 +1393,7 @@ private:
             cancel_recovery();
             if (dirty()) publish();
             if (job->result == StoreResult::Saved) {
+                tabs_.checkpoint();
                 remember_position(job->base->path == document_->path ? Operation::UpdateVersion : Operation::Remember,
                                   job->revision == revision_ ? nullptr : &job->entry);
                 if (pending.action != Transition::Idle && job->revision == revision_ && !dirty()) {
@@ -1550,6 +1590,7 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
         if (tabs_.empty()) return true;
         if (!committing_ && !window_.editor->modal() && !window_.editor->closing_) {
             stop_saves(true);
+            window_active_ = window_.editor->id_;
             ++negotiation_;
             close_all();
         }
@@ -1557,6 +1598,12 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     });
     Application::instance()->watch_fd(io_.fd(), [this]() {
         for (auto &job : io_.take()) {
+            if (job->op == Operation::SaveSession || job->op == Operation::ClearSession) {
+                if (window_.editor && !job->error.empty()) window_.editor->status(job->error, true);
+                else if (window_.editor && job->op == Operation::ClearSession) window_.editor->status("Saved session cleared.");
+                if (job->op == Operation::ClearSession) clearing_ = false;
+                continue;
+            }
             if (!job->owner) {
                 arrivals_.push_back(std::move(job));
                 continue;
@@ -1587,6 +1634,7 @@ bool EditorTabs::shortcut(XKeyEvent key) {
 }
 
 void EditorTabs::shutdown() {
+    if (!tabs_.empty()) checkpoint();
     window_.set_file_drop_handler({});
     window_.set_close_guard({});
     window_.editor = nullptr;
@@ -1624,6 +1672,7 @@ void EditorTabs::cycle(bool backwards) {
 }
 
 void EditorTabs::activate(size_t index, bool resume) {
+    bool switched = window_.editor && active_ != index;
     active_ = index;
     window_.editor = tabs_[index].get();
     for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -1636,6 +1685,7 @@ void EditorTabs::activate(size_t index, bool resume) {
     tab.focus_editor();
     tab.check_disk();
     if (resume && tab.deferred_) tab.complete(std::move(tab.deferred_));
+    if (switched && resume && !tab.document_->path.empty()) checkpoint();
     update();
 }
 
@@ -1694,6 +1744,81 @@ void EditorTabs::scan() {
     auto job = std::make_unique<FileJob>(Operation::Claim, 0, 0);
     job->store = std::make_shared<RecoveryStore>();
     io_.submit(std::move(job));
+}
+
+void EditorTabs::checkpoint(unsigned long selected) {
+    if (!tracking_ || restoring_ || committing_ || clearing_) return;
+    if (!selected && window_.editor) selected = window_.editor->id_;
+    auto job = std::make_unique<FileJob>(Operation::SaveSession, 0, 0);
+    job->session = session_;
+    for (auto &tab : tabs_) {
+        const auto &path = tab->document_->path;
+        if (path.empty() || tab->document_->sync_pending) continue;
+        auto &text = *tab->text_;
+        job->layout.push_back({path, text.line(), text.column(), tab->id_ == selected,
+                               text.word_wrap(), text.line_numbers()});
+    }
+    // An untouched startup placeholder may mean the volume is offline.
+    if (placeholder_ && !tabs_.empty() && job->layout.empty()) return;
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::restore(bool startup) {
+    if (restoring_ || clearing_ || committing_) return;
+    restoring_ = true;
+    startup_ = startup;
+    restored_active_ = 0;
+    auto job = std::make_unique<FileJob>(Operation::LoadSession, 0, 0);
+    job->session = session_;
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::clear_session() {
+    if (restoring_ || clearing_ || committing_) return;
+    clearing_ = true;
+    tracking_ = false;
+    auto job = std::make_unique<FileJob>(Operation::ClearSession, 0, 0);
+    job->session = session_;
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::loaded(FileJob &job) {
+    tracking_ = job.error.empty();
+    if (!tracking_) window_.editor->status(job.error, true);
+    else {
+        layout_ = std::move(job.layout);
+        if (layout_.empty() && !startup_) window_.editor->status("No saved tabs. Remembering this window.");
+    }
+    next_view_ = 0;
+    advance_restore();
+}
+
+void EditorTabs::advance_restore() {
+    // Never queue a window's worth of decoded buffers behind a recovery prompt.
+    while (next_view_ < layout_.size()) {
+        auto &view = layout_[next_view_++];
+        auto existing = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
+            return tab->document_->path == view.path;
+        });
+        if (existing != tabs_.end()) {
+            if (view.active) restored_active_ = (*existing)->id_;
+            continue;
+        }
+        auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+        job->view = std::move(view);
+        job->path = job->view->path;
+        job->store = std::make_shared<RecoveryStore>();
+        io_.submit(std::move(job));
+        return;
+    }
+    layout_.clear();
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->id_ == restored_active_) { activate(i); break; }
+    }
+    restoring_ = false;
+    if (!placeholder_) checkpoint();
+    if (startup_) scan();
+    else offered_.clear();
 }
 
 void EditorTabs::save_controls() {
@@ -1882,14 +2007,33 @@ void EditorTabs::dispatch() {
     advance_saves();
     // A recovery prompt owns the window focus scope. Keep subsequent results
     // in submission order until the prompt (or a picker) releases it.
-    while (!arrivals_.empty() && !tabs_.empty()) {
+    while ((advance_ || !arrivals_.empty()) && !tabs_.empty()) {
         if (blocked() || window_.editor->saving_) {
             retry_dispatch();
             return;
         }
+        if (advance_) {
+            advance_ = false;
+            advance_restore();
+            continue;
+        }
         auto job = std::move(arrivals_.front());
         arrivals_.pop_front();
+        if (job->op == Operation::LoadSession) {
+            loaded(*job);
+            continue;
+        }
+        if (job->view) {
+            advance_ = true;
+            if (!job->error.empty()) {
+                window_.editor->status("Skipped: " + job->path + " — " + job->error, true);
+                continue;
+            }
+            if (job->snapshot) offered_.push_back(job->store);
+        }
+        bool select = job->view && job->view->active;
         accept(std::move(job));
+        if (select) restored_active_ = window_.editor->id_;
     }
 }
 
@@ -1950,6 +2094,8 @@ void EditorTabs::close_all() {
             return;
         }
     }
+    // Freeze the complete layout before teardown starts removing tabs.
+    if (!committing_) checkpoint(window_active_);
     committing_ = true;
     window_.editor->finish_close();
 }
@@ -1971,8 +2117,12 @@ void EditorTabs::closed(Editor &editor) {
     remove_child(tabs_[active_]);
     tabs_.erase(tabs_.begin() + active_);
     window_.editor = nullptr;
-    if (tabs_.empty()) return window_.close();
+    if (tabs_.empty()) {
+        checkpoint();
+        return window_.close();
+    }
     activate(std::min(active_, tabs_.size() - 1), !committing_);
+    checkpoint();
     if (committing_) close_all();
 }
 
@@ -2049,7 +2199,7 @@ private:
             });
         });
         if (path) tabs->open(*path, position);
-        else tabs->scan();
+        else tabs->restore(true);
         window->show();
         window->editor->focus_editor();
         return true;

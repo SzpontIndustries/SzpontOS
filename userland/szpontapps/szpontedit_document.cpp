@@ -726,19 +726,25 @@ bool valid_name(const std::string &name) {
            name.find('\0') == name.npos && SzpontUI::Utf8::valid(name);
 }
 
-bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expected) {
+bool read_checked(int fd, file_version_t &expected, std::string_view magic, size_t limit, std::string &bytes) {
     struct stat st{};
     if (!private_file(fd) || fversion(fd, &expected) || fstat(fd, &st) ||
-        st.st_size < off_t(sizeof(recent_magic) + sizeof(unsigned long)) ||
-        st.st_size > off_t(sizeof(recent_magic) + sizeof(unsigned long) + recent_limit * (sizeof(RecentRecord) + 4096)))
+        st.st_size < off_t(magic.size() + sizeof(unsigned long)) ||
+        st.st_size > off_t(magic.size() + sizeof(unsigned long) + limit))
         return false;
-    std::string bytes(st.st_size, '\0');
+    bytes.resize(st.st_size);
     file_version_t after{};
     if (!read_exact(fd, bytes.data(), bytes.size()) || fversion(fd, &after) || !same_version(expected, after)) return false;
     unsigned long sum;
     std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
     bytes.resize(bytes.size() - sizeof(sum));
-    if (fingerprint(bytes) != sum || std::memcmp(bytes.data(), recent_magic, sizeof(recent_magic))) return false;
+    return fingerprint(bytes) == sum && !std::memcmp(bytes.data(), magic.data(), magic.size());
+}
+
+bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expected) {
+    std::string bytes;
+    if (!read_checked(fd, expected, {recent_magic, sizeof(recent_magic)},
+                      recent_limit * (sizeof(RecentRecord) + 4096), bytes)) return false;
     std::string_view rest(bytes);
     rest.remove_prefix(sizeof(recent_magic));
     while (!rest.empty()) {
@@ -756,18 +762,12 @@ bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expect
     return true;
 }
 
-bool write_recent(const Directory &dir, const std::vector<RecentEntry> &items, const file_version_t &expected,
-                  const file_version_t &lease) {
-    std::string bytes(recent_magic, sizeof(recent_magic));
-    for (const auto &item : items) {
-        RecentRecord r{item.version, item.parent, item.fingerprint, item.line, item.column, item.path.size()};
-        bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
-        bytes += item.path;
-    }
+bool write_checked(const Directory &dir, const std::string &name, std::string &bytes,
+                   file_version_t &expected, const file_version_t &lease) {
     auto sum = fingerprint(bytes);
     bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
     std::string stage;
-    int fd = dir.temporary(stage, ".recent-");
+    int fd = dir.temporary(stage, ("." + name + "-").c_str());
     if (fd < 0) return false;
     bool ok = private_file(fd);
     for (size_t pos = 0; ok && pos < bytes.size();) {
@@ -780,22 +780,32 @@ bool write_recent(const Directory &dir, const std::vector<RecentEntry> &items, c
     if (ok && fsync(fd)) ok = false;
     if (fversion(fd, &staged)) ok = false;
     if (close(fd)) ok = false;
-    auto lock = dir.path + "/recent.lock";
-    if (!ok || !dir.publish(stage, (dir.path + "/recent").c_str(), staged,
+    auto path = dir.path + "/" + name;
+    auto lock = path + ".lock";
+    if (!ok || !dir.publish(stage, path.c_str(), staged,
                             expected.filesystem ? &expected : nullptr, &lock, &lease)) {
         if (staged.filesystem) dir.publish(stage, nullptr, staged);
         return false;
     }
+    file_version_t published{};
+    if (szpont_lversion(path.c_str(), &published) || !same_generation(staged, published)) return false;
+    expected = published;
     return fsync(dir.fd) == 0;
 }
 
-bool recent_operation(FileJob &job) {
+bool private_path(std::string &path) {
     const char *home = std::getenv("HOME");
     if (!home || *home != '/') return false;
-    auto path = std::string(home) + "/.szpontedit";
+    path = std::string(home) + "/.szpontedit";
     if (!mkdir(path.c_str(), 0700)) {
         if (!SzpontUI::sync_parent_directory(path)) return false;
     } else if (errno != EEXIST) return false;
+    return true;
+}
+
+bool recent_operation(FileJob &job) {
+    std::string path;
+    if (!private_path(path)) return false;
     Directory dir(path);
     if (!dir.valid() || !dir.private_folder()) return false;
     // Lock a stable sibling, not the inode replaced on each publication.
@@ -853,7 +863,13 @@ bool recent_operation(FileJob &job) {
             items.insert(items.begin(), entry);
             if (items.size() > recent_limit) items.pop_back();
         }
-        return write_recent(dir, items, expected, lease);
+        std::string bytes(recent_magic, sizeof(recent_magic));
+        for (const auto &item : items) {
+            RecentRecord r{item.version, item.parent, item.fingerprint, item.line, item.column, item.path.size()};
+            bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
+            bytes += item.path;
+        }
+        return write_checked(dir, "recent", bytes, expected, lease);
     };
     bool ok = transaction();
     close(lock);
@@ -861,6 +877,83 @@ bool recent_operation(FileJob &job) {
 }
 
 } // namespace
+
+SessionStore::~SessionStore() {
+    if (lock_ >= 0) close(lock_);
+}
+
+bool SessionStore::acquire() {
+    if (lock_ >= 0) return directory_->valid() && directory_->private_folder() &&
+        attached(directory_->path + "/" + name_ + ".lock", lease_);
+    std::string path;
+    if (!private_path(path)) return false;
+    directory_ = std::make_shared<Directory>(path);
+    if (!directory_->valid() || !directory_->private_folder()) return false;
+    // Keep a stable slot for the entire window lifetime, including while
+    // prompts are open. Process exit releases the lock even after a crash.
+    for (unsigned slot = 0; slot < 64; ++slot) {
+        name_ = "workspace-" + std::to_string(slot);
+        auto sibling = name_ + ".lock";
+        int fd = openat(directory_->fd, sibling.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+        if (fd < 0) return false;
+        if (!private_file(fd)) { close(fd); return false; }
+        if (flock(fd, LOCK_EX | LOCK_NB)) {
+            int cause = errno;
+            close(fd);
+            if (cause == EAGAIN || cause == EWOULDBLOCK) continue;
+            return false;
+        }
+        if (fversion(fd, &lease_) || !attached(path + "/" + sibling, lease_)) { close(fd); return false; }
+        lock_ = fd;
+        return true;
+    }
+    return false;
+}
+
+namespace {
+constexpr std::string_view session_magic = "SZEDTAB1";
+constexpr size_t session_limit = 512;
+struct ViewRecord { size_t length, line, column, flags; };
+}
+
+bool SessionStore::load(std::vector<SessionTab> &tabs) {
+    if (!acquire()) return false;
+    int fd = openat(directory_->fd, name_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT && !expected_.filesystem;
+    std::string bytes;
+    bool ok = read_checked(fd, expected_, session_magic, session_limit * (sizeof(ViewRecord) + 4096), bytes);
+    close(fd);
+    if (!ok) return false;
+    std::string_view rest(bytes);
+    rest.remove_prefix(session_magic.size());
+    bool active = false;
+    while (!rest.empty()) {
+        ViewRecord r;
+        if (rest.size() < sizeof(r) || tabs.size() >= session_limit) return false;
+        std::memcpy(&r, rest.data(), sizeof(r));
+        rest.remove_prefix(sizeof(r));
+        if (r.length > rest.size() || r.length > 4096 || r.line > SzpontUI::max_text_bytes ||
+            r.column > 4 * SzpontUI::max_text_bytes || r.flags > 7 || (active && (r.flags & 1))) return false;
+        std::string path(rest.substr(0, r.length));
+        if (!valid_name(path)) return false;
+        tabs.push_back({std::move(path), r.line, r.column, bool(r.flags & 1), bool(r.flags & 2), bool(r.flags & 4)});
+        active |= tabs.back().active;
+        rest.remove_prefix(r.length);
+    }
+    return true;
+}
+
+bool SessionStore::save(const std::vector<SessionTab> &tabs) {
+    if (tabs.size() > session_limit || !acquire()) return false;
+    std::string bytes(session_magic);
+    for (const auto &tab : tabs) {
+        if (!valid_name(tab.path)) return false;
+        ViewRecord r{tab.path.size(), tab.line, tab.column, tab.active + 2UL * tab.wrap + 4UL * tab.numbers};
+        bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
+        bytes += tab.path;
+    }
+    return write_checked(*directory_, name_, bytes, expected_, lease_);
+}
 
 bool RecentEntry::matches(const Document &doc) const {
     return path == doc.path && same_version(version, doc.version) && same_generation(parent, doc.parent) &&
@@ -1290,6 +1383,16 @@ bool assemble(FileJob &job) {
 
 void FileJob::run() {
     switch (op) {
+    case Operation::LoadSession:
+        if (!session->load(layout)) error = "Cannot read saved session.";
+        break;
+    case Operation::ClearSession:
+        session->load(layout); // Also obtain the version of a damaged manifest.
+        layout.clear();
+        [[fallthrough]];
+    case Operation::SaveSession:
+        if (!session->save(layout)) error = "Cannot save session. Check your private folder.";
+        break;
     case Operation::ListRecent:
     case Operation::Forget:
     case Operation::ClearRecent:
@@ -1351,7 +1454,11 @@ void FileJob::run() {
         if (op == Operation::Reload && error.empty() && !entry.path.empty() && !entry.matches(document))
             confirm = true;
         if (op == Operation::Open) {
-            if (error.empty() && !skip_position) {
+            if (error.empty() && view) {
+                entry.path = path;
+                entry.line = view->line;
+                entry.column = view->column;
+            } else if (error.empty() && !skip_position) {
                 FileJob lookup(Operation::ListRecent, generation, revision);
                 if (recent_operation(lookup)) {
                     for (auto &item : lookup.recent) {
@@ -1464,6 +1571,8 @@ DocumentIO::~DocumentIO() {
 
 void DocumentIO::submit(std::unique_ptr<FileJob> job) {
     pthread_mutex_lock(&mutex_);
+    if (job->op == Operation::SaveSession && !pending_.empty() && pending_.back()->op == Operation::SaveSession)
+        pending_.pop_back();
     for (auto it = pending_.begin(); it != pending_.end();) {
         if (!job->owner || (*it)->owner != job->owner) { ++it; continue; }
         auto op = (*it)->op;
