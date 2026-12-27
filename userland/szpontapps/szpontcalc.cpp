@@ -6,6 +6,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
+#include "szpontcalc_history.hpp"
 #include "szpontcalc_watch.hpp"
 #include "DocumentLaunch.hpp"
 #include <cerrno>
@@ -206,6 +207,19 @@ struct Worksheet : CalcDocument::Snapshot {
     }
 };
 
+class ExpressionBox final : public TextBox {
+public:
+    bool editing{};
+protected:
+    void on_key_down(KeyEvent &event) override {
+        // Let the worksheet handle undo after committing an expression.
+        auto key = event.keysym();
+        if (!editing && event.modifiers().ctrl &&
+            (key == XK_z || key == XK_Z || key == XK_y || key == XK_Y)) return;
+        TextBox::on_key_down(event);
+    }
+};
+
 class Calculator final : public Widget {
     using Action = CalcDocument::Executor::Completion;
 public:
@@ -217,12 +231,15 @@ public:
         input_->on_return_pressed.connect([this](const std::string &) { calculate(); });
         input_->on_text_changed.connect([this](const std::string &) { input_changed(); });
         history_->on_activated.connect([this](int index) {
-            if (switching_) return;
+            if (busy() || review_->is_visible()) return;
+            if (sheet_.edited) return report("Finish or cancel the current input first.");
             if (index < 0 || static_cast<size_t>(index) >= sheet_.records.size()) return;
             result_ = sheet_.records[sheet_.records.size() - 1 - index].result;
             input_->set_text(result_);
             input_->set_focus();
-            input_changed();
+            error_.clear();
+            checkpoint();
+            update();
         });
         copy_->on_click.connect([this]() {
             if (!result_.empty() && window()) X11Backend::instance().copy_text(window()->backend_handle(), result_);
@@ -236,7 +253,7 @@ public:
             button->on_click.connect([this, symbol]() { press(symbol); });
         }
         keys_.back()->set_style(ButtonStyle::Primary);
-        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts", "Row…", "Undo"}) {
+        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts", "Unmerge"}) {
             tools_.push_back(std::make_shared<Button>(label));
             add_child(tools_.back());
         }
@@ -245,8 +262,7 @@ public:
         tools_[2]->on_click.connect([this] { save(false); });
         tools_[3]->on_click.connect([this] { save(true); });
         tools_[4]->on_click.connect([this] { drafts(false); });
-        tools_[5]->on_click.connect([this] { change_row(); });
-        tools_[6]->on_click.connect([this] {
+        tools_[5]->on_click.connect([this] {
             if (!previous_ || busy()) return;
             dialog_->present("Undo merge?", "Restore the local buffer from before the merge?\nLater edits will be discarded.",
                              "Restore", [this] {
@@ -256,6 +272,18 @@ public:
                 checkpoint();
             });
         });
+        for (auto label : {"Edit", "Insert", "Delete", "Up", "Down", "Undo", "Redo"}) {
+            row_tools_.push_back(std::make_shared<Button>(label));
+            add_child(row_tools_.back());
+        }
+        row_tools_[0]->on_click.connect([this] { begin_row(false); });
+        row_tools_[1]->on_click.connect([this] { begin_row(true); });
+        row_tools_[2]->on_click.connect([this] { change_row(0); });
+        row_tools_[3]->on_click.connect([this] { change_row(1); });
+        row_tools_[4]->on_click.connect([this] { change_row(-1); });
+        row_tools_[5]->on_click.connect([this] { replay(false); });
+        row_tools_[6]->on_click.connect([this] { replay(true); });
+        refresh_controls();
         add_child(review_);
         review_->set_visible(false);
         for (int i = 0; i < 4; ++i) {
@@ -315,6 +343,7 @@ public:
         dialog_->arrange({0, 0, width(), height()});
         bool reviewing = review_->is_visible();
         for (auto &tool : tools_) tool->set_visible(!reviewing);
+        for (auto &tool : row_tools_) tool->set_visible(!reviewing && width() >= ui_px(490));
         for (auto &key : keys_) key->set_visible(!reviewing);
         input_->set_visible(!reviewing);
         copy_->set_visible(!reviewing);
@@ -327,9 +356,8 @@ public:
             review_->set_bounds({pad, pad + row, width() - 2 * pad, height() - 2 * (pad + row) - gap});
             return;
         }
-        tools_[5]->set_visible(width() >= ui_px(490));
-        tools_[6]->set_visible(previous_.has_value());
-        int count = 5 + tools_[5]->is_visible() + tools_[6]->is_visible();
+        tools_[5]->set_visible(previous_.has_value());
+        int count = 5 + tools_[5]->is_visible();
         int tool_width = (width() - 2 * pad - (count - 1) * gap) / count;
         int column = 0;
         for (auto &tool : tools_) {
@@ -339,7 +367,10 @@ public:
         int history_width = width() >= ui_px(490) ? width() / 3 : 0;
         int left_width = width() - 2 * pad - (history_width ? history_width + gap : 0);
         int cell = (left_width - gap * 3) / 4;
-        input_->set_bounds({pad, pad + row + gap, width() - 2 * pad, row});
+        int tool_cell = (width() - 2 * pad - 6 * gap) / 7;
+        for (int i = 0; i < 7; ++i)
+            row_tools_[i]->set_bounds({pad + i * (tool_cell + gap), pad + row + gap, tool_cell, row});
+        input_->set_bounds({pad, pad + (history_width ? 2 : 1) * (row + gap), width() - 2 * pad, row});
         int start = input_->bounds().bottom() + ui_px(37);
         int copy_height = row;
         int keypad_gaps = history_width ? gap * 5 : gap * 6;
@@ -369,8 +400,16 @@ protected:
             if (!busy() && event.keysym() == XK_Escape) { end_review(); event.accept(); }
             return;
         }
-        if (busy() || !event.modifiers().ctrl) return;
+        if (busy()) return;
+        if (event.keysym() == XK_Escape && sheet_.edited) {
+            cancel_input();
+            event.accept();
+            return;
+        }
+        if (!event.modifiers().ctrl) return;
         switch (event.keysym()) {
+        case XK_z: case XK_Z: replay(event.modifiers().shift); break;
+        case XK_y: case XK_Y: replay(true); break;
         case XK_n: case XK_N: replace(false); break;
         case XK_o: case XK_O: replace(true); break;
         case XK_s: case XK_S: save(event.modifiers().shift); break;
@@ -388,7 +427,13 @@ protected:
             return;
         }
         Rect state{pad, input_->bounds().bottom() + ui_px(3), width() - 2 * pad, ui_px(30)};
-        painter.draw_text(state, error_.empty() ? result_ : error_,
+        auto status = error_.empty() ? result_ : error_;
+        if (sheet_.row_input) {
+            auto edit = *sheet_.row_input;
+            status = (edit.insert ? "Insert before row " : "Edit row ") + std::to_string(edit.index + 1) +
+                     " · " + (error_.empty() ? "Enter to apply, Esc to cancel" : error_);
+        }
+        painter.draw_text(state, status,
                           error_.empty() ? theme.title_font() : theme.caption_font(),
                           error_.empty() ? theme.text_primary() : theme.danger(), TextAlignment::Right);
         if (history_->is_visible())
@@ -449,6 +494,7 @@ private:
         if (io_.fd() < 0) return report("Worksheet I/O unavailable.");
         ++operation_;
         working_ = true;
+        refresh_controls();
         switching_ = switching;
         for (auto &tool : tools_) tool->set_enabled(false);
         if (switching) {
@@ -461,6 +507,7 @@ private:
             auto finish = work(draft);
             return [this, finish = std::move(finish)] {
                 working_ = false;
+                refresh_controls();
                 for (auto &tool : tools_) tool->set_enabled(true);
                 if (switching_) {
                     switching_ = false;
@@ -481,6 +528,7 @@ private:
     bool unsaved() const { return dirty_ || sheet_.edited || sheet_.pending_sync || sheet_.review; }
 
     void checkpoint() {
+        refresh_controls();
         sheet_.input = input_->text();
         ++generation_;
         if (io_.fd() < 0) draft_failed_ = unsaved();
@@ -498,7 +546,7 @@ private:
 
     void input_changed() {
         if (switching_) { input_->set_text(sheet_.input); return; }
-        sheet_.edited = !input_->text().empty();
+        sheet_.edited = sheet_.row_input || !input_->text().empty();
         error_.clear();
         checkpoint();
         update();
@@ -514,14 +562,19 @@ private:
         if (window()->title() != title) window()->set_title(title);
     }
 
-    void refresh_history() {
+    void refresh_history(size_t selection = CalcDocument::max_rows) {
+        refresh_controls();
         std::vector<ListEntry> rows;
         rows.reserve(sheet_.records.size());
         for (auto it = sheet_.records.rbegin(); it != sheet_.records.rend(); ++it) {
             auto prefix = it->corrected_line ? "! L" + std::to_string(it->corrected_line) + " · " : "";
-            rows.push_back({prefix + it->result, it->expression, {}});
+            rows.push_back({std::to_string(sheet_.records.size() - rows.size()) + " · " + prefix + it->result,
+                            it->expression, {}});
         }
-        history_->set_entries(std::move(rows));
+        history_->set_entries(std::move(rows), true);
+        if (sheet_.row_input) selection = sheet_.row_input->index;
+        if (!sheet_.records.empty())
+            history_->set_selected(static_cast<int>(sheet_.records.size() - 1 - std::min(selection, sheet_.records.size() - 1)));
         copy_->set_enabled(!result_.empty());
         input_->set_focus();
         refresh_title();
@@ -550,6 +603,7 @@ private:
         sheet_ = std::move(next);
         bind_watch();
         dirty_ = corrected;
+        edits_.reset(dirty_);
         result_ = sheet_.records.empty() ? "" : sheet_.records.back().result;
         input_->set_text(sheet_.input);
         error_.clear();
@@ -657,6 +711,8 @@ private:
             auto detail = std::to_string(snapshot.records.size()) + " rows";
             if (snapshot.review) detail += " · merge in progress";
             if (snapshot.pending_sync) detail += " · retry Save";
+            if (snapshot.row_input) detail += (snapshot.row_input->insert ? " · insert before " : " · edit row ") +
+                                             std::to_string(snapshot.row_input->index + 1);
             if (!snapshot.input.empty()) detail += " · " + snapshot.input;
             else if (!snapshot.records.empty()) detail += " · " + snapshot.records.back().expression;
             if (detail.size() > 128) detail.resize(Utf8::previous(detail, 128));
@@ -787,7 +843,8 @@ private:
             }
             if (entries.empty()) entries.push_back({"All calculation rows match.", "File identity or formatting changed.", {}});
         }
-        if (sheet_.edited) entries.push_back({"Unfinished input", sheet_.input, {}});
+        if (sheet_.edited) entries.push_back({sheet_.row_input ? "Back: finish or cancel row edit before merging" :
+                                                               "Unfinished input", sheet_.input, {}});
         auto conflicts = std::count_if(plan_.begin(), plan_.end(), [](const auto &part) { return part.conflict; });
         auto title = !external_.target.version ? "Worksheet unavailable · local rows kept" :
                      !unsaved() ? "External change · reload from disk?" :
@@ -795,7 +852,7 @@ private:
                      "External change · " + std::to_string(conflicts) + " conflicts";
         show_review(std::move(entries), title, "Save copy…", "Reload…", conflicts ? "Resolve…" : "Preview…");
         actions_[1]->set_enabled(external_.target.version.has_value());
-        actions_[2]->set_enabled(unsaved() && external_.target.version && sheet_.base);
+        actions_[2]->set_enabled(unsaved() && external_.target.version && sheet_.base && !sheet_.row_input);
     }
 
     void resume_merge(Worksheet external, CalcDocument::Merge plan) {
@@ -962,7 +1019,7 @@ private:
                     end_review();
                     install(std::move(next), external_change_ != 0);
                 });
-        } else if (unsaved() && sheet_.base && external_.target.version) {
+        } else if (unsaved() && sheet_.base && external_.target.version && !sheet_.row_input) {
             sheet_.review = CalcDocument::MergeReview{external_.target.parent, *external_.target.version,
                                                        std::move(*external_.base), {}};
             part_ = 0;
@@ -1004,7 +1061,7 @@ private:
 
     void write_sheet(CalcDocument::Target target, Action after) {
         bool retry = sheet_.pending_sync && target.path == sheet_.target.path;
-        command([this, target = std::move(target), after, retry, snapshot = sheet_,
+        command([this, target = std::move(target), after, retry, snapshot = sheet_, position = edits_.position(),
                  generation = generation_](CalcDocument::Draft &) mutable -> Action {
             bool published = false;
             std::string error;
@@ -1017,7 +1074,7 @@ private:
                 error = CalcDocument::save_sheet(target, snapshot.serialize(), published);
             }
             bool conflict = !error.empty() && target.version && !CalcDocument::current(target);
-            return [this, generation, base = snapshot.expressions(), target = std::move(target),
+            return [this, generation, position, base = snapshot.expressions(), target = std::move(target),
                     after, error, published, conflict]() mutable {
                 if (published || error.empty()) {
                     sheet_.target = std::move(target);
@@ -1026,9 +1083,12 @@ private:
                     arrange(bounds());
                     changed_ = false;
                     bind_watch();
-                    // Only appends are allowed during publication. A new
-                    // calculation must be published, not just directory-synced.
-                    sheet_.pending_sync = !error.empty() && sheet_.base->size() == sheet_.records.size();
+                    edits_.published(position, error.empty());
+                    dirty_ = edits_.dirty();
+                    sheet_.pending_sync = !error.empty() && position == edits_.position();
+                    if (error.empty()) {
+                        for (auto &row : sheet_.records) row.corrected_line = 0;
+                    }
                     if (error.empty() && generation == generation_) return saved(after);
                     // Rebase edits made during publication on the new file version.
                     // Never run a destructive continuation for an older generation.
@@ -1044,11 +1104,11 @@ private:
         if (sheet_.edited) input_->set_text("");
         sheet_.input = input_->text();
         dirty_ = sheet_.edited = sheet_.pending_sync = false;
+        sheet_.row_input.reset();
         error_.clear();
-        for (auto &row : sheet_.records) row.corrected_line = 0;
         checkpoint_pending_ = false;
         ++generation_;
-        refresh_history();
+        refresh_history(selected_row().value_or(CalcDocument::max_rows));
         command([this, generation = generation_, after](CalcDocument::Draft &draft) {
             bool ok = draft.discard();
             return [this, generation, ok, after] {
@@ -1091,42 +1151,75 @@ private:
         picker_->show();
     }
 
-    void change_row() {
-        if (busy()) return;
+    void refresh_controls() {
+        input_->editing = sheet_.edited;
+        row_tools_[0]->set_text(sheet_.edited ? "Cancel" : "Edit");
+        keys_.back()->set_text(!sheet_.row_input ? "=" : sheet_.row_input->insert ? "Insert row" : "Apply edit");
+        bool rows = !working_ && !sheet_.edited && !sheet_.records.empty();
+        row_tools_[0]->set_enabled(rows || (!working_ && sheet_.edited));
+        for (int i = 1; i <= 4; ++i) row_tools_[i]->set_enabled(rows);
+        row_tools_[5]->set_enabled(!working_ && !sheet_.edited && edits_.can_undo());
+        row_tools_[6]->set_enabled(!working_ && !sheet_.edited && edits_.can_redo());
+    }
+
+    std::optional<size_t> selected_row() const {
         int selected = history_->selected();
-        if (selected < 0 || static_cast<size_t>(selected) >= sheet_.records.size())
-            return report("Select a history row first.");
-        size_t index = sheet_.records.size() - 1 - selected;
-        auto change = [this, index](bool remove) {
-            auto &row = sheet_.records[index];
-            auto size = sheet_.size - row.expression.size() - row.result.size() - 4;
-            if (remove) {
-                sheet_.records.erase(sheet_.records.begin() + index);
-            } else {
-                auto text = input_->text();
-                text.erase(text.find_last_not_of(" \t") + 1);
-                double value;
-                Expression parser(text);
-                if (!Utf8::valid(text) || text.find_first_of("\r\n=") != std::string::npos || !parser.evaluate(value))
-                    return report("Enter a valid replacement expression.");
-                auto result = format_result(value);
-                size += text.size() + result.size() + 4;
-                if (size > CalcDocument::max_bytes) return report("Worksheet full.");
-                row = {std::move(text), std::move(result), 0};
-                sheet_.edited = false;
-                input_->set_text(row.result);
-            }
-            sheet_.size = size;
-            sheet_.pending_sync = false;
-            dirty_ = true;
-            result_ = sheet_.records.empty() ? "" : sheet_.records.back().result;
-            error_.clear();
-            checkpoint();
-            refresh_history();
-        };
-        dialog_->present("Change row " + std::to_string(index + 1) + "?",
-                         "Replace with the current input or delete this row?\n" + sheet_.records[index].expression,
-                         "Replace", [change] { change(false); }, "Delete", [change] { change(true); });
+        if (selected < 0 || static_cast<size_t>(selected) >= sheet_.records.size()) return {};
+        return sheet_.records.size() - 1 - selected;
+    }
+
+    void cancel_input() {
+        sheet_.row_input.reset();
+        sheet_.edited = false;
+        input_->set_text("");
+        error_.clear();
+        checkpoint();
+        input_->set_focus();
+        update();
+    }
+
+    void begin_row(bool insert) {
+        if (busy() || review_->is_visible()) return;
+        if (sheet_.edited) return cancel_input();
+        auto index = selected_row();
+        if (!index) return report("Select a history row first.");
+        sheet_.row_input = CalcDocument::RowInput{*index, insert};
+        input_->set_text(insert ? "" : sheet_.records[*index].expression);
+        input_changed();
+        input_->set_focus();
+    }
+
+    void rows_changed(size_t index) {
+        dirty_ = edits_.dirty();
+        sheet_.row_input.reset();
+        sheet_.edited = false;
+        result_ = sheet_.records.empty() ? "" : sheet_.records[std::min(index, sheet_.records.size() - 1)].result;
+        input_->set_text(result_);
+        error_.clear();
+        checkpoint();
+        refresh_history(index);
+    }
+
+    void replay(bool redo) {
+        if (busy() || review_->is_visible() || sheet_.edited) return;
+        if (auto index = edits_.replay(sheet_, redo)) rows_changed(*index);
+    }
+
+    void change_row(int direction) {
+        if (busy() || review_->is_visible() || sheet_.edited) return;
+        auto selected = selected_row();
+        if (!selected) return report("Select a history row first.");
+        size_t index = *selected;
+        if (!direction) {
+            if (edits_.replace(sheet_, index, 1, {}, index, index)) rows_changed(index);
+            return;
+        }
+        // History is displayed newest first, opposite to the file order.
+        if (direction > 0 ? index + 1 == sheet_.records.size() : index == 0) return;
+        size_t first = direction > 0 ? index : index - 1;
+        size_t target = direction > 0 ? index + 1 : index - 1;
+        if (edits_.replace(sheet_, first, 2, {sheet_.records[first + 1], sheet_.records[first]}, index, target))
+            rows_changed(target);
     }
 
     void press(std::string symbol) {
@@ -1150,8 +1243,8 @@ private:
         if (switching_ || modal()) return;
         auto expression = input_->text();
         expression.erase(expression.find_last_not_of(" \t") + 1);
-        if (expression.empty()) return;
-        if (!Utf8::valid(expression) || expression.find_first_of("\r\n") != std::string::npos)
+        if (expression.empty()) return report("Enter an expression.");
+        if (!Utf8::valid(expression) || expression.find_first_of("\r\n=") != std::string::npos)
             return report("Enter a single expression.");
         Expression parser(expression);
         double value;
@@ -1160,21 +1253,19 @@ private:
             update();
             return;
         }
-        auto result = format_result(value);
-        if (!sheet_.append(std::move(expression), result)) return report("Worksheet full. Save and start a new one.");
-        dirty_ = true;
-        sheet_.edited = sheet_.pending_sync = false;
-        result_ = std::move(result);
-        error_.clear();
-        input_->set_text(result_);
-        checkpoint();
-        refresh_history();
+        auto edit = sheet_.row_input.value_or(CalcDocument::RowInput{sheet_.records.size(), true});
+        size_t before = sheet_.row_input ? edit.index : selected_row().value_or(edit.index);
+        if (!edits_.replace(sheet_, edit.index, edit.insert ? 0 : 1,
+                            {{std::move(expression), format_result(value), 0}}, before, edit.index))
+            return report("Worksheet full. Save and start a new one.");
+        rows_changed(edit.index);
     }
 
-    std::shared_ptr<TextBox> input_{std::make_shared<TextBox>()};
+    std::shared_ptr<ExpressionBox> input_{std::make_shared<ExpressionBox>()};
     std::shared_ptr<ListBox> history_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> copy_{std::make_shared<Button>("Copy result")};
-    std::vector<std::shared_ptr<Button>> keys_, tools_;
+    std::vector<std::shared_ptr<Button>> keys_, tools_, row_tools_;
+    CalcDocument::RowHistory edits_;
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
     std::shared_ptr<ListBox> review_{std::make_shared<ListBox>()};
@@ -1217,7 +1308,7 @@ int main(int argc, char **argv) {
     }
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
-    auto window = std::make_shared<Window>(Size{ui_px(580), ui_px(420)}, "Calculator");
+    auto window = std::make_shared<Window>(Size{ui_px(680), ui_px(480)}, "Calculator");
     window->set_app_id("szpontcalc");
     auto calculator = std::make_shared<Calculator>();
     window->set_root_widget(calculator);

@@ -14,6 +14,12 @@ namespace CalcDocument {
 struct Record {
     std::string expression, result;
     size_t corrected_line{};
+    size_t bytes() const { return expression.size() + result.size() + 4; }
+};
+
+struct RowInput {
+    size_t index;
+    bool insert;
 };
 
 struct Snapshot {
@@ -23,6 +29,7 @@ struct Snapshot {
     std::optional<MergeReview> review;
     size_t size = sizeof(header); // header plus LF
     std::string input;
+    std::optional<RowInput> row_input;
     bool edited{}, pending_sync{};
 
     Expressions expressions() const {
@@ -44,16 +51,22 @@ struct Snapshot {
     // paths or partially typed text. Never serialize optional or object padding.
     std::string encode() const {
         if (input.size() > max_bytes || target.path.size() > 4096) return {};
-        std::string bytes = "SZCALC03";
+        std::string bytes = "SZCALC04";
         auto put = [&](unsigned long n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto text = [&](const std::string &s) { put(s.size()); bytes += s; };
         auto version = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
-        put(edited | (pending_sync << 1) | (base.has_value() << 2) | (review.has_value() << 3));
+        put(edited | (pending_sync << 1) | (base.has_value() << 2) | (review.has_value() << 3) |
+            (row_input.has_value() << 4));
         text(target.path);
         version(target.parent);
         version(target.version.value_or(file_version_t{}));
         text(input);
         put(records.size());
+        if (row_input) {
+            if (!edited || review || row_input->index >= records.size()) return {};
+            put(row_input->index);
+            put(row_input->insert);
+        }
         for (const auto &row : records) {
             text(row.expression);
             text(row.result);
@@ -75,8 +88,9 @@ struct Snapshot {
 
     bool decode(const std::string &bytes) {
         size_t allowed = bytes.compare(0, 8, "SZCALC01") == 0 ? 3 :
-                         bytes.compare(0, 8, "SZCALC02") == 0 ? 7 : 15;
-        if (allowed == 15 && bytes.compare(0, 8, "SZCALC03")) return false;
+                         bytes.compare(0, 8, "SZCALC02") == 0 ? 7 :
+                         bytes.compare(0, 8, "SZCALC03") == 0 ? 15 : 31;
+        if (allowed == 31 && bytes.compare(0, 8, "SZCALC04")) return false;
         size_t pos = 8;
         auto get = [&](unsigned long &n) {
             if (bytes.size() - pos < sizeof(n)) return false;
@@ -101,6 +115,12 @@ struct Snapshot {
             return false;
         edited = flags & 1;
         pending_sync = flags & 2;
+        if (flags & 16) {
+            size_t index, insert;
+            if (!edited || (flags & 8) || !get(index) || index >= count || !get(insert) || insert > 1)
+                return false;
+            row_input = RowInput{index, insert != 0};
+        }
         if (!target.path.empty()) {
             if (target.path.front() != '/' || !source.filesystem || !target.parent.filesystem) return false;
             target.version = source;
