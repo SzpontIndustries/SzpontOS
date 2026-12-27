@@ -19,6 +19,7 @@
 #include "settings_pins_transfer.hpp"
 #include "settings_folder_migration.hpp"
 #include "Config.hpp"
+#include "ClipboardPreferences.hpp"
 #include "DisplayProfile.hpp"
 #include "XdgApp.hpp"
 #include "AutostartSchedule.hpp"
@@ -58,6 +59,7 @@ using namespace SzpontUI;
 using namespace SzpontTerminal;
 using SzpontDesktop::XdgRegistry;
 namespace MimeHistory = SzpontDesktop::MimeHistory;
+namespace ClipboardPrefs = SzpontDesktop::ClipboardPreferences;
 using SzpontDesktop::StartupPreference;
 using SzpontDesktop::StartupSchedule;
 using SzpontDesktop::TerminalChoice;
@@ -1581,6 +1583,8 @@ public:
              " pointer acceleration threshold display topology randr x11 terminal mime default apps aktywna sesja ponów szkic"
              " dziedziczone rozbieżności napraw logowanie uruchom ponownie język strefa czasowa układ klawiatury powtarzanie"
              " mysz wskaźnik przyspieszenie próg ekran rozdzielczość topologia monitor profil konta domyślne aplikacje"},
+            {Symbol::Info, "Privacy", "Clipboard history for this account",
+             "privacy clipboard history copying pinned snippets prywatność schowek historia schowka kopiowanie przypięte fragmenty"},
             {Symbol::Info, "Review changes", "Apply and Revert affect only checked sections here.",
              "changes review unsaved draft apply revert zmiany przegląd szkic zastosuj cofnij"}
         };
@@ -1598,7 +1602,7 @@ public:
 
         defaults_btn_->on_click.connect([this]() { reset_defaults(); });
         revert_btn_->on_click.connect([this]() {
-            if (active_tab_ == effective_tab_) return select_tab(review_tab_);
+            if (active_tab_ == effective_tab_ || active_tab_ == privacy_tab_) return select_tab(review_tab_);
             if (wallpaper_only_) return window_.close();
             if (recovering()) return discard_interrupted();
             revert_changes();
@@ -1627,6 +1631,7 @@ public:
         build_dirs_tab();
         build_presets_tab();
         build_effective_tab();
+        build_privacy_tab();
         review_tab_ = int(pages_.size());
         pages_.push_back(std::make_shared<TabPage>("ReviewPage"));
         mode_wait_->set_visible(false);
@@ -1682,6 +1687,7 @@ public:
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
+            if (clipboard_job_ && clipboard_job_->save) return false;
             if (keyboard_trial_) {
                 finish_keyboard(false);
                 return false;
@@ -1717,6 +1723,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (clipboard_timer_ && Application::instance()) Application::instance()->cancel_timer(clipboard_timer_);
         if (keyboard_trial_) restore_input();
         if (draft_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(draft_worker_.fd());
         if (draft_timer_ && Application::instance()) Application::instance()->cancel_timer(draft_timer_);
@@ -1730,6 +1737,7 @@ public:
 
     void refresh_live_stats() {
         if (!window_.is_visible() || saving_ || pending_mode_ || keyboard_trial_ || mode_dialog_->is_visible()) return;
+        if (active_tab_ == privacy_tab_) return refresh_clipboard();
         if (active_tab_ == effective_tab_ && checking_terminal_) {
             checking_terminal_ = false;
             bool ok = TerminalProfiles::instance().current() == observed_terminal_;
@@ -1968,6 +1976,7 @@ private:
         active_tab_ = idx;
         checking_terminal_ = false;
         if (idx == effective_tab_) read_effective();
+        if (idx == privacy_tab_) refresh_clipboard();
         if (idx == apps_tab_) load_mime_history();
         update_actions(idx);
         refresh_catalog(false, false, idx == apps_tab_);
@@ -1990,7 +1999,8 @@ private:
     }
 
     void update_actions(int idx) {
-        if (idx == effective_tab_) {
+        apply_btn_->set_visible(idx != privacy_tab_);
+        if (idx == effective_tab_ || idx == privacy_tab_) {
             defaults_btn_->set_text(tr("Refresh"));
             revert_btn_->set_text(tr("Review"));
             apply_btn_->set_text(tr("Reapply"));
@@ -2204,6 +2214,82 @@ private:
         auto ids = pin_ids_;
         std::swap(ids[index], ids[target]);
         edit_pins(ids, target);
+    }
+
+    int privacy_tab_{-1};
+    TimerId clipboard_timer_{};
+    const std::string clipboard_profile_{ClipboardPrefs::clipboard_profile()};
+    const std::string clipboard_directory_{ProfileIO::profile_directory()};
+    ClipboardPrefs::Transaction clipboard_state_;
+    std::shared_ptr<ClipboardPrefs::PreferenceJob> clipboard_job_;
+    std::shared_ptr<SectionCard> privacy_card_;
+    std::shared_ptr<Button> enable_history_, disable_history_;
+    enum class ClipboardNotice { Normal, Conflict, SaveFailed };
+    ClipboardNotice clipboard_notice_{};
+
+    void show_clipboard() {
+        const bool ready = !clipboard_job_ && clipboard_state_.state == ClipboardPrefs::Preference::Ready;
+        enable_history_->set_enabled(ready && !clipboard_state_.enabled);
+        disable_history_->set_enabled(ready && clipboard_state_.enabled);
+        privacy_card_->update();
+    }
+
+    void refresh_clipboard(std::optional<bool> edit = std::nullopt) {
+        if (clipboard_job_ || (edit && (clipboard_state_.state != ClipboardPrefs::Preference::Ready ||
+                                        clipboard_state_.enabled == *edit))) return;
+        clipboard_job_ = ClipboardPrefs::start(clipboard_profile_, clipboard_directory_, clipboard_state_, edit);
+        if (!clipboard_job_) {
+            if (edit) clipboard_notice_ = ClipboardNotice::SaveFailed;
+            clipboard_state_ = {};
+            return show_clipboard();
+        }
+        show_clipboard();
+        clipboard_timer_ = Application::instance()->set_interval(80, [this] {
+            if (!clipboard_job_->done) return;
+            Application::instance()->cancel_timer(clipboard_timer_);
+            clipboard_timer_ = 0;
+            auto job = std::move(clipboard_job_);
+            // A conflicting edit is never replayed against the new revision.
+            if (job->result.state != ClipboardPrefs::Preference::Ready) {
+                if (job->save) clipboard_notice_ = ClipboardNotice::SaveFailed;
+            } else if (job->save) {
+                clipboard_notice_ = job->result.superseded || job->result.enabled != *job->save
+                    ? ClipboardNotice::Conflict : ClipboardNotice::Normal;
+            } else if (clipboard_state_.state == ClipboardPrefs::Preference::Ready &&
+                       !job->result.matches(clipboard_state_)) clipboard_notice_ = ClipboardNotice::Conflict;
+            clipboard_state_ = job->result;
+            show_clipboard();
+        });
+    }
+
+    void build_privacy_tab() {
+        privacy_tab_ = int(pages_.size());
+        auto page = std::make_shared<TabPage>("PrivacyPage");
+        privacy_card_ = std::make_shared<SectionCard>("Clipboard history", "Changes are saved immediately for this account.");
+        privacy_card_->add_dynamic_row([this]() -> std::pair<std::string, std::string> {
+            if (clipboard_job_ && clipboard_job_->save)
+                return {tr("Saving clipboard preference…"), tr("Waiting for confirmation.")};
+            if (clipboard_state_.state != ClipboardPrefs::Preference::Ready) {
+                if (clipboard_job_) return {tr("Checking clipboard history…"), tr("Waiting for confirmation.")};
+                return {tr("Clipboard preference unconfirmed"), tr("Check the account profile and refresh.")};
+            }
+            const char *detail = "The desktop checks this setting automatically.";
+            if (clipboard_notice_ == ClipboardNotice::Conflict)
+                detail = "Changed elsewhere. Check the current setting before retrying.";
+            if (clipboard_notice_ == ClipboardNotice::SaveFailed)
+                detail = "Save not confirmed. Check the current setting before retrying.";
+            return {tr(clipboard_state_.enabled ? "History enabled" : "History disabled"), tr(detail)};
+        });
+        enable_history_ = button("Enable history");
+        disable_history_ = button("Disable history");
+        enable_history_->on_click.connect([this] { refresh_clipboard(true); });
+        disable_history_->on_click.connect([this] { refresh_clipboard(false); });
+        privacy_card_->add_full_widget(dir_actions({enable_history_, disable_history_}), 38);
+        privacy_card_->add_row("Copied text", "Disabling history clears unpinned entries and stops collection.", nullptr);
+        privacy_card_->add_row("Pinned snippets", "Pins are stored separately. Normal copying still works.", nullptr);
+        page->add_card(privacy_card_);
+        pages_.push_back(page);
+        show_clipboard();
     }
 
     void build_desktop_tab() {
@@ -6217,6 +6303,10 @@ private:
 
     void reset_defaults() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == privacy_tab_) {
+            clipboard_notice_ = ClipboardNotice::Normal;
+            return refresh_clipboard();
+        }
         if (active_tab_ == effective_tab_) return select_tab(effective_tab_);
         if (active_tab_ == review_tab_) {
             for (auto &[section, toggle] : review_switches_) toggle->set_checked(true, false);

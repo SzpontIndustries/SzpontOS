@@ -1,5 +1,6 @@
 #pragma once
 #include "ClipboardPins.hpp"
+#include "ClipboardPreferences.hpp"
 
 #include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
@@ -22,7 +23,7 @@ public:
     void shutdown();
     bool available() const { return window_ != None; }
     bool collecting() const { return readable_ && decision_.value_or(transaction_.enabled); }
-    enum class Preference { Ready, Saving, ReadError, SaveError, Indeterminate, PublishedUnsynced };
+    using Preference = ClipboardPreferences::Preference;
     Preference preference() const { return preference_; }
     void set_collecting(bool enabled);
     void retry_preference();
@@ -68,21 +69,8 @@ private:
     void reset_history_watch();
     void cancel_history();
     void remember(const std::string &text);
-    struct Transaction {
-        Preference state{Preference::ReadError};
-        bool enabled{};
-        file_version_t version{}; // Zero denotes a confirmed missing profile.
-        bool superseded{};
-        bool matches(const Transaction &other) const;
-    };
-    struct PreferenceJob {
-        std::string profile_, directory_;
-        Transaction transaction_, result, staged;
-        std::optional<bool> save;
-        std::atomic<bool> done{}, recovering_{};
-        Transaction resolve_preference(std::optional<bool> edit);
-        void run() { result = resolve_preference(save); }
-    };
+    using Transaction = ClipboardPreferences::Transaction;
+    using PreferenceJob = ClipboardPreferences::PreferenceJob;
     bool start_preference(std::optional<bool> save);
     bool can_record() const { return collecting() && transaction_.enabled && (!job_ || !job_->recovering_); }
     void accept_preference();
