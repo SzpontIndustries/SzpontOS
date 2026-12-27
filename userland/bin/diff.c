@@ -1,6 +1,8 @@
 /* SzpontOS - bounded, line-oriented unified diff */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -13,6 +15,7 @@
 enum { MAX_BYTES = 16 * 1024 * 1024, MAX_LINES = 500000 };
 static int context = 3;
 static bool brief, text_mode, ignore_all, ignore_change, ignore_trailing;
+static bool recursive, new_file;
 
 struct line {
     uint32_t start, end, hash;
@@ -20,6 +23,7 @@ struct line {
 
 struct document {
     const char *name;
+    bool missing, input;
     int fd;
     struct stat initial;
     unsigned char *data;
@@ -30,55 +34,66 @@ struct document {
 
 static struct document old, new;
 
-static void error(const char *name, const char *message) {
+static bool problem(const char *name, const char *message) {
     fprintf(stderr, "diff: %s: %s\n", name, message);
+    return false;
+}
+
+static void error(const char *name, const char *message) {
+    problem(name, message);
     exit(2);
 }
 
-static void failure(const char *name) {
-    error(name, strerror(errno));
-}
-
-static void *allocate(void *ptr, size_t size) {
-    void *result = realloc(ptr, size);
-    if (!result) error("comparison", "out of memory");
-    return result;
-}
-
-static void load(struct document *doc) {
-    int fd = STDIN_FILENO;
-    if (strcmp(doc->name, "-")) {
-        do fd = open(doc->name, O_RDONLY); while (fd < 0 && errno == EINTR);
-        if (fd < 0) failure(doc->name);
-    }
-    doc->fd = fd;
-    if (fstat(fd, &doc->initial) < 0) failure(doc->name);
-    if (S_ISDIR(doc->initial.st_mode)) error(doc->name, "is a directory");
-    size_t capacity = 16384;
-    doc->data = allocate(NULL, capacity);
-    for (;;) {
-        if (doc->size == capacity) {
-            capacity = capacity < MAX_BYTES ? capacity * 2 : MAX_BYTES + 1;
-            doc->data = allocate(doc->data, capacity);
-        }
-        size_t room = capacity - doc->size;
-        ssize_t n = read(fd, doc->data + doc->size, room < 65536 ? room : 65536);
-        if (n < 0 && errno == EINTR) continue;
-        if (n < 0) failure(doc->name);
-        if (!n) break;
-        doc->size += n;
-        if (doc->size > MAX_BYTES) error(doc->name, "input exceeds 16 MiB limit");
-    }
+static bool failure(const char *name) {
+    return problem(name, strerror(errno));
 }
 
 static bool same_version(const struct stat *a, const struct stat *b) {
-    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
+    return a->st_mode == b->st_mode && a->st_dev == b->st_dev &&
+           a->st_ino == b->st_ino && a->st_size == b->st_size &&
            a->st_mtime == b->st_mtime && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
            a->st_ctime == b->st_ctime && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
 }
 
+static bool open_document(struct document *doc) {
+    if (doc->missing) return true;
+    int fd = STDIN_FILENO;
+    if (!doc->input) {
+        do fd = open(doc->name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); while (fd < 0 && errno == EINTR);
+        if (fd < 0) return failure(doc->name);
+    }
+    doc->fd = fd;
+    struct stat st;
+    if (fstat(fd, &st) < 0) return failure(doc->name);
+    if ((!doc->input || S_ISREG(st.st_mode)) && !same_version(&doc->initial, &st))
+        return problem(doc->name, "file changed before reading");
+    return true;
+}
+
+static bool load(struct document *doc) {
+    size_t capacity = doc->missing ? 1 : 16384;
+    doc->data = malloc(capacity);
+    if (!doc->data) return problem(doc->name, "out of memory");
+    if (doc->missing) return true;
+    for (;;) {
+        if (doc->size == capacity) {
+            capacity = capacity < MAX_BYTES ? capacity * 2 : MAX_BYTES + 1;
+            unsigned char *data = realloc(doc->data, capacity);
+            if (!data) return problem(doc->name, "out of memory");
+            doc->data = data;
+        }
+        size_t room = capacity - doc->size;
+        ssize_t n = read(doc->fd, doc->data + doc->size, room < 65536 ? room : 65536);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return failure(doc->name);
+        if (!n) return true;
+        doc->size += n;
+        if (doc->size > MAX_BYTES) return problem(doc->name, "input exceeds 16 MiB limit");
+    }
+}
+
 /* Same-size edits can share a timestamp on filesystems with second resolution. */
-static void check_contents(struct document *doc) {
+static bool check_contents(struct document *doc) {
     unsigned char block[16384];
     size_t offset = 0;
     while (offset < doc->size) {
@@ -86,29 +101,35 @@ static void check_contents(struct document *doc) {
         if (size > sizeof(block)) size = sizeof(block);
         ssize_t n = pread(doc->fd, block, size, offset);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) failure(doc->name);
+        if (n < 0) return failure(doc->name);
         if (!n || memcmp(block, doc->data + offset, n))
-            error(doc->name, "file changed while reading");
+            return problem(doc->name, "file changed while reading");
         offset += n;
     }
+    return true;
 }
 
 /* Keep descriptors open across both reads, including a potentially slow stdin.
  * Recheck the path too: an editor may have replaced the file by rename. */
-static void verify(struct document *doc) {
-    bool named = strcmp(doc->name, "-") != 0;
+static bool verify(struct document *doc) {
+    if (doc->missing) {
+        struct stat st;
+        if (lstat(doc->name, &st) == 0) return problem(doc->name, "file appeared while reading");
+        return errno == ENOENT || failure(doc->name);
+    }
+    bool named = !doc->input;
     if (S_ISREG(doc->initial.st_mode)) {
         struct stat st;
-        if (named && !doc->initial.st_mtim.tv_nsec) check_contents(doc);
-        if (fstat(doc->fd, &st) < 0) failure(doc->name);
+        if (named && doc->data && !doc->initial.st_mtim.tv_nsec && !check_contents(doc)) return false;
+        if (fstat(doc->fd, &st) < 0) return failure(doc->name);
         bool changed = !same_version(&doc->initial, &st);
         if (named) {
-            if (stat(doc->name, &st) < 0) failure(doc->name);
+            if (lstat(doc->name, &st) < 0) return failure(doc->name);
             changed |= !same_version(&doc->initial, &st) || (off_t)doc->size != st.st_size;
         }
-        if (changed) error(doc->name, "file changed while reading");
+        if (changed) return problem(doc->name, "file changed while reading");
     }
-    if (named && close(doc->fd) < 0) failure(doc->name);
+    return true;
 }
 
 static bool space(unsigned char c) {
@@ -133,15 +154,17 @@ static int next_byte(const unsigned char **p, const unsigned char *end) {
     return *(*p)++;
 }
 
-static void index_lines(struct document *doc) {
+static bool index_lines(struct document *doc) {
     size_t start = 0;
     int capacity = 0;
     while (start < doc->size) {
-        if (doc->count == MAX_LINES) error(doc->name, "input exceeds 500000 lines");
+        if (doc->count == MAX_LINES) return problem(doc->name, "input exceeds 500000 lines");
         if (doc->count == capacity) {
             capacity = capacity ? capacity * 2 : 1024;
             if (capacity > MAX_LINES) capacity = MAX_LINES;
-            doc->lines = allocate(doc->lines, capacity * sizeof(*doc->lines));
+            struct line *lines = realloc(doc->lines, capacity * sizeof(*lines));
+            if (!lines) return problem(doc->name, "out of memory");
+            doc->lines = lines;
         }
         const unsigned char *p = doc->data + start;
         const unsigned char *end = memchr(p, '\n', doc->size - start);
@@ -153,6 +176,7 @@ static void index_lines(struct document *doc) {
         doc->lines[doc->count++] = (struct line){start, end - doc->data, hash};
         start = end - doc->data;
     }
+    return true;
 }
 
 static bool equal(int i, int j) {
@@ -175,7 +199,7 @@ static bool equal(int i, int j) {
 /* Linear-space Myers search. Frontiers store the furthest x reached on
  * diagonal x-y, measured from opposite corners of the current rectangle. */
 static int *forward, *reverse;
-static int budget = 64000000;
+static int budget;
 static char *script;
 static int length;
 
@@ -184,7 +208,7 @@ static void append(char op, int count) {
     length += count;
 }
 
-static void edits(int x, int n, int y, int m, int depth) {
+static bool edits(int x, int n, int y, int m, int depth) {
     while (n && m && equal(x, y)) {
         script[length++] = ' ';
         ++x; ++y; --n; --m;
@@ -197,9 +221,9 @@ static void edits(int x, int n, int y, int m, int depth) {
         append('-', n);
         append('+', m);
         append(' ', tail);
-        return;
+        return true;
     }
-    if (depth >= 64) error("comparison", "recursion limit exceeded");
+    if (depth >= 64) return problem(old.name, "recursion limit exceeded");
     int delta = n - m, limit = (n + m + 1) / 2;
     forward[1] = reverse[1] = 0;
     for (int d = 0; d <= limit; ++d) {
@@ -208,7 +232,7 @@ static void edits(int x, int n, int y, int m, int depth) {
             int *other = back ? forward : reverse;
             int radius = back ? d : d - 1;
             for (int k = -d; k <= d; k += 2) {
-                if (--budget < 0) error("comparison", "edit search limit exceeded");
+                if (--budget < 0) return problem(old.name, "edit search limit exceeded");
                 int i = (k == -d || (k != d && v[k-1] < v[k+1])) ? v[k+1] : v[k-1] + 1;
                 int j = i - k;
                 while (i < n && j < m && equal(back ? x+n-1-i : x+i, back ? y+m-1-j : y+j)) {
@@ -219,14 +243,14 @@ static void edits(int x, int n, int y, int m, int depth) {
                 if ((delta & 1) == back || opposite < -radius || opposite > radius ||
                     i + other[opposite] < n) continue;
                 if (back) { i = n - i; j = m - j; }
-                edits(x, i, y, j, depth + 1);
-                edits(x+i, n-i, y+j, m-j, depth + 1);
+                if (!edits(x, i, y, j, depth + 1) ||
+                    !edits(x+i, n-i, y+j, m-j, depth + 1)) return false;
                 append(' ', tail);
-                return;
+                return true;
             }
         }
     }
-    error("comparison", "cannot determine edit path");
+    return problem(old.name, "cannot determine edit path");
 }
 
 static unsigned char output[16384];
@@ -237,7 +261,7 @@ static void flush(void) {
     while (pos < used) {
         ssize_t n = write(STDOUT_FILENO, output + pos, used - pos);
         if (n < 0 && errno == EINTR) continue;
-        if (n < 0) failure("standard output");
+        if (n < 0) error("standard output", strerror(errno));
         if (!n) error("standard output", "short write");
         pos += n;
     }
@@ -274,7 +298,8 @@ static void show_line(char op, struct document *doc, int index) {
 }
 
 static void unified(void) {
-    put("--- "); put(old.name); put("\n+++ "); put(new.name); put("\n");
+    put("--- "); put(old.missing ? "/dev/null" : old.name);
+    put("\n+++ "); put(new.missing ? "/dev/null" : new.name); put("\n");
     int pos = 0, x = 0, y = 0;
     while (pos < length) {
         int first = pos;
@@ -310,39 +335,374 @@ static void unified(void) {
     }
 }
 
+static int different(const char *kind, const char *a, const char *b) {
+    put(kind); put(a); put(" and "); put(b); put(" differ\n");
+    return 1;
+}
+
 static int compare(void) {
     if (old.size == new.size && !memcmp(old.data, new.data, old.size)) return 0;
     bool binary = !text_mode && (memchr(old.data, 0, old.size) || memchr(new.data, 0, new.size));
     if (!binary && (!brief || ignore_change || ignore_all || ignore_trailing)) {
-        index_lines(&old);
-        index_lines(&new);
+        if (!index_lines(&old) || !index_lines(&new)) return 2;
         int i = 0;
         while (i < old.count && i < new.count && equal(i, i)) ++i;
         if (i == old.count && i == new.count) return 0;
         if (!brief) {
             int total = old.count + new.count;
-            script = allocate(NULL, total);
+            length = 0;
+            budget = 64000000;
+            script = malloc(total);
             int radius = (total + 1) / 2 + 1;
-            int *workspace = allocate(NULL, (4 * radius + 2) * sizeof(int));
+            int *workspace = malloc((4 * radius + 2) * sizeof(int));
+            if (!script || !workspace) {
+                free(script); free(workspace);
+                problem(old.name, "out of memory");
+                return 2;
+            }
             forward = workspace + radius;
             reverse = forward + 2 * radius + 1;
             append(' ', i);
-            edits(i, old.count - i, i, new.count - i, 0);
+            bool ok = edits(i, old.count - i, i, new.count - i, 0);
             free(workspace);
-            unified();
+            if (ok) unified();
             free(script);
-            return 1;
+            return ok ? 1 : 2;
         }
     }
-    put(binary && !brief ? "Binary files " : "Files ");
-    put(old.name); put(" and "); put(new.name); put(" differ\n");
-    return 1;
+    return different(binary && !brief ? "Binary files " : "Files ", old.name, new.name);
+}
+
+/* Plain -q needs neither a line index nor a whole-file buffer. */
+static bool read_block(struct document *doc, unsigned char *buf, size_t size) {
+    while (size) {
+        ssize_t n = read(doc->fd, buf, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return failure(doc->name);
+        if (!n) return problem(doc->name, "file changed while reading");
+        size -= n;
+        buf += n;
+    }
+    return true;
+}
+
+static int quick_compare(void) {
+    unsigned char a[32768], b[32768];
+    old.size = old.initial.st_size;
+    new.size = new.initial.st_size;
+    bool differs = old.size != new.size;
+    for (size_t left = old.size; !differs && left;) {
+        size_t n = left < sizeof(a) ? left : sizeof(a);
+        if (!read_block(&old, a, n) || !read_block(&new, b, n)) return 2;
+        differs = memcmp(a, b, n) != 0;
+        left -= n;
+    }
+    if (!verify(&old) || !verify(&new)) return 2;
+    return differs ? different("Files ", old.name, new.name) : 0;
+}
+
+static bool release_document(struct document *doc) {
+    free(doc->data);
+    free(doc->lines);
+    if (!doc->input && doc->fd >= 0 && close(doc->fd) < 0) return failure(doc->name);
+    return true;
+}
+
+static int compare_files(const struct document pair[2]) {
+    old = pair[0];
+    new = pair[1];
+    int result = 2;
+    if (open_document(&old) && open_document(&new)) {
+        /* Keep the full second read for coarse timestamps within the document limit. */
+        if (brief && !ignore_all && !ignore_change && !ignore_trailing && !old.input && !new.input &&
+            (old.missing || S_ISREG(old.initial.st_mode)) && (new.missing || S_ISREG(new.initial.st_mode)) &&
+            ((old.initial.st_mtim.tv_nsec && new.initial.st_mtim.tv_nsec) ||
+             old.initial.st_size > MAX_BYTES || new.initial.st_size > MAX_BYTES)) {
+            result = quick_compare();
+        } else if (load(&old) && load(&new) && verify(&old) && verify(&new)) {
+            result = compare();
+        }
+    }
+    if (!release_document(&old)) result = 2;
+    if (!release_document(&new)) result = 2;
+    return result;
+}
+
+enum { MAX_DEPTH = 128, MAX_NAMES = 16 * 1024 * 1024 };
+static size_t name_bytes;
+static char paths[2][PATH_MAX];
+
+struct entry {
+    struct entry *next;
+    uint64_t ino;
+    char name[];
+};
+
+static void discard(struct entry *list) {
+    while (list) {
+        struct entry *next = list->next;
+        name_bytes -= sizeof(*list) + strlen(list->name) + 1;
+        free(list);
+        list = next;
+    }
+}
+
+/* Merge sort relinks the snapshot in place, independent of readdir order. */
+static struct entry *sort_names(struct entry *list) {
+    if (!list || !list->next) return list;
+    struct entry *mid = list, *fast = list->next;
+    while (fast && fast->next) {
+        mid = mid->next;
+        fast = fast->next->next;
+    }
+    struct entry *right = mid->next;
+    mid->next = NULL;
+    right = sort_names(right);
+    struct entry *left = sort_names(list), **tail = &list;
+    while (left && right) {
+        struct entry **src = strcmp(left->name, right->name) < 0 ? &left : &right;
+        *tail = *src;
+        *src = (*src)->next;
+        tail = &(*tail)->next;
+    }
+    *tail = left ? left : right;
+    return list;
+}
+
+static bool stable_directory(const struct document *dir, int fd) {
+    struct stat st;
+    if (fd >= 0) {
+        if (fstat(fd, &st) < 0) return failure(dir->name);
+        if (!same_version(&dir->initial, &st)) return problem(dir->name, "directory changed while reading");
+    }
+    if (lstat(dir->name, &st) < 0) return failure(dir->name);
+    /* A changed child must not prevent comparing its siblings. Check the full
+     * version at the snapshot boundaries, only directory identity in between. */
+    if (fd < 0 && S_ISDIR(st.st_mode) && st.st_dev == dir->initial.st_dev &&
+        st.st_ino == dir->initial.st_ino) return true;
+    return same_version(&dir->initial, &st) || problem(dir->name, "directory changed while reading");
+}
+
+static bool snapshot(struct document *dir, struct entry **list) {
+    if (dir->missing) return verify(dir);
+    int fd;
+    do fd = open(dir->name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW); while (fd < 0 && errno == EINTR);
+    if (fd < 0) return failure(dir->name);
+    DIR *stream = fdopendir(fd);
+    if (!stream) {
+        failure(dir->name);
+        close(fd);
+        return false;
+    }
+    bool ok = stable_directory(dir, fd);
+    while (ok) {
+        errno = 0;
+        struct dirent *de = readdir(stream);
+        if (!de) {
+            if (errno == EINTR) continue;
+            if (errno) ok = failure(dir->name);
+            break;
+        }
+        const char *name = de->d_name;
+        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+        if (!*name || strchr(name, '/')) {
+            ok = problem(dir->name, "invalid directory entry");
+            break;
+        }
+        size_t len = strlen(name) + 1, bytes = sizeof(struct entry) + len;
+        if (bytes > MAX_NAMES - name_bytes) {
+            ok = problem(dir->name, "directory snapshot limit exceeded");
+            break;
+        }
+        struct entry *item = malloc(bytes);
+        if (!item) {
+            ok = problem(dir->name, "out of memory");
+            break;
+        }
+        name_bytes += bytes;
+        item->ino = de->d_ino;
+        memcpy(item->name, name, len);
+        item->next = *list;
+        *list = item;
+    }
+    if (ok) ok = stable_directory(dir, fd);
+    if (closedir(stream) < 0) ok = failure(dir->name);
+    if (!ok) return false;
+    *list = sort_names(*list);
+    for (struct entry *p = *list; p && p->next; p = p->next)
+        if (!strcmp(p->name, p->next->name)) return problem(dir->name, "duplicate directory entry");
+    return true;
+}
+
+static bool recheck(struct document *dir, struct entry *before) {
+    struct entry *after = NULL;
+    bool ok = snapshot(dir, &after);
+    if (ok) {
+        struct entry *p = after;
+        while (before && p && before->ino == p->ino && !strcmp(before->name, p->name)) {
+            before = before->next;
+            p = p->next;
+        }
+        if (before || p) ok = problem(dir->name, "directory changed while reading");
+    }
+    discard(after);
+    return ok;
+}
+
+static int walk(int depth, bool missing_left, bool missing_right);
+
+static int child(int depth, const char *name, int order) {
+    if (order && !new_file) {
+        put("Only in "); put(paths[order > 0]); put(": "); put(name); put("\n");
+        return 1;
+    }
+    size_t len[2] = {strlen(paths[0]), strlen(paths[1])};
+    size_t n = strlen(name);
+    for (int i = 0; i < 2; ++i) {
+        size_t pos = len[i] + (paths[i][len[i] - 1] != '/');
+        if (pos + n >= PATH_MAX) {
+            fprintf(stderr, "diff: %s/%s: path too long\n", paths[i], name);
+            return 2;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        size_t pos = len[i];
+        if (paths[i][pos - 1] != '/') paths[i][pos++] = '/';
+        memcpy(paths[i] + pos, name, n + 1);
+    }
+    int result = walk(depth + 1, order > 0, order < 0);
+    for (int i = 0; i < 2; ++i) paths[i][len[i]] = 0;
+    return result;
+}
+
+static int compare_directories(struct document pair[2], int depth) {
+    if (depth >= MAX_DEPTH) {
+        problem(pair[pair[0].missing].name, "directory depth limit exceeded");
+        return 2;
+    }
+    /* Close both streams before descending. Only sorted names survive recursion. */
+    struct entry *lists[2] = {NULL, NULL};
+    int status = 0;
+    if (!snapshot(&pair[0], &lists[0]) || !snapshot(&pair[1], &lists[1])) {
+        status = 2;
+    } else {
+        struct entry *a = lists[0], *b = lists[1];
+        while (a || b) {
+            /* Do not descend through a directory replaced since the snapshot. */
+            if ((!pair[0].missing && !stable_directory(&pair[0], -1)) ||
+                (!pair[1].missing && !stable_directory(&pair[1], -1))) {
+                status = 2;
+                break;
+            }
+            int order = !a ? 1 : !b ? -1 : strcmp(a->name, b->name);
+            int result = child(depth, order <= 0 ? a->name : b->name, order);
+            if (result > status) status = result;
+            if (order <= 0) a = a->next;
+            if (order >= 0) b = b->next;
+        }
+        for (int i = 0; i < 2; ++i)
+            if (!recheck(&pair[i], lists[i])) status = 2;
+    }
+    discard(lists[0]);
+    discard(lists[1]);
+    return status;
+}
+
+static bool link_target(struct document *doc, char *target) {
+    ssize_t n;
+    do n = readlink(doc->name, target, PATH_MAX); while (n < 0 && errno == EINTR);
+    if (n < 0) return failure(doc->name);
+    if (n == PATH_MAX) return problem(doc->name, "symbolic link target too long");
+    target[n] = 0;
+    struct stat st;
+    if (lstat(doc->name, &st) < 0) return failure(doc->name);
+    return same_version(&doc->initial, &st) || problem(doc->name, "symbolic link changed while reading");
+}
+
+static int compare_links(struct document pair[2]) {
+    char targets[2][PATH_MAX];
+    for (int i = 0; i < 2; ++i) {
+        if (pair[i].missing) {
+            if (!verify(&pair[i])) return 2;
+        } else if (!link_target(&pair[i], targets[i])) return 2;
+    }
+    if (pair[0].missing || pair[1].missing || strcmp(targets[0], targets[1]))
+        return different("Symbolic links ", paths[0], paths[1]);
+    return 0;
+}
+
+static const char *type_name(mode_t mode) {
+    if (S_ISREG(mode)) return "regular file";
+    if (S_ISDIR(mode)) return "directory";
+    if (S_ISLNK(mode)) return "symbolic link";
+    if (S_ISFIFO(mode)) return "FIFO";
+    if (S_ISSOCK(mode)) return "socket";
+    if (S_ISBLK(mode)) return "block device";
+    if (S_ISCHR(mode)) return "character device";
+    return "special file";
+}
+
+static int walk(int depth, bool missing_left, bool missing_right) {
+    struct document pair[2] = {
+        {.name = paths[0], .fd = -1, .missing = missing_left},
+        {.name = paths[1], .fd = -1, .missing = missing_right}
+    };
+    for (int i = 0; i < 2; ++i) {
+        struct document *doc = &pair[i];
+        if (doc->missing) continue;
+        doc->input = !depth && !strcmp(doc->name, "-");
+        if (doc->input) {
+            if (fstat(STDIN_FILENO, &doc->initial) == 0) {
+                if (!S_ISDIR(doc->initial.st_mode)) continue;
+                problem(doc->name, "standard input is a directory");
+                return 2;
+            }
+        } else {
+            if (lstat(doc->name, &doc->initial) == 0) continue;
+            /* A listed child disappearing is a race, even under -N. */
+            if (!depth && new_file && errno == ENOENT && *doc->name) {
+                doc->missing = true;
+                continue;
+            }
+        }
+        failure(doc->name);
+        return 2;
+    }
+    if (pair[0].missing && pair[1].missing) {
+        problem(paths[0], "both operands are missing");
+        return 2;
+    }
+    if (pair[0].input && pair[1].input) return 0;
+    mode_t a = pair[0].input ? S_IFREG : pair[0].initial.st_mode & S_IFMT;
+    mode_t b = pair[1].input ? S_IFREG : pair[1].initial.st_mode & S_IFMT;
+    if (!recursive) {
+        if (S_ISDIR(a) || S_ISDIR(b)) {
+            problem(paths[S_ISDIR(a) ? 0 : 1], "is a directory (use -r)");
+            return 2;
+        }
+        /* Explicit character streams such as /dev/null remain valid operands. */
+        if (S_ISCHR(a)) a = S_IFREG;
+        if (S_ISCHR(b)) b = S_IFREG;
+    }
+    if (!pair[0].missing && !pair[1].missing && a != b) {
+        put("File "); put(paths[0]); put(" is a "); put(type_name(a));
+        put(" while file "); put(paths[1]); put(" is a "); put(type_name(b)); put("\n");
+        return 1;
+    }
+    mode_t type = pair[0].missing ? b : a;
+    if (S_ISDIR(type)) return compare_directories(pair, depth);
+    if (S_ISLNK(type)) return compare_links(pair);
+    if (S_ISREG(type)) return compare_files(pair);
+    problem(paths[pair[0].missing], "cannot compare special files");
+    return 2;
 }
 
 static const char usage[] =
-    "Usage: diff [-uqabwZ] [-U NUM] [--] FILE1 FILE2\n"
+    "Usage: diff [-urNqabwZ] [-U NUM] [--] FILE1 FILE2\n"
     "  -u, --unified[=NUM]         unified output (default: 3 context lines)\n"
     "  -U NUM                     set context lines\n"
+    "  -r, --recursive            compare directory trees without following links\n"
+    "  -N, --new-file             treat missing files as empty\n"
     "  -q, --brief                report only whether files differ\n"
     "  -a, --text                 treat NUL-containing files as text\n"
     "  -b, --ignore-space-change  ignore changes in whitespace amount\n"
@@ -363,17 +723,20 @@ static void set_context(const char *s) {
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     bool options = true;
+    int operands = 0;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!options || arg[0] != '-' || !arg[1]) {
-            if (!old.name) old.name = arg;
-            else if (!new.name) new.name = arg;
-            else error(arg, "extra operand");
+            if (operands == 2) error(arg, "extra operand");
+            if (strlen(arg) >= PATH_MAX) error(arg, "path too long");
+            strcpy(paths[operands++], arg);
         } else if (!strcmp(arg, "--")) options = false;
         else if (!strcmp(arg, "--help")) { put(usage); flush(); return 0; }
         else if (!strcmp(arg, "--unified")) continue;
         else if (!strncmp(arg, "--unified=", 10)) set_context(arg + 10);
         else if (!strcmp(arg, "--brief")) brief = true;
+        else if (!strcmp(arg, "--recursive")) recursive = true;
+        else if (!strcmp(arg, "--new-file")) new_file = true;
         else if (!strcmp(arg, "--text")) text_mode = true;
         else if (!strcmp(arg, "--ignore-space-change")) ignore_change = true;
         else if (!strcmp(arg, "--ignore-all-space")) ignore_all = true;
@@ -382,6 +745,8 @@ int main(int argc, char **argv) {
             for (const char *p = arg + 1; *p; ++p) {
                 if (*p == 'u') continue;
                 if (*p == 'q') brief = true;
+                else if (*p == 'r') recursive = true;
+                else if (*p == 'N') new_file = true;
                 else if (*p == 'a') text_mode = true;
                 else if (*p == 'w') ignore_all = true;
                 else if (*p == 'b') ignore_change = true;
@@ -393,19 +758,8 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (!new.name) { fprintf(stderr, "%s", usage); return 2; }
-    load(&old);
-    if (!strcmp(old.name, "-") && !strcmp(new.name, "-")) {
-        verify(&old);
-        free(old.data);
-        return 0;
-    }
-    load(&new);
-    verify(&old);
-    verify(&new);
-    int status = compare();
+    if (operands != 2) { fprintf(stderr, "%s", usage); return 2; }
+    int status = walk(0, false, false);
     flush();
-    free(old.data); free(old.lines);
-    free(new.data); free(new.lines);
     return status;
 }
