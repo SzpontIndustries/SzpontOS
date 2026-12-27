@@ -129,7 +129,7 @@ public:
         std::vector<Layer> inherited;
         std::vector<std::string> handlers; // ranked choices, then discovered paths in byte order
         bool local_default{};
-        file_version_t profile{};
+        file_version_t profile{}, parent{};
         bool guard_profile{};
     public:
         bool valid() const { return !directory.empty(); }
@@ -152,10 +152,14 @@ public:
         std::string directory, filename, original, pending_temp;
         file_version_t parent{}, previous{}, staged{};
     };
+    // ENOTRECOVERABLE: unresolved publication; EINPROGRESS: published, sync pending.
     static int read_version(const std::string &mime, Version &version);
+    // A staging hook owns the enclosing transaction and its recovery log.
     using BeforeDefaults = std::function<int(const std::string &, const file_version_t &)>;
     static std::string defaults_path();
     static Result update_defaults(const Choices &choices, const Versions &base, const BeforeDefaults &before = {});
+    static Result update_checked_defaults(const Choices &choices, const Versions &base,
+                                          const std::function<int()> &check);
     static Result rollback_defaults(const Result &published);
     static const std::vector<std::string> &document_types();
     static std::string_view document_parent(std::string_view mime);
@@ -197,7 +201,8 @@ public:
     static bool reset_default(const std::string &mime_type);
     static const XdgApp *find_by_id(const std::vector<XdgApp> &apps, const std::string &id);
 private:
-    static Result transact(const Choices &choices, const Versions &base, const BeforeDefaults &before);
+    static Result transact(const Choices &choices, const Versions &base, const BeforeDefaults &before,
+                           const std::function<int()> &check = {});
     static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
                                        const std::string *user_data = nullptr);
 };

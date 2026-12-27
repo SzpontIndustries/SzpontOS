@@ -1,4 +1,5 @@
 #include "XdgApp.hpp"
+#include "AssociationJournal.hpp"
 #include "LegacyText.hpp"
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <algorithm>
@@ -1139,12 +1140,23 @@ static std::vector<std::string> mime_profiles() {
     return profiles;
 }
 
+static int recover_associations(const std::string &directory, file_version_t &parent);
+
 std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *version, int *error,
                                          const std::string *user_data) {
     if (error) *error = 0;
     if (version) *version = {};
     if (mime.empty()) return {};
     auto config = config_directory();
+    // Staged reads already run under the writer's exclusive directory lock.
+    file_version_t config_parent{};
+    if (!user_data && !config.empty()) {
+        if (int reason = recover_associations(config, config_parent)) {
+            if (error) *error = reason;
+            errno = reason;
+            return {};
+        }
+    }
     auto dirs = application_dirs();
     int failure = 0;
     auto apps = installed_apps(dirs, EntryMode::Mime, failure);
@@ -1164,6 +1176,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     const auto profiles = mime_profiles();
     if (version) {
         version->directory = config;
+        version->parent = config_parent;
         version->filename = profiles.front();
         version->mime = mime;
     }
@@ -1338,6 +1351,7 @@ static bool same_version(const file_version_t &a, const file_version_t &b) {
 
 bool XdgRegistry::Version::require_profile(const Version &base) {
     if (!valid() || directory != base.directory || filename != base.filename ||
+        ((parent.filesystem || base.parent.filesystem) && !same_object(parent, base.parent)) ||
         !same_version(profile, base.profile)) return false;
     guard_profile = true;
     return true;
@@ -1417,13 +1431,90 @@ static Visibility observe_publication(int dir, const std::string &directory, con
     return Visibility::Unknown;
 }
 
+// Once the intent is visible, both the original writer and the next reader
+// follow the same state machine. Never reconstruct a list from MIME keys.
+static Publication finish_association(int dir, const std::string &directory, const AssociationJournal &intent,
+                                      const file_version_t &record) {
+    const auto journal = directory + AssociationJournal::name;
+    const auto path = directory + "/" + intent.profile;
+    const auto temp = directory + "/" + intent.sibling;
+    bool prepared = false, synced = false;
+    int failure = 0;
+    for (int remaining = 8; remaining > 0; --remaining) {
+        auto epoch = szpont_tree_epoch();
+        file_version_t held{}, log{};
+        if (fversion(dir, &held) || named_version(journal, log) || !same_version(record, log))
+            return {Status::Indeterminate, ENOTRECOVERABLE};
+        auto state = observe_publication(dir, directory, intent.parent, path, intent.original, temp, intent.staged);
+        if (epoch != szpont_tree_epoch()) continue;
+        if (state == Visibility::Conflict || state == Visibility::Unknown)
+            return {Status::Indeterminate, ENOTRECOVERABLE};
+        if (state == Visibility::Original) {
+            if (synced || failure) return {Status::Indeterminate, failure ? failure : ENOTRECOVERABLE};
+            if (!prepared) {
+                // Persist both sibling names before consuming the staged file.
+                if (fsync(dir)) return {Status::Indeterminate, errno};
+                prepared = true;
+                continue;
+            }
+            const auto *old = intent.original.filesystem ? &intent.original : nullptr;
+            if (remaining == 1) break; // Reserve a pass to observe even a failed rename.
+            if (szpont_publish_sibling(temp.c_str(), path.c_str(), &intent.staged, old, &held, epoch) && errno != EAGAIN)
+                failure = errno;
+            continue; // Even an error can mean the rename actually happened.
+        }
+        if (!synced) {
+            if (fsync(dir)) return {Status::PublishedUnsynced, errno, intent.parent, intent.staged};
+            synced = true;
+            continue;
+        }
+        if (szpont_publish_sibling(journal.c_str(), nullptr, &record, nullptr, &held, epoch)) {
+            if (errno == EAGAIN) continue;
+            return {Status::PublishedUnsynced, errno, intent.parent, intent.staged};
+        }
+        if (fsync(dir)) return {Status::PublishedUnsynced, errno, intent.parent, intent.staged};
+        return {Status::Published, 0, intent.parent, intent.staged};
+    }
+    return {synced ? Status::PublishedUnsynced : Status::Indeterminate, EAGAIN, intent.parent, intent.staged};
+}
+
+static Publication recover_locked(int dir, const std::string &directory) {
+    const auto path = directory + AssociationJournal::name;
+    file_version_t record{}, named{};
+    if (int error = named_version(path, named)) return {Status::Indeterminate, error};
+    if (!named.filesystem) return {Status::Unchanged, 0};
+    struct stat st{};
+    std::string bytes;
+    AssociationJournal intent;
+    if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        (st.st_mode & 0022) || st.st_size > 512 || read_list(path, bytes, nullptr, &record) ||
+        !same_version(record, named) || !intent.decode(bytes))
+        return {Status::Indeterminate, ENOTRECOVERABLE};
+    return finish_association(dir, directory, intent, record);
+}
+
+static int recover_associations(const std::string &directory, file_version_t &parent) {
+    if (int error = named_version(directory, parent)) return error;
+    if (!parent.filesystem) return 0;
+    file_version_t record{};
+    if (int error = named_version(directory + AssociationJournal::name, record)) return error;
+    if (!record.filesystem) return 0;
+    DirectoryLock dir{open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return errno;
+    file_version_t held{};
+    if (fversion(dir.fd, &held) || !same_object(parent, held)) return ENOTRECOVERABLE;
+    auto result = recover_locked(dir.fd, directory);
+    if (result.status == Status::PublishedUnsynced) return EINPROGRESS;
+    return result.error ? ENOTRECOVERABLE : 0;
+}
+
 // A null replacement is a guarded unlink. Journal the staged inode only once,
 // even if an unrelated tree mutation invalidates the inherited-layer check.
 static Publication publish_list(DirectoryLock &dir, const std::string &directory, const std::string &filename,
                                 const file_version_t &original, const std::string *replacement,
                                 const std::function<int()> &validate, const XdgRegistry::BeforeDefaults &before = {},
                                 const file_version_t &expected_parent = {},
-                                const XdgRegistry::BeforeAutostart &startup = {}) {
+                                const XdgRegistry::BeforeAutostart &startup = {}, bool standalone = false) {
     if (!replacement && !original.filesystem) return {Status::Failed, EINVAL};
     auto path = directory + "/" + filename;
     auto temp = directory + "/.xdg-XXXXXX";
@@ -1444,6 +1535,13 @@ static Publication publish_list(DirectoryLock &dir, const std::string &directory
     }
     if (!error && startup) error = startup({path, temp, parent, original, staged}, replacement);
     if (!error && before) error = before(path, staged);
+    AssociationJournal intent;
+    file_version_t record{};
+    auto draft = directory + "/.xdg-log-XXXXXX";
+    if (!error && standalone) {
+        intent = {parent, original, staged, filename, temp.substr(directory.size() + 1)};
+        error = stage_text(draft, intent.encode(), record);
+    }
     for (int attempt = 0; !error && attempt < 3; ++attempt) {
         auto epoch = szpont_tree_epoch();
         file_version_t named{}, target{};
@@ -1452,8 +1550,26 @@ static Publication publish_list(DirectoryLock &dir, const std::string &directory
         if (!error && !same_version(parent, named)) error = EAGAIN;
         if (!error) error = named_version(path, target);
         if (!error && !same_version(target, original)) error = EAGAIN;
+        if (!error && standalone) {
+            file_version_t source{};
+            error = named_version(temp, source);
+            if (!error && !same_version(source, staged)) error = EAGAIN;
+        }
         if (!error && validate) error = validate();
         if (error) break;
+        if (standalone) {
+            // Commit the decision at the epoch of the final inherited-layer
+            // and selection checks. The log itself is published no-replace.
+            auto journal = directory + AssociationJournal::name;
+            if (!szpont_publish_sibling(draft.c_str(), journal.c_str(), &record, nullptr, &parent, epoch))
+                return finish_association(dir.fd, directory, intent, record);
+            int reason = errno;
+            auto state = observe_publication(dir.fd, directory, parent, journal, {}, draft, record);
+            if (state == Visibility::Installed) return finish_association(dir.fd, directory, intent, record);
+            if (state != Visibility::Original) return {Status::Indeterminate, ENOTRECOVERABLE};
+            if (reason != EAGAIN || attempt == 2) error = reason;
+            continue;
+        }
         const auto *old = original.filesystem ? &original : nullptr;
         int rc = replacement ? szpont_publish_sibling(temp.c_str(), path.c_str(), &staged, old, &parent, epoch)
                              : szpont_publish_sibling(path.c_str(), park ? temp.c_str() : nullptr, old, nullptr, &parent, epoch);
@@ -1477,6 +1593,7 @@ static Publication publish_list(DirectoryLock &dir, const std::string &directory
         // Only an intact source and the exact old destination permit retry.
         if (reason != EAGAIN || attempt == 2) error = reason == EEXIST ? EAGAIN : reason;
     }
+    discard_stage(dir.fd, draft, record);
     discard_stage(dir.fd, temp, staged);
     return {error == EAGAIN ? Status::Conflict : Status::Failed, error};
 }
@@ -1542,7 +1659,7 @@ int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, cons
 }
 
 XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions &base,
-                                          const BeforeDefaults &on_staged) {
+                                          const BeforeDefaults &on_staged, const std::function<int()> &check) {
     Result result;
     if (choices.empty()) {
         result.status = UpdateStatus::Unchanged;
@@ -1567,11 +1684,21 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
     // The directory inode survives rename. Hold it through the durability barrier.
     DirectoryLock dir{open_config(config, true)};
     if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return fail(errno);
+    auto pending = recover_locked(dir.fd, config);
+    if (pending.error) {
+        // A previous writer's publication is never part of this caller's undo.
+        if (!on_staged) result.status = Status::Indeterminate;
+        return fail(pending.status == Status::PublishedUnsynced ? EINPROGRESS : ENOTRECOVERABLE);
+    }
+    file_version_t held{};
+    if (fversion(dir.fd, &held)) return fail(errno);
     const auto filename = mime_profiles().front();
     auto publication_error = [&](int error, const std::string &mime) {
         if (error == EAGAIN) {
             result.mime = mime;
             result.status = UpdateStatus::Conflict;
+            close(dir.fd);
+            dir.fd = -1;
             read_version(mime, result.current);
         }
         return fail(error);
@@ -1590,7 +1717,10 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
         auto apps = resolve(mime, &current, &error, &original);
         if (error) return fail(error);
         const auto &expected = base.at(mime);
-        if ((expected.guard_profile && !same_version(snapshot, expected.profile)) ||
+        current.parent = held;
+        current.profile = snapshot;
+        if ((expected.parent.filesystem && !same_object(expected.parent, held)) ||
+            (expected.guard_profile && !same_version(snapshot, expected.profile)) ||
             current.directory != config || current.filename != filename || current.filename != expected.filename ||
             current.inherited != expected.inherited || current.lines != expected.lines ||
             current.parent_lines != expected.parent_lines || current.handlers != expected.handlers) {
@@ -1623,9 +1753,9 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
                 const auto &id = choices.at(mime);
                 if (!id.empty() && (apps.empty() || apps.front().id != id)) return EAGAIN;
             }
-            return 0;
+            return check ? check() : 0;
         };
-        auto publication = publish_list(dir, config, filename, snapshot, &data, validate, on_staged);
+        auto publication = publish_list(dir, config, filename, snapshot, &data, validate, on_staged, held, {}, !on_staged);
         if (publication.status == Status::Conflict) return publication_error(EAGAIN, conflict);
         result.status = publication.status;
         result.error = publication.error;
@@ -1645,6 +1775,11 @@ XdgRegistry::Result XdgRegistry::update_defaults(const Choices &choices, const V
     return transact(choices, base, before);
 }
 
+XdgRegistry::Result XdgRegistry::update_checked_defaults(const Choices &choices, const Versions &base,
+                                                         const std::function<int()> &check) {
+    return transact(choices, base, {}, check);
+}
+
 XdgRegistry::Result XdgRegistry::rollback_defaults(const Result &published) {
     if (!published.staged.filesystem || (published.status != Status::Published &&
         published.status != Status::PublishedUnsynced && published.status != Status::Indeterminate)) {
@@ -1658,6 +1793,13 @@ XdgRegistry::Result XdgRegistry::rollback_defaults(const Result &published) {
     DirectoryLock dir{open(published.directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) {
         result.error = errno;
+        return result;
+    }
+    // A rollback must not leave a live forward intent targeting the restored list.
+    auto pending = recover_locked(dir.fd, published.directory);
+    if (pending.error) {
+        result.status = Status::Indeterminate;
+        result.error = pending.status == Status::PublishedUnsynced ? EINPROGRESS : ENOTRECOVERABLE;
         return result;
     }
     if (published.status == Status::Indeterminate) {
@@ -1996,6 +2138,11 @@ static bool local_path(std::string_view arg, std::string &path) {
 }
 
 int registry_error(const char *tool, const std::string &mime, int error) {
+    if (error == ENOTRECOVERABLE || error == EINPROGRESS) {
+        fprintf(stderr, "%s: %s (%s)\n", tool, error == EINPROGRESS ? "defaults published; synchronization pending" :
+                "unresolved association journal; inspect mimeapps.list and .xdg-associations.journal", mime.c_str());
+        return error == EINPROGRESS ? PublishedUnsynced : Conflict;
+    }
     fprintf(stderr, "%s: XDG applications and preferences (%s): %s\n", tool, mime.c_str(),
             error == EAGAIN ? "changed during lookup; retry" : strerror(error));
     return error == EAGAIN ? Conflict : AssociationError;
@@ -2136,6 +2283,8 @@ int report_update(const char *tool, const XdgRegistry::Result &result) {
         fprintf(stderr, "%s: defaults published but synchronization failed: %s\n", tool, strerror(result.error));
         return PublishedUnsynced;
     case Update::Indeterminate:
+        if (result.error == ENOTRECOVERABLE || result.error == EINPROGRESS)
+            return registry_error(tool, result.mime.empty() ? "mimeapps.list" : result.mime, result.error);
         fprintf(stderr, "%s: cannot verify publication; check mimeapps.list before retrying: %s\n", tool, strerror(result.error));
         return AssociationError;
     case Update::Failed:

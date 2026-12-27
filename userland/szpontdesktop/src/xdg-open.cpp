@@ -324,7 +324,7 @@ int publish(const std::vector<Batch> &batches, Mode mode, const XdgRegistry::Cho
     // The registry may block on another writer and fsync the staged list.
     // Check again under the registry lock, before the guarded rename.
     int rejected = 0;
-    auto result = XdgRegistry::update_defaults(choices, versions, [&](const auto &, const auto &) {
+    auto result = XdgRegistry::update_checked_defaults(choices, versions, [&] {
         rejected = validate_selection(batches, mode);
         return rejected ? ECANCELED : 0;
     });
