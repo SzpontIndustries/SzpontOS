@@ -11,7 +11,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "diff_encoding.h"
+#include "encoding.h"
 
 enum { MAX_BYTES = 16 * 1024 * 1024, MAX_LINES = 500000 };
 static int context = 3;

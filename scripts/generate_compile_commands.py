@@ -191,6 +191,11 @@ def args_for(rel_file, cc, cxx):
         return base + extra + X11_SYSROOT_ISYSTEM, comp
     if rel_file.startswith("userland/lib/libszpontui/"):
         return base + X11_SYSROOT_ISYSTEM + X11_SYSROOT_I, comp
+    if rel_file.startswith("userland/bin/"):
+        # Flat utilities and private program modules share the same sysroot.
+        if rel_file in ("userland/bin/makaljer.c", "userland/bin/szpontdetected.c"):
+            extra = ["-I" + os.path.join(ROOT_DIR, "third_party/stb")]
+        return base + extra, comp
     if rel_file.startswith(("userland/lib/libszpontinstall/src/", "userland/lib/libszpontaccounts/")):
         return base, comp
     if rel_file.startswith("userland/szpontdesktop/"):

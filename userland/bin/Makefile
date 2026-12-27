@@ -81,12 +81,6 @@ USR_BIN_PROGS := \
 
 .PHONY: all progs symlinks
 
-# NOTE (single-shot fix #2): keep compiled objects. Without this, make treats
-# build/userland/bin/*.o as intermediates (reachable only via chained pattern
-# rules) and DELETES them after linking, so every touch of one .c recompiled
-# AND relinked the whole directory on the next run.
-.SECONDARY:
-
 all: progs symlinks
 
 # NOTE (single-shot fix): object rules below list $(BUILD_DIR)/userland/bin as
@@ -117,32 +111,32 @@ symlinks: $(BIN_PROGS) $(USR_BIN_PROGS)
 
 ACCOUNT_TOOLS := $(addprefix $(ROOTFS_DIR)/usr/bin/,passwd useradd userdel groupadd)
 include $(ROOT_DIR)/userland/lib/frameworks.mk
-$(ACCOUNT_TOOLS): $(BUILD_DIR)/userland/bin/account_edit.o $(ACCOUNTS_SO)
+$(ACCOUNT_TOOLS): $(ACCOUNTS_SO)
 
 # Compile standard utility objects
 $(BUILD_DIR)/userland/bin/%.o: $(ROOT_DIR)/userland/bin/%.c | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
-	@mkdir -p $(BUILD_DIR)/userland/bin
+	@mkdir -p $(@D)
 	@echo "  [CC]  $<"
-	@$(CC) $(filter-out -MMD,$(USER_CFLAGS)) -MD -MP -MF $(BUILD_DIR)/userland/bin/$*.d -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
+	@$(CC) $(filter-out -MMD,$(USER_CFLAGS)) -MD -MP -MF $(@:.o=.d) -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include -c $< -o $@
 
 $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/usr/bin:
 	@mkdir -p $@
 
-# Link standard dynamic binaries in /bin
-$(ROOTFS_DIR)/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/bin $(LIBC_SO) $(LIBM_SO)
-	@mkdir -p $(ROOTFS_DIR)/bin
-	@rm -f $@
-	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(filter $(BUILD_DIR)/userland/bin/%.o,$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
-	@chmod +x $@
+# Mirror <name>.c or <name>/*.c in the object tree. Keep the installation
+# lists authoritative and link only the current sources, never stale objects.
+BIN_SRC := $(ROOT_DIR)/userland/bin
+BIN_OBJ := $(BUILD_DIR)/userland/bin
+program_objects = $(patsubst $(BIN_SRC)/%.c,$(BIN_OBJ)/%.o,$(if $(wildcard $(BIN_SRC)/$(1)/main.c),$(wildcard $(BIN_SRC)/$(1)/*.c),$(BIN_SRC)/$(1).c))
+SPECIAL_PROGS := $(addprefix $(ROOTFS_DIR)/usr/bin/,donut makaljer szpontdetected startx)
+STANDARD_PROGS := $(filter-out $(SPECIAL_PROGS),$(BIN_PROGS) $(USR_BIN_PROGS))
+$(foreach prog,$(STANDARD_PROGS),$(eval $(prog): $(call program_objects,$(notdir $(prog)))))
 
-# Link standard dynamic binaries in /usr/bin
-$(ROOTFS_DIR)/usr/bin/%: $(BUILD_DIR)/userland/bin/%.o $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO)
-	@mkdir -p $(ROOTFS_DIR)/usr/bin
+$(STANDARD_PROGS): $(CRT0_O) $(USER_LINK_DEPS) | $(SYSROOT_STAMP) $(LIBC_SO) $(LIBM_SO)
+	@mkdir -p $(@D)
 	@rm -f $@
 	@echo "  [LD]  $@"
-	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(filter-out $(CRT0_O) $(USER_LINK_DEPS),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
-	@chmod $(if $(filter passwd sudo,$(@F)),4755,755) $@
+	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $(filter $(BIN_OBJ)/%.o,$^) $(filter $(ACCOUNTS_SO),$^) -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lm -lc -o $@
+	@chmod $(if $(filter passwd sudo su,$(@F)),4755,755) $@
 
 # Build donut
 $(BUILD_DIR)/userland/bin/donut.o: $(ROOT_DIR)/userland/bin/donut.c | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/bin
@@ -196,4 +190,4 @@ $(ROOTFS_DIR)/usr/bin/startx: $(BUILD_DIR)/userland/bin/startx.o $(CRT0_O) $(USE
 	@$(CC) $(USER_LDFLAGS) $(CRT0_O) $< -L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib -lxcb -lXau -lXdmcp -lc -o $@
 	@chmod +x $@
 
--include $(wildcard $(BUILD_DIR)/userland/bin/*.d)
+-include $(wildcard $(BIN_OBJ)/*.d $(BIN_OBJ)/*/*.d)

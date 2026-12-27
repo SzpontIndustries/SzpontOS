@@ -1,38 +1,21 @@
-/* Keep the original bytes for lookup. Only the label is terminal text. */
-static const char *safe_name(const char *path) {
-    static char label[4 * PATH_MAX + 4];
-    static const char hex[] = "0123456789abcdef";
-    struct decoder text = {.encoding = UTF8};
-    text.end = strnlen(path, sizeof(text.data));
-    memcpy(text.data, path, text.end);
-    char *out = label;
-    while (text.pos < text.end) {
-        unsigned c;
-        int width = decode_scalar(&text, &c);
-        if (width > 0 && c >= 32 && !(c >= 127 && c <= 159) && c != '\\' &&
-            !(c >= 0x2028 && c <= 0x202e) && !(c >= 0x2066 && c <= 0x2069)) {
-            memcpy(out, path + text.pos, width);
-            out += width;
-            text.pos += width;
-            continue;
-        }
-        unsigned b = text.data[text.pos++];
-        *out++ = '\\';
-        if (b == '\n') *out++ = 'n';
-        else if (b == '\r') *out++ = 'r';
-        else if (b == '\t') *out++ = 't';
-        else if (b == '\\') *out++ = '\\';
-        else {
-            *out++ = 'x';
-            *out++ = hex[b >> 4];
-            *out++ = hex[b & 15];
-        }
-    }
-    strcpy(out, path[text.end] ? "..." : "");
-    return label;
+#include "collection.h"
+#include "encoding.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/syscall.h>
+
+ssize_t read_block(int fd, void *data, size_t len) {
+    ssize_t n;
+    do {
+        n = read(fd, data, len);
+    } while (n < 0 && errno == EINTR);
+    return n;
 }
 
-static int open_retry(int dir, const char *path, int flags) {
+int open_retry(int dir, const char *path, int flags) {
     int fd;
     do fd = openat(dir, path, O_RDONLY | flags, 0); while (fd < 0 && errno == EINTR);
     return fd;
@@ -93,7 +76,7 @@ static int beneath(int root, const char *path, bool check_only) {
     return result;
 }
 
-static int open_document(int root, const char *path, const struct stat *output) {
+int open_document(int root, const char *path, const struct stat *output) {
     struct stat st;
     if (root < 0) {
         if (stat(path, &st)) return -1;
@@ -150,7 +133,7 @@ static bool unchanged(int fd, const char *source, const struct list_stamp *befor
     return !strcmp(source, "-") || (!stat(source, &named) && same_file(&named, &after.st));
 }
 
-static char *read_manifest(const char *source, int root, const struct stat *output, int *total) {
+char *read_manifest(const char *source, int root, const struct stat *output, int *total) {
     enum { MAX_BYTES = 1024 * 1024, MAX_FILES = 4096 };
     bool stream = !strcmp(source, "-");
     int fd = stream ? STDIN_FILENO : open_retry(AT_FDCWD, source, O_NOCTTY);

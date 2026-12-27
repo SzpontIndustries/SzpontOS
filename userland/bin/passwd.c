@@ -1,4 +1,5 @@
-#include "account_edit.h"
+#include <SzpontAccounts/account_edit.h>
+#include <SzpontAccounts/account_store.h>
 #include <stdio.h>
 #include <string.h>
 

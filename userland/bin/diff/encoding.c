@@ -1,10 +1,8 @@
 /* Scalar decoder and code pages follow tail.c. */
-#pragma once
+#include "encoding.h"
 #include <strings.h>
 
-typedef enum { AUTO, UTF8, UTF16LE, UTF16BE, WINDOWS1250, ISO88592 } Encoding;
-
-static bool parse_encoding(const char *name, Encoding *encoding) {
+bool parse_encoding(const char *name, Encoding *encoding) {
     static const struct { const char *name; Encoding encoding; } names[] = {
         {"auto", AUTO}, {"utf-8", UTF8}, {"utf8", UTF8},
         {"utf-16le", UTF16LE}, {"utf16le", UTF16LE},
@@ -36,7 +34,7 @@ static unsigned legacy_scalar(Encoding encoding, unsigned byte) {
     return byte < 160 ? 0 : iso[byte - 160];
 }
 
-static size_t encode_utf8(char *out, unsigned c) {
+size_t encode_utf8(char *out, unsigned c) {
     if (c < 128) {
         out[0] = c;
         return 1;
@@ -50,12 +48,12 @@ static size_t encode_utf8(char *out, unsigned c) {
     return n;
 }
 
-static unsigned unit16(const unsigned char *p, Encoding enc) {
+unsigned unit16(const unsigned char *p, Encoding enc) {
     return enc == UTF16LE ? p[0] | (p[1] << 8) : (p[0] << 8) | p[1];
 }
 
 /* Return the byte width, zero for an unfinished scalar, or -1 on bad input. */
-static int decode_scalar(Encoding enc, const unsigned char *p, size_t len, unsigned *out) {
+int decode_scalar(Encoding enc, const unsigned char *p, size_t len, unsigned *out) {
     unsigned c = p[0];
     if (enc == WINDOWS1250 || enc == ISO88592) {
         *out = legacy_scalar(enc, c);
