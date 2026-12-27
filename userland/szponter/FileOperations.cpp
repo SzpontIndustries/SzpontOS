@@ -1,4 +1,5 @@
 #include "FileOperations.hpp"
+#include "DuplicateSearch.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -1883,6 +1884,12 @@ Result relocate(Progress &progress, const Request &req, const GuardedPath &info,
         if (r.ok && !volume.empty() && req.destination == local_root(volume, true))
             r = check_volume(parent_of(req.destination), req.version.filesystem, true);
         if (r.ok) r = check(info.path, info.version);
+        // Bind the survivor to the same tree epoch as the no-replace move.
+        if (r.ok && !req.keeper.path.empty()) {
+            DuplicateSearch::Handle survivor;
+            size_t size;
+            if (!survivor.document(req.keeper, size)) return fail(EAGAIN, "kept document changed");
+        }
         if (!r.ok) return r;
         if (!same(from.version, req.directory) || !same(to.version, parent.version)) return fail(EAGAIN, "folder changed");
         if (!progress.commit()) return cancelled();
@@ -2330,11 +2337,16 @@ Result trash_group(Progress &p, const Request &request) {
         // inode, generation or mount, even when retrying from another view.
         GuardedPath parent;
         auto r = directories(parent_of(src.path), parent);
-        if (r.ok && !same_object(undo ? item.files : request.directory, parent.version)) r = fail(EAGAIN, "source folder replaced");
+        bool duplicate = operation == Operation::Trash && !item.keeper.path.empty();
+        auto expected = undo ? item.files : duplicate ? item.source_parent : request.directory;
+        if (r.ok && !same_object(expected, parent.version)) r = fail(EAGAIN, "source folder replaced");
+        if (r.ok && duplicate && DuplicateSearch::compare(p, item.keeper, src) != DuplicateSearch::Match::Equal)
+            r = fail(EAGAIN, "cannot confirm identical documents");
         if (r.ok && p.stop) r = cancelled();
         if (r.ok) {
             auto root = undo ? parent_of(parent.path) : request.destination;
             Request one{operation, src.path, root, src.version, parent.version};
+            if (duplicate) one.keeper = item.keeper;
             r = trash_operation(p, one, &batch);
         }
         for (auto &receipt : r.undo_items) summary.undo_items.push_back(std::move(receipt));
@@ -3638,7 +3650,9 @@ namespace {
 Result execute(Progress &progress, Request &request) {
     Result result;
     progress.journal.clear();
-    if (request.operation == Operation::ScanTemplates) result = scan_templates(progress, request.source);
+    if (request.operation == Operation::FindDuplicates)
+        result = DuplicateSearch::Scan(progress, request.trash_root).run(request.sources);
+    else if (request.operation == Operation::ScanTemplates) result = scan_templates(progress, request.source);
     else if (request.operation == Operation::Measure) result = measure(progress, request);
     else if (request.operation == Operation::Inspect || request.operation == Operation::Permissions)
         result = property_batch(progress, request);

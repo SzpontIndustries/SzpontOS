@@ -210,6 +210,10 @@ private:
     bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
     void duplicate_selected();
+    SzpontUI::Button find_copies_{"Znajdź duplikaty w katalogu"};
+    SzpontUI::Button find_selected_{"Duplikaty w zaznaczeniu"};
+    void find_duplicates(bool selection);
+    void confirm_duplicates();
     bool prepare_drag_selection(std::vector<FileOperations::Source> &sources, std::string &error) const;
     bool receive_drop(const std::vector<std::string> &paths);
     void start_transfer_group(FileOperations::Request request);

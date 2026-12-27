@@ -15,6 +15,13 @@ struct Source {
     file_version_t version{};
 };
 
+struct DuplicateFile {
+    Source file;
+    file_version_t parent{};
+    size_t size{};
+};
+using DuplicateGroup = std::vector<DuplicateFile>;
+
 struct Properties {
     Source source;
     struct stat metadata{};
@@ -59,6 +66,9 @@ struct TrashItem {
     RestoreTarget target{};
     // Only undo receipts pin both private directories at publication time.
     file_version_t files{}, info{};
+    // Only for a pending duplicate cleanup, never part of an undo receipt.
+    file_version_t source_parent{};
+    Source keeper{};
 };
 
 struct Receipt;
@@ -125,6 +135,7 @@ struct Result {
     bool recovery_review{}; // Resume requires a fresh destination decision.
     std::vector<PropertyEntry> properties{};
     std::vector<DocumentTemplate> templates{};
+    std::vector<DuplicateGroup> duplicates{};
 };
 
 struct Transfer {
@@ -137,7 +148,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -200,6 +211,7 @@ struct Request {
     std::vector<PropertyEntry> properties{};
     mode_t permission_mask{}, permission_values{};
     DocumentTemplate document_template{}; // Empty path selects a blank document.
+    Source keeper{}; // Rechecked inside the epoch of a single Trash publication.
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
 
