@@ -21,22 +21,30 @@
 
 static struct {
     bool ignore_case, invert, number, count, list, quiet, whole;
-    bool recursive, follow, color, multiple;
+    bool recursive, follow, color, multiple, only, context;
+    size_t before, after, limit;
     char syntax, prefix;
-} opt;
+} opt = {.limit = (size_t)-1};
 static bool found, failed, output_failed;
 
 typedef struct {
     char *text;
     size_t len;
     regex_t regex;
+    regmatch_t next;
 } Pattern;
 
 static Pattern *patterns;
 static size_t npatterns, capacity;
 
 static void usage(void) {
-    fprintf(stderr, "Usage: grep [-ivnclqxHh] [-rR] [-EF] [-e pattern] [-f file] [pattern] [file ...]\n"
+    fprintf(stderr, "Usage: grep [-ivnclqxHho] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
+                    "            [-e pattern] [-f file] [pattern] [file ...]\n"
+                    "  -A  Print N lines after each selected line\n"
+                    "  -B  Print N lines before each selected line\n"
+                    "  -C  Print N lines on both sides\n"
+                    "  -o  Print only non-empty matches, one per line\n"
+                    "  -m  Select at most N lines per file\n"
                     "  -r  Search recursively (default: .); follow only command-line links\n"
                     "  -R  Also follow symbolic links inside directories\n"
                     "  -E  Use extended regular expressions\n"
@@ -151,7 +159,7 @@ static bool literal_search(void) {
 
 static bool compile_patterns(void) {
     if (literal_search()) return true;
-    int flags = opt.whole ? 0 : REG_NOSUB;
+    int flags = 0;
     if (opt.ignore_case) flags |= REG_ICASE;
     if (opt.syntax) flags |= REG_EXTENDED;
     for (size_t i = 0; i < npatterns; ++i) {
@@ -187,51 +195,142 @@ static bool compile_patterns(void) {
     return true;
 }
 
-static int matches(const char *line, size_t len, const char *name, size_t number) {
+/* Use UTF-8 boundaries even in the C locale, like the native regex engine.
+ * Invalid bytes are individual characters. */
+static size_t char_width(const char *line, size_t len) {
+    const unsigned char *s = (const unsigned char *)line;
+    if (s[0] < 0xc2 || s[0] > 0xf4) return 1;
+    size_t n = s[0] < 0xe0 ? 2 : s[0] < 0xf0 ? 3 : 4;
+    if (len < n) return 1;
+    for (size_t i = 1; i < n; ++i)
+        if ((s[i] & 0xc0) != 0x80) return 1;
+    if ((s[0] == 0xe0 && s[1] < 0xa0) || (s[0] == 0xed && s[1] >= 0xa0) ||
+        (s[0] == 0xf0 && s[1] < 0x90) || (s[0] == 0xf4 && s[1] >= 0x90)) return 1;
+    return n;
+}
+
+static bool boundary(const char *line, size_t len, size_t pos) {
+    if (pos == len || (line[pos] & 0xc0) != 0x80) return true;
+    for (size_t i = 1; i <= 3 && i <= pos; ++i)
+        if (char_width(line + pos - i, len - pos + i) > i) return false;
+    return true;
+}
+
+static int find_literal(const Pattern *p, const char *line, size_t len, size_t start, regmatch_t *out) {
+    if (opt.whole && p->len != len) return REG_NOMATCH;
+    while (start <= len) {
+        const char *hit = p->len ? memmem(line + start, len - start, p->text, p->len) : line + start;
+        if (!hit) break;
+        size_t pos = hit - line;
+        if (!opt.only || (boundary(line, len, pos) && boundary(line, len, pos + p->len))) {
+            *out = (regmatch_t){pos, pos + p->len};
+            return 0;
+        }
+        start = pos + 1;
+    }
+    return REG_NOMATCH;
+}
+
+static int matches(const char *line, size_t len, const char *name, size_t number,
+                   size_t start, regmatch_t *best) {
+    bool have = false;
     for (size_t i = 0; i < npatterns; ++i) {
         Pattern *p = &patterns[i];
-        if (literal_search()) {
-            if (opt.whole) {
-                if (len == p->len && !memcmp(line, p->text, len)) return 1;
-            } else if (memmem(line, len, p->text, p->len)) return 1;
-            continue;
+        /* Offset zero starts a new line. Reuse later hits and exhausted
+         * patterns so repeated -o searches don't rescan the entire suffix. */
+        if (!start || (p->next.rm_so >= 0 && (size_t)p->next.rm_so < start)) {
+            p->next = (regmatch_t){start, len};
+            int err = literal_search() ? find_literal(p, line, len, start, &p->next)
+                : regexec(&p->regex, line, 1, &p->next, REG_STARTEND | (start ? REG_NOTBOL : 0));
+            if (err == REG_NOMATCH) p->next.rm_so = -1;
+            else if (err) {
+                char msg[128];
+                regerror(err, &p->regex, msg, sizeof(msg));
+                fprintf(stderr, "grep: %s:%zu: %s\n", name, number, msg);
+                failed = true;
+                return -1;
+            }
         }
-        regmatch_t bounds = {0, len};
-        int err = regexec(&p->regex, line, 1, &bounds, REG_STARTEND);
-        if (!err) {
-            if (!opt.whole || (bounds.rm_so == 0 && bounds.rm_eo == (regoff_t)len)) return 1;
-            continue;
-        }
-        if (err != REG_NOMATCH) {
-            char msg[128];
-            regerror(err, &p->regex, msg, sizeof(msg));
-            fprintf(stderr, "grep: %s:%zu: %s\n", name, number, msg);
-            failed = true;
-            return -1;
-        }
+        regmatch_t hit = p->next;
+        if (hit.rm_so < 0 || (opt.whole && (hit.rm_so || hit.rm_eo != (regoff_t)len))) continue;
+        if (!have || hit.rm_so < best->rm_so || (hit.rm_so == best->rm_so && hit.rm_eo > best->rm_eo))
+            *best = hit;
+        have = true;
+        if (!opt.only) break;
     }
-    return 0;
+    return have;
+}
+
+typedef struct SavedLine {
+    struct SavedLine *next;
+    size_t len;
+    char text[];
+} SavedLine;
+
+typedef struct {
+    SavedLine *head, *tail;
+    size_t count;
+} History;
+
+static void discard_first(History *h) {
+    SavedLine *first = h->head;
+    h->head = first->next;
+    if (!h->head) h->tail = NULL;
+    --h->count;
+    free(first);
+}
+
+/* Allocate only for actual, as yet unprinted lines, even for a huge -B. */
+static bool remember(History *h, const char *line, size_t len) {
+    if (h->count == opt.before) discard_first(h);
+    SavedLine *item = malloc(sizeof(*item) + len);
+    if (!item) return false;
+    item->next = NULL;
+    item->len = len;
+    memcpy(item->text, line, len);
+    if (h->tail) h->tail->next = item;
+    else h->head = item;
+    h->tail = item;
+    ++h->count;
+    return true;
+}
+
+static bool emit(const char *prefix, size_t number, char sep, const char *text, size_t len) {
+    if (prefix && printf(opt.color ? "\033[35m%s\033[0m%c" : "%s%c", prefix, sep) < 0) return false;
+    if (opt.number && printf(opt.color ? "\033[32m%zu\033[0m%c" : "%zu%c", number, sep) < 0) return false;
+    return fwrite(text, 1, len, stdout) == len && fputc('\n', stdout) != EOF && !ferror(stdout);
 }
 
 static void grep_file(FILE *file, const char *name, bool nested) {
-    bool prefix = opt.prefix ? opt.prefix == 'H' : nested || opt.multiple;
+    static bool printed_group;
+    const char *prefix = (opt.prefix ? opt.prefix == 'H' : nested || opt.multiple) ? name : NULL;
+    History history = {0};
+    size_t trailing = 0, last = 0;
     char *line = NULL;
     size_t size = 0, number = 0, count = 0, len;
-    for (;;) {
+    while (count < opt.limit || trailing) {
         int status = read_line(file, &line, &size, &len);
-        if (status <= 0) {
-            if (status < 0) report(name);
-            else if (opt.count && !opt.list && !opt.quiet) {
-                if (prefix && printf("%s:", name) < 0) goto write_error;
-                if (printf("%zu\n", count) < 0) goto write_error;
-            }
-            break;
+        if (status < 0) {
+            report(name);
+            goto done;
         }
+        if (!status) break;
         ++number;
         line[len] = '\0';
-        int match = matches(line, len, name, number);
-        if (match < 0) break;
-        if (match == opt.invert) continue;
+        regmatch_t hit = {0};
+        int match = count < opt.limit ? matches(line, len, name, number, 0, &hit) : opt.invert;
+        if (match < 0) goto done;
+        if (match == opt.invert) {
+            if (trailing) {
+                if (!emit(prefix, number, '-', line, len)) goto write_error;
+                --trailing;
+                last = number;
+            } else if (opt.before && !remember(&history, line, len)) {
+                report(name);
+                goto done;
+            }
+            continue;
+        }
         found = true;
         if (opt.quiet) break;
         if (opt.list) {
@@ -240,17 +339,41 @@ static void grep_file(FILE *file, const char *name, bool nested) {
         }
         ++count;
         if (opt.count) continue;
-        if (prefix && printf(opt.color ? "\033[35m%s\033[0m:" : "%s:", name) < 0) goto write_error;
-        if (opt.number && printf(opt.color ? "\033[32m%zu\033[0m:" : "%zu:", number) < 0) goto write_error;
-        line[len++] = '\n';
-        if (fwrite(line, 1, len, stdout) != (size_t)len || ferror(stdout)) goto write_error;
+        if (opt.only) {
+            while (match) {
+                size_t start = hit.rm_so, end = hit.rm_eo;
+                if (end > start && !emit(prefix, number, ':', line + start, end - start)) goto write_error;
+                if (end == len) break;
+                if (end == start) end += char_width(line + end, len - end);
+                if (end == len) break;
+                match = matches(line, len, name, number, end, &hit);
+                if (match < 0) goto done;
+            }
+            continue;
+        }
+        if (opt.context && printed_group && (!last || number - history.count > last + 1)) {
+            if (puts("--") == EOF) goto write_error;
+        }
+        while (history.head) {
+            if (!emit(prefix, number - history.count, '-', history.head->text, history.head->len)) goto write_error;
+            discard_first(&history);
+        }
+        if (!emit(prefix, number, ':', line, len)) goto write_error;
+        printed_group = true;
+        last = number;
+        trailing = opt.after;
     }
-    free(line);
-    return;
+    if (opt.count && !opt.list && !opt.quiet) {
+        if (prefix && printf("%s:", name) < 0) goto write_error;
+        if (printf("%zu\n", count) < 0) goto write_error;
+    }
+    goto done;
 
 write_error:
     report("stdout");
     output_failed = true;
+done:
+    while (history.head) discard_first(&history);
     free(line);
 }
 
@@ -353,8 +476,21 @@ static void search(int parent, const char *name, size_t depth) {
     if (closedir(dir) < 0) report(path);
 }
 
+static bool parse_count(const char *text, size_t *result) {
+    size_t n = 0;
+    if (!*text) return false;
+    for (; *text; ++text) {
+        unsigned digit = (unsigned char)*text - '0';
+        if (digit > 9 || n > (ULONG_MAX - digit) / 10) return false;
+        n = n * 10 + digit;
+    }
+    *result = n;
+    return true;
+}
+
 int main(int argc, char **argv) {
     setlocale(LC_CTYPE, "");
+    bool explicit_before = false, explicit_after = false;
     bool explicit_patterns = false; /* An empty -f file supplies zero patterns. */
     int i = 1;
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
@@ -369,6 +505,7 @@ int main(int argc, char **argv) {
             case 'i': opt.ignore_case = true; break;
             case 'v': opt.invert = true; break;
             case 'n': opt.number = true; break;
+            case 'o': opt.only = true; break;
             case 'c': opt.count = true; break;
             case 'l': opt.list = true; break;
             case 'q': opt.quiet = true; break;
@@ -385,6 +522,7 @@ int main(int argc, char **argv) {
                 }
                 opt.syntax = *arg;
                 break;
+            case 'A': case 'B': case 'C': case 'm':
             case 'e': case 'f': {
                 char option = *arg;
                 if (!arg[1] && i == argc) {
@@ -393,6 +531,22 @@ int main(int argc, char **argv) {
                 }
                 const char *value = arg[1] ? arg + 1 : argv[i++];
                 arg += strlen(arg) - 1;
+                if (option != 'e' && option != 'f') {
+                    size_t n;
+                    if (!parse_count(value, &n)) {
+                        fprintf(stderr, "grep: invalid count for -%c: %s\n", option, value);
+                        return 2;
+                    }
+                    if (option == 'm') opt.limit = n;
+                    else {
+                        opt.context = true;
+                        if (option == 'A') explicit_after = true;
+                        if (option == 'B') explicit_before = true;
+                        if (option == 'A' || (option == 'C' && !explicit_after)) opt.after = n;
+                        if (option == 'B' || (option == 'C' && !explicit_before)) opt.before = n;
+                    }
+                    break;
+                }
                 explicit_patterns = true;
                 if (option == 'e') add_patterns(value);
                 else if (!load_patterns(value)) return 2;
@@ -412,7 +566,10 @@ int main(int argc, char **argv) {
         }
         add_patterns(argv[i++]);
     }
+    if (opt.count || opt.list || opt.quiet) opt.only = false;
+    if (opt.only || opt.count || opt.list || opt.quiet) opt.before = opt.after = 0;
     if (!compile_patterns()) return 2;
+    if (!opt.limit) return 1;
     signal(SIGPIPE, SIG_IGN);
     opt.color = isatty(STDOUT_FILENO);
     opt.multiple = argc - i > 1;
