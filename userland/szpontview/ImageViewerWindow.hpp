@@ -120,7 +120,7 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    enum class OpenMode { Exact, Slide, Reapprove, Paths, Selection, Next, Previous, Inspect, Resume, Recover };
+    enum class OpenMode { Exact, Slide, Reapprove, Rebase, Paths, Selection, Next, Previous, Inspect, Resume, Recover };
     struct Presentation {
         bool fit{true};
         float zoom{1};
@@ -311,6 +311,7 @@ private:
         }
         bool record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot);
         bool restore(PngSize size, History &history) const;
+        bool rebase(PngSize size, History &history) const;
     };
     struct View : Presentation {
         History history;
@@ -408,6 +409,9 @@ private:
     size_t compare_button_{};
     void choose_reference();
     void begin_comparison(bool disk, const SzpontUI::FilePicker::OpenFile *choice = nullptr);
+    void show_comparison(std::unique_ptr<Comparison> pair);
+    void confirm_rebase(bool keep);
+    void review_change();
     void end_comparison(bool redraw = true);
     void switch_comparison(bool split);
     void compose_comparison(PngComparison::Mode mode);

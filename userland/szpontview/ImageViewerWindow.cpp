@@ -339,6 +339,36 @@ bool ImageViewerWindow::SessionEdit::restore(PngSize size, History &history) con
     return true;
 }
 
+bool ImageViewerWindow::SessionEdit::rebase(PngSize size, History &history) const {
+    if (!size.valid() || !reference.valid() || !restore(reference, history)) return false;
+    if (size == reference) return true;
+    // Work in normalized source axes before manual orientation. Scale both
+    // half-open edges independently, including crops folded into a resize.
+    auto edge = [](int64_t value, int from, int to) { return (value * to + from / 2) / from; };
+    for (size_t i = 0; i <= history.last; ++i) {
+        auto &frame = history.states[i];
+        auto &window = frame.resize.source;
+        const bool native = window == SourceWindow::full(reference) && frame.resize.size == reference;
+        window = {edge(window.left, reference.width, size.width), edge(window.top, reference.height, size.height),
+                  edge(window.right, reference.width, size.width), edge(window.bottom, reference.height, size.height)};
+        // Explicit output grids retain their pixel dimensions and grid crop.
+        // Native grids follow the new source; round outwards to cover even
+        // a one-pixel selection without shifting it to fit a smaller image.
+        if (native) {
+            frame.resize.size = size;
+            if (frame.crop) {
+                auto &r = *frame.crop;
+                int x = r.x * size.width / reference.width, y = r.y * size.height / reference.height;
+                int right = ((r.x + r.size.width) * size.width + reference.width - 1) / reference.width;
+                int bottom = ((r.y + r.size.height) * size.height + reference.height - 1) / reference.height;
+                r = {x, y, {right - x, bottom - y}};
+            }
+        }
+        if (!frame.restorable(size)) return false;
+    }
+    return true;
+}
+
 bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
     const bool history = reading ? journal.slot >= SingleExportJournal::first_undo : undo.phase != ExportUndoJournal::None;
@@ -728,6 +758,8 @@ struct ImageViewerWindow::Worker {
         std::unique_ptr<Job> peer;
         size_t budget{};
         bool comparing{}, external_reference{}, pixels_only{};
+        std::shared_ptr<const SessionEdit> rebase;
+        bool raw_reference{}, beside{};
         std::optional<PngComparison> composite;
     };
     pthread_t thread{};
@@ -917,6 +949,8 @@ struct ImageViewerWindow::Worker {
 };
 
 struct ImageViewerWindow::Comparison {
+    std::shared_ptr<const SessionEdit> rebase;
+    bool raw_reference{}, reviewed{};
     PngComparison layout;
     bool moving_divider{};
     std::shared_ptr<Document> reference;
@@ -1078,8 +1112,14 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Compare…", [this] { choose_reference(); });
     button("Side by side", [this] { switch_comparison(true); });
     button("A/B", [this] { switch_comparison(false); });
-    button("Wipe", [this] { compose_comparison(PngComparison::Wipe); });
-    button("Difference", [this] { compose_comparison(PngComparison::Difference); });
+    button("Wipe", [this] {
+        if (comparison_ && comparison_->rebase) confirm_rebase(true);
+        else compose_comparison(PngComparison::Wipe);
+    });
+    button("Difference", [this] {
+        if (comparison_ && comparison_->rebase) confirm_rebase(false);
+        else compose_comparison(PngComparison::Difference);
+    });
     button("BG: alpha", [this] {
         if (!comparison_ || exporting_) return;
         auto &layout = comparison_->layout;
@@ -1257,6 +1297,13 @@ void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *
         if (choice) doc.collection = std::make_shared<Files>(1, Entry{*choice, {}});
         pair->label = disk ? "Disk" : filename_only(doc.path);
     }
+    show_comparison(std::move(pair));
+} catch (const std::bad_alloc &) {
+    end_comparison();
+    fail(current_file_, "Not enough memory for comparison");
+}
+
+void ImageViewerWindow::show_comparison(std::unique_ptr<Comparison> pair) {
     comparison_ = std::move(pair);
     is_dragging_ = false;
     view_ = painted_;
@@ -1264,15 +1311,18 @@ void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *
     tile_pending_ = false;
     for (size_t i = 0; i < controls_.size(); ++i)
         controls_[i]->set_enabled((i >= 3 && i <= 6) || i >= compare_button_ + 3);
-    controls_.back()->set_text("Export pair…");
+    if (comparison_->rebase) {
+        controls_[compare_button_ + 5]->set_text("Apply edits");
+        controls_[compare_button_ + 6]->set_text("Reload raw");
+        controls_[compare_button_ + 7]->set_enabled(false);
+        controls_.back()->set_enabled(!comparison_->raw_reference);
+        controls_.back()->set_text("Save old PNG");
+    } else controls_.back()->set_text("Export pair…");
     notice_.clear();
     status_.clear();
     comparison_->timer = Application::instance()->set_interval(1500, [this] { check_reference(); });
     request_render();
     update();
-} catch (const std::bad_alloc &) {
-    end_comparison();
-    fail(current_file_, "Not enough memory for comparison");
 }
 
 void ImageViewerWindow::check_reference() try {
@@ -1282,6 +1332,15 @@ void ImageViewerWindow::check_reference() try {
     Snapshot now;
     const bool source_changed = !current_->detached() && (!now.lookup(current_file_) || !displayed_.matches(now));
     const bool changed = pair.reference != current_ && !pair.reference->matches_path();
+    if (pair.rebase) {
+        if (changed && !pair.changed) {
+            pair.changed = true;
+            controls_[compare_button_ + 5]->set_enabled(false);
+            controls_[compare_button_ + 6]->set_enabled(false);
+            update();
+        }
+        return;
+    }
     if (source_changed == pair.source_changed && changed == pair.changed) return;
     pair.source_changed = source_changed;
     pair.changed = changed;
@@ -1301,6 +1360,8 @@ void ImageViewerWindow::end_comparison(bool redraw) {
     comparison_.reset();
     is_dragging_ = false;
     if (!redraw) return;
+    controls_[compare_button_ + 5]->set_text("Wipe");
+    controls_[compare_button_ + 6]->set_text("Difference");
     controls_[compare_button_ + 7]->set_text("BG: alpha");
     controls_.back()->set_text("Save PNG copy");
     for (size_t i = 0; i < controls_.size(); ++i)
@@ -1315,7 +1376,7 @@ void ImageViewerWindow::switch_comparison(bool split) {
     auto &pair = *comparison_;
     is_dragging_ = false;
     pair.moving_divider = false;
-    controls_[compare_button_ + 7]->set_enabled(true);
+    controls_[compare_button_ + 7]->set_enabled(!pair.rebase);
     pair.show_reference = !split && !pair.show_reference;
     if (pair.split != split || pair.layout.mode != PngComparison::Beside) {
         pair.layout.mode = PngComparison::Beside;
@@ -1326,7 +1387,7 @@ void ImageViewerWindow::switch_comparison(bool split) {
 }
 
 void ImageViewerWindow::compose_comparison(PngComparison::Mode mode) {
-    if (!comparison_ || exporting_) return;
+    if (!comparison_ || comparison_->rebase || exporting_) return;
     auto &pair = *comparison_;
     pair.layout.mode = mode;
     controls_[compare_button_ + 7]->set_enabled(mode != PngComparison::Difference);
@@ -4145,7 +4206,8 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared
         (resize_options_ && resize_options_->is_visible())) return;
     if (pending_sync_) return retry_sync(std::move(proceed));
     std::optional<PngComparison> layout;
-    if (comparison_) {
+    if (comparison_ && comparison_->rebase && comparison_->raw_reference) return;
+    if (comparison_ && !comparison_->rebase) {
         if (!comparison_->ready) return;
         layout = comparison_->layout;
         auto size = layout->dimensions(painted_.frame().region().size, comparison_->reference->original.oriented_size());
@@ -4176,7 +4238,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
                                        std::function<void()> proceed, std::shared_ptr<Transfer> transfer,
                                        std::optional<PngComparison> layout) try {
     if (worker_->stopping || exporting_) return;
-    if (generation != worker_->generation || loading_ || transforming() || bool(layout) != bool(comparison_) || !(painted_.frame() == frame) ||
+    if (generation != worker_->generation || loading_ || transforming() || bool(layout) != (comparison_ && !comparison_->rebase) || !(painted_.frame() == frame) ||
         (transfer && !transfer_current(*transfer))) {
         fail(target.path, "Image changed; choose the destination again");
         return;
@@ -4210,11 +4272,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
         export_failed(*job, "Recovered copy; choose a new file name");
         return;
     }
-    if (!current_->detached() && !current_->matches_path()) {
-        if (frame.cropped(current_->original.oriented_size())) {
-            export_failed(*job, "Source changed; reload before cropping again");
-            return;
-        }
+    if ((comparison_ && comparison_->rebase) || (!current_->detached() && !current_->matches_path())) {
         // Recovery is create-only. Never allow a replacement of the new source
         // or an existing destination when the original identity was lost.
         if (target.version || target.path == current_file_) {
@@ -4346,7 +4404,7 @@ void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
                       "Keep for later", [this, proceed] {
                           pending_sync_.reset();
                           scan_png();
-                          controls_.back()->set_text(comparison_ ? "Export pair…" : "Save PNG copy");
+                          controls_.back()->set_text(comparison_ ? (comparison_->rebase ? "Save old PNG" : "Export pair…") : "Save PNG copy");
                           update_title();
                           if (!proceed) return;
                           if (unsaved_) confirm_discard(proceed);
@@ -4552,7 +4610,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
-    if (job.copy_fd < 0 && !job.sheet && job.frame.cropped(job.original) && !job.document->detached() &&
+    if (job.copy_fd < 0 && !job.sheet && !job.detached && job.frame.cropped(job.original) && !job.document->detached() &&
         !job.document->matches_path()) return EAGAIN;
     if (journaled && !job.sheet && job.snapshot) {
         auto &record = *job.snapshot;
@@ -5213,21 +5271,34 @@ void ImageViewerWindow::Worker::render(Job &job) {
     }
     if (!job.document->original.rgba &&
         !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Slide ||
-           job.document->mode == OpenMode::Reapprove)
+           job.document->mode == OpenMode::Reapprove || job.document->mode == OpenMode::Rebase)
           ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
-    const auto &original = job.document->original;
+    const auto &original = job.raw_reference ? job.peer->document->original : job.document->original;
     if (job.external_reference) {
         if (pixel_bytes(original) > job.budget) { job.error = "Comparison exceeds memory limit"; return; }
         job.budget -= pixel_bytes(original);
     }
     const auto base = Frame::original(original.oriented_size());
+    if (job.raw_reference) {
+        job.view.history = {};
+        job.view.history.states[0] = base;
+        job.resized.reset();
+    }
     if (job.opening && !job.restoring) {
         job.view.history.states[0] = base;
         auto &doc = *job.document;
-        if (!job.comparing && doc.collection) {
+        if (job.rebase) {
+            if (!job.rebase->rebase(original.oriented_size(), job.view.history)) {
+                job.error = "Cannot transfer crop or resize within image limits";
+                return;
+            }
+        } else if (!job.comparing && doc.collection) {
             const auto &edit = (*doc.collection)[doc.position].edit;
-            if (edit && !edit->restore(original.oriented_size(), job.view.history)) job.invalid_edit = true;
+            if (edit && !edit->restore(original.oriented_size(), job.view.history)) {
+                if (doc.mode == OpenMode::Rebase) { job.error = "Preview dimensions changed"; return; }
+                job.invalid_edit = true;
+            }
         }
     }
     if (job.pixels_only) return;
@@ -5237,6 +5308,11 @@ void ImageViewerWindow::Worker::render(Job &job) {
         return;
     }
     const auto &scale = frame.resize;
+    if (job.rebase && !(scale == base.resize)) {
+        size_t bytes = 4ull * scale.size.width * scale.size.height;
+        if (bytes > job.budget) { job.error = "Comparison exceeds memory limit"; return; }
+        job.budget -= bytes;
+    }
     if (!job.resized && !(scale == base.resize)) {
         auto pixels = std::make_shared<ImagePixels>();
         int error = resample(original, scale.size, scale.nearest, *pixels, revision, job.revision, scale.source);
@@ -5534,7 +5610,11 @@ bool ImageViewerWindow::request_render() try {
     if (comparison_) {
         auto &pair = *comparison_;
         job->comparing = true;
-        if (pair.split || pair.layout.mode != PngComparison::Beside) job->composite = pair.layout;
+        if (pair.rebase) {
+            job->raw_reference = pair.raw_reference;
+            job->beside = pair.split;
+            if (pair.split) job->canvas.width = std::max(1, job->canvas.width / 2);
+        } else if (pair.split || pair.layout.mode != PngComparison::Beside) job->composite = pair.layout;
         job->view.zoom = pair.zoom;
         job->view.fit = pair.fit;
         job->view.pan_x = pair.x;
@@ -5542,6 +5622,8 @@ bool ImageViewerWindow::request_render() try {
         job->peer = std::make_unique<Worker::Job>();
         auto &peer = *job->peer;
         peer.document = pair.reference;
+        peer.rebase = pair.rebase;
+        if (peer.rebase && pair.ready) peer.resized = pair.ready->peer->resized;
         peer.external_reference = pair.reference != current_;
         peer.pixels_only = bool(job->composite);
         peer.comparing = peer.opening = true;
@@ -5629,7 +5711,7 @@ void ImageViewerWindow::receive_render() try {
             update_title();
         }
         controls_.back()->set_text(pending_sync_ && pending_sync_ != output ? pending_sync_->retry_label() :
-                                   comparison_ ? "Export pair…" : "Save PNG copy");
+                                   comparison_ ? (comparison_->rebase ? "Save old PNG" : "Export pair…") : "Save PNG copy");
         if (output->generation == worker.generation && current_ == output->document &&
             (output->sheet || output->outcome != Export::Preparing || output->frame == painted_.frame())) {
             bool succeeded = false;
@@ -5773,13 +5855,24 @@ void ImageViewerWindow::receive_render() try {
         if (!job->error && !pair.ready && job->peer->external_reference && !pair.reference->matches_path())
             job->error = "Comparison file changed before display";
         if (job->error) {
+            const auto &source = *job->peer->document;
+            bool can_reload = pair.rebase && !pair.changed && !exporting_ && !pending_sync_ &&
+                              !confirm_->is_visible() && source.matches_path();
             end_comparison();
-            fail(job->peer->document->path, job->error);
+            fail(source.path, job->error);
+            if (can_reload) {
+                confirm_->present("Cannot preview edits", std::string(job->error) + "\nReload without edits and history?",
+                    "Reload raw", [this, path = source.path, files = source.collection, position = source.position,
+                                   expected = source.expected, ticket = worker_ticket()] {
+                        if (session_current(ticket)) start_open(path, files, position,
+                            current_->collection ? OpenMode::Reapprove : OpenMode::Exact, 0, 0, {}, &expected, true);
+                    });
+            }
             return;
         }
         const bool first = !pair.ready;
         pair.ready = std::move(job);
-        if (first) check_reference();
+        if (first || pair.rebase) check_reference();
         update();
         return;
     }
@@ -5845,7 +5938,8 @@ void ImageViewerWindow::receive_render() try {
         const bool edited = transforming();
         if (loading_) {
             // A single explicit open keeps normal folder navigation after validation.
-            if (doc.mode == OpenMode::Exact && doc.collection && doc.collection->size() == 1 &&
+            const bool rebased = doc.mode == OpenMode::Rebase;
+            if ((doc.mode == OpenMode::Exact || (rebased && !current_->collection)) && doc.collection && doc.collection->size() == 1 &&
                 (!current_ || current_->collection != doc.collection)) {
                 if (has_choice(doc.collection->front())) loading_->single_choice = doc.collection;
                 loading_->collection.reset();
@@ -5854,7 +5948,7 @@ void ImageViewerWindow::receive_render() try {
             std::string directory = slash ? doc.path.substr(0, slash) : "/";
             // A conflict reload copies the selection to approve just one slot.
             // Keep the other thumbnails and their watch bindings intact.
-            const bool reapproved = doc.mode == OpenMode::Reapprove;
+            const bool reapproved = doc.mode == OpenMode::Reapprove || (rebased && doc.collection);
             changed_dir = !current_ || (doc.collection != current_->collection && !reapproved) ||
                           (!doc.collection && directory != directory_);
             if (!doc.report.empty()) notice_ = doc.report;
@@ -5896,6 +5990,12 @@ void ImageViewerWindow::receive_render() try {
             // Keep the last file identity protected against export over it.
             if (!unsaved_) displayed_ = observed_ = doc.expected;
             else deferred_sync_ = false;
+            if (rebased) {
+                current_->saved_frame = Frame::original(doc.original.oriented_size());
+                unsaved_ = !(job->view.frame() == current_->saved_frame);
+                if (doc.collection) collection_dirty_ = true;
+                notice_ = "Edits transferred · save the session or collection to keep them";
+            }
             missing_ = false;
             navigation_cursor_.clear();
             status_.clear();
@@ -5923,7 +6023,7 @@ void ImageViewerWindow::receive_render() try {
         painted_ = view_ = job->view;
         // A restored generation needs only the file/directory barriers; the
         // writer recognizes that generation and never serializes it again.
-        if (edited || (opened && doc.detached())) checkpoint(!unsaved_ && !pending_sync_);
+        if (edited || (opened && (doc.detached() || doc.mode == OpenMode::Rebase))) checkpoint(!unsaved_ && !pending_sync_);
         rendered_offset_ = job->offset;
         if (selecting_ && (rendered_bounds_.x != job->bounds.x || rendered_bounds_.y != job->bounds.y ||
                            rendered_bounds_.width != job->bounds.width || rendered_bounds_.height != job->bounds.height))
@@ -5966,11 +6066,66 @@ void ImageViewerWindow::receive_render() try {
     fail(current_file_, "Not enough memory to display image");
 }
 
+void ImageViewerWindow::review_change() try {
+    if (!current_ || refresh_blocked() || profile_busy_) return;
+    if (pending_sync_) return resolve_sync({});
+    Document source;
+    source.path = current_file_;
+    source.collection = current_->collection ? current_->collection : current_->single_choice;
+    source.position = current_->position;
+    resolve_conflict(source);
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to review changes"); }
+
+void ImageViewerWindow::confirm_rebase(bool keep) try {
+    if (!comparison_ || !comparison_->rebase || exporting_ || confirm_->is_visible() ||
+        (picker_ && picker_->is_visible())) return;
+    if (pending_sync_) return resolve_sync({});
+    auto &pair = *comparison_;
+    check_reference();
+    if (!pair.ready || !pair.reviewed || pair.changed || worker_->stale(*pair.ready)) return;
+    auto &peer = *pair.ready->peer;
+    auto size = peer.document->original.oriented_size();
+    auto dimensions = [](PngSize s) { return std::to_string(s.width) + "×" + std::to_string(s.height); };
+    std::string message = "Source: " + dimensions(pair.rebase->reference) + " → " + dimensions(size);
+    if (keep) {
+        message += " · Result: " + dimensions(peer.view.frame().region().size);
+        if (!(size == pair.rebase->reference) && peer.view.frame().cropped(size))
+            message += "\nConfirm the proportional crop shown in B.";
+    } else message += "\nDiscard the previous edits and history?";
+    confirm_->present(keep ? "Apply preview B?" : "Reload without edits?", message, keep ? "Apply" : "Reload",
+        [this, keep, ticket = worker_ticket()] {
+            if (!session_current(ticket) || !comparison_ || !comparison_->rebase || exporting_ || pending_sync_) return;
+            try {
+                auto &pair = *comparison_;
+                check_reference();
+                if (pair.changed || !pair.ready || worker_->stale(*pair.ready)) return;
+                auto &doc = *pair.reference;
+                auto files = std::make_shared<Files>(*doc.collection);
+                if (keep) {
+                    auto edit = std::make_shared<SessionEdit>();
+                    const auto &history = pair.ready->peer->view.history;
+                    edit->reference = doc.original.oriented_size();
+                    edit->cursor = history.cursor;
+                    edit->frames.assign(history.states.begin(), history.states.begin() + history.last + 1);
+                    (*files)[doc.position].edit = std::move(edit);
+                }
+                auto path = doc.path;
+                auto position = doc.position;
+                auto expected = doc.expected;
+                end_comparison();
+                // Reopen against both pinned identities. The normal open path
+                // checks again after decoding and immediately before commit.
+                start_open(path, files, position, keep ? OpenMode::Rebase :
+                           current_->collection ? OpenMode::Reapprove : OpenMode::Exact, 0, 0, {}, &expected, true);
+            } catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to apply edits"); }
+        });
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to review edits"); }
+
 void ImageViewerWindow::resolve_conflict(const Document &doc) {
     stop_slides();
     if (exporting_ || confirm_->is_visible() || worker_->stopping) return;
     // A second conflict during reload must still refer to the committed list.
-    const auto files = doc.mode == OpenMode::Reapprove ? current_->collection : doc.collection;
+    const auto files = doc.mode == OpenMode::Reapprove || doc.mode == OpenMode::Rebase ? current_->collection : doc.collection;
     const auto position = doc.position;
     Snapshot latest, parent;
     if (!latest.lookup(doc.path) || !S_ISREG(latest.info.st_mode) ||
@@ -5979,6 +6134,37 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
         return;
     }
     bool replaced = files && !latest.matches_identity((*files)[position]);
+    const bool live = current_ && !current_->detached() && current_file_ == doc.path && current_->position == position &&
+                      files == (current_->collection ? current_->collection : current_->single_choice);
+    auto edit = live ? collection_edit(painted_.history) : files ? (*files)[position].edit : nullptr;
+    if (edit && current_ && (live || files == current_->collection) && !pending_sync_) {
+        confirm_->present(replaced ? "Image or folder replaced" : "Image changed",
+            filename_only(doc.path) + (live ? "\nCompare the old view with edits on the new source?" :
+                                             "\nCompare the new source before and after saved edits?"),
+            "Preview edits", [this, files, position, path = doc.path, latest, parent, edit, live, ticket = worker_ticket()] {
+                if (!session_current(ticket) || refresh_blocked() || pending_sync_) return;
+                try {
+                    auto pair = std::make_unique<Comparison>();
+                    pair->rebase = edit;
+                    pair->raw_reference = !live;
+                    pair->reference = std::make_shared<Document>();
+                    auto &source = *pair->reference;
+                    source.path = path;
+                    source.expected = latest;
+                    source.require_version = true;
+                    source.position = position;
+                    auto approved = files ? std::make_shared<Files>(*files) : std::make_shared<Files>(1);
+                    auto &entry = (*approved)[position];
+                    entry = {{path, latest.token(), parent.token()}, latest, entry.base};
+                    source.collection = std::move(approved);
+                    show_comparison(std::move(pair));
+                } catch (const std::bad_alloc &) {
+                    end_comparison();
+                    fail(path, "Not enough memory to compare images");
+                }
+            }, "Skip", [this, position] { if (current_->collection) collection_cursor_ = position; });
+        return;
+    }
     // Pin the revision offered by this dialog. A second write while it is
     // visible must trigger a new decision, even on filesystems without tokens.
     auto reload = [this, files, position, path = doc.path, latest, parent, remaining = doc.remaining,
@@ -6640,6 +6826,7 @@ void ImageViewerWindow::apply_audit() {
 
 void ImageViewerWindow::synchronize(bool notified) try {
     if (directory_.empty() || worker_->stopping || !current_ || current_->detached()) return;
+    if (comparison_ && comparison_->rebase) check_reference();
     if (refresh_blocked()) { deferred_sync_ |= notified; return; }
     notified |= deferred_sync_;
     deferred_sync_ = false;
@@ -6704,10 +6891,8 @@ void ImageViewerWindow::synchronize(bool notified) try {
     // Remember even a failed revision to avoid decoding a corrupt file every tick.
     observed_ = now;
     missing_ = false;
-    if (needs_resolution()) {
-        fail(current_file_, painted_.frame().cropped(current_->original.oriented_size()) ?
-             "Source changed; crop export blocked. Press F5 to reload" :
-             "Source changed; edits kept. Save a new PNG or press F5 to reload");
+    if (needs_resolution() || painted_.history.last) {
+        if (!now.matches(displayed_)) fail(current_file_, "Source changed; F5: review edits · Ctrl+S: save old PNG");
         return;
     }
     start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
@@ -7087,7 +7272,7 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
 }
 
 void ImageViewerWindow::paint_comparison(Painter &painter) {
-    const auto &pair = *comparison_;
+    auto &pair = *comparison_;
     const auto *job = pair.ready.get();
     auto &theme = current_theme();
     std::string caption = !job ? "Loading comparison…" : job->composite ? "A: Edited   |   B: " + pair.label :
@@ -7100,10 +7285,18 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
     if (job) caption += "   ·   " + std::to_string(int(job->view.zoom * 100 + 0.5f)) +
                         (job->view.fit ? "% of fit" : "%");
     caption += "   ·   Space: A/B   ·   S: beside   ·   Ctrl+S: PNG   ·   Esc: end";
+    if (pair.rebase && job) {
+        auto dimensions = [](PngSize s) { return std::to_string(s.width) + "×" + std::to_string(s.height); };
+        std::string a = pair.raw_reference ? "A: New original" : "A: Old view";
+        caption = (job->beside ? a + " | B: New + edits" : pair.show_reference ? "B: New + edits" : a) +
+                  " · Source " + dimensions(pair.rebase->reference) + " → " + dimensions(pair.reference->original.oriented_size()) +
+                  " · Space: A/B · Enter: apply · Esc: cancel";
+    }
     if (!notice_.empty()) caption = notice_ + " · " + caption;
     if (!status_.empty()) caption = status_ + " · " + caption;
-    if (exporting_) caption = "Exporting comparison · Esc: cancel";
-    if (pair.changed) caption = "Reference changed; showing snapshot   ·   " + caption;
+    if (exporting_) caption = pair.rebase ? "Saving old PNG · Esc: cancel" : "Exporting comparison · Esc: cancel";
+    if (pair.changed) caption = pair.rebase ? "Preview expired · Esc to cancel, then review the latest version" :
+                                             "Reference changed; showing snapshot   ·   " + caption;
     if (pair.source_changed) caption = "Source changed on disk   ·   " + caption;
     painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
                       caption, theme.caption_font(), pair.changed || pair.source_changed ? theme.danger() : theme.text_secondary());
@@ -7112,9 +7305,13 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
         if (pane.surface.pixman_image())
             painter.draw_bitmap({left + pane.offset.x, canvas_rect_.y + pane.offset.y}, pane.surface);
     };
-    if (!job) {
+    if (!job || (pair.rebase && pair.changed)) {
         if (rendered_surface_.pixman_image())
             painter.draw_bitmap({canvas_rect_.x + rendered_offset_.x, canvas_rect_.y + rendered_offset_.y}, rendered_surface_);
+    } else if (job->beside) {
+        draw(*job, canvas_rect_.x);
+        draw(*job->peer, canvas_rect_.x + job->canvas.width);
+        painter.fill_rect({canvas_rect_.x + job->canvas.width, canvas_rect_.y, 1, canvas_rect_.height}, theme.surface_border());
     } else if (job->composite) {
         draw(*job, canvas_rect_.x);
         if (job->composite->mode == PngComparison::Wipe) {
@@ -7123,6 +7320,8 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
             painter.fill_rect({middle, canvas_rect_.y + bounds.y, 2, bounds.height}, theme.accent());
         }
     } else draw(pair.show_reference ? *job->peer : *job, canvas_rect_.x);
+    if (pair.rebase && !pair.changed && job && (job->beside || pair.show_reference) &&
+        job->peer->surface.pixman_image()) pair.reviewed = true;
     painter.pop_clip();
 }
 
@@ -7247,7 +7446,7 @@ void ImageViewerWindow::on_mouse_down(MouseEvent &event) {
             pair.moving_divider = true;
             return move_divider(event.pos().x);
         }
-        bool right = !job.composite && pair.show_reference;
+        bool right = job.beside ? event.pos().x >= canvas_rect_.x + job.canvas.width : !job.composite && pair.show_reference;
         auto bounds = right ? job.peer->bounds : job.bounds;
         pair.drag_width = bounds.width;
         pair.drag_height = bounds.height;
@@ -7311,6 +7510,7 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     if (sym == XK_Escape && writing_list_) { writing_list_->cancel(); return; }
     if (comparison_) {
         switch (sym) {
+        case XK_Return: case XK_KP_Enter: confirm_rebase(true); break;
         case XK_Escape: if (exporting_) cancel_export(); else end_comparison(); break;
         case XK_space: switch_comparison(false); break;
         case XK_s: case XK_S: if (event.modifiers().ctrl) choose_export(); else switch_comparison(true); break;
@@ -7350,6 +7550,7 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     if (event.modifiers().ctrl && (sym == XK_s || sym == XK_S)) { if (!exporting_) choose_export(); return; }
     if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
     if (sym == XK_F5 && current_ && !current_->detached() && !loading_ && !pasting_ && !exporting_) {
+        if (painted_.history.last && !current_->matches_path()) return review_change();
         if (current_->collection && !problems_.empty()) {
             stop_slides();
             confirm_->present("Collection problems: " + std::to_string(problems_.size()),
