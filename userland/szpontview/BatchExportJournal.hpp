@@ -13,7 +13,7 @@ namespace SzpontView {
 // lock protects each atomic checkpoint, including its directory barrier.
 class BatchExportJournal {
     using Profile = SzpontUI::ProfileIO::ProfileFile;
-    const std::string name = "szpontview-batch-" + std::to_string(getuid());
+    const std::string name;
     int lease = -1;
     size_t record_bytes{};
     file_version_t base{}, guard{};
@@ -33,6 +33,8 @@ class BatchExportJournal {
         return !szpont_lversion(lock_path.c_str(), &current) && exact(current, guard);
     }
 public:
+    explicit BatchExportJournal(bool originals = false)
+        : name((originals ? "szpontview-originals-" : "szpontview-batch-") + std::to_string(getuid())) {}
     static bool read_bytes(int fd, std::string &data, size_t limit = maximum) {
         struct stat st{};
         if (!owned(fd, st) || st.st_size < 8 || st.st_size > off_t(limit)) return false;

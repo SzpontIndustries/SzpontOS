@@ -64,11 +64,16 @@ public:
             disk.blocks += disk.rounded(bytes) - disk.rounded(existing);
         }
     }
-    std::string summary() const {
-        return std::to_string(files) + " new PNG · est./free: " + output.describe() +
+    void original(uint64_t bytes) {
+        ++files;
+        output.add(bytes);
+    }
+    std::string summary(bool originals = false) const {
+        return std::to_string(files) + (originals ? " copies · est./free: " : " new PNG · est./free: ") + output.describe() +
                (unknown ? " · partial" : "");
     }
-    std::string log() const {
+    std::string log(bool originals = false) const {
+        if (shared && originals) return "Journal included · replacements need space for both files";
         return shared ? "Journal included · PNG upper bound, actual size may be smaller" :
                         "Journal est./free: " + profile.describe();
     }

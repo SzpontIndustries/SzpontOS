@@ -49,7 +49,7 @@ struct PngNames {
     std::set<std::string> reserved;
     std::map<std::string, unsigned> next;
     int choose(const std::string &folder, const std::string &source, bool keep_both,
-               const std::atomic<bool> &cancelled, std::string &path);
+               const std::atomic<bool> &cancelled, std::string &path, bool original = false);
 };
 
 // Half-open rectangle in the oriented image, before viewport zoom and pan.
@@ -134,7 +134,8 @@ struct PngProof {
     int measure(int fd, const std::atomic<bool> &cancelled);
     int verify(int fd, const std::atomic<bool> &cancelled) const;
     int verify_png(int fd, const std::atomic<bool> &cancelled, PngSize expected) const;
-    int copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged) const;
+    int copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged,
+             bool record_checksum = false);
 };
 
 // Returns zero or an errno value. The caller owns the private staging fd.

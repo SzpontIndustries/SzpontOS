@@ -371,7 +371,7 @@ private:
     struct BatchWindow;
     std::shared_ptr<SzpontUI::Window> batch_window_;
     std::vector<std::shared_ptr<ImageViewerWindow>> result_windows_;
-    void choose_batch(std::optional<Preset> preset = {});
+    void choose_batch(std::optional<Preset> preset = {}, bool originals = false);
     std::shared_ptr<Export> exporting_;
     std::shared_ptr<Export> pending_sync_;
     uint64_t edit_generation_{};

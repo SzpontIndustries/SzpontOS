@@ -25,17 +25,18 @@ PngSize PngSize::fit_inside(int longest) const {
 }
 
 int PngNames::choose(const std::string &folder, const std::string &source, bool keep_both,
-                     const std::atomic<bool> &cancelled, std::string &path) {
+                     const std::atomic<bool> &cancelled, std::string &path, bool original) {
     auto stem = source.substr(source.rfind('/') + 1);
     auto dot = stem.rfind('.');
-    if (dot != std::string::npos && dot) stem.resize(dot);
-    auto &number = next[stem];
+    auto extension = original ? stem.substr(dot == std::string::npos ? stem.size() : dot) : ".png";
+    if (dot != std::string::npos && (original || dot)) stem.resize(dot);
+    auto &number = next[stem + extension];
     do {
         if (cancelled) return ECANCELED;
         unsigned suffix = keep_both ? ++number : 1;
         path = folder + (folder == "/" ? "" : "/") + stem;
         if (suffix > 1) path += " (" + std::to_string(suffix) + ")";
-        path += ".png";
+        path += extension;
         if (path.size() >= 256) return ENAMETOOLONG;
         if (reserved.count(path)) continue;
         file_version_t version{};
@@ -360,13 +361,16 @@ int PngProof::measure(int fd, const std::atomic<bool> &cancelled) {
     return 0;
 }
 
-int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged) const {
+int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged,
+                   bool record_checksum) {
+    uLong crc = 0;
     unsigned char buffer[16384];
     for (off_t pos = 0; pos < length;) {
         if (cancelled) return ECANCELED;
         auto n = pread(input, buffer, std::min<int64_t>(sizeof buffer, length - pos), pos);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) return n ? errno : EIO;
+        if (record_checksum) crc = crc32(crc, buffer, n);
         for (ssize_t at = 0; at < n;) {
             auto written = write(output, buffer + at, n - at);
             if (written < 0 && errno == EINTR) continue;
@@ -376,6 +380,7 @@ int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, fi
         pos += n;
     }
     if (fversion(output, &staged) || fsync(output)) return errno;
+    if (record_checksum) checksum = crc;
     return verify(output, cancelled);
 }
 
