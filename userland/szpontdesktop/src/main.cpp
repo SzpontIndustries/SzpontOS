@@ -765,6 +765,17 @@ public:
     }
 
     void finish() {
+        // The backend can also leave exec() without a logout negotiation.
+        if (!placement_deadline_) {
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!wm_.flush_placements()) {
+                if (std::chrono::steady_clock::now() >= until) {
+                    report_placement_timeout();
+                    break;
+                }
+                usleep(25000);
+            }
+        }
         stop_documents();
         history_.finish();
         clipboard_.shutdown();
@@ -1464,7 +1475,10 @@ private:
             shell_text("Sign out of the live desktop to continue.\nSave your work and close any open windows first.",
                        "Wyloguj się z sesji live, aby kontynuować.\nNajpierw zapisz pracę i zamknij otwarte okna."),
             shell_text("Sign out and continue", "Wyloguj i kontynuuj"), [this] {
-                if (wm_.clients().empty()) app_.quit(INSTALL_SESSION_START);
+                if (wm_.clients().empty()) {
+                    install_after_logout_ = true;
+                    logout();
+                }
                 else panel_.report("Close open windows before starting the installer",
                                    "Zamknij okna przed uruchomieniem instalatora");
             });
@@ -1580,21 +1594,34 @@ private:
         schedule_review();
     }
 
-    void schedule_review() {
+    static void report_placement_timeout() {
+        fputs("[szpontdesktop] Timed out confirming window placement save on logout.\n", stderr);
+    }
+
+    void schedule_review(int delay = 0) {
         // Drain the current X event batch first: withdrawal and mapping a
         // replacement window can happen together (including a modal picker).
         if (review_timer_) return;
-        review_timer_ = app_.set_timeout(0, [this] {
+        review_timer_ = app_.set_timeout(delay, [this] {
             review_timer_ = 0;
             if (logout_ == Logout::Idle) return;
             reap();
             if (wm_.clients().empty()) XSync(backend_.display(), False);
             if (wm_.client_changes_pending()) return schedule_review();
             if (wm_.clients().empty()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (!placement_deadline_) placement_deadline_ = now + std::chrono::seconds(2);
+                if (!wm_.flush_placements()) {
+                    if (now < *placement_deadline_) return schedule_review(25);
+                    report_placement_timeout();
+                }
+                if (install_after_logout_) return app_.quit(INSTALL_SESSION_START);
                 if (logout_action_ == SessionMenu::Action::Restart) return app_.quit(SESSION_CONFIRM_RESTART);
                 if (logout_action_ == SessionMenu::Action::PowerOff) return app_.quit(SESSION_CONFIRM_POWER_OFF);
                 return app_.quit();
             }
+            placement_deadline_.reset();
+            if (install_after_logout_) return cancel_logout();
             wm_.request_logout();
             if (logout_ == Logout::Decision) remaining_.present(workarea_, false);
         });
@@ -1618,6 +1645,8 @@ private:
         app_.cancel_timer(deadline_);
         app_.cancel_timer(review_timer_);
         review_timer_ = 0;
+        placement_deadline_.reset();
+        install_after_logout_ = false;
         logout_ = Logout::Idle;
         logout_action_ = SessionMenu::Action::Logout;
         wm_.cancel_logout();
@@ -1741,6 +1770,8 @@ private:
     std::vector<pid_t> children_;
     ConnectionId theme_connection_{0}, profile_connection_{0};
     Logout logout_{Logout::Idle};
+    bool install_after_logout_{};
+    std::optional<std::chrono::steady_clock::time_point> placement_deadline_;
     SessionMenu::Action logout_action_{SessionMenu::Action::Logout};
     uint64_t decision_revision_{};
     TimerId deadline_{0}, review_timer_{0};

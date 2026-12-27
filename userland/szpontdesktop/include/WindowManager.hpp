@@ -132,6 +132,7 @@ public:
     void resolve_close(uint64_t serial, RecoveryAction action);
     SzpontUI::Rect workarea() const { return workarea_; }
     void request_logout();
+    bool flush_placements();
     bool client_changes_pending() const;
     void cancel_logout();
     uint64_t client_revision() const { return client_revision_; }

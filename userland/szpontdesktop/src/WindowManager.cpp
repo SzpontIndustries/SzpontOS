@@ -2542,10 +2542,15 @@ void WindowManager::resolve_close(uint64_t serial, RecoveryAction action) {
     }
 }
 
+bool WindowManager::flush_placements() {
+    return !placements_ || placements_->flush(true);
+}
+
 void WindowManager::request_logout() {
     finish_drag(true);
     finish_switcher();
     set_showing_desktop(false);
+    if (!negotiating_) placements_->flush(true);
     negotiating_ = true;
     for (auto &entry : clients_) {
         if (entry->close_watch.serial && !entry->owner && !entry->modal)
