@@ -28,6 +28,8 @@ class PropertyPanel;
 class SessionPanel;
 class UnavailableLocations;
 class SavedSearchPanel;
+class OccurrencePanel;
+struct OccurrencePage;
 
 class FileList : public SzpontUI::ListBox {
 public:
@@ -65,6 +67,7 @@ struct FileItem {
     std::string match_encoding{};
     timespec modified{};
     file_version_t parent{};
+    std::shared_ptr<const OccurrencePage> occurrences{};
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -169,6 +172,14 @@ private:
     bool sort_ready(Scan &scan);
     std::string replace_entries(std::vector<FileItem> &entries, bool preserve);
     struct Search;
+    std::shared_ptr<OccurrencePanel> occurrences_;
+    SzpontUI::Button occurrences_action_{"Show matches…  F6"};
+    std::unique_ptr<Search> page_job_;
+    SzpontUI::TimerId page_timer_{};
+    void show_occurrences();
+    void close_occurrences();
+    void change_page(bool back);
+    void open_occurrence(bool choose);
     std::shared_ptr<SavedSearchPanel> searches_;
     SzpontUI::Button searches_action_{"Saved searches…"};
     void show_searches();

@@ -102,7 +102,8 @@ bool decode_search_cut(std::string_view wire, X11Backend::FileOffer &offer,
 bool still_present(const FileItem &item) {
     file_version_t now{};
     if (item.version.filesystem)
-        return !szpont_lversion(item.full_path.c_str(), &now) && same_object(item.version, now);
+        return !szpont_lversion(item.full_path.c_str(), &now) &&
+               (item.match_line ? same_version(item.version, now) : same_object(item.version, now));
     struct stat st{};
     return !lstat(item.full_path.c_str(), &st) && st.st_ino == item.version.inode && st.st_dev == item.version.generation;
 }
@@ -1398,6 +1399,52 @@ public:
     }
 };
 
+class OccurrencePanel final : public Widget {
+public:
+    FileItem item;
+    size_t number{};
+    Rect card;
+    std::string caption;
+    std::shared_ptr<ListBox> rows = std::make_shared<ListBox>();
+    std::shared_ptr<Button> prev = std::make_shared<Button>("Prev page"), next = std::make_shared<Button>("Next page"),
+        open = std::make_shared<Button>("Open"), choose = std::make_shared<Button>("Open with…"),
+        close = std::make_shared<Button>("Close");
+
+    OccurrencePanel() : Widget("Occurrences") {
+        add_child(rows);
+        for (auto &b : {prev, next, open, choose, close}) add_child(b);
+        set_visible(false);
+    }
+
+    void display(FileItem document, size_t page, bool back);
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int w = std::min(width() - ui_px(12), ui_px(800)), h = std::min(height(), ui_px(600));
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        int pad = ui_px(8), x = card.x + pad, row = ThemeManager::instance().control_height();
+        int step = (w - pad) / 5, y = card.bottom() - row - pad;
+        rows->set_bounds({x, card.y + 2 * row, w - 2 * pad, std::max(1, h - 3 * row - 2 * pad)});
+        for (auto &b : {prev, next, open, choose, close}) {
+            b->set_bounds({x, y, step - pad, row});
+            x += step;
+        }
+    }
+
+    void on_paint(Painter &p) override {
+        auto &theme = current_theme();
+        p.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
+        p.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
+        int row = ThemeManager::instance().control_height();
+        Rect title{card.x + ui_px(8), card.y, card.width - ui_px(16), row};
+        p.push_clip(card);
+        p.draw_text(title, FileOperations::encode_path(item.full_path), theme.title_font(), theme.text_primary());
+        title.y += row;
+        p.draw_text(title, caption, theme.caption_font(), theme.text_secondary());
+        p.pop_clip();
+    }
+};
+
 class UnavailableLocations final : public Widget {
 public:
     UnavailableLocations() : Widget("UnavailableLocations") {
@@ -1537,10 +1584,11 @@ void SzponterWindow::hide_session_review() {
     if (closing_) return show_close_state();
     panel.set_visible(false);
     for (Widget *scope : std::initializer_list<Widget *>{properties_.get(), documents_.get(), report_.get(), chooser_.get(),
-                                                        dialog_.get(), searches_.get(), locations_panel_.get()}) {
+                                                        dialog_.get(), occurrences_.get(), searches_.get(), locations_panel_.get()}) {
         if (!scope->is_visible()) continue;
         set_focus_scope(scope);
-        scope->set_focus();
+        if (scope == occurrences_.get()) occurrences_->rows->set_focus();
+        else scope->set_focus();
         return;
     }
     set_focus_scope(nullptr);
@@ -1599,6 +1647,14 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     set_app_id("szponter");
     session_panel_ = std::make_shared<SessionPanel>();
     searches_ = std::make_shared<SavedSearchPanel>();
+    occurrences_ = std::make_shared<OccurrencePanel>();
+    occurrences_action_.on_click.connect([this] { show_occurrences(); });
+    occurrences_->prev->on_click.connect([this] { change_page(true); });
+    occurrences_->next->on_click.connect([this] { change_page(false); });
+    occurrences_->close->on_click.connect([this] { close_occurrences(); });
+    occurrences_->open->on_click.connect([this] { open_occurrence(false); });
+    occurrences_->choose->on_click.connect([this] { open_occurrence(true); });
+    occurrences_->rows->on_activated.connect([this](int) { open_occurrence(false); });
     searches_action_.on_click.connect([this] { show_searches(); });
     searches_->run->on_click.connect([this] { run_saved_search(); });
     searches_->rows->on_activated.connect([this](int) { run_saved_search(); });
@@ -1705,7 +1761,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
              contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
              rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
              create_folder_btn_, cancel_folder_btn_, folder_mode_, link_mode_, link_preview_, template_list_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
-             locations_panel_, searches_, dialog_, chooser_, report_, documents_, properties_, session_panel_}) add_child(widget);
+             locations_panel_, searches_, occurrences_, dialog_, chooser_, report_, documents_, properties_, session_panel_}) add_child(widget);
 
     more_->on_click.connect([this] {
         auto r = more_->bounds();
@@ -2673,6 +2729,41 @@ struct SzponterWindow::Scan {
     }
 };
 
+// Scalar offsets also identify the same source byte across both legacy pages.
+struct Occurrence {
+    size_t offset, line, column, nano_column;
+    std::string excerpt, encoding;
+
+    void select(FileItem &item) const {
+        item.match_line = line;
+        item.match_column = column;
+        item.nano_column = nano_column;
+        item.excerpt = excerpt;
+        item.match_encoding = encoding;
+    }
+};
+
+struct OccurrencePage {
+    static constexpr size_t limit = 24;
+    std::vector<Occurrence> hits;
+    bool more{};
+
+    void merge(OccurrencePage other, bool back) {
+        more |= other.more;
+        for (auto &hit : other.hits) {
+            auto it = std::lower_bound(hits.begin(), hits.end(), hit.offset,
+                [](const Occurrence &a, size_t offset) { return a.offset < offset; });
+            if (it != hits.end() && it->offset == hit.offset) it->encoding += " / " + hit.encoding;
+            else hits.insert(it, std::move(hit));
+        }
+        if (hits.size() > limit) {
+            more = true;
+            if (back) hits.erase(hits.begin(), hits.end() - limit);
+            else hits.resize(limit);
+        }
+    }
+};
+
 // A single producer owns the traversal. Once published, a slot belongs to
 // the UI and is never touched again by the worker, even on cancellation.
 struct SzponterWindow::Search {
@@ -2787,70 +2878,96 @@ struct SzponterWindow::Search {
         return false;
     }
 
-    struct Match {
-        size_t line{}, column{}, nano_column{};
-        std::string excerpt;
-    };
+    size_t boundary{};
+    bool backwards{};
+    std::optional<FileItem> page_item;
 
     enum class ScanResult { Valid, Invalid, RetryLegacy, Interrupted };
 
-    ScanResult scan_text(int fd, size_t size, Match &hit,
-                         const SzpontDesktop::LegacyText::CodePage *page = nullptr) {
+    ScanResult scan_text(int fd, size_t size, OccurrencePage &result,
+                         const SzpontDesktop::LegacyText::CodePage *page = nullptr,
+                         std::optional<size_t> skip = {}) {
         DocumentDecoder decoder(page);
         EditorColumn editor;
         NanoColumn nano;
         uint32_t recent[max_query + context];
         struct Columns { size_t editor, nano; } columns[max_query + context];
         const size_t capacity = query.size() + context;
-        size_t remaining = size, line = 1, column = 0, matched = 0, shown = 0;
+        size_t remaining = size, line = 1, column = 0, matched = 0, offset = 0, count = 0;
+        size_t pending = 0, tails[OccurrencePage::limit]{};
         bool cr = false;
-        auto append = [&](uint32_t cp) {
+        auto append = [](Occurrence &hit, uint32_t cp) {
             hit.excerpt += Utf8::encode(cp == '\t' || cp == '\f' ? ' ' : cp);
-            ++shown;
         };
+        auto &hits = result.hits;
         while (remaining && !cancelled) {
             ssize_t n = pread(fd, decoder.data(), std::min(remaining, decoder.block_size), size - remaining);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { incomplete = true; return ScanResult::Interrupted; }
             remaining -= n;
             if (!decoder.consume(n, !remaining, [&](uint32_t cp) {
+                ++offset;
                 if (cp == '\r' || cp == '\n') {
                     if (!cr || cp != '\n') ++line;
                     cr = cp == '\r';
                     column = matched = 0;
+                    pending = hits.size();
                     editor = {};
                     nano = {};
                     return true;
                 }
                 cr = false;
-                if (hit.line) {
-                    // Continue validating to EOF: a binary tail invalidates a text hit.
-                    if (line == hit.line && shown < preview) append(cp);
+                for (size_t i = pending; i < hits.size(); ++i) {
+                    if (tails[i]) {
+                        append(hits[i], cp);
+                        --tails[i];
+                    }
+                    if (!tails[i]) pending = i + 1;
+                }
+                // Even after filling the page, the decoder must validate to EOF.
+                if (backwards ? offset >= boundary : result.more) return true;
+                matched = advance(matched, cp);
+                bool found = matched == query.size();
+                if (found) matched = prefix.back(); // include overlapping occurrences
+                if (backwards && !skip) {
+                    count += found;
                     return true;
                 }
                 // nano retains the BOM that the search decoder strips.
                 if (line == 1 && !column && decoder.utf8_bom()) nano.push(0xfeff);
                 columns[column % capacity] = {editor.push(cp), decoder.utf8() ? nano.push(cp) : 0};
                 recent[column++ % capacity] = cp;
-                matched = advance(matched, cp);
-                if (matched != query.size()) return true;
-                hit.line = line;
+                if (!found || (!backwards && offset <= boundary) || ++count <= skip.value_or(0)) return true;
+                if (hits.size() == OccurrencePage::limit) {
+                    result.more = true;
+                    return true;
+                }
                 size_t start = column - query.size();
-                hit.column = columns[start % capacity].editor;
-                hit.nano_column = columns[start % capacity].nano;
+                auto pos = columns[start % capacity];
+                hits.push_back({offset, line, pos.editor, pos.nano, {}, {}});
+                auto &hit = hits.back();
                 size_t before = query.size() < preview ? std::min(context, preview - query.size()) : 0;
                 start -= std::min(start, before);
                 if (start) hit.excerpt = "…";
-                for (; start < column && shown < preview; ++start) append(recent[start % capacity]);
+                size_t shown = std::min(preview, column - start);
+                tails[hits.size() - 1] = std::min(context, preview - shown);
+                for (size_t i = 0; i < shown; ++i) append(hit, recent[(start + i) % capacity]);
                 return true;
             })) return decoder.may_retry_legacy() ? ScanResult::RetryLegacy : ScanResult::Invalid;
         }
-        return cancelled ? ScanResult::Interrupted : ScanResult::Valid;
+        if (cancelled) return ScanResult::Interrupted;
+        // Count first when going backwards, so dense documents never require
+        // retaining every preceding excerpt or an unbounded page index.
+        if (backwards && !skip && count) {
+            result.more = count > OccurrencePage::limit;
+            return scan_text(fd, size, result, page, result.more ? count - OccurrencePage::limit : 0);
+        }
+        return ScanResult::Valid;
     }
 
     bool read_text(int fd, FileItem &item) {
         namespace Legacy = SzpontDesktop::LegacyText;
-        Match hit;
+        OccurrencePage hit;
         auto result = scan_text(fd, item.size, hit);
         if (result == ScanResult::RetryLegacy) {
             if (cancelled || item.type != FileType::Text || !text_mime(document_mime(item))) return false;
@@ -2858,27 +2975,18 @@ struct SzponterWindow::Search {
             // Never publish a partial Unicode hit or mix pages within a match.
             hit = {};
             for (auto page : {&Legacy::windows1250, &Legacy::iso88592}) {
-                Match candidate;
+                OccurrencePage candidate;
                 auto status = scan_text(fd, item.size, candidate, page);
                 if (status == ScanResult::Interrupted) return false;
-                if (status != ScanResult::Valid || !candidate.line) continue;
-                auto position = std::tie(candidate.line, candidate.column);
-                auto best = std::tie(hit.line, hit.column);
+                if (status != ScanResult::Valid || candidate.hits.empty()) continue;
                 const char *label = page == &Legacy::windows1250 ? "Windows-1250" : "ISO-8859-2";
-                if (!hit.line || position < best) {
-                    hit = std::move(candidate);
-                    item.match_encoding = label;
-                } else if (position == best) {
-                    item.match_encoding += " / ";
-                    item.match_encoding += label;
-                }
+                for (auto &match : candidate.hits) match.encoding = label;
+                hit.merge(std::move(candidate), backwards);
             }
         } else if (result != ScanResult::Valid) return false;
-        if (cancelled || !hit.line) return false;
-        item.match_line = hit.line;
-        item.match_column = hit.column;
-        item.nano_column = hit.nano_column;
-        item.excerpt = std::move(hit.excerpt);
+        if (cancelled || hit.hits.empty()) return false;
+        hit.hits.front().select(item);
+        item.occurrences = std::make_shared<OccurrencePage>(std::move(hit));
         return true;
     }
 
@@ -2929,7 +3037,16 @@ struct SzponterWindow::Search {
 
     static void *run(void *data) {
         auto &job = *static_cast<Search *>(data);
-        if (job.source || job.destination || !job.paths.empty()) job.process_manifest();
+        if (job.page_item) {
+            auto &item = *job.page_item;
+            auto path = DocumentManifest::folder(item.full_path);
+            file_version_t parent{};
+            int fd = open(path.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            bool ok = fd >= 0 && !fversion(fd, &parent) && same_version(parent, item.parent) &&
+                      job.content_matches(fd, item) && directory_version(path, parent) && same_version(parent, item.parent);
+            if (fd >= 0) ::close(fd);
+            if (!ok) job.page_item.reset();
+        } else if (job.source || job.destination || !job.paths.empty()) job.process_manifest();
         else job.walk(job.root, job.identity, 0);
         job.done = true;
         return nullptr;
@@ -3140,12 +3257,112 @@ void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
     if (job_) search_timer_ = Application::instance()->set_interval(60, [this] { poll_search(); });
 }
 
+void OccurrencePanel::display(FileItem document, size_t page, bool back) {
+    item = std::move(document);
+    number = page;
+    const auto &matches = *item.occurrences;
+    std::vector<ListEntry> entries;
+    for (const auto &hit : matches.hits) {
+        auto title = std::to_string(number * OccurrencePage::limit + entries.size() + 1) +
+            " · Line " + std::to_string(hit.line) + ":" + std::to_string(hit.column);
+        if (!hit.encoding.empty()) title += " · Import as " + hit.encoding;
+        else if (hit.nano_column && hit.nano_column != hit.column)
+            title += " · nano column " + std::to_string(hit.nano_column);
+        entries.push_back({title, hit.excerpt, "szpontedit"});
+    }
+    caption = "Page " + std::to_string(number + 1) + " · Limit: " + std::to_string(OccurrencePage::limit) +
+              " matches per page · ←/→ pages · ↑/↓ select · Enter opens · Esc closes";
+    prev->set_enabled(number != 0);
+    next->set_enabled(back || matches.more);
+    open->set_enabled(true);
+    choose->set_enabled(true);
+    rows->set_enabled(true);
+    rows->set_entries(std::move(entries));
+    rows->set_selected(back ? int(matches.hits.size()) - 1 : 0, false);
+    rows->set_focus();
+    update();
+}
+
+void SzponterWindow::show_occurrences() {
+    FileItem item;
+    if (request_ || closing_ || opening_ || manifest_ || executor_.active() || waiting_ || editing_name() || search_->text().empty()) return;
+    if (!selected_item(item) || !item.occurrences) return paste_status("Select one document text result.");
+    if (!OpenJob::present(item)) return restart_search();
+    occurrences_->set_visible(true);
+    set_focus_scope(occurrences_.get());
+    occurrences_->display(std::move(item), 0, false);
+}
+
+void SzponterWindow::close_occurrences() {
+    if (page_job_) page_job_->cancelled = true;
+    if (!occurrences_->is_visible()) return;
+    occurrences_->set_visible(false);
+    occurrences_->item = {};
+    if (!session_panel_->reviewing) {
+        set_focus_scope(nullptr);
+        if (!closing_) focus_files();
+    }
+    update();
+}
+
+void SzponterWindow::change_page(bool back) {
+    auto &panel = *occurrences_;
+    if (page_job_ || !panel.is_visible() || !(back ? panel.prev : panel.next)->is_enabled()) return;
+    const auto &hits = panel.item.occurrences->hits;
+    page_job_ = std::make_unique<Search>();
+    page_job_->page_item = panel.item;
+    page_job_->backwards = back;
+    page_job_->boundary = (back ? hits.front() : hits.back()).offset;
+    page_job_->exact = match_case_;
+    page_job_->prepare(trim(search_->text()));
+    if (int rc = page_job_->start()) {
+        page_job_.reset();
+        panel.caption = std::string("Cannot read matches: ") + strerror(rc);
+        return panel.update();
+    }
+    panel.caption = "Checking document and loading matches… · Esc to cancel";
+    for (auto &b : {panel.prev, panel.next, panel.open, panel.choose}) b->set_enabled(false);
+    panel.rows->set_enabled(false);
+    panel.update();
+    page_timer_ = Application::instance()->set_interval(40, [this] {
+        if (!page_job_->done) return;
+        Application::instance()->cancel_timer(page_timer_);
+        page_timer_ = 0;
+        auto job = std::move(page_job_);
+        if (job->cancelled || !occurrences_->is_visible()) return;
+        if (!job->page_item) {
+            restart_search();
+            return paste_status("Document changed or unavailable. Repeating search.");
+        }
+        auto n = occurrences_->number;
+        occurrences_->display(std::move(*job->page_item), job->backwards ? n - 1 : n + 1, job->backwards);
+    });
+}
+
+void SzponterWindow::open_occurrence(bool choose) {
+    auto &panel = *occurrences_;
+    if (!panel.is_visible() || (page_job_ && !page_job_->cancelled)) return;
+    size_t index = panel.rows->selected();
+    auto item = panel.item;
+    if (index >= item.occurrences->hits.size()) return;
+    item.occurrences->hits[index].select(item);
+    close_occurrences();
+    file_version_t parent{};
+    if (!OpenJob::present(item) || !directory_version(DocumentManifest::folder(item.full_path), parent) ||
+        !same_version(parent, item.parent)) {
+        restart_search();
+        return paste_status("Document changed. Repeating search.");
+    }
+    begin_open({item}, choose);
+}
+
 bool SzponterWindow::drained() const {
     return !executor_.active() && !opening_ && !bookmark_edit_ && !searches_->busy() &&
-           (!job_ || job_->done) && (!retired_sort_ || retired_sort_->done);
+           (!job_ || job_->done) && (!page_job_ || page_job_->done) && (!retired_sort_ || retired_sort_->done);
 }
 
 void SzponterWindow::stop_search() {
+    close_occurrences();
     cancel_scan();
     resort_results_ = false;
     ++query_generation_;
@@ -3951,6 +4168,9 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         if (entry.match_line) detail = "Line " + std::to_string(entry.match_line) + ":" +
             std::to_string(entry.match_column) + ": " + entry.excerpt + "  —  " + detail;
         if (!entry.match_encoding.empty()) detail = "Import as " + entry.match_encoding + " · " + detail;
+        if (entry.occurrences) detail = std::to_string(entry.occurrences->hits.size()) +
+            (entry.occurrences->more ? "+" : "") + (entry.occurrences->hits.size() == 1 ? " match" : " matches") +
+            " (F6) · " + detail;
         if (collection_ && (!Utf8::valid(detail) || detail.find_first_of("\r\n\t") != std::string::npos))
             rows.push_back({FileOperations::encode_path(entry.name), FileOperations::encode_path(detail), icon});
         else rows.push_back({entry.name, detail, icon});
@@ -4628,6 +4848,7 @@ void SzponterWindow::run_directory_tree(FileOperations::Request request) {
 }
 
 SzponterWindow::~SzponterWindow() {
+    if (page_timer_) Application::instance()->cancel_timer(page_timer_);
     if (manifest_timer_) Application::instance()->cancel_timer(manifest_timer_);
     if (user_dirs_->fd() >= 0) Application::instance()->unwatch_fd(user_dirs_->fd());
     user_dirs_.reset();
@@ -5557,6 +5778,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
             if (selected_.size() == 2) add(&compare_action_);
             FileItem entry;
             if (selected_item(entry)) {
+                if (entry.occurrences) add(&occurrences_action_);
                 create_link_.set_enabled(!executor_.active());
                 locate_target_.set_enabled(!executor_.active());
                 if (entry.is_symlink) add(&locate_target_);
@@ -5731,6 +5953,7 @@ void SzponterWindow::layout_controls() {
     session_panel_->arrange({0, 0, width(), height()});
     locations_panel_->arrange({0, 0, width(), height()});
     searches_->arrange({0, 0, width(), height()});
+    occurrences_->arrange({0, 0, width(), height()});
 }
 
 void SzponterWindow::on_resize(ResizeEvent &event) {
@@ -5816,6 +6039,12 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     }
     auto mods = event.modifiers();
 
+    if (occurrences_->is_visible()) {
+        if (key == XK_Escape || key == XK_F6) close_occurrences();
+        else if (key == XK_Left || key == XK_Right) change_page(key == XK_Left);
+        event.accept();
+        return;
+    }
     if (searches_->is_visible()) {
         if (key == XK_Escape) searches_->close->on_click();
         event.accept();
@@ -6010,6 +6239,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         if (key == XK_F3) { open_selection(true); event.accept(); return; }
         if (key == XK_F4) { open_terminal(); event.accept(); return; }
         if (key == XK_F5) { load_directory(current_path_, Route::Refresh); event.accept(); return; }
+        if (key == XK_F6 && recursive_ && search_contents_ && !collection_) { show_occurrences(); event.accept(); return; }
         if (key == XK_F7) { open_selection(false, true); event.accept(); return; }
     }
 
