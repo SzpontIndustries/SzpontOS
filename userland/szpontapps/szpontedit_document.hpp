@@ -28,7 +28,7 @@ bool same_file(const struct stat &a, const struct stat &b);
 bool same_ownership(const struct stat &a, const struct stat &b);
 struct Directory;
 FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version,
-                     file_version_t &parent);
+                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked = nullptr);
 
 // Snapshot taken before asking the user to confirm replacement.
 struct Destination {
@@ -94,7 +94,8 @@ public:
     ~RecoveryStore();
     bool publish(const Document &document, const Buffer &buffer, std::string &error);
     bool remove(std::string &error);
-    bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr);
+    bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr,
+               bool require_identity = false);
 private:
     bool prepare(std::string &error);
     std::shared_ptr<Directory> directory_;
@@ -165,6 +166,7 @@ struct FileJob {
     bool copy{false}, confirm{false};
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
+    std::optional<SzpontUI::FilePicker::OpenFile> picked;
     Document document;
     std::unique_ptr<Document> reviewed;
     std::vector<ChangeFragment> fragments;

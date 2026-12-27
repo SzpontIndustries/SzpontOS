@@ -148,13 +148,18 @@ Inspection Document::inspect() const {
 }
 
 FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version,
-                     file_version_t &parent) {
+                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked) {
     Directory dir(folder(path));
+    if (picked && !same_generation(picked->parent, dir.id)) return FileResult::Changed;
     if (!dir.valid()) return FileResult::Unavailable;
     parent = dir.id;
     int fd;
     auto result = open_snapshot(path, fd, status, version);
     if (result != FileResult::Ok) return dir.valid() ? result : FileResult::Changed;
+    if (picked && (!same_version(picked->version, version) || !dir.valid())) {
+        close(fd);
+        return FileResult::Changed;
+    }
     if (status.st_size > static_cast<off_t>(SzpontUI::max_text_bytes)) {
         close(fd);
         return FileResult::TooLarge;
@@ -1058,7 +1063,7 @@ void Recovery::detach() {
     document.recovered = true;
 }
 
-bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested) {
+bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested, bool require_identity) {
     if (fd_ >= 0 || !prepare(error)) return false;
     int scan = dup(directory_->fd);
     if (scan < 0) return recovery_error(error, "scan");
@@ -1118,8 +1123,12 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
             close(lease);
             continue;
         }
-        auto rank = std::make_tuple(requested ? match_base(latest.document, *requested) : 0,
-                                    modified.tv_sec, modified.tv_nsec, slots[newest % 2].generation);
+        int match = requested ? match_base(latest.document, *requested) : 0;
+        if (require_identity && !match) {
+            close(lease);
+            continue;
+        }
+        auto rank = std::make_tuple(match, modified.tv_sec, modified.tv_nsec, slots[newest % 2].generation);
         if (fd_ >= 0 && rank <= best) {
             close(lease);
             continue;
@@ -1536,14 +1545,18 @@ void FileJob::run() {
     case Operation::Open:
     case Operation::Compare:
     case Operation::Reload: {
-        if (op == Operation::Open) normalize_path(path);
+        if (op == Operation::Open) {
+            if (picked) path = picked->path;
+            normalize_path(path);
+        }
         document.path = path;
-        auto state = load_file(path, document.saved, document.identity, document.version, document.parent);
+        auto state = load_file(path, document.saved, document.identity, document.version, document.parent,
+                               picked ? &*picked : nullptr);
         if (state == FileResult::TooLarge) error = "The file exceeds the 2 MiB editor limit.";
         else if (state == FileResult::Missing) error = "The file no longer exists.";
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
-            error = "File changed while reading. Try again.";
+            error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
         else if (reviewed && match_base(*reviewed, document) != 2)
             error = "Disk changed again. Review again (F7).";
         else if (op == Operation::Merge) {
@@ -1574,6 +1587,20 @@ void FileJob::run() {
         if (op == Operation::Reload && error.empty() && !entry.path.empty() && !entry.matches(document))
             confirm = true;
         if (op == Operation::Open) {
+            // Picker approval is for one exact disk image. Other opens can
+            // still offer a detached recovery copy when the path is gone.
+            auto approved = [&] {
+                return same_version(picked->version, document.version) &&
+                       same_generation(picked->parent, document.parent) &&
+                       document.inspect().change == DiskChange::Unchanged;
+            };
+            if (picked) {
+                if (!error.empty()) break;
+                if (!approved()) {
+                    error = "File or folder changed. Select it again.";
+                    break;
+                }
+            }
             if (error.empty() && view) {
                 entry.path = path;
                 entry.line = view->line;
@@ -1585,13 +1612,18 @@ void FileJob::run() {
                         if (item.matches(document)) { entry = std::move(item); break; }
                     }
                 }
+                if (picked && !approved()) {
+                    error = "File or folder changed. Select it again.";
+                    break;
+                }
             }
             if (!error.empty()) document.version = {};
             snapshot = std::make_unique<Recovery>();
-            if (!store->claim(*snapshot, recovery_error, &document)) snapshot.reset();
+            if (!store->claim(*snapshot, recovery_error, &document, picked.has_value())) snapshot.reset();
             if (error.empty() && document.inspect().change != DiskChange::Unchanged) {
                 error = "File changed while opening. Try again.";
-                if (snapshot && !snapshot->document.path.empty()) snapshot->detach();
+                if (picked) snapshot.reset();
+                else if (snapshot && !snapshot->document.path.empty()) snapshot->detach();
             }
         }
         break;

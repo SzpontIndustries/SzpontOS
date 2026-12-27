@@ -411,6 +411,12 @@ public:
             rows.push_back({path.substr(path.rfind('/') + 1) + "    " + std::to_string(item.line + 1) +
                             ":" + std::to_string(item.column + 1), path, ":file"});
         }
+        show_rows(std::move(rows), false);
+    }
+
+    void show_rows(std::vector<ListEntry> rows, bool skipped) {
+        report = skipped;
+        for (auto &button : {open, forget, clear, restore, reset}) button->set_visible(!report);
         list->set_entries(std::move(rows));
         set_visible(true);
         window()->set_focus_scope(this);
@@ -432,6 +438,7 @@ public:
         list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, session_y - 2 * gap - row)});
     }
 
+    bool report{};
     std::vector<RecentEntry> items;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
@@ -445,7 +452,8 @@ protected:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         painter.draw_text({ui_px(10), 0, width() - ui_px(20), list->bounds().y},
-            "Recent documents — Enter: open    Shift+Del: clear history", theme.default_font(), theme.text_primary());
+            report ? "Skipped documents — select the current versions again to open them" :
+                     "Recent documents — Enter: open    Shift+Del: clear history", theme.default_font(), theme.text_primary());
     }
 };
 
@@ -470,7 +478,7 @@ public:
     void add();
     bool shortcut(XKeyEvent key);
     void open(const std::string &path, Position position = {},
-              std::unique_ptr<Document> reviewed = {}, bool skip_position = false, bool picked = false);
+              std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
     void open_selected(const std::vector<FilePicker::OpenFile> &files);
     void scan();
     void restore(bool startup = false);
@@ -524,9 +532,8 @@ private:
     std::vector<std::shared_ptr<Editor>> tabs_;
     std::deque<std::unique_ptr<FileJob>> arrivals_;
     std::deque<FilePicker::OpenFile> selected_files_;
-    const FileJob *reading_selection_{};
-    size_t failed_opens_{};
-    std::string first_failure_;
+    bool reading_selection_{};
+    std::vector<ListEntry> failed_opens_;
     std::vector<std::shared_ptr<RecoveryStore>> offered_;
     std::shared_ptr<Button> previous_{std::make_shared<Button>("<")};
     std::shared_ptr<Button> next_{std::make_shared<Button>(">")};
@@ -614,6 +621,7 @@ public:
                              "Clear session", [this]() { tabs_.clear_session(); });
         });
         recents_->list->on_activated.connect([this](int i) {
+            if (recents_->report) return;
             auto item = recents_->items[i];
             hide_recent();
             selected_check_ = ++generation_;
@@ -796,7 +804,7 @@ public:
         const auto key = event.keysym();
         if (recents_->is_visible()) {
             if (key == XK_Escape) hide_recent();
-            else if (key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
+            else if (!recents_->report && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
             else return;
             event.accept();
             return;
@@ -2022,7 +2030,7 @@ void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files) {
 }
 
 void EditorTabs::open(const std::string &path, Position position,
-                      std::unique_ptr<Document> reviewed, bool skip_position, bool picked) {
+                      std::unique_ptr<Document> reviewed, bool skip_position) {
     if (path.empty()) return window_.editor->status("No file selected.", true);
     auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
     job->path = path;
@@ -2036,7 +2044,6 @@ void EditorTabs::open(const std::string &path, Position position,
     job->reviewed = std::move(reviewed);
     job->skip_position = skip_position;
     job->store = std::make_shared<RecoveryStore>();
-    if (picked) reading_selection_ = job.get();
     io_.submit(std::move(job));
 }
 
@@ -2307,7 +2314,7 @@ void EditorTabs::dispatch() {
     advance_saves();
     // A recovery prompt owns the window focus scope. Keep subsequent results
     // in submission order until the prompt (or a picker) releases it.
-    while ((advance_ || !arrivals_.empty() || (!reading_selection_ && !selected_files_.empty())) && !tabs_.empty()) {
+    while ((advance_ || !arrivals_.empty() || (!reading_selection_ && (!selected_files_.empty() || !failed_opens_.empty()))) && !tabs_.empty()) {
         if (blocked() || window_.editor->saving_) {
             retry_dispatch();
             return;
@@ -2319,31 +2326,30 @@ void EditorTabs::dispatch() {
         }
         // Decode at most one picked document ahead of a recovery prompt.
         if (arrivals_.empty()) {
-            open(selected_files_.front().path, {}, {}, false, true);
+            if (selected_files_.empty()) {
+                window_.editor->status("Skipped documents: " + std::to_string(failed_opens_.size()), true);
+                window_.editor->recents_->show_rows(std::move(failed_opens_), true);
+                failed_opens_.clear();
+                return;
+            }
+            auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+            job->picked = std::move(selected_files_.front());
+            selected_files_.pop_front();
+            job->store = std::make_shared<RecoveryStore>();
+            reading_selection_ = true;
+            io_.submit(std::move(job));
             return;
         }
         auto job = std::move(arrivals_.front());
         arrivals_.pop_front();
-        if (job.get() == reading_selection_) {
-            reading_selection_ = nullptr;
-            const auto &file = selected_files_.front();
-            auto same = [](const file_version_t &a, const file_version_t &b) {
-                return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
-            };
-            if (job->error.empty() && (!same(file.version, job->document.version) || !same(file.parent, job->document.parent))) {
-                job->error = "File or folder replaced since selection.";
-                job->snapshot.reset(); // Recovery belongs to the replacement.
-            }
+        if (job->picked) {
+            reading_selection_ = false;
             if (!job->error.empty()) {
-                if (++failed_opens_ == 1) first_failure_ = job->error + " " + file.path;
+                auto path = job->picked->path;
+                for (char &c : path) if (static_cast<unsigned char>(c) < 32) c = ' ';
+                failed_opens_.push_back({path.substr(path.rfind('/') + 1) + " — " + job->error, path, ":file"});
+                continue;
             }
-            selected_files_.pop_front();
-            accept(std::move(job));
-            if (selected_files_.empty() && failed_opens_) {
-                window_.editor->status("Skipped " + std::to_string(failed_opens_) + ": " + first_failure_, true);
-                failed_opens_ = 0;
-            }
-            continue;
         }
         if (job->op == Operation::LoadSession) {
             loaded(*job);
