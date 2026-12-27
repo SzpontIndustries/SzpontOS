@@ -193,6 +193,8 @@ struct ImageViewerWindow::Export {
     std::shared_ptr<Transfer> handoff;
     std::shared_ptr<const Document> document;
     bool clipboard{};
+    size_t cell_budget{};
+    bool pin_comparison();
     std::unique_ptr<WallpaperHandoff::Proposal> wallpaper;
     bool use_original{};
     std::string png;
@@ -293,6 +295,17 @@ bool ImageViewerWindow::Export::transfer_comparison(BatchExportJournal::Codec &i
             !io.token(entry.version) || !entry.version.filesystem) return false;
     }
     return true;
+}
+
+bool ImageViewerWindow::Export::pin_comparison() {
+    auto pin = [&](const Document &doc, const Snapshot &version) {
+        if (doc.detached()) return true;
+        if (!doc.source_parent.filesystem || !version.version.filesystem || !doc.matches_path() ||
+            target.path == doc.path || (target.version && version.matches_token(*target.version))) return false;
+        inputs.push_back({{doc.path, version.token(), doc.source_parent}, version});
+        return absolute(inputs.back().path);
+    };
+    return pin(*document, displayed) && (reference == document || pin(*reference, reference->expected));
 }
 
 int ImageViewerWindow::Export::check_sources() {
@@ -886,6 +899,7 @@ struct ImageViewerWindow::Worker {
                 catch (const std::bad_alloc &) { output->error = ENOMEM; }
                 decoder_generation = nullptr;
                 decoder_cancelled = nullptr;
+                decoder_budget = decoder_limit;
                 pthread_mutex_lock(&mutex);
                 ready_export = std::move(output);
                 pthread_mutex_unlock(&mutex);
@@ -3195,6 +3209,9 @@ struct ImageViewerWindow::SheetWindow final : Window {
     std::shared_ptr<CheckBox> all = std::make_shared<CheckBox>("All images (off: Ctrl / Shift selection)", true);
     std::shared_ptr<Label> preview = std::make_shared<Label>();
     std::shared_ptr<Button> save = std::make_shared<Button>("Save as…");
+    std::shared_ptr<Button> copy = std::make_shared<Button>("Copy page");
+    std::shared_ptr<TextBox> page_box = std::make_shared<TextBox>();
+    size_t copy_page{};
     std::array<std::shared_ptr<TextBox>, 4> fields;
     BatchWindow::PagePlan plan;
     PngSheet &layout = plan.layout;
@@ -3218,6 +3235,8 @@ struct ImageViewerWindow::SheetWindow final : Window {
         plan.rows = number(fields[3]->text());
         size_t count = all->is_checked() ? total : list->selected_indices().size();
         bool paginate = !fields[3]->text().empty();
+        int page_number = number(page_box->text());
+        copy->set_enabled(false);
         save->set_text(paginate ? "Pages…" : "Save as…");
         if (paginate && ready && count) {
             auto n = plan.count(count);
@@ -3226,18 +3245,25 @@ struct ImageViewerWindow::SheetWindow final : Window {
             if (plan.rows > 0 && layout.columns > 0 && count > SheetPages::max_pages * plan.capacity())
                 return preview->set_text("More than 4096 pages. Increase rows or columns.");
             if (!n) return preview->set_text("Invalid rows or page size (max 16384 px/side, 16 MP)");
+            if (page_number < 1 || size_t(page_number) > n)
+                return preview->set_text("Choose a page from 1 to " + std::to_string(n) + " to copy");
+            copy_page = page_number - 1;
+            copy->set_enabled(true);
             auto details = [&](size_t page) {
                 auto size = plan.dimensions(page, count);
                 return plan.range(page, count) + ": " + std::to_string(size.width) + "×" + std::to_string(size.height);
             };
-            return preview->set_text(std::to_string(n) + " pages · " + details(0) +
-                                     (n > 1 ? " … " + details(n - 1) : "") + " px");
+            return preview->set_text("Page " + std::to_string(page_number) + " of " + std::to_string(n) +
+                                     " · Images " + details(copy_page) + " px");
         }
         auto size = layout.dimensions(count);
         save->set_enabled(ready && count <= 4096 && size.valid());
+        copy_page = 0;
+        copy->set_enabled(ready && count <= 4096 && size.valid() && page_number == 1);
         preview->set_text(!ready ? "Checking source versions…" : !count ? "Select at least one image" :
             count > 4096 ? "Enter rows per page for more than 4096 images" :
             !size.valid() ? "Invalid layout: max 16384 px per side and 16,777,216 pixels" :
+            page_number != 1 ? "Single sheet: choose page 1 to copy" :
             std::to_string(count) + " images · PNG " + std::to_string(size.width) + " × " +
             std::to_string(size.height) + " px");
     }
@@ -3293,29 +3319,43 @@ struct ImageViewerWindow::SheetWindow final : Window {
         list->set_selected(active < total ? int(active) : 0);
         list->on_selected.connect([this](int) { refresh(); });
         all->on_toggled.connect([this](bool) { refresh(); });
-        place(std::make_shared<Label>("Blank rows = one PNG. Each image keeps its own edits."), 16, 330, 568);
+        place(std::make_shared<Label>("Copy page no."), 16, 330, 116);
+        page_box->set_text("1");
+        place(page_box, 134, 330, 72);
+        page_box->on_text_changed.connect([this](const auto &) { refresh(); });
+        place(std::make_shared<Label>("Blank rows = one PNG · Keeps edits"), 220, 330, 364);
         place(preview, 16, 366, 568);
         auto cancel = std::make_shared<Button>("Cancel");
         auto resume = std::make_shared<Button>("Resume saved pages…");
-        place(resume, 16, 418, 244);
+        place(resume, 16, 418, 194);
+        place(copy, 218, 418, 124);
         resume->on_click.connect([this, &owner] {
             close();
             owner.batch_window_ = std::make_shared<BatchWindow>(owner, Files{}, owner.directory_, 0,
                 std::nullopt, false, BatchWindow::PagePlan{});
             owner.batch_window_->show();
         });
-        place(cancel, 306, 418, 124);
+        place(cancel, 350, 418, 86);
         place(save, 444, 418, 140);
         cancel->on_click.connect([this] { close(); });
-        save->on_click.connect([this, &owner, files, ticket, revision = owner.edit_generation_] {
+        auto start = [this, &owner, files, ticket, revision = owner.edit_generation_](bool copying) {
             if (!ready) return;
             if (!owner.current_ || ticket != owner.worker_->generation || owner.transforming() ||
-                revision != owner.edit_generation_)
+                revision != owner.edit_generation_ || owner.exporting_ || owner.loading_ || owner.pasting_ ||
+                owner.cropping_ || owner.comparison_ || owner.worker_->stopping)
                 return preview->set_text("Collection changed; reopen sheet options");
             try {
                 auto sources = std::make_shared<Files>();
-                for (size_t i = 0; i < total; ++i) {
+                size_t first = 0, end = total, selected = 0;
+                if (copying && !fields[3]->text().empty()) {
+                    size_t count = all->is_checked() ? total : list->selected_indices().size();
+                    if (copy_page >= plan.count(count)) return refresh();
+                    first = plan.first(copy_page);
+                    end = plan.end(copy_page, count);
+                }
+                for (size_t i = 0; i < total && selected < end; ++i) {
                     if (!all->is_checked() && !list->selected_indices().count(i)) continue;
+                    if (selected++ < first) continue;
                     if (!(*files)[i].pinned.info.st_mode) {
                         preview->set_text("Changed or unreadable: " + owner.filename_only((*files)[i].path));
                         return;
@@ -3323,6 +3363,11 @@ struct ImageViewerWindow::SheetWindow final : Window {
                     if ((*files)[i].edit && !(*files)[i].edit->selected())
                         return preview->set_text("Invalid edits for image " + std::to_string(i + 1));
                     sources->push_back((*files)[i]);
+                }
+                if (copying) {
+                    if (!layout.dimensions(sources->size()).valid()) return refresh();
+                    close();
+                    return owner.copy_image(sources, layout);
                 }
                 if (!fields[3]->text().empty()) {
                     if (!plan.count(sources->size())) return refresh();
@@ -3336,7 +3381,9 @@ struct ImageViewerWindow::SheetWindow final : Window {
                 close();
                 owner.save_sheet(sources, layout, ticket);
             } catch (const std::bad_alloc &) { preview->set_text("Not enough memory for selection"); }
-        });
+        };
+        save->on_click.connect([start] { start(false); });
+        copy->on_click.connect([start] { start(true); });
         refresh();
     }
 };
@@ -4626,14 +4673,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     if (layout) {
         job->comparison = layout;
         job->reference = comparison_->reference;
-        auto pin = [&](const Document &doc, const Snapshot &version) {
-            if (doc.detached()) return true;
-            if (!doc.source_parent.filesystem || !version.version.filesystem || !doc.matches_path() ||
-                target.path == doc.path || (target.version && version.matches_token(*target.version))) return false;
-            job->inputs.push_back({{doc.path, version.token(), doc.source_parent}, version});
-            return absolute(job->inputs.back().path);
-        };
-        if (!pin(*current_, displayed_) || (job->reference != current_ && !pin(*job->reference, job->reference->expected)))
+        if (!job->pin_comparison())
             return export_failed(*job, "Source changed or selected as destination; choose a separate file");
     }
     if (current_->restored && (target.version || (current_->recovered_source &&
@@ -4694,19 +4734,28 @@ void ImageViewerWindow::choose_wallpaper() {
                       "Current edits", [submit] { submit(false); }, "Original", [submit] { submit(true); });
 }
 
-void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
+void ImageViewerWindow::copy_image(std::shared_ptr<const Files> sheet, PngSheet layout) try {
     stop_slides();
-    if (!current_ || cropping_ || loading_ || exporting_ || pasting_ || transforming() || worker_->stopping ||
+    if (!current_ || cropping_ || loading_ || exporting_ || pasting_ || transforming() || !worker_available() ||
+        (comparison_ && (sheet || comparison_->rebase || !comparison_->ready)) ||
         (resize_options_ && resize_options_->is_visible())) return;
     auto job = std::make_shared<Export>();
     job->clipboard = true;
-    job->detached = current_->detached() || !current_->matches_path();
-    job->proceed = std::move(proceed);
+    job->sheet = std::move(sheet);
+    job->layout = layout;
     job->document = current_;
     job->generation = worker_->generation.load();
+    job->edit_generation = edit_generation_;
     job->frame = painted_.frame();
     job->resized = current_->resized;
-    submit_export(job);
+    if (comparison_) {
+        // Use the displayed divider/background even if another preview is queued.
+        job->comparison = comparison_->ready->composite.value_or(comparison_->layout);
+        job->reference = comparison_->reference;
+        job->displayed = displayed_;
+        if (!job->pin_comparison()) return (void)fail("Clipboard", "Comparison source changed; reopen comparison");
+    } else if (!job->sheet) job->detached = current_->detached() || !current_->matches_path();
+    submit_copy(job);
 } catch (const std::bad_alloc &) {
     fail("Clipboard", "Not enough memory to copy image");
 }
@@ -4782,7 +4831,7 @@ void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
 }
 
 void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
-    fail(job.clipboard ? "Clipboard" : job.target.path, reason);
+    fail(job.target.path, reason);
     if (job.pending()) {
         controls_.back()->set_text(job.retry_label());
         update_title();
@@ -4797,11 +4846,9 @@ void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
         confirm_->present("Contact sheet not saved", status_, "Sheet options", [this] { choose_sheet(); });
         return;
     }
-    confirm_->present(job.clipboard ? "Cannot copy PNG" : "PNG not saved",
-                      status_, job.clipboard ? "Retry" : "Save as…",
-                       [this, copy = job.clipboard, proceed = job.proceed, transfer = job.handoff]() mutable {
-                          if (copy) copy_image(std::move(proceed));
-                           else choose_export(std::move(proceed), std::move(transfer));
+    confirm_->present("PNG not saved", status_, "Save as…",
+                      [this, proceed = job.proceed, transfer = job.handoff]() mutable {
+                          choose_export(std::move(proceed), std::move(transfer));
                       });
 }
 
@@ -4905,6 +4952,7 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
         if (job.cancelled || job.generation != generation) return ECANCELED;
         Job input;
         input.generation = job.generation;
+        input.budget = job.cell_budget;
         input.document = std::make_shared<Document>();
         auto &doc = *input.document;
         doc.collection = job.sheet;
@@ -4926,6 +4974,8 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
             frame = *selected;
             const auto &scale = frame.resize;
             if (!(scale == Frame::original(size).resize)) {
+                if (job.clipboard && 4ULL * (size.width * size.height + scale.size.width * scale.size.height) > job.cell_budget)
+                    return ENOMEM;
                 ImagePixels resized;
                 if (int error = resample(doc.original, scale.size, scale.nearest, resized, generation,
                                          job.generation, scale.source)) return error;
@@ -4979,8 +5029,17 @@ int ImageViewerWindow::Worker::save(Export &job) {
             return error;
         return cancelled() ? ECANCELED : job.wallpaper->prepare(png, job.cancelled);
     }
-    if (job.clipboard)
-        return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
+    if (job.clipboard) {
+        ImagePixels canvas;
+        if (job.sheet) {
+            if (int error = job.check_sources()) return error;
+            if (int error = compose(job, canvas)) return error;
+        }
+        if (cancelled()) return ECANCELED;
+        return encode_png(job.png, X11Backend::clipboard_limit, job.sheet ? canvas : job.pixels(),
+                          job.frame.transform, region, job.cancelled, job.comparison ? &*job.comparison : nullptr,
+                          job.reference ? &job.reference->original : nullptr);
+    }
     if (job.copy_fd < 0 && !job.sheet && !job.detached && job.frame.cropped(job.original) && !job.document->detached() &&
         !job.document->matches_path()) return EAGAIN;
     if (journaled && !job.sheet && job.snapshot) {
@@ -5442,8 +5501,8 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     if (before.info.st_size <= 0) return fail("Empty image");
     if (before.info.st_size > (32 << 20)) return fail("File exceeds 32 MiB");
     const int size = static_cast<int>(before.info.st_size);
-    if (job.comparing) {
-        if (job.budget <= size_t(size)) return fail("Comparison exceeds memory limit");
+    if (job.comparing || job.budget) {
+        if (job.budget <= size_t(size)) return fail("Image exceeds memory limit");
         decoder_budget = std::min(decoder_limit, job.budget - size);
     }
     std::string bytes(size, '\0');
@@ -5481,7 +5540,7 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     if (bytes[0] == 'B' && h < 0 && h >= -STBI_MAX_DIMENSIONS) h = -h;
     if (w <= 0 || h <= 0 || w > STBI_MAX_DIMENSIONS || h > STBI_MAX_DIMENSIONS ||
         static_cast<size_t>(w) * h > (16u << 20)) return fail("Image exceeds dimension or memory limit");
-    if (job.comparing && size_t(w) * h * 8 > job.budget) return fail("Comparison exceeds memory limit");
+    if ((job.comparing || job.budget) && size_t(w) * h * 8 > job.budget) return fail("Image exceeds memory limit");
     const int orientation = jpeg_orientation(bytes, size, generation, job.generation);
     if (obsolete(job)) return false;
     if (job.measure) {
@@ -5544,6 +5603,66 @@ static size_t surface_bytes(const BitmapSurface &surface) {
 
 static size_t pixel_bytes(const ImagePixels &pixels) {
     return size_t(pixels.width) * pixels.height * 4;
+}
+
+void ImageViewerWindow::submit_copy(const std::shared_ptr<Export> &job) {
+    if (!worker_available() || exporting_ || loading_ || pasting_ || transforming() || cropping_ ||
+        job->generation != worker_->generation || job->edit_generation != edit_generation_ ||
+        job->document != current_ || bool(job->comparison) != bool(comparison_) ||
+        (comparison_ && comparison_->reference != job->reference))
+        return (void)fail("Clipboard", "View changed; start a new copy");
+
+    // Keep the editor, comparison previews, one page and the X11 snapshot
+    // within the comparison renderer's 256 MiB working set. Decode one cell at a time.
+    constexpr size_t limit = 256u << 20;
+    size_t used = pixel_bytes(current_->original) + surface_bytes(rendered_surface_) +
+                  2 * X11Backend::clipboard_limit + (1u << 20);
+    if (job->resized) used += pixel_bytes(*job->resized);
+    if (comparison_) {
+        auto &preview = *comparison_->ready;
+        used += surface_bytes(preview.surface) + surface_bytes(preview.peer->surface);
+        if (job->reference != current_) used += pixel_bytes(job->reference->original);
+        if (!job->comparison->dimensions(job->frame.region().size, job->reference->original.oriented_size()).valid())
+            return (void)fail("Clipboard", "Comparison exceeds 16384 px per side or 16 MP");
+    }
+    if (job->sheet) {
+        auto size = job->layout.dimensions(job->sheet->size());
+        if (!size.valid()) return (void)fail("Clipboard", "Invalid sheet dimensions");
+        used += size_t(size.width) * size.height * 4;
+    }
+    if (used >= limit) return (void)fail("Clipboard", "Copy exceeds 256 MiB memory limit");
+    if (job->sheet) job->cell_budget = limit - used;
+    job->error = 0;
+    job->conflict = nullptr;
+    submit_export(job);
+}
+
+bool ImageViewerWindow::finish_copy(const std::shared_ptr<Export> &job) {
+    if (job->cancelled || job->error == ECANCELED) {
+        notice_ = "Copy cancelled";
+        return false;
+    }
+    auto failed = [&](const char *reason) {
+        std::string().swap(job->png);
+        fail("Clipboard", reason);
+        confirm_->present(job->sheet ? "Cannot copy sheet page" : job->comparison ? "Cannot copy comparison" :
+                          "Cannot copy PNG", status_, "Retry", [this, job] { submit_copy(job); });
+        return false;
+    };
+    if (job->conflict) return failed(job->conflict);
+    if (job->error == EFBIG) return failed("PNG exceeds 8 MiB");
+    if (job->error) return failed(strerror(job->error));
+    try {
+        if (job->edit_generation != edit_generation_ || (!job->sheet && !job->detached && !current_->detached() &&
+            !current_->matches_path())) return failed("Source changed while copying");
+        if (job->check_sources()) return failed(job->conflict);
+        std::map<std::string, std::string> formats;
+        formats.emplace(X11Backend::png_format, std::move(job->png));
+        if (!X11Backend::instance().copy_data(backend_handle(), formats)) return failed("Cannot copy image");
+    } catch (const std::bad_alloc &) { return failed("Not enough memory to copy image"); }
+    notice_ = job->sheet ? "Copied sheet page to clipboard" : job->comparison ? "Copied comparison to clipboard" :
+              "Copied PNG to clipboard";
+    return true;
 }
 
 void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
@@ -6095,21 +6214,7 @@ void ImageViewerWindow::receive_render() try {
                 else if (!output->wallpaper->launch()) fail("Wallpaper", "Cannot start Settings");
                 else notice_ = "Confirm wallpaper in Settings";
             } else if (output->clipboard) {
-                if (output->cancelled) notice_ = "Copy cancelled";
-                else if (!output->detached && !current_->matches_path())
-                    export_failed(*output, "Source changed while copying");
-                else if (output->error == EFBIG) export_failed(*output, "PNG exceeds 8 MiB");
-                else if (output->error) export_failed(*output, strerror(output->error));
-                else {
-                    std::map<std::string, std::string> formats;
-                    formats.emplace(X11Backend::png_format, std::move(output->png));
-                    if (!X11Backend::instance().copy_data(backend_handle(), formats))
-                        export_failed(*output, "Cannot copy image");
-                    else {
-                        notice_ = "Copied PNG to clipboard";
-                        succeeded = true;
-                    }
-                }
+                succeeded = finish_copy(output);
             } else if (output->pending()) {
                 if (output->error) {
                     // Inspection and sync never re-encode the original frame.
@@ -7679,7 +7784,7 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
     }
     if (job) caption += "   ·   " + std::to_string(int(job->view.zoom * 100 + 0.5f)) +
                         (job->view.fit ? "% of fit" : "%");
-    caption += "   ·   Space: A/B   ·   S: beside   ·   Ctrl+S: PNG   ·   Esc: end";
+    caption += "   ·   Ctrl+C: copy pair   ·   Space: A/B   ·   S: beside   ·   Ctrl+S: PNG   ·   Esc: end";
     if (pair.rebase && job) {
         auto dimensions = [](PngSize s) { return std::to_string(s.width) + "×" + std::to_string(s.height); };
         std::string a = pair.raw_reference ? "A: New original" : "A: Old view";
@@ -7689,7 +7794,8 @@ void ImageViewerWindow::paint_comparison(Painter &painter) {
     }
     if (!notice_.empty()) caption = notice_ + " · " + caption;
     if (!status_.empty()) caption = status_ + " · " + caption;
-    if (exporting_) caption = pair.rebase ? "Saving old PNG · Esc: cancel" : "Exporting comparison · Esc: cancel";
+    if (exporting_) caption = exporting_->clipboard ? "Copying comparison · Esc: cancel" :
+                              pair.rebase ? "Saving old PNG · Esc: cancel" : "Exporting comparison · Esc: cancel";
     if (pair.changed) caption = pair.rebase ? "Preview expired · Esc to cancel, then review the latest version" :
                                              "Reference changed; showing snapshot   ·   " + caption;
     if (pair.source_changed) caption = "Source changed on disk   ·   " + caption;
@@ -7745,6 +7851,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     } else if (transforming()) caption = "Transforming image… (Esc to cancel)";
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
         exporting_->retry ? "Checking PNG and synchronizing folder…" :
+        exporting_->sheet && exporting_->clipboard ? "Copying sheet page… (Esc to cancel)" :
         exporting_->sheet ? "Saving contact sheet… (Esc to cancel)" :
         exporting_->wallpaper ? "Preparing wallpaper… (Esc to cancel)" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
@@ -7908,6 +8015,7 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
         case XK_Return: case XK_KP_Enter: confirm_rebase(true); break;
         case XK_Escape: if (exporting_) cancel_export(); else end_comparison(); break;
         case XK_space: switch_comparison(false); break;
+        case XK_c: case XK_C: if (event.modifiers().ctrl) copy_image(); break;
         case XK_s: case XK_S: if (event.modifiers().ctrl) choose_export(); else switch_comparison(true); break;
         case XK_w: case XK_W: compose_comparison(PngComparison::Wipe); break;
         case XK_d: case XK_D: compose_comparison(PngComparison::Difference); break;

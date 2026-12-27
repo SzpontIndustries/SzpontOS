@@ -546,7 +546,9 @@ private:
     bool needs_resolution() const { return unsaved_ || pending_sync_; }
     void cancel_export();
     void submit_export(const std::shared_ptr<Export> &job);
-    void copy_image(std::function<void()> proceed = {});
+    void copy_image(std::shared_ptr<const Files> sheet = {}, PngSheet layout = {});
+    void submit_copy(const std::shared_ptr<Export> &job);
+    bool finish_copy(const std::shared_ptr<Export> &job);
     void choose_wallpaper();
     void paste_image();
     void cancel_paste();

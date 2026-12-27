@@ -143,6 +143,7 @@ int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegio
                file_version_t &staged, PngProof *proof = nullptr,
                const PngComparison *layout = nullptr, const ImagePixels *reference = nullptr);
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
-               PngRegion region, const std::atomic<bool> &cancelled);
+               PngRegion region, const std::atomic<bool> &cancelled,
+               const PngComparison *layout = nullptr, const ImagePixels *reference = nullptr);
 
 } // namespace SzpontView

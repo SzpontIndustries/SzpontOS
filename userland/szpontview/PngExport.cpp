@@ -397,12 +397,17 @@ int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegio
 }
 
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
-               PngRegion region, const std::atomic<bool> &cancelled) try {
+               PngRegion region, const std::atomic<bool> &cancelled,
+               const PngComparison *layout, const ImagePixels *reference) try {
     std::string result;
+    if (layout && !reference) return EINVAL;
+    auto size = layout ? layout->dimensions(region.size, reference->oriented_size()) : region.size;
+    if (!size.valid()) return EFBIG;
+    limit = std::min<uint64_t>(limit, size.png_bound());
     if (limit > result.max_size()) return EFBIG;
     result.reserve(limit);
     Writer writer{-1, cancelled, &result, limit};
-    if (int error = write_png(writer, image, transform, region)) return error;
+    if (int error = write_png(writer, image, transform, region, layout, reference)) return error;
     bytes.swap(result);
     return 0;
 } catch (const std::bad_alloc &) {
