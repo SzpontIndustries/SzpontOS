@@ -279,6 +279,23 @@ int ImageViewerWindow::Export::check_sources() {
     return 0;
 }
 
+template<class Codec> bool ImageViewerWindow::Frame::transfer(Codec &io) {
+    auto &src = resize.source;
+    auto &t = transform;
+    auto box = crop.value_or(PngRegion{});
+    uint8_t flags = t.transpose | (t.flip_x << 1) | (t.flip_y << 2) | (bool(crop) << 3) | (resize.nearest << 4);
+    if (!io.scalar(flags) || flags > 31 || !io.scalar(resize.size.width) || !io.scalar(resize.size.height) ||
+        !io.scalar(src.left) || !io.scalar(src.top) || !io.scalar(src.right) || !io.scalar(src.bottom) ||
+        !io.scalar(box.x) || !io.scalar(box.y) || !io.scalar(box.size.width) || !io.scalar(box.size.height)) return false;
+    if (io.reading) {
+        t = {bool(flags & 1), bool(flags & 2), bool(flags & 4)};
+        crop.reset();
+        if (flags & 8) crop = box;
+        resize.nearest = flags & 16;
+    }
+    return true;
+}
+
 bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
     const bool history = reading ? journal.slot >= SingleExportJournal::first_undo : undo.phase != ExportUndoJournal::None;
@@ -288,11 +305,6 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     const uint32_t comparison_magic = history ? 0x31554353 : 0x31504353; // SCU1 / SCP1
     uint32_t magic = comparison ? comparison_magic : recipe ? plan_magic : expected;
     auto previous = target.version.value_or(file_version_t{});
-    auto &resize = frame.resize;
-    auto &src = resize.source;
-    auto &t = frame.transform;
-    auto crop = frame.crop.value_or(PngRegion{});
-    uint8_t flags = t.transpose | (t.flip_x << 1) | (t.flip_y << 2) | (bool(frame.crop) << 3) | (resize.nearest << 4);
     if (!io.scalar(magic)) return false;
     if (!is_sheet && magic == comparison_magic) {
         if (reading) comparison.emplace();
@@ -304,18 +316,12 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
         (recipe ? (!temporary.empty() || staged.filesystem || proof.length) :
                   (!staged.filesystem || proof.length <= 0 || proof.length > (80 << 20))) || !io.scalar(proof.checksum) ||
         !io.scalar(lease) || !io.token(checkpoint_version) || !io.scalar(edit_generation) ||
-        !io.scalar(original.width) || !io.scalar(original.height) ||
-        !io.scalar(flags) || flags > 31 || !io.scalar(resize.size.width) || !io.scalar(resize.size.height) ||
-        !io.scalar(src.left) || !io.scalar(src.top) || !io.scalar(src.right) || !io.scalar(src.bottom) ||
-        !io.scalar(crop.x) || !io.scalar(crop.y) || !io.scalar(crop.size.width) || !io.scalar(crop.size.height) ||
+        !io.scalar(original.width) || !io.scalar(original.height) || !frame.transfer(io) ||
         (comparison && !transfer_comparison(io)) || (is_sheet && !transfer_sheet(io)) ||
         (history && (!previous.filesystem || !undo.transfer(io))) || !io.finish()) return false;
     if (reading) {
         if (previous.filesystem) target.version = previous;
         folder = parent_path(target.path);
-        t = {bool(flags & 1), bool(flags & 2), bool(flags & 4)};
-        if (flags & 8) frame.crop = crop;
-        resize.nearest = flags & 16;
     }
     if (recipe) return frame.valid(original);
     auto leaf = temporary.substr(temporary.rfind('/') + 1);
@@ -1009,6 +1015,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             confirm_->present("Clear saved collection?", "Forget the saved list and view. Images stay on disk.",
                               "Clear", [this] { save_collection(true); });
     });
+    button("Presets…", [this] { choose_presets(); });
     button("Batch PNG", [this] { choose_batch(); });
     button("Sheet PNG", [this] { choose_sheet(); });
     button("PNG log", [this] {
@@ -1419,6 +1426,32 @@ public:
 };
 } // namespace
 
+ImageViewerWindow::Frame ImageViewerWindow::Preset::resolve(PngSize source) const {
+    // Full-source sampling follows the input. Explicit crops keep absolute
+    // coordinates; never clip or stretch a crop that falls outside the input.
+    auto result = frame;
+    if (frame.resize.source == SourceWindow::full(reference)) {
+        result.resize.source = SourceWindow::full(source);
+        if (frame.resize.size == reference) result.resize.size = source;
+    }
+    return result;
+}
+
+static const char *orientation_name(Orientation t) {
+    const char *operations[] = {"No rotation", "Transpose", "Flip X", "90° CW",
+                                "Flip Y", "90° CCW", "180°", "Transpose + flip X/Y"};
+    return operations[t.transpose | (t.flip_x << 1) | (t.flip_y << 2)];
+}
+
+std::string ImageViewerWindow::Preset::description() const {
+    std::string text = orientation_name(frame.transform);
+    if (frame.cropped(reference)) text += " · fixed crop";
+    if (frame.resize == Frame::original(reference).resize) return text + " · native scale";
+    auto size = frame.resize.size.oriented(frame.transform);
+    return text + " · grid " + std::to_string(size.width) + "×" + std::to_string(size.height) +
+           (frame.resize.nearest ? " · nearest" : " · smooth");
+}
+
 // The batch owns a separate decoder generation and publication lock. The main
 // window can navigate or edit without changing the frozen selection or pixels.
 struct ImageViewerWindow::BatchWindow final : Window {
@@ -1453,9 +1486,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
 
         std::string description() const {
-            const char *operations[] = {"No rotation", "Transpose", "Flip X", "90° CW",
-                                        "Flip Y", "90° CCW", "180°", "Transpose + flip X/Y"};
-            std::string text = operations[transform.transpose | (transform.flip_x << 1) | (transform.flip_y << 2)];
+            std::string text = orientation_name(transform);
             if (window == SourceWindow::full(reference)) return text + " · full image";
             auto percent = [](int64_t value, int side) {
                 auto n = (value * 10000 + side * SourceWindow::unit / 2) / (side * SourceWindow::unit);
@@ -1466,14 +1497,24 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
     };
     std::optional<Recipe> recipe;
-    PngRegion crop_for(PngSize image) const {
-        return recipe ? recipe->crop(image) : PngRegion{0, 0, image};
+    const std::optional<Preset> requested;
+    std::optional<Preset> preset;
+    Frame output_frame(PngSize image) const {
+        if (!image.valid()) return {};
+        if (preset) return preset->resolve(image);
+        auto frame = Frame::original(image);
+        auto crop = recipe ? recipe->crop(image) : PngRegion{0, 0, image};
+        if (!crop.fits(image)) return {};
+        if (recipe) frame.transform = recipe->transform;
+        auto size = crop.size.fit_inside(longest);
+        if (!(size == crop.size))
+            frame.resize = {size, nearest, frame.resize.source.subset(crop, image)};
+        else if (!(crop.size == image)) frame.crop = crop;
+        return frame;
     }
     PngSize output_size(PngSize image) const {
-        if (!image.valid()) return {};
-        auto crop = crop_for(image);
-        if (!crop.fits(image)) return {};
-        return crop.size.oriented(recipe ? recipe->transform : Orientation{}).fit_inside(longest);
+        auto frame = output_frame(image);
+        return frame.valid(image) ? frame.region().size : PngSize{};
     }
     struct Row {
         enum State : uint8_t { Unpublished, Staged, Sync, Saved } state{};
@@ -1528,8 +1569,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<Button> retry = std::make_shared<Button>("Retry selected");
     std::unique_ptr<Worker> worker = std::make_unique<Worker>();
 
-    BatchWindow(ImageViewerWindow &viewer, Files files, const std::string &initial, int selected)
-        : Window({ui_px(704), ui_px(566)}, "Batch PNG"), owner(viewer), initial_selection(selected), choices(std::move(files)) {
+    BatchWindow(ImageViewerWindow &viewer, Files files, const std::string &initial, int selected, std::optional<Preset> chosen)
+        : Window({ui_px(704), ui_px(566)}, "Batch PNG"), requested(chosen), preset(chosen),
+          owner(viewer), initial_selection(selected), choices(std::move(files)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
@@ -1686,9 +1728,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         list->set_enabled(!active);
         const bool editable = !active && !preview && !blocked;
         destination->set_enabled(editable && !started);
-        limit->set_enabled(editable && !started);
-        pixels->set_enabled(editable && !started);
-        edits->set_enabled(editable && !started);
+        limit->set_enabled(editable && !started && !preset);
+        pixels->set_enabled(editable && !started && !preset);
+        edits->set_enabled(editable && !started && !preset);
         copies->set_enabled(editable);
         cancel->set_text(active ? "Cancel" : "Close");
         back->set_enabled(!active && !blocked && (!started || preview));
@@ -1699,6 +1741,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         update();
     }
     void describe_mode() {
+        if (preset) return parameters->set_text("Preset · " + preset->description());
         parameters->set_text(edits->is_checked() ? "Preview captures the current image’s applied crop, rotation and flips." :
                                                   "Disk originals · no manual crop, rotation or flips");
     }
@@ -1713,7 +1756,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         list->set_multiple(true);
         list->set_entries(std::move(items));
         list->set_selected(selected);
-        message->set_text("Ctrl / Shift to select. Max edge applies after cropping.");
+        message->set_text(preset ? "Ctrl / Shift to select. Images outside the crop bounds will be skipped." :
+                                   "Ctrl / Shift to select. Max edge applies after cropping.");
         controls();
     }
     void submit(std::shared_ptr<Export> job) {
@@ -1879,12 +1923,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
     bool transfer(std::string &bytes, bool reading) {
         BatchExportJournal::Codec io{bytes, reading};
         constexpr uint32_t spb1 = 0x31425053, spb2 = 0x32425053, spb3 = 0x33425053;
-        uint32_t magic = spb3, count = rows.size();
+        constexpr uint32_t spb4 = 0x34425053; // Full preset, independent of the account catalog.
+        uint32_t magic = preset ? spb4 : spb3, count = rows.size();
         uint8_t flags = keep | (nearest << 1) | (recipe.has_value() << 2);
-        if (!io.scalar(magic) || (magic != spb1 && magic != spb2 && magic != spb3) || !io.scalar(count) || !count || count > 4096 ||
+        if (!io.scalar(magic) || (magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4) || !io.scalar(count) || !count || count > 4096 ||
             !io.scalar(flags) || flags > (magic == spb3 ? 7 : 3) || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
             !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
         if (reading) {
+            preset.reset();
+            if (magic == spb4) preset.emplace();
             recipe.reset();
             if (flags & 4) recipe.emplace();
             keep = flags & 1;
@@ -1892,6 +1939,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             sources = std::make_shared<Files>(count);
             rows.resize(count);
         }
+        if (preset && (longest || !preset->transfer(io) || nearest != preset->frame.resize.nearest)) return false;
         if (recipe && !recipe->transfer(io)) return false;
         std::set<std::string> names;
         for (size_t i = 0; i < count; ++i) {
@@ -1904,13 +1952,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 !io.scalar(row.state) || row.state > Row::Saved || !io.path(row.temporary) || !io.token(row.staged) ||
                 !io.scalar(row.proof.length) || !io.scalar(row.proof.checksum)) return false;
             if (magic != spb1 && (!io.scalar(row.failure) || row.failure > Failure::Unsynced)) return false;
-            if (magic == spb3) {
+            if (magic == spb3 || magic == spb4) {
                 if (!io.scalar(row.source.width) || !io.scalar(row.source.height)) return false;
                 // Legacy stages have a proof but no measured dimensions.
                 if (!(row.source == PngSize{})) {
                     auto size = output_size(row.source);
                     if (!size.valid() || (row.state != Row::Unpublished && uint64_t(row.proof.length) > size.png_bound())) return false;
-                } else if (recipe && row.state != Row::Unpublished) return false;
+                } else if ((recipe || preset) && row.state != Row::Unpublished) return false;
             }
             if (!row.path.empty() && (parent_path(row.path) != folder || row.path.size() < 5 ||
                 row.path.compare(row.path.size() - 4, 4, ".png") || !names.insert(row.path).second ||
@@ -1943,9 +1991,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     return message->set_text("Use a maximum edge of 1–16384 pixels");
             }
             if (!longest && !limit->text().empty()) return message->set_text("Leave blank for original size");
-            nearest = pixels->is_checked();
+            nearest = preset ? preset->frame.resize.nearest : pixels->is_checked();
             recipe.reset();
-            if (edits->is_checked()) {
+            if (!preset && edits->is_checked()) {
                 if (!owner.current_ || owner.loading_ || owner.pasting_ || owner.transforming() || owner.cropping_)
                     return message->set_text("Open an image and finish applying edits before previewing.");
                 auto frame = owner.painted_.frame();
@@ -2067,7 +2115,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (!result.valid() || (row.source.valid() && !(row.source == size))) {
                 row.ready = false;
                 row.conflict = row.source.valid();
-                row.result = row.conflict ? "Source dimensions changed" : "Unsupported crop or dimensions";
+                row.result = row.conflict ? "Source dimensions changed" : "Skipped: incompatible crop or dimensions";
                 continue;
             }
             row.source = size;
@@ -2145,25 +2193,17 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
         auto source = doc.original.oriented_size();
         if (!(source == rows[cursor].source)) return EAGAIN;
-        auto result = output_size(source);
-        if (!result.valid()) return EINVAL;
-        auto transform = recipe ? recipe->transform : Orientation{};
-        auto crop = crop_for(source);
-        auto size = result.oriented(transform.inverse());
-        if (!(size == crop.size)) {
-            ImagePixels scaled;
-            if (int error = resample(doc.original, size, nearest, scaled, engine.generation, input.generation,
-                                     SourceWindow::full(source).subset(crop, source)))
+        output.frame = output_frame(source);
+        if (!output.frame.valid(source)) return EINVAL;
+        const auto &scale = output.frame.resize;
+        if (!(scale == Frame::original(source).resize)) {
+            auto scaled = std::make_shared<ImagePixels>();
+            if (int error = resample(doc.original, scale.size, scale.nearest, *scaled, engine.generation,
+                                     input.generation, scale.source))
                 return error;
-            doc.original = std::move(scaled);
-            output.frame = Frame::original(size);
-        } else {
-            output.frame = Frame::original(source);
-            if (!(crop.size == source)) output.frame.crop = crop;
+            output.resized = std::move(scaled);
         }
         output.document = input.document;
-        output.frame.transform = transform;
-        if (!(output.frame.region().size == result)) return EINVAL;
         output.target = {rows[cursor].path, parent, std::nullopt};
         output.before_publish = [this, &output] {
             auto &row = rows[cursor];
@@ -2219,6 +2259,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 rows.clear();
                 sources.reset();
                 recipe.reset();
+                preset = requested;
+                if (preset) {
+                    limit->set_text("");
+                    pixels->set_checked(preset->frame.resize.nearest);
+                }
                 edits->set_checked(false);
                 started = recorded = false;
                 progress->set_value(0);
@@ -2232,7 +2277,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             pixels->set_checked(nearest);
             edits->set_checked(recipe.has_value());
             copies->set_checked(keep);
-            return report(false);
+            report(false);
+            if (requested) message->set_text("Saved batch loaded. Forget its record to start with the selected preset.");
+            return;
         }
         if (operation == Operation::Begin) {
             recorded = started = running = true;
@@ -2249,6 +2296,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             return report(false);
         }
         job->document.reset();
+        job->resized.reset();
         job->batch_step = {};
         auto &row = rows[cursor];
         row.ready = false;
@@ -2825,7 +2873,186 @@ void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, size_t ac
     picker_->show();
 } catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for contact sheet"); }
 
-void ImageViewerWindow::choose_batch() try {
+struct ImageViewerWindow::PresetWindow final : Window {
+    using Catalog = std::vector<std::pair<std::string, Preset>>;
+    using Profile = ProfileIO::ProfileFile;
+    ImageViewerWindow &owner;
+    const uint64_t ticket;
+    const Preset current;
+    const std::string profile = "szpontview-presets-" + std::to_string(getuid());
+    Catalog catalog;
+    std::string base;
+    std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
+    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+    std::shared_ptr<Label> message = std::make_shared<Label>();
+    std::shared_ptr<Button> apply = std::make_shared<Button>("Apply to image");
+    std::shared_ptr<Button> batch = std::make_shared<Button>("Batch PNG…");
+    std::shared_ptr<Button> save = std::make_shared<Button>("Save current edits");
+    std::shared_ptr<Button> remove = std::make_shared<Button>("Delete");
+    std::string confirmation;
+
+    static bool valid_name(const std::string &s) {
+        return !s.empty() && s.size() <= 64 && s.front() != ' ' && s.back() != ' ' &&
+               std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32 || c == 127 || c == '/'; });
+    }
+    static bool transfer(Catalog &items, std::string &bytes, bool reading) {
+        BatchExportJournal::Codec io{bytes, reading};
+        uint32_t magic = 0x31545653, count = items.size(); // SVT1
+        if (!io.scalar(magic) || magic != 0x31545653 || !io.scalar(count) || count > 128) return false;
+        if (reading) items.resize(count);
+        std::set<std::string> names;
+        for (auto &[key, preset] : items)
+            if (!io.text(key, 64) || !valid_name(key) || !names.insert(key).second || !preset.transfer(io)) return false;
+        return io.finish();
+    }
+    static bool snapshot(Profile &file, bool writing, std::string &bytes) {
+        auto state = file.open_locked(writing);
+        if (state == ProfileRead::Loaded) state = file.snapshot([&](int fd, const std::string &) {
+            return BatchExportJournal::read_bytes(fd, bytes, 32768);
+        });
+        return state == ProfileRead::Loaded || state == ProfileRead::Missing;
+    }
+    bool unchanged() {
+        if (ticket == owner.worker_ticket() && owner.current_ && !owner.loading_ && !owner.pasting_ &&
+            !owner.exporting_ && !owner.comparison_ && !owner.cropping_ && !owner.transforming() &&
+            !owner.confirm_->is_visible() && owner.painted_.frame() == current.frame) return true;
+        message->set_text("Image changed or busy. Reopen Presets.");
+        return false;
+    }
+    void change(bool erase) try {
+        if (!unchanged()) return;
+        auto key = name->text();
+        if (!valid_name(key)) return message->set_text("Use 1–64 bytes, no slash, control characters or outer spaces.");
+        auto next = catalog;
+        auto found = std::find_if(next.begin(), next.end(), [&](const auto &item) { return item.first == key; });
+        if (found == next.end()) {
+            if (erase) return message->set_text("Select the preset to delete.");
+            if (next.size() >= 128) return message->set_text("Delete a preset first (128 maximum).");
+            next.emplace_back(key, current);
+        } else {
+            auto action = (erase ? "Delete " : "Replace ") + key;
+            if (confirmation != action) {
+                confirmation = action;
+                return message->set_text(action + "? Click again to confirm.");
+            }
+            if (erase) next.erase(found);
+            else found->second = current;
+        }
+        confirmation.clear();
+        Profile file(profile);
+        std::string actual, bytes, error;
+        if (!snapshot(file, true, actual) || actual != base)
+            return message->set_text("Preset file changed or unavailable. Reopen Presets.");
+        if (!transfer(next, bytes, false)) return message->set_text("Invalid preset data.");
+        auto result = file.publish([&](FILE *out) {
+            return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+        }, {}, error, [&](int fd, const std::string &) {
+            std::string check;
+            return BatchExportJournal::read_bytes(fd, check, 32768) && check == bytes;
+        });
+        if (result != ProfileSave::Saved) return message->set_text(result == ProfileSave::PublishedUnsynced ?
+            "Published; sync unconfirmed. Reopen Presets." : "Cannot confirm save. Reopen Presets.");
+        catalog = std::move(next);
+        base = std::move(bytes);
+        refresh(erase ? "" : key);
+        message->set_text(erase ? "Preset deleted." : "Preset saved for this account.");
+    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to save presets."); }
+
+    void select(int index) {
+        confirmation.clear();
+        bool selected = index >= 0 && size_t(index) < catalog.size();
+        name->set_text(selected ? catalog[index].first : "");
+        remove->set_enabled(selected);
+        batch->set_enabled(selected);
+        apply->set_enabled(selected && catalog[index].second.resolve(current.reference).valid(current.reference));
+        message->set_text("Apply replaces the current edits in one undo step. Batch uses disk originals.");
+    }
+    void refresh(const std::string &key) {
+        std::vector<ListEntry> entries;
+        int selected = -1;
+        for (auto &[title, preset] : catalog) {
+            if (title == key) selected = entries.size();
+            auto frame = preset.resolve(current.reference);
+            std::string result = "Crop outside current image";
+            if (frame.valid(current.reference)) {
+                auto size = frame.region().size;
+                result = std::to_string(size.width) + "×" + std::to_string(size.height) + " px";
+            }
+            entries.push_back({result + "   " + title, preset.description(), {}});
+        }
+        list->set_entries(std::move(entries));
+        list->set_selected(selected);
+        select(selected);
+    }
+    void use(bool collection) {
+        int i = list->selected();
+        if (i < 0 || size_t(i) >= catalog.size() || !unchanged()) return;
+        auto preset = catalog[i].second;
+        if (collection && owner.batch_window_ && owner.batch_window_->is_visible())
+            return message->set_text("Close the active Batch PNG window before starting another batch.");
+        auto next = preset.resolve(current.reference);
+        if (!collection && !next.valid(current.reference)) return message->set_text("Crop outside image.");
+        close();
+        if (collection) return owner.choose_batch(preset);
+        if (next == current.frame) return;
+        owner.view_.history.push(next);
+        owner.view_.fit = true;
+        owner.view_.pan_x = owner.view_.pan_y = 0;
+        owner.is_dragging_ = false;
+        owner.notice_.clear();
+        owner.status_.clear();
+        owner.request_render();
+        owner.update();
+    }
+    explicit PresetWindow(ImageViewerWindow &viewer)
+        : Window({ui_px(640), ui_px(394)}, "Transform presets"), owner(viewer), ticket(viewer.worker_ticket()),
+          current{viewer.current_->original.oriented_size(), viewer.painted_.frame()} {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
+            add_child(widget);
+            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+        };
+        place(std::make_shared<Label>("Current: " + current.description()), 14, 6, 612);
+        place(std::make_shared<Label>("Name"), 14, 44, 58);
+        place(name, 74, 44, 256);
+        place(save, 340, 44, 182);
+        place(remove, 532, 44, 94);
+        place(list, 14, 86, 612, 206);
+        place(message, 14, 298, 612);
+        place(batch, 14, 344, 156);
+        auto cancel = std::make_shared<Button>("Close");
+        place(cancel, 336, 344, 110);
+        place(apply, 456, 344, 170);
+        cancel->on_click.connect([this] { close(); });
+        save->on_click.connect([this] { change(false); });
+        remove->on_click.connect([this] { change(true); });
+        apply->on_click.connect([this] { use(false); });
+        batch->on_click.connect([this] { use(true); });
+        name->on_text_changed.connect([this](const auto &) { confirmation.clear(); });
+        list->on_selected.connect([this](int i) { select(i); });
+        Profile file(profile);
+        if (!snapshot(file, false, base) || (!base.empty() && !transfer(catalog, base, true))) {
+            catalog.clear();
+            select(-1);
+            save->set_enabled(false);
+            message->set_text("Cannot read private presets. File left intact.");
+            return;
+        }
+        refresh("");
+        set_focused_widget(name.get());
+    }
+};
+
+void ImageViewerWindow::choose_presets() try {
+    stop_slides();
+    if (refresh_blocked() || !worker_available()) return;
+    if (!current_) return (void)fail("Presets", "Open an image first");
+    // Share the resize dialog's edit and navigation guards.
+    resize_options_ = std::make_shared<PresetWindow>(*this);
+    resize_options_->show();
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for presets"); }
+
+void ImageViewerWindow::choose_batch(std::optional<Preset> preset) try {
     stop_slides();
     if (refresh_blocked() || worker_->stopping || (batch_window_ && batch_window_->is_visible())) return;
     Files files;
@@ -2848,7 +3075,7 @@ void ImageViewerWindow::choose_batch() try {
     }
     auto destination = directory_;
     if (destination.empty() && size_t(selected) < files.size()) destination = parent_path(files[selected].path);
-    batch_window_ = std::make_shared<BatchWindow>(*this, std::move(files), destination, selected);
+    batch_window_ = std::make_shared<BatchWindow>(*this, std::move(files), destination, selected, preset);
     batch_window_->show();
 } catch (const std::bad_alloc &) {
     fail(current_file_, "Not enough memory for batch export");

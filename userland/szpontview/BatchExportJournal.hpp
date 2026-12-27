@@ -32,9 +32,10 @@ class BatchExportJournal {
         file_version_t current{};
         return !szpont_lversion(lock_path.c_str(), &current) && exact(current, guard);
     }
-    static bool read_bytes(int fd, std::string &data) {
+public:
+    static bool read_bytes(int fd, std::string &data, size_t limit = maximum) {
         struct stat st{};
-        if (!owned(fd, st) || st.st_size < 8 || st.st_size > off_t(maximum)) return false;
+        if (!owned(fd, st) || st.st_size < 8 || st.st_size > off_t(limit)) return false;
         data.resize(st.st_size);
         for (size_t at = 0; at < data.size();) {
             auto n = read(fd, data.data() + at, data.size() - at);
@@ -44,6 +45,7 @@ class BatchExportJournal {
         }
         return true;
     }
+private:
     bool matches(Profile &file) const {
         using SzpontUI::ProfileRead;
         if (!attached() || file.open_locked(true) != ProfileRead::Loaded) return false;
@@ -167,7 +169,7 @@ public:
         bool token(file_version_t &v) {
             return scalar(v.filesystem) && scalar(v.inode) && scalar(v.generation) && scalar(v.changes);
         }
-        bool path(std::string &s, size_t limit = 255) {
+        bool text(std::string &s, size_t limit) {
             uint32_t n = s.size();
             if (!scalar(n) || n > limit) return false;
             if (reading) {
@@ -175,7 +177,10 @@ public:
                 s.assign(bytes, offset, n);
                 offset += n;
             } else bytes += s;
-            return s.empty() || (s.front() == '/' && s.find('\0') == std::string::npos);
+            return s.find('\0') == std::string::npos;
+        }
+        bool path(std::string &s, size_t limit = 255) {
+            return text(s, limit) && (s.empty() || s.front() == '/');
         }
         bool finish() {
             uint32_t crc = crc32(0, reinterpret_cast<const Bytef *>(bytes.data()), reading ? offset : bytes.size());

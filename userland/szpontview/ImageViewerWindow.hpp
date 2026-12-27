@@ -218,6 +218,7 @@ private:
         Orientation transform;
         std::optional<PngRegion> crop;
         static Frame original(PngSize size) { return {{size, false, SourceWindow::full(size)}, {}, {}}; }
+        template<class Codec> bool transfer(Codec &io);
         bool valid(PngSize original) const {
             return resize.source.fits(original) && resize.size.valid() && (!crop || crop->fits(resize.size));
         }
@@ -229,6 +230,18 @@ private:
             return resize == other.resize && transform == other.transform && crop == other.crop;
         }
     };
+    struct Preset {
+        PngSize reference;
+        Frame frame;
+        Frame resolve(PngSize source) const;
+        std::string description() const;
+        template<class Codec> bool transfer(Codec &io) {
+            return io.scalar(reference.width) && io.scalar(reference.height) &&
+                   frame.transfer(io) && frame.valid(reference);
+        }
+    };
+    struct PresetWindow;
+    void choose_presets();
     struct Recovery;
     struct View;
     struct Document {
@@ -358,7 +371,7 @@ private:
     struct BatchWindow;
     std::shared_ptr<SzpontUI::Window> batch_window_;
     std::vector<std::shared_ptr<ImageViewerWindow>> result_windows_;
-    void choose_batch();
+    void choose_batch(std::optional<Preset> preset = {});
     std::shared_ptr<Export> exporting_;
     std::shared_ptr<Export> pending_sync_;
     uint64_t edit_generation_{};
