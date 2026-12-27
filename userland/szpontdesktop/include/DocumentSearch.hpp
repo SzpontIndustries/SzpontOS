@@ -1,5 +1,6 @@
 #pragma once
 
+#include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <map>
 #include <memory>
 #include <pthread.h>
+#include <set>
 #include <string>
 #include <string_view>
 #include <sys/eventfd.h>
@@ -22,6 +24,8 @@
 namespace SzpontDesktop {
 
 std::u32string search_key(std::string_view text);
+
+enum class DocumentScope { Both, Standard, Bookmarks };
 
 // A job owns its wakeup descriptor and never refers back to the popup. Only
 // the worker writes results; the UI reads them after acquiring done.
@@ -53,8 +57,9 @@ public:
 
     ~DocumentSearch() { if (fd >= 0) close(fd); }
 
-    static std::shared_ptr<DocumentSearch> start(std::u32string query) {
+    static std::shared_ptr<DocumentSearch> start(std::u32string query, DocumentScope scope) {
         auto job = std::make_shared<DocumentSearch>();
+        job->scope_ = scope;
         job->query_ = std::move(query);
         pthread_attr_t attr;
         if (job->fd < 0 || pthread_attr_init(&attr)) return {};
@@ -69,6 +74,7 @@ public:
     }
 
 private:
+    DocumentScope scope_{};
     std::u32string query_;
 
     static void *run(void *arg) {
@@ -125,6 +131,7 @@ private:
                 return std::tie(a.key, a.directory, a.name) < std::tie(b.key, b.directory, b.name);
             });
         constexpr size_t limit = 50;
+        if (at != results.end() && at->directory == dir && at->name == name) return;
         if (results.size() == limit && at == results.end()) return;
         auto path = match.path();
         if (access(path.c_str(), R_OK) || szpont_lversion(path.c_str(), &match.version) ||
@@ -133,39 +140,79 @@ private:
         if (results.size() > limit) results.pop_back();
     }
 
-    void scan() {
-        const char *env = getenv("HOME");
-        if (!env || *env != '/') { failed = true; return; }
-        std::string home = env;
-        while (home.size() > 1 && home.back() == '/') home.pop_back();
+    using Paths = std::set<std::string>;
+
+    static bool load_bookmarks(int fd, Paths &paths) {
+        constexpr size_t limit = 128;
+        struct stat st{};
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+            st.st_size < 0 || size_t(st.st_size) > limit * 256) return false;
+        std::string data(st.st_size, '\0');
+        for (size_t pos = 0; pos < data.size();) {
+            auto n = read(fd, data.data() + pos, data.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            pos += n;
+        }
+        if (data.find_first_of("\r\0", 0, 2) != data.npos) return false;
+        for (size_t pos = 0; pos < data.size();) {
+            auto end = data.find('\n', pos);
+            if (end == data.npos || end - pos >= 256 || data[pos] != '/' ||
+                paths.size() == limit || !paths.emplace(data, pos, end - pos).second) return false;
+            pos = end + 1;
+        }
+        return true;
+    }
+
+    static void add_root(Paths &roots, std::string path) {
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
+        if (path.size() <= 1 || path.front() != '/' || path.find("/.") != path.npos ||
+            (path + '/').find("/Trash/") != path.npos) return;
+        roots.insert(std::move(path));
+    }
+
+    void standard_roots(Paths &roots, const std::string &home) {
         Roots dirs{{"DOCUMENTS", "Documents"}, {"DESKTOP", "Desktop"}, {"DOWNLOAD", "Downloads"},
                    {"PICTURES", "Pictures"}, {"MUSIC", "Music"}, {"VIDEOS", "Videos"},
                    {"PUBLICSHARE", "Public"}, {"TEMPLATES", "Templates"}};
         read_dirs(dirs, "/etc/xdg/user-dirs.defaults", false);
-        env = getenv("XDG_CONFIG_HOME");
+        auto env = getenv("XDG_CONFIG_HOME");
         read_dirs(dirs, (env && *env == '/' ? std::string(env) : home + "/.config") + "/user-dirs.dirs", true);
 
         // HOME itself contributes loose files only. A disabled XDG directory
         // ($HOME/) must not turn into a recursive scan of the entire account.
-        std::vector<std::string> pending;
+        add_root(roots, home);
         for (auto &[type, root] : dirs) {
             if (root.empty()) continue;
             if (root == "$HOME" || root.find("$HOME/") == 0) root.replace(0, 5, home);
             else if (root == "${HOME}" || root.find("${HOME}/") == 0) root.replace(0, 7, home);
             else if (root.front() != '/') root = home + '/' + root;
-            while (root.size() > 1 && root.back() == '/') root.pop_back();
             if (root.find("//") == 0) root.erase(0, 1);
-            if (root == home || root == "/" || root.find("/.") != root.npos ||
-                (root + '/').find("/Trash/") != root.npos) continue;
-            bool nested = false;
-            for (auto &other : pending) if ((root + '/').find(other + '/') == 0) nested = true;
-            if (nested) continue;
-            pending.erase(std::remove_if(pending.begin(), pending.end(), [&](const auto &other) {
-                return other.find(root + '/') == 0;
-            }), pending.end());
-            pending.push_back(root);
+            add_root(roots, std::move(root));
         }
-        if (home != "/") pending.push_back(home);
+    }
+
+    void scan() {
+        auto env = getenv("HOME");
+        std::string home = env && *env == '/' ? env : "";
+        while (home.size() > 1 && home.back() == '/') home.pop_back();
+        Paths roots;
+        if (scope_ != DocumentScope::Bookmarks) {
+            if (home.empty()) partial = true;
+            else standard_roots(roots, home);
+        }
+        if (!cancelled && scope_ != DocumentScope::Standard) {
+            using namespace SzpontUI;
+            ProfileRead state;
+            auto pins = ProfileIO::read_profile<Paths>("bookmarks-" + std::to_string(geteuid()),
+                                                       {}, load_bookmarks, &state);
+            if (state != ProfileRead::Loaded && state != ProfileRead::Missing) partial = true;
+            for (const auto &pin : pins) add_root(roots, pin);
+        }
+        if (roots.empty() && partial) { failed = true; return; }
+        // Schedule each explicit root once, even when its parent cannot be listed.
+        // Recursive traversal stops at these boundaries, including loose-file HOME.
+        std::vector<std::string> pending(roots.begin(), roots.end());
         size_t budget = 100000;
         while (!cancelled && !pending.empty()) {
             auto dir = std::move(pending.back());
@@ -187,7 +234,7 @@ private:
                 if (path.size() >= 256) { partial = true; continue; }
                 if (lstat(path.c_str(), &st)) continue;
                 if (S_ISREG(st.st_mode)) consider(dir, name, st);
-                else if (S_ISDIR(st.st_mode) && dir != home) {
+                else if (S_ISDIR(st.st_mode) && dir != home && !roots.count(path)) {
                     if (pending.size() < 2048) pending.push_back(std::move(path));
                     else partial = true;
                 }

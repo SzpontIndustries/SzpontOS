@@ -839,9 +839,27 @@ void PanelWindow::GroupMenu::on_paint(Painter &painter) {
     painter.pop_clip();
 }
 
+static std::string scope_profile() {
+    return "launcher-scope-" + std::to_string(geteuid());
+}
+
+static bool load_scope(int fd, DocumentScope &scope) {
+    struct stat st{};
+    ProfileIO::Entries entries;
+    if (fstat(fd, &st) || st.st_uid != geteuid() || !ProfileIO::read_ini(fd, entries)) return false;
+    auto &value = entries["scope"];
+    if (value == "standard") scope = DocumentScope::Standard;
+    else if (value == "bookmarks") scope = DocumentScope::Bookmarks;
+    else if (value == "both") scope = DocumentScope::Both;
+    else return false;
+    return true;
+}
+
 LauncherWindow::LauncherWindow(AppCatalog apps)
     : Window({480, 520}, shell_text("Applications", "Aplikacje")), history_(std::make_shared<Button>()),
-      remove_(std::make_shared<Button>()), mode_(std::make_shared<Button>()), apps_(std::move(apps)),
+      remove_(std::make_shared<Button>()), mode_(std::make_shared<Button>()), scope_button_(std::make_shared<Button>()),
+      scope_(ProfileIO::read_profile<DocumentScope>(scope_profile(), DocumentScope::Both, load_scope)),
+      apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
       search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
     rebuild_index();
@@ -849,6 +867,8 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     set_visible(false);
     add_child(search_);
     add_child(mode_);
+    add_child(scope_button_);
+    scope_button_->on_click.connect([this] { cycle_scope(); });
     add_child(history_);
     add_child(remove_);
     history_->on_click.connect([this] { toggle_recent(); });
@@ -889,7 +909,24 @@ void LauncherWindow::toggle_files() {
     if (!action_app_.empty()) return;
     recent_ = false;
     files_ = !files_;
+    layout_controls();
     set_title(files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
+    filter();
+    search_->set_focus();
+}
+
+void LauncherWindow::cycle_scope() {
+    if (!files_) return;
+    scope_ = scope_ == DocumentScope::Both ? DocumentScope::Standard :
+             scope_ == DocumentScope::Standard ? DocumentScope::Bookmarks : DocumentScope::Both;
+    const char *value = scope_ == DocumentScope::Standard ? "standard" :
+                        scope_ == DocumentScope::Bookmarks ? "bookmarks" : "both";
+    std::string error;
+    auto published = scope_;
+    auto status = ProfileIO::update_profile(scope_profile(), published, load_scope,
+        [](DocumentScope) { return ProfileSave::Saved; },
+        [value](FILE *out) { return fprintf(out, "scope=%s\n", value) >= 0; }, error);
+    scope_unsaved_ = status != ProfileSave::Saved;
     filter();
     search_->set_focus();
 }
@@ -897,6 +934,7 @@ void LauncherWindow::toggle_files() {
 void LauncherWindow::toggle_recent() {
     if (!action_app_.empty()) return;
     files_ = false;
+    layout_controls();
     recent_ = !recent_;
     set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") : shell_text("Applications", "Aplikacje"));
     filter();
@@ -942,7 +980,7 @@ void LauncherWindow::find_documents(std::u32string query) {
     if (!query.empty()) {
         debounce_ = Application::instance()->set_timeout(140, [this, query = std::move(query)] {
             debounce_ = 0;
-            documents_ = DocumentSearch::start(query);
+            documents_ = DocumentSearch::start(query, scope_);
             if (documents_) Application::instance()->watch_fd(documents_->fd, [this] { finish_search(); });
             else { search_failed_ = true; update(); }
         });
@@ -1091,6 +1129,7 @@ void LauncherWindow::update_button() {
     history_->set_text(recent_ ? shell_text("Apps (F7)", "Aplikacje (F7)") : shell_text("Recent (F7)", "Ostatnie (F7)"));
     search_->set_visible(!recent_);
     remove_->set_visible(recent_);
+    scope_button_->set_visible(files_);
     mode_->set_enabled(!showing);
     mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
     search_->set_placeholder(files_ ? shell_text("Search files", "Szukaj plików") : shell_text("Search applications", "Szukaj aplikacji"));
@@ -1102,6 +1141,12 @@ void LauncherWindow::update_button() {
         return;
     }
     if (files_) {
+        std::string label = scope_ == DocumentScope::Standard ? shell_text("Standard folders", "Katalogi standardowe") :
+                            scope_ == DocumentScope::Bookmarks ? shell_text("Bookmarks", "Zakładki") :
+                            shell_text("Standard folders + bookmarks", "Katalogi standardowe + zakładki");
+        label += " (F8)";
+        if (scope_unsaved_) label += shell_text(" — not saved", " — nie zapisano");
+        scope_button_->set_text(label);
         actions_->set_text(shell_text("Folder (F10)", "Folder (F10)"));
         actions_->set_enabled(index >= 0);
         return;
@@ -1176,6 +1221,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
     int h = std::min(area.height - ui_px(16), ui_px(475));
     if (w <= 0 || h <= 0) return;
     resize({w, h});
+    layout_controls();
     int x = anchor_center_x >= 0
                 ? std::clamp(anchor_center_x - w / 2, area.x + ui_px(12), area.right() - w - ui_px(12))
                 : area.x + ui_px(12);
@@ -1206,6 +1252,10 @@ void LauncherWindow::dismiss() {
 
 void LauncherWindow::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
+    layout_controls();
+}
+
+void LauncherWindow::layout_controls() {
     int pad = ui_px(14), row = ThemeManager::instance().control_height();
     int button = std::min(width() / 2, std::max(ui_px(134), actions_->measure({}).width));
     int tab = std::min((width() - 3 * pad) / 2, ui_px(142));
@@ -1215,7 +1265,12 @@ void LauncherWindow::on_resize(ResizeEvent &event) {
     search_->set_bounds({pad, y, width() - 3 * pad - button, row});
     remove_->set_bounds(search_->bounds());
     actions_->set_bounds({width() - pad - button, y, button, row});
-    list_->set_bounds({pad, y + row + pad, width() - 2 * pad, height() - 2 * pad - y - row});
+    y += row + pad;
+    if (files_) {
+        scope_button_->set_bounds({pad, y, width() - 2 * pad, row});
+        y += row + pad;
+    }
+    list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, height() - pad - y)});
 }
 
 void LauncherWindow::on_paint(Painter &painter) {
@@ -1250,6 +1305,7 @@ void LauncherWindow::on_paint(Painter &painter) {
 void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();
+    else if (files_ && event.keysym() == XK_F8) cycle_scope();
     else if (recent_ && event.keysym() == XK_Delete) remove_recent(event.modifiers().ctrl);
     else if (event.keysym() == XK_F10 || event.keysym() == XK_Menu) toggle_actions();
     else if (event.keysym() == XK_Escape) { if (!back()) dismiss(); }

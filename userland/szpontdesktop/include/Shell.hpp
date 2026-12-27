@@ -149,6 +149,7 @@ private:
 };
 
 class DocumentSearch;
+enum class DocumentScope;
 class LauncherWindow final : public SzpontUI::Window {
 public:
     explicit LauncherWindow(AppCatalog apps);
@@ -178,6 +179,8 @@ private:
     std::string index_collation_;
     void rebuild_index();
     void toggle_files();
+    void cycle_scope();
+    void layout_controls();
     void toggle_recent();
     void remove_recent(bool all);
     bool recent_{};
@@ -190,7 +193,9 @@ private:
     bool files_{}, search_failed_{};
     SzpontUI::TimerId debounce_{};
     std::shared_ptr<DocumentSearch> documents_;
-    std::shared_ptr<SzpontUI::Button> mode_;
+    std::shared_ptr<SzpontUI::Button> mode_, scope_button_;
+    DocumentScope scope_{};
+    bool scope_unsaved_{};
     void filter(const std::string *restore_id = nullptr);
     void toggle_actions();
     void show_actions(const XdgApp &app, const std::string *restore_id = nullptr);
