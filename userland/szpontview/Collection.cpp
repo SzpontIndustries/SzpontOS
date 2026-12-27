@@ -40,10 +40,12 @@ bool valid_view(float zoom, double x, double y) {
     return zoom >= 1.0f / 16384 && zoom <= 10 && x >= -1000000 && x <= 1000000 &&
            y >= -1000000 && y <= 1000000;
 }
+bool exact(const file_version_t &a, const file_version_t &b);
 } // namespace
 
 // Store individual scalars, never struct stat padding, pixel buffers or edit history.
-bool ImageViewerWindow::Session::encode(std::string &data) const {
+bool ImageViewerWindow::Session::encode(std::string &data, const Files *selection) const {
+    const auto &files = selection ? *selection : this->files;
     if (files.size() > max_files || (!files.empty() && active >= files.size()) ||
         !valid_view(view.zoom, view.pan_x, view.pan_y)) return false;
     uint64_t nonce = lease;
@@ -124,75 +126,191 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
     return pos == end;
 }
 
-void ImageViewerWindow::read_profile(bool resume, bool startup) {
-    auto data = std::make_shared<std::string>();
-    auto session = std::make_shared<Session>();
-    dispatch([data, session, resume] {
-        ProfileRead state;
-        *data = ProfileIO::read_profile<std::string>(profile_name(), {}, load_bytes, &state);
-        if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
-        return resume && !data->empty() && !session->decode(*data) ? EINVAL : 0;
-    }, [this, data, session, resume, startup, ticket = worker_ticket()](int error) {
-        if (resume) profile_busy_ = false;
-        profile_known_ = !error || error == EINVAL;
-        profile_base_.swap(*data);
-        if (!resume || closing_ || !session_current(ticket) || refresh_blocked()) return;
+bool ImageViewerWindow::ProfileVersion::operator==(const ProfileVersion &other) const {
+    return exact(token, other.token) && bytes == other.bytes;
+}
+
+// Only the executor touches the profile. Keep the staged inode as well as the
+// serialized nonce: even a byte-for-byte replacement is a different version.
+int ImageViewerWindow::ProfileTask::run() {
+    const bool writing = action == Action::Save || action == Action::Clear;
+    if (writing && candidate->bytes.empty()) {
+        std::string bytes;
+        if (!session->encode(bytes, selection.get())) return EINVAL;
+        candidate->bytes.swap(bytes);
+    }
+    ProfileIO::ProfileFile file(profile_name());
+    auto state = file.open_locked(writing);
+    ProfileVersion observed;
+    bool synced = false;
+    if (state == ProfileRead::Loaded) {
+        state = file.snapshot([&](int fd, const std::string &path) {
+            if (fversion(fd, &observed.token) || !observed.token.filesystem || !load_bytes(fd, observed.bytes))
+                return false;
+            // snapshot checks the name and descriptor version again after the
+            // barrier, while the shared profile lock is still held.
+            if (action == Action::Sync && observed == *candidate) synced = sync_parent_directory(path);
+            return true;
+        });
+    }
+    if (state == ProfileRead::Conflict) return EEXIST;
+    if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
+    if (action == Action::Read) {
+        *candidate = std::move(observed);
+        return resume && state == ProfileRead::Loaded && !session->decode(candidate->bytes) ? EINVAL : 0;
+    }
+    if (action == Action::Sync) {
+        if (!(observed == *candidate)) return EEXIST;
+        return synced ? 0 : EIO;
+    }
+    if (action == Action::Verify) {
+        if (observed == *candidate) {
+            action = Action::Sync;
+            return EAGAIN;
+        }
+        if (!(observed == *base)) return EEXIST;
+        // Definitely not installed. Only an explicit retry may publish again.
+        action = clear ? Action::Clear : Action::Save;
+        return EIO;
+    }
+    if (!(observed == *base)) return EEXIST;
+    auto &bytes = candidate->bytes;
+    // If allocation fails after rename, retry through observation too.
+    action = Action::Verify;
+    auto result = file.publish([&](FILE *out) {
+        return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+    }, {}, message, [&](int fd, const std::string &) {
+        std::string staged;
+        return !fversion(fd, &candidate->token) && candidate->token.filesystem &&
+               load_bytes(fd, staged) && staged == bytes;
+    });
+    if (result == ProfileSave::Saved) return 0;
+    if (result == ProfileSave::Conflict) return EEXIST;
+    if (result == ProfileSave::Failed) {
+        action = clear ? Action::Clear : Action::Save;
+        return EIO;
+    }
+    if (result == ProfileSave::PublishedUnsynced) action = Action::Sync;
+    return EAGAIN;
+}
+
+void ImageViewerWindow::submit_profile(const std::shared_ptr<ProfileTask> &task) {
+    const bool busy = task->resume || task->action != ProfileTask::Action::Read;
+    task->generation = profile_generation_ + 1;
+    dispatch([task] { return task->run(); }, [this, task](int error) { finish_profile(task, error); });
+    ++profile_generation_;
+    profile_busy_ = busy;
+    update();
+}
+
+void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task, int error) {
+    using Action = ProfileTask::Action;
+    // The initial probe only establishes a baseline for explicit launches.
+    // A later Resume can be cancelled by navigation before it completes.
+    if (task->action == Action::Read && !task->resume) {
+        if (!error && !profile_base_) profile_base_ = task->candidate;
+        return;
+    }
+    if (task->generation != profile_generation_) return;
+    profile_busy_ = false;
+    update();
+    const bool current = session_current(task->ticket) && task->revision == worker_revision();
+    if (task->action == Action::Read) {
+        if (closing_ || !current || refresh_blocked()) return;
+        if (!error || error == EINVAL) profile_base_ = task->candidate;
         if (error) { fail("collection", error == EINVAL ? "Invalid saved list; use Clear list" : "Cannot read saved list"); return; }
+        auto &session = task->session;
         if (session->files.empty()) {
-            if (!startup) fail("collection", "No saved list");
+            if (!task->startup) fail("collection", "No saved list");
             return;
         }
         start_open(session->files[session->active].path, {}, 0, OpenMode::Inspect, 0, 0, {}, nullptr, false, session);
-    });
-    if (resume) profile_busy_ = true;
+        return;
+    }
+    if (error == EAGAIN) {
+        try { submit_profile(task); return; }
+        catch (const std::bad_alloc &) { error = ENOMEM; }
+    }
+    if (error) {
+        pending_profile_ = task;
+        if (error == EEXIST) {
+            profile_base_.reset();
+            profile_error_ = "Saved list changed in another window. Resume to reload.";
+        } else if (task->action == Action::Sync) profile_error_ = "List published; Resume to retry folder sync";
+        else if (task->action == Action::Verify) profile_error_ = "Publication uncertain; Resume to verify";
+        else profile_error_ = (task->message.empty() ? std::string(strerror(error)) : task->message) + " · Resume to retry";
+        return;
+    }
+    profile_base_ = task->candidate;
+    if (current) {
+        status_.clear();
+        notice_ = task->clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
+    }
+}
+
+void ImageViewerWindow::resolve_profile(bool closing) {
+    const bool conflict = !profile_base_;
+    confirm_->present("Collection storage not confirmed", profile_error_, conflict ? "Reload" : "Retry",
+        [this, closing, conflict] {
+            if (conflict) {
+                pending_profile_.reset();
+                profile_error_.clear();
+                resume_collection();
+                return;
+            }
+            try { submit_profile(pending_profile_); }
+            catch (const std::bad_alloc &) { fail("collection", "Not enough memory to retry"); return; }
+            pending_profile_.reset();
+            profile_error_.clear();
+            closing_ = closing;
+        }, closing ? "Close anyway" : "Dismiss failure", [this, closing] {
+            pending_profile_.reset();
+            profile_error_.clear();
+            if (closing) close();
+            else update();
+        });
+}
+
+void ImageViewerWindow::read_profile(bool resume, bool startup) {
+    auto task = std::make_shared<ProfileTask>();
+    task->resume = resume;
+    task->startup = startup;
+    task->ticket = worker_ticket();
+    task->revision = worker_revision();
+    submit_profile(task);
 }
 
 void ImageViewerWindow::save_collection(bool clear) try {
-    if (refresh_blocked() || profile_busy_ || !worker_available()) return;
-    if (!profile_known_) { fail("collection", "Cannot verify profile; retry Resume"); return; }
-    Session session;
+    if (closing_ || refresh_blocked() || profile_busy_ || !worker_available()) return;
+    if (pending_profile_) { resolve_profile(false); return; }
+    if (!profile_base_) { fail("collection", "Cannot verify profile; retry Resume"); return; }
+    auto task = std::make_shared<ProfileTask>();
+    task->action = clear ? ProfileTask::Action::Clear : ProfileTask::Action::Save;
+    task->clear = clear;
+    task->base = profile_base_;
+    task->ticket = worker_ticket();
+    task->revision = worker_revision();
+    auto &session = *task->session;
     if (!clear) {
         if (!current_ || current_->detached()) { fail("collection", "Open an image from disk first"); return; }
-        session.view = painted_;
+        session.view = view_;
         if (current_->collection) {
             if (current_->collection->size() > max_files) { fail("collection", "Too many images"); return; }
-            session.files = *current_->collection;
+            task->selection = current_->collection;
             session.active = current_->position;
         } else {
-            file_version_t parent{};
-            if (current_->single_choice) parent = current_->single_choice->front().parent;
-            else {
-                Snapshot folder;
-                if (!folder.lookup(directory_, true)) { fail(directory_, "Cannot identify folder"); return; }
-                parent = folder.token();
-            }
+            auto parent = current_->single_choice ? current_->single_choice->front().parent : current_->source_parent;
+            if (!parent.inode) { fail(directory_, "Cannot identify folder"); return; }
             session.files.push_back({{current_file_, displayed_.token(), parent}, displayed_});
         }
     }
     // A fresh nonce even for an empty list makes a clear visible to stale windows.
-    auto bytes = std::make_shared<std::string>(), message = std::make_shared<std::string>();
-    dispatch([session = std::move(session), base = profile_base_, bytes, message] {
-        if (!session.encode(*bytes)) return EINVAL;
-        std::string actual;
-        auto result = ProfileIO::publish_profile(profile_name(), base, actual, load_bytes,
-            [&](FILE *file) { return fwrite(bytes->data(), 1, bytes->size(), file) == bytes->size(); },
-            *message, "Saved list changed in another window. Resume before saving.");
-        if (result == ProfileSave::Saved) return 0;
-        return result == ProfileSave::PublishedUnsynced && actual == *bytes ? EAGAIN : EIO;
-    }, [this, clear, bytes, message](int error) {
-        profile_busy_ = false;
-        if (!error || error == EAGAIN) profile_base_.swap(*bytes);
-        if (!error) {
-            status_.clear();
-            notice_ = clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
-        } else status_ = message->empty() ? strerror(error) : *message;
-        update();
-    });
-    profile_busy_ = true;
+    submit_profile(task);
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to save"); }
 
 void ImageViewerWindow::resume_collection(bool startup) try {
-    if (refresh_blocked() || profile_busy_ || !worker_available()) return;
+    if (closing_ || refresh_blocked() || profile_busy_ || !worker_available()) return;
+    if (pending_profile_) { resolve_profile(false); return; }
     read_profile(true, startup);
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to resume"); }
 
@@ -240,13 +358,13 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
             [this, session, index] { session->skip(index); review_collection(session); });
         return;
     }
-    auto files = std::make_shared<Files>();
-    if (session->files[session->active].path.empty()) session->view = {};
-    size_t position = 0;
-    for (size_t i = 0; i < session->files.size(); ++i) {
-        if (session->files[i].path.empty()) continue;
-        if (i < session->active) ++position;
-        files->push_back(std::move(session->files[i]));
+    auto files = std::make_shared<Files>(std::move(session->files));
+    size_t position = session->active;
+    if (session->skipped) {
+        if ((*files)[position].path.empty()) session->view = {};
+        auto skipped = [](const Entry &entry) { return entry.path.empty(); };
+        position -= std::count_if(files->begin(), files->begin() + position, skipped);
+        files->erase(std::remove_if(files->begin(), files->end(), skipped), files->end());
     }
     if (files->empty()) { status_ = session->report(); update(); return; }
     if (position == files->size()) position = 0;
@@ -698,8 +816,10 @@ bool ImageViewerWindow::review_recovery(std::function<void()> fallback, unsigned
             if (!review_recovery(fallback, slot + 1)) fallback();
         };
         dispatch([record, label] { return record->scan(*label); },
-            [this, record, label, slot, next, ticket = worker_ticket()](int error) {
-                if (!session_current(ticket) || refresh_blocked() || closing_) return;
+            [this, record, label, slot, next, ticket = worker_ticket(), revision = worker_revision(),
+             profile = profile_generation_](int error) {
+                if (!session_current(ticket) || revision != worker_revision() || profile != profile_generation_ ||
+                    refresh_blocked() || closing_) return;
                 if (error) {
                     confirm_->present("Unverified recovery files", "No unique complete snapshot. Files kept for later.",
                                       "Continue", next);

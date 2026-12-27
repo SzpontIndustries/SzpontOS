@@ -538,6 +538,7 @@ bool ImageViewerWindow::worker_available() const {
 }
 
 uint64_t ImageViewerWindow::worker_ticket() const { return worker_->generation.load(); }
+uint64_t ImageViewerWindow::worker_revision() const { return worker_->revision.load(); }
 
 ImageViewerWindow::ImageViewerWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "Image Viewer") {
@@ -567,10 +568,12 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Save list", [this] { save_collection(false); });
     button("Resume", [this] {
         if (failed_ && !outstanding_) { retry_recovery(); return; }
+        if (profile_busy_ || closing_ || refresh_blocked()) return;
+        if (pending_profile_) { resolve_profile(false); return; }
         if (!review_recovery([this] { resume_collection(); })) resume_collection();
     });
     button("Clear list", [this] {
-        if (!refresh_blocked())
+        if (!closing_ && !profile_busy_ && !refresh_blocked())
             confirm_->present("Clear saved collection?", "Forget the saved list and view. Images stay on disk.",
                               "Clear", [this] { save_collection(true); });
     });
@@ -599,6 +602,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         }
         if (!needs_resolution()) {
             if (outstanding_) { closing_ = true; return false; }
+            if (pending_profile_) { resolve_profile(true); return false; }
             if (failed_ && !abandon_) {
                 confirm_->present("Recovery storage not confirmed", recovery_error_, "Retry",
                     [this] { closing_ = true; retry_recovery(); }, "Close anyway", [this] { abandon_ = true; close(); });
@@ -3146,7 +3150,8 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     std::string caption = pasting_ ? "Receiving PNG…" : loading_ ? (loading_->clipboard_owner ? "Decoding PNG…" :
                                      loading_->inspection ? "Checking saved collection…" :
                                      loading_->mode != OpenMode::Exact ? "Loading images…" :
-                                     "Loading " + filename_only(loading_->path)) : status_;
+                                     "Loading " + filename_only(loading_->path)) :
+                                     !profile_error_.empty() ? profile_error_ : status_;
     const auto *preview = worker_ ? worker_->preview.get() : nullptr;
     if (cropping_) {
         caption = selecting_ ? "Crop: " + std::to_string(selection_.size.width) + " × " +
@@ -3160,6 +3165,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
         exporting_->retry ? "Checking PNG and synchronizing folder…" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = recovery_error_;
+    if (caption.empty() && profile_busy_) caption = "Processing saved collection…";
     if (caption.empty()) caption = notice_;
     if (caption.empty() && !problems_.empty()) {
         caption = problems_.count(current_->position) ? "Source changed or unavailable; F5 to review" :
@@ -3176,7 +3182,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
         caption = std::to_string(current_->position + 1) + "/" + std::to_string(current_->collection->size()) +
                   "   ·   " + caption;
     painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
-                      caption, theme.caption_font(), status_.empty() && recovery_error_.empty() ?
+                      caption, theme.caption_font(), status_.empty() && recovery_error_.empty() && profile_error_.empty() ?
                       theme.text_secondary() : theme.danger());
     if (!current_) {
         painter.draw_text(canvas_rect_, loading_ ? "Loading…" : "Open, drop or paste an image (Ctrl+V)", theme.default_font(),
