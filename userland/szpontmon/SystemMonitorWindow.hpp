@@ -49,14 +49,24 @@ protected:
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
 private:
+    struct Family {
+        size_t parent{SIZE_MAX}, depth{}, descendants{};
+        std::vector<size_t> children;
+        size_t memory_kb{};
+        double cpu{};
+        bool collapsed{};
+    };
     struct Snapshot {
         SystemStats stats;
         std::vector<ProcessInfo> processes;
+        std::vector<Family> families; // Same indices as processes, stable after scan.
+        std::vector<size_t> roots, parent_first;
+        void build_tree();
         pid_t inspected{};
         uint64_t generation{};
         bool complete{};
     } snapshot_;
-    std::vector<const ProcessInfo *> filtered_processes_;
+    std::vector<size_t> filtered_processes_;
     std::deque<float> cpu_history_; // last 30 values for sparkline
 
     uint64_t prev_cpu_work_{0};
@@ -77,6 +87,7 @@ private:
         int signal{};
         uint64_t deadline_ms{}; // Zero until confirmed and sent.
     } operation_;
+    std::shared_ptr<SzpontUI::SegmentedControl> view_{std::make_shared<SzpontUI::SegmentedControl>()};
     std::shared_ptr<SzpontUI::SegmentedControl> sort_{std::make_shared<SzpontUI::SegmentedControl>()};
     std::shared_ptr<SzpontUI::ListBox> processes_{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
@@ -101,6 +112,7 @@ private:
     void observe_action();
     void update_selection();
     void update_filter();
+    void navigate_tree(int direction);
     std::string format_uptime(uint32_t sec) const;
     std::string format_kb(size_t kb) const;
 };

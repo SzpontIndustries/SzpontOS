@@ -28,9 +28,12 @@ static uint64_t monotonic_ms() {
 SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "System Monitor") {
     set_app_id("szpontmon");
-    for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, sort_, refresh_, processes_, stop_, resume_,
+    for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, view_, sort_, refresh_, processes_, stop_, resume_,
                                                          terminate_, force_, dialog_})
         add_child(item);
+    view_->set_options({"List", "Tree"});
+    view_->on_selected.connect([this](int) { update_filter(); });
+    processes_->on_activated.connect([this](int) { navigate_tree(0); });
     sort_->set_options({"PID", "Name", "Memory", "Threads", "CPU"});
     sort_->on_selected.connect([this](int) { update_filter(); });
     search_->set_placeholder("Find by name or PID");
@@ -48,7 +51,8 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     });
     update_selection();
     processes_->on_selected.connect([this](int index) {
-        auto *item = index >= 0 && index < static_cast<int>(filtered_processes_.size()) ? filtered_processes_[index] : nullptr;
+        auto *item = index >= 0 && index < static_cast<int>(filtered_processes_.size())
+                         ? &snapshot_.processes[filtered_processes_[index]] : nullptr;
         pid_t pid = item ? item->pid : 0;
         std::string start = item ? item->start_ticks : "";
         if (selected_pid_ == pid && selected_start_ == start) return;
@@ -142,16 +146,70 @@ void SystemMonitorWindow::worker_loop() {
                 samples.emplace(key, Sample{p.cpu_ticks, p.sampled_ms, p.cpu_percent});
             }
             previous.swap(samples);
-            // Filtering preserves this order, including the PID tie-break.
-            std::sort(result->processes.begin(), result->processes.end(), [](const auto &a, const auto &b) {
-                return a.cpu_percent != b.cpu_percent ? a.cpu_percent > b.cpu_percent : a.pid < b.pid;
-            });
         }
+        if (result->complete) result->build_tree();
         pthread_mutex_lock(&lock_);
         pending_.swap(result);
         pthread_mutex_unlock(&lock_);
         uint64_t one = 1;
         while (write(ready_fd_, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    }
+}
+
+void SystemMonitorWindow::Snapshot::build_tree() {
+    // scan_processes emits unique PIDs in ascending order. Resolve only after
+    // enumeration; a parent may follow its children after PID wraparound.
+    families.resize(processes.size());
+    for (size_t i = 0; i < processes.size(); ++i) {
+        const auto &p = processes[i];
+        auto &node = families[i];
+        node.cpu = p.cpu_percent;
+        node.memory_kb = p.mem_kb;
+        if (p.ppid <= 0 || p.ppid == p.pid) continue;
+        auto it = std::lower_bound(processes.begin(), processes.end(), p.ppid,
+                                   [](const ProcessInfo &a, pid_t id) { return a.pid < id; });
+        if (it == processes.end() || it->pid != p.ppid) continue;
+        // A newer process cannot be the original parent (PID reused during scan).
+        if (!p.start_ticks.empty() && !it->start_ticks.empty() &&
+            strtoull(it->start_ticks.c_str(), nullptr, 10) > strtoull(p.start_ticks.c_str(), nullptr, 10)) continue;
+        node.parent = it - processes.begin();
+    }
+
+    // Iterative parent walks bound stack usage even on a long, cyclic chain.
+    enum Mark { Unseen, Visiting, Done };
+    std::vector<Mark> marks(processes.size());
+    std::vector<size_t> path;
+    for (size_t i = 0; i < processes.size(); ++i) {
+        size_t next = i;
+        while (next != SIZE_MAX && marks[next] == Unseen) {
+            marks[next] = Visiting;
+            path.push_back(next);
+            next = families[next].parent;
+        }
+        if (next != SIZE_MAX && marks[next] == Visiting) families[path.back()].parent = SIZE_MAX;
+        while (!path.empty()) {
+            size_t id = path.back();
+            path.pop_back();
+            marks[id] = Done;
+            parent_first.push_back(id);
+            auto &node = families[id];
+            if (node.parent == SIZE_MAX) roots.push_back(id);
+            else {
+                auto &parent = families[node.parent];
+                parent.children.push_back(id);
+                node.depth = parent.depth + 1;
+            }
+        }
+    }
+    // Totals include self and all observed descendants, even hidden ones.
+    // Never present a partial sum as the total when a sample is unavailable.
+    for (auto it = parent_first.rbegin(); it != parent_first.rend(); ++it) {
+        const auto &node = families[*it];
+        if (node.parent == SIZE_MAX) continue;
+        auto &parent = families[node.parent];
+        parent.descendants += 1 + node.descendants;
+        parent.cpu = parent.cpu < 0 || node.cpu < 0 ? -1 : parent.cpu + node.cpu;
+        parent.memory_kb = node.memory_kb > SIZE_MAX - parent.memory_kb ? SIZE_MAX : parent.memory_kb + node.memory_kb;
     }
 }
 
@@ -172,7 +230,22 @@ void SystemMonitorWindow::publish_snapshot() {
         return;
     }
     if (selected_pid_ && result->inspected != selected_pid_) return;
-    if (selected_start_.empty()) selected_pid_ = 0;
+    // Merge the two PID-ordered snapshots. Without a start time, retain UI
+    // state only for a matching named entry; restriction() still blocks signals.
+    bool keep_selection = !selected_start_.empty();
+    size_t old = 0;
+    for (size_t i = 0; i < result->processes.size(); ++i) {
+        const auto &p = result->processes[i];
+        while (old < snapshot_.processes.size() && snapshot_.processes[old].pid < p.pid) ++old;
+        if (old == snapshot_.processes.size()) break;
+        const auto &prior = snapshot_.processes[old];
+        if (prior.pid == p.pid && prior.start_ticks == p.start_ticks &&
+            (!p.start_ticks.empty() || (!p.name.empty() && prior.name == p.name && prior.uid == p.uid))) {
+            result->families[i].collapsed = snapshot_.families[old].collapsed;
+            if (p.pid == selected_pid_) keep_selection = true;
+        }
+    }
+    if (!keep_selection) selected_pid_ = 0;
     snapshot_ = std::move(*result);
     cpu_history_.push_back(snapshot_.stats.cpu_usage_pct);
     cpu_history_.pop_front();
@@ -289,9 +362,13 @@ static bool read_status(pid_t pid, ProcessInfo &p) {
         if (!strcmp(line, "Name")) p.name = value;
         else if (!strcmp(line, "State")) p.state.assign(1, *value);
         else if (isdigit(static_cast<unsigned char>(*value))) {
-            if (!strcmp(line, "Pid")) p.pid = atoi(value);
-            else if (!strcmp(line, "PPid")) p.ppid = atoi(value);
-            else if (!strcmp(line, "Uid")) {
+            if (!strcmp(line, "Pid") || !strcmp(line, "PPid")) {
+                char *end;
+                long id = strtol(value, &end, 10);
+                if (*end || id < 0 || id > INT32_MAX) continue;
+                if (!strcmp(line, "Pid")) p.pid = id;
+                else p.ppid = id;
+            } else if (!strcmp(line, "Uid")) {
                 p.uid.assign(value, strspn(value, "0123456789"));
                 p.credentials = value;
             }
@@ -390,7 +467,7 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
 const ProcessInfo *SystemMonitorWindow::selection() const {
     int index = processes_->selected();
     if (index < 0 || index >= static_cast<int>(filtered_processes_.size())) return nullptr;
-    auto *p = filtered_processes_[index];
+    auto *p = &snapshot_.processes[filtered_processes_[index]];
     return p->pid == selected_pid_ && p->start_ticks == selected_start_ ? p : nullptr;
 }
 
@@ -440,16 +517,50 @@ void SystemMonitorWindow::update_selection() {
     update();
 }
 
+void SystemMonitorWindow::navigate_tree(int direction) {
+    if (!view_->selected() || dialog_->is_visible() || !selection()) return;
+    size_t row = processes_->selected();
+    auto &node = snapshot_.families[filtered_processes_[row]];
+    bool filtering = !search_->text().empty();
+    if (!filtering && !node.children.empty() &&
+        (direction == 0 || (direction > 0) == node.collapsed)) {
+        node.collapsed = !node.collapsed;
+        update_filter();
+    } else if (direction < 0 && node.parent != SIZE_MAX) {
+        auto parent = std::find(filtered_processes_.begin(), filtered_processes_.end(), node.parent);
+        if (parent != filtered_processes_.end()) processes_->set_selected(parent - filtered_processes_.begin(), true);
+    } else if (direction > 0 && row + 1 < filtered_processes_.size() &&
+               snapshot_.families[filtered_processes_[row + 1]].parent == filtered_processes_[row]) {
+        processes_->set_selected(row + 1, true);
+    }
+}
+
+static std::string format_cpu(double value) {
+    if (value < 0) return "—";
+    char cpu[32];
+    snprintf(cpu, sizeof(cpu), "%.1f%%", value);
+    return cpu;
+}
+
 void SystemMonitorWindow::update_filter() {
     filtered_processes_.clear();
+    const bool tree = view_->selected() == 1;
+    const auto &items = snapshot_.processes;
+    auto &families = snapshot_.families;
+    std::vector<bool> visible(items.size());
     auto query = search_->text();
     auto lower = [](unsigned char ch) { return static_cast<char>(tolower(ch)); };
     std::transform(query.begin(), query.end(), query.begin(), lower);
     bool found = false, identity_changed = false;
-    for (const auto &p : snapshot_.processes) {
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto &p = items[i];
         if (p.pid == selected_pid_) {
             found = p.start_ticks == selected_start_;
             identity_changed = !found;
+            if (found && tree && query.empty()) {
+                for (size_t id = families[i].parent; id != SIZE_MAX; id = families[id].parent)
+                    families[id].collapsed = false;
+            }
         }
         if (!query.empty()) {
             auto name = p.name;
@@ -457,7 +568,8 @@ void SystemMonitorWindow::update_filter() {
             if (name.find(query) == std::string::npos && std::to_string(p.pid).find(query) == std::string::npos)
                 continue;
         }
-        filtered_processes_.push_back(&p);
+        visible[i] = true;
+        if (!tree) filtered_processes_.push_back(i);
     }
     if (!found && selected_pid_) {
         selected_pid_ = 0;
@@ -466,26 +578,64 @@ void SystemMonitorWindow::update_filter() {
         else if (!operation_.signal) status_ = "The selected process disappeared.";
     }
     int key = sort_->selected();
-    if (key != 4) std::sort(filtered_processes_.begin(), filtered_processes_.end(), [key](auto a, auto b) {
+    auto before = [&](size_t lhs, size_t rhs) {
+        const auto *a = &items[lhs], *b = &items[rhs];
         if (key == 1) {
             int order = strcasecmp(a->name.c_str(), b->name.c_str());
             if (order) return order < 0;
         } else if (key == 2 && a->mem_kb != b->mem_kb) {
             return a->mem_kb != SIZE_MAX && (b->mem_kb == SIZE_MAX || a->mem_kb > b->mem_kb);
         } else if (key == 3 && a->threads != b->threads) return a->threads > b->threads;
+        else if (key == 4 && a->cpu_percent != b->cpu_percent) return a->cpu_percent > b->cpu_percent;
         return a->pid < b->pid;
-    });
+    };
+    if (!tree) {
+        if (key) std::sort(filtered_processes_.begin(), filtered_processes_.end(), before);
+    } else {
+        if (!query.empty()) {
+            const auto &order = snapshot_.parent_first;
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
+                size_t parent = families[*it].parent;
+                if (visible[*it] && parent != SIZE_MAX) visible[parent] = true;
+            }
+        }
+        // Depth-first projection: sort only siblings, keeping each family together.
+        std::vector<size_t> stack;
+        auto push = [&](const std::vector<size_t> &siblings) {
+            size_t start = stack.size();
+            for (auto id : siblings) if (visible[id]) stack.push_back(id);
+            std::sort(stack.begin() + start, stack.end(), [&](size_t a, size_t b) { return before(b, a); });
+        };
+        push(snapshot_.roots);
+        while (!stack.empty()) {
+            size_t id = stack.back();
+            stack.pop_back();
+            filtered_processes_.push_back(id);
+            if (!families[id].collapsed || !query.empty()) push(families[id].children);
+        }
+    }
     int index = -1;
     std::vector<ListEntry> rows;
-    for (auto p : filtered_processes_) {
+    for (auto id : filtered_processes_) {
+        const auto *p = &items[id];
         if (p->pid == selected_pid_) index = rows.size();
         auto memory = p->mem_kb == SIZE_MAX ? "—" : format_kb(p->mem_kb);
         auto threads = p->threads < 0 ? "—" : std::to_string(p->threads);
-        char cpu[32] = "—";
-        if (p->cpu_percent >= 0) snprintf(cpu, sizeof(cpu), "%.1f%%", p->cpu_percent);
-        rows.push_back({p->name.empty() ? "Unavailable" : p->name,
+        std::string title = p->name.empty() ? "Unavailable" : p->name;
+        if (tree) {
+            const auto &node = families[id];
+            std::string prefix(std::min<size_t>(node.depth, 12) * 4, ' ');
+            if (node.depth > 12) prefix += "[" + std::to_string(node.depth) + "] ";
+            if (!node.descendants) prefix += "·  ";
+            else if (query.empty()) prefix += node.collapsed ? "[+]  " : "[-]  ";
+            else prefix += "›  ";
+            title = prefix + title;
+            if (node.descendants) title += "   ·   " + std::to_string(node.descendants) + " descendants";
+            if (node.parent == SIZE_MAX && p->ppid > 0) title += "   ·   Parent unavailable";
+        }
+        rows.push_back({title,
                         "PID " + std::to_string(p->pid) + "   ·   " + (p->state == "T" ? "Stopped" : p->state) + "   ·   " +
-                        "CPU " + cpu + "   ·   " + memory + "   ·   " + threads + " threads", {}});
+                        "CPU " + format_cpu(p->cpu_percent) + "   ·   " + memory + "   ·   " + threads + " threads", {}});
     }
     processes_->set_entries(std::move(rows), true);
     if (index != processes_->selected()) processes_->set_selected(index, false);
@@ -507,8 +657,8 @@ void SystemMonitorWindow::request_action(int signal) {
     update_selection();
     std::string action = action_name(signal);
     dialog_->present(action + " PID " + std::to_string(item->pid) + "?",
-                     item->name + (signal == SIGKILL ? "\nQuit immediately. Unsaved work will be lost." :
-                                                       "\nAsk the application to exit (SIGTERM)."),
+                     item->name + (signal == SIGKILL ? "\nKill only this PID. Unsaved work will be lost." :
+                                                       "\nSend SIGTERM to this process only."),
                      action, [this, target = *item, signal] { send_action(target, signal); });
 }
 
@@ -584,11 +734,14 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
     dashboard_ = {pad, pad, width() - 2 * pad, std::min(ui_px(116), height() / 3)};
     int y = dashboard_.bottom() + gap, button = ui_px(89);
     int available = width() - 2 * pad;
-    bool stacked = available < ui_px(710);
+    bool stacked = available < ui_px(810);
+    int view_width = ui_px(120);
     int sort_width = stacked ? available : ui_px(410);
-    int search_width = available - button - gap - (stacked ? 0 : sort_width + gap);
+    int search_width = available - button - view_width - 2 * gap - (stacked ? 0 : sort_width + gap);
     search_->set_bounds({pad, y, std::max(1, search_width), row});
-    sort_->set_bounds({stacked ? pad : pad + search_width + gap, stacked ? y + row + gap : y, sort_width, row});
+    view_->set_bounds({pad + search_width + gap, y, view_width, row});
+    sort_->set_bounds({stacked ? pad : pad + search_width + view_width + 2 * gap,
+                       stacked ? y + row + gap : y, sort_width, row});
     refresh_->set_bounds({width() - pad - button, y, button, row});
     y += (row + gap) * (stacked ? 2 : 1);
     status_rect_ = {pad, height() - ui_px(28), width() - 2 * pad, ui_px(24)};
@@ -603,7 +756,7 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
                              action_y + (i / columns) * (row + gap), action_width, row});
         ++i;
     }
-    int panel = std::clamp(action_y - y - row - 3 * gap, 0, ui_px(106));
+    int panel = std::clamp(action_y - y - row - 3 * gap, 0, ui_px(128));
     details_ = {pad, action_y - gap - panel, available, panel};
     processes_->set_bounds({pad, y, available, std::max(1, details_.y - y - gap)});
     dialog_->arrange({0, 0, width(), height()});
@@ -669,6 +822,14 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
                 "   ·   Parent " + (p->ppid < 0 ? "—" : std::to_string(p->ppid)) +
                 "   ·   UID " + (p->uid.empty() ? "—" : p->uid) + "   ·   State " + p->state;
             painter.draw_text(line, summary, text, theme.text_primary());
+            const auto &family = snapshot_.families[filtered_processes_[processes_->selected()]];
+            auto usage = [&](double cpu, size_t kb) {
+                return "CPU " + format_cpu(cpu) + "  ·  " + (kb == SIZE_MAX ? "—" : format_kb(kb));
+            };
+            line.y += line.height;
+            painter.draw_text(line, "Family (self + " + std::to_string(family.descendants) + "):  " +
+                              usage(family.cpu, family.memory_kb) + "      |      Process:  " +
+                              usage(p->cpu_percent, p->mem_kb), caption, theme.text_primary());
             auto field = [&](const char *label, const std::string &value) {
                 line.y += line.height;
                 painter.draw_text(line, label, caption, theme.text_secondary());
@@ -691,12 +852,17 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
         if (auto reason = restriction(*selection())) message = reason;
     }
     if (message.empty()) message = snapshot_.complete ?
-        std::to_string(filtered_processes_.size()) + " processes shown  ·  CPU: 100% per core" : "Reading processes…";
+        std::to_string(filtered_processes_.size()) + " processes shown  ·  CPU: 100% per core" +
+        (view_->selected() ? (search_->text().empty() ? "  ·  Enter: toggle branch  ·  Left / Right: navigate" :
+                                                      "  ·  Matches and ancestors") : "") : "Reading processes…";
     painter.draw_text(status_rect_, message, caption, theme.text_secondary());
 }
 
 void SystemMonitorWindow::on_key_down(KeyEvent &event) {
-    if (event.keysym() == XK_F5) refresh_data();
+    if (processes_->is_focused() && view_->selected() && (event.keysym() == XK_Left || event.keysym() == XK_Right)) {
+        navigate_tree(event.keysym() == XK_Left ? -1 : 1);
+        event.accept();
+    } else if (event.keysym() == XK_F5) refresh_data();
     else if (event.keysym() == XK_Delete && !dialog_->is_visible()) kill_selected_process();
     else if (event.modifiers().ctrl && event.keysym() == XK_f) search_->set_focus();
 }
