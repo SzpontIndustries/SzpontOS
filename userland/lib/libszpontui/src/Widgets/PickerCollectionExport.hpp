@@ -1,0 +1,256 @@
+#pragma once
+
+// The preview freezes both membership and overwrite authority. A later check
+// may veto the write, but must never silently shorten the approved list.
+struct PickerExportPlan {
+    std::string target, base;
+    file_version_t catalogue{}, parent{}, destination{}, root{};
+    std::vector<std::string> records;
+    size_t count{};
+    bool skip{}, writing{}, published{};
+
+    static int sync(int fd) {
+        while (fsync(fd)) if (errno != EINTR) return errno;
+        return 0;
+    }
+
+    struct Stage {
+        int dir{-1}, fd{-1};
+        std::string name;
+        file_version_t token{};
+        ~Stage() {
+            if (fd >= 0) {
+                file_version_t held{};
+                if (!name.empty() && !fversion(fd, &held))
+                    szpont_publish_file(name.c_str(), nullptr, 0, &held, nullptr);
+                ::close(fd);
+            }
+            if (dir >= 0) ::close(dir);
+        }
+
+        int prepare(const PickerExportPlan &plan) {
+            auto folder = parent_dir(plan.target);
+            dir = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dir < 0) return errno;
+            file_version_t held{};
+            if (fversion(dir, &held)) return errno;
+            if (!PickerIdentity::same(held, plan.parent)) return EAGAIN;
+            // Never stage under the requested name, even for a hidden target.
+            name = join_path(folder, plan.target[plan.target.rfind('/') + 1] == '.' ? "_fpXXXXXX" : ".fpXXXXXX");
+            if (name.size() >= 256) return ENAMETOOLONG;
+            fd = mkstemp(name.data());
+            if (fd < 0) return errno;
+            if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return errno;
+            std::string bytes;
+            for (const auto &path : plan.records) if (!path.empty()) bytes.append(path).push_back('\0');
+            if (bytes.empty()) return EINVAL;
+            for (size_t at = 0; at < bytes.size();) {
+                auto n = write(fd, bytes.data() + at, bytes.size() - at);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return n ? errno : EIO;
+                at += n;
+            }
+            if (int error = sync(fd)) return error;
+            if (fversion(fd, &token)) return errno;
+            return 0;
+        }
+    };
+
+    int inspect(const PickerViewProfile &profile, const PickerCollections::Documents &docs) {
+        if (!CollectionRelocation::safe(target) || target == "/") return EINVAL;
+        auto folder = parent_dir(target);
+        if (int error = CollectionRelocation::directories(folder)) return error;
+        file_version_t named{};
+        if (szpont_lversion(folder.c_str(), &named)) return errno;
+        if (writing && !PickerIdentity::same(named, parent)) return EAGAIN;
+        parent = named;
+        if (access(folder.c_str(), W_OK | X_OK)) return errno;
+        if (folder == profile.directory || PickerIdentity::same(parent, profile.pinned)) return EPERM;
+        if (catalogue.filesystem) {
+            PickerJournal sets(profile, "file-picker-sets-" + std::to_string(profile.account));
+            if (!profile.attached() || !PickerJournal::matches(sets.path, catalogue) ||
+                !PickerJournal::matches(sets.marker, {})) return EAGAIN;
+        }
+        PickerIdentity existing;
+        int error = existing.read(target, -1, false);
+        if (error && error != ENOENT) return error;
+        if (!error) {
+            if (!S_ISREG(existing.type) || existing.multiple || !existing.object.filesystem) return EINVAL;
+            if (access(target.c_str(), W_OK)) return errno;
+        }
+        if (writing && !picker_revision(destination, existing.object)) return EAGAIN;
+        destination = existing.object;
+        for (const auto &doc : docs)
+            if (target == doc.path || PickerIdentity::same(destination, doc.approved.file.object)) return EINVAL;
+        if (!base.empty()) {
+            if (!CollectionRelocation::safe(base)) return EINVAL;
+            if (int rc = CollectionRelocation::directories(base)) return rc;
+            if (access(base.c_str(), R_OK | X_OK) || szpont_lversion(base.c_str(), &named)) return errno;
+            if (writing && !PickerIdentity::same(named, root)) return EAGAIN;
+            root = named;
+        }
+        return 0;
+    }
+
+    template<class Verify>
+    int run(const PickerViewProfile &profile, const PickerCollections::Documents &docs,
+            const std::vector<CollectionIssue> &issues, Verify verify) {
+        Stage stage;
+        if (writing) {
+            if (!count || records.size() != docs.size() || (!skip && count != docs.size())) return EINVAL;
+            if (int error = stage.prepare(*this)) return error;
+        } else records.resize(docs.size());
+        auto epoch = szpont_tree_epoch();
+        if (int error = verify()) return error;
+        if (int error = inspect(profile, docs)) return error;
+        for (size_t i = 0; i < docs.size(); ++i) {
+            if (writing && records[i].empty()) continue;
+            if (issues[i].reason) {
+                if (writing) return EAGAIN;
+                continue;
+            }
+            const auto &path = docs[i].path;
+            if (path.empty() || path.front() != '/' || path.find('\0') != path.npos) return EINVAL;
+            if (!base.empty()) {
+                // Check components without the profile codec's text restrictions:
+                // tabs and line breaks are literal bytes in a files0 record.
+                if (!CollectionRelocation::below(path, base) || path.find("//") != path.npos ||
+                    path.find("/../") != path.npos || path.find("/./") != path.npos ||
+                    docs[i].approved.file.link.inode || CollectionRelocation::directories(parent_dir(path)))
+                    return EXDEV;
+            }
+            if (!writing) {
+                records[i] = base.empty() ? path : path.substr(base.size() + (base != "/"));
+                ++count;
+            }
+        }
+        if (!writing) return 0;
+        file_version_t held{};
+        if (fversion(stage.dir, &held)) return errno;
+        if (!picker_revision(parent, held)) return EAGAIN;
+        if (szpont_publish_sibling(stage.name.c_str(), target.c_str(), &stage.token,
+                                   destination.filesystem ? &destination : nullptr, &held, epoch)) return errno;
+        stage.name.clear();
+        published = true;
+        if (int error = sync(stage.dir)) return error;
+        return PickerJournal::matches(target, stage.token) ? 0 : EAGAIN;
+    }
+};
+
+struct PickerCollectionExport : Widget {
+    PickerCollections::Documents documents;
+    file_version_t catalogue{};
+    std::optional<PickerExportPlan> preview;
+    std::string title, message;
+    bool waiting{};
+    std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
+    std::shared_ptr<TextBox> target{std::make_shared<TextBox>()}, base{std::make_shared<TextBox>()};
+    std::shared_ptr<Switch> skip{std::make_shared<Switch>("Skip unavailable")};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>("Back")}, check{std::make_shared<Button>("Preview")},
+                            save{std::make_shared<Button>("Export")};
+
+    PickerCollectionExport() : Widget("PickerCollectionExport") {
+        add_child(list);
+        add_child(target);
+        add_child(base);
+        add_child(skip);
+        for (auto &button : {cancel, check, save}) add_child(button);
+        target->set_placeholder("Absolute list filename");
+        base->set_placeholder("Leave blank for absolute paths, or enter a common folder");
+        target->on_text_changed.connect([this](const std::string &) { reset(); });
+        base->on_text_changed.connect([this](const std::string &) { reset(); });
+        skip->on_toggled.connect([this](bool) { reset(); });
+        set_visible(false);
+    }
+
+    void reset() {
+        preview.reset();
+        list->set_entries({}, true);
+        save->set_enabled(false);
+        save->set_text("Export");
+        message = "Preview to check document versions and the destination.";
+        update();
+    }
+
+    void set_waiting(bool value) {
+        waiting = value;
+        for (auto &button : {cancel, check}) button->set_enabled(!value);
+        target->set_enabled(!value);
+        base->set_enabled(!value);
+        skip->set_enabled(!value);
+        save->set_enabled(false);
+        update();
+    }
+
+    static std::string display(const std::string &path) {
+        std::string result;
+        for (char c : path) {
+            if (c == '\n') result += "\\n";
+            else if (c == '\t') result += "\\t";
+            else if (c == '\r') result += "\\r";
+            else if (c == '\\') result += "\\\\";
+            else result += c;
+        }
+        return result;
+    }
+
+    void receive(PickerExportPlan plan, int error, const std::vector<CollectionIssue> &issues) {
+        set_waiting(false);
+        preview.reset();
+        if (plan.published) {
+            message = error ? "Published, but directory sync or verification failed. Check the destination." :
+                "Exported " + std::to_string(plan.count) + " paths. Use --files0-from with this list.";
+        } else if (error) {
+            list->set_entries({});
+            message = error == EAGAIN || error == EEXIST ? "Source or destination changed. Preview again or reload sets." :
+                      error == EXDEV ? "Choose a common folder without links or use absolute paths." :
+                      error == EINVAL ? "Choose a different absolute output file and check the base folder." :
+                      std::string("Cannot export: ") + std::strerror(error);
+        } else {
+            std::vector<ListEntry> rows;
+            size_t position = 0;
+            for (size_t i = 0; i < documents.size(); ++i) {
+                if (issues[i].reason) rows.push_back({display(documents[i].path), issues[i].reason, ":warning"});
+                else rows.push_back({std::to_string(++position) + ". " + display(plan.records[i]), {}, ":file"});
+            }
+            list->set_entries(std::move(rows), true);
+            bool ready = plan.count && (plan.skip || plan.count == documents.size());
+            message = std::to_string(plan.count) + " ready · " + std::to_string(documents.size() - plan.count) +
+                      (plan.skip ? " skipped" : " unavailable");
+            if (ready && plan.destination.filesystem) message += " · Replace existing file?";
+            save->set_text(plan.destination.filesystem ? "Replace" : "Export");
+            save->set_enabled(ready);
+            if (ready) preview = std::move(plan);
+        }
+        update();
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int gap = ui_px(12), h = ThemeManager::instance().control_height(), y = height() - gap - h;
+        int w = (width() - gap * 5) / 5, x = width() - gap;
+        for (auto &button : {save, check, cancel}) {
+            button->set_bounds({x - w, y, w, h});
+            x -= w + gap;
+        }
+        skip->set_bounds({gap, y, x - gap, h});
+        int label = ui_px(92);
+        target->set_bounds({label, ui_px(46), width() - label - gap, h});
+        base->set_bounds({label, target->bounds().bottom() + gap, target->width(), h});
+        int top = base->bounds().bottom() + ui_px(36);
+        list->set_bounds({gap, top, width() - gap * 2, y - top - ui_px(40)});
+    }
+
+    void on_paint(Painter &p) override {
+        const auto &theme = current_theme();
+        int x = ui_px(12), w = width() - 2 * x;
+        p.fill_rect({0, 0, width(), height()}, theme.surface());
+        p.draw_text({x, 0, w, ui_px(46)}, title, theme.title_font(), theme.text_primary());
+        p.draw_text({x, target->bounds().y, ui_px(80), target->height()}, "List file", theme.default_font(), theme.text_primary());
+        p.draw_text({x, base->bounds().y, ui_px(80), base->height()}, "Relative to", theme.default_font(), theme.text_primary());
+        p.draw_text({x, base->bounds().bottom(), w, ui_px(36)},
+                    "Relative paths: run grep from this folder; pass it to xdg-open as --base-directory.",
+                    theme.caption_font(), theme.text_secondary());
+        p.draw_text({x, list->bounds().bottom(), w, ui_px(40)}, message, theme.default_font(), theme.text_primary());
+    }
+};
