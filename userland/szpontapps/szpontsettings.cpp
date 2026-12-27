@@ -2926,9 +2926,11 @@ private:
         repairs_.erase(mime);
         app_drafts_.erase(mime);
         app_base_.erase(mime);
+        imported_apps_.erase(mime);
     }
 
     void stage_app(const std::string &mime, const std::string &id) {
+        imported_apps_.erase(mime);
         std::string stored;
         if (!issues_.count(mime) && app_versions_.at(mime).stored_default(stored) &&
             stored == (id.empty() ? id : id + ".desktop")) return discard_app(mime);
@@ -3007,6 +3009,11 @@ private:
         FileSnapshot profile;
     };
     std::map<size_t, ImportField> imported_fields_;
+    std::map<std::string, ImportField> imported_apps_;
+    SettingsTransfer::Mime::Preview mime_preview_;
+    std::shared_ptr<ListBox> mime_comparison_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> export_mime_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_mime_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Button> stage_preset_, rename_preset_, delete_preset_;
     FileSnapshot preset_file_;
     file_version_t preset_generation_{};
@@ -3021,8 +3028,9 @@ private:
         return i >= 0 && size_t(i) < preset_names_.size() ? preset_names_[i] : std::string{};
     }
 
-    const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft, bool portable = false) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft) : draft.decode(bytes))
+    const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft, bool portable = false,
+                              XdgRegistry::Choices *mime = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3041,7 +3049,10 @@ public:
         if (!file.capture(path, SettingsTransfer::limit) || !file.base.filesystem)
             return set_status(tr("Backup unreadable or too large."), true);
         SettingsPresets::Draft check;
-        if (auto error = decode_preset(file.data, check, true)) return set_status(tr(error), true);
+        XdgRegistry::Choices choices;
+        SettingsTransfer::Mime::Preview preview;
+        if (auto error = decode_preset(file.data, check, true, &choices)) return set_status(tr(error), true);
+        if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
         for (auto &profile : profiles)
             if (session_probe_name(profile.path.c_str(), &profile.base)) return set_status(tr(profile_changed), true);
@@ -3050,6 +3061,8 @@ public:
             session_difference(&region, &saved_region_) || !(ThemeManager::instance().read_appearance() == saved_app_) ||
             !(TerminalProfiles::instance().read() == saved_terminal_)) return set_status(tr(profile_changed), true);
         backup_profiles_ = std::move(profiles);
+        mime_preview_ = std::move(preview);
+        mime_comparison_->set_selected(-1, false);
         preset_list_->set_selected(-1, false);
         preset_name_->set_text({});
         rename_preset_->set_enabled(false);
@@ -3109,7 +3122,13 @@ private:
                 if (state != BackupState::Pending && state != BackupState::Unsynced) return state;
             }
             // Replay only the approved portable payload, never today's panel values.
-            auto bytes = target ? SettingsTransfer::encode(current_preset()) : journal.bytes;
+            XdgRegistry::Choices choices;
+            if (target && export_mime_->is_checked() && !SettingsTransfer::Mime::capture(choices)) {
+                validation_error = "Cannot read saved associations. Check Default apps or exclude them from export.";
+                return BackupState::Failed;
+            }
+            auto bytes = target ? SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_}, choices)
+                                : journal.bytes;
             SettingsPresets::Draft check;
             validation_error = decode_preset(bytes, check, true);
             if (validation_error) return BackupState::Invalid;
@@ -3149,8 +3168,48 @@ private:
         return nullptr;
     }
 
+    SettingsTransfer::Mime::Comparison *selected_comparison() {
+        int i = mime_comparison_->selected();
+        return i >= 0 && size_t(i) < mime_preview_.rows.size() ? &mime_preview_.rows[i] : nullptr;
+    }
+
+    void sync_mime_switch() {
+        auto row = selected_comparison();
+        include_mime_->set_enabled(row && row->available && row->changed && !app_drafts_.count(row->mime));
+        include_mime_->set_checked(row && row->selected, false);
+    }
+
+    void preview_associations(std::vector<ListEntry> &changes) {
+        auto display = [](const std::string &id) { return id.empty() ? tr("Inherited") : id + ".desktop"; };
+        std::vector<ListEntry> rows;
+        int index = mime_comparison_->selected();
+        for (auto &row : mime_preview_.rows) {
+            auto old = row.valid ? display(row.current) : tr("Multiple or invalid defaults");
+            if (row.valid && row.current.empty() && !row.effective.empty()) old += " (" + row.effective + ")";
+            auto pending = app_drafts_.find(row.mime);
+            if (pending != app_drafts_.end()) {
+                row.selected = false;
+                old = tr("Pending: ") + display(pending->second);
+            }
+            std::string title = row.mime;
+            if (!row.available) title += " • " + tr("Unavailable or incompatible application");
+            auto detail = old + " → " + display(row.target);
+            if (row.selected) {
+                changes.push_back({title, detail, {}});
+                title = "✓ " + title;
+            }
+            rows.push_back({title, detail, {}});
+        }
+        if (rows.empty()) rows.push_back({tr("No document associations to import."), {}, {}});
+        mime_comparison_->set_entries(std::move(rows));
+        mime_comparison_->set_selected(index < 0 ? 0 : index, false);
+        sync_mime_switch();
+    }
+
     void preview_preset() {
         stage_preset_->set_enabled(false);
+        std::vector<ListEntry> rows;
+        preview_associations(rows);
         SettingsPresets::Draft next;
         if (!preset_file_.base.filesystem) {
             differences_->set_entries({});
@@ -3164,7 +3223,6 @@ private:
         compared_draft_ = current.encode();
         compared_result_ = next.encode();
         auto before = current.fields(), after = next.fields();
-        std::vector<ListEntry> rows;
         for (size_t i = 0; i < before.size(); ++i) {
             const auto &field = after[i];
             if ((field.section != SettingsPresets::Look && !sections_[field.section]->is_checked()) ||
@@ -3184,6 +3242,7 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        mime_preview_ = {};
         cancel_import_->set_enabled(false);
         std::string name = selected_preset();
         preset_name_->set_text(name);
@@ -3263,6 +3322,19 @@ private:
             }
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
+            for (auto &row : mime_preview_.rows) {
+                if (!row.selected) continue;
+                XdgRegistry::Version current;
+                int error = 0;
+                auto apps = XdgRegistry::scan_applications(row.mime, current, error);
+                if (error || !current.require_profile(row.version) || app_drafts_.count(row.mime))
+                    return set_status(tr(profile_changed), true);
+                if (!row.supports(apps)) {
+                    row.available = row.selected = false;
+                    preview_preset();
+                    return set_status(row.mime + ": " + tr("Unavailable or incompatible application"), true);
+                }
+            }
         } else {
             Store store;
             unchanged = store.open(false) && store.current(preset_generation_) &&
@@ -3278,6 +3350,13 @@ private:
         auto before = current_preset().fields();
         // Only change the form. Retain the original baselines for three-way
         // merges and let Apply perform validation, journal and activation.
+        for (auto &row : mime_preview_.rows) {
+            if (!row.selected) continue;
+            app_base_[row.mime] = row.version;
+            app_drafts_[row.mime] = row.target;
+            imported_apps_[row.mime] = {row.target, preset_file_.path, preset_file_.base, mime_preview_.profile};
+            row.selected = false;
+        }
         if (sections_[Language]->is_checked()) strcpy(pending_region_.lang, next.session.lang);
         if (sections_[SettingsPresets::Layout]->is_checked()) strcpy(pending_region_.layout, next.session.layout);
         if (sections_[Zone]->is_checked()) strcpy(pending_region_.zone, next.session.zone);
@@ -3319,7 +3398,8 @@ private:
     void build_presets_tab() {
         presets_tab_ = int(pages_.size());
         auto page = std::make_shared<TabPage>("SessionPresets");
-        auto backup = std::make_shared<SectionCard>("Settings backup", "Export the draft without custom wallpaper paths or shell commands.");
+        auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
+        backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         export_backup_ = button("Export backup");
         auto open = button("Import backup");
         cancel_import_ = button("Close preview");
@@ -3373,6 +3453,15 @@ private:
         }
         desktop_section_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Desktop", "Taskbar and pinned applications", desktop_section_);
+        mime_comparison_->on_selected.connect([this](int) { sync_mime_switch(); });
+        include_mime_->on_toggled.connect([this](bool checked) {
+            auto row = selected_comparison();
+            if (!row || !row->available || !row->changed || app_drafts_.count(row->mime)) return;
+            row->selected = checked;
+            preview_preset();
+        });
+        compare->add_full_widget(mime_comparison_, 180);
+        compare->add_row("Include selected file type", "Choose each association separately", include_mime_);
         compare->add_full_widget(differences_, 220);
         stage_preset_ = button("Load selected sections into draft");
         stage_preset_->on_click.connect([this] { load_preset(); });
@@ -3832,6 +3921,8 @@ private:
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
+            for (const auto &mime : XdgRegistry::document_types())
+                if (imported_apps_.count(mime)) discard_app(mime);
             pending_region_ = saved_region_;
             sync_region();
             sync_display_input();
@@ -4994,6 +5085,11 @@ private:
         else if (!appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
         else if (!tx.app_conflict_.empty()) {
             auto mime = tx.app_conflict_;
+            if (imported_apps_.count(mime)) {
+                set_status(mime + ": " + tr(profile_changed), true);
+                update();
+                return;
+            }
             mode_dialog_->present(tr("Default changed: ") + type_label(mime),
                 tr("Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only."),
                 tr("Keep mine"), [this, mime, version = tx.conflict_version_] {
@@ -5087,6 +5183,13 @@ private:
         // A parent preference can affect every subtype's version.
         if (!tx.draft.apps.empty()) {
             for (const auto &[mime, id] : tx.draft.apps) discard_app(mime);
+            if (!mime_preview_.rows.empty()) {
+                XdgRegistry::Choices choices;
+                for (const auto &row : mime_preview_.rows) choices.emplace(row.mime, row.target);
+                SettingsTransfer::Mime::Preview refreshed;
+                if (refreshed.read(choices)) mime_preview_ = std::move(refreshed);
+                else mime_preview_ = {};
+            }
             app_versions_.clear();
             issues_.clear();
             displayed_mime_.clear();
@@ -5179,6 +5282,7 @@ private:
             if (!(applying_ & (repair ? Repairs : Apps))) continue;
             draft.apps.emplace(mime, id);
             draft.versions.emplace(mime, app_base_.at(mime));
+            if (auto it = imported_apps_.find(mime); it != imported_apps_.end()) draft.imports.push_back(it->second);
             if (repair) draft.repairs.emplace(mime, repairs_.at(mime));
         }
         if (applying_ & Startup) {

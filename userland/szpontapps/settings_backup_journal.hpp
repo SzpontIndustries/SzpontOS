@@ -14,6 +14,12 @@ class Journal {
     file_version_t owner{}, directory{}, expected{}, staged{};
     bool ready = false, valid_record = false;
 
+    bool valid_payload() const {
+        std::string preset;
+        SettingsTransfer::Mime::Registry::Choices choices;
+        return SettingsTransfer::unpack(bytes, preset, choices);
+    }
+
     bool paths() {
         char folder[256];
         constexpr size_t suffix = sizeof(".szsettings") - 1;
@@ -56,7 +62,7 @@ class Journal {
         for (auto v : {&directory, &expected, &staged}) *v = {get(), get(), get(), get()};
         path = data.substr(header, end - header);
         bytes = data.substr(end + 1, data.size() - end - 9);
-        return paths() && bytes.size() <= SettingsTransfer::limit && (!ready || staged.filesystem) &&
+        return paths() && valid_payload() && (!ready || staged.filesystem) &&
                !session_same_object(&expected, &staged) && encode() == data;
     }
 
@@ -165,7 +171,7 @@ public:
         bytes = data;
         expected = base;
         directory = folder;
-        if (version.filesystem || !paths()) return State::Failed;
+        if (version.filesystem || !paths() || !valid_payload()) return State::Failed;
         auto state = inspect();
         if (state != State::Pending) return state;
         if (!persist()) return State::Failed;
