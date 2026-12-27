@@ -29,6 +29,7 @@ static bool implicit_print = true;
 static bool need_clock, daystart;
 static struct timespec started, day_end;
 static time_t today;
+static const char *base_arg, *output_arg;
 
 static void report(const char *path) {
     fprintf(stderr, "find: %s: %s\n", path, strerror(errno));
@@ -122,7 +123,7 @@ static int metadata(const char *path, bool logical, struct stat *st) {
 
 enum op { ALWAYS, NAME, INAME, LNAME, ILNAME, PATH, TYPE, SAMEFILE, INUM, LINKS,
           UID, GID, NOUSER, NOGROUP, PERM, SIZE, MTIME, MMIN, NEWER, NEWERMT, NEWERAT, NEWERCT, EMPTY,
-          PRINT, PRINT0, PRUNE, NOT, AND, OR };
+          PRINT, PRINT0, FPRINT0, PRUNE, NOT, AND, OR };
 typedef struct expr {
     enum op op;
     union {
@@ -232,6 +233,21 @@ static void parse_perm(Expr *e, const char *arg) {
 
 static Expr *parse_or(unsigned nesting);
 
+static bool parse_base(char ***args) {
+    const char *word = **args;
+    if (!word) return false;
+    const char *dir;
+    if (!strncmp(word, "--base-directory=", 17)) dir = word + 17;
+    else if (!strcmp(word, "--base-directory") || !strcmp(word, "-base-directory")) {
+        ++*args;
+        dir = **args;
+    } else return false;
+    if (!dir || !*dir || base_arg) fatal("missing or duplicate base directory", word);
+    base_arg = dir;
+    ++*args;
+    return true;
+}
+
 static Expr *primary(unsigned nesting) {
     if (!*tokens) fatal("missing expression", "end of arguments");
     if (nesting > 128) fatal("expression nested too deeply", *tokens);
@@ -242,6 +258,13 @@ static Expr *primary(unsigned nesting) {
         return e;
     }
     if (take("-prune")) return node(PRUNE, NULL, NULL);
+    if (parse_base(&tokens)) return node(ALWAYS, NULL, NULL);
+    if (take("-fprint0")) {
+        if (!*tokens || !**tokens || output_arg) fatal("missing or duplicate output", "-fprint0");
+        output_arg = *tokens++;
+        implicit_print = false;
+        return node(FPRINT0, NULL, NULL);
+    }
     if (take("-daystart")) {
         daystart = true;
         return node(ALWAYS, NULL, NULL);
@@ -331,6 +354,7 @@ static char file_type(mode_t mode) {
 
 typedef struct {
     char *path;
+    const char *relative;
     size_t len;
     const char *name;
     char type;
@@ -355,16 +379,199 @@ static bool compare(const Expr *e, uint64_t value) {
     return value == e->number.count;
 }
 
+static bool same_file(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+/* find --base-directory DIR DIR -type f -fprint0 FILE
+ * Keep the spelling used by -path and -print separate from the record. */
+typedef struct {
+    char path[PATH_MAX];
+    int fd;
+    struct stat st;
+} Directory;
+
+static struct {
+    Directory base, parent;
+    char output[PATH_MAX], temp[PATH_MAX], absolute[PATH_MAX];
+    size_t prefix, leaf;
+    uint64_t bytes;
+    int fd;
+    bool replace, staged;
+    struct stat previous, draft;
+#ifdef __szpontos__
+    file_version_t expected, source, root;
+#endif
+} collection;
+
+/* Do not let realpath erase a parent step or follow a link. */
+static void absolute_path(const char *path, char *out) {
+    if (!*path) fatal("empty path", path);
+    if (*path == '/') strcpy(out, "/");
+    else if (!getcwd(out, PATH_MAX)) fatal("getcwd", strerror(errno));
+    size_t len = strlen(out);
+    for (const char *p = path; *p;) {
+        if (*p == '/') { ++p; continue; }
+        size_t n = strcspn(p, "/");
+        if (n == 2 && !memcmp(p, "..", 2)) fatal("parent component in collection path", path);
+        if (n != 1 || *p != '.') {
+            if (n > NAME_MAX || len + (len > 1) + n >= PATH_MAX) fatal("path too long", path);
+            if (len > 1) out[len++] = '/';
+            memcpy(out + len, p, n);
+            len += n;
+            out[len] = 0;
+        }
+        p += n;
+    }
+}
+
+/* Check every directory component, including those above the base. */
+static void direct_directory(char *path, const struct stat *expected) {
+    struct stat st;
+    for (char *p = path + 1;; ++p) {
+        if (*p && *p != '/') continue;
+        char saved = *p;
+        *p = 0;
+        if (lstat(path, &st)) fatal(path, strerror(errno));
+        if (!S_ISDIR(st.st_mode)) fatal(path, "not a direct directory");
+        *p = saved;
+        if (!saved) break;
+    }
+    if (!same_file(&st, expected)) fatal(path, "directory changed during search");
+}
+
+static void pin_directory(Directory *dir) {
+    dir->fd = open(dir->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (dir->fd < 0 || fstat(dir->fd, &dir->st)) fatal(dir->path, strerror(errno));
+    direct_directory(dir->path, &dir->st);
+}
+
+static void discard_collection(void) {
+    if (!collection.staged) return;
+    int rc;
+#ifdef __szpontos__
+    if (collection.fd >= 0 && fversion(collection.fd, &collection.source)) {
+        report(collection.temp);
+        return;
+    }
+    rc = szpont_publish_file(collection.temp, NULL, 0, &collection.source, NULL);
+#else
+    struct stat st;
+    const char *name = collection.temp + collection.leaf;
+    rc = fstatat(collection.parent.fd, name, &st, AT_SYMLINK_NOFOLLOW);
+    if (!rc && same_file(&st, &collection.draft)) rc = unlinkat(collection.parent.fd, name, 0);
+#endif
+    if (rc) report(collection.temp);
+}
+
+static void begin_collection(void) {
+    Directory *base = &collection.base, *parent = &collection.parent;
+    absolute_path(base_arg, base->path);
+    pin_directory(base);
+    collection.prefix = strlen(base->path);
+    const char *name = strrchr(output_arg, '/');
+    name = name ? name + 1 : output_arg;
+    if (!*name || !strcmp(name, ".")) fatal("invalid manifest name", output_arg);
+    absolute_path(output_arg, collection.output);
+    collection.leaf = strrchr(collection.output, '/') + 1 - collection.output;
+    memcpy(parent->path, collection.output, collection.leaf == 1 ? 1 : collection.leaf - 1);
+    pin_directory(parent);
+#ifdef __szpontos__
+    unsigned long epoch = szpont_tree_epoch();
+#endif
+    if (!fstatat(parent->fd, name, &collection.previous, AT_SYMLINK_NOFOLLOW)) {
+        if (!S_ISREG(collection.previous.st_mode) || collection.previous.st_nlink != 1)
+            fatal(output_arg, "expected an unshared regular file");
+        collection.replace = true;
+#ifdef __szpontos__
+        if (szpont_lversion(collection.output, &collection.expected)) fatal(output_arg, strerror(errno));
+        if (epoch != szpont_tree_epoch()) fatal(output_arg, "manifest changed during lookup");
+#endif
+    } else if (errno != ENOENT) fatal(output_arg, strerror(errno));
+
+    if (atexit(discard_collection)) fatal(output_arg, "cannot register cleanup");
+    memcpy(collection.temp, collection.output, collection.leaf);
+    char *tmp = collection.temp + collection.leaf;
+    size_t space = PATH_MAX - collection.leaf;
+    for (unsigned i = 0; i < 128; ++i) {
+        int n = snprintf(tmp, space, ".find-%ld-%u.tmp", (long)getpid(), i);
+        if (n < 0 || (size_t)n >= space) fatal(output_arg, "temporary path too long");
+        if (!strcmp(tmp, name)) continue;
+        collection.fd = openat(parent->fd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (collection.fd >= 0) {
+            collection.staged = true;
+            if (fstat(collection.fd, &collection.draft)) fatal(collection.temp, strerror(errno));
+#ifdef __szpontos__
+            /* Creating the draft can itself change the base directory. */
+            if (fversion(base->fd, &collection.root)) fatal(base->path, strerror(errno));
+#endif
+            return;
+        }
+        if (errno != EEXIST) fatal(collection.temp, strerror(errno));
+    }
+    fatal(output_arg, "temporary name collisions");
+}
+
+static void finish_collection(void) {
+    Directory *parent = &collection.parent;
+    if (fsync(collection.fd)) fatal(collection.temp, strerror(errno));
+    struct stat written;
+    if (fstat(collection.fd, &written)) fatal(collection.temp, strerror(errno));
+    if (written.st_nlink != 1 || (uint64_t)written.st_size != collection.bytes)
+        fatal(collection.temp, "temporary file changed during search");
+#ifdef __szpontos__
+    if (fversion(collection.fd, &collection.source)) fatal(collection.temp, strerror(errno));
+#endif
+    int rc = close(collection.fd);
+    collection.fd = -1;
+    if (rc) fatal(collection.temp, strerror(errno));
+#ifdef __szpontos__
+    unsigned long epoch = szpont_tree_epoch();
+    file_version_t directory, root;
+    if (fversion(parent->fd, &directory)) fatal(parent->path, strerror(errno));
+    if (fversion(collection.base.fd, &root)) fatal(base_arg, strerror(errno));
+    if (root.changes != collection.root.changes) fatal(base_arg, "base changed during search");
+#endif
+    direct_directory(collection.base.path, &collection.base.st);
+    direct_directory(parent->path, &parent->st);
+#ifdef __szpontos__
+    rc = szpont_publish_sibling(collection.temp, collection.output, &collection.source,
+                                collection.replace ? &collection.expected : NULL, &directory, epoch);
+#else
+    struct stat st;
+    const char *name = collection.output + collection.leaf, *tmp = collection.temp + collection.leaf;
+    if (fstatat(parent->fd, tmp, &st, AT_SYMLINK_NOFOLLOW) || !same_file(&st, &collection.draft))
+        fatal(collection.temp, "temporary file changed");
+    if (!fstatat(parent->fd, name, &st, AT_SYMLINK_NOFOLLOW)) {
+        if (!collection.replace || !same_file(&st, &collection.previous) ||
+            newer(st.st_ctim, collection.previous.st_ctim)) fatal(output_arg, "manifest changed");
+    } else if (errno != ENOENT || collection.replace) fatal(output_arg, strerror(errno));
+    rc = renameat(parent->fd, tmp, parent->fd, name);
+#endif
+    if (rc) fatal(output_arg, strerror(errno));
+    collection.staged = false;
+    if (fsync(parent->fd)) {
+        fprintf(stderr, "find: %s: published but directory sync failed: %s\n", output_arg, strerror(errno));
+        status = 1;
+    }
+    if (close(parent->fd)) report(parent->path);
+    if (close(collection.base.fd)) report(collection.base.path);
+}
+
 /* Write one record including its separator, even for names with newlines. */
-static void emit(Entry *entry, char separator) {
-    entry->path[entry->len] = separator;
+static void write_record(int fd, const char *path, size_t len, const char *label) {
     size_t pos = 0;
-    while (pos <= entry->len) {
-        ssize_t n = write(STDOUT_FILENO, entry->path + pos, entry->len + 1 - pos);
+    while (pos < len) {
+        ssize_t n = write(fd, path + pos, len - pos);
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) fatal("standard output", n ? strerror(errno) : "short write");
+        if (n <= 0) fatal(label, n ? strerror(errno) : "short write");
         pos += n;
     }
+}
+
+static void emit(Entry *entry, char separator) {
+    entry->path[entry->len] = separator;
+    write_record(STDOUT_FILENO, entry->path, entry->len + 1, "standard output");
     entry->path[entry->len] = 0;
 }
 
@@ -472,6 +679,14 @@ static bool evaluate(const Expr *e, Entry *entry) {
         start_directory(entry);
         return entry->empty;
     case PRUNE: entry->prune = true; return true;
+    case FPRINT0: {
+        if (!*entry->relative) return true; /* The base itself is not a record. */
+        if (entry->type != 'f' && entry->type != 'd') fatal(entry->path, "not a direct file or directory");
+        size_t len = strlen(entry->relative) + 1;
+        write_record(collection.fd, entry->relative, len, output_arg);
+        collection.bytes += len;
+        return true;
+    }
     case PRINT: case PRINT0: emit(entry, e->op == PRINT ? '\n' : 0); return true;
     case ALWAYS: return true;
     }
@@ -521,6 +736,9 @@ static void next_name(Entry *entry) {
             return;
         }
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        /* A staging file must not change the result of -empty. */
+        if (output_arg && same_file(&entry->st, &collection.parent.st) &&
+            !strcmp(de->d_name, collection.temp + collection.leaf)) continue;
         entry->next = de->d_name;
         return;
     }
@@ -577,12 +795,54 @@ static Frame *read_directory(Frame *parent, Entry *entry) {
     return frame;
 }
 
+/* Resolve from the pinned base one name at a time. The ordinary traversal
+ * must see the same object, even for roots supplied by -files0-from. */
+static bool collection_entry(Entry *entry, Frame *parent) {
+    Directory *base = &collection.base;
+    char *path = collection.absolute;
+    absolute_path(entry->path, path);
+    size_t n = collection.prefix;
+    if (strncmp(path, base->path, n) || (n > 1 && path[n] && path[n] != '/'))
+        fatal(entry->path, "outside collection base");
+    direct_directory(base->path, &base->st);
+    char *part = path + n;
+    if (*part == '/') ++part;
+    entry->relative = part;
+    int dir = base->fd;
+    struct stat st = base->st;
+    while (*part) {
+        char *slash = strchr(part, '/');
+        if (!slash) {
+            if (parent) {
+                if (fstat(dir, &st)) fatal(entry->path, strerror(errno));
+                if (st.st_dev != parent->dev || st.st_ino != parent->ino)
+                    fatal(entry->path, "parent changed during search");
+            }
+            if (fstatat(dir, part, &st, AT_SYMLINK_NOFOLLOW)) fatal(entry->path, strerror(errno));
+            break;
+        }
+        *slash = 0;
+        int next = openat(dir, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        *slash = '/';
+        if (next < 0) fatal(entry->path, strerror(errno));
+        if (dir != base->fd && close(dir)) fatal(entry->path, strerror(errno));
+        dir = next;
+        part = slash + 1;
+    }
+    if (dir != base->fd && close(dir)) fatal(entry->path, strerror(errno));
+    if (!same_file(&st, &entry->st)) fatal(entry->path, "changed entry or indirect collection path");
+    return !same_file(&st, &collection.draft) &&
+           !(collection.replace && same_file(&st, &collection.previous)) &&
+           strcmp(path, collection.output) && strcmp(path, collection.temp);
+}
+
 static Frame *visit(Frame *parent, Entry *entry, size_t depth, const Expr *expr) {
     entry->logical = follow == 'L' || (follow == 'H' && !depth);
     if (metadata(entry->path, entry->logical, &entry->st) < 0) {
         report(entry->path);
         return NULL;
     }
+    if (output_arg && !collection_entry(entry, parent)) return NULL;
     entry->type = file_type(entry->st.st_mode);
     if (entry->type == 'd') {
         for (Frame *f = parent; f; f = f->parent) {
@@ -650,7 +910,9 @@ typedef struct {
 /* Only the command-line prefix selects roots. Predicate arguments may
  * themselves be named -files0-from. */
 static char **parse_roots(char **args, Roots *roots) {
-    while (*args && (!strcmp(*args, "-P") || !strcmp(*args, "-H") || !strcmp(*args, "-L"))) {
+    while (*args) {
+        if (parse_base(&args)) continue;
+        if (strcmp(*args, "-P") && strcmp(*args, "-H") && strcmp(*args, "-L")) break;
         follow = (*args++)[1];
     }
     if (*args && !strcmp(*args, "--")) ++args;
@@ -718,10 +980,21 @@ static void walk_list(const char *source, const Expr *expr) {
 
 int main(int argc, char **argv) {
     setlocale(LC_CTYPE, "C.UTF-8");
+    if (argc == 2 && !strcmp(argv[1], "--help")) {
+        puts("Usage: find [-P|-H|-L] [--base-directory DIR] [PATH... | -files0-from FILE] [EXPRESSION]\n"
+             "  -print, -print0     print matching paths to stdout\n"
+             "  -fprint0 FILE       atomically write NUL-separated paths relative to DIR\n"
+             "                      (requires --base-directory; defaults to searching DIR)\n"
+             "Example: find --base-directory docs -type f -name '*.txt' -fprint0 list.nul\n"
+             "         xdg-open --base-directory docs --files0-from list.nul");
+        return 0;
+    }
     Roots roots = {0};
     tokens = parse_roots(argc ? argv + 1 : argv, &roots);
     Expr *expr = *tokens ? parse_or(0) : node(ALWAYS, NULL, NULL);
     if (*tokens) fatal("unexpected token", *tokens);
+    if (output_arg && !base_arg) fatal("-fprint0 requires", "--base-directory DIR");
+    if (base_arg && !output_arg) fatal("--base-directory requires", "-fprint0 FILE");
     if (need_clock && clock_gettime(CLOCK_REALTIME, &started) < 0) fatal("clock", strerror(errno));
     if (need_clock && daystart) {
         today = local_day(started.tv_sec);
@@ -734,12 +1007,14 @@ int main(int argc, char **argv) {
         if (midnight == (time_t)-1 && errno) fatal("-daystart", strerror(errno));
         day_end = (struct timespec){midnight - 1, 999999999};
     }
+    if (output_arg) begin_collection();
     if (roots.source) {
         walk_list(roots.source, expr);
     } else if (!roots.count) {
-        walk(".", expr);
+        walk(base_arg ? base_arg : ".", expr);
     } else {
         for (size_t i = 0; i < roots.count; ++i) walk(roots.paths[i], expr);
     }
+    if (output_arg && !status) finish_collection();
     return status;
 }
