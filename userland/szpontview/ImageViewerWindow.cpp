@@ -308,6 +308,37 @@ bool ImageViewerWindow::Preset::record(std::string &bytes, bool reading, uint32_
            io.finish() && bytes.size() == record_size;
 }
 
+bool ImageViewerWindow::SessionEdit::record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot) {
+    BatchExportJournal::Codec io{bytes, reading};
+    // Prefer eight steps on either side, using spare slots at either end.
+    if (!reading && cursor >= frames.size()) return false;
+    uint8_t count = std::min(limit, frames.size());
+    size_t first = std::min(frames.size() - count, cursor > limit / 2 ? cursor - limit / 2 : 0);
+    uint8_t position = cursor - first;
+    auto expected = core;
+    if (!io.scalar(count) || !count || count > limit || !io.scalar(position) || position >= count ||
+        !io.scalar(expected) || expected != core || !io.scalar(slot) ||
+        !io.scalar(reference.width) || !io.scalar(reference.height) || !reference.valid()) return false;
+    if (reading) {
+        first = 0;
+        cursor = position;
+        frames.resize(count);
+    }
+    for (size_t i = first; i < first + count; ++i) {
+        if (!frames[i].transfer(io) || !frames[i].restorable(reference)) return false;
+    }
+    return io.finish() && bytes.size() == record_size(count);
+}
+
+bool ImageViewerWindow::SessionEdit::restore(PngSize size, History &history) const {
+    if (!(reference == size) || cursor >= frames.size() || frames.size() > history.states.size()) return false;
+    for (const auto &frame : frames) if (!frame.restorable(size)) return false;
+    std::copy(frames.begin(), frames.end(), history.states.begin());
+    history.cursor = cursor;
+    history.last = frames.size() - 1;
+    return true;
+}
+
 bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
     const bool history = reading ? journal.slot >= SingleExportJournal::first_undo : undo.phase != ExportUndoJournal::None;
@@ -4870,9 +4901,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
         auto &doc = *job.document;
         if (!job.comparing && doc.collection) {
             const auto &edit = (*doc.collection)[doc.position].edit;
-            if (edit && edit->reference == original.oriented_size() && edit->frame.valid(original.oriented_size())) {
-                job.view.history.push(edit->frame);
-            } else if (edit) job.invalid_edit = true;
+            if (edit && !edit->restore(original.oriented_size(), job.view.history)) job.invalid_edit = true;
         }
     }
     if (job.pixels_only) return;
@@ -5507,7 +5536,7 @@ void ImageViewerWindow::receive_render() try {
                 auto files = std::make_shared<Files>(*doc.collection);
                 (*files)[doc.position].edit.reset();
                 loading_->collection = std::move(files);
-                notice_ = "Ignored edits: normalized image dimensions differ";
+                notice_ = "Ignored edits: incompatible image geometry or memory limit";
             }
             if (doc.skipped) {
                 if (!notice_.empty()) notice_ += " · ";
@@ -5549,7 +5578,7 @@ void ImageViewerWindow::receive_render() try {
             if (current_->collection) {
                 // Published worker snapshots (audit, export, profile save) are immutable.
                 auto files = std::make_shared<Files>(*current_->collection);
-                (*files)[current_->position].edit = collection_edit(job->view.frame());
+                (*files)[current_->position].edit = collection_edit(job->view.history);
                 current_->collection = std::move(files);
                 collection_dirty_ = true;
             }

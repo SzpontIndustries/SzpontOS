@@ -16,7 +16,8 @@ namespace {
 constexpr size_t max_bytes = 512 * 1024, max_files = 4096, max_path = 4095;
 constexpr uint32_t format = 0x31575653; // SVW1, little-endian LP64
 constexpr uint32_t edited_format = 0x32575653; // SVW2
-constexpr size_t max_session = 1 << 20; // bounded space for SVW1's list plus all SVW2 records
+constexpr uint32_t history_format = 0x33575653; // SVW3
+constexpr size_t max_session = max_bytes + 8 + max_files * 1024; // one bounded branch per slot
 
 std::string profile_name() {
     return "szpontview-" + std::to_string(getuid());
@@ -61,7 +62,7 @@ uint32_t checksum(const std::string &bytes, size_t length) {
 // Even a torn final record must not invalidate the approved paths or name.
 size_t core_size(const std::string &bytes, size_t start) {
     uint32_t size;
-    if (bytes.size() - start < 8 || bytes.compare(start, 4, "SVW2")) return 0;
+    if (bytes.size() - start < 8 || (bytes.compare(start, 4, "SVW2") && bytes.compare(start, 4, "SVW3"))) return 0;
     memcpy(&size, bytes.data() + start + 4, 4);
     return size >= 8 && size <= bytes.size() - start ? size : 0;
 }
@@ -100,8 +101,9 @@ bool exact(const file_version_t &a, const file_version_t &b);
 bool private_file(int fd);
 } // namespace
 
-// Store individual scalars, never struct stat padding, pixel buffers or edit history.
+// Store individual scalars, never struct stat padding or pixel buffers.
 bool ImageViewerWindow::Session::encode(std::string &data, const Files *selection) const {
+    static_assert(SessionEdit::record_size(SessionEdit::limit) <= 1024);
     const auto &files = selection ? *selection : this->files;
     if (files.size() > max_files || (!files.empty() && active >= files.size()) ||
         !valid_view(view.zoom, view.pan_x, view.pan_y)) return false;
@@ -113,7 +115,7 @@ bool ImageViewerWindow::Session::encode(std::string &data, const Files *selectio
     auto token = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
     uint32_t edits = std::count_if(files.begin(), files.end(), [](const Entry &e) { return bool(e.edit); });
     data.clear();
-    put(edits ? edited_format : format);
+    put(edits ? history_format : format);
     if (edits) { put(uint32_t{}); put(edits); }
     put(nonce); put(uint32_t(files.size())); put(uint32_t(active));
     put(uint8_t(view.fit)); put(view.zoom); put(view.pan_x); put(view.pan_y);
@@ -157,7 +159,8 @@ bool ImageViewerWindow::Session::encode(std::string &data, const Files *selectio
 
 bool ImageViewerWindow::Session::decode(const std::string &data) {
     if (data.size() < sizeof(uint32_t) || data.size() > max_session) return false;
-    const bool edited = !data.compare(0, 4, "SVW2");
+    const bool history = !data.compare(0, 4, "SVW3");
+    const bool edited = history || !data.compare(0, 4, "SVW2");
     size_t core = edited ? core_size(data, 0) : data.size();
     if (!core || core > max_bytes + (edited ? 8 : 0)) return false;
     size_t pos = 0, end = core - sizeof(uint32_t);
@@ -176,7 +179,7 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
     uint32_t magic, count, index, size, edits{};
     uint64_t nonce;
     uint8_t fit;
-    if (!get(magic) || magic != (edited ? edited_format : format) ||
+    if (!get(magic) || magic != (history ? history_format : edited ? edited_format : format) ||
         (edited && (!get(size) || size != core || !get(edits))) || !get(nonce) || !get(count) || count > max_files ||
         !get(index) || index >= std::max(count, 1u) || !get(fit) || fit > 1 || !get(view.zoom) ||
         !get(view.pan_x) || !get(view.pan_y) || !valid_view(view.zoom, view.pan_x, view.pan_y)) return false;
@@ -202,18 +205,37 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
         }
     }
     if (pos != end) return false;
-    damaged_edits = edits > count || data.size() - core != size_t(edits) * Preset::record_size;
-    for (uint32_t n = 0; n < std::min(edits, count) && data.size() - core >= Preset::record_size; ++n) {
-        auto record = data.substr(core, Preset::record_size);
-        core += Preset::record_size;
-        Preset edit;
+    damaged_edits = edits > count;
+    for (uint32_t n = 0; n < std::min(edits, count); ++n) {
+        size_t length = Preset::record_size;
+        if (history && core < data.size()) {
+            const auto states = uint8_t(data[core]);
+            if (!states || states > SessionEdit::limit) { damaged_edits = true; break; }
+            length = SessionEdit::record_size(states);
+        }
+        if (length > data.size() - core) { damaged_edits = true; break; }
+        auto record = data.substr(core, length);
+        core += length;
+        SessionEdit edit;
         uint32_t slot{};
-        if (!edit.record(record, true, crc, slot) || slot >= count || files[slot].edit) {
+        bool valid;
+        if (history) valid = edit.record(record, true, crc, slot);
+        else {
+            Preset legacy;
+            valid = legacy.record(record, true, crc, slot);
+            if (valid) {
+                edit.reference = legacy.reference;
+                edit.frames = {Frame::original(legacy.reference), legacy.frame};
+                edit.cursor = 1;
+            }
+        }
+        if (!valid || slot >= count || files[slot].edit) {
             damaged_edits = true;
             continue;
         }
-        files[slot].edit = std::make_shared<Preset>(edit);
+        files[slot].edit = std::make_shared<SessionEdit>(std::move(edit));
     }
+    damaged_edits |= core != data.size();
     return true;
 }
 
@@ -958,10 +980,13 @@ void ImageViewerWindow::browse_collections() try {
     submit_profile(task);
 } catch (const std::bad_alloc &) { fail("Collections", "Not enough memory to load collections"); }
 
-std::shared_ptr<const ImageViewerWindow::Preset> ImageViewerWindow::collection_edit(const Frame &frame) const {
-    auto size = current_->original.oriented_size();
-    if (frame == Frame::original(size)) return {};
-    return std::make_shared<Preset>(Preset{size, frame});
+std::shared_ptr<const ImageViewerWindow::SessionEdit> ImageViewerWindow::collection_edit(const History &history) const {
+    if (!history.last) return {};
+    auto edit = std::make_shared<SessionEdit>();
+    edit->reference = current_->original.oriented_size();
+    edit->cursor = history.cursor;
+    edit->frames.assign(history.states.begin(), history.states.begin() + history.last + 1);
+    return edit;
 }
 
 void ImageViewerWindow::collection_saved() {
@@ -1011,7 +1036,7 @@ void ImageViewerWindow::save_collection(bool clear, Library operation, NamedList
                 }
                 if (session.active == session.files.size()) { fail(directory_, "Current image missing from folder"); return; }
             } else session.files.push_back({{current_file_, displayed_.token(), parent}, displayed_});
-            session.files[session.active].edit = collection_edit(painted_.frame());
+            session.files[session.active].edit = collection_edit(painted_.history);
         }
     }
     // A fresh nonce even for an empty list makes a clear visible to stale windows.
@@ -1133,6 +1158,9 @@ void ImageViewerWindow::choose_repair(const std::shared_ptr<Session> &session, b
                     }
                     auto summary = std::to_string(count) + " found · " + std::to_string(changed) +
                         " changed/replaced · " + std::to_string(session->missing.size() - count) + " missing";
+                    const auto lost = std::count_if(session->changes.begin(), session->changes.end(),
+                        [&](const auto &match) { return session->files[match.index].edit && !match.candidate.edit; });
+                    if (lost) summary += "\n" + std::to_string(lost) + " will lose saved edits and history.";
                     confirm_->present("Repair saved paths?", summary + "\n" + session->changes.front().candidate.path,
                         changed ? "Approve all" : "Use matches", [this, session] {
                             for (auto &match : session->changes) session->accept(match);
@@ -1154,7 +1182,7 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
         auto &match = session->changes[session->cursor];
         confirm_->present(match.replaced ? "Image or folder replaced" : match.changed ? "Saved image changed" : "Moved image",
             session->files[match.index].path + "\nUse: " + match.candidate.path +
-                (session->files[match.index].edit && !match.candidate.edit ? "\nInclude without previous edits?" : ""), "Include",
+                (session->files[match.index].edit && !match.candidate.edit ? "\nInclude without previous edits and history?" : ""), "Include",
             [this, session] { session->accept(session->changes[session->cursor++]); review_collection(session); }, "Skip",
             [this, session, index = match.index] {
                 ++session->cursor;

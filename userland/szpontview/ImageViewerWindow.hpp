@@ -67,11 +67,11 @@ private:
         bool matches(const Snapshot &other) const;
         file_version_t token() const;
     } displayed_, observed_, folder_;
-    struct Preset;
+    struct SessionEdit;
     struct Entry : SzpontUI::FilePicker::OpenFile {
         Snapshot pinned{};
         std::shared_ptr<PortableCollection> base{};
-        std::shared_ptr<const Preset> edit{};
+        std::shared_ptr<const SessionEdit> edit{};
         bool accepts(const Snapshot &named) const;
         enum State { Valid, Missing, Changed };
         State audit(Snapshot &named) const;
@@ -214,6 +214,7 @@ private:
         }
     };
     struct Frame {
+        static constexpr size_t encoded_size = 1 + 8 + 32 + 16;
         // Source window -> sampled grid -> exact grid crop -> manual orientation.
         // A subsequent resize folds the crop into the source window once.
         Resize resize;
@@ -223,6 +224,13 @@ private:
         template<class Codec> bool transfer(Codec &io);
         bool valid(PngSize original) const {
             return resize.source.fits(original) && resize.size.valid() && (!crop || crop->fits(resize.size));
+        }
+        bool restorable(PngSize original) const {
+            if (!valid(original)) return false;
+            // History stores geometry, not pixels. Budget the immutable source
+            // and one RGBA sampling grid, regardless of the branch length.
+            const auto grid = resize.size;
+            return 4ull * (original.width * original.height + grid.width * grid.height) <= (128u << 20);
         }
         PngRegion region() const {
             return crop.value_or(PngRegion{0, 0, resize.size}).oriented(resize.size, transform);
@@ -237,7 +245,7 @@ private:
         Frame frame;
         // SVW2: core checksum, slot, normalized size, frame flags, grid,
         // fixed-point source window, crop and independent record checksum.
-        static constexpr size_t record_size = 4 + 4 + 8 + 1 + 8 + 32 + 16 + 4;
+        static constexpr size_t record_size = 4 + 4 + 8 + Frame::encoded_size + 4;
         bool record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot);
         Frame resolve(PngSize source) const;
         std::string description() const;
@@ -290,6 +298,19 @@ private:
         bool operator!=(const History &other) const {
             return cursor != other.cursor || last != other.last || states != other.states;
         }
+    };
+    // Only populated slots own frames. Keep the full live branch during
+    // navigation, but persist a bounded window around the painted cursor.
+    struct SessionEdit {
+        PngSize reference;
+        std::vector<Frame> frames;
+        size_t cursor{};
+        static constexpr size_t limit = 17;
+        static constexpr size_t record_size(size_t count) {
+            return 2 + 4 + 4 + 8 + count * Frame::encoded_size + 4;
+        }
+        bool record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot);
+        bool restore(PngSize size, History &history) const;
     };
     struct View : Presentation {
         History history;
@@ -419,7 +440,7 @@ private:
     void select_tile(size_t position);
     std::shared_ptr<Document> current_, loading_;
     bool unsaved_{}, pasting_{}, collection_dirty_{};
-    std::shared_ptr<const Preset> collection_edit(const Frame &frame) const;
+    std::shared_ptr<const SessionEdit> collection_edit(const History &history) const;
     void collection_saved();
     size_t collection_cursor_{};
     bool deferred_sync_{false};
