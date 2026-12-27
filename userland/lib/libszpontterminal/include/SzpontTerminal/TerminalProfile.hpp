@@ -79,7 +79,6 @@ private:
                                          TerminalMerge &merge, Stage stage, TerminalProfile &published, bool recovery);
     static bool merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
                            const TerminalProfile &disk, TerminalMerge &merge, std::string &error);
-    void install(TerminalProfile profile, bool notify);
     TerminalProfile profile_, runtime_;
     TerminalMerge retry_;
 };

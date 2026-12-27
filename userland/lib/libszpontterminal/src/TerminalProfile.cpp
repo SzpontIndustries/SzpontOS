@@ -151,12 +151,29 @@ TerminalProfiles &TerminalProfiles::instance() {
 }
 
 TerminalProfiles::TerminalProfiles() {
-    auto &themes = ThemeManager::instance();
-    themes.enable_profile();
-    install(read(), false);
-    themes.configuration_changed.connect([this](const std::string &name) {
-        if (name.empty() || name == "terminal.conf") refresh();
-    });
+    ThemeManager::instance().attach_profile([this](bool background) -> ThemeManager::ProfileInstall {
+        // Recovery may sync a directory. Never run it in the X11 watcher or
+        // touch the live profile from the worker. A rename invalidates this
+        // scan and the manager will collect the resulting pair again.
+        if (TerminalProfileJournal::possible(profile_directory())) {
+            if (!background) return {};
+            TerminalMerge merge;
+            TerminalProfile published;
+            std::string error;
+            recover(merge, error, published);
+        }
+        ProfileRead status;
+        auto next = read_profile("terminal", TerminalProfile{}, load_terminal, &status);
+        if (status != ProfileRead::Loaded && status != ProfileRead::Missing) return {};
+        auto runtime = next;
+        if (!shell_available(runtime.shell)) runtime.shell = "/bin/sh";
+        return [this, next = std::move(next), runtime = std::move(runtime)]() mutable {
+            if (next == profile_ && runtime == runtime_) return false;
+            profile_ = std::move(next);
+            runtime_ = std::move(runtime);
+            return true;
+        };
+    }, [this] { changed(); });
 }
 
 TerminalProfile TerminalProfiles::read() const {
@@ -170,22 +187,27 @@ TerminalProfile TerminalProfiles::read(ProfileRead *status) const {
 }
 
 TerminalProfile TerminalProfiles::read(ProfileRead *status, TerminalMerge &merge, std::string &error) const {
-    TerminalProfile published;
-    recover(merge, error, published);
-    return read_profile("terminal", profile_, load_terminal, status);
+    if (merge.awaiting_confirmation() || TerminalProfileJournal::possible(profile_directory())) {
+        CommittedRead recovery;
+        if (!recovery.begin()) {
+            if (status) *status = ProfileRead::Conflict;
+            return profile_;
+        }
+        TerminalProfile published;
+        recover(merge, error, published);
+    }
+    // Standalone recovery can itself replace terminal.conf and its intent.
+    CommittedRead read;
+    if (read.begin()) {
+        auto next = read_profile("terminal", profile_, load_terminal, status);
+        if (read.stable()) return next;
+    }
+    if (status) *status = ProfileRead::Conflict;
+    return profile_;
 }
 
 void TerminalProfiles::refresh() {
-    install(read(), true);
-}
-
-void TerminalProfiles::install(TerminalProfile profile, bool notify) {
-    bool edited = !(profile == profile_);
-    profile_ = profile;
-    if (!shell_available(profile.shell)) profile.shell = "/bin/sh";
-    if (!edited && profile == runtime_) return;
-    runtime_ = std::move(profile);
-    if (notify) changed();
+    ThemeManager::instance().refresh_profile(true);
 }
 
 void TerminalMerge::resolve(DialogPanel &dialog, std::function<void()> resume, const TerminalTranslate &translate) {
@@ -280,9 +302,7 @@ ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalP
                                    std::string &error, TerminalMerge &merge, Stage stage) {
     TerminalProfile published;
     auto result = publish(draft, base, error, merge, stage, published);
-    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-        install(std::move(published), true);
-    }
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) refresh();
     return result;
 }
 

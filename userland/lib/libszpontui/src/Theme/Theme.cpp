@@ -1,9 +1,11 @@
 #include <SzpontUI/Theme/Theme.hpp>
+#include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Theme/SzpontTheme.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <climits>
 #include <cerrno>
@@ -14,6 +16,8 @@
 #include <fcntl.h>
 #include <map>
 #include <optional>
+#include <pthread.h>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
@@ -35,7 +39,18 @@ std::string xdg_path(const char *variable, const char *suffix) {
     return home && *home == '/' ? std::string(home) + suffix : std::string{};
 }
 
+static bool system_profile() {
+    const char *mode = getenv("SZPONT_SYSTEM_ONLY");
+    return mode && !strcmp(mode, "1");
+}
+
+static std::string coordinator_directory() {
+    const char *home = getenv("HOME");
+    return home && *home == '/' ? std::string(home) + "/.config/szpontos" : std::string{};
+}
+
 std::string profile_directory() {
+    if (system_profile()) return {};
     auto base = xdg_path("XDG_CONFIG_HOME", "/.config");
     return base.empty() ? base : base + "/szpontos";
 }
@@ -172,6 +187,44 @@ static bool same_version(const file_version_t &a, const file_version_t &b) {
     return same_object(a, b) && a.changes == b.changes;
 }
 
+bool CommittedRead::begin() {
+    dir_ = profile_directory();
+    coordinator_ = coordinator_directory();
+    if (dir_.empty() || coordinator_.empty() || getuid() != geteuid() || getgid() != getegid()) return false;
+    lock_ = open((coordinator_ + "/.settings.lock").c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (lock_ < 0) {
+        if (errno != ENOENT) return false;
+    } else {
+        struct stat st{};
+        if (fstat(lock_, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+            (st.st_mode & 0022) || flock(lock_, LOCK_SH | LOCK_NB)) return false;
+    }
+    return sample(versions_);
+}
+
+bool CommittedRead::sample(Versions &out) const {
+    // A crash can release the lock before rollback. Only the rename to
+    // .committed makes the new set visible; cleanup may still be outstanding.
+    file_version_t journal{}, held{};
+    return dir_ == profile_directory() && coordinator_ == coordinator_directory() &&
+           named_version(dir_, out[0]) && named_version(coordinator_, out[1]) &&
+           named_version(dir_ + "/appearance.conf", out[2]) &&
+           named_version(dir_ + "/terminal.conf", out[3]) &&
+           named_version(coordinator_ + "/.settings.committed", out[4]) &&
+           named_version(coordinator_ + "/.settings.journal", journal) && !journal.filesystem &&
+           named_version(coordinator_ + "/.settings.lock", out[5]) &&
+           (lock_ < 0 || !fversion(lock_, &held)) && same_version(held, out[5]);
+}
+
+bool CommittedRead::matches(const Versions &other) const {
+    return std::equal(versions_.begin(), versions_.end(), other.begin(), same_version);
+}
+
+bool CommittedRead::stable() const {
+    Versions now{};
+    return sample(now) && matches(now);
+}
+
 // Both names must belong to one stable view of the locked directory. Only
 // refresh its change counter, never the expected source or destination.
 ProfileFile::Placement ProfileFile::observe(const std::string &temp, const file_version_t &source,
@@ -285,6 +338,7 @@ namespace {
 constexpr const char *system_themes = "/usr/share/szpontui/themes";
 
 std::string user_themes() {
+    if (system_profile()) return {};
     auto base = xdg_path("XDG_DATA_HOME", "/.local/share");
     return base.empty() ? base : base + "/szpontui/themes";
 }
@@ -414,6 +468,16 @@ bool load_theme(const std::string &directory, const std::string &id, int scale, 
     return true;
 }
 
+bool resolve_theme(const std::string &id, int scale, bool system_only, const std::string &accent,
+                   ThemeDefinition &definition) {
+    if (!valid_id(id) || !valid_scale(scale)) return false;
+    const bool built_in = id == "dark" || id == "light";
+    if (!load_theme(system_themes, id, scale, definition) &&
+        (system_only || built_in || !load_theme(user_themes(), id, scale, definition))) return false;
+    if (!system_only) apply_accent_override(*definition.theme, definition.dark, accent);
+    return true;
+}
+
 } // namespace
 
 bool operator==(const Appearance &a, const Appearance &b) {
@@ -423,6 +487,48 @@ bool operator==(const Appearance &a, const Appearance &b) {
            a.panel_height == b.panel_height && a.window_radius == b.window_radius &&
            a.border_width == b.border_width;
 }
+
+struct ThemeManager::ProfileMonitor {
+    static void apply(ThemeManager &manager, const std::string &id, int scale, ThemeDefinition definition) {
+        manager.theme_ = std::move(definition.theme);
+        manager.active_id_ = id;
+        manager.scale_ = scale;
+        manager.spacing_ = definition.spacing;
+        manager.control_height_ = definition.control_height;
+        manager.dark_ = definition.dark;
+        manager.changed();
+    }
+
+    struct Scan {
+        ProfileStage stage;
+        ProfileInstall install;
+        Appearance base, next;
+        ThemeDefinition definition;
+        CommittedRead::Versions versions{};
+        bool valid{};
+        std::atomic<bool> done{};
+
+        void load(bool background) {
+            CommittedRead read;
+            if (!read.begin()) return;
+            ProfileRead status;
+            next = snapshot_appearance(status);
+            if (status != ProfileRead::Loaded && status != ProfileRead::Missing) return;
+            if ((next.theme != base.theme || next.scale != base.scale || next.accent != base.accent) &&
+                !resolve_theme(next.theme, next.scale, false, next.accent, definition)) return;
+            if (stage && !(install = stage(background))) return;
+            versions = read.versions();
+            valid = read.stable();
+        }
+    };
+    std::unique_ptr<Scan> scan;
+    std::optional<CommittedRead::Versions> installed;
+    ProfileStage stage;
+    std::function<void()> notify;
+    pthread_t worker{};
+    bool running{}, dirty{}, armed{}, delivering{};
+    ~ProfileMonitor() { if (running) pthread_join(worker, nullptr); }
+};
 
 ThemeManager &ThemeManager::instance() {
     static ThemeManager instance;
@@ -445,21 +551,9 @@ void ThemeManager::set_theme(std::shared_ptr<Theme> theme) {
 }
 
 bool ThemeManager::select(const std::string &id, int scale, bool system_only) {
-    if (!valid_id(id) || !valid_scale(scale)) return false;
     ThemeDefinition definition;
-    const bool built_in = id == "dark" || id == "light";
-    if (!load_theme(system_themes, id, scale, definition) &&
-        (system_only || built_in || !load_theme(user_themes(), id, scale, definition))) return false;
-    if (!system_only) {
-        apply_accent_override(*definition.theme, definition.dark, appearance_.accent);
-    }
-    theme_ = std::move(definition.theme);
-    active_id_ = id;
-    scale_ = scale;
-    spacing_ = definition.spacing;
-    control_height_ = definition.control_height;
-    dark_ = definition.dark;
-    changed();
+    if (!resolve_theme(id, scale, system_only, appearance_.accent, definition)) return false;
+    ProfileMonitor::apply(*this, id, scale, std::move(definition));
     return true;
 }
 
@@ -524,7 +618,13 @@ Appearance ThemeManager::read_appearance() const {
 }
 
 Appearance ThemeManager::read_appearance(ProfileRead *status) const {
-    return read_profile("appearance", appearance_, load_appearance, status);
+    CommittedRead read;
+    if (read.begin()) {
+        auto next = read_profile("appearance", appearance_, load_appearance, status);
+        if (read.stable()) return next;
+    }
+    if (status) *status = ProfileRead::Conflict;
+    return appearance_;
 }
 
 Appearance ThemeManager::snapshot_appearance(ProfileRead &status) {
@@ -532,52 +632,142 @@ Appearance ThemeManager::snapshot_appearance(ProfileRead &status) {
 }
 
 void ThemeManager::enable_profile() {
-    if (profile_enabled_) return;
+    if (profile_enabled_ || profile_directory().empty() || coordinator_directory().empty()) return;
+    monitor_ = std::make_unique<ProfileMonitor>();
     profile_enabled_ = true;
-    if (profile_directory().empty()) return;
-    watch_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-    refresh_profile();
+    refresh_profile(true);
+    // Audit periodically: a rename of an ancestor need not generate any
+    // event on the watched inode. Also covers a silently lost descriptor.
+    if (auto *app = Application::instance()) app->set_interval(5000, [this] {
+        if (!watching() || monitor_->scan) return;
+        CommittedRead read;
+        if (monitor_->installed && read.begin() && read.matches(*monitor_->installed) &&
+            fcntl(watch_fd_, F_GETFD) >= 0) return;
+        monitor_->armed = false;
+        refresh_profile();
+    });
+}
+
+bool ThemeManager::watching() const {
+    return monitor_ && monitor_->armed && !monitor_->dirty;
+}
+
+void ThemeManager::attach_profile(ProfileStage stage, std::function<void()> notify) {
+    enable_profile();
+    if (!monitor_) return;
+    monitor_->stage = std::move(stage);
+    monitor_->notify = std::move(notify);
+    monitor_->installed.reset();
+    refresh_profile(true);
 }
 
 void ThemeManager::refresh_profile(bool check_file) {
-    if (!profile_enabled_) return;
-    auto dir = profile_directory();
-    if (dir.empty()) return;
-    bool update_app = check_file || watch_ < 0;
-    if (watch_fd_ >= 0) {
-        alignas(struct inotify_event) char buffer[2048];
-        ssize_t size;
-        while ((size = read(watch_fd_, buffer, sizeof(buffer))) > 0) {
-            for (size_t offset = 0; offset + sizeof(struct inotify_event) <= static_cast<size_t>(size);) {
-                auto *event = reinterpret_cast<const struct inotify_event *>(buffer + offset);
-                if (event->mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF)) watch_ = -1;
-                if (event->mask & IN_Q_OVERFLOW) {
-                    update_app = true;
-                } else if (event->len) {
-                    if (strcmp(event->name, "appearance.conf") == 0) update_app = true;
-                    else configuration_changed(event->name);
-                }
-                offset += sizeof(*event) + event->len;
+    if (!monitor_) return;
+    auto &m = *monitor_;
+    const bool retry = m.dirty;
+    const bool polling = !m.armed && !retry && m.installed.has_value();
+    m.dirty |= check_file;
+    // Events are invalidations, never values. Bound the drain even under a
+    // continuous stream; a full queue and a detached watch both need a rescan.
+    alignas(inotify_event) char buffer[4096];
+    for (int batch = 0; m.armed && batch < 4; ++batch) {
+        auto n = read(watch_fd_, buffer, sizeof(buffer));
+        if (n <= 0) {
+            if (!n || errno != EAGAIN) m.armed = false;
+            break;
+        }
+        for (size_t pos = 0; pos < size_t(n);) {
+            inotify_event event{};
+            if (size_t(n) - pos < sizeof(event)) { m.armed = false; break; }
+            memcpy(&event, buffer + pos, sizeof(event));
+            pos += sizeof(event);
+            if (event.len > size_t(n) - pos || (event.mask & (IN_IGNORED | IN_DELETE_SELF |
+                    IN_MOVE_SELF | IN_UNMOUNT | IN_Q_OVERFLOW))) { m.armed = false; break; }
+            // Opening the standalone writer lock for recovery also generates
+            // CLOSE_WRITE, even when a merge conflict prevents publication.
+            if (std::string_view(buffer + pos, strnlen(buffer + pos, event.len)) != ".terminal.lock")
+                m.dirty = true;
+            pos += event.len;
+        }
+    }
+    if (!m.armed) {
+        if (watch_fd_ >= 0) close(watch_fd_);
+        watch_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        const auto dir = profile_directory(), coordinator = coordinator_directory();
+        constexpr auto mask = IN_ONLYDIR | IN_MOVE | IN_CREATE | IN_DELETE | IN_CLOSE_WRITE |
+                              IN_ATTRIB | IN_MODIFY | IN_DELETE_SELF | IN_MOVE_SELF;
+        m.armed = watch_fd_ >= 0 && inotify_add_watch(watch_fd_, dir.c_str(), mask) >= 0;
+        if (watch_fd_ >= 0 && dir != coordinator)
+            m.armed &= inotify_add_watch(watch_fd_, coordinator.c_str(), mask) >= 0;
+        if (polling && check_file && !m.armed) {
+            CommittedRead read;
+            if (read.begin() && read.matches(*m.installed)) {
+                m.dirty = false;
+                return;
             }
         }
-        if (watch_ < 0) {
-            watch_ = inotify_add_watch(watch_fd_, dir.c_str(),
-                                      IN_MOVED_TO | IN_CLOSE_WRITE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF);
-            update_app = true;
+        m.dirty = true;
+    }
+    if (m.dirty && !m.scan && !m.delivering) scan_profile(!check_file || retry || polling);
+}
+
+void ThemeManager::scan_profile(bool background) {
+    auto &m = *monitor_;
+    m.dirty = false;
+    m.scan = std::make_unique<ProfileMonitor::Scan>();
+    m.scan->stage = m.stage;
+    m.scan->base = appearance_;
+    auto *app = Application::instance();
+    if (background && app) {
+        m.running = pthread_create(&m.worker, nullptr, [](void *arg) -> void * {
+            auto &scan = *static_cast<ProfileMonitor::Scan *>(arg);
+            try { scan.load(true); } catch (...) { scan.valid = false; }
+            scan.done.store(true);
+            return nullptr;
+        }, m.scan.get()) == 0;
+        if (m.running) {
+            app->set_timeout(20, [this] { finish_profile(); });
+            return;
         }
     }
-    if (update_app) {
-        auto next = read_appearance();
-        if (!(next == appearance_)) {
-            const bool update_theme = !active_id_.empty() &&
-                                      (next.theme != appearance_.theme || next.scale != appearance_.scale ||
-                                       next.accent != appearance_.accent);
-            appearance_ = std::move(next);
-            if (update_theme) select(appearance_.theme, appearance_.scale);
-            appearance_changed();
+    m.scan->load(!app);
+    finish_profile();
+}
+
+void ThemeManager::finish_profile() {
+    auto &m = *monitor_;
+    if (m.running) {
+        if (!m.scan->done.load()) {
+            Application::instance()->set_timeout(20, [this] { finish_profile(); });
+            return;
+        }
+        pthread_join(m.worker, nullptr);
+        m.running = false;
+    }
+    auto scan = std::move(m.scan);
+    // The worker released its lock before handing off to X11. Reject a
+    // stale result even if the subsequent notification hasn't arrived yet.
+    {
+        CommittedRead read;
+        if (m.dirty || !scan->valid || !(scan->base == appearance_) ||
+            !read.begin() || !read.matches(scan->versions)) {
+            m.dirty = true; // Application's fallback timer retries without waiting for an unlock event.
+            return;
         }
     }
-    if (update_app) configuration_changed({});
+    m.installed = scan->versions;
+    m.delivering = true;
+    const bool terminal_changed = scan->install && scan->install();
+    auto &next = scan->next;
+    if (!(next == appearance_)) {
+        appearance_ = std::move(next);
+        if (!active_id_.empty() && scan->definition.theme)
+            ProfileMonitor::apply(*this, appearance_.theme, appearance_.scale, std::move(scan->definition));
+        appearance_changed();
+    }
+    if (terminal_changed) m.notify();
+    configuration_changed({});
+    m.delivering = false;
 }
 
 void AppearanceMerge::resolve(bool keep_local) {

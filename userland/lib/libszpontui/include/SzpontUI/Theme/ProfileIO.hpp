@@ -2,6 +2,7 @@
 
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Core/FileSync.hpp>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,26 @@ bool read_ini(const std::string &path, Entries &entries);
 bool read_ini(int fd, Entries &entries);
 bool integer(const std::string &value, int minimum, int maximum, int &out);
 bool make_directory(const std::string &path);
+
+// A missing name is a version too. The account coordinator always lives under
+// HOME, even when the files it publishes are in a different XDG directory.
+class CommittedRead {
+public:
+    using Versions = std::array<file_version_t, 6>;
+    CommittedRead() = default;
+    CommittedRead(const CommittedRead &) = delete;
+    CommittedRead &operator=(const CommittedRead &) = delete;
+    ~CommittedRead() { if (lock_ >= 0) close(lock_); }
+    bool begin();
+    bool stable() const;
+    const Versions &versions() const { return versions_; }
+    bool matches(const Versions &other) const;
+private:
+    bool sample(Versions &out) const;
+    std::string dir_, coordinator_;
+    int lock_{-1};
+    Versions versions_{};
+};
 
 class ProfileFile {
 public:

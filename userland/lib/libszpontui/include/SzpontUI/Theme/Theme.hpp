@@ -115,8 +115,13 @@ public:
     void enable_profile();
     int watch_fd() const { return watch_fd_; }
     bool profile_enabled() const { return profile_enabled_; }
-    bool watching() const { return watch_ >= 0; }
+    bool watching() const;
     void refresh_profile(bool check_file = false);
+    // Optional companion library: decode off-thread, install silently on the
+    // UI thread, then notify once both live profiles have been replaced.
+    using ProfileInstall = std::function<bool()>;
+    using ProfileStage = std::function<ProfileInstall(bool allow_recovery)>;
+    void attach_profile(ProfileStage stage, std::function<void()> notify);
     Appearance read_appearance() const;
     Appearance read_appearance(ProfileRead *status) const;
     // Disk-only operations for background transactions; no signals or theme selection.
@@ -146,7 +151,10 @@ private:
     int spacing_{8};
     int control_height_{36};
     int watch_fd_{-1};
-    int watch_{-1};
+    struct ProfileMonitor;
+    std::unique_ptr<ProfileMonitor> monitor_;
+    void scan_profile(bool background);
+    void finish_profile();
     bool dark_{true};
     bool profile_enabled_{false};
 };
