@@ -150,6 +150,12 @@ static FileResult open_snapshot(const std::string &path, int &fd, struct stat &s
     return FileResult::Ok;
 }
 
+static bool same_folder_metadata(const std::string &directory, const struct stat &expected) {
+    struct stat current{};
+    return !S_ISDIR(expected.st_mode) || (!lstat(directory.c_str(), &current) &&
+        same_file(expected, current) && current.st_mode == expected.st_mode && same_ownership(expected, current));
+}
+
 Inspection Document::inspect() const {
     if (path.empty()) return {};
     const auto directory = folder(path);
@@ -161,11 +167,7 @@ Inspection Document::inspect() const {
     if (state == FileResult::Missing) return {DiskChange::Deleted};
     if (state != FileResult::Ok) return {DiskChange::Unavailable};
     close(fd);
-    const auto &expected = parent_info.identity;
-    struct stat folder_now{};
-    if (S_ISDIR(expected.st_mode) && (lstat(directory.c_str(), &folder_now) ||
-        !same_file(expected, folder_now) || folder_now.st_mode != expected.st_mode ||
-        !same_ownership(expected, folder_now))) return {DiskChange::Folder};
+    if (!same_folder_metadata(directory, parent_info.identity)) return {DiskChange::Folder};
     file_version_t latest{};
     if (!attached(directory, parent)) return {DiskChange::Folder};
     if (szpont_lversion(path.c_str(), &latest) || !same_version(observed, latest))
@@ -4500,11 +4502,136 @@ void SaveBatch::prepare(std::string &error) {
         r.metadata = fingerprint(buffer.metadata());
         r.encoding = unsigned(buffer.encoding);
         r.ending = buffer.preferred;
-        e.draft.reset();
-        e.base.reset();
+        e.choice = Choice::Resume;
         e.store.reset();
     }
-    write(error);
+    if (write(error)) preflight();
+}
+
+void SaveBatch::preflight() {
+    struct Target {
+        Entry *entry;
+        file_version_t parent, file;
+        std::string leaf;
+        bool staged{};
+    };
+    struct Space {
+        uint64_t filesystem, unit, available, free_nodes, blocks{}, nodes{};
+    };
+    std::vector<Target> targets;
+    std::vector<Space> volumes;
+    for (auto &e : entries) {
+        e.problem.clear();
+        if (!e.base || e.choice == Choice::Skip || e.choice == Choice::Review) continue;
+        const auto &doc = *e.base;
+        const bool copy = e.choice == Choice::Copy;
+        const auto intent = copy ? nullptr : doc.unresolved;
+        std::string path = e.selection ? e.selection->path : intent ? intent->target.path : doc.path;
+        std::string bytes;
+        if (!e.draft->buffer.serialize(bytes, e.problem)) continue;
+        if (path.empty() || (copy && !e.selection)) {
+            e.problem = copy ? "Choose a new name for the copy." : "Choose a filename before saving.";
+            continue;
+        }
+        normalize_path(path);
+        Directory dir(folder(path));
+        if (!dir.valid() || access(dir.path.c_str(), W_OK | X_OK)) {
+            e.problem = "Folder unavailable or not writable.";
+            continue;
+        }
+        Destination disk(path);
+        auto &target = targets.emplace_back(Target{&e, dir.id, disk.version, path.substr(path.rfind('/') + 1)});
+        if (!same_generation(dir.id, disk.parent) || !dir.valid() ||
+            (e.selection && !same_generation(dir.id, e.selection->parent))) {
+            e.problem = "Destination folder changed or unavailable.";
+            continue;
+        }
+        if (intent) {
+            std::string reason;
+            auto state = reconcile(dir, *intent, reason);
+            if (state == StoreResult::InspectPending) e.problem = reason;
+            else if (bytes != intent->contents) e.problem = "Finish the earlier revision first.";
+            continue; // The temporary inode already exists.
+        }
+        if (e.selection) {
+            if (e.selection->version || disk.state != FileResult::Missing || path == doc.path ||
+                (doc.unresolved && path == doc.unresolved->target.path)) {
+                e.problem = "Choose a new, unused filename.";
+                continue;
+            }
+            if (auto reason = e.selection->conflict()) {
+                e.problem = reason;
+                continue;
+            }
+        } else {
+            if (!same_generation(dir.id, doc.parent) || !same_folder_metadata(dir.path, doc.parent_info.identity)) {
+                e.problem = "Original folder or its permissions changed.";
+                continue;
+            }
+            const bool sync = doc.sync_pending && (doc.publication_barrier || bytes == doc.saved);
+            if (report_conflict(classify(disk, doc.saved, &doc.identity, sync), Phase::OpenDocument, e.problem)) continue;
+            if (!same_version(disk.version, doc.version)) {
+                e.problem = "File version changed on disk.";
+                continue;
+            }
+            if (sync) {
+                if (bytes != doc.saved) e.problem = "Sync the earlier revision first.";
+                continue;
+            }
+            if (disk.expected.st_uid != geteuid() || disk.expected.st_gid != getegid()) {
+                e.problem = "Saving would change file ownership.";
+                continue;
+            }
+        }
+        struct statfs fs{};
+        if (fstatfs(dir.fd, &fs) || (!fs.f_frsize && !fs.f_bsize)) {
+            e.problem = "Cannot check free space in this folder.";
+            continue;
+        }
+        if (fs.f_flags & ST_RDONLY) {
+            e.problem = "Read-only filesystem.";
+            continue;
+        }
+        // SzpontOS ramfs reports zero totals because it has no fixed pools.
+        if (!fs.f_blocks && !fs.f_files && fs.f_type == 0x858458f6) continue;
+        // Charge each sibling separately, without crediting the old inode.
+        auto volume = std::find_if(volumes.begin(), volumes.end(), [&](const Space &v) {
+            return v.filesystem == dir.id.filesystem;
+        });
+        if (volume == volumes.end()) {
+            volumes.push_back({dir.id.filesystem, fs.f_frsize ? fs.f_frsize : fs.f_bsize,
+                               fs.f_bavail, fs.f_ffree});
+            volume = volumes.end() - 1;
+        }
+        volume->available = std::min(volume->available, fs.f_bavail);
+        volume->free_nodes = std::min(volume->free_nodes, fs.f_ffree);
+        volume->blocks += bytes.size() / volume->unit + (bytes.size() % volume->unit != 0);
+        ++volume->nodes;
+        target.staged = true;
+    }
+    for (auto &t : targets) {
+        for (auto &other : targets) {
+            if (&t == &other) continue;
+            if ((same_generation(t.parent, other.parent) && t.leaf == other.leaf) ||
+                (t.file.filesystem && same_generation(t.file, other.file))) {
+                t.entry->problem = "Duplicate save destination. " + t.entry->problem;
+                break;
+            }
+        }
+        if (!t.staged || !t.entry->problem.empty()) continue;
+        for (const auto &v : volumes) {
+            if (v.filesystem != t.parent.filesystem) continue;
+            if (v.blocks > v.available) t.entry->problem = "Not enough disk space: " +
+                std::to_string(v.blocks) + " blocks needed, " + std::to_string(v.available) + " free. ";
+            if (v.nodes > v.free_nodes) t.entry->problem += "Not enough inodes: " +
+                std::to_string(v.nodes) + " needed, " + std::to_string(v.free_nodes) + " free.";
+        }
+    }
+    needs_review = std::any_of(entries.begin(), entries.end(), [](const Entry &e) { return !e.problem.empty(); });
+    if (!needs_review) for (auto &e : entries) {
+        e.draft.reset();
+        e.base.reset();
+    }
 }
 
 void SaveBatch::inspect() {
@@ -4574,6 +4701,8 @@ void SaveBatch::inspect() {
 }
 
 void SaveBatch::select(std::string &error) {
+    preflight();
+    if (needs_review) return;
     for (auto &entry : entries) {
         if (entry.record.saved) continue;
         entry.record.skipped = entry.choice == Choice::Skip || entry.choice == Choice::Review;
@@ -4994,6 +5123,11 @@ void FileJob::run() {
     }
     case Operation::Save:
         if (base->preview) { error = "Read-only preview. Export the selection instead."; break; }
+        if (batch && !selection && !base->unresolved && !same_folder_metadata(folder(path), base->parent_info.identity)) {
+            result = StoreResult::Conflict;
+            error = "Original folder or its permissions changed. Review before saving.";
+            break;
+        }
         if (automatic) {
             // A writable directory alone would allow replacing a read-only file.
             // The ordinary save path still checks bytes, metadata and versions

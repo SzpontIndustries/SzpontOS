@@ -852,31 +852,75 @@ class BatchReview final : public Widget {
     std::shared_ptr<Button> toggle{std::make_shared<Button>("Resume / review")};
     std::shared_ptr<Button> copy{std::make_shared<Button>("Save as copy…")};
     std::shared_ptr<Button> skip{std::make_shared<Button>("Skip")};
+    std::shared_ptr<FilePicker> picker;
 
     void choose(Choice choice) {
         int i = list->selected();
         if (i < 0 || size_t(i) >= plan->entries.size()) return;
         auto &e = plan->entries[i];
-        if (!e.draft) return;
+        if (!e.draft || picking()) return;
+        if (live) {
+            if (!e.base) return;
+            if (choice == Choice::Copy || (choice == Choice::Resume && e.base->path.empty() && !e.base->unresolved)) {
+                picker = std::make_shared<FilePicker>(choice == Choice::Copy ? "Choose a new copy name" : "Name document",
+                                                      true, "", window);
+                picker->on_save().connect([this, i, choice](const FilePicker::SaveTarget &target) {
+                    auto &entry = plan->entries[i];
+                    entry.selection = target;
+                    entry.choice = choice;
+                    entry.problem = target.version ? "Choose a new, unused filename." : "Recheck new destination";
+                    refresh();
+                });
+                return picker->show();
+            }
+            e.choice = choice;
+            e.selection.reset();
+            e.problem = choice == Choice::Skip ? "" : "Recheck original";
+            return refresh();
+        }
         if (choice == Choice::Resume && e.state != State::Pending) choice = Choice::Review;
         e.choice = e.choice == choice ? Choice::Skip : choice;
         refresh();
     }
 public:
+    bool live{};
+    EditorWindow *window{};
+    bool picking() const { return picker && picker->is_visible(); }
+    int selected() const { return list->selected(); }
+    std::shared_ptr<Button> compare{std::make_shared<Button>("Compare")};
+    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
     std::shared_ptr<SaveBatch> plan;
     std::shared_ptr<Button> apply{std::make_shared<Button>("Apply choices")};
     BatchReview() : Widget("BatchReview") {
         add_child(list);
-        for (auto b : {toggle, copy, skip, apply}) add_child(b);
+        for (auto b : {toggle, copy, skip, apply, compare, cancel}) add_child(b);
         toggle->on_click.connect([this]() { choose(Choice::Resume); });
         copy->on_click.connect([this]() { choose(Choice::Copy); });
         skip->on_click.connect([this]() { choose(Choice::Skip); });
         list->on_activated.connect([this](int) { choose(Choice::Resume); });
         set_visible(false);
     }
-    void refresh() {
+    void refresh(bool first_problem = false) {
+        compare->set_visible(live);
+        cancel->set_visible(live);
+        toggle->set_text(live ? "Original / Name…" : "Resume / review");
+        apply->set_text(live ? "Recheck & save" : "Apply choices");
         std::vector<ListEntry> rows;
         for (auto &e : plan->entries) {
+            if (live && e.base) {
+                std::string name = e.base->path.empty() ? "Untitled #" + std::to_string(rows.size() + 1) : display_path(e.base->path);
+                if (e.base->path.empty() && !e.selection) {
+                    std::string_view text = e.draft->buffer.text;
+                    size_t end = std::min<size_t>(80, text.size());
+                    while (end && end < text.size() && Utf8::continuation(text[end])) --end;
+                    if (end) name += " · " + display_path(text.substr(0, end));
+                }
+                if (e.selection) name += " → " + display_path(e.selection->path);
+                std::string status = e.choice == Choice::Skip ? "Skip (keep draft)" : !e.problem.empty() ? e.problem :
+                                     e.choice == Choice::Copy ? "Ready to copy" : "Ready to save";
+                rows.push_back({status, name, ":file"});
+                continue;
+            }
             std::string title = e.state == State::Saved ? "Saved" : e.state == State::Pending ? "Pending" :
                 e.state == State::Changed ? "Changed" : e.state == State::Skipped ? "Skipped" : "Unavailable";
             if (e.draft) title += e.choice == Choice::Resume ? " → Resume" : e.choice == Choice::Copy ? " → Save copy" :
@@ -887,16 +931,22 @@ public:
         }
         int i = list->selected();
         list->set_entries(std::move(rows), true);
-        list->restore_selection(i < 0 || size_t(i) >= plan->entries.size() ? 0 : i);
+        if (first_problem) {
+            auto first = std::find_if(plan->entries.begin(), plan->entries.end(), [](auto &e) { return !e.problem.empty(); });
+            list->set_selected(first - plan->entries.begin());
+        } else list->restore_selection(i < 0 || size_t(i) >= plan->entries.size() ? 0 : i);
         list->set_focus();
     }
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
-        int row = ThemeManager::instance().control_height(), gap = ui_px(6), w = (width() - 5 * gap) / 4;
-        list->set_bounds({gap, row, width() - 2 * gap, std::max(1, height() - 2 * row - 2 * gap)});
+        int row = ThemeManager::instance().control_height(), gap = ui_px(6), cols = live ? 3 : 4;
+        int w = (width() - (cols + 1) * gap) / cols;
+        int y = height() - (live ? 2 : 1) * (gap + row);
+        list->set_bounds({gap, row, width() - 2 * gap, std::max(1, y - row - gap)});
         int x = gap;
-        for (auto b : {toggle, copy, skip, apply}) {
-            b->set_bounds({x, height() - gap - row, w, row});
+        for (auto b : {toggle, copy, skip, apply, compare, cancel}) {
+            if (live && b == apply) { x = gap; y += gap + row; }
+            b->set_bounds({x, y, w, row});
             x += w + gap;
         }
     }
@@ -904,7 +954,8 @@ public:
         auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         p.draw_text({ui_px(6), 0, width(), ThemeManager::instance().control_height()},
-                    "Interrupted save · Choose an action per document · Changed files require review (F7) or a copy",
+                    live ? "Save check · No files written · Compare leaves the queue · Esc cancels" :
+                           "Interrupted save · Choose an action per document · Changed files require review (F7) or a copy",
                     theme.default_font(), theme.text_primary());
     }
 };
@@ -1027,6 +1078,8 @@ private:
     std::vector<std::string> batch_paths_;
     std::string progress_error_;
     void apply_batch();
+    void cancel_batch(bool compare);
+    void show_batch(std::shared_ptr<SaveBatch> plan, bool live);
     void batch_job(Operation op, size_t index = 0);
     void skip_save();
     void save_all();
@@ -3852,6 +3905,9 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     skip_->set_visible(false);
     stop_->set_visible(false);
     save_all_->on_click.connect([this]() { save_all(); });
+    batch_review_->window = &window_;
+    batch_review_->cancel->on_click.connect([this]() { cancel_batch(false); });
+    batch_review_->compare->on_click.connect([this]() { cancel_batch(true); });
     batch_review_->apply->on_click.connect([this]() { apply_batch(); });
     skip_->on_click.connect([this]() { resume_saves(true); });
     stop_->on_click.connect([this]() { stop_saves(); });
@@ -3890,7 +3946,21 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
                     stopping_ = true;
                     finish_saves();
                     window_.editor->status("No files saved. " + job->error, true);
-                } else batch_ = Batch::Ready;
+                } else {
+                    if (!plan_->needs_review) {
+                        for (auto it = saves_.begin(); it != saves_.end();) {
+                            auto choice = plan_->entries[it->index].choice;
+                            if (choice == SaveBatch::Choice::Skip) {
+                                ++skipped_;
+                                it = saves_.erase(it);
+                            } else {
+                                it->copy = choice == SaveBatch::Choice::Copy;
+                                ++it;
+                            }
+                        }
+                    }
+                    batch_ = Batch::Ready;
+                }
                 continue;
             }
             if (job->op == Operation::SkipBatch || job->op == Operation::EndBatch) {
@@ -4134,7 +4204,11 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         finish_repair(false);
         return true;
     }
-    if (reviewing_batch()) return false;
+    if (reviewing_batch()) {
+        if (!batch_review_->live || XLookupKeysym(&key, 0) != XK_Escape) return false;
+        cancel_batch(false);
+        return true;
+    }
     if (collecting()) {
         if (XLookupKeysym(&key, 0) != XK_Escape) return false;
         if (collection_->confirm->is_visible()) collection_->confirm->dismiss();
@@ -5111,11 +5185,59 @@ void EditorTabs::batch_job(Operation op, size_t index) {
     io_.submit(std::move(job));
 }
 
+void EditorTabs::show_batch(std::shared_ptr<SaveBatch> plan, bool live) {
+    // A cancelled or skipped revision must not be published by an idle
+    // timer as soon as the review releases the window.
+    if (live) for (const auto &item : saves_) {
+        auto *tab = source(item.owner);
+        if (!tab || item.base.lock() != tab->document_) continue;
+        tab->cancel_autosave();
+        tab->autosave_paused_ = true;
+    }
+    batch_review_->live = live;
+    batch_review_->plan = std::move(plan);
+    add_child(batch_review_);
+    batch_review_->set_visible(true);
+    arrange(bounds());
+    window_.set_focus_scope(batch_review_.get());
+    batch_review_->refresh(live);
+}
+
+void EditorTabs::cancel_batch(bool compare) {
+    if (!reviewing_batch() || !batch_review_->live || batch_review_->picking()) return;
+    int selected = batch_review_->selected();
+    unsigned long owner = 0;
+    if (compare) {
+        for (const auto &item : saves_) if (item.index == size_t(selected)) owner = item.owner;
+        if (!owner) return;
+    }
+    window_.set_focus_scope(nullptr);
+    batch_review_->set_visible(false);
+    remove_child(batch_review_);
+    batch_review_->plan.reset();
+    stopping_ = true;
+    finish_saves();
+    window_.editor->focus_editor();
+    if (compare) for (size_t i = 0; i < tabs_.size(); ++i) {
+        if (tabs_[i]->id_ != owner) continue;
+        activate(i);
+        if (tabs_[i]->document_->path.empty()) return tabs_[i]->status("Untitled document has no disk version.");
+        return tabs_[i]->compare();
+    }
+}
+
 void EditorTabs::apply_batch() {
+    if (batch_review_->picking()) return;
     window_.set_focus_scope(nullptr);
     batch_review_->set_visible(false);
     remove_child(batch_review_);
     plan_ = std::move(batch_review_->plan);
+    if (batch_review_->live) {
+        batch_ = Batch::Preparing;
+        window_.editor->focus_editor();
+        save_controls();
+        return batch_job(Operation::SelectBatch);
+    }
     saved_ = skipped_ = resolved_ = 0;
     original_ = window_.editor->id_;
     batch_ = Batch::Preparing;
@@ -5133,12 +5255,14 @@ void EditorTabs::apply_batch() {
         ++tab.generation_;
         tab.install(std::move(entry.draft->document), &entry.draft->buffer, entry.store);
         if (startup_ && !tab.document_->path.empty()) batch_paths_.push_back(tab.document_->path);
-        entry.draft.reset();
         tab.autosave_paused_ = true;
         if (entry.choice == SaveBatch::Choice::Review) {
+            entry.draft.reset();
             tab.status(tab.document_->path.empty() ? "Recovered copy. Save as a new file." : "Disk or draft changed. F7: compare, or save a copy.", true);
             continue;
         }
+        entry.base = tab.document_;
+        entry.draft->buffer = tab.buffer_;
         participants_.push_back(tab.id_);
         saves_.push_back({tab.id_, tab.generation_, tab.revision_, tab.document_, 0, false, i,
                           entry.choice == SaveBatch::Choice::Copy});
@@ -5288,10 +5412,11 @@ void EditorTabs::retry_dispatch() {
 }
 
 void EditorTabs::advance_saves() {
-    if (batch_ == Batch::Idle || batch_ == Batch::Preparing || batch_ == Batch::Paused || tabs_.empty()) return;
+    if (reviewing_batch() || batch_ == Batch::Idle || batch_ == Batch::Preparing || batch_ == Batch::Paused || tabs_.empty()) return;
     // Even the last completion may arrive behind another tab's modal or
     // asynchronous close. Do not change the active index underneath it.
     if (blocked()) return retry_dispatch();
+    if (batch_ == Batch::Ready && !stopping_ && plan_->needs_review) return show_batch(plan_, true);
     while (!saves_.empty()) {
         auto &item = saves_.front();
         auto found = std::find_if(tabs_.begin(), tabs_.end(), [&](auto &tab) { return tab->id_ == item.owner; });
@@ -5325,7 +5450,9 @@ void EditorTabs::advance_saves() {
         } else {
             if ((item.copy || tab.document_->path.empty()) && &tab != window_.editor) activate(found - tabs_.begin(), false);
             batch_ = Batch::Running;
-            if (item.copy) tab.choose_file(Editor::PickerMode::Copy, Editor::Transition::Batch);
+            const auto &selection = plan_->entries[item.index].selection;
+            if (selection) tab.save_to(selection->path, Editor::Transition::Batch, item.copy, &*selection);
+            else if (item.copy) tab.choose_file(Editor::PickerMode::Copy, Editor::Transition::Batch);
             else tab.save_document(false, Editor::Transition::Batch);
             if (!tab.saving_) retry_dispatch();
             return;
@@ -5395,13 +5522,7 @@ void EditorTabs::dispatch() {
         if (job->op == Operation::LoadBatch) {
             if (!job->error.empty()) window_.editor->status(job->error, true);
             if (job->batch->entries.empty()) continue;
-            batch_review_->plan = std::move(job->batch);
-            add_child(batch_review_);
-            batch_review_->set_visible(true);
-            arrange(bounds());
-            window_.set_focus_scope(batch_review_.get());
-            batch_review_->refresh();
-            return;
+            return show_batch(std::move(job->batch), false);
         }
         if (route_positions(*job)) {
             reading_selection_ = false;
