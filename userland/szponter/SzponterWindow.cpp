@@ -1159,6 +1159,7 @@ void SzponterWindow::unavailable() {
         if (executor_.creating()) executor_.cancel();
         ++navigation_;
         unavailable_ = true;
+        set_file_drop_handler({});
         waiting_ = false;
         X11Backend::instance().cancel_pastes(this);
         for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
@@ -1320,6 +1321,11 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
     });
     files_.swap(scan.entries);
     directory_ = scan.version;
+    if (!preserve_view || unavailable_) {
+        // Rebinding cancels any XDND selection conversion for the previous folder.
+        if (!directory_.filesystem || protected_path(current_path_)) set_file_drop_handler({});
+        else set_file_drop_handler([this](const auto &paths) { return receive_drop(paths); });
+    }
     checks_ = 0;
     if (unavailable_) {
         for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
@@ -2025,6 +2031,50 @@ void SzponterWindow::copy_selected(bool cut) {
     paste_status(status);
 }
 
+bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
+    if (paths.empty() || closing_ || request_ || recursive_ || unavailable_ || current_path_.empty() ||
+        waiting_ || cut_owner_ || executor_.active() || editing_name() || pending_created_.filesystem ||
+        dialog_->is_visible() || documents_->is_visible() || chooser_->is_visible() || report_->is_visible())
+        return false;
+
+    auto reject = [this](const std::string &message) {
+        paste_status(message);
+        return false;
+    };
+    if (protected_path(current_path_)) return reject("Cannot copy into Trash.");
+    FileOperations::Request batch{Operation::Copy, {}, current_path_};
+    if (!directory_version(batch.destination, batch.directory))
+        return reject(std::string("Cannot inspect destination: ") + strerror(errno));
+    if (!same_object(directory_, batch.directory)) return reject("Copy cancelled: destination folder was replaced.");
+
+    // The backend has decoded and checked distinct local file URIs. Keep even
+    // one item on the batch conflict path: it never re-reads the clipboard.
+    const auto prefix = current_path_ == "/" ? "/" : current_path_ + "/";
+    batch.snapshot_sources = true;
+    batch.sources.reserve(paths.size());
+    for (const auto &path : paths) {
+        if (path == current_path_ || current_path_.rfind(path + "/", 0) == 0)
+            return reject("Cannot copy a folder into itself.");
+        if (protected_path(prefix + path.substr(path.find_last_of('/') + 1)))
+            return reject("This name is reserved for Trash.");
+        batch.sources.push_back({path});
+    }
+    start_transfer_group(std::move(batch));
+    // XdndFinished acknowledges admission only. poll_operation reports publication.
+    return executor_.active();
+}
+
+void SzponterWindow::start_transfer_group(FileOperations::Request request) {
+    start_operation(std::move(request), [this](auto result, auto, bool current) {
+        if (current) refresh_operation(result.detail, result.published_name);
+        else {
+            if (request_ && result.published) request_->rescan = true;
+            paste_status(result.detail);
+        }
+        if (!result.ok && !result.report.empty()) show_report(std::move(result));
+    });
+}
+
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
     if (recursive_) return;
     if (protected_path(current_path_)) return paste_status("Use Trash to move items here.");
@@ -2080,10 +2130,7 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
             if (!group.transaction) group.transaction = data.owner;
             cut_offer_ = std::move(group);
         }
-        return start_operation(std::move(batch), [this](auto result, auto, bool current) {
-            if (current) refresh_operation(result.detail);
-            else paste_status(result.detail);
-        });
+        return start_transfer_group(std::move(batch));
     }
     const auto &source = group.files.front();
     Paste offer{request.navigation, data.owner, group.transaction, directory, source.version, source.path, group.cut};
@@ -2182,6 +2229,20 @@ void SzponterWindow::prompt_trash_action(bool empty) {
         });
 }
 
+void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
+    if (chooser_->is_visible()) chooser_->cancel->on_click();
+    report_->summary = std::move(result.detail);
+    report_->lines = std::move(result.report);
+    report_->pending = std::move(retry);
+    report_->pending.items = std::move(result.retry_items);
+    report_->retry->set_visible(!report_->pending.items.empty());
+    report_->arrange({0, 0, width(), height()});
+    report_->set_visible(true);
+    set_focus_scope(report_.get());
+    report_->rows->set_focus();
+    update();
+}
+
 void SzponterWindow::run_trash_action(FileOperations::Request request) {
     auto operation = request.operation;
     auto root = request.destination;
@@ -2195,17 +2256,7 @@ void SzponterWindow::run_trash_action(FileOperations::Request request) {
             if (recursive_) restart_search();
             paste_status(result.detail);
             if (result.ok && result.report.size() == 1) return paste_status(result.report.front());
-            if (chooser_->is_visible()) chooser_->cancel->on_click();
-            report_->summary = std::move(result.detail);
-            report_->lines = std::move(result.report);
-            report_->pending = {operation, {}, root, {}, directory};
-            report_->pending.items = std::move(result.retry_items);
-            report_->retry->set_visible(!report_->pending.items.empty());
-            report_->arrange({0, 0, width(), height()});
-            report_->set_visible(true);
-            set_focus_scope(report_.get());
-            report_->rows->set_focus();
-            return update();
+            return show_report(std::move(result), {operation, {}, root, {}, directory});
         }
         if (result.ok) message = operation == Operation::Empty ? "Trash emptied." : result.detail;
         else if (result.partial) message = "Trash partially emptied: " + result.detail;

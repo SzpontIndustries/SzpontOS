@@ -100,6 +100,7 @@ struct Request {
     std::vector<Source> sources{};
     std::vector<TrashItem> items{};
     std::string name{}; // Single component relative to destination for creation.
+    bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
     bool creating() const { return operation == Operation::CreateFolder || operation == Operation::CreateDocument; }
 };
 

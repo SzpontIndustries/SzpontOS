@@ -136,6 +136,9 @@ private:
     bool in_trash() const { return !trash_for(current_path_).empty(); }
     bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
+    bool receive_drop(const std::vector<std::string> &paths);
+    void start_transfer_group(FileOperations::Request request);
+    void show_report(FileOperations::Result result, FileOperations::Request retry = {});
     void paste_clipboard(const std::string &name = {});
     void begin_name_edit(NameEdit mode, const std::string &initial = {});
     void finish_name_edit();

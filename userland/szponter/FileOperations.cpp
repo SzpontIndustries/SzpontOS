@@ -1266,19 +1266,28 @@ Result trash_group(Progress &p, const Request &request) {
 
 // Reject aliases in parent components. A selected symlink itself is an entry,
 // not its referent. SzpontOS realpath alone does not resolve symlinks.
-Result validate_group(Progress &progress, const Request &request) {
-    std::set<std::string> paths, parents;
+Result validate_group(Progress &progress, Request &request, std::set<std::string> &paths,
+                      std::map<std::string, int> &unavailable) {
+    std::set<std::string> parents;
     GuardedPath guard;
     auto result = directories(request.destination, guard);
     if (!result.ok) return result;
+    if (!same_object(request.directory, guard.version)) return fail(EAGAIN, "destination replaced");
+    if (request.snapshot_sources && request.operation != Operation::Copy) return fail(EINVAL, "unversioned move");
     std::set<std::tuple<unsigned long, unsigned long, unsigned long>> identities;
-    for (const auto &[path, v] : request.sources) {
+    for (auto &[path, v] : request.sources) {
         if (progress.stop) return cancelled();
-        if (!fits(path) || path.front() != '/' || !v.filesystem ||
-            !identities.emplace(v.filesystem, v.inode, v.generation).second)
-            return fail(EINVAL, "invalid or repeated source");
+        if (!fits(path) || path.front() != '/') return fail(EINVAL, "invalid source");
         if (!paths.insert(path).second) return fail(EINVAL, "duplicate source");
         if (inside(request.destination, path)) return fail(EINVAL, "destination is inside source");
+        // Resolve the entire URI list on the worker before publishing anything.
+        // An inaccessible entry must never be silently re-snapshotted later.
+        if (request.snapshot_sources && retry([&] { return szpont_lversion(path.c_str(), &v); })) {
+            unavailable.emplace(path, errno);
+            continue;
+        }
+        if (!v.filesystem || !identities.emplace(v.filesystem, v.inode, v.generation).second)
+            return fail(EINVAL, "invalid or repeated source");
         auto parent = parent_of(path);
         if (parents.insert(parent).second) {
             result = directories(parent, guard);
@@ -1292,7 +1301,8 @@ Result validate_group(Progress &progress, const Request &request) {
     return ok();
 }
 
-Result transfer_item(Progress &p, const Request &request, const Source &source, const std::string &target) {
+Result transfer_item(Progress &p, const Request &request, const Source &source, const std::string &target,
+                     bool protect_target = false) {
     const auto folder = parent_of(target);
     const auto prefix = target.substr(0, target.find_last_of('/') + 1);
     const auto name = target.substr(prefix.size());
@@ -1313,7 +1323,7 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         if (exists && !suffix) {
             Conflict conflict{};
             if (retry([&] { return lstat(source.path.c_str(), &incoming); })) return fail(errno, "inspect source");
-            if (S_ISREG(existing.st_mode) && S_ISREG(incoming.st_mode)) {
+            if (!protect_target && S_ISREG(existing.st_mode) && S_ISREG(incoming.st_mode)) {
                 file_version_t version{};
                 if (retry([&] { return szpont_lversion(destination.c_str(), &version); })) {
                     if (errno == ENOENT) continue;
@@ -1384,8 +1394,10 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
     return cancelled();
 }
 
-Result transfer_group(Progress &p, const Request &request) {
-    auto summary = validate_group(p, request);
+Result transfer_group(Progress &p, Request &request) {
+    std::set<std::string> paths;
+    std::map<std::string, int> unavailable;
+    auto summary = validate_group(p, request, paths, unavailable);
     if (!summary.ok) return summary;
     const bool moving = request.operation == Operation::Move;
     const auto prefix = request.destination == "/" ? "/" : request.destination + "/";
@@ -1397,28 +1409,42 @@ Result transfer_group(Progress &p, const Request &request) {
         if (p.stop) break;
         ++p.item;
         auto name = source.path.substr(source.path.find_last_of('/') + 1);
-        auto r = transfer_item(p, request, source, prefix + name);
-        if (r.skipped) { ++skipped; continue; }
+        const auto target = prefix + name;
+        auto missing = unavailable.find(source.path);
+        // Another selected source may already be in the destination directory.
+        auto r = missing == unavailable.end() ? transfer_item(p, request, source, target, paths.count(target))
+                                              : fail(missing->second, "identify source");
+        if (r.skipped) {
+            ++skipped;
+            summary.report.push_back("Skipped: " + source.path);
+            continue;
+        }
         summary.published |= r.published;
+        if (r.published && summary.published_name.empty()) summary.published_name = r.published_name;
         if (r.published && !r.source_retained) summary.published_paths.push_back(source.path);
-        if (r.ok && r.published) { ++done; continue; }
+        if (r.ok && r.published) {
+            ++done;
+            summary.report.push_back(source.path + " → " + prefix + r.published_name);
+            continue;
+        }
         if (p.stop && !r.published && !r.cleanup_failed) break;
         ++failed;
-        if (!summary.error || r.published || r.cleanup_failed) {
-            summary.error = r.error;
-            summary.detail = name + ": " + (r.partial ? "published, source partly removed; " :
-                r.sync_failed && r.source_retained ? "published, sync failed, source retained; " :
-                r.source_retained ? "published, source retained; " : r.published ? "published, durability uncertain; " : "") + r.detail;
-        }
+        summary.report.push_back(source.path + ": " + (r.partial ? "published, source partly removed; " :
+            r.sync_failed && r.source_retained ? "published, sync failed, source retained; " :
+            r.source_retained ? "published, source retained; " : r.published ? "published, durability uncertain; " : "") + r.detail);
+        if (!summary.error || r.published || r.cleanup_failed) summary.error = r.error;
         summary.cleanup_failed |= r.cleanup_failed;
         if (r.cleanup_failed || r.error == ENOSPC) break;
     }
     summary.ok = done == request.sources.size();
+    if (summary.ok) summary.report.clear();
+    else if (auto remaining = request.sources.size() - done - skipped - failed)
+        summary.report.push_back("Not processed: " + std::to_string(remaining));
     summary.partial = summary.published && !summary.ok;
     if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
     summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") + (moving ? "Moved " : "Copied ") +
         std::to_string(done) + "/" + std::to_string(request.sources.size()) + ", skipped " + std::to_string(skipped) +
-        ", failed " + std::to_string(failed) + (summary.detail.empty() ? "" : " · " + summary.detail);
+        ", failed " + std::to_string(failed);
     return summary;
 }
 } // namespace
