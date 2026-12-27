@@ -2784,6 +2784,9 @@ void X11Backend::pump_events() {
             else XkbRefreshKeyboardMapping(&reinterpret_cast<XkbEvent *>(&xev)->map);
             if (xev.type == MappingNotify && xev.xmapping.request == MappingPointer) continue;
             for (auto &entry : windows_) reset_composition(*entry.second);
+            // Passive shortcut grabs use keycodes. Let the window manager
+            // replace them after Xlib has updated its keysym cache.
+            if (raw_event_filter_) raw_event_filter_(&xev);
             continue;
         }
 

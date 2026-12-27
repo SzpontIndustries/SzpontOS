@@ -144,6 +144,7 @@ public:
     std::function<void(int index)> on_quick_launch;
 
 private:
+    void grab_shortcuts();
     uint32_t server_time();
     bool read_value(Window id, Atom property, Atom type, uint32_t &value, bool *missing = nullptr) const;
     Strut read_strut(Window id) const;
@@ -311,6 +312,8 @@ private:
     bool shape_{false};
     bool sync_{false};
     int sync_event_base_{0};
+    int xkb_event_{-1};
+    unsigned super_mask_{Mod4Mask};
     bool super_pressed_{false};
     bool super_alone_{false};
     Time desktop_key_release_{};

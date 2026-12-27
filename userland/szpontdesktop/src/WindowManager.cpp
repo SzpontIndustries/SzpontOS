@@ -8,6 +8,7 @@
 #include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <X11/Xatom.h>
+#include <X11/XKBlib.h>
 #include <X11/keysym.h>
 #include <X11/cursorfont.h>
 #include <X11/Xutil.h>
@@ -104,19 +105,26 @@ Placement directional_placement(Placement current, KeySym key, const std::array<
     return step < 0 ? Placement::Maximized : Placement::Floating;
 }
 
+// The navigation block mirrors the screen corners without consuming the
+// workspace digits or changing the existing Super+arrow transitions.
+constexpr struct { KeySym key; Placement target; } corner_shortcuts[] = {
+    {XK_Home, Placement::TopLeft}, {XK_Page_Up, Placement::TopRight},
+    {XK_End, Placement::BottomLeft}, {XK_Page_Down, Placement::BottomRight}
+};
+
 Placement drop_placement(Point pointer, Rect area) {
-    // Require contact with an edge, but allow approaching either end of it
-    // along the panel or the side of the screen. Struts lie beyond the edge.
+    // Negative distances include panel reservations outside the workarea.
     const int left = pointer.x - area.left(), right = area.right() - 1 - pointer.x;
     const int top = pointer.y - area.top(), bottom = area.bottom() - 1 - pointer.y;
     const int dx = std::min(left, right), dy = std::min(top, bottom);
     const bool side = dx <= ui_px(8), horizontal_edge = dy <= ui_px(5);
-    if (!side && !horizontal_edge) return Placement::Floating;
     const int column = left <= right ? -1 : 1;
-    if (dx < std::min(ui_px(48), area.width / 4) && dy < std::min(ui_px(48), area.height / 4))
+    // Accept diagonal approaches as well as sliding along either edge.
+    const int reach = side || horizontal_edge ? ui_px(48) : ui_px(16);
+    if (dx < std::min(reach, area.width / 4) && dy < std::min(reach, area.height / 4))
         return side_tile(column, top <= bottom ? -1 : 1);
     if (side) return side_tile(column, 0);
-    return top <= bottom ? Placement::Maximized : Placement::Floating;
+    return horizontal_edge && top <= bottom ? Placement::Maximized : Placement::Floating;
 }
 
 bool shows_restore(Placement placement) {
@@ -325,6 +333,50 @@ Atom WindowManager::atom(const char *name) const {
     return a;
 }
 
+void WindowManager::grab_shortcuts() {
+    // A remap may change the symbol sent on release of an already held key.
+    super_pressed_ = super_alone_ = false;
+    direction_held_.fill(false);
+    std::fill_n(direction_key_release_, 4, CurrentTime);
+    std::fill_n(workspace_key_release_, workspace_count, CurrentTime);
+    desktop_key_release_ = layer_key_release_ = CurrentTime;
+
+    unsigned locks = LockMask | Mod2Mask;
+    if (xkb_event_ >= 0) {
+        constexpr unsigned extra = Mod2Mask | Mod3Mask | Mod4Mask | Mod5Mask;
+        const unsigned mods = XkbKeysymToModifiers(display_, XK_Super_L) |
+                              XkbKeysymToModifiers(display_, XK_Super_R);
+        super_mask_ = mods & extra;
+        locks = LockMask | ((XkbKeysymToModifiers(display_, XK_Num_Lock) |
+                             XkbKeysymToModifiers(display_, XK_Scroll_Lock)) & extra & ~super_mask_);
+    }
+    XUngrabKey(display_, AnyKey, AnyModifier, root_);
+    auto grab = [&](KeySym key, unsigned modifiers) {
+        const auto code = XKeysymToKeycode(display_, key);
+        if (!code) return;
+        for (unsigned noise = locks;; noise = (noise - 1) & locks) {
+            XGrabKey(display_, code, modifiers | noise, root_, False, GrabModeAsync, GrabModeAsync);
+            if (!noise) break;
+        }
+    };
+    for (auto key : {XK_1, XK_2, XK_3, XK_4, XK_q, XK_w, XK_F4, XK_F7, XK_F8, XK_Tab, XK_F1, XK_space, XK_m})
+        grab(key, Mod1Mask);
+    grab(XK_Tab, Mod1Mask | ShiftMask);
+    for (auto key : {XK_Super_L, XK_Super_R}) {
+        if (auto code = XKeysymToKeycode(display_, key))
+            XGrabKey(display_, code, AnyModifier, root_, False, GrabModeAsync, GrabModeAsync);
+    }
+    for (unsigned mod = Mod2Mask; mod <= Mod5Mask; mod <<= 1) {
+        if (!(super_mask_ & mod)) continue;
+        for (auto key : {XK_1, XK_2, XK_3, XK_4}) {
+            grab(key, mod);
+            grab(key, mod | ShiftMask);
+        }
+        for (auto key : {XK_Left, XK_Right, XK_Up, XK_Down, XK_d, XK_t}) grab(key, mod);
+        for (auto shortcut : corner_shortcuts) grab(shortcut.key, mod);
+    }
+}
+
 bool WindowManager::initialize() {
     XSync(display_, False);
     redirect_error = 0;
@@ -397,29 +449,9 @@ bool WindowManager::initialize() {
                     reinterpret_cast<const unsigned char *>(&current), 1);
     publish_showing_desktop();
 
-    for (auto key : {XK_1, XK_2, XK_3, XK_4, XK_q, XK_w, XK_F4, XK_F7, XK_F8, XK_Tab, XK_F1, XK_space, XK_m}) {
-        auto code = XKeysymToKeycode(display_, key);
-        if (!code) continue;
-        for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask}) {
-            XGrabKey(display_, code, Mod1Mask | noise, root_, False, GrabModeAsync, GrabModeAsync);
-            if (key >= XK_1 && key <= XK_4) {
-                XGrabKey(display_, code, Mod4Mask | noise, root_, False, GrabModeAsync, GrabModeAsync);
-                XGrabKey(display_, code, Mod4Mask | ShiftMask | noise, root_, False, GrabModeAsync, GrabModeAsync);
-            }
-            if (key == XK_Tab)
-                XGrabKey(display_, code, Mod1Mask | ShiftMask | noise, root_, False, GrabModeAsync, GrabModeAsync);
-        }
-    }
-    for (auto key : {XK_Super_L, XK_Super_R, XK_Left, XK_Right, XK_Up, XK_Down, XK_d, XK_t}) {
-        auto code = XKeysymToKeycode(display_, key);
-        if (!code) continue;
-        if (key == XK_Super_L || key == XK_Super_R) {
-            XGrabKey(display_, code, AnyModifier, root_, False, GrabModeAsync, GrabModeAsync);
-        } else {
-            for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask})
-                XGrabKey(display_, code, Mod4Mask | noise, root_, False, GrabModeAsync, GrabModeAsync);
-        }
-    }
+    int opcode, error, major = XkbMajorVersion, minor = XkbMinorVersion;
+    if (!XkbQueryExtension(display_, &opcode, &xkb_event_, &error, &major, &minor)) xkb_event_ = -1;
+    grab_shortcuts();
     for (unsigned int noise : {0, LockMask, Mod2Mask, LockMask | Mod2Mask}) {
         for (auto button : {Button1, Button3}) {
             XGrabButton(display_, button, Mod1Mask | noise, root_, False, ButtonPressMask,
@@ -2775,6 +2807,11 @@ void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
 }
 
 bool WindowManager::handle_event(const XEvent &event) {
+    if (event.type == xkb_event_ || (event.type == MappingNotify && event.xmapping.request != MappingPointer)) {
+        // SzpontUI has refreshed the shared display's Xlib map already.
+        if (!event.xany.send_event) grab_shortcuts();
+        return true;
+    }
     if (sync_ && event.type == sync_event_base_ + XSyncAlarmNotify) {
         XSyncAlarmNotifyEvent alarm{};
         std::memcpy(&alarm, &event, sizeof(alarm));
@@ -3267,7 +3304,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 if (key >= XK_1 && key <= XK_4) workspace_key_release_[key - XK_1] = event.xkey.time;
                 break;
             }
-            if (super_pressed_ || (event.xkey.state & Mod4Mask)) {
+            if (super_pressed_ || (event.xkey.state & super_mask_)) {
                 super_alone_ = false;
                 if (key >= XK_1 && key <= XK_4) {
                     const unsigned index = key - XK_1;
@@ -3285,6 +3322,12 @@ bool WindowManager::handle_event(const XEvent &event) {
                     return true;
                 }
                 if (!focused_) return true;
+                for (auto shortcut : corner_shortcuts) {
+                    if (key != shortcut.key) continue;
+                    if (focused_->placement != shortcut.target)
+                        request_placement(*focused_, shortcut.target);
+                    return true;
+                }
                 if (key == XK_t) {
                     if (!layer_key_release_ || event.xkey.time != layer_key_release_)
                         apply_state(*focused_, 2, {atom("_NET_WM_STATE_ABOVE")}, false);
