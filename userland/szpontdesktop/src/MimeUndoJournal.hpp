@@ -30,6 +30,7 @@ public:
     std::vector<Operation> operations;
 
 private:
+    const char *tool;
     static constexpr size_t limit = 4 * 1024 * 1024, depth = 128;
     const std::string profile = XdgRegistry::defaults_path();
     const std::string directory = profile.substr(0, profile.rfind('/'));
@@ -173,7 +174,7 @@ private:
             if (same(current, original)) settle(Outcome::Aborted);
             else if (same(current, staged)) settle(Outcome::Published);
             else {
-                fputs("xdg-mime: interrupted update; profile changed, uncertain rows cannot be undone\n", stderr);
+                fprintf(stderr, "%s: interrupted update; profile changed, uncertain rows cannot be undone\n", tool);
                 settle(Outcome::Unknown);
             }
         }
@@ -221,12 +222,14 @@ private:
     }
 
     int failure(int error) const {
-        fprintf(stderr, "xdg-mime: history %s: %s\n", path.c_str(), error == ENOTRECOVERABLE ?
+        fprintf(stderr, "%s: history %s: %s\n", tool, path.c_str(), error == ENOTRECOVERABLE ?
                 "damaged journal; restore a valid copy or move it aside before retrying" : strerror(error));
         return error == EAGAIN ? XdgCli::Conflict : XdgCli::AssociationError;
     }
 
 public:
+    explicit MimeUndoJournal(const char *program = "xdg-mime") : tool(program) {}
+
     int read_history() {
         int error = load();
         return error ? failure(error) : 0;
@@ -255,12 +258,14 @@ public:
     XdgRegistry::Result update(const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions,
                                int &journal_error, const std::function<int()> &check = {}) {
         journal_error = 0;
+        bool prepared = false;
         auto stage = [&](const std::string &target, const file_version_t &token) -> int {
             if (check && check()) return EAGAIN;
             journal_error = prepare(target, token);
-            return journal_error || !check ? journal_error : check();
+            prepared = !journal_error;
+            return journal_error;
         };
-        auto result = XdgRegistry::update_defaults(choices, versions, stage);
+        auto result = XdgRegistry::transact(choices, versions, stage, check);
         using Status = XdgRegistry::UpdateStatus;
         if (result.status == Status::Published || result.status == Status::PublishedUnsynced) {
             journal_error = finish(true);
@@ -268,21 +273,31 @@ public:
                 result.status = Status::PublishedUnsynced;
                 result.error = journal_error;
             }
+        } else if (prepared && (result.status == Status::Failed || result.status == Status::Conflict)) {
+            // Retire a rejected intent before an unrelated profile edit can
+            // make it ambiguous. Never discard an indeterminate publication.
+            if (int error = finish(false); error && error != EAGAIN) failure(error);
         }
         return result;
     }
 
     int publish(const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions,
-                const std::function<int()> &check) {
+                const std::function<int()> &validate) {
+        int rejected = 0;
+        auto check = [&] {
+            rejected = validate ? validate() : 0;
+            return rejected ? EAGAIN : 0;
+        };
         int error;
         auto result = update(choices, versions, error, check);
+        if (rejected) return rejected;
         if (error) {
             int status = failure(error);
             if (result.status != XdgRegistry::UpdateStatus::PublishedUnsynced) return status;
-            fputs("xdg-mime: defaults published; check history before retrying\n", stderr);
+            fprintf(stderr, "%s: defaults published; check history before retrying\n", tool);
             return XdgCli::PublishedUnsynced;
         }
-        return XdgCli::report_update("xdg-mime", result);
+        return XdgCli::report_update(tool, result);
     }
 };
 } // namespace SzpontDesktop

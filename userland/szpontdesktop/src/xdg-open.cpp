@@ -1,4 +1,5 @@
 #include "Config.hpp"
+#include "MimeHistoryUpdate.hpp"
 #include "OpenCollectionRoot.hpp"
 #include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
@@ -84,6 +85,7 @@ constexpr const char *usage =
     "               instead of opening; no default application required\n"
     "  --app ID     Open once with a compatible desktop ID\n"
     "  --remember   Save --choose or --app selections for this account\n"
+    "               Review or undo saved choices and resets with xdg-mime history / undo\n"
     "  --state=FILE Create a new dispatch journal instead of --remaining0; only selected paths can resume\n"
     "  --resume=FILE Resume pending journal groups (unknown results require --retry-unknown)\n"
     "  --review-state=FILE Show every journal record, saved text position and result\n"
@@ -926,16 +928,8 @@ int validate_selection(const std::vector<Batch> &batches, Mode mode) {
 
 int publish(const std::vector<Batch> &batches, Mode mode, const XdgRegistry::Choices &choices,
             const XdgRegistry::Versions &versions) {
-    if (int error = validate_selection(batches, mode)) return error;
-    // The registry may block on another writer and fsync the staged list.
-    // Check again under the registry lock, before the guarded rename.
-    int rejected = 0;
-    auto result = XdgRegistry::update_checked_defaults(choices, versions, [&] {
-        rejected = validate_selection(batches, mode);
-        return rejected ? ECANCELED : 0;
-    });
-    if (rejected) return rejected;
-    return report_update("xdg-open", result);
+    return MimeHistory::publish("xdg-open", mode == Mode::Reset ? "reset" : "default", choices, versions,
+                                [&] { return validate_selection(batches, mode); });
 }
 int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispatch &dispatch,
            const std::string &terminal, const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions);

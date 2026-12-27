@@ -163,6 +163,9 @@ public:
     static Result update_defaults(const Choices &choices, const Versions &base, const BeforeDefaults &before = {});
     static Result update_checked_defaults(const Choices &choices, const Versions &base,
                                           const std::function<int()> &check);
+    // Stage the enclosing journal once; repeat selection checks on each publication attempt.
+    static Result transact(const Choices &choices, const Versions &base, const BeforeDefaults &before,
+                           const std::function<int()> &check = {});
     static Result rollback_defaults(const Result &published);
     enum class DefaultIssue { InvalidValue, Ambiguous, MissingDesktop, InvalidDesktop,
                               Hidden, ProgramUnavailable, UnsupportedMime, Removed };
@@ -229,8 +232,6 @@ public:
 private:
     static Result inspect_defaults(const std::vector<std::string> &types, Audit &issues,
                                    const std::string *replacement, bool preview);
-    static Result transact(const Choices &choices, const Versions &base, const BeforeDefaults &before,
-                           const std::function<int()> &check = {});
     static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
                                         const std::string *user_data = nullptr, DefaultAudit *audit = nullptr,
                                         bool read_only = false);

@@ -1,5 +1,5 @@
 #include "XdgApp.hpp"
-#include "MimeHistoryReview.hpp"
+#include "MimeHistoryUpdate.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -251,12 +251,8 @@ struct Collection {
 int record_changes(const char *action, const XdgRegistry::Choices &choices,
                    const XdgRegistry::Versions &versions, const Collection *collection,
                    const XdgRegistry::Audit *audit) {
-    MimeUndoJournal journal;
-    if (int status = journal.read_history()) return status;
-    auto changed = MimeHistory::record(journal, action, choices, versions, audit);
-    auto check = [&] { return collection ? collection->recheck() : 0; };
-    if (changed.empty()) return check() ? Conflict : 0;
-    return journal.publish(changed, versions, check);
+    auto check = [&] { return collection && collection->recheck() ? Conflict : 0; };
+    return MimeHistory::publish(tool, action, choices, versions, check, audit);
 }
 
 int review_history(bool undo, int count, char **args) {
@@ -363,7 +359,7 @@ int review_history(bool undo, int count, char **args) {
     }
     if (collection.recheck()) return Conflict;
     if (!preview && !changes.empty()) {
-        if (int status = journal.publish(changes, versions, [&] { return collection.recheck(); })) return status;
+        if (int status = journal.publish(changes, versions, [&] { return collection.recheck() ? Conflict : 0; })) return status;
     }
     if (int status = output(report.empty() ? "No matching changes.\n" : report)) return status;
     return conflict ? Conflict : unavailable ? AssociationError : 0;
