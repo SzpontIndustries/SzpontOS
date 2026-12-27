@@ -1409,9 +1409,10 @@ bool changes(const Lines &base, const Lines &other, size_t side, std::vector<Edi
 
 bool compare_text(FileJob &job) {
     Lines lines[3];
+    const bool pair = job.op == Operation::CompareDocument;
     const Buffer *sources[] = {&job.base->baseline, &job.buffer, &job.document.baseline};
-    const char *labels[] = {"Base", "Local", "Disk"};
-    for (size_t side = 0; side < 3; ++side) {
+    const char *labels[] = {"Base", pair ? "Target" : "Local", pair ? "Source" : "Disk"};
+    for (size_t side = pair ? 1 : 0; side < 3; ++side) {
         if (!split_lines(*sources[side], lines[side])) return false;
     }
     auto format_changed = [&](const Buffer &other) {
@@ -1421,7 +1422,7 @@ bool compare_text(FileJob &job) {
                 base.endings.find_first_not_of(base.preferred) != std::string::npos ||
                 other.endings.find_first_not_of(other.preferred) != std::string::npos));
     };
-    if (format_changed(*sources[1]) || format_changed(*sources[2])) {
+    if (!pair && (format_changed(*sources[1]) || format_changed(*sources[2]))) {
         auto &fragment = job.fragments.emplace_back();
         fragment.title = "Encoding and line endings";
         if (sources[1]->encoding != sources[0]->encoding && sources[2]->encoding != sources[0]->encoding &&
@@ -1448,7 +1449,13 @@ bool compare_text(FileJob &job) {
         }
     }
     std::vector<Edit> edits;
-    if (!changes(lines[0], lines[1], 1, edits) || !changes(lines[0], lines[2], 2, edits)) return false;
+    if (pair) {
+        // Compare logical breaks (including final newline), not their disk encoding.
+        Lines target = lines[1], source = lines[2];
+        for (auto *side : {&target, &source})
+            for (auto &line : *side) if (line.ending) line.ending = Buffer::lf;
+        if (!changes(target, source, 2, edits)) return false;
+    } else if (!changes(lines[0], lines[1], 1, edits) || !changes(lines[0], lines[2], 2, edits)) return false;
     std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) {
         return std::tie(a.start, a.end) < std::tie(b.start, b.end);
     });
@@ -1475,12 +1482,14 @@ bool compare_text(FileJob &job) {
         auto &fragment = job.fragments.emplace_back();
         fragment.source = changed[1] ? 1 : 2;
         fragment.title = changed[1] ? (changed[2] ? "Local + external" : "Local only") : "External only";
+        if (pair) fragment.title = start == end ? "Insert" : !added[2] ? "Delete" : "Replace";
         size_t gap = start - cursor[0];
         for (size_t side = 0; side < 3; ++side) {
             cursor[side] += gap;
             size_t count = end - start - removed[side] + added[side];
             fragment.first[side] = cursor[side];
             fragment.last[side] = cursor[side] + count;
+            if (pair && !side) { cursor[side] += count; continue; }
             fragment.rows.push_back(std::string(labels[side]) + " @ " + std::to_string(cursor[side] + 1) +
                                     (count ? "" : " (empty)"));
             for (size_t k = 0; k < count; ++k) {
@@ -1527,6 +1536,47 @@ bool compare_text(FileJob &job) {
         fragment.title = "Conflict";
         fragment.resolution = Resolution::Pending;
     }
+    return true;
+}
+
+bool transfer(FileJob &job) {
+    Lines target, source;
+    if (!split_lines(job.buffer, target) || !split_lines(job.document.baseline, source)) return false;
+    Buffer out;
+    out.encoding = job.buffer.encoding;
+    out.preferred = job.buffer.preferred;
+    out.converted = job.buffer.converted;
+    auto append = [&](const Line &line, char separator) {
+        if (!out.text.empty() && out.text.back() != '\n') {
+            out.text += '\n';
+            out.endings += out.preferred;
+        }
+        out.text.append(line.text);
+        if (line.ending) {
+            out.text += '\n';
+            out.endings += separator;
+        }
+    };
+    size_t cursor = 0;
+    auto keep_until = [&](size_t end) {
+        for (; cursor < end; ++cursor) append(target[cursor], target[cursor].ending);
+    };
+    for (const auto &f : job.fragments) {
+        if (!f.selected) continue;
+        if (!job.start_line) job.start_line = f.first[1] + 1;
+        keep_until(f.first[1]);
+        // Retain mixed separators on corresponding target lines. Only new
+        // breaks inherit the target default, never the source's format.
+        for (size_t i = f.first[2]; i < f.last[2]; ++i) {
+            size_t local = f.first[1] + (i - f.first[2]);
+            append(source[i], local < f.last[1] && target[local].ending ? target[local].ending : out.preferred);
+        }
+        cursor = f.last[1];
+    }
+    keep_until(target.size());
+    std::string encoded;
+    if (!job.start_line || !out.serialize(encoded, job.error)) return false;
+    job.buffer = std::move(out);
     return true;
 }
 
@@ -1585,6 +1635,9 @@ bool assemble(FileJob &job) {
 
 void FileJob::run() {
     switch (op) {
+    case Operation::ApplyDocument:
+        if (!transfer(*this) && error.empty()) error = "Cannot apply the selected changes.";
+        break;
     case Operation::LoadPreferences:
     case Operation::SavePreferences:
     case Operation::ResetPreferences:
@@ -1625,10 +1678,16 @@ void FileJob::run() {
             break;
         }
         [[fallthrough]];
+    case Operation::CompareDocument:
+        if (op == Operation::CompareDocument && source_tab) {
+            if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
+            break;
+        }
+        [[fallthrough]];
     case Operation::Open:
     case Operation::Compare:
     case Operation::Reload: {
-        if (op == Operation::Open) {
+        if (op == Operation::Open || op == Operation::CompareDocument) {
             if (picked) path = picked->path;
             normalize_path(path);
         }
@@ -1649,6 +1708,11 @@ void FileJob::run() {
             if (document.inspect().change != DiskChange::Unchanged) error = "Disk changed during merge. Review again (F7).";
         } else if (!document.baseline.decode(document.saved))
             error = "Expected UTF-8 or BOM-marked UTF-16 text within the 2 MiB editor limit.";
+        if (error.empty() && op == Operation::CompareDocument) {
+            if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
+            else if (document.inspect().change != DiskChange::Unchanged)
+                error = "File changed during comparison. Select it again.";
+        }
         if (error.empty() && op == Operation::Compare) {
             reviewed.reset(); // The fresh image now owns the review version.
             if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
@@ -1830,7 +1894,8 @@ void DocumentIO::submit(std::unique_ptr<FileJob> job) {
         if (!job->owner || (*it)->owner != job->owner) { ++it; continue; }
         auto op = (*it)->op;
         bool obsolete = (op == Operation::Inspect && job->op == Operation::Inspect) ||
-            (op == Operation::Compare && job->op == Operation::Compare) ||
+            ((op == Operation::Compare || op == Operation::CompareDocument) &&
+             (job->op == Operation::Compare || job->op == Operation::CompareDocument)) ||
             ((op == Operation::Open || op == Operation::Reload) &&
              (job->op == Operation::Open || job->op == Operation::Reload)) ||
             (op == Operation::Publish && (*it)->store == job->store &&

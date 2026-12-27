@@ -246,7 +246,12 @@ bool parse_position(std::string_view input, Position &position) {
 class ReviewPanel final : public Widget {
 public:
     ReviewPanel() : Widget("ReviewPanel") {
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge}) add_child(button);
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group}) add_child(button);
+        mark_->on_click.connect([this]() {
+            auto &item = job_->fragments[index_];
+            item.selected = !item.selected;
+            refresh();
+        });
         local_->on_click.connect([this]() { choose(Resolution::Local); });
         disk_->on_click.connect([this]() { choose(Resolution::Disk); });
         both_->on_click.connect([this]() { choose(Resolution::Both); });
@@ -258,6 +263,10 @@ public:
 
     void present(std::unique_ptr<FileJob> job) {
         job_ = std::move(job);
+        bool pair = job_->op == Operation::CompareDocument;
+        for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
+        for (auto &button : {mark_, apply, group}) button->set_visible(pair);
+        arrange(bounds());
         index_ = first_ = offset_ = 0;
         reload->set_enabled(true);
         overwrite->set_enabled(job_->overwrite_blocked.empty());
@@ -273,8 +282,10 @@ public:
         update();
     }
 
+    bool uses_source(unsigned long id) const { return job_ && job_->source_tab == id; }
+
     void observe(const Inspection &disk) {
-        if (!job_ || job_->inspection == disk || !reload->is_enabled()) return;
+        if (!job_ || job_->op == Operation::CompareDocument || job_->inspection == disk || !reload->is_enabled()) return;
         job_->overwrite_blocked = "Disk changed again. Esc, then F7 to refresh.";
         overwrite->set_enabled(false);
         reload->set_enabled(false);
@@ -283,7 +294,11 @@ public:
         update();
     }
 
-    std::shared_ptr<FileJob> dismiss() {
+    std::unique_ptr<FileJob> dismiss(bool single = false) {
+        if (single) {
+            for (auto &item : job_->fragments) item.selected = false;
+            job_->fragments[index_].selected = true;
+        }
         window()->set_focus_scope(nullptr);
         set_visible(false);
         return std::move(job_);
@@ -293,8 +308,9 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(8), row = ThemeManager::instance().control_height();
         int x = gap, y = gap;
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge}) {
-            int w = ui_px(100);
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group}) {
+            if (!button->is_visible()) continue;
+            int w = ui_px(button == group ? 146 : 100);
             if (x > gap && x + w + gap > width()) { x = gap; y += row + gap; }
             button->set_bounds({x, y, w, row});
             x += w + gap;
@@ -307,6 +323,8 @@ public:
     std::shared_ptr<Button> reload{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> overwrite{std::make_shared<Button>("Overwrite")};
     std::shared_ptr<Button> merge{std::make_shared<Button>("Merge")};
+    std::shared_ptr<Button> apply{std::make_shared<Button>("Apply this")};
+    std::shared_ptr<Button> group{std::make_shared<Button>("Apply marked")};
 
 protected:
     void on_key_down(KeyEvent &event) override {
@@ -336,6 +354,10 @@ protected:
         if (!items.empty()) heading = "Change " + std::to_string(index_ + 1) + " / " +
             std::to_string(items.size()) + " — " + items[index_].title;
         if (pending_) heading += " — unresolved: " + std::to_string(pending_);
+        if (job_->op == Operation::CompareDocument) {
+            if (items.empty()) heading = "No text differences";
+            heading += " — Source: " + job_->path;
+        }
         painter.draw_text({pad, top_, w, line}, heading, theme.default_font(), theme.text_primary());
         auto &blocked = job_->overwrite_blocked;
         painter.draw_text({pad, height() - line - pad, w, line},
@@ -348,7 +370,7 @@ protected:
         painter.push_clip({pad, top_ + line, w, page_ * line});
         for (int i = 0; i < page_ && first_ + i < int(rows.size()); ++i) {
             const auto &row = rows[first_ + i];
-            bool label = row[0] == 'B' || row[0] == 'L' || row[0] == 'D';
+            bool label = row[0] == 'B' || row[0] == 'L' || row[0] == 'D' || row[0] == 'T' || row[0] == 'S';
             int shift = label ? 0 : offset_;
             painter.draw_text({pad - shift, top_ + (i + 1) * line, w + shift, line}, row,
                 label ? theme.default_font() : theme.mono_font(), label ? theme.text_secondary() : theme.text_primary());
@@ -359,6 +381,19 @@ protected:
 private:
     void refresh() {
         const auto &items = job_->fragments;
+        if (job_->op == Operation::CompareDocument) {
+            pending_ = 0;
+            auto count = std::count_if(items.begin(), items.end(), [](const auto &f) { return f.selected; });
+            mark_->set_enabled(!items.empty());
+            apply->set_enabled(!items.empty());
+            bool marked = !items.empty() && items[index_].selected;
+            mark_->set_text(marked ? "Unmark" : "Mark");
+            mark_->set_accent(marked);
+            group->set_text("Apply marked (" + std::to_string(count) + ")");
+            group->set_enabled(count > 0);
+            update();
+            return;
+        }
         pending_ = std::count_if(items.begin(), items.end(), [](const ChangeFragment &f) {
             return f.resolution == Resolution::Pending;
         });
@@ -385,12 +420,13 @@ private:
     }
     void scroll(int delta) { first_ = std::max(0, first_ + delta); update(); }
     std::shared_ptr<Button> previous_{std::make_shared<Button>("Previous")};
+    std::shared_ptr<Button> mark_{std::make_shared<Button>("Mark")};
     std::shared_ptr<Button> next_{std::make_shared<Button>("Next")};
     std::shared_ptr<Button> local_{std::make_shared<Button>("Local")};
     std::shared_ptr<Button> disk_{std::make_shared<Button>("Disk")};
     std::shared_ptr<Button> both_{std::make_shared<Button>("Both (L+D)")};
     size_t pending_{0};
-    std::shared_ptr<FileJob> job_;
+    std::unique_ptr<FileJob> job_;
     int index_{0}, first_{0}, offset_{0}, top_{0}, page_{1};
 };
 
@@ -415,9 +451,12 @@ public:
         show_rows(std::move(rows), false);
     }
 
-    void show_rows(std::vector<ListEntry> rows, bool skipped) {
+    void show_rows(std::vector<ListEntry> rows, bool skipped, bool comparing = false) {
         report = skipped;
-        for (auto &button : {open, forget, clear, restore, reset}) button->set_visible(!report);
+        choosing = comparing;
+        open->set_visible(!report);
+        open->set_text(choosing ? "Compare" : "Open");
+        for (auto &button : {forget, clear, restore, reset}) button->set_visible(!report && !choosing);
         list->set_entries(std::move(rows));
         set_visible(true);
         window()->set_focus_scope(this);
@@ -440,6 +479,8 @@ public:
     }
 
     bool report{};
+    bool choosing{};
+    std::vector<unsigned long> sources;
     std::vector<RecentEntry> items;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
@@ -453,6 +494,7 @@ protected:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         painter.draw_text({ui_px(10), 0, width() - ui_px(20), list->bounds().y},
+            choosing ? "Compare active document with — choose a source (Enter)" :
             report ? "Skipped documents — select the current versions again to open them" :
                      "Recent documents — Enter: open    Shift+Del: clear history", theme.default_font(), theme.text_primary());
     }
@@ -479,6 +521,9 @@ public:
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
     void add();
+    void choose_source(Editor &target);
+    Editor *source(unsigned long id) const;
+    void invalidate_source(unsigned long id);
     const EditorPreferences &preferences() const { return preferences_; }
     void save_preferences(EditorPreferences value, bool reset = false);
     bool shortcut(XKeyEvent key);
@@ -557,7 +602,7 @@ private:
 class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch };
-    enum class PickerMode { Open, Save, Copy };
+    enum class PickerMode { Open, Save, Copy, Compare };
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -567,7 +612,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, reset_defaults_, keep_, copy_, query_, previous_, next_,
                  case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
@@ -627,6 +672,9 @@ public:
         copy_->set_visible(false);
         compare_->set_visible(false);
         compare_->on_click.connect([this]() { compare(); });
+        pair_->on_click.connect([this]() { tabs_.choose_source(*this); });
+        review_->apply->on_click.connect([this]() { apply_changes(true); });
+        review_->group->on_click.connect([this]() { apply_changes(false); });
         review_->keep->on_click.connect([this]() { end_review(); });
         review_->copy->on_click.connect([this]() { end_review(); choose_file(PickerMode::Copy); });
         review_->reload->on_click.connect([this]() { resolve(false); });
@@ -669,6 +717,13 @@ public:
         });
         recents_->list->on_activated.connect([this](int i) {
             if (recents_->report) return;
+            if (recents_->choosing) {
+                if (i < 0 || size_t(i) >= recents_->sources.size()) return;
+                auto id = recents_->sources[i];
+                hide_recent();
+                if (!id) return choose_file(PickerMode::Compare);
+                return compare_document(id);
+            }
             auto item = recents_->items[i];
             hide_recent();
             selected_check_ = ++generation_;
@@ -851,7 +906,7 @@ public:
         const auto key = event.keysym();
         if (recents_->is_visible()) {
             if (key == XK_Escape) hide_recent();
-            else if (!recents_->report && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
+            else if (!recents_->report && !recents_->choosing && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
             else return;
             event.accept();
             return;
@@ -864,7 +919,11 @@ public:
             return;
         }
         if (modal() || closing_) return;
-        if (key == XK_F7) { compare(); event.accept(); return; }
+        if (key == XK_F7) {
+            if (event.modifiers().shift) tabs_.choose_source(*this);
+            else compare();
+            event.accept(); return;
+        }
         if (key == XK_F8) { toggle_numbers(); event.accept(); return; }
         if (key == XK_F6) {
             toggle_wrap();
@@ -902,8 +961,8 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_}) {
-            int w = button == recent_ ? ui_px(142) :
+        for (auto &button : {new_, open_, recent_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_}) {
+            int w = button == recent_ || button == pair_ ? ui_px(142) :
                     button == defaults_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
@@ -1079,6 +1138,7 @@ private:
 
     void changed() {
         ++revision_;
+        tabs_.invalidate_source(id_);
         reconcile_format();
         refresh_format();
         selection_->set_accent(text_->selection_limited());
@@ -1161,7 +1221,8 @@ private:
             recovery_review_ = 0;
         // A background result must never install a focus scope over another tab.
         if (!is_visible() && current(*job) &&
-            (job->op == Operation::Compare || job->op == Operation::ListRecent ||
+            (job->op == Operation::Compare || job->op == Operation::CompareDocument ||
+             job->op == Operation::ApplyDocument || job->op == Operation::ListRecent ||
              job->op == Operation::Forget || job->op == Operation::ClearRecent ||
              (job->op == Operation::Reload && job->generation == selected_check_))) {
             deferred_ = std::move(job);
@@ -1220,6 +1281,14 @@ private:
             }
             tabs_.checkpoint();
             status(dirty() ? "Merged. Save to publish changes." : "Merged. Buffer matches disk.");
+            break;
+        case Operation::CompareDocument:
+        case Operation::ApplyDocument:
+            if (job->generation != generation_ || modal() || closing_ || saving_) break;
+            if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
+            if (!job->error.empty()) return status(job->error, true);
+            if (job->op == Operation::ApplyDocument) commit_changes(*job);
+            else review_->present(std::move(job));
             break;
         case Operation::Compare:
             if (job->generation != generation_ || modal()) break;
@@ -1353,6 +1422,7 @@ private:
 
     void finish_close() {
         ++generation_;
+        tabs_.invalidate_source(id_);
         remember_position();
         closing_ = true;
         closing_revision_ = revision_;
@@ -1565,6 +1635,62 @@ private:
             });
     }
 
+    bool current_pair(const FileJob &job) const {
+        if (!current(job) || window_.editor != this) return false;
+        if (!job.source_tab) return job.picked.has_value();
+        auto *other = tabs_.source(job.source_tab);
+        return other && other != this && other->revision_ == job.source_revision && other->document_ == job.source_base;
+    }
+
+    void compare_document(unsigned long id, const FilePicker::OpenFile *file = nullptr) {
+        if (saving_ || closing_ || modal() || window_.editor != this) return;
+        ++generation_;
+        go_error_.clear();
+        auto job = request(Operation::CompareDocument);
+        if (file) job->picked = *file;
+        else {
+            auto *other = tabs_.source(id);
+            if (!other || other == this) return status("Source tab unavailable.", true);
+            job->source_tab = id;
+            job->source_revision = other->revision_;
+            job->source_base = other->document_;
+            job->document.baseline = other->buffer_;
+            job->path = other->document_->path.empty() ? "Untitled " + std::to_string(id) : other->document_->path;
+        }
+        job->buffer = buffer_;
+        status("Comparing documents…");
+        io_.submit(std::move(job));
+    }
+
+    void apply_changes(bool single) {
+        auto job = review_->dismiss(single);
+        focus_editor();
+        update();
+        if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
+        job->op = Operation::ApplyDocument;
+        job->generation = ++generation_;
+        status("Applying changes…");
+        io_.submit(std::move(job));
+    }
+
+    void commit_changes(FileJob &job) {
+        // Feed one explicit range into the same transactional splice as regex
+        // replacement. It records both newline maps and retains prior undo.
+        if (query_->is_visible()) show_search(false);
+        text_->set_match_index([](const std::string &text, size_t, size_t, std::vector<TextArea::Match> &hits) {
+            hits.push_back({0, uint32_t(text.size())});
+        });
+        TextArea::Replacement edit;
+        edit.text = std::move(job.buffer.text);
+        edit.lengths.push_back(uint32_t(edit.text.size()));
+        edit.metadata = {buffer_.endings, std::move(job.buffer.endings)};
+        bool applied = text_->apply_replacement(std::move(edit), true);
+        text_->set_search({}, match_case_);
+        if (!applied) return status("Cannot apply changes. Buffer kept.", true);
+        if (!text_->set_cursor(job.start_line - 1)) text_->set_cursor(buffer_.endings.size());
+        status("Changes applied. Ctrl+Z to undo.");
+    }
+
     void compare(std::unique_ptr<Document> expected = {}) {
         if (saving_ || closing_ || modal() || document_->path.empty()) return;
         go_error_.clear();
@@ -1580,7 +1706,7 @@ private:
 
     std::shared_ptr<FileJob> end_review() {
         auto job = review_->dismiss();
-        status("Buffer kept. F7 to compare again.");
+        status(job->op == Operation::CompareDocument ? "Buffer kept. Shift+F7 to compare again." : "Buffer kept. F7 to compare again.");
         focus_editor();
         update();
         return job;
@@ -1629,12 +1755,18 @@ private:
     void choose_file(PickerMode mode, Transition after = Transition::Idle) {
         if (saving_ || closing_ || modal()) return;
         ++generation_;
-        const bool save = mode != PickerMode::Open, copy = mode == PickerMode::Copy;
-        const char *caption = copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
+        const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
+        const char *caption = mode == PickerMode::Compare ? "Compare with one document" :
+                              copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
             picker_->set_multiple(true);
-            picker_->on_paths.connect([this](const auto &files) { tabs_.open_selected(files); });
+            picker_->on_paths.connect([this, mode, generation = generation_, revision = revision_](const auto &files) {
+                if (mode == PickerMode::Open) return tabs_.open_selected(files);
+                if (files.size() != 1) return status("Select exactly one comparison document.", true);
+                if (generation != generation_ || revision != revision_) return status("Document changed. Choose again.", true);
+                compare_document(0, &files.front());
+            });
         } else {
             picker_->on_save().connect([this, after, copy, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_)
@@ -1907,6 +2039,7 @@ private:
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
     std::shared_ptr<Button> compare_{std::make_shared<Button>("Review (F7)")};
+    std::shared_ptr<Button> pair_{std::make_shared<Button>("Compare (Shift+F7)")};
     std::shared_ptr<ReviewPanel> review_{std::make_shared<ReviewPanel>()};
     std::shared_ptr<Button> copy_{std::make_shared<Button>("Save copy")};
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
@@ -2096,6 +2229,41 @@ void EditorTabs::add() {
     tabs_.push_back(tab);
     activate(tabs_.size() - 1);
     tab->status("New document — " + tab->buffer_.format());
+}
+
+Editor *EditorTabs::source(unsigned long id) const {
+    for (const auto &tab : tabs_) if (tab->id_ == id && !tab->closing_) return tab.get();
+    return nullptr;
+}
+
+void EditorTabs::choose_source(Editor &target) {
+    if (blocked() || target.saving_ || window_.editor != &target) return;
+    ++target.generation_;
+    auto &panel = *target.recents_;
+    panel.sources = {0};
+    std::vector<ListEntry> rows{{"Choose a file…", "Read an independent snapshot", ":file"}};
+    for (const auto &tab : tabs_) {
+        if (tab.get() == &target || tab->closing_) continue;
+        auto path = tab->document_->path;
+        for (char &c : path) if (static_cast<unsigned char>(c) < 32) c = ' ';
+        auto name = path.empty() ? "Untitled " + std::to_string(tab->id_) : path.substr(path.rfind('/') + 1);
+        rows.push_back({(tab->dirty() ? "* " : "") + name, path, ":file"});
+        panel.sources.push_back(tab->id_);
+    }
+    panel.show_rows(std::move(rows), false, true);
+}
+
+void EditorTabs::invalidate_source(unsigned long id) {
+    for (auto &tab : tabs_) {
+        if (tab->deferred_ && tab->deferred_->source_tab == id) {
+            tab->deferred_.reset();
+            tab->status("Source changed or closed. Compare again (Shift+F7).", true);
+        }
+        if (tab->review_->uses_source(id)) {
+            tab->end_review();
+            tab->status("Source changed or closed. Compare again (Shift+F7).", true);
+        }
+    }
 }
 
 void EditorTabs::cycle(bool backwards) {

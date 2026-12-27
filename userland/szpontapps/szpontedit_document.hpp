@@ -114,6 +114,7 @@ private:
 enum class Resolution { Automatic, Pending, Local, Disk, Both };
 
 struct ChangeFragment {
+    bool selected{};
     std::string title;
     std::vector<std::string> rows;
     Resolution resolution{Resolution::Automatic};
@@ -163,6 +164,7 @@ private:
 };
 
 enum class Operation { LoadPreferences, SavePreferences, ResetPreferences,
+                       CompareDocument, ApplyDocument,
                        LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
 
@@ -179,6 +181,8 @@ struct FileJob {
     std::string path, error;
     Buffer buffer;
     unsigned long owner{}; // Zero denotes an unassigned workspace request.
+    unsigned long source_tab{}, source_revision{}; // Zero tab: independent picker snapshot.
+    std::shared_ptr<const Document> source_base;
     size_t start_line{}, start_column{}; // Optional one-based command-line position.
     bool copy{false}, confirm{false};
     std::unique_ptr<Destination> target;
