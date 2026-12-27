@@ -949,7 +949,7 @@ struct DocumentPreview {
         return encoding == Encoding::Windows ? "Windows-1250" : "ISO-8859-2";
     }
 
-    static DocumentPreview decode(std::string_view bytes, bool partial, Encoding choice = Encoding::Auto) {
+    static DocumentPreview identify(std::string_view bytes) {
         auto starts = [&](std::string_view magic) { return bytes.substr(0, magic.size()) == magic; };
         if (bytes.empty()) return {"Empty file", {}};
         if (starts("\x89PNG\r\n\x1a\n")) {
@@ -970,14 +970,37 @@ struct DocumentPreview {
         if (starts("\x1f\x8b")) return {"gzip", {}};
         if (starts("\177ELF")) return {"ELF", {}};
 
-        bool le = starts("\xff\xfe"), wide = le || starts("\xfe\xff");
-        DocumentPreview result{wide ? (le ? "UTF-16 LE" : "UTF-16 BE") : "UTF-8", {""}};
-        bool bom = starts("\xef\xbb\xbf");
-        bytes.remove_prefix(wide ? 2 : bom ? 3 : 0);
-        const auto sample = bytes;
+        return {};
+    }
+
+    struct LegacyProbe {
+        bool windows = true, latin2 = true;
+        int preference = 0;
+
+        void feed(std::string_view bytes) {
+            namespace Legacy = SzpontDesktop::LegacyText;
+            constexpr std::u32string_view polish = U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż";
+            for (unsigned char byte : bytes) {
+                auto w = Legacy::windows1250.decode(byte), l = Legacy::iso88592.decode(byte);
+                windows &= w != 0;
+                latin2 &= l != 0;
+                if (!windows && !latin2) break;
+                if (w != l) preference += (polish.find(w) != polish.npos) - (polish.find(l) != polish.npos);
+            }
+        }
+
+        Encoding choose(Encoding choice = Encoding::Auto) const {
+            if (!windows) return latin2 ? Encoding::Latin2 : Encoding::Auto;
+            if (!latin2) return Encoding::Windows;
+            if (choice != Encoding::Auto) return choice;
+            return preference < 0 ? Encoding::Latin2 : Encoding::Windows;
+        }
+    };
+
+    static std::string_view utf8_prefix(std::string_view bytes) {
         // Only a sample boundary may split a scalar. Validate the entire
         // sample, even past the visible lines, before exposing any text.
-        if (!wide && partial && !bytes.empty()) {
+        if (!bytes.empty()) {
             size_t last = Utf8::previous(bytes, bytes.size());
             unsigned char c = bytes[last];
             size_t need = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc2 ? 2 : 1;
@@ -990,75 +1013,90 @@ struct DocumentPreview {
                     bytes = bytes.substr(0, last);
             }
         }
-        auto binary = [] { return DocumentPreview{"Binary data", {}}; };
+        return bytes;
+    }
+
+    // Return the number of complete bytes consumed. Only a non-final block
+    // may leave a trailing partial scalar for the next read.
+    template<class Emit>
+    static size_t scalars(std::string_view bytes, bool partial, bool wide, bool le, Encoding choice, Emit emit) {
         namespace Legacy = SzpontDesktop::LegacyText;
         const Legacy::CodePage *page = nullptr;
-        if (!wide && !Utf8::valid(bytes)) {
-            if (bom) return binary();
-            bytes = sample; // A possible UTF-8 lead is a complete legacy byte.
-            bool windows = true, latin2 = true;
-            int preference = 0;
-            constexpr std::u32string_view polish = U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż";
-            for (unsigned char byte : bytes) {
-                auto w = Legacy::windows1250.decode(byte), l = Legacy::iso88592.decode(byte);
-                windows &= w != 0;
-                latin2 &= l != 0;
-                if (!windows && !latin2) return binary();
-                // Polish letters rank the initial view only, never establish certainty.
-                if (w != l) preference += (polish.find(w) != polish.npos) - (polish.find(l) != polish.npos);
-            }
-            if (windows && latin2) {
-                if (choice == Encoding::Auto) choice = preference < 0 ? Encoding::Latin2 : Encoding::Windows;
-                result.alternative = choice == Encoding::Windows ? Encoding::Latin2 : Encoding::Windows;
-            } else choice = windows ? Encoding::Windows : Encoding::Latin2;
+        if (choice != Encoding::Auto)
             page = choice == Encoding::Windows ? &Legacy::windows1250 : &Legacy::iso88592;
-            result.format = name(choice);
-            if (result.alternative != Encoding::Auto) result.format += " ?";
-        }
         auto unit = [&](size_t i) -> unsigned {
             unsigned char a = bytes[i], b = bytes[i + 1];
             return le ? a + 256u * b : b + 256u * a;
         };
-        bool cr = false, clipped = partial;
-        size_t line = 0;
         for (size_t i = 0; i < bytes.size();) {
             unsigned cp;
             if (page) cp = page->decode(bytes[i++]);
             else if (!wide) cp = StringUtils::decode_utf8(bytes, i);
             else {
                 if (i + 2 > bytes.size()) {
-                    if (partial) break;
-                    return binary();
+                    return partial ? i : bytes.npos;
                 }
                 cp = unit(i);
                 i += 2;
                 if (cp >= 0xd800 && cp <= 0xdbff) {
-                    if (partial && i + 2 > bytes.size()) break;
-                    if (i + 2 > bytes.size() || unit(i) < 0xdc00 || unit(i) > 0xdfff) return binary();
+                    if (partial && i + 2 > bytes.size()) return i - 2;
+                    if (i + 2 > bytes.size() || unit(i) < 0xdc00 || unit(i) > 0xdfff) return bytes.npos;
                     cp = 0x10000 + ((cp - 0xd800) << 10) + unit(i) - 0xdc00;
                     i += 2;
-                } else if (cp >= 0xdc00 && cp <= 0xdfff) return binary();
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) return bytes.npos;
             }
             if (cp == '\f') cp = '\n';
+            if ((cp < 32 && cp != '\r' && cp != '\n' && cp != '\t') || (cp >= 127 && cp < 160)) return bytes.npos;
+            emit(cp);
+        }
+        return bytes.size();
+    }
+
+    static DocumentPreview decode(std::string_view bytes, bool partial, Encoding choice = Encoding::Auto) {
+        auto result = identify(bytes);
+        if (!result.format.empty()) return result;
+        bool le = bytes.substr(0, 2) == "\xff\xfe", wide = le || bytes.substr(0, 2) == "\xfe\xff";
+        bool bom = bytes.substr(0, 3) == "\xef\xbb\xbf";
+        result.format = wide ? (le ? "UTF-16 LE" : "UTF-16 BE") : "UTF-8";
+        result.lines.emplace_back();
+        bytes.remove_prefix(wide ? 2 : bom ? 3 : 0);
+        const auto sample = bytes;
+        if (!wide && partial) bytes = utf8_prefix(bytes);
+        auto binary = [] { return DocumentPreview{"Binary data", {}}; };
+        if (!wide && !Utf8::valid(bytes)) {
+            if (bom) return binary();
+            bytes = sample;
+            LegacyProbe probe;
+            probe.feed(bytes);
+            choice = probe.choose(choice);
+            if (choice == Encoding::Auto) return binary();
+            if (probe.windows && probe.latin2)
+                result.alternative = choice == Encoding::Windows ? Encoding::Latin2 : Encoding::Windows;
+            result.format = name(choice);
+            if (result.alternative != Encoding::Auto) result.format += " ?";
+        } else choice = Encoding::Auto;
+        bool cr = false, clipped = partial;
+        size_t line = 0;
+        auto used = scalars(bytes, partial, wide, le, choice, [&](unsigned cp) {
             if (cp == '\r' || cp == '\n') {
                 if (!(cr && cp == '\n') && ++line < 12) result.lines.emplace_back();
                 cr = cp == '\r';
-                continue;
+                return;
             }
             cr = false;
             if (cp == '\t') cp = ' ';
-            if (cp < 32 || (cp >= 127 && cp < 160)) return binary();
             // Keep one scalar of lookahead to detect a cluster spanning the limit.
             if (line >= 12 || result.lines.back().size() > 256) clipped = true;
             else result.lines.back() += Utf8::encode(cp);
-        }
+        });
+        if (used == bytes.npos) return binary();
         for (auto &text : result.lines) {
             if (text.size() > 256) {
                 size_t end = 256;
                 while (end && !Utf8::grapheme_boundary(text, end)) --end;
                 text.resize(end);
                 clipped = true;
-            } else if (partial && !page && line < 12 && &text == &result.lines.back() && !text.empty()) {
+            } else if (partial && choice == Encoding::Auto && line < 12 && &text == &result.lines.back() && !text.empty()) {
                 // The unread suffix could extend the last Unicode cluster.
                 text.resize(Utf8::previous_grapheme(text, text.size()));
             }
@@ -1101,6 +1139,7 @@ struct PickerIO {
         std::string failure;
         uint64_t revision{};
         std::string filter_query;
+        bool by_content{}, match_case{}, subfolders{};
         std::optional<FilePicker::Filter> filter;
         int selected{-1}, matched{-1}, folders{};
         bool conflict{}, lost_selection{}, preserve_view{};
@@ -1630,12 +1669,162 @@ struct PickerIO {
         return 0;
     }
 
+    // KMP state crosses read boundaries. Retain only the current pattern
+    // and a short lead-in, even for a document consisting of one long line.
+    struct LiteralSearch {
+        std::u32string pattern, ring;
+        std::vector<size_t> fallback;
+        bool sensitive{}, cr{}, complete{};
+        size_t matched{}, column{}, line{}, hit{};
+        std::string excerpt;
+
+        void compile(const Job &job) {
+            sensitive = job.match_case;
+            for (size_t i = 0; i < job.filter_query.size();) {
+                auto cp = StringUtils::decode_utf8(job.filter_query, i);
+                pattern += sensitive ? cp : towlower(cp);
+            }
+            ring.resize(pattern.size() + 14);
+            fallback.resize(pattern.size());
+            for (size_t i = 1, n = 0; i < pattern.size(); ++i) {
+                while (n && pattern[i] != pattern[n]) n = fallback[n - 1];
+                if (pattern[i] == pattern[n]) ++n;
+                fallback[i] = n;
+            }
+        }
+
+        void reset() {
+            matched = column = hit = 0;
+            line = 1;
+            cr = complete = false;
+            excerpt.clear();
+        }
+
+        void append(unsigned cp) {
+            if (excerpt.size() >= 112) {
+                excerpt += "…";
+                complete = true;
+            } else excerpt += Utf8::encode(cp == '\t' ? ' ' : cp);
+        }
+
+        void feed(unsigned cp) {
+            if (complete) return;
+            if (cp == '\r' || cp == '\n') {
+                if (hit) complete = true;
+                if (!cr || cp != '\n') ++line;
+                cr = cp == '\r';
+                matched = column = 0;
+                return;
+            }
+            cr = false;
+            if (hit) return append(cp);
+            ring[column++ % ring.size()] = cp;
+            char32_t key = sensitive ? cp : towlower(cp);
+            while (matched && key != pattern[matched]) matched = fallback[matched - 1];
+            if (key == pattern[matched]) ++matched;
+            if (matched != pattern.size()) return;
+            hit = line;
+            if (column > ring.size()) excerpt = "…";
+            for (size_t i = column - std::min(column, ring.size()); i < column && !complete; ++i)
+                append(ring[i % ring.size()]);
+        }
+    };
+
     struct SearchBudget {
         static constexpr size_t max_results = 512;
         static constexpr unsigned max_depth = 16;
         unsigned remaining = 50000;
         size_t published = 0;
+        size_t bytes = 128 * 1024 * 1024;
+        LiteralSearch literal;
     };
+
+    static int check_file_fd(int input, const PickerIdentity &id) {
+        struct stat st{};
+        if (fstat(input, &st)) return errno;
+        PickerIdentity actual;
+        actual.type = st.st_mode & S_IFMT;
+        actual.link = id.link; // Path validation brackets the descriptor checks.
+        actual.size = st.st_size;
+        actual.modified = st.st_mtim;
+        actual.changed = st.st_ctim;
+        if (int error = PickerIdentity::version(nullptr, input, st, actual.object)) return error;
+        return actual.same_revision(id) ? 0 : EAGAIN;
+    }
+
+    bool scan_text(Job &job, SearchBudget &budget, int input, size_t size) {
+        using Encoding = DocumentPreview::Encoding;
+        DocumentPreview::LegacyProbe probe;
+        Encoding page = Encoding::Auto;
+        auto &match = budget.literal;
+        char buffer[8192];
+        // Prefer Unicode. If an unmarked stream proves to be legacy text,
+        // replay the pinned descriptor with one code page for the whole file.
+        for (;;) {
+            match.reset();
+            bool wide = false, le = false, bom = false, invalid_utf8 = false;
+            size_t offset = 0, carry = 0;
+            while (offset < size) {
+                const size_t want = std::min(size - offset, sizeof(buffer) - carry);
+                if (want > budget.bytes) { job.limited = true; return false; }
+                for (size_t done = 0; done < want;) {
+                    if (generation != job.generation) return false;
+                    ssize_t n = pread(input, buffer + carry + done, want - done, offset + done);
+                    if (n < 0 && errno == EINTR) continue;
+                    if (n <= 0) { job.skipped = true; return false; }
+                    done += n;
+                    budget.bytes -= n;
+                }
+                std::string_view block(buffer, carry + want);
+                if (!offset && page == Encoding::Auto) {
+                    if (!DocumentPreview::identify(block).format.empty()) return false;
+                    le = block.substr(0, 2) == "\xff\xfe";
+                    wide = le || block.substr(0, 2) == "\xfe\xff";
+                    bom = block.substr(0, 3) == "\xef\xbb\xbf";
+                    block.remove_prefix(wide ? 2 : bom ? 3 : 0);
+                }
+                offset += want;
+                bool partial = offset < size;
+                auto text = block;
+                if (!wide && page == Encoding::Auto) {
+                    if (!bom) probe.feed(block.substr(carry));
+                    if (partial) text = DocumentPreview::utf8_prefix(block);
+                    if (invalid_utf8 || !Utf8::valid(text)) {
+                        if (bom || (!probe.windows && !probe.latin2)) return false;
+                        invalid_utf8 = true;
+                        carry = 0;
+                        continue;
+                    }
+                }
+                size_t used = DocumentPreview::scalars(text, partial, wide, le, page,
+                    [&](unsigned cp) { match.feed(cp); });
+                if (used == text.npos) return false;
+                carry = block.size() - used;
+                if (carry) std::memmove(buffer, block.data() + used, carry);
+            }
+            if (!invalid_utf8) return match.hit != 0;
+            page = probe.choose();
+        }
+    }
+
+    bool search_document(Job &job, SearchBudget &budget, int fd, const std::string &name,
+                         const std::string &path, const PickerIdentity &parent, const PickerIdentity &id) {
+        if (!id.size) return false;
+        if (id.size < 0 || id.size > 16 * 1024 * 1024 || size_t(id.size) > budget.bytes) {
+            job.limited = true;
+            return false;
+        }
+        int input = openat(fd, name.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (input < 0) { job.skipped = true; return false; }
+        int error = check_file_fd(input, id);
+        bool found = !error && scan_text(job, budget, input, id.size);
+        if (found) error = check_file_fd(input, id);
+        if (::close(input) || error || (found && check_selection(path, parent, id, true))) {
+            job.skipped = true;
+            return false;
+        }
+        return found;
+    }
 
     int search_tree(Job &job, SearchBudget &budget, const std::string &path,
                     int fd, unsigned depth) {
@@ -1650,7 +1839,7 @@ struct PickerIO {
             // Cumulative immutable prefixes let the single-slot mailbox coalesce
             // updates without losing rows or queuing unbounded work for the UI.
             if (!job.preserve_view && results.size() != budget.published &&
-                (results.size() - budget.published >= 32 || budget.remaining % 128 == 0)) {
+                (results.size() - budget.published >= (job.by_content ? 4 : 32) || budget.remaining % 128 == 0)) {
                 auto batch = std::make_unique<Job>();
                 batch->action = Action::Search;
                 batch->generation = job.generation;
@@ -1676,6 +1865,7 @@ struct PickerIO {
             struct stat st{};
             if (lstat(child.c_str(), &st)) { job.skipped = true; continue; }
             if (S_ISDIR(st.st_mode)) {
+                if (!job.subfolders) continue;
                 if (depth == SearchBudget::max_depth) { job.limited = true; continue; }
                 if (access(child.c_str(), R_OK | X_OK)) { job.skipped = true; continue; }
                 int sub = openat(fd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -1687,15 +1877,18 @@ struct PickerIO {
             }
             if (!S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) continue;
             auto key = picker_key(name);
-            if (key.find(job.filter_query) == std::string::npos ||
+            if ((!job.by_content && key.find(job.filter_query) == std::string::npos) ||
                 (job.filter && !job.filter->matches_extension(key))) continue;
             PickerIdentity identity;
             if (identity.read(child, -1, true, &st)) { job.skipped = true; continue; }
             if (!S_ISREG(identity.type)) continue;
+            if (job.by_content && !search_document(job, budget, fd, name, child, parent, identity)) continue;
             auto relative = depth ? path.substr(job.target == "/" ? 1 : job.target.size() + 1) : ".";
             auto location = std::make_shared<PickerSnapshot::Location>(PickerSnapshot::Location{std::move(child), parent});
-            results.push_back(std::make_shared<PickerSnapshot::Row>(PickerSnapshot::Row::scanned(
-                std::move(name), std::move(key), identity, st, std::move(location), std::move(relative))));
+            auto row = PickerSnapshot::Row::scanned(std::move(name), std::move(key), identity, st, std::move(location), relative);
+            if (job.by_content)
+                row.entry.detail = "Line " + std::to_string(budget.literal.hit) + " · " + budget.literal.excerpt + " · " + relative;
+            results.push_back(std::make_shared<PickerSnapshot::Row>(std::move(row)));
         }
         job.limited = true;
         return 0;
@@ -1829,28 +2022,16 @@ struct PickerIO {
         do { input = open(job.target.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
         while (input < 0 && errno == EINTR && generation == job.generation);
         if (input < 0) return errno;
-        auto check_fd = [&]() -> int {
-            struct stat st{};
-            if (fstat(input, &st)) return errno;
-            PickerIdentity actual;
-            actual.type = st.st_mode & S_IFMT;
-            actual.link = id.link; // Path validation brackets the descriptor checks.
-            actual.size = st.st_size;
-            actual.modified = st.st_mtim;
-            actual.changed = st.st_ctim;
-            if (int error = PickerIdentity::version(nullptr, input, st, actual.object)) return error;
-            return actual.same_revision(id) ? 0 : EAGAIN;
-        };
         char sample[8192];
         size_t used = 0;
-        int error = check_fd();
+        int error = check_file_fd(input, id);
         while (!error && used < sizeof(sample) && generation == job.generation) {
             ssize_t count = read(input, sample + used, std::min<size_t>(2048, sizeof(sample) - used));
             if (!count) break;
             if (count > 0) used += count;
             else if (errno != EINTR) error = errno;
         }
-        if (!error) error = check_fd();
+        if (!error) error = check_file_fd(input, id);
         ::close(input);
         if (generation != job.generation) return ECANCELED;
         if (!error) job.preview = DocumentPreview::decode({sample, used}, id.size > static_cast<off_t>(used), job.encoding);
@@ -1905,9 +2086,23 @@ struct PickerIO {
         }
         if (job.action == Action::Search) {
             SearchBudget budget;
+            if (job.by_content) {
+                if (job.filter_query.empty() || !Utf8::valid(job.filter_query)) return EINVAL;
+                if (job.filter_query.size() > 4096) { job.limited = true; return 0; }
+                budget.literal.compile(job);
+            }
             int root = open_folder(job.target);
             if (root < 0) return errno;
             int error = search_tree(job, budget, job.target, root, 0);
+            if (job.by_content && !error) {
+                auto &results = job.snapshot.results;
+                results.erase(std::remove_if(results.begin(), results.end(), [&](const auto &row) {
+                    if (generation != job.generation) return true;
+                    if (!check_selection(row->location->path, row->location->parent, row->identity, true)) return false;
+                    job.skipped = true;
+                    return true;
+                }), results.end());
+            }
             job.sort_results();
             return error;
         }
@@ -2128,6 +2323,8 @@ struct FilePicker::Content : Widget {
     PickerIdentity rename_parent;
     std::shared_ptr<Switch> hidden{std::make_shared<Switch>("Show hidden")};
     std::shared_ptr<Switch> recursive{std::make_shared<Switch>("Subfolders")};
+    std::shared_ptr<Switch> content_search{std::make_shared<Switch>("Content")};
+    std::shared_ptr<Switch> match_case{std::make_shared<Switch>("Match case")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
     std::shared_ptr<Button> apply;
     using Action = PickerIO::Action;
@@ -2146,7 +2343,7 @@ struct FilePicker::Content : Widget {
         std::string search;
         int type;
         Viewport viewport;
-        bool hidden, recursive;
+        bool hidden, recursive, content, sensitive;
     };
     std::vector<Visit> history;
     int cursor{-1}, pending_cursor{-1};
@@ -2306,6 +2503,13 @@ struct FilePicker::Content : Widget {
                 files->set_selected(i, true);
             });
             recent_controls(false);
+            add_child(content_search);
+            add_child(match_case);
+            content_search->on_toggled.connect([this](bool) {
+                sync_search_mode();
+                schedule_filter();
+            });
+            match_case->on_toggled.connect([this](bool) { schedule_filter(); });
             add_child(recursive);
             recursive->on_toggled.connect([this](bool checked) {
                 change_view("recursive", checked ? "1" : "0");
@@ -2511,7 +2715,16 @@ struct FilePicker::Content : Widget {
         });
     }
 
+    bool by_content() const { return !save && !showing_recent && content_search->is_checked(); }
+
+    void sync_search_mode() {
+        content_search->set_enabled(!showing_recent);
+        match_case->set_enabled(by_content());
+        search->set_placeholder(by_content() ? "Find text (Ctrl+F)" : "Search files (Ctrl+F)");
+    }
+
     void recent_controls(bool visible) {
+        sync_search_mode();
         for (auto &control : {forget, clear_recent, review}) control->set_visible(visible);
         remember->set_visible(visible);
         order->set_visible(!visible);
@@ -2880,7 +3093,7 @@ struct FilePicker::Content : Widget {
         sync_preview();
     }
 
-    bool tree_search() const { return recursive->is_checked() && !query.empty(); }
+    bool tree_search() const { return (by_content() || recursive->is_checked()) && !query.empty(); }
 
     void publish_search(PickerIO::Job &job) {
         searching = job.partial;
@@ -2911,7 +3124,10 @@ struct FilePicker::Content : Widget {
         job.sort = static_cast<PickerIO::Sort>(order->selected());
         job.descending = descending;
         job.recursive = tree_search();
-        job.filter_query = query;
+        job.subfolders = recursive->is_checked();
+        job.by_content = by_content();
+        job.match_case = match_case->is_checked();
+        job.filter_query = job.by_content ? search->text() : query;
         job.hidden = hidden->is_checked();
         job.restore = selection;
         job.track_renames = resume || focus || !choices.empty() || (pending_view && pending_view->top) ||
@@ -3087,7 +3303,7 @@ struct FilePicker::Content : Widget {
         if (cursor >= 0) {
             history[cursor] = {directory, files->snapshot.folder, selection, search->text(),
                                types->selected(), viewport(), hidden->is_checked(),
-                               recursive->is_checked()};
+                               recursive->is_checked(), content_search->is_checked(), match_case->is_checked()};
         }
         bool new_visit = destination < 0 && directory != job.target;
         if (destination >= 0) cursor = destination;
@@ -3095,7 +3311,7 @@ struct FilePicker::Content : Widget {
             history.resize(cursor + 1);
             if (history.size() == 128) history.erase(history.begin());
             history.push_back({job.target, job.snapshot.folder, {}, {}, types->selected(), {},
-                               hidden->is_checked(), recursive->is_checked()});
+                               hidden->is_checked(), recursive->is_checked(), content_search->is_checked(), match_case->is_checked()});
             cursor = static_cast<int>(history.size()) - 1;
         }
 
@@ -3112,6 +3328,9 @@ struct FilePicker::Content : Widget {
             if (!filters.empty()) types->set_selected(visit.type);
             hidden->set_checked(visit.hidden);
             recursive->set_checked(visit.recursive);
+            content_search->set_checked(visit.content);
+            match_case->set_checked(visit.sensitive);
+            sync_search_mode();
         } else if (job.action != Action::Initial) {
             search->set_text({});
         }
@@ -3806,11 +4025,18 @@ struct FilePicker::Content : Widget {
         create->set_bounds({width() - gap * 2 - toggle - action, toolbar, action, row});
         hidden->set_bounds({width() - gap - toggle, toolbar, toggle, row});
         int filter_y = toolbar + row + gap;
-        int split = filters.empty() ? width() : width() / 2;
-        int subfolders = save ? 0 : ui_px(144) + gap;
-        search->set_bounds({gap, filter_y, split - gap * 2 - subfolders, row});
-        if (!save) recursive->set_bounds({split - subfolders, filter_y, subfolders - gap, row});
-        if (!filters.empty()) types->set_bounds({split, filter_y, width() - split - gap, row});
+        int split = save && !filters.empty() ? width() / 2 : width();
+        if (!save) {
+            for (auto &control : {recursive, match_case, content_search}) {
+                split -= ui_px(144) + gap;
+                control->set_bounds({split, filter_y, ui_px(144), row});
+            }
+        }
+        search->set_bounds({gap, filter_y, split - gap * 2, row});
+        if (!filters.empty()) {
+            if (!save) { filter_y += row + gap; split = gap; }
+            types->set_bounds({split, filter_y, width() - split - gap, row});
+        }
         int sort_y = filter_y + row + gap;
         int top = sort_y + row + ui_px(28), list_height = height() - top - row - gap * 2;
         if (files->multiple_) {
@@ -3918,7 +4144,7 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
 
 FilePicker::FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
                        std::vector<Filter> filters)
-    : Window({ui_px(720), ui_px(552)}, std::move(title)),
+    : Window({ui_px(720), ui_px(!save && !filters.empty() ? 600 : 552)}, std::move(title)),
       content_(std::make_shared<Content>(*this, save, std::move(filters))) {
     set_root_widget(content_);
     on_close.connect([this] { content_->stop(); });
