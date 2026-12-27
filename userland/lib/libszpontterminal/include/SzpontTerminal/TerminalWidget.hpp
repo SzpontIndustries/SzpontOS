@@ -108,6 +108,7 @@ private:
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
     std::shared_ptr<ExportJob> unresolved_export_;
+    std::optional<Hyperlink> last_export_;
     SzpontUI::TimerId export_timer_{};
     void request_paste(SzpontUI::X11Backend::Channel channel);
     struct DocumentJob;
@@ -180,11 +181,13 @@ private:
                             SzpontUI::Color color);
     TermCoord hit_cell(SzpontUI::Point pos) const;
     Link link_at(SzpontUI::Point pos) const;
-    void open_link(const Hyperlink &link, bool containing_folder = false);
+    void open_link(const Hyperlink &link, bool containing_folder = false, bool exact_name = false);
     SzpontUI::Point pointer_{-1, -1};
     Link pressed_link_, menu_link_;
     int link_rows() const { return !menu_link_ ? 0 : menu_link_->path.empty() ? 1 : 3; }
-    size_t menu_rows() const { return menu_items_.size() + link_rows(); }
+    size_t menu_rows() const { return menu_items_.size() + link_rows() + (last_export_ ? 3 : 0); }
+    int menu_item(int row) const;
+    int menu_row_height_{1};
     void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false, size_t repeat = 1);
     bool send_special_key(uint32_t sym, SzpontUI::KeyModifiers mods, std::string_view text = {}, size_t repeat = 1);
     void reset_blink();

@@ -200,7 +200,7 @@ struct TerminalWidget::ExportJob {
     struct stat selected{};
     pthread_t thread{};
     std::atomic<bool> done{}, cancelled{};
-    bool running{}, confirmed{}, sync_failed{};
+    bool running{}, confirmed{}, sync_failed{}, synced{};
     int error{};
 
     ~ExportJob() { if (running) pthread_join(thread, nullptr); }
@@ -348,6 +348,7 @@ struct TerminalWidget::ExportJob {
         if (int cause = inspect(directory)) return cause;
         if (result) return result;
         outcome = Outcome::Published;
+        synced = true; // Journal cleanup is separate from durable publication.
         return journal.erase(id, manifest);
     }
 
@@ -1446,14 +1447,22 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             if (!job->target.path.empty()) return self->show_notice("Export record changed or already resolved; review again");
             return self->show_notice(job->error == ENOENT ? "No unfinished exports" : "Cannot read export journal; retry");
         }
-        if (job->manifest.filesystem && job->outcome != ExportJob::Outcome::Published) {
+        if (job->synced) {
+            // Keep only the published revision, never the overwritten picker
+            // version or a fresh snapshot of whatever now occupies this path.
+            self->menu_open_ = false;
+            auto &result = self->last_export_.emplace();
+            result.path = std::move(job->target.path);
+            result.version = job->staged;
+            result.parent = job->target.parent;
+            return self->show_notice((job->error ? "Export synced; journal cleanup failed: " :
+                "Exported UTF-8 · Shift+right-click for actions: ") + result.path);
+        }
+        if (job->manifest.filesystem) {
             self->export_cursor_ = job->id;
             self->unresolved_export_ = std::move(job);
             self->show_notice({});
             return self->review_export();
-        }
-        if (job->outcome == ExportJob::Outcome::Published) {
-            return self->show_notice((job->error ? "Export synced; journal cleanup failed: " : "Exported UTF-8: ") + job->target.path);
         }
         if (self->closing() || self->state_.session != job->session.lock()) return;
         if (!job->error && job->outcome == ExportJob::Outcome::Unpublished) {
@@ -2151,20 +2160,31 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
                       TextAlignment::Right, VerticalAlignment::Center);
 }
 
+int TerminalWidget::menu_item(int row) const {
+    // Export commands precede the optional link commands (-3 through -1).
+    if (last_export_) {
+        if (row < 3) return row - 6;
+        row -= 3;
+    }
+    return row - link_rows();
+}
+
 void TerminalWidget::paint_context_menu(Painter &painter, const Palette &pal) {
     auto &theme = current_theme();
     painter.fill_rounded_rect(menu_rect_, theme.corner_radius_button(), theme.surface());
     painter.draw_rounded_rect(menu_rect_, theme.corner_radius_button(), pal.accent, 1);
 
-    int row_h = ui_px(28);
+    int row_h = menu_row_height_;
     int y = menu_rect_.y + ui_px(4);
     for (size_t i = 0; i < menu_rows(); ++i) {
         Rect r{menu_rect_.x + ui_px(4), y, menu_rect_.width - ui_px(8), row_h};
         if (static_cast<int>(i) == menu_hovered_) {
             painter.fill_rounded_rect(r, ui_px(5), theme.surface_active());
         }
-        int item = int(i) - link_rows();
+        int item = menu_item(i);
         painter.draw_text({r.x + ui_px(10), r.y, r.width - ui_px(16), r.height},
+                          item == -6 ? "Open last export" : item == -5 ? "Show last export in folder" :
+                          item == -4 ? "Copy last export path" :
                           item == -3 ? (menu_link_->line ? "Open at position" : "Open document") :
                           item == -2 ? "Show in folder" : item == -1 ? "Copy link address" :
                           item == 1 && finished() ? "Restart" : menu_items_[item],
@@ -2199,6 +2219,7 @@ namespace Launch = SzpontDesktop::DocumentLaunch;
 
 struct LinkJob {
     Launch::File target;
+    std::string approved_parent;
     bool containing_folder{};
     std::vector<std::string> args;
     std::vector<char *> argv;
@@ -2244,6 +2265,17 @@ struct LinkJob {
     }
 
     void launch() {
+        // The UI timer may run well after prepare(). Recheck the approved
+        // name without following a replacement symlink before handing off.
+        if (!approved_parent.empty()) {
+            file_version_t parent{}, current{};
+            if (szpont_lversion(approved_parent.c_str(), &parent) || !Launch::same_object(target.parent, parent) ||
+                szpont_lversion(target.path.c_str(), &current) || !Launch::same_object(target.version, current) ||
+                target.version.changes != current.changes) {
+                error = "Document or folder changed";
+                return;
+            }
+        }
         pid = fork();
         if (pid < 0) error = "Cannot start xdg-open";
         if (pid != 0) return;
@@ -2271,7 +2303,7 @@ struct LinkJob {
 };
 } // namespace
 
-void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder) try {
+void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bool exact_name) try {
     auto *app = Application::instance();
     if (!app || closing()) return;
     if (link.path.empty() || link.path.front() != '/' || link.path.find('\0') != std::string::npos)
@@ -2279,6 +2311,9 @@ void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder) tr
     if (state_.opening_link) return show_notice("Already opening a document");
     auto job = std::make_shared<LinkJob>();
     job->target = {link.path, link.version, link.parent, link.line, link.column};
+    // Inferred links may intentionally follow symlinks. An export approves
+    // the actual directory entry that was published, not just its referent.
+    if (exact_name) job->approved_parent = link.path.substr(0, std::max<size_t>(1, link.path.rfind('/')));
     job->containing_folder = containing_folder;
     if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<LinkJob *>(data);
@@ -2381,10 +2416,19 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     // Context menu click handling
     if (menu_open_) {
         if (menu_rect_.contains(event.pos()) && event.button() == MouseButton::Left) {
-            int idx = (event.y() - menu_rect_.y - ui_px(4)) / ui_px(28);
+            int offset = event.y() - menu_rect_.y - ui_px(4);
             menu_open_ = false;
-            idx -= link_rows();
-            if (idx == -3 && menu_link_) open_link(*menu_link_);
+            if (offset < 0 || offset / menu_row_height_ >= static_cast<int>(menu_rows())) {
+                update();
+                return;
+            }
+            int idx = menu_item(offset / menu_row_height_);
+            if (idx == -6 || idx == -5) open_link(*last_export_, idx == -5, true);
+            else if (idx == -4) {
+                bool copied = X11Backend::instance().copy_text(window()->backend_handle(), last_export_->path,
+                                                               X11Backend::Channel::Clipboard);
+                show_notice(copied ? "Export path copied" : "Copy failed");
+            } else if (idx == -3 && menu_link_) open_link(*menu_link_);
             else if (idx == -2 && menu_link_) open_link(*menu_link_, true);
             else if (idx == -1 && menu_link_) {
                 bool copied = X11Backend::instance().copy_text(window()->backend_handle(), menu_link_->address,
@@ -2426,7 +2470,8 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     if (event.button() == MouseButton::Right) {
         menu_link_ = link_at(event.pos());
         int mw = std::min(width(), ui_px(252));
-        int mh = static_cast<int>(menu_rows()) * ui_px(28) + ui_px(8);
+        menu_row_height_ = std::clamp((height() - ui_px(8)) / static_cast<int>(menu_rows()), 1, ui_px(28));
+        int mh = static_cast<int>(menu_rows()) * menu_row_height_ + ui_px(8);
         int mx = std::min(event.x(), std::max(0, width() - mw - ui_px(4)));
         int my = std::min(event.y(), std::max(0, height() - mh - ui_px(4)));
         menu_rect_ = {mx, my, mw, mh};
@@ -2499,7 +2544,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
     if (menu_open_) {
         int next = -1;
         if (menu_rect_.contains(event.pos())) {
-            next = (event.y() - menu_rect_.y - ui_px(4)) / ui_px(28);
+            next = (event.y() - menu_rect_.y - ui_px(4)) / menu_row_height_;
             if (next < 0 || next >= static_cast<int>(menu_rows())) next = -1;
         }
         if (next != menu_hovered_) { menu_hovered_ = next; update(); }
