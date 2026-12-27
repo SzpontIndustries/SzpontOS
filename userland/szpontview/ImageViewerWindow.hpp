@@ -135,6 +135,8 @@ private:
     struct Worker;
     struct Export;
     std::shared_ptr<Export> exporting_;
+    std::shared_ptr<Export> pending_sync_;
+    uint64_t edit_generation_{};
     std::unique_ptr<Worker> worker_;
     std::unique_ptr<Worker> thumbnails_;
     struct Thumbnail {
@@ -202,7 +204,10 @@ private:
     void choose_export(std::function<void()> proceed = {});
     void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
                         Resize resize, std::function<void()> proceed);
-    void export_failed(const Export &job, const std::string &reason);
+    void export_failed(Export &job, const std::string &reason);
+    void resolve_sync(std::function<void()> proceed);
+    void retry_sync(std::function<void()> proceed);
+    bool needs_resolution() const { return unsaved_ || pending_sync_; }
     void cancel_export();
     void submit_export(const std::shared_ptr<Export> &job);
     void copy_image(std::function<void()> proceed = {});
