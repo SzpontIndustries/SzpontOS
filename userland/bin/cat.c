@@ -6,10 +6,57 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "grep_encoding.h"
+typedef enum { AUTO, RAW, UTF8, UTF16LE, UTF16BE, WINDOWS1250, ISO88592 } Encoding;
+
+static bool parse_encoding(const char *name, Encoding *encoding) {
+    static const struct { const char *name; Encoding encoding; } names[] = {
+        {"auto", AUTO}, {"utf-8", UTF8}, {"utf8", UTF8},
+        {"utf-16le", UTF16LE}, {"utf16le", UTF16LE},
+        {"utf-16be", UTF16BE}, {"utf16be", UTF16BE},
+        {"windows-1250", WINDOWS1250}, {"cp1250", WINDOWS1250},
+        {"iso-8859-2", ISO88592}, {"iso8859-2", ISO88592}, {"latin2", ISO88592}
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        if (!strcasecmp(name, names[i].name)) {
+            *encoding = names[i].encoding;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Same printable repertoire as SzpontDesktop::LegacyText::CodePage.
+ * Zero marks undefined bytes and controls rejected by SzpontEdit. */
+static unsigned legacy_scalar(Encoding encoding, unsigned byte) {
+    static const unsigned windows[] = U"€\0‚\0„…†‡\0‰Š‹ŚŤŽŹ\0‘’“”•–—\0™š›śťžź"
+                                      U"\u00a0ˇ˘Ł¤Ą¦§¨©Ş«¬\u00ad®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľż";
+    static const unsigned iso[] = U"\u00a0Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u00adŽŻ°ą˛ł´ľśˇ¸šşťź˝žż";
+    static const unsigned common[] = U"ŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢß"
+                                     U"ŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
+    if (byte < 128) return (byte >= 32 && byte < 127) || byte == '\t' || byte == '\n' ||
+                           byte == '\r' || byte == '\f' ? byte : 0;
+    if (byte >= 192) return common[byte - 192];
+    if (encoding == WINDOWS1250) return windows[byte - 128];
+    return byte < 160 ? 0 : iso[byte - 160];
+}
+
+static size_t encode_utf8(char *out, unsigned c) {
+    if (c < 128) {
+        out[0] = c;
+        return 1;
+    }
+    size_t n = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    for (size_t i = n - 1; i; --i) {
+        out[i] = 0x80 | (c & 63);
+        c >>= 6;
+    }
+    out[0] = (n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0) | c;
+    return n;
+}
 
 static Encoding encoding = RAW;
 static bool number, nonblank, squeeze, ends, tabs, visible;
@@ -270,7 +317,92 @@ static int process_file(const char *name, bool literal, bool preflight) {
     return status;
 }
 
-#include "cat_manifest.h"
+enum { MANIFEST_BYTES = 1024 * 1024, MANIFEST_FILES = 4096 };
+
+/* Keep the original NUL-separated records packed, including duplicates.
+ * The extra byte distinguishes an exact-limit list from an oversized one. */
+static int read_manifest(int fd, const char *source, char *paths, size_t *length) {
+    size_t used = 0, start = 0, count = 0;
+    const char *error = NULL;
+    for (;;) {
+        size_t room = MANIFEST_BYTES + 1 - used;
+        ssize_t n = read(fd, paths + used, room < 8192 ? room : 8192);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            error = strerror(errno);
+            break;
+        }
+        if (!n) {
+            if (start != used) error = "missing terminating NUL";
+            break;
+        }
+        if (used + n > MANIFEST_BYTES) {
+            error = "manifest exceeds 1 MiB";
+            break;
+        }
+        size_t end = used + n;
+        for (; used < end; ++used) {
+            if (count == MANIFEST_FILES) {
+                error = "too many files";
+                break;
+            }
+            if (!paths[used]) {
+                if (used == start) {
+                    error = "empty file name";
+                    break;
+                }
+                start = used + 1;
+                ++count;
+            } else if (used - start >= PATH_MAX - 1) {
+                error = "path too long";
+                break;
+            }
+        }
+        if (error) break;
+    }
+    if (error) {
+        fprintf(stderr, "cat: %s: record %zu: %s\n", source, count + 1, error);
+        return 1;
+    }
+    *length = used;
+    return 0;
+}
+
+static int copy_manifest(const char *source) {
+    bool from_stdin = !strcmp(source, "-");
+    int fd = STDIN_FILENO;
+    if (from_stdin) source = "standard input";
+    else {
+        do fd = open(source, O_RDONLY); while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            fprintf(stderr, "cat: %s: %s\n", source, strerror(errno));
+            return 1;
+        }
+    }
+    size_t length = 0;
+    char *paths = malloc(MANIFEST_BYTES + 1);
+    int status = check_input(fd, source, false);
+    if (!paths) {
+        fprintf(stderr, "cat: %s: out of memory\n", source);
+        status = 1;
+    }
+    if (!status) status = read_manifest(fd, source, paths, &length);
+    if (!from_stdin && close(fd)) {
+        fprintf(stderr, "cat: %s: %s\n", source, strerror(errno));
+        status = 1;
+    }
+
+    /* Bound descriptor usage. Check every path before emitting anything,
+     * then check the actual reopened descriptor again in case it changed. */
+    for (size_t i = 0; !status && i < length; i += strlen(paths + i) + 1)
+        status = process_file(paths + i, true, true);
+    if (!status) {
+        for (size_t i = 0; i < length; i += strlen(paths + i) + 1)
+            status |= process_file(paths + i, true, false);
+    }
+    free(paths);
+    return status;
+}
 
 int main(int argc, char *argv[]) {
     int files = 0;

@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -7,11 +8,137 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "tail_encoding.h"
+typedef enum { AUTO, RAW, UTF8, UTF16LE, UTF16BE, WINDOWS1250, ISO88592 } Encoding;
+
+static bool parse_encoding(const char *name, Encoding *encoding) {
+    static const struct { const char *name; Encoding encoding; } names[] = {
+        {"auto", AUTO}, {"utf-8", UTF8}, {"utf8", UTF8},
+        {"utf-16le", UTF16LE}, {"utf16le", UTF16LE},
+        {"utf-16be", UTF16BE}, {"utf16be", UTF16BE},
+        {"windows-1250", WINDOWS1250}, {"cp1250", WINDOWS1250},
+        {"iso-8859-2", ISO88592}, {"iso8859-2", ISO88592}, {"latin2", ISO88592}
+    };
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
+        if (!strcasecmp(name, names[i].name)) {
+            *encoding = names[i].encoding;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Same printable repertoire as SzpontDesktop::LegacyText::CodePage.
+ * Zero marks undefined bytes and controls rejected by SzpontEdit. */
+static unsigned legacy_scalar(Encoding encoding, unsigned byte) {
+    static const unsigned windows[] = U"€\0‚\0„…†‡\0‰Š‹ŚŤŽŹ\0‘’“”•–—\0™š›śťžź"
+                                      U"\u00a0ˇ˘Ł¤Ą¦§¨©Ş«¬\u00ad®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľż";
+    static const unsigned iso[] = U"\u00a0Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u00adŽŻ°ą˛ł´ľśˇ¸šşťź˝žż";
+    static const unsigned common[] = U"ŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢß"
+                                     U"ŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
+    if (byte < 128) return (byte >= 32 && byte < 127) || byte == '\t' || byte == '\n' ||
+                           byte == '\r' || byte == '\f' ? byte : 0;
+    if (byte >= 192) return common[byte - 192];
+    if (encoding == WINDOWS1250) return windows[byte - 128];
+    return byte < 160 ? 0 : iso[byte - 160];
+}
+
+static size_t encode_utf8(char *out, unsigned c) {
+    if (c < 128) {
+        out[0] = c;
+        return 1;
+    }
+    size_t n = c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+    for (size_t i = n - 1; i; --i) {
+        out[i] = 0x80 | (c & 63);
+        c >>= 6;
+    }
+    out[0] = (n == 2 ? 0xc0 : n == 3 ? 0xe0 : 0xf0) | c;
+    return n;
+}
+
+struct decoder {
+    Encoding encoding;
+    bool started;
+    unsigned char pending[3];
+    size_t retained;
+};
+
+static unsigned unit16(const unsigned char *p, Encoding enc) {
+    return enc == UTF16LE ? p[0] | (p[1] << 8) : (p[0] << 8) | p[1];
+}
+
+/* Return the byte width, zero for an unfinished scalar, or -1 on bad input. */
+static int decode_scalar(Encoding enc, const unsigned char *p, size_t len, unsigned *out) {
+    unsigned c = p[0];
+    if (enc == WINDOWS1250 || enc == ISO88592) {
+        *out = legacy_scalar(enc, c);
+        return *out ? 1 : -1;
+    }
+    if (enc == UTF16LE || enc == UTF16BE) {
+        if (len < 2) return 0;
+        c = unit16(p, enc);
+        if (c >= 0xdc00 && c <= 0xdfff) return -1;
+        if (c >= 0xd800 && c < 0xdc00) {
+            if (len < 4) return 0;
+            unsigned low = unit16(p + 2, enc);
+            if (low < 0xdc00 || low > 0xdfff) return -1;
+            *out = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+            return 4;
+        }
+        *out = c;
+        return 2;
+    }
+    if (c < 128) {
+        *out = c;
+        return 1;
+    }
+    if (c < 0xc2 || c > 0xf4) return -1;
+    size_t width = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    if (len >= 2 && ((c == 0xe0 && p[1] < 0xa0) || (c == 0xed && p[1] >= 0xa0) ||
+                     (c == 0xf0 && p[1] < 0x90) || (c == 0xf4 && p[1] >= 0x90))) return -1;
+    c &= 0x7f >> width;
+    for (size_t i = 1; i < width; i++) {
+        if (i >= len) return 0;
+        if ((p[i] & 0xc0) != 0x80) return -1;
+        c = (c << 6) | (p[i] & 63);
+    }
+    *out = c;
+    return (int)width;
+}
+
+/* The caller prepends the retained prefix and reserves 3 * len output bytes. */
+static int decode_block(struct decoder *d, const unsigned char *p, size_t len, char *out) {
+    if (d->encoding == AUTO) {
+        if (len == 1 && (p[0] == 0xff || p[0] == 0xfe)) {
+            d->pending[0] = p[0];
+            d->retained = 1;
+            return 0;
+        }
+        if (p[0] == 0xff && p[1] == 0xfe) d->encoding = UTF16LE;
+        else if (p[0] == 0xfe && p[1] == 0xff) d->encoding = UTF16BE;
+        else d->encoding = UTF8;
+    }
+    int used = 0;
+    while (len) {
+        unsigned scalar;
+        int width = decode_scalar(d->encoding, p, len, &scalar);
+        if (!width) break;
+        if (width < 0 || (!d->started && scalar == 0xfffe &&
+                          (d->encoding == UTF16LE || d->encoding == UTF16BE))) return -1;
+        if (d->started || scalar != 0xfeff) used += encode_utf8(out + used, scalar);
+        d->started = true;
+        p += width;
+        len -= width;
+    }
+    d->retained = len;
+    for (size_t i = 0; i < len; i++) d->pending[i] = p[i];
+    return used;
+}
 
 #define BLOCK_SIZE 16384
 
@@ -21,6 +148,8 @@ struct input {
     uint64_t skip;
     bool following;
     struct decoder decoder;
+    unsigned char suffix[32];
+    size_t saved;
 };
 
 static uint64_t count = 10;
@@ -28,6 +157,8 @@ static bool bytes, from_start, headers;
 static Encoding encoding = RAW;
 static enum { ONCE, DESCRIPTOR, NAME } follow;
 static const struct input *last_output;
+static struct stat output;
+static const char *manifest;
 
 static bool parse_count(const char *s) {
     from_start = *s == '+';
@@ -85,16 +216,51 @@ static off_t seek(int fd, off_t offset, int whence) {
     return pos;
 }
 
+/* Keep a bounded sample of source bytes, including incomplete scalars. A
+ * truncate and refill between two polls can leave the size unchanged. */
+static ssize_t read_source(struct input *in, char *buf, size_t size) {
+    ssize_t n = read_block(in->fd, buf, size);
+    if (n > 0 && in->following) {
+        size_t take = (size_t)n < sizeof(in->suffix) ? (size_t)n : sizeof(in->suffix);
+        size_t keep = sizeof(in->suffix) - take;
+        if (keep > in->saved) keep = in->saved;
+        memmove(in->suffix, in->suffix + in->saved - keep, keep);
+        memcpy(in->suffix + keep, buf + n - take, take);
+        in->saved = keep + take;
+    }
+    return n;
+}
+
+static bool check_suffix(struct input *in, off_t pos, bool *truncated) {
+    unsigned char buf[sizeof(in->suffix)];
+    if (pos < (off_t)in->saved) {
+        *truncated = true;
+        return true;
+    }
+    off_t start = pos - (off_t)in->saved;
+    for (size_t done = 0; done < in->saved;) {
+        ssize_t n = pread(in->fd, buf + done, in->saved - done, start + (off_t)done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return false;
+        if (!n || memcmp(buf + done, in->suffix + done, n)) {
+            *truncated = true;
+            break;
+        }
+        done += n;
+    }
+    return true;
+}
+
 /* Allow up to three UTF-8 bytes per source byte, including the retained prefix.
  * A signature or short prefix alone is not EOF, so keep reading until output. */
 #define MIN_DECODE_SPACE 12
 static ssize_t read_input(struct input *in, char *out, size_t space) {
     struct decoder *d = &in->decoder;
-    if (d->encoding == RAW) return read_block(in->fd, out, space);
+    if (d->encoding == RAW) return read_source(in, out, space);
     unsigned char raw[BLOCK_SIZE / 3];
     for (;;) {
         memcpy(raw, d->pending, d->retained);
-        ssize_t n = read_block(in->fd, (char *)raw + d->retained, space / 3 - d->retained);
+        ssize_t n = read_source(in, (char *)raw + d->retained, space / 3 - d->retained);
         if (n < 0) return -1;
         if (!n) {
             if (!d->retained || in->following) return 0;
@@ -126,6 +292,23 @@ static bool copy_input(struct input *in) {
         }
     }
     return n == 0;
+}
+
+/* Raw -n0/-c0 and byte skips can seek past the entire initial file without
+ * going through read_source. Seed the same check without moving the cursor. */
+static bool seed_suffix(struct input *in) {
+    if (!in->following || in->saved || encoding != RAW) return true;
+    off_t pos = seek(in->fd, 0, SEEK_CUR);
+    if (pos < 0) return false;
+    size_t len = pos < (off_t)sizeof(in->suffix) ? (size_t)pos : sizeof(in->suffix);
+    if (!len) return true;
+    ssize_t n;
+    do {
+        n = pread(in->fd, in->suffix, len, pos - (off_t)len);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return false;
+    if ((size_t)n == len) in->saved = len;
+    return true;
 }
 
 /* Search only the unread part of a regular file, including redirected stdin. */
@@ -227,10 +410,10 @@ static bool stream_suffix(struct input *in) {
     return !error;
 }
 
-static int open_input(const char *path) {
+static int open_input(const char *path, bool document) {
     int fd;
     do {
-        fd = open(path, O_RDONLY, 0);
+        fd = open(path, O_RDONLY | (document ? O_NONBLOCK | O_NOCTTY : 0), 0);
     } while (fd < 0 && errno == EINTR);
     return fd;
 }
@@ -241,11 +424,23 @@ static bool metadata(int fd, struct stat *st) {
     return true;
 }
 
+static bool same_file(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+static bool is_output(const struct stat *st) {
+    return S_ISREG(output.st_mode) && S_ISREG(st->st_mode) && same_file(st, &output);
+}
+
 static bool initial(struct input *in) {
     struct stat st;
     if (!metadata(in->fd, &st)) return false;
     if (S_ISDIR(st.st_mode)) {
         errno = EISDIR;
+        return false;
+    }
+    if ((manifest && !S_ISREG(st.st_mode)) || is_output(&st)) {
+        errno = EINVAL;
         return false;
     }
     header(in);
@@ -266,7 +461,13 @@ static bool initial(struct input *in) {
         if (encoding != RAW || pos < 0 || !st.st_size) return stream_suffix(in);
         if (!seek_suffix(in->fd, pos, st.st_size)) return false;
     }
-    return copy_input(in);
+    return copy_input(in) && seed_suffix(in);
+}
+
+static void reset_document(struct input *in) {
+    in->skip = 0;
+    in->saved = 0;
+    in->decoder = (struct decoder){.encoding = encoding};
 }
 
 static bool refresh(struct input *in) {
@@ -275,31 +476,30 @@ static bool refresh(struct input *in) {
         if (!metadata(in->fd, &current)) return false;
         off_t pos = seek(in->fd, 0, SEEK_CUR);
         if (pos < 0) return false;
-        if (current.st_size < pos) {
+        bool truncated = current.st_size < pos;
+        if (!truncated && !check_suffix(in, pos, &truncated)) return false;
+        if (truncated) {
             if (seek(in->fd, 0, SEEK_SET) < 0) return false;
-            in->skip = 0;
-            in->decoder = (struct decoder){.encoding = encoding};
+            reset_document(in);
         }
-        if (current.st_size != pos && !copy_input(in)) return false;
+        if ((truncated || current.st_size > pos) && !copy_input(in)) return false;
     }
     if (follow != NAME || !in->path) return true;
 
     /* Keep the old descriptor through gaps between unlink and recreate. */
     if (stat(in->path, &named) < 0 || !S_ISREG(named.st_mode)) return true;
-    if (in->fd >= 0 && named.st_dev == current.st_dev && named.st_ino == current.st_ino)
-        return true;
-    int fd = open_input(in->path);
+    if (in->fd >= 0 && same_file(&named, &current)) return true;
+    int fd = open_input(in->path, true);
     if (fd < 0) return true;
     /* The pathname may have changed again between stat and open. */
-    if (!metadata(fd, &named) || !S_ISREG(named.st_mode) ||
-        (in->fd >= 0 && named.st_dev == current.st_dev && named.st_ino == current.st_ino)) {
+    if (!metadata(fd, &named) || !S_ISREG(named.st_mode) || is_output(&named) ||
+        (in->fd >= 0 && same_file(&named, &current))) {
         close(fd);
         return true;
     }
     if (in->fd >= 0) close(in->fd);
     in->fd = fd;
-    in->skip = 0;
-    in->decoder = (struct decoder){.encoding = encoding};
+    reset_document(in);
     return copy_input(in);
 }
 
@@ -336,8 +536,54 @@ static int wait_for_change(int events) {
     return -1;
 }
 
+/* Validate the complete list before opening any documents. Paths remain
+ * packed in this buffer for the lifetime of the name watches. */
+static char *read_manifest(int *total) {
+    enum { MAX_BYTES = 1024 * 1024, MAX_FILES = 4096 };
+    bool from_stdin = !strcmp(manifest, "-");
+    int fd = from_stdin ? STDIN_FILENO : open_input(manifest, false);
+    if (fd < 0) {
+        fprintf(stderr, "tail: %s: %s\n", manifest, strerror(errno));
+        return NULL;
+    }
+    char *paths = malloc(MAX_BYTES + 1);
+    const char *error = paths ? NULL : "out of memory";
+    size_t used = 0, start = 0;
+    *total = 0;
+    while (!error) {
+        size_t room = MAX_BYTES + 1 - used;
+        ssize_t n = read_block(fd, paths + used, room < 8192 ? room : 8192);
+        if (n <= 0) {
+            if (n < 0) error = strerror(errno);
+            else if (used != start) error = "missing terminating NUL";
+            break;
+        }
+        size_t end = used + n;
+        if (end > MAX_BYTES) error = "manifest exceeds 1 MiB";
+        for (; !error && used < end; used++) {
+            if (*total == MAX_FILES) error = "too many files";
+            else if (!paths[used]) {
+                if (used == start) error = "empty file name";
+                else {
+                    ++*total;
+                    start = used + 1;
+                }
+            } else if (used - start >= PATH_MAX - 1) error = "path too long";
+        }
+    }
+    if (!from_stdin && close(fd) < 0 && !error) error = strerror(errno);
+    if (error) {
+        fprintf(stderr, "tail: %s: record %d: %s\n", manifest, *total + 1, error);
+        free(paths);
+        return NULL;
+    }
+    return paths;
+}
+
 static const char usage[] =
-    "Usage: tail [-f | -F] [-n COUNT | -c COUNT] [--encoding=NAME] [--] [FILE ...]\n"
+    "Usage: tail [-f | -F] [-n COUNT | -c COUNT] [--encoding=NAME]\n"
+    "            [--files0-from=FILE | [--] FILE ...]\n"
+    "  --files0-from=FILE  Read literal NUL-terminated regular file paths (FILE=- for stdin).\n"
     "  -f follows the descriptor; -F follows the file name.\n"
     "  --encoding=NAME  Decode to UTF-8 and strip the initial BOM per document.\n"
     "    auto (UTF BOM, otherwise UTF-8), UTF-8, UTF-16LE, UTF-16BE,\n"
@@ -354,6 +600,15 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--help")) {
             write_all(usage, sizeof(usage) - 1);
             return 0;
+        }
+        if (!strncmp(argv[i], "--files0-from=", 14) || !strcmp(argv[i], "--files0-from")) {
+            const char *file = argv[i][13] ? argv[i] + 14 : argv[++i];
+            if (manifest || !file || !*file) {
+                fprintf(stderr, "tail: specify one nonempty --files0-from=FILE\n");
+                return 1;
+            }
+            manifest = file;
+            continue;
         }
         if (!strncmp(argv[i], "--encoding=", 11) || !strcmp(argv[i], "--encoding")) {
             const char *name = argv[i][10] ? argv[i] + 11 : (i + 1 < argc ? argv[++i] : NULL);
@@ -387,21 +642,40 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (manifest && i < argc) {
+        fprintf(stderr, "tail: cannot combine --files0-from with file operands\n");
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
+    if (!metadata(STDOUT_FILENO, &output)) {
+        perror("tail: standard output");
+        return 1;
+    }
     int total = i < argc ? argc - i : 1;
+    char *paths = manifest ? read_manifest(&total) : NULL;
+    if (manifest && !paths) return 1;
+    if (!total) {
+        free(paths);
+        return 0;
+    }
     headers = total > 1;
     struct input *inputs = calloc(total, sizeof(*inputs));
     if (!inputs) {
         perror("tail");
+        free(paths);
         return 1;
     }
     int events = follow ? inotify_init1(IN_NONBLOCK | IN_CLOEXEC) : -1;
     int status = 0, active = 0;
+    char *path = paths;
     for (int j = 0; j < total; j++) {
         struct input *in = &inputs[j];
-        if (i < argc && strcmp(argv[i + j], "-")) in->path = argv[i + j];
+        if (path) {
+            in->path = path;
+            path += strlen(path) + 1;
+        } else if (i < argc && strcmp(argv[i + j], "-")) in->path = argv[i + j];
         watch_input(events, in->path);
-        in->fd = in->path ? open_input(in->path) : STDIN_FILENO;
+        in->fd = in->path ? open_input(in->path, manifest != NULL) : STDIN_FILENO;
         if (in->fd < 0 || !initial(in)) {
             fprintf(stderr, "tail: %s: %s\n", label(in), strerror(errno));
             status = 1;
@@ -424,5 +698,6 @@ int main(int argc, char **argv) {
     }
     if (events >= 0) close(events);
     free(inputs);
+    free(paths);
     return status;
 }
