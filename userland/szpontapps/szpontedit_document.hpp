@@ -332,13 +332,12 @@ enum class Operation { Page, EditRange, Export, SearchTabs, RecoverProfile, Load
                        ListVersions, ClearVersions,
                        CompareDocument, ApplyDocument,
                        LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
-                       ListRecent, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
+                       ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.
 struct FileJob {
-    FileJob(Operation op, unsigned long generation, unsigned long revision)
-        : op(op), generation(generation), revision(revision) {}
+    FileJob(Operation op, unsigned long generation, unsigned long revision);
     Operation op;
     std::shared_ptr<SearchTask> search;
     unsigned long generation, revision;
@@ -375,6 +374,9 @@ struct FileJob {
     std::string recovery_error;
     RecoveryState recovery_state{RecoveryState::Ready};
     RecentEntry entry;
+    unsigned long requested_at{};
+    bool history_enabled{true}, requested_history{}, recent_unchanged{};
+    file_version_t recent_version{};
     std::vector<RecentEntry> recent;
     std::optional<std::vector<RecentEntry>> clear_selection;
     std::vector<SavedVersion> versions;

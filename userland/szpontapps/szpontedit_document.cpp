@@ -26,6 +26,15 @@
 
 namespace SzpontEdit {
 
+static unsigned long request_time() {
+    timespec now{};
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return now.tv_sec * 1000000000UL + now.tv_nsec;
+}
+
+FileJob::FileJob(Operation op, unsigned long generation, unsigned long revision)
+    : op(op), generation(generation), revision(revision), requested_at(request_time()) {}
+
 bool same_file(const struct stat &a, const struct stat &b) {
     return a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
@@ -1188,7 +1197,11 @@ static void normalize_path(std::string &path) {
 namespace {
 
 constexpr size_t recent_limit = 16;
-constexpr char recent_magic[] = "SZEDMRU1";
+constexpr char legacy_recent_magic[] = "SZEDMRU1";
+constexpr char recent_magic[] = "SZEDMRU2";
+struct HistoryPolicy {
+    unsigned long enabled{1}, boot{}, changed_at{};
+};
 
 unsigned long fingerprint(std::string_view bytes) {
     unsigned long hash = 14695981039346656037UL;
@@ -1229,12 +1242,21 @@ bool read_checked(int fd, file_version_t &expected, std::string_view magic, size
            verify_manifest(bytes, magic);
 }
 
-bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expected) {
+bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expected, HistoryPolicy &policy) {
     std::string bytes;
-    if (!read_checked(fd, expected, {recent_magic, sizeof(recent_magic)},
-                      recent_limit * (sizeof(RecentRecord) + 4096), bytes)) return false;
+    if (!read_manifest(fd, expected, sizeof(recent_magic) + sizeof(unsigned long),
+                       sizeof(policy) + recent_limit * (sizeof(RecentRecord) + 4096), bytes)) return false;
+    // V1 included the terminating NUL. Upgrade on the next publication.
+    bool legacy = !std::memcmp(bytes.data(), legacy_recent_magic, sizeof(legacy_recent_magic));
+    if (!verify_manifest(bytes, {legacy ? legacy_recent_magic : recent_magic, sizeof(recent_magic)})) return false;
     std::string_view rest(bytes);
     rest.remove_prefix(sizeof(recent_magic));
+    if (!legacy) {
+        if (rest.size() < sizeof(policy)) return false;
+        std::memcpy(&policy, rest.data(), sizeof(policy));
+        rest.remove_prefix(sizeof(policy));
+        if (policy.enabled > 1 || (!policy.enabled && !rest.empty())) return false;
+    }
     while (!rest.empty()) {
         RecentRecord r;
         if (items.size() >= recent_limit || rest.size() < sizeof(r)) return false;
@@ -1481,7 +1503,8 @@ bool recover_profile(const Directory &dir, const std::string &name, const file_v
     ok = read_manifest(fd, observed, h.size, 0, bytes);
     close(fd);
     if (!ok || !same_version(observed, h.staged) || fingerprint(bytes) != h.hash) return conflict();
-    const std::string_view magic = name == "preferences" ? "SZEDPRF1" : name == "recent" ? "SZEDMRU1" :
+    const std::string_view magic = name == "preferences" ? "SZEDPRF1" : name == "recent" ?
+                                   (bytes.compare(0, 8, legacy_recent_magic) ? recent_magic : legacy_recent_magic) :
                                    name == "versions" ? "SZEDVER1" : "SZEDTAB3";
     unsigned long sum;
     std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
@@ -1600,18 +1623,45 @@ bool recent_operation(FileJob &job) {
         file_version_t expected{};
         auto &items = job.recent;
         auto &p = job.profile;
-        if (p.folder.filesystem) return resume_profile(dir, "recent", lease, p);
+        // A resumed publication is bound to its exact predecessor by inspect_profile.
+        bool resumed = p.folder.filesystem;
+        if (resumed && !resume_profile(dir, "recent", lease, p)) return false;
+        HistoryPolicy policy;
         items.clear();
         int fd = openat(dir.fd, "recent", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
-            bool ok = read_recent(fd, items, expected);
+            errno = 0;
+            bool ok = read_recent(fd, items, expected, policy);
             close(fd);
-            if (!ok) return false;
+            if (!ok) { if (!errno) errno = EINVAL; return false; }
         } else if (errno != ENOENT) return false;
-        if (job.op == Operation::ListRecent) return true;
+        job.recent_unchanged = same_version(job.recent_version, expected);
+        job.recent_version = expected;
+        job.history_enabled = policy.enabled;
+        if (resumed || job.op == Operation::ListRecent || job.op == Operation::RefreshRecent) {
+            job.requested_at = request_time();
+            return true;
+        }
+        // Compare the original GUI request (including Open/Save As), not the
+        // time its follow-up write happens to reach the profile queue.
+        bool stale = policy.boot && policy.boot == boot_token() && job.requested_at <= policy.changed_at;
+        // Successful interactive results become the next panel snapshot.
+        auto snapshot = [&]() { job.requested_at = request_time(); return true; };
         auto &entry = job.entry;
         auto it = std::find_if(items.begin(), items.end(), [&](const auto &item) { return item.path == entry.path; });
-        if (job.op == Operation::RenameRecent) {
+        if (job.op == Operation::SetHistory) {
+            if (job.requested_history == job.history_enabled) return snapshot();
+            if (stale) {
+                job.error = "History setting changed elsewhere. Reopen Recent documents.";
+                p.state = RecoveryState::Conflict;
+                return false;
+            }
+            policy = {job.requested_history, boot_token(), request_time()};
+            if (!policy.boot || !policy.changed_at) { errno = EIO; return false; }
+            items.clear();
+        } else if (!policy.enabled || stale) {
+            return snapshot();
+        } else if (job.op == Operation::RenameRecent) {
             // Migrate only the exact old entry, preserving its saved cursor
             // even if the live buffer now has additional lines.
             if (it == items.end() || !same_version(it->version, entry.version) ||
@@ -1639,7 +1689,7 @@ bool recent_operation(FileJob &job) {
                 });
             }), items.end());
         } else if (job.op == Operation::Forget) {
-            if (it == items.end()) return true;
+            if (it == items.end()) return snapshot();
             if (!same_version(it->version, entry.version) || it->fingerprint != entry.fingerprint) {
                 p.state = RecoveryState::Conflict;
                 return false;
@@ -1666,12 +1716,16 @@ bool recent_operation(FileJob &job) {
             if (items.size() > recent_limit) items.pop_back();
         }
         std::string bytes(recent_magic, sizeof(recent_magic));
+        bytes.append(reinterpret_cast<const char *>(&policy), sizeof(policy));
         for (const auto &item : items) {
             RecentRecord r{item.version, item.parent, item.fingerprint, item.line, item.column, item.path.size()};
             bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
             bytes += item.path;
         }
-        return publish_profile(dir, "recent", bytes, expected, lease, p);
+        if (!publish_profile(dir, "recent", bytes, expected, lease, p)) return false;
+        job.history_enabled = policy.enabled;
+        job.recent_version = p.published;
+        return snapshot();
     }, !job.profile.folder.filesystem);
 }
 
@@ -3459,7 +3513,8 @@ void FileJob::run() {
     auto failed_profile = [&](const char *name) {
         if (profile.state == RecoveryState::Ready) profile.state = RecoveryState::Unpublished;
         if (error.empty()) {
-            if (op == Operation::LoadPreferences || op == Operation::ListVersions || op == Operation::ListRecent)
+            if (op == Operation::LoadPreferences || op == Operation::ListVersions || op == Operation::ListRecent ||
+                op == Operation::RefreshRecent)
                 error = std::string(name) + ": cannot read profile. " + std::strerror(errno ? errno : EIO);
             else error = profile_error(name, profile.state, errno);
         }
@@ -3524,6 +3579,8 @@ void FileJob::run() {
         if (!session->save(layout)) error = profile_error("Session", session->state(), errno);
         break;
     case Operation::ListRecent:
+    case Operation::RefreshRecent:
+    case Operation::SetHistory:
     case Operation::Forget:
     case Operation::ClearRecent:
     case Operation::Remember:

@@ -589,13 +589,24 @@ class RecentPanel final : public Widget {
 public:
     RecentPanel() : Widget("RecentPanel") {
         add_child(list);
-        for (auto &button : {open, forget, clear, back, restore, reset}) add_child(button);
+        for (auto &button : {open, forget, clear, back, restore, reset, history}) add_child(button);
         open->on_click.connect([this]() { list->activate_selection(); });
         set_visible(false);
     }
 
-    void present(std::vector<RecentEntry> entries) {
-        items = std::move(entries);
+    void present(FileJob &job) {
+        bool refresh = job.op == Operation::RefreshRecent;
+        if (refresh && job.recent_unchanged && job.error.empty() && readable) return;
+        int selected = list->selected();
+        std::string path;
+        if (refresh && selected >= 0 && size_t(selected) < items.size()) path = items[selected].path;
+        readable = job.error.empty();
+        enabled = job.history_enabled;
+        observed_at = job.requested_at;
+        version = job.recent_version;
+        history->set_enabled(readable);
+        history->set_text(!readable ? "History unavailable" : enabled ? "Disable history…" : "Enable history");
+        items = readable ? std::move(job.recent) : std::vector<RecentEntry>{};
         std::vector<ListEntry> rows;
         for (const auto &item : items) {
             auto path = item.path;
@@ -603,14 +614,22 @@ public:
             rows.push_back({path.substr(path.rfind('/') + 1) + "    " + std::to_string(item.line + 1) +
                             ":" + std::to_string(item.column + 1), path, ":file"});
         }
-        show_rows(std::move(rows), false);
+        if (refresh) {
+            list->set_entries(std::move(rows), true);
+            auto it = std::find_if(items.begin(), items.end(), [&](const auto &item) { return item.path == path; });
+            list->set_selected(it == items.end() ? -1 : int(it - items.begin()));
+            update();
+        } else show_rows(std::move(rows), false);
+        for (auto &button : {open, forget, clear}) button->set_enabled(!items.empty());
     }
 
     void show_rows(std::vector<ListEntry> rows, bool skipped, bool comparing = false,
-                   std::shared_ptr<FileJob> history = {}) {
-        versions = std::move(history);
+                   std::shared_ptr<FileJob> archive = {}) {
+        versions = std::move(archive);
         report = skipped;
         choosing = comparing;
+        history->set_visible(!versions && !report && !choosing);
+        for (auto &button : {open, forget, clear}) button->set_enabled(true);
         bool available = !versions || !rows.empty();
         open->set_visible(!report && available);
         open->set_text(versions ? "Preview" : choosing ? "Compare" : "Open");
@@ -631,6 +650,7 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(10), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, x = gap;
+        history->set_bounds({width() - gap - std::max(w, ui_px(170)), gap / 2, std::max(w, ui_px(170)), row});
         for (auto &button : {open, forget, clear, back}) {
             button->set_bounds({x, height() - gap - row, w, row});
             x += w + gap;
@@ -643,6 +663,10 @@ public:
 
     bool report{};
     bool choosing{};
+    bool readable{}, enabled{};
+    unsigned long observed_at{};
+    file_version_t version{};
+    std::shared_ptr<Button> history{std::make_shared<Button>("Enable history")};
     std::shared_ptr<FileJob> versions;
     std::vector<unsigned long> sources;
     std::vector<RecentEntry> items;
@@ -657,12 +681,14 @@ protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
-        painter.draw_text({ui_px(10), 0, width() - ui_px(20), list->bounds().y},
+        painter.draw_text({ui_px(10), 0, (history->is_visible() ? history->bounds().x : width()) - ui_px(20), list->bounds().y},
             versions ? (versions->damaged_archive ? "Cannot read version archive — reset affects all documents" :
                          "Previous versions — newest first · Enter: compare with current buffer") :
             choosing ? "Compare active document with — choose a source (Enter)" :
             report ? "Skipped documents — select the current versions again to open them" :
-                     "Recent documents — Enter: open    Shift+Del: clear history", theme.default_font(), theme.text_primary());
+            !readable ? "Recent documents — cannot read profile" :
+            !enabled ? "Recent documents — history is off" :
+                     "Recent documents — Enter: open · Shift+Del: clear", theme.default_font(), theme.text_primary());
     }
 };
 
@@ -696,6 +722,7 @@ public:
     const EditorPreferences &preferences() const { return preferences_; }
     void save_preferences(EditorPreferences value, bool reset = false);
     void submit_profile(std::unique_ptr<FileJob> job);
+    bool history_blocked() const { return !history_queue_.jobs.empty() && !history_queue_.jobs.front()->error.empty(); }
     void review_profile(bool closing = false);
     void drain_profile(Editor &editor);
     bool autosave_ready() const {
@@ -931,6 +958,22 @@ public:
         recent_->on_click.connect([this]() { show_recent(); });
         versions_->on_click.connect([this]() { show_versions(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
+        recents_->history->on_click.connect([this]() {
+            if (!recents_->readable) return;
+            bool enable = !recents_->enabled;
+            auto change = [this, enable, observed = recents_->observed_at]() {
+                if (tabs_.history_blocked()) return status("History change blocked. F10: review pending change.", true);
+                auto job = request(Operation::SetHistory);
+                job->requested_history = enable;
+                job->requested_at = observed;
+                status("Saving history setting…");
+                tabs_.submit_profile(std::move(job));
+            };
+            hide_recent();
+            if (enable) change();
+            else dialog_->present("Disable recent documents?", "Clear history for this account in all windows? Files and recovery copies are kept.",
+                                  "Disable and clear", change);
+        });
         recents_->restore->on_click.connect([this]() {
             if (recents_->versions) return use_version(recents_->list->selected(), VersionAction::Restore);
             hide_recent();
@@ -951,6 +994,7 @@ public:
                 if (!id) return choose_file(PickerMode::Compare);
                 return compare_document(id);
             }
+            if (i < 0 || size_t(i) >= recents_->items.size()) return;
             auto item = recents_->items[i];
             hide_recent();
             selected_check_ = ++generation_;
@@ -964,7 +1008,9 @@ public:
             int index = recents_->list->selected();
             if (index < 0) return;
             if (recents_->versions) return use_version(index, VersionAction::Copy);
+            if (size_t(index) >= recents_->items.size()) return;
             auto job = request(Operation::Forget);
+            job->requested_at = recents_->observed_at;
             job->entry = recents_->items[index];
             hide_recent();
             tabs_.submit_profile(std::move(job));
@@ -983,10 +1029,12 @@ public:
                     });
                 return;
             }
+            if (recents_->items.empty()) return;
             hide_recent();
             dialog_->present("Clear recent documents?", "Remove the listed positions? Files will be kept.",
-                "Clear history", [this, entries = recents_->items]() {
+                "Clear history", [this, entries = recents_->items, observed = recents_->observed_at]() {
                     auto job = request(Operation::ClearRecent);
+                    job->requested_at = observed;
                     job->clear_selection = entries;
                     tabs_.submit_profile(std::move(job));
                 });
@@ -1095,6 +1143,7 @@ public:
         if (export_timer_) Application::instance()->cancel_timer(std::exchange(export_timer_, 0));
         cancel_autosave();
         if (position_timer_) Application::instance()->cancel_timer(position_timer_);
+        if (recent_timer_) Application::instance()->cancel_timer(std::exchange(recent_timer_, 0));
         if (!allow_close_) remember_position();
         stop_monitor();
         cancel_recovery();
@@ -1612,6 +1661,7 @@ private:
     }
 
     void hide_recent() {
+        if (recent_timer_) Application::instance()->cancel_timer(std::exchange(recent_timer_, 0));
         window_.set_focus_scope(nullptr);
         recents_->set_visible(false);
         recents_->versions.reset();
@@ -1626,9 +1676,11 @@ private:
         return text_->column() + (document_->preview && !text_->line() ? document_->preview->first.column : 0);
     }
 
-    void remember_position(Operation op = Operation::UpdatePosition, const RecentEntry *submitted = nullptr) {
+    void remember_position(Operation op = Operation::UpdatePosition, const RecentEntry *submitted = nullptr,
+                           const FileJob *origin = nullptr) {
         if (document_->path.empty() || document_->sync_pending || (!submitted && dirty())) return;
         auto job = request(op);
+        if (origin) job->requested_at = origin->requested_at;
         job->entry.path = document_->path;
         job->entry.line = submitted ? submitted->line : global_line();
         job->entry.column = submitted ? submitted->column : global_column();
@@ -1640,7 +1692,7 @@ private:
         // its review, picker or confirmation has reached the UI.
         if (op == Operation::Compare || op == Operation::Merge || op == Operation::CompareDocument ||
             op == Operation::Reload || op == Operation::ListVersions || op == Operation::ListRecent ||
-            op == Operation::Forget || op == Operation::ClearRecent || op == Operation::FollowRename)
+            op == Operation::Forget || op == Operation::ClearRecent || op == Operation::SetHistory || op == Operation::FollowRename)
             interactive_ = {generation_, op};
         auto job = std::make_unique<FileJob>(op, generation_, revision_);
         job->owner = id_;
@@ -1684,7 +1736,7 @@ private:
         if (!is_visible() && current(*job) &&
             (job->preview_encoding || job->op == Operation::EditRange || job->op == Operation::Compare || job->op == Operation::CompareDocument ||
              job->op == Operation::ApplyDocument || job->op == Operation::ListRecent || job->op == Operation::ListVersions ||
-             job->op == Operation::Forget || job->op == Operation::ClearRecent ||
+             job->op == Operation::Forget || job->op == Operation::ClearRecent || job->op == Operation::SetHistory ||
              (job->op == Operation::Reload && job->generation == selected_check_))) {
             deferred_ = std::move(job);
             return;
@@ -1771,7 +1823,14 @@ private:
             if (!job->error.empty() && job->base == document_ && !error_ && !closing_ && !saving_)
                 status(job->error, true);
             break;
+        case Operation::RefreshRecent:
+            if (!recent_timer_) break;
+            recent_pending_ = false;
+            if (job->generation != generation_) break;
+            recents_->present(*job);
+            break;
         case Operation::ListRecent:
+        case Operation::SetHistory:
         case Operation::Forget:
         case Operation::ClearRecent:
             if (!current(*job) || modal() || closing_ || saving_) break;
@@ -1779,7 +1838,17 @@ private:
                 status(job->error, true);
                 job->recent.clear();
             }
-            recents_->present(std::move(job->recent));
+            if (job->op == Operation::SetHistory && job->error.empty())
+                status(job->history_enabled ? "History enabled." : "History disabled and cleared.");
+            recents_->present(*job);
+            recent_pending_ = false;
+            recent_timer_ = Application::instance()->set_interval(1000, [this]() {
+                if (recent_pending_) return;
+                auto refresh = request(Operation::RefreshRecent);
+                refresh->recent_version = recents_->version;
+                recent_pending_ = true;
+                io_.submit(std::move(refresh));
+            });
             break;
         case Operation::Merge:
             if (job->generation != generation_ || modal() || saving_ || closing_) break;
@@ -1893,6 +1962,7 @@ private:
             else if (document_->preview) status("Document moved and changed. Reload (Ctrl+R) to continue.");
             else status("Document moved and changed. Review changes (F7).");
             auto recent = request(Operation::RenameRecent);
+            recent->requested_at = job->requested_at;
             if (document_->preview) recent->inspection = job->inspection;
             recent->entry.path = job->base->path;
             recent->entry.version = job->base->version;
@@ -2420,7 +2490,7 @@ private:
             text_->set_cursor(job.entry.line, job.entry.column);
         }
         // Restoring a workspace isn't a new MRU visit; respect cleared history.
-        if (!job.view) remember_position(reload ? Operation::UpdateVersion : Operation::Remember);
+        if (!job.view) remember_position(reload ? Operation::UpdateVersion : Operation::Remember, nullptr, &job);
         tabs_.checkpoint();
         std::printf("[SzpontEdit] Document opened\n");
     }
@@ -2535,7 +2605,7 @@ private:
             if (job->result == StoreResult::Saved) {
                 tabs_.checkpoint();
                 remember_position(job->base->path == document_->path ? Operation::UpdateVersion : Operation::Remember,
-                                  job->revision == revision_ ? nullptr : &job->entry);
+                                  job->revision == revision_ ? nullptr : &job->entry, job.get());
                 if (pending.action != Transition::Idle && job->revision == revision_ && !dirty()) {
                     if (pending.action == Transition::Window) retire_session();
                     status("Saved");
@@ -2895,6 +2965,8 @@ private:
     PendingTransition pending_;
     unsigned long selected_check_{};
     TimerId position_timer_{};
+    TimerId recent_timer_{};
+    bool recent_pending_{};
     bool saving_{false}, may_confirm_{false}, awaiting_replace_{false}, closing_{false};
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
