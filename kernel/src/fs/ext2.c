@@ -59,45 +59,27 @@ static void ext2_leave(ext2_fs_t **held) {
 
 #define EXT2_GUARD(fs) ext2_fs_t *held __attribute__((cleanup(ext2_leave))) = ext2_enter(fs)
 
-/* Only observed inodes need records. Keep these across node cache eviction,
- * until the inode number is freed. All access is under the volume guard. */
-typedef struct ext2_version {
-    file_version_t value;
-    struct ext2_version *next;
-} ext2_version_t;
-
-static ext2_version_t **ext2_version_slot(ext2_fs_t *fs, uint32_t ino) {
-    ext2_version_t **slot = &fs->versions[ino % EXT2_INODE_BUCKETS];
-    while (*slot && (*slot)->value.inode != ino) slot = &(*slot)->next;
-    return slot;
-}
-
-static void ext2_changed(ext2_fs_t *fs, uint32_t ino) {
-    ext2_version_t *record = *ext2_version_slot(fs, ino);
-    vfs_mutated();
-    if (record) record->value.changes++;
-}
-
-static int ext2_version_locked(ext2_fs_t *fs, uint32_t ino, file_version_t *out) {
-    ext2_version_t **slot = ext2_version_slot(fs, ino);
-    if (!*slot) {
-        *slot = kzalloc(sizeof(**slot));
-        if (!*slot) return -12;
-        (*slot)->value = (file_version_t){fs->instance, ino, vfs_unique_id(), 0};
+/* Classic Linux-layout Ext2 only. The final four bytes of osd2 are
+ * reserved here (not UID/GID high, fragments or ACLs). Never claim an
+ * existing foreign osd1 or interpret an ext4 checksum as our tag. */
+static uint64_t ext2_volume_id(const ext2_superblock_t *sb) {
+    if (sb->s_rev_level != 1 || sb->s_creator_os || sb->s_feature_compat ||
+        sb->s_feature_incompat != 2 || (sb->s_feature_ro_compat & ~3U)) return 0;
+    uint64_t hash = 14695981039346656037ULL;
+    uint8_t any = 0, all = 0xff;
+    for (size_t i = 0; i < sizeof(sb->s_uuid); i++) {
+        any |= sb->s_uuid[i];
+        all &= sb->s_uuid[i];
+        hash = (hash ^ sb->s_uuid[i]) * 1099511628211ULL;
     }
-    *out = (*slot)->value;
-    return 0;
+    /* Keep persistent keys apart from the VFS's small mount serials. */
+    return any && all != 0xff ? hash | (1ULL << 63) : 0;
 }
 
-static int ext2_version(vfs_node_t *node, file_version_t *out) {
-    ext2_node_info_t *info = node->device_data;
-    EXT2_GUARD(info->fs);
-    return ext2_version_locked(info->fs, info->ino, out);
-}
-
-static bool ext2_matches(ext2_fs_t *fs, uint32_t ino, const file_version_t *expected) {
-    ext2_version_t *record = *ext2_version_slot(fs, ino);
-    return record && vfs_version_matches(&record->value, expected);
+static bool ext2_versionable(const ext2_fs_t *fs, const ext2_inode_t *inode) {
+    const uint8_t *tag = inode->i_osd2 + 8;
+    return fs->volume_id && (!memcmp(tag, "SZV1", 4) ||
+           (!inode->i_osd1 && !memcmp(tag, (uint8_t[4]){0}, 4)));
 }
 
 static ext2_node_info_t *ext2_cached(ext2_fs_t *fs, uint32_t ino) {
@@ -302,7 +284,7 @@ static int ext2_read_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *out) {
     return 0;
 }
 
-static int ext2_edit_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *inode,
+static int ext2_store_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *inode,
                            ext2_edit_t *edit) {
     if (!fs || !inode || fs->readonly) return fs && fs->readonly ? EROFS_ERR : EINVAL_ERR;
     if (ino == 0 || ino > fs->sb.s_inodes_count) return EINVAL_ERR;
@@ -326,8 +308,61 @@ static int ext2_edit_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *inod
     return rc;
 }
 
-static int ext2_write_inode(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *inode) {
-    return ext2_edit_inode(fs, ino, inode, NULL);
+/* Keep the change counter in the same before-image as the mutation.
+ * Generation belongs to the allocation, never to a name or a revision. */
+static int ext2_edit_inode(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode,
+                           ext2_edit_t *edit) {
+    if (ext2_versionable(fs, inode)) {
+        if (inode->i_osd1 == UINT32_MAX) return -75;
+        if (!inode->i_generation) inode->i_generation = 1;
+        memcpy(inode->i_osd2 + 8, "SZV1", 4);
+        inode->i_osd1++;
+    }
+    return ext2_store_inode(fs, ino, inode, edit);
+}
+
+static int ext2_change_inode(ext2_node_info_t *info, ext2_inode_t inode) {
+    ext2_edit_t edit = {.fs = info->fs};
+    int rc = ext2_edit_inode(info->fs, info->ino, &inode, &edit);
+    if (rc) return ext2_abort_edit(&edit, rc);
+    ext2_finish_edit(&edit);
+    vfs_mutated();
+    return 0;
+}
+
+static int ext2_version_locked(ext2_fs_t *fs, uint32_t ino, file_version_t *out, bool adopt) {
+    if (fs->metadata_error || fs->flush_failed) return EIO_ERR;
+    ext2_inode_t inode;
+    int rc = ext2_read_inode(fs, ino, &inode);
+    if (rc) return rc;
+    if (!ext2_versionable(fs, &inode)) return -95;
+    if (!inode.i_generation) {
+        if (!adopt) return -11;
+        if (fs->readonly) return -95;
+        /* Adopt a legacy inode without counting observation as a change. */
+        ext2_edit_t edit = {.fs = fs};
+        inode.i_generation = 1;
+        memcpy(inode.i_osd2 + 8, "SZV1", 4);
+        rc = ext2_store_inode(fs, ino, &inode, &edit);
+        if (!rc) rc = block_flush(fs->dev);
+        if (rc) return ext2_abort_edit(&edit, rc);
+        ext2_finish_edit(&edit);
+    }
+    *out = (file_version_t){fs->volume_id, ino, inode.i_generation, inode.i_osd1};
+    return 0;
+}
+
+static int ext2_version(vfs_node_t *node, file_version_t *out) {
+    ext2_node_info_t *info = node->device_data;
+    EXT2_GUARD(info->fs);
+    return ext2_version_locked(info->fs, info->ino, out, true);
+}
+
+static int ext2_matches(ext2_fs_t *fs, uint32_t ino, const file_version_t *expected) {
+    file_version_t actual;
+    int rc = ext2_version_locked(fs, ino, &actual, false);
+    if (rc) return rc;
+    return vfs_version_matches(&actual, expected) ? 0 : -11;
 }
 
 static int ext2_zero_block(ext2_fs_t *fs, uint32_t block_no) {
@@ -453,8 +488,11 @@ static int ext2_alloc_inode(ext2_fs_t *fs, uint16_t mode, uid_t uid, gid_t gid, 
         rc = ext2_alloc_account(fs, group, true, edit);
         if (rc) return rc;
         uint32_t ino = group * fs->sb.s_inodes_per_group + bit + 1;
-        ext2_inode_t inode;
-        memset(&inode, 0, sizeof(inode));
+        ext2_inode_t previous;
+        rc = ext2_read_inode(fs, ino, &previous);
+        if (rc) return rc;
+        if (previous.i_generation == UINT32_MAX) return -75;
+        ext2_inode_t inode = {.i_generation = previous.i_generation + 1};
         inode.i_mode = mode;
         inode.i_uid = (uint16_t)uid;
         inode.i_gid = (uint16_t)gid;
@@ -723,6 +761,15 @@ static uint64_t ext2_max_size(const ext2_fs_t *fs) {
     return MIN((12 + ppb + ppb * ppb) * fs->block_size, (uint64_t)UINT32_MAX);
 }
 
+/* Data writes and block reclamation cannot be rolled back by inode undo.
+ * Reserve the revision before dirtying data, then publish the final layout
+ * without incrementing again. Never certify a partially committed layout. */
+static int ext2_finish_data_change(ext2_node_info_t *info, int rc) {
+    if (!rc) rc = ext2_store_inode(info->fs, info->ino, &info->inode, NULL);
+    if (rc) ext2_metadata_fault(info->fs, rc);
+    return rc;
+}
+
 static ssize_t ext2_write_locked(ext2_node_info_t *info, off_t offset, size_t size, const void *buffer) {
     if (info->fs->readonly) return EROFS_ERR;
     if (!size) return 0;
@@ -731,6 +778,14 @@ static ssize_t ext2_write_locked(ext2_node_info_t *info, off_t offset, size_t si
     size = MIN(size, limit - offset);
     int rc = ext2_reap(info->fs);
     if (rc) return rc;
+    /* Keep the reservation and first allocation reversible until a byte
+     * can actually be written. Later failures publish a short write. */
+    ext2_edit_t edit = {.fs = info->fs};
+    ext2_inode_t inode = info->inode;
+    inode.i_mtime = inode.i_ctime = rtc_get_current_epoch();
+    rc = ext2_edit_inode(info->fs, info->ino, &inode, &edit);
+    if (rc) return ext2_abort_edit(&edit, rc);
+    uint32_t old_blocks = info->inode.i_blocks;
     size_t done = 0;
     while (done < size) {
         uint64_t absolute = (uint64_t)offset + done;
@@ -738,22 +793,26 @@ static ssize_t ext2_write_locked(ext2_node_info_t *info, off_t offset, size_t si
         size_t in_block = absolute % info->fs->block_size;
         size_t n = MIN(size - done, info->fs->block_size - in_block);
         uint32_t disk_block = 0;
-        rc = ext2_alloc_inode_block(info->fs, &info->inode, index, &disk_block, NULL);
+        rc = ext2_alloc_inode_block(info->fs, &info->inode, index, &disk_block, done ? NULL : &edit);
         if (rc) break;
         buffer_t *buf = bread(info->fs->dev, disk_block, info->fs->block_size);
         if (!buf) { rc = EIO_ERR; break; }
+        if (!done) {
+            ext2_finish_edit(&edit);
+            vfs_mutated();
+        }
         memcpy(buf->data + in_block, (const uint8_t *)buffer + done, n);
         buf->dirty = true;
         brelse(buf);
         done += n;
     }
     /* A short write must still publish its allocated blocks and exact size. */
-    if (!done) return rc;
-    ext2_changed(info->fs, info->ino);
-    info->inode.i_mtime = info->inode.i_ctime = rtc_get_current_epoch();
-    if ((uint64_t)offset + done > info->inode.i_size) info->inode.i_size = (uint32_t)((uint64_t)offset + done);
-    int inode_rc = ext2_write_inode(info->fs, info->ino, &info->inode);
-    if (inode_rc) return inode_rc;
+    if (!done) return ext2_abort_edit(&edit, rc);
+    if ((uint64_t)offset + done > info->inode.i_size || old_blocks != info->inode.i_blocks) {
+        info->inode.i_size = MAX(info->inode.i_size, (uint64_t)offset + done);
+        int inode_rc = ext2_finish_data_change(info, 0);
+        if (inode_rc) return inode_rc;
+    }
     return rc == EIO_ERR ? rc : (ssize_t)done;
 }
 
@@ -784,33 +843,37 @@ static int ext2_truncate(vfs_node_t *node, off_t length) {
     uint32_t new_size = (uint32_t)length;
     if (old_size == new_size) return 0;
     /* Trimming can already have released blocks when a later I/O fails. */
-    ext2_changed(info->fs, info->ino);
-    info->inode.i_mtime = info->inode.i_ctime = rtc_get_current_epoch();
+    ext2_inode_t inode = info->inode;
+    inode.i_mtime = inode.i_ctime = rtc_get_current_epoch();
+    if (new_size > old_size) {
+        inode.i_size = new_size;
+        return ext2_change_inode(info, inode);
+    }
+    int rc = ext2_change_inode(info, inode);
+    if (rc) return rc;
     uint32_t old_blocks = DIV_ROUND_UP(old_size, info->fs->block_size);
     uint32_t new_blocks = DIV_ROUND_UP(new_size, info->fs->block_size);
     if (new_blocks < old_blocks) {
-        int rc = ext2_trim_inode(info->fs, &info->inode, new_blocks);
-        if (rc) return rc;
+        rc = ext2_trim_inode(info->fs, &info->inode, new_blocks);
+        if (rc) return ext2_finish_data_change(info, rc);
     }
     if (new_size < old_size && new_size && (new_size % info->fs->block_size)) {
         uint32_t block = 0;
         int lookup = ext2_lookup_block(info->fs, &info->inode, new_blocks - 1, &block);
-        if (lookup) return lookup;
+        if (lookup) return ext2_finish_data_change(info, lookup);
         if (block) {
             buffer_t *buf = bread(info->fs->dev, block, info->fs->block_size);
-            if (!buf) return EIO_ERR;
+            if (!buf) return ext2_finish_data_change(info, EIO_ERR);
             memset(buf->data + (new_size % info->fs->block_size), 0,
                    info->fs->block_size - (new_size % info->fs->block_size));
             buf->dirty = true;
-            int rc = bwrite(buf);
+            rc = bwrite(buf);
             brelse(buf);
-            if (rc) return rc;
+            if (rc) return ext2_finish_data_change(info, rc);
         }
     }
     info->inode.i_size = new_size;
-    int rc = ext2_write_inode(info->fs, info->ino, &info->inode);
-    if (!rc) node->length = new_size;
-    return rc;
+    return ext2_finish_data_change(info, 0);
 }
 
 static int ext2_readdir_checked(vfs_node_t *node, uint32_t wanted, vfs_dirent_t **result) {
@@ -1110,15 +1173,6 @@ static int ext2_free_inode_data(ext2_fs_t *fs, ext2_inode_t *inode) {
     return 0;
 }
 
-static void ext2_forget_version(ext2_fs_t *fs, uint32_t ino) {
-    ext2_version_t **slot = ext2_version_slot(fs, ino);
-    if (*slot) {
-        ext2_version_t *record = *slot;
-        *slot = record->next;
-        kfree(record);
-    }
-}
-
 static void ext2_forget_node(ext2_fs_t *fs, ext2_node_info_t *info) {
     if (!info) return;
     ext2_node_info_t **bucket = &fs->nodes[info->ino % EXT2_INODE_BUCKETS];
@@ -1140,8 +1194,8 @@ static int ext2_reap(ext2_fs_t *fs) {
         }
         /* Remove all disk references before freeing storage. Never resume a
          * partial free: an indirect block may already have been released. */
-        ext2_inode_t data = p->inode, empty = {0};
-        int rc = ext2_write_inode(fs, p->ino, &empty);
+        ext2_inode_t data = p->inode, empty = {.i_generation = data.i_generation};
+        int rc = ext2_store_inode(fs, p->ino, &empty, NULL);
         if (!rc) rc = block_flush(fs->dev);
         if (!rc) rc = ext2_free_inode_data(fs, &data);
         if (!rc) rc = ext2_free_inode_number(fs, p->ino);
@@ -1150,14 +1204,12 @@ static int ext2_reap(ext2_fs_t *fs) {
             return ENOTRECOVERABLE_ERR;
         }
         *link = p->orphan_next;
-        ext2_forget_version(fs, p->ino);
         ext2_forget_node(fs, p);
     }
     return 0;
 }
 
 static void ext2_commit_unlink(ext2_fs_t *fs, uint32_t ino) {
-    ext2_changed(fs, ino);
     ext2_node_info_t *p = ext2_cached(fs, ino);
     if (p && !p->inode.i_links_count) {
         p->orphan_next = fs->orphans;
@@ -1219,7 +1271,7 @@ static int ext2_create_entry(ext2_node_info_t *p, const char *name, uint16_t mod
         if (!rc && directory) rc = ext2_adjust_dir_count(fs, ino, 1, &edit);
         if (rc) goto abort;
     }
-    if (out_version && (rc = ext2_version_locked(fs, ino, &version))) goto abort;
+    if (out_version && (rc = ext2_version_locked(fs, ino, &version, false))) goto abort;
 
     /* Publish the name and any parent growth as one reversible edit. */
     uint8_t type = directory ? EXT2_FT_DIR : target ? EXT2_FT_SYMLINK : EXT2_FT_REG_FILE;
@@ -1235,13 +1287,12 @@ static int ext2_create_entry(ext2_node_info_t *p, const char *name, uint16_t mod
     }
     if (out_version) *out_version = version;
     ext2_finish_edit(&edit);
-    ext2_changed(fs, p->ino);
+    vfs_mutated();
     return 0;
 
 abort:
     rc = ext2_abort_edit(&edit, rc);
     if (!fs->metadata_error && ino) {
-        ext2_forget_version(fs, ino);
         if (node) ext2_forget_node(fs, node->device_data);
     }
     return rc;
@@ -1336,7 +1387,7 @@ static int ext2_unlink_locked(ext2_node_info_t *p, ext2_slot_t slot, uint32_t in
     kfree(image.data);
     if (rc) return ext2_abort_edit(&edit, rc);
     ext2_finish_edit(&edit);
-    ext2_changed(fs, p->ino);
+    vfs_mutated();
     ext2_commit_unlink(fs, ino);
     return 0;
 }
@@ -1384,8 +1435,7 @@ static int ext2_dir_link(vfs_node_t *parent, vfs_node_t *source, const char *nam
     if (!rc) rc = ext2_edit_inode(p->fs, p->ino, &parent_inode, &edit);
     if (rc) return ext2_abort_edit(&edit, rc);
     ext2_finish_edit(&edit);
-    ext2_changed(p->fs, p->ino);
-    ext2_changed(s->fs, s->ino);
+    vfs_mutated();
     return 0;
 }
 
@@ -1430,6 +1480,14 @@ static int ext2_check_move(ext2_fs_t *fs, uint32_t ino, uint32_t dest) {
     return EIO_ERR;
 }
 
+/* bflush includes the hardware barrier. After an error require a successful
+ * retry before issuing versions or accepting conditional publication. */
+static int ext2_flush(ext2_fs_t *fs) {
+    int rc = bflush(fs->dev);
+    fs->flush_failed = rc != 0;
+    return rc;
+}
+
 /* The final private installation rename shortens a staged name in place.
  * Drain all allocation updates and mark the volume clean BEFORE publishing
  * the name. No allocation or second directory entry is needed, and the
@@ -1438,7 +1496,10 @@ static int ext2_publish(ext2_node_info_t *parent, ext2_slot_t slot, const char *
     ext2_fs_t *fs = parent->fs;
     int rc;
     if ((rc = ext2_reap(fs)) || fs->orphans) return rc ? rc : -16;
-    if ((rc = bflush(fs->dev))) return rc;
+    if ((rc = ext2_flush(fs))) return rc;
+    ext2_inode_t dir = parent->inode;
+    dir.i_mtime = dir.i_ctime = rtc_get_current_epoch();
+    if ((rc = ext2_change_inode(parent, dir))) return rc;
     fs->sb.s_state = EXT2_VALID_FS;
     memset(fs->sb.s_last_mounted, 0, sizeof(fs->sb.s_last_mounted));
     fs->readonly = true;
@@ -1452,7 +1513,6 @@ static int ext2_publish(ext2_node_info_t *parent, ext2_slot_t slot, const char *
     brelse(buf);
     if (!rc) rc = block_flush(fs->dev);
     if (rc) goto fault;
-    ext2_changed(fs, parent->ino);
     return 0;
 
 fault:
@@ -1473,13 +1533,14 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     uint32_t ino = 0; uint8_t type = 0;
     ext2_slot_t from, to = {0}, up = {0};
     int rc = ext2_find_entry(fs, &oldp->inode, old_name, &ino, &type, &from);
-    if (guard && (rc == ENOENT_ERR || (!rc && !ext2_matches(fs, ino, &guard->source)))) return -11;
+    if (guard && rc == ENOENT_ERR) return -11;
     if (rc) return rc;
+    if (guard && (rc = ext2_matches(fs, ino, &guard->source))) return rc;
     ext2_inode_t source, target_inode;
     if ((rc = ext2_read_inode(fs, ino, &source))) return rc;
     if (!source.i_links_count) return EIO_ERR;
     if (guard) {
-        if (guard->parent.filesystem && !ext2_matches(fs, newp->ino, &guard->parent)) return -11;
+        if (guard->parent.filesystem && (rc = ext2_matches(fs, newp->ino, &guard->parent))) return rc;
         if (guard->epoch && guard->epoch != vfs_epoch()) return -11;
     }
     if (guard && !guard->tree && ((source.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG || source.i_links_count != 1)) return -11;
@@ -1493,8 +1554,10 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     rc = ext2_find_entry(fs, &newp->inode, new_name, &target, NULL, &to);
     if (guard) {
         if (rc == ENOENT_ERR && !(flags & RENAME_NOREPLACE)) return -11;
-        if (!rc && !(flags & RENAME_NOREPLACE) &&
-            (target == ino || !ext2_matches(fs, target, &guard->destination))) return -11;
+        if (!rc && !(flags & RENAME_NOREPLACE)) {
+            if (target == ino) return -11;
+            if ((rc = ext2_matches(fs, target, &guard->destination))) return rc;
+        }
     }
     if (!rc && (flags & RENAME_NOREPLACE)) return EEXIST_ERR;
     if (rc && rc != ENOENT_ERR) return rc;
@@ -1527,6 +1590,7 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
         if (dest_dir->i_links_count == UINT16_MAX) return -31;
         old_dir.i_links_count--;
         dest_dir->i_links_count++;
+        source.i_mtime = source.i_ctime = now;
     }
 
     /* Prepare all record changes before publishing any of them. Growth may
@@ -1563,6 +1627,7 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     if (grew) rc = ext2_write_dir_block(&edit, &dst);
     if (!rc) rc = ext2_edit_inode(fs, newp->ino, dest_dir, &edit);
     if (!rc && newp != oldp) rc = ext2_edit_inode(fs, oldp->ino, &old_dir, &edit);
+    if (!rc && moving) rc = ext2_edit_inode(fs, ino, &source, &edit);
     if (!rc && moving) rc = ext2_write_dir_block(&edit, &dotdot);
     if (!rc && target) rc = ext2_edit_inode(fs, target, &target_inode, &edit);
     if (!rc && target && directory) rc = ext2_adjust_dir_count(fs, target, -1, &edit);
@@ -1577,9 +1642,7 @@ done:
      * reclamation belongs to ext2_reap, never to the rename result. */
     ext2_finish_edit(&edit);
 
-    ext2_changed(fs, oldp->ino);
-    if (newp != oldp) ext2_changed(fs, newp->ino);
-    if (moving) ext2_changed(fs, ino);
+    vfs_mutated();
     if (target) ext2_commit_unlink(fs, target);
     return 0;
 }
@@ -1610,8 +1673,7 @@ static int ext2_set_times(vfs_node_t *node, const struct timespec_kernel *atime,
     if (atime) inode.i_atime = atime->tv_sec;
     if (mtime) inode.i_mtime = mtime->tv_sec;
     inode.i_ctime = rtc_get_current_epoch();
-    ext2_changed(info->fs, info->ino);
-    return ext2_write_inode(info->fs, info->ino, &inode);
+    return ext2_change_inode(info, inode);
 }
 
 static int ext2_chmod(vfs_node_t *node, mode_t mode) {
@@ -1619,11 +1681,11 @@ static int ext2_chmod(vfs_node_t *node, mode_t mode) {
     if (!info || info->fs->readonly) return EROFS_ERR;
     EXT2_GUARD(info->fs);
     if (info->fs->readonly) return EROFS_ERR;
-    if ((info->inode.i_mode & 07777) != (mode & 07777)) ext2_changed(info->fs, info->ino);
-    info->inode.i_mode = (info->inode.i_mode & ~07777) | (mode & 07777);
-    int rc = ext2_write_inode(info->fs, info->ino, &info->inode);
-    if (!rc) node->permissions = mode & 07777;
-    return rc;
+    ext2_inode_t inode = info->inode;
+    if ((inode.i_mode & 07777) == (mode & 07777)) return 0;
+    inode.i_mode = (inode.i_mode & ~07777) | (mode & 07777);
+    inode.i_ctime = rtc_get_current_epoch();
+    return ext2_change_inode(info, inode);
 }
 
 static int ext2_chown(vfs_node_t *node, uid_t uid, gid_t gid) {
@@ -1631,13 +1693,12 @@ static int ext2_chown(vfs_node_t *node, uid_t uid, gid_t gid) {
     if (!info || info->fs->readonly) return EROFS_ERR;
     EXT2_GUARD(info->fs);
     if (info->fs->readonly) return EROFS_ERR;
-    if ((uid != (uid_t)-1 && info->inode.i_uid != (uint16_t)uid) ||
-        (gid != (gid_t)-1 && info->inode.i_gid != (uint16_t)gid)) ext2_changed(info->fs, info->ino);
-    if (uid != (uid_t)-1) info->inode.i_uid = (uint16_t)uid;
-    if (gid != (gid_t)-1) info->inode.i_gid = (uint16_t)gid;
-    int rc = ext2_write_inode(info->fs, info->ino, &info->inode);
-    if (!rc) { node->uid = info->inode.i_uid; node->gid = info->inode.i_gid; }
-    return rc;
+    ext2_inode_t inode = info->inode;
+    if (uid != (uid_t)-1) inode.i_uid = (uint16_t)uid;
+    if (gid != (gid_t)-1) inode.i_gid = (uint16_t)gid;
+    if (inode.i_uid == info->inode.i_uid && inode.i_gid == info->inode.i_gid) return 0;
+    inode.i_ctime = rtc_get_current_epoch();
+    return ext2_change_inode(info, inode);
 }
 
 static ssize_t ext2_readlink(vfs_node_t *node, char *buf, size_t size) {
@@ -1656,7 +1717,7 @@ static int ext2_fsync(vfs_node_t *node) {
     if (!info) return EINVAL_ERR;
     EXT2_GUARD(info->fs);
     int rc = ext2_reap(info->fs);
-    return rc ? rc : bflush(info->fs->dev);
+    return rc ? rc : ext2_flush(info->fs);
 }
 
 static int ext2_statfs(vfs_node_t *node, struct statfs *stats) {
@@ -1693,11 +1754,6 @@ static int ext2_retain(vfs_node_t *node) {
 
 static void ext2_destroy(ext2_fs_t *fs) {
     for (size_t i = 0; i < EXT2_INODE_BUCKETS; i++) {
-        while (fs->versions[i]) {
-            ext2_version_t *record = fs->versions[i];
-            fs->versions[i] = record->next;
-            kfree(record);
-        }
         ext2_node_info_t *p = fs->nodes[i];
         while (p) {
             ext2_node_info_t *next = p->next;
@@ -1716,7 +1772,7 @@ static int ext2_unmount(vfs_node_t *root) {
     block_device_t *dev = fs->dev;
     int rc = ext2_reap(fs);
     if (rc || fs->orphans) return rc ? rc : -16;
-    rc = bflush(dev);
+    rc = ext2_flush(fs);
     if (rc) return rc;
     if (!fs->readonly) {
         fs->sb.s_state = EXT2_VALID_FS;
@@ -1744,7 +1800,7 @@ static int ext2_remount_readonly(vfs_node_t *root) {
     if (fs->readonly) return 0;
     int rc = ext2_reap(fs);
     if (rc || fs->orphans) return rc ? rc : -16;
-    rc = bflush(fs->dev);
+    rc = ext2_flush(fs);
     if (rc) return rc;
     fs->sb.s_state = EXT2_VALID_FS;
     rc = ext2_sync_super(fs);
@@ -1885,7 +1941,7 @@ int ext2_mount(block_device_t *dev, bool readonly, bool staged, vfs_node_t **out
     if (!fs) return -12;
     fs->dev = dev;
     fs->sb = *sb;
-    fs->instance = vfs_unique_id();
+    fs->volume_id = ext2_volume_id(sb);
     fs->block_size = 1024UL << sb->s_log_block_size;
     fs->inode_size = sb->s_rev_level ? sb->s_inode_size : 128;
     fs->group_count = DIV_ROUND_UP((size_t)sb->s_blocks_count - sb->s_first_data_block,
