@@ -334,6 +334,102 @@ Result finalize(Entry &e, const std::string &path, int fd, mode_t initial) {
     return r.ok ? check(path, e.staged, fd) : r;
 }
 
+constexpr char zeros[4096]{};
+
+size_t sparse_unit(const struct statfs &fs) {
+    // Tmpfs reserves the complete length even for an unwritten gap.
+    return fs.f_type == 0xef53 && (fs.f_bsize == 1024 || fs.f_bsize == 2048 || fs.f_bsize == 4096)
+        ? fs.f_bsize : 0;
+}
+
+// Both the space probe and staging consume aligned runs, even on short reads.
+// A zero block size selects an ordinary sequential copy.
+template<class Consume>
+Result scan_runs(Progress &p, int fd, size_t size, const size_t &block, Consume consume) {
+    char buffer[32768];
+    for (size_t pos = 0; pos < size;) {
+        size_t count = std::min(size - pos, sizeof(buffer));
+        for (size_t used = 0; used < count;) {
+            if (p.cancelled()) return cancelled();
+            auto n = retry([&] { return read(fd, buffer + used, count - used); });
+            if (n < 0) return fail(errno, "read file");
+            if (!n) return fail(EAGAIN, "source size changed");
+            used += n;
+        }
+        for (size_t i = 0; i < count;) {
+            size_t start = i;
+            auto zero_block = [&] { return !memcmp(buffer + i, zeros, std::min(block, count - i)); };
+            bool hole = block && zero_block();
+            if (!block) i = count;
+            else do {
+                i += std::min(block, count - i);
+            } while (i < count && zero_block() == hole);
+            auto r = consume(pos + start, hole ? nullptr : buffer + start, i - start);
+            if (!r.ok) return r;
+        }
+        pos += count;
+    }
+    if (p.cancelled()) return cancelled();
+    auto extra = retry([&] { return read(fd, buffer, 1); });
+    if (extra < 0) return fail(errno, "read file");
+    return extra ? fail(EAGAIN, "source size changed") : ok();
+}
+
+Result copy_stream(Progress &p, Entry &e, int in, int out) {
+    size_t block = p.sparse_block, written = 0;
+    auto write_data = [&](const char *data, size_t count) {
+        while (count) {
+            if (p.cancelled()) return cancelled();
+            auto n = retry([&] { return write(out, data, count); });
+            if (n <= 0) return fail(n ? errno : EIO, "write file");
+            ++e.staged.changes;
+            written += n;
+            data += n;
+            count -= n;
+        }
+        return ok();
+    };
+    // Defer gaps across buffers. Only a trailing gap changes the inode size
+    // explicitly; seeking to the next data run does not change its revision.
+    auto gap = [&](size_t end) {
+        if (written == end) return ok();
+        if (end == payload(e)) {
+            if (!retry([&] { return ftruncate(out, end); })) {
+                ++e.staged.changes;
+                p.staged_holes = true;
+                return ok();
+            }
+        } else {
+            auto offset = retry([&] { return lseek(out, end, SEEK_SET); });
+            if (offset >= 0) {
+                if (size_t(offset) != end) return fail(EIO, "seek staged file");
+                written = end;
+                p.staged_holes = true;
+                return ok();
+            }
+        }
+        int error = errno;
+        if (error != ESPIPE && error != EINVAL && error != ENOTSUP && error != ENOSYS)
+            return fail(error, "extend staged file");
+        block = 0;
+        while (written < end) {
+            auto r = write_data(zeros, std::min(end - written, sizeof(zeros)));
+            if (!r.ok) return r;
+        }
+        return ok();
+    };
+    auto r = scan_runs(p, in, payload(e), block, [&](size_t pos, const char *data, size_t count) {
+        if (data) {
+            auto result = gap(pos);
+            if (result.ok) result = write_data(data, count);
+            if (!result.ok) return result;
+        }
+        p.bytes += count;
+        return ok();
+    });
+    return r.ok ? gap(payload(e)) : r;
+}
+
 Result copy_file(Progress &progress, Entry &e, const std::string &src, const std::string &dst) {
     int in = retry([&] { return open(src.c_str(), O_RDONLY | O_NOFOLLOW); });
     if (in < 0) return fail(errno, "open source");
@@ -350,24 +446,7 @@ Result copy_file(Progress &progress, Entry &e, const std::string &src, const std
         e.staged = {};
         r = fail(EAGAIN, "staging file changed");
     }
-    char buffer[32768];
-    off_t remaining = e.st.st_size;
-    while (r.ok) {
-        if (progress.cancelled()) { r = cancelled(); break; }
-        auto n = retry([&] { return read(in, buffer, sizeof(buffer)); });
-        if (n < 0) { r = fail(errno, "read file"); break; }
-        if (n > remaining || (!n && remaining)) { r = fail(EAGAIN, "source size changed"); break; }
-        if (!n) break;
-        remaining -= n;
-        for (ssize_t done = 0; done < n;) {
-            if (progress.cancelled()) { r = cancelled(); break; }
-            auto wrote = retry([&] { return write(out, buffer + done, n - done); });
-            if (wrote <= 0) { r = fail(wrote ? errno : EIO, "write file"); break; }
-            done += wrote;
-            progress.bytes += wrote;
-            ++e.staged.changes; // one filesystem write per bounded request
-        }
-    }
+    if (r.ok) r = copy_stream(progress, e, in, out);
     if (r.ok) r = check(src, e.source, in);
     finish(in, r);
     if (out >= 0) {
@@ -687,7 +766,38 @@ void show_capacity(Progress &p, Capacity value) {
     p.space = value.state;
 }
 
-Result plan_capacity(Progress &p, const TransferPlan &plan, bool moving) {
+Result measure_blocks(Progress &p, const Entry &e, const std::string &path, size_t unit, size_t &blocks) {
+    int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); });
+    if (fd < 0) return fail(errno, "open source for space estimate");
+    auto r = check(path, e.source, fd);
+    blocks = 0;
+    // Runs arrive in order. Count each populated indirect block once, without
+    // charging for the empty branches before a distant data block.
+    size_t last[] = {SIZE_MAX, SIZE_MAX, SIZE_MAX};
+    if (r.ok) r = scan_runs(p, fd, payload(e), unit, [&](size_t pos, const char *data, size_t count) {
+        if (data) for (size_t i = 0; i < count; i += unit) {
+            ++blocks;
+            size_t index = (pos + i) / unit;
+            if (index < 12) continue;
+            index -= 12;
+            for (auto &previous : last) {
+                index /= unit / sizeof(uint32_t);
+                if (index == previous) break;
+                previous = index;
+                ++blocks;
+                if (!index) break;
+                --index; // Skip the root of the preceding level.
+            }
+        }
+        return ok();
+    });
+    if (r.ok) r = check(path, e.source, fd);
+    finish(fd, r);
+    return r;
+}
+
+Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &source, bool moving,
+                     bool measure = false) {
     const auto &parent = plan.destination_parent;
     if (moving && plan.tree.front().source.filesystem == parent.version.filesystem &&
         !plan.steps.front().replace.filesystem) return ok(); // Guarded rename, no staging.
@@ -740,15 +850,21 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, bool moving) {
             size_t blocks = n / unit + (n % unit != 0);
             if (S_ISREG(e.st.st_mode)) {
                 add(live_bytes, n);
-                // Ext2 stores twelve direct pointers, then single, double
-                // and triple indirect trees. Staging writes every data block.
-                if (ext2 && unit >= 1024 && blocks > 12) {
+                if (measure && ext2 && sparse_unit(type) == unit && n) {
+                    r = measure_blocks(p, e, source + e.suffix, unit, blocks);
+                    if (!r.ok) return r;
+                } else if (ext2 && unit >= 1024) {
+                    // Bound the dense estimate (including indirect blocks) by
+                    // allocated source sectors. Different block sizes and
+                    // materialized zeros make this a hint, not a rejection.
                     const size_t fanout = unit / sizeof(uint32_t);
-                    for (size_t left = blocks - 12; left;) {
+                    for (size_t left = blocks > 12 ? blocks - 12 : 0; left;) {
                         size_t pointers = left / fanout + (left % fanout != 0);
                         add(blocks, pointers);
                         left = pointers - 1;
                     }
+                    const size_t sectors = unit / 512;
+                    blocks = std::min(blocks, e.st.st_blocks / sectors + (e.st.st_blocks % sectors != 0));
                 }
                 add(minimum, blocks);
             }
@@ -774,6 +890,8 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, bool moving) {
     }
     if (c.nodes) add(c.blocks, 1);
     c.required = bytes(c.blocks);
+    if (shortage && !c.node_shortage && !measure && ext2 && sparse_unit(type) == unit)
+        return plan_capacity(p, plan, source, moving, true);
     if (shortage || c.node_shortage) c.state = SpaceState::Shortage;
     show_capacity(p, c);
     return c.state == SpaceState::Shortage ? fail(ENOSPC, "before staging") : ok();
@@ -914,6 +1032,9 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
     if (fd < 0) return fail(errno, "open destination directory");
     r = target.check_directory(fd, expected.directory);
     if (!r.ok) { finish(fd, r); return r; }
+    struct statfs fs{};
+    progress.sparse_block = retry([&] { return fstatfs(fd, &fs); }) ? 0 : sparse_unit(fs);
+    progress.staged_holes = false;
     std::string tmp;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
         auto leaf = ".szp-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
@@ -928,9 +1049,9 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         if (r.ok || tree.front().staged.filesystem || (r.error != EEXIST && r.error != ELOOP)) break;
     }
     flush(fd, r);
-    if (r.ok && expected.moving) {
+    if (r.ok && (expected.moving || progress.staged_holes)) {
         Source current;
-        r = pin_parent(src, current, from.version);
+        if (expected.moving) r = pin_parent(src, current, from.version);
         if (r.ok) r = pin_parent(tmp, current, expected.directory);
         if (r.ok) r = compare_tree(progress, tree, src, tmp, Phase::ComparingStage);
     }
@@ -2460,7 +2581,7 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
         r = prepare_transfer(p, request, source, target, protect_target, *plan);
         if (!r.ok || r.skipped) { plan.reset(); return r; }
     }
-    r = plan_capacity(p, *plan, request.operation == Operation::Move);
+    r = plan_capacity(p, *plan, source.path, request.operation == Operation::Move);
     if (r.ok) r = execute_transfer(p, request, source, target, *plan);
     return r;
 }

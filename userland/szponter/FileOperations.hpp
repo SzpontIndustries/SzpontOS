@@ -149,6 +149,9 @@ struct Progress {
     std::atomic<size_t> nodes{}, free_nodes{};
     std::atomic<bool> nodes_known{}, blocks_known{};
     Capacity capacity{}; // Worker snapshot for the final report.
+    // Worker-only, reset for each staging tree. Byte progress stays logical.
+    size_t sparse_block{};
+    bool staged_holes{};
     size_t count{};
     std::atomic<bool> stop{};
     std::atomic<Decision> decision{Decision::Waiting};
