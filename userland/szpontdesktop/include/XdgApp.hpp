@@ -87,7 +87,8 @@ struct XdgApp {
     // callers can revalidate files and cancel between launches.
     size_t document_batch_size() const;
     enum class LaunchMode { Inherit, Detached };
-    enum class Receiver { External, Editor, Viewer };
+    // Nano needs a resolved target snapshot too, but cannot read an envelope.
+    enum class Receiver { External, Editor, Viewer, Nano };
     Receiver document_receiver() const;
     // Position syntax is independent of the versioned DocumentLaunch protocol.
     enum class PositionFormat { Unsupported, SzpontEdit, Nano };

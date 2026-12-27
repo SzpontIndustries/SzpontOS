@@ -444,6 +444,7 @@ struct Batch {
     const Handler *handler;
     std::vector<OpenDocument> documents;
     size_t handed_off{};
+    bool rejected{};
 
     int validate(size_t start, size_t count, Mode mode, std::vector<DocumentLaunch::File> *files = nullptr,
                  size_t *rejected = nullptr) const {
@@ -779,7 +780,6 @@ int main(int argc, char **argv) {
                         printable(handler.app.id).c_str());
                 return AssociationError;
             }
-            if (format == XdgApp::PositionFormat::Nano && !doc.require_utf8()) return doc.invalid();
         }
         if (options.remember) choices[doc.mime] = handler.app.id;
         const auto limit = mode == Mode::Reset ? documents.size() : handler.app.document_batch_size();
@@ -791,6 +791,21 @@ int main(int argc, char **argv) {
     }
     if (mode == Mode::Reset) return publish(batches, mode, choices, versions);
     if (batches.empty()) return finish(options, batches, 0, review.failure);
+    // Check every selected nano operand before publishing any defaults or
+    // starting the first group. Keep rejected groups pending for --remaining0.
+    int rejection = 0;
+    for (auto &batch : batches) {
+        if (batch.handler->app.document_receiver() != XdgApp::Receiver::Nano) continue;
+        const auto &doc = batch.documents.front(); // nano.desktop takes one %f
+        if (doc.require_utf8()) continue;
+        batch.rejected = true;
+        rejection = errno == ECANCELED ? doc.invalid() : DocumentError;
+    }
+    if (rejection) {
+        if (!options.review || std::all_of(batches.begin(), batches.end(), [](const Batch &b) { return b.rejected; }))
+            return finish(options, batches, 0, rejection);
+        review.failure = rejection;
+    }
     // Check the same DISPLAY and XAUTHORITY that execvp will inherit. A stale
     // DISPLAY would otherwise only fail after the exec status pipe closed.
     const char *display = getenv("DISPLAY");
@@ -806,13 +821,14 @@ int main(int argc, char **argv) {
     XCloseDisplay(connection);
     const auto terminal = DesktopConfig::load().terminal;
     if (options.remember) {
-        if (int error = publish(batches, mode, choices, versions)) return error;
+        if (int error = publish(batches, mode, choices, versions)) return finish(options, batches, 0, error);
     } else if (batches.size() > 1 && !options.folder && !options.review) {
         // Reject a stale selection before launching the first group.
-        if (int error = validate_selection(batches, mode)) return error;
+        if (int error = validate_selection(batches, mode)) return finish(options, batches, 0, error);
     }
     size_t launched = 0;
     for (auto &batch : batches) {
+        if (batch.rejected) continue;
         const auto &app = batch.handler->app;
         size_t limit = batch.documents.size();
         while (batch.handed_off < batch.documents.size()) {
@@ -841,12 +857,14 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (errno == E2BIG && files.size() > 1) { limit = count / 2; continue; }
-                if (errno == ECANCELED && files.front().line && app.document_receiver() == XdgApp::Receiver::External) {
-                    batch.documents[start].fail("document or parent directory changed before launching nano");
-                    error = batch.documents[start].invalid();
+                const int issue = errno;
+                if ((issue == ECANCELED || issue == EILSEQ) && app.document_receiver() == XdgApp::Receiver::Nano) {
+                    // XdgApp already reported the path and the specific reason.
+                    error = issue == ECANCELED ? batch.documents[start].invalid() : DocumentError;
+                    if (options.review) { review.failure = error; break; }
                 } else {
                     fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
-                            app.id.c_str(), files.front().path.c_str(), strerror(errno));
+                            app.id.c_str(), files.front().path.c_str(), strerror(issue));
                     error = LaunchError;
                 }
             }
