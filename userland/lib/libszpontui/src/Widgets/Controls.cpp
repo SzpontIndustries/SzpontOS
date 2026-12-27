@@ -496,8 +496,19 @@ struct PickerViewProfile {
     std::string directory = ProfileIO::profile_directory();
     std::string name;
     const std::string location_key;
-    Fields base;
-    Fields dirty;
+    // Only advance fields written by this dialog. Reading another writer's
+    // location during a sort edit doesn't mean we visited that location.
+    Fields base, dirty;
+    std::map<std::string, std::optional<std::string>> conflicts;
+    bool legacy{};
+    struct Publication {
+        file_version_t parent{}, original{}, staged{};
+        std::string temp;
+        Fields edits;
+        bool installed{};
+    } publication;
+
+    bool pending() const { return !dirty.empty() || !publication.edits.empty(); }
 
     PickerViewProfile(bool save, const std::string &app)
         : name(save ? "file-picker-save" : "file-picker-open"),
@@ -535,6 +546,7 @@ void load_picker_view_profile(PickerViewProfile &profile) {
     ProfileRead state;
     profile.base = ProfileIO::read_profile<ProfileIO::Entries>(profile.name, {}, read_picker_fields, &state);
     if (state != ProfileRead::Missing) return;
+    profile.legacy = true;
 
     // A legacy filter index has no associated collection of extensions.
     auto legacy = ProfileIO::read_profile<ProfileIO::Entries>("file-picker-view", {}, read_picker_fields);
@@ -548,43 +560,173 @@ void load_picker_view_profile(PickerViewProfile &profile) {
     if (profile.name == "file-picker-open") inherit("recursive", 1);
 }
 
-void save_picker_view_profile(PickerViewProfile &profile, ProfileIO::Entries &changes) {
-    // The sparse keys are the change mask. Keep failed edits for the next
-    // submission, but drop coalesced edits that returned to our baseline.
-    for (auto &[key, value] : changes) {
-        auto old = profile.base.find(key);
-        // A visit is a new use even if another instance changed our baseline.
-        if (key.compare(0, 9, "location.") && old != profile.base.end() && old->second == value) profile.dirty.erase(key);
-        else profile.dirty[key] = std::move(value);
-    }
-    if (profile.dirty.empty()) return;
-    for (int attempt = 0; attempt < 4 && profile.attached(); ++attempt) {
-        ProfileIO::Entries merged;
-        std::string error;
-        auto result = ProfileIO::update_profile(profile.name, merged, read_picker_fields,
-            [&](ProfileIO::Entries &current) {
-                // Only seed a missing file; another picker may have migrated it first.
-                merged = current.empty() ? profile.base : std::move(current);
-                for (const auto &[key, value] : profile.dirty) merged[key] = value;
-                return ProfileSave::Saved;
-            }, [&](FILE *stream) {
-                size_t bytes = 0;
-                for (const auto &[key, value] : merged) {
-                    // Never publish a file outside read_ini's limits.
-                    size_t length = key.size() + value.size() + 2;
-                    bytes += length;
-                    if (length > 2047 || bytes > 32768 ||
-                        fprintf(stream, "%s=%s\n", key.c_str(), value.c_str()) < 0) return false;
-                }
-                return true;
-            }, error);
-        if (result == ProfileSave::Conflict) continue;
-        if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-            profile.base = std::move(merged);
-            profile.dirty.clear();
+struct PickerSaveResult {
+    ProfileSave state;
+    int error{};
+};
+
+bool picker_revision(const file_version_t &a, const file_version_t &b) {
+    return PickerIdentity::same(a, b) && a.changes == b.changes;
+}
+
+void advance_picker_fields(PickerViewProfile &profile, ProfileIO::Entries &fields) {
+    for (const auto &entry : fields) profile.base.erase(entry.first);
+    profile.base.merge(fields);
+    profile.legacy = false;
+}
+
+// Called with the ProfileIO writer lock held. Never replay a rename just
+// because its return value or the following directory barrier was lost.
+PickerSaveResult reconcile_picker(PickerViewProfile &profile, const file_version_t &current) {
+    auto &p = profile.publication;
+    const auto uncertain = p.installed ? ProfileSave::PublishedUnsynced : ProfileSave::Indeterminate;
+    file_version_t parent{};
+    if (szpont_lversion(profile.directory.c_str(), &parent)) return {uncertain, errno};
+    if (!PickerIdentity::same(parent, p.parent)) return {ProfileSave::Conflict};
+    if (!picker_revision(current, p.staged)) {
+        if (p.installed) {
+            // Superseded. Its edits must never be replayed against the successor.
+            advance_picker_fields(profile, p.edits);
+            return {ProfileSave::Conflict};
         }
-        return;
+        // Only an intact staging name proves the rename didn't consume it.
+        file_version_t stage{};
+        auto epoch = szpont_tree_epoch();
+        if (szpont_lversion(p.temp.c_str(), &stage)) {
+            if (errno != ENOENT || picker_revision(current, p.original)) return {uncertain, errno};
+            // A third revision won. Reconcile individual fields on retry:
+            // matching values are already applied, stale visits lose.
+            profile.dirty.merge(p.edits);
+            p.edits.clear();
+            return {ProfileSave::Conflict};
+        }
+        if (!picker_revision(stage, p.staged) || !profile.attached()) return {ProfileSave::Conflict};
+        if (szpont_publish_sibling(p.temp.c_str(), nullptr, &stage, nullptr, &parent, epoch))
+            return {uncertain, errno};
+        profile.dirty.merge(p.edits); // later edits win
+        p.edits.clear();
+        return {picker_revision(current, p.original) ? ProfileSave::Saved : ProfileSave::Conflict};
     }
+    p.installed = true;
+    auto path = profile.directory + "/" + profile.name + ".conf";
+    int fd = open(profile.directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return {ProfileSave::PublishedUnsynced, errno};
+    auto verify = [&]() {
+        file_version_t opened{}, named{}, target{};
+        if (fversion(fd, &opened) || szpont_lversion(profile.directory.c_str(), &named) ||
+            szpont_lversion(path.c_str(), &target)) return errno;
+        return PickerIdentity::same(opened, p.parent) && PickerIdentity::same(named, p.parent) &&
+               picker_revision(target, p.staged) && profile.account == geteuid() ? 0 : EAGAIN;
+    };
+    int error = verify();
+    if (!error && fsync(fd)) error = errno;
+    if (!error) error = verify();
+    if (close(fd) && !error) error = errno;
+    if (error) return {error == EAGAIN ? ProfileSave::Conflict : ProfileSave::PublishedUnsynced, error};
+    advance_picker_fields(profile, p.edits);
+    return {ProfileSave::Saved};
+}
+
+PickerSaveResult save_picker_view_profile(PickerViewProfile &profile, bool retry) {
+    if (!profile.attached()) return {ProfileSave::Failed, EACCES};
+    auto &p = profile.publication;
+    ProfileIO::ProfileFile file(profile.name);
+    ProfileIO::Entries current;
+    file_version_t version{};
+    auto state = file.open_locked(true);
+    if (state == ProfileRead::Loaded) state = file.snapshot([&](int fd, const std::string &) {
+        return !fversion(fd, &version) && read_picker_fields(fd, current);
+    });
+    if (state == ProfileRead::Conflict) return {ProfileSave::Conflict};
+    if (state == ProfileRead::Unreadable)
+        return {p.edits.empty() ? ProfileSave::Failed : p.installed ? ProfileSave::PublishedUnsynced :
+                ProfileSave::Indeterminate, errno == ENOSPC ? ENOSPC : EIO};
+    if (!profile.attached()) return {ProfileSave::Failed, EACCES};
+    if (!p.edits.empty()) {
+        auto result = reconcile_picker(profile, version);
+        if (result.state != ProfileSave::Saved) return result;
+    }
+
+    bool conflict = false;
+    ProfileIO::Entries edits;
+    for (auto it = profile.dirty.begin(); it != profile.dirty.end();) {
+        const auto &[key, value] = *it;
+        auto old = profile.base.find(key), now = current.find(key);
+        bool position = !key.compare(0, 9, "location.") && key.find(".filter:") == key.npos;
+        bool changed = now == current.end() ? old != profile.base.end() && !profile.legacy :
+                       old == profile.base.end() || now->second != old->second;
+        if (now != current.end() && now->second == value) {
+            profile.base[key] = value;
+            profile.conflicts.erase(key);
+            it = profile.dirty.erase(it);
+            continue;
+        }
+        if (changed) {
+            if (position) {
+                conflict = true;
+                it = profile.dirty.erase(it); // never restore a stale visit
+                continue;
+            }
+            // F5 only resolves a conflict the user has already seen. A
+            // further change since that notification needs another review.
+            std::optional<std::string> observed;
+            if (now != current.end()) observed = now->second;
+            auto prior = profile.conflicts.find(key);
+            if (!retry || prior == profile.conflicts.end() || prior->second != observed) {
+                profile.conflicts[key] = std::move(observed);
+                conflict = true;
+                ++it;
+                continue;
+            }
+        }
+        edits.insert(*it++);
+    }
+    if (edits.empty()) return {conflict ? ProfileSave::Conflict : ProfileSave::Saved};
+    if (state == ProfileRead::Missing && profile.legacy) current = profile.base;
+    for (const auto &[key, value] : edits) current[key] = value;
+    p.original = version;
+    if (szpont_lversion(profile.directory.c_str(), &p.parent)) return {ProfileSave::Failed, errno};
+    std::string message;
+    int write_error = 0;
+    auto result = file.publish([&](FILE *stream) {
+        size_t bytes = 0;
+        for (const auto &[key, value] : current) {
+            size_t length = key.size() + value.size() + 2;
+            bytes += length;
+            if (length > 2047 || bytes > 32768) { write_error = EFBIG; return false; }
+            if (fprintf(stream, "%s=%s\n", key.c_str(), value.c_str()) < 0) {
+                write_error = errno;
+                return false;
+            }
+        }
+        // Preserve the stream error before ProfileIO's guarded cleanup can
+        // replace errno with the result of a staging-name lookup.
+        if (fflush(stream)) { write_error = errno; return false; }
+        return true;
+    }, [&](const std::string &path, int fd) {
+        file_version_t parent{};
+        return profile.attached() && path == profile.directory + "/" + profile.name + ".conf" &&
+               !szpont_lversion(profile.directory.c_str(), &parent) && PickerIdentity::same(parent, p.parent) &&
+               !fversion(fd, &p.staged) && p.staged.filesystem;
+    }, message, [&](int fd, const std::string &temp) {
+        p.temp = temp;
+        ProfileIO::Entries actual;
+        return read_picker_fields(fd, actual) && actual == current;
+    });
+    int error = write_error ? write_error : errno;
+    if (result == ProfileSave::Failed) return {result, error == ENOENT || !error ? EIO : error};
+    if (result == ProfileSave::Conflict) return {result};
+    for (const auto &entry : edits) {
+        profile.dirty.erase(entry.first);
+        profile.conflicts.erase(entry.first);
+    }
+    if (result == ProfileSave::Saved) {
+        advance_picker_fields(profile, edits);
+        return {conflict ? ProfileSave::Conflict : result};
+    }
+    p.installed = result == ProfileSave::PublishedUnsynced;
+    p.edits.swap(edits);
+    return {result, error == ENOSPC ? ENOSPC : EIO};
 }
 
 struct RecentDocument {
@@ -951,6 +1093,8 @@ struct PickerIO {
     std::list<RecentEdit> recent_pending;
     bool recent_error{};
     ProfileIO::Entries view_pending, view_ready;
+    std::optional<PickerSaveResult> view_result;
+    bool view_retry{};
     std::map<std::string, PickerPosition> positions;
     PickerSnapshot discarded;
     bool stopping{};
@@ -977,6 +1121,10 @@ struct PickerIO {
             error = pthread_create(&thread, &attr, [](void *arg) -> void * {
                 std::unique_ptr<std::shared_ptr<PickerIO>> owner(static_cast<std::shared_ptr<PickerIO> *>(arg));
                 (*owner)->run();
+                owner.reset();
+                pthread_mutex_lock(&drain_lock);
+                if (!--draining) pthread_cond_signal(&drained);
+                pthread_mutex_unlock(&drain_lock);
                 return nullptr;
             }, owner);
             if (error) delete owner;
@@ -985,8 +1133,30 @@ struct PickerIO {
         return error;
     }
 
+    // Closing a picker must not block X11 on a filesystem lock. Only normal
+    // process exit waits for detached workers already draining closed pickers.
+    inline static pthread_mutex_t drain_lock = PTHREAD_MUTEX_INITIALIZER;
+    inline static pthread_cond_t drained = PTHREAD_COND_INITIALIZER;
+    inline static unsigned draining{};
+    inline static pid_t drain_pid{};
+
+    static void finish_drains() {
+        if (drain_pid != getpid()) return;
+        pthread_mutex_lock(&drain_lock);
+        while (draining) pthread_cond_wait(&drained, &drain_lock);
+        pthread_mutex_unlock(&drain_lock);
+    }
+
     void stop() {
         ++generation;
+        pthread_mutex_lock(&drain_lock);
+        if (drain_pid != getpid()) {
+            draining = 0;
+            drain_pid = getpid();
+            std::atexit(finish_drains);
+        }
+        ++draining;
+        pthread_mutex_unlock(&drain_lock);
         pthread_mutex_lock(&mutex);
         stopping = true;
         pthread_cond_signal(&wake);
@@ -1043,13 +1213,22 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
-    std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, ProfileIO::Entries &view) {
+    void retry_view() {
+        pthread_mutex_lock(&mutex);
+        view_retry = true;
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, ProfileIO::Entries &view,
+                              std::optional<PickerSaveResult> &result) {
         eventfd_t count;
         while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
         pthread_mutex_lock(&mutex);
         auto job = std::move(ready);
         bookmarks = std::move(bookmark_ready);
         view.swap(view_ready);
+        result.swap(view_result);
         pthread_mutex_unlock(&mutex);
         return job;
     }
@@ -1077,9 +1256,12 @@ struct PickerIO {
         for (;;) {
             ProfileIO::Entries changes;
             pthread_mutex_lock(&mutex);
-            while (!pending && !bookmark_pending && recent_pending.empty() && !retired && view_pending.empty() && positions.empty() && !stopping)
+            while (!pending && !bookmark_pending && recent_pending.empty() && !retired && view_pending.empty() &&
+                   positions.empty() && !view_retry && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
+            bool retry = view_retry;
+            view_retry = false;
             changes.swap(view_pending);
             auto locations = std::move(positions);
             auto old = std::move(retired);
@@ -1092,18 +1274,31 @@ struct PickerIO {
                 try { recent_error = account != geteuid() || !profile.attached() || !recent.apply(recent_name); }
                 catch (const std::bad_alloc &) { recent_error = true; }
             }
-            if (!locations.empty() || !changes.empty() || (done && !profile.dirty.empty())) {
+            if (!locations.empty() || !changes.empty() || retry || (done && profile.pending())) {
+                PickerSaveResult result{ProfileSave::Saved};
                 try {
+                    for (const auto &entry : changes) profile.dirty.erase(entry.first);
+                    profile.dirty.merge(changes);
                     for (auto &[key, pos] : locations) {
+                        profile.dirty.erase(key);
                         if (!profile.attached() || check_folder(pos.directory, pos.folder)) continue;
                         pos.directory = PickerLocations::directory(pos.directory);
                         if (pos.directory.empty()) continue;
                         auto value = pos.encode();
-                        if (key.size() + value.size() + 2 <= 2047) changes[key] = std::move(value);
+                        if (key.size() + value.size() + 2 <= 2047) profile.dirty[key] = std::move(value);
                     }
-                    save_picker_view_profile(profile, changes);
-                }
-                catch (const std::bad_alloc &) { /* Preferences are best effort. */ }
+                    // A final visit can arrive in the stop batch itself. Give
+                    // transient failures a bounded retry even in that case.
+                    for (int attempt = 0; profile.pending(); ++attempt) {
+                        result = save_picker_view_profile(profile, retry);
+                        if (!done || attempt == 2 || result.error == EACCES) break;
+                    }
+                } catch (const std::bad_alloc &) { result = {ProfileSave::Failed, ENOMEM}; }
+                pthread_mutex_lock(&mutex);
+                bool notify = !stopping;
+                if (notify) view_result = result;
+                pthread_mutex_unlock(&mutex);
+                if (notify) while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
             }
             if (bookmarks && (!done || bookmarks->operation != BookmarkJob::Operation::Load)) {
                 try {
@@ -1700,6 +1895,7 @@ bool FilePicker::Filter::matches_extension(std::string_view folded_name) const {
 template<class Control>
 struct FilePicker::NavigationInput : Control {
     void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_F5) return;
         if (event.modifiers().alt && (event.keysym() == XK_Left || event.keysym() == XK_Right ||
             event.keysym() == XK_Up || event.keysym() == XK_Home)) return;
         Control::on_key_down(event);
@@ -1762,6 +1958,7 @@ struct FilePicker::Content : Widget {
     std::vector<std::string> filter_ids;
     std::string filter_key;
     std::set<std::string> edited_fields;
+    std::string view_error;
     std::string directory;
     std::string status;
     std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
@@ -3146,7 +3343,24 @@ struct FilePicker::Content : Widget {
         if (!io) return;
         std::unique_ptr<BookmarkJob> marks;
         ProfileIO::Entries view;
-        auto job = io->take(marks, view);
+        std::optional<PickerSaveResult> result;
+        auto job = io->take(marks, view, result);
+        if (result) {
+            switch (result->state) {
+                case ProfileSave::Saved: view_error.clear(); break;
+                case ProfileSave::PublishedUnsynced: view_error = "Settings sync failed"; break;
+                case ProfileSave::Indeterminate: view_error = "Settings save uncertain"; break;
+                case ProfileSave::Conflict: view_error = "Settings changed elsewhere"; break;
+                case ProfileSave::Failed: view_error = "Settings not saved"; break;
+            }
+            if (!view_error.empty()) {
+                if (result->error == ENOSPC) view_error += ": disk full";
+                else if (result->error == EIO) view_error += ": I/O error";
+                else if (result->error) view_error += std::string(": ") + std::strerror(result->error);
+                view_error += " · F5 retry";
+            }
+            update();
+        }
         if (!view.empty()) restore_view(view);
         if (marks) receive_bookmarks(*marks);
         if (!job) return;
@@ -3359,6 +3573,8 @@ struct FilePicker::Content : Widget {
             }
             files->snapshot.folder = job->snapshot.folder;
             files->snapshot.rows.swap(job->snapshot.rows);
+            if (!refreshing && job->action != Action::Initial && !io->profile.location_key.empty())
+                io->remember_position(active_filter, {directory, files->snapshot.folder, {}, {}});
             recent->set_enabled(true);
             if (refreshing && tree_search() && !filter_pending) project_current(true);
             else if (refreshing && !job->recursive && job->revision == revision) publish_filter(*job);
@@ -3466,6 +3682,11 @@ struct FilePicker::Content : Widget {
         }
         Rect message{ui_px(148), height() - ui_px(44), width() - ui_px(356), ui_px(36)};
         painter.push_clip(message);
+        if (!view_error.empty()) {
+            message.height /= 2;
+            painter.draw_text(message, view_error, theme.caption_font(), theme.danger());
+            message.y += message.height;
+        }
         painter.draw_text(message,
                           !status.empty() ? status : !showing_recent && !bookmark_error.empty() ? bookmark_error : search_info,
                           theme.caption_font(), status.empty() && bookmark_error.empty() ? theme.text_secondary() : theme.danger());
@@ -3573,6 +3794,11 @@ bool FilePicker::begin_rename() {
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_F5 && content_->io && !content_->view_error.empty()) {
+        content_->io->retry_view();
+        event.accept();
+        return;
+    }
     if (event.keysym() == XK_F2) {
         begin_rename();
         event.accept();
