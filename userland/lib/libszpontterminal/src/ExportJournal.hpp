@@ -1,0 +1,205 @@
+#pragma once
+
+#include <cerrno>
+#include <cstddef>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <memory>
+#include <string>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace SzpontTerminal {
+
+// One private manifest per random staging name. The lock belongs to the
+// directory, not the manifest inode (which changes on every checkpoint).
+class ExportJournal {
+    struct File {
+        int fd{-1};
+        ~File() { if (fd >= 0) close(fd); }
+    } directory_, lock_;
+    std::string root_;
+
+    static bool version_equal(const file_version_t &a, const file_version_t &b) {
+        return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode &&
+               a.generation == b.generation && a.changes == b.changes;
+    }
+
+    static int private_file(int fd, bool directory = false) {
+        struct stat st{};
+        if (fd < 0 || fstat(fd, &st)) return errno;
+        if (st.st_uid != geteuid() || (st.st_mode & 07777) != (directory ? 0700 : 0600)) return EACCES;
+        return (directory ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode) && st.st_nlink == 1) ? 0 : EACCES;
+    }
+
+    static bool valid_id(const std::string &id) {
+        return id.size() == 12 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
+    }
+
+    int publish(const char *from, const char *to, const file_version_t &source, const file_version_t *old) {
+        for (int i = 0; i < 4; ++i) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t parent{};
+            if (fversion(directory_.fd, &parent)) return errno;
+            if (!szpont_publish_sibling(from, to, &source, old, &parent, epoch)) return 0;
+            if (errno != EAGAIN) return errno;
+        }
+        return EAGAIN;
+    }
+
+public:
+    enum class Outcome : unsigned long { Unpublished, Published, SyncPending, Ambiguous };
+    struct Record {
+        unsigned long magic{0x535A544558500001UL};
+        Outcome outcome{};
+        file_version_t parent{}, staged{}, previous{};
+        unsigned long owner{}, group{}, mode{};
+        char path[256]{};
+        unsigned long checksum{};
+
+        unsigned long digest() const {
+            unsigned long hash = 14695981039346656037UL;
+            auto bytes = reinterpret_cast<const unsigned char *>(this);
+            for (size_t i = 0; i < offsetof(Record, checksum); ++i)
+                hash = (hash ^ bytes[i]) * 1099511628211UL;
+            return hash;
+        }
+    };
+
+    ExportJournal() = default;
+    ExportJournal(const ExportJournal &) = delete;
+    ExportJournal &operator=(const ExportJournal &) = delete;
+
+    int acquire(bool create) {
+        const char *home = getenv("HOME");
+        if (!home || *home != '/') return EINVAL;
+        root_ = std::string(home) + "/.szponterm-exports";
+        if (root_.size() + 32 >= 256) return ENAMETOOLONG;
+        if (create && mkdir(root_.c_str(), 0700) && errno != EEXIST) return errno;
+        constexpr int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+        directory_.fd = open(root_.c_str(), O_RDONLY | O_DIRECTORY | flags);
+        if (int rc = private_file(directory_.fd, true)) return rc;
+        lock_.fd = openat(directory_.fd, ".lock", O_RDWR | flags | (create ? O_CREAT : 0), 0600);
+        if (int rc = private_file(lock_.fd)) return rc;
+        if (flock(lock_.fd, LOCK_EX | LOCK_NB)) return errno;
+        file_version_t held{}, named{};
+        if (fversion(lock_.fd, &held) || szpont_lversion((root_ + "/.lock").c_str(), &named) ||
+            !version_equal(held, named)) return EAGAIN;
+        if (create) {
+            File parent{open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+            if (parent.fd < 0 || fsync(parent.fd)) return errno;
+        }
+        return 0;
+    }
+
+    bool contains(int fd) const {
+        file_version_t a{}, b{};
+        return fversion(fd, &a) || fversion(directory_.fd, &b) ||
+               (a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation);
+    }
+
+    int verify(const std::string &id, const file_version_t &version) const {
+        file_version_t named{}, held{};
+        if (fversion(lock_.fd, &held) || szpont_lversion((root_ + "/.lock").c_str(), &named) ||
+            !version_equal(held, named) || szpont_lversion((root_ + "/" + id).c_str(), &named) ||
+            !version_equal(version, named)) return EAGAIN;
+        return 0;
+    }
+
+    int load(const std::string &id, Record &record, file_version_t &version) {
+        if (!valid_id(id)) return EINVAL;
+        File file{openat(directory_.fd, id.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        if (int rc = private_file(file.fd)) return rc;
+        file_version_t before{};
+        if (fversion(file.fd, &before)) return errno;
+        if (version.filesystem && !version_equal(before, version)) return EAGAIN;
+        struct stat st{};
+        if (fstat(file.fd, &st) || st.st_size != sizeof(record)) return EINVAL;
+        for (size_t pos = 0; pos < sizeof(record);) {
+            auto n = read(file.fd, reinterpret_cast<char *>(&record) + pos, sizeof(record) - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return n ? errno : EIO;
+            pos += n;
+        }
+        file_version_t named{};
+        if (szpont_lversion((root_ + "/" + id).c_str(), &named) || !version_equal(before, named)) return EAGAIN;
+        if (record.magic != Record{}.magic || record.checksum != record.digest() ||
+            record.outcome > Outcome::Ambiguous || !record.staged.filesystem || !record.parent.filesystem ||
+            record.path[0] != '/' || record.path[255]) return EINVAL;
+        std::string path(record.path);
+        if (path.back() == '/' || path.find("//") != std::string::npos ||
+            (path + "/").find("/../") != std::string::npos || (path + "/").find("/./") != std::string::npos ||
+            path.substr(path.rfind('/') + 1) == ".szponterm-" + id) return EINVAL;
+        version = before;
+        return 0;
+    }
+
+    int next(std::string &cursor, Record &record, file_version_t &version) {
+        int fd = openat(directory_.fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) return errno;
+        std::unique_ptr<DIR, decltype(&closedir)> entries(fdopendir(fd), closedir);
+        if (!entries) { close(fd); return ENOMEM; }
+        std::string best;
+        int error = ENOENT;
+        for (;;) {
+            errno = 0;
+            auto *entry = readdir(entries.get());
+            if (!entry) { if (errno) return errno; break; }
+            std::string id(entry->d_name);
+            if (!valid_id(id)) continue;
+            // Cycle through records even if an earlier conflict is deferred.
+            if (!best.empty()) {
+                bool wraps = id <= cursor, best_wraps = best <= cursor;
+                if (wraps != best_wraps ? wraps : id >= best) continue;
+            }
+            Record candidate{};
+            file_version_t token{};
+            if (int rc = load(id, candidate, token)) { error = rc; continue; }
+            best = id;
+            record = candidate;
+            version = token;
+        }
+        if (best.empty()) return error;
+        cursor = best;
+        return 0;
+    }
+
+    int store(const std::string &id, Record record, file_version_t &version) {
+        if (!valid_id(id)) return EINVAL;
+        std::string path = root_ + "/" + id, tmp = path + ".new";
+        File file{openat(directory_.fd, (id + ".new").c_str(),
+                         O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
+        if (int rc = private_file(file.fd)) return rc;
+        record.checksum = record.digest();
+        int rc = 0;
+        for (size_t pos = 0; pos < sizeof(record);) {
+            auto n = write(file.fd, reinterpret_cast<const char *>(&record) + pos, sizeof(record) - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { rc = n ? errno : EIO; break; }
+            pos += n;
+        }
+        file_version_t source{};
+        if (!rc && fsync(file.fd)) rc = errno;
+        if (fversion(file.fd, &source)) return errno;
+        if (!rc) rc = publish(tmp.c_str(), path.c_str(), source, version.filesystem ? &version : nullptr);
+        if (rc) {
+            publish(tmp.c_str(), nullptr, source, nullptr);
+            return rc;
+        }
+        version = source;
+        return sync();
+    }
+
+    int sync() const { return fsync(directory_.fd) ? errno : 0; }
+
+    int erase(const std::string &id, const file_version_t &version) {
+        if (!valid_id(id) || !version.filesystem) return EINVAL;
+        if (int rc = publish((root_ + "/" + id).c_str(), nullptr, version, nullptr)) return rc;
+        return sync();
+    }
+};
+
+} // namespace SzpontTerminal

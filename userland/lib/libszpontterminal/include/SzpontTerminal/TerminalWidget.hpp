@@ -100,6 +100,8 @@ private:
     void start_export(std::shared_ptr<ExportJob> job);
     void confirm_export();
     void review_export();
+    void find_export(bool startup);
+    std::string export_cursor_;
     void focus_input();
     void show_notice(std::string message);
     std::shared_ptr<SzpontUI::FilePicker> export_picker_;

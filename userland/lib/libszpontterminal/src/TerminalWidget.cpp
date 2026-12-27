@@ -1,4 +1,5 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
+#include "ExportJournal.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
@@ -180,15 +181,17 @@ struct TerminalWidget::ExportJob {
     std::weak_ptr<TerminalSession> session;
     std::string text;
     FilePicker::SaveTarget target;
-    enum class Outcome { Unpublished, Published, SyncPending, Ambiguous };
+    using Outcome = ExportJournal::Outcome;
+    enum class Action { Save, Discover, Review, Resume, Forget };
+    Action action{Action::Save};
     Outcome outcome{Outcome::Unpublished};
-    std::string folder, temp;
-    file_version_t staged{};
+    std::string folder, temp, id;
+    file_version_t staged{}, manifest{};
     struct stat selected{};
     pthread_t thread{};
     std::atomic<bool> done{}, cancelled{};
     bool running{}, confirmed{}, sync_failed{};
-    int error{}, publication_error{};
+    int error{};
 
     ~ExportJob() { if (running) pthread_join(thread, nullptr); }
 
@@ -265,53 +268,135 @@ struct TerminalWidget::ExportJob {
         return same_object(a, b) && a.changes == b.changes;
     }
 
-    // Only an unchanged pair of names proves a failed rename. Once publication
-    // is known, even a later reversal must never authorize staging cleanup.
-    int inspect(int directory, bool cleanup) {
+    ExportJournal::Record record() const {
+        ExportJournal::Record r{};
+        r.parent = target.parent;
+        r.staged = staged;
+        r.outcome = outcome;
+        if (target.version) {
+            r.previous = *target.version;
+            r.owner = selected.st_uid;
+            r.group = selected.st_gid;
+            r.mode = selected.st_mode;
+        }
+        std::memcpy(r.path, target.path.c_str(), target.path.size() + 1);
+        return r;
+    }
+
+    void restore(const ExportJournal::Record &r) {
+        target.path = r.path;
+        target.parent = r.parent;
+        if (r.previous.filesystem) {
+            target.version = r.previous;
+            selected.st_uid = r.owner;
+            selected.st_gid = r.group;
+            selected.st_mode = r.mode;
+            selected.st_nlink = 1;
+            confirmed = true;
+        }
+        auto prefix = target.path.substr(0, target.path.rfind('/') + 1);
+        temp = prefix + ".szponterm-" + id;
+        folder = prefix.size() == 1 ? prefix : prefix.substr(0, prefix.size() - 1);
+        staged = r.staged;
+        outcome = r.outcome;
+    }
+
+    // A crash can leave the prepared checkpoint on either side of rename.
+    // Only the exact original pair may be published, never a reversed rename.
+    int inspect(int directory) {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
             file_version_t pinned{}, parent{}, document{}, source{};
             if (fversion(directory, &pinned) || szpont_lversion(folder.c_str(), &parent)) return errno;
-            if (!same_object(target.parent, pinned) || !same_object(pinned, parent)) return EAGAIN;
+            if (!same_object(target.parent, pinned) || !matches(pinned, parent)) return EAGAIN;
             bool exists = !szpont_lversion(target.path.c_str(), &document);
             if (!exists && errno != ENOENT) return errno;
             bool temporary = !szpont_lversion(temp.c_str(), &source);
             if (!temporary && errno != ENOENT) return errno;
             if (epoch != szpont_tree_epoch()) continue;
             if (exists && matches(staged, document) && !temporary) {
+                if (outcome == Outcome::SyncPending || outcome == Outcome::Published) {
+                    if (!matches(target.parent, pinned)) return EAGAIN;
+                } else {
+                    // Same-directory rename advances the parent once. The
+                    // initramfs replacement also counts unlinking the victim.
+                    auto delta = pinned.changes - target.parent.changes;
+                    if (delta != 1 && !(target.version && delta == 2)) return EAGAIN;
+                }
+                target.parent = pinned;
                 outcome = Outcome::SyncPending;
                 return 0;
             }
             bool original = target.version ? exists && matches(*target.version, document) : !exists;
-            if (outcome != Outcome::Ambiguous || !original || !temporary || !matches(staged, source))
+            if (outcome == Outcome::SyncPending || outcome == Outcome::Published ||
+                !matches(target.parent, pinned) || !original || !temporary || !matches(staged, source))
                 return EAGAIN;
-            if (cleanup && szpont_publish_sibling(temp.c_str(), nullptr, &staged, nullptr, &pinned, epoch)) {
-                if (errno == EAGAIN) continue;
-                return errno;
-            }
             outcome = Outcome::Unpublished;
             return 0;
         }
         return EAGAIN;
     }
 
-    int synchronize(int directory) {
-        if (int cause = inspect(directory, false)) return cause;
+    int synchronize(int directory, ExportJournal &journal) {
+        if (int cause = inspect(directory)) return cause;
         int result = fsync(directory) ? errno : 0;
-        if (int cause = inspect(directory, false)) return cause;
-        if (!result) outcome = Outcome::Published;
-        return result;
+        if (int cause = inspect(directory)) return cause;
+        if (result) return result;
+        outcome = Outcome::Published;
+        return journal.erase(id, manifest);
+    }
+
+    int publish(int directory, ExportJournal &journal) {
+        if (fsync(directory)) return errno;
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            if (int rc = journal.verify(id, manifest)) return rc;
+            if (int rc = check_destination(directory, target.path.c_str() + target.path.rfind('/') + 1)) return rc;
+            if (cancelled) return ECANCELED;
+            outcome = Outcome::Ambiguous;
+            int failure = szpont_publish_sibling(temp.c_str(), target.path.c_str(), &staged,
+                target.version ? &*target.version : nullptr, &target.parent, epoch) ? errno : 0;
+            if (int rc = inspect(directory)) return rc;
+            if (outcome == Outcome::SyncPending) {
+                // Even if checkpointing fails, the prepared record and the
+                // two names prove publication. Always try the directory sync.
+                journal.store(id, record(), manifest);
+                return synchronize(directory, journal);
+            }
+            if (!failure) return EAGAIN;
+            if (failure != EAGAIN || epoch == szpont_tree_epoch()) return failure;
+        }
+        return EAGAIN;
     }
 
     int recover() {
+        ExportJournal journal;
+        if (int rc = journal.acquire(false)) return rc;
+        ExportJournal::Record r{};
+        bool scan = action == Action::Discover || (action == Action::Review && !manifest.filesystem);
+        if (scan) {
+            if (int rc = journal.next(id, r, manifest)) return rc;
+            if (action == Action::Discover) return 0;
+        } else {
+            // Never act on a stale dialog after another instance resolved it.
+            if (int rc = journal.load(id, r, manifest)) {
+                if (rc == ENOENT || rc == EAGAIN) manifest = {};
+                return rc;
+            }
+            if (action == Action::Forget) return journal.erase(id, manifest);
+        }
+        // Keep a previously observed publication and its exact directory
+        // revision even if the durable record predates the rename.
+        if (outcome != Outcome::SyncPending) restore(r);
         int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (directory < 0) return errno;
         DirectoryGuard guard{directory};
-        if (outcome == Outcome::Ambiguous) {
-            if (int cause = inspect(directory, true)) return cause;
-            if (outcome == Outcome::Unpublished) return publication_error;
-        }
-        return synchronize(directory);
+        if (journal.contains(directory)) return EACCES;
+        if (int cause = inspect(directory)) return cause;
+        if (action == Action::Review) return 0;
+        if (int rc = journal.sync()) return rc;
+        if (outcome == Outcome::Unpublished) return publish(directory, journal);
+        return synchronize(directory, journal);
     }
 
     int save() {
@@ -333,6 +418,9 @@ struct TerminalWidget::ExportJob {
         // Return to the UI for consent before creating any staging file.
         if (target.version && !confirmed) return 0;
         if (cancelled) return ECANCELED;
+        ExportJournal journal;
+        if (int rc = journal.acquire(true)) return rc;
+        if (journal.contains(directory)) return EACCES;
         int out = -1;
         for (int attempt = 0; attempt < 16; ++attempt) {
             unsigned char random[12];
@@ -346,30 +434,21 @@ struct TerminalWidget::ExportJob {
             if (errno != EEXIST) return errno;
         }
         if (out < 0) return EEXIST;
-        int result = stage(out, staged);
+        // Capture the directory revision immediately after our exclusive
+        // create, before the potentially long write and read-back.
+        int result = fversion(directory, &target.parent) ? errno : stage(out, staged);
         if (result && !staged.filesystem) fversion(out, &staged);
         if (close(out) && !result) result = errno;
 
-        for (int attempt = 0; !result && attempt < 4; ++attempt) {
-            auto epoch = szpont_tree_epoch();
-            if (fversion(directory, &current)) result = errno;
-            else if (!same_object(target.parent, current)) result = EAGAIN;
-            else result = check_destination(directory, leaf);
-            if (cancelled) result = ECANCELED;
-            if (result) break;
-            if (!szpont_publish_sibling(temp.c_str(), path.c_str(), &staged,
-                    target.version ? &*target.version : nullptr, &current, epoch)) {
-                outcome = Outcome::SyncPending;
-                return synchronize(directory);
-            }
-            publication_error = errno;
-            outcome = Outcome::Ambiguous;
-            bool retry = publication_error == EAGAIN && attempt < 3 && epoch != szpont_tree_epoch();
-            if (int cause = inspect(directory, !retry)) return cause;
-            if (outcome == Outcome::SyncPending) return synchronize(directory);
-            if (!retry) return publication_error;
+        if (!result) {
+            id = temp.substr(temp.size() - 12);
+            if (int rc = journal.store(id, record(), manifest)) return rc;
+            std::string{}.swap(text);
+            if (int rc = inspect(directory)) return rc;
+            if (outcome == Outcome::SyncPending) return synchronize(directory, journal);
+            return publish(directory, journal);
         }
-        // No publication was attempted, or the last one provably failed.
+        // Only incomplete writes are disposable. A checkpoint owns its file.
         for (int attempt = 0; staged.filesystem && attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
             if (fversion(directory, &current) || !same_object(target.parent, current)) break;
@@ -421,6 +500,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
+        add_menu_action("Review unfinished exports…", [this] { find_export(false); });
         replace_dialog_ = std::make_shared<DialogPanel>();
         add_child(replace_dialog_);
         replace_dialog_->on_dismissed.connect([this] { if (is_visible()) focus_input(); });
@@ -853,6 +933,11 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
         }
     });
     state_.displayed_title = session->title();
+    static bool checked_exports = false;
+    if (!checked_exports) {
+        checked_exports = true;
+        find_export(true);
+    }
     title_changed(state_.displayed_title);
     update();
     return true;
@@ -1098,23 +1183,39 @@ void TerminalWidget::confirm_export() {
         });
 }
 
+void TerminalWidget::find_export(bool startup) try {
+    if (mode_ != Mode::Interactive || closing() || starting_) return;
+    if (unresolved_export_) return review_export();
+    if (export_pending()) return show_notice("Export already in progress");
+    auto job = std::make_shared<ExportJob>();
+    job->action = startup ? ExportJob::Action::Discover : ExportJob::Action::Review;
+    job->id = export_cursor_;
+    start_export(std::move(job));
+} catch (const std::bad_alloc &) {
+    show_notice("Not enough memory for export review");
+}
+
 void TerminalWidget::review_export() {
     if (!unresolved_export_ || !is_visible() || !window() || replace_dialog_->is_visible()) return;
     menu_open_ = false;
     if (exporting_) return show_notice("Checking export…");
     cancel_paste();
-    auto job = unresolved_export_;
-    bool ambiguous = job->outcome == ExportJob::Outcome::Ambiguous;
-    std::string detail = job->error == EAGAIN ? "File or folder changed" : std::strerror(job->error);
-    if (ambiguous) detail += ". Dismiss leaves files untouched.";
-    replace_dialog_->present(ambiguous ? "Export publication unknown" : "Export saved; durability unconfirmed",
-        detail + "\n" + job->target.path + (ambiguous ? "\nTemporary: " + job->temp : ""),
-        ambiguous ? "Recheck" : "Retry sync", [this, job] {
-            if (unresolved_export_ == job && !exporting_) start_export(job);
-        }, "Dismiss", [this, job, ambiguous] {
-            if (unresolved_export_ != job || exporting_) return;
-            cancel_export();
-            show_notice(ambiguous ? "Export outcome unknown; files left untouched" : "Warning dismissed; export durability unconfirmed");
+    // Cancel simply defers this record; no PTY or tab owns its lifetime.
+    auto job = std::move(unresolved_export_);
+    bool prepared = job->outcome == ExportJob::Outcome::Unpublished;
+    std::string detail = job->error ? (job->error == EAGAIN ? "File or folder changed" : std::strerror(job->error)) :
+        prepared ? (job->target.version ? "Resume replaces the approved document" : "Resume saves the prepared document") :
+                   "Confirm the saved document without rewriting it";
+    replace_dialog_->present(job->error ? "Unfinished export" : prepared ? "Resume export?" : "Export saved; sync pending",
+        detail + "\n" + job->target.path,
+        job->error ? "Recheck" : prepared ? "Resume" : "Retry sync", [this, job] {
+            if (exporting_) return;
+            job->action = job->error ? ExportJob::Action::Review : ExportJob::Action::Resume;
+            start_export(job);
+        }, "Forget record", [this, job] {
+            if (exporting_) return;
+            job->action = ExportJob::Action::Forget;
+            start_export(job);
         });
 }
 
@@ -1122,7 +1223,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     job->done = false;
     int rc = pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<ExportJob *>(data);
-        try { job.error = job.outcome == ExportJob::Outcome::Unpublished ? job.save() : job.recover(); }
+        try { job.error = job.action == ExportJob::Action::Save ? job.save() : job.recover(); }
         catch (const std::bad_alloc &) { job.error = ENOMEM; }
         job.done.store(true);
         return nullptr;
@@ -1130,7 +1231,8 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     if (rc) return show_notice("Cannot start export worker");
     job->running = true;
     exporting_ = std::move(job);
-    if (unresolved_export_) show_notice("Checking export…");
+    if (exporting_->action != ExportJob::Action::Save && exporting_->action != ExportJob::Action::Discover)
+        show_notice("Checking export…");
     export_timer_ = Application::instance()->set_interval(80, [weak = weak_from_this()] {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         if (!self || !self->exporting_ || !self->exporting_->done.load()) return;
@@ -1139,23 +1241,36 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         auto job = std::move(self->exporting_);
         pthread_join(job->thread, nullptr);
         job->running = false;
-        if (job->outcome == ExportJob::Outcome::Ambiguous || job->outcome == ExportJob::Outcome::SyncPending) {
+        using Action = ExportJob::Action;
+        if (job->action == Action::Discover) {
+            if (!job->error) self->show_notice("Unfinished export: right-click → Review unfinished exports…");
+            return;
+        }
+        if (job->action == Action::Forget) {
+            if (job->error) return self->show_notice("Cannot forget export; review again");
+            return self->show_notice(job->outcome == ExportJob::Outcome::SyncPending ? "Record forgotten; document kept" :
+                                     "Record forgotten; files untouched. Staging path: " + job->temp);
+        }
+        if (job->action != Action::Save && !job->manifest.filesystem) {
+            if (!job->target.path.empty()) return self->show_notice("Export record changed or already resolved; review again");
+            return self->show_notice(job->error == ENOENT ? "No unfinished exports" : "Cannot read export journal; retry");
+        }
+        if (job->manifest.filesystem && job->outcome != ExportJob::Outcome::Published) {
+            self->export_cursor_ = job->id;
             self->unresolved_export_ = std::move(job);
             self->show_notice({});
             return self->review_export();
         }
-        if (self->unresolved_export_ == job) {
-            self->unresolved_export_.reset();
-            if (job->outcome == ExportJob::Outcome::Published)
-                return self->show_notice("Export folder synced: " + job->target.path);
+        if (job->outcome == ExportJob::Outcome::Published) {
+            return self->show_notice((job->error ? "Export synced; journal cleanup failed: " : "Exported UTF-8: ") + job->target.path);
         }
         if (self->closing() || self->state_.session != job->session.lock()) return;
         if (!job->error && job->outcome == ExportJob::Outcome::Unpublished) {
             self->exporting_ = std::move(job);
             return self->confirm_export();
         }
-        if (!job->error) self->show_notice("Exported UTF-8: " + job->target.path);
-        else if (job->error == ECANCELED) self->show_notice("Export cancelled");
+        if (!job->id.empty()) return self->show_notice("Cannot journal export; prepared file kept: " + job->temp);
+        if (job->error == ECANCELED) self->show_notice("Export cancelled");
         else if (job->error == ENOSPC) self->show_notice("Export failed: no space left");
         else if (job->sync_failed) self->show_notice("Export failed: file sync failed");
         else if (job->error == EAGAIN || job->error == EEXIST || job->error == ENOENT ||
