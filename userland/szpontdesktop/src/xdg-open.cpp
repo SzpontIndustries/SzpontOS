@@ -63,15 +63,20 @@ struct Options {
 
     bool parse(int argc, char **argv) {
         if (DocumentLaunch::present(argc, argv)) {
-            // The launcher checksums the action and one absolute document path
-            // together. Never retry a damaged request as ordinary CLI input.
-            if (argc != 4 && argc != 5) return false;
-            const int file = argc - 1;
-            folder = !strcmp(argv[file - 1], DocumentLaunch::containing_folder);
-            if ((!folder && strcmp(argv[file - 1], "--")) ||
-                (argc == 5 && (folder || !position.parse(argv[2]))) ||
-                !DocumentLaunch::decode(argc, argv, file, DocumentLaunch::opener, approved)) return false;
-            operands.push_back(argv[file]);
+            // The envelope binds the mode, operand order and both versions for
+            // every path. Only plain document opens may carry multiple paths.
+            if (argc < 4) return false;
+            int action = 2;
+            if (argv[action][0] == '+') {
+                if (argc != 5 || !position.parse(argv[action])) return false;
+                ++action;
+            }
+            folder = !strcmp(argv[action], DocumentLaunch::containing_folder);
+            const int first = action + 1;
+            if (folder && (position.line || argc - first != 1)) return false;
+            if (!folder && strcmp(argv[action], DocumentLaunch::document_separator)) return false;
+            if (!DocumentLaunch::decode(argc, argv, first, DocumentLaunch::opener, approved)) return false;
+            operands.assign(argv + first, argv + argc);
             return true;
         }
         bool options = true;
@@ -118,6 +123,20 @@ struct Options {
 struct OpenDocument : Document {
     Position position;
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
+
+    bool prepare_approved(const DocumentLaunch::File &file, bool containing_folder) {
+        approved = true;
+        folder = containing_folder;
+        operand = path = file.path;
+        if (path.empty() || path.back() == '/' || path.size() >= 256) return fail("invalid approved path");
+        auto slash = path.rfind('/');
+        // A root-level document has '/' as its parent too.
+        parent = path.substr(0, slash ? slash : 1);
+        version = file.version;
+        directory = file.parent;
+        // probe() compares the canonical path and these approved versions.
+        return probe(mime) && (!mime.empty() || fail("unsupported or unreadable document"));
+    }
 };
 
 struct Handler {
@@ -221,12 +240,16 @@ struct Batch {
     }
 };
 
-int validate_selection(const std::vector<Batch> &batches, Mode mode) {
-    for (const auto &batch : batches)
-        if (int error = batch.validate(0, batch.documents.size(), mode)) return error;
+int current_selection(const std::vector<Batch> &batches) {
     for (const auto &batch : batches)
         for (const auto &doc : batch.documents) if (!doc.current()) return doc.invalid();
     return 0;
+}
+
+int validate_selection(const std::vector<Batch> &batches, Mode mode) {
+    for (const auto &batch : batches)
+        if (int error = batch.validate(0, batch.documents.size(), mode)) return error;
+    return current_selection(batches);
 }
 
 int publish(const std::vector<Batch> &batches, Mode mode, const XdgRegistry::Choices &choices,
@@ -252,7 +275,7 @@ int main(int argc, char **argv) {
     Options options;
     if (!options.parse(argc, argv)) {
         if (DocumentLaunch::present(argc, argv)) {
-            fputs("xdg-open: invalid search result; search again\n", stderr);
+            fputs("xdg-open: invalid approved document request; select the documents again\n", stderr);
             return DocumentLaunch::stale_result;
         }
         fputs(usage, stderr);
@@ -263,10 +286,11 @@ int main(int argc, char **argv) {
     std::vector<OpenDocument> documents;
     std::map<std::string, Handler> handlers;
     std::vector<std::string> types;
-    for (auto operand : options.operands) {
+    for (size_t i = 0; i < options.operands.size(); ++i) {
         auto &doc = documents.emplace_back(options.position);
-        const auto *approval = options.approved.empty() ? nullptr : &options.approved.front();
-        if (!doc.prepare(operand, approval, options.folder)) return doc.invalid();
+        const bool ready = options.approved.empty() ? doc.prepare(options.operands[i]) :
+                           doc.prepare_approved(options.approved[i], options.folder);
+        if (!ready) return doc.invalid();
         if (doc.position.line && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain") {
             doc.fail("a position requires a text document");
             return doc.invalid();
@@ -368,6 +392,9 @@ int main(int argc, char **argv) {
             size_t count = std::min(limit, batch.documents.size() - start);
             std::vector<DocumentLaunch::File> files;
             int error = batch.validate(start, count, mode, &files);
+            // The first group's re-probe and any E2BIG retries may take time.
+            // Recheck the whole approval before committing to the first exec.
+            if (!error && !launched && !options.approved.empty()) error = current_selection(batches);
             if (!error) {
                 if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
                     start += count;
@@ -382,7 +409,7 @@ int main(int argc, char **argv) {
             if (options.remember) fputs("xdg-open: account defaults already saved\n", stderr);
             if (!launched) return error;
             fprintf(stderr, "xdg-open: already launched %zu groups; remaining documents not opened\n", launched);
-            return PartialLaunch;
+            return error == DocumentLaunch::stale_result ? DocumentLaunch::partial_stale_result : PartialLaunch;
         }
     }
     return 0;

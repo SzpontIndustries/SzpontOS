@@ -9,11 +9,13 @@
 namespace SzpontDesktop::DocumentLaunch {
 
 inline constexpr char opener[] = "/usr/bin/xdg-open";
+inline constexpr char document_separator[] = "--";
 inline constexpr char containing_folder[] = "--containing-folder";
 inline constexpr char file_manager[] = "/usr/bin/szponter";
 inline constexpr char directory[] = "--szpont-open-directory";
 inline constexpr char directory_location[] = "--szpont-directory-location";
 inline constexpr int stale_result = 9;
+inline constexpr int partial_stale_result = 10;
 
 inline bool same_object(const file_version_t &a, const file_version_t &b) {
     return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
@@ -26,11 +28,14 @@ struct File {
 };
 
 // One private argv element, never inherited by child processes. Each LP64
-// token occupies four fixed-width hex words. Stay below ELF_STRING_BYTES.
+// token occupies four fixed-width hex words. Leave room for the NUL in
+// ELF_STRING_BYTES. The resulting limit also fits ELF_MAX_ARGS with the
+// executable, envelope and separator (or optional text position).
 inline constexpr std::string_view option = "--szpont-documents";
 inline constexpr std::string_view prefix = "--szpont-documents=1:";
 inline constexpr size_t record_size = 8 * 16;
 inline constexpr size_t limit = (4095 - prefix.size() - 16) / record_size;
+static_assert(limit + 4 <= 128); // ELF_MAX_ARGS
 
 inline void append_word(std::string &out, unsigned long value) {
     for (int shift = 60; shift >= 0; shift -= 4)
@@ -50,7 +55,8 @@ inline bool attach(std::vector<std::string> &args, const std::vector<File> &file
     std::string data(prefix);
     size_t index = args.size() - files.size();
     for (const auto &file : files) {
-        if (file.path.empty() || file.path.front() != '/' || file.path != args[index++] ||
+        if (file.path.empty() || file.path.front() != '/' || file.path.find('\0') != file.path.npos ||
+            file.path != args[index++] ||
             !file.version.filesystem || !file.parent.filesystem) { errno = EINVAL; return false; }
         for (auto token : {file.version, file.parent}) {
             append_word(data, token.filesystem);
@@ -64,6 +70,13 @@ inline bool attach(std::vector<std::string> &args, const std::vector<File> &file
     append_word(data, hash);
     args.insert(args.begin() + 1, std::move(data));
     return true;
+}
+
+inline bool opener_arguments(const std::vector<File> &files, bool open_parent, std::vector<std::string> &args) {
+    if (open_parent && files.size() != 1) { errno = EINVAL; return false; }
+    args = {opener, open_parent ? containing_folder : document_separator};
+    for (const auto &file : files) args.push_back(file.path);
+    return attach(args, files);
 }
 
 inline bool present(int argc, char **argv) {

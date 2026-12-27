@@ -18,6 +18,7 @@
 #include <X11/keysym.h>
 #include <deque>
 #include <set>
+#include <utility>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -623,7 +624,7 @@ public:
         launcher_.on_document = [this](const DocumentLaunch::File &file, bool open_parent) {
             panel_.set_launcher_active(false);
             if (logout_ != Logout::Idle) return;
-            documents_.push_back({file, open_parent});
+            documents_.push_back({{file}, open_parent});
             open_next_document();
         };
         panel_.on_launch = [this](const XdgApp &app) { launch(app); };
@@ -1350,9 +1351,12 @@ private:
             if (picker_focused()) wm_.activate_window(wm_.focused_client());
         });
         picker_->on_paths.connect([this](const std::vector<FilePicker::OpenFile> &files) {
-            if (logout_ != Logout::Idle) return;
+            if (logout_ != Logout::Idle || files.empty()) return;
+            DocumentRequest request;
+            request.files.reserve(files.size());
             for (const auto &file : files)
-                documents_.push_back({{file.path, file.version, file.parent}, false});
+                request.files.push_back({file.path, file.version, file.parent});
+            documents_.push_back(std::move(request));
             open_next_document();
         });
         layout_picker();
@@ -1362,34 +1366,67 @@ private:
 
     void stop_documents() {
         documents_.clear();
-        document_pid_ = 0;
-        app_.cancel_timer(document_timer_);
-        document_timer_ = 0;
+        document_count_ = 0;
+        // Cancel dispatch as well as queued work. Keep tracking the child
+        // until waitpid, even if the user cancels logout in the meantime.
+        if (document_pid_ > 0) kill(document_pid_, SIGTERM);
         if (picker_ && picker_->is_visible()) picker_->close();
         picker_.reset();
     }
 
+    void complete_document_batch(size_t count, int result) {
+        auto &request = documents_.front();
+        request.next += count;
+        request.launched |= !result || result == XdgCli::PartialLaunch || result == DocumentLaunch::partial_stale_result;
+        request.failed |= result != 0;
+        request.stale |= result == DocumentLaunch::stale_result || result == DocumentLaunch::partial_stale_result;
+        if (request.next != request.files.size()) return;
+
+        if (request.failed) {
+            if (request.files.size() == 1) panel_.report_document_error(request.files.front().path, request.stale);
+            else if (request.stale && request.launched)
+                panel_.report("File conflict: only part of the selection opened.",
+                              "Konflikt wersji: otwarto tylko część zaznaczenia.");
+            else if (request.stale)
+                panel_.report("File conflict: documents were not opened.",
+                              "Konflikt wersji: dokumentów nie otwarto.");
+            else if (request.launched)
+                panel_.report("Only part of the document selection opened.",
+                              "Otwarto tylko część zaznaczonych dokumentów.");
+            else panel_.report("Could not open the selected documents.", "Nie można otworzyć zaznaczonych dokumentów.");
+        }
+        documents_.pop_front();
+    }
+
     void open_next_document() {
-        // xdg-open accepts one sealed operand and exits after dispatching the
-        // handler. Wait for that dispatch, not for the application to close.
+        // Wait for dispatch, rather than for the receiving applications to close.
         if (document_pid_ || logout_ != Logout::Idle) return;
         while (!documents_.empty()) {
-            const auto &[file, parent] = documents_.front();
-            std::vector<std::string> args{DocumentLaunch::opener,
-                                          parent ? DocumentLaunch::containing_folder : "--", file.path};
-            bool attached = DocumentLaunch::attach(args, {file});
-            if (attached) {
+            const auto &request = documents_.front();
+            auto count = std::min(DocumentLaunch::limit, request.files.size() - request.next);
+            const auto first = request.files.begin() + request.next;
+            for (;;) {
+                const std::vector<DocumentLaunch::File> files(first, first + count);
+                std::vector<std::string> args;
+                if (!DocumentLaunch::opener_arguments(files, request.parent, args)) {
+                    complete_document_batch(count, DocumentLaunch::stale_result);
+                    break;
+                }
                 auto startup = wm_.startup_context(false);
                 auto pid = XdgApp::launch_command(std::move(args), {}, XdgApp::LaunchMode::Inherit, &startup);
                 if (pid > 0) {
                     children_.push_back(pid);
                     document_pid_ = pid;
+                    document_count_ = count;
                     if (!document_timer_) document_timer_ = app_.set_interval(50, [this] { reap(); });
                     return;
                 }
+                // The inherited environment also counts toward exec's budget.
+                // A failed exec has not dispatched anything, so retry a prefix.
+                if (errno == E2BIG && count > 1) { count /= 2; continue; }
+                complete_document_batch(count, XdgCli::LaunchError);
+                break;
             }
-            panel_.report_document_error(file.path, !attached);
-            documents_.pop_front();
         }
         app_.cancel_timer(document_timer_);
         document_timer_ = 0;
@@ -1594,12 +1631,17 @@ private:
             wm_.expire_launches(pid);
             children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
             if (pid == document_pid_) {
-                if (!WIFEXITED(status) || WEXITSTATUS(status))
-                    panel_.report_document_error(documents_.front().file.path,
-                        WIFEXITED(status) && WEXITSTATUS(status) == DocumentLaunch::stale_result);
-                documents_.pop_front();
                 document_pid_ = 0;
-                open_next_document();
+                // A logout clears the in-flight request. A later selection can
+                // already be queued, so match completion using the saved count.
+                if (auto count = std::exchange(document_count_, 0)) {
+                    complete_document_batch(count, WIFEXITED(status) ? WEXITSTATUS(status) : XdgCli::LaunchError);
+                }
+                if (logout_ == Logout::Idle) open_next_document();
+                else {
+                    app_.cancel_timer(document_timer_);
+                    document_timer_ = 0;
+                }
                 continue;
             }
             auto opener = std::find(openers_.begin(), openers_.end(), pid);
@@ -1668,9 +1710,15 @@ private:
     LauncherWindow launcher_;
     bool super_down_{};
     std::shared_ptr<FilePicker> picker_;
-    struct DocumentRequest { DocumentLaunch::File file; bool parent; };
+    struct DocumentRequest {
+        std::vector<DocumentLaunch::File> files;
+        bool parent{};
+        size_t next{};
+        bool launched{}, failed{}, stale{};
+    };
     std::deque<DocumentRequest> documents_;
     pid_t document_pid_{};
+    size_t document_count_{};
     TimerId document_timer_{};
     LaunchHistory history_;
     std::vector<std::string> recent_launches_, early_shortcuts_;
