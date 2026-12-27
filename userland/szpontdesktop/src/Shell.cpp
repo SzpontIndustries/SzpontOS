@@ -1,5 +1,4 @@
 #include "Shell.hpp"
-#include "DocumentSearch.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -888,7 +887,7 @@ private:
     LauncherWindow &owner_;
 
     void on_mouse_down(MouseEvent &event) override {
-        if (!owner_.files_ || owner_.choosing_location_ ||
+        if (!owner_.files_ || owner_.choosing_location_ || owner_.browsing_saved_ ||
             event.button() != MouseButton::Left) return ListBox::on_mouse_down(event);
         int index = first_visible() + event.y() / (ThemeManager::instance().control_height() + ui_px(4));
         if (owner_.documents_ && !owner_.pending_search_ && index >= 0 &&
@@ -905,7 +904,7 @@ private:
     }
 
     void on_key_down(KeyEvent &event) override {
-        if (owner_.files_ && !owner_.choosing_location_ && event.keysym() == XK_space) {
+        if (owner_.files_ && !owner_.choosing_location_ && !owner_.browsing_saved_ && event.keysym() == XK_space) {
             owner_.toggle_document(selected());
             event.accept();
         } else ListBox::on_key_down(event);
@@ -930,6 +929,18 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
+    saved_name_ = std::make_shared<TextBox>();
+    add_child(saved_name_);
+    for (auto *button : {&saved_button_, &save_button_, &rename_button_, &delete_button_}) {
+        *button = std::make_shared<Button>();
+        add_child(*button);
+    }
+    using Edit = SavedDocumentSearches::Edit;
+    saved_button_->on_click.connect([this] { toggle_saved(); });
+    save_button_->on_click.connect([this] { edit_saved(Edit::Create); });
+    rename_button_->on_click.connect([this] { edit_saved(Edit::Rename); });
+    delete_button_->on_click.connect([this] { edit_saved(Edit::Remove); });
+    saved_name_->on_return_pressed.connect([this](const std::string &) { edit_saved(Edit::Create); });
     for (auto &box : {date_from_, date_to_, min_size_, max_size_}) {
         add_child(box);
         box->on_text_changed.connect([this](const std::string &) { if (files_) filter(); });
@@ -997,6 +1008,7 @@ LauncherWindow::~LauncherWindow() { cancel_search(); }
 
 void LauncherWindow::toggle_files() {
     if (!action_app_.empty()) return;
+    browsing_saved_ = false;
     choosing_location_ = false;
     recent_ = false;
     files_ = !files_;
@@ -1029,6 +1041,7 @@ void LauncherWindow::reset_ranges() {
 void LauncherWindow::cycle_scope(bool reset) {
     if (!files_) return;
     location_.clear();
+    location_version_ = {};
     if (reset) {
         reset_ranges();
         choosing_location_ = false;
@@ -1045,7 +1058,7 @@ void LauncherWindow::cycle_scope(bool reset) {
                         scope_ == DocumentScope::Bookmarks ? "bookmarks" : "both";
     std::string error;
     auto published = scope_;
-    auto status = ProfileIO::update_profile(scope_profile(), published, load_scope,
+    auto status = saved_.temporary() ? ProfileSave::Saved : ProfileIO::update_profile(scope_profile(), published, load_scope,
         [](DocumentScope) { return ProfileSave::Saved; },
         [value](FILE *out) { return fprintf(out, "scope=%s\n", value) >= 0; }, error);
     scope_unsaved_ = status != ProfileSave::Saved;
@@ -1055,6 +1068,7 @@ void LauncherWindow::cycle_scope(bool reset) {
 
 void LauncherWindow::toggle_recent() {
     if (!action_app_.empty()) return;
+    browsing_saved_ = false;
     choosing_location_ = false;
     files_ = false;
     recent_ = !recent_;
@@ -1172,23 +1186,124 @@ static const char *parse_dates(std::string_view from, std::string_view to, Docum
     return nullptr;
 }
 
+const char *SavedDocumentSearches::Entry::parse_ranges(DocumentFilters &filters) const {
+    if (!parse_size(minimum, filters.min_size) || !parse_size(maximum, filters.max_size))
+        return shell_text("Enter whole sizes, e.g. 512 B, 2 MB or 1 GiB", "Podaj całkowity rozmiar, np. 512 B, 2 MB lub 1 GiB");
+    if (filters.min_size && filters.max_size && *filters.min_size > *filters.max_size)
+        return shell_text("Minimum exceeds maximum size", "Rozmiar minimalny przekracza maksymalny");
+    return parse_dates(from, to, filters);
+}
+
+SavedDocumentSearches::Entry LauncherWindow::criteria() const {
+    return {saved_name_->text(), search_->text(), scope_, kind_, location_, location_version_,
+            min_size_->text(), max_size_->text(), date_from_->text(), date_to_->text()};
+}
+
+void LauncherWindow::toggle_saved() {
+    if (!files_) return;
+    browsing_saved_ = !browsing_saved_;
+    choosing_location_ = false;
+    if (browsing_saved_) {
+        cancel_search();
+        saved_name_->set_text({});
+        show_saved(saved_.refresh() ? nullptr : shell_text("Cannot read searches", "Nie można odczytać wyszukiwań"));
+    } else {
+        filter();
+        search_->set_focus();
+    }
+    layout_controls();
+}
+
+void LauncherWindow::show_saved(const char *message) {
+    saved_status_ = message;
+    std::vector<ListEntry> rows;
+    for (const auto &e : saved_.entries()) {
+        auto detail = e.query;
+        for (auto *part : {&e.location, &e.minimum, &e.maximum, &e.from, &e.to})
+            if (!part->empty()) detail += (detail.empty() ? "" : " · ") + *part;
+        rows.push_back({e.name, detail, ":folder"});
+    }
+    list_->set_entries(std::move(rows));
+    list_->set_visible(!saved_.entries().empty());
+    update_button();
+    if (saved_.entries().empty()) saved_name_->set_focus();
+    else list_->set_focus();
+    update();
+}
+
+void LauncherWindow::edit_saved(SavedDocumentSearches::Edit edit) {
+    if (!browsing_saved_) return;
+    using Edit = SavedDocumentSearches::Edit;
+    auto value = criteria();
+    int index = list_->selected();
+    if (edit != Edit::Create && (index < 0 || size_t(index) >= saved_.entries().size())) return;
+    if (edit != Edit::Remove && search_key(value.name).empty()) {
+        saved_status_ = shell_text("Enter a new name first", "Najpierw wpisz nową nazwę");
+        saved_name_->set_focus();
+        return update();
+    }
+    if (edit == Edit::Create && !value.valid()) {
+        saved_status_ = shell_text("Check name, query and filters", "Sprawdź nazwę, zapytanie i filtry");
+        return update();
+    }
+    auto status = saved_.edit(edit, index, std::move(value));
+    if (status == ProfileSave::Saved || status == ProfileSave::PublishedUnsynced) {
+        saved_name_->set_text({});
+        show_saved(status == ProfileSave::Saved ? nullptr : shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk"));
+        if (edit != Edit::Remove) list_->set_selected(int(saved_.entries().size()) - 1);
+    } else if (status == ProfileSave::Conflict || status == ProfileSave::Indeterminate) {
+        saved_.refresh();
+        show_saved(status == ProfileSave::Conflict ? shell_text("Name taken or search changed", "Nazwa zajęta lub wyszukiwanie zmienione") :
+                   shell_text("Check the save result", "Sprawdź wynik zapisu"));
+    } else {
+        saved_status_ = shell_text("Save failed (limit: 32)", "Zapis nieudany (limit: 32)");
+        update();
+    }
+}
+
+void LauncherWindow::restore_saved(int index) {
+    if (index < 0 || size_t(index) >= saved_.entries().size()) return;
+    auto e = saved_.entries()[index];
+    if (!saved_.refresh() || std::none_of(saved_.entries().begin(), saved_.entries().end(), [&](const auto &now) {
+        return now.name == e.name && now.revision == e.revision;
+    })) return show_saved(shell_text("Search changed or unavailable", "Wyszukiwanie zmienione lub niedostępne"));
+    scope_ = e.scope;
+    kind_ = e.kind;
+    location_ = e.location;
+    location_version_ = e.directory;
+    search_->set_text(e.query);
+    min_size_->set_text(e.minimum);
+    max_size_->set_text(e.maximum);
+    date_from_->set_text(e.from);
+    date_to_->set_text(e.to);
+    toggle_saved();
+}
+
+bool LauncherWindow::check_location() {
+    if (choosing_location_ || location_.empty()) return true;
+    file_version_t now{};
+    if (!szpont_lversion(location_.c_str(), &now) && DocumentLaunch::same_object(location_version_, now)) return true;
+    cancel_search();
+    list_->set_entries({});
+    range_error_ = shell_text("Location changed. Choose again (F5)", "Lokalizacja zmieniona. Wybierz ponownie (F5)");
+    update_button();
+    update();
+    return false;
+}
+
 void LauncherWindow::find_documents(std::u32string query) {
     visible_apps_.clear();
     list_->set_entries({});
     DocumentFilters filters{scope_, kind_, location_};
     range_error_ = nullptr;
     if (choosing_location_) query.clear();
-    else if (!parse_size(min_size_->text(), filters.min_size) || !parse_size(max_size_->text(), filters.max_size))
-        range_error_ = shell_text("Enter whole sizes, e.g. 512 B, 2 MB or 1 GiB", "Podaj całkowity rozmiar, np. 512 B, 2 MB lub 1 GiB");
-    else if (filters.min_size && filters.max_size && *filters.min_size > *filters.max_size)
-        range_error_ = shell_text("Minimum exceeds maximum size", "Rozmiar minimalny przekracza maksymalny");
-    else range_error_ = parse_dates(date_from_->text(), date_to_->text(), filters);
+    else range_error_ = criteria().parse_ranges(filters);
     if (!range_error_ && (choosing_location_ || !query.empty() || filters.has_range())) {
         debounce_ = Application::instance()->set_timeout(choosing_location_ ? 1 : 140,
             [this, generation = search_generation_, query = std::move(query), filters = std::move(filters)] {
                 if (generation != search_generation_) return;
                 debounce_ = 0;
-                watch_search(DocumentSearch::start(query, filters));
+                if (check_location()) watch_search(DocumentSearch::start(query, filters));
             });
     }
     update_button();
@@ -1200,7 +1315,7 @@ void LauncherWindow::change_page(bool backward) {
         !(backward ? documents_->has_previous : documents_->has_next)) return;
     ++search_generation_;
     search_->set_focus();
-    watch_search(documents_->adjacent(backward));
+    if (check_location()) watch_search(documents_->adjacent(backward));
 }
 
 void LauncherWindow::watch_search(std::shared_ptr<DocumentSearch> job) {
@@ -1219,6 +1334,14 @@ void LauncherWindow::finish_search() {
     if (!pending_search_ || !pending_search_->done) return;
     auto job = std::move(pending_search_);
     Application::instance()->unwatch_fd(job->fd);
+    if (!check_location()) return;
+    if (job->failed && !choosing_location_ && !location_.empty()) {
+        cancel_search();
+        list_->set_entries({});
+        range_error_ = shell_text("Location unavailable. Choose again (F5)", "Brak lokalizacji. Wybierz ponownie (F5)");
+        update_button();
+        return update();
+    }
     // Only replace a displayed page with a usable successor. On errors keep
     // its cursor for retry; a vanished boundary range needs a fresh first page.
     if (job->failed || (documents_ && job->results.empty())) {
@@ -1288,7 +1411,7 @@ void LauncherWindow::show_results(bool preserve_view) {
 }
 
 void LauncherWindow::open_document(int index, bool open_parent) {
-    if (!is_visible() || pending_search_) return;
+    if (!is_visible() || pending_search_ || !check_location()) return;
     if (!open_parent && !marked_.empty()) {
         // Send the original approvals, even for vanished hits. The opener
         // revalidates each independently before grouping by application.
@@ -1356,6 +1479,7 @@ void LauncherWindow::set_apps(AppCatalog apps) {
 }
 
 void LauncherWindow::filter(const std::string *restore_id) {
+    if (browsing_saved_) return;
     cancel_search();
     const auto query = recent_ ? std::u32string{} : search_key(search_->text());
     if (files_) return find_documents(query);
@@ -1422,24 +1546,31 @@ void LauncherWindow::update_button() {
     bool showing = !action_app_.empty();
     history_->set_enabled(!showing);
     history_->set_text(recent_ ? shell_text("Apps (F7)", "Aplikacje (F7)") : shell_text("Recent (F7)", "Ostatnie (F7)"));
-    search_->set_visible(!recent_);
+    search_->set_visible(!recent_ && !browsing_saved_);
+    if (files_ && !browsing_saved_ && saved_button_->is_visible() != marked_.empty()) layout_controls();
+    saved_button_->set_visible(files_ && marked_.empty());
+    saved_button_->set_text(browsing_saved_ ? shell_text("Back (F11)", "Wstecz (F11)") : shell_text("Saved (F11)", "Zapisane (F11)"));
+    saved_name_->set_visible(browsing_saved_);
+    for (auto &b : {save_button_, rename_button_, delete_button_}) b->set_visible(browsing_saved_);
+    pick_->set_visible(!browsing_saved_);
     remove_->set_visible(recent_);
     remember_->set_visible(recent_);
-    scope_button_->set_visible(files_);
-    kind_button_->set_visible(files_);
-    location_button_->set_visible(files_);
-    clear_filters_->set_visible(files_);
+    bool filters = files_ && !browsing_saved_;
+    scope_button_->set_visible(filters);
+    kind_button_->set_visible(filters);
+    location_button_->set_visible(filters);
+    clear_filters_->set_visible(filters);
     for (auto &box : {date_from_, date_to_, min_size_, max_size_}) {
-        box->set_visible(files_);
+        box->set_visible(filters);
         box->set_enabled(!choosing_location_);
     }
-    previous_page_->set_visible(files_ && !choosing_location_);
-    next_page_->set_visible(files_ && !choosing_location_);
-    mark_->set_visible(files_ && !choosing_location_);
+    previous_page_->set_visible(filters && !choosing_location_);
+    next_page_->set_visible(filters && !choosing_location_);
+    mark_->set_visible(filters && !choosing_location_);
     pick_->set_enabled(marked_.empty() || !pending_search_);
     if (!marked_.empty())
         pick_->set_text(shell_text("Open selected: ", "Otwórz zaznaczone: ") + std::to_string(marked_.size()) + " (Enter)");
-    else if (files_) pick_->set_text(shell_text("Open document…", "Otwórz dokument…"));
+    else if (files_) pick_->set_text(shell_text("Open…", "Otwórz…"));
     else pick_->set_text(shell_text("Open document (Super+O)", "Otwórz dokument (Super+O)"));
     previous_page_->set_enabled(documents_ && !pending_search_ && documents_->has_previous);
     next_page_->set_enabled(documents_ && !pending_search_ && documents_->has_next);
@@ -1447,6 +1578,15 @@ void LauncherWindow::update_button() {
     mode_->set_enabled(!showing);
     mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
     search_->set_placeholder(files_ ? shell_text("Search files and folders", "Szukaj plików i katalogów") : shell_text("Search applications", "Szukaj aplikacji"));
+    if (browsing_saved_) {
+        saved_name_->set_placeholder(shell_text("New search name", "Nowa nazwa wyszukiwania"));
+        save_button_->set_text(shell_text("Save current", "Zapisz bieżące"));
+        rename_button_->set_text(shell_text("Rename", "Zmień nazwę"));
+        delete_button_->set_text(shell_text("Delete", "Usuń"));
+        actions_->set_text(shell_text("Run (F10)", "Uruchom (F10)"));
+        for (auto &b : {rename_button_, delete_button_, actions_}) b->set_enabled(index >= 0);
+        return;
+    }
     if (recent_) {
         bool ready = history_status_ != HistoryStatus::Loading && history_status_ != HistoryStatus::Unavailable;
         remember_->set_enabled(ready);
@@ -1514,6 +1654,7 @@ void LauncherWindow::show_actions(const XdgApp &app, const std::string *restore_
 }
 
 bool LauncherWindow::back() {
+    if (browsing_saved_) { toggle_saved(); return true; }
     if (choosing_location_) { toggle_locations(); return true; }
     if (recent_) { toggle_recent(); return true; }
     if (action_app_.empty()) return false;
@@ -1528,7 +1669,7 @@ bool LauncherWindow::back() {
 
 void LauncherWindow::toggle_actions() {
     if (recent_) return;
-    if (choosing_location_) return launch(list_->selected());
+    if (choosing_location_ || browsing_saved_) return launch(list_->selected());
     if (files_) return open_document(list_->selected(), true);
     if (back()) return;
     int index = list_->selected();
@@ -1539,10 +1680,15 @@ void LauncherWindow::toggle_actions() {
 
 void LauncherWindow::launch(int index) {
     if (!is_visible()) return;
+    if (browsing_saved_) return restore_saved(index);
     if (choosing_location_) {
         if (!documents_ || !documents_->done || search_failed_ || index < 0 ||
             size_t(index) > documents_->locations.size()) return;
-        location_ = index ? documents_->locations[index - 1] : std::string{};
+        auto path = index ? documents_->locations[index - 1] : std::string{};
+        file_version_t version{};
+        if (index && (szpont_lversion(path.c_str(), &version) || !version.filesystem)) return filter();
+        location_ = std::move(path);
+        location_version_ = version;
         toggle_locations();
         return;
     }
@@ -1593,13 +1739,15 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     cancel_search();
+    browsing_saved_ = false;
+    files_ = false;
     reset_ranges();
     choosing_location_ = false;
     location_.clear();
+    location_version_ = {};
     kind_ = DocumentKind::Any;
-    if (files_) list_->set_entries({});
+    list_->set_entries({});
     recent_ = false;
-    files_ = false;
     if (is_visible()) hide();
     action_app_.clear();
     action_ids_.clear();
@@ -1623,6 +1771,18 @@ void LauncherWindow::layout_controls() {
     remove_->set_bounds(search_->bounds());
     actions_->set_bounds({width() - pad - button, y, button, row});
     y += row + gap;
+    int footer = height() - pad - row;
+    if (browsing_saved_) {
+        saved_name_->set_bounds(search_->bounds());
+        int third = (width() - 2 * pad - 2 * gap) / 3;
+        save_button_->set_bounds({pad, y, third, row});
+        rename_button_->set_bounds({pad + third + gap, y, third, row});
+        delete_button_->set_bounds({width() - pad - third, y, third, row});
+        y += row + gap;
+        list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, footer - gap - y)});
+        saved_button_->set_bounds({width() - pad - tab, footer, tab, row});
+        return;
+    }
     if (recent_) {
         remember_->set_bounds({pad, y, width() - 2 * pad, row});
         y += row + pad;
@@ -1644,10 +1804,12 @@ void LauncherWindow::layout_controls() {
         max_size_->set_bounds({x + field + gap, y, field, row});
         y += row + gap;
     }
-    int footer = height() - pad - row;
-    mark_->set_bounds({pad, footer, tab, row});
-    int pick_x = pad + (files_ ? tab + gap : 0);
-    pick_->set_bounds({pick_x, footer, width() - pad - pick_x, row});
+    int footer_tab = std::min(tab, (width() - 2 * pad - 2 * gap) / 3);
+    mark_->set_bounds({pad, footer, footer_tab, row});
+    saved_button_->set_bounds({width() - pad - footer_tab, footer, footer_tab, row});
+    int pick_x = pad + (files_ ? footer_tab + gap : 0);
+    int pick_end = files_ && marked_.empty() ? saved_button_->bounds().x - gap : width() - pad;
+    pick_->set_bounds({pick_x, footer, pick_end - pick_x, row});
     int bottom = pick_->bounds().y - gap;
     if (files_) {
         previous_page_->set_bounds({pad, bottom - row, tab, row});
@@ -1667,11 +1829,17 @@ void LauncherWindow::on_paint(Painter &painter) {
     const bool ready = documents_ != nullptr;
     const char *heading = files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje");
     if (recent_) heading = shell_text("Recent", "Ostatnie");
+    if (browsing_saved_) heading = shell_text("Saved", "Zapisane");
     if (search_failed_) heading = shell_text("Scan failed", "Błąd skanu");
     else if (ready && documents_->partial) heading = shell_text("Scan incomplete", "Niepełny skan");
     painter.draw_text({ui_px(14), ui_px(14), std::max(0, history_->bounds().x - ui_px(20)), mode_->height()}, heading,
                       theme.title_font(), theme.text_primary());
-    if (files_) {
+    if (browsing_saved_) {
+        const char *status = saved_status_ ? saved_status_ : saved_.temporary() ?
+            shell_text("This session only", "Tylko w tej sesji") : shell_text("Saved searches", "Zapisane wyszukiwania");
+        painter.draw_text({ui_px(14), saved_button_->bounds().y, saved_button_->bounds().x - ui_px(20), saved_button_->height()},
+                          status, theme.caption_font(), theme.text_secondary());
+    } else if (files_) {
         auto label = [&](Rect box, const char *text) {
             painter.draw_text({ui_px(14), box.y, box.x - ui_px(16), box.height}, text,
                               theme.caption_font(), theme.text_secondary());
@@ -1695,7 +1863,8 @@ void LauncherWindow::on_paint(Painter &painter) {
         if (recent_ && !history_enabled_ && remember_->is_enabled())
             message = shell_text("History is off", "Historia jest wyłączona");
         if (files_) {
-            if (range_error_) message = range_error_;
+            if (browsing_saved_) message = shell_text("No saved searches", "Brak zapisanych wyszukiwań");
+            else if (range_error_) message = range_error_;
             else if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
             else if (choosing_location_) message = shell_text("Loading locations…", "Wczytywanie lokalizacji…");
             else if (ready) message = shell_text("No matching files or folders", "Nie znaleziono plików ani katalogów");
@@ -1710,6 +1879,13 @@ void LauncherWindow::on_paint(Painter &painter) {
 void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();
+    else if (files_ && event.keysym() == XK_F11) toggle_saved();
+    else if (browsing_saved_) {
+        if (event.keysym() == XK_Escape) toggle_saved();
+        else if (event.keysym() == XK_F10) launch(list_->selected());
+        else if (event.keysym() == XK_Down) list_->move_selection(1);
+        else if (event.keysym() == XK_Up) list_->move_selection(-1);
+    }
     else if (files_ && (event.keysym() == XK_F1 || (event.modifiers().ctrl && event.keysym() == XK_space)))
         toggle_document(list_->selected());
     else if (files_ && event.keysym() == XK_F2) change_page(true);

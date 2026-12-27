@@ -6,6 +6,7 @@
 #include <deque>
 #include <optional>
 #include "XdgApp.hpp"
+#include "SavedDocumentSearches.hpp"
 
 namespace SzpontDesktop {
 
@@ -151,9 +152,6 @@ private:
     bool session_active_{false};
 };
 
-class DocumentSearch;
-enum class DocumentScope;
-enum class DocumentKind;
 class LauncherWindow final : public SzpontUI::Window {
 public:
     explicit LauncherWindow(AppCatalog apps);
@@ -190,6 +188,17 @@ private:
     void cycle_scope(bool reset = false);
     void cycle_kind();
     void toggle_locations();
+    void toggle_saved();
+    void show_saved(const char *message = nullptr);
+    void edit_saved(SavedDocumentSearches::Edit edit);
+    void restore_saved(int index);
+    SavedDocumentSearches::Entry criteria() const;
+    bool check_location();
+    SavedDocumentSearches saved_;
+    bool browsing_saved_{};
+    const char *saved_status_{};
+    std::shared_ptr<SzpontUI::Button> saved_button_, save_button_, rename_button_, delete_button_;
+    std::shared_ptr<SzpontUI::TextBox> saved_name_;
     void layout_controls();
     void toggle_recent();
     void remove_recent(bool all);
@@ -220,6 +229,7 @@ private:
     DocumentScope scope_{};
     DocumentKind kind_{};
     std::string location_;
+    file_version_t location_version_{};
     bool choosing_location_{};
     bool scope_unsaved_{};
     void filter(const std::string *restore_id = nullptr);
