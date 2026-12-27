@@ -92,6 +92,7 @@ private:
     std::unique_ptr<Scan> scan_;
     std::string pending_select_;
     file_version_t pending_created_{};
+    unsigned long created_open_id_{};
     void apply_scan(Scan &scan, bool preserve_view);
     void stop_monitor();
     void stop_watch();
@@ -110,6 +111,16 @@ private:
     bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
     void open_with();
+    struct OpenJob;
+    std::shared_ptr<OpenJob> opening_, queued_open_, choosing_;
+    unsigned long open_id_{};
+    int open_event_{-1};
+    void begin_open(const FileItem &item, bool choose);
+    void queue_open(std::shared_ptr<OpenJob> job);
+    void finish_open();
+    void cancel_open();
+    bool valid_open(const OpenJob &job) const;
+    void show_apps(std::shared_ptr<OpenJob> job);
     void open_terminal();
     void toggle_hidden();
     enum class NameEdit { Inactive, Folder, Document, Rename, Paste };
