@@ -143,6 +143,7 @@ struct ImageViewerWindow::Export {
     bool confirmed{};
     uint64_t generation{};
     int rotation{}, error{};
+    PngSize size;
     std::atomic<bool> cancelled{false};
     bool published{};
 };
@@ -320,7 +321,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     add_child(confirm_);
     refresh_style();
     set_close_guard([this] {
-        if (confirm_->is_visible() || (picker_ && picker_->is_visible())) return false;
+        if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
+            (export_options_ && export_options_->is_visible())) return false;
         if (exporting_) {
             if (!exporting_->cancelled) exporting_->proceed = [this] { close(); };
             return false;
@@ -399,18 +401,119 @@ void ImageViewerWindow::cancel_export() {
     update();
 }
 
+namespace {
+class PngOptions final : public Window {
+    const PngSize source_;
+    PngSize result_{};
+    bool width_last_{true};
+    std::shared_ptr<TextBox> width_box_ = std::make_shared<TextBox>();
+    std::shared_ptr<TextBox> height_box_ = std::make_shared<TextBox>();
+    std::shared_ptr<CheckBox> lock_ = std::make_shared<CheckBox>("Lock aspect ratio", true);
+    std::shared_ptr<Label> preview_ = std::make_shared<Label>();
+    std::shared_ptr<Button> next_ = std::make_shared<Button>("Save as…");
+
+    static int dimension(const std::string &text) {
+        int n = 0;
+        for (char c : text) {
+            if (c < '0' || c > '9') return 0;
+            n = n * 10 + (c - '0');
+            if (n > PngSize::max_side) return 0;
+        }
+        return n;
+    }
+
+    void refresh(bool from_width) {
+        width_last_ = from_width;
+        result_ = {dimension(width_box_->text()), dimension(height_box_->text())};
+        if (lock_->is_checked()) {
+            const int value = from_width ? result_.width : result_.height;
+            const int base = from_width ? source_.width : source_.height;
+            const int other = from_width ? source_.height : source_.width;
+            int &linked = from_width ? result_.height : result_.width;
+            linked = value ? std::max<int64_t>(1, (int64_t(value) * other + base / 2) / base) : 0;
+            (from_width ? height_box_ : width_box_)->set_text(linked ? std::to_string(linked) : "");
+        }
+        next_->set_enabled(result_.valid());
+        preview_->set_text(result_.valid() ? "PNG: " + std::to_string(result_.width) + " × " +
+                           std::to_string(result_.height) + " px" : "Use 1–16384 px per side, up to 16,777,216 pixels");
+        update();
+    }
+
+    void reset() {
+        width_box_->set_text(std::to_string(source_.width));
+        height_box_->set_text(std::to_string(source_.height));
+        refresh(true);
+    }
+
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Escape) close();
+    }
+
+public:
+    PngOptions(PngSize source, std::function<void(PngSize)> accept)
+        : Window({ui_px(440), ui_px(220)}, "Save PNG copy"), source_(source) {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w) {
+            add_child(widget);
+            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(32)});
+        };
+        place(std::make_shared<Label>("Width (px)"), 16, 6, 196);
+        place(std::make_shared<Label>("Height (px)"), 228, 6, 196);
+        place(width_box_, 16, 40, 196);
+        place(height_box_, 228, 40, 196);
+        place(lock_, 16, 80, 408);
+        place(preview_, 16, 120, 408);
+        auto original = std::make_shared<Button>("Original size");
+        auto cancel = std::make_shared<Button>("Cancel");
+        place(original, 16, 170, 140);
+        place(cancel, 192, 170, 100);
+        place(next_, 304, 170, 120);
+        next_->set_accent(true);
+        width_box_->on_text_changed.connect([this](const auto &) { refresh(true); });
+        height_box_->on_text_changed.connect([this](const auto &) { refresh(false); });
+        lock_->on_toggled.connect([this](bool) { refresh(width_last_); });
+        original->on_click.connect([this] { reset(); });
+        cancel->on_click.connect([this] { close(); });
+        next_->on_click.connect([this, accept = std::move(accept)] {
+            if (!result_.valid()) return;
+            close();
+            accept(result_);
+        });
+        reset();
+        set_focused_widget(width_box_.get());
+    }
+};
+} // namespace
+
 void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
+    if (export_options_ && export_options_->is_visible()) return;
     if (exporting_ || (picker_ && picker_->is_visible())) return;
     if (!current_ || loading_ || pasting_ || worker_->stopping || confirm_->is_visible()) return;
+    export_options_ = std::make_shared<PngOptions>(current_->original.oriented_size(view_.rotation),
+        [this, ticket = worker_->generation.load(), rotation = view_.rotation,
+         proceed = std::move(proceed)](PngSize size) mutable {
+            if (worker_->stopping || exporting_ || confirm_->is_visible() || (picker_ && picker_->is_visible())) return;
+            if (ticket != worker_->generation || loading_ || pasting_ || rotation != view_.rotation) {
+                fail(current_file_, "Image changed; choose the PNG size again");
+                return;
+            }
+            choose_destination(size, std::move(proceed));
+        });
+    export_options_->show();
+} catch (const std::bad_alloc &) {
+    fail(current_file_, "Not enough memory for PNG export");
+}
+
+void ImageViewerWindow::choose_destination(PngSize size, std::function<void()> proceed) try {
     std::string name = current_->clipboard_owner ? "Clipboard" : current_file_;
     auto dot = name.rfind('.');
     if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
     picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
-    picker_->on_save().connect([this, ticket = worker_->generation.load(), rotation = view_.rotation,
+    picker_->on_save().connect([this, size, ticket = worker_->generation.load(), rotation = view_.rotation,
                                 proceed = std::move(proceed)](const auto &target) mutable {
-        prepare_export(target, ticket, rotation, std::move(proceed));
+        prepare_export(target, ticket, rotation, size, std::move(proceed));
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
@@ -418,7 +521,7 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
 }
 
 void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, int rotation,
-                                       std::function<void()> proceed) try {
+                                       PngSize size, std::function<void()> proceed) try {
     if (worker_->stopping || exporting_) return;
     if (generation != worker_->generation || loading_ || view_.rotation != rotation) {
         fail(target.path, "Image changed; choose the destination again");
@@ -427,6 +530,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     auto job = std::make_shared<Export>();
     job->proceed = std::move(proceed);
     job->target = target;
+    job->size = size;
     job->displayed = displayed_;
     job->generation = generation;
     job->rotation = rotation;
@@ -510,6 +614,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     if (cancelled()) return ECANCELED;
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.document->original, job.rotation, job.cancelled);
+    if (!job.size.valid()) return EINVAL;
     const auto &path = job.target.path;
     auto slash = path.rfind('/');
     auto folder = path.substr(0, slash ? slash : 1);
@@ -547,7 +652,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (out < 0) return errno;
     file_version_t staged{};
-    int error = encode_png(out, job.document->original, job.rotation, job.cancelled, staged);
+    int error = encode_png(out, job.document->original, job.rotation, job.size, job.cancelled, staged);
     if (error) fversion(out, &staged);
     if (::close(out) && !error) error = errno;
 

@@ -1,4 +1,5 @@
 #include "PngExport.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <sys/stat.h>
@@ -69,11 +70,48 @@ struct Writer {
     }
 };
 
-int write_png(Writer &writer, const ImagePixels &image, int rotation) {
-    const bool swap = rotation == 90 || rotation == 270;
-    const int w = swap ? image.height : image.width, h = swap ? image.width : image.height;
-    if (!image.rgba || w <= 0 || h <= 0 || w > 16384 || h > 16384 || int64_t(w) * h > (16 << 20))
+// Map pixel centers with exact integer weights and extend the edge pixels.
+struct Axis {
+    int first, last;
+    uint64_t left, right;
+
+    Axis(int position, int source, int target) {
+        const int64_t scale = 2LL * target;
+        const auto n = std::clamp((2LL * position + 1) * source - target, 0LL, 2LL * target * (source - 1));
+        first = n / scale;
+        last = std::min(first + 1, source - 1);
+        right = n % scale;
+        left = scale - right;
+    }
+};
+
+void interpolate(unsigned char *out, const ImagePixels &image, int rotation, const Axis &x, const Axis &y) {
+    // Accumulate premultiplied colors before dividing out alpha. Even at
+    // maximum dimensions the weighted channel sums fit in 46 bits.
+    uint64_t alpha = 0, rgb[3]{};
+    auto add = [&](int sx, int sy, uint64_t weight) {
+        if (!weight) return;
+        const auto *p = image.pixel(sx, sy, rotation);
+        weight *= p[3];
+        alpha += weight;
+        for (int c = 0; c < 3; ++c) rgb[c] += weight * p[c];
+    };
+    add(x.first, y.first, x.left * y.left);
+    add(x.last, y.first, x.right * y.left);
+    add(x.first, y.last, x.left * y.right);
+    add(x.last, y.last, x.right * y.right);
+    const auto total = (x.left + x.right) * (y.left + y.right);
+    out[3] = (alpha + total / 2) / total;
+    for (int c = 0; c < 3; ++c) out[c] = alpha ? (rgb[c] + alpha / 2) / alpha : 0;
+}
+
+int write_png(Writer &writer, const ImagePixels &image, int rotation, PngSize size) {
+    const auto source = image.oriented_size(rotation);
+    if (!image.rgba || !source.valid() || !size.valid() || rotation < 0 || rotation > 270 || rotation % 90)
         return EINVAL;
+    if (writer.cancelled.load()) return ECANCELED;
+    const int w = size.width, h = size.height;
+    const bool original = w == source.width && h == source.height;
     // One scanline and one IDAT block in addition to zlib's fixed workspace.
     std::unique_ptr<unsigned char[]> row(new (std::nothrow) unsigned char[1 + w * 4]);
     if (!row) return ENOMEM;
@@ -94,7 +132,13 @@ int write_png(Writer &writer, const ImagePixels &image, int rotation) {
     for (int y = 0; y < h; ++y) {
         if (writer.cancelled.load()) return ECANCELED;
         row[0] = 0; // no PNG filter
-        for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, rotation), 4);
+        if (original) {
+            for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, rotation), 4);
+        } else {
+            const Axis vertical(y, source.height, h);
+            for (int x = 0; x < w; ++x)
+                interpolate(row.get() + 1 + 4 * x, image, rotation, Axis(x, source.width, w), vertical);
+        }
         stream.next_in = row.get();
         stream.avail_in = 1 + 4 * w;
         const bool last = y == h - 1;
@@ -114,10 +158,10 @@ int write_png(Writer &writer, const ImagePixels &image, int rotation) {
 
 } // namespace
 
-int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic<bool> &cancelled,
+int encode_png(int fd, const ImagePixels &image, int rotation, PngSize size, const std::atomic<bool> &cancelled,
                file_version_t &staged) {
     Writer writer{fd, cancelled};
-    if (int error = write_png(writer, image, rotation)) return error;
+    if (int error = write_png(writer, image, rotation, size)) return error;
     return writer.verify(staged);
 }
 
@@ -127,7 +171,7 @@ int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, int r
     if (limit > result.max_size()) return EFBIG;
     result.reserve(limit);
     Writer writer{-1, cancelled, &result, limit};
-    if (int error = write_png(writer, image, rotation)) return error;
+    if (int error = write_png(writer, image, rotation, image.oriented_size(rotation))) return error;
     bytes.swap(result);
     return 0;
 } catch (const std::bad_alloc &) {

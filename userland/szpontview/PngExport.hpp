@@ -8,10 +8,23 @@
 
 namespace SzpontView {
 
+struct PngSize {
+    int width{}, height{};
+    static constexpr int max_side = 16384;
+    bool valid() const {
+        return width > 0 && height > 0 && width <= max_side && height <= max_side &&
+               int64_t(width) * height <= (16 << 20);
+    }
+};
+
 // Keep straight RGBA; premultiplication for Pixman would lose transparent RGB.
 struct ImagePixels {
     int width{}, height{};
     std::unique_ptr<unsigned char[]> rgba;
+
+    PngSize oriented_size(int rotation) const {
+        return rotation == 90 || rotation == 270 ? PngSize{height, width} : PngSize{width, height};
+    }
 
     const unsigned char *pixel(int x, int y, int rotation) const {
         int sx = x, sy = y;
@@ -25,7 +38,7 @@ struct ImagePixels {
 };
 
 // Returns zero or an errno value. The caller owns the private staging fd.
-int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic<bool> &cancelled,
+int encode_png(int fd, const ImagePixels &image, int rotation, PngSize size, const std::atomic<bool> &cancelled,
                file_version_t &staged);
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, int rotation,
                const std::atomic<bool> &cancelled);

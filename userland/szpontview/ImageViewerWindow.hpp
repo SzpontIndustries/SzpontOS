@@ -125,12 +125,14 @@ private:
 
     std::vector<std::shared_ptr<SzpontUI::Button>> controls_;
     std::shared_ptr<SzpontUI::FilePicker> picker_;
+    std::shared_ptr<SzpontUI::Window> export_options_;
     std::shared_ptr<SzpontUI::DialogPanel> confirm_;
     std::string notice_;
     std::string status_;
     void choose_export(std::function<void()> proceed = {});
+    void choose_destination(PngSize size, std::function<void()> proceed);
     void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, int rotation,
-                        std::function<void()> proceed);
+                        PngSize size, std::function<void()> proceed);
     void export_failed(const Export &job, const std::string &reason);
     void cancel_export();
     void submit_export(const std::shared_ptr<Export> &job);
