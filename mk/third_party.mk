@@ -240,7 +240,7 @@ $(NCURSESW_RUNTIME): $(LIBNCURSESW_SO) | $(ROOTFS_DIR)
 	@ln -sfn $(NCURSESW_SONAME) $(@D)/libncursesw.so
 
 # ==============================================================================
-# GNU nano (Direct Parallel Compilation against libc & libncurses)
+# GNU nano (Direct Parallel Compilation against libc & libncursesw)
 # ==============================================================================
 $(NANO_BUILD_DIR)/revision.h: | $(NANO_BUILD_DIR)
 	@mkdir -p $(NANO_BUILD_DIR)
@@ -252,10 +252,13 @@ $(NANO_BUILD_DIR):
 NANO_SRCS := $(wildcard third_party/nano/src/*.c)
 NANO_OBJS := $(patsubst third_party/nano/src/%.c,$(NANO_BUILD_DIR)/%.o,$(NANO_SRCS))
 
-$(NANO_BUILD_DIR)/%.o: third_party/nano/src/%.c $(NANO_BUILD_DIR)/revision.h $(LIBNCURSESW_SO) | $(SYSROOT_STAMP) $(NANO_BUILD_DIR)
+# Feature switches affect shared declarations, including browser and history state.
+$(NANO_BUILD_DIR)/%.o: third_party/nano/src/%.c $(wildcard third_party/nano/src/*.h) $(NANO_BUILD_DIR)/revision.h \
+                      $(LIBNCURSESW_SO) $(PORT_ABI) | $(SYSROOT_STAMP) $(NANO_BUILD_DIR)
 	@echo "  [CC-NANO] $<"
 	@$(CC) $(USER_CFLAGS) -nostdlib -I$(NANO_BUILD_DIR) -Ithird_party/nano/src -isystem $(abspath $(SYSROOT_DIR))/usr/include \
 	    -DPACKAGE=\"nano\" -DVERSION=\"7.2\" -DENABLE_UTF8=1 -DENABLE_COLOR=1 -DENABLE_NANORC=1 \
+	    -DENABLE_BROWSER=1 -DENABLE_TABCOMP=1 -DENABLE_HISTORIES=1 \
 	    -DNCURSES_WIDECHAR=1 -DHAVE_TERM_H=1 -DHAVE_DEFINE_KEY=1 -DHAVE_KEY_DEFINED=1 -DHAVE_SET_ESCDELAY=1 \
 	    -DENABLE_MULTIBUFFER=1 -DHAVE_NCURSES_H=1 -DHAVE_CURSES_H=1 -DHAVE_LIMITS_H=1 -DHAVE_SYS_PARAM_H=1 \
 	    -DHAVE_TERMIOS_H=1 -DHAVE_UNISTD_H=1 -DHAVE_FCNTL_H=1 -DHAVE_DIRENT_H=1 -DHAVE_PWD_H=1 -DHAVE_GRP_H=1 \

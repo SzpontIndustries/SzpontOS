@@ -1,0 +1,4 @@
+# Per-user defaults; override with unset in ~/.nanorc or $XDG_CONFIG_HOME/nano/nanorc.
+set newbuffer
+set historylog
+set positionlog
