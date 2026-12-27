@@ -2842,7 +2842,7 @@ void SzponterWindow::open_terminal() {
         update();
         return;
     }
-    if (SzpontDesktop::XdgApp::launch_command({program}, current_path_) < 0) {
+    if (SzpontDesktop::XdgApp::launch_command({program, "--working-directory", current_path_}, {}) < 0) {
         error_ = std::string("Could not launch terminal: ") + strerror(errno);
         update();
     }

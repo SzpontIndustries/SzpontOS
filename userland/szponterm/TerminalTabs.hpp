@@ -3,6 +3,7 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include <cstdio>
 #include <map>
+#include <optional>
 #include <set>
 
 namespace SzponTerm {
@@ -37,7 +38,7 @@ struct SessionSet : LayoutIds {
 
 struct Workspace {
     SzpontUI::Size size;
-    bool command_mode{};
+    bool isolated{}; // Command and explicit-directory launches never own the account session.
     bool save_on_close{}, partial_restore{};
     file_version_t version{};
     // Last local snapshot corresponding to version. Remote-only tabs need
@@ -55,7 +56,8 @@ class TerminalTabs final : public SzpontUI::Widget {
 public:
     TerminalTabs(SzpontUI::Window &window, Workspace &workspace);
     ~TerminalTabs() override;
-    void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {},
+                 const std::string &working_directory = {});
     void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false);
     void finish_session_write();
     void launch_error(const std::string &message);
@@ -67,7 +69,7 @@ public:
 private:
     using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
     void start_tab(const std::vector<std::string> &command, const std::string &title,
-                   const std::string &directory);
+                   const std::string &directory, std::optional<file_version_t> approved = {});
     void restore_next();
     void retry_tab(Tab tab);
     void launch_saved(Tab tab, bool fallback);

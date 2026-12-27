@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -1197,7 +1198,7 @@ void TerminalTabs::clear_session() {
 }
 
 void TerminalTabs::manage_sets() {
-    if (workspace_.command_mode || closing_window_ || dialog_->is_visible() || tabs_.empty()) return;
+    if (workspace_.isolated || closing_window_ || dialog_->is_visible() || tabs_.empty()) return;
     cancel_drag();
     hide_sessions();
     if (session_busy()) return session_notice("Finish the pending session operation first.");
@@ -1403,7 +1404,7 @@ WindowLayout TerminalTabs::snapshot(bool &incomplete) {
 }
 
 bool TerminalTabs::begin_session_commit(Review approved) {
-    if (set_ || workspace_.command_mode || !workspace_.save_on_close) return false;
+    if (set_ || workspace_.isolated || !workspace_.save_on_close) return false;
     auto layout = snapshot(workspace_.partial_restore);
     auto &dirs = layout.dirs;
     auto active = layout.active;
@@ -1453,15 +1454,33 @@ bool TerminalTabs::begin_session_commit(Review approved) {
     return true;
 }
 
-void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
+void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title,
+                           const std::string &working_directory) {
     if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
+    if (!working_directory.empty()) {
+        char resolved[PATH_MAX];
+        if (!realpath(working_directory.c_str(), resolved)) {
+            const int code = errno;
+            return launch_error(std::string("Working directory: ") + strerror(code) + "\n" + working_directory);
+        }
+        SessionDirectory target{resolved};
+        if (target.path.size() > max_directory) return launch_error("Working directory path is too long.");
+        switch (check_directory(target)) {
+        case Location::Missing: return launch_error("Directory not found:\n" + target.path);
+        case Location::Replaced: return launch_error("Not a directory:\n" + target.path);
+        case Location::Inaccessible: return launch_error("Cannot access working directory:\n" + target.path);
+        case Location::Ready: break;
+        }
+        // An explicit path is mandatory, unlike a new tab's inherited cwd hint.
+        return start_tab(command, title, target.path, target.identity);
+    }
     std::string directory;
     if (command.empty() && !tabs_.empty()) directory = tabs_[active_tab_]->working_directory();
     start_tab(command, title, directory);
 }
 
 void TerminalTabs::start_tab(const std::vector<std::string> &command, const std::string &title,
-                             const std::string &directory) {
+                             const std::string &directory, std::optional<file_version_t> approved) {
     auto tab = std::make_shared<TerminalWidget>();
     TerminalProfiles::instance().refresh();
     int top = tab_bar_visible(true) ? ui_px(36) : 0;
@@ -1477,7 +1496,7 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
             self->close_after_spawn_ = false;
             self->close_window();
         }
-    });
+    }, approved);
 }
 
 void TerminalTabs::attach_tab(Tab tab, bool shell) {
@@ -1523,7 +1542,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell) {
     action("Rename Tab  Ctrl+Shift+N", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.rename_tab(target);
     });
-    if (!workspace_.command_mode) {
+    if (!workspace_.isolated) {
         action("Session Sets  Ctrl+Shift+J", [](TerminalTabs &t) { t.manage_sets(); });
         action("Open Last Session", [](TerminalTabs &t) { t.restore_session(); });
         action("Clear Last Session…", [](TerminalTabs &t) { t.clear_session(); });
@@ -1563,7 +1582,7 @@ void TerminalTabs::adopt_tab(Tab tab, bool shell) {
         remember_directory(tab);
         // After child exit /proc no longer supplies a cwd. Sample only the
         // visible shell and refresh all surviving shells at close review.
-        if (!workspace_.command_mode && !directory_timer_) directory_timer_ = Application::instance()->set_interval(1000, [weak = weak_from_this()] {
+        if (!workspace_.isolated && !directory_timer_) directory_timer_ = Application::instance()->set_interval(1000, [weak = weak_from_this()] {
             auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
             if (self && !self->closing_window_ && !self->tabs_.empty())
                 self->remember_directory(self->tabs_[self->active_tab_]);
@@ -1734,7 +1753,7 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
         else if (sym == XK_Page_Up) move_active(active_tab_ - 1);
         else if (sym == XK_Page_Down) move_active(active_tab_ + 1);
         else if (sym == XK_L || sym == XK_l) toggle_sessions();
-        else if ((sym == XK_J || sym == XK_j) && !workspace_.command_mode) manage_sets();
+        else if ((sym == XK_J || sym == XK_j) && !workspace_.isolated) manage_sets();
         else if (sym == XK_W || sym == XK_w) request_close(tabs_[active_tab_]);
         else if (sym == XK_P || sym == XK_p) open_preferences();
         else if (sym == XK_Tab || sym == XK_ISO_Left_Tab)
