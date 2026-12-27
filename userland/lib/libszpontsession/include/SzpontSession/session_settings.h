@@ -15,10 +15,17 @@
 extern "C" {
 #endif
 
-typedef struct { int repeat, acceleration, threshold; } session_input_t;
+typedef struct { int repeat, acceleration, threshold, delay_ms, rate_hz; } session_input_t;
+
+enum { SESSION_DELAY_MIN = 100, SESSION_DELAY_MAX = 1500, SESSION_RATE_MIN = 2, SESSION_RATE_MAX = 40 };
+
+/* XKB uses a whole number of milliseconds between successive repeats. */
+static inline int session_repeat_interval(session_input_t input) {
+    return input.rate_hz > 0 ? (1000 + input.rate_hz / 2) / input.rate_hz : 0;
+}
 
 static inline session_input_t session_input_defaults(void) {
-    session_input_t input = {1, 2, 4};
+    session_input_t input = {1, 2, 4, 500, 25};
     return input;
 }
 
@@ -42,7 +49,7 @@ typedef struct {
 enum {
     SESSION_LANG = 1u << 0, SESSION_ZONE = 1u << 1, SESSION_LAYOUT = 1u << 2,
     SESSION_REPEAT = 1u << 3, SESSION_ACCEL = 1u << 4, SESSION_THRESHOLD = 1u << 5,
-    SESSION_DPMS = 1u << 6
+    SESSION_DPMS = 1u << 6, SESSION_DELAY = 1u << 7, SESSION_RATE = 1u << 8
 };
 
 /* Compare values, not padding or bytes left after a shorter environment entry. */
@@ -52,6 +59,8 @@ static inline unsigned session_difference(const session_settings_t *a, const ses
     if (strcmp(a->zone, b->zone)) fields |= SESSION_ZONE;
     if (strcmp(a->layout, b->layout)) fields |= SESSION_LAYOUT;
     if (a->input.repeat != b->input.repeat) fields |= SESSION_REPEAT;
+    if (a->input.delay_ms != b->input.delay_ms) fields |= SESSION_DELAY;
+    if (a->input.rate_hz != b->input.rate_hz) fields |= SESSION_RATE;
     if (a->input.acceleration != b->input.acceleration) fields |= SESSION_ACCEL;
     if (a->input.threshold != b->input.threshold) fields |= SESSION_THRESHOLD;
     if (a->dpms_minutes != b->dpms_minutes) fields |= SESSION_DPMS;
@@ -80,6 +89,8 @@ static inline unsigned session_merge_profile(const session_settings_t *base, con
     if (take & SESSION_ZONE) strcpy(merged->zone, draft->zone);
     if (take & SESSION_LAYOUT) strcpy(merged->layout, draft->layout);
     if (take & SESSION_REPEAT) merged->input.repeat = draft->input.repeat;
+    if (take & SESSION_DELAY) merged->input.delay_ms = draft->input.delay_ms;
+    if (take & SESSION_RATE) merged->input.rate_hz = draft->input.rate_hz;
     if (take & SESSION_ACCEL) merged->input.acceleration = draft->input.acceleration;
     if (take & SESSION_THRESHOLD) merged->input.threshold = draft->input.threshold;
     if (take & SESSION_DPMS) merged->dpms_minutes = draft->dpms_minutes;
@@ -166,7 +177,9 @@ static inline int session_parse_profile(char *data, session_settings_t *out) {
         {"KEYBOARD_REPEAT", &s.input.repeat, 0, 1},
         {"POINTER_ACCEL", &s.input.acceleration, 1, 8},
         {"POINTER_THRESHOLD", &s.input.threshold, 0, 20},
-        {"DPMS_OFF_MINUTES", &s.dpms_minutes, 0, 65535 / 60}
+        {"DPMS_OFF_MINUTES", &s.dpms_minutes, 0, 65535 / 60},
+        {"KEYBOARD_DELAY_MS", &s.input.delay_ms, SESSION_DELAY_MIN, SESSION_DELAY_MAX},
+        {"KEYBOARD_RATE_HZ", &s.input.rate_hz, SESSION_RATE_MIN, SESSION_RATE_MAX}
     };
     const unsigned count = sizeof(controls) / sizeof(controls[0]);
     for (char *line = data; *line;) {
@@ -195,8 +208,8 @@ static inline int session_parse_profile(char *data, session_settings_t *out) {
         if (!next) break;
         line = next;
     }
-    /* Older complete records have either no controls or only the input trio. */
-    if (!*s.lang || !*s.zone || !*s.layout || (seen && seen != 7 && seen != (1u << count) - 1) ||
+    /* Complete legacy records: region alone, input trio, or trio plus DPMS. */
+    if (!*s.lang || !*s.zone || !*s.layout || (seen && seen != 7 && seen != 15 && seen != (1u << count) - 1) ||
         session_dpms_index(s.dpms_minutes) < 0) return -1;
     *out = s;
     return 0;
@@ -353,8 +366,9 @@ static inline int session_commit_profile(session_update_t *update, const session
     char data[256], check[256];
     session_settings_t parsed;
     int n = snprintf(data, sizeof(data), "%s\n%s\n%s\nKEYBOARD_REPEAT=%d\nPOINTER_ACCEL=%d\nPOINTER_THRESHOLD=%d\n"
-                     "DPMS_OFF_MINUTES=%d\n", s->lang, s->zone, s->layout, s->input.repeat,
-                     s->input.acceleration, s->input.threshold, s->dpms_minutes);
+                     "DPMS_OFF_MINUTES=%d\nKEYBOARD_DELAY_MS=%d\nKEYBOARD_RATE_HZ=%d\n",
+                     s->lang, s->zone, s->layout, s->input.repeat, s->input.acceleration, s->input.threshold,
+                     s->dpms_minutes, s->input.delay_ms, s->input.rate_hz);
     if (n <= 0 || n >= (int)sizeof(data) || session_parse_profile(strcpy(check, data), &parsed)) {
         errno = EINVAL;
         return -1;

@@ -150,6 +150,7 @@ public:
     struct InputControls {
         bool repeat;
         int numerator, denominator, threshold;
+        int delay_ms, interval_ms; // Preserve exact XKB timing for rollback.
     };
     bool input_controls(InputControls &out) const;
     bool set_input_controls(const InputControls &controls);

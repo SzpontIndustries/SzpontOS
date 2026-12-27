@@ -423,6 +423,15 @@ public:
         rows_.push_back({{}, {}, std::move(widget), height});
     }
 
+    void set_detail(const Widget *control, std::string detail) {
+        for (auto &row : rows_) {
+            if (row.control.get() != control) continue;
+            row.detail = std::move(detail);
+            update();
+            return;
+        }
+    }
+
     void set_status_badge(int row_idx, std::string badge, bool ok) {
         if (row_idx >= 0 && static_cast<size_t>(row_idx) < rows_.size()) {
             badges_[row_idx] = {std::move(badge), ok};
@@ -933,7 +942,7 @@ public:
             {Symbol::Desktop,  "Taskbar & Windows","Floating bottom taskbar layout, pinned apps, and window borders",
              "taskbar panel bottom floating align pinned window border radius corners"},
             {Symbol::Display,  "Display & Input",  "Graphics driver, display mode, keyboard repeat, pointer, and login",
-             "display resolution gpu drm mouse pointer keyboard repeat login dpms idle sleep screen power"},
+             "display resolution gpu drm mouse pointer keyboard repeat delay rate login dpms idle sleep screen power"},
             {Symbol::Network,  "Network",          "Active interfaces, hostname, DNS resolvers, and system daemons",
              "network ip interface eth0 hostname dns resolv sshd httpd services"},
             {Symbol::Info,     "System & About",   "Hardware summary, memory usage, storage mounts, and OS version",
@@ -1528,12 +1537,24 @@ private:
         power_card->add_full_widget(power_timeout_, 36);
         page->add_card(power_card);
 
-        auto input_card = std::make_shared<SectionCard>("Keyboard & Pointer", "Apply to update X11 and save for this account");
+        auto input_card = input_card_ = std::make_shared<SectionCard>("Keyboard & Pointer", "Apply to update X11 and save for this account");
         kbd_repeat_switch_->on_toggled.connect([this](bool on) {
             pending_region_.input.repeat = on;
             update(header_rect_);
         });
         input_card->add_row("Keyboard Auto-Repeat", "Repeat held keys automatically in X11", kbd_repeat_switch_);
+        input_card->add_row("Repeat Delay", delay_label(pending_region_.input), delay_slider_);
+        input_card->add_row("Repeat Rate", rate_label(pending_region_.input), rate_slider_);
+        delay_slider_->on_value_changed.connect([this](float v) {
+            pending_region_.input.delay_ms = static_cast<int>(v + 0.5f);
+            input_card_->set_detail(delay_slider_.get(), delay_label(pending_region_.input));
+            update(header_rect_);
+        });
+        rate_slider_->on_value_changed.connect([this](float v) {
+            pending_region_.input.rate_hz = static_cast<int>(v + 0.5f);
+            input_card_->set_detail(rate_slider_.get(), rate_label(pending_region_.input));
+            update(header_rect_);
+        });
 
         ptr_accel_slider_->on_value_changed.connect([this](float v) {
             int value = static_cast<int>(v + 0.5f);
@@ -1889,15 +1910,25 @@ private:
         return minutes ? std::to_string(minutes) + " min" : "Never";
     }
 
+    static std::string delay_label(session_input_t input) {
+        return std::to_string(input.delay_ms) + " ms before first repeat";
+    }
+
+    static std::string rate_label(session_input_t input) {
+        return std::to_string(input.rate_hz) + " repeats per second";
+    }
+
     bool display_input_changed() const {
         return session_difference(&pending_region_, &saved_region_) &
-               (SESSION_REPEAT | SESSION_ACCEL | SESSION_THRESHOLD | SESSION_DPMS);
+               (SESSION_REPEAT | SESSION_DELAY | SESSION_RATE | SESSION_ACCEL | SESSION_THRESHOLD | SESSION_DPMS);
     }
 
     void sync_display_input() {
         power_timeout_->set_selected(session_dpms_index(pending_region_.dpms_minutes), false);
         const auto &input = pending_region_.input;
         kbd_repeat_switch_->set_checked(input.repeat, false);
+        delay_slider_->set_value(input.delay_ms);
+        rate_slider_->set_value(input.rate_hz);
         ptr_accel_slider_->set_value(input.acceleration);
         ptr_thresh_slider_->set_value(input.threshold);
     }
@@ -2260,6 +2291,8 @@ private:
             case SESSION_LAYOUT: return ask("Keyboard layout", session_layout(&local), session_layout(&external));
             case SESSION_REPEAT: return ask("Key repeat", local.input.repeat ? "On" : "Off",
                                             external.input.repeat ? "On" : "Off");
+            case SESSION_DELAY: return ask("Repeat delay", delay_label(local.input), delay_label(external.input));
+            case SESSION_RATE: return ask("Repeat rate", rate_label(local.input), rate_label(external.input));
             case SESSION_ACCEL: return ask("Pointer speed", std::to_string(local.input.acceleration) + "x",
                                            std::to_string(external.input.acceleration) + "x");
             case SESSION_THRESHOLD: return ask("Pointer threshold", std::to_string(local.input.threshold) + " px",
@@ -2267,6 +2300,11 @@ private:
             case SESSION_DPMS: return ask("Screen power", power_label(local.dpms_minutes),
                                           power_label(external.dpms_minutes));
         }
+    }
+
+    static X11Backend::InputControls profile_controls(session_input_t input) {
+        return {input.repeat != 0, input.acceleration, 1, input.threshold,
+                input.delay_ms, session_repeat_interval(input)};
     }
 
     bool save_session() {
@@ -2301,7 +2339,7 @@ private:
                 if (!session_read_profile(u.home, &current) || errno == ENOENT) {
                     region = current;
                     keyboard = session_layout(&region);
-                    controls = {region.input.repeat != 0, region.input.acceleration, 1, region.input.threshold};
+                    controls = profile_controls(region.input);
                 } else restored = false;
             }
             auto &backend = X11Backend::instance();
@@ -2319,7 +2357,7 @@ private:
             return false;
         }
         if ((change_layout && !backend.set_keyboard_layout(next)) ||
-            !backend.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold})) {
+            !backend.set_input_controls(profile_controls(input))) {
             save_error_ = "X11 rejected settings.";
             return false;
         }
@@ -2596,6 +2634,9 @@ private:
     // Display & Input controls
     std::shared_ptr<SegmentedControl> power_timeout_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<Switch> kbd_repeat_switch_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<SectionCard> input_card_;
+    std::shared_ptr<Slider> delay_slider_{std::make_shared<Slider>(SESSION_DELAY_MIN, SESSION_DELAY_MAX, session_input_defaults().delay_ms)};
+    std::shared_ptr<Slider> rate_slider_{std::make_shared<Slider>(SESSION_RATE_MIN, SESSION_RATE_MAX, session_input_defaults().rate_hz)};
     std::shared_ptr<Slider> ptr_accel_slider_{std::make_shared<Slider>(1.0f, 8.0f, 2.0f)};
     std::shared_ptr<Slider> ptr_thresh_slider_{std::make_shared<Slider>(0.0f, 20.0f, 4.0f)};
     std::shared_ptr<TextBox> login_title_box_{std::make_shared<TextBox>()};

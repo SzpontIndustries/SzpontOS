@@ -701,11 +701,21 @@ public:
     ~PeerRequests() { XSync(display, False); XSetErrorHandler(previous); }
 };
 
+struct ServerLock {
+    Display *dpy;
+    explicit ServerLock(Display *d) : dpy(d) { XGrabServer(dpy); }
+    ~ServerLock() { XUngrabServer(dpy); XFlush(dpy); }
+};
+
 bool read_controls(Display *display, X11Backend::InputControls &input) {
     XKeyboardState state{};
+    unsigned delay, interval;
     if (!XGetKeyboardControl(display, &state) ||
+        !XkbGetAutoRepeatRate(display, XkbUseCoreKbd, &delay, &interval) || !delay || !interval ||
         !XGetPointerControl(display, &input.numerator, &input.denominator, &input.threshold)) return false;
     input.repeat = state.global_auto_repeat == AutoRepeatModeOn;
+    input.delay_ms = delay;
+    input.interval_ms = interval;
     return input.denominator > 0 && input.numerator >= 0 && input.threshold >= 0;
 }
 
@@ -732,28 +742,35 @@ bool X11Backend::set_input_controls(const InputControls &controls) {
     // another X client selected a value outside the settings slider range.
     if (!dpy_ || controls.numerator < 0 || controls.numerator > 32767 ||
         controls.denominator < 1 || controls.denominator > 32767 ||
-        controls.threshold < 0 || controls.threshold > 32767) return false;
+        controls.threshold < 0 || controls.threshold > 32767 ||
+        controls.delay_ms < 1 || controls.delay_ms > 65535 ||
+        controls.interval_ms < 1 || controls.interval_ms > 65535) return false;
     PeerRequests trap(dpy_);
-    XKeyboardControl keyboard{};
-    keyboard.auto_repeat_mode = controls.repeat ? AutoRepeatModeOn : AutoRepeatModeOff;
-    XChangeKeyboardControl(dpy_, KBAutoRepeatMode, &keyboard);
-    XChangePointerControl(dpy_, True, True, controls.numerator, controls.denominator, controls.threshold);
-    InputControls actual{};
-    return read_controls(dpy_, actual) && trap.ok() && actual.repeat == controls.repeat &&
-           actual.numerator == controls.numerator && actual.denominator == controls.denominator &&
-           actual.threshold == controls.threshold;
+    ServerLock lock(dpy_);
+    InputControls before{};
+    if (!read_controls(dpy_, before) || !trap.ok()) return false;
+    auto apply = [&](const InputControls &target) {
+        XKeyboardControl keyboard{};
+        keyboard.auto_repeat_mode = target.repeat ? AutoRepeatModeOn : AutoRepeatModeOff;
+        XChangeKeyboardControl(dpy_, KBAutoRepeatMode, &keyboard);
+        XChangePointerControl(dpy_, True, True, target.numerator, target.denominator, target.threshold);
+        InputControls actual{};
+        return XkbSetAutoRepeatRate(dpy_, XkbUseCoreKbd, target.delay_ms, target.interval_ms) &&
+               read_controls(dpy_, actual) && trap.ok() && actual.repeat == target.repeat &&
+               actual.delay_ms == target.delay_ms && actual.interval_ms == target.interval_ms &&
+               actual.numerator == target.numerator && actual.denominator == target.denominator &&
+               actual.threshold == target.threshold;
+    };
+    if (apply(controls)) return true;
+    trap.reset();
+    if (!apply(before)) fputs("[SzpontUI] Cannot restore X11 input controls.\n", stderr);
+    return false;
 }
 
 namespace {
 using Resources = std::unique_ptr<XRRScreenResources, decltype(&XRRFreeScreenResources)>;
 using Crtc = std::unique_ptr<XRRCrtcInfo, decltype(&XRRFreeCrtcInfo)>;
 using Output = std::unique_ptr<XRROutputInfo, decltype(&XRRFreeOutputInfo)>;
-
-struct ServerLock {
-    Display *dpy;
-    explicit ServerLock(Display *d) : dpy(d) { XGrabServer(dpy); }
-    ~ServerLock() { XUngrabServer(dpy); XFlush(dpy); }
-};
 
 // Keep exact timings, including blanking and scan flags. Mode names and XIDs
 // alone are neither unique across refresh rates nor stable across logins.

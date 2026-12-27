@@ -566,7 +566,8 @@ private:
     }
 
     bool apply_input(session_input_t input) {
-        return backend_.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold});
+        return backend_.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold,
+                                            input.delay_ms, session_repeat_interval(input)});
     }
 
     void refresh_session() {
@@ -603,16 +604,22 @@ private:
         }
 
         auto current = backend_.keyboard_layout();
-        if (current != session_layout(&profile) && !backend_.set_keyboard_layout(session_layout(&profile))) {
+        bool change_map = current != session_layout(&profile);
+        X11Backend::InputControls before{};
+        bool snapshot = change_map && backend_.input_controls(before);
+        // Map installation may reset both the repeat switch and XKB timings.
+        bool mapped = !change_map || (snapshot && backend_.set_keyboard_layout(session_layout(&profile)));
+        if (!mapped || !apply_input(profile.input)) {
+            bool restored = true;
+            if (snapshot) {
+                restored = backend_.keyboard_layout() == current || backend_.set_keyboard_layout(current);
+                restored = backend_.set_input_controls(before) && restored;
+            }
             if (!current.empty()) setenv("XKB_DEFAULT_LAYOUT", current.c_str(), 1);
-            panel_.report("Could not apply keyboard layout. Check Region & Language.",
-                          "Błąd układu klawiatury. Sprawdź ustawienia regionu.");
-        }
-        // Installing a new XKB map can itself reset auto-repeat.
-        if (!apply_input(profile.input)) {
-            if (apply_input(session_input_defaults()))
-                panel_.report("X11 rejected input profile. Using defaults.", "X11 odrzucił profil. Przywrócono ustawienia domyślne.");
-            else panel_.report("Cannot configure X11 input. Sign in again.", "Błąd ustawień wejścia X11. Zaloguj się ponownie.");
+            if (!restored) panel_.report("Cannot restore X11 input. Sign in again.",
+                                         "Nie udało się przywrócić ustawień X11. Zaloguj się ponownie.");
+            else panel_.report("Cannot apply X11 input profile. Check keyboard and pointer settings.",
+                               "Błąd profilu X11. Sprawdź ustawienia klawiatury i myszy.");
         }
         if (directory >= 0) close(directory);
         auto result = power_.apply(backend_.display(), profile.dpms_minutes);
