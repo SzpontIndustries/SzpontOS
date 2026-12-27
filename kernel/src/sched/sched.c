@@ -15,7 +15,7 @@
 static list_node_t g_ready_queue = LIST_HEAD_INIT(g_ready_queue);
 static list_node_t g_sleeping_queue = LIST_HEAD_INIT(g_sleeping_queue);
 static spinlock_t g_sched_lock = SPINLOCK_INIT;
-static volatile bool g_sched_started = false;
+static bool g_sched_started = false;
 
 static thread_t *g_idle_threads[SMP_MAX_CPUS] = {0};
 static process_t *g_idle_proc = NULL;
@@ -69,10 +69,9 @@ void sched_init_cpu(uint32_t cpu_id) {
 
         cpu_t *cpu = smp_get_cpu(cpu_id);
         if (cpu) {
+            /* Still on the boot stack. Leave current_thread NULL so the
+             * first switch saves boot RSP separately from idle_t->rsp. */
             cpu->idle_thread = idle_t;
-            if (!cpu->current_thread) {
-                cpu->current_thread = idle_t;
-            }
         }
         spinlock_release_irqrestore(&g_sched_lock, flags);
     }
@@ -90,7 +89,7 @@ void sched_init(void) {
 }
 
 bool sched_is_started(void) {
-    return g_sched_started;
+    return __atomic_load_n(&g_sched_started, __ATOMIC_ACQUIRE);
 }
 
 static void sched_yield_locked(uint64_t flags);
@@ -123,7 +122,7 @@ thread_t *sched_get_current_thread(void) {
     if (cpu && cpu->current_thread) {
         return cpu->current_thread;
     }
-    return g_idle_threads[0];
+    return cpu ? cpu->idle_thread : g_idle_threads[0];
 }
 
 process_t *sched_get_current_process(void) {
@@ -318,14 +317,14 @@ void sched_resume_thread(thread_t *thread) {
 }
 
 static void sched_yield_locked(uint64_t flags) {
-    if (!g_sched_started) {
+    if (!sched_is_started()) {
         spinlock_release_irqrestore(&g_sched_lock, flags);
         return;
     }
 
     cpu_t *cpu = smp_current_cpu();
     uint32_t cpu_id = cpu ? cpu->cpu_id : 0;
-    thread_t *idle = g_idle_threads[cpu_id] ? g_idle_threads[cpu_id] : g_idle_threads[0];
+    thread_t *idle = g_idle_threads[cpu_id];
 
     thread_t *prev = cpu ? cpu->current_thread : NULL;
     if (prev && prev != idle && prev->state == THREAD_RUNNING) {
@@ -429,7 +428,7 @@ static void sched_yield_locked(uint64_t flags) {
 }
 
 void sched_yield(void) {
-    if (!g_sched_started)
+    if (!sched_is_started())
         return;
 
     uint64_t flags;
@@ -512,9 +511,9 @@ void sched_tick(void) {
         netif_poll_all();
         timerfd_tick();
     }
-    if (!g_sched_started)
-        return;
-    sched_yield();
+    /* Only the explicit first dispatch may leave a CPU's boot stack. */
+    if (curr)
+        sched_yield();
 }
 
 void sched_start(void) {
@@ -522,13 +521,14 @@ void sched_start(void) {
     for (uint32_t i = 0; i < ncpus; i++) {
         sched_init_cpu(i);
     }
-    g_sched_started = true;
-    sched_yield();
+    /* Publish every idle context before APs can select work. Keep the
+     * first dispatch under the same lock so the BSP takes the queue head. */
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_sched_lock, &flags);
+    __atomic_store_n(&g_sched_started, true, __ATOMIC_RELEASE);
+    sched_yield_locked(flags);
 }
 
 void sched_ap_start(void) {
-    cpu_t *cpu = smp_current_cpu();
-    uint32_t cid = cpu ? cpu->cpu_id : 1;
-    sched_init_cpu(cid);
     sched_yield();
 }

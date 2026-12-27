@@ -56,7 +56,11 @@ syscall_entry:
     ; Clean up 7th argument from stack
     add rsp, 8
 
-    ; Return value from dispatcher is in RAX
+    ; Return value from dispatcher is in RAX. New fork/clone contexts
+    ; arrive with IF set. No IRQ may run on user RSP or with user GS
+    ; while CS still denotes ring 0. SYSRET restores user IF from R11.
+restore_user_context:
+    cli
 
     ; Restore user state from kernel stack
     pop rdi
@@ -86,25 +90,6 @@ arch_syscall_return:
     sub rsp, 8
     call process_check_signals
     add rsp, 8
-    pop rdi
-    pop rsi
-    pop rdx
-    pop r8
-    pop r9
-    pop r10
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    pop rbp
-    pop rcx             ; User RIP
-    pop r11             ; User RFLAGS
-    pop rsp             ; User RSP
-
     ; In child process/thread, fork/clone returns 0 in RAX
     xor rax, rax
-
-    ; Restore user GS
-    swapgs
-    o64 sysret
+    jmp restore_user_context
