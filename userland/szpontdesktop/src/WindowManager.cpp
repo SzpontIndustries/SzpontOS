@@ -226,6 +226,8 @@ bool WindowManager::initialize() {
     int event_base = 0, error_base = 0;
     shape_ = XShapeQueryExtension(display_, &event_base, &error_base);
     check_window_ = XCreateSimpleWindow(display_, root_, -1, -1, 1, 1, 0, 0, 0);
+    // This unmapped root child bounds the managed stack below shell surfaces.
+    XLowerWindow(display_, check_window_);
     Atom check = atom("_NET_SUPPORTING_WM_CHECK");
     for (auto window : {root_, check_window_}) {
         XChangeProperty(display_, window, check, XA_WINDOW, 32, PropModeReplace,
@@ -245,6 +247,7 @@ bool WindowManager::initialize() {
                               "_NET_CURRENT_DESKTOP", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
                               "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN",
                               "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MODAL",
+                              "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_BELOW",
                               "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG",
                               "_NET_CLOSE_WINDOW", "_NET_WM_NAME", "_NET_WM_PING"}) {
         supported.push_back(atom(item));
@@ -275,7 +278,7 @@ bool WindowManager::initialize() {
                 XGrabKey(display_, code, Mod1Mask | ShiftMask | noise, root_, False, GrabModeAsync, GrabModeAsync);
         }
     }
-    for (auto key : {XK_Super_L, XK_Super_R, XK_Left, XK_Right, XK_Up, XK_Down, XK_d}) {
+    for (auto key : {XK_Super_L, XK_Super_R, XK_Left, XK_Right, XK_Up, XK_Down, XK_d, XK_t}) {
         auto code = XKeysymToKeycode(display_, key);
         if (!code) continue;
         if (key == XK_Super_L || key == XK_Super_R) {
@@ -519,8 +522,15 @@ void WindowManager::refresh_relationships() {
             entry->owner = owner;
     }
     // Transient hints can arrive late, or before the owner is managed.
-    for (auto &entry : clients_)
-        if (entry->owner) assign_workspace(*entry, family_root(entry.get())->workspace);
+    for (auto &entry : clients_) {
+        if (!entry->owner) continue;
+        auto *root = family_root(entry.get());
+        assign_workspace(*entry, root->workspace);
+        if (entry->layer != root->layer) {
+            entry->layer = root->layer;
+            publish_state(*entry);
+        }
+    }
     prune_switcher();
     cancel_blocked_operations();
 }
@@ -580,8 +590,11 @@ ClientWindow *WindowManager::manage(Window id) {
     // Like the shell's override-redirect surfaces, desktop and dock windows
     // must never enter the application stack, focus history or switcher.
     for (Atom type : read_atoms(id, atom("_NET_WM_WINDOW_TYPE"))) {
-        if (type == atom("_NET_WM_WINDOW_TYPE_DESKTOP") || type == atom("_NET_WM_WINDOW_TYPE_DOCK"))
+        if (type == atom("_NET_WM_WINDOW_TYPE_DESKTOP")) {
+            XLowerWindow(display_, id);
             return nullptr;
+        }
+        if (type == atom("_NET_WM_WINDOW_TYPE_DOCK")) return nullptr;
     }
     XSelectInput(display_, id, PropertyChangeMask | FocusChangeMask);
     read_identity(*entry);
@@ -612,6 +625,8 @@ ClientWindow *WindowManager::manage(Window id) {
     geometry = clamp_frame({origin, geometry.size()}, margins, workarea_, entry->placement);
     entry->frame = XCreateSimpleWindow(display_, root_, geometry.x, geometry.y, frame_w, frame_h,
                                        0, 0, pixel(theme.surface()));
+    Window pair[] = {check_window_, entry->frame};
+    XRestackWindows(display_, pair, 2);
     XSelectInput(display_, entry->frame, ExposureMask | ButtonPressMask | ButtonReleaseMask |
                  PointerMotionMask | SubstructureRedirectMask | SubstructureNotifyMask);
     XGrabButton(display_, AnyButton, AnyModifier, id, False, ButtonPressMask,
@@ -637,10 +652,11 @@ ClientWindow *WindowManager::manage(Window id) {
     client->geometry = geometry;
     client->extents = margins;
     save_floating(*client);
+    const auto initial_states = read_atoms(id, atom("_NET_WM_STATE"));
     refresh_relationships();
     publish_workspace(*client);
     client->minimized = client->minimized || family_root(client)->minimized;
-    apply_state(*client, 1, read_atoms(id, atom("_NET_WM_STATE")), true);
+    apply_state(*client, 1, initial_states, true);
     map_frame(*client, attributes.map_state != IsUnmapped);
     cancel_blocked_operations();
     return client;
@@ -838,6 +854,8 @@ void WindowManager::publish_state(const ClientWindow &window) {
     if (vertical(window.placement)) states.push_back(atom("_NET_WM_STATE_MAXIMIZED_VERT"));
     if (horizontal(window.placement)) states.push_back(atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
     if (window.fullscreen) states.push_back(atom("_NET_WM_STATE_FULLSCREEN"));
+    if (window.layer == WindowLayer::Upper) states.push_back(atom("_NET_WM_STATE_ABOVE"));
+    if (window.layer == WindowLayer::Lower) states.push_back(atom("_NET_WM_STATE_BELOW"));
     if (window.modal) states.push_back(atom("_NET_WM_STATE_MODAL"));
     if (window.attention) states.push_back(atom("_NET_WM_STATE_DEMANDS_ATTENTION"));
     XChangeProperty(display_, window.client, atom("_NET_WM_STATE"), XA_ATOM, 32, PropModeReplace,
@@ -848,23 +866,58 @@ void WindowManager::publish_state(const ClientWindow &window) {
                     reinterpret_cast<const unsigned char *>(data), 2);
 }
 
-bool WindowManager::read_stack() {
+WindowLayer WindowManager::effective_layer(ClientWindow *root) const {
+    // Fullscreen is a temporary promotion, never a change to the EWMH preference.
+    if (focused_ && family_root(focused_) == root) {
+        for (auto *entry = focused_; entry; entry = entry->owner)
+            if (entry->fullscreen) return WindowLayer::ActiveFullscreen;
+    }
+    return root->layer;
+}
+
+void WindowManager::set_family_layer(ClientWindow *root, WindowLayer layer) {
+    for (auto &entry : clients_) {
+        if (family_root(entry.get()) != root || entry->layer == layer) continue;
+        entry->layer = layer;
+        publish_state(*entry);
+    }
+}
+
+bool WindowManager::read_stack(bool enforce_layers) {
     Window root, parent, *children = nullptr;
     unsigned count = 0;
     if (!XQueryTree(display_, root_, &root, &parent, &children, &count)) return false;
     std::unordered_map<Window, ClientWindow *> frames;
     for (const auto &entry : clients_) frames.emplace(entry->frame, entry.get());
     stacking_.clear();
+    bool past_ceiling = false, escaped = false;
     for (unsigned i = 0; i < count; ++i) {
+        if (children[i] == check_window_) past_ceiling = true;
         auto it = frames.find(children[i]);
-        if (it != frames.end()) stacking_.push_back(it->second);
+        if (it == frames.end()) continue;
+        stacking_.push_back(it->second);
+        if (past_ceiling) escaped = true;
     }
     if (children) XFree(children);
+    if (enforce_layers) {
+        // Keep the server's order within each layer, including iconic families.
+        auto lower = [&](auto *a, auto *b) {
+            return effective_layer(family_root(a)) < effective_layer(family_root(b));
+        };
+        if (escaped || !std::is_sorted(stacking_.begin(), stacking_.end(), lower)) {
+            auto ordered = stacking_;
+            std::stable_sort(ordered.begin(), ordered.end(), lower);
+            std::vector<Window> ids{check_window_};
+            for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) ids.push_back((*it)->frame);
+            XRestackWindows(display_, ids.data(), ids.size());
+            return read_stack(); // Publish only the order confirmed by the server.
+        }
+    }
     return true;
 }
 
 void WindowManager::refresh_properties() {
-    const bool have_stack = read_stack();
+    const bool have_stack = read_stack(true);
     std::vector<Window> ids;
     for (const auto &client : clients_) ids.push_back(client->client);
     XChangeProperty(display_, root_, atom("_NET_CLIENT_LIST"), XA_WINDOW, 32, PropModeReplace,
@@ -903,35 +956,47 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
                     y ? Placement::Vertical : Placement::Floating;
     }
     const bool fullscreen = update(window.fullscreen, full);
+    const bool above = requested("_NET_WM_STATE_ABOVE");
+    const bool below = requested("_NET_WM_STATE_BELOW");
+    auto layer = window.layer;
+    // Evaluate duplicate atoms once. If both would be enabled, ABOVE wins.
+    if (above && update(layer == WindowLayer::Upper, true)) layer = WindowLayer::Upper;
+    else if (below && update(layer == WindowLayer::Lower, true)) layer = WindowLayer::Lower;
+    else if ((above && layer == WindowLayer::Upper) || (below && layer == WindowLayer::Lower))
+        layer = WindowLayer::Normal;
+    const bool layer_changed = layer != window.layer;
     const bool modal = update(window.modal, requested("_NET_WM_STATE_MODAL"));
     const bool attention = update(window.attention, requested("_NET_WM_STATE_DEMANDS_ATTENTION")) &&
                            focused_ != &window;
     const bool modal_changed = modal != window.modal;
     const bool layout_changed = placement != window.placement || fullscreen != window.fullscreen;
-    if (!initial && !layout_changed && !modal_changed && attention == window.attention) return;
+    if (!initial && !layout_changed && !modal_changed && !layer_changed && attention == window.attention) return;
     window.modal = modal;
     window.attention = attention;
+    if (layer_changed) set_family_layer(family_root(&window), layer);
     if (initial || layout_changed) place(window, placement, fullscreen);
-    else publish_state(window);
+    else if (!layer_changed) publish_state(window);
     if (initial) return;
     if (modal_changed) {
         ++client_revision_;
         cancel_blocked_operations();
         sync_family(window);
     } else {
-        if (layout_changed && focused_ && family_root(focused_) == family_root(&window))
+        if ((layout_changed || layer_changed) && focused_ && family_root(focused_) == family_root(&window))
             raise_family(focused_);
         refresh_properties();
     }
 }
 
 void WindowManager::place(ClientWindow &window, Placement placement, bool fullscreen) {
+    const bool leaving_fullscreen = window.fullscreen && !fullscreen;
     if (drag_.window == &window) finish_drag(true);
     if (window.hints.fixed()) placement = Placement::Floating;
     window.placement = placement;
     window.fullscreen = fullscreen;
     configure(window, restored_geometry(window));
     publish_state(window);
+    if (leaving_fullscreen) refresh_properties();
 }
 
 Rect WindowManager::restored_geometry(const ClientWindow &window) const {
@@ -981,7 +1046,19 @@ std::vector<ClientWindow *> WindowManager::family_order(ClientWindow *window) co
 }
 
 void WindowManager::raise_family(ClientWindow *window) {
-    for (auto *entry : family_order(window)) XRaiseWindow(display_, entry->frame);
+    auto *root = family_root(window);
+    const auto layer = effective_layer(root);
+    Window ceiling = check_window_;
+    for (auto *entry : stacking_) {
+        if (effective_layer(family_root(entry)) > layer) {
+            ceiling = entry->frame;
+            break;
+        }
+    }
+    const auto order = family_order(focus_target(window));
+    std::vector<Window> ids{ceiling};
+    for (auto it = order.rbegin(); it != order.rend(); ++it) ids.push_back((*it)->frame);
+    XRestackWindows(display_, ids.data(), ids.size());
 }
 
 void WindowManager::restack(ClientWindow &window, Window sibling, long mode) {
@@ -993,6 +1070,7 @@ void WindowManager::restack(ClientWindow &window, Window sibling, long mode) {
 
     auto *root = family_root(&window);
     auto *other_root = family_root(other);
+    if (other_root == root && active_target(root) != root) return;
     // When placing next to another family, don't split its transient chain.
     // Conditional modes must instead test the exact requested sibling: let X
     // evaluate visibility, shapes and overlap after any geometry changes.
@@ -1006,7 +1084,11 @@ void WindowManager::restack(ClientWindow &window, Window sibling, long mode) {
     XWindowChanges changes{};
     changes.stack_mode = static_cast<int>(mode);
     changes.sibling = other ? other->frame : None;
-    XConfigureWindow(display_, window.frame, CWStackMode | (other ? CWSibling : 0), &changes);
+    if (!other && mode == Above) {
+        changes.sibling = check_window_;
+        changes.stack_mode = Below;
+    }
+    XConfigureWindow(display_, window.frame, CWStackMode | (changes.sibling ? CWSibling : 0), &changes);
 
     // Keep the requested frame at its server-selected position. Rebuild only
     // its family around it, preserving sibling order and enforcing ownership.
@@ -1016,7 +1098,7 @@ void WindowManager::restack(ClientWindow &window, Window sibling, long mode) {
 }
 
 void WindowManager::align_family(ClientWindow &window) {
-    auto order = family_order(family_root(&window));
+    auto order = family_order(active_target(family_root(&window)));
     auto anchor = std::find(order.begin(), order.end(), &window);
     if (anchor != order.end()) {
         XWindowChanges changes{};
@@ -1441,7 +1523,7 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
     }
     for (auto *entry : live) sync_visibility(*entry);
     publish_showing_desktop();
-    read_stack();
+    read_stack(true);
     if (!restore_focus) return;
     const auto time = server_time();
     auto restore = [&](ClientWindow *entry) {
@@ -2266,6 +2348,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             if (event.type == KeyRelease) {
                 if (key == XK_d) desktop_key_release_ = event.xkey.time;
+                if (key == XK_t) layer_key_release_ = event.xkey.time;
                 if (key >= XK_1 && key <= XK_4) workspace_key_release_[key - XK_1] = event.xkey.time;
                 break;
             }
@@ -2287,7 +2370,11 @@ bool WindowManager::handle_event(const XEvent &event) {
                     return true;
                 }
                 if (!focused_) return true;
-                if (key == XK_Left) place(*focused_, Placement::Left);
+                if (key == XK_t) {
+                    if (!layer_key_release_ || event.xkey.time != layer_key_release_)
+                        apply_state(*focused_, 2, {atom("_NET_WM_STATE_ABOVE")}, false);
+                }
+                else if (key == XK_Left) place(*focused_, Placement::Left);
                 else if (key == XK_Right) place(*focused_, Placement::Right);
                 else if (key == XK_Up) place(*focused_, Placement::Maximized);
                 else if (key == XK_Down) place(*focused_, Placement::Floating);

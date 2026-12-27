@@ -14,6 +14,7 @@
 namespace SzpontDesktop {
 
 enum class Placement { Floating, Left, Right, Horizontal, Vertical, Maximized };
+enum class WindowLayer { Lower, Normal, Upper, ActiveFullscreen };
 enum class CloseRequest { Pending, Requested, Unsupported, Forced };
 enum class RecoveryAction { Wait, Cancel, Force };
 
@@ -48,6 +49,7 @@ struct ClientWindow {
     bool extents_published{};
     int requested_border{}; // ICCCM border, suppressed while reparented.
     Placement placement{Placement::Floating};
+    WindowLayer layer{WindowLayer::Normal};
     bool fullscreen{false};
     bool minimized{false};
     unsigned workspace{};
@@ -134,7 +136,9 @@ private:
     void read_identity(ClientWindow &window);
     void read_normal_hints(ClientWindow &window);
     void refresh_properties();
-    bool read_stack();
+    bool read_stack(bool enforce_layers = false);
+    WindowLayer effective_layer(ClientWindow *root) const;
+    void set_family_layer(ClientWindow *root, WindowLayer layer);
     void restack(ClientWindow &window, Window sibling, long mode);
     void align_family(ClientWindow &window);
     std::vector<ClientWindow *> family_order(ClientWindow *window) const;
@@ -218,6 +222,7 @@ private:
     bool super_pressed_{false};
     bool super_alone_{false};
     Time desktop_key_release_{};
+    Time layer_key_release_{};
     Time workspace_key_release_[workspace_count]{};
     mutable std::unordered_map<std::string, Atom> atom_cache_;
     Atom atom(const char *name) const;
