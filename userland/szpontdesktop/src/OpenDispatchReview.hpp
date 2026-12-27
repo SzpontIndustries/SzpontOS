@@ -1,0 +1,294 @@
+#pragma once
+
+// Private to xdg-open: the saved plan contains no executable command. Rebuild
+// handlers from the registry, then compare the launch context and file tokens.
+struct Dispatch {
+    using Writer = OpenDispatchJournal::Writer;
+    using Reader = OpenDispatchJournal::Reader;
+    enum Result : unsigned long { Pending, Unknown, Confirmed, Failed };
+    struct Item {
+        size_t group{}, attempt{};
+        Result result{Pending};
+        int error{};
+        bool unresolved{};
+    };
+    struct Group {
+        Handler handler;
+        unsigned long fingerprint{};
+    };
+    OpenDispatchJournal journal;
+    std::vector<Group> groups;
+    std::vector<Item> items;
+    std::string base, canonical;
+    file_version_t identity{};
+    size_t sequence{};
+
+    static std::string absolute(const std::string &name) {
+        if (name.empty() || name.front() == '/') return name;
+        char cwd[PATH_MAX];
+        if (!getcwd(cwd, sizeof(cwd))) return {};
+        return std::string(cwd) + (cwd[1] ? "/" : "") + name;
+    }
+
+    static bool pin(Writer &out, std::string path, const std::string &cwd, bool executable) {
+        auto locate = [&](std::string candidate) {
+            if (!cwd.empty() && candidate.front() != '/') candidate = cwd + '/' + candidate;
+            char target[PATH_MAX];
+            file_version_t token{};
+            if ((executable && access(candidate.c_str(), X_OK)) || !realpath(candidate.c_str(), target) ||
+                szpont_lversion(target, &token)) return false;
+            out.text(target);
+            out.version(token);
+            return true;
+        };
+        if (path.empty()) return false;
+        if (path.find('/') != path.npos) return locate(path);
+        const char *env = getenv("PATH");
+        std::string search = env && *env ? env : _PATH_DEFPATH;
+        if (search.size() >= 512) return false;
+        for (size_t start = 0; start < search.size();) {
+            auto stop = search.find(':', start);
+            auto dir = search.substr(start, stop - start);
+            if (!dir.empty() && locate(dir + '/' + path)) return true;
+            if (stop == search.npos) break;
+            start = stop + 1;
+        }
+        return false;
+    }
+
+    static bool signature(const XdgApp &app, const std::string &terminal, unsigned long &value) {
+        Writer key;
+        for (auto field : {&app.id, &app.desktop_file, &app.application_dir, &app.exec, &app.name,
+                           &app.icon, &app.path, &app.try_exec, &app.startup_class}) key.text(*field);
+        key.word(app.terminal);
+        // The first Exec token may contain quoting, escapes and literal %%.
+        std::string program;
+        bool quoted = false;
+        for (size_t i = 0; i < app.exec.size(); ++i) {
+            char c = app.exec[i];
+            if (c == '"') quoted = !quoted;
+            else if (c == '\\' && i + 1 < app.exec.size()) program += app.exec[++i];
+            else if (!quoted && isspace(static_cast<unsigned char>(c))) {
+                if (!program.empty()) break;
+            } else program += c;
+        }
+        for (size_t i = 0; (i = program.find("%%", i)) != program.npos; ++i) program.erase(i, 1);
+        if (!pin(key, app.desktop_file, {}, false) || !pin(key, program, app.path, true) ||
+            (app.terminal && !pin(key, terminal, app.path, true))) return false;
+        value = DocumentLaunch::checksum(14695981039346656037UL, key.data);
+        return true;
+    }
+
+    bool matches(const Batch &batch, const std::string &terminal) const {
+        if (items.empty()) return true;
+        const auto &group = groups[items[batch.documents.front().input_index].group - 1];
+        unsigned long key;
+        return signature(batch.handler->app, terminal, key) && key == group.fingerprint;
+    }
+
+    bool create(const Options &options, const std::vector<Batch> &batches, const std::string &terminal) {
+        Writer plan;
+        plan.word(options.mode == Mode::Open);
+        plan.word(options.folder);
+        plan.word(options.position.line);
+        plan.word(options.position.column);
+        plan.word(options.base_directory != nullptr);
+        if (options.base_directory) {
+            base = absolute(options.base_directory);
+            char resolved[PATH_MAX];
+            if (base.empty() || base.size() >= PATH_MAX || !realpath(base.c_str(), resolved) ||
+                szpont_lversion(resolved, &identity) || !options.root.current()) return false;
+            canonical = resolved;
+            if (options.root.join(".") != canonical + (canonical == "/" ? "." : "/.")) return false;
+            plan.text(base); plan.text(canonical); plan.version(identity);
+        }
+        plan.word(options.operands.size());
+        for (const auto &record : options.operands) plan.text(record);
+        items.resize(options.operands.size());
+        plan.word(batches.size());
+        for (const auto &batch : batches) {
+            const auto &app = batch.handler->app;
+            auto &group = groups.emplace_back();
+            if (!XdgRegistry::valid_id(app.id) || !signature(app, terminal, group.fingerprint)) return false;
+            plan.text(app.id); plan.word(group.fingerprint);
+            plan.word(batch.documents.size());
+            for (const auto &doc : batch.documents) {
+                auto operand = absolute(doc.operand);
+                if (operand.empty() || operand.size() >= PATH_MAX) return false;
+                items[doc.input_index].group = groups.size();
+                plan.word(doc.input_index); plan.text(operand); plan.text(doc.path); plan.text(doc.mime);
+                plan.version(doc.version); plan.version(doc.directory);
+            }
+        }
+        return journal.create(options.state, plan);
+    }
+
+    bool decode(Reader &in, Options &options, std::vector<Batch> &batches) {
+        size_t defaults, folder, rooted, count, total;
+        auto &pos = options.position;
+        if (!in.word(defaults) || defaults > 1 || !in.word(folder) || folder > 1 ||
+            !in.word(pos.line) || !in.word(pos.column) || pos.line > LONG_MAX || pos.column > LONG_MAX ||
+            !!pos.line != !!pos.column || !in.word(rooted) || rooted > 1) return false;
+        options.mode = defaults ? Mode::Open : Mode::App;
+        options.folder = folder;
+        if (rooted && (!in.text(base) || base.front() != '/' || !in.text(canonical) || canonical.front() != '/' ||
+                       !in.version(identity))) return false;
+        if (!in.word(count) || count > Options::max_paths || (pos.line && (folder || count != 1))) return false;
+        items.resize(count);
+        size_t available = Options::max_bytes;
+        for (size_t i = 0; i < count; ++i) {
+            auto &record = options.operands.emplace_back();
+            if (!in.text(record, Options::max_bytes) || record.size() >= available) return false;
+            available -= record.size() + 1;
+        }
+        if (!in.word(total) || total > count) return false;
+        groups.resize(total);
+        for (size_t i = 0; i < total; ++i) {
+            auto &group = groups[i];
+            auto &id = group.handler.app.id;
+            size_t n;
+            if (!in.text(id) || !XdgRegistry::valid_id(id) || !in.word(group.fingerprint) ||
+                !in.word(n) || !n || n > count) return false;
+            Batch batch{&group.handler, {}};
+            for (size_t j = 0; j < n; ++j) {
+                auto &doc = batch.documents.emplace_back(pos);
+                auto &index = doc.input_index;
+                if (!in.word(index) || index >= count || items[index].group || !in.text(doc.operand) ||
+                    doc.operand.front() != '/' || !in.text(doc.path) || doc.path.front() != '/' || !in.text(doc.mime) ||
+                    !in.version(doc.version) || !in.version(doc.directory)) return false;
+                items[index].group = i + 1;
+                doc.folder = folder;
+                auto slash = doc.path.rfind('/');
+                doc.parent = doc.path.substr(0, slash ? slash : 1);
+                if (folder && (doc.mime != "inode/directory" ||
+                    !DocumentLaunch::same_object(doc.directory, batch.documents.front().directory))) return false;
+                if (rooted) doc.root = &options.root;
+            }
+            batches.push_back(std::move(batch));
+        }
+        return true;
+    }
+
+    bool replay(Reader &in) {
+        size_t result, error, count, group = 0;
+        if (!in.word(result) || result < Unknown || result > Failed || !in.word(error) || error > INT_MAX ||
+            !in.word(count) || !count || count > items.size()) return false;
+        if (result == Unknown) ++sequence;
+        for (size_t i = 0; i < count; ++i) {
+            size_t index;
+            if (!in.word(index) || index >= items.size()) return false;
+            auto &item = items[index];
+            if (!item.group || (group && group != item.group) || item.result == Confirmed ||
+                (result != Unknown && item.result != Unknown)) return false;
+            group = item.group;
+            if (result == Unknown) {
+                // Failure of an explicit retry says nothing about delivery of
+                // the original attempt. Never turn it into an automatic retry.
+                item.unresolved = item.result == Unknown;
+                item.attempt = sequence;
+            } else if (item.attempt != sequence) return false;
+            item.result = result == Failed && item.unresolved ? Unknown : static_cast<Result>(result);
+            item.error = error;
+        }
+        return true;
+    }
+
+    bool record(const Batch &batch, size_t start, size_t count, Result result, int error = 0) {
+        if (items.empty()) return true;
+        Writer event;
+        event.word(result); event.word(error); event.word(count);
+        for (size_t i = start; i < start + count; ++i) event.word(batch.documents[i].input_index);
+        if (journal.append(event)) return true;
+        fputs("xdg-open: cannot synchronize state; stopped dispatch, inspect --review-state before retrying\n", stderr);
+        return false;
+    }
+
+    int restore(Options &options, std::vector<Batch> &batches, Review &review, const std::string &terminal) {
+        auto name = options.resume ? options.resume : options.discard ? options.discard : options.review_state;
+        std::vector<Batch> saved;
+        if (!journal.load(name, options.resume != nullptr, [&](Reader &in, bool plan) {
+                return plan ? decode(in, options, saved) : replay(in);
+            })) {
+            fputs("xdg-open: invalid, inaccessible or busy dispatch journal\n", stderr);
+            return DocumentError;
+        }
+        if (options.discard) {
+            if (journal.discard()) return 0;
+            fputs("xdg-open: cannot remove or synchronize journal\n", stderr);
+            return DocumentError;
+        }
+        file_version_t now{};
+        bool base_ok = base.empty() || (options.root.prepare(base.c_str()) &&
+            options.root.join(".") == canonical + (canonical == "/" ? "." : "/.") &&
+            !szpont_lversion(canonical.c_str(), &now) && DocumentLaunch::same_object(identity, now));
+        if (!base_ok) fputs("xdg-open: collection base changed or unavailable\n", stderr);
+        std::vector<std::string> status(items.size(), "skipped");
+        std::map<std::string, std::vector<XdgApp>> candidates;
+        for (size_t i = 0; i < saved.size(); ++i) {
+            auto &batch = saved[i];
+            auto &handler = groups[i].handler;
+            // A multi-file Exec may span several associations. An obsolete
+            // default for one type must not suppress other eligible types.
+            std::map<std::string, bool> checked;
+            auto eligible = [&](const std::string &mime) {
+                auto [entry, fresh] = checked.try_emplace(mime, false);
+                if (!fresh) return entry->second;
+                auto [list, scan] = candidates.try_emplace(mime);
+                auto &apps = list->second;
+                if (scan) {
+                    XdgRegistry::Version version;
+                    if (resolve("xdg-open", mime, apps, options.mode == Mode::Open, version)) apps.clear();
+                }
+                auto app = select_app("xdg-open", mime, apps, handler.app.id);
+                unsigned long key;
+                if (!app || !signature(*app, terminal, key) || key != groups[i].fingerprint ||
+                    (!options.folder && batch.documents.size() > app->document_batch_size())) {
+                    fprintf(stderr, "xdg-open: application changed or unavailable: %s (%s)\n", handler.app.id.c_str(), mime.c_str());
+                    return false;
+                }
+                handler.app = *app;
+                entry->second = true;
+                return true;
+            };
+            size_t previous = 0;
+            for (auto &doc : batch.documents) {
+                const auto &item = items[doc.input_index];
+                auto &label = status[doc.input_index];
+                if (item.result == Confirmed) { label = "confirmed"; continue; }
+                bool unknown = item.result == Unknown;
+                if (unknown && options.resume && !options.retry_unknown) {
+                    fprintf(stderr, "xdg-open: unknown result for %s; use --retry-unknown to repeat\n", printable(doc.path).c_str());
+                    review.failure = Conflict;
+                    continue;
+                }
+                bool current = base_ok && (base.empty() || (options.root.valid_record(options.operands[doc.input_index]) &&
+                    options.root.join(options.operands[doc.input_index]) == doc.operand && options.root.contains(doc.path))) &&
+                    doc.current() && doc.recheck_type();
+                label = unknown ? "unknown" : item.result == Failed ? "failed" : "unsent";
+                if (!current || !eligible(doc.mime)) {
+                    label += !current ? ":stale" : ":stale-application";
+                    review.failure = Conflict;
+                    continue;
+                }
+                if (!options.resume) continue;
+                // Preserve distinct attempt boundaries after E2BIG splitting.
+                if (previous != item.attempt || batches.empty() || batches.back().handler != &handler)
+                    batches.push_back({&handler, {}});
+                previous = item.attempt;
+                batches.back().documents.push_back(std::move(doc));
+            }
+        }
+        if (options.review_state) {
+            if (!base.empty()) printf("base\t%s\t%s\n", printable(base).c_str(), base_ok ? "current" : "stale");
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto &item = items[i];
+                const char *id = item.group ? groups[item.group - 1].handler.app.id.c_str() : "-";
+                printf("%zu\tgroup=%zu\tattempt=%zu\t%s\t%s\t%s\t%s\n", i + 1, item.group, item.attempt,
+                       status[i].c_str(), id, printable(options.operands[i]).c_str(), item.error ? strerror(item.error) : "-");
+            }
+            return fflush(stdout) ? DocumentError : 0;
+        }
+        options.review = true; // skip stale guards without re-approving their replacements
+        return 0;
+    }
+};

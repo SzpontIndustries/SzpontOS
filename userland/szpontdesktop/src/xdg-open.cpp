@@ -2,14 +2,17 @@
 #include "OpenCollectionRoot.hpp"
 #include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
+#include "OpenDispatchJournal.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <charconv>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <paths.h>
 #include <set>
 #include <signal.h>
 #include <string_view>
@@ -53,7 +56,12 @@ constexpr const char *usage =
     "  --print0     With --review, export selected NUL-terminated paths in input order instead of opening\n"
     "               i selects individual paths within a group; no default application required\n"
     "  --app ID     Open once with a compatible desktop ID\n"
-    "  --remember   Save --choose or --app selections for this account\n";
+    "  --remember   Save --choose or --app selections for this account\n"
+    "  --state=FILE Create a new dispatch journal instead of --remaining0; only selected paths can resume\n"
+    "  --resume=FILE Resume pending journal groups (unknown results require --retry-unknown)\n"
+    "  --review-state=FILE Show every journal record and its result\n"
+    "  --discard=FILE Remove a dispatch journal without launching anything\n"
+    "  --retry-unknown With --resume, repeat unknown groups even if this may open duplicates\n";
 
 enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
 struct Position {
@@ -92,6 +100,8 @@ struct Options {
     std::vector<DocumentLaunch::File> approved;
     bool folder{};
     bool review{};
+    const char *state{}, *resume{}, *review_state{}, *discard{};
+    bool retry_unknown{};
 
     bool filtering() const { return mode == Mode::FilterMime || mode == Mode::FilterApp; }
 
@@ -153,6 +163,18 @@ struct Options {
             }
             else if (arg == "--show-in-folder" && !folder) folder = true;
             else if (arg == "--review" && !review) review = true;
+            else if (arg == "--retry-unknown" && !retry_unknown) retry_unknown = true;
+            else if (auto key = arg.substr(0, arg.find('=')); key == "--state" || key == "--resume" ||
+                     key == "--review-state" || key == "--discard") {
+                if (state || resume || review_state || discard) return false;
+                if (key == arg && ++i == argc) return false;
+                const char *path = key == arg ? argv[i] : argv[i] + key.size() + 1;
+                if (!*path || !strcmp(path, "-")) return false;
+                if (key == "--state") state = path;
+                else if (key == "--resume") resume = path;
+                else if (key == "--review-state") review_state = path;
+                else discard = path;
+            }
             else if (arg == "--remember" && !remember) remember = true;
             else if (mode != Mode::Open) return false;
             else if (arg == "--print0") mode = Mode::Print0;
@@ -181,6 +203,11 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (retry_unknown && !resume) return false;
+        if (resume || review_state || discard)
+            return operands.empty() && !files0_from && !base_directory && !remaining0 && !review && !folder &&
+                   !remember && !position.line && !position.column && mode == Mode::Open;
+        if (state && (remaining0 || (mode != Mode::Open && mode != Mode::Choose && mode != Mode::App))) return false;
         if (base_directory && !files0_from) return false;
         if (mode == Mode::Print0 && !review) return false;
         if (remaining0 && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App) return false;
@@ -188,7 +215,7 @@ struct Options {
             if (folder || remember || position.line || position.column ||
                 (review && (filtering() || mode == Mode::List || mode == Mode::Query || mode == Mode::Reset))) return false;
         }
-        if (review || filtering() || remaining0) {
+        if (review || filtering() || remaining0 || state) {
             size_t remaining = max_bytes;
             for (const auto &arg : operands) {
                 if (operands.size() > max_paths || arg.size() >= remaining) {
@@ -537,6 +564,8 @@ struct Batch {
     }
 };
 
+#include "OpenDispatchReview.hpp"
+
 int finish(const Options &options, const std::vector<Batch> &batches, size_t launched, int status) {
     if (!options.remaining0) return status;
     auto changed_base = [&] {
@@ -654,6 +683,8 @@ int publish(const std::vector<Batch> &batches, Mode mode, const XdgRegistry::Cho
     if (rejected) return rejected;
     return report_update("xdg-open", result);
 }
+int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispatch &dispatch,
+           const std::string &terminal, const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions);
 } // namespace
 
 int main(int argc, char **argv) {
@@ -669,6 +700,15 @@ int main(int argc, char **argv) {
         }
         fputs(usage, stderr);
         return Usage;
+    }
+    Dispatch dispatch;
+    Review review;
+    std::vector<Batch> batches;
+    if (options.resume || options.review_state || options.discard) {
+        const auto terminal = options.discard ? std::string{} : DesktopConfig::load().terminal;
+        if (int error = dispatch.restore(options, batches, review, terminal)) return error;
+        if (!options.resume) return 0;
+        return launch(options, batches, review, dispatch, terminal, {}, {});
     }
     if (options.base_directory && !options.root.prepare(options.base_directory)) {
         perror("xdg-open: --base-directory");
@@ -687,9 +727,8 @@ int main(int argc, char **argv) {
             fputs("xdg-open: collection base changed while reading manifest\n", stderr);
             return DocumentError;
         }
-        if (options.operands.empty() && !options.review) return finish(options, {}, 0, 0);
+        if (options.operands.empty() && !options.review && !options.state) return finish(options, {}, 0, 0);
     }
-    Review review;
     if (options.review && !review.connect()) return AssociationError;
     const auto mode = options.mode;
     const bool persist = options.remember || mode == Mode::Reset;
@@ -818,7 +857,6 @@ int main(int argc, char **argv) {
     }
 
     // Preserve operand order when different MIME types share one %F/%U.
-    std::vector<Batch> batches;
     std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> folders;
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
@@ -850,6 +888,18 @@ int main(int argc, char **argv) {
         batch->documents.push_back(std::move(doc));
     }
     if (mode == Mode::Reset) return publish(batches, mode, choices, versions);
+    const auto terminal = DesktopConfig::load().terminal;
+    if (options.state && !dispatch.create(options, batches, terminal)) {
+        fputs("xdg-open: cannot pin selection or create a new journal; no groups launched\n", stderr);
+        return DocumentError;
+    }
+    return launch(options, batches, review, dispatch, terminal, choices, versions);
+}
+
+namespace {
+int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispatch &dispatch,
+           const std::string &terminal, const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions) {
+    const auto mode = options.mode;
     if (batches.empty()) return finish(options, batches, 0, review.failure);
     // Check every selected nano operand before publishing any defaults or
     // starting the first group. Keep rejected groups pending for --remaining0.
@@ -880,7 +930,6 @@ int main(int argc, char **argv) {
         return options.base_directory ? finish(options, batches, 0, LaunchError) : LaunchError;
     }
     XCloseDisplay(connection);
-    const auto terminal = DesktopConfig::load().terminal;
     if (options.remember) {
         if (int error = publish(batches, mode, choices, versions)) return finish(options, batches, 0, error);
     } else if (batches.size() > 1 && !options.folder && !options.review) {
@@ -914,14 +963,32 @@ int main(int argc, char **argv) {
             // Recheck the whole approval before committing to the first exec.
             if (!error && !launched && !options.review && (options.folder || options.files0_from || !options.approved.empty()))
                 error = current_selection(batches);
+            if (!error && !dispatch.matches(batch, terminal)) {
+                fprintf(stderr, "xdg-open: application changed: %s\n", app.id.c_str());
+                error = Conflict;
+            }
+            if (!error && !dispatch.record(batch, start, count, Dispatch::Unknown))
+                return launched ? PartialLaunch : DocumentError;
+            if (!error && (options.state || options.resume)) {
+                // fsync may block. Recheck the exact selection after the durable
+                // intent, immediately before handing off the original envelope.
+                error = batch.validate(start, count, mode);
+                if (!error && !dispatch.matches(batch, terminal)) error = Conflict;
+                if (error && !dispatch.record(batch, start, count, Dispatch::Failed, ECANCELED))
+                    return launched ? PartialLaunch : DocumentError;
+            }
             if (!error) {
                 if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
                     batch.handed_off += count;
                     ++launched;
+                    if (!dispatch.record(batch, start, count, Dispatch::Confirmed)) return PartialLaunch;
                     continue;
                 }
-                if (errno == E2BIG && files.size() > 1) { limit = count / 2; continue; }
                 const int issue = errno;
+                // A broken exec status pipe cannot establish non-delivery.
+                if (issue != EIO && !dispatch.record(batch, start, count, Dispatch::Failed, issue))
+                    return launched ? PartialLaunch : DocumentError;
+                if (issue == E2BIG && files.size() > 1) { limit = count / 2; continue; }
                 if ((issue == ECANCELED || issue == EILSEQ) && app.document_receiver() == XdgApp::Receiver::Nano) {
                     // XdgApp already reported the path and the specific reason.
                     error = issue == ECANCELED ? batch.documents[start].invalid() : DocumentError;
@@ -943,3 +1010,4 @@ int main(int argc, char **argv) {
     }
     return finish(options, batches, launched, launched && review.failure ? PartialLaunch : review.failure);
 }
+} // namespace
