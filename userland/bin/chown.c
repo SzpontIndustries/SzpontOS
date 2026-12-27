@@ -11,9 +11,14 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static uid_t uid = (uid_t)-1;
-static gid_t gid = (gid_t)-1;
-static bool recursive, no_dereference, verbose;
+typedef struct {
+    uid_t uid;
+    gid_t gid;
+} Ownership;
+
+static Ownership target = { (uid_t)-1, (gid_t)-1 };
+static Ownership from = { (uid_t)-1, (gid_t)-1 };
+static bool recursive, no_dereference, verbose, changes, dry_run;
 static char traversal = 'P';
 static int status;
 
@@ -37,7 +42,9 @@ static bool parse_id(const char *text, uint32_t *id) {
     return true;
 }
 
-static bool parse_owner(char *owner) {
+static bool parse_owner(char *owner, Ownership *out) {
+    uid_t uid = (uid_t)-1;
+    gid_t gid = (gid_t)-1;
     char *group = strchr(owner, ':');
     if (group) *group++ = '\0';
     if ((!*owner && (!group || !*group)) || (group && strchr(group, ':'))) {
@@ -69,6 +76,7 @@ static bool parse_owner(char *owner) {
             return false;
         }
     }
+    *out = (Ownership){ uid, gid };
     return true;
 }
 
@@ -91,42 +99,119 @@ static char *child_path(const char *path, const char *name) {
     return result;
 }
 
-static void changed(const char *path, const struct stat *st, int result) {
-    if (result < 0) report(path, errno);
-    else if (verbose)
-        printf("%s: %u:%u -> %u:%u\n", path, st->st_uid, st->st_gid,
-               uid == (uid_t)-1 ? st->st_uid : uid,
-               gid == (gid_t)-1 ? st->st_gid : gid);
+typedef struct {
+    int parent, flags;
+    const char *name, *path;
+    struct stat entry, expected;
+} Object;
+
+static bool same_object(const char *path, const struct stat *expected, const struct stat *st) {
+    if (expected->st_dev == st->st_dev && expected->st_ino == st->st_ino &&
+        !((expected->st_mode ^ st->st_mode) & S_IFMT)) return true;
+    fprintf(stderr, "chown: %s: object changed during traversal\n", path);
+    status = 1;
+    return false;
 }
 
-static void visit(int parent, const char *name, const char *path, const Ancestor *chain) {
-    bool follow = !no_dereference && (!recursive || traversal == 'L' ||
-                                      (traversal == 'H' && !chain));
-    int flags = follow ? 0 : AT_SYMLINK_NOFOLLOW;
-    struct stat st;
-    if (fstatat(parent, name, &st, flags) < 0) {
-        report(path, errno);
-        return;
-    }
-    if (!recursive || !S_ISDIR(st.st_mode)) {
-        changed(path, &st, fchownat(parent, name, uid, gid, flags));
-        return;
-    }
+static bool matches(const struct stat *st) {
+    return (from.uid == (uid_t)-1 || from.uid == st->st_uid) &&
+           (from.gid == (gid_t)-1 || from.gid == st->st_gid);
+}
 
-    /* Check only active ancestors: a second operand or another branch
-     * reaching the same directory is not a cycle. */
-    for (const Ancestor *a = chain; a; a = a->parent) {
-        if (a->dev == st.st_dev && a->ino == st.st_ino) {
-            fprintf(stderr, "chown: %s: directory cycle\n", path);
-            status = 1;
+static void skipped(const char *path, const struct stat *st, const char *reason) {
+    if (verbose || dry_run)
+        printf("%s: skipped (%s), %u:%u\n", path, reason, st->st_uid, st->st_gid);
+}
+
+/* Recheck both the directory entry and any followed target after descent.
+ * Read ownership last from the pinned object, not the traversal snapshot. */
+static void apply(const Object *obj, int fd) {
+    struct stat st;
+    if (fstatat(obj->parent, obj->name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        report(obj->path, errno);
+        return;
+    }
+    if (!same_object(obj->path, &obj->entry, &st)) return;
+    if (!obj->flags && fstatat(obj->parent, obj->name, &st, 0) < 0) {
+        report(obj->path, errno);
+        return;
+    }
+    if (!same_object(obj->path, &obj->expected, &st)) return;
+    if (fd >= 0) {
+        if (fstat(fd, &st) < 0) {
+            report(obj->path, errno);
+            return;
+        }
+        if (!same_object(obj->path, &obj->expected, &st)) return;
+    }
+    if (!matches(&obj->expected) || !matches(&st)) {
+        skipped(obj->path, &st, "--from mismatch");
+        return;
+    }
+    uid_t uid = target.uid == (uid_t)-1 ? st.st_uid : target.uid;
+    gid_t gid = target.gid == (gid_t)-1 ? st.st_gid : target.gid;
+    bool different = uid != st.st_uid || gid != st.st_gid;
+    if (!dry_run) {
+        int rc = fd >= 0 ? fchown(fd, target.uid, target.gid) :
+            fchownat(obj->parent, obj->name, target.uid, target.gid, obj->flags);
+        if (rc < 0) {
+            report(obj->path, errno);
             return;
         }
     }
-    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | (follow ? 0 : O_NOFOLLOW));
+    if (!different) {
+        if (dry_run || verbose) printf("%s: unchanged %u:%u\n", obj->path, uid, gid);
+    } else if (dry_run || verbose || changes) {
+        printf("%s: %s %u:%u -> %u:%u\n", obj->path, dry_run ? "would change" : "changed",
+               st.st_uid, st.st_gid, uid, gid);
+    }
+}
+
+static void visit(int parent, const char *name, const char *path, ino_t ino, const Ancestor *chain) {
+    bool follow = !no_dereference && (!recursive || traversal == 'L' ||
+                                      (traversal == 'H' && !chain));
+    Object obj = { .parent = parent, .name = name, .path = path, .flags = AT_SYMLINK_NOFOLLOW };
+    if (fstatat(parent, name, &obj.entry, AT_SYMLINK_NOFOLLOW) < 0) {
+        report(path, errno);
+        return;
+    }
+    /* A mount point can legitimately differ from its parent filesystem's dirent. */
+    if (chain && chain->dev == obj.entry.st_dev && ino && ino != obj.entry.st_ino) {
+        fprintf(stderr, "chown: %s: object changed during lookup\n", path);
+        status = 1;
+        return;
+    }
+    obj.expected = obj.entry;
+    if (follow && S_ISLNK(obj.entry.st_mode)) {
+        obj.flags = 0;
+        if (fstatat(parent, name, &obj.expected, 0) < 0) {
+            report(path, errno);
+            return;
+        }
+    }
+    bool directory = S_ISDIR(obj.expected.st_mode);
+    if (!(recursive && directory) && !matches(&obj.expected)) {
+        skipped(path, &obj.expected, "--from mismatch");
+        return;
+    }
+    /* SzpontOS cannot open a symlink itself; opening devices may have side effects. */
+    if (!directory && !S_ISREG(obj.expected.st_mode)) {
+        apply(&obj, -1);
+        return;
+    }
+    int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+    if (obj.flags) flags |= O_NOFOLLOW;
+    if (directory) flags |= O_DIRECTORY;
+    int fd = openat(parent, name, O_RDONLY | flags);
+    if (fd < 0 && errno == EACCES && !directory && !dry_run)
+        fd = openat(parent, name, O_WRONLY | flags);
     if (fd < 0) {
-        int error = errno;
-        report(path, error);
-        if (error == EACCES) changed(path, &st, fchownat(parent, name, uid, gid, flags));
+        report(path, errno);
+        return;
+    }
+    if (!recursive || !directory) {
+        apply(&obj, fd);
+        if (close(fd) < 0) report(path, errno);
         return;
     }
     struct stat actual;
@@ -135,11 +220,17 @@ static void visit(int parent, const char *name, const char *path, const Ancestor
         close(fd);
         return;
     }
-    if (!S_ISDIR(actual.st_mode) || actual.st_dev != st.st_dev || actual.st_ino != st.st_ino) {
-        fprintf(stderr, "chown: %s: directory changed during traversal\n", path);
-        status = 1;
+    if (!same_object(path, &obj.expected, &actual)) {
         close(fd);
         return;
+    }
+    for (const Ancestor *a = chain; a; a = a->parent) {
+        if (a->dev == actual.st_dev && a->ino == actual.st_ino) {
+            fprintf(stderr, "chown: %s: directory cycle\n", path);
+            status = 1;
+            close(fd);
+            return;
+        }
     }
 
     Ancestor here = { actual.st_dev, actual.st_ino, chain };
@@ -164,37 +255,62 @@ static void visit(int parent, const char *name, const char *path, const Ancestor
             report(path, ENOMEM);
             continue;
         }
-        visit(fd, child, display, &here);
+        visit(fd, child, display, entry->d_ino, &here);
         free(display);
     }
-    /* Keep access until all children are processed and change the pinned
-     * directory even if its original name has since been replaced. */
-    changed(path, &actual, fchown(fd, uid, gid));
+    apply(&obj, fd);
     if ((dir ? closedir(dir) : close(fd)) < 0) report(path, errno);
 }
 
 int main(int argc, char **argv) {
     int i = 1;
+    const char *reference = NULL;
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
-        const char *opt = argv[i++] + 1;
+        char *opt = argv[i++] + 1;
         if (!strcmp(opt, "-")) break;
+        if (*opt == '-') {
+            if (!strncmp(opt, "-reference=", 11)) reference = opt + 11;
+            else if (!strncmp(opt, "-from=", 6)) {
+                if (!parse_owner(opt + 6, &from)) return 1;
+            } else if (!strcmp(opt, "-dry-run")) dry_run = true;
+            else if (!strcmp(opt, "-changes")) { changes = true; verbose = false; }
+            else {
+                fprintf(stderr, "chown: invalid option: -%s\n", opt);
+                return 1;
+            }
+            continue;
+        }
         for (; *opt; ++opt) {
             switch (*opt) {
             case 'R': recursive = true; break;
             case 'h': no_dereference = true; break;
             case 'H': case 'L': case 'P': traversal = *opt; break;
-            case 'v': verbose = true; break;
+            case 'v': verbose = true; changes = false; break;
+            case 'c': changes = true; verbose = false; break;
             default:
                 fprintf(stderr, "chown: invalid option: -%c\n", *opt);
                 return 1;
             }
         }
     }
-    if (argc - i < 2) {
-        fprintf(stderr, "Usage: chown [-Rhv] [-H|-L|-P] [--] OWNER[:[GROUP]]|:GROUP FILE...\n");
+    if (argc - i < (reference ? 1 : 2)) {
+        fprintf(stderr, "Usage: chown [-Rhv] [-H|-L|-P] [-c|--changes] [--dry-run] "
+                        "[--from=OWNER[:GROUP]|--from=:GROUP] "
+                        "{--reference=FILE | [--] OWNER[:[GROUP]]|:GROUP} FILE...\n");
         return 1;
     }
-    if (!parse_owner(argv[i++])) return 1;
-    for (; i < argc; ++i) visit(AT_FDCWD, argv[i], argv[i], NULL);
+    if (reference) {
+        struct stat st;
+        if (!*reference || stat(reference, &st) < 0) {
+            fprintf(stderr, "chown: reference '%s': %s\n", reference, strerror(*reference ? errno : ENOENT));
+            return 1;
+        }
+        if (st.st_uid == (uid_t)-1 || st.st_gid == (gid_t)-1) {
+            fprintf(stderr, "chown: invalid ownership on reference '%s'\n", reference);
+            return 1;
+        }
+        target = (Ownership){ st.st_uid, st.st_gid };
+    } else if (!parse_owner(argv[i++], &target)) return 1;
+    for (; i < argc; ++i) visit(AT_FDCWD, argv[i], argv[i], 0, NULL);
     return status;
 }
