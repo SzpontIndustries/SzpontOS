@@ -1440,17 +1440,20 @@ public:
 class SessionPanel final : public Widget {
 public:
     SessionPanel() : Widget("SessionPanel") {
+        add_child(rows);
+        rows->set_visible(false);
         for (auto &button : {resume, retry, leave}) add_child(button);
         set_visible(false);
     }
 
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
-        int w = std::min(width() - ui_px(16), ui_px(560));
-        int h = std::min(height(), ui_px(164));
+        int w = std::min(width() - ui_px(16), ui_px(reviewing ? 720 : 560));
+        int h = std::min(height(), ui_px(reviewing ? 440 : 164));
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int row = ThemeManager::instance().control_height();
         int step = (w - ui_px(24)) / 3, x = card.x + ui_px(16);
+        if (reviewing) rows->set_bounds({x, card.y + ui_px(76), w - ui_px(32), h - row - ui_px(104)});
         for (auto &button : {resume, retry, leave}) {
             button->set_bounds({x, card.bottom() - row - ui_px(16), step - ui_px(8), row});
             x += step;
@@ -1464,30 +1467,90 @@ public:
         int x = card.x + ui_px(16), w = card.width - ui_px(32);
         p.draw_text({x, card.y + ui_px(12), w, ui_px(32)}, title, theme.title_font(), theme.text_primary());
         p.draw_text({x, card.y + ui_px(46), w, ui_px(26)}, detail, theme.default_font(), theme.text_secondary());
-        if (leave->is_visible())
+        if (!reviewing && leave->is_visible())
             p.draw_text({x, card.y + ui_px(72), w, ui_px(26)}, "Exiting now may lose session changes.",
                         theme.default_font(), theme.text_secondary());
     }
 
     Rect card;
     std::string title, detail;
+    bool reviewing{};
+    std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
     std::shared_ptr<Button> resume{std::make_shared<Button>("Return to work")};
     std::shared_ptr<Button> retry{std::make_shared<Button>("Retry")};
     std::shared_ptr<Button> leave{std::make_shared<Button>("Exit anyway")};
 };
 
-void SzponterWindow::show_close_state(std::optional<ProfileSave> failure, bool revision) {
+void SzponterWindow::show_session_review(const Session::Conflict &conflict, size_t number) {
+    auto &panel = *session_panel_;
+    std::vector<ListEntry> rows;
+    auto describe = [&](std::string side, const Session::Workspace &space, const std::string &detail) {
+        if (space.windows.empty())
+            rows.push_back({side, detail.empty() ? "Window closed" : FileOperations::encode_path(detail), ""});
+        for (size_t i = 0; i < space.windows.size(); ++i) {
+            auto &window = space.windows[i];
+            for (size_t j = 0; j < window.history.size(); ++j) {
+                auto &entry = window.history[j];
+                std::string label = side + " #" + std::to_string(i + 1);
+                if (space.active == i && space.windows.size() > 1) label += " · active";
+                if (window.index == j) label += " · current";
+                if (entry.deferred) label += " · unavailable";
+                label += " · " + FileOperations::encode_path(entry.path);
+                std::string selected = std::to_string(entry.selection.size()) + " selected";
+                for (auto &child : entry.selection) selected += " · " + FileOperations::encode_path(child.path);
+                rows.push_back({label, selected, ":folder"});
+            }
+        }
+    };
+    describe("Local", conflict.local, conflict.local_detail);
+    describe("Disk", conflict.disk, conflict.disk_detail);
+    panel.reviewing = true;
+    panel.title = "Session conflict " + std::to_string(number) + " · " + conflict.title;
+    panel.detail = "Choose what to restore next time. Other changes are merged automatically.";
+    panel.rows->set_entries(std::move(rows));
+    panel.rows->set_visible(true);
+    panel.resume->set_text("Use local");
+    panel.retry->set_text("Use disk");
+    panel.retry->set_visible(true);
+    panel.leave->set_text("Keep both");
+    panel.leave->set_visible(conflict.both);
+    panel.set_visible(true);
+    panel.arrange({0, 0, width(), height()});
+    set_focus_scope(&panel);
+    panel.rows->set_focus();
+    panel.update();
+}
+
+void SzponterWindow::hide_session_review() {
+    auto &panel = *session_panel_;
+    panel.reviewing = false;
+    panel.rows->set_visible(false);
+    panel.resume->set_text("Return to work");
+    panel.leave->set_text("Exit anyway");
+    if (closing_) return show_close_state();
+    panel.set_visible(false);
+    for (Widget *scope : std::initializer_list<Widget *>{properties_.get(), documents_.get(), report_.get(), chooser_.get(),
+                                                        dialog_.get(), searches_.get(), locations_panel_.get()}) {
+        if (!scope->is_visible()) continue;
+        set_focus_scope(scope);
+        scope->set_focus();
+        return;
+    }
+    set_focus_scope(nullptr);
+    focus_files();
+}
+
+void SzponterWindow::show_close_state(std::optional<ProfileSave> failure) {
     auto &panel = *session_panel_;
     panel.retry->set_visible(failure.has_value());
     panel.leave->set_visible(failure.has_value());
-    panel.retry->set_text(revision ? "Retry & replace" : "Retry");
+    panel.retry->set_text("Retry");
     if (!failure) {
         panel.title = "Closing Szponter…";
         panel.detail = "Finishing file operations and saving the session…";
     } else if (failure == ProfileSave::Conflict) {
         panel.title = "Session conflict";
-        panel.detail = revision ? "Another session changed the layout. Replace that revision?" :
-                                  "Check the profile directory and recovery journal before retrying.";
+        panel.detail = "Check the profile directory and recovery journal before retrying.";
     } else if (failure == ProfileSave::PublishedUnsynced || failure == ProfileSave::Indeterminate) {
         panel.title = "Session synchronization unconfirmed";
         panel.detail = "Retry to verify the recovery journal and finish syncing.";
@@ -1552,11 +1615,18 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         set_focus_scope(nullptr);
         focus_files();
     });
-    session_panel_->resume->on_click.connect([this] { session_close(CloseAction::Resume); });
-    session_panel_->retry->on_click.connect([this] { session_close(CloseAction::Retry); });
-    session_panel_->leave->on_click.connect([this] { session_close(CloseAction::Leave); });
+    auto action = [this](CloseAction close, Session::Choice choice) {
+        return [this, close, choice] {
+            if (session_panel_->reviewing) resolve_session(choice);
+            else session_close(close);
+        };
+    };
+    session_panel_->resume->on_click.connect(action(CloseAction::Resume, Session::Choice::Local));
+    session_panel_->retry->on_click.connect(action(CloseAction::Retry, Session::Choice::Disk));
+    session_panel_->leave->on_click.connect(action(CloseAction::Leave, Session::Choice::Both));
     set_close_guard([this] {
         if (approved_) return true;
+        if (session_panel_->reviewing) return false;
         if (searches_->busy()) return false;
         if (searches_->is_visible()) searches_->close->on_click();
         if (manifest_picker_ && manifest_picker_->is_visible()) return false;
@@ -5724,6 +5794,7 @@ void SzponterWindow::on_paint(Painter &painter) {
 }
 
 void SzponterWindow::on_key_down(KeyEvent &event) {
+    if (session_panel_->reviewing) { event.accept(); return; }
     auto key = event.keysym();
     if (closing_) {
         if (key == XK_Escape && !approved_) session_close(CloseAction::Resume);

@@ -7,9 +7,9 @@ namespace Szponter::Session {
 
 using SzpontUI::ProfileRead;
 using SzpontUI::ProfileSave;
-constexpr size_t max_windows = 12, max_history = 32, max_views = 128;
+constexpr size_t max_windows = 24, max_history = 32, max_views = 128;
 constexpr size_t max_selection = 64;
-constexpr size_t profile_limit = 8 + max_windows * (2 + max_history * (282 + max_selection * 280)) + max_views * 281;
+constexpr size_t profile_limit = 8 + max_windows * (10 + max_history * (282 + max_selection * 280)) + max_views * 281;
 
 inline bool same(const file_version_t &a, const file_version_t &b) {
     return a.filesystem == b.filesystem && a.inode == b.inode &&
@@ -21,10 +21,7 @@ inline bool same(const file_version_t &a, const file_version_t &b) {
 struct Publication {
     file_version_t parent{}, pending{}, seen{};
     bool observed{}, outstanding{};
-    // A retry may replace only the exact revision shown to the user. Keep
-    // our own staged identity separate: recovery can encounter another intent.
-    file_version_t local{}, conflicting{};
-    bool revision_conflict{}, replace{};
+    file_version_t local{};
     bool active() const { return outstanding; }
 };
 
@@ -188,7 +185,9 @@ public:
             return ProfileSave::Conflict;
         if (!record.filesystem) {
             if (!cursor.active()) return ProfileSave::Saved;
-            if (!same(current, cursor.pending)) return ProfileSave::Conflict;
+            // A peer may have completed our intent and published again. Sync
+            // the winning name and let the locked snapshot drive a new merge.
+            if (!current.filesystem && cursor.pending.filesystem) return ProfileSave::Conflict;
             if (fsync(directory)) return ProfileSave::PublishedUnsynced;
             if (!attached(parent) || !matches(target, current)) return ProfileSave::Conflict;
             cursor.outstanding = false;

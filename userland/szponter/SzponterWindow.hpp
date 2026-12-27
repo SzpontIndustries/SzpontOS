@@ -75,7 +75,10 @@ public:
     enum class CloseAction { Request, Retry, Resume, Leave };
     std::function<void(CloseAction)> session_close;
     bool drained() const;
-    void show_close_state(std::optional<SzpontUI::ProfileSave> failure = {}, bool revision = false);
+    void show_close_state(std::optional<SzpontUI::ProfileSave> failure = {});
+    void show_session_review(const Session::Conflict &conflict, size_t number);
+    void hide_session_review();
+    std::function<void(Session::Choice)> resolve_session;
     void resume_work();
     void finish_close();
     std::function<void()> navigated, activated, toggle_restore, selection_changed;

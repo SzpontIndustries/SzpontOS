@@ -1,6 +1,6 @@
 #pragma once
 
-#include "SessionJournal.hpp"
+#include "SessionMerge.hpp"
 #include <algorithm>
 #include <atomic>
 #include <fcntl.h>
@@ -10,46 +10,6 @@
 #include <vector>
 
 namespace Szponter::Session {
-
-enum class SortBy { Name, Size, Modified, Type };
-enum Field : unsigned { Sort = 1, Direction = 2, Grid = 4, Hidden = 8, All = 15 };
-struct View {
-    SortBy by{SortBy::Name};
-    bool descending{}, grid{true}, hidden{};
-    unsigned fields{All}; // Transient dirty mask; disk entries are complete snapshots.
-};
-struct Directory {
-    std::string path;
-    file_version_t identity{};
-
-    bool matches(const file_version_t &other) const {
-        return identity.filesystem == other.filesystem && identity.inode == other.inode &&
-               identity.generation == other.generation;
-    }
-};
-struct Entry : Directory {
-    bool deferred{};
-    std::vector<Directory> selection{}; // Child names and object identities, cursor first.
-    Entry() = default;
-    Entry(std::string name, file_version_t id) : Directory{std::move(name), id} {}
-};
-struct Location {
-    std::vector<Entry> history;
-    size_t index{};
-    bool pending() const {
-        return std::any_of(history.begin(), history.end(), [](const auto &e) { return e.deferred; });
-    }
-};
-struct Workspace {
-    std::vector<Location> windows;
-    size_t active{};
-};
-using Views = std::vector<std::pair<Directory, View>>;
-struct Profile {
-    bool restore{true};
-    Workspace workspace;
-    Views views;
-};
 
 inline bool valid(const std::string &path) {
     return !path.empty() && path.front() == '/' && path.size() < 256 &&
@@ -114,7 +74,8 @@ inline void remember(Views &views, const Directory &key, View view) {
 inline bool decode(const std::string &bytes, Profile &out) {
     if (bytes.size() < 8 || bytes.size() > profile_limit) return false;
     bool legacy = !bytes.compare(0, 4, "SZP1");
-    bool extended = !bytes.compare(0, 4, "SZP3");
+    bool stable = !bytes.compare(0, 4, "SZP4");
+    bool extended = stable || !bytes.compare(0, 4, "SZP3");
     if (!legacy && !extended && bytes.compare(0, 4, "SZP2")) return false;
     size_t pos = 4;
     auto byte = [&]() -> unsigned { return pos < bytes.size() ? (unsigned char)bytes[pos++] : 256; };
@@ -141,10 +102,20 @@ inline bool decode(const std::string &bytes, Profile &out) {
     if (restore > 1 || count > max_windows || active >= (count ? count : 1) || views > max_views ||
         (!restore && count)) return false;
     out = {};
+    out.needs_migration = !stable;
     out.restore = restore;
     out.workspace.active = active;
     out.workspace.windows.resize(count);
+    std::set<unsigned long> ids;
     for (auto &window : out.workspace.windows) {
+        // Independent readers of the same legacy layout must assign identical IDs.
+        if (!stable) window.id = ids.size() + 1;
+        else {
+            if (bytes.size() - pos < 8) return false;
+            for (unsigned shift = 0; shift < 64; shift += 8)
+                window.id |= static_cast<unsigned long>(byte()) << shift;
+        }
+        if (!window.id || !ids.insert(window.id).second) return false;
         auto size = byte();
         window.index = byte();
         if (size > max_history || window.index >= size) return false;
@@ -196,7 +167,7 @@ inline bool load(int fd, Profile &out) {
 
 inline std::string encode(const Profile &profile) {
     auto &space = profile.workspace;
-    std::string bytes = "SZP3";
+    std::string bytes = "SZP4";
     auto byte = [&](size_t n) { bytes.push_back(static_cast<char>(n)); };
     auto path = [&](const Directory &entry) {
         byte(entry.path.size());
@@ -211,6 +182,7 @@ inline std::string encode(const Profile &profile) {
     byte(space.active);
     byte(profile.views.size());
     for (auto &window : space.windows) {
+        for (unsigned shift = 0; shift < 64; shift += 8) byte(window.id >> shift);
         byte(window.history.size());
         byte(window.index);
         for (auto &entry : window.history) {
@@ -235,22 +207,19 @@ struct Changes {
     bool toggle{}, restore{};
     bool empty() const { return views.empty() && !toggle && workspace.windows.empty(); }
 
-    void merge(Changes newer) {
-        for (auto &[key, view] : newer.views) remember(views, key, view);
-        if (newer.toggle) {
-            toggle = true;
-            restore = newer.restore;
-        }
-        if (toggle && !restore) workspace = {};
-        else if (!newer.workspace.windows.empty()) workspace = std::move(newer.workspace);
-    }
-
+    Profile base;
+    Workspace previous;
+    Review review;
     ProfileSave save(Publication &pending, Profile &published);
 };
 
+inline View lookup_view(const Views &views, const Directory &key) {
+    for (auto &item : views) if (item.first == key) return item.second;
+    return {};
+}
+
 inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
-    const bool replace = cursor.replace;
-    cursor.replace = cursor.revision_conflict = false;
+    review.question.reset();
     SessionJournal journal(cursor, name());
     auto parent = journal.check_parent();
     if (parent != ProfileSave::Saved) return parent;
@@ -264,7 +233,7 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
     // before merging any newer edits into the winning snapshot.
     auto validate = [](const std::string &bytes) {
         Profile check;
-        return (!bytes.compare(0, 4, "SZP2") || !bytes.compare(0, 4, "SZP3")) && decode(bytes, check);
+        return bytes.compare(0, 4, "SZP1") && decode(bytes, check);
     };
     file_version_t current{};
     auto recover_and_read = [&](Profile &out) {
@@ -282,28 +251,55 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
     };
     auto result = recover_and_read(published);
     if (!empty() && result == ProfileSave::Saved) {
-        // Recovery may have completed our previous rename. Reapply dirty
-        // fields idempotently, without replaying an old layout over a peer.
+        // An interrupted write may already have been published by recovery.
+        // In particular, never duplicate a previously accepted Keep both.
         bool own = cursor.local.filesystem && same(current, cursor.local);
-        bool stale = cursor.observed && !same(current, cursor.seen) && !own;
-        if (stale && published.restore && !workspace.windows.empty() && !(toggle && !restore) &&
-            !(replace && same(current, cursor.conflicting))) {
-            cursor.conflicting = current;
-            cursor.revision_conflict = true;
-            return ProfileSave::Conflict;
-        }
         auto draft = published;
-        for (auto &[key, view] : views)
-            if (confirm(key)) remember(draft.views, key, view);
-        // An enable request based on an older snapshot cannot undo another
-        // process's durable opt-out. Disabling always clears the layout.
-        if (toggle && (!restore || draft.restore || own || (cursor.observed && same(cursor.seen, current))))
-            draft.restore = restore;
-        if (!draft.restore) draft.workspace = {};
-        else if (!workspace.windows.empty()) draft.workspace = workspace;
+        review.begin(current);
+        if (!own) {
+            for (auto &[key, edit] : views) {
+                auto local = edit;
+                auto original = lookup_view(base.views, key);
+                auto disk = lookup_view(published.views, key);
+                if (local.fields & Sort) {
+                    if (!combine(original.by, edit.by, disk.by, local.by)) {
+                        const char *labels[] = {"Name", "Size", "Modified", "Type"};
+                        Choice choice{};
+                        if (!review.decide({"Sort order", {}, {}, false,
+                                            std::string(labels[unsigned(edit.by)]) + " · " + key.path,
+                                            std::string(labels[unsigned(disk.by)]) + " · " + key.path}, choice))
+                            return ProfileSave::Conflict;
+                        if (choice == Choice::Disk) local.by = disk.by;
+                    }
+                }
+                if (!(local.fields & Sort)) local.by = disk.by;
+                if (!(local.fields & Direction) || local.descending == original.descending) local.descending = disk.descending;
+                if (!(local.fields & Grid) || local.grid == original.grid) local.grid = disk.grid;
+                if (!(local.fields & Hidden) || local.hidden == original.hidden) local.hidden = disk.hidden;
+                local.fields = All;
+                if (confirm(key)) remember(draft.views, key, local);
+            }
+            if (toggle && restore != base.restore) draft.restore = restore;
+            bool disabling = toggle && !restore && published.restore && !same_layout(base.workspace, published.workspace);
+            bool disabled = base.restore && !published.restore && !workspace.windows.empty() && !same_layout(previous, workspace);
+            if (disabling || disabled) {
+                Choice choice{};
+                if (!review.decide({"Restore disabled while windows changed", workspace, published.workspace, false,
+                                    "Restore disabled", "Restore disabled"}, choice)) return ProfileSave::Conflict;
+                if (choice == Choice::Local) {
+                    draft.restore = !disabling;
+                    draft.workspace = workspace;
+                } else draft.restore = published.restore;
+            } else if (!draft.restore) draft.workspace = {};
+            else if (!workspace.windows.empty()) {
+                if (!merge_workspace(previous, workspace, published.workspace, draft.workspace, review,
+                                     active_id(base.workspace)))
+                    return ProfileSave::Conflict;
+            }
+        }
         auto data = encode(draft);
         if (!validate(data)) return ProfileSave::Failed;
-        if (data != encode(published)) {
+        if (published.needs_migration || data != encode(published)) {
             result = journal.prepare(current, data);
             if (result != ProfileSave::Saved) return result;
             result = recover_and_read(published);
@@ -311,10 +307,10 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
             if (result != ProfileSave::Saved) return result;
             if (!same(current, cursor.local)) return ProfileSave::Conflict;
         }
-        *this = {};
+        review = {};
         cursor.local = {};
     }
-    if (empty() && (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced)) {
+    if (result == ProfileSave::Saved || (empty() && result == ProfileSave::PublishedUnsynced)) {
         cursor.seen = current;
         cursor.observed = true;
     }
@@ -329,7 +325,7 @@ struct Job {
     ProfileSave result{ProfileSave::Failed};
     Changes changes;
     Publication publication;
-    Profile loaded;
+    Profile loaded, original;
 
     static void *run(void *arg) {
         auto &job = *static_cast<Job *>(arg);
@@ -337,6 +333,7 @@ struct Job {
             job.result = job.changes.save(job.publication, job.loaded);
             if (!job.reading || job.result == ProfileSave::Saved || job.result == ProfileSave::Failed) break;
         }
+        if (job.reading) job.original = job.loaded;
         if (job.restoring) {
             for (auto &window : job.loaded.workspace.windows)
                 for (auto &entry : window.history)
@@ -346,6 +343,7 @@ struct Job {
         return nullptr;
     }
     void start() {
+        done = false;
         started = !pthread_create(&thread, nullptr, run, this);
         if (!started) done = true;
     }

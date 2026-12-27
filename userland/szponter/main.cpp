@@ -49,6 +49,7 @@ public:
             bool readable = last_ == ProfileSave::Saved || last_ == ProfileSave::PublishedUnsynced;
             if (last_ == ProfileSave::Conflict) report_conflict();
             else if (!readable) fprintf(stderr, "szponter: could not recover session; preserving saved workspace\n");
+            base_ = std::move(job_->original);
             profile_ = std::move(job_->loaded);
             job_.reset();
             auto &space = profile_.workspace;
@@ -69,6 +70,7 @@ public:
                 }
                 if (windows_.empty()) return app_.quit(1);
             } else if (profile_.restore && !space.windows.empty()) {
+                previous_ = base_.workspace;
                 // The last mapped window receives focus from the window manager.
                 for (size_t i = 0; i < space.windows.size(); ++i)
                     if (i != space.active) show({}, nullptr, &space.windows[i]);
@@ -112,14 +114,13 @@ public:
     void show(const std::string &path = {}, const file_version_t *expected = nullptr,
               const Session::Location *saved = nullptr) {
         auto window = first_ ? std::move(first_) : std::make_shared<SzponterWindow>(profile_);
-        auto id = ++next_id_;
+        auto id = saved ? saved->id : Session::new_id();
+        while (!saved && (locations_.count(id) || Session::find_window(base_.workspace, id)))
+            id = Session::new_id();
         active_ = id;
         windows_.emplace(id, window);
-        if (saved) {
-            locations_[id] = *saved;
-            saved_ids_.resize(profile_.workspace.windows.size());
-            saved_ids_[saved - profile_.workspace.windows.data()] = id;
-        }
+        locations_[id].id = id;
+        if (saved) locations_[id] = *saved;
         else if (expected && Session::valid(path) && Session::usable(*expected))
             locations_[id].history.push_back({path, *expected});
         window->activated = [this, id] {
@@ -129,6 +130,7 @@ public:
         };
         window->navigated = [this, id] {
             locations_[id] = windows_.at(id)->location();
+            locations_[id].id = id;
             changed_ = true;
         };
         window->selection_changed = [this] { changed_ = true; };
@@ -148,8 +150,9 @@ public:
             return open(target, identity);
         };
         window->session_close = [this, id](auto action) { handle_close(id, action); };
+        window->resolve_session = [this, id](Session::Choice choice) { resolve(id, choice); };
         window->reserve_repair = [this](const Session::Publication &base) {
-            if (repairing_ || job_ || !closing_.empty() || !pending_.empty() ||
+            if (repairing_ || job_ || held_ || !closing_.empty() || !pending_.empty() ||
                 last_ != ProfileSave::Saved || publication_.active() ||
                 !Session::same(publication_.parent, base.parent) || !Session::same(publication_.seen, base.seen))
                 return false;
@@ -160,14 +163,14 @@ public:
             repairing_ = false;
             if (revision && space) {
                 publication_ = *revision;
-                for (size_t i = 0; i < saved_ids_.size() && i < space->windows.size(); ++i) {
-                    auto key = saved_ids_[i];
+                for (size_t i = 0; i < space->windows.size(); ++i) {
+                    auto key = space->windows[i].id;
                     auto live = windows_.find(key);
                     if (live != windows_.end())
                         live->second->apply_repair(profile_.workspace.windows[i], space->windows[i]);
                     else if (locations_.count(key)) locations_[key] = space->windows[i];
                 }
-                profile_.workspace = *space;
+                base_.workspace = profile_.workspace = *space;
                 changed_ = true;
                 if (!closing_.empty() && closing_.size() == windows_.size()) capture(true);
             }
@@ -182,6 +185,7 @@ private:
     using CloseAction = SzponterWindow::CloseAction;
 
     void handle_close(unsigned long id, CloseAction action) {
+        if (reviewing_ && action != CloseAction::Request) return;
         if (action == CloseAction::Request) {
             if (closing_.empty()) {
                 before_close_ = active_;
@@ -220,7 +224,7 @@ private:
             leave_ = true;
             return;
         }
-        publication_.replace = publication_.revision_conflict;
+
         retry_ = 0;
         for (auto key : closing_) windows_.at(key)->show_close_state();
         start_save();
@@ -231,11 +235,11 @@ private:
         for (auto id : closing_) if (!windows_.at(id)->drained()) return;
         if (closing_.size() == windows_.size() && !leave_) {
             flush(true);
-            if (job_) return;
+            if (job_ || reviewing_) return;
             if (last_ != ProfileSave::Saved) {
                 deciding_ = true;
                 for (auto id : closing_)
-                    windows_.at(id)->show_close_state(last_, publication_.revision_conflict);
+                    windows_.at(id)->show_close_state(last_);
                 return;
             }
         }
@@ -256,15 +260,28 @@ private:
     }
 
     void report_conflict() {
-        fprintf(stderr, "szponter: session recovery conflict: invalid journal, changed profile or replaced directory; automatic saves stopped\n");
+        fprintf(stderr, "szponter: session recovery conflict: invalid journal, changed profile or replaced directory; will retry\n");
     }
 
-    void committed(Session::Profile &disk) {
-        profile_.workspace = std::move(disk.workspace);
-        if (!pending_.toggle) {
-            profile_.restore = disk.restore;
-            if (!disk.restore) pending_.workspace = {};
-        }
+    void committed(Session::Job &job) {
+        if (!job.changes.workspace.windows.empty()) previous_ = std::move(job.changes.workspace);
+        base_ = std::move(job.loaded);
+        if (!base_.restore) previous_ = {};
+        profile_ = base_;
+        for (auto &[key, view] : pending_.views) Session::remember(profile_.views, key, view);
+        if (pending_.toggle) profile_.restore = pending_.restore;
+        if (!profile_.restore) pending_.workspace = {};
+    }
+
+    void resolve(unsigned long id, Session::Choice choice) {
+        if (!reviewing_ || !held_) return;
+        auto &review = held_->changes.review;
+        if (!review.question || (choice == Session::Choice::Both && !review.question->both)) return;
+        reviewing_ = false;
+        review.answers.push_back(choice);
+        review.question.reset();
+        windows_.at(id)->hide_session_review();
+        start_save(); // Re-read under the profile lock before using any answer.
     }
 
     void capture(bool exiting) {
@@ -272,7 +289,6 @@ private:
         changed_ = false;
         if (!owns_session_ || !profile_.restore) return;
         Session::Workspace space;
-        std::vector<unsigned long> ids;
         auto active = exiting ? before_close_ : active_;
         // Closed windows with unresolved history remain recoverable. Reserve
         // their slots before applying the ordinary active-window preference.
@@ -290,72 +306,76 @@ private:
             if (space.windows.size() == Session::max_windows) break;
             if (id == active && !location.pending() && reserved + space.windows.size() >= Session::max_windows) continue;
             if (id == active) space.active = space.windows.size();
+            location.id = id;
             space.windows.push_back(location);
-            ids.push_back(id);
         }
         if (!space.windows.empty()) {
             pending_.workspace = std::move(space);
-            pending_ids_ = std::move(ids);
         }
     }
 
     void flush(bool exiting) {
         if (repairing_) return;
         if (!exiting) capture(false);
+        if (reviewing_) return;
         if (job_) {
             if (!job_->done) return;
             job_->join();
             last_ = job_->result;
             publication_ = std::move(job_->publication);
             if (last_ == ProfileSave::Saved) {
-                if (!saving_ids_.empty()) saved_ids_ = std::move(saving_ids_);
-                if (job_->loaded.workspace.windows.empty()) saved_ids_.clear();
-                committed(job_->loaded);
+                committed(*job_);
+                job_.reset();
+                retry_ = 0;
             } else {
-                if (pending_.workspace.windows.empty()) pending_ids_ = std::move(saving_ids_);
-                if (pending_.empty()) retry_ = 16;
-                job_->changes.merge(std::move(pending_));
-                pending_ = std::move(job_->changes);
+                // Freeze this exact batch across review and journal retries.
+                // New widget events continue to accumulate in pending_.
+                held_ = std::move(job_);
+                auto &review = held_->changes.review;
+                if (review.question) {
+                    reviewing_ = true;
+                    auto id = windows_.count(active_) ? active_ : windows_.begin()->first;
+                    windows_.at(id)->show_session_review(*review.question, review.answers.size() + 1);
+                    return;
+                }
+                if (last_ == ProfileSave::Conflict) report_conflict();
+                retry_ = 16;
+                if (exiting) return;
             }
-            job_.reset();
-            if (last_ == ProfileSave::Conflict) report_conflict();
-            if (exiting && last_ != ProfileSave::Saved && !disabling_restore()) return;
         }
-        if (last_ == ProfileSave::Conflict && !disabling_restore()) return;
-        if (pending_.empty() && !publication_.active()) return;
+        if (!held_ && pending_.empty() && !publication_.active()) return;
         if (!exiting && retry_) { --retry_; return; }
         start_save();
     }
 
-    bool disabling_restore() const {
-        // Opting out discards the conflicting layout rather than replacing it.
-        return publication_.revision_conflict && pending_.toggle && !pending_.restore;
-    }
-
     void start_save() {
-        saving_ids_.clear();
-        if (!pending_.workspace.windows.empty()) saving_ids_ = std::move(pending_ids_);
-        job_ = std::make_unique<Session::Job>();
-        job_->changes = std::move(pending_);
+        if (held_) job_ = std::move(held_);
+        else {
+            job_ = std::make_unique<Session::Job>();
+            job_->changes = std::move(pending_);
+            job_->changes.base = base_;
+            job_->changes.previous = previous_;
+            pending_ = {};
+        }
         job_->publication = std::move(publication_);
-        pending_ = {};
         publication_ = {};
         job_->start();
     }
 
     Application &app_;
     TimerId timer_{}, close_timer_{}, grace_{};
-    Session::Profile profile_;
+    Session::Profile profile_, base_;
+    Session::Workspace previous_;
     Session::Changes pending_;
     Session::Publication publication_;
     bool repairing_{};
-    std::vector<unsigned long> saved_ids_, saving_ids_, pending_ids_;
+    bool reviewing_{};
     ProfileSave last_{ProfileSave::Saved};
-    std::unique_ptr<Session::Job> job_;
+    std::unique_ptr<Session::Job> job_, held_;
     bool changed_{}, owns_session_{};
     unsigned retry_{};
     bool deciding_{}, leave_{};
-    unsigned long next_id_{}, active_{}, before_close_{};
+    unsigned long active_{}, before_close_{};
     std::vector<unsigned long> closing_;
     std::shared_ptr<SzponterWindow> first_;
     std::map<unsigned long, Session::Location> locations_;
