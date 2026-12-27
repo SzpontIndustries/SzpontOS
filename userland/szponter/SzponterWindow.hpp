@@ -14,6 +14,7 @@
 namespace Szponter {
 
 class AppChooser;
+class DocumentConflict;
 class TrashReport;
 
 class FileList : public SzpontUI::ListBox {
@@ -186,6 +187,7 @@ private:
     std::shared_ptr<SzpontUI::Button> empty_btn_{std::make_shared<SzpontUI::Button>("Empty Trash")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
     std::shared_ptr<AppChooser> chooser_;
+    std::shared_ptr<DocumentConflict> documents_;
     std::shared_ptr<TrashReport> report_;
     std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
     std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};

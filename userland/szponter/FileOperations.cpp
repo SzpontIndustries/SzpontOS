@@ -113,6 +113,11 @@ bool same(const file_version_t &a, const file_version_t &b) {
            a.generation == b.generation && a.changes == b.changes;
 }
 
+bool same_object(file_version_t expected, const file_version_t &current) {
+    expected.changes = current.changes;
+    return same(expected, current);
+}
+
 Result check(const std::string &path, const file_version_t &expected, int fd = -1) {
     file_version_t actual{};
     if (retry([&] { return fd < 0 ? szpont_lversion(path.c_str(), &actual) : fversion(fd, &actual); }))
@@ -471,6 +476,8 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
     auto r = snapshot(progress, tree, src);
     if (!r.ok) return r;
     if (!same(tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
+    if (expected.replace.filesystem && !S_ISREG(tree.front().st.st_mode))
+        return fail(EAGAIN, "not a regular document");
     std::map<std::pair<unsigned long, unsigned long>, size_t> files;
     for (auto &entry : tree) {
         if (progress.cancelled()) return cancelled();
@@ -507,10 +514,16 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
             if (retry([&] { return fversion(fd, &directory); })) { r = fail(errno, "identify destination"); break; }
             r = validate(progress, tree, src, false);
             if (r.ok) r = validate(progress, tree, tmp, true);
+            if (r.ok && expected.replace.filesystem) r = check(dst, expected.replace);
             if (!r.ok) break;
             if (!progress.commit()) { r = cancelled(); break; }
             progress.phase = Phase::Publishing;
-            if (!retry([&] { return szpont_publish_tree(tmp.c_str(), dst.c_str(), &tree.front().staged, &directory, epoch); })) {
+            if (!retry([&] {
+                if (expected.replace.filesystem)
+                    return szpont_publish_sibling(tmp.c_str(), dst.c_str(), &tree.front().staged,
+                                                  &expected.replace, &directory, epoch);
+                return szpont_publish_tree(tmp.c_str(), dst.c_str(), &tree.front().staged, &directory, epoch);
+            })) {
                 published = true;
                 break;
             }
@@ -540,6 +553,7 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
         }
         return r;
     }
+    r.sync_failed = !r.ok;
     if (expected.moving) {
         progress.phase = Phase::Verifying;
         if (r.ok) r = validate(progress, tree, dst, true);
@@ -560,7 +574,7 @@ Result transfer(Progress &progress, const std::string &src, const std::string &d
     struct stat st{};
     if (retry([&] { return lstat(src.c_str(), &st); })) return fail(errno, "inspect source");
     if (S_ISDIR(st.st_mode) && descendant(src, dst)) return fail(EINVAL, "destination is inside source");
-    if (expected.moving && expected.source.filesystem == expected.directory.filesystem) {
+    if (expected.moving && !expected.replace.filesystem && expected.source.filesystem == expected.directory.filesystem) {
         for (int pass = 0; pass < 8; ++pass) {
             if (!progress.commit()) return cancelled();
             progress.phase = Phase::Publishing;
@@ -590,11 +604,6 @@ bool inside(const std::string &path, const std::string &root) {
 }
 
 using GuardedPath = Source;
-
-bool same_directory(file_version_t expected, const file_version_t &current) {
-    expected.changes = current.changes;
-    return same(expected, current);
-}
 
 // Walk components without following links. For restore, remember the deepest
 // existing directory at confirmation time, including its mutation counter.
@@ -930,9 +939,10 @@ Result read_info(GuardedPath &info, std::string &original, const std::string &vo
     return ok();
 }
 
-Decision ask_conflict(Progress &p) {
+Decision ask_conflict(Progress &p, Conflict conflict = {}) {
+    p.conflict = std::move(conflict);
     p.decision = Decision::Waiting;
-    p.conflict_item = p.item.load();
+    p.conflict_item = p.count ? p.item.load() : 1;
     while (!p.stop && p.decision == Decision::Waiting) usleep(20000);
     p.conflict_item = 0;
     return p.decision.load();
@@ -959,7 +969,7 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
     GuardedPath parent;
     r = directories(target.ancestor.path.empty() ? folder : target.ancestor.path, parent);
     if (!r.ok) return r;
-    if (!same_directory(target.ancestor.version, parent.version)) return fail(EAGAIN, "restore location changed");
+    if (!same_object(target.ancestor.version, parent.version)) return fail(EAGAIN, "restore location changed");
     if (parent.version.filesystem != req.version.filesystem) return fail(EXDEV, "restore location");
     std::vector<GuardedPath> created;
     while (r.ok && parent.path != folder) {
@@ -972,7 +982,7 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
         auto known = batch.created.find(child.path);
         if (known != batch.created.end()) {
             r = directories(child.path, parent);
-            if (r.ok && !same_directory(known->second, parent.version)) r = fail(EAGAIN, "recreated folder replaced");
+            if (r.ok && !same_object(known->second, parent.version)) r = fail(EAGAIN, "recreated folder replaced");
             continue;
         }
         if (szpont_stage(child.path.c_str(), nullptr, &child.version)) {
@@ -1110,7 +1120,7 @@ Result trash_operation(Progress &progress, Request &req, TrashBatch *batch = nul
     if (batch) {
         for (const auto *dir : {&trash.files, &trash.info}) {
             auto [it, inserted] = batch->directories.emplace(dir->path, dir->version);
-            if (!inserted && !same_directory(it->second, dir->version)) return fail(EAGAIN, "Trash folder replaced");
+            if (!inserted && !same_object(it->second, dir->version)) return fail(EAGAIN, "Trash folder replaced");
         }
     }
     if (moving) return move_to_trash(progress, req, trash);
@@ -1213,7 +1223,7 @@ Result trash_group(Progress &p, const Request &request) {
         // inode, generation or mount, even when retrying from another view.
         GuardedPath parent;
         auto r = directories(parent_of(src.path), parent);
-        if (r.ok && !same_directory(request.directory, parent.version)) r = fail(EAGAIN, "source folder replaced");
+        if (r.ok && !same_object(request.directory, parent.version)) r = fail(EAGAIN, "source folder replaced");
         if (r.ok && p.stop) r = cancelled();
         if (r.ok) {
             Request one{request.operation, src.path, request.destination, src.version, parent.version};
@@ -1282,6 +1292,98 @@ Result validate_group(Progress &progress, const Request &request) {
     return ok();
 }
 
+Result transfer_item(Progress &p, const Request &request, const Source &source, const std::string &target) {
+    const auto folder = parent_of(target);
+    const auto prefix = target.substr(0, target.find_last_of('/') + 1);
+    const auto name = target.substr(prefix.size());
+    auto destination = target;
+    unsigned suffix = 0;
+    bool changed = false;
+    while (!p.stop) {
+        p.gate = Gate::Open;
+        if (p.stop) break;
+        p.phase = Phase::Scanning;
+        p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
+        auto r = check(source.path, source.version);
+        if (!r.ok) return r;
+        file_version_t accepted{};
+        struct stat existing{}, incoming{};
+        bool exists = !retry([&] { return lstat(destination.c_str(), &existing); });
+        if (!exists && errno != ENOENT) return fail(errno, "inspect destination");
+        if (exists && !suffix) {
+            Conflict conflict{};
+            if (retry([&] { return lstat(source.path.c_str(), &incoming); })) return fail(errno, "inspect source");
+            if (S_ISREG(existing.st_mode) && S_ISREG(incoming.st_mode)) {
+                file_version_t version{};
+                if (retry([&] { return szpont_lversion(destination.c_str(), &version); })) {
+                    if (errno == ENOENT) continue;
+                    return fail(errno, "identify destination");
+                }
+                // Bracket the displayed metadata with the exact version used for publication.
+                if (retry([&] { return lstat(destination.c_str(), &existing); })) {
+                    if (errno == ENOENT) continue;
+                    return fail(errno, "inspect document");
+                }
+                r = check(destination, version);
+                if (!r.ok && r.error != EAGAIN) return r;
+                if (!r.ok || !S_ISREG(existing.st_mode)) continue;
+                r = check(source.path, source.version);
+                if (!r.ok) return r;
+                if (!same_object(source.version, version)) {
+                    conflict.incoming = {source, static_cast<unsigned long>(incoming.st_size), incoming.st_mtime};
+                    conflict.existing = {{destination, version}, static_cast<unsigned long>(existing.st_size), existing.st_mtime};
+                    conflict.changed = changed;
+                }
+            }
+            // Single non-document conflicts use the existing custom-name editor.
+            if (!p.count && !conflict.existing.file.version.filesystem) return fail(EEXIST, "name conflict");
+            auto choice = ask_conflict(p, conflict);
+            if (p.stop) break;
+            if (choice == Decision::Skip) {
+                Result skipped = ok();
+                skipped.skipped = true;
+                return skipped;
+            }
+            if (choice == Decision::Replace) {
+                accepted = conflict.existing.file.version;
+                if (!accepted.filesystem) return fail(EINVAL, "invalid replacement");
+                r = check(destination, accepted);
+                if (!r.ok && r.error == EAGAIN) { changed = true; continue; }
+                if (!r.ok) return r;
+            }
+        }
+        if (exists && !accepted.filesystem) {
+            destination = prefix + "(" + std::to_string(++suffix) + ") " + name;
+            if (!fits(destination)) return fail(ENAMETOOLONG, "alternate name");
+            changed = false;
+            continue;
+        }
+        if (!exists && changed) {
+            // Disappearance also invalidates consent. Never recreate silently.
+            Conflict missing{{source}, {{destination}}, true};
+            auto choice = ask_conflict(p, missing);
+            if (p.stop) break;
+            if (choice != Decision::KeepBoth) {
+                Result skipped = ok();
+                skipped.skipped = true;
+                return skipped;
+            }
+        }
+        GuardedPath parent;
+        r = directories(folder, parent);
+        if (!r.ok) return r;
+        if (!same_object(request.directory, parent.version)) return fail(EAGAIN, "destination replaced");
+        r = transfer(p, source.path, destination, {source.version, parent.version, request.operation == Operation::Move, accepted});
+        if (r.published) r.published_name = destination.substr(prefix.size());
+        if (r.published || r.cleanup_failed || !r.conflict) return r;
+        if (accepted.filesystem) {
+            if (check(destination, accepted).error != EAGAIN) return r;
+            changed = true;
+        } else if (lstat(destination.c_str(), &existing)) return r;
+    }
+    return cancelled();
+}
+
 Result transfer_group(Progress &p, const Request &request) {
     auto summary = validate_group(p, request);
     if (!summary.ok) return summary;
@@ -1294,52 +1396,23 @@ Result transfer_group(Progress &p, const Request &request) {
         p.gate = Gate::Open;
         if (p.stop) break;
         ++p.item;
-        p.phase = Phase::Scanning;
-        p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
         auto name = source.path.substr(source.path.find_last_of('/') + 1);
-        auto destination = prefix + name;
-        Result r = check(source.path, source.version);
-        bool skip = false;
-        unsigned suffix = 0;
-        while (r.ok && !p.stop) {
-            struct stat existing{};
-            if (!lstat(destination.c_str(), &existing)) {
-                if (!suffix) {
-                    auto choice = ask_conflict(p);
-                    if (p.stop) break;
-                    if (choice == Decision::Skip) { skip = true; break; }
-                }
-                destination = prefix + "(" + std::to_string(++suffix) + ") " + name;
-                if (!fits(destination)) r = fail(ENAMETOOLONG, "alternate name");
-                continue;
-            }
-            if (errno != ENOENT) { r = fail(errno, "check destination"); break; }
-            // Each previous publication changes the directory counter. Bind a
-            // fresh counter only after checking the original directory identity.
-            GuardedPath parent;
-            r = directories(request.destination, parent);
-            if (!r.ok) break;
-            const auto &directory = parent.version;
-            if (!same_directory(request.directory, directory)) { r = fail(EAGAIN, "destination replaced"); break; }
-            r = transfer(p, source.path, destination, {source.version, directory, moving});
-            if (r.error != EEXIST || r.published || r.cleanup_failed || lstat(destination.c_str(), &existing)) break;
-            p.gate = Gate::Open;
-            r = check(source.path, source.version);
-        }
-        if (skip) { ++skipped; continue; }
-        if (r.published) summary.published_paths.push_back(source.path);
+        auto r = transfer_item(p, request, source, prefix + name);
+        if (r.skipped) { ++skipped; continue; }
+        summary.published |= r.published;
+        if (r.published && !r.source_retained) summary.published_paths.push_back(source.path);
         if (r.ok && r.published) { ++done; continue; }
         if (p.stop && !r.published && !r.cleanup_failed) break;
         ++failed;
         if (!summary.error || r.published || r.cleanup_failed) {
             summary.error = r.error;
             summary.detail = name + ": " + (r.partial ? "published, source partly removed; " :
-                r.source_retained ? "published, source retained; " : r.published ? "durability uncertain; " : "") + r.detail;
+                r.sync_failed && r.source_retained ? "published, sync failed, source retained; " :
+                r.source_retained ? "published, source retained; " : r.published ? "published, durability uncertain; " : "") + r.detail;
         }
         summary.cleanup_failed |= r.cleanup_failed;
         if (r.cleanup_failed || r.error == ENOSPC) break;
     }
-    summary.published = !summary.published_paths.empty();
     summary.ok = done == request.sources.size();
     summary.partial = summary.published && !summary.ok;
     if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
@@ -1399,7 +1472,9 @@ void *Executor::run(void *self) {
     if (request.creating()) job.result_ = create_entry(progress, request);
     else if (!request.items.empty()) job.result_ = trash_group(progress, request);
     else if (!request.sources.empty()) job.result_ = transfer_group(progress, request);
-    else if (request.operation == Operation::Copy || request.operation == Operation::Move || request.operation == Operation::Rename)
+    else if (request.operation == Operation::Copy || request.operation == Operation::Move)
+        job.result_ = transfer_item(progress, request, {request.source, request.version}, request.destination);
+    else if (request.operation == Operation::Rename)
         job.result_ = transfer(progress, request.source, request.destination,
                                {request.version, request.directory, request.operation != Operation::Copy});
     else job.result_ = trash_operation(progress, request);

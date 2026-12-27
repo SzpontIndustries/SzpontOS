@@ -19,12 +19,14 @@
 #include <sys/stat.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace Szponter {
 using namespace SzpontUI;
 using FileOperations::Operation;
 using FileOperations::Phase;
+using FileOperations::Decision;
 
 namespace {
 
@@ -158,6 +160,67 @@ std::string resolve_xdg_value(const std::string &raw, const std::string &home) {
 }
 
 } // namespace
+
+class DocumentConflict final : public Widget {
+public:
+    DocumentConflict() : Widget("DocumentConflict") {
+        for (auto &button : buttons) add_child(button);
+        set_visible(false);
+    }
+
+    void present(const FileOperations::Conflict &conflict) {
+        title = conflict.changed ? "Destination changed — compare again" : "Replace existing document?";
+        documents[0] = conflict.incoming;
+        documents[1] = conflict.existing;
+        set_visible(true);
+        arrange(bounds());
+        window()->set_focus_scope(this);
+        buttons[0]->set_focus();
+        update();
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int w = std::min(width() - ui_px(24), ui_px(610)), h = std::min(height(), ui_px(246));
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        int pad = ui_px(16), row = ThemeManager::instance().control_height();
+        int step = (w - 2 * pad + ui_px(8)) / 4;
+        for (int i = 0; i < 4; ++i)
+            buttons[i]->set_bounds({card.x + pad + i * step, card.bottom() - pad - row, step - ui_px(8), row});
+    }
+
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
+        painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
+        int x = card.x + ui_px(16), w = card.width - ui_px(32);
+        painter.draw_text({x, card.y + ui_px(8), w, ui_px(36)}, title, theme.title_font(), theme.text_primary());
+        for (int i = 0; i < 2; ++i) {
+            const auto &doc = documents[i];
+            int y = card.y + ui_px(48 + 66 * i);
+            auto path = doc.file.path;
+            for (auto &c : path) if (static_cast<unsigned char>(c) < 32) c = '?';
+            std::string label = i ? "Existing: " : "Incoming: ";
+            auto slash = path.find_last_of('/');
+            label += path.substr(slash + 1) + "  ·  " + path.substr(0, slash + 1);
+            painter.draw_text({x, y, w, ui_px(26)}, label, theme.default_font(), theme.text_primary());
+            time_t when = doc.modified;
+            struct tm local{};
+            char date[32];
+            auto modified = localtime_r(&when, &local) && strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local)
+                ? std::string(date) : std::to_string(when);
+            painter.draw_text({x, y + ui_px(26), w, ui_px(26)}, std::to_string(doc.size) + " bytes · Modified " + modified,
+                              theme.default_font(), theme.text_secondary());
+        }
+    }
+
+    std::shared_ptr<Button> buttons[4]{std::make_shared<Button>("Cancel"), std::make_shared<Button>("Skip"),
+                                      std::make_shared<Button>("Keep both"), std::make_shared<Button>("Replace")};
+private:
+    Rect card;
+    std::string title;
+    FileOperations::Document documents[2];
+};
 
 class AppChooser final : public Widget {
 public:
@@ -421,10 +484,11 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     });
     chooser_ = std::make_shared<AppChooser>();
     report_ = std::make_shared<TrashReport>();
+    documents_ = std::make_shared<DocumentConflict>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, new_document_btn_, terminal_btn_,
              hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, places_, list_, cancel_operation_, dialog_, chooser_, report_}) {
+             cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, places_, list_, cancel_operation_, dialog_, chooser_, report_, documents_}) {
         add_child(widget);
     }
 
@@ -549,6 +613,18 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     create_folder_btn_->on_click.connect([this]() { finish_name_edit(); });
     cancel_folder_btn_->on_click.connect([this]() { end_name_edit(); });
     dialog_->on_dismissed.connect([this]() { list_->set_focus(); });
+    const Decision choices[]{Decision::Waiting, Decision::Skip, Decision::KeepBoth, Decision::Replace};
+    for (int i = 0; i < 4; ++i) {
+        documents_->buttons[i]->on_click.connect([this, choice = choices[i]] {
+            if (!documents_->is_visible()) return;
+            documents_->set_visible(false);
+            set_focus_scope(nullptr);
+            list_->set_focus();
+            update();
+            if (choice == Decision::Waiting) executor_.cancel();
+            else executor_.resolve(choice);
+        });
+    }
 
     signal(SIGCHLD, SIG_IGN);
     navigation_state();
@@ -1577,7 +1653,7 @@ void SzponterWindow::finish_open() {
         auto &result = job->result;
         switch (result.status) {
         case Status::Conflict:
-            if (!result.current.valid() || dialog_->is_visible() || editing_name() || report_->is_visible())
+            if (!result.current.valid() || dialog_->is_visible() || documents_->is_visible() || editing_name() || report_->is_visible())
                 return paste_status("Default changed elsewhere. Your choice was not saved.");
             job->version = std::move(result.current);
             return dialog_->present("Default changed elsewhere",
@@ -1596,7 +1672,7 @@ void SzponterWindow::finish_open() {
     if (!job->error.empty()) return paste_status(job->error);
     if (!valid_open(*job)) return paste_status("The selected file or folder was replaced.");
     if (job->step == OpenJob::Step::Choose) {
-        if (!editing_name() && !dialog_->is_visible() && !report_->is_visible()) show_apps(std::move(job));
+        if (!editing_name() && !dialog_->is_visible() && !documents_->is_visible() && !report_->is_visible()) show_apps(std::move(job));
         return;
     }
     auto &item = job->item;
@@ -1813,6 +1889,9 @@ void SzponterWindow::paste_status(const std::string &message) {
 void SzponterWindow::release_cut(const FileOperations::Result &result) {
     if (!cut_owner_) return;
     X11Backend::FileFormats remaining;
+    // A published copy may still have its source after a failed sync.
+    const bool update_cut = cut_offer_.files.empty() ? result.published && !result.source_retained
+                                                     : !result.published_paths.empty();
     if (!result.published_paths.empty()) {
         std::set<std::string> consumed(result.published_paths.begin(), result.published_paths.end());
         auto &files = cut_offer_.files;
@@ -1821,7 +1900,7 @@ void SzponterWindow::release_cut(const FileOperations::Result &result) {
         }), files.end());
         if (!files.empty()) remaining = X11Backend::encode_files(cut_offer_);
     }
-    X11Backend::instance().end_cut(backend_handle(), cut_owner_, result.published, remaining);
+    X11Backend::instance().end_cut(backend_handle(), cut_owner_, update_cut, remaining);
     cut_offer_ = {};
     cut_owner_ = 0;
 }
@@ -1856,17 +1935,24 @@ void SzponterWindow::poll_operation() {
     auto phase = p.phase.load();
     if (phase != Phase::Finished) {
         if (closing_) executor_.cancel();
-        auto conflict = p.conflict_item.load();
         if (conflict_dialog_ && !dialog_->is_visible()) {
             conflict_dialog_ = false;
             if (p.decision == FileOperations::Decision::Waiting) executor_.cancel();
         }
-        if (conflict && !p.stop && p.decision == FileOperations::Decision::Waiting &&
-            !dialog_->is_visible() && !chooser_->is_visible()) {
-            conflict_dialog_ = true;
-            dialog_->present("Name conflict", "Already exists:\n" + executor_.conflict_name(conflict), "Keep both",
-                [this] { conflict_dialog_ = false; executor_.resolve(FileOperations::Decision::KeepBoth); },
-                "Skip", [this] { conflict_dialog_ = false; executor_.resolve(FileOperations::Decision::Skip); });
+        if (!p.stop && p.decision == Decision::Waiting && !dialog_->is_visible() && !documents_->is_visible() &&
+            !chooser_->is_visible() && !report_->is_visible()) {
+            if (auto item = p.conflict_item.load()) {
+                const auto &conflict = p.conflict;
+                if (conflict.existing.file.version.filesystem) documents_->present(conflict);
+                else {
+                    conflict_dialog_ = true;
+                    auto message = conflict.changed ? "Destination disappeared:\n" + conflict.existing.file.path :
+                        "Already exists:\n" + executor_.conflict_name(item);
+                    dialog_->present("Name conflict", message, conflict.changed ? "Create" : "Keep both",
+                        [this] { conflict_dialog_ = false; executor_.resolve(Decision::KeepBoth); },
+                        "Skip", [this] { conflict_dialog_ = false; executor_.resolve(Decision::Skip); });
+                }
+            }
         }
         cancel_operation_->set_enabled(!p.stop && (p.count || (p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup)));
         const char *action = phase == Phase::Cleanup ? "cleaning up" : p.cancelled() ? "cancelling" :
@@ -1889,6 +1975,7 @@ void SzponterWindow::poll_operation() {
     operation_timer_ = 0;
     FileOperations::RemovePlan plan;
     if (conflict_dialog_) { dialog_->dismiss(); conflict_dialog_ = false; }
+    if (documents_->is_visible()) documents_->buttons[0]->on_click();
     auto result = executor_.join(plan);
     release_cut(result);
     auto completion = std::move(completion_);
@@ -2008,9 +2095,6 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     std::string destination = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
     if (name.size() >= 128 || destination.size() >= 256)
         return paste_status("Destination name or path is too long.");
-    struct stat existing{};
-    if (lstat(destination.c_str(), &existing) == 0) return show_conflict(offer, name);
-    if (errno != ENOENT) return paste_status(std::string("Cannot check destination: ") + strerror(errno));
     auto &backend = X11Backend::instance();
     if (offer.cut ? !backend.begin_cut(backend_handle(), offer.owner) : !backend.selection_current(offer.owner)) {
         return paste_status("Clipboard changed or another move is in progress.");
@@ -2022,14 +2106,16 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
             if (current && !result.published && !result.cleanup_failed && result.error == EEXIST && !chooser_->is_visible() &&
                 !lstat(destination.c_str(), &existing)) return show_conflict(offer, name);
             std::string message;
-            if (result.ok) message = (offer.cut ? "Moved: " : "Copied: ") + name;
+            if (result.skipped) message = "Skipped: " + name;
+            else if (result.ok) message = (offer.cut ? "Moved: " : "Copied: ") + result.published_name;
+            else if (result.sync_failed && result.source_retained) message = "Published; sync failed, source retained: " + result.detail;
             else if (result.partial) message = "Destination published; source partially deleted: " + result.detail;
             else if (result.source_retained) message = "Destination published; source not removed: " + result.detail;
             else if (result.published) message = "Destination published; durability uncertain: " + result.detail;
             else if (result.error == ECANCELED) message = result.detail;
             else if (result.conflict) message = "Conflict; destination not published: " + result.detail;
             else message = (offer.cut ? "Move failed: " : "Copy failed: ") + result.detail;
-            if (current) refresh_operation(message, result.published ? name : "");
+            if (current) refresh_operation(message, result.published_name);
             else paste_status(message);
         });
 }
@@ -2210,6 +2296,7 @@ void SzponterWindow::layout_controls() {
     cancel_operation_->set_bounds({pad + w - ui_px(84), height() - ui_px(32), ui_px(84), ui_px(28)});
     if (executor_.active()) status_.width -= ui_px(90);
     dialog_->arrange({0, 0, width(), height()});
+    documents_->arrange({0, 0, width(), height()});
     chooser_->arrange({0, 0, width(), height()});
     report_->arrange({0, 0, width(), height()});
 }
@@ -2262,6 +2349,12 @@ void SzponterWindow::on_paint(Painter &painter) {
 void SzponterWindow::on_key_down(KeyEvent &event) {
     auto key = event.keysym();
     auto mods = event.modifiers();
+
+    if (documents_->is_visible()) {
+        if (key == XK_Escape) documents_->buttons[0]->on_click();
+        event.accept();
+        return;
+    }
 
     if (report_->is_visible()) {
         if (key == XK_Escape) report_->done->on_click();

@@ -14,6 +14,17 @@ struct Source {
     file_version_t version{};
 };
 
+struct Document {
+    Source file;
+    unsigned long size{};
+    long modified{};
+};
+
+struct Conflict {
+    Document incoming, existing;
+    bool changed{};
+};
+
 struct RestoreTarget {
     std::string original;
     file_version_t metadata{};
@@ -38,11 +49,15 @@ struct Result {
     std::vector<TrashItem> retry_items{};
     std::vector<std::string> report{};
     file_version_t created{};
+    std::string published_name{};
+    bool sync_failed{};
+    bool skipped{};
 };
 
 struct Transfer {
     file_version_t source, directory;
     bool moving;
+    file_version_t replace{};
 };
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
@@ -57,7 +72,7 @@ Result validate_trash(const std::string &root, const file_version_t &files);
 RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem);
 enum class Phase { Scanning, Copying, Verifying, Publishing, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
-enum class Decision { Waiting, Skip, KeepBoth };
+enum class Decision { Waiting, Skip, KeepBoth, Replace };
 
 struct Progress {
     std::atomic<Phase> phase{Phase::Scanning};
@@ -67,6 +82,8 @@ struct Progress {
     size_t count{};
     std::atomic<bool> stop{};
     std::atomic<Decision> decision{Decision::Waiting};
+    // Published by conflict_item; immutable until the UI answers via decision.
+    Conflict conflict{};
 
     bool cancelled() const { return gate == Gate::Cancelled; }
     bool commit() {
@@ -86,8 +103,7 @@ struct Request {
     bool creating() const { return operation == Operation::CreateFolder || operation == Operation::CreateDocument; }
 };
 
-// One joinable job per window. Only the atomic counters and gate are shared
-// while running; request data and results change hands at start/join.
+// One joinable job per window. Request data and results change hands at start/join.
 class Executor {
 public:
     Executor() = default;
