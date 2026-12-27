@@ -18,7 +18,7 @@ typedef struct {
 static Change *changes;
 static size_t count;
 static mode_t numeric, creation_mask;
-static bool recursive;
+static bool recursive, verbose;
 static int status;
 
 static bool is_op(char c) {
@@ -28,9 +28,12 @@ static bool is_op(char c) {
 /* Compile all clauses before touching any operand. A copy must be the
  * entire right-hand side of one operation, e.g. g=u-w,o=g. */
 static bool parse_mode(const char *p) {
-    if (*p >= '0' && *p <= '7') {
+    if (*p >= '0' && *p <= '9') {
+        /* At most four permission digits, optionally prefixed by zero. */
+        if (*p == '0') ++p;
+        const char *digits = p;
         for (; *p; ++p) {
-            if (*p < '0' || *p > '7' || numeric > 0777) return false;
+            if (*p < '0' || *p > '7' || p - digits >= 4) return false;
             numeric = numeric * 8 + (*p - '0');
         }
         return true;
@@ -55,6 +58,8 @@ static bool parse_mode(const char *p) {
                 c->copy = *p++;
                 continue;
             }
+            /* Only assignment can clear a class with an empty RHS. */
+            const char *start = p;
             while (*p && *p != ',' && !is_op(*p)) {
                 switch (*p++) {
                 case 'r': c->bits |= 0444; break;
@@ -66,6 +71,7 @@ static bool parse_mode(const char *p) {
                 default: return false;
                 }
             }
+            if (p == start && c->op != '=') return false;
         } while (is_op(*p));
         if (!*p) return true;
         if (*p++ != ',') return false;
@@ -112,6 +118,21 @@ static char *child_path(const char *path, const char *name) {
     return result;
 }
 
+static void apply_mode(int parent, const char *name, const char *path, int fd, mode_t original) {
+    mode_t mode = new_mode(original);
+    int rc;
+    if (fd >= 0)
+        rc = fchmod(fd, mode);
+    else if (parent == AT_FDCWD)
+        rc = chmod(name, mode);
+    else
+        rc = fchmodat(parent, name, mode, AT_SYMLINK_NOFOLLOW);
+
+    if (rc < 0) report(path, errno);
+    else if (verbose)
+        printf("%s: %04o -> %04o\n", path, (unsigned)(original & 07777), (unsigned)mode);
+}
+
 static void visit(int parent, const char *name, const char *path) {
     /* Follow explicit operands only. Descendants are always single names
      * relative to a pinned directory, including the final chmod lookup. */
@@ -122,22 +143,17 @@ static void visit(int parent, const char *name, const char *path) {
         return;
     }
     if (S_ISLNK(st.st_mode)) return;
-    mode_t mode = new_mode(st.st_mode);
     if (!recursive || !S_ISDIR(st.st_mode)) {
-        if (fchmodat(parent, name, mode, flags) < 0) report(path, errno);
+        apply_mode(parent, name, path, -1, st.st_mode);
         return;
     }
 
-    /* Grant newly requested owner read/search access before descent, but
-     * defer revoking access until all children have been processed. */
-    bool early = (mode & ~st.st_mode & 0500) && !(st.st_mode & ~mode & 0500);
-    if (early && fchmodat(parent, name, mode, flags) < 0) report(path, errno);
     int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | (flags ? O_NOFOLLOW : 0));
     if (fd < 0) {
         int error = errno;
-        if (!early && error == EACCES && fchmodat(parent, name, mode, flags) < 0)
-            report(path, errno);
         report(path, error);
+        /* Ownership can permit chmod even when enumeration is denied. */
+        if (error == EACCES) apply_mode(parent, name, path, -1, st.st_mode);
         return;
     }
     struct stat actual;
@@ -176,19 +192,32 @@ static void visit(int parent, const char *name, const char *path) {
         visit(fd, child, display);
         free(display);
     }
-    if (!early && fchmod(fd, mode) < 0) report(path, errno);
+    /* Keep search permission until the last child has been visited. */
+    apply_mode(parent, name, path, fd, actual.st_mode);
     if ((dir ? closedir(dir) : close(fd)) < 0) report(path, errno);
 }
 
 int main(int argc, char **argv) {
     int i = 1;
-    while (i < argc && !strcmp(argv[i], "-R")) {
-        recursive = true;
+    while (i < argc && argv[i][0] == '-') {
+        if (!strcmp(argv[i], "--")) {
+            ++i;
+            break;
+        }
+        const char *opt = argv[i] + 1;
+        if (*opt != 'R' && *opt != 'v') break; /* e.g. -w */
+        for (; *opt; ++opt) {
+            if (*opt == 'R') recursive = true;
+            else if (*opt == 'v') verbose = true;
+            else {
+                fprintf(stderr, "chmod: invalid option: -%c\n", *opt);
+                return 1;
+            }
+        }
         ++i;
     }
-    if (i < argc && !strcmp(argv[i], "--")) ++i;
     if (argc - i < 2) {
-        fprintf(stderr, "Usage: chmod [-R] [--] MODE FILE...\n");
+        fprintf(stderr, "Usage: chmod [-Rv] [--] MODE FILE...\n");
         return 1;
     }
     const char *text = argv[i++];
