@@ -1343,7 +1343,8 @@ namespace {
 
 constexpr size_t recent_limit = 16;
 constexpr char legacy_recent_magic[] = "SZEDMRU1";
-constexpr char recent_magic[] = "SZEDMRU2";
+constexpr char prior_recent_magic[] = "SZEDMRU2";
+constexpr char recent_magic[] = "SZEDMRU3";
 struct HistoryPolicy {
     unsigned long enabled{1}, boot{}, changed_at{};
 };
@@ -1387,20 +1388,100 @@ bool read_checked(int fd, file_version_t &expected, std::string_view magic, size
            verify_manifest(bytes, magic);
 }
 
-bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expected, HistoryPolicy &policy) {
+// One manifest and lease for both lists: disabling history cannot leave a
+// second, independently published list behind. Never recycle IDs on clear.
+struct ClosedHeader {
+    unsigned long serial{}, clear_boot{}, cleared_at{}, count{};
+};
+
+struct ClosedRecord {
+    SessionBase base;
+    size_t id, length, line, column, flags, anchor, cursor, top, first_column;
+    size_t text_hash, marks, offsets[Bookmarks::limit];
+};
+
+static size_t interpretation_id(Encoding kind);
+static Encoding interpretation_from_id(size_t id);
+
+bool read_closed(std::string_view &rest, ClosedHeader &header, std::vector<ClosedTab> &tabs) {
+    if (rest.size() < sizeof(header)) return false;
+    std::memcpy(&header, rest.data(), sizeof(header));
+    rest.remove_prefix(sizeof(header));
+    if (header.count > recent_limit) return false;
+    while (tabs.size() < header.count) {
+        ClosedRecord r;
+        if (rest.size() < sizeof(r)) return false;
+        std::memcpy(&r, rest.data(), sizeof(r));
+        rest.remove_prefix(sizeof(r));
+        if (!r.id || r.id > header.serial || (!tabs.empty() && r.id >= tabs.back().id) ||
+            r.length > rest.size() || r.length > 4096 || r.flags >= 48 || r.marks > Bookmarks::limit ||
+            r.line == SIZE_MAX || r.column == SIZE_MAX || !r.base.version.filesystem || !r.base.parent.filesystem ||
+            r.anchor > SzpontUI::max_text_bytes || r.cursor > SzpontUI::max_text_bytes ||
+            r.top > SzpontUI::max_text_bytes || r.first_column > SzpontUI::max_text_bytes) return false;
+        auto &tab = tabs.emplace_back();
+        tab.id = r.id;
+        auto &v = tab.view;
+        v = {std::string(rest.substr(0, r.length)), r.line, r.column, true, bool(r.flags & 1), bool(r.flags & 2), r.base};
+        rest.remove_prefix(r.length);
+        if (!valid_name(v.path)) return false;
+        v.interpretation = interpretation_from_id(r.flags >> 4);
+        if (r.flags & 4) v.selection = SzpontUI::TextArea::ViewState{
+            r.anchor, r.cursor, r.top, r.first_column, bool(r.flags & 8)};
+        v.text_hash = r.text_hash;
+        for (size_t i = 0; i < r.marks; ++i) {
+            if (r.offsets[i] > SzpontUI::max_text_bytes) return false;
+            v.bookmarks.push_back({r.offsets[i], 0, {}});
+        }
+    }
+    return true;
+}
+
+void append_closed(std::string &bytes, ClosedHeader header, const std::vector<ClosedTab> &tabs) {
+    header.count = tabs.size();
+    bytes.append(reinterpret_cast<const char *>(&header), sizeof(header));
+    for (const auto &tab : tabs) {
+        const auto &v = tab.view;
+        ClosedRecord r{};
+        r.base = v.base;
+        r.id = tab.id;
+        r.length = v.path.size();
+        r.line = v.line;
+        r.column = v.column;
+        r.flags = v.wrap + 2UL * v.numbers + 16UL * interpretation_id(v.interpretation);
+        if (v.selection) {
+            const auto &s = *v.selection;
+            r.flags |= 4UL | (s.upstream ? 8UL : 0UL);
+            r.anchor = s.anchor;
+            r.cursor = s.cursor;
+            r.top = s.top;
+            r.first_column = s.first_column;
+        }
+        // Exact-image bookmarks need offsets only, never text contexts.
+        r.text_hash = v.text_hash;
+        r.marks = std::min(v.bookmarks.size(), Bookmarks::limit);
+        for (size_t i = 0; i < r.marks; ++i) r.offsets[i] = v.bookmarks[i].offset;
+        bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
+        bytes += v.path;
+    }
+}
+
+bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expected, HistoryPolicy &policy,
+                 ClosedHeader &header, std::vector<ClosedTab> &tabs) {
     std::string bytes;
     if (!read_manifest(fd, expected, sizeof(recent_magic) + sizeof(unsigned long),
-                       sizeof(policy) + recent_limit * (sizeof(RecentRecord) + 4096), bytes)) return false;
+                       sizeof(policy) + sizeof(header) + recent_limit * (sizeof(RecentRecord) + sizeof(ClosedRecord) + 8192), bytes)) return false;
     // V1 included the terminating NUL. Upgrade on the next publication.
     bool legacy = !std::memcmp(bytes.data(), legacy_recent_magic, sizeof(legacy_recent_magic));
-    if (!verify_manifest(bytes, {legacy ? legacy_recent_magic : recent_magic, sizeof(recent_magic)})) return false;
+    bool prior = !std::memcmp(bytes.data(), prior_recent_magic, sizeof(prior_recent_magic));
+    if (!verify_manifest(bytes, {legacy ? legacy_recent_magic : prior ? prior_recent_magic : recent_magic, sizeof(recent_magic)})) return false;
     std::string_view rest(bytes);
     rest.remove_prefix(sizeof(recent_magic));
     if (!legacy) {
         if (rest.size() < sizeof(policy)) return false;
         std::memcpy(&policy, rest.data(), sizeof(policy));
         rest.remove_prefix(sizeof(policy));
-        if (policy.enabled > 1 || (!policy.enabled && !rest.empty())) return false;
+        if (!prior && !read_closed(rest, header, tabs)) return false;
+        if (policy.enabled > 1 || (!policy.enabled && (!rest.empty() || !tabs.empty()))) return false;
     }
     while (!rest.empty()) {
         RecentRecord r;
@@ -1648,7 +1729,8 @@ bool recover_profile(const Directory &dir, const std::string &name, const file_v
     close(fd);
     if (!ok || !same_version(observed, h.staged) || fingerprint(bytes) != h.hash) return conflict();
     const std::string_view magic = name == "preferences" ? "SZEDPRF1" : name == "recent" ?
-                                   (bytes.compare(0, 8, legacy_recent_magic) ? recent_magic : legacy_recent_magic) :
+                                   (!bytes.compare(0, 8, legacy_recent_magic) ? legacy_recent_magic :
+                                    !bytes.compare(0, 8, prior_recent_magic) ? prior_recent_magic : recent_magic) :
                                    name == "versions" ? "SZEDVER1" : "SZEDTAB3";
     unsigned long sum;
     std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
@@ -1771,11 +1853,14 @@ bool recent_operation(FileJob &job) {
         bool resumed = p.folder.filesystem;
         if (resumed && !resume_profile(dir, "recent", lease, p)) return false;
         HistoryPolicy policy;
+        ClosedHeader header;
+        auto &closed = job.closed;
+        closed.clear();
         items.clear();
         int fd = openat(dir.fd, "recent", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
             errno = 0;
-            bool ok = read_recent(fd, items, expected, policy);
+            bool ok = read_recent(fd, items, expected, policy, header, closed);
             close(fd);
             if (!ok) { if (!errno) errno = EINVAL; return false; }
         } else if (errno != ENOENT) return false;
@@ -1803,8 +1888,28 @@ bool recent_operation(FileJob &job) {
             policy = {job.requested_history, boot_token(), request_time()};
             if (!policy.boot || !policy.changed_at) { errno = EIO; return false; }
             items.clear();
+            closed.clear();
         } else if (!policy.enabled || stale) {
             return snapshot();
+        } else if (job.op == Operation::RememberClosed) {
+            // A delayed close (including a retry from another instance) must
+            // not repopulate a list cleared after the close was requested.
+            if (header.clear_boot && header.clear_boot == boot_token() && job.requested_at <= header.cleared_at)
+                return snapshot();
+            if (header.serial == SIZE_MAX || !valid_name(job.reopen->view.path)) { errno = EINVAL; return false; }
+            auto tab = *job.reopen;
+            tab.id = ++header.serial;
+            closed.insert(closed.begin(), std::move(tab));
+            if (closed.size() > recent_limit) closed.pop_back();
+        } else if (job.op == Operation::ConsumeClosed || (job.closed_mode && job.op == Operation::Forget)) {
+            auto row = std::find_if(closed.begin(), closed.end(), [&](const auto &tab) { return tab.id == job.closed_id; });
+            if (row == closed.end()) return snapshot();
+            closed.erase(row);
+        } else if (job.closed_mode && job.op == Operation::ClearRecent) {
+            header.clear_boot = boot_token();
+            header.cleared_at = request_time();
+            if (!header.clear_boot || !header.cleared_at) { errno = EIO; return false; }
+            closed.clear();
         } else if (job.op == Operation::RenameRecent) {
             if (job.recent_source) {
                 // Rebase unrelated profile edits, never a new occupant or a
@@ -1882,6 +1987,7 @@ bool recent_operation(FileJob &job) {
         }
         std::string bytes(recent_magic, sizeof(recent_magic));
         bytes.append(reinterpret_cast<const char *>(&policy), sizeof(policy));
+        append_closed(bytes, header, closed);
         for (const auto &item : items) {
             RecentRecord r{item.version, item.parent, item.fingerprint, item.line, item.column, item.path.size()};
             bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
@@ -2520,19 +2626,18 @@ bool RecentEntry::matches_view(const SessionTab &view) const {
 }
 
 ClosedTab::ClosedTab(const Document &doc, SzpontUI::TextArea &text, bool discarded)
-    : view{doc.path, 0, 0, true, text.word_wrap(), text.line_numbers()},
-      disk{doc.path, doc.version, doc.parent, fingerprint(doc.saved)}, identity(doc.identity) {
+    : view{doc.path, 0, 0, true, text.word_wrap(), text.line_numbers(), SessionBase::capture(doc)} {
     view.interpretation = doc.baseline.encoding;
     // Offsets in a discarded revision do not describe the saved text.
     if (!discarded) {
         view.line = text.line() + (doc.preview ? doc.preview->first.line : 0);
         view.column = text.column() + (doc.preview && !text.line() ? doc.preview->first.column : 0);
-        if (!doc.preview) selection = text.view_state();
+        if (!doc.preview) view.selection = text.view_state();
     }
 }
 
 bool ClosedTab::matches(const Document &doc) const {
-    return same_file(identity, doc.identity) && same_metadata(identity, doc.identity) && disk.matches(doc);
+    return view.path == doc.path && view.base.compare(doc) == DiskChange::Unchanged;
 }
 
 // A matching name alone permits rescue as a copy, never an in-place save.
@@ -4011,6 +4116,8 @@ void FileJob::run() {
         if (!session->save(layout)) error = profile_error("Session", session->state(), errno);
         break;
     case Operation::ListRecent:
+    case Operation::RememberClosed:
+    case Operation::ConsumeClosed:
     case Operation::RefreshRecent:
     case Operation::SetHistory:
     case Operation::Forget:

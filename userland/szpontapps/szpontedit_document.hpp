@@ -336,11 +336,10 @@ struct SessionTab {
 };
 
 struct ClosedTab {
+    unsigned long id{};
     SessionTab view;
-    RecentEntry disk;
-    struct stat identity {};
-    std::optional<SzpontUI::TextArea::ViewState> selection;
 
+    ClosedTab() = default;
     ClosedTab(const Document &document, SzpontUI::TextArea &text, bool discarded);
     bool matches(const Document &document) const;
 };
@@ -375,7 +374,8 @@ enum class Operation { Page, EditRange, Export, SearchTabs, RecoverProfile, Load
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument,
                        LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
-                       ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
+                       ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition,
+                       RememberClosed, ConsumeClosed };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.
@@ -424,6 +424,9 @@ struct FileJob {
     bool history_enabled{true}, requested_history{}, recent_unchanged{};
     file_version_t recent_version{};
     std::vector<RecentEntry> recent;
+    std::vector<ClosedTab> closed;
+    bool closed_mode{};
+    unsigned long closed_id{}; // Zero selects the newest entry on lookup.
     std::optional<std::vector<RecentEntry>> clear_selection;
     std::vector<SavedVersion> versions;
     SavedVersion selected_version;

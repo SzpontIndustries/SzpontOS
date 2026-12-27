@@ -591,7 +591,7 @@ class RecentPanel final : public Widget {
 public:
     RecentPanel() : Widget("RecentPanel") {
         add_child(list);
-        for (auto &button : {open, locate, forget, clear, back, restore, reset, history}) add_child(button);
+        for (auto &button : {open, locate, forget, clear, back, restore, reset, history, switch_list}) add_child(button);
         open->on_click.connect([this]() { list->activate_selection(); });
         set_visible(false);
     }
@@ -600,6 +600,7 @@ public:
         bool refresh = job.op == Operation::RefreshRecent;
         if (refresh && job.recent_unchanged && job.error.empty() && readable) return;
         int selected = list->selected();
+        auto selected_id = refresh && selected >= 0 && size_t(selected) < ids.size() ? ids[selected] : 0;
         std::string path;
         if (refresh && selected >= 0 && size_t(selected) < items.size()) path = items[selected].path;
         readable = job.error.empty();
@@ -608,7 +609,16 @@ public:
         version = job.recent_version;
         history->set_enabled(readable);
         history->set_text(!readable ? "History unavailable" : enabled ? "Disable history…" : "Enable history");
-        items = readable ? std::move(job.recent) : std::vector<RecentEntry>{};
+        closed_mode = job.closed_mode;
+        ids.clear();
+        items.clear();
+        if (readable && closed_mode) {
+            for (const auto &tab : job.closed) {
+                const auto &v = tab.view;
+                items.push_back({v.path, v.base.version, v.base.parent, v.base.hash, v.line, v.column});
+                ids.push_back(tab.id);
+            }
+        } else if (readable) items = std::move(job.recent);
         std::vector<ListEntry> rows;
         for (const auto &item : items) {
             auto path = item.path;
@@ -619,7 +629,9 @@ public:
         if (refresh) {
             list->set_entries(std::move(rows), true);
             auto it = std::find_if(items.begin(), items.end(), [&](const auto &item) { return item.path == path; });
-            list->set_selected(it == items.end() ? -1 : int(it - items.begin()));
+            auto row = std::find(ids.begin(), ids.end(), selected_id);
+            if (closed_mode) list->set_selected(row == ids.end() ? -1 : int(row - ids.begin()));
+            else list->set_selected(it == items.end() ? -1 : int(it - items.begin()));
             update();
         } else show_rows(std::move(rows), false);
         for (auto &button : {open, locate, forget, clear}) button->set_enabled(!items.empty());
@@ -631,7 +643,9 @@ public:
         report = skipped;
         choosing = comparing;
         history->set_visible(!versions && !report && !choosing);
-        locate->set_visible(!versions && !report && !choosing);
+        switch_list->set_visible(history->is_visible());
+        switch_list->set_text(closed_mode ? "Recent documents" : "Closed tabs");
+        locate->set_visible(history->is_visible() && !closed_mode);
         for (auto &button : {open, forget, clear}) button->set_enabled(true);
         bool available = !versions || !rows.empty();
         open->set_visible(!report && available);
@@ -647,6 +661,7 @@ public:
         reset->set_visible(!report && !choosing && !account && available);
         list->set_entries(std::move(rows));
         set_visible(true);
+        arrange(bounds());
         window()->set_focus_scope(this);
         list->set_focus();
         update();
@@ -657,21 +672,26 @@ public:
         int gap = ui_px(10), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, x = gap;
         history->set_bounds({width() - gap - std::max(w, ui_px(170)), gap / 2, std::max(w, ui_px(170)), row});
-        int action = !versions && !report && !choosing ? (width() - 6 * gap) / 5 : w;
+        int action = locate->is_visible() ? (width() - 6 * gap) / 5 : w;
         for (auto &button : {open, locate, forget, clear, back}) {
-            if (button == locate && (versions || report || choosing)) continue;
+            if (button == locate && !locate->is_visible()) continue;
             button->set_bounds({x, height() - gap - row, action, row});
             x += action + gap;
         }
         int session_y = height() - 2 * (gap + row);
-        restore->set_bounds({gap, session_y, 2 * w + gap, row});
-        reset->set_bounds({3 * gap + 2 * w, session_y, 2 * w + gap, row});
+        int slot = switch_list->is_visible() ? (width() - 4 * gap) / 3 : 2 * w + gap;
+        restore->set_bounds({gap, session_y, slot, row});
+        reset->set_bounds({2 * gap + slot, session_y, slot, row});
+        switch_list->set_bounds({3 * gap + 2 * slot, session_y, slot, row});
         list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, session_y - 2 * gap - row)});
     }
 
     bool report{};
     bool choosing{};
     bool readable{}, enabled{};
+    bool closed_mode{};
+    std::vector<unsigned long> ids;
+    std::shared_ptr<Button> switch_list{std::make_shared<Button>("Closed tabs")};
     unsigned long observed_at{};
     file_version_t version{};
     std::shared_ptr<Button> history{std::make_shared<Button>("Enable history")};
@@ -698,6 +718,7 @@ protected:
             report ? "Skipped documents — select the current versions again to open them" :
             !readable ? "Recent documents — cannot read profile" :
             !enabled ? "Recent documents — history is off" :
+            closed_mode ? "Closed tabs — newest first · Enter: reopen · Shift+Del: clear" :
                      "Recent documents — Enter: open · Shift+Del: clear", theme.default_font(), theme.text_primary());
     }
 };
@@ -844,11 +865,12 @@ public:
     bool shortcut(XKeyEvent key);
     void open(const std::string &path, Position position = {});
     void open_recent(FileJob &checked);
+    void reopen_last(unsigned long id = 0);
     const SessionTab *recent_view(const RecentEntry &item) const;
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
-    void restore_marks(Editor &editor, const RecentEntry *source = nullptr);
+    void restore_marks(Editor &editor, const RecentEntry *source = nullptr, const SessionTab *closed = nullptr);
     void clear_session();
     void checkpoint(unsigned long selected = 0);
     int watch_parent(const std::string &path);
@@ -925,7 +947,6 @@ private:
     void cycle(bool backwards);
     bool blocked() const;
     void dispatch();
-    void reopen_last();
     void accept_reopen(std::unique_ptr<FileJob> job);
     void accept(std::unique_ptr<FileJob> job);
     void close_all();
@@ -933,7 +954,6 @@ private:
     std::vector<std::shared_ptr<Editor>> tabs_;
     int watch_fd_{-1};
     std::deque<std::unique_ptr<FileJob>> arrivals_;
-    std::deque<ClosedTab> closed_tabs_;
     std::deque<std::unique_ptr<FileJob>> queued_opens_;
     bool reading_selection_{};
     std::vector<ListEntry> failed_opens_;
@@ -1076,6 +1096,10 @@ public:
         recent_->on_click.connect([this]() { show_recent(); });
         versions_->on_click.connect([this]() { show_versions(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
+        recents_->switch_list->on_click.connect([this]() {
+            hide_recent();
+            show_recent(!recents_->closed_mode);
+        });
         recents_->history->on_click.connect([this]() {
             if (!recents_->readable) return;
             bool enable = !recents_->enabled;
@@ -1089,7 +1113,7 @@ public:
             };
             hide_recent();
             if (enable) change();
-            else dialog_->present("Disable recent documents?", "Clear history for this account in all windows? Files and recovery copies are kept.",
+            else dialog_->present("Disable history?", "Clear recent documents and closed tabs in all windows? Files and recovery copies are kept.",
                                   "Disable and clear", change);
         });
         recents_->restore->on_click.connect([this]() {
@@ -1107,6 +1131,7 @@ public:
                              "Clear session", [this]() { tabs_.clear_session(); });
         });
         recents_->locate->on_click.connect([this]() {
+            if (recents_->closed_mode) return;
             int i = recents_->list->selected();
             if (i < 0 || size_t(i) >= recents_->items.size()) return;
             auto item = recents_->items[i];
@@ -1124,6 +1149,11 @@ public:
                 return compare_document(id);
             }
             if (i < 0 || size_t(i) >= recents_->items.size()) return;
+            if (recents_->closed_mode) {
+                auto id = recents_->ids[i];
+                hide_recent();
+                return tabs_.reopen_last(id);
+            }
             auto item = recents_->items[i];
             hide_recent();
             ++generation_;
@@ -1135,6 +1165,8 @@ public:
             if (recents_->versions) return use_version(index, VersionAction::Copy);
             if (size_t(index) >= recents_->items.size()) return;
             auto job = request(Operation::Forget);
+            job->closed_mode = recents_->closed_mode;
+            if (job->closed_mode) job->closed_id = recents_->ids[index];
             job->requested_at = recents_->observed_at;
             job->entry = recents_->items[index];
             hide_recent();
@@ -1156,9 +1188,12 @@ public:
             }
             if (recents_->items.empty()) return;
             hide_recent();
-            dialog_->present("Clear recent documents?", "Remove the listed positions? Files will be kept.",
-                "Clear history", [this, entries = recents_->items, observed = recents_->observed_at]() {
+            bool closed = recents_->closed_mode;
+            dialog_->present(closed ? "Clear closed tabs?" : "Clear recent documents?",
+                closed ? "Remove all closed tabs for this account? Files will be kept." : "Remove the listed positions? Files will be kept.",
+                "Clear history", [this, closed, entries = recents_->items, observed = recents_->observed_at]() {
                     auto job = request(Operation::ClearRecent);
+                    job->closed_mode = closed;
                     job->requested_at = observed;
                     job->clear_selection = entries;
                     tabs_.submit_profile(std::move(job));
@@ -1820,11 +1855,13 @@ private:
             "Restore", [this, item, index]() { read_version(*item, item->versions[index], Operation::RestoreVersion); });
     }
 
-    void show_recent() {
+    void show_recent(bool closed = false) {
         if (modal() || closing_ || saving_) return;
         ++generation_;
         remember_position();
-        io_.submit(request(Operation::ListRecent));
+        auto job = request(Operation::ListRecent);
+        job->closed_mode = closed;
+        io_.submit(std::move(job));
     }
 
     void hide_recent() {
@@ -2019,6 +2056,8 @@ private:
         case Operation::ResolveSession:
         case Operation::SaveSession:
         case Operation::ClearSession:
+        case Operation::RememberClosed:
+        case Operation::ConsumeClosed:
             break; // Window-owned jobs are dispatched by EditorTabs.
         case Operation::Remember:
         case Operation::RenameRecent:
@@ -2049,6 +2088,7 @@ private:
             recent_timer_ = Application::instance()->set_interval(1000, [this]() {
                 if (recent_pending_) return;
                 auto refresh = request(Operation::RefreshRecent);
+                refresh->closed_mode = recents_->closed_mode;
                 refresh->recent_version = recents_->version;
                 recent_pending_ = true;
                 io_.submit(std::move(refresh));
@@ -2287,6 +2327,9 @@ private:
         remember_position();
         closing_ = true;
         closing_revision_ = revision_;
+        // Timestamp the request before waiting for profile/recovery I/O.
+        // Only a successful retirement submits it to the history queue.
+        pending_close_ = std::make_unique<FileJob>(Operation::RememberClosed, 0, 0);
         tabs_.drain_profile(*this);
     }
 
@@ -2726,7 +2769,10 @@ private:
         }
         install(std::move(job.document));
         const auto *view = job.reopen ? &job.reopen->view : job.view ? &*job.view : nullptr;
-        if (job.view || reload) bookmarks_.restore(view ? *view : prior, *document_, buffer_.text);
+        if (job.reopen && job.reviewed) view = nullptr;
+        if (job.reopen) {
+            if (view) tabs_.restore_marks(*this, nullptr, view);
+        } else if (job.view || reload) bookmarks_.restore(view ? *view : prior, *document_, buffer_.text);
         else if (!job.skip_position) tabs_.restore_marks(*this, job.recent_source ? &*job.recent_source : nullptr);
         if (view && !(job.view && job.reviewed)) apply_view(view->wrap, view->numbers);
         else if (!reload) apply_view(tabs_.preferences().wrap, tabs_.preferences().numbers);
@@ -2736,16 +2782,21 @@ private:
             if (job.start_line) jump({job.start_line, job.start_column});
             else if (view && !job.reviewed && (view->line || view->column)) jump({view->line+1, view->column+1});
             else if (!reload && (job.entry.line || job.entry.column)) jump({job.entry.line+1, job.entry.column+1});
-        } else if (job.view && !job.reviewed && job.view->selection) {
+        } else if (view && !job.reviewed && view->selection) {
             if (!text_->restore_view(*view->selection)) text_->set_cursor(view->line, view->column);
-        } else if (job.reopen && job.reopen->selection) {
-            if (!text_->restore_view(*job.reopen->selection)) text_->set_cursor(view->line, view->column);
+        } else if (job.reopen && view) {
+            text_->set_cursor(view->line, view->column);
         } else if (!reload && job.start_line) {
             if (!jump({job.start_line, job.start_column})) status(position_error, true);
         } else if (!reload && !job.entry.path.empty()) {
             text_->set_cursor(job.entry.line, job.entry.column);
         }
         // Restoring a workspace isn't a new MRU visit; respect cleared history.
+        if (job.reopen) {
+            auto consume = std::make_unique<FileJob>(Operation::ConsumeClosed, 0, 0);
+            consume->closed_id = job.reopen->id;
+            tabs_.submit_profile(std::move(consume));
+        }
         if (job.recent_source) {
             if (job.inspection.change != DiskChange::Replaced) remember_recent(job, document_);
         } else if (!job.view) remember_position(reload ? Operation::UpdateVersion : Operation::Remember, nullptr, &job);
@@ -3225,6 +3276,7 @@ private:
     DocumentIO &io_;
     std::shared_ptr<const Document> document_;
     unsigned long generation_{0}, revision_{0}, closing_revision_{0};
+    std::unique_ptr<FileJob> pending_close_;
     std::unique_ptr<FileJob> deferred_;
     // Hold queued session prompts until the recovered tab's review is ready.
     unsigned long recovery_review_{};
@@ -3604,7 +3656,23 @@ void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
     auto &queue = profile_queue(*job);
     queue.active = false;
     auto *editor = window_.editor;
-    if (!job->error.empty()) {
+    if (job->op == Operation::ListRecent && job->closed_mode) {
+        auto it = std::find_if(job->closed.begin(), job->closed.end(), [&](const auto &tab) {
+            return !job->closed_id || tab.id == job->closed_id;
+        });
+        if (editor && !committing_) {
+            if (!job->error.empty()) editor->status(job->error, true);
+            else if (!job->history_enabled) editor->status("History is off.");
+            else if (it == job->closed.end()) editor->status(job->closed_id ? "Closed tab no longer available." : "No recently closed documents.");
+            else {
+                auto open = std::make_unique<FileJob>(Operation::Open, 0, 0);
+                open->path = it->view.path;
+                open->reopen = std::move(*it);
+                open->requested_at = job->requested_at;
+                queued_opens_.push_back(std::move(open));
+            }
+        }
+    } else if (!job->error.empty()) {
         if (job->op == Operation::LoadSession) {
             tracking_ = restoring_ = false;
             if (startup_) scan(); // Recovery leases are independent of the workspace manifest.
@@ -3979,15 +4047,14 @@ void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, P
     dispatch();
 }
 
-void EditorTabs::reopen_last() {
+void EditorTabs::reopen_last(unsigned long id) {
     if (blocked()) return;
-    if (closed_tabs_.empty()) return window_.editor->status("No recently closed documents.");
-    auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
-    job->reopen = std::move(closed_tabs_.back());
-    closed_tabs_.pop_back();
-    job->path = job->reopen->view.path;
-    queued_opens_.push_back(std::move(job));
-    dispatch();
+    if (history_blocked()) return review_profile();
+    // Serialize lookup behind this window's pending closes and removals.
+    auto job = std::make_unique<FileJob>(Operation::ListRecent, 0, 0);
+    job->closed_mode = true;
+    job->closed_id = id;
+    submit_profile(std::move(job));
 }
 
 void EditorTabs::accept_reopen(std::unique_ptr<FileJob> job) {
@@ -4015,7 +4082,7 @@ void EditorTabs::accept_reopen(std::unique_ptr<FileJob> job) {
             next->path = pending->path;
             next->reviewed = std::make_unique<Document>(std::move(pending->document));
             next->reopen = std::move(pending->reopen);
-            next->reopen->selection.reset();
+            next->requested_at = pending->requested_at;
             queued_opens_.push_front(std::move(next));
             dispatch();
         });
@@ -4083,7 +4150,7 @@ void EditorTabs::archive_marks(SessionTab view) {
     if (archived_marks_.size() > 64) archived_marks_.pop_front();
 }
 
-void EditorTabs::restore_marks(Editor &editor, const RecentEntry *source) {
+void EditorTabs::restore_marks(Editor &editor, const RecentEntry *source, const SessionTab *closed) {
     const auto &doc = *editor.document_;
     if (source && source->path != doc.path) {
         // Rebind only the session snapshot for the approved disk image.
@@ -4101,9 +4168,9 @@ void EditorTabs::restore_marks(Editor &editor, const RecentEntry *source) {
     };
     auto it = std::find_if(archived_marks_.begin(), archived_marks_.end(),
                            [&](const auto &view) { return view.path == doc.path; });
-    if (it != archived_marks_.end()) {
-        restore(*it);
-        if (!explicit_files_ || editor.marks_managed_) archived_marks_.erase(it);
+    if (closed || it != archived_marks_.end()) {
+        restore(closed ? *closed : *it);
+        if (it != archived_marks_.end() && (!explicit_files_ || editor.marks_managed_)) archived_marks_.erase(it);
         return;
     }
     for (const auto &[index, view] : skipped_views_) {
@@ -4128,7 +4195,7 @@ void EditorTabs::checkpoint(unsigned long selected) {
         job->layout.push_back({path, tab->global_line(), tab->global_column(), tab->id_ == selected,
                                text.word_wrap(), text.line_numbers(), {}, tab->document_});
         if (!tab->dirty() && !tab->document_->preview) job->layout.back().selection = text.view_state();
-        tab->bookmarks_.save(job->layout.back(), tab->buffer_.text);
+        if (!tab->dirty()) tab->bookmarks_.save(job->layout.back(), tab->buffer_.text);
         if (explicit_files_) {
             // A file-manager launch must not add tabs to the normal startup layout.
             auto &view = job->layout.back();
@@ -4649,14 +4716,13 @@ void EditorTabs::approve(Editor &editor) {
 
 void EditorTabs::closed(Editor &editor) {
     const bool remember = !committing_ && !editor.document_->path.empty();
-    if (remember) {
-        constexpr size_t limit = 16;
-        if (closed_tabs_.size() == limit) closed_tabs_.pop_front();
-        closed_tabs_.emplace_back(*editor.document_, *editor.text_, editor.dirty());
-        auto &view = closed_tabs_.back().view;
-        view.base = SessionBase::capture(*editor.document_);
-        editor.bookmarks_.save(view, editor.buffer_.text);
+    if (remember && editor.document_->version.filesystem && editor.document_->parent.filesystem) {
+        auto job = std::move(editor.pending_close_);
+        bool discarded = editor.dirty();
+        auto &view = job->reopen.emplace(*editor.document_, *editor.text_, discarded).view;
+        if (!discarded) editor.bookmarks_.save(view, editor.buffer_.text);
         if (!explicit_files_ || editor.marks_managed_) archive_marks(view);
+        submit_profile(std::move(job));
     }
     if (tabs_.size() == 1) stop_saves(true);
     else if (batch_ == Batch::Paused && saves_.front().owner == editor.id_) {
