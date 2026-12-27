@@ -6,6 +6,7 @@
 #include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
+#include <SzpontUI/DirectoryBookmarks.hpp>
 #include "PickerLocations.hpp"
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
@@ -327,89 +328,11 @@ std::string join_path(const std::string &dir, const std::string &name) {
     return dir == "/" ? dir + name : dir + "/" + name;
 }
 
-using Bookmarks = std::vector<std::string>;
-constexpr size_t bookmark_limit = 128;
+using DirectoryBookmarks::Bookmarks;
+using DirectoryBookmarks::valid_bookmark;
 
-bool valid_bookmark(const std::string &path) {
-    return !path.empty() && path.front() == '/' && path.size() < 256 &&
-           path.find_first_of("\r\n\0", 0, 3) == std::string::npos;
-}
-
-bool load_bookmarks(const std::string &path, Bookmarks &out) {
-    // Read a single atomic snapshot. Never rewrite a truncated or malformed list.
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT;
-    struct stat st{};
-    char data[bookmark_limit * 256];
-    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-              st.st_size >= 0 && static_cast<size_t>(st.st_size) <= sizeof(data);
-    size_t used = 0;
-    while (ok && used < static_cast<size_t>(st.st_size)) {
-        auto n = read(fd, data + used, st.st_size - used);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) ok = false;
-        else used += n;
-    }
-    if (::close(fd) || !ok) return false;
-    size_t start = 0;
-    for (size_t i = 0; i < used; ++i) {
-        if (data[i] != '\n') continue;
-        std::string entry(data + start, i - start);
-        if (!valid_bookmark(entry) || out.size() == bookmark_limit ||
-            std::find(out.begin(), out.end(), entry) != out.end()) return false;
-        out.push_back(std::move(entry));
-        start = i + 1;
-    }
-    return start == used;
-}
-
-struct BookmarkJob {
-    enum class Operation { Load, Add, Remove } operation;
-    std::string path, error;
-    Bookmarks entries;
+struct BookmarkJob : DirectoryBookmarks::Job {
     PickerLocations::Places locations;
-    bool loaded{};
-
-    void execute() {
-        auto dir = ProfileIO::profile_directory();
-        auto name = "bookmarks-" + std::to_string(geteuid());
-        auto file = dir + "/" + name + ".conf";
-        if (dir.empty() || file.size() + 3 >= 256) {
-            error = "Bookmark folder unavailable.";
-            return;
-        }
-        // Replay only the requested edit if another picker published first.
-        for (int attempt = 0; attempt < 4; ++attempt) {
-            Bookmarks current;
-            if (!load_bookmarks(file, current)) {
-                error = "Cannot read bookmarks.";
-                return;
-            }
-            entries = current;
-            loaded = true;
-            if (operation == Operation::Load) return;
-            auto found = std::find(entries.begin(), entries.end(), path);
-            if (operation == Operation::Add) {
-                if (found != entries.end()) return;
-                if (!valid_bookmark(path)) { error = "Invalid bookmark path."; return; }
-                if (entries.size() == bookmark_limit) { error = "Bookmark list full."; return; }
-                entries.push_back(path);
-            } else {
-                if (found == entries.end()) return;
-                entries.erase(found);
-            }
-            auto result = ProfileIO::publish_profile(name, current, entries, load_bookmarks,
-                [&](FILE *stream) {
-                    for (const auto &entry : entries)
-                        if (fprintf(stream, "%s\n", entry.c_str()) < 0) return false;
-                    return true;
-                }, error, "Bookmarks changed. Try again.");
-            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) return;
-            entries = std::move(current);
-            if (result != ProfileSave::Conflict || attempt == 3) return;
-            error.clear();
-        }
-    }
 };
 
 // One worker per dialog. Only the mailbox and cancellation counter cross
@@ -1022,6 +945,7 @@ struct PickerIO {
         std::string save_extension;
         PickerIdentity parent;
         std::optional<PickerIdentity> checked, rescan;
+        std::optional<file_version_t> bookmark;
         bool hidden{}, created{};
         Publication publication{Publication::Unpublished};
         int watch{-1};
@@ -1173,9 +1097,12 @@ struct PickerIO {
 
     // Bookmark edits survive navigation cancellation. The UI submits at most
     // one at a time, independently of the replaceable scan mailbox.
-    void bookmarks(BookmarkJob::Operation operation, std::string path) {
+    void bookmarks(BookmarkJob::Operation operation, std::string path, file_version_t previous,
+                   file_version_t displayed) {
         auto job = std::make_unique<BookmarkJob>();
         job->operation = operation;
+        job->previous = previous;
+        job->displayed = displayed;
         job->path = std::move(path);
         pthread_mutex_lock(&mutex);
         bookmark_pending = std::move(job);
@@ -1445,6 +1372,10 @@ struct PickerIO {
         if (!dir) { ::close(fd); return ENOMEM; }
         auto &before = job.snapshot.folder;
         if (int error = before.read(target, fd)) return error;
+        if (job.bookmark && !DirectoryBookmarks::same(before.object, *job.bookmark)) {
+            job.conflict = true;
+            return EAGAIN;
+        }
         if ((job.action == Action::Refresh && !(before == job.parent)) ||
             (job.rescan && !(before == *job.rescan))) {
             job.conflict = true;
@@ -2212,7 +2143,18 @@ struct FilePicker::Content : Widget {
             if (selected_bookmark()) change_bookmarks(Operation::Remove, places->item_at(places->selected()).detail);
         });
         auto browse_place = [this](int index) {
-            if (index >= 0) request(Action::Browse, places->item_at(index).detail);
+            if (index < 0) return;
+            auto target = places->item_at(index).detail;
+            if (index < static_cast<int>(locations.size())) return request(Action::Browse, target);
+            const auto &entry = bookmarks[index - locations.size()];
+            if (!entry.identity.filesystem) {
+                invalidate_request();
+                status = "Unverified bookmark. Open the folder manually and choose Rebind.";
+                update_buttons();
+                update();
+                return;
+            }
+            request(Action::Browse, target, -1, false, false, entry.identity);
         };
         places->on_selected.connect(browse_place);
         places->on_activated.connect(browse_place);
@@ -2903,7 +2845,12 @@ struct FilePicker::Content : Widget {
     void update_buttons() {
         back->set_enabled(position() > 0);
         forward->set_enabled(position() + 1 < static_cast<int>(history.size()));
-        add->set_enabled(!bookmark_busy && !directory.empty() && place_index(directory) < 0);
+        auto mark = std::find(bookmarks.begin(), bookmarks.end(), directory);
+        bool rebind = mark != bookmarks.end() &&
+                      !DirectoryBookmarks::same(mark->identity, files->snapshot.folder.object);
+        add->set_text(rebind ? "Rebind" : "Add bookmark");
+        add->set_enabled(!bookmark_busy && !directory.empty() && !showing_recent &&
+                         (rebind || mark == bookmarks.end()));
         remove->set_enabled(!bookmark_busy && selected_bookmark());
         update_collection_buttons();
     }
@@ -2965,31 +2912,36 @@ struct FilePicker::Content : Widget {
         if (!io || bookmark_busy) return;
         bookmark_busy = true;
         bookmark_ticks = 0;
-        io->bookmarks(operation, std::move(target));
+        file_version_t previous{};
+        auto mark = std::find(bookmarks.begin(), bookmarks.end(), target);
+        if (mark != bookmarks.end()) {
+            previous = mark->identity;
+            if (operation == Operation::Add) operation = Operation::Rebind;
+        }
+        io->bookmarks(operation, std::move(target), previous, files->snapshot.folder.object);
         update_buttons();
     }
 
     void receive_bookmarks(BookmarkJob &job) {
         bookmark_busy = false;
         bookmark_error = job.error;
+        if (job.operation != Operation::Load && !busy) status = job.error;
         if (locations != job.locations || (job.loaded && bookmarks != job.entries)) {
             std::string selected = places->selected() < 0 ? directory : places->item_at(places->selected()).detail;
-            if (job.operation == Operation::Add && job.path == directory) selected = job.path;
+            bool keep_mark = selected_bookmark();
+            if (job.operation == Operation::Add && job.path == directory) {
+                selected = job.path;
+                keep_mark = true;
+            }
             if (job.loaded) bookmarks = std::move(job.entries);
             locations = std::move(job.locations);
             std::vector<ListEntry> rows;
-            std::set<std::string_view> seen;
-            for (const auto &[label, target] : locations) {
-                rows.push_back({label, target, ":folder"});
-                seen.insert(target);
-            }
-            for (const auto &entry : bookmarks) {
-                if (seen.count(entry)) continue;
-                auto title = entry == "/" ? entry : entry.substr(entry.find_last_of('/') + 1);
-                rows.push_back({std::move(title), entry, ":folder"});
-            }
+            for (const auto &[label, target] : locations) rows.push_back({label, target, ":folder"});
+            for (const auto &entry : bookmarks) rows.push_back({entry.title(), entry.path, ":folder"});
             places->set_entries(std::move(rows));
-            places->set_selected(place_index(selected));
+            auto mark = std::find(bookmarks.begin(), bookmarks.end(), selected);
+            places->set_selected(keep_mark && mark != bookmarks.end()
+                ? int(locations.size() + (mark - bookmarks.begin())) : place_index(selected));
         }
         update_buttons();
         update();
@@ -3069,7 +3021,7 @@ struct FilePicker::Content : Widget {
     }
 
     void request(Action action, std::string target, int destination = -1, bool from_list = false,
-                 bool open_after_collect = false) {
+                 bool open_after_collect = false, std::optional<file_version_t> bookmark = {}) {
         if (!io) return;
         cancel_rename();
         if (action == Action::Browse || action == Action::Create) {
@@ -3098,6 +3050,7 @@ struct FilePicker::Content : Widget {
         }
         auto job = std::make_unique<PickerIO::Job>();
         job->action = action;
+        job->bookmark = bookmark;
         if (action == Action::Initial && target.empty()) {
             job->filter_key = filter_key;
             job->filter_ids = filter_ids;
@@ -3457,6 +3410,7 @@ struct FilePicker::Content : Widget {
             retry->target = std::move(job->target);
             retry->initial_name = std::move(job->initial_name);
             retry->position = std::move(job->position);
+            retry->bookmark = job->bookmark;
             retry->rescan = job->snapshot.folder;
             retry->parent = job->parent;
             retry->expected = std::move(job->expected);
@@ -3508,7 +3462,10 @@ struct FilePicker::Content : Widget {
                 default: status = std::strerror(job->error); break;
             }
             if (job->created) status = "Created, but cannot open folder.";
-            if (job->conflict && !refreshing) {
+            if (job->bookmark) {
+                status = "Bookmark unavailable or changed. Open manually to rebind.";
+                change_bookmarks(Operation::Load);
+            } else if (job->conflict && !refreshing) {
                 selection_conflict();
                 dirty = true;
             }
@@ -3563,8 +3520,8 @@ struct FilePicker::Content : Widget {
             refresh_error = false;
             if (!refreshing) {
                 enter_directory(*job, destination);
-                places->set_selected(place_index(directory));
-                update_buttons();
+                if (!job->bookmark || !selected_bookmark() || places->item_at(places->selected()).detail != directory)
+                    places->set_selected(place_index(directory));
                 create->set_enabled(true);
                 folder_name->set_text({});
                 if (job->created) path->set_focus();
@@ -3572,6 +3529,7 @@ struct FilePicker::Content : Widget {
                 pending_view = viewport();
             }
             files->snapshot.folder = job->snapshot.folder;
+            update_buttons();
             files->snapshot.rows.swap(job->snapshot.rows);
             if (!refreshing && job->action != Action::Initial && !io->profile.location_key.empty())
                 io->remember_position(active_filter, {directory, files->snapshot.folder, {}, {}});

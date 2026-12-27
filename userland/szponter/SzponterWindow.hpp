@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <SzpontUI/SzpontUI.hpp>
+#include <SzpontUI/DirectoryBookmarks.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <stdio.h>
 #include <string>
@@ -92,7 +93,8 @@ private:
     struct BookmarkEdit;
     std::unique_ptr<BookmarkEdit> bookmark_edit_;
     SzpontUI::TimerId bookmark_timer_{};
-    std::vector<std::string> bookmarks_;
+    SzpontUI::DirectoryBookmarks::Bookmarks bookmarks_;
+    void start_bookmarks(std::unique_ptr<BookmarkEdit> edit);
     std::string selected_bookmark() const;
     void refresh_bookmarks();
     void rebuild_places(const std::string &selected);

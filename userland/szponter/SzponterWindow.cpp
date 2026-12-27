@@ -7,7 +7,6 @@
 #include "XdgApp.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
-#include <SzpontUI/Theme/ProfileIO.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
 #include <tuple>
@@ -43,49 +42,8 @@ constexpr char private_files[] = "application/x-szponter-file-v1";
 constexpr char gnome_files[] = "x-special/gnome-copied-files";
 constexpr char uri_list[] = "text/uri-list";
 
-// FilePicker's bookmarks-UID.conf: one absolute path per terminated line.
-using Bookmarks = std::vector<std::string>;
-constexpr size_t bookmark_limit = 128;
-
-std::string bookmark_name() { return "bookmarks-" + std::to_string(geteuid()); }
-
-std::string bookmark_file() {
-    auto dir = ProfileIO::profile_directory();
-    auto file = dir + "/" + bookmark_name() + ".conf";
-    return dir.empty() || file.size() + 3 >= 256 ? std::string{} : file;
-}
-
-bool valid_bookmark(const std::string &path) {
-    return !path.empty() && path.front() == '/' && path.size() < 256 &&
-           path.find_first_of("\r\n\0", 0, 3) == std::string::npos;
-}
-
-bool load_bookmarks(const std::string &path, Bookmarks &out) {
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT;
-    struct stat st{};
-    char data[bookmark_limit * 256];
-    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-              st.st_size >= 0 && static_cast<size_t>(st.st_size) <= sizeof(data);
-    size_t used = 0;
-    while (ok && used < static_cast<size_t>(st.st_size)) {
-        auto n = read(fd, data + used, st.st_size - used);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) ok = false;
-        else used += n;
-    }
-    if (close(fd) || !ok) return false;
-    size_t start = 0;
-    for (size_t i = 0; i < used; ++i) {
-        if (data[i] != '\n') continue;
-        std::string entry(data + start, i - start);
-        if (!valid_bookmark(entry) || out.size() == bookmark_limit ||
-            std::find(out.begin(), out.end(), entry) != out.end()) return false;
-        out.push_back(std::move(entry));
-        start = i + 1;
-    }
-    return start == used;
-}
+using DirectoryBookmarks::valid_bookmark;
+using BookmarkOperation = DirectoryBookmarks::Job::Operation;
 
 bool same_object(const file_version_t &a, const file_version_t &b) {
     return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
@@ -801,35 +759,14 @@ struct SzponterWindow::OpenJob {
     }
 };
 
-struct SzponterWindow::BookmarkEdit {
+struct SzponterWindow::BookmarkEdit : DirectoryBookmarks::Job {
     pthread_t thread{};
     std::atomic<bool> done{};
-    std::string path, error;
-    bool remove{};
 
     static void *run(void *arg) {
         auto &edit = *static_cast<BookmarkEdit *>(arg);
-        // Apply one path change under FilePicker's exclusive lock. Neither
-        // the lock wait nor fsync blocks the UI.
-        Bookmarks draft;
-        ProfileIO::update_profile(bookmark_name(), draft, load_bookmarks, [&](Bookmarks &current) {
-            draft = std::move(current);
-            auto found = std::find(draft.begin(), draft.end(), edit.path);
-            if (edit.remove) {
-                if (found != draft.end()) draft.erase(found);
-            } else if (found == draft.end()) {
-                if (draft.size() == bookmark_limit) {
-                    edit.error = "Bookmark list full.";
-                    return ProfileSave::Failed;
-                }
-                draft.push_back(edit.path);
-            }
-            return ProfileSave::Saved;
-        }, [&](FILE *stream) {
-            for (const auto &entry : draft)
-                if (fprintf(stream, "%s\n", entry.c_str()) < 0) return false;
-            return true;
-        }, edit.error);
+        try { edit.execute(); }
+        catch (const std::bad_alloc &) { edit.loaded = false; edit.error = "Out of memory"; }
         edit.done = true;
         return nullptr;
     }
@@ -1206,16 +1143,11 @@ void SzponterWindow::refresh_trashes(bool initial) {
 
 std::string SzponterWindow::selected_bookmark() const {
     int index = places_->selected() - static_cast<int>(shortcuts_.size());
-    return index >= 0 && static_cast<size_t>(index) < bookmarks_.size() ? bookmarks_[index] : std::string{};
+    return index >= 0 && static_cast<size_t>(index) < bookmarks_.size() ? bookmarks_[index].path : std::string{};
 }
 
 void SzponterWindow::refresh_bookmarks() {
-    auto file = bookmark_file();
-    Bookmarks entries;
-    if (file.empty() || !load_bookmarks(file, entries) || entries == bookmarks_) return;
-    auto selected = selected_bookmark();
-    bookmarks_ = std::move(entries);
-    rebuild_places(selected);
+    if (!closing_ && !bookmark_edit_) start_bookmarks(std::make_unique<BookmarkEdit>());
 }
 
 void SzponterWindow::rebuild_places(const std::string &selected) {
@@ -1236,11 +1168,7 @@ void SzponterWindow::rebuild_places(const std::string &selected) {
     for (const auto &item : shortcuts_) {
         place_entries.push_back({item.label, {}, item.icon});
     }
-    for (const auto &path : bookmarks_) {
-        auto label = normalize_path(path);
-        if (label != "/") label = label.substr(label.find_last_of('/') + 1);
-        place_entries.push_back({"★ " + label, path, {}});
-    }
+    for (const auto &entry : bookmarks_) place_entries.push_back({entry.title(), entry.path, {}});
     places_->set_entries(std::move(place_entries), true);
     auto found = std::find(bookmarks_.begin(), bookmarks_.end(), selected);
     if (selected.empty()) return restore_location();
@@ -1266,15 +1194,22 @@ void SzponterWindow::open_place(int index) {
         }
         return;
     }
-    auto path = selected_bookmark();
-    // Preserve literal spaces in absolute profile paths, unlike text input.
-    if (!path.empty() && (request_ || unavailable_ || path != current_path_))
-        load_directory(path, Route::Bookmark);
+    size_t row = index - shortcuts_.size();
+    if (row >= bookmarks_.size()) return;
+    const auto &entry = bookmarks_[row];
+    if (!entry.identity.filesystem)
+        return paste_status("Unverified bookmark. Open the folder manually and use Rebind (Ctrl+Shift+B).");
+    load_directory(entry.path, Route::Bookmark);
+    request_->identity = entry.identity;
+    request_->opened = true;
 }
 
 void SzponterWindow::bookmark_state() {
+    auto mark = std::find(bookmarks_.begin(), bookmarks_.end(), current_path_);
+    bool rebind = mark != bookmarks_.end() && !same_object(mark->identity, directory_);
+    pin_->set_text(rebind ? "Rebind bookmark  Ctrl+Shift+B" : "Pin folder  Ctrl+Shift+D");
     pin_->set_enabled(!bookmark_edit_ && !request_ && !unavailable_ && !current_path_.empty() &&
-                      std::find(bookmarks_.begin(), bookmarks_.end(), current_path_) == bookmarks_.end());
+                      (mark == bookmarks_.end() || rebind));
     unpin_->set_enabled(!bookmark_edit_ && !selected_bookmark().empty());
 }
 
@@ -1282,11 +1217,19 @@ void SzponterWindow::edit_bookmark(bool remove) {
     if (bookmark_edit_ || closing_ || (!remove && (request_ || unavailable_))) return;
     auto path = remove ? selected_bookmark() : current_path_;
     if (path.empty()) return;
-    if (!valid_bookmark(path)) return paste_status("Invalid bookmark path.");
-    if (bookmark_file().empty()) return paste_status("Bookmark folder unavailable.");
     auto edit = std::make_unique<BookmarkEdit>();
+    auto mark = std::find(bookmarks_.begin(), bookmarks_.end(), path);
+    if (mark != bookmarks_.end()) {
+        if (!remove && same_object(mark->identity, directory_)) return;
+        edit->previous = mark->identity;
+        edit->operation = remove ? BookmarkOperation::Remove : BookmarkOperation::Rebind;
+    } else edit->operation = BookmarkOperation::Add;
     edit->path = std::move(path);
-    edit->remove = remove;
+    edit->displayed = directory_;
+    start_bookmarks(std::move(edit));
+}
+
+void SzponterWindow::start_bookmarks(std::unique_ptr<BookmarkEdit> edit) {
     pthread_attr_t attr;
     int rc = pthread_attr_init(&attr);
     if (!rc) {
@@ -1303,7 +1246,11 @@ void SzponterWindow::edit_bookmark(bool remove) {
         bookmark_timer_ = 0;
         auto completed = std::move(bookmark_edit_);
         pthread_join(completed->thread, nullptr);
-        refresh_bookmarks();
+        if (completed->loaded && completed->entries != bookmarks_) {
+            auto selected = selected_bookmark();
+            bookmarks_ = std::move(completed->entries);
+            rebuild_places(selected);
+        }
         bookmark_state();
         if (!completed->error.empty()) paste_status(completed->error);
     });
@@ -2435,7 +2382,8 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         if (path_->text() == next->input) path_->set_text(current_path_);
         if (next->route == Route::Bookmark) {
             navigation_state(); // Keep the failed bookmark selected for retry or removal.
-            error_ = "Bookmark unavailable: " + std::string(strerror(scan.error)) + " — " + target;
+            refresh_bookmarks();
+            error_ = "Bookmark unavailable or changed. Open manually to rebind (Ctrl+Shift+B) — " + target;
         } else {
             restore_location();
             error_ = (same_dir ? "Could not refresh \"" : "Could not open \"") + target + "\": " + strerror(scan.error);
@@ -4168,13 +4116,23 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             return;
         }
         if (!mods.alt && (key == XK_d || key == XK_D)) {
-            if (mods.shift) edit_bookmark(false);
+            if (mods.shift) {
+                auto mark = std::find(bookmarks_.begin(), bookmarks_.end(), current_path_);
+                if (mark == bookmarks_.end()) edit_bookmark(false);
+                else if (!same_object(mark->identity, directory_))
+                    paste_status("Bookmark identity differs. Use Ctrl+Shift+B to rebind this folder.");
+            }
             else if (!editing_name() && focused_widget() != path_.get() && focused_widget() != search_.get())
                 duplicate_selected();
             else return;
             event.accept(); return;
         }
         if (key == XK_b || key == XK_B) {
+            if (mods.shift && !mods.alt) {
+                if (std::find(bookmarks_.begin(), bookmarks_.end(), current_path_) != bookmarks_.end())
+                    edit_bookmark(false);
+                event.accept(); return;
+            }
             places_->set_focus();
             if (!bookmarks_.empty() && selected_bookmark().empty()) {
                 places_->set_selected(static_cast<int>(shortcuts_.size()));
